@@ -9,7 +9,9 @@ import std.event.Events
 import std.event.Interest
 import std.event.Poller
 import std.heap
+import std.fs.Dir
 import std.io.IoError
+import std.mem
 import std.process
 import std.target
 import std.testing
@@ -55,6 +57,43 @@ const TOKEN_ERR: u64 = 2
 pub const Pumped = struct {
     pub too_big: bool,
     pub timed_out: bool,
+    /// The watched directory passed its size cap (D-2260).
+    pub too_large: bool,
+}
+
+/// A size limit on what the child writes (D-2260): the regular files directly in `dir` may not pass `cap` bytes in
+/// all (0: no limit).  `pump` looks at the directory every `SAMPLE_MS` ms while the child runs (a sample rate, never
+/// a deadline); git's fetch writes its incoming pack there and prints nothing with --quiet.
+pub const Watch = struct {
+    pub dir: []u8,
+    pub cap: u64,
+}
+
+pub const NO_WATCH: Watch = Watch { dir: "", cap: 0 }
+const SAMPLE_MS: u64 = 250
+
+/// The bytes of the regular files directly in `dir`.
+fn dir_bytes(env: &Env, dir: []u8) u64 {
+    var total: u64 = 0
+    var d = match Dir.open(env.fs(), dir) {
+        Ok(d) => d,
+        Err(_) => return 0,
+    }
+    var path = List(u8).init(heap.page())
+    defer path.deinit()
+    loop {
+        let e = match d.next() {
+            Ok(Some(e)) => e,
+            _ => break,
+        }
+        path.clear()
+        if path.extend_from_slice(dir).is_err() { break }
+        if not mem.ends_with(u8, dir, "/") and path.push(47).is_err() { break }
+        if path.extend_from_slice(e.name()).is_err() { break }
+        if env.fs().stat(path.as_slice()) is Ok(m) { total = total +% m.size() }
+    }
+    let _ = d.close()
+    total
 }
 
 /// Seconds left of `limit` since `start` (None: none, the limit is up).
@@ -78,12 +117,13 @@ pub fn pump(
     e: process.ChildStderr,
     limit: u64,
     out_max: usize,
+    watch: Watch,
     out: &mut List(u8),
     err: &mut List(u8),
 ) Pumped {
     var so = o
     var se = e
-    var res = Pumped { too_big: false, timed_out: false }
+    var res = Pumped { too_big: false, timed_out: false, too_large: false }
     comptime if target.is_wasm32() {
         if not drain_out(&mut so, out_max, out) { res.too_big = true }
         drain_err(&mut se, err)
@@ -116,6 +156,7 @@ pub fn pump(
                     &mut se,
                     limit,
                     out_max,
+                    watch,
                     out,
                     err,
                     &mut res,
@@ -138,6 +179,7 @@ fn pump_ready(
     se: &mut process.ChildStderr,
     limit: u64,
     out_max: usize,
+    watch: Watch,
     out: &mut List(u8),
     err: &mut List(u8),
     res: &mut Pumped,
@@ -157,7 +199,20 @@ fn pump_ready(
                 return
             }
         }
+        if watch.cap != 0 {
+            // Wake at least every SAMPLE_MS to look at the size of what the child wrote.
+            let tick = Duration.from_millis(SAMPLE_MS)
+            wait = match wait {
+                Some(w) => if w.as_nanos() < tick.as_nanos() { Some(w) } else { Some(tick) },
+                None => Some(tick),
+            }
+        }
         if poller.poll(4, &mut evs, wait).is_err() { return }
+        if watch.cap != 0 and dir_bytes(env, watch.dir) > watch.cap {
+            stop(child, grouped)
+            res.too_large = true
+            return
+        }
         var it = evs.iter()
         loop {
             let ev = it.next() ?? break
@@ -210,9 +265,9 @@ fn run_script(
     c.stderr = process.Stdio.Pipe
     c.new_group = true
     var child = env.spawner().spawn(heap.page(), &c)?
-    var res = Pumped { too_big: false, timed_out: false }
+    var res = Pumped { too_big: false, timed_out: false, too_large: false }
     match (child.take_stdout(), child.take_stderr()) {
-        (Some(o), Some(e)) => { res = pump(env, &mut child, true, o, e, limit, out_max, out, err) },
+        (Some(o), Some(e)) => { res = pump(env, &mut child, true, o, e, limit, out_max, NO_WATCH, out, err) },
         (Some(o), None) => { let _ = o.close() },
         (None, Some(e)) => { let _ = e.close() },
         (None, None) => {},

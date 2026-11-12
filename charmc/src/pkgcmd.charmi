@@ -28,6 +28,7 @@ import std.heap
 import std.mem
 import std.testing
 import support.pyfmt
+import vsel
 import workspace
 
 const ADD_USAGE: []u8 =
@@ -76,6 +77,8 @@ const TREE_USAGE: []u8 =
     \\                     optional dependency no feature turns on; an optional
     \\                     dependency is marked `(feature "tls")` either way
     \\  --json             one `package` event per line (NDJSON), then `finished`
+    \\  --outdated         instead of the tree: the git dependencies that have a newer tag in
+    \\                     the package cache's mirrors (no network; `charmi fetch` refreshes them)
     \\
 
 const CLEAN_USAGE: []u8 =
@@ -136,6 +139,117 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
     if eq(command, "remove") { return remove(env, ds, argv) }
     if eq(command, "tree") { return tree(env, ds, argv) }
     clean(env, ds, argv)
+}
+
+// --- update NAME@TAG ---
+
+// `charmi update [NAME[@TAG]...]` (D-2261): a plain name is deps.main's (the newest tag of the requirement's major);
+// `NAME@TAG` moves the requirement of NAME in charmi.toml to exactly TAG, across a major too, and locks it; when the
+// resolution fails (another requirer needs the old major: D016) or with `--dry-run`, charmi.toml is put back.
+pub fn update(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    var rest = List([]u8).init(heap.page())
+    defer rest.deinit()
+    var moves = List([]u8).init(heap.page())  // NAME and TAG, alternating
+    defer moves.deinit()
+    var dry = false
+    var skip = false
+    for a in argv {
+        if eq(a, "--dry-run") { dry = true }
+        let value_of_option = skip
+        skip = eq(a, "--package-cache") or eq(a, "--allow-host") or eq(a, "--error-format")
+        let at = mem.index_of(u8, a, 64) ?? a.len
+        if value_of_option or mem.starts_with(u8, a, "-") or at == a.len {
+            rest.push(a)?
+            continue
+        }
+        let tag = sub(a, at +% 1, a.len)
+        if at == 0 or mvs.parse_tag(tag).is_none() {
+            return Ok(
+                usage(
+                    env,
+                    "update",
+                    "`",
+                    a,
+                    "` is not NAME@TAG: TAG is a version tag such as v2.0.0 (`charmi update NAME@v2.0.0`)",
+                ),
+            )
+        }
+        rest.push(sub(a, 0, at))?
+        moves.push(sub(a, 0, at))?
+        moves.push(tag)?
+    }
+    if moves.len() == 0 { return deps.main(env, ds, "update", argv) }
+    var h = new_here()
+    defer h.deinit()
+    if not here(env, ds, "update", &mut h)? { return Ok(1) }
+    var edited = List(u8).init(heap.page())
+    defer edited.deinit()
+    put(&mut edited, h.text.as_slice())?
+    var pins = List(Text).init(ds.alloc())
+    defer pins.deinit()
+    var k: usize = 0
+    while k +% 1 < moves.len() {
+        let name = *(moves.get(k) ?? break)
+        let tag = *(moves.get(k +% 1) ?? break)
+        k = k +% 2
+        let st = move_requirement(env, name, tag, &mut edited)?
+        if st != 0 { return Ok(st) }
+        pins.push(ds.text(name)?)?
+    }
+    if not write_back(env, h.manifest.as_slice(), edited.as_slice()) {
+        return Ok(refuse(env, "cannot write charmi.toml", "check the file's permissions"))
+    }
+    let st = deps.main_pinned(env, ds, "update", rest.as_slice(), pins.as_slice())?
+    if st != 0 or dry {
+        let _ = write_back(env, h.manifest.as_slice(), h.text.as_slice())
+        if st != 0 {
+            var e = env.stderr()
+            let _ = e.write_all("note: charmi.toml is as it was (the move was not made)\n")
+        }
+    }
+    Ok(st)
+}
+
+// Rewrites the string-form requirement of dependency `name` in manifest text `text` to `URL@tag`.
+fn move_requirement(env: &Env, name: []u8, tag: []u8, text: &mut List(u8)) Abort!u8 {
+    var url = List(u8).init(heap.page())
+    defer url.deinit()
+    var table: []u8 = "dependencies"
+    var found = string_form_url(text.as_slice(), table, name, &mut url)?
+    if not found {
+        table = "dev-dependencies"
+        found = string_form_url(text.as_slice(), table, name, &mut url)?
+    }
+    if not found {
+        var m = List(u8).init(heap.page())
+        defer m.deinit()
+        put(&mut m, "`")?
+        put(&mut m, name)?
+        put(&mut m, "` is not a requirement of the form `NAME = \"URL@vX.Y\"` in charmi.toml")?
+        return Ok(
+            refuse(
+                env,
+                m.as_slice(),
+                "`update NAME@TAG` moves such a requirement; for a dependency written as a table, change its `tag` by hand",
+            ),
+        )
+    }
+    var value = List(u8).init(heap.page())
+    defer value.deinit()
+    put(&mut value, "\"")?
+    put(&mut value, url.as_slice())?
+    put(&mut value, "@")?
+    put(&mut value, tag)?
+    put(&mut value, "\"")?
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    match manifest_edit.upsert(text.as_slice(), table, name, value.as_slice(), &mut out)? {
+        Edit.Done => {},
+        _ => return Ok(cannot_edit(env, "charmi.toml", table, name, value.as_slice())?),
+    }
+    text.clear()
+    put(text, out.as_slice())?
+    Ok(0)
 }
 
 // --- messages ---
@@ -575,7 +689,7 @@ fn old_entry_text(text: []u8, table: []u8, name: []u8, out: &mut List(u8)) Abort
 
 // Writes the lock; on failure puts charmi.toml back.
 fn lock_or_restore(env: &Env, ds: &mut Diagnostics, h: &Here, cache: []u8, command: []u8) Abort!u8 {
-    let q = deps.Quiet { locked_line: false, update_lines: false, allow_hosts: "" }
+    let q = deps.Quiet { locked_line: false, update_lines: false, allow_hosts: "", pin_names: &[] }
     let st = deps.fetch_here(
         env,
         ds,
@@ -1216,9 +1330,11 @@ const Tree = linear struct {
     /// `--features`: each package's selected set (default selection) and the
     /// optional dependencies that are off.
     sets: bool,
+    /// `--outdated`: the newer tags of the git dependencies (from the package cache's mirrors) instead of the drawing.
+    outdated: bool,
 
     fn deinit(self: Self) void {
-        let Tree { out, seen, prefix, depth: _, json: _, dev: _, sets: _ } = self
+        let Tree { out, seen, prefix, depth: _, json: _, dev: _, sets: _, outdated: _ } = self
         out.deinit()
         seen.deinit()
         prefix.deinit()
@@ -1230,12 +1346,16 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var json = false
     var all = false
     var sets = false
+    var outdated = false
     var names = List([]u8).init(heap.page())
     defer names.deinit()
     var i: usize = 0
     while i < argv.len {
         let a = *(argv.get(i) ?? break)
-        if a == "--features" {
+        if a == "--outdated" {
+            outdated = true
+            i = i +% 1
+        } else if a == "--features" {
             sets = true
             i = i +% 1
         } else if a == "--json" {
@@ -1276,7 +1396,8 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         depth: depth,
         json: json,
         dev: false,
-        sets: sets
+        sets: sets,
+        outdated: outdated,
     }
     defer t.deinit()
     // The packages: `-p NAME`, `--workspace`, else the one here, or every
@@ -1394,7 +1515,9 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
             }
             let _ = features.resolve(ds, &mut sp, features.default_selection())?
         }
-        if g.ok and not ds.has_errors() {
+        if g.ok and not ds.has_errors() and t.outdated {
+            outdated_report(env, ds, &sp, &g, t)?
+        } else if g.ok and not ds.has_errors() {
             if sp.manifests.get(m as usize) is Some(man) {
                 let name = if man.name is Some(n) { ds.get_text(n) } else { "(package)" }
                 let version = if man.version is Some(v) { ds.get_text(v) } else { "" }
@@ -1430,6 +1553,101 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
         }
     }
     Ok(g.ok)
+}
+
+// `tree --outdated` (D-2262): for each git dependency locked at a release tag, the newest tag of its major and the newest
+// release overall, read from the package cache's mirror (no network; `charmi fetch` refreshes the mirror).  One line per
+// package that has a newer tag: `http: v1.0.0 -> v1.2.0 (same major), v2.1.0 (newest)`.
+fn outdated_report(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &project.SearchPath,
+    g: &Graph,
+    t: &mut Tree,
+) Abort!void {
+    var cache = List(u8).init(heap.page())
+    defer cache.deinit()
+    deps.package_cache_dir(env, "", &mut cache)?
+    var any = false
+    for i in g.packages.as_slice() {
+        let p = sp.packages.get(i as usize) ?? continue
+        if p.url.len == 0 or p.spec.is_none() { continue }
+        let (kind, value) = project.dep_ref(p.spec ?? continue)
+        if not (kind == project.RefKind.Tag) { continue }
+        let cur_text = ds.get_text(value)
+        let cur = mvs.parse_tag(cur_text) ?? continue
+        var mirror = List(u8).init(heap.page())
+        defer mirror.deinit()
+        var why = List(u8).init(heap.page())
+        defer why.deinit()
+        var refs = List(u8).init(heap.page())
+        defer refs.deinit()
+        let g1 = deps.existing_mirror(
+            env,
+            cache.as_slice(),
+            ds.get_text(p.url),
+            &mut mirror,
+            &mut why,
+        )?
+        if not deps.is_ok(g1) { continue }
+        let args = "for-each-ref\x00--format=%(refname)\x00refs/tags\x00"
+        let g2 = deps.run_git_in_mirror(env, args, mirror.as_slice(), &mut refs, &mut why)?
+        if not deps.is_ok(g2) { continue }
+        var names = List(u8).init(heap.page())
+        defer names.deinit()
+        vsel.release_tags(refs.as_slice(), &mut names)?
+        var same: []u8 = ""
+        var same_v = cur
+        var top: []u8 = ""
+        var top_v = cur
+        var a: usize = 0
+        let all = names.as_slice()
+        while a < all.len {
+            var b = a
+            while b < all.len and byte(all, b) != 10 { b = b +% 1 }
+            let name = sub(all, a, b)
+            a = b +% 1
+            let v = mvs.parse_tag(name) ?? continue
+            if v.pre.len > 0 { continue }
+            if v.major == cur.major and mvs.cmp(v, same_v) > 0 {
+                same = name
+                same_v = v
+            }
+            if mvs.cmp(v, top_v) > 0 {
+                top = name
+                top_v = v
+            }
+        }
+        if top.len == 0 { continue }
+        any = true
+        put(&mut t.out, ds.get_text(p.name))?
+        put(&mut t.out, ": ")?
+        put(&mut t.out, cur_text)?
+        put(&mut t.out, " ->")?
+        if same.len > 0 {
+            put(&mut t.out, " ")?
+            put(&mut t.out, same)?
+            put(&mut t.out, " (same major)")?
+        }
+        if top_v.major != cur.major {
+            if same.len > 0 { put(&mut t.out, ",")? }
+            put(&mut t.out, " ")?
+            put(&mut t.out, top)?
+            put(&mut t.out, " (newest; `charmi update ")?
+            put(&mut t.out, ds.get_text(p.name))?
+            put(&mut t.out, "@")?
+            put(&mut t.out, top)?
+            put(&mut t.out, "` moves there)")?
+        }
+        put(&mut t.out, "\n")?
+    }
+    if not any {
+        put(
+            &mut t.out,
+            "no newer tags in the cached repositories (`charmi fetch` refreshes them)\n",
+        )?
+    }
+    Ok()
 }
 
 // `{"type":"package","name":N,"version":V` (the caller closes the object).

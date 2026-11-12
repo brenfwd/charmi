@@ -41,6 +41,7 @@ import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
 import std.process.pump
+import std.process.pump.Watch
 import std.testing
 import std.time.Duration
 import std.time.Instant
@@ -307,10 +308,64 @@ fn put_decimal(out: &mut List(u8), x: u64) Abort!void {
 
 fn on_terminal() bool { sys.is_terminal(0) or sys.is_terminal(1) or sys.is_terminal(2) }
 
+/// The default size limit of one repository's mirror, in MiB (`CHARMI_FETCH_MAX=MIB`, 0 for none).
+const FETCH_MAX_DEFAULT_MIB: u64 = 500
+
+/// `CHARMI_FETCH_MAX` in bytes (D-2260).
+fn fetch_max(env: &Env) u64 {
+    let mib = parse_secs(env.vars().get("CHARMI_FETCH_MAX") ?? "") ?? FETCH_MAX_DEFAULT_MIB
+    mib *% 1048576
+}
+
+/// The bytes of the regular files directly in `dir`.
+fn files_bytes(env: &Env, dir: []u8) u64 {
+    var names = List(u8).init(env.allocator())
+    defer names.deinit()
+    var total: u64 = 0
+    if not inputs.names_now(env, dir, &mut names) { return 0 }
+    var k: usize = 0
+    while k < word_count(names.as_slice()) {
+        var p = List(u8).init(env.allocator())
+        defer p.deinit()
+        if join(&mut p, dir, each_word(names.as_slice(), k)).is_ok() {
+            if env.fs().stat(p.as_slice()) is Ok(m) { total = total +% m.size() }
+        }
+        k = k +% 1
+    }
+    total
+}
+
+/// The bytes of the loose objects (`objects/ab/...`) and the packs in the bare repository `mirror`.
+fn objects_bytes(env: &Env, mirror: []u8) u64 {
+    var objects = List(u8).init(env.allocator())
+    defer objects.deinit()
+    if join(&mut objects, mirror, "objects").is_err() { return 0 }
+    var pack = List(u8).init(env.allocator())
+    defer pack.deinit()
+    if join(&mut pack, objects.as_slice(), "pack").is_err() { return 0 }
+    var total = files_bytes(env, pack.as_slice())
+    total = total +% files_bytes(env, objects.as_slice())
+    var names = List(u8).init(env.allocator())
+    defer names.deinit()
+    if not inputs.names_now(env, objects.as_slice(), &mut names) { return total }
+    var k: usize = 0
+    while k < word_count(names.as_slice()) {
+        let n = each_word(names.as_slice(), k)
+        k = k +% 1
+        if n.len != 2 { continue }
+        var sub_dir = List(u8).init(env.allocator())
+        defer sub_dir.deinit()
+        if join(&mut sub_dir, objects.as_slice(), n).is_ok() {
+            total = total +% files_bytes(env, sub_dir.as_slice())
+        }
+    }
+    total
+}
+
 /// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
 /// into `out`, or Git.Fail with the command's error text in `why`.
 pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
-    run_git_with(env, "", args, cwd, out, why)
+    run_git_with(env, "", args, cwd, pump.NO_WATCH, out, why)
 }
 
 /// Runs `git ARGS` on the bare repository `mirror` of the package cache: `--git-dir` names it, so a mirror that is
@@ -327,7 +382,61 @@ pub fn run_git_in_mirror(
     put(&mut pre, "--git-dir\x00")?
     put(&mut pre, mirror)?
     put(&mut pre, "\x00")?
-    run_git_with(env, pre.as_slice(), args, "", out, why)
+    run_git_with(env, pre.as_slice(), args, "", pump.NO_WATCH, out, why)
+}
+
+/// `run_git_in_mirror` for a fetch: the call is stopped, and fails, when the mirror's objects pass the size limit
+/// (D-2260).  The limit is checked while git runs (the pack directory) and once more when it has finished (the
+/// loose objects a small fetch unpacks into).
+pub fn fetch_in_mirror(
+    env: &Env,
+    args: []u8,
+    mirror: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    var pre = List(u8).init(out.alloc)
+    defer pre.deinit()
+    put(&mut pre, "--git-dir\x00")?
+    put(&mut pre, mirror)?
+    put(&mut pre, "\x00")?
+    let cap = fetch_max(env)
+    var packs = List(u8).init(out.alloc)
+    defer packs.deinit()
+    join(&mut packs, mirror, "objects/pack")?
+    let watch = Watch { dir: packs.as_slice(), cap: cap }
+    var g = run_git_with(env, pre.as_slice(), args, "", watch, out, why)?
+    if is_ok(g) and cap != 0 and objects_bytes(env, mirror) > cap {
+        put_too_large(why, cap)?
+        g = Git.Fail
+    }
+    if not is_ok(g) { drop_incoming(env, mirror) }
+    Ok(g)
+}
+
+fn put_too_large(why: &mut List(u8), cap: u64) Abort!void {
+    put(why, "the repository is larger than ")?
+    put_decimal(why, cap / 1048576)?
+    put(why, " MiB and was not fetched (`CHARMI_FETCH_MAX=MIB` changes the limit, 0 removes it)")
+}
+
+/// Removes the unfinished packs (`tmp_pack_*`) a stopped fetch left in `mirror`.
+fn drop_incoming(env: &Env, mirror: []u8) void {
+    var pack = List(u8).init(env.allocator())
+    defer pack.deinit()
+    if join(&mut pack, mirror, "objects/pack").is_err() { return }
+    var names = List(u8).init(env.allocator())
+    defer names.deinit()
+    if not inputs.names_now(env, pack.as_slice(), &mut names) { return }
+    var k: usize = 0
+    while k < word_count(names.as_slice()) {
+        let n = each_word(names.as_slice(), k)
+        k = k +% 1
+        if not mem.starts_with(u8, n, "tmp_pack_") { continue }
+        var p = List(u8).init(env.allocator())
+        defer p.deinit()
+        if join(&mut p, pack.as_slice(), n).is_ok() { let _ = env.fs().remove_file(p.as_slice()) }
+    }
 }
 
 fn run_git_with(
@@ -335,6 +444,7 @@ fn run_git_with(
     pre: []u8,
     args: []u8,
     cwd: []u8,
+    watch: Watch,
     out: &mut List(u8),
     why: &mut List(u8),
 ) Abort!Git {
@@ -374,6 +484,7 @@ fn run_git_with(
     var result = Git.Ok
     var too_big = false
     var timed_out = false
+    var too_large = false
     let limit = git_timeout(env)
     match env.spawner().spawn(heap.page(), &c) {
         Ok(ch) => {
@@ -390,11 +501,13 @@ fn run_git_with(
                         e,
                         limit,
                         GIT_OUT_MAX,
+                        watch,
                         out,
                         &mut err,
                     )
                     too_big = p.too_big
                     timed_out = p.timed_out
+                    too_large = p.too_large
                 },
                 (Some(o), None) => { let _ = o.close() },
                 (None, Some(e)) => { let _ = e.close() },
@@ -413,6 +526,9 @@ fn run_git_with(
                     why,
                     " s and was stopped (`CHARMI_GIT_TIMEOUT=SECS` changes the limit, 0 removes it)",
                 )?
+                result = Git.Fail
+            } else if too_large {
+                put_too_large(why, watch.cap)?
                 result = Git.Fail
             } else if too_big {
                 put(why, "`git ")?
@@ -578,7 +694,7 @@ pub fn update_mirror(
         put(&mut args, "fetch\x00--quiet\x00--force\x00--prune\x00--no-tags\x00--\x00")?
         put(&mut args, url)?
         put(&mut args, "\x00+refs/heads/*:refs/heads/*\x00+refs/tags/*:refs/tags/*\x00")?
-        g = run_git_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
+        g = fetch_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
         if not is_ok(g) and created { remove_tree(env, mirror.as_slice())? }
     }
     args.deinit()
@@ -2150,6 +2266,9 @@ pub const Resolver = linear struct {
     pub offline: bool,
     pub update_all: bool,
     pub update_names: List(Text),
+    /// Names of dependencies `charmi update NAME@TAG` moved explicitly (D-2261): their lock entries are not kept and
+    /// `update` does not raise them: the requirement in the manifest is what they get.
+    pub pin_names: List(Text),
     pub lock: Lock,
     pub has_lock: bool,
     pub lock_read: bool,
@@ -2172,6 +2291,7 @@ pub const Resolver = linear struct {
             offline: _,
             update_all: _,
             update_names,
+            pin_names,
             lock,
             has_lock: _,
             lock_read: _,
@@ -2184,6 +2304,7 @@ pub const Resolver = linear struct {
             chains,
         } = self
         update_names.deinit()
+        pin_names.deinit()
         sel.deinit()
         lock.deinit()
         fetched.deinit()
@@ -2264,6 +2385,7 @@ pub fn new_resolver(
         offline: false,
         update_all: false,
         update_names: List(Text).init(ds.alloc()),
+        pin_names: List(Text).init(ds.alloc()),
         lock: Lock.init(),
         has_lock: false,
         lock_read: false,
@@ -4142,6 +4264,7 @@ pub fn fetch_graph(
     mode: LockMode,
     update_all: bool,
     update_names: []Text,
+    pin_names: []Text,
     allow_hosts: []u8,
     out: &mut Graph,
 ) Abort!void {
@@ -4161,6 +4284,7 @@ pub fn fetch_graph(
     r.update_all = update_all
     r.allow_hosts = allowed
     let pr = oom(r.update_names.extend_from_slice(update_names))
+    let pr = if pr.is_ok() { oom(r.pin_names.extend_from_slice(pin_names)) } else { pr }
     let res = if pr.is_ok() { run(env, ds, sp, &mut r) } else { pr }
     let g = r.deinit()
     let mv = move_graph(&g, out)
@@ -4472,6 +4596,18 @@ fn usage_err(env: &Env, a: []u8, b: []u8, c: []u8) u8 {
 
 /// `charmc fetch` and `charmc update` (D-424); the exit status.
 pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!u8 {
+    main_pinned(env, ds, command, argv, &[])
+}
+
+/// `main` with the dependencies `charmi update NAME@TAG` moved explicitly (D-2261): they are updated by name and keep
+/// the requirement the manifest now says (no raise to the newest tag, no keeping a higher locked one).
+pub fn main_pinned(
+    env: &Env,
+    ds: &mut Diagnostics,
+    command: []u8,
+    argv: [][]u8,
+    pins: []Text,
+) Abort!u8 {
     var offline = false
     var mode = LockMode.Write
     var verify = false
@@ -4555,7 +4691,12 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
         }
         i = i +% 1
     }
-    let q = Quiet { locked_line: true, update_lines: is_update, allow_hosts: allow.as_slice() }
+    let q = Quiet {
+        locked_line: true,
+        update_lines: is_update,
+        allow_hosts: allow.as_slice(),
+        pin_names: pins
+    }
     fetch_here(env, ds, command, cache, offline, mode, verify, short, names.as_slice(), q)
 }
 
@@ -4567,6 +4708,8 @@ pub const Quiet = struct {
     pub update_lines: bool,
     /// Hosts of `--allow-host`, `,`-separated (D-2172); `CHARMI_ALLOW_HOSTS` adds to them.
     pub allow_hosts: []u8,
+    /// Dependencies moved explicitly by `update NAME@TAG` (D-2261).
+    pub pin_names: []Text,
 }
 
 /// `fetch` (`update` when `command` is `update`) in the package around the
@@ -4636,8 +4779,9 @@ pub fn fetch_here(
             offline,
             verify,
             mode,
-            is_update,
+            is_update and names.len == 0,
             names,
+            q.pin_names,
             q.allow_hosts,
             &mut g,
         )?
