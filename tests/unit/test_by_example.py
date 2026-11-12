@@ -66,7 +66,7 @@ def package_files(name: str) -> list[str]:
 
 def command_ok(name: str, words: list[str]) -> bool:
     if is_package(name):
-        return words[:1] == ["charmi"] and words[1:] in (["run"], ["test"])
+        return words[:1] == ["charmi"] and words[1:2] in (["run"], ["test"])
     if words[:1] != ["charmi"] or len(words) < 3 or words[2] != name + ".charmi":
         return False
     return words[1] in ("run", "test") or words[1:] == ["bench", name + ".charmi", "--list"]

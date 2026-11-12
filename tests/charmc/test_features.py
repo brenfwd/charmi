@@ -317,6 +317,11 @@ class DependencyTests(FeatureTest):
         r = self.charmi("check", "--frobnicate-everything", cwd=pkg)
         self.assertIn("unknown option `--frobnicate-everything`", r.stderr)
         self.assertNotIn("did you mean", r.stderr)
+        # a flag another command takes is not a typo of itself
+        r = self.charmi("test", "--keep-going", cwd=pkg)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("unknown option `--keep-going`", r.stderr)
+        self.assertNotIn("did you mean", r.stderr)
 
 
 class TreeAndAddTests(FeatureTest):
