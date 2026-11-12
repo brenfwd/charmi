@@ -984,7 +984,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 
 - A struct with a non-`pub` field reaches `build` and gets N008 (its help already says to declare every field `pub`) instead of C011: field rows have no visibility to test in `fuzz_kind`.
 - A tuple parameter gives C011 (the stray C012 is fixed).
-- Shrinking is a hill climb: `xs` of bytes summing to at least 1000 can stop at 6 elements instead of 4 (no pass moves value between elements).
+- Fixed (12j-c, D-2270): shrinking moves value between list elements, so a sum property ends at 4 elements.
 - Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.
 
 ## std.pipe unit 6 leftovers (lane 11y-u5, D-2192)
