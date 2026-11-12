@@ -86,6 +86,23 @@ class AliasTests(unittest.TestCase):
         r = _run(["run", self.src, "--target", "aarch64-linux"])
         self.assertEqual(r.returncode, EXIT_CODE, r.stderr)
 
+    def test_run_without_qemu_is_d002_with_help(self):
+        bindir = os.path.join(self.tmp, "bin")
+        os.mkdir(bindir)
+        for d in ("/usr/bin", "/bin"):
+            for name in os.listdir(d) if os.path.isdir(d) else []:
+                link = os.path.join(bindir, name)
+                if not name.startswith("qemu-") and not os.path.lexists(link):
+                    os.symlink(os.path.join(d, name), link)
+        env = dict(os.environ, PATH=bindir)
+        r = subprocess.run(
+            _compiler.command() + ["run", self.src, "--target", "aarch64-linux"],
+            capture_output=True, text=True, timeout=TIMEOUT, check=False, env=env,
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("cannot run `aarch64-unknown-linux-llvm` programs on this host: `qemu-aarch64` is not on PATH", r.stderr)
+        self.assertIn("install qemu-user", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
