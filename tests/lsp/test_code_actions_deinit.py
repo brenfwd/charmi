@@ -57,6 +57,8 @@ SESSION_DEINIT = """\
 MSG_DEINIT = """\
     id: u32,
 
+    pub const DISPOSABLE = true
+
     pub fn deinit(self: Self) void {
         let Msg { id: _ } = self
     }
