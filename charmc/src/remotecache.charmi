@@ -611,9 +611,27 @@ pub fn fetch(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8, out: &mut
     } else {
         fetch_http(env, where.as_slice(), out, &mut why)
     }
+    tally_read(env, s, root, u, ns, key, got, why.as_slice(), out)
+}
+
+// Counts what the remote said for a read of entry `key` of `ns` (the
+// failures and misses of the command, a hit's bytes and its record for
+// `cache verify`); a read that was not a hit leaves `out` empty.  Returns
+// whether it was a hit.
+fn tally_read(
+    env: &Env,
+    s: &Settings,
+    root: []u8,
+    u: []u8,
+    ns: []u8,
+    key: []u8,
+    got: Got,
+    why: []u8,
+    out: &mut List(u8),
+) bool {
     match got {
-        Got.Fail => note_failure(env, s, root, u, why.as_slice(), false),
-        Got.Down => note_failure(env, s, root, u, why.as_slice(), true),
+        Got.Fail => note_failure(env, s, root, u, why, false),
+        Got.Down => note_failure(env, s, root, u, why, true),
         Got.Miss => { let _ = bump(env, s, root, Count.Misses, 1) },
         Got.Hit => {
             let n = bump(env, s, root, Count.Hits, 1)
@@ -623,6 +641,150 @@ pub fn fetch(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8, out: &mut
     }
     if got != Got.Hit { out.clear() }
     got == Got.Hit
+}
+
+/// The size of a record's length in `fetch_many`'s output.
+pub const RECORD_LEN: usize = 8
+
+// A record of `fetch_many`: the length of `data` (0: not obtained) as 8
+// little-endian bytes, then `data`.
+fn push_record(out: &mut List(u8), data: []u8, got: bool) void {
+    var n: u64 = if got { data.len as u64 } else { 0 }
+    var i: usize = 0
+    while i < RECORD_LEN {
+        let _ = out.push((n & 255).truncate(u8))
+        n = n >> 8
+        i = i +% 1
+    }
+    if got { let _ = put(out, data) }
+}
+
+/// Fetches several entries side by side (D-2256): `wants` is `[ns, key, ns,
+/// key, ...]`.  `out` gets one record per entry, in order: its length as 8
+/// little-endian bytes (0: not obtained, counted as `fetch` counts a miss
+/// or a failure) and its bytes, unchecked like `fetch`'s.  An http remote
+/// runs them in one `curl --parallel` (to files below `<root>/remote-tmp`);
+/// a `file://` remote is read entry by entry (a copy), as is a single one.
+pub fn fetch_many(env: &Env, s: &Settings, root: []u8, wants: [][]u8, out: &mut List(u8)) void {
+    let n = wants.len / 2
+    let u = live(env, s, root)
+    var k: usize = 0
+    if u.len == 0 or n == 1 or mem.starts_with(u8, u, "file://") {
+        while k < n {
+            var data = List(u8).init(env.allocator())
+            defer data.deinit()
+            let got = fetch(env, s, root, word(wants, 2 *% k), word(wants, 2 *% k +% 1), &mut data)
+            push_record(out, data.as_slice(), got)
+            k = k +% 1
+        }
+        return
+    }
+    var urls = List(u8).init(env.allocator())
+    defer urls.deinit()
+    var url_ends = List(usize).init(env.allocator())
+    defer url_ends.deinit()
+    var tmps = List(u8).init(env.allocator())
+    defer tmps.deinit()
+    var tmp_ends = List(usize).init(env.allocator())
+    defer tmp_ends.deinit()
+    var ok = true
+    while k < n and ok {
+        ok = entry_url(u, word(wants, 2 *% k), word(wants, 2 *% k +% 1), &mut urls) and
+            url_ends.push(urls.len()).is_ok() and
+            put(&mut tmps, root) and
+            put(&mut tmps, TMP_DIR) and
+            put(&mut tmps, "/") and
+            pyfmt.fmt_i64(&mut tmps, sys.pid() as i64, 10, false, 0, false).is_ok() and
+            put(&mut tmps, "-") and
+            pyfmt.fmt_i64(&mut tmps, k.truncate(i64), 10, false, 0, false).is_ok() and
+            tmp_ends.push(tmps.len()).is_ok()
+        k = k +% 1
+    }
+    if not ok { return }
+    var words = List([]u8).init(env.allocator())
+    defer words.deinit()
+    var list = List([]u8).init(env.allocator())
+    defer list.deinit()
+    k = 0
+    while k < n {
+        let ok2 = words.push("-o").is_ok() and
+            words.push(nth_url(tmps.as_slice(), tmp_ends.as_slice(), k)).is_ok() and
+            list.push(nth_url(urls.as_slice(), url_ends.as_slice(), k)).is_ok()
+        if not ok2 { return }
+        k = k +% 1
+    }
+    var tdir = List(u8).init(env.allocator())
+    defer tdir.deinit()
+    if put(&mut tdir, root) and put(&mut tdir, TMP_DIR) {
+        let _ = sys.mkdir_mode(tdir.as_slice(), 448)
+    }
+    var report = List(u8).init(env.allocator())
+    defer report.deinit()
+    let st = curl_parallel(env, TOTAL_SECONDS, words.as_slice(), 2, list.as_slice(), &mut report)
+    k = 0
+    while k < n {
+        var data = List(u8).init(env.allocator())
+        defer data.deinit()
+        var why = List(u8).init(env.allocator())
+        defer why.deinit()
+        let tmp = nth_url(tmps.as_slice(), tmp_ends.as_slice(), k)
+        let got = side_result(
+            report.as_slice(),
+            word(list.as_slice(), k),
+            st,
+            tmp,
+            &mut data,
+            &mut why,
+        )
+        let _ = env.fs().remove_file(tmp)
+        let hit = tally_read(
+            env,
+            s,
+            root,
+            u,
+            word(wants, 2 *% k),
+            word(wants, 2 *% k +% 1),
+            got,
+            why.as_slice(),
+            &mut data,
+        )
+        push_record(out, data.as_slice(), hit)
+        k = k +% 1
+    }
+}
+
+/// The directory below the cache root where side-by-side downloads land.
+pub const TMP_DIR: []u8 = "/remote-tmp"
+
+// What the parallel run's `report` says of the download of `where` into
+// file `tmp`, as `fetch_http` would say it.
+fn side_result(
+    report: []u8,
+    where: []u8,
+    st: ?u8,
+    tmp: []u8,
+    data: &mut List(u8),
+    why: &mut List(u8),
+) Got {
+    let f = report_of(report, where)
+    if f.code.len == 0 or f.exit != 0 {
+        let how = if f.code.len > 0 { Some(f.exit) } else { st }
+        curl_reason(how, why)
+        return if unreachable(how) { Got.Down } else { Got.Fail }
+    }
+    if f.code == "200" {
+        if sys.read_regular(tmp, MAX_ENTRY, data) is .Read { return Got.Hit }
+        let _ = put(why, "an entry could not be read")
+        return Got.Fail
+    }
+    if f.code == "404" { return Got.Miss }
+    let tail = if mem.starts_with(u8, f.code, "3") {
+        " (a redirect: redirects are not followed)"
+    } else {
+        ""
+    }
+    let _ = line(why, &["HTTP ", f.code, tail])
+    Got.Fail
 }
 
 fn too_large(why: &mut List(u8)) Got {
@@ -803,13 +965,15 @@ fn fetch_http(env: &Env, where: []u8, out: &mut List(u8), why: &mut List(u8)) Go
     got
 }
 
-/// Uploads the local entry `local` (the file just written, whose bytes are
-/// `a` then `b`) as entry `key` of `ns`, when writes are on.  Only a
+/// Queues the local entry `local` (the file just written, `size` bytes) as
+/// entry `key` of `ns` for upload, when writes are on: a line in this
+/// command's journal below the cache root (`<root>/remote-pending/`), which
+/// `flush` sends when the compile ends, all entries side by side, so the
+/// compile never waits for one `PUT` after another (D-2255).  Only a
 /// compile's new entries come here, and a compile asked the remote for
 /// each of them first, so there is no `HEAD` before the `PUT` (D-2091); a
 /// `build` or `check` entry replaces the remote's (their keys are a
-/// command's, not their content's: D-2090).  Failures are warnings
-/// (counted like a read's).
+/// command's, not their content's: D-2090).
 pub fn upload(
     env: &Env,
     s: &Settings,
@@ -821,23 +985,265 @@ pub fn upload(
     b: []u8,
 ) void {
     if not write_on(env, s) { return }
-    let u = live(env, s, root)
-    if u.len == 0 or key.len < 2 { return }
+    if live(env, s, root).len == 0 or key.len < 2 { return }
     if a.len +% b.len > MAX_ENTRY as usize { return }
-    var where = List(u8).init(env.allocator())
-    defer where.deinit()
-    if not entry_url(u, ns, key, &mut where) { return }
-    var why = List(u8).init(env.allocator())
-    defer why.deinit()
-    let got = if mem.starts_with(u8, u, "file://") {
-        if put_file(env, where.as_slice(), a, b, &mut why) { Got.Hit } else { Got.Fail }
+    // A path with a tab or newline cannot be a journal line.
+    if mem.index_of(u8, local, 9).is_some() or mem.index_of(u8, local, 10).is_some() { return }
+    var text = List(u8).init(env.allocator())
+    defer text.deinit()
+    if not line(&mut text, &[ns, "\t", key, "\t", local, "\n"]) { return }
+    var p = List(u8).init(env.allocator())
+    defer p.deinit()
+    if not pending_path(env, s, root, &mut p) { return }
+    let _ = sys.mkdir_mode(
+        p.as_slice().slice(0, p.len() -% after_last_slash(p.as_slice()) -% 1) ?? "",
+        448,
+    )
+    var o = OpenOptions.new()
+    o.append = true
+    o.create = true
+    o.mode = 384
+    match File.open_with(env.fs(), p.as_slice(), o) {
+        Ok(f) => {
+            var g = f
+            let _ = g.write_all(text.as_slice())
+            let _ = g.close()
+        },
+        Err(_) => {},
+    }
+}
+
+/// The name of the journal directory below the cache root.
+pub const PENDING_DIR: []u8 = "/remote-pending"
+
+// `<root>/remote-pending/<pid>-<nonce>`: this command's journal.
+fn pending_path(env: &Env, s: &Settings, root: []u8, out: &mut List(u8)) bool {
+    let _ = env
+    put(out, root) and
+        put(out, PENDING_DIR) and
+        put(out, "/") and
+        pyfmt.fmt_i64(out, sys.pid() as i64, 10, false, 0, false).is_ok() and
+        put(out, "-") and
+        pyfmt.fmt_i64(out, i64.try_from(s.nonce) ?? 0, 10, false, 0, false).is_ok()
+}
+
+/// How many transfers one `curl --parallel` runs at once.
+pub const PARALLEL: []u8 = "8"
+
+/// Sends the entries queued by `upload`, side by side (one `curl` with
+/// `--parallel` for an http remote), and counts their bytes and failures
+/// like a read's (a failure is the command's one warning, never an error).
+/// An entry that is gone from the local cache (evicted meanwhile) is
+/// skipped.  A `file://` remote is written entry by entry (a copy).  The
+/// journal is removed first: an upload lost to a crash is not retried.
+pub fn flush(env: &Env, s: &Settings, root: []u8) void {
+    var jp = List(u8).init(env.allocator())
+    defer jp.deinit()
+    if not pending_path(env, s, root, &mut jp) { return }
+    var journal = List(u8).init(env.allocator())
+    defer journal.deinit()
+    if env.fs().read_into(jp.as_slice(), &mut journal).is_err() { return }
+    let _ = env.fs().remove_file(jp.as_slice())
+    let u = live(env, s, root)
+    if u.len == 0 { return }
+    // The jobs: `where` URLs and local paths, as ranges of two buffers.
+    var urls = List(u8).init(env.allocator())
+    defer urls.deinit()
+    var ends = List(usize).init(env.allocator())
+    defer ends.deinit()
+    var locals = List([]u8).init(env.allocator())
+    defer locals.deinit()
+    var at: usize = 0
+    let all = journal.as_slice()
+    while at < all.len {
+        var e = at
+        while e < all.len and byte(all, e) != 10 { e = e +% 1 }
+        let ln = all.slice(at, e) ?? ""
+        at = e +% 1
+        let t1 = mem.index_of(u8, ln, 9) ?? continue
+        let rest = ln.slice(t1 +% 1, ln.len) ?? ""
+        let t2 = mem.index_of(u8, rest, 9) ?? continue
+        let local = rest.slice(t2 +% 1, rest.len) ?? ""
+        if env.fs().stat(local).is_err() { continue }
+        let ok = entry_url(u, ln.slice(0, t1) ?? "", rest.slice(0, t2) ?? "", &mut urls) and
+            ends.push(urls.len()).is_ok() and
+            locals.push(local).is_ok()
+        if not ok { return }
+    }
+    if locals.len() == 0 { return }
+    if mem.starts_with(u8, u, "file://") {
+        flush_files(env, s, root, u, urls.as_slice(), ends.as_slice(), locals.as_slice())
     } else {
-        put_http(env, where.as_slice(), local, &mut why)
+        flush_http(env, s, root, u, urls.as_slice(), ends.as_slice(), locals.as_slice())
     }
-    match got {
-        Got.Hit => { let _ = bump(env, s, root, Count.BytesUp, (a.len +% b.len) as u64) },
-        _ => note_failure(env, s, root, u, why.as_slice(), got == Got.Down),
+}
+
+fn word(xs: [][]u8, i: usize) []u8 {
+    match xs.get(i) {
+        Some(x) => *x,
+        None => "",
     }
+}
+
+fn pos(xs: []usize, i: usize) usize {
+    match xs.get(i) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+// The `k`th of the URLs that `ends` cuts out of `urls`.
+fn nth_url(urls: []u8, ends: []usize, k: usize) []u8 {
+    let from: usize = if k == 0 { 0 } else { pos(ends, k -% 1) }
+    urls.slice(from, pos(ends, k)) ?? ""
+}
+
+fn flush_files(
+    env: &Env,
+    s: &Settings,
+    root: []u8,
+    u: []u8,
+    urls: []u8,
+    ends: []usize,
+    locals: [][]u8,
+) void {
+    var k: usize = 0
+    while k < locals.len {
+        var data = List(u8).init(env.allocator())
+        defer data.deinit()
+        var why = List(u8).init(env.allocator())
+        defer why.deinit()
+        let read = sys.read_regular(word(locals, k), MAX_ENTRY, &mut data)
+        if read is .Read {
+            if put_file(env, nth_url(urls, ends, k), data.as_slice(), "", &mut why) {
+                let _ = bump(env, s, root, Count.BytesUp, data.len() as u64)
+            } else {
+                note_failure(env, s, root, u, why.as_slice(), false)
+            }
+        }
+        k = k +% 1
+    }
+}
+
+fn flush_http(
+    env: &Env,
+    s: &Settings,
+    root: []u8,
+    u: []u8,
+    urls: []u8,
+    ends: []usize,
+    locals: [][]u8,
+) void {
+    var words = List([]u8).init(env.allocator())
+    defer words.deinit()
+    var list = List([]u8).init(env.allocator())
+    defer list.deinit()
+    var k: usize = 0
+    while k < locals.len {
+        let ok = words.push("-T").is_ok() and
+            words.push(word(locals, k)).is_ok() and
+            words.push("-o").is_ok() and
+            words.push("/dev/null").is_ok() and
+            list.push(nth_url(urls, ends, k)).is_ok()
+        if not ok { return }
+        k = k +% 1
+    }
+    var report = List(u8).init(env.allocator())
+    defer report.deinit()
+    // An upload may take longer than a read: 300 s (the later `--max-time`
+    // wins over the shared one).
+    let st = curl_parallel(env, UPLOAD_SECONDS, words.as_slice(), 4, list.as_slice(), &mut report)
+    k = 0
+    while k < list.len() {
+        var why = List(u8).init(env.allocator())
+        defer why.deinit()
+        let f = report_of(report.as_slice(), word(list.as_slice(), k))
+        let sent = f.code == "200" or f.code == "201" or f.code == "204"
+        if sent and f.exit == 0 {
+            let _ = bump(env, s, root, Count.BytesUp, f.sent)
+        } else if f.code.len > 0 and f.exit == 0 {
+            let _ = line(&mut why, &["HTTP ", f.code, " on upload"])
+            note_failure(env, s, root, u, why.as_slice(), false)
+        } else {
+            let how = if f.code.len > 0 { Some(f.exit) } else { st }
+            curl_reason(how, &mut why)
+            note_failure(env, s, root, u, why.as_slice(), unreachable(how))
+        }
+        k = k +% 1
+    }
+}
+
+// Runs one `curl --parallel` over jobs: job `j` is the `per` words
+// `words[j * per ..]` and then `urls[j]`.  `report` gets a line per
+// finished transfer, `URL CODE UPLOADED-BYTES`, in the order they finished
+// (read with `report_of`); the status is curl's (a transfer's failure is
+// the last such status, so a line's code is what says which one failed).
+// `seconds` is the time cap of one transfer.
+fn curl_parallel(
+    env: &Env,
+    seconds: []u8,
+    words: [][]u8,
+    per: usize,
+    urls: [][]u8,
+    report: &mut List(u8),
+) ?u8 {
+    var args = List([]u8).init(env.allocator())
+    defer args.deinit()
+    let head: [8][]u8 = [
+        "-Z",
+        "--parallel-immediate",
+        "--parallel-max",
+        PARALLEL,
+        "--max-time",
+        seconds,
+        "-w",
+        "%{url_effective} %{http_code} %{size_upload} %{exitcode}\\n",
+    ]
+    for h in &head { if args.push(h).is_err() { return None } }
+    var j: usize = 0
+    while j < urls.len {
+        var w: usize = 0
+        while w < per {
+            if args.push(word(words, j *% per +% w)).is_err() { return None }
+            w = w +% 1
+        }
+        if args.push(urls[j]).is_err() { return None }
+        j = j +% 1
+    }
+    curl(env, args.as_slice(), report, PARALLEL_REPORT_CAP)
+}
+
+/// The most of a parallel run's report that is read.
+const PARALLEL_REPORT_CAP: u64 = 1048576
+
+/// What `curl_parallel`'s `report` says of one transfer.
+const Finished = struct {
+    /// The HTTP status (empty: no line, the transfer never finished).
+    code: []u8,
+    /// The bytes uploaded.
+    sent: u64,
+    /// curl's exit status of this transfer.
+    exit: u8,
+}
+
+// The line `report` has for `url`.
+fn report_of(report: []u8, url: []u8) Finished {
+    var at: usize = 0
+    while at < report.len {
+        var e = at
+        while e < report.len and byte(report, e) != 10 { e = e +% 1 }
+        let ln = report.slice(at, e) ?? ""
+        at = e +% 1
+        if mem.starts_with(u8, ln, url) and byte(ln, url.len) == 32 {
+            let rest = ln.slice(url.len +% 1, ln.len) ?? ""
+            let sp = mem.index_of(u8, rest, 32) ?? rest.len
+            let tail = rest.slice(sp +% 1, rest.len) ?? ""
+            let (n, used) = number_max(tail, 12)
+            let (x, _) = number_max(tail.slice(used +% 1, tail.len) ?? "", 3)
+            return Finished { code: rest.slice(0, sp) ?? "", sent: n, exit: x.truncate(u8) }
+        }
+    }
+    Finished { code: "", sent: 0, exit: 0 }
 }
 
 // Into a temporary file beside the entry (named by pid and 64 random bits:
@@ -872,33 +1278,6 @@ fn put_file(env: &Env, path: []u8, a: []u8, b: []u8, why: &mut List(u8)) bool {
         let _ = line(why, &["could not write ", dir])
     }
     ok
-}
-
-fn put_http(env: &Env, where: []u8, local: []u8, why: &mut List(u8)) Got {
-    var code = List(u8).init(env.allocator())
-    defer code.deinit()
-    // An upload may take longer than a read: 300 s (the later `--max-time`
-    // wins over the shared one).
-    let args: [9][]u8 = [
-        "-T",
-        local,
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code}",
-        "--max-time",
-        UPLOAD_SECONDS,
-        where,
-    ]
-    let st = curl(env, &args, &mut code, STATUS_TAIL)
-    let c = code.as_slice()
-    if st == Some(0) and (c == "200" or c == "201" or c == "204") { return Got.Hit }
-    if st == Some(0) {
-        let _ = line(why, &["HTTP ", c, " on upload"])
-        return Got.Fail
-    }
-    curl_reason(st, why)
-    if unreachable(st) { Got.Down } else { Got.Fail }
 }
 
 /// A remote entry that is not what its name says (wrong header, key or

@@ -939,12 +939,14 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **A corpus case with `--features`**: done, the `charmc.flags` sidecar (D-2156, tests/run/features_flags_sidecar).
 ## Phase 12l: remote build cache (units 1 and 2 landed; D-2090..D-2093, D-2130..D-2132)
 
-- **Parallel prefetch** of a `build` entry's `obj` (and 12b's `check`) entries once the `build` entry is fetched, and
-  **uploads in the background** awaited at exit with a time cap (today: synchronous, one curl per entry).  Not
-  done in unit 2 (time box); the measured cost is small (charmc at -O0: a fresh checkout 6.6 s against 218 s cold).
+- **True background upload** (unit 3 sends each compile's entries side by side when the compile ends, D-2255; the
+  link does not overlap the upload, and a killed command loses its uploads) needs the `Child` handles kept between
+  calls and awaited at exit.  **Prefetch of a `--variants` build's `obj` entries** (their keys need the front end's IR
+  and each variant's options) and of a package's other members (D-2256 prefetches the two `build` keys of one compile).
 - **`cache verify` of `run` / `test` commands** (only `build` and `check` are recorded: a rebuild must not run the
   program) and of hits whose local entry was evicted (skipped today, not refetched).
-- **A `file://` remote keeps a `.tmp-*` file after a crash** (needs a sweep on upload; with the background uploader).
+- **A `file://` remote keeps a `.tmp-*` file after a crash** (needs a sweep on upload); a crashed command's journal
+  in `<cache>/remote-pending/` is never read by another command (needs a pid-alive check).
 - **The header file is read without a size cap** and may set any header (documented: it is the user's own file).
 ### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 
