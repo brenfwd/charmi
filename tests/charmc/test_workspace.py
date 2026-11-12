@@ -156,6 +156,21 @@ class LayoutTests(WorkspaceTest):
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid --jobs `0` (expected a whole number above 0, or `auto`)", r.stderr)
 
+    def test_test_jobs_report_every_member_after_a_compile_error(self) -> None:
+        # D-2181: `test` reports every member.  A member that does not compile in the first batch used to keep
+        # the later batches from starting, and the summary then failed with an internal error.
+        self.make_workspace()
+        r = self.charmi("new", "--lib", "crates/zed", "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        main = self.read("crates", "app", "src", "main.charmi")
+        self.write("crates/app/src/main.charmi", main.replace("Ok()", "let x: u32 = true\n    Ok()"))
+        r = self.charmi("test", "-j", "2")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("internal compiler error", r.stderr)
+        self.assertIn("  FAILED  app (crates/app)\n", r.stderr)
+        self.assertIn("  ok      util (crates/util)\n", r.stderr)
+        self.assertIn("  ok      zed (crates/zed)\n", r.stderr)
+
     def test_tree_and_clean(self) -> None:
         self.make_workspace()
         self.charmi("new", "tools/lint", "--vcs", "none")
