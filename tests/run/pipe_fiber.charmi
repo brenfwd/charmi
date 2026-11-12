@@ -1,0 +1,93 @@
+// Phase 11y unit 6 (D-2192): backpressure with a slow reader, and no allocation per frame in steady state.  The
+// stack is sans-I/O, so a fiber (or a thread) only decides when `read_frame` calls the reader: here a reader that
+// hands out one byte per call stands for a slow peer.  `read_frame` returns each line as soon as its last byte has
+// arrived (never earlier), a flood is stopped at the read-ahead bound (`Buffered`, nothing appended), and 2,000
+// frames through a stack whose allocator is a fixed buffer use the same bytes as the first 50 did.
+// expect-output:
+// slow: [one] [two] [three] | end
+// reads: 17
+// flood: lines: 20020 bytes of read-ahead exceed the bound 16402 before frame 0
+// bound: 16402
+// steady: 50 frames used 32, 2000 more used 0
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+
+const Text = pipe.Stack(struct { pub lines: pipe.Lines(16) })
+
+// A reader that hands out its data one byte per call.
+const OneByte = @satisfies(io.Reader) struct {
+    data: [32]u8,
+    len: usize,
+    pos: usize,
+    reads: usize,
+
+    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
+        self.reads = self.reads +% 1
+        if self.pos >= self.len or buf.len == 0 { return Ok(0) }
+        buf[0] = *(self.data.get(self.pos) ?? return Ok(0))
+        self.pos = self.pos +% 1
+        Ok(1)
+    }
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer) !void {
+    var rx = Text.init(heap.page())
+    defer rx.deinit()
+    let text = "one\r\ntwo\nthree\r\n"
+    var slow = OneByte { data: [0u8] ** 32, len: text.len, pos: 0, reads: 0 }
+    for k in 0..text.len { slow.data[k] = *(text.get(k) ?? break) }
+    fmt("slow:").write_to(w)?
+    loop {
+        match rx.read_frame(dyn io.Reader(&mut slow))? {
+            Some(f) => fmt(" [{}]", f).write_to(w)?,
+            None => break,
+        }
+    }
+    fmt(" | end\nreads: {}\n", slow.reads).write_to(w)?
+
+    // The flood: more than the bound in one feed is refused whole.
+    var flood = Text.init(heap.page())
+    defer flood.deinit()
+    var junk: [20000]u8 = [120u8] ** 20000
+    let all: []u8 = &junk
+    flood.feed("0123456789abcdefghij")?
+    match flood.feed(all) {
+        Err(e) => fmt("flood: {}\n", e).write_to(w)?,
+        Ok(_) => fmt("flood: accepted\n").write_to(w)?,
+    }
+    fmt("bound: {}\n", Text.BUFFER_MAX).write_to(w)?
+
+    // Steady state: the same frames through a stack that has only a fixed buffer.
+    var space: [65536]u8 = [0u8] ** 65536
+    var fixed = heap.FixedBuffer.init(&mut space)
+    var st = Text.init(fixed.allocator())
+    defer st.deinit()
+    var rd = Text.init(fixed.allocator())
+    defer rd.deinit()
+    for _ in 0..50 { cycle(&mut st, &mut rd)? }
+    let warm = fixed.used()
+    for _ in 0..2000 { cycle(&mut st, &mut rd)? }
+    fmt("steady: 50 frames used {}, 2000 more used {}\n", warm, fixed.used() -% warm).write_to(w)?
+    Ok()
+}
+
+// One frame written, moved to the reader, read, and the output taken.
+fn cycle(tx: &mut Text, rx: &mut Text) !void {
+    tx.write_frame("hello world")?
+    tx.drain_to(rx)?
+    match rx.next()? {
+        Some(_) => {},
+        None => return Err(pipe.Error.Io(io.IoError.Short)),
+    }
+    Ok()
+}

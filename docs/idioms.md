@@ -1240,6 +1240,20 @@ freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `p
 *Why:* an accessor borrows all of `self`, so it cannot be used next to any other field of the same value, and it is
 a function per field that says nothing a `pub mut` does not.
 
+### A8. A wire protocol is a declared `pipe.Stack`; a protocol switch is `upgrade_to`
+
+*Look for:* hand-written read-ahead buffers with `drop_front` copies, `consume_output` shuffles, a `phase` field that
+decides which parser reads the buffer, and the same cipher or compression flag checked in three places.
+
+*Write:* declare the layers once (`pipe.Stack(struct { pub cipher: pipe.Switch(C), pub framing: pipe.Framed(P, F),
+pub codec: pipe.Codec(P) })`, or `pipe.Lines` / `pipe.Delimited` / `pipe.Datagrams` for text and datagram
+protocols), read with `next()` / `read(E)`, write with `write_frame` / `write(P, &p)`.  When a message changes the
+protocol, enable the layer (`enable_key`) or, for a new framer, build the next stack and `old.upgrade_to(New, &mut new)?`:
+the unread bytes and the unsent output move over in order (D-2192).
+
+*Why:* the stack owns the buffers, the bounds and the order of layers (checked at compile time), and the switch is
+one call at a frame boundary, instead of every parser re-deriving where the stream stands.
+
 ---
 
 ## 11. Arithmetic and proofs
@@ -1415,6 +1429,7 @@ only for loop indexes and the parameters of tiny closures.
 | A5 | return values; buffers only to save allocations | |
 | A6 | option structs / enums, not `bool` positions | |
 | A7 | `pub mut` for shared state, methods for invariants | |
+| A8 | wire protocol = declared `pipe.Stack`; protocol switch = `upgrade_to` | |
 | N1 | plain operators where proven; `+%` with a reason | |
 | N2 | prove indexes by structure | |
 | T1 | test blocks with `expect_eq` / `expect_err` | |

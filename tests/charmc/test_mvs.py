@@ -9,8 +9,10 @@ network), a private package cache, every call under a timeout.
 from __future__ import annotations
 
 import os
+import pty
 import random
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -42,8 +44,19 @@ class MvsCase(unittest.TestCase):
     def tearDown(self) -> None:
         gitrepo.rmtree_force(self.tmp)
 
-    def charmi(self, *args: str, cwd: str | None = None, path_dir: str | None = None) -> subprocess.CompletedProcess:
+    def charmi(
+        self,
+        *args: str,
+        cwd: str | None = None,
+        path_dir: str | None = None,
+        allow_file: bool = True,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
         env = dict(os.environ)
+        env.pop("CHARMI_ALLOW_HOSTS", None)
+        if allow_file:  # the remotes of these tests are file: URLs, which a dependency's manifest may not name by default
+            env["CHARMI_ALLOW_HOSTS"] = "file"
+        env.update(extra_env or {})
         env["HOME"] = self.home
         env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
         if not os.path.exists(os.path.join(self.home, ".gitconfig")):  # a test that plants one wants git to see it
@@ -82,6 +95,11 @@ class MvsCase(unittest.TestCase):
         with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
             f.write("pub fn main() i32 { 0 }\n")
         return d
+
+    @staticmethod
+    def read(path: str) -> str:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
 
     def lock_tags(self, app: str) -> dict[str, str]:
         """{package: tag} of the app's charmi.lock."""
@@ -267,6 +285,22 @@ class LockTests(MvsCase):
         self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})  # newest of the same major, never v2
         self.assertIn("Updating http v1.0.0", r.stderr)
         self.assertIn("-> v1.2.0", r.stderr)
+
+    def test_update_dry_run_reports_and_writes_nothing(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        before = self.read(os.path.join(app, "charmi.lock"))
+        repo.commit({"NEWS": "1"}, "1.2", "v1.2.0")
+        repo.push()
+        r = self.charmi("update", "--dry-run", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Updating http v1.0.0", r.stderr)
+        self.assertIn("v1.2.0", r.stderr)
+        self.assertIn("dry run: `charmi.lock` was not written", r.stdout)
+        self.assertEqual(self.read(os.path.join(app, "charmi.lock")), before)
+        self.assertEqual(self.charmi("update", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})
 
     def test_a_moved_tag_warns_and_the_lock_wins(self) -> None:
         repo = self.package("http", {"v1.0.0": {}})
@@ -562,3 +596,215 @@ class ReviewFixTests(MvsCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class HostPolicyTests(MvsCase):
+    """D-2172: a manifest read from a tag cannot send charmi to this machine or a private network by itself."""
+
+    def chain(self) -> str:
+        self.package("lib", {"v1.0.0": {}})
+        self.package("a", {"v1.0.0": {"lib": self.req("lib", "v1.0.0")}})
+        return self.app({"a": self.req("a", "v1.0.0")})
+
+    def test_a_dependency_naming_a_file_repository_is_refused(self) -> None:
+        app = self.chain()
+        r = self.charmi("fetch", cwd=app, allow_file=False, extra_env={"CHARMI_ALLOW_HOSTS": ""})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D022]", r.stderr)
+        self.assertIn("`app -> a -> lib` asks for `file://", r.stderr)
+        self.assertIn("a repository on this machine or a private network (`file`)", r.stderr)
+        self.assertIn("--allow-host file", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
+
+    def test_the_repository_the_user_names_is_never_refused(self) -> None:
+        self.package("a", {"v1.0.0": {}})
+        app = self.app({"a": self.req("a", "v1.0.0")})
+        r = self.charmi("fetch", cwd=app, allow_file=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_flag_and_the_variable_allow_a_host(self) -> None:
+        app = self.chain()
+        r = self.charmi("fetch", "--allow-host", "file", cwd=app, allow_file=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"a": "v1.0.0", "lib": "v1.0.0"})
+        os.remove(os.path.join(app, "charmi.lock"))
+        r = self.charmi("fetch", cwd=app, allow_file=False, extra_env={"CHARMI_ALLOW_HOSTS": "other.example, FILE"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.charmi("fetch", "--allow-host=other", cwd=app, allow_file=False)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D022]", r.stderr)
+
+    def test_a_pinned_dependency_of_a_dependency_is_checked_too(self) -> None:
+        # `a`'s manifest names `lib` in the table form (a tag): the same policy
+        lib = self.package("lib", {"v1.0.0": {}})
+        a = gitrepo.Repo(self.repos, "a")
+        a.commit({"charmi.toml": f'[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nlib = {{ git = "{lib.url}", tag = "v1.0.0" }}\n',
+                  "src/a.charmi": "pub fn f() i32 { 0 }\n"}, "v1.0.0", "v1.0.0")
+        a.push()
+        self.remotes["a"] = a
+        app = self.app({"a": self.req("a", "v1.0.0")})
+        r = self.charmi("fetch", cwd=app, allow_file=False)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D022]", r.stderr)
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class RedactionTests(MvsCase):
+    def test_a_password_in_a_url_is_not_printed(self) -> None:
+        # nothing listens on port 9: git fails at once and its message holds the URL the user wrote
+        app = self.app({"http": "https://bob:hunter2@127.0.0.1:9/foo/http.git@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("https://bob:***@127.0.0.1:9/foo/http.git", r.stderr)
+        self.assertNotIn("hunter2", r.stderr + r.stdout)
+        self.assertNotIn("hunter2", self.cache_listing())
+
+    def test_the_excerpt_keeps_the_carets_under_the_masked_line(self) -> None:
+        app = self.app({"http": "https://bob:hunter2@127.0.0.1:9/foo/http.git@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        lines = r.stderr.splitlines()
+        i = next(k for k, l in enumerate(lines) if l.startswith("5 | http = "))
+        self.assertIn("bob:*******@", lines[i])  # one `*` per hidden byte: the columns do not move
+        self.assertEqual(len(lines[i + 1].split("^")[0]), len("5 | "))
+        self.assertEqual(lines[i + 1].count("^"), len(lines[i]) - len("5 | "))
+
+    def test_a_source_file_is_not_redacted(self) -> None:
+        app = self.app({})
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write('pub fn main() i32 { let u: i32 = "https://bob:pw@h/x"\n 0 }\n')
+        r = self.charmi("check", cwd=app)
+        self.assertIn("bob:pw@h", r.stderr + r.stdout)
+
+    def test_a_token_in_a_url_is_not_printed(self) -> None:
+        app = self.app({"http": "https://ghp_SECRETTOKEN@127.0.0.1:9/foo/http.git@v1.0"})
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("SECRETTOKEN", r.stderr + r.stdout)
+        self.assertIn("https://***@127.0.0.1:9", r.stderr)
+
+    def cache_listing(self) -> str:
+        out = []
+        for base, dirs, files in os.walk(self.home):
+            out.extend(os.path.join(base, n) for n in dirs + files)
+        return "\n".join(out)
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class GitTimeoutTests(MvsCase):
+    """D-2170: a git call that never ends is killed after `CHARMI_GIT_TIMEOUT` seconds (a hang-stopper: the test's
+    fake git never returns on its own, so the only way the call ends is the limit)."""
+
+    def fake_git(self, body: str) -> str:
+        d = os.path.join(self.tmp, "fakegit")
+        os.makedirs(d, exist_ok=True)
+        script = os.path.join(d, "git")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
+        return d
+
+    def test_a_hung_git_is_stopped_with_a_message(self) -> None:
+        d = self.fake_git("exec sleep 3600\n")
+        app = self.app({"http": "file://" + os.path.join(self.tmp, "x.git") + "@v1.0"})
+        r = self.charmi("fetch", cwd=app, path_dir=d, extra_env={"CHARMI_GIT_TIMEOUT": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("did not finish in 1 s and was stopped", r.stderr)
+        self.assertIn("CHARMI_GIT_TIMEOUT", r.stderr)
+
+    def test_the_helpers_of_a_stopped_git_die_with_it(self) -> None:
+        # The fake git opens a FIFO for writing, starts a helper that keeps it open and then hangs itself.  The
+        # test's read end sees EOF only once every holder is gone: the group kill must take the helper too.
+        fifo = os.path.join(self.tmp, "alive")
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            d = self.fake_git(f"exec 9>{fifo}\nsleep 3600 &\nexec sleep 3600\n")
+            app = self.app({"http": "file://" + os.path.join(self.tmp, "x.git") + "@v1.0"})
+            r = self.charmi("fetch", cwd=app, path_dir=d, extra_env={"CHARMI_GIT_TIMEOUT": "1"})
+            self.assertIn("did not finish in 1 s", r.stderr)
+            ready, _, _ = select.select([reader], [], [], 60.0)  # a hang-stopper: EOF comes when the helper is gone
+            self.assertTrue(ready, "the helper of the stopped git is still running")
+            self.assertEqual(os.read(reader, 1), b"")
+        finally:
+            os.close(reader)
+
+    def test_ctrl_c_on_a_terminal_takes_git_and_its_helper_with_it(self) -> None:
+        # On a terminal git stays in charmi's process group, so the terminal's SIGINT reaches it and its helper: the
+        # test types ^C into a pty once the fake git said it is up, and waits for the helper's FIFO to reach EOF.
+        alive = os.path.join(self.tmp, "alive")
+        up = os.path.join(self.tmp, "up")
+        os.mkfifo(alive)
+        os.mkfifo(up)
+        alive_r = os.open(alive, os.O_RDONLY | os.O_NONBLOCK)
+        up_r = os.open(up, os.O_RDONLY | os.O_NONBLOCK)
+        d = self.fake_git(f"exec 9>{alive}\nsleep 3600 &\necho up > {up}\nexec sleep 3600\n")
+        app = self.app({"http": "file://" + os.path.join(self.tmp, "x.git") + "@v1.0"})
+        env = dict(os.environ, HOME=self.home, XDG_CACHE_HOME=os.path.join(self.home, ".cache"),
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", CHARMI_ALLOW_HOSTS="file")
+        env["PATH"] = d + os.pathsep + env.get("PATH", "")
+        pid, master = pty.fork()
+        if pid == 0:  # the child: a terminal is its stdin, stdout and stderr
+            os.chdir(app)
+            os.execve(_compiler.command()[0], [_compiler.command()[0], "fetch"], env)
+        try:
+            ready, _, _ = select.select([up_r], [], [], 120.0)  # a hang-stopper
+            self.assertTrue(ready, "the fake git never started")
+            os.write(master, b"\x03")
+            ready, _, _ = select.select([alive_r], [], [], 60.0)  # EOF: every holder of the FIFO is gone
+            self.assertTrue(ready, "git or its helper survived the interrupt")
+            self.assertEqual(os.read(alive_r, 1), b"")
+        finally:
+            os.close(alive_r)
+            os.close(up_r)
+            os.close(master)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+    def test_a_chatty_git_that_fails_still_reports_its_error(self) -> None:
+        # both pipes are read together: 200 KB on stderr (more than a pipe holds) before the exit status
+        d = self.fake_git("head -c 200000 /dev/zero | tr '\\0' 'x' >&2\necho; echo 'fatal: no such thing' >&2\nexit 128\n")
+        app = self.app({"http": "file://" + os.path.join(self.tmp, "x.git") + "@v1.0"})
+        r = self.charmi("fetch", cwd=app, path_dir=d)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no such thing", r.stderr)
+        self.assertNotIn("did not finish", r.stderr)
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class WorkspaceSeedTests(MvsCase):
+    """D-2173: the workspace's members ask for their requirements too, so the shared lock does not depend on which
+    member is fetched."""
+
+    def workspace(self, a_req: dict[str, str], b_req: dict[str, str]) -> str:
+        root = os.path.join(self.work, "ws")
+        for name, reqs in (("a", a_req), ("b", b_req)):
+            d = os.path.join(root, name)
+            os.makedirs(os.path.join(d, "src"), exist_ok=True)
+            deps = "".join(f'{k} = "{v}"\n' for k, v in reqs.items())
+            with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(f'[package]\nname = "{name}"\n\n[dependencies]\n{deps}')
+            with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn main() i32 { 0 }\n")
+        with open(os.path.join(root, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[workspace]\nmembers = ["a", "b"]\n')
+        return root
+
+    def test_a_member_gets_the_highest_minimum_of_all_members(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v1.2.0": {}, "v1.4.0": {}})
+        root = self.workspace({"http": self.req("http", "v1.0")}, {"http": self.req("http", "v1.2")})
+        r = self.charmi("fetch", cwd=os.path.join(root, "a"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(root), {"http": "v1.2.0"})  # a alone would have taken v1.0.0
+
+    def test_a_member_requirement_that_needs_another_major_is_reported(self) -> None:
+        self.package("http", {"v1.0.0": {}, "v2.0.0": {}})
+        root = self.workspace({"http": self.req("http", "v1.0")}, {"http": self.req("http", "v2.0")})
+        r = self.charmi("fetch", cwd=os.path.join(root, "a"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D016]", r.stderr)
+        self.assertIn("`b -> http` needs v2.0", r.stderr)

@@ -13,6 +13,7 @@
 
 import ast
 import ast.Kind
+import build_options
 import ct.value
 import diagnostics
 import diagnostics.Abort
@@ -31,6 +32,7 @@ import ids
 import ids.NodeId
 import ids.SymId
 import ids.TypeId
+import project
 import reflect as rf
 import resolve
 import resolve.SymKind
@@ -87,7 +89,8 @@ const RtSpec = struct {
 /// The intrinsics called in run-time code (phase 5b): each is checked by
 /// `check_runtime_intrinsic` against its fixed signature and lowered to
 /// `cir.Intrinsic` (`hir.HIntrinsicCall`).
-const RUNTIME_INTRINSICS: [49]RtSpec = [
+const RUNTIME_INTRINSICS: [50]RtSpec = [
+    RtSpec { name: "build.option", is_unsafe: false, params: ["T", "name", "", "", "", ""], n: 2 },
     RtSpec { name: "mem.leak", is_unsafe: true, params: ["T", "x", "", "", "", ""], n: 2 },
     RtSpec { name: "mem.uninit", is_unsafe: true, params: ["T", "", "", "", "", ""], n: 1 },
     RtSpec { name: "mem.copy", is_unsafe: true, params: ["T", "dst", "src", "n", "", ""], n: 4 },
@@ -237,7 +240,7 @@ const NO4: [4][]u8 = ["", "", "", ""]
 
 /// The intrinsics of std.target, std.arch (and std.arch.x86 /
 /// std.arch.aarch64) and std.hint (phase 5.3, spec 3.6, D-326).
-const TYPED_INTRINSICS: [25]TypedSpec = [
+const TYPED_INTRINSICS: [26]TypedSpec = [
     TypedSpec {
         name: "target.arch",
         is_unsafe: false,
@@ -278,6 +281,14 @@ const TYPED_INTRINSICS: [25]TypedSpec = [
         types: NO4,
         n: 0,
         ret: "[]u8"
+    },
+    TypedSpec {
+        name: "build.profile",
+        is_unsafe: false,
+        params: NO4,
+        types: NO4,
+        n: 0,
+        ret: "u8"
     },
     TypedSpec {
         name: "target.is_static",
@@ -1265,6 +1276,7 @@ fn runtime_in(
         targ = Some(t)
         k = 1
     }
+    if name == "build.option" { return build_option(ck, bc, c, sp, targ?) }
     var ok = true
     var ret: TypeId = types.VOID
     if name == "mem.leak" {
@@ -1557,6 +1569,16 @@ fn typed_in(
                 if name == "build.package_name" { pk.name } else { pk.version },
             )
         },
+        "build.profile" => {
+            let raw: u64 = if ck.v.opt_level == 0 {
+                0
+            } else if ck.v.opt_level == project.OPT_SIZE {
+                2
+            } else {
+                1
+            }
+            return int_lit(ck, types.U8, sp, raw as u128)  // D-2155
+        },
         "build.feature" => {
             let a0 = arg_at(ck, c, 0)?
             let st = ck.ts.slice(types.U8, false)?
@@ -1706,7 +1728,8 @@ fn build_package(ck: &Checker, sp: Span) state.EmbedPkg {
         declared: EMPTY,
         has_manifest: false,
         off: false,
-        off_feature: EMPTY
+        off_feature: EMPTY,
+        options: EMPTY
     }
     let m = embed_check.module_of_file(ck, sp.file)
     let ms = ck.res.mods.get(m as usize) ?? return none
@@ -1757,6 +1780,186 @@ fn build_feature(ck: &mut Checker, sp: Span, argsp: Span, fname: []u8) Abort!Exp
         )?
     }
     expr.error(ck, features.CODE, m, Some(argsp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
+    err_expr(ck, sp)
+}
+
+// `std.build.option(T, "name")` at `sp` (D-2151): the value of the calling
+// package's `[options]` entry (its default, or what `--option` set), as a
+// constant of type `T`.  An undeclared name, a `T` that is not the option's
+// type and a number that does not fit `T` are D023.
+fn build_option(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: ast.Call,
+    sp: Span,
+    tt: TypeId,
+) Abort!ExprId {
+    var fb = List(u8).init(ck.alloc)
+    defer fb.deinit()
+    let a0 = arg_at(ck, c, 0)?
+    let a1 = arg_at(ck, c, 1)?
+    let st = ck.ts.slice(types.U8, false)?
+    let what = txt(ck, "option name")?
+    let h = comptime_arg_value(ck, bc, a1, st, what)?
+    if core.is_err(hty(ck, h)) { return err_expr(ck, sp) }
+    if not lit_bytes(ck, h, &mut fb)? { return Err(Abort.Internal) }
+    let namesp = hspan(ck, h)
+    let tsp = node_span(ck, a0)
+    let pk = build_package(ck, sp)
+    var enc = List(u8).init(ck.alloc)
+    defer enc.deinit()
+    enc.extend_from_slice(ck.ds.get_text(pk.options))?
+    let oname = fb.as_slice()
+    let found = match build_options.find(enc.as_slice(), oname) {
+        Some(f) => f,
+        None => {
+            let example: []u8 = if tt == types.BOOL {
+                "false"
+            } else if tt == st {
+                "\"\""
+            } else {
+                "0"
+            }
+            return option_undeclared(ck, sp, namesp, pk, enc.as_slice(), oname, example)
+        },
+    }
+    let (kind, value) = found
+    let ok_type = match kind {
+        project.OptionKind.Bool => tt == types.BOOL,
+        project.OptionKind.Int => types.is_integer(&ck.ts, tt),
+        project.OptionKind.Str => tt == st,
+    }
+    if not ok_type { return option_wrong_type(ck, sp, tsp, oname, kind, tt) }
+    match kind {
+        project.OptionKind.Bool => return bool_lit(ck, sp, value == "true"),
+        project.OptionKind.Str => {
+            let t = txt(ck, value)?
+            return str_result(ck, bc, sp, t)
+        },
+        project.OptionKind.Int => {
+            let v = build_options.parse_int(value) ?? return Err(Abort.Internal)
+            let b = types.Bound {
+                neg: v < 0,
+                mag: if v < 0 { (0 -% v).truncate(u128) } else { v.truncate(u128) }
+            }
+            if not types.bound_le(types.int_min(&ck.ts, tt), b) or
+                not types.bound_le(b, types.int_max(&ck.ts, tt)) {
+                say(ck, "option `")?
+                say(ck, oname)?
+                say(ck, "` is ")?
+                say(ck, value)?
+                say(ck, ", which does not fit `")?
+                state.say_ty(ck, tt)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = txt(ck, "too large for this type")?
+                let hp = txt(
+                    ck,
+                    "read it as a wider integer type, or change its default under `[options]` (or `--option`)",
+                )?
+                expr.error(
+                    ck,
+                    build_options.CODE,
+                    m,
+                    Some(tsp),
+                    l,
+                    &expr.NO_LABELS,
+                    &expr.NO_NOTES,
+                    Some(hp),
+                )?
+                return err_expr(ck, sp)
+            }
+            return ck.hir.add_expr(tt, sp, HExprKind.IntLit(hir.HIntLit {
+                value: hir.IntVal { neg: b.neg, mag: b.mag },
+                is_char: false
+            }))
+        },
+    }
+}
+
+// D023: `std.build.option` of a name the package's `[options]` lacks.
+fn option_undeclared(
+    ck: &mut Checker,
+    sp: Span,
+    namesp: Span,
+    pk: state.EmbedPkg,
+    enc: []u8,
+    oname: []u8,
+    example: []u8,
+) Abort!ExprId {
+    if pk.has_manifest {
+        say(ck, "option `")?
+        say(ck, oname)?
+        say(ck, "` is not declared in charmi.toml")?
+    } else {
+        say(ck, "there is no option `")?
+        say(ck, oname)?
+        say(ck, "`: this file is not in a package (no charmi.toml)")?
+    }
+    let m = take(ck)?
+    let l = txt(ck, "not in `[options]`")?
+    var names = List(u8).init(ck.alloc)
+    defer names.deinit()
+    build_options.names_of(enc, &mut names)?
+    let hp = if pk.has_manifest {
+        if names.len() == 0 {
+            say(ck, "add it under [options], e.g. `[options]` then `")?
+            say(ck, oname)?
+            say(ck, " = ")?
+            say(ck, example)?
+            say(ck, "`")?
+            take(ck)?
+        } else {
+            build_options.help_for(&mut ck.ds, names.as_slice(), oname)?
+        }
+    } else {
+        txt(
+            ck,
+            "options are declared under `[options]` in a package's charmi.toml; `charmi new NAME` makes a package",
+        )?
+    }
+    expr.error(
+        ck,
+        build_options.CODE,
+        m,
+        Some(namesp),
+        l,
+        &expr.NO_LABELS,
+        &expr.NO_NOTES,
+        Some(hp),
+    )?
+    err_expr(ck, sp)
+}
+
+// D023: `std.build.option(T, ..)` where `T` is not the option's type.
+fn option_wrong_type(
+    ck: &mut Checker,
+    sp: Span,
+    tsp: Span,
+    oname: []u8,
+    kind: project.OptionKind,
+    tt: TypeId,
+) Abort!ExprId {
+    say(ck, "option `")?
+    say(ck, oname)?
+    say(ck, "` is ")?
+    say(ck, build_options.kind_noun(kind))?
+    say(ck, " in charmi.toml, but it is read as `")?
+    state.say_ty(ck, tt)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = txt(ck, "not the option's type")?
+    say(
+        ck,
+        match kind {
+            project.OptionKind.Bool => "read it as `bool`",
+            project.OptionKind.Int => "read it as an integer type such as `u32`",
+            project.OptionKind.Str => "read it as `[]u8`",
+        },
+    )?
+    say(ck, ", or change its default under [options]")?
+    let hp = take(ck)?
+    expr.error(ck, build_options.CODE, m, Some(tsp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
     err_expr(ck, sp)
 }
 

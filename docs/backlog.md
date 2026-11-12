@@ -730,10 +730,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
   private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
   hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
-- 11s (D-1781), C011 from a key guard is reported at the `@compile_error` inside `Map` / `Set` (the user's line is in
-  the "first instantiated at" note); the checklist wants the primary span at the user's `Map(K, V)`: a charmc rule for
-  C011 raised by a type constructor's guard.  Also the `@performance` test `(u32, u32)` vs packed `u64` keys, and
-  hover on `Map((u32, u32), V)` showing the key kind (11s items 4, 5).
+- 11s (D-1781, D-2202), C011 from a key guard on a tuple / array / primitive key is reported at the `@compile_error`
+  inside `std.collections.reject_key` (the user's `Map(K, V)` is the label); a user's struct or enum key is reported at
+  its declaration.  Left: a charmc rule for C011 raised by a type constructor's guard, so the primary span is the user's
+  `Map(K, V)` for tuples too.  Hover key kind (D-2201) covers tuple, `[]u8`, array, integer and `bool` keys; a named
+  struct / enum key needs the field walk (reflection member for `key_kind`, needs a seed).
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
 - 11s, migration (item 8) partly done by lane 11s-c (see the checklist): left are the other ~80 packed keys
@@ -808,6 +809,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
+
+- From the RESP2 review (lane 11q-c, D-2210; a text protocol with decimal lengths): every type needed a custom codec.  Wanted:
+  `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
+  all need them); a public `negative` / `truncated` / `bad_value` beside `too_long` (document `too_long`; `fault` is private,
+  `invalid` prints "invalid value -2"); no way to decode a `[]T` list or recurse with a depth limit (`@recursive` needs a
+  `StackExhausted` error, conflicting with `wire.Error`: add `Error.TooDeep`); a custom `wire_encode` must end in a bare
+  `out.raw(..)` (an `Ok()` tail gives T001); a `Protocol.prefix = .Decimal` text length.
 
 - From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
   * Bit fields (`.bits(n)`): examples/dns `Flags` (QR, opcode, AA, TC, RD, RA, RCODE in one u16) and examples/websocket
@@ -921,12 +929,9 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 ## 12f features (D-2042..D-2046) left for unit 2 (2026-11-11)
 
 - **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The flag hint's list (`LONG_FLAGS` in cli.charmi) is a hand-written copy of the parser's flags (the parser is an if-chain, not a table): [open] make the parser table-driven.  The off dependency's files are still loaded and checked (cost, not correctness): [open]; examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open] needs it as a package.
-- **[open] `[options]` and `std.build.option(T, "name")`** (checklist items 2, 6): typed per-build values with a default in
-  the manifest, `--option NAME=VALUE` (spelling to decide), `error: option `max_players` is not declared in
-  charmi.toml` + `= help: add it under [options]`; the build cache keys the values.  The intrinsic needs a type
-  argument (`comptime T: type`), unlike `build.feature`.
-- **`std.build.profile()`** exposes the profile's settings (opt level, debug), not its name (D-2043): the cache keys
-  settings (12d), so a name would split entries for nothing.
+- **`[options]`, `std.build.option(T, "name")`, `profile()`: phase A done (lane 12f-u2, D-2151..D-2156)**; [open] phase B: the
+  declarations in std/build.charmi (text in D-2152) after the seed is refreshed on the phase A master commit, then
+  tests/charmc/test_options.py can drop its stand-in std (`STD_ADDITION`) and the corpus case's std/build.charmi.
 - **A disabled optional dependency is still mounted** (unit 1 resolves and fetches it like any dependency; only its
   features depend on `dep:`).  Planned rule (D-2047, unit 2): its `import` resolves, but every use outside an untaken
   `comptime if build.feature(..)` branch is an error naming the feature that turns it on; no `@cfg` needed.  This is
@@ -938,8 +943,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   manifest read, about one TOML parse per package per analysis).
 - **Weak dependency features** (Cargo's `serde?/derive`, turn on a feature of an optional dependency only if something
   else built it): not in v0; the explicit `dep:` plus `features = [..]` on the entry covers the common case.
-- **A corpus case with `--features`** (tests/run sidecar): the harness has no per-case flags file for package
-  features; tests/charmc/test_features.py covers the behaviour (record: needs a harness change).
+- **A corpus case with `--features`**: done, the `charmc.flags` sidecar (D-2156, tests/run/features_flags_sidecar).
 ## Phase 12l: remote build cache (units 1 and 2 landed; D-2090..D-2093, D-2130..D-2132)
 
 - **Parallel prefetch** of a `build` entry's `obj` (and 12b's `check`) entries once the `build` entry is fetched, and
@@ -989,3 +993,11 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - A tuple parameter gives C011 (the stray C012 is fixed).
 - Shrinking is a hill climb: `xs` of bytes summing to at least 1000 can stop at 6 elements instead of 4 (no pass moves value between elements).
 - Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.
+
+## std.pipe unit 6 leftovers (lane 11y-u5, D-2192)
+
+- LSP hover on a `pipe.Stack(..)` type (or a const bound to one) should list its layers by level (bytes / framer / frames /
+  messages); needs a type-level hover provider that reads the instance's `L.fields`.
+- `pipe.upgrade` is one-way between two stacks; a protocol that falls back (WebSocket close back to HTTP keep-alive) builds a
+  third stack.  A scanning framer for a length-in-the-header protocol (WebSocket) is a user type: std ships none.
+- Switching a framer inside one stack (a runtime-variant stack) was rejected for now (D-2192 item 4).
