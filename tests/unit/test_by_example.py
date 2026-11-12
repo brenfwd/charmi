@@ -1,10 +1,15 @@
 """docs/by-example: every page's program compiles, runs and prints what the page shows.
 
-Each page ``docs/by-example/NN-topic.md`` shows ``NN-topic.charmi`` in its first ```` ```charmi ```` block and the
-output in a ```` ```console ```` block whose first line is the command, ``$ charmi run NN-topic.charmi`` (optionally
-``-- ARGS``) or ``$ charmi test NN-topic.charmi`` or ``$ charmi bench NN-topic.charmi --list`` (benchmark times vary, so only
-the list is checked).  The test checks that the block equals the file, runs the command
-in a fresh directory holding a copy of the file, and compares stdout with the rest of the console block.
+A single-file page ``docs/by-example/NN-topic.md`` shows ``NN-topic.charmi`` in its first ```` ```charmi ```` block.
+A package page (several modules, ``charmi.toml``, embedded data) is a directory ``NN-topic/`` beside ``NN-topic.md``:
+every file of the package is shown in a block (``charmi``, ``toml``, ``text``, ``html`` ...) whose first line before the
+fence is the file's path in backticks, e.g. `` `src/main.charmi` ``; the blocks must equal the files and show all of them.
+
+Each ```` ```console ```` block starts with the command, which is run on a copy of the program in a fresh directory:
+``$ charmi run NN-topic.charmi`` (optionally ``--target wasm32-wasi``, ``-- ARGS``), ``$ charmi test NN-topic.charmi`` or
+``$ charmi bench NN-topic.charmi --list`` (benchmark times vary, so only the list is checked); for a package page
+``$ charmi run`` or ``$ charmi test``.  The rest of the block is stdout.  A ``wasm32-wasi`` command needs the WASI SDK
+(the page is skipped without it) and runs under wasmtime, or under bootstrap/wasm.c when there is none.
 
 After editing a program, refresh its page with
 ``uv run python -m tests.unit.test_by_example --update [NN-topic ...]`` and read the diff.
@@ -24,28 +29,70 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import compiler  # noqa: E402
+from tests.unit import test_wasm  # noqa: E402  (the WASI SDK and interpreter helpers)
 
 DIR = os.path.join(ROOT, "docs", "by-example")
 CODE = re.compile(r"^(```+)charmi\n(.*?)^\1\n", re.S | re.M)  # four backticks when the code holds three
+FILE_BLOCK = re.compile(r"^`([^`\n]+)`\n(```+)(\w*)\n(.*?)^\2\n", re.S | re.M)  # a package file under its path
 CONSOLE = re.compile(r"```console\n\$ (charmi [^\n]*)\n(.*?)```\n", re.S)
 TIMEOUT = 300
+WASM_TARGET = "wasm32-wasi"
+
+
+def is_package(name: str) -> bool:
+    return os.path.isfile(os.path.join(DIR, name, "charmi.toml"))
 
 
 def programs() -> list[str]:
-    return sorted(f[:-len(".charmi")] for f in os.listdir(DIR) if re.match(r"\d\d-.*\.charmi$", f))
+    """Every page's name: a `NN-topic.charmi` file or a `NN-topic/` package directory."""
+    names = set()
+    for f in os.listdir(DIR):
+        if re.match(r"\d\d-.*\.charmi$", f):
+            names.add(f[:-len(".charmi")])
+        elif re.match(r"\d\d-", f) and is_package(f):
+            names.add(f)
+    return sorted(names)
+
+
+def package_files(name: str) -> list[str]:
+    """The package's files as `/`-separated paths below its directory, sorted (build output left out)."""
+    root = os.path.join(DIR, name)
+    out = []
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != "target"]
+        out += [os.path.relpath(os.path.join(base, f), root).replace(os.sep, "/") for f in files]
+    return sorted(out)
+
+
+def command_ok(name: str, words: list[str]) -> bool:
+    if is_package(name):
+        return words[:1] == ["charmi"] and words[1:] in (["run"], ["test"])
+    if words[:1] != ["charmi"] or len(words) < 3 or words[2] != name + ".charmi":
+        return False
+    return words[1] in ("run", "test") or words[1:] == ["bench", name + ".charmi", "--list"]
+
+
+def wasm_env(env: dict[str, str]) -> None:
+    """A `charmi run --target wasm32-wasi` needs a WASI runtime: wasmtime, else the bootstrap's interpreter."""
+    if "CHARMI_WASM_RUNNER" not in env and shutil.which("wasmtime") is None:
+        env["CHARMI_WASM_RUNNER"] = test_wasm.interpreter()
 
 
 def run_page(name: str, command: str) -> subprocess.CompletedProcess:
     """Runs the page's `charmi ...` command on a copy of its program in a fresh directory."""
     words = shlex.split(command)
-    ok = words[:1] == ["charmi"] and len(words) >= 3 and words[2] == name + ".charmi"
-    ok = ok and (words[1] in ("run", "test") or words[1:] == ["bench", name + ".charmi", "--list"])
-    if not ok:
+    if not command_ok(name, words):
         raise ValueError(f"{name}: unsupported command `{command}`")
     tmp = tempfile.mkdtemp(prefix="by-example-")
     try:
-        shutil.copy(os.path.join(DIR, name + ".charmi"), tmp)
+        if is_package(name):
+            shutil.copytree(os.path.join(DIR, name), tmp, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("target"))
+        else:
+            shutil.copy(os.path.join(DIR, name + ".charmi"), tmp)
         env = dict(os.environ, CHARMI_STDLIB=os.path.join(ROOT, "std"))
+        if WASM_TARGET in words:
+            wasm_env(env)
         return subprocess.run(compiler.command() + words[1:], cwd=tmp, capture_output=True, text=True,
                               timeout=TIMEOUT, env=env)
     finally:
@@ -57,11 +104,31 @@ def read(path: str) -> str:
         return f.read()
 
 
+def fence(text: str) -> str:
+    return "````" if "```" in text else "```"  # four backticks when the code holds three
+
+
 class ByExample(unittest.TestCase):
     def test_index_lists_every_page(self):
         index = read(os.path.join(DIR, "README.md"))
         for name in programs():
             self.assertIn(f"({name}.md)", index, f"README.md does not link {name}.md")
+
+    def check_code(self, name: str, page: str) -> None:
+        if not is_package(name):
+            code = CODE.search(page)
+            self.assertIsNotNone(code, f"{name}.md has no ```charmi block")
+            self.assertEqual(code.group(2), read(os.path.join(DIR, name + ".charmi")),
+                             f"{name}.md's code differs from {name}.charmi (run with --update)")
+            return
+        shown = {}
+        for m in FILE_BLOCK.finditer(page):
+            self.assertNotIn(m.group(1), shown, f"{name}.md shows {m.group(1)} twice")
+            shown[m.group(1)] = m.group(4)
+        self.assertEqual(sorted(shown), package_files(name), f"{name}.md must show every file of {name}/")
+        for path, text in shown.items():
+            self.assertEqual(text, read(os.path.join(DIR, name, path)),
+                             f"{name}.md's `{path}` differs from the file (run with --update)")
 
     def test_pages(self):
         names = programs()
@@ -69,34 +136,43 @@ class ByExample(unittest.TestCase):
         for name in names:
             with self.subTest(page=name):
                 page = read(os.path.join(DIR, name + ".md"))
-                code = CODE.search(page)
-                self.assertIsNotNone(code, f"{name}.md has no ```charmi block")
-                self.assertEqual(code.group(2), read(os.path.join(DIR, name + ".charmi")),
-                                 f"{name}.md's code differs from {name}.charmi (run with --update)")
-                out = CONSOLE.search(page)
-                self.assertIsNotNone(out, f"{name}.md has no ```console block")
-                proc = run_page(name, out.group(1))
-                self.assertEqual(proc.returncode, 0, f"{name}: exit {proc.returncode}\n{proc.stderr}")
-                self.assertEqual(proc.stdout, out.group(2), f"{name}: output differs from the page")
+                self.check_code(name, page)
+                consoles = list(CONSOLE.finditer(page))
+                self.assertTrue(consoles, f"{name}.md has no ```console block")
+                for out in consoles:
+                    if WASM_TARGET in out.group(1) and test_wasm.sdk() is None:
+                        self.skipTest("no WASI SDK (install it with `uv run python tools/wasi_sdk.py`)")
+                    proc = run_page(name, out.group(1))
+                    self.assertEqual(proc.returncode, 0, f"{name}: exit {proc.returncode}\n{proc.stderr}")
+                    self.assertEqual(proc.stdout, out.group(2), f"{name}: output of `{out.group(1)}` differs from the page")
 
 
 def update(names: list[str]) -> None:
     for name in names or programs():
         path = os.path.join(DIR, name + ".md")
         page = read(path)
-        src = read(os.path.join(DIR, name + ".charmi"))
-        fence = "````" if "```" in src else "```"
-        page = CODE.sub(lambda _m: fence + "charmi\n" + src + fence + "\n", page, count=1)
-        m = CONSOLE.search(page)
-        if m is None:
+        if is_package(name):
+            def show(m):
+                text = read(os.path.join(DIR, name, m.group(1)))
+                f = fence(text)
+                return f"`{m.group(1)}`\n{f}{m.group(3)}\n{text}{f}\n"
+            page = FILE_BLOCK.sub(show, page)
+        else:
+            src = read(os.path.join(DIR, name + ".charmi"))
+            f = fence(src)
+            page = CODE.sub(lambda _m: f + "charmi\n" + src + f + "\n", page, count=1)
+
+        def run(m):
+            proc = run_page(name, m.group(1))
+            if proc.returncode != 0:
+                print(f"{name}: exit {proc.returncode}\n{proc.stdout}{proc.stderr}", file=sys.stderr)
+            return f"```console\n$ {m.group(1)}\n{proc.stdout}```\n"
+        if CONSOLE.search(page) is None:
             print(f"{name}: no console block", file=sys.stderr)
             continue
-        proc = run_page(name, m.group(1))
-        if proc.returncode != 0:
-            print(f"{name}: exit {proc.returncode}\n{proc.stdout}{proc.stderr}", file=sys.stderr)
-        page = page[:m.start(2)] + proc.stdout + page[m.end(2):]
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(page)
+        page = CONSOLE.sub(run, page)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(page)
         print(f"{name}: updated")
 
 

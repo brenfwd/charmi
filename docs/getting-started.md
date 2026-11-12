@@ -308,7 +308,7 @@ records which compiler build a workspace expects ([llm.md](llm.md) section 13).
 ## 10. Where to go next
 
 - [Charmi by Example](by-example/README.md): one short, runnable program per feature, from values to
-  networking.
+  networking, and on to time, hashing, crypto, compression, SIMD, packages, embedded files and WebAssembly.
 - [docs/llm.md](llm.md): a dense reference of the whole language, its rules and its error codes, with
   Rust and Zig equivalents.
 - [docs/idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.

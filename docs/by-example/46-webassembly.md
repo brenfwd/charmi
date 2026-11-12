@@ -1,0 +1,50 @@
+# 46. WebAssembly
+
+`--target wasm32-wasi` builds a WASI preview 1 module that any WASI runtime runs. `charmi run --target
+wasm32-wasi` builds it and runs it under `wasmtime` (or the command in `$CHARMI_WASM_RUNNER`). The link needs the
+WASI SDK once: `uv run python tools/wasi_sdk.py` in a Charmi checkout installs it.
+
+```charmi
+import std.io
+import std.target
+
+// `comptime if` picks the branch while compiling, so only the matching code is built.
+fn platform() []u8 {
+    comptime if target.is_wasi() {
+        "WebAssembly (WASI)"
+    } else if target.is_linux() {
+        "Linux"
+    } else {
+        "another OS"
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    io.println(&mut out, "hello from {}", platform())?
+    let args = env.args()
+    io.println(&mut out, "arguments: {}", args.len())?
+    Ok()
+}
+```
+
+```console
+$ charmi run 46-webassembly.charmi --target wasm32-wasi -- one two
+hello from WebAssembly (WASI)
+arguments: 3
+```
+
+To keep the module, `charmi build 46-webassembly.charmi --target wasm32-wasi -o hello.wasm` writes it, and
+`wasmtime run hello.wasm` runs it.
+
+- `comptime if target.is_wasi() { .. }` selects code while compiling, so the other branch is never built. The
+  same program runs natively and as wasm; the output above says which it was.
+- Pointers are 4 bytes, but `usize` stays 64 bits.
+- A file path works only under a directory the runtime preopens (`wasmtime run --dir . hello.wasm`); without
+  one every open fails. Test `e.kind().is(ErrorKind.NotFound)`, not an error number: WASI's differ from Linux's.
+- Threads, sockets, `std.event`, [fibers](28-fibers.md) and `std.crypto` are not available: importing one is
+  error D005. Spawning a process fails at run time.
+- WASI preview 1 only: no components and no browser target.
+
+Previous: [Embedding files](45-embedding.md) | [Index](README.md)

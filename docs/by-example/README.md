@@ -68,13 +68,28 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 36. [Calling C](36-c-interop.md)
 37. [Unsafe code and audit](37-unsafe.md)
 
+## More of the standard library
+
+38. [Time and clocks](38-time-and-clocks.md)
+39. [Hashing](39-hashing.md)
+40. [Cryptography](40-crypto.md)
+41. [Compression](41-compression.md)
+42. [Vectors and SIMD](42-simd.md)
+43. [Event loop](43-event-loop.md)
+
+## Packages and targets
+
+44. [Packages and modules](44-packages.md) (a directory with `charmi.toml` and several files)
+45. [Embedding files](45-embedding.md) (`@embed_file` and `@embed_dir`)
+46. [WebAssembly](46-webassembly.md) (`--target wasm32-wasi`)
+
 ## More
 
 - [docs/llm.md](../llm.md): the whole language on one page, with Rust and Zig equivalents and every error code.
 - [docs/idioms.md](../idioms.md): rules for idiomatic Charmi, each with a before and after.
-- [docs/std.md](../std.md): the standard library in detail, including what these pages leave out: time and
-  clocks, compression, crypto, hashing, SIMD, embedding files (`@embed_file`), `std.event`.
-- Modules and packages (several files, `pub`, imports) are in [Getting started](../getting-started.md).
+- [docs/std.md](../std.md): the standard library in detail, including what these pages leave out (RSA,
+  ChaCha20-Poly1305, streaming compression, `std.arch` and run-time CPU dispatch, `std.pipe` layers).
+- Creating a package, dependencies and profiles are in [Getting started](../getting-started.md).
 - [docs/spec.md](../spec.md): the specification.
 - [examples/](../../examples/README.md): longer programs.
 
@@ -84,3 +99,9 @@ Write `NN-topic.charmi` and `NN-topic.md` (copy a page: a title, a short introdu
 block, a ```` ```console ```` block whose first line is `$ charmi run NN-topic.charmi`, then notes), link it
 above, and fill in the code and output with
 `uv run python -m tests.unit.test_by_example --update NN-topic`. Run `charmi fmt` on the program first.
+
+A page about a package (several modules, `charmi.toml`, embedded data files) is a directory `NN-topic/` beside
+`NN-topic.md`, and its console blocks say `$ charmi run` or `$ charmi test`. The page shows every file of the
+package, each in a fenced block under a line holding its path in backticks (see [44](44-packages.md)); the test
+checks that the blocks equal the files and that none is missing. A command with `--target wasm32-wasi` is
+skipped where the WASI SDK is not installed.
