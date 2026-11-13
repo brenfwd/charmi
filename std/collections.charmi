@@ -2471,14 +2471,18 @@ pub fn Map(comptime K: type, comptime V: type) type {
             self.rebuild(target)
         }
 
-        // Stores the absent key `k` (hash `h`) with `v`; the slot index.
-        fn insert_new(self: &mut Self, h: u64, k: K, v: V) (AllocError, K, V)!usize {
-            // A tombstone first in the probe sequence is reused without
-            // growing: the count of used slots stays the same.
-            if (self.cap == 0 or self.ctrl_of(self.free_slot(h)) != CTRL_DELETED) and
-                self.reserve(1) is Err(e) {
-                return Err((e, k, v))
+        // Ensures capacity for one new entry (no-op when a slot or tombstone
+        // is already free).
+        fn ensure_slot(self: &mut Self, h: u64) AllocError!void {
+            if self.cap == 0 or self.ctrl_of(self.free_slot(h)) != CTRL_DELETED {
+                self.reserve(1)?
             }
+            Ok()
+        }
+
+        // Writes `k` and `v` into a free slot for hash `h` (caller ensured
+        // capacity via `ensure_slot`); returns the slot index.
+        fn write_new(self: &mut Self, h: u64, k: K, v: V) usize {
             let i = self.free_slot(h)
             if self.ctrl_of(i) == CTRL_DELETED { self.tombs = self.tombs -% 1 }  // a tombstone counted
             self.set_ctrl(i, (h & 0x7f).truncate(u8))
@@ -2488,7 +2492,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
                 self.vals.at(i).write(v)
             }
             self.len = self.len +% 1  // < cap
-            Ok(i)
+            i
         }
 
         /// The value under `k`.
@@ -2518,10 +2522,9 @@ pub fn Map(comptime K: type, comptime V: type) type {
                 let old = mem.replace(unsafe { &mut *self.vals.at(i) }, v)
                 return Ok(Some((k, old)))
             }
-            match self.insert_new(h, k, v) {
-                Ok(_) => Ok(None),
-                Err(e) => Err(e),
-            }
+            if self.ensure_slot(h) is Err(e) { return Err((e, k, v)) }
+            let _ = self.write_new(h, k, v)
+            Ok(None)
         }
 
         /// Stores `v` under `k` and returns the old value; a key already
@@ -2533,20 +2536,19 @@ pub fn Map(comptime K: type, comptime V: type) type {
                     "Map.insert() cannot destroy a key or value it fails to store; use try_insert(), which hands them back",
                 )
             }
-            match self.try_insert(k, v) {
-                Ok(Some(kv)) => {
-                    let (k2, old) = kv
-                    mem.dispose(K, k2)
-                    Ok(Some(old))
-                },
-                Ok(None) => Ok(None),
-                Err(e) => {
-                    let (err, k2, v2) = e
-                    mem.dispose(K, k2)
-                    mem.dispose(V, v2)
-                    Err(err)
-                },
+            let h = hash_key(K, &k)
+            if self.find(&k, h) is Some(i) {
+                mem.dispose(K, k)
+                // SAFETY: slot `i` is full.
+                return Ok(Some(mem.replace(unsafe { &mut *self.vals.at(i) }, v)))
             }
+            if self.ensure_slot(h) is Err(e) {
+                mem.dispose(K, k)
+                mem.dispose(V, v)
+                return Err(e)
+            }
+            let _ = self.write_new(h, k, v)
+            Ok(None)
         }
 
         /// The value under `k`, inserting `default` when `k` is absent
@@ -2567,15 +2569,12 @@ pub fn Map(comptime K: type, comptime V: type) type {
                     slot = i
                 },
                 None => {
-                    match self.insert_new(h, k, default) {
-                        Ok(i) => { slot = i },
-                        Err(e) => {
-                            let (err, k2, v2) = e
-                            mem.dispose(K, k2)
-                            mem.dispose(V, v2)
-                            return Err(err)
-                        },
+                    if self.ensure_slot(h) is Err(e) {
+                        mem.dispose(K, k)
+                        mem.dispose(V, default)
+                        return Err(e)
                     }
+                    slot = self.write_new(h, k, default)
                 },
             }
             // SAFETY: slot `slot` is full, reached only through this `&mut`.
@@ -2639,15 +2638,9 @@ pub fn Map(comptime K: type, comptime V: type) type {
             match self.find_str(k, h) {
                 Some(i) => { slot = i },
                 None => {
+                    self.ensure_slot(h)?
                     let key = str.String.from(self.alloc, k)?
-                    match self.insert_new(h, key, default) {
-                        Ok(i) => { slot = i },
-                        Err(e) => {
-                            let (err, k2, _) = e
-                            mem.dispose(K, k2)
-                            return Err(err)
-                        },
-                    }
+                    slot = self.write_new(h, key, default)
                 },
             }
             // SAFETY: slot `slot` is full, reached only through this `&mut`.
