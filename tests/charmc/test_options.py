@@ -2,10 +2,6 @@
 outside: typed defaults in charmi.toml, `--option NAME=VALUE` (and `PKG/NAME=VALUE`), the build cache keyed by
 the values, and the errors (exact text).
 
-The real std/build.charmi does not declare `option` and `profile` yet: the checked-in wasm seed cannot compile
-a std that does (phase A, charmc only).  These tests run against a copy of std with the two declarations
-appended; phase B moves them into std/build.charmi (scratch/STATE.md).
-
     uv run python -m unittest tests.charmc.test_options   (CHARMC=path overrides the binary)
 """
 

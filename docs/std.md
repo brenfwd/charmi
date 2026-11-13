@@ -693,15 +693,15 @@ g.deinit()
   without it is an `IoError`), `next_u64()`, `below(n)` (unbiased; `n == 0`
   is `Os(EINVAL)`) and `siphash_key()` for `hash.SipHash24.init_key`.
 * **`ct.eq(a, b)`** compares in time that depends only on the length --
-  use it for tags, MACs and tokens, never `==` or `mem.eql`.
+  use it for tags, MACs and tokens, never `==` or `mem.eql` (`@audited`).
   `ct.zero(buf)` wipes secrets in a way the optimizer keeps;
   `ct.select_u8(c, a, b)` picks without a branch.
-* **`Aes256Gcm`** (`init`, `seal`, `open`, `deinit`) is the authenticated
-  cipher to use for anything new.  `open` releases nothing unless the tag
+* **`Aes256Gcm`** (`init`, `with_secret`, `seal`, `open`, `deinit`) is the authenticated
+  cipher to use for anything new.  `open` (`@audited`) releases nothing unless the tag
   matches, and wipes `out` on every error.  Choose a fresh 12-byte nonce
   for each message (a counter, or `Random.fill`).
-* **`Aes128Cfb8`** (`encryptor` / `decryptor`, `update`,
-  `update_in_place`, `deinit`) is a stream cipher **without integrity**,
+* **`Aes128Cfb8`** (`encryptor` / `decryptor` / `encryptor_for` / `decryptor_for`,
+  `update`, `update_in_place`, `deinit`) is a stream cipher **without integrity** (`@audited`),
   kept for protocols that mandate it (Minecraft).  Not for new protocols:
   use GCM.
 * **RSA** (`RsaPrivateKey.generate(rng, bits)` with `bits` a
@@ -1301,7 +1301,7 @@ use `Translate(In)` and `match` inside.  `decode` is generic, so test the type w
 message layer consumes its frame and the stream reads on.  Enabling a `Switch` applies to both directions.  Print an
 `Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant.  With no frame layer
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
-framer errors count stream bytes, not the buffer's.  (`@audited` is not built.)
+framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
 
 **Encryption** (`import std.pipe.cipher`, D-1891; a module of its own so that std.pipe alone links no OpenSSL and
 builds for WASI).  Its layers hold a key and an OpenSSL context per direction, so they are linear: put them in a

@@ -21,7 +21,7 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "[{:>6}] [{:<6}] [{:^6}]", "r", "l", "c")?
     io.println(&mut out, "{:08.3} {:x} {:b} {:+}", 3.14159, 255, 5, 7)?
     let width: usize = 10
-    fmt("[{:<width$}]\n", "dynamic").write_to(&mut out)?  // a run-time width
+    io.println(&mut out, "[{:<width$}]", "dynamic")?  // a run-time width
     io.println(&mut out, "{:?} {{braces}}", "debug")?
     io.println(&mut out, "price: {}", Money { cents: 1234 })?
 
@@ -46,7 +46,7 @@ no formatting here
 
 - Specs: `{:>6}` right-aligns, `{:<6}` left, `{:^6}` centers, `{:08.3}` pads with zeros, `{:x}` `{:b}` `{:o}`
   are hex, binary and octal, `{:c}` prints a code point, `{:?}` the debug form, `{{` a brace.
-- `{:<width$}` takes its width from a `usize` variable in scope.
+- `{:<width$}` takes its width from a `usize` variable in scope, in both `io.println` and `fmt`.
 - A type prints with `{}` when it has a `format(self: &Self, w: dyn io.Writer) io.IoError!void` method.
 - Pass linear values such as `String` by reference: `&s`.
 
