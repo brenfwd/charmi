@@ -689,7 +689,7 @@ elif [ -n "$quick" ]; then
         maybe_start charmc "charmc goldens" sh -c 'uv run python tests/charmc/golden.py && uv run python tests/charmc/tooling.py'
         if command -v bun >/dev/null 2>&1; then
             maybe_start vscode "vscode" env XDG_CACHE_HOME="$caller_xdg_cache" \
-                sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; cd editors/vscode && bun install --frozen-lockfile && bun run test'
+                sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; uv run python editors/vscode/scripts/bundle_server.py --from-seed && cd editors/vscode && bun install --frozen-lockfile && bun run test'
         fi
         if [ -n "${GATE_TESTS:-}" ]; then
             start lane_tests "the lane's tests (GATE_TESTS)" lane_tests
@@ -756,7 +756,7 @@ else
     maybe_start lsp "lsp" uv run python tests/run_lsp.py
     if command -v bun >/dev/null 2>&1; then
         maybe_start vscode "vscode" env XDG_CACHE_HOME="$caller_xdg_cache" \
-            sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; cd editors/vscode && bun install --frozen-lockfile && bun run test'
+            sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; uv run python editors/vscode/scripts/bundle_server.py --from-seed && cd editors/vscode && bun install --frozen-lockfile && bun run test'
     else
         echo "ci.sh: bun not found; skipping the VS Code extension tests" >&2
     fi

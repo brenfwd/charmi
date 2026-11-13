@@ -597,22 +597,30 @@ Restart Language Server* restarts it (so does changing a `charmi.server.*`
 setting).
 
 Without a native charmi (the default command finds nothing), the extension runs
-its bundled server (decisions D-2110 .. D-2113): this charmc built for wasm32-wasi
-by the wasm seed's recipe when the `.vsix` is packaged (`bun run bundle-server`,
-`editors/vscode/scripts/bundle_server.py`; `dist/server/charmc.wasm` + `std` +
-`version.json`), run by VS Code's own Node through `node:wasi`
-(`dist/wasm-host.js`, the whole file system preopened at `/` so the client's
-`file://` paths are charmc's paths). It is check only and 1.2-1.5x slower than native
--O2 (the numbers are in D-2110); the status item says *Charmi (bundled)* with "install charmi
-for full speed and matching diagnostics". `charmi.server.bundled` (`fallback` /
-`always` / `never`) controls it; an explicit `charmi.server.command` is never
-replaced. Under WASI the server skips the client-process check (no `kill`; the
-host ends when the client closes stdin), declares `poll`'s `nfds_t` as `usize`
-(32 bits on wasm32), and under wasm32 frees a document's old analysis before building
-the new one (4 GiB in all). vscode.dev / github.dev (`@vscode/wasm-wasi`) is the next unit
-(D-2111). The extension spawns the server process itself and does not wait for
-its handshake: a server that never answers `initialize` is killed after 2 seconds
-when the server is restarted, its settings change, or the window closes.
+its bundled server (decisions D-2110 .. D-2113, D-2460 .. D-2464): this charmc
+built for wasm32-wasi by the wasm seed's recipe when the `.vsix` is packaged
+(`bun run bundle-server`, `editors/vscode/scripts/bundle_server.py`;
+`dist/server/charmc.wasm` + `std` + `version.json`), run by VS Code's own Node
+through `node:wasi` (`dist/wasm-host.js`, preopening `/` on POSIX and every
+available drive `/c`, `/d`, ... on Windows; `uriConverters` and
+`normalize_wasi_drive` map `file:///c%3A/...` / `file:///c:/...` URIs to and
+from `/c/...`). On `vscode.dev` / `github.dev`, `dist/web.js` runs the same
+`charmc.wasm` through `@vscode/wasm-wasi` + `@vscode/wasm-wasi-lsp` with the
+workspace mounted at `/workspace` (or `/workspaces/<name>`) and `std` at `/std`.
+It is check only and 1.2-1.5x slower than native -O2 (the numbers are in
+D-2110); the status item says *Charmi (bundled, check only)* with "install
+charmi for full speed and matching diagnostics", and the *Run test* / *Run bench*
+/ audit lenses are labelled `(needs a native charmi)`. `charmi.server.bundled`
+(`fallback` / `always` / `never`) controls it; an explicit `charmi.server.command`
+is never replaced. Under WASI the server skips the client-process check (no
+`kill`; the host ends when the client closes stdin), declares `poll`'s `nfds_t`
+as `usize` (32 bits on wasm32), and under wasm32 frees a document's old analysis
+before building the new one (4 GiB in all). `tools/master_ci.sh` publishes a
+prebuilt `.vsix` on each green `master` run, and `ci.sh`'s `vscode` stage
+unpacks the seed with `--from-seed` so `wasm-server.test.ts` runs in gates. The
+extension spawns the server process itself and does not wait for its handshake:
+a server that never answers `initialize` is killed after 2 seconds when the
+server is restarted, its settings change, or the window closes.
 
 Extension tests (Bun): `cd editors/vscode && bun run test` runs the grammar
 scope assertions (`vscode-tmgrammar-test`), the spec-example snapshots, a

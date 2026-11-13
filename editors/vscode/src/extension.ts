@@ -38,12 +38,15 @@ import {
   DEFAULT_BUNDLED_MODE,
   describeLaunch,
   findBundledServer,
+  labelBundledLenses,
   launchProblem,
+  NEEDS_NATIVE_COMMAND,
   pickWorkspaceFolder,
   resolveServer,
   type ServerLaunch,
   type ServerSettings,
 } from "./config";
+import { wasiUriToWin, winUriToWasi } from "./wasiPaths";
 
 const CLIENT_ID = "charmi";
 const CLIENT_NAME = "Charmi Language Server";
@@ -282,6 +285,22 @@ async function startClient(): Promise<void> {
       return false;
     },
   };
+  if (runningBundled !== undefined) {
+    // The Run test / audit lenses need a native charmi (D-2462).
+    clientOptions.middleware = {
+      provideCodeLenses: async (doc, token, next) => {
+        const lenses = await next(doc, token);
+        return lenses == null ? lenses : labelBundledLenses(lenses);
+      },
+    };
+    // Windows: charmc under WASI sees drives as /c, /d (wasmHost.ts preopens); map file:///c%3A/... both ways (D-2461).
+    if (process.platform === "win32") {
+      clientOptions.uriConverters = {
+        code2Protocol: (uri) => winUriToWasi(uri.toString()),
+        protocol2Code: (value) => vscode.Uri.parse(wasiUriToWin(value)),
+      };
+    }
+  }
 
   const c = new CharmiLanguageClient(CLIENT_ID, CLIENT_NAME, serverOptions, clientOptions);
   s.client = c;
@@ -446,6 +465,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("charmi.runTests", (file: unknown) => runTests(file)),
     vscode.commands.registerCommand("charmi.runBench", (file: unknown, name: unknown) => runTests(file, name, true)),
     vscode.commands.registerCommand("charmi.audit", (file: unknown) => runAudit(file)),
+    vscode.commands.registerCommand(NEEDS_NATIVE_COMMAND, () =>
+      vscode.window.showInformationMessage(
+        "Charmi: the bundled WebAssembly server only checks. Install charmi (or set charmi.server.command) to run tests, benchmarks and audits from the lenses.",
+      ),
+    ),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("charmi.server")) {
         log("charmi.server settings changed");

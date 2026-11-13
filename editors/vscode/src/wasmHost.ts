@@ -11,13 +11,28 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { WASI } from "node:wasi";
+import { availableDrives, winPathToWasi } from "./wasiPaths";
 
 /** The WASI preopens: the root of every drive charmc may be asked to open. */
-export function preopens(cwd: string, platform: NodeJS.Platform = process.platform): Record<string, string> {
+export function preopens(
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+  exists: (root: string) => boolean = fs.existsSync,
+): Record<string, string> {
   if (platform !== "win32") return { "/": "/" };
-  // Windows: one preopen per drive, "/c" -> "C:\\" (charmc sees /c/Users/...).
-  const drive = path.parse(cwd).root;
-  return { [`/${drive[0].toLowerCase()}`]: drive };
+  // Windows: one preopen per available drive, "/c" -> "C:\\" (charmc sees /c/Users/...; the client maps
+  // file:///c%3A/... URIs to file:///c/..., src/wasiPaths.ts).  The cwd's drive always, even if exists() missed it.
+  const out: Record<string, string> = {};
+  const drives = availableDrives(exists);
+  const own = path.win32.parse(cwd).root[0];
+  if (own !== undefined && /[a-zA-Z]/.test(own) && !drives.includes(own.toUpperCase())) drives.push(own.toUpperCase());
+  for (const d of drives) out[`/${d.toLowerCase()}`] = `${d}:\\`;
+  return out;
+}
+
+/** A host path as charmc sees it under preopens(): unchanged except on Windows (`C:\\x` -> `/c/x`). */
+export function wasiPath(p: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? winPathToWasi(p) : p;
 }
 
 // The WebAssembly global, typed here: the extension's tsconfig has no DOM lib.
@@ -35,7 +50,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && k !== "ELECTRON_RUN_AS_NODE") env[k] = v;
-  env.CHARMI_STDLIB = stdlib;
+  env.CHARMI_STDLIB = wasiPath(stdlib);
   env.CHARMI_BUNDLED_WASM = "1";
   const wasi = new WASI({
     version: "preview1",

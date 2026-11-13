@@ -92,6 +92,7 @@ describe("bundled client with a fake server", () => {
     await ext.activate(context);
     expect([...state.commands.keys()].sort()).toEqual([
       "charmi.audit",
+      "charmi.needsNativeCharmi",
       "charmi.restartServer",
       "charmi.runBench",
       "charmi.runTest",
@@ -129,6 +130,16 @@ describe("bundled client with a fake server", () => {
   });
 
   test("the test lenses' commands run `charmc test` in one terminal (phase 5a)", async () => {
+    await waitFor("codeLens provider", () => (state.codeLensProviders ?? []).length > 0);
+    const lensProvider = state.codeLensProviders![state.codeLensProviders!.length - 1];
+    const lenses = await lensProvider.provideCodeLenses(fakeDocument(docPath, "test \"a\" {}\n"), new CancellationTokenSource().token);
+    expect(lenses.map((l: any) => l.command.title)).toEqual([
+      "Run test",
+      "Run all tests",
+      "Run bench",
+      "2 unsafe (1 macro-made)",
+      "Other",
+    ]);
     await state.commands.get("charmi.runTest")!("/w/a.charmi", "adds two");
     await state.commands.get("charmi.runTests")!("/w/a.charmi");
     expect(state.terminals).toBe(1);
@@ -242,10 +253,28 @@ describe("bundled client with a fake server", () => {
       expect(state.status!.detail).toContain("install charmi for full speed and matching diagnostics");
       await waitFor("the one-time notice", () => (state.infos ?? []).length > 0);
       expect(state.infos!.length).toBe(1);
-      // the notice is shown once per installation
+      // Run test / Run bench / audit lenses are labelled "(needs a native charmi)" (D-2462)
+      await waitFor("bundled codeLens provider", () => (state.codeLensProviders ?? []).length > 0);
+      const lensProvider = state.codeLensProviders![state.codeLensProviders!.length - 1];
+      const bundledLenses = await lensProvider.provideCodeLenses(
+        fakeDocument(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n"),
+        new CancellationTokenSource().token,
+      );
+      expect(bundledLenses.map((l: any) => [l.command.title, l.command.command])).toEqual([
+        ["Run test (needs a native charmi)", "charmi.needsNativeCharmi"],
+        ["Run all tests (needs a native charmi)", "charmi.needsNativeCharmi"],
+        ["Run bench (needs a native charmi)", "charmi.needsNativeCharmi"],
+        ["2 unsafe (1 macro-made) (needs a native charmi)", "charmi.needsNativeCharmi"],
+        ["Other", "charmi.other"],
+      ]);
+      const terminalsBefore = state.terminals ?? 0;
+      await state.commands.get("charmi.needsNativeCharmi")!("charmi.runTest");
+      expect(state.terminals ?? 0).toBe(terminalsBefore);
+      expect(state.infos!.length).toBe(2);
+      // the notice is shown once per installation (no extra info after restart)
       await state.commands.get("charmi.restartServer")!();
       await waitFor("the restarted bundled server", () => count("initialize") >= 2);
-      expect(state.infos!.length).toBe(1);
+      expect(state.infos!.length).toBe(2);
       await ext.deactivate();
       await waitFor("the bundled servers' exits", () => exitedLines() >= exits + 2, 10000);
     } finally {

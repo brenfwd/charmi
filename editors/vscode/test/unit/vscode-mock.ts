@@ -79,6 +79,10 @@ export class Uri {
     if (m === null) return new Uri("file", "", s);
     return new Uri(m[1], m[2] ?? "", decodeURIComponent(m[3]), m[4] ?? "", m[5] ?? "");
   }
+  static joinPath(base: Uri, ...parts: string[]): Uri {
+    const joined = path.posix.join(base.path || "/", ...parts);
+    return new Uri(base.scheme, base.authority, joined, base.query, base.fragment);
+  }
   get fsPath(): string {
     return this.path;
   }
@@ -160,9 +164,19 @@ export class CancellationTokenSource {
   dispose(): void {}
 }
 
+export class CodeLens {
+  constructor(
+    public range: Range,
+    public command?: { title: string; command: string; arguments?: unknown[]; tooltip?: string },
+  ) {}
+  get isResolved(): boolean {
+    return this.command !== undefined;
+  }
+}
+
 // Classes the client only constructs, extends or tests with instanceof here.
 const GENERIC_CLASSES = [
-  "CallHierarchyIncomingCall", "CallHierarchyItem", "CallHierarchyOutgoingCall", "CodeAction", "CodeLens",
+  "CallHierarchyIncomingCall", "CallHierarchyItem", "CallHierarchyOutgoingCall", "CodeAction",
   "Color", "ColorInformation", "ColorPresentation", "CompletionItem", "CompletionList", "DocumentHighlight",
   "DocumentLink", "DocumentSymbol", "FoldingRange", "Hover", "InlayHint", "InlayHintLabelPart",
   "InlineCompletionItem", "InlineCompletionList", "InlineValueEvaluatableExpression", "InlineValueText",
@@ -219,8 +233,9 @@ export interface FakeDocument {
 }
 
 export function fakeDocument(file: string, text: string, languageId = "charmi"): FakeDocument {
+  const uri = /^[a-z][\w+.-]*:\/\//i.test(file) ? Uri.parse(file) : Uri.file(file);
   return {
-    uri: Uri.file(file),
+    uri,
     languageId,
     version: 1,
     getText: () => text,
@@ -241,9 +256,12 @@ export interface MockState {
   configChanged: EventEmitter<{ affectsConfiguration(s: string): boolean }>;
   /** number of FileSystemWatchers created */
   watchers?: number;
-  /** formatting providers registered through `languages` (phase 5.2) */
+  /** formatting and code lens providers registered through `languages` */
   formatProviders?: any[];
   rangeFormatProviders?: any[];
+  codeLensProviders?: any[];
+  /** optional extensions map (`extensions.getExtension`) */
+  extensions?: Record<string, unknown>;
   /** the language status item (createLanguageStatusItem) and the information messages shown (D-2110) */
   status?: { text: string; detail: string; severity: number };
   infos?: string[];
@@ -267,7 +285,10 @@ export function createVscodeMock(state: MockState): any {
   const event = () => new EventEmitter().event;
   const workspace = {
     get workspaceFolders() {
-      return state.folders.map((f, index) => ({ uri: Uri.file(f), name: path.basename(f), index }));
+      return state.folders.map((f, index) => {
+        const uri = /^[a-z][\w+.-]*:\/\//i.test(f) ? Uri.parse(f) : Uri.file(f);
+        return { uri, name: path.posix.basename(uri.path) || path.basename(f), index };
+      });
     },
     get textDocuments() {
       return state.documents;
@@ -368,6 +389,10 @@ export function createVscodeMock(state: MockState): any {
       (state.rangeFormatProviders = state.rangeFormatProviders ?? []).push(provider);
       return new Disposable(() => {});
     },
+    registerCodeLensProvider: (_selector: unknown, provider: any) => {
+      (state.codeLensProviders = state.codeLensProviders ?? []).push(provider);
+      return new Disposable(() => {});
+    },
     createLanguageStatusItem: (id: string, selector: unknown) =>
       (state.status = {
         id,
@@ -391,7 +416,7 @@ export function createVscodeMock(state: MockState): any {
   const base: Record<string, unknown> = {
     version: "1.82.0",
     env: withFallback({ machineId: "mock", sessionId: "mock", language: "en", appName: "mock", appRoot: "/", uiKind: 1, uriScheme: "vscode" }),
-    extensions: withFallback({ getExtension: () => undefined, all: [], onDidChange: event() }),
+    extensions: withFallback({ getExtension: (id: string) => state.extensions?.[id], all: [], onDidChange: event() }),
     workspace: withFallback(workspace),
     window: withFallback(window),
     languages: withFallback(languages),
@@ -402,6 +427,7 @@ export function createVscodeMock(state: MockState): any {
     Position,
     Range,
     Location,
+    CodeLens,
     Diagnostic,
     DiagnosticRelatedInformation,
     DiagnosticSeverity,

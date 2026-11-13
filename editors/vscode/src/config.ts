@@ -391,3 +391,33 @@ export function buildAuditCommand(setting: string | undefined, file: string, ctx
   const base = setting !== undefined && setting.trim() !== "" ? setting : DEFAULT_AUDIT_COMMAND;
   return [substituteVariables(base, ctx).trim(), shellQuote(file)].join(" ");
 }
+
+/** The code lens commands that run a native charmi in a terminal (test, bench, audit). */
+export const NATIVE_LENS_COMMANDS: readonly string[] = ["charmi.runTest", "charmi.runTests", "charmi.runBench", "charmi.audit"];
+/** The command a relabelled lens runs under the bundled server: it explains, it does not run anything (D-2462). */
+export const NEEDS_NATIVE_COMMAND = "charmi.needsNativeCharmi";
+export const NEEDS_NATIVE_SUFFIX = " (needs a native charmi)";
+
+interface LensLike {
+  command?: { title: string; command: string; arguments?: unknown[]; tooltip?: string };
+}
+
+/**
+ * Under the bundled server (WebAssembly, check only) the Run test / Run bench / audit lenses cannot run: there is no
+ * native charmc to type into a terminal.  They stay visible, say "(needs a native charmi)", and their command explains
+ * instead of failing in a terminal (D-2462).  Other lenses pass through unchanged.
+ */
+export function labelBundledLenses<T extends LensLike>(lenses: readonly T[]): T[] {
+  return lenses.map((l) => {
+    const c = l.command;
+    if (c === undefined || !NATIVE_LENS_COMMANDS.includes(c.command)) return l;
+    if (c.title.endsWith(NEEDS_NATIVE_SUFFIX)) return l;
+    l.command = {
+      title: `${c.title}${NEEDS_NATIVE_SUFFIX}`,
+      command: NEEDS_NATIVE_COMMAND,
+      arguments: [c.command],
+      tooltip: "The bundled WebAssembly server only checks; install charmi (or set charmi.server.command) to run tests and audits.",
+    };
+    return l;
+  });
+}
