@@ -27,6 +27,7 @@ import project
 import project.DepSpec
 import project.SearchPath
 import std.collections.List
+import std.collections.Map
 import std.env.Env
 import std.heap
 import std.mem
@@ -131,8 +132,23 @@ fn line_of(ds: &Diagnostics, sp: ?diagnostics.Span) u32 {
     n
 }
 
-// The member whose real directory is `real`.
-fn member_of_real(ds: &Diagnostics, g: &Dag, real: []u8) ?u32 {
+fn fnv1a(s: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for b in s {
+        h = h ^ (b as u64)
+        h = h *% 1099511628211
+    }
+    h
+}
+
+// The member whose real directory is `real` (fast path via `real_map`, fallback linear).
+fn member_of_real(ds: &Diagnostics, g: &Dag, real_map: &Map(u64, u32), real: []u8) ?u32 {
+    let h = fnv1a(real)
+    if real_map.get(&h) is Some(k) {
+        if g.reals.get(*k as usize) is Some(r) and ds.get_text(*r) == real {
+            return Some(*k)
+        }
+    }
     var k: u32 = 0
     for r in g.reals.as_slice() {
         if ds.get_text(r) == real { return Some(k) }
@@ -159,9 +175,12 @@ fn walk(
     ds: &mut Diagnostics,
     sp: &mut SearchPath,
     g: &mut Dag,
+    real_map: &Map(u64, u32),
     from: u32,
     start: Text,
     ws_root: ?Text,
+    skip_top: bool,
+    start_dev: bool,
 ) Abort!void {
     var work = List(Text).init(heap.page())
     defer work.deinit()
@@ -169,8 +188,8 @@ fn walk(
     var work_dev = List(bool).init(heap.page())
     defer work_dev.deinit()
     work.push(start)?
-    work_dev.push(false)?
-    var top = true
+    work_dev.push(start_dev)?
+    var top = not skip_top
     var mp = List(u8).init(heap.page())
     defer mp.deinit()
     var buf = List(u8).init(heap.page())
@@ -183,17 +202,30 @@ fn walk(
         let mt = workspace.manifest_in(ds, dir)?
         mp.clear()
         put(&mut mp, ds.get_text(mt))?
+        // Reuse already-parsed non-member manifest if `sp.manifests` holds it.
+        var cached_mi: ?u32 = None
+        var idx_m: u32 = 0
+        for cm in sp.manifests.as_slice() {
+            if ds.get_text(cm.path) == mp.as_slice() {
+                cached_mi = Some(idx_m)
+                break
+            }
+            idx_m = idx_m +% 1
+        }
         // A member's workspace is known (`ws_root`): no walk up for it (D-2182).
-        let mi = match project.read_manifest_in(
-            env,
-            ds,
-            sp,
-            mp.as_slice(),
-            not is_top,
-            if is_top { ws_root } else { None },
-        )? {
+        let mi = match cached_mi {
             Some(i) => i,
-            None => continue,
+            None => match project.read_manifest_in(
+                env,
+                ds,
+                sp,
+                mp.as_slice(),
+                not is_top,
+                if is_top { ws_root } else { None },
+            )? {
+                Some(i) => i,
+                None => continue,
+            },
         }
         var specs = List(DepSpec).init(heap.page())
         defer specs.deinit()
@@ -232,7 +264,7 @@ fn walk(
             buf.clear()
             if not inputs.realpath_now(ds.get_text(target), &mut buf) { continue }
             let real = ds.text(buf.as_slice())?
-            match member_of_real(ds, g, ds.get_text(real)) {
+            match member_of_real(ds, g, real_map, ds.get_text(real)) {
                 Some(k) => {
                     let line = line_of(ds, spec.span)
                     g.edges.push(Edge {
@@ -271,18 +303,79 @@ fn has_root(ds: &Diagnostics, g: &Dag, member: u32, real: Text, dev: bool) bool 
 pub fn build(env: &Env, ds: &mut Diagnostics, ws: &Workspace, g: &mut Dag) Abort!void {
     var buf = List(u8).init(heap.page())
     defer buf.deinit()
+    var real_map = Map(u64, u32).init(heap.page())
+    defer real_map.deinit()
+    var k_idx: u32 = 0
     for m in ws.members.as_slice() {
         buf.clear()
         let ok = inputs.realpath_now(ds.get_text(m.dir), &mut buf)
         let real = if ok { ds.text(buf.as_slice())? } else { m.dir }
         g.reals.push(real)?
+        let h = fnv1a(ds.get_text(real))
+        if not real_map.contains(&h) { let _ = real_map.insert(h, k_idx)? }
+        k_idx = k_idx +% 1
     }
     var sp = project.search_path_init(ds, ".")?
     defer sp.deinit()
+    if ws.has_graph {
+        for r in ws.extra_roots.as_slice() {
+            let m = *(ws.members.get(r.member as usize) ?? return Err(Abort.Internal))
+            let x = r.root
+            if ds.get_text(x).len == 0 { continue }
+            let full = if *(ds.get_text(x).get(0) ?? &0u8) == 47 {
+                x
+            } else {
+                workspace.join_text(ds, m.dir, x)?
+            }
+            buf.clear()
+            if inputs.realpath_now(ds.get_text(full), &mut buf) {
+                let real = ds.text(buf.as_slice())?
+                if not has_root(ds, g, r.member, real, false) {
+                    g.roots.push(Root { member: r.member, real: real, dev: false })?
+                }
+            }
+        }
+        for d in ws.deps.as_slice() {
+            let m = *(ws.members.get(d.member as usize) ?? return Err(Abort.Internal))
+            let target = workspace.join_text(ds, m.dir, d.path)?
+            buf.clear()
+            if not inputs.realpath_now(ds.get_text(target), &mut buf) { continue }
+            let real = ds.text(buf.as_slice())?
+            match member_of_real(ds, g, &real_map, ds.get_text(real)) {
+                Some(k) => {
+                    let file = workspace.manifest_in(ds, m.dir)?
+                    g.edges.push(Edge {
+                        from: d.member,
+                        to: k,
+                        dev: d.dev,
+                        file: file,
+                        line: d.line,
+                    })?
+                },
+                None => {
+                    if has_root(ds, g, d.member, real, d.dev) { continue }
+                    g.roots.push(Root { member: d.member, real: real, dev: d.dev })?
+                    walk(env, ds, &mut sp, g, &real_map, d.member, target, None, true, d.dev)?
+                },
+            }
+        }
+        return Ok()
+    }
     var k: u32 = 0
     while (k as usize) < ws.members.len() {
         let m = *(ws.members.get(k as usize) ?? return Err(Abort.Internal))
-        walk(env, ds, &mut sp, g, k, m.dir, if ws.is_workspace { Some(ws.root) } else { None })?
+        walk(
+            env,
+            ds,
+            &mut sp,
+            g,
+            &real_map,
+            k,
+            m.dir,
+            if ws.is_workspace { Some(ws.root) } else { None },
+            false,
+            false,
+        )?
         k = k +% 1
     }
     Ok()

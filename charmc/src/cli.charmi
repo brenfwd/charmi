@@ -21,6 +21,7 @@ import docgen
 import driver
 import driver.Dump
 import events
+import fastcheck
 import features
 import fmt.cli
 import inputs
@@ -1887,12 +1888,70 @@ fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) A
 
 // `build`/`run`/`check` without FILE: the package around the working
 // directory, built from its entry module.
+fn fc_eligible(env: &Env, a: &CliArgs) bool {
+    if not is(a, "check") or a.no_cache or a.json or a.verbose or a.stop_after != 0 {
+        return false
+    }
+    if a.emit_deps_path.is_some() or a.emit_llvm_raw_path.is_some() { return false }
+    if a.dump_cir or a.dump_cir_lowered or not is_none(a.dump) { return false }
+    if a.static_given and a.static_on { return false }
+    if (env.vars().get("CHARMI_PHASE_TIMES") ?? "").len != 0 { return false }
+    buildcache.active(env, "build")
+}
+
+fn fc_prefix_for(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    ws_root: []u8,
+    out: &mut List(u8),
+) Abort!bool {
+    var sps = List([]u8).init(heap.page())
+    defer sps.deinit()
+    words_of(argv, &a.search_paths, &mut sps)?
+    var feats = List(u8).init(heap.page())
+    defer feats.deinit()
+    features.canonical(heap.page(), a.features.as_slice(), &mut feats)?
+    var opts_c = List(u8).init(heap.page())
+    defer opts_c.deinit()
+    build_options.canonical(heap.page(), a.options.as_slice(), &mut opts_c)?
+    let leak_ord: u64 = if a.leak_check {
+        ((if a.leak_all { project.LeakCheck.All } else { project.LeakCheck.On }) as usize) as u64
+    } else {
+        (a.profile_leak as usize) as u64
+    }
+    let ko = fastcheck.CheckKeyOpts {
+        opt_level: a.opt_level,
+        debug: a.debug,
+        leak_check_ord: leak_ord,
+        target: match a.target { Some(t) => Some(target_val(argv, t)), None => None },
+        cpu: match a.cpu { Some(t) => Some(val(argv, t)), None => None },
+        target_features: match a.target_features { Some(t) => Some(val(argv, t)), None => None },
+        stdlib: match a.stdlib { Some(t) => Some(val(argv, t)), None => None },
+        search_paths: sps.as_slice(),
+        package_cache: match a.package_cache { Some(t) => Some(val(argv, t)), None => None },
+        features_canon: feats.as_slice(),
+        no_default_features: a.no_default_features,
+        all_features: a.all_features,
+        options_canon: opts_c.as_slice(),
+        c_malloc_ord: (a.c_malloc as usize) as u64,
+        pie_val: a.pie ?? true,
+        pie_set: a.pie.is_some(),
+        main_stack: match a.main_stack {
+            Some(t) => project.parse_size(val(argv, t)),
+            None => None,
+        },
+    }
+    fastcheck.key_prefix(env, ws_root, &ko, out)
+}
+
 fn run_package(
     env: &Env,
     argv: &List([]u8),
     a: &CliArgs,
     short: bool,
     start: []u8,
+    ws_root: ?[]u8,
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
@@ -1936,7 +1995,13 @@ fn run_package(
     var out_dir = List(u8).init(ds.alloc())
     defer out_dir.deinit()
     var failed = true
-    if project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)? is Some(mi) and
+    let wsr_text: ?Text = match ws_root {
+        Some(r) => Some(pre.text(if r.len == 0 { "." } else { r })?),
+        None => None,
+    }
+    if project.read_manifest_in(env, &mut pre, &mut sp, mp.as_slice(), false, wsr_text)? is Some(
+        mi
+    ) and
         pre.error_count() == 0 {
         let none: [0]Text = []
         project.make_search_path(&mut pre, Some(mi), &mut sp, "", &none)?
@@ -1976,8 +2041,29 @@ fn run_package(
         version: pkg_version.as_slice(),
         target: pkg_out.as_slice(),
     }
-    let r = run_file(env, argv, a, entry.as_slice(), &unit, short, ds, out)
-    r
+    let want_fast = ws_root.is_some() and fc_eligible(env, a)
+    if want_fast { ds.log.want_fast = true }
+    let r = run_file(env, argv, a, entry.as_slice(), &unit, short, ds, out)?
+    if r == 0 and want_fast and ds.len() == 0 and ds.log.fast_key.len() > 0 {
+        if ws_root is Some(wsr) {
+            var pfx = List(u8).init(heap.page())
+            defer pfx.deinit()
+            if fc_prefix_for(env, argv, a, wsr, &mut pfx)? {
+                var fck = List(u8).init(heap.page())
+                defer fck.deinit()
+                fastcheck.member_key(pfx.as_slice(), start, &mut fck)?
+                fastcheck.store(
+                    env,
+                    fck.as_slice(),
+                    wsr,
+                    start,
+                    ds.log.fast_key.as_slice(),
+                    ds.log.fast_log.as_slice(),
+                )?
+            }
+        }
+    }
+    Ok(r)
 }
 
 // `-p NAME` / `--workspace` / `--exclude NAME` were given (D-2037).
@@ -2002,13 +2088,31 @@ fn run_members(
     defer pre.deinit()
     var ws = workspace.Workspace.init()
     defer ws.deinit()
-    let found = workspace.load(env, &mut pre, ".", &mut ws)?
+    let lazy_one = a.packages.len() == 1 and
+        not a.affected and
+        not a.all_members and
+        a.excludes.len() == 0
+    let found = if lazy_one {
+        workspace.load_for_package(
+            env,
+            &mut pre,
+            ".",
+            Some(val(argv, *(a.packages.get(0) ?? return Err(Abort.Internal)))),
+            &mut ws,
+        )?
+    } else {
+        workspace.load(env, &mut pre, ".", &mut ws)?
+    }
     if ws.is_workspace and pre.has_errors() {
         pre.render(short, &mut out.stderr)?
         return Ok(1)
     }
+    if ws.is_workspace {
+        workspace.write_sparse_notes(&pre, &ws, short, &mut out.stderr)?
+    }
     if not found or (not selects(a) and (ws.here.is_some() or not ws.is_workspace)) {
-        return one_member(env, argv, a, short, ".", ds, out)
+        let ws_root: ?[]u8 = if found { Some(pre.get_text(ws.root)) } else { None }
+        return one_member(env, argv, a, short, ".", ws_root, ds, out)
     }
     var chosen = List(usize).init(heap.page())
     defer chosen.deinit()
@@ -2150,6 +2254,45 @@ fn run_members(
     var status: u8 = 0
     var results = List(u8).init(heap.page())
     defer results.deinit()
+    let check_prog = not runs_tests(a) and not is(a, "run")
+    var chosen_prog = List(bool).init(heap.page())
+    defer chosen_prog.deinit()
+    if check_prog {
+        for c in chosen.as_slice() {
+            let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
+            let here = match ws.here { Some(h) => h == c, None => false }
+            let dir = if here { "." } else { pre.get_text(m.dir) }
+            chosen_prog.push(workspace.is_program_member(env, &ws, c, dir)?)?
+        }
+    }
+    var fast_hit = List(bool).init(heap.page())
+    defer fast_hit.deinit()
+    for _ in chosen.as_slice() { fast_hit.push(false)? }
+    if fc_eligible(env, a) and ws.is_workspace and a.packages.len() == 0 and chosen.len() > 0 {
+        var fc_pfx = List(u8).init(heap.page())
+        defer fc_pfx.deinit()
+        if fc_prefix_for(env, argv, a, pre.get_text(ws.root), &mut fc_pfx)? {
+            var memo = fastcheck.StatMemo.init()
+            defer memo.deinit()
+            var fck = List(u8).init(heap.page())
+            defer fck.deinit()
+            var ci: usize = 0
+            for c in chosen.as_slice() {
+                let is_p = *(chosen_prog.get(ci) ?? &false)
+                if is_p {
+                    let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
+                    let here = match ws.here { Some(h) => h == c, None => false }
+                    let dir = if here { "." } else { pre.get_text(m.dir) }
+                    fck.clear()
+                    fastcheck.member_key(fc_pfx.as_slice(), dir, &mut fck)?
+                    if fastcheck.hit(env, &mut memo, fck.as_slice())? {
+                        if fast_hit.get_mut(ci) is Some(slot) { *slot = true }
+                    }
+                }
+                ci = ci +% 1
+            }
+        }
+    }
     // `test --jobs N` (D-2073): the members' tests run in children, N at once, and are printed below in
     // member order.
     var jobs_tmp = List(u8).init(heap.page())
@@ -2161,11 +2304,13 @@ fn run_members(
     var job_set = List(usize).init(heap.page())
     defer job_set.deinit()
     if is_member_command(a) and jobs > 1 and chosen.len() > 1 and not a.json {
+        var ci: usize = 0
         for c in chosen.as_slice() {
-            let m = *(ws.members.get(c) ?? return Err(Abort.Internal))
-            let here = match ws.here { Some(h) => h == c, None => false }
-            let dir = if here { "." } else { pre.get_text(m.dir) }
-            if runs_tests(a) or workspace.is_program(env, dir)? { job_set.push(c)? }
+            let skipped_fc = *(fast_hit.get(ci) ?? &false)
+            if not skipped_fc and (runs_tests(a) or *(chosen_prog.get(ci) ?? &false)) {
+                job_set.push(c)?
+            }
+            ci = ci +% 1
         }
         if job_set.len() > 1 {
             in_jobs = run_member_jobs(
@@ -2189,7 +2334,14 @@ fn run_members(
     var unrun = List(usize).init(heap.page())
     defer unrun.deinit()
     var next_job: usize = 0
+    var chosen_i: usize = 0
     for c in chosen.as_slice() {
+        let ci = chosen_i
+        chosen_i = chosen_i +% 1
+        if *(fast_hit.get(ci) ?? &false) {
+            results.push(0)?
+            continue
+        }
         let in_child = in_jobs and contains_index(job_set.as_slice(), c)
         let child_ran = in_child and testjobs.ran(env, jobs_tmp.as_slice(), next_job)
         if in_child and not child_ran { stopped = true }
@@ -2224,7 +2376,7 @@ fn run_members(
         if a.packages.len() > 0 and
             not runs_tests(a) and
             not is(a, "run") and
-            not workspace.is_program(env, dir.as_slice())? {
+            not *(chosen_prog.get(ci) ?? &true) {
             // A library named with -p: say so, not "no src/main.charmi".
             diagnostics.add(&mut out.stderr, "error: `")?
             diagnostics.add(&mut out.stderr, pre.get_text(m.name))?
@@ -2237,9 +2389,7 @@ fn run_members(
             if status == 0 { status = 1 }
             continue
         }
-        if a.packages.len() == 0 and
-            not runs_tests(a) and
-            not workspace.is_program(env, dir.as_slice())? {
+        if a.packages.len() == 0 and not runs_tests(a) and not *(chosen_prog.get(ci) ?? &true) {
             // A library member, not named: `test` checks it.
             status_line(
                 &mut out.stderr,
@@ -2252,7 +2402,8 @@ fn run_members(
         }
         // Each member's diagnostics are its own, as each FILE's.
         var mds = Diagnostics.init(ds.alloc())
-        let got = one_member(env, argv, a, short, dir.as_slice(), &mut mds, out)
+        let ws_root_arg: ?[]u8 = if ws.is_workspace { Some(pre.get_text(ws.root)) } else { None }
+        let got = one_member(env, argv, a, short, dir.as_slice(), ws_root_arg, &mut mds, out)
         ds.add_cache_counts(&mds.log.counts)
         mds.deinit()
         let st = got?
@@ -2559,13 +2710,14 @@ fn one_member(
     a: &CliArgs,
     short: bool,
     dir: []u8,
+    ws_root: ?[]u8,
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
     if runs_tests(a) {
         return cmd_test(env, argv, a, short, if dir == "." { None } else { Some(dir) }, ds, out)
     }
-    run_package(env, argv, a, short, dir, ds, out)
+    run_package(env, argv, a, short, dir, ws_root, ds, out)
 }
 
 // The remote cache's settings of the command line and the manifest.
