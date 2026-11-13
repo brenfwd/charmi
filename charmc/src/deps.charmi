@@ -51,7 +51,7 @@ import toml
 import vsel
 
 pub const LOCK_NAME: []u8 = "charmi.lock"
-pub const LOCK_VERSION: i128 = 1
+pub const LOCK_VERSION: i128 = 2
 pub const MARKER_NAME: []u8 = ".charmi-pkg"
 const MAX_NAME_BYTES: usize = 255
 const MAX_PATH_BYTES: usize = 1024
@@ -72,7 +72,7 @@ fn byte(s: []u8, i: usize) u8 {
 
 fn sub(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
 
-fn join(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
+pub fn join(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
     if mem.starts_with(u8, b, "/") or a.len == 0 { return put(out, b) }
     put(out, a)?
     if not mem.ends_with(u8, a, "/") { put(out, "/")? }
@@ -310,10 +310,69 @@ fn on_terminal() bool { sys.is_terminal(0) or sys.is_terminal(1) or sys.is_termi
 /// The default size limit of one repository's mirror, in MiB (`CHARMI_FETCH_MAX=MIB`, 0 for none).
 const FETCH_MAX_DEFAULT_MIB: u64 = 500
 
-/// `CHARMI_FETCH_MAX` in bytes (D-2260).
+fn parse_workspace_fetch_limit(bytes: []u8) ?u64 {
+    var pool = diagnostics.Pool.init(heap.page())
+    defer pool.deinit()
+    var doc = toml.Doc.init(heap.page())
+    defer doc.deinit()
+    let root = match toml.loads(&mut doc, &mut pool, bytes) {
+        Ok(r) => r,
+        Err(_) => return None,
+    }
+    let ws = toml.lookup(&doc, &pool, root, "workspace") ?? return None
+    if not kind_is(doc.node(ws).kind, toml.Kind.Table) { return None }
+    let fl = toml.lookup(&doc, &pool, ws, "fetch-limit")
+        ?? (toml.lookup(&doc, &pool, ws, "fetch_limit") ?? return None)
+    let node = doc.node(fl)
+    if kind_is(node.kind, toml.Kind.Int) and not node.big and node.int >= 0 {
+        return Some(u64.try_from(node.int) ?? 0)
+    }
+    None
+}
+
+fn workspace_fetch_limit(env: &Env) ?u64 {
+    var cand = List(u8).init(env.allocator())
+    defer cand.deinit()
+    var steps = List(u8).init(env.allocator())
+    defer steps.deinit()
+    if put(&mut steps, ".").is_err() { return None }
+    var level: usize = 0
+    while level < 16 {
+        cand.clear()
+        if level == 0 {
+            if put(&mut cand, "charmi.toml").is_err() { return None }
+        } else {
+            if put(&mut cand, steps.as_slice()).is_err() or
+                put(&mut cand, "/charmi.toml").is_err() {
+                return None
+            }
+        }
+        if env.fs().stat(cand.as_slice()) is Ok(_) {
+            var buf = List(u8).init(env.allocator())
+            defer buf.deinit()
+            if env.fs().read_into(cand.as_slice(), &mut buf) is Ok(_) {
+                if parse_workspace_fetch_limit(buf.as_slice()) is Some(limit) {
+                    return Some(limit)
+                }
+            }
+        }
+        if put(&mut steps, "/..").is_err() { return None }
+        level = level +% 1
+    }
+    None
+}
+
+/// `CHARMI_FETCH_MAX` in bytes (D-2260) or `[workspace] fetch-limit` in charmi.toml (D-2420).
 fn fetch_max(env: &Env) u64 {
-    let mib = parse_secs(env.vars().get("CHARMI_FETCH_MAX") ?? "") ?? FETCH_MAX_DEFAULT_MIB
-    mib *% 1048576
+    let ev = env.vars().get("CHARMI_FETCH_MAX") ?? ""
+    if ev.len > 0 {
+        let mib = parse_secs(ev) ?? FETCH_MAX_DEFAULT_MIB
+        return mib *% 1048576
+    }
+    if workspace_fetch_limit(env) is Some(mib) {
+        return mib *% 1048576
+    }
+    FETCH_MAX_DEFAULT_MIB *% 1048576
 }
 
 /// The bytes of the regular files directly in `dir`.
@@ -416,7 +475,10 @@ pub fn fetch_in_mirror(
 fn put_too_large(why: &mut List(u8), cap: u64) Abort!void {
     put(why, "the repository is larger than ")?
     put_decimal(why, cap / 1048576)?
-    put(why, " MiB and was not fetched (`CHARMI_FETCH_MAX=MIB` changes the limit, 0 removes it)")
+    put(
+        why,
+        " MiB and was not fetched (`CHARMI_FETCH_MAX=MIB` or `[workspace] fetch-limit` changes the limit, 0 removes it)",
+    )
 }
 
 /// Removes the unfinished packs (`tmp_pack_*`) a stopped fetch left in `mirror`.
@@ -641,7 +703,7 @@ fn lock_mirror(env: &Env, mirror: []u8, cache: []u8, why: &mut List(u8)) Abort!?
     }
 }
 
-fn makedirs(env: &Env, p: []u8) bool {
+pub fn makedirs(env: &Env, p: []u8) bool {
     if p.len == 0 or inputs.isdir_now(env, p) { return true }
     var i: usize = 1
     while i <= p.len {
@@ -655,6 +717,32 @@ fn makedirs(env: &Env, p: []u8) bool {
 }
 
 /// Creates (if needed) and fetches the bare mirror of `url` into `mirror`.
+fn rewrite_git_protocol(env: &Env, url: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    let proto = env.vars().get("CHARMI_GIT_PROTOCOL") ?? ""
+    if proto.len > 0 and mem.starts_with(u8, url, "https://") {
+        let rest = sub(url, 8, url.len)
+        if proto == "ssh" {
+            if mem.index_of(u8, rest, 47) is Some(slash) {
+                put(out, "git@")?
+                put(out, sub(rest, 0, slash))?
+                put(out, ":")?
+                put(out, sub(rest, slash +% 1, rest.len))?
+                return Ok()
+            }
+        } else if proto == "git" {
+            put(out, "git://")?
+            put(out, rest)?
+            return Ok()
+        } else if proto == "http" {
+            put(out, "http://")?
+            put(out, rest)?
+            return Ok()
+        }
+    }
+    put(out, url)
+}
+
 pub fn update_mirror(
     env: &Env,
     cache: []u8,
@@ -689,9 +777,12 @@ pub fn update_mirror(
         g = run_git(env, args.as_slice(), "", &mut out, why)?
     }
     if is_ok(g) {
+        var fetch_url = List(u8).init(mirror.alloc)
+        defer fetch_url.deinit()
+        rewrite_git_protocol(env, url, &mut fetch_url)?
         args.clear()
         put(&mut args, "fetch\x00--quiet\x00--force\x00--prune\x00--no-tags\x00--\x00")?
-        put(&mut args, url)?
+        put(&mut args, fetch_url.as_slice())?
         put(&mut args, "\x00+refs/heads/*:refs/heads/*\x00+refs/tags/*:refs/tags/*\x00")?
         g = fetch_in_mirror(env, args.as_slice(), mirror.as_slice(), &mut out, why)?
         if not is_ok(g) and created { remove_tree(env, mirror.as_slice())? }
@@ -1469,6 +1560,52 @@ fn remove_tree_in(env: &Env, ds: &mut Diagnostics, d: []u8) Abort!void {
     Ok()
 }
 
+/// Recursively copies the directory tree `src` into `dst`.
+pub fn copy_tree(env: &Env, ds: &mut Diagnostics, src: []u8, dst: []u8) Abort!bool {
+    var files = List(u8).init(ds.alloc())
+    defer files.deinit()
+    var dirs = List(u8).init(ds.alloc())
+    defer dirs.deinit()
+    tree_paths(env, ds, src, &mut files, &mut dirs)?
+    if not makedirs(env, dst) { return Ok(false) }
+    var k: usize = 0
+    let ndirs = word_count(dirs.as_slice())
+    while k < ndirs {
+        let d = each_word(dirs.as_slice(), k)
+        k = k +% 1
+        if d.len <= src.len { continue }
+        let rel = sub(d, src.len +% 1, d.len)
+        var target_d = List(u8).init(ds.alloc())
+        defer target_d.deinit()
+        join(&mut target_d, dst, rel)?
+        if not makedirs(env, target_d.as_slice()) { return Ok(false) }
+    }
+    k = 0
+    let nfiles = word_count(files.as_slice())
+    while k < nfiles {
+        let f = each_word(files.as_slice(), k)
+        k = k +% 1
+        if f.len <= src.len { continue }
+        let rel = sub(f, src.len +% 1, f.len)
+        if rel == MARKER_NAME { continue }
+        var target_f = List(u8).init(ds.alloc())
+        defer target_f.deinit()
+        join(&mut target_f, dst, rel)?
+        let parent = dirname(target_f.as_slice())
+        if not makedirs(env, parent) { return Ok(false) }
+        var content = List(u8).init(ds.alloc())
+        defer content.deinit()
+        if env.fs().read_into(f, &mut content) is Err(_) { return Ok(false) }
+        if env.fs().write_file(target_f.as_slice(), content.as_slice()) is Err(_) {
+            return Ok(false)
+        }
+        let mode = match env.fs().stat(f) { Ok(m) => m.mode(), Err(_) => 0 }
+        let exec = (mode & 73) != 0
+        let _ = chmod_path(target_f.as_slice(), if exec { 493 } else { 420 })
+    }
+    Ok(true)
+}
+
 // (No memo in charmc, D-1043: the signature only keyed charmi0's memo.)
 
 /// The files below the cached package `d` hash to `expected`.
@@ -1716,6 +1853,9 @@ pub const LockedPackage = struct {
     pub commit: Text,
     pub hash: Text,
     pub subdir: Text,
+    /// Reserved for Phase 12n registry identities (`id`, `key_fingerprint`).
+    pub id: Text,
+    pub key_fingerprint: Text,
 }
 
 pub fn locked_package(name: Text) LockedPackage {
@@ -1732,6 +1872,8 @@ pub fn locked_package(name: Text) LockedPackage {
         commit: e,
         hash: e,
         subdir: e,
+        id: e,
+        key_fingerprint: e,
     }
 }
 
@@ -1743,18 +1885,20 @@ pub fn locked_ref(p: &LockedPackage) (RefKind, Text) {
 }
 
 pub const Lock = linear struct {
+    pub version: i128,
     pub packages: List(LockedPackage),
     pub dep_names: List(Text),
 
     pub fn init() Lock {
         Lock {
+            version: LOCK_VERSION,
             packages: List(LockedPackage).init(heap.page()),
             dep_names: List(Text).init(heap.page())
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Lock { packages, dep_names } = self
+        let Lock { version: _, packages, dep_names } = self
         packages.deinit()
         dep_names.deinit()
     }
@@ -1782,8 +1926,9 @@ fn line_kv(out: &mut List(u8), ds: &Diagnostics, key: []u8, v: Text) Abort!void 
 pub fn serialize_lock(ds: &mut Diagnostics, lock: &Lock, out: &mut List(u8)) Abort!void {
     put(
         out,
-        "# This file is generated by `charmi fetch` and `charmi update`; do not edit it.\nversion = 1",
+        "# This file is generated by `charmi fetch` and `charmi update`; do not edit it.\nversion = ",
     )?
+    pyfmt.fmt_i64(out, i64.try_from(lock.version) ?? 2, 10, false, 0, false)?
     var pkgs = List(LockedPackage).init(out.alloc)
     defer pkgs.deinit()
     pkgs.extend_from_slice(lock.packages.as_slice())?
@@ -1812,6 +1957,8 @@ pub fn serialize_lock(ds: &mut Diagnostics, lock: &Lock, out: &mut List(u8)) Abo
         if p.commit.len != 0 { line_kv(out, ds, "commit", p.commit)? }
         if p.hash.len != 0 { line_kv(out, ds, "hash", p.hash)? }
         if p.subdir.len != 0 { line_kv(out, ds, "subdir", p.subdir)? }
+        if p.id.len != 0 { line_kv(out, ds, "id", p.id)? }
+        if p.key_fingerprint.len != 0 { line_kv(out, ds, "key_fingerprint", p.key_fingerprint)? }
     }
     put(out, "\n")?
     Ok()
@@ -1883,10 +2030,16 @@ fn parse_lock_doc(
         },
         Err(_) => return Err(Abort.Internal),
     }
+    var lock_ver: i128 = 0
     let ver_ok = match toml.lookup(doc, &ds.pool, root, "version") {
         Some(v) => {
             let n = doc.node(v)
-            matches_int(n.kind) and not n.big and n.int == LOCK_VERSION
+            if matches_int(n.kind) and not n.big and (n.int == 1 or n.int == LOCK_VERSION) {
+                lock_ver = n.int
+                true
+            } else {
+                false
+            }
         },
         None => false,
     }
@@ -1894,11 +2047,12 @@ fn parse_lock_doc(
         let m = ds.mark()
         ds.push("`")?
         ds.push(path)?
-        ds.push("` has an unsupported lock version (expected `version = 1`)")?
+        ds.push("` has an unsupported lock version (expected `version = 1` or `version = 2`)")?
         let t = ds.since(m)
         lock_error(ds, file, t, 1)?
         return Ok(false)
     }
+    lock.version = lock_ver
     let pkgs = match toml.lookup(doc, &ds.pool, root, "package") {
         Some(p) => p,
         None => return Ok(true),
@@ -1995,6 +2149,8 @@ fn parse_lock_doc(
                     "commit" |
                     "hash" |
                     "subdir" |
+                    "id" |
+                    "key_fingerprint" |
                     "name" => {
                     if not kind_is(v.kind, toml.Kind.Str) {
                         let m = ds.mark()
@@ -2018,6 +2174,8 @@ fn parse_lock_doc(
                         "commit" => { p.commit = v.text },
                         "hash" => { p.hash = v.text },
                         "subdir" => { p.subdir = v.text },
+                        "id" => { p.id = v.text },
+                        "key_fingerprint" => { p.key_fingerprint = v.text },
                         _ => {},
                     }
                 },
@@ -2758,6 +2916,19 @@ fn resolve_request(
         return merge_with_existing(env, ds, sp, r, req, e)
     }
     let pkg = load_package(env, ds, sp, r, req)? ?? return Ok(None)
+    if req.requester.is_some() {
+        if req.spec.branch is Some(br) {
+            let m = ds.mark()
+            ds.push("library dependency `")?
+            ds.push_text(req.spec.name)?
+            ds.push("` follows moving branch `")?
+            ds.push_text(br)?
+            ds.push("`; depend on a release tag or pinned `rev` instead")?
+            let msg = ds.since(m)
+            let lbl = ds.text("moving branch in library dependency")?
+            let _ = ds.warning("D026", msg, req.spec.span, lbl)?
+        }
+    }
     r.graph.packages.push(pkg)?
     add_edge(sp, r, req, pkg)?
     Ok(Some(pkg))
@@ -3623,6 +3794,144 @@ fn hash_mismatch(
     Ok()
 }
 
+const VendorState = enum {
+    Absent,
+    Match,
+    MissingDir,
+}
+
+fn split_space_field(s: []u8, pos: usize) ?([]u8, usize) {
+    var i = pos
+    while i < s.len and byte(s, i) == 32 { i = i +% 1 }
+    if i >= s.len { return None }
+    var j = i
+    while j < s.len and byte(s, j) != 32 { j = j +% 1 }
+    Some((sub(s, i, j), j))
+}
+
+fn strip_git_prefix(u: []u8) []u8 {
+    if mem.starts_with(u8, u, "git+") { sub(u, 4, u.len) } else { u }
+}
+
+fn vendor_resolve(
+    env: &Env,
+    ds: &mut Diagnostics,
+    lock_dir: []u8,
+    name: []u8,
+    url: []u8,
+    commit: []u8,
+    hash: []u8,
+    out_dir: &mut List(u8),
+) Abort!VendorState {
+    var vdir = List(u8).init(ds.alloc())
+    defer vdir.deinit()
+    join(&mut vdir, lock_dir, "vendor")?
+    var vtxt = List(u8).init(ds.alloc())
+    defer vtxt.deinit()
+    join(&mut vtxt, vdir.as_slice(), "charmi-vendor.txt")?
+    if not inputs.isfile_now(env, vtxt.as_slice()) { return Ok(VendorState.Absent) }
+    var buf = List(u8).init(ds.alloc())
+    defer buf.deinit()
+    if env.fs().read_into(vtxt.as_slice(), &mut buf) is Err(_) { return Ok(VendorState.Absent) }
+    let bytes = buf.as_slice()
+    var pos: usize = 0
+    var listed = false
+    while pos < bytes.len {
+        var end = pos
+        while end < bytes.len and byte(bytes, end) != 10 { end = end +% 1 }
+        var line = sub(bytes, pos, end)
+        if line.len > 0 and byte(line, line.len -% 1) == 13 {
+            line = sub(line, 0, line.len -% 1)
+        }
+        pos = if end < bytes.len { end +% 1 } else { bytes.len }
+        if line.len == 0 or byte(line, 0) == 35 { continue }
+        let (f_name, p1) = split_space_field(line, 0) ?? continue
+        let (f_url, p2) = split_space_field(line, p1) ?? continue
+        let (_f_tag, p3) = split_space_field(line, p2) ?? continue
+        let (f_commit, p4) = split_space_field(line, p3) ?? continue
+        let (f_hash, _) = split_space_field(line, p4) ?? continue
+        if f_name == name and
+            strip_git_prefix(f_url) == strip_git_prefix(url) and
+            f_commit == commit and
+            f_hash == hash {
+            listed = true
+            break
+        }
+    }
+    if not listed { return Ok(VendorState.Absent) }
+    out_dir.clear()
+    join(out_dir, vdir.as_slice(), name)?
+    if inputs.isdir_now(env, out_dir.as_slice()) {
+        Ok(VendorState.Match)
+    } else {
+        Ok(VendorState.MissingDir)
+    }
+}
+
+fn fail_vendor_missing(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    spec: &DepSpec,
+    lock_dir: []u8,
+) Abort!void {
+    var vdir = List(u8).init(ds.alloc())
+    defer vdir.deinit()
+    join(&mut vdir, lock_dir, "vendor")?
+    let m = ds.mark()
+    ds.push("the vendored package `")?
+    ds.push_text(spec.name)?
+    ds.push("` is missing from `")?
+    ds.push(vdir.as_slice())?
+    ds.push("`")?
+    let t = ds.since(m)
+    fail(
+        r,
+        ds,
+        "D009",
+        t,
+        spec.span,
+        "missing vendored package",
+        &[],
+        "run `charmi vendor` to vendor dependencies",
+    )
+}
+
+fn fail_hash_corrupt(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    spec: &DepSpec,
+    dir: []u8,
+    expected_hash: Text,
+    vendored: bool,
+) Abort!void {
+    let m = ds.mark()
+    ds.push(if vendored { "the vendored package `" } else { "the cached package `" })?
+    ds.push_text(spec.name)?
+    ds.push("` in `")?
+    ds.push(dir)?
+    ds.push("` does not match its hash")?
+    let t = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("locked ")?
+    ds.push_text(expected_hash)?
+    let n = ds.since(m2)
+    let help_text: []u8 = if vendored {
+        "a vendored file was changed: run `charmi vendor` to restore it"
+    } else {
+        "a file of the package cache was changed: run `charmi fetch`, which extracts it again (decisions D-429)"
+    }
+    fail(
+        r,
+        ds,
+        "D009",
+        t,
+        spec.span,
+        if vendored { "vendor corrupted" } else { "cache corrupted" },
+        &[n],
+        help_text,
+    )
+}
+
 fn git_locked(
     env: &Env,
     ds: &mut Diagnostics,
@@ -3674,27 +3983,72 @@ fn git_locked(
     var cm = List(u8).init(ds.alloc())
     defer cm.deinit()
     put(&mut cm, ds.get_text(e.commit))?
-    src_path(cache.as_slice(), nm.as_slice(), cm.as_slice(), &mut d)?
-    let marker = read_marker(env, ds, d.as_slice())?
-    let good = match marker {
-        Some(mk) => ds.text_eq(mk.commit, e.commit) and ds.text_eq(mk.url, git),
-        None => false,
+    var vdir_root = List(u8).init(ds.alloc())
+    defer vdir_root.deinit()
+    put(&mut vdir_root, ds.get_text(lockdir(sp, r.manifest)))?
+    var url_s = List(u8).init(ds.alloc())
+    defer url_s.deinit()
+    put(&mut url_s, ds.get_text(git))?
+    var hs = List(u8).init(ds.alloc())
+    defer hs.deinit()
+    put(&mut hs, ds.get_text(e.hash))?
+    var ename = List(u8).init(ds.alloc())
+    defer ename.deinit()
+    put(&mut ename, ds.get_text(e.name))?
+    let vstate = vendor_resolve(
+        env,
+        ds,
+        vdir_root.as_slice(),
+        ename.as_slice(),
+        url_s.as_slice(),
+        cm.as_slice(),
+        hs.as_slice(),
+        &mut d,
+    )?
+    let vendored = match vstate { VendorState.Match => true, _ => false }
+    let missing_vendor = match vstate { VendorState.MissingDir => true, _ => false }
+    if not vendored and not missing_vendor {
+        d.clear()
+        src_path(cache.as_slice(), nm.as_slice(), cm.as_slice(), &mut d)?
+    }
+    let marker: ?Marker = if vendored or missing_vendor {
+        None
+    } else {
+        read_marker(env, ds, d.as_slice())?
+    }
+    let good = if vendored {
+        true
+    } else if missing_vendor {
+        false
+    } else {
+        match marker {
+            Some(mk) => ds.text_eq(mk.commit, e.commit) and ds.text_eq(mk.url, git),
+            None => false,
+        }
     }
     let short = ds.pool.sub(e.commit, 0, if e.commit.len < 12 { e.commit.len } else { 12 })
     var result: ?GitPkg = None
     if not good {
-        let m = ds.mark()
-        ds.push("the git dependency `")?
-        ds.push_text(spec.name)?
-        ds.push("` (")?
-        ds.push_text(short)?
-        ds.push(") is not in the package cache `")?
-        ds.push_text(r.cache)?
-        ds.push("`")?
-        let t = ds.since(m)
-        fail(r, ds, "D009", t, spec.span, "not cached", &[], help)?
+        if missing_vendor {
+            fail_vendor_missing(ds, r, spec, vdir_root.as_slice())?
+        } else {
+            let m = ds.mark()
+            ds.push("the git dependency `")?
+            ds.push_text(spec.name)?
+            ds.push("` (")?
+            ds.push_text(short)?
+            ds.push(") is not in the package cache `")?
+            ds.push_text(r.cache)?
+            ds.push("`")?
+            let t = ds.since(m)
+            fail(r, ds, "D009", t, spec.span, "not cached", &[], help)?
+        }
     } else {
-        let mh = match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
+        let mh = if vendored {
+            e.hash
+        } else {
+            match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
+        }
         if not ds.text_eq(mh, e.hash) {
             hash_mismatch(
                 ds,
@@ -3706,36 +4060,11 @@ fn git_locked(
                 e.hash,
                 "the lock was edited or the repository rewritten: run `charmi update ",
             )?
+        } else if not content_matches(env, ds, d.as_slice(), hs.as_slice())? {
+            fail_hash_corrupt(ds, r, spec, d.as_slice(), e.hash, vendored)?
         } else {
-            var hs = List(u8).init(ds.alloc())
-            defer hs.deinit()
-            put(&mut hs, ds.get_text(e.hash))?
-            if not content_matches(env, ds, d.as_slice(), hs.as_slice())? {
-                let m = ds.mark()
-                ds.push("the cached package `")?
-                ds.push_text(spec.name)?
-                ds.push("` in `")?
-                ds.push(d.as_slice())?
-                ds.push("` does not match its hash")?
-                let t = ds.since(m)
-                let m2 = ds.mark()
-                ds.push("locked ")?
-                ds.push_text(e.hash)?
-                let n = ds.since(m2)
-                fail(
-                    r,
-                    ds,
-                    "D009",
-                    t,
-                    spec.span,
-                    "cache corrupted",
-                    &[n],
-                    "a file of the package cache was changed: run `charmi fetch`, which extracts it again (decisions D-429)",
-                )?
-            } else {
-                let dt = ds.text(d.as_slice())?
-                result = Some(GitPkg { dir: dt, url: git, commit: e.commit, hash: e.hash })
-            }
+            let dt = ds.text(d.as_slice())?
+            result = Some(GitPkg { dir: dt, url: git, commit: e.commit, hash: e.hash })
         }
     }
     Ok(result)
@@ -3792,29 +4121,60 @@ fn git_fetch(
     var stop = false
     if keep {
         put(&mut commit, ds.get_text(e.commit))?
-        src_path(cache.as_slice(), name.as_slice(), commit.as_slice(), &mut d)?
-        let marker = read_marker(env, ds, d.as_slice())?
-        if marker_is(ds, marker, commit.as_slice(), url.as_slice()) {
-            let mh = match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
-            if not ds.text_eq(mh, e.hash) {
-                hash_mismatch(
-                    ds,
-                    r,
-                    spec,
-                    e.commit,
-                    "cached",
-                    mh,
-                    e.hash,
-                    "the lock was edited or the repository rewritten: run `charmi update ",
-                )?
-                stop = true
-            } else {
-                var hs = List(u8).init(ds.alloc())
-                defer hs.deinit()
-                put(&mut hs, ds.get_text(e.hash))?
+        var vdir_root = List(u8).init(ds.alloc())
+        defer vdir_root.deinit()
+        put(&mut vdir_root, ds.get_text(lockdir(sp, r.manifest)))?
+        var hs = List(u8).init(ds.alloc())
+        defer hs.deinit()
+        put(&mut hs, ds.get_text(e.hash))?
+        var ename = List(u8).init(ds.alloc())
+        defer ename.deinit()
+        put(&mut ename, ds.get_text(e.name))?
+        let vstate = vendor_resolve(
+            env,
+            ds,
+            vdir_root.as_slice(),
+            ename.as_slice(),
+            url.as_slice(),
+            commit.as_slice(),
+            hs.as_slice(),
+            &mut d,
+        )?
+        match vstate {
+            VendorState.Match => {
                 if content_matches(env, ds, d.as_slice(), hs.as_slice())? {
                     let dt = ds.text(d.as_slice())?
                     done = Some(GitPkg { dir: dt, url: urlt, commit: e.commit, hash: e.hash })
+                }
+            },
+            _ => {},
+        }
+        if done.is_none() and not stop {
+            d.clear()
+            src_path(cache.as_slice(), name.as_slice(), commit.as_slice(), &mut d)?
+            let marker = read_marker(env, ds, d.as_slice())?
+            if marker_is(ds, marker, commit.as_slice(), url.as_slice()) {
+                let mh = match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
+                if not ds.text_eq(mh, e.hash) {
+                    hash_mismatch(
+                        ds,
+                        r,
+                        spec,
+                        e.commit,
+                        "cached",
+                        mh,
+                        e.hash,
+                        "the lock was edited or the repository rewritten: run `charmi update ",
+                    )?
+                    stop = true
+                } else {
+                    var hs = List(u8).init(ds.alloc())
+                    defer hs.deinit()
+                    put(&mut hs, ds.get_text(e.hash))?
+                    if content_matches(env, ds, d.as_slice(), hs.as_slice())? {
+                        let dt = ds.text(d.as_slice())?
+                        done = Some(GitPkg { dir: dt, url: urlt, commit: e.commit, hash: e.hash })
+                    }
                 }
             }
         }
@@ -4441,6 +4801,68 @@ fn lock_unchanged(env: &Env, ds: &mut Diagnostics, path: []u8, lock: &Lock) Abor
     Ok(false)
 }
 
+/// `--locked` on `build`/`check`/`test`/`run`/`tree`: rejects a missing or out-of-date `charmi.lock` with D018.
+pub fn verify_locked_graph(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    mi: u32,
+    g: &Graph,
+) Abort!bool {
+    var path = List(u8).init(ds.alloc())
+    defer path.deinit()
+    join(&mut path, ds.get_text(lockdir(sp, mi)), LOCK_NAME)?
+    let had = inputs.exists(env, ds, path.as_slice())
+    if not had and g.packages.len() == 0 { return Ok(true) }
+    if not had {
+        let m = ds.mark()
+        ds.push("`charmi.lock` is missing, and `--locked` requires an up-to-date lockfile")?
+        let t = ds.since(m)
+        let help = ds.text("run `charmi fetch` and commit `charmi.lock`, or leave out `--locked`")?
+        let l = ds.text("missing lockfile")?
+        let _ = ds.error_full("D018", t, None, l, &[], &[], Some(help))?
+        return Ok(false)
+    }
+    var old = Lock.init()
+    defer old.deinit()
+    if read_lock(env, ds, path.as_slice(), &mut old)? != LockRead.Good { return Ok(false) }
+    var now = Lock.init()
+    defer now.deinit()
+    lock_of(ds, sp, g, &mut now)?
+    if in_workspace(sp, mi) { keep_other_entries(ds, &old, &mut now)? }
+    var idx: usize = 0
+    while idx < now.packages.len() {
+        if now.packages.get_mut(idx) is Some(np) {
+            if lock_get(ds, &old, ds.get_text(np.name)) is Some(op) {
+                if np.id.len == 0 { np.id = op.id }
+                if np.key_fingerprint.len == 0 { np.key_fingerprint = op.key_fingerprint }
+            }
+        }
+        idx = idx +% 1
+    }
+    now.version = old.version
+    var a = List(u8).init(ds.alloc())
+    defer a.deinit()
+    var b = List(u8).init(ds.alloc())
+    defer b.deinit()
+    serialize_lock(ds, &old, &mut a)?
+    serialize_lock(ds, &now, &mut b)?
+    if a.as_slice() == b.as_slice() { return Ok(true) }
+    var moves = List(u8).init(ds.alloc())
+    defer moves.deinit()
+    report_moves(ds, &old, &now, &mut moves)?
+    let m = ds.mark()
+    ds.push("`charmi.lock` is out of date, and `--locked` does not let it change")?
+    let t = ds.since(m)
+    let n = ds.text(strip(moves.as_slice()))?
+    let help = ds.text(
+        "run `charmi fetch` and commit the new `charmi.lock`, or leave out `--locked` (D-2054)",
+    )?
+    let l = ds.text("would change")?
+    let _ = ds.error_full("D018", t, None, l, &[], &[n], Some(help))?
+    Ok(false)
+}
+
 // -- roots: collisions and overlaps ---------------------------------------------------
 
 /// The module and package names directly below `dir`, into `out`.
@@ -4765,7 +5187,7 @@ pub fn fetch_here(
         Ok(Some(m)) => join(&mut lpath, ds.get_text(lockdir(&sp, m)), LOCK_NAME)?,
         _ => join(&mut lpath, dirname(fpath.as_slice()), LOCK_NAME)?,
     }
-    if q.update_lines and mut_ok and not ds.has_errors() {
+    if (q.update_lines or mode == LockMode.Write) and mut_ok and not ds.has_errors() {
         let _ = read_lock(env, ds, lpath.as_slice(), &mut old)?
     }
     var moved = List(u8).init(ds.alloc())
@@ -4812,6 +5234,10 @@ pub fn fetch_here(
     }
     if not ok {
         return Ok(1)
+    }
+    if mode == LockMode.Write and old.version == 1 {
+        var e = env.stderr()
+        let _ = e.write_all("note: upgrading charmi.lock from version 1 to version 2\n")
     }
     if moved.len() > 0 {
         var e = env.stderr()

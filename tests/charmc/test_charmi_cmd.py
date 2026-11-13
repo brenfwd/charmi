@@ -521,6 +521,25 @@ class PackageCommandTests(CharmiTest):
         r = self.charmi("clean", cwd=os.path.join(app, "src"))
         self.assertEqual((r.returncode, r.stderr), (0, "       Clean ../target/ (there is none)\n"))
 
+    def test_add_audit_summary_prints_for_unsafe_and_stays_quiet_for_clean(self) -> None:
+        app = self.app()
+        self.write("cleanpkg/charmi.toml", '[package]\nname = "cleanpkg"\n')
+        self.write("cleanpkg/src/cleanpkg.charmi", "pub fn ok() i32 { 1 }\n")
+        r = self.charmi("add", "../cleanpkg", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+
+        self.write("unsafepkg/charmi.toml", '[package]\nname = "unsafepkg"\n')
+        self.write("unsafepkg/src/unsafepkg.charmi", "pub unsafe fn raw() i32 { 2 }\n")
+        r = self.charmi("add", "../unsafepkg", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("audit: unsafepkg uses unsafe in 1 module\n", r.stdout)
+
+        # Adding an already-present dependency does not re-print the audit line.
+        r = self.charmi("add", "../unsafepkg", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+
 
 def _available() -> bool:
     try:

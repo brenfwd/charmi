@@ -537,9 +537,9 @@ resolve can reject them with a helpful N009.
   and `in_dependency()`; `segs`, `module_path`, `display_name` and
   `link_prefix` stay global (`http.client`).  A dependency file's
   `SourceFile.value_path` is `name/rel.charmi`.  **The lock** is
-  `charmi.lock` (`serialize_lock` / `parse_lock`, `hash_entries`):
-  `fetch_graph` (`charmc fetch` / `update`, `deps.main`) writes it,
-  `load_for_build` only reads it.  **The cache** (`--package-cache`,
+  `charmi.lock` (`LOCK_VERSION = 2`; `serialize_lock` / `parse_lock` read v1 and v2 with optional reserved `id` and `key_fingerprint` fields, and `fetch_here` notes v1-to-v2 upgrades on stderr; `verify_locked_graph` checks `--locked` on `build`/`check`/`test`/`run`/`tree`):
+  `fetch_graph` (`charmi fetch` / `update`, `deps.main`) writes it,
+  `load_for_build` only reads it.  **Vendoring** (`pkgcmd.vendor`): copies resolved git dependencies into `DIR` (default `vendor/` beside the workspace lock directory, skipping `.charmi-pkg`) and writes `charmi-vendor.txt`; `git_locked` and `git_fetch` call `vendor_resolve` to verify that `charmi-vendor.txt` matches the locked URL/commit/hash and hash-check `vendor/<name>` (`content_matches`, `D009`).  `update_mirror` applies `CHARMI_GIT_PROTOCOL` (`ssh`/`git`/`http`) to `https://` remote fetch URLs while keeping canonical mirror keys and lock sources; `resolve_request` emits `warning[D026]` for `branch` dependencies on non-root edges; `project.read_fetch_limit` and `deps.fetch_max` share the MiB `[workspace] fetch-limit` cap.  **The cache** (`--package-cache`,
   default `$XDG_CACHE_HOME/charmi/pkg`): `git/db/<sha256(url)[:16]>.git`
   bare mirrors under `flock`, `git/src/<name>-<commit[:12]>/` read-only
   trees with a `.charmi-pkg` marker (`url`, `commit`, `hash`) made from
@@ -4372,8 +4372,7 @@ the edges (`Edge`, in declaration order) are their `path` dependencies read from
 (`walk`: an iterative worklist; a path dependency that is not a member is followed through its own manifest and
 becomes a `Root`, a directory the member's compile can read).  `closure` (forward or reverse reachability),
 `cycle` (iterative DFS, dev-dependencies excluded) and `classify` (changed files to flags, then dependents to a
-fixpoint) are the whole API; `charmi query` (query.charmi), `--affected` (cli.charmi `narrow_to_affected`) and
-12g's `tree --why` use it, never a copy.  Changed files come from `git` through `deps.run_git`.  Nothing below the
+fixpoint) are the whole API; `charmi query` (query.charmi) and `--affected` (cli.charmi `narrow_to_affected`) use it, while `pkgcmd.why_report` (`charmi tree --why`) walks resolved `SearchPath` package edges (and root `dev_deps`) and reads each parent manifest's `DepSpec` per edge.  Changed files come from `git` through `deps.run_git`.  Nothing below the
 package directory is guessed: a package owns its whole directory.  12a's input logs would narrow, never widen, the
 sets (D-2094).  `Root.dev` marks a directory reached only through a dev-dependency (it counts for `test`
 alone); `classify` also matches a member's lexical directory (a symlinked member) and the `-I` directories
