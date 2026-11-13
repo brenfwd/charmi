@@ -22,6 +22,23 @@ from tests.charmc.test_affected import AffectedTest  # noqa: E402
 N = 12  # members of the generated workspace; the library packages chain: p000 <- p001 <- ...
 GOOD = "pub fn main() void {}\n"
 BAD = "pub fn main() void { let x: u8 = true }\n"
+# passes only under `MAKEFLAGS=-jN --jobserver-auth=fifo:PATH` (the `fifo:` style, GNU make 4.4)
+JOBSERVER_TEST = """import std.testing
+
+extern "c" {
+    fn getenv(name: *u8) ?*u8
+    fn strstr(hay: *u8, needle: *u8) ?*u8
+}
+
+pub fn main() void {}
+
+test "sees the jobserver" {
+    let p = unsafe { getenv("MAKEFLAGS".ptr) }
+    let flags = p ?? return testing.expect(false)
+    let q = unsafe { strstr(flags, "-j2 --jobserver-auth=fifo:".ptr) }
+    testing.expect(q != null)?
+}
+"""
 
 
 class ScaleTest(AffectedTest):
@@ -46,6 +63,15 @@ class ParallelTests(ScaleTest):
             self.assertEqual((par.returncode, par.stdout, par.stderr),
                              (0, serial.stdout, serial.stderr), jobs)
 
+    def assert_stopped_after_prefix(self, stderr: str, prefix: int) -> None:
+        errs = stderr.count("error[T001]")
+        self.assertGreaterEqual(errs, 1, stderr)
+        self.assertLessEqual(errs, prefix, stderr)
+        m = re.search(r"note: stopped after a failure; (\d+) packages? not checked \(", stderr)
+        self.assertIsNotNone(m, stderr)
+        assert m is not None
+        self.assertEqual(errs + int(m.group(1)), N, stderr)
+
     def test_failure_stops_scheduling_and_keep_going_does_not(self) -> None:
         self.make_workspace()
         self.break_member(1)
@@ -54,9 +80,11 @@ class ParallelTests(ScaleTest):
         self.assertIn("note: stopped after a failure; 10 packages not checked "
                       "(p002, p003, p004, p005, p006, and 5 more)\n"
                       "  = help: `--keep-going` finishes the rest\n", serial.stderr)
-        par = self.charmi("check", "-j", "2")  # p000 and p001 in the first batch
+        self.break_member(0)  # both tokens fail: nothing else starts, whatever order they end in
+        par = self.charmi("check", "-j", "2")
         self.assertEqual(par.returncode, 1)
-        self.assertEqual(par.stderr, serial.stderr)
+        self.assert_stopped_after_prefix(par.stderr, 2)
+        self.write("pkgs/p000/src/main.charmi", GOOD)
         self.break_member(5)
         kept = self.charmi("check", "-j", "3", "--keep-going")
         self.assertEqual(kept.returncode, 1)
@@ -66,26 +94,57 @@ class ParallelTests(ScaleTest):
 
     def test_every_child_that_ran_prints_before_the_stop_note(self) -> None:
         self.make_workspace()
-        self.break_member(0)
-        self.break_member(2)  # same batch as p000 and p003: all three ran, all their output shows
+        for i in range(4):  # every token fails: only p000..p003 can run, all their output shows
+            self.break_member(i)
         r = self.charmi("check", "-j", "4")
-        self.assertEqual(r.stderr.count("error[T001]"), 2, r.stderr)
-        self.assertIn("note: stopped after a failure; 8 packages not checked (p004,", r.stderr)
+        self.assert_stopped_after_prefix(r.stderr, 4)
         self.assertLess(r.stderr.rindex("error[T001]"), r.stderr.index("note: stopped"))
 
     def test_jobs_from_the_environment_and_auto(self) -> None:
         self.make_workspace()
         self.break_member(3)
-        for value in ("4", "bogus"):
-            with mock.patch.dict(os.environ, {"CHARMI_JOBS": value}):
-                r = self.charmi("check")
-            self.assertEqual(r.returncode, 1, value)
-            self.assertIn("(p004, p005, p006, p007, p008, and 3 more)", r.stderr, value)
+        with mock.patch.dict(os.environ, {"CHARMI_JOBS": "bogus"}):  # serial
+            r = self.charmi("check")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("(p004, p005, p006, p007, p008, and 3 more)", r.stderr)
+        for i in range(3):  # under a pool of 4 only all-four-failing pins down what ran
+            self.break_member(i)
+        with mock.patch.dict(os.environ, {"CHARMI_JOBS": "4"}):
+            r = self.charmi("check")
+        self.assertEqual(r.returncode, 1)
+        self.assert_stopped_after_prefix(r.stderr, 4)
+        for i in range(3):
+            self.write(f"pkgs/p{i:03d}/src/main.charmi", GOOD)
         with mock.patch.dict(os.environ, {"CHARMI_JOBS": "auto"}):  # as many as this machine holds
             r = self.charmi("check")
         self.assertEqual((r.returncode, r.stderr.count("error[T001]")), (1, 1), r.stderr)
         r = self.charmi("check", "-j", "auto", "--keep-going")
         self.assertEqual(r.stderr.count("error[T001]"), 1, r.stderr)
+
+    def test_pool_output_is_in_member_order(self) -> None:
+        self.make_workspace()
+        for i in (2, 7, 11):
+            self.break_member(i)
+        serial = self.charmi("check", "--keep-going")
+        self.assertEqual(serial.stderr.count("error[T001]"), 3, serial.stderr)
+        runs = [self.charmi("check", "-j", "8", "--keep-going") for _ in range(2)]
+        with mock.patch.dict(os.environ, {"CHARMI_JOBS": "8"}):
+            runs.append(self.charmi("check", "--keep-going"))
+        for r in runs:
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (1, serial.stdout, serial.stderr))
+
+    def test_children_share_a_jobserver(self) -> None:
+        # each member's test reads MAKEFLAGS: a nested make (a C source, 12h) joins the same budget
+        self.make_workspace(3)
+        for i in range(3):
+            self.write(f"pkgs/p{i:03d}/src/main.charmi", JOBSERVER_TEST)
+        env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            serial = self.charmi("test")
+            par = self.charmi("test", "-j", "2")
+        self.assertEqual(serial.returncode, 1, serial.stdout + serial.stderr)
+        self.assertEqual(par.returncode, 0, par.stdout + par.stderr)
+        self.assertEqual(par.stdout.count("test result: ok. 1 passed"), 3, par.stdout)
 
     def test_jobs_must_be_a_number_or_auto(self) -> None:
         self.make_workspace(2)
