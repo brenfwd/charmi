@@ -218,3 +218,20 @@ class ReviewFindingsTest(unittest.TestCase):
     def test_one_action_for_a_value_with_two_exits(self):
         self.assertEqual(self.titles_at("let slot"),
                          ["Generate `deinit` for `Slot` and add `defer slot.deinit()`"])
+
+    def test_one_line_linear_struct(self):
+        src = "const Tok = linear struct { id: u32 }\n\npub fn main() void {}\n"
+        uri = uri_for("code_actions_deinit_oneline.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("Tok") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Generate `deinit` for `Tok`"])
+        after = apply_edits(src, acts[0]["edit"]["changes"][uri])
+        self.assertIn(
+            "const Tok = linear struct {\n    id: u32,\n\n    pub fn deinit(self: Self) void {\n        let Tok { id: _ } = self\n    }\n}\n",
+            after,
+        )
+        diags = self.c.open(uri_for("code_actions_deinit_oneline_after.charmi"), after)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])

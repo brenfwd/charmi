@@ -8,6 +8,7 @@
 // have already, and (for a quick fix) fewer errors (D-1862).
 
 import ast
+import ast.Ast
 import ast.Kind
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -18,8 +19,12 @@ import diagnostics.Span
 import diagnostics.Text
 import fmt.cli
 import fmt.diff
+import fmt.lex_and_parse
+import hir
 import ids.ModId
 import ids.NO_MODULE
+import inputs
+import lexer
 import lsp.analysis
 import lsp.analysis.Analysis
 import lsp.documents
@@ -30,6 +35,7 @@ import lsp.jsonrpc
 import lsp.server
 import lsp.server.Server
 import lsp.server.Verdict
+import project
 import resolve
 import std.collections.List
 import std.env.Env
@@ -37,8 +43,24 @@ import std.hash.fxhash.FxHasher
 import std.json
 import std.json.JsonRef
 import std.mem
+import types
 
 fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn contains(hay: []u8, needle: []u8) bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    let b0 = byte(needle, 0)
+    var i: usize = 0
+    let limit = hay.len -% needle.len
+    while i <= limit {
+        if byte(hay, i) == b0 and mem.starts_with(u8, hay.slice(i, hay.len) ?? "", needle) {
+            return true
+        }
+        i = i +% 1
+    }
+    false
+}
 
 fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
 
@@ -670,6 +692,110 @@ fn enum_deinit_body(
     Ok(ok)
 }
 
+/// Appends one `(from, to, text)` edit to `(froms, tos, cuts, bodies)`.
+fn push_member_edit(
+    from: u32,
+    to: u32,
+    chunk: []u8,
+    bodies: &mut List(u8),
+    cuts: &mut List(usize),
+    froms: &mut List(u32),
+    tos: &mut List(u32),
+) Abort!void {
+    add(bodies, chunk)?
+    cuts.push(bodies.len())?
+    froms.push(from)?
+    tos.push(to)?
+    Ok()
+}
+
+/// The `{` of type declaration `u` (at `x.start..close`), or NONE.
+fn type_open_brace(text: []u8, start: u32, close: u32) u32 {
+    var i = start as usize
+    while i < (close as usize) {
+        if byte(text, i) == LBRACE { return u32_of(i) }
+        i = i +% 1
+    }
+    NONE
+}
+
+/// Encodes the edits that insert `members` (each line indented with `ind + unit`,
+/// ending with a line break) into the body of the struct/enum closing at `close`,
+/// expanding a one-line body across lines when needed.
+fn queue_type_members(
+    text: []u8,
+    def_start: u32,
+    close: u32,
+    ind: []u8,
+    members: []u8,
+    blank_before: bool,
+    bodies: &mut List(u8),
+    cuts: &mut List(usize),
+    froms: &mut List(u32),
+    tos: &mut List(u32),
+) Abort!bool {
+    if byte(text, close as usize) != RBRACE { return Ok(false) }
+    let nl = line_break(text, def_start)
+    let unit = indent_unit(ind)
+    let q = last_token_end(text, close)
+    let last = if q > 0 { byte(text, (q -% 1) as usize) } else { 0 }
+    let is_empty = last == LBRACE
+    let need_comma = not is_empty and last != COMMA and last != RBRACE
+    if first_on_line(text, close) {
+        if need_comma { push_member_edit(q, q, ",", bodies, cuts, froms, tos)? }
+        let ls = line_start(text, close)
+        var chunk = List(u8).init(bodies.alloc)
+        errdefer chunk.deinit()
+        if blank_before and not is_empty { add(&mut chunk, nl)? }
+        add(&mut chunk, members)?
+        push_member_edit(ls, ls, chunk.as_slice(), bodies, cuts, froms, tos)?
+        chunk.deinit()
+        return Ok(true)
+    }
+    let open = type_open_brace(text, def_start, close)
+    if open == NONE { return Ok(false) }
+    if not is_empty and line_start(text, open) == line_start(text, close) {
+        var p = (open +% 1) as usize
+        while p < (q as usize) and is_blank(byte(text, p)) { p = p +% 1 }
+        var lead = List(u8).init(bodies.alloc)
+        errdefer lead.deinit()
+        add(&mut lead, nl)?
+        add(&mut lead, ind)?
+        add(&mut lead, unit)?
+        push_member_edit(open +% 1, u32_of(p), lead.as_slice(), bodies, cuts, froms, tos)?
+        lead.deinit()
+    }
+    var tail = List(u8).init(bodies.alloc)
+    errdefer tail.deinit()
+    if need_comma { add(&mut tail, ",")? }
+    add(&mut tail, nl)?
+    if blank_before and not is_empty { add(&mut tail, nl)? }
+    add(&mut tail, members)?
+    add(&mut tail, ind)?
+    push_member_edit(q, close, tail.as_slice(), bodies, cuts, froms, tos)?
+    tail.deinit()
+    Ok(true)
+}
+
+/// Emits `(froms, tos, cuts, bodies)` into `acts` after `acts.begin*`.
+fn flush_member_edits(
+    acts: &mut Actions,
+    bodies: []u8,
+    cuts: []usize,
+    froms: []u32,
+    tos: []u32,
+) Abort!void {
+    var from: usize = 0
+    var j: usize = 0
+    while j < cuts.len {
+        let to = at_usize(cuts, j)
+        acts.edit(at(froms, j), at(tos, j), bodies.slice(from, to) ?? "")?
+        from = to
+        j = j +% 1
+    }
+    Ok()
+}
+
 /// Adds "Generate `deinit`" for linear type def `t` (no release method yet):
 /// a struct's or enum's body as in D-1861, and the same for every linear
 /// type of the document it holds that has none (one action, one edit per
@@ -687,13 +813,15 @@ fn gen_deinit(
     var pending = List(u32).init(acts.buf.alloc)
     errdefer pending.deinit()
     for r in roots { add_pending(&mut pending, r)? }
-    // The bodies, then their insertion offsets: all built before the action begins.
+    // The bodies, then their edits: all built before the action begins.
     var bodies = List(u8).init(acts.buf.alloc)
     errdefer bodies.deinit()
     var cuts = List(usize).init(acts.buf.alloc)
     errdefer cuts.deinit()
-    var ats = List(u32).init(acts.buf.alloc)
-    errdefer ats.deinit()
+    var froms = List(u32).init(acts.buf.alloc)
+    errdefer froms.deinit()
+    var tos = List(u32).init(acts.buf.alloc)
+    errdefer tos.deinit()
     var ok = true
     var k: usize = 0
     while ok and k < pending.len() and k < 16 {
@@ -707,35 +835,55 @@ fn gen_deinit(
             },
         }
         let close = if sp.end > 0 { sp.end - 1 } else { 0 }
-        if sp.file != an.file or
-            byte(text, close as usize) != RBRACE or
-            not first_on_line(text, close) {
+        if sp.file != an.file or byte(text, close as usize) != RBRACE {
             ok = false
             break
         }
         let x = *(ix.def(u) ?? break)
         let ind = indent_at(text, x.start)
+        let nl = line_break(text, x.start)
+        let unit = indent_unit(ind)
         var inner = List(u8).init(acts.buf.alloc)
         errdefer inner.deinit()
         add(&mut inner, ind)?
-        add(&mut inner, "        ")?
-        add(&mut bodies, "\n")?
-        add(&mut bodies, ind)?
+        add(&mut inner, unit)?
+        add(&mut inner, unit)?
+        var member = List(u8).init(acts.buf.alloc)
+        errdefer member.deinit()
+        add(&mut member, ind)?
+        add(&mut member, unit)?
         if used_in_container(an, ix, ix.name(u)) and not disposable(ix, u)? {
-            add(&mut bodies, "    pub const DISPOSABLE = true\n\n")?
-            add(&mut bodies, ind)?
+            add(&mut member, "pub const DISPOSABLE = true")?
+            add(&mut member, nl)?
+            add(&mut member, nl)?
+            add(&mut member, ind)?
+            add(&mut member, unit)?
         }
-        add(&mut bodies, "    pub fn deinit(self: Self) void {\n")?
+        add(&mut member, "pub fn deinit(self: Self) void {\n")?
         ok = if x.kind == index.K_ENUM {
-            enum_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut bodies)?
+            enum_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut member)?
         } else {
-            struct_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut bodies)?
+            struct_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut member)?
         }
-        add(&mut bodies, ind)?
-        add(&mut bodies, "    }\n")?
+        add(&mut member, ind)?
+        add(&mut member, unit)?
+        add(&mut member, "}\n")?
         inner.deinit()
-        cuts.push(bodies.len())?
-        ats.push(line_start(text, close))?
+        if ok {
+            ok = queue_type_members(
+                text,
+                x.start,
+                close,
+                ind,
+                member.as_slice(),
+                true,
+                &mut bodies,
+                &mut cuts,
+                &mut froms,
+                &mut tos,
+            )?
+        }
+        member.deinit()
     }
     if ok {
         var title = List(u8).init(acts.buf.alloc)
@@ -755,20 +903,19 @@ fn gen_deinit(
         let kind = if diag == NONE { ActionKind.Generate } else { ActionKind.QuickFix }
         acts.begin(kind, title.as_slice(), diag)?
         title.deinit()
-        var from: usize = 0
-        j = 0
-        while j < cuts.len() {
-            let to = at_usize(cuts.as_slice(), j)
-            let off = at(ats.as_slice(), j)
-            acts.edit(off, off, bodies.as_slice().slice(from, to) ?? "")?
-            from = to
-            j = j +% 1
-        }
+        flush_member_edits(
+            acts,
+            bodies.as_slice(),
+            cuts.as_slice(),
+            froms.as_slice(),
+            tos.as_slice(),
+        )?
     }
     pending.deinit()
     bodies.deinit()
     cuts.deinit()
-    ats.deinit()
+    froms.deinit()
+    tos.deinit()
     Ok(ok)
 }
 
@@ -1123,7 +1270,7 @@ fn zero_value(w: []u8) []u8 {
     if w.len == 0 { return "" }
     if byte(w, 0) == QUESTION { return "None" }
     if eq(w, "bool") { return "false" }
-    if eq(w, "[]u8") { return "\"\"" }
+    if eq(w, "[]u8") or eq(w, "Str") { return "\"\"" }
     if eq(w, "f32") or eq(w, "f64") { return "0.0" }
     if eq(w, "usize") or eq(w, "isize") { return "0" }
     let c = byte(w, 0)
@@ -1238,10 +1385,148 @@ fn put_items(
     Ok()
 }
 
+/// Whether HIR pattern `p` covers every payload of its enclosing variant (no nested literal/enum guard).
+fn irrefutable_sub(h: &hir.Hir, p: ?hir.PatId) bool {
+    let pid = match p { Some(x) => x, None => return true }
+    let hp = h.pat(pid) ?? return false
+    match &hp.kind {
+        hir.HPatKind.Wild => true,
+        hir.HPatKind.Bind(_) => true,
+        _ => false,
+    }
+}
+
+/// Appends `"<pat> => {}"` into `(buf, cuts)` when `pat` is uncovered in `match` at `start`.
+fn collect_all_missing_arms(
+    an: &Analysis,
+    start: u32,
+    sample_pat: []u8,
+    buf: &mut List(u8),
+    cuts: &mut List(usize),
+) Abort!void {
+    let p = match &an.res.sema { Some(p) => p, None => return Ok() }
+    let h = &p.hir
+    var hm_opt: ?hir.HMatch = None
+    var ei_idx: usize = 0
+    let ne = h.exprs.len()
+    while ei_idx < ne {
+        let eid = hir.ExprId.try_from(ei_idx) ?? break
+        ei_idx = ei_idx +% 1
+        let ex = h.expr(eid) ?? continue
+        match &ex.kind {
+            hir.HExprKind.Match(m) => {
+                if m.match_span.file == an.file and m.match_span.start == start {
+                    hm_opt = Some(*m)
+                    break
+                }
+            },
+            _ => {},
+        }
+    }
+    let hm = match hm_opt { Some(m) => m, None => return Ok() }
+    let sc = h.expr(hm.scrutinee) ?? return Ok()
+    var ty = sc.ty
+    while p.ts.kind(ty) is types.Ty.Ref(rf) { ty = rf.to }
+    if p.ts.kind(ty) is types.Ty.Bool {
+        var has_false = false
+        var has_true = false
+        for aid in h.ids_of(hm.arms) {
+            let arm = h.arm(aid) ?? continue
+            for pid in h.typed_ids(hir.PatId, arm.pats) {
+                let hp = h.pat(pid) ?? continue
+                match &hp.kind {
+                    hir.HPatKind.Wild => {
+                        has_false = true
+                        has_true = true
+                    },
+                    hir.HPatKind.Bind(_) => {
+                        has_false = true
+                        has_true = true
+                    },
+                    hir.HPatKind.Lit(l) => {
+                        if l.value.mag == 0 { has_false = true } else { has_true = true }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if not has_false {
+            add(buf, "false => {}")?
+            cuts.push(buf.len())?
+        }
+        if not has_true {
+            add(buf, "true => {}")?
+            cuts.push(buf.len())?
+        }
+        return Ok()
+    }
+    let ei = match p.ts.enum_of(ty) { Some(e) => e, None => return Ok() }
+    let nv = ei.variants.len()
+    if nv == 0 { return Ok() }
+    var covered = List(bool).init(buf.alloc)
+    errdefer covered.deinit()
+    for _ in 0..nv { covered.push(false)? }
+    for aid in h.ids_of(hm.arms) {
+        let arm = h.arm(aid) ?? continue
+        for pid in h.typed_ids(hir.PatId, arm.pats) {
+            let hp = h.pat(pid) ?? continue
+            match &hp.kind {
+                hir.HPatKind.Variant(v) => {
+                    if v.variant >= 0 and irrefutable_sub(h, v.sub) {
+                        let vi = v.variant as usize
+                        if covered.get_mut(vi) is Some(slot) { *slot = true }
+                    }
+                },
+                hir.HPatKind.Wild => {
+                    for vi in 0..nv {
+                        if covered.get_mut(vi) is Some(slot) { *slot = true }
+                    }
+                },
+                hir.HPatKind.Bind(_) => {
+                    for vi in 0..nv {
+                        if covered.get_mut(vi) is Some(slot) { *slot = true }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    let dotted = sample_pat.len > 0 and byte(sample_pat, 0) == DOT
+    let ename = p.ts.text(ei.name)
+    let is_builtin = not (ei.builtin is types.Builtin.NoBuiltin)
+    var vi: usize = 0
+    for v in ei.variants.as_slice() {
+        let is_cov = *(covered.get(vi) ?? &false)
+        vi = vi +% 1
+        if is_cov { continue }
+        if not is_builtin {
+            if dotted {
+                add(buf, ".")?
+            } else {
+                add(buf, ename)?
+                add(buf, ".")?
+            }
+        }
+        add(buf, p.ts.text(v.name))?
+        if v.payload.is_some() { add(buf, "(_)")? }
+        add(buf, " => {}")?
+        cuts.push(buf.len())?
+    }
+    covered.deinit()
+    Ok()
+}
+
 /// T022 "`match` is not exhaustive: pattern `P` is not covered": "Add the arm
-/// `P => {}`" (offered only where an empty arm compiles: a `match` used as a
-/// statement; the check decides).
-fn t022_fix(text: []u8, id: u32, msg: []u8, close: u32, acts: &mut Actions) Abort!void {
+/// `P => {}`", and when 2+ variants/bools are missing, "Add all missing arms".
+fn t022_fix(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    start: u32,
+    msg: []u8,
+    close: u32,
+    acts: &mut Actions,
+) Abort!void {
     if not mem.starts_with(u8, msg, "`match` is not exhaustive") { return Ok() }
     let pat = quoted(msg, 1)
     if pat.len == 0 { return Ok() }
@@ -1252,6 +1537,25 @@ fn t022_fix(text: []u8, id: u32, msg: []u8, close: u32, acts: &mut Actions) Abor
     let cuts = [arm.len()]
     put_items(text, close, arm.as_slice(), &cuts, "Add the arm ", id, acts)?
     arm.deinit()
+    var all_buf = List(u8).init(acts.buf.alloc)
+    errdefer all_buf.deinit()
+    var all_cuts = List(usize).init(acts.buf.alloc)
+    errdefer all_cuts.deinit()
+    collect_all_missing_arms(an, start, pat, &mut all_buf, &mut all_cuts)?
+    if all_cuts.len() >= 2 {
+        var items = List([]u8).init(acts.buf.alloc)
+        errdefer items.deinit()
+        var from: usize = 0
+        for c in all_cuts.as_slice() {
+            items.push(all_buf.as_slice().slice(from, c) ?? "")?
+            from = c
+        }
+        acts.begin_with(ActionKind.QuickFix, "Add all missing arms", id, true)?
+        append_to_list(text, close, items.as_slice(), acts)?
+        items.deinit()
+    }
+    all_cuts.deinit()
+    all_buf.deinit()
     Ok()
 }
 
@@ -1293,7 +1597,7 @@ fn list_fixes(an: &Analysis, text: []u8, id: u32, lo: u32, hi: u32, acts: &mut A
     if close == NONE or d.span.start > hi or close < lo { return Ok() }
     let msg = an.ds.get_text(d.message)
     if eq(code, "T008") { return t008_fix(an, text, id, msg, close, acts) }
-    t022_fix(text, id, msg, close, acts)
+    t022_fix(an, text, id, d.span.start, msg, close, acts)
 }
 
 // ---------------------------------------------------------------------------
@@ -1336,6 +1640,8 @@ fn put_stub(text: []u8, out: &mut List(u8)) Abort!bool {
     add(out, text)?
     if r.len == 0 or eq(r, "void") {
         add(out, " {}")?
+    } else if mem.ends_with(u8, r, "!void") {
+        add(out, " { Ok() }")?
     } else if zero_value(r).len > 0 {
         add(out, " { ")?
         add(out, zero_value(r))?
@@ -1370,15 +1676,13 @@ fn c005_fix(an: &Analysis, text: []u8, id: u32, acts: &mut Actions) Abort!void {
     let x = *(ix.def(st) ?? return Ok())
     let sp = an.res.ast.span(ast.NodeId { i: type_node(an, ix, st) }) ?? return Ok()
     let close = if sp.end > 0 { sp.end - 1 } else { return Ok() }
-    if sp.file != an.file or
-        byte(text, close as usize) != RBRACE or
-        not first_on_line(text, close) {
-        return Ok()
-    }
+    if sp.file != an.file or byte(text, close as usize) != RBRACE { return Ok() }
     var notes = List(Text).init(acts.buf.alloc)
     errdefer notes.deinit()
     an.ds.notes_of(id, &mut notes)?
     let ind = indent_at(text, x.start)
+    let unit = indent_unit(ind)
+    let nl = line_break(text, x.start)
     var body = List(u8).init(acts.buf.alloc)
     errdefer body.deinit()
     var n: usize = 0
@@ -1390,23 +1694,53 @@ fn c005_fix(an: &Analysis, text: []u8, id: u32, acts: &mut Actions) Abort!void {
         errdefer one.deinit()
         if put_stub(sig, &mut one)? {
             add(&mut body, ind)?
-            add(&mut body, "    ")?
+            add(&mut body, unit)?
             add(&mut body, one.as_slice())?
-            add(&mut body, "\n")?
+            add(&mut body, nl)?
             n = n +% 1
         }
         one.deinit()
     }
     if n > 0 {
-        var title = List(u8).init(acts.buf.alloc)
-        errdefer title.deinit()
-        add(&mut title, "Add the missing members of `")?
-        add(&mut title, quoted(msg, 1))?
-        add(&mut title, "` (placeholder bodies)")?
-        acts.begin_with(ActionKind.QuickFix, title.as_slice(), id, true)?
-        let at_ = line_start(text, close)
-        acts.edit(at_, at_, body.as_slice())?
-        title.deinit()
+        var bodies = List(u8).init(acts.buf.alloc)
+        errdefer bodies.deinit()
+        var cuts = List(usize).init(acts.buf.alloc)
+        errdefer cuts.deinit()
+        var froms = List(u32).init(acts.buf.alloc)
+        errdefer froms.deinit()
+        var tos = List(u32).init(acts.buf.alloc)
+        errdefer tos.deinit()
+        if queue_type_members(
+            text,
+            x.start,
+            close,
+            ind,
+            body.as_slice(),
+            false,
+            &mut bodies,
+            &mut cuts,
+            &mut froms,
+            &mut tos,
+        )? {
+            var title = List(u8).init(acts.buf.alloc)
+            errdefer title.deinit()
+            add(&mut title, "Add the missing members of `")?
+            add(&mut title, quoted(msg, 1))?
+            add(&mut title, "` (placeholder bodies)")?
+            acts.begin_with(ActionKind.QuickFix, title.as_slice(), id, true)?
+            flush_member_edits(
+                acts,
+                bodies.as_slice(),
+                cuts.as_slice(),
+                froms.as_slice(),
+                tos.as_slice(),
+            )?
+            title.deinit()
+        }
+        bodies.deinit()
+        cuts.deinit()
+        froms.deinit()
+        tos.deinit()
     }
     body.deinit()
     notes.deinit()
@@ -1870,8 +2204,8 @@ fn has_from_variant(an: &Analysis, ix: &Index, t: u32, v: []u8) Abort!bool {
     Ok(found)
 }
 
-/// The variant `V` of `Err(.V(e))` / `Err(E.V(e))` when exactly one error enum of the document has a
-/// `@from` variant of that name (`E` given: that one); false otherwise.
+/// The variant `V` of `Err(.V(e))` / `Err(E.V(e))` when at least one error enum of the document
+/// has a `@from` variant of that name (`E` given: that one); the check verifies it lifts cleanly.
 fn lifts_variant(an: &Analysis, ix: &Index, ctor: []u8) Abort!bool {
     var dot = ctor.len
     while dot > 0 and byte(ctor, dot -% 1) != DOT { dot = dot -% 1 }
@@ -1890,12 +2224,96 @@ fn lifts_variant(an: &Analysis, ix: &Index, ctor: []u8) Abort!bool {
         }
         d = d +% 1
     }
-    Ok(count == 1)
+    Ok(count >= 1)
 }
 
-/// A two-arm `match` over a `Result` whose `Err` arm returns the error wrapped in a `@from` variant is
-/// `r?`: the same lifting, written once.  Offered only where the wrapping is by a `@from` variant; the
-/// check then confirms the edited function compiles.
+/// Whether node `id` is in tail-expression position inside `expr` (bounded stack, no recursion).
+fn is_tail_of(a: &ast.Ast, expr: u32, target: u32) bool {
+    var stack: [32]u32 = [
+        expr,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    var sp: usize = 1
+    while sp > 0 and sp <= 32 {
+        sp = sp - 1
+        let cur = stack[sp]
+        if cur == target { return true }
+        let n = a.get(node(cur)) ?? continue
+        match &n.kind {
+            Kind.Block(b) => {
+                if b.tail is Some(t) and sp < 32 {
+                    stack[sp] = t.i
+                    sp = sp + 1
+                }
+            },
+            Kind.If(iv) => {
+                if sp < 32 {
+                    stack[sp] = iv.then.i
+                    sp = sp + 1
+                }
+                if iv.else_ is Some(el) and sp < 32 {
+                    stack[sp] = el.i
+                    sp = sp + 1
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether `match` node `target` is the tail expression of its enclosing function body.
+fn is_fn_tail(a: &ast.Ast, target: u32) bool {
+    var i: u32 = 0
+    while i < a.len() {
+        let n = a.get(node(i))
+        i = i +% 1
+        match n {
+            Some(nd) => match &nd.kind {
+                Kind.FnDecl(fd) => {
+                    if fd.body is Some(b) and is_tail_of(a, b.i, target) { return true }
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+/// A two-arm `match` over a `Result` whose `Err` arm returns or yields the error (`return Err(e)`,
+/// `return Err(.V(e))`, `Err(e)`, or `Err(.V(e))`) becomes `r?` (or `Ok(r?)` in tail `Ok(v) => Ok(v)`
+/// form): the check confirms that `?` lifts the error type cleanly.
 fn match_to_try(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
     let a = &an.res.ast
     var i: u32 = 0
@@ -1931,16 +2349,39 @@ fn match_to_try(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions)
         let (_, eb) = arm_of(a, arms[err_arm]) ?? continue
         let ok_body = unbraced(span_text(an, text, node(ob)) ?? continue)
         let err_body = unbraced(span_text(an, text, node(eb)) ?? continue)
-        if not eq(ok_body, v) or not mem.starts_with(u8, err_body, "return Err(") { continue }
-        // `return Err(<ctor>(e))`
-        let inner = err_body.slice(11, err_body.len) ?? continue
-        if not mem.ends_with(u8, inner, "))") { continue }
-        let call = inner.slice(0, inner.len -% 2) ?? continue
-        if not mem.ends_with(u8, call, e) { continue }
-        let ctor_end = call.len -% e.len
-        if ctor_end < 2 or byte(call, ctor_end -% 1) != LPAREN { continue }
-        let ctor = call.slice(0, ctor_end -% 1) ?? continue
-        if not lifts_variant(an, &an.ix, ctor)? { continue }
+        // Value `Ok(v) => v`, statement `Ok(_) => {}` / `Ok(v) => {}`, or tail `Ok(v) => Ok(v)`.
+        let is_val = not eq(v, "_") and eq(ok_body, v)
+        let is_stmt = ok_body.len == 0
+        let is_tail_ok = not eq(v, "_") and eq(ctor_binding(ok_body, "Ok"), v)
+        if not (is_val or is_stmt or is_tail_ok) { continue }
+        var has_ret = false
+        var err_expr = err_body
+        if mem.starts_with(u8, err_body, "return ") {
+            has_ret = true
+            err_expr = err_body.slice(7, err_body.len) ?? continue
+            while err_expr.len > 0 and is_blank(byte(err_expr, 0)) {
+                err_expr = err_expr.slice(1, err_expr.len) ?? ""
+            }
+        }
+        if not has_ret and not (is_tail_ok and is_fn_tail(a, id.i)) { continue }
+        if not mem.starts_with(u8, err_expr, "Err(") or not mem.ends_with(u8, err_expr, ")") {
+            continue
+        }
+        let err_inner = err_expr.slice(4, err_expr.len -% 1) ?? continue
+        var lifted = false
+        if eq(err_inner, e) {
+            lifted = false
+        } else {
+            // `<ctor>(e)` where `ctor` names a `@from` variant
+            if not mem.ends_with(u8, err_inner, ")") { continue }
+            let call = err_inner.slice(0, err_inner.len -% 1) ?? continue
+            if not mem.ends_with(u8, call, e) { continue }
+            let ctor_end = call.len -% e.len
+            if ctor_end < 2 or byte(call, ctor_end -% 1) != LPAREN { continue }
+            let ctor = call.slice(0, ctor_end -% 1) ?? continue
+            if not lifts_variant(an, &an.ix, ctor)? { continue }
+            lifted = true
+        }
         let sp_scrut = span_text(an, text, node(m.scrutinee.i)) ?? continue
         let scrut_kind_ok = match &(a.get(node(m.scrutinee.i)) ?? continue).kind {
             Kind.Call(_) => true,
@@ -1951,13 +2392,16 @@ fn match_to_try(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions)
         if not scrut_kind_ok or has_comment(text, sp.start, sp.end) { continue }
         var r = List(u8).init(acts.buf.alloc)
         errdefer r.deinit()
+        if is_tail_ok { add(&mut r, "Ok(")? }
         add(&mut r, sp_scrut)?
         add(&mut r, "?")?
-        acts.begin(
-            ActionKind.Generate,
-            "Replace `match` with `?` (the `@from` variant lifts the error)",
-            NONE,
-        )?
+        if is_tail_ok { add(&mut r, ")")? }
+        let title: []u8 = if lifted {
+            "Replace `match` with `?` (the `@from` variant lifts the error)"
+        } else {
+            "Replace `match` with `?`"
+        }
+        acts.begin(ActionKind.Generate, title, NONE)?
         acts.edit(sp.start, sp.end, r.as_slice())?
         r.deinit()
     }
@@ -1976,12 +2420,102 @@ fn exportable(k: &resolve.SymKind) bool {
     }
 }
 
-/// The one module the analysis loaded, other than the document's, that
-/// declares a `pub` fn, type or const named `name` (NONE: none, or several).
-fn sole_exporter(an: &Analysis, name: []u8) ModId {
+/// Whether `mpath` matches a module already loaded by `an`.
+fn mod_already_loaded(an: &Analysis, mpath: []u8) bool {
+    for ms in an.res.scope.mods.as_slice() {
+        if eq(an.ds.get_text(ms.module_path), mpath) { return true }
+    }
+    false
+}
+
+/// Whether top-level AST of module `m` exports `pub` fn, extern fn, or const/type `name`.
+fn ast_exports_name(a: &Ast, m: ast.NodeId, name: []u8) bool {
+    let mn = a.get(m) ?? return false
+    let items = match &mn.kind { Kind.Module(md) => md.items, _ => return false }
+    for it in a.list(items) {
+        let nd = a.get(it) ?? continue
+        match &nd.kind {
+            Kind.FnDecl(f) => {
+                if f.head.is_pub and eq(a.name(f.name), name) { return true }
+            },
+            Kind.ConstDecl(c) => {
+                if c.head.is_pub and eq(a.name(c.name), name) { return true }
+            },
+            Kind.ExternBlock(eb) => {
+                if eb.head.is_pub {
+                    for fid in a.list(eb.fns) {
+                        let fn_nd = a.get(fid) ?? continue
+                        if &fn_nd.kind is Kind.FnDecl(f) and
+                            f.head.is_pub and
+                            eq(a.name(f.name), name) {
+                            return true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Parses `src` (path `full`) only to test if it exports `pub` `name` at module scope.
+fn file_exports_name(
+    env: &Env,
+    alloc: mem.Allocator,
+    full: []u8,
+    name: []u8,
+    src_buf: &mut List(u8),
+) Abort!bool {
+    src_buf.clear()
+    if fmt.cli.read_file(env, full, src_buf)? != 0 { return Ok(false) }
+    if not contains(src_buf.as_slice(), name) { return Ok(false) }
+    var ds = Diagnostics.init(alloc)
+    defer ds.deinit()
+    var a = Ast.init(alloc)
+    defer a.deinit()
+    var tk = lexer.TokenArena.init(alloc)
+    defer tk.deinit()
+    var sink = lexer.TriviaSink.init(alloc)
+    defer sink.deinit()
+    var flat = List(u32).init(alloc)
+    defer flat.deinit()
+    let parsed = lex_and_parse(
+        &mut ds,
+        &mut a,
+        &mut tk,
+        full,
+        src_buf.as_slice(),
+        &mut sink,
+        &mut flat,
+    )?
+    match parsed.module {
+        Some(m) => Ok(ast_exports_name(&a, m, name)),
+        None => Ok(false),
+    }
+}
+
+/// The `Std` root directory of `an`'s search path ("" when absent).
+fn std_root_dir(an: &Analysis) []u8 {
+    let sp = match &an.res.search { Some(s) => s, None => return "" }
+    for r in sp.roots.as_slice() {
+        if r.kind is project.RootKind.Std {
+            let rp = an.ds.get_text(r.real)
+            return if rp.len > 0 { rp } else { an.ds.get_text(r.dir) }
+        }
+    }
+    ""
+}
+
+/// Finds the sole exporter of `name` across loaded modules and the entire `std`
+/// source tree (excluding `std.sys.*`), or a `std.<name>` module fallback when
+/// no symbol matches. Writes the import path (e.g. `std.collections.Map` or
+/// `std.fs`) into `path_out` and returns true when unique.
+fn find_sole_exporter(env: &Env, an: &Analysis, name: []u8, path_out: &mut List(u8)) Abort!bool {
+    path_out.clear()
     let sc = &an.res.scope
     let own = an.res.entry ?? NO_MODULE
-    var found = NO_MODULE
+    var count: u32 = 0
     var i: u32 = 0
     while (i as usize) < sc.mods.len() {
         let m = ModId.from(i)
@@ -1991,12 +2525,114 @@ fn sole_exporter(an: &Analysis, name: []u8) ModId {
             x.module == m and
             x.is_pub and
             exportable(&x.kind) {
-            if found != NO_MODULE { return NO_MODULE }
-            found = m
+            if count > 0 { return Ok(false) }
+            if sc.mods.get(i as usize) is Some(ms) {
+                path_out.clear()
+                add(path_out, an.ds.get_text(ms.module_path))?
+                add(path_out, ".")?
+                add(path_out, name)?
+            }
+            count = count +% 1
         }
         i = i +% 1
     }
-    found
+    let std_dir = std_root_dir(an)
+    if std_dir.len > 0 {
+        let alloc = path_out.alloc
+        var dir_buf = List(u8).init(alloc)
+        defer dir_buf.deinit()
+        var dir_cuts = List(usize).init(alloc)
+        defer dir_cuts.deinit()
+        var pref_buf = List(u8).init(alloc)
+        defer pref_buf.deinit()
+        var pref_cuts = List(usize).init(alloc)
+        defer pref_cuts.deinit()
+        add(&mut dir_buf, std_dir)?
+        dir_cuts.push(dir_buf.len())?
+        add(&mut pref_buf, "std")?
+        pref_cuts.push(pref_buf.len())?
+        var cur_dir_start: usize = 0
+        var cur_pref_start: usize = 0
+        var idx: usize = 0
+        var names_buf = List(u8).init(alloc)
+        defer names_buf.deinit()
+        var full = List(u8).init(alloc)
+        defer full.deinit()
+        var mpath = List(u8).init(alloc)
+        defer mpath.deinit()
+        var src_buf = List(u8).init(alloc)
+        defer src_buf.deinit()
+        var cur_dir_buf = List(u8).init(alloc)
+        defer cur_dir_buf.deinit()
+        var cur_pref_buf = List(u8).init(alloc)
+        defer cur_pref_buf.deinit()
+        while idx < dir_cuts.len() and count <= 1 {
+            let dir_end = at_usize(dir_cuts.as_slice(), idx)
+            let pref_end = at_usize(pref_cuts.as_slice(), idx)
+            cur_dir_buf.clear()
+            add(&mut cur_dir_buf, dir_buf.as_slice().slice(cur_dir_start, dir_end) ?? "")?
+            cur_pref_buf.clear()
+            add(&mut cur_pref_buf, pref_buf.as_slice().slice(cur_pref_start, pref_end) ?? "")?
+            let cur_dir = cur_dir_buf.as_slice()
+            let cur_pref = cur_pref_buf.as_slice()
+            cur_dir_start = dir_end
+            cur_pref_start = pref_end
+            idx = idx +% 1
+            names_buf.clear()
+            if not inputs.names_now(env, cur_dir, &mut names_buf) { continue }
+            var off: usize = 0
+            while off < names_buf.len() and count <= 1 {
+                var e = off
+                while e < names_buf.len() and byte(names_buf.as_slice(), e) != 0 { e = e +% 1 }
+                let fname = names_buf.as_slice().slice(off, e) ?? ""
+                off = e +% 1
+                if fname.len == 0 or eq(fname, ".") or eq(fname, "..") { continue }
+                if eq(cur_pref, "std") and eq(fname, "sys") { continue }
+                full.clear()
+                add(&mut full, cur_dir)?
+                add(&mut full, "/")?
+                add(&mut full, fname)?
+                if mem.ends_with(u8, fname, ".charmi") and inputs.isfile_now(env, full.as_slice()) {
+                    let stem = fname.slice(0, fname.len -% 7) ?? ""
+                    if not project.is_identifier(stem) { continue }
+                    mpath.clear()
+                    add(&mut mpath, cur_pref)?
+                    add(&mut mpath, ".")?
+                    add(&mut mpath, stem)?
+                    if mod_already_loaded(an, mpath.as_slice()) { continue }
+                    if file_exports_name(env, alloc, full.as_slice(), name, &mut src_buf)? {
+                        count = count +% 1
+                        if count > 1 { break }
+                        path_out.clear()
+                        add(path_out, mpath.as_slice())?
+                        add(path_out, ".")?
+                        add(path_out, name)?
+                    }
+                } else if project.is_identifier(fname) and inputs.isdir_now(env, full.as_slice()) {
+                    add(&mut dir_buf, full.as_slice())?
+                    dir_cuts.push(dir_buf.len())?
+                    add(&mut pref_buf, cur_pref)?
+                    add(&mut pref_buf, ".")?
+                    add(&mut pref_buf, fname)?
+                    pref_cuts.push(pref_buf.len())?
+                }
+            }
+        }
+        if count == 0 and project.is_identifier(name) {
+            full.clear()
+            add(&mut full, std_dir)?
+            add(&mut full, "/")?
+            add(&mut full, name)?
+            add(&mut full, ".charmi")?
+            if inputs.isfile_now(env, full.as_slice()) {
+                path_out.clear()
+                add(path_out, "std.")?
+                add(path_out, name)?
+                return Ok(true)
+            }
+        }
+    }
+    Ok(count == 1)
 }
 
 /// Whether `a` sorts before `b` (bytes).
@@ -2030,22 +2666,28 @@ fn import_at(an: &Analysis, text: []u8, line: []u8) (u32, bool) {
     if after == NONE { (0, true) } else { (after, false) }
 }
 
-/// N001 "cannot find value `X` in this scope" where exactly one loaded module
-/// exports `X`: "Import `m.X`", the import in sorted place.
-fn n001_fix(an: &Analysis, text: []u8, id: u32, msg: []u8, acts: &mut Actions) Abort!void {
+/// N001 "cannot find value `X` in this scope" where a unique module (loaded
+/// or anywhere in `std`) exports `X` (or `std.<X>` exists): "Import `m.X`".
+fn n001_fix(
+    env: &Env,
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    msg: []u8,
+    acts: &mut Actions,
+) Abort!void {
     if not mem.starts_with(u8, msg, "cannot find ") or
         not mem.ends_with(u8, msg, "` in this scope") {
         return Ok()
     }
     let name = quoted(msg, 0)
     if name.len == 0 { return Ok() }
-    let m = sole_exporter(an, name)
-    let ms = an.res.scope.mods.get(m as usize) ?? return Ok()
     var path = List(u8).init(acts.buf.alloc)
     errdefer path.deinit()
-    add(&mut path, an.ds.get_text(ms.module_path))?
-    add(&mut path, ".")?
-    add(&mut path, name)?
+    if not find_sole_exporter(env, an, name, &mut path)? {
+        path.deinit()
+        return Ok()
+    }
     var line = List(u8).init(acts.buf.alloc)
     errdefer line.deinit()
     add(&mut line, "import ")?
@@ -2062,6 +2704,452 @@ fn n001_fix(an: &Analysis, text: []u8, id: u32, msg: []u8, acts: &mut Actions) A
     title.deinit()
     line.deinit()
     path.deinit()
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
+// Interface & protocol skeletons: `format`, `eq`, `hash`+`eql`, `wire` (item 4)
+
+/// Whether type def `st` already declares a member named `name`.
+fn type_has_member(ix: &Index, st: u32, name: []u8) bool {
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if x.parent == st and eq(ix.name(d), name) { return true }
+        d = d +% 1
+    }
+    false
+}
+
+/// Joins import path `syms` with `.` into `out`.
+fn join_import_path(a: &Ast, syms: []ast.Sym, out: &mut List(u8)) Abort!void {
+    out.clear()
+    for s in syms {
+        if out.len() > 0 { add(out, ".")? }
+        add(out, a.name(s))?
+    }
+    Ok()
+}
+
+/// Checks whether the document imports `prefix` (e.g. `std.wire`, `std.io`, `std.testing`);
+/// returns the module's last path segment / alias for qualified access, `""` if star-imported
+/// (`import std.wire.*`), or None if not imported as a module.
+fn module_import_alias(an: &Analysis, mod_path: []u8) Abort!?[]u8 {
+    let a = &an.res.ast
+    let m = an.res.module ?? return Ok(None)
+    let n = a.get(m) ?? return Ok(None)
+    let items = match &n.kind { Kind.Module(md) => md.items, _ => return Ok(None) }
+    var path_buf = List(u8).init(a.text.alloc)
+    defer path_buf.deinit()
+    for it in a.list(items) {
+        let nd = a.get(it) ?? continue
+        let im = match &nd.kind { Kind.ImportDecl(i) => i, _ => continue }
+        if im.relative { continue }
+        let syms = a.sym_list(im.path)
+        join_import_path(a, syms, &mut path_buf)?
+        if not eq(path_buf.as_slice(), mod_path) { continue }
+        if im.star { return Ok(Some("")) }
+        if im.alias is Some(al) { return Ok(Some(a.name(al))) }
+        let last_sym = *(syms.get(syms.len -% 1) ?? continue)
+        return Ok(Some(a.name(last_sym)))
+    }
+    Ok(None)
+}
+
+/// Whether the document has any `import` starting with `prefix` (e.g. `std.collections.Map`).
+fn has_import_prefix(an: &Analysis, prefix: []u8) Abort!bool {
+    let a = &an.res.ast
+    let m = an.res.module ?? return Ok(false)
+    let n = a.get(m) ?? return Ok(false)
+    let items = match &n.kind { Kind.Module(md) => md.items, _ => return Ok(false) }
+    var path_buf = List(u8).init(a.text.alloc)
+    defer path_buf.deinit()
+    for it in a.list(items) {
+        let nd = a.get(it) ?? continue
+        let im = match &nd.kind { Kind.ImportDecl(i) => i, _ => continue }
+        if im.relative { continue }
+        join_import_path(a, a.sym_list(im.path), &mut path_buf)?
+        let built = path_buf.as_slice()
+        if eq(built, prefix) or
+            (mem.starts_with(u8, built, prefix) and byte(built, prefix.len) == DOT) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// Emits an action inserting `members` (and optional missing `need_import`, e.g. `"std.io"`) into type `st`.
+fn emit_type_skeleton(
+    an: &Analysis,
+    text: []u8,
+    st: u32,
+    kind: ActionKind,
+    title: []u8,
+    diag: u32,
+    need_import: []u8,
+    members: []u8,
+    acts: &mut Actions,
+) Abort!void {
+    let ix = &an.ix
+    let x = *(ix.def(st) ?? return Ok())
+    let sp = an.res.ast.span(ast.NodeId { i: type_node(an, ix, st) }) ?? return Ok()
+    let close = if sp.end > 0 { sp.end - 1 } else { return Ok() }
+    if sp.file != an.file or byte(text, close as usize) != RBRACE { return Ok() }
+    let ind = indent_at(text, x.start)
+    let nl = line_break(text, x.start)
+    var bodies = List(u8).init(acts.buf.alloc)
+    errdefer bodies.deinit()
+    var cuts = List(usize).init(acts.buf.alloc)
+    errdefer cuts.deinit()
+    var froms = List(u32).init(acts.buf.alloc)
+    errdefer froms.deinit()
+    var tos = List(u32).init(acts.buf.alloc)
+    errdefer tos.deinit()
+    if need_import.len > 0 {
+        var imp = List(u8).init(acts.buf.alloc)
+        errdefer imp.deinit()
+        add(&mut imp, "import ")?
+        add(&mut imp, need_import)?
+        let (imp_at, blank) = import_at(an, text, imp.as_slice())
+        add(&mut imp, if blank { nl } else { "" })?
+        add(&mut imp, nl)?
+        push_member_edit(
+            imp_at,
+            imp_at,
+            imp.as_slice(),
+            &mut bodies,
+            &mut cuts,
+            &mut froms,
+            &mut tos,
+        )?
+        imp.deinit()
+    }
+    if queue_type_members(
+        text,
+        x.start,
+        close,
+        ind,
+        members,
+        true,
+        &mut bodies,
+        &mut cuts,
+        &mut froms,
+        &mut tos,
+    )? {
+        acts.begin_with(kind, title, diag, true)?
+        flush_member_edits(
+            acts,
+            bodies.as_slice(),
+            cuts.as_slice(),
+            froms.as_slice(),
+            tos.as_slice(),
+        )?
+    }
+    bodies.deinit()
+    cuts.deinit()
+    froms.deinit()
+    tos.deinit()
+    Ok()
+}
+
+fn add_format_skeleton(
+    an: &Analysis,
+    text: []u8,
+    st: u32,
+    kind: ActionKind,
+    diag: u32,
+    acts: &mut Actions,
+) Abort!void {
+    if type_has_member(&an.ix, st, "format") { return Ok() }
+    let x = *(an.ix.def(st) ?? return Ok())
+    let ind = indent_at(text, x.start)
+    let unit = indent_unit(ind)
+    let nl = line_break(text, x.start)
+    var need_import: []u8 = ""
+    var qual: []u8 = "io."
+    if module_import_alias(an, "std.io")? is Some(al) {
+        if al.len == 0 {
+            qual = ""
+        } else {
+            // Keep default `io.` if alias is `io`; otherwise build qualified below.
+            qual = al
+        }
+    } else {
+        need_import = "std.io"
+        qual = "io"
+    }
+    var m = List(u8).init(acts.buf.alloc)
+    errdefer m.deinit()
+    add(&mut m, ind)?
+    add(&mut m, unit)?
+    add(&mut m, "pub fn format(self: &Self, w: dyn ")?
+    if qual.len > 0 {
+        add(&mut m, qual)?
+        if byte(qual, qual.len -% 1) != DOT { add(&mut m, ".")? }
+    }
+    add(&mut m, "Writer) ")?
+    if qual.len > 0 {
+        add(&mut m, qual)?
+        if byte(qual, qual.len -% 1) != DOT { add(&mut m, ".")? }
+    }
+    add(&mut m, "IoError!void { w.write_all(\"\") }")?
+    add(&mut m, nl)?
+    var title = List(u8).init(acts.buf.alloc)
+    errdefer title.deinit()
+    add(&mut title, "Add `format` to `")?
+    add(&mut title, an.ix.name(st))?
+    add(&mut title, "` (placeholder body)")?
+    emit_type_skeleton(an, text, st, kind, title.as_slice(), diag, need_import, m.as_slice(), acts)?
+    title.deinit()
+    m.deinit()
+    Ok()
+}
+
+fn add_eq_skeleton(
+    an: &Analysis,
+    text: []u8,
+    st: u32,
+    kind: ActionKind,
+    diag: u32,
+    acts: &mut Actions,
+) Abort!void {
+    if type_has_member(&an.ix, st, "eq") { return Ok() }
+    let x = *(an.ix.def(st) ?? return Ok())
+    let ind = indent_at(text, x.start)
+    let unit = indent_unit(ind)
+    let nl = line_break(text, x.start)
+    var m = List(u8).init(acts.buf.alloc)
+    errdefer m.deinit()
+    add(&mut m, ind)?
+    add(&mut m, unit)?
+    add(&mut m, "pub fn eq(self: &Self, other: &Self) bool { false }")?
+    add(&mut m, nl)?
+    var title = List(u8).init(acts.buf.alloc)
+    errdefer title.deinit()
+    add(&mut title, "Add `eq` to `")?
+    add(&mut title, an.ix.name(st))?
+    add(&mut title, "` (placeholder body)")?
+    emit_type_skeleton(an, text, st, kind, title.as_slice(), diag, "", m.as_slice(), acts)?
+    title.deinit()
+    m.deinit()
+    Ok()
+}
+
+fn add_hash_skeleton(
+    an: &Analysis,
+    text: []u8,
+    st: u32,
+    kind: ActionKind,
+    diag: u32,
+    acts: &mut Actions,
+) Abort!void {
+    let has_h = type_has_member(&an.ix, st, "hash")
+    let has_e = type_has_member(&an.ix, st, "eql")
+    if has_h and has_e { return Ok() }
+    let x = *(an.ix.def(st) ?? return Ok())
+    let ind = indent_at(text, x.start)
+    let unit = indent_unit(ind)
+    let nl = line_break(text, x.start)
+    var m = List(u8).init(acts.buf.alloc)
+    errdefer m.deinit()
+    if not has_h {
+        add(&mut m, ind)?
+        add(&mut m, unit)?
+        add(&mut m, "pub fn hash(self: &Self) u64 { 0 }")?
+        add(&mut m, nl)?
+    }
+    if not has_e {
+        if not has_h { add(&mut m, nl)? }
+        add(&mut m, ind)?
+        add(&mut m, unit)?
+        add(&mut m, "pub fn eql(self: &Self, other: &Self) bool { false }")?
+        add(&mut m, nl)?
+    }
+    var title = List(u8).init(acts.buf.alloc)
+    errdefer title.deinit()
+    add(
+        &mut title,
+        if not has_h and not has_e {
+            "Add `hash` and `eql` to `"
+        } else if not has_h {
+            "Add `hash` to `"
+        } else {
+            "Add `eql` to `"
+        },
+    )?
+    add(&mut title, an.ix.name(st))?
+    add(&mut title, "` (placeholder bodies)")?
+    emit_type_skeleton(an, text, st, kind, title.as_slice(), diag, "", m.as_slice(), acts)?
+    title.deinit()
+    m.deinit()
+    Ok()
+}
+
+fn add_wire_skeleton(
+    an: &Analysis,
+    text: []u8,
+    st: u32,
+    kind: ActionKind,
+    diag: u32,
+    acts: &mut Actions,
+) Abort!void {
+    let has_dec = type_has_member(&an.ix, st, "wire_decode")
+    let has_enc = type_has_member(&an.ix, st, "wire_encode")
+    if has_dec and has_enc { return Ok() }
+    let x = *(an.ix.def(st) ?? return Ok())
+    let ind = indent_at(text, x.start)
+    let unit = indent_unit(ind)
+    let nl = line_break(text, x.start)
+    var need_import: []u8 = ""
+    var qual: []u8 = "wire"
+    if module_import_alias(an, "std.wire")? is Some(al) {
+        qual = al
+    } else {
+        need_import = "std.wire"
+        qual = "wire"
+    }
+    var m = List(u8).init(acts.buf.alloc)
+    errdefer m.deinit()
+    if not has_dec {
+        add(&mut m, ind)?
+        add(&mut m, unit)?
+        add(&mut m, "pub fn wire_decode(comptime proto: ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "Protocol, r: &mut ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "In, data: []u8, cx: ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "Ctx) ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "Error!Self { loop {} }")?
+        add(&mut m, nl)?
+    }
+    if not has_enc {
+        if not has_dec { add(&mut m, nl)? }
+        add(&mut m, ind)?
+        add(&mut m, unit)?
+        add(&mut m, "pub fn wire_encode(self: &Self, comptime proto: ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "Protocol, out: &mut ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "Out, cx: ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "Ctx) ")?
+        if qual.len > 0 {
+            add(&mut m, qual)?
+            add(&mut m, ".")?
+        }
+        add(&mut m, "Error!void { Ok() }")?
+        add(&mut m, nl)?
+    }
+    var title = List(u8).init(acts.buf.alloc)
+    errdefer title.deinit()
+    add(
+        &mut title,
+        if not has_dec and not has_enc {
+            "Add `wire_decode` and `wire_encode` to `"
+        } else if not has_dec {
+            "Add `wire_decode` to `"
+        } else {
+            "Add `wire_encode` to `"
+        },
+    )?
+    add(&mut title, an.ix.name(st))?
+    add(&mut title, "` (placeholder bodies)")?
+    emit_type_skeleton(an, text, st, kind, title.as_slice(), diag, need_import, m.as_slice(), acts)?
+    title.deinit()
+    m.deinit()
+    Ok()
+}
+
+/// C011 custom-protocol hints (`Format`, `HasEq`, `Hashable`, `std.wire`) -> method skeletons.
+fn c011_fix(an: &Analysis, text: []u8, id: u32, msg: []u8, acts: &mut Actions) Abort!void {
+    let ix = &an.ix
+    if contains(msg, "give the type a `format(") {
+        let st = struct_named(ix, quoted(msg, 0))
+        if st != NONE { add_format_skeleton(an, text, st, ActionKind.QuickFix, id, acts)? }
+        return Ok()
+    }
+    if contains(msg, "expect_eq: `") and contains(msg, "give the type `fn eq(") {
+        let st = struct_named(ix, quoted(msg, 0))
+        if st != NONE { add_eq_skeleton(an, text, st, ActionKind.QuickFix, id, acts)? }
+        return Ok()
+    }
+    if contains(msg, "std.collections.Hashable") {
+        let n = quoted_count(msg)
+        var k = n
+        while k > 0 {
+            k = k -% 1
+            let st = struct_named(ix, quoted(msg, k))
+            if st != NONE and
+                (not type_has_member(ix, st, "hash") or not type_has_member(ix, st, "eql")) {
+                add_hash_skeleton(an, text, st, ActionKind.QuickFix, id, acts)?
+                break
+            }
+        }
+        return Ok()
+    }
+    if contains(msg, "std.wire: ") and
+        (contains(msg, "wire_decode") or contains(msg, "wire_encode")) {
+        var st = struct_named(ix, quoted(msg, 1))
+        if st == NONE { st = struct_named(ix, quoted(msg, 0)) }
+        if st != NONE { add_wire_skeleton(an, text, st, ActionKind.QuickFix, id, acts)? }
+    }
+    Ok()
+}
+
+/// Refactor skeleton generators on non-linear struct/enum declaration headers when
+/// the document directly imports the matching std protocol module (`wire`, `str`,
+/// `testing`, `collections.Hashable`).
+fn skeleton_generators(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let ix = &an.ix
+    var st = NONE
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if (x.kind == index.K_STRUCT or x.kind == index.K_ENUM) and
+            x.file == ix.file and
+            not own_linear_type(an, ix, d) and
+            x.start <= hi and
+            x.end >= lo {
+            let open = type_open_brace(text, x.start, x.end)
+            let hdr_end = if open != NONE { open +% 1 } else { x.end }
+            if lo <= hdr_end and hi >= x.start { st = d }
+        }
+        d = d +% 1
+    }
+    if st == NONE { return Ok() }
+    if has_import_prefix(an, "std.wire")? {
+        add_wire_skeleton(an, text, st, ActionKind.Generate, NONE, acts)?
+    }
+    if has_import_prefix(an, "std.str")? {
+        add_format_skeleton(an, text, st, ActionKind.Generate, NONE, acts)?
+    }
+    if has_import_prefix(an, "std.testing")? {
+        add_eq_skeleton(an, text, st, ActionKind.Generate, NONE, acts)?
+    }
+    if has_import_prefix(an, "std.collections.Hashable")? {
+        add_hash_skeleton(an, text, st, ActionKind.Generate, NONE, acts)?
+    }
     Ok()
 }
 
@@ -2328,8 +3416,20 @@ fn has_value(xs: []u32, x: u32) bool {
     false
 }
 
+/// The span in `an.file` where `C011` diagnostic `id` is reported when its
+/// primary span lies inside a stdlib `@compile_error` body (matches `put_diagnostic`).
+fn c011_own_span(an: &Analysis, id: u32, alloc: mem.Allocator) Abort!?Span {
+    var labels = List(Label).init(alloc)
+    defer labels.deinit()
+    an.ds.labels_of(id, &mut labels)?
+    for lab in labels.as_slice() {
+        if lab.span.file == an.file { return Ok(Some(lab.span)) }
+    }
+    Ok(None)
+}
+
 /// The candidate actions for `[lo, hi]` of document `an`.
-fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+fn collect(env: &Env, an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
     var done = List(u32).init(acts.buf.alloc)
     errdefer done.deinit()
     var i: u32 = 0
@@ -2337,16 +3437,28 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
         let id = an.ds.item(i)
         i = i +% 1
         let d = *(an.ds.get(id) ?? continue)
-        if not d.has_span or d.span.file != an.file { continue }
+        let sp = if d.has_span and d.span.file == an.file {
+            d.span
+        } else if d.has_span and eq(&d.code, "C011") {
+            c011_own_span(an, id, acts.buf.alloc)? ?? continue
+        } else {
+            continue
+        }
         let code: []u8 = &d.code
         if eq(code, "N001") {
-            if d.span.start <= hi and d.span.end >= lo {
-                n001_fix(an, text, id, an.ds.get_text(d.message), acts)?
+            if sp.start <= hi and sp.end >= lo {
+                n001_fix(env, an, text, id, an.ds.get_text(d.message), acts)?
             }
             continue
         }
         if eq(code, "C005") {
-            if d.span.start <= hi and d.span.end >= lo { c005_fix(an, text, id, acts)? }
+            if sp.start <= hi and sp.end >= lo { c005_fix(an, text, id, acts)? }
+            continue
+        }
+        if eq(code, "C011") {
+            if sp.start <= hi and sp.end >= lo {
+                c011_fix(an, text, id, an.ds.get_text(d.message), acts)?
+            }
             continue
         }
         if eq(code, "T008") or eq(code, "T022") {
@@ -2356,7 +3468,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
         if not eq(code, "L001") { continue }
         // Offered at the exit the diagnostic names and on the binding that created the value.
         let v = created_local(an, id)?
-        let at_exit = d.span.start <= hi and d.span.end >= lo
+        let at_exit = sp.start <= hi and sp.end >= lo
         let at_binding = match an.ix.def(v) {
             Some(x) => x.start <= hi and x.end >= lo,
             None => false,
@@ -2378,6 +3490,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
     let e0 = acts.edits.len()
     if t != NONE { let _ = gen_deinit(an, &an.ix, text, &[t], "", NONE, acts)? }
     deinit_for_file(an, text, lo, hi, acts.edits.len() -% e0, acts)?
+    skeleton_generators(an, text, lo, hi, acts)?
     Ok()
 }
 
@@ -2454,7 +3567,7 @@ fn respond(
     let text = d.text.as_slice()
     var acts = Actions.init(s.alloc)
     errdefer acts.deinit()
-    collect(an, text, lo, hi, &mut acts)?
+    collect(env, an, text, lo, hi, &mut acts)?
     var before = List(CodeCount).init(s.alloc)
     errdefer before.deinit()
     error_counts(an, &mut before)?
@@ -2575,7 +3688,7 @@ pub fn fix_text(
         analysis.analyze(env, &mut an, path, out.as_slice(), None)?
         var acts = Actions.init(alloc)
         errdefer acts.deinit()
-        collect(&an, out.as_slice(), 0, u32_of(out.len()), &mut acts)?
+        collect(env, &an, out.as_slice(), 0, u32_of(out.len()), &mut acts)?
         var before = List(CodeCount).init(alloc)
         errdefer before.deinit()
         error_counts(&an, &mut before)?
