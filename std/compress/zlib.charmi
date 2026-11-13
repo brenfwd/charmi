@@ -402,27 +402,20 @@ pub const ZlibWriter = @satisfies(io.Writer, io.Closer, io.WriteCloser) linear s
 
 // -- tests ----------------------------------------------------------------------
 
-// A reader over an inline copy of up to 256 bytes, `step` bytes per call
-// (it keeps no reference, so std's generic Reader code may use it, D-279).
+// A reader over `data`, yielding at most `step` bytes per call.
 const BytesReader = @satisfies(io.Reader) struct {
-    data: [256]u8,
-    len: usize,
+    data: []u8,
     pos: usize,
     step: usize,
 
-    /// A reader of a copy of `src` (at most 256 bytes).
+    /// A reader over `src`.
     pub fn of(src: []u8, step: usize) BytesReader {
-        var r = BytesReader { data: [0u8] ** 256, len: src.len.min(256), pos: 0, step: step }
-        for i in 0usize..r.len.min(256) {
-            if i < src.len { r.data[i] = src[i] }
-        }
-        r
+        BytesReader { data: src, pos: 0, step: step }
     }
 
     /// Reads up to `step` bytes.
     pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
-        let all = self.data.slice(0, self.len) ?? return Ok(0)
-        let rest = all.slice(self.pos, all.len) ?? return Ok(0)
+        let rest = self.data.slice(self.pos, self.data.len) ?? return Ok(0)
         let n = rest.len.min(buf.len).min(self.step)
         let src = rest.slice(0, n) ?? return Ok(0)
         let dst = buf.slice_mut(0, n) ?? return Ok(0)
@@ -434,29 +427,21 @@ const BytesReader = @satisfies(io.Reader) struct {
     }
 }
 
-// A writer into an inline buffer of 256 bytes (no reference field: a
-// `dyn io.Writer` of a type holding `&mut List(u8)` makes the borrow
-// checker assume every slice written through any `dyn io.Writer` may be
-// kept, D-366).
-const ArrayWriter = @satisfies(io.Writer) struct {
-    data: [256]u8,
-    len: usize,
+// A writer into a `&mut List(u8)` (works through `dyn io.Writer` now that
+// `io.Writer.write` is `@noescape` and summaries track slice destinations).
+const ListWriter = @satisfies(io.Writer) struct {
+    out: &mut List(u8),
 
-    /// Appends `buf`; `Short` when the buffer is full.
+    /// Appends `buf`.
     pub fn write(self: &mut Self, buf: []u8) IoError!usize {
-        for b in buf {
-            if self.len >= 256 { return Err(IoError.Short) }
-            self.data[self.len] = b
-            self.len = self.len + 1
+        if self.out.extend_from_slice(buf) is Err(_) {
+            return Err(IoError.Short)
         }
         Ok(buf.len)
     }
 
     /// Nothing to flush.
     pub fn flush(self: &mut Self) IoError!void { Ok() }
-
-    /// The bytes written so far.
-    pub fn bytes(self: &Self) []u8 { self.data.slice(0, self.len) ?? "" }
 }
 
 test "zlib headers and known streams" (alloc: Allocator) {
@@ -483,7 +468,9 @@ test "zlib headers and known streams" (alloc: Allocator) {
 }
 
 test "zlib reader and writer" (alloc: Allocator) {
-    var aw = ArrayWriter { data: [0u8] ** 256, len: 0 }
+    var aw_buf = List(u8).init(alloc)
+    defer aw_buf.deinit()
+    var aw = ListWriter { out: &mut aw_buf }
     let def = deflate.Deflater.init(alloc, 6)?
     var w = ZlibWriter.init(dyn io.Writer(&mut aw), def)
     let r1 = w.write("hello, ")
@@ -491,7 +478,7 @@ test "zlib reader and writer" (alloc: Allocator) {
     let r3 = w.write("world")
     let r4 = w.close()
     var back = List(u8).init(alloc)
-    let d = decompress(aw.bytes(), &mut back, 100)
+    let d = decompress(aw_buf.as_slice(), &mut back, 100)
     let ok = r1.is_ok() and
         r2.is_ok() and
         r3.is_ok() and
@@ -499,7 +486,7 @@ test "zlib reader and writer" (alloc: Allocator) {
         d.is_ok() and
         back.as_slice() == "hello, world"
     back.deinit()
-    var sr = BytesReader.of(aw.bytes(), 3)
+    var sr = BytesReader.of(aw_buf.as_slice(), 3)
     var got: [32]u8 = [0u8] ** 32
     var n: usize = 0
     var rd_ok = true
