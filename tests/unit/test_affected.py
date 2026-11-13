@@ -66,7 +66,7 @@ class MapTests(unittest.TestCase):
             self.assertEqual(self.stages(p), list(affected.CI_STAGES) + ["bootstrap"], p)
 
     def test_docs(self) -> None:
-        self.assertEqual(self.stages("docs/decisions.md", "docs/checklists/x.md", "CLAUDE.md"), [])
+        self.assertEqual(self.stages("docs/decisions.md", "docs/checklists/x.md", "CLAUDE.md", "AGENTS.md"), [])
         self.assertEqual(self.stages("docs/spec.md"), ["corpus", "vscode", "performance"])
         self.assertEqual(self.stages("docs/bootstrap.md"), ["corpus"])
         self.assertIn("minecraft", self.stages("docs/minecraft-protocol.md"))
