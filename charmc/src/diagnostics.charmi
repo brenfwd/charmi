@@ -426,7 +426,10 @@ pub const OBJ_MISSES: usize = 3
 pub const PARSED_FILES: usize = 4
 pub const CHECK_HITS: usize = 5
 pub const CHECK_MISSES: usize = 6
-pub const COUNTERS: usize = 7
+/// A generator's outputs read from the build cache, or made by running it (phase 12h, D-2268).
+pub const GEN_HITS: usize = 7
+pub const GEN_RUNS: usize = 8
+pub const COUNTERS: usize = 9
 
 /// The names of `InputLog.counts`' slots in the phase-times file.
 pub const COUNTER_NAMES: [COUNTERS][]u8 = [
@@ -437,6 +440,8 @@ pub const COUNTER_NAMES: [COUNTERS][]u8 = [
     "parsed_files",
     "check_hits",
     "check_misses",
+    "gen_hits",
+    "gen_runs",
 ]
 
 fn log_put32(b: &mut List(u8), n: u32) bool {
@@ -493,6 +498,29 @@ pub const Diagnostics = linear struct {
     doc_files: List(u32),
     /// `-v`: the selected feature sets (`features.describe`), EMPTY when not asked.
     pub mut feature_sets: Text,
+    /// A generator's run (phase 12h, D-2266): the files it may read (absolute real paths; empty when no
+    /// generator runs), and what `std.build.gen.write` was given, as (name, data) pairs of the pool.
+    pub gen_inputs: List(Text),
+    pub gen_outputs: List(Text),
+    /// The step quota of every comptime evaluation of a generator's compile (0: the default).
+    pub mut gen_quota: i64,
+    /// The steps the evaluations of a generator's compile have used so far: `gen_quota` bounds their sum (D-2310).
+    pub mut gen_used: i64,
+
+    /// `std.build.gen.write` at compile time: output `name` with `data` (both pool texts).
+    pub fn add_gen_output(self: &mut Self, name: Text, data: Text) Abort!void {
+        match self.gen_outputs.push(name) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        match self.gen_outputs.push(data) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        Ok()
+    }
+
+    /// `limit_steps` of a generator's compile (see `gen_quota`).
+    pub fn set_gen_quota(self: &mut Self, q: i64) void { self.gen_quota = q }
+
+    /// A file a generator may read, by absolute real path.
+    pub fn add_gen_input(self: &mut Self, path: Text) Abort!void {
+        match self.gen_inputs.push(path) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+    }
 
     pub fn init(alloc: Allocator) Diagnostics {
         Diagnostics {
@@ -515,6 +543,10 @@ pub const Diagnostics = linear struct {
             overlay: List(Text).init(alloc),
             doc_tests: DOC_TESTS_OFF,
             feature_sets: EMPTY,
+            gen_inputs: List(Text).init(alloc),
+            gen_outputs: List(Text).init(alloc),
+            gen_quota: 0,
+            gen_used: 0,
             doc_files: List(u32).init(alloc),
             log: InputLog {
                 on: false,
@@ -630,8 +662,14 @@ pub const Diagnostics = linear struct {
             log,
             doc_tests: _,
             feature_sets: _,
+            gen_inputs,
+            gen_outputs,
+            gen_quota: _,
+            gen_used: _,
             doc_files,
         } = self
+        gen_inputs.deinit()
+        gen_outputs.deinit()
         doc_files.deinit()
         let InputLog { bytes: lb, anchors: la, .. } = log
         lb.deinit()
@@ -1608,6 +1646,25 @@ fn warned(w: u32, out: &mut List(u8)) Abort!void {
 
 /// -1, 0 or 1 as `a` sorts before, with or after `b` (bytes; for UTF-8 the
 /// order of Python's str comparison).
+/// Whether `nm` may name a generator's output file (phase 12h, D-2310): a `.charmi` file name of letters,
+/// digits, `_`, `-` and `.` with a non-empty stem, not starting with `.`, at most 100 bytes, and not the
+/// runner's own file.  Checked where the generator writes it and again where the compiler restores it from the
+/// cache.
+pub fn gen_output_name_ok(nm: []u8) bool {
+    if nm.len <= 7 or nm.len > 100 or nm[0] == b'.' { return false }
+    if not mem.ends_with(u8, nm, ".charmi") { return false }
+    for b in nm {
+        let ok = (b >= b'a' and b <= b'z') or
+            (b >= b'A' and b <= b'Z') or
+            (b >= b'0' and b <= b'9') or
+            b == b'_' or
+            b == b'-' or
+            b == b'.'
+        if not ok { return false }
+    }
+    nm != "_run.charmi"
+}
+
 pub fn compare_bytes(a: []u8, b: []u8) i32 {
     var i: usize = 0
     while i < a.len and i < b.len {

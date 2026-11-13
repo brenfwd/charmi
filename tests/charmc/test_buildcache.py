@@ -47,7 +47,7 @@ from tests import compiler as _compiler  # noqa: E402
 
 TIMEOUT = 300.0
 # The namespaces whose entries the tests look at (12a implements these two).
-NAMESPACES = ("obj", "build")
+NAMESPACES = ("obj", "build", "gen")
 # Environment variables of the cache that the caller's environment must not
 # leak into a test.
 CACHE_ENV = ("CHARMI_NO_CACHE", "CHARMI_CACHE_MAX", "CHARMI_CACHE_ONLY")

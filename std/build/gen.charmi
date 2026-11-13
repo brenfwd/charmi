@@ -1,0 +1,160 @@
+// std.build.gen: what a build-time generator is written against (phase 12h, D-2058, D-2266).
+//
+// A generator is a function of the package, named in charmi.toml:
+//
+//     [[build.generate]]
+//     name = "tables"
+//     module = "tools.tables"      # a module of the package (below its source root)
+//     inputs = ["data/*.csv"]      # the only files it can read
+//
+// and written as
+//
+//     import std.build.gen
+//     import std.meta.text
+//
+//     pub fn generate(comptime input: gen.GenInput) void {
+//         comptime {
+//             let csv = input.read("data/primes.csv")
+//             gen.write("tables.charmi", text.concat("pub const PRIMES: []u8 = \"", text.concat(csv, "\"\n")))
+//         }
+//     }
+//
+// A generator is comptime code, so a few things differ from run-time Charmi: strings are built with
+// `std.meta.text` (`text.concat(a, b)`, `text.fmt("a {} b", .{x})`: write a literal `{` or `}` doubled, `{{` and
+// `}}`, which matters when the output is Charmi source with braces), loops are ordinary `while`/`for` inside the
+// `comptime { }` block, and the input is cut into pieces with `gen.line_count`/`gen.line` (or `part_count`/`part`
+// for another separator):
+//
+//     let csv = input.read("data/names.csv")
+//     var out = "pub const NAMES: [][]u8 = [\n"
+//     for i in 0..gen.line_count(csv) {
+//         out = text.concat(out, text.fmt("    \"{}\",\n", .{gen.line(csv, i)}))
+//     }
+//     gen.write("names.charmi", text.concat(out, "]\n"))
+//
+// It runs in the compiler's comptime evaluator: no clock, no environment, no network, no process, a step
+// quota (`limit_steps`), and the files it can read are the declared ones, so the same inputs give the same
+// outputs.  What it writes lands in `target/gen/tables/`, which is a source root of the package: `import
+// tables` finds the output.  The body is a `comptime` block because `std.meta.text` builds strings from
+// compile-time values (a `comptime` parameter is one).
+
+/// A first line for generated source files: `gen.write("x.charmi", text.concat(gen.HEADER, body))`.
+pub const HEADER: []u8 =
+    "// Generated at build time by a `[[build.generate]]` generator (charmi.toml); do not edit.\n"
+
+/// The one way out: records an output file of the generator (a file name, not a path) with its contents.
+@intrinsic("build.gen_write")
+fn gen_write(name: []u8, data: []u8) void
+
+/// Writes the output file `name` (a `.charmi` file name, not a path) with the contents `data`.  Call it in the
+/// `comptime { }` block of the generator.
+pub fn write(name: []u8, data: []u8) void { gen_write(name, data) }
+
+/// Reports that the generator failed with `message`: the build stops with the generator's name and the
+/// message (`!error` is reserved for this failure channel).  (`@compile_error("..")` with a literal message
+/// works as well.)
+pub fn fail(message: []u8) void { gen_write("!error", message) }
+
+/// A declared input: its path as `inputs` spells it (relative to charmi.toml) and its bytes.
+pub const GenFile = struct {
+    pub name: []u8,
+    pub data: []u8,
+}
+
+const Msg = struct {
+    buf: [512]u8,
+    len: usize,
+}
+
+fn msg_put(m: &mut Msg, s: []u8) void {
+    for c in s {
+        let at = m.len
+        if at < 512 {
+            m.buf[at] = c
+            m.len = at +% 1
+        }
+    }
+}
+
+/// The files the generator may read, by pattern then name.
+pub const GenInput = struct {
+    pub files: []GenFile,
+
+    /// The bytes of the declared input `name`, None if there is none of that name.
+    pub fn get(self: &Self, name: []u8) ?[]u8 {
+        for f in self.files {
+            if f.name == name { return Some(f.data) }
+        }
+        None
+    }
+
+    /// The bytes of the declared input `name`; a name that is not an input fails the generator, naming the
+    /// file and listing the inputs (empty here).  `name` is spelled relative to charmi.toml's directory.
+    pub fn read(self: &Self, name: []u8) []u8 {
+        match self.get(name) {
+            Some(data) => data,
+            None => {
+                var m = Msg { buf: [0u8] ** 512, len: 0 }
+                msg_put(&mut m, "it read `")
+                msg_put(&mut m, name)
+                msg_put(
+                    &mut m,
+                    "`, which is not one of its `inputs` (names are relative to charmi.toml; its inputs are:",
+                )
+                if self.files.len == 0 {
+                    msg_put(&mut m, " none")
+                } else {
+                    for f in self.files {
+                        msg_put(&mut m, " `")
+                        msg_put(&mut m, f.name)
+                        msg_put(&mut m, "`")
+                    }
+                }
+                msg_put(&mut m, ")")
+                fail(m.buf.slice(0, m.len) ?? "")
+                ""
+            },
+        }
+    }
+}
+
+/// The number of lines of `data`, the pieces `line` gives (a final line without a newline counts).
+pub fn line_count(data: []u8) usize { part_count(data, 10) }
+
+/// Line `i` of `data`, without its newline (and without a `\r` before it); empty past the end.
+pub fn line(data: []u8, i: usize) []u8 {
+    let l = part(data, 10, i)
+    let last = l.len -% 1
+    if l.len > 0 and *(l.get(last) ?? &0) == 13 { return l.slice(0, last) ?? l }
+    l
+}
+
+/// The number of pieces of `data` between the separator byte `sep` (a trailing separator ends the last piece
+/// instead of starting an empty one).
+pub fn part_count(data: []u8, sep: u8) usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < data.len {
+        if *(data.get(i) ?? &0) == sep { n = n +% 1 }
+        i = i +% 1
+    }
+    if data.len > 0 and *(data.get(data.len -% 1) ?? &0) != sep { n = n +% 1 }
+    n
+}
+
+/// Piece `i` of `data` between the separator byte `sep`; empty past the end.
+pub fn part(data: []u8, sep: u8, i: usize) []u8 {
+    var start: usize = 0
+    var k: usize = 0
+    var j: usize = 0
+    while j < data.len {
+        if *(data.get(j) ?? &0) == sep {
+            if k == i { return data.slice(start, j) ?? "" }
+            k = k +% 1
+            start = j +% 1
+        }
+        j = j +% 1
+    }
+    if k == i and start < data.len { return data.slice(start, data.len) ?? "" }
+    ""
+}

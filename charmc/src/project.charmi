@@ -323,6 +323,28 @@ pub fn dep_ref(d: DepSpec) (RefKind, Text) {
     (RefKind.NoRef, diagnostics.EMPTY)
 }
 
+/// One `[build.system_libs.<name>]` fallback entry (phase 12h, D-2312): `link = ["sqlite3"]` used when
+/// `pkg-config` is not installed or has no `.pc` file for `name`.
+pub const SysLibFallback = struct {
+    pub name: Text,
+    pub link: Text,
+}
+
+/// One `[[build.generate]]` entry (D-2266): `name` the generator's name (a directory name below `target/gen/`),
+/// `module` the module whose `generate` runs, `inputs` the globs of the files it may read, `limit_steps` the
+/// comptime evaluator's quota for it.
+pub const Generator = struct {
+    pub name: Text,
+    pub module: Text,
+    /// Its globs are `Manifest.generator_inputs[first_input .. first_input + n_inputs]`.
+    pub first_input: usize,
+    pub n_inputs: usize,
+    pub limit_steps: u64,
+}
+
+/// The default quota of a generator (`limit_steps`, D-2267).
+pub const GEN_DEFAULT_STEPS: u64 = 100000000
+
 /// What `charmi.toml` says (D-101); charmi0's fields, objects as ids.
 /// `source` is the file's 8d `SourceFile` (an id of its file table).
 pub const Manifest = linear struct {
@@ -352,6 +374,11 @@ pub const Manifest = linear struct {
     pub c_include: List(Text),
     pub c_flags: List(Text),
     pub system_libs: List(Text),
+    pub system_lib_links: List(SysLibFallback),
+    /// `[[build.generate]]` (phase 12h unit 2, D-2266): the generators, in manifest order.
+    pub generators: List(Generator),
+    /// The globs of every generator's `inputs`, one after the other (`Generator.first_input`, `n_inputs`).
+    pub generator_inputs: List(Text),
     pub dependencies: List(DepSpec),
     pub dev_dependencies: List(DepSpec),
     pub unknown_tables: List(Text),
@@ -408,6 +435,9 @@ pub const Manifest = linear struct {
             c_include: List(Text).init(alloc),
             c_flags: List(Text).init(alloc),
             system_libs: List(Text).init(alloc),
+            system_lib_links: List(SysLibFallback).init(alloc),
+            generators: List(Generator).init(alloc),
+            generator_inputs: List(Text).init(alloc),
             dependencies: List(DepSpec).init(alloc),
             dev_dependencies: List(DepSpec).init(alloc),
             unknown_tables: List(Text).init(alloc),
@@ -455,6 +485,9 @@ pub const Manifest = linear struct {
             c_include,
             c_flags,
             system_libs,
+            system_lib_links,
+            generators,
+            generator_inputs,
             dependencies,
             dev_dependencies,
             unknown_tables,
@@ -481,6 +514,9 @@ pub const Manifest = linear struct {
         c_include.deinit()
         c_flags.deinit()
         system_libs.deinit()
+        system_lib_links.deinit()
+        generators.deinit()
+        generator_inputs.deinit()
         dependencies.deinit()
         dev_dependencies.deinit()
         unknown_tables.deinit()
@@ -2843,6 +2879,8 @@ fn read_build_table(
             }
         } else if c_key_index(k) is Some(ci) {
             read_c_key(ds, sp, idx, doc, cx, key, ci, en.val)?
+        } else if k == "generate" {
+            read_generators(ds, sp, idx, doc, cx, en.val)?
         } else if k == "leak_check" {
             let lc = leak_check_of(ds, doc, cx, "build", key, en.val)?
             match lc {
@@ -2977,14 +3015,342 @@ pub fn c_flag_ok(f: []u8) bool {
     false
 }
 
+const GEN_KEYS: [4][]u8 = ["name", "module", "inputs", "limit_steps"]
+
+const GEN_KEY_HELPS: [4][]u8 = [
+    "did you mean `name`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `module`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `inputs`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `limit_steps`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+]
+
+const GEN_HELP: []u8 =
+    "write `[[build.generate]]` with `name = \"tables\"`, `module = \"tools.tables\"` and `inputs = [\"data/*.csv\"]` below it (decisions D-2266)"
+
+// `[[build.generate]]` (D-2266): each entry a table with `name`, `module`, `inputs` (globs, optional) and
+// `limit_steps` (optional); D004 for anything else, with a help.
+fn read_generators(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    n: u32,
+) Abort!void {
+    let s = key_span(ds, cx.file, "build", "generate")
+    let gkey = ds.text("generate")?
+    let top = doc.node(n)
+    if not kind_is(top.kind, Kind.Array) {
+        let m1 = key_msg(ds, cx, "build", gkey, "` must be an array of tables")?
+        err(ds, m1, s, "not `[[build.generate]]`", GEN_HELP)?
+        return Ok()
+    }
+    var e = top.first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let t = doc.node(en.val)
+        var g = Generator {
+            name: diagnostics.EMPTY,
+            module: diagnostics.EMPTY,
+            first_input: 0,
+            n_inputs: 0,
+            limit_steps: GEN_DEFAULT_STEPS
+        }
+        var globs = List(Text).init(ds.alloc())
+        defer globs.deinit()
+        var ok = kind_is(t.kind, Kind.Table)
+        var have_name = false
+        var have_module = false
+        var name_span = s
+        if not ok {
+            let m1 = key_msg(ds, cx, "build", gkey, "` must hold tables")?
+            err(ds, m1, s, "not a table", GEN_HELP)?
+        }
+        var k = if ok { t.first } else { NONE_ID }
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            var kbuf = List(u8).init(ds.alloc())
+            defer kbuf.deinit()
+            kbuf.extend_from_slice(ds.get_text(ke.key))?
+            let kname = kbuf.as_slice()
+            let v = doc.node(ke.val)
+            let at = key_span(ds, cx.file, "build.generate", kname)
+            if kname == "name" or kname == "module" {
+                match str_of(doc, ke.val) {
+                    Some(x) => {
+                        let text = ds.get_text(x)
+                        let good = if kname == "name" {
+                            gen_name_ok(text)
+                        } else {
+                            module_path_ok(text)
+                        }
+                        if not good {
+                            let m1 = key_msg(ds, cx, "build.generate", ke.key, "` is not accepted")?
+                            let h: []u8 = if kname == "name" {
+                                "a generator's name is its directory below `target/gen/`: letters, digits, `-` and `_`, e.g. `name = \"tables\"`"
+                            } else {
+                                "write the module's path as dotted names, e.g. `module = \"tools.tables\"`"
+                            }
+                            err(ds, m1, at, "not a valid value", h)?
+                            ok = false
+                        } else if kname == "name" {
+                            g.name = x
+                            have_name = true
+                            name_span = at
+                        } else {
+                            g.module = x
+                            have_module = true
+                        }
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, "build.generate", ke.key, "` must be a string")?
+                        err(ds, m1, at, "not a string", GEN_HELP)?
+                        ok = false
+                    },
+                }
+            } else if kname == "inputs" {
+                var good = kind_is(v.kind, Kind.Array)
+                if good {
+                    var a = v.first
+                    while a != NONE_ID {
+                        let ae = doc.entry(a) ?? break
+                        a = ae.next
+                        match str_of(doc, ae.val) {
+                            Some(x) => if x.len == 0 { good = false } else { globs.push(x)? },
+                            None => { good = false },
+                        }
+                    }
+                }
+                if not good {
+                    let m1 = key_msg(
+                        ds,
+                        cx,
+                        "build.generate",
+                        ke.key,
+                        "` must be a list of non-empty strings",
+                    )?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not a list of strings",
+                        "write e.g. `inputs = [\"data/*.csv\"]` (paths and `*` globs relative to charmi.toml)",
+                    )?
+                    ok = false
+                }
+            } else if kname == "limit_steps" {
+                if kind_is(v.kind, Kind.Int) and
+                    not v.big and
+                    v.int > 0 and
+                    v.int <= 4611686018427387904 {
+                    g.limit_steps = u64.try_from(v.int) ?? GEN_DEFAULT_STEPS
+                } else {
+                    let m1 = key_msg(
+                        ds,
+                        cx,
+                        "build.generate",
+                        ke.key,
+                        "` must be a positive whole number",
+                    )?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not a step count",
+                        "the comptime evaluator's step limit for this generator, e.g. `limit_steps = 1000000`; the default is 100000000",
+                    )?
+                    ok = false
+                }
+            } else {
+                let m1 = key_msg(ds, cx, "build.generate", ke.key, "` is not a key of a generator")?
+                var h: []u8 = "a generator takes `name`, `module`, `inputs` and `limit_steps`"
+                for i in 0..GEN_KEYS.len {
+                    if mem.starts_with(u8, GEN_KEYS[i], kname) or
+                        mem.starts_with(u8, kname, GEN_KEYS[i]) {
+                        h = GEN_KEY_HELPS[i]
+                    }
+                }
+                err(ds, m1, at, "unknown key", h)?
+                ok = false
+            }
+        }
+        if ok and not (have_name and have_module) {
+            let m1 = key_msg(ds, cx, "build", gkey, "` needs `name` and `module`")?
+            err(ds, m1, s, "an incomplete generator", GEN_HELP)?
+            ok = false
+        }
+        if ok and manifest_mut(sp, idx) is Some(m) {
+            var dup = false
+            for prev in m.generators.as_slice() {
+                if ds.get_text(prev.name) == ds.get_text(g.name) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                var gname_buf = List(u8).init(ds.alloc())
+                errdefer gname_buf.deinit()
+                put(&mut gname_buf, ds.get_text(g.name))?
+                let m1 = key_msg(ds, cx, "build", gkey, "` repeats generator `")?
+                var full = List(u8).init(ds.alloc())
+                errdefer full.deinit()
+                put(&mut full, ds.get_text(m1))?
+                put(&mut full, gname_buf.as_slice())?
+                put(&mut full, "`")?
+                gname_buf.deinit()
+                let msg = ds.text(full.as_slice())?
+                full.deinit()
+                err(
+                    ds,
+                    msg,
+                    name_span,
+                    "a duplicate generator name",
+                    "choose a distinct `name` for each `[[build.generate]]` (it names the `target/gen/NAME/` directory)",
+                )?
+                ok = false
+            }
+        }
+        if ok and manifest_mut(sp, idx) is Some(m) {
+            g.first_input = m.generator_inputs.len()
+            g.n_inputs = globs.len()
+            for x in globs.as_slice() { m.generator_inputs.push(x)? }
+            m.generators.push(g)?
+        }
+    }
+    Ok()
+}
+
+/// A dotted module path: identifiers (letters, digits, `_`, not starting with a digit) joined by `.`.
+fn module_path_ok(t: []u8) bool {
+    if t.len == 0 { return false }
+    var start = true
+    for b in t {
+        if b == b'.' {
+            if start { return false }
+            start = true
+            continue
+        }
+        let letter = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_'
+        let digit = b >= b'0' and b <= b'9'
+        if not (letter or (digit and not start)) { return false }
+        start = false
+    }
+    not start
+}
+
+fn gen_name_ok(t: []u8) bool {
+    if t.len == 0 { return false }
+    for b in t {
+        let letter = (b >= b'a' and b <= b'z') or
+            (b >= b'A' and b <= b'Z') or
+            (b >= b'0' and b <= b'9')
+        if not (letter or b == b'-' or b == b'_') { return false }
+    }
+    true
+}
+
 const C_KEYS: [4][]u8 = ["c_sources", "c_include", "c_flags", "system_libs"]
 
 const C_KEY_HELPS: [4][]u8 = [
     "write e.g. `c_sources = [\"src/*.c\"]` (paths and `*` globs relative to charmi.toml; decisions D-2058)",
     "write e.g. `c_include = [\"include\"]` (directories relative to charmi.toml; decisions D-2058)",
     "write e.g. `c_flags = [\"-DFAST=1\", \"-std=c11\"]` (decisions D-2063)",
-    "write e.g. `system_libs = [\"sqlite3\"]`: names pkg-config knows (decisions D-2064)",
+    "write e.g. `system_libs = [\"sqlite3\"]`: names pkg-config knows, or `[build.system_libs.sqlite3] link = [\"sqlite3\"]` (decisions D-2064, D-2312)",
 ]
+
+fn read_syslib_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    key: Text,
+    n: u32,
+) Abort!void {
+    let x = doc.node(n)
+    let s = key_span(ds, cx.file, "build", "system_libs")
+    let help =
+        "write `system_libs = [\"sqlite3\"]`, and optionally `[build.system_libs.sqlite3] link = [\"sqlite3\"]` for systems without pkg-config (decisions D-2064, D-2312)"
+    var e = x.first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let lname = en.key
+        let t = doc.node(en.val)
+        if not kind_is(t.kind, Kind.Table) {
+            let m1 = key_msg(
+                ds,
+                cx,
+                "build.system_libs",
+                lname,
+                "` must be a table with `link = [\"...\"]`",
+            )?
+            err(ds, m1, s, "not a table", help)?
+            continue
+        }
+        var te = t.first
+        while te != NONE_ID {
+            let ten = doc.entry(te) ?? break
+            te = ten.next
+            let tk = ds.get_text(ten.key)
+            if tk != "link" {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "build.system_libs",
+                    ten.key,
+                    "` is not a key of `[build.system_libs.<name>]`",
+                )?
+                err(ds, m1, s, "unknown key", "only `link = [\"NAME\"]` is accepted here")?
+                continue
+            }
+            let tv = doc.node(ten.val)
+            var ok = kind_is(tv.kind, Kind.Array)
+            var links = List(Text).init(ds.alloc())
+            defer links.deinit()
+            if ok {
+                var a = tv.first
+                while a != NONE_ID {
+                    let ae = doc.entry(a) ?? break
+                    a = ae.next
+                    match str_of(doc, ae.val) {
+                        Some(st) => {
+                            let sb = ds.get_text(st)
+                            if sb.len == 0 or sb[0] == b'-' { ok = false } else { links.push(st)? }
+                        },
+                        None => { ok = false },
+                    }
+                }
+                if links.len() == 0 { ok = false }
+            }
+            if not ok {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "build.system_libs",
+                    ten.key,
+                    "` must be a non-empty list of library names (without `-l`)",
+                )?
+                err(ds, m1, s, "not a list of library names", help)?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                var has = false
+                for ex in m.system_libs.as_slice() {
+                    if ds.text_eq(ex, lname) { has = true }
+                }
+                if not has { m.system_libs.push(lname)? }
+                for lk in links.as_slice() {
+                    m.system_lib_links.push(SysLibFallback { name: lname, link: lk })?
+                }
+            }
+        }
+    }
+    let _ = key
+    Ok()
+}
 
 fn c_key_index(k: []u8) ?usize {
     for i in 0..C_KEYS.len {
@@ -3011,6 +3377,9 @@ fn read_c_key(
     defer items.deinit()
     var ok = true
     let x = doc.node(n)
+    if ci == 3 and kind_is(x.kind, Kind.Table) {
+        return read_syslib_table(ds, sp, idx, doc, cx, key, n)
+    }
     if kind_is(x.kind, Kind.Array) {
         var e = x.first
         while e != NONE_ID {
@@ -4425,6 +4794,67 @@ pub fn add_tests_root(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath) Abor
     }
     if sp.deps.len() > 0 { deps.check_roots(env, ds, sp)? }
     Ok(Some(k.truncate(u32)))
+}
+
+/// Makes the generated directory `dir` (absolute; `target/gen/NAME`, phase 12h D-2266) a source root of the
+/// root package (`pkg` None), after its own roots, or of dependency `pkg` (D-2311), after that package's roots:
+/// its files are modules of the package.  False when it is already one or is no directory.
+pub fn add_generated_root(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    dir: []u8,
+    pkg: ?u32,
+) Abort!bool {
+    if not inputs.isdir_now(env, dir) { return Ok(false) }
+    let d = ds.text(dir)?
+    let real = real_text(ds, dir)?
+    for r in sp.roots.as_slice() {
+        if ds.get_text(r.real) == ds.get_text(real) { return Ok(false) }
+    }
+    var root = SourceRoot {
+        dir: d,
+        real: real,
+        prefix: diagnostics.EMPTY,
+        kind: RootKind.Package,
+        pkg: Some(sp.root_pkg)
+    }
+    var k: usize = 0
+    match pkg {
+        None => {
+            while k < sp.roots.len() {
+                let r = &sp.roots[k]
+                if not (is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.Path)) {
+                    break
+                }
+                k = k +% 1
+            }
+        },
+        Some(p) => {
+            // After the dependency's last root; the prefix is its name.
+            var last: usize = 0
+            var i: usize = 0
+            var prefix = diagnostics.EMPTY
+            for r in sp.roots.as_slice() {
+                i = i +% 1
+                let mine = match r.pkg {
+                    Some(q) => q == p,
+                    None => false,
+                }
+                if is_kind(r.kind, RootKind.Dep) and mine {
+                    last = i
+                    prefix = r.prefix
+                }
+            }
+            if last == 0 { return Ok(false) }
+            k = last
+            root.prefix = prefix
+            root.kind = RootKind.Dep
+            root.pkg = Some(p)
+        },
+    }
+    if sp.roots.insert(k, root) is Err(_) { return Err(Abort.Internal) }
+    Ok(true)
 }
 
 /// `add_tests_root` when the file `path` is below the package's `tests/`

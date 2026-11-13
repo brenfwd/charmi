@@ -26,6 +26,7 @@ import ids
 import ids.ModId
 import inputs
 import project
+import resolve
 import resolve.ModuleScope
 import sema.body.BodyChecker
 import sema.core
@@ -165,6 +166,46 @@ pub fn embed_read(ck: &mut Checker, raw: []u8, span: Span) Abort!?Embedded {
     r
 }
 
+/// Whether the file `res` names may be embedded: always, but while a generator runs (`Diagnostics.gen_inputs`
+/// is not empty, phase 12h, D-2266) only a declared input.  D024 at the literal otherwise.
+fn gen_may_read(ck: &mut Checker, res: &Resolved, span: Span) Abort!bool {
+    if ck.ds.gen_inputs.len() == 0 or resolve.is_std_module(&ck.res, ck.v.module) {
+        return Ok(true)
+    }
+    for t in ck.ds.gen_inputs.as_slice() {
+        if ck.ds.text_eq(t, res.real) { return Ok(true) }
+    }
+    var b = List(u8).init(ck.alloc)
+    defer b.deinit()
+    diagnostics.add(&mut b, "generator read `")?
+    embed.show(&mut b, ck.ds.get_text(res.printed))?
+    diagnostics.add(&mut b, "`, which is not in its inputs")?
+    let msg = ck.ds.text(b.as_slice())?
+    let help = ck.ds.text(
+        "add it to `inputs` of the generator's `[[build.generate]]` in charmi.toml (decisions D-2266)",
+    )?
+    embed_report(ck, "D024", msg, span, &[], Some(help))?
+    Ok(false)
+}
+
+/// `@embed_dir` while a generator runs: refused (D024), a directory is no declared input (D-2310).  False then.
+pub fn gen_may_embed_dir(ck: &mut Checker, res: &Resolved, span: Span) Abort!bool {
+    if ck.ds.gen_inputs.len() == 0 or resolve.is_std_module(&ck.res, ck.v.module) {
+        return Ok(true)
+    }
+    var b = List(u8).init(ck.alloc)
+    defer b.deinit()
+    diagnostics.add(&mut b, "generator embedded the directory `")?
+    embed.show(&mut b, ck.ds.get_text(res.printed))?
+    diagnostics.add(&mut b, "`, but it may read only the files of its inputs")?
+    let msg = ck.ds.text(b.as_slice())?
+    let help = ck.ds.text(
+        "list the files in `inputs` of the generator's `[[build.generate]]` in charmi.toml and read them with `input.read` (decisions D-2310)",
+    )?
+    embed_report(ck, "D024", msg, span, &[], Some(help))?
+    Ok(false)
+}
+
 /// `path` is an editor buffer with no file: `untitled:` or another URI scheme.
 fn unsaved_path(path: []u8) bool {
     var i: usize = 0
@@ -194,6 +235,7 @@ fn embed_in(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs) Abort!?Emb
     }
     let ms = loc.ms
     let res = loc.res
+    if not gen_may_read(ck, &res, span)? { return Ok(None) }
     let rd = read_resolved(ck, &res)?
     if not rd.ok {
         var notes = List(Text).init(ck.alloc)
@@ -272,9 +314,29 @@ pub fn locate(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs, what: []
         return Err(Abort.Internal)
     }
     let module_real = ck.ds.text(bufs.b.as_slice())?
-    let boundary = embed_boundary(ck, m, module_real)?
+    var boundary = embed_boundary(ck, m, module_real)?
     copy(ck, ms.path, &mut bufs.c)?
     copy(ck, module_real, &mut bufs.d)?
+    // The compiler-made runner of a generator (`_run.charmi`, module 0) embeds the package's declared inputs by
+    // their names relative to `charmi.toml`, even when the runner sits in the root build's `target/gen/` (D-2311).
+    if ck.ds.gen_inputs.len() > 0 and m == 0 and ck.embed_manifest_dir is Some(pdir) {
+        bufs.a.clear()
+        copy(ck, pdir, &mut bufs.a)?
+        if bufs.a.len() == 0 { bufs.a.extend_from_slice(".")? }
+        let pd = ck.ds.text(bufs.a.as_slice())?
+        bufs.b.clear()
+        if not inputs.realpath(&mut ck.ds, bufs.a.as_slice(), &mut bufs.b) {
+            return Err(Abort.Internal)
+        }
+        let pr = ck.ds.text(bufs.b.as_slice())?
+        boundary = embed.package_boundary(&mut ck.ds, pd, pr, pd, pr)?
+        bufs.c.clear()
+        copy(ck, pd, &mut bufs.c)?
+        bufs.c.extend_from_slice("/_run.charmi")?
+        bufs.d.clear()
+        copy(ck, pr, &mut bufs.d)?
+        bufs.d.extend_from_slice("/_run.charmi")?
+    }
     let res = embed.resolve_path(
         &mut ck.ds,
         raw,

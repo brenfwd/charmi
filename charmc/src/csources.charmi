@@ -26,6 +26,7 @@ import cheaders
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
+import diagnostics.Text
 import driver
 import driver.Options
 import inputs
@@ -43,6 +44,7 @@ const W_SRC: []u8 = "\x01src="
 const W_INC: []u8 = "\x01inc="
 const W_FLAG: []u8 = "\x01flag="
 const W_LIB: []u8 = "\x01lib="
+const W_FALL: []u8 = "\x01fall="
 
 fn put(out: &mut List(u8), s: []u8) Abort!void {
     match out.extend_from_slice(s) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
@@ -80,6 +82,12 @@ pub fn manifest_words(ds: &Diagnostics, m: &project.Manifest, out: &mut List(u8)
     for t in m.c_include.as_slice() { word2(out, W_INC, ds.get_text(t))? }
     for t in m.c_flags.as_slice() { word2(out, W_FLAG, ds.get_text(t))? }
     for t in m.system_libs.as_slice() { word2(out, W_LIB, ds.get_text(t))? }
+    for fb in m.system_lib_links.as_slice() {
+        put(out, W_FALL)?
+        put(out, ds.get_text(fb.name))?
+        put(out, "=")?
+        word(out, ds.get_text(fb.link))?
+    }
     Ok()
 }
 
@@ -104,6 +112,7 @@ pub fn resolve(
     opts: &Options,
     ds: &mut Diagnostics,
     words: []u8,
+    libc_dir: []u8,
     tmp: []u8,
     out: &mut List(u8),
     made: &mut List(u8),
@@ -131,7 +140,7 @@ pub fn resolve(
         }
         if ends {
             let group = ws.slice(start, i) ?? &[]
-            ok = build_group(env, opts, ds, group, tmp, out, made)?
+            ok = build_group(env, opts, ds, group, libc_dir, tmp, out, made)?
             start = i
         }
     }
@@ -165,6 +174,7 @@ fn build_group(
     opts: &Options,
     ds: &mut Diagnostics,
     group: [][]u8,
+    libc_dir: []u8,
     tmp: []u8,
     out: &mut List(u8),
     made: &mut List(u8),
@@ -183,14 +193,16 @@ fn build_group(
     for w in group {
         if value_of(w, W_LIB) is Some(lib) {
             if not syslibs_ok(opts, ds)? { return Ok(false) }
-            if not pkg_config(env, ds, lib, &mut cflags, &mut libwords)? { return Ok(false) }
+            if not pkg_config(env, ds, lib, group, &mut cflags, &mut libwords)? { return Ok(false) }
         }
     }
     var files = List(u8).init(ds.alloc())
     defer files.deinit()
     for w in group {
         if value_of(w, W_SRC) is Some(pat) {
-            if not expand(env, ds, dir, pat, &mut files)? { return Ok(false) }
+            if not expand(env, ds, dir, pat, "[build] c_sources", CODE, &mut files)? {
+                return Ok(false)
+            }
         }
     }
     if files.len() == 0 {
@@ -201,7 +213,7 @@ fn build_group(
         if value_of(w, W_INC) is Some(inc) {
             var d = List(u8).init(ds.alloc())
             defer d.deinit()
-            if not inside(ds, dir, inc, "c_include")? { return Ok(false) }
+            if not inside(ds, dir, inc, "[build] c_include", CODE)? { return Ok(false) }
             put(&mut d, "-I")?
             join(&mut d, dir, inc)?
             if not real_inside(ds, dir, d.as_slice().slice(2, d.len()) ?? "")? { return Ok(false) }
@@ -215,7 +227,19 @@ fn build_group(
     while n < cheaders.word_count(files.as_slice()) {
         let src = cheaders.word_at(files.as_slice(), n)
         if not real_inside(ds, dir, src)? { return Ok(false) }
-        if not compile_one(env, opts, ds, dir, pkg, src, cflags.as_slice(), tmp, out, made)? {
+        if not compile_one(
+            env,
+            opts,
+            ds,
+            dir,
+            pkg,
+            src,
+            cflags.as_slice(),
+            libc_dir,
+            tmp,
+            out,
+            made,
+        )? {
             return Ok(false)
         }
         n += 1
@@ -225,8 +249,19 @@ fn build_group(
 }
 
 // `system_libs` asks the host's pkg-config, whose paths are the host's: not
-// for a cross target (D-2060).
+// for a cross target (D-2060) or static LLVM-libc links.
 fn syslibs_ok(opts: &Options, ds: &mut Diagnostics) Abort!bool {
+    if opts.static ?? false {
+        let msg = ds.text(
+            "`[build] system_libs` is not supported for `--static` links yet: pkg-config resolves dynamic libraries",
+        )?
+        let _ = report(
+            ds,
+            msg,
+            "omit `--static`, or name static archives in `link_args` (decisions D-2060)",
+        )?
+        return Ok(false)
+    }
     let tg = opts.target ?? ""
     if tg.len == 0 or mem.eql(u8, tg, targets.host_triple_guess()) { return Ok(true) }
     let msg = ds.text(
@@ -274,7 +309,12 @@ fn join(out: &mut List(u8), dir: []u8, rel: []u8) Abort!void {
 
 // D019 naming `what` and a help.
 fn report(ds: &mut Diagnostics, msg: diagnostics.Text, help: []u8) Abort!u32 {
-    let id = ds.error(CODE, msg, None, diagnostics.EMPTY)?
+    report_code(ds, CODE, msg, help)
+}
+
+/// `report` under another code (a generator's `inputs` are globs too, D024).
+fn report_code(ds: &mut Diagnostics, code: []u8, msg: diagnostics.Text, help: []u8) Abort!u32 {
+    let id = ds.error(code, msg, None, diagnostics.EMPTY)?
     if help.len > 0 {
         let h = ds.text(help)?
         ds.set_help(id, h)
@@ -285,7 +325,7 @@ fn report(ds: &mut Diagnostics, msg: diagnostics.Text, help: []u8) Abort!u32 {
 // The paths of a package's C stay inside its directory: not absolute, no
 // `..` segment (a dependency's manifest must not make the build read
 // elsewhere, D-2062).  D019 and false otherwise.
-fn inside(ds: &mut Diagnostics, dir: []u8, rel: []u8, key: []u8) Abort!bool {
+fn inside(ds: &mut Diagnostics, dir: []u8, rel: []u8, where_: []u8, code: []u8) Abort!bool {
     var bad = mem.starts_with(u8, rel, "/")
     var i: usize = 0
     while i <= rel.len and not bad {
@@ -298,14 +338,15 @@ fn inside(ds: &mut Diagnostics, dir: []u8, rel: []u8, key: []u8) Abort!bool {
     let m = ds.mark()
     ds.push("`")?
     ds.push(rel)?
-    ds.push("` in `[build] ")?
-    ds.push(key)?
+    ds.push("` in `")?
+    ds.push(where_)?
     ds.push("` is outside the package `")?
     ds.push(dir)?
     ds.push("`")?
     let msg = ds.since(m)
-    let _ = report(
+    let _ = report_code(
         ds,
+        code,
         msg,
         "write a path below the directory of charmi.toml (no leading `/`, no `..`); files of another directory belong to a package of their own, added under `[dependencies]`",
     )?
@@ -323,7 +364,16 @@ fn name_at(buf: []u8, off: usize) []u8 {
 
 // The names of directory `path`, sorted, as NUL words into `out`; false when
 // it cannot be read.
-fn sorted_names(env: &Env, path: []u8, out: &mut List(u8)) Abort!bool {
+fn sorted_names(env: &Env, ds: &mut Diagnostics, path: []u8, out: &mut List(u8)) Abort!bool {
+    // The listing is a question of the compile's input log: a file added or removed there changes the
+    // globs' answer, so a replayed `build` / `check` entry must see it (D-2310).
+    if ds.logging() {
+        let m = ds.mark()
+        var seen = List(Text).init(ds.alloc())
+        defer seen.deinit()
+        let _ = inputs.listdir(env, ds, path, &mut seen)?
+        ds.reset(m)
+    }
     var raw = List(u8).init(out.alloc)
     defer raw.deinit()
     if not inputs.names_now(env, path, &mut raw) { return Ok(false) }
@@ -356,7 +406,7 @@ fn has_star(s: []u8) bool { mem.index_of(u8, s, 42).is_some() }
 
 // `d` and every directory below it (symbolic links not followed; level by
 // level, each level sorted), into `out` as NUL words.
-fn all_dirs(env: &Env, ds: &Diagnostics, d: []u8, out: &mut List(u8)) Abort!void {
+fn all_dirs(env: &Env, ds: &mut Diagnostics, d: []u8, out: &mut List(u8)) Abort!void {
     let from = cheaders.word_count(out.as_slice())
     word(out, d)?
     var at: usize = from
@@ -367,7 +417,7 @@ fn all_dirs(env: &Env, ds: &Diagnostics, d: []u8, out: &mut List(u8)) Abort!void
         defer cur.deinit()
         put(&mut cur, cheaders.word_at(out.as_slice(), at))?
         at += 1
-        if not sorted_names(env, cur.as_slice(), &mut names)? { continue }
+        if not sorted_names(env, ds, cur.as_slice(), &mut names)? { continue }
         var k: usize = 0
         while k < cheaders.word_count(names.as_slice()) {
             let n = cheaders.word_at(names.as_slice(), k)
@@ -388,8 +438,16 @@ fn all_dirs(env: &Env, ds: &Diagnostics, d: []u8, out: &mut List(u8)) Abort!void
 // segment, appended to `files` as NUL words (absolute paths); `*` matches
 // within a segment, `**` any number of directories.  D019 when it names no
 // file.
-fn expand(env: &Env, ds: &mut Diagnostics, dir: []u8, pat: []u8, files: &mut List(u8)) Abort!bool {
-    if not inside(ds, dir, pat, "c_sources")? { return Ok(false) }
+pub fn expand(
+    env: &Env,
+    ds: &mut Diagnostics,
+    dir: []u8,
+    pat: []u8,
+    where_: []u8,
+    code: []u8,
+    files: &mut List(u8),
+) Abort!bool {
+    if not inside(ds, dir, pat, where_, code)? { return Ok(false) }
     var cur = List(u8).init(ds.alloc())
     defer cur.deinit()
     word(&mut cur, dir)?
@@ -432,7 +490,7 @@ fn expand(env: &Env, ds: &mut Diagnostics, dir: []u8, pat: []u8, files: &mut Lis
             }
             var names = List(u8).init(ds.alloc())
             defer names.deinit()
-            if not sorted_names(env, base, &mut names)? { continue }
+            if not sorted_names(env, ds, base, &mut names)? { continue }
             var m: usize = 0
             while m < cheaders.word_count(names.as_slice()) {
                 let n = cheaders.word_at(names.as_slice(), m)
@@ -464,7 +522,7 @@ fn expand(env: &Env, ds: &mut Diagnostics, dir: []u8, pat: []u8, files: &mut Lis
     ds.push(pat)?
     ds.push("` matches no file")?
     let msg = ds.since(m)
-    let _ = report(ds, msg, "check the path (relative to charmi.toml)")?
+    let _ = report_code(ds, code, msg, "check the path (relative to charmi.toml)")?
     Ok(false)
 }
 
@@ -487,13 +545,34 @@ fn lib_name_ok(n: []u8) bool {
     true
 }
 
+/// Appends `-l<link>` for each `[build.system_libs.<lib>] link` fallback in `group`; true when at least one was given.
+fn add_fallback_links(lib: []u8, group: [][]u8, link: &mut List(u8)) Abort!bool {
+    var any = false
+    for w in group {
+        if value_of(w, W_FALL) is Some(rest) {
+            if mem.starts_with(u8, rest, lib) and
+                rest.len > lib.len and
+                *(rest.get(lib.len) ?? &0) == b'=' {
+                let l = rest.slice(lib.len + 1, rest.len) ?? ""
+                if l.len > 0 {
+                    word2(link, "-l", l)?
+                    any = true
+                }
+            }
+        }
+    }
+    Ok(any)
+}
+
 // `pkg-config --cflags --libs NAME`: its `-I`, `-D` and `-isystem` words
 // into `cflags` (for the C compiler), the others into `link` (for the
-// link).  D019 when pkg-config or the library is missing.
+// link).  When pkg-config or the `.pc` file is missing and `[build.system_libs.NAME] link`
+// is given, falls back to `-l...` (D-2312); else D019.
 fn pkg_config(
     env: &Env,
     ds: &mut Diagnostics,
     lib: []u8,
+    group: [][]u8,
     cflags: &mut List(u8),
     link: &mut List(u8),
 ) Abort!bool {
@@ -511,6 +590,7 @@ fn pkg_config(
         return Ok(false)
     }
     if not driver.which(env, "pkg-config") {
+        if add_fallback_links(lib, group, link)? { return Ok(true) }
         let m = ds.mark()
         ds.push("system library `")?
         ds.push(lib)?
@@ -519,7 +599,7 @@ fn pkg_config(
         let _ = report(
             ds,
             msg,
-            "install it (apt: pkg-config, brew: pkgconf), or give the library's flags in `[build] link_args`",
+            "install it (apt: pkg-config, brew: pkgconf), or give `[build.system_libs.NAME] link = [\"NAME\"]` (or `[build] link_args`)",
         )?
         return Ok(false)
     }
@@ -543,6 +623,7 @@ fn pkg_config(
     )?
         ?? return Ok(false)
     if st != 0 {
+        if add_fallback_links(lib, group, link)? { return Ok(true) }
         let m = ds.mark()
         ds.push("system library `")?
         ds.push(lib)?
@@ -551,7 +632,7 @@ fn pkg_config(
         let id = report(
             ds,
             msg,
-            "install its development package (for example apt: libsqlite3-dev) or point PKG_CONFIG_PATH at the directory of its `.pc` file; without pkg-config, name the library in `link_args = [\"-lNAME\"]`",
+            "install its development package (for example apt: libsqlite3-dev) or point PKG_CONFIG_PATH at the directory of its `.pc` file; without pkg-config, give `[build.system_libs.NAME] link = [\"NAME\"]` or `link_args = [\"-lNAME\"]`",
         )?
         let t = ds.text(errs.as_slice())?
         if errs.len() > 0 { ds.add_note(id, t)? }
@@ -588,7 +669,7 @@ fn pkg_config(
 
 // The make-style dependency file `dep` (`obj: src hdr \` ...) as NUL words of
 // the headers, appended to `out`.
-fn headers_of(dep: []u8, src: []u8, out: &mut List(u8)) Abort!void {
+pub fn headers_of(dep: []u8, src: []u8, out: &mut List(u8)) Abort!void {
     var tok = List(u8).init(out.alloc)
     defer tok.deinit()
     var first = true
@@ -636,6 +717,7 @@ fn compile_one(
     pkg: []u8,
     src: []u8,
     cflags: []u8,
+    libc_dir: []u8,
     tmp: []u8,
     out: &mut List(u8),
     made: &mut List(u8),
@@ -655,13 +737,20 @@ fn compile_one(
     word(made, obj.as_slice())?
     word(made, dep.as_slice())?
     // The C compiler and its flags: clang gets the target, the rest what the
-    // link would do (driver.linker_words).
+    // link would do (driver.linker_words_for).
     var argv = List(u8).init(ds.alloc())
     defer argv.deinit()
-    driver.linker_words(env, &mut argv)?
+    driver.linker_words_for(env, opts.target, &mut argv)?
     let tg = opts.target ?? ""
     if tg.len > 0 and mem.ends_with(u8, cheaders.word_at(argv.as_slice(), 0), "clang") {
         word2(&mut argv, "--target=", tg)?
+    }
+    if libc_dir.len > 0 {
+        var linc = List(u8).init(ds.alloc())
+        defer linc.deinit()
+        join(&mut linc, libc_dir, "include")?
+        word(&mut argv, "-isystem")?
+        word(&mut argv, linc.as_slice())?
     }
     word(&mut argv, "-fPIC")?
     // charmi's -O level, as the C compiler spells it (4 and 5 are -Os).

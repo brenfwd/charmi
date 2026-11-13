@@ -302,10 +302,131 @@ class ErrorTests(CSourcesTest):
         r = self.charmi("build", "--target", "wasm32-wasi", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(
-            "error[D019]: `[build] c_sources` and `system_libs` are not supported for static or wasm32-wasi links yet",
+            "error[D019]: `[build] c_sources` and `system_libs` are not supported for wasm32-wasi links yet",
             r.stderr,
         )
-        self.assertIn("= help: link dynamically for the host or a native `--target` (decisions D-2059)", r.stderr)
+        self.assertIn("= help: link dynamically or statically for the host or a native `--target` (decisions D-2059)", r.stderr)
+
+    def _find_llvm_libc(self, arch: str) -> str | None:
+        base = os.path.expanduser("~/.cache/charmc/llvm-libc")
+        if not os.path.isdir(base):
+            return None
+        for entry in sorted(os.listdir(base)):
+            p = os.path.join(base, entry)
+            if arch in entry and not entry.startswith("openssl") and os.path.isdir(os.path.join(p, "lib")):
+                return p
+        return None
+
+    def test_system_libs_refused_for_static(self) -> None:
+        x64_libc = self._find_llvm_libc("x86_64")
+        if not x64_libc:
+            self.skipTest("no host x86_64 llvm-libc cached")
+        pkg = self.app(TOML + 'system_libs = ["sqlite3"]\n')
+        r = self.charmi("build", "--static", "--llvm-libc", x64_libc, cwd=pkg)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(
+            "error[D019]: `[build] system_libs` is not supported for `--static` links yet",
+            r.stderr,
+        )
+
+    def test_system_lib_fallback_without_pkg_config(self) -> None:
+        libdir = os.path.join(self.work, "libs")
+        self.write("libs/myalt.c", "int alt_val(void) { return 42; }\n")
+        lib_c = os.path.join(libdir, "myalt.c")
+        lib_so = os.path.join(libdir, "libmyalt.so")
+        cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or "cc"
+        subprocess.run([cc, "-shared", "-fPIC", lib_c, "-o", lib_so], check=True)
+        # Ensure `pkg-config` is absent even if installed globally.
+        pc_path = os.path.join(self.bin, "pkg-config")
+        if os.path.exists(pc_path):
+            os.remove(pc_path)
+        toml = (
+            '[package]\nname = "app"\nversion = "0.1.0"\n'
+            '[build]\n'
+            f'link_args = ["-L{libdir}", "-Wl,-rpath,{libdir}"]\n'
+            '[build.system_libs.mylib]\n'
+            'link = ["myalt"]\n'
+        )
+        pkg = self.app(toml)
+        self.write(
+            "app/src/main.charmi",
+            'extern "c" {\n'
+            '    fn alt_val() i32\n'
+            '}\n'
+            'pub fn main(env: Env) !void {\n'
+            '    errdefer env.finish()\n'
+            '    var out = env.stdout()\n'
+            '    if unsafe { alt_val() } == 42 { out.print("42\\n")? }\n'
+            '    env.finish()\n'
+            '    Ok()\n'
+            '}\n',
+        )
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        env["CC"] = self.cc
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        if shutil.which("pkg-config"):
+            safe_bin = os.path.join(self.work, "safe-bin")
+            os.makedirs(safe_bin, exist_ok=True)
+            for tool in ("clang", "cc", "ld", "ar", "llvm-ar"):
+                p = shutil.which(tool)
+                if p and not os.path.exists(os.path.join(safe_bin, tool)):
+                    os.symlink(p, os.path.join(safe_bin, tool))
+            env["PATH"] = safe_bin
+        r = subprocess.run(
+            [*_compiler.command(), "run"],
+            cwd=pkg,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "42\n")
+
+    def test_c_sources_static_and_aarch64_qemu(self) -> None:
+        pkg = self.app()
+        x64_libc = self._find_llvm_libc("x86_64")
+        if x64_libc:
+            env = dict(os.environ)
+            env["HOME"] = self.home
+            env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+            env.pop("CC", None)
+            r_static = subprocess.run(
+                [*_compiler.command(), "run", "--static", "--llvm-libc", x64_libc],
+                cwd=pkg,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT,
+            )
+            self.assertEqual(r_static.returncode, 0, r_static.stderr)
+            self.assertEqual(r_static.stdout, "42\n")
+
+        a64_libc = self._find_llvm_libc("aarch64")
+        if a64_libc and shutil.which("zig") and shutil.which("qemu-aarch64"):
+            exe = os.path.join(self.work, "app-aarch64")
+            env = dict(os.environ)
+            env["HOME"] = self.home
+            env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+            env.pop("CC", None)
+            r_arm = subprocess.run(
+                [*_compiler.command(), "build", "--target", "aarch64-linux", "--llvm-libc", a64_libc, "-o", exe],
+                cwd=pkg,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=TIMEOUT,
+            )
+            self.assertEqual(r_arm.returncode, 0, r_arm.stderr)
+            q = subprocess.run(["qemu-aarch64", exe], capture_output=True, text=True, timeout=30)
+            self.assertEqual(q.returncode, 0, q.stderr)
+            self.assertEqual(q.stdout, "42\n")
 
     def test_system_lib_not_found(self) -> None:
         self.fake_pkg_config('echo "Package nope was not found" >&2; exit 1')
