@@ -935,12 +935,13 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **Weak dependency features** (Cargo's `serde?/derive`, turn on a feature of an optional dependency only if something
   else built it): not in v0; the explicit `dep:` plus `features = [..]` on the entry covers the common case.
 - **A corpus case with `--features`**: done, the `charmc.flags` sidecar (D-2156, tests/run/features_flags_sidecar).
-## Phase 12l: remote build cache (units 1 and 2 landed; D-2090..D-2093, D-2130..D-2132)
+## Phase 12l: remote build cache (units 1-4 landed; D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440)
 
-- **True background upload** (unit 3 sends each compile's entries side by side when the compile ends, D-2255; the
-  link does not overlap the upload, and a killed command loses its uploads) needs the `Child` handles kept between
-  calls and awaited at exit.  **Prefetch of a `--variants` build's `obj` entries** (their keys need the front end's IR
-  and each variant's options) and of a package's other members (D-2256 prefetches the two `build` keys of one compile).
+- **Uploading the `build` entry after exit / surviving a kill** (`obj` and `check` entries now upload in the
+  background while `stage_link` runs, D-2440; the `build` entry is stored after `stage_link` succeeds and flushed before
+  exit; a killed command still drops un-flushed entries).  **Prefetch of a `--variants` build's `obj` entries** (their
+  keys need the front end's IR and each variant's options) and of a package's other members (D-2256 prefetches the two
+  `build` keys of one compile).
 - **`cache verify` of `run` / `test` commands** (only `build` and `check` are recorded: a rebuild must not run the
   program) and of hits whose local entry was evicted (skipped today, not refetched).
 - **A `file://` remote keeps a `.tmp-*` file after a crash** (needs a sweep on upload); a crashed command's journal

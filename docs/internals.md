@@ -3436,6 +3436,9 @@ Unit 3 (D-2255, D-2256): `remotecache.upload` only appends to `<cache>/remote-pe
 `buildcache.flush_uploads` (end of `driver.compile_file_tests` and of `build --variants`) sends the journal side by
 side (one `curl --parallel --parallel-immediate`; a `file://` remote entry by entry).  `buildcache.prefetch` fetches
 the `build` entry's two keys together (`remotecache.fetch_many`, downloads land in `<cache>/remote-tmp`).
+Unit 4 (D-2440): `driver.stage_link` runs `buildcache.begin_uploads` (`remotecache.flush_begin`) before linking and
+`buildcache.end_uploads` (`remotecache.flush_end`) after, so `obj` and `check` entries upload in the background while
+the linker runs; the `build` entry stored after `stage_link` uploads in `buildcache.flush_uploads`.
 
 ### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 

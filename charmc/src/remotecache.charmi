@@ -720,7 +720,14 @@ pub fn fetch_many(env: &Env, s: &Settings, root: []u8, wants: [][]u8, out: &mut 
     }
     var report = List(u8).init(env.allocator())
     defer report.deinit()
-    let st = curl_parallel(env, TOTAL_SECONDS, words.as_slice(), 2, list.as_slice(), &mut report)
+    let st = if credentials_readable(env) {
+        match curl_parallel(env, TOTAL_SECONDS, words.as_slice(), 2, list.as_slice()) {
+            Some(child) => collect(child, &mut report, PARALLEL_REPORT_CAP),
+            None => None,
+        }
+    } else {
+        Some(CURL_READ_ERROR)
+    }
     k = 0
     while k < n {
         var data = List(u8).init(env.allocator())
@@ -773,9 +780,15 @@ fn side_result(
         return if unreachable(how) { Got.Down } else { Got.Fail }
     }
     if f.code == "200" {
-        if sys.read_regular(tmp, MAX_ENTRY, data) is .Read { return Got.Hit }
-        let _ = put(why, "an entry could not be read")
-        return Got.Fail
+        return match sys.read_regular(tmp, MAX_ENTRY, data) {
+            sys.ReadOutcome.Read => Got.Hit,
+            sys.ReadOutcome.TooLarge(_) => too_large(why),
+            sys.ReadOutcome.TooLargeRead(_) => too_large(why),
+            _ => {
+                let _ = put(why, "an entry could not be read")
+                Got.Fail
+            },
+        }
     }
     if f.code == "404" { return Got.Miss }
     let tail = if mem.starts_with(u8, f.code, "3") {
@@ -850,9 +863,27 @@ const CURL_READ_ERROR: u8 = 26
 // them curl is killed: CURL_TOO_LARGE); the exit status (None: it did not
 // run).  `-q` first: no ~/.curlrc can turn on `--insecure` or `-L`.
 fn curl(env: &Env, args: [][]u8, out: &mut List(u8), cap: u64) ?u8 {
+    if not credentials_readable(env) { return Some(CURL_READ_ERROR) }
+    match curl_spawn(env, args) {
+        Some(child) => collect(child, out, cap),
+        None => None,
+    }
+}
+
+// Whether the credential headers can be read (a header file that cannot
+// be is reported as curl's read error).
+fn credentials_readable(env: &Env) bool {
     var hdr = List(u8).init(env.allocator())
     defer hdr.deinit()
-    if not credential_headers(env, &mut hdr) { return Some(CURL_READ_ERROR) }
+    credential_headers(env, &mut hdr)
+}
+
+// Starts `curl` with the shared options and `args`, its stdin (the
+// credential headers) written and closed, its stdout piped.
+fn curl_spawn(env: &Env, args: [][]u8) ?process.Child {
+    var hdr = List(u8).init(env.allocator())
+    defer hdr.deinit()
+    if not credential_headers(env, &mut hdr) { return None }
     var argv = List([]u8).init(env.allocator())
     defer argv.deinit()
     let shared: [16][]u8 = [
@@ -887,29 +918,36 @@ fn curl(env: &Env, args: [][]u8, out: &mut List(u8), cap: u64) ?u8 {
                 let _ = si.write_all(hdr.as_slice())
                 let _ = si.close()
             }
-            if child.take_stdout() is Some(o) {
-                var so = o
-                var buf: [8192]u8 = [0u8] ** 8192
-                loop {
-                    let n = match so.read(&mut buf) { Ok(n) => n, Err(_) => break }
-                    if n == 0 { break }
-                    let s: []u8 = &buf
-                    if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { break }
-                    if out.len() as u64 > cap {
-                        let _ = child.kill()
-                        break
-                    }
-                }
-                let _ = so.close()
-            }
-            let st = match child.wait() {
-                Ok(ExitStatus.Exited(n)) => n,
-                _ => 255,
-            }
-            if out.len() as u64 > cap { Some(CURL_TOO_LARGE) } else { Some(st) }
+            Some(child)
         },
         Err(_) => None,
     }
+}
+
+// Reads a `curl_spawn`ed child's stdout into `out` (killed past `cap`
+// bytes) and waits for it: its exit status.
+fn collect(ch: process.Child, out: &mut List(u8), cap: u64) ?u8 {
+    var child = ch
+    if child.take_stdout() is Some(o) {
+        var so = o
+        var buf: [8192]u8 = [0u8] ** 8192
+        loop {
+            let n = match so.read(&mut buf) { Ok(n) => n, Err(_) => break }
+            if n == 0 { break }
+            let s: []u8 = &buf
+            if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { break }
+            if out.len() as u64 > cap {
+                let _ = child.kill()
+                break
+            }
+        }
+        let _ = so.close()
+    }
+    let st = match child.wait() {
+        Ok(ExitStatus.Exited(n)) => n,
+        _ => 255,
+    }
+    if out.len() as u64 > cap { Some(CURL_TOO_LARGE) } else { Some(st) }
 }
 
 // Why curl exited `n` (its documented exit codes), into `why`.
@@ -1037,25 +1075,44 @@ pub const PARALLEL: []u8 = "8"
 /// skipped.  A `file://` remote is written entry by entry (a copy).  The
 /// journal is removed first: an upload lost to a crash is not retried.
 pub fn flush(env: &Env, s: &Settings, root: []u8) void {
+    match flush_begin(env, s, root) {
+        Some(up) => flush_end(env, s, root, up),
+        None => {},
+    }
+}
+
+/// An http upload running in the background (`flush_begin`): the `curl`
+/// and the URLs it sends, awaited by `flush_end` (D-2440).
+pub const Upload = pub destructure linear struct {
+    child: process.Child,
+    urls: List(u8),
+    ends: List(usize),
+}
+
+/// Starts sending the entries queued so far and returns at once: an http
+/// remote's `curl --parallel` keeps running (`Some`), to be awaited by
+/// `flush_end`; a `file://` remote is copied here (`None`), as is nothing to
+/// send.  The journal is removed first; entries queued later go to a new
+/// journal of the same name (D-2440).
+pub fn flush_begin(env: &Env, s: &Settings, root: []u8) ?Upload {
     var jp = List(u8).init(env.allocator())
     defer jp.deinit()
-    if not pending_path(env, s, root, &mut jp) { return }
+    if not pending_path(env, s, root, &mut jp) { return None }
     var journal = List(u8).init(env.allocator())
     defer journal.deinit()
-    if env.fs().read_into(jp.as_slice(), &mut journal).is_err() { return }
+    if env.fs().read_into(jp.as_slice(), &mut journal).is_err() { return None }
     let _ = env.fs().remove_file(jp.as_slice())
     let u = live(env, s, root)
-    if u.len == 0 { return }
+    if u.len == 0 { return None }
     // The jobs: `where` URLs and local paths, as ranges of two buffers.
     var urls = List(u8).init(env.allocator())
-    defer urls.deinit()
     var ends = List(usize).init(env.allocator())
-    defer ends.deinit()
     var locals = List([]u8).init(env.allocator())
     defer locals.deinit()
     var at: usize = 0
+    var ok = true
     let all = journal.as_slice()
-    while at < all.len {
+    while ok and at < all.len {
         var e = at
         while e < all.len and byte(all, e) != 10 { e = e +% 1 }
         let ln = all.slice(at, e) ?? ""
@@ -1065,17 +1122,64 @@ pub fn flush(env: &Env, s: &Settings, root: []u8) void {
         let t2 = mem.index_of(u8, rest, 9) ?? continue
         let local = rest.slice(t2 +% 1, rest.len) ?? ""
         if env.fs().stat(local).is_err() { continue }
-        let ok = entry_url(u, ln[0..t1], rest[0..t2], &mut urls) and
+        ok = entry_url(u, ln[0..t1], rest[0..t2], &mut urls) and
             ends.push(urls.len()).is_ok() and
             locals.push(local).is_ok()
-        if not ok { return }
     }
-    if locals.len() == 0 { return }
+    if not ok or locals.len() == 0 {
+        urls.deinit()
+        ends.deinit()
+        return None
+    }
     if mem.starts_with(u8, u, "file://") {
         flush_files(env, s, root, u, urls.as_slice(), ends.as_slice(), locals.as_slice())
-    } else {
-        flush_http(env, s, root, u, urls.as_slice(), ends.as_slice(), locals.as_slice())
+        urls.deinit()
+        ends.deinit()
+        return None
     }
+    match spawn_uploads(env, urls.as_slice(), ends.as_slice(), locals.as_slice()) {
+        Some(child) => Some(Upload { child, urls, ends }),
+        None => {
+            var why = List(u8).init(env.allocator())
+            defer why.deinit()
+            let n: ?u8 = if credentials_readable(env) { None } else { Some(CURL_READ_ERROR) }
+            curl_reason(n, &mut why)
+            note_failure(env, s, root, u, why.as_slice(), false)
+            urls.deinit()
+            ends.deinit()
+            None
+        },
+    }
+}
+
+/// Waits for an upload `flush_begin` started (curl's own `--max-time` is the
+/// cap) and counts each entry's bytes or failure.
+pub fn flush_end(env: &Env, s: &Settings, root: []u8, up: Upload) void {
+    let Upload { child, urls, ends } = up
+    let base = url(env, s)
+    var report = List(u8).init(env.allocator())
+    defer report.deinit()
+    let st = collect(child, &mut report, PARALLEL_REPORT_CAP)
+    var k: usize = 0
+    while k < ends.len() {
+        var why = List(u8).init(env.allocator())
+        defer why.deinit()
+        let f = report_of(report.as_slice(), nth_url(urls.as_slice(), ends.as_slice(), k))
+        let sent = f.code == "200" or f.code == "201" or f.code == "204"
+        if sent and f.exit == 0 {
+            let _ = bump(env, s, root, Count.BytesUp, f.sent)
+        } else if f.code.len > 0 and f.exit == 0 {
+            let _ = line(&mut why, &["HTTP ", f.code, " on upload"])
+            note_failure(env, s, root, base, why.as_slice(), false)
+        } else {
+            let how = if f.code.len > 0 { Some(f.exit) } else { st }
+            curl_reason(how, &mut why)
+            note_failure(env, s, root, base, why.as_slice(), unreachable(how))
+        }
+        k = k +% 1
+    }
+    urls.deinit()
+    ends.deinit()
 }
 
 fn word(xs: [][]u8, i: usize) []u8 {
@@ -1125,15 +1229,8 @@ fn flush_files(
     }
 }
 
-fn flush_http(
-    env: &Env,
-    s: &Settings,
-    root: []u8,
-    u: []u8,
-    urls: []u8,
-    ends: []usize,
-    locals: [][]u8,
-) void {
+// Spawns the `curl --parallel` that PUTs `locals[k]` to URL `k`.
+fn spawn_uploads(env: &Env, urls: []u8, ends: []usize, locals: [][]u8) ?process.Child {
     var words = List([]u8).init(env.allocator())
     defer words.deinit()
     var list = List([]u8).init(env.allocator())
@@ -1145,32 +1242,12 @@ fn flush_http(
             words.push("-o").is_ok() and
             words.push("/dev/null").is_ok() and
             list.push(nth_url(urls, ends, k)).is_ok()
-        if not ok { return }
+        if not ok { return None }
         k = k +% 1
     }
-    var report = List(u8).init(env.allocator())
-    defer report.deinit()
     // An upload may take longer than a read: 300 s (the later `--max-time`
     // wins over the shared one).
-    let st = curl_parallel(env, UPLOAD_SECONDS, words.as_slice(), 4, list.as_slice(), &mut report)
-    k = 0
-    while k < list.len() {
-        var why = List(u8).init(env.allocator())
-        defer why.deinit()
-        let f = report_of(report.as_slice(), word(list.as_slice(), k))
-        let sent = f.code == "200" or f.code == "201" or f.code == "204"
-        if sent and f.exit == 0 {
-            let _ = bump(env, s, root, Count.BytesUp, f.sent)
-        } else if f.code.len > 0 and f.exit == 0 {
-            let _ = line(&mut why, &["HTTP ", f.code, " on upload"])
-            note_failure(env, s, root, u, why.as_slice(), false)
-        } else {
-            let how = if f.code.len > 0 { Some(f.exit) } else { st }
-            curl_reason(how, &mut why)
-            note_failure(env, s, root, u, why.as_slice(), unreachable(how))
-        }
-        k = k +% 1
-    }
+    curl_parallel(env, UPLOAD_SECONDS, words.as_slice(), 4, list.as_slice())
 }
 
 // Runs one `curl --parallel` over jobs: job `j` is the `per` words
@@ -1179,14 +1256,7 @@ fn flush_http(
 // (read with `report_of`); the status is curl's (a transfer's failure is
 // the last such status, so a line's code is what says which one failed).
 // `seconds` is the time cap of one transfer.
-fn curl_parallel(
-    env: &Env,
-    seconds: []u8,
-    words: [][]u8,
-    per: usize,
-    urls: [][]u8,
-    report: &mut List(u8),
-) ?u8 {
+fn curl_parallel(env: &Env, seconds: []u8, words: [][]u8, per: usize, urls: [][]u8) ?process.Child {
     var args = List([]u8).init(env.allocator())
     defer args.deinit()
     let head: [8][]u8 = [
@@ -1210,7 +1280,7 @@ fn curl_parallel(
         if args.push(urls[j]).is_err() { return None }
         j = j +% 1
     }
-    curl(env, args.as_slice(), report, PARALLEL_REPORT_CAP)
+    curl_spawn(env, args.as_slice())
 }
 
 /// The most of a parallel run's report that is read.
