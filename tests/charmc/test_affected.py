@@ -306,17 +306,24 @@ class QueryTests(AffectedTest):
 
     def test_unknown_package(self) -> None:
         self.make_repo()
+        real = os.path.realpath(self.work)
         r = self.charmi("query", "rdeps", "nope")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error: package `nope` is not a member of the workspace", r.stderr)
-        self.assertIn("members are: app, other, tools, util", r.stderr)
+        self.assertEqual(r.stderr, f"error: package `nope` is not a member of the workspace at {real}\n"
+                                   "  = help: members are: app, other, tools, util; add it to `[workspace] "
+                                   "members`\n")
         r = self.charmi("query", "why", "uti")
-        self.assertIn("  = help: did you mean `util`? members are: app, other, tools, util;", r.stderr)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, f"error: package `uti` is not a member of the workspace at {real}\n"
+                                   "  = help: did you mean `util`? members are: app, other, tools, util; "
+                                   "add it to `[workspace] members`\n")
         for k in range(6):
             self.write(f"crates/p{k}/charmi.toml", f'[package]\nname = "p{k}"\n')
         r = self.charmi("query", "rdeps", "zzz")
-        self.assertIn("  = help: the workspace has 10 members: `charmi query members` lists them;", r.stderr)
-        self.assertNotIn("members are:", r.stderr)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, f"error: package `zzz` is not a member of the workspace at {real}\n"
+                                   "  = help: the workspace has 10 members: `charmi query members` lists them; "
+                                   "a new one goes in `[workspace] members`\n")
 
     def test_why_swapped_arguments(self) -> None:
         self.make_repo()
@@ -378,6 +385,54 @@ class QueryTests(AffectedTest):
         self.assertEqual(r.stderr, "error: workspace members depend on each other in a cycle: app -> util -> app\n"
                                    "  = help: break the cycle: move the shared code into a package both depend "
                                    "on\n")
+        self.write("crates/util/charmi.toml",
+                   '[package]\nname = "util"\n\n[dependencies]\nother = { path = "../other" }\n')
+        self.write("crates/other/charmi.toml",
+                   '[package]\nname = "other"\n\n[dependencies]\nutil = { path = "../util" }\n')
+        real = os.path.realpath(self.work)
+        r = self.charmi("check", "-p", "app")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(
+            r.stderr,
+            "error[D008]: dependency cycle: util -> other -> util\n"
+            f" --> {real}/crates/other/charmi.toml:5:1\n"
+            "  |\n"
+            '5 | util = { path = "../util" }\n'
+            "  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ part of a cycle\n"
+            "  = note: `util` is first required by app -> util\n"
+            f"  = note: in the dependency package `other 0.0.0` (path {real}/crates/other)\n"
+            "  = help: packages cannot depend on each other in a loop (decisions D-424)\n\n"
+            "error: aborting due to 1 previous error\n",
+        )
+
+    def test_sparse_checkout_skips_members_outside_the_cone(self) -> None:
+        self.make_repo()
+        self.write("charmi.toml", '[workspace]\nmembers = ["crates/app", "crates/util", "crates/tools", "crates/other"]\n')
+        self.commit("explicit members")
+        self.assertEqual(self.charmi("query", "members").stderr, "")  # no new output in the common case
+        self.git("sparse-checkout", "set", "crates/app", "crates/util")
+        r = self.charmi("query", "members")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "note: workspace member `crates/tools` is outside the sparse checkout: skipped\n"
+                                   "note: workspace member `crates/other` is outside the sparse checkout: skipped\n")
+        self.assertEqual([x.split()[0] for x in r.stdout.splitlines()], ["app", "util"])
+        self.write("crates/util/src/util.charmi", "pub fn one() i32 { 3 }\n")
+        r = self.charmi("check", "--affected")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("note: workspace member `crates/tools` is outside the sparse checkout: skipped\n"
+                      "note: workspace member `crates/other` is outside the sparse checkout: skipped\n", r.stderr)
+        self.assertIn("Affected: 2 of 2 packages (app, util)\n", r.stderr)
+        self.git("sparse-checkout", "disable")
+        os.rename(os.path.join(self.work, "crates", "other"), os.path.join(self.work, "gone"))
+        r = self.charmi("query", "members")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(
+            r.stderr,
+            "error[D008]: workspace member `crates/other` does not exist\n"
+            "  = help: make it a package (`charmi new crates/other`), or remove it from `[workspace] members` "
+            "in `charmi.toml`\n\n"
+            "error: aborting due to 1 previous error\n",
+        )
 
     def test_usage_errors(self) -> None:
         self.make_repo()

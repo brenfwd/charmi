@@ -4381,18 +4381,11 @@ Python behaviour charmi0 relies on and is checked against goldens that were writ
 | `intern` | names to dense ids in first-seen order (FxHash, D-604) |
 | `golden` | test helper: reading the goldens |
 
-## The package graph (phase 12m; D-2094..D-2097)
+## The package graph (phase 12m; D-2094..D-2097, D-2180..D-2183, D-2450..D-2454)
 
-charmc/src/affected.charmi builds one graph per command that needs it: the nodes are `workspace.Workspace.members`,
-the edges (`Edge`, in declaration order) are their `path` dependencies read from each member's manifest
-(`walk`: an iterative worklist; a path dependency that is not a member is followed through its own manifest and
-becomes a `Root`, a directory the member's compile can read).  `closure` (forward or reverse reachability),
-`cycle` (iterative DFS, dev-dependencies excluded) and `classify` (changed files to flags, then dependents to a
-fixpoint) are the whole API; `charmi query` (query.charmi) and `--affected` (cli.charmi `narrow_to_affected`) use it, while `pkgcmd.why_report` (`charmi tree --why`) walks resolved `SearchPath` package edges (and root `dev_deps`) and reads each parent manifest's `DepSpec` per edge.  Changed files come from `git` through `deps.run_git`.  Nothing below the
-package directory is guessed: a package owns its whole directory.  12a's input logs would narrow, never widen, the
-sets (D-2094).  `Root.dev` marks a directory reached only through a dev-dependency (it counts for `test`
-alone); `classify` also matches a member's lexical directory (a symlinked member) and the `-I` directories
-(everything).
+`charmc/src/workspace.charmi` loads workspace members in a single manifest read per member (`has_graph`, `deps`, `extra_roots`, `is_program_member`), caches parsed metadata in the `"build"` cache (`wsmeta1`, validated by root sha256, expanded member list, and per-member manifest `stat` with sha256 fallback), supports lazy `-p NAME` matching (`load_for_package`) without scanning unrelated members, and skips missing member directories outside an active `git sparse-checkout` cone (`sparse_skipped`, emitted as `note:` via `write_sparse_notes`).  `charmc/src/affected.charmi` consumes `ws.deps` / `ws.extra_roots` directly when `ws.has_graph` is true, reading only non-member path dependency manifests (memoized in `sp.manifests`): the nodes are `workspace.Workspace.members`, the edges (`Edge`, in declaration order) are their `path` dependencies, and `closure`, `cycle` (iterative DFS, dev-dependencies excluded) and `classify` (changed files from `deps.run_git` to flags, then dependents to a fixpoint) are the shared graph API used by `charmi query` (`query.charmi`) and `--affected` (`cli.charmi`), while `pkgcmd.why_report` (`charmi tree --why`) walks resolved `SearchPath` package edges (and root `dev_deps`) and reads each parent manifest's `DepSpec` per edge.  Nothing below a package directory is guessed: a package owns its whole directory; `Root.dev` marks directories reached only through dev-dependencies (counted for `test` alone), and `classify` also matches a member's lexical directory (a symlinked member) and `-I` directories (everything).
+
+For parallel `build`/`check`/`test` (`-j N|auto`, `CHARMI_JOBS`), `charmc/src/testjobs.charmi` runs a dynamic `poll()` FIFO worker pool integrated with a GNU make `fifo:` jobserver (`MAKEFLAGS=--jobserver-auth=fifo:...`), stops launching new members after a failure unless `--keep-going` is set, and prints results in member order.  For clean workspace `charmi check`, `charmc/src/fastcheck.charmi` validates cached `fchk1` input-log stat + realpath snapshots through a per-command `StatMemo` (so shared files such as `std` are `stat`-ed once per command) and skips unchanged members without spawning a compile, composing with `-j` and `--affected`.
 
 ## Seed tag (phase 8za, D-1366..D-1370; charmi0 deleted, D-1477)
 

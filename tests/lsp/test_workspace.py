@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -87,6 +88,54 @@ class WorkspaceLspTest(unittest.TestCase):
         # An error in the library member shows on the app's use too once the app is opened.
         self.c.change(uri, 2, [{"text": text.replace("n *% 2", "n *% true")}])
         self.assertTrue(self.c.diagnostics_for(uri, 2))
+
+
+class SparseWorkspaceLspTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-sparse-"))
+        files = {
+            "charmi.toml": '[workspace]\nmembers = ["crates/app", "crates/util", "crates/hidden"]\n',
+            **{k: v for k, v in FILES.items() if k != "charmi.toml"},
+            "crates/hidden/charmi.toml": '[package]\nname = "hidden"\n',
+            "crates/hidden/src/hidden.charmi": "pub fn h() i32 { 0 }\n",
+        }
+        self.texts: dict[str, str] = {}
+        for rel, text in files.items():
+            path = os.path.join(self.tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self.texts[rel] = textwrap.dedent(text)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.texts[rel])
+        for cmd in (
+            ["git", "init", "-q", "-b", "main"],
+            ["git", "config", "user.email", "test@example.com"],
+            ["git", "config", "user.name", "Test"],
+            ["git", "add", "-A"],
+            ["git", "commit", "-q", "-m", "init"],
+            ["git", "sparse-checkout", "set", "crates/app", "crates/util"],
+        ):
+            subprocess.run(cmd, cwd=self.tmp, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.c = LspClient(cwd=self.tmp)
+        self.c.initialize()
+
+    def tearDown(self) -> None:
+        code = self.c.shutdown_and_exit()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.assertEqual(code, 0)
+
+    def uri(self, rel: str) -> str:
+        return uri_of(os.path.join(self.tmp, rel))
+
+    def test_lsp_works_with_member_outside_sparse_checkout(self) -> None:
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "crates", "hidden")))
+        rel = "crates/app/src/main.charmi"
+        uri, text = self.uri(rel), self.texts[rel]
+        self.assertEqual(self.c.open(uri, text), [])
+        line, ch = find(text, "double", 0, 1)
+        r = self.c.request("textDocument/definition", self.c.pos(uri, line, ch))
+        self.assertEqual(r[0]["uri"], self.uri("crates/util/src/util.charmi"))
+        h = hover_text(self.c.request("textDocument/hover", self.c.pos(uri, line, ch)))
+        self.assertIn("fn double(n: i32) i32", h)
 
 
 if __name__ == "__main__":

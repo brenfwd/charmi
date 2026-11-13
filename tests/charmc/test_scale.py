@@ -22,6 +22,23 @@ from tests.charmc.test_affected import AffectedTest  # noqa: E402
 N = 12  # members of the generated workspace; the library packages chain: p000 <- p001 <- ...
 GOOD = "pub fn main() void {}\n"
 BAD = "pub fn main() void { let x: u8 = true }\n"
+# passes only under `MAKEFLAGS=-jN --jobserver-auth=fifo:PATH` (the `fifo:` style, GNU make 4.4)
+JOBSERVER_TEST = """import std.testing
+
+extern "c" {
+    fn getenv(name: *u8) ?*u8
+    fn strstr(hay: *u8, needle: *u8) ?*u8
+}
+
+pub fn main() void {}
+
+test "sees the jobserver" {
+    let p = unsafe { getenv("MAKEFLAGS".ptr) }
+    let flags = p ?? return testing.expect(false)
+    let q = unsafe { strstr(flags, "-j2 --jobserver-auth=fifo:".ptr) }
+    testing.expect(q != null)?
+}
+"""
 
 
 class ScaleTest(AffectedTest):
@@ -46,6 +63,15 @@ class ParallelTests(ScaleTest):
             self.assertEqual((par.returncode, par.stdout, par.stderr),
                              (0, serial.stdout, serial.stderr), jobs)
 
+    def assert_stopped_after_prefix(self, stderr: str, prefix: int) -> None:
+        errs = stderr.count("error[T001]")
+        self.assertGreaterEqual(errs, 1, stderr)
+        self.assertLessEqual(errs, prefix, stderr)
+        m = re.search(r"note: stopped after a failure; (\d+) packages? not checked \(", stderr)
+        self.assertIsNotNone(m, stderr)
+        assert m is not None
+        self.assertEqual(errs + int(m.group(1)), N, stderr)
+
     def test_failure_stops_scheduling_and_keep_going_does_not(self) -> None:
         self.make_workspace()
         self.break_member(1)
@@ -54,9 +80,11 @@ class ParallelTests(ScaleTest):
         self.assertIn("note: stopped after a failure; 10 packages not checked "
                       "(p002, p003, p004, p005, p006, and 5 more)\n"
                       "  = help: `--keep-going` finishes the rest\n", serial.stderr)
-        par = self.charmi("check", "-j", "2")  # p000 and p001 in the first batch
+        self.break_member(0)  # both tokens fail: nothing else starts, whatever order they end in
+        par = self.charmi("check", "-j", "2")
         self.assertEqual(par.returncode, 1)
-        self.assertEqual(par.stderr, serial.stderr)
+        self.assert_stopped_after_prefix(par.stderr, 2)
+        self.write("pkgs/p000/src/main.charmi", GOOD)
         self.break_member(5)
         kept = self.charmi("check", "-j", "3", "--keep-going")
         self.assertEqual(kept.returncode, 1)
@@ -66,26 +94,57 @@ class ParallelTests(ScaleTest):
 
     def test_every_child_that_ran_prints_before_the_stop_note(self) -> None:
         self.make_workspace()
-        self.break_member(0)
-        self.break_member(2)  # same batch as p000 and p003: all three ran, all their output shows
+        for i in range(4):  # every token fails: only p000..p003 can run, all their output shows
+            self.break_member(i)
         r = self.charmi("check", "-j", "4")
-        self.assertEqual(r.stderr.count("error[T001]"), 2, r.stderr)
-        self.assertIn("note: stopped after a failure; 8 packages not checked (p004,", r.stderr)
+        self.assert_stopped_after_prefix(r.stderr, 4)
         self.assertLess(r.stderr.rindex("error[T001]"), r.stderr.index("note: stopped"))
 
     def test_jobs_from_the_environment_and_auto(self) -> None:
         self.make_workspace()
         self.break_member(3)
-        for value in ("4", "bogus"):
-            with mock.patch.dict(os.environ, {"CHARMI_JOBS": value}):
-                r = self.charmi("check")
-            self.assertEqual(r.returncode, 1, value)
-            self.assertIn("(p004, p005, p006, p007, p008, and 3 more)", r.stderr, value)
+        with mock.patch.dict(os.environ, {"CHARMI_JOBS": "bogus"}):  # serial
+            r = self.charmi("check")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("(p004, p005, p006, p007, p008, and 3 more)", r.stderr)
+        for i in range(3):  # under a pool of 4 only all-four-failing pins down what ran
+            self.break_member(i)
+        with mock.patch.dict(os.environ, {"CHARMI_JOBS": "4"}):
+            r = self.charmi("check")
+        self.assertEqual(r.returncode, 1)
+        self.assert_stopped_after_prefix(r.stderr, 4)
+        for i in range(3):
+            self.write(f"pkgs/p{i:03d}/src/main.charmi", GOOD)
         with mock.patch.dict(os.environ, {"CHARMI_JOBS": "auto"}):  # as many as this machine holds
             r = self.charmi("check")
         self.assertEqual((r.returncode, r.stderr.count("error[T001]")), (1, 1), r.stderr)
         r = self.charmi("check", "-j", "auto", "--keep-going")
         self.assertEqual(r.stderr.count("error[T001]"), 1, r.stderr)
+
+    def test_pool_output_is_in_member_order(self) -> None:
+        self.make_workspace()
+        for i in (2, 7, 11):
+            self.break_member(i)
+        serial = self.charmi("check", "--keep-going")
+        self.assertEqual(serial.stderr.count("error[T001]"), 3, serial.stderr)
+        runs = [self.charmi("check", "-j", "8", "--keep-going") for _ in range(2)]
+        with mock.patch.dict(os.environ, {"CHARMI_JOBS": "8"}):
+            runs.append(self.charmi("check", "--keep-going"))
+        for r in runs:
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (1, serial.stdout, serial.stderr))
+
+    def test_children_share_a_jobserver(self) -> None:
+        # each member's test reads MAKEFLAGS: a nested make (a C source, 12h) joins the same budget
+        self.make_workspace(3)
+        for i in range(3):
+            self.write(f"pkgs/p{i:03d}/src/main.charmi", JOBSERVER_TEST)
+        env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            serial = self.charmi("test")
+            par = self.charmi("test", "-j", "2")
+        self.assertEqual(serial.returncode, 1, serial.stdout + serial.stderr)
+        self.assertEqual(par.returncode, 0, par.stdout + par.stderr)
+        self.assertEqual(par.stdout.count("test result: ok. 1 passed"), 3, par.stdout)
 
     def test_jobs_must_be_a_number_or_auto(self) -> None:
         self.make_workspace(2)
@@ -117,18 +176,32 @@ class ParallelTests(ScaleTest):
 
 
 def trace_opens(cmd: list[str], cwd: str, env: dict[str, str]) -> list[str] | None:
-    """The paths `cmd` opened (strace -f), None when strace is not usable here."""
+    """The paths `cmd` (and its `charmc` children) opened via strace -f, ignoring `git` subcommands."""
     if not shutil.which("strace"):
         return None
     log = os.path.join(cwd, ".trace")
-    r = subprocess.run(["strace", "-f", "-e", "trace=openat", "-o", log, *cmd], cwd=cwd, env=env,
+    r = subprocess.run(["strace", "-f", "-e", "trace=openat,execve", "-o", log, *cmd], cwd=cwd, env=env,
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     if not os.path.isfile(log) or "ptrace" in r.stderr:
         return None
     with open(log, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+        lines = f.read().splitlines()
     os.unlink(log)
-    return re.findall(r'openat\(AT_FDCWD, "([^"]*)"', text)
+    cmd_of: dict[str, str] = {}
+    opens: list[str] = []
+    for line in lines:
+        m_ex = re.match(r'^(?:\[pid\s+(\d+)\]|(\d+))?\s*execve\("([^"]+)"', line)
+        if m_ex:
+            pid = m_ex.group(1) or m_ex.group(2) or "root"
+            cmd_of[pid] = os.path.basename(m_ex.group(3))
+            continue
+        m_op = re.match(r'^(?:\[pid\s+(\d+)\]|(\d+))?\s*openat\(AT_FDCWD, "([^"]*)"', line)
+        if m_op:
+            pid = m_op.group(1) or m_op.group(2) or "root"
+            if cmd_of.get(pid) == "git":
+                continue
+            opens.append(m_op.group(3))
+    return opens
 
 
 class ManifestReadTests(ScaleTest):
@@ -147,18 +220,110 @@ class ManifestReadTests(ScaleTest):
     def test_a_member_manifest_is_read_once_per_pass(self) -> None:
         self.make_workspace()
         reads = self.opened_manifests("query", "members")
-        # the root once, and each member twice: the workspace listing, then the dependency graph; none
-        # reads the root again to find its workspace
-        self.assertLessEqual(len(reads), 1 + 2 * N + 1, reads)
+        # cold pass: root + each member once (ws.deps shared with affected.build)
+        self.assertLessEqual(len(reads), 1 + N + 1, reads)
         for i in range(N):
-            self.assertLessEqual(sum(p.endswith(f"p{i:03d}/charmi.toml") for p in reads), 2, (i, reads))
+            self.assertLessEqual(sum(p.endswith(f"p{i:03d}/charmi.toml") for p in reads), 1, (i, reads))
         self.assertLessEqual(sum(p in ("charmi.toml", "./charmi.toml") for p in reads), 2, reads)
+        # warm pass hits stat/hash wsmeta memo: zero member manifest opens
+        warm = self.opened_manifests("query", "members")
+        for i in range(N):
+            self.assertEqual(sum(p.endswith(f"p{i:03d}/charmi.toml") for p in warm), 0, (i, warm))
+        # editing one member manifest re-reads only that member
+        self.write("pkgs/p003/charmi.toml", '[package]\nname = "p003"\nversion = "0.2.0"\n')
+        edited = self.opened_manifests("query", "members")
+        self.assertEqual(sum(p.endswith("p003/charmi.toml") for p in edited), 1, edited)
+        self.assertEqual(sum(p.endswith("p007/charmi.toml") for p in edited), 0, edited)
 
     def test_dash_p_reads_no_member_sources(self) -> None:
         self.make_workspace()
         reads = self.opened_manifests("check", "-p", "p003")
-        self.assertLessEqual(len(reads), 1 + 2 * N + 6, reads)  # the listing, and the package itself
-        self.assertEqual(sum("p007" in p and "charmi.toml" in p for p in reads), 1, reads)
+        # p003 depends on p002 -> p001 -> p000, so it reads only that chain and zero unrelated members.
+        self.assertLessEqual(len(reads), 16, reads)
+        for i in range(4, N):
+            self.assertEqual(sum(f"p{i:03d}" in p and "charmi.toml" in p for p in reads), 0, (i, reads))
+
+
+class FastCheckTests(ScaleTest):
+    def opened_all(self, *args: str) -> list[str]:
+        from tests import compiler
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        opens = trace_opens([*compiler.command(), *args], self.work, env)
+        if opens is None:
+            self.skipTest("strace is not usable here")
+        return opens
+
+    def test_warm_root_check_skips_clean_members(self) -> None:
+        self.make_workspace(4)
+        self.assertEqual(self.charmi("check").returncode, 0)
+        # Warm root check: fastcheck hits skip all 4 members without opening any member .charmi source.
+        warm_opens = self.opened_all("check")
+        self.assertEqual([p for p in warm_opens if "pkgs/" in p and p.endswith(".charmi")], [], warm_opens)
+        # Warm root check with -j 4 spawns no children and opens no member .charmi sources.
+        par_opens = self.opened_all("check", "-j", "4")
+        self.assertEqual([p for p in par_opens if "pkgs/" in p and p.endswith(".charmi")], [], par_opens)
+        # Editing p001 re-checks p001 (+ dependents p002, p003) without reopening p000 sources.
+        self.write("pkgs/p001/src/main.charmi", GOOD + "\n// edit\n")
+        edit_opens = self.opened_all("check")
+        self.assertEqual([p for p in edit_opens if "p000/" in p and p.endswith(".charmi")], [], edit_opens)
+        self.assertTrue(any("p001/" in p and p.endswith(".charmi") for p in edit_opens), edit_opens)
+
+    def test_fast_check_composes_with_affected_and_invalidates_cleanly(self) -> None:
+        self.make_workspace(5)
+        self.git("init", "-q", "-b", "main")
+        self.write(".gitignore", "/target/\n/charmi.lock\n")
+        self.commit("init")
+        self.assertEqual(self.charmi("check").returncode, 0)
+        self.write("pkgs/p003/src/main.charmi", GOOD + "\n// edit\n")
+        r = self.charmi("check", "--affected")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Affected: 2 of 5 packages (p003, p004)\n", r.stderr)
+        # Second `--affected` check sees clean fastcheck entries for p003 & p004.
+        aff_opens = self.opened_all("check", "--affected")
+        self.assertEqual([p for p in aff_opens if "pkgs/" in p and p.endswith(".charmi")], [], aff_opens)
+        # Invalidates after `cache clean`.
+        self.assertEqual(self.charmi("cache", "clean").returncode, 0)
+        clean_opens = self.opened_all("check")
+        self.assertTrue(any("p000/" in p and p.endswith(".charmi") for p in clean_opens), clean_opens)
+
+    def test_fast_check_does_not_suppress_warnings(self) -> None:
+        self.make_workspace(2)
+        self.write(
+            "pkgs/p000/src/main.charmi",
+            "fn helper() i32!i32 { Ok(1) }\npub fn main() void {\n    helper()\n}\n",
+        )
+        r1 = self.charmi("check")
+        self.assertEqual(r1.returncode, 0)
+        self.assertIn("warning[W001]", r1.stderr)
+        r2 = self.charmi("check")
+        self.assertEqual(r2.returncode, 0)
+        self.assertIn("warning[W001]", r2.stderr)
+
+    def test_fast_check_invalidates_on_manifest_lock_and_embed_edit(self) -> None:
+        self.make_workspace(2)
+        self.write("pkgs/p000/data.txt", "v1\n")
+        self.write(
+            "pkgs/p000/src/main.charmi",
+            'const D: []u8 = @embed_file("../data.txt")\npub fn main() void {\n    let _ = D.len\n}\n',
+        )
+        self.assertEqual(self.charmi("check").returncode, 0)
+        self.assertEqual([p for p in self.opened_all("check") if "pkgs/" in p and p.endswith(".charmi")], [])
+        # Editing @embed file invalidates p000 fastcheck.
+        self.write("pkgs/p000/data.txt", "v22\n")
+        opens_embed = self.opened_all("check")
+        self.assertTrue(any("p000/" in p and p.endswith(".charmi") for p in opens_embed), opens_embed)
+        # Re-warming skips again; editing charmi.lock invalidates.
+        self.assertEqual([p for p in self.opened_all("check") if "pkgs/" in p and p.endswith(".charmi")], [])
+        self.write("charmi.lock", "# empty lock edit\n")
+        opens_lock = self.opened_all("check")
+        self.assertTrue(any("p000/" in p and p.endswith(".charmi") for p in opens_lock), opens_lock)
+        # Re-warming skips again; editing member manifest invalidates.
+        self.assertEqual([p for p in self.opened_all("check") if "pkgs/" in p and p.endswith(".charmi")], [])
+        self.write("pkgs/p000/charmi.toml", '[package]\nname = "p000"\nversion = "0.2.0"\n')
+        opens_toml = self.opened_all("check")
+        self.assertTrue(any("p000/" in p and p.endswith(".charmi") for p in opens_toml), opens_toml)
 
 
 if __name__ == "__main__":
