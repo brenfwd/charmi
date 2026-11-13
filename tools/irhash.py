@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The IR-hash oracle of `./ci.sh --affected` (decisions D-1479): which cross and static work can be skipped
-because the compiler emits the same program as master did when master's post-push run passed it.
+"""The IR-hash oracle of `./ci.sh --affected` (decisions D-1479, D-2484): which cross and static work can be skipped
+because the compiler emits the same program and depends on the same transitive std/user sources as master did when
+master's post-push run passed it.
 
     tools/irhash.py keys --out FILE [-j N]              this tree's keys (JSON)
     tools/irhash.py publish --keys FILE --cross-record FILE --static-rc N --sha SHA --out FILE
@@ -9,24 +10,13 @@ because the compiler emits the same program as master did when master's post-pus
     tools/irhash.py static-verdict --master FILE --keys FILE
                                                         exit 0 (and why) when the static stage can be skipped
 
-A program's KEY is the sha256 of a SALT, its source text (its expectations are comments, so not in the IR), the C
-sources it names and the x86-64 -O0 LLVM IR this tree's charmc emits for it (`charmc build --emit-llvm
---emit-obj`, the checkout's path mapped away).  The SALT hashes what the IR does not show: the standard library
-(its per-target branches never reach the x86-64 IR), the charmc files with target- or link-specific code
-(TARGET_SENSITIVE: the ABI, C headers, targets, the backend, the link driver, comptime target queries), the test
-harness and tools, and the toolchain (zig, qemu, the LLVM-libc and OpenSSL entries).
-
-Why the host IR and not each cross triple's: a cross item's CPU is its compile -- the link (zig) and the qemu run
-are a few percent of it (measured 2026-11-11 on 25 programs: aarch64 Linux IR+object 65.6 CPU-s against 68.2 for
-the whole item; macOS 69.3 against 64.0) -- so a per-triple IR would cost as much as the item it means to skip.
-One host compile per program decides all three triples: about a third of the cross stage's work.
-
-The oracle: a cross item (program, triple) is skipped when its key equals the key master's run recorded for that
-program and master passed that (program, triple); the static stage is skipped when master passed it, the static
-SALT is unchanged and no program present in both trees changed its key (tests/run's programs, the examples, the
-Minecraft server and bots).  What it can miss: a front-end change whose effect is confined to a target-specific
-branch of std or of the program (the x86-64 IR cannot show it) while no TARGET_SENSITIVE file changed.  The
-post-push master run (tools/master_ci.sh) runs every item and finds such a regression after landing.
+A program's KEY (v2, D-2484) is the sha256 of:
+  1. The global SALT (TARGET_SENSITIVE compiler files, test harness/tools, toolchain — NOT all of `std/**`!),
+  2. Its own source text and any `// c-source:` files,
+  3. Every transitive `.charmi` / embedded / C dependency reported by `charmc build --emit-deps=` (including the
+     exact subset of `std/*.charmi` modules the program imports, so a target-conditional branch edit in `std/json.charmi`
+     invalidates only programs that transitively import `std.json`, leaving the other ~390 programs cached!), and
+  4. The x86-64 -O0 LLVM IR (`--emit-llvm`).
 """
 
 from __future__ import annotations
@@ -47,12 +37,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
-VERSION = 1
+VERSION = 2
 CROSS_TRIPLES = ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-llvm", "aarch64-apple-darwin")
 
 # Globs: `**` crosses `/`, `*` does not (glob_re).
-# charmc's files whose changes can alter a cross or static build without altering the x86-64 IR (each names
-# aarch64/macOS or builds the link or the object): every other file of charmc/src acts through the IR.
 TARGET_SENSITIVE = (
     "charmc/charmi.toml", "charmc/src/backend.charmi", "charmc/src/cabi.charmi", "charmc/src/cheaders.charmi",
     "charmc/src/csyms.charmi", "charmc/src/debuginfo.charmi", "charmc/src/driver.charmi", "charmc/src/fold.charmi",
@@ -60,13 +48,11 @@ TARGET_SENSITIVE = (
     "charmc/src/codegen.charmi", "charmc/src/llvmir.charmi", "charmc/src/ct/**", "charmc/src/sema/declare_fns.charmi",
     "charmc/src/sema/signatures.charmi", "charmc/src/sema/intrinsics.charmi", "charmc/src/sema/reflect_body.charmi",
 )
-# Everything else the cross items depend on beyond their IR (tools/* covers staticlink.py, targets.py, ci.sh's
-# helpers; tests/*.py the harness: parse_expectations, compiler.py, jobserver.py).
-SALT_GLOBS = TARGET_SENSITIVE + ("std/**", "tools/**", "tests/*.py", "tests/unit/test_cross.py", "ci.sh",
-                                 "bootstrap/chain.txt")
-# ... and the static stage's (tools/ci_static.sh is in tools/*).
+# Cross global salt excludes `std/**` (per-target `--emit-deps` closure hashes `std` per program instead, D-2484).
+SALT_GLOBS = TARGET_SENSITIVE + ("tools/**", "tests/*.py", "tests/unit/test_cross.py", "ci.sh", "bootstrap/chain.txt")
+# Static stage runs `charmc test std --static`, so `std/**` stays in `STATIC_SALT_GLOBS`.
 STATIC_SALT_GLOBS = SALT_GLOBS + (
-    "tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_openssl.py",
+    "std/**", "tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_openssl.py",
     "tests/unit/test_c_malloc.py", "tests/unit/test_phase7h.py", "tests/unit/__init__.py", "tests/minecraft/**",
     "docs/minecraft-protocol.md", "tests/c_malloc/**", "tests/heap7h/**", "tests/run/*/**",
 )
@@ -111,6 +97,48 @@ def file_hash(path: str) -> str:
     return h.hexdigest()
 
 
+def parse_depfile(text: str, root: str = ROOT) -> list[str]:
+    """Parse a Makefile depfile (`target: dep1 dep2 ...`, with `\\\n` continuations and `\\ ` spaces) into sorted
+    repo-relative paths (normalizing any external checkout's `/std/...` path to `std/...`)."""
+    joined = text.replace("\\\r\n", " ").replace("\\\n", " ")
+    colon = joined.find(":")
+    rhs = joined[colon + 1 :] if colon >= 0 else joined
+    tokens: list[str] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(rhs):
+        ch = rhs[i]
+        if ch == "\\" and i + 1 < len(rhs) and rhs[i + 1] in (" ", "\t", "\\", "#"):
+            cur.append(rhs[i + 1])
+            i += 2
+        elif ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+        else:
+            cur.append(ch)
+            i += 1
+    if cur:
+        tokens.append("".join(cur))
+
+    normed: set[str] = set()
+    root_prefix = os.path.abspath(root).rstrip(os.sep) + os.sep
+    for raw in tokens:
+        absp = os.path.abspath(raw)
+        if absp.startswith(root_prefix):
+            rel = absp[len(root_prefix) :].replace(os.sep, "/")
+            normed.add(rel)
+        else:
+            marker = os.sep + "std" + os.sep
+            idx = absp.find(marker)
+            if idx >= 0:
+                normed.add("std/" + absp[idx + len(marker) :].replace(os.sep, "/"))
+            else:
+                normed.add(absp)
+    return sorted(normed)
+
+
 def tool_versions() -> list[str]:
     """The toolchain outside the repository: zig, qemu-aarch64, the LLVM-libc and OpenSSL entries in use."""
     out = []
@@ -127,16 +155,17 @@ def tool_versions() -> list[str]:
             libc = staticlink.find_libc(arch, None)[0]
             ssl = staticlink.find_openssl(arch, libc, None)[0] if libc else ""
             out.append(f"llvm-libc {arch}: {os.path.basename(libc)}; openssl: {os.path.basename(ssl)}")
-    except Exception as e:  # noqa: BLE001 -- any failure only makes the salt differ
+    except Exception as e:  # noqa: BLE001
         out.append(f"staticlink: {e!r}")
     return out
 
 
-def salt(globs: tuple[str, ...], files: list[str], tools: list[str]) -> str:
+def salt(globs: tuple[str, ...], files: list[str], tools: list[str], fhashes: dict[str, str] | None = None) -> str:
     h = hashlib.sha256(f"irhash v{VERSION}\n".encode())
     for p in files:
         if matches(p, globs):
-            h.update(f"{p} {file_hash(os.path.join(ROOT, p))}\n".encode())
+            digest = fhashes[p] if fhashes and p in fhashes else file_hash(os.path.join(ROOT, p))
+            h.update(f"{p} {digest}\n".encode())
     for t in tools:
         h.update((t + "\n").encode())
     return h.hexdigest()
@@ -146,8 +175,7 @@ C_SOURCE = re.compile(r"^// c-source: (\S+)", re.M)
 
 
 def programs() -> list[tuple[str, str, str]]:
-    """(name, the file or directory to build, cwd) for every program the cross and static stages build:
-    tests/run's single files, the examples' single files, the Minecraft server and its bots."""
+    """(name, the file or directory to build, cwd) for every program the cross and static stages build."""
     out = []
     run = os.path.join(ROOT, "tests", "run")
     for n in sorted(os.listdir(run)):
@@ -168,27 +196,71 @@ def charmc() -> list[str]:
     return compiler.command()
 
 
-def program_key(salt_hex: str, name: str, path: str, cwd: str, cc: list[str]) -> str:
-    """The key of one program (module doc); a compile that fails keys its output instead of its IR."""
+def program_key(
+    salt_hex: str,
+    name: str,
+    path: str,
+    cwd: str,
+    cc: list[str],
+    fhashes: dict[str, str] | None = None,
+    std_fallback_digest: str = "",
+) -> str:
+    """The key of one program: global salt + own sources + `--emit-deps` transitive closure hashes + x86-64 IR."""
     h = hashlib.sha256(f"{salt_hex}\n{name}\n".encode())
     if path != "":
-        h.update(open(path, "rb").read())
-        for c in C_SOURCE.findall(open(path, encoding="utf-8", errors="replace").read()):
+        with open(path, "rb") as fh:
+            h.update(fh.read())
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            src_text = fh.read()
+        for c in C_SOURCE.findall(src_text):
             cp = os.path.join(os.path.dirname(path), c)
             h.update(f"\nc-source {c} {file_hash(cp) if os.path.isfile(cp) else 'missing'}\n".encode())
     tmp = tempfile.mkdtemp(prefix="charmi-irhash-")
     try:
         ll = os.path.join(tmp, "p.ll")
-        argv = cc + ["build"] + ([path] if path else []) + ["--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "p.o"),
-                                                           "--error-format=short"]
+        dep = os.path.join(tmp, "p.d")
+        argv = (
+            cc
+            + ["build"]
+            + ([path] if path else [])
+            + [
+                "--stdlib", os.path.join(ROOT, "std"),
+                "--emit-llvm=" + ll,
+                "--emit-deps=" + dep,
+                "--emit-obj", os.path.join(tmp, "p.o"),
+                "--error-format=short",
+            ]
+        )
         try:
-            p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")),
-                               stdin=subprocess.DEVNULL,
-                               errors="replace")
+            tmo = 600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))
+            p = subprocess.run(
+                argv, cwd=cwd, capture_output=True, text=True, timeout=tmo,
+                stdin=subprocess.DEVNULL, errors="replace",
+            )
             ok = p.returncode == 0 and os.path.isfile(ll)
-            what = open(ll, encoding="utf-8", errors="replace").read() if ok else f"failed {p.returncode}\n{p.stdout}{p.stderr}"
+            if ok:
+                with open(ll, encoding="utf-8", errors="replace") as fh:
+                    what = fh.read()
+                if os.path.isfile(dep):
+                    with open(dep, encoding="utf-8", errors="replace") as fh:
+                        deps = parse_depfile(fh.read(), ROOT)
+                    for dp in deps:
+                        if fhashes and dp in fhashes:
+                            dh = fhashes[dp]
+                        else:
+                            full_dp = dp if os.path.isabs(dp) else os.path.join(ROOT, dp)
+                            dh = file_hash(full_dp) if os.path.isfile(full_dp) else "missing"
+                        h.update(f"dep {dp} {dh}\n".encode())
+                elif std_fallback_digest:
+                    h.update(f"std-fallback {std_fallback_digest}\n".encode())
+            else:
+                what = f"failed {p.returncode}\n{p.stdout}{p.stderr}"
+                if std_fallback_digest:
+                    h.update(f"std-fallback {std_fallback_digest}\n".encode())
         except subprocess.TimeoutExpired:
             what = "timed out"
+            if std_fallback_digest:
+                h.update(f"std-fallback {std_fallback_digest}\n".encode())
         what = what.replace(ROOT + "/", "<root>/").replace(tmp, "<tmp>")
         h.update(what.encode("utf-8", "replace"))
     finally:
@@ -199,15 +271,21 @@ def program_key(salt_hex: str, name: str, path: str, cwd: str, cc: list[str]) ->
 def compute_keys(jobs: int) -> dict:
     from tests import jobserver
     files = git_files()
+    fhashes = {p: file_hash(os.path.join(ROOT, p)) for p in files}
+    std_digest_h = hashlib.sha256()
+    for p in files:
+        if p.startswith("std/"):
+            std_digest_h.update(f"{p} {fhashes[p]}\n".encode())
+    std_fallback = std_digest_h.hexdigest()
     tools = tool_versions()
-    s = salt(SALT_GLOBS, files, tools)
-    ss = salt(STATIC_SALT_GLOBS, files, tools)
+    s = salt(SALT_GLOBS, files, tools, fhashes)
+    ss = salt(STATIC_SALT_GLOBS, files, tools, fhashes)
     cc = charmc()
     progs = programs()
 
     def one(prog: tuple[str, str, str]) -> str:
         with jobserver.token():
-            return program_key(s, prog[0], prog[1], prog[2], cc)
+            return program_key(s, prog[0], prog[1], prog[2], cc, fhashes, std_fallback)
 
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         keys = list(pool.map(one, progs))
@@ -218,7 +296,7 @@ def write_json(path: str, data: dict) -> None:
     tmp = path + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=0, sort_keys=True)
-    os.replace(tmp, path)  # readers never see half a file
+    os.replace(tmp, path)
 
 
 def read_json(path: str) -> dict:
@@ -227,8 +305,6 @@ def read_json(path: str) -> dict:
 
 
 def wait_for(path: str, limit: float) -> dict | None:
-    """``path``'s JSON once it exists (ci.sh computes the keys beside the stages), or None after ``limit`` s or
-    when the keys step wrote ``path``.failed."""
     t0 = time.monotonic()
     while not os.path.exists(path):
         if os.path.exists(path + ".failed") or time.monotonic() - t0 > limit:
@@ -263,8 +339,6 @@ def static_verdict(master: dict, keys: dict) -> tuple[bool, str]:
 
 
 def find(base: str, directory: str, depth: int = 50) -> str:
-    """The newest published file for ``base`` or one of its first-parent ancestors (keys are content
-    addressed: any master run's passes are evidence for the same key)."""
     try:
         revs = subprocess.run(["git", "rev-list", "--first-parent", f"--max-count={depth}", base], cwd=ROOT,
                               capture_output=True, text=True, check=True).stdout.split()
@@ -278,8 +352,9 @@ def find(base: str, directory: str, depth: int = 50) -> str:
 
 
 def default_dir() -> str:
-    return os.environ.get("CHARMI_IRHASH_DIR", "") or os.path.join(os.path.expanduser("~"), ".cache", "charmi-ci",
-                                                                     "irhash")
+    return os.environ.get("CHARMI_IRHASH_DIR", "") or os.path.join(
+        os.path.expanduser("~"), ".cache", "charmi-ci", "irhash"
+    )
 
 
 def main(argv: list[str]) -> int:

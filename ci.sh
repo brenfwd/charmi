@@ -120,12 +120,15 @@
 # cross-check, type check, bundle, client tests) when Bun is installed.
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
 cd "$(dirname "$0")" || exit 2
+PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
+export PATH
 
 # The tier options (--quick, --charmc-only, --charmc-full, --bootstrap,
-# --affected [BASE]) are taken from any position; every other argument passes
-# through, in order, to tests/run_tests.py (or, under --bootstrap, to
-# scripts/bootstrap.sh).
+# --affected [BASE], --no-preflight, --cache-smoke) are taken from any
+# position; every other argument passes through, in order, to tests/run_tests.py
+# (or, under --bootstrap, to scripts/bootstrap.sh).
 quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
+no_preflight=""; cache_smoke=""
 remote=${CHARMI_CI_REMOTE:-}
 n=$#
 while [ "$n" -gt 0 ]; do
@@ -137,6 +140,8 @@ while [ "$n" -gt 0 ]; do
         --charmc-only) charmc_only=1 ;;
         --charmc-full) charmc_full=1 ;;
         --bootstrap) bootstrap=1 ;;
+        --no-preflight) no_preflight=1 ;;
+        --cache-smoke) cache_smoke=1 ;;
         --affected=*) affected=1; affected_base=${a#--affected=} ;;
         --smoke) smoke=1; quick=1 ;;
         --only=*) only=$(echo "${a#--only=}" | tr ',' ' ') ;;
@@ -573,6 +578,17 @@ remote_stage() {
     "$@"
 }
 
+# Fail-fast preflight (tools/preflight.py, D-2481): tracked scratch/* files,
+# fmt --check with an already-cached compiler, and $STAGE1 check when charmc/ or
+# std/ changed without refreshing bootstrap/charmc.wasm.gz -- before spending
+# minutes on wasm_build.py or parallel stages.
+if [ -z "$no_preflight" ] && [ -z "$only" ]; then
+    if ! python3 -I tools/preflight.py ${affected_base:+--base "$affected_base"}; then
+        echo "ci.sh: FAIL: preflight failed (pass --no-preflight to bypass)"
+        exit 1
+    fi
+fi
+
 # charmc is the compiler (D-1374): HEAD's charmc from the wasm route (D-1951:
 # the checked-in wasm seed's stage 1, cached host-wide, builds this tree; the
 # result is cached host-wide by the tree's hash), before any stage that
@@ -694,10 +710,18 @@ else
         CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
         --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
-    # Phase 7c (decisions D-440), back with charmc's build cache (phase 12a; D-1478 had dropped it while charmc had
-    # none): every run, reject and test case judged twice, the second build from the build cache (spec 8.7), at -O0
-    # (plus one run case with -g): a hit must report exactly what a miss reports.
-    maybe_start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py --cache-twice -j "$jobs"
+    # Phase 7c (decisions D-440, D-2485), back with charmc's build cache (phase 12a): every run, reject and test case
+    # judged twice, the second build from the build cache (spec 8.7), at -O0 (plus one run case with -g).  Under
+    # --affected, when no cache/driver/harness file changed, --cache-smoke exercises ~32 representative cases + remote
+    # leg; master-ci always runs full --cache-twice.
+    cache_flag=--cache-twice
+    if [ -n "$cache_smoke" ]; then
+        cache_flag=--cache-smoke
+    elif [ -n "$affected" ] && [ -z "$only" ] && [ "${CHARMI_CACHE_FULL:-}" != "1" ] && \
+            [ "$(python3 -I tools/affected.py --cache-mode --base "$affected_base" 2>/dev/null)" = "smoke" ]; then
+        cache_flag=--cache-smoke
+    fi
+    maybe_start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py "$cache_flag" -j "$jobs"
     # (The cross stage started first, above.)
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     # Phase 7d (decisions D-453): static executables against LLVM-libc; skips,

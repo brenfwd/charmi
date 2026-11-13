@@ -2412,6 +2412,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="judge every case three times (the second build from the build cache, the third with the "
                          "checkers' results from its `check` namespace, phase 7c) and fail if the results differ; "
                          "at -O0, plus one run case also built with -g")
+    ap.add_argument("--cache-smoke", action="store_true",
+                    help="fast pre-merge subset of --cache-twice (~32 representative run/reject/test/package cases, "
+                         "including -g and file:// remote cache legs; D-2485)")
     ap.add_argument("--cache-twice-remote", type=int, default=REMOTE_EVERY, metavar="N",
                     help="with --cache-twice: every Nth case (by a stable hash of its name) is also built by a writer "
                          "and a reader of a file:// remote with empty local caches (phase 12l); 0: none, 1: all "
@@ -2420,6 +2423,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="start a compiler process per compile instead of forking it from a compile server "
                          "(also CHARMI_NO_FORKSERVER=1)")
     return ap
+
+
+def select_cache_smoke(cases: list[TestCase]) -> list[TestCase]:
+    """Deterministic ~32-case representative sample across single/multi run, reject, and test cases (D-2485)."""
+    quotas = {
+        ("run", False): 12,
+        ("run", True): 4,
+        ("reject", False): 8,
+        ("reject", True): 2,
+        ("test", False): 5,
+        ("test", True): 1,
+    }
+    picked: set[str] = set()
+    for key, limit in quotas.items():
+        bucket = [c for c in cases if (c.kind, c.multi) == key]
+        bucket.sort(key=lambda c: (zlib.crc32(c.name.encode("utf-8")), c.name))
+        for c in bucket[:limit]:
+            picked.add(c.name)
+    return [c for c in cases if c.name in picked]
 
 
 def parse_flag_sets(text: str) -> list[list[str]]:
@@ -2479,9 +2501,12 @@ def main(argv: list[str]) -> int:
         os.environ.pop("CHARMI_TRAP_AUDIT", None)
 
     cases = select(discover(TESTS_DIR), args.filters)
-    if args.cache_twice:
+    if args.cache_smoke and not args.cache_twice and len(args.filters) == 0:
+        cases = select_cache_smoke(cases)
+    if args.cache_twice or args.cache_smoke:
         opts.cache_twice = True
-        opts.remote_every = max(args.cache_twice_remote, 0)
+        default_remote = 8 if (args.cache_smoke and not args.cache_twice and args.cache_twice_remote == REMOTE_EVERY) else args.cache_twice_remote
+        opts.remote_every = max(default_remote, 0)
         for c in cases:
             if c.kind == "run" and not c.multi:
                 opts.cache_twice_debug = c.name

@@ -148,7 +148,13 @@ chain_audit() {
         echo "chain-audit: FAIL: the chain's HEAD charmc $chain differs from the wasm route's $wasm" >> "$O/$1.audit.log"
         return 1
     fi
-    echo "chain-audit: PASS: the chain's HEAD charmc == the wasm route's ($wasm)" >> "$O/$1.audit.log"
+    # Audit the zero-dependency C Wasm interpreter (`bootstrap/wasm.c`, Stage 0) daily as well, since day-to-day builds
+    # use `wasmtime` when installed (`CHARMI_WASM_RUNTIME=auto`, D-2482).
+    # shellcheck disable=SC2086
+    $SCOPE timeout 1800 sh bootstrap/wasm_bootstrap.sh --runtime interp --stop-after 0 --out build/wasm-audit-s0 >> "$O/$1.audit.log" 2>&1 \
+        || { echo "chain-audit: FAIL: C wasm interpreter Stage 0 audit failed" >> "$O/$1.audit.log"; return 1; }
+    rm -rf build/wasm-audit-s0
+    echo "chain-audit: PASS: the chain's HEAD charmc == the wasm route's ($wasm) and interp Stage 0 ok" >> "$O/$1.audit.log"
     echo "$day" > "$O/chain-audit.day"
 }
 

@@ -241,6 +241,41 @@ class TestBench(unittest.TestCase):
             self.assertEqual(h.read(), 'import std.bench\n\nbench "x" {\n    let a = 1\n'
                              '    measure { _ = bench.keep(a + 1) }\n}\n')
 
+    def test_std_and_minecraft_benches(self) -> None:
+        r = self.run_cmd("bench", *FAST, "--json",
+                         "std/json.charmi", "std/json/write.charmi", "std/hash.charmi", "std/collections.charmi",
+                         cwd=ROOT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        names = [json.loads(ln)["name"] for ln in r.stdout.splitlines() if json.loads(ln).get("type") == "bench"]
+        for expected in (
+            'std.json: "parse 200 KB of records"',
+            'std.json.write: "write 200 KB of records"',
+            'std.hash: "crc32 of 64 KiB"',
+            'std.hash: "sha256 of 64 KiB"',
+            'std.hash: "fxhash of 64 KiB"',
+            'std.hash: "sha1 of 64 KiB"',
+            'std.hash: "md5 of 64 KiB"',
+            'std.hash: "siphash24 of 64 KiB"',
+            'std.collections: "List push 1000"',
+            'std.collections: "List push 1000, reserved"',
+            'std.collections: "Map insert and get 1000"',
+        ):
+            self.assertIn(expected, names)
+        mc_dir = os.path.join(ROOT, "examples", "minecraft")
+        r_list = self.run_cmd("bench", "--list", cwd=mc_dir)
+        self.assertEqual(r_list.returncode, 0, r_list.stdout + r_list.stderr)
+        for expected in (
+            'mc.proto.codec: "encode LoginSuccess packet"',
+            'mc.proto.codec: "dispatch HandshakeIn packet"',
+            'mc.world.anvil: "compress flat chunk"',
+            'mc.world.anvil: "decode flat chunk payload"',
+        ):
+            self.assertIn(expected, r_list.stdout)
+        r_mc = self.run_cmd("bench", *FAST, "--filter", "HandshakeIn", "--json", cwd=mc_dir)
+        self.assertEqual(r_mc.returncode, 0, r_mc.stdout + r_mc.stderr)
+        mc_ev = [json.loads(ln) for ln in r_mc.stdout.splitlines() if json.loads(ln).get("type") == "bench"]
+        self.assertEqual([e["name"] for e in mc_ev], ['mc.proto.codec: "dispatch HandshakeIn packet"'])
+
     def test_help(self) -> None:
         r = self.run_cmd("help", "bench")
         self.assertIn("usage: charmi bench [FILE...|DIR] [options]", r.stdout)

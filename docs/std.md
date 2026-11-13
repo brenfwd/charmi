@@ -693,15 +693,15 @@ g.deinit()
   without it is an `IoError`), `next_u64()`, `below(n)` (unbiased; `n == 0`
   is `Os(EINVAL)`) and `siphash_key()` for `hash.SipHash24.init_key`.
 * **`ct.eq(a, b)`** compares in time that depends only on the length --
-  use it for tags, MACs and tokens, never `==` or `mem.eql`.
+  use it for tags, MACs and tokens, never `==` or `mem.eql` (`@audited`).
   `ct.zero(buf)` wipes secrets in a way the optimizer keeps;
   `ct.select_u8(c, a, b)` picks without a branch.
-* **`Aes256Gcm`** (`init`, `seal`, `open`, `deinit`) is the authenticated
-  cipher to use for anything new.  `open` releases nothing unless the tag
+* **`Aes256Gcm`** (`init`, `with_secret`, `seal`, `open`, `deinit`) is the authenticated
+  cipher to use for anything new.  `open` (`@audited`) releases nothing unless the tag
   matches, and wipes `out` on every error.  Choose a fresh 12-byte nonce
   for each message (a counter, or `Random.fill`).
-* **`Aes128Cfb8`** (`encryptor` / `decryptor`, `update`,
-  `update_in_place`, `deinit`) is a stream cipher **without integrity**,
+* **`Aes128Cfb8`** (`encryptor` / `decryptor` / `encryptor_for` / `decryptor_for`,
+  `update`, `update_in_place`, `deinit`) is a stream cipher **without integrity** (`@audited`),
   kept for protocols that mandate it (Minecraft).  Not for new protocols:
   use GCM.
 * **RSA** (`RsaPrivateKey.generate(rng, bits)` with `bits` a
@@ -839,7 +839,7 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `endian` | `.Big`, `.Little` | byte order of fixed-width integers and floats |
 | `varint` | `VarKind.LEB`, `VarKind.LEB_LENIENT`, or `VarKind { enc, overlong }` | the kind `@wire.field(.Varint)` fields and `.Varint` length prefixes use |
 | `bools` | `.Strict` (0 / 1, else `BadBool`), `.Nonzero` | how a `bool` byte decodes (encode writes 0 / 1) |
-| `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` fields without their own |
+| `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` / `.List` / `.Sub` fields without their own |
 | `max_len` | a `usize` | the limit of every length without its own `max` |
 
 **Representations** (each has a test in tests/run/wire_*.charmi):
@@ -875,7 +875,7 @@ A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves o
 other field type (an enum with payloads, a pointer), a parameter a kind does not take (`max` on an integer, `unit` on
 `.Bytes`, `item` outside `.List`, `max_bytes` on a fixed-width field), `@wire.since` on a field that is not `?T`, `.Rest`
 before the last field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path
-(one C011 each; its span is still inside std/wire.charmi, the instance note points at the user's call: docs/backlog.md
+(one C011 each; `@wire.since` / `@wire.until` on a non-`?T`, `.Rest` not last, and `dispatch` errors point at the user's field or packet, while field-kind errors still point inside `std/wire.charmi` with the instance note at the user's call: docs/backlog.md
 "std.wire follow-ups").
 
 **Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
@@ -920,7 +920,7 @@ a comptime string naming the part in errors):
 | `r.bytes(field, data, proto, prefix, max) Error![]u8` | `out.bytes(field, proto, prefix, max, b)` |
 | `r.str(field, data, proto, prefix, max, unit) Error![]u8` | `out.str(field, proto, prefix, max, unit, s)` |
 | | `out.mark() usize`, `out.prefix_from(field, proto, prefix, max_bytes: ?usize, start, max)` |
-| | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.clear()`, `out.into_list() List(u8)` |
+| | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.truncate(start)`, `out.clear()`, `out.into_list() List(u8)` |
 | `wire.packet_id(P) i32` (a `@wire.packet` struct's id) | |
 
 (`max_bytes` of the `_capped` forms is a `usize`, 0 for none; `prefix_from` takes `?usize` like `Framing`.)
@@ -1019,7 +1019,7 @@ end_frame(MC, FRAME, &mut out, at)?
 ```
 
 A failed `encode` leaves what it wrote before the failure in `out`: take `let at = out.mark()` first and
-`out.buf.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@wire.since` /
+`out.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@wire.since` /
 `@wire.until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
 bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
 
@@ -1301,7 +1301,7 @@ use `Translate(In)` and `match` inside.  `decode` is generic, so test the type w
 message layer consumes its frame and the stream reads on.  Enabling a `Switch` applies to both directions.  Print an
 `Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant.  With no frame layer
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
-framer errors count stream bytes, not the buffer's.  (`@audited` is not built.)
+framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
 
 **Encryption** (`import std.pipe.cipher`, D-1891; a module of its own so that std.pipe alone links no OpenSSL and
 builds for WASI).  Its layers hold a key and an OpenSSL context per direction, so they are linear: put them in a

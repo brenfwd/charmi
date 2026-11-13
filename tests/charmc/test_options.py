@@ -2,10 +2,6 @@
 outside: typed defaults in charmi.toml, `--option NAME=VALUE` (and `PKG/NAME=VALUE`), the build cache keyed by
 the values, and the errors (exact text).
 
-The real std/build.charmi does not declare `option` and `profile` yet: the checked-in wasm seed cannot compile
-a std that does (phase A, charmc only).  These tests run against a copy of std with the two declarations
-appended; phase B moves them into std/build.charmi (scratch/STATE.md).
-
     uv run python -m unittest tests.charmc.test_options   (CHARMC=path overrides the binary)
 """
 
@@ -21,28 +17,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 from tests.charmc.test_charmi_cmd import CharmiTest  # noqa: E402
-
-# What phase B adds to std/build.charmi.
-STD_ADDITION = """
-/// The value of the calling package's `[options]` entry `name`: its default, or what `--option` set.
-@intrinsic("build.option")
-pub fn option(comptime T: type, comptime name: []u8) T
-
-/// How the build is optimised: `Debug` (`-O0`), `Release` (`-O1` to `-O3`) or `Size` (`-Os`).
-pub const Profile = enum { Debug, Release, Size }
-
-@intrinsic("build.profile")
-fn profile_raw() u8
-
-/// The calling build's profile.
-pub fn profile() Profile {
-    match profile_raw() {
-        0 => Profile.Debug,
-        2 => Profile.Size,
-        _ => Profile.Release,
-    }
-}
-"""
 
 APP_TOML = """[package]
 name = "app"
@@ -70,24 +44,6 @@ pub fn main(env: Env) !void {
 }
 """
 
-_std_dir: str | None = None
-
-
-def stand_in_std() -> str:
-    global _std_dir
-    if _std_dir is None:
-        _std_dir = tempfile.mkdtemp(prefix="charmi-std-options-")
-        dst = os.path.join(_std_dir, "std")
-        shutil.copytree(os.path.join(ROOT, "std"), dst)
-        with open(os.path.join(dst, "build.charmi"), "a", encoding="utf-8") as f:
-            f.write(STD_ADDITION)
-    return os.path.join(_std_dir, "std")
-
-
-def tearDownModule() -> None:
-    if _std_dir:
-        shutil.rmtree(_std_dir, ignore_errors=True)
-
 
 class OptionTest(CharmiTest):
     def write(self, rel: str, text: str) -> None:
@@ -102,7 +58,7 @@ class OptionTest(CharmiTest):
         return os.path.join(self.work, "app")
 
     def charmi_std(self, cmd: str, *args: str, cwd: str):
-        return self.charmi(cmd, "--stdlib", stand_in_std(), *args, cwd=cwd)
+        return self.charmi(cmd, *args, cwd=cwd)
 
     def run_ok(self, pkg: str, *args: str) -> str:
         r = self.charmi_std("run", *args, cwd=pkg)
@@ -294,8 +250,7 @@ class LspProfileTests(unittest.TestCase):
         from tests.lsp.lsp_client import LspClient
         from tests.lsp.test_packages import uri_of
         tmp = tempfile.mkdtemp(prefix="charmi-lsp-prof-")
-        env = dict(os.environ, CHARMI_STDLIB=stand_in_std())
-        c = LspClient(env=env)
+        c = LspClient()
         try:
             os.makedirs(os.path.join(tmp, "src"))
             with open(os.path.join(tmp, "charmi.toml"), "w") as f:

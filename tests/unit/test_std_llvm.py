@@ -120,6 +120,33 @@ class StaticTests(unittest.TestCase):
             words = llvm_config.system_lib_words("/nonexistent-charmi/libcharmifake.a", d)
             self.assertEqual(words, ["-L" + d, "-Wl,-rpath," + d, "-l:libcharmifake.so.7"])
 
+    def test_lld_flags_probed_and_opt_out(self) -> None:
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        try:
+            import llvm_config
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, "llvm-config")
+            ld_lld = os.path.join(d, "ld.lld")
+            for p, body in ((cfg, "#!/bin/sh\necho " + d + "\n"), (ld_lld, "#!/bin/sh\necho 'LLD 22.1'\n")):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                os.chmod(p, 0o755)
+            old_opt = os.environ.pop("CHARMI_USE_LLD", None)
+            try:
+                if sys.platform.startswith("linux"):
+                    self.assertEqual(llvm_config.lld_flags(cfg), ["-B" + d, "-fuse-ld=lld"])
+                    os.environ["CHARMI_USE_LLD"] = "0"
+                    self.assertEqual(llvm_config.lld_flags(cfg), [])
+                else:
+                    self.assertEqual(llvm_config.lld_flags(cfg), [])
+            finally:
+                if old_opt is None:
+                    os.environ.pop("CHARMI_USE_LLD", None)
+                else:
+                    os.environ["CHARMI_USE_LLD"] = old_opt
+
     def llvm_files(self) -> list[str]:
         files = [os.path.join(ROOT, "std", "llvm.charmi")]
         for n in sorted(os.listdir(LLVM_DIR)):

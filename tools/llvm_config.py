@@ -101,11 +101,37 @@ def version_of(config: str) -> tuple[int, int, int]:
     return (nums[0], nums[1], nums[2])
 
 
+def lld_flags(config: str) -> list[str]:
+    """Fast ELF linker flags (`-B<bindir> -fuse-ld=lld` or `-fuse-ld=lld`) on Linux when a working `ld.lld` is
+    available (D-2481); `CHARMI_USE_LLD=0` opts out and falls back to the system default linker."""
+    if not sys.platform.startswith("linux") or os.environ.get("CHARMI_USE_LLD", "1") == "0":
+        return []
+    bindir = os.path.dirname(os.path.abspath(config))
+    cand_beside = os.path.join(bindir, "ld.lld")
+    if os.path.isfile(cand_beside) and os.access(cand_beside, os.X_OK):
+        try:
+            r = subprocess.run([cand_beside, "--version"], capture_output=True, timeout=10)
+            if r.returncode == 0:
+                return ["-B" + bindir, "-fuse-ld=lld"]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    sys_lld = shutil.which("ld.lld")
+    if sys_lld is not None:
+        try:
+            r = subprocess.run([sys_lld, "--version"], capture_output=True, timeout=10)
+            if r.returncode == 0:
+                return ["-fuse-ld=lld"]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return []
+
+
 def link_words(config: str, mode: str) -> list[str]:
     """The linker arguments, in order (checklist item 4)."""
     words: list[str] = []
     if sys.platform == "darwin":
         return darwin_link_words(config, mode)
+    words += lld_flags(config)
     if mode == "dynamic":
         words += run_config(config, ["--link-shared", "--ldflags"]).split()
         words += run_config(config, ["--link-shared", "--libs"] + COMPONENTS).split()
