@@ -6,7 +6,9 @@
 
 import ast
 import ast.Kind
+import borrow_fn
 import build_options
+import cir
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.NONE
@@ -2377,55 +2379,108 @@ fn nth_field(s: []u8, k: usize) []u8 {
     ""
 }
 
+fn push_param_escape_desc(
+    g: &cir.Function,
+    fe: &borrow_fn.FnEscape,
+    bit: u64,
+    line: &mut List(u8),
+) Abort!void {
+    let kept = (fe.sum.stored & bit) != 0
+    let returned = (fe.sum.result & bit) != 0
+    add(
+        line,
+        if kept and returned {
+            "may be returned and kept"
+        } else if kept {
+            "may be kept beyond the call"
+        } else if returned {
+            "may be returned"
+        } else {
+            "is borrowed for the call only"
+        },
+    )?
+    // A declared boundary (D-1721): the summary the callers see.
+    if (g.noescape & bit) != 0 { add(line, " (promised: `@noescape`)")? }
+    if (g.escapes & bit) != 0 { add(line, " (declared: `@escapes`)")? }
+    Ok()
+}
+
+fn find_fn_escape(an: &Analysis, x: &index.Def) ?borrow_fn.FnEscape {
+    let c = &an.res.cir
+    for fe in an.res.escapes.as_slice() {
+        let g = c.func(fe.fid) ?? continue
+        let sp = g.name_span ?? continue
+        if sp.file == x.file and sp.start == x.name_start { return Some(fe) }
+    }
+    None
+}
+
 /// A fn declared with `comptime` parameters: only its instances have HIR.
 /// The inferred escape summary of function `x` (D-1720): for each parameter
 /// that can hold a reference, whether a call borrows it for the call only, or
 /// the function may keep it or return it.  Nothing for a function the borrow
 /// stage did not summarise.
 fn escape_notes(an: &Analysis, x: &index.Def, post: &mut List(u8)) Abort!void {
+    let fe = find_fn_escape(an, x) ?? return Ok()
+    if fe.refs == 0 { return Ok() }
     let c = &an.res.cir
-    for fe in an.res.escapes.as_slice() {
-        let g = c.func(fe.fid) ?? continue
-        let sp = g.name_span ?? continue
-        if sp.file != x.file or sp.start != x.name_start { continue }
-        if fe.refs == 0 { return Ok() }
+    let g = c.func(fe.fid) ?? return Ok()
+    var line = List(u8).init(post.alloc)
+    defer line.deinit()
+    add(&mut line, "inferred (D-1720):")?
+    var i: u64 = 0
+    var first = true
+    for pid in c.params(g) {
+        let bit = if i < 64 { (1 as u64) << i } else { 0 }
+        i = i +% 1
+        if (fe.refs & bit) == 0 { continue }
+        let pname = match c.local(g, pid) {
+            Some(loc) => loc.name,
+            None => None,
+        }
+        let n = pname ?? continue
+        if not first { add(&mut line, ";")? }
+        first = false
+        add(&mut line, " `")?
+        add(&mut line, c.bytes(n))?
+        add(&mut line, "` ")?
+        push_param_escape_desc(g, &fe, bit, &mut line)?
+    }
+    note(post, line.as_slice())?
+    Ok()
+}
+
+/// The inferred escape summary of one parameter `pname` of function `fn_def`
+/// (D-1720), for parameter hover.
+fn param_escape_note(
+    an: &Analysis,
+    ix: &Index,
+    fn_def: u32,
+    pname: []u8,
+    post: &mut List(u8),
+) Abort!void {
+    let fdef = *(ix.def(fn_def) ?? return Ok())
+    let fe = find_fn_escape(an, &fdef) ?? return Ok()
+    if fe.refs == 0 { return Ok() }
+    let c = &an.res.cir
+    let g = c.func(fe.fid) ?? return Ok()
+    var i: u64 = 0
+    for pid in c.params(g) {
+        let bit = if i < 64 { (1 as u64) << i } else { 0 }
+        i = i +% 1
+        if (fe.refs & bit) == 0 { continue }
+        let loc_name = match c.local(g, pid) {
+            Some(loc) => loc.name,
+            None => None,
+        }
+        let n = loc_name ?? continue
+        if c.bytes(n) != pname { continue }
         var line = List(u8).init(post.alloc)
         defer line.deinit()
-        add(&mut line, "inferred (D-1720):")?
-        var i: u64 = 0
-        var first = true
-        for pid in c.params(g) {
-            let bit = if i < 64 { (1 as u64) << i } else { 0 }
-            i = i +% 1
-            if (fe.refs & bit) == 0 { continue }
-            let pname = match c.local(g, pid) {
-                Some(loc) => loc.name,
-                None => None,
-            }
-            let n = pname ?? continue
-            if not first { add(&mut line, ";")? }
-            first = false
-            add(&mut line, " `")?
-            add(&mut line, c.bytes(n))?
-            add(&mut line, "` ")?
-            let kept = (fe.sum.stored & bit) != 0
-            let returned = (fe.sum.result & bit) != 0
-            add(
-                &mut line,
-                if kept and returned {
-                    "may be returned and kept"
-                } else if kept {
-                    "may be kept beyond the call"
-                } else if returned {
-                    "may be returned"
-                } else {
-                    "is borrowed for the call only"
-                },
-            )?
-            // A declared boundary (D-1721): the summary the callers see.
-            if (g.noescape & bit) != 0 { add(&mut line, " (promised: `@noescape`)")? }
-            if (g.escapes & bit) != 0 { add(&mut line, " (declared: `@escapes`)")? }
-        }
+        add(&mut line, "inferred (D-1720): `")?
+        add(&mut line, pname)?
+        add(&mut line, "` ")?
+        push_param_escape_desc(g, &fe, bit, &mut line)?
         note(post, line.as_slice())?
         return Ok()
     }
@@ -2628,6 +2683,13 @@ fn occ_hover(
         escape_notes(an, &x, &mut post)?
     }
     let type_param = x.kind == index.K_PARAM and (x.constraint != NONE or x.type_param)
+    if x.kind == index.K_PARAM and not type_param and x.file == ix.file {
+        if index.fn_at(ix, x.name_start) is Some(fr) and
+            fr.fn_def != NONE and
+            not is_generic_def(an, ix, fr.fn_def) {
+            param_escape_note(an, ix, fr.fn_def, ix.name(d), &mut post)?
+        }
+    }
     if index.is_local_kind(x.kind) and
         not type_param and
         index.fn_at(ix, s) is Some(fr) and
