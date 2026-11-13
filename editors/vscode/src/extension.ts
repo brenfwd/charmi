@@ -112,7 +112,7 @@ function setStatus(text: string, severity: vscode.LanguageStatusSeverity, detail
   status.busy = text.includes("starting");
 }
 
-function readSettings(): ServerSettings & { enable: boolean; bundled: BundledMode } {
+function readSettings(): ServerSettings & { enable: boolean; bundled: BundledMode; target: string } {
   const cfg = vscode.workspace.getConfiguration("charmi");
   return {
     enable: cfg.get<boolean>("server.enable", true),
@@ -121,6 +121,7 @@ function readSettings(): ServerSettings & { enable: boolean; bundled: BundledMod
     args: cfg.get<string[]>("server.args"),
     cwd: cfg.get<string>("server.cwd"),
     env: cfg.get<Record<string, string>>("server.env"),
+    target: (cfg.get<string>("target") ?? "").trim(),
   };
 }
 
@@ -270,6 +271,7 @@ async function startClient(): Promise<void> {
       { scheme: "file", language: "charmi" },
       { scheme: "untitled", language: "charmi" },
     ],
+    initializationOptions: settings.target !== "" ? { target: settings.target } : undefined,
     synchronize: { fileEvents: watcher },
     outputChannel: output,
     traceOutputChannel: traceOutput,
@@ -447,8 +449,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("charmi.runBench", (file: unknown, name: unknown) => runTests(file, name, true)),
     vscode.commands.registerCommand("charmi.audit", (file: unknown) => runAudit(file)),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("charmi.server")) {
-        log("charmi.server settings changed");
+      if (e.affectsConfiguration("charmi.server") || e.affectsConfiguration("charmi.target")) {
+        log("charmi.server or charmi.target settings changed");
         void restartServer();
       }
     }),

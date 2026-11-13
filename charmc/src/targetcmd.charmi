@@ -1,0 +1,678 @@
+// `charmi target list|add|remove` and auto-install for cross builds (phase 12j item 10).
+
+import cheaders
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import events
+import inputs
+import staticlink
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.heap
+import std.mem
+import std.process.Command
+import sys
+import targets
+
+pub const USAGE: []u8 =
+    \\usage: charmi target <command> [options]
+    \\
+    \\  list [--json]          list supported target triples and their install status
+    \\  add TARGET             install or build the C runtime / SDK for TARGET
+    \\  remove TARGET          remove cached target runtime / SDK entries for TARGET
+    \\
+    \\Supported targets and aliases:
+    \\  x86_64-unknown-linux-gnu      host / glibc Linux on x86-64
+    \\  x86_64-unknown-linux-llvm     (x86_64-linux) static LLVM-libc on x86-64
+    \\  aarch64-unknown-linux-gnu     glibc Linux on AArch64
+    \\  aarch64-unknown-linux-llvm    (aarch64-linux) static LLVM-libc on AArch64
+    \\  aarch64-apple-darwin          (aarch64-macos) Apple Silicon macOS
+    \\  wasm32-wasi                   WebAssembly WASI preview 1 (wasi-sdk)
+    \\
+    \\By default, building with `--target` installs missing runtimes automatically.
+    \\Set `CHARMI_NO_AUTO_TARGET=1` to require an explicit `charmi target add TARGET`.
+    \\
+
+const TargetRow = struct {
+    triple: []u8,
+    alias: []u8,
+    kind: u8,  // 0: gnu/darwin, 1: llvm-libc, 2: wasi
+}
+
+const TARGET_ROWS: [6]TargetRow = [
+    TargetRow { triple: "x86_64-unknown-linux-gnu", alias: "", kind: 0 },
+    TargetRow { triple: "x86_64-unknown-linux-llvm", alias: "x86_64-linux", kind: 1 },
+    TargetRow { triple: "aarch64-unknown-linux-gnu", alias: "", kind: 0 },
+    TargetRow { triple: "aarch64-unknown-linux-llvm", alias: "aarch64-linux", kind: 1 },
+    TargetRow { triple: "aarch64-apple-darwin", alias: "aarch64-macos", kind: 0 },
+    TargetRow { triple: "wasm32-wasi", alias: "", kind: 2 },
+]
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn write_out(env: &Env, bytes: []u8) void {
+    _ = env.stdout().print(bytes)
+}
+
+fn write_err(env: &Env, bytes: []u8) void {
+    _ = env.stderr().print(bytes)
+}
+
+fn is_file(env: &Env, p: []u8) bool {
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.File),
+        Err(_) => false,
+    }
+}
+
+fn is_dir(env: &Env, p: []u8) bool {
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.Dir),
+        Err(_) => false,
+    }
+}
+
+fn has_tool(env: &Env, name: []u8) bool {
+    if mem.index_of(u8, name, 47).is_some() { return is_file(env, name) }
+    let path = env.vars().get("PATH") ?? ""
+    var full = List(u8).init(heap.page())
+    defer full.deinit()
+    var i: usize = 0
+    while i <= path.len {
+        var j = i
+        while j < path.len and *(path.get(j) ?? &0) != 58 { j += 1 }
+        let dir = path.slice(i, j) ?? ""
+        if dir.len > 0 {
+            full.clear()
+            if full.extend_from_slice(dir).is_ok() and
+                full.extend_from_slice("/").is_ok() and
+                full.extend_from_slice(name).is_ok() and
+                is_file(env, full.as_slice()) {
+                return true
+            }
+        }
+        i = j +% 1
+    }
+    false
+}
+
+/// True when automatic target installation on `--target` builds is disabled.
+pub fn no_auto_target(env: &Env) bool {
+    let v = env.vars().get("CHARMI_NO_AUTO_TARGET") ?? ""
+    v.len > 0 and v != "0"
+}
+
+/// Resolves the WASI SDK directory (`$CHARMI_WASI_SDK`, else `$XDG_CACHE_HOME/charmc/wasi-sdk`,
+/// else `~/.cache/charmc/wasi-sdk`); true when `<dir>/bin/clang` exists.
+pub fn wasi_sdk_path(env: &Env, out: &mut List(u8)) Abort!bool {
+    out.clear()
+    let given = env.vars().get("CHARMI_WASI_SDK") ?? ""
+    if given.len > 0 {
+        put(out, given)?
+    } else {
+        let xdg = env.vars().get("XDG_CACHE_HOME") ?? ""
+        if xdg.len > 0 {
+            put(out, xdg)?
+        } else {
+            let home = env.vars().get("HOME") ?? "~"
+            put(out, home)?
+            put(out, "/.cache")?
+        }
+        put(out, "/charmc/wasi-sdk")?
+    }
+    var clang = List(u8).init(out.alloc)
+    defer clang.deinit()
+    put(&mut clang, out.as_slice())?
+    put(&mut clang, "/bin/clang")?
+    Ok(is_file(env, clang.as_slice()))
+}
+
+fn find_tools_above(env: &Env, start: []u8, out: &mut List(u8)) Abort!bool {
+    var dir = List(u8).init(out.alloc)
+    defer dir.deinit()
+    if not inputs.realpath_now(start, &mut dir) { return Ok(false) }
+    var probe = List(u8).init(out.alloc)
+    defer probe.deinit()
+    loop {
+        probe.clear()
+        put(&mut probe, dir.as_slice())?
+        put(&mut probe, "/tools/llvm_libc_build.py")?
+        if is_file(env, probe.as_slice()) {
+            out.clear()
+            put(out, dir.as_slice())?
+            put(out, "/tools")?
+            return Ok(true)
+        }
+        let s = dir.as_slice()
+        var k = s.len
+        while k > 0 and *(s.get(k -% 1) ?? &0) != 47 { k = k -% 1 }
+        if k == 0 { return Ok(false) }
+        if k == 1 {
+            if dir.len() == 1 { return Ok(false) }
+            dir.truncate(1)
+        } else {
+            dir.truncate(k -% 1)
+        }
+    }
+}
+
+fn find_tools_dir(env: &Env, out: &mut List(u8)) Abort!bool {
+    if env.vars().get("CHARMI_ROOT") is Some(root) and root.len > 0 {
+        if find_tools_above(env, root, out)? { return Ok(true) }
+    }
+    var exe = List(u8).init(out.alloc)
+    defer exe.deinit()
+    if sys.exe_path_into(&mut exe) and find_tools_above(env, exe.as_slice(), out)? {
+        return Ok(true)
+    }
+    find_tools_above(env, ".", out)
+}
+
+fn emit_d028(ds: &mut Diagnostics, msg: []u8, help: []u8) Abort!void {
+    let m = ds.text(msg)?
+    let id = ds.error("D028", m, None, diagnostics.EMPTY)?
+    if help.len > 0 {
+        let h = ds.text(help)?
+        ds.set_help(id, h)
+    }
+    Ok()
+}
+
+fn emit_missing_target_d028(
+    ds: &mut Diagnostics,
+    raw_name: []u8,
+    triple: []u8,
+    what: []u8,
+) Abort!void {
+    let m = ds.mark()
+    ds.push("target `")?
+    ds.push(triple)?
+    ds.push("` is missing ")?
+    ds.push(what)?
+    let msg = ds.since(m)
+    let hm = ds.mark()
+    ds.push("run `charmi target add ")?
+    ds.push(if raw_name.len > 0 { raw_name } else { triple })?
+    ds.push("` (or unset `CHARMI_NO_AUTO_TARGET` to install it automatically)")?
+    let help = ds.since(hm)
+    let id = ds.error("D028", msg, None, diagnostics.EMPTY)?
+    ds.set_help(id, help)
+    Ok()
+}
+
+fn emit_unknown_target_d028(ds: &mut Diagnostics, raw: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("unknown target triple `")?
+    ds.push(raw)?
+    ds.push("`")?
+    let msg = ds.since(m)
+    let help = ds.text(
+        "run `charmi target list` to see the supported target triples and aliases (decisions D-2271, D-2430)",
+    )?
+    let id = ds.error("D028", msg, None, diagnostics.EMPTY)?
+    ds.set_help(id, help)
+    Ok()
+}
+
+fn run_script(env: &Env, script: []u8, extra_args: [][]u8, use_uv: bool) Abort!i64 {
+    var argv = List([]u8).init(heap.page())
+    defer argv.deinit()
+    let has_uv = use_uv and has_tool(env, "uv")
+    if has_uv {
+        match argv.push("uv") { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        match argv.push("run") { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        match argv.push("python") { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    } else {
+        match argv.push("python3") { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    }
+    match argv.push(script) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    for a in extra_args {
+        match argv.push(a) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    }
+    let cmd = Command.new(argv.as_slice())
+    let child = match env.spawner().spawn(heap.page(), &cmd) {
+        Ok(c) => c,
+        Err(_) => return Ok(-1),
+    }
+    match child.wait() {
+        Ok(st) => Ok(if st.success() { 0 } else { 1 }),
+        Err(_) => Ok(1),
+    }
+}
+
+fn arch_name(triple: []u8) []u8 {
+    let t = targets.parse_triple(triple)
+    if t.arch == targets.AARCH64 { return "aarch64" }
+    if t.arch == targets.X86_64 { return "x86_64" }
+    ""
+}
+
+fn install_static_libc(
+    env: &Env,
+    raw_name: []u8,
+    triple: []u8,
+    ds: &mut Diagnostics,
+    verbose: bool,
+) Abort!bool {
+    let arch = arch_name(triple)
+    if arch.len == 0 {
+        emit_unknown_target_d028(ds, raw_name)?
+        return Ok(false)
+    }
+    var dir = List(u8).init(ds.alloc())
+    defer dir.deinit()
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    if staticlink.find_libc(env, arch, "", &mut dir, &mut why) is Ok(true) and why.len() == 0 {
+        if verbose {
+            var msg = List(u8).init(ds.alloc())
+            defer msg.deinit()
+            put(&mut msg, triple)?
+            put(&mut msg, " is already installed (")?
+            put(&mut msg, dir.as_slice())?
+            put(&mut msg, ")\n")?
+            write_out(env, msg.as_slice())
+        }
+        return Ok(true)
+    }
+    var tools = List(u8).init(ds.alloc())
+    defer tools.deinit()
+    if not find_tools_dir(env, &mut tools)? {
+        emit_d028(
+            ds,
+            "cannot locate `tools/llvm_libc_build.py` to install target runtime",
+            "set CHARMI_LLVM_LIBC or build from a Charmi repository checkout",
+        )?
+        return Ok(false)
+    }
+    var notice = List(u8).init(ds.alloc())
+    defer notice.deinit()
+    put(&mut notice, "Building llvm-libc for ")?
+    put(&mut notice, triple)?
+    put(&mut notice, " (about 4 minutes)...\n")?
+    write_err(env, notice.as_slice())
+
+    var script = List(u8).init(ds.alloc())
+    defer script.deinit()
+    put(&mut script, tools.as_slice())?
+    put(&mut script, "/llvm_libc_build.py")?
+    let libc_args: [2][]u8 = ["--arch", arch]
+    if run_script(env, script.as_slice(), &libc_args, true)? != 0 {
+        emit_d028(
+            ds,
+            "failed to build LLVM-libc target runtime",
+            "check `tools/llvm_libc_build.py` prerequisites (clang, zig, cmake, ninja) or set CHARMI_LLVM_LIBC",
+        )?
+        return Ok(false)
+    }
+    script.clear()
+    put(&mut script, tools.as_slice())?
+    put(&mut script, "/openssl_build.py")?
+    if is_file(env, script.as_slice()) {
+        let _ = run_script(env, script.as_slice(), &libc_args, true)?
+    }
+    why.clear()
+    dir.clear()
+    let ok = staticlink.find_libc(env, arch, "", &mut dir, &mut why)? and why.len() == 0
+    if not ok {
+        emit_d028(
+            ds,
+            "LLVM-libc build finished, but no usable cache entry was found",
+            "run `charmi target add` again or check CHARMI_LLVM_LIBC_CACHE",
+        )?
+    }
+    Ok(ok)
+}
+
+fn install_wasi_sdk(env: &Env, ds: &mut Diagnostics, verbose: bool) Abort!bool {
+    var sdk = List(u8).init(ds.alloc())
+    defer sdk.deinit()
+    if wasi_sdk_path(env, &mut sdk)? {
+        if verbose {
+            var msg = List(u8).init(ds.alloc())
+            defer msg.deinit()
+            put(&mut msg, "wasm32-wasi is already installed (")?
+            put(&mut msg, sdk.as_slice())?
+            put(&mut msg, ")\n")?
+            write_out(env, msg.as_slice())
+        }
+        return Ok(true)
+    }
+    var tools = List(u8).init(ds.alloc())
+    defer tools.deinit()
+    if not find_tools_dir(env, &mut tools)? {
+        emit_d028(
+            ds,
+            "cannot locate `tools/wasi_sdk.py` to install wasi-sdk",
+            "set CHARMI_WASI_SDK or run from a Charmi repository checkout",
+        )?
+        return Ok(false)
+    }
+    write_err(env, "Installing wasi-sdk for wasm32-wasi...\n")
+    var script = List(u8).init(ds.alloc())
+    defer script.deinit()
+    put(&mut script, tools.as_slice())?
+    put(&mut script, "/wasi_sdk.py")?
+    let no_args: [0][]u8 = []
+    if run_script(env, script.as_slice(), &no_args, false)? != 0 {
+        emit_d028(
+            ds,
+            "failed to install wasi-sdk for `wasm32-wasi`",
+            "run `python3 tools/wasi_sdk.py` or set CHARMI_WASI_SDK",
+        )?
+        return Ok(false)
+    }
+    let ok = wasi_sdk_path(env, &mut sdk)?
+    if not ok {
+        emit_d028(
+            ds,
+            "wasi-sdk installation finished, but `bin/clang` was not found",
+            "set CHARMI_WASI_SDK to a complete wasi-sdk directory",
+        )?
+    }
+    Ok(ok)
+}
+
+/// Ensures LLVM-libc for `triple` is available when building with an explicit `--target`.
+pub fn ensure_static_libc(
+    env: &Env,
+    raw_target: []u8,
+    triple: []u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if no_auto_target(env) {
+        emit_missing_target_d028(ds, raw_target, triple, "LLVM-libc")?
+        return Ok(false)
+    }
+    install_static_libc(env, raw_target, triple, ds, false)
+}
+
+/// Ensures wasi-sdk is available when linking a `--target wasm32-wasi` build.
+pub fn ensure_wasi_sdk(env: &Env, ds: &mut Diagnostics) Abort!bool {
+    if no_auto_target(env) {
+        emit_missing_target_d028(ds, "wasm32-wasi", "wasm32-wasi", "wasi-sdk")?
+        return Ok(false)
+    }
+    install_wasi_sdk(env, ds, false)
+}
+
+fn remove_tree(env: &Env, ds: &mut Diagnostics, root: []u8) Abort!bool {
+    if not is_dir(env, root) and not inputs.islink(ds, root) {
+        return Ok(env.fs().remove_file(root).is_ok())
+    }
+    var dirs = List(u8).init(ds.alloc())
+    defer dirs.deinit()
+    var files = List(u8).init(ds.alloc())
+    defer files.deinit()
+    var stack = List(u8).init(ds.alloc())
+    defer stack.deinit()
+    var starts = List(u32).init(ds.alloc())
+    defer starts.deinit()
+    var names = List(Text).init(ds.alloc())
+    defer names.deinit()
+    var cur = List(u8).init(ds.alloc())
+    defer cur.deinit()
+    var full = List(u8).init(ds.alloc())
+    defer full.deinit()
+
+    starts.push(0)?
+    put(&mut stack, root)?
+    while starts.len() > 0 {
+        let s = starts.pop() ?? break
+        cur.clear()
+        put(&mut cur, stack.as_slice().slice(s as usize, stack.len()) ?? "")?
+        stack.truncate(s as usize)
+        put(&mut dirs, cur.as_slice())?
+        match dirs.push(0) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        names.clear()
+        if not inputs.listdir(env, ds, cur.as_slice(), &mut names)? { continue }
+        for nt in names.as_slice() {
+            full.clear()
+            put(&mut full, cur.as_slice())?
+            put(&mut full, "/")?
+            put(&mut full, ds.get_text(nt))?
+            if is_dir(env, full.as_slice()) and not inputs.islink(ds, full.as_slice()) {
+                starts.push(u32.try_from(stack.len()) ?? 0)?
+                put(&mut stack, full.as_slice())?
+            } else {
+                put(&mut files, full.as_slice())?
+                match files.push(0) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+            }
+        }
+    }
+    var k: usize = 0
+    let nf = cheaders.word_count(files.as_slice())
+    while k < nf {
+        _ = env.fs().remove_file(cheaders.word_at(files.as_slice(), k))
+        k = k +% 1
+    }
+    k = cheaders.word_count(dirs.as_slice())
+    while k > 0 {
+        k = k -% 1
+        _ = env.fs().remove_dir(cheaders.word_at(dirs.as_slice(), k))
+    }
+    Ok(not is_dir(env, root))
+}
+
+fn target_status(env: &Env, row: &TargetRow, host: []u8) Abort![]u8 {
+    let is_host = row.triple == host
+    if row.kind == 1 {
+        let arch = arch_name(row.triple)
+        var dir = List(u8).init(heap.page())
+        defer dir.deinit()
+        var why = List(u8).init(heap.page())
+        defer why.deinit()
+        if staticlink.find_libc(env, arch, "", &mut dir, &mut why)? and why.len() == 0 {
+            return Ok(if is_host { "installed (host)" } else { "installed" })
+        }
+        return Ok("available")
+    }
+    if row.kind == 2 {
+        var sdk = List(u8).init(heap.page())
+        defer sdk.deinit()
+        if wasi_sdk_path(env, &mut sdk)? { return Ok("installed") }
+        return Ok("available")
+    }
+    if is_host { return Ok("installed (host)") }
+    Ok("available")
+}
+
+fn cmd_list(env: &Env, json: bool) Abort!u8 {
+    let host = targets.host_triple_guess()
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    for row in &TARGET_ROWS {
+        let is_host = row.triple == host
+        let st = target_status(env, &row, host)?
+        if json {
+            put(&mut out, "{\"type\":\"target\",\"triple\":")?
+            events.put_string(row.triple, &mut out)?
+            put(&mut out, ",\"alias\":")?
+            events.put_string(row.alias, &mut out)?
+            put(&mut out, ",\"host\":")?
+            put(&mut out, if is_host { "true" } else { "false" })?
+            put(&mut out, ",\"status\":")?
+            events.put_string(st, &mut out)?
+            put(&mut out, "}\n")?
+        } else {
+            put(&mut out, row.triple)?
+            if row.alias.len > 0 {
+                put(&mut out, " (")?
+                put(&mut out, row.alias)?
+                put(&mut out, ")")?
+            }
+            put(&mut out, "  ")?
+            put(&mut out, st)?
+            put(&mut out, "\n")?
+        }
+    }
+    write_out(env, out.as_slice())
+    Ok(0)
+}
+
+fn resolve_cli_target(ds: &mut Diagnostics, raw: []u8) Abort!bool {
+    let tg = targets.expand_alias(raw)
+    if targets.target_supported(tg) { return Ok(true) }
+    if targets.is_known_unsupported_triple(tg) {
+        let m = ds.mark()
+        ds.push("target `")?
+        ds.push(raw)?
+        ds.push("` is not supported")?
+        let msg = ds.since(m)
+        let help = ds.text(
+            "run `charmi target list` to see the supported targets (decisions D-2430)",
+        )?
+        let id = ds.error("D028", msg, None, diagnostics.EMPTY)?
+        ds.set_help(id, help)
+        return Ok(false)
+    }
+    emit_unknown_target_d028(ds, raw)?
+    Ok(false)
+}
+
+fn render_errors(env: &Env, ds: &Diagnostics) Abort!void {
+    var buf = List(u8).init(heap.page())
+    defer buf.deinit()
+    ds.render(false, &mut buf)?
+    write_err(env, buf.as_slice())
+    Ok()
+}
+
+fn cmd_add(env: &Env, ds: &mut Diagnostics, raw: []u8) Abort!u8 {
+    if not resolve_cli_target(ds, raw)? {
+        render_errors(env, ds)?
+        return Ok(2)
+    }
+    let tg = targets.expand_alias(raw)
+    let ok = if targets.os_of_triple(tg) == targets.WASI {
+        install_wasi_sdk(env, ds, true)?
+    } else if targets.is_static_triple(tg) {
+        install_static_libc(env, raw, tg, ds, true)?
+    } else {
+        var msg = List(u8).init(heap.page())
+        defer msg.deinit()
+        put(&mut msg, tg)?
+        put(&mut msg, " needs no separate target download (built-in / zig cc)\n")?
+        write_out(env, msg.as_slice())
+        true
+    }
+    if not ok {
+        render_errors(env, ds)?
+        return Ok(1)
+    }
+    Ok(0)
+}
+
+fn cmd_remove(env: &Env, ds: &mut Diagnostics, raw: []u8) Abort!u8 {
+    if not resolve_cli_target(ds, raw)? {
+        render_errors(env, ds)?
+        return Ok(2)
+    }
+    let tg = targets.expand_alias(raw)
+    var removed: usize = 0
+    if targets.os_of_triple(tg) == targets.WASI {
+        var sdk = List(u8).init(ds.alloc())
+        defer sdk.deinit()
+        let _ = wasi_sdk_path(env, &mut sdk)?
+        if is_dir(env, sdk.as_slice()) and remove_tree(env, ds, sdk.as_slice())? {
+            removed = removed +% 1
+        }
+    } else if targets.is_static_triple(tg) {
+        let arch = arch_name(tg)
+        var entries = List(u8).init(ds.alloc())
+        defer entries.deinit()
+        staticlink.cache_entries(env, arch, &mut entries)?
+        var k: usize = 0
+        let n = cheaders.word_count(entries.as_slice())
+        while k < n {
+            if remove_tree(env, ds, cheaders.word_at(entries.as_slice(), k))? {
+                removed = removed +% 1
+            }
+            k = k +% 1
+        }
+        entries.clear()
+        staticlink.openssl_entries(env, arch, &mut entries)?
+        k = 0
+        let no = cheaders.word_count(entries.as_slice())
+        while k < no {
+            if remove_tree(env, ds, cheaders.word_at(entries.as_slice(), k))? {
+                removed = removed +% 1
+            }
+            k = k +% 1
+        }
+    }
+    var msg = List(u8).init(heap.page())
+    defer msg.deinit()
+    if removed > 0 {
+        put(&mut msg, "removed cached target data for ")?
+        put(&mut msg, tg)?
+        put(&mut msg, "\n")?
+    } else {
+        put(&mut msg, "nothing cached to remove for ")?
+        put(&mut msg, tg)?
+        put(&mut msg, "\n")?
+    }
+    write_out(env, msg.as_slice())
+    Ok(0)
+}
+
+pub fn main(env: &Env, ds: &mut Diagnostics, args: [][]u8) Abort!u8 {
+    if args.len == 0 {
+        write_err(env, USAGE)
+        return Ok(2)
+    }
+    let sub = args[0]
+    if sub == "-h" or sub == "--help" {
+        write_out(env, USAGE)
+        return Ok(0)
+    }
+    if sub == "list" {
+        var json = false
+        var i: usize = 1
+        while i < args.len {
+            let a = args[i]
+            if a == "-h" or a == "--help" {
+                write_out(env, USAGE)
+                return Ok(0)
+            } else if a == "--json" {
+                json = true
+            } else {
+                write_err(env, "error: unknown option `")
+                write_err(env, a)
+                write_err(env, "` for `charmi target list`\n\n")
+                write_err(env, USAGE)
+                return Ok(2)
+            }
+            i += 1
+        }
+        return cmd_list(env, json)
+    }
+    if sub == "add" or sub == "remove" {
+        if args.len >= 2 and (args[1] == "-h" or args[1] == "--help") {
+            write_out(env, USAGE)
+            return Ok(0)
+        }
+        if args.len != 2 {
+            write_err(env, "error: `charmi target ")
+            write_err(env, sub)
+            write_err(env, "` needs a TARGET argument\n\n")
+            write_err(env, USAGE)
+            return Ok(2)
+        }
+        if sub == "add" { return cmd_add(env, ds, args[1]) }
+        return cmd_remove(env, ds, args[1])
+    }
+    write_err(env, "error: unknown `charmi target` subcommand `")
+    write_err(env, sub)
+    write_err(env, "`\n\n")
+    write_err(env, USAGE)
+    Ok(2)
+}

@@ -31,6 +31,7 @@ import std.mem
 import std.mem.Allocator
 import std.testing
 import sys
+import targets
 import toml
 import toml.Doc
 import toml.Kind
@@ -346,6 +347,32 @@ pub const Generator = struct {
 pub const GEN_DEFAULT_STEPS: u64 = 100000000
 
 /// What `charmi.toml` says (D-101); charmi0's fields, objects as ids.
+/// `[targets."TRIPLE"]` overrides (phase 12j item 11).
+pub const TargetSpec = linear struct {
+    pub name: Text,
+    pub c_flags: List(Text),
+    pub system_libs: List(Text),
+    pub link_args: List(Text),
+    pub static: Flag,
+    pub runner: ?Text,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let TargetSpec {
+            name: _,
+            c_flags,
+            system_libs,
+            link_args,
+            static: _,
+            runner: _,
+        } = self
+        c_flags.deinit()
+        system_libs.deinit()
+        link_args.deinit()
+    }
+}
+
 /// `source` is the file's 8d `SourceFile` (an id of its file table).
 pub const Manifest = linear struct {
     pub path: Text,
@@ -403,6 +430,8 @@ pub const Manifest = linear struct {
     pub toolchain: ?Text,
     /// `fetch-limit = N` of `[workspace]` in MiB (D-2260, D-2420).
     pub fetch_limit: ?u64,
+    /// `[targets."TRIPLE"]` overrides (phase 12j item 11).
+    pub targets: List(TargetSpec),
 
     /// The defaults for the manifest at `path` (directory `dir`); `main` is
     /// the text `main` of the pool.
@@ -454,6 +483,7 @@ pub const Manifest = linear struct {
             ws_exclude: List(Text).init(alloc),
             toolchain: None,
             fetch_limit: None,
+            targets: List(TargetSpec).init(alloc),
         }
         match m.roots.push(src_root) {
             Ok(_) => Ok(m),
@@ -505,7 +535,9 @@ pub const Manifest = linear struct {
             ws_exclude,
             toolchain: _,
             fetch_limit: _,
+            targets,
         } = self
+        targets.deinit()
         features.deinit()
         options.deinit()
         ws_members.deinit()
@@ -2470,6 +2502,10 @@ fn read_doc(
             continue
         } else if k == "profile" and is_table {
             read_profiles(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "targets" and dependency {
+            continue
+        } else if k == "targets" and is_table {
+            read_targets_table(ds, sp, idx, doc, cx, en.val)?
         } else if k == "audit" and is_table {
             read_audit_table(ds, sp, idx, doc, cx, en.val)?
         } else if k == "cache" and dependency {
@@ -2486,6 +2522,7 @@ fn read_doc(
             "cache" |
             "audit" |
             "profile" |
+            "targets" |
             "package" |
             "source" |
             "build" |
@@ -2840,6 +2877,209 @@ fn read_source_table(
             ok?
         } else {
             ignored(ds, cx, "source", key)?
+        }
+    }
+    Ok()
+}
+
+/// Returns the matching `[targets."TRIPLE"]` entry in `m`, matching either raw
+/// names or expanded target aliases (`aarch64-linux` == `aarch64-unknown-linux-llvm`).
+pub fn target_spec(ds: &Diagnostics, m: &Manifest, triple: []u8) ?&TargetSpec {
+    let want = targets.expand_alias(triple)
+    for ts in m.targets.as_slice() {
+        let raw = ds.get_text(ts.name)
+        if raw == triple or targets.expand_alias(raw) == want {
+            return Some(ts)
+        }
+    }
+    None
+}
+
+fn read_target_list(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    tn: []u8,
+    key: Text,
+    val_node: u32,
+    check_c_flags: bool,
+    check_no_ctrl: bool,
+    out: &mut List(Text),
+) Abort!void {
+    let kt = ds.get_text(key)
+    let x = doc.node(val_node)
+    var ok = kind_is(x.kind, Kind.Array)
+    var bad_ctl = false
+    var empty_item = false
+    let before = out.len()
+    if ok {
+        var a = x.first
+        while a != NONE_ID {
+            let ae = doc.entry(a) ?? break
+            match str_of(doc, ae.val) {
+                Some(s) => {
+                    let st = ds.get_text(s)
+                    if st.len == 0 { empty_item = true }
+                    if check_no_ctrl {
+                        for b in st {
+                            if b < 32 { bad_ctl = true }
+                        }
+                    }
+                    out.push(s)?
+                },
+                None => { ok = false },
+            }
+            a = ae.next
+        }
+    }
+    let at = key_span(ds, cx.file, tn, kt)
+    if not ok {
+        out.truncate(before)
+        let m1 = key_msg(ds, cx, tn, key, "` must be a list of strings")?
+        err(ds, m1, at, "not a list of strings", "")?
+        return Ok()
+    }
+    if empty_item or bad_ctl {
+        out.truncate(before)
+        let m1 = key_msg(ds, cx, tn, key, "` holds an empty string or a control character")?
+        err(ds, m1, at, "invalid entry", "")?
+        return Ok()
+    }
+    if check_c_flags {
+        let items = out.as_slice()
+        var i = before
+        while i < items.len {
+            let t = items[i]
+            if not c_flag_ok(ds.get_text(t)) {
+                out.truncate(before)
+                let mm = ds.mark()
+                ds.push("`")?
+                ds.push_text(t)?
+                ds.push("` in `[")?
+                ds.push(tn)?
+                ds.push("] c_flags` is not an accepted C flag")?
+                let m1 = ds.since(mm)
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "a flag that is not accepted",
+                    "`c_flags` takes `-DNAME[=VALUE]`, `-UNAME`, `-std=`, `-O`, `-g`, `-W` and `-fPIC` / `-fno-PIC`",
+                )?
+                return Ok()
+            }
+            i = i +% 1
+        }
+    }
+    Ok()
+}
+
+fn read_targets_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let name = en.key
+        var table = List(u8).init(ds.alloc())
+        defer table.deinit()
+        table.extend_from_slice("targets.")?
+        table.extend_from_slice(ds.get_text(name))?
+        let tn = table.as_slice()
+        if not kind_is(doc.node(en.val).kind, Kind.Table) {
+            let m1 = msg3(ds, "`targets.", name, "` must be a table (`[targets.\"")?
+            let m2 = append(ds, m1, name, "\"]`)")?
+            let at = key_span(ds, cx.file, "targets", ds.get_text(name))
+            err(ds, m2, at, "not a table", "")?
+            continue
+        }
+        var spec = TargetSpec {
+            name: name,
+            c_flags: List(Text).init(ds.alloc()),
+            system_libs: List(Text).init(ds.alloc()),
+            link_args: List(Text).init(ds.alloc()),
+            static: Flag.Unset,
+            runner: None,
+        }
+        errdefer spec.deinit()
+        var ok_spec = true
+        var k = doc.node(en.val).first
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            let key = ke.key
+            var kbuf = List(u8).init(ds.alloc())
+            defer kbuf.deinit()
+            kbuf.extend_from_slice(ds.get_text(key))?
+            let kt = kbuf.as_slice()
+            let at = key_span(ds, cx.file, tn, kt)
+            if kt == "c_flags" {
+                read_target_list(ds, doc, cx, tn, key, ke.val, true, false, &mut spec.c_flags)?
+            } else if kt == "system_libs" {
+                read_target_list(ds, doc, cx, tn, key, ke.val, false, false, &mut spec.system_libs)?
+            } else if kt == "link_args" {
+                read_target_list(ds, doc, cx, tn, key, ke.val, false, true, &mut spec.link_args)?
+            } else if kt == "static" {
+                match bool_of(doc, ke.val) {
+                    Some(b) => { spec.static = if b { Flag.Yes } else { Flag.No } },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be `true` or `false`")?
+                        err(
+                            ds,
+                            m1,
+                            at,
+                            "not a boolean",
+                            "write `static = true` or `static = false`",
+                        )?
+                    },
+                }
+            } else if kt == "runner" {
+                match str_of(doc, ke.val) {
+                    Some(s) => if ds.get_text(s).len == 0 {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be a non-empty string")?
+                        err(
+                            ds,
+                            m1,
+                            at,
+                            "empty runner command",
+                            "write e.g. `runner = \"qemu-aarch64\"`",
+                        )?
+                    } else {
+                        spec.runner = Some(s)
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be a string")?
+                        err(ds, m1, at, "not a string", "write e.g. `runner = \"qemu-aarch64\"`")?
+                    },
+                }
+            } else {
+                let m1 = key_msg(ds, cx, tn, key, "` is not a supported target override key")?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "unknown target key",
+                    "supported `[targets.\"TRIPLE\"]` keys: `c_flags`, `system_libs`, `link_args`, `static`, `runner`",
+                )?
+                ok_spec = false
+            }
+        }
+        if ok_spec and manifest_mut(sp, idx) is Some(m) {
+            match m.targets.try_push(spec) {
+                Ok(_) => {},
+                Err((_, leftover)) => {
+                    leftover.deinit()
+                    return Err(Abort.Internal)
+                },
+            }
+        } else {
+            spec.deinit()
         }
     }
     Ok()

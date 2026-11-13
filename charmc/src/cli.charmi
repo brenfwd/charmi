@@ -40,6 +40,7 @@ import std.meta
 import std.str
 import std.testing
 import sys
+import targetcmd
 import targets
 import testjobs
 import testrun
@@ -54,7 +55,7 @@ import workspace
 
 /// Every command charmc knows (the first five after `build` are
 /// dispatched before the build flags are parsed).
-const COMMANDS: [12][]u8 = [
+const COMMANDS: [13][]u8 = [
     "build",
     "run",
     "check",
@@ -67,6 +68,7 @@ const COMMANDS: [12][]u8 = [
     "cache",
     "fix",
     "bench",
+    "fuzz",
 ]
 
 /// `test`'s default per-test time limit in seconds.
@@ -152,6 +154,10 @@ pub const CliArgs = linear struct {
     bench_samples: u32,
     bench_save: ?Arg,
     bench_compare: ?Arg,
+    /// `test` / `fuzz`: `--fuzz-cases N` / `--cases N`, `--fuzz-time S` / `--time S`, `--seed S`.
+    fuzz_cases: u64,
+    fuzz_time_ms: u64,
+    fuzz_seed: ?Arg,
     variants: bool,
     link_args: u32,
     link_arg_list: List(Arg),
@@ -254,6 +260,9 @@ pub const CliArgs = linear struct {
             bench_samples: 0,
             bench_save: None,
             bench_compare: None,
+            fuzz_cases: 0,
+            fuzz_time_ms: 0,
+            fuzz_seed: None,
             variants: false,
             link_args: 0,
             link_arg_list: List(Arg).init(alloc),
@@ -358,7 +367,7 @@ fn usage3(ds: &mut Diagnostics, pre: []u8, x: []u8, post: []u8) Abort!Parsed {
 /// The long flags the command parser takes (what `unknown_option` suggests
 /// from), `,`-joined.
 const LONG_FLAGS: []u8 =
-    "--all-features,--c-malloc,--compare,--cpu,--debug-prefix-map,--emit-deps,--emit-llvm,--emit-obj,--error-format,--exact,--exclude,--fail-fast,--features,--filter,--help,--jobs,--json,--keep-going,--leak-check,--link-arg,--list,--locked,--locked-toolchain,--main-stack,--no-cache,--no-default-features,--no-pie,--no-run,--no-static,--option,--package,--path,--pie,--profile,--quiet,--release,--samples,--save,--static,--stdlib,--target,--target-features,--time,--timeout,--variants,--verbose,--workspace"
+    "--all-features,--c-malloc,--cases,--compare,--cpu,--debug-prefix-map,--emit-deps,--emit-llvm,--emit-obj,--error-format,--exact,--exclude,--fail-fast,--features,--filter,--fuzz-cases,--fuzz-time,--help,--jobs,--json,--keep-going,--leak-check,--link-arg,--list,--locked,--locked-toolchain,--main-stack,--no-cache,--no-default-features,--no-pie,--no-run,--no-static,--option,--package,--path,--pie,--profile,--quiet,--release,--samples,--save,--seed,--static,--stdlib,--target,--target-features,--time,--timeout,--variants,--verbose,--workspace"
 
 // `unknown option `X``, with the nearest flag when X (a `--` flag, up to a
 // `=`) is a typo of one (`--feature` for `--features`).
@@ -442,6 +451,40 @@ fn bench_timeout(a: &CliArgs) u32 {
     let want = a.bench_time_ms.saturating_mul(3) / 1000 +% 30
     let w = u32.try_from(want) ?? 0xffffffff
     if w > a.timeout { w } else { a.timeout }
+}
+
+/// `test` (`--fuzz-cases N` / `--cases N`): positive whole number fitting u64.
+fn pos_u64_ok(text: []u8) ?u64 {
+    if text.len == 0 or text.len > 20 { return None }
+    var v: u64 = 0
+    for c in text {
+        if c < 48 or c > 57 { return None }
+        v = v.checked_mul(10)?.checked_add((c - 48) as u64)?
+    }
+    if v == 0 { None } else { Some(v) }
+}
+
+/// `--seed` for `fuzz` (or hex `0x...` seed for `test`): decimal or `0x` hex fitting u64.
+fn fuzz_seed_ok(text: []u8) bool {
+    if text.len == 0 { return false }
+    if text.len > 2 and text[0] == 48 and (text[1] == 120 or text[1] == 88) {
+        var i: usize = 2
+        if text.len -% 2 > 16 { return false }
+        while i < text.len {
+            let c = text[i]
+            let ok = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+            if not ok { return false }
+            i += 1
+        }
+        return true
+    }
+    var v: u64 = 0
+    for c in text {
+        if c < 48 or c > 57 { return false }
+        v = v.checked_mul(10) ?? return false
+        v = v.checked_add((c - 48) as u64) ?? return false
+    }
+    true
 }
 
 /// `--time S`: seconds with up to three decimals, as milliseconds above 0 (None: invalid).
@@ -875,19 +918,50 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             a.exact = true
         } else if runs_tests(a) and x == "--no-run" {
             a.no_run = true
-        } else if is(a, "bench") and (x == "--time" or starts(x, "--time=")) {
+        } else if (is(a, "bench") or is(a, "fuzz")) and (x == "--time" or starts(x, "--time=")) {
             var r = tail(argv, i, 7)
             if x == "--time" {
                 r = take_value(argv, i) ?? return needs_value(ds, x)
                 i = i +% 1
             }
             let text = val(argv, r)
-            a.bench_time_ms = seconds_ms(text)
+            let ms = seconds_ms(text)
                 ?? return usage3(
                     ds,
                     "invalid --time `",
                     text,
                     "` (expected seconds, like 1 or 0.5)",
+                )
+            if is(a, "fuzz") { a.fuzz_time_ms = ms } else { a.bench_time_ms = ms }
+        } else if is(a, "test") and (x == "--fuzz-time" or starts(x, "--fuzz-time=")) {
+            var r = tail(argv, i, 12)
+            if x == "--fuzz-time" {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let text = val(argv, r)
+            a.fuzz_time_ms = seconds_ms(text)
+                ?? return usage3(
+                    ds,
+                    "invalid --fuzz-time `",
+                    text,
+                    "` (expected seconds, like 1 or 0.5)",
+                )
+        } else if (is(a, "test") and (x == "--fuzz-cases" or starts(x, "--fuzz-cases="))) or
+            (is(a, "fuzz") and (x == "--cases" or starts(x, "--cases="))) {
+            let eq = x == "--fuzz-cases" or x == "--cases"
+            var r = tail(argv, i, if starts(x, "--fuzz-cases=") { 13 } else { 8 })
+            if eq {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let text = val(argv, r)
+            a.fuzz_cases = pos_u64_ok(text)
+                ?? return usage3(
+                    ds,
+                    if is(a, "fuzz") { "invalid --cases `" } else { "invalid --fuzz-cases `" },
+                    text,
+                    "` (expected a whole number above 0)",
                 )
         } else if is(a, "bench") and (x == "--samples" or starts(x, "--samples=")) {
             var r = tail(argv, i, 10)
@@ -941,23 +1015,46 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
             a.fail_fast = true
         } else if is(a, "test") and x == "--shuffle" {
             a.shuffle = true
-        } else if is(a, "test") and (x == "--seed" or starts(x, "--seed=")) {
+        } else if (is(a, "test") or is(a, "fuzz")) and (x == "--seed" or starts(x, "--seed=")) {
             var r = tail(argv, i, 7)
             if x == "--seed" {
                 r = take_value(argv, i) ?? return needs_value(ds, x)
                 i = i +% 1
             }
             let text = val(argv, r)
-            a.seed = Some(
-                timeout_ok(text)
-                    ?? return usage3(
+            if is(a, "fuzz") {
+                if not fuzz_seed_ok(text) {
+                    return usage3(
                         ds,
                         "invalid --seed `",
                         text,
-                        "` (expected a whole number below 1000000000)",
-                    ),
-            )
-            a.shuffle = true
+                        "` (expected decimal or 0x hexadecimal)",
+                    )
+                }
+                a.fuzz_seed = Some(r)
+            } else if starts(text, "0x") or starts(text, "0X") {
+                if not fuzz_seed_ok(text) {
+                    return usage3(
+                        ds,
+                        "invalid --seed `",
+                        text,
+                        "` (expected a whole number below 1000000000 or 0x hex)",
+                    )
+                }
+                a.fuzz_seed = Some(r)
+            } else {
+                a.seed = Some(
+                    timeout_ok(text)
+                        ?? return usage3(
+                            ds,
+                            "invalid --seed `",
+                            text,
+                            "` (expected a whole number below 1000000000)",
+                        ),
+                )
+                a.shuffle = true
+                a.fuzz_seed = Some(r)
+            }
         } else if (runs_tests(a) or is(a, "build") or is(a, "check")) and
             (x == "--jobs" or x == "-j" or starts(x, "--jobs=")) {
             var r = tail(argv, i, 7)
@@ -1140,15 +1237,41 @@ fn targets_macos(triple: []u8) bool { targets.os_of_triple(triple) == targets.MA
 
 fn targets_static(triple: []u8) bool { targets.is_static_triple(triple) }
 
+const TARGET_NAMES: []u8 =
+    "aarch64-linux,x86_64-linux,aarch64-macos,wasm32-wasi,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-unknown-linux-llvm,aarch64-unknown-linux-llvm"
+
 /// The build target of `--target` / `--cpu` / `--target-features`: a bad
-/// name is a usage error (D-324).
+/// name is a usage error (D-324, D028).
 fn resolve_target_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
     if a.cpu.is_none() and a.target_features.is_none() and a.target.is_none() {
         return Ok(Parsed.Fine)
     }
     var err = List(u8).init(ds.alloc())
     defer err.deinit()
+    let raw = match a.target { Some(t) => val(argv, t), None => "" }
     let tg = match a.target { Some(t) => target_val(argv, t), None => "" }
+    if raw.len > 0 and
+        not targets.target_supported(tg) and
+        not targets.is_known_unsupported_triple(tg) {
+        let m = ds.mark()
+        ds.push("unknown target triple `")?
+        ds.push(raw)?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let hm = ds.mark()
+        if features.closest(ds.alloc(), TARGET_NAMES, raw)? is Some(c) {
+            ds.push("did you mean `")?
+            ds.push(c)?
+            ds.push("`?  ")?
+        }
+        ds.push(
+            "known aliases: aarch64-linux, x86_64-linux, aarch64-macos, wasm32-wasi; supported triples: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-unknown-linux-llvm, aarch64-unknown-linux-llvm, wasm32-wasi (decisions D-2271, D-2430)",
+        )?
+        let h = ds.since(hm)
+        let id = ds.error("D028", msg, None, diagnostics.EMPTY)?
+        ds.set_help(id, h)
+        return Ok(Parsed.Usage(msg))
+    }
     let cpu = match a.cpu { Some(t) => val(argv, t), None => "" }
     let feats = match a.target_features { Some(t) => val(argv, t), None => "" }
     let got = targets.resolve_target(&mut ds.pool, tg, cpu, feats, &mut err)?
@@ -1230,8 +1353,8 @@ pub fn command(a: &CliArgs) []u8 {
 // The command is `c`.
 fn is(a: &CliArgs, c: []u8) bool { command(a) == c }
 
-/// `test` or `bench` (D-2069): the same flags, target selection and runner.
-fn runs_tests(a: &CliArgs) bool { is(a, "test") or is(a, "bench") }
+/// `test`, `bench` or `fuzz` (D-2069, D-2074): shared flags, target selection and runner.
+fn runs_tests(a: &CliArgs) bool { is(a, "test") or is(a, "bench") or is(a, "fuzz") }
 
 fn push_arg(l: &mut List(Arg), x: Arg) Abort!void {
     match l.push(x) {
@@ -1281,7 +1404,9 @@ fn check_variants_args(a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
     if a.output.is_none() {
         return usage(ds, "`--variants` needs `-o DIR` (the directory of the results)")
     }
-    if a.files.len() > 1 { return usage(ds, "`--variants` needs a single FILE") }
+    if a.files.len() > 1 and not is(a, "fuzz") {
+        return usage(ds, "`--variants` needs a single FILE")
+    }
     if a.emit_llvm or a.emit_deps_path.is_some() or a.dump_cir {
         return usage(
             ds,
@@ -1307,23 +1432,11 @@ fn check_test_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!P
     if a.emit_deps_path.is_some() {
         return usage(ds, "`--emit-deps` is not valid with `test` (use `build` or `check`)")
     }
-    if a.target is Some(t) {
-        let tv = target_val(argv, t)
-        if not a.no_run and not target_runs_here(tv) {
-            let m = ds.mark()
-            ds.push("`--target ")?
-            ds.push(tv)?
-            ds.push(
-                "` needs `--no-run` with `test`: its tests cannot run on this machine (decisions D-387)",
-            )?
-            return Ok(Parsed.Usage(ds.since(m)))
-        }
-    }
     if a.no_run and a.variants {
         return usage(ds, "`--no-run` cannot be combined with `--variants`")
     }
     if a.exact and a.filters == 0 { return usage(ds, "`--exact` needs a `--filter TEXT`") }
-    if a.files.len() > 1 {
+    if a.files.len() > 1 and not is(a, "fuzz") {
         for f in a.files.iter() {
             let name = val(argv, *f)
             if not mem.ends_with(u8, name, ".charmi") {
@@ -1393,6 +1506,10 @@ pub const Out = linear struct {
 // The usage error `msg` of `cmd`: `error: MSG`, a blank line, the
 // command's usage line and where its options are (D-2023); 2.
 fn usage_error(ds: &Diagnostics, msg: Text, cmd: []u8, out: &mut Out) Abort!u8 {
+    if ds.len() > 0 {
+        ds.render(false, &mut out.stderr)?
+        return Ok(2)
+    }
     diagnostics.add(&mut out.stderr, "error: ")?
     diagnostics.add(&mut out.stderr, ds.get_text(msg))?
     diagnostics.add(&mut out.stderr, "\n\n")?
@@ -1442,6 +1559,10 @@ pub fn run(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
         "toolchain" => {
             let all = argv.as_slice()
             return toolchain.main(env, ds, all.slice(1, all.len) ?? all)
+        },
+        "target" => {
+            let all = argv.as_slice()
+            return targetcmd.main(env, ds, all.slice(1, all.len) ?? all)
         },
         _ => {},
     }
@@ -1563,7 +1684,7 @@ fn toolchain_gate(env: &Env, argv: &List([]u8), a: &CliArgs, out: &mut Out) Abor
 fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
     let c = arg(argv, 1)
     match c {
-        "build" | "run" | "check" | "test" | "bench" => {
+        "build" | "run" | "check" | "test" | "bench" | "fuzz" => {
             diagnostics.add(&mut out.stdout, usage_of(c))?
             return Ok(0)
         },
@@ -1573,6 +1694,10 @@ fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) A
         },
         "toolchain" => {
             diagnostics.add(&mut out.stdout, toolchain.USAGE)?
+            return Ok(0)
+        },
+        "target" => {
+            diagnostics.add(&mut out.stdout, targetcmd.USAGE)?
             return Ok(0)
         },
         _ => {},
@@ -2865,29 +2990,45 @@ fn cmd_run(
         Some(t) => targets.parse_triple(target_val(argv, t)).os == targets.WASI,
         None => false,
     }
+    var m_runner = List(u8).init(ds.alloc())
+    defer m_runner.deinit()
     var runner = List([]u8).init(ds.alloc())
     defer runner.deinit()
-    if wasi { driver.wasm_runner(env, &mut runner)? }
-    let emu: []u8 = match a.target { Some(t) => emulator_for(target_val(argv, t)), None => "" }
-    if emu.len > 0 {
-        if driver.which(env, emu) {
-            runner.push(emu)?
-        } else {
-            let tv = match a.target { Some(t) => target_val(argv, t), None => "" }
-            let m = ds.mark()
-            ds.push("cannot run `")?
-            ds.push(tv)?
-            ds.push("` programs on this host: `")?
-            ds.push(emu)?
-            ds.push("` is not on PATH")?
-            let msg = ds.since(m)
-            let h = ds.text(
-                "install qemu-user (for example `apt install qemu-user`), or use `charmi build --target` and run the program elsewhere",
-            )?
-            let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
-            ds.set_help(id, h)
-            ds.render(short, &mut out.stderr)?
-            return Ok(2)
+    let has_m_runner = match a.target {
+        Some(t) => driver.target_runner_for(
+            env,
+            path,
+            target_val(argv, t),
+            ds.alloc(),
+            &mut m_runner,
+        )?,
+        None => false,
+    }
+    if has_m_runner {
+        split_space_slices(m_runner.as_slice(), &mut runner)?
+    } else {
+        if wasi { driver.wasm_runner(env, &mut runner)? }
+        let emu: []u8 = match a.target { Some(t) => emulator_for(target_val(argv, t)), None => "" }
+        if emu.len > 0 {
+            if driver.which(env, emu) {
+                runner.push(emu)?
+            } else {
+                let tv = match a.target { Some(t) => target_val(argv, t), None => "" }
+                let m = ds.mark()
+                ds.push("cannot run `")?
+                ds.push(tv)?
+                ds.push("` programs on this host: `")?
+                ds.push(emu)?
+                ds.push("` is not on PATH")?
+                let msg = ds.since(m)
+                let h = ds.text(
+                    "install qemu-user (for example `apt install qemu-user`), or use `charmi build --target` and run the program elsewhere",
+                )?
+                let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+                ds.set_help(id, h)
+                ds.render(short, &mut out.stderr)?
+                return Ok(2)
+            }
         }
     }
     var tmp = List(u8).init(ds.alloc())
@@ -3193,11 +3334,22 @@ fn cmd_test(
 ) Abort!u8 {
     var files = List([]u8).init(ds.alloc())
     defer files.deinit()
-    for r in a.files.as_slice() { push_word(&mut files, val(argv, r))? }
-    // A workspace member's directory: `test DIR` (D-2037).
-    if member is Some(d) { push_word(&mut files, d)? }
     var filters = List([]u8).init(ds.alloc())
     defer filters.deinit()
+    for r in a.files.as_slice() {
+        let p = val(argv, r)
+        if is(a, "fuzz") and
+            not mem.ends_with(u8, p, ".charmi") and
+            p != "std" and
+            not driver.is_dir(env, p) and
+            not driver.is_file(env, p) {
+            push_word(&mut filters, p)?
+        } else {
+            push_word(&mut files, p)?
+        }
+    }
+    // A workspace member's directory: `test DIR` (D-2037).
+    if member is Some(d) { push_word(&mut files, d)? }
     for r in a.filter_list.as_slice() { push_word(&mut filters, val(argv, r))? }
     var specs = List(testrun.VariantSpec).init(ds.alloc())
     defer specs.deinit()
@@ -3213,6 +3365,7 @@ fn cmd_test(
     opts.debug = a.debug
     opts.test_runner = true
     opts.bench = is(a, "bench")
+    opts.fuzz = is(a, "fuzz")
     flags_to_options(argv, a, &mut opts)
     match a.target { Some(x) => { opts.target = Some(target_val(argv, x)) }, None => {} }
     match a.stdlib { Some(x) => { opts.stdlib = Some(val(argv, x)) }, None => {} }
@@ -3222,6 +3375,69 @@ fn cmd_test(
     words_of(argv, &a.search_paths, &mut sps)?
     opts.search_paths = sps.as_slice()
     let stdlib: ?[]u8 = match a.stdlib { Some(t) => Some(val(argv, t)), None => None }
+    var runner_opt: ?[]u8 = None
+    var m_runner = List(u8).init(ds.alloc())
+    defer m_runner.deinit()
+    if a.target is Some(t) {
+        let tv = target_val(argv, t)
+        let raw = val(argv, t)
+        let base_path: []u8 = if files.len() > 0 { *files.get(0)? } else { "." }
+        if driver.target_runner_for(env, base_path, tv, ds.alloc(), &mut m_runner)? {
+            runner_opt = Some(m_runner.as_slice())
+        } else if not a.no_run and not a.list {
+            let emu = emulator_for(tv)
+            if (is(a, "fuzz") or is(a, "bench")) and not target_runs_here(tv) and emu.len == 0 {
+                let m = ds.mark()
+                ds.push("cannot run `")?
+                ds.push(raw)?
+                ds.push(
+                    if is(a, "fuzz") {
+                        "` fuzz targets on this host"
+                    } else {
+                        "` benchmarks on this host"
+                    },
+                )?
+                let msg = ds.since(m)
+                let id = ds.error("D028", msg, None, diagnostics.EMPTY)?
+                let h = ds.text(
+                    "fuzz and bench targets require the host architecture, qemu-user, or `[targets.\"TRIPLE\"].runner`",
+                )?
+                ds.set_help(id, h)
+                ds.render(short, &mut out.stderr)?
+                return Ok(2)
+            }
+            if not is(a, "fuzz") and not is(a, "bench") and not target_runs_here(tv) {
+                let m = ds.mark()
+                ds.push("`--target ")?
+                ds.push(tv)?
+                ds.push(
+                    "` needs `--no-run` with `test`: its tests cannot run on this machine (decisions D-387)",
+                )?
+                let msg = ds.since(m)
+                return usage_error(ds, msg, command(a), out)
+            }
+            if emu.len > 0 {
+                if driver.which(env, emu) {
+                    runner_opt = Some(emu)
+                } else {
+                    let m = ds.mark()
+                    ds.push("cannot run `")?
+                    ds.push(tv)?
+                    ds.push("` programs on this host: `")?
+                    ds.push(emu)?
+                    ds.push("` is not on PATH")?
+                    let msg = ds.since(m)
+                    let h = ds.text(
+                        "install qemu-user (for example `apt install qemu-user`), set `[targets.\"TRIPLE\"].runner`, or use `--no-run`",
+                    )?
+                    let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+                    ds.set_help(id, h)
+                    ds.render(short, &mut out.stderr)?
+                    return Ok(2)
+                }
+            }
+        }
+    }
     let ta = testrun.TestArgs {
         base: opts,
         filters: filters.as_slice(),
@@ -3245,6 +3461,13 @@ fn cmd_test(
         bench_samples: a.bench_samples,
         bench_save: match a.bench_save { Some(x) => Some(val(argv, x)), None => None },
         bench_compare: match a.bench_compare { Some(x) => Some(val(argv, x)), None => None },
+        fuzz: is(a, "fuzz"),
+        fuzz_cases: a.fuzz_cases,
+        fuzz_time_ms: a.fuzz_time_ms,
+        fuzz_seed: match a.fuzz_seed { Some(x) => Some(val(argv, x)), None => None },
+        fuzz_corpus: None,
+        fuzz_jobs: if is(a, "fuzz") and a.jobs_auto { member_jobs(env, a) } else { a.jobs },
+        runner: runner_opt,
     }
     var hint = List(u8).init(ds.alloc())
     defer hint.deinit()
@@ -3261,6 +3484,19 @@ fn cmd_test(
     )
     if a.json and r is Ok(st) { events.put_finished_profile(st, profile_of(a), &mut out.stdout)? }
     r
+}
+
+fn split_space_slices(s: []u8, out: &mut List([]u8)) Abort!void {
+    var i: usize = 0
+    while i < s.len {
+        while i < s.len and (s[i] == 32 or s[i] == 9) { i += 1 }
+        if i >= s.len { break }
+        var j = i
+        while j < s.len and s[j] != 32 and s[j] != 9 { j += 1 }
+        push_word(out, s.slice(i, j) ?? "")?
+        i = j
+    }
+    Ok()
 }
 
 fn push_word(l: &mut List([]u8), w: []u8) Abort!void {

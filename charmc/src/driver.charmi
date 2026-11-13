@@ -71,6 +71,7 @@ import std.str.fmt_u64
 import std.str.utf8
 import std.testing
 import sys
+import targetcmd
 import targets
 import types
 
@@ -99,6 +100,7 @@ pub const TestEntry = struct {
     pub name: Text,
     /// A `bench` block: run by `charmi bench` only (D-2069).
     pub is_bench: bool,
+    pub is_fuzz: bool,
 }
 
 /// Compiles `path`: front end, CIR checks, and (unless `check_only`)
@@ -129,6 +131,7 @@ pub fn compile_file_tests(
     tests: &mut List(TestEntry),
 ) Abort!bool {
     var o = *given
+    o.explicit_target = match given.target { Some(_) => true, None => false }
     ds.doc_tests = doc_test_scope(given)
     let is_dump = match dump { Dump.None => false, _ => true }
     if not is_dump {
@@ -299,7 +302,12 @@ fn compile_miss(
 pub fn collect_tests(res: &Result, out: &mut List(TestEntry)) Abort!void {
     if &res.sema is Some(sp) {
         for t in sp.hir.tests.as_slice() {
-            match out.push(TestEntry { module: t.module, name: t.name, is_bench: t.is_bench }) {
+            match out.push(TestEntry {
+                module: t.module,
+                name: t.name,
+                is_bench: t.is_bench,
+                is_fuzz: t.is_fuzz
+            }) {
                 Ok(_) => {},
                 Err(_) => return Err(Abort.Internal),
             }
@@ -745,6 +753,9 @@ pub const Options = struct {
     pub output: ?[]u8,
     /// `--target` (stripped).
     pub target: ?[]u8,
+    /// True when the caller explicitly passed `--target` before `settle_static`
+    /// promotes host `--static` to `*-unknown-linux-llvm` (D-2431).
+    pub explicit_target: bool,
     /// `-O` level 0..3 (`s`/`z` as 4/5).
     pub opt_level: u8,
     pub debug: bool,
@@ -764,6 +775,8 @@ pub const Options = struct {
     pub test_runner: bool,
     /// `bench`: the runner runs the `bench` blocks (D-2069).
     pub bench: bool,
+    /// `fuzz`: the runner runs the `fuzz` blocks.
+    pub fuzz: bool,
     /// `--dump-cir=lowered` (D-802): the CIR as lowered, into the dump.
     pub dump_cir_lowered: bool,
     /// `--leak-check` (Unset: the manifest's, else off).
@@ -843,6 +856,7 @@ pub fn default_options() Options {
         check_only: true,
         output: None,
         target: None,
+        explicit_target: false,
         opt_level: 0,
         debug: false,
         emit_llvm_path: None,
@@ -853,6 +867,7 @@ pub fn default_options() Options {
         stdlib: None,
         test_runner: false,
         bench: false,
+        fuzz: false,
         dump_cir_lowered: false,
         leak_check: project.LeakCheck.Unset,
         tests: false,
@@ -1880,6 +1895,7 @@ pub fn do_stage(
                 test_roots: roots.as_slice(),
                 test_runner: opts.test_runner,
                 bench: opts.bench,
+                fuzz: opts.fuzz,
                 leak_check: leak,
                 opt_level: opts.opt_level,
                 target: tinfo,
@@ -2436,6 +2452,16 @@ const NO_FACTS: ManifestFacts = ManifestFacts {
 /// The charmi.toml a compile of `path` uses (the one above the file), read
 /// without reporting anything (the `project` stage reports a bad one).
 pub fn manifest_for(env: &Env, path: []u8, ds: &mut Diagnostics) Abort!ManifestFacts {
+    manifest_for_target(env, path, None, ds)
+}
+
+/// Same as `manifest_for`, applying `[targets."TRIPLE"].static` when `target_triple` matches.
+pub fn manifest_for_target(
+    env: &Env,
+    path: []u8,
+    target_triple: ?[]u8,
+    ds: &mut Diagnostics,
+) Abort!ManifestFacts {
     var dir = List(u8).init(ds.alloc())
     defer dir.deinit()
     if not abspath(path, &mut dir) {
@@ -2466,6 +2492,14 @@ pub fn manifest_for(env: &Env, path: []u8, ds: &mut Diagnostics) Abort!ManifestF
             Some(m) => {
                 facts.found = true
                 facts.static = m.static
+                if target_triple is Some(tg) {
+                    if project.target_spec(&quiet, m, tg) is Some(ts) {
+                        match ts.static {
+                            project.Flag.Unset => {},
+                            f => { facts.static = f },
+                        }
+                    }
+                }
                 facts.pie = m.pie
                 facts.c_malloc = m.c_malloc
                 facts.leak_check = m.leak_check
@@ -2485,6 +2519,55 @@ pub fn manifest_for(env: &Env, path: []u8, ds: &mut Diagnostics) Abort!ManifestF
         Err(_) => {},
     }
     Ok(facts)
+}
+
+/// Writes `[targets."TRIPLE"].runner` for the manifest above `path` (file or dir) into `out`.
+pub fn target_runner_for(
+    env: &Env,
+    path: []u8,
+    triple: []u8,
+    alloc: mem.Allocator,
+    out: &mut List(u8),
+) Abort!bool {
+    out.clear()
+    var dir = List(u8).init(alloc)
+    defer dir.deinit()
+    if not abspath(path, &mut dir) {
+        return Ok(false)
+    }
+    if not is_dir(env, dir.as_slice()) {
+        dirname(&mut dir)
+    }
+    var quiet = Diagnostics.init(alloc)
+    defer quiet.deinit()
+    let found = match project.find_manifest(env, &mut quiet, dir.as_slice()) {
+        Ok(f) => f,
+        Err(_) => None,
+    }
+    let mpath = match found {
+        Some(t) => t,
+        None => return Ok(false),
+    }
+    var mp = List(u8).init(alloc)
+    defer mp.deinit()
+    put(&mut mp, quiet.get_text(mpath))?
+    var sp = project.search_path_init(&mut quiet, "")?
+    defer sp.deinit()
+    match project.read_manifest(env, &mut quiet, &mut sp, mp.as_slice(), false) {
+        Ok(Some(mi)) => match sp.manifests.get(mi as usize) {
+            Some(m) => if project.target_spec(&quiet, m, triple) is Some(ts) {
+                if ts.runner is Some(rt) {
+                    put(out, quiet.get_text(rt))?
+                    return Ok(out.len() > 0)
+                }
+            },
+            None => {},
+        },
+        Ok(None) => {},
+        Err(Abort.Internal) => return Err(Abort.Internal),
+        Err(_) => {},
+    }
+    Ok(false)
 }
 
 fn flag_of(f: project.Flag) ?bool {
@@ -2609,7 +2692,12 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         opts.llvm_libc.is_none() or
         opts.openssl.is_none() or
         opts.pie.is_none() {
-        facts = manifest_for(env, path, ds)?
+        facts = manifest_for_target(
+            env,
+            path,
+            Some(opts.target ?? targets.host_triple_guess()),
+            ds,
+        )?
     }
     if st.pie.is_none() { st.pie = flag_of(facts.pie) }
     if st.pie.is_none() { st.pie = Some(true) }
@@ -2621,7 +2709,27 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
     if opts.openssl.is_none() and st.openssl_text.is_none() { st.openssl_text = facts.openssl }
     let ti = match target_of(opts, ds)? { Some(t) => t, None => return Ok(Some(st)) }  // sema reports it
     let w = want ?? ti.static
-    if not w and not ti.static { return Ok(Some(st)) }
+    if not w and not ti.static {
+        if opts.static is Some(is_st) and not is_st {
+            var tri2 = List(u8).init(ds.alloc())
+            defer tri2.deinit()
+            put(&mut tri2, ds.get_text(ti.triple))?
+            let t2 = targets.parse_triple(tri2.as_slice())
+            let host2 = targets.parse_triple(targets.host_triple_guess())
+            if t2.os == targets.LINUX and (t2.arch != host2.arch or host2.os != targets.LINUX) {
+                let m = ds.mark()
+                ds.push(
+                    "cross compiling for Linux with `--no-static` needs a sysroot on the host for dynamic linking",
+                )?
+                let msg = ds.since(m)
+                let h = ds.text(
+                    "build with `--static` to link LLVM-libc without host sysroot libraries (decisions D-448, D-2430)",
+                )?
+                let _ = ds.note(msg, None, Some(h))?
+            }
+        }
+        return Ok(Some(st))
+    }
     var tri = List(u8).init(ds.alloc())
     defer tri.deinit()
     put(&mut tri, ds.get_text(ti.triple))?
@@ -2704,8 +2812,23 @@ fn find_static_libc(env: &Env, opts: &Options, ds: &mut Diagnostics) Abort!Text 
     defer libc.deinit()
     var why = List(u8).init(ds.alloc())
     defer why.deinit()
-    let found = staticlink.find_libc(env, arch, given.as_slice(), &mut libc, &mut why)?
+    var found = staticlink.find_libc(env, arch, given.as_slice(), &mut libc, &mut why)?
+    let has_given = given.len() > 0
     given.deinit()
+    if (not found or libc.len() == 0) and
+        not has_given and
+        not opts.check_only and
+        opts.explicit_target {
+        if opts.target is Some(raw_tg) {
+            if targetcmd.ensure_static_libc(env, raw_tg, tri.as_slice(), ds)? {
+                why.clear()
+                libc.clear()
+                found = staticlink.find_libc(env, arch, "", &mut libc, &mut why)?
+            } else {
+                return Ok(diagnostics.EMPTY)
+            }
+        }
+    }
     if not found or libc.len() == 0 {
         let m = ds.mark()
         ds.push("no LLVM-libc for `")?
@@ -3084,10 +3207,10 @@ pub fn libcrypto_names(env: &Env, arch: []u8, libc: []u8, out: &mut staticlink.S
     Ok()
 }
 
-/// `[build] link_args` of the program's charmi.toml and its dependencies',
-/// then the `--link-arg` flags (D-337, D-424), as NUL words.
+/// `[build] link_args` (plus any `[targets."TRIPLE"].link_args`) of the program's
+/// charmi.toml and its dependencies', then the `--link-arg` flags (D-337, D-424), as NUL words.
 pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
-    package_link_args_of(res, ds, out)?
+    package_link_args_for(res, opts.target, ds, out)?
     for a in opts.link_args { word(out, a)? }
     Ok()
 }
@@ -3095,11 +3218,26 @@ pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut Li
 /// The link arguments charmi.toml files give: the root's, then the
 /// dependencies' (a self-contained `-L` / `-l` / `-Wl,` flag once).
 pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+    package_link_args_for(res, None, ds, out)
+}
+
+/// Same as `package_link_args_of`, also applying `[targets."TRIPLE"]` overrides.
+pub fn package_link_args_for(
+    res: &Result,
+    target_triple: ?[]u8,
+    ds: &Diagnostics,
+    out: &mut List(u8),
+) Abort!void {
     if res.pkg_link_cached { return put(out, res.pkg_link_args.as_slice()) }
     let sp = match &res.search { Some(s) => s, None => return Ok() }
     if manifest_of(sp) is Some(m) {
         manifest_link_args(ds, m, out)?
-        csources.manifest_words(ds, m, out)?
+        if target_triple is Some(tg) {
+            if project.target_spec(ds, m, tg) is Some(ts) {
+                for t in ts.link_args.as_slice() { word(out, ds.get_text(t))? }
+            }
+        }
+        csources.manifest_words_for(ds, m, target_triple, out)?
     }
     // TEMP(8x): project.SearchPath.dependency_link_args (8f).
     var deps_args = List(u8).init(ds.alloc())
@@ -3116,7 +3254,7 @@ pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) 
             if flag and cheaders.word_in(deps_args.as_slice(), a) { continue }
             word(&mut deps_args, a)?
         }
-        csources.manifest_words(ds, m, &mut deps_args)?
+        csources.manifest_words_for(ds, m, target_triple, &mut deps_args)?
     }
     put(out, deps_args.as_slice())?
     Ok()
@@ -3867,30 +4005,7 @@ fn is_ws(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
 /// `~/.cache/charmc/wasi-sdk` (where `tools/wasi_sdk.py` installs wasi-sdk
 /// 34); false when it has no `bin/clang`.
 pub fn wasi_sdk(env: &Env, out: &mut List(u8)) Abort!bool {
-    out.clear()
-    let given = env.vars().get("CHARMI_WASI_SDK") ?? ""
-    if given.len > 0 {
-        put(out, given)?
-    } else {
-        let xdg = env.vars().get("XDG_CACHE_HOME") ?? ""
-        if xdg.len > 0 {
-            put(out, xdg)?
-        } else {
-            put(out, env.vars().get("HOME") ?? "")?
-            put(out, "/.cache")?
-        }
-        put(out, "/charmc/wasi-sdk")?
-    }
-    var cc = List(u8).init(out.alloc)
-    errdefer cc.deinit()
-    put(&mut cc, out.as_slice())?
-    put(&mut cc, "/bin/clang")?
-    let ok = match env.fs().stat(cc.as_slice()) {
-        Ok(m) => m.kind().is(fs.FileKind.File),
-        Err(_) => false,
-    }
-    cc.deinit()
-    Ok(ok)
+    targetcmd.wasi_sdk_path(env, out)
 }
 
 // Links a wasm32-wasi module with the WASI SDK's clang (which runs its
@@ -3905,6 +4020,12 @@ fn wasi_link(
 ) Abort!bool {
     var sdk = List(u8).init(ds.alloc())
     errdefer sdk.deinit()
+    if not wasi_sdk(env, &mut sdk)? {
+        if not targetcmd.ensure_wasi_sdk(env, ds)? {
+            sdk.deinit()
+            return Ok(false)
+        }
+    }
     if not wasi_sdk(env, &mut sdk)? {
         let m = ds.mark()
         ds.push("no WASI SDK to link `wasm32-wasi` with: `")?

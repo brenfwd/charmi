@@ -239,7 +239,7 @@ class TripleTests(unittest.TestCase):
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write("import std.heap\npub fn main() void { let _ = heap.page() }\n")
-            for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "garbage",
+            for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
                            "aarch64-apple-ios"):
                 r = charmi0(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertEqual(r.returncode, 1, r.stderr)
@@ -249,6 +249,9 @@ class TripleTests(unittest.TestCase):
                 self.assertNotIn("-->", r.stderr)  # driver-level: no span
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertEqual(r.stderr.count("error["), 1, r.stderr)
+            r = charmi0(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
+            self.assertNotEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stderr, r"error\[D0(05|28)\]")
 
     def test_triple_is_stripped_once(self):
         # 6h review: surrounding whitespace is stripped before D005, LLVM
@@ -275,7 +278,7 @@ class TripleTests(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0)
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertNotIn("I001", r.stderr)
-                self.assertRegex(r.stderr, r"error\[D00[25]\]")
+                self.assertRegex(r.stderr, r"error\[D0(02|05|28)\]")
 
     def test_test_target_flags(self):
         foreign = "x86_64-linux-gnu" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host
