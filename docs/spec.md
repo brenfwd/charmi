@@ -646,9 +646,9 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 
 ### 5.3 Indexing
 
-- `xs[i]` requires `i` proven in `[0, xs.len)` (`P005`). Proof sources: range analysis, or `i` having type `xs.Index`. `xs.get(i)` returns `?&T` and is always allowed.
-- `for x in xs`, `for (i, x) in xs.enumerate()`: `i` is in range by construction.
-- A `std.collections.List(T)` is indexed like its slice: `xs[i]` is `xs.as_slice()[i]`, and `xs.as_mut_slice()[i]` where it is written (`xs[i] = v`, `xs[i] += 1`) or borrowed `&mut` (D-1731).  `i < xs.len()` proves it: a call of an *accessor* (a method that only returns an integer field of its receiver, or a slice of that length, such as `len` and `as_slice`) is a copy of that field, and the fact lasts until the list may change (a `&mut` borrow of it, D-048, D-1730).  The list must be named (a local, field or dereference); a temporary list is T007.
+- `xs[i]` requires `i` proven in `[0, xs.len)` (`P005`). Proof sources: range analysis, `for i in 0..xs.len()`, `mem.index_of` (`@result_below`, so `if mem.index_of(T, s, x) is Some(k)` proves `s[k]`, `s[0..k]`, and `s[k + 1..s.len]`, D-1734/D-2220), or `i` having type `xs.Index`. `xs.get(i)` returns `?&T` and is always allowed.  Widening signed-to-unsigned `x as U` casts pass range analysis (`P008`) when `x >= 0` is proven (D-1733).
+- `for x in xs`, `for (i, x) in xs.enumerate()` (on arrays, slices, and named `std.collections.List`s, D-1732): `i` is in range by construction.
+- A `std.collections.List(T)` is indexed like its slice: `xs[i]` is `xs.as_slice()[i]`, and `xs.as_mut_slice()[i]` where it is written (`xs[i] = v`, `xs[i] += 1`) or borrowed `&mut` (D-1731).  `i < xs.len()` proves it: a call of an *accessor* (a method that only returns a field path of its receiver — including through a by-value receiver or a bounded chain of wrapper accessors — or a slice of that length, such as `List.len`, `List.as_slice`, `Deque.len`, `Str.len`, `Str.as_bytes`, `String.len`, and `String.as_bytes`) is a copy of that underlying field, and the fact lasts until the container may change (a `&mut` borrow of it, D-048, D-1730).  The container must be named (a local, field or dereference); a temporary list is T007.
 
 ```charmi
 fn total(xs: &List(u32)) u32 {
@@ -1577,22 +1577,22 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [ ] 11f. Error lifting on `?` and `return Err(e)` through `@from` on enum variants; variant constructors as function values.
 - [ ] 11g. `?` on an option in an `E!T` function through `@from(None)`.
 - [ ] 11h. `==` on payload-free enums, `?T`, slices and arrays; explicit enum discriminants.
-- [ ] 11i. String-literal patterns (phase A: the feature, D-1680, D-1681; phase B: migration).
+- [x] 11i. String-literal patterns (phase A: the feature, D-1680, D-1681; phase B: migration).
 - [ ] 11j. `pub mut` fields: write access to a linear struct's fields from other modules, granted per field.
 - [ ] 11k. `distinct` numeric types with opt-in operator sets.
 - [ ] 11l. Typed ids: distinct ids with a niche (`?Id` in 4 bytes), `Arena(T, Id)`.
 - [ ] 11m. Inferred escape analysis: per-function loan summaries used at every call site, so a slice argument that a function only reads is borrowed for the call only; `@noescape` only where no body is visible (`extern`, `dyn`, `fn` values).
 - [ ] 11n. Flow facts through `List.len()`, signed-to-unsigned casts and `try_from`; `List` indexing; proven-index iteration.
 - [ ] 11o. Disjoint-field receivers (`self: &mut Self.{a, b}`): the go/no-go measurement after 11j and 11m; the feature only if it says go.
-- [ ] 11p. Comptime toolkit: `std.meta` string and type helpers, type match, `@compile_error` as `never`, an unshadowable reflection spelling.
-- [ ] 11q. Field and type annotations readable by reflection; a reflective struct constructor; `std.wire`, declarative binary protocols (packets as annotated structs, explicit varint kinds, byte order and limits, custom wire types, framing); `std.json` field renaming.
+- [x] 11p. Comptime toolkit: `std.meta` string and type helpers, type match, `@compile_error` as `never`, an unshadowable reflection spelling.
+- [x] 11q. Field and type annotations readable by reflection; a reflective struct constructor; `std.wire`, declarative binary protocols (packets as annotated structs, explicit varint kinds, byte order and limits, custom wire types, framing); `std.json` field renaming.
 - [ ] 11r. std: linear-aware option and result helpers, scoped locking with closures, `List.find` / `position` / `resize`, `std.ascii`, one constructor name.
 - [ ] 11s. std: composite map keys, `sort_by_key` / `sort_by_ctx` (capturing closures deferred, D-1782), `meta.tag_name`, `fmt` into `List(u8)` and run-time widths.
 - [ ] 11t. std: allocating like an existing value, and `Shared(T)` for shared immutable data.
-- [ ] 11u. std: `std.cli`, an argument parser derived from structs: subcommands as enums of structs, library flag groups composed without globals, fully qualified flag names with compile-time collision warnings, typed values, flag > env > config file > default layering, generated help, man page and shell completions.
+- [x] 11u. std: `std.cli`, an argument parser derived from structs: subcommands as enums of structs, library flag groups composed without globals, fully qualified flag names with compile-time collision warnings, typed values, flag > env > config file > default layering, generated help, man page and shell completions.
 - [ ] 11v. Docs and the re-study: the Rust mapping in `docs/llm.md`, `docs/idioms.md` without resolved "Awkward today" notes, counts after Phase 11.
 - [ ] 11w. Strings and printing: string literals coerce to `Str`, one method naming table across `[]u8` / `Str` / `String`, `==` and string patterns on every string type, one-line printing (`io.println`, a static `write_to`), `.len` on every container.
-- [ ] 11x. Closures and inference: closure parameter and result types from the expected `fn` type, an optional empty capture list, inferred error sets for closures, and a comptime type parameter inferred from a `T` / `&T` argument.
+- [x] 11x. Closures and inference: closure parameter and result types from the expected `fn` type, an optional empty capture list, inferred error sets for closures, and a comptime type parameter inferred from a `T` / `&T` argument.
 - [ ] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.
 - [ ] 11z. Network demos on `std.wire` and `std.pipe`: minimal HTTP/1.1, WebSocket and DNS servers and a port of the protobuf example, proving the two modules fit protocols other than Minecraft's.
 
@@ -1606,10 +1606,10 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 - [ ] 12c. The `charmi` command (charmc's binary under the language's name, D-2018): `--version`, `new`, `init`, `help`, `target/<profile>/`, `[package] edition` (part 1, D-2019); `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `--json` (docs/checklists/phase12c-charmi-command.md); part 2 `add` / `remove` / `tree` / `update` / `clean` (D-2020..D-2022); part 3 status lines, `--json` (build, check, run, `--version`), `build/bin/charmi` on PATH, `~/.cache/charmi`, per-command usage (D-2023, `tree --json` D-2026; the gate open).
 - [ ] 12d. Profiles (`[profile.dev]`, `[profile.release]`, custom ones with `inherits`, `--release`, `--profile`, `-O1`, `-O3`) instead of flags (D-2027; docs/checklists/phase12d-profiles.md).
 - [x] 12e. Workspaces: several packages with one lock, one cache and one build directory.
-- [ ] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
+- [x] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
 - [ ] 12g. Git dependencies by semver tag with minimal version selection, one major version per build, the repository URL as identity (reverse-DNS form for flags and audit) used through short local names, `vendor`, `--locked`.
 - [ ] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts.
-- [ ] 12i. Runners: `watch`, `bench` blocks, more of `test` (docs/checklists/phase12i-watch-bench.md, D-2066).  Unit 1: `charmi watch [CMD ARGS...]` repeats `check` (the default), `build`, `run`, `test` or `fmt` when a file under the package's directory changes (not `target/`, `.git/`, hidden or editors' temporary files); a run starts after 100 ms without changes; a change cancels a `run` / `test` in progress (the program too) and restarts it; polling, at most 1% of a core (D-2067, D-2068).
+- [x] 12i. Runners: `watch`, `bench` blocks, more of `test` (docs/checklists/phase12i-watch-bench.md, D-2066).  Unit 1: `charmi watch [CMD ARGS...]` repeats `check` (the default), `build`, `run`, `test` or `fmt` when a file under the package's directory changes (not `target/`, `.git/`, hidden or editors' temporary files); a run starts after 100 ms without changes; a change cancels a `run` / `test` in progress (the program too) and restarts it; polling, at most 1% of a core (D-2067, D-2068).
 - [ ] 12j. Fuzz blocks with reflection-derived inputs; `target list|add` and static-by-default Linux cross builds.
 - [ ] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests (unit 1: the package's and std's site, Markdown, cross-links, search, `--open`, doc examples in `charmi test`; D-2082, D-2083; docs/checklists/phase12k-doc.md).
 - [ ] 12m. Scale and affected-only work (docs/checklists/phase12m-scale-affected.md, D-2094..D-2097). Unit 1: `build|check|test --affected[=REV]` and `charmi query members|deps|rdeps|why|affected` over the conservative package graph (charmc/src/affected.charmi); parallel package builds, the check fast path, sparse checkouts and input-log precision follow.
