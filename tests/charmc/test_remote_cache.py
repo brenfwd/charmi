@@ -74,7 +74,35 @@ class Store(http.server.BaseHTTPRequestHandler):
     def _auth(self) -> None:
         self.server.seen.append((self.command, self.path, self.headers.get("Authorization")))
 
+    def _overlap(self, kind: str) -> None:
+        """Counts this request as in flight; while the server's ``gate[kind]``
+        is not used up, holds it until a second one of the kind is in flight
+        too (an event, capped at 30 s only so that a serial client fails the
+        test instead of hanging it)."""
+        s = self.server
+        with s.lock:
+            s.inflight[kind] += 1
+            s.peak[kind] = max(s.peak[kind], s.inflight[kind])
+            if s.inflight[kind] >= 2:
+                s.met[kind].set()
+            gated = s.gate[kind] > 0
+            if gated:
+                s.gate[kind] -= 1
+        if gated:
+            s.met[kind].wait(30)
+
+    def _done(self, kind: str) -> None:
+        with self.server.lock:
+            self.server.inflight[kind] -= 1
+
     def do_GET(self) -> None:
+        self._overlap("GET")
+        try:
+            self._get()
+        finally:
+            self._done("GET")
+
+    def _get(self) -> None:
         self._auth()
         if self.server.fail:
             self.send_response(getattr(self.server, "fail_code", 500))
@@ -98,9 +126,22 @@ class Store(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_PUT(self) -> None:
+        self._overlap("PUT")
+        try:
+            self._put()
+        finally:
+            self._done("PUT")
+
+    def _put(self) -> None:
         self._auth()
         n = int(self.headers.get("Content-Length", "0"))
-        self.server.blobs[self.path] = self.rfile.read(n)
+        body = self.rfile.read(n)
+        if self.server.fail_put and self.server.fail_put in self.path:
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.server.blobs[self.path] = body
         self.send_response(201)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -112,6 +153,12 @@ class Server:
         self.httpd.blobs = {}
         self.httpd.seen = []
         self.httpd.fail = False
+        self.httpd.fail_put = ""
+        self.httpd.lock = threading.Lock()
+        self.httpd.inflight = {"GET": 0, "PUT": 0}
+        self.httpd.peak = {"GET": 0, "PUT": 0}
+        self.httpd.gate = {"GET": 0, "PUT": 0}
+        self.httpd.met = {"GET": threading.Event(), "PUT": threading.Event()}
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/cache"
@@ -310,6 +357,24 @@ class FileRemote(RemoteCase):
         # Without a remote and no record: no line.
         st = self.run_on(self.a, os.path.join(self.tmp, "fresh-xdg"), {}, ["cache", "stats"])
         self.assertNotIn("remote:", st.stdout.decode())
+
+    def test_the_journal_is_sent_and_removed(self) -> None:
+        self.write_remote()
+        pending = os.path.join(self.xa, "charmi", "remote-pending")
+        self.assertEqual([f for f in os.listdir(pending)] if os.path.isdir(pending) else [], [])
+        for key, data in remote_entries(self.remote).items():
+            ns, name = key.split("/")
+            self.assertEqual(local_entry(self.xa, ns, name.removesuffix(".entry")), data, key)
+        st = self.run_on(self.a, self.xa, {"CHARMI_REMOTE_CACHE": self.url}, ["cache", "stats"])
+        up = [l for l in st.stdout.decode().splitlines() if l.startswith("remote: ")]
+        self.assertEqual(len(up), 1, st.stdout.decode())
+        self.assertNotRegex(up[0], r" 0 bytes up,")
+
+    def test_without_write_nothing_is_queued(self) -> None:
+        p = self.run_on(self.a, self.xa, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertFalse(os.path.exists(os.path.join(self.xa, "charmi", "remote-pending")))
+        self.assertEqual(remote_entries(self.remote), {})
 
     def test_concurrent_writers_leave_whole_entries(self) -> None:
         c = make_package(os.path.join(self.tmp, "c"))
@@ -623,6 +688,60 @@ class HttpRemote(RemoteCase):
         puts = [p for m, p, _a in self.server.httpd.seen if m == "PUT"]
         self.assertFalse([p for p in puts if "/obj/" in p], puts)
         self.assertTrue([p for p in puts if "/build/" in p], puts)
+
+    def test_uploads_run_side_by_side(self) -> None:
+        # The first two PUTs are held until both are in flight at once: a
+        # client that sends them one after another never gets there.
+        self.server.httpd.gate["PUT"] = 2
+        self.write_remote()
+        self.assertGreaterEqual(self.server.httpd.peak["PUT"], 2)
+        blobs = self.server.httpd.blobs
+        self.assertTrue(any("/obj/" in k for k in blobs) and any("/build/" in k for k in blobs), sorted(blobs))
+
+    def test_a_cold_build_asks_for_both_build_keys_side_by_side(self) -> None:
+        # The build entry's two keys (the shared one and the one with the
+        # command's spelling) are asked together: the first two GETs are
+        # held until both are in flight.
+        self.server.httpd.gate["GET"] = 2
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        self.assertGreaterEqual(self.server.httpd.peak["GET"], 2)
+        builds = [p for m, p, _a in self.server.httpd.seen if m == "GET" and "/build/" in p]
+        self.assertEqual(len(builds), 2, builds)
+
+    def test_a_prefetched_hit_is_kept_and_verified(self) -> None:
+        self.write_remote()
+        # Both entries are there, so a reader's two requests are one hit and
+        # one miss, and the build entry is a local hit afterwards.
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        for path, data in self.server.httpd.blobs.items():
+            ns, key = path.split("/")[-2:]
+            if ns == "build":
+                self.assertEqual(local_entry(self.xb, ns, key), data, path)
+        # A flipped byte in a prefetched entry is the one warning of a bad entry.
+        for path in [k for k in self.server.httpd.blobs if "/build/" in k]:
+            b = bytearray(self.server.httpd.blobs[path])
+            b[-1] ^= 1
+            self.server.httpd.blobs[path] = bytes(b)
+        shutil.rmtree(os.path.join(self.xb, "charmi"))
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(p.stderr.decode().count("does not match its key or content hash"), 1,
+                         p.stderr.decode())
+
+    def test_one_failed_upload_of_a_batch_is_one_warning(self) -> None:
+        self.server.httpd.fail_put = "/obj/"
+        env = {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "1"}
+        p = self.run_on(self.a, self.xa, env)
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache {self.url} unavailable (HTTP 500 on upload); continuing locally\n"
+            "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
+        blobs = self.server.httpd.blobs
+        self.assertTrue(any("/build/" in k for k in blobs), sorted(blobs))
+        self.assertFalse(any("/obj/" in k for k in blobs), sorted(blobs))
 
     def test_server_error_is_one_warning_then_off(self) -> None:
         self.write_remote()

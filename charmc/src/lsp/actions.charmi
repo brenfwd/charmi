@@ -15,8 +15,11 @@ import diagnostics.Label
 import diagnostics.NONE
 import diagnostics.Severity
 import diagnostics.Span
+import diagnostics.Text
 import fmt.cli
 import fmt.diff
+import ids.ModId
+import ids.NO_MODULE
 import lsp.analysis
 import lsp.analysis.Analysis
 import lsp.documents
@@ -66,6 +69,7 @@ const LOWER_Z: u8 = 122
 const UPPER_A: u8 = 65
 const UPPER_Z: u8 = 90
 const UNDERSCORE: u8 = 95
+const COLON: u8 = 58
 const LPAREN: u8 = 40
 const RPAREN: u8 = 41
 const AMPERSAND: u8 = 38
@@ -450,6 +454,65 @@ fn drained_element(w: []u8) []u8 {
     ""
 }
 
+/// The comma that splits `Map(K, V)` in `w` into key and value (0: `w` is not a `Map`).
+fn map_comma(w: []u8) usize {
+    if not (mem.starts_with(u8, w, "Map(") and mem.ends_with(u8, w, ")")) { return 0 }
+    var depth: usize = 0
+    var i: usize = 4
+    while i +% 1 < w.len {
+        let c = byte(w, i)
+        if c == LPAREN or c == LBRACKET { depth = depth +% 1 }
+        if c == RPAREN or c == RBRACKET { depth = depth -% 1 }
+        if c == COMMA and depth == 0 { return i }
+        i = i +% 1
+    }
+    0
+}
+
+/// `s` without leading blanks.
+fn trim_front(s: []u8) []u8 {
+    var v = s
+    while v.len > 0 and byte(v, 0) == SPACE { v = v.slice(1, v.len) ?? "" }
+    v
+}
+
+/// The value type written in `w` if it is a `Map(K, V)` (`Map(u32, Buf)`:
+/// `Buf`), else "".
+fn map_value(w: []u8) []u8 {
+    let c = map_comma(w)
+    if c == 0 { return "" }
+    trim_front(w.slice(c +% 1, w.len -% 1) ?? "")
+}
+
+/// The key type written in `w` if it is a `Map(K, V)`, else "".
+fn map_key(w: []u8) []u8 { trim_front(w.slice(4, map_comma(w)) ?? "") }
+
+/// Whether `name` occurs as a whole word inside a parenthesised part of `w` (`List(Tok)`, `Map(u32, Tok)`).
+fn in_container(w: []u8, name: []u8) bool {
+    var open: usize = 0
+    while open < w.len and byte(w, open) != LPAREN { open = open +% 1 }
+    var i = open
+    while i +% name.len <= w.len {
+        if eq(w.slice(i, i +% name.len) ?? "", name) and
+            (i == 0 or not is_word_byte(byte(w, i -% 1))) and
+            (i +% name.len == w.len or not is_word_byte(byte(w, i +% name.len))) {
+            return true
+        }
+        i = i +% 1
+    }
+    false
+}
+
+/// Whether some declaration of the document writes `name` inside a container type: a generated `deinit`
+/// then also declares `DISPOSABLE`, so `push`, `insert` and `deinit` of the container accept the type.
+fn used_in_container(an: &Analysis, ix: &Index, name: []u8) bool {
+    for x in ix.defs.as_slice() {
+        if x.file != ix.file or x.type_node == NONE { continue }
+        if in_container(node_src(an, x.type_node), name) { return true }
+    }
+    false
+}
+
 /// Whether type def `t` declares `DISPOSABLE` (containers then release
 /// its values with `deinit`, spec 4.8).
 fn disposable(ix: &Index, t: u32) Abort!bool {
@@ -480,6 +543,8 @@ fn put_value_release(
     var ok = true
     let elem = drained_element(w)
     let elem_def = if elem.len > 0 { type_def_named(ix, elem) } else { NONE }
+    let val = map_value(w)
+    let val_def = if val.len > 0 { type_def_named(ix, val) } else { NONE }
     if w.len > 0 and byte(w, 0) == QUESTION {
         add(&mut call, "if ")?
         add(&mut call, name)?
@@ -494,6 +559,13 @@ fn put_value_release(
         add(&mut call, " { x.")?
         ok = put_release(an, ix, w.slice(close +% 1, w.len) ?? "", pending, &mut call)?
         add(&mut call, "() }")?
+    } else if val_def != NONE and not disposable(ix, val_def)? {
+        // A `Map` of linear values: drain it, release each value, free the marker.
+        add(&mut call, "for (_, v) in ")?
+        add(&mut call, name)?
+        add(&mut call, ".drain() { v.")?
+        ok = put_release(an, ix, val, pending, &mut call)?
+        add(&mut call, "() } |> _.free_empty()")?
     } else if elem_def != NONE and not disposable(ix, elem_def)? {
         add(&mut call, name)?
         add(&mut call, ".drain_each(")?
@@ -547,8 +619,11 @@ fn struct_deinit_body(
     while k > 0 {
         k = k - 1
         let f = at(fs.as_slice(), k)
-        if not is_linear_member(ix, f) { continue }
         let w = match ix.def(f) { Some(x) => node_src(an, x.type_node), None => "" }
+        // A map keyed by a linear type is already an error (C011): nothing to generate.
+        let key_def = if map_key(w).len > 0 { type_def_named(ix, map_key(w)) } else { NONE }
+        if key_def != NONE and own_linear_type(an, ix, key_def) { ok = false }
+        if not is_linear_member(ix, f) { continue }
         if not put_value_release(an, ix, ix.name(f), w, inner, pending, body)? { ok = false }
     }
     fs.deinit()
@@ -646,6 +721,10 @@ fn gen_deinit(
         add(&mut inner, "        ")?
         add(&mut bodies, "\n")?
         add(&mut bodies, ind)?
+        if used_in_container(an, ix, ix.name(u)) and not disposable(ix, u)? {
+            add(&mut bodies, "    pub const DISPOSABLE = true\n\n")?
+            add(&mut bodies, ind)?
+        }
         add(&mut bodies, "    pub fn deinit(self: Self) void {\n")?
         ok = if x.kind == index.K_ENUM {
             enum_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut bodies)?
@@ -1069,7 +1148,7 @@ fn struct_named(ix: &Index, name: []u8) u32 {
     var found = NONE
     var d: u32 = 0
     for x in ix.defs.as_slice() {
-        if x.kind == index.K_STRUCT and eq(ix.name(d), short) {
+        if (x.kind == index.K_STRUCT or x.kind == index.K_ENUM) and eq(ix.name(d), short) {
             if x.file == ix.file { return d }
             if found == NONE { found = d }
         }
@@ -1215,6 +1294,121 @@ fn list_fixes(an: &Analysis, text: []u8, id: u32, lo: u32, hi: u32, acts: &mut A
     let msg = an.ds.get_text(d.message)
     if eq(code, "T008") { return t008_fix(an, text, id, msg, close, acts) }
     t022_fix(text, id, msg, close, acts)
+}
+
+// ---------------------------------------------------------------------------
+// C005 interface stubs (D-2275)
+
+/// The return type of the signature `fn name(..) R` ("" for none).
+fn return_type(sig: []u8) []u8 {
+    var i: usize = 0
+    while i < sig.len and byte(sig, i) != LPAREN { i = i +% 1 }
+    var depth: usize = 0
+    while i < sig.len {
+        let c = byte(sig, i)
+        i = i +% 1
+        if c == LPAREN { depth = depth +% 1 }
+        if c == RPAREN {
+            depth = depth -% 1
+            if depth == 0 { break }
+        }
+    }
+    var r = sig.slice(i, sig.len) ?? ""
+    while r.len > 0 and byte(r, 0) == SPACE { r = r.slice(1, r.len) ?? "" }
+    r
+}
+
+/// The stub of a missing member given as the C005 note's `text`: `const N: T`
+/// becomes `const N: T = <zero>`, `fn f(..) R` gets a body returning the zero
+/// of `R` (`loop {}` where `R` has none), appended to `out`; false: the
+/// member has no stub (a constant of a type without a zero value).
+fn put_stub(text: []u8, out: &mut List(u8)) Abort!bool {
+    if not mem.starts_with(u8, text, "fn ") {
+        let ty = quoted_const_type(text)
+        let z = zero_value(ty)
+        if z.len == 0 { return Ok(false) }
+        add(out, text)?
+        add(out, " = ")?
+        add(out, z)?
+        return Ok(true)
+    }
+    let r = return_type(text)
+    add(out, text)?
+    if r.len == 0 or eq(r, "void") {
+        add(out, " {}")?
+    } else if zero_value(r).len > 0 {
+        add(out, " { ")?
+        add(out, zero_value(r))?
+        add(out, " }")?
+    } else {
+        add(out, " { loop {} }")?
+    }
+    Ok(true)
+}
+
+/// The type of the constant member `const N: T`.
+fn quoted_const_type(text: []u8) []u8 {
+    var i: usize = 0
+    while i < text.len and byte(text, i) != COLON { i = i +% 1 }
+    var t = text.slice(i +% 1, text.len) ?? ""
+    while t.len > 0 and byte(t, 0) == SPACE { t = t.slice(1, t.len) ?? "" }
+    t
+}
+
+/// C005 "`T` does not satisfy the interface `I`": "Add the missing members of
+/// `I`" writes each missing member (the notes "missing method `fn ..`" /
+/// "missing constant `const ..`") into `T`'s body with a placeholder body, the
+/// signature as the interface declares it.
+fn c005_fix(an: &Analysis, text: []u8, id: u32, acts: &mut Actions) Abort!void {
+    let msg = an.ds.get_text((*(an.ds.get(id) ?? return Ok())).message)
+    if quoted_count(msg) < 2 { return Ok() }
+    let ix = &an.ix
+    let st = struct_named(ix, quoted(msg, 0))
+    if st == NONE { return Ok() }
+    let x = *(ix.def(st) ?? return Ok())
+    let sp = an.res.ast.span(ast.NodeId { i: type_node(an, ix, st) }) ?? return Ok()
+    let close = if sp.end > 0 { sp.end - 1 } else { return Ok() }
+    if sp.file != an.file or
+        byte(text, close as usize) != RBRACE or
+        not first_on_line(text, close) {
+        return Ok()
+    }
+    var notes = List(Text).init(acts.buf.alloc)
+    errdefer notes.deinit()
+    an.ds.notes_of(id, &mut notes)?
+    let ind = indent_at(text, x.start)
+    var body = List(u8).init(acts.buf.alloc)
+    errdefer body.deinit()
+    var n: usize = 0
+    for t in notes.as_slice() {
+        let note = an.ds.get_text(t)
+        if not mem.starts_with(u8, note, "missing ") { continue }
+        let sig = quoted(note, 0)
+        var one = List(u8).init(acts.buf.alloc)
+        errdefer one.deinit()
+        if put_stub(sig, &mut one)? {
+            add(&mut body, ind)?
+            add(&mut body, "    ")?
+            add(&mut body, one.as_slice())?
+            add(&mut body, "\n")?
+            n = n +% 1
+        }
+        one.deinit()
+    }
+    if n > 0 {
+        var title = List(u8).init(acts.buf.alloc)
+        errdefer title.deinit()
+        add(&mut title, "Add the missing members of `")?
+        add(&mut title, quoted(msg, 1))?
+        add(&mut title, "` (placeholder bodies)")?
+        acts.begin_with(ActionKind.QuickFix, title.as_slice(), id, true)?
+        let at_ = line_start(text, close)
+        acts.edit(at_, at_, body.as_slice())?
+        title.deinit()
+    }
+    body.deinit()
+    notes.deinit()
+    Ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,6 +1821,148 @@ fn match_to_let_else(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Act
 }
 
 // ---------------------------------------------------------------------------
+// Refactor: `match r { Ok(v) => v, Err(e) => return Err(.V(e)) }` becomes `r?` (11f, item 5, D-2278)
+
+/// `t` without surrounding blanks and one pair of braces (`{ return x }` -> `return x`).
+fn unbraced(t: []u8) []u8 {
+    var r = t
+    loop {
+        while r.len > 0 and is_blank(byte(r, 0)) { r = r.slice(1, r.len) ?? "" }
+        while r.len > 0 and is_blank(byte(r, r.len -% 1)) { r = r.slice(0, r.len -% 1) ?? "" }
+        if r.len >= 2 and byte(r, 0) == LBRACE and byte(r, r.len -% 1) == RBRACE {
+            r = r.slice(1, r.len -% 1) ?? ""
+        } else {
+            return r
+        }
+    }
+}
+
+/// The name `x` of the pattern `<ctor>(x)` ("" if `p` is not that shape).
+fn ctor_binding(p: []u8, ctor: []u8) []u8 {
+    if not mem.starts_with(u8, p, ctor) { return "" }
+    let rest = p.slice(ctor.len, p.len) ?? ""
+    if rest.len < 3 or byte(rest, 0) != LPAREN or byte(rest, rest.len -% 1) != RPAREN { return "" }
+    let name = rest.slice(1, rest.len -% 1) ?? ""
+    for c in name { if not is_word_byte(c) { return "" } }
+    name
+}
+
+/// Whether the enum def `t` has a variant named `v` marked `@from`.
+fn has_from_variant(an: &Analysis, ix: &Index, t: u32, v: []u8) Abort!bool {
+    var vs = List(u32).init(ix.pool.alloc)
+    errdefer vs.deinit()
+    members_by_kind(ix, t, index.K_VARIANT, &mut vs)?
+    var found = false
+    let a = &an.res.ast
+    for m in vs.as_slice() {
+        if not eq(ix.name(m), v) { continue }
+        let x = *(ix.def(m) ?? continue)
+        let n = a.get(node(x.node)) ?? continue
+        let vd = match &n.kind { Kind.VariantDecl(vd) => vd, _ => continue }
+        for at in a.list(vd.attrs) {
+            let an_ = a.get(at) ?? continue
+            if &an_.kind is Kind.Attribute(attr) and eq(a.name(attr.name), "from") { found = true }
+        }
+    }
+    vs.deinit()
+    Ok(found)
+}
+
+/// The variant `V` of `Err(.V(e))` / `Err(E.V(e))` when exactly one error enum of the document has a
+/// `@from` variant of that name (`E` given: that one); false otherwise.
+fn lifts_variant(an: &Analysis, ix: &Index, ctor: []u8) Abort!bool {
+    var dot = ctor.len
+    while dot > 0 and byte(ctor, dot -% 1) != DOT { dot = dot -% 1 }
+    if dot == 0 { return Ok(false) }
+    let v = ctor.slice(dot, ctor.len) ?? ""
+    let ty = ctor.slice(0, dot -% 1) ?? ""
+    if ty.len > 0 {
+        let t = type_def_named(ix, ty)
+        return if t == NONE { Ok(false) } else { has_from_variant(an, ix, t, v) }
+    }
+    var count: u32 = 0
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if x.kind == index.K_ENUM and x.file == ix.file and has_from_variant(an, ix, d, v)? {
+            count = count +% 1
+        }
+        d = d +% 1
+    }
+    Ok(count == 1)
+}
+
+/// A two-arm `match` over a `Result` whose `Err` arm returns the error wrapped in a `@from` variant is
+/// `r?`: the same lifting, written once.  Offered only where the wrapping is by a `@from` variant; the
+/// check then confirms the edited function compiles.
+fn match_to_try(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abort!void {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node(i)
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let m = match &n.kind { Kind.Match(m) => m, _ => continue }
+        let sp = n.span
+        if sp.file != an.file or sp.start > hi or sp.end < lo or m.origin != 0 { continue }
+        let arms = a.list(m.arms)
+        if arms.len != 2 { continue }
+        var ok_arm: usize = 2
+        var err_arm: usize = 2
+        var v: []u8 = ""
+        var e: []u8 = ""
+        var k: usize = 0
+        while k < 2 {
+            let (p, _) = arm_of(a, arms[k]) ?? break
+            let pt = span_text(an, text, node(p)) ?? break
+            if ctor_binding(pt, "Ok").len > 0 {
+                ok_arm = k
+                v = ctor_binding(pt, "Ok")
+            }
+            if ctor_binding(pt, "Err").len > 0 {
+                err_arm = k
+                e = ctor_binding(pt, "Err")
+            }
+            k = k +% 1
+        }
+        if ok_arm == 2 or err_arm == 2 { continue }
+        let (_, ob) = arm_of(a, arms[ok_arm]) ?? continue
+        let (_, eb) = arm_of(a, arms[err_arm]) ?? continue
+        let ok_body = unbraced(span_text(an, text, node(ob)) ?? continue)
+        let err_body = unbraced(span_text(an, text, node(eb)) ?? continue)
+        if not eq(ok_body, v) or not mem.starts_with(u8, err_body, "return Err(") { continue }
+        // `return Err(<ctor>(e))`
+        let inner = err_body.slice(11, err_body.len) ?? continue
+        if not mem.ends_with(u8, inner, "))") { continue }
+        let call = inner.slice(0, inner.len -% 2) ?? continue
+        if not mem.ends_with(u8, call, e) { continue }
+        let ctor_end = call.len -% e.len
+        if ctor_end < 2 or byte(call, ctor_end -% 1) != LPAREN { continue }
+        let ctor = call.slice(0, ctor_end -% 1) ?? continue
+        if not lifts_variant(an, &an.ix, ctor)? { continue }
+        let sp_scrut = span_text(an, text, node(m.scrutinee.i)) ?? continue
+        let scrut_kind_ok = match &(a.get(node(m.scrutinee.i)) ?? continue).kind {
+            Kind.Call(_) => true,
+            Kind.Field(_) => true,
+            Kind.Index(_) => true,
+            _ => plain_operand(sp_scrut),
+        }
+        if not scrut_kind_ok or has_comment(text, sp.start, sp.end) { continue }
+        var r = List(u8).init(acts.buf.alloc)
+        errdefer r.deinit()
+        add(&mut r, sp_scrut)?
+        add(&mut r, "?")?
+        acts.begin(
+            ActionKind.Generate,
+            "Replace `match` with `?` (the `@from` variant lifts the error)",
+            NONE,
+        )?
+        acts.edit(sp.start, sp.end, r.as_slice())?
+        r.deinit()
+    }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
 // N001: "Import `m.X`" (D-1865)
 
 fn exportable(k: &resolve.SymKind) bool {
@@ -1640,22 +1976,23 @@ fn exportable(k: &resolve.SymKind) bool {
 
 /// The one module the analysis loaded, other than the document's, that
 /// declares a `pub` fn, type or const named `name` (NONE: none, or several).
-fn sole_exporter(an: &Analysis, name: []u8) u32 {
+fn sole_exporter(an: &Analysis, name: []u8) ModId {
     let sc = &an.res.scope
-    let own: u32 = an.res.entry ?? NONE
-    var found = NONE
-    var m: u32 = 0
-    while (m as usize) < sc.mods.len() {
+    let own = an.res.entry ?? NO_MODULE
+    var found = NO_MODULE
+    var i: u32 = 0
+    while (i as usize) < sc.mods.len() {
+        let m = ModId.from(i)
         if m != own and
             sc.lookup(m, name) is Some(sid) and
             sc.sym(sid) is Some(x) and
             x.module == m and
             x.is_pub and
             exportable(&x.kind) {
-            if found != NONE { return NONE }
+            if found != NO_MODULE { return NO_MODULE }
             found = m
         }
-        m = m +% 1
+        i = i +% 1
     }
     found
 }
@@ -2006,6 +2343,10 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
             }
             continue
         }
+        if eq(code, "C005") {
+            if d.span.start <= hi and d.span.end >= lo { c005_fix(an, text, id, acts)? }
+            continue
+        }
         if eq(code, "T008") or eq(code, "T022") {
             list_fixes(an, text, id, lo, hi, acts)?
             continue
@@ -2029,6 +2370,7 @@ fn collect(an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Actions) Abor
     match_to_is(an, text, lo, hi, acts)?
     eql_to_eq(an, text, lo, hi, acts)?
     match_to_let_else(an, text, lo, hi, acts)?
+    match_to_try(an, text, lo, hi, acts)?
     errdefer_to_defer(an, text, lo, hi, acts)?
     let t = type_without_release(an, &an.ix, lo, hi)?
     let e0 = acts.edits.len()

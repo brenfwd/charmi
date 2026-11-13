@@ -417,14 +417,95 @@ fn load_in(env: &Env, rs: &remotecache.Settings, ns: []u8, key: []u8, out: &mut 
         not remotecache.fetch(env, rs, root.as_slice(), ns, key, &mut data) {
         return false
     }
-    if not open_entry(ns, key, data.as_slice(), out) {
-        remotecache.bad_entry(env, rs, root.as_slice(), ns, key)
+    adopt(env, rs, root.as_slice(), ns, key, data.as_slice(), p.as_slice(), out)
+}
+
+// The remote's bytes `data` for entry `key` of `ns`, to be kept at `p`: the
+// payload into `out` when they verify (and kept here, byte for byte, so the
+// next compile is a local hit), else the command's warning and false.
+fn adopt(
+    env: &Env,
+    rs: &remotecache.Settings,
+    root: []u8,
+    ns: []u8,
+    key: []u8,
+    data: []u8,
+    p: []u8,
+    out: &mut List(u8),
+) bool {
+    if not open_entry(ns, key, data, out) {
+        remotecache.bad_entry(env, rs, root, ns, key)
         return false
     }
-    // Kept here, byte for byte (the next compile is a local hit).
-    make_entry_dirs(p.as_slice(), key)
-    let _ = write_atomic(env, p.as_slice(), data.as_slice(), "")
+    make_entry_dirs(p, key)
+    let _ = write_atomic(env, p, data, "")
     true
+}
+
+/// Fetches the entries of `wants` (`[ns, key, ns, key, ...]`) that this
+/// cache lacks from the remote cache side by side, and keeps those that
+/// verify, so the loads that follow are local hits (D-2256).  Silent about
+/// a miss; a bad entry or a failure is warned like a `load`'s.
+pub fn prefetch(env: &Env, rs: &remotecache.Settings, wants: [][]u8) void {
+    if rs.off or remotecache.url(env, rs).len == 0 { return }
+    var root = List(u8).init(env.allocator())
+    defer root.deinit()
+    if root_dir(env, &mut root).is_err() { return }
+    var need = List([]u8).init(env.allocator())
+    defer need.deinit()
+    var k: usize = 0
+    while k +% 1 < wants.len {
+        let ns = wants.get(k) ?? break
+        let key = wants.get(k +% 1) ?? break
+        k = k +% 2
+        var p = List(u8).init(env.allocator())
+        defer p.deinit()
+        if not active(env, *ns) or entry_path(env, *ns, *key, &mut p).is_err() { continue }
+        if env.fs().stat(p.as_slice()).is_ok() { continue }
+        if need.push(*ns).is_err() or need.push(*key).is_err() { return }
+    }
+    if need.len() == 0 { return }
+    var got = List(u8).init(env.allocator())
+    defer got.deinit()
+    remotecache.fetch_many(env, rs, root.as_slice(), need.as_slice(), &mut got)
+    var at: usize = 0
+    k = 0
+    while k +% 1 < need.len() {
+        let ns = need.get(k) ?? break
+        let key = need.get(k +% 1) ?? break
+        k = k +% 2
+        let n = record_len(got.as_slice(), at)
+        at = at +% remotecache.RECORD_LEN
+        let body = got.as_slice().slice(at, at +% n) ?? break
+        at = at +% n
+        if n == 0 { continue }
+        var p = List(u8).init(env.allocator())
+        defer p.deinit()
+        var payload = List(u8).init(env.allocator())
+        defer payload.deinit()
+        if entry_path(env, *ns, *key, &mut p).is_err() { continue }
+        let _ = adopt(env, rs, root.as_slice(), *ns, *key, body, p.as_slice(), &mut payload)
+    }
+}
+
+// The length that the record at `at` of `fetch_many`'s output starts with.
+fn record_len(d: []u8, at: usize) usize {
+    var n: usize = 0
+    var i: usize = remotecache.RECORD_LEN
+    while i > 0 {
+        i = i -% 1
+        n = (n << 8) | (byte(d, at +% i) as usize)
+    }
+    n
+}
+
+/// Sends the entries this command queued for the remote cache (when
+/// writes are on), side by side: a compile calls it when it is done.
+pub fn flush_uploads(env: &Env, rs: &remotecache.Settings) void {
+    if rs.off or env_disabled(env) { return }
+    var root = List(u8).init(env.allocator())
+    defer root.deinit()
+    if root_dir(env, &mut root).is_ok() { remotecache.flush(env, rs, root.as_slice()) }
 }
 
 /// The payload of `data` appended to `out`, when `data` is a whole entry of

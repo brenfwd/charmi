@@ -3418,6 +3418,11 @@ charmi.toml, so its bytes depend on how deep the checkout is.  `build --variants
 `--cache-twice` builds one case in 16 (`--cache-twice-remote N`) also with a writer and a reader of a `file://`
 remote, each with an empty local cache.
 
+Unit 3 (D-2255, D-2256): `remotecache.upload` only appends to `<cache>/remote-pending/<pid>-<nonce>`;
+`buildcache.flush_uploads` (end of `driver.compile_file_tests` and of `build --variants`) sends the journal side by
+side (one `curl --parallel --parallel-immediate`; a `file://` remote entry by entry).  `buildcache.prefetch` fetches
+the `build` entry's two keys together (`remotecache.fetch_many`, downloads land in `<cache>/remote-tmp`).
+
 ### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 
 `CHARMI_PHASE_TIMES=<file>` (charmc/src/phases.charmi, wired into the driver by D-1870): `driver.compile_file_tests`

@@ -1,0 +1,134 @@
+// Phase 11y item 8 (D-1841, D-2280): switching a byte layer on mid-stream.  For every switch point N of a
+// six-frame stream (frames before N plain, the rest ciphered by a counter XOR) the reader holds the WHOLE stream in
+// its read-ahead and enables the cipher after reading frame N-1: every frame decodes, because byte layers run only
+// up to the frame being cut.  Then the stream in two pieces cut at every byte (the cipher enabled after frame 2).
+// (`NotAtBoundary` guards a byte layer that has already deciphered part of a frame; `next` decodes a frame whole or
+// not at all, so the state is not reachable between calls; D-2280.)
+// expect-output:
+// switch after 0: ok
+// switch after 1: ok
+// switch after 2: ok
+// switch after 3: ok
+// switch after 4: ok
+// switch after 5: ok
+// every cut: ok
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+// A byte layer: XOR with a counter (a stand-in for a stream cipher).
+pub const Xor = struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "xor"
+    pub key: u8,
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
+        for k in 0..buf.len {
+            buf[k] = buf[k] ^ self.key
+            self.key = self.key +% 1
+        }
+        Ok()
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
+        self.decode_in_place(buf)
+    }
+}
+
+const Link = pipe.Stack(
+    struct {
+        pub cipher: pipe.Switch(Xor),
+        pub framing: pipe.Framed(MC, FRAME),
+    },
+)
+
+const WORDS: [6][]u8 = ["f0", "f1", "f2", "f3", "f4", "f5"]
+
+fn word(k: usize) []u8 {
+    match WORDS.get(k) {
+        Some(x) => *x,
+        None => "",
+    }
+}
+
+// The wire: frames before `at` plain, the rest ciphered.
+fn wire(tx: &mut Link, at: usize) !void {
+    for k in 0..WORDS.len {
+        if k == at { tx.enable(Xor { key: 5 })? }
+        tx.write_frame(word(k))?
+    }
+    Ok()
+}
+
+// Reads what the stream holds from frame `k` on, enabling the cipher once frame `at - 1` was read; returns the
+// next frame number and whether every frame was the expected one.
+fn read_some(rx: &mut Link, at: usize, start: usize, good: &mut bool) !usize {
+    var k = start
+    loop {
+        match rx.next()? {
+            Some(f) => {
+                if f != word(k) { *good = false }
+                k = k +% 1
+                if k == at { rx.enable(Xor { key: 5 })? }
+            },
+            None => return Ok(k),
+        }
+    }
+}
+
+fn run(w: dyn io.Writer) !void {
+    for at in 0..WORDS.len {
+        var tx = Link.init(heap.page())
+        defer tx.deinit()
+        wire(&mut tx, at)?
+        var rx = Link.init(heap.page())
+        defer rx.deinit()
+        rx.feed(tx.output())?
+        if at == 0 { rx.enable(Xor { key: 5 })? }
+        var good = true
+        let n = read_some(&mut rx, at, 0, &mut good)?
+        fmt(
+            "switch after {}: {}\n",
+            at,
+            if good and n == WORDS.len { "ok" } else { "WRONG" },
+        ).write_to(w)?
+    }
+
+    // Two feeds cut at every byte; the cipher is enabled after frame 2.
+    var tx = Link.init(heap.page())
+    defer tx.deinit()
+    wire(&mut tx, 3)?
+    let stream = tx.output()
+    var good = true
+    for cut in 0..(stream.len +% 1) {
+        var rx = Link.init(heap.page())
+        defer rx.deinit()
+        rx.feed(stream.slice(0, cut) ?? "")?
+        let k = read_some(&mut rx, 3, 0, &mut good)?
+        rx.feed(stream.slice(cut, stream.len) ?? "")?
+        let n = read_some(&mut rx, 3, k, &mut good)?
+        if n != WORDS.len { good = false }
+    }
+    fmt("every cut: {}\n", if good { "ok" } else { "WRONG" }).write_to(w)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}

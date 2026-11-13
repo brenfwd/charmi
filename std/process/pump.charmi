@@ -1,0 +1,322 @@
+// std.process.pump: read both pipes of a child process (git's, for charmc's package fetches) without either
+// filling while the other is read, with a time limit and an output cap (decisions D-2170, D-2285).  It lives in std
+// so that a program importing std.process.pump builds for wasm32-wasi, where std.event does not exist: a user
+// module may not import std.event there (D005), std itself may, and the poller branch is not compiled.
+
+import std.collections.List
+import std.env.Env
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
+import std.fs.Dir
+import std.heap
+import std.io.IoError
+import std.mem
+import std.process
+import std.target
+import std.testing
+import std.time.Duration
+import std.time.Instant
+
+/// Reads the child's output into `out`; false when it printed more than `out_max` (the rest is dropped).
+fn drain_out(r: &mut process.ChildStdout, out_max: usize, out: &mut List(u8)) bool {
+    var buf: [8192]u8 = [0u8] ** 8192
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return true }
+        if n == 0 { return true }
+        let s: []u8 = &buf
+        if out.len() +% n > out_max { return false }
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return true }
+    }
+}
+
+fn drain_err(r: &mut process.ChildStderr, out: &mut List(u8)) {
+    var buf: [8192]u8 = [0u8] ** 8192
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
+        if n == 0 { return }
+        let s: []u8 = &buf
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+    }
+}
+
+/// Ends the child (and, when it leads a group, everything it started).
+fn stop(child: &mut process.Child, grouped: bool) void {
+    if grouped {
+        let _ = child.kill_group()
+    } else {
+        let _ = child.kill()
+    }
+}
+
+/// Token of each pipe in `pump`'s poller.
+const TOKEN_OUT: u64 = 1
+const TOKEN_ERR: u64 = 2
+
+/// How `pump` ended.
+pub const Pumped = struct {
+    pub too_big: bool,
+    pub timed_out: bool,
+    /// The watched directory passed its size cap (D-2260).
+    pub too_large: bool,
+}
+
+/// A size limit on what the child writes (D-2260): the regular files directly in `dir` may not pass `cap` bytes in
+/// all (0: no limit).  `pump` looks at the directory every `SAMPLE_MS` ms while the child runs (a sample rate, never
+/// a deadline); git's fetch writes its incoming pack there and prints nothing with --quiet.
+pub const Watch = struct {
+    pub dir: []u8,
+    pub cap: u64,
+}
+
+pub const NO_WATCH: Watch = Watch { dir: "", cap: 0 }
+const SAMPLE_MS: u64 = 250
+
+/// The bytes of the regular files directly in `dir`.
+fn dir_bytes(env: &Env, dir: []u8) u64 {
+    var total: u64 = 0
+    var d = match Dir.open(env.fs(), dir) {
+        Ok(d) => d,
+        Err(_) => return 0,
+    }
+    var path = List(u8).init(heap.page())
+    defer path.deinit()
+    loop {
+        let e = match d.next() {
+            Ok(Some(e)) => e,
+            _ => break,
+        }
+        path.clear()
+        if path.extend_from_slice(dir).is_err() { break }
+        if not mem.ends_with(u8, dir, "/") and path.push(47).is_err() { break }
+        if path.extend_from_slice(e.name()).is_err() { break }
+        if env.fs().stat(path.as_slice()) is Ok(m) { total = total +% m.size() }
+    }
+    let _ = d.close()
+    total
+}
+
+/// Seconds left of `limit` since `start` (None: none, the limit is up).
+fn time_left(env: &Env, start: Instant, limit: u64) ?Duration {
+    let spent = env.clock().now().since(start) ?? return Some(Duration.from_secs(limit))
+    let total = Duration.from_secs(limit)
+    if spent.as_nanos() >= total.as_nanos() { return None }
+    let ms = u64.try_from((total.as_nanos() -% spent.as_nanos()) / 1000000) ?? limit *% 1000
+    Some(Duration.from_millis(ms +% 1))
+}
+
+/// Reads the child's two pipes together until both end (`out` gets standard output, at most `out_max` bytes,
+/// `err` standard error), so that neither fills while the other is read.  After `limit` s (0: no limit) the child
+/// is killed.  The pipes are closed when it returns.  A target without a poller (WASI preview 1) reads one pipe
+/// after the other, without a limit.
+pub fn pump(
+    env: &Env,
+    child: &mut process.Child,
+    grouped: bool,
+    o: process.ChildStdout,
+    e: process.ChildStderr,
+    limit: u64,
+    out_max: usize,
+    watch: Watch,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) Pumped {
+    var so = o
+    var se = e
+    var res = Pumped { too_big: false, timed_out: false, too_large: false }
+    comptime if target.is_wasm32() {
+        if not drain_out(&mut so, out_max, out) { res.too_big = true }
+        drain_err(&mut se, err)
+        let _ = so.close()
+        let _ = se.close()
+        return res
+    }
+    match Poller.init() {
+        Err(_) => {
+            // No poller: read one pipe after the other, without a limit.
+            if not drain_out(&mut so, out_max, out) { res.too_big = true }
+            drain_err(&mut se, err)
+        },
+        Ok(pl) => {
+            var poller = pl
+            let regs = poller
+                .register(process.ChildStdout, &so, TOKEN_OUT, Interest.READABLE)
+                .is_ok() and
+                poller.register(process.ChildStderr, &se, TOKEN_ERR, Interest.READABLE).is_ok()
+            if not regs {
+                if not drain_out(&mut so, out_max, out) { res.too_big = true }
+                drain_err(&mut se, err)
+            } else {
+                pump_ready(
+                    env,
+                    child,
+                    grouped,
+                    &mut poller,
+                    &mut so,
+                    &mut se,
+                    limit,
+                    out_max,
+                    watch,
+                    out,
+                    err,
+                    &mut res,
+                )
+            }
+            poller.close()
+        },
+    }
+    let _ = so.close()
+    let _ = se.close()
+    res
+}
+
+fn pump_ready(
+    env: &Env,
+    child: &mut process.Child,
+    grouped: bool,
+    poller: &mut Poller,
+    so: &mut process.ChildStdout,
+    se: &mut process.ChildStderr,
+    limit: u64,
+    out_max: usize,
+    watch: Watch,
+    out: &mut List(u8),
+    err: &mut List(u8),
+    res: &mut Pumped,
+) void {
+    let start = env.clock().now()
+    var open_out = true
+    var open_err = true
+    var buf: [8192]u8 = [0u8] ** 8192
+    var evs = Events(4).new()
+    while open_out or open_err {
+        var wait: ?Duration = None
+        if limit != 0 {
+            wait = time_left(env, start, limit)
+            if wait.is_none() {
+                stop(child, grouped)
+                res.timed_out = true
+                return
+            }
+        }
+        if watch.cap != 0 {
+            // Wake at least every SAMPLE_MS to look at the size of what the child wrote.
+            let tick = Duration.from_millis(SAMPLE_MS)
+            wait = match wait {
+                Some(w) => if w.as_nanos() < tick.as_nanos() { Some(w) } else { Some(tick) },
+                None => Some(tick),
+            }
+        }
+        if poller.poll(4, &mut evs, wait).is_err() { return }
+        if watch.cap != 0 and dir_bytes(env, watch.dir) > watch.cap {
+            stop(child, grouped)
+            res.too_large = true
+            return
+        }
+        var it = evs.iter()
+        loop {
+            let ev = it.next() ?? break
+            if ev.token == TOKEN_OUT and open_out {
+                let n = match so.read(&mut buf) { Ok(n) => n, Err(_) => 0 }
+                let chunk: []u8 = &buf
+                if n == 0 {
+                    open_out = false
+                    let _ = poller.deregister(process.ChildStdout, so)
+                } else if out.len() +% n > out_max {
+                    // Nobody reads standard output any more: stop the child rather than wait for it to block.
+                    res.too_big = true
+                    stop(child, grouped)
+                    return
+                } else if out.extend_from_slice(chunk.slice(0, n) ?? "").is_err() {
+                    stop(child, grouped)
+                    return
+                }
+            } else if ev.token == TOKEN_ERR and open_err {
+                let n = match se.read(&mut buf) { Ok(n) => n, Err(_) => 0 }
+                let chunk: []u8 = &buf
+                if n == 0 or err.extend_from_slice(chunk.slice(0, n) ?? "").is_err() {
+                    open_err = false
+                    let _ = poller.deregister(process.ChildStderr, se)
+                }
+            }
+        }
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+/// Runs `script` under `sh -c` with both pipes and pumps it; the exit status is waited for.
+fn run_script(
+    env: &Env,
+    script: []u8,
+    limit: u64,
+    out_max: usize,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) !Pumped {
+    var argv = List([]u8).init(heap.page())
+    defer argv.deinit()
+    argv.push("sh")?
+    argv.push("-c")?
+    argv.push(script)?
+    var c = process.Command.new(argv.as_slice())
+    c.stdin = process.Stdio.Null
+    c.stdout = process.Stdio.Pipe
+    c.stderr = process.Stdio.Pipe
+    c.new_group = true
+    var child = env.spawner().spawn(heap.page(), &c)?
+    var res = Pumped { too_big: false, timed_out: false, too_large: false }
+    match (child.take_stdout(), child.take_stderr()) {
+        (Some(o), Some(e)) => {
+            res = pump(env, &mut child, true, o, e, limit, out_max, NO_WATCH, out, err)
+        },
+        (Some(o), None) => { let _ = o.close() },
+        (None, Some(e)) => { let _ = e.close() },
+        (None, None) => {},
+    }
+    let _ = child.wait()
+    Ok(res)
+}
+
+test "both pipes are read, each more than a pipe holds" (env: Env) {
+    defer env.finish()
+    // 200 KB on stderr first (the child blocks unless stderr is drained while stdout waits), then on stdout.
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    var err = List(u8).init(heap.page())
+    defer err.deinit()
+    let p = run_script(
+        &env,
+        "head -c 200000 /dev/zero | tr '\\0' 'e' >&2; head -c 100000 /dev/zero | tr '\\0' 'o'",
+        0,
+        1000000,
+        &mut out,
+        &mut err,
+    )?
+    testing.expect(not p.too_big and not p.timed_out)?
+    testing.expect_eq(usize, 100000, out.len())?
+    testing.expect_eq(usize, 200000, err.len())?
+}
+
+test "output beyond the cap stops the child" (env: Env) {
+    defer env.finish()
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    var err = List(u8).init(heap.page())
+    defer err.deinit()
+    let p = run_script(&env, "exec yes", 0, 1000, &mut out, &mut err)?
+    testing.expect(p.too_big)?
+    testing.expect(not p.timed_out)?
+    testing.expect(out.len() <= 1000)?
+}
+
+test "the time limit stops a child that does not finish" (env: Env) {
+    defer env.finish()
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    var err = List(u8).init(heap.page())
+    defer err.deinit()
+    let p = run_script(&env, "echo hi; exec sleep 3600", 1, 1000, &mut out, &mut err)?
+    testing.expect(p.timed_out)?
+    testing.expect(not p.too_big)?
+}

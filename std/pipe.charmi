@@ -323,13 +323,18 @@ pub fn Codec(comptime proto: wire.Protocol) type {
 // -- scanning framers (phase 11y unit 6, D-2192) -----------------------------------
 //
 // A framer that finds frame boundaries by looking at the bytes instead of reading a
-// length prefix.  It declares `SCAN = true`, the static fns `scan(data, max, skip, work)`
-// (`skip`: bytes of `data` an earlier call scanned without finding a frame, so a rescan
-// resumes there; `work` counts the positions it compares) and
-// `check(body, max)`, `TERMINATOR` (the bytes written after a body) and `DGRAM`, and,
-// like `Framed`, `PROTO`, `FRAMING` (only `max` is read) and `PREFIX_MAX` (the longest
-// run of bytes around a body: `TERMINATOR.len`, 4 for datagrams).  Such a framer is the
-// stack's first layer: finding a boundary needs the bytes as the transport sent them.
+// length prefix.  It declares `LEVEL = .Framer`, `NAME`, `SCAN = true` and the static fns
+//   `scan(data: []u8, limit: usize, skip: usize, work: &mut u64) Reject!?Found`
+//     `data` is all the bytes not yet cut, `limit` the frame size cap; `skip`: bytes of
+//     `data` an earlier call scanned without finding a frame, so a rescan resumes there;
+//     `work` counts the positions it compares.  `Ok(None)` = more bytes needed;
+//     `Err(Reject.TooLarge(Limit { value, max }))` = refuse as soon as the header says so;
+//   `check(body: []u8, limit: usize) Reject!void` (a body about to be written),
+// and the constants `TERMINATOR` (the bytes written after a body), `DGRAM`, and, like
+// `Framed`, `PROTO`, `FRAMING` (only `max` is read) and `PREFIX_MAX` (the longest run of
+// bytes around a body: `TERMINATOR.len`, 4 for datagrams).  Such a framer is the stack's
+// first layer: finding a boundary needs the bytes as the transport sent them.  A complete
+// example (MQTT: a type byte and a varint length, `head: 0`) is tests/run/pipe_scan_mqtt.
 
 /// Where the next frame is at the front of the read-ahead: `head` bytes of
 /// framing, `body` bytes of frame, `tail` bytes of framing.
@@ -1236,20 +1241,22 @@ fn check_levels(comptime L: type, comptime j: usize, comptime framer: usize) voi
             )
         } else if is_level(L.fields[j].ty, Level.Messages) and
             not is_codec(L.fields[j].ty) and
+            codec_at(L) >= L.fields.len {
+            comptime @compile_error_at(
+                L.fields[j],
+                text.fmt(
+                    "layer `{}` (`{}`) is a message layer, but the stack has no `pipe.Codec`: message layers work on the messages a codec decodes from the frames\nhelp: add `pub codec: pipe.Codec(proto)` before it, or drop the layer and parse the frames by hand (`link.next()` gives each frame's bytes, `link.write_frame(body)` sends one)",
+                    (L.fields[j].name, L.fields[j].ty),
+                ),
+            )
+        } else if is_level(L.fields[j].ty, Level.Messages) and
+            not is_codec(L.fields[j].ty) and
             j < codec_at(L) {
             comptime @compile_error_at(
                 L.fields[j],
                 text.fmt(
-                    "layer `{}` (`{}`) is a message layer; it must come after the codec `{}` (a message layer rewrites or watches the messages the codec makes), or the stack has no `pipe.Codec(proto)`",
-                    (
-                        L.fields[j].name,
-                        L.fields[j].ty,
-                        L.fields[if codec_at(L) < L.fields.len {
-                            codec_at(L)
-                        } else {
-                            framer
-                        }].name,
-                    ),
+                    "layer `{}` (`{}`) is a message layer; it must come after the codec `{}` (a message layer rewrites or watches the messages the codec makes)",
+                    (L.fields[j].name, L.fields[j].ty, L.fields[codec_at(L)].name),
                 ),
             )
         } else if is_level(L.fields[j].ty, Level.Frames) and j > codec_at(L) {
@@ -1452,6 +1459,8 @@ pub fn Stack(comptime L: type) type {
         /// The read-ahead bound: the framer's `max`, its longest prefix and
         /// `READ_CHUNK`.
         pub const BUFFER_MAX: usize = BUFFER_MAX
+        /// True when the framer is `pipe.Datagrams`.
+        pub const DATAGRAMS: bool = DGRAM
 
         /// The stack with every layer's `init()` (switches off).
         pub fn init(alloc: mem.Allocator) Self {
@@ -1904,7 +1913,9 @@ pub fn Stack(comptime L: type) type {
 
         /// Encodes `body` as one frame through every layer (frame layers
         /// highest first, the framer, byte layers highest first) and appends
-        /// it to the output.  On an error nothing is appended.
+        /// it to the output.  On an error nothing is appended.  `body` must not
+        /// be a frame from this stack's `next` (a view of its read-ahead, B001):
+        /// copy it first (an echo or relay).
         pub fn write_frame(self: &mut Self, body: []u8) Error!void {
             comptime if FRAME_LAYERS == 0 {
                 let start = self.out.mark()
@@ -2030,12 +2041,23 @@ pub fn Stack(comptime L: type) type {
         }
 
         /// Moves the output into `peer`'s read-ahead (two stacks in one
-        /// process: tests, an in-memory pair).  On an error nothing is moved.
-        pub fn drain_to(self: &mut Self, peer: &mut Self) Error!void {
-            comptime if DGRAM { self.drain_datagrams(peer) } else { self.drain_stream(peer) }
+        /// process: tests, an in-memory pair).  `peer` is any stack of the
+        /// same kind (stream or datagram): a client and a server stack with
+        /// different layers link up.  On an error nothing is moved.
+        pub fn drain_to(self: &mut Self, comptime Peer: type, peer: &mut Peer) Error!void {
+            comptime if Peer.DATAGRAMS != DGRAM {
+                @compile_error(
+                    "`drain_to` links two stacks of the same kind: a datagram stack (`pipe.Datagrams`) to a datagram stack, a stream stack to a stream stack",
+                )
+            }
+            comptime if DGRAM {
+                self.drain_datagrams(Peer, peer)
+            } else {
+                self.drain_stream(Peer, peer)
+            }
         }
 
-        fn drain_stream(self: &mut Self, peer: &mut Self) Error!void {
+        fn drain_stream(self: &mut Self, comptime Peer: type, peer: &mut Peer) Error!void {
             let n = self.out.mark()
             peer.feed(self.out.as_slice())?
             self.consume_output(n)
@@ -2043,7 +2065,7 @@ pub fn Stack(comptime L: type) type {
         }
 
         // One datagram at a time: the boundaries are the messages.
-        fn drain_datagrams(self: &mut Self, peer: &mut Self) Error!void {
+        fn drain_datagrams(self: &mut Self, comptime Peer: type, peer: &mut Peer) Error!void {
             // A datagram the peer refuses stays here (nothing of it is taken).
             loop {
                 let n = match self.head_datagram() {

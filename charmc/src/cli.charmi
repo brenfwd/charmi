@@ -414,6 +414,9 @@ fn trimmed(argv: &List([]u8), r: Arg) Arg {
     Arg { i: r.i, from: from, to: from +% (u32.try_from(hi -% lo) ?? 0) }
 }
 
+/// The bytes of a `--target` value with the short aliases (`aarch64-linux`, D-2271) expanded.
+fn target_val(argv: &List([]u8), r: Arg) []u8 { targets.expand_alias(val(argv, r)) }
+
 fn empty(r: Arg) bool { r.to <= r.from }
 
 fn needs_value(ds: &mut Diagnostics, flag: []u8) Abort!Parsed {
@@ -1020,7 +1023,7 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
         Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
     }
     if a.target is Some(t) {
-        let tv = val(argv, t)
+        let tv = target_val(argv, t)
         if a.static_given and not a.static_on and targets_static(tv) {
             return usage3(
                 ds,
@@ -1143,7 +1146,7 @@ fn resolve_target_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abo
     }
     var err = List(u8).init(ds.alloc())
     defer err.deinit()
-    let tg = match a.target { Some(t) => val(argv, t), None => "" }
+    let tg = match a.target { Some(t) => target_val(argv, t), None => "" }
     let cpu = match a.cpu { Some(t) => val(argv, t), None => "" }
     let feats = match a.target_features { Some(t) => val(argv, t), None => "" }
     let got = targets.resolve_target(&mut ds.pool, tg, cpu, feats, &mut err)?
@@ -1173,6 +1176,17 @@ fn target_runs_here(triple: []u8) bool {
     let t = targets.parse_triple(triple)
     let h = targets.parse_triple(targets.host_triple_guess())
     t.arch != targets.NO_ARCH and t.os == h.os
+}
+
+/// The emulator that runs `triple`'s programs on this host: `qemu-<arch>` for another architecture of the
+/// same OS (D-2272), "" when the host runs them itself or nothing can.
+fn emulator_for(triple: []u8) []u8 {
+    let t = targets.parse_triple(triple)
+    let h = targets.parse_triple(targets.host_triple_guess())
+    if t.os != targets.LINUX or h.os != targets.LINUX or t.arch == h.arch { return "" }
+    if t.arch == targets.AARCH64 { return "qemu-aarch64" }
+    if t.arch == targets.X86_64 { return "qemu-x86_64" }
+    ""
 }
 
 // A given flag value that is empty (`--stdlib=`).
@@ -1292,7 +1306,7 @@ fn check_test_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!P
         return usage(ds, "`--emit-deps` is not valid with `test` (use `build` or `check`)")
     }
     if a.target is Some(t) {
-        let tv = val(argv, t)
+        let tv = target_val(argv, t)
         if not a.no_run and not target_runs_here(tv) {
             let m = ds.mark()
             ds.push("`--target ")?
@@ -1495,7 +1509,8 @@ fn run_cmd(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
                 }
                 return buildcache.cache_main(env, rest)
             },
-            "fetch" | "update" => return deps.main(env, ds, first, rest),
+            "fetch" => return deps.main(env, ds, first, rest),
+            "update" => return pkgcmd.update(env, ds, rest),
             _ => {},
         }
         let q: []u8 = if first == "cache" {
@@ -2592,6 +2607,7 @@ fn flags_to_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) v
     // `--no-cache` (spec 8.7); `CHARMI_NO_CACHE=1` is buildcache's.
     opts.use_cache = not a.no_cache
     opts.remote = remote_settings(a)
+    if a.no_cache { opts.remote.off = true }
     opts.stop_after = a.stop_after
     if a.leak_check {
         opts.leak_check = if a.leak_all { project.LeakCheck.All } else { project.LeakCheck.On }
@@ -2613,7 +2629,7 @@ fn flags_to_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) v
     match a.llvm_libc { Some(t) => { opts.llvm_libc = Some(val(argv, t)) }, None => {} }
     match a.openssl { Some(t) => { opts.openssl = Some(val(argv, t)) }, None => {} }
     match a.package_cache { Some(t) => { opts.package_cache = Some(val(argv, t)) }, None => {} }
-    match a.target { Some(t) => { opts.target = Some(val(argv, t)) }, None => {} }
+    match a.target { Some(t) => { opts.target = Some(target_val(argv, t)) }, None => {} }
     match a.stdlib { Some(t) => { opts.stdlib = Some(val(argv, t)) }, None => {} }
     opts.features = a.features.as_slice()
     opts.no_default_features = a.no_default_features
@@ -2706,7 +2722,7 @@ fn target_path(
     add_or(out, profile_of(a))?
     add_or(out, "/")?
     if a.target is Some(t) {
-        add_or(out, val(argv, t))?
+        add_or(out, target_val(argv, t))?
         add_or(out, "/")?
     }
     add_or(out, name)
@@ -2861,12 +2877,34 @@ fn cmd_run(
     }
     // A wasm32-wasi module runs under a WASI runtime (D-1947).
     let wasi = match a.target {
-        Some(t) => targets.parse_triple(val(argv, t)).os == targets.WASI,
+        Some(t) => targets.parse_triple(target_val(argv, t)).os == targets.WASI,
         None => false,
     }
     var runner = List([]u8).init(ds.alloc())
     defer runner.deinit()
     if wasi { driver.wasm_runner(env, &mut runner)? }
+    let emu: []u8 = match a.target { Some(t) => emulator_for(target_val(argv, t)), None => "" }
+    if emu.len > 0 {
+        if driver.which(env, emu) {
+            runner.push(emu)?
+        } else {
+            let tv = match a.target { Some(t) => target_val(argv, t), None => "" }
+            let m = ds.mark()
+            ds.push("cannot run `")?
+            ds.push(tv)?
+            ds.push("` programs on this host: `")?
+            ds.push(emu)?
+            ds.push("` is not on PATH")?
+            let msg = ds.since(m)
+            let h = ds.text(
+                "install qemu-user (for example `apt install qemu-user`), or use `charmi build --target` and run the program elsewhere",
+            )?
+            let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+            ds.set_help(id, h)
+            ds.render(short, &mut out.stderr)?
+            return Ok(2)
+        }
+    }
     var tmp = List(u8).init(ds.alloc())
     defer tmp.deinit()
     if not driver.make_temp_dir(env, "charmc-run-", &mut tmp) { return Err(Abort.Internal) }
@@ -3191,7 +3229,7 @@ fn cmd_test(
     opts.test_runner = true
     opts.bench = is(a, "bench")
     flags_to_options(argv, a, &mut opts)
-    match a.target { Some(x) => { opts.target = Some(val(argv, x)) }, None => {} }
+    match a.target { Some(x) => { opts.target = Some(target_val(argv, x)) }, None => {} }
     match a.stdlib { Some(x) => { opts.stdlib = Some(val(argv, x)) }, None => {} }
     opts.link_args = las.as_slice()
     var sps = List([]u8).init(ds.alloc())
