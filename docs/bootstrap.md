@@ -205,7 +205,7 @@ Stage 1 is the seed's commit, so the seed has to compile only its own source; wh
 building HEAD, which the rule of "The chain" guarantees: `charmc/` and `std/` use only what the seed's commit
 accepts, and a new construct refreshes the seed (D-1953).  The seed must fit wasm32's 4 GiB while it compiles
 itself: from charmc-seed-41 until D-1964 it did not (docs/backlog.md "wasmswitch"), and the route built the chain's
-links after 1c6d0a11.  The seed of a49cc68a (refreshed in wave 11; stage 0 under bootstrap/wasm.c passes, so it fits; the figure below is the 16989ce1 seed's, not re-measured) compiles the same way.  The seed of 16989ce1 (D-1953) compiles itself in 2,835 MiB of linear memory (576 MiB of it stack; the allocator's
+links after 1c6d0a11.  The seed of 1465e894 (refreshed after wave 14; stage 0 under bootstrap/wasm.c passes, so it fits; the figure below is the 16989ce1 seed's, not re-measured) compiles the same way.  The seed of 16989ce1 (D-1953) compiles itself in 2,835 MiB of linear memory (576 MiB of it stack; the allocator's
 peak 1,748 MiB, at the end of `lower`): 1.2 GiB to spare.  Refresh it from master (phase A's
 commit `A`, "The chain"):
 
