@@ -18,6 +18,7 @@ const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 209715
 const Link = pipe.Stack(
     struct {
         pub framing: pipe.Framed(MC, FRAME),
+        pub crc: pipe.Crc32,
         pub compress: pipe.Zlib,
     },
 )
@@ -59,6 +60,7 @@ class PipeStackHoverTest(unittest.TestCase):
     def test_layers_by_level(self) -> None:
         text = self.hover("Link =")
         self.assertIn("stack layers, lowest first:", text)
+        self.assertIn("`crc`: frames layer `std.pipe.Crc32`", text)
         self.assertIn("`compress`: frames layer `std.pipe.Zlib`", text)
         self.assertIn("`framing`: framer layer `std.pipe.Framed(", text)
 

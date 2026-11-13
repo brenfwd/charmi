@@ -1284,6 +1284,10 @@ it and `link.enable(pipe.Zlib { threshold: 256, inflate_max: 8 * MiB })?` when t
 `inflate_max` + 1.  Both compress at zlib's fast level 1 and allocate a decoder per compressed frame (a kept decoder
 needs linear layers: unit 4).
 
+**Checksums.**  `pipe.Crc32` is a frame layer (`LEVEL = .Frames`, `init()`) that appends a 4-byte big-endian
+CRC-32/ISO-HDLC trailer (`std.hash.crc32`) on write and verifies and strips it on read (under 4 bytes is `TooSmall`;
+a bad checksum is `Invalid`).
+
 **Message layers.**  After the codec, any number of message layers see each message as the type the application
 reads or writes (`link.read(In)` / `link.write(P, &p)`; a write sees a copy): `pipe.Translate(E).new(on_read,
 on_write)` rewrites the messages of type `E` (two `fn(&mut E) pipe.Reject!void`; other types pass), `pipe.Tap(S)` shows each message as debug
