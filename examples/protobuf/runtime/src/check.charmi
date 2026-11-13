@@ -5,17 +5,17 @@
 // field types by protobuf's scoping rule (innermost scope first); checks duplicate
 // names and numbers, `reserved`, proto3's enum rules; finds recursive messages (their
 // singular self-references are boxed).
-
 import parse
 import schema
+import schema.BytePool
 import schema.Fail
 import schema.Label
+import schema.Pool
 import schema.Pos
 import schema.Schema
 import schema.Syntax
 import schema.Text
 import schema.Type
-import std.collections.List
 import std.mem
 import std.testing
 
@@ -98,8 +98,6 @@ pub fn check(s: &mut Schema) Fail!void {
     Ok()
 }
 
-// The scope a message or enum declared in `file` under `parent` lives in: the
-// parent's full name, else the file's package.
 fn scope_of(s: &Schema, file: u32, parent: ?u32) (Text, Text) {
     if parent is Some(p) and s.messages.get(p as usize) is Some(m) { return (m.full, m.path) }
     match s.files.get(file as usize) {
@@ -114,7 +112,7 @@ fn name_types(s: &mut Schema) Fail!void {
         let (full_scope, path_scope) = scope_of(s, m.file, m.parent)
         let full = s.join(full_scope, b'.', m.name)?
         let path = s.join(path_scope, b'.', m.name)?
-        if s.messages_mut().get_mut(i) is Some(r) {
+        if s.messages.get_mut(i) is Some(r) {
             r.full = full
             r.path = path
         }
@@ -124,12 +122,11 @@ fn name_types(s: &mut Schema) Fail!void {
         let (full_scope, path_scope) = scope_of(s, e.file, e.parent)
         let full = s.join(full_scope, b'.', e.name)?
         let path = s.join(path_scope, b'.', e.name)?
-        if s.enums_mut().get_mut(i) is Some(r) {
+        if s.enums.get_mut(i) is Some(r) {
             r.full = full
             r.path = path
         }
     }
-    // One definition per fully qualified name.
     let nm = s.messages.len()
     let ne = s.enums.len()
     for i in 0..(nm +% ne) {
@@ -144,7 +141,6 @@ fn name_types(s: &mut Schema) Fail!void {
     Ok()
 }
 
-// Message `i`, or enum `i - nm`: its full name and position.
 fn type_at(s: &Schema, i: usize, nm: usize) (Text, Pos) {
     if i < nm {
         if s.messages.get(i) is Some(m) { return (m.full, m.pos) }
@@ -154,32 +150,27 @@ fn type_at(s: &Schema, i: usize, nm: usize) (Text, Pos) {
     (Text.EMPTY, Pos { file: 0, line: 0, col: 0 })
 }
 
-// `PHONE_TYPE_MOBILE` in `PhoneType` -> `Mobile`: the enum's name as a prefix is
-// dropped when every value has it, then each `_`-separated word is capitalised.
 fn name_values(s: &mut Schema) Fail!void {
-    var buf = List(u8).init(s.files.alloc)
-    errdefer buf.deinit()
-    var prefix = List(u8).init(s.files.alloc)
-    errdefer prefix.deinit()
+    var buf = BytePool(128).init()
+    var prefix = BytePool(128).init()
     for e in 0..s.enums.len() {
         let en = *(s.enums.get(e) ?? return Err(.Invalid))
         let id = e.truncate(u32)
         let syntax = file_syntax(s, en.file)
-        // The prefix: `PhoneType` -> `PHONE_TYPE_`.
         prefix.clear()
-        screaming(s.get(en.name), &mut prefix).map_err(schema.oom)?
-        prefix.push(b'_').map_err(schema.oom)?
+        screaming(s.get(en.name), &mut prefix)?
+        prefix.push(b'_')?
         var strip = true
         var first: ?schema.Value = None
         var count: u32 = 0
-        for v in s.values.iter() {
+        for v in s.values.as_slice() {
             if v.en != id { continue }
             count = count +% 1
             let name = s.get(v.name)
             if not mem.starts_with(u8, name, prefix.as_slice()) or name.len <= prefix.len() {
                 strip = false
             }
-            if first is None { first = Some(*v) }
+            if first is None { first = Some(v) }
         }
         if first is Some(v) and syntax is .Proto3 and v.number != 0 {
             return Err(
@@ -196,7 +187,6 @@ fn name_values(s: &mut Schema) Fail!void {
         for i in 0..s.values.len() {
             let v = *(s.values.get(i) ?? return Err(.Invalid))
             if v.en != id { continue }
-            // A number an earlier value of this enum already has.
             var alias = false
             for j in 0..i {
                 if s.values.get(j) is Some(w) and w.en == id and w.number == v.number {
@@ -218,22 +208,19 @@ fn name_values(s: &mut Schema) Fail!void {
             let name = s.get(v.name)
             let rest = if strip { name.slice(prefix.len(), name.len) ?? name } else { name }
             if rest.len > 0 and rest[0] >= b'0' and rest[0] <= b'9' {
-                pascal(name, &mut buf).map_err(schema.oom)?
+                pascal(name, &mut buf)?
             } else {
-                pascal(rest, &mut buf).map_err(schema.oom)?
+                pascal(rest, &mut buf)?
             }
-            if buf.as_slice() == "Unrecognized" { buf.push(b'_').map_err(schema.oom)? }
-            // Two names may become one variant (`FOO_BAR`, `FOOBAR`): keep them apart.
-            while variant_taken(s, id, i, buf.as_slice()) { buf.push(b'_').map_err(schema.oom)? }
+            if buf.as_slice() == "Unrecognized" { buf.push(b'_')? }
+            while variant_taken(s, id, i, buf.as_slice()) { buf.push(b'_')? }
             let t = s.add(buf.as_slice())?
-            if s.values_mut().get_mut(i) is Some(r) {
+            if s.values.get_mut(i) is Some(r) {
                 r.variant = t
                 r.alias = alias
             }
         }
     }
-    prefix.deinit()
-    buf.deinit()
     Ok()
 }
 
@@ -257,7 +244,7 @@ fn file_syntax(s: &Schema, file: u32) Syntax {
 }
 
 /// `PhoneType` -> `PHONE_TYPE`.
-pub fn screaming(name: []u8, out: &mut List(u8)) mem.AllocError!void {
+pub fn screaming(name: []u8, out: &mut BytePool(128)) Fail!void {
     for (i, c) in name.enumerate() {
         let upper = c >= b'A' and c <= b'Z'
         if upper and i > 0 { out.push(b'_')? }
@@ -267,7 +254,7 @@ pub fn screaming(name: []u8, out: &mut List(u8)) mem.AllocError!void {
 }
 
 /// `MOBILE_PHONE` -> `MobilePhone`; `mobilePhone` -> `MobilePhone`.
-pub fn pascal(name: []u8, out: &mut List(u8)) mem.AllocError!void {
+pub fn pascal(name: []u8, out: &mut BytePool(128)) Fail!void {
     var all_upper = true
     for c in name { if c >= b'a' and c <= b'z' { all_upper = false } }
     var start = true
@@ -289,17 +276,15 @@ pub fn pascal(name: []u8, out: &mut List(u8)) mem.AllocError!void {
     Ok()
 }
 
-// Charmi names of fields and oneofs; duplicate names and numbers; `reserved`.
 fn name_fields(s: &mut Schema) Fail!void {
-    var buf = List(u8).init(s.files.alloc)
-    errdefer buf.deinit()
+    var buf = BytePool(128).init()
     for i in 0..s.fields.len() {
         let f = *(s.fields.get(i) ?? return Err(.Invalid))
         buf.clear()
-        buf.extend_from_slice(s.get(f.name)).map_err(schema.oom)?
-        if taken(buf.as_slice()) { buf.push(b'_').map_err(schema.oom)? }
+        buf.extend_from_slice(s.get(f.name))?
+        if taken(buf.as_slice()) { buf.push(b'_')? }
         let ident = s.add(buf.as_slice())?
-        if s.fields_mut().get_mut(i) is Some(r) { r.ident = ident }
+        if s.fields.get_mut(i) is Some(r) { r.ident = ident }
         for j in 0..i {
             let g = *(s.fields.get(j) ?? return Err(.Invalid))
             if g.msg != f.msg { continue }
@@ -320,7 +305,7 @@ fn name_fields(s: &mut Schema) Fail!void {
                 )
             }
         }
-        for r in s.reserved.iter() {
+        for r in s.reserved.as_slice() {
             if r.msg != f.msg { continue }
             let hit = if r.name.is_empty() {
                 f.number >= r.lo and f.number <= r.hi
@@ -337,33 +322,28 @@ fn name_fields(s: &mut Schema) Fail!void {
     for i in 0..s.oneofs.len() {
         let o = *(s.oneofs.get(i) ?? return Err(.Invalid))
         buf.clear()
-        pascal(s.get(o.name), &mut buf).map_err(schema.oom)?
-        // The oneof's enum lives beside the message's nested types: keep clear of them.
+        pascal(s.get(o.name), &mut buf)?
         while nested_name(s, o.msg, buf.as_slice()) {
-            buf.extend_from_slice("Case").map_err(schema.oom)?
+            buf.extend_from_slice("Case")?
         }
         let ident = s.add(buf.as_slice())?
-        if s.oneofs_mut().get_mut(i) is Some(r) { r.ident = ident }
+        if s.oneofs.get_mut(i) is Some(r) { r.ident = ident }
     }
-    buf.deinit()
     Ok()
 }
 
 fn nested_name(s: &Schema, msg: u32, name: []u8) bool {
-    for m in s.messages.iter() {
+    for m in s.messages.as_slice() {
         if m.parent is Some(p) and p == msg and mem.eql(u8, s.get(m.name), name) { return true }
     }
-    for e in s.enums.iter() {
+    for e in s.enums.as_slice() {
         if e.parent is Some(p) and p == msg and mem.eql(u8, s.get(e.name), name) { return true }
     }
     false
 }
 
-// Field types written as names: protobuf looks a name up in the field's message,
-// then each enclosing scope outwards (`.a.B` is absolute).
 fn resolve(s: &mut Schema) Fail!void {
-    var cand = List(u8).init(s.files.alloc)
-    errdefer cand.deinit()
+    var cand = BytePool(256).init()
     for i in 0..s.fields.len() {
         let f = *(s.fields.get(i) ?? return Err(.Invalid))
         if not (f.ty is .Named) { continue }
@@ -373,33 +353,27 @@ fn resolve(s: &mut Schema) Fail!void {
         if mem.starts_with(u8, name, ".") {
             found = lookup(s, name.slice(1, name.len) ?? "")
         } else {
-            // Scopes: the message's full name, then each shorter prefix, then "".
             var scope = s.get(m.full).len
             loop {
                 cand.clear()
                 let full = s.get(m.full)
-                cand.extend_from_slice(full.slice(0, scope) ?? "").map_err(schema.oom)?
-                if scope > 0 { cand.push(b'.').map_err(schema.oom)? }
-                cand.extend_from_slice(s.get(f.type_name)).map_err(schema.oom)?
+                cand.extend_from_slice(full.slice(0, scope) ?? "")?
+                if scope > 0 { cand.push(b'.')? }
+                cand.extend_from_slice(s.get(f.type_name))?
                 found = lookup(s, cand.as_slice())
                 if found is Some(_) or scope == 0 { break }
-                // Back to the previous `.`.
                 let full2 = s.get(m.full)
                 var k = scope
                 while k > 0 {
-                    k -= 1
+                    k = k -% 1
                     if full2.get(k) is Some(c) and *c == b'.' { break }
                 }
                 scope = k
             }
         }
         let ty = found ?? return Err(s.fail_text(f.pos, "unknown type `", "", f.type_name, "`"))
-        if f.key is Some(_) and ty is .Enum(_) {
-            // Map values of enum type are allowed; nothing to check.
-        }
-        if s.fields_mut().get_mut(i) is Some(r) { r.ty = ty }
+        if s.fields.get_mut(i) is Some(r) { r.ty = ty }
     }
-    cand.deinit()
     Ok()
 }
 
@@ -413,63 +387,59 @@ fn lookup(s: &Schema, full: []u8) ?Type {
     None
 }
 
-// The message a field holds (as a value, a list element, a map value or a oneof
-// member).
-fn target(f: &schema.Field) ?u32 {
+fn target(f: schema.Field) ?u32 {
     match f.ty {
         .Message(t) => Some(t),
         _ => None,
     }
 }
 
-// A message is recursive when it can reach itself through message fields; a singular
-// field (or oneof member) whose type reaches back to its own message is boxed.
 fn find_recursion(s: &mut Schema) Fail!void {
     let n = s.messages.len()
-    var stack = List(u32).init(s.files.alloc)
-    errdefer stack.deinit()
-    var seen = List(bool).init(s.files.alloc)
-    errdefer seen.deinit()
     for m in 0..n {
-        let rec = reaches(s, m.truncate(u32), m.truncate(u32), &mut stack, &mut seen)?
-        if s.messages_mut().get_mut(m) is Some(r) { r.recursive = rec }
+        let rec = reaches(s, m.truncate(u32), m.truncate(u32))?
+        if s.messages.get_mut(m) is Some(r) { r.recursive = rec }
     }
     for i in 0..s.fields.len() {
         let f = *(s.fields.get(i) ?? return Err(.Invalid))
         if f.label is .Repeated { continue }
-        let t = target(&f) ?? continue
-        let back = t == f.msg or reaches(s, t, f.msg, &mut stack, &mut seen)?
-        if s.fields_mut().get_mut(i) is Some(r) { r.boxed = back }
+        let t = target(f) ?? continue
+        let back = t == f.msg or reaches(s, t, f.msg)?
+        if s.fields.get_mut(i) is Some(r) { r.boxed = back }
     }
-    seen.deinit()
-    stack.deinit()
     Ok()
 }
 
-// Whether `to` is reachable from `from` in one or more steps (a work list, no recursion).
-fn reaches(s: &Schema, from: u32, to: u32, stack: &mut List(u32), seen: &mut List(bool)) Fail!bool {
-    stack.clear()
-    seen.clear()
-    for _ in 0..s.messages.len() { seen.push(false).map_err(schema.oom)? }
-    stack.push(from).map_err(schema.oom)?
-    loop {
-        let cur = stack.pop() ?? break
-        for f in s.fields.iter() {
+fn reaches(s: &Schema, from: u32, to: u32) Fail!bool {
+    var stack: [32]u32 = [0u32] ** 32
+    var slen: usize = 0
+    var seen: [32]bool = [false] ** 32
+    stack[0] = from
+    slen = 1
+    while slen > 0 {
+        slen = slen -% 1
+        if slen >= 32 { return Err(.OutOfMemory) }
+        let cur = stack[slen]
+        for f in s.fields.as_slice() {
             if f.msg != cur { continue }
             let t = target(f) ?? continue
             if t == to { return Ok(true) }
-            if seen.get_mut(t as usize) is Some(flag) and not *flag {
-                *flag = true
-                stack.push(t).map_err(schema.oom)?
+            let ti = t as usize
+            if ti < 32 {
+                if not seen[ti] {
+                    seen[ti] = true
+                    if slen >= 32 { return Err(.OutOfMemory) }
+                    stack[slen] = t
+                    slen = slen +% 1
+                }
             }
         }
     }
     Ok(false)
 }
 
-test "names: enum prefixes and Pascal case" (alloc: mem.Allocator) {
-    var out = List(u8).init(alloc)
-    errdefer out.deinit()
+test "names: enum prefixes and Pascal case" {
+    var out = BytePool(128).init()
     screaming("PhoneType", &mut out)?
     testing.expect_eq([]u8, "PHONE_TYPE", out.as_slice())?
     out.clear()
@@ -481,15 +451,13 @@ test "names: enum prefixes and Pascal case" (alloc: mem.Allocator) {
     out.clear()
     pascal("camelCase", &mut out)?
     testing.expect_eq([]u8, "CamelCase", out.as_slice())?
-    out.deinit()
     testing.expect(taken("type"))?
     testing.expect(taken("unknown"))?
     testing.expect(not taken("name"))?
 }
 
-test "a schema: nested types resolve, recursion is found" (alloc: mem.Allocator) {
-    var s = Schema.init(alloc)
-    errdefer s.deinit()
+test "a schema: nested types resolve, recursion is found" {
+    var s = Schema.init()
     let path = s.add("t.proto")?
     let file = s.add_file(schema.File { path, stem: path, package_: Text.EMPTY, syntax: .Proto3 })?
     let text = s.add(
@@ -506,17 +474,14 @@ test "a schema: nested types resolve, recursion is found" (alloc: mem.Allocator)
     testing.expect(not leaf.boxed)?
     let next = *(s.fields.get(2) ?? return Err(testing.fail("no next")))
     testing.expect(next.boxed)?
-    s.deinit()
 }
 
-test "a schema error has a position" (alloc: mem.Allocator) {
-    var s = Schema.init(alloc)
-    errdefer s.deinit()
+test "a schema error has a position" {
+    var s = Schema.init()
     let path = s.add("bad.proto")?
     let file = s.add_file(schema.File { path, stem: path, package_: Text.EMPTY, syntax: .Proto3 })?
     let text = s.add("syntax = \"proto3\";\nmessage M {\n  Missing m = 1;\n}\n")?
     parse.parse_file(&mut s, file, text)?
     testing.expect(check(&mut s) is Err(.Invalid))?
     testing.expect_eq([]u8, "bad.proto:3:3: error: unknown type `Missing`", s.error.as_bytes())?
-    s.deinit()
 }

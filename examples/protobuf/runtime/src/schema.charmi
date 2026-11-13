@@ -1,15 +1,16 @@
-// schema: the parsed .proto files, as plain records in arenas.
+// schema: the parsed .proto files, as plain records in fixed-capacity pools.
 //
 // Records refer to each other by index (`msg: u32`) and to their text by `Text`
-// handles into one byte pool, so every record is plain data (idioms L5, D5) and the
-// parser, the checker and the emitter share them without borrowing each other.
-
-import std.collections.List
+// handles into one byte pool, so every record is plain free data (idioms L5, D5)
+// and the parser, the checker and the macro emitter share them at compile time and
+// in tests without heap allocation or borrowing each other.
 import std.mem
-import std.mem.AllocError
-import std.mem.Allocator
-import std.str.String
-import std.str.fmt
+
+/// Maximum bytes in the schema's text pool.
+pub const POOL_CAP: usize = 16384
+
+/// Maximum bytes in the formatted diagnostic string.
+pub const ERR_CAP: usize = 512
 
 /// A piece of text in the schema's pool.
 pub const Text = struct {
@@ -27,6 +28,8 @@ pub const Pos = struct {
     pub file: u32,
     pub line: u32,
     pub col: u32,
+
+    pub const EMPTY: Pos = Pos { file: 0, line: 0, col: 0 }
 }
 
 /// The scalar value types (protobuf.dev/programming-guides/proto3#scalar).
@@ -130,6 +133,13 @@ pub const File = struct {
     /// The `package` line ("" without one).
     pub package_: Text,
     pub syntax: Syntax,
+
+    pub const EMPTY: File = File {
+        path: Text.EMPTY,
+        stem: Text.EMPTY,
+        package_: Text.EMPTY,
+        syntax: .Proto3,
+    }
 }
 
 pub const Import = struct {
@@ -138,6 +148,13 @@ pub const Import = struct {
     pub pos: Pos,
     /// The imported file, once loaded.
     pub target: ?u32,
+
+    pub const EMPTY: Import = Import {
+        from: 0,
+        path: Text.EMPTY,
+        pos: Pos.EMPTY,
+        target: None,
+    }
 }
 
 pub const Message = struct {
@@ -152,6 +169,17 @@ pub const Message = struct {
     pub pos: Pos,
     /// The message can contain itself (its decode and encode recurse).
     pub recursive: bool,
+
+    pub const EMPTY: Message = Message {
+        file: 0,
+        parent: None,
+        name: Text.EMPTY,
+        full: Text.EMPTY,
+        path: Text.EMPTY,
+        doc: Text.EMPTY,
+        pos: Pos.EMPTY,
+        recursive: false,
+    }
 }
 
 pub const Field = struct {
@@ -173,6 +201,22 @@ pub const Field = struct {
     pub pos: Pos,
     /// A singular message field whose type contains this message: held in a `Box`.
     pub boxed: bool,
+
+    pub const EMPTY: Field = Field {
+        msg: 0,
+        name: Text.EMPTY,
+        ident: Text.EMPTY,
+        number: 0,
+        label: .Implicit,
+        ty: .Named,
+        type_name: Text.EMPTY,
+        key: None,
+        oneof: None,
+        packed: None,
+        doc: Text.EMPTY,
+        pos: Pos.EMPTY,
+        boxed: false,
+    }
 }
 
 pub const Oneof = struct {
@@ -182,6 +226,14 @@ pub const Oneof = struct {
     pub ident: Text,
     pub doc: Text,
     pub pos: Pos,
+
+    pub const EMPTY: Oneof = Oneof {
+        msg: 0,
+        name: Text.EMPTY,
+        ident: Text.EMPTY,
+        doc: Text.EMPTY,
+        pos: Pos.EMPTY,
+    }
 }
 
 pub const Enum = struct {
@@ -194,6 +246,17 @@ pub const Enum = struct {
     pub pos: Pos,
     /// `option allow_alias = true;`: two names may share a number.
     pub allow_alias: bool,
+
+    pub const EMPTY: Enum = Enum {
+        file: 0,
+        parent: None,
+        name: Text.EMPTY,
+        full: Text.EMPTY,
+        path: Text.EMPTY,
+        doc: Text.EMPTY,
+        pos: Pos.EMPTY,
+        allow_alias: false,
+    }
 }
 
 pub const Value = struct {
@@ -206,6 +269,16 @@ pub const Value = struct {
     pub pos: Pos,
     /// A second name for a number an earlier value has (`allow_alias`): no variant.
     pub alias: bool,
+
+    pub const EMPTY: Value = Value {
+        en: 0,
+        name: Text.EMPTY,
+        variant: Text.EMPTY,
+        number: 0,
+        doc: Text.EMPTY,
+        pos: Pos.EMPTY,
+        alias: false,
+    }
 }
 
 /// A `reserved` field-number range (`hi` inclusive) or name of a message.
@@ -214,66 +287,147 @@ pub const Reserved = struct {
     pub lo: u32,
     pub hi: u32,
     pub name: Text,
+
+    pub const EMPTY: Reserved = Reserved {
+        msg: 0,
+        lo: 0,
+        hi: 0,
+        name: Text.EMPTY,
+    }
 }
 
 /// What generation stops with (the message is in `Schema.error`).
 pub const Fail = enum { Invalid, OutOfMemory, StackExhausted }
 
-/// The adapter for `map_err`.
-pub fn oom(_: AllocError) Fail { .OutOfMemory }
+/// A fixed-capacity byte buffer usable at both comptime and runtime.
+pub fn BytePool(comptime CAP: usize) type {
+    struct {
+        bytes: [CAP]u8,
+        count: usize,
+
+        pub fn init() Self {
+            Self { bytes: [0u8] ** CAP, count: 0 }
+        }
+
+        pub fn len(self: &Self) usize { self.count }
+
+        pub fn is_empty(self: &Self) bool { self.count == 0 }
+
+        pub fn clear(self: &mut Self) void { self.count = 0 }
+
+        pub fn as_slice(self: &Self) []u8 {
+            self.bytes.slice(0, self.count) ?? ""
+        }
+
+        pub fn as_bytes(self: &Self) []u8 {
+            self.as_slice()
+        }
+
+        pub fn get(self: &Self, i: usize) ?&u8 {
+            self.as_slice().get(i)
+        }
+
+        pub fn push(self: &mut Self, b: u8) Fail!void {
+            if self.count >= CAP { return Err(.OutOfMemory) }
+            self.bytes[self.count] = b
+            self.count = self.count +% 1
+            Ok()
+        }
+
+        pub fn extend_from_slice(self: &mut Self, s: []u8) Fail!void {
+            for b in s { self.push(b)? }
+            Ok()
+        }
+
+        pub fn push_u32(self: &mut Self, n: u32) Fail!void {
+            if n == 0 { return self.push(b'0') }
+            var digits: [10]u8 = [0u8] ** 10
+            var dlen: usize = 0
+            var v = n
+            while v > 0 and dlen < 10 {
+                digits[dlen] = b'0' +% (v % 10).truncate(u8)
+                dlen = dlen +% 1
+                v = v / 10
+            }
+            while dlen > 0 {
+                dlen = dlen -% 1
+                if dlen < 10 { self.push(digits[dlen])? }
+            }
+            Ok()
+        }
+    }
+}
+
+/// A fixed-capacity record buffer usable at both comptime and runtime.
+pub fn Pool(comptime T: type, comptime CAP: usize) type {
+    struct {
+        items: [CAP]T,
+        count: usize,
+
+        pub fn init(zero: T) Self {
+            Self { items: [zero] ** CAP, count: 0 }
+        }
+
+        pub fn len(self: &Self) usize { self.count }
+
+        pub fn is_empty(self: &Self) bool { self.count == 0 }
+
+        pub fn clear(self: &mut Self) void { self.count = 0 }
+
+        pub fn as_slice(self: &Self) []T {
+            self.items.slice(0, self.count) ?? &[]
+        }
+
+        pub fn get(self: &Self, i: usize) ?&T {
+            self.as_slice().get(i)
+        }
+
+        pub fn get_mut(self: &mut Self, i: usize) ?&mut T {
+            if i >= self.count or i >= CAP { return None }
+            Some(&mut self.items[i])
+        }
+
+        pub fn push(self: &mut Self, v: T) Fail!u32 {
+            if self.count >= CAP { return Err(.OutOfMemory) }
+            let id = self.count.truncate(u32)
+            self.items[self.count] = v
+            self.count = self.count +% 1
+            Ok(id)
+        }
+    }
+}
 
 /// Every file, message, field, enum and value parsed, and the text they use.
-pub const Schema = linear struct {
-    pool: List(u8),
-    pub files: List(File),
-    pub imports: List(Import),
-    pub messages: List(Message),
-    pub fields: List(Field),
-    pub oneofs: List(Oneof),
-    pub enums: List(Enum),
-    pub values: List(Value),
-    pub reserved: List(Reserved),
-    /// The first error, `path:line:col: message`.
-    pub error: String,
+pub const Schema = struct {
+    pool: BytePool(POOL_CAP),
+    pub files: Pool(File, 8),
+    pub imports: Pool(Import, 8),
+    pub messages: Pool(Message, 32),
+    pub fields: Pool(Field, 128),
+    pub oneofs: Pool(Oneof, 16),
+    pub enums: Pool(Enum, 16),
+    pub values: Pool(Value, 64),
+    pub reserved: Pool(Reserved, 32),
+    /// The first error, `path:line:col: error: message`.
+    pub error: BytePool(ERR_CAP),
 
-    pub fn init(alloc: Allocator) Schema {
+    pub fn init() Schema {
         Schema {
-            pool: List(u8).init(alloc),
-            files: List(File).init(alloc),
-            imports: List(Import).init(alloc),
-            messages: List(Message).init(alloc),
-            fields: List(Field).init(alloc),
-            oneofs: List(Oneof).init(alloc),
-            enums: List(Enum).init(alloc),
-            values: List(Value).init(alloc),
-            reserved: List(Reserved).init(alloc),
-            error: String.init(alloc),
+            pool: BytePool(POOL_CAP).init(),
+            files: Pool(File, 8).init(File.EMPTY),
+            imports: Pool(Import, 8).init(Import.EMPTY),
+            messages: Pool(Message, 32).init(Message.EMPTY),
+            fields: Pool(Field, 128).init(Field.EMPTY),
+            oneofs: Pool(Oneof, 16).init(Oneof.EMPTY),
+            enums: Pool(Enum, 16).init(Enum.EMPTY),
+            values: Pool(Value, 64).init(Value.EMPTY),
+            reserved: Pool(Reserved, 32).init(Reserved.EMPTY),
+            error: BytePool(ERR_CAP).init(),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Schema {
-            pool,
-            files,
-            imports,
-            messages,
-            fields,
-            oneofs,
-            enums,
-            values,
-            reserved,
-            error,
-        } = self
-        pool.deinit()
-        files.deinit()
-        imports.deinit()
-        messages.deinit()
-        fields.deinit()
-        oneofs.deinit()
-        enums.deinit()
-        values.deinit()
-        reserved.deinit()
-        error.deinit()
+        let _ = self
     }
 
     /// The text `t` refers to.
@@ -286,68 +440,60 @@ pub const Schema = linear struct {
     pub fn add(self: &mut Self, b: []u8) Fail!Text {
         let start = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
         let len = u32.try_from(b.len) ?? return Err(.OutOfMemory)
-        self.pool.extend_from_slice(b).map_err(oom)?
+        self.pool.extend_from_slice(b)?
         Ok(Text { start, len })
     }
 
-    /// The text of `parts` joined with `sep` (skipping empty parts), in the pool.
+    /// The text of `a` and `b` joined with `sep` (skipping empty parts), in the pool.
     pub fn join(self: &mut Self, a: Text, sep: u8, b: Text) Fail!Text {
         let start = u32.try_from(self.pool.len()) ?? return Err(.OutOfMemory)
         self.copy(a)?
-        if not a.is_empty() and not b.is_empty() { self.pool.push(sep).map_err(oom)? }
+        if not a.is_empty() and not b.is_empty() { self.pool.push(sep)? }
         self.copy(b)?
         let len = u32.try_from(self.pool.len() -% (start as usize)) ?? return Err(.OutOfMemory)
         Ok(Text { start, len })
     }
 
-    // Appends a copy of pool text `t` (the pool may move while growing, so byte by byte
-    // from an index, not from a slice of itself).
+    // Appends a copy of pool text `t` byte by byte from an index.
     fn copy(self: &mut Self, t: Text) Fail!void {
         for i in 0..t.len {
             let at = (t.start as usize) +% (i as usize)
             let b = *(self.pool.get(at) ?? return Err(.OutOfMemory))
-            self.pool.push(b).map_err(oom)?
+            self.pool.push(b)?
         }
         Ok()
     }
 
-    // Appends `x` to `xs`; its index.
-    fn push_record(comptime T: type, xs: &mut List(T), x: T) Fail!u32 {
-        let id = u32.try_from(xs.len()) ?? return Err(.OutOfMemory)
-        xs.push(x).map_err(oom)?
-        Ok(id)
-    }
-
     pub fn add_file(self: &mut Self, f: File) Fail!u32 {
-        Schema.push_record(File, &mut self.files, f)
+        self.files.push(f)
     }
 
     pub fn add_import(self: &mut Self, i: Import) Fail!u32 {
-        Schema.push_record(Import, &mut self.imports, i)
+        self.imports.push(i)
     }
 
     pub fn add_message(self: &mut Self, m: Message) Fail!u32 {
-        Schema.push_record(Message, &mut self.messages, m)
+        self.messages.push(m)
     }
 
     pub fn add_field(self: &mut Self, f: Field) Fail!u32 {
-        Schema.push_record(Field, &mut self.fields, f)
+        self.fields.push(f)
     }
 
     pub fn add_oneof(self: &mut Self, o: Oneof) Fail!u32 {
-        Schema.push_record(Oneof, &mut self.oneofs, o)
+        self.oneofs.push(o)
     }
 
     pub fn add_enum(self: &mut Self, e: Enum) Fail!u32 {
-        Schema.push_record(Enum, &mut self.enums, e)
+        self.enums.push(e)
     }
 
     pub fn add_value(self: &mut Self, v: Value) Fail!u32 {
-        Schema.push_record(Value, &mut self.values, v)
+        self.values.push(v)
     }
 
     pub fn add_reserved(self: &mut Self, r: Reserved) Fail!u32 {
-        Schema.push_record(Reserved, &mut self.reserved, r)
+        self.reserved.push(r)
     }
 
     pub fn set_syntax(self: &mut Self, file: u32, syntax: Syntax) void {
@@ -362,19 +508,29 @@ pub const Schema = linear struct {
         if self.enums.get_mut(en as usize) is Some(e) { e.allow_alias = yes }
     }
 
-    /// The records, for the checker to fill in what parsing leaves open (resolved
-    /// types, Charmi names): the fields are read-only outside this module (D-086).
-    pub fn messages_mut(self: &mut Self) []mut Message { self.messages.as_mut_slice() }
+    /// The byte at pool offset `i` (0 past the end).
+    pub fn byte(self: &Self, i: usize) u8 { *(self.pool.get(i) ?? &0) }
 
-    pub fn fields_mut(self: &mut Self) []mut Field { self.fields.as_mut_slice() }
+    fn push_err_text(self: &mut Self, t: Text) Fail!void {
+        for i in 0..t.len {
+            let b = self.byte((t.start +% i) as usize)
+            self.error.push(b)?
+        }
+        Ok()
+    }
 
-    pub fn oneofs_mut(self: &mut Self) []mut Oneof { self.oneofs.as_mut_slice() }
-
-    pub fn enums_mut(self: &mut Self) []mut Enum { self.enums.as_mut_slice() }
-
-    pub fn values_mut(self: &mut Self) []mut Value { self.values.as_mut_slice() }
-
-    pub fn imports_mut(self: &mut Self) []mut Import { self.imports.as_mut_slice() }
+    fn push_err_header(self: &mut Self, pos: Pos) Fail!void {
+        let path = match self.files.get(pos.file as usize) {
+            Some(f) => f.path,
+            None => Text.EMPTY,
+        }
+        self.push_err_text(path)?
+        self.error.push(b':')?
+        self.error.push_u32(pos.line)?
+        self.error.push(b':')?
+        self.error.push_u32(pos.col)?
+        self.error.extend_from_slice(": error: ")
+    }
 
     /// Records the first error, at `pos`; returns `Invalid` to propagate.
     pub fn fail(self: &mut Self, pos: Pos, msg: []u8) Fail { self.fail_name(pos, msg, "", "") }
@@ -386,38 +542,23 @@ pub const Schema = linear struct {
 
     /// `fail` with the message `a` + `b` + the pool text `t` + `d`.
     pub fn fail_text(self: &mut Self, pos: Pos, a: []u8, b: []u8, t: Text, d: []u8) Fail {
-        let start = t.start as usize
-        let text = self.pool.as_slice().slice(start, start +% (t.len as usize)) ?? ""
         if not self.error.is_empty() { return .Invalid }
-        let path = match self.files.get(pos.file as usize) {
-            Some(f) => f.path,
-            None => Text.EMPTY,
-        }
-        let pstart = path.start as usize
-        let file = self.pool.as_slice().slice(pstart, pstart +% (path.len as usize)) ?? ""
-        let r = fmt("{}:{}:{}: error: {}{}{}{}", file, pos.line, pos.col, a, b, text, d).append_to(
-            &mut self.error,
-        )
-        if r is Err(_) { return .OutOfMemory }
+        if self.push_err_header(pos) is Err(_) { return .OutOfMemory }
+        if self.error.extend_from_slice(a) is Err(_) { return .OutOfMemory }
+        if self.error.extend_from_slice(b) is Err(_) { return .OutOfMemory }
+        if self.push_err_text(t) is Err(_) { return .OutOfMemory }
+        if self.error.extend_from_slice(d) is Err(_) { return .OutOfMemory }
         Fail.Invalid
     }
-
-    /// The byte at pool offset `i` (0 past the end).
-    pub fn byte(self: &Self, i: usize) u8 { *(self.pool.get(i) ?? &0) }
 
     /// `fail` with the message `a` + `b` + `c` + `d`.
     pub fn fail_name3(self: &mut Self, pos: Pos, a: []u8, b: []u8, c: []u8, d: []u8) Fail {
         if not self.error.is_empty() { return .Invalid }
-        let path = match self.files.get(pos.file as usize) {
-            Some(f) => f.path,
-            None => Text.EMPTY,
-        }
-        let start = path.start as usize
-        let file = self.pool.as_slice().slice(start, start +% (path.len as usize)) ?? ""
-        let r = fmt("{}:{}:{}: error: {}{}{}{}", file, pos.line, pos.col, a, b, c, d).append_to(
-            &mut self.error,
-        )
-        if r is Err(_) { return .OutOfMemory }
+        if self.push_err_header(pos) is Err(_) { return .OutOfMemory }
+        if self.error.extend_from_slice(a) is Err(_) { return .OutOfMemory }
+        if self.error.extend_from_slice(b) is Err(_) { return .OutOfMemory }
+        if self.error.extend_from_slice(c) is Err(_) { return .OutOfMemory }
+        if self.error.extend_from_slice(d) is Err(_) { return .OutOfMemory }
         Fail.Invalid
     }
 }

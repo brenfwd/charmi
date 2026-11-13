@@ -15,10 +15,10 @@ Usage (from the repo root):  uv run python examples/check.py
   --deny-unsafe --require-safety` run in its directory (phase 7b), and a
   package with a `test.expected.txt` must print exactly that for `charmc
   test` run in its directory (phase 7c).
-* examples/protobuf (its README.md) is three packages: `demo` is checked like
-  examples/packages/*, and `charmc test` must pass in `runtime`, `gen` and
+* examples/protobuf (its README.md) is two packages: `demo` is checked like
+  examples/packages/*, and `charmc test` must pass in `runtime` and
   `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
-  generated code is current and interop with Google's protobuf.
+  comptime macro schema compilation and interop with Google's protobuf.
 * NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
   examples/packages/*, and `charmc test` must pass in each.
 * APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
@@ -464,7 +464,7 @@ def check_application(app):
 
 
 # examples/protobuf: packages whose `charmc test` must pass.
-PROTOBUF_TESTED = ["protobuf/runtime", "protobuf/gen", "protobuf/demo"]
+PROTOBUF_TESTED = ["protobuf/runtime", "protobuf/demo"]
 
 # The network demos on std.wire / std.pipe (docs/checklists/phase11z-network-demos.md): packages checked like
 # examples/packages/* (their `main` runs a loopback session and prints it) whose `charmc test` must pass too.
@@ -506,18 +506,28 @@ def check_rejected(path):
     return None
 
 
-def parallel_jobs(argv):
-    """-j N, else CHARMI_EXAMPLES_JOBS, else the CPU count."""
+def parse_cli_opts(argv):
+    """Parse [-j N] and [--only SUBSTR]; return (workers, only)."""
     raw = os.environ.get("CHARMI_EXAMPLES_JOBS", "")
-    if len(argv) == 2 and argv[0] == "-j":
-        raw = argv[1]
-    elif len(argv) != 0:
-        sys.exit("usage: check.py [--compiler charmc|CMD] [-j N]")
+    only = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "-j" and i + 1 < len(argv):
+            raw = argv[i + 1]
+            i += 2
+        elif argv[i] == "--only" and i + 1 < len(argv):
+            only = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--only="):
+            only = argv[i].split("=", 1)[1]
+            i += 1
+        else:
+            sys.exit("usage: check.py [--compiler charmc|CMD] [-j N] [--only SUBSTR]")
     try:
         n = int(raw)
     except ValueError:
         n = 0
-    return n if n > 0 else (os.cpu_count() or 1)
+    return (n if n > 0 else (os.cpu_count() or 1)), only
 
 
 def main(argv=()):
@@ -537,14 +547,14 @@ def main(argv=()):
         COMPILER = [binary]
     else:
         COMPILER = which.split()
-    workers = parallel_jobs(argv)
+    workers, only = parse_cli_opts(argv)
     stub_dir = tempfile.mkdtemp(prefix="charmi-example-stubs-")
     if shutil.which("zig") is not None:
         make_stubs(stub_dir)
     else:
         print("note: zig is not on PATH: the aarch64 cross builds are skipped", flush=True)
     try:
-        return check_all(workers)
+        return check_all(workers, only)
     finally:
         shutil.rmtree(stub_dir, ignore_errors=True)
 
@@ -565,7 +575,11 @@ def timed(fn, path):
                 f.write(f"{time.monotonic() - t0:.1f}\texamples/{rel}\n")
 
 
-def check_all(workers):
+def job_rel(path):
+    return os.path.relpath(path if isinstance(path, str) else os.path.join(HERE, path[0]), ROOT)
+
+
+def check_all(workers, only=None):
     jobs = []
     for name in sorted(os.listdir(HERE)):
         if name.endswith(".charmi"):
@@ -586,6 +600,8 @@ def check_all(workers):
         jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
     for app in APPLICATIONS:
         jobs.append((app, check_application))
+    if only is not None:
+        jobs = [(path, fn) for path, fn in jobs if only in job_rel(path)]
     failed = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         errs = [pool.submit(timed, fn, path) for path, fn in jobs]

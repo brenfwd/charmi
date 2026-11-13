@@ -7,10 +7,8 @@
 // `map<K, V>`, `reserved` numbers, ranges and names, field options (only `packed` is
 // used; `default`, `json_name`, `deprecated`, ... are skipped), `service` (skipped) and
 // `extensions` (skipped).  Rejected with a message: groups, `extend`, editions.
-//
-// `//` comments directly above a declaration become its doc comment.
-
 import schema
+import schema.BytePool
 import schema.Enum
 import schema.Fail
 import schema.Field
@@ -24,7 +22,6 @@ import schema.Syntax
 import schema.Text
 import schema.Type
 import schema.Value
-import std.collections.List
 import std.mem
 import std.str
 
@@ -44,8 +41,7 @@ const Token = struct {
 
 /// The parser's position in one file, whose text is in the schema's pool (offsets are
 /// pool offsets).  It holds no reference: each method takes the schema, so that a
-/// method call does not leave the parser borrowed by what the schema might store
-/// (the B001 cascade, phase 11m).
+/// method call does not leave the parser borrowed by what the schema might store.
 const Parser = struct {
     file: u32,
     pos: usize,
@@ -90,7 +86,6 @@ const Parser = struct {
                 let start = self.pos
                 let line = self.line
                 while self.pos < self.end and self.peek_byte(s, 0) != b'\n' { self.bump(s) }
-                // A block continues while each comment starts on the next line.
                 if doc_end == 0 or line != doc_line +% 1 { doc_start = start }
                 doc_end = self.pos
                 doc_line = line
@@ -139,7 +134,6 @@ const Parser = struct {
                 self.peek_byte(s, 0) == b'.' {
                 let d = self.peek_byte(s, 0)
                 if d == b'.' { float = true }
-                // An exponent sign: 1e-5.
                 if (d == b'e' or d == b'E') and not hex {
                     float = true
                     self.bump(s)
@@ -189,10 +183,8 @@ const Parser = struct {
         self.advance(s)
     }
 
-    // The current token's text.
     fn text(self: &Self) Text { span(self.tok.start, self.tok.end) }
 
-    // "expected `;`, found `x`".
     fn unexpected(self: &mut Self, s: &mut Schema, what: []u8) Fail {
         let pos = self.at()
         if self.tok.kind is .End { return s.fail_name(pos, what, ", found end of file", "") }
@@ -228,16 +220,15 @@ const Parser = struct {
     /// A string literal's value (escapes decoded), as pool text.
     fn string(self: &mut Self, s: &mut Schema, what: []u8) Fail!Text {
         if not (self.tok.kind is .Str) { return Err(self.unexpected(s, what)) }
-        var out = List(u8).init(s.files.alloc)
-        errdefer out.deinit()
-        let b = s.get(span(self.tok.start +% 1, self.tok.end -% 1))
-        var i: usize = 0
-        while i < b.len {
-            var c = b[i]
+        var out = BytePool(256).init()
+        var i = self.tok.start +% 1
+        let end = self.tok.end -% 1
+        while i < end {
+            var c = s.byte(i)
             let j = i +% 1
-            if c == b'\\' and j < b.len {
+            if c == b'\\' and j < end {
                 i = j
-                c = match b[j] {
+                c = match s.byte(j) {
                     b'n' => b'\n',
                     b't' => b'\t',
                     b'r' => b'\r',
@@ -245,11 +236,10 @@ const Parser = struct {
                     x => x,
                 }
             }
-            out.push(c).map_err(schema.oom)?
-            i += 1
+            out.push(c)?
+            i = i +% 1
         }
         let t = s.add(out.as_slice())?
-        out.deinit()
         self.advance(s)?
         Ok(t)
     }
@@ -266,24 +256,28 @@ const Parser = struct {
     /// The doc comment of the current token, cleaned (`// ` removed), as pool text.
     fn doc(self: &mut Self, s: &mut Schema) Fail!Text {
         if self.tok.doc_end == 0 { return Ok(Text.EMPTY) }
+        var out = BytePool(512).init()
         let block = s.get(span(self.tok.doc_start, self.tok.doc_end))
-        let text_of = match str.Str.from_utf8(block) {
-            Ok(t) => t,
-            Err(_) => return Ok(Text.EMPTY),
+        var start: usize = 0
+        var i: usize = 0
+        while i <= block.len {
+            let is_end = if i < block.len { block[i] == b'\n' } else { true }
+            if is_end {
+                let raw = str.trim(block.slice(start, i) ?? "")
+                var text = if mem.starts_with(u8, raw, "//") {
+                    raw.slice(2, raw.len) ?? ""
+                } else {
+                    raw
+                }
+                if mem.starts_with(u8, text, "/") { text = text.slice(1, text.len) ?? "" }
+                if mem.starts_with(u8, text, " ") { text = text.slice(1, text.len) ?? "" }
+                if out.len() > 0 { out.push(b'\n')? }
+                out.extend_from_slice(str.trim(text))?
+                start = i +% 1
+            }
+            i = i +% 1
         }
-        var out = List(u8).init(s.files.alloc)
-        errdefer out.deinit()
-        for line in text_of.lines() {
-            let t = line.trim().as_bytes()
-            var text = if mem.starts_with(u8, t, "//") { t.slice(2, t.len) ?? "" } else { t }
-            if mem.starts_with(u8, text, "/") { text = text.slice(1, text.len) ?? "" }
-            if mem.starts_with(u8, text, " ") { text = text.slice(1, text.len) ?? "" }
-            if out.len() > 0 { out.push(b'\n').map_err(schema.oom)? }
-            out.extend_from_slice(str.trim(text)).map_err(schema.oom)?
-        }
-        let t = s.add(out.as_slice())?
-        out.deinit()
-        Ok(t)
+        s.add(out.as_slice())
     }
 
     // Skips one option value: a name, number, string or `{ .. }` aggregate.
@@ -392,8 +386,6 @@ const Parser = struct {
         }
     }
 
-    // `service S { .. }` and other declarations whose contents are not used: the name,
-    // then a balanced `{ .. }`.
     fn skip_block(self: &mut Self, s: &mut Schema) Fail!void {
         while not self.is_punct(b'{') {
             if self.tok.kind is .End { return Err(self.unexpected(s, "expected `{`")) }
@@ -590,7 +582,6 @@ const Parser = struct {
                 let name = self.string(s, "expected a name")?
                 s.add_reserved(Reserved { msg, lo: 0, hi: 0, name })?
             } else if self.tok.kind is .Ident {
-                // Editions spell reserved names without quotes.
                 let name = self.ident(s, "expected a name")?
                 s.add_reserved(Reserved { msg, lo: 0, hi: 0, name })?
             } else {
@@ -644,7 +635,6 @@ const Parser = struct {
                 self.advance(s)?
                 if self.option(s)? { allow_alias = true }
             } else if self.is_word(s, "reserved") {
-                // Reserved enum numbers and names only constrain the schema's author.
                 while not self.is_punct(b';') {
                     if self.tok.kind is .End { return Err(self.unexpected(s, "expected `;`")) }
                     self.advance(s)?
@@ -686,7 +676,7 @@ const Parser = struct {
                     number,
                     doc: vdoc,
                     pos: vpos,
-                    alias: false
+                    alias: false,
                 })?
             }
         }
@@ -696,7 +686,6 @@ const Parser = struct {
     }
 }
 
-// Pool offsets `start..end` as text.
 fn span(start: usize, end: usize) Text {
     Text { start: start.truncate(u32), len: (end -% start).truncate(u32) }
 }
@@ -705,7 +694,6 @@ fn is_alpha(c: u8) bool { (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
 
 fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }
 
-// A decimal, `0x` hexadecimal or `0`-prefixed octal integer.
 fn parse_int(b: []u8) ?u64 {
     if mem.starts_with(u8, b, "0x") or mem.starts_with(u8, b, "0X") {
         return str.parse_uint(b.slice(2, b.len) ?? "", 16)

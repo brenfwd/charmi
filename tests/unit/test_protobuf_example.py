@@ -1,8 +1,10 @@
-"""examples/protobuf: the protobuf runtime and protoc-gen-charmi (examples/protobuf/README.md).
+"""examples/protobuf: the protobuf runtime and comptime `proto.schema` macro (examples/protobuf/README.md).
 
-* The generated code in examples/protobuf/demo/src/pb is current: protoc-gen-charmi run
-  again on demo/proto writes the same files (a stale check, like test_bindgen_charmc's).
-* protoc-gen-charmi's errors: each bad .proto gets one `file:line:col: error: ...` line.
+* The `.proto` files in `examples/protobuf/demo/proto/` are the single source of truth:
+  each module in `examples/protobuf/demo/src/pb/` invokes `proto.schema(@embed_file(...))`
+  (or `proto.schema_with`) with zero duplicate `struct`, `enum` or `fn` definitions.
+* `proto.schema_named`'s compile-time errors: each bad `.proto` produces `C011` with its
+  exact `file:line:col: error: ...` message.
 * Interop with Google's protobuf runtime (the `protobuf-interop` dependency group:
   `protobuf`, and `grpcio-tools`, which bundles protoc and compiles the same .proto
   files to Python): the demo's `--samples` messages parse in Python and re-encode to
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +33,7 @@ from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXAMPLE = os.path.join(ROOT, "examples", "protobuf")
+RUNTIME = os.path.join(EXAMPLE, "runtime")
 DEMO = os.path.join(EXAMPLE, "demo")
 PROTOS = ["addressbook.proto", "alltypes.proto", "kv.proto", "legacy.proto", "timestamp.proto"]
 BUILD_TIMEOUT = 900
@@ -62,38 +66,26 @@ def built(package: str) -> str:
     return _built[package]
 
 
-def generate(out_dir: str, files: list[str], cwd: str) -> subprocess.CompletedProcess:
-    return subprocess.run([built("gen"), "--out", out_dir, "--module", "pb"] + files, cwd=cwd,
-                          capture_output=True, text=True, timeout=RUN_TIMEOUT)
-
-
 class GeneratedCodeTests(unittest.TestCase):
-    def test_checked_in_code_is_current(self) -> None:
-        with tempfile.TemporaryDirectory() as out:
-            proc = generate(out, [os.path.join("proto", p) for p in PROTOS], DEMO)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            want = sorted(os.listdir(os.path.join(DEMO, "src", "pb")))
-            self.assertEqual(sorted(os.listdir(out)), want)
-            for name in want:
-                with open(os.path.join(out, name), encoding="utf-8") as f:
-                    fresh = f.read()
-                with open(os.path.join(DEMO, "src", "pb", name), encoding="utf-8") as f:
-                    old = f.read()
-                self.assertEqual(fresh, old, f"examples/protobuf/demo/src/pb/{name} is stale; regenerate it "
-                                 "(examples/protobuf/README.md, 'Regenerating the demo')")
-
-    def test_output_is_deterministic(self) -> None:
-        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-            files = [os.path.join("proto", p) for p in reversed(PROTOS)]
-            self.assertEqual(generate(a, files, DEMO).returncode, 0)
-            self.assertEqual(generate(b, files, DEMO).returncode, 0)
-            for name in os.listdir(a):
-                with open(os.path.join(a, name), encoding="utf-8") as fa, \
-                        open(os.path.join(b, name), encoding="utf-8") as fb:
-                    self.assertEqual(fa.read(), fb.read())
+    def test_pb_modules_are_dry_macro_invocations(self) -> None:
+        self.assertFalse(os.path.exists(os.path.join(EXAMPLE, "gen")),
+                         "examples/protobuf/gen should be removed; schema translation runs in the proto.schema macro")
+        pb_dir = os.path.join(DEMO, "src", "pb")
+        want = sorted(p.replace(".proto", ".charmi") for p in PROTOS)
+        self.assertEqual(sorted(os.listdir(pb_dir)), want)
+        for proto_name in PROTOS:
+            mod_name = proto_name.replace(".proto", ".charmi")
+            path = os.path.join(pb_dir, mod_name)
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            self.assertIsNone(re.search(r"\b(struct|enum|fn)\b", src),
+                              f"{mod_name} must not contain manual or generated struct/enum/fn definitions")
+            self.assertIn(f'@embed_file("../../proto/{proto_name}")', src)
+            self.assertRegex(src, r"\bproto\.schema(_with)?\(")
+            self.assertLessEqual(len(src.splitlines()), 10, f"{mod_name} should be a thin macro invocation")
 
 
-# (file text, the error line protoc-gen-charmi prints for x.proto)
+# (file text, the error line proto.schema_named reports via @compile_error for x.proto)
 BAD = [
     ('syntax = "proto3";\nmessage M {\n  Missing m = 1;\n}\n',
      "x.proto:3:3: error: unknown type `Missing`"),
@@ -132,26 +124,19 @@ class GeneratorErrorTests(unittest.TestCase):
     def test_errors(self) -> None:
         for text, want in BAD:
             with self.subTest(want=want), tempfile.TemporaryDirectory() as d:
-                with open(os.path.join(d, "x.proto"), "w", encoding="utf-8") as f:
+                with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
+                    f.write(f'[package]\nname = "bad_proto"\nversion = "0.1.0"\n\n'
+                            f'[dependencies]\nprotobuf = {{ path = "{RUNTIME}" }}\n')
+                src_dir = os.path.join(d, "src")
+                os.makedirs(src_dir)
+                with open(os.path.join(src_dir, "x.proto"), "w", encoding="utf-8") as f:
                     f.write(text)
-                proc = generate(os.path.join(d, "out"), ["x.proto"], d)
-                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-                self.assertEqual(proc.stderr.strip(), want)
-
-    def test_usage(self) -> None:
-        proc = subprocess.run([built("gen")], capture_output=True, text=True, timeout=RUN_TIMEOUT)
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("usage: protoc-gen-charmi", proc.stderr)
-        proc = subprocess.run([built("gen"), "--bogus", "x.proto"], capture_output=True, text=True,
-                              timeout=RUN_TIMEOUT)
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("bad option --bogus", proc.stderr)
-
-    def test_missing_input(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            proc = generate(os.path.join(d, "out"), ["absent.proto"], d)
-            self.assertEqual(proc.returncode, 1)
-            self.assertIn("cannot read `absent.proto`", proc.stderr)
+                with open(os.path.join(src_dir, "main.charmi"), "w", encoding="utf-8") as f:
+                    f.write('import protobuf.proto\n\nproto.schema_named("x.proto", @embed_file("x.proto"))\n')
+                proc = subprocess.run(compiler.command() + ["check", "src/main.charmi"], cwd=d,
+                                      capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("error[C011]: " + want, proc.stderr)
 
 
 def python_protobuf():

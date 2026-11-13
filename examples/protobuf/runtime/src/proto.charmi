@@ -1,0 +1,232 @@
+// proto: comptime `.proto` schema macro.
+//
+// Parses and checks a `.proto` schema at compile time and expands directly to the
+// Charmi message structs, enums, oneofs and wire codecs — keeping the `.proto` file
+// (embedded via `@embed_file`) as the single source of truth with zero duplicate
+// definitions in `src/`.
+import check
+import emit
+import errors
+import parse
+import schema as sc
+import schema.Fail
+import schema.Schema
+import schema.Text
+import std.collections
+import std.mem
+import std.str
+import std.testing
+pub import wire
+
+// Re-exports in the macro's module (`protobuf.proto`) so hygienic free names inside
+// `quote { ... }` resolve here without requiring the caller of `proto.schema` to import
+// runtime or standard library types.
+pub const DecodeError = errors.DecodeError
+pub const EncodeError = errors.EncodeError
+pub const AllocError = mem.AllocError
+pub const Allocator = mem.Allocator
+pub const Str = str.Str
+pub const String = str.String
+pub fn List(comptime T: type) type { collections.List(T) }
+pub fn Map(comptime K: type, comptime V: type) type { collections.Map(K, V) }
+pub fn Box(comptime T: type) type { mem.Box(T) }
+
+/// The module stem of a `.proto` file path (`"dir/timestamp.proto"` -> `"timestamp"`).
+pub fn stem_of(path: []u8) []u8 {
+    var base = path
+    for (i, c) in path.enumerate() {
+        if c == b'/' or c == b'\\' {
+            base = path.slice(i +% 1, path.len) ?? ""
+        }
+    }
+    if mem.ends_with(u8, base, ".proto") {
+        return base.slice(0, base.len -% 6) ?? base
+    }
+    base
+}
+
+fn load_one(s: &mut Schema, path: []u8, src: []u8) Fail!u32 {
+    let p = s.add(path)?
+    let st = s.add(stem_of(path))?
+    let file = s.add_file(sc.File {
+        path: p,
+        stem: st,
+        package_: Text.EMPTY,
+        syntax: .Proto3,
+    })?
+    let text = s.add(src)?
+    parse.parse_file(s, file, text)?
+    Ok(file)
+}
+
+fn find_loaded(s: &Schema, name: []u8) ?u32 {
+    let want_stem = stem_of(name)
+    for (i, f) in s.files.as_slice().enumerate() {
+        if mem.eql(u8, s.get(f.path), name) or mem.eql(u8, s.get(f.stem), want_stem) {
+            return Some(i.truncate(u32))
+        }
+    }
+    None
+}
+
+fn find_dep(deps: [][2][]u8, name: []u8) ?[2][]u8 {
+    let want_stem = stem_of(name)
+    for d in deps {
+        if mem.eql(u8, d[0], name) or mem.eql(u8, stem_of(d[0]), want_stem) {
+            return Some(d)
+        }
+    }
+    None
+}
+
+/// Parses `src` (named `path`) and any transitive imports from `deps`, then checks
+/// the schema; returns the root file id or sets `s.error` on failure.
+pub fn validate(s: &mut Schema, path: []u8, src: []u8, deps: [][2][]u8) Fail!u32 {
+    let root = load_one(s, path, src)?
+    var i: usize = 0
+    while i < s.imports.len() {
+        let imp = *(s.imports.get(i) ?? return Err(.Invalid))
+        var imp_name_buf = sc.BytePool(256).init()
+        imp_name_buf.extend_from_slice(s.get(imp.path))?
+        let imp_name = imp_name_buf.as_slice()
+        let target = match find_loaded(s, imp_name) {
+            Some(f) => f,
+            None => match find_dep(deps, imp_name) {
+                Some(d) => load_one(s, d[0], d[1])?,
+                None => return Err(s.fail_text(imp.pos, "cannot find import `", "", imp.path, "`")),
+            },
+        }
+        if s.imports.get_mut(i) is Some(slot) {
+            slot.target = Some(target)
+        }
+        i = i +% 1
+    }
+    check.check(s)?
+    Ok(root)
+}
+
+fn compile_schema(path: []u8, src: []u8, deps: [][2][]u8) Tokens {
+    var s = Schema.init()
+    let file = match validate(&mut s, path, src, deps) {
+        Ok(f) => f,
+        Err(_) => @compile_error(s.error.as_slice()),
+    }
+    match emit.emit_file_tokens(&s, file) {
+        Ok(toks) => toks,
+        Err(_) => @compile_error("protobuf.proto: failed to emit schema tokens"),
+    }
+}
+
+/// Translates a self-contained `.proto` schema (`@embed_file("...")`) into Charmi
+/// message structs, enums, oneofs and wire codecs.
+pub fn schema(comptime src: []u8) Tokens {
+    @set_eval_quota(10_000_000)
+    compile_schema("schema.proto", src, &[])
+}
+
+/// Translates a `.proto` schema with an explicit file name (used in diagnostics) into
+/// Charmi message structs, enums, oneofs and wire codecs.
+pub fn schema_named(comptime path: []u8, comptime src: []u8) Tokens {
+    @set_eval_quota(10_000_000)
+    compile_schema(path, src, &[])
+}
+
+/// Translates a `.proto` schema and its imported `(path, content)` dependencies into
+/// Charmi message structs, enums, oneofs and wire codecs.
+pub fn schema_with(comptime src: []u8, comptime deps: [][2][]u8) Tokens {
+    @set_eval_quota(10_000_000)
+    compile_schema("schema.proto", src, deps)
+}
+
+test "bad .proto schemas report exact diagnostics" {
+    const CASES: [15][2][]u8 = [
+        [
+            "syntax = \"proto3\";\nmessage M {\n  Missing m = 1;\n}\n",
+            "x.proto:3:3: error: unknown type `Missing`",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  int32 a = 1;\n  int32 b = 1;\n}\n",
+            "x.proto:4:3: error: field `b` reuses an earlier field's number",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  reserved 2 to 4;\n  int32 a = 3;\n}\n",
+            "x.proto:4:3: error: field `a` uses a reserved number or name",
+        ],
+        [
+            "syntax = \"proto2\";\nmessage M {\n  optional group G = 1 { optional int32 a = 2; }\n}\n",
+            "x.proto:3:12: error: groups are not supported (a deprecated proto2 encoding); use a nested message",
+        ],
+        [
+            "syntax = \"proto3\";\nenum E {\n  A = 1;\n}\n",
+            "x.proto:3:3: error: the first value of a proto3 enum must be 0 (`A = 0`)",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  required int32 a = 1;\n}\n",
+            "x.proto:3:3: error: `required` is not allowed in proto3",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  map<double, int32> m = 1;\n}\n",
+            "x.proto:3:7: error: a map key must be an integer, `bool` or `string`",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  int32 a = 0;\n}\n",
+            "x.proto:3:13: error: a field number must be between 1 and 536870911",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  int32 a = 19001;\n}\n",
+            "x.proto:3:13: error: field numbers 19000 to 19999 are reserved for the protobuf implementation",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  string s = 1 [default = \"x;\n}\n",
+            "x.proto:3:27: error: unterminated string",
+        ],
+        [
+            "syntax = \"proto3\";\nimport \"nowhere.proto\";\n",
+            "x.proto:2:1: error: cannot find import `nowhere.proto`",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {}\nmessage M {}\n",
+            "x.proto:3:9: error: `M` is already defined",
+        ],
+        [
+            "syntax = \"proto3\";\nenum E {\n  A = 0;\n  B = 0;\n}\n",
+            "x.proto:4:3: error: `B` repeats an earlier value's number; add `option allow_alias = true;`",
+        ],
+        [
+            "syntax = \"proto3\";\nmessage M {\n  int32 a = 1\n}\n",
+            "x.proto:4:1: error: expected `;`, found `}`",
+        ],
+        [
+            "edition = \"2023\";\n",
+            "x.proto:1:1: error: editions are not supported; use `syntax = \"proto3\";`",
+        ],
+    ]
+    for c in &CASES {
+        var s = Schema.init()
+        testing.expect(validate(&mut s, "x.proto", c[0], &[]) is Err(.Invalid))?
+        testing.expect_eq([]u8, c[1], s.error.as_slice())?
+    }
+}
+
+schema(
+    "syntax = \"proto3\";\npackage test.pkg;\nenum Kind { KIND_UNSPECIFIED = 0; KIND_FAST = 1; }\nmessage Ping { int32 id = 1; string label = 2; Kind kind = 3; }\n",
+)
+
+test "schema macro generates types and wire codecs" (alloc: Allocator) {
+    var p = Ping.init(alloc)
+    defer p.deinit()
+    p.set_id(42)
+    p.set_label("hello")?
+    p.set_kind(.Fast)
+    var bytes = p.encode()?
+    defer bytes.deinit()
+    let Ok(decoded) = Ping.decode(wire.Input { data: bytes.as_slice(), alloc }) else {
+        return testing.expect(false)
+    }
+    defer decoded.deinit()
+    testing.expect_eq(i32, 42, decoded.id)?
+    testing.expect_eq([]u8, "hello", decoded.label.as_bytes())?
+    testing.expect(decoded.kind is .Fast)?
+    testing.expect_eq([]u8, "KIND_FAST", decoded.kind.proto_name())?
+    testing.expect_eq([]u8, "label", Ping.field_name(2))?
+}
