@@ -87,12 +87,14 @@ More: [Charmi by Example](docs/by-example/README.md) (from hello world to fibers
 ## Quick start
 
 ```sh
-make             # bootstrap the compiler from the checked-in seed, and build the VS Code extension
-make install     # put `charmi` on your PATH (~/.local/bin) and install the extension
+./x doctor       # check LLVM 22, lld/wasmtime accelerators, optional tools, and disk space
+make             # bootstrap the compiler from the checked-in WebAssembly seed (cached)
+make install     # put `charmi` and `charmc` on your PATH (~/.local/bin)
 make hello       # create and run a hello-world project
 ```
 
-`make help` lists every target.
+`make help` lists every Make target (`make vscode` and `make install-vscode` package and install the VS Code extension),
+and `./x help` lists the developer workflow commands.
 
 ### Prerequisites
 
@@ -120,15 +122,14 @@ The repository includes a WebAssembly build of an earlier charmc (the seed, `boo
 build runs the seed to compile a native stage 1, then uses stage 1 to compile the current tree, and links the
 result to `build/bin/charmi` and `build/bin/charmc`.
 
-| Run                      | Time                                         |
-| ------------------------ | -------------------------------------------- |
-| First build on a machine | ~12 min                                      |
-| Changed tree             | ~2-3 min                                     |
-| Unchanged tree           | instant (cached in `~/.cache/charmi-chain/`) |
+| Run                                   | Time                                         |
+| ------------------------------------- | -------------------------------------------- |
+| First build (with `wasmtime` + `lld`) | ~3-4 min (~12 min with C Wasm interpreter)   |
+| Changed tree                          | ~2 min                                       |
+| Unchanged tree                        | instant (cached in `~/.cache/charmi-chain/`) |
 
 To use the slower chain route that audits the build from the original Python compiler, run
-`make compiler ROUTE=chain`. If the wasm route fails to link on macOS, use the chain route instead. See
-[docs/bootstrap.md](docs/bootstrap.md).
+`make compiler ROUTE=chain`. See [docs/bootstrap.md](docs/bootstrap.md).
 
 ### 2. Install
 
@@ -168,9 +169,18 @@ Next steps: [Getting started](docs/getting-started.md) · [By example](docs/by-e
 
 ## Hacking on Charmi
 
+Use `./x` for day-to-day compiler and stdlib development (automatically configures `PATH` and enters the `charmi.slice`
+8 GB memory cap on Linux):
+
 ```sh
-make check     # quick tier, about a minute
-make test      # full tier, about 14 min
+./x check                        # ~8s type-check of charmc/src/main.charmi
+./x dev                          # ~90s -O0 build into build/dev/charmc (lld + charmc-slot)
+./x test tests.unit.test_std     # run targeted unit or corpus tests (-k SUBSTR)
+./x fmt --check                  # check canonical Charmi formatting
+./x preflight                    # ~10s check: tracked scratch/*, fmt --check, $STAGE1 compatibility
+./x gate smoke                   # pre-merge smoke + self-hosting bootstrap gate
+make check                       # quick tier, about a minute
+make test                        # full tier, about 14 min
 ```
 
 Read [CLAUDE.md](CLAUDE.md) for the gate, the test tiers and the lane workflow, and

@@ -19,12 +19,12 @@ def _chain_hash():  # scripts/chain_hash.py, which is not a package
 
 
 def route() -> str:
-    """`wasm` (the default) or `chain`.  macOS takes the chain: charmc's charmi.toml asks for the GNU-only
-    `--build-id=none`, which only scripts/bootstrap_chain.sh takes out for ld64."""
+    """`wasm` (the default on Linux and macOS; D-1951, D-2482) or `chain` (when `CHARMI_HEAD_ROUTE=chain`,
+    the Python-rooted audit path)."""
     r = os.environ.get("CHARMI_HEAD_ROUTE", "")
     if r in ("wasm", "chain"):
         return r
-    return "chain" if sys.platform == "darwin" else "wasm"
+    return "wasm"
 
 
 def chain_binary() -> str:

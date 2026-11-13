@@ -315,8 +315,7 @@ class WasmRouteTests(unittest.TestCase):
                                      "from tests import compiler; print(compiler.wasm_binary())", ROOT],
                                     env=e, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
             self.assertEqual(shared, os.path.join(d, key, "charmc"))
-            if os.uname().sysname != "Darwin":
-                self.assertEqual(self.compiler(CHARMI_WASM_HEAD=d), b)
+            self.assertEqual(self.compiler(CHARMI_WASM_HEAD=d), b)
 
     def test_the_chain_route_and_charmc_override(self) -> None:
         self.assertIn(os.path.join("build", "chain", "head"), self.compiler(CHARMI_HEAD_ROUTE="chain"))

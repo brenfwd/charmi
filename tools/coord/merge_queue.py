@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Micro-batch merge & bisect queue (`./x queue`, D-2487).
+
+Replaces giant 10-15 lane mega-waves with deterministic 1-4 lane micro-batches:
+1. Validates each candidate ref and merges up to `--max-batch` (default 4) lanes with `--no-ff`
+   (one merge commit per lane so `master-ci`'s first-parent bisect names the exact lane),
+   resolving generated-file / log conflicts via `rebase_auto.sh`-equivalent rules.
+2. Assigns any `docs/decisions/unassigned/*.md` notes and regenerates goldens/spec snapshots if needed.
+3. Runs the gate (`tools/coord/gate.sh`, or `--gate-cmd` in tests).
+4. If the batch gate fails and `len(batch) > 1`, automatically bisects the merged batch to isolate
+   the offending lane(s) in `O(log k)` steps!
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+
+COORD_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
+
+AUTO_THEIRS_GLOBS = (
+    "tests/charmc/goldens.txt",
+    "tests/charmc/goldens/dumps/",
+    "editors/vscode/test/grammar/spec/",
+)
+APPEND_LOG_FILES = {"docs/decisions.md", "docs/backlog.md"}
+
+
+def _git(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=check)
+
+
+def _is_generated(path: str) -> bool:
+    return any(path == g or path.startswith(g) for g in AUTO_THEIRS_GLOBS)
+
+
+def _resolve_merge_conflicts(root: str, base_sha: str) -> tuple[bool, list[str]]:
+    conflicts = [p for p in _git(root, "diff", "--name-only", "--diff-filter=U").stdout.splitlines() if p]
+    bad: list[str] = []
+    for path in conflicts:
+        if path == "docs/llm.md":
+            has_base = _git(root, "cat-file", "-e", f"{base_sha}:docs/llm.md", check=False).returncode == 0
+            if not has_base:
+                _git(root, "rm", "-q", "-f", "--", path)
+                continue
+        if _is_generated(path):
+            has_ours = _git(root, "cat-file", "-e", f"HEAD:{path}", check=False).returncode == 0
+            if has_ours:
+                _git(root, "checkout", "-q", "--ours", "--", path)
+                _git(root, "add", "--", path)
+            else:
+                _git(root, "rm", "-q", "-f", "--", path)
+            continue
+        if path in APPEND_LOG_FILES:
+            full = os.path.join(root, path)
+            if os.path.isfile(full):
+                with open(full, encoding="utf-8") as f:
+                    lines = f.readlines()
+                if not any(ln.startswith("|||||||") for ln in lines):
+                    cleaned = [ln for ln in lines if not (ln.startswith("<<<<<<< ") or ln == "=======\n" or ln.startswith(">>>>>>> "))]
+                    with open(full, "w", encoding="utf-8") as f:
+                        f.writelines(cleaned)
+                    _git(root, "add", "--", path)
+                    continue
+        bad.append(path)
+    return len(bad) == 0, bad
+
+
+def merge_lanes(root: str, base_ref: str, lanes: list[str]) -> tuple[bool, list[str], list[tuple[str, list[str]]]]:
+    """Reset worktree to ``base_ref`` and `--no-ff` merge each lane that merges without code conflicts.
+    Returns `(ok, merged_lanes, skipped_with_reasons)`."""
+    base_sha = _git(root, "rev-parse", "--verify", f"{base_ref}^{{commit}}").stdout.strip()
+    _git(root, "reset", "--hard", base_sha)
+    merged: list[str] = []
+    skipped: list[tuple[str, list[str]]] = []
+
+    for lane in lanes:
+        rc_sha = _git(root, "rev-parse", "--verify", f"{lane}^{{commit}}", check=False)
+        if rc_sha.returncode != 0:
+            skipped.append((lane, ["unknown revision"]))
+            continue
+        lane_sha = rc_sha.stdout.strip()
+        # Reject tracked scratch/* files on the candidate lane immediately.
+        scratch = [
+            p for p in _git(root, "ls-tree", "-r", "--name-only", lane_sha, "--", "scratch").stdout.splitlines() if p
+        ]
+        if scratch:
+            skipped.append((lane, [f"tracked scratch file: {scratch[0]}"]))
+            continue
+        if _git(root, "merge-base", "--is-ancestor", lane_sha, "HEAD", check=False).returncode == 0:
+            continue
+        m = _git(root, "merge", "--no-ff", "--no-commit", lane, check=False)
+        if m.returncode != 0:
+            ok_res, bad_files = _resolve_merge_conflicts(root, base_sha)
+            if not ok_res:
+                _git(root, "merge", "--abort", check=False)
+                skipped.append((lane, bad_files))
+                continue
+        # Check if merge actually staged changes or if it was empty
+        _git(root, "commit", "--no-edit", "-q", "-m", f"Merge {lane}", check=False)
+        merged.append(lane)
+    return True, merged, skipped
+
+
+def run_gate(root: str, base_ref: str, gate_cmd: str = "") -> tuple[bool, str]:
+    if gate_cmd:
+        p = subprocess.run(shlex.split(gate_cmd), cwd=root, capture_output=True, text=True)
+        return p.returncode == 0, p.stdout + p.stderr
+    sys.path.insert(0, COORD_DIR)
+    import decisions  # noqa: E402
+    decisions.assign_unassigned(root, commit=True)
+
+    affected_py = os.path.join(root, "tools", "affected.py")
+    mode = "smoke"
+    if os.path.isfile(affected_py):
+        base_sha = _git(root, "rev-parse", f"{base_ref}^{{commit}}").stdout.strip()
+        head_sha = _git(root, "rev-parse", "HEAD").stdout.strip()
+        gp = subprocess.run(
+            [sys.executable, "-I", affected_py, "--gate", "--base", base_sha, "--head", head_sha],
+            cwd=root, capture_output=True, text=True,
+        )
+        mode = "full" if gp.stdout.strip() == "full" else "smoke"
+    gate_sh = os.path.join(COORD_DIR, "gate.sh")
+    p = subprocess.run(["sh", gate_sh, mode], cwd=root, capture_output=True, text=True)
+    out = p.stdout + p.stderr
+    ok = p.returncode == 0 and ("=0 bootstrap=0" in out)
+    return ok, out
+
+
+def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = "") -> str | None:
+    """Binary-search `lanes` (assuming `lanes` failed as a batch) to find the first failing lane."""
+    if not lanes:
+        return None
+    if len(lanes) == 1:
+        return lanes[0]
+    lo = 1
+    hi = len(lanes)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        merge_lanes(root, base_ref, lanes[:mid])
+        ok, _ = run_gate(root, base_ref, gate_cmd=gate_cmd)
+        if ok:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lanes[lo - 1]
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--root", default="", help="worktree root (must be clean)")
+    ap.add_argument("--target", default="origin/master", help="target base ref (default: origin/master)")
+    ap.add_argument("--max-batch", type=int, default=4, help="maximum lanes per micro-batch (default: 4)")
+    ap.add_argument("--gate-cmd", default="", help="custom gate command (used by unit tests)")
+    ap.add_argument("--dry-run", action="store_true", help="check mergeability and batch plan without gating/merging")
+    ap.add_argument("--push", action="store_true", help="push green batch to origin HEAD:master")
+    ap.add_argument("lanes", nargs="+", help="candidate lane branches/refs to merge")
+    args = ap.parse_args(argv)
+
+    root = args.root
+    if not root:
+        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        root = p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else DEFAULT_ROOT
+
+    dirty = _git(root, "status", "--porcelain", "--untracked-files=no").stdout.strip()
+    if dirty:
+        print("queue: worktree has uncommitted tracked changes; run in a clean integration worktree", file=sys.stderr)
+        return 2
+
+    batch_candidates = args.lanes[: max(1, args.max_batch)]
+    orig_head = _git(root, "rev-parse", "HEAD").stdout.strip()
+
+    if args.dry_run:
+        try:
+            _, merged, skipped = merge_lanes(root, args.target, batch_candidates)
+            print(f"queue (dry-run): {len(merged)} mergeable: {' '.join(merged) or '(none)'}")
+            for ln, why in skipped:
+                print(f"  skipped {ln}: {', '.join(why)}")
+            return 0 if merged or not skipped else 1
+        finally:
+            _git(root, "reset", "--hard", orig_head, check=False)
+
+    remaining = list(batch_candidates)
+    culprits: list[str] = []
+    while remaining:
+        _, merged, skipped = merge_lanes(root, args.target, remaining)
+        for ln, why in skipped:
+            print(f"queue: skipped {ln} (conflict/preflight: {', '.join(why)})")
+        remaining = list(merged)
+        if not remaining:
+            _git(root, "reset", "--hard", orig_head, check=False)
+            print("queue: no lanes left in batch")
+            return 1
+        ok, out = run_gate(root, args.target, gate_cmd=args.gate_cmd)
+        if ok:
+            head_short = _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
+            print(f"queue: PASS ({len(remaining)} lane(s): {' '.join(remaining)}) at {head_short}")
+            if culprits:
+                print(f"queue: isolated culprit(s) dropped from batch: {' '.join(culprits)}")
+            if args.push:
+                pr = _git(root, "push", "origin", "HEAD:master", check=False)
+                if pr.returncode != 0:
+                    print(f"queue: push failed: {pr.stderr.strip()}", file=sys.stderr)
+                    return 1
+                print(f"queue: PUSHED {head_short} -> origin/master")
+            return 0
+        if len(remaining) == 1:
+            culprits.append(remaining[0])
+            _git(root, "reset", "--hard", orig_head, check=False)
+            print(f"queue: FAIL: culprit {remaining[0]}")
+            for line in out.strip().splitlines()[-15:]:
+                print("  " + line)
+            return 1
+        bad = isolate_culprit(root, args.target, remaining, gate_cmd=args.gate_cmd)
+        assert bad is not None
+        print(f"queue: isolated culprit {bad}; retrying remaining lanes without it")
+        culprits.append(bad)
+        remaining = [x for x in remaining if x != bad]
+
+    _git(root, "reset", "--hard", orig_head, check=False)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

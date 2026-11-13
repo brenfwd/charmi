@@ -996,3 +996,8 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - A scanning framer for a length-in-the-header protocol (WebSocket) is a user type: std ships none; the WebSocket demo
   keeps its own `Conn` (D-2281).
 - Switching a framer inside one stack (a runtime-variant stack) was rejected for now (D-2192 item 4).
+
+## Compiler build & table ergonomics follow-ups (lane workflow-dx, 2026-11-13; D-2480..D-2487)
+
+- **`[_]T` inferred array-literal length.** `charmc/src/` has ~150 fixed-size `[N]T` lookup tables (`codes.charmi`, `cli.charmi`, `sema/builtins.charmi`, etc.) where adding one entry requires manually bumping `[N]` and risks merge conflicts across parallel lanes. Add Phase A support for `[_]T = [...]` in parser/sema, refresh the Wasm seed (`./x seed-step`), and migrate compiler tables in Phase B.
+- **Multi-shard `.o` codegen partitioning for `-O0` `charmc` dev builds.** `./x dev` links in ~0.3s with `lld` (`-fuse-ld=lld`, `CHARMI_DEV_LINK=dynamic|static`), leaving single-module LLVM IR emission + `-O0` instruction selection on `charmc`'s 280+ modules (~75s) as the dominant self-compile cost. Partitioning `-O0` codegen by module group into cached `.o` shards in `buildcache` would reduce 1-file compiler rebuilds to ~10-15s.

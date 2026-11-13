@@ -48,12 +48,23 @@ class OracleTests(unittest.TestCase):
 
     def test_globs(self) -> None:
         self.assertTrue(irhash.matches("std/a/b.charmi", ("std/**",)))
+        self.assertFalse(irhash.matches("std/a/b.charmi", irhash.SALT_GLOBS))
+        self.assertTrue(irhash.matches("std/a/b.charmi", irhash.STATIC_SALT_GLOBS))
         self.assertTrue(irhash.matches("tests/compiler.py", ("tests/*.py",)))
         self.assertFalse(irhash.matches("tests/unit/test_x.py", ("tests/*.py",)))
         self.assertTrue(irhash.matches("charmc/src/ct/eval.charmi", irhash.TARGET_SENSITIVE))
         self.assertFalse(irhash.matches("charmc/src/sema/expr.charmi", irhash.SALT_GLOBS))
         self.assertTrue(irhash.matches("tests/run/pkg/src/m.charmi", irhash.STATIC_SALT_GLOBS))
         self.assertFalse(irhash.matches("tests/run/a.charmi", irhash.STATIC_SALT_GLOBS))
+
+    def test_parse_depfile_normalizes_std_and_continuations(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            dep_text = (
+                f"{d}/out/a.out: {d}/tests/run/foo.charmi \\\n"
+                f"  /other/checkout/std/json.charmi {d}/std/mem.charmi\n"
+            )
+            deps = irhash.parse_depfile(dep_text, root=d)
+            self.assertEqual(deps, ["std/json.charmi", "std/mem.charmi", "tests/run/foo.charmi"])
 
     def test_target_sensitive_files_exist(self) -> None:
         for g in irhash.TARGET_SENSITIVE:

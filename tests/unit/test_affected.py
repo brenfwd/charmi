@@ -66,7 +66,7 @@ class MapTests(unittest.TestCase):
             self.assertEqual(self.stages(p), list(affected.CI_STAGES) + ["bootstrap"], p)
 
     def test_docs(self) -> None:
-        self.assertEqual(self.stages("docs/decisions.md", "docs/checklists/x.md", "CLAUDE.md", "AGENTS.md"), [])
+        self.assertEqual(self.stages("docs/decisions.md", "docs/checklists/x.md", "CLAUDE.md", "AGENTS.md", "README.md"), [])
         self.assertEqual(self.stages("docs/spec.md"), ["corpus", "vscode", "performance"])
         self.assertEqual(self.stages("docs/bootstrap.md"), ["corpus"])
         self.assertIn("minecraft", self.stages("docs/minecraft-protocol.md"))
@@ -113,6 +113,14 @@ class MapTests(unittest.TestCase):
                             "charmc/src/staticlink.charmi"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.strip(), "full")
         self.assertIn("charmc/src/staticlink.charmi", r.stderr)
+        # --cache-mode selects smoke unless build-cache / driver / harness files changed (D-2485)
+        r_smoke = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--cache-mode",
+                                  "charmc/src/sema/expr.charmi", "std/fs.charmi"],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_smoke.stdout.strip(), "smoke")
+        r_full = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--cache-mode",
+                                 "charmc/src/buildcache.charmi"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_full.stdout.strip(), "full")
 
     def loop(self, *args: str) -> str:
         # ci.sh's option loop, cut out and run alone (as tests/unit/test_bootstrap.py's CiOptionLoopTests)

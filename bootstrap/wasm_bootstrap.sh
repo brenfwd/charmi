@@ -23,12 +23,13 @@
 # Outside a git checkout (or with --from-tree) stage 0 compiles this tree
 # instead, and stage 1 is not cached.
 #
-# Usage: sh bootstrap/wasm_bootstrap.sh [--out DIR] [--runtime interp|wasmtime] [--level O0|O2] [--stop-after 0|1|head]
+# Usage: sh bootstrap/wasm_bootstrap.sh [--out DIR] [--runtime auto|interp|wasmtime] [--level O0|O2] [--stop-after 0|1|head]
 #                                       [--from-tree] [--no-cache]
 #   --out        the output directory (default build/wasm-bootstrap)
-#   --runtime    what runs the seed: `interp` (default: bootstrap/wasm.c, the
-#                trust root; about 6 minutes) or `wasmtime` (seconds; a
-#                third-party binary)
+#   --runtime    what runs the seed: `auto` (default, or $CHARMI_WASM_RUNTIME:
+#                `wasmtime` when on PATH, else `interp`), `interp`
+#                (bootstrap/wasm.c, the trust root; about 6 minutes) or
+#                `wasmtime` (about 16 s; a third-party binary)
 #   --level      the level of head and stages 2 and 3 (default O2, the
 #                chain's HEAD level, so stage 2 equals the chain's HEAD charmc)
 #   --stop-after stop after stage 0 (the IR; no cache), stage 1 or head (both
@@ -40,14 +41,15 @@
 #   --no-cache   rebuild stage 1 even when the cache has it
 # Environment: CC (default cc) builds the interpreter and runs the C probes;
 # CLANG (default: the clang beside llvm-config, else clang) compiles the IR; LLVM_CONFIG (default: llvm-config-22,
-# llvm-config, ~/.local/opt/llvm-22/bin/llvm-config) gives LLVM's libraries;
+# llvm-config, ~/.local/opt/llvm-22/bin/llvm-config, Homebrew's llvm@22) gives LLVM's libraries;
 # CHARMI_LLVM_LINK_ARGS replaces the link words it would compute.  Put the
 # whole run in a memory-capped scope on a shared host (CLAUDE.md).
 set -u
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$(pwd)
+export PATH="$HOME/.local/bin:$PATH"
 out=build/wasm-bootstrap
-runtime=interp
+runtime=${CHARMI_WASM_RUNTIME:-auto}
 level=O2
 stop=""
 from_tree=""
@@ -55,18 +57,24 @@ use_cache=1
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) shift; out=${1:?--out needs a directory} ;;
-    --runtime) shift; runtime=${1:?--runtime needs interp or wasmtime} ;;
+    --runtime) shift; runtime=${1:?--runtime needs auto, interp or wasmtime} ;;
     --level) shift; level=${1:?--level needs O0 or O2} ;;
     --stop-after) shift; stop=${1:?--stop-after needs 0, 1 or head} ;;
     --from-tree) from_tree=1 ;;
     --no-cache) use_cache="" ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
     *) echo "wasm_bootstrap: unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
 case "$stop" in ""|0|1|head) ;; *) echo "wasm_bootstrap: --stop-after takes 0, 1 or head" >&2; exit 2 ;; esac
-case "$runtime" in interp|wasmtime) ;; *) echo "wasm_bootstrap: --runtime takes interp or wasmtime" >&2; exit 2 ;; esac
+case "$runtime" in
+auto)
+    if command -v wasmtime > /dev/null 2>&1; then runtime=wasmtime; else runtime=interp; fi
+    ;;
+interp|wasmtime) ;;
+*) echo "wasm_bootstrap: --runtime takes auto, interp or wasmtime" >&2; exit 2 ;;
+esac
 case "$level" in O0|O2) ;; *) echo "wasm_bootstrap: --level takes O0 or O2" >&2; exit 2 ;; esac
 mkdir -p "$out/stage0" "$out/stage1" "$out/head" "$out/stage2" "$out/stage3" || exit 2
 out=$(cd "$out" && pwd)
@@ -132,31 +140,46 @@ say "C facts: $facts"
 
 # -- which source stage 0 compiles: the seed's own commit, or this tree ---------
 commit=$(sed -n 's/^commit \([0-9a-f]*\).*/\1/p' bootstrap/charmc.wasm.txt)
+seed_tree=$(sed -n 's/^tree \([0-9a-f]*\).*/\1/p' bootstrap/charmc.wasm.txt)
+cur_tree=""
+if command -v python3 > /dev/null 2>&1 && [ -f scripts/chain_hash.py ]; then
+    cur_tree=$(python3 -I scripts/chain_hash.py --tree 2> /dev/null || true)
+fi
 src=$ROOT
+tree_matched_cache=""
 if [ -z "$from_tree" ]; then
     if [ -n "$commit" ] && git cat-file -e "$commit^{commit}" 2> /dev/null; then
         src=$out/seed-src
         rm -rf "$src" && mkdir -p "$src" || die "cannot make $src"
         git archive -o "$out/seed-src.tar" "$commit" charmc std && tar -x -C "$src" -f "$out/seed-src.tar" \
             && [ -f "$src/charmc/src/main.charmi" ] || die "cannot extract charmc/ and std/ of $commit"
+    elif [ -n "$seed_tree" ] && [ -n "$cur_tree" ] && [ "$seed_tree" = "$cur_tree" ]; then
+        say "seed commit ${commit:-?} rewritten, but charmc/ + std/ tree ($seed_tree) matches: stage 0 uses this tree"
+        tree_matched_cache=1
     else
         say "no git history with the seed's commit ${commit:-?}: stage 0 compiles this tree"
         from_tree=1
     fi
 fi
 same_as_seed=""
-if [ -z "$from_tree" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/null)" ] \
-    && git diff --quiet "$commit" HEAD -- charmc std 2> /dev/null; then
-    same_as_seed=1
+if [ -z "$from_tree" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/null)" ]; then
+    if git diff --quiet "$commit" HEAD -- charmc std 2> /dev/null || [ -n "$tree_matched_cache" ]; then
+        same_as_seed=1
+    fi
 fi
 
 # -- the LLVM of stage 1 -----------------------------------------------------------
 if [ -z "${LLVM_CONFIG:-}" ]; then
-    for c in llvm-config-22 llvm-config "$HOME/.local/opt/llvm-22/bin/llvm-config"; do
+    for c in llvm-config-22 llvm-config "$HOME/.local/opt/llvm-22/bin/llvm-config" \
+             /opt/homebrew/opt/llvm@22/bin/llvm-config /usr/local/opt/llvm@22/bin/llvm-config; do
         if command -v "$c" > /dev/null 2>&1 && "$c" --version | grep -q '^22\.'; then LLVM_CONFIG=$c; break; fi
     done
 fi
 [ -n "${LLVM_CONFIG:-}" ] || die "no llvm-config of LLVM 22 (set LLVM_CONFIG)"
+if [ "$(uname -s)" = Darwin ] && [ -z "${SDKROOT:-}" ] && command -v xcrun > /dev/null 2>&1; then
+    sdk=$(xcrun --show-sdk-path 2> /dev/null || true)
+    [ -n "$sdk" ] && SDKROOT=$sdk && export SDKROOT
+fi
 if [ -z "${CLANG:-}" ]; then
     CLANG=clang
     [ -x "$($LLVM_CONFIG --bindir)/clang" ] && CLANG=$($LLVM_CONFIG --bindir)/clang

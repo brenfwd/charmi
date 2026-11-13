@@ -1,0 +1,243 @@
+#!/bin/sh
+# ./x -- Ergonomic, memory-safe developer & swarm CLI for Charmi (D-2480).
+#
+# Automatically prepends user tool directories (~/.local/bin, ~/.bun/bin, ~/.cargo/bin)
+# to PATH and enters the Linux `charmi.slice` 8G cgroup scope idempotently (never nesting;
+# clean no-op on macOS / non-systemd hosts).
+set -e
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
+export PATH
+
+usage() {
+    cat <<'EOF'
+Usage: ./x <command> [args...]
+
+Inner loop (auto-capped in charmi.slice on Linux):
+  ./x check [args...]          Fast type-check of charmc/src/main.charmi (~8s, no link)
+  ./x dev [prev_charmc]        Build -O0 build/dev/charmc under charmc-slot + lld (~90s)
+  ./x fmt [--check] [paths...] Format Charmi trees (or check formatting with --check)
+  ./x test [targets...]        Run targeted unittest modules, run_tests.py (-k ...), or quick tier
+  ./x preflight [args...]      10s fail-fast check: scratch/*, fmt --check, and $STAGE1 check
+  ./x regen [--spec-only]      Regenerate dump goldens, VS Code spec snapshots, and decisions
+  ./x run [--] <cmd...>        Run any command inside PATH + idempotent charmi.slice 8G scope
+
+Bootstrap, landing & coordination:
+  ./x seed-step [-m MSG]       Refresh bootstrap/charmc.wasm.{gz,txt} + warm stage 1 on Phase A
+  ./x rebase [target_ref]      Rebase onto origin/master auto-resolving goldens/logs/manifests
+  ./x gate [smoke|full|co]     Run pre-merge gate (two 8G scopes: affected CI + bootstrap)
+  ./x land [auto|smoke|full]   Gate and push to origin/master with optimistic rebase retry
+  ./x queue [lanes...]         Merge, gate, and auto-bisect a 1-4 lane micro-batch
+  ./x clean-wave [lanes...]    Archive STATE.md and prune merged remote branches & worktrees
+  ./x decision <new|assign>    Manage conflict-free notes in docs/decisions/unassigned/
+  ./x doctor [--clean-tmp]     Check required/optional toolchain, lld/wasmtime, slice & /tmp
+EOF
+}
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    help|-h|--help)
+        usage
+        exit 0
+        ;;
+esac
+
+# Enter charmi.slice idempotently for single-scope compile/test subcommands on Linux.
+# (`gate`, `land`, and `queue` spawn two parallel 8G scopes via tools/coord/gate.sh, so they are not wrapped in one outer 8G scope.)
+enter_slice_if_needed() {
+    if [ "${CHARMI_X_NO_SLICE:-}" = "1" ]; then
+        return 0
+    fi
+    if [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1; then
+        if ! grep -q '/charmi\.slice/' /proc/self/cgroup 2>/dev/null; then
+            exec systemd-run --user --scope -q --slice=charmi.slice \
+                -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 -- \
+                "$ROOT/x" "$cmd" "$@"
+        fi
+    fi
+}
+
+# Find the fastest already-built charmc binary for check/fmt without triggering a full -O2 HEAD build unless nothing exists.
+find_fast_charmc() {
+    if [ -n "${CHARMC:-}" ] && [ -x "$CHARMC" ]; then
+        echo "$CHARMC"
+        return 0
+    fi
+    if [ -x "$ROOT/build/dev/charmc" ]; then
+        echo "$ROOT/build/dev/charmc"
+        return 0
+    fi
+    cand=$(python3 -I "$ROOT/tests/compiler.py" 2>/dev/null || true)
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        echo "$cand"
+        return 0
+    fi
+    cand=$(ls -t "${CHARMI_WASM_HEAD:-$HOME/.cache/charmi-chain/wasm-head}"/*/charmc \
+                 "$HOME/.cache/charmi-ci/charmc-O2/latest/charmc" \
+                 "${CHARMI_WASM_STAGE1_CACHE:-$HOME/.cache/charmi-chain/wasm-stage1}"/*/charmc 2>/dev/null | head -1 || true)
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        echo "$cand"
+        return 0
+    fi
+    (cd "$ROOT" && "$ROOT/tools/coord/charmc-slot" uv run python tests/charmc/wasm_build.py >&2)
+    python3 -I "$ROOT/tests/compiler.py"
+}
+
+# Find the compiler to run tests against (`build/dev/charmc` if built, else `tests/compiler.py`, bootstrapping if absent).
+ensure_test_charmc() {
+    if [ -n "${CHARMC:-}" ] && [ -x "$CHARMC" ]; then
+        return 0
+    fi
+    if [ "${CHARMI_USE_WASM_HEAD:-}" != "1" ] && [ -x "$ROOT/build/dev/charmc" ]; then
+        CHARMC="$ROOT/build/dev/charmc"
+        export CHARMC
+        return 0
+    fi
+    cand=$(python3 -I "$ROOT/tests/compiler.py" 2>/dev/null || true)
+    if [ -z "$cand" ] || [ ! -x "$cand" ]; then
+        (cd "$ROOT" && "$ROOT/tools/coord/charmc-slot" uv run python tests/charmc/wasm_build.py)
+        cand=$(python3 -I "$ROOT/tests/compiler.py")
+    fi
+    CHARMC="$cand"
+    export CHARMC
+}
+
+case "$cmd" in
+    doctor)
+        exec python3 -I "$ROOT/tools/doctor.py" "$@"
+        ;;
+    decision|decisions)
+        exec python3 -I "$ROOT/tools/coord/decisions.py" --root "$ROOT" "$@"
+        ;;
+    rebase)
+        cd "$ROOT"
+        exec sh "$ROOT/tools/coord/rebase_auto.sh" "$@"
+        ;;
+    clean-wave)
+        exec python3 -I "$ROOT/tools/coord/clean_wave.py" --root "$ROOT" "$@"
+        ;;
+    gate)
+        cd "$ROOT"
+        exec sh "$ROOT/tools/coord/gate.sh" "$@"
+        ;;
+    land|gatepush)
+        cd "$ROOT"
+        exec sh "$ROOT/tools/coord/gatepush.sh" "$@"
+        ;;
+    queue)
+        cd "$ROOT"
+        exec python3 -I "$ROOT/tools/coord/merge_queue.py" --root "$ROOT" "$@"
+        ;;
+    preflight)
+        enter_slice_if_needed "$@"
+        cd "$ROOT"
+        exec python3 -I "$ROOT/tools/preflight.py" "$@"
+        ;;
+    dev|devbuild)
+        enter_slice_if_needed "$@"
+        cd "$ROOT"
+        exec sh "$ROOT/tools/coord/devbuild.sh" "$@"
+        ;;
+    regen)
+        enter_slice_if_needed "$@"
+        cd "$ROOT"
+        exec sh "$ROOT/tools/coord/regen.sh" "$@"
+        ;;
+    seed-step)
+        enter_slice_if_needed "$@"
+        cd "$ROOT"
+        exec python3 -I "$ROOT/tools/coord/seed_step.py" --root "$ROOT" "$@"
+        ;;
+    check)
+        enter_slice_if_needed "$@"
+        cc=$(find_fast_charmc)
+        if [ $# -eq 0 ]; then
+            cd "$ROOT/charmc"
+            exec "$cc" check src/main.charmi --stdlib "$ROOT/std"
+        fi
+        has_charmi_file=""
+        for a in "$@"; do
+            case "$a" in *.charmi) has_charmi_file=1 ;; esac
+        done
+        if [ -n "$has_charmi_file" ]; then
+            exec "$cc" check "$@"
+        fi
+        cd "$ROOT/charmc"
+        exec "$cc" check src/main.charmi --stdlib "$ROOT/std" "$@"
+        ;;
+    fmt)
+        enter_slice_if_needed "$@"
+        cc=$(find_fast_charmc)
+        cd "$ROOT"
+        flags=""
+        paths=""
+        for a in "$@"; do
+            case "$a" in
+                -*) flags="$flags $a" ;;
+                *) paths="$paths $a" ;;
+            esac
+        done
+        if [ -z "$paths" ]; then
+            paths="std examples tests/run tests/reject tests/test tests/fmt charmc"
+        fi
+        # shellcheck disable=SC2086
+        exec "$cc" fmt $flags $paths
+        ;;
+    test)
+        enter_slice_if_needed "$@"
+        cd "$ROOT"
+        if [ $# -eq 0 ]; then
+            exec "$ROOT/ci.sh" --quick
+        fi
+        ensure_test_charmc
+        # If arguments name Python unittest modules/files (and no run_tests.py-only flags), run unittest directly.
+        all_unittest=1
+        mod_args=""
+        for a in "$@"; do
+            case "$a" in
+                -v|--verbose|-f|--failfast|-b|--buffer|-k)
+                    mod_args="$mod_args $a"
+                    ;;
+                tests.*.py|tests/*/*.py)
+                    m=$(printf '%s' "$a" | sed 's/\.py$//; s#/#.#g')
+                    mod_args="$mod_args $m"
+                    ;;
+                tests.*)
+                    mod_args="$mod_args $a"
+                    ;;
+                *)
+                    all_unittest=0
+                    break
+                    ;;
+            esac
+        done
+        # If `-k` was the only flag with a corpus filter like `./x test -k foo`, route to run_tests.py unless a `tests.*` module was also named.
+        has_dotted_mod=0
+        for a in $mod_args; do
+            case "$a" in tests.*) has_dotted_mod=1 ;; esac
+        done
+        if [ "$all_unittest" -eq 1 ] && [ "$has_dotted_mod" -eq 1 ]; then
+            # shellcheck disable=SC2086
+            exec uv run --group bindgen python -m unittest $mod_args
+        fi
+        exec uv run --group bindgen python tests/run_tests.py "$@"
+        ;;
+    run)
+        if [ "${1:-}" = "--" ]; then
+            shift
+        fi
+        if [ $# -eq 0 ]; then
+            echo "usage: ./x run [--] <command...>" >&2
+            exit 2
+        fi
+        enter_slice_if_needed -- "$@"
+        exec "$@"
+        ;;
+    *)
+        echo "x: unknown subcommand '$cmd' (run './x help' for usage)" >&2
+        exit 2
+        ;;
+esac
