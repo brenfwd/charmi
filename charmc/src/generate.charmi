@@ -48,6 +48,14 @@ pub const CODE: []u8 = "D024"
 pub const ENV_OUT: []u8 = "CHARMI_GEN_OUT"
 /// The generator the child runs (outputs of the ones before it are visible as modules).
 pub const ENV_NAME: []u8 = "CHARMI_GEN_NAME"
+/// The root build's `target/gen` directory (where dependencies' `.deps/<pkg>/<gen>` roots live).
+pub const ENV_BASE: []u8 = "CHARMI_GEN_BASE"
+/// The current package's generator parent directory (`target/gen` for root, `target/gen/.deps/<pkg>` for a dep).
+pub const ENV_PBASE: []u8 = "CHARMI_GEN_PBASE"
+/// The directory of the package whose generator the child runs (`charmi.toml` is read there, D-2311).
+pub const ENV_PKG_DIR: []u8 = "CHARMI_GEN_PKG_DIR"
+/// The directory of the parent build's `charmi.lock`, so a dependency's generator resolves transitive git deps.
+pub const ENV_LOCK_DIR: []u8 = "CHARMI_GEN_LOCK_DIR"
 /// The files the child may read, absolute real paths, `\n`-separated.
 pub const ENV_INPUTS: []u8 = "CHARMI_GEN_INPUTS"
 /// The step quota of the compile of the generator (`limit_steps`).
@@ -62,9 +70,10 @@ const PASSED_VARS: [5][]u8 = ["HOME", "PATH", "XDG_CACHE_HOME", "TMPDIR", "CHARM
 /// The output a runner writes when `generate` called `gen.fail`.
 const FAIL_NAME: []u8 = "!error"
 const RUNNER: []u8 = "_run.charmi"
-/// The child's scratch directories below its generator's directory.
-const OUT_A: []u8 = ".out1"
-const OUT_B: []u8 = ".out2"
+/// The child's scratch directory below its generator's directory is `.w<pid><OUT_x>`: one per process and run, so two
+/// compiles of one package (the language server and a build) do not share the runner, outputs or depfile.
+const OUT_A: []u8 = "a"
+const OUT_B: []u8 = "b"
 
 fn put(out: &mut List(u8), s: []u8) Abort!void {
     match out.extend_from_slice(s) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
@@ -150,11 +159,89 @@ const Gen = struct {
     steps: u64,
 }
 
-/// Runs the generators of the root package's manifest (if any) and adds each output directory as a source
-/// root.  False after a diagnostic.  In a generator's own compile (`ENV_NAME`) nothing runs: the roots of the
-/// generators listed before it are added, so its module can import their outputs.
+/// Runs the generators of every package of the build (D-2311): each dependency's, in dependency order, then the
+/// root package's manifest, and adds each output directory as a source root of its package (a dependency's
+/// output is a module of the dependency: `import dep.tables` from the root, `import tables` inside it).  False
+/// after a diagnostic.  In a generator's own compile (`ENV_NAME`) no generator runs again: the roots of the
+/// dependencies and of the generators listed before it are added, so its module can import their outputs.
 pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchPath) Abort!bool {
-    let m = match sp.the_manifest() {
+    let root_mi = match sp.manifest {
+        Some(mi) => mi,
+        None => return Ok(true),
+    }
+    var base = List(u8).init(ds.alloc())
+    defer base.deinit()
+    var ldir = List(u8).init(ds.alloc())
+    defer ldir.deinit()
+    if env.vars().get(ENV_BASE) is Some(b) and b.len > 0 {
+        put(&mut base, b)?
+    } else if sp.manifests.get(root_mi as usize) is Some(rm) {
+        var rabs = List(u8).init(ds.alloc())
+        defer rabs.deinit()
+        let rd = ds.get_text(rm.dir)
+        if not driver.abspath(rd, &mut rabs) { put(&mut rabs, rd)? }
+        join(&mut base, rabs.as_slice(), GEN_DIR)?
+    } else {
+        return Ok(true)
+    }
+    if env.vars().get(ENV_LOCK_DIR) is Some(l) and l.len > 0 {
+        put(&mut ldir, l)?
+    } else if sp.manifests.get(root_mi as usize) is Some(rm) {
+        let ld = ds.get_text(project.lock_dir(rm))
+        if not driver.abspath(ld, &mut ldir) { put(&mut ldir, ld)? }
+    }
+    var order = List(u32).init(ds.alloc())
+    defer order.deinit()
+    dep_order(sp, sp.deps.as_slice(), &mut order)?
+    for i in order.as_slice() {
+        let mi = match sp.pkg_info(i) {
+            Some(info) => info.manifest ?? continue,
+            None => continue,
+        }
+        if not run_package(env, opts, ds, sp, mi, Some(i), base.as_slice(), ldir.as_slice())? {
+            return Ok(false)
+        }
+    }
+    run_package(env, opts, ds, sp, root_mi, None, base.as_slice(), ldir.as_slice())
+}
+
+/// The packages `all` after the ones they depend on, into `out`.  Passes add each package whose dependencies are
+/// all in `out`; a cycle (the resolver reports it) is added as it stands.
+fn dep_order(sp: &SearchPath, all: []u32, out: &mut List(u32)) Abort!void {
+    while out.len() < all.len {
+        let before = out.len()
+        for pkg in all {
+            if mem.index_of(u32, out.as_slice(), pkg).is_some() { continue }
+            var ready = true
+            if sp.pkg_info(pkg) is Some(info) {
+                for d in info.deps.as_slice() {
+                    let known = mem.index_of(u32, all, d).is_some()
+                    if known and mem.index_of(u32, out.as_slice(), d).is_none() { ready = false }
+                }
+            }
+            if ready { out.push(pkg)? }
+        }
+        if out.len() == before {
+            for pkg in all {
+                if mem.index_of(u32, out.as_slice(), pkg).is_none() { out.push(pkg)? }
+            }
+        }
+    }
+    Ok()
+}
+
+/// The generators of manifest `mi`: of the root package (`pkg` None) or of dependency `pkg`.
+fn run_package(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    mi: u32,
+    pkg: ?u32,
+    base: []u8,
+    lock_dir: []u8,
+) Abort!bool {
+    let m = match sp.manifests.get(mi as usize) {
         Some(m) => m,
         None => return Ok(true),
     }
@@ -163,6 +250,8 @@ pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchP
     defer gens.deinit()
     var globs = List(Text).init(ds.alloc())
     defer globs.deinit()
+    var roots = List(Text).init(ds.alloc())
+    defer roots.deinit()
     for g in m.generators.as_slice() {
         gens.push(Gen {
             name: g.name,
@@ -173,35 +262,65 @@ pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchP
         })?
     }
     for t in m.generator_inputs.as_slice() { globs.push(t)? }
+    for t in m.roots.as_slice() { roots.push(t)? }
     let pkg_dir = m.dir
     var abs = List(u8).init(ds.alloc())
     defer abs.deinit()
     let dir0 = ds.get_text(pkg_dir)
     if not driver.abspath(dir0, &mut abs) { put(&mut abs, dir0)? }
+    var pbase = List(u8).init(ds.alloc())
+    defer pbase.deinit()
+    if pkg is Some(p) {
+        let pname = match sp.pkg_info(p) {
+            Some(info) => ds.get_text(info.name),
+            None => "",
+        }
+        join(&mut pbase, base, ".deps")?
+        pbase.push(47)?
+        put(&mut pbase, pname)?
+    } else if env.vars().get(ENV_PBASE) is Some(pb) and pb.len > 0 {
+        put(&mut pbase, pb)?
+    } else {
+        put(&mut pbase, base)?
+    }
+    let in_child = env.vars().get(ENV_NAME).is_some()
     var mine: []u8 = ""
     var own = List(u8).init(ds.alloc())
     defer own.deinit()
-    match env.vars().get(ENV_NAME) {
-        Some(v) => {
-            put(&mut own, v)?
-            mine = own.as_slice()
-        },
-        None => {},
+    if pkg.is_none() {
+        match env.vars().get(ENV_NAME) {
+            Some(v) => {
+                put(&mut own, v)?
+                mine = own.as_slice()
+            },
+            None => {},
+        }
     }
     for g in gens.as_slice() {
         let name = ds.get_text(g.name)
         if mine.len > 0 and mem.eql(u8, name, mine) { break }
         var gdir = List(u8).init(ds.alloc())
         defer gdir.deinit()
-        join(&mut gdir, abs.as_slice(), GEN_DIR)?
-        gdir.push(47)?
-        put(&mut gdir, name)?
-        if mine.len == 0 {
-            if not run_one(env, opts, ds, abs.as_slice(), g, globs.as_slice(), gdir.as_slice())? {
+        join(&mut gdir, pbase.as_slice(), name)?
+        if not in_child {
+            if not run_one(
+                env,
+                opts,
+                ds,
+                abs.as_slice(),
+                base,
+                pbase.as_slice(),
+                lock_dir,
+                g,
+                globs.as_slice(),
+                roots.as_slice(),
+                gdir.as_slice(),
+            )? {
+                remove_outputs(env, ds, gdir.as_slice())?
                 return Ok(false)
             }
         }
-        let _ = project.add_generated_root(env, ds, sp, gdir.as_slice())?
+        let _ = project.add_generated_root(env, ds, sp, gdir.as_slice(), pkg)?
     }
     Ok(true)
 }
@@ -228,8 +347,12 @@ fn run_one(
     opts: &Options,
     ds: &mut Diagnostics,
     dir: []u8,
+    base: []u8,
+    pbase: []u8,
+    lock_dir: []u8,
     g: Gen,
     globs: []Text,
+    roots: []Text,
     gdir: []u8,
 ) Abort!bool {
     var name = List(u8).init(ds.alloc())
@@ -262,6 +385,9 @@ fn run_one(
     }
     let job = Job {
         dir: dir,
+        base: base,
+        pbase: pbase,
+        lock_dir: lock_dir,
         name: name.as_slice(),
         module: module.as_slice(),
         steps: g.steps,
@@ -301,6 +427,7 @@ fn run_one(
     if cacheable {
         buildcache.key_of("gen", comp.as_slice(), parts.as_slice(), &mut key)?
         if from_cache(env, ds, gdir, key.as_slice())? {
+            if not check_no_clash(env, ds, dir, name.as_slice(), roots, gdir)? { return Ok(false) }
             ds.count(diagnostics.GEN_HITS)
             return Ok(true)
         }
@@ -331,14 +458,65 @@ fn run_one(
         }
     }
     if not restore(env, ds, gdir, outputs.as_slice())? { return Ok(false) }
+    if not check_no_clash(env, ds, dir, name.as_slice(), roots, gdir)? { return Ok(false) }
     if cacheable { to_cache(env, ds, key.as_slice(), outputs.as_slice(), deps.as_slice())? }
     log_deps(env, ds, deps.as_slice())?
+    Ok(true)
+}
+
+/// Refuses an output file in `gdir` whose name already exists at the top of one of the package's source roots
+/// (`src/NAME.charmi`, D-2310): the package's root would shadow the generated file.
+fn check_no_clash(
+    env: &Env,
+    ds: &mut Diagnostics,
+    dir: []u8,
+    gen_name: []u8,
+    roots: []Text,
+    gdir: []u8,
+) Abort!bool {
+    var names = List(u8).init(ds.alloc())
+    defer names.deinit()
+    if not inputs.names_now(env, gdir, &mut names) { return Ok(true) }
+    var k: usize = 0
+    while k < cheaders.word_count(names.as_slice()) {
+        let nm = cheaders.word_at(names.as_slice(), k)
+        k += 1
+        if mem.starts_with(u8, nm, ".") { continue }
+        for rt in roots {
+            let r = ds.get_text(rt)
+            var rdir = List(u8).init(ds.alloc())
+            defer rdir.deinit()
+            join(&mut rdir, dir, r)?
+            var full = List(u8).init(ds.alloc())
+            defer full.deinit()
+            join(&mut full, rdir.as_slice(), nm)?
+            if driver.is_file(env, full.as_slice()) {
+                var what = List(u8).init(ds.alloc())
+                defer what.deinit()
+                put(&mut what, "wrote `")?
+                put(&mut what, nm)?
+                put(&mut what, "`, which clashes with `")?
+                join(&mut what, r, nm)?
+                put(&mut what, "`")?
+                return failed(
+                    ds,
+                    gen_name,
+                    what.as_slice(),
+                    "choose another output file name in `gen.write`: a package's own source root comes before `target/gen/`",
+                    "",
+                )
+            }
+        }
+    }
     Ok(true)
 }
 
 /// What a run of one generator needs to know about it.
 const Job = struct {
     dir: []u8,
+    base: []u8,
+    pbase: []u8,
+    lock_dir: []u8,
     name: []u8,
     module: []u8,
     steps: u64,
@@ -367,7 +545,9 @@ fn to_cache(env: &Env, ds: &mut Diagnostics, key: []u8, outputs: []u8, deps: []u
         buildcache.w_bytes(&mut p, path)?
         buildcache.w_bytes(&mut p, h.as_slice())?
     }
-    let _ = buildcache.store_here(env, "gen", key, p.as_slice())
+    if buildcache.store_here(env, "gen", key, p.as_slice()) {
+        buildcache.maybe_evict(env)
+    }
     Ok()
 }
 
@@ -431,18 +611,15 @@ fn note_read(env: &Env, ds: &mut Diagnostics, path: []u8) Abort!void {
 
 // -- the payload: (name, data) pairs --------------------------------------------------------------------
 
-/// Writes the pairs of `payload` into `gdir` (made if needed; the files of an earlier run removed first).
-/// False if `payload` is not well formed or a file cannot be written (a cache entry then misses).
-fn restore(env: &Env, ds: &mut Diagnostics, gdir: []u8, payload: []u8) Abort!bool {
-    if not make_dirs(env, gdir) {
-        return failed(
-            ds,
-            gdir,
-            "cannot make its output directory",
-            "check that `target/` is writable",
-            "",
-        )
-    }
+/// A generator's directory that is a symbolic link is removed (never followed: what is written or removed
+/// there must stay below `target/gen/`).
+fn unlink_dir(env: &Env, d: []u8) void {
+    if inputs.islink_now(d) { let _ = env.fs().remove_file(d) }
+}
+
+/// Removes the files a generator's directory holds (not the hidden scratch directories): the outputs of an
+/// earlier run, which must not outlive a run that failed or wrote fewer files.
+fn remove_outputs(env: &Env, ds: &mut Diagnostics, gdir: []u8) Abort!void {
     var old = List(u8).init(ds.alloc())
     defer old.deinit()
     if inputs.names_now(env, gdir, &mut old) {
@@ -457,6 +634,23 @@ fn restore(env: &Env, ds: &mut Diagnostics, gdir: []u8, payload: []u8) Abort!boo
             let _ = env.fs().remove_file(p.as_slice())
         }
     }
+    Ok()
+}
+
+/// Writes the pairs of `payload` into `gdir` (made if needed; the files of an earlier run removed first).
+/// False if `payload` is not well formed or a file cannot be written (a cache entry then misses).
+fn restore(env: &Env, ds: &mut Diagnostics, gdir: []u8, payload: []u8) Abort!bool {
+    unlink_dir(env, gdir)
+    if not make_dirs(env, gdir) {
+        return failed(
+            ds,
+            gdir,
+            "cannot make its output directory",
+            "check that `target/` is writable",
+            "",
+        )
+    }
+    remove_outputs(env, ds, gdir)?
     var rd = Rd.init()
     let count = rd.r_u32(payload)
     var i: u32 = 0
@@ -464,7 +658,7 @@ fn restore(env: &Env, ds: &mut Diagnostics, gdir: []u8, payload: []u8) Abort!boo
         let nm = buildcache.at(payload, rd.bytes(payload))
         let data = buildcache.at(payload, rd.bytes(payload))
         i += 1
-        if rd.bad or nm.len == 0 { break }
+        if rd.bad or not diagnostics.gen_output_name_ok(nm) { return Ok(false) }
         var p = List(u8).init(ds.alloc())
         defer p.deinit()
         join(&mut p, gdir, nm)?
@@ -509,7 +703,7 @@ fn runner_text(
         }
         put(out, "    gen.GenFile { name: \"")?
         put(out, rel)?
-        put(out, "\", data: @embed_file(\"../../../")?
+        put(out, "\", data: @embed_file(\"")?
         put(out, rel)?
         put(out, "\") },\n")?
     }
@@ -520,7 +714,8 @@ fn runner_text(
     Ok(true)
 }
 
-/// Runs generator `name` once: its outputs (the pairs of the payload format) into `payload`.
+/// Runs generator `name` once: its outputs (the pairs of the payload format) into `payload`.  The scratch
+/// directory (see `OUT_A`) is removed afterwards, whatever came out.
 fn run_child(
     env: &Env,
     opts: &Options,
@@ -530,25 +725,49 @@ fn run_child(
     payload: &mut List(u8),
     deps: &mut List(u8),
 ) Abort!bool {
+    unlink_dir(env, job.gdir)
+    if not make_dirs(env, job.gdir) {
+        return failed(
+            ds,
+            job.name,
+            "cannot make its output directory",
+            "check that `target/` is writable",
+            "",
+        )
+    }
+    var work = List(u8).init(ds.alloc())
+    defer work.deinit()
+    join(&mut work, job.gdir, ".w")?
+    push_dec(&mut work, u64.try_from(sys.pid()) ?? 0)?
+    put(&mut work, scratch)?
+    let r = run_child_in(env, opts, ds, job, work.as_slice(), payload, deps)
+    var outdir = List(u8).init(ds.alloc())
+    defer outdir.deinit()
+    join(&mut outdir, work.as_slice(), "out")?
+    clear_dir(env, ds, outdir.as_slice())?
+    clear_dir(env, ds, work.as_slice())?
+    r
+}
+
+fn run_child_in(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    job: &Job,
+    work: []u8,
+    payload: &mut List(u8),
+    deps: &mut List(u8),
+) Abort!bool {
     let dir = job.dir
     let name = job.name
     let module = job.module
     let steps = job.steps
     let files = job.files
     let gdir = job.gdir
-    if not make_dirs(env, gdir) {
-        return failed(
-            ds,
-            name,
-            "cannot make its output directory",
-            "check that `target/` is writable",
-            "",
-        )
-    }
+    clear_dir(env, ds, work)?
     var outdir = List(u8).init(ds.alloc())
     defer outdir.deinit()
-    join(&mut outdir, gdir, scratch)?
-    clear_dir(env, ds, outdir.as_slice())?
+    join(&mut outdir, work, "out")?
     if not make_dirs(env, outdir.as_slice()) {
         return failed(
             ds,
@@ -560,7 +779,7 @@ fn run_child(
     }
     var runner = List(u8).init(ds.alloc())
     defer runner.deinit()
-    join(&mut runner, gdir, RUNNER)?
+    join(&mut runner, work, RUNNER)?
     var text = List(u8).init(ds.alloc())
     defer text.deinit()
     if not runner_text(ds, dir, name, module, files, &mut text)? { return Ok(false) }
@@ -584,6 +803,10 @@ fn run_child(
     }
     word2(&mut argv, "CHARMI_GEN_OUT=", outdir.as_slice())?
     word2(&mut argv, "CHARMI_GEN_NAME=", name)?
+    word2(&mut argv, "CHARMI_GEN_BASE=", job.base)?
+    word2(&mut argv, "CHARMI_GEN_PBASE=", job.pbase)?
+    word2(&mut argv, "CHARMI_GEN_PKG_DIR=", dir)?
+    if job.lock_dir.len > 0 { word2(&mut argv, "CHARMI_GEN_LOCK_DIR=", job.lock_dir)? }
     put(&mut argv, "CHARMI_GEN_STEPS=")?
     push_dec(&mut argv, steps)?
     argv.push(0)?
@@ -611,7 +834,7 @@ fn run_child(
     word(&mut argv, "--quiet")?
     var depfile = List(u8).init(ds.alloc())
     defer depfile.deinit()
-    join(&mut depfile, gdir, ".deps")?
+    join(&mut depfile, work, "deps")?
     word(&mut argv, "--emit-deps")?
     word(&mut argv, depfile.as_slice())?
     if opts.stdlib is Some(s) { word2(&mut argv, "--stdlib=", s)? }
@@ -625,17 +848,28 @@ fn run_child(
     }
     let _ = env.fs().remove_file(runner.as_slice())
     if st != 0 {
+        // The child's own first error is the primary message and the rest of its output a note, its paths
+        // relative to the package (D-2310).
+        var shown = List(u8).init(ds.alloc())
+        defer shown.deinit()
+        relative_paths(without_summary(text_out.as_slice()), dir, &mut shown)?
         var what = List(u8).init(ds.alloc())
         defer what.deinit()
-        put(&mut what, "failed (exit status ")?
-        push_dec(&mut what, (if st < 0 { 0 -% st } else { st }).truncate(u64))?
-        put(&mut what, ")")?
+        let first = first_error(shown.as_slice())
+        if first.len > 0 {
+            put(&mut what, "failed: ")?
+            put(&mut what, first)?
+        } else {
+            put(&mut what, "failed (exit status ")?
+            push_dec(&mut what, (if st < 0 { 0 -% st } else { st }).truncate(u64))?
+            put(&mut what, ")")?
+        }
         return failed(
             ds,
             name,
             what.as_slice(),
             "fix the error shown below, or check `module` and `inputs` of its `[[build.generate]]` in charmi.toml",
-            without_summary(text_out.as_slice()),
+            shown.as_slice(),
         )
     }
     // The files it read besides the inputs (the make-style file `--emit-deps` wrote).
@@ -700,6 +934,46 @@ fn run_child(
     }
     clear_dir(env, ds, outdir.as_slice())?
     Ok(true)
+}
+
+/// The message of the first `error...: MESSAGE` line of the child's output ("" if there is none).
+fn first_error(text: []u8) []u8 {
+    var i: usize = 0
+    while i < text.len {
+        var j = i
+        while j < text.len and text[j] != 10 { j += 1 }
+        let line = text.slice(i, j) ?? ""
+        if mem.starts_with(u8, line, "error") {
+            var c: usize = 5
+            while c +% 1 < line.len {
+                if *(line.get(c) ?? &0) == b':' and *(line.get(c +% 1) ?? &0) == b' ' {
+                    return line.slice(c +% 2, line.len) ?? ""
+                }
+                c = c +% 1
+            }
+        }
+        i = j + 1
+    }
+    ""
+}
+
+/// `text` with every `DIR/` taken out: the package's own paths as `charmi.toml` spells them.
+fn relative_paths(text: []u8, dir: []u8, out: &mut List(u8)) Abort!void {
+    var prefix = List(u8).init(out.alloc)
+    defer prefix.deinit()
+    put(&mut prefix, dir)?
+    if not mem.ends_with(u8, dir, "/") { prefix.push(47)? }
+    let p = prefix.as_slice()
+    var i: usize = 0
+    while i < text.len {
+        if mem.starts_with(u8, text.slice(i, text.len) ?? "", p) {
+            i += p.len
+        } else {
+            out.push(text[i])?
+            i += 1
+        }
+    }
+    Ok()
 }
 
 const SUMMARY: []u8 = "error: aborting due to"
