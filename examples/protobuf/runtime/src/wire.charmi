@@ -26,6 +26,7 @@ import std.mem.Box
 import std.str.Str
 import std.str.String
 import std.testing
+import std.wire
 
 // -- keys -----------------------------------------------------------------------
 
@@ -42,6 +43,15 @@ pub const I32: u8 = 5
 pub const MAX_FIELD: u32 = 536870911
 /// The largest length of a message or of a length-delimited field (2 GiB - 1).
 pub const MAX_LEN: usize = 2147483647
+
+/// Protobuf protocol defaults under std.wire.
+pub const PROTOCOL: std.wire.Protocol = std.wire.Protocol {
+    endian: std.wire.Endian.Little,
+    varint: std.wire.VarKind.LEB,
+    bools: std.wire.Bools.Nonzero,
+    prefix: std.wire.Prefix.Varint,
+    max_len: MAX_LEN,
+}
 
 /// A field's key, as read: its number, its wire type, and where it starts in the input.
 pub const Key = struct {
@@ -245,7 +255,7 @@ pub const Mark = struct { end: usize }
 /// error being reported.
 pub const Reader = struct {
     data: []u8,
-    pos: usize,
+    wire_in: std.wire.In,
     end: usize,
     depth: u32,
     max_depth: u32,
@@ -260,7 +270,7 @@ pub const Reader = struct {
     pub fn with_limits(input: Input, limits: Limits) DecodeError!Reader {
         let r = Reader {
             data: input.data,
-            pos: 0,
+            wire_in: std.wire.In { pos: 0 },
             end: input.data.len,
             depth: 0,
             max_depth: limits.max_depth,
@@ -274,11 +284,11 @@ pub const Reader = struct {
     }
 
     /// Offset of the next byte.
-    pub fn position(self: &Self) usize { self.pos }
+    pub fn position(self: &Self) usize { self.wire_in.pos }
 
     /// The error for `p` at the current position.
     pub fn fail(self: &Self, p: Problem) DecodeError {
-        DecodeError.Invalid(p, Location.at(self.pos))
+        DecodeError.Invalid(p, Location.at(self.wire_in.pos))
     }
 
     /// Records that the error being returned happened inside field `field` (named
@@ -303,10 +313,11 @@ pub const Reader = struct {
     }
 
     fn byte(self: &mut Self) DecodeError!u8 {
-        if self.pos >= self.end { return Err(self.fail(.Truncated)) }
-        let b = self.data.get(self.pos) ?? return Err(self.fail(.Truncated))
-        self.pos += 1
-        Ok(*b)
+        if self.wire_in.pos >= self.end { return Err(self.fail(.Truncated)) }
+        match self.wire_in.byte("", self.data.slice(0, self.end) ?? "") {
+            Ok(b) => Ok(b),
+            Err(_) => Err(self.fail(.Truncated)),
+        }
     }
 
     /// A base-128 varint: at most 10 bytes, and the 10th may only hold bit 63.
@@ -331,19 +342,32 @@ pub const Reader = struct {
 
     // `n` (4 or 8) bytes, little endian.
     fn fixed(self: &mut Self, n: Range(u32, 1, 9)) DecodeError!u64 {
-        var v: u64 = 0
-        for i in 0u32..n {
-            let b = self.byte()?
-            v = v | (b as u64).shl_wrapping(i * 8)
+        let slice = self.data.slice(0, self.end) ?? ""
+        match n {
+            4 => match self.wire_in.fixed("", slice, u32, std.wire.Endian.Little) {
+                Ok(v) => Ok(v as u64),
+                Err(_) => Err(self.fail(.Truncated)),
+            },
+            8 => match self.wire_in.fixed("", slice, u64, std.wire.Endian.Little) {
+                Ok(v) => Ok(v),
+                Err(_) => Err(self.fail(.Truncated)),
+            },
+            _ => {
+                var v: u64 = 0
+                for i in 0u32..n {
+                    let b = self.byte()?
+                    v = v | (b as u64).shl_wrapping(i * 8)
+                }
+                Ok(v)
+            },
         }
-        Ok(v)
     }
 
     // A length prefix, checked against the bytes left in the current message.
     fn length(self: &mut Self) DecodeError!usize {
-        let at = self.pos
+        let at = self.wire_in.pos
         let n = self.varint()?
-        let left = if self.end > self.pos { self.end - self.pos } else { 0 }
+        let left = if self.end > self.wire_in.pos { self.end - self.wire_in.pos } else { 0 }
         if n > (left as u64) {
             return Err(DecodeError.Invalid(.TooLarge, Location.at(at)))
         }
@@ -352,17 +376,18 @@ pub const Reader = struct {
 
     // The next `n` bytes (already checked by `length`) as a view.
     fn take(self: &mut Self, n: usize) DecodeError![]u8 {
-        let stop = self.pos.checked_add(n) ?? return Err(self.fail(.TooLarge))
+        let stop = self.wire_in.pos.checked_add(n) ?? return Err(self.fail(.TooLarge))
         if stop > self.end { return Err(self.fail(.Truncated)) }
-        let s = self.data.slice(self.pos, stop) ?? return Err(self.fail(.Truncated))
-        self.pos = stop
-        Ok(s)
+        match self.wire_in.take("", self.data.slice(0, self.end) ?? "", n) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(self.fail(.Truncated)),
+        }
     }
 
     /// The next field's key, or `None` at the end of the current message.
     pub fn next_key(self: &mut Self) DecodeError!?Key {
-        if self.pos >= self.end { return Ok(None) }
-        let at = self.pos
+        if self.wire_in.pos >= self.end { return Ok(None) }
+        let at = self.wire_in.pos
         let k = self.varint()?
         let field = k >> 3
         let wire = (k & 7).truncate(u8)
@@ -397,13 +422,13 @@ pub const Reader = struct {
         if key.wire != LEN {
             let v = self.read(K, key)?
             var none = *self
-            none.end = self.pos  // nothing after the one element
+            none.end = self.wire_in.pos  // nothing after the one element
             return Ok(Elements(K) { r: none, single: Some(v) })
         }
         let n = self.length()?
         var run = *self
-        run.end = self.pos +% n  // `length` checked `n <= end - pos`
-        self.pos = run.end
+        run.end = self.wire_in.pos +% n  // `length` checked `n <= end - pos`
+        self.wire_in.pos = run.end
         Ok(Elements(K) { r: run, single: None })
     }
 
@@ -420,7 +445,9 @@ pub const Reader = struct {
         match Str.from_utf8(b) {
             Ok(s) => Ok(s),
             // At the string's first byte.
-            Err(_) => Err(DecodeError.Invalid(.InvalidUtf8, Location.at(self.pos -% b.len))),
+            Err(_) => Err(
+                DecodeError.Invalid(.InvalidUtf8, Location.at(self.wire_in.pos -% b.len)),
+            ),
         }
     }
 
@@ -433,7 +460,7 @@ pub const Reader = struct {
             return Err(DecodeError.Invalid(.TooDeep, Location.at(key.at)))
         }
         let m = Mark { end: self.end }
-        self.end = self.pos +% n  // `length` checked `n <= end - pos`
+        self.end = self.wire_in.pos +% n  // `length` checked `n <= end - pos`
         self.depth = self.depth +% 1  // below `max_depth`
         Ok(m)
     }
@@ -488,7 +515,7 @@ pub const Reader = struct {
             },
             _ => return Err(self.wrong(key)),
         }
-        match self.data.slice(key.at, self.pos) {
+        match self.data.slice(key.at, self.wire_in.pos) {
             Some(s) => Ok(s),
             None => Err(self.fail(.Truncated)),
         }
@@ -512,7 +539,7 @@ pub fn Elements(comptime K: type) type {
                 self.single = None
                 return Ok(Some(v))
             }
-            if self.r.pos >= self.r.end { return Ok(None) }
+            if self.r.wire_in.pos >= self.r.end { return Ok(None) }
             Ok(Some(self.r.value(K)?))
         }
     }
