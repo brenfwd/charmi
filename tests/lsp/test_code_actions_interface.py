@@ -107,6 +107,40 @@ class InterfaceStubTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("+    fn write", r.stdout)
 
+    def test_one_line_body_str_const_and_fallible_void(self):
+        src = (
+            "import std.str.Str\n\n"
+            "const Err = enum { Fail }\n"
+            "const Proto = interface {\n"
+            "    const TAG: Str\n"
+            "    fn ping(self: &Self) Err!void\n"
+            "}\n"
+            "const OneLine = @satisfies(Proto) struct { v: u32 }\n"
+            "const EmptyLine = @satisfies(Proto) struct {}\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_interface_oneline.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("@satisfies(Proto) struct { v: u32 }") + 12)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        titles = [a["title"] for a in acts]
+        self.assertIn("Add the missing members of `Proto` (placeholder bodies)", titles)
+        act = acts[titles.index("Add the missing members of `Proto` (placeholder bodies)")]
+        after = apply_edits(src, act["edit"]["changes"][uri])
+        self.assertIn('const TAG: Str = ""\n', after)
+        self.assertIn("fn ping(self: &Self) Err!void { Ok() }\n", after)
+        pos2 = offset_to_pos(after, after.index("@satisfies(Proto) struct {}") + 12)
+        self.c.open(uri_for("code_actions_interface_oneline_2.charmi"), after)
+        acts2 = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri_for("code_actions_interface_oneline_2.charmi")},
+            "range": {"start": pos2, "end": pos2}, "context": {"diagnostics": []}})
+        act2 = next(a for a in acts2 if a["title"].startswith("Add the missing members"))
+        after2 = apply_edits(after, act2["edit"]["changes"][uri_for("code_actions_interface_oneline_2.charmi")])
+        diags = self.c.open(uri_for("code_actions_interface_oneline_after.charmi"), after2)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
+
 
 if __name__ == "__main__":
     unittest.main()

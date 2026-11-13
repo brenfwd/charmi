@@ -193,9 +193,15 @@ class GenerateTest(unittest.TestCase):
 
     def test_two_missing_arms_one_at_a_time(self):
         acts = self.actions_at("    match c {\n        Color.Red => {},\n    }", 6)
-        self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Green => {}`"])
+        self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Green => {}`", "Add all missing arms"])
         text, errors = self.after(acts[0])
         self.assertIn("        Color.Red => {},\n        Color.Green => {},\n    }\n", text)
+        all_text, all_errors = self.after(acts[1])
+        self.assertIn(
+            "        Color.Red => {},\n        Color.Green => {},\n        Color.Blue => {},\n    }\n",
+            all_text,
+        )
+        self.assertEqual(all_errors.count("T022"), 3)  # only the other three incomplete matches stay
 
     def test_missing_arm(self):
         acts = self.actions_at("Color.Green => {},\n    }")
@@ -259,6 +265,37 @@ class GenerateTest(unittest.TestCase):
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("would apply 0 fixes to", r.stderr)
+
+    def test_import_unloaded_std_symbol_and_module(self):
+        src = (
+            "import std.mem\n\n"
+            "fn f(a: mem.Allocator, d: &fs.Dir) u32 {\n"
+            "    let _ = a\n"
+            "    let _ = d\n"
+            "    crc32(\"ab\")\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_generate_std_tree.charmi")
+        self.c.open(uri, src)
+        # Symbol from unloaded `std.hash.crc32.crc32`
+        pos = offset_to_pos(src, src.index("crc32") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Import `std.hash.crc32.crc32`"])
+        after1 = apply_edits(src, acts[0]["edit"]["changes"][uri])
+        self.assertIn("import std.hash.crc32.crc32\nimport std.mem\n", after1)
+        # Std module fallback `std.fs` for `fs.Dir`
+        pos2 = offset_to_pos(after1, after1.index("fs.Dir"))
+        uri2 = uri_for("code_actions_generate_std_tree_2.charmi")
+        self.c.open(uri2, after1)
+        acts2 = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri2}, "range": {"start": pos2, "end": pos2}, "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts2], ["Import `std.fs`"])
+        after2 = apply_edits(after1, acts2[0]["edit"]["changes"][uri2])
+        self.assertIn("import std.fs\nimport std.hash.crc32.crc32\nimport std.mem\n", after2)
+        diags = self.c.open(uri_for("code_actions_generate_std_tree_after.charmi"), after2)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
 
 
 if __name__ == "__main__":

@@ -218,3 +218,90 @@ class ReviewFindingsTest(unittest.TestCase):
     def test_one_action_for_a_value_with_two_exits(self):
         self.assertEqual(self.titles_at("let slot"),
                          ["Generate `deinit` for `Slot` and add `defer slot.deinit()`"])
+
+    def test_one_line_linear_struct(self):
+        src = "const Tok = linear struct { id: u32 }\n\npub fn main() void {}\n"
+        uri = uri_for("code_actions_deinit_oneline.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("Tok") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Generate `deinit` for `Tok`"])
+        after = apply_edits(src, acts[0]["edit"]["changes"][uri])
+        self.assertIn(
+            "const Tok = linear struct {\n    id: u32,\n\n    pub fn deinit(self: Self) void {\n        let Tok { id: _ } = self\n    }\n}\n",
+            after,
+        )
+        diags = self.c.open(uri_for("code_actions_deinit_oneline_after.charmi"), after)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
+
+    def test_one_line_multi_field_linear_struct(self):
+        src = (
+            "import std.collections.List\n\n"
+            "const OneLine = linear struct { raw: List(u8), len: u32 }\n\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_deinit_oneline2.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("OneLine") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Generate `deinit` for `OneLine`"])
+        after = apply_edits(src, acts[0]["edit"]["changes"][uri])
+        self.assertIn(
+            "const OneLine = linear struct {\n"
+            "    raw: List(u8),\n"
+            "    len: u32,\n\n"
+            "    pub fn deinit(self: Self) void {\n"
+            "        let OneLine { raw, len: _ } = self\n"
+            "        raw.deinit()\n"
+            "    }\n"
+            "}\n",
+            after,
+        )
+        diags = self.c.open(uri_for("code_actions_deinit_oneline2_after.charmi"), after)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
+
+    def test_generate_deinit_offered_when_c011_masked_l001(self):
+        src = (
+            "import std.collections.List\n"
+            "import std.collections.Map\n"
+            "import std.heap\n\n"
+            "const Buf = linear struct {\n    bytes: List(u8),\n}\n\n"
+            "const Entry = linear struct {\n    payload: Buf,\n}\n\n"
+            "const Ledger = linear struct {\n    entries: List(Entry),\n    cache: Map(u32, Buf),\n}\n\n"
+            "fn work() !void {\n"
+            "    let alloc = heap.page()\n"
+            "    var ldg = Ledger { entries: List(Entry).init(alloc), cache: Map(u32, Buf).init(alloc) }\n"
+            "    let e = Entry { payload: Buf { bytes: List(u8).init(alloc) } }\n"
+            "    ldg.entries.push(e)?\n"
+            "    let b = Buf { bytes: List(u8).init(alloc) }\n"
+            "    if ldg.cache.insert(1, b)? is Some(old) { old.deinit() }\n"
+            "    Ok()\n"
+            "}\n\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_deinit_unmask.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("Ledger") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        titles = [a["title"] for a in acts]
+        self.assertIn("Generate `deinit` for `Ledger`, `Buf` and `Entry`", titles)
+        chosen = [a for a in acts if a["title"] == "Generate `deinit` for `Ledger`, `Buf` and `Entry`"][0]
+        after_gen = apply_edits(src, chosen["edit"]["changes"][uri])
+        self.assertIn("pub const DISPOSABLE = true", after_gen)
+        # Remaining error is now L001 on `ldg`; applying `Add defer ldg.deinit()` clears all errors.
+        u2 = uri_for("code_actions_deinit_unmask_2.charmi")
+        self.c.open(u2, after_gen)
+        p2 = offset_to_pos(after_gen, after_gen.index("var ldg") + 4)
+        acts2 = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": u2}, "range": {"start": p2, "end": p2},
+            "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts2], ["Add `defer ldg.deinit()`"])
+        after_all = apply_edits(after_gen, acts2[0]["edit"]["changes"][u2])
+        diags = self.c.open(uri_for("code_actions_deinit_unmask_3.charmi"), after_all)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
