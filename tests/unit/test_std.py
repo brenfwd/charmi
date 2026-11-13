@@ -77,6 +77,21 @@ class StdRulesTests(unittest.TestCase):
         self.assertEqual(missing, [], "`unsafe` without a `// SAFETY:` comment (spec 7.1)")
         self.assertEqual(r.returncode, 0)
         self.assertGreater(len(doc["sites"]), 600)
+        # 11y-u5 phase B (D-2190, D-1890): `@audited` marks in std.crypto are listed by `charmc audit std`.
+        audited = {(f["module"], f["name"]) for f in doc["ffi"] if f["kind"] == "audited"}
+        want_audited = {
+            ("std.crypto.ct", "eq"),
+            ("std.crypto.secret", "expose"),
+            ("std.crypto.aes", "open"),
+            ("std.crypto.aes", "open_in_place"),
+            ("std.crypto.aes", "init"),
+            ("std.crypto.aes", "encryptor"),
+            ("std.crypto.aes", "decryptor"),
+            ("std.crypto.aes", "encryptor_for"),
+            ("std.crypto.aes", "decryptor_for"),
+        }
+        self.assertTrue(want_audited <= audited, f"missing @audited entries: {want_audited - audited}")
+        self.assertGreaterEqual(doc["groups"][0]["audited"], len(want_audited))
 
 
     def test_sys_binds_exit_group_not_libc_exit(self):

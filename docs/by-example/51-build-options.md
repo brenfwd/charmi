@@ -5,8 +5,6 @@ what its greeting says, whether it logs. `[options]` in `charmi.toml` declares e
 `--option NAME=VALUE` changes it for one build. The type is the default's: a boolean, a whole number or a one-line
 string.
 
-Note: the program below does not read an option yet, so its output is the same with or without `--option`; the command shows that the manifest and the flags are accepted and checked.
-
 `charmi.toml`
 ```toml
 [package]
@@ -20,26 +18,46 @@ motd = "hello"
 
 `src/main.charmi`
 ```charmi
+import std.build
 import std.io
 
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    io.println(&mut out, "server starting")?
+    const MAX: u32 = build.option(u32, "max_players")
+    let motd = build.option([]u8, "motd")
+    io.println(&mut out, "server starting (max {}, motd: {})", MAX, motd)?
+    comptime if build.option(bool, "verbose") {
+        io.println(&mut out, "verbose logging on")?
+    }
+    comptime if build.profile() == build.Profile.Debug {
+        io.println(&mut out, "profile: debug")?
+    } else {
+        io.println(&mut out, "profile: release/size")?
+    }
     Ok()
 }
 ```
 
 ```console
+$ charmi run
+server starting (max 20, motd: hello)
+profile: debug
+```
+
+```console
 $ charmi run --option max_players=50 --option verbose=true --option motd=welcome
-server starting
+server starting (max 50, motd: welcome)
+verbose logging on
+profile: debug
 ```
 
 - `--option` is repeatable and works on every command that compiles (`build`, `run`, `check`, `test`). The last
   value of a name wins. In a workspace, `--option app/max_players=50` sets the option of the member `app`.
-- Code reads an option at compile time, so `comptime if` drops what is off from the program:
+- Code reads an option at compile time with `std.build.option(T, "name")`, so `comptime if` drops what is off from
+  the program:
 
-```text
+```charmi
 import std.build
 
 const MAX: u32 = build.option(u32, "max_players")      // an integer type that holds the value
@@ -47,10 +65,7 @@ comptime if build.option(bool, "verbose") { log_all() }  // a bool
 let greeting: []u8 = build.option([]u8, "motd")         // a string
 ```
 
-  `std.build.option(T, "name")` and `std.build.profile()` (`Debug` for `-O0`, `Release` for `-O1` to `-O3`, `Size`
-  for `-Os`) are not declared in `std/build.charmi` yet: they arrive with the next compiler seed refresh. Until then
-  the command line and the manifest are checked, but a program cannot read the value, so this page's program
-  does not.
+- `std.build.profile()` answers `Profile.Debug` (`-O0`), `Profile.Release` (`-O1` to `-O3`) or `Profile.Size` (`-Os`).
 - Mistakes are errors that say what to do. A name the manifest lacks is `D023`, with the nearest name:
 
 ```text
