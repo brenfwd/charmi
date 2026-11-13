@@ -29,6 +29,7 @@ describe("package.json", () => {
       "charmi.server.cwd",
       "charmi.server.enable",
       "charmi.server.env",
+      "charmi.target",
       "charmi.test.command",
       "charmi.trace.server",
     ]);

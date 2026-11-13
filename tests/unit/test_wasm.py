@@ -616,7 +616,7 @@ def corpus_one(path: str) -> tuple[str, str]:
         exp = parse_expectations(f.read())
     tmp = tempfile.mkdtemp(prefix="charmi-wasm-")
     try:
-        wasm = os.path.join(tmp, "prog.wasm")
+        wasm = os.path.join(tmp, "a.out")
         r = build(path, wasm)
         if r.returncode != 0 or not os.path.exists(wasm):
             text = r.stdout + r.stderr
