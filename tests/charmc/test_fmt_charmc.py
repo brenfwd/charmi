@@ -311,6 +311,20 @@ class CliTests(Tmp):
                 # Past 256 levels the parser reports S009 (a syntax error), never a formatter bug.
                 self.assertNotIn("formatter bug", r.stderr)
 
+    def test_param_escape_attrs(self) -> None:
+        src = (
+            "const F = fn( &mut Lexer , @noescape []u8 , @escapes []u8 ) void\n"
+            "pub fn skip( @noescape x: []u8 , @escapes y: []u8 ) void {}\n"
+        )
+        want = (
+            "const F = fn(&mut Lexer, @noescape []u8, @escapes []u8) void\n"
+            "pub fn skip(@noescape x: []u8, @escapes y: []u8) void {}\n"
+        )
+        r = run(["-"], self.dir, src)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, want, ""))
+        r2 = run(["-"], self.dir, want)
+        self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, want, ""))
+
 
 class PerfTests(unittest.TestCase):
     def test_charmc_src_and_std_check_runs_clean(self) -> None:

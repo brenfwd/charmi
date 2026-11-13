@@ -97,6 +97,20 @@ class EscapeHoverTest(unittest.TestCase):
     def test_generic_no_line(self):
         self.assertNotIn("inferred (D-1720)", self.hover("fn size", 3))
 
+    def test_hover_on_parameter_read_only(self):
+        text = self.hover("chars: []u8) void {\n        if chars", 1)
+        self.assertIn("inferred (D-1720): `chars` is borrowed for the call only", text)
+
+    def test_hover_on_parameter_kept_and_use(self):
+        text = self.hover("chars: []u8) void {\n        self.last", 1)
+        self.assertIn("inferred (D-1720): `chars` may be kept beyond the call", text)
+        use_text = self.hover("self.last = chars", 13)
+        self.assertIn("inferred (D-1720): `chars` may be kept beyond the call", use_text)
+
+    def test_hover_on_parameter_returned(self):
+        text = self.hover("a: []u8, b: []u8", 0)
+        self.assertIn("inferred (D-1720): `a` may be returned", text)
+
 
 PROMISE_PROGRAM = """\
 const Sink = interface {
@@ -169,6 +183,24 @@ class EscapePromiseTest(unittest.TestCase):
         self.c.diagnostics_for(self.uri, 2)
         try:
             line, ch = find(text, "@esc", 0, 4)
+            items = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))["items"]
+            labels = [i["label"] for i in items]
+        finally:
+            self.c.change(self.uri, 3, [{"text": PROMISE_PROGRAM}])
+            self.c.diagnostics_for(self.uri, 3)
+        self.assertIn("escapes", labels)
+        self.assertIn("noescape", labels)
+
+    def test_hover_on_promised_parameter(self):
+        text = self.hover("chars: []u8) void {\n        self.pos = self.pos +% chars", 1)
+        self.assertIn("inferred (D-1720): `chars` is borrowed for the call only (promised: `@noescape`)", text)
+
+    def test_complete_inside_fn_type(self):
+        text = PROMISE_PROGRAM + "\nconst Emit = fn(&mut Lexer, @esc []u8) void\n"
+        self.c.change(self.uri, 2, [{"text": text}])
+        self.c.diagnostics_for(self.uri, 2)
+        try:
+            line, ch = find(text, "@esc []u8", 0, 4)
             items = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))["items"]
             labels = [i["label"] for i in items]
         finally:
