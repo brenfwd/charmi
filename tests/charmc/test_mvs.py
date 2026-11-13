@@ -866,7 +866,15 @@ class GitTimeoutTests(MvsCase):
         os.mkfifo(up)
         alive_r = os.open(alive, os.O_RDONLY | os.O_NONBLOCK)
         up_r = os.open(up, os.O_RDONLY | os.O_NONBLOCK)
-        d = self.fake_git(f"exec 9>{alive}\nsleep 3600 &\necho up > {up}\nexec sleep 3600\n")
+        helper = (
+            "import signal, time; "
+            "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+            f"open({up!r}, 'w').write('up\\n'); "
+            "time.sleep(3600)"
+        )
+        d = self.fake_git(
+            f'exec 9>{alive}\n{sys.executable} -c "{helper}" &\nexec sleep 3600\n'
+        )
         app = self.app({"http": "file://" + os.path.join(self.tmp, "x.git") + "@v1.0"})
         env = dict(os.environ, HOME=self.home, XDG_CACHE_HOME=os.path.join(self.home, ".cache"),
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", CHARMI_ALLOW_HOSTS="file")
@@ -937,3 +945,289 @@ class WorkspaceSeedTests(MvsCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[D016]", r.stderr)
         self.assertIn("`b -> http` needs v2.0", r.stderr)
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class Phase12gFeatureTests(MvsCase):
+    """Tests for vendor, tree --why/--outdated --check/--verbose, lock v2/--locked,
+    D026 branch warning, CHARMI_GIT_PROTOCOL, and [workspace] fetch-limit."""
+
+    def test_vendor_builds_offline_detects_corruption_and_ignores_stale_vendor(self) -> None:
+        self.package("lib", {"v1.0.0": {}, "v1.1.0": {}})
+        app = self.app({"lib": self.req("lib", "v1.0.0")})
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write('import lib\npub fn main() i32 { if lib.version() == "v1.0.0" { 0 } else { 1 } }\n')
+
+        r = self.charmi("vendor", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Vendored 1 package", r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(app, "vendor", "charmi-vendor.txt")))
+        self.assertIn("# charmi-vendor 1\n", self.read(os.path.join(app, "vendor", "charmi-vendor.txt")))
+        self.assertTrue(os.path.isdir(os.path.join(app, "vendor", "lib")))
+        self.assertFalse(os.path.exists(os.path.join(app, "vendor", "lib", ".charmi-pkg")))
+
+        # Delete the package cache AND poison git in PATH: builds still succeed from vendor/.
+        gitrepo.rmtree_force(os.path.join(self.home, ".cache", "charmi", "pkg"))
+        bad_git_dir = os.path.join(self.tmp, "badgit")
+        os.makedirs(bad_git_dir)
+        bad_git = os.path.join(bad_git_dir, "git")
+        with open(bad_git, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 127\n")
+        os.chmod(bad_git, 0o755)
+        r = self.charmi("run", "--locked", cwd=app, path_dir=bad_git_dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Re-running vendor is idempotent even while the cache is gone.
+        r = self.charmi("vendor", "--offline", "--locked", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Vendored 1 package", r.stderr)
+
+        # Hand-editing a vendored file reports D009 vendor corrupted.
+        vlib = os.path.join(app, "vendor", "lib", "src", "lib.charmi")
+        with open(vlib, "a", encoding="utf-8") as f:
+            f.write("\n// tampered\n")
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D009]", r.stderr)
+        self.assertIn("vendor corrupted", r.stderr)
+
+        # Running fetch + vendor restores the corrupted vendored file.
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        self.assertEqual(self.charmi("vendor", cwd=app).returncode, 0)
+        self.assertEqual(self.charmi("check", cwd=app).returncode, 0)
+
+        # Updating charmi.toml & charmi.lock to v1.1.0 without re-vendoring ignores stale vendor/.
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app"\n\n[dependencies]\nlib = "{self.req("lib", "v1.1.0")}"\n')
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write('import lib\npub fn main() i32 { if lib.version() == "v1.1.0" { 0 } else { 1 } }\n')
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        r = self.charmi("run", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Deleting a vendored directory when charmi-vendor.txt still expects it reports D009 missing vendored package.
+        self.assertEqual(self.charmi("vendor", cwd=app).returncode, 0)
+        gitrepo.rmtree_force(os.path.join(app, "vendor", "lib"))
+        r = self.charmi("check", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D009]", r.stderr)
+        self.assertIn("missing vendored package", r.stderr)
+
+        # Custom target directory + stale package cleanup on removal.
+        custom = os.path.join(app, "third_party")
+        r = self.charmi("vendor", custom, cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(custom, "lib")))
+        os.makedirs(os.path.join(custom, "obsolete"), exist_ok=True)
+        r = self.charmi("vendor", custom, cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(custom, "obsolete")))
+
+    def test_vendor_in_workspace_uses_workspace_root(self) -> None:
+        self.package("http", {"v1.0.0": {}})
+        ws = os.path.join(self.work, "ws_v")
+        a = os.path.join(ws, "a")
+        os.makedirs(os.path.join(a, "src"), exist_ok=True)
+        with open(os.path.join(ws, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[workspace]\nmembers = ["a"]\n')
+        with open(os.path.join(a, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "a"\n\n[dependencies]\nhttp = "{self.req("http", "v1.0.0")}"\n')
+        with open(os.path.join(a, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
+        r = self.charmi("vendor", cwd=a)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(ws, "vendor", "charmi-vendor.txt")))
+        self.assertTrue(os.path.isdir(os.path.join(ws, "vendor", "http")))
+        self.assertFalse(os.path.exists(os.path.join(a, "vendor")))
+
+    def test_tree_why_diamond_and_dev_deps_and_unknown(self) -> None:
+        self.package("lib", {"v1.0.0": {}, "v1.2.0": {}, "v1.4.0": {}})
+        self.package("a", {"v1.0.0": {"lib": self.req("lib", "v1.0")}})
+        self.package("b", {"v1.0.0": {"lib": self.req("lib", "v1.2")}})
+        self.package("tool", {"v1.0.0": {"lib": self.req("lib", "v1.4")}})
+        app = os.path.join(self.work, "why_app")
+        os.makedirs(os.path.join(app, "src"), exist_ok=True)
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                '[package]\nname = "why_app"\n\n[dependencies]\n'
+                f'a = "{self.req("a", "v1.0.0")}"\n'
+                f'b = "{self.req("b", "v1.0.0")}"\n'
+                '[dev-dependencies]\n'
+                f'tool = "{self.req("tool", "v1.0.0")}"\n'
+            )
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+
+        r = self.charmi("tree", "--why", "lib", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("why_app -> a (v1.0.0) -> lib (v1.0)", r.stdout)
+        self.assertIn("why_app -> b (v1.0.0) -> lib (v1.2)", r.stdout)
+        self.assertIn("why_app -> tool (v1.0.0) -> lib (v1.4)", r.stdout)
+
+        r2 = self.charmi("tree", "--why", "missingpkg", cwd=app)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("no dependency path from root to `missingpkg`", r2.stdout)
+
+    def test_tree_outdated_check_and_verbose_ignored_tags(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}, "v1.2.0": {}, "v2.0.0": {}})
+        repo.commit({"NEWS": "nonsemver"}, "untagged note", "latest")
+        repo.push()
+        app = self.app({"http": self.req("http", "v1.0.0")})
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+
+        rv = self.charmi("tree", "--verbose", cwd=app)
+        self.assertEqual(rv.returncode, 0, rv.stderr)
+        self.assertIn("(ignored tags: latest)", rv.stdout)
+
+        # Push newer tags remotely; --outdated sees mirror state, --outdated --check sees new remote tags.
+        repo.commit({"src/http.charmi": 'pub fn version() []u8 { "v1.3.0" }\n'}, "v1.3.0", "v1.3.0")
+        repo.commit({"src/http.charmi": 'pub fn version() []u8 { "v2.1.0" }\n'}, "v2.1.0", "v2.1.0")
+        repo.push()
+
+        ro1 = self.charmi("tree", "--outdated", cwd=app)
+        self.assertEqual(ro1.returncode, 0, ro1.stderr)
+        self.assertIn("v1.0.0 -> v1.2.0 (same major), v2.0.0 (newest", ro1.stdout)
+
+        ro2 = self.charmi("tree", "--outdated", "--check", cwd=app)
+        self.assertEqual(ro2.returncode, 0, ro2.stderr)
+        self.assertIn("v1.0.0 -> v1.3.0 (same major), v2.1.0 (newest", ro2.stdout)
+
+    def test_lock_v2_reserved_fields_v1_upgrade_and_locked_flag(self) -> None:
+        self.package("http", {"v1.0.0": {}})
+        app = self.app({"http": self.req("http", "v1.0.0")})
+
+        # Missing charmi.lock rejected by --locked on build/check/test/run/tree.
+        for sub in ("build", "check", "test", "run", "tree"):
+            r = self.charmi(sub, "--locked", cwd=app)
+            self.assertEqual(r.returncode, 1, f"{sub} --locked should fail: {r.stderr}")
+            self.assertIn("D018", r.stderr)
+
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lpath = os.path.join(app, "charmi.lock")
+        lock_text = self.read(lpath)
+        self.assertTrue(lock_text.splitlines()[1].startswith("version = 2"))
+
+        # Reserved id and key_fingerprint fields parse cleanly in v2.
+        with open(lpath, "w", encoding="utf-8") as f:
+            f.write(lock_text + 'id = "com.example/http"\nkey_fingerprint = "fp-reserved"\n')
+        for sub in ("build", "check", "test", "run", "tree"):
+            r = self.charmi(sub, "--locked", cwd=app)
+            self.assertEqual(r.returncode, 0, f"{sub} --locked failed: {r.stderr}")
+
+        # v1 lockfile upgrades to v2 on fetch with a note on stderr.
+        v1_text = lock_text.replace("version = 2", "version = 1", 1)
+        with open(lpath, "w", encoding="utf-8") as f:
+            f.write(v1_text)
+        rf = self.charmi("fetch", cwd=app)
+        self.assertEqual(rf.returncode, 0, rf.stderr)
+        self.assertIn("note: upgrading charmi.lock from version 1 to version 2", rf.stderr)
+        self.assertIn("version = 2\n", self.read(lpath))
+
+        # Out-of-date manifest relative to lock fails with --locked on build/check/test/run/tree.
+        self.package("other", {"v1.0.0": {}})
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                f'[package]\nname = "app"\n\n[dependencies]\n'
+                f'http = "{self.req("http", "v1.0.0")}"\nother = "{self.req("other", "v1.0.0")}"\n'
+            )
+        r = self.charmi("tree", "--locked", cwd=app)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("D018", r.stderr)
+
+    def test_branch_warning_d026_on_library_only(self) -> None:
+        self.package("leaf", {"v1.0.0": {}})
+        leaf_url = self.remotes["leaf"].url
+        lib = gitrepo.Repo(self.repos, "mid")
+        lib.commit(
+            {
+                "charmi.toml": f'[package]\nname = "mid"\nversion = "1.0.0"\n\n[dependencies]\nleaf = {{ git = "{leaf_url}", branch = "main" }}\n',
+                "src/mid.charmi": "pub fn x() i32 { 1 }\n",
+            },
+            "v1.0.0",
+            "v1.0.0",
+        )
+        lib.push()
+        self.remotes["mid"] = lib
+
+        # Root's direct branch dep emits no D026 warning.
+        app_direct = os.path.join(self.work, "app_direct")
+        os.makedirs(os.path.join(app_direct, "src"), exist_ok=True)
+        with open(os.path.join(app_direct, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app_direct"\n\n[dependencies]\nleaf = {{ git = "{leaf_url}", branch = "main" }}\n')
+        with open(os.path.join(app_direct, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
+        rd = self.charmi("fetch", cwd=app_direct)
+        self.assertEqual(rd.returncode, 0, rd.stderr)
+        self.assertNotIn("D026", rd.stderr)
+
+        # Library's branch dep warns with D026 while still succeeding.
+        app = self.app({"mid": f"{lib.url}@v1.0.0"})
+        rl = self.charmi("fetch", cwd=app)
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        self.assertIn("warning[D026]", rl.stderr)
+
+    def test_git_protocol_env_rewrites_https_fetch_url(self) -> None:
+        log = os.path.join(self.tmp, "git_args.log")
+        bin_dir = os.path.join(self.tmp, "proto_git")
+        os.makedirs(bin_dir)
+        script = os.path.join(bin_dir, "git")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(
+                f'#!/bin/sh\necho "$@" >> "{log}"\n'
+                'case "$*" in\n'
+                '  *" init --bare "*) last=""; for a in "$@"; do last="$a"; done; mkdir -p "$last" && touch "$last/HEAD" && exit 0 ;;\n'
+                'esac\n'
+                'echo "fatal: simulated" >&2\nexit 128\n'
+            )
+        os.chmod(script, 0o755)
+        app = os.path.join(self.work, "proto_app")
+        os.makedirs(os.path.join(app, "src"), exist_ok=True)
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "proto_app"\n\n[dependencies]\nhttp = "github.com/org/http@v1.0.0"\n')
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
+        r = self.charmi(
+            "fetch",
+            cwd=app,
+            path_dir=bin_dir,
+            extra_env={"CHARMI_GIT_PROTOCOL": "ssh", "CHARMI_ALLOW_HOSTS": "github.com"},
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("git@github.com:org/http", self.read(log))
+
+    def test_workspace_fetch_limit(self) -> None:
+        import base64
+        blob = base64.b64encode(random.Random(42).randbytes(1_200_000)).decode("ascii")
+        repo = gitrepo.Repo(self.repos, "big")
+        repo.commit(
+            {
+                "charmi.toml": '[package]\nname = "big"\nversion = "1.0.0"\n',
+                "src/big.charmi": "pub fn x() i32 { 0 }\n",
+                "blob.txt": blob,
+            },
+            "v1.0.0",
+            "v1.0.0",
+        )
+        repo.push()
+        ws = os.path.join(self.work, "ws_limit")
+        os.makedirs(os.path.join(ws, "src"), exist_ok=True)
+        with open(os.path.join(ws, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                '[workspace]\nfetch-limit = 1\n\n'
+                '[package]\nname = "ws_limit"\n\n[dependencies]\n'
+                f'big = "{repo.url}@v1.0.0"\n'
+            )
+        with open(os.path.join(ws, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
+        r = self.charmi("fetch", cwd=ws)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("1 MiB", r.stderr)
+        self.assertIn("[workspace] fetch-limit", r.stderr)
+
+        with open(os.path.join(ws, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[workspace]\nfetch-limit = -1\n\n[package]\nname = "ws_limit"\n')
+        r_bad = self.charmi("check", cwd=ws)
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("error[D004]", r_bad.stderr)

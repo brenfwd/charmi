@@ -1001,3 +1001,9 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 
 - **`[_]T` inferred array-literal length.** `charmc/src/` has ~150 fixed-size `[N]T` lookup tables (`codes.charmi`, `cli.charmi`, `sema/builtins.charmi`, etc.) where adding one entry requires manually bumping `[N]` and risks merge conflicts across parallel lanes. Add Phase A support for `[_]T = [...]` in parser/sema, refresh the Wasm seed (`./x seed-step`), and migrate compiler tables in Phase B.
 - **Multi-shard `.o` codegen partitioning for `-O0` `charmc` dev builds.** `./x dev` links in ~0.3s with `lld` (`-fuse-ld=lld`, `CHARMI_DEV_LINK=dynamic|static`), leaving single-module LLVM IR emission + `-O0` instruction selection on `charmc`'s 280+ modules (~75s) as the dominant self-compile cost. Partitioning `-O0` codegen by module group into cached `.o` shards in `buildcache` would reduce 1-file compiler rebuilds to ~10-15s.
+## Phase 12g unit 4 leftovers (2026-11-13; D-2420..D-2426)
+
+- **Reverse-DNS identity mounts and `N013`** (checklist item 10: `com.github.foo.http` mount alongside local key, `[package] id`, `[audit] allow_unsafe` id form, `N013` shadowing diagnostic): deferred to a dedicated resolver/import-view unit; manifests with `[package] name` keep working unchanged.
+- **Two names for one repository and requirements behind pinned git dependencies** (checklist item 5 notes): pinned transitive requirements are currently checked and rejected with `D018` pointing at the root override; deduplicating two manifest keys pointing at one URL awaits item 10's canonical package identity.
+- **LSP dependency navigation and VS Code snapshot refresh** (checklist item 16 follow-ups): compiler manual/spec/internals updated; editor extension snapshot generation left to its own lane.
+

@@ -8,6 +8,7 @@
 // and the package cache (no network); `clean` removes the package's
 // `target/` and nothing else (with `--cache`, also the build cache).
 
+import audit
 import buildcache
 import deps
 import deps.Graph
@@ -62,7 +63,7 @@ const REMOVE_USAGE: []u8 =
     \\
 
 const TREE_USAGE: []u8 =
-    \\usage: charmi tree [-p NAME]... [--workspace] [--depth N] [--features] [--json]
+    \\usage: charmi tree [-p NAME]... [--workspace] [--depth N] [--features] [--locked] [-v|--verbose] [--json]
     \\
     \\  The package's dependencies as a tree, from charmi.lock and the package
     \\  cache (no network): each with its version and source (a path, or a git
@@ -76,9 +77,14 @@ const TREE_USAGE: []u8 =
     \\  --features         each package's selected features, `[a, b]`, and `(off)` for an
     \\                     optional dependency no feature turns on; an optional
     \\                     dependency is marked `(feature "tls")` either way
+    \\  --locked           reject a missing or out-of-date charmi.lock
+    \\  -v, --verbose      show non-semver tags ignored by MVS for git dependencies
     \\  --json             one `package` event per line (NDJSON), then `finished`
     \\  --outdated         instead of the tree: the git dependencies that have a newer tag in
     \\                     the package cache's mirrors (no network; `charmi fetch` refreshes them)
+    \\  --check            with --outdated, refreshes the cached mirrors online first
+    \\  --why NAME         prints the chain(s) from the root to NAME and the requirement each
+    \\                     edge makes
     \\
 
 const CLEAN_USAGE: []u8 =
@@ -90,6 +96,15 @@ const CLEAN_USAGE: []u8 =
     \\
     \\  --cache            also empty the build cache (as `charmi cache clean`);
     \\                     downloaded packages are kept
+    \\
+
+const VENDOR_USAGE: []u8 =
+    \\usage: charmi vendor [DIR] [--offline] [--locked] [--package-cache DIR]
+    \\
+    \\  Vendors every resolved git dependency into DIR (default: `vendor/`
+    \\  beside the workspace root's charmi.lock), plus `vendor/charmi-vendor.txt`
+    \\  listing url, tag, commit, hash.  Builds use `vendor/` when present and the
+    \\  lock matches (no network, no package cache).
     \\
 
 // `add`'s options that take a value.
@@ -117,15 +132,20 @@ pub fn usage_of(command: []u8) []u8 {
     if eq(command, "add") { return ADD_USAGE }
     if eq(command, "remove") { return REMOVE_USAGE }
     if eq(command, "tree") { return TREE_USAGE }
+    if eq(command, "vendor") { return VENDOR_USAGE }
     CLEAN_USAGE
 }
 
 /// Whether `command` is one of this module's.
 pub fn is_command(command: []u8) bool {
-    eq(command, "add") or eq(command, "remove") or eq(command, "tree") or eq(command, "clean")
+    eq(command, "add") or
+        eq(command, "remove") or
+        eq(command, "tree") or
+        eq(command, "clean") or
+        eq(command, "vendor")
 }
 
-/// `charmi add | remove | tree | clean` (`command`), `argv` after it: the
+/// `charmi add | remove | tree | clean | vendor` (`command`), `argv` after it: the
 /// exit status (0 done, 1 refused or failed, 2 usage error).
 pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!u8 {
     for a in argv {
@@ -138,6 +158,7 @@ pub fn main(env: &Env, ds: &mut Diagnostics, command: []u8, argv: [][]u8) Abort!
     if eq(command, "add") { return add(env, ds, argv) }
     if eq(command, "remove") { return remove(env, ds, argv) }
     if eq(command, "tree") { return tree(env, ds, argv) }
+    if eq(command, "vendor") { return vendor(env, ds, argv) }
     clean(env, ds, argv)
 }
 
@@ -646,7 +667,12 @@ fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     } else {
         status(env, if same { "Unchanged" } else { "Adding" }, line.as_slice())
     }
-    lock_or_restore(env, ds, &h, req.cache, "add")
+    let st = lock_or_restore(env, ds, &h, req.cache, "add")?
+    if st != 0 { return Ok(st) }
+    if not same {
+        run_add_audit(env, ds, &h, &req, name.as_slice(), source.as_slice(), kind)?
+    }
+    Ok(0)
 }
 
 // `optional = true` and `features = [..]` at the end of the inline table
@@ -719,6 +745,65 @@ fn lock_or_restore(env: &Env, ds: &mut Diagnostics, h: &Here, cache: []u8, comma
         "the error above says why the dependencies could not be resolved",
     )
     Ok(st)
+}
+
+fn run_add_audit(
+    env: &Env,
+    ds: &mut Diagnostics,
+    h: &Here,
+    req: &AddReq,
+    name: []u8,
+    source: []u8,
+    kind: Source,
+) Abort!void {
+    var pkg_dir = List(u8).init(heap.page())
+    defer pkg_dir.deinit()
+    if (kind as u8) == (Source.Path as u8) {
+        put(&mut pkg_dir, source)?
+    } else {
+        var lock = deps.Lock.init()
+        defer lock.deinit()
+        var lpath = List(u8).init(heap.page())
+        defer lpath.deinit()
+        deps.join(&mut lpath, h.dir(), "charmi.lock")?
+        if deps.read_lock(env, ds, lpath.as_slice(), &mut lock)? == deps.LockRead.Good {
+            if deps.lock_get(ds, &lock, name) is Some(lp) {
+                var cache_dir = List(u8).init(heap.page())
+                defer cache_dir.deinit()
+                deps.package_cache_dir(env, req.cache, &mut cache_dir)?
+                deps.src_path(cache_dir.as_slice(), name, ds.get_text(lp.commit), &mut pkg_dir)?
+            }
+        }
+    }
+    if pkg_dir.len() == 0 { return Ok() }
+    var mods_count: usize = 0
+    var ext_count: usize = 0
+    if not audit.package_audit_summary(env, pkg_dir.as_slice(), &mut mods_count, &mut ext_count)? {
+        return Ok()
+    }
+    if mods_count == 0 and ext_count == 0 { return Ok() }
+    var a_line = List(u8).init(heap.page())
+    defer a_line.deinit()
+    put(&mut a_line, "audit: ")?
+    put(&mut a_line, name)?
+    if mods_count > 0 and ext_count > 0 {
+        put(&mut a_line, " uses unsafe in ")?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if mods_count == 1 { " module, " } else { " modules, " })?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if ext_count == 1 { " extern\n" } else { " externs\n" })?
+    } else if mods_count > 0 {
+        put(&mut a_line, " uses unsafe in ")?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if mods_count == 1 { " module\n" } else { " modules\n" })?
+    } else {
+        put(&mut a_line, " uses ")?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if ext_count == 1 { " extern\n" } else { " externs\n" })?
+    }
+    var out = env.stdout()
+    let _ = out.write_all(a_line.as_slice())
+    Ok()
 }
 
 fn cannot_edit(env: &Env, manifest: []u8, table: []u8, name: []u8, value: []u8) Abort!u8 {
@@ -1315,6 +1400,223 @@ fn unknown_dep(env: &Env, text: []u8, dev: bool, name: []u8) Abort!u8 {
     Ok(refuse(env, m.as_slice(), hp.as_slice()))
 }
 
+pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    var explicit_dir: []u8 = ""
+    var cache_opt: []u8 = ""
+    var offline = false
+    var locked = false
+    var i: usize = 0
+    while i < argv.len {
+        let a = *(argv.get(i) ?? break)
+        if eq(a, "--offline") {
+            offline = true
+            i = i +% 1
+        } else if eq(a, "--locked") {
+            locked = true
+            i = i +% 1
+        } else if opt_value(argv, i, "--package-cache") is Some(pair) {
+            let (v, next) = pair
+            if v.len == 0 {
+                return Ok(usage(env, "vendor", "`--package-cache` needs a directory", "", ""))
+            }
+            cache_opt = v
+            i = next
+        } else if mem.starts_with(u8, a, "-") {
+            return Ok(usage(env, "vendor", "unknown option `", a, "`"))
+        } else {
+            if explicit_dir.len > 0 {
+                return Ok(usage(env, "vendor", "unexpected argument `", a, "`"))
+            }
+            explicit_dir = a
+            i = i +% 1
+        }
+    }
+    var h = new_here()
+    defer h.deinit()
+    if not here(env, ds, "vendor", &mut h)? { return Ok(1) }
+
+    var pre = Diagnostics.init(heap.page())
+    defer pre.deinit()
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    let found_ws = workspace.load(env, &mut pre, ".", &mut ws)?
+    let lock_root: []u8 = if found_ws and ws.is_workspace {
+        pre.get_text(ws.root)
+    } else {
+        h.dir()
+    }
+
+    if offline and locked {
+        var fpath = List(u8).init(heap.page())
+        defer fpath.deinit()
+        let found = match project.find_manifest(env, ds, ".")? {
+            Some(f) => f,
+            None => return Ok(1),
+        }
+        put(&mut fpath, ds.get_text(found))?
+        let empty_t = ds.text("")?
+        var sp = project.new_search_path(ds.alloc(), &mut ds.pool, empty_t, empty_t)?
+        defer sp.deinit()
+        let mi = project.read_manifest(env, ds, &mut sp, fpath.as_slice(), false)?
+        if mi is Some(m) and not ds.has_errors() {
+            var g = Graph.init()
+            defer g.deinit()
+            if sp.manifests.get(m as usize) is Some(man) {
+                if man.dependencies.len() > 0 or man.dev_dependencies.len() > 0 {
+                    deps.load_for_build(env, ds, &mut sp, m, cache_opt, &mut g)?
+                }
+            }
+            if not ds.has_errors() {
+                let _ = deps.verify_locked_graph(env, ds, &sp, m, &g)?
+            }
+        }
+        if ds.len() > 0 {
+            var r = List(u8).init(heap.page())
+            defer r.deinit()
+            ds.render(false, &mut r)?
+            var e = env.stderr()
+            let _ = e.write_all(r.as_slice())
+        }
+        if ds.has_errors() { return Ok(1) }
+    } else {
+        let q = deps.Quiet {
+            locked_line: false,
+            update_lines: false,
+            allow_hosts: "",
+            pin_names: &[]
+        }
+        let mode = if locked { deps.LockMode.Check } else { deps.LockMode.Write }
+        let st = deps.fetch_here(env, ds, "fetch", cache_opt, offline, mode, false, false, &[], q)?
+        if st != 0 { return Ok(st) }
+    }
+
+    var lock = deps.Lock.init()
+    defer lock.deinit()
+    var lpath = List(u8).init(heap.page())
+    defer lpath.deinit()
+    deps.join(&mut lpath, lock_root, "charmi.lock")?
+    if not inputs.exists(env, ds, lpath.as_slice()) {
+        return Ok(refuse(env, "no charmi.lock found", "run `charmi fetch` first"))
+    }
+    if deps.read_lock(env, ds, lpath.as_slice(), &mut lock)? != deps.LockRead.Good {
+        return Ok(1)
+    }
+
+    var vendor_dir = List(u8).init(heap.page())
+    defer vendor_dir.deinit()
+    if explicit_dir.len > 0 {
+        put(&mut vendor_dir, explicit_dir)?
+    } else {
+        deps.join(&mut vendor_dir, lock_root, "vendor")?
+    }
+    if not deps.makedirs(env, vendor_dir.as_slice()) {
+        return Ok(refuse(env, "cannot create vendor directory", "check permissions"))
+    }
+
+    var cache = List(u8).init(heap.page())
+    defer cache.deinit()
+    deps.package_cache_dir(env, cache_opt, &mut cache)?
+
+    var vendored_names = List(Text).init(heap.page())
+    defer vendored_names.deinit()
+
+    var vtxt = List(u8).init(heap.page())
+    defer vtxt.deinit()
+    put(&mut vtxt, "# charmi-vendor 1\n")?
+
+    var src_dir = List(u8).init(heap.page())
+    defer src_dir.deinit()
+    var target_dir = List(u8).init(heap.page())
+    defer target_dir.deinit()
+    var hash_buf = List(u8).init(heap.page())
+    defer hash_buf.deinit()
+
+    var count: usize = 0
+    for p in lock.packages.as_slice() {
+        if p.commit.len == 0 { continue }
+        hash_buf.clear()
+        put(&mut hash_buf, ds.get_text(p.hash))?
+        src_dir.clear()
+        deps.src_path(cache.as_slice(), ds.get_text(p.name), ds.get_text(p.commit), &mut src_dir)?
+        target_dir.clear()
+        deps.join(&mut target_dir, vendor_dir.as_slice(), ds.get_text(p.name))?
+
+        let already_ok = inputs.isdir_now(env, target_dir.as_slice()) and
+            deps.content_matches(env, ds, target_dir.as_slice(), hash_buf.as_slice())?
+        if not already_ok {
+            if not inputs.isdir_now(env, src_dir.as_slice()) {
+                return Ok(
+                    refuse(
+                        env,
+                        "package is not in the package cache",
+                        "run `charmi fetch` without `--offline` first",
+                    ),
+                )
+            }
+            if inputs.exists(env, ds, target_dir.as_slice()) {
+                deps.remove_tree(env, target_dir.as_slice())?
+            }
+            if not deps.copy_tree(env, ds, src_dir.as_slice(), target_dir.as_slice())? {
+                return Ok(
+                    refuse(env, "cannot copy package into vendor directory", "check permissions"),
+                )
+            }
+        }
+
+        vendored_names.push(p.name)?
+        count = count +% 1
+
+        let name = ds.get_text(p.name)
+        let commit = ds.get_text(p.commit)
+        var url = ds.get_text(p.source)
+        if mem.starts_with(u8, url, "git+") {
+            url = sub(url, 4, url.len)
+        }
+        let tag = ds.get_text(p.tag)
+        let hash = ds.get_text(p.hash)
+        put(&mut vtxt, name)?
+        put(&mut vtxt, " ")?
+        put(&mut vtxt, url)?
+        put(&mut vtxt, " ")?
+        put(&mut vtxt, if tag.len > 0 { tag } else { "-" })?
+        put(&mut vtxt, " ")?
+        put(&mut vtxt, commit)?
+        put(&mut vtxt, " ")?
+        put(&mut vtxt, hash)?
+        put(&mut vtxt, "\n")?
+    }
+
+    var subnames = List(Text).init(heap.page())
+    defer subnames.deinit()
+    if inputs.listdir(env, ds, vendor_dir.as_slice(), &mut subnames)? {
+        for s in subnames.as_slice() {
+            let st = ds.get_text(s)
+            if eq(st, "charmi-vendor.txt") { continue }
+            var needed = false
+            for vn in vendored_names.as_slice() {
+                if ds.text_eq(vn, s) { needed = true }
+            }
+            if not needed {
+                target_dir.clear()
+                deps.join(&mut target_dir, vendor_dir.as_slice(), st)?
+                deps.remove_tree(env, target_dir.as_slice())?
+            }
+        }
+    }
+
+    var vtxt_path = List(u8).init(heap.page())
+    defer vtxt_path.deinit()
+    deps.join(&mut vtxt_path, vendor_dir.as_slice(), "charmi-vendor.txt")?
+    let _ = env.fs().write_file(vtxt_path.as_slice(), vtxt.as_slice())
+
+    var status_line = List(u8).init(heap.page())
+    defer status_line.deinit()
+    pyfmt.fmt_i64(&mut status_line, i64.try_from(count) ?? 0, 10, false, 0, false)?
+    put(&mut status_line, if count == 1 { " package" } else { " packages" })?
+    status(env, "Vendored", status_line.as_slice())
+    Ok(0)
+}
+
 // --- tree ---
 
 // The tree's state: the packages printed with their dependencies.
@@ -1332,12 +1634,33 @@ const Tree = linear struct {
     sets: bool,
     /// `--outdated`: the newer tags of the git dependencies (from the package cache's mirrors) instead of the drawing.
     outdated: bool,
+    check: bool,
+    verbose: bool,
+    locked: bool,
+    cache: List(u8),
+    why: List(u8),
 
     fn deinit(self: Self) void {
-        let Tree { out, seen, prefix, depth: _, json: _, dev: _, sets: _, outdated: _ } = self
+        let Tree {
+            out,
+            seen,
+            prefix,
+            depth: _,
+            json: _,
+            dev: _,
+            sets: _,
+            outdated: _,
+            check: _,
+            verbose: _,
+            locked: _,
+            cache,
+            why,
+        } = self
         out.deinit()
         seen.deinit()
         prefix.deinit()
+        cache.deinit()
+        why.deinit()
     }
 }
 
@@ -1347,6 +1670,11 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var all = false
     var sets = false
     var outdated = false
+    var check = false
+    var verbose = false
+    var locked = false
+    var cache_arg: []u8 = ""
+    var why_name: []u8 = ""
     var names = List([]u8).init(heap.page())
     defer names.deinit()
     var i: usize = 0
@@ -1355,9 +1683,25 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         if a == "--outdated" {
             outdated = true
             i = i +% 1
+        } else if a == "--check" {
+            check = true
+            i = i +% 1
         } else if a == "--features" {
             sets = true
             i = i +% 1
+        } else if a == "-v" or a == "--verbose" {
+            verbose = true
+            i = i +% 1
+        } else if a == "--locked" {
+            locked = true
+            i = i +% 1
+        } else if opt_value(argv, i, "--package-cache") is Some(pair) {
+            let (v, next) = pair
+            if v.len == 0 {
+                return Ok(usage(env, "tree", "`--package-cache` needs a directory", "", ""))
+            }
+            cache_arg = v
+            i = next
         } else if a == "--json" {
             json = true
             i = i +% 1
@@ -1367,6 +1711,13 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         } else if (a == "-p" or a == "--package") and i +% 1 < argv.len {
             names.push(*(argv.get(i +% 1) ?? break))?
             i = i +% 2
+        } else if opt_value(argv, i, "--why") is Some(pair) {
+            let (v, next) = pair
+            if v.len == 0 {
+                return Ok(usage(env, "tree", "`--why` needs a package name", "", ""))
+            }
+            why_name = v
+            i = next
         } else if opt_value(argv, i, "--depth") is Some(pair) {
             let (v, next) = pair
             let n = project.parse_size(v) ?? 0
@@ -1398,8 +1749,15 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         dev: false,
         sets: sets,
         outdated: outdated,
+        check: check,
+        verbose: verbose,
+        locked: locked,
+        cache: List(u8).init(heap.page()),
+        why: List(u8).init(heap.page()),
     }
     defer t.deinit()
+    put(&mut t.cache, cache_arg)?
+    put(&mut t.why, why_name)?
     // The packages: `-p NAME`, `--workspace`, else the one here, or every
     // member at a workspace root that is not a package (D-2037).
     // The workspace is read on diagnostics of its own: each package's
@@ -1501,8 +1859,11 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
     var g = Graph.init()
     defer g.deinit()
     if mi is Some(m) and not ds.has_errors() {
-        deps.load_for_build(env, ds, &mut sp, m, "", &mut g)?
-        if g.ok and not ds.has_errors() and t.sets {
+        deps.load_for_build(env, ds, &mut sp, m, t.cache.as_slice(), &mut g)?
+        if t.locked and not ds.has_errors() {
+            let _ = deps.verify_locked_graph(env, ds, &sp, m, &g)?
+        }
+        if g.ok and not ds.has_errors() {
             // The resolver leaves the root package without its manifest and edges:
             // what the compile's project setup writes (project.setup_roots).
             let rp = sp.root_pkg
@@ -1513,9 +1874,13 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
                     p.dev_deps.extend_from_slice(g.root_dev_deps.as_slice())?
                 }
             }
-            let _ = features.resolve(ds, &mut sp, features.default_selection())?
+            if t.sets {
+                let _ = features.resolve(ds, &mut sp, features.default_selection())?
+            }
         }
-        if g.ok and not ds.has_errors() and t.outdated {
+        if g.ok and not ds.has_errors() and t.why.len() > 0 {
+            why_report(ds, &sp, t.why.as_slice(), &mut t.out)?
+        } else if g.ok and not ds.has_errors() and t.outdated {
             outdated_report(env, ds, &sp, &g, t)?
         } else if g.ok and not ds.has_errors() {
             if sp.manifests.get(m as usize) is Some(man) {
@@ -1544,15 +1909,176 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
                     put(&mut t.out, "\n")?
                 }
             }
-            branches(ds, &sp, g.root_deps.as_slice(), t, 1, mi)?
+            branches(env, ds, &sp, g.root_deps.as_slice(), t, 1, mi)?
             if g.root_dev_deps.len() > 0 {
                 if not t.json { put(&mut t.out, "\n[dev-dependencies]\n")? }
                 t.dev = true
-                branches(ds, &sp, g.root_dev_deps.as_slice(), t, 1, mi)?
+                branches(env, ds, &sp, g.root_dev_deps.as_slice(), t, 1, mi)?
             }
         }
     }
-    Ok(g.ok)
+    Ok(g.ok and not ds.has_errors())
+}
+
+fn why_report(
+    ds: &Diagnostics,
+    sp: &project.SearchPath,
+    target: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    var visited = List(u32).init(heap.page())
+    defer visited.deinit()
+    var path = List(u32).init(heap.page())
+    defer path.deinit()
+    var count: usize = 0
+    why_dfs(ds, sp, sp.root_pkg, target, &mut visited, &mut path, &mut count, out)?
+    if count == 0 {
+        put(out, "no dependency path from root to `")?
+        put(out, target)?
+        put(out, "`\n")?
+    }
+    Ok()
+}
+
+// Depth-first over the dependency edges (a chain deeper than 256 is cut with StackExhausted).
+@recursive(max_depth = 256)
+fn why_dfs(
+    ds: &Diagnostics,
+    sp: &project.SearchPath,
+    cur: u32,
+    target: []u8,
+    visited: &mut List(u32),
+    path: &mut List(u32),
+    count: &mut usize,
+    out: &mut List(u8),
+) Abort!void {
+    path.push(cur)?
+    let p = match sp.packages.get(cur as usize) {
+        Some(pkg) => pkg,
+        None => {
+            let _ = path.pop()
+            return Ok()
+        },
+    }
+    if cur != sp.root_pkg and ds.get_text(p.name) == target {
+        *count = *count +% 1
+        print_why_chain(ds, sp, path.as_slice(), out)?
+        let _ = path.pop()
+        return Ok()
+    }
+    for v in visited.as_slice() {
+        if v == cur {
+            let _ = path.pop()
+            return Ok()
+        }
+    }
+    visited.push(cur)?
+    for dep_idx in p.deps.as_slice() {
+        why_dfs(ds, sp, dep_idx, target, visited, path, count, out)?
+    }
+    if cur == sp.root_pkg {
+        for dep_idx in p.dev_deps.as_slice() {
+            why_dfs(ds, sp, dep_idx, target, visited, path, count, out)?
+        }
+    }
+    let _ = visited.pop()
+    let _ = path.pop()
+    Ok()
+}
+
+fn find_edge_spec(
+    ds: &Diagnostics,
+    sp: &project.SearchPath,
+    parent_idx: u32,
+    child_name: Text,
+) ?project.DepSpec {
+    let parent = sp.packages.get(parent_idx as usize) ?? return None
+    let mi = parent.manifest ?? return None
+    let man = sp.manifests.get(mi as usize) ?? return None
+    for d in man.dependencies.as_slice() {
+        if ds.text_eq(d.name, child_name) { return Some(d) }
+    }
+    if parent_idx == sp.root_pkg {
+        for d in man.dev_dependencies.as_slice() {
+            if ds.text_eq(d.name, child_name) { return Some(d) }
+        }
+    }
+    None
+}
+
+fn print_why_chain(
+    ds: &Diagnostics,
+    sp: &project.SearchPath,
+    chain: []u32,
+    out: &mut List(u8),
+) Abort!void {
+    var k: usize = 0
+    while k < chain.len {
+        let idx = *(chain.get(k) ?? break)
+        let p = match sp.packages.get(idx as usize) {
+            Some(pkg) => pkg,
+            None => break,
+        }
+        if k > 0 {
+            put(out, " -> ")?
+        }
+        var display = ds.get_text(p.name)
+        if display.len == 0 {
+            if p.manifest is Some(mi) {
+                if sp.manifests.get(mi as usize) is Some(man) {
+                    if man.name is Some(mn) { display = ds.get_text(mn) }
+                }
+            }
+            if display.len == 0 { display = "(package)" }
+        }
+        put(out, display)?
+        if k > 0 {
+            let parent_idx = *(chain.get(k -% 1) ?? break)
+            let edge_spec = find_edge_spec(ds, sp, parent_idx, p.name) ?? p.spec
+            var has_req = false
+            if edge_spec is Some(s) {
+                if s.req is Some(r) {
+                    put(out, " (")?
+                    put(out, ds.get_text(r))?
+                    put(out, ")")?
+                    has_req = true
+                } else if s.tag is Some(t) {
+                    put(out, " (")?
+                    put(out, ds.get_text(t))?
+                    put(out, ")")?
+                    has_req = true
+                } else if s.branch is Some(b) {
+                    put(out, " (@")?
+                    put(out, ds.get_text(b))?
+                    put(out, ")")?
+                    has_req = true
+                } else if s.rev is Some(rv) {
+                    put(out, " (@")?
+                    put(out, ds.get_text(rv))?
+                    put(out, ")")?
+                    has_req = true
+                } else if s.version is Some(v) {
+                    let vt = ds.get_text(v)
+                    if vt.len > 0 {
+                        put(out, " (v")?
+                        put(out, vt)?
+                        put(out, ")")?
+                        has_req = true
+                    }
+                }
+            }
+            if not has_req {
+                let vt = ds.get_text(p.version)
+                if vt.len > 0 {
+                    put(out, " (v")?
+                    put(out, vt)?
+                    put(out, ")")?
+                }
+            }
+        }
+        k = k +% 1
+    }
+    put(out, "\n")
 }
 
 // `tree --outdated` (D-2262): for each git dependency locked at a release tag, the newest tag of its major and the newest
@@ -1567,7 +2093,7 @@ fn outdated_report(
 ) Abort!void {
     var cache = List(u8).init(heap.page())
     defer cache.deinit()
-    deps.package_cache_dir(env, "", &mut cache)?
+    deps.package_cache_dir(env, t.cache.as_slice(), &mut cache)?
     var any = false
     for i in g.packages.as_slice() {
         let p = sp.packages.get(i as usize) ?? continue
@@ -1582,13 +2108,11 @@ fn outdated_report(
         defer why.deinit()
         var refs = List(u8).init(heap.page())
         defer refs.deinit()
-        let g1 = deps.existing_mirror(
-            env,
-            cache.as_slice(),
-            ds.get_text(p.url),
-            &mut mirror,
-            &mut why,
-        )?
+        let g1 = if t.check {
+            deps.update_mirror(env, cache.as_slice(), ds.get_text(p.url), &mut mirror, &mut why)?
+        } else {
+            deps.existing_mirror(env, cache.as_slice(), ds.get_text(p.url), &mut mirror, &mut why)?
+        }
         if not deps.is_ok(g1) { continue }
         let args = "for-each-ref\x00--format=%(refname)\x00refs/tags\x00"
         let g2 = deps.run_git_in_mirror(env, args, mirror.as_slice(), &mut refs, &mut why)?
@@ -1710,11 +2234,56 @@ fn all_digits(s: []u8) bool {
     true
 }
 
+fn put_ignored_tags(env: &Env, ds: &mut Diagnostics, p: &PackageInfo, t: &mut Tree) Abort!void {
+    if p.url.len == 0 { return Ok() }
+    var cache = List(u8).init(heap.page())
+    defer cache.deinit()
+    deps.package_cache_dir(env, t.cache.as_slice(), &mut cache)?
+    var mirror = List(u8).init(heap.page())
+    defer mirror.deinit()
+    var why = List(u8).init(heap.page())
+    defer why.deinit()
+    let g1 = deps.existing_mirror(env, cache.as_slice(), ds.get_text(p.url), &mut mirror, &mut why)?
+    if not deps.is_ok(g1) { return Ok() }
+    var refs = List(u8).init(heap.page())
+    defer refs.deinit()
+    let args = "for-each-ref\x00--format=%(refname)\x00refs/tags\x00"
+    let g2 = deps.run_git_in_mirror(env, args, mirror.as_slice(), &mut refs, &mut why)?
+    if not deps.is_ok(g2) { return Ok() }
+    var first = true
+    var a: usize = 0
+    let all = refs.as_slice()
+    while a < all.len {
+        var b = a
+        while b < all.len and byte(all, b) != 10 { b = b +% 1 }
+        var tag = sub(all, a, b)
+        a = b +% 1
+        if tag.len > 0 and byte(tag, tag.len -% 1) == 13 {
+            tag = sub(tag, 0, tag.len -% 1)
+        }
+        if mem.starts_with(u8, tag, "refs/tags/") {
+            tag = sub(tag, 10, tag.len)
+        }
+        if tag.len == 0 { continue }
+        if mvs.parse_tag(tag).is_some() { continue }
+        if first {
+            put(&mut t.out, " (ignored tags: ")?
+            first = false
+        } else {
+            put(&mut t.out, ", ")?
+        }
+        put(&mut t.out, tag)?
+    }
+    if not first { put(&mut t.out, ")")? }
+    Ok()
+}
+
 // The packages `xs` below the current prefix, at `level` (a dependency
 // chain deeper than 256 is cut with StackExhausted).
 @recursive(max_depth = 256)
 fn branches(
-    ds: &Diagnostics,
+    env: &Env,
+    ds: &mut Diagnostics,
     sp: &project.SearchPath,
     xs: []u32,
     t: &mut Tree,
@@ -1741,6 +2310,9 @@ fn branches(
             describe(ds, p, &mut t.out)?
             put_gate(ds, sp, p, parent, &mut t.out)?
             if t.sets { put_set(ds, p, &mut t.out)? }
+            if t.verbose and p.url.len != 0 {
+                put_ignored_tags(env, ds, p, t)?
+            }
             if repeat and p.deps.len() > 0 { put(&mut t.out, " (*)")? }
             put(&mut t.out, "\n")?
         }
@@ -1751,7 +2323,7 @@ fn branches(
         var kids = List(u32).init(heap.page())
         defer kids.deinit()
         kids.extend_from_slice(p.deps.as_slice())?
-        branches(ds, sp, kids.as_slice(), t, level +% 1, p.manifest)?
+        branches(env, ds, sp, kids.as_slice(), t, level +% 1, p.manifest)?
         t.prefix.truncate(keep)
     }
     Ok()
