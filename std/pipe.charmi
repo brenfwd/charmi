@@ -39,6 +39,7 @@ import std.compress.deflate
 import std.compress.inflate
 import std.compress.zlib
 import std.crypto.ct
+import std.hash.crc32
 import std.heap
 import std.io
 import std.mem
@@ -972,6 +973,52 @@ fn inflate_raw(data: []u8, out: &mut List(u8), max: usize) Reject!void {
         },
         Err(inflate.InflateError.LimitExceeded) => Err(too_large(max +% 1, max)),
         Err(e) => Err(Reject.Inflate(e)),
+    }
+}
+
+/// Appends a 4-byte big-endian CRC-32/ISO-HDLC trailer (`std.hash.crc32`) to
+/// each frame on write and checks and strips it on read.  A frame shorter than
+/// 4 bytes is `Reject.TooSmall`; a bad checksum is `Reject.Invalid` with the
+/// received value.
+pub const Crc32 = struct {
+    pub const LEVEL: Level = Level.Frames
+    pub const NAME: []u8 = "crc32"
+
+    /// A CRC-32 frame layer.
+    pub fn init() Crc32 { Crc32 {} }
+
+    /// Checks and strips the 4-byte CRC-32 trailer.
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+        let n = frame.len()
+        if n < 4 {
+            return Err(Reject.TooSmall(Floor { value: n as u64, min: 4 }))
+        }
+        let body_len = n -% 4
+        let raw = frame.as_slice()
+        if body_len +% 3 >= raw.len {
+            return Err(Reject.TooSmall(Floor { value: raw.len as u64, min: 4 }))
+        }
+        let got: u32 = ((raw[body_len] as u32) << 24) |
+            ((raw[body_len +% 1] as u32) << 16) |
+            ((raw[body_len +% 2] as u32) << 8) |
+            (raw[body_len +% 3] as u32)
+        let expected = crc32.crc32(raw[0..body_len])
+        if got != expected {
+            return Err(Reject.Invalid(got as i64))
+        }
+        frame.truncate(body_len)
+        Ok()
+    }
+
+    /// Appends the 4-byte big-endian CRC-32 trailer.
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+        let sum = crc32.crc32(frame.as_slice())
+        frame.reserve(4)?
+        frame.push(((sum >> 24) & 0xFF).truncate(u8))?
+        frame.push(((sum >> 16) & 0xFF).truncate(u8))?
+        frame.push(((sum >> 8) & 0xFF).truncate(u8))?
+        frame.push((sum & 0xFF).truncate(u8))?
+        Ok()
     }
 }
 
@@ -2551,4 +2598,91 @@ test "a frame cut short stays unread until the rest arrives" {
     testing.expect(rx.next()? is None)?
     rx.feed("gin")?
     testing.expect_eq([]u8, "login", rx.next()? ?? "")?
+}
+
+const TestCrcStack = Stack(
+    struct {
+        pub framing: Framed(TEST_PROTO, TEST_FRAMING),
+        pub crc: Crc32,
+    },
+)
+
+test "Crc32 appends and checks a 4-byte CRC-32 trailer and recovers after a bad frame" {
+    var tx = TestCrcStack.init(heap.page())
+    defer tx.deinit()
+    tx.write_frame("123456789")?
+    // Length prefix 13 (9 + 4), body "123456789", CRC-32 0xCBF43926 (big-endian).
+    let want: [14]u8 = [
+        0x0d,
+        b'1',
+        b'2',
+        b'3',
+        b'4',
+        b'5',
+        b'6',
+        b'7',
+        b'8',
+        b'9',
+        0xcb,
+        0xf4,
+        0x39,
+        0x26,
+    ]
+    testing.expect_eq([]u8, &want, tx.output())?
+    tx.write_frame("ok")?
+
+    var rx = TestCrcStack.init(heap.page())
+    defer rx.deinit()
+    rx.feed(tx.output())?
+    testing.expect_eq([]u8, "123456789", rx.next()? ?? "")?
+    testing.expect_eq([]u8, "ok", rx.next()? ?? "")?
+    testing.expect(rx.next()? is None)?
+
+    // Corrupted payload and short frame are rejected; valid frames after them still decode.
+    var bad = TestCrcStack.init(heap.page())
+    defer bad.deinit()
+    // Frame 0: short (3 bytes < 4)
+    bad.feed("\x03abc")?
+    // Frame 1: corrupted body byte in "123456789"
+    let bad_crc: [14]u8 = [
+        0x0d,
+        b'1',
+        b'2',
+        b'3',
+        b'4',
+        b'5',
+        b'6',
+        b'7',
+        b'8',
+        b'0',
+        0xcb,
+        0xf4,
+        0x39,
+        0x26,
+    ]
+    bad.feed(&bad_crc)?
+    // Frame 2: corrupted checksum byte for "123456789"
+    let bad_tag: [14]u8 = [
+        0x0d,
+        b'1',
+        b'2',
+        b'3',
+        b'4',
+        b'5',
+        b'6',
+        b'7',
+        b'8',
+        b'9',
+        0xcb,
+        0xf4,
+        0x39,
+        0x27,
+    ]
+    bad.feed(&bad_tag)?
+    // Frame 3: valid empty frame (CRC-32 of "" is 0x00000000)
+    bad.feed("\x04\x00\x00\x00\x00")?
+    testing.expect(bad.next() is Err(Error.Layer(_)))?
+    testing.expect(bad.next() is Err(Error.Layer(_)))?
+    testing.expect(bad.next() is Err(Error.Layer(_)))?
+    testing.expect_eq([]u8, "", bad.next()? ?? "wrong")?
 }
