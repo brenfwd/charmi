@@ -726,14 +726,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - 11s (D-1781, D-2202), C011 from a key guard on a tuple / array / primitive key is reported at the `@compile_error`
   inside `std.collections.reject_key` (the user's `Map(K, V)` is the label); a user's struct or enum key is reported at
   its declaration.  Left: a charmc rule for C011 raised by a type constructor's guard, so the primary span is the user's
-  `Map(K, V)` for tuples too.  Hover key kind (D-2201) covers tuple, `[]u8`, array, integer and `bool` keys; a named
-  struct / enum key needs the field walk (reflection member for `key_kind`, needs a seed).
+  `Map(K, V)` for tuples too.
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
-- 11s, migration (item 8) partly done by lane 11s-c (see the checklist): left are the other ~80 packed keys
-  (`Map(u64`, borrow_fn `hkey`, loan keys), the 17 stable `sort.sort_ctx` callers (-> `sort_by_ctx`), the irregular name
-  arms (`sema/macro_body.charmi` `delim_text` needs `import std.meta as ..`: a local fn `meta` clashes), and the decimal
-  formatters.
+- 11s, remaining migration items (item 8; `charmc` typed tuple-key maps and `support/sort.charmi` -> `sort_by_ctx`/`mem.compare`
+  done, bit-tagged/hash `u64` maps like `llvmir.bases` and `resolve` `mkey` intentionally kept): the ~255 irregular name
+  arms (most map to text that differs from the variant name; `sema/macro_body.charmi` `delim_text` needs `import std.meta as ..`
+  because a local fn `meta` clashes), and the decimal formatters.
 
 ## wasmswitch: the wasm seed no longer fits in wasm32's 4 GiB (2026-11-11, D-1951)
 
