@@ -27,9 +27,9 @@ charmi0, since deleted).
   of the text `Pool` (diag.charmi). One `List(T)` per arena (`nodes:
   List(Node)`). Short-lived helpers may hold slices (a struct that a `&mut`
   method receives no longer ties every argument to it: calls are summarised,
-  D-1720); the long-lived records keep ids: the command line is
-  `Arg { i, from, to }` ids into argv, a diagnostic's code is `[4]u8`, its
-  stage an index.
+  D-1720); the long-lived records keep ids: `cli.Arg { i, from, to }` ids
+  into argv (`audit.AuditArgs` holds `[]u8` slices directly, D-2370), a
+  diagnostic's code is `[4]u8`, its stage an index.
 - No reference into a `List` is held across a push to it (the borrow
   checker rejects it; reread by id after the push).
 - `.get(i)` returns `?&T`; there is no unproven index. Index only under a
