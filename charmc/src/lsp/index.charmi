@@ -278,7 +278,7 @@ pub const TL_LAYOUT: u8 = 14
 pub const TL_REFLECT: u8 = 15
 /// `instance_calls`: a = the instance's signature.
 pub const TL_INSTANCE: u8 = 1
-/// `type_calls`: a = `constructed_type_text`, flag = linear.
+/// `type_calls`: a = `constructed_type_text`, b = Map/Set key kind note (EMPTY if none), flag = linear.
 pub const TL_TYPE_CALL: u8 = 2
 /// `this_uses`: a = the type, b = its kind name, flag = linear.
 pub const TL_THIS: u8 = 3
@@ -3506,6 +3506,128 @@ fn put_type(ts: &types.Types, t: u32, out: &mut List(u8)) Abort!void {
     types.write_type(ts, t, out)
 }
 
+fn find_struct_field_ty(ts: &types.Types, t: u32, field_name: []u8) ?u32 {
+    let st = ts.struct_of(t) ?? return None
+    for f in st.fields.as_slice() {
+        if ts.text(f.name) == field_name { return Some(f.ty) }
+    }
+    None
+}
+
+fn assoc_has_hashable(ts: &types.Types, assoc: []types.Assoc) bool {
+    var has_hash = false
+    var has_eql = false
+    for a in assoc {
+        let nm = ts.text(a.name)
+        if nm == "hash" { has_hash = true }
+        if nm == "eql" { has_eql = true }
+    }
+    has_hash and has_eql
+}
+
+/// How `Map` / `Set` hashes and compares key type `k` (std/collections.charmi `key_kind`), else None.
+fn classify_map_key_kind(ts: &types.Types, k: u32, alloc: mem.Allocator) Abort!?[]u8 {
+    var work = List(u32).init(alloc)
+    defer work.deinit()
+    var label: ?[]u8 = None
+    match ts.kind(k) {
+        types.Ty.Int(_) | types.Ty.Bool | types.Ty.Range(_) => return Ok(
+            Some("a primitive: hashed and compared by value"),
+        ),
+        types.Ty.Slice(p) => return Ok(
+            if p.to == types.U8 {
+                Some("a byte string: hashed and compared by content")
+            } else {
+                None
+            },
+        ),
+        types.Ty.Array(ar) => {
+            label = Some("an array: its elements are hashed and compared in order")
+            work.push(ar.elem)?
+        },
+        types.Ty.Tuple(el) => {
+            label = Some("a tuple: its parts are hashed and compared in order")
+            for e in ts.elems(el) { work.push(e)? }
+        },
+        types.Ty.Struct(_) => {
+            let st = ts.struct_of(k) ?? return Ok(None)
+            if assoc_has_hashable(ts, st.assoc.as_slice()) {
+                return Ok(Some("a `Hashable` type: hashed and compared with its `hash` and `eql`"))
+            }
+            if st.declared_linear { return Ok(None) }
+            label = Some("a struct: its fields are hashed and compared in declaration order")
+            for f in st.fields.as_slice() { work.push(f.ty)? }
+        },
+        types.Ty.Enum(_) => {
+            let en = ts.enum_of(k) ?? return Ok(None)
+            if assoc_has_hashable(ts, en.assoc.as_slice()) {
+                return Ok(Some("a `Hashable` type: hashed and compared with its `hash` and `eql`"))
+            }
+            for v in en.variants.as_slice() {
+                if v.payload.is_some() { return Ok(None) }
+            }
+            return Ok(Some("an enum without payloads: hashed and compared by its tag"))
+        },
+        _ => return Ok(None),
+    }
+    var steps: u32 = 0
+    while work.pop() is Some(cur) {
+        steps = steps +% 1
+        if steps > 4096 { return Ok(None) }
+        match ts.kind(cur) {
+            types.Ty.Int(_) | types.Ty.Bool | types.Ty.Range(_) => {},
+            types.Ty.Slice(p) => if p.to != types.U8 { return Ok(None) },
+            types.Ty.Array(ar) => work.push(ar.elem)?,
+            types.Ty.Tuple(el) => for e in ts.elems(el) { work.push(e)? },
+            types.Ty.Struct(_) => {
+                let st = ts.struct_of(cur) ?? return Ok(None)
+                if not assoc_has_hashable(ts, st.assoc.as_slice()) {
+                    if st.declared_linear { return Ok(None) }
+                    for f in st.fields.as_slice() { work.push(f.ty)? }
+                }
+            },
+            types.Ty.Enum(_) => {
+                let en = ts.enum_of(cur) ?? return Ok(None)
+                if not assoc_has_hashable(ts, en.assoc.as_slice()) {
+                    for v in en.variants.as_slice() {
+                        if v.payload.is_some() { return Ok(None) }
+                    }
+                }
+            },
+            _ => return Ok(None),
+        }
+    }
+    Ok(label)
+}
+
+/// For `std.collections.Map(K, V)` / `Set(K)`, writes `"key kind: `<K>` is <how>"` to `out`.
+fn map_key_kind_note(ts: &types.Types, t: u32, out: &mut List(u8)) Abort!void {
+    var name = List(u8).init(out.alloc)
+    defer name.deinit()
+    put_type(ts, t, &mut name)?
+    let map_ty = if mem.starts_with(u8, name.as_slice(), "std.collections.Map(") {
+        t
+    } else if mem.starts_with(u8, name.as_slice(), "std.collections.Set(") {
+        find_struct_field_ty(ts, t, "m") ?? return Ok()
+    } else {
+        return Ok()
+    }
+    let keys_ty = find_struct_field_ty(ts, map_ty, "keys") ?? return Ok()
+    let ptr_ty = find_struct_field_ty(ts, keys_ty, "ptr") ?? return Ok()
+    let key_ty = match ts.kind(ptr_ty) {
+        types.Ty.RawPtr(rp) => rp.pointee,
+        _ => return Ok(),
+    }
+    let what = classify_map_key_kind(ts, key_ty, out.alloc)? ?? return Ok()
+    name.clear()
+    put_type(ts, key_ty, &mut name)?
+    add(out, "key kind: `")?
+    add(out, name.as_slice())?
+    add(out, "` is ")?
+    add(out, what)?
+    Ok()
+}
+
 /// The level a std.pipe layer type sits at (D-1840): std's layers by name (the layer's own `LEVEL` constant is not
 /// evaluated in the index); a user layer or one this table does not know has none.  `Switch(T)` is its `T`'s.
 fn pipe_level_of(layer: []u8) ?[]u8 {
@@ -3953,9 +4075,11 @@ pub fn mark_tools(
         i = i +% 1
         if not own(ix, x.span) { continue }
         a.clear()
+        b.clear()
         constructed_type_text(&p.ts, x.ty, &mut a)?
+        map_key_kind_note(&p.ts, x.ty, &mut b)?
         let lin = types.is_linear(&mut p.ts, x.ty)?
-        push_tool(ix, TL_TYPE_CALL, x.span, a.as_slice(), "", "", lin)?
+        push_tool(ix, TL_TYPE_CALL, x.span, a.as_slice(), b.as_slice(), "", lin)?
     }
     i = 0
     while i < p.tools.this_uses.len() {

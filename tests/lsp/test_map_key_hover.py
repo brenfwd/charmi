@@ -11,6 +11,10 @@ PROGRAM = """\
 import std.collections.Map
 import std.collections.Set
 import std.heap
+import std.str.Str
+
+const Pos = struct { pub x: i32, pub y: i32 }
+const Dir = enum { N, S, E, W }
 
 pub fn main() i32 {
     var pairs = Map((u32, u32), u8).init(heap.page())
@@ -19,6 +23,12 @@ pub fn main() i32 {
     defer names.deinit()
     var ids = Map(u64, u8).init(heap.page())
     defer ids.deinit()
+    var grid = Map(Pos, u8).init(heap.page())
+    defer grid.deinit()
+    var dirs = Set(Dir).init(heap.page())
+    defer dirs.deinit()
+    var strs = Map(Str, u8).init(heap.page())
+    defer strs.deinit()
     0
 }
 """
@@ -60,6 +70,24 @@ class MapKeyHoverTest(unittest.TestCase):
 
     def test_integer_key(self) -> None:
         self.assertIn("key kind: `u64` is a primitive", self.hover("Map(u64"))
+
+    def test_struct_key(self) -> None:
+        self.assertIn(
+            "key kind: `Pos` is a struct: its fields are hashed and compared in declaration order",
+            self.hover("Map(Pos"),
+        )
+
+    def test_enum_key(self) -> None:
+        self.assertIn(
+            "key kind: `Dir` is an enum without payloads: hashed and compared by its tag",
+            self.hover("Set(Dir"),
+        )
+
+    def test_hashable_key(self) -> None:
+        self.assertIn(
+            "is a `Hashable` type: hashed and compared with its `hash` and `eql`",
+            self.hover("Map(Str"),
+        )
 
 
 if __name__ == "__main__":
