@@ -763,6 +763,47 @@ fn queue_type_members(
         add(&mut lead, ind)?
         add(&mut lead, unit)?
         push_member_edit(open +% 1, u32_of(p), lead.as_slice(), bodies, cuts, froms, tos)?
+        // Split top-level `,`-separated members onto separate lines to match `fmt`.
+        var idx = p
+        var depth: u32 = 0
+        var in_str = false
+        var in_chr = false
+        var esc = false
+        while idx < (q as usize) {
+            let b = byte(text, idx)
+            if esc {
+                esc = false
+            } else if in_str {
+                if b == BACKSLASH { esc = true } else if b == QUOTE { in_str = false }
+            } else if in_chr {
+                if b == BACKSLASH { esc = true } else if b == APOSTROPHE { in_chr = false }
+            } else if b == QUOTE {
+                in_str = true
+            } else if b == APOSTROPHE {
+                in_chr = true
+            } else if b == LPAREN or b == LBRACKET or b == LBRACE {
+                depth = depth +% 1
+            } else if b == RPAREN or b == RBRACKET or b == RBRACE {
+                if depth > 0 { depth = depth -% 1 }
+            } else if depth == 0 and b == COMMA {
+                var ws = idx +% 1
+                while ws < (q as usize) and is_blank(byte(text, ws)) { ws = ws +% 1 }
+                if ws < (q as usize) {
+                    push_member_edit(
+                        u32_of(idx +% 1),
+                        u32_of(ws),
+                        lead.as_slice(),
+                        bodies,
+                        cuts,
+                        froms,
+                        tos,
+                    )?
+                    idx = ws
+                    continue
+                }
+            }
+            idx = idx +% 1
+        }
         lead.deinit()
     }
     var tail = List(u8).init(bodies.alloc)
@@ -3205,12 +3246,12 @@ fn published(an: &Analysis) u32 {
     if an.upto != 0xffffffff and u32_of(an.upto) < n { u32_of(an.upto) } else { n }
 }
 
-/// `text` with action `a`'s edits applied (they do not overlap; insertions
-/// at one offset keep their order).
-fn apply(acts: &Actions, a: &Action, text: []u8, out: &mut List(u8)) Abort!void {
-    out.clear()
-    var order = List(usize).init(out.alloc)
-    errdefer order.deinit()
+/// Whether `an`'s analysis reached the linearity stage.
+fn ran_linearity(an: &Analysis) bool { contains(an.stages.as_slice(), "linearity ") }
+
+/// Sorted edit indices of `a`.
+fn sorted_edit_order(acts: &Actions, a: &Action, order: &mut List(usize)) Abort!void {
+    order.clear()
     for k in a.first..a.first +% a.count { order.push(k)? }
     var i: usize = 1
     while i < order.len() {
@@ -3223,6 +3264,16 @@ fn apply(acts: &Actions, a: &Action, text: []u8, out: &mut List(u8)) Abort!void 
         }
         i = i +% 1
     }
+    Ok()
+}
+
+/// `text` with action `a`'s edits applied (they do not overlap; insertions
+/// at one offset keep their order).
+fn apply(acts: &Actions, a: &Action, text: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var order = List(usize).init(out.alloc)
+    errdefer order.deinit()
+    sorted_edit_order(acts, a, &mut order)?
     var at: u32 = 0
     for k in order.as_slice() {
         let e = *(acts.edits.get(k) ?? continue)
@@ -3234,6 +3285,48 @@ fn apply(acts: &Actions, a: &Action, text: []u8, out: &mut List(u8)) Abort!void 
     add(out, text.slice(at as usize, text.len) ?? "")?
     order.deinit()
     Ok()
+}
+
+fn spans_overlap(a: Span, file: u32, lo: u32, hi: u32) bool {
+    a.file == file and a.start <= hi and a.end >= lo
+}
+
+/// Whether any published `L001` in `an` falls inside an edited region of `a`
+/// in the post-edit document.
+fn l001_inside_action(an: &Analysis, acts: &Actions, a: &Action, alloc: mem.Allocator) Abort!bool {
+    var order = List(usize).init(alloc)
+    defer order.deinit()
+    sorted_edit_order(acts, a, &mut order)?
+    var labels = List(Label).init(alloc)
+    defer labels.deinit()
+    var at: u32 = 0
+    var plus: u32 = 0
+    var minus: u32 = 0
+    for k in order.as_slice() {
+        let e = *(acts.edits.get(k) ?? continue)
+        let s = if e.start >= at { e.start } else { at }
+        let rep_len = u32_of(acts.text(e.from, e.to).len)
+        let lo = s +% plus -% minus
+        let hi = lo +% rep_len
+        var i: u32 = 0
+        while i < published(an) {
+            let id = an.ds.item(i)
+            i = i +% 1
+            let d = *(an.ds.get(id) ?? continue)
+            if not eq(&d.code, "L001") { continue }
+            if d.has_span and spans_overlap(d.span, an.file, lo, hi) { return Ok(true) }
+            labels.clear()
+            an.ds.labels_of(id, &mut labels)?
+            for lab in labels.as_slice() {
+                if spans_overlap(lab.span, an.file, lo, hi) { return Ok(true) }
+            }
+        }
+        plus = plus +% rep_len
+        let end = if e.end > s { e.end } else { s }
+        minus = minus +% (end -% s)
+        at = end
+    }
+    Ok(false)
 }
 
 fn edit_start(acts: &Actions, k: usize) u32 {
@@ -3262,6 +3355,7 @@ fn passes(
     env: &Env,
     how: &Reanalyze,
     before: []CodeCount,
+    before_lin: bool,
     acts: &Actions,
     a: &Action,
     text: []u8,
@@ -3274,6 +3368,9 @@ fn passes(
         acts.buf.alloc,
         how,
         before,
+        before_lin,
+        acts,
+        a,
         a.diag != NONE,
         "",
         0,
@@ -3283,17 +3380,18 @@ fn passes(
     Ok(ok)
 }
 
-/// `passes` on the edited text: no error the document did not have, and
-/// when the action is a quick fix (`fixes`), fewer errors or fewer errors with
-/// the fixed diagnostic's message (`fixed`, "" for none; the document has
-/// `fixed_count` of them):
-/// a `match` missing two arms has as many T022s after one is added, each
-/// naming the next pattern (D-1864).
+/// `passes` on the edited text: no error the document did not have (except
+/// pre-existing `L001`s outside the edited span newly revealed when an action
+/// clears a blocking pre-linearity error), and when the action is a quick fix
+/// (`fixes`), fewer errors or fewer errors with the fixed diagnostic's message.
 fn edited_passes(
     env: &Env,
     alloc: mem.Allocator,
     how: &Reanalyze,
     before: []CodeCount,
+    before_lin: bool,
+    acts: &Actions,
+    a: &Action,
     fixes: bool,
     fixed: []u8,
     fixed_count: u64,
@@ -3307,9 +3405,24 @@ fn edited_passes(
     error_counts(&an, &mut after)?
     var ok = true
     let xs = after.as_slice()
-    for c in xs { if c.count > count_of(before, c.code) { ok = false } }
+    var non_l001_after: u64 = 0
+    var l001_after: u64 = 0
+    for c in xs {
+        if eq(&c.code, "L001") {
+            l001_after = c.count
+            if before_lin and c.count > count_of(before, c.code) { ok = false }
+        } else {
+            non_l001_after = non_l001_after +% c.count
+            if c.count > count_of(before, c.code) { ok = false }
+        }
+    }
+    if ok and not before_lin and l001_after > 0 {
+        if non_l001_after >= total(before) { ok = false }
+        if ok and l001_inside_action(&an, acts, a, alloc)? { ok = false }
+    }
+    let after_total = if before_lin { total(xs) } else { non_l001_after }
     if fixes and
-        total(xs) >= total(before) and
+        after_total >= total(before) and
         (fixed.len == 0 or with_message(&an, fixed) >= fixed_count) {
         ok = false
     }
@@ -3571,6 +3684,7 @@ fn respond(
     var before = List(CodeCount).init(s.alloc)
     errdefer before.deinit()
     error_counts(an, &mut before)?
+    let before_lin = ran_linearity(an)
     // The checked actions; the only fix of its diagnostic is preferred.
     let how = Reanalyze { srv: Some(s), doc: i, path: "" }
     let context = context_key(s, i)
@@ -3597,6 +3711,9 @@ fn respond(
                     s.alloc,
                     &how,
                     before.as_slice(),
+                    before_lin,
+                    &acts,
+                    &a,
                     a.diag != NONE,
                     message_of(an, a.diag),
                     with_message(an, message_of(an, a.diag)),
@@ -3651,6 +3768,7 @@ fn machine_applicable(
     env: &Env,
     how: &Reanalyze,
     before: []CodeCount,
+    before_lin: bool,
     acts: &Actions,
     text: []u8,
 ) Abort!?usize {
@@ -3662,7 +3780,7 @@ fn machine_applicable(
         var same: u32 = 0
         for b in acts.acts.as_slice() { if b.diag == a.diag { same = same +% 1 } }
         if same != 1 { continue }
-        if passes(env, how, before, acts, &a, text)? { return Ok(Some(k -% 1)) }
+        if passes(env, how, before, before_lin, acts, &a, text)? { return Ok(Some(k -% 1)) }
     }
     Ok(None)
 }
@@ -3692,7 +3810,14 @@ pub fn fix_text(
         var before = List(CodeCount).init(alloc)
         errdefer before.deinit()
         error_counts(&an, &mut before)?
-        let pick = machine_applicable(env, &how, before.as_slice(), &acts, out.as_slice())?
+        let pick = machine_applicable(
+            env,
+            &how,
+            before.as_slice(),
+            ran_linearity(&an),
+            &acts,
+            out.as_slice(),
+        )?
         if pick is Some(k) and acts.acts.get(k) is Some(a) {
             apply(&acts, a, out.as_slice(), &mut next)?
             out.clear()
