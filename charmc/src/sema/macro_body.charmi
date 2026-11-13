@@ -26,6 +26,7 @@ import hir.ExprId
 import hir.HExprKind
 import hir.LocalId
 import ids
+import ids.SymId
 import ids.TypeId
 import lexer.TokList
 import macros
@@ -88,9 +89,7 @@ fn hty(ck: &Checker, h: ExprId) TypeId {
 
 fn err_expr(ck: &mut Checker, sp: Span) Abort!ExprId { expr.err_expr(ck, sp) }
 
-fn opt_ty(t: TypeId) ?TypeId { if t == ids.NONE { None } else { Some(t) } }
-
-fn owner_of(bc: &BodyChecker) ?TypeId { opt_ty(bc.v.owner) }
+fn owner_of(bc: &BodyChecker) ?TypeId { bc.v.owner }
 
 /// `hir.HMeta(ty, sp, op, args, kind)`.
 fn mk_meta(
@@ -131,8 +130,8 @@ pub fn meta(ck: &mut Checker) Abort!macros.MetaBuiltins {
 /// caller's (EMPTY for code the user wrote), or -- in the body of a
 /// comptime-only function, a macro's -- its definition context (D-185).
 pub fn raw_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
-    if expr.in_comptime(bc) and bc.v.sym != ids.NONE {
-        let only = match ck.res.sym(bc.v.sym) {
+    if expr.in_comptime(bc) and bc.v.sym is Some(bsym) {
+        let only = match ck.res.sym(bsym) {
             Some(s) => match s.kind {
                 SymKind.Fn(f) => f.comptime_only,
                 _ => false,
@@ -147,21 +146,25 @@ pub fn raw_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
 /// A raw `{ ... }` argument (spec 6.4; D-181): a `comptime Tokens`
 /// parameter takes the token tree between the braces, a `comptime Ast(K)`
 /// one its parse as `K` (M001), anything else the ordinary block.
-/// `expected`: `ids.NONE` for None.
 pub fn check_raw_group(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     e: NodeId,
-    expected: TypeId,
+    expected: ?TypeId,
 ) Abort!ExprId {
     let g = raw_group_of(ck, e)?
     let sp = node_span(ck, e)
     set_read(ck, e)
-    let ast_kind: ?u32 = match ck.ts.kind(expected) {
-        Ty.Ast(i) => Some(i),
-        _ => None,
+    let ast_kind: ?u32 = match expected {
+        Some(et) => match ck.ts.kind(et) {
+            Ty.Ast(i) => Some(i),
+            _ => None,
+        },
+        None => None,
     }
-    if expected != types.TOKENS and ast_kind.is_none() { return raw_block(ck, bc, e, expected) }
+    if expected != Some(types.TOKENS) and ast_kind.is_none() {
+        return raw_block(ck, bc, e, expected)
+    }
     var toks: u32 = 0
     if g.trees != 0 {
         toks = g.trees -% 1
@@ -170,12 +173,13 @@ pub fn check_raw_group(
         let tl = TokList { start: g.tokens.start, len: g.tokens.len }
         let (ds, tkn, code, _) = ck.code_parts()
         toks = macros.raw_trees(ds, tkn, code, tl, ctx, true, sp)?
-        if expected == types.TOKENS { ck.mac.raw_token_args.push(sp)? }
+        if expected == Some(types.TOKENS) { ck.mac.raw_token_args.push(sp)? }
     }
-    if expected == types.TOKENS {
+    if expected == Some(types.TOKENS) {
         let v = hir.Opaque { kind: OPQ_TOKENS, i: toks }
         return ck.hir.add_expr(types.TOKENS, sp, HExprKind.MetaValue(hir.HMetaValue { value: v }))
     }
+    let exp_ty = expected ?? return Err(Abort.Internal)
     let ki = ast_kind?
     let kind = u8.try_from(ki)?
     let kname = macros.ast_kind_name(kind)
@@ -200,7 +204,7 @@ pub fn check_raw_group(
             let msg = take(ck)?
             let label = txt(ck, "not valid code here")?
             say(ck, "a `comptime ")?
-            state.say_ty(ck, expected)?
+            state.say_ty(ck, exp_ty)?
             say(
                 ck,
                 "` parameter takes its `{ ... }` argument as Charmi code (spec 6.4, decisions D-181)",
@@ -227,7 +231,7 @@ pub fn check_raw_group(
             let msg = take(ck)?
             let label = txt(ck, "here")?
             say(ck, "a `comptime ")?
-            state.say_ty(ck, expected)?
+            state.say_ty(ck, exp_ty)?
             say(ck, "` parameter takes its `{ ... }` argument parsed as one `")?
             say(ck, kname)?
             say(ck, "` (spec 6.4, decisions D-181)")?
@@ -239,7 +243,7 @@ pub fn check_raw_group(
         macros.Parsed.Ok(a) => {
             let id = ck.code.add_ast(a)?
             let v = hir.Opaque { kind: OPQ_AST, i: id }
-            ck.hir.add_expr(expected, sp, HExprKind.MetaValue(hir.HMetaValue { value: v }))
+            ck.hir.add_expr(exp_ty, sp, HExprKind.MetaValue(hir.HMetaValue { value: v }))
         },
     }
 }
@@ -276,7 +280,12 @@ fn report_saved(ck: &mut Checker, errs: ast.Range) Abort!void {
 
 /// The block reading of a raw group, exactly as if no macro feature
 /// existed (spec 6.4): the errors its parse found are reported now (D-181).
-pub fn raw_block(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, expected: TypeId) Abort!ExprId {
+pub fn raw_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    expected: ?TypeId,
+) Abort!ExprId {
     let g = raw_group_of(ck, e)?
     let sp = node_span(ck, e)
     set_read(ck, e)
@@ -360,7 +369,7 @@ pub fn expand_here(ck: &mut Checker, bc: &mut BodyChecker, call: NodeId, pos: []
 /// The hygiene context `quote` stamps its tokens with (spec 6.4
 /// "Hygiene"): the defining function's qualified name, EMPTY outside one.
 pub fn hygiene_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
-    if bc.v.sym != ids.NONE and ck.res.sym(bc.v.sym) is Some(s) and s.kind is SymKind.Fn(f) {
+    if bc.v.sym is Some(bsym) and ck.res.sym(bsym) is Some(s) and s.kind is SymKind.Fn(f) {
         return f.qual_name
     }
     if bc.v.hfn is Some(_) and ck.hir.fn_of(bc.v.hfn) is Some(f) {
@@ -504,7 +513,7 @@ pub fn quote_splice(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!?hi
     let Kind.QuoteSplice(s) = ck.ast.get(p)?.kind else {
         return Err(Abort.Internal)
     }
-    var h = expr.check_expr(ck, bc, s.expr, ids.NONE)?
+    var h = expr.check_expr(ck, bc, s.expr, None)?
     let ty0 = hty(ck, h)
     if core.is_err(ty0) { return Ok(None) }
     if ref_pointee(ck, ty0) is Some(pt) and splice_kind(ck, pt) != 0 {
@@ -618,7 +627,7 @@ pub fn report_bad_splice(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, p: N
         )?
         return state.error_full(ck, "M004", msg, Some(psp), label, &[], &[], Some(help))
     }
-    if core.slice_elem_type(&ck.ts, t) != ids.NONE {
+    if core.slice_elem_type(&ck.ts, t).is_some() {
         say(ck, "cannot splice the slice `$")?
         say_source(ck, esp)?
         say(ck, "` of type `")?
@@ -692,7 +701,7 @@ fn quote_repeat_in(
         k = k +% 1
         let Kind.Name(root) = ck.ast.get(rn)?.kind else { continue }
         let rsp = node_span(ck, rn)
-        if quiet_slice_elem(ck, bc, root.ident, root.hygiene, rsp)? == ids.NONE { continue }
+        if (quiet_slice_elem(ck, bc, root.ident, root.hygiene, rsp)?).is_none() { continue }
         let name = state.sym_text(ck, root.ident)?
         var hd = calls.check_name(ck, bc, name, root.hygiene, rsp)?
         if core.is_err(hty(ck, hd)) {
@@ -700,8 +709,7 @@ fn quote_repeat_in(
             continue
         }
         hd = calls.auto_deref(ck, hd)?
-        let et = core.slice_elem_type(&ck.ts, hty(ck, hd))
-        if et == ids.NONE { continue }
+        let et = core.slice_elem_type(&ck.ts, hty(ck, hd)) ?? continue
         if ck.ts.kind(hty(ck, hd)) is Ty.Array(_) {
             hd = coerce.use_value(ck, bc, hd)?
         }
@@ -748,7 +756,7 @@ fn quote_repeat_in(
 }
 
 /// The element type of the comptime slice `name` denotes (a local, a
-/// comptime parameter, a constant), `ids.NONE` if it is no slice --
+/// comptime parameter, a constant), None if it is no slice --
 /// without reporting anything (the splice reports its own errors).
 pub fn quiet_slice_elem(
     ck: &mut Checker,
@@ -756,20 +764,20 @@ pub fn quiet_slice_elem(
     name: ast.Sym,
     hyg: u32,
     span: Span,
-) Abort!TypeId {
+) Abort!?TypeId {
     let nt = state.sym_text(ck, name)?
-    var ty = ids.NONE
+    var ty: ?TypeId = None
     match calls.name_entry(ck, bc, nt, hyg) {
         NameEntry.Local(l) => {
             ty = match ck.hir.local(l) {
-                Some(x) => x.ty,
-                None => ids.NONE,
+                Some(x) => Some(x.ty),
+                None => None,
             }
         },
         NameEntry.Const(c) => {
             ty = match ck.scopes.env_entries.get(c as usize) {
-                Some(x) => x.cv.ty,
-                None => ids.NONE,
+                Some(x) => Some(x.cv.ty),
+                None => None,
             }
         },
         NameEntry.None => {
@@ -780,8 +788,7 @@ pub fn quiet_slice_elem(
                 Err(e) => Err(e),
             }
             nb.deinit()
-            let s = sym?
-            if s != ids.NONE {
+            if sym? is Some(s) {
                 let is_const = match ck.res.sym(s) {
                     Some(x) => match x.kind {
                         SymKind.Const(_) => true,
@@ -789,24 +796,26 @@ pub fn quiet_slice_elem(
                     },
                     None => false,
                 }
-                if is_const { ty = consts.eval_const(ck, s, span)?.ty }
+                if is_const { ty = Some(consts.eval_const(ck, s, span)?.ty) }
             }
         },
         _ => {},
     }
-    if ty == ids.NONE or core.is_err(ty) { return Ok(ids.NONE) }
+    let ty_ = ty ?? return Ok(None)
+    if core.is_err(ty_) { return Ok(None) }
+    var t = ty_
     var guard: u32 = 0
     while guard < 1024 {
-        match ck.ts.kind(ty) {
+        match ck.ts.kind(t) {
             Ty.Ref(r) => match ck.ts.kind(r.to) {
                 Ty.Array(_) => break,
-                _ => { ty = r.to },
+                _ => { t = r.to },
             },
             _ => break,
         }
         guard = guard +% 1
     }
-    Ok(core.slice_elem_type(&ck.ts, ty))
+    Ok(core.slice_elem_type(&ck.ts, t))
 }
 
 fn say_names(ck: &mut Checker, names: []([]u8, []u8)) Abort!void {
@@ -874,69 +883,72 @@ pub fn check_meta_field(
     let sp = node_span(ck, e)
     let mb = meta(ck)?
     let name = f.name
-    var ty = ids.NONE
+    var ty: ?TypeId = None
     var prefix: []u8 = ""
     if st == types.TOKEN {
         prefix = "token."
         if sym_is(ck, name, "kind") {
-            ty = mb.token_kind
+            ty = Some(mb.token_kind)
         } else if sym_is(ck, name, "text") {
-            ty = bytes_t(ck)?
+            ty = Some(bytes_t(ck)?)
         } else if sym_is(ck, name, "span") {
-            ty = types.SPAN
+            ty = Some(types.SPAN)
         } else if sym_is(ck, name, "escaped") {
-            ty = types.BOOL
+            ty = Some(types.BOOL)
         }
     } else if st == types.GROUP {
         prefix = "group."
         if sym_is(ck, name, "delim") {
-            ty = mb.delimiter
+            ty = Some(mb.delimiter)
         } else if sym_is(ck, name, "tokens") {
-            ty = types.TOKENS
+            ty = Some(types.TOKENS)
         } else if sym_is(ck, name, "span") {
-            ty = types.SPAN
+            ty = Some(types.SPAN)
         }
     } else if st == types.SPAN {
         prefix = "span."
         if sym_is(ck, name, "line") or sym_is(ck, name, "col") {
-            ty = types.U32
+            ty = Some(types.U32)
         } else if sym_is(ck, name, "file") {
-            ty = bytes_t(ck)?
+            ty = Some(bytes_t(ck)?)
         }
     } else if is_ast_t(ck, st) {
         prefix = "ast."
         if sym_is(ck, name, "kind_of") {
-            ty = mb.node_kind
+            ty = Some(mb.node_kind)
         } else if sym_is(ck, name, "children") {
-            ty = ck.ts.slice(mb.ast_child, false)?
+            ty = Some(ck.ts.slice(mb.ast_child, false)?)
         } else if sym_is(ck, name, "span") {
-            ty = types.SPAN
+            ty = Some(types.SPAN)
         }
     }
-    if ty == ids.NONE {
-        var help = meta_api_help(ck, st)?
-        var nb = List(u8).init(ck.alloc)
-        let r = oom(nb.extend_from_slice(ck.ast.name(name)))
-        let is_method = meta_method_type(st, is_ast_t(ck, st), nb.as_slice()).is_some()
-        nb.deinit()
-        r?
-        if is_method {
+    let field_ty = match ty {
+        Some(t) => t,
+        None => {
+            var help = meta_api_help(ck, st)?
+            var nb = List(u8).init(ck.alloc)
+            let r = oom(nb.extend_from_slice(ck.ast.name(name)))
+            let is_method = meta_method_type(st, is_ast_t(ck, st), nb.as_slice()).is_some()
+            nb.deinit()
+            r?
+            if is_method {
+                say(ck, "`")?
+                state.say_sym(ck, name)?
+                say(ck, "` is a method: call it with `.")?
+                state.say_sym(ck, name)?
+                say(ck, "()` (decisions D-173)")?
+                help = take(ck)?
+            }
+            say(ck, "no field `")?
+            state.say_sym(ck, name)?
+            say(ck, "` on type `")?
+            state.say_ty(ck, st)?
             say(ck, "`")?
-            state.say_sym(ck, name)?
-            say(ck, "` is a method: call it with `.")?
-            state.say_sym(ck, name)?
-            say(ck, "()` (decisions D-173)")?
-            help = take(ck)?
-        }
-        say(ck, "no field `")?
-        state.say_sym(ck, name)?
-        say(ck, "` on type `")?
-        state.say_ty(ck, st)?
-        say(ck, "`")?
-        let msg = take(ck)?
-        let label = txt(ck, "unknown field")?
-        state.error_full(ck, "N003", msg, Some(f.name_span), label, &[], &[], Some(help))?
-        return err_expr(ck, sp)
+            let msg = take(ck)?
+            let label = txt(ck, "unknown field")?
+            state.error_full(ck, "N003", msg, Some(f.name_span), label, &[], &[], Some(help))?
+            return err_expr(ck, sp)
+        },
     }
     say(ck, prefix)?
     state.say_sym(ck, name)?
@@ -944,7 +956,7 @@ pub fn check_meta_field(
     let v = coerce.use_value(ck, bc, cur)?
     let args = [v]
     let run = ck.hir.expr_run(&args)?
-    ck.hir.add_expr(ty, sp, HExprKind.Meta(hir.HMeta {
+    ck.hir.add_expr(field_ty, sp, HExprKind.Meta(hir.HMeta {
         op: op,
         args: run,
         kind: EMPTY,
@@ -1014,10 +1026,10 @@ const FIELD_NAMES: [11][]u8 = [
     "file",
 ]
 
-fn arg_at(ck: &Checker, args: ast.Range, i: u32) NodeId {
+fn arg_at(ck: &Checker, args: ast.Range, i: u32) ?NodeId {
     match ck.ast.list(args).get(i as usize) {
-        Some(n) => *n,
-        None => NodeId { i: ids.NONE },
+        Some(n) => Some(*n),
+        None => None,
     }
 }
 
@@ -1163,7 +1175,7 @@ fn meta_method_in(
             }
             let mname = txt(ck, name)?
             let receiver = methods.adjust_receiver(ck, bc, recv, cur, st, "mut", base_span, mname)?
-            let a0 = arg_at(ck, c.args, 0)
+            let a0 = arg_at(ck, c.args, 0) ?? return err_expr(ck, sp)
             let arg = coerce.expr_to(ck, bc, a0.i, mb.token_tree)?
             if core.is_err(hty(ck, arg)) { return err_expr(ck, sp) }
             let args = [receiver, arg]
@@ -1171,7 +1183,7 @@ fn meta_method_in(
         }
         let r = coerce.use_value(ck, bc, cur)?
         if name == "parse" {
-            let a0 = arg_at(ck, c.args, 0)
+            let a0 = arg_at(ck, c.args, 0) ?? return err_expr(ck, sp)
             let kind = parse_kind_arg(ck, bc, a0, f.name_span)?
             let k = kind ?? return err_expr(ck, sp)
             let kname = macros.ast_kind_name(k)
@@ -1196,7 +1208,7 @@ fn meta_method_in(
         let bt = bytes_t(ck)?
         return mk_meta(ck, bt, sp, "group.to_text", &one, EMPTY)
     }
-    var ty3 = ids.NONE
+    var ty3 = types.VOID
     match name {
         "as_ident" | "as_lit" => {
             ty3 = layout_checks.option_of(ck, types.TOKEN)?
@@ -1249,16 +1261,20 @@ fn tokens_method(
             ty2 = types.USIZE
         },
         "get" => {
-            args.push(coerce.expr_to(ck, bc, a0.i, types.USIZE)?)?
+            let n0 = a0 ?? return err_expr(ck, sp)
+            args.push(coerce.expr_to(ck, bc, n0.i, types.USIZE)?)?
             ty2 = layout_checks.option_of(ck, mb.token_tree)?
         },
         "slice" => {
-            args.push(coerce.expr_to(ck, bc, a0.i, types.USIZE)?)?
-            args.push(coerce.expr_to(ck, bc, a1.i, types.USIZE)?)?
+            let n0 = a0 ?? return err_expr(ck, sp)
+            let n1 = a1 ?? return err_expr(ck, sp)
+            args.push(coerce.expr_to(ck, bc, n0.i, types.USIZE)?)?
+            args.push(coerce.expr_to(ck, bc, n1.i, types.USIZE)?)?
             ty2 = layout_checks.option_of(ck, types.TOKENS)?
         },
         "concat" => {
-            args.push(coerce.expr_to(ck, bc, a0.i, types.TOKENS)?)?
+            let n0 = a0 ?? return err_expr(ck, sp)
+            args.push(coerce.expr_to(ck, bc, n0.i, types.TOKENS)?)?
             ty2 = types.TOKENS
         },
         "span" => {
@@ -1322,8 +1338,6 @@ pub fn parse_kind_arg(
 // ---- from sema.pending (8zb) ----
 
 // code_callee: delegates to 8i's sema.macro_callee.
-pub fn code_callee(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!?u32 {
-    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
-    let s = macro_callee.code_callee(ck, bc, n, owner, bc.v.scope)?
-    if s == ids.NONE { Ok(None) } else { Ok(Some(s)) }
+pub fn code_callee(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!?SymId {
+    macro_callee.code_callee(ck, bc, n, bc.v.owner, bc.v.scope)
 }

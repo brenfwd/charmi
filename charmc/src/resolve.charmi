@@ -8,6 +8,7 @@
 // set later.  Every map is insertion-ordered like Python's dict.
 
 import hir
+import std.collections.Arena
 import std.collections.List
 import std.heap
 import std.mem
@@ -27,9 +28,9 @@ import diagnostics.Span
 import diagnostics.Text
 import doctest
 import driver
+import ids
 import ids.ModId
 import ids.NONE
-import ids.NO_MODULE
 import ids.SymId
 import ids.TypeId
 import driver
@@ -161,16 +162,16 @@ pub const CONST_DONE: u8 = 2
 
 /// A Charmi function (top-level or associated).
 pub const FnSym = struct {
-    /// The struct or enum whose body declares it (`ids.NONE`: none).
-    pub owner: TypeId,
+    /// The struct or enum whose body declares it.
+    pub owner: ?TypeId,
     pub qual_name: Text,
     /// Its HIR function once sema declared the signature (None before).
     pub hfn: ?hir.FnId,
     pub body_state: u8,
     pub sig_state: u8,
     // sema's fields of resolve.FnSymbol (8i):
-    /// The inferred error set `f.Error` (`NONE`: not made yet).
-    pub error_set: TypeId,
+    /// The inferred error set `f.Error` (None before it is made).
+    pub error_set: ?TypeId,
     /// `@intrinsic("name")` (`EMPTY`: none).
     pub intrinsic: Text,
     pub comptime_only: bool,
@@ -189,23 +190,23 @@ pub const ExternFnSym = struct {
 
 /// A `const` item.
 pub const ConstSym = struct {
-    pub owner: TypeId,
+    pub owner: ?TypeId,
     pub qual_name: Text,
     pub state: u8,
     /// sema's constant value id (`ids.NONE` until evaluated).
     pub value: u32,
 }
 
-/// The name of an imported module; `target` `ids.NONE` if it failed.
+/// The name of an imported module; `target` `None` if it failed.
 pub const ImportSym = struct {
-    pub target: ModId,
+    pub target: ?ModId,
 }
 
 /// `import a.b.Item`: the item `item` of module `from_module`.
 pub const ItemImportSym = struct {
     pub item: Text,
-    pub from_module: ModId,
-    pub target: SymId,
+    pub from_module: ?ModId,
+    pub target: ?SymId,
     pub pending: bool,
 }
 
@@ -225,8 +226,8 @@ pub const Symbol = struct {
     pub name: Text,
     pub name_span: Span,
     pub decl: NodeId,
-    /// The defining module (`ids.NONE` until defined).
-    pub module: ModId,
+    /// The defining module (`None` until defined).
+    pub module: ?ModId,
     pub is_pub: bool,
     pub pub_package: bool,
     pub generated: bool,
@@ -242,14 +243,14 @@ pub const Symbol = struct {
 pub const StarKind = enum { Module, Package }
 
 /// An on-demand import of module `owner` (D-103): `target` the module
-/// (`NONE` if it failed); a package import's modules are entries of
+/// (`None` if it failed); a package import's modules are entries of
 /// `Resolve.star_modules` keyed by (star index, name).
 pub const StarImport = struct {
     pub owner: ModId,
     pub decl: NodeId,
     pub kind: StarKind,
     pub package_: Text,
-    pub target: ModId,
+    pub target: ?ModId,
 }
 
 /// One module: its file, paths and place in the graph.  Its symbols, item
@@ -293,7 +294,7 @@ fn mkey(hi: u32, name: u32) u64 { ((hi as u64) << 32) | (name as u64) }
 fn mod_key(m: ModId, name: u32) u64 { mkey(m.raw(), name) }
 
 /// The module a `mod_key` / `mkey` names (its high half).
-fn key_module(key: u64) ModId { ModId.from((key >> 32).truncate(u32)) }
+fn key_module(key: u64) ?ModId { ModId.try_from((key >> 32).truncate(u32)) }
 
 /// The high half of a `shadow_reported` key (N013 once per module path; no module has it).
 const SHADOW_KEY: u32 = 4294967295
@@ -304,8 +305,8 @@ const CASE_KEY: u32 = 4294967294
 /// Resolve's arenas (charmi0's `ModuleGraph` plus the symbols): what sema
 /// reads.  Linear; changed through its methods.
 pub const Resolve = linear struct {
-    pub syms: List(Symbol),
-    pub mods: List(ModuleScope),
+    pub syms: Arena(Symbol, SymId),
+    pub mods: Arena(ModuleScope, ModId),
     /// Module segments (texts), runs of `ModuleScope.segs_*`.
     pub segs: List(Text),
     pub alloc: Allocator,
@@ -341,8 +342,8 @@ pub const Resolve = linear struct {
 
     pub fn init(alloc: Allocator) Resolve {
         Resolve {
-            syms: List(Symbol).init(alloc),
-            mods: List(ModuleScope).init(alloc),
+            syms: Arena(Symbol, SymId).init(alloc),
+            mods: Arena(ModuleScope, ModId).init(alloc),
             segs: List(Text).init(alloc),
             alloc: alloc,
             keys: Interner.init(alloc),
@@ -404,19 +405,20 @@ pub const Resolve = linear struct {
         by_module_path.deinit()
     }
 
-    pub fn sym(self: &Self, s: SymId) ?&Symbol { self.syms.get(s as usize) }
+    pub fn sym(self: &Self, s: SymId) ?&Symbol { self.syms.get(s) }
 
-    pub fn sym_mut(self: &mut Self, s: SymId) ?&mut Symbol { self.syms.get_mut(s as usize) }
+    pub fn sym_mut(self: &mut Self, s: SymId) ?&mut Symbol { self.syms.get_mut(s) }
 
-    pub fn module(self: &Self, m: ModId) ?&ModuleScope { self.mods.get(m as usize) }
+    pub fn module(self: &Self, m: ModId) ?&ModuleScope { self.mods.get(m) }
 
-    pub fn module_mut(self: &mut Self, m: ModId) ?&mut ModuleScope { self.mods.get_mut(m as usize) }
+    pub fn module_mut(self: &mut Self, m: ModId) ?&mut ModuleScope { self.mods.get_mut(m) }
 
     /// Adds a symbol (not yet defined in a module).
     pub fn add_sym(self: &mut Self, s: Symbol) Abort!SymId {
-        let i = u32.try_from(self.syms.len())?
-        self.syms.push(s)?
-        Ok(i)
+        match self.syms.push(s) {
+            Ok(id) => Ok(id),
+            Err(_) => Err(Abort.Internal),
+        }
     }
 
     /// The id of key text `k` (`NONE` if no map holds it).
@@ -459,7 +461,9 @@ pub const Resolve = linear struct {
     /// Module `m`'s definitions in order (`ModuleScope.order`), appended.
     pub fn order_of(self: &Self, m: ModId, out: &mut List(SymId)) Abort!void {
         for x in self.order.as_slice() {
-            if key_module(x) == m { out.push(x.truncate(u32))? }
+            if key_module(x) == Some(m) {
+                if SymId.try_from(x.truncate(u32)) is Some(s) { out.push(s)? }
+            }
         }
         Ok()
     }
@@ -467,7 +471,9 @@ pub const Resolve = linear struct {
     /// Module `m`'s module imports in source order (`ModuleScope.imports`).
     pub fn imports_of(self: &Self, m: ModId, out: &mut List(SymId)) Abort!void {
         for x in self.imports.as_slice() {
-            if key_module(x) == m { out.push(x.truncate(u32))? }
+            if key_module(x) == Some(m) {
+                if SymId.try_from(x.truncate(u32)) is Some(s) { out.push(s)? }
+            }
         }
         Ok()
     }
@@ -515,11 +521,11 @@ pub const Resolve = linear struct {
         }
         let k = self.intern(key)?
         let w = self.sym_mut(s)?
-        w.module = m
+        w.module = Some(m)
         if self.symbols.insert(mod_key(m, k), s) is Err(_) {
             return Err(Abort.Internal)
         }
-        self.order.push(mod_key(m, s))?
+        self.order.push(mod_key(m, s.raw()))?
         Ok(true)
     }
 }
@@ -530,7 +536,6 @@ pub const Resolve = linear struct {
 /// Two modules in one package directory (`pub(package)`, D-104); the
 /// standard library is one package (D-368).
 pub fn same_package(r: &Resolve, ds: &Diagnostics, a: ModId, b: ModId) bool {
-    if a == NO_MODULE or b == NO_MODULE { return false }
     if a == b { return true }
     let ma = r.module(a) ?? return false
     let mb = r.module(b) ?? return false
@@ -551,8 +556,9 @@ pub fn is_std_module(r: &Resolve, m: ModId) bool {
 /// package directory, any other only in its own module.
 pub fn visible_from(r: &Resolve, ds: &Diagnostics, s: SymId, m: ModId) bool {
     let x = r.sym(s) ?? return false
-    if x.is_pub or x.module == NO_MODULE or x.module == m { return true }
-    x.pub_package and same_package(r, ds, x.module, m)
+    let xm = x.module ?? return true
+    if x.is_pub or xm == m { return true }
+    x.pub_package and same_package(r, ds, xm, m)
 }
 
 /// What two candidates must share to be one name: the module of an import
@@ -560,8 +566,8 @@ pub fn visible_from(r: &Resolve, ds: &Diagnostics, s: SymId, m: ModId) bool {
 pub fn symbol_identity(r: &Resolve, s: SymId) u64 {
     match r.sym(s) {
         Some(x) => match x.kind {
-            SymKind.Import(i) => if i.target != NO_MODULE {
-                (1u64 << 32) | (i.target as u64)
+            SymKind.Import(i) => if i.target is Some(tm) {
+                (1u64 << 32) | (tm as u64)
             } else {
                 s as u64
             },
@@ -589,11 +595,7 @@ pub fn lookup_unqualified(
     if r.item_import(m, name) is Some(s) {
         let x = r.sym(s)?
         return match x.kind {
-            SymKind.ItemImport(ii) => if ii.target != NONE {
-                Ok(out.push(ii.target)?)
-            } else {
-                Ok(out.push(ERROR_SYM)?)
-            },
+            SymKind.ItemImport(ii) => Ok(out.push(ii.target ?? ERROR_SYM)?),
             _ => Ok(out.push(s)?),
         }
     }
@@ -605,29 +607,29 @@ pub fn lookup_unqualified(
         let idx = i
         i = i +% 1
         if star.owner != m { continue }
-        var cand: SymId = NONE
+        var cand: ?SymId = None
         match star.kind {
             StarKind.Module => {
-                if star.target != NO_MODULE and
-                    r.lookup(star.target, name) is Some(s) and
+                if star.target is Some(tm) and
+                    r.lookup(tm, name) is Some(s) and
                     visible_from(r, ds, s, m) {
-                    cand = s
+                    cand = Some(s)
                 }
             },
             StarKind.Package => match r.star_module(idx, name) {
-                Some(s) => { cand = s },
+                Some(s) => { cand = Some(s) },
                 None => {},
             },
         }
-        if cand == NONE { continue }
-        let ident = symbol_identity(r, cand)
+        let c = cand ?? continue
+        let ident = symbol_identity(r, c)
         var dup = false
         for x in seen.as_slice() {
             if x == ident { dup = true }
         }
         if not dup {
             seen.push(ident)?
-            out.push(cand)?
+            out.push(c)?
         }
     }
     Ok()
@@ -635,7 +637,7 @@ pub fn lookup_unqualified(
 
 /// The symbol uses of a failed single-item import denote (charmi0 makes a
 /// fresh `ErrorSymbol`; charmc one shared id).
-pub const ERROR_SYM: SymId = 4294967294
+pub const ERROR_SYM: SymId = SymId.from(4294967294)
 
 // ---------------------------------------------------------------------------
 // Helpers shared with sema
@@ -716,7 +718,7 @@ pub fn new_symbol(
         name: name,
         name_span: name_span,
         decl: decl,
-        module: NO_MODULE,
+        module: None,
         is_pub: p,
         pub_package: pp,
         generated: false,
@@ -834,7 +836,7 @@ fn define_items(
                     SymKind.ExternFn(ExternFnSym { abi: abi, hext: NONE })
                 } else {
                     let q = qual_text(r, ds, m, name)?
-                    new_fn_sym(NONE, q)
+                    new_fn_sym(None, q)
                 }
                 let s = r.add_sym(new_symbol(name, f.name_span, item, Some(f.head), kind))?
                 let _ = r.define(ds, m, s)?
@@ -843,7 +845,7 @@ fn define_items(
                 let name = ds.text(a.name(c.name))?
                 let q = qual_text(r, ds, m, name)?
                 let kind = SymKind.Const(ConstSym {
-                    owner: NONE,
+                    owner: None,
                     qual_name: q,
                     state: CONST_UNEVALUATED,
                     value: NONE
@@ -936,7 +938,7 @@ pub const ImportPlan = struct {
     pub owner: ModId,
     pub decl: NodeId,
     pub kind: PlanKind,
-    pub target: ModId,
+    pub target: ?ModId,
     pub mod_start: u32,
     pub mod_len: u32,
 }
@@ -1012,7 +1014,7 @@ pub fn bind_module_import(
         let p = *r.sym(prev)?
         match p.kind {
             SymKind.Import(pi) => {
-                if pi.target != NO_MODULE and pi.target == plan.target { return Ok() }
+                if pi.target.is_some() and pi.target == plan.target { return Ok() }
                 let pspan = a.span(p.decl)?
                 if pspan.start > dspan.start {
                     return conflict_error(ds, nm, pspan, dspan, "another import")
@@ -1027,12 +1029,12 @@ pub fn bind_module_import(
     })))?
     let k = r.intern(nm)?
     let w = r.sym_mut(s)?
-    w.module = m
+    w.module = Some(m)
     if r.symbols.insert(mod_key(m, k), s) is Err(_) {
         return Err(Abort.Internal)
     }
-    r.order.push(mod_key(m, s))?
-    Ok(r.imports.push(mod_key(m, s))?)
+    r.order.push(mod_key(m, s.raw()))?
+    Ok(r.imports.push(mod_key(m, s.raw()))?)
 }
 
 fn has_macro_items(r: &Resolve, a: &Ast, m: ModId) bool {
@@ -1191,7 +1193,7 @@ pub fn bind_star_import(
             decl: plan.decl,
             kind: StarKind.Package,
             package_: pkg,
-            target: NO_MODULE
+            target: None
         })?)
 }
 
@@ -1395,10 +1397,10 @@ fn new_scope(module: NodeId, path: Text, real: Text) ModuleScope {
 /// Adds `ms` to the graph (by real path; by module path once it has one,
 /// `index_module_path`); its index is its `ModId`.
 pub fn add_module(r: &mut Resolve, ds: &Diagnostics, ms: ModuleScope) Abort!ModId {
-    let id = ModId.from(u32.try_from(r.mods.len())?)
+    let id = r.mods.next_id()?
     var x = ms
     x.index = id
-    r.mods.push(x)?
+    _ = r.mods.push(x)?
     let rk = r.intern(ds.get_text(x.real_path))?
     match r.by_real_path.insert(rk, id) {
         Ok(_) => Ok(id),
@@ -1647,7 +1649,7 @@ pub fn find_module(
     sp: &SearchPath,
     segs: []Text,
     span: ?Span,
-    importer: ModId,
+    importer: ?ModId,
 ) Abort!(bool, ?ModId) {
     var view = List(project.ViewEntry).init(ds.alloc())
     errdefer view.deinit()
@@ -1692,7 +1694,7 @@ fn entry_shadowed(
     segs.extend_from_slice(segs_of(r, m))?
     var view = List(project.ViewEntry).init(ds.alloc())
     errdefer view.deinit()
-    view_of(r, sp, NO_MODULE, &mut view)?
+    view_of(r, sp, None, &mut view)?
     var found = List(Found).init(ds.alloc())
     errdefer found.deinit()
     module_entries(env, ds, sp, segs.as_slice(), &view, &mut found)?
@@ -1732,7 +1734,7 @@ fn load_extra(
         }
         var view = List(project.ViewEntry).init(ds.alloc())
         errdefer view.deinit()
-        view_of(r, sp, NO_MODULE, &mut view)?
+        view_of(r, sp, None, &mut view)?
         var found = List(Found).init(ds.alloc())
         defer found.deinit()
         module_entries(env, ds, sp, segs.as_slice(), &view, &mut found)?
@@ -1866,9 +1868,9 @@ fn not_found_error(
     sp: &SearchPath,
     span: Span,
     segs: []Text,
-    importer: ModId,
+    importer: ?ModId,
 ) Abort!void {
-    if segs.len > 0 and importer != NO_MODULE {
+    if segs.len > 0 and importer is Some(_) {
         // The dependency itself failed (D004, D008, D009): reported once,
         // not at every import.
         let s0 = ds.get_text(segs[0])
@@ -1918,7 +1920,7 @@ fn not_found_error(
     ds.push_text(slashed)?
     ds.push(".charmi` under a source root (spec 7.6; decisions D-100)")?
     var help = ds.since(mh)
-    if importer != NO_MODULE and hidden_help(r, ds, sp, segs, importer)? is Some(h) {
+    if importer is Some(im) and hidden_help(r, ds, sp, segs, im)? is Some(h) {
         help = h
     }
     let dr = sp.describe(&ds.pool, Some(&view), &mut b)
@@ -2048,7 +2050,7 @@ pub fn plan_import(
         owner: m,
         decl: decl,
         kind: PlanKind.Failed,
-        target: NO_MODULE,
+        target: None,
         mod_start: 0,
         mod_len: 0
     }
@@ -2092,17 +2094,17 @@ fn plan_segs(
     if segs.len == 0 { return Ok(plan) }
     let exported = d.head.is_pub or d.head.pub_package
     if d.star {
-        let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), importer)?
+        let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), Some(importer))?
         if exists {
             plan.kind = PlanKind.StarModule
-            plan.target = ms ?? NO_MODULE
+            plan.target = ms
         } else {
             var dirs = List(Found).init(ds.alloc())
             errdefer dirs.deinit()
             importer_dirs(env, r, ds, sp, segs, importer, &mut dirs)?
             if dirs.len() == 0 {
                 dirs.deinit()
-                not_found_error(env, r, ds, sp, span, segs, importer)?
+                not_found_error(env, r, ds, sp, span, segs, Some(importer))?
                 return Ok(plan)
             }
             plan.kind = PlanKind.StarPackage
@@ -2114,18 +2116,18 @@ fn plan_segs(
         if exported { t015(a, ds, d, span, true)? }
         return Ok(plan)
     }
-    let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), importer)?
+    let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), Some(importer))?
     if exists {
         plan.kind = PlanKind.Module
-        plan.target = ms ?? NO_MODULE
+        plan.target = ms
         return Ok(plan)
     }
     if segs.len >= 2 {
         let prefix = segs.slice(0, segs.len - 1) ?? segs
-        let (pexists, pms) = find_module(env, r, ds, a, tk, sp, prefix, Some(span), importer)?
+        let (pexists, pms) = find_module(env, r, ds, a, tk, sp, prefix, Some(span), Some(importer))?
         if pexists {
             plan.kind = PlanKind.Item
-            plan.target = pms ?? NO_MODULE
+            plan.target = pms
             if exported { t015(a, ds, d, span, false)? }
             return Ok(plan)
         }
@@ -2144,10 +2146,10 @@ fn plan_segs(
     if first.is_some() and segs.len == 1 {
         let one = *(segs.get(0) ?? return Ok(plan))
         let twice: [2]Text = [one, one]
-        let (lexists, lms) = find_module(env, r, ds, a, tk, sp, &twice, Some(span), importer)?
+        let (lexists, lms) = find_module(env, r, ds, a, tk, sp, &twice, Some(span), Some(importer))?
         if lexists {
             plan.kind = PlanKind.Module
-            plan.target = lms ?? NO_MODULE
+            plan.target = lms
             return Ok(plan)
         }
     }
@@ -2316,10 +2318,9 @@ pub fn bind_item_import(
     let name = ds.text(nm)?
     let nspan = import_name_span(a, &d, dspan)
     if not check_item_name(ds, name, nspan)? { return Ok() }
-    var target_sym: SymId = NONE
+    var target_sym: ?SymId = None
     var pending = false
-    let target = plan.target
-    if target != NO_MODULE {
+    if plan.target is Some(target) {
         let found = r.lookup(target, item_name)
         let sps = a.span_list(d.seg_spans)
         let item_span = match sps.get(sps.len -% 1) {
@@ -2355,13 +2356,13 @@ pub fn bind_item_import(
                 if not visible_from(r, ds, f, plan.owner) {
                     report_private(r, ds, f, target, item_span)?
                 }
-                target_sym = f
+                target_sym = Some(f)
             },
         }
     }
     let m = plan.owner
     if r.lookup(m, nm) is Some(prev) {
-        if prev == target_sym { return Ok() }
+        if Some(prev) == target_sym { return Ok() }
         let p = *r.sym(prev)?
         let pspan = a.span(p.decl) ?? p.name_span
         let is_import = match p.kind {
@@ -2387,15 +2388,15 @@ pub fn bind_item_import(
         let fx = *r.sym(first)?
         let ft = match fx.kind {
             SymKind.ItemImport(ii) => ii.target,
-            _ => NONE,
+            _ => None,
         }
-        if ft != NONE and ft == target_sym { return Ok() }
+        if ft.is_some() and ft == target_sym { return Ok() }
         let fspan = a.span(fx.decl) ?? fx.name_span
         return conflict_error(ds, nm, dspan, fspan, "another import")
     }
     let kind = SymKind.ItemImport(ItemImportSym {
         item: item,
-        from_module: target,
+        from_module: plan.target,
         target: target_sym,
         pending: pending
     })
@@ -2465,16 +2466,16 @@ pub fn bind_failed_import(
     }
     let name = ds.text(nm)?
     let s = r.add_sym(new_symbol(name, dspan, plan.decl, Some(d.head), SymKind.Import(ImportSym {
-        target: NO_MODULE
+        target: None
     })))?
     let w = r.sym_mut(s)?
-    w.module = m
+    w.module = Some(m)
     let k = r.intern(nm)?
     if r.symbols.insert(mod_key(m, k), s) is Err(_) {
         return Err(Abort.Internal)
     }
-    r.order.push(mod_key(m, s))?
-    Ok(r.imports.push(mod_key(m, s))?)
+    r.order.push(mod_key(m, s.raw()))?
+    Ok(r.imports.push(mod_key(m, s.raw()))?)
 }
 
 /// The display name of imported module `m`: its module path, else its
@@ -2581,12 +2582,13 @@ fn display_taken(r: &Resolve, a: &Ast, ds: &Diagnostics, m: ModId, name: []u8) A
 pub fn assign_display_names(r: &mut Resolve, a: &Ast, ds: &mut Diagnostics) Abort!void {
     var i: u32 = if is_std_module(r, ModId.from(0)) { 0 } else { 1 }
     while (i as usize) < r.mods.len() {
-        let dn = module_display_name(r, a, ds, ModId.from(i))?
+        let id = ModId.try_from(i)?
+        let dn = module_display_name(r, a, ds, id)?
         let mk = ds.mark()
         ds.push_text(dn)?
         ds.push(":")?
         let lp = ds.since(mk)
-        let w = r.module_mut(ModId.from(i))?
+        let w = r.module_mut(id)?
         w.display_name = dn
         w.link_prefix = lp
         i = i +% 1
@@ -2701,11 +2703,12 @@ pub fn resolve(
                 },
             }
         }
-        let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, NO_MODULE)?
+        let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, None)?
     }
     var i: u32 = 0
     while (i as usize) < r.mods.len() {
-        let ms = *r.module(ModId.from(i))?
+        let mid = ModId.try_from(i)?
+        let ms = *r.module(mid)?
         let (items, names_env, names_embed_dir) = match &(a.get(ms.module)
             ?? return Err(Abort.Internal)).kind {
             Kind.Module(md) => (md.items, md.names_env, md.names_embed_dir),
@@ -2718,7 +2721,7 @@ pub fn resolve(
             let s2 = ds.text("embed")?
             segs.push(s1)?
             segs.push(s2)?
-            let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, NO_MODULE)?
+            let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, None)?
             segs.deinit()
         }
         if names_env and by_module_path(r, ENV_MODULE).is_none() {
@@ -2728,9 +2731,9 @@ pub fn resolve(
             let s2 = ds.text("env")?
             segs.push(s1)?
             segs.push(s2)?
-            let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, NO_MODULE)?
+            let _ = find_module(env, r, ds, a, tk, sp, segs.as_slice(), None, None)?
         }
-        check_package_decl(r, a, ds, ModId.from(i))?
+        check_package_decl(r, a, ds, mid)?
         var decls = List(NodeId).init(ds.alloc())
         errdefer decls.deinit()
         for it in a.list(items) {
@@ -2739,7 +2742,7 @@ pub fn resolve(
             }
         }
         for dn in decls.as_slice() {
-            let p = plan_import(env, r, ds, a, tk, sp, ModId.from(i), dn)?
+            let p = plan_import(env, r, ds, a, tk, sp, mid, dn)?
             r.plans.push(p)?
         }
         decls.deinit()
@@ -2748,7 +2751,7 @@ pub fn resolve(
     assign_display_names(r, a, ds)?
     var j: u32 = 0
     while (j as usize) < r.mods.len() {
-        define_module_names(r, a, ds, ModId.from(j))?
+        define_module_names(r, a, ds, ModId.try_from(j)?)?
         j = j +% 1
     }
     var plans = List(ImportPlan).init(ds.alloc())
@@ -2849,10 +2852,13 @@ fn import_targets(
     out: &mut List(u8),
 ) Abort!void {
     for x in r.imports.as_slice() {
-        if key_module(x) != m { continue }
-        let s = r.sym(x.truncate(u32)) ?? continue
-        if s.kind is SymKind.Import(i) and s.decl.i == decl.i and i.target != NO_MODULE {
-            let t = r.module(i.target)?
+        if key_module(x) != Some(m) { continue }
+        let s = match SymId.try_from(x.truncate(u32)) {
+            Some(id) => r.sym(id) ?? continue,
+            None => continue,
+        }
+        if s.kind is SymKind.Import(i) and s.decl.i == decl.i and i.target is Some(tm) {
+            let t = r.module(tm)?
             return Ok(out.extend_from_slice(ds.get_text(t.module_path))?)
         }
     }
@@ -2863,10 +2869,10 @@ fn import_targets(
             continue
         }
         k = k +% 1
-        if key_module(key) != m { continue }
+        if key_module(key) != Some(m) { continue }
         let x = r.sym(s) ?? continue
-        if x.kind is SymKind.ItemImport(ii) and x.decl.i == decl.i and ii.from_module != NO_MODULE {
-            let t = r.module(ii.from_module)?
+        if x.kind is SymKind.ItemImport(ii) and x.decl.i == decl.i and ii.from_module is Some(fm) {
+            let t = r.module(fm)?
             return Ok(out.extend_from_slice(ds.get_text(t.module_path))?)
         }
     }
@@ -2875,8 +2881,8 @@ fn import_targets(
         let idx = si
         si = si +% 1
         if st.owner != m or st.decl.i != decl.i { continue }
-        if st.target != NO_MODULE {
-            let t = r.module(st.target)?
+        if st.target is Some(tm) {
+            let t = r.module(tm)?
             return Ok(out.extend_from_slice(ds.get_text(t.module_path))?)
         }
         var paths = List(Text).init(r.alloc)
@@ -2890,8 +2896,8 @@ fn import_targets(
             q = q +% 1
             if (key >> 32).truncate(u32) != idx { continue }
             let x = r.sym(s) ?? continue
-            if x.kind is SymKind.Import(i) and i.target != NO_MODULE {
-                let t = r.module(i.target)?
+            if x.kind is SymKind.Import(i) and i.target is Some(tm) {
+                let t = r.module(tm)?
                 paths.push(t.module_path)?
             }
         }
@@ -2975,8 +2981,8 @@ pub fn format_modules(
 pub fn link_name(r: &Resolve, ds: &Diagnostics, s: SymId, out: &mut List(u8)) Abort!void {
     let x = r.sym(s)?
     out.extend_from_slice("charmi.")?
-    if x.module != NO_MODULE {
-        let ms = r.module(x.module)?
+    if x.module is Some(xm) {
+        let ms = r.module(xm)?
         out.extend_from_slice(ds.get_text(ms.link_prefix))?
     }
     var qual = x.name
@@ -2991,11 +2997,11 @@ pub fn link_name(r: &Resolve, ds: &Diagnostics, s: SymId, out: &mut List(u8)) Ab
 /// target of a fully qualified path `a.b.x` (D-178).
 pub fn import_by_path(r: &Resolve, ds: &Diagnostics, m: ModId, path: []u8) ?SymId {
     for x in r.imports.as_slice() {
-        if key_module(x) != m { continue }
-        let s = x.truncate(u32)
+        if key_module(x) != Some(m) { continue }
+        let s = SymId.try_from(x.truncate(u32)) ?? continue
         let sy = r.sym(s) ?? continue
-        if sy.kind is SymKind.Import(i) and i.target != NO_MODULE {
-            let t = r.module(i.target) ?? continue
+        if sy.kind is SymKind.Import(i) and i.target is Some(tm) {
+            let t = r.module(tm) ?? continue
             if ds.get_text(t.module_path) == path { return Some(s) }
         }
     }
@@ -3010,8 +3016,8 @@ pub fn symbol_origin(r: &Resolve, ds: &Diagnostics, s: SymId, out: &mut List(u8)
         SymKind.ExternFn(_) => "extern fn",
         SymKind.Const(_) => "const",
         SymKind.Import(i) => {
-            if i.target != NO_MODULE {
-                let t = r.module(i.target)?
+            if i.target is Some(tm) {
+                let t = r.module(tm)?
                 out.extend_from_slice("module `")?
                 out.extend_from_slice(ds.get_text(t.module_path))?
                 return Ok(out.extend_from_slice("`")?)
@@ -3024,8 +3030,8 @@ pub fn symbol_origin(r: &Resolve, ds: &Diagnostics, s: SymId, out: &mut List(u8)
     out.extend_from_slice(" `")?
     out.extend_from_slice(ds.get_text(x.name))?
     out.extend_from_slice("`")?
-    if x.module != NO_MODULE {
-        let ms = r.module(x.module)?
+    if x.module is Some(xm) {
+        let ms = r.module(xm)?
         out.extend_from_slice(" of module `")?
         out.extend_from_slice(ds.get_text(ms.module_path))?
         out.extend_from_slice("`")?
@@ -3051,7 +3057,10 @@ pub fn star_source(
         idx = idx +% 1
         if st.owner != m { continue }
         let hit = match st.kind {
-            StarKind.Module => st.target != NO_MODULE and (r.lookup(st.target, name) ?? NONE) == s,
+            StarKind.Module => match st.target {
+                Some(tm) => r.lookup(tm, name) == Some(s),
+                None => false,
+            },
             StarKind.Package => match r.star_module(si, name) {
                 Some(s2) => symbol_identity(r, s2) == symbol_identity(r, s),
                 None => false,
@@ -3319,15 +3328,15 @@ fn check_package_decl(r: &Resolve, a: &Ast, ds: &mut Diagnostics, m: ModId) Abor
 // ---------------------------------------------------------------------------
 // Symbols' constructors and sema's resolve types
 
-/// The `FnSym` of a new function symbol (`owner` `NONE`: a free function).
-pub fn new_fn_sym(owner: TypeId, qual_name: Text) SymKind {
+/// The `FnSym` of a new function symbol (`owner` `None`: a free function).
+pub fn new_fn_sym(owner: ?TypeId, qual_name: Text) SymKind {
     SymKind.Fn(FnSym {
         owner: owner,
         qual_name: qual_name,
         hfn: None,
         body_state: BODY_UNCHECKED,
         sig_state: SIG_UNDECLARED,
-        error_set: NONE,
+        error_set: None,
         intrinsic: EMPTY,
         comptime_only: false,
         memoized: false,
@@ -3340,7 +3349,7 @@ pub fn new_extern_fn_sym(abi: Text) SymKind {
     SymKind.ExternFn(ExternFnSym { abi: abi, hext: NONE })
 }
 
-pub fn new_const_sym(owner: TypeId, qual_name: Text) SymKind {
+pub fn new_const_sym(owner: ?TypeId, qual_name: Text) SymKind {
     SymKind.Const(ConstSym {
         owner: owner,
         qual_name: qual_name,
@@ -3349,19 +3358,19 @@ pub fn new_const_sym(owner: TypeId, qual_name: Text) SymKind {
     })
 }
 
-pub fn new_import_sym() SymKind { SymKind.Import(ImportSym { target: NO_MODULE }) }
+pub fn new_import_sym() SymKind { SymKind.Import(ImportSym { target: None }) }
 
 pub fn new_item_import_sym(item: Text) SymKind {
     SymKind.ItemImport(ItemImportSym {
         item: item,
-        from_module: NO_MODULE,
-        target: NONE,
+        from_module: None,
+        target: None,
         pending: false
     })
 }
 
 pub fn new_star(owner: ModId, decl: NodeId, kind: StarKind, package_: Text) StarImport {
-    StarImport { owner: owner, decl: decl, kind: kind, package_: package_, target: NO_MODULE }
+    StarImport { owner: owner, decl: decl, kind: kind, package_: package_, target: None }
 }
 
 /// The import path of star `st` as written (`a.b.*`).
@@ -3371,7 +3380,7 @@ pub fn star_text(a: &Ast, st: &StarImport, out: &mut List(u8)) Abort!void {
 }
 
 pub fn new_plan(owner: ModId, decl: NodeId, kind: PlanKind) ImportPlan {
-    ImportPlan { owner: owner, decl: decl, kind: kind, target: NO_MODULE, mod_start: 0, mod_len: 0 }
+    ImportPlan { owner: owner, decl: decl, kind: kind, target: None, mod_start: 0, mod_len: 0 }
 }
 
 /// `ComptimeParam.kind`.
@@ -3385,11 +3394,11 @@ pub const ComptimeParam = struct {
     pub kind: ParamKind,
     pub ty: TypeId,
     pub span: ?Span,
-    pub constraint: TypeId,
+    pub constraint: ?TypeId,
 }
 
 pub fn new_comptime_param(name: Text, kind: ParamKind, ty: TypeId, span: ?Span) ComptimeParam {
-    ComptimeParam { name: name, kind: kind, ty: ty, span: span, constraint: NONE }
+    ComptimeParam { name: name, kind: kind, ty: ty, span: span, constraint: None }
 }
 
 /// `ConstValue.kind`.
@@ -3404,13 +3413,13 @@ pub const ConstValue = struct {
     pub ty: TypeId,
     pub int_value: u32,
     pub bool_value: bool,
-    pub type_value: TypeId,
+    pub type_value: ?TypeId,
     pub float_value: f64,
     pub value: u32,
     pub static_obj: u32,
     pub is_param: bool,
     pub decl_span: ?Span,
-    pub constraint: TypeId,
+    pub constraint: ?TypeId,
 }
 
 pub fn new_const_value(kind: ConstKind, ty: TypeId) ConstValue {
@@ -3419,13 +3428,13 @@ pub fn new_const_value(kind: ConstKind, ty: TypeId) ConstValue {
         ty: ty,
         int_value: NONE,
         bool_value: false,
-        type_value: NONE,
+        type_value: None,
         float_value: 0.0,
         value: NONE,
         static_obj: NONE,
         is_param: false,
         decl_span: None,
-        constraint: NONE,
+        constraint: None,
     }
 }
 
@@ -3545,10 +3554,10 @@ pub fn view(r: &Resolve, sp: &SearchPath, m: ModId, out: &mut List(project.ViewE
 pub fn view_of(
     r: &Resolve,
     sp: &SearchPath,
-    m: ModId,
+    om: ?ModId,
     out: &mut List(project.ViewEntry),
 ) Abort!void {
-    if m == NO_MODULE { return sp.global_view(out) }
+    let m = om ?? return sp.global_view(out)
     view(r, sp, m, out)
 }
 

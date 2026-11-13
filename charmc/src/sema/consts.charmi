@@ -148,7 +148,7 @@ pub fn eval_const(ck: &mut Checker, sym: SymId, use_span: Span) Abort!ConstValue
     set_const(ck, sym, resolve.CONST_EVALUATING, ids.NONE)?
     let module = match ck.res.sym(sym) {
         Some(x) => x.module,
-        None => ids.NO_MODULE,
+        None => None,
     }
     let prev = state.enter(ck, module)
     ck.v.const_inits = ck.v.const_inits +% 1
@@ -180,7 +180,8 @@ fn alias_walk(ck: &mut Checker, sym: SymId, seen: &mut OrderedSet(SymId)) Abort!
         if not fresh { break }
         let x = *(ck.res.sym(cur) ?? return Ok(None))
         let SymKind.Const(c) = x.kind else { return Ok(None) }
-        if c.owner != ids.NONE or x.module == ids.NO_MODULE { return Ok(None) }
+        if c.owner.is_some() { return Ok(None) }
+        let mod_ = x.module ?? return Ok(None)
         let d = match ck.ast.get(x.decl) {
             Some(n) => match n.kind {
                 Kind.ConstDecl(d) => d,
@@ -202,22 +203,26 @@ fn alias_walk(ck: &mut Checker, sym: SymId, seen: &mut OrderedSet(SymId)) Abort!
         let lr = resolve.lookup_unqualified(
             &ck.res,
             &ck.ds,
-            x.module,
+            mod_,
             ck.ast.name(nm.ident),
             &mut cands,
         )
-        let one = if cands.len() == 1 { *(cands.get(0) ?? &ids.NONE) } else { ids.NONE }
+        let one: ?SymId = if cands.len() == 1 {
+            match cands.get(0) { Some(x) => Some(*x), None => None }
+        } else {
+            None
+        }
         cands.deinit()
         lr?
-        if one == ids.NONE { return Ok(None) }
-        let tc = const_sym(ck, one) ?? return Ok(None)
+        let next = one ?? return Ok(None)
+        let tc = const_sym(ck, next) ?? return Ok(None)
         if tc.state != resolve.CONST_EVALUATING { return Ok(None) }
         if tc.value != ids.NONE {
             let v = const_value_of(ck, tc.value)
             if v.kind == CV_TYPE { return Ok(Some(v)) }
             return Ok(None)
         }
-        cur = one
+        cur = next
     }
     Ok(None)
 }
@@ -225,11 +230,11 @@ fn alias_walk(ck: &mut Checker, sym: SymId, seen: &mut OrderedSet(SymId)) Abort!
 /// An associated constant of a pre-check-only type (D-148).
 pub fn precheck_only_const(ck: &Checker, sym: SymId) bool {
     let c = const_sym(ck, sym) ?? return false
-    if c.owner == ids.NONE { return false }
-    if ck.ts.struct_of(c.owner) is Some(s) {
+    let own = c.owner ?? return false
+    if ck.ts.struct_of(own) is Some(s) {
         return s.precheck_only
     }
-    match ck.ts.enum_of(c.owner) {
+    match ck.ts.enum_of(own) {
         Some(e) => e.precheck_only,
         None => false,
     }
@@ -248,12 +253,12 @@ fn const_package_exports(ck: &Checker, x: resolve.Symbol, c: resolve.ConstSym) b
     owner_flag(ck, c.owner, true)
 }
 
-fn owner_flag(ck: &Checker, owner: TypeId, package_: bool) bool {
-    if owner == ids.NONE { return true }
-    if ck.ts.struct_of(owner) is Some(s) {
+fn owner_flag(ck: &Checker, owner: ?TypeId, package_: bool) bool {
+    let own = owner ?? return true
+    if ck.ts.struct_of(own) is Some(s) {
         return if package_ { s.package_exported } else { s.exported }
     }
-    match ck.ts.enum_of(owner) {
+    match ck.ts.enum_of(own) {
         Some(e) => if package_ { e.package_exported } else { e.exported },
         None => true,
     }
@@ -266,10 +271,8 @@ pub fn compute_const(ck: &mut Checker, sym: SymId) Abort!ConstValue {
     // An error in a const of a constructed type names the type and where it
     // was made, as one in its functions does (D-150).
     let c = const_sym(ck, sym) ?? return Ok(v)
-    if c.owner != ids.NONE and
-        ck.ds.len() > first_item and
-        ck.insts.made_at.get(&c.owner).is_some() {
-        let note = send.member_note(ck, c.qual_name, c.owner, None)?
+    if c.owner is Some(own) and ck.ds.len() > first_item and ck.insts.made_at.get(&own).is_some() {
+        let note = send.member_note(ck, c.qual_name, own, None)?
         diagnostics.note_instance_errors(&mut ck.ds, first_item, &[note])?
     }
     Ok(v)
@@ -285,7 +288,7 @@ fn compute_const_in(ck: &mut Checker, sym: SymId) Abort!ConstValue {
         },
         None => return Ok(CONST_ERROR),
     }
-    if c.owner != ids.NONE { items.check_attrs(ck, d0.head.attrs, items.NO_ALLOWED, false)? }
+    if c.owner.is_some() { items.check_attrs(ck, d0.head.attrs, items.NO_ALLOWED, false)? }
     let value = d0.value ?? return Ok(CONST_ERROR)
     // The constructor's bindings, for a constructed type's const (D-146).
     let env = state.fn_sema(ck, sym).env
@@ -296,12 +299,10 @@ fn compute_const_in(ck: &mut Checker, sym: SymId) Abort!ConstValue {
     // while its code is such a call (M003 at depth 129, D-187).
     loop {
         let call = fnbody.const_macro_call(ck, init, c.owner, env)? ?? break
-        var mbc = BodyChecker.init(ck.alloc, ids.NONE, None, c.owner, 0)
-        let own: ?TypeId = if c.owner == ids.NONE { None } else { Some(c.owner) }
-        let mr = macro_callee.code_callee(ck, &mbc, call, own, env)
+        var mbc = BodyChecker.init(ck.alloc, None, None, c.owner, 0)
+        let mr = macro_callee.code_callee(ck, &mbc, call, c.owner, env)
         mbc.deinit()
-        let msym = mr?
-        if msym == ids.NONE { return Err(Abort.Internal) }
+        let msym = mr? ?? return Err(Abort.Internal)
         let node = macro_check.expand_call(ck, call, msym, "Expr", c.owner, env)?
             ?? return Ok(CONST_ERROR)
         d.value = Some(node)
@@ -322,7 +323,7 @@ fn compute_const_in(ck: &mut Checker, sym: SymId) Abort!ConstValue {
                 exported: const_exports(ck, x, c),
                 package_exported: const_package_exports(ck, x, c),
                 span: Some(x.name_span),
-                sym: sym,
+                sym: Some(sym),
                 part_of: ids.NONE,
             }
             let it = interface_create.create_interface(ck, init, c.qual_name, o)?
@@ -331,10 +332,9 @@ fn compute_const_in(ck: &mut Checker, sym: SymId) Abort!ConstValue {
         Kind.EnumType(_) => return made_type(ck, sym, d, init, true),
         _ => {},
     }
-    let owner: ?TypeId = if c.owner == ids.NONE { None } else { Some(c.owner) }
-    if k is Kind.DistinctType(dt) { return made_distinct(ck, sym, d, dt, owner, env) }
-    if type_eval.is_type_like(ck, init, owner, env)? {
-        let t = type_eval.eval_type_inner(ck, init, owner, env)?  // also an interface (phase 4g)
+    if k is Kind.DistinctType(dt) { return made_distinct(ck, sym, d, dt, c.owner, env) }
+    if type_eval.is_type_like(ck, init, c.owner, env)? {
+        let t = type_eval.eval_type_inner(ck, init, c.owner, env)?  // also an interface (phase 4g)
         if core.is_err(t) {
             // Also a name whose evaluation failed (a T018 cycle): not known
             // to be a type, so no T015 for an annotation (D-109).
@@ -342,15 +342,15 @@ fn compute_const_in(ck: &mut Checker, sym: SymId) Abort!ConstValue {
         }
         if not type_annotation_ok(ck, d)? { return Ok(CONST_ERROR) }
         let (is_nom, tmod, constructed) = match ck.ts.struct_of(t) {
-            Some(st) => (true, st.module ?? ids.NO_MODULE, st.constructed),
+            Some(st) => (true, st.module, st.constructed),
             None => match ck.ts.enum_of(t) {
-                Some(en) => (true, en.module ?? ids.NO_MODULE, en.constructed),
-                None => (false, ids.NO_MODULE, false),
+                Some(en) => (true, en.module, en.constructed),
+                None => (false, None, false),
             },
         }
         // `pub const Alias = Hidden` names it for other modules; a
         // constructed type is exported by its constructor only (D-146 (c)).
-        if is_nom and tmod == ck.v.scope and not constructed {
+        if is_nom and tmod == Some(ck.v.scope) and not constructed {
             if nominal.exports(ck, sym) {
                 nominal.mark_exported(ck, t)?
             } else if nominal.package_exports(ck, sym) {
@@ -359,7 +359,7 @@ fn compute_const_in(ck: &mut Checker, sym: SymId) Abort!ConstValue {
         }
         return Ok(ConstValue { kind: CV_TYPE, ty: types.TYPE, value: CtVal.Type(t) })
     }
-    var bc = BodyChecker.init(ck.alloc, ids.NONE, None, c.owner, 0)
+    var bc = BodyChecker.init(ck.alloc, None, None, c.owner, 0)
     let r = const_value_in(ck, &mut bc, d, c.qual_name, env)
     bc.deinit()
     r
@@ -549,7 +549,7 @@ fn distinct_error(
 /// T001.
 pub fn type_annotation_ok(ck: &mut Checker, d: ast.ConstDecl) Abort!bool {
     let tyn = d.ty ?? return Ok(true)
-    let at = sigb.eval_type(ck, tyn, ids.NONE)?
+    let at = sigb.eval_type(ck, tyn, None)?
     if core.is_err(at) { return Ok(false) }
     if at == types.TYPE { return Ok(true) }
     say(ck, "type mismatch: the constant `")?

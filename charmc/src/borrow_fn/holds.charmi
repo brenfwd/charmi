@@ -1,10 +1,12 @@
 // borrow_fn.holds: what each value holds: result filter, hold transfer, call stores and where a store may land (split out of borrow_fn.charmi; pure move).
 
 import borrow
+import borrow.LoanId
 import borrow_fn.Fc
+import borrow_fn.Holder
 import borrow_fn.NONE
 import borrow_fn.Opaque
-import borrow_fn.SINK
+import borrow_fn.SINK_HOLDER
 import borrow_fn.Summary
 import borrow_fn.VALUE_DEPTH
 import borrow_fn.add_hold
@@ -21,9 +23,11 @@ import borrow_fn.escape.reads_into_ret_ptr
 import borrow_fn.escape.stores_outside
 import borrow_fn.escape.untrack_call_args
 import borrow_fn.held
+import borrow_fn.hholder
 import borrow_fn.hkey
 import borrow_fn.hloan
 import borrow_fn.hlocal
+import borrow_fn.holder
 import borrow_fn.is_ext
 import borrow_fn.loan
 import borrow_fn.loan_at
@@ -35,11 +39,15 @@ import borrow_fn.otype
 import borrow_fn.param_bit
 import borrow_fn.ptype
 import borrow_fn.sadd
+import borrow_fn.sadd_loan
+import borrow_fn.sdel_loan
 import borrow_fn.set_holds
 import borrow_fn.shas
+import borrow_fn.shas_loan
 import borrow_fn.summaries.boundary_promise
 import borrow_fn.summaries.note_kept
 import borrow_fn.sunion
+import borrow_fn.sunion_loan
 import cir
 import cir.Callee
 import cir.Cir
@@ -148,28 +156,28 @@ pub fn value_loans(
     c: &Cir,
     ts: &mut Types,
     h: []u64,
-    loans: []u32,
+    loans: []LoanId,
     res: types.Elems,
-    seen: &mut List(u32),
-    out: &mut List(u32),
+    seen: &mut List(LoanId),
+    out: &mut List(LoanId),
 ) Abort!void {
-    var mine = List(u32).init(k.alloc)
+    var mine = List(LoanId).init(k.alloc)
     defer mine.deinit()
     for lid in loans {
         if is_ext(k, lid) {
-            sadd(&mut mine, lid)?
+            sadd_loan(&mut mine, lid)?
             continue
         }
         let pty = ptype(k, c, ts, loan(k, lid)?.place)?
         if may_own(k, ts, pty)? {
-            sadd(&mut mine, lid)?
+            sadd_loan(&mut mine, lid)?
             continue
         }
         var i: u32 = 0
         while i < res.len {
             let pt = memo_ty(k, res, i)
             if compatible(k, ts, pt, pty)? {
-                sadd(&mut mine, lid)?
+                sadd_loan(&mut mine, lid)?
                 break
             }
             i = i +% 1
@@ -179,23 +187,23 @@ pub fn value_loans(
     while j < mine.len() {
         let lid = mine[j]
         j = j +% 1
-        if is_ext(k, lid) or shas(seen.as_slice(), lid) { continue }
+        if is_ext(k, lid) or shas_loan(seen.as_slice(), lid) { continue }
         let place = loan(k, lid)?.place
         let pty = ptype(k, c, ts, place)?
         if not holds_allocator_object(k, ts, res, pty)? { continue }
-        sadd(seen, lid)?
-        var inner = List(u32).init(k.alloc)
+        sadd_loan(seen, lid)?
+        var inner = List(LoanId).init(k.alloc)
         defer inner.deinit()
-        held(h, place.local, &mut inner)?
+        held(h, holder(place.local), &mut inner)?
         let pres = pointees(k, ts, pty)?
-        var more = List(u32).init(k.alloc)
+        var more = List(LoanId).init(k.alloc)
         defer more.deinit()
         value_loans(k, c, ts, h, inner.as_slice(), pres, seen, &mut more)?
         // Charmi0 iterates a snapshot of `out` and adds to it; the added
         // loans are expanded by the recursive call already.
-        sunion(out, more.as_slice())?
+        sunion_loan(out, more.as_slice())?
     }
-    sunion(out, mine.as_slice())?
+    sunion_loan(out, mine.as_slice())?
     Ok()
 }
 
@@ -222,14 +230,14 @@ pub fn rvalue_loans(
     ts: &mut Types,
     h: []u64,
     rv: &Rvalue,
-    new_loan: u32,
-    out: &mut List(u32),
+    new_loan: ?LoanId,
+    out: &mut List(LoanId),
 ) Abort!void {
     match *rv {
         Rvalue.Use(u) => operand_loans(k, c, ts, h, u.operand, out),
         Rvalue.Ref(r) => {
-            held(h, r.place.local, out)?
-            if new_loan != NONE { sadd(out, new_loan)? }
+            held(h, holder(r.place.local), out)?
+            if new_loan is Some(nl) { sadd_loan(out, nl)? }
             Ok()
         },
         Rvalue.Cast(x) => {
@@ -256,7 +264,7 @@ pub fn rvalue_loans(
         Rvalue.TakeElem(t) => {
             let ety = ptype(k, c, ts, t.place)?
             if ts.kind(ety) is Ty.Array(a) and types.contains_ref(ts, a.elem)? {
-                return held(h, t.place.local, out)
+                return held(h, holder(t.place.local), out)
             }
             Ok()
         },
@@ -267,9 +275,9 @@ pub fn rvalue_loans(
 }
 
 /// Loans of a pointer operand (a constant holds none).
-fn ptr_loans(h: []u64, op: Operand, out: &mut List(u32)) Abort!void {
+fn ptr_loans(h: []u64, op: Operand, out: &mut List(LoanId)) Abort!void {
     match op_place(op) {
-        Some(p) => held(h, p.local, out),
+        Some(p) => held(h, holder(p.local), out),
         None => Ok(),
     }
 }
@@ -293,13 +301,13 @@ pub fn deref_shape(c: &Cir, p: Place) (u32, bool) {
 /// memory directly behind the same `*q` (one deref): the value behind `q`
 /// would hold a reference into itself, which dangles once its owner moves
 /// it (D-2140).  Recorded for `check_self_stores`.
-fn note_self_store(k: &mut Fc, c: &Cir, dest: Place, lid: u32) Abort!void {
+fn note_self_store(k: &mut Fc, c: &Cir, dest: Place, lid: LoanId) Abort!void {
     let l = loan(k, lid)?
     if l.external() or l.place.local != dest.local { return Ok() }
     let (dn, dfirst) = deref_shape(c, dest)
     let (ln, lfirst) = deref_shape(c, l.place)
     if dn == 0 or not dfirst or ln != 1 or not lfirst { return Ok() }
-    sadd(&mut k.self_stores, lid)
+    sadd_loan(&mut k.self_stores, lid)
 }
 
 fn write_holds(
@@ -308,30 +316,30 @@ fn write_holds(
     ts: &mut Types,
     h: &mut List(u64),
     dest: Place,
-    new: []u32,
+    new: []LoanId,
 ) Abort!void {
     if c.has_deref(dest) {
         if new.len == 0 { return Ok() }
         let written = ptype(k, c, ts, dest)?
-        var base = List(u32).init(k.alloc)
+        var base = List(LoanId).init(k.alloc)
         defer base.deinit()
-        held(h.as_slice(), dest.local, &mut base)?
-        var targets = List(u32).init(k.alloc)
+        held(h.as_slice(), holder(dest.local), &mut base)?
+        var targets = List(Holder).init(k.alloc)
         defer targets.deinit()
         for lid in base.as_slice() {
             let l = loan(k, lid)?
             if l.external() {
-                targets.push(l.place.local)?
+                targets.push(SINK_HOLDER)?
             } else {
                 let lty = ptype(k, c, ts, l.place)?
-                if has_part(k, ts, lty, written)? { targets.push(l.place.local)? }
+                if has_part(k, ts, lty, written)? { targets.push(holder(l.place.local))? }
             }
         }
         for t in targets.as_slice() {
             for l in new { add_hold(h, t, l)? }
         }
         for l in new {
-            add_hold(h, dest.local, l)?
+            add_hold(h, holder(dest.local), l)?
             note_self_store(k, c, dest, l)?
         }
         if k.summarizing and stores_outside(k, c, h.as_slice(), base.as_slice())? {
@@ -339,18 +347,18 @@ fn write_holds(
         }
         return Ok()
     }
-    if dest.proj.len == 0 { return set_holds(h, dest.local, new) }
-    for l in new { add_hold(h, dest.local, l)? }
+    if dest.proj.len == 0 { return set_holds(h, holder(dest.local), new) }
+    for l in new { add_hold(h, holder(dest.local), l)? }
     Ok()
 }
 
 /// `local` was overwritten as a whole: loans through its old value are
 /// dropped from every holder (D-006).
-fn kill_deref_loans(k: &Fc, h: &mut List(u64), local: u32) void {
+fn kill_deref_loans(k: &Fc, h: &mut List(u64), local: cir.LocalId) void {
     let dl = k.deref_loans.as_slice()
-    let first = lower64(dl, hkey(local, 0))
+    let first = lower64(dl, hkey(holder(local), LoanId.from(0)))
     let hit = match dl.get(first) {
-        Some(x) => hlocal(*x) == local,
+        Some(x) => hholder(*x) == holder(local),
         None => false,
     }
     if not hit { return }
@@ -360,7 +368,7 @@ fn kill_deref_loans(k: &Fc, h: &mut List(u64), local: u32) void {
     while r < n {
         let x = *(h.get(r) ?? break)
         r = r +% 1
-        let key = hkey(local, hloan(x))
+        let key = hkey(holder(local), hloan(x))
         let gone = match dl.get(lower64(dl, key)) {
             Some(y) => *y == key,
             None => false,
@@ -386,7 +394,7 @@ pub fn transfer_holds(
     k.self_stores.clear()
     match *inst {
         Inst.Assign(a) => {
-            var new = List(u32).init(k.alloc)
+            var new = List(LoanId).init(k.alloc)
             defer new.deinit()
             let nl = loan_at(k, block_id, idx)
             rvalue_loans(k, c, ts, h.as_slice(), &a.value, nl, &mut new)?
@@ -400,7 +408,7 @@ pub fn transfer_holds(
                 }
                 k.launder_now = false
                 if forges(k, c, ts, h.as_slice(), &a, new.as_slice())? {
-                    sadd(&mut new, k.forged_loan)?
+                    if k.forged_loan is Some(fl) { sadd_loan(&mut new, fl)? }
                 }
             }
             write_holds(k, c, ts, h, a.dest, new.as_slice())?
@@ -414,7 +422,7 @@ pub fn transfer_holds(
                 Some(sm) => Some(sm),
                 None => boundary_promise(k, c, ts, &call)?,
             }
-            var arg_loans = List(u32).init(k.alloc)
+            var arg_loans = List(LoanId).init(k.alloc)
             defer arg_loans.deinit()
             var ai: usize = 0
             for a in c.op_list(call.args) {
@@ -430,7 +438,7 @@ pub fn transfer_holds(
                     operand_loans(k, c, ts, h.as_slice(), a, &mut arg_loans)?
                     continue
                 }
-                var one = List(u32).init(k.alloc)
+                var one = List(LoanId).init(k.alloc)
                 errdefer one.deinit()
                 operand_loans(k, c, ts, h.as_slice(), a, &mut one)?
                 // Name the callee only when it keeps the argument without returning it
@@ -440,7 +448,7 @@ pub fn transfer_holds(
                     None => true,
                 }
                 if not returned or through_dyn { note_kept(k, &call, pi, one.as_slice())? }
-                sunion(&mut arg_loans, one.as_slice())?
+                sunion_loan(&mut arg_loans, one.as_slice())?
                 one.deinit()
             }
             if k.summarizing {
@@ -452,17 +460,17 @@ pub fn transfer_holds(
                     // A raw pointer result (`Buf.at`) may point into any argument;
                     // safe uses (`&*p`, `from_raw_parts`, `mem.copy`) keep `stored` clear.
                     if reaches_raw(k, ts, dty)? and not carries_loans(k, ts, dty)? {
-                        let byte_safe = d.proj.len == 0 and shas(k.byte_ptrs.as_slice(), d.local)
+                        let byte_safe = d.proj.len == 0 and shas(k.byte_ptrs.as_slice(), d.local.raw())
                         if not byte_safe {
                             k.untrack_to_ret = d.proj.len == 0 and
-                                shas(k.ret_ptrs.as_slice(), d.local)
+                                shas(k.ret_ptrs.as_slice(), d.local.raw())
                             untrack_call_args(k, c, ts, h.as_slice(), &call, true)?
                             k.untrack_to_ret = false
                         }
                     }
                 }
             }
-            var new = List(u32).init(k.alloc)
+            var new = List(LoanId).init(k.alloc)
             defer new.deinit()
             if call.dest is Some(d) {
                 let rty = ptype(k, c, ts, d)?
@@ -470,7 +478,7 @@ pub fn transfer_holds(
                     call_result_loans(k, c, ts, h.as_slice(), &call, keeps, rty, &mut new)?
                     // A made-up result tied to no argument (`mem.from_raw_parts`).
                     if k.summarizing and call_fabricates(k, c, &call) and new.len() == 0 {
-                        sadd(&mut new, k.forged_loan)?
+                        if k.forged_loan is Some(fl) { sadd_loan(&mut new, fl)? }
                     }
                 }
             }
@@ -481,11 +489,11 @@ pub fn transfer_holds(
             }
         },
         Inst.StorageLive(s) => {
-            clear_local(h, s.local)
+            clear_local(h, holder(s.local))
             kill_deref_loans(k, h, s.local)
         },
         Inst.StorageDead(s) => {
-            clear_local(h, s.local)
+            clear_local(h, holder(s.local))
             kill_deref_loans(k, h, s.local)
         },
         _ => {},
@@ -511,7 +519,7 @@ fn call_result_loans(
     call: &cir.Call,
     sum: ?Summary,
     rty: TypeId,
-    out: &mut List(u32),
+    out: &mut List(LoanId),
 ) Abort!void {
     let res = pointees(k, ts, rty)?
     let unfiltered = reaches_raw(k, ts, rty)?
@@ -553,10 +561,10 @@ fn call_result_loans(
             }
             if not related { continue }
         }
-        var ol = List(u32).init(k.alloc)
+        var ol = List(LoanId).init(k.alloc)
         defer ol.deinit()
         operand_loans(k, c, ts, h, a, &mut ol)?
-        var seen = List(u32).init(k.alloc)
+        var seen = List(LoanId).init(k.alloc)
         defer seen.deinit()
         value_loans(k, c, ts, h, ol.as_slice(), res, &mut seen, out)?
     }
@@ -566,26 +574,26 @@ fn call_result_loans(
 /// The scratch lists of one `call_stores`.
 const Stores = linear struct {
     pub mut opaque: List(Opaque),
-    pub mut opool: List(u32),
+    pub mut opool: List(LoanId),
     pub mut reachable: List(TypeId),
     pub mut holders: List(TypeId),
-    pub mut stored: List(u32),
-    pub mut own_path: List(u32),
-    pub mut others: List(u32),
-    pub mut tmp: List(u32),
+    pub mut stored: List(LoanId),
+    pub mut own_path: List(LoanId),
+    pub mut others: List(LoanId),
+    pub mut tmp: List(LoanId),
     pub mut inner: List(TypeId),
     pub mut one: List(TypeId),
 
     fn init(alloc: Allocator) Stores {
         Stores {
             opaque: List(Opaque).init(alloc),
-            opool: List(u32).init(alloc),
+            opool: List(LoanId).init(alloc),
             reachable: List(TypeId).init(alloc),
             holders: List(TypeId).init(alloc),
-            stored: List(u32).init(alloc),
-            own_path: List(u32).init(alloc),
-            others: List(u32).init(alloc),
-            tmp: List(u32).init(alloc),
+            stored: List(LoanId).init(alloc),
+            own_path: List(LoanId).init(alloc),
+            others: List(LoanId).init(alloc),
+            tmp: List(LoanId).init(alloc),
             inner: List(TypeId).init(alloc),
             one: List(TypeId).init(alloc),
         }
@@ -626,7 +634,7 @@ fn call_stores(
     ts: &mut Types,
     h: &mut List(u64),
     call: &cir.Call,
-    arg_loans: []u32,
+    arg_loans: []LoanId,
 ) Abort!void {
     var s = Stores.init(k.alloc)
     defer s.deinit()
@@ -634,7 +642,7 @@ fn call_stores(
     Ok()
 }
 
-fn sl_place(k: &Fc, sl: u32) Abort!Place { Ok(loan(k, sl)?.place) }
+fn sl_place(k: &Fc, sl: LoanId) Abort!Place { Ok(loan(k, sl)?.place) }
 
 fn is_dyn(ts: &Types, t: TypeId) bool {
     ts.kind(t) is Ty.Dyn(_)
@@ -646,7 +654,7 @@ fn call_stores_in(
     ts: &mut Types,
     h: &mut List(u64),
     call: &cir.Call,
-    arg_loans: []u32,
+    arg_loans: []LoanId,
     s: &mut Stores,
 ) Abort!void {
     opaque_args(k, c, ts, h.as_slice(), call, &mut s.opaque, &mut s.opool)?
@@ -675,7 +683,7 @@ fn call_stores_in(
             _ => None,
         }
         let mut_local_ref = match mut_ref {
-            Some(_) => ap.proj.len == 0 and k.local_ref.contains(&ap.local),
+            Some(_) => ap.proj.len == 0 and k.local_ref.contains(&ap.local.raw()),
             None => false,
         }
         if mut_local_ref {
@@ -707,7 +715,7 @@ fn call_stores_in(
         }
         if s.stored.len() == 0 { continue }
         s.own_path.clear()
-        held(h.as_slice(), ap.local, &mut s.own_path)?
+        held(h.as_slice(), holder(ap.local), &mut s.own_path)?
         s.others.clear()
         var bi: usize = 0
         for b2 in args {
@@ -743,7 +751,7 @@ fn call_stores_in(
                 }
             }
             for sl in s.stored.as_slice() {
-                if shas(s.own_path.as_slice(), sl) {
+                if shas_loan(s.own_path.as_slice(), sl) {
                     var dup = false
                     for x in s.tmp.as_slice() {
                         if x == sl { dup = true }
@@ -756,7 +764,7 @@ fn call_stores_in(
         }
         // `self.held(h, a.place.local)`: the targets, as of before the stores.
         s.tmp.clear()
-        held(h.as_slice(), ap.local, &mut s.tmp)?
+        held(h.as_slice(), holder(ap.local), &mut s.tmp)?
         if k.summarizing and s.tmp.len() == 0 { escape_loans(k, h, s.stored.as_slice())? }
         var ti: usize = 0
         while ti < s.tmp.len() {
@@ -764,7 +772,7 @@ fn call_stores_in(
             ti = ti +% 1
             store_into(k, c, ts, h, call, s, aty, dyn_arg, tl)?
         }
-        for sl in s.stored.as_slice() { add_hold(h, ap.local, sl)? }
+        for sl in s.stored.as_slice() { add_hold(h, holder(ap.local), sl)? }
     }
     Ok()
 }
@@ -778,9 +786,9 @@ fn hold_stored(
     ts: &mut Types,
     h: &mut List(u64),
     target: Place,
-    sl: u32,
+    sl: LoanId,
 ) Abort!void {
-    add_hold(h, target.local, sl)?
+    add_hold(h, holder(target.local), sl)?
     let tty = ptype(k, c, ts, target)?
     let behind = match ts.kind(tty) {
         Ty.Ref(_) => true,
@@ -803,7 +811,7 @@ fn store_into(
     s: &mut Stores,
     aty: TypeId,
     dyn_arg: bool,
-    tl: u32,
+    tl: LoanId,
 ) Abort!void {
     let tloan = loan(k, tl)?
     if tloan.external() {
@@ -812,15 +820,15 @@ fn store_into(
             // The argument's own loans (the memory it points to): the callee
             // cannot store them through the argument itself (D-2140).
             if not is_ext(k, sl) and
-                shas(s.own_path.as_slice(), sl) and
-                not shas(s.others.as_slice(), sl) {
+                shas_loan(s.own_path.as_slice(), sl) and
+                not shas_loan(s.others.as_slice(), sl) {
                 continue
             }
             if is_ext(k, sl) {
                 if dyn_arg and s.holders.len() == 0 { continue }
-                add_hold(h, SINK, sl)?
+                add_hold(h, SINK_HOLDER, sl)?
             } else if any_can_point(k, c, ts, s.holders.as_slice(), sp)? {
-                add_hold(h, SINK, sl)?
+                add_hold(h, SINK_HOLDER, sl)?
             } else if opaque_fits(
                 k,
                 ts,
@@ -830,7 +838,7 @@ fn store_into(
                 s.holders.as_slice(),
             )? and
                 opaque_fits_ext(k, c, ts, &s.opaque, s.opool.as_slice(), sl, tl)? {
-                add_hold(h, SINK, sl)?
+                add_hold(h, SINK_HOLDER, sl)?
             }
         }
         return Ok()
@@ -857,7 +865,9 @@ fn store_into(
         si = si +% 1
         if sl == tl { continue }
         let sp = sl_place(k, sl)?
-        if via_part and shas(s.own_path.as_slice(), sl) and not shas(s.others.as_slice(), sl) {
+        if via_part and
+            shas_loan(s.own_path.as_slice(), sl) and
+            not shas_loan(s.others.as_slice(), sl) {
             continue
         }
         if is_ext(k, sl) {
@@ -899,7 +909,7 @@ fn opaque_args(
     h: []u64,
     call: &cir.Call,
     out: &mut List(Opaque),
-    pool: &mut List(u32),
+    pool: &mut List(LoanId),
 ) Abort!void {
     for b in c.op_list(call.args) {
         if op_place(b).is_none() { continue }
@@ -911,7 +921,7 @@ fn opaque_args(
             _ => {},
         }
         if not reaches_raw(k, ts, bty)? or not holds_raw_ref_memory(k, ts, bty)? { continue }
-        var bl = List(u32).init(k.alloc)
+        var bl = List(LoanId).init(k.alloc)
         defer bl.deinit()
         operand_loans(k, c, ts, h, b, &mut bl)?
         if bl.len() > 0 {
@@ -924,17 +934,17 @@ fn opaque_args(
     Ok()
 }
 
-fn opaque_holds(pool: []u32, o: &Opaque, lid: u32) bool {
+fn opaque_holds(pool: []LoanId, o: &Opaque, lid: LoanId) bool {
     let xs = pool.slice(o.start as usize, (o.start +% o.len) as usize) ?? return false
-    shas(xs, lid)
+    shas_loan(xs, lid)
 }
 
 fn opaque_fits(
     k: &mut Fc,
     ts: &mut Types,
     opaque: &List(Opaque),
-    pool: []u32,
-    lid: u32,
+    pool: []LoanId,
+    lid: LoanId,
     holders: []TypeId,
 ) Abort!bool {
     for e in opaque.as_slice() {
@@ -951,13 +961,13 @@ fn opaque_fits_ext(
     c: &Cir,
     ts: &mut Types,
     opaque: &List(Opaque),
-    pool: []u32,
-    lid: u32,
-    ext: u32,
+    pool: []LoanId,
+    lid: LoanId,
+    ext: LoanId,
 ) Abort!bool {
     let pid = loan(k, ext)?.param
     if pid == NONE { return Ok(true) }
-    let pty = local_of(k, c, pid)?.ty
+    let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
     let mem_tys = raw_pointees_of(k, ts, pty, false)?
     for e in opaque.as_slice() {
         if not opaque_holds(pool, &e, lid) { continue }
@@ -977,15 +987,15 @@ fn carriers_may_point(
     ts: &mut Types,
     h: []u64,
     call: &cir.Call,
-    sl: u32,
+    sl: LoanId,
     tty: TypeId,
 ) Abort!bool {
     for a in c.op_list(call.args) {
         if op_place(a).is_none() { continue }
-        var ol = List(u32).init(k.alloc)
+        var ol = List(LoanId).init(k.alloc)
         errdefer ol.deinit()
         operand_loans(k, c, ts, h, a, &mut ol)?
-        let has = shas(ol.as_slice(), sl)
+        let has = shas_loan(ol.as_slice(), sl)
         ol.deinit()
         if not has { continue }
         let aty = otype(k, c, ts, a)?
@@ -1003,10 +1013,10 @@ fn carriers_may_point(
 
 /// Memory of one of `holders` could hold a reference into the outside
 /// memory of the EXTERNAL loan `sl` (D-245, D-240).
-fn ext_reachable(k: &mut Fc, c: &Cir, ts: &mut Types, holders: []TypeId, sl: u32) Abort!bool {
+fn ext_reachable(k: &mut Fc, c: &Cir, ts: &mut Types, holders: []TypeId, sl: LoanId) Abort!bool {
     let pid = loan(k, sl)?.param
     if pid == NONE { return Ok(true) }
-    let pty = local_of(k, c, pid)?.ty
+    let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
     let mem_tys = raw_pointees_of(k, ts, pty, false)?
     var i: u32 = 0
     while i < mem_tys.len {
@@ -1166,7 +1176,7 @@ pub fn carries_loans(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
 /// `place` (D-245).
 fn any_can_point(k: &mut Fc, c: &Cir, ts: &mut Types, holders: []TypeId, place: Place) Abort!bool {
     let pty = ptype(k, c, ts, place)?
-    if not c.has_deref(place) and place.local != SINK {
+    if not c.has_deref(place) and place.local != borrow.SINK_LOCAL {
         let root = local_of(k, c, place.local)?.ty
         for ht in holders {
             let pts = raw_pointees_of(k, ts, ht, true)?

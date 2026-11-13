@@ -17,8 +17,11 @@ import driver
 import embed
 import features as pkg_features
 import hir
+import ids
 import ids.ModId
-import ids.NO_MODULE
+import ids.SymId
+import ids.TypeId
+
 import inputs
 import lexer
 import lsp.analysis
@@ -177,9 +180,16 @@ fn squash(s: []u8, limit: usize, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
+fn opt_node(i: u32) ?ast.NodeId {
+    if i == NONE { return None }
+    Some(ast.NodeId { i: ids.NodeId.try_from(i) ?? return None })
+}
+
+fn get_node(a: &ast.Ast, i: u32) ?&ast.Node { a.get(opt_node(i) ?? return None) }
+
 fn node_text(an: &Analysis, node: u32, limit: usize, out: &mut List(u8)) Abort!bool {
-    if node == NONE { return Ok(false) }
-    let sp = an.res.ast.span(ast.NodeId { i: node }) ?? return Ok(false)
+    let id = opt_node(node) ?? return Ok(false)
+    let sp = an.res.ast.span(id) ?? return Ok(false)
     let t = an.ds.file_text(sp.file)
     squash(t.slice(sp.start as usize, sp.end as usize) ?? "", limit, out)?
     Ok(true)
@@ -223,11 +233,11 @@ fn own_module_short(an: &Analysis, m: usize, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
-fn write_type(an: &Analysis, ty: u32, out: &mut List(u8)) Abort!bool {
-    if ty == NONE { return Ok(false) }
+fn write_type(an: &Analysis, ty: ?TypeId, out: &mut List(u8)) Abort!bool {
+    let t = ty ?? return Ok(false)
     let p = match &an.res.sema { Some(p) => p, None => return Ok(false) }
     let m = out.len()
-    types.write_type(&p.ts, ty, out)?
+    types.write_type(&p.ts, t, out)?
     own_module_short(an, m, out)?
     let w = out.as_slice().slice(m, out.len()) ?? ""
     if w.len == 0 or mem.starts_with(u8, w, "{error") or mem.starts_with(u8, w, "<error") {
@@ -336,25 +346,24 @@ fn fn_signature_parts(
     tail: &mut List(u8),
 ) Abort!u32 {
     let x = *(ix.def(d) ?? return Ok(0))
-    let n = *(an.res.ast.get(ast.NodeId { i: x.node }) ?? return Ok(0))
+    let n = *(get_node(&an.res.ast, x.node) ?? return Ok(0))
     let f = match n.kind { Kind.FnDecl(f) => f, _ => return Ok(0) }
     var hparams: ?ast.Range = None
-    var hret = NONE
+    var hret: ?TypeId = None
     var pid: ?hir.FnId = None
     // An interface's members print as written (`Self`), not an instance's types.
     let in_iface = match ix.def(x.owner) { Some(o) => o.kind == index.K_INTERFACE, None => false }
-    let no_ids: [0]u32 = []
-    var ext_params: []u32 = &no_ids
+    var ext_params: ?hir.IdRun = None
     match &an.res.sema {
         Some(p) => if x.hfunc is Some(xf) and not in_iface {
             if p.hir.func(xf) is Some(hf) {
                 pid = Some(xf)
-                hret = hf.ret
+                hret = Some(hf.ret)
             }
         } else if x.hext != NONE {
             if hir.ExternId.try_from(x.hext) is Some(hx) and p.hir.ext(hx) is Some(he) {
-                ext_params = p.hir.ids_of(he.params)
-                hret = he.ret
+                ext_params = Some(he.params)
+                hret = Some(he.ret)
             }
         },
         None => {},
@@ -371,16 +380,18 @@ fn fn_signature_parts(
         add(parts, ": ")?
         if pp.rest {
             add(parts, "..")?
-            if not node_text(an, pp.ty.i, 60, parts)? { add(parts, "?")? }
+            if not node_text(an, pp.ty.i.raw(), 60, parts)? { add(parts, "?")? }
         } else if pp.is_comptime {
             // Not a runtime parameter of the HIR function: its written type.
-            if not node_text(an, pp.ty.i, 60, parts)? { add(parts, "?")? }
+            if not node_text(an, pp.ty.i.raw(), 60, parts)? { add(parts, "?")? }
         } else {
             var done = param_type(an, pid, k, parts)?
-            if not done and ext_params.get(k) is Some(t) {
-                done = write_type(an, *t, parts)?
+            if not done and ext_params is Some(ep) and &an.res.sema is Some(sp) {
+                if sp.hir.typed_at(TypeId, ep, k) is Some(t) {
+                    done = write_type(an, t, parts)?
+                }
             }
-            if not done and not node_text(an, pp.ty.i, 60, parts)? { add(parts, "?")? }
+            if not done and not node_text(an, pp.ty.i.raw(), 60, parts)? { add(parts, "?")? }
         }
         count = count +% 1
         if not pp.is_comptime { k = k +% 1 }
@@ -404,12 +415,12 @@ fn fn_signature_parts(
     var rt = List(u8).init(tail.alloc)
     defer rt.deinit()
     var have = false
-    if hret != NONE {
-        let is_void = hret == types.VOID
+    if hret is Some(hr) {
+        let is_void = hr == types.VOID
         if not (is_void and f.ret.is_none()) { have = write_type(an, hret, &mut rt)? }
     }
     if not have {
-        match f.ret { Some(r) => { have = node_text(an, r.i, 60, &mut rt)? }, None => {} }
+        match f.ret { Some(r) => { have = node_text(an, r.i.raw(), 60, &mut rt)? }, None => {} }
     }
     if have {
         add(tail, " ")?
@@ -447,9 +458,9 @@ fn type_value_node(an: &Analysis, ix: &Index, d: u32) u32 {
     var v = x.init_node
     var n: u32 = 0
     while n < 64 and v != NONE {
-        match an.res.ast.get(ast.NodeId { i: v }) {
+        match get_node(&an.res.ast, v) {
             Some(node) => match &node.kind {
-                Kind.Paren(p) => { v = p.inner.i },
+                Kind.Paren(p) => { v = p.inner.i.raw() },
                 _ => return v,
             },
             None => return NONE,
@@ -460,7 +471,7 @@ fn type_value_node(an: &Analysis, ix: &Index, d: u32) u32 {
 }
 
 fn declared_linear(an: &Analysis, ix: &Index, d: u32) bool {
-    match an.res.ast.get(ast.NodeId { i: type_value_node(an, ix, d) }) {
+    match get_node(&an.res.ast, type_value_node(an, ix, d)) {
         Some(n) => match &n.kind {
             Kind.StructType(s) => s.is_linear,
             Kind.EnumType(e) => e.is_linear,
@@ -473,7 +484,7 @@ fn declared_linear(an: &Analysis, ix: &Index, d: u32) bool {
 /// The interfaces a struct / enum type def declares with `@satisfies(..)`,
 /// as written (D-294), as a note.
 fn satisfies_note(an: &Analysis, ix: &Index, d: u32, notes: &mut List(u8)) Abort!void {
-    let attrs = match an.res.ast.get(ast.NodeId { i: type_value_node(an, ix, d) }) {
+    let attrs = match get_node(&an.res.ast, type_value_node(an, ix, d)) {
         Some(n) => match &n.kind {
             Kind.StructType(s) => s.attrs,
             Kind.EnumType(e) => e.attrs,
@@ -493,7 +504,7 @@ fn satisfies_note(an: &Analysis, ix: &Index, d: u32, notes: &mut List(u8)) Abort
         if an.res.ast.name(at.name) != "satisfies" { continue }
         for x in an.res.ast.list(at.args) {
             t.clear()
-            if node_text(an, x.i, 60, &mut t)? {
+            if node_text(an, x.i.raw(), 60, &mut t)? {
                 let sep: []u8 = if names.len() > 0 { ", `" } else { "`" }
                 add(&mut names, sep)?
                 add(&mut names, t.as_slice())?
@@ -520,7 +531,7 @@ fn is_linear_def(an: &Analysis, ix: &Index, d: u32, depth: u32) Abort!bool {
     for m in ms.as_slice() {
         let x = *(ix.def(m) ?? continue)
         if (x.kind == index.K_FIELD or x.kind == index.K_VARIANT) and x.type_node != NONE {
-            let by_value = match an.res.ast.get(ast.NodeId { i: x.type_node }) {
+            let by_value = match get_node(&an.res.ast, x.type_node) {
                 Some(tn) => match &tn.kind {
                     Kind.PtrType(_) => false,
                     Kind.SliceType(_) => false,
@@ -549,9 +560,9 @@ fn type_decl_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!v
     add(out, " = ")?
     let v = type_value_node(an, ix, d)
     var tag = NONE
-    match an.res.ast.get(ast.NodeId { i: v }) {
+    match get_node(&an.res.ast, v) {
         Some(node) => match &node.kind {
-            Kind.EnumType(e) => { tag = match e.tag_ty { Some(t) => t.i, None => NONE } },
+            Kind.EnumType(e) => { tag = match e.tag_ty { Some(t) => t.i.raw(), None => NONE } },
             _ => {},
         },
         None => {},
@@ -571,13 +582,13 @@ fn type_decl_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!v
     if x.kind == index.K_INTERFACE {
         // Its embedded interfaces as written, then its own members.
         ms.clear()
-        match an.res.ast.get(ast.NodeId { i: v }) {
+        match get_node(&an.res.ast, v) {
             Some(node) => match &node.kind {
                 Kind.InterfaceType(it) => for em in an.res.ast.list(it.embeds) {
                     n = n +% 1
                     if n > 24 { continue }
                     add(out, "\n    ")?
-                    if not node_text(an, em.i, 60, out)? { add(out, "?")? }
+                    if not node_text(an, em.i.raw(), 60, out)? { add(out, "?")? }
                     add(out, ",")?
                 },
                 _ => {},
@@ -614,7 +625,7 @@ fn type_decl_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!v
                 }
             } else {
                 fn_signature(an, ix, m, out)?
-                let has_body = match an.res.ast.get(ast.NodeId { i: mx.node }) {
+                let has_body = match get_node(&an.res.ast, mx.node) {
                     Some(fnode) => match &fnode.kind {
                         Kind.FnDecl(f) => f.body.is_some(),
                         _ => false,
@@ -708,7 +719,7 @@ fn const_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!void 
 }
 
 fn is_distinct_init(an: &Analysis, init: u32) bool {
-    match an.res.ast.get(ast.NodeId { i: init }) {
+    match get_node(&an.res.ast, init) {
         Some(node) => node.kind is Kind.DistinctType(_),
         None => false,
     }
@@ -717,7 +728,7 @@ fn is_distinct_init(an: &Analysis, init: u32) bool {
 // `  // comparison and hashing` after a `const NodeId = distinct u32`: what its
 // operator set allows (D-1701).
 fn distinct_note(an: &Analysis, name: []u8, init: u32, out: &mut List(u8)) Abort!void {
-    let dt = match an.res.ast.get(ast.NodeId { i: init }) {
+    let dt = match get_node(&an.res.ast, init) {
         Some(node) => match &node.kind {
             Kind.DistinctType(d) => *d,
             _ => return Ok(),
@@ -777,11 +788,11 @@ fn def_code(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!void {
         }
         // `A = 5`: the discriminant `e as u8` gives (D-1671).
         if x.node != NONE and
-            an.res.ast.get(ast.NodeId { i: x.node }) is Some(vn) and
+            get_node(&an.res.ast, x.node) is Some(vn) and
             &vn.kind is Kind.VariantDecl(vd) and
             vd.discr is Some(dv) {
             add(out, " = ")?
-            if not node_text(an, dv.i, 40, out)? { add(out, "?")? }
+            if not node_text(an, dv.i.raw(), 40, out)? { add(out, "?")? }
         }
         return Ok()
     }
@@ -837,7 +848,7 @@ fn def_notes(an: &Analysis, ix: &Index, d: u32, notes: &mut List(u8)) Abort!void
             "a test: `charmc test` runs it in its own process; `build` and `run` ignore it",
         )?
         let res = match &an.res.sema {
-            Some(p) => x.hir_ty != NONE and types.is_result(&p.ts, x.hir_ty),
+            Some(p) => if x.hir_ty is Some(ht) { types.is_result(&p.ts, ht) } else { false },
             None => false,
         }
         if res {
@@ -851,7 +862,7 @@ fn def_notes(an: &Analysis, ix: &Index, d: u32, notes: &mut List(u8)) Abort!void
     if (k == index.K_METHOD or k == index.K_ASSOC_FN or k == index.K_ASSOC_CONST) and
         x.owner != NONE {
         if okind == index.K_INTERFACE {
-            let has_default = match an.res.ast.get(ast.NodeId { i: x.node }) {
+            let has_default = match get_node(&an.res.ast, x.node) {
                 Some(n) => match &n.kind {
                     Kind.FnDecl(f) => f.body.is_some(),
                     Kind.ConstDecl(c) => c.value.is_some(),
@@ -1228,8 +1239,8 @@ fn short_source(text: []u8, s: u32, e: u32, out: &mut List(u8)) Abort!void {
 /// `e?`: the operand's type, what it returns early, and the `@from` lift
 /// when the error changes type (D-1650).
 fn try_hover(an: &Analysis, ix: &Index, qi: u32, md: &mut List(u8)) Abort!void {
-    let lt = match ix.tries.get(qi as usize) { Some(t) => t.ty, None => NONE }
-    let rt = match ix.tries.get(qi as usize +% 1) { Some(t) => t.ty, None => NONE }
+    let lt = match ix.tries.get(qi as usize) { Some(t) => t.ty, None => None }
+    let rt = match ix.tries.get(qi as usize +% 1) { Some(t) => t.ty, None => None }
     var code = List(u8).init(md.alloc)
     errdefer code.deinit()
     var notes = List(u8).init(md.alloc)
@@ -1239,26 +1250,31 @@ fn try_hover(an: &Analysis, ix: &Index, qi: u32, md: &mut List(u8)) Abort!void {
         &mut notes,
         "`e?` is the payload of `Ok` / `Some`; on `Err` / `None` it returns early from the function",
     )?
-    if &an.res.sema is Some(p) and lt != NONE and rt != NONE and types.is_result(&p.ts, rt) {
-        let dst = result_err(&p.ts, rt)
-        var n = List(u8).init(md.alloc)
-        errdefer n.deinit()
-        if types.is_result(&p.ts, lt) {
-            let src = result_err(&p.ts, lt)
-            if src != dst and p.ts.lift_of(dst, src) is Some(l) {
-                add(&mut n, "lifts `")?
-                types.write_type(&p.ts, src, &mut n)?
-                add(&mut n, "` into `")?
+    if &an.res.sema is Some(p) and
+        lt is Some(lty) and
+        rt is Some(rty) and
+        types.is_result(&p.ts, rty) {
+        if result_err(&p.ts, rty) is Some(dst) {
+            var n = List(u8).init(md.alloc)
+            errdefer n.deinit()
+            if types.is_result(&p.ts, lty) {
+                if result_err(&p.ts, lty) is Some(src) and
+                    src != dst and
+                    p.ts.lift_of(dst, Some(src)) is Some(l) {
+                    add(&mut n, "lifts `")?
+                    types.write_type(&p.ts, src, &mut n)?
+                    add(&mut n, "` into `")?
+                    write_lift_variant(&p.ts, dst, l, &mut n)?
+                    add(&mut n, "` (`@from`)")?
+                }
+            } else if types.is_option(&p.ts, lty) and p.ts.lift_of(dst, None) is Some(l) {
+                add(&mut n, "`None` becomes `")?
                 write_lift_variant(&p.ts, dst, l, &mut n)?
-                add(&mut n, "` (`@from`)")?
+                add(&mut n, "` (`@from(None)`)")?
             }
-        } else if types.is_option(&p.ts, lt) and p.ts.lift_of(dst, types.NONE_SOURCE) is Some(l) {
-            add(&mut n, "`None` becomes `")?
-            write_lift_variant(&p.ts, dst, l, &mut n)?
-            add(&mut n, "` (`@from(None)`)")?
+            if n.len() > 0 { note(&mut notes, n.as_slice())? }
+            n.deinit()
         }
-        if n.len() > 0 { note(&mut notes, n.as_slice())? }
-        n.deinit()
     }
     hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
     code.deinit()
@@ -1267,7 +1283,7 @@ fn try_hover(an: &Analysis, ix: &Index, qi: u32, md: &mut List(u8)) Abort!void {
 }
 
 /// `E.V`, the variant a `@from` lift `l` of the enum `dst` builds.
-fn write_lift_variant(ts: &types.Types, dst: u32, l: types.Lift, out: &mut List(u8)) Abort!void {
+fn write_lift_variant(ts: &types.Types, dst: TypeId, l: types.Lift, out: &mut List(u8)) Abort!void {
     types.write_type(ts, dst, out)?
     add(out, ".")?
     if ts.enum_of(dst) is Some(e) and e.variants.get(l.variant as usize) is Some(v) {
@@ -1277,10 +1293,10 @@ fn write_lift_variant(ts: &types.Types, dst: u32, l: types.Lift, out: &mut List(
 }
 
 /// The error type `E` of a `E!T`.
-fn result_err(ts: &types.Types, t: u32) u32 {
+fn result_err(ts: &types.Types, t: TypeId) ?TypeId {
     match ts.enum_of(t) {
-        Some(e) => if e.args.len >= 2 { ts.elem(e.args, 1) } else { NONE },
-        None => NONE,
+        Some(e) => if e.args.len >= 2 { Some(ts.elem(e.args, 1)) } else { None },
+        None => None,
     }
 }
 
@@ -1570,7 +1586,7 @@ fn embed_use(
     real: &mut List(u8),
     printed: &mut List(u8),
 ) Abort!bool {
-    let n = *(an.res.ast.get(ast.NodeId { i: b.node }) ?? return Ok(false))
+    let n = *(get_node(&an.res.ast, b.node) ?? return Ok(false))
     let bc = match n.kind { Kind.BuiltinCall(bc) => bc, _ => return Ok(false) }
     if an.res.ast.name(bc.name) != which { return Ok(false) }
     let args = an.res.ast.list(bc.args)
@@ -1740,7 +1756,7 @@ fn this_or_error_hover(
                 note(&mut notes, "evaluated here: error C011")?
             },
             None => {
-                let n = *an.res.ast.get(ast.NodeId { i: b.node })?
+                let n = *get_node(&an.res.ast, b.node)?
                 var lit = false
                 if n.kind is Kind.BuiltinCall(bc) and an.res.ast.list(bc.args).len == 1 {
                     match an.res.ast.get(*an.res.ast.list(bc.args).get(0)?) {
@@ -2135,7 +2151,7 @@ const VECTOR_MEMBERS: [59][4][]u8 = [
 fn has_char(s: []u8, c: u8) bool { mem.index_of(u8, s, c).is_some() }
 
 /// The vector type of `t` (through references and an Option): its lane type, or NONE.
-fn vector_elem(an: &Analysis, t0: u32) ?(u32, u32) {
+fn vector_elem(an: &Analysis, t0: TypeId) ?(TypeId, TypeId) {
     let p = match &an.res.sema { Some(p) => p, None => return None }
     var t = t0
     var n: u32 = 0
@@ -2158,7 +2174,7 @@ fn vector_elem(an: &Analysis, t0: u32) ?(u32, u32) {
 }
 
 /// The group letter of the value members of a vector with lane type `elem`.
-fn vector_group(an: &Analysis, elem: u32) u8 {
+fn vector_group(an: &Analysis, elem: TypeId) u8 {
     let p = match &an.res.sema { Some(p) => p, None => return 109 }
     match p.ts.kind(elem) {
         types.Ty.Int(_) => 105,
@@ -2182,7 +2198,7 @@ fn vector_member_at(an: &Analysis, ix: &Index, text: []u8, off: u32, md: &mut Li
     while k > 0 and (byte(text, k -% 1) == 32 or byte(text, k -% 1) == 9) { k = k -% 1 }
     if k < 2 or byte(text, k -% 1) != 46 { return Ok(None) }
     let dot = u32_of(k -% 1)
-    var vt: ?(u32, u32) = None
+    var vt: ?(TypeId, TypeId) = None
     if has_char(r[3], 116) and index.type_at(ix, ws) is Some((_, _, ty, _)) {
         vt = vector_elem(an, ty)
     }
@@ -2212,7 +2228,7 @@ fn vector_member_at(an: &Analysis, ix: &Index, text: []u8, off: u32, md: &mut Li
 }
 
 /// Method completion for a vector value with lane type `elem`.
-fn vector_method_items(an: &Analysis, elem: u32, out: &mut List(u8)) Abort!void {
+fn vector_method_items(an: &Analysis, elem: TypeId, out: &mut List(u8)) Abort!void {
     let g = vector_group(an, elem)
     var first = true
     var pass: u8 = 0
@@ -2434,7 +2450,7 @@ fn escape_notes(an: &Analysis, x: &index.Def, post: &mut List(u8)) Abort!void {
         let bit = if i < 64 { (1 as u64) << i } else { 0 }
         i = i +% 1
         if (fe.refs & bit) == 0 { continue }
-        let pname = match c.local(g, pid) {
+        let pname = match c.local(g, cir.LocalId.try_from(pid)?) {
             Some(loc) => loc.name,
             None => None,
         }
@@ -2469,7 +2485,7 @@ fn param_escape_note(
         let bit = if i < 64 { (1 as u64) << i } else { 0 }
         i = i +% 1
         if (fe.refs & bit) == 0 { continue }
-        let loc_name = match c.local(g, pid) {
+        let loc_name = match c.local(g, cir.LocalId.try_from(pid)?) {
             Some(loc) => loc.name,
             None => None,
         }
@@ -2490,7 +2506,7 @@ fn param_escape_note(
 fn is_generic_def(an: &Analysis, ix: &Index, d: u32) bool {
     let x = *(ix.def(d) ?? return false)
     if x.node == NONE or x.file != ix.file { return false }
-    let n = *(an.res.ast.get(ast.NodeId { i: x.node }) ?? return false)
+    let n = *(get_node(&an.res.ast, x.node) ?? return false)
     let params = match n.kind { Kind.FnDecl(f) => f.params, _ => return false }
     for pid in an.res.ast.list(params) {
         if an.res.ast.get(pid) is Some(pn) and pn.kind is Kind.Param(pp) and pp.is_comptime {
@@ -2666,7 +2682,7 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
     let bi = index.builtin_at(ix, off)
     if bi != NONE {
         let b = *ix.builtins.get(bi as usize)?
-        let n = *an.res.ast.get(ast.NodeId { i: b.node })?
+        let n = *get_node(&an.res.ast, b.node)?
         let nm = match n.kind { Kind.BuiltinCall(bc) => an.res.ast.name(bc.name), _ => "" }
         if nm == "embed_file" {
             embed_hover(an, ix, b, &mut md)?
@@ -2816,7 +2832,7 @@ fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)
     }
     // A name that resolves to nothing has no type hover (sema's error type prints `void`).
     // Nothing in an untaken `comptime if` branch has a type (phase 4i, D-208).
-    let typed: ?(u32, u32, u32, bool) = if index.in_untaken(ix, off) {
+    let typed: ?(u32, u32, TypeId, bool) = if index.in_untaken(ix, off) {
         None
     } else {
         match index.type_at(ix, off) {
@@ -3398,7 +3414,7 @@ fn code_lenses(
     for d in ix.top.as_slice() {
         let x = *(ix.def(d) ?? continue)
         if x.kind != index.K_TEST { continue }
-        let (tname, is_bench) = match an.res.ast.get(ast.NodeId { i: x.node }) {
+        let (tname, is_bench) = match get_node(&an.res.ast, x.node) {
             Some(n) => match &n.kind {
                 Kind.TestDecl(t) => (an.res.ast.bytes(t.name), t.is_bench),
                 _ => continue,
@@ -3484,9 +3500,9 @@ fn is_type_alias(an: &Analysis, v0: u32) bool {
     var v = v0
     var k: u32 = 0
     while k < 16 {
-        match an.res.ast.get(ast.NodeId { i: v }) {
+        match get_node(&an.res.ast, v) {
             Some(n) => match &n.kind {
-                Kind.Paren(p) => { v = p.inner.i },
+                Kind.Paren(p) => { v = p.inner.i.raw() },
                 Kind.FnTypeExpr(_) => return true,
                 Kind.PtrType(_) => return true,
                 Kind.ArrayType(_) => return true,
@@ -3825,7 +3841,7 @@ const R_TYPE: u8 = 2
 const R_VALUE: u8 = 3
 
 /// The def of resolve symbol `sid` when the index has it (an external def by its name).
-fn sym_def(an: &Analysis, ix: &Index, sid: u32) u32 {
+fn sym_def(an: &Analysis, ix: &Index, sid: SymId) u32 {
     let s = *(an.res.scope.sym(sid) ?? return NONE)
     if s.name_span.file == ix.file {
         let d = occ_def(ix, s.name_span.start)
@@ -3836,13 +3852,16 @@ fn sym_def(an: &Analysis, ix: &Index, sid: u32) u32 {
 
 /// (state, module or def) of resolve symbol `sid`.
 @recursive(max_depth = 16)
-fn sym_state(an: &Analysis, ix: &Index, sid: u32) Abort!(u8, u32) {
+fn sym_state(an: &Analysis, ix: &Index, sid: SymId) Abort!(u8, u32) {
     let s = *(an.res.scope.sym(sid) ?? return Ok((R_NONE, NONE)))
     match s.kind {
-        resolve.SymKind.Import(im) => return Ok((R_MODULE, im.target.raw())),
+        resolve.SymKind.Import(im) => match im.target {
+            Some(tm) => return Ok((R_MODULE, tm.raw())),
+            None => return Ok((R_NONE, NONE)),
+        },
         resolve.SymKind.ItemImport(ii) => {
-            if ii.target == NONE { return Ok((R_NONE, NONE)) }
-            return sym_state(an, ix, ii.target)
+            let tgt = ii.target ?? return Ok((R_NONE, NONE))
+            return sym_state(an, ix, tgt)
         },
         _ => {},
     }
@@ -3853,14 +3872,14 @@ fn sym_state(an: &Analysis, ix: &Index, sid: u32) Abort!(u8, u32) {
 /// The built-in methods of def `d`'s value when sema typed it `?T` or `E!T`
 /// (D-095, D-1771); false (nothing written) otherwise.
 fn variant_value_items(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!bool {
-    let hty = match ix.def(d) { Some(x) => x.hir_ty, None => NONE }
+    let hty = match ix.def(d) { Some(x) => x.hir_ty, None => None }
     let p = match &an.res.sema { Some(p) => p, None => return Ok(false) }
-    if hty == NONE { return Ok(false) }
-    if types.is_option(&p.ts, hty) {
+    let ht = hty ?? return Ok(false)
+    if types.is_option(&p.ts, ht) {
         method_items(&VARIANT_METHODS, "option", true, out)?
         return Ok(true)
     }
-    if types.is_result(&p.ts, hty) {
+    if types.is_result(&p.ts, ht) {
         method_items(&VARIANT_METHODS, "result", true, out)?
         return Ok(true)
     }
@@ -3959,8 +3978,8 @@ fn dot_items(
         let (a, b) = def_state(an, ix, d)?
         st = a
         cur = b
-    } else if ix.module != NO_MODULE {
-        if index.scope_lookup(an, ix.module, rname) is Some(sid) {
+    } else if ix.module is Some(im) {
+        if index.scope_lookup(an, im, rname) is Some(sid) {
             let (a, b) = sym_state(an, ix, sid)?
             st = a
             cur = b
@@ -3973,13 +3992,12 @@ fn dot_items(
         let sg = *(segs.get(i) ?? break)
         let nm = text.slice((sg >> 32) as usize, sg.truncate(u32) as usize) ?? ""
         if st == R_MODULE {
-            match index.scope_lookup(an, ModId.from(cur), nm) {
-                Some(sid) => {
-                    let (a, b) = sym_state(an, ix, sid)?
-                    st = a
-                    cur = b
-                },
-                None => { st = R_NONE },
+            if ModId.try_from(cur) is Some(mid) and index.scope_lookup(an, mid, nm) is Some(sid) {
+                let (a, b) = sym_state(an, ix, sid)?
+                st = a
+                cur = b
+            } else {
+                st = R_NONE
             }
         } else {
             let m = index.member_lookup(ix, cur, nm, 0)
@@ -4008,13 +4026,13 @@ fn dot_items(
     segs.deinit()
     if st == R_NONE and n == 1 and d != NONE {
         // `x.`: an integer or float value's methods (phase 5g).
-        let hty = match ix.def(d) { Some(x) => x.hir_ty, None => NONE }
-        if &an.res.sema is Some(p) and hty != NONE {
-            match p.ts.kind(hty) {
+        let hty = match ix.def(d) { Some(x) => x.hir_ty, None => None }
+        if &an.res.sema is Some(p) and hty is Some(ht) {
+            match p.ts.kind(ht) {
                 types.Ty.Vector(v) => return vector_method_items(an, v.elem, out),
                 types.Ty.Int(_) => return numeric_items("int", false, "", true, out),
                 types.Ty.Float(_) => return numeric_items("float", false, "", true, out),
-                types.Ty.Struct(_) => return instance_member_items(an, &p.ts, hty, out),
+                types.Ty.Struct(_) => return instance_member_items(an, &p.ts, ht, out),
                 _ => {},
             }
         }
@@ -4035,8 +4053,8 @@ fn dot_items(
         // apply to the type it names; `T.` for `comptime T: type`: all of them.
         match &an.res.sema {
             Some(p) => match index.const_text_of(ix, follow(ix, d)) {
-                Some(c) => if c.tval != NONE {
-                    return reflect_items_of(Some(&p.ts), c.tval, "", 4, true, out)
+                Some(c) => if c.tval is Some(tv) {
+                    return reflect_items_of(Some(&p.ts), Some(tv), "", 4, true, out)
                 },
                 None => {},
             },
@@ -4046,7 +4064,9 @@ fn dot_items(
         if x.type_param and x.constraint == NONE { return reflect_items("", 3, true, out) }
     }
     if st == R_MODULE {
-        module_items(&an.res, &an.ds, ix, ModId.from(cur), out)?
+        if ModId.try_from(cur) is Some(mid) {
+            module_items(&an.res, &an.ds, ix, mid, out)?
+        }
     } else if st == R_TYPE {
         let direct = n == 1 and
             (match ix.def(follow(ix, od)) { Some(x) => x.kind == index.K_INTERFACE, None => false })
@@ -4060,9 +4080,9 @@ fn dot_items(
         // Through a view or a `linear dyn` (D-201, D-238): what it can use.
         var mode: u8 = 0
         let is_iface = match ix.def(cur) { Some(x) => x.kind == index.K_INTERFACE, None => false }
-        let hty = match ix.def(last) { Some(x) => x.hir_ty, None => NONE }
-        if &an.res.sema is Some(p) and is_iface and hty != NONE {
-            match p.ts.kind(hty) {
+        let hty = match ix.def(last) { Some(x) => x.hir_ty, None => None }
+        if &an.res.sema is Some(p) and is_iface and hty is Some(ht) {
+            match p.ts.kind(ht) {
                 types.Ty.Dyn(pt) => { mode = if pt.mut_ { 2 } else { 1 } },
                 types.Ty.LinearDyn(_) => { mode = 3 },
                 _ => {},
@@ -4079,7 +4099,12 @@ fn dot_items(
 
 /// `xs.` on a value of a type that another module's type constructor made (`List(u32)`, whose `struct` the
 /// index has no def for): the public fields and methods sema knows (`len`, `push`, ..; D-1828).
-fn instance_member_items(an: &Analysis, ts: &types.Types, t: u32, out: &mut List(u8)) Abort!void {
+fn instance_member_items(
+    an: &Analysis,
+    ts: &types.Types,
+    t: TypeId,
+    out: &mut List(u8),
+) Abort!void {
     let si = ts.struct_of(t) ?? return Ok()
     var first = true
     for f in si.fields.as_slice() {
@@ -4105,8 +4130,8 @@ fn is_len_call(an: &Analysis, ix: &Index, text: []u8, s: u32, e: u32) bool {
         None => return false,
     }
     for x in ix.expr_types.as_slice() {
-        if x.start == s and x.end == e -% 4 {
-            var t = x.ty
+        if x.start == s and x.end == e -% 4 and x.ty is Some(t0) {
+            var t = t0
             if p.ts.kind(t) is types.Ty.Ref(r) { t = r.to }
             return p.ts.struct_of(t).is_some()
         }
@@ -4148,7 +4173,7 @@ fn view_items(an: &Analysis, ix: &Index, t: u32, mode: u8, out: &mut List(u8)) A
 
 /// The interface method node `n` takes `self: Self`.
 fn consuming_member(an: &Analysis, n: u32) bool {
-    let node = *(an.res.ast.get(ast.NodeId { i: n }) ?? return false)
+    let node = *(get_node(&an.res.ast, n) ?? return false)
     let f = match node.kind { Kind.FnDecl(f) => f, _ => return false }
     let ps = an.res.ast.list(f.params)
     let p0 = match an.res.ast.get(*(ps.get(0) ?? return false)) {
@@ -4156,8 +4181,8 @@ fn consuming_member(an: &Analysis, n: u32) bool {
         None => return false,
     }
     if an.res.ast.name(p0.name) != "self" { return false }
-    let rt = unparen_id(&an.res, Some(p0.ty)).i
-    match an.res.ast.get(ast.NodeId { i: rt }) {
+    let rt = unparen_id(&an.res, Some(p0.ty))
+    match an.res.ast.get(rt ?? return false) {
         Some(rn) => match rn.kind {
             Kind.Unary(u) => match u.op { ast.Op.Ref => false, ast.Op.RefMut => false, _ => true },
             _ => true,
@@ -4168,7 +4193,7 @@ fn consuming_member(an: &Analysis, n: u32) bool {
 
 /// The source text of node `n` (its own file's).
 fn src_of(an: &Analysis, n: u32) []u8 {
-    match an.res.ast.get(ast.NodeId { i: n }) {
+    match get_node(&an.res.ast, n) {
         Some(x) => an.ds.file_text(x.span.file).slice(x.span.start as usize, x.span.end as usize)
             ?? "",
         None => "",
@@ -4184,13 +4209,13 @@ fn mentions_self(an: &Analysis, n: u32) bool {
 /// `view_items`; 3: a `linear dyn`, every method and constant); 0: neither.
 fn view_member_kind(an: &Analysis, ix: &Index, m: u32, mode: u8) u8 {
     let x = *(ix.def(m) ?? return 0)
-    let node = *(an.res.ast.get(ast.NodeId { i: x.node }) ?? return 0)
+    let node = *(get_node(&an.res.ast, x.node) ?? return 0)
     match node.kind {
         Kind.ConstDecl(c) => {
             if mode == 3 { return 2 }
-            let te = match c.ty { Some(_) => unparen_id(&an.res, c.ty).i, None => return 0 }
-            let tt = src_of(an, te)
-            if mentions_self(an, te) or
+            let te = unparen_id(&an.res, c.ty) ?? return 0
+            let tt = src_of(an, te.i.raw())
+            if mentions_self(an, te.i.raw()) or
                 tt == "type" or
                 tt == "comptime_int" or
                 tt == "comptime_float" {
@@ -4209,8 +4234,8 @@ fn view_member_kind(an: &Analysis, ix: &Index, m: u32, mode: u8) u8 {
                 None => return 0,
             }
             if an.res.ast.name(p0.name) != "self" { return 0 }
-            let rt = unparen_id(&an.res, Some(p0.ty)).i
-            let op = match an.res.ast.get(ast.NodeId { i: rt }) {
+            let rt = unparen_id(&an.res, Some(p0.ty)) ?? return 0
+            let op = match an.res.ast.get(rt) {
                 Some(rn) => match rn.kind { Kind.Unary(u) => u.op, _ => return 0 },
                 None => return 0,
             }
@@ -4220,12 +4245,12 @@ fn view_member_kind(an: &Analysis, ix: &Index, m: u32, mode: u8) u8 {
             while k < ps.len {
                 if an.res.ast.get(*(ps.get(k) ?? break)) is Some(pn) and
                     pn.kind is Kind.Param(pp) and
-                    mentions_self(an, pp.ty.i) {
+                    mentions_self(an, pp.ty.i.raw()) {
                     return 0
                 }
                 k = k +% 1
             }
-            match f.ret { Some(r) => if mentions_self(an, r.i) { return 0 }, None => {} }
+            match f.ret { Some(r) => if mentions_self(an, r.i.raw()) { return 0 }, None => {} }
             1
         },
         _ => 0,
@@ -4254,7 +4279,7 @@ fn module_items(
     m: ModId,
     out: &mut List(u8),
 ) Abort!void {
-    var syms = List(u32).init(out.alloc)
+    var syms = List(SymId).init(out.alloc)
     defer syms.deinit()
     res.scope.order_of(m, &mut syms)?
     var doc = List(u8).init(out.alloc)
@@ -4285,21 +4310,24 @@ fn module_items(
                 detail = "constant"
                 match res.ast.get(s.decl) {
                     Some(nd) => match &nd.kind {
-                        Kind.ConstDecl(cd) => match res.ast.get(unparen_id(res, cd.value)) {
-                            Some(v) => match &v.kind {
-                                Kind.StructType(_) => {
-                                    kind = 22
-                                    detail = "struct"
+                        Kind.ConstDecl(cd) => match unparen_id(res, cd.value) {
+                            Some(uid) => match res.ast.get(uid) {
+                                Some(v) => match &v.kind {
+                                    Kind.StructType(_) => {
+                                        kind = 22
+                                        detail = "struct"
+                                    },
+                                    Kind.UnionType(_) => {
+                                        kind = 22
+                                        detail = "struct"
+                                    },
+                                    Kind.EnumType(_) => {
+                                        kind = 13
+                                        detail = "enum"
+                                    },
+                                    _ => {},
                                 },
-                                Kind.UnionType(_) => {
-                                    kind = 22
-                                    detail = "struct"
-                                },
-                                Kind.EnumType(_) => {
-                                    kind = 13
-                                    detail = "enum"
-                                },
-                                _ => {},
+                                None => {},
                             },
                             None => {},
                         },
@@ -4309,10 +4337,10 @@ fn module_items(
                 }
             },
         }
-        if ix.module != NO_MODULE and not resolve.visible_from(&res.scope, ds, sid, ix.module) {
+        if ix.module is Some(im) and not resolve.visible_from(&res.scope, ds, sid, im) {
             continue
         }
-        if not s.is_pub and ix.module == NO_MODULE { continue }
+        if not s.is_pub and ix.module.is_none() { continue }
         let nm = ds.get_text(s.name)
         if not first { add(out, ",")? }
         first = false
@@ -4337,20 +4365,20 @@ fn module_items(
     Ok()
 }
 
-fn unparen_id(res: &driver.Result, n: ?ast.ExprId) ast.NodeId {
-    var x = match n { Some(v) => v.i, None => return ast.NodeId { i: NONE } }
+fn unparen_id(res: &driver.Result, n: ?ast.ExprId) ?ast.NodeId {
+    var x = n ?? return None
     var k: u32 = 0
     while k < 64 {
-        match res.ast.get(ast.NodeId { i: x }) {
+        match res.ast.get(x) {
             Some(nd) => match &nd.kind {
-                Kind.Paren(p) => { x = p.inner.i },
-                _ => return ast.NodeId { i: x },
+                Kind.Paren(p) => { x = p.inner },
+                _ => return Some(x),
             },
-            None => return ast.NodeId { i: x },
+            None => return Some(x),
         }
         k = k +% 1
     }
-    ast.NodeId { i: x }
+    Some(x)
 }
 
 /// An import line up to the cursor: (the dotted path typed so far, before
@@ -4592,24 +4620,22 @@ fn import_items(
         es.clear()
         project.module_files(env, ds, sp, segs.as_slice(), Some(&vw), &mut es)?
         if es.len() > 0 {
-            var m: u32 = 0
-            var target = NONE
-            for ms in res.scope.mods.as_slice() {
-                if ds.get_text(ms.module_path) == joined.as_slice() { target = m }
-                m = m +% 1
+            var target: ?ModId = None
+            for (m, ms) in res.scope.mods.iter() {
+                if ds.get_text(ms.module_path) == joined.as_slice() { target = Some(m) }
             }
-            if target == NONE {
+            if target.is_none() {
                 // A module no import loaded: read, parse and define its names here
                 // (the items offered are the visible ones, D-104, D-109).
                 let e0 = *es.get(0)?
                 if res.load_unloaded(env, ds, e0.root, e0.path, segs.as_slice())? is Some(lm) {
-                    target = lm.raw()
+                    target = Some(lm)
                 }
             }
-            if target != NONE {
+            if target is Some(tm) {
                 if not first { add(out, ",")? }
                 let n0 = out.len()
-                module_items(res, ds, ix, ModId.from(target), out)?
+                module_items(res, ds, ix, tm, out)?
                 if out.len() == n0 {
                     if not first { out.truncate(n0 -% 1) }
                 } else {
@@ -4904,12 +4930,12 @@ fn attribute_at(text: []u8, off: u32) ?(u32, u32, []u8, []u8) {
 /// (`\n`-separated); `which`: 0 spec, 1 int, 2 float, 3 all, 4 those of
 /// spec 3.2 and those that apply to `of_type` (`ts`; a type constant).
 fn reflect_items(hidden: []u8, which: u8, first0: bool, out: &mut List(u8)) Abort!void {
-    reflect_items_of(None, NONE, hidden, which, first0, out)
+    reflect_items_of(None, None, hidden, which, first0, out)
 }
 
 fn reflect_items_of(
     ts: ?&types.Types,
-    of_type: u32,
+    of_type: ?TypeId,
     hidden: []u8,
     which: u8,
     first0: bool,
@@ -4934,15 +4960,15 @@ fn reflect_items_of(
         let spec = has_name(&reflect.SPEC_MEMBERS, name)
         let every = name == "copyable" or name == "send" or name == "sync"
         let applies = match ts {
-            Some(t) => if of_type != NONE {
-                reflect.applies(t, name, of_type, &mut why)?
+            Some(t) => if of_type is Some(ot) {
+                reflect.applies(t, name, ot, &mut why)?
                 why.len() == 0
             } else {
                 false
             },
             None => false,
         }
-        if not every and name == "result" and of_type != NONE and not applies { continue }
+        if not every and name == "result" and of_type.is_some() and not applies { continue }
         if not every {
             if which == 4 and not spec and not applies { continue }
             if which == 0 and not spec { continue }
@@ -5299,10 +5325,10 @@ fn meta_hover(name: []u8, doc: []u8, md: &mut List(u8)) Abort!void {
 }
 
 /// The `META_DOCS` key of a code type (`Ast` for any `Ast(K)`), else "".
-fn meta_type_name(an: &Analysis, t: u32) []u8 {
-    if t == NONE { return "" }
+fn meta_type_name(an: &Analysis, t: ?TypeId) []u8 {
+    let ty = t ?? return ""
     let p = match &an.res.sema { Some(p) => p, None => return "" }
-    match p.ts.kind(t) {
+    match p.ts.kind(ty) {
         types.Ty.Ast(_) => "Ast",
         types.Ty.Meta(i) => if i == 0 {
             "Tokens"
@@ -5328,7 +5354,7 @@ fn receiver_meta_type(an: &Analysis, ix: &Index, text: []u8, dot: u32, off: u32)
         j = j - 1
     }
     if j > 0 and index.type_at(ix, u32_of(j - 1)) is Some((_, e, ty, _)) and (e as usize) == j {
-        let n = meta_type_name(an, ty)
+        let n = meta_type_name(an, Some(ty))
         if n.len > 0 { return Ok(n) }
     }
     let (ws, we) = word_at(text, u32_of(j -% 1)) ?? return Ok("")
@@ -5344,17 +5370,20 @@ fn receiver_meta_type(an: &Analysis, ix: &Index, text: []u8, dot: u32, off: u32)
     let x = *(ix.def(found) ?? return Ok(""))
     var name = meta_type_name(an, x.hir_ty)
     if name.len == 0 and x.type_node != NONE {
-        let te = unparen_id(&an.res, Some(ast.NodeId { i: x.type_node }))
-        match an.res.ast.get(te) {
+        let te = unparen_id(&an.res, opt_node(x.type_node))
+        match an.res.ast.get(te ?? ast.NodeId { i: ids.NodeId.from(0) }) {
             Some(n) => match &n.kind {
                 Kind.Name(nm) => {
                     let id = an.res.ast.name(nm.ident)
                     if meta_doc(id).is_some() { name = id }
                 },
-                Kind.Call(c) => match an.res.ast.get(unparen_id(&an.res, Some(c.callee))) {
-                    Some(cn) => match &cn.kind {
-                        Kind.Name(nm) => if an.res.ast.name(nm.ident) == "Ast" { name = "Ast" },
-                        _ => {},
+                Kind.Call(c) => match unparen_id(&an.res, Some(c.callee)) {
+                    Some(uid) => match an.res.ast.get(uid) {
+                        Some(cn) => match &cn.kind {
+                            Kind.Name(nm) => if an.res.ast.name(nm.ident) == "Ast" { name = "Ast" },
+                            _ => {},
+                        },
+                        None => {},
                     },
                     None => {},
                 },
@@ -6028,11 +6057,11 @@ fn signature_help(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort
         dropped = drops_self(ix, text, k, s)
     } else {
         // A C function pointer or a Charmi `fn` value: its type (phase 6a, D-333).
-        var ft = match ix.def(d) { Some(x) => x.hir_ty, None => NONE }
+        var ft = match ix.def(d) { Some(x) => x.hir_ty, None => None }
         if not fn_type_parts(an, ft, &mut head, &mut parts, &mut tail)? {
             ft = match index.type_at(ix, s) {
-                Some((_, te, ty, _)) => if te == e { ty } else { NONE },
-                None => NONE,
+                Some((_, te, ty, _)) => if te == e { Some(ty) } else { None },
+                None => None,
             }
             if not fn_type_parts(an, ft, &mut head, &mut parts, &mut tail)? {
                 return add(out, "null")
@@ -6108,19 +6137,19 @@ fn signature_help(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort
 /// The signature parts of `fn` type `t` (false: `t` is no `fn` type).
 fn fn_type_parts(
     an: &Analysis,
-    t: u32,
+    t: ?TypeId,
     head: &mut List(u8),
     parts: &mut List(u8),
     tail: &mut List(u8),
 ) Abort!bool {
-    if t == NONE { return Ok(false) }
+    let ty = t ?? return Ok(false)
     let p = match &an.res.sema { Some(p) => p, None => return Ok(false) }
-    let ft = match p.ts.kind(t) { types.Ty.Fn(f) => f, _ => return Ok(false) }
+    let ft = match p.ts.kind(ty) { types.Ty.Fn(f) => f, _ => return Ok(false) }
     add(head, if ft.c_abi { "extern \"c\" fn(" } else { "fn(" })?
     var count: u32 = 0
     for pt in p.ts.elems(ft.params) {
         if count > 0 { parts.push(0)? }
-        let _ = write_type(an, pt, parts)?
+        let _ = write_type(an, Some(pt), parts)?
         count = count +% 1
     }
     if ft.variadic {
@@ -6163,7 +6192,7 @@ fn renameable(an: &Analysis, text: []u8, off: u32, why: &mut List(u8)) Abort!u32
         }
     }
     if x.kind == index.K_IMPORT {
-        let alias = match an.res.ast.get(ast.NodeId { i: x.node }) {
+        let alias = match get_node(&an.res.ast, x.node) {
             Some(n) => match &n.kind { Kind.ImportDecl(i) => i.alias.is_some(), _ => false },
             None => false,
         }

@@ -108,9 +108,10 @@ pub fn soft_shadow_use(ck: &mut Checker, name: []u8, span: Span) Abort!void {
     while i < n {
         let st = *ck.res.stars.get(i)?
         i += 1
-        if st.owner != ms or st.target == ids.NO_MODULE { continue }
+        if st.owner != ms { continue }
+        let tgt = st.target ?? continue
         match st.kind { resolve.StarKind.Module => {}, _ => continue }
-        let s = ck.res.lookup(st.target, name) ?? continue
+        let s = ck.res.lookup(tgt, name) ?? continue
         if not resolve.visible_from(&ck.res, &ck.ds, s, ms) { continue }
         var b = List(u8).init(ck.alloc)
         let r = resolve.star_text(&ck.ast, &st, &mut b)
@@ -189,12 +190,12 @@ fn type_hygiene(ck: &Checker, t: TypeId) u32 {
 }
 
 /// The type a `Self` written in hygiene context `hyg` names (D-185).
-pub fn self_owner(ck: &Checker, owner: TypeId, hyg: u32) TypeId {
+pub fn self_owner(ck: &Checker, owner: ?TypeId, hyg: u32) ?TypeId {
     if hyg == 0 { return owner }
-    if owner != ids.NONE and type_hygiene(ck, owner) == hyg { return owner }
+    if owner is Some(ow) and type_hygiene(ck, ow) == hyg { return owner }
     if expansion(ck, hyg) is Some(e) {
         let d = (ck.mac.expansions.get(e) ?? return owner).def_owner
-        if d != ids.NONE { return d }
+        if d is Some(_) { return d }
     }
     owner
 }
@@ -518,7 +519,7 @@ pub fn expand_call(
     call: NodeId,
     sym: SymId,
     pos: []u8,
-    owner: TypeId,
+    owner: ?TypeId,
     scope: ?ScopeId,
 ) Abort!?NodeId {
     expand_macro_call(ck, call, sym, pos, owner, scope)
@@ -533,7 +534,7 @@ pub fn expand_macro_call(
     call_n: NodeId,
     sym: SymId,
     pos: []u8,
-    owner: TypeId,
+    owner: ?TypeId,
     scope: ?ScopeId,
 ) Abort!?NodeId {
     let call = match ck.ast.get(call_n) {
@@ -584,7 +585,7 @@ pub fn expand_macro_call(
         match ck.mac.expansions.get_mut(exp) { Some(x) => { x.quota = q }, None => {} }
     }
     let quota = ck.mac.expansions.get(exp)?.quota
-    var bc = BodyChecker.init(ck.alloc, ids.NONE, None, owner, 0)
+    var bc = BodyChecker.init(ck.alloc, None, None, owner, 0)
     let r = expand_in(ck, &mut bc, call_n, sym, pos, exp, quota, call_span, depth, scope)
     bc.deinit()
     r
@@ -820,11 +821,16 @@ pub fn check_unread_groups(ck: &mut Checker) Abort!void {
     var stack = List(SweepWork).init(ck.alloc)
     var names = List(ast.Sym).init(ck.alloc)
     var kids = List(NodeId).init(ck.alloc)
-    var bc = BodyChecker.init(ck.alloc, ids.NONE, None, ids.NONE, 0)
+    var bc = BodyChecker.init(ck.alloc, None, None, None, 0)
     var r: Abort!void = Ok()
     var m: u32 = 0
     while m < n and r.is_ok() {
-        r = unread_in_module(ck, &mut bc, ModId.from(m), &mut stack, &mut names, &mut kids)
+        match ModId.try_from(m) {
+            Some(mm) => {
+                r = unread_in_module(ck, &mut bc, mm, &mut stack, &mut names, &mut kids)
+            },
+            None => { r = Err(Abort.Internal) },
+        }
         m = m +% 1
     }
     bc.deinit()
@@ -977,10 +983,10 @@ fn is_nominal_ty(ck: &Checker, t: TypeId) bool {
 }
 
 /// The module an import symbol targets (`ids.NONE`: none).
-fn import_target(ck: &Checker, isym: SymId) ModId {
+fn import_target(ck: &Checker, isym: SymId) ?ModId {
     match ck.res.sym(isym) {
-        Some(s) => match s.kind { SymKind.Import(i) => i.target, _ => ids.NO_MODULE },
-        None => ids.NO_MODULE,
+        Some(s) => match s.kind { SymKind.Import(i) => i.target, _ => None },
+        None => None,
     }
 }
 
@@ -1029,15 +1035,13 @@ pub fn sweep_callee(
         },
     }
     if in_ct(names, w, rname.ident) { return Ok(SweepHow.Dependent) }
-    var sym = ids.NONE
+    var osym: ?SymId = None
     match callee_kind {
-        Kind.Name(x) => { sym = visibility.lookup_sym(ck, x.ident, None, x.hygiene)? },
+        Kind.Name(x) => { osym = visibility.lookup_sym(ck, x.ident, None, x.hygiene)? },
         Kind.Field(f) => {
-            let isym = visibility.import_of(ck, bc, f.base, None)?
-            if isym != ids.NONE {
-                let tgt = import_target(ck, isym)
-                if tgt != ids.NO_MODULE {
-                    sym = ck.res.lookup(tgt, ck.ast.name(f.name)) ?? ids.NONE
+            if visibility.import_of(ck, bc, f.base, None)? is Some(isym) {
+                if import_target(ck, isym) is Some(tgt) {
+                    osym = ck.res.lookup(tgt, ck.ast.name(f.name))
                 }
             } else {
                 match tpath.type_path(ck, f.base, None, None)? {
@@ -1046,7 +1050,7 @@ pub fn sweep_callee(
                             var key = List(u8).init(ck.alloc)
                             let kr = oom(key.extend_from_slice(ck.ast.name(f.name)))
                             if kr.is_ok() {
-                                sym = assoc_lookup(ck, base, key.as_slice()) ?? ids.NONE
+                                osym = assoc_lookup(ck, base, key.as_slice())
                             }
                             key.deinit()
                             kr?
@@ -1058,7 +1062,7 @@ pub fn sweep_callee(
         },
         _ => {},
     }
-    if sym != ids.NONE and fn_decl_sym(ck, sym).is_some() { return Ok(SweepHow.Fn(sym)) }
+    if osym is Some(sym) and fn_decl_sym(ck, sym).is_some() { return Ok(SweepHow.Fn(sym)) }
     Ok(SweepHow.Other)
 }
 
@@ -1139,11 +1143,11 @@ pub fn sweep_group(
     set_read(ck, gn)
     let how = sweep_callee(ck, bc, callee, names, w)?
     var reading = Reading.Block
-    var fsym = ids.NONE
+    var osym: ?SymId = None
     match how {
         SweepHow.Dependent => return Ok(),
         SweepHow.Fn(s) => {
-            fsym = s
+            osym = Some(s)
             reading = sweep_param(ck, s, index)
         },
         SweepHow.Other => {},
@@ -1151,7 +1155,10 @@ pub fn sweep_group(
     match reading {
         Reading.Tokens => return Ok(),
         Reading.Dependent => return Ok(),
-        Reading.Ast(k) => return sweep_ast_arg(ck, gn, k, fsym, index),
+        Reading.Ast(k) => {
+            let fsym = osym ?? return Err(Abort.Internal)
+            return sweep_ast_arg(ck, gn, k, fsym, index)
+        },
         Reading.Block => {},
     }
     let g = raw_group_of(ck, gn)?
@@ -1280,7 +1287,9 @@ pub fn unknown_callee(ck: &mut Checker, call_n: NodeId) Abort!bool {
     let cn = *ck.ast.get(callee)?
     match cn.kind {
         Kind.Name(x) => {
-            if visibility.lookup_sym(ck, x.ident, None, x.hygiene)? != ids.NONE { return Ok(false) }
+            if visibility.lookup_sym(ck, x.ident, None, x.hygiene)?.is_some() {
+                return Ok(false)
+            }
             if ck.v.macro_item_failed {
                 return Ok(true)  // an earlier macro call of this module failed: it may have made it
             }
@@ -1293,13 +1302,11 @@ pub fn unknown_callee(ck: &mut Checker, call_n: NodeId) Abort!bool {
             Ok(true)
         },
         Kind.Field(f) => {
-            var bc = BodyChecker.init(ck.alloc, ids.NONE, None, ids.NONE, 0)
+            var bc = BodyChecker.init(ck.alloc, None, None, None, 0)
             let ir = visibility.import_of(ck, &bc, f.base, None)
             bc.deinit()
-            let isym = ir?
-            if isym == ids.NONE { return Ok(false) }
-            let tgt = import_target(ck, isym)
-            if tgt == ids.NO_MODULE { return Ok(false) }
+            let isym = ir? ?? return Ok(false)
+            let tgt = import_target(ck, isym) ?? return Ok(false)
             if ck.res.lookup(tgt, ck.ast.name(f.name)).is_some() { return Ok(false) }
             let mp = ck.res.module(tgt)?.module_path
             say(ck, "cannot find the macro `")?
@@ -1365,7 +1372,7 @@ fn define_generated_in(
                 }
                 SymKind.ExternFn(resolve.ExternFnSym { abi: abi, hext: ids.NONE })
             } else {
-                resolve.new_fn_sym(ids.NONE, qualified(ck, ms, name)?)
+                resolve.new_fn_sym(None, qualified(ck, ms, name)?)
             }
             let s = ck.res.add_sym(resolve.new_symbol(name, f.name_span, item, Some(f.head), kind))?
             syms.push(s)?
@@ -1375,7 +1382,7 @@ fn define_generated_in(
             let name = sym_text(ck, c.name)?
             let q = qualified(ck, ms, name)?
             let kind = SymKind.Const(resolve.ConstSym {
-                owner: ids.NONE,
+                owner: None,
                 qual_name: q,
                 state: resolve.CONST_UNEVALUATED,
                 value: ids.NONE,
@@ -1480,7 +1487,7 @@ pub fn scope_entry(
 pub const Macros = linear struct {
     pub mut expanding: List(u32),
     pub mut expansions: macros.Expansions,
-    pub type_expansions: OrderedMap(ids.NodeId, u32),
+    pub type_expansions: OrderedMap(ids.NodeId, ?ids.NodeId),
     pub mut expansion_uses: List(ExpansionUse),
     pub mut type_uses: List(SpanTypeText),
     pub mut raw_token_args: List(Span),
@@ -1496,7 +1503,7 @@ pub const Macros = linear struct {
         Macros {
             expanding: List(u32).init(alloc),
             expansions: macros.Expansions.init(alloc),
-            type_expansions: OrderedMap(ids.NodeId, u32).init(alloc),
+            type_expansions: OrderedMap(ids.NodeId, ?ids.NodeId).init(alloc),
             expansion_uses: List(ExpansionUse).init(alloc),
             type_uses: List(SpanTypeText).init(alloc),
             raw_token_args: List(Span).init(alloc),
@@ -1510,7 +1517,7 @@ pub const Macros = linear struct {
         }
     }
 
-    pub fn type_expansions(self: &mut Self) &mut OrderedMap(ids.NodeId, u32) {
+    pub fn type_expansions(self: &mut Self) &mut OrderedMap(ids.NodeId, ?ids.NodeId) {
         &mut self.type_expansions
     }
 

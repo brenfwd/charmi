@@ -91,6 +91,14 @@ pub const NONE: u32 = 4294967295
 pub const SINK: u32 = 4294967294
 pub const VALUE_DEPTH: u32 = 4096
 
+pub const LoanId = borrow.LoanId
+
+/// A dataflow holder of loans: a local, or SINK_HOLDER for memory outside the function (D-2253).
+pub const Holder = distinct u32
+pub const SINK_HOLDER: Holder = Holder.from(4294967294)
+
+pub fn holder(l: cir.LocalId) Holder { Holder.from(l.raw()) }
+
 // --- sorted u32 sets ---------------------------------------------------------------
 
 pub fn lower32(xs: []u32, x: u32) usize {
@@ -135,13 +143,59 @@ pub fn sunion(s: &mut List(u32), xs: []u32) Abort!void {
     Ok()
 }
 
+// --- sorted LoanId sets ------------------------------------------------------------
+
+pub fn lower_loan(xs: []LoanId, x: LoanId) usize {
+    var lo: usize = 0
+    var hi = xs.len
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        let v = *(xs.get(mid) ?? return lo)
+        if v < x { lo = mid +% 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn shas_loan(xs: []LoanId, x: LoanId) bool {
+    let i = lower_loan(xs, x)
+    match xs.get(i) {
+        Some(v) => *v == x,
+        None => false,
+    }
+}
+
+pub fn sadd_loan(s: &mut List(LoanId), x: LoanId) Abort!void {
+    let i = lower_loan(s.as_slice(), x)
+    if s.get(i) is Some(v) and *v == x { return Ok() }
+    match s.insert(i, x) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+pub fn sdel_loan(s: &mut List(LoanId), x: LoanId) void {
+    let i = lower_loan(s.as_slice(), x)
+    let hit = match s.get(i) {
+        Some(v) => *v == x,
+        None => false,
+    }
+    if hit { let _ = s.remove(i) }
+}
+
+pub fn sunion_loan(s: &mut List(LoanId), xs: []LoanId) Abort!void {
+    for x in xs { sadd_loan(s, x)? }
+    Ok()
+}
+
 // --- may-hold states ------------------------------------------------------------------
 
-pub fn hkey(local: u32, loan: u32) u64 { ((local as u64) << 32) | (loan as u64) }
+pub fn hkey(local: Holder, loan: LoanId) u64 { ((local.raw() as u64) << 32) | (loan.raw() as u64) }
+
+pub fn hholder(x: u64) Holder { Holder.from((x >> 32).truncate(u32)) }
 
 pub fn hlocal(x: u64) u32 { (x >> 32).truncate(u32) }
 
-pub fn hloan(x: u64) u32 { (x & 4294967295).truncate(u32) }
+pub fn hloan(x: u64) LoanId { LoanId.try_from((x & 4294967295).truncate(u32)) ?? LoanId.from(0) }
 
 pub fn lower64(xs: []u64, x: u64) usize {
     var lo: usize = 0
@@ -155,18 +209,18 @@ pub fn lower64(xs: []u64, x: u64) usize {
 }
 
 /// The loans `local` may hold, added to `out`.
-pub fn held(h: []u64, local: u32, out: &mut List(u32)) Abort!void {
-    var i = lower64(h, hkey(local, 0))
+pub fn held(h: []u64, local: Holder, out: &mut List(LoanId)) Abort!void {
+    var i = lower64(h, hkey(local, LoanId.from(0)))
     while i < h.len {
         let x = *(h.get(i) ?? break)
-        if hlocal(x) != local { break }
-        sadd(out, hloan(x))?
+        if hholder(x) != local { break }
+        sadd_loan(out, hloan(x))?
         i = i +% 1
     }
     Ok()
 }
 
-pub fn holds_loan(h: []u64, local: u32, loan: u32) bool {
+pub fn holds_loan(h: []u64, local: Holder, loan: LoanId) bool {
     let key = hkey(local, loan)
     match h.get(lower64(h, key)) {
         Some(x) => *x == key,
@@ -174,7 +228,7 @@ pub fn holds_loan(h: []u64, local: u32, loan: u32) bool {
     }
 }
 
-pub fn add_hold(h: &mut List(u64), local: u32, loan: u32) Abort!void {
+pub fn add_hold(h: &mut List(u64), local: Holder, loan: LoanId) Abort!void {
     let key = hkey(local, loan)
     let i = lower64(h.as_slice(), key)
     if h.get(i) is Some(v) and *v == key { return Ok() }
@@ -184,11 +238,11 @@ pub fn add_hold(h: &mut List(u64), local: u32, loan: u32) Abort!void {
     }
 }
 
-pub fn clear_local(h: &mut List(u64), local: u32) void {
-    let i = lower64(h.as_slice(), hkey(local, 0))
+pub fn clear_local(h: &mut List(u64), local: Holder) void {
+    let i = lower64(h.as_slice(), hkey(local, LoanId.from(0)))
     while true {
         let hit = match h.get(i) {
-            Some(x) => hlocal(*x) == local,
+            Some(x) => hholder(*x) == local,
             None => false,
         }
         if not hit { break }
@@ -196,7 +250,7 @@ pub fn clear_local(h: &mut List(u64), local: u32) void {
     }
 }
 
-pub fn set_holds(h: &mut List(u64), local: u32, loans: []u32) Abort!void {
+pub fn set_holds(h: &mut List(u64), local: Holder, loans: []LoanId) Abort!void {
     clear_local(h, local)
     for l in loans { add_hold(h, local, l)? }
     Ok()
@@ -218,7 +272,7 @@ pub const ReportKey = struct {
 }
 
 pub const Inflow = struct {
-    pub mut lid: u32,
+    pub mut lid: LoanId,
     pub mut pos: u64,
     pub mut span: ?Span,
     pub mut block: cir.BlockId,
@@ -299,15 +353,15 @@ pub const Fc = linear struct {
     pub mut summarizing: bool,
     /// Summary mode: the parameters' pseudo-loans that reached a value the
     /// checker does not follow (they may be in the result and kept).
-    pub mut untracked: List(u32),
+    pub mut untracked: List(LoanId),
     /// Summary mode: the subset of untracked raw pointers whose only escape is
     /// `return` (reach `result`, not `stored`).
-    pub mut untracked_ret: List(u32),
+    pub mut untracked_ret: List(LoanId),
     pub mut untrack_to_ret: bool,
     /// Summary mode: the subset of `untracked` turned into an integer (an
     /// address that may come back as a reference anywhere: `Summary.laundered`),
     /// and whether the value being untracked now is such an integer.
-    pub mut laundered: List(u32),
+    pub mut laundered: List(LoanId),
     pub mut launder_now: bool,
     /// Summary mode: the raw-pointer temporaries (`p = buf.ptr`) whose every use
     /// copies bytes (`mem.copy`, `mem.set`), builds a slice/ref (`MakeSlice`,
@@ -320,28 +374,28 @@ pub const Fc = linear struct {
     /// Summary mode: the pseudo-loan of a reference made up from memory the
     /// checker cannot trace (`forges`; an EXTERNAL loan of no parameter, so
     /// it flows into SINK like a parameter's).  NONE outside summary mode.
-    pub mut forged_loan: u32,
+    pub mut forged_loan: ?LoanId,
     /// Loans summarised calls kept (`note_kept`).
     pub mut kept: List(Kept),
     pub mut loans: List(Loan),
     /// `(block, inst index)` -> loan id.
-    pub mut loan_at: Map((cir.BlockId, u32), u32),
+    pub mut loan_at: Map((cir.BlockId, u32), LoanId),
     pub mut local_ref: Map(u32, u32),
     /// Sorted `(local << 32) | loan`: loans on places through `local`.
     pub mut deref_loans: List(u64),
     pub mut reported: List(ReportKey),
     pub mut thread_refused: List(u32),
-    pub mut thread_loans: List(u32),
+    pub mut thread_loans: List(LoanId),
     pub mut inflow: List(Inflow),
     pub mut cur_block: ?cir.BlockId,
-    pub mut ext_loan: Map(u32, u32),
-    pub mut returned_bad: List(u32),
-    pub mut fiber_stored: List(u32),
+    pub mut ext_loan: Map(u32, LoanId),
+    pub mut returned_bad: List(LoanId),
+    pub mut fiber_stored: List(LoanId),
     /// Loans the current instruction stored into the memory they borrow
     /// (a self-referential store, D-2140); `self_reported`: reported ones.
-    pub mut self_stores: List(u32),
-    pub mut self_reported: List(u32),
-    pub mut cur_loan: u32,
+    pub mut self_stores: List(LoanId),
+    pub mut self_reported: List(LoanId),
+    pub mut cur_loan: ?LoanId,
     pub mut cur_h: List(u64),
     pub mut cur_live: List(u32),
     // The CFG: reverse postorder, block -> rpo position, predecessors.
@@ -383,30 +437,30 @@ pub const Fc = linear struct {
             memos: memos,
             sums: sums,
             summarizing: false,
-            untracked: List(u32).init(alloc),
-            untracked_ret: List(u32).init(alloc),
+            untracked: List(LoanId).init(alloc),
+            untracked_ret: List(LoanId).init(alloc),
             untrack_to_ret: false,
-            laundered: List(u32).init(alloc),
+            laundered: List(LoanId).init(alloc),
             launder_now: false,
             byte_ptrs: List(u32).init(alloc),
             ret_ptrs: List(u32).init(alloc),
-            forged_loan: NONE,
+            forged_loan: None,
             kept: List(Kept).init(alloc),
             loans: List(Loan).init(alloc),
-            loan_at: Map((cir.BlockId, u32), u32).init(alloc),
+            loan_at: Map((cir.BlockId, u32), LoanId).init(alloc),
             local_ref: Map(u32, u32).init(alloc),
             deref_loans: List(u64).init(alloc),
             reported: List(ReportKey).init(alloc),
             thread_refused: List(u32).init(alloc),
-            thread_loans: List(u32).init(alloc),
+            thread_loans: List(LoanId).init(alloc),
             inflow: List(Inflow).init(alloc),
             cur_block: None,
-            ext_loan: Map(u32, u32).init(alloc),
-            returned_bad: List(u32).init(alloc),
-            fiber_stored: List(u32).init(alloc),
-            self_stores: List(u32).init(alloc),
-            self_reported: List(u32).init(alloc),
-            cur_loan: NONE,
+            ext_loan: Map(u32, LoanId).init(alloc),
+            returned_bad: List(LoanId).init(alloc),
+            fiber_stored: List(LoanId).init(alloc),
+            self_stores: List(LoanId).init(alloc),
+            self_reported: List(LoanId).init(alloc),
+            cur_loan: None,
             cur_h: List(u64).init(alloc),
             cur_live: List(u32).init(alloc),
             order: List(cir.BlockId).init(alloc),
@@ -444,7 +498,7 @@ pub const Fc = linear struct {
         self.launder_now = false
         self.byte_ptrs.clear()
         self.ret_ptrs.clear()
-        self.forged_loan = NONE
+        self.forged_loan = None
         self.kept.clear()
         self.loans.clear()
         self.loan_at.clear()
@@ -460,7 +514,7 @@ pub const Fc = linear struct {
         self.fiber_stored.clear()
         self.self_stores.clear()
         self.self_reported.clear()
-        self.cur_loan = NONE
+        self.cur_loan = None
         self.cur_h.clear()
         self.cur_live.clear()
         self.order.clear()
@@ -579,11 +633,11 @@ pub const Fc = linear struct {
     }
 }
 
-pub fn loan(k: &Fc, lid: u32) Abort!Loan {
-    Ok(*k.loans.get(lid as usize)?)
+pub fn loan(k: &Fc, lid: LoanId) Abort!Loan {
+    Ok(*k.loans.get(lid.raw() as usize)?)
 }
 
-pub fn local_of(k: &Fc, c: &Cir, l: u32) Abort!cir.Local {
+pub fn local_of(k: &Fc, c: &Cir, l: cir.LocalId) Abort!cir.Local {
     Ok(*c.local(&k.f, l)?)
 }
 
@@ -605,13 +659,16 @@ pub fn block_of(k: &Fc, c: &Cir, b: cir.BlockId) Abort!BasicBlock {
     Ok(*c.block(&k.f, b)?)
 }
 
-pub fn loan_at(k: &Fc, b: cir.BlockId, i: u32) u32 {
+pub fn loan_at(k: &Fc, b: cir.BlockId, i: u32) ?LoanId {
     let key = (b, i)
-    *(k.loan_at.get(&key) ?? return NONE)
+    match k.loan_at.get(&key) {
+        Some(l) => Some(*l),
+        None => None,
+    }
 }
 
-pub fn is_ext(k: &Fc, lid: u32) bool {
-    match k.loans.get(lid as usize) {
+pub fn is_ext(k: &Fc, lid: LoanId) bool {
+    match k.loans.get(lid.raw() as usize) {
         Some(l) => l.external(),
         None => false,
     }
@@ -653,12 +710,12 @@ fn collect_local_refs_in(
         for inst in c.inst_list(b) {
             match inst {
                 Inst.Call(call) => {
-                    if call.dest is Some(d) and d.proj.len == 0 { flag(bad, d.local)? }
+                    if call.dest is Some(d) and d.proj.len == 0 { flag(bad, d.local.raw())? }
                 },
                 Inst.Assign(a) => {
                     let v = a.value
                     if v is Rvalue.Ref(r) and r.mut_ and not c.has_deref(r.place) {
-                        flag(bad, r.place.local)?
+                        flag(bad, r.place.local.raw())?
                     }
                     let dest = a.dest
                     if dest.proj.len > 0 {
@@ -669,10 +726,10 @@ fn collect_local_refs_in(
                             },
                             None => false,
                         }
-                        if not first_deref { flag(bad, dest.local)? }
+                        if not first_deref { flag(bad, dest.local.raw())? }
                         continue
                     }
-                    let loc = dest.local
+                    let loc = dest.local.raw()
                     let src = borrow.frame_ref_source(c, &v)
                     if src == -2 {
                         flag(bad, loc)?
@@ -685,7 +742,7 @@ fn collect_local_refs_in(
                         match v {
                             Rvalue.Ref(r) => deps.push(Dep {
                                 loc: loc,
-                                src: -1 - (r.place.local as i64)
+                                src: -1 - (r.place.local.raw() as i64)
                             })?,
                             _ => {},
                         }
@@ -701,7 +758,7 @@ fn collect_local_refs_in(
         let l = loc
         loc = loc +% 1
         if not h or *(bad.get(l as usize) ?? &false) { continue }
-        let lk = match c.local(&k.f, l) {
+        let lk = match c.local(&k.f, cir.LocalId.try_from(l)?) {
             Some(x) => x.kind,
             None => return Err(Abort.Internal),
         }
@@ -825,10 +882,10 @@ fn deps_range(dstart: &List(u32), loc: u32) Range {
 pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
     collect_local_refs(k, c)?
     for pid in c.params(&k.f) {
-        let pty = local_of(k, c, pid)?.ty
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
         if types.contains_ref(ts, pty)? {
-            let lid = u32.try_from(k.loans.len())?
-            let p = Place { local: SINK, proj: cir.EMPTY }
+            let lid = LoanId.try_from(k.loans.len())?
+            let p = Place { local: borrow.SINK_LOCAL, proj: cir.EMPTY }
             k.loans.push(Loan.new(lid, p, true, None, false, NONE, pid))?
             if k.ext_loan.insert(pid, lid) is Err(_) {
                 return Err(Abort.Internal)
@@ -850,15 +907,15 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
                 }
                 if a.value is Rvalue.Ref(r) {
                     let two_phase = r.two_phase and r.mut_ and a.dest.proj.len == 0
-                    let origin = if two_phase { a.dest.local } else { NONE }
-                    let lid = u32.try_from(k.loans.len())?
+                    let origin = if two_phase { a.dest.local.raw() } else { NONE }
+                    let lid = LoanId.try_from(k.loans.len())?
                     k.loans.push(Loan.new(lid, r.place, r.mut_, a.span, two_phase, origin, NONE))?
                     let key = (bid, i)
                     if k.loan_at.insert(key, lid) is Err(_) {
                         return Err(Abort.Internal)
                     }
                     if c.has_deref(r.place) {
-                        let dk = hkey(r.place.local, lid)
+                        let dk = hkey(holder(r.place.local), lid)
                         let at = lower64(k.deref_loans.as_slice(), dk)
                         if k.deref_loans.insert(at, dk) is Err(_) {
                             return Err(Abort.Internal)
@@ -879,7 +936,7 @@ pub fn entry_holds(k: &Fc, c: &Cir, h: &mut List(u64)) Abort!void {
     empty_holds(h)
     for pid in c.params(&k.f) {
         if k.ext_loan.get(&pid) is Some(lid) {
-            add_hold(h, pid, *lid)?
+            add_hold(h, holder(cir.LocalId.try_from(pid)?), *lid)?
         }
     }
     Ok()
@@ -892,21 +949,21 @@ pub fn operand_loans(
     ts: &mut Types,
     h: []u64,
     op: Operand,
-    out: &mut List(u32),
+    out: &mut List(LoanId),
 ) Abort!void {
     let p = op_place(op) ?? return Ok()
     let ty = ptype(k, c, ts, p)?
     if not carries_loans(k, ts, ty)? { return Ok() }
-    var hl = List(u32).init(k.alloc)
+    var hl = List(LoanId).init(k.alloc)
     defer hl.deinit()
-    held(h, p.local, &mut hl)?
+    held(h, holder(p.local), &mut hl)?
     if c.has_deref(p) and hl.len() > 0 and not reaches_raw(k, ts, ty)? {
         let res = pointees(k, ts, ty)?
-        var seen = List(u32).init(k.alloc)
+        var seen = List(LoanId).init(k.alloc)
         defer seen.deinit()
         value_loans(k, c, ts, h, hl.as_slice(), res, &mut seen, out)?
     } else {
-        sunion(out, hl.as_slice())?
+        sunion_loan(out, hl.as_slice())?
     }
     Ok()
 }
@@ -1058,7 +1115,7 @@ fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
             check_self_stores(k, c, ts, ds, linearity.inst_span(&inst))?
             i = i +% 1
         }
-        k.cur_loan = NONE
+        k.cur_loan = None
         check_term(k, c, ts, ds, h.as_slice(), bid, run_of(lp.as_slice(), tb))?
     }
     Ok()
@@ -1236,7 +1293,7 @@ pub fn note_stored_reference(
             var seen = List(u64).init(ds.alloc())
             defer seen.deinit()
             for pid in c.params(f) {
-                let pty = match c.local(f, pid) {
+                let pty = match c.local(f, cir.LocalId.try_from(pid)?) {
                     Some(l) => l.ty,
                     None => return Err(Abort.Internal),
                 }
@@ -1324,7 +1381,7 @@ fn escapes_of(c: &Cir, ts: &mut Types, sums: []Summary, out: &mut List(FnEscape)
         var refs: u64 = 0
         var i: usize = 0
         for pid in c.params(g) {
-            if c.local(g, pid) is Some(loc) {
+            if c.local(g, cir.LocalId.try_from(pid)?) is Some(loc) {
                 if types.contains_ref(ts, loc.ty)? { refs = refs | param_bit(i) }
             }
             i = i +% 1
@@ -1375,20 +1432,20 @@ fn check_program_in(
 
 test "may-hold state pairs" {
     var h = List(u64).init(heap.page())
-    var out = List(u32).init(heap.page())
+    var out = List(LoanId).init(heap.page())
     let r = state_case(&mut h, &mut out)
     let n = out.len()
-    let sink = holds_loan(h.as_slice(), SINK, 7)
+    let sink = holds_loan(h.as_slice(), SINK_HOLDER, LoanId.from(7))
     h.deinit()
     out.deinit()
     testing.expect(r.is_ok() and n == 2 and sink)?
 }
 
-fn state_case(h: &mut List(u64), out: &mut List(u32)) Abort!void {
-    add_hold(h, 3, 5)?
-    add_hold(h, 3, 1)?
-    add_hold(h, 3, 5)?
-    add_hold(h, 4, 2)?
-    add_hold(h, SINK, 7)?
-    held(h.as_slice(), 3, out)
+fn state_case(h: &mut List(u64), out: &mut List(LoanId)) Abort!void {
+    add_hold(h, holder(3), LoanId.from(5))?
+    add_hold(h, holder(3), LoanId.from(1))?
+    add_hold(h, holder(3), LoanId.from(5))?
+    add_hold(h, holder(4), LoanId.from(2))?
+    add_hold(h, SINK_HOLDER, LoanId.from(7))?
+    held(h.as_slice(), holder(3), out)
 }

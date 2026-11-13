@@ -2,9 +2,11 @@
 
 import borrow
 import borrow.Loan
+import borrow.LoanId
 import borrow_fn.Fc
+import borrow_fn.Holder
 import borrow_fn.NONE
-import borrow_fn.SINK
+import borrow_fn.SINK_HOLDER
 import borrow_fn.SUMMARY_PARAMS
 import borrow_fn.Summary
 import borrow_fn.UNKNOWN_SUMMARY
@@ -13,9 +15,11 @@ import borrow_fn.block_of
 import borrow_fn.collect_loans
 import borrow_fn.entry_holds
 import borrow_fn.held
+import borrow_fn.hholder
 import borrow_fn.hkey
 import borrow_fn.hloan
 import borrow_fn.hlocal
+import borrow_fn.holder
 import borrow_fn.holds.carries_loans
 import borrow_fn.holds.deref_shape
 import borrow_fn.holds.reaches_raw
@@ -39,8 +43,10 @@ import borrow_fn.preds_of
 import borrow_fn.ptype
 import borrow_fn.rpo_of
 import borrow_fn.sadd
+import borrow_fn.sadd_loan
 import borrow_fn.sdel
 import borrow_fn.shas
+import borrow_fn.shas_loan
 import borrow_fn.summaries.NOTHING_ESCAPES
 import borrow_fn.summaries.extern_promise
 import cir
@@ -181,8 +187,8 @@ pub fn holds_in(k: &Fc, c: &Cir, b: cir.BlockId, out: &mut List(u64)) Abort!void
 /// (unsorted; `holds_in` sorts and deduplicates).
 fn join_holds(st: []u64, live: []u32, out: &mut List(u64)) Abort!void {
     for x in st {
-        let l = hlocal(x)
-        if l == SINK or shas(live, l) { out.push(x)? }
+        let l = hholder(x)
+        if l == SINK_HOLDER or shas(live, l.raw()) { out.push(x)? }
     }
     Ok()
 }
@@ -205,11 +211,11 @@ pub fn callee_summary(k: &Fc, c: &Cir, call: &cir.Call) ?Summary {
 }
 
 /// The holder `local` may hold a parameter's EXTERNAL pseudo-loan.
-fn holds_external(k: &Fc, h: []u64, local: u32) bool {
-    var i = lower64(h, hkey(local, 0))
+fn holds_external(k: &Fc, h: []u64, local: Holder) bool {
+    var i = lower64(h, hkey(local, LoanId.from(0)))
     while i < h.len {
         let x = *(h.get(i) ?? break)
-        if hlocal(x) != local { break }
+        if hholder(x) != local { break }
         if is_ext(k, hloan(x)) { return true }
         i = i +% 1
     }
@@ -220,21 +226,21 @@ fn holds_external(k: &Fc, h: []u64, local: u32) bool {
 /// the frame: the pointer holds no loan the checker can follow (a static, an
 /// address made from an integer or by an intrinsic), a parameter's pseudo-loan,
 /// or a borrow of a place behind a pointer that may point outside.
-pub fn stores_outside(k: &Fc, c: &Cir, h: []u64, base: []u32) Abort!bool {
+pub fn stores_outside(k: &Fc, c: &Cir, h: []u64, base: []LoanId) Abort!bool {
     if base.len == 0 { return Ok(true) }
     for lid in base {
         let l = loan(k, lid)?
         if l.external() { return Ok(true) }
-        if c.has_deref(l.place) and holds_external(k, h, l.place.local) { return Ok(true) }
+        if c.has_deref(l.place) and holds_external(k, h, holder(l.place.local)) { return Ok(true) }
     }
     Ok(false)
 }
 
 /// Summary mode: the parameters' pseudo-loans among `loans` escape (SINK
 /// holds them; `summarize` reads SINK at the end).
-pub fn escape_loans(k: &Fc, h: &mut List(u64), loans: []u32) Abort!void {
+pub fn escape_loans(k: &Fc, h: &mut List(u64), loans: []LoanId) Abort!void {
     for lid in loans {
-        if is_ext(k, lid) { add_hold(h, SINK, lid)? }
+        if is_ext(k, lid) { add_hold(h, SINK_HOLDER, lid)? }
     }
     Ok()
 }
@@ -274,17 +280,17 @@ fn untrack_place(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, p: Place, any: b
         // nothing of the loan the pointer holds reaches the result.
         return Ok()
     }
-    var hl = List(u32).init(k.alloc)
+    var hl = List(LoanId).init(k.alloc)
     errdefer hl.deinit()
-    held(h, p.local, &mut hl)?
+    held(h, holder(p.local), &mut hl)?
     for lid in hl.as_slice() {
         if not is_ext(k, lid) { continue }
         let launder = any and k.launder_now
         if k.untrack_to_ret and not launder {
-            sadd(&mut k.untracked_ret, lid)?
+            sadd_loan(&mut k.untracked_ret, lid)?
         } else {
-            sadd(&mut k.untracked, lid)?
-            if launder { sadd(&mut k.laundered, lid)? }
+            sadd_loan(&mut k.untracked, lid)?
+            if launder { sadd_loan(&mut k.laundered, lid)? }
         }
     }
     hl.deinit()
@@ -337,7 +343,9 @@ pub fn untrack_call_args(
 /// found harmless (read from memory, or passed on from another such local):
 /// no loan is lost by reading it (D-1722, D-2231).
 pub fn reads_into_byte_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
-    if a.dest.proj.len != 0 or not shas(k.byte_ptrs.as_slice(), a.dest.local) { return false }
+    if a.dest.proj.len != 0 or not shas(k.byte_ptrs.as_slice(), a.dest.local.raw()) {
+        return false
+    }
     // A root reads a projected place (`buf.ptr`); a flow passes on a whole local.
     a.value is Rvalue.Use(_) or byte_ptr_place(c, &a.value).is_some()
 }
@@ -345,7 +353,9 @@ pub fn reads_into_byte_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
 /// Summary mode: `a` assigns into a raw pointer temporary whose only non-safe
 /// escape is `return` (`ret_ptrs`), so reading it reaches `result`, not `stored`.
 pub fn reads_into_ret_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
-    if a.dest.proj.len != 0 or not shas(k.ret_ptrs.as_slice(), a.dest.local) { return false }
+    if a.dest.proj.len != 0 or not shas(k.ret_ptrs.as_slice(), a.dest.local.raw()) {
+        return false
+    }
     a.value is Rvalue.Use(_) or byte_ptr_place(c, &a.value).is_some()
 }
 
@@ -402,11 +412,11 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
                         if src.proj.len > 0 {
                             if is_plain_raw_ptr(k, c, ts, a.dest)? and
                                 is_plain_raw_ptr(k, c, ts, src)? {
-                                sadd(&mut cands, a.dest.local)?
+                                sadd(&mut cands, a.dest.local.raw())?
                             }
                         } else if holds_byte_ptr(k, c, ts, a.dest)? {
-                            flows.push((src.local, a.dest.local))?
-                            sadd(&mut cands, a.dest.local)?
+                            flows.push((src.local.raw(), a.dest.local.raw()))?
+                            sadd(&mut cands, a.dest.local.raw())?
                         }
                     }
                     if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
@@ -414,7 +424,7 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
                     } else if a.value is Rvalue.MakeSlice(m) {
                         plain_locals(&[m.ptr], &mut safe)?
                     } else if a.value is Rvalue.Ref(r) and c.has_deref(r.place) {
-                        safe.push(r.place.local)?
+                        safe.push(r.place.local.raw())?
                     } else if a.value is Rvalue.IndexRef(x) {
                         plain_locals(&[x.ptr], &mut safe)?
                     }
@@ -426,7 +436,7 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
                         callee_summary(k, c, &call) is Some(sm) and
                         sm.known and
                         sm.stored == 0 {
-                        sadd(&mut cands, d.local)?
+                        sadd(&mut cands, d.local.raw())?
                     }
                     let promised = extern_promise(c, &call)
                     var i: usize = 0
@@ -515,7 +525,7 @@ fn holds_byte_ptr(k: &mut Fc, c: &Cir, ts: &mut Types, dest: Place) Abort!bool {
 /// The locals of the operands that are whole locals (no projection).
 fn plain_locals(ops: []Operand, out: &mut List(u32)) Abort!void {
     for op in ops {
-        if op_place(op) is Some(p) and p.proj.len == 0 { out.push(p.local)? }
+        if op_place(op) is Some(p) and p.proj.len == 0 { out.push(p.local.raw())? }
     }
     Ok()
 }
@@ -600,7 +610,7 @@ pub fn hands_off(c: &Cir, call: &cir.Call) bool {
 }
 
 /// The parameter index of the EXTERNAL pseudo-loan `lid` (NONE: not one).
-fn ext_param_index(k: &Fc, c: &Cir, lid: u32) Abort!u32 {
+fn ext_param_index(k: &Fc, c: &Cir, lid: LoanId) Abort!u32 {
     let l = loan(k, lid)?
     if not l.external() { return Ok(NONE) }
     var i: u32 = 0
@@ -611,7 +621,7 @@ fn ext_param_index(k: &Fc, c: &Cir, lid: u32) Abort!u32 {
     Ok(NONE)
 }
 
-fn mask_of(k: &Fc, c: &Cir, loans: []u32) Abort!u64 {
+fn mask_of(k: &Fc, c: &Cir, loans: []LoanId) Abort!u64 {
     var m: u64 = 0
     for lid in loans {
         let i = ext_param_index(k, c, lid)?
@@ -631,16 +641,16 @@ pub fn forges(
     ts: &mut Types,
     h: []u64,
     a: &cir.Assign,
-    new: []u32,
+    new: []LoanId,
 ) Abort!bool {
     let dty = ptype(k, c, ts, a.dest)?
     if not carries_loans(k, ts, dty)? { return Ok(false) }
     let untraced = match a.value {
         Rvalue.Use(u) => match op_place(u.operand) {
-            Some(p) => c.has_deref(p) and not holds_any(h, p.local) and new.len == 0,
+            Some(p) => c.has_deref(p) and not holds_any(h, holder(p.local)) and new.len == 0,
             None => false,
         },
-        Rvalue.Ref(r) => c.has_deref(r.place) and not holds_any(h, r.place.local),
+        Rvalue.Ref(r) => c.has_deref(r.place) and not holds_any(h, holder(r.place.local)),
         Rvalue.MakeSlice(m) => op_place(m.ptr).is_some() and new.len == 0,
         Rvalue.IndexRef(x) => op_place(x.ptr).is_some() and new.len == 0,
         Rvalue.MakeView(m) => op_place(m.ref_).is_some() and new.len == 0,
@@ -689,9 +699,9 @@ pub fn note_call_laundering(
     Ok()
 }
 
-fn holds_any(h: []u64, local: u32) bool {
-    match h.get(lower64(h, hkey(local, 0))) {
-        Some(x) => hlocal(*x) == local,
+fn holds_any(h: []u64, local: Holder) bool {
+    match h.get(lower64(h, hkey(local, LoanId.from(0)))) {
+        Some(x) => hholder(*x) == local,
         None => false,
     }
 }
@@ -709,7 +719,7 @@ pub fn call_fabricates(k: &Fc, c: &Cir, call: &cir.Call) bool {
     }
 }
 
-fn has_external(k: &Fc, loans: []u32) bool {
+fn has_external(k: &Fc, loans: []LoanId) bool {
     for lid in loans {
         if is_ext(k, lid) { return true }
     }
@@ -725,7 +735,7 @@ fn untraced_params_mask(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
     var i: usize = 0
     let f = k.f
     for pid in c.params(&f) {
-        let pty = local_of(k, c, pid)?.ty
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
         if not k.ext_loan.contains(&pid) and carries_loans(k, ts, pty)? { m = m | param_bit(i) }
         i = i +% 1
     }
@@ -737,7 +747,7 @@ fn ref_params_mask(k: &Fc, c: &Cir, ts: &mut Types) Abort!u64 {
     var m: u64 = 0
     var i: usize = 0
     for pid in c.params(&k.f) {
-        let pty = local_of(k, c, pid)?.ty
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
         if types.contains_ref(ts, pty)? { m = m | param_bit(i) }
         i = i +% 1
     }
@@ -752,7 +762,7 @@ fn carries_any_loan(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!bool {
     if carries_loans(k, ts, ret)? { return Ok(true) }
     let f = k.f
     for pid in c.params(&f) {
-        let pty = local_of(k, c, pid)?.ty
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
         if carries_loans(k, ts, pty)? { return Ok(true) }
     }
     Ok(false)
@@ -770,9 +780,10 @@ pub fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) A
     make_cfg(k, c)?
     find_byte_ptrs(k, c, ts)?
     collect_loans(k, c, ts, ds)?
-    k.forged_loan = u32.try_from(k.loans.len())?
-    let sink = Place { local: SINK, proj: cir.EMPTY }
-    oom(k.loans.push(Loan.new(k.forged_loan, sink, true, None, false, NONE, NONE)))?
+    let fl = LoanId.try_from(k.loans.len())?
+    k.forged_loan = Some(fl)
+    let sink = Place { local: borrow.SINK_LOCAL, proj: cir.EMPTY }
+    oom(k.loans.push(Loan.new(fl, sink, true, None, false, NONE, NONE)))?
     liveness(k, c)?
     may_hold(k, c, ts)?
     var stored: u64 = 0
@@ -781,16 +792,16 @@ pub fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) A
     var forged_stored = false
     var h = List(u64).init(k.alloc)
     errdefer h.deinit()
-    var hl = List(u32).init(k.alloc)
+    var hl = List(LoanId).init(k.alloc)
     errdefer hl.deinit()
     var oi: usize = 0
     while oi < k.order.len() {
         let bid = *(k.order.get(oi) ?? break)
         oi = oi +% 1
         hl.clear()
-        held(outs_of(k, bid) ?? continue, SINK, &mut hl)?
+        held(outs_of(k, bid) ?? continue, SINK_HOLDER, &mut hl)?
         stored = stored | mask_of(k, c, hl.as_slice())?
-        if shas(hl.as_slice(), k.forged_loan) { forged_stored = true }
+        if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) { forged_stored = true }
         let bb = block_of(k, c, bid)?
         let v = match bb.term {
             Some(Terminator.Return(r)) => r.value ?? continue,
@@ -801,7 +812,7 @@ pub fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) A
         hl.clear()
         operand_loans(k, c, ts, h.as_slice(), v, &mut hl)?
         result = result | mask_of(k, c, hl.as_slice())?
-        if shas(hl.as_slice(), k.forged_loan) {
+        if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) {
             // The returned value holds a made-up reference (D-1720).
             fabricates = true
             result = result | ref_params_mask(k, c, ts)?

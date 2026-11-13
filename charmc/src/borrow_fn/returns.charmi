@@ -1,9 +1,10 @@
 // borrow_fn.returns: returned-borrow, fiber and self-store checks (split out of borrow_fn.charmi; pure move).
 
+import borrow.LoanId
 import borrow_fn.Fc
 import borrow_fn.NONE
 import borrow_fn.ParamAt
-import borrow_fn.SINK
+import borrow_fn.SINK_HOLDER
 import borrow_fn.block_of
 import borrow_fn.escape.holds_in
 import borrow_fn.held
@@ -21,7 +22,9 @@ import borrow_fn.local_of
 import borrow_fn.operand_loans
 import borrow_fn.otype
 import borrow_fn.sadd
+import borrow_fn.sadd_loan
 import borrow_fn.shas
+import borrow_fn.shas_loan
 import borrow_fn.threads.is_closure
 import cir
 import cir.Cir
@@ -42,7 +45,7 @@ import types.Ty
 import types.Types
 
 /// The loans among `loans` on this frame's own storage.
-fn frame_loans(k: &Fc, c: &Cir, loans: []u32, out: &mut List(u32)) Abort!void {
+fn frame_loans(k: &Fc, c: &Cir, loans: []LoanId, out: &mut List(LoanId)) Abort!void {
     for lid in loans {
         let l = loan(k, lid)?
         if l.external() or c.has_deref(l.place) { continue }
@@ -76,9 +79,9 @@ pub fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostic
     defer ppool.deinit()
     var h = List(u64).init(k.alloc)
     defer h.deinit()
-    var hl = List(u32).init(k.alloc)
+    var hl = List(LoanId).init(k.alloc)
     defer hl.deinit()
-    var bad = List(u32).init(k.alloc)
+    var bad = List(LoanId).init(k.alloc)
     defer bad.deinit()
     var oi: usize = 0
     while oi < k.order.len() {
@@ -98,7 +101,7 @@ pub fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostic
         var i: u32 = 0
         for inst in c.inst_list(&bb) {
             let skip = match inst {
-                Inst.StorageDead(sd) => recv != NONE and sd.local == recv,
+                Inst.StorageDead(sd) => recv != NONE and sd.local.raw() == recv,
                 _ => false,
             }
             if not skip { transfer_holds(k, c, ts, &mut h, bid, i, &inst)? }
@@ -108,7 +111,7 @@ pub fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostic
         operand_loans(k, c, ts, h.as_slice(), v, &mut hl)?
         bad.clear()
         frame_loans(k, c, hl.as_slice(), &mut bad)?
-        for lid in bad.as_slice() { sadd(&mut k.returned_bad, lid)? }
+        for lid in bad.as_slice() { sadd_loan(&mut k.returned_bad, lid)? }
         let span = if tspan.is_some() { tspan } else { linearity.fallback_span(c, &k.f, Some(&bb)) }
         if bad.len() == 0 { check_fiber_result(k, c, ts, ds, hl.as_slice(), span)? }
         if view and bad.len() == 0 {
@@ -127,7 +130,7 @@ pub fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostic
     defer acc.deinit()
     for r in rets.as_slice() {
         for pid in run_of(ppool.as_slice(), Range { start: r.pstart, len: r.plen }) {
-            let pty = local_of(k, c, pid)?.ty
+            let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
             if types.is_linear(ts, pty)? { continue }
             if is_closure(ts, pty) { continue }
             var dup = false
@@ -155,21 +158,21 @@ fn check_fiber_result(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
-    hl: []u32,
+    hl: []LoanId,
     span: ?Span,
 ) Abort!void {
     let recv = fiber_receiver(k, c, ts)?
     if recv == NONE or span.is_none() { return Ok() }
-    var own = NONE
+    var own: ?LoanId = None
     for lid in hl {
         if capture_storage_loan(k, c, ts, lid)? {
-            own = lid
+            own = Some(lid)
             break
         }
     }
-    if own == NONE { return Ok() }
+    let Some(own_lid) = own else { return Ok() }
     if not first_report(k, "B004", recv as i64, span)? { return Ok() }
-    let cn = pname(k, c, ts, ds, loan(k, own)?.place)?
+    let cn = pname(k, c, ts, ds, loan(k, own_lid)?.place)?
     let msg = ds.text("a fiber's result may not borrow its closure's captures")?
     let m = ds.mark()
     ds.push("the returned `")?
@@ -197,7 +200,7 @@ pub fn fiber_receiver(k: &Fc, c: &Cir, ts: &Types) Abort!u32 {
     }
     if not fiber or f.params.len == 0 { return Ok(NONE) }
     let recv = *(c.u32_list(f.params).get(0) ?? return Ok(NONE))
-    let l = *(c.local(&f, recv) ?? return Ok(NONE))
+    let l = *(c.local(&f, cir.LocalId.try_from(recv)?) ?? return Ok(NONE))
     match ts.kind(l.ty) {
         Ty.Ref(_) => Ok(recv),
         _ => Ok(NONE),
@@ -205,10 +208,10 @@ pub fn fiber_receiver(k: &Fc, c: &Cir, ts: &Types) Abort!u32 {
 }
 
 /// Loan `lid` is on the closure's own storage in a fiber entry (D-400).
-fn capture_storage_loan(k: &Fc, c: &Cir, ts: &Types, lid: u32) Abort!bool {
+fn capture_storage_loan(k: &Fc, c: &Cir, ts: &Types, lid: LoanId) Abort!bool {
     let recv = fiber_receiver(k, c, ts)?
     let l = loan(k, lid)?
-    if recv == NONE or l.external() or l.place.local != recv { return Ok(false) }
+    if recv == NONE or l.external() or l.place.local.raw() != recv { return Ok(false) }
     let proj = c.proj_list(l.place)
     match proj.get(0) {
         Some(x) => match *x {
@@ -238,14 +241,14 @@ pub fn check_fiber_store(
     span: ?Span,
 ) Abort!void {
     if span.is_none() { return Ok() }
-    var sink = List(u32).init(k.alloc)
+    var sink = List(LoanId).init(k.alloc)
     defer sink.deinit()
-    held(h, SINK, &mut sink)?
+    held(h, SINK_HOLDER, &mut sink)?
     for lid in sink.as_slice() {
-        if shas(k.fiber_stored.as_slice(), lid) or not capture_storage_loan(k, c, ts, lid)? {
+        if shas_loan(k.fiber_stored.as_slice(), lid) or not capture_storage_loan(k, c, ts, lid)? {
             continue
         }
-        sadd(&mut k.fiber_stored, lid)?
+        sadd_loan(&mut k.fiber_stored, lid)?
         let l = loan(k, lid)?
         let pn = pname(k, c, ts, ds, l.place)?
         let msg = ds.text("a fiber may not store a borrow of its closure's captures outside it")?
@@ -298,8 +301,8 @@ pub fn check_self_stores(
     while i < k.self_stores.len() {
         let lid = k.self_stores[i]
         i = i +% 1
-        if shas(k.self_reported.as_slice(), lid) { continue }
-        sadd(&mut k.self_reported, lid)?
+        if shas_loan(k.self_reported.as_slice(), lid) { continue }
+        sadd_loan(&mut k.self_reported, lid)?
         let l = loan(k, lid)?
         let pn = pname(k, c, ts, ds, l.place)?
         let owner = local_name(k, c, ds, l.place.local, "the reference")?
@@ -344,7 +347,7 @@ pub fn check_self_stores(
 }
 
 /// The parameters whose EXTERNAL pseudo-loans are among `hl`, appended.
-fn external_params(k: &Fc, hl: []u32, out: &mut List(u32)) Abort!void {
+fn external_params(k: &Fc, hl: []LoanId, out: &mut List(u32)) Abort!void {
     let start = out.len()
     for lid in hl {
         let l = loan(k, lid)?
@@ -364,7 +367,7 @@ fn external_params(k: &Fc, hl: []u32, out: &mut List(u32)) Abort!void {
 /// is its captures, D-096, D-099).  Takes a mark-free position: it only
 /// pushes.
 fn param_text(k: &Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, pid: u32) Abort!void {
-    let loc = local_of(k, c, pid)?
+    let loc = local_of(k, c, cir.LocalId.try_from(pid)?)?
     var ty = loc.ty
     if ts.kind(ty) is Ty.Ref(p) {
         ty = p.to
@@ -447,10 +450,10 @@ pub fn check_returned_borrows(
     if k.f.frozen_result { return Ok() }
     let vty = otype(k, c, ts, v)?
     if not carries_loans(k, ts, vty)? { return Ok() }
-    var hl = List(u32).init(k.alloc)
+    var hl = List(LoanId).init(k.alloc)
     defer hl.deinit()
     operand_loans(k, c, ts, h, v, &mut hl)?
-    var bad = List(u32).init(k.alloc)
+    var bad = List(LoanId).init(k.alloc)
     defer bad.deinit()
     frame_loans(k, c, hl.as_slice(), &mut bad)?
     if bad.len() > 0 {
@@ -578,12 +581,14 @@ pub fn check_escaping_temps(
     h: []u64,
     span: ?Span,
 ) Abort!void {
-    var sink = List(u32).init(k.alloc)
+    var sink = List(LoanId).init(k.alloc)
     defer sink.deinit()
-    held(h, SINK, &mut sink)?
+    held(h, SINK_HOLDER, &mut sink)?
     for lid in sink.as_slice() {
         let l = loan(k, lid)?
-        if l.external() or c.has_deref(l.place) or shas(k.returned_bad.as_slice(), lid) { continue }
+        if l.external() or c.has_deref(l.place) or shas_loan(k.returned_bad.as_slice(), lid) {
+            continue
+        }
         let temp = match local_of(k, c, l.place.local)?.kind {
             LocalKind.Temp => true,
             _ => false,
