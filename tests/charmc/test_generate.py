@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -198,23 +199,64 @@ class SandboxTests(GenerateTest):
         pkg = self.app(generator=GENERATOR.replace(LET, '        let other = @embed_file("../../data/other.txt")\n' + LET))
         self.write("app/data/other.txt", "secret")
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed (exit status 1)", err)
-        self.assertIn("generator read `", err)
+        self.assertIn("error[D024]: generator `tables` failed: generator read `", err)
         self.assertIn("data/other.txt`, which is not in its inputs", err)
+        self.assertIn("--> src/tools/tables.charmi:", err)
+        self.assertNotIn("/work/app/", err)
         self.assertIn("= help: add it to `inputs` of the generator's `[[build.generate]]` in charmi.toml", err)
 
     def test_a_read_outside_the_package(self) -> None:
         pkg = self.app(generator=GENERATOR.replace(LET, '        let other = @embed_file("/etc/passwd")\n' + LET))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed (exit status 1)", err)
-        self.assertIn("the `@embed_file` path `/etc/passwd` is absolute", err)
+        self.assertIn("error[D024]: generator `tables` failed: the `@embed_file` path `/etc/passwd` is absolute", err)
+        self.assertIn("--> src/tools/tables.charmi:", err)
+
+    def test_embed_dir_outside_the_inputs(self) -> None:
+        gen_src = (
+            "import std.build.gen\n"
+            "pub fn generate(comptime input: gen.GenInput) void {\n"
+            "    comptime {\n"
+            '        let d = @embed_dir("../../secret")\n'
+            '        gen.write("tables.charmi", gen.HEADER)\n'
+            "    }\n"
+            "}\n"
+        )
+        self.write("app/secret/key.txt", "secret")
+        pkg = self.app(generator=gen_src)
+        err = self.check_fails(pkg)
+        self.assertIn("error[D024]: generator `tables` failed: generator embedded the directory `secret`, but it may read only the files of its inputs", err)
 
     def test_the_step_limit(self) -> None:
         toml = TOML + "limit_steps = 2000000\n"
         pkg = self.app(toml, GENERATOR.replace(LET, "        var i: u64 = 0\n        while true { i = i +% 1 }\n" + LET))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed (exit status 1)", err)
-        self.assertIn("compile-time evaluation exceeded its quota of 2000000 backward branches and calls", err)
+        self.assertIn("error[D024]: generator `tables` failed: compile-time evaluation exceeded its quota of ", err)
+        self.assertIn("backward branches and calls", err)
+
+    def test_step_limit_is_shared_and_set_eval_quota_blocked(self) -> None:
+        toml = TOML + "limit_steps = 500\n"
+        gen_src = (
+            "import std.build.gen\n"
+            "fn work() u64 {\n"
+            "    @set_eval_quota(1000000)\n"
+            "    var s: u64 = 0\n"
+            "    var i: u64 = 0\n"
+            "    while i < 350 {\n"
+            "        s = s +% i\n"
+            "        i = i +% 1\n"
+            "    }\n"
+            "    s\n"
+            "}\n"
+            "pub fn generate(comptime input: gen.GenInput) void {\n"
+            "    let a = comptime { work() }\n"
+            "    let b = comptime { work() }\n"
+            '    comptime { gen.write("tables.charmi", "pub const X: u64 = 1\\n") }\n'
+            "}\n"
+        )
+        pkg = self.app(toml, gen_src)
+        err = self.check_fails(pkg)
+        self.assertIn("error[D024]: generator `tables` failed:", err)
+        self.assertIn("exceeded its quota", err)
 
     def test_the_environment_is_empty(self) -> None:
         # A generator's compile gets HOME, PATH and the cache variables only: a variable of the user's
@@ -231,6 +273,12 @@ class ErrorTests(GenerateTest):
         self.assertIn("error[D024]: generator `tables` failed: the table is empty", err)
         self.assertIn("= help: fix the generator or its inputs", err)
 
+    def test_read_typo_lists_declared_inputs(self) -> None:
+        pkg = self.app(generator=GENERATOR.replace('"data/names.csv"', '"data/typo.csv"'))
+        err = self.check_fails(pkg)
+        self.assertIn("data/typo.csv", err)
+        self.assertIn("data/names.csv", err)
+
     def test_no_output(self) -> None:
         pkg = self.app(generator="import std.build.gen\n\npub fn generate(comptime input: gen.GenInput) void {\n    comptime { }\n}\n")
         err = self.check_fails(pkg)
@@ -241,6 +289,12 @@ class ErrorTests(GenerateTest):
         pkg = self.app(generator=GENERATOR.replace('"tables.charmi"', '"../tables.charmi"'))
         err = self.check_fails(pkg)
         self.assertIn("`../tables.charmi` is not a valid output name: an output is one file name, not a path", err)
+
+    def test_output_clash_and_reserved_name(self) -> None:
+        pkg = self.app(generator=GENERATOR.replace('"tables.charmi"', '"_run.charmi"'))
+        self.assertIn("is not a valid output name", self.check_fails(pkg))
+        pkg2 = self.app(generator=GENERATOR.replace('"tables.charmi"', '"main.charmi"'))
+        self.assertIn("which clashes with `src/main.charmi`", self.check_fails(pkg2))
 
     def test_an_input_pattern_that_matches_nothing(self) -> None:
         pkg = self.app(TOML.replace("data/*.csv", "data/*.tsv"))
@@ -256,8 +310,8 @@ class ErrorTests(GenerateTest):
     def test_the_module_is_missing(self) -> None:
         pkg = self.app(TOML.replace("tools.tables", "tools.nothing"))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed (exit status 1)", err)
-        self.assertIn("cannot find module `tools.nothing`", err)
+        self.assertIn("error[D024]: generator `tables` failed: cannot find module `tools.nothing`", err)
+        self.assertIn("--> target/gen/tables/", err)
 
     def test_an_unknown_key(self) -> None:
         pkg = self.app(TOML + "input = []\n")
@@ -272,6 +326,202 @@ class ErrorTests(GenerateTest):
         err = self.check_fails(pkg)
         self.assertIn("`build.generate.name` in `charmi.toml` is not accepted", err)
         self.assertIn("a generator's name is its directory below `target/gen/`", err)
+        pkg_mod = self.app(TOML.replace('"tools.tables"', '"tools..tables"'))
+        self.assertIn("error[D004]: `build.generate.module`", self.check_fails(pkg_mod))
+        pkg_dup = self.app(TOML + '\n[[build.generate]]\nname = "tables"\nmodule = "tools.tables"\ninputs = ["data/*.csv"]\n')
+        err_dup = self.check_fails(pkg_dup)
+        self.assertIn("error[D004]: `build.generate`", err_dup)
+        self.assertIn("repeats generator `tables`", err_dup)
+
+
+class ReviewRegressionTests(GenerateTest):
+    def test_adding_or_removing_a_matching_input_reruns_generator(self) -> None:
+        gen_src = (
+            "import std.build.gen\n"
+            "import std.meta.text\n"
+            "pub fn generate(comptime input: gen.GenInput) void {\n"
+            "    comptime {\n"
+            '        let n = input.files.len\n'
+            '        gen.write("tables.charmi", text.fmt("pub const COUNT: usize = {}\\n", n))\n'
+            "    }\n"
+            "}\n"
+        )
+        main_src = (
+            "import std.io\n"
+            "import std.str.fmt\n"
+            "import tables\n"
+            "pub fn main(env: Env) !void {\n"
+            "    errdefer env.finish()\n"
+            "    var out = env.stdout()\n"
+            '    fmt("{}\\n", tables.COUNT).write_to(dyn io.Writer(&mut out))?\n'
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n"
+        )
+        pkg = self.app(generator=gen_src)
+        self.write("app/src/main.charmi", main_src)
+        self.assertEqual(self.run_ok(pkg), "1\n")
+        self.assertEqual(self.counters().get("gen_runs"), 1)
+
+        # Adding a file matched by `data/*.csv` must invalidate the replayed build and rerun.
+        extra = os.path.join(self.work, "app/data/extra.csv")
+        self.write("app/data/extra.csv", "beta,2\n")
+        self.assertEqual(self.run_ok(pkg), "2\n")
+        self.assertEqual(self.counters().get("gen_runs"), 1)
+
+        # A second run with no changes hits both build and gen caches.
+        self.assertEqual(self.run_ok(pkg), "2\n")
+        self.assertIsNone(self.counters().get("gen_runs"))
+
+        # Removing the added file must also invalidate the build and return to the original output
+        # (hitting the Run 1 `gen` cache entry rather than the stale Run 2 `build` entry).
+        os.remove(extra)
+        self.assertEqual(self.run_ok(pkg), "1\n")
+        c = self.counters()
+        self.assertEqual(c.get("build_misses"), 1)
+        self.assertEqual(c.get("gen_hits"), 1)
+
+    def test_ergonomics_helpers_header_line_and_part(self) -> None:
+        gen_src = (
+            "import std.build.gen\n"
+            "import std.meta.text\n"
+            "pub fn generate(comptime input: gen.GenInput) void {\n"
+            "    comptime {\n"
+            '        let raw = input.read("data/names.csv")\n'
+            "        var out = gen.HEADER\n"
+            "        for i in 0..gen.line_count(raw) {\n"
+            "            let row = gen.line(raw, i)\n"
+            "            if row.len == 0 { continue }\n"
+            '            let k = gen.part(row, 44, 0)\n'
+            '            let v = gen.part(row, 44, 1)\n'
+            '            let kl = text.concat(text.fmt("pub const K_{}: ", i), text.fmt("[]u8 = \\"{}\\"\\n", k))\n'
+            '            let vl = text.concat(text.fmt("pub const V_{}: ", i), text.fmt("[]u8 = \\"{}\\"\\n", v))\n'
+            '            out = text.concat(out, text.concat(kl, vl))\n'
+            "        }\n"
+            '        gen.write("tables.charmi", out)\n'
+            "    }\n"
+            "}\n"
+        )
+        main_src = (
+            "import tables\n"
+            "pub fn main(env: Env) !void {\n"
+            "    errdefer env.finish()\n"
+            "    var out = env.stdout()\n"
+            "    out.print(tables.K_0)?\n"
+            '    out.print(":")?\n'
+            "    out.print(tables.V_1)?\n"
+            '    out.print("\\n")?\n'
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n"
+        )
+        pkg = self.app(generator=gen_src)
+        self.write("app/data/names.csv", "alpha,10\nbeta,20\n\n")
+        self.write("app/src/main.charmi", main_src)
+        self.assertEqual(self.run_ok(pkg), "alpha:20\n")
+        with open(os.path.join(pkg, "target", "gen", "tables", "tables.charmi"), encoding="utf-8") as f:
+            self.assertTrue(f.read().startswith("// Generated at build time by a `[[build.generate]]`"))
+
+    def test_failed_rerun_clears_stale_outputs_and_symlink_dir(self) -> None:
+        pkg = self.app()
+        self.assertEqual(self.run_ok(pkg), "alpha\n")
+        out_file = os.path.join(pkg, "target", "gen", "tables", "tables.charmi")
+        self.assertTrue(os.path.exists(out_file))
+
+        # Break the generator: stale generated outputs must be cleared.
+        self.write(
+            "app/src/tools/tables.charmi",
+            GENERATOR.replace(LET, '        gen.fail("broken")\n' + LET),
+        )
+        err = self.check_fails(pkg)
+        self.assertIn("broken", err)
+        self.assertFalse(os.path.exists(out_file), "stale generated output remained after failure")
+
+        # Restore working generator and replace target/gen/tables with a symlink to an outside directory.
+        self.write("app/src/tools/tables.charmi", GENERATOR)
+        outside = os.path.join(self.tmp, "outside-secret")
+        os.makedirs(outside, exist_ok=True)
+        gdir = os.path.join(pkg, "target", "gen", "tables")
+        shutil.rmtree(gdir, ignore_errors=True)
+        os.symlink(outside, gdir)
+        self.assertEqual(self.run_ok(pkg), "alpha\n")
+        self.assertFalse(os.path.exists(os.path.join(outside, "tables.charmi")), "wrote through symlink")
+
+    def test_dependency_generator_and_c_sources_are_isolated_and_cached(self) -> None:
+        self.write(
+            "dep/charmi.toml",
+            '[package]\nname = "dep"\nversion = "0.1.0"\n'
+            '[build]\n'
+            'c_sources = ["c/*.c"]\n'
+            '[[build.generate]]\n'
+            'name = "depgen"\n'
+            'module = "gen.make"\n'
+            'inputs = ["data/*.txt"]\n',
+        )
+        self.write("dep/c/helper.c", "int dep_c(void) { return 40; }\n")
+        self.write("dep/data/val.txt", "2\n")
+        self.write(
+            "dep/src/gen/make.charmi",
+            'import std.build.gen\n'
+            'import std.meta.text\n'
+            'pub fn generate(comptime input: gen.GenInput) void {\n'
+            '    comptime {\n'
+            '        let raw = input.read("data/val.txt")\n'
+            '        let v = gen.line(raw, 0)\n'
+            '        gen.write("dep_tbl.charmi", text.fmt("pub const V: i32 = {}\\n", v))\n'
+            '    }\n'
+            '}\n',
+        )
+        self.write(
+            "dep/src/main.charmi",
+            'import dep_tbl\n'
+            'extern "c" {\n'
+            '    fn dep_c() i32\n'
+            '}\n'
+            'pub fn val() i32 { dep_tbl.V +% unsafe { dep_c() } }\n',
+        )
+        toml = (
+            '[package]\nname = "app"\nversion = "0.1.0"\n'
+            '[dependencies]\ndep = { path = "../dep" }\n'
+            '[[build.generate]]\n'
+            'name = "tables"\n'
+            'module = "tools.tables"\n'
+            'inputs = ["data/*.csv"]\n'
+        )
+        main_src = (
+            "import std.io\n"
+            "import std.str.fmt\n"
+            "import dep.main as dm\n"
+            "import tables\n"
+            "pub fn main(env: Env) !void {\n"
+            "    errdefer env.finish()\n"
+            "    var out = env.stdout()\n"
+            '    fmt("{}:{}\\n", tables.NAMES, dm.val()).write_to(dyn io.Writer(&mut out))?\n'
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n"
+        )
+        pkg = self.app(toml=toml)
+        self.write("app/src/main.charmi", main_src)
+        self.assertEqual(self.run_ok(pkg), "alpha:42\n")
+        self.assertEqual(self.counters().get("gen_runs"), 2)
+
+        # Warm rebuild with no changes runs 0 generators and hits cache.
+        self.assertEqual(self.run_ok(pkg), "alpha:42\n")
+        self.assertIsNone(self.counters().get("gen_runs"))
+
+        # Dependency generator attempting to declare an input outside dep fails with D024.
+        self.write("app/secret.txt", "nope")
+        self.write(
+            "dep/charmi.toml",
+            '[package]\nname = "dep"\nversion = "0.1.0"\n'
+            '[[build.generate]]\n'
+            'name = "depgen"\n'
+            'module = "gen.make"\n'
+            'inputs = ["../app/secret.txt"]\n',
+        )
+        err = self.check_fails(pkg)
+        self.assertIn("error[D024]: `../app/secret.txt`", err)
 
 
 if __name__ == "__main__":
