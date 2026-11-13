@@ -1035,7 +1035,8 @@ the primitives (docs/backlog.md "std.wire follow-ups": conditional fields).
 **Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
 text parser, Content-Length and chunked bodies, keep-alive: what std.wire does not cover), `examples/websocket` (the
-frame header's bit fields and three length forms as one custom codec, masking, a protocol switch from HTTP), and
+frame header's bit fields and three length forms as one custom codec, masking, a protocol switch from HTTP),
+`examples/protobuf` (wire format runtime, code generator, and demo on std.wire: varint kinds, ZigZag, little-endian fixed widths, length-delimited fields, unknown-field preservation), and
 `examples/minecraft`.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
 
 **Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` shows what a `Framing` cannot cut (a length inside the header) and keeps its own buffer.
