@@ -646,9 +646,9 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 
 ### 5.3 Indexing
 
-- `xs[i]` requires `i` proven in `[0, xs.len)` (`P005`). Proof sources: range analysis, or `i` having type `xs.Index`. `xs.get(i)` returns `?&T` and is always allowed.
-- `for x in xs`, `for (i, x) in xs.enumerate()`: `i` is in range by construction.
-- A `std.collections.List(T)` is indexed like its slice: `xs[i]` is `xs.as_slice()[i]`, and `xs.as_mut_slice()[i]` where it is written (`xs[i] = v`, `xs[i] += 1`) or borrowed `&mut` (D-1731).  `i < xs.len()` proves it: a call of an *accessor* (a method that only returns an integer field of its receiver, or a slice of that length, such as `len` and `as_slice`) is a copy of that field, and the fact lasts until the list may change (a `&mut` borrow of it, D-048, D-1730).  The list must be named (a local, field or dereference); a temporary list is T007.
+- `xs[i]` requires `i` proven in `[0, xs.len)` (`P005`). Proof sources: range analysis, `for i in 0..xs.len()`, `mem.index_of` (`@result_below`, so `if mem.index_of(T, s, x) is Some(k)` proves `s[k]`, `s[0..k]`, and `s[k + 1..s.len]`, D-1734/D-2220), or `i` having type `xs.Index`. `xs.get(i)` returns `?&T` and is always allowed.  Widening signed-to-unsigned `x as U` casts pass range analysis (`P008`) when `x >= 0` is proven (D-1733).
+- `for x in xs`, `for (i, x) in xs.enumerate()` (on arrays, slices, and named `std.collections.List`s, D-1732): `i` is in range by construction.
+- A `std.collections.List(T)` is indexed like its slice: `xs[i]` is `xs.as_slice()[i]`, and `xs.as_mut_slice()[i]` where it is written (`xs[i] = v`, `xs[i] += 1`) or borrowed `&mut` (D-1731).  `i < xs.len()` proves it: a call of an *accessor* (a method that only returns a field path of its receiver — including through a by-value receiver or a bounded chain of wrapper accessors — or a slice of that length, such as `List.len`, `List.as_slice`, `Deque.len`, `Str.len`, `Str.as_bytes`, `String.len`, and `String.as_bytes`) is a copy of that underlying field, and the fact lasts until the container may change (a `&mut` borrow of it, D-048, D-1730).  The container must be named (a local, field or dereference); a temporary list is T007.
 
 ```charmi
 fn total(xs: &List(u32)) u32 {
