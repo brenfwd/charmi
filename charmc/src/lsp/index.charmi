@@ -33,7 +33,7 @@ import diagnostics.Span
 import diagnostics.Text
 import hir
 import ids.ModId
-import ids.NO_MODULE
+
 import lsp.analysis.Analysis
 import resolve
 import sema.run
@@ -362,7 +362,7 @@ pub const Index = linear struct {
     exts: List(u32),
     /// The document's source file and its module (ModId; NONE: none).
     pub file: u32,
-    pub module: ModId,
+    pub module: ?ModId,
     owner: u32,
     /// The fn def whose body is being walked (NONE: none).
     cur_fn: u32,
@@ -399,7 +399,7 @@ pub const Index = linear struct {
             pipe: NONE,
             exts: List(u32).init(alloc),
             file: NONE,
-            module: NO_MODULE,
+            module: None,
             owner: NONE,
             cur_fn: NONE,
             has_hir: false,
@@ -1204,7 +1204,7 @@ fn declare_import(
     }
     // What resolve bound the name to in this module.
     var target = NONE
-    if ix.module != NO_MODULE and scope_lookup(an, ix.module, nm) is Some(sid) {
+    if ix.module is Some(im) and scope_lookup(an, im, nm) is Some(sid) {
         target = symbol_def(ix, an, sid, 0)?
     }
     let id = mk(ix, an, K_IMPORT, nm, ns, node.i, parent, Some(whole), false)?
@@ -1401,7 +1401,7 @@ fn ext_member(
 
 // The def of a module (its file's start): kind module.
 fn module_def(ix: &mut Index, an: &Analysis, m: ModId) Abort!u32 {
-    if m == ix.module { return Ok(NONE) }
+    if Some(m) == ix.module { return Ok(NONE) }
     let ms = *(an.res.scope.module(m) ?? return Ok(NONE))
     let sp = span_of(&an.res.ast, ms.module.i) ?? return Ok(NONE)
     let mp = an.ds.get_text(ms.module_path)
@@ -1438,7 +1438,10 @@ pub fn is_method_decl(an: &Analysis, decl: ast.NodeId) bool {
 fn symbol_def(ix: &mut Index, an: &Analysis, sid: u32, depth: u32) Abort!u32 {
     let s = *(an.res.scope.sym(sid) ?? return Ok(NONE))
     match s.kind {
-        resolve.SymKind.Import(im) => return module_def(ix, an, im.target),
+        resolve.SymKind.Import(im) => match im.target {
+            Some(tm) => return module_def(ix, an, tm),
+            None => return Ok(NONE),
+        },
         resolve.SymKind.ItemImport(ii) => {
             if ii.target == NONE or depth > 8 { return Ok(NONE) }
             return symbol_def(ix, an, ii.target, depth +% 1)
@@ -1497,36 +1500,35 @@ fn symbol_def(ix: &mut Index, an: &Analysis, sid: u32, depth: u32) Abort!u32 {
     Ok(d)
 }
 
-// The module a path expression names (`util`, `m.sub`), or NONE.
+// The module a path expression names (`util`, `m.sub`), or None.
 @recursive(max_depth = 64)
-fn module_of_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!ModId {
+fn module_of_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!?ModId {
     let x = unparen(&an.res.ast, e)
-    let n = *(node_of(&an.res.ast, x) ?? return Ok(NO_MODULE))
+    let n = *(node_of(&an.res.ast, x) ?? return Ok(None))
     match n.kind {
         Kind.Name(nm) => {
             let s = sym_name(an, nm.ident)
-            if lookup_scope(ix, s) != NONE { return Ok(NO_MODULE) }  // a local shadows the module
-            if ix.module == NO_MODULE { return Ok(NO_MODULE) }
-            let sid = scope_lookup(an, ix.module, s) ?? return Ok(NO_MODULE)
-            let sym = *(an.res.scope.sym(sid) ?? return Ok(NO_MODULE))
+            if lookup_scope(ix, s) != NONE { return Ok(None) }  // a local shadows the module
+            let im = ix.module ?? return Ok(None)
+            let sid = scope_lookup(an, im, s) ?? return Ok(None)
+            let sym = *(an.res.scope.sym(sid) ?? return Ok(None))
             match sym.kind {
-                resolve.SymKind.Import(im) => Ok(im.target),
-                _ => Ok(NO_MODULE),
+                resolve.SymKind.Import(imp) => Ok(imp.target),
+                _ => Ok(None),
             }
         },
         Kind.Field(f) => {
-            let m = module_of_expr(ix, an, f.base.i)?
-            if m != NO_MODULE {
-                let sid = an.res.scope.lookup(m, sym_name(an, f.name)) ?? return Ok(NO_MODULE)
-                let sym = *(an.res.scope.sym(sid) ?? return Ok(NO_MODULE))
+            if module_of_expr(ix, an, f.base.i)? is Some(m) {
+                let sid = an.res.scope.lookup(m, sym_name(an, f.name)) ?? return Ok(None)
+                let sym = *(an.res.scope.sym(sid) ?? return Ok(None))
                 match sym.kind {
                     resolve.SymKind.Import(im) => return Ok(im.target),
-                    _ => return Ok(NO_MODULE),
+                    _ => return Ok(None),
                 }
             }
             // `std.meta` after `import std.meta`: the full module path names the
             // module when its first segment is not bound (D-178).
-            if ix.module == NO_MODULE { return Ok(NO_MODULE) }
+            let im = ix.module ?? return Ok(None)
             var segs = List([]u8).init(ix.pool.alloc)
             defer segs.deinit()
             var cur = x
@@ -1548,11 +1550,11 @@ fn module_of_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!ModId {
                 }
                 hops = hops +% 1
             }
-            var found = NO_MODULE
+            var found: ?ModId = None
             if has_root {
                 let ss = segs.as_slice()
                 let rn: []u8 = match ss.get(ss.len -% 1) { Some(r) => *r, None => "" }
-                if lookup_scope(ix, rn) == NONE and scope_lookup(an, ix.module, rn).is_none() {
+                if lookup_scope(ix, rn) == NONE and scope_lookup(an, im, rn).is_none() {
                     var path = List(u8).init(ix.pool.alloc)
                     defer path.deinit()
                     var k = ss.len
@@ -1561,15 +1563,10 @@ fn module_of_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!ModId {
                         path.extend_from_slice(ss[k])?
                         if k > 0 { path.push(46)? }
                     }
-                    match resolve.import_by_path(
-                        &an.res.scope,
-                        &an.ds,
-                        ix.module,
-                        path.as_slice(),
-                    ) {
+                    match resolve.import_by_path(&an.res.scope, &an.ds, im, path.as_slice()) {
                         Some(sid) => match an.res.scope.sym(sid) {
                             Some(sym) => match sym.kind {
-                                resolve.SymKind.Import(im) => { found = im.target },
+                                resolve.SymKind.Import(imp) => { found = imp.target },
                                 _ => {},
                             },
                             None => {},
@@ -1580,7 +1577,7 @@ fn module_of_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!ModId {
             }
             Ok(found)
         },
-        _ => Ok(NO_MODULE),
+        _ => Ok(None),
     }
 }
 
@@ -1615,27 +1612,25 @@ fn resolve_name(ix: &mut Index, an: &Analysis, nm: []u8) Abort!u32 {
         }
         return Ok(m)
     }
-    if ix.module == NO_MODULE { return Ok(NONE) }
-    if scope_lookup(an, ix.module, nm) is Some(sid) {
+    let im = ix.module ?? return Ok(NONE)
+    if scope_lookup(an, im, nm) is Some(sid) {
         return symbol_def(ix, an, sid, 0)
     }
     // Single-item and on-demand imports (spec 7.6).
     var cands = List(u32).init(ix.pool.alloc)
     errdefer cands.deinit()
-    resolve.lookup_unqualified(&an.res.scope, &an.ds, ix.module, nm, &mut cands)?
+    resolve.lookup_unqualified(&an.res.scope, &an.ds, im, nm, &mut cands)?
     let one = if cands.len() == 1 { *(cands.get(0) ?? &NONE) } else { NONE }
     let none = cands.len() == 0
     cands.deinit()
     if one != NONE { return symbol_def(ix, an, one, 0) }
     if none and nm == "Env" {
         // The soft built-in `Env`: std.env's (phase 5f, D-255).
-        var m: u32 = 0
-        for ms in an.res.scope.mods.as_slice() {
+        for (m, ms) in an.res.scope.mods.iter() {
             if an.ds.get_text(ms.module_path) == "std.env" and
-                an.res.scope.lookup(ModId.from(m), "Env") is Some(sid) {
+                an.res.scope.lookup(m, "Env") is Some(sid) {
                 return symbol_def(ix, an, sid, 0)
             }
-            m = m +% 1
         }
     }
     Ok(NONE)
@@ -1975,21 +1970,21 @@ fn walk_params(
 /// part of a dotted name (`@json.field`: `json` the module, `field` its struct type).  `sp` is the attribute's span,
 /// from its `@`; the parts are written without spaces, so each part's span is its offset in `nm`.
 fn ref_annotation_name(ix: &mut Index, an: &Analysis, nm: []u8, sp: Span) Abort!void {
-    var module = NO_MODULE
+    var module: ?ModId = None
     var prev = NONE
     var start: usize = 0
     loop {
         let end = ast.name_part_end(nm, start)
         let part = nm.slice(start, end) ?? return Ok()
         var d = NONE
-        var next_module = NO_MODULE
+        var next_module: ?ModId = None
         if start == 0 {
             d = resolve_name(ix, an, part)?
-            if lookup_scope(ix, part) == NONE and ix.module != NO_MODULE {
-                next_module = import_target(an, scope_lookup(an, ix.module, part))
+            if lookup_scope(ix, part) == NONE and ix.module is Some(im) {
+                next_module = import_target(an, scope_lookup(an, im, part))
             }
-        } else if module != NO_MODULE {
-            let sid = an.res.scope.lookup(module, part)
+        } else if module is Some(m) {
+            let sid = an.res.scope.lookup(m, part)
             if sid is Some(x) { d = symbol_def(ix, an, x, 0)? }
             next_module = import_target(an, sid)
         } else if prev != NONE {
@@ -2005,13 +2000,13 @@ fn ref_annotation_name(ix: &mut Index, an: &Analysis, nm: []u8, sp: Span) Abort!
     Ok()
 }
 
-/// The module the symbol `sid` imports, or NONE.
-fn import_target(an: &Analysis, sid: ?u32) ModId {
-    let id = sid ?? return NO_MODULE
-    let sym = *(an.res.scope.sym(id) ?? return NO_MODULE)
+/// The module the symbol `sid` imports, or None.
+fn import_target(an: &Analysis, sid: ?u32) ?ModId {
+    let id = sid ?? return None
+    let sym = *(an.res.scope.sym(id) ?? return None)
     match sym.kind {
         resolve.SymKind.Import(im) => im.target,
-        _ => NO_MODULE,
+        _ => None,
     }
 }
 
@@ -2082,9 +2077,8 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
         },
         Kind.Field(f) => {
             walk_expr(ix, an, f.base.i)?
-            let m = module_of_expr(ix, an, f.base.i)?
             let nm = sym_name(an, f.name)
-            if m != NO_MODULE {
+            if module_of_expr(ix, an, f.base.i)? is Some(m) {
                 if an.res.scope.lookup(m, nm) is Some(sid) {
                     let d = symbol_def(ix, an, sid, 0)?
                     ref(ix, f.name_span, d, false)?
@@ -3116,8 +3110,7 @@ fn link_members(ix: &mut Index, an: &Analysis, ts: &types.Types) Abort!void {
     while si < ts.structs.len() {
         let st = &ts.structs[si]
         si = si +% 1
-        let sm = match st.module { Some(m) => m, None => NO_MODULE }
-        if sm != ix.module { continue }
+        if st.module != ix.module { continue }
         let d = named_type_def(ix, an, ts, st.name, st.module, false)?
         if d == NONE { continue }
         for f in st.fields.as_slice() {
@@ -3130,8 +3123,7 @@ fn link_members(ix: &mut Index, an: &Analysis, ts: &types.Types) Abort!void {
     while ei < ts.enums.len() {
         let en = &ts.enums[ei]
         ei = ei +% 1
-        let em = match en.module { Some(m) => m, None => NO_MODULE }
-        if em != ix.module { continue }
+        if en.module != ix.module { continue }
         let d = named_type_def(ix, an, ts, en.name, en.module, true)?
         if d == NONE { continue }
         for v in en.variants.as_slice() {
@@ -4095,7 +4087,7 @@ fn mark_layouts(ix: &mut Index, p: &mut sema.run.Program, a: &mut List(u8)) Abor
             Some(st) => (
                 (st.repr_c or st.packed or st.is_union) and
                     not st.constructed and
-                    (st.module ?? NO_MODULE) == ix.module,
+                    st.module == ix.module,
                 layout_word(st.is_union, st.packed),
                 st.name,
                 st.fields.len(),
