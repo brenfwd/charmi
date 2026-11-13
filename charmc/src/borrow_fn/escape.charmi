@@ -279,8 +279,13 @@ fn untrack_place(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, p: Place, any: b
     held(h, p.local, &mut hl)?
     for lid in hl.as_slice() {
         if not is_ext(k, lid) { continue }
-        sadd(&mut k.untracked, lid)?
-        if any and k.launder_now { sadd(&mut k.laundered, lid)? }
+        let launder = any and k.launder_now
+        if k.untrack_to_ret and not launder {
+            sadd(&mut k.untracked_ret, lid)?
+        } else {
+            sadd(&mut k.untracked, lid)?
+            if launder { sadd(&mut k.laundered, lid)? }
+        }
     }
     hl.deinit()
     Ok()
@@ -331,36 +336,45 @@ pub fn untrack_call_args(
 /// Summary mode: `a` copies a raw pointer into a temporary that `find_byte_ptrs`
 /// found harmless (read from memory, or passed on from another such local):
 /// no loan is lost by reading it (D-1722, D-2231).
-pub fn reads_into_byte_ptr(k: &Fc, a: &cir.Assign) bool {
+pub fn reads_into_byte_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
     if a.dest.proj.len != 0 or not shas(k.byte_ptrs.as_slice(), a.dest.local) { return false }
     // A root reads a projected place (`buf.ptr`); a flow passes on a whole local.
-    a.value is Rvalue.Use(_) or byte_ptr_source(&a.value).is_some()
+    a.value is Rvalue.Use(_) or byte_ptr_place(c, &a.value).is_some()
 }
 
-/// The local whose raw pointer `rv` passes on unchanged in kind: a copy
-/// (`q = p`), a pointer cast (`p as *u8`) or an optional (`Some(p)`);
-/// None for anything else.
-fn byte_ptr_source(rv: &Rvalue) ?u32 {
+/// Summary mode: `a` assigns into a raw pointer temporary whose only non-safe
+/// escape is `return` (`ret_ptrs`), so reading it reaches `result`, not `stored`.
+pub fn reads_into_ret_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
+    if a.dest.proj.len != 0 or not shas(k.ret_ptrs.as_slice(), a.dest.local) { return false }
+    a.value is Rvalue.Use(_) or byte_ptr_place(c, &a.value).is_some()
+}
+
+/// The place whose raw pointer `rv` passes on unchanged in kind: a copy
+/// (`q = p`), a pointer cast (`p as *u8`), pointer arithmetic (`p.add(i)`) or
+/// an optional (`Some(p)`); None for anything else.
+fn byte_ptr_place(c: &Cir, rv: &Rvalue) ?Place {
     let op = match *rv {
         Rvalue.Use(u) => u.operand,
         Rvalue.Cast(x) => x.operand,
         Rvalue.BitCast(x) => x.operand,
+        Rvalue.BinOp(b) => {
+            if c.eq(b.op, "ptr_add") or c.eq(b.op, "ptr_sub") { b.lhs } else { return None }
+        },
         Rvalue.MakeEnum(m) => m.payload ?? return None,
         _ => return None,
     }
-    let p = op_place(op) ?? return None
-    if p.proj.len == 0 { Some(p.local) } else { None }
+    op_place(op)
 }
 
 /// A raw-pointer temporary read from memory (`p = buf.ptr`) whose every use
 /// copies bytes through it (`mem.copy`, `mem.set` of a type holding no
-/// reference) or passes it to an `@noescape` extern parameter cannot carry
-/// `buf`'s loan anywhere: reading it is not an untracked flow (D-1722).
-/// A use that passes it on to another local (`Some(p)`, `p as *u8`, a copy
-/// into a `match` result) counts as harmless when that local is harmless in
-/// turn (the greatest set, found by removing the locals with another use;
-/// D-2231).  Fills `k.byte_ptrs`.  Every other use (a store, a call, an
-/// integer cast, a return) keeps the conservative rule.
+/// reference), constructs a slice/reference tracked by `forges` (`MakeSlice`,
+/// `&*p`, `&p[i]`), or passes it to an `@noescape` extern parameter cannot carry
+/// `buf`'s loan anywhere outside (`byte_ptrs`).  A use that passes it on to
+/// another local (`Some(p)`, `p as *u8`, `p.add(i)`, a copy into a `match`
+/// result) counts as harmless when that local is harmless in turn (the greatest
+/// set, found by removing the locals with another use; D-2231).  Fills
+/// `k.byte_ptrs` and, in summary mode, `k.ret_ptrs` (also allowing `return p`).
 fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     var cands = List(u32).init(k.alloc)
     defer cands.deinit()
@@ -371,6 +385,8 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     defer total.deinit()
     var safe = List(u32).init(k.alloc)
     defer safe.deinit()
+    var ret_safe = List(u32).init(k.alloc)
+    defer ret_safe.deinit()
     var defs = List(u32).init(k.alloc)
     defer defs.deinit()
     var oi: usize = 0
@@ -382,23 +398,36 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
             inst_uses_defs(c, &inst, &mut total, &mut defs)?
             match inst {
                 Inst.Assign(a) => {
-                    if a.dest.proj.len == 0 and
-                        a.value is Rvalue.Use(u) and
-                        op_place(u.operand) is Some(src) and
-                        src.proj.len > 0 and
-                        is_plain_raw_ptr(k, c, ts, a.dest)? {
-                        sadd(&mut cands, a.dest.local)?
-                    } else if a.dest.proj.len == 0 and
-                        byte_ptr_source(&a.value) is Some(from) and
-                        holds_byte_ptr(k, c, ts, a.dest)? {
-                        flows.push((from, a.dest.local))?
-                        sadd(&mut cands, a.dest.local)?
+                    if a.dest.proj.len == 0 and byte_ptr_place(c, &a.value) is Some(src) {
+                        if src.proj.len > 0 {
+                            if is_plain_raw_ptr(k, c, ts, a.dest)? and
+                                is_plain_raw_ptr(k, c, ts, src)? {
+                                sadd(&mut cands, a.dest.local)?
+                            }
+                        } else if holds_byte_ptr(k, c, ts, a.dest)? {
+                            flows.push((src.local, a.dest.local))?
+                            sadd(&mut cands, a.dest.local)?
+                        }
                     }
                     if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
                         plain_locals(c.op_list(x.args), &mut safe)?
+                    } else if a.value is Rvalue.MakeSlice(m) {
+                        plain_locals(&[m.ptr], &mut safe)?
+                    } else if a.value is Rvalue.Ref(r) and c.has_deref(r.place) {
+                        safe.push(r.place.local)?
+                    } else if a.value is Rvalue.IndexRef(x) {
+                        plain_locals(&[x.ptr], &mut safe)?
                     }
                 },
                 Inst.Call(call) => {
+                    if call.dest is Some(d) and
+                        d.proj.len == 0 and
+                        is_plain_raw_ptr(k, c, ts, d)? and
+                        callee_summary(k, c, &call) is Some(sm) and
+                        sm.known and
+                        sm.stored == 0 {
+                        sadd(&mut cands, d.local)?
+                    }
                     let promised = extern_promise(c, &call)
                     var i: usize = 0
                     for op in c.op_list(call.args) {
@@ -411,8 +440,27 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
             }
         }
         term_uses(&bb.term, &mut total)?
+        if k.summarizing and bb.term is Some(Terminator.Return(r)) and r.value is Some(v) {
+            plain_locals(&[v], &mut ret_safe)?
+        }
     }
-    total.sort_unstable()
+    if k.summarizing {
+        var ret_all = List(u32).init(k.alloc)
+        defer ret_all.deinit()
+        ret_all.extend_from_slice(safe.as_slice())?
+        ret_all.extend_from_slice(ret_safe.as_slice())?
+        total.sort_unstable()
+        ret_all.sort_unstable()
+        harmless_ptrs(
+            cands.as_slice(),
+            total.as_slice(),
+            ret_all.as_slice(),
+            flows.as_slice(),
+            &mut k.ret_ptrs,
+        )?
+    } else {
+        total.sort_unstable()
+    }
     safe.sort_unstable()
     harmless_ptrs(
         cands.as_slice(),
@@ -616,10 +664,10 @@ pub fn note_call_laundering(
     call: &cir.Call,
     sum: ?Summary,
 ) Abort!void {
-    let dest_carries = match call.dest {
+    let dest_tracks = match call.dest {
         Some(d) => {
             let dty = ptype(k, c, ts, d)?
-            carries_loans(k, ts, dty)?
+            carries_loans(k, ts, dty)? or reaches_raw(k, ts, dty)?
         },
         None => false,
     }
@@ -632,7 +680,7 @@ pub fn note_call_laundering(
             Some(sm) => ((sm.result & bit) != 0, (sm.laundered & bit) != 0),
             None => (false, false),
         }
-        if laundered or (returned and not dest_carries) {
+        if laundered or (returned and not dest_tracks) {
             k.launder_now = true
             untrack_place(k, c, ts, h, p, true)?
             k.launder_now = false
@@ -763,13 +811,14 @@ pub fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) A
     hl.deinit()
     let laundered = mask_of(k, c, k.laundered.as_slice())?
     var untracked = mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
+    let untracked_ret = mask_of(k, c, k.untracked_ret.as_slice())?
     // A made-up reference stored outside may point into any parameter.
     if forged_stored { untracked = untracked | ref_params_mask(k, c, ts)? }
     // `@escapes` reserves the right to keep the argument (D-1721).
     let reserved = k.f.escapes
     Ok(Summary {
         known: true,
-        result: result | untracked | reserved,
+        result: result | untracked | untracked_ret | reserved,
         stored: stored | untracked | reserved,
         fabricates: fabricates,
         laundered: laundered,
