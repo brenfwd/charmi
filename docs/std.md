@@ -839,7 +839,7 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `endian` | `.Big`, `.Little` | byte order of fixed-width integers and floats |
 | `varint` | `VarKind.LEB`, `VarKind.LEB_LENIENT`, or `VarKind { enc, overlong }` | the kind `@wire.field(.Varint)` fields and `.Varint` length prefixes use |
 | `bools` | `.Strict` (0 / 1, else `BadBool`), `.Nonzero` | how a `bool` byte decodes (encode writes 0 / 1) |
-| `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` fields without their own |
+| `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` / `.List` / `.Sub` fields without their own |
 | `max_len` | a `usize` | the limit of every length without its own `max` |
 
 **Representations** (each has a test in tests/run/wire_*.charmi):
@@ -875,7 +875,7 @@ A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves o
 other field type (an enum with payloads, a pointer), a parameter a kind does not take (`max` on an integer, `unit` on
 `.Bytes`, `item` outside `.List`, `max_bytes` on a fixed-width field), `@wire.since` on a field that is not `?T`, `.Rest`
 before the last field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path
-(one C011 each; its span is still inside std/wire.charmi, the instance note points at the user's call: docs/backlog.md
+(one C011 each; `@wire.since` / `@wire.until` on a non-`?T`, `.Rest` not last, and `dispatch` errors point at the user's field or packet, while field-kind errors still point inside `std/wire.charmi` with the instance note at the user's call: docs/backlog.md
 "std.wire follow-ups").
 
 **Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
@@ -920,7 +920,7 @@ a comptime string naming the part in errors):
 | `r.bytes(field, data, proto, prefix, max) Error![]u8` | `out.bytes(field, proto, prefix, max, b)` |
 | `r.str(field, data, proto, prefix, max, unit) Error![]u8` | `out.str(field, proto, prefix, max, unit, s)` |
 | | `out.mark() usize`, `out.prefix_from(field, proto, prefix, max_bytes: ?usize, start, max)` |
-| | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.clear()`, `out.into_list() List(u8)` |
+| | `out.as_slice()`, `out.len()`, `out.as_mut_slice()` (in-place transforms: a cipher), `out.truncate(start)`, `out.clear()`, `out.into_list() List(u8)` |
 | `wire.packet_id(P) i32` (a `@wire.packet` struct's id) | |
 
 (`max_bytes` of the `_capped` forms is a `usize`, 0 for none; `prefix_from` takes `?usize` like `Framing`.)
@@ -1019,7 +1019,7 @@ end_frame(MC, FRAME, &mut out, at)?
 ```
 
 A failed `encode` leaves what it wrote before the failure in `out`: take `let at = out.mark()` first and
-`out.buf.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@wire.since` /
+`out.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@wire.since` /
 `@wire.until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
 bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
 
