@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""10-second fail-fast preflight check for `./x preflight`, `ci.sh`, and `tools/coord/gate.sh` (decisions D-2480).
+
+Catches the three high-frequency invariant slips BEFORE spending 3–10 minutes on `-O2` compiler builds and 12-way CI:
+  1. Tracked files under `scratch/` (`git add -f scratch/...` leaks).
+  2. Formatting violations (`charmc fmt --check`) using an already-cached `charmc` binary (~6 s).
+  3. Frozen Wasm seed compatibility (`$STAGE1 check charmc/src/main.charmi --stdlib std`, D-1953) whenever `charmc/`
+     or `std/` changed without refreshing `bootstrap/charmc.wasm.gz` and the current tree does not yet have a cached
+     `wasm-head` build (~35 s instead of failing mid-gate).
+
+Stdlib only (`python3 -I tools/preflight.py`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc")
+SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/lexer", "charmc/src/parser", "charmc/src/ast", "charmc/src/fmt")
+
+
+def _git(*args: str, root: str = ROOT) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+
+
+def check_scratch_tracked(root: str = ROOT) -> list[str]:
+    """Return any tracked paths under `scratch/` (must be empty)."""
+    r = _git("ls-files", "scratch/*", "scratch/**", root=root)
+    if r.returncode != 0:
+        return []
+    return sorted({ln.strip() for ln in r.stdout.splitlines() if ln.strip()})
+
+
+def _newest_executable(patterns: list[str]) -> str:
+    candidates: list[tuple[float, str]] = []
+    for pat in patterns:
+        for p in glob.glob(pat):
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                try:
+                    candidates.append((os.path.getmtime(p), p))
+                except OSError:
+                    pass
+    if not candidates:
+        return ""
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
+    """Return `(charmc_path, is_current_tree)` for fast formatting checks, or `("", False)` on a cold machine."""
+    env_cc = os.environ.get("CHARMC", "")
+    if env_cc and os.path.isfile(env_cc) and os.access(env_cc, os.X_OK):
+        return env_cc, True
+
+    # Check if exact current tree's wasm-head binary is already built
+    try:
+        sys.path.insert(0, os.path.join(root, "scripts"))
+        import chain_hash  # noqa: E402
+        wh = chain_hash.wasm_head_hash(chain_hash.HEAD_LEVEL, root)
+        cache_base = os.environ.get("CHARMI_WASM_HEAD", "") or os.path.join(
+            os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"),
+            "charmi-chain", "wasm-head",
+        )
+        exact_wasm = os.path.join(cache_base, wh, "charmc")
+        if os.path.isfile(exact_wasm) and os.access(exact_wasm, os.X_OK):
+            return exact_wasm, True
+    except Exception:  # noqa: BLE001
+        pass
+
+    dev_cc = os.path.join(root, "build", "dev", "charmc")
+    if os.path.isfile(dev_cc) and os.access(dev_cc, os.X_OK):
+        return dev_cc, True
+
+    home = os.path.expanduser("~")
+    cached = _newest_executable([
+        os.path.join(root, "build", "bin", "charmc"),
+        os.path.join(root, "build", "wasm-bin", "*", "charmc"),
+        os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc"),
+        os.path.join(home, ".cache", "charmi-chain", "wasm-head", "*", "charmc"),
+        os.path.join(home, ".cache", "charmi-chain", "wasm-stage1", "*", "charmc"),
+    ])
+    return cached, False
+
+
+def find_stage1_compiler() -> str:
+    stage1_dir = os.environ.get("CHARMI_WASM_STAGE1_CACHE", "") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"),
+        "charmi-chain", "wasm-stage1",
+    )
+    return _newest_executable([os.path.join(stage1_dir, "*", "charmc")])
+
+
+def changed_files(base: str, root: str = ROOT) -> list[str]:
+    if not base:
+        r_mb = _git("merge-base", "HEAD", "origin/master", root=root)
+        base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+    paths: set[str] = set()
+    if base:
+        r = _git("diff", "--name-only", "--no-renames", base, root=root)
+        if r.returncode == 0:
+            paths.update(p for p in r.stdout.splitlines() if p)
+    else:
+        r = _git("status", "--porcelain", root=root)
+        if r.returncode == 0:
+            for ln in r.stdout.splitlines():
+                if len(ln) > 3:
+                    paths.add(ln[3:].strip())
+    r_untracked = _git("ls-files", "--others", "--exclude-standard", root=root)
+    if r_untracked.returncode == 0:
+        paths.update(p for p in r_untracked.stdout.splitlines() if p)
+    return sorted(paths)
+
+
+def run_preflight(
+    root: str = ROOT,
+    base: str = "",
+    skip_fmt: bool = False,
+    skip_seed: bool = False,
+    quiet: bool = False,
+) -> int:
+    t0 = time.monotonic()
+
+    # 1. Fail immediately if scratch/* is tracked in git index.
+    tracked_scratch = check_scratch_tracked(root)
+    if tracked_scratch:
+        print(
+            "preflight: FAIL: tracked files under scratch/ (remove with `git rm --cached "
+            + " ".join(tracked_scratch[:5]) + "`):",
+            file=sys.stderr,
+        )
+        for p in tracked_scratch:
+            print(f"  {p}", file=sys.stderr)
+        return 1
+
+    changed = changed_files(base, root)
+    cc, cc_is_current = find_cached_compiler(root)
+
+    # 2. Fast formatting check using cached compiler (~6s across repo).
+    if not skip_fmt and cc:
+        syntax_changed = any(p.startswith(SYNTAX_SENSITIVE_PREFIXES) for p in changed)
+        # If parser/lexer/fmt changed and our cached compiler predates this tree, check only charmc + std
+        # (which must stay in the frozen seed language anyway under D-1953); ci.sh's fmt stage checks corpus after build.
+        trees = ("std", "charmc") if (syntax_changed and not cc_is_current) else FMT_TREES
+        existing_trees = [t for t in trees if os.path.exists(os.path.join(root, t))]
+        if existing_trees:
+            r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root)
+            if r.returncode != 0:
+                print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
+                return 1
+
+    # 3. D-1953 frozen Wasm seed compatibility check when charmc/ or std/ changed without refreshing charmc.wasm.gz.
+    charmc_or_std_changed = any(p.startswith(("charmc/", "std/")) for p in changed)
+    seed_refreshed = "bootstrap/charmc.wasm.gz" in changed or "bootstrap/charmc.wasm.txt" in changed
+    if not skip_seed and charmc_or_std_changed and not seed_refreshed:
+        # Skip if exact wasm-head binary for this tree already exists in cache (already compiled by stage1!).
+        _, exact_built = find_cached_compiler(root)
+        # Note: dev/charmc counts as current for fmt, so check wasm-head specifically here:
+        exact_wasm_cached = False
+        try:
+            sys.path.insert(0, os.path.join(root, "scripts"))
+            import chain_hash  # noqa: E402
+            wh = chain_hash.wasm_head_hash(chain_hash.HEAD_LEVEL, root)
+            cache_base = os.environ.get("CHARMI_WASM_HEAD", "") or os.path.join(
+                os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"),
+                "charmi-chain", "wasm-head",
+            )
+            exact_wasm_cached = os.access(os.path.join(cache_base, wh, "charmc"), os.X_OK)
+        except Exception:  # noqa: BLE001
+            pass
+
+        stage1 = find_stage1_compiler()
+        if stage1 and not exact_wasm_cached:
+            if not quiet:
+                print(f"preflight: checking D-1953 wasm-seed compatibility with {stage1} ...")
+            r = subprocess.run(
+                [stage1, "check", "src/main.charmi", "--stdlib", os.path.join(root, "std")],
+                cwd=os.path.join(root, "charmc"),
+            )
+            if r.returncode != 0:
+                print(
+                    "preflight: FAIL: charmc/ or std/ uses a construct newer than the frozen Wasm seed "
+                    "(bootstrap/charmc.wasm.txt, D-1953); refresh the seed with `./x seed-step` or keep Phase A "
+                    "in the seed's language",
+                    file=sys.stderr,
+                )
+                return 1
+
+    if not quiet:
+        print(f"preflight: ok ({time.monotonic() - t0:.1f} s)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--root", default=ROOT, help="repository root")
+    ap.add_argument("--base", default="", help="base git revision to diff against")
+    ap.add_argument("--skip-fmt", action="store_true", help="skip fast fmt --check")
+    ap.add_argument("--skip-seed", "--skip-stage1", dest="skip_seed", action="store_true",
+                    help="skip wasm-stage1 seed compatibility check")
+    ap.add_argument("-q", "--quiet", action="store_true", help="print only errors")
+    a = ap.parse_args(argv)
+    return run_preflight(a.root, base=a.base, skip_fmt=a.skip_fmt, skip_seed=a.skip_seed, quiet=a.quiet)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

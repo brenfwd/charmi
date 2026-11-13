@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# One health-check pass for the charmi build host; appends one line to ~/.local/state/charmi-health.log
+# and sweeps stale (>60 min, no open fds) /tmp/charmi-ci.* and /tmp/claude-* directories via tools/doctor.py.
+S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$S/../.." && pwd)
+LOG=${LOG:-$HOME/.local/state/charmi-health.log}
+mkdir -p "$(dirname "$LOG")"
+now=$(date -Is)
+warn=()
+
+# Proactively clean leaked /tmp directories (>60m old, no open fds) before checking /tmp fullness.
+if [ -f "$ROOT/tools/doctor.py" ]; then
+    python3 -I "$ROOT/tools/doctor.py" --clean-tmp --min-age 60 >/dev/null 2>&1 || true
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user is-active -q charmi-rss-guard || { systemctl --user start charmi-rss-guard 2>/dev/null || true; warn+=("rss-guard was down: restarted"); }
+fi
+disk=$(df --output=pcent / | tail -1 | tr -d ' %')
+tmp=$(df --output=pcent /tmp | tail -1 | tr -d ' %')
+[ "$disk" -ge 90 ] && warn+=("disk / ${disk}%")
+[ "$tmp" -ge 85 ] && warn+=("/tmp ${tmp}%")
+avail=$(awk '/MemAvailable/{printf "%d", $2/1048576}' /proc/meminfo)
+[ "$avail" -lt 4 ] && warn+=("MemAvailable ${avail}G")
+if [ -r /proc/pressure/memory ]; then
+    psi=$(awk '/^full/{split($2,a,"="); print a[2]}' /proc/pressure/memory)
+    awk -v p="$psi" 'BEGIN{exit !(p>10)}' && warn+=("memory PSI full avg10=$psi")
+fi
+slice=$(systemctl --user show charmi.slice -p MemoryCurrent --value 2>/dev/null || echo 0)
+[[ "$slice" =~ ^[0-9]+$ ]] && sliceg=$((slice / 1073741824)) || sliceg=0
+ooms=$(journalctl -k --since "-15min" --no-pager 2>/dev/null | grep -c 'Out of memory: Killed\|Memory cgroup out of memory' || true)
+[ "${ooms:-0}" -gt 0 ] && warn+=("$ooms OOM kills in 15 min")
+gk=$(awk -v t="$(date -d '-15min' +%s)" '{ cmd="date -d " $1 " +%s"; cmd | getline s; close(cmd); if (s>=t) n++ } END{print n+0}' "$HOME/.local/state/charmi-rss-guard.log" 2>/dev/null || echo 0)
+[ "${gk:-0}" -gt 0 ] && warn+=("$gk rss-guard kills in 15 min")
+zomb=$(ps -eo stat= | grep -c '^Z' || true)
+[ "${zomb:-0}" -gt 0 ] && warn+=("$zomb zombies")
+hung=$(ps -eo pid=,etimes=,args= | awk '($3 ~ /qemu-(aarch64|x86|arm)/ && $2>1200) || ($3 ~ /ci\.sh/ && $2>2700) || ($3 ~ /\/(scratch|charmi-tmp|build)\// && $3 !~ /python|uv|charmi0/ && $2>900){print $1":"$3}' | cut -c1-80 | head -5)
+[ -n "$hung" ] && warn+=("long-running: $(echo "$hung" | tr '\n' ' ')")
+load=$(cut -d' ' -f1 /proc/loadavg)
+p=$HOME/.claude/projects/-home-user-source-charmi
+agents=$(find "$p" -path '*subagents*' -name '*.jsonl' -mmin -30 2>/dev/null | wc -l | tr -d ' ')
+st="ok"
+[ ${#warn[@]} -gt 0 ] && st="WARN"
+echo "$now $st disk ${disk}% tmp ${tmp}% avail ${avail}G charmi.slice ${sliceg}G load $load agents(30m) $agents${warn:+ | ${warn[*]}}" >> "$LOG"

@@ -32,12 +32,23 @@ KEEP = 16
 SCOPE = "systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
 
 
+def in_charmi_slice() -> bool:
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as f:
+            return "/charmi.slice/" in f.read()
+    except OSError:
+        return False
+
+
 def scope() -> list[str]:
     """Each build's memory-capped scope (CLAUDE.md), as scripts/bootstrap_chain.sh's: $CHARMI_BOOTSTRAP_SCOPE
-    (empty: none); none without systemd."""
+    (empty: none); idempotent when already inside charmi.slice; none without systemd."""
     s = os.environ.get("CHARMI_BOOTSTRAP_SCOPE")
     if s is None:
-        s = SCOPE if shutil.which("systemd-run") else ""
+        if in_charmi_slice() or not shutil.which("systemd-run"):
+            s = ""
+        else:
+            s = SCOPE
     return shlex.split(s)
 
 

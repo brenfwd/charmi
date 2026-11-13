@@ -1,11 +1,30 @@
 # Working in this repository
 
-## Memory safety for commands (mandatory)
+## `./x` developer & lane CLI and memory safety (mandatory)
 
-Run every command that compiles or runs Charmi code — `./ci.sh`, `tests/run_tests.py`,
-`examples/check.py`, any built `charmc` binary
-(`~/.cache/charmi-chain/wasm-head/<hash>/charmc`, `build/chain/head/<hash>/charmc`, bootstrap stages), `scripts/bootstrap.sh`, the unit and LSP
-test suites, and any probe, fuzzer or stress script — inside a memory-capped scope:
+Run every command that compiles or runs Charmi code through `./x` (or an explicit `charmi.slice` scope). On Linux with
+`systemd-run`, `./x` prepends `~/.local/bin:~/.bun/bin:~/.cargo/bin` to `PATH` and enters `charmi.slice` (`MemoryMax=8G`,
+`MemorySwapMax=2G`, `CPUWeight=1000`) **idempotently (never nesting)**; on macOS or non-systemd hosts it runs directly:
+
+```sh
+./x doctor                 # check LLVM 22, lld, wasmtime, optional tools, charmi.slice, and /tmp space
+./x check                  # ~8s type-check of charmc/src/main.charmi (no LLVM link, no slot)
+./x dev                    # ~90s -O0 build into build/dev/charmc (uses charmc-slot + lld)
+./x test [targets...]      # targeted unittest / run_tests.py (uses build/dev/charmc when present; quick tier if no args)
+./x fmt [--check] [paths]  # format Charmi trees (or check formatting)
+./x preflight              # ~10s fail-fast check: tracked scratch/*, fmt --check, and $STAGE1 seed compatibility
+./x regen                  # regenerate dump goldens, VS Code spec snapshots, and docs/decisions/unassigned/*.md
+./x seed-step              # 1-command Phase A -> Wasm seed refresh + Stage 1 cache warm + commit
+./x rebase                 # rebase onto origin/master auto-resolving goldens, logs, deleted docs/llm.md, and seed manifests
+./x gate [smoke|full]      # run pre-merge gate in two 8G scopes (affected CI + self-hosting bootstrap)
+./x land [auto|smoke|full] # gate and push to origin/master with optimistic rebase retry
+./x queue [lanes...]       # merge, gate, and auto-bisect a 1-4 lane micro-batch
+./x clean-wave [lanes...]  # archive STATE.md and delete verified-merged remote branches & worktrees
+./x run -- <command...>    # run any command inside PATH + idempotent charmi.slice 8G scope
+```
+
+If invoking `./ci.sh`, `tests/run_tests.py`, `examples/check.py`, `charmc`, `scripts/bootstrap.sh`, or any fuzzer/probe
+directly without `./x`, wrap it in the memory-capped scope:
 
 ```
 systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 -- <command>
@@ -19,18 +38,14 @@ the rss-guard and ended the session. With the shared slice, overcommit kills a b
 `CPUWeight=1000` (ten times the default) gives the run CPU priority over the user's heavy
 unrelated builds on the same host, so time budgets in the tests are not failed by them.
 
-Building HEAD's charmc through the wasm route (`tests/charmc/wasm_build.py`, D-1951: the checked-in wasm seed's
-stage 1, cached host-wide per seed in ~/.cache/charmi-chain/wasm-stage1, builds HEAD at -O2; the result is cached
-host-wide by the tree's hash in ~/.cache/charmi-chain/wasm-head, so a tree another worktree built costs nothing)
-takes nothing when any worktree on the host already built the same tree, about 2.5 minutes for a new tree (one
-build of HEAD), and about 11-13 minutes cold (once per seed and host: the interpreted stage 0 about 6.5 minutes,
-stage 1 2 minutes, then HEAD; measured 2026-11-11 at load 8-20),
-2.7-3.0 GB per step; wrap it in `charmc-slot` (`~/.local/bin/charmc-slot CMD`: at most 3 such builds at once; 8 parallel ones
-thrashed the slice on 2026-11-07).  The Python-rooted chain (`tests/charmc/build.py`: the seed tree's charmc, then
-each link of bootstrap/chain.txt, then the wasm seed's commit, then HEAD) is the audit path, run daily by
-tools/master_ci.sh.  For compile errors
-while editing charmc, run HEAD's charmc: `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi`
-(about 10 s and 1.4 GB, no LLVM link, no slot).
+Building HEAD's charmc through the wasm route (`tests/charmc/wasm_build.py`, D-1951, D-2482: the checked-in wasm seed's
+stage 1, cached host-wide per seed in `~/.cache/charmi-chain/wasm-stage1`, builds HEAD at -O2 with `lld` when present;
+Stage 0 uses `wasmtime` when on `PATH` and falls back to `bootstrap/wasm.c`; the result is cached host-wide in
+`~/.cache/charmi-chain/wasm-head`) takes nothing when cached, ~2 min for a new tree, and ~4 min cold with `wasmtime`
+(~11-13 min with the C interpreter fallback), 2.7-3.0 GB per step; wrap direct builds in `tools/coord/charmc-slot`
+(`~/.local/bin/charmc-slot CMD`: at most 3 at once).  The Python-rooted chain (`tests/charmc/build.py`) and interpreted
+Stage 0 are audited daily by `tools/master_ci.sh`.  For compile errors while editing charmc, run `./x check` (~8-10 s,
+1.4 GB, no LLVM link, no slot).
 
 `./ci.sh` runs its stages and test shards in parallel (the cross and charmc stages first; the charmc test compile
 holds two job tokens), then the performance stage alone; the full tier fits one `MemoryMax=8G` run (D-1479).
@@ -126,7 +141,7 @@ not only correct.  A slice that adds or changes one is not done until:
   fix.  Tests check the message text of the main errors.
 - **Compared with other languages.**  The design note says how Rust, Swift, Zig, F#/Ada (whichever are
   relevant) spell the same thing, and why Charmi's spelling is at least as easy.
-- **Taught.**  docs/llm.md and the spec get a short idiomatic example; the formatter and language server handle
+- **Taught.**  `docs/by-example/` and `docs/spec.md` get a short idiomatic example; the formatter and language server handle
   the new syntax (hover, completion) in the same slice.
 - **Reviewed for ergonomics.**  Slice reviews include an ergonomics reviewer who writes a small program with the
   feature from the docs alone and reports friction; friction findings are fixed or recorded in docs/backlog.md
@@ -148,13 +163,9 @@ reading their transcripts: the long-running lanes spent 85-97% of their wall tim
   means inside Monitor).  Meanwhile do independent work, or end your turn.  But do not over-correct: ending after
   every small step and leaving the rest "for the next agent" is also wrong.  End when the work is queued, done, or
   blocked on someone else.
-- **Cheap checks before the gate are fmt --check, the goldens and the targeted tests your change touches.**  Do not
+- **Cheap checks before the gate are `./x preflight` (`fmt --check`, tracked `scratch/*`, and `$STAGE1 check`), goldens (`./x regen` if needed), and `./x test <your-tests>`.**  Do not
   run `./ci.sh --quick` before queueing: the smoke gate runs that tier itself.
-- **Inner loop for charmc work: no HEAD build per edit.**  `tests/charmc/wasm_build.py` rebuilds HEAD (minutes).  Use `cd charmc && "$(uv run python tests/compiler.py)" check src/main.charmi` for compile errors
-  (seconds), and one -O0 compile of your tree with your previous build for a binary to test
-  (`cd charmc && $PREV build src/main.charmi -O0 -o ../build/dev/charmc $(uv run python tools/llvm_config.py --link
-  static)` inside the memory cap and `charmc-slot`), then `export CHARMC=$PWD/build/dev/charmc` so the tests use it
-  (tests/compiler.py).  The HEAD build is the gate's job.
+- **Inner loop for charmc work: no HEAD build per edit.**  `tests/charmc/wasm_build.py` rebuilds HEAD at -O2 (minutes).  Use `./x check` for compile errors (seconds), `./x dev` for one -O0 compile into `build/dev/charmc` (under `charmi.slice`, `charmc-slot`, and `lld`), and `./x test <targets>` (which automatically uses `build/dev/charmc` when built).  The -O2 HEAD build is the gate's job.
 - **Kill only processes you started** (record their PIDs).  Never `pkill -f <pattern>`: a broad pattern kills other
   lanes' work and the coordinator's own shell.  Never kill a gate you do not own.
 - **Never amend or edit a worktree whose gate is queued or running**: it voids the gate.
