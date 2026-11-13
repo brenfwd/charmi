@@ -1,0 +1,123 @@
+// Property fuzz tests for std.json and std.wire (phase 12j item 8).
+
+import std.collections.List
+import std.heap
+import std.io
+import std.json
+import std.str.String
+import std.testing
+import std.wire
+
+const RoundTag = enum { Alpha, Beta, Gamma }
+
+const JsonRecord = linear struct {
+    pub id: i32,
+    pub active: bool,
+    pub tag: RoundTag,
+    pub pair: (u16, u16),
+    pub name: String,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Self { id: _, active: _, tag: _, pair: _, name } = self
+        name.deinit()
+    }
+}
+
+const ROUND_PROTO: wire.Protocol = wire.Protocol {
+    endian: wire.Endian.Big,
+    varint: wire.VarKind.LEB_LENIENT,
+    bools: wire.Bools.Strict,
+    prefix: wire.Prefix.Varint,
+    max_len: 4096,
+}
+
+const WirePacket = struct {
+    @wire.field(.Varint) pub version: i32,
+    @wire.field(.Str, max = 128, unit = .Utf16) pub host: []u8,
+    pub port: u16,
+    pub counts: [3]u16,
+    pub ok: bool,
+}
+
+fuzz "std.json parse never panics" (raw: []u8) {
+    match json.parse(heap.page(), raw, json.ParseOptions.default()) {
+        Ok(d) => d.deinit(),
+        Err(_) => {},
+    }
+}
+
+fuzz "std.json encode decode roundtrips" (
+    id: i32,
+    active: bool,
+    tag: RoundTag,
+    pair: (u16, u16),
+    raw_name: []u8,
+) {
+    let alloc = heap.page()
+    var s = String.init(alloc)
+    var i: usize = 0
+    while i < raw_name.len and i < 48 {
+        let ch: u32 = (32 +% (raw_name[i] % 95)) as u32
+        if s.push_char(ch) is Err(e) {
+            s.deinit()
+            return Err(e)
+        }
+        i += 1
+    }
+    let orig = JsonRecord { id: id, active: active, tag: tag, pair: pair, name: s }
+    defer orig.deinit()
+    var lw = json.write.ListWriter.init(alloc)
+    defer lw.deinit()
+    var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+    json.encode(JsonRecord, &orig, &mut w)?
+    let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
+    defer doc.deinit()
+    let dec = json.decode(JsonRecord, alloc, doc.root())?
+    defer dec.deinit()
+    testing.expect_eq(i32, id, dec.id)?
+    testing.expect_eq(bool, active, dec.active)?
+    testing.expect(tag == dec.tag)?
+    testing.expect_eq(u16, pair.0, dec.pair.0)?
+    testing.expect_eq(u16, pair.1, dec.pair.1)?
+    testing.expect_eq([]u8, orig.name.as_bytes(), dec.name.as_bytes())?
+}
+
+fuzz "std.wire decode never panics" (raw: []u8) {
+    _ = wire.decode(ROUND_PROTO, WirePacket, raw)
+}
+
+fuzz "std.wire encode decode roundtrips" (
+    version: i32,
+    port: u16,
+    counts: [3]u16,
+    ok: bool,
+    raw_host: []u8,
+) {
+    let alloc = heap.page()
+    var host = List(u8).init(alloc)
+    defer host.deinit()
+    var i: usize = 0
+    while i < raw_host.len and i < 64 {
+        let ch: u8 = 65 +% (raw_host[i] % 26)
+        host.push(ch)?
+        i += 1
+    }
+    let pkt = WirePacket {
+        version: version,
+        host: host.as_slice(),
+        port: port,
+        counts: counts,
+        ok: ok,
+    }
+    var out = wire.Out.init(alloc)
+    defer out.deinit()
+    wire.encode(ROUND_PROTO, WirePacket, &pkt, &mut out)?
+    let got = wire.decode(ROUND_PROTO, WirePacket, out.as_slice())?
+    testing.expect_eq(i32, pkt.version, got.version)?
+    testing.expect_eq([]u8, pkt.host, got.host)?
+    testing.expect_eq(u16, pkt.port, got.port)?
+    testing.expect_eq([]u16, &pkt.counts, &got.counts)?
+    testing.expect_eq(bool, pkt.ok, got.ok)?
+}
