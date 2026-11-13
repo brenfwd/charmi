@@ -73,6 +73,7 @@ class Store(http.server.BaseHTTPRequestHandler):
 
     def _auth(self) -> None:
         self.server.seen.append((self.command, self.path, self.headers.get("Authorization")))
+        self.server.seen_headers.append((self.command, self.path, dict(self.headers)))
 
     def _overlap(self, kind: str) -> None:
         """Counts this request as in flight; while the server's ``gate[kind]``
@@ -96,6 +97,15 @@ class Store(http.server.BaseHTTPRequestHandler):
             self.server.inflight[kind] -= 1
 
     def do_GET(self) -> None:
+        if self.path == "/_link_hook":
+            s = self.server
+            s.link_entered.set()
+            s.obj_put_seen.wait(15)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
         self._overlap("GET")
         try:
             self._get()
@@ -104,6 +114,17 @@ class Store(http.server.BaseHTTPRequestHandler):
 
     def _get(self) -> None:
         self._auth()
+        if self.server.oversize:
+            self.send_response(200)
+            self.send_header("Content-Length", str(256 * 1024 * 1024 + 1))
+            self.end_headers()
+            return
+        if self.server.redirect_to:
+            self.send_response(302)
+            self.send_header("Location", self.server.redirect_to)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.server.fail:
             self.send_response(getattr(self.server, "fail_code", 500))
             self.end_headers()
@@ -113,8 +134,11 @@ class Store(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
+        declared = len(body)
+        if self.server.truncate_get:
+            declared = len(body) + 10
         self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(declared))
         self.end_headers()
         self.wfile.write(body)
 
@@ -136,6 +160,21 @@ class Store(http.server.BaseHTTPRequestHandler):
         self._auth()
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
+        s = self.server
+        with s.lock:
+            s.events.append(("start", self.path))
+        try:
+            self._store(body)
+        finally:
+            with s.lock:
+                s.events.append(("end", self.path))
+
+    def _store(self, body: bytes) -> None:
+        s = self.server
+        if s.overlap_link and "/obj/" in self.path:
+            s.obj_put_seen.set()
+            s.link_entered.wait(15)
+            s.released.append(s.link_entered.is_set() and s.obj_put_seen.is_set())
         if self.server.fail_put and self.server.fail_put in self.path:
             self.send_response(500)
             self.send_header("Content-Length", "0")
@@ -152,8 +191,17 @@ class Server:
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Store)
         self.httpd.blobs = {}
         self.httpd.seen = []
+        self.httpd.seen_headers = []
         self.httpd.fail = False
+        self.httpd.oversize = False
+        self.httpd.redirect_to = ""
+        self.httpd.truncate_get = False
         self.httpd.fail_put = ""
+        self.httpd.overlap_link = False
+        self.httpd.link_entered = threading.Event()
+        self.httpd.obj_put_seen = threading.Event()
+        self.httpd.released = []
+        self.httpd.events = []
         self.httpd.lock = threading.Lock()
         self.httpd.inflight = {"GET": 0, "PUT": 0}
         self.httpd.peak = {"GET": 0, "PUT": 0}
@@ -698,6 +746,34 @@ class HttpRemote(RemoteCase):
         blobs = self.server.httpd.blobs
         self.assertTrue(any("/obj/" in k for k in blobs) and any("/build/" in k for k in blobs), sorted(blobs))
 
+    def test_objects_upload_while_it_links(self) -> None:
+        # D-2440: the `obj` (and `check`) entries are sent while the link
+        # runs.  The linker wrapper calls `/_link_hook` (blocked until an
+        # `/obj/` PUT arrives) and the server holds `/obj/` PUT until
+        # `/_link_hook` has arrived: neither can finish unless they run at
+        # the same time.  The `build` entry (stored after the link) is a
+        # later batch.
+        real = shutil.which("clang") or shutil.which("cc") or "cc"
+        port = self.server.httpd.server_address[1]
+        wrapper = os.path.join(self.tmp, "linkcc.py")
+        with open(wrapper, "w", encoding="utf-8") as f:
+            f.write(
+                f"#!{sys.executable}\n"
+                "import os, sys, urllib.request\n"
+                "if any(a.endswith('out/app') for a in sys.argv[1:]):\n"
+                f"    urllib.request.urlopen('http://127.0.0.1:{port}/_link_hook', timeout=15).read()\n"
+                f"os.execv({real!r}, [{real!r}] + sys.argv[1:])\n"
+            )
+        os.chmod(wrapper, 0o755)
+        self.server.httpd.overlap_link = True
+        self.write_remote({"CC": wrapper})
+        self.assertTrue(self.server.httpd.released, self.server.httpd.events)
+        self.assertTrue(all(self.server.httpd.released), self.server.httpd.released)
+        ev = self.server.httpd.events
+        last_obj_end = max(i for i, (k, p) in enumerate(ev) if k == "end" and "/obj/" in p)
+        first_build = min(i for i, (k, p) in enumerate(ev) if k == "start" and "/build/" in p)
+        self.assertLess(last_obj_end, first_build, ev)
+
     def test_a_cold_build_asks_for_both_build_keys_side_by_side(self) -> None:
         # The build entry's two keys (the shared one and the one with the
         # command's spelling) are asked together: the first two GETs are
@@ -775,6 +851,67 @@ class HttpRemote(RemoteCase):
             p.stderr.decode(),
             f"warning: remote cache {self.url} unavailable (could not connect); continuing locally\n"
             "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
+
+    def test_headers_file_sends_custom_headers_and_is_hidden_from_programs(self) -> None:
+        hf = os.path.join(self.tmp, "headers.txt")
+        with open(hf, "w", encoding="utf-8") as f:
+            f.write("X-Cache-Role: ci-writer\nX-Custom-Key: topsecret\n")
+        self.write_remote({"CHARMI_REMOTE_CACHE_HEADERS": hf})
+        puts = [(m, hdrs) for m, _p, hdrs in self.server.httpd.seen_headers if m == "PUT"]
+        self.assertTrue(puts)
+        for _m, hdrs in puts:
+            low = {k.lower(): v for k, v in hdrs.items()}
+            self.assertEqual(low.get("x-cache-role"), "ci-writer")
+            self.assertEqual(low.get("x-custom-key"), "topsecret")
+        self.server.httpd.seen_headers.clear()
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_HEADERS": hf})
+        self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
+        gets = [(m, hdrs) for m, _p, hdrs in self.server.httpd.seen_headers if m == "GET"]
+        self.assertTrue(gets)
+        for _m, hdrs in gets:
+            low = {k.lower(): v for k, v in hdrs.items()}
+            self.assertEqual(low.get("x-custom-key"), "topsecret")
+        prog = os.path.join(self.tmp, "hdr_env.charmi")
+        with open(prog, "w", encoding="utf-8") as f:
+            f.write('extern "c" {\n    fn getenv(name: *u8) ?*u8\n    fn puts(s: *u8) i32\n}\n\n'
+                    'pub fn main() i32 {\n'
+                    '    let h = unsafe { getenv("CHARMI_REMOTE_CACHE_HEADERS".ptr) }\n'
+                    '    unsafe { puts(if h.is_some() { "hdrs: yes".ptr } else { "hdrs: no".ptr }) }\n'
+                    '    0\n}\n')
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_HEADERS": hf},
+                        ["run", prog])
+        self.assertEqual((p.returncode, p.stdout.decode()), (0, "hdrs: no\n"), p.stderr.decode())
+
+    def test_oversize_content_length_is_refused_without_downloading(self) -> None:
+        self.server.httpd.oversize = True
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache {self.url} unavailable (an entry is larger than the 256 MiB cap); "
+            "continuing locally\n"
+            "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
+
+    def test_redirect_is_not_followed(self) -> None:
+        target = Server()
+        self.addCleanup(target.stop)
+        self.server.httpd.redirect_to = target.url + "/elsewhere"
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_TOKEN": "s3cr3t"})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(
+            p.stderr.decode(),
+            f"warning: remote cache {self.url} unavailable (HTTP 302 (a redirect: redirects are not followed)); "
+            "continuing locally\n"
+            "  = help: check the URL in CHARMI_REMOTE_CACHE, or set CHARMI_NO_REMOTE_CACHE=1 to build without it\n")
+        self.assertEqual(target.httpd.seen, [])
+
+    def test_http_truncated_body_is_warning_and_miss(self) -> None:
+        self.write_remote()
+        self.server.httpd.truncate_get = True
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertIn(f"warning: remote cache {self.url} unavailable (", p.stderr.decode())
+        self.assertEqual(p.stderr.decode().count("warning:"), 1, p.stderr.decode())
 
 
 if __name__ == "__main__":
