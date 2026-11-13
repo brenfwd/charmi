@@ -852,12 +852,14 @@ fn link_accessor(
     if escaped(fr, local) or escaped(fr, dest.local) or local == dest.local { return Ok() }
     fr.tproj.clear()
     for p in c.proj_list(base) { fr.tproj.push(p)? }
-    var first = true
-    for p in c.proj_list(acc.path) {
-        if not (first and drop_deref) { fr.tproj.push(p)? }
-        first = false
+    var ai: u32 = 0
+    while ai < acc.proj_len {
+        let p = *(fr.acc_projs.get((acc.proj_start +% ai) as usize) ?? return Ok())
+        if not (ai == 0 and drop_deref) { fr.tproj.push(p)? }
+        ai = ai +% 1
     }
-    let fkey = key_of_tproj(fr, c, ts, local)? ?? return Ok()
+    var fkey = key_of_tproj(fr, c, ts, local)? ?? return Ok()
+    if acc.slice_field { fkey = kpush(fr, fkey, ranges.SLICE_LEN_CODE)? }
     let dk = key_of(fr, c, ts, dest)? ?? return Ok()
     let dkey = if acc.slice { kpush(fr, dk, ranges.SLICE_LEN_CODE)? } else { dk }
     let field = Place { local: local, key: fkey }
@@ -894,9 +896,15 @@ fn link_index_of(
     let pk = key_of_tproj(fr, c, ts, dest.local)? ?? return Ok()
     let ak = key_of(fr, c, ts, ap)? ?? return Ok()
     let lk = kpush(fr, ak, ranges.SLICE_LEN_CODE)?
-    let rk = rel_key(fr, pk, Place { local: ap.local, key: lk })?
+    let lp = Place { local: ap.local, key: lk }
+    let rk = rel_key(fr, pk, lp)?
     let ub = ranges.type_bounds(&mut fr.z, ts, types.USIZE)? ?? return Ok()
     set_val(fr, c, ts, s, dest.local, rk, Iv { lo: n0(1), hi: ub.hi })?
+    // `p < s.len <= s.len.hi`, so `p <= s.len.hi - 1 <= isize.MAX - 1`: `p + 1` will not overflow.
+    if lookup_p(fr, c, ts, s, lp)? is Some(lv) and nle(fr, n0(1), lv.hi) {
+        let hi = nsub(fr, lv.hi, n0(1))?
+        set_val(fr, c, ts, s, dest.local, pk, Iv { lo: n0(0), hi: hi })?
+    }
     Ok()
 }
 
@@ -926,6 +934,16 @@ fn borrow_for_accessor(
 
 /// `fid`'s `Accessor`, computed once per function.
 pub fn accessor_of(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Accessor {
+    accessor_of_in(0, fr, c, ts, fid)
+}
+
+fn accessor_of_in(
+    comptime depth: u32,
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    fid: cir.FnId,
+) Abort!Accessor {
     let slot = fid as usize
     if fr.accessor_known.get(slot) is Some(known) and *known {
         return Ok(*(fr.accessors.get(slot) ?? return Err(Abort.Internal)))
@@ -934,7 +952,7 @@ pub fn accessor_of(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Ac
         fr.accessor_known.push(false)?
         fr.accessors.push(NO_ACCESSOR)?
     }
-    let a = accessor_scan(fr, c, ts, fid)?
+    let a = accessor_scan(depth, fr, c, ts, fid)?
     let ka = fr.accessor_known.get_mut(slot) ?? return Err(Abort.Internal)
     *ka = true
     let aa = fr.accessors.get_mut(slot) ?? return Err(Abort.Internal)
@@ -942,11 +960,18 @@ pub fn accessor_of(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Ac
     Ok(a)
 }
 
-/// An accessor has one block that only computes into temporaries (no call,
-/// no write through a reference) and returns either an integer
-/// `(*param).f..` or a slice `make_slice p + 0, len (*param).f..` of a raw
-/// pointer `p`; `param` is a reference.
-fn accessor_scan(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Accessor {
+/// An accessor has one block that only computes into temporaries (no write
+/// through a reference) and returns either an integer/slice field of a
+/// parameter (`(*param).f..` or by-value `param.f..`), a slice
+/// `make_slice p + 0, len (*param).f..` of a raw pointer `p`, or the
+/// result of one nested accessor call on a parameter field.
+fn accessor_scan(
+    comptime depth: u32,
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    fid: cir.FnId,
+) Abort!Accessor {
     let f = *(c.func(fid) ?? return Ok(NO_ACCESSOR))
     if f.blocks.len != 1 { return Ok(NO_ACCESSOR) }
     let bb = *(c.block(&f, 0) ?? return Ok(NO_ACCESSOR))
@@ -954,19 +979,33 @@ fn accessor_scan(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Acce
         Some(cir.Terminator.Return(r)) => r.value ?? return Ok(NO_ACCESSOR),
         _ => return Ok(NO_ACCESSOR),
     }
+    var call_opt: ?cir.Call = None
     for inst in c.inst_list(&bb) {
         match inst {
-            cir.Inst.Assign(a) => if a.dest.proj.len != 0 { return Ok(NO_ACCESSOR) },
+            cir.Inst.Assign(a) => {
+                if a.dest.proj.len != 0 { return Ok(NO_ACCESSOR) }
+                let loc = c.local(&f, a.dest.local) ?? return Ok(NO_ACCESSOR)
+                if not (loc.kind is cir.LocalKind.Temp) { return Ok(NO_ACCESSOR) }
+            },
+            cir.Inst.Call(call) => {
+                if call_opt.is_some() { return Ok(NO_ACCESSOR) }
+                call_opt = Some(call)
+            },
             cir.Inst.StorageLive(_) => {},
             cir.Inst.StorageDead(_) => {},
             _ => return Ok(NO_ACCESSOR),
         }
     }
+    if call_opt is Some(call) {
+        return accessor_call(depth, fr, c, ts, &f, &bb, ret, call)
+    }
     let rv = single_def(c, &f, &bb, ret) ?? return Ok(NO_ACCESSOR)
     match rv {
-        // An integer: nothing the caller tracks can alias it.
+        // An integer or slice field: nothing the caller tracks can alias its length.
         cir.Rvalue.Use(u) => if is_int_type(ts, f.ret) {
-            Ok(field_path(c, ts, &f, u.operand, false)?)
+            field_path(fr, c, ts, &f, u.operand, false, false)
+        } else if is_slice(ts, f.ret) {
+            field_path(fr, c, ts, &f, u.operand, true, true)
         } else {
             Ok(NO_ACCESSOR)
         },
@@ -984,9 +1023,71 @@ fn accessor_scan(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId) Abort!Acce
                 Some(cir.Rvalue.Use(u)) => u.operand,
                 _ => m.len,
             }
-            Ok(field_path(c, ts, &f, len, true)?)
+            field_path(fr, c, ts, &f, len, true, false)
         },
         _ => Ok(NO_ACCESSOR),
+    }
+}
+
+/// One call to an inner accessor on `(*param).f..` or `param.f..`
+/// (e.g. `String.len` -> `self.bytes.len()`, `String.as_bytes` -> `self.bytes.as_slice()`).
+fn accessor_call(
+    comptime depth: u32,
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    bb: &cir.BasicBlock,
+    ret: cir.Operand,
+    call: cir.Call,
+) Abort!Accessor {
+    comptime if depth >= 4 {
+        return Ok(NO_ACCESSOR)
+    } else {
+        let cd = call.dest ?? return Ok(NO_ACCESSOR)
+        if cd.proj.len != 0 { return Ok(NO_ACCESSOR) }
+        let ret_ok = match ranges.op_place(ret) {
+            Some(rp) => if c.place_eq(rp, cd) and not (ret is cir.Operand.Const(_)) {
+                true
+            } else {
+                match single_def(c, f, bb, ret) {
+                    Some(cir.Rvalue.Use(u)) => match ranges.op_place(u.operand) {
+                        Some(up) => c.place_eq(up, cd) and not (u.operand is cir.Operand.Const(_)),
+                        None => false,
+                    },
+                    _ => false,
+                }
+            },
+            None => false,
+        }
+        if not ret_ok { return Ok(NO_ACCESSOR) }
+        let cir.Callee.Fn(inner_fid) = call.callee else { return Ok(NO_ACCESSOR) }
+        let inner = accessor_of_in(depth + 1, fr, c, ts, inner_fid)?
+        if not inner.found { return Ok(NO_ACCESSOR) }
+        let arg = *(c.op_list(call.args).get(inner.param as usize) ?? return Ok(NO_ACCESSOR))
+        if arg is cir.Operand.Const(_) { return Ok(NO_ACCESSOR) }
+        var base = ranges.op_place(arg) ?? return Ok(NO_ACCESSOR)
+        var drop_deref = false
+        match single_def(c, f, bb, arg) {
+            Some(cir.Rvalue.Ref(r)) => {
+                base = r.place
+                drop_deref = true
+            },
+            Some(cir.Rvalue.Use(u)) => if not (u.operand is cir.Operand.Const(_)) {
+                if ranges.op_place(u.operand) is Some(src) { base = src }
+            },
+            Some(_) => return Ok(NO_ACCESSOR),
+            None => {},
+        }
+        fr.tproj.clear()
+        for p in c.proj_list(base) { fr.tproj.push(p)? }
+        var i: u32 = 0
+        while i < inner.proj_len {
+            let p = *(fr.acc_projs.get((inner.proj_start +% i) as usize) ?? return Ok(NO_ACCESSOR))
+            if not (i == 0 and drop_deref and p is cir.Proj.Deref) { fr.tproj.push(p)? }
+            i = i +% 1
+        }
+        commit_accessor_tproj(fr, c, ts, f, base.local, inner.slice, inner.slice_field)
     }
 }
 
@@ -1007,29 +1108,62 @@ fn single_def(c: &Cir, f: &cir.Function, bb: &cir.BasicBlock, op: cir.Operand) ?
     out
 }
 
-/// `op` copies `(*param).f..` (fields only) of a reference parameter.
+/// `op` copies `(*param).f..` (or by-value `param.f..`) of a parameter.
 fn field_path(
+    fr: &mut Fr,
     c: &Cir,
     ts: &mut Types,
     f: &cir.Function,
     op: cir.Operand,
     slice: bool,
+    slice_field: bool,
 ) Abort!Accessor {
     let cir.Operand.Copy(p) = op else { return Ok(NO_ACCESSOR) }
-    let projs = c.proj_list(p)
-    if projs.len < 2 or not (projs[0] is cir.Proj.Deref) { return Ok(NO_ACCESSOR) }
-    var k: usize = 1
+    fr.tproj.clear()
+    for proj in c.proj_list(p) { fr.tproj.push(proj)? }
+    commit_accessor_tproj(fr, c, ts, f, p.local, slice, slice_field)
+}
+
+/// Checks that `fr.tproj` on `local` is `(*param).f..` (ref param) or
+/// `param.f..` (by-value param), records it in `fr.acc_projs`, and
+/// returns the `Accessor`.
+fn commit_accessor_tproj(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    local: u32,
+    slice: bool,
+    slice_field: bool,
+) Abort!Accessor {
+    let loc = c.local(f, local) ?? return Ok(NO_ACCESSOR)
+    if not (loc.kind is cir.LocalKind.Param) { return Ok(NO_ACCESSOR) }
+    let projs = fr.tproj.as_slice()
+    var k: usize = 0
+    if is_ref(ts, loc.ty) {
+        if projs.len < 2 or not (projs[0] is cir.Proj.Deref) { return Ok(NO_ACCESSOR) }
+        k = 1
+    } else if projs.len < 1 {
+        return Ok(NO_ACCESSOR)
+    }
     while k < projs.len {
         if not (projs[k] is cir.Proj.Field(_)) { return Ok(NO_ACCESSOR) }
         k = k +% 1
     }
-    let loc = c.local(f, p.local) ?? return Ok(NO_ACCESSOR)
-    if not (loc.kind is cir.LocalKind.Param) or not is_ref(ts, loc.ty) { return Ok(NO_ACCESSOR) }
     let params = c.params(f)
     var i: usize = 0
     while i < params.len {
-        if params[i] == p.local {
-            return Ok(Accessor { found: true, param: i.truncate(u32), path: p, slice: slice })
+        if params[i] == local {
+            let start = fr.acc_projs.len().truncate(u32)
+            for p in projs { fr.acc_projs.push(p)? }
+            return Ok(Accessor {
+                found: true,
+                param: i.truncate(u32),
+                proj_start: start,
+                proj_len: projs.len.truncate(u32),
+                slice: slice,
+                slice_field: slice_field,
+            })
         }
         i = i +% 1
     }
