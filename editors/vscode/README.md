@@ -93,10 +93,19 @@ language of this repository:
 
 ## Install
 
-There is no Marketplace release yet: install a `.vsix`. A prebuilt `.vsix`
-contains everything, including the bundled language server, so it works on a
-machine with no charmi at all (below). Building one needs this repository
-(Bun, uv, and the charmc this checkout builds).
+There is no Marketplace release yet: install a prebuilt `.vsix`. On every
+green `master` run, `tools/master_ci.sh` publishes one (with the bundled
+WebAssembly language server included, so it works on a machine with no
+`charmi` installed) to `~/.cache/charmi-tmp/master-ci/charmi-latest.vsix`
+(and per-commit `<sha>.vsix`):
+
+```sh
+code --install-extension ~/.cache/charmi-tmp/master-ci/charmi-latest.vsix
+```
+
+(or *Extensions: Install from VSIX...* in the command palette). Building a
+`.vsix` yourself needs this repository (Bun, uv, and the charmc this
+checkout builds).
 
 The server is chosen in this order (decisions D-1458, D-2110):
 
@@ -128,10 +137,9 @@ exactly as `tools/wasm_seed.py` builds the wasm seed, plus a copy of `std/`;
 about 3-6 minutes, it needs this checkout's charmc and the pinned WASI SDK,
 `uv run python tools/wasi_sdk.py`). For a quick package that reuses the checked-in
 seed instead (master's charmc as of `bootstrap/charmc.wasm.txt`'s commit):
-`cd ../.. && uv run python editors/vscode/scripts/bundle_server.py --from-seed`,
-then `bun run build && bunx @vscode/vsce package --no-dependencies --skip-license --allow-missing-repository`.
-(The seed serves only once it includes charmc's WASI fixes, decisions D-2113, i.e.
-after the next seed refresh; the script warns when the seed is older than the tree.)
+`cd ../.. && uv run python editors/vscode/scripts/bundle_server.py --from-seed`
+(or `bun run bundle-server:seed`), then `bun run build && bunx @vscode/vsce package --no-dependencies --skip-license --allow-missing-repository`.
+(The script warns when the seed is older than the tree.)
 
 ### Without a native charmi: the bundled server
 
@@ -139,22 +147,30 @@ When `charmi.server.command` is the default and no `charmi` is found (not on
 `PATH`, not in `~/.local/bin`, not built in the checkout), the extension runs
 its bundled server: charmc built for WebAssembly (`dist/server/charmc.wasm`,
 with its own copy of `std`), started by VS Code's own Node through Node's WASI
-support (`dist/wasm-host.js`); nothing else is installed. The status item reads
-*Charmi (bundled)* and its detail says "using bundled charmi X; install charmi
-for full speed and matching diagnostics"; a notification says so once.
+support (`dist/wasm-host.js`); nothing else is installed. On `vscode.dev` /
+`github.dev`, the browser entrypoint (`dist/web.js`) runs the same
+`dist/server/charmc.wasm` through `@vscode/wasm-wasi` (requires the
+*WebAssembly Execution Engine* extension, `ms-vscode.wasm-wasi-core`) with
+the workspace mounted at `/workspace` (or `/workspaces/<name>`) and the
+bundled `std` at `/std`. The status item reads
+*Charmi (bundled, check only)* and its detail says "using bundled charmi X;
+install charmi for full speed and matching diagnostics"; a notification says so
+once.
 
 The bundled server is check only (no LLVM in WebAssembly): diagnostics, hover,
 go to definition, completion, symbols, rename and formatting all work, but it is
 about 1.2-1.5x slower than a native `-O2` charmi (decisions D-2110), its
 diagnostics are those of the charmc the `.vsix` was built from (not of the
-compiler you build with), and the *Run test* / audit lenses type `charmc test` /
-`charmc audit` into a terminal, which needs a native charmi. Set
+compiler you build with), and the *Run test* / *Run bench* / audit lenses are
+labelled `(needs a native charmi)` because running tests and audits needs a
+native `charmi` in a terminal. Set
 `charmi.server.bundled` to `never` to turn it off (a missing charmi is then
 reported), or `always` to use it even when a native charmi is found. The
 version in the status item's detail is the commit the `.vsix` was built from;
-compare it with `charmi --version` when diagnostics differ. The host preopens
-the whole file system (the server reads files as you can, like a native one).
-Windows is untested: the host maps only the working directory's drive.
+compare it with `charmi --version` when diagnostics differ. On POSIX the host
+preopens `/`; on Windows it preopens every available drive (`C:\` at `/c`,
+`D:\` at `/d`, ...) and maps `file:///c%3A/...` / `file:///c:/...` URIs to and
+from `/c/...` (the server reads files as you can, like a native one).
 
 `bun run package` is the supported way to package: it builds
 `dist/extension.js` first and then runs `vsce package --no-dependencies

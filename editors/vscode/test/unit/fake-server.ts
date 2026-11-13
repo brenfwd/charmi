@@ -37,7 +37,12 @@ function handle(msg: { id?: number | string; method?: string; params?: any }): v
       send({
         id: msg.id,
         result: {
-          capabilities: { textDocumentSync: 1, documentFormattingProvider: true, documentRangeFormattingProvider: true },
+          capabilities: {
+            textDocumentSync: 1,
+            documentFormattingProvider: true,
+            documentRangeFormattingProvider: true,
+            codeLensProvider: { resolveProvider: false },
+          },
           serverInfo: { name: "fake-charmi-lsp", version: "0" },
         },
       });
@@ -66,6 +71,20 @@ function handle(msg: { id?: number | string; method?: string; params?: any }): v
         result: [{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: "formatted\n" }],
       });
       return;
+    case "textDocument/codeLens": {
+      const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+      send({
+        id: msg.id,
+        result: [
+          { range, command: { title: "Run test", command: "charmi.runTest", arguments: ["a.charmi", "t"] } },
+          { range, command: { title: "Run all tests", command: "charmi.runTests", arguments: ["a.charmi"] } },
+          { range, command: { title: "Run bench", command: "charmi.runBench", arguments: ["a.charmi", "b"] } },
+          { range, command: { title: "2 unsafe (1 macro-made)", command: "charmi.audit", arguments: ["a.charmi"] } },
+          { range, command: { title: "Other", command: "charmi.other" } },
+        ],
+      });
+      return;
+    }
     case "shutdown":
       send({ id: msg.id, result: null });
       return;

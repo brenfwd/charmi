@@ -24,8 +24,10 @@
 # Output, in ~/.cache/charmi-tmp/master-ci:
 #     <sha>.out       the summary: both tiers' tables and results, the bisect, the last line as in `latest`
 #     <sha>.main.log  ./ci.sh's whole output; <sha>.bs.log ./ci.sh --bootstrap's; <sha>.build.log the wasm route's
-#                     HEAD build; <sha>.audit.log the chain audit (below);
+#                     HEAD build; <sha>.audit.log the chain audit (below); <sha>.vsix / <sha>.vsix.log the
+#                     bundled VS Code extension artifact (when GREEN);
 #                     <sha>.bisect-<sha2>.log each bisect step
+#     charmi-latest.vsix  the newest GREEN commit's prebuilt VS Code extension (bundled wasm server)
 #     latest          `<sha> GREEN|RED <failing stages> [culprit <sha>]` of the newest finished run
 #     culprit         `<sha> <lane-or-author> <stage> <first failing test>` of the newest red run's bisect
 #     running         `<sha> <start time>` while a run is in progress
@@ -158,6 +160,17 @@ chain_audit() {
     echo "$day" > "$O/chain-audit.day"
 }
 
+# publish_vsix SHA: package the VS Code extension with the tree's bundled wasm server (D-2464).
+publish_vsix() {
+    command -v bun >/dev/null 2>&1 || return 0
+    # shellcheck disable=SC2086
+    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 1800 sh -c 'cd editors/vscode && rm -f charmi-*.vsix && bun install --frozen-lockfile && bun run package' \
+        > "$O/$1.vsix.log" 2>&1 || return 1
+    vsix=$(ls -1 editors/vscode/charmi-*.vsix 2>/dev/null | head -1)
+    [ -n "$vsix" ] && [ -f "$vsix" ] || return 1
+    cp -f "$vsix" "$O/$1.vsix" && cp -f "$vsix" "$O/charmi-latest.vsix.tmp" && mv -f "$O/charmi-latest.vsix.tmp" "$O/charmi-latest.vsix"
+}
+
 # failing LOG: the failing rows of ci.sh's table in LOG, as its stage names.
 failing() {
     # (the labels' stage names come from ci.sh itself: tools/affected.py --stage-of)
@@ -222,11 +235,17 @@ release_slots
 fail=$(echo $fail)
 
 bisect_note=""
+vsix_note=""
 culprit=""
 if [ -z "$fail" ]; then
     line="$sha GREEN"
     git -C "$R" tag -f green "$sha" > /dev/null && git -C "$R" push -q -f origin refs/tags/green \
         || bisect_note="WARN: the green tag was not pushed"
+    if publish_vsix "$sha"; then
+        [ -f "$O/$sha.vsix" ] && vsix_note="vsix: $O/$sha.vsix ($O/charmi-latest.vsix)"
+    else
+        bisect_note="${bisect_note:+$bisect_note; }WARN: vsix packaging failed (see $sha.vsix.log)"
+    fi
 else
     # The bisect: the commits after `green` on master's first-parent line, newest first.
     git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
@@ -282,6 +301,7 @@ fi
     grep -E '^(bootstrap|stage[23]|bootstrap_corpus)' "$O/$sha.bs.log" 2>/dev/null | tail -8
     grep -E '^irhash|IR keys' "$O/$sha.main.log" 2>/dev/null | tail -2
     grep '^chain-audit' "$O/$sha.audit.log" 2>/dev/null | tail -1
+    [ -z "$vsix_note" ] || echo "$vsix_note"
     [ -z "$culprit" ] || echo "culprit: $(cat "$O/culprit")"
     [ -z "$bisect_note" ] || echo "note: $bisect_note"
     echo "$line"
