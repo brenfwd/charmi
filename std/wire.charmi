@@ -1213,10 +1213,21 @@ fn count_units(s: []u8, comptime unit: Unit) ?usize {
 
 /// The output of `encode`: a growable buffer and the field being written
 /// (named by errors).  Linear through its `List`: `deinit` it.
+const BackRef = struct {
+    key_at: usize,
+    key_len: usize,
+    at: usize,
+}
+
 pub const Out = struct {
     pub mut buf: List(u8),
+    // The back-reference table (`remember` / `recall`) and the bytes of its keys.
+    refs: List(BackRef),
+    ref_keys: List(u8),
 
-    pub fn init(alloc: mem.Allocator) Out { Out { buf: List(u8).init(alloc) } }
+    pub fn init(alloc: mem.Allocator) Out {
+        Out { buf: List(u8).init(alloc), refs: List(BackRef).init(alloc), ref_keys: List(u8).init(alloc) }
+    }
 
     /// The bytes written so far.
     pub fn as_slice(self: &Self) []u8 { self.buf.as_slice() }
@@ -1227,18 +1238,47 @@ pub const Out = struct {
     /// The number of bytes written.
     pub fn len(self: &Self) usize { self.buf.len() }
 
-    /// Forgets the bytes written (keeps the memory).
-    pub fn clear(self: &mut Self) void { self.buf.clear() }
+    /// Forgets the bytes written and what was remembered (keeps the memory).
+    pub fn clear(self: &mut Self) void {
+        self.buf.clear()
+        self.refs.clear()
+        self.ref_keys.clear()
+    }
 
     pub fn deinit(self: Self) void {
-        let Out { buf } = self
+        let Out { buf, refs, ref_keys } = self
         buf.deinit()
+        refs.deinit()
+        ref_keys.deinit()
+    }
+
+    /// Notes that the bytes `key` were written at offset `at`, for a later `recall`: the state of a codec that
+    /// points back at earlier output (DNS name compression, RFC 1035 section 4.1.4).  A custom `wire_encode` uses
+    /// it; the table lives and dies with this `Out` (`clear` and `truncate` drop what they cut off), so no
+    /// codec signature carries state and a second message starts with an empty table.
+    pub fn remember(self: &mut Self, key: []u8, at: usize) Error!void {
+        let start = self.ref_keys.len()
+        self.ref_keys.extend_from_slice(key)?
+        self.refs.push(BackRef { key_at: start, key_len: key.len, at: at })?
+        Ok()
+    }
+
+    /// The offset of the earliest `remember`ed occurrence of exactly `key`, or None.
+    pub fn recall(self: &Self, key: []u8) ?usize {
+        let keys = self.ref_keys.as_slice()
+        for r in self.refs.iter() {
+            let stored = keys.slice(r.key_at, r.key_at +% r.key_len) ?? continue
+            if stored == key { return Some(r.at) }
+        }
+        None
     }
 
     /// The bytes written, as the list that holds them (to keep or pass on
     /// a message after encoding it).
     pub fn into_list(self: Self) List(u8) {
-        let Out { buf } = self
+        let Out { buf, refs, ref_keys } = self
+        refs.deinit()
+        ref_keys.deinit()
         buf
     }
 
@@ -1248,7 +1288,23 @@ pub const Out = struct {
 
     /// Drops the bytes written since `start` (a `mark`): undoes a failed
     /// encode.
-    pub fn truncate(self: &mut Self, start: usize) void { self.buf.truncate(start) }
+    pub fn truncate(self: &mut Self, start: usize) void {
+        self.buf.truncate(start)
+        self.forget_from(start)
+    }
+
+    // Drops the remembered offsets at or after `start` (and, as they were added in order, their keys).
+    fn forget_from(self: &mut Self, start: usize) void {
+        var keep: usize = 0
+        var key_end: usize = 0
+        for r in self.refs.iter() {
+            if r.at >= start { break }
+            keep = keep +% 1
+            key_end = r.key_at +% r.key_len
+        }
+        self.refs.truncate(keep)
+        self.ref_keys.truncate(key_end)
+    }
 
     /// The bytes written since `start` (a `mark`), to transform in place
     /// (std.pipe's byte layers).
