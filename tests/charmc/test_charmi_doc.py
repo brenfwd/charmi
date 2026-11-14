@@ -75,6 +75,12 @@ fn private_helper() void {}
 @doc("Twice `n`, from an attribute.")
 pub fn twice(n: i32) i32 { n *% 2 }
 
+@audited("signature test")
+@doc("After another attribute.")
+pub fn after_attr(n: i32) i32 { n }
+
+@audited("signature test")  @doc("Same line.")  pub fn same_line(n: i32) i32 { n }
+
 /// A direction.
 pub const Dir = enum {
     @doc("Upward.") Up,
@@ -144,6 +150,12 @@ class DocTest(unittest.TestCase):
         # `@doc("..")` is a doc like `///` (D-2610): shown as the doc, not in the signature
         self.assertIn("<p>Twice <code>n</code>, from an attribute.</p>", g)
         self.assertIn('<pre class="sig"><code>pub fn twice(n: i32) i32</code></pre>', g)
+        # `@doc` after another attribute is not in the signature either, wherever it is written
+        self.assertIn("<p>After another attribute.</p>", g)
+        self.assertIn("<p>Same line.</p>", g)
+        self.assertNotIn("@doc", g)
+        self.assertIn("pub fn after_attr(n: i32) i32</code>", g)
+        self.assertIn("pub fn same_line(n: i32) i32</code>", g)
         self.assertIn("<p>Upward.</p>", g)
         self.assertIn("<p>Downward.</p>", g)
         self.assertIn("<p>Left.</p>", g)
