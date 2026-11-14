@@ -117,6 +117,11 @@ def render_blocks(extract):
                 kind_of[(s["name"], vs)] = len(kinds)
                 kinds.append((s["name"], value_at[vs], len(vs)))
             block_props.append(kind_of[(s["name"], vs)])
+        states = 1
+        for s in b["states"]:
+            states *= s["num_values"]
+        # the stride rule mc.world.palette relies on: one state per combination
+        assert b["minStateId"] + states - 1 == b["maxStateId"], b["name"]
         rows.extend(struct_row("Block", [("name", f'"minecraft:{b["name"]}"'), ("first", b["minStateId"]),
                                          ("default", b["defaultState"]), ("props", first_prop),
                                          ("count", len(b["states"]))]))
