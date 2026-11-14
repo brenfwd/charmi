@@ -112,11 +112,13 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(split.count("codegen_parts"), 3)
         self.assertEqual(split.program, whole.program)
 
-    def test_a_small_module_is_not_split(self) -> None:
+    def test_the_split_is_asked_for(self) -> None:
+        # Off by default (slower on charmc, D-2920); `auto` does not split a module this small.
         lab = Lab(self, FILES)
-        auto, _ = self.build(lab, "", "4")
-        self.assertEqual(auto.count("codegen_parts"), 0)
-        self.assertEqual(auto.program, EXPECT)
+        for split in ("", "auto"):
+            r, _ = self.build(lab, split, "4")
+            self.assertEqual(r.count("codegen_parts"), 0, split)
+            self.assertEqual(r.program, EXPECT)
 
 
 if __name__ == "__main__":

@@ -526,7 +526,7 @@ pub fn emit_parsed(
 /// `EmitIn.parts`: as many partitions as the module's size gives.
 pub const AUTO_PARTS: u32 = 0xffffffff
 /// At most this many partitions (and threads).
-pub const MAX_PARTS: u32 = 32
+pub const MAX_PARTS: u32 = 16
 /// `AUTO_PARTS` makes one partition per this many instructions (fewer than two: one module).
 const PART_INSTRUCTIONS: u64 = 50000
 /// A worker thread's stack: LLVM's code generation under `@stack_hint`s of 2 MiB (std.llvm.heavy)
@@ -554,6 +554,9 @@ fn emit_partitions(
     externalize(m)
     let Ok(tr) = tm.triple() else { return Err(Abort.Internal) }
     defer tr.deinit()
+    // Each worker parses the whole module and keeps its partitions' bodies (`emit_part`).
+    let Ok(full) = m.write_bitcode() else { return Err(Abort.Internal) }
+    defer full.deinit()
     let workers: u32 = if inp.threads < 1 { 1 } else if inp.threads > n { n } else { inp.threads }
     var running = Running.init(alloc)
     var merged = Merged { ok: true, aborted: false }
@@ -561,29 +564,19 @@ fn emit_partitions(
     while w < workers {
         // Worker `w` takes a contiguous run of partitions, so the workers' outputs, in worker
         // order, are in partition order.
-        var job = match Job.init(tr.as_bytes(), inp) {
+        let job = match Job.init(
+            tr.as_bytes(),
+            inp,
+            &full,
+            owner.as_slice(),
+            share(w, n, workers),
+            share(w +% 1, n, workers),
+        ) {
             Ok(j) => j,
             Err(_) => {
                 merged.take_all(running.finish(), out)
                 return Err(Abort.Internal)
             },
-        }
-        let made = job_bitcode(
-            m,
-            tm,
-            owner.as_slice(),
-            share(w, n, workers),
-            share(w +% 1, n, workers),
-            &mut job,
-            &mut out.err_text,
-        )
-        if not (made is Ok(true)) {
-            job.deinit()
-            merged.take_all(running.finish(), out)
-            return match made {
-                Ok(_) => Ok(Some(false)),
-                Err(e) => Err(e),
-            }
         }
         if w +% 1 == workers {
             // The last run on this thread, while the others work.
@@ -679,40 +672,12 @@ fn externalize_one(g: ir.Global) void {
     if g.name().len == 0 { g.set_name("charmi.split") }
 }
 
-/// Partitions `first .. last` of `m` as bitcode into `job` (one end each).  False with LLVM's
-/// message in `err` when the strip passes fail.
-fn job_bitcode(
-    m: &ir.Module,
-    tm: &target.TargetMachine,
-    owner: []u32,
-    first: u32,
-    last: u32,
-    job: &mut Job,
-    err: &mut List(u8),
-) Abort!bool {
-    var p = first
-    while p < last {
-        if not part_bitcode(m, tm, owner, p, &mut job.bits, err)? { return Ok(false) }
-        job.ends.push(job.bits.len())?
-        p = p +% 1
-    }
-    Ok(true)
-}
-
-/// Partition `p` of `m` as bitcode, appended to `bits`: a copy of `m` in which every function
-/// another partition owns, and every variable but partition 0's (it defines them all; the
-/// copyable constants stay local everywhere), is first made `available_externally`, then a
-/// declaration by `STRIP_PASSES`.  `appending` variables (`llvm.global_ctors`) and the
-/// module's inline assembly stay in partition 0 only.
-fn part_bitcode(
-    m: &ir.Module,
-    tm: &target.TargetMachine,
-    owner: []u32,
-    p: u32,
-    bits: &mut List(u8),
-    err: &mut List(u8),
-) Abort!bool {
-    let Ok(part) = m.clone() else { return Err(Abort.Internal) }
+/// Partition `p` of a copy of the module: every function another partition owns, and in
+/// partitions other than 0 every non-local variable (partition 0 defines them all; the copyable
+/// constants stay local everywhere), is made `available_externally`, which `STRIP_PASSES` turns
+/// into a declaration.  `appending` variables (`llvm.global_ctors`) and the module's inline
+/// assembly stay in partition 0 only.
+fn mark_partition(part: &ir.Module, owner: []u32, p: u32) void {
     var i: usize = 0
     var fns = part.functions()
     while fns.next() is Some(f) {
@@ -721,81 +686,63 @@ fn part_bitcode(
         }
         i = i +% 1
     }
-    if p != 0 {
-        var vars = part.variables()
-        while vars.next() is Some(v) {
-            let l = v.linkage()
-            if l == ir.Linkage.Appending {
-                v.erase()
-            } else if not v.is_declaration() and not is_local(l) {
-                v.set_linkage(ir.Linkage.AvailableExternally)
-            }
+    if p == 0 { return }
+    var vars = part.variables()
+    while vars.next() is Some(v) {
+        let l = v.linkage()
+        if l == ir.Linkage.Appending {
+            v.erase()
+        } else if not v.is_declaration() and not is_local(l) {
+            v.set_linkage(ir.Linkage.AvailableExternally)
         }
-        part.clear_inline_asm()
     }
-    var msg = String.init(bits.alloc)
-    let r = strip_and_write(&part, tm, bits, &mut msg)
-    part.deinit()
-    match r {
-        Ok(_) => {
-            msg.deinit()
-            Ok(true)
-        },
-        Err(LlvmError.OutOfMemory) => {
-            msg.deinit()
-            Err(Abort.Internal)
-        },
-        Err(_) => fail(
-            err,
-            "LLVM failed to split the module for code generation: ",
-            "",
-            "",
-            msg,
-            false,
-        ),
-    }
+    part.clear_inline_asm()
 }
 
-fn strip_and_write(
-    part: &ir.Module,
-    tm: &target.TargetMachine,
-    bits: &mut List(u8),
-    msg: &mut String,
-) LlvmError!void {
+fn strip(part: &ir.Module, tm: &target.TargetMachine, msg: &mut String) LlvmError!void {
     let opts = passes.PassBuilderOptions.init()?
     let r = passes.run(part, tm, STRIP_PASSES, &opts, msg)
     opts.deinit()
-    r?
-    let b = part.write_bitcode()?
-    let r2 = bits.extend_from_slice(b.as_slice())
-    b.deinit()
-    Ok(r2?)
+    r
 }
 
-/// One worker's partitions (bitcode, partition `i` ending at `ends[i]`) and what code
-/// generation needs, owned: a worker thread borrows nothing.
+/// One worker's partitions `first .. last` of the module (`bits`: its bitcode after the passes;
+/// `owner`: `plan`'s) and what code generation needs, owned: a worker thread borrows nothing.
 const Job = linear struct {
     bits: List(u8),
-    ends: List(usize),
+    owner: List(u32),
+    first: u32,
+    last: u32,
     triple: List(u8),
     cpu: List(u8),
     features: List(u8),
     level: OptLevel,
 
-    fn init(triple: []u8, inp: EmitIn) Abort!Job {
+    fn init(
+        triple: []u8,
+        inp: EmitIn,
+        bits: &List(u8),
+        owner: []u32,
+        first: u32,
+        last: u32,
+    ) Abort!Job {
         let alloc = heap.page()
         var job = Job {
             bits: List(u8).init(alloc),
-            ends: List(usize).init(alloc),
+            owner: List(u32).init(alloc),
+            first: first,
+            last: last,
             triple: List(u8).init(alloc),
             cpu: List(u8).init(alloc),
             features: List(u8).init(alloc),
             level: inp.level,
         }
-        let r = put(&mut job.triple, triple)
-        let r2 = put(&mut job.cpu, inp.cpu)
-        let r3 = put(&mut job.features, inp.features)
-        if r is Err(_) or r2 is Err(_) or r3 is Err(_) {
+        let copied = put(&mut job.bits, bits.as_slice()).is_ok() and
+            job.owner.extend_from_slice(owner).is_ok() and
+            put(&mut job.triple, triple).is_ok() and
+            put(&mut job.cpu, inp.cpu).is_ok() and
+            put(&mut job.features, inp.features).is_ok()
+        if not copied {
             job.deinit()
             return Err(Abort.Internal)
         }
@@ -803,9 +750,9 @@ const Job = linear struct {
     }
 
     fn deinit(self: Self) void {
-        let Job { bits, ends, triple, cpu, features, level: _ } = self
+        let Job { bits, owner, first: _, last: _, triple, cpu, features, level: _ } = self
         bits.deinit()
-        ends.deinit()
+        owner.deinit()
         triple.deinit()
         cpu.deinit()
         features.deinit()
@@ -875,24 +822,23 @@ pub fn set_combined(out: &mut EmitOut, object: &mut List(u8)) void {
 fn run_job(job: Job) Done {
     var out = emit_out(heap.page())
     var status: Abort!bool = Ok(true)
-    var start: usize = 0
-    for end in job.ends.as_slice() {
-        let bits = job.bits.as_slice().slice(start, end) ?? ""
-        status = emit_bitcode(&job, bits, &mut out)
+    var p = job.first
+    while p < job.last {
+        status = emit_part(&job, p, &mut out)
         if not (status is Ok(true)) { break }
         if out.part_ends.push(out.object.len()) is Err(_) {
             status = Err(Abort.Internal)
             break
         }
-        start = end
+        p = p +% 1
     }
     job.deinit()
     Done { status: status, out: out }
 }
 
-/// One partition's bitcode (from `part_bitcode`: verified, the passes run, the triple and layout
-/// set) made an object for `job`'s machine, appended to `out`.
-fn emit_bitcode(job: &Job, bits: []u8, out: &mut EmitOut) Abort!bool {
+/// Partition `p` of the job's module (verified, the passes run, the triple and layout set) made
+/// an object for the job's machine, appended to `out`.
+fn emit_part(job: &Job, p: u32, out: &mut EmitOut) Abort!bool {
     let alloc = heap.page()
     var msg = String.init(alloc)
     let tm = match target.TargetMachine.create(
@@ -922,14 +868,20 @@ fn emit_bitcode(job: &Job, bits: []u8, out: &mut EmitOut) Abort!bool {
         tm.deinit()
         return Err(Abort.Internal)
     }
-    let r = emit_in(&tm, &ctx, bits, out)
+    let r = emit_in(&tm, &ctx, job, p, out)
     ctx.deinit()
     tm.deinit()
     r
 }
 
-fn emit_in(tm: &target.TargetMachine, ctx: &ir.Context, bits: []u8, out: &mut EmitOut) Abort!bool {
-    let Ok(buf) = ir.MemoryBuffer.copy(bits) else { return Err(Abort.Internal) }
+fn emit_in(
+    tm: &target.TargetMachine,
+    ctx: &ir.Context,
+    job: &Job,
+    p: u32,
+    out: &mut EmitOut,
+) Abort!bool {
+    let Ok(buf) = ir.MemoryBuffer.copy(job.bits.as_slice()) else { return Err(Abort.Internal) }
     let m = match ir.parse_ir(ctx, buf) {
         Ok(m) => m,
         Err(LlvmError.OutOfMemory) => return Err(Abort.Internal),
@@ -938,7 +890,27 @@ fn emit_in(tm: &target.TargetMachine, ctx: &ir.Context, bits: []u8, out: &mut Em
             let _ = ctx.take_message(&mut msg)
             return fail(
                 &mut out.err_text,
-                "LLVM rejected a code generation partition: ",
+                "LLVM rejected the module of a code generation partition: ",
+                "",
+                "",
+                msg,
+                false,
+            )
+        },
+    }
+    mark_partition(&m, job.owner.as_slice(), p)
+    var msg = String.init(ctx.alloc)
+    match strip(&m, tm, &mut msg) {
+        Ok(_) => msg.deinit(),
+        Err(e) => {
+            m.deinit()
+            if e == LlvmError.OutOfMemory {
+                msg.deinit()
+                return Err(Abort.Internal)
+            }
+            return fail(
+                &mut out.err_text,
+                "LLVM failed to split the module for code generation: ",
                 "",
                 "",
                 msg,
