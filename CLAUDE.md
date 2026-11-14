@@ -30,7 +30,7 @@ tokens are re-reads).
 |---|---|
 | `git status`, `git log`, `git branch`, `date`, reading the whole checklist | `./x st; ./x todo <slice or checklist path>` (your first call) |
 | `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME` (definition + body), `./x sig NAME` (signature and doc only), `./x hover\|def FILE:LINE` (types, where a call goes), `./x uses NAME [paths]` (uses + enclosing decl) |
-| `cat FILE`, paging with `sed -n`, `head`, `tail`, `grep -A/-B/-C` | `./x at FILE:LINE [...]` (the declaration holding the line), `./x outline FILE [A-B] [-k PAT]`, `./x map DIR -k PAT`; never a `\| grep` / `\| head` filter on ./x output (use `-k` or paths) |
+| `cat FILE`, paging with `sed -n`, `head`, `tail`, `grep -A/-B/-C` | `./x at FILE:LINE` or `FILE:A-B` (a declaration, or up to 200 lines; several targets per call), `./x outline FILE [A-B] [-k PAT]`, `./x map DIR -k PAT`; never a `\| grep` / `\| head` filter on ./x output (use `-k` or paths) |
 | reading `docs/spec.md`, `docs/internals.md`, `docs/decisions.md` (2 MB) | `./x doc spec <heading>`, `./x d D-NNNN`, `./x d -k PAT` |
 | a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |
 | `grep -n REGEX`, `git grep -n -E 'a\|b' -- dirs`, `git diff` of a whole lane | `./x grep REGEX [paths]` (hits with their declaration; a bad regex is retried as basic, then fixed), `./x changed [BASE]` (files, +/-, declarations) |
