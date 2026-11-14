@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Semantic answers from the language server, one shot: ./x sig | hover | def.
 
 Starts `charmc lsp`, opens the files named, asks, prints a few lines and exits.  Hover and definition cost well under
@@ -19,8 +18,8 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import ctx
+from xcli.common import ROOT, dispatch, entries_of, git, pick_compiler, read_lines, resolve
+from xcli.nav import ALL_SOURCES, definition_hits, definition_pattern
 
 REQUEST_SECONDS = 20
 MAX_HOVER_LINES = 10
@@ -136,12 +135,12 @@ class Target:
     def __init__(self, spec: str):
         parts = spec.split(":")
         if len(parts) < 2 or not parts[1].isdigit():
-            sys.exit(f"lspq: expected FILE:LINE[:WORD] (e.g. charmc/src/types.charmi:2114:is_integer), got {spec}")
-        self.path = os.path.abspath(ctx.resolve(parts[0]))
+            sys.exit(f"x hover/def: expected FILE:LINE[:WORD] (e.g. charmc/src/types.charmi:2114:is_integer), got {spec}")
+        self.path = os.path.abspath(resolve(parts[0]))
         self.line = int(parts[1])
-        lines = ctx.read_lines(self.path)
+        lines = read_lines(self.path)
         if not 1 <= self.line <= len(lines):
-            sys.exit(f"lspq: {parts[0]} has {len(lines)} lines")
+            sys.exit(f"x hover/def: {parts[0]} has {len(lines)} lines")
         self.text = lines[self.line - 1]
         want = parts[2] if len(parts) > 2 else ""
         self.places: list[tuple[str, int]] = []  # (word, 1-based UTF-16 column)
@@ -158,7 +157,7 @@ class Target:
             if want:
                 break
         if want and not self.places:
-            sys.exit(f"lspq: `{want}` is not on {parts[0]}:{self.line}: {self.text.strip()[:100]}")
+            sys.exit(f"x hover/def: `{want}` is not on {parts[0]}:{self.line}: {self.text.strip()[:100]}")
 
 
 def hover_text(result, top: str = "") -> list[str]:
@@ -187,14 +186,14 @@ def describe(top: str, path: str, line: int, name: str = "") -> str:
     rel = os.path.relpath(path, top)
     if not os.path.isfile(path):
         return f"{rel}:{line}"
-    entry = next((e for e in ctx.entries_of(path, ctx.read_lines(path), consts=True)
+    entry = next((e for e in entries_of(path, read_lines(path), consts=True)
                   if e.start == line and name in ("", e.name)), None)
     return f"{rel}:{entry.start}-{entry.end}" if entry else f"{rel}:{line}"
 
 
 def start(top: str, path: str) -> tuple[Server | None, str]:
     """The server for `path`'s package, or None and why not."""
-    compiler, stale = ctx.pick_compiler(top)
+    compiler, stale = pick_compiler(top)
     if not compiler:
         return None, "no compiler built (./x dev)"
     note = "compiler older than charmc/src (./x dev)" if stale else ""
@@ -242,13 +241,13 @@ def cmd_hover(args: argparse.Namespace, top: str) -> int:
 
 def cmd_sig(args: argparse.Namespace, top: str) -> int:
     """The signature, kind and doc comment of each definition of NAME: what a reader of the body is usually after."""
-    pattern = ctx.definition_pattern(args.name)
+    pattern = definition_pattern(args.name)
     hits = []
-    for path, line, text in ctx.definition_hits(top, pattern, args.paths):
+    for path, line, text in definition_hits(top, pattern, args.paths):
         m = re.search(rf"\b{re.escape(args.name)}\b", text)
         hits.append((os.path.join(top, path), line, utf16_col(text, m.start()), text))
     if not hits:
-        print(f"no definition of `{args.name}` under {' '.join(args.paths) or ctx.ALL_SOURCES}")
+        print(f"no definition of `{args.name}` under {' '.join(args.paths) or ALL_SOURCES}")
         return 1
     charmi_hits = [h for h in hits if h[0].endswith(".charmi")]
     server, note = start(top, charmi_hits[0][0]) if charmi_hits else (None, "not a Charmi file")
@@ -273,24 +272,40 @@ def cmd_sig(args: argparse.Namespace, top: str) -> int:
     return 0
 
 
-def main(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="./x", description=__doc__.split("\n")[0])
-    sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("sig", help="signature, kind and doc comment of each definition of NAME (no body)")
+def add_sig(sub) -> None:
+    s = sub.add_parser("sig")
     s.add_argument("name")
     s.add_argument("paths", nargs="*")
     s.add_argument("-n", type=int, default=5, help="definitions to show (default 5)")
-    for name, text in (("hover", "types and signatures of the names on a line: FILE:LINE[:WORD]"),
-                       ("def", "the same, and where each name is defined (methods and `Self` resolved)")):
-        h = sub.add_parser(name, help=text)
-        h.add_argument("targets", nargs="+", metavar="FILE:LINE[:WORD]")
-    args = p.parse_args(argv)
-    top = ctx.git("rev-parse", "--show-toplevel") or ctx.ROOT
-    return cmd_sig(args, top) if args.cmd == "sig" else cmd_hover(args, top)
+    s.set_defaults(run=run_sig)
 
 
-if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except BrokenPipeError:
-        sys.exit(0)
+def add_hover(sub) -> None:
+    h = sub.add_parser("hover")
+    h.add_argument("targets", nargs="+", metavar="FILE:LINE[:WORD]")
+    h.set_defaults(run=run_hover)
+
+
+def add_def(sub) -> None:
+    h = sub.add_parser("def")
+    h.add_argument("targets", nargs="+", metavar="FILE:LINE[:WORD]")
+    h.set_defaults(run=run_hover)
+
+
+ADDERS = {"sig": add_sig, "hover": add_hover, "def": add_def}
+
+
+def top_level() -> str:
+    return git("rev-parse", "--show-toplevel") or ROOT
+
+
+def run_sig(args: argparse.Namespace) -> int:
+    return cmd_sig(args, top_level())
+
+
+def run_hover(args: argparse.Namespace) -> int:  # `def` is hover plus the definition (args.cmd tells them apart)
+    return cmd_hover(args, top_level())
+
+
+def main(cmd: str, argv: list[str]) -> int:
+    return dispatch(cmd, argv, ADDERS)

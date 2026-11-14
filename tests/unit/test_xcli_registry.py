@@ -1,0 +1,83 @@
+"""./x registry (tools/xcli/__main__.py): every subcommand has help and a handler, the help is generated from it, an
+unknown subcommand exits 2 with a hint, and the slice-entering subcommands are the ones CLAUDE.md names."""
+
+import contextlib
+import importlib
+import io
+import os
+import subprocess
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from xcli import __main__ as xmain  # noqa: E402
+from xcli import coord  # noqa: E402
+
+NEEDS_SLICE = {"check", "dev", "fmt", "test", "preflight", "regen", "run", "seed-step", "sig", "hover", "def"}
+NOT_IN_SLICE = {"gate", "land", "queue"}  # they open two 8G scopes themselves
+
+
+def x(*args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ, CHARMI_X_NO_SLICE="1", **(env_extra or {}))
+    return subprocess.run([os.path.join(ROOT, "x"), *args], env=env, capture_output=True, text=True, timeout=60)
+
+
+class RegistryTests(unittest.TestCase):
+    def test_names_and_aliases_are_unique(self):
+        seen = [n for c in xmain.COMMANDS for n in (c.name, *c.aliases)]
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_every_subcommand_has_help_and_a_handler(self):
+        for c in xmain.COMMANDS:
+            self.assertTrue(c.usage.startswith(c.name), c.name)
+            self.assertTrue(c.help.strip() and c.group, c.name)
+            module = importlib.import_module("xcli." + c.module)
+            self.assertTrue(callable(getattr(module, "main", None)), c.name)
+            known = getattr(module, "ADDERS", None) or getattr(module, "HANDLERS", None) or coord.SCRIPTS
+            if c.name != "run":
+                self.assertIn(c.name, known, c.name)
+
+    def test_help_lists_every_subcommand(self):
+        p = x("help")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for c in xmain.COMMANDS:
+            self.assertIn(f"  ./x {c.usage}", p.stdout, c.name)
+        self.assertEqual(x("--help").stdout, p.stdout)
+        self.assertEqual(x().stdout, p.stdout)
+
+    def test_unknown_subcommand_exits_2_with_a_hint(self):
+        p = x("frobnicate")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("unknown subcommand 'frobnicate' (run './x help' for usage)", p.stderr)
+
+    def test_aliases_find_their_command(self):
+        for alias, name in (("devbuild", "dev"), ("gatepush", "land"), ("decisions", "decision")):
+            self.assertEqual(xmain.lookup(alias).name, name)
+
+    def test_the_slice_is_entered_by_the_compile_and_test_subcommands_only(self):
+        entering = {c.name for c in xmain.COMMANDS if c.needs_slice}
+        self.assertEqual(entering, NEEDS_SLICE)
+        self.assertFalse(entering & NOT_IN_SLICE)
+
+    def test_the_wrapper_is_a_few_lines_of_sh(self):
+        with open(os.path.join(ROOT, "x"), encoding="utf-8") as f:
+            lines = [ln for ln in f.read().splitlines() if ln.strip() and not ln.startswith("#")]
+        self.assertLessEqual(len(lines), 8)
+        self.assertEqual(lines[-1], 'exec python3 -I "$ROOT/tools/xcli/__main__.py" "$@"')
+
+    def test_run_without_a_command_is_a_usage_error(self):
+        p = x("run")
+        self.assertEqual((p.returncode, p.stdout), (2, ""))
+        self.assertIn("usage: ./x run [--] <command...>", p.stderr)
+
+    def test_help_function_matches_the_script_output(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(xmain.main(["help"]), 0)
+        self.assertEqual(out.getvalue(), xmain.help_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

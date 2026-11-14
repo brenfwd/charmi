@@ -1,25 +1,20 @@
-"""./x sig | hover | def (.agents/skills/charmi-nav/scripts/lspq.py): one-shot answers from the language server."""
+"""./x sig | hover | def (tools/xcli/lsp.py): one-shot answers from the language server."""
 
 import contextlib
-import importlib.util
 import io
 import os
 import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPTS = os.path.join(ROOT, ".agents", "skills", "charmi-nav", "scripts")
-
-sys.path.insert(0, SCRIPTS)
-spec = importlib.util.spec_from_file_location("agent_lspq", os.path.join(SCRIPTS, "lspq.py"))
-lspq = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(lspq)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from xcli import lsp as lspq  # noqa: E402
 
 
 def run(*argv):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        code = lspq.main(list(argv))
+        code = lspq.main(argv[0], list(argv[1:]))
     return code, out.getvalue()
 
 
@@ -61,7 +56,7 @@ class ServerTests(unittest.TestCase):
     which carries the same signature."""
 
     def setUp(self):
-        if not lspq.ctx.pick_compiler(ROOT)[0]:
+        if not lspq.pick_compiler(ROOT)[0]:
             self.skipTest("no charmc built")
         here = os.getcwd()
         os.chdir(ROOT)
