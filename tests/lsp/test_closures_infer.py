@@ -18,6 +18,12 @@ fn apply(f: fn(u32, &i64) bool, x: u32) bool {
     f(x, &y)
 }
 
+const Pt = struct { x: u32 }
+
+fn show(comptime T: type, v: T) void { _ = v }
+
+fn read(p: Pt) u32 { p.x }
+
 fn apply_bound(comptime F: fn(u32) bool, x: u32, f: F) bool { f(x) }
 
 pub fn main(env: Env) void {
@@ -32,6 +38,10 @@ pub fn main(env: Env) void {
     const U = u32
     mem.swap(U, &mut a, &mut b)
     mem.swap()
+    let pt = Pt { x: 1 }
+    show(pt.x)
+    show(read(pt))
+    show(u32, 1)
     _ = ok
     env.finish()
 }
@@ -103,6 +113,15 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertEqual(self.active_label(sh), "a: &mut T")
         # a local constant may be a type: not taken as a value
         sh = self.signature("mem.swap(U, ", len("mem.swap("))
+        self.assertEqual(self.active_label(sh), "comptime T: type")
+
+    def test_signature_help_with_a_call_or_field_as_the_first_argument(self):
+        # a call of a function and a field access are values (D-2738); a type written out is not
+        for needle in ("show(pt.x)", "show(read(pt))"):
+            sh = self.signature(needle, len("show("))
+            self.assertIn("comptime T: type", sh["signatures"][0]["label"])
+            self.assertEqual(self.active_label(sh), "v: T", needle)
+        sh = self.signature("show(u32, 1)", len("show("))
         self.assertEqual(self.active_label(sh), "comptime T: type")
 
     def test_signature_help_before_the_first_argument(self):
