@@ -104,6 +104,36 @@ class CharmcModuleTestsTests(unittest.TestCase):
             self.assertFalse(build.is_charmc_module_tests(argv))
 
 
+class StdModuleTestsTests(unittest.TestCase):
+    def dry_run(self, *argv: str) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"CHARMI_X_DRY_RUN": "1"}):
+            self.assertEqual(build.cmd_test(list(argv)), 0)
+        return out.getvalue().strip()
+
+    def test_dotted_and_file_forms_run_the_modules_test_blocks_nested_ones_too(self):
+        self.assertEqual(self.dry_run("std.os.sigcap", "std/str.charmi"), "charmc test std/os/sigcap.charmi std/str.charmi")
+
+    def test_an_unknown_module_is_one_error_line_with_the_closest_names(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(build.cmd_test(["std.os.sigcapp"]), 2)
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("no std module std.os.sigcapp; closest: std.os.sigcap", lines[0])
+
+    def test_the_compiler_runs_without_a_real_build(self):
+        with unittest.mock.patch.object(build, "ensure_test_charmc"), \
+                unittest.mock.patch.dict(os.environ, {"CHARMC": "/fake/charmc"}), \
+                unittest.mock.patch.object(build, "exec_or_report", return_value=0) as run:
+            self.assertEqual(build.cmd_test(["std.str"]), 0)
+        run.assert_called_once_with(["/fake/charmc", "test", "std/str.charmi"])
+
+    def test_other_arguments_are_not_std_modules(self):
+        for argv in ([], ["std"], ["test_xcli_build"], ["std.str", "-k"], ["charmc/src/lexer.charmi"]):
+            self.assertFalse(build.is_std_module_tests(argv))
+
+
 class CheckRoutingTests(unittest.TestCase):
     """`./x check` with .charmi files goes to the language server; without, to the whole-compiler check (no compiler
     is needed to decide)."""
