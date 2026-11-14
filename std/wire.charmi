@@ -677,11 +677,79 @@ pub const In = struct {
         Ok(s)
     }
 
-    /// Everything not read yet.
+    /// Everything not read yet, consumed (`peek` leaves it).
     pub fn rest(self: &mut Self, data: []u8) []u8 {
-        let s = data.slice(self.pos, data.len) ?? ""
+        let s = self.peek(data)
         self.pos = data.len
         s
+    }
+
+    /// Everything not read yet, left unread: look ahead before choosing
+    /// how to read it.
+    pub fn peek(self: &Self, data: []u8) []u8 { data.slice(self.pos, data.len) ?? "" }
+
+    /// The bytes before the next `term` (a view; the `term` is consumed, not
+    /// returned), at most `max` of them: a RESP, HTTP or SMTP line
+    /// (`r.line("status", data, 8192, "\r\n")`).  `TooLong` when `max` bytes
+    /// pass with no `term`; `Truncated` (nothing read) when the input ends
+    /// first: read more and call again.
+    pub fn line(self: &mut Self, comptime field: []u8, data: []u8, max: usize, comptime term: []u8) Error![]u8 {
+        comptime if term.len == 0 { @compile_error("std.wire: `In.line` needs a terminator, not \"\"") }
+        let rest = self.peek(data)
+        var i: usize = 0
+        while i +% term.len <= rest.len {
+            if i > max {
+                return Err(Error.TooLong(fault(field, self.pos, i.bit_cast(i64), max as u64).counting(Measure.Bytes)))
+            }
+            if (rest.slice(i, i +% term.len) ?? "") == term {
+                let s = rest.slice(0, i) ?? ""
+                self.pos = self.pos +% i +% term.len
+                return Ok(s)
+            }
+            i = i +% 1
+        }
+        if rest.len > max +% term.len {
+            return Err(Error.TooLong(fault(field, self.pos, rest.len.bit_cast(i64), max as u64).counting(Measure.Bytes)))
+        }
+        Err(Error.Truncated(fault(field, data.len, 1, 0)))
+    }
+
+    /// A decimal integer line: an optional `-`, digits, then `term`
+    /// (RESP's `:42\r\n` after its type byte, HTTP's `Content-Length`).
+    /// `Invalid` (`value`: the byte) for anything else, `OutOfRange` for a
+    /// number `T` cannot hold (the line is consumed either way);
+    /// `Truncated` as `line`.
+    pub fn decimal(self: &mut Self, comptime field: []u8, data: []u8, comptime T: type, comptime term: []u8) Error!T {
+        let at = self.pos
+        // 20 digits and a sign hold every 64-bit value.
+        let s = self.line(field, data, 21, term)?
+        let neg = s.len > 0 and *(s.get(0) ?? &0) == b'-'
+        let digits = if neg { s.slice(1, s.len) ?? "" } else { s }
+        if digits.len == 0 {
+            return Err(Error.Invalid(fault(field, at, *(s.get(0) ?? &0) as i64, 0)))
+        }
+        var n: u64 = 0
+        var k: usize = 0
+        for c in digits {
+            if c < b'0' or c > b'9' {
+                let off = at +% k +% (if neg { 1 } else { 0 })
+                return Err(Error.Invalid(fault(field, off, c as i64, 0)))
+            }
+            n = n.checked_mul(10) ?? return Err(Error.OutOfRange(fault(field, at, i64.MAX, width(T))))
+            n = n.checked_add((c -% b'0') as u64)
+                ?? return Err(Error.OutOfRange(fault(field, at, i64.MAX, width(T))))
+            k = k +% 1
+        }
+        comptime if T == u64 {
+            if not neg { return Ok(n) }
+        }
+        let v: i64 = if neg {
+            if n > (i64.MAX as u64) +% 1 { return Err(Error.OutOfRange(fault(field, at, i64.MIN, width(T)))) }
+            0 -% n.bit_cast(i64)
+        } else {
+            i64.try_from(n) ?? return Err(Error.OutOfRange(fault(field, at, i64.MAX, width(T))))
+        }
+        Ok(T.try_from(v) ?? return Err(Error.OutOfRange(fault(field, at, v, width(T)))))
     }
 
     /// A fixed-width integer or float in byte order `e`.

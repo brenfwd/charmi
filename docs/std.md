@@ -999,7 +999,8 @@ a comptime string naming the part in errors):
 | `In` (decode) | `Out` (encode) |
 | --- | --- |
 | `r.byte(field, data) Error!u8` | `out.byte(b)`, `out.raw(bytes)` |
-| `r.take(field, data, n) Error![]u8` (a view), `r.rest(data) []u8`, `r.remaining(data) usize` | |
+| `r.take(field, data, n) Error![]u8` (a view), `r.rest(data) []u8` (consumed), `r.peek(data) []u8` (left unread), `r.remaining(data) usize` | |
+| `r.line(field, data, max, term) Error![]u8` (the bytes before `term`, at most `max`), `r.decimal(field, data, T, term) Error!T` (`-12\r\n`) | |
 | `r.fixed(field, data, T, endian) Error!T` | `out.fixed(field, T, endian, v)` |
 | `r.boolean(field, data, bools) Error!bool` | `out.boolean(field, v)` |
 | `r.varint(field, data, T, kind) Error!T`; `r.varint_capped(field, data, T, kind, max_bytes)` | `out.varint(field, T, kind, v)`; `out.varint_capped(field, T, kind, max_bytes, v)` |
