@@ -1,21 +1,42 @@
-"""./x map | outline | sym | d | doc | q | why (.agents/skills/charmi-nav/scripts/ctx.py): the output stays small
+"""./x map | outline | sym | d | doc | q | why (tools/xcli): the output stays small
 and names the right line ranges."""
 
 import contextlib
-import importlib.util
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPT = os.path.join(ROOT, ".agents", "skills", "charmi-nav", "scripts", "ctx.py")
 
-spec = importlib.util.spec_from_file_location("agent_ctx", SCRIPT)
-ctx = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ctx)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from xcli import common, docs, nav, run as xrun  # noqa: E402
+from xcli.__main__ import main as xmain  # noqa: E402
+
+MODULES = (common, nav, docs, xrun)
+
+
+class Ctx:
+    """The split ./x modules as one namespace: attributes are found in any of them, ROOT is set in all."""
+
+    main = staticmethod(xmain)
+
+    def __getattr__(self, name):
+        for module in MODULES:
+            if hasattr(module, name):
+                return getattr(module, name)
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        for module in MODULES:
+            if hasattr(module, name):
+                setattr(module, name, value)
+
+
+ctx = Ctx()
 
 SOURCE = """\
 // demo: a file for the outline test.
@@ -179,10 +200,10 @@ class CtxTest(unittest.TestCase):
 
     def test_enclosing_names_the_innermost_declaration(self):
         entries = ctx.entries_of("demo.charmi", SOURCE.split("\n"), consts=True)
-        self.assertEqual(ctx.enclosing(entries, 8), "norm")
-        self.assertEqual(ctx.enclosing(entries, 5), "Point")
-        self.assertEqual(ctx.enclosing(entries, 14), "helper")
-        self.assertEqual(ctx.enclosing(entries, 11), "")
+        self.assertEqual(ctx.enclosing_label(entries, 8), "[norm 7-9] ")
+        self.assertEqual(ctx.enclosing_label(entries, 5), "[Point 4-10] ")
+        self.assertEqual(ctx.enclosing_label(entries, 14), "[helper 12-17] ")
+        self.assertEqual(ctx.enclosing_label(entries, 11), "")
 
     def test_failure_lines_are_deduplicated(self):
         out = io.StringIO()
@@ -212,6 +233,14 @@ class CtxTest(unittest.TestCase):
         self.addCleanup(os.chdir, cwd)
         os.chdir(os.path.join(self.root, "src"))
         self.assertEqual(os.path.realpath(ctx.q_log_dir()), os.path.realpath(os.path.join(self.root, "build", "q")))
+
+    def test_q_failure_block_lines_are_capped_like_other_output(self):
+        log = ["noise"] * 50 + ["FAIL: test_a (m.T)", "- " + "x" * 700, "+ " + "y" * 700, "AssertionError: differ"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ctx.print_log_report(log, 1, "x.log")
+        self.assertLessEqual(max(len(row) for row in out.getvalue().splitlines()), ctx.TEXT_WIDTH + 8)
+        self.assertIn("AssertionError: differ", out.getvalue())
 
     def test_q_prints_the_first_failure_block(self):
         log = ["noise"] * 50 + ["=" * 70, "FAIL: test_a (m.T)", "Traceback (most recent call last):",
@@ -256,9 +285,9 @@ class CtxTest(unittest.TestCase):
         code, out = self.run_ctx("grep", "helper\\(", "src")
         self.assertEqual(code, 0)
         self.assertIn("3 hits in 2 files", out)
-        self.assertIn("[other] ", out)
-        self.assertIn("[helper] ", out)
-        self.assertIn("[helper works] ", out)
+        self.assertIn("[other 1-3] ", out)
+        self.assertIn("[helper 12-17] ", out)
+        self.assertIn("[helper works 19-21] ", out)
         code, out = self.run_ctx("grep", "nomatchanywhere", "src")
         self.assertEqual(code, 1)
 
@@ -419,6 +448,248 @@ class CtxTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             ctx.print_first_failure(log)
         self.assertIn("(line 53)\nFAIL: test_real", out.getvalue())
+
+    BACKLOG = (
+        "- stray preamble item\n"            # 1
+        "\n"
+        "# Backlog\n"                        # 3
+        "\n"
+        "## Parser\n"                        # 5
+        "- first item, short\n"              # 6
+        "  continued here\n"                 # 7
+        "\n"
+        "  more continuation\n"             # 9
+        "* second item\n"                    # 10
+        "```\n"
+        "- not an item in a fence\n"
+        "```\n"
+        "1. numbered item\n"                 # 14
+        "\n"
+        "## Empty\n"                         # 16
+        "prose only\n"
+        "\n"
+        "## Sema\n"                          # 19
+        "- " + "long " * 40 + "\n"           # 20
+    )
+
+    def test_fence_closes_only_with_its_own_marker_and_length(self):
+        text = "# T\n\n````\n```\n## in four\n~~~\n## in tilde\n````\n\n~~~\n```\n## in tilde two\n~~~\n\n## Real\n"
+        self.write("docs/fences.md", text)
+        _, out = self.run_ctx("doc", "fences")
+        self.assertIn("## Real", out)
+        for hidden in ("in four", "in tilde"):
+            self.assertNotIn(hidden, out)
+
+    def test_doc_items_lists_top_level_items_under_their_headings(self):
+        self.write("docs/backlog.md", self.BACKLOG)
+        code, out = self.run_ctx("doc", "backlog", "--items")
+        rows = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[1], "1-1\t- stray preamble item")
+        self.assertIn("5-15\t  ## Parser", rows)
+        self.assertIn("6-9\t    - first item, short", rows)
+        self.assertIn("10-10\t    * second item", rows)
+        self.assertIn("14-14\t    1. numbered item", rows)
+        self.assertNotIn("fence", out)
+        self.assertNotIn("Empty", out)
+        long_row = next(r for r in rows if r.startswith("20-20"))
+        self.assertTrue(long_row.endswith("..."))
+        code, out = self.run_ctx("doc", "backlog", "sema", "--items")
+        self.assertEqual(code, 0)
+        self.assertNotIn("first item", out)
+        self.assertIn("20-20", out)
+
+    def test_doc_lead_prints_each_heading_with_its_first_lines(self):
+        self.write("docs/backlog.md", self.BACKLOG)
+        _, out = self.run_ctx("doc", "backlog", "--lead", "1")
+        self.assertIn("5-15\t  ## Parser\n6-6\t    - first item, short\n", out)
+        self.assertIn("17-17\t    prose only", out)
+        self.assertNotIn("continued here", out)
+        _, out = self.run_ctx("doc", "backlog", "parser", "--lead", "2")
+        self.assertIn("continued here", out)
+        self.assertNotIn("Sema", out)
+
+    def test_decision_default_cap_names_the_rest(self):
+        body = "".join(f"line {i}\n" for i in range(60))
+        self.write("docs/decisions.md", "# D\n\n## D-001 Long\n" + body)
+        _, out = self.run_ctx("d", "1")
+        self.assertIn("(22 more lines: read docs/decisions.md:43-64)", out)
+        self.assertNotIn("line 50", out)
+        _, out = self.run_ctx("d", "1", "-n", "100")
+        self.assertIn("line 59", out)
+
+    def test_try_accepts_a_file_with_or_without_a_mode(self):
+        seen = []
+        self.addCleanup(setattr, ctx, "cmd_try", ctx.cmd_try)
+        ctx.cmd_try = lambda args: seen.append((args.mode, args.file)) or 0
+        for argv in (["a.charmi"], ["check", "a.charmi"], [], ["check"], ["-"]):
+            self.run_ctx("try", *argv)
+        self.assertEqual(seen, [("run", "a.charmi"), ("check", "a.charmi"), ("run", None), ("check", None), ("run", "-")])
+
+    def test_decision_range_prints_a_shared_heading_once_and_skips_unassigned_ids(self):
+        code, out = self.run_ctx("d", "D-010..D-012")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("## D-010..D-012 A range"), 1)
+        self.assertIn("ten to twelve", out)
+        code, out = self.run_ctx("d", "1..21")
+        self.assertEqual(code, 0)
+        self.assertNotIn("not in docs/decisions.md", out)
+        self.assertIn("## D-001 First", out)
+        self.assertIn("D-021 Another", out)
+        code, out = self.run_ctx("d", "500..502")
+        self.assertEqual(code, 1)
+        self.assertIn("no decision in", out)
+        code, out = self.run_ctx("d", "1", "999")
+        self.assertEqual(code, 1)  # a missing explicit id fails, whatever else was found
+        self.assertIn("D-999: not in docs/decisions.md", out)
+
+    def test_decision_summary_shows_three_lines_and_full_text_with_n(self):
+        self.write("docs/decisions.md", "# D\n\n## D-001 First\na\nb\nc\nd\ne\n\n## D-002 Second\nx\n")
+        _, out = self.run_ctx("d", "1..2", "D-1", "D-2")
+        self.assertIn("## D-001 First\n4\ta\n5\tb\n6\tc\n(", out)
+        self.assertIn("more lines: read docs/decisions.md:7-", out)
+        self.assertNotIn("\te\n", out)
+        _, out = self.run_ctx("d", "1..2", "D-1", "D-2", "-n", "20")
+        self.assertIn("\te\n", out)
+        _, out = self.run_ctx("d", "1", "2")
+        self.assertIn("\te\n", out)
+
+    def test_grep_in_markdown_shows_the_nearest_heading(self):
+        self.write("docs/spec.md", "# Spec\n\n## 4.6 Defer\ntext marker here\n\n### 4.6.1 Inner\nmarker deeper\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "marker", "docs")
+        self.assertIn("[4.6 Defer 3-8] text marker here", out)
+        self.assertIn("[4.6.1 Inner 6-8] marker deeper", out)
+
+    def test_uses_name_the_declaration_with_its_range(self):
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("uses", "helper", "src")
+        self.assertIn("[helper 12-17] fn helper(a: i32) i32 {", out)
+
+    def test_outline_with_a_line_range_lists_only_declarations_starting_in_it(self):
+        _, out = self.run_ctx("outline", "src/demo.charmi", "11-18")
+        self.assertIn("12-17\tfn helper", out)
+        self.assertNotIn("Point", out)
+        self.assertNotIn("helper works", out)
+        with self.assertRaises(SystemExit):
+            self.run_ctx("outline", "src/demo.charmi", "banana")
+
+    def test_grep_falls_back_to_basic_regex_then_to_a_fixed_string(self):
+        self.write("src/fb.charmi", "struct HIndex {\nfn f() { ConstDecl(1) }\nlet k = Kind.Let(1)\n"
+                                    "pub fn eval_type(a) {\nx(\"T001\")\ninterface {\nlet q = (z\nlet w = [z\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        for pattern, hit_line in (("HIndex {", "1"), ("ConstDecl(", "2"), ("Kind.Let\\b\\|Kind.Let(", "3"),
+                                  ("pub fn eval_type\\b\\|pub fn eval_type(", "4"), ('("T[0-9]*"', "5"),
+                                  ("interface {", "6")):
+            code, out = self.run_ctx("grep", pattern, "src/fb.charmi")
+            self.assertEqual(code, 0, pattern)
+            self.assertRegex(out, rf"\n  {hit_line}\t", pattern)
+        _, out = self.run_ctx("grep", "ConstDecl(", "src/fb.charmi")
+        self.assertIn("(pattern read as basic regex", out)
+        _, out = self.run_ctx("grep", "[z", "src/fb.charmi")  # an unclosed bracket is bad in both regex forms
+        self.assertIn("(pattern read as fixed string)", out)
+        self.assertRegex(out, r"\n  8\t")
+
+    def test_grep_context_lines_are_marked_and_capped(self):
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "-C", "1", "-F", "return a", "src")
+        self.assertIn("  13-\tif a > 0 {", out)
+        self.assertIn("  14\t[helper 12-17] return a", out)
+        self.assertIn("  15-\t}", out)
+        self.assertIn("./x at FILE:LINE", out)
+
+    def test_grep_after_and_before_are_one_sided_and_gaps_are_marked(self):
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "-A", "1", "-F", "return a", "src")
+        self.assertIn("  15-\t}", out)
+        self.assertNotIn("  13-", out)
+        _, out = self.run_ctx("grep", "-B", "1", "-F", "return a", "src")
+        self.assertIn("  13-\tif a > 0 {", out)
+        self.assertNotIn("  15-", out)
+
+    def test_gaps_between_context_groups_get_a_separator(self):
+        self.write("src/gap.charmi", "fn g() {\n    mark\n    a\n    b\n    c\n    d\n    mark\n}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "-C", "1", "mark", "src/gap.charmi")
+        self.assertIn("  3-\ta\n  --\n  6-\td\n", out)
+        _, out = self.run_ctx("grep", "-C", "2", "mark", "src/gap.charmi")  # the groups touch: no separator
+        self.assertNotIn("  --", out)
+
+    def test_try_and_lsp_pick_build_dev_charmc_even_when_stale(self):
+        os.makedirs(os.path.join(self.root, "charmc", "src"))
+        os.makedirs(os.path.join(self.root, "build", "dev"))
+        source = os.path.join(self.root, "charmc", "src", "a.charmi")
+        dev = os.path.join(self.root, "build", "dev", "charmc")
+        for path in (source, dev):
+            self.write(os.path.relpath(path, self.root), "x")
+        saved = os.environ.pop("CHARMC", None)
+        self.addCleanup(lambda: saved is None or os.environ.__setitem__("CHARMC", saved))
+        os.utime(source, (1000, 1000))
+        os.utime(dev, (2000, 2000))
+        self.assertEqual(ctx.pick_compiler(self.root), (dev, False))
+        os.utime(source, (3000, 3000))  # a source newer than the compiler: still it, flagged
+        self.assertEqual(ctx.pick_compiler(self.root), (dev, True))
+        os.environ["CHARMC"] = source  # $CHARMC wins
+        self.assertEqual(ctx.pick_compiler(self.root), (source, False))
+
+    def test_doc_finds_a_file_by_basename_or_lists_matching_headings(self):
+        os.makedirs(os.path.join(self.root, "docs", "by-example"))
+        self.write("docs/by-example/24-macros.md", "# 24. Macros\n\n## Hygiene rules\ntext\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("doc", "24-macros")
+        self.assertIn("== docs/by-example/24-macros.md", out)
+        code, out = self.run_ctx("doc", "hygiene")
+        self.assertEqual(code, 0)
+        self.assertIn("docs/by-example/24-macros.md:3-5\t## Hygiene rules", out)
+
+    def test_missing_files_suggest_the_closest_tracked_ones(self):
+        self.write("src/collections.charmi", "fn c() {}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        for argv in (("outline", "src/collections/map.charmi"), ("at", "src/collections/map.charmi:3"),
+                     ("sym", "c", "src/collections/map.charmi"), ("doc", "no-such-thing-zz")):
+            with self.assertRaises(SystemExit) as raised:
+                self.run_ctx(*argv)
+            self.assertIn("no such file", str(raised.exception.code))
+            if argv[0] != "doc":
+                self.assertIn("did you mean: src/collections.charmi", str(raised.exception.code))
+
+    def test_at_prints_a_short_declaration_whole_for_each_target(self):
+        code, out = self.run_ctx("at", "src/demo.charmi:8", "src/demo.charmi:20")
+        self.assertEqual(code, 0)
+        self.assertIn("== src/demo.charmi:7-9\n7\t    pub fn norm", out)
+        self.assertIn("9\t    }", out)
+        self.assertIn("== src/demo.charmi:19-21\n19\ttest \"helper works\" {", out)
+        self.assertNotIn("helper(a: i32)", out)
+
+    def test_at_a_long_declaration_gives_the_signature_and_a_window(self):
+        body = "".join(f"    step{i}()\n" for i in range(1, 200))
+        self.write("src/long.charmi", "fn long() {\n" + body + "}\n")
+        _, out = self.run_ctx("at", "src/long.charmi:100")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "== src/long.charmi:1-201 (around line 100: 75-125)")
+        self.assertEqual(lines[1], "1\tfn long() {")
+        self.assertEqual(lines[2], "...")
+        self.assertEqual(lines[3], "75\t    step74()")
+        self.assertIn("100\t    step99()", lines)
+        self.assertTrue(lines[-1].startswith("... (76 more lines: read src/long.charmi:126-201)"))
+        _, out = self.run_ctx("at", "src/long.charmi:3")  # near the top: no gap after the signature
+        self.assertEqual(out.splitlines()[1:3], ["1\tfn long() {", "2\t    step1()"])
+
+    def test_at_outside_a_declaration_shows_the_line_and_a_bad_target_is_an_error(self):
+        _, out = self.run_ctx("at", "src/demo.charmi:11")
+        self.assertEqual(out, "== src/demo.charmi:11-11\n11\t\n")
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", "src/demo.charmi")
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", "src/demo.charmi:999")
 
 
 if __name__ == "__main__":

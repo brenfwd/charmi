@@ -1,25 +1,22 @@
-"""./x sig | hover | def (.agents/skills/charmi-nav/scripts/lspq.py): one-shot answers from the language server."""
+"""./x sig | hover | def (tools/xcli/lsp.py): one-shot answers from the language server."""
 
 import contextlib
-import importlib.util
 import io
 import os
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPTS = os.path.join(ROOT, ".agents", "skills", "charmi-nav", "scripts")
-
-sys.path.insert(0, SCRIPTS)
-spec = importlib.util.spec_from_file_location("agent_lspq", os.path.join(SCRIPTS, "lspq.py"))
-lspq = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(lspq)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from xcli import lsp as lspq  # noqa: E402
+from xcli import nav  # noqa: E402
 
 
 def run(*argv):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        code = lspq.main(list(argv))
+        code = lspq.main(argv[0], list(argv[1:]))
     return code, out.getvalue()
 
 
@@ -56,12 +53,24 @@ class TextTests(unittest.TestCase):
         self.assertEqual(lspq.package_root(os.path.join(ROOT, "std", "ascii.charmi"), ROOT), ROOT)
 
 
+class SignatureTests(unittest.TestCase):
+    def test_referenced_names_skip_keywords_comments_own_name_and_locals(self):
+        body = ["fn walk(node: Node, depth: u32) bool {", "    let seen = visit(node) // ignored_call()",
+                "    if seen { return finish(depth, seen) }", "    walk(node, depth)", "}"]
+        self.assertEqual(lspq.referenced_names(body, "walk"), ["Node", "u32", "bool", "visit", "finish"])
+
+    def test_diagnostic_line_is_path_line_code_message(self):
+        diagnostic = {"range": {"start": {"line": 1, "character": 4}}, "code": "T001", "message": "mismatched\nhelp: x"}
+        self.assertEqual(lspq.diagnostic_line("/repo", "/repo/a/b.charmi", diagnostic), "a/b.charmi:2 T001 mismatched")
+        self.assertEqual(lspq.diagnostic_line("/repo", "/tmp/c.charmi", diagnostic), "/tmp/c.charmi:2 T001 mismatched")
+
+
 class ServerTests(unittest.TestCase):
     """With a compiler: the server's answer; with a compiler older than the tree it may be the declaration's text,
     which carries the same signature."""
 
     def setUp(self):
-        if not lspq.ctx.pick_compiler(ROOT)[0]:
+        if not lspq.pick_compiler(ROOT)[0]:
             self.skipTest("no charmc built")
         here = os.getcwd()
         os.chdir(ROOT)
@@ -72,6 +81,34 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("std/ascii.charmi:10-10", out)
         self.assertIn("pub fn is_digit(c: u8) bool", out)
+
+    def check(self, *files):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = lspq.check_files(list(files))
+        return code, out.getvalue()
+
+    def test_check_files_reports_an_injected_error_and_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = os.path.join(tmp, "bad.charmi")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write('fn main() {\n    let x: i32 = "a"\n}\n')
+            code, out = self.check(bad)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{bad}:2 T001 mismatched types", out)
+        self.assertEqual(out.splitlines()[-1], "file-local; ./x check before committing")
+
+    def test_check_files_accepts_a_clean_file(self):
+        code, out = self.check("std/ascii.charmi")
+        self.assertEqual((code, out.splitlines()[0]), (0, "ok"))
+
+    def test_sym_sigs_lists_what_the_body_references(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = nav.main("sym", ["is_comptime_only", "charmc/src/types.charmi", "--sigs"])
+        self.assertEqual(code, 0)
+        self.assertIn("-- signatures of what the body references:", out.getvalue())
+        self.assertRegex(out.getvalue(), r"fn k\(ts: &Types, t: .*\) Ty\tcharmc/src/types.charmi:\d+")
 
     def test_sig_of_an_unknown_name(self):
         code, out = run("sig", "no_such_function_anywhere_zz", "std/ascii.charmi")

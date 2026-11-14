@@ -15,7 +15,7 @@ Cost of an agent = turns x context size. Keep both down: quiet commands, few rou
 | Step | Command | Time | Notes |
 |---|---|---|---|
 | Compile errors in charmc | `./x q check` | ~10 s | no link; run after every batch of edits |
-| Check one program | `./x q check path/to/file.charmi` | seconds | |
+| Check one file | `./x check FILE.charmi [...]` | ~1 s | language server, `path:line code message`, exit 1 if any; **file-local**: it does not see edits in other files, so `./x q check` before committing |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test tests.unit.test_x` / `./x q test -k NAME` | varies | uses `build/dev/charmc` when built |
 | Try a small program | `./x try [run\|check\|test] [FILE]` | seconds | FILE or stdin; 60 s limit, output capped |
@@ -51,9 +51,32 @@ output names the compiler and says when it is stale) and `--stdlib ./std`; extra
 
 ## Editing
 
-Use the harness's own edit tool, several edits in one turn. Do not edit with `python3 - <<EOF ... s.replace(...)`
-or `sed -i`: 43% of such scripts had no check that the text was found, so a miss is silent, and the script is
-paid for as output. A codemod over many files is a script in `tools/codemods/`, run once.
+A small literal edit is `./x sub FILE OLD NEW [OLD NEW ...]`: each OLD must occur exactly once (`-a`: every
+occurrence), nothing is written unless every pair matched, and the output is one line per pair (a miss prints the
+closest line). Several files: repeat `-f FILE` before its pairs; a multi-line pair is `./x sub FILE <<'EOF'` with
+`<<<<<<<` old `=======` new `>>>>>>>` blocks. A larger rewrite of a block: the harness's edit tool. Never `sed -i`
+or an unchecked `python3 - <<EOF ... s.replace(...)`: 43% of such scripts never checked the text was found, so a
+miss is silent. The reason is checked application, not size. A codemod over many files is a script in
+`tools/codemods/`, run once.
+
+Several edits, a rename, or edit-then-check are one script, `./x py` (stdlib Python plus checked helpers; `--help`
+lists them). Files are written only when the whole script succeeds, reads see the staged text, an exception prints one
+line (the script line and the message) and writes nothing; `--dry` shows the diff, `-c` checks the changed `.charmi`
+files with the language server afterwards.
+
+```
+./x py -c <<'EOF'
+sub("charmc/src/sema/calls.charmi", "check_args(ck, call)", "check_args(ck, call, site)")
+insert_after_decl("charmc/src/sema/calls.charmi", "check_args", NEW_HELPER_TEXT)
+rename("charmc/src/types.charmi", 2114, "is_integer", "is_int")
+for p, line, text in grep(r"check_args\(", "charmc/src"):
+    print(p, line)
+EOF
+```
+
+`rename` follows references across the package and refuses (nothing written) when the server reports a partial
+result or the name is macro-generated; `fix(p, line, "title")` applies a quick fix; `sh(cmd)` runs inside `charmi.slice`
+and sees the files on disk, not the staged text.
 
 ## Rules
 
