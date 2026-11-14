@@ -15,7 +15,7 @@ Cost of an agent = turns x context size. Keep both down: quiet commands, few rou
 | Step | Command | Time | Notes |
 |---|---|---|---|
 | Compile errors in charmc | `./x q check` | ~10 s | no link; run after every batch of edits |
-| Check one program | `./x q check path/to/file.charmi` | seconds | |
+| Check one file | `./x check FILE.charmi [...]` | ~1 s | language server, `path:line code message`, exit 1 if any; **file-local**: it does not see edits in other files, so `./x q check` before committing |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test tests.unit.test_x` / `./x q test -k NAME` | varies | uses `build/dev/charmc` when built |
 | Try a small program | `./x try [run\|check\|test] [FILE]` | seconds | FILE or stdin; 60 s limit, output capped |

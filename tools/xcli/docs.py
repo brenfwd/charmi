@@ -8,8 +8,8 @@ import re
 import sys
 
 from xcli.common import (
-    FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, md_entries, next_fence, print_entries, print_range,
-    read_lines, resolve, shorten,
+    FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, find_file, git, md_entries, missing_file, next_fence,
+    print_entries, print_range, read_lines, resolve, shorten,
 )
 
 
@@ -150,8 +150,45 @@ def print_overview(lines: list[str], sections: list[Entry], start: int, end: int
     return 0 if rows else 1
 
 
+MAX_HEADING_HITS = 40
+DOC_TREES = (":(glob)docs/**/*.md", ":(glob).agents/**/*.md")
+
+
+def find_doc(name: str) -> str | None:
+    """A Markdown file named as a path, a docs/ name, or (`24-macros`) by the basename of the one tracked file under
+    docs/ or .agents/ that has it; None when there is no such file."""
+    found = find_file(name)
+    if found:
+        return found
+    base = name.removesuffix(".md") + ".md"
+    same = [f for f in git("ls-files", "--", *DOC_TREES, cwd=ROOT).split("\n") if os.path.basename(f) == base]
+    if len(same) > 1:
+        sys.exit(f"x doc: `{name}` is ambiguous: {', '.join(same)}")
+    return os.path.join(ROOT, same[0]) if same else None
+
+
+def print_heading_search(query: str) -> int:
+    """No file is named `query`: the headings of docs/**/*.md that contain it, each with its file and range."""
+    wanted = query.lower()
+    rows = []
+    for rel in git("ls-files", "--", DOC_TREES[0], cwd=ROOT).split("\n"):
+        if rel == "docs/decisions.md":  # 2 MB of decision titles: `./x d -k PATTERN`
+            continue
+        rows += [f"{rel}:{e.start}-{e.end}\t{shorten(e.text)}"
+                 for e in md_entries(read_lines(os.path.join(ROOT, rel))) if wanted in e.name.lower()]
+    if not rows:
+        missing_file(query)
+    print(f"no Markdown file named `{query}`; {len(rows)} headings under docs/ contain it:")
+    print("\n".join(rows[:MAX_HEADING_HITS]))
+    if len(rows) > MAX_HEADING_HITS:
+        print(f"({len(rows) - MAX_HEADING_HITS} more: a longer query)")
+    return 0
+
+
 def cmd_doc(args: argparse.Namespace) -> int:
-    path = resolve(args.file)
+    path = find_doc(args.file)
+    if path is None:
+        return print_heading_search(" ".join([args.file, *args.query]))
     lines = read_lines(path)
     sections = md_entries(lines)
     rel = os.path.relpath(path, ROOT)

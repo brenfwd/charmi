@@ -18,10 +18,12 @@ import subprocess
 import sys
 import time
 
-from xcli.common import ROOT, dispatch, entries_of, git, pick_compiler, read_lines, resolve
+from xcli.common import CHARMI_DECL, ROOT, Entry, dispatch, entries_of, git, pick_compiler, read_lines, resolve
 from xcli.nav import ALL_SOURCES, definition_hits, definition_pattern
 
 REQUEST_SECONDS = 20
+NO_DIAGNOSTICS = 60000  # diagnosticsDelayMs for probes that never wait for diagnostics
+IMMEDIATE_DIAGNOSTICS = 0
 MAX_HOVER_LINES = 10
 MAX_TARGETS = 12
 IDENT = re.compile(r"[A-Za-z_]\w*")
@@ -39,7 +41,7 @@ class NoAnswer(Exception):
 class Server:
     """A `charmc lsp` process spoken to over stdio; one per invocation."""
 
-    def __init__(self, compiler: str, top: str, root: str):
+    def __init__(self, compiler: str, top: str, root: str, diagnostics_delay_ms: int = NO_DIAGNOSTICS):
         env = dict(os.environ, CHARMI_STDLIB=os.path.join(top, "std"))
         self.proc = subprocess.Popen([compiler, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, cwd=root, env=env)
@@ -47,7 +49,7 @@ class Server:
         self.opened: set[str] = set()
         self.buffer = b""
         self.request("initialize", {"processId": os.getpid(), "rootUri": "file://" + root, "capabilities": {},
-                                    "initializationOptions": {"diagnosticsDelayMs": 60000}})
+                                    "initializationOptions": {"diagnosticsDelayMs": diagnostics_delay_ms}})
         self.notify("initialized", {})
 
     def write(self, message: dict) -> None:
@@ -105,6 +107,19 @@ class Server:
         uri = self.open(path)
         return self.request(method, {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}})
 
+    def diagnostics(self, paths: list[str]) -> dict[str, list[dict]]:
+        """Open `paths` and wait for the server to publish diagnostics for each: {path: [diagnostic]}."""
+        uris = {self.open(path): path for path in paths}
+        published: dict[str, list[dict]] = {}
+        deadline = time.monotonic() + REQUEST_SECONDS
+        while len(published) < len(uris):
+            message = self.read_message(deadline)
+            if message.get("method") == "textDocument/publishDiagnostics":
+                params = message["params"]
+                if params["uri"] in uris:
+                    published[uris[params["uri"]]] = params["diagnostics"]
+        return published
+
     def close(self) -> None:
         try:
             self.request("shutdown", None)
@@ -112,6 +127,8 @@ class Server:
             self.proc.wait(timeout=5)
         except (NoAnswer, subprocess.TimeoutExpired):
             self.proc.kill()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            pipe.close()
 
 
 def utf16_col(text: str, index: int) -> int:
@@ -191,14 +208,14 @@ def describe(top: str, path: str, line: int, name: str = "") -> str:
     return f"{rel}:{entry.start}-{entry.end}" if entry else f"{rel}:{line}"
 
 
-def start(top: str, path: str) -> tuple[Server | None, str]:
+def start(top: str, path: str, diagnostics_delay_ms: int = NO_DIAGNOSTICS) -> tuple[Server | None, str]:
     """The server for `path`'s package, or None and why not."""
     compiler, stale = pick_compiler(top)
     if not compiler:
         return None, "no compiler built (./x dev)"
     note = "compiler older than charmc/src (./x dev)" if stale else ""
     try:
-        return Server(compiler, top, package_root(path, top)), note
+        return Server(compiler, top, package_root(path, top), diagnostics_delay_ms), note
     except (NoAnswer, OSError) as e:
         return None, f"the language server did not start: {e}"
 
@@ -270,6 +287,100 @@ def cmd_sig(args: argparse.Namespace, top: str) -> int:
     if server:
         server.close()
     return 0
+
+
+FILE_LOCAL_NOTE = "file-local; ./x check before committing"
+
+
+def diagnostic_line(top: str, path: str, diagnostic: dict) -> str:
+    """`path:line code message` (the first line of the message)."""
+    line = diagnostic["range"]["start"]["line"] + 1
+    message = diagnostic["message"].split("\n")[0]
+    shown = os.path.relpath(path, top) if path.startswith(top + "/") else path
+    return f"{shown}:{line} {diagnostic.get('code', '')} {message}"
+
+
+def check_files(files: list[str]) -> int:
+    """`./x check FILE.charmi...`: the language server's diagnostics for each file; 1 when there are any (or no
+    answer).  The server analyzes one document, so cross-file errors need the whole-compiler `./x check`."""
+    top = top_level()
+    paths = [os.path.abspath(resolve(f)) for f in files]
+    server, note = start(top, paths[0], IMMEDIATE_DIAGNOSTICS)
+    if not server:
+        print(f"x check: {note}")
+        return 1
+    count = 0
+    try:
+        published = server.diagnostics(paths)
+    except NoAnswer as e:
+        print(f"x check: no diagnostics from the language server: {e}")
+        return 1
+    finally:
+        server.close()
+    for path in paths:
+        for diagnostic in published[path]:
+            print(diagnostic_line(top, path, diagnostic))
+            count += 1
+    print(f"{count} diagnostics in {len(paths)} files" if count else "ok")
+    print(FILE_LOCAL_NOTE)
+    return 1 if count else 0
+
+
+MAX_SIGS = 25
+LOCAL_BINDING = re.compile(r"\b(?:let|var) +(?:mut +)?([A-Za-z_]\w*)|\b([A-Za-z_]\w*) *:(?!:)")
+NOT_CALLEE_DIRS = ("tests/", "examples/")  # their fixtures define throwaway functions and types
+
+
+def referenced_names(lines: list[str], own: str) -> list[str]:
+    """The identifiers of a body (comments dropped; keywords, `own`, and names the body binds as parameters or
+    locals skipped) in order of first appearance."""
+    code = [text.split("//")[0] for text in lines]
+    bound = {m[m.lastindex] for text in code for m in LOCAL_BINDING.finditer(text)}
+    seen: dict[str, None] = {}
+    for text in code:
+        for m in IDENT.finditer(text):
+            if m.group(0) not in KEYWORDS and m.group(0) != own and m.group(0) not in bound:
+                seen.setdefault(m.group(0))
+    return list(seen)
+
+
+def callee_definitions(top: str, names: list[str], near: str) -> dict[str, tuple[str, int, str]]:
+    """{name: (path, line, declaration text)} of the function or type each of `names` is declared as, one tracked
+    `.charmi` definition each (the one in the file `near` when there is one)."""
+    pattern = rf"\b(fn|macro|const) +({'|'.join(map(re.escape, names))})\b"
+    found: dict[str, tuple[str, int, str]] = {}
+    for path, line, text in definition_hits(top, pattern, []):
+        m = CHARMI_DECL.match(text)
+        name = m and (m.group("name") or m.group("tname"))
+        fixture = path.startswith(NOT_CALLEE_DIRS) and not near.startswith(NOT_CALLEE_DIRS)
+        if name in names and path.endswith(".charmi") and not fixture and (name not in found or path == near):
+            found[name] = (path, line, text)
+    return found
+
+
+def print_signatures(top: str, path: str, lines: list[str], entry: Entry) -> None:
+    """After a printed body: one line per distinct function or type it references, with its signature from the
+    language server (the declaration's text when there is no answer)."""
+    near = os.path.relpath(path, top)
+    names = referenced_names(lines[entry.start - 1:entry.end], entry.name)
+    found = callee_definitions(top, names, near) if names else {}
+    shown = [n for n in names if n in found][:MAX_SIGS]
+    print(f"-- signatures of what the body references: {len(shown)}"
+          + (f" of {len(found)}" if len(found) > len(shown) else ""))
+    server, _ = start(top, path) if shown else (None, "")
+    for name in shown:
+        where, line, text = found[name]
+        signature = text.strip().rstrip("{").rstrip()
+        if server:
+            col = utf16_col(text, re.search(rf"\b{re.escape(name)}\b", text).start())
+            try:
+                lines_of = hover_text(server.at("textDocument/hover", os.path.join(top, where), line, col), top)
+                signature = lines_of[0] if lines_of else signature
+            except NoAnswer:
+                server = None
+        print(f"  {signature}\t{where}:{line}")
+    if server:
+        server.close()
 
 
 def add_sig(sub) -> None:

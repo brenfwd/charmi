@@ -30,10 +30,10 @@ tokens are re-reads).
 |---|---|
 | `git status`, `git log`, `git branch`, `date`, reading the whole checklist | `./x st; ./x todo <slice or checklist path>` (your first call) |
 | `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME` (definition + body), `./x sig NAME` (signature and doc only), `./x hover\|def FILE:LINE` (types, where a call goes), `./x uses NAME [paths]` (uses + enclosing decl) |
-| `cat FILE`, paging with `sed -n`, `head`, `tail` | `./x outline FILE [-k PAT]` or `./x map DIR -k PAT`, then read that line range only |
+| `cat FILE`, paging with `sed -n`, `head`, `tail`, `grep -A/-B/-C` | `./x at FILE:LINE [...]` (the declaration holding the line), `./x outline FILE [A-B] [-k PAT]`, `./x map DIR -k PAT`; never a `\| grep` / `\| head` filter on ./x output (use `-k` or paths) |
 | reading `docs/spec.md`, `docs/internals.md`, `docs/decisions.md` (2 MB) | `./x doc spec <heading>`, `./x d D-NNNN`, `./x d -k PAT` |
 | a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |
-| `grep -n REGEX` over several files, `git diff` of a whole lane | `./x grep REGEX [paths]` (hits with their declaration), `./x changed [BASE]` (files, +/-, declarations) |
+| `grep -n REGEX`, `git grep -n -E 'a\|b' -- dirs`, `git diff` of a whole lane | `./x grep REGEX [paths]` (hits with their declaration; a bad regex is retried as basic, then fixed), `./x changed [BASE]` (files, +/-, declarations) |
 | a scratch file plus a hand-written `systemd-run ... charmc run` | `./x try [run\|check\|test] [FILE]` (or stdin) |
 | `sed -i`, `python3 - <<EOF ... replace` | the edit tool |
 | reading a gate log | `./x why <lane>` |

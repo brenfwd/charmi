@@ -46,6 +46,22 @@ class TestRoutingTests(unittest.TestCase):
         self.assertEqual(build.resolve_test_module("test_xcli_build"), "tests.unit.test_xcli_build")
 
 
+class CheckRoutingTests(unittest.TestCase):
+    """`./x check` with .charmi files goes to the language server; without, to the whole-compiler check (no compiler
+    is needed to decide)."""
+
+    def test_files_select_the_language_server(self):
+        self.assertEqual(build.check_files(["a.charmi", "std/b.charmi"]), ["a.charmi", "std/b.charmi"])
+
+    def test_no_files_keep_the_whole_compiler_check_and_its_flags(self):
+        self.assertEqual(build.check_files([]), [])
+        self.assertEqual(build.check_files(["--stdlib", "std"]), [])
+
+    def test_files_mixed_with_other_arguments_are_a_usage_error(self):
+        with self.assertRaises(SystemExit):
+            build.check_files(["a.charmi", "--verbose"])
+
+
 class TryFormTests(unittest.TestCase):
     def parse(self, *argv: str):
         import argparse

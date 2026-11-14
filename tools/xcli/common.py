@@ -42,13 +42,41 @@ def read_lines(path: str) -> list[str]:
         return f.read().split("\n")
 
 
-def resolve(path: str) -> str:
-    """A path as given, or relative to the repository, or a docs/ shorthand (`spec` -> docs/spec.md)."""
+MAX_SUGGESTIONS = 5
+
+
+def find_file(path: str) -> str | None:
+    """A path as given, or relative to the repository, or a docs/ shorthand (`spec` -> docs/spec.md); None if none exists."""
     for cand in (path, os.path.join(ROOT, path), os.path.join(ROOT, "docs", path + ".md"),
                  os.path.join(ROOT, "docs", path)):
         if os.path.isfile(cand):
             return cand
-    sys.exit(f"x: no such file: {path}")
+    return None
+
+
+def resolve(path: str) -> str:
+    found = find_file(path)
+    return found if found else missing_file(path)
+
+
+def closest_files(path: str) -> list[str]:
+    """Up to MAX_SUGGESTIONS tracked files whose path, then whose basename, is closest to `path`."""
+    import difflib
+
+    tracked = git("ls-files", cwd=ROOT).split("\n")
+    by_name: dict[str, list[str]] = {}
+    for f in tracked:
+        by_name.setdefault(os.path.basename(f), []).append(f)
+    close = difflib.get_close_matches(path, tracked, n=MAX_SUGGESTIONS, cutoff=0.5)
+    for name in difflib.get_close_matches(os.path.basename(path), list(by_name), n=MAX_SUGGESTIONS, cutoff=0.6):
+        close += [f for f in by_name[name] if f not in close]
+    return close[:MAX_SUGGESTIONS]
+
+
+def missing_file(path: str):
+    """Exit with `no such file` and the tracked files closest to it."""
+    close = closest_files(path)
+    sys.exit(f"x: no such file: {path}" + (f" (did you mean: {', '.join(close)}?)" if close else ""))
 
 
 def shorten(text: str) -> str:

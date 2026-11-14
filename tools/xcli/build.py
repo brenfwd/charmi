@@ -183,11 +183,22 @@ def cmd_test(argv: list[str]) -> int:
     return exec_or_report([*UV_TESTS, "tests/run_tests.py", *argv])
 
 
+def check_files(argv: list[str]) -> list[str]:
+    """The `.charmi` files `./x check` is asked about (empty: the whole-compiler check, which takes any flags);
+    files with anything else beside them are a usage error."""
+    files = [a for a in argv if a.endswith(".charmi")]
+    if files and len(files) != len(argv):
+        sys.exit("x check: pass only .charmi files (or nothing, for the whole-compiler check)")
+    return files
+
+
 def cmd_check(argv: list[str]) -> int:
+    files = check_files(argv)
+    if files:
+        from xcli import lsp
+
+        return lsp.check_files(files)
     compiler = find_fast_charmc()
-    explicit_files = any(a.endswith(".charmi") for a in argv)
-    if explicit_files:
-        return exec_or_report([compiler, "check", *argv])
     os.chdir(os.path.join(ROOT, "charmc"))
     return exec_or_report([compiler, "check", "src/main.charmi", "--stdlib", os.path.join(ROOT, "std"), *argv])
 

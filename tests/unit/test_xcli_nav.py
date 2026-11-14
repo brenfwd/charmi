@@ -234,6 +234,14 @@ class CtxTest(unittest.TestCase):
         os.chdir(os.path.join(self.root, "src"))
         self.assertEqual(os.path.realpath(ctx.q_log_dir()), os.path.realpath(os.path.join(self.root, "build", "q")))
 
+    def test_q_failure_block_lines_are_capped_like_other_output(self):
+        log = ["noise"] * 50 + ["FAIL: test_a (m.T)", "- " + "x" * 700, "+ " + "y" * 700, "AssertionError: differ"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ctx.print_log_report(log, 1, "x.log")
+        self.assertLessEqual(max(len(row) for row in out.getvalue().splitlines()), ctx.TEXT_WIDTH + 8)
+        self.assertIn("AssertionError: differ", out.getvalue())
+
     def test_q_prints_the_first_failure_block(self):
         log = ["noise"] * 50 + ["=" * 70, "FAIL: test_a (m.T)", "Traceback (most recent call last):",
                                 "  File x, line 1", "AssertionError: 1 != 2", "=" * 70, "FAIL: test_b (m.T)", "later"]
@@ -277,9 +285,9 @@ class CtxTest(unittest.TestCase):
         code, out = self.run_ctx("grep", "helper\\(", "src")
         self.assertEqual(code, 0)
         self.assertIn("3 hits in 2 files", out)
-        self.assertIn("[other] ", out)
-        self.assertIn("[helper] ", out)
-        self.assertIn("[helper works] ", out)
+        self.assertIn("[other 1-3] ", out)
+        self.assertIn("[helper 12-17] ", out)
+        self.assertIn("[helper works 19-21] ", out)
         code, out = self.run_ctx("grep", "nomatchanywhere", "src")
         self.assertEqual(code, 1)
 
@@ -551,8 +559,101 @@ class CtxTest(unittest.TestCase):
         self.git("init", "-q")
         self.commit_all("init")
         _, out = self.run_ctx("grep", "marker", "docs")
-        self.assertIn("[4.6 Defer] text marker here", out)
-        self.assertIn("[4.6.1 Inner] marker deeper", out)
+        self.assertIn("[4.6 Defer 3-8] text marker here", out)
+        self.assertIn("[4.6.1 Inner 6-8] marker deeper", out)
+
+    def test_uses_name_the_declaration_with_its_range(self):
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("uses", "helper", "src")
+        self.assertIn("[helper 12-17] fn helper(a: i32) i32 {", out)
+
+    def test_outline_with_a_line_range_lists_only_declarations_starting_in_it(self):
+        _, out = self.run_ctx("outline", "src/demo.charmi", "11-18")
+        self.assertIn("12-17\tfn helper", out)
+        self.assertNotIn("Point", out)
+        self.assertNotIn("helper works", out)
+        with self.assertRaises(SystemExit):
+            self.run_ctx("outline", "src/demo.charmi", "banana")
+
+    def test_grep_falls_back_to_basic_regex_then_to_a_fixed_string(self):
+        self.write("src/fb.charmi", "struct HIndex {\nfn f() { ConstDecl(1) }\nlet k = Kind.Let(1)\n"
+                                    "pub fn eval_type(a) {\nx(\"T001\")\ninterface {\nlet q = (z\nlet w = [z\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        for pattern, hit_line in (("HIndex {", "1"), ("ConstDecl(", "2"), ("Kind.Let\\b\\|Kind.Let(", "3"),
+                                  ("pub fn eval_type\\b\\|pub fn eval_type(", "4"), ('("T[0-9]*"', "5"),
+                                  ("interface {", "6")):
+            code, out = self.run_ctx("grep", pattern, "src/fb.charmi")
+            self.assertEqual(code, 0, pattern)
+            self.assertRegex(out, rf"\n  {hit_line}\t", pattern)
+        _, out = self.run_ctx("grep", "ConstDecl(", "src/fb.charmi")
+        self.assertIn("(pattern read as basic regex", out)
+        _, out = self.run_ctx("grep", "[z", "src/fb.charmi")  # an unclosed bracket is bad in both regex forms
+        self.assertIn("(pattern read as fixed string)", out)
+        self.assertRegex(out, r"\n  8\t")
+
+    def test_grep_context_lines_are_marked_and_capped(self):
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "-C", "1", "-F", "return a", "src")
+        self.assertIn("  13-\tif a > 0 {", out)
+        self.assertIn("  14\t[helper 12-17] return a", out)
+        self.assertIn("  15-\t}", out)
+        self.assertIn("./x at FILE:LINE", out)
+
+    def test_doc_finds_a_file_by_basename_or_lists_matching_headings(self):
+        os.makedirs(os.path.join(self.root, "docs", "by-example"))
+        self.write("docs/by-example/24-macros.md", "# 24. Macros\n\n## Hygiene rules\ntext\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("doc", "24-macros")
+        self.assertIn("== docs/by-example/24-macros.md", out)
+        code, out = self.run_ctx("doc", "hygiene")
+        self.assertEqual(code, 0)
+        self.assertIn("docs/by-example/24-macros.md:3-5\t## Hygiene rules", out)
+
+    def test_missing_files_suggest_the_closest_tracked_ones(self):
+        self.write("src/collections.charmi", "fn c() {}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        for argv in (("outline", "src/collections/map.charmi"), ("at", "src/collections/map.charmi:3"),
+                     ("sym", "c", "src/collections/map.charmi"), ("doc", "no-such-thing-zz")):
+            with self.assertRaises(SystemExit) as raised:
+                self.run_ctx(*argv)
+            self.assertIn("no such file", str(raised.exception.code))
+            if argv[0] != "doc":
+                self.assertIn("did you mean: src/collections.charmi", str(raised.exception.code))
+
+    def test_at_prints_a_short_declaration_whole_for_each_target(self):
+        code, out = self.run_ctx("at", "src/demo.charmi:8", "src/demo.charmi:20")
+        self.assertEqual(code, 0)
+        self.assertIn("== src/demo.charmi:7-9\n7\t    pub fn norm", out)
+        self.assertIn("9\t    }", out)
+        self.assertIn("== src/demo.charmi:19-21\n19\ttest \"helper works\" {", out)
+        self.assertNotIn("helper(a: i32)", out)
+
+    def test_at_a_long_declaration_gives_the_signature_and_a_window(self):
+        body = "".join(f"    step{i}()\n" for i in range(1, 200))
+        self.write("src/long.charmi", "fn long() {\n" + body + "}\n")
+        _, out = self.run_ctx("at", "src/long.charmi:100")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "== src/long.charmi:1-201 (around line 100: 75-125)")
+        self.assertEqual(lines[1], "1\tfn long() {")
+        self.assertEqual(lines[2], "...")
+        self.assertEqual(lines[3], "75\t    step74()")
+        self.assertIn("100\t    step99()", lines)
+        self.assertTrue(lines[-1].startswith("... (76 more lines: read src/long.charmi:126-201)"))
+        _, out = self.run_ctx("at", "src/long.charmi:3")  # near the top: no gap after the signature
+        self.assertEqual(out.splitlines()[1:3], ["1\tfn long() {", "2\t    step1()"])
+
+    def test_at_outside_a_declaration_shows_the_line_and_a_bad_target_is_an_error(self):
+        _, out = self.run_ctx("at", "src/demo.charmi:11")
+        self.assertEqual(out, "== src/demo.charmi:11-11\n11\t\n")
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", "src/demo.charmi")
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", "src/demo.charmi:999")
 
 
 if __name__ == "__main__":

@@ -9,15 +9,20 @@ import subprocess
 import sys
 
 from xcli.common import (
-    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, print_entries, print_range, read_lines,
-    resolve, shorten,
+    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, missing_file, print_entries, print_range,
+    read_lines, resolve, shorten,
 )
+
+LINE_RANGE = re.compile(r"(\d+)-(\d+)")
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
     path = resolve(args.file)
     lines = read_lines(path)
     entries = entries_of(path, lines, consts=args.all)
+    if args.range:
+        first, last = map(int, LINE_RANGE.fullmatch(args.range).groups())
+        entries = [e for e in entries if first <= e.start <= last]
     if args.k:
         pat = re.compile(args.k, re.IGNORECASE)
         entries = [e for e in entries if pat.search(e.text)]
@@ -44,6 +49,8 @@ def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str,
         for p in paths:
             if os.path.isdir(os.path.join(top, p)):
                 specs += [f":(glob){p}/**/{g}" for g in SOURCE_GLOBS]
+            elif not os.path.exists(os.path.join(top, p)) and not re.search(r"[*?\[]", p):
+                missing_file(p)
             else:
                 specs.append(p)
     res = subprocess.run(["git", "-C", top, "grep", "-nE", pattern, "--", *specs], capture_output=True, text=True,
@@ -71,10 +78,61 @@ def cmd_sym(args: argparse.Namespace) -> int:
     for full, lines, e in found[:30]:
         if show_body and len(found) <= 3:
             print_range(full, lines, e.start, e.end, MAX_BODY)
+            if args.sigs and full.endswith(".charmi"):
+                from xcli import lsp  # the language-server client is loaded only for --sigs
+
+                lsp.print_signatures(ROOT, full, lines, e)
         else:
             print(f"{os.path.relpath(full, ROOT)}:{e.start}-{e.end}\t{shorten(e.text)}")
     if len(found) > 30:
         print(f"({len(found) - 30} more: pass paths to narrow)")
+    return 0
+
+
+AT_WHOLE_LINES = 80
+AT_AROUND = 25
+
+
+def split_target(spec: str) -> tuple[str, int]:
+    path, _, line = spec.rpartition(":")
+    if not path or not line.isdigit():
+        sys.exit(f"x at: expected FILE:LINE (e.g. charmc/src/types.charmi:812), got {spec}")
+    return resolve(path), int(line)
+
+
+def print_numbered(lines: list[str], first: int, last: int) -> None:
+    for n in range(first, last + 1):
+        print(f"{n}\t{lines[n - 1]}")
+
+
+def print_at(path: str, line: int) -> None:
+    """The declaration holding `line`: whole when it is short, else its signature line and the lines around `line`."""
+    lines = read_lines(path)
+    if not 1 <= line <= len(lines):
+        sys.exit(f"x at: {os.path.relpath(path, ROOT)} has {len(lines)} lines")
+    holder = enclosing_entry(entries_of(path, lines, consts=True), line)
+    rel = os.path.relpath(path, ROOT)
+    start, end = (holder.start, holder.end) if holder else (line, line)
+    if end - start + 1 <= AT_WHOLE_LINES:
+        print(f"== {rel}:{start}-{end}")
+        print_numbered(lines, start, end)
+        return
+    first, last = max(start, line - AT_AROUND), min(end, line + AT_AROUND)
+    print(f"== {rel}:{start}-{end} (around line {line}: {first}-{last})")
+    if first > start:
+        print_numbered(lines, start, start)  # the signature line
+        if first > start + 1:
+            print("...")
+        first = max(first, start + 1)
+    print_numbered(lines, first, last)
+    if last < end:
+        print(f"... ({end - last} more lines: read {rel}:{last + 1}-{end})")
+
+
+def cmd_at(args: argparse.Namespace) -> int:
+    """For each FILE:LINE the declaration that holds it: what `sed -n 'A,Bp'` after a grep would print."""
+    for spec in args.targets:
+        print_at(*split_target(spec))
     return 0
 
 
@@ -119,15 +177,32 @@ def enclosing(entries: list[Entry], line: int) -> str:
     return holder.name if holder else ""
 
 
+def enclosing_label(entries: list[Entry], line: int) -> str:
+    """`[name start-end] ` for the innermost declaration holding `line` (Markdown: the nearest heading), else ""."""
+    holder = enclosing_entry(entries, line)
+    return f"[{holder.name} {holder.start}-{holder.end}] " if holder else ""
+
+
 DEFAULT_SEARCH_PATHS = ["charmc", "std", "tests", "tools", "examples"]
 
 
+MAX_CONTEXT = 20
+INTERPRETATIONS = (("-E", "extended regex"),
+                   ("-G", "basic regex: `(` and `{` are literal, `\\|` is alternation"),
+                   ("-F", "fixed string"))
+FIXED_ONLY = INTERPRETATIONS[-1:]
+
+
+class PatternRejected(Exception):
+    """`git grep` refused the pattern (or its arguments); the message is its complaint."""
+
+
 def git_grep_hits(flags: list[str], pattern: str, paths: list[str]) -> dict[str, list[tuple[int, str]]]:
-    """`git grep -n FLAGS PATTERN -- PATHS` as {file: [(line, text)]}; a bad pattern ends the command."""
+    """`git grep -n FLAGS PATTERN -- PATHS` as {file: [(line, text)]}; raises PatternRejected on an error."""
     res = subprocess.run(["git", "-C", ROOT, "grep", "-nI", *flags, "-e", pattern, "--", *paths],
                          capture_output=True, text=True, check=False)
     if res.returncode > 1:
-        sys.exit(f"x grep: git grep failed: {res.stderr.strip() or 'rc=' + str(res.returncode)}")
+        raise PatternRejected(res.stderr.strip() or f"rc={res.returncode}")
     hits: dict[str, list[tuple[int, str]]] = {}
     for row in res.stdout.splitlines():
         parts = row.split(":", 2)
@@ -136,21 +211,38 @@ def git_grep_hits(flags: list[str], pattern: str, paths: list[str]) -> dict[str,
     return hits
 
 
+def grep_with_fallback(interpretations, flags: list[str], pattern: str, paths: list[str]):
+    """The hits of the first interpretation of `pattern` that `git grep` accepts (a note says which one, when it is
+    not the first); an error from the last one ends the command."""
+    for n, (flag, meaning) in enumerate(interpretations):
+        try:
+            hits = git_grep_hits([flag, *flags], pattern, paths)
+        except PatternRejected as rejected:
+            if n == len(interpretations) - 1:
+                sys.exit(f"x grep: git grep failed: {rejected}")
+            continue
+        if n:
+            print(f"(pattern read as {meaning})")
+        return hits
+
+
 def cmd_uses(args: argparse.Namespace) -> int:
     """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
     paths = args.paths or list(SOURCE_GLOBS)
-    return print_hits(git_grep_hits(["-w", "-F"], args.name, paths), f"use of `{args.name}`", args.paths or [ALL_SOURCES])
+    hits = grep_with_fallback(FIXED_ONLY, ["-w"], args.name, paths)
+    return print_hits(hits, f"use of `{args.name}`", args.paths or [ALL_SOURCES])
 
 
 def cmd_grep(args: argparse.Namespace) -> int:
     """A regex search grouped by file, each hit with its declaration."""
     paths = args.paths or DEFAULT_SEARCH_PATHS + ["docs"]
-    flags = ["-F" if args.fixed else "-E"] + (["-i"] if args.ignore_case else []) + (["-w"] if args.word else [])
-    hits = git_grep_hits(flags, args.regex, paths)
+    flags = (["-i"] if args.ignore_case else []) + (["-w"] if args.word else [])
+    hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, args.regex, paths)
     what = f"match of `{args.regex}`"
     if args.files_only or args.count:
         return print_file_counts(hits, what, paths, with_counts=args.count)
-    return print_hits(hits, what, paths)
+    context = min(max(args.after, args.before, args.context), MAX_CONTEXT)
+    return print_hits(hits, what, paths, context)
 
 
 def print_no_hits(what: str, paths: list[str]) -> int:
@@ -167,8 +259,9 @@ def print_file_counts(hits: dict[str, list[tuple[int, str]]], what: str, paths: 
     return 0
 
 
-def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str]) -> int:
-    """At most MAX_USES hits, the biggest files first, each with the declaration it is in; per-file counts for the rest."""
+def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str], context: int = 0) -> int:
+    """At most MAX_USES hits, the biggest files first, each with the declaration it is in and `context` lines around
+    it; per-file counts for the rest."""
     total = sum(len(v) for v in hits.values())
     if not total:
         return print_no_hits(what, paths)
@@ -183,12 +276,22 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
                   + "; pass a path to see them)")
             break
         full = os.path.join(ROOT, path)
-        entries = entries_of(full, read_lines(full), consts=True) if path.endswith(HIT_CONTEXT_FILES) else []
+        lines = read_lines(full)
+        entries = entries_of(full, lines, consts=True) if path.endswith(HIT_CONTEXT_FILES) else []
         print(f"{path} ({len(rows)})")
+        printed: set[int] = set()
+        hit_lines = {line for line, _ in rows}
         for line, text in rows[: MAX_USES - shown]:
-            where = enclosing(entries, line)  # Markdown: the nearest heading, `4.6 Defer`
-            print(f"  {line}\t{'[' + where + '] ' if where else ''}{shorten(text)[:100]}")
+            around = range(max(1, line - context), min(len(lines), line + context) + 1)
+            for n in around:
+                if n == line:
+                    print(f"  {line}\t{enclosing_label(entries, line)}{shorten(text)[:100]}")
+                elif n not in printed and n not in hit_lines:
+                    print(f"  {n}-\t{shorten(lines[n - 1])[:100]}")
+                printed.add(n)
         shown += len(rows)
+    if context:
+        print("(context lines are marked N-; the whole declaration: ./x at FILE:LINE)")
     return 0
 
 
@@ -245,9 +348,16 @@ def cmd_changed(args: argparse.Namespace) -> int:
     return 0
 
 
+def line_range(text: str) -> str:
+    if not LINE_RANGE.fullmatch(text):
+        raise argparse.ArgumentTypeError(f"expected a line range A-B, got `{text}`")
+    return text
+
+
 def add_outline(sub) -> None:
     o = sub.add_parser("outline")
     o.add_argument("file")
+    o.add_argument("range", nargs="?", metavar="A-B", type=line_range, help="only declarations starting in lines A-B")
     o.add_argument("-k", metavar="PATTERN", help="only entries matching this regex")
     o.add_argument("--all", action="store_true", help="also plain constants")
     o.set_defaults(run=cmd_outline)
@@ -258,7 +368,15 @@ def add_sym(sub) -> None:
     s.add_argument("name")
     s.add_argument("paths", nargs="*")
     s.add_argument("-b", "--body", action="store_true", help="print bodies for up to 3 definitions")
+    s.add_argument("--sigs", action="store_true",
+                   help="after each body: the signature of every function and type it references")
     s.set_defaults(run=cmd_sym)
+
+
+def add_at(sub) -> None:
+    a = sub.add_parser("at")
+    a.add_argument("targets", nargs="+", metavar="FILE:LINE")
+    a.set_defaults(run=cmd_at)
 
 
 def add_map(sub) -> None:
@@ -285,6 +403,9 @@ def add_grep(sub) -> None:
     g.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
     g.add_argument("-c", "--count", action="store_true",
                    help="only file names with their hit counts (with -l too: the same as -c)")
+    for flag, dest in (("-A", "after"), ("-B", "before"), ("-C", "context")):
+        g.add_argument(flag, dest=dest, type=int, default=0, metavar="N",
+                       help=f"{flag} N: N context lines per hit (at most {MAX_CONTEXT}); `./x at FILE:LINE` shows more")
     for flag in ("-n", "-r", "-R", "-E", "-H"):  # already what this command does; accepted so habits do not fail
         g.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
     g.set_defaults(run=cmd_grep)
@@ -296,7 +417,7 @@ def add_changed(sub) -> None:
     ch.set_defaults(run=cmd_changed)
 
 
-ADDERS = {"outline": add_outline, "sym": add_sym, "map": add_map, "uses": add_uses, "grep": add_grep,
+ADDERS = {"at": add_at, "outline": add_outline, "sym": add_sym, "map": add_map, "uses": add_uses, "grep": add_grep,
           "changed": add_changed}
 
 
