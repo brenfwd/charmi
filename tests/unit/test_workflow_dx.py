@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord"),
@@ -115,6 +116,10 @@ class PreflightTests(unittest.TestCase):
                 os.environ["CHARMC"] = fake_cc
                 os.environ["CHARMI_WASM_STAGE1_CACHE"] = os.path.join(cache_d, "s1")
                 os.environ["CHARMI_WASM_HEAD"] = os.path.join(cache_d, "empty-head")
+                # the seed-keyed stage 1 (D-3276) of this fake tree is the cached fake compiler
+                stage1 = mock.patch.object(preflight, "find_stage1_compiler", return_value=os.path.join(s1_dir, "charmc"))
+                stage1.start()
+                self.addCleanup(stage1.stop)
 
                 os.environ["FAKE_FMT_FAIL"] = "1"
                 self.assertEqual(preflight.run_preflight(repo, base=base_sha, quiet=True), 1)

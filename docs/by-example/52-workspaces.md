@@ -41,7 +41,7 @@ import std.testing
 /// The number of vowels in `s`.
 pub fn vowels(s: Str) usize {
     var n: usize = 0
-    for c in s.bytes() {
+    for c in s.as_bytes() {
         if c == b'a' or c == b'e' or c == b'i' or c == b'o' or c == b'u' { n = n +% 1 }
     }
     n

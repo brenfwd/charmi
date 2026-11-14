@@ -10,7 +10,7 @@ const REPO = path.resolve(import.meta.dir, "..", "..", "..", "..");
 
 function lexerKeywords(): string[] {
   const src = fs.readFileSync(path.join(REPO, "charmc", "src", "lexer.charmi"), "utf8");
-  const m = /pub const KEYWORDS: \[\d+\]\[\]u8 = \[([^\]]*)\]/.exec(src);
+  const m = /pub const KEYWORDS: \[(?:\d+|_)\]\[\]u8 = \[([^\]]*)\]/.exec(src);
   if (m === null) throw new Error("KEYWORDS not found in charmc/src/lexer.charmi");
   return [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]);
 }
