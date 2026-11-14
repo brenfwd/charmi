@@ -1,0 +1,227 @@
+"""tools/coord/queue_runner.py (./x queue add | run | list): lanes land batch by batch; a lane that conflicts or
+breaks the cheap checks or the gate is bounced alone, a lane built on it goes with it, and the rest land.
+Real git repositories in a temporary directory; the checks and the gate are stand-ins that look at marker files."""
+
+import contextlib
+import importlib.util
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+COORD = os.path.join(ROOT, "tools", "coord")
+sys.path.insert(0, COORD)
+spec = importlib.util.spec_from_file_location("queue_runner", os.path.join(COORD, "queue_runner.py"))
+qr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(qr)
+
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+
+def git(cwd, *argv):
+    done = subprocess.run(["git", *argv], cwd=cwd, capture_output=True, text=True, check=False,
+                          env={**os.environ, **GIT_ENV})
+    if done.returncode != 0:
+        raise AssertionError(f"git {' '.join(argv)}: {done.stderr}")
+    return done.stdout.strip()
+
+
+class FakeSteps:
+    """The cheap check fails while a file named `lint-bad` is in the tree, the gate while `gate-bad` is; a green
+    gate pushes HEAD to master, as gatepush.sh does."""
+
+    def __init__(self, worktree):
+        self.worktree = worktree
+        self.calls = []
+
+    def has(self, name):
+        return os.path.exists(os.path.join(self.worktree, name))
+
+    def cheap(self):
+        self.calls.append("cheap")
+        return (not self.has("lint-bad"), "lint: duplicate code W006")
+
+    def regen(self):
+        self.calls.append("regen")
+        return True, ""
+
+    def gate_only(self, tests):
+        self.calls.append("gate")
+        return (not self.has("gate-bad"), "VERIFY full=1 bootstrap=0\nFAIL: test_x")
+
+    def gate_and_push(self, tests):
+        ok, out = self.gate_only(tests)
+        self.tests = tests
+        if ok:
+            git(self.worktree, "push", "-q", "origin", "HEAD:master")
+        return ok, out
+
+
+class QueueTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = os.path.realpath(tmp.name)
+        self.origin = os.path.join(self.top, "origin.git")
+        self.main = os.path.join(self.top, "charmi")
+        git(self.top, "init", "-q", "--bare", "-b", "master", self.origin)
+        git(self.top, "clone", "-q", self.origin, self.main)
+        for key, value in GIT_ENV.items():
+            patch = mock.patch.dict(os.environ, {key: value})
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.commit("master", "base.txt", "base\n", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue"),
+                                           "CHARMI_SOURCE_ROOT": self.top})
+        env.start()
+        self.addCleanup(env.stop)
+        root = mock.patch.object(qr, "ROOT", self.main)
+        root.start()
+        self.addCleanup(root.stop)
+        self.worktree = qr.ensure_worktree(self.main)
+        self.steps = FakeSteps(self.worktree)
+
+    def commit(self, branch, name, text, branch_from="master"):
+        if branch_from:
+            git(self.main, "checkout", "-q", "-B", branch, branch_from)
+        with open(os.path.join(self.main, name), "w", encoding="utf-8") as f:
+            f.write(text)
+        git(self.main, "add", name)
+        git(self.main, "commit", "-q", "-m", f"{branch}: {name}")
+        if branch != "master":
+            git(self.main, "push", "-q", "-f", "origin", branch)
+            git(self.main, "checkout", "-q", "master")
+
+    def add(self, lane, tests=""):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = qr.main(["add", lane, "--no-start", *(["--tests", tests] if tests else [])])
+        return code, out.getvalue()
+
+    def run_queue(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return qr.run_batch(self.worktree, qr.pending()[: qr.BATCH], self.steps)
+
+    def lanes(self, kind):
+        return sorted(n.split("-", 1)[1][:-5] for n in os.listdir(qr.state(kind)))
+
+    def on_master(self, name):
+        git(self.main, "fetch", "-q", "origin")
+        return name in git(self.main, "ls-tree", "--name-only", "origin/master").split()
+
+    def events(self):
+        with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_batch_lands_with_one_merge_commit_per_lane_and_the_union_of_the_tests(self):
+        for lane in ("a", "b", "c"):
+            self.commit(lane, f"{lane}.txt", lane)
+        self.add("a", "tests.unit.test_a")
+        self.add("b", "tests.unit.test_b -k x")
+        self.add("c", "tests.unit.test_a")
+        landed, bounced = self.run_queue()
+        self.assertEqual([e.lane for e in landed], ["a", "b", "c"])
+        self.assertEqual(bounced, [])
+        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate"])
+        self.assertEqual(self.steps.tests, "tests.unit.test_a tests.unit.test_b -k x")
+        self.assertTrue(all(self.on_master(f"{lane}.txt") for lane in "abc"))
+        self.assertEqual(git(self.main, "rev-list", "--count", "--merges", "origin/master"), "3")
+        self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
+        self.assertEqual(self.lanes("pending"), [])
+        self.assertIn(" BATCH a b c\n", self.events())
+        self.assertRegex(self.events(), r" LANDED a b c at [0-9a-f]{7,}")
+
+    def test_a_lane_that_conflicts_is_bounced_and_the_others_land(self):
+        self.commit("a", "base.txt", "a's version\n")
+        self.commit("b", "base.txt", "b's version\n")
+        self.commit("c", "c.txt", "c")
+        for lane in "abc":
+            self.add(lane)
+        landed, bounced = self.run_queue()
+        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a", "c"], ["b"]))
+        self.assertIn(" BOUNCED b: merge conflict", self.events())
+        self.assertIn("base.txt", self.events())
+
+    def test_a_lane_that_breaks_the_cheap_checks_is_found_without_a_gate(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("b", "lint-bad", "x")
+        self.commit("c", "c.txt", "c")
+        self.commit("d", "d.txt", "d")
+        for lane in "abcd":
+            self.add(lane)
+        landed, bounced = self.run_queue()
+        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a", "c", "d"], ["b"]))
+        self.assertEqual(self.steps.calls.count("gate"), 1)
+        self.assertIn(" BOUNCED b: preflight failed (./x why queue): lint: duplicate code W006", self.events())
+        self.assertFalse(self.on_master("lint-bad"))
+
+    def test_a_lane_that_fails_the_gate_is_bisected_out(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("b", "b.txt", "b")
+        self.commit("c", "gate-bad", "x")
+        for lane in "abc":
+            self.add(lane)
+        landed, bounced = self.run_queue()
+        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a", "b"], ["c"]))
+        self.assertIn(" BOUNCED c: gate failed", self.events())
+        self.assertFalse(self.on_master("gate-bad"))
+        self.assertTrue(self.on_master("b.txt"))
+
+    def test_a_lane_built_on_a_bounced_lane_is_bounced_with_it(self):
+        self.commit("a", "gate-bad", "x")
+        self.commit("a2", "a2.txt", "on top of a", branch_from="a")
+        self.commit("c", "c.txt", "c")
+        for lane in ("a", "a2", "c"):
+            self.add(lane)
+        landed, bounced = self.run_queue()
+        self.assertEqual([e.lane for e in landed], ["c"])
+        self.assertEqual(sorted(e.lane for e in bounced), ["a", "a2"])
+        self.assertIn(" BOUNCED a2: built on a, which was bounced", self.events())
+
+    def test_a_single_failing_lane_is_bounced_without_bisecting(self):
+        self.commit("a", "gate-bad", "x")
+        self.add("a")
+        self.assertEqual([e.lane for e in self.run_queue()[1]], ["a"])
+        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate"])
+        self.assertEqual(self.lanes("bounced"), ["a"])
+
+    def test_add_checks_the_branch(self):
+        code, out = self.add("nowhere")
+        self.assertEqual(code, 2)
+        self.assertIn("push the branch first", out)
+        self.commit("a", "a.txt", "a")
+        self.assertEqual(self.add("a")[0], 0)
+        self.assertIn("already pending", self.add("origin/a")[1])
+        self.run_queue()
+        self.assertIn("already on origin/master", self.add("a")[1])
+        self.assertEqual(self.lanes("pending"), [])
+
+    def test_a_lane_that_reached_master_another_way_is_cleared(self):
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        git(self.main, "push", "-q", "origin", "origin/a:master")
+        landed, bounced = self.run_queue()
+        self.assertEqual((landed, bounced), ([], []))
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertEqual(self.steps.calls, [])
+
+    def test_run_takes_batches_until_the_queue_is_empty_and_holds_the_lock(self):
+        for i in range(6):
+            self.commit(f"l{i}", f"l{i}.txt", "x")
+            self.add(f"l{i}")
+        args = type("Args", (), {"once": False, "idle": 0})()
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(qr, "after_landing", lambda main: None):
+            self.assertEqual(qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None), 0)
+        self.assertEqual(len(self.lanes("landed")), 6)
+        self.assertEqual(self.steps.calls.count("gate"), 2)  # a batch of 4, then a batch of 2
+        self.assertFalse(qr.runner_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()

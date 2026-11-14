@@ -146,6 +146,34 @@ Board messages (keep this exact shape so the shepherd can parse them):
 
 The hooks above do not exist in Antigravity: the same rules are in CLAUDE.md and the lane brief, and the swarm's
 `monitor` and verifiers are what notices a lane ignoring them.
+## Landing: the merge queue (user, 2026-11-14; replaces waves and `integ<N>` branches)
+
+Measured that day: an 11-lane and a 15-lane wave took 76 and 84 minutes from merge start to landed, with 2 and 3
+full gates; 7 of 12 full gates failed, and every lane of a wave waited for the slowest one.  So lanes no longer
+wait for a wave:
+
+- **A lane that is DONE is queued at once:** `./x queue add <branch> --tests "<GATE_TESTS>"` (the lane does it; add
+  it yourself if it did not).  Tooling, docs and hook branches go the same way; nothing "rides the next wave".
+- **One runner lands batches of up to four**, oldest first, in its own worktree (`charmi-queue`): `--no-ff` merge
+  per lane, `./x preflight` (with the lint tests), regen, the ordinary gate (smoke or full by the changed paths),
+  push, fast-forward of the main checkout.  `./x queue add` starts it; it exits when idle.
+- **A lane that conflicts or fails is BOUNCED alone** with the reason (cheap checks are bisected in seconds, a
+  failed gate by re-gating halves); a lane built on it is bounced too; the rest land.  A bounced lane gets a short
+  fixer agent with the reason and `./x why queue`, then `./x queue add` again.
+- **You watch one file:** `./x wait --new ~/.local/share/charmi-coord/queue/log -k 'LANDED|BOUNCED'` in the
+  background, re-armed after each event; `./x queue list` shows the runner, the pending lanes and the last events.
+  Log each LANDED/BOUNCED in `waves.txt` as before.
+- **Only the queue pushes master.**  Do not merge, gate or push an integration branch by hand, and do not land
+  anything "ungated at the user's request" unless the user asks again for that case.
+- **After a landing:** master-ci still runs the full tier on every new master and bisects a RED to a lane's merge
+  commit; `./x wait --master-ci <sha>` tells you.  Seed refresh and phase B are unchanged (`charmi-seed`), except
+  that phase-B lanes are queued like any other once the seed has landed.
+- **Keep lanes small and rebased:** a lane rebases (`./x rebase`) and runs `./x preflight` before it is queued;
+  the fewer cross-lane surprises reach the gate, the fewer bisections.
+
+The "Wave lifecycle" below still describes planning, briefs, worktrees, cleanup and the seed; its integration
+steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded by the queue.
+
 ## Wave lifecycle
 
 1. **Plan:** pick open slices from `docs/checklists/phase11-ergonomics.md` / `phase12-build-tool.md` (per-slice files

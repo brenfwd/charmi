@@ -34,11 +34,17 @@ class FileCondition:
     """A file has a line matching `pattern` (no pattern: it exists and is not empty).  Only what was appended since
     the last look is read; a file that shrank or was replaced is read again from the start."""
 
-    def __init__(self, path: str, pattern: re.Pattern | None):
+    def __init__(self, path: str, pattern: re.Pattern | None, only_new: bool = False):
         self.path = path
         self.pattern = pattern
         self.offset = 0
         self.identity: tuple[int, int] | None = None
+        if only_new and pattern is not None:  # start after what the file holds now
+            try:
+                info = os.stat(path)
+                self.offset, self.identity = info.st_size, (info.st_dev, info.st_ino)
+            except OSError:
+                pass
         self.line_no = 0
         self.partial = ""
         self.found = ""
@@ -197,7 +203,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             pattern = re.compile(args.k)
         except re.error:
             pattern = re.compile(re.escape(args.k))
-    conditions += [FileCondition(path, pattern) for path in args.files]
+    conditions += [FileCondition(path, pattern, only_new=args.new) for path in args.files]
     conditions += [PidCondition(pid) for pid in args.pid]
     if not conditions:
         sys.exit("usage: ./x wait FILE... [-k REGEX] | --pid PID... | --master-ci [SHA]   [-t SECONDS] [--all]")
@@ -230,6 +236,7 @@ def add_wait(sub) -> None:
     w.add_argument("--master-ci", nargs="?", const="", metavar="SHA",
                    help="wait for master-ci's verdict on SHA (default: origin/master); exit 0 GREEN, 1 RED")
     w.add_argument("--all", action="store_true", help="wait for every condition, not the first")
+    w.add_argument("--new", action="store_true", help="with -k: only lines written from now on (an event log)")
     w.add_argument("-t", type=int, default=DEFAULT_SECONDS, metavar="SECONDS",
                    help=f"give up after this long with exit 124 (default {DEFAULT_SECONDS}, at most {MAX_SECONDS})")
     w.set_defaults(run=cmd_wait)
