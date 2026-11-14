@@ -65,6 +65,97 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual(lspq.diagnostic_line("/repo", "/tmp/c.charmi", diagnostic), "/tmp/c.charmi:2 T001 mismatched")
 
 
+class FakeServer:
+    """A language server that publishes after `delay` fake seconds, or never (delay None); no real waiting."""
+
+    def __init__(self, delay, diagnostics=()):
+        self.delay, self.found, self.requests, self.closed = delay, list(diagnostics), 0, False
+        self.clock = None  # set by check_files
+        self.now = 0.0
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def diagnostics(self, paths, seconds=lspq.DIAGNOSTICS_SECONDS):
+        self.requests += 1
+        if self.delay is None or self.delay > seconds:
+            self.advance(seconds)
+            raise lspq.NoAnswer("no answer in time")
+        self.advance(self.delay)
+        return {p: self.found for p in paths}
+
+    def unanswered(self, paths):
+        return list(paths) if self.delay is None else []
+
+    def close(self):
+        self.closed = True
+
+
+class CheckOutcomeTests(unittest.TestCase):
+    def check(self, server, note=""):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = lspq.check_files(["std/ascii.charmi"], clock=lambda: server.now, starter=lambda *a: (server, note))
+        return code, out.getvalue().splitlines()
+
+    def test_no_answer_is_exit_3_and_names_the_file_and_the_limit(self):
+        server = FakeServer(None)
+        code, lines = self.check(server)
+        self.assertEqual(code, lspq.NOT_CHECKED)
+        self.assertEqual(lines, ["x check: std/ascii.charmi: no answer from the language server in "
+                                 f"{lspq.DIAGNOSTICS_SECONDS} s; not checked (run ./x q check)"])
+        self.assertEqual(server.requests, 1)
+        self.assertTrue(server.closed)
+
+    def test_a_late_answer_is_taken_and_a_slow_check_gets_a_note(self):
+        server = FakeServer(lspq.DIAGNOSTICS_SECONDS - 1)
+        code, lines = self.check(server)
+        self.assertEqual((code, lines[0]), (0, "ok"))
+        self.assertRegex(lines[-1], r"^\(89\.0 s: this file imports most of the compiler; ./x q check costs about")
+
+    def test_a_fast_check_has_no_note_and_a_stale_compiler_is_said_first(self):
+        code, lines = self.check(FakeServer(1.0), "compiler older than charmc/src (./x dev)")
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], "x check: compiler older than charmc/src (./x dev); diagnostics may be wrong")
+        self.assertEqual(lines[-1], lspq.FILE_LOCAL_NOTE)
+
+    def test_diagnostics_are_exit_1(self):
+        diagnostic = {"range": {"start": {"line": 0, "character": 0}}, "code": "T001", "message": "bad"}
+        self.assertEqual(self.check(FakeServer(0.5, [diagnostic]))[0], 1)
+
+    def test_no_compiler_is_not_checked(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = lspq.check_files(["std/ascii.charmi"], starter=lambda *a: (None, "no compiler built (./x dev)"))
+        self.assertEqual(code, lspq.NOT_CHECKED)
+
+
+class ServerClockTests(unittest.TestCase):
+    def test_diagnostics_wait_is_bounded_by_the_injected_clock(self):
+        server = object.__new__(lspq.Server)
+        server.opened, server.published, server.versions, server.texts = {"file:///x"}, {}, {}, {}
+        now = [0.0]
+        server.clock = lambda: now[0]
+        reads = []
+
+        def read_message(deadline):
+            reads.append(deadline)
+            now[0] += 40
+            if now[0] > deadline:
+                raise lspq.NoAnswer("no answer in time")
+            if len(reads) == 2:
+                server.published["file:///x"] = []
+
+        server.read_message = read_message
+        self.assertEqual(server.diagnostics(["/x"]), {"/x": []})  # answers at 80 s of the 90
+        server.published.clear()
+        reads.clear()
+        now[0] = 0.0
+        with self.assertRaises(lspq.NoAnswer):
+            server.diagnostics(["/x"], seconds=30)
+        self.assertEqual(reads, [30.0])
+
+
 class ServerTests(unittest.TestCase):
     """With a compiler: the server's answer; with a compiler older than the tree it may be the declaration's text,
     which carries the same signature."""

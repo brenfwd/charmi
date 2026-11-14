@@ -29,7 +29,8 @@ class Command:
 COMMANDS = (
     Command("check", "check [FILE.charmi...]",
             "Fast type-check of charmc/src/main.charmi (~8s, no link); with files: their diagnostics from the language\n"
-            "server (file-local, ~1s)", INNER, "build", needs_slice=True),
+            "server (file-local; ~1s, up to 10 s+ for files that import the compiler, waits at most 90 s).\n"
+            "Exit codes with files: 0 clean, 1 diagnostics, 3 not checked (no answer from the server)", INNER, "build", needs_slice=True),
     Command("dev", "dev [prev_charmc]", "Build -O0 build/dev/charmc under charmc-slot + lld (~90s)", INNER, "coord",
             needs_slice=True, aliases=("devbuild",)),
     Command("fmt", "fmt [--check] [paths...]", "Format Charmi trees (or check formatting with --check)", INNER, "build",
@@ -87,9 +88,9 @@ COMMANDS = (
     Command("d", "d D-1479 [...] | -k PAT", "Print decisions by number, or search decision titles", NAV, "docs"),
     Command("doc", "doc NAME [heading... | -k REGEX]", "One section of docs/NAME.md (spec, internals, std, ...); no heading lists them",
             NAV, "docs"),
-    Command("grep", "grep [-i] [-F] [-w] [-l|-c] [-m N] [--include GLOB] [--exclude GLOB] REGEX [paths...]",
+    Command("grep", "grep [-i] [-F] [-w] [-l|-c] [-m N] [-k PAT] [--include GLOB] [--exclude GLOB] REGEX [paths...]",
             "Regex search grouped by file, each hit with its declaration, capped at ~60 hits; -l/-c (exclusive) list "
-            "files, most hits first", NAV, "nav"),
+            "files, most hits first; -k keeps hits whose line or declaration matches PAT", NAV, "nav"),
     Command("changed", "changed [BASE]",
             "Files changed since BASE (default: merge-base with origin/master): +/- and declarations", NAV, "nav"),
     Command("sub", "sub [-a] FILE OLD NEW [...]",
@@ -97,7 +98,7 @@ COMMANDS = (
             "`<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin; `-f FILE` repeats for several files", NAV, "edit"),
     Command("py", "py [--dry] [-c] CODE|FILE.py",
             "Python with checked edits, search and language-server helpers as one transaction: files are written only if\n"
-            "the script succeeds; `--dry` shows the diff, `-c` checks the result; `./x py --help` lists the helpers",
+            "the script succeeds; `--dry` shows the diff, `-c` checks the result (exit 3: edits written, not checked); `./x py --help` lists the helpers",
             NAV, "py", needs_slice=True),
     Command("q", "q [-t SECS] <cmd...>",
             "Run an ./x subcommand (or `-- command`) with output in build/q/*.log;\n"
