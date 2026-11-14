@@ -486,7 +486,7 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no decision in", out)
         code, out = self.run_ctx("d", "1", "999")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)  # a missing explicit id fails, whatever else was found
         self.assertIn("D-999: not in docs/decisions.md", out)
 
     def test_decision_summary_shows_three_lines_and_full_text_with_n(self):
