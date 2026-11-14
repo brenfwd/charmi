@@ -12,6 +12,7 @@ import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import diagnostics.oom
+import features
 import fold
 import hir
 import hir.HExprKind
@@ -235,13 +236,51 @@ pub fn check_assoc_call(
 
 /// `recv.name(args)`: a built-in method, a closure call, a callable field
 /// or a method of the receiver's type with its receiver adjusted.
-pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
+pub fn check_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    expected: ?TypeId,
+) Abort!ExprId {
     let c = mcall(ck, e)
     calls.warn_unexpanded_macro(ck, bc, c.callee)?
     if annotations.row_annotation_call(ck, bc, e, c.base, c.name)? is Some(h) {
         return Ok(h)  // `f.annotation(A)` on a `T.fields` row (D-1760)
     }
     let recv = check_receiver(ck, bc, c.base)?
+    let h = method_call_on(ck, bc, e, expected, recv)?
+    if not bc.v.retry_literal_as_str { return Ok(h) }
+    bc.v.retry_literal_as_str = false
+    let str_t = str_literal_method(ck, c.base, c.name)? ?? return Err(Abort.Internal)
+    let as_str = coerce.coerce(ck, bc, recv, Some(str_t))?
+    method_call_on(ck, bc, e, expected, as_str)
+}
+
+/// The `Str` type when `base` is a string literal and `name` a method of `Str`: the literal is read as a `Str`.
+fn str_literal_method(ck: &mut Checker, base: NodeId, name: Text) Abort!?TypeId {
+    if not is_str_literal(ck, base) { return Ok(None) }
+    let str_t = strs.std_str_type(ck)? ?? return Ok(None)
+    if strs.assoc_fn(ck, str_t, ck.ds.get_text(name)).is_none() { return Ok(None) }
+    Ok(Some(str_t))
+}
+
+/// `base` is a string literal (in parentheses or not).
+fn is_str_literal(ck: &Checker, base: NodeId) bool {
+    match ck.ast.get(helpers.unparen(&ck.ast, ast.NodeId { i: base })) {
+        Some(n) => n.kind is ast.Kind.StrLit(_),
+        None => false,
+    }
+}
+
+/// `check_method_call` once its receiver `recv` is checked.
+fn method_call_on(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    expected: ?TypeId,
+    recv: ExprId,
+) Abort!ExprId {
+    let c = mcall(ck, e)
     let rty = coerce.hty(ck, recv)
     if core.is_err(rty) { return give_up(ck, bc, c.args, c.span) }
     if rty == types.NEVER {
@@ -339,7 +378,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         return variants.check_map(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)
     }
     if builtin and variants.convert_method(ck, nm_b, st) is Some(conv) {
-        return variants.check_convert(ck, bc, c.span, c.args, nm_b, conv, cur, st)
+        return variants.check_convert(ck, bc, c.span, c.args, nm_b, conv, cur, st, expected)
     }
     let is_closure = ck.ts.closure_of(st).is_some()
     if is_closure and text_is(ck, c.name, "call") {
@@ -421,6 +460,12 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
             let l = label(ck, "not supported yet")?
             report(ck, "T015", m, c.name_span, l, None)?
         } else {
+            if elem == types.U8 and str_literal_method(ck, c.base, c.name)?.is_some() {
+                // `"a".cmp("b")`: a literal is a `Str` where only `Str` has the method (patterns unit 2 review);
+                // nothing is reported or checked yet, and `check_method_call` checks the call again.
+                bc.v.retry_literal_as_str = true
+                return expr.err_expr(ck, c.span)
+            }
             var help: ?Text = None
             if text_is(ck, c.name, "len") and (is_arr or is_slice) and c.args.len == 0 {
                 help = Some(label(ck, "`len` is a field: write `.len` without parentheses")?)
@@ -438,6 +483,11 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
                 let hl = copy_name(ck, c.name, &mut hb)
                 let hn = hb.slice(0, hl) ?? return Err(Abort.Internal)
                 help = strs.bytes_method_help(ck, hn)?
+            }
+            if help.is_none() and
+                is_str_literal(ck, c.base) and
+                strs.std_str_type(ck)? is Some(str_t) {
+                help = did_you_mean_method(ck, str_t, c.name)?  // `"abc".length()`: as for a `Str`
             }
             say(ck, "no method named `")?
             say_text(ck, c.name)?
@@ -540,6 +590,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
                 } else {
                     help = default_method_help(ck, st, c.name, c.base_span, rty)?
                 }
+                if help.is_none() { help = did_you_mean_method(ck, st, c.name)? }
                 say(ck, "no method named `")?
                 say_text(ck, c.name)?
                 say(ck, "` on type `")?
@@ -2701,6 +2752,56 @@ pub fn default_method_help(
         return Err(Abort.Internal)
     }
     constrained.default_method_help(ck, st, nb.as_slice(), sp, Some(ty))
+}
+
+/// Names other languages give a method, and the name std gives it (`m.put(k, v)` is `m.insert(k, v)`): N004's
+/// did-you-mean tries these before the spelling nearest to the name.
+const METHOD_SYNONYMS: [_]([]u8, []u8) = [
+    ("put", "insert"),
+    ("set", "insert"),
+    ("add", "push"),
+    ("append", "push"),
+    ("push_back", "push"),
+    ("items", "as_slice"),
+    ("to_slice", "as_slice"),
+    ("size", "len"),
+    ("length", "len"),
+    ("count", "len"),
+    ("contains_key", "contains"),
+    ("has", "contains"),
+    ("pop_back", "pop"),
+]
+
+/// N004's "did you mean `insert`?" for a method of `st` that another language's name or a misspelling `name`
+/// stands for (patterns unit 2 review).
+fn did_you_mean_method(ck: &mut Checker, st: TypeId, name: Text) Abort!?Text {
+    var names = List(u8).init(ck.alloc)
+    defer names.deinit()
+    let assoc = if ck.ts.struct_of(st) is Some(s) {
+        s.assoc.as_slice()
+    } else if ck.ts.enum_of(st) is Some(e) {
+        e.assoc.as_slice()
+    } else {
+        return Ok(None)
+    }
+    for a in assoc {
+        if names.len() > 0 { names.push(b',')? }
+        names.extend_from_slice(ck.ts.text(a.name))?
+    }
+    let want = ck.ds.get_text(name)
+    var near: ?[]u8 = None
+    for (other, ours) in METHOD_SYNONYMS {
+        if other == want and features.has_item(names.as_slice(), ours) { near = Some(ours) }
+    }
+    if near.is_none() { near = features.closest(ck.alloc, names.as_slice(), want)? }
+    let c = match near {
+        Some(c) => c,
+        None => return Ok(None),
+    }
+    say(ck, "did you mean `")?
+    say(ck, c)?
+    say(ck, "`?")?
+    Ok(Some(take(ck)?))
 }
 
 /// TEMP(8e): an `ast.Call` with an `ast.Field` callee: its parts.
