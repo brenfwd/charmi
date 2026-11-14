@@ -423,28 +423,34 @@ def fix(p: str, line: int, title: str | None = None) -> str:
 FMT_HANG_SECONDS = 120  # stops a hung formatter only
 
 
-def formatted(text: str, p: str) -> str:
-    """`text` through `charmc fmt -` (stdin to stdout); a formatter error raises EditError with its first error line."""
-    compiler, _ = pick_compiler(_ROOT)
-    if not compiler:
-        raise EditError(f"{p}: formatting: no compiler built (./x dev)")
+def formatted(compiler: str, text: str, p: str) -> str:
+    """`text` through `charmc fmt -` (formatted text on stdout, diagnostics on stderr); a formatter error raises
+    EditError with its first error line.  Line endings are kept as the formatter wrote them."""
     try:
-        done = subprocess.run([compiler, "fmt", "-"], input=text, capture_output=True, text=True, check=False,
+        done = subprocess.run([compiler, "fmt", "-"], input=text.encode(), capture_output=True, check=False,
                               timeout=FMT_HANG_SECONDS)
     except subprocess.TimeoutExpired:
-        raise EditError(f"{p}: formatting: the formatter hung (over {FMT_HANG_SECONDS} s)")
+        raise EditError(f"{p}: formatting: the formatter hung (over {FMT_HANG_SECONDS} s)") from None
+    except OSError as e:
+        raise EditError(f"{p}: formatting: cannot run {compiler}: {e}") from None
     if done.returncode != 0:
-        first = next((line for line in done.stderr.splitlines() if line.startswith("error")), done.stderr.strip())
+        lines = [line for line in done.stderr.decode(errors="replace").splitlines() if line.strip()]
+        first = next((line for line in lines if line.startswith("error")), lines[0] if lines else "")
         raise EditError(f"{p}: formatting: {first or f'charmc fmt exited {done.returncode}'}")
-    return done.stdout
+    return done.stdout.decode()
 
 
 @api("fmt(*paths)", "format .charmi files with `charmc fmt -`, on the staged text")
 def fmt(*paths: str) -> None:
+    compiler = pick_compiler(_ROOT)[0] if paths else ""
+    if paths and not compiler:
+        raise EditError("formatting: no compiler built (./x dev)")
     for p in paths:
         path = absolute(p)
+        if not path.endswith(".charmi"):
+            raise EditError(f"{p}: formatting: not a Charmi file")
         text = staged_text(path)
-        result = formatted(text, p)
+        result = formatted(compiler, text, p)
         if result != text:
             stage(path, result)
 

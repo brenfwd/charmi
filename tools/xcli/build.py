@@ -203,7 +203,7 @@ def fmt_arguments(argv: list[str]) -> tuple[list[str], list[str]]:
     paths = [a for a in argv if not a.startswith("-")]
     for path in paths:
         if not path.endswith(".charmi") and not os.path.isdir(os.path.join(ROOT, path)):
-            raise FmtPathError(f"x fmt: not a Charmi file: {path} (Python is checked by ruff in ci.sh's lint)")
+            raise FmtPathError(f"x fmt: not a Charmi file or directory: {path} (Python is checked by ruff in ci.sh's lint)")
     return flags, paths or FMT_DEFAULT_PATHS
 
 

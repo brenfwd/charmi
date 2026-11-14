@@ -28,14 +28,14 @@ class FmtRoutingTests(unittest.TestCase):
         self.assertEqual(build.fmt_arguments(["--check"]), (["--check"], build.FMT_DEFAULT_PATHS))
 
     def test_any_other_file_is_refused_with_the_path(self):
-        with self.assertRaisesRegex(build.FmtPathError, r"^x fmt: not a Charmi file: tools/x\.py \(Python is checked by ruff"):
+        with self.assertRaisesRegex(build.FmtPathError, r"^x fmt: not a Charmi file or directory: tools/x\.py \(Python is checked by ruff"):
             build.fmt_arguments(["std", "tools/x.py"])
 
     def test_cmd_fmt_exits_2_without_running_the_compiler(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(build.cmd_fmt(["--check", "README.md"]), 2)
-        self.assertIn("not a Charmi file: README.md", err.getvalue())
+        self.assertIn("not a Charmi file or directory: README.md", err.getvalue())
 
 
 class TestRoutingTests(unittest.TestCase):
