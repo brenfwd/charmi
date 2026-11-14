@@ -513,7 +513,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 
 ## 12f features (D-2042..D-2046) left for unit 2 (2026-11-11)
 
-- **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The flag hint's list (`LONG_FLAGS` in cli.charmi) is a hand-written copy of the parser's flags (the parser is an if-chain, not a table); tests/unit/test_cli_flags.py keeps it equal (D-2755); [open, L] make the parser table-driven.  The off dependency's files are still loaded and checked (cost, not correctness): [open]; examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open] needs it as a package.
+- **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The table-driven flag parser and skipping an off dependency's bodies are done (D-3295); its files are still parsed and resolved (imports need the item names).  examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open, slice `crypto-pkg`] split std.crypto out of std as an optional package.
 ## Phase 12l: remote build cache (units 1-4 landed; D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440)
 
 - **Uploading the `build` entry after exit / surviving a kill** (`obj` and `check` entries now upload in the
