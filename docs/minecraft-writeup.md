@@ -230,8 +230,9 @@ packer.
   type crossing threads needs its owned twin (`PlayIn` beside `PlayRead`).
 * **No TLS.**  Online mode runs `curl` from `PATH` (D-407); the session check is a child process read through a pipe
   that is an `event.Source` (D-410).  It works, and the linear `Child` made it impossible to forget a `wait`.
-* **No signal handling.**  Ctrl-C kills the process: no `stop`, no save of what changed since the last autosave
-  (README).  std has no way to receive SIGINT / SIGTERM (backlog; proposal 3).
+* **No signal handling** (fixed since: proposal 3 became `std.os.signal`, D-2640..D-2643; Ctrl-C, SIGTERM and
+  SIGHUP now stop the server as `stop` does, saving the world).  Ctrl-C killed the process: no `stop`, no save of
+  what changed since the last autosave.
 * **camelCase JSON names.**  std.json encodes a struct by its field names, so the status struct has a field named
   `enforcesSecureChat` (D-409; backlog; proposal 4).
 * **Reflection names shadowed.**  A method `send` hides `T.send` (T015, D-404): the connection's method is

@@ -1,0 +1,349 @@
+// std.os.signal: SIGINT, SIGTERM and SIGHUP as `Inbox` messages (spec 7.3;
+// backlog T10, decisions D-2640..D-2643).
+//
+//     var signals = Inbox(Signal).init(alloc, 4)?
+//     let listening = env.signals().listen(&signals, &[.Interrupt, .Terminate])?
+//     var rx = signals.receiver() ?? return Err(error.NoReceiver)
+//     match rx.recv() { Ok(sig) => save_and_stop(sig), Err(_) => {} }
+//     rx.close()
+//     listening.stop()
+//     signals.deinit()
+//
+// The self-pipe (D-2641): `listen` makes a close-on-exec pipe whose write end
+// is non-blocking, stores the write descriptor in a process-state word
+// (std.sys.signal_pipe_word) and installs `on_signal` for each signal asked
+// for.  The handler is async-signal-safe: it saves errno, writes the signal's
+// number as one byte with `write(2)` and restores errno; it allocates and
+// locks nothing.  A forwarding thread reads the pipe and `try_send`s each
+// signal into the inbox, so a fiber parked in `recv` wakes like for any other
+// message.  `stop` restores the default actions, clears the word, waits for
+// handlers still running (a busy count), closes the write end -- the thread
+// reads the end of the pipe and returns -- and joins the thread.
+//
+// One listener per process (`AlreadyListening` otherwise): the handler finds
+// the pipe through one word.  A signal that finds the inbox full is dropped,
+// as the OS merges a signal that is already pending.
+
+import std.fiber.Inbox
+import std.fiber.InboxSender
+import std.mem
+import std.sys
+import std.target
+import std.testing
+import std.thread
+
+/// A signal a program can receive (`Signals.listen`).
+pub const Signal = enum {
+    /// SIGHUP: the terminal went away (a closed terminal window or SSH
+    /// session); daemons also take it as "reload".
+    Hangup,
+    /// SIGINT: Ctrl-C at the terminal.
+    Interrupt,
+    /// SIGTERM: a polite request to stop (`kill PID`, a service manager).
+    Terminate,
+
+    /// The signal's number (the same on Linux and macOS): 1, 2 or 15.
+    pub fn number(self: Signal) i32 {
+        match self {
+            Signal.Hangup => 1,
+            Signal.Interrupt => 2,
+            Signal.Terminate => 15,
+        }
+    }
+
+    /// The exit status a shell reports for a process this signal ended
+    /// (128 + its number): what a program that stops cleanly on it may
+    /// return, so its caller still sees why it stopped.
+    pub fn exit_code(self: Signal) u8 {
+        match self {
+            Signal.Hangup => 129,
+            Signal.Interrupt => 130,
+            Signal.Terminate => 143,
+        }
+    }
+
+    /// The C name (`"SIGINT"`).
+    pub fn name(self: Signal) []u8 {
+        match self {
+            Signal.Hangup => "SIGHUP",
+            Signal.Interrupt => "SIGINT",
+            Signal.Terminate => "SIGTERM",
+        }
+    }
+
+    pub fn eq(self: &Self, other: &Self) bool { *self == *other }
+}
+
+// Every `Signal`, in `number` order.
+const ALL: [3]Signal = [Signal.Hangup, Signal.Interrupt, Signal.Terminate]
+
+fn of_number(n: u8) ?Signal {
+    for s in ALL {
+        if s.number() == n as i32 { return Some(s) }
+    }
+    None
+}
+
+// The bit of `s` in a `Listener`'s set.
+fn bit(s: Signal) u8 {
+    match s {
+        Signal.Hangup => 1,
+        Signal.Interrupt => 2,
+        Signal.Terminate => 4,
+    }
+}
+
+/// Why `listen` failed.
+pub const ListenError = enum {
+    /// Another `Listener` is active in this process (stop it first).
+    AlreadyListening,
+    /// The target has no signals (WebAssembly).
+    Unsupported,
+    /// The forwarding thread could not be allocated.
+    OutOfMemory,
+    /// `pipe`, `fcntl` or `pthread_create` failed with this errno.
+    Os(i32),
+}
+
+/// The capability to receive signals (`env.signals()`).
+pub const Signals = @sync(true) pub(package) destructure linear struct {
+    // A token: it carries nothing.
+    unused: u8,
+
+    /// Delivers each of `signals` to `inbox` as a message from now until
+    /// `stop`, instead of its default action (ending the process).  The
+    /// returned `Listener` lends `inbox` a sender; receive through
+    /// `inbox.receiver()` (a fiber parks, a thread blocks).  One listener
+    /// per process: a second is `AlreadyListening`.
+    pub fn listen(self: &Self, inbox: &Inbox(Signal), signals: []Signal) ListenError!Listener {
+        comptime if target.is_wasi() { return Err(ListenError.Unsupported) }
+        var fds: [2]i32 = [-1, -1]
+        // SAFETY: `fds` is a writable `int[2]`.
+        if unsafe { sys.pipe_cloexec(@bit_cast(*mut i32, &mut fds as *mut [2]i32)) } != 0 {
+            return Err(ListenError.Os(sys.errno()))
+        }
+        let read_fd = fds[0]
+        let write_fd = fds[1]
+        if not make_nonblocking(write_fd) {
+            let e = sys.errno()
+            close_pair(read_fd, write_fd)
+            return Err(ListenError.Os(e))
+        }
+        // `pipe` gave a descriptor of at least 0.
+        let word = (u32.try_from(write_fd) ?? 0) +% 1
+        // SAFETY: std.sys's signal word, accessed atomically everywhere.
+        if unsafe { sys.atomic_cmpxchg(u32, sys.signal_pipe_word(), 0, word, SEQ_CST, SEQ_CST) } !=
+            0 {
+            close_pair(read_fd, write_fd)
+            return Err(ListenError.AlreadyListening)
+        }
+        // An address, so the thread holds no loan: the `Listener` holds it
+        // (its sender) and `stop` joins the thread first.
+        // SAFETY: reading a pointer's bits is defined.
+        let inbox_at = unsafe { @bit_cast(usize, inbox as *Inbox(Signal)) }
+        let forwarder = match thread.spawn(inbox.alloc, FORWARD_STACK, fn |
+            inbox_at,
+            read_fd,
+        | () void {
+            forward(inbox_at, read_fd)
+        }) {
+            Ok(h) => h,
+            Err((why, _)) => {
+                // SAFETY: as above; no handler is installed yet.
+                unsafe { sys.atomic_store(u32, sys.signal_pipe_word(), 0, SEQ_CST) }
+                close_pair(read_fd, write_fd)
+                return Err(
+                    match why {
+                        thread.SpawnError.OutOfMemory => ListenError.OutOfMemory,
+                        thread.SpawnError.Os(e) => ListenError.Os(e),
+                    },
+                )
+            },
+        }
+        var set: u8 = 0
+        for s in signals {
+            if set & bit(s) == 0 {
+                set |= bit(s)
+                // SAFETY: `on_signal` is async-signal-safe (the module comment).
+                let _ = unsafe { signal(s.number(), Some(on_signal)) }
+            }
+        }
+        Ok(Listener {
+            sender: inbox.sender(),
+            forwarder: forwarder,
+            read_fd: read_fd,
+            write_fd: write_fd,
+            set: set
+        })
+    }
+}
+
+/// An active `listen`: linear, so the signals go back to their default
+/// actions (`stop`) before the inbox it borrows is freed.
+pub const Listener = linear struct {
+    // The loan of the inbox the forwarding thread sends to.
+    sender: InboxSender(Signal),
+    forwarder: thread.JoinHandle(void),
+    read_fd: i32,
+    write_fd: i32,
+    // The signals handled (`bit`).
+    set: u8,
+
+    /// Restores the default action of every signal it handled, then stops
+    /// the forwarding thread.  Signals already in the inbox stay there.
+    pub fn stop(self: Self) void {
+        let Listener { sender: _, forwarder, read_fd, write_fd, set } = self
+        for s in ALL {
+            // SAFETY: SIG_DFL (`None`) for a signal this listener handled.
+            if set & bit(s) != 0 { let _ = unsafe { signal(s.number(), None) } }
+        }
+        // SAFETY: std.sys's signal words, accessed atomically everywhere.
+        unsafe {
+            sys.atomic_store(u32, sys.signal_pipe_word(), 0, SEQ_CST)
+            // A handler that read the word before it was cleared may still
+            // write to `write_fd`: it must not be closed (and reused) first.
+            while sys.atomic_load(u32, sys.signal_busy_word(), SEQ_CST) != 0 { sys.yield_now() }
+        }
+        // The forwarding thread reads the end of the pipe and returns.
+        close_fd(write_fd)
+        forwarder.join()
+        close_fd(read_fd)
+    }
+}
+
+pub(package) fn make_signals() Signals { Signals { unused: 0 } }
+
+/// Consumes the signals token (`env.finish()`).
+pub(package) fn retire_signals(s: Signals) void {
+    let Signals { unused: _ } = s
+}
+
+const SEQ_CST: u8 = 4
+// The forwarding thread's stack: a `read`, then the inbox's lock and waker.
+const FORWARD_STACK: usize = 65536
+// Bytes the forwarding thread reads at once (one per signal).
+const FORWARD_CHUNK: usize = 16
+
+extern "c" {
+    @stack_hint(16384)
+    fn signal(sig: i32, handler: ?extern "c" fn(i32) void) usize
+}
+
+// The handler: one byte, the signal's number, into the self-pipe.  Only
+// async-signal-safe calls (`write`, errno's address); errno is restored, so
+// the interrupted code sees its own.
+extern "c" fn on_signal(sig: i32) {
+    let saved = sys.errno()
+    // SAFETY: std.sys's signal words, accessed atomically everywhere; the
+    // descriptor stays open while `busy` is not 0 (`Listener.stop`).
+    unsafe {
+        let _ = sys.atomic_add(u32, sys.signal_busy_word(), 1, SEQ_CST)
+        let word = sys.atomic_load(u32, sys.signal_pipe_word(), SEQ_CST)
+        if word != 0 {
+            let b = u8.try_from(sig) ?? 0
+            // A full pipe (EAGAIN) drops the byte: the reader is behind by
+            // thousands of signals already.
+            let _ = sys.write(i32.try_from(word - 1) ?? -1, &b as *u8, 1)
+        }
+        let _ = sys.atomic_sub(u32, sys.signal_busy_word(), 1, SEQ_CST)
+    }
+    sys.set_errno(saved)
+}
+
+// The forwarding thread: every byte of the pipe to the inbox at `inbox_at`,
+// until the write end is closed.
+fn forward(inbox_at: usize, read_fd: i32) void {
+    // SAFETY: the `Listener` holds a loan of this inbox until `stop`, which
+    // joins this thread first.
+    let inbox = unsafe { &*@bit_cast(*Inbox(Signal), inbox_at) }
+    let tx = inbox.sender()
+    var buf: [16]u8 = [0u8] ** 16
+    loop {
+        // SAFETY: `buf` is writable for FORWARD_CHUNK bytes.
+        let n = unsafe { sys.read(read_fd, &mut buf[0] as *mut u8, FORWARD_CHUNK) }
+        if n == 0 { return }
+        if n < 0 {
+            if sys.errno() == sys.EINTR { continue }
+            return
+        }
+        let got = usize.try_from(n) ?? 0
+        var i: usize = 0
+        while i < got and i < FORWARD_CHUNK {
+            if of_number(buf[i]) is Some(s) { let _ = tx.try_send(s) }
+            i += 1
+        }
+    }
+}
+
+fn make_nonblocking(fd: i32) bool {
+    // SAFETY: `fcntl(F_GETFL)` / `fcntl(F_SETFL, int)` take no pointer.
+    unsafe {
+        let fl = sys.fcntl(fd, sys.F_GETFL)
+        fl >= 0 and sys.fcntl(fd, sys.F_SETFL, fl | sys.O_NONBLOCK) >= 0
+    }
+}
+
+fn close_fd(fd: i32) void {
+    // SAFETY: a descriptor this module opened and closes once.
+    let _ = unsafe { sys.close(fd) }
+}
+
+fn close_pair(a: i32, b: i32) void {
+    close_fd(a)
+    close_fd(b)
+}
+
+// Sends `s` to this process, as `kill PID` would.
+fn raise(s: Signal) void {
+    // SAFETY: `kill` takes no pointer.
+    let _ = unsafe { sys.kill(sys.getpid(), s.number()) }
+}
+
+test "signal numbers, exit codes and names" {
+    testing.expect(Signal.Interrupt.number() == 2 and Signal.Terminate.number() == 15)?
+    testing.expect(Signal.Hangup.number() == 1)?
+    testing.expect(Signal.Interrupt.exit_code() == 130 and Signal.Terminate.exit_code() == 143)?
+    testing.expect(mem.eql(u8, Signal.Hangup.name(), "SIGHUP"))?
+    testing.expect(of_number(15) is Some(Signal.Terminate))?
+    testing.expect(of_number(9) is None)?
+}
+
+test "a signal arrives in the inbox, in order" (env: Env) {
+    defer env.finish()
+    comptime if target.is_wasi() { return Ok() }
+    var inbox = Inbox(Signal).init(env.allocator(), 4)?
+    defer inbox.deinit()
+    let listening = env.signals().listen(&inbox, &[Signal.Terminate, Signal.Hangup])?
+    defer listening.stop()
+    var rx = inbox.receiver() ?? return Err(error.NoReceiver)
+    defer rx.close()
+    raise(Signal.Terminate)
+    testing.expect(rx.recv() is Ok(Signal.Terminate))?
+    raise(Signal.Hangup)
+    testing.expect(rx.recv() is Ok(Signal.Hangup))?
+}
+
+test "one listener at a time; stop frees the slot" (env: Env) {
+    defer env.finish()
+    comptime if target.is_wasi() { return Ok() }
+    var a = Inbox(Signal).init(env.allocator(), 1)?
+    defer a.deinit()
+    var b = Inbox(Signal).init(env.allocator(), 1)?
+    defer b.deinit()
+    let first = env.signals().listen(&a, &[Signal.Hangup])?
+    let busy = match env.signals().listen(&b, &[Signal.Hangup]) {
+        Ok(l) => {
+            l.stop()
+            false
+        },
+        Err(e) => e is ListenError.AlreadyListening,
+    }
+    first.stop()
+    testing.expect(busy)?
+    let again = env.signals().listen(&b, &[Signal.Hangup])?
+    defer again.stop()
+    var rx = b.receiver() ?? return Err(error.NoReceiver)
+    defer rx.close()
+    raise(Signal.Hangup)
+    testing.expect(rx.recv() is Ok(Signal.Hangup))?
+}

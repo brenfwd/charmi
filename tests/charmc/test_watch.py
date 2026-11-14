@@ -243,6 +243,27 @@ class WatchTest(unittest.TestCase):
         while self.programs():  # ends when the program is gone (a hang is stopped by the stage's timeout)
             time.sleep(0.02)
 
+    def test_killed_alone_stops_the_program(self) -> None:
+        # `kill PID` of the watcher alone (not its group, as Ctrl-C would): it stops the run's program, then
+        # exits with the shell's status for the signal (WT4, D-2644).
+        pidfile = os.path.join(self.tmp, "pid")
+        prog = ("import std.time.Duration\n\npub fn main(env: Env) !void {\n"
+                f'    let _ = env.fs().write_file("{pidfile}", "started")\n'
+                "    loop { env.clock().sleep(Duration.from_millis(50)) }\n}\n")
+        self.write("src/main.charmi", prog)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                if os.path.exists(pidfile):
+                    os.remove(pidfile)
+                w = self.watch("run")
+                w.wait_until(lambda: os.path.exists(pidfile))
+                self.assertEqual(len(self.programs()), 1)
+                os.kill(w.proc.pid, sig)
+                self.assertEqual(w.proc.wait(timeout=TIMEOUT), 128 + sig)
+                w.wait_for(f"[Stopped by {sig.name}]", 10)
+                # watch.stop waited for the program to end before the watch exited.
+                self.assertEqual(self.programs(), [])
+
     def programs(self) -> list[int]:
         """The pids of the running executables of this test's watch (`charmi run` starts a copy in a temporary
         directory of its own: /tmp/charmc-run-PID_N/watchapp), zombies left out."""

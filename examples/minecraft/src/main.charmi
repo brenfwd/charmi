@@ -36,6 +36,7 @@ import std.fiber.InboxSender
 import std.io
 import std.mem
 import std.net
+import std.os.signal.Signal
 import std.process
 import std.str.Str
 import std.str.String
@@ -46,6 +47,10 @@ import std.sync.Sender
 import std.thread
 
 const CONSOLE_STACK: usize = 65536
+const SIGNAL_STACK: usize = 65536
+// Signals waiting at once (a later one finding it full is dropped: the
+// first already stops the server).
+const SIGNAL_CAP: usize = 4
 const NET_STACK: usize = 262144
 /// The tick thread's stack (it builds 8 KiB sections on it).
 const TICK_STACK: usize = 1048576
@@ -111,6 +116,20 @@ fn send_stop(tick: &Sender(ToTick)) void {
     let _ = tick.send(ToTick.Stop).or_dispose()
 }
 
+// Ctrl-C, SIGTERM and SIGHUP stop the server as `stop` does, so the world
+// is saved (decisions D-2643).  True when a signal came; false once `main`
+// seals the inbox after a `stop`.
+fn stop_on_signal(env: &Env, signals: &Inbox(Signal), tick: Sender(ToTick)) bool {
+    var rx = signals.receiver() ?? return false
+    let got = rx.recv()
+    rx.close()
+    let Ok(sig) = got else { return false }
+    var out = env.stdout()
+    let _ = io.println(&mut out, "Stopping the server ({})", sig.name())
+    send_stop(&tick)
+    true
+}
+
 // What crosses to the net thread must be `Send` (decisions D-415).
 comptime {
     comptime if not ToNet.send {
@@ -137,6 +156,10 @@ fn bind(env: &Env, cfg: &Config) !net.TcpListener {
 pub fn main(env: Env) !void {
     defer env.finish()
     let cfg = parse_args(&env)
+    var signals = Inbox(Signal).init(env.allocator(), SIGNAL_CAP)?
+    errdefer signals.deinit()
+    let listening = env.signals().listen(&signals, &[.Interrupt, .Terminate, .Hangup])?
+    errdefer listening.stop()
     let listener = bind(&env, &cfg)?
     var out = env.stdout()
     if listener.local_addr() is Ok(a) {
@@ -183,6 +206,8 @@ pub fn main(env: Env) !void {
     let ttx = ticks.sender()
     let e = &env
     let console_h = sc.spawn(CONSOLE_STACK, fn |e, tx, ttx| () void { console(e, tx, ttx) })
+    let sg = &signals
+    let signal_h = sc.spawn(SIGNAL_STACK, fn |e, sg, ttx| () bool { stop_on_signal(e, sg, ttx) })
     let c = &cfg
     let st = &stop
     let on = &online
@@ -247,18 +272,39 @@ pub fn main(env: Env) !void {
             g()
         },
     }
+    // The signal thread returns: `true` when a signal stopped the server,
+    // `false` once the inbox is sealed.
+    listening.stop()
+    signals.seal()
+    let by_signal = match signal_h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    if by_signal {
+        // The console thread may be blocked in `read`: not joined, as on
+        // the fatal path (decisions D-2643).
+        let _ = report(&mut out, stats, ws, opened.load(.Acquire), disconnected.load(.Acquire))
+        process.exit(0)
+    }
     if console_h is Ok(h) {
         h.join()
     }
     sc.close()
     inbox.deinit()
+    signals.deinit()
     // Messages still queued (a fiber's `Left` after the tick thread
     // stopped) are dropped with their payloads.
     ticks.deinit()
     stop.deinit()
     online.deinit()
-    let no = opened.into_inner()
-    let nd = disconnected.into_inner()
+    report(&mut out, stats, ws, opened.into_inner(), disconnected.into_inner())
+}
+
+// The counters, the connection counts last (tests read that line).
+fn report(out: &mut io.Stdout, stats: tick.Stats, ws: world.WorldStats, no: u64, nd: u64) !void {
     fmt(
         "ticks: {} (overruns {}, batches handed back {}), players joined {}, broadcasts {} ({} copies)\n",
         stats.ticks,
@@ -267,7 +313,7 @@ pub fn main(env: Env) !void {
         stats.joined,
         stats.broadcasts,
         stats.copies,
-    ).write_to(&mut out)?
+    ).write_to(out)?
     fmt(
         "world: chunks loaded {} (regenerated {}), saved {} in {} region writes ({} failed), saves {}\n",
         ws.loaded,
@@ -276,7 +322,7 @@ pub fn main(env: Env) !void {
         ws.regions,
         ws.failed,
         stats.saves,
-    ).write_to(&mut out)?
-    io.println(&mut out, "connections: opened {}, disconnected {}", no, nd)?
+    ).write_to(out)?
+    io.println(out, "connections: opened {}, disconnected {}", no, nd)?
     Ok()
 }

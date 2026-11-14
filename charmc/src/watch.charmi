@@ -16,7 +16,8 @@
 // A change while `run` or `test` is running cancels it: SIGTERM to the
 // child and its descendants (Linux: /proc), SIGKILL after KILL_AFTER.
 // `check`, `build` and `fmt` finish first (their outputs are written
-// whole) and then run again.
+// whole) and then run again.  SIGINT, SIGTERM and SIGHUP (std.os.signal)
+// stop the run the same way, then the watch (D-2644).
 
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -24,8 +25,11 @@ import driver
 import project
 import std.collections.List
 import std.env.Env
+import std.fiber.Inbox
+import std.fiber.InboxReceiver
 import std.heap
 import std.mem
+import std.os.signal.Signal
 import std.process
 import std.process.Command
 import std.process.ExitStatus
@@ -112,6 +116,8 @@ const GITIGNORE_MAX: u64 = 1000000
 
 const SIGTERM: i32 = 15
 const SIGKILL: i32 = 9
+// Signals waiting at once (the first stops the watch).
+const SIGNAL_CAP: usize = 4
 
 /// `st_mode`'s file type bits and the types the walk tells apart.
 const S_IFMT: u32 = 61440
@@ -274,7 +280,39 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         rescan_after: eq(command, "fmt"),
         label: label.as_slice(),
     }
-    watch_loop(env, root.as_slice(), child_argv.as_slice(), opts)
+    watch_with_signals(env, root.as_slice(), child_argv.as_slice(), opts)
+}
+
+// SIGINT, SIGTERM and SIGHUP stop the run in progress, its program
+// included, then the watch (WT4, decisions D-2644): `kill PID` of the
+// watcher alone leaves nothing running.  The exit status is the shell's for
+// the signal (128 + its number).
+fn watch_with_signals(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!u8 {
+    var signals = Inbox(Signal).init(heap.page(), SIGNAL_CAP)?
+    defer signals.deinit()
+    let Ok(listening) = env
+        .signals()
+        .listen(&signals, &[Signal.Interrupt, Signal.Terminate, Signal.Hangup]) else {
+        error_help(env, "cannot watch for signals", "check the limit on open files (`ulimit -n`)")
+        return Ok(1)
+    }
+    defer listening.stop()
+    var rx = signals.receiver() ?? return Ok(1)
+    defer rx.close()
+    watch_loop(env, root, argv, opts, &mut rx)
+}
+
+// The signal waiting, if any (the watch polls it each tick).
+fn signalled(rx: &mut InboxReceiver(Signal)) ?Signal { rx.try_recv().ok() }
+
+// The exit status of a watch a signal stopped, after its line.
+fn stopped_by(env: &Env, sig: Signal, opts: Options) u8 {
+    if not opts.quiet {
+        say(env, "[Stopped by ")
+        say(env, sig.name())
+        say(env, "]\n")
+    }
+    sig.exit_code()
 }
 
 /// How `watch_loop` behaves.
@@ -327,7 +365,13 @@ const State = struct {
 }
 
 // The loop: run, poll, run again; returns only when the root goes away.
-fn watch_loop(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!u8 {
+fn watch_loop(
+    env: &Env,
+    root: []u8,
+    argv: [][]u8,
+    opts: Options,
+    rx: &mut InboxReceiver(Signal),
+) Abort!u8 {
     let notify = sys.notify_open()
     defer sys.close_fd(notify)
     let fp = match scan(root, notify) {
@@ -343,6 +387,7 @@ fn watch_loop(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!u8 {
         walk_every: if notify >= 0 { NOTIFY_WALK_MS } else { POLL_MIN_MS },
     }
     loop {
+        if signalled(rx) is Some(sig) { return Ok(stopped_by(env, sig, opts)) }
         if st.pending and elapsed_ms(env, st.last_change) >= DEBOUNCE_MS {
             st.pending = false
             if opts.clear { say_out(env, CLEAR_SCREEN) }
@@ -353,10 +398,10 @@ fn watch_loop(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!u8 {
             }
             let c = Command.new(argv)
             match env.spawner().spawn(heap.page(), &c) {
-                Ok(ch) => {
-                    if supervise(env, root, ch, &mut st, opts) is Err(why) {
-                        return Ok(walk_failed(env, root, why))
-                    }
+                Ok(ch) => match supervise(env, root, ch, &mut st, opts, rx) {
+                    Ok(None) => {},
+                    Ok(Some(sig)) => return Ok(stopped_by(env, sig, opts)),
+                    Err(why) => return Ok(walk_failed(env, root, why)),
                 },
                 Err(_) => {
                     error_help(env, "cannot start the command", "run it by hand to see why")
@@ -395,18 +440,23 @@ fn poll(env: &Env, root: []u8, st: &mut State) WalkError!bool {
 // cancels a `run` / `test` (`opts.cancel`) and is otherwise run once the
 // child has finished.  A `fmt` run is not polled: its own writes are no
 // change, so the tree after it is the new base (an edit saved while it ran
-// is seen at the next save).
+// is seen at the next save).  A signal stops the child and comes back.
 fn supervise(
     env: &Env,
     root: []u8,
     child: process.Child,
     st: &mut State,
     opts: Options,
-) WalkError!void {
+    rx: &mut InboxReceiver(Signal),
+) WalkError!?Signal {
     let started = env.clock().now()
     var ch = child
     loop {
         env.clock().sleep(ms(TICK_MS))
+        if signalled(rx) is Some(sig) {
+            stop(env, ch)
+            return Ok(Some(sig))
+        }
         match ch.try_wait() {
             Ok(Waited.Running(c)) => { ch = c },
             Ok(Waited.Exited(status)) => {
@@ -416,11 +466,11 @@ fn supervise(
                     if scan(root, st.notify) is Ok(f) { st.fp = f }
                 }
                 if not opts.quiet and not st.pending { say(env, "Waiting for changes...\n") }
-                return Ok()
+                return Ok(None)
             },
             // `waitpid` failed (impossible for our own unreaped child): the
             // child is consumed, nothing left to wait for.
-            Err(_) => return Ok(),
+            Err(_) => return Ok(None),
         }
         if opts.rescan_after { continue }
         let changed = match poll(env, root, st) {
@@ -433,7 +483,7 @@ fn supervise(
         if changed and opts.cancel {
             stop(env, ch)
             if not opts.quiet { say(env, "Files changed: restarting\n") }
-            return Ok()
+            return Ok(None)
         }
     }
 }

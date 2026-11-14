@@ -23,6 +23,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.clock()` | `&time.Clock`: `now()`, `wall()`, `sleep(d)`, `sleep_until(t)` |
 | `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom; phase 6f) |
 | `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)` |
+| `env.signals()` | `&signal.Signals`: `listen(&inbox, &[Signal.Interrupt, ...])`, SIGINT / SIGTERM / SIGHUP as `Inbox` messages (std.os.signal) |
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
 | `env.allocator()` | the process allocator, a `mem.Allocator`: the platform's `malloc`, or std's correctness allocator (the process `Gpa`) under `--leak-check` |
 | `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released; `bad_frees` only under `--leak-check`) |
@@ -139,6 +140,9 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   (`argv`, `env`, `cwd`, `Stdio` per stream), `Child` (linear: `wait`,
   `try_wait`, `kill`, piped ends `take_stdin` / `take_stdout` /
   `take_stderr`), `ExitStatus`.
+* `std.os.signal`: `Signal` (`Interrupt`, `Terminate`, `Hangup`; `number`,
+  `exit_code`, `name`), `Signals.listen` (`env.signals()`), `Listener`
+  (linear: `stop`), `ListenError` -- see "Signals" below.
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
   `SystemTime`, `UNIX_EPOCH`, `Clock`.
 * `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
@@ -606,6 +610,52 @@ whole thread, every fiber included.  Use one thread per CPU-heavy job and
 fibers for many connections; the two mix through `Inbox` and `Channel`
 (Phase 6.1's server: a tick thread and a scheduler thread under a
 `thread.Scope`).  See examples/44_fibers.charmi.
+
+## Signals: `std.os.signal` (decisions D-2640..D-2644)
+
+By default Ctrl-C (SIGINT), `kill PID` (SIGTERM) and a closed terminal
+(SIGHUP) end the process at once: no `defer` runs, nothing is saved.  A
+program that must stop cleanly asks for them as messages in an `Inbox`:
+
+```
+import std.fiber.Inbox
+import std.os.signal.Signal
+
+var signals = Inbox(Signal).init(env.allocator(), 4)?
+defer signals.deinit()
+let listening = env.signals().listen(&signals, &[.Interrupt, .Terminate])?
+defer listening.stop()
+var rx = signals.receiver() ?? return Err(error.NoReceiver)
+defer rx.close()
+// ... a loop that polls `rx.try_recv()`, or a thread / fiber parked in `rx.recv()`:
+if rx.try_recv() is Ok(sig) {
+    save_everything()?
+    return Err(error.Stopped)  // or process.exit(sig.exit_code())
+}
+```
+
+* **Delivery.**  The signal handler only writes one byte to a self-pipe
+  (async-signal-safe: no allocation, no lock, errno kept); a forwarding
+  thread reads it and `try_send`s the `Signal` into the inbox, so a fiber
+  parked in `recv` wakes as for any other message and a thread blocks
+  until one comes.  A signal that finds the inbox full is dropped, as the
+  OS merges a signal that is already pending.
+* **`Listener` is linear**: `stop()` restores the default actions, stops
+  the forwarding thread and closes the pipe; it borrows the inbox, so the
+  inbox is freed after it.  One listener per process
+  (`ListenError.AlreadyListening` for a second); `Unsupported` on WASI.
+* **Exit status.**  `sig.exit_code()` is the shell's status for a process
+  that signal ended (128 + its number: 130 for SIGINT, 143 for SIGTERM), for
+  a program that wants its caller to still see why it stopped.
+* **Children** start with the default actions (a caught signal is reset by
+  `exec`), and the pipe is close-on-exec.
+
+Compared with other languages: Rust's `ctrlc` / `signal-hook` crates and
+Go's `signal.Notify(ch, os.Interrupt)` deliver to a channel the same way;
+Go's channel is the closest (here the `Inbox` is fiber-aware, and the
+capability comes from `Env`, so a library cannot take over signals
+behind `main`'s back).  Examples: examples/minecraft saves its world on
+Ctrl-C; `charmi watch` stops its run's program on SIGTERM / SIGHUP.
 
 ## Compression (phase 6e)
 
