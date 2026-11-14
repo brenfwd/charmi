@@ -287,6 +287,18 @@ class LanguageServerTests(PyTestCase):
         os.makedirs(os.path.join(self.dir, "src"))
         return self.put("src/main.charmi", self.MAIN), self.put("src/util.charmi", self.UTIL)
 
+    def test_fmt_formats_the_staged_text_with_the_compiler(self):
+        a = self.put("a.charmi", "fn   main( ) void {\nlet x=1}\n")
+        code, text = self.run_py(f'fmt("{a}")')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.disk("a.charmi"), "fn main() void {\n    let x = 1\n}\n")
+
+    def test_fmt_error_raises_and_writes_nothing(self):
+        a = self.put("a.charmi", "fn main( {\n")
+        b = self.put("b.txt", "one\n")
+        self.fails(f'sub("{b}", "one", "1")\nfmt("{a}")', "a.charmi: formatting: error[", "nothing written")
+        self.assertEqual((self.disk("a.charmi"), self.disk("b.txt")), ("fn main( {\n", "one\n"))
+
     def test_rename_across_two_files_with_non_ascii_before_the_name(self):
         main, util = self.package()
         code, text = self.run_py(f'show(rename("{util}", 1, "is_integer", "is_int"))')

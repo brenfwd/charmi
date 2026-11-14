@@ -17,7 +17,7 @@ import subprocess
 import urllib.parse
 
 from xcli import edit, lsp as lspq, nav, scope
-from xcli.common import ROOT as _ROOT, entries_of
+from xcli.common import ROOT as _ROOT, entries_of, pick_compiler
 from xcli.edit import EditError
 
 ROOT = os.path.realpath(_ROOT)
@@ -420,18 +420,33 @@ def fix(p: str, line: int, title: str | None = None) -> str:
     return fixes[0]["title"]
 
 
-@api("fmt(*paths)", "format .charmi files with the language server's formatter, on the staged text")
+FMT_HANG_SECONDS = 120  # stops a hung formatter only
+
+
+def formatted(text: str, p: str) -> str:
+    """`text` through `charmc fmt -` (stdin to stdout); a formatter error raises EditError with its first error line."""
+    compiler, _ = pick_compiler(_ROOT)
+    if not compiler:
+        raise EditError(f"{p}: formatting: no compiler built (./x dev)")
+    try:
+        done = subprocess.run([compiler, "fmt", "-"], input=text, capture_output=True, text=True, check=False,
+                              timeout=FMT_HANG_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise EditError(f"{p}: formatting: the formatter hung (over {FMT_HANG_SECONDS} s)")
+    if done.returncode != 0:
+        first = next((line for line in done.stderr.splitlines() if line.startswith("error")), done.stderr.strip())
+        raise EditError(f"{p}: formatting: {first or f'charmc fmt exited {done.returncode}'}")
+    return done.stdout
+
+
+@api("fmt(*paths)", "format .charmi files with `charmc fmt -`, on the staged text")
 def fmt(*paths: str) -> None:
     for p in paths:
-        server, path = synced(p)
-        try:
-            edits = server.request("textDocument/formatting", {"textDocument": {"uri": "file://" + path},
-                                                              "options": {"tabSize": 4, "insertSpaces": True}},
-                                   raise_errors=True)
-        except (lspq.ServerError, lspq.NoAnswer) as e:
-            raise EditError(f"{p}: formatting: {e}")
-        if edits:
-            stage(path, lspq.apply_text_edits(staged_text(path), edits))
+        path = absolute(p)
+        text = staged_text(path)
+        result = formatted(text, p)
+        if result != text:
+            stage(path, result)
 
 
 @api("rename(p, line, old, new) -> {path: n}", "rename the symbol `old` on that line in every file that references it")

@@ -1,6 +1,8 @@
 """./x test routing (tools/xcli/build.py): bare module names, dotted modules with -k, corpus filters, the dry-run line;
 and the argument forms of `./x try`."""
 
+import contextlib
+import io
 import os
 import sys
 import unittest
@@ -15,6 +17,25 @@ def route(*argv: str) -> str:
     arguments = build.unittest_arguments(list(argv))
     unittest_mode = arguments is not None and build.names_a_module(arguments)
     return build.dry_run_line(arguments or [], list(argv), unittest_mode)
+
+
+class FmtRoutingTests(unittest.TestCase):
+    def test_charmi_files_and_directories_pass_and_flags_split_off(self):
+        self.assertEqual(build.fmt_arguments(["--check", "std", "charmc/src/main.charmi"]),
+                         (["--check"], ["std", "charmc/src/main.charmi"]))
+
+    def test_no_paths_means_the_default_trees(self):
+        self.assertEqual(build.fmt_arguments(["--check"]), (["--check"], build.FMT_DEFAULT_PATHS))
+
+    def test_any_other_file_is_refused_with_the_path(self):
+        with self.assertRaisesRegex(build.FmtPathError, r"^x fmt: not a Charmi file: tools/x\.py \(Python is checked by ruff"):
+            build.fmt_arguments(["std", "tools/x.py"])
+
+    def test_cmd_fmt_exits_2_without_running_the_compiler(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(build.cmd_fmt(["--check", "README.md"]), 2)
+        self.assertIn("not a Charmi file: README.md", err.getvalue())
 
 
 class TestRoutingTests(unittest.TestCase):
