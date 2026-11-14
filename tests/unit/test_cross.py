@@ -249,9 +249,45 @@ class TripleTests(unittest.TestCase):
                 self.assertNotIn("-->", r.stderr)  # driver-level: no span
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertEqual(r.stderr.count("error["), 1, r.stderr)
+            # An unknown name: one D028 at the driver level (fix19c C5, D-2552).
             r = charmi0(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
-            self.assertNotEqual(r.returncode, 0, r.stderr)
-            self.assertRegex(r.stderr, r"error\[D0(05|28)\]")
+            self.assertEqual(r.returncode, 2, r.stderr)  # a usage error (D-324)
+            self.assertIn("error[D028]: unknown target triple `garbage`", r.stderr)
+            self.assertNotIn("-->", r.stderr)
+            self.assertEqual(r.stderr.count("error["), 1, r.stderr)
+
+    def test_unknown_target_names_the_nearest_spelling(self):
+        # fix19c C5 (phase12j item 12, D-2552): the help names the nearest known target and lists them all.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "p.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("pub fn main() void {}\n")
+            r = charmi0(["build", src, "--target", "aarch64-linx", "--emit-obj", os.path.join(tmp, "p.o")])
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("error[D028]: unknown target triple `aarch64-linx`", r.stderr)
+            self.assertIn("= help: did you mean `aarch64-linux`?  known aliases: aarch64-linux, x86_64-linux, "
+                          "aarch64-macos, wasm32-wasi; supported triples: x86_64-unknown-linux-gnu, "
+                          "aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-unknown-linux-llvm, "
+                          "aarch64-unknown-linux-llvm, wasm32-wasi (`charmi target list` describes them", r.stderr)
+            # `charmi target add` takes the same help.
+            r = charmi0(["target", "add", "aarch64-linx"])
+            self.assertIn("did you mean `aarch64-linux`?", r.stderr)
+            r = charmi0(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
+            self.assertNotIn("did you mean", r.stderr)
+
+    def test_riscv64_is_a_known_unsupported_target(self):
+        # phase12j item 17's `riscv64-unknown-linux-llvm` -> D012 (fix19c C5): a known architecture name
+        # charmc has no backend for is not "unknown".
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "p.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("pub fn main() void {}\n")
+            r = charmi0(["build", src, "--target", "riscv64-unknown-linux-llvm", "--emit-obj",
+                         os.path.join(tmp, "p.o")])
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertNotIn("unknown target triple", r.stderr)
+            self.assertEqual(r.stderr.count("error["), 1, r.stderr)
+            self.assertIn("error[D012]", r.stderr)
 
     def test_triple_is_stripped_once(self):
         # 6h review: surrounding whitespace is stripped before D005, LLVM

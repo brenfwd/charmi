@@ -1182,6 +1182,57 @@ class Phase12gFeatureTests(MvsCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("no dependency path from root to `missingpkg`", r2.stdout)
 
+    def test_tree_why_caps_the_paths_of_layered_diamonds(self) -> None:
+        # fix19c C9 (D-2556): 12 layers of diamonds have 2^12 paths to `leaf`; 20 are printed, and a
+        # package with no path is searched once.
+        layers = 12
+        root = os.path.join(self.work, "diamonds")
+
+        def pkg(name: str, deps: list[str]) -> None:
+            os.makedirs(os.path.join(root, name, "src"), exist_ok=True)
+            lines = "".join(f'{d} = {{ path = "../{d}" }}\n' for d in deps)
+            with open(os.path.join(root, name, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(f'[package]\nname = "{name}"\n\n[dependencies]\n{lines}')
+            with open(os.path.join(root, name, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn main() i32 { 0 }\n")
+
+        pkg("leaf", [])
+        below = ["leaf"]
+        for k in reversed(range(layers)):
+            pkg(f"l{k}a", below)
+            pkg(f"l{k}b", below)
+            below = [f"l{k}a", f"l{k}b"]
+        pkg("top", below)
+        r = self.charmi("tree", "--why", "leaf", cwd=os.path.join(root, "top"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("-> leaf"), 20, r.stdout)
+        self.assertIn("... more paths (the first 20 are shown)\n", r.stdout)
+        r = self.charmi("tree", "--why", "nothing", cwd=os.path.join(root, "top"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no dependency path from root to `nothing`", r.stdout)
+
+    def test_tree_why_never_sees_a_dependency_cycle(self) -> None:
+        # fix19c C9: `why_dfs` memoizes packages with no path to the target, which is only sound on a DAG.
+        # Resolution rejects a cycle (D008) before `tree --why` runs, so the memo cannot under-report.
+        root = os.path.join(self.work, "cycle")
+
+        def pkg(name: str, deps: list[str]) -> None:
+            os.makedirs(os.path.join(root, name, "src"), exist_ok=True)
+            lines = "".join(f'{d} = {{ path = "../{d}" }}\n' for d in deps)
+            with open(os.path.join(root, name, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(f'[package]\nname = "{name}"\n\n[dependencies]\n{lines}')
+            with open(os.path.join(root, name, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn main() i32 { 0 }\n")
+
+        pkg("leaf", [])
+        pkg("a", ["b", "leaf"])
+        pkg("b", ["a"])
+        pkg("top", ["a", "b"])
+        r = self.charmi("tree", "--why", "leaf", cwd=os.path.join(root, "top"))
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("dependency cycle", r.stderr)
+        self.assertNotIn("-> leaf", r.stdout)
+
     def test_tree_outdated_check_and_verbose_ignored_tags(self) -> None:
         repo = self.package("http", {"v1.0.0": {}, "v1.2.0": {}, "v2.0.0": {}})
         repo.commit({"NEWS": "nonsemver"}, "untagged note", "latest")

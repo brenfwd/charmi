@@ -74,6 +74,7 @@ const RUNNER: []u8 = "_run.charmi"
 /// compiles of one package (the language server and a build) do not share the runner, outputs or depfile.
 const OUT_A: []u8 = "a"
 const OUT_B: []u8 = "b"
+const SCRATCH_PREFIX: []u8 = ".w"
 
 fn put(out: &mut List(u8), s: []u8) Abort!void {
     match out.extend_from_slice(s) { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
@@ -457,7 +458,17 @@ fn run_one(
             )
         }
     }
-    if not restore(env, ds, gdir, outputs.as_slice())? { return Ok(false) }
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    if not restore(env, ds, gdir, outputs.as_slice(), &mut why)? {
+        return failed(
+            ds,
+            name.as_slice(),
+            why.as_slice(),
+            "check that `target/` is writable and has space; output names are plain file names (no `/`)",
+            "",
+        )
+    }
     if not check_no_clash(env, ds, dir, name.as_slice(), roots, gdir)? { return Ok(false) }
     if cacheable { to_cache(env, ds, key.as_slice(), outputs.as_slice(), deps.as_slice())? }
     log_deps(env, ds, deps.as_slice())?
@@ -584,7 +595,10 @@ fn from_cache(env: &Env, ds: &mut Diagnostics, gdir: []u8, key: []u8) Abort!bool
         word(&mut paths, p)?
         k += 1
     }
-    if not restore(env, ds, gdir, buildcache.at(d, outputs))? { return Ok(false) }
+    // A failed restore is a miss: the run that follows writes the outputs or reports why it cannot.
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    if not restore(env, ds, gdir, buildcache.at(d, outputs), &mut why)? { return Ok(false) }
     log_deps(env, ds, paths.as_slice())?
     Ok(true)
 }
@@ -637,18 +651,25 @@ fn remove_outputs(env: &Env, ds: &mut Diagnostics, gdir: []u8) Abort!void {
     Ok()
 }
 
-/// Writes the pairs of `payload` into `gdir` (made if needed; the files of an earlier run removed first).
-/// False if `payload` is not well formed or a file cannot be written (a cache entry then misses).
-fn restore(env: &Env, ds: &mut Diagnostics, gdir: []u8, payload: []u8) Abort!bool {
+/// Writes the pairs of `payload` into `gdir` (made if needed; the files of an earlier run removed first),
+/// each file through a temporary file renamed over it (a reader never sees half a file).  False, with
+/// what went wrong in `why` (completing "generator `NAME` ..."), if `payload` is not well formed, names a
+/// file that is not a plain file name, or a file cannot be written: a run reports it (D024), a cache
+/// entry misses.
+fn restore(
+    env: &Env,
+    ds: &mut Diagnostics,
+    gdir: []u8,
+    payload: []u8,
+    why: &mut List(u8),
+) Abort!bool {
+    why.clear()
     unlink_dir(env, gdir)
     if not make_dirs(env, gdir) {
-        return failed(
-            ds,
-            gdir,
-            "cannot make its output directory",
-            "check that `target/` is writable",
-            "",
-        )
+        put(why, "cannot make its output directory `")?
+        put(why, gdir)?
+        put(why, "`")?
+        return Ok(false)
     }
     remove_outputs(env, ds, gdir)?
     var rd = Rd.init()
@@ -658,13 +679,28 @@ fn restore(env: &Env, ds: &mut Diagnostics, gdir: []u8, payload: []u8) Abort!boo
         let nm = buildcache.at(payload, rd.bytes(payload))
         let data = buildcache.at(payload, rd.bytes(payload))
         i += 1
-        if rd.bad or not diagnostics.gen_output_name_ok(nm) { return Ok(false) }
+        if rd.bad { break }
+        if not diagnostics.gen_output_name_ok(nm) {
+            put(why, "wrote an output named `")?
+            put(why, nm)?
+            put(why, "`, which is not a plain file name")?
+            return Ok(false)
+        }
         var p = List(u8).init(ds.alloc())
         defer p.deinit()
         join(&mut p, gdir, nm)?
-        if env.fs().write_file(p.as_slice(), data).is_err() { return Ok(false) }
+        if embed.write_atomic(env, p.as_slice(), data).is_err() {
+            put(why, "cannot write its output `")?
+            put(why, p.as_slice())?
+            put(why, "`")?
+            return Ok(false)
+        }
     }
-    Ok(rd.done(payload))
+    if not rd.done(payload) {
+        put(why, "gave a malformed list of outputs")?
+        return Ok(false)
+    }
+    Ok(true)
 }
 
 // -- the child --------------------------------------------------------------------------------------------
@@ -735,9 +771,10 @@ fn run_child(
             "",
         )
     }
+    remove_stale_scratch(env, ds, job.gdir)?
     var work = List(u8).init(ds.alloc())
     defer work.deinit()
-    join(&mut work, job.gdir, ".w")?
+    join(&mut work, job.gdir, SCRATCH_PREFIX)?
     push_dec(&mut work, u64.try_from(sys.pid()) ?? 0)?
     put(&mut work, scratch)?
     let r = run_child_in(env, opts, ds, job, work.as_slice(), payload, deps)
@@ -989,6 +1026,46 @@ fn without_summary(text: []u8) []u8 {
     }
     while cut > 0 and *(text.get(cut -% 1) ?? &0) == 10 { cut = cut -% 1 }
     text.slice(0, cut) ?? text
+}
+
+/// The process id a scratch directory name `.w<pid><OUT_x>` names; None for any other name.
+fn scratch_pid(name: []u8) ?i32 {
+    if not mem.starts_with(u8, name, SCRATCH_PREFIX) { return None }
+    var n: i64 = 0
+    var k = SCRATCH_PREFIX.len
+    while k < name.len and name[k] >= 48 and name[k] <= 57 and n < 0x7fffffff {
+        n = n * 10 + ((name[k] -% 48) as i64)
+        k += 1
+    }
+    let rest = name.slice(k, name.len) ?? return None
+    if k == SCRATCH_PREFIX.len or (rest != OUT_A and rest != OUT_B) { return None }
+    i32.try_from(n)
+}
+
+/// Removes the scratch directories of `gdir` left by compiles that died (their process is gone), so a
+/// crashed run does not leave its runner and outputs behind for good (D-2554).  Under WASI a process
+/// cannot be asked about, and nothing is removed.
+fn remove_stale_scratch(env: &Env, ds: &mut Diagnostics, gdir: []u8) Abort!void {
+    if not sys.can_query_processes() { return Ok() }
+    var names = List(u8).init(ds.alloc())
+    defer names.deinit()
+    if not inputs.names_now(env, gdir, &mut names) { return Ok() }
+    var k: usize = 0
+    while k < cheaders.word_count(names.as_slice()) {
+        let n = cheaders.word_at(names.as_slice(), k)
+        k += 1
+        let pid = scratch_pid(n) ?? continue
+        if pid == sys.pid() or sys.pid_exists(pid) { continue }
+        var work = List(u8).init(ds.alloc())
+        defer work.deinit()
+        join(&mut work, gdir, n)?
+        var outdir = List(u8).init(ds.alloc())
+        defer outdir.deinit()
+        join(&mut outdir, work.as_slice(), "out")?
+        clear_dir(env, ds, outdir.as_slice())?
+        clear_dir(env, ds, work.as_slice())?
+    }
+    Ok()
 }
 
 /// Removes `d`'s files and `d` (it holds a child's outputs).

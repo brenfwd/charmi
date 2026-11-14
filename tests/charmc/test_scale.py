@@ -301,6 +301,19 @@ class FastCheckTests(ScaleTest):
         self.assertEqual(r2.returncode, 0)
         self.assertIn("warning[W001]", r2.stderr)
 
+    def test_a_save_during_the_check_is_not_cached_as_clean(self) -> None:
+        # fix19c C1 (D-2550): the seam CHARMI_TEST_FASTCHECK_EDIT appends a syntax error to a source
+        # after the check read it and before its fast-check entry is stored (a save racing the check).
+        self.make_workspace(1)
+        src = os.path.join(self.work, "pkgs/p000/src/main.charmi")
+        with mock.patch.dict(os.environ, {"CHARMI_TEST_FASTCHECK_EDIT": src}):
+            first = self.charmi("check")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("edited during the check", self.read("pkgs/p000/src/main.charmi"))
+        again = self.charmi("check")
+        self.assertNotEqual(again.returncode, 0, again.stderr)
+        self.assertIn("main.charmi", again.stderr)
+
     def test_fast_check_invalidates_on_manifest_lock_and_embed_edit(self) -> None:
         self.make_workspace(2)
         self.write("pkgs/p000/data.txt", "v1\n")

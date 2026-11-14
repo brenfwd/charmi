@@ -76,6 +76,8 @@ fn u32_of(n: usize) u32 { u32.try_from(n) ?? 0xffffffff }
 const TAB: u8 = 9
 const NEWLINE: u8 = 10
 const CARRIAGE_RETURN: u8 = 13
+/// U+FEFF in UTF-8: a byte order mark at the start of a file.
+const BOM: []u8 = "\u{FEFF}"
 const SPACE: u8 = 32
 const COMMA: u8 = 44
 const DOT: u8 = 46
@@ -4147,9 +4149,11 @@ fn analyze_edited(env: &Env, how: &Reanalyze, text: []u8, an: &mut Analysis) Abo
 }
 
 /// Whether action `a` keeps the document's errors (and, for a quick fix,
-/// removes at least one): the document re-analysed with its formatted edits.
+/// removes at least one): the document (analysed as `an`) re-analysed with its
+/// formatted edits; the same check the language server makes.
 fn passes(
     env: &Env,
+    an: &Analysis,
     how: &Reanalyze,
     before: []CodeCount,
     before_lin: bool,
@@ -4160,6 +4164,7 @@ fn passes(
     var edited = List(u8).init(acts.buf.alloc)
     errdefer edited.deinit()
     let _ = format_action_text(acts.buf.alloc, text, how.path, acts, a, &mut edited)?
+    let fixed = message_of(an, a.diag)
     let ok = edited_passes(
         env,
         acts.buf.alloc,
@@ -4169,8 +4174,8 @@ fn passes(
         acts,
         a,
         a.diag != NONE,
-        "",
-        0,
+        fixed,
+        with_message(an, fixed),
         edited.as_slice(),
     )?
     edited.deinit()
@@ -4384,6 +4389,16 @@ fn format_action_text(
         add(edited, raw.as_slice())?
         return Ok(false)
     }
+    // The spliced text is normalized (no BOM; `\r` and tab files took the
+    // raw path above): the file keeps its BOM.
+    if mem.starts_with(u8, text, BOM) {
+        var spliced = List(u8).init(alloc)
+        defer spliced.deinit()
+        add(&mut spliced, edited.as_slice())?
+        edited.clear()
+        add(edited, BOM)?
+        add(edited, spliced.as_slice())?
+    }
     Ok(true)
 }
 
@@ -4430,26 +4445,31 @@ fn diff_and_splice(
     Ok()
 }
 
-fn put_formatted_lsp_edits(
+/// One changed run of lines of a formatted fix: bytes `[start, end)` of the
+/// original text become bytes `[from, to)` of the edited text.
+const LineEdit = struct { start: u32, end: u32, from: u32, to: u32 }
+
+/// The line edits that turn `text` into `edited`, the text of a formatted fix
+/// (`format_action_text`: `text` has no `\r` or tab, and both texts keep or
+/// both lack the BOM), into `out`.
+fn formatted_line_edits(
     alloc: mem.Allocator,
-    li: &LineIndex,
     text: []u8,
     edited: []u8,
-    out: &mut List(u8),
+    out: &mut List(LineEdit),
 ) Abort!void {
-    var norm = List(u8).init(alloc)
-    defer norm.deinit()
-    fmt.normalize(text, &mut norm)?
+    out.clear()
     var ops = List(u32).init(alloc)
     defer ops.deinit()
-    diff.line_ops(alloc, norm.as_slice(), edited, &mut ops)?
-    var nl = List(u32).init(alloc)
-    defer nl.deinit()
-    line_starts_lf(edited, &mut nl)?
-    let nlen = u32_of(edited.len)
-    let n = li.line_count()
+    diff.line_ops(alloc, text, edited, &mut ops)?
+    var old_nl = List(u32).init(alloc)
+    defer old_nl.deinit()
+    line_starts_lf(text, &mut old_nl)?
+    var new_nl = List(u32).init(alloc)
+    defer new_nl.deinit()
+    line_starts_lf(edited, &mut new_nl)?
     let olen = u32_of(text.len)
-    var first = true
+    let nlen = u32_of(edited.len)
     let os = ops.as_slice()
     var q: usize = 0
     while q +% 4 < os.len {
@@ -4460,16 +4480,34 @@ fn put_formatted_lsp_edits(
         let j2 = *(os.get(q +% 4) ?? break)
         q = q +% 5
         if tag == 1 { continue }
-        let start = if i1 < n { li.start_of(i1) } else { olen }
-        let end = if i2 < n { li.start_of(i2) } else { olen }
-        let a = *(nl.get(j1 as usize) ?? &nlen)
-        let b = *(nl.get(j2 as usize) ?? &nlen)
+        out.push(LineEdit {
+            start: *(old_nl.get(i1 as usize) ?? &olen),
+            end: *(old_nl.get(i2 as usize) ?? &olen),
+            from: *(new_nl.get(j1 as usize) ?? &nlen),
+            to: *(new_nl.get(j2 as usize) ?? &nlen),
+        })?
+    }
+    Ok()
+}
+
+fn put_formatted_lsp_edits(
+    alloc: mem.Allocator,
+    li: &LineIndex,
+    text: []u8,
+    edited: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    var edits = List(LineEdit).init(alloc)
+    defer edits.deinit()
+    formatted_line_edits(alloc, text, edited, &mut edits)?
+    var first = true
+    for e in edits.as_slice() {
         if not first { add(out, ",")? }
         first = false
         add(out, "{\"range\":")?
-        documents.put_range(li, text, start, end, out)?
+        documents.put_range(li, text, e.start, e.end, out)?
         add(out, ",\"newText\":")?
-        jsonrpc.put_str(out, edited.slice(a as usize, b as usize) ?? "")?
+        jsonrpc.put_str(out, edited.slice(e.from as usize, e.to as usize) ?? "")?
         add(out, "}")?
     }
     Ok()
@@ -4749,10 +4787,7 @@ fn respond(
     k = 0
     while k < acts.acts.len() {
         let a = acts.acts[k]
-        if a.diag != NONE and
-            not a.placeholders and
-            not a.maybe_incorrect and
-            checked_fixes(&acts, ok.as_slice(), a.diag) == 1 {
+        if machine_applicable_fix(&a, checked_fixes(&acts, ok.as_slice(), a.diag)) {
             if acts.acts.get_mut(k) is Some(am) { am.preferred = true }
         }
         k = k +% 1
@@ -4783,11 +4818,61 @@ fn respond(
 /// analysis of the whole file).
 const MAX_FIXES: u32 = 200
 
-/// The machine-applicable fix of `acts`: a quick fix that is the only one of
-/// its diagnostic (one release method, one obvious edit), writes no
-/// placeholder (D-1864), and passes the check.
+/// Whether quick fix `a` is machine-applicable (D-1860 (5), D-2551), given
+/// `passing`, how many fixes of its diagnostic pass their check: it writes no
+/// placeholder (D-1864), is not marked maybe-incorrect, and is the only fix of
+/// its diagnostic that passes (one release method, one obvious edit).  The
+/// one definition behind the language server's `isPreferred`,
+/// `--error-format=json`'s `MachineApplicable` and `charmc fix`.
+fn machine_applicable_fix(a: &Action, passing: u32) bool {
+    a.diag != NONE and not a.placeholders and not a.maybe_incorrect and passing == 1
+}
+
+/// Whether `acts.acts[k]` could be machine-applicable (before its check) and
+/// no earlier fix of its diagnostic could.
+fn first_candidate(acts: &Actions, k: usize) bool {
+    let a = *(acts.acts.get(k) ?? return false)
+    if not machine_applicable_fix(&a, 1) { return false }
+    var i: usize = 0
+    while i < k {
+        if acts.acts.get(i) is Some(b) and b.diag == a.diag and machine_applicable_fix(b, 1) {
+            return false
+        }
+        i = i +% 1
+    }
+    true
+}
+
+/// The fix of diagnostic `diag` that passes its check when exactly one does.
+fn only_passing_fix(
+    env: &Env,
+    an: &Analysis,
+    how: &Reanalyze,
+    before: []CodeCount,
+    before_lin: bool,
+    acts: &Actions,
+    diag: u32,
+    text: []u8,
+) Abort!?usize {
+    var found: ?usize = None
+    var k: usize = 0
+    while k < acts.acts.len() {
+        let a = acts.acts[k]
+        if a.diag == diag and passes(env, an, how, before, before_lin, acts, &a, text)? {
+            if found.is_some() { return Ok(None) }
+            found = Some(k)
+        }
+        k = k +% 1
+    }
+    Ok(found)
+}
+
+/// The first machine-applicable fix of `acts` (on `text`, analysed as `an`):
+/// every fix of a diagnostic with a candidate is checked, so a candidate
+/// beside a second passing fix is a choice, as in the language server.
 fn machine_applicable(
     env: &Env,
+    an: &Analysis,
     how: &Reanalyze,
     before: []CodeCount,
     before_lin: bool,
@@ -4796,13 +4881,14 @@ fn machine_applicable(
 ) Abort!?usize {
     var k: usize = 0
     while k < acts.acts.len() {
-        let a = acts.acts[k]
+        let diag = acts.acts[k].diag
+        if first_candidate(acts, k) {
+            let only = only_passing_fix(env, an, how, before, before_lin, acts, diag, text)?
+            if only is Some(j) and acts.acts.get(j) is Some(a) and machine_applicable_fix(a, 1) {
+                return Ok(Some(j))
+            }
+        }
         k = k +% 1
-        if a.diag == NONE or a.placeholders or a.maybe_incorrect { continue }
-        var same: u32 = 0
-        for b in acts.acts.as_slice() { if b.diag == a.diag { same = same +% 1 } }
-        if same != 1 { continue }
-        if passes(env, how, before, before_lin, acts, &a, text)? { return Ok(Some(k -% 1)) }
     }
     Ok(None)
 }
@@ -4834,6 +4920,7 @@ pub fn fix_text(
         error_counts(&an, &mut before)?
         let pick = machine_applicable(
             env,
+            &an,
             &how,
             before.as_slice(),
             ran_linearity(&an),
@@ -4868,6 +4955,8 @@ pub const JsonFixCache = linear struct {
     acts: Actions,
     before: List(CodeCount),
     before_lin: bool,
+    /// `crlf_newlines` of the file (its edits' offsets are the file's bytes).
+    crlf: List(u32),
 
     pub fn init(alloc: mem.Allocator) JsonFixCache {
         JsonFixCache {
@@ -4878,11 +4967,14 @@ pub const JsonFixCache = linear struct {
             acts: Actions.init(alloc),
             before: List(CodeCount).init(alloc),
             before_lin: false,
+            crlf: List(u32).init(alloc),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let JsonFixCache { alloc: _, file_id: _, path, an, acts, before, before_lin: _ } = self
+        let JsonFixCache { alloc: _, file_id: _, path, an, acts, before, before_lin: _, crlf } =
+            self
+        crlf.deinit()
         path.deinit()
         an.deinit()
         acts.deinit()
@@ -4910,6 +5002,7 @@ fn prepare_json_cache(
     collect(env, &cache.an, text, 0, u32_of(text.len), &mut cache.acts)?
     error_counts(&cache.an, &mut cache.before)?
     cache.before_lin = ran_linearity(&cache.an)
+    crlf_newlines(env, path, &mut cache.crlf)?
     Ok(true)
 }
 
@@ -4936,53 +5029,78 @@ fn match_cached_diag(ds: &Diagnostics, diag_id: u32, an: &Analysis) u32 {
 fn put_formatted_json_edits(
     alloc: mem.Allocator,
     path: []u8,
+    crlf: []u32,
     text: []u8,
     edited: []u8,
     out: &mut List(u8),
 ) Abort!void {
-    var norm = List(u8).init(alloc)
-    defer norm.deinit()
-    fmt.normalize(text, &mut norm)?
-    var li = LineIndex.init(alloc)
-    defer li.deinit()
-    li.build(text)?
-    var ops = List(u32).init(alloc)
-    defer ops.deinit()
-    diff.line_ops(alloc, norm.as_slice(), edited, &mut ops)?
-    var nl = List(u32).init(alloc)
-    defer nl.deinit()
-    line_starts_lf(edited, &mut nl)?
-    let nlen = u32_of(edited.len)
-    let n = li.line_count()
-    let olen = u32_of(text.len)
+    var edits = List(LineEdit).init(alloc)
+    defer edits.deinit()
+    formatted_line_edits(alloc, text, edited, &mut edits)?
     var first = true
-    let os = ops.as_slice()
-    var q: usize = 0
-    while q +% 4 < os.len {
-        let tag = *(os.get(q) ?? break)
-        let i1 = *(os.get(q +% 1) ?? break)
-        let i2 = *(os.get(q +% 2) ?? break)
-        let j1 = *(os.get(q +% 3) ?? break)
-        let j2 = *(os.get(q +% 4) ?? break)
-        q = q +% 5
-        if tag == 1 { continue }
-        let start = if i1 < n { li.start_of(i1) } else { olen }
-        let end = if i2 < n { li.start_of(i2) } else { olen }
-        let a = *(nl.get(j1 as usize) ?? &nlen)
-        let b = *(nl.get(j2 as usize) ?? &nlen)
+    for e in edits.as_slice() {
         if not first { add(out, ",")? }
         first = false
-        add(out, "{\"file\":")?
-        jsonrpc.put_str(out, path)?
-        add(out, ",\"start\":")?
-        jsonrpc.put_u64(out, start as u64)?
-        add(out, ",\"end\":")?
-        jsonrpc.put_u64(out, end as u64)?
-        add(out, ",\"text\":")?
-        jsonrpc.put_str(out, edited.slice(a as usize, b as usize) ?? "")?
-        add(out, "}")?
+        put_json_edit(
+            path,
+            crlf,
+            e.start,
+            e.end,
+            edited.slice(e.from as usize, e.to as usize) ?? "",
+            out,
+        )?
     }
     Ok()
+}
+
+/// The offset in the file's bytes of offset `k` of its text as the compiler reads it, in which each
+/// `\r\n` is one `\n` (`inputs.read_text`); `crlf`: those `\n`s, ascending.
+fn raw_offset(crlf: []u32, k: u32) u32 {
+    var n: u32 = 0
+    for p in crlf {
+        if p >= k { break }
+        n = n +% 1
+    }
+    k +% n
+}
+
+/// The `\n`s of the compiler's text of `path` that are `\r\n` in the file, into `out`.
+fn crlf_newlines(env: &Env, path: []u8, out: &mut List(u32)) Abort!void {
+    out.clear()
+    var raw = List(u8).init(out.alloc)
+    defer raw.deinit()
+    if env.fs().read_into(path, &mut raw).is_err() { return Ok() }
+    var removed: u32 = 0
+    var k: usize = 0
+    while k +% 1 < raw.len() {
+        if byte(raw.as_slice(), k) == CARRIAGE_RETURN and byte(raw.as_slice(), k +% 1) == NEWLINE {
+            out.push(u32_of(k) -% removed)?
+            removed = removed +% 1
+        }
+        k = k +% 1
+    }
+    Ok()
+}
+
+/// One `--error-format=json` edit: bytes `[start, end)` of the compiler's text of `path` (offsets
+/// mapped to the file's bytes through `crlf`) become `text`.
+fn put_json_edit(
+    path: []u8,
+    crlf: []u32,
+    start: u32,
+    end: u32,
+    text: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "{\"file\":")?
+    jsonrpc.put_str(out, path)?
+    add(out, ",\"start\":")?
+    jsonrpc.put_u64(out, raw_offset(crlf, start) as u64)?
+    add(out, ",\"end\":")?
+    jsonrpc.put_u64(out, raw_offset(crlf, end) as u64)?
+    add(out, ",\"text\":")?
+    jsonrpc.put_str(out, text)?
+    add(out, "}")
 }
 
 /// Emits the JSON `fixes` array (`[{title, safety, edits: [{file, start, end, text}]}]`)
@@ -5054,7 +5172,7 @@ pub fn put_json_fixes(
         add(o, ",\"safety\":")?
         let safety = if a.placeholders {
             "\"HasPlaceholders\""
-        } else if not a.maybe_incorrect and passing.len() == 1 {
+        } else if machine_applicable_fix(&a, u32_of(passing.len())) {
             "\"MachineApplicable\""
         } else {
             "\"MaybeIncorrect\""
@@ -5063,21 +5181,27 @@ pub fn put_json_fixes(
         add(o, ",\"edits\":[")?
         if used_fmt {
             let _ = format_action_text(cache.alloc, text, path, &cache.acts, &a, &mut edited)?
-            put_formatted_json_edits(cache.alloc, path, text, edited.as_slice(), o)?
+            put_formatted_json_edits(
+                cache.alloc,
+                path,
+                cache.crlf.as_slice(),
+                text,
+                edited.as_slice(),
+                o,
+            )?
         } else {
             var ek = a.first
             while ek < a.first +% a.count {
                 let e = *(cache.acts.edits.get(ek) ?? break)
                 if ek != a.first { add(o, ",")? }
-                add(o, "{\"file\":")?
-                jsonrpc.put_str(o, path)?
-                add(o, ",\"start\":")?
-                jsonrpc.put_u64(o, e.start as u64)?
-                add(o, ",\"end\":")?
-                jsonrpc.put_u64(o, e.end as u64)?
-                add(o, ",\"text\":")?
-                jsonrpc.put_str(o, cache.acts.text(e.from, e.to))?
-                add(o, "}")?
+                put_json_edit(
+                    path,
+                    cache.crlf.as_slice(),
+                    e.start,
+                    e.end,
+                    cache.acts.text(e.from, e.to),
+                    o,
+                )?
                 ek = ek +% 1
             }
         }
@@ -5245,6 +5369,13 @@ pub fn fix_main(
             add(stderr, if n == 1 { " fix to " } else { " fixes to " })?
             add(stderr, path)?
             add(stderr, "\n")?
+            if n >= MAX_FIXES {
+                add(stderr, "warning: stopped at the limit of ")?
+                add_count(stderr, MAX_FIXES)?
+                add(stderr, " fixes per file; fixes may remain: run `charmi fix` again on ")?
+                add(stderr, path)?
+                add(stderr, "\n")?
+            }
         }
         err.deinit()
         new.deinit()
