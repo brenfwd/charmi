@@ -695,6 +695,11 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
   has `write`, `flush` (everything so far becomes decodable) and `finish`,
   which hands the encoder back if `out` cannot grow.  Both are linear:
   release them with `deinit()` (an `errdefer d.deinit()` covers `?`).
+* Many messages, one decoder: keep `var d = zlib.decoder(alloc)?` and call
+  `zlib.decompress_with(&mut d, msg, &mut out, limit)?` per message (raw:
+  `d.decompress(msg, &mut out, limit)?`, which returns the bytes used); each
+  call resets the decoder and keeps its 44 KiB of state (`d.reset()` by hand
+  for `feed`).  std.pipe's `Zlib` / `Deflate` layers keep one per direction.
 * `zlib.ZlibReader.init(dyn io.Reader(&mut file), zlib.decoder(alloc)?)`
   is an `io.Reader` of the decompressed data and `zlib.ZlibWriter.init(dyn
   io.Writer(&mut file), deflate.Deflater.init(alloc, 6)?)` an `io.Writer`
