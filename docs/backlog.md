@@ -419,49 +419,44 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
   fails (the entry above); then lift the check (std/wire.charmi `linear_message`).
 - Done in unit 4 (D-1767): length-delimited sub-messages (`.Sub`, `out.mark()` / `out.prefix_from`), a per-field
-  varint byte cap (`max_bytes`).  Still open: bit fields (`.bits(n)`, D-1761; DNS / WebSocket headers, slice 11z's
-  demos are the first users) and conditional fields (`present_if`, D-1765): a custom codec covers both today.
+  varint byte cap (`max_bytes`).  Bit fields (`@wire.bits(n)`) and conditional fields (`@wire.present_if`) are done
+  (lane std-wire, D-2780).  Open from that lane's reviews: `present_if` reads only a flag of the same struct (MQTT's
+  `qos` is in the outer fixed header); encode drops a `Some` whose flag is clear silently and `Missing` does not name
+  the flag; `OutOfRange` could print the range (-8..7); `VarIntTooLong` does not say its cap; a `.Sub` `TooLong` from
+  `prefix_from` has no unit; an uncaught `wire.Error` out of `main` prints only the variant (not `format`).
 - Decoding a `[]T` list (T not `u8`) is a compile error (decode never allocates): a lazily decoded view type
   (`wire.Seq(T)`: validated at decode, items decoded again on iteration) or an allocator-taking `decode_alloc`; the
   Minecraft codec needs neither (its non-byte lists are clientbound).
 - Annotations on enum variants (11f's `@from` path in parser.charmi `parse_member`): no std.wire form needs them since
   dispatch enums carry `@packet` structs; wanted by std.json / std.cli variant renames.
-- From the unit 4 ergonomics review (D-1767 "Reviews"): `invalid(offset, value)` takes only a number (a reason
+- From the unit 4 ergonomics review (D-1767 "Reviews"; `max_bytes` on prefixes done, D-2780): `invalid(offset, value)` takes only a number (a reason
   string would put a reference in `Error`, D-1766: a static-string table index would do); custom codecs repeat
   `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
   prefixes (only `.Sub` and varint fields have it); conditional fields block a declarative MQTT PUBLISH.
 - From the Minecraft migration (unit 5, D-1768; owner: a std.wire follow-up unit unless noted):
   * A protocol default string unit (`Protocol.unit`): every Minecraft string repeats `unit = .Utf16` (17 fields).
-  * `dispatch` with the enum's skipped ids (returning `?E`), so `mc.proto.codec.dispatch` and the server's
-    `read_login` need no `SKIP` loop of their own (also the `skip = (..)` item below).
-  * A run-time frame `max` (`next_frame(.., max)` or a `Framing` whose `max` is not comptime): the server keeps
-    two consts and a `match` on the state.
-  * Recursive packet types: a "recursive type `Node` at `Node.kids[]`" C011 instead of C002 at the 128-instantiation
-    limit (tests/minecraft/test_codec_errors.py pins today's text).  The duplicate-id C011 names the packet type
-    twice when one type is in two variants: name the variants.
+  * `dispatch_skipping(.., &E.SKIP)` (D-2780) removed `codec.dispatch`'s loop; the server's `read_login` still loops
+    (it reads frames, not packets), and `skip = (..)` on the enum waits for the item below.
   * T030 (charmc; owner: a charmc lane): an inferred error set that gets both `ProtoError` (which lifts
     `@from Wire(wire.Error)`) and `wire.Error` reports "conflicting variants `Truncated`"; the example's tests use
     helpers with one error type (world.charmi `sections_ok`, configuration.charmi `biomes_plains`).  Lifting through
     `@from` should unify them.
-  * The example keeps `ProtoError` beside `wire.Error` (frames, compression and NBT are hand-written); a std
-    `Error.name()` would remove `types.wire_name`.
+  * `Error.name()` exists (D-2780), but `types.wire_name` stays: it maps to the protocol's own names, which
+    tests/minecraft/test_fuzz.py pins ("OutOfRange").
   * A non-allocating decode of `[]T` (`wire.Seq(T)`): the server's Known Packs list is `.Rest` + `wire.read` per item.
 - `skip = (..)` on a dispatch enum (Minecraft's per-state skipped ids) needs list-valued annotation fields; today the
   caller matches `Error.UnknownId(f)` and checks `f.value`.
-- A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
-  (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
-  bytes".
 
 - From the RESP2 review (lane 11q-c, D-2210; a text protocol with decimal lengths): every type needed a custom codec.  Wanted:
   `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
-  all need them); a public `negative` / `truncated` / `bad_value` beside `too_long` (document `too_long`; `fault` is private,
-  `invalid` prints "invalid value -2"); no way to decode a `[]T` list or recurse with a depth limit (`@recursive` needs a
-  `StackExhausted` error, conflicting with `wire.Error`: add `Error.TooDeep`); a custom `wire_encode` must end in a bare
-  `out.raw(..)` (an `Ok()` tail gives T001); a `Protocol.prefix = .Decimal` text length.
+  all need them: done, `In.line` / `In.decimal` / `In.peek`, with `negative` / `truncated` / `too_deep` and
+  `Error.TooDeep`, D-2780).  Open: a custom `wire_encode` must end in a bare `out.raw(..)` (an `Ok()` tail gives T001);
+  a `Protocol.prefix = .Decimal` text length; `Protocol.unit` (needs struct field defaults: every `Protocol` literal
+  would change); a `Ctx` user value for codec state (DNS compression on encode).
 
 - From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
-  * Bit fields (`.bits(n)`): examples/dns `Flags` (QR, opcode, AA, TC, RD, RA, RCODE in one u16) and examples/websocket
-    `Frame` (FIN, RSV, opcode, MASK, 7-bit length) are custom codecs with shifts and masks.  Two demos, same need.
+  * Bit fields: done (`@wire.bits`, D-2780; examples/dns `Flags` migrated).  examples/websocket `Frame` stays a custom
+    codec: its 7-bit length selects one of three extended-length forms, which `present_if` (nonzero) cannot express.
   * Custom codec state: `Ctx` carries only the version, so DNS name *compression on encode* (which needs the names
     already written) is a `Compressor` outside the codec (examples/dns `msg.charmi`).  A `Ctx` user value (`cx.user`) or
     an `Out` that can hold codec state would put it inside.
