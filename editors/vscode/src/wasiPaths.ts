@@ -48,7 +48,7 @@ export async function availableDrives(
       const gaveUp = new Promise<boolean>((resolve) => {
         timer = setTimeout(() => resolve(false), timeoutMs);
       });
-      return Promise.race([exists(`${d}:\\`).catch(() => false), gaveUp]).finally(() => clearTimeout(timer));
+      return Promise.race([Promise.resolve().then(() => exists(`${d}:\\`)).catch(() => false), gaveUp]).finally(() => clearTimeout(timer));
     }),
   );
   return letters.filter((_, i) => answers[i]);

@@ -271,6 +271,7 @@ export function waitUntil(state: object, cond: () => boolean, watchDir?: string)
       resolve();
     };
     set.add(wake);
+    wake(); // a change between the first check and the watcher's start
   });
 }
 

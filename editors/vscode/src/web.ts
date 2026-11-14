@@ -122,7 +122,15 @@ function wasiCoreMissing(deps: WebDeps | undefined): boolean {
   return deps === undefined && vscode.extensions.getExtension(WASI_CORE_EXTENSION) === undefined;
 }
 
-async function startWebClient(context: vscode.ExtensionContext, deps: WebDeps): Promise<void> {
+let starting: Promise<void> = Promise.resolve();
+
+/** Restarts are serialized: two quick `charmi.restartServer` calls must not both start a client. */
+function startWebClient(context: vscode.ExtensionContext, deps: WebDeps): Promise<void> {
+  starting = starting.catch(() => {}).then(() => startWebClientNow(context, deps));
+  return starting;
+}
+
+async function startWebClientNow(context: vscode.ExtensionContext, deps: WebDeps): Promise<void> {
   await disposeClient();
   const stdUri = vscode.Uri.joinPath(context.extensionUri, "dist", "server", "std").toString();
   const c = new WebLanguageClient(() => startWebServer(context, deps), webClientOptions(stdUri, output));
