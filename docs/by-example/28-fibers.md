@@ -59,7 +59,8 @@ a step 2
 - `fiber.Conn` and `fiber.Listener` wrap sockets so that reads and writes park the fiber instead of
   blocking the thread. `examples/44_fibers.charmi` is an echo server written this way.
 - Use threads for CPU-heavy work and fibers for many connections.
-- `fiber.select` waits on a socket and an `Inbox` at once, like Go's `select` on a channel and a read:
+- `fiber.select` waits on a socket and an `Inbox` at once, like Go's `select` on a channel and a read
+  (`rx` is the `var` from `inbox.receiver()`; a whole program is `tests/run/fiber_select.charmi`):
 
   ```charmi
   loop {
