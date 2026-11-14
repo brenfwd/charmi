@@ -7,7 +7,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 
 from xcli.common import (
     MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, find_file, git, k_pattern, missing_file, per_name, print_entries, print_range,
@@ -174,6 +173,8 @@ def cmd_at(args: argparse.Namespace) -> int:
     """For each FILE:LINE the declaration that holds it, for each FILE:A-B those lines: what `sed -n 'A,Bp'` after
     a grep would print.  FILE@REV reads the file as of a commit (what `git show REV:FILE | sed -n` would).  A bad
     range is an error line; the other targets still print."""
+    import tempfile  # only FILE@REV needs it; kept off the startup path of every other command
+
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
         for spec in args.targets:
