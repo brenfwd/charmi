@@ -4,6 +4,7 @@ import cir
 import cir.Cir
 import diagnostics.Abort
 import diagnostics.Diagnostics
+import diagnostics.Span
 import ranges
 import ranges.EMPTY
 import ranges.Facts
@@ -18,6 +19,7 @@ import ranges_fn.Accessor
 import ranges_fn.Fr
 import ranges_fn.KIv
 import ranges_fn.KPred
+import ranges_fn.KillSite
 import ranges_fn.NO_ACCESSOR
 import ranges_fn.NO_OUTS
 import ranges_fn.Op
@@ -92,6 +94,7 @@ import ranges_fn.lattice.place_bounds
 import ranges_fn.lattice.set_val
 import ranges_fn.lattice.tracked
 import ranges_fn.set_proven
+import ranges_fn.writes
 import types
 import types.Ty
 import types.Types
@@ -127,14 +130,25 @@ pub fn transfer(
                     cir.Callee.Fn(fid) => accessor_of(fr, c, ts, fid)?.found,
                     _ => false,
                 }
+                var ai: usize = 0
                 for arg in c.op_list(call.args) {
+                    let param = ai
+                    ai = ai +% 1
                     if reads_only { break }
                     if ranges.op_place(arg) is Some(p) and p.proj.len == 0 {
+                        // Only the fields of `*p` the callee may write (D-2762).
+                        let mask = match call.callee {
+                            cir.Callee.Fn(fid) => writes.field_writes(fr, c, ts, fid, param)?,
+                            _ => writes.ALL_FIELDS,
+                        }
                         var k: usize = 0
                         while k < fr.ref_origin.len() {
                             let o = fr.ref_origin[k]
                             k = k +% 1
-                            if o.local == p.local.raw() { kill(fr, c, ts, s, o.place)? }
+                            if o.local == p.local.raw() and mask != 0 {
+                                kill_fields(fr, c, ts, s, o.place, mask)?
+                                note_kill(fr, o.place.local.raw(), call.span)?
+                            }
                         }
                     }
                 }
@@ -155,6 +169,51 @@ pub fn transfer(
         Some(cir.Terminator.Branch(t)) => branch(fr, c, ts, s, t),
         _ => Ok(NO_OUTS),
     }
+}
+
+/// Records that the call or borrow at `span` killed the facts of `local`,
+/// for P005's "may have changed here" label (D-2763).
+fn note_kill(fr: &mut Fr, local: u32, span: ?Span) Abort!void {
+    let sp = span ?? return Ok()
+    var i: usize = 0
+    while i < fr.kill_sites.len() {
+        if fr.kill_sites.get_mut(i) is Some(k) and k.local == local {
+            k.span = sp
+            return Ok()
+        }
+        i = i +% 1
+    }
+    Ok(fr.kill_sites.push(KillSite { local: local, span: sp })?)
+}
+
+/// A callee given `&mut place` may write the fields of `mask` (bit `i`:
+/// field `i`, `writes.ALL_FIELDS`: anything): kill their facts.  Only a
+/// struct's fields are disjoint (a union's overlap, D-2762).
+fn kill_fields(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    place: cir.Place,
+    mask: u64,
+) Abort!void {
+    let ty = place_type(fr, c, ts, place)?
+    let plain_struct = match ts.struct_of(ty) {
+        Some(si) => not si.is_union,
+        None => false,
+    }
+    if mask == writes.ALL_FIELDS or not plain_struct { return kill(fr, c, ts, s, place) }
+    let key = key_of(fr, c, ts, place)? ?? return Ok()
+    fr.read_callee_writes = true
+    var i: u32 = 0
+    while i < 64 {
+        if (mask >> i) & 1 == 1 {
+            let fk = kpush(fr, key, ranges.field_code(i))?
+            kill_key(fr, c, ts, s, place.local.raw(), fk)?
+        }
+        i = i +% 1
+    }
+    Ok()
 }
 
 fn branch(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, t: cir.Branch) Abort!Outs {
@@ -269,7 +328,10 @@ fn assign(
     let rv = a.value
     let dest = a.dest
     match rv {
-        cir.Rvalue.Ref(r) => if r.mut_ and kill_borrowed { kill(fr, c, ts, s, r.place)? },
+        cir.Rvalue.Ref(r) => if r.mut_ and kill_borrowed {
+            kill(fr, c, ts, s, r.place)?
+            note_kill(fr, r.place.local.raw(), a.span)?
+        },
         cir.Rvalue.IndexRef(r) => if is_mut_ref(ts, r.ty) {
             if ranges.op_place(r.ptr) is Some(p) {
                 let k = key_of_ext(fr, c, ts, p, true)?
@@ -696,6 +758,19 @@ pub fn rel_between(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, a: Place, b: P
 fn difference(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, a: Op, b: Op) Abort!?Iv {
     let ka = tracked(fr, c, ts, a)? ?? return Ok(None)
     let kb = tracked(fr, c, ts, b)? ?? return Ok(None)
+    place_difference(fr, c, ts, s, ka, kb)
+}
+
+/// The interval of `kb - ka` from the relational facts between members of
+/// their equality classes in `s`, or None; `[0, 0]` when one class holds both.
+pub fn place_difference(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    ka: Place,
+    kb: Place,
+) Abort!?Iv {
     let base = fr.tpl.len()
     let r = difference_in(fr, c, ts, s, ka, kb, base)
     fr.tpl.truncate(base)
@@ -724,6 +799,7 @@ fn difference_in(
         while j < me {
             let y = *(fr.tpl.get(j) ?? break)
             j = j +% 1
+            if ranges.place_eq(x, y) { return Ok(Some(Iv.of(0, 0))) }
             if rel_between(fr, c, ts, s, x, y)? is Some(r) and not iempty(fr, r) {
                 out = match out {
                     Some(o) => Some(imeet(fr, o, r)),
@@ -932,11 +1008,25 @@ fn borrow_for_accessor(
     let cir.Inst.Call(call) = inst else { return Ok(false) }
     let cir.Callee.Fn(fid) = call.callee else { return Ok(false) }
     let acc = accessor_of(fr, c, ts, fid)?
-    if not acc.found { return Ok(false) }
-    let arg = *(c.op_list(call.args).get(acc.param as usize) ?? return Ok(false))
-    if arg is cir.Operand.Const(_) { return Ok(false) }
-    let ap = ranges.op_place(arg) ?? return Ok(false)
-    Ok(ap.local == a.dest.local and ap.proj.len == 0)
+    var uses: u32 = 0
+    var param: usize = 0
+    var ai: usize = 0
+    for arg in c.op_list(call.args) {
+        if ranges.op_place(arg) is Some(ap) and
+            not (arg is cir.Operand.Const(_)) and
+            ap.local == a.dest.local {
+            uses = uses +% 1
+            param = ai
+            if ap.proj.len != 0 { return Ok(false) }
+        }
+        ai = ai +% 1
+    }
+    if uses != 1 { return Ok(false) }
+    if acc.found and acc.param as usize == param { return Ok(true) }
+    // The call kills the fields the callee may write (`kill_fields`, D-2762).
+    let partial = writes.field_writes(fr, c, ts, fid, param)? != writes.ALL_FIELDS
+    if partial { fr.read_callee_writes = true }
+    Ok(partial)
 }
 
 /// `fid`'s `Accessor`, computed once per function.
@@ -1277,7 +1367,45 @@ fn proves_in(
         }
         fr.tve.truncate(fb)
     }
+    if kb is Some(y) { return through_third(fr, c, ts, s, base, mb, y, delta) }
     let _ = vb
+    Ok(false)
+}
+
+/// `y - x >= delta` for a member `x` of `fr.tpl[base..mb]` (the class of `a`)
+/// through one third place `t`: `(y - t) + (t - x)`, each a relational fact
+/// (D-2760; `i < n` and `n <= a.len` prove `i < a.len`).
+fn through_third(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    base: usize,
+    mb: usize,
+    y: Place,
+    delta: i128,
+) Abort!bool {
+    var i = base
+    while i < mb {
+        let x = *(fr.tpl.get(i) ?? break)
+        i = i +% 1
+        let fb = fr.tve.len()
+        rel_facts_of(fr, s, x)?
+        var j = fb
+        while j < fr.tve.len() {
+            let e = fr.tve[j]
+            j = j +% 1
+            if iempty(fr, e.iv) { continue }
+            let d = place_difference(fr, c, ts, s, e.p, y)? ?? continue
+            if iempty(fr, d) { continue }
+            let lo = ranges.nadd(&mut fr.z, e.iv.lo, d.lo)?
+            if nle(fr, n0(delta), lo) {
+                fr.tve.truncate(fb)
+                return Ok(true)
+            }
+        }
+        fr.tve.truncate(fb)
+    }
     Ok(false)
 }
 

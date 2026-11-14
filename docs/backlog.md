@@ -76,7 +76,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 
 1. **`Str` / `[]u8` ordering & `&"lit"` coercion (`11v` review, D-1815):** add `<` / `.cmp()` on `Str` (fixing `T007`'s `"== does not compare structs"` wording when the operator is `<`) and allow `&"lit"` to coerce cleanly to `&Str` in calls such as `Map(Str, V).get(&"key")`.
 2. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`.
-3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
+3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** done in wave 21 (D-2760..D-2762).
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
 5. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
 6. **Other open language/std follow-ups:** `@noescape` limits on promised interfaces without `@satisfies` (`D-1721`), `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
@@ -219,7 +219,6 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
   common case first, readable diagnostics, comparison with F#/Boost.Units/mp-units/uom, an ergonomics reviewer).
 - Still to design: diagnostics that print `m/s^2`-style units (the main usability risk; Rust's `uom` is the
   cautionary example), generic code over a comptime unit parameter, `sr` and Hz vs rad/s, formatter/LSP support.
-- 8z/8zb (decisions D-1365), `rest.slice(k + 1, rest.len)` after `mem.index_of(u8, rest, c)` is P001 (`k + 1` may overflow): range analysis does not know an index returned by `index_of` is below `rest.len`, so callers write `+%`. Found splitting `std.heap.cexport` on dots in charmc's resolve. Either give `index_of`'s result a range (`?usize in [0, s.len)`) or add a `split_once`-style helper on `[]u8`.
 - 8zb (decisions D-1373), a local binding silently shadows an import alias of the same name (`import sema.variants as tv` and a pattern `TypeValue(tv) => tv.value` in one function): moving code between charmc modules had to rename locals (`hty`, `tv`, `stmts`) or qualify calls. Consider a warning when a local binding shadows an import alias that the same function also uses, and allowing a module to name itself by its full path (`sema.static_paths.x` inside sema/static_paths is N001 today). Repro: any module with `import a.b as x` and `let x = ...` followed by `x.f()`.
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
@@ -434,15 +433,16 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   calls, tests/run print boilerplate (`write_to(dyn io.Writer(&mut o))` is now `write_to(&mut o)`, D-1829); then remove `Str.bytes()` with an N004 help naming `as_bytes()`;
   tools/ergo_counts.py rows `Str\.lit\(`, `\.bytes\(\)`, `dyn io\.Writer\(`.
 ### Flow facts follow-ups (phase 11n, 2026-11-11; D-1730..D-1732)
-- P005 after a kill does not say what killed the fact: `if i < xs.len() { xs.push(1); xs[i] }` gets the same note
-  as an unguarded index.  Wanted: a note "`xs` may have changed at `xs.push(1)`" with a secondary span (ranges would
-  record the instruction that killed a place's relational facts).  Ergonomics review of 11n; not done in phase A
-  (time box): needs kill provenance in the fact states.
 - 11n-c (D-1733): done: `x as usize` after `x >= 0` (a P008 obligation, sema T012 only for narrowing and negative
   literals), `try_from` keeping its input's facts (a test), `xs.indices()` (decided against: `0..xs.len()` is proven).
-  Still open: `mem.index_of`'s result `< s.len` (needs a fact on an `Option` payload from a loop function; either an
-  attribute std puts on the function, which needs a seed link before std may use it, or a summary of the callee's body).
-- A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check.
+- A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check
+  (FF3, D-2760..D-2769): needs per-function sema error tracking and a lowering that skips errored bodies.
+- The check cache keys a callee's signature, not its body (checkkey), but range analysis reads callee bodies: an
+  accessor (D-1730) edited into a non-accessor leaves a caller's cached "proven" index stale until the caller changes.
+  The write summaries of D-2762 avoid it by not caching such a function (`read_callee_writes`); accessors need the
+  same, or the accessor shape keyed per callee.
+- `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P005 (the slice form is proven): the second test's
+  length is a call result whose equality with `xs.len` is dropped at the `and`'s join, while its pred keeps the fact.
 
 - 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
   private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
