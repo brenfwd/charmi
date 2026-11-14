@@ -9,7 +9,11 @@
 // parallel; thread_robust: 1 in 300 at 5-way).  pthread now allocates the
 // stacks on macOS.  Each round's last thread also recurses 1,000 deep, so
 // `@recursive`'s limit (set from the stack's low bound, D-458) is checked
-// on pthread's stacks too.
+// on pthread's stacks too.  The threads spin rather than `yield_now` (a
+// scoped thread yields once): on a host loaded 3x past its cores each
+// yield gave the core away for a time slice, and a run took 14-18 s
+// against 0.13 s idle (CPU time 0.4 s either way), past the 10 s hang
+// guard; now about 4 s (D-2779).
 // expect-output:
 // scoped: 3000 threads, sum 1500000
 // plain: 1000 threads, sum 500500
@@ -25,6 +29,9 @@ import std.thread
 const STACK: usize = 64 * 1024
 const ROUNDS: u32 = 93
 const WIDTH: u32 = 32
+/// Threads spawned and joined one at a time, and by each spawner.
+const PLAIN: u64 = 1000
+const PER_SPAWNER: u32 = 250
 
 @recursive(max_depth = 2000)
 fn depth(n: u32) !u32 {
@@ -57,7 +64,7 @@ fn scoped(env: &Env) !(u64, u32) {
                 var k: u32 = 0
                 while k < 500 {
                     let _ = n.fetch_add(1, .Relaxed)
-                    if k % 100 == 0 { thread.yield_now() }
+                    if k == 250 { thread.yield_now() }  // once: under load a yield costs a time slice
                     k += 1
                 }
                 if last {
@@ -82,10 +89,10 @@ fn scoped(env: &Env) !(u64, u32) {
     Ok((n.into_inner(), u32.try_from(d) ?? 0))
 }
 
-// One spawner: 250 threads, each started and joined in turn.
-fn spawn_join_250(done: &Atomic(u64)) void {
+// One spawner: PER_SPAWNER threads, each started and joined in turn.
+fn spawn_join_each(done: &Atomic(u64)) void {
     var i: u32 = 0
-    while i < 250 {
+    while i < PER_SPAWNER {
         let got = match thread.spawn(heap.page(), STACK, fn () u64 {
             thread.yield_now()
             1
@@ -104,7 +111,7 @@ fn spawners(env: &Env) u64 {
     var hs = List(thread.ScopedHandle(void)).init(env.allocator())
     var i: u32 = 0
     while i < 8 {
-        match s.spawn(512 * 1024, fn |&done| () void { spawn_join_250(&done) }) {
+        match s.spawn(512 * 1024, fn |&done| () void { spawn_join_each(&done) }) {
             Ok(h) => match hs.try_push(h) {
                 Ok(_) => {},
                 Err((_, h2)) => h2.join(),
@@ -123,14 +130,17 @@ fn run(env: &Env, w: dyn io.Writer) !void {
     fmt("scoped: 3000 threads, sum {}\n", sum).write_to(w)?
     var total: u64 = 0
     var k: u64 = 1
-    while k <= 1000 {
+    while k <= PLAIN {
         let got = match thread.spawn(heap.page(), STACK, fn |k| () u64 {
+            // busy work, not `yield_now`: under load each yield gives the
+            // core away for a whole time slice
+            let spin = Atomic(u64).init(0)
             var i: u32 = 0
-            while i < 20 {
-                thread.yield_now()
+            while i < 200 {
+                let _ = spin.fetch_add(1, .Relaxed)
                 i += 1
             }
-            k
+            k +% spin.into_inner() -% 200
         }) {
             Ok(h) => h.join(),
             Err((_, f)) => f(),
@@ -138,9 +148,9 @@ fn run(env: &Env, w: dyn io.Writer) !void {
         total = total +% got
         k += 1
     }
-    fmt("plain: 1000 threads, sum {}\n", total).write_to(w)?
+    fmt("plain: {} threads, sum {}\n", PLAIN, total).write_to(w)?
     fmt("recursion: 1000 in each of {} rounds\n", deep).write_to(w)?
-    fmt("spawners: 8 threads, each 250 spawn / join, sum {}\n", spawners(env)).write_to(w)?
+    fmt("spawners: 8 threads, each {} spawn / join, sum {}\n", PER_SPAWNER, spawners(env)).write_to(w)?
     Ok({})
 }
 

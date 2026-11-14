@@ -9,6 +9,7 @@
 
 import ast
 import ast.Kind
+import ct.value
 import ct.value.Value
 import diagnostics.Abort
 import diagnostics.Span
@@ -18,6 +19,7 @@ import hir.ExprId
 import hir.HExprKind
 import ids
 import ids.TypeId
+import reflect
 import sema.body.BodyChecker
 import sema.builtins
 import sema.calls
@@ -391,4 +393,106 @@ fn field_value(
         }
     }
     rc.expr_to(ck, bc, cl.body.i, fty)
+}
+
+const VARIANT_HELP: []u8 =
+    "write `build_variant(v, value)` with `v` a row of `E.variants` (in `comptime for v in E.variants`), or `build_variant(v)` for a variant without a payload (decisions D-2778)"
+
+/// The call `e` of `std.meta.build.build_variant`: `build_variant(v, a, ..)` is `E.V(a, ..)` and `build_variant(v)` is
+/// `E.V`, where `v` is the comptime row of variant `V` in `E.variants` (EG9b, D-2778).  The payload is checked as
+/// in a call written by hand, against the variant's payload type.
+pub fn check_build_variant(ck: &mut Checker, bc: &mut BodyChecker, e: ids.NodeId) Abort!ExprId {
+    let c = calls.call_info(ck, e)
+    if c.args.len == 0 {
+        say(
+            ck,
+            "`build_variant` takes a row of `E.variants` and the variant's payload, but no argument was given",
+        )?
+        let msg = take(ck)?
+        c013(ck, msg, c.span, "expected `build_variant(v, value)`", VARIANT_HELP)?
+        return expr.err_expr(ck, c.span)
+    }
+    let given = c.args.len - 1
+    let rest = variants.Args { start: c.args.start +% 1, len: given }
+    let row_arg = ast.NodeId { i: variants.arg(ck, c.args, 0) }
+    let (et, k) = match variant_of_row(ck, bc, row_arg)? {
+        Some(x) => x,
+        None => {
+            variants.infer_args(ck, bc, Some(rest))?
+            return expr.err_expr(ck, c.span)
+        },
+    }
+    let payload = types.variant_payload_mk(&mut ck.ts, et, k)?
+    if payload is Some(p) and given == 0 {
+        say(ck, "`")?
+        variants.say_variant_display(ck, et, k)?
+        say(ck, "` takes a payload of type `")?
+        state.say_ty(ck, p)?
+        say(ck, "`, but `build_variant` was given none")?
+        let msg = take(ck)?
+        c013(
+            ck,
+            msg,
+            c.span,
+            "payload missing",
+            "write `build_variant(v, value)`; test `v.has_payload` with `comptime if` where some variants have none (decisions D-2778)",
+        )?
+        return expr.err_expr(ck, c.span)
+    }
+    if payload.is_none() and given > 0 {
+        say(ck, "`")?
+        variants.say_variant_display(ck, et, k)?
+        say(ck, "` has no payload, but `build_variant` was given one")?
+        let msg = take(ck)?
+        c013(
+            ck,
+            msg,
+            c.span,
+            "unit variant",
+            "write `build_variant(v)`; test `v.has_payload` with `comptime if` where some variants have one (decisions D-2778)",
+        )?
+        variants.infer_args(ck, bc, Some(rest))?
+        return expr.err_expr(ck, c.span)
+    }
+    if given == 0 { return variants.variant_value(ck, et, k, None, c.span) }
+    variants.make_variant(ck, bc, et, k, Some(rest), c.span, c.span)
+}
+
+/// The enum and variant index of `row_arg`, a row of some `E.variants` evaluated at compile time; C013 when it is
+/// not such a row.
+fn variant_of_row(ck: &mut Checker, bc: &mut BodyChecker, row_arg: ast.NodeId) Abort!?(
+    TypeId,
+    u32,
+) {
+    let sp = expr.node_span(ck, row_arg)
+    let saved = ct_for.enter_ct_region(ck, bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    var h = matching.check_expr(ck, bc, row_arg, None)?
+    let ty = rc.hty(ck, h)
+    let is_row = ty == ck.rb.variant
+    if is_row { h = rc.materialize(ck, bc, h, None)? }
+    ct_for.leave_ct_region(ck, bc, saved)?
+    if core.is_err(ty) { return Ok(None) }
+    if not is_row {
+        say(
+            ck,
+            "the first argument of `build_variant` must be a row of `E.variants`, but it has type `",
+        )?
+        state.say_ty(ck, ty)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        c013(ck, msg, sp, "not a variant row", VARIANT_HELP)?
+        return Ok(None)
+    }
+    let label = txt(ck, "reading this variant row")?
+    let res = helpers.finish_comptime(ck, h, first, errors_before, sp, label)?
+    if not res.ok { return Ok(None) }
+    let CtVal.V(Value.Agg(a)) = res.value else { return Err(Abort.Internal) }
+    let Value.Type(et) = ck.cvals.elem(a, reflect.VARIANT_COL_OWNER) else {
+        return Err(Abort.Internal)
+    }
+    let tag = value.small(ck.cvals.elem(a, reflect.VARIANT_COL_TAG)) ?? return Err(Abort.Internal)
+    let k = u32.try_from(tag) ?? return Err(Abort.Internal)
+    Ok(Some((et, k)))
 }
