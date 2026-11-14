@@ -120,9 +120,16 @@ function isExecutableFile(p: string): boolean {
   }
 }
 
-/** The newest charmc binary built in the checkout `root`, if any. */
+/**
+ * The newest release (-O2) charmc binary built in the checkout `root`; the -O0 `build/dev/charmc` only when no
+ * release build exists (a debug compiler makes the language server several times slower, BC7).
+ */
 export function checkoutCharmc(root: string): string | undefined {
-  const found: string[] = [path.join(root, "build", "bin", "charmi"), path.join(root, "build", "dev", "charmc")];
+  return newestExecutable(releaseCharmcs(root)) ?? newestExecutable([path.join(root, "build", "dev", "charmc")]);
+}
+
+function releaseCharmcs(root: string): string[] {
+  const found: string[] = [path.join(root, "build", "bin", "charmi")];
   try {
     for (const h of fs.readdirSync(path.join(root, "build", "charmc"))) found.push(path.join(root, "build", "charmc", h, "charmc"));
   } catch {
@@ -136,6 +143,10 @@ export function checkoutCharmc(root: string): string | undefined {
   } catch {
     // no chain build
   }
+  return found;
+}
+
+function newestExecutable(found: readonly string[]): string | undefined {
   let best: string | undefined;
   let bestTime = -1;
   for (const f of found) {

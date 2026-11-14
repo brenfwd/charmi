@@ -168,6 +168,7 @@ class Tmp(unittest.TestCase):
         return exe
 
 
+@performance
 class Throughput(Tmp):
     def test_hash_throughput(self) -> None:
         exe = self.build(THROUGHPUT)

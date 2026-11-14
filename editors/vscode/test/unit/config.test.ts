@@ -119,7 +119,12 @@ describe("resolveCommand", () => {
     expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(hashed);
     const dev = executable(path.join(co, "build", "dev"), "charmc");
     fs.utimesSync(dev, new Date(), new Date(Date.now() + 10000));
-    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(dev);
+    // a newer -O0 dev build does not displace a release build (BC7), but is used when it is the only one
+    expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(hashed);
+    const devOnly = fakeCheckout("repo-dev-only");
+    expect(checkoutCharmc(devOnly)).toBeUndefined();
+    const onlyDev = executable(path.join(devOnly, "build", "dev"), "charmc");
+    expect(checkoutCharmc(devOnly)).toBe(onlyDev);
     const local = executable(path.join(home, ".local", "bin"), "charmc");
     expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(local);
     // `charmi` (the default, D-2023) finds the same program under its other name
