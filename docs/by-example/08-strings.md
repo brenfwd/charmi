@@ -34,6 +34,12 @@ pub fn main(env: Env) !void {
     for _ in s.chars() { n = n +% 1 }
     io.println(&mut out, "and {} characters", n)?
     io.println(&mut out, "equal to \"abcdéf!\": {}", s == "abcdéf!")?
+    io.println(
+        &mut out,
+        "sorts before \"b\": {}, \"app\" < \"apple\": {}",
+        s < "b",
+        "app" < "apple",
+    )?
     let num = Str.from_utf8("42")?.parse_int(10) ?? 0
     io.println(&mut out, "parsed {}", num)?
     Ok()
@@ -48,11 +54,14 @@ show help / unknown
 abcdéf! has 8 bytes
 and 7 characters
 equal to "abcdéf!": true
+sorts before "b": true, "app" < "apple": true
 parsed 42
 ```
 
 - `[]u8` is raw bytes; `Str` is bytes known to be UTF-8. A literal becomes either where one is expected.
 - `chars()` yields code points, not grapheme clusters.
+- `==`, `<`, `<=`, `>` and `>=` compare a `Str`, a `String` and a literal by their bytes (code point order); `a.cmp(b)`
+  gives the `mem.Order` for a `sort_by` comparator.
 - `match` on a string compares bytes, so commands and keywords need no `if` chains.
 - `Str` and `String` share their methods: `trim`, `split_once`, `starts_with`, `find`, `lines`, `chars`,
   `parse_int`.

@@ -28,12 +28,21 @@ fn distance(line: Str) i32 {
     x +% y
 }
 
+fn verb(line: Str) []u8 {
+    let Some(cmd) = parse(line) else { return "?" }
+    let .Move(_, _) = cmd else |other| {
+        // `other` is never a `.Move`: the arms list only what is left
+        return match other { .Say(_) => "say", .Quit => "quit" }
+    }
+    "move"
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
     let lines: [4]Str = ["move 3,4", "say hi there", "move x", "quit"]
     for l in lines {
-        io.println(&mut out, "{:?} -> distance {}", l, distance(l))?
+        io.println(&mut out, "{:?} -> distance {}, verb {}", l, distance(l), verb(l))?
         if parse(l) is Some(.Say(text)) { io.println(&mut out, "  says {:?}", text)? }
     }
     Ok()
@@ -42,17 +51,19 @@ pub fn main(env: Env) !void {
 
 ```console
 $ charmi run 13-guards-and-let-else.charmi
-"move 3,4" -> distance 7
-"say hi there" -> distance -1
+"move 3,4" -> distance 7, verb move
+"say hi there" -> distance -1, verb say
   says "hi there"
-"move x" -> distance -1
-"quit" -> distance -1
+"move x" -> distance -1, verb ?
+"quit" -> distance -1, verb quit
 ```
 
 - `let x = opt ?? return ..` for options.
 - `let v = r?` for errors.
 - `let PATTERN = value else { .. }` for any other pattern. The `else` block must leave (`return`, `break`,
   `continue`); the names bound by the pattern are in scope after the statement.
+- `else |other| { .. }` names the value that did not match. It is never one the pattern matched, so a `match other`
+  lists only the other variants, and `let .V(x) = other` needs no `else` when `.V` is the one left.
 - `if x is P { .. }` when you only want to act on a match.
 
 Previous: [Error sets and lifting](12-error-sets-and-lifting.md) | [Index](README.md) | Next: [No-panic arithmetic](14-no-panic-arithmetic.md)

@@ -24,6 +24,7 @@ import ids
 import ids.TypeId
 import patterns
 import sema.body.BodyChecker
+import sema.body.ElseNarrowed
 import sema.body.PatEntry
 import sema.closures
 import sema.coerce as rc
@@ -135,6 +136,8 @@ pub fn check_exhaustive(
     ty: TypeId,
     match_span: Span,
     origin: u8,
+    prior: []PatId,
+    scrut_span: Span,
 ) Abort!void {
     // TEMP(8k): sets_checkable (8i)
     if is_err(ty) or false { return Ok() }
@@ -153,6 +156,8 @@ pub fn check_exhaustive(
         ty,
         match_span,
         origin,
+        prior,
+        scrut_span,
         &mut alts,
         &mut dead,
         &mut spans,
@@ -173,21 +178,112 @@ fn exhaustive_in(
     ty: TypeId,
     match_span: Span,
     origin: u8,
+    prior: []PatId,
+    scrut_span: Span,
     alts: &mut List(?PatId),
     dead_idx: &mut List(u32),
     spans: &mut List(Span),
     miss: &mut List(u8),
 ) Abort!void {
+    // `prior`: the alternatives of the `let .. else` whose `else |other|` named the scrutinee (D-2745), as arms
+    // before the first; an arm only they cover is dead because of the narrowing, and says so.
     for p in arm_pats { alts.push(Some(p))? }
-    ps.unreachable_alternatives(ck, alts.as_slice(), ty, dead_idx)?
+    var own_dead = List(u32).init(ck.alloc)
+    let narrowed = prior.len > 0
+    var r = if narrowed {
+        ps.unreachable_alternatives(ck, alts.as_slice(), ty, &mut own_dead)
+    } else {
+        Ok()
+    }
+    if r.is_ok() and narrowed {
+        alts.clear()
+        r = narrowed_alts(prior, arm_pats, alts)
+    }
+    if r.is_ok() { r = ps.unreachable_alternatives(ck, alts.as_slice(), ty, dead_idx) }
+    if r.is_ok() and narrowed { r = drop_prior(dead_idx, u32.try_from(prior.len) ?? 0) }
+    if r.is_ok() {
+        let named: ?Span = if narrowed { Some(scrut_span) } else { None }
+        r = report_dead(
+            ck,
+            arm_pats,
+            arm_lens,
+            pat_spans,
+            origin,
+            named,
+            own_dead.as_slice(),
+            dead_idx,
+            spans,
+        )
+    }
+    own_dead.deinit()
+    r?
+    if ps.missing_pattern(ck, alts.as_slice(), ty, miss)? {
+        if miss.as_slice() == "_" { return t022_open_set(ck, ty, match_span) }
+        state.say(ck, "`match` is not exhaustive: pattern `")?
+        ck.buf.extend_from_slice(miss.as_slice()).is_ok()
+        state.say(ck, "` is not covered")?
+        let m = state.take(ck)?
+        state.say(ck, "pattern `")?
+        let _ = ck.buf.extend_from_slice(miss.as_slice())
+        state.say(ck, "` not covered")?
+        let l = state.take(ck)?
+        state.say(ck, "add an arm for `")?
+        let _ = ck.buf.extend_from_slice(miss.as_slice())
+        state.say(ck, "`, or a `_` arm (decisions D-068)")?
+        let h = state.take(ck)?
+        ps.error(ck, "T022", m, match_span, l, Some(h))?
+    }
+    Ok()
+}
+
+/// `prior`'s alternatives, then the arms' (D-2745).
+fn narrowed_alts(prior: []PatId, arm_pats: []PatId, alts: &mut List(?PatId)) Abort!void {
+    for p in prior { alts.push(Some(p))? }
+    for p in arm_pats { alts.push(Some(p))? }
+    Ok()
+}
+
+/// The dead indexes of the arms' alternatives, without the `n` prior ones before them (D-2745).
+fn drop_prior(dead_idx: &mut List(u32), n: u32) Abort!void {
+    var kept: usize = 0
+    var i: usize = 0
+    while i < dead_idx.len() {
+        let d = *dead_idx.get(i)?
+        if d >= n {
+            if dead_idx.get_mut(kept) is Some(x) { *x = d -% n }
+            kept = kept +% 1
+        }
+        i = i +% 1
+    }
+    dead_idx.truncate(kept)
+    Ok()
+}
+
+/// T023 for each arm (or alternative) no value reaches.  `named`: the span of the scrutinee when it is an
+/// `else |other|` name (D-2745); `own_dead` holds what is dead without that narrowing.
+fn report_dead(
+    ck: &mut Checker,
+    arm_pats: []PatId,
+    arm_lens: []u32,
+    pat_spans: []Span,
+    origin: u8,
+    named: ?Span,
+    own_dead: []u32,
+    dead_idx: &mut List(u32),
+    spans: &mut List(Span),
+) Abort!void {
     var base: u32 = 0
     var ai: usize = 0
     while ai < arm_lens.len {
         let n = *arm_lens.get(ai)?
         var n_dead: u32 = 0
+        var by_narrowing = named.is_some()
         var k: u32 = 0
         while k < n {
-            if is_dead(dead_idx.as_slice(), base +% k) { n_dead = n_dead +% 1 }
+            if is_dead(dead_idx.as_slice(), base +% k) {
+                n_dead = n_dead +% 1
+                if is_dead(own_dead, base +% k) { by_narrowing = false }
+            }
             k = k +% 1
         }
         spans.clear()
@@ -208,18 +304,32 @@ fn exhaustive_in(
             // The arm the parser made for `e is P`'s false case or a `let .. else`'s `else` (D-1630, D-1640).
             if origin == 3 {
                 let sp = *pat_spans.get(ai)?
-                let m = ck.ds.text(
+                var m = ck.ds.text(
                     "this `else` never runs: the pattern of the `let` matches every value",
                 )?
+                if (by_narrowing, named) is (true, Some(ns)) {
+                    state.say(ck, "this `else` never runs: `")?
+                    state.say_source(ck, ns)?
+                    state.say(ck, "` holds only values the pattern of the `let` matches")?
+                    m = state.take(ck)?
+                }
                 let l = ck.ds.text("never runs")?
                 let h = ck.ds.text(
-                    "write a plain `let` without the `else`; to test an option or a result, name the variant: `let Some(x) = e else { .. }`",
+                    if by_narrowing {
+                        "write a plain `let` without the `else`: the `let .. else` that named the value took the others (decisions D-2745)"
+                    } else {
+                        "write a plain `let` without the `else`; to test an option or a result, name the variant: `let Some(x) = e else { .. }`"
+                    },
                 )?
                 ps.error(ck, "T023", m, sp, l, Some(h))?
             }
             spans.clear()  // an always-true test is not diagnosed (D-1630)
         }
         for sp in spans.as_slice() {
+            if (by_narrowing, named) is (true, Some(ns)) {
+                narrowed_dead(ck, origin, ns, sp)?
+                continue
+            }
             let m = ck.ds.text(
                 if origin == 0 {
                     "unreachable `match` arm: the arms before it match every value it matches"
@@ -240,23 +350,27 @@ fn exhaustive_in(
         base = base +% n
         ai = ai +% 1
     }
-    if ps.missing_pattern(ck, alts.as_slice(), ty, miss)? {
-        if miss.as_slice() == "_" { return t022_open_set(ck, ty, match_span) }
-        state.say(ck, "`match` is not exhaustive: pattern `")?
-        ck.buf.extend_from_slice(miss.as_slice()).is_ok()
-        state.say(ck, "` is not covered")?
-        let m = state.take(ck)?
-        state.say(ck, "pattern `")?
-        let _ = ck.buf.extend_from_slice(miss.as_slice())
-        state.say(ck, "` not covered")?
-        let l = state.take(ck)?
-        state.say(ck, "add an arm for `")?
-        let _ = ck.buf.extend_from_slice(miss.as_slice())
-        state.say(ck, "`, or a `_` arm (decisions D-068)")?
-        let h = state.take(ck)?
-        ps.error(ck, "T022", m, match_span, l, Some(h))?
-    }
     Ok()
+}
+
+/// T023 for an arm (or alternative) at `sp` that only the `let .. else` naming the scrutinee (at `ns`) covers (D-2745).
+fn narrowed_dead(ck: &mut Checker, origin: u8, ns: Span, sp: Span) Abort!void {
+    state.say(
+        ck,
+        if origin == 0 { "unreachable `match` arm: `" } else { "unreachable alternative: `" },
+    )?
+    state.say_source(ck, ns)?
+    state.say(ck, "` never holds a value this pattern matches")?
+    let m = state.take(ck)?
+    let l = ck.ds.text("never matches")?
+    state.say(ck, "the `let .. else` whose `else |")?
+    state.say_source(ck, ns)?
+    state.say(
+        ck,
+        "|` named the value already took these values; remove this pattern (decisions D-2745)",
+    )?
+    let h = state.take(ck)?
+    ps.error(ck, "T023", m, sp, l, Some(h))
 }
 
 /// T022 when only `_` is missing: the scrutinee's values cannot be listed
@@ -398,6 +512,8 @@ pub const MatchLists = linear struct {
     pub else_binds: bool,
     /// Origin 3 without an `else` (`let S { a, b } = r`, `r` a reference, D-2741): the value, already checked.
     pub let_scrut: ?ExprId,
+    /// The scrutinee is an `else |other|` name (D-2745): the alternatives of the `let .. else` pattern that named it.
+    pub prior: List(PatId),
 
     pub fn deinit(self: Self) void {
         let MatchLists {
@@ -416,7 +532,9 @@ pub const MatchLists = linear struct {
             let_names,
             else_binds: _,
             let_scrut: _,
+            prior,
         } = self
+        prior.deinit()
         let_names.deinit()
         arms.deinit()
         alts_all.deinit()
@@ -457,6 +575,7 @@ pub fn check_match(
         let_names: List(PatEntry).init(alloc),
         else_binds: false,
         let_scrut: None,
+        prior: List(PatId).init(alloc),
     }
     let first = ck.ds.len()
     let r = check_match_in(ck, bc, e, expected, alt_opt, test_result, &mut ls)
@@ -531,6 +650,7 @@ fn check_let_match(
         let_names: List(PatEntry).init(alloc),
         else_binds: false,
         let_scrut: scrut,
+        prior: List(PatId).init(alloc),
     }
     var r = check_match_in(ck, bc, e, None, None, None, &mut ls)
     if r.is_ok() and oom(names.extend_from_slice(ls.let_names.as_slice())) is Err(x) {
@@ -644,6 +764,60 @@ fn let_else_block(
     expr.err_expr(ck, bsp)
 }
 
+/// `else |other|` (D-2745): `other` is never a value the `let`'s pattern (the first arm, in `ls.arm_pats`) matches.
+fn note_else_narrowed(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    bound: pattern.EntryRange,
+    mty: TypeId,
+    ls: &MatchLists,
+) Abort!void {
+    if bound.len != 1 or ls.arm_lens.len() == 0 { return Ok() }
+    let pe = *bc.pat_entries.get(bound.start as usize)?
+    let lty = match ck.hir.local(pe.local) {
+        Some(l) => l.ty,
+        None => return Ok(),
+    }
+    if ck.ts.kind(lty) is Ty.Ref(r) and r.mut_ { return Ok() }  // a write through `other` can change the variant
+    let n = *ls.arm_lens.get(0)? as usize
+    let first = ls.arm_pats.as_slice().slice(0, n) ?? return Ok()
+    for p in first {
+        if pattern_has_error(&ck.hir, Some(p))? { return Ok() }
+    }
+    let pats = ck.hir.typed_run(PatId, first)?
+    bc.else_narrowed.push(ElseNarrowed { local: pe.local, ty: mty, pats: pats })?
+    Ok()
+}
+
+/// The alternatives of the `let .. else` pattern whose `else |other|` named `scrut` (`other`, `&other` or
+/// `&mut other`), into `out` (D-2745); nothing for any other scrutinee.
+pub fn else_narrowing(
+    ck: &Checker,
+    bc: &BodyChecker,
+    scrut: ExprId,
+    out: &mut List(PatId),
+) Abort!void {
+    var cur = scrut
+    var ty = ps.ety(ck, scrut)
+    loop {
+        let x = ck.hir.expr(cur) ?? return Ok()
+        match x.kind {
+            hir.HExprKind.AddrOf(a) => { cur = a.place },
+            hir.HExprKind.LocalRef(r) => {
+                while ck.ts.kind(ty) is Ty.Ref(p) { ty = p.to }
+                for nw in bc.else_narrowed.as_slice() {
+                    if nw.local == r.local and nw.ty == ty {
+                        for p in ck.hir.typed_ids(PatId, nw.pats) { out.push(p)? }
+                        return Ok()
+                    }
+                }
+                return Ok()
+            },
+            _ => return Ok(),
+        }
+    }
+}
+
 @recursive(max_depth = 4096)
 fn check_match_in(
     ck: &mut Checker,
@@ -670,6 +844,7 @@ fn check_match_in(
         (None, None) => check_expr(ck, bc, m.scrutinee, None)?,
     }
     let scrut_ty = ps.ety(ck, scrut)
+    else_narrowing(ck, bc, scrut, &mut ls.prior)?
     if m.origin == 1 and
         not is_err(scrut_ty) and
         not hir.is_place(&ck.hir, &ck.ts, scrut) and
@@ -855,7 +1030,10 @@ fn match_arms(
                 let bt = ps.ety(ck, body)
                 if is_err(bt) { arm_err = true } else { found = Some(bt) }
             } else {
-                if first_bound is Some(b) and b.len > 0 { ls.else_binds = true }
+                if first_bound is Some(b) and b.len > 0 {
+                    ls.else_binds = true
+                    note_else_narrowed(ck, bc, b, mty, ls)?
+                }
                 body = let_else_block(ck, bc, body_node, ls)?
             }
         } else {
@@ -1076,6 +1254,8 @@ fn finish_match(
         mty,
         match_span,
         ls.origin,
+        ls.prior.as_slice(),
+        ps.espan(ck, scrut),
     )?
     match mode {
         Mode.Value => if hir.is_place(&ck.hir, &ck.ts, scrut) and

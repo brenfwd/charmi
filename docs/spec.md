@@ -193,8 +193,9 @@ let Opened.Ok(c) = open(path) else |other| { other.close()  return }
 - **Linear payloads** (L014, as for `is`): when the pattern binds, a linear enum scrutinee is consumed, and a variant
   the pattern does not name that carries a linear payload would be dropped by the `else`.  Name it: `else |other| { ..
   }` binds the value that did not match in the block, where it must be consumed like any binding (L001); or use
-  `match`.  `other` has the scrutinee's whole type (there is no narrowing: a `match other` still lists the variant
-  that matched), so it suits an enum with a consuming method (`other.close()`).
+  `match`.  `other` has the scrutinee's type, narrowed (D-2745): it is never a value the pattern matched, so a `match
+  other` lists only the other variants (an arm for a matched one is T023), and `let .V(x) = other` needs no `else` when
+  `.V` is the one variant left (not when `other` is a `&mut`, which a write can change): `let .Ok(c) = open(p) else |other| { let .Err(e) = other  return Err(e.reason()) }`.
 - For options, `opt ?? return ..` stays the shorter spelling; `let .. else` is for any other pattern.
 - The value of a `let .. else` may itself be an `if` with an `else`: `let Some(x) = if c { a } else { b } else {
   return }` (the first `else` belongs to the `if`).
@@ -268,6 +269,7 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 - **Enums (tagged unions):** `enum { Ok(T), Err(E) }`, `enum(u8) { Red, Green }` for explicit tag type. Linear if declared `linear` or any payload is linear.
   An enum without payloads and with a tag type may number its variants: `enum(u8) { Add = 1, Sub = 2, Mul }`; a variant without `= N` is the previous one plus 1, the first is 0; the values are constant integers that fit the tag type and are distinct (T056).  `e as u8` gives the discriminant, `E.try_from(n)` (an `?E`, `None` for a value no variant has, also one that does not fit the tag type; without `= N` the number is the variant's index) is its inverse, `match` and `==` see the variants; `@tag_of(&e)` stays the variant's index (the stored tag is the index, so `@bit_cast` of such an enum shows the index, not the discriminant).
 - **Equality.**  `==` and `!=` are defined on integers, floats, `bool`, raw pointers, enums without payloads, `?T`, `[]T`, `[N]T` and `&[N]T` (and tuples of these), where `T` is again comparable: variants are equal when they are the same variant; `None == None`, `Some(a) == Some(b)` iff `a == b`; slices and arrays are equal when their lengths and then their elements are (`s == "fn"` compares contents, never pointers; a `[]T`, an `&[N]T` and a `[N]T` compare with each other).  A comparison reads its operands (a linear enum is not consumed).  Floats compare as `==` on floats does, so a slice holding a NaN is not equal to itself.  Not defined (T007): enums with payloads (test a variant with `e is .V(_)`), structs (compare fields, or write an `eql` method), results `E!T`, inferred error sets, views (`dyn`), and the ordering operators on any of these.
+- **Ordering.**  `<`, `<=`, `>` and `>=` are defined on integers and floats, and on `[]T`, `[N]T` and `&[N]T` of an integer `T`, lexicographically: the first element where the operands differ decides, and when one is a prefix of the other the shorter is less (`"app" < "apple"`).  `Str` and `String` order by their bytes (code point order), as `==` compares them: `name < "m"`, `a >= b`; `a.cmp(b)` returns the `mem.Order` (D-2747).  Structs, tuples, enums, `?T`, and sequences of floats or of anything else have no ordering operators (T007; give a struct a `less` method).
 - **Untagged unions:** `union { a: u32, b: f32 }`. Reading a field is `unsafe`. Fields must be free.
 - **Arrays:** `[N]T`, length a comptime `usize`. Kind follows `T`.  In the type of a `let`, `var` or `const` whose initializer is an array literal, the length may be written `_` and is the literal's element count: `const CODES: [_][]u8 = ["E001", "E002"]` is a `[2][]u8`, so adding an entry never means recounting (nested too: `[_][_]u8 = [[1, 2], [3, 4]]` and `[2][_]u8` count the first element).  The elements are still checked against `T`.  Anywhere else (a field, a parameter, a return type) with a non-literal initializer (a call, `[x] ** N`) and for a nested `[_]` of an empty literal `[_]` is T066 (a field or parameter of any length is a slice `[]T`); inside a pipeline's right-hand side `_` stays the pipeline's value (`3 |> [_]u32` is `[3]u32`, D-134) (D-2650).
 - **Slices:** `[]T` is a fat pointer (ptr, len) to borrowed data; always free (it is a borrow).
@@ -1206,7 +1208,7 @@ pub fn main(env: Env) !void {
 `io.println(out, "format", args..)` / `io.print` format like `fmt` (checked at compile time) and write to a writer
 reference (Phase 11w, D-1824); `Stdout.println(x)` writes bytes or a formattable value (`fmt(..)`, a `Str`) and a
 newline, and `fmt(..).write_to(w)` takes a writer reference or a `dyn io.Writer` (D-1829).  Strings: a literal is a
-`Str` where one is expected; `==` and string patterns compare a `Str` and a `String` by their bytes, `==` also inside
+`Str` where one is expected, and `&"lit"` a `&Str` (`m.get(&"key")`, D-2748); `==`, `<` and the other orderings (D-2747) and string patterns compare a `Str` and a `String` by their bytes, `==` also inside
 tuples, arrays and options (D-1822, D-1823, D-1829); `Str` and `String` share one method name per operation (D-1825).  `x.len` on a struct with no visible `len` field and a `len(self)` method is `x.len()`, so `xs.len` is the length of
 slices, arrays and std's containers alike (D-1828).
 

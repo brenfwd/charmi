@@ -74,8 +74,8 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 
 #### Remaining ergonomics backlog (re-ranked 2026-11-14)
 
-1. **`Str` / `[]u8` ordering & `&"lit"` coercion (`11v` review, D-1815):** add `<` / `.cmp()` on `Str` (fixing `T007`'s `"== does not compare structs"` wording when the operator is `<`) and allow `&"lit"` to coerce cleanly to `&Str` in calls such as `Map(Str, V).get(&"key")`.
-2. **Pattern narrowing (`11e` review):** narrow `let .. else |other|` to the remaining enum variants (lane patterns unit 2).  Per-field binding modes, `let S { a, b } = ref` and N008's `pub mut` are done (D-2740..D-2742).
+1. **`Str` / `[]u8` ordering & `&"lit"` coercion:** done (D-2747, D-2748).  Left from the patterns unit 2 ergonomics review: `"a".cmp("b")` on a literal receiver is N004 (a literal could be a `Str` when the method exists only there) and `x.cmp(..) == .Less` after that N004 adds a T018 cascade; `let ws: []Str = ["pear", "fig"]` is T001 `&[4]u8` vs `&[3]u8` (the `[]Str` element target is not pushed into the literals; `[2]Str` works); `s < 3` with `s: Str` has no help; N004 has no did-you-mean (`Map.put` -> `insert`, `List.items` -> `as_slice`).
+2. **Pattern narrowing (`11e` review):** done (D-2745): `else |other|` is narrowed for `match other` and `let .V(x) = other`.  Per-field binding modes, `let S { a, b } = ref` and N008's `pub mut` are done (D-2740..D-2742).
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
 5. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
@@ -126,9 +126,8 @@ Fixed in the slice: no N001 cascade after a `let .. else` pattern of the wrong t
 `else` block, L014 (not the generic L006) for a tuple or struct of linear enums, T023 wording "unreachable alternative" for a dead
 `|` alternative of an `is` / `let .. else` pattern, the always-true `is` test no longer T023 (D-1630 item 8 promised it), docs on
 what `else |other|` binds.  Recorded, not fixed:
-- `else |other|` binds the whole value, and a `match other` must still name the variant that matched (no narrowing), so a linear
-  `Result` / enum without a consuming method needs a never-taken arm.  Fix: flow facts (11n) narrowing a value to the variants a
-  failed test leaves, or binding the payload when exactly one other variant carries one; both need a design decision.
+- Done (D-2745): `else |other|` is narrowed to the values the pattern did not match.  Not narrowed: `other` passed on
+  to a function or captured by a closure (only a `match` / `let` of the name itself).
 
 ### Found by the 11d reviews (2026-11-10)
 Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
@@ -413,7 +412,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
   `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
   i64` print); `out.println(&s)` with `s: Str` errs inside std (T001 on `[]u8`), a reference should be read through.
-- **`String` inside another value in a pattern or `==`** (D-1829 (1), (2)): `Some("x")` on a `?String` is T016,
+- **`String` inside another value in a pattern or `==`** (D-1829 (1), (2); deferred again by D-2746: needs a view pattern
+  kind with its own lowering in `test_pattern`, M-L): `Some("x")` on a `?String` is T016,
   `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.
 - **Phase B migration** (11w items 9-10, needs a seed on phase A's master commit): std's 20 `Str.lit(` and 8
   `dyn io.Writer(`, examples' 52 `dyn io.Writer(` (25 files), the Minecraft server's 4 `Str.lit(` and `.bytes()`
