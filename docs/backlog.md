@@ -867,3 +867,13 @@ oneofs) but cannot put them on the structs and fields it emits: the lexer sets `
 only doc text literally written in it, and std.meta has no way to build a doc token from a string (checked: std/meta.charmi,
 spec 6.4, charmc/src/macros.charmi).  Wanted: a `meta.doc(text)` builtin splicing a `///` comment before an item or field.
 Repro: tests/backlog/11z_macro_emits_doc_comment.charmi.  Until then generated protobuf types have no docs.
+
+## LSP references: one full analysis per mentioning file (lane lsprefs, fix19f, 2026-11-14; D-2580..D-2582)
+
+`textDocument/references` now analyzes only the package files whose text mentions the name, reuses up-to-date open
+documents, and stops at `maxReferenceFiles` (default 32) with a partial result and a warning.  Each analyzed file is
+still a full analysis with its imports (about 37 s per charmc/src file at -O0), so a name used in many files of a large
+package is slow up to the bound and then incomplete.  Wanted: per-file reference indexes built from one analysis of the
+package (and kept across requests), so references cost one package analysis, not one per file.  Repro: references on a
+widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
+analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
