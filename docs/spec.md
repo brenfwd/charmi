@@ -973,7 +973,7 @@ extern "c" {
 | `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
 | `std.event` | readiness-based event loop (`epoll`, `kqueue`) |
 | `std.thread`, `std.sync` | as in 7.4 |
-| `std.fiber` | stackful fibers on `std.event` (7.4): `Scheduler` (one thread), `spawn` with stack size, linear `JoinHandle`, `yield_now`, `sleep`, blocking-style `Conn` / `Listener` over `std.net`, `Inbox(T)` for cross-thread messages |
+| `std.fiber` | stackful fibers on `std.event` (7.4): `Scheduler` (one thread), `spawn` with stack size, linear `JoinHandle`, `yield_now`, `sleep`, blocking-style `Conn` / `Listener` over `std.net`, `Inbox(T)` for cross-thread messages, `select` (a socket and an `Inbox` at once, D-2950) |
 | `std.time` | monotonic and wall clock, sleep |
 | `std.math` | checked/wrapping/saturating ops, `min`/`max`/`clamp` with range-preserving signatures, floats |
 | `std.hash` | SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5 |
