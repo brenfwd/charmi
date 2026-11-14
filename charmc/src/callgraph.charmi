@@ -1065,11 +1065,13 @@ pub fn check_recursion(
         }
         x = x +% 1
     }
+    var moved = List(MovedCycle).init(alloc)
+    defer moved.deinit()
     for ci in cyc.iter() {
         let a = *(c_start.get(*ci as usize) ?? &0u32) as usize
         let e = *(c_start.get((*ci as usize) +% 1) ?? &0u32) as usize
         let comp = c_list.as_slice().slice(a, e)?
-        report_cycle(c, ts, ds, g, comp, &s_start, &s_list, &s_edge, alloc)?
+        report_cycle(c, ts, ds, g, comp, &s_start, &s_list, &s_edge, &mut moved, alloc)?
     }
     Ok()
 }
@@ -1301,6 +1303,7 @@ fn report_cycle(
     s_start: &List(u32),
     s_list: &List(u32),
     s_edge: &List(u32),
+    moved: &mut List(MovedCycle),
     alloc: Allocator,
 ) Abort!void {
     let start = *comp.get(0)?
@@ -1336,6 +1339,8 @@ fn report_cycle(
     ds.push_text(chain)?
     notes.push(ds.since(m0))?
     var closing: ?CallSite = None
+    // The first call of the cycle through a view, and the method it may reach.
+    var via_view: ?(CallSite, cir.FnId) = None
     for k in shown.iter() {
         if *k < 0 {
             let m = ds.mark()
@@ -1352,6 +1357,7 @@ fn report_cycle(
         let ei = safe_edge(s_start, s_list, s_edge, v, w)?
         let e = *g.edges.get(ei as usize)?
         let site = e.first_safe?
+        if site.is_view and via_view is None { via_view = Some((site, fnat(g, w)?)) }
         let t = call_text(c, ts, ds, fnat(g, v)?, fnat(g, w)?, site, &mut sb)?
         notes.push(t)?
         if ku +% 1 == path.len() {
@@ -1424,23 +1430,166 @@ fn report_cycle(
         ds.push("` is taken here")?
         secondary.push(Label { span: ta, message: ds.since(m) })?
     }
-    let help = ds.text(
-        "safe code may not recurse (spec 5.5): mark a function of the cycle `@recursive(max_depth = N)` (it must return `!T`; a call deeper than N returns `error.StackExhausted`), make one an `unsafe fn` or write the call in an `unsafe` block (the depth is then yours to bound), or use a loop (decisions D-127)",
-    )?
-    let r = ds.error_full(
-        "P006",
-        msg,
-        cl.span,
-        label,
-        secondary.as_slice(),
-        notes.as_slice(),
-        Some(help),
-    )
+    // A cycle inside the standard library that the user's `dyn I(&x)` closed
+    // is reported at that conversion (D-2621).
+    var conversion: ?Span = None
+    if via_view is Some((vs, _)) and diagnostics.in_std_file(ds, cl.span) {
+        conversion = user_conversion(c, ds, g, vs.table, vs.view_iface, alloc)?
+    }
+    let r = match (conversion, via_view) {
+        (Some(at), Some(via)) => {
+            let std_site = Label { span: cl.span ?? at, message: label }
+            let cycle = CycleText {
+                message: msg,
+                chain: chain,
+                notes: notes.as_slice(),
+                std_site: std_site
+            }
+            report_at_conversion(c, ts, ds, moved, at, via, cycle, &mut sb)
+        },
+        _ => {
+            let help = ds.text(
+                "safe code may not recurse (spec 5.5): mark a function of the cycle `@recursive(max_depth = N)` (it must return `!T`; a call deeper than N returns `error.StackExhausted`), make one an `unsafe fn` or write the call in an `unsafe` block (the depth is then yours to bound), or use a loop (decisions D-127)",
+            )?
+            match ds.error_full(
+                "P006",
+                msg,
+                cl.span,
+                label,
+                secondary.as_slice(),
+                notes.as_slice(),
+                Some(help),
+            ) {
+                Ok(_) => Ok(),
+                Err(e) => Err(e),
+            }
+        },
+    }
     path.deinit()
     shown.deinit()
     sb.deinit()
     notes.deinit()
     secondary.deinit()
-    let _ = r?
+    r
+}
+
+/// The parts of a P006 report that a conversion's report reuses: the
+/// message, the chain of calls, the notes per call, and the closing call
+/// in the standard library with its label.
+const CycleText = struct {
+    message: Text,
+    chain: Text,
+    notes: []Text,
+    std_site: Label,
+}
+
+/// A conversion already reported (D-2621) and its diagnostic.
+pub const MovedCycle = struct {
+    at: Span,
+    diag: u32,
+}
+
+fn same_span(a: Span, b: Span) bool { a.file == b.file and a.start == b.start and a.end == b.end }
+
+/// The first `dyn I(&x)` (or `linear dyn I(x)`) outside the standard
+/// library that makes `concrete`'s function table for `iface`, else the
+/// first that makes one for an interface embedding it (an upcast view);
+/// None when every one is in the standard library.
+fn user_conversion(
+    c: &Cir,
+    ds: &Diagnostics,
+    g: &CallGraph,
+    concrete: TypeId,
+    iface: TypeId,
+    alloc: Allocator,
+) Abort!?Span {
+    var blocks = List(cir.BlockId).init(alloc)
+    defer blocks.deinit()
+    var other_iface: ?Span = None
+    for fid in g.functions.iter() {
+        let f = *c.func(*fid)?
+        ordered_blocks(c, &f, alloc, &mut blocks)?
+        for bid in blocks.iter() {
+            let b = *c.block(&f, *bid)?
+            for inst in c.inst_list(&b) {
+                let cir.Inst.Assign(a) = inst else { continue }
+                let cir.Rvalue.MakeView(v) = a.value else { continue }
+                let t = v.table ?? continue
+                let vt = c.vtable(t)?
+                if vt.concrete != concrete { continue }
+                let sp = a.span ?? continue
+                if diagnostics.in_std_file(ds, Some(sp)) { continue }
+                if vt.iface == iface { return Ok(Some(sp)) }
+                if other_iface is None { other_iface = Some(sp) }
+            }
+        }
+    }
+    Ok(other_iface)
+}
+
+/// P006 for a cycle in the standard library that the user's conversion `at`
+/// closes (D-2621): once per conversion, at it, with a note naming the method
+/// the view may reach; a further cycle through the same conversion is a note
+/// of the first report.
+fn report_at_conversion(
+    c: &Cir,
+    ts: &Types,
+    ds: &mut Diagnostics,
+    moved: &mut List(MovedCycle),
+    at: Span,
+    via: (CallSite, cir.FnId),
+    cycle: CycleText,
+    sb: &mut List(u8),
+) Abort!void {
+    let (site, method) = via
+    for mv in moved.as_slice() {
+        if same_span(mv.at, at) {
+            let m = ds.mark()
+            ds.push("also through this view: ")?
+            ds.push_text(cycle.chain)?
+            let note = ds.since(m)
+            return ds.add_note(mv.diag, note)
+        }
+    }
+    let ml = ds.mark()
+    ds.push("here `")?
+    put_type(ts, ds, site.table, sb)?
+    ds.push("` becomes a `dyn ")?
+    put_type(ts, ds, site.view_iface, sb)?
+    ds.push("`, so its own methods may call themselves through the view")?
+    let label = ds.since(ml)
+    let mn = ds.mark()
+    ds.push("the method: `")?
+    put_view(c, ts, ds, site, sb)?
+    ds.push("` may be `")?
+    put_fn_name(c, ds, method)?
+    ds.push("`, from this conversion's function table")?
+    let method_note = ds.since(mn)
+    var notes = List(Text).init(ds.alloc())
+    defer notes.deinit()
+    notes.push(method_note)?
+    notes.extend_from_slice(cycle.notes)?
+    let mh = ds.mark()
+    ds.push("a `")?
+    put_type(ts, ds, site.table, sb)?
+    ds.push("` that reaches another `")?
+    put_type(ts, ds, site.table, sb)?
+    ds.push("` through a `dyn ")?
+    put_type(ts, ds, site.view_iface, sb)?
+    ds.push(
+        "` recurses in the library's code: put a value of another type behind this view, or pass the concrete type where the library takes one (decisions D-366, D-2621)",
+    )?
+    let help = ds.since(mh)
+    let secondary = [cycle.std_site]
+    let id = ds.error_full(
+        "P006",
+        cycle.message,
+        Some(at),
+        label,
+        &secondary,
+        notes.as_slice(),
+        Some(help),
+    )?
+    moved.push(MovedCycle { at: at, diag: id })?
     Ok()
 }

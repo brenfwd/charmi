@@ -9,7 +9,6 @@ removes the entries it closes.
 - user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
 - 6e (decisions D-366), a `ZlibReader` made into a `dyn io.Reader` is P006 (its `read` calls `inner.read` through a view that may be a `ZlibReader`): nesting a zlib stream in a zlib stream is real recursion, but its depth is fixed by how the readers were built; consider a bound from the construction, or document `io.read_to_end(zlib.ZlibReader, ..)` as the only form. Repro: `dyn io.Reader(&mut zr)` with `zr: zlib.ZlibReader` in any program.
 
-- 6e review #4 (diagnostic), making a `ZlibWriter` or `ZlibReader` into a `dyn io.Writer` / `dyn io.Reader` gives B001 / B002 / P006 errors located only inside std/compress/zlib.charmi and std/io.charmi (7 for a ZlibWriter nested in a ZlibWriter, 10 for a ZlibReader passed as `dyn io.Reader`), none at the user's conversion: errors that a conversion causes in the converted type's (or std's default) methods should be reported once at the user's `dyn I(&mut x)` with a note naming the method, or the nesting made legal (D-366 documents it as unsupported for both adapters). Repros: tests/backlog/6e_nested_zlib_writer_dyn.charmi, tests/backlog/6e_zlib_reader_as_dyn.charmi.
 - 5f (D-279 (f)), `BufWriter(W, N)` keeps about 5 x N bytes of stack at -O0 (by-value copies of its inline `[N]u8` in `init`, the local, `close`'s argument and destructure), so a 2 MiB buffer is P007 (10 MiB) at -O0 while -O2 keeps one copy: copy elision of by-value aggregates at -O0.  Repro: tests/backlog/5f_bufwriter_stack_copies.charmi (`charmc run`: P007 "may need 10493192 bytes").
 - 6i review #8 (minor), two fibers waiting on one descriptor through `fiber.wait_readable(S, &src)`: on Linux the second gets an `IoError` at once (epoll `EEXIST`), on macOS kqueue replaces the first registration so the first waiter is never woken; documented on the functions (D-400), but a uniform refusal (e.g. the scheduler tracking a waiter per descriptor, or `EV_ADD` checked against an existing registration) would remove the macOS hang. Repro: tests/backlog/6i_two_waiters_one_fd.charmi (prints `a 1 b 3` on Linux).
 - 6i review fixer (minor, D-400), a handle popped from a container of handles (`Deque(JoinHandle(R)).pop_front`, `List.pop`) keeps the container borrowed until joined (D-099: a result reaching a raw pointer keeps every argument loan), so popping a handle and pushing it back is B001; a fiber pool that re-queues unfinished fibers must use a second container. A result filter for values whose raw pointers reach only sealed memory (`Anchor`) that drops the container's own loan -- while keeping `spawn`'s loan of the scheduler -- would accept it. Repro: tests/backlog/6i_pop_push_back_handle.charmi (should compile).
@@ -312,10 +311,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
 
 ## 9a `@embed_dir` leftovers (ergonomics review, 2026-11-10)
-* The C011 of `embed.file(SITE, "typo")` points at the `@compile_error` in std/embed.charmi and shows the instantiating
-  call only in a note that prints the start of the table (`Dir { blob: "\x03..."`).  The span should be the user's call and
-  the blob should not be printed.  Needs `@compile_error_at` with the caller's span from a plain function (or the instance
-  note abbreviating long comptime arguments); not done because both are compiler-wide changes outside this slice.
 * `hash_hex()` returns `[64]u8` by value, so comparing it with a header takes a binding and a slice; a `Entry.etag()` helper
   or slice-returning API waits for how `std.str` wants to spell small fixed strings.
 * A malformed glob such as `["["]` is a literal `[` (there are no character classes) and reports "matches no file".
@@ -439,9 +434,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   share std containers / `String` / free types, or `Shared` per field.  A user-declarable "immutable through `&`"
   marker (or `Sync` derived for linear structs of `Sync` parts with no raw pointers or fds) would lift it; it needs
   a design (sockets are linear structs of an `i32` whose `&self` methods do I/O).
-- `Shared(&T)` cannot be made: `new` / `try_new` are B004 inside std (the result would borrow `alloc` and `x`),
-  reported at std/sync.charmi, not at the call.  `Shared(T)` is for owned values; a user-facing message would need
-  the B004 report to move to the call of a std function.
 - Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
   item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
   type (cosmetic, no codemod yet).
@@ -511,10 +503,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
   private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
   hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
-- 11s (D-1781, D-2202), C011 from a key guard on a tuple / array / primitive key is reported at the `@compile_error`
-  inside `std.collections.reject_key` (the user's `Map(K, V)` is the label); a user's struct or enum key is reported at
-  its declaration.  Left: a charmc rule for C011 raised by a type constructor's guard, so the primary span is the user's
-  `Map(K, V)` for tuples too.
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
 - 11s, remaining migration items (item 8; `charmc` typed tuple-key maps and `support/sort.charmi` -> `sort_by_ctx`/`mem.compare`
@@ -541,9 +529,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - Decoding a `[]T` list (T not `u8`) is a compile error (decode never allocates): a lazily decoded view type
   (`wire.Seq(T)`: validated at decode, items decoded again on iteration) or an allocator-taking `decode_alloc`; the
   Minecraft codec needs neither (its non-byte lists are clientbound).
-- Schema errors (C011) still point into std/wire.charmi: reflection rows (`T.fields`, `T.variants`) carry no span for
-  `@compile_error_at`.  A `f.span` row member (charmc) would let every std.wire / std.json schema error point at the
-  user's field.  Owner: a charmc lane (C014 stays spare).
 - Annotations on enum variants (11f's `@from` path in parser.charmi `parse_member`): no std.wire form needs them since
   dispatch enums carry `@packet` structs; wanted by std.json / std.cli variant renames.
 - From the unit 4 ergonomics review (D-1767 "Reviews"): `invalid(offset, value)` takes only a number (a reason
