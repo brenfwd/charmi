@@ -249,7 +249,8 @@ def replace_decl(p: str, name: str, text: str) -> None:
 def insert_after_decl(p: str, name: str, text: str) -> None:
     entry = find_decl(p, name)
     body, eol = split_lines(read(p))
-    body[entry.end:entry.end] = [""] + text.strip("\n").replace("\r\n", "\n").split("\n")
+    after = [""] if entry.end < len(body) and body[entry.end].strip() else []  # keep it apart from a directly following declaration
+    body[entry.end:entry.end] = [""] + text.strip("\n").replace("\r\n", "\n").split("\n") + after
     write(p, eol.join(body))
 
 

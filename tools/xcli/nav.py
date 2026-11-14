@@ -251,7 +251,7 @@ def cmd_grep(args: argparse.Namespace) -> int:
     if args.files_only or args.count:
         return print_file_counts(hits, what, paths, with_counts=args.count)
     before, after = (min(max(n, args.context), MAX_CONTEXT) for n in (args.before, args.after))
-    return print_hits(hits, what, paths, before, after)
+    return print_hits(hits, what, paths, before, after, args.max or MAX_USES)
 
 
 def print_no_hits(what: str, paths: list[str]) -> int:
@@ -269,8 +269,8 @@ def print_file_counts(hits: dict[str, list[tuple[int, str]]], what: str, paths: 
 
 
 def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str], before: int = 0,
-               after: int = 0) -> int:
-    """At most MAX_USES hits, the biggest files first, each with the declaration it is in and `before` / `after`
+               after: int = 0, limit: int = MAX_USES) -> int:
+    """At most `limit` (default MAX_USES) hits, the biggest files first, each with the declaration it is in and `before` / `after`
     context lines around it; per-file counts for the rest."""
     total = sum(len(v) for v in hits.values())
     if not total:
@@ -279,7 +279,7 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
     shown = 0
     files = sorted(hits.items(), key=lambda kv: -len(kv[1]))
     for n, (path, rows) in enumerate(files):
-        if shown >= MAX_USES:
+        if shown >= limit:
             rest = files[n:]
             print(f"({sum(len(r) for _, r in rest)} more in: "
                   + ", ".join(f"{p} ({len(r)})" for p, r in rest[:12]) + (" ..." if len(rest) > 12 else "")
@@ -291,7 +291,7 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
         print(f"{path} ({len(rows)})")
         last_printed = 0
         hit_lines = {line for line, _ in rows}
-        for line, text in rows[: MAX_USES - shown]:
+        for line, text in rows[: limit - shown]:
             around = range(max(1, line - before), min(len(lines), line + after) + 1)
             for n in around:
                 if n <= last_printed or (n in hit_lines and n != line):  # shown already, or shown as its own hit
@@ -303,6 +303,8 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
                 else:
                     print(f"  {n}-\t{shorten(lines[n - 1])[:100]}")
                 last_printed = n
+        if len(rows) > limit - shown:
+            print(f"  +{len(rows) - (limit - shown)} more in {path}")
         shown += len(rows)
     if before or after:
         print("(context lines are marked N-; the whole declaration: ./x at FILE:LINE)")
@@ -421,6 +423,8 @@ def add_grep(sub) -> None:
                    help="only files (any depth, below the paths) matching GLOB; repeatable; named files are kept")
     g.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip files and directories (any depth) matching GLOB; repeatable")
+    g.add_argument("-m", "--max", type=int, default=0, metavar="N",
+                   help=f"show at most N hits (default {MAX_USES}); the rest as per-file counts")
     for flag, dest in (("-A", "after"), ("-B", "before"), ("-C", "context")):
         g.add_argument(flag, dest=dest, type=int, default=0, metavar="N",
                        help=f"{flag} N: N context lines per hit (at most {MAX_CONTEXT}); `./x at FILE:LINE` shows more")

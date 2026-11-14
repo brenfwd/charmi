@@ -351,6 +351,22 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(both, self.run_ctx("grep", "-c", "foo", "src"))
         self.assertEqual(both[0], 0)
 
+    def test_grep_max_caps_the_hits_and_counts_the_rest(self):
+        self.grep_fixture()
+        self.write("src/notes.md", "foo notes\n")
+        self.git("add", ".")
+        self.commit_all("more")
+        _, out = self.run_ctx("grep", "foo", "src", "-m", "1")
+        self.assertIn("4 hits in 3 files", out)
+        self.assertIn("+1 more in src/a.charmi", out)
+        self.assertIn("(2 more in: ", out)
+        _, out = self.run_ctx("grep", "foo", "src", "--max", "50")
+        self.assertNotIn("more in", out)
+        _, out = self.run_ctx("grep", "foo", "src", "-m", "1", "--include", "*.charmi")
+        self.assertIn("3 hits in 2 files", out)
+        self.assertIn("+1 more in src/a.charmi", out)
+        self.assertIn("(1 more in: src/b.charmi (1)", out)
+
     def test_grep_include_and_exclude_globs_narrow_the_paths(self):
         self.grep_fixture()
         self.write("src/notes.md", "foo notes\n")

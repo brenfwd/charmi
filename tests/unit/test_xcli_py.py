@@ -188,6 +188,26 @@ class EditHelperTests(PyTestCase):
         self.assertIn("(5, 7, 'fn two() {\\n    2\\n}')", text)
         self.assertEqual(self.disk("a.charmi"), "fn one() {\n    11\n}\n\nfn mid() {\n}\n\nfn two() {\n    2\n}\n")
         self.fails(f'decl("{a}", "tow")', "no declaration `tow`", "closest: two")
+    DECL_SHAPES = {  # label: (the declaration `one`, what follows it)
+        "multi-line signature and body": ("fn one(\n    a: i32,\n) void {\n    1\n}\n", ""),
+        "one-line body": ("pub fn one() void {}\n", ""),
+        "no blank line before the next": ("fn one() void {\n    1\n}\n", "fn two() void {\n    2\n}\n"),
+    }
+
+    def test_declaration_range_covers_the_whole_declaration(self):
+        for label, (one, rest) in self.DECL_SHAPES.items():
+            with self.subTest(label):
+                a = self.put("s.charmi", one + rest)
+                code, out = self.run_py(f'show(decl("{a}", "one")[:2])')
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"(1, {one.count(chr(10))})", out)
+                code, out = self.run_py(f'insert_after_decl("{a}", "one", "fn mid() {{}}")')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.disk("s.charmi"), one + "\nfn mid() {}\n" + ("\n" if rest else "") + rest)
+                a = self.put("s.charmi", one + rest)
+                code, out = self.run_py(f'replace_decl("{a}", "one", "fn new() void {{}}")')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.disk("s.charmi"), "fn new() void {}\n" + rest)
 
 
 class CommitTests(PyTestCase):
