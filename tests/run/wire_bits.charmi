@@ -9,15 +9,21 @@
 // ws encode: 81 85 37 fa 21 3d
 // ws unmasked: 81 05 | key None
 // ws cut: `WsHead.mask_key`: the input ends at byte 2 (4 more bytes needed)
-// ws missing key: `WsHead.mask_key`: no value, but the message has the field here
+// ws missing key: `WsHead.mask_key`: no value, but `mask` is set, so the field is present
+// ws stray key: `WsHead.mask_key`: has a value, but `mask` is clear, so the field is absent
 // ws bad op: `WsHead.op`: no variant has the value 3 (at byte 0)
 // position: -1 64 300000 -> -1 64 300000
-// out of range: `DnsFlags.opcode`: value 16 does not fit in 4 bits
-// signed out of range: `Position.y`: value 2048 does not fit in 12 bits
+// out of range: `DnsFlags.opcode`: value 16 is outside 0..15 (4 bits, at byte 2)
+// signed out of range: `Position.y`: value 2048 is outside -2048..2047 (12 bits, at byte 8)
 // cut run: `DnsFlags.qr`: the input ends at byte 1 (1 more byte needed)
 // mqtt qos 0: 30 00 | id None
 // mqtt qos 1: 32 00 00 07 | id 7
-// str max_bytes: `Capped.s`: varint too long (at byte 0)
+// mqtt publish qos 0: 30 03 00 01 61 | id None
+// mqtt publish qos 1: 32 05 00 01 61 00 07 | topic a id 7
+// mqtt publish no id: `MqttPublish.id`: no value, but `header.qos` is set, so the field is present
+// mqtt publish stray id: `MqttPublish.id`: has a value, but `header.qos` is clear, so the field is absent
+// mqtt publish cut: `MqttPublish.id`: the input ends at byte 5 (2 more bytes needed)
+// str max_bytes: `Capped.s`: varint is longer than its cap of 1 byte (at byte 0)
 // str max_bytes ok: hi
 // negative enum: f1 -> Minus One
 import std.env.Env
@@ -89,6 +95,21 @@ pub const Publish = struct {
     @wire.bits(1) pub retain: bool,
     pub topic_len: u8,
     @wire.present_if("qos") pub id: ?u16,
+}
+
+/// MQTT PUBLISH, declaratively: the fixed header's `qos` (in a struct of its own) decides whether the packet id is there.
+pub const FixedHeader = struct {
+    @wire.bits(4) pub kind: u8,
+    @wire.bits(1) pub dup: bool,
+    @wire.bits(2) pub qos: u8,
+    @wire.bits(1) pub retain: bool,
+}
+
+pub const MqttPublish = struct {
+    pub header: FixedHeader,
+    pub remaining: u8,
+    @wire.field(.Str) pub topic: []u8,
+    @wire.present_if("header.qos") pub id: ?u16,
 }
 
 pub const Sign = enum(i8) { Minus = -1, Zero = 0, One = 1 }
@@ -207,6 +228,19 @@ fn run(w: dyn io.Writer, out: &mut Out) !void {
         Ok(_) => fmt("ws missing key: encoded\n").write_to(w)?,
         Err(e) => fmt("ws missing key: {}\n", e).write_to(w)?,
     }
+    out.clear()
+    let stray = WsHead {
+        fin: true,
+        rsv: 0,
+        op: Opcode.Text,
+        mask: false,
+        len: 5,
+        mask_key: Some([1u8, 2, 3, 4])
+    }
+    match encode(NET, WsHead, &stray, out) {
+        Ok(_) => fmt("ws stray key: encoded\n").write_to(w)?,
+        Err(e) => fmt("ws stray key: {}\n", e).write_to(w)?,
+    }
     match decode(NET, WsHead, &[0x83u8, 0x00]) {
         Ok(_) => fmt("ws bad op: decoded\n").write_to(w)?,
         Err(e) => fmt("ws bad op: {}\n", e).write_to(w)?,
@@ -265,6 +299,51 @@ fn run(w: dyn io.Writer, out: &mut Out) !void {
             Some(id) => fmt(" | id {}\n", id).write_to(w)?,
             None => fmt(" | id None\n").write_to(w)?,
         }
+    }
+
+    // MQTT PUBLISH with the flag in the fixed-header struct.
+    for qos in [0u8, 1] {
+        out.clear()
+        let header = FixedHeader { kind: 3, dup: false, qos: qos, retain: false }
+        let m = MqttPublish {
+            header: header,
+            remaining: if qos == 0 { 3 } else { 5 },
+            topic: "a",
+            id: if qos > 0 { Some(7u16) } else { None }
+        }
+        encode(NET, MqttPublish, &m, out)?
+        let q = decode(NET, MqttPublish, out.as_slice())?
+        hex(w, if qos == 0 { "mqtt publish qos 0" } else { "mqtt publish qos 1" }, out.as_slice())?
+        match q.id {
+            Some(id) => fmt(" | topic {} id {}\n", q.topic, id).write_to(w)?,
+            None => fmt(" | id None\n").write_to(w)?,
+        }
+    }
+    out.clear()
+    let h1 = FixedHeader { kind: 3, dup: false, qos: 1, retain: false }
+    match encode(
+        NET,
+        MqttPublish,
+        &MqttPublish { header: h1, remaining: 5, topic: "a", id: None },
+        out,
+    ) {
+        Ok(_) => fmt("mqtt publish no id: encoded\n").write_to(w)?,
+        Err(e) => fmt("mqtt publish no id: {}\n", e).write_to(w)?,
+    }
+    out.clear()
+    let h0 = FixedHeader { kind: 3, dup: false, qos: 0, retain: false }
+    match encode(
+        NET,
+        MqttPublish,
+        &MqttPublish { header: h0, remaining: 3, topic: "a", id: Some(1u16) },
+        out,
+    ) {
+        Ok(_) => fmt("mqtt publish stray id: encoded\n").write_to(w)?,
+        Err(e) => fmt("mqtt publish stray id: {}\n", e).write_to(w)?,
+    }
+    match decode(NET, MqttPublish, &[0x32u8, 0x05, 0x00, 0x01, 0x61]) {
+        Ok(_) => fmt("mqtt publish cut: decoded\n").write_to(w)?,
+        Err(e) => fmt("mqtt publish cut: {}\n", e).write_to(w)?,
     }
 
     // A two-byte length prefix where one byte is the cap.

@@ -952,7 +952,7 @@ before the last field (also a struct ending in `.Rest`) and a linear field are c
 into a run of whole bytes, from the most significant bit of the run's first byte (network bit order: DNS, WebSocket,
 IP, MQTT).  Decode reads each field's bits unsigned (a signed field is sign-extended; an enum value no variant has is
 `BadEnum`); encode writes them and rejects a value that does not fit with `OutOfRange` ("`Flags.opcode`: value 16
-does not fit in 4 bits").  A run that does not fill whole bytes is a compile error naming its last field and the
+is outside 0..15 (4 bits, at byte 2)").  A run that does not fill whole bytes is a compile error naming its last field and the
 reserved field to add.  A reserved gap is a field of its own (encode writes what it holds):
 
 ```
@@ -966,8 +966,12 @@ pub const Flags = struct {                  // DNS: QR opcode(4) AA TC RD RA Z(3
 
 **Conditional fields.**  `@wire.present_if("mask")` on a `?T` field: no presence byte; the field is there when the
 earlier field `mask` is nonzero (`true`, a nonzero integer or discriminant).  Encode writes the value when the flag
-is set (`None` there is `Missing`) and nothing when it is not (a `Some` is then not written, as for a field outside
-its `@wire.since` range).  The flag must be an earlier field of the same struct (a compile error says so):
+is set (`None` there is `Missing`, "`WsHead.key`: no value, but `mask` is set, so the field is present") and nothing
+when it is not: a `Some` there is `Unexpected` ("has a value, but `mask` is clear, so the field is absent"; a
+`@wire.since` / `@wire.until` field outside its versions is still dropped silently, since one struct serves every
+version).  The flag must be an earlier field of the same struct, or `"outer.flag"`: the field `flag` of an earlier
+struct field `outer` (a compile error says so; MQTT PUBLISH's `qos` lives in a fixed-header struct and the packet id
+is `@wire.present_if("header.qos") pub id: ?u16`, see tests/run/wire_bits.charmi `MqttPublish`):
 
 ```
 pub const WsHead = struct {                 // WebSocket: FIN RSV(3) opcode(4) MASK len(7), then the masking key
@@ -997,13 +1001,19 @@ first (`max`, `4 * max` scalars, `3 * max` UTF-16 units) and against the remaini
 bytes exceeds max 6 bytes" for the byte cap, "length 3 UTF-16 units exceeds max 2 UTF-16 units" for the count).  Encode checks the same limit and the prefix's
 own range (a 300-byte string under `prefix = .U8` is `TooLong`): an over-long string is an error, never truncated.
 
+**Text length prefix.**  `Protocol.prefix = .Decimal` (or `@wire.field(.Bytes, prefix = .Decimal)`) writes a length as
+ASCII digits and CRLF ("11\r\nhello world"): RESP's bulk strings, SMTP/HTTP-style counts.  `In.decimal` / `Out.decimal`
+read and write one number for a codec of your own; a non-digit is `Invalid`, a negative length `Negative`, a number that
+does not fit `OutOfRange`.
+
 **Errors.**  `Error` is an enum whose variants carry a `Fault` (`field()` the path such as `Login.name`, `offset`,
 `value`, `max`): `Truncated` (`value` the bytes still needed), `TooLong` (`value` the length, `max` the limit),
-`TooShort` (a frame under its `min`), `Negative`, `VarIntTooLong`, `BadUtf8`, `BadBool` (`value` the byte),
+`TooShort` (a frame under its `min`), `Negative`, `VarIntTooLong` (`max` the byte cap that was passed, 0 for not canonical or out of range: "varint is longer than its cap of 3 bytes"), `BadUtf8`, `BadBool` (`value` the byte),
 `BadEnum` (`value` the discriminant), `UnknownId` (`value` the packet id), `Invalid` (a custom codec's rejection,
-`value` what it says), `OutOfRange` (encode: a `@wire.bits` value that does not fit, `max` the bits), `TooDeep` (a
+`value` what it says), `OutOfRange` (a `@wire.bits` value on encode, or a `.Decimal` number on decode, that does not fit: `max` the bits, printed as the range -8..7 or 0..15), `TooDeep` (a
 recursive custom codec past its depth limit `max`), `Missing` (encode: a versioned or `present_if` field is `None`
-where the message has it), `TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `e.name()` is the
+where the message has it), `Unexpected` (encode: a `present_if` field has a value but its flag is clear),
+`TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `e.name()` is the
 variant's name (`"TooLong"`) for logs and metrics.  `format` prints "`Login.name`: length 70000 bytes exceeds max
 1024 bytes (at byte 3)".  An `Error` holds no reference (the path is copied, at most `PATH_MAX` = 64 bytes), so `?` can carry it
 out of the function that owns the input or the `Out`.
@@ -1060,11 +1070,15 @@ pub const Position = struct {          // Minecraft: x 26 bits, z 26, y 12 in on
 A custom type is then used like a built-in: as a field, as `?Position`, `[4]Position`, or `.List` items.  The codec
 uses the primitives with a field name of `""` (or its own part name, `"count"`): std.wire puts the user's field path
 in front, so an error reads "`Spawn.at`: the input ends at byte 3 (8 more bytes needed)" or "`Inv.held.count`: ...".
-A value the codec rejects is `Err(invalid(offset, value))` ("`Spawn.dim`: invalid value 66 (at byte 17)"); the other
+A value the codec rejects is `Err(invalid(offset, value))` ("`Spawn.dim`: invalid value 66 (at byte 17)"), or
+`Err(invalid_because(offset, value, "not a-z 0-9 _ . - : /"))` with a reason (a literal, copied into the error, the first 32
+bytes of it: "`Spawn.dim`: invalid value 66: not a-z 0-9 _ . - : / (at byte 17)"); the other
 faults a codec reports have their own constructors: `too_long(offset, value, max)`, `negative(offset, value)`,
 `truncated(offset, needed)` and `too_deep(offset, max)` (a recursive codec passes its depth down and stops at a limit).
 `proto` is the protocol (comptime, so `proto.varint` works as a kind) and `cx` the run-time context: `cx.version`
-lets a codec change form by protocol version.  A view (`[]u8` of the input) can be kept in the result.
+lets a codec change form by protocol version.  A codec that does not use `cx` names its methods `wire_read(comptime
+proto: Protocol, r: &mut In, data: []u8)` and `wire_write(self: &Self, comptime proto: Protocol, out: &mut Out)`
+instead (the same as `wire_decode` / `wire_encode` without the `cx` parameter; if a type has both forms, `wire_decode` / `wire_encode` win).  A view (`[]u8` of the input) can be kept in the result.
 tests/run/wire_custom.charmi has Position, Identifier (a validated charset), Slot (the id only when the count is
 positive), BitSet (a view of its words), a chat component that is a string before version 765 and NBT bytes after.
 
@@ -1074,8 +1088,9 @@ of the protocol's kind), decodes the packet with that id from the rest of `data`
 `TrailingBytes`) and returns `E`'s variant; `encode_packet(proto, P, &p, &mut out, cx)` writes the id and the fields,
 for a packet struct or a dispatch enum value.  Two packets of one enum with the same id are a compile error naming
 both.  `dispatch` decodes every packet of its enum, so an enum holding an encode-only packet (one with a `.List`
-field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`; a protocol that knows and ignores some packets lists them for
-`dispatch_skipping(proto, E, data, cx, &SKIP) Error!?E`, which gives `None` for those ids (their fields unread):
+field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`; a protocol that knows and ignores some packets lists them on the enum with
+`@wire.skip(&[0x01, 0x04])` (a list-valued annotation is written `&[..]`); `dispatch_skipping(proto, E, data, cx) Error!?E`
+gives `None` for those ids (their fields unread), `wire.skipped(E)` is the list and `wire.is_skipped(E, id)` asks one:
 
 ```
 @wire.packet(0x00)
@@ -1089,11 +1104,10 @@ pub const Hello = struct {
 @wire.since(4)                                          // the packet exists from version 4 on
 pub const Cookie = struct { @wire.field(.Bytes, max = 8) pub data: []u8 }
 
+@wire.skip(&[0x01, 0x04])                               // known, ignored
 pub const ServerIn = enum { Hello(Hello), Cookie(Cookie) }
 
-const SKIP: [2]i32 = [0x01, 0x04]                      // known, ignored
-
-match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version), &SKIP)? {
+match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version))? {
     Some(ServerIn.Hello(h)) => greet(h.name, h.level ?? 0),
     Some(ServerIn.Cookie(c)) => store(c.data),
     None => {},                                         // a skipped id; any other unknown id is `UnknownId`
@@ -1136,8 +1150,8 @@ as its largest frame.  (`std.pipe` owns the buffer for you: "Stream pipelines" b
 
 The same `mark` / `prefix_from` pair, or a `.Sub` field, covers a length-delimited part inside a message (MQTT's
 remaining length, protobuf's embedded messages).  A field present only when an earlier field of the same struct is
-nonzero is `@wire.present_if` (above); a flag in an outer struct (MQTT's `qos` in the fixed header, the packet id in
-the body) is copied into the inner one or read by a custom codec.
+nonzero is `@wire.present_if` (above), and `"header.qos"` reaches into an earlier struct field (MQTT's `qos` in the
+fixed header, the packet id in the body).
 
 **Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
