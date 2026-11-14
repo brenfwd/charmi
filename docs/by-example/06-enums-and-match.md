@@ -54,7 +54,9 @@ op 2 is Sub: true
 
 - Inside `match`, `.Circle(r)` is short for `Shape.Circle(r)`.
 - `if s is .Rect(w, h) and w == h { .. }` binds `w` and `h` for the rest of the condition and the body.
-- `var w` in a pattern binds a mutable local, as `var` declares one; a plain name binds like `let`.
+- `var w` in a pattern binds a mutable local copy, as `var` declares one (`s` itself does not change); a plain name
+  binds like `let`.  Matched through a reference, the names are references, so `var` there is an error: write
+  through the `&mut` instead.
 - `enum(u8) { Add = 1, Sub = 2 }` gives the variants numbers: `op as u8` reads one, `Op.try_from(n)` goes back.
 - Enums without payloads have `==`. `meta.tag_name` gives a variant's name.
 

@@ -47,8 +47,8 @@ origin: (0, 0)
   [Linear types](18-linear-types-and-defer.md)) other modules can read `pub` fields but not write them; `pub mut`
   lets them write.
 - Each file is a module. `import std.io` brings a module in; `import std.str.Str` brings one item in.
-- `let Point { y: py, .. } = &mut p` destructures through a reference: each part is bound `&mut` (or `&` through a
-  `&`), as in a `match` arm, and the struct stays borrowed while they are used.
+- `let Point { y: py, .. } = &mut p` destructures through a reference: each part is bound `&mut` (a `&` reference gives `&`
+  parts), as in a `match` arm, and the struct stays borrowed while they are used.  `..` skips the other fields.
 - `Self { x, y }` is shorthand for `Self { x: x, y: y }`.
 - Structs have no `==`. Compare fields, or write an `eql` method.
 

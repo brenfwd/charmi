@@ -944,8 +944,7 @@ pub fn let_init(
     if ann is Some(a) {
         return rc.expr_to(ck, bc, value.i, a)
     }
-    var init = matching.check_expr(ck, bc, value, hint)?
-    init = rc.use_value_as(ck, bc, init, hint)?
+    var init = let_value(ck, bc, value, hint)?
     if hint is Some(t) {
         return rc.coerce(ck, bc, init, Some(t))
     }
@@ -958,6 +957,12 @@ pub fn let_init(
         init = mk_coerce(ck, h8_29, h8_30, init, "never")?
     }
     Ok(init)
+}
+
+/// A `let`'s value checked and used against the pattern's struct `hint`, before any coercion to it.
+fn let_value(ck: &mut Checker, bc: &mut BodyChecker, value: ast.NodeId, hint: ?TypeId) Abort!HId {
+    let init = matching.check_expr(ck, bc, value, hint)?
+    rc.use_value_as(ck, bc, init, hint)
 }
 
 pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.Let) Abort!HStmtId {
@@ -1038,8 +1043,7 @@ pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.L
         }
         init = rc.materialize(ck, bc, init, None)?
     } else if ann.is_none() and hint is Some(st) {
-        init = matching.check_expr(ck, bc, l.value, hint)?
-        init = rc.use_value_as(ck, bc, init, hint)?
+        init = let_value(ck, bc, l.value, hint)?
         let vty = trycoalesce.hty_of(ck, init)
         if refers_to(ck, vty, st) {
             return check_let_through_ref(ck, bc, s_span, p_span, l, init)
@@ -1122,7 +1126,11 @@ fn check_let_through_ref(
     let m = ck.ast.add(s_span, Kind.Match(ast.Match { scrutinee: l.value, arms: arms, origin: 3 }))?
     var names = List(body.PatEntry).init(ck.alloc)
     let init = matching.check_let_through_ref(ck, bc, m, scrut, &mut names)
-    let r = if init is Ok(i) { bind_let_names(ck, bc, s_span, p_span, l, i, &mut names) } else { Err(Abort.Internal) }
+    let r = if init is Ok(i) {
+        bind_let_names(ck, bc, s_span, p_span, l, i, &mut names)
+    } else {
+        Err(Abort.Internal)
+    }
     names.deinit()
     init?
     r
@@ -1179,11 +1187,12 @@ fn let_else_binds(
     pats: &mut List(hir.PatId),
 ) Abort!void {
     for pe in names.as_slice() {
-        let (ty, lsp) = match ck.hir.local(pe.local) {
-            Some(x) => (x.ty, x.span),
+        let (ty, lsp, mutable) = match ck.hir.local(pe.local) {
+            Some(x) => (x.ty, x.span, x.mutable),  // `let Some(var x) = o else` (D-2743)
             None => return Err(Abort.Internal),
         }
-        let nl = new_local_sym(ck, bc, pe.name, ty, false, lsp)?
+        let nl = new_local_sym(ck, bc, pe.name, ty, mutable, lsp)?
+        copy_read_only_bind(bc, pe.local, nl)?
         if ck.hir.local_mut(nl) is Some(x) {
             x.hygiene = pe.hygiene as i64
         }
@@ -1192,6 +1201,16 @@ fn let_else_binds(
         expr.scope_define_h(ck, bc, sc, pe.name, pe.hygiene, nl)?
         let bp = ck.hir.add_pat(lsp, ty, hir.HPatKind.Bind(hir.HPatBind { local: nl }))?
         pats.push(bp)?
+    }
+    Ok()
+}
+
+/// The rebinding `to` of a pattern's local `from` keeps its read-only field, for T005's help (D-2740).
+fn copy_read_only_bind(bc: &mut BodyChecker, from: hir.LocalId, to: hir.LocalId) Abort!void {
+    var found: ?body.ReadOnlyBind = None
+    for rb in bc.read_only_binds.as_slice() { if rb.local == from { found = Some(rb) } }
+    if found is Some(rb) {
+        bc.read_only_binds.push(body.ReadOnlyBind { local: to, owner: rb.owner, field: rb.field })?
     }
     Ok()
 }
@@ -1668,7 +1687,11 @@ pub fn mk_ast_let(
     ty: ?ast.NodeId,
     value: ast.NodeId,
 ) Abort!ast.NodeId {
-    let pat = ck.ast.add(name_span, ast.Kind.BindPat(ast.BindPat { name: name, hygiene: hygiene, mutable: false }))?
+    let pat = ck.ast.add(name_span, ast.Kind.BindPat(ast.BindPat {
+        name: name,
+        hygiene: hygiene,
+        mutable: false
+    }))?
     ck.ast.add(sp, ast.Kind.Let(ast.Let {
         pattern: pat,
         ty: ty,
