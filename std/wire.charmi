@@ -31,7 +31,8 @@
 // of the varint kinds), `f32` / `f64` (IEEE 754 bits), `bool`, `[]u8`
 // (`.Str`, `.Bytes`, `.Rest`), nested structs (`.Sub`: length-delimited),
 // plain enums, `?T` (a presence bool, or `@wire.since` / `@wire.until`), `[N]T`,
-// `[]T` lists (encode), and types with their own codec (`wire_decode` /
+// `[]T` lists (encode), `Seq(proto, T, max)` (a decoded list as a validated
+// view, D-2822), and types with their own codec (`wire_decode` /
 // `wire_encode`, D-1763).  `@wire.packet(id)` structs and dispatch enums,
 // `Ctx` (the protocol version) and `Framing` come with unit 4 (D-1767).  A
 // field of another type, and a linear field without `deinit`, is a compile
@@ -1420,6 +1421,78 @@ pub fn read_with(
     read_field(proto, P, None, data, r, cx, comptime short_name(P))
 }
 
+/// A non-allocating list of `T` in `proto` (D-2822): a varint (or the
+/// protocol's `prefix`) count, at most `max`, then the items.  Decoding
+/// validates every item once and keeps a borrowed view of their bytes; `iter()`
+/// decodes them again, one at a time, so nothing is allocated and nothing can
+/// fail while iterating.  A field is declared plain (`pub packs: wire.Seq(MC,
+/// Pack, 64)`, no `@wire.field`); the item type is a struct or other
+/// non-linear type `read` takes.  The type carries its own protocol: the
+/// protocol of the enclosing `decode` is not consulted for the list.  Encoding
+/// replays the decoded bytes (at the version they were read at): a `Seq` is a
+/// view of received data, not a builder.
+pub fn Seq(comptime proto: Protocol, comptime T: type, comptime max: usize) type {
+    return struct {
+        /// The encoded items, borrowed from the decoded input.
+        pub items: []u8,
+        /// How many items `items` holds.
+        pub count: usize,
+        /// The version the items are read at.
+        pub cx: Ctx,
+
+        const Self = @This()
+
+        /// The number of items.
+        pub fn len(self: &Self) usize { self.count }
+
+        /// True when there are no items.
+        pub fn is_empty(self: &Self) bool { self.count == 0 }
+
+        /// The items in order, decoded as they are reached.
+        pub fn iter(self: &Self) SeqIter(proto, T) {
+            SeqIter(proto, T) { data: self.items, r: In { pos: 0 }, left: self.count, cx: self.cx }
+        }
+
+        pub fn wire_decode(comptime p: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Self {
+            let n = r.length("", data, proto, proto.prefix, max)?
+            let start = r.pos
+            var k: usize = 0
+            while k < n {
+                let _ = read_with(proto, T, data, r, cx)?
+                k = k +% 1
+            }
+            let items = data.slice(start, r.pos) ?? return Err(truncated(data.len, 0))
+            Ok(Self { items: items, count: n, cx: cx })
+        }
+
+        pub fn wire_encode(self: &Self, comptime p: Protocol, out: &mut Out, cx: Ctx) Error!void {
+            out.length("", proto, proto.prefix, self.count, max)?
+            out.raw(self.items)
+        }
+    }
+}
+
+/// The iterator of a `Seq(proto, T, _)`.
+pub fn SeqIter(comptime proto: Protocol, comptime T: type) type {
+    return struct {
+        data: []u8,
+        r: In,
+        left: usize,
+        cx: Ctx,
+
+        /// The next item, `None` after the last (the bytes were validated by
+        /// the decode that made the `Seq`).
+        pub fn next(self: &mut Self) ?T {
+            if self.left == 0 { return None }
+            self.left = self.left -% 1
+            match read_with(proto, T, self.data, &mut self.r, self.cx) {
+                Ok(v) => Some(v),
+                Err(_) => None,
+            }
+        }
+    }
+}
+
 /// Appends the wire form of `*p` to `out`.
 pub fn encode(comptime proto: Protocol, comptime P: type, p: &P, out: &mut Out) Error!void {
     encode_with(proto, P, p, out, Ctx.LATEST)
@@ -2160,8 +2233,8 @@ fn read_field(
     } else if kind(a) == Kind.List {
         @compile_error(
             text.fmt(
-                "std.wire: `{}` is a list of `{}`: decoding it would need storage, and std.wire decodes without allocating; decode a fixed count as `[N]{}`, or take `.Rest` and `read` the items in a loop",
-                (path, T.child, T.child),
+                "std.wire: `{}` is a list of `{}`: decoding it would need storage, and std.wire decodes without allocating; declare the field as `wire.Seq(PROTO, {}, MAX)` (a validated view, iterate it), or a fixed count as `[N]{}`, or take `.Rest` and `read` the items in a loop",
+                (path, T.child, T.child, T.child),
             ),
         )
     } else if is_var(kind(a)) {

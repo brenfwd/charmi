@@ -130,7 +130,8 @@ class OptionTests(EmbedDirCase):
                          (', hidden = 1', "the `hidden` option of `@embed_dir` must be `true` or `false`"),
                          (', bogus = true', "`@embed_dir` has no option `bogus`"),
                          (', hidden = true, hidden = false', "the option `hidden` is given twice"),
-                         (', exclude = ["a{b{c}}"]', "alternatives cannot be nested")):
+                         (', exclude = ["a{b{c}}"]', "alternatives cannot be nested"),
+                         (', include = ["["]', "there are no character classes")):
             with self.subTest(opt=opt):
                 proc = self.check(COUNT % opt)
                 self.assertNotEqual(proc.returncode, 0)
