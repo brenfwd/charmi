@@ -87,7 +87,9 @@ pub const Bools = enum { Strict, Nonzero }
 /// A length prefix: the protocol's varint kind (read as an `i32`: a negative
 /// length is `Negative`), or an unsigned fixed-width integer in the
 /// protocol's byte order.
-pub const Prefix = enum { Varint, U8, U16, U32 }
+/// `Decimal` is a text length: ASCII decimal digits, then CRLF (RESP's
+/// `$5\r\n` after its type byte); at most `u32.MAX`.
+pub const Prefix = enum { Varint, U8, U16, U32, Decimal }
 
 /// What a string's `max` counts.  The byte cap checked on the prefix before
 /// anything is read is `max` for `Bytes`, `4 * max` for `Scalars` and
@@ -194,6 +196,14 @@ pub const packet = struct {
     pub id: i32,
 }
 
+/// `@wire.skip(&[id, ..])` on a dispatch enum: the packet ids of its state
+/// that are known and ignored.  `dispatch_skipping` gives `None` for them
+/// (their fields unread); `skipped(E)` is the list.  An enum without it
+/// skips nothing.
+pub const skip = struct {
+    pub ids: []i32,
+}
+
 /// The run-time context of a decode or encode: the protocol version that
 /// `@wire.since` / `@wire.until` compare with.  Custom codecs receive it.
 pub const Ctx = struct {
@@ -236,12 +246,12 @@ pub const Fault = struct {
         let sep: usize = if inner.len > 0 { 1 } else { 0 }
         let total = outer.len +% sep +% inner.len
         let n = if total > PATH_MAX { PATH_MAX } else { total }
-        let skip = total -% n
+        let dropped = total -% n
         var a: [PATH_MAX]u8 = [0u8] ** PATH_MAX
         for k in 0..PATH_MAX {
             if k >= n { break }
-            let i = skip +% k
-            a[k] = if skip > 0 and k < 2 {
+            let i = dropped +% k
+            a[k] = if dropped > 0 and k < 2 {
                 b'.'
             } else if i < outer.len {
                 *(outer.get(i) ?? break)
@@ -567,10 +577,10 @@ fn fault(comptime field: []u8, offset: usize, value: i64, max: u64) Fault {
 fn path_bytes(field: []u8) [PATH_MAX]u8 {
     var a: [PATH_MAX]u8 = [0u8] ** PATH_MAX
     let n = path_len(field)
-    let skip = field.len -% n
+    let dropped = field.len -% n
     for k in 0..PATH_MAX {
         if k >= n { break }
-        a[k] = if skip > 0 and k < 2 { b'.' } else { *(field.get(skip +% k) ?? break) }
+        a[k] = if dropped > 0 and k < 2 { b'.' } else { *(field.get(dropped +% k) ?? break) }
     }
     a
 }
@@ -954,6 +964,8 @@ pub const In = struct {
             Ok(self.fixed(field, data, u8, proto.endian)? as i64)
         } else if p == Prefix.U16 {
             Ok(self.fixed(field, data, u16, proto.endian)? as i64)
+        } else if p == Prefix.Decimal {
+            self.decimal(field, data, i64, DECIMAL_TERM)
         } else {
             Ok(self.fixed(field, data, u32, proto.endian)? as i64)
         }
@@ -1187,6 +1199,23 @@ pub const Out = struct {
         Ok()
     }
 
+    /// `n` in ASCII decimal digits, then `term` (`In.decimal`'s inverse for
+    /// a length or count: RESP's `:42\r\n` after its type byte).
+    pub fn decimal(self: &mut Self, n: u64, comptime term: []u8) Error!void {
+        // 20 digits hold every `u64`.
+        var digits: [20]u8 = [0u8] ** 20
+        var k: usize = 20
+        var v = n
+        while k > 0 {
+            k = k - 1
+            digits[k] = b'0' +% (v % 10).truncate(u8)
+            v = v / 10
+            if v == 0 { break }
+        }
+        self.raw(digits.slice(k, 20) ?? "")?
+        self.raw(term)
+    }
+
     pub fn boolean(self: &mut Self, comptime field: []u8, v: bool) Error!void {
         self.byte(if v { 1 } else { 0 })
     }
@@ -1288,6 +1317,7 @@ pub const Out = struct {
         } else if p == Prefix.U16 {
             u16.MAX as usize
         } else {
+            // `U32` and `Decimal`.
             u32.MAX as usize
         }
         let limit = if max < cap { max } else { cap }
@@ -1300,6 +1330,8 @@ pub const Out = struct {
             self.fixed(field, u8, proto.endian, n.truncate(u8))
         } else if p == Prefix.U16 {
             self.fixed(field, u16, proto.endian, n.truncate(u16))
+        } else if p == Prefix.Decimal {
+            self.decimal(n as u64, DECIMAL_TERM)
         } else {
             self.fixed(field, u32, proto.endian, n.truncate(u32))
         }
@@ -1566,34 +1598,46 @@ pub fn dispatch(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx)
 }
 
 /// `dispatch` for a state whose packets `E` handles some and ignores
-/// others: `None` for an id in `skip` (known, ignored: its fields are not
-/// read), `UnknownId` for an id in neither.  An id `E` has a packet for is
-/// decoded even when `skip` lists it.
+/// others: `None` for an id in `E`'s `@wire.skip(..)` (known, ignored: its
+/// fields are not read), `UnknownId` for an id in neither.  An id `E` has a
+/// packet for is decoded even when `@wire.skip` lists it.
 ///
-///     match dispatch_skipping(MC, LoginIn, packet, cx, &[LOGIN_PLUGIN_RESPONSE])? {
+///     @wire.skip(&[LOGIN_PLUGIN_RESPONSE, LOGIN_COOKIE_RESPONSE])
+///     pub const LoginIn = enum { Start(LoginStart), Acknowledged(LoginAcknowledged) }
+///
+///     match dispatch_skipping(MC, LoginIn, packet, cx)? {
 ///         Some(p) => handle(p),
 ///         None => {},
 ///     }
-pub fn dispatch_skipping(
-    comptime proto: Protocol,
-    comptime E: type,
-    data: []u8,
-    cx: Ctx,
-    skip: []i32,
-) Error!?E {
+pub fn dispatch_skipping(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx) Error!?E {
     comptime check_dispatch(E)
     var r = In { pos: 0 }
     let id = r.varint(comptime short_name(E), data, i32, proto.varint)?
     match dispatch_id(proto, E, data, &mut r, id, cx)? {
         Some(p) => Ok(Some(p)),
         None => {
-            for s in skip {
-                if s == id { return Ok(None) }
-            }
+            if is_skipped(E, id) { return Ok(None) }
             Err(Error.UnknownId(fault(comptime short_name(E), 0, id as i64, 0)))
         },
     }
 }
+
+/// The ids `E`'s `@wire.skip(..)` lists (empty without one).
+pub fn skipped(comptime E: type) []i32 {
+    comptime {
+        match annotation.of_type(E, skip) { Some(s) => s.ids, None => &NO_IDS }
+    }
+}
+
+/// `id` is in `E`'s `@wire.skip(..)`.
+pub fn is_skipped(comptime E: type, id: i32) bool {
+    for s in skipped(E) {
+        if s == id { return true }
+    }
+    false
+}
+
+const NO_IDS: [0]i32 = []
 
 // The packet of `E` with id `id` (read already), decoded from `r` to the
 // end of `data`; None when `E` has no packet with that id at `cx`'s version.
@@ -2386,10 +2430,13 @@ fn write_field(
 const EMPTY_PROTOCOL: []u8 =
     "std.wire: the protocol's `max_len` is 0, so every length-prefixed field without its own `max` would have to be empty: give the longest length the protocol allows (`max_len: 65535`)"
 
-// The error for `max_bytes` on a field whose length prefix is fixed-width.
+// What ends a `Prefix.Decimal` length.
+const DECIMAL_TERM: []u8 = "\r\n"
+
+// The error for `max_bytes` on a field whose length prefix is not a varint.
 fn fixed_prefix_cap(comptime path: []u8) []u8 {
     text.fmt(
-        "std.wire: `{}`: `max_bytes` caps a varint length prefix, but this field's prefix is fixed-width: add `prefix = .Varint`, or drop `max_bytes`",
+        "std.wire: `{}`: `max_bytes` caps a varint length prefix, but this field's prefix is not a varint: add `prefix = .Varint`, or drop `max_bytes`",
         path,
     )
 }
@@ -2683,6 +2730,15 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
         @compile_error(text.fmt("std.wire: `{}` (at `{}`) is not a struct", (P, path)))
     }
     comptime if linear_problem(P).len > 0 { @compile_error(linear_problem(P)) }
+    // A field std.wire cannot see would be left out of the wire form silently.
+    comptime if P.private_fields > 0 {
+        @compile_error(
+            text.fmt(
+                "std.wire: `{}` (at `{}`) has {} field(s) that are not `pub`, which std.wire cannot read or build: make every field of a wire message `pub`, or give `{}` a custom codec (`wire_decode` / `wire_encode`)",
+                (short_name(P), path, P.private_fields, short_name(P)),
+            ),
+        )
+    }
     comptime for f in P.fields {
         comptime if reaches(f.ty, P, 0) {
             comptime @compile_error_at(
@@ -3169,4 +3225,42 @@ test "a lenient varint length prefix does not drop bits past 32" {
     let plain = &[0x85u8, 0x80, 0x80, 0x80, 0x00, 1, 2, 3, 4, 5]  // an overlong 5 is accepted by the lenient kind
     var q = In { pos: 0 }
     testing.expect_eq(usize, 5, q.length("x", plain, TEST_PROTO, Prefix.Varint, 1000)?)?
+}
+
+const TEST_TEXT: Protocol = Protocol {
+    endian: Endian.Big,
+    varint: VarKind.LEB,
+    bools: Bools.Strict,
+    prefix: Prefix.Decimal,
+    max_len: 100,
+}
+
+const TestBulk = struct {
+    @field(.Bytes) body: []u8,
+    @field(.Str, prefix = .U8) tag: []u8,
+}
+
+test "a decimal length prefix is digits and CRLF (RESP's bulk length)" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    encode(TEST_TEXT, &TestBulk { body: "hello world", tag: "x" }, &mut out)?
+    testing.expect_eq([]u8, "11\r\nhello world\x01x", out.as_slice())?
+    let d = decode(TEST_TEXT, TestBulk, out.as_slice())?
+    testing.expect_eq([]u8, "hello world", d.body)?
+    match decode(TEST_TEXT, TestBulk, "101\r\nhello") {
+        Err(Error.TooLong(f)) => testing.expect_eq([]u8, "TestBulk.body", f.field())?,
+        _ => testing.expect(false)?,
+    }
+    match decode(TEST_TEXT, TestBulk, "1") {
+        Err(Error.Truncated(_)) => {},
+        _ => testing.expect(false)?,
+    }
+    match decode(TEST_TEXT, TestBulk, "-1\r\n") {
+        Err(Error.Negative(_)) => {},
+        _ => testing.expect(false)?,
+    }
+    var zero = Out.init(heap.page())
+    defer zero.deinit()
+    zero.decimal(0, "\r\n")?
+    testing.expect_eq([]u8, "0\r\n", zero.as_slice())?
 }
