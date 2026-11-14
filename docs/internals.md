@@ -529,7 +529,11 @@ resolve can reject them with a helpful N009.
   `deps.check_roots` reports the D008 name collisions and root
   overlaps.  `SearchPath.view_for(package, tests)` is the list of
   `(root, import prefix)` a module's imports search: its own package's
-  roots unprefixed, the direct dependencies' under their names (the
+  roots unprefixed, the direct dependencies' under both their local manifest
+  keys (`DepMount.prefix`) and derived reverse-DNS repository `id`
+  (`mvs.reverse_dns_id`: `github.com/foo/http` -> `com.github.foo.http`,
+  sharing the package's global `ModId` and cache unit; `resolve.warn_id_prefix_shadow`
+  emits `warning[N013]` when a local module shadows a reverse-DNS prefix) (the
   root's dev-dependencies from the `tests/` root only), then `std`;
   `module_entries(segs, view)` / `module_files` / `package_dirs` /
   `odd_module_paths` / `describe` take the view (None: global paths,
@@ -540,9 +544,9 @@ resolve can reject them with a helpful N009.
   and `in_dependency()`; `segs`, `module_path`, `display_name` and
   `link_prefix` stay global (`http.client`).  A dependency file's
   `SourceFile.value_path` is `name/rel.charmi`.  **The lock** is
-  `charmi.lock` (`LOCK_VERSION = 2`; `serialize_lock` / `parse_lock` read v1 and v2 with optional reserved `id` and `key_fingerprint` fields, and `fetch_here` notes v1-to-v2 upgrades on stderr; `verify_locked_graph` checks `--locked` on `build`/`check`/`test`/`run`/`tree`):
+  `charmi.lock` (`LOCK_VERSION = 2`; `serialize_lock` / `parse_lock` read v1 and v2 with optional `aliases`, reserved `id` and `key_fingerprint` fields, and `fetch_here` notes v1-to-v2 upgrades on stderr; `verify_locked_graph` checks `--locked` on `build`/`check`/`test`/`run`/`tree`):
   `fetch_graph` (`charmi fetch` / `update`, `deps.main`) writes it,
-  `load_for_build` only reads it.  **Vendoring** (`pkgcmd.vendor`): copies resolved git dependencies into `DIR` (default `vendor/` beside the workspace lock directory, skipping `.charmi-pkg`) and writes `charmi-vendor.txt`; `git_locked` and `git_fetch` call `vendor_resolve` to verify that `charmi-vendor.txt` matches the locked URL/commit/hash and hash-check `vendor/<name>` (`content_matches`, `D009`).  `update_mirror` applies `CHARMI_GIT_PROTOCOL` (`ssh`/`git`/`http`) to `https://` remote fetch URLs while keeping canonical mirror keys and lock sources; `resolve_request` emits `warning[D026]` for `branch` dependencies on non-root edges; `project.read_fetch_limit` and `deps.fetch_max` share the MiB `[workspace] fetch-limit` cap.  **The cache** (`--package-cache`,
+  `load_for_build` only reads it.  `vsel` (`mvs.canonical_repo_url`) unifies multiple dependency keys and URL spellings naming one repository under one resolved version (diagnosing conflicting majors with `D016`) and follows transitive semver requirements behind pinned (`rev`/`tag`/`branch`) git dependencies.  `make_package` emits `warning[D027]` when `[package] id` disagrees with the repository URL's reverse-DNS id (forks/mirrors keep working), and `audit.allowed_group` matches `[audit] allow_unsafe` against short name, derived `id`, or `[package] id`.  **Vendoring** (`pkgcmd.vendor`): copies resolved git dependencies into `DIR` (default `vendor/` beside the workspace lock directory, skipping `.charmi-pkg`) and writes `charmi-vendor.txt`; `git_locked` and `git_fetch` call `vendor_resolve` to verify that `charmi-vendor.txt` matches the locked URL/commit/hash and hash-check `vendor/<name>` (`content_matches`, `D009`).  `update_mirror` applies `CHARMI_GIT_PROTOCOL` (`ssh`/`git`/`http`) to `https://` remote fetch URLs while keeping canonical mirror keys and lock sources; `resolve_request` emits `warning[D026]` for `branch` dependencies on non-root edges; `project.read_fetch_limit` and `deps.fetch_max` share the MiB `[workspace] fetch-limit` cap.  **The cache** (`--package-cache`,
   default `$XDG_CACHE_HOME/charmi/pkg`): `git/db/<sha256(url)[:16]>.git`
   bare mirrors under `flock`, `git/src/<name>-<commit[:12]>/` read-only
   trees with a `.charmi-pkg` marker (`url`, `commit`, `hash`) made from

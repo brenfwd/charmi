@@ -1657,11 +1657,11 @@ pub fn find_module(
     var found = List(Found).init(ds.alloc())
     defer found.deinit()
     let fr = module_entries(env, ds, sp, segs, &view, &mut found)
-    view.deinit()
     fr?
     let first = match found.get(0) {
         Some(f) => *f,
         None => {
+            view.deinit()
             return Ok((false, None))
         },
     }
@@ -1672,8 +1672,15 @@ pub fn find_module(
     prefix_segs(ds, rt.prefix, &mut gsegs)?
     gsegs.extend_from_slice(segs.slice(first.rest, segs.len) ?? segs)?
     let shadow = warn_shadowed(r, ds, sp, gsegs.as_slice(), &found, span)
+    let pshadow = if shadow.is_ok() {
+        warn_id_prefix_shadow(env, r, ds, sp, segs, &view, first, span)
+    } else {
+        Ok()
+    }
+    view.deinit()
     found.deinit()
     shadow?
+    pshadow?
     case_clash(env, r, ds, first.path, span)?
     let m = load_module(env, r, ds, a, tk, sp, first.root, first.path, gsegs.as_slice(), span)
     Ok((true, m?))
@@ -2140,17 +2147,61 @@ fn plan_segs(
         None => None,
     }
     dirs2.deinit()
-    // `import util` of a dependency whose root holds `util.charmi` (what
-    // `charmi new util --lib` makes): that module, as in the package itself
-    // (D-2022).
-    if first.is_some() and segs.len == 1 {
-        let one = *(segs.get(0) ?? return Ok(plan))
-        let twice: [2]Text = [one, one]
-        let (lexists, lms) = find_module(env, r, ds, a, tk, sp, &twice, Some(span), Some(importer))?
-        if lexists {
-            plan.kind = PlanKind.Module
-            plan.target = lms
-            return Ok(plan)
+    // `import util` (or `import com.github.foo.util` / `import alias`) of a
+    // dependency whose root holds `<pkg>.charmi` (what `charmi new util --lib`
+    // makes): that module, as in the package itself (D-2022).
+    if first is Some(f) and segs.len >= 1 {
+        let rt_prefix = match sp.roots.get(f.root as usize) {
+            Some(rt) => rt.prefix,
+            None => diagnostics.EMPTY,
+        }
+        var lib_segs = List(Text).init(ds.alloc())
+        defer lib_segs.deinit()
+        lib_segs.extend_from_slice(segs)?
+        if rt_prefix.len != 0 {
+            lib_segs.push(rt_prefix)?
+        } else if segs.len == 1 {
+            lib_segs.push(*(segs.get(0) ?? return Ok(plan)))?
+        }
+        if lib_segs.len() > segs.len {
+            let (lexists, lms) = find_module(
+                env,
+                r,
+                ds,
+                a,
+                tk,
+                sp,
+                lib_segs.as_slice(),
+                Some(span),
+                Some(importer),
+            )?
+            if lexists {
+                plan.kind = PlanKind.Module
+                plan.target = lms
+                return Ok(plan)
+            }
+        }
+        if segs.len == 1 {
+            let one = *(segs.get(0) ?? return Ok(plan))
+            let twice: [2]Text = [one, one]
+            if rt_prefix.len == 0 or ds.get_text(rt_prefix) != ds.get_text(one) {
+                let (lexists, lms) = find_module(
+                    env,
+                    r,
+                    ds,
+                    a,
+                    tk,
+                    sp,
+                    &twice,
+                    Some(span),
+                    Some(importer),
+                )?
+                if lexists {
+                    plan.kind = PlanKind.Module
+                    plan.target = lms
+                    return Ok(plan)
+                }
+            }
         }
     }
     if first is Some(f) {
@@ -3146,11 +3197,179 @@ fn warn_shadowed(
         }
         let note = ds.since(mn)
         ds.add_note(id, note)?
-        let help = ds.text(
-            "rename one of the modules, or remove the root that should not provide it (decisions D-106)",
-        )?
+        var dep_id: ?Text = None
+        var dep_key: ?Text = None
+        if r2.pkg is Some(pi) and sp.pkg_info(pi) is Some(qi) and qi.id.len != 0 {
+            if starts_with(ds.get_text(mp), ds.get_text(qi.id)) or
+                starts_with(ds.get_text(qi.id), ds.get_text(mp)) {
+                dep_id = Some(qi.id)
+                dep_key = Some(r2.prefix)
+            }
+        }
+        let help = if dep_id is Some(did) {
+            let mh = ds.mark()
+            ds.push("rename local module `")?
+            ds.push_text(mp)?
+            ds.push("`, or import package `")?
+            ds.push_text(did)?
+            ds.push("` by its local key `")?
+            ds.push_text(dep_key ?? r2.prefix)?
+            ds.push("` (decisions D-106)")?
+            ds.since(mh)
+        } else {
+            ds.text(
+                "rename one of the modules, or remove the root that should not provide it (decisions D-106)",
+            )?
+        }
         ds.set_help(id, help)
         return Ok()
+    }
+    Ok()
+}
+
+fn root_local_key(
+    sp: &SearchPath,
+    ds: &Diagnostics,
+    view: &List(project.ViewEntry),
+    root: u32,
+    fallback: Text,
+) Text {
+    for ve in view.as_slice() {
+        if ve.root == root and
+            mem.index_of(u8, ds.get_text(ve.prefix), 46).is_none() and
+            ve.prefix.len != 0 {
+            return ve.prefix
+        }
+    }
+    let _ = sp
+    fallback
+}
+
+fn is_dep_root(r: &project.SourceRoot) bool {
+    match r.kind {
+        project.RootKind.Dep => true,
+        _ => false,
+    }
+}
+
+fn emit_prefix_shadow(
+    r: &mut Resolve,
+    ds: &mut Diagnostics,
+    local_mod: Text,
+    local_path: Text,
+    pkg_id: Text,
+    local_key: Text,
+    span: ?Span,
+) Abort!void {
+    let mk_key = ds.mark()
+    ds.push_text(local_mod)?
+    ds.push(":")?
+    ds.push_text(pkg_id)?
+    let dedup = ds.since(mk_key)
+    let key = mkey(SHADOW_KEY, r.intern(ds.get_text(dedup))?)
+    for k in r.shadow_reported.as_slice() {
+        if k == key { return Ok() }
+    }
+    r.shadow_reported.push(key)?
+    let mk = ds.mark()
+    ds.push("local module `")?
+    ds.push_text(local_mod)?
+    ds.push("` in `")?
+    ds.push_text(local_path)?
+    ds.push("` shadows reverse-DNS package prefix for `")?
+    ds.push_text(pkg_id)?
+    ds.push("`")?
+    let msg = ds.since(mk)
+    let label = ds.text("shadows package prefix")?
+    let id = ds.warning("N013", msg, span, label)?
+    let mn = ds.mark()
+    ds.push("`")?
+    ds.push_text(local_path)?
+    ds.push("` comes before package `")?
+    ds.push_text(pkg_id)?
+    ds.push("` (local key `")?
+    ds.push_text(local_key)?
+    ds.push("`) on the search path")?
+    let note = ds.since(mn)
+    ds.add_note(id, note)?
+    let mh = ds.mark()
+    ds.push("rename local module `")?
+    ds.push_text(local_mod)?
+    ds.push("`, or import package `")?
+    ds.push_text(pkg_id)?
+    ds.push("` by its local key `")?
+    ds.push_text(local_key)?
+    ds.push("`")?
+    let help = ds.since(mh)
+    ds.set_help(id, help)
+    Ok()
+}
+
+fn has_dot_prefix(ds: &Diagnostics, full: Text, prefix: Text) bool {
+    let px = ds.get_text(full)
+    let pb = ds.get_text(prefix)
+    px.len > pb.len and starts_with(px, pb) and px[pb.len] == 46
+}
+
+/// Emit `warning[N013]` when a local module matches a reverse-DNS dependency
+/// id prefix (e.g. `src/com.charmi` vs `com.github.foo.http`), or when an
+/// import through a reverse-DNS id crosses an earlier local module at a
+/// prefix segment.
+fn warn_id_prefix_shadow(
+    env: &Env,
+    r: &mut Resolve,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: &List(project.ViewEntry),
+    first: Found,
+    span: ?Span,
+) Abort!void {
+    if segs.len == 0 { return Ok() }
+    let r0 = sp.roots.get(first.root as usize)?
+    if not is_dep_root(r0) {
+        var b = List(u8).init(ds.alloc())
+        defer b.deinit()
+        join_segs(ds, segs, ".", &mut b)?
+        let mp = ds.text(b.as_slice())?
+        for ve in view.as_slice() {
+            if has_dot_prefix(ds, ve.prefix, mp) {
+                if sp.roots.get(ve.root as usize) is Some(vr) and is_dep_root(vr) {
+                    if vr.pkg is Some(pi) and sp.pkg_info(pi) is Some(qi) and qi.id.len != 0 {
+                        let lkey = root_local_key(sp, ds, view, ve.root, qi.name)
+                        emit_prefix_shadow(r, ds, mp, first.path, qi.id, lkey, span)?
+                    }
+                }
+            }
+        }
+        return Ok()
+    }
+    if first.rest <= 1 { return Ok() }
+    let qi = match r0.pkg {
+        Some(pi) => match sp.pkg_info(pi) {
+            Some(q) => q,
+            None => return Ok(),
+        },
+        None => return Ok(),
+    }
+    if qi.id.len == 0 { return Ok() }
+    let lkey = root_local_key(sp, ds, view, first.root, qi.name)
+    var k: usize = 1
+    while k < first.rest {
+        let pfx = segs.slice(0, k) ?? segs
+        k = k +% 1
+        var lfound = List(Found).init(ds.alloc())
+        defer lfound.deinit()
+        module_entries(env, ds, sp, pfx, view, &mut lfound)?
+        if lfound.get(0) is Some(lf) and lf.root < first.root {
+            var b = List(u8).init(ds.alloc())
+            defer b.deinit()
+            join_segs(ds, pfx, ".", &mut b)?
+            let lmp = ds.text(b.as_slice())?
+            let lf_path = lf.path
+            emit_prefix_shadow(r, ds, lmp, lf_path, qi.id, lkey, span)?
+            return Ok()
+        }
     }
     Ok()
 }

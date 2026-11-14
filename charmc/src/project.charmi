@@ -379,6 +379,8 @@ pub const Manifest = linear struct {
     pub dir: Text,
     pub source: u32,
     pub name: ?Text,
+    pub id: ?Text,
+    pub id_span: ?Span,
     pub version: ?Text,
     pub main: Text,
     pub main_span: ?Span,
@@ -448,6 +450,8 @@ pub const Manifest = linear struct {
             dir: dir,
             source: source,
             name: None,
+            id: None,
+            id_span: None,
             version: None,
             main: main,
             main_span: None,
@@ -500,6 +504,8 @@ pub const Manifest = linear struct {
             dir: _,
             source: _,
             name: _,
+            id: _,
+            id_span: _,
             version: _,
             main: _,
             main_span: _,
@@ -893,12 +899,26 @@ fn less3(a: [3]u64, b: [3]u64) bool {
 /// What a package of the build is (`PackageInfo.kind`).
 pub const PackageKind = enum { Root, Dep, Std }
 
+/// One direct dependency mount visible from an importing package:
+/// `pkg` mounted under local manifest key `prefix` (dev-only when `dev` is true).
+pub const DepMount = struct {
+    pub pkg: u32,
+    pub prefix: Text,
+    pub dev: bool,
+}
+
 /// A package of the build (D-424): `deps` / `dev_deps` are indices of
 /// `SearchPath.packages`; `manifest` one of `SearchPath.manifests`; `spec`
 /// the entry that first required it.  The `charmi.lock` fields (`source`,
 /// `url`, `commit`, `hash`, `subdir`, `checkout`) are 8x's (deps.py).
 pub const PackageInfo = linear struct {
     pub name: Text,
+    /// Reverse-DNS package identity (derived from git repository URL, or `[package] id` for non-git).
+    pub mut id: Text,
+    /// Optional `[package] id` declared in this package's `charmi.toml`.
+    pub mut declared_id: Text,
+    /// Additional local dependency keys (`web`, ...) that resolve to this package in this build.
+    pub mut aliases: List(Text),
     pub dir: Text,
     pub real: Text,
     pub mut manifest: ?u32,
@@ -906,6 +926,7 @@ pub const PackageInfo = linear struct {
     pub version: Text,
     pub mut deps: List(u32),
     pub mut dev_deps: List(u32),
+    pub mut dep_mounts: List(DepMount),
     pub dev_only: bool,
     pub spec: ?DepSpec,
     pub mut chain: List(Text),
@@ -940,6 +961,9 @@ pub const PackageInfo = linear struct {
     ) PackageInfo {
         PackageInfo {
             name: name,
+            id: diagnostics.EMPTY,
+            declared_id: diagnostics.EMPTY,
+            aliases: List(Text).init(alloc),
             dir: dir,
             real: real,
             manifest: manifest,
@@ -947,6 +971,7 @@ pub const PackageInfo = linear struct {
             version: diagnostics.EMPTY,
             deps: List(u32).init(alloc),
             dev_deps: List(u32).init(alloc),
+            dep_mounts: List(DepMount).init(alloc),
             dev_only: false,
             spec: None,
             chain: List(Text).init(alloc),
@@ -1002,6 +1027,9 @@ pub const PackageInfo = linear struct {
     pub fn deinit(self: Self) void {
         let PackageInfo {
             name: _,
+            id: _,
+            declared_id: _,
+            aliases,
             dir: _,
             real: _,
             manifest: _,
@@ -1009,6 +1037,7 @@ pub const PackageInfo = linear struct {
             version: _,
             deps,
             dev_deps,
+            dep_mounts,
             dev_only: _,
             spec: _,
             chain,
@@ -1025,8 +1054,10 @@ pub const PackageInfo = linear struct {
             off_feature: _,
             options_on: _,
         } = self
+        aliases.deinit()
         deps.deinit()
         dev_deps.deinit()
+        dep_mounts.deinit()
         chain.deinit()
         roots.deinit()
     }
@@ -1178,22 +1209,45 @@ pub const SearchPath = linear struct {
                 out.push(ViewEntry { root: i, prefix: prefix })?
             } else {
                 let q = r.pkg ?? 0
-                var visible = mem.index_of(u32, info.deps.as_slice(), q).is_some()
-                if not visible and is_root and t {
-                    visible = mem.index_of(u32, info.dev_deps.as_slice(), q).is_some()
+                var visible = false
+                if info.dep_mounts.len() > 0 {
+                    for dm in info.dep_mounts.as_slice() {
+                        if dm.pkg == q and (not dm.dev or (is_root and t)) {
+                            out.push(ViewEntry { root: i, prefix: dm.prefix })?
+                            visible = true
+                        }
+                    }
+                } else {
+                    visible = mem.index_of(u32, info.deps.as_slice(), q).is_some()
+                    if not visible and is_root and t {
+                        visible = mem.index_of(u32, info.dev_deps.as_slice(), q).is_some()
+                    }
+                    if visible { out.push(ViewEntry { root: i, prefix: r.prefix })? }
                 }
-                if visible { out.push(ViewEntry { root: i, prefix: r.prefix })? }
+                if visible {
+                    if self.pkg_info(q) is Some(qi) and qi.id.len != 0 {
+                        out.push(ViewEntry { root: i, prefix: qi.id })?
+                    }
+                }
             }
             i = i +% 1
         }
         Ok()
     }
 
-    /// Every root under its global prefix.
+    /// Every root under its global prefix (plus any aliases and reverse-DNS id).
     pub fn global_view(self: &Self, out: &mut List(ViewEntry)) Abort!void {
         var i: u32 = 0
         for r in self.roots.as_slice() {
             out.push(ViewEntry { root: i, prefix: r.prefix })?
+            if r.pkg is Some(q) and self.pkg_info(q) is Some(qi) {
+                for al in qi.aliases.as_slice() {
+                    out.push(ViewEntry { root: i, prefix: al })?
+                }
+                if qi.id.len != 0 {
+                    out.push(ViewEntry { root: i, prefix: qi.id })?
+                }
+            }
             i = i +% 1
         }
         Ok()
@@ -1223,7 +1277,9 @@ fn describe_into(
 ) Abort!void {
     match view {
         Some(v) => {
-            for e in v.as_slice() { idx.push(e.root)? }
+            for e in v.as_slice() {
+                if mem.index_of(u32, idx.as_slice(), e.root).is_none() { idx.push(e.root)? }
+            }
         },
         None => {
             var i: u32 = 0
@@ -1273,8 +1329,21 @@ pub fn describe_root(sp: &SearchPath, pool: &Pool, r: &SourceRoot, out: &mut Lis
 /// does not start with it.  `segs` are texts of the pool.
 pub fn rest_in(pool: &Pool, segs: []Text, prefix: Text) ?usize {
     if prefix.len == 0 { return Some(0) }
-    let first = segs.get(0) ?? return None
-    if pool.get(*first) == pool.get(prefix) { Some(1) } else { None }
+    let p = pool.get(prefix)
+    var start: usize = 0
+    var si: usize = 0
+    var j: usize = 0
+    while j <= p.len {
+        if j == p.len or *(p.get(j) ?? return None) == 46 {
+            let part = p.slice(start, j) ?? return None
+            let s = segs.get(si) ?? return None
+            if pool.get(*s) != part { return None }
+            si = si +% 1
+            start = j +% 1
+        }
+        j = j +% 1
+    }
+    Some(si)
 }
 
 /// A new search path over `stdlib` with the root and std packages and no
@@ -1602,7 +1671,8 @@ pub fn hidden_package(
     var out: ?u32 = None
     for pi in sp.deps.as_slice() {
         let p = sp.pkg_info(pi) ?? continue
-        if not ds.text_eq(p.name, first) { continue }
+        let id_match = p.id.len != 0 and rest_in(&ds.pool, segs, p.id).is_some()
+        if not ds.text_eq(p.name, first) and not id_match { continue }
         var seen = false
         for e in view.as_slice() {
             if sp.roots.get(e.root as usize) is Some(r) and (r.pkg ?? NONE_ID) == pi { seen = true }
@@ -1627,10 +1697,25 @@ fn all_identifiers(rel: []u8) bool {
     is_identifier(rel.slice(start, rel.len) ?? "")
 }
 
-// The root's prefix (if any) and the `/`-separated parts of `rel`, as texts.
+// The root's prefix (if any, split on `.`) and the `/`-separated parts of `rel`, as texts.
 fn push_parts(ds: &mut Diagnostics, prefix: Text, rel: []u8, out: &mut List(Text)) Abort!void {
     out.clear()
-    if prefix.len > 0 { out.push(prefix)? }
+    if prefix.len > 0 {
+        var pb = List(u8).init(ds.alloc())
+        defer pb.deinit()
+        put(&mut pb, ds.get_text(prefix))?
+        let ps = pb.as_slice()
+        var pstart: usize = 0
+        var pk: usize = 0
+        while pk <= ps.len {
+            if pk == ps.len or *(ps.get(pk) ?? break) == 46 {
+                let seg = ps.slice(pstart, pk) ?? ""
+                if seg.len > 0 { out.push(ds.text(seg)?)? }
+                pstart = pk +% 1
+            }
+            pk = pk +% 1
+        }
+    }
     if rel.len == 0 { return Ok() }
     var start: usize = 0
     var j: usize = 0
@@ -2765,6 +2850,31 @@ fn read_package_table(
             }
             if manifest_mut(sp, idx) is Some(m) {
                 m.name = name
+            }
+        } else if k == "id" {
+            let v = check_string(ds, doc, cx, "package", key, en.val)? ?? continue
+            let s = key_span(ds, cx.file, "package", "id")
+            if not is_module_path(ds.get_text(v)) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be a reverse-DNS module path such as `com.github.foo.http`, found `",
+                )?
+                let m2 = append(ds, m1, v, "`")?
+                err(
+                    ds,
+                    m2,
+                    s,
+                    "not a package id",
+                    "write a dotted module path like `com.example.pkg`",
+                )?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.id = Some(v)
+                m.id_span = s
             }
         } else if k == "edition" {
             // The language edition (phase 12c, D-2019): optional, `2026` the
