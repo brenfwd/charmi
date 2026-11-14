@@ -272,6 +272,39 @@ class CtxTest(unittest.TestCase):
         self.assertIn("more in: src/few.charmi (1)", out)
         self.assertLessEqual(len(out.splitlines()), ctx.MAX_USES + 5)
 
+    def grep_fixture(self):
+        self.write("src/a.charmi", "fn a() {\n    foo.bar(1)\n    foobar\n    FOO\n}\n")
+        self.write("src/b.charmi", "fn b() {\n    foo\n}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+
+    def test_grep_fixed_string_does_not_treat_regex_characters_specially(self):
+        self.grep_fixture()
+        code, out = self.run_ctx("grep", "-F", "foo.bar(", "src")
+        self.assertEqual(code, 0)
+        self.assertIn("1 hits in 1 files", out)
+
+    def test_grep_word_skips_longer_identifiers(self):
+        self.grep_fixture()
+        _, out = self.run_ctx("grep", "foo", "src")
+        self.assertIn("3 hits", out)
+        _, out = self.run_ctx("grep", "-w", "foo", "src")
+        self.assertIn("2 hits", out)
+
+    def test_grep_files_only_prints_names_without_hit_text(self):
+        self.grep_fixture()
+        code, out = self.run_ctx("grep", "-l", "foo", "src")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi"])
+
+    def test_grep_count_prints_names_with_hit_counts(self):
+        self.grep_fixture()
+        code, out = self.run_ctx("grep", "-c", "foo", "src")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), ["src/a.charmi\t2", "src/b.charmi\t1"])
+        code, _ = self.run_ctx("grep", "-c", "absent", "src")
+        self.assertEqual(code, 1)
+
     def test_changed_lists_files_counts_and_touched_declarations(self):
         self.git("init", "-q")
         self.commit_all("base")

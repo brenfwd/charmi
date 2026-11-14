@@ -44,7 +44,7 @@ Small-output navigation for agents (.agents/skills/charmi-nav):
   ./x try [run|check|test] [FILE]  Compile and run a small program (FILE or stdin), time-limited, output capped
   ./x d D-1479 [...] | -k PAT  Print decisions by number, or search decision titles
   ./x doc NAME [heading...]    One section of docs/NAME.md (spec, internals, std, ...); no heading lists them
-  ./x grep REGEX [paths...]    Regex search grouped by file, each hit with its declaration, capped at ~60 hits
+  ./x grep [-i] [-F] [-w] [-l|-c] REGEX [paths...]  Regex search grouped by file, each hit with its declaration, capped at ~60 hits
   ./x changed [BASE]           Files changed since BASE (default: merge-base with origin/master): +/- and declarations
   ./x q [-t SECS] <cmd...>     Run an ./x subcommand (or `-- command`) with output in build/q/*.log;
                                print only exit status, failure lines and the tail

@@ -63,9 +63,10 @@ paid for as output. A codemod over many files is a script in `tools/codemods/`, 
   Do not run `./ci.sh --quick` before queueing either; the smoke gate runs it.
 - **Batch.** Make all the edits for one idea, then `./x q check` once. Chain dependent steps in one call:
   `./x q check && ./x q dev && ./x q test tests.unit.test_x`.
-- **Long jobs** (`dev`, big test modules) run in the background (the shell tool's background option); do other work
-  or end the turn. Never a shell wait loop. Give commands that run compiled test binaries a limit: `./x q -t 600 ...`
-  (exit 124 means hung, not slow).
+- **Long jobs** (anything over ~90 s: `dev`, big test modules) run in the background as `./x q -t SECS ...` (the shell
+  tool's background option); do other work or end the turn, then `./x q --last` when woken. Never wrap it in an outer
+  `timeout` shorter than -t (an integ19 run died with exit 143) and never an `until grep ...; do sleep` wait loop on
+  a log. `-t` bounds compiled test binaries too (exit 124 means hung, not slow).
 - **std or examples-only work** needs no compiler build: `./x q test` picks the cached compiler.
 - **Tests you add:** no wall-clock assertions and no `sleep` synchronization; small inputs (100, 1,000) that show a
   scaling problem, never huge ones.
