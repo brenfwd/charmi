@@ -65,7 +65,7 @@ $ charmi run 34-stream-pipelines.charmi
 client wrote 14 bytes
 login ada
 chat hello
-error: codec: frame 2: `Chat.text`: length 41 exceeds max 32 (at byte 1)
+error: codec: frame 2: `Chat.text`: length 41 bytes exceeds max 32 bytes (at byte 1)
 ```
 
 - The layer order is checked at compile time; a misplaced layer is an error naming the field.
