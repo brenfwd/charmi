@@ -31,7 +31,11 @@ which every agent uses; do not repeat them in briefs.
   Antigravity**, its Claude quota is very small): Hydrogen (High) for implementers, verifiers and shepherd, Argon
   (Medium) for hard lanes and escalation, Carbon (High) for holistic analysis, Flash for searches.
 - **Status replies:** one line when nominal. Status requests get a table (slice, status, ETA). Times in US Pacific.
-  Unactionable notices get an empty reply.
+  Unactionable notices get an empty reply. While work runs on the Mac (`ssh machost`), health checks include
+  `~/.local/bin/machost-health` (flag battery < 20%).
+- **Estimates:** measure the current agent rate; give the optimistic figure as the estimate, the slow case as the
+  risk.
+- **LLVM tracks tip of tree** through pinned, sha256-verified main commits and a bump tool, not release versions.
 - `docs/llm.md` was removed as stale (`cce61cd3`; the Rust mapping now lives in `docs/getting-started.md`). Keep
   `docs/llm.md` deleted across merges (`git rm -f docs/llm.md` on conflict).
 
