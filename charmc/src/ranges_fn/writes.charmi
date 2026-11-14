@@ -1,0 +1,266 @@
+// ranges_fn.writes: which fields of `*p` a function may change through its `&mut` parameter `p` (D-2762).
+//
+// A call that passes `&mut x` kills the facts of `x` (D-048).  When the callee
+// only writes some top-level fields of `*p` (`fn bump(b: &mut Bag) { b.n += 1 }`),
+// the caller keeps the facts of the other fields (`i < b.items.len()` survives
+// `bump(&mut b)`).  The summary reads the callee's body and is conservative: any
+// use of `p` it does not understand means "every field".
+
+import cir
+import cir.Cir
+import diagnostics.Abort
+import ranges
+import ranges_fn.Fr
+import ranges_fn.facts.is_raw
+import std.collections.List
+import types.Types
+
+/// Every field may change (the summary of a use the scan does not follow).
+pub const ALL_FIELDS: u64 = u64.MAX
+
+/// Parameters past this index are not summarised (`ALL_FIELDS`).
+const MAX_PARAMS: usize = 8
+
+/// Field indexes past this one do not fit the mask (`ALL_FIELDS`).
+const MAX_FIELD: u32 = 62
+
+/// Helper chains deeper than this are not followed (`ALL_FIELDS`).
+const MAX_DEPTH: u32 = 4
+
+/// Bit `i`: the call may change field `i` of `*p` for the `&mut` argument
+/// `p` at `param` of `fid`; `ALL_FIELDS` when not known.
+pub fn field_writes(fr: &mut Fr, c: &Cir, ts: &mut Types, fid: cir.FnId, param: usize) Abort!u64 {
+    field_writes_in(0, fr, c, ts, fid, param)
+}
+
+fn field_writes_in(
+    comptime depth: u32,
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    fid: cir.FnId,
+    param: usize,
+) Abort!u64 {
+    if param >= MAX_PARAMS { return Ok(ALL_FIELDS) }
+    let slot = (fid as usize) *% MAX_PARAMS +% param
+    if fr.writes_known.get(slot) is Some(known) and *known {
+        return Ok(*(fr.writes.get(slot) ?? return Err(Abort.Internal)))
+    }
+    comptime if depth >= MAX_DEPTH {
+        return Ok(ALL_FIELDS)
+    } else {
+        while fr.writes_known.len() <= slot {
+            fr.writes_known.push(false)?
+            fr.writes.push(ALL_FIELDS)?
+        }
+        // A recursive call reads `ALL_FIELDS` while the scan runs.
+        if fr.writes_known.get_mut(slot) is Some(k) { *k = true }
+        let mask = scan(depth, fr, c, ts, fid, param)?
+        if fr.writes.get_mut(slot) is Some(w) { *w = mask }
+        Ok(mask)
+    }
+}
+
+fn scan(
+    comptime depth: u32,
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    fid: cir.FnId,
+    param: usize,
+) Abort!u64 {
+    let f = *(c.func(fid) ?? return Ok(ALL_FIELDS))
+    if f.blocks.len == 0 { return Ok(ALL_FIELDS) }  // extern or not lowered
+    let p = *(c.params(&f).get(param) ?? return Ok(ALL_FIELDS))
+    var aliases = List(u32).init(fr.alloc)
+    defer aliases.deinit()
+    aliases.push(p)?
+    collect_aliases(c, &f, &mut aliases)?
+    var uses = List(cir.Place).init(fr.alloc)
+    defer uses.deinit()
+    var mask: u64 = 0
+    for b in cir.block_ids(&f) {
+        let bb = *(c.block(&f, b) ?? return Ok(ALL_FIELDS))
+        if returns_alias(&bb, aliases.as_slice()) { return Ok(ALL_FIELDS) }
+        for inst in c.inst_list(&bb) {
+            let m = match inst {
+                cir.Inst.Assign(a) => assign_writes(c, ts, &f, &a, aliases.as_slice(), &mut uses)?,
+                cir.Inst.Call(call) => call_writes(
+                    depth,
+                    fr,
+                    c,
+                    ts,
+                    fid,
+                    &call,
+                    aliases.as_slice(),
+                )?,
+                cir.Inst.StorageLive(_) => 0,
+                cir.Inst.StorageDead(_) => 0,
+                cir.Inst.Discard(_) => 0,  // dropping a reference writes nothing
+                cir.Inst.Destructure(d) => if rooted(aliases.as_slice(), d.place) {
+                    ALL_FIELDS
+                } else {
+                    0
+                },
+                cir.Inst.IterEnd(x) => if rooted(aliases.as_slice(), x.place) {
+                    ALL_FIELDS
+                } else {
+                    0
+                },
+                cir.Inst.Forget(x) => if rooted(aliases.as_slice(), x.place) {
+                    ALL_FIELDS
+                } else {
+                    0
+                },
+                cir.Inst.ErrDeferBegin(x) => {
+                    var w: u64 = 0
+                    for pl in c.place_list(x.places) {
+                        if rooted(aliases.as_slice(), pl) { w = ALL_FIELDS }
+                    }
+                    w
+                },
+                cir.Inst.ErrDeferEnd(_) => 0,
+            }
+            mask |= m
+            if mask == ALL_FIELDS { return Ok(ALL_FIELDS) }
+        }
+    }
+    Ok(mask)
+}
+
+/// The locals that hold `*p`'s address: `p`, and temporaries made by
+/// `copy p` / `move p` / `&mut *p` (a reborrow, `self.helper()`).
+fn collect_aliases(c: &Cir, f: &cir.Function, aliases: &mut List(u32)) Abort!void {
+    var grew = true
+    while grew {
+        grew = false
+        for b in cir.block_ids(f) {
+            let bb = *(c.block(f, b) ?? return Ok())
+            for inst in c.inst_list(&bb) {
+                let cir.Inst.Assign(a) = inst else { continue }
+                if a.dest.proj.len != 0 or has(aliases.as_slice(), a.dest.local.raw()) { continue }
+                if alias_source(c, &a.value) is Some(src) and has(aliases.as_slice(), src) {
+                    aliases.push(a.dest.local.raw())?
+                    grew = true
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+/// `bb` returns `*p`'s address: the caller may write through it later.
+fn returns_alias(bb: &cir.BasicBlock, aliases: []u32) bool {
+    let Some(cir.Terminator.Return(r)) = bb.term else { return false }
+    let v = r.value ?? return false
+    let pl = ranges.op_place(v) ?? return false
+    not (v is cir.Operand.Const(_)) and has(aliases, pl.local.raw())
+}
+
+/// The local whose address `rv` copies: `copy x`, `move x`, `&mut *x`, `&*x`.
+fn alias_source(c: &Cir, rv: &cir.Rvalue) ?u32 {
+    match *rv {
+        cir.Rvalue.Use(u) => {
+            let pl = ranges.op_place(u.operand) ?? return None
+            if u.operand is cir.Operand.Const(_) or pl.proj.len != 0 { return None }
+            Some(pl.local.raw())
+        },
+        cir.Rvalue.Ref(r) => {
+            if r.place.proj.len != 1 { return None }
+            let first = c.proj_list(r.place).get(0) ?? return None
+            if *first is cir.Proj.Deref { Some(r.place.local.raw()) } else { None }
+        },
+        _ => None,
+    }
+}
+
+fn assign_writes(
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    a: &cir.Assign,
+    aliases: []u32,
+    uses: &mut List(cir.Place),
+) Abort!u64 {
+    if a.dest.proj.len == 0 and has(aliases, a.dest.local.raw()) {
+        // An alias made here (collect_aliases) or reassigned: only a reborrow is followed.
+        return Ok(if alias_source(c, &a.value).is_some() { 0 } else { ALL_FIELDS })
+    }
+    var mask = place_write(c, a.dest, aliases)
+    match a.value {
+        cir.Rvalue.Ref(r) => if r.mut_ and rooted(aliases, r.place) {
+            mask |= place_write(c, r.place, aliases)
+        },
+        cir.Rvalue.RawAddr(r) => if rooted(aliases, r.place) { return Ok(ALL_FIELDS) },
+        _ => {},
+    }
+    // The pointer itself copied anywhere but into an alias: it may be written through later.
+    uses.clear()
+    ranges.rvalue_places(c, &a.value, uses)?
+    for pl in uses.iter() {
+        if not has(aliases, pl.local.raw()) { continue }
+        if pl.proj.len == 0 or raw_field(c, ts, f, *pl)? { return Ok(ALL_FIELDS) }
+    }
+    Ok(mask)
+}
+
+fn call_writes(
+    comptime depth: u32,
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    fid: cir.FnId,
+    call: &cir.Call,
+    aliases: []u32,
+) Abort!u64 {
+    var mask: u64 = 0
+    if call.dest is Some(d) { mask |= place_write(c, d, aliases) }
+    var k: usize = 0
+    for arg in c.op_list(call.args) {
+        let i = k
+        k = k +% 1
+        let pl = ranges.op_place(arg) ?? continue
+        if arg is cir.Operand.Const(_) or not has(aliases, pl.local.raw()) { continue }
+        if pl.proj.len != 0 {
+            // A field's value is a copy, but a raw pointer in it may lead back into `*p`.
+            let f = *(c.func(fid) ?? return Ok(ALL_FIELDS))
+            if raw_field(c, ts, &f, pl)? { return Ok(ALL_FIELDS) }
+            continue
+        }
+        let cir.Callee.Fn(callee) = call.callee else { return Ok(ALL_FIELDS) }
+        comptime if depth >= MAX_DEPTH - 1 {
+            return Ok(ALL_FIELDS)
+        } else {
+            mask |= field_writes_in(depth + 1, fr, c, ts, callee, i)?
+        }
+    }
+    Ok(mask)
+}
+
+/// The fields of `*p` a write to (or `&mut` of) `place` may change.
+fn place_write(c: &Cir, place: cir.Place, aliases: []u32) u64 {
+    if not rooted(aliases, place) { return 0 }
+    let ps = c.proj_list(place)
+    // `(*p).f` and its parts, with no further dereference (a pointer in a
+    // field may lead anywhere, even back to `*p`).
+    if ps.len < 2 or not (ps[0] is cir.Proj.Deref) { return ALL_FIELDS }
+    let cir.Proj.Field(fl) = ps[1] else { return ALL_FIELDS }
+    for q in ps[2..ps.len] {
+        if q is cir.Proj.Deref { return ALL_FIELDS }
+    }
+    if fl.index > MAX_FIELD { return ALL_FIELDS }
+    (1 as u64) << fl.index
+}
+
+/// `place` (a part of `*p`) holds a raw pointer, which may point back into `*p`.
+fn raw_field(c: &Cir, ts: &mut Types, f: &cir.Function, place: cir.Place) Abort!bool {
+    let t = c.place_type(ts, f, place)?
+    Ok(is_raw(ts, t))
+}
+
+fn rooted(aliases: []u32, place: cir.Place) bool { has(aliases, place.local.raw()) }
+
+fn has(xs: []u32, x: u32) bool {
+    for y in xs { if y == x { return true } }
+    false
+}
