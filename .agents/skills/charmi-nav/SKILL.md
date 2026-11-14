@@ -59,7 +59,8 @@ If `./x st` reports a `scratch/STATE.md`, read that first.
 2. **Never `cat`/`sed` a whole doc or checklist.** `./x doc FILE` for the headings, then one section.
 3. **Search narrowly.** For a name, `./x uses NAME`: it replaces `grep -n` followed by `sed -n` to see where each
    hit is (44% of greps were followed by one). For a pattern, `./x grep REGEX charmc/src/sema`: hits grouped by file,
-   each with its declaration, capped at 60 with per-file counts for the rest.  A reviewer starts with `./x changed`
+   each with its declaration, capped at 60 with per-file counts for the rest.  `-l` (names) and `-c` (names with counts) are mutually
+   exclusive and list the file with the most hits first.  A reviewer starts with `./x changed`
    (files, +/-, declarations touched), not `git diff`.  `cat -n` of a whole example or source file: `./x outline`,
    then a range.
 4. **Do not re-read.** What you read earlier in the conversation is still in context; a file you just edited

@@ -310,6 +310,28 @@ class CtxTest(unittest.TestCase):
         code, _ = self.run_ctx("grep", "-c", "absent", "src")
         self.assertEqual(code, 1)
 
+    def test_grep_files_only_with_no_hits_says_no_match_and_fails(self):
+        self.grep_fixture()
+        code, out = self.run_ctx("grep", "-l", "absent", "src")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "no match of `absent` under src\n")
+
+    def test_grep_files_only_and_count_are_mutually_exclusive(self):
+        self.grep_fixture()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            self.run_ctx("grep", "-l", "-c", "foo", "src")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("not allowed with", err.getvalue())
+
+    def test_grep_files_only_lists_the_file_with_most_hits_first(self):
+        self.write("src/few.charmi", "foo\n")
+        self.write("src/many.charmi", "foo\nfoo\nfoo\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "-l", "foo", "src")
+        self.assertEqual(out.splitlines(), ["src/many.charmi", "src/few.charmi"])
+
     def test_changed_lists_files_counts_and_touched_declarations(self):
         self.git("init", "-q")
         self.commit_all("base")
