@@ -30,14 +30,28 @@ export function winPathToWasi(p: string): string {
   return `/${m[1].toLowerCase()}${rest === "" ? "" : `/${rest}`}`;
 }
 
-/** Drive letters whose root exists, for the preopens (`exists` is injected so tests need no Windows). */
-export function availableDrives(exists: (root: string) => boolean): string[] {
-  const out: string[] = [];
-  for (let c = 65; c <= 90; c++) {
-    const d = String.fromCharCode(c);
-    if (exists(`${d}:\\`)) out.push(d);
-  }
-  return out;
+/** Longest wait for one drive root to answer: a disconnected network drive or an empty card reader can take far longer. */
+export const DRIVE_PROBE_MS = 2000;
+
+/**
+ * Drive letters whose root exists, for the preopens (`exists` is injected so tests need no Windows).  The 26 probes
+ * run together, and one that has not answered within `timeoutMs` counts as absent, so a hung drive cannot stall startup.
+ */
+export async function availableDrives(
+  exists: (root: string) => Promise<boolean>,
+  timeoutMs: number = DRIVE_PROBE_MS,
+): Promise<string[]> {
+  const letters = Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i));
+  const answers = await Promise.all(
+    letters.map((d) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const gaveUp = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      });
+      return Promise.race([exists(`${d}:\\`).catch(() => false), gaveUp]).finally(() => clearTimeout(timer));
+    }),
+  );
+  return letters.filter((_, i) => answers[i]);
 }
 
 export interface WebFolder {
@@ -50,12 +64,18 @@ function trimSlash(s: string): string {
   return s.endsWith("/") ? s.slice(0, -1) : s;
 }
 
-/** The WASI mount point of each workspace folder (and optional std directory), matching @vscode/wasm-wasi. */
+/**
+ * The WASI mount point of each workspace folder (and optional std directory), matching @vscode/wasm-wasi.  Folders
+ * of one name share one mount `/workspaces/<name>` there, so only the first of them is mapped: the mapping back from
+ * a mount must name one folder.
+ */
 export function webMounts(folders: readonly WebFolder[], stdUri?: string): { prefix: string; mount: string }[] {
   const mounts =
     folders.length === 1
       ? [{ prefix: trimSlash(folders[0].uri), mount: "/workspace" }]
-      : folders.map((f) => ({ prefix: trimSlash(f.uri), mount: `/workspaces/${f.name}` }));
+      : folders
+          .filter((f, i) => folders.findIndex((g) => g.name === f.name) === i)
+          .map((f) => ({ prefix: trimSlash(f.uri), mount: `/workspaces/${f.name}` }));
   if (stdUri !== undefined && stdUri !== "") mounts.push({ prefix: trimSlash(stdUri), mount: "/std" });
   return mounts;
 }

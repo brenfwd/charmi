@@ -14,16 +14,16 @@ import { WASI } from "node:wasi";
 import { availableDrives, winPathToWasi } from "./wasiPaths";
 
 /** The WASI preopens: the root of every drive charmc may be asked to open. */
-export function preopens(
+export async function preopens(
   cwd: string,
   platform: NodeJS.Platform = process.platform,
-  exists: (root: string) => boolean = fs.existsSync,
-): Record<string, string> {
+  exists: (root: string) => Promise<boolean> = (root) => fs.promises.access(root).then(() => true, () => false),
+): Promise<Record<string, string>> {
   if (platform !== "win32") return { "/": "/" };
   // Windows: one preopen per available drive, "/c" -> "C:\\" (charmc sees /c/Users/...; the client maps
   // file:///c%3A/... URIs to file:///c/..., src/wasiPaths.ts).  The cwd's drive always, even if exists() missed it.
   const out: Record<string, string> = {};
-  const drives = availableDrives(exists);
+  const drives = await availableDrives(exists);
   const own = path.win32.parse(cwd).root[0];
   if (own !== undefined && /[a-zA-Z]/.test(own) && !drives.includes(own.toUpperCase())) drives.push(own.toUpperCase());
   for (const d of drives) out[`/${d.toLowerCase()}`] = `${d}:\\`;
@@ -56,7 +56,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     version: "preview1",
     args: ["charmc", ...args],
     env,
-    preopens: preopens(process.cwd()),
+    preopens: await preopens(process.cwd()),
     returnOnExit: true,
   });
   const compiled = await wasmApi.compile(fs.readFileSync(wasmPath));

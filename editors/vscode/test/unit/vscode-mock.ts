@@ -4,6 +4,7 @@
 // documents, diagnostics, commands, output channels, messages); every other
 // API resolves to an inert "universal" value that can be called, constructed,
 // subscribed to and disposed.
+import * as fs from "node:fs";
 import * as path from "node:path";
 
 function universal(): any {
@@ -245,6 +246,34 @@ export function fakeDocument(file: string, text: string, languageId = "charmi"):
   };
 }
 
+const wakers = new WeakMap<object, Set<() => void>>();
+
+/** Tells the `waitUntil` calls on `state` that something they may be waiting for changed. */
+function notify(state: object): void {
+  for (const wake of [...(wakers.get(state) ?? [])]) wake();
+}
+
+/**
+ * Resolves once `cond()` holds, re-checked after every change the mock makes to `state` (output, messages,
+ * diagnostics, providers, status) and, when `watchDir` is given, after every change in that directory (a fake server's
+ * log).  No polling and no clock: a condition that never holds ends with the test runner's own timeout.
+ */
+export function waitUntil(state: object, cond: () => boolean, watchDir?: string): Promise<void> {
+  if (cond()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const set = wakers.get(state) ?? new Set<() => void>();
+    wakers.set(state, set);
+    const watcher = watchDir === undefined ? undefined : fs.watch(watchDir, () => wake());
+    const wake = (): void => {
+      if (!cond()) return;
+      set.delete(wake);
+      watcher?.close();
+      resolve();
+    };
+    set.add(wake);
+  });
+}
+
 export interface MockState {
   settings: Record<string, unknown>;
   folders: string[];
@@ -274,8 +303,8 @@ export interface MockState {
 export function createVscodeMock(state: MockState): any {
   const outputChannel = (name: string) => ({
     name,
-    append: (s: string) => state.output.push(s),
-    appendLine: (s: string) => state.output.push(s),
+    append: (s: string) => (state.output.push(s), notify(state)),
+    appendLine: (s: string) => (state.output.push(s), notify(state)),
     replace: () => {},
     clear: () => {},
     show: () => {},
@@ -331,6 +360,7 @@ export function createVscodeMock(state: MockState): any {
   };
   const message = async (msg: string) => {
     state.errors.push(msg);
+    notify(state);
     return undefined;
   };
   const window = {
@@ -350,6 +380,7 @@ export function createVscodeMock(state: MockState): any {
     showWarningMessage: message,
     showInformationMessage: async (m: string) => {
       (state.infos = state.infos ?? []).push(m);
+      notify(state);
       return undefined;
     },
     onDidChangeActiveTextEditor: event(),
@@ -373,6 +404,7 @@ export function createVscodeMock(state: MockState): any {
         if (Array.isArray(uri)) {
           for (const [u, d] of uri) state.diagnostics.set(u.toString(), d ?? []);
         } else state.diagnostics.set(uri.toString(), diags ?? []);
+        notify(state);
       },
       delete: (uri: Uri) => state.diagnostics.delete(uri.toString()),
       clear: () => state.diagnostics.clear(),
@@ -383,6 +415,7 @@ export function createVscodeMock(state: MockState): any {
     }),
     registerDocumentFormattingEditProvider: (_selector: unknown, provider: any) => {
       (state.formatProviders = state.formatProviders ?? []).push(provider);
+      notify(state);
       return new Disposable(() => {});
     },
     registerDocumentRangeFormattingEditProvider: (_selector: unknown, provider: any) => {
@@ -391,10 +424,11 @@ export function createVscodeMock(state: MockState): any {
     },
     registerCodeLensProvider: (_selector: unknown, provider: any) => {
       (state.codeLensProviders = state.codeLensProviders ?? []).push(provider);
+      notify(state);
       return new Disposable(() => {});
     },
     createLanguageStatusItem: (id: string, selector: unknown) =>
-      (state.status = {
+      (state.status = new Proxy({
         id,
         selector,
         name: "",
@@ -404,7 +438,13 @@ export function createVscodeMock(state: MockState): any {
         busy: false,
         command: undefined,
         dispose: () => {},
-      } as { text: string; detail: string; severity: number }),
+      } as { text: string; detail: string; severity: number }, {
+        set(target, key, value) {
+          const ok = Reflect.set(target, key, value);
+          notify(state);
+          return ok;
+        },
+      })),
   };
   const commands = {
     registerCommand: (id: string, cb: (...a: any[]) => any) => {
