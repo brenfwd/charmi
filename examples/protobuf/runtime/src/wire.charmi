@@ -227,9 +227,12 @@ pub const Limits = struct {
     pub max_size: usize,
     /// The deepest nesting of embedded messages.
     pub max_depth: u32,
+    /// The most embedded messages in one input, all levels together: each allocates a message, so without a bound a
+    /// 64 MiB input of 2-byte empty messages would allocate gigabytes.
+    pub max_messages: u32,
 
-    /// 64 MiB and 100 levels (the C++ implementation's historical defaults).
-    pub const DEFAULT: Limits = Limits { max_size: 67108864, max_depth: 100 }
+    /// 64 MiB and 100 levels (the C++ implementation's historical defaults), and a million embedded messages.
+    pub const DEFAULT: Limits = Limits { max_size: 67108864, max_depth: 100, max_messages: 1000000 }
 }
 
 /// What a reader reads: the input and the allocator decoded messages own memory from.
@@ -252,6 +255,8 @@ pub const Reader = struct {
     end: usize,
     depth: u32,
     max_depth: u32,
+    messages: u32,
+    max_messages: u32,
     path: Location,
     /// The allocator decoded messages own their memory from.
     pub alloc: mem.Allocator,
@@ -267,6 +272,8 @@ pub const Reader = struct {
             end: input.data.len,
             depth: 0,
             max_depth: limits.max_depth,
+            messages: 0,
+            max_messages: limits.max_messages,
             path: Location.at(0),
             alloc: input.alloc,
         }
@@ -447,6 +454,10 @@ pub const Reader = struct {
         if self.depth >= self.max_depth {
             return Err(DecodeError.Invalid(.TooDeep, Location.at(key.at)))
         }
+        if self.messages >= self.max_messages {
+            return Err(DecodeError.Invalid(.TooManyMessages, Location.at(key.at)))
+        }
+        self.messages = self.messages +% 1  // below `max_messages`
         let m = Mark { end: self.end }
         self.end = self.wire_in.pos +% n  // `length` checked `n <= end - pos`
         self.depth = self.depth +% 1  // below `max_depth`
@@ -1176,8 +1187,39 @@ test "begin and end move the contents when the length takes two bytes" (alloc: m
     out.deinit()
 }
 
+test "the number of embedded messages is bounded" (alloc: mem.Allocator) {
+    // three empty embedded messages (field 1, length 0) against a limit of two
+    let b: [6]u8 = [0x0a, 0x00, 0x0a, 0x00, 0x0a, 0x00]
+    var r = Reader.with_limits(
+        Input { data: &b, alloc },
+        Limits { max_size: 100, max_depth: 100, max_messages: 2 },
+    )?
+    var seen: u32 = 0
+    loop {
+        let key = match r.next_key() {
+            Ok(Some(k)) => k,
+            _ => break,
+        }
+        match r.enter(key) {
+            Ok(m) => {
+                r.leave(m)
+                seen = seen +% 1
+            },
+            Err(.Invalid(p, _)) => {
+                testing.expect(p is .TooManyMessages)?
+                break
+            },
+            Err(_) => break,
+        }
+    }
+    testing.expect_eq(u32, 2, seen)?
+}
+
 test "the size limit" (alloc: mem.Allocator) {
     let b: [4]u8 = [0x08, 0x01, 0x08, 0x02]
-    let res = Reader.with_limits(Input { data: &b, alloc }, Limits { max_size: 3, max_depth: 100 })
+    let res = Reader.with_limits(
+        Input { data: &b, alloc },
+        Limits { max_size: 3, max_depth: 100, max_messages: 10 },
+    )
     testing.expect(res is Err(.Invalid(.TooLarge, _)))?
 }
