@@ -272,6 +272,7 @@ Q_BLOCK = 25
 # Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmc diagnostic,
 # or a Python traceback.
 FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Traceback ")
+UNITTEST_HEADER = re.compile(r"^(?:ERROR|FAIL): ")
 BLOCK_END = re.compile(r"^={20,}$")
 
 
@@ -307,8 +308,9 @@ def failure_block(lines: list[str], start: int, limit: int = Q_BLOCK) -> list[st
 
 def print_first_failure(lines: list[str]) -> None:
     """The block of the first failure: the traceback after the first `ERROR:`/`FAIL:`, or the first `error[...]`."""
-    for n, line in enumerate(lines):
-        if FAILURE_START.search(line):
+    for header in (UNITTEST_HEADER, FAILURE_START):  # a real test failure beats a traceback a passing test printed
+        n = next((i for i, line in enumerate(lines) if header.search(line)), None)
+        if n is not None:
             print(f"-- first failure (line {n + 1})")
             print("\n".join(clip(row) for row in failure_block(lines, n)))
             return
@@ -346,7 +348,10 @@ def cmd_q_last(args: argparse.Namespace) -> int:
     if not args.k:
         print_log_report(lines, 1, log)
         return 0
-    pat = re.compile(args.k, re.IGNORECASE)
+    try:
+        pat = re.compile(args.k, re.IGNORECASE)
+    except re.error as e:
+        sys.exit(f"ctx: bad -k pattern {args.k}: {e}")
     for n, line in enumerate(lines):
         if pat.search(line):
             print(f"-- first match (line {n + 1})")
@@ -529,12 +534,12 @@ MAX_TOUCHED = 12
 
 def changed_lines(base: str) -> dict[str, list[int]]:
     """{file: new-side line numbers} that differ from `base` in the working tree (tracked files)."""
-    out = git("diff", "-U0", "--no-color", "--no-ext-diff", base, cwd=ROOT)
+    out = git("-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base, cwd=ROOT)
     lines_of: dict[str, list[int]] = {}
     current = ""
     for row in out.split("\n"):
         if row.startswith("+++ "):
-            current = row[6:] if row.startswith("+++ b/") else ""
+            current = row[6:].rstrip("\t") if row.startswith("+++ b/") else ""
             continue
         m = HUNK.match(row)
         if m and current:
@@ -559,7 +564,8 @@ def cmd_changed(args: argparse.Namespace) -> int:
     if not base or not git("rev-parse", "--verify", "--quiet", base + "^{commit}", cwd=ROOT):
         print(f"no base commit `{args.base or 'merge-base origin/master HEAD'}`: pass one: ./x changed BASE")
         return 1
-    stats = [r.split("\t") for r in git("diff", "--numstat", base, cwd=ROOT).split("\n") if r]
+    stats = [r.split("\t") for r in
+             git("-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base, cwd=ROOT).split("\n") if r]
     lines_of = changed_lines(base)
     print(f"{len(stats)} files changed since {base[:8]}")
     for added, removed, path in stats[:MAX_CHANGED_FILES]:

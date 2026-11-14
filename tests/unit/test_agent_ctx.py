@@ -290,6 +290,25 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no base commit", out)
 
+    def test_changed_follows_renames_and_paths_with_spaces(self):
+        self.write("src/old name.charmi", SOURCE)
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = subprocess.run(["git", "-C", self.root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.git("mv", "src/old name.charmi", "src/new name.charmi")
+        self.write("src/new name.charmi", SOURCE.replace("a > 0", "a > 1"))
+        self.commit_all("rename")
+        _, out = self.run_ctx("changed", base)
+        self.assertIn("src/new name.charmi\t+21 -0", out)
+        self.assertIn("12-17\tfn helper(a: i32) i32 {", out)
+
+    def test_q_first_failure_prefers_a_test_header_over_an_earlier_traceback(self):
+        log = ["ok"] * 45 + ["Traceback (most recent call last):", "x"] + ["ok"] * 5 + ["FAIL: test_real (m.T)", "boom"] + ["ok"] * 20
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ctx.print_first_failure(log)
+        self.assertIn("(line 53)\nFAIL: test_real", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
