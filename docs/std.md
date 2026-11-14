@@ -1333,15 +1333,15 @@ pub const Sum = struct {
 `pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is `pipe.Framed(proto, framing)` (a length prefix), or one of the framers that look at the bytes (below); a type of
 your own declaring `.Framer` is a compile error unless it is a scanning framer (`SCAN = true`, below).  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.
 
-**Compression.**  `pipe.Zlib { threshold, inflate_max }` is Minecraft's per-frame format as a frame layer: a frame
+**Compression.**  `pipe.Zlib.new(threshold, inflate_max)` (`.at(level)` picks the level) is Minecraft's per-frame format as a frame layer: a frame
 of at least `threshold` bytes is written as `[data length: VarInt][zlib stream]`, a smaller one as `[0][bytes]`.
 Reading refuses a declared size under `threshold` ("zlib: frame 1: size 5 is below the minimum 16") or over
 `inflate_max` ("size 9000 exceeds max 4096", before inflating), inflates at most the declared size, and rejects a
 stream that inflates to more ("the data inflates past its limit") or to less ("size 50, expected 100"): a zlib bomb
 costs at most `inflate_max` bytes.  There is no default `inflate_max`; `Stack.init` cannot make a bare `pipe.Zlib`
 (a compile error saying so): build the stack with `Io.with(alloc, layers)`, or put `pub z: pipe.Switch(pipe.Zlib)` in
-it and `link.enable(pipe.Zlib { threshold: 256, inflate_max: 8 * MiB })?` when the protocol says so.
-`pipe.Deflate { inflate_max }` is raw DEFLATE per frame (permessage-deflate): the same bound, a bomb stops at
+it and `link.enable(pipe.Zlib.new(256, 8 * MiB))?` when the protocol says so.
+`pipe.Deflate.new(inflate_max)` is raw DEFLATE per frame (permessage-deflate): the same bound, a bomb stops at
 `inflate_max` + 1.  Both compress at zlib's fast level 1 and allocate a decoder per compressed frame (a kept decoder
 needs linear layers: unit 4).
 
