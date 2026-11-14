@@ -137,7 +137,10 @@ fn left_out_type(
     }
     let t = match inf.closure {
         Some(a) => {
-            let h = expr.check_expr(ck, bc, a, Some(bty))?
+            bc.v.closure_bound = Some(state.sym_text(ck, site.pname)?)
+            let hr = expr.check_expr(ck, bc, a, Some(bty))
+            bc.v.closure_bound = None
+            let h = hr?
             prechecked.push(Prechecked { node: a, h: h })?
             hty(ck, h)
         },
@@ -288,11 +291,41 @@ fn bound_closure_arg(
     for src in srcs.as_slice() {
         if src.shape != ct_for.Shape.Whole or src.applied.is_some() { continue }
         let a = (*(argmap.get(src.param) ?? continue)) ?? continue
-        if ck.ast.get(ct_for.unparen(ck, a)) is Some(n) and n.kind is Kind.Closure(_) {
-            return Ok(Some(a))
-        }
+        if is_closure_literal(ck, a) { return Ok(Some(a)) }
     }
     Ok(None)
+}
+
+fn is_closure_literal(ck: &Checker, a: ast.NodeId) bool {
+    match ck.ast.get(ct_for.unparen(ck, a)) {
+        Some(n) => n.kind is Kind.Closure(_),
+        None => false,
+    }
+}
+
+/// A closure literal given for a closure bound itself (`apply(fn (x) { x }, 3, f)`): the bound is left out, the closure
+/// goes to the parameter it types (D-2730).  The closure is not checked (it would be T064 with no `fn` type expected).
+fn report_closure_for_bound(ck: &mut Checker, pname: []u8, bound: TypeId, at: Span) Abort!void {
+    say(ck, "a closure is given for the closure bound `")?
+    say(ck, pname)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    say(ck, "`")?
+    say(ck, pname)?
+    say(ck, "` is left out")?
+    let label = take(ck)?
+    say(ck, "`")?
+    say(ck, pname)?
+    say(ck, ": ")?
+    say_ty(ck, bound)?
+    say(
+        ck,
+        "` is a closure bound: leave it out and pass the closure only as the argument whose type is `",
+    )?
+    say(ck, pname)?
+    say(ck, "`; the bound is taken from it (decisions D-2690, D-2730)")?
+    let help = take(ck)?
+    state.error_full(ck, "T001", msg, Some(at), label, &[], &[], Some(help))
 }
 
 /// A given argument for a comptime parameter that is not a `type` is itself a type (`g(i32, x)` for `fn g(comptime T:
@@ -368,13 +401,14 @@ fn infer_type_arg(
     errdefer srcs.deinit()
     ct_for.sources_of(ck, params, i, &mut srcs)?
     var found: ?(TypeId, Span, ast.Param) = None
-    var literal: ?Span = None
+    var literal: ?(ast.NodeId, ct_for.Shape) = None  // the first literal source: no `T` of its own
     var result: (TypeId, Span) = (core.ERR, NO_SPAN)
     var failed = false
     var typed_sources: u32 = 0
     var has_literal = false
     for src in srcs.as_slice() {
         let a = (*(argmap.get(src.param) ?? continue)) ?? continue
+        if fn_source_closure(ck, src, a) { continue }
         match source_class(ck, a)? {
             SourceClass.Typed => { typed_sources = typed_sources +% 1 },
             SourceClass.Literal => { has_literal = true },
@@ -387,10 +421,11 @@ fn infer_type_arg(
     }
     for src in srcs.as_slice() {
         let a = (*(argmap.get(src.param) ?? continue)) ?? continue
+        if fn_source_closure(ck, src, a) { continue }
         match source_class(ck, a)? {
             SourceClass.NoType => continue,
             SourceClass.Literal => {
-                if literal.is_none() { literal = Some(node_span(ck, a)) }
+                if literal.is_none() { literal = Some((a, src.shape)) }
                 continue
             },
             SourceClass.Typed => {},
@@ -416,7 +451,7 @@ fn infer_type_arg(
             continue
         }
         if core.is_comptime_int(t) or core.is_comptime_float(t) or core.is_null(t) {
-            if literal.is_none() { literal = Some(at) }
+            if literal.is_none() { literal = Some((a, src.shape)) }
             continue
         }
         let got = match from_source(ck, sym, t, src)? {
@@ -439,7 +474,7 @@ fn infer_type_arg(
     if failed { return Ok(Some(result)) }
     match (found, literal) {
         (Some((t, at, _)), _) => { result = (t, at) },
-        (None, Some(at)) => report_literal_only(ck, params, i, n_pre, at)?,
+        (None, Some((a, shape))) => report_literal_only(ck, params, i, n_pre, a, shape)?,
         (None, None) => {},
     }
     Ok(Some(result))
@@ -478,6 +513,11 @@ fn source_class(ck: &Checker, a: ast.NodeId) Abort!SourceClass {
     if literal_derived(ck, a)? { return Ok(SourceClass.Literal) }
     if context_typed(ck, a) or diverges(ck, a) { return Ok(SourceClass.NoType) }
     Ok(SourceClass.Typed)
+}
+
+/// A closure literal for a `fn(T) R` source: it takes its parameter types from `T` (D-1831), it does not give `T`.
+fn fn_source_closure(ck: &Checker, src: ct_for.Source, a: ast.NodeId) bool {
+    src.shape == ct_for.Shape.FnParam and is_closure_literal(ck, a)
 }
 
 /// `return ..`, `break ..` or `continue`: an expression of type `never`.
@@ -547,7 +587,7 @@ fn literal_derived(ck: &Checker, a: ast.NodeId) Abort!bool {
 /// `T` from an argument of type `t` for the source parameter `src`: through its shape, then, when the parameter's type
 /// applies a type constructor to `T`, out of the call that made that type.  None when `t` has not that form.
 fn from_source(ck: &mut Checker, sym: ids.SymId, t: TypeId, src: ct_for.Source) Abort!?TypeId {
-    let inner = match from_shape(ck, t, src.shape) {
+    let inner = match from_shape(ck, t, src) {
         Some(x) => x,
         None => return Ok(None),
     }
@@ -659,8 +699,8 @@ fn applied_type(ck: &mut Checker, sym: ids.SymId, t: TypeId, ap: ct_for.Applied)
 }
 
 /// `T` from an argument of type `t` for a parameter whose type names `T` in `shape`, None when `t` has not that shape.
-fn from_shape(ck: &Checker, t: TypeId, shape: ct_for.Shape) ?TypeId {
-    match shape {
+fn from_shape(ck: &Checker, t: TypeId, src: ct_for.Source) ?TypeId {
+    match src.shape {
         ct_for.Shape.Whole => Some(t),
         ct_for.Shape.Ref => match ck.ts.kind(t) {
             Ty.Ref(r) => Some(r.to),
@@ -677,6 +717,21 @@ fn from_shape(ck: &Checker, t: TypeId, shape: ct_for.Shape) ?TypeId {
         ct_for.Shape.Ptr => match ck.ts.kind(t) {
             Ty.RawPtr(p) => Some(p.pointee),
             _ => None,
+        },
+        ct_for.Shape.FnParam => match ck.ts.kind(t) {
+            Ty.Fn(f) => if src.index < f.params.len {
+                Some(ck.ts.elem(f.params, src.index))
+            } else {
+                None
+            },
+            _ => match ck.ts.closure_of(t) {
+                Some(info) => if src.index < info.params.len {
+                    Some(ck.ts.elem(info.params, src.index))
+                } else {
+                    None
+                },
+                None => None,
+            },
         },
     }
 }
@@ -782,18 +837,66 @@ fn report_literal_only(
     params: []ast.NodeId,
     i: usize,
     n_pre: usize,
-    at: Span,
+    a: ast.NodeId,
+    shape: ct_for.Shape,
 ) Abort!void {
+    let at = node_span(ck, a)
+    let constant = match ck.ast.get(ct_for.unparen(ck, a)) {
+        Some(n) => if n.kind is Kind.Name(nm) { Some(nm.ident) } else { None },
+        None => None,
+    }
     say(ck, "cannot infer `")?
     say_param_name(ck, params, i)?
-    say(ck, "` from a literal")?
+    match constant {
+        Some(c) => {
+            say(ck, "` from the constant `")?
+            say_text(ck, state.sym_text(ck, c)?)?
+            say(ck, "`")?
+        },
+        None => say(ck, "` from a literal")?,
+    }
     let m = take(ck)?
-    say(ck, "a literal has no type of its own")?
+    match constant {
+        Some(_) => say(
+            ck,
+            "a constant with no written type is a `comptime_int`, which gives no type",
+        )?,
+        None => say(ck, "a literal has no type of its own")?,
+    }
     let l = take(ck)?
-    say_pass_explicitly(ck, params, i, n_pre)?
-    say(ck, ", or give the literal a type: `2 as u32` (decisions D-1833)")?
+    // D-2736: a constant is given a type where it is declared; a literal for `&T` is no reference
+    match constant {
+        Some(c) => {
+            say(ck, "give the constant a type: `const ")?
+            say_text(ck, state.sym_text(ck, c)?)?
+            say(ck, ": u32 = ..`, or ")?
+            say_pass_explicitly(ck, params, i, n_pre)?
+        },
+        None => if shape == ct_for.Shape.Ref and not is_reference_expr(ck, a) {
+            say(
+                ck,
+                "a literal is no reference: pass a reference to a typed value, `&x` with `let x: u32 = 3`, or ",
+            )?
+            say_pass_explicitly(ck, params, i, n_pre)?
+        } else {
+            say_pass_explicitly(ck, params, i, n_pre)?
+            say(ck, ", or give the literal a type: `2 as u32`")?
+        },
+    }
+    say(ck, " (decisions D-1833, D-2736)")?
     let hp = take(ck)?
     state.error_full(ck, "T065", m, Some(at), l, &[], &[], Some(hp))
+}
+
+/// `a` is written `&x` / `&mut x`.
+fn is_reference_expr(ck: &Checker, a: ast.NodeId) bool {
+    match ck.ast.get(ct_for.unparen(ck, a)) {
+        Some(n) => match n.kind {
+            Kind.Unary(u) => u.op == ast.Op.Ref or u.op == ast.Op.RefMut,
+            _ => false,
+        },
+        None => false,
+    }
 }
 
 /// The per-parameter texts of the call: canonical, shown, short, link and
@@ -997,9 +1100,24 @@ fn infer_runtime(
         for p in prechecked {
             if p.node.i == a.i { done = true }
         }
-        if not done { let _ = rc.expr_infer(ck, bc, a.i)? }
+        // a closure taking its parameter types from the failed call would only add a T064 (D-2730)
+        if not done and not closure_needs_expected(ck, a) { let _ = rc.expr_infer(ck, bc, a.i)? }
     }
     Ok()
+}
+
+/// `a` is a closure literal with a parameter whose type is left out.
+fn closure_needs_expected(ck: &Checker, a: ast.NodeId) bool {
+    let n = ck.ast.get(ct_for.unparen(ck, a)) ?? return false
+    let cl = match n.kind { Kind.Closure(c) => c, _ => return false }
+    for pn in ck.ast.list(cl.params) {
+        if ck.ast.get(pn) is Some(pnode) and
+            pnode.kind is Kind.Param(p) and
+            ast.param_type_left_out(&ck.ast, &p) {
+            return true
+        }
+    }
+    false
 }
 
 fn found_pre(prechecked: []Prechecked, a: ast.NodeId) ?ExprId {
@@ -1285,6 +1403,12 @@ fn call_in(
             } else {
                 variants.infer_unused_args(ck, bc, one)?
             }
+            ok = false
+            i = i +% 1
+            continue
+        }
+        if bound_ty is Some(bt) and is_closure_literal(ck, a) {
+            report_closure_for_bound(ck, pname, bt, node_span(ck, a))?
             ok = false
             i = i +% 1
             continue

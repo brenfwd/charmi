@@ -243,48 +243,90 @@ pub fn capture_expr(ck: &mut Checker, entry: u32, sp: Span) Abort!ExprId {
 
 /// The `fn` type a closure with `arity` parameters is checked against (D-1831): `expected` when it is a `fn(..)` type
 /// of that arity, else None (the closure's own types then stand alone, and a mismatch is reported where it is used).
-fn expected_signature(ck: &mut Checker, expected: ?TypeId, arity: u32) ?types.FnTy {
-    let t0 = expected ?? return None
-    let t = trycoalesce.option_payload(ck, t0) ?? t0  // `?fn(..)`: an optional callback
-    match ck.ts.kind(t) {
+fn expected_signature(ck: &mut Checker, exp_fn: ?TypeId, arity: u32) ?types.FnTy {
+    match ck.ts.kind(exp_fn?) {
         Ty.Fn(f) => if f.params.len == arity and not f.variadic { Some(f) } else { None },
         _ => None,
     }
 }
 
-/// T064: a closure parameter written without `: Type` where no `fn(..)` type of the closure's arity is expected.
+/// T064: a closure parameter written without `: Type` where no `fn(..)` type of the closure's arity is expected.  An
+/// expected `fn` type of another arity is one error for the whole parameter list, naming both arities (D-2731).
 fn report_param_not_inferred(
     ck: &mut Checker,
     p: ast.Param,
-    expected: ?TypeId,
+    params_span: Span,
+    exp_fn: ?TypeId,
     arity: u32,
 ) Abort!void {
-    let name = state.sym_text(ck, p.name)?
-    say(ck, "cannot infer the type of `")?
-    say_text(ck, name)?
-    let fn_expected = match expected {
-        Some(t) => if ck.ts.kind(t) is Ty.Fn(_) { Some(t) } else { None },
-        None => None,
-    }
-    match fn_expected {
+    match exp_fn {
         Some(t) => {
-            say(ck, "`: the expected type `")?
-            say_ty(ck, t)?
-            say(ck, "` does not take ")?
+            let want = match ck.ts.kind(t) {
+                Ty.Fn(f) => f.params.len,
+                _ => return Err(Abort.Internal),
+            }
+            say(ck, "this closure takes ")?
             say_count(ck, arity)?
+            say(ck, ", but the expected type `")?
+            say_ty(ck, t)?
+            say(ck, "` takes ")?
+            say_u64(ck, want as u64)?
+            let m = take(ck)?
+            say(ck, "expected ")?
+            say_count(ck, want)?
+            let l = take(ck)?
+            say(ck, "give the closure ")?
+            say_count(ck, want)?
+            say(ck, " to take their types from `")?
+            say_ty(ck, t)?
+            say(ck, "`, or write every parameter's type (decisions D-1831, D-2731)")?
+            let hp = take(ck)?
+            error_at(ck, "T064", m, params_span, l, &[], &[], Some(hp))
         },
-        None => say(ck, "`: this closure has no expected `fn` type")?,
+        None => {
+            let name = state.sym_text(ck, p.name)?
+            say(ck, "cannot infer the type of `")?
+            say_text(ck, name)?
+            say(ck, "`: this closure has no expected `fn` type")?
+            let m = take(ck)?
+            let l = label(ck, "type left out")?
+            say(ck, "write its type: `")?
+            say_text(ck, name)?
+            say(
+                ck,
+                ": Type`; a closure's parameter types may be left out only where a `fn(..)` type is expected, e.g. an argument to `sort_by` or a `let` with a `fn` type; for a closure passed as `f: F`, a bound on `F` gives one: `comptime F: fn(A, B) R` (decisions D-1831, D-2690)",
+            )?
+            let hp = take(ck)?
+            error_at(ck, "T064", m, p.name_span, l, &[], &[], Some(hp))
+        },
     }
-    let m = take(ck)?
-    let l = label(ck, "type left out")?
-    say(ck, "write its type: `")?
-    say_text(ck, name)?
-    say(
-        ck,
-        ": Type`; a closure's parameter types may be left out only where a `fn(..)` type is expected, e.g. an argument to `sort_by` or a `let` with a `fn` type; for a closure passed as `f: F`, a bound on `F` gives one: `comptime F: fn(A, B) R` (decisions D-1831, D-2690)",
-    )?
-    let hp = take(ck)?
-    error_at(ck, "T064", m, p.name_span, l, &[], &[], Some(hp))
+}
+
+/// The `fn` type a closure is expected to have: an optional callback's (`?fn(..)`), or the signature of another closure
+/// whose type is expected (a second argument typed by a closure bound, D-2733).
+fn expected_fn(ck: &mut Checker, expected: ?TypeId) Abort!?TypeId {
+    let t0 = expected ?? return Ok(None)
+    let t = trycoalesce.option_payload(ck, t0) ?? t0
+    if ck.ts.kind(t) is Ty.Fn(_) { return Ok(Some(t)) }
+    match ck.ts.closure_of(t) {
+        Some(info) => Ok(Some(coerce.closure_sig(ck, info.params, info.ret)?)),
+        None => Ok(None),
+    }
+}
+
+/// `t` is a closure type whose signature or captures failed (reported where they were).
+fn failed_closure(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.closure_of(t) {
+        Some(info) => info.has_error,
+        None => false,
+    }
+}
+
+/// The span from the first node of `ns` to the end of its last.
+fn list_span(ck: &mut Checker, ns: []ast.NodeId) ?Span {
+    let first = ck.ast.get(*ns.get(0)?)?.span
+    let last = ck.ast.get(*ns.get(ns.len -% 1)?)?.span
+    Some(Span { file: first.file, start: first.start, end: last.end, expansion: first.expansion })
 }
 
 /// "1 parameter" / "N parameters".
@@ -829,8 +871,15 @@ fn finish_closure(
     var pn_all = List(ast.NodeId).init(ck.alloc)
     errdefer pn_all.deinit()
     for x in ck.ast.list(cl.params) { pn_all.push(x)? }
-    let want = expected_signature(ck, expected, cl.params.len)
+    let exp_fn = expected_fn(ck, expected)?
+    let want = expected_signature(ck, exp_fn, cl.params.len)
     var not_inferred = false  // a T064 parameter: the result is an error too, so nothing cascades from the closure
+    // No T064 where the expected type is an error (reported where it came from), and one for an arity mismatch.
+    var t064_reported = match expected {
+        Some(t) => sema.core.is_err(t) or failed_closure(ck, t),
+        None => false,
+    }
+    let params_span = list_span(ck, pn_all.as_slice()) ?? esp
     var pi: u32 = 0
     for pn in pn_all.as_slice() {
         let index = pi
@@ -856,7 +905,10 @@ fn finish_closure(
             match want {
                 Some(f) => ck.ts.elem(f.params, index),
                 None => {
-                    report_param_not_inferred(ck, p, expected, cl.params.len)?
+                    if not t064_reported {
+                        report_param_not_inferred(ck, p, params_span, exp_fn, cl.params.len)?
+                        t064_reported = exp_fn.is_some()
+                    }
                     not_inferred = true
                     sema.core.ERR
                 },
@@ -907,6 +959,8 @@ fn finish_closure(
     pn_all.deinit()
     say_closure_type_name(ck, esp)?
     let tname = take(ck)?
+    let bound = bc.v.closure_bound
+    bc.v.closure_bound = None  // not the bound of a closure in this one's body
     var ret = match want {
         Some(f) => f.ret,  // a left-out result is the expected one (D-1831)
         None => types.VOID,
@@ -934,6 +988,12 @@ fn finish_closure(
         let _ = sema.layout_checks.check_type_size(ck, ret, Some(rsp))?
     }
     if not_inferred { ret = sema.core.ERR }
+    // A written result other than the expected one is reported at the closure's use (the bound or `fn` type it does not
+    // match): the body is not also checked against it (D-2732).
+    var body_ret = ret
+    if cl.ret.is_some() and own_set.is_none() and want is Some(f) and f.ret != ret {
+        body_ret = sema.core.ERR
+    }
     // The struct of the captures.
     var nb = List(u8).init(ck.alloc)
     errdefer nb.deinit()
@@ -1026,7 +1086,7 @@ fn finish_closure(
         plocals.push(pl)?
         pi = pi +% 1
     }
-    var has_error = failed.len > 0 or sema.core.is_err(ret)
+    var has_error = failed.len > 0 or sema.core.is_err(ret)  // a written result off the bound is reported at the use
     for pt in ptypes.as_slice() {
         if sema.core.is_err(pt) { has_error = true }
     }
@@ -1062,11 +1122,13 @@ fn finish_closure(
         cb.v.closure_expected_error = result_arg(ck, f.ret, 1)
     }
     let errors_before = ck.ds.error_count()
+    let first_diag = ck.ds.len()
     let r = closure_body(
         ck,
         bc,
         &mut cb,
         cl,
+        body_ret,
         esp,
         st,
         kind,
@@ -1089,7 +1151,49 @@ fn finish_closure(
         error_sets.end_closure_set(ck, os, body_errors)?
     }
     r?
+    if cl.ret.is_none() and want is Some(f) and not sema.core.is_err(f.ret) {
+        note_result_source(ck, first_diag, f.ret, exp_fn, bound)?
+    }
     mk_struct_lit(ck, st, esp, values)
+}
+
+/// A T001 in the body of a closure whose result is left out, against the result `ret` the expected type gave it (an
+/// `expected `ret`` label from diagnostic `first` on), notes where `ret` came from: the bound `F: fn(..) R` or the
+/// expected `fn` type (D-2732).
+fn note_result_source(
+    ck: &mut Checker,
+    first: u32,
+    ret: TypeId,
+    exp_fn: ?TypeId,
+    bound: ?Text,
+) Abort!void {
+    let from = exp_fn ?? return Ok()
+    say(ck, "expected `")?
+    say_ty(ck, ret)?
+    say(ck, "`")?
+    let want_label = take(ck)?
+    say(ck, "the closure's result type `")?
+    say_ty(ck, ret)?
+    match bound {
+        Some(name) => {
+            say(ck, "` is the one the bound `")?
+            say_text(ck, name)?
+            say(ck, ": ")?
+        },
+        None => say(ck, "` is the one the expected type `")?,
+    }
+    say_ty(ck, from)?
+    say(ck, "` gives; write `fn (..) T { .. }` for another")?
+    let note = take(ck)?
+    var i = first
+    while i < ck.ds.len() {
+        let id = ck.ds.item(i)
+        i = i +% 1
+        let d = ck.ds.get(id) ?? continue
+        if &d.code != "T001" or d.severity != diagnostics.Severity.Error { continue }
+        if ck.ds.get_text(d.label) == ck.ds.get_text(want_label) { ck.ds.add_note(id, note)? }
+    }
+    Ok()
 }
 
 /// The symbol of the next closure's call function, `<enclosing>.{closure#N}`,
@@ -1436,13 +1540,33 @@ fn report_set_not_fitting(
     e: TypeId,
     rsp: Span,
 ) Abort!void {
+    // Where each missing error came from (D-2737): `IoError.Closed` for a variant of an enum the closure's `?` or
+    // `Err(..)` took, and a secondary label at that `?` / `Err(..)` / `error.Bad`.
+    var sec = List(Label).init(ck.alloc)
+    errdefer sec.deinit()
     say(ck, "the closure can fail with ")?
     var k: usize = 0
     while k < missing.len {
         if k > 0 { say(ck, if k + 1 == missing.len { " and " } else { ", " })? }
-        say_variant(ck, missing[k].name, missing[k].payload)?
+        let src = variant_source(ck, set, missing[k].name)
+        let from = match src { Some(s) => s.ty, None => None }
+        say_variant_from(ck, from, missing[k].name, missing[k].payload)?
         k = k +% 1
     }
+    let m0 = take(ck)?
+    for v in missing {
+        let s = variant_source(ck, set, v.name) ?? continue
+        let at = state.span_of(ck, s.span) ?? continue
+        var dup = false
+        for x in sec.as_slice() {
+            if x.span.start == at.start and x.span.file == at.file { dup = true }
+        }
+        if dup { continue }
+        say_variant(ck, v.name, v.payload)?
+        say(ck, " comes from here")?
+        oom(sec.push(Label { span: at, message: take(ck)? }))?
+    }
+    say_text(ck, m0)?
     say(ck, ", which the expected error type `")?
     say_ty(ck, e)?
     say(ck, "` does not have")?
@@ -1498,14 +1622,41 @@ fn report_set_not_fitting(
         )?
     }
     let hp = take(ck)?
-    let r = error_at(ck, "T001", m, rsp, l, &[], notes.as_slice(), Some(hp))
+    let r = error_at(ck, "T001", m, rsp, l, sec.as_slice(), notes.as_slice(), Some(hp))
     notes.deinit()
+    sec.deinit()
     r
 }
 
-/// Appends `` `Name` `` or `` `Name(T)` ``.
-fn say_variant(ck: &mut Checker, name: Text, payload: ?TypeId) Abort!void {
+/// The one source of the inferred error set `set` that added the variant `name`: an `error.Name`, or an enum or set a
+/// `?` or `Err(..)` widened into it (D-2737); `None` when no source or several have it.
+fn variant_source(ck: &mut Checker, set: TypeId, name: Text) ?types.ErrorSource {
+    let es = ck.ts.error_set_of(set)?
+    let want = ck.ts.text(name)
+    var found: ?types.ErrorSource = None
+    for s in es.sources.as_slice() {
+        let hit = match s.kind {
+            types.SourceKind.Name => ck.ts.text(s.name) == want,
+            _ => match s.ty {
+                Some(t) => ck.ts.variant_index(t, want).is_some(),
+                None => false,
+            },
+        }
+        if hit {
+            if found.is_some() { return None }  // in two sources: neither is the one (D-1832 point 7 notes both)
+            found = Some(s)
+        }
+    }
+    found
+}
+
+/// `IoError.Closed(u8)`: a missing variant, qualified by the enum it came from when there is one (D-2737).
+fn say_variant_from(ck: &mut Checker, from: ?TypeId, name: Text, payload: ?TypeId) Abort!void {
     say(ck, "`")?
+    if from is Some(t) and ck.ts.enum_of(t).is_some() and not types.is_error_set(&ck.ts, t) {
+        say_ty(ck, t)?
+        say(ck, ".")?
+    }
     state.say_ts_text(ck, name)?
     if payload is Some(p) {
         say(ck, "(")?
@@ -1515,11 +1666,17 @@ fn say_variant(ck: &mut Checker, name: Text, payload: ?TypeId) Abort!void {
     say(ck, "`")
 }
 
+/// Appends `` `Name` `` or `` `Name(T)` ``.
+fn say_variant(ck: &mut Checker, name: Text, payload: ?TypeId) Abort!void {
+    say_variant_from(ck, None, name, payload)
+}
+
 fn closure_body(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     cb: &mut BodyChecker,
     cl: ast.Closure,
+    ret: TypeId,
     esp: Span,
     st: TypeId,
     kind: types.SelfKind,
@@ -1535,7 +1692,6 @@ fn closure_body(
     plocals: []hir.LocalId,
 ) Abort!void {
     let cfn = cb.v.hfn?
-    let ret = match ck.hir.func(cfn) { Some(f) => f.ret, None => return Err(Abort.Internal) }
     // A closure is a fn value, which may reach code without the enclosing
     // function's features: compiled with the build's (D-329).
     cb.v.dead_foreign = bc.v.dead_foreign
