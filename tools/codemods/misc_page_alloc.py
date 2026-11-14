@@ -16,6 +16,7 @@ OWNER_PARAMS = [
     (re.compile(r"\bh: &(?:mut )?Hir\b"), "h.alloc"),
     (re.compile(r"\bts: &(?:mut )?Types\b"), "ts.alloc"),
     (re.compile(r"\bhp: &(?:mut )?Pool\b"), "hp.alloc"),
+    (re.compile(r"\bw: &(?:mut )?Walker\b"), "w.alloc"),  # bindgen/walk.charmi: `Walker.alloc`
 ]
 ENV_PARAM = re.compile(r"\benv: &(?:mut )?(?:env\.)?Env\b")
 PROSE = re.compile(r"\x27[^\x27]*`[^`]*heap\.page\(\)|^\s*//|\"[^\"]*heap\.page\(\)[^\"]*\"")  # a comment or a string that names it
