@@ -1001,6 +1001,7 @@ pub fn check_stack_bounds(
     limit_how: []u8,
     ds: &mut Diagnostics,
     how: EntryKind,
+    report: ?&mut List(u8),
 ) Abort!i128 {
     var table = List(i128).init(alloc)
     defer table.deinit()
@@ -1011,7 +1012,7 @@ pub fn check_stack_bounds(
     defer sb_free(sb)
     sb.frames.extend_from_slice(table.as_slice())?
     compute_bounds(alloc, c, g, &mut sb, extra, ds)?
-    check_in(alloc, c, ts, g, &sb, table.as_slice(), entry, limit, limit_how, ds, how)
+    check_in(alloc, c, ts, g, &sb, table.as_slice(), entry, limit, limit_how, ds, how, report)
 }
 
 fn check_in(
@@ -1026,6 +1027,7 @@ fn check_in(
     limit_how: []u8,
     ds: &mut Diagnostics,
     how: EntryKind,
+    report: ?&mut List(u8),
 ) Abort!i128 {
     var i = entry
     var total = bound(sb, i).total +% LEAF_RESERVE
@@ -1054,7 +1056,8 @@ fn check_in(
     } else if how.thread_site.is_some() {
         total = total +% THREAD_ENTRY_FRAME +% thread_body_frames(alloc, c, g, table, i)?
     }
-    if not how.fiber and total <= limit { return Ok(total) }
+    let fits = not how.fiber and total <= limit
+    if fits and report.is_none() { return Ok(total) }
     // One step per component on the deepest path: its notes and the label
     // at the call that leaves it.
     var step_notes = List(Text).init(alloc)
@@ -1156,6 +1159,13 @@ fn check_in(
         }
     }
     step_start.push(step_notes.len().truncate(u32))?
+    match report {
+        Some(out) => {
+            write_report(c, g, sb, entry, total, step_notes.as_slice(), ds, out)?
+            if fits { return Ok(total) }
+        },
+        None => {},
+    }
     let nsteps = step_labels.len().truncate(u32)
     var notes = List(Text).init(alloc)
     defer notes.deinit()
@@ -1320,6 +1330,66 @@ fn check_in(
         }
     }
     Ok(total)
+}
+
+/// The number of largest frames `CHARMI_STACK_REPORT` lists.
+const REPORT_FRAMES: u32 = 60
+
+/// `CHARMI_STACK_REPORT`'s text (D-3230): the bound of `entry`, every note of
+/// its deepest path (none left out, each recursion's pieces included), then
+/// the program's `REPORT_FRAMES` largest frames.
+fn write_report(
+    c: &Cir,
+    g: &CallGraph,
+    sb: &StackBounds,
+    entry: u32,
+    total: i128,
+    notes: []Text,
+    ds: &mut Diagnostics,
+    out: &mut List(u8),
+) Abort!void {
+    let m = ds.mark()
+    ds.push("stack report: `")?
+    ds.push(c.bytes(func_of(c, g, entry)?.name))?
+    ds.push("` may need ")?
+    fmt_b(ds, total)?
+    ds.push(" on its deepest path:")?
+    let head = ds.since(m)
+    out.extend_from_slice(ds.get_text(head))?
+    out.extend_from_slice("\n")?
+    for t in notes {
+        out.extend_from_slice("  ")?
+        out.extend_from_slice(ds.get_text(t))?
+        out.extend_from_slice("\n")?
+    }
+    out.extend_from_slice("largest frames:\n")?
+    var listed = List(bool).init(ds.alloc())
+    defer listed.deinit()
+    fill_b(&mut listed, count(g))?
+    var k: u32 = 0
+    while k < REPORT_FRAMES {
+        var best: i64 = -1
+        var i: u32 = 0
+        while i < count(g) {
+            if not get_b(&listed, i) and
+                (best < 0 or frame(sb, g, i) > frame(sb, g, best.truncate(u32))) {
+                best = i as i64
+            }
+            i = i +% 1
+        }
+        if best < 0 { break }
+        let b = best.truncate(u32)
+        set_b(&mut listed, b, true)?
+        let m2 = ds.mark()
+        ds.push("  ")?
+        fmt_b(ds, frame(sb, g, b))?
+        ds.push("  `")?
+        ds.push(c.bytes(func_of(c, g, b)?.name))?
+        ds.push("`\n")?
+        out.extend_from_slice(ds.get_text(ds.since(m2)))?
+        k = k +% 1
+    }
+    Ok()
 }
 
 /// The steps of a path of `n` steps the notes show, in order, with -1

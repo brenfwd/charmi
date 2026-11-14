@@ -21,6 +21,8 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
   program for the host and checks its own commit's charmc (D-1952);
   `tools/wasm_seed.py --check` reproduces it while charmc/ and std/ are the
   seed's commit's; HEAD's seed entry point type-checks for wasm32-wasi (D-3220).
+* SeedStackTests (the `cross` stage): the static stack bound of charmc's wasm
+  entry point (P007) stays within STACK_BUDGET (D-3230).
 * WasmCorpusTests (the `cross` stage; the unit stage skips it with
   CHARMI_CROSS=skip): every tests/run program that does not keep itself off
   wasm (`// run-hosts:` without `wasm32` / `wasi`, D-1947) builds for
@@ -564,6 +566,36 @@ class SeedTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=scaled(1800))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("reproduced bit for bit", p.stdout)
+
+
+# The stack charmc's wasm entry point may need (P007's static bound, D-3230): the seed is linked with
+# tools/wasm_seed.py's larger `--main-stack`, so a regrowth fails here first and the seed keeps its margin.  The
+# bound was 584 MiB on 8e1586f2 and 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
+# in one component, each counted at its own max_depth).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
+# src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
+# recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending D-3230.
+STACK_BUDGET = "400M"
+
+
+class SeedStackTests(unittest.TestCase):
+    """charmc's wasm entry point fits STACK_BUDGET (D-3230)."""
+
+    @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
+    def test_wasm_entry_stack_fits_the_budget(self):
+        # A count, not a time: P007's bound of `charmi:env_start` against STACK_BUDGET.  The bound needs LLVM's frame
+        # sizes, so this is the seed's whole -O2 build (about 6 min, 3 GB): the cross stage, not the unit stage.
+        need_sdk(self)
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import wasm_seed  # noqa: E402
+        flags = list(wasm_seed.FLAGS)
+        flags[flags.index("--main-stack") + 1] = STACK_BUDGET
+        env = dict(os.environ, CHARMI_NO_CACHE="1", CHARMI_STACK_REPORT="1")
+        with tempfile.TemporaryDirectory() as tmp:
+            r = charmc(flags + ["-o", os.path.join(tmp, "charmc.wasm")], cwd=os.path.join(REPO, "charmc"), env=env,
+                       timeout=1800)
+        self.assertNotIn("P007", r.stdout + r.stderr, r.stderr[-6000:])
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+        self.assertIn("stack report: `charmi:env_start` may need", r.stderr)
 
 
 def run_seed(seed: str, args: list[str], cwd: str, dirs: list[str], timeout: float) -> subprocess.CompletedProcess:
