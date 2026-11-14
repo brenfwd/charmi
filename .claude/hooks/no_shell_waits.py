@@ -91,6 +91,8 @@ def holds_the_turn(tool_input: dict) -> bool:
 
 TRANSCRIPT_TAIL = 600_000
 RECENT_SECONDS = 120
+LOOKUP_ATTEMPTS = 25
+LOOKUP_PAUSE = 0.1
 
 
 def transcript_candidates(payload: dict) -> list[str]:
@@ -107,8 +109,24 @@ def transcript_candidates(payload: dict) -> list[str]:
     return found
 
 
-def called_tool(payload: dict) -> str:
+def called_tool(payload: dict, pause=None) -> str:
     """The tool the model actually called, read from the transcript by the call's id ("" when not found).
+
+    The harness may run the hook a moment before it writes the call to the transcript (seen 2026-11-14: the first
+    call of a message was not there yet, a later one was), so a call that is not found is looked for again, up to
+    LOOKUP_ATTEMPTS times with LOOKUP_PAUSE seconds between; any call that is found, Bash included, ends the wait.
+    """
+    for attempt in range(LOOKUP_ATTEMPTS):
+        if attempt:
+            (pause or time.sleep)(LOOKUP_PAUSE)
+        name = recorded_tool(payload)
+        if name:
+            return name
+    return ""
+
+
+def recorded_tool(payload: dict) -> str:
+    """One look for the call in the transcripts: its tool name, or "" when it is not recorded (yet).
 
     The harness runs this Bash hook for the Monitor tool too and describes the call as Bash with only `command`
     and `description` (captured 2026-11-14), which is exactly a foreground Bash call.  The transcript already holds
