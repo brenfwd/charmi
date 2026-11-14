@@ -24,6 +24,7 @@ import resolve
 import sema.aggregates
 import sema.annotations
 import sema.body.BodyChecker
+import sema.body.IndexLog
 import sema.builtins
 import sema.calls
 import sema.closures
@@ -239,7 +240,7 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
     if annotations.row_annotation_call(ck, bc, e, c.base, c.name)? is Some(h) {
         return Ok(h)  // `f.annotation(A)` on a `T.fields` row (D-1760)
     }
-    let recv = coerce.check_expr(ck, bc, c.base, None)?
+    let recv = check_receiver(ck, bc, c.base)?
     let rty = coerce.hty(ck, recv)
     if core.is_err(rty) { return give_up(ck, bc, c.args, c.span) }
     if rty == types.NEVER {
@@ -566,13 +567,8 @@ pub fn check_method_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
     let kind = kbuf.slice(0, klen)?
     var mrecv = recv
     let base = ast.NodeId { i: c.base }
-    if kind == "mut" and list_element(ck, cur) and vectors.readable_twice(ck, base)? {
-        // `rows[i].push(x)`: the receiver is checked again with its index
-        // marked, so the list is borrowed `as_mut_slice()` (D-2632).
-        let saved = aggregates.mark_mut_index(ck, bc, base)
-        let again = coerce.check_expr(ck, bc, c.base, None)
-        aggregates.unmark_mut_index(bc, saved)
-        mrecv = again?
+    if kind == "mut" and list_element(ck, cur) and vectors.indexed_place_path(ck, base)? {
+        mrecv = recheck_element_receiver(ck, bc, base, c.name, c.base_span)?
         cur = calls.auto_deref(ck, mrecv)?
     }
     let receiver = adjust_receiver(ck, bc, mrecv, cur, st, kind, c.base_span, c.name)?
@@ -864,14 +860,21 @@ pub fn t006_borrow(
     sp: Span,
     reason: Text,
 ) Abort!void {
+    // `xs[0].bump()` borrows `xs` through an implied `as_mut_slice()`:
+    // the error names the method written (D-2632).
+    let element_method = match bc.v.element_method {
+        Some(em) => if text_is(ck, method, "as_mut_slice") { Some(em) } else { None },
+        None => None,
+    }
+    let (shown, at) = element_method ?? (method, sp)
     say(ck, "cannot borrow `")?
     paths.path_str(ck, cur)?
     say(ck, "` as mutable for method `")?
-    say_text(ck, method)?
-    say(ck, "`")?
+    say_text(ck, shown)?
+    say(ck, if element_method.is_some() { "` on its element" } else { "`" })?
     let m = take(ck)?
     let hp = mutability_help(ck, bc, cur)?
-    report(ck, "T006", m, sp, reason, Some(hp))
+    report(ck, "T006", m, at, reason, Some(hp))
 }
 
 pub fn report_linear_temp_borrow(ck: &mut Checker, h: ExprId) Abort!void {
@@ -997,6 +1000,45 @@ pub fn foreign_linear_struct(ck: &mut Checker, t: TypeId) Abort!bool {
     if ck.ts.struct_of(t).is_none() { return Ok(false) }
     if not types.is_linear(&mut ck.ts, t)? { return Ok(false) }
     foreign(ck, t)
+}
+
+/// A method call's receiver.  One that may be a `List` element reached by an
+/// index with an effect (`xs[xs.len() - 1]`) records its checked indexes,
+/// so that `recheck_element_receiver` checks them only once (D-2632).
+fn check_receiver(ck: &mut Checker, bc: &mut BodyChecker, base: NodeId) Abort!ExprId {
+    let n = ast.NodeId { i: base }
+    if vectors.readable_twice(ck, n)? or not vectors.indexed_place_path(ck, n)? {
+        return coerce.check_expr(ck, bc, base, None)
+    }
+    let saved = bc.v.index_log_mode
+    bc.v.index_log_mode = IndexLog.Record
+    let r = coerce.check_expr(ck, bc, base, None)
+    bc.v.index_log_mode = saved
+    r
+}
+
+/// `rows[i].push(x)`, `xs[xs.len() - 1].bump()`: the receiver of a `&mut
+/// self` method on a `List` element is checked again with its index
+/// marked, so the list is borrowed `as_mut_slice()` (D-2632).  Its indexes
+/// are the ones `check_receiver` checked, not checked twice; a T006 of the
+/// implied borrow names `method`.
+fn recheck_element_receiver(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    base: ast.NodeId,
+    method: Text,
+    sp: Span,
+) Abort!ExprId {
+    let saved_mark = aggregates.mark_mut_index(ck, bc, base)
+    let saved_mode = bc.v.index_log_mode
+    let saved_method = bc.v.element_method
+    bc.v.index_log_mode = IndexLog.Reuse
+    bc.v.element_method = Some((method, sp))
+    let again = coerce.check_expr(ck, bc, base.i, None)
+    bc.v.element_method = saved_method
+    bc.v.index_log_mode = saved_mode
+    aggregates.unmark_mut_index(bc, saved_mark)
+    again
 }
 
 /// `h` is an element of a `List` (D-1731), or a field of one: `rows[i]`,

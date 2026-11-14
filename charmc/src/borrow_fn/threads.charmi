@@ -34,6 +34,7 @@ import borrow_fn.op_place
 import borrow_fn.operand_loans
 import borrow_fn.otype
 import borrow_fn.ptype
+import borrow_fn.reserves
 import borrow_fn.returns.check_escaping_temps
 import borrow_fn.returns.check_returned_borrows
 import borrow_fn.sadd
@@ -60,6 +61,7 @@ import diagnostics.Text
 import ids.TypeId
 import linearity
 import std.collections.List
+import std.mem
 import types
 import types.Ty
 import types.Types
@@ -517,6 +519,57 @@ fn check_access(
     Ok()
 }
 
+/// Why `rows[i].add(rows[i].n)` conflicts (D-2632).
+const ELEMENT_BORROW_NOTE: []u8 =
+    "a `&mut self` method on a `List` element borrows the list mutably (`as_mut_slice()`) before its arguments run, and that borrow is not two-phase: an argument that grows or clears the list would move the element (decisions D-2632)"
+
+/// `l` is the `&mut` borrow of a list by the `as_mut_slice()` call that a
+/// written element or a `&mut self` method on one implies (D-1731, D-2632):
+/// a two-phase receiver borrow whose call has the borrow's own span, which
+/// a call written `xs.as_mut_slice()` does not.
+fn implied_element_borrow(k: &Fc, c: &Cir, l: Loan) Abort!bool {
+    if not l.two_phase or l.origin == NONE { return Ok(false) }
+    let ls = l.span ?? return Ok(false)
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            let call = match inst {
+                Inst.Call(x) => x,
+                _ => continue,
+            }
+            if not passes_temp(c, &call, l.origin) { continue }
+            let cs = call.span ?? return Ok(false)
+            let name = match call.callee {
+                Callee.Fn(f) => (c.func(f) ?? return Ok(false)).name,
+                _ => return Ok(false),
+            }
+            let nb = c.bytes(name)
+            return Ok(
+                cs.same(&ls) and
+                    mem.starts_with(u8, nb, "std.collections.List(") and
+                    mem.ends_with(u8, nb, ".as_mut_slice"),
+            )
+        }
+    }
+    Ok(false)
+}
+
+/// The `&mut` loans of `loans`, appended to `out`.
+fn mutable_loans(k: &Fc, loans: []LoanId, out: &mut List(LoanId)) Abort!void {
+    for lid in loans {
+        if (loan(k, lid)?).mut_ { out.push(lid)? }
+    }
+    Ok()
+}
+
+/// `call` moves the whole local `t` in as an argument.
+fn passes_temp(c: &Cir, call: &cir.Call, t: u32) bool {
+    for a in c.op_list(call.args) {
+        if a is Operand.Move(p) and p.proj.len == 0 and p.local.raw() == t { return true }
+    }
+    false
+}
+
 fn report_conflict(
     k: &mut Fc,
     c: &Cir,
@@ -575,8 +628,12 @@ fn report_conflict(
     if code == "L008" {
         help = Some(ds.text("end every use of the borrow before consuming the value")?)
     }
+    let element = implied_element_borrow(k, c, l)?
+    if element {
+        help = Some(ds.text("read what the arguments need into a `let` before the call")?)
+    }
     let lt = ds.text(label)?
-    let note = ds.text("the borrow is used later")?
+    let note = ds.text(if element { ELEMENT_BORROW_NOTE } else { "the borrow is used later" })?
     if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) {
         let notes = [note, kn]
         return error(
@@ -897,8 +954,12 @@ fn drop_by_origin(k: &Fc, loans: &mut List(LoanId), temps: []u32) Abort!void {
 
 /// A call consuming the temporary of a reserved `&mut` argument borrow
 /// activates it (D-048, D-2630).  The call activates all its argument
-/// borrows at once, so none of them counts as reserved; each pair of them
-/// is checked once, at the later argument.
+/// borrows at once, so none of them counts as reserved.  Each pair of them
+/// is checked once, when the `&mut` is activated: two `&mut` arguments at
+/// the later one (`f(&mut s, &mut s)`), a `&mut` and a shared borrow at the
+/// `&mut`, whichever comes first (`f(&mut s, &s.n)` is reported at
+/// `&mut s`).  A borrow still live from before the reservation
+/// (`let p = &s; f(&mut s, p.k)`) is checked here too (D-2633).
 fn check_activation(
     k: &mut Fc,
     c: &Cir,
@@ -1011,7 +1072,28 @@ fn check_inst_in(
         Inst.Assign(a) => {
             loans_of(h, before, NONE, li)?
             reserved_loans(k, h, before, NONE, li.as_slice(), ri)?
-            check_rvalue(k, c, ts, ds, &a.value, li.as_slice(), span, ri.as_slice())?
+            if reserves(&a) and a.value is Rvalue.Ref(r) {
+                // A reserved `&mut` only reads the place until the call
+                // activates it: a live `&mut` conflicts now, a shared borrow
+                // only if it is still live at the call (`let p = &s;
+                // f(&mut s, p.k)`, D-2633).
+                var muts = List(LoanId).init(k.alloc)
+                defer muts.deinit()
+                mutable_loans(k, li.as_slice(), &mut muts)?
+                check_access(
+                    k,
+                    c,
+                    ts,
+                    ds,
+                    r.place,
+                    borrow.BORROW_MUT,
+                    muts.as_slice(),
+                    span,
+                    ri.as_slice(),
+                )?
+            } else {
+                check_rvalue(k, c, ts, ds, &a.value, li.as_slice(), span, ri.as_slice())?
+            }
             check_dest(k, c, ts, ds, h, a.dest, after, span, li, ri)
         },
         Inst.Call(call) => {
