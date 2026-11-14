@@ -370,8 +370,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### Flow facts follow-ups (phase 11n, 2026-11-11; D-1730..D-1732)
 - 11n-c (D-1733): done: `x as usize` after `x >= 0` (a P008 obligation, sema T012 only for narrowing and negative
   literals), `try_from` keeping its input's facts (a test), `xs.indices()` (decided against: `0..xs.len()` is proven).
-- A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check
-  (FF3, D-2760..D-2769): needs per-function sema error tracking and a lowering that skips errored bodies.
 - `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P005 (the slice form is proven): the second test's
   length is a call result whose equality with `xs.len` is dropped at the `and`'s join, while its pred keeps the fact.
 
