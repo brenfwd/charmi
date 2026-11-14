@@ -199,11 +199,11 @@ def text_offset(text: str, position: dict, starts: list[int]) -> int:
 def apply_text_edits(text: str, edits: list[dict]) -> str:
     """`text` with LSP TextEdits applied (positions in UTF-16 units, all relative to the original text)."""
     starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
-    spans = sorted((text_offset(text, e["range"]["start"], starts), text_offset(text, e["range"]["end"], starts),
-                    e["newText"]) for e in edits)
+    spans = sorted(((text_offset(text, e["range"]["start"], starts), text_offset(text, e["range"]["end"], starts),
+                     e["newText"]) for e in edits), key=lambda s: s[:2])  # stable: same-position inserts keep their order
     out, last = [], 0
     for begin, end, new in spans:
-        if begin < last:
+        if end < begin or begin < last:
             raise ValueError("overlapping text edits")
         out += [text[last:begin], new]
         last = end

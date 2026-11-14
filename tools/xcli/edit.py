@@ -122,11 +122,15 @@ def locate(text: str, old: str, where: str, expect: int | None = 1, hint: str = 
     raise EditError(f"{where}: OLD occurs {len(offsets)} times, expected {expect}")
 
 
+def match_eol(text: str, snippet: str) -> str:
+    """SNIPPET with the line ends of TEXT (CRLF when TEXT has any)."""
+    return snippet.replace("\r\n", "\n").replace("\n", "\r\n") if "\r\n" in text else snippet
+
+
 def replace_literal(text: str, old: str, new: str, where: str, expect: int | None = 1,
                     hint: str = "add context to make it unique, or use -a") -> tuple[str, int, int]:
     """TEXT with OLD replaced by NEW (CRLF kept); returns (text, line of the first replacement, count)."""
-    if "\r\n" in text:
-        old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
+    old, new = (match_eol(text, s) for s in (old, new))
     offsets = locate(text, old, where, expect, hint)
     return text.replace(old, new), text.count("\n", 0, offsets[0]) + 1, len(offsets)
 
@@ -173,12 +177,13 @@ def commit(files: dict[str, str]) -> None:
         for path, text in files.items():
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmps.append((prepare_write(path, text), path))
+        for tmp, path in tmps:
+            os.replace(tmp, path)
     except BaseException:
         for tmp, _ in tmps:
-            os.unlink(tmp)
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         raise
-    for tmp, path in tmps:
-        os.replace(tmp, path)
 
 
 def run(argv: list[str], stdin) -> list[str]:

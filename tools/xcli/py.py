@@ -101,6 +101,7 @@ def diff_lines(changes: dict[str, str]) -> list[str]:
 
 def execute(source: str, name: str, args: list[str], out: Output) -> BaseException | None:
     """Run the script against the fresh session; the exception that ended it, if any."""
+    pyprelude.SESSION.print = out.print
     glob = pyprelude.namespace() | {"__name__": "__main__", "ARGS": args, "print": out.print}
     try:
         exec(compile(source, name, "exec"), glob)
@@ -119,7 +120,7 @@ def run_script(source: str, name: str, args: list[str], dry: bool, check: bool) 
         changes = pyprelude.changed()
         if failure is None and not dry:
             edit.commit(changes)
-    except OSError as e:  # the commit itself failed
+    except Exception as e:  # the commit itself failed (an unwritable path, text that is not UTF-8)
         failure = e
     finally:
         session.close()
@@ -136,7 +137,7 @@ def run_script(source: str, name: str, args: list[str], dry: bool, check: bool) 
     if check and changes:
         from xcli import lsp
 
-        targets = [os.path.relpath(p, ROOT) for p in changes if p.endswith(".charmi") and os.path.exists(p)]
+        targets = [os.path.relpath(p, pyprelude.ROOT) for p in changes if p.endswith(".charmi") and os.path.exists(p)]
         return lsp.check_files(targets) if targets else 0
     return 0
 
@@ -150,7 +151,10 @@ def main(cmd: str, argv: list[str]) -> int:
     if argv and argv[0] in ("-h", "--help"):
         sys.stdout.write(pyprelude.help_text(EXAMPLE))
         return 0
-    if argv and argv[0].endswith(".py") and os.path.isfile(argv[0]):
+    if argv and argv[0].endswith(".py") and not os.path.isfile(argv[0]):
+        print(f"x py: no such script: {argv[0]}", file=sys.stderr)
+        return 2
+    if argv and argv[0].endswith(".py"):
         with open(argv[0], encoding="utf-8") as f:
             source, name = f.read(), argv[0]
         return run_script(source, name, argv[1:], dry, check)

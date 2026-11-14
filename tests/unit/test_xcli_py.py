@@ -144,6 +144,24 @@ class EditHelperTests(PyTestCase):
         self.put("dup.txt", "q\nq\n")
         self.fails(f'insert_before("{self.path("dup.txt")}", "q", "x")', "OLD occurs 2 times")
 
+    def test_an_anchor_ending_in_a_newline_inserts_right_after_its_line(self):
+        a = self.put("a.txt", "a\r\nfoo\r\nb\r\n")
+        self.assertEqual(self.run_py(f'insert_after("{a}", "foo\\n", "X")')[0], 0)
+        self.assertEqual(self.disk("a.txt"), "a\r\nfoo\r\nX\r\nb\r\n")
+
+    def test_uses_honours_whole_words_in_staged_text_and_show_is_capped(self):
+        a = self.put("a.charmi", "foobar\nfoo x\n")
+        code, text = self.run_py(f'write("{a}", "foobar\\nfoo y\\n")\nshow(uses("foo", "{self.rel}"))\nshow(list(range(100)))')
+        self.assertEqual(code, 0, text)
+        self.assertIn("('%s', 2, 'foo y')" % a, text)
+        self.assertNotIn("foobar", text)
+        self.assertIn("more lines in build/q/", text)
+        self.addCleanup(lambda: [os.unlink(os.path.join(ROOT, l.split(" in ")[1].rstrip(")"))) for l in text.splitlines() if "more lines in" in l])
+
+    def test_a_failing_commit_is_one_line_and_leaves_no_temp_files(self):
+        self.fails(f'write("{self.path("a.txt")}", "\\udc80")', "nothing written")
+        self.assertEqual(os.listdir(self.dir), [])
+
     def test_replace_lines(self):
         a = self.put("a.txt", "a\r\nb\r\nc\r\n")
         self.assertEqual(self.run_py(f'replace_lines("{a}", 2, 3, "B\\nC", expect="b\\nc")')[0], 0)
@@ -198,6 +216,9 @@ class TextEditTests(unittest.TestCase):
     def test_edits_are_relative_to_the_original_text_and_crlf_is_kept(self):
         out = self.edit("ab\r\ncd\r\n", (1, 0, 1, 1, "X"), (0, 1, 0, 2, "Y"), (2, 0, 2, 0, "end"))
         self.assertEqual(out, "aY\r\nXd\r\nend")
+
+    def test_same_position_inserts_keep_array_order(self):
+        self.assertEqual(self.edit("abc", (0, 1, 0, 1, "Z"), (0, 1, 0, 1, "A")), "aZAbc")
 
     def test_overlapping_edits_are_refused(self):
         with self.assertRaises(ValueError):

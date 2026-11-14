@@ -7,11 +7,14 @@ text; `py.py` writes the files only when the script ends without an exception.  
 
 from __future__ import annotations
 
+import difflib
+import fnmatch
 import glob as globmod
 import os
 import pprint
 import re
 import subprocess
+import urllib.parse
 
 from xcli import edit, lsp as lspq, nav, scope
 from xcli.common import ROOT as _ROOT, entries_of
@@ -38,6 +41,7 @@ class Session:
         self.staged: dict[str, str] = {}
         self.original: dict[str, str | None] = {}  # None: the file did not exist
         self.servers: dict[str, lspq.Server] = {}
+        self.print = print  # the script's capped print, set by py.execute
         self.request_logs: list[str] = []  # the server's log messages during the latest `ask`
 
     def close(self) -> None:
@@ -108,7 +112,7 @@ def read(p: str) -> str:
 
 @api("lines(p) -> [str]", "its lines, without line ends")
 def lines(p: str) -> list[str]:
-    return read(p).splitlines()
+    return [ln.removesuffix("\r") for ln in read(p).removesuffix("\n").split("\n")]
 
 
 @api("write(p, text)", "stage a whole file (creates it when new)")
@@ -161,8 +165,9 @@ def insert_lines(p: str, anchor: str, new: str, after: bool) -> None:
     """Whole lines `new` before or after the one line that holds `anchor` (found once, as by `sub`)."""
     path = absolute(p)
     text = staged_text(path)
+    anchor = edit.match_eol(text, anchor)
     offset = edit.locate(text, anchor, p, 1, "add context to make it unique")[0]
-    row = text.count("\n", 0, offset + (len(anchor) if after else 0))
+    row = text.count("\n", 0, offset + (max(len(anchor.rstrip("\r\n")), 1) if after else 0))
     body, eol = split_lines(text)
     at = row + 1 if after else row
     body[at:at] = new.removesuffix("\n").replace("\r\n", "\n").split("\n")
@@ -206,7 +211,7 @@ def sub_all(paths, old: str, new: str) -> dict[str, int]:
     done: dict[str, int] = {}
     for p in paths:
         path = absolute(p)
-        if old in staged_text(path):
+        if edit.match_eol(staged_text(path), old) in staged_text(path):
             done[p] = sub(p, old, new, None)
     if not done:
         raise EditError(f"sub_all: OLD not found in any of the {len(paths)} files")
@@ -217,10 +222,9 @@ def sub_all(paths, old: str, new: str) -> dict[str, int]:
 
 def find_decl(p: str, name: str):
     text = read(p)
-    entries = [e for e in entries_of(p, text.splitlines(), consts=True) if e.name == name]
+    entries = [e for e in entries_of(p, lines(p), consts=True) if e.name == name]
     if not entries:
-        known = sorted({e.name for e in entries_of(p, text.splitlines(), consts=True) if e.name})
-        import difflib
+        known = sorted({e.name for e in entries_of(p, lines(p), consts=True) if e.name})
         near = difflib.get_close_matches(name, known, n=3)
         raise EditError(f"{p}: no declaration `{name}`" + (f" (closest: {', '.join(near)})" if near else ""))
     if len(entries) > 1:
@@ -252,14 +256,16 @@ def insert_after_decl(p: str, name: str, text: str) -> None:
 # --- search (data, nothing printed; staged text is searched too) ----------------------------------------------------
 
 def in_paths(rel: str, paths) -> bool:
-    return not paths or any(rel == p or rel.startswith(p.rstrip("/") + "/") for p in paths)
+    return not paths or any(rel == p or rel.startswith(p.rstrip("/") + "/") or fnmatch.fnmatch(rel, p) or
+                            fnmatch.fnmatch(os.path.basename(rel), p) for p in paths)
 
 
 def search(flags: list[str], pattern: str, paths: list[str]) -> list[tuple[str, int, str]]:
     staged = {display(p): t for p, t in SESSION.staged.items()}
     hits = [(f, n, t) for f, rows in nav.git_grep_hits(flags, pattern, paths or ["."]).items() if f not in staged
             for n, t in rows]
-    regex = re.compile(re.escape(pattern) if "-F" in flags else pattern, re.I if "-i" in flags else 0)
+    body = re.escape(pattern) if "-F" in flags else pattern
+    regex = re.compile(rf"(?<!\w)(?:{body})(?!\w)" if "-w" in flags else body, re.I if "-i" in flags else 0)
     for rel, text in staged.items():
         if in_paths(rel, paths):
             hits += [(rel, n, t) for n, t in enumerate(text.split("\n"), 1) if regex.search(t)]
@@ -344,7 +350,7 @@ def hover(p: str, line: int, word) -> list[str]:
 
 
 def locations(found) -> list[tuple[str, int, int]]:
-    return [(display(loc["uri"].removeprefix("file://")), loc["range"]["start"]["line"] + 1,
+    return [(display(path_of_uri(loc["uri"])), loc["range"]["start"]["line"] + 1,
              loc["range"]["start"]["character"] + 1) for loc in found or []]
 
 
@@ -371,13 +377,24 @@ def diagnostics(*paths: str) -> list[str]:
     return out
 
 
+def path_of_uri(uri: str) -> str:
+    return os.path.realpath(urllib.parse.unquote(uri.removeprefix("file://")))
+
+
 def apply_workspace_edit(workspace_edit: dict) -> None:
-    per_uri = dict(workspace_edit.get("changes") or {})
+    """Stage a WorkspaceEdit: every file's new text is computed first, so a bad edit stages nothing."""
+    per_uri = {u: list(e) for u, e in (workspace_edit.get("changes") or {}).items()}
     for change in workspace_edit.get("documentChanges") or []:
         per_uri.setdefault(change["textDocument"]["uri"], []).extend(change["edits"])
+    new_texts = {}
     for uri, edits in per_uri.items():
-        path = uri.removeprefix("file://")
-        stage(path, lspq.apply_text_edits(staged_text(path), edits))
+        path = path_of_uri(uri)
+        try:
+            new_texts[path] = lspq.apply_text_edits(staged_text(path), edits)
+        except ValueError as e:
+            raise EditError(f"{display(path)}: {e}")
+    for path, text in new_texts.items():
+        stage(path, text)
 
 
 @api("fix(p, line, title=None)", "apply the quick fix on a line whose title contains `title` (the only one if None)")
@@ -432,7 +449,7 @@ def rename(p: str, line: int, old: str, new: str) -> dict[str, int]:
         raise EditError(f"{p}:{line}: no references to `{old}` found")
     per_file: dict[str, list[dict]] = {}
     for loc in result:
-        target = loc["uri"].removeprefix("file://")
+        target = path_of_uri(loc["uri"])
         text = staged_text(target)
         span = loc["range"]
         starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
@@ -440,8 +457,9 @@ def rename(p: str, line: int, old: str, new: str) -> dict[str, int]:
         if text[begin:end] != old:
             raise EditError(f"rename `{old}` refused: {display(target)}:{span['start']['line'] + 1} holds "
                             f"`{text[begin:end]}` there, a macro-generated name")
-        per_file.setdefault(target, []).append({"range": span, "newText": new})
-    apply_workspace_edit({"changes": {"file://" + t: edits for t, edits in per_file.items()}})
+        if not any(e["range"] == span for e in per_file.get(target, [])):  # a server may list a reference twice
+            per_file.setdefault(target, []).append({"range": span, "newText": new})
+    apply_workspace_edit({"changes": {"file://" + urllib.parse.quote(t): edits for t, edits in per_file.items()}})
     return {display(t): len(edits) for t, edits in per_file.items()}
 
 
@@ -456,7 +474,7 @@ def sh(cmd: str) -> tuple[int, str]:
 
 @api("show(x)", "print any value (pformat), capped like print: 60 lines, the rest in a build/q log")
 def show(value) -> None:
-    print(value if isinstance(value, str) else pprint.pformat(value, width=110))
+    SESSION.print(value if isinstance(value, str) else pprint.pformat(value, width=110))
 
 
 def namespace() -> dict:
@@ -469,6 +487,7 @@ def help_text(example: str) -> str:
         "usage: ./x py [--dry] [-c|--check] 'CODE' | FILE.py [ARGS...] | (CODE on stdin)",
         "Python with checked edits, one transaction: files are written only if the whole script succeeds;",
         "an exception prints one line (script line + message), exits 1 and writes nothing.  Writes outside the",
-        "worktree are refused.  --dry: print the diff, write nothing.  -c: then check every changed .charmi.",
+        "worktree are refused (by the helpers: `sh` and `os` act on the disk at once, also under --dry).  --dry: print the diff,",
+        "write nothing.  -c: then check every changed .charmi.  `word` arguments name the first whole-word match on the line.",
         "Globals: ARGS (the script's arguments), re, os, EditError, ROOT, and:", *rows, "", "Example:", example,
     ]) + "\n"
