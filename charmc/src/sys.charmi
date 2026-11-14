@@ -346,11 +346,80 @@ pub fn euid() u32 {
     unsafe { geteuid() }
 }
 
-/// This process's id (0 under WASI, which has no processes: D-1949).
+/// This process's id.  WASI has no processes (D-1949): there it is a random
+/// positive number drawn on the first call and kept for the process (D-2555),
+/// so the temporary and scratch names made unique by it differ between two
+/// compiles that share a directory.
 pub fn pid() i32 {
-    comptime if target.is_wasi() { return 0 }
+    comptime if target.is_wasi() { return process_token() }
     // SAFETY: getpid has no preconditions.
     unsafe { getpid() }
+}
+
+/// Whether `pid_exists` can answer: false under WASI, where `pid` is a token
+/// no other process can look up.
+pub fn can_query_processes() bool { not target.is_wasi() }
+
+extern "c" {
+    @stack_hint(1024)
+    fn getenv(name: *u8) ?*u8
+    @stack_hint(4096)
+    fn setenv(name: *u8, value: *u8, overwrite: i32) i32
+    @stack_hint(1024)
+    fn getentropy(buf: *mut u8, n: usize) i32
+}
+
+/// Where `process_token` keeps its number for the rest of the process: the
+/// process's own environment (charmc has no mutable globals).
+const TOKEN_VAR: []u8 = "CHARMI_PROCESS_TOKEN\x00"
+/// The largest token (tokens are positive `i32`s).
+const TOKEN_MASK: u32 = 0x3fffffff
+/// A token's decimal digits (TOKEN_MASK has 10).
+const TOKEN_DIGITS: usize = 10
+
+/// A random positive number, the same for every call in one process.
+fn process_token() i32 {
+    // SAFETY: TOKEN_VAR is NUL-terminated.
+    if unsafe { getenv(TOKEN_VAR.ptr) } is Some(p) {
+        var n: u32 = 0
+        var k: usize = 0
+        loop {
+            // SAFETY: `p` is a NUL-terminated string that getenv returned; `k` stops at its NUL.
+            let c = unsafe { p.add(k).read() }
+            if c < 48 or c > 57 or k >= TOKEN_DIGITS { break }
+            n = n *% 10 +% ((c - 48) as u32)
+            k += 1
+        }
+        if n > 0 { return i32.try_from(n & TOKEN_MASK) ?? 1 }
+    }
+    var raw = List(u8).init(heap.page())
+    defer raw.deinit()
+    let drawn = raw.resize(4, 0).is_ok() and
+        // SAFETY: `raw` holds 4 writable bytes.
+        unsafe { getentropy(raw.as_mut_slice().ptr, 4) } ==
+            0
+    var n: u32 = 0
+    if drawn {
+        for b in raw.as_slice() { n = (n << 8) | (b as u32) }
+    }
+    n = n & TOKEN_MASK
+    if n == 0 { n = 1 }
+    // The decimal digits, zero-padded to TOKEN_DIGITS, then the NUL.
+    var text = List(u8).init(heap.page())
+    defer text.deinit()
+    if text.resize(TOKEN_DIGITS +% 1, 0).is_ok() {
+        let s = text.as_mut_slice()
+        var d = n
+        var k = TOKEN_DIGITS
+        while k > 0 {
+            k -= 1
+            if k < s.len { s[k] = 48 + (d % 10).truncate(u8) }
+            d = d / 10
+        }
+        // SAFETY: both strings are NUL-terminated.
+        let _ = unsafe { setenv(TOKEN_VAR.ptr, text.as_slice().ptr, 1) }
+    }
+    i32.try_from(n) ?? 1
 }
 
 /// File descriptor `fd` is a terminal (`charmi`'s status lines, D-2023).
@@ -566,9 +635,13 @@ pub fn close_fd(fd: i32) void {
 /// Whether charmc knows this system's `struct stat` layout (stat_ids works).
 pub fn stat_known() bool { stat_offsets().is_some() }
 
-/// Whether process `pid` exists (`kill(pid, 0)`; a zombie exists too).
+/// Whether process `pid` exists (`kill(pid, 0)`; a zombie exists too, and so
+/// does one of another user, which refuses the signal with EPERM).
 pub fn pid_exists(pid: i32) bool {
     if pid <= 0 { return false }
     // SAFETY: kill with signal 0 only checks that the process exists.
-    unsafe { kill(pid, 0) } == 0
+    unsafe { kill(pid, 0) } == 0 or errno() == EPERM
 }
+
+/// `kill`'s "not allowed to signal it": the process exists.
+const EPERM: i32 = 1

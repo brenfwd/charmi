@@ -290,6 +290,27 @@ class ErrorTests(GenerateTest):
         err = self.check_fails(pkg)
         self.assertIn("`../tables.charmi` is not a valid output name: an output is one file name, not a path", err)
 
+    def test_an_output_that_cannot_be_written_is_reported_once(self) -> None:
+        # fix19c C7 (D-2554): a write failure is a D024 with the reason (it was a silent failure), once
+        # (a cache restore that fails is a miss, not a second report).
+        pkg = self.app()
+        self.run_ok(pkg)
+        out = os.path.join(pkg, "target", "gen", "tables", "tables.charmi")
+        os.remove(out)
+        os.makedirs(os.path.join(out, "blocker"))
+        err = self.check_fails(pkg)
+        self.assertIn("error[D024]: generator `tables` cannot write its output `", err)
+        self.assertEqual(err.count("error["), 1, err)
+
+    def test_scratch_of_a_dead_compile_is_removed(self) -> None:
+        # fix19c C7 (D-2554): `.w<pid><a|b>` of a process that is gone does not stay for good.
+        pkg = self.app()
+        stale = os.path.join(pkg, "target", "gen", "tables", ".w999999999a")
+        self.write("app/target/gen/tables/.w999999999a/out/x.charmi", "x")
+        self.write("app/target/gen/tables/.w999999999a/_run.charmi", "x")
+        self.assertEqual(self.run_ok(pkg, "--no-cache"), "alpha\n")
+        self.assertFalse(os.path.exists(stale))
+
     def test_output_clash_and_reserved_name(self) -> None:
         pkg = self.app(generator=GENERATOR.replace('"tables.charmi"', '"_run.charmi"'))
         self.assertIn("is not a valid output name", self.check_fails(pkg))

@@ -54,6 +54,19 @@ pub fn main() void {}
 """
 
 
+# One linear value with one release method: exactly one machine-applicable fix.
+SINGLE = """\
+const Tok = linear struct {
+    id: u32,
+    pub fn deinit(self: Self) void { let Tok { id: _ } = self }
+}
+
+pub fn use_tok() void {
+    let t = Tok { id: 1 }
+}
+"""
+
+
 def run(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([compiler.charmc_binary(), *args], cwd=cwd, capture_output=True, text=True, timeout=300)
 
@@ -169,6 +182,67 @@ class FixCommandTest(unittest.TestCase):
         self.assertEqual(len(amb["fixes"]), 2)
         self.assertTrue(all(fx["safety"] == "MaybeIncorrect" for fx in amb["fixes"]))
 
+    # fix19c C3, C4 (D-2551): one definition of machine-applicable; `fix` is idempotent and keeps the
+    # file's bytes (CRLF, tabs, BOM); the JSON fixes marked MachineApplicable are the ones `fix` applies.
+
+    def write_bytes(self, data: bytes) -> None:
+        with open(self.path, "wb") as f:
+            f.write(data)
+
+    def read_bytes(self) -> bytes:
+        with open(self.path, "rb") as f:
+            return f.read()
+
+    def json_applied(self) -> bytes:
+        """The file with the edits of every MachineApplicable JSON fix applied (byte offsets)."""
+        r = run("check", "--error-format=json", self.path)
+        diags = [json.loads(line) for line in r.stderr.splitlines() if line.strip()]
+        edits = [e for d in diags for fx in d.get("fixes", []) if fx["safety"] == "MachineApplicable"
+                 for e in fx["edits"]]
+        data = self.read_bytes()
+        for e in sorted(edits, key=lambda e: (e["start"], e["end"]), reverse=True):
+            self.assertEqual(e["file"], self.path)
+            data = data[: e["start"]] + e["text"].encode() + data[e["end"]:]
+        return data
+
+    def check_fix_forms(self, data: bytes) -> bytes:
+        """`fix` on `data` (one machine-applicable fix) equals its JSON fix and is idempotent."""
+        self.write_bytes(data)
+        via_json = self.json_applied()
+        first = run("fix", self.path)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("applied 1 fix to", first.stderr)
+        fixed = self.read_bytes()
+        self.assertEqual(via_json, fixed)
+        again = run("fix", self.path)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("applied 0 fixes to", again.stderr)
+        self.assertEqual(self.read_bytes(), fixed)
+        return fixed
+
+    def test_fix_is_idempotent_and_matches_json_fixes(self):
+        fixed = self.check_fix_forms(SINGLE.encode())
+        self.assertIn(b"    defer t.deinit()\n", fixed)
+        # The whole program: twice is the same as once.
+        self.write_bytes(PROGRAM.encode())
+        self.assertEqual(run("fix", self.path).returncode, 0)
+        once = self.read_bytes()
+        self.assertIn("applied 0 fixes to", run("fix", self.path).stderr)
+        self.assertEqual(self.read_bytes(), once)
+
+    def test_fix_keeps_a_bom(self):
+        fixed = self.check_fix_forms(b"\xef\xbb\xbf" + SINGLE.encode())
+        self.assertTrue(fixed.startswith(b"\xef\xbb\xbfconst Tok"), fixed[:20])
+        self.assertEqual(fixed.count(b"\xef\xbb\xbf"), 1)
+        self.assertIn(b"defer t.deinit()", fixed)
+
+    def test_fix_crlf_and_tab_files(self):
+        crlf = self.check_fix_forms(SINGLE.replace("\n", "\r\n").encode())
+        self.assertIn(b"defer t.deinit()", crlf)
+        self.assertIn(b"pub fn use_tok() void {\r\n", crlf)
+        tab = self.check_fix_forms(SINGLE.replace("    ", "\t").encode())
+        self.assertIn(b"defer t.deinit()", tab)
+        self.assertIn(b"\tlet t = Tok { id: 1 }\n", tab)
 
 if __name__ == "__main__":
     unittest.main()
