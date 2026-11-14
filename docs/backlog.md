@@ -270,7 +270,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   every compile's output); decimals (`1.5G`) are not sizes.  (3) `CHARMI_NO_CACHE` turns the cache off only when it is
   exactly `1` (charmi0's rule, documented).  (4) `cache clean` reports files removed, not bytes freed, and has no
   `--dry-run`.
-- **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
+- **The replay re-hashes every file the compile read** (measured D-2800: a hit is 0.02 s user, not worth a memo) (sha256 of std and the program on each hit); a stat-keyed
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
 
 ## 9a `@embed_dir` leftovers (ergonomics review, 2026-11-10)

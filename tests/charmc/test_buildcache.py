@@ -702,6 +702,25 @@ class ReviewTests(CacheCase):
                             "the header changed nothing: the test proves nothing")
 
 
+class StrayFileTests(CacheCase):
+    """A listing of a source root logs only the names an import can use (BC2
+    (4)): an editor's swap file or a notes file there is not a miss."""
+
+    def test_stray_files_in_a_source_root_hit(self) -> None:
+        args, outs = self.build_args()
+        r1, o1 = self.compile(args, outs)
+        self.assertOutcome(o1, "miss", "first compile", r1)
+        write(os.path.join(self.pkg, "src", ".main.charmi.swp"), "x")
+        write(os.path.join(self.pkg, "src", "notes.md"), "x")
+        write(os.path.join(self.pkg, "extra", "README.txt"), "x")
+        r2, o2 = self.compile(args, outs)
+        self.assertOutcome(o2, "hit", "the compile after stray files appeared", r2)
+        self.assertSameResult(r1, r2, "before and after the stray files")
+
+    def test_a_new_module_file_misses(self) -> None:
+        self.miss_after(lambda: write(os.path.join(self.pkg, "src", "newmod.charmi"), "pub fn v() i32 { 1 }\n"))
+
+
 class EvictionTests(CacheCase):
     def total(self) -> int:
         return sum(s for _i, s, _m in entries(self.xdg, ("ast", "check", "obj", "build")).values())
@@ -946,6 +965,29 @@ class CacheCommandTests(CacheCase):
             self.assertEqual(int(lines[ns][1]), len(want), f"{ns} files\n{r.show()}")
             self.assertEqual(int(lines[ns][3]), sum(s for _i, s, _m in want.values()), f"{ns} bytes\n{r.show()}")
 
+    def test_clean_dry_run(self) -> None:
+        args, outs = self.build_args()
+        self.run_charmc(args, outs)
+        before = entries(self.xdg)
+        self.assertGreater(len(before), 0)
+        r = self.run_charmc(["cache", "clean", "--dry-run"])
+        self.assertEqual(r.status, 0, r.show())
+        self.assertRegex(r.stdout.decode(), r"^would remove \d+ files \(", r.show())
+        self.assertEqual(entries(self.xdg), before, "`cache clean --dry-run` removed entries")
+        bad = self.run_charmc(["cache", "clean", "--bogus"])
+        self.assertEqual(bad.status, 2, bad.show())
+
+    def test_stats_says_why_a_cache_is_not_used(self) -> None:
+        root = os.path.join(self.xdg, "charmi")
+        os.mkdir(root)
+        os.chmod(root, 0o777)
+        os.symlink(root, os.path.join(self.tmp, "link"))
+        # A symlink to a world-writable directory is ignored: stats says why.
+        os.makedirs(os.path.join(self.tmp, "x2"))
+        os.symlink(root, os.path.join(self.tmp, "x2", "charmi"))
+        r = self.run_charmc(["cache", "stats"], extra_env={"XDG_CACHE_HOME": os.path.join(self.tmp, "x2")})
+        self.assertIn(b"(not used: it is a symlink to a group- or world-writable directory)", r.stdout, r.show())
+
     def test_clean(self) -> None:
         args, outs = self.build_args()
         self.run_charmc(args, outs)
@@ -956,6 +998,7 @@ class CacheCommandTests(CacheCase):
         r = self.run_charmc(["cache", "clean"])
         self.assertEqual(r.status, 0, r.show())
         self.assertTrue(r.stdout.decode().startswith("removed "), r.show())
+        self.assertRegex(r.stdout.decode(), r"^removed \d+ files \([\d.]+ (bytes|KiB|MiB)\) from ", r.show())
         self.assertEqual(entries(self.xdg), {}, "entries left after `cache clean`")
         self.assertTrue(os.path.exists(marker), "`cache clean` removed the package cache")
         # The next build is a miss and stores again.
