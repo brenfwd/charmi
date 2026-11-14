@@ -86,8 +86,23 @@ import types.Types
 
 /// `==` / `!=` whose operands lower through `lower_deep_eq`.
 pub fn is_deep_eq(h: &Hir, hp: &Pool, ts: &mut Types, b: hir.HBinary) Abort!bool {
+    if is_order_op(hp, b.op) { return Ok(is_seq(ts, hty(h, b.lhs)?)) }  // `[]u8 < []u8` (D-2747)
     if not (heq(hp, b.op, "eq") or heq(hp, b.op, "ne")) { return Ok(false) }
     deep_eq_ty(ts, hty(h, b.lhs)?)
+}
+
+fn is_order_op(hp: &Pool, op: Text) bool {
+    heq(hp, op, "lt") or heq(hp, op, "le") or heq(hp, op, "gt") or heq(hp, op, "ge")
+}
+
+/// A slice, an array or a reference to one.
+fn is_seq(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Slice(_) => true,
+        Ty.Array(_) => true,
+        Ty.Ref(r) => ts.kind(r.to) is Ty.Array(_),
+        _ => false,
+    }
 }
 
 /// Types whose `==` is more than one `BinOp`: enums, slices, arrays, `&[N]T`
@@ -134,6 +149,7 @@ pub fn lower_deep_eq(
     let l1 = eq_stable(fl, c, ts, l0, lt, sp)?
     let (r0, rt) = eq_operand(fl, h, hp, ts, c, b.rhs)?
     let r1 = eq_stable(fl, c, ts, r0, rt, sp)?
+    if is_order_op(hp, b.op) { return seq_order(fl, c, ts, hp.get(b.op), l1, r1, lt, rt, sp) }
     let ne = heq(hp, b.op, "ne")
     let result = new_temp(fl, c, types.BOOL, sp)?
     let fail = fl.b.new_block()?
@@ -149,6 +165,85 @@ pub fn lower_deep_eq(
     goto(fl, join, sp)?
     fl.b.switch_to(join)
     Ok(Operand.Copy(cir.local_place(cir.LocalId.try_from(result)?)))
+}
+
+/// `a < b` (`op`: `lt`, `le`, `gt`, `ge`) on slices or arrays of integers, in order (D-2747): the first element
+/// where they differ decides; when one is a prefix of the other, their lengths do.
+fn seq_order(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    op: []u8,
+    a: Operand,
+    b: Operand,
+    ta: TypeId,
+    tb: TypeId,
+    sp: ?Span,
+) Abort!Operand {
+    let (ba, ea) = eq_base(fl, c, ts, a, ta, sp)?
+    let (bb, _) = eq_base(fl, c, ts, b, tb, sp)?
+    let (la, _) = base_length(fl, c, ts, ba, false)?
+    let (lb, _) = base_length(fl, c, ts, bb, false)?
+    let result = cir.local_place(cir.LocalId.try_from(new_temp(fl, c, types.BOOL, sp)?)?)
+    let i = fl.b.new_local(types.USIZE, cir.LocalKind.Temp, None, sp, false)?
+    let idx = Operand.Copy(cir.local_place(i))
+    assign(fl, cir.local_place(i), use_of(c.int_op(0, types.USIZE)?), sp)?
+    let header = fl.b.new_block()?
+    let in_b = fl.b.new_block()?
+    let body = fl.b.new_block()?
+    let differ = fl.b.new_block()?
+    let by_len = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_loop(fl, header, sp)
+    set_merge(fl, join, sp)
+    goto(fl, header, sp)?
+    fl.b.switch_to(header)
+    let more_a = bin_temp(fl, c, ts, "lt", idx, la, types.USIZE, types.BOOL, sp)?
+    branch(fl, more_a, in_b, by_len, sp)?
+    fl.b.switch_to(in_b)
+    let more_b = bin_temp(fl, c, ts, "lt", idx, lb, types.USIZE, types.BOOL, sp)?
+    branch(fl, more_b, body, by_len, sp)?
+    fl.b.switch_to(body)
+    let xa = elem_at(fl, c, ts, ba, ea, idx, sp)?
+    let xb = elem_at(fl, c, ts, bb, ea, idx, sp)?
+    let same = bin_temp(fl, c, ts, "eq", xa, xb, ea, types.BOOL, sp)?
+    let next = fl.b.new_block()?
+    branch(fl, same, next, differ, sp)?
+    fl.b.switch_to(next)
+    let one = c.int_op(1, types.USIZE)?
+    assign(fl, cir.local_place(i), binop(c, "add", idx, one, types.USIZE)?, sp)?
+    goto(fl, header, sp)?
+    fl.b.switch_to(differ)
+    let by_elem = bin_temp(fl, c, ts, op, xa, xb, ea, types.BOOL, sp)?
+    assign(fl, result, use_of(by_elem), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(by_len)
+    let by_count = bin_temp(fl, c, ts, op, la, lb, types.USIZE, types.BOOL, sp)?
+    assign(fl, result, use_of(by_count), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(result))
+}
+
+/// The element `idx` of the sequence `base` (elements `et`), read into a temporary.
+fn elem_at(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    base: Operand,
+    et: TypeId,
+    idx: Operand,
+    sp: ?Span,
+) Abort!Operand {
+    let ref_ty = ts.ref_to(et, false)?
+    let r = rvalue_to_temp(fl, c, ts, Rvalue.IndexRef(cir.IndexRef {
+            ty: ref_ty,
+            ptr: base,
+            index: idx,
+            site: None
+        }), ref_ty, sp)?
+    let p = c.deref(op_place(r)?)?
+    stabilize(fl, c, ts, Operand.Copy(p), sp)
 }
 
 /// An operand of `==` and its type: a `[]mut T` place is read through a
