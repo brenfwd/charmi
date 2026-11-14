@@ -221,8 +221,13 @@ if flag is "-v" | "--verbose" { verbose = true }
   the empty slice.  Arms are tried in order, as for integer literals.
 - Strings cannot all be listed, so a `match` on a byte sequence needs a final `_` arm (T022, "add `_ => ..`"); a
   literal that an earlier arm already matches is T023.
-- Any other scrutinee type is T016.  `std.str.Str` and `String` are structs and are matched through their bytes:
-  `match s.bytes() { .. }`, `match s.as_bytes() { .. }`.
+- A `std.str.Str` and a `String` (or a reference to one) match by their bytes too, as the scrutinee and inside
+  another value (D-1823, D-3288): `match cmd { "GET" => .. }`, `match &opt { Some("x") => .., Some(s) => .., None =>
+  .. }` with `opt: ?String`, `pair is ("a", 1)` with `pair: (String, u32)`, `Cmd { name: "go", .. }`.  Inside another
+  value a literal tests `s.as_bytes()` (a *view pattern*: it borrows the `String` only while the test runs), so the
+  value is not moved and a later arm may still bind it, also `&mut`.  `==` on a tuple or option holding a `String`
+  against a literal one is T007; write the test as a pattern, `pair is ("a", 1)`.
+- Any other scrutinee type is T016.
 - Patterns work in comptime code like any other (`const P: u32 = prec("*")` with `prec` a `match` on its argument).
 
 ### Binding modes and `var` bindings

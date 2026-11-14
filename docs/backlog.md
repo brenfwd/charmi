@@ -253,7 +253,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
   before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
   closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
-  result standing for `_`.
+  result standing for `_`.  The same lets `sort_by_key(fn (e) { e.id })` leave out `K` (`comptime K: type, comptime F:
+  fn(&T) K`: `K` from the closure's result; D-3289, `K` is written today).
 
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
@@ -351,8 +352,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (`E!u32` -> `u32`) has no T001 help (only a `void` tail does); the fmt-width N001 help says "declare it before the
   call" also inside a closure, where it needs a capture too, and its span is the whole `fmt(..)` call, not `w$`;
   `io.println(out, ..)` with `out` not a reference names the macro's expansion in its T001; `u.eq("abc")` with
-  `u: Str` is T001 (`&Str` vs `&[3]u8`: a literal argument is not read as a `Str`).  DN10 (a warning for a local
-  shadowing an import alias; a module naming itself by its full path) was not started (time box).
+  `u: Str` is T001 (`&Str` vs `&[3]u8`: a literal argument is not read as a `Str`).
 - **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
   resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
   `out.println(fmt("x = {}", x))`.  (`String` as an `io.Writer`, so `io.print(&mut s, ..)` appends: done, D-3280.)
@@ -360,9 +360,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
   `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
   i64` print); `out.println(&s)` with `s: Str` errs inside std (T001 on `[]u8`), a reference should be read through.
-- **`String` inside another value in a pattern or `==`** (D-1829 (1), (2); deferred again by D-2746: needs a view pattern
-  kind with its own lowering in `test_pattern`, M-L): `Some("x")` on a `?String` is T016,
-  `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.
 - **Phase B migration** (11w items 9-10, needs a seed on phase A's master commit): std's 20 `Str.lit(` and 8
   `dyn io.Writer(`, examples' 52 `dyn io.Writer(` (25 files), the Minecraft server's 4 `Str.lit(` and `.bytes()`
   calls, tests/run print boilerplate (`write_to(dyn io.Writer(&mut o))` is now `write_to(&mut o)`, D-1829); then remove `Str.bytes()` with an N004 help naming `as_bytes()`;
@@ -580,5 +577,3 @@ package (and kept across requests), so references cost one package analysis, not
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
-
-* Overwriting a field does not drop the loan it held (`rd.src = &tmp; rd.src = &arr` keeps `tmp` borrowed) — imprecision, not unsound (sealedview review, D-3281).
