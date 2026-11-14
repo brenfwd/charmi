@@ -8,6 +8,7 @@ prints the affected stages, one line, space-separated (the names ./ci.sh gives t
 against BASE (default: the merge-base of HEAD and origin/master), or `BASE..HEAD` when `--head` is given.
 `--explain` prints, per path, the rule it matched and its stages.
 `--gate` prints `full` (with the paths that need it on stderr) or `smoke`.
+`--ci-paths` prints the paths (one per line) that some CI stage can read, i.e. not pure documentation.
 `--cache-mode` prints `full` when build-cache / driver files changed, else `smoke` (`--cache-smoke`).
 """
 
@@ -167,6 +168,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--explain", action="store_true", help="print each path's rule and stages")
     ap.add_argument("--gate", action="store_true",
                     help="print `full` (with the paths that need it on stderr) or `smoke`: the gate the change needs")
+    ap.add_argument("--ci-paths", action="store_true",
+                    help="print the changed paths that affect at least one stage (none: the change is documentation only)")
     ap.add_argument("--cache-mode", action="store_true",
                     help="print `full` when cache/driver files changed, else `smoke`")
     ap.add_argument("--stage-of", metavar="LABEL", help="print the stage name of a ci.sh table label")
@@ -185,8 +188,15 @@ def main(argv: list[str]) -> int:
             paths = changed_paths(base, a.head)
         except subprocess.CalledProcessError as e:
             print(f"affected.py: git failed ({e.stderr.strip()}): every stage", file=sys.stderr)
+            if a.ci_paths:
+                return 1
             print("full" if (a.gate or a.cache_mode) else " ".join(ALL))
             return 0
+    if a.ci_paths:
+        for p in paths:
+            if match(p)[0]:
+                print(p)
+        return 0
     if a.gate:
         full = needs_full(paths)
         for p in full:

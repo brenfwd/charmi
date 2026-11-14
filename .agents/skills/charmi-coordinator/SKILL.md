@@ -105,7 +105,7 @@ hash) · smoke gate 3.5–7.5 min · full gate + bootstrap 10–13 min · master
 - **Seed check compiler:** D-1953 compatibility of `charmc/` and `std/` is checked by `./x preflight` using
   `STAGE1=$(ls -t ~/.cache/charmi-chain/wasm-stage1/*/charmc | head -n1)`, **not** `charmc-O2/latest`. That one is
   master's compiler and accepts features the seed doesn't.
-- **Rebase editor:** `./x rebase` (`tools/coord/rebase_auto.sh`) handles goldens, logs, deleted `docs/llm.md`, and
+- **Rebase editor:** `./x rebase` (`tools/coord/rebase_auto.sh`) handles goldens, logs, and
   seed manifests automatically. Manually, the environment sets the editor to `false`, so use
   `GIT_EDITOR=true git rebase --continue`.
 - **Parked workers:** after a model switch or a finished turn, workers sometimes sit in `waiting` without posting.

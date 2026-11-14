@@ -8,6 +8,7 @@ W=$(git rev-parse --show-toplevel) || exit 2
 cd "$W"
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
+. "$S/lib.sh"
 
 C=""
 no_commit=""
@@ -23,12 +24,7 @@ fi
 L=${L:-$HOME/.cache/charmi-tmp/regen}
 mkdir -p "$L"
 
-SCOPE=""
-if [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1; then
-    if ! grep -q '/charmi\.slice/' /proc/self/cgroup 2>/dev/null; then
-        SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
-    fi
-fi
+charmi_scope
 
 if [ -d docs/decisions/unassigned ]; then
     python3 -I "$S/decisions.py" --root "$W" assign >/dev/null || exit 1

@@ -1,0 +1,33 @@
+# Shared shell helpers for tools/coord/*.sh and ./x (POSIX sh; source with `. "$S/lib.sh"`).
+
+# charmi_scope [nested]: set SCOPE to the command prefix that runs a command inside charmi.slice (MemoryMax=8G, see
+# CLAUDE.md), or to "" when no wrapper is wanted or possible.  The prefix is empty off Linux, without systemd-run,
+# when already inside charmi.slice (unless `nested`: a second scope with its own cap), and, with a warning, when
+# systemd-run exists but cannot start a scope (no user bus: ssh without a session, containers, cron).
+# CHARMI_CGROUP_FILE overrides /proc/self/cgroup (tests).
+charmi_scope() {
+    SCOPE=""
+    [ "$(uname -s)" = "Linux" ] || return 0
+    command -v systemd-run >/dev/null 2>&1 || return 0
+    if [ "${1:-}" != nested ] && grep -q '/charmi\.slice/' "${CHARMI_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null; then
+        return 0
+    fi
+    _charmi_props="-p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000"
+    # shellcheck disable=SC2086
+    if systemd-run --user --scope -q --slice=charmi.slice $_charmi_props -- true >/dev/null 2>&1; then
+        SCOPE="systemd-run --user --scope -q --slice=charmi.slice $_charmi_props --"
+    else
+        echo "warning: systemd-run cannot start a user scope (no user bus?); running WITHOUT the 8G memory cap" >&2
+    fi
+}
+
+# ci_paths BASE HEAD: the paths changed between BASE and HEAD that some CI stage can read, by tools/affected.py's
+# mapping (docs/spec.md is read by tests, docs/notes.md is not).  Run in the worktree.  When affected.py is missing
+# or too old to know --ci-paths, every changed path counts: never skip CI by mistake.
+ci_paths() {
+    if [ -f tools/affected.py ] && _ci=$(python3 -I tools/affected.py --ci-paths --base "$1" --head "$2" 2>/dev/null); then
+        [ -z "$_ci" ] || printf '%s\n' "$_ci"
+    else
+        git diff --name-only "$1" "$2"
+    fi
+}

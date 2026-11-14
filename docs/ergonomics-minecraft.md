@@ -1,7 +1,7 @@
 # Charmi ergonomics study: the Minecraft server as a real project
 
 Date: 2026-11-07.  Corpus: `examples/minecraft/` (server `src/`, bots `bot/src/`; 25 modules, about 11,000
-non-blank, non-comment lines).  Comparison only: `std/`, `docs/spec.md`, `docs/llm.md`, `docs/decisions.md`,
+non-blank, non-comment lines).  Comparison only: `std/`, `docs/spec.md`, `docs/decisions.md`,
 `docs/minecraft-writeup.md`.  Read-only study; nothing compiled.
 
 This report deliberately builds on `docs/minecraft-writeup.md` (Phase 6.1's own write-up), which already covers the
@@ -386,7 +386,7 @@ Player` blocks calling any other `&mut self` method (`emit`, `push`, `to_viewers
 `fn push(self: &mut Self.{out, stats}, to: ConnId, bytes: List(u8))`.  The checker then allows
 `let p = self.players.get_mut(i)?; self.push(p.id, ..)` because `players` and `{out, stats}` are disjoint.  (Rust's
 "view types" proposal; Charmi's explicit, whole-program style makes it more tractable.)  A cheaper interim:
-the checker already splits borrows of *fields* within one function; recommend in docs/llm.md the "pass the
+the checker already splits borrows of *fields* within one function; recommend in the user docs (docs/getting-started.md) the "pass the
 sub-struct" pattern (`Outbox` holding `out`, `stats`, `alloc`, passed as `&mut self.outbox`) and use it in the
 example.
 

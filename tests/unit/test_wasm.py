@@ -322,28 +322,6 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout, "hello from wasm\none\ntwo\nhi\nwritten by wasm\n")
 
-    def test_docs_hello_runs(self):
-        # docs/llm.md's WebAssembly example, as written there.
-        llm_path = os.path.join(REPO, "docs", "llm.md")
-        if not os.path.exists(llm_path):
-            self.skipTest("docs/llm.md removed temporarily")
-        with open(llm_path, encoding="utf-8") as f:
-            text = f.read()
-        m = re.search(r"```charmi\n((?:(?!```).)*?comptime if target\.is_wasi\(\)(?:(?!```).)*)```", text, re.S)
-        self.assertIsNotNone(m, "docs/llm.md has no WebAssembly example")
-        need_sdk(self)
-        with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "hello.charmi")
-            with open(src, "w", encoding="utf-8") as f:
-                f.write(m.group(1))
-            wasm = os.path.join(tmp, "hello.wasm")
-            r = build(src, wasm)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            p = run_module(wasm, ["a", "b"], tmp)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(p.stdout.splitlines()[0], "hello from wasm")
-            self.assertEqual(p.stdout.splitlines()[-2:], ["a", "b"])
-
     def test_threads_are_d005_at_the_import(self):
         need_sdk(self)
         with tempfile.TemporaryDirectory() as tmp:

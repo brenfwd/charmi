@@ -7,6 +7,7 @@ S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 W=$(git rev-parse --show-toplevel) || exit 2
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
+. "$S/lib.sh"
 
 prev=${1:-}
 if [ -z "$prev" ]; then
@@ -34,12 +35,7 @@ link_mode=${CHARMI_DEV_LINK:-static}
 link=$(cd "$W" && python3 -I tools/llvm_config.py --link "$link_mode") || exit 2
 cp -f "$prev" "$W/build/dev/charmc.prev"
 
-SCOPE=""
-if [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1; then
-    if ! grep -q '/charmi\.slice/' /proc/self/cgroup 2>/dev/null; then
-        SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
-    fi
-fi
+charmi_scope
 
 # shellcheck disable=SC2086
 (cd "$W/charmc" && "$S/charmc-slot" $SCOPE timeout 1800 "$W/build/dev/charmc.prev" build src/main.charmi -O0 \

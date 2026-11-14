@@ -191,6 +191,23 @@ class GoldenStdFilterTests(unittest.TestCase):
             self.assertNotIn('extern "c" fn @write', filtered)
             self.assertEqual(golden.filter_user_dump(std_case, "cir", cir_out), cir_out)
 
+    def test_filter_user_dump_keeps_std_generics_instantiated_for_user_types(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            user_src = os.path.join(d, "gen.charmi")
+            _write(user_src, "import std.collections.List\nconst P = struct { x: i32 }\npub fn main() i32 { 0 }\n")
+            case = golden.Case("run/gen.charmi", user_src, d, False)
+            cir_out = (
+                "fn @charmi.std.collections:std.collections.List(P).init(%a.0: std.mem.Allocator) -> "
+                "std.collections.List(P) {\n  bb0:\n    return\n}\n\n"
+                "fn @charmi.std.collections:std.collections.List(u32).init(%a.0: std.mem.Allocator) -> "
+                "std.collections.List(u32) {\n  bb0:\n    return\n}\n\n"
+                "fn @charmi.gen:main() i32 {\n  bb0:\n    return\n}\n"
+            )
+            filtered = golden.filter_user_dump(case, "cir", cir_out)
+            self.assertIn("List(P).init", filtered)
+            self.assertNotIn("List(u32).init", filtered)
+            self.assertIn("fn @charmi.gen:main", filtered)
+
 
 class DecisionsAndSeedManifestTests(unittest.TestCase):
     def test_unassigned_decisions_auto_numbered(self) -> None:
@@ -249,19 +266,17 @@ class DecisionsAndSeedManifestTests(unittest.TestCase):
 
 
 class RebaseAutoQueueAndCleanWaveTests(unittest.TestCase):
-    def test_rebase_auto_resolves_logs_goldens_and_deleted_llm_md(self) -> None:
+    def test_rebase_auto_resolves_logs_and_goldens_keeping_setext_headings(self) -> None:
         with tempfile.TemporaryDirectory() as repo:
             _git_init(repo)
-            _write(os.path.join(repo, "docs", "llm.md"), "old llm doc\n")
-            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nBase.\n")
+            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n")
             _write(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), "cir a 111\n")
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
 
             # Branch lane edits llm.md, decisions.md, and goldens/dumps/a.txt
             subprocess.run(["git", "checkout", "-qb", "lane"], cwd=repo, check=True)
-            _write(os.path.join(repo, "docs", "llm.md"), "lane edit to deleted file\n")
-            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nBase.\n## D-100 Lane\n")
+            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n## D-100 Lane\n")
             _write(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), "cir a 222\n")
             _write(os.path.join(repo, "lane_only.txt"), "ok\n")
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
@@ -269,8 +284,7 @@ class RebaseAutoQueueAndCleanWaveTests(unittest.TestCase):
 
             # Master deletes docs/llm.md, appends to decisions.md, updates goldens/dumps/a.txt
             subprocess.run(["git", "checkout", "-q", "master"], cwd=repo, check=True)
-            subprocess.run(["git", "rm", "-q", "docs/llm.md"], cwd=repo, check=True)
-            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nBase.\n## D-99 Master\n")
+            _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n## D-99 Master\n")
             _write(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), "cir a 333\n")
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-qm", "master move"], cwd=repo, check=True)
@@ -281,9 +295,10 @@ class RebaseAutoQueueAndCleanWaveTests(unittest.TestCase):
                 cwd=repo, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertFalse(os.path.exists(os.path.join(repo, "docs", "llm.md")))
             with open(os.path.join(repo, "docs", "decisions.md"), encoding="utf-8") as f:
                 dec = f.read()
+            self.assertIn("Setext\n=======\n", dec)
+            self.assertNotIn("<<<<<<<", dec)
             self.assertIn("## D-99 Master", dec)
             self.assertIn("## D-100 Lane", dec)
             with open(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), encoding="utf-8") as f:
@@ -344,7 +359,7 @@ class RebaseAutoQueueAndCleanWaveTests(unittest.TestCase):
             subprocess.run(["git", "checkout", "-q", "master"], cwd=repo, check=True)
 
             log_dir = os.path.join(d, "logs")
-            res = clean_wave.execute_cleanup(repo, target_ref="origin/master", wave_label="wtest", log_dir=log_dir, remove_worktrees=False)
+            res = clean_wave.execute_cleanup(repo, target_ref="origin/master", wave_label="wtest", log_dir=log_dir, remove_worktrees=False, grace_hours=0)
             deleted_names = [n for n, _, _ in res["deleted"]]
             kept_names = [n for n, _, _ in res["kept"]]
             self.assertEqual(deleted_names, ["merged-lane", "wip/merged-lane"])

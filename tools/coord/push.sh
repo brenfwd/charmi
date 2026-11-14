@@ -4,6 +4,7 @@
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
+. "$S/lib.sh"
 
 out=${1:?gate output}
 if [ -n "${LANE:-}" ] && [ -d "${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE" ]; then
@@ -43,7 +44,7 @@ for try in 1 2 3 4; do
             git merge-base --is-ancestor "$(git rev-parse "$t^{commit}")" "$now" 2>/dev/null || {
                 echo "NOT PUSHING: master moved during the gate and seed link $t is not on master: rebase, re-cut seed, re-gate"; exit 1; }
         done
-        other=$(git diff --name-only "$mb" "$now" | grep -v -E '^docs/|^CLAUDE\.md$|^AGENTS\.md$|^README\.md$')
+        other=$(ci_paths "$mb" "$now")
         r=$(sh "$S/rebase_auto.sh" 2>&1) || { echo "NOT PUSHING: master moved during the gate and rebase has a real conflict: $r"; exit 1; }
         echo "$r"
         if printf '%s\n' "$other" | grep -q -E '^(charmc|std|tests|editors)/'; then

@@ -1,0 +1,292 @@
+"""Regression tests for the gate and tooling findings of fix wave 19 lane B (docs/checklists/fix19b-gate-tooling.md,
+D-2540..D-2549): docs-only detection, the perf retry, clean_wave safety, `./x test -k`, the systemd-run fallback and
+preflight's SKIP lines.  Temporary git repos only; no wall-clock assertions.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import affected  # noqa: E402
+import clean_wave  # noqa: E402
+import preflight  # noqa: E402
+
+COORD = os.path.join(ROOT, "tools", "coord")
+LIB_SH = os.path.join(COORD, "lib.sh")
+
+
+def git(repo: str, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def init_repo(path: str) -> str:
+    os.makedirs(path, exist_ok=True)
+    git(path, "init", "-q", "-b", "master")
+    git(path, "config", "user.email", "t@example.com")
+    git(path, "config", "user.name", "T")
+    return path
+
+
+def commit_file(repo: str, rel: str, text: str, msg: str | None = None) -> str:
+    full = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(text)
+    git(repo, "add", rel)
+    git(repo, "commit", "-qm", msg or f"edit {rel}")
+    return git(repo, "rev-parse", "HEAD")
+
+
+def sh(script: str, env: dict[str, str] | None = None, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=60, cwd=cwd,
+                          env=dict(os.environ, **(env or {})))
+
+
+class DocsOnlyTests(unittest.TestCase):
+    """B1: "docs only: no CI" follows tools/affected.py, not a `^docs/` regex."""
+
+    def ci_paths(self, *paths: str) -> list[str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(affected.main(["--ci-paths", *paths]), 0)
+        return out.getvalue().split()
+
+    def test_docs_that_tests_read_are_not_docs_only(self) -> None:
+        read = ["docs/spec.md", "docs/bootstrap.md", "docs/internals.md", "docs/minecraft-protocol.md"]
+        self.assertEqual(self.ci_paths(*read), read)
+
+    def test_pure_documentation_is_docs_only(self) -> None:
+        self.assertEqual(self.ci_paths("docs/notes.md", "CLAUDE.md", "README.md", "AGENTS.md", "docs/decisions.md"), [])
+
+    def test_lib_ci_paths_in_a_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            repo = init_repo(os.path.join(d, "r"))
+            shutil.copytree(os.path.join(ROOT, "tools"), os.path.join(repo, "tools"),
+                            ignore=shutil.ignore_patterns("__pycache__", "coord"))
+            base = commit_file(repo, "docs/notes.md", "a\n")
+            only_notes = commit_file(repo, "docs/other.md", "b\n")
+            with_spec = commit_file(repo, "docs/spec.md", "c\n")
+            run = lambda a, b: sh(f'. "{LIB_SH}"; ci_paths {a} {b}', cwd=repo).stdout.split()  # noqa: E731
+            self.assertEqual(run(base, only_notes), [])
+            self.assertEqual(run(base, with_spec), ["docs/spec.md"])
+            shutil.rmtree(os.path.join(repo, "tools"))
+            # No affected.py: every changed path counts, so CI is never skipped by mistake.
+            self.assertEqual(run(base, only_notes), ["docs/other.md"])
+
+    def test_scripts_use_the_shared_mapping(self) -> None:
+        for name in ("gate.sh", "push.sh", "gatepush.sh"):
+            with open(os.path.join(COORD, name), encoding="utf-8") as f:
+                self.assertNotIn("^docs/", f.read(), name)
+
+
+class PerfRetryTests(unittest.TestCase):
+    def test_failed_perf_retry_fails_the_gate(self) -> None:
+        with open(os.path.join(COORD, "gate.sh"), encoding="utf-8") as f:
+            text = f.read()
+        branch = text[text.index("PERF RETRY 1 PASS"):text.index("PERF RETRY 1 FAIL")]
+        fail_to_end = text[text.index("PERF RETRY 1 FAIL"):text.index('tail -22 "$L/g-main.log"')]
+        self.assertEqual(branch.count("a=0"), 0, "a=0 is set only before the PASS echo")
+        self.assertNotIn("a=0", fail_to_end, "a failed retry must leave the gate verdict failed")
+        self.assertNotIn("PERF WARN", text)
+
+
+class CleanWaveSafetyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = self.tmp.name
+        self.bare = os.path.join(d, "origin.git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "master", self.bare], check=True)
+        self.repo = init_repo(os.path.join(d, "charmi"))
+        git(self.repo, "remote", "add", "origin", self.bare)
+        commit_file(self.repo, "f.txt", "1\n")
+        git(self.repo, "push", "-q", "-u", "origin", "master")
+        self.logs = os.path.join(d, "logs")
+
+    def merged_lane(self, name: str) -> None:
+        """A remote branch `name` whose commit is on master."""
+        git(self.repo, "checkout", "-qb", name, "master")
+        commit_file(self.repo, f"{name}.txt", "x\n")
+        git(self.repo, "push", "-q", "origin", name)
+        git(self.repo, "checkout", "-q", "master")
+        git(self.repo, "merge", "-q", "--no-ff", name, "-m", f"merge {name}")
+        git(self.repo, "push", "-q", "origin", "master")
+
+    def clean(self, *lanes: str, grace_hours: float = 0, remove_worktrees: bool = False) -> dict:
+        return clean_wave.execute_cleanup(self.repo, wave_label="t", log_dir=self.logs, only_names=list(lanes) or None,
+                                          remove_worktrees=remove_worktrees, grace_hours=grace_hours)
+
+    def local_exists(self, name: str) -> bool:
+        return subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/heads/{name}"], cwd=self.repo,
+                              capture_output=True).returncode == 0
+
+    def test_local_branch_with_unpushed_commits_survives(self) -> None:
+        self.merged_lane("lane")
+        git(self.repo, "checkout", "-q", "lane")
+        commit_file(self.repo, "unpushed.txt", "precious\n")
+        git(self.repo, "checkout", "-q", "master")
+        res = self.clean("lane")
+        self.assertEqual([n for n, _, _ in res["deleted"]], ["lane"])
+        self.assertTrue(self.local_exists("lane"), "unpushed local commits were lost")
+        self.assertEqual(res["kept_local"], ["lane"])
+
+    def test_merged_local_branch_is_deleted(self) -> None:
+        self.merged_lane("lane")
+        self.clean("lane")
+        self.assertFalse(self.local_exists("lane"))
+
+    def test_worktree_with_untracked_files_is_not_removed(self) -> None:
+        self.merged_lane("lane")
+        wt = os.path.join(self.tmp.name, "charmi-lane")
+        git(self.repo, "worktree", "add", "-q", "--detach", wt, "master")
+        with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
+            f.write("untracked work\n")
+        res = self.clean("lane", remove_worktrees=True)
+        self.assertEqual(res["removed_worktrees"], [])
+        self.assertTrue(os.path.exists(os.path.join(wt, "new.txt")))
+        os.remove(os.path.join(wt, "new.txt"))
+        res = self.clean("lane", remove_worktrees=True)
+        self.assertEqual(res["removed_worktrees"], [wt])
+
+    def test_sweep_keeps_lanes_with_a_live_worktree(self) -> None:
+        self.merged_lane("busy")
+        self.merged_lane("done")
+        wt = os.path.join(self.tmp.name, "charmi-busy")
+        git(self.repo, "worktree", "add", "-q", "--detach", wt, "master")
+        res = self.clean()
+        self.assertEqual([n for n, _, _ in res["deleted"]], ["done"])
+        self.assertEqual([(n, why) for n, _, why in res["kept"]], [("busy", "live worktree")])
+        # Naming the lane explicitly is the coordinator's decision: then it is cleaned.
+        self.assertEqual([n for n, _, _ in self.clean("busy")["deleted"]], ["busy"])
+
+    def test_sweep_keeps_lanes_with_a_recent_wip_snapshot(self) -> None:
+        self.merged_lane("lane")
+        git(self.repo, "push", "-q", "origin", "lane:refs/heads/wip/lane")
+        res = self.clean(grace_hours=1)
+        self.assertEqual(res["deleted"], [])
+        self.assertEqual({why for _, _, why in res["kept"]}, {"recent wip snapshot", "recent wip snapshot"})
+        stale = time.time() + 7200  # two hours later the snapshot is old
+        to_delete, _ = clean_wave.plan_cleanup(self.repo, now=stale, grace_hours=1)
+        self.assertEqual([n for n, _, _ in to_delete], ["lane", "wip/lane"])
+
+
+class XTestArgsTests(unittest.TestCase):
+    """B4: `-k VALUE` pairs stay with the unittest modules."""
+
+    def route(self, *args: str) -> str:
+        env = dict(os.environ, CHARMI_X_NO_SLICE="1", CHARMI_X_DRY_RUN="1")
+        p = subprocess.run([os.path.join(ROOT, "x"), "test", *args], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def test_k_value_does_not_leave_unittest_mode(self) -> None:
+        self.assertEqual(self.route("tests.unit.test_x", "-k", "name"), "unittest tests.unit.test_x -k 'name'")
+        self.assertEqual(self.route("tests/unit/test_x.py", "-v", "-k", "a b"), "unittest tests.unit.test_x -v -k 'a b'")
+
+    def test_corpus_filters_still_go_to_run_tests(self) -> None:
+        self.assertEqual(self.route("-k", "foo"), "run_tests -k foo")
+        self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
+
+
+class ScopeHelperTests(unittest.TestCase):
+    """B5: one charmi_scope helper that falls back when systemd-run cannot start a scope."""
+
+    def scope(self, shim: str | None, cgroup_text: str = "0::/user.slice/x\n", arg: str = "") -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as d:
+            bindir = os.path.join(d, "bin")
+            os.makedirs(bindir)
+            if shim is None:  # a PATH with the tools lib.sh needs, but no systemd-run
+                for tool in ("uname", "grep"):
+                    os.symlink(shutil.which(tool), os.path.join(bindir, tool))
+            else:
+                path = os.path.join(bindir, "systemd-run")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(shim)
+                os.chmod(path, 0o755)
+            cgroup = os.path.join(d, "cgroup")
+            with open(cgroup, "w", encoding="utf-8") as f:
+                f.write(cgroup_text)
+            env = {"CHARMI_CGROUP_FILE": cgroup, "PATH": bindir if shim is None else bindir + ":/usr/bin:/bin"}
+            return sh(f'. "{LIB_SH}"; charmi_scope {arg}; echo "[$SCOPE]"', env=env)
+
+    def test_missing_user_bus_falls_back_with_a_warning(self) -> None:
+        p = self.scope("#!/bin/sh\necho 'Failed to connect to user scope bus' >&2\nexit 1\n")
+        self.assertEqual(p.stdout.strip(), "[]")
+        self.assertIn("WITHOUT the 8G memory cap", p.stderr)
+
+    def test_working_systemd_run_gives_the_slice_prefix(self) -> None:
+        p = self.scope("#!/bin/sh\nexit 0\n")
+        self.assertTrue(p.stdout.startswith("[systemd-run --user --scope -q --slice=charmi.slice"), p.stdout)
+        self.assertIn("MemoryMax=8G", p.stdout)
+        self.assertEqual(p.stderr, "")
+
+    def test_already_in_the_slice_needs_no_scope_unless_nested(self) -> None:
+        in_slice = "0::/user.slice/charmi.slice/run-1.scope\n"
+        self.assertEqual(self.scope("#!/bin/sh\nexit 0\n", in_slice).stdout.strip(), "[]")
+        self.assertIn("systemd-run", self.scope("#!/bin/sh\nexit 0\n", in_slice, "nested").stdout)
+
+    def test_no_systemd_run_is_silent(self) -> None:
+        p = self.scope(None)
+        self.assertEqual((p.stdout.strip(), p.stderr), ("[]", ""))
+
+    def test_every_script_uses_the_helper(self) -> None:
+        for rel in ("x", *(os.path.join("tools", "coord", n) for n in
+                           ("gate.sh", "devbuild.sh", "regen.sh", "publish_o2.sh"))):
+            with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+                text = f.read()
+            self.assertNotIn("--slice=charmi.slice", text, rel)
+            self.assertIn("charmi_scope", text, rel)
+
+
+class PreflightSkipTests(unittest.TestCase):
+    """B6: a skipped check is reported, not hidden behind "preflight: ok"."""
+
+    def run_preflight(self, **kw) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(preflight, "find_cached_compiler", return_value=("", False)), \
+                mock.patch.object(preflight, "find_stage1_compiler", return_value=""), \
+                mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
+                mock.patch.object(preflight, "changed_files", return_value=["charmc/src/x.charmi"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = preflight.run_preflight(ROOT, base="HEAD", **kw)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_missing_compilers_print_skip_lines(self) -> None:
+        rc, out, err = self.run_preflight()
+        self.assertEqual(rc, 0)
+        self.assertRegex(err, r"preflight: SKIP fmt")
+        self.assertRegex(err, r"preflight: SKIP seed compatibility check")
+        self.assertIn("2 check(s) skipped", out)
+
+    def test_explicit_skips_are_not_reported(self) -> None:
+        rc, out, err = self.run_preflight(skip_fmt=True, skip_seed=True)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertNotIn("skipped", out)
+
+
+class RebaseMarkerTests(unittest.TestCase):
+    def test_setext_underline_in_a_log_survives_conflict_resolution(self) -> None:
+        # Covered end to end by tests/unit/test_workflow_dx.py (rebase_auto); here the marker filter alone.
+        with open(os.path.join(COORD, "rebase_auto.sh"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn('ln == "=======\\n"', text)
+        self.assertTrue(re.search(r"inside and ln\.rstrip", text))
+
+
+if __name__ == "__main__":
+    unittest.main()
