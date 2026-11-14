@@ -16,18 +16,20 @@ to read next.
 
 | You want | Run | Prints |
 |---|---|---|
-| Which file does X live in | `./x map [DIR] [-k PAT]` (default `charmc/src`) | each file: lines, header summary |
+| Which file does X live in | `./x map [DIR] [-k WORD]` (default `charmc/src`; cap output with `-k` filters, not `\| head`) | each file: lines, header summary |
 | What is in a file | `./x outline FILE [-k PAT]` (narrow with -k, not a pipe through sed/grep/head) | each declaration with `start-end` lines |
 | One function, type or constant | `./x sym NAME [paths...]` | the body (one definition) or the locations |
 | A function's signature and doc, not its body | `./x sig NAME [paths...]` | signature, kind, doc comment, `start-end` |
 | What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
 | What a call on a line resolves to | `./x def FILE:LINE[:WORD]` | the same, plus where each is defined |
 | Who uses a name | `./x uses NAME [paths...]` | each use with the declaration it is in |
-| A pattern, not a name | `./x grep [-i] [-F] [-w] [-l\|-c] REGEX [paths...]` | hits grouped by file with the declaration, at most 60 |
+| A pattern, not a name | `./x grep [-i] [-F] [-w] [-l\|-c] REGEX [paths...]` | hits grouped by file with the declaration (Markdown: the nearest heading, `[4.6 Defer]`), at most 60 |
 | What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
 | One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
 | A doc's table of contents | `./x doc internals` | headings with line ranges |
+| A list of items (backlog, checklist) | `./x doc backlog --items` (a heading narrows; `--lead 3`: each heading with 3 lines) | `start-end` and first line per list item, under its heading |
 | A decision | `./x d D-1953 2482` | those entries only |
+| Many decisions | `./x d D-1760..D-1769` (`-n 200` for more than 40 lines each) | more than 3 ids: title, 3 lines, line range each |
 | Decisions about a topic | `./x d -k 'wasm seed'` | matching titles with line ranges |
 | What is left in a slice | `./x todo 11c` (no argument: every checklist with open items) | open items only |
 | Where this lane stands | `./x st` | branch, commits, dirty files, compiler, last gate, master-ci |

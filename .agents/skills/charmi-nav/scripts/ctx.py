@@ -30,7 +30,7 @@ CHARMI_DECL = re.compile(
 CHARMI_CONST = re.compile(r"^(?P<indent> *)(?:pub )?const (?P<name>[A-Za-z_]\w*)")
 PY_DECL = re.compile(r"^(?P<indent> *)(?:async )?(?:def|class) (?P<name>\w+)")
 MD_HEADING = re.compile(r"^(?P<hashes>#{1,6}) +(?P<title>.+?)\s*$")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 MAX_OUTLINE = 250
 MAX_BODY = 150
@@ -96,18 +96,34 @@ def block_end(lines: list[str], start: int, indent: int) -> int:
     return end + 1
 
 
+def next_fence(line: str, marker: str) -> str:
+    """The open code fence after `line`: "" outside one, else its marker run.  A fence closes only with the same
+    character, at least as many, and nothing else on the line (CommonMark)."""
+    m = FENCE.match(line)
+    if not m:
+        return marker
+    run, rest = m.group(1), m.group(2)
+    if not marker:
+        return "" if run[0] == "`" and "`" in rest else run
+    return "" if run[0] == marker[0] and len(run) >= len(marker) and not rest.strip() else marker
+
+
 def md_entries(lines: list[str]) -> list[Entry]:
     out: list[Entry] = []
-    fenced = False
+    fence = ""
     for i, line in enumerate(lines):
-        if FENCE.match(line):
-            fenced = not fenced
-        m = None if fenced else MD_HEADING.match(line)
+        was_open = bool(fence)
+        fence = next_fence(line, fence)
+        m = None if fence or was_open else MD_HEADING.match(line)
         if m:
             out.append(Entry(i + 1, len(m.group("hashes")) - 1, line, m.group("title")))
-    for k, e in enumerate(out):
-        later = [o.start for o in out[k + 1:] if o.depth <= e.depth]
-        e.end = (later[0] - 1) if later else len(lines)
+    open_entries: list[Entry] = []  # headings whose section is still open, shallowest first
+    for e in out:
+        while open_entries and open_entries[-1].depth >= e.depth:
+            open_entries.pop().end = e.start - 1
+        open_entries.append(e)
+    for e in open_entries:
+        e.end = len(lines)
     return out
 
 
@@ -135,12 +151,12 @@ def print_entries(entries: list[Entry], limit: int = MAX_OUTLINE) -> None:
         print(note)
 
 
-def print_range(path: str, lines: list[str], start: int, end: int, limit: int) -> None:
+def print_range(path: str, lines: list[str], start: int, end: int, limit: int, clip_lines: bool = False) -> None:
     rel = os.path.relpath(path, ROOT)
     last = min(end, start + limit - 1)
     print(f"== {rel}:{start}-{end}")
     for n in range(start, last + 1):
-        print(f"{n}\t{lines[n - 1]}")
+        print(f"{n}\t{shorten(lines[n - 1]) if clip_lines else lines[n - 1]}")
     if last < end:
         print(f"({end - last} more lines: read {rel}:{last + 1}-{end})")
 
@@ -211,6 +227,10 @@ def cmd_sym(args: argparse.Namespace) -> int:
 
 DECISION_RANGE = re.compile(r"D-(\d{1,5})(?:\s*\.\.\s*D-(\d{1,5}))?")
 DECISION_BULLET = re.compile(r"^\* \*\*D-(\d{1,5})\b")
+FULL_DECISIONS = 3  # up to this many ids print in full; more print title, first lines and line range
+D_SUMMARY_LINES = 4  # the title and its first 3 lines
+D_FULL_LINES = 40
+MAX_DECISION_RANGE = 199
 
 
 def decision_number(text: str) -> int:
@@ -234,23 +254,112 @@ def cmd_d(args: argparse.Namespace) -> int:
         if len(hits) > 60:
             print(f"({len(hits) - 60} older matches not shown)")
         return 0 if hits else 1
-    status = 0
-    for wanted in map(decision_number, args.ids):
-        section = None
-        for e in sections:
-            for lo, hi in DECISION_RANGE.findall(e.text):
-                if int(lo) <= wanted <= int(hi or lo):
-                    section = e
-        bullet = next((i + 1 for i, line in enumerate(lines)
-                       if (m := DECISION_BULLET.match(line)) and int(m.group(1)) == wanted), None)
-        if bullet is not None:
-            print_range(path, lines, bullet, bullet, 1)
-        elif section is not None:
-            print_range(path, lines, section.start, section.end, args.lines)
+    wanted_ids = decision_numbers(args.ids)
+    summary = len(wanted_ids) > FULL_DECISIONS and args.lines is None
+    limit = D_SUMMARY_LINES if summary else (D_FULL_LINES if args.lines is None else args.lines)
+    bullets: dict[int, int] = {}
+    for i, line in enumerate(lines):
+        if m := DECISION_BULLET.match(line):
+            bullets.setdefault(int(m.group(1)), i + 1)  # the first bullet of an id wins
+    found_any = missing = False
+    printed: set[int] = set()
+    for wanted, from_range in wanted_ids:
+        found = find_decision(bullets, sections, wanted)
+        if found is None:
+            if not from_range:  # a range skips the ids nobody assigned
+                missing = True
+                print(f"D-{wanted}: not in docs/decisions.md (unassigned notes: docs/decisions/unassigned/)")
         else:
-            print(f"D-{wanted}: not in docs/decisions.md (unassigned notes: docs/decisions/unassigned/)")
-            status = 1
-    return status
+            found_any = True
+            if found[0] not in printed:  # a heading that covers several ids prints once
+                printed.add(found[0])
+                one_line = found[0] == found[1]
+                print_range(path, lines, found[0], found[1], 1 if one_line else limit, clip_lines=summary)
+    if not found_any and not missing:
+        print(f"no decision in {args.ids} (unassigned notes: docs/decisions/unassigned/)")
+    return 0 if found_any and not missing else 1
+
+
+def find_decision(bullets: dict[int, int], sections: list[Entry], wanted: int) -> tuple[int, int] | None:
+    """Lines `start, end` of decision `wanted`: its bullet, else the heading whose id range holds it."""
+    if wanted in bullets:
+        return bullets[wanted], bullets[wanted]
+    section = None
+    for e in sections:
+        for lo, hi in DECISION_RANGE.findall(e.text):
+            if int(lo) <= wanted <= int(hi or lo):
+                section = e
+    return (section.start, section.end) if section else None
+
+
+def decision_numbers(ids: list[str]) -> list[tuple[int, bool]]:
+    """`(number, from_range)` of `D-1479`, `1479` and ranges `D-1760..D-1769` / `1760..1769`."""
+    out: list[tuple[int, bool]] = []
+    for text in ids:
+        lo, dots, hi = text.partition("..")
+        first = decision_number(lo)
+        last = decision_number(hi) if dots else first
+        if not first <= last <= first + MAX_DECISION_RANGE:
+            sys.exit(f"ctx: bad decision range: {text} (at most {MAX_DECISION_RANGE + 1} ids, ascending)")
+        out += [(n, bool(dots)) for n in range(first, last + 1)]
+    return out
+
+
+LIST_ITEM = re.compile(r"^(?:[-*]|\d+\.)\s")
+MAX_OVERVIEW = 300
+
+
+def list_items(lines: list[str], start: int, end: int) -> list[Entry]:
+    """Top-level list items (`- `, `* `, `N. ` at column 0, outside fences) of lines `start..end`; an item runs
+    over the indented lines after it."""
+    out: list[Entry] = []
+    current: Entry | None = None
+    fence = ""
+    for n in range(start, end + 1):
+        line = lines[n - 1]
+        if not line.strip():
+            continue
+        indented = line[0].isspace()
+        is_fence = bool(FENCE.match(line))
+        fence = next_fence(line, fence)
+        if is_fence or fence:
+            if indented and current:
+                current.end = n
+            elif not indented and is_fence:
+                current = None  # a fence at column 0 ends the item
+        elif not indented and LIST_ITEM.match(line):
+            current = Entry(n, 0, line, "")
+            out.append(current)
+        elif indented and current:
+            current.end = n
+        elif not indented:
+            current = None
+    return out
+
+
+def print_overview(lines: list[str], sections: list[Entry], start: int, end: int, args: argparse.Namespace) -> int:
+    """`./x doc --items`: the list items of lines `start..end` under their headings; `--lead N`: each heading
+    (whole file: down to `--depth`) with its first N non-blank lines."""
+    heads = [s for s in sections if start <= s.start <= end and (args.items or args.query or s.depth <= args.depth)]
+    rows: list[Entry] = []
+    first = heads[0].start if heads else end + 1
+    if args.items:
+        rows += list_items(lines, start, first - 1)
+    for k, s in enumerate(heads):
+        body_end = heads[k + 1].start - 1 if k + 1 < len(heads) else end
+        if args.items:
+            items = list_items(lines, s.start + 1, body_end)
+            for item in items:
+                item.depth = s.depth + 1
+            rows += ([s] if items else []) + items
+        else:
+            body = [n for n in range(s.start + 1, body_end + 1) if lines[n - 1].strip()][: args.lead]
+            rows += [s] + [Entry(n, s.depth + 1, lines[n - 1], "") for n in body]
+    for e in rows[:MAX_OVERVIEW]:
+        print(f"{e.start}-{e.end}\t{'  ' * e.depth}{shorten(e.text)}")
+    if len(rows) > MAX_OVERVIEW:
+        print(f"({len(rows) - MAX_OVERVIEW} more rows: pass a heading to narrow)")
+    return 0 if rows else 1
 
 
 def cmd_doc(args: argparse.Namespace) -> int:
@@ -258,8 +367,11 @@ def cmd_doc(args: argparse.Namespace) -> int:
     lines = read_lines(path)
     sections = md_entries(lines)
     rel = os.path.relpath(path, ROOT)
+    overview = args.items or args.lead is not None
     if not args.query:
         print(f"== {rel} ({len(lines)} lines)")
+        if overview:
+            return print_overview(lines, sections, 1, len(lines), args)
         print_entries([e for e in sections if e.depth <= args.depth])
         return 0
     query = " ".join(args.query).lower()
@@ -274,6 +386,9 @@ def cmd_doc(args: argparse.Namespace) -> int:
         print_entries(hits, limit=40)
         return 0
     e = hits[0]
+    if overview:
+        print(f"== {rel}:{e.start}-{e.end}")
+        return print_overview(lines, sections, e.start, e.end, args)
     print_range(path, lines, e.start, e.end, args.lines)
     inner = [s for s in sections if e.start < s.start <= e.end]
     if e.end - e.start + 1 > args.lines and inner:
@@ -501,6 +616,7 @@ def cmd_map(args: argparse.Namespace) -> int:
 
 
 MAX_USES = 60
+HIT_CONTEXT_FILES = (".charmi", ".py", ".md", ".markdown")  # hits show the declaration or heading they are in
 
 
 def enclosing_entry(entries: list[Entry], line: int) -> Entry | None:
@@ -579,10 +695,10 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
                   + "; pass a path to see them)")
             break
         full = os.path.join(ROOT, path)
-        entries = entries_of(full, read_lines(full), consts=True) if path.endswith((".charmi", ".py")) else []
+        entries = entries_of(full, read_lines(full), consts=True) if path.endswith(HIT_CONTEXT_FILES) else []
         print(f"{path} ({len(rows)})")
         for line, text in rows[: MAX_USES - shown]:
-            where = enclosing(entries, line)
+            where = enclosing(entries, line)  # Markdown: the nearest heading, `4.6 Defer`
             print(f"  {line}\t{'[' + where + '] ' if where else ''}{shorten(text)[:100]}")
         shown += len(rows)
     return 0
@@ -776,6 +892,9 @@ def pick_compiler(top: str) -> tuple[str, bool]:
     return newest, os.path.getmtime(newest) < sources
 
 
+TRY_MODES = ("run", "check", "test", "build")
+
+
 def cmd_try(args: argparse.Namespace) -> int:
     """Compile and run (or check, or test) a small Charmi program from a file or stdin, capped and time-limited."""
     top = git("rev-parse", "--show-toplevel") or ROOT
@@ -825,10 +944,11 @@ def main(argv: list[str]) -> int:
     s.add_argument("-b", "--body", action="store_true", help="print bodies for up to 3 definitions")
     s.set_defaults(run=cmd_sym)
 
-    d = sub.add_parser("d", help="print decisions by number (D-1479 1953 ...), or -k to search their titles")
+    d = sub.add_parser("d", help="print decisions by number or range (D-1479 1953 1760..1769), or -k to search titles; "
+                       "more than 3 ids print title, 3 lines and line range")
     d.add_argument("ids", nargs="*")
     d.add_argument("-k", metavar="PATTERN")
-    d.add_argument("-n", "--lines", type=int, default=80)
+    d.add_argument("-n", "--lines", type=int, default=None, help="full text, at most N lines per entry (default 40, then the line range to read)")
     d.set_defaults(run=cmd_d)
 
     c = sub.add_parser("doc", help="one section of a Markdown file by heading text; no query lists the headings")
@@ -836,6 +956,9 @@ def main(argv: list[str]) -> int:
     c.add_argument("query", nargs="*")
     c.add_argument("-n", "--lines", type=int, default=MAX_SECTION)
     c.add_argument("--depth", type=int, default=2, help="heading levels listed without a query (default 3 levels)")
+    c.add_argument("--items", action="store_true",
+                   help="one line per top-level list item (start-end, first line) under its heading, for the section or file")
+    c.add_argument("--lead", type=int, metavar="N", help="each heading with its first N non-blank lines")
     c.set_defaults(run=cmd_doc)
 
     q = sub.add_parser("q", help="run a command with its output in a log; print only the result and failures")
@@ -887,7 +1010,7 @@ def main(argv: list[str]) -> int:
     st.set_defaults(run=cmd_st)
 
     tr = sub.add_parser("try", help="compile and run a small Charmi program from a file or stdin")
-    tr.add_argument("mode", nargs="?", default="run", choices=["run", "check", "test", "build"])
+    tr.add_argument("mode", nargs="?", default="run", help="run (default), check, test or build; omit it for `try FILE`")
     tr.add_argument("file", nargs="?", help="a .charmi file; omitted or `-`: the program is read from stdin")
     tr.add_argument("-t", type=int, default=60, metavar="SECONDS")
     tr.add_argument("flags", nargs=argparse.REMAINDER, help="after --: extra compiler flags")
@@ -896,8 +1019,14 @@ def main(argv: list[str]) -> int:
     args = p.parse_args(argv)
     if args.cmd == "try":
         args.flags = [f for f in args.flags if f != "--"]
-        if args.mode not in ("run", "check", "test", "build"):
-            p.error("try: mode is run, check, test or build")
+        if args.mode not in TRY_MODES:  # `try FILE`: the first positional is the file
+            if args.file is not None:
+                p.error("try: mode is run, check, test or build")
+            args.mode, args.file = "run", args.mode
+    if args.cmd == "doc" and args.items and args.lead is not None:
+        p.error("doc: --items and --lead are exclusive")
+    if args.cmd == "doc" and args.lead is not None and args.lead < 0:
+        p.error("doc: --lead needs N >= 0")
     if args.cmd == "d" and not args.ids and not args.k:
         p.error("d needs decision numbers or -k PATTERN")
     return args.run(args)

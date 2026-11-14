@@ -10,7 +10,7 @@ harness does not load skills by itself, read the file.
 
 | Skill | Use it when |
 |---|---|
-| `charmi-nav` | before reading or grepping anything under charmc/, std/, tests/, docs/ |
+| `charmi-nav` | before reading or grepping anything under charmc/, std/, tests/, docs/; backlog and checklists: `./x doc FILE --items` |
 | `charmi-inner-loop` | compiling, checking, formatting, testing; reading a build or test log |
 | `charmi-land` | a unit is ready to land; time box or context running out; hand-off and report format |
 | `charmi-gate-triage` | a gate, `./ci.sh` or master-ci failed or was refused; test tiers and gate reference |

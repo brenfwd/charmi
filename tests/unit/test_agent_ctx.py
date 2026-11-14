@@ -420,6 +420,119 @@ class CtxTest(unittest.TestCase):
             ctx.print_first_failure(log)
         self.assertIn("(line 53)\nFAIL: test_real", out.getvalue())
 
+    BACKLOG = (
+        "- stray preamble item\n"            # 1
+        "\n"
+        "# Backlog\n"                        # 3
+        "\n"
+        "## Parser\n"                        # 5
+        "- first item, short\n"              # 6
+        "  continued here\n"                 # 7
+        "\n"
+        "  more continuation\n"             # 9
+        "* second item\n"                    # 10
+        "```\n"
+        "- not an item in a fence\n"
+        "```\n"
+        "1. numbered item\n"                 # 14
+        "\n"
+        "## Empty\n"                         # 16
+        "prose only\n"
+        "\n"
+        "## Sema\n"                          # 19
+        "- " + "long " * 40 + "\n"           # 20
+    )
+
+    def test_fence_closes_only_with_its_own_marker_and_length(self):
+        text = "# T\n\n````\n```\n## in four\n~~~\n## in tilde\n````\n\n~~~\n```\n## in tilde two\n~~~\n\n## Real\n"
+        self.write("docs/fences.md", text)
+        _, out = self.run_ctx("doc", "fences")
+        self.assertIn("## Real", out)
+        for hidden in ("in four", "in tilde"):
+            self.assertNotIn(hidden, out)
+
+    def test_doc_items_lists_top_level_items_under_their_headings(self):
+        self.write("docs/backlog.md", self.BACKLOG)
+        code, out = self.run_ctx("doc", "backlog", "--items")
+        rows = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[1], "1-1\t- stray preamble item")
+        self.assertIn("5-15\t  ## Parser", rows)
+        self.assertIn("6-9\t    - first item, short", rows)
+        self.assertIn("10-10\t    * second item", rows)
+        self.assertIn("14-14\t    1. numbered item", rows)
+        self.assertNotIn("fence", out)
+        self.assertNotIn("Empty", out)
+        long_row = next(r for r in rows if r.startswith("20-20"))
+        self.assertTrue(long_row.endswith("..."))
+        code, out = self.run_ctx("doc", "backlog", "sema", "--items")
+        self.assertEqual(code, 0)
+        self.assertNotIn("first item", out)
+        self.assertIn("20-20", out)
+
+    def test_doc_lead_prints_each_heading_with_its_first_lines(self):
+        self.write("docs/backlog.md", self.BACKLOG)
+        _, out = self.run_ctx("doc", "backlog", "--lead", "1")
+        self.assertIn("5-15\t  ## Parser\n6-6\t    - first item, short\n", out)
+        self.assertIn("17-17\t    prose only", out)
+        self.assertNotIn("continued here", out)
+        _, out = self.run_ctx("doc", "backlog", "parser", "--lead", "2")
+        self.assertIn("continued here", out)
+        self.assertNotIn("Sema", out)
+
+    def test_decision_default_cap_names_the_rest(self):
+        body = "".join(f"line {i}\n" for i in range(60))
+        self.write("docs/decisions.md", "# D\n\n## D-001 Long\n" + body)
+        _, out = self.run_ctx("d", "1")
+        self.assertIn("(22 more lines: read docs/decisions.md:43-64)", out)
+        self.assertNotIn("line 50", out)
+        _, out = self.run_ctx("d", "1", "-n", "100")
+        self.assertIn("line 59", out)
+
+    def test_try_accepts_a_file_with_or_without_a_mode(self):
+        seen = []
+        self.addCleanup(setattr, ctx, "cmd_try", ctx.cmd_try)
+        ctx.cmd_try = lambda args: seen.append((args.mode, args.file)) or 0
+        for argv in (["a.charmi"], ["check", "a.charmi"], [], ["check"], ["-"]):
+            self.run_ctx("try", *argv)
+        self.assertEqual(seen, [("run", "a.charmi"), ("check", "a.charmi"), ("run", None), ("check", None), ("run", "-")])
+
+    def test_decision_range_prints_a_shared_heading_once_and_skips_unassigned_ids(self):
+        code, out = self.run_ctx("d", "D-010..D-012")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("## D-010..D-012 A range"), 1)
+        self.assertIn("ten to twelve", out)
+        code, out = self.run_ctx("d", "1..21")
+        self.assertEqual(code, 0)
+        self.assertNotIn("not in docs/decisions.md", out)
+        self.assertIn("## D-001 First", out)
+        self.assertIn("D-021 Another", out)
+        code, out = self.run_ctx("d", "500..502")
+        self.assertEqual(code, 1)
+        self.assertIn("no decision in", out)
+        code, out = self.run_ctx("d", "1", "999")
+        self.assertEqual(code, 1)  # a missing explicit id fails, whatever else was found
+        self.assertIn("D-999: not in docs/decisions.md", out)
+
+    def test_decision_summary_shows_three_lines_and_full_text_with_n(self):
+        self.write("docs/decisions.md", "# D\n\n## D-001 First\na\nb\nc\nd\ne\n\n## D-002 Second\nx\n")
+        _, out = self.run_ctx("d", "1..2", "D-1", "D-2")
+        self.assertIn("## D-001 First\n4\ta\n5\tb\n6\tc\n(", out)
+        self.assertIn("more lines: read docs/decisions.md:7-", out)
+        self.assertNotIn("\te\n", out)
+        _, out = self.run_ctx("d", "1..2", "D-1", "D-2", "-n", "20")
+        self.assertIn("\te\n", out)
+        _, out = self.run_ctx("d", "1", "2")
+        self.assertIn("\te\n", out)
+
+    def test_grep_in_markdown_shows_the_nearest_heading(self):
+        self.write("docs/spec.md", "# Spec\n\n## 4.6 Defer\ntext marker here\n\n### 4.6.1 Inner\nmarker deeper\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "marker", "docs")
+        self.assertIn("[4.6 Defer] text marker here", out)
+        self.assertIn("[4.6.1 Inner] marker deeper", out)
+
 
 if __name__ == "__main__":
     unittest.main()
