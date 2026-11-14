@@ -1283,7 +1283,7 @@ pub const Mqtt = struct {                              // MQTT: a type byte, a v
     // `data` is everything not yet cut; `limit` the frame size cap (FRAMING.max, or what limit_reads lowered it to);
     // `skip` how many bytes of `data` an earlier call already scanned without finding a frame (resume there: a slow
     // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at).
-    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) pipe.Reject!?pipe.Found {
+    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64, resume: &mut pipe.Resume) pipe.Reject!?pipe.Found {
         if data.len < 2 { return Ok(None) }                // None: not enough bytes yet
         var len: usize = 0
         // ... decode the varint at data[1..] into `len`, return Ok(None) if it is cut ...

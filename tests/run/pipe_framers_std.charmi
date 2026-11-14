@@ -1,6 +1,7 @@
 // std.pipe shipped scanning framers (PP7): `pipe.Mqtt(max)` (a type byte and a 1..4 byte remaining length) and
 // `pipe.WebSocket(max)` (RFC 6455 headers: 7-bit, 16-bit and 64-bit lengths, masked or not), fed one byte at a
-// time; a declared size over the bound is refused from the header, before the bytes arrive.
+// time; a declared size over the bound is refused from the header, before the bytes arrive.  `pipe.Http(max)` cuts
+// HTTP/1.1 messages by their header block and `Content-Length`.
 // expect-output:
 // mqtt: 12 131
 // mqtt too large: mqtt: frame 0: size 5003 exceeds max 4096
@@ -8,6 +9,16 @@
 // ws: 7 11 138 2
 // ws too large: websocket: frame 0: size 70000 exceeds max 4096
 // ws huge: websocket: frame 0: size 4097 exceeds max 4096
+// http: 28 44 61 18 63 76 18
+// http too large: http: frame 0: size 99 exceeds max 80
+// http header too large: http: frame 0: size 86 exceeds max 80
+// http bad length: http: frame 0: malformed value 16
+// http transfer coding: http: frame 0: malformed value 16
+// http chunked and length: http: frame 0: malformed value 0
+// http chunk size: http: frame 0: malformed value 47
+// http chunk without CRLF: http: frame 0: malformed value 57
+// http chunked too large: http: frame 0: size 117 exceeds max 80
+// http conflicting: http: frame 0: malformed value 35
 import std.collections.List
 import std.env.Env
 import std.heap
@@ -17,6 +28,7 @@ import std.str.fmt
 
 const M = pipe.Stack(struct { pub framing: pipe.Mqtt(4096) })
 const W = pipe.Stack(struct { pub framing: pipe.WebSocket(4096) })
+const H = pipe.Stack(struct { pub framing: pipe.Http(80) })
 
 // Feeds `bytes` one at a time and prints the length of every frame that comes out.
 fn pump(comptime S: type, bytes: []u8, w: dyn io.Writer) !void {
@@ -82,6 +94,48 @@ fn run(w: dyn io.Writer) !void {
     refused(W, &[0x82u8, 0x7Fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x11u8, 0x70u8], w)?
     fmt("ws huge: ").write_to(w)?
     refused(W, &[0x82u8, 0x7Eu8, 0x10u8, 0x01u8], w)?
+
+    // HTTP, fed a byte at a time: a GET without a body, a POST with 5 bytes (header name in any case), a response
+    // with a 20 byte body, a GET, a chunked POST, a chunked response (coding name in any case, an extension and a
+    // trailer) and one more GET.
+    var msgs = List(u8).init(heap.page())
+    defer msgs.deinit()
+    msgs.extend_from_slice("GET /a HTTP/1.1\r\nHost: x\r\n\r\n")?
+    msgs.extend_from_slice("POST /b HTTP/1.1\r\ncontent-length: 5\r\n\r\nhello")?
+    msgs.extend_from_slice("HTTP/1.1 200 OK\r\nContent-Length:  20 \r\n\r\n01234567890123456789")?
+    msgs.extend_from_slice("GET / HTTP/1.1\r\n\r\n")?
+    msgs.extend_from_slice(
+        "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    )?
+    msgs.extend_from_slice(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n3;x=y\r\nabc\r\n1\r\nd\r\n0\r\nT: v\r\n\r\n",
+    )?
+    msgs.extend_from_slice("GET / HTTP/1.1\r\n\r\n")?
+    fmt("http:").write_to(w)?
+    pump(H, msgs.as_slice(), w)?
+    fmt("\n").write_to(w)?
+    fmt("http too large: ").write_to(w)?
+    refused(H, "POST / HTTP/1.1\r\nContent-Length: 60\r\n\r\n", w)?
+    fmt("http header too large: ").write_to(w)?
+    refused(
+        H,
+        "GET / HTTP/1.1\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n",
+        w,
+    )?
+    fmt("http bad length: ").write_to(w)?
+    refused(H, "GET / HTTP/1.1\r\nContent-Length: +3\r\n\r\n", w)?
+    fmt("http transfer coding: ").write_to(w)?
+    refused(H, "GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", w)?
+    fmt("http chunked and length: ").write_to(w)?
+    refused(H, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n", w)?
+    fmt("http chunk size: ").write_to(w)?
+    refused(H, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5x\r\nhello\r\n", w)?
+    fmt("http chunk without CRLF: ").write_to(w)?
+    refused(H, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX", w)?
+    fmt("http chunked too large: ").write_to(w)?
+    refused(H, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n", w)?
+    fmt("http conflicting: ").write_to(w)?
+    refused(H, "GET / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc", w)?
     Ok()
 }
 
