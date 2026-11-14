@@ -324,6 +324,25 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout, "hello from wasm\none\ntwo\nhi\nwritten by wasm\n")
 
+    def test_charmc_test_runs_the_tests_under_the_wasi_runner(self):
+        # `charmc test --target wasm32-wasi` (D-2860): each test in its own process under the runtime, its
+        # verdict through a file (a WASI module has no descriptor 3).
+        need_sdk(self)
+        if shutil.which("wasmtime") is None and not os.environ.get("CHARMI_WASM_RUNNER"):
+            self.skipTest("no WASI runtime (wasmtime or $CHARMI_WASM_RUNNER)")
+        src = 'import std.testing\n\ntest "passes" {\n    testing.expect(1 + 1 == 2)?\n}\n\n' \
+              'test "fails" {\n    testing.expect(1 + 1 == 3)?\n}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "t.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            r = charmc(["test", path, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 1, out)
+            self.assertIn('"passes" ... ok', out)
+            self.assertIn('"fails" ... FAILED', out)
+            self.assertIn("1 passed; 1 failed", out)
+
     def test_threads_are_d005_at_the_import(self):
         need_sdk(self)
         with tempfile.TemporaryDirectory() as tmp:

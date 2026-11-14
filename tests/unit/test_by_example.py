@@ -75,7 +75,7 @@ def command_ok(name: str, words: list[str]) -> bool:
 def wasm_env(env: dict[str, str]) -> None:
     """A `charmi run --target wasm32-wasi` needs a WASI runtime: wasmtime, else the bootstrap's interpreter."""
     if "CHARMI_WASM_RUNNER" not in env and shutil.which("wasmtime") is None:
-        env["CHARMI_WASM_RUNNER"] = test_wasm.interpreter()
+        env["CHARMI_WASM_RUNNER"] = test_wasm.interpreter() + " --dir ."
 
 
 def run_page(name: str, command: str) -> subprocess.CompletedProcess:
