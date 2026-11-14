@@ -1,0 +1,150 @@
+// A std owner hands back a value it held without staying borrowed (decisions
+// D-2850): a method of a std owner (`OWNS_POINTEE`: `List`, `Deque`, `Map`,
+// `Shared`, ..) whose result points only at sealed objects -- a fiber
+// handle's anchor, an `Allocator`'s allocator object -- returns a value
+// holding the loans stored in the owner, not a loan on the owner.
+// * A handle popped from a `Deque` of handles is pushed back into it (a pool
+//   re-queuing unfinished fibers; was B001 + L008, D-400's known limit;
+//   formerly tests/backlog/6i_pop_push_back_handle).
+// * A `Shared(List(u8))` payload cloned out from under a `MutexGuard`
+//   outlives the guard (the Minecraft writer's queue, was L008 at `unlock`).
+// * A `List(u8)` cloned from a list over a local arena outlives the source
+//   list (it still keeps the arena borrowed: reject
+//   b001_owner_hands_back_keeps_loans).
+// expect-output:
+// joined 2
+// payloads 2 bytes 5
+// clone 4
+import std.collections.Deque
+import std.collections.List
+import std.collections.Slab
+import std.fiber.JoinHandle
+import std.fiber.Scheduler
+import std.heap
+import std.mem
+import std.str.fmt
+import std.sync.Mutex
+import std.sync.Shared
+
+fn requeue(env: &Env) !u32 {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    var q = Deque(JoinHandle(u32)).init(heap.page())
+    match s.spawn(65536, fn () u32 { 1 }) {
+        Ok(h) => match q.try_push_back(h) {
+            Ok(_) => {},
+            Err((_, h2)) => { let _ = h2.join() },
+        },
+        Err((_, f)) => { let _ = f() },
+    }
+    match q.pop_front() {
+        Some(h) => match q.try_push_back(h) {
+            Ok(_) => {},
+            Err((_, h2)) => { let _ = h2.join() },
+        },
+        None => {},
+    }
+    var total: u32 = 0
+    match q.pop_back() {
+        Some(h) => { total = total +% h.join() },
+        None => {},
+    }
+    let e = for h in q.drain() { total = total +% h.join() }
+    e.free_empty()
+    s.close()
+    Ok(total +% 1)
+}
+
+const Payload = Shared(List(u8))
+
+const Queue = linear struct {
+    packets: List(Payload),
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void {
+        let Queue { packets } = self
+        let e = for p in packets.drain() { p.deinit() }
+        e.free_empty()
+    }
+}
+
+// The writer's shape: clone each payload under the lock, write after it.
+fn take(m: &Mutex(Slab(Queue)), key: Slab(Queue).Key, out: &mut List(Payload)) usize {
+    var g = m.lock()
+    match g.get().get(key) {
+        Some(q) => {
+            for p in q.packets.as_slice() {
+                let c = p.clone()
+                match out.try_push(c) {
+                    Ok(_) => {},
+                    Err((_, c2)) => c2.deinit(),
+                }
+            }
+        },
+        None => {},
+    }
+    g.unlock()
+    var n: usize = 0
+    for p in out.as_slice() { n = n +% p.get().len() }
+    n
+}
+
+fn payload(alloc: mem.Allocator, n: u8) !Payload {
+    var l = List(u8).init(alloc)
+    errdefer l.deinit()
+    var i: u8 = 0
+    while i < n {
+        l.push(i)?
+        i = i +% 1
+    }
+    Ok(Payload.new(alloc, l)?)
+}
+
+fn queues(env: &Env) !(usize, usize) {
+    let alloc = env.allocator()
+    var packets = List(Payload).init(alloc)
+    errdefer packets.deinit()
+    packets.push(payload(alloc, 2)?)?
+    packets.push(payload(alloc, 3)?)?
+    var slab = Slab(Queue).init(alloc)
+    errdefer slab.deinit()
+    let key = slab.insert(Queue { packets: packets })?
+    let m = Mutex(Slab(Queue)).init(slab)
+    var out = List(Payload).init(alloc)
+    let bytes = take(&m, key, &mut out)
+    let n = out.len()
+    let e = for p in out.drain() { p.deinit() }
+    e.free_empty()
+    m.into_inner().deinit()
+    Ok((n, bytes))
+}
+
+fn arena_clone() !usize {
+    var a = heap.Arena.init(heap.page())?
+    errdefer a.deinit()
+    var xs = List(u8).init(a.allocator())
+    let _ = xs.push(7)
+    let cloned = xs.clone()
+    xs.deinit()
+    var ys = cloned?
+    let _ = ys.push(8)
+    let _ = ys.push(9)
+    let _ = ys.push(10)
+    let n = ys.len()
+    ys.deinit()
+    a.deinit()
+    Ok(n)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let joined = requeue(&env)
+    let qs = queues(&env)
+    let cl = arena_clone()
+    var so = env.stdout()
+    fmt("joined {}\n", joined?).write_to(&mut so)?
+    let (n, bytes) = qs?
+    fmt("payloads {} bytes {}\n", n, bytes).write_to(&mut so)?
+    fmt("clone {}\n", cl?).write_to(&mut so)?
+    env.finish()
+    Ok({})
+}

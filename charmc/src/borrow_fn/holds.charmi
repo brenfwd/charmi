@@ -539,35 +539,170 @@ fn call_result_loans(
         if op_place(a).is_none() or not returned { continue }
         let aty = otype(k, c, ts, a)?
         if not carries_loans(k, ts, aty)? { continue }
-        if unfiltered or (is_slot and first) {
-            operand_loans(k, c, ts, h, a, out)?
+        let whole = unfiltered or (is_slot and first)
+        if first and owner_hands_back(k, c, ts, call, rty)? {
+            var got = List(LoanId).init(k.alloc)
+            defer got.deinit()
+            arg_result_loans(k, c, ts, h, a, aty, res, whole, &mut got)?
+            owner_receiver_loans(k, c, ts, h, a, got.as_slice(), res, out)?
+        } else {
+            arg_result_loans(k, c, ts, h, a, aty, res, whole, out)?
+        }
+    }
+    Ok()
+}
+
+// The loans of argument `a` a call's result (whose pointees are `res`) may
+// hold: all of them when `whole` (D-099's unfiltered result, a view's
+// receiver), else those of memory a reference in the result could reach.
+fn arg_result_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    a: Operand,
+    aty: TypeId,
+    res: types.Elems,
+    whole: bool,
+    out: &mut List(LoanId),
+) Abort!void {
+    if whole { return operand_loans(k, c, ts, h, a, out) }
+    if not reaches_raw(k, ts, aty)? {
+        let reach = pointees(k, ts, aty)?
+        var related = false
+        var i: u32 = 0
+        while i < res.len and not related {
+            let pt = memo_ty(k, res, i)
+            var j: u32 = 0
+            while j < reach.len {
+                let mt = memo_ty(k, reach, j)
+                if compatible(k, ts, pt, mt)? {
+                    related = true
+                    break
+                }
+                j = j +% 1
+            }
+            i = i +% 1
+        }
+        if not related { return Ok() }
+    }
+    var ol = List(LoanId).init(k.alloc)
+    defer ol.deinit()
+    operand_loans(k, c, ts, h, a, &mut ol)?
+    var seen = List(LoanId).init(k.alloc)
+    defer seen.deinit()
+    value_loans(k, c, ts, h, ol.as_slice(), res, &mut seen, out)
+}
+
+/// A std owner's method handing back a value it held (D-2850): the call is a
+/// method of a std owner (`OWNS_POINTEE`) on a `&` / `&mut` receiver, the
+/// result points only at sealed objects (`points_only_sealed`: a fiber or
+/// thread handle's anchor, an `Allocator`'s allocator object), and no other
+/// argument can run code that made the result (a function value, closure or
+/// view).  std's owners only hand back (or copy) elements they held.
+fn owner_hands_back(k: &mut Fc, c: &Cir, ts: &mut Types, call: &cir.Call, rty: TypeId) Abort!bool {
+    let fid = match call.callee {
+        Callee.Fn(f) => f,
+        _ => return Ok(false),
+    }
+    let g = c.func(fid) ?? return Ok(false)
+    if not g.owner_method or g.thread_spawn.len > 0 { return Ok(false) }
+    if not points_only_sealed(k, ts, rty)? { return Ok(false) }
+    var pi: usize = 0
+    for lid in c.params(g) {
+        let pty = (c.local(g, cir.LocalId.try_from(lid)?) ?? return Ok(false)).ty
+        if pi == 0 {
+            let recv = match ts.kind(pty) {
+                Ty.Ref(p) => p.to,
+                _ => return Ok(false),
+            }
+            if not borrow.struct_flag_owner(ts, recv) { return Ok(false) }
+        } else if runs_code(ts, pty) {
+            return Ok(false)
+        }
+        pi = pi +% 1
+    }
+    Ok(pi > 0)
+}
+
+// A value of `ty` points at nothing but sealed objects: its references are
+// sealed views (an `Allocator`'s `dyn &RawAllocator`, D-232) and its raw
+// pointers reach only sealed std structs (D-400's anchors) or are a std
+// owner's own blocks (D-233).  Such a value cannot point into the memory it
+// was read from, only at allocator objects or anchors elsewhere.
+fn points_only_sealed(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    if borrow.reaches_open_raw(ts, ty)? { return Ok(false) }
+    let res = pointees(k, ts, ty)?
+    var i: u32 = 0
+    while i < res.len {
+        let sealed = match ts.kind(memo_ty(k, res, i)) {
+            Ty.Erased(iface) => borrow.sealed_iface(ts, iface),
+            _ => false,
+        }
+        if not sealed { return Ok(false) }
+        i = i +% 1
+    }
+    Ok(true)
+}
+
+// A value of `ty` (or what it refers to) may be code to call: a function
+// value, a closure, or a view (`dyn`, `linear dyn`, erased).  Only the type
+// itself is looked at: std's owner methods take callbacks as such
+// parameters, never inside a struct.
+fn runs_code(ts: &Types, ty: TypeId) bool {
+    var t = ty
+    while ts.kind(t) is Ty.Ref(p) { t = p.to }
+    match ts.kind(t) {
+        Ty.Fn(_) => true,
+        Ty.Dyn(_) => true,
+        Ty.LinearDyn(_) => true,
+        Ty.Erased(_) => true,
+        Ty.Struct(_) => ts.closure_of(t).is_some(),
+        _ => false,
+    }
+}
+
+// The receiver's loans for `owner_hands_back`.  The result was read out of
+// memory the receiver reaches, so it holds what was stored there: the
+// receiver's loan on a local std owner or raw-pointer holder (no dereference)
+// becomes the loans that local holds -- the loans stored in it or through its
+// raw pointers -- and the result does not keep the local borrowed.  A loan on
+// a parameter's memory, through a dereference, on other memory, or on a place
+// that may hold an allocator object itself (D-246: the result's `Allocator`
+// may point into it) is kept.
+fn owner_receiver_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    a: Operand,
+    got: []LoanId,
+    res: types.Elems,
+    out: &mut List(LoanId),
+) Abort!void {
+    // Only the receiver's own loans lead to the owner; the loans `got` adds
+    // from what that memory holds (D-246's allocator-object loans) stay.
+    var path = List(LoanId).init(k.alloc)
+    defer path.deinit()
+    operand_loans(k, c, ts, h, a, &mut path)?
+    for lid in got {
+        let own = shas_loan(path.as_slice(), lid)
+        if not own or is_ext(k, lid) or k.forged_loan == Some(lid) {
+            sadd_loan(out, lid)?
             continue
         }
-        if not reaches_raw(k, ts, aty)? {
-            let reach = pointees(k, ts, aty)?
-            var related = false
-            var i: u32 = 0
-            while i < res.len and not related {
-                let pt = memo_ty(k, res, i)
-                var j: u32 = 0
-                while j < reach.len {
-                    let mt = memo_ty(k, reach, j)
-                    if compatible(k, ts, pt, mt)? {
-                        related = true
-                        break
-                    }
-                    j = j +% 1
-                }
-                i = i +% 1
-            }
-            if not related { continue }
+        let place = loan(k, lid)?.place
+        let pty = ptype(k, c, ts, place)?
+        // Memory a value can be read out of: a std owner's blocks, or what a
+        // raw pointer (a guard's) reaches; a loan on other memory (the bytes
+        // a FixedBuffer lends) is one the allocator object needs.
+        let container = borrow.struct_flag_owner(ts, pty) or borrow.reaches_open_raw(ts, pty)?
+        let read_from = container and not c.has_deref(place) and not holds_allocator_object(k, ts, res, pty)?
+        if read_from {
+            held(h, holder(place.local), out)?
+        } else {
+            sadd_loan(out, lid)?
         }
-        var ol = List(LoanId).init(k.alloc)
-        defer ol.deinit()
-        operand_loans(k, c, ts, h, a, &mut ol)?
-        var seen = List(LoanId).init(k.alloc)
-        defer seen.deinit()
-        value_loans(k, c, ts, h, ol.as_slice(), res, &mut seen, out)?
     }
     Ok()
 }
