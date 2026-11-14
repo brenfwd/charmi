@@ -43,7 +43,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
      "tests/unit/test_phase6d.py, editors/vscode/test (spec examples, keywords), tests/unit/test_std_perf.py"),
     (("docs/internals.md",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
     (("docs/minecraft-protocol.md",), ("minecraft", "static"), "tests/minecraft/test_data.py (static runs it too)"),
-    (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md"), (), "documentation"),
+    (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md", ".agents/*"), (), "documentation"),
     # The editor extension: only its own tests read it (no test outside editors/ names it).
     (("editors/*",), ("vscode",), "the VS Code extension"),
     # The language server's tests (tests/run_lsp.py imports tests/run_tests.py, not the reverse).

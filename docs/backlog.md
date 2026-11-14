@@ -82,188 +82,46 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   share the CFG, loans and liveness between a function's summary run and its check run (the setup is the same; about
   a third of what is left); fewer temporary lists per instruction in `transfer_holds` / `untrack_place`.
 
-### Language ergonomics (study of examples/minecraft, 2026-11-07; docs/ergonomics-minecraft.md)
+### Language ergonomics (Phase 11 closed 2026-11-14; docs/ergonomics-charmc.md, D-1814)
 
-Ranked as in the study's section 1.  Language-level first, then std, then docs.  Scheduled 2026-11-08 as Phase 11
-(docs/checklists/phase11-ergonomics.md maps every item below to a slice or a recorded "won't do"); each slice starts
-with a design decision (the study's section 6 lists the open questions).
+Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked open items from the `11v` re-study (`tools/ergo_counts.py` + `tests/run/ergo_log_query.charmi`, `D-1814`..`D-1815`) and slice reviews follow the closed-item record.
 
-2026-11-08: docs/ergonomics-charmc.md repeated the study on charmc (200k lines; the "charmc:" notes below) and re-ranked
-across both corpora.  Combined rank: (1) #1 defer, (2) #3 pattern tests, (3) #2 error lifting, (4) #9 `?` on an
-Option, (5) #4 with #11 equality and string patterns, (6) #13 writable `pub` fields, (7) #12 typed ids, (8) #10 `is`,
-(9) #6a `@noescape`, (10) #8a `Ok()`; then std #9 map keys, #14 `&[]`, #8e, std #10 sort, #6, std #11, #15, #7, #5.
+#### Remaining ergonomics backlog (re-ranked 2026-11-14)
 
-- ergonomics #1 (§3.1, highest), **`defer <call>` for linear values**: `defer x.deinit()` runs on every exit with
-  `errdefer`'s named-value / disarm rule (skipped when the value was consumed, L012 when only some paths consume it);
-  no implicit drop.  Evidence: 299 bare release statements, 143 `errdefer`s mostly paired with a tail `x.deinit()`,
-  duplicated cleanup cascades (server.charmi:244-279, tick.charmi:1192-1199).  Checker; reuses the errdefer machinery.
-  charmc: 3,539 bare releases, 1,667 errdefers, 265 functions releasing one value on 2+ exits (most often `continue` in
-  a worklist loop, so the defer is per block as in Zig); CONVENTIONS.md's outer/inner function split exists only to
-  dodge it.  Combined rank 1.
-- ergonomics #2 (§3.2, very high), **automatic error lifting on `?`** into the variant of the target error set that
-  wraps the source error (`Io(IoError)`; opt-in per variant), plus `AllocError` -> `OutOfMemory`.  Errors that hand a
-  linear value back stay explicit.  Evidence: 19 `Err(e) => return Err(X.Wrap(e))` arms, 33 `map_err`, 14 adapter fns
-  (`oom`, `oom_box`, `oom_chunk`, `proto`, `ior`, `nbt_error`, ...) used 64+ times.  Checker (typing of `?`).  charmc:
-  2,713 `oom(..)` calls through 43 module-private adapters, because `Abort` has no `OutOfMemory`; the opt-in should name
-  the source (`Internal @from(AllocError, None)`, shared with #9).  Combined rank 3.  **Done in 11f (D-1650, D-1651).**
-  Left from its reviews (2026-11-10): (a) a whole `E2!T` is not an `E!T`, so a tail `oom(x)` became `Ok(x?)` (20 sites in
-  the Minecraft server, ~370 in charmc): consider lifting whole results at a function's tail (the T001 help says
-  `Ok(x?)`); (b) lifting cannot nest, so an enum that wrapped `AllocError` inside another variant
-  (`ConnError.Proto(ProtoError.OutOfMemory)`) needs its own `OutOfMemory`; (c) `.V` where a `fn(P) ?E` is expected is
-  T018 (unwrap the option like `check_dot_variant` does for values); (d) a multi-value variant `Pair(A, B)` as a
-  function is `fn((A, B)) E`, not `fn(A, B) E`; (e) constructor-value mismatches: `CE.W == e` (T007) has no `CE.W(..)`
-  help, `let f: fn(u32) u32 = Some` says "a value of `?T`", a wrong arity says "takes a payload"; (f) a bare `CE.W`
-  statement is a silently discarded function value (a "constructor value discarded" warning would catch `CE.W` for
-  `CE.W(x)`); (g) T055 for a linear source misses a source struct still being defined when the enum's body is checked
-  (uses are still L001/L006); (h) `Ok`/`Err` as functions without an expected type (generic `map`) stay T018.
-- ergonomics #3 (§3.3, very high), **pattern tests**: `let PAT = e else { <diverges> }`, `if PAT = e { }` and
-  `while PAT = e { }`, desugared to `match`; the `else` must bind the non-matching value unless every other variant
-  is a free value (linearity).  Evidence: 62 `None => {}`, 55 `Ok(_) => {}`, 15 `Err(_) => {}`, 8 `_ => return Err`
-  arms; Option matches nested 3-4 deep (tick.charmi:726-736).  Parser + desugar.  charmc: 1,518 `None => {}`, 641 `_ =>
-  {}`, 320 `Ok(_) => {}`, 897 `_ => return` arms (let-else shapes), 778 nested `=> match`; suggested spelling `e is PAT`
-  (with #10).  Combined rank 2.
-- ergonomics #4 (§3.4, high; **done in 11h, D-1670**; remaining here: the integer tag constants that are not yet enums and the `NONE` sentinels (11l), the lint for numeric ASCII is won't-do), **`==` on payload-free enums and on slices** (`[]u8` with `mem.eql` semantics, or at
-  least a lint pointing at `mem.eql`).  Evidence: `(a as usize) == (b as usize)`, `WIRE: u32` magic tags instead of an
-  enum (types.charmi:43-54), 3 hand-written `mem_eq`/`eq`.  Also a lint for numeric ASCII where `b'x'` would do.
-  charmc: 1,036 `mem.eql(u8, ..)` (720 against a literal), 251 integer tag constants standing in for enums, `kind_is(a,
-  b) { (a as u8) == (b as u8) }` helpers; `==` on `?T` is the porting-friction item below.  Combined rank 5 (with #11).
-- ergonomics #5 (§3.5, high), **comptime toolkit in `std.meta`**: comptime string concat / format / eq, matching on
-  type kind (`T.is(.Struct)`), a reflective struct constructor (so `gen_decode` need not be a macro), and user field
-  annotations.  codec.charmi and std/json/derive.charmi each re-implement `is`, `same`, `eq`, `cat`, `drop`; the
-  write-up's two `unsafe` comptime string joins go away.  New comptime builtins + std; medium cost.  charmc: no new
-  evidence (not derive-heavy); rank unchanged, last of the language items.
-- ergonomics #6 (§3.6, high), **flow facts that survive conversions and container lengths**: `if i < xs.len()` proves
-  `xs[i]` on a `List`, `x >= 0` proves `x as usize`, `enumerate` / `indices` yield proven indices.  Evidence: 47
-  never-taken fallbacks, 18 `?? &0`, 265 wrapping operators, dead guards (`if n < 36 { out[n] = .. }`),
-  `(len as i64).bit_cast(u64) as usize` x6.  Range analysis; medium-high cost.  charmc: 402 `?? &0`; probe: `if i <
-  xs.len() { xs.as_slice()[i] }` is still P005 and its note prints raw bounds (`[0, 18446744073709551614]`), while `i +=
-  1` under `while i < xs.len()` is already accepted (so charmc's 1,967 `+% 1` are port style).  Combined rank after #15.
-- ergonomics #6a (docs/minecraft-writeup.md proposal 1, D-420; high; **2026-11-10: planned as inferred escape analysis,
-  slice 11m, D-1602**, after docs/review-2026-11-10.md §5.3: per-function loan summaries, `@noescape` only where no
-  body is visible), **`@noescape` parameters** (spec 4.4): *"A
-  reference or slice parameter may be declared `@noescape` (a function's body is checked to store no loan of it in
-  another argument, a result or a global); a call then passes no loan from that argument anywhere."*  std marks the
-  copying methods (`List.extend_from_slice`, `List.from_slice`, `String.push_str`, `io.Writer.write` and those built
-  on them).  Today a call is judged by its signature alone, so a method that only copies from a slice is assumed to
-  keep it: one `[]u8` field makes every `&mut self` method's argument storable (the B001 cascade), a writer over
-  `&mut List(u8)` keeps every written slice borrowed (`Writer.string` L008), and `fn of(doc: &Document, alloc)
-  Owner` that copies from `doc` is B004, which forces owner / worker splits and long loose parameter lists
-  (server.charmi's 6-parameter handlers, §3.9).  Sound because the body is checked; inferring it for read-only
-  parameters is a later, interprocedural step.  Checker (callee body rule + call-site loan rule) + std annotations;
-  medium cost.  charmc: CONVENTIONS.md bans slices and references in any struct a `&mut` method receives, so all text is
-  `Text` pool ids (1,873 uses) and argv is `Arg { i, from, to }`; probe: a `Lexer { src: []u8 }` with `bump(self: &mut
-  Self, name: []u8)` keeps the argument's owner borrowed (B002 / L008).  Combined rank 9 (up).
-- ergonomics #7 (§3.7), **CLOSED, no-go (D-1740, the user, 2026-11-11): use the sub-struct pattern (docs/idioms.md L4;
-  tick.charmi `Outbox`).**  Original entry: **disjoint-field method receivers / partial `self` borrows**
-  (`self: &mut Self.{out, stats}`), so a method can hold `&mut self.players[i]` while calling one that touches only
-  `self.out`.  Evidence: tick.charmi re-looks players up 26 times, 5 copy-a-tuple-to-end-the-borrow blocks,
-  `to_viewers` allocates a temporary list per broadcast.  Borrow checker + signature syntax; high cost (splitting
-  the struct is the interim workaround).  charmc: 1,096 `= *(arena.get(id) ?? ..)` copy-outs and 126 extract-to-tuple
-  matches; #13 removes the worst source (whole-`self` accessors).  Stays medium.
-- ergonomics #8a (§3.9), **`Ok()` for `E!void`** (67 `Ok({})` sites).  Parser only.  charmc: 2,015 `Ok({})`.  Combined
-  rank 10 (up).
-- ergonomics #8b (§3.8), **calling a linear closure value directly** (`f()` consumes `f`; today `var g = f; g()`,
-  server.charmi:303-314).  Checker fix.
-- ergonomics #8c (§3.9), **`for (i, x) in xs.enumerate()`** (19 manual index loops) and the formatter normalising
-  fully qualified enum arms to `.Variant` where the scrutinee type is known (175 sites).
-- ergonomics #8d (§3.9), check that `[SAMPLE_MAX]T` works as an array length (server.charmi `Roster` repeats `12`
-  five times beside `SAMPLE_MAX = 12`); a bug if it does not, an llm.md line if it does.
-- ergonomics #8e (2026-11-07 discussion; keeps spec 3's "no global allocator", D-224), **allocate like an existing
-  value**: sugar for the common `List(u8).init(self.alloc)` inside methods, e.g. `List(u8).init_in(self)` /
-  `xs.new_like()`, taking the allocator from a value that stores one.  The allocator source stays visible; no
-  default or implicit allocator (rejected: failure injection, `@export` C threads, `FixedBuffer`/`Arena`
-  semantics, capability discipline).  Only 32 of the example's 484 functions take an allocator, so low priority.
-  charmc: 759 scratch containers made on `heap.page()` (whole OS pages each, outside the leak checker), 395 of them in
-  functions that already receive a context or allocator: where the allocator is more than a word away, code reaches for
-  a global one.  Raised to medium.
-- ergonomics #9 (ergonomics-charmc §3.3, high), **`?` on an Option in an `E!T` function**: `None` lifts into the one
-  variant of `E` marked `@from(None)` (opt-in, shares #2's attribute; without the marker it stays T001, D-071).
-  `xs.get(i)?`, `u32.try_from(n)?`, `c.func(fid)?`.  Evidence: charmc's 1,629 `?? return Err(Abort.Internal)` (+104
-  `LOWER_ERROR`, 40 `PErr.Internal`) on lookups and conversions that cannot fail.  Today's best (docs/idioms.md): one
-  `Abort!&T` accessor per arena.  Rust `.ok_or(E)?`, Zig `orelse return error.X`.  Checker; low cost.
-- ergonomics #10 (§3.2, medium-high), **`e is PAT` boolean test** (Rust `matches!`, C# `is`): `tok.kind is .Kw`,
-  `ck.ts.kind(t) is .Int(_)`; on a linear scrutinee it borrows.  The same construct can bind in `if`/`while`
-  conditions and so spell #3.  Evidence: charmc's 334 `match e { P => true, _ => false }` and the `is_x` helper fns
-  around them.  Parser + desugar; low cost.
-- ergonomics #11 (§3.4, high with #4), **string-literal patterns** for `[]u8` scrutinees (`match op { "fadd" | "fsub"
-  => .., _ => .. }`), today T015 "not supported yet".  Evidence: charmc's 720 `mem.eql(u8, x, "lit")`, 45 if-chains
-  of 4+ literal compares (299 lines; parser.charmi:104 has 23, deps.charmi:1803 the TOML keys).  Lowered to a length
-  switch + memcmp.  Low-medium cost.
-- ergonomics #12 (§3.6, medium-high; on top of "Distinct numeric types" below), **typed ids and arenas**: `const
-  NodeId = distinct u32` ids, a std `Arena(T, Id)` whose `push` returns the id (minting checked inside std) and whose
-  `get(id)` needs no `as usize`, and a niche (`distinct(.niche = MAX) u32`) so `?NodeId` is 4 bytes with `==`.
-  Evidence: charmc's 590 `.get(id as usize)` + 143 `.get_mut(id as usize)`, 278 `u32.try_from(xs.len())`, 1,439
-  `NONE` sentinels (567 `== NONE`), and D-660 (all ids are interchangeable `u32` aliases).  Raise the `distinct`
-  slice's priority with ids as its first use.
-- ergonomics #13 (§3.5, high), **write access to `pub` fields of a linear struct from other modules**, granted per
-  field (`pub mut ds: Diagnostics`; D-086's read-only default stays).  This is the fourth porting-friction item below.
-  Evidence: charmc's 125 `fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }` accessors and ~2,300 calls
-  (`ck.ds()` 1,170); an accessor borrows all of `self`, so `ck.ds().add(ck.ts.name())` is B001 where
-  `ck.ds.add(ck.ts.name())` compiles.  Visibility rule; low cost.
-- ergonomics #14 (§3.9), **`&[]` typed from the expected type** (parameter, field, annotated `let`); today T018.
-  This is the first porting-friction item below.  Evidence: charmc's 159 `const NO_X: [0]T = []`, 44 copies of
-  `fn no_labels() []Label { NO_LABELS[0..0] }`.  Low cost.
-- ergonomics #15 (§3.11, small batch): (a) a variant constructor as a function value, `r.map_err(CE.Proto)?` (T002
-  today); (b) explicit discriminants `enum(u8) { A = 1, B = 2 }` (**done in 11h, D-1671**; the stored tag is still the variant index, so a C-compatible enum layout, `@bit_cast` of such an enum to its discriminant and an `extern "c"` enum parameter are a separate feature: D-330 refuses `@repr` on enums);
-  (c) branches of string literals of different lengths unify to `[]u8` without an expected type (`fmt(.., if n == 1
-  { "" } else { "s" })` is T001 `&[0]u8` vs `&[1]u8`); (d) one constructor name across std containers
-  (`List.init(alloc)` vs `String.new(alloc)`).
-- ergonomics std #1 (§4), **linear-aware Option/Result helpers**: `as_ref` / `as_mut`, `opt.consume(|x| ..)` /
-  `mem.dispose_opt`, lazy `opt.ok_or(e)`, `r.or_dispose()` / `r.or_else_back(f)` for hand-backs (43
-  `Err((_, back)) => back.deinit()` arms), a generic `mem.dispose(T, x)` covering `?T`.  charmc: 0 `map_err`; lazy
-  `ok_or` is the no-marker spelling of #9.
-- ergonomics std #2 (§4), **scoped locking**: `mutex.with(|g| ..)` / `fiber.with_lock(m, |x| ..)` returning the
-  closure's value (17 manual `unlock`s; no holding across a park).
-- ergonomics std #3 (§4), **`std.meta` comptime helpers** shared by std.json and user derives (moves codec/json's
-  private `is`, `same`, `eq`, `cat`); the library half of #5.
-- ergonomics std #4 (§4), **byte / ASCII helpers**: `ascii.is_alpha/is_digit/is_alnum`, `str.trim_bytes` where it is
-  found, `List.resize(n, v)` / `push_n`, `List.put_be(at, x)` / `Writer.put_be32`.
-- ergonomics std #5 (§4), **a small CLI argument parser**: unit 1 done (`std.cli`, phase 11u, D-1800..D-1806;
-  examples/minecraft migrated).  Open (D-1806): W003 / `@compile_warning` and `@compile_error` at the user's span,
-  `doc` on `Field` rows (so `///` is the help), qualified names, `List(T)`, `Duration` / `ByteSize`, config file and
-  `--print-config`, man page and completions, `-abc`, charmc's driver (phase B, needs a seed).
-- 11u findings (2026-11-11): (a) an annotation's `bool` field cannot be named alone (`@arg(positional)` is T062;
-  clap's `#[arg(short)]`): a bare name of a `bool` field could mean `= true` for every annotation (11q's parser);
-  (b) no reflective enum constructor: std.cli builds subcommand variants with a `quote` macro (`gen_commands`), as
-  std.json does; a `meta.build` for a variant would remove both; (c) `text.fmt("{}", (V.MIN, V.MAX))` with a `u32`
-  `V` is T004 "4294967295 does not fit in `i32`" inside std (untyped integers in a tuple are `i32`, D-003); std.cli
-  types the bounds first, but the error should say "untyped integer in a tuple" and suggest a typed `let`;
-  (d) `cli`'s `default = ".."` is checked only at run time (a comptime `convert` would check it at the declaration).
-  (e) a std `@compile_error` keeps its primary span in std (D-1807 adds a label at the user's call); moving the
-  primary span to the user's call changes 114 reject expectations in 46 files (`C011 at fn .. in <std>/..`).
-- 11u unit 2 review (2026-11-11), deferred: (f) the program name given to `cli.write_completions` / `write_man` is
-  written as is: a name with spaces or quotes (`"my prog's"`) gives a broken bash function name, `#compdef` line and
-  `.TH`; it is a run-time value (often `argv[0]`'s base name), so the fix is quoting per shell plus a sanitized
-  function name (`_my_prog_s`), not a C011.  Real programs pass a plain command name; not done for lack of time.
-  (g) W003 has no "in the instance .." notes (C011 has them): `@compile_warning` in a generic user function used with
-  two types prints the same warning twice at one span; the notes would tell them apart (or identical ones could be
-  merged, as `iteration_notes` does for `comptime for`).  (h) an overflowing duration (`--t 99999999999999999999d`)
-  gets the generic "must be a duration such as 90s .." message; `duration()` returns `?Duration` and cannot say "too
-  long".  (i) `µs` is not a unit (Go takes it; `us` is).  (j) enum variants have no `.doc` row (subcommand help
-  still comes from the payload struct's `@arg`).  (k) completions leave out `--no-x` and nested subcommands' options
-  (D-1810).
-- ergonomics std #6 (§4; also 6.1c write-up, D-415), **a shared immutable buffer** for broadcasts (an `Arc`-like
-  `Shared(List(u8))` or a refcounted slab entry): 168 million per-player copies in the soak.
-- ergonomics std #7 (§4), **packet metadata helper** (`pub const META = proto.packet(ids.X, .Login, .In)` instead of
-  three consts; ids generated from the same table).
-- ergonomics std #8 (§4), **`List.find` / `position(|x| ..)`** and `iter().enumerate()` (`Game.find`,
-  tick.charmi:352).
-- ergonomics std #9 (ergonomics-charmc §3.10), **composite map keys**: tuples, plain-data structs and payload-free
-  enums whose parts are keys hash and compare structurally (extend `key_kind`); and C011 for such a type must not say
-  "declare `fn hash`" (impossible for a tuple) or point into std.  Evidence: charmc packs `(a << 32) | b` keys by hand
-  87 times (77 `Map(u64, ..)`, borrow.charmi:905 `TypeMemos`).
-- ergonomics std #10 (§3.10), **`sort_by` / `sort_by_key` with a capturing closure** (inferred `comptime F: type`, as
-  `thread.spawn` takes one).  Evidence: charmc's support/sort.charmi `sort_ctx`, three copies of `sort_texts` and a
-  `less_bytes` duplicating `mem.compare`.
-- ergonomics std #11 (§3.10), **`meta.tag_name(E, &e)`** (five lines over `E.variants` + `@tag_of`, works today).
-  Evidence: charmc's 260 `.Variant => "Variant",` arms.
-- ergonomics std #12 (§3.10), **`fmt` into `List(u8)`** (`append_to_bytes`, or `List(u8)` as an `io.Writer`) and
-  runtime widths (`{:>w$}`).  Evidence: charmc builds all text in `List(u8)`; about 30 hand-written decimal
-  formatters (`std.str.fmt_u64` exists) and llvmir's hand padding.
-- ergonomics docs (§4 item 9), **discoverability**: a "Charmi for Rust developers" table in docs/llm.md mapping
-  `if let`, `?` with `From`, `Drop`, `==` to today's idioms (`match`, `map_err`, `errdefer`, `mem.eql`, `b'x'`);
-  the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
-  `b'x'` literals).  Also a style line: `let _ =` on a plain integer result (`fetch_add`) is not required by W001.
+1. **Closure shape inference from `comptime F: type` (`T064` / `std #10` follow-up, D-1782, D-1831):** allow capturing closures in `sort_by` / `sort_by_key` and user generic helpers (`apply`, `once`) without explicit parameter annotations or manual `sort_by_ctx`, and infer closure `Ok` / `Err` types in generic combinators (`11x` reviews).
+2. **`Str` / `[]u8` ordering & `&"lit"` coercion (`11v` review, D-1815):** add `<` / `.cmp()` on `Str` (fixing `T007`'s `"== does not compare structs"` wording when the operator is `<`) and allow `&"lit"` to coerce cleanly to `&Str` in calls such as `Map(Str, V).get(&"key")`.
+3. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`; add `+%=` for wrapping counters (`N1`).
+4. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
+5. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
+6. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
+7. **Other open language/std follow-ups:** `@noescape` limits on promised interfaces without `@satisfies` (`D-1721`), `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
+
+#### Closed Phase 11 items (2026-11-08 .. 2026-11-14)
+
+- **#1 (`defer <call>`):** **Done in 11c (D-1620..D-1629).** `errdefer` fell `1,667 -> 950` in `charmc` (`2,470` `defer` calls).
+- **#2 (error lifting on `?` via `@from`):** **Done in 11f (D-1650..D-1659).** `oom(` dropped `2,713 -> 105` (-96.1%). Review leftovers listed in item 5 above.
+- **#3 & #10 (`e is PAT` & `let PAT = e else { .. }`):** **Done in 11d & 11e (D-1630..D-1649).** `bool-arm` `334 -> 40` (-88.0%), `None => {}` `1,518 -> 351` (-76.9%).
+- **#4 & #15b (`==` on enums/?T/slices & explicit discriminants):** **Done in 11h (D-1670..D-1679).** `mem.eql` against literals `720 -> 0` (-100%).
+- **#5 & std #3 (`std.meta` toolkit, type match, annotations):** **Done in 11p & 11q (D-1750..D-1769).**
+- **#6 & #8c (`List.len()` / `mem.index_of` / `as` flow facts, `enumerate`):** **Done in 11n + `11n-phaseb` (D-1730..D-1739).** `coalesce-&0` `402 -> 58` (-85.6%).
+- **#6a (inferred escape analysis / `@noescape` summaries):** **Done in 11m (D-1720..D-1722).**
+- **#7 (disjoint-field receivers):** **Closed no-go (D-1740): use sub-struct pattern (idioms L4).**
+- **#8a, #8b, #8d, #14, #15a, #15c (`Ok()`, linear closures, `[CONST]T`, `&[]`, variant fns, string branches):** **Done in 11b & 11f (D-1610..D-1619, D-1651).** `Ok({})` `2,015 -> 6` (-99.7%), `no_labels()` `44 -> 0`.
+- **#8e & std #6 (`new_like()` & `Shared(T)`; `init_in` dropped):** **Done in 11t (D-1790..D-1793).**
+- **#9 (`?` on `?T` via `@from(None)`):** **Done in 11g (D-1660..D-1669).** `internal` `1,773 -> 214` (-87.9%).
+- **#11 (string-literal patterns):** **Done in 11i & 11w (D-1680..D-1689, D-1820..D-1825).**
+- **#12 (niche `distinct` ids & `Arena(T, Id)`):** **Done in 11l (D-1710..D-1719);** `charmc/src/ids.charmi` migrated, `List`-backed call-site migration open in item 6.
+- **#13 (`pub mut` fields):** **Done in 11j (D-1690..D-1699).** `accessor fn` / `ck.ds()` `125 / 1,170 -> 0 / 0` (-100%).
+- **#15d, std #1, std #2, std #4, std #8 (std helpers, `with_lock`, `std.ascii`, `List.find`/`position`, `X.init`):** **Done in 11r (D-1770..D-1779).**
+- **std #5 (`std.cli`):** **Done in 11u (D-1800..D-1812);** 11u findings `(a)`–`(k)` remain below.
+- **std #7 (`std.wire`):** **Done in 11q (D-1760..D-1769).**
+- **std #9, #10, #11, #12 (composite map keys, `sort_by_key`/`sort_by_ctx`, `meta.tag_name`, `fmt` to `List(u8)` + widths):** **Done in 11s (D-1780..D-1785).** `packed-key` `87 -> 44`, `name-arm` `260 -> 132`.
+- **Additional Phase 11 slices:** `11k` `distinct` numerics (`D-1700..D-1709`), `11w` `Str`/printing (`D-1820..D-1829`), `11x` closures/inference (`D-1830..D-1833`), `11y` `std.pipe` (`D-1840..D-1849`), `11z` network demos (`D-1850..D-1859`), `11aa` LSP quick fixes & generated `deinit` (`D-1860..D-1869`), `11ab` codegen builder (`D-1880..D-1889`), and `11v` Rust mapping in `docs/getting-started.md`, `idioms.md` cleanup, & re-study (`D-1813..D-1815`).
+
+*(Original `11a` / `11u` / `11f` detailed review notes preserved below where open items remain.)*
+
+- 11f reviews (2026-11-10), open: (a) tail `E2!T` -> `Ok(x?)`; (b) nested `AllocError` lifting; (c) `.V` for `fn(P) ?E`; (d) multi-value variant as `fn((A, B)) E`; (e) `CE.W == e` help; (f) bare `CE.W` discard warning; (g) T055 on still-defined linear struct; (h) generic `Ok`/`Err` without expected type.
+- 11u reviews (2026-11-11), open: (a) bare `bool` annotation fields (`@arg(positional)`); (b) reflective enum variant constructor; (c) untyped integer in tuple `T004` help; (d) comptime `cli` default validation; (e) std `@compile_error` call-site primary span (`D-1807`); (f) shell-quoting program names in `write_completions`/`write_man`; (g) `W003` instantiation notes; (h) overflowing duration diagnostic; (i) `µs` unit alias; (j) enum variant `.doc` rows; (k) `--no-x` / nested subcommand completions (`D-1810`).
 
 ### Found in the wave-5 integration (integ6, 2026-11-11)
 

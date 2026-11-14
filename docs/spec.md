@@ -982,7 +982,7 @@ hello/
 
 **Dependencies.** `charmi.toml` lists them by path or git URL; the key is the package's `[package] name` with `-` written `_`, and it is the first segment of the module paths of its modules (`import http.client`). A dependency whose root holds a module of the package's own name (`src/http.charmi`, what `charmi new http --lib` makes) is imported by the name alone: `import http` is module `http.http`, as `import http` is in the package itself (D-2022). A dependency must have `name` (a missing `version` is `0.0.0`, D-2020); `version = "1.2"` on the entry is a caret requirement on it. `[dev-dependencies]` have the same form and are visible only to modules of the package's own `tests/` root (also when such a file is built, checked or tested on its own); a name cannot be in both tables.
 
-**The `charmi` command.** A package is made, built, tested and given dependencies with `charmi` (the compiler under the language's name, D-2018): `charmi new NAME`, `run`, `test`, `build` (into `target/<profile>/NAME`), `check`, `add`, `remove`, `tree`, `update`, `clean`; `charmi help CMD` lists a command's options. Diagnostics and results are also available as NDJSON events with `--json` (docs/llm.md "Machine-readable output", D-2023).
+**The `charmi` command.** A package is made, built, tested and given dependencies with `charmi` (the compiler under the language's name, D-2018): `charmi new NAME`, `run`, `test`, `build` (into `target/<profile>/NAME`), `check`, `add`, `remove`, `tree`, `update`, `clean`; `charmi help CMD` lists a command's options. Diagnostics and results are also available as NDJSON events with `--json` (D-2023).
 
 **Targets** (D-2431). A root `charmi.toml` may configure per-target overrides in `[targets."TRIPLE"]` (matching canonical triples or aliases such as `"aarch64-linux"`): `c_flags`, `system_libs`, `link_args`, `static` (`true` / `false`) and `runner` (the command prefix used by `charmi run`, `charmi test`, `charmi fuzz` and `charmi bench` when executing `--target TRIPLE`). CLI flags (`--static` / `--no-static`, `--link-arg`) take precedence over target overrides, which in turn override `[build]`. Unknown keys or invalid field shapes in `[targets."TRIPLE"]` are `D004`; dependency manifests' `[targets.*]` tables are ignored.
 
@@ -1565,8 +1565,7 @@ Moved on 2026-11-01: the Minecraft server that was planned here as a benchmark w
 - [ ] Better range analysis (interprocedural summaries for small functions).
 - [ ] Async/await designed around linear futures, if event loops prove too painful.
 - [ ] Windows target, WebAssembly target.
-- [ ] Getting-started documentation for people (user request 2026-11-01): short, simple pages that assume Rust knowledge — install and first program, the ideas that differ from Rust (linear types, no panics and range proofs, comptime instead of traits and macros, errors and `errdefer`), a tour of std, packages and tests — each with runnable examples checked by CI.
-- [ ] Revise `docs/llm.md` (the dense reference for LLMs, first written 2026-11-01 after slice 5.1b) to the language as it then stands: every code block compiles with the current compiler, and features listed as not yet implemented are moved into the body.
+- [x] Getting-started documentation (`docs/getting-started.md`) and removal of stale `docs/llm.md` (user decision `cce61cd3`): concise "Charmi for Rust developers" mapping moved into `docs/getting-started.md` (11v, D-1813), with runnable examples checked by CI.
 - [ ] Language reference and tutorial.
 - [x] Port the language server and formatter to `charmc` (tooling lane 2026-11-09: `charmc fmt` D-1410..D-1418, `charmc lsp` D-1450..; docs/lsp.md, editors/vscode starts `charmc lsp`).
 
@@ -1578,28 +1577,30 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [x] 11b. Small sugar: `Ok()` for `E!void`, `&[]` typed from the expected type, string-literal branches joined to `[]u8`, constructor arms typed from sibling arms, linear closure calls, warning W002 for a local shadowing an import alias.
 - [x] 11c. `defer x.deinit()` for linear values, with `errdefer`'s named-value disarm rule on every exit.
 - [x] 11d. Pattern tests: `e is PAT` as a boolean, and binding in `if` / `while` conditions with `and` chains.
-- [ ] 11e. `let PAT = e else { .. }`.
-- [ ] 11f. Error lifting on `?` and `return Err(e)` through `@from` on enum variants; variant constructors as function values.
-- [ ] 11g. `?` on an option in an `E!T` function through `@from(None)`.
-- [ ] 11h. `==` on payload-free enums, `?T`, slices and arrays; explicit enum discriminants.
+- [x] 11e. `let PAT = e else { .. }`.
+- [x] 11f. Error lifting on `?` and `return Err(e)` through `@from` on enum variants; variant constructors as function values.
+- [x] 11g. `?` on an option in an `E!T` function through `@from(None)`.
+- [x] 11h. `==` on payload-free enums, `?T`, slices and arrays; explicit enum discriminants.
 - [x] 11i. String-literal patterns (phase A: the feature, D-1680, D-1681; phase B: migration).
-- [ ] 11j. `pub mut` fields: write access to a linear struct's fields from other modules, granted per field.
-- [ ] 11k. `distinct` numeric types with opt-in operator sets.
+- [x] 11j. `pub mut` fields: write access to a linear struct's fields from other modules, granted per field.
+- [x] 11k. `distinct` numeric types with opt-in operator sets.
 - [x] 11l. Typed ids: distinct ids with a niche (`?Id` in 4 bytes), `Arena(T, Id)`.
 - [x] 11m. Inferred escape analysis: per-function loan summaries used at every call site, so a slice argument that a function only reads is borrowed for the call only; `@noescape` only where no body is visible (`extern`, `dyn`, `fn` values).
 - [x] 11n. Flow facts through `List.len()`, signed-to-unsigned casts and `try_from`; `List` indexing; proven-index iteration.
-- [ ] 11o. Disjoint-field receivers (`self: &mut Self.{a, b}`): the go/no-go measurement after 11j and 11m; the feature only if it says go.
+- [x] 11o. Disjoint-field receivers (`self: &mut Self.{a, b}`): the go/no-go measurement after 11j and 11m; the feature only if it says go.
 - [x] 11p. Comptime toolkit: `std.meta` string and type helpers, type match, `@compile_error` as `never`, an unshadowable reflection spelling.
 - [x] 11q. Field and type annotations readable by reflection; a reflective struct constructor; `std.wire`, declarative binary protocols (packets as annotated structs, explicit varint kinds, byte order and limits, custom wire types, framing); `std.json` field renaming.
-- [ ] 11r. std: linear-aware option and result helpers, scoped locking with closures, `List.find` / `position` / `resize`, `std.ascii`, one constructor name.
+- [x] 11r. std: linear-aware option and result helpers, scoped locking with closures, `List.find` / `position` / `resize`, `std.ascii`, one constructor name.
 - [x] 11s. std: composite map keys, `sort_by_key` / `sort_by_ctx` (capturing closures deferred, D-1782), `meta.tag_name`, `fmt` into `List(u8)` and run-time widths.
-- [ ] 11t. std: allocating like an existing value, and `Shared(T)` for shared immutable data.
+- [x] 11t. std: allocating like an existing value, and `Shared(T)` for shared immutable data.
 - [x] 11u. std: `std.cli`, an argument parser derived from structs: subcommands as enums of structs, library flag groups composed without globals, fully qualified flag names with compile-time collision warnings, typed values, flag > env > config file > default layering, generated help, man page and shell completions.
-- [ ] 11v. Docs and the re-study: the Rust mapping in `docs/llm.md`, `docs/idioms.md` without resolved "Awkward today" notes, counts after Phase 11.
-- [ ] 11w. Strings and printing: string literals coerce to `Str`, one method naming table across `[]u8` / `Str` / `String`, `==` and string patterns on every string type, one-line printing (`io.println`, a static `write_to`), `.len` on every container.
+- [x] 11v. Docs and the re-study: the Rust mapping in `docs/getting-started.md`, `docs/idioms.md` without resolved "Awkward today" notes, counts after Phase 11.
+- [x] 11w. Strings and printing: string literals coerce to `Str`, one method naming table across `[]u8` / `Str` / `String`, `==` and string patterns on every string type, one-line printing (`io.println`, a static `write_to`), `.len` on every container.
 - [x] 11x. Closures and inference: closure parameter and result types from the expected `fn` type, an optional empty capture list, inferred error sets for closures, and a comptime type parameter inferred from a `T` / `&T` argument.
 - [x] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.
 - [x] 11z. Network demos on `std.wire` and `std.pipe`: minimal HTTP/1.1, WebSocket and DNS servers and a port of the protobuf example, proving the two modules fit protocols other than Minecraft's.
+- [x] 11aa. Language-server quick fixes and code generation: `defer` / `deinit` fixes, generated `deinit`, structured edits (`D-1860..D-1869`).
+- [x] 11ab. charmc code generation that reads like what it generates: a function builder, named slots, shared entry code (`D-1880..D-1889`).
 
 ### Phase 12: The build tool
 
@@ -1607,16 +1608,16 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 
 - [x] 12a. Build cache I: the `obj` and `build` namespaces of 8.7 in `charmc` (whole compiles and objects reused while every input is unchanged), `charmc cache dir|stats|clean`, `--no-cache`, the size limit, and CI judging every test case twice.
 - [x] 12a2. Relocatable cache entries: no absolute path, user name or `$HOME` in keys and input logs; two checkouts of a package, or a copied cache, share entries (a compile whose output names its directory stays its own) (8.7, D-2006).
-- [ ] 12b. Build cache II: parsed files, a checked-std cache and the per-function checker entries, for a sub-second `check` after an edit.
-- [ ] 12c. The `charmi` command (charmc's binary under the language's name, D-2018): `--version`, `new`, `init`, `help`, `target/<profile>/`, `[package] edition` (part 1, D-2019); `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `--json` (docs/checklists/phase12c-charmi-command.md); part 2 `add` / `remove` / `tree` / `update` / `clean` (D-2020..D-2022); part 3 status lines, `--json` (build, check, run, `--version`), `build/bin/charmi` on PATH, `~/.cache/charmi`, per-command usage (D-2023, `tree --json` D-2026; the gate open).
-- [ ] 12d. Profiles (`[profile.dev]`, `[profile.release]`, custom ones with `inherits`, `--release`, `--profile`, `-O1`, `-O3`) instead of flags (D-2027; docs/checklists/phase12d-profiles.md).
+- [x] 12b. Build cache II: parsed files, a checked-std cache and the per-function checker entries, for a sub-second `check` after an edit.
+- [x] 12c. The `charmi` command (charmc's binary under the language's name, D-2018): `--version`, `new`, `init`, `help`, `target/<profile>/`, `[package] edition` (part 1, D-2019); `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `--json` (docs/checklists/phase12c-charmi-command.md); part 2 `add` / `remove` / `tree` / `update` / `clean` (D-2020..D-2022); part 3 status lines, `--json` (build, check, run, `--version`), `build/bin/charmi` on PATH, `~/.cache/charmi`, per-command usage (D-2023, `tree --json` D-2026; the gate open).
+- [x] 12d. Profiles (`[profile.dev]`, `[profile.release]`, custom ones with `inherits`, `--release`, `--profile`, `-O1`, `-O3`) instead of flags (D-2027; docs/checklists/phase12d-profiles.md).
 - [x] 12e. Workspaces: several packages with one lock, one cache and one build directory.
 - [x] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).
-- [ ] 12g. Git dependencies by semver tag with minimal version selection, one major version per build, `vendor`, `--locked`, `tree --why|--outdated --check|--verbose`, `charmi.lock` v2, `D026` library branch warning, `CHARMI_GIT_PROTOCOL`, `[workspace] fetch-limit`, `add` audit line (units 1-4 landed; reverse-DNS identity mounts and `N013` deferred to backlog).
+- [x] 12g. Git dependencies by semver tag with minimal version selection, one major version per build, `vendor`, `--locked`, `tree --why|--outdated --check|--verbose`, `charmi.lock` v2, `D026` library branch warning, `CHARMI_GIT_PROTOCOL`, `[workspace] fetch-limit`, `add` audit line (units 1-4 landed; reverse-DNS identity mounts and `N013` deferred to backlog).
 - [x] 12h. Declarative generators written in Charmi, C sources and system libraries in the manifest; no build scripts (`c_sources`, `c_include`, `c_flags`, `system_libs` + `[build.system_libs.X] link`, `--static` / `aarch64-linux` C sources, `[[build.generate]]` sandboxed & cached in namespace `gen` for root and dependencies, `charmi audit` listing, LSP generator hover attribution; D-2058..D-2065, D-2266..D-2269, D-2310..D-2314, `D019`, `D024`).
 - [x] 12i. Runners: `watch`, `bench` blocks, more of `test` (docs/checklists/phase12i-watch-bench.md, D-2066).  Unit 1: `charmi watch [CMD ARGS...]` repeats `check` (the default), `build`, `run`, `test` or `fmt` when a file under the package's directory changes (not `target/`, `.git/`, hidden or editors' temporary files); a run starts after 100 ms without changes; a change cancels a `run` / `test` in progress (the program too) and restarts it; polling, at most 1% of a core (D-2067, D-2068).
 - [x] 12j. Fuzz blocks with reflection-derived inputs, `charmi fuzz` parallel runner & corpus replay, `charmi target list|add|remove`, auto-installed Linux/WASI cross runtimes, `[targets."TRIPLE"]` manifest overrides and static-by-default Linux cross builds.
-- [ ] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests (unit 1: the package's and std's site, Markdown, cross-links, search, `--open`, doc examples in `charmi test`; D-2082, D-2083; docs/checklists/phase12k-doc.md).
+- [x] 12k. `charmi doc`: local HTML documentation from doc comments, examples run as tests (unit 1: the package's and std's site, Markdown, cross-links, search, `--open`, doc examples in `charmi test`; D-2082, D-2083; docs/checklists/phase12k-doc.md).
 - [x] 12l. Remote build cache (opt-in): `[cache] remote = "URL"` in the workspace root or `CHARMI_REMOTE_CACHE=URL`; plain HTTP `GET` / `PUT` (`<URL>/<ns>/<key>`) or `file:///DIR`; read-only by default (`--remote-cache-write` / `CHARMI_REMOTE_CACHE_WRITE=1` on CI); `charmi cache verify`, `--no-remote-cache`, `-v` download summary, parallel prefetch and background upload during link; a failing remote warns once and continues locally (8.7, D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440).
 - [x] 12m. Scale and affected-only work (docs/checklists/phase12m-scale-affected.md, D-2094..D-2097, D-2180..D-2183, D-2450..D-2454): `build|check|test --affected[=REV]` and `charmi query members|deps|rdeps|why|affected` over the package graph (`affected.charmi`); single-read lazy manifest loading and `wsmeta` memoization (`workspace.charmi`); dynamic FIFO pool + GNU make `fifo:` jobserver (`testjobs.charmi`); stat-validated workspace `check` fast path (`fastcheck.charmi`); `git sparse-checkout` cone skipping and shallow-clone diagnostics.
 - [x] 12n. Toolchain pinning: `toolchain = "HASH"` in the workspace root (or a lone package) names the compiler by the identity `charmi --version` prints; a different compiler warns once (an error with `--locked-toolchain` / `CHARMI_LOCKED_TOOLCHAIN=1`), `charmi toolchain show|pin` (7.6, D-2098).

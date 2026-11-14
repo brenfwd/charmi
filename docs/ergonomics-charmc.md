@@ -578,3 +578,80 @@ in 3.1 splits the files at `fn` lines and counts `NAME.deinit()` per name).
 | p14 | `r.map_err(CE.Proto)`: T002; `enum(u8) { A = 1 }`: S001 |
 | p15 | `ck.ds().add(ck.ts.name())` through a `&mut self` accessor: B001; `ck.ds.add(ck.ts.name())`: compiles |
 | m1 | a linear struct's `pub` field written from another module: T005 / T006 (D-086) |
+
+---
+
+## After Phase 11 (2026-11-14, slice 11v re-study)
+
+Measured on `a519cdb3` with `uv run python tools/ergo_counts.py` across `charmc/src`, `std`, and `examples/minecraft` (`src/` + `bot/src/`), compared against the `11a` baseline (`D-1601`, `2026-11-08`). Also shown with `+ 11n-phaseb` (`c0480382`, 16 `mem.index_of` `[k + 1..len]` slice migrations in `charmc/src`: `-10` lines, `-16` `??`, `-16` `+% 1`).
+
+Between `11a` and `11v`, Phases 11 (`11b`..`11ab`) and 12 (`12a`..`12n`, LSP, build cache, MVS, generators, doc, watch/bench/fuzz, remote cache, scale) added **+77,215 lines (+38.4%)** to `charmc/src` and **+13,423 lines (+38.1%)** to `std`. Even against nearly 40% more code, the target boilerplate counts fell sharply across the codebase:
+
+### Before / after counts (`charmc/src` and `std`, plus `examples/minecraft` after)
+
+| Pattern (`tools/ergo_counts.py`) | `charmc` 11a | `charmc` 11v (`+11n-b`) | Change | `std` 11a | `std` 11v | `mc` 11v |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lines` | 200,835 | 278,060 (`278,050`) | +38.4% | 35,222 | 48,645 | 11,138 |
+| `functions` | 8,031 | 10,957 | +36.4% | 2,845 | 3,637 | 384 |
+| `match` | 7,146 | 6,899 | -3.5% | 546 | 683 | 230 |
+| `question` (`?`) | 24,761 | 38,106 | +53.9% | 1,250 | 1,760 | 650 |
+| `coalesce` (`??`) | 4,525 | 4,906 (`4,890`) | +8.1% | 603 | 831 | 148 |
+| `coalesce-return` (`?? return`) | 2,799 | 1,974 | -29.5% | 436 | 479 | 77 |
+| `internal` (`?? return Err(Abort.Internal)`) | 1,773 | 214 | **-87.9%** | 0 | 0 | 0 |
+| `release` (bare release statements) | 3,539 | 3,215 | -9.2% | 196 | 232 | 218 |
+| `errdefer` | 1,667 | 950 | **-43.0%** | 55 | 54 | 80 |
+| `defer-call` (`defer x.deinit()`) | 0 | 2,470 | new idiom | 0 | 52 | 83 |
+| `ok-unit` (`Ok({})`) | 2,015 | 6 | **-99.7%** | 199 | 0 | 0 |
+| `oom(` / `fn oom` | 2,713 / 43 | 105 / 1 | **-96.1% / -97.7%** | 0 / 0 | 0 / 0 | 0 / 0 |
+| `none-empty` (`None => {}`) | 1,518 | 351 | **-76.9%** | 37 | 23 | 12 |
+| `wild-empty` (`_ => {}`) | 641 | 424 | -33.9% | 8 | 8 | 1 |
+| `ok-empty` (`Ok(_) => {}`) | 320 | 105 | **-67.2%** | 51 | 31 | 8 |
+| `err-empty` (`Err(_) => {}`) | 18 | 16 | -11.1% | 8 | 3 | 4 |
+| `arm-return` + `arm-continue-break` | 897 | 1,072 + 246 | +46.9% | 20 | 39 + 11 | 15 + 16 |
+| `arm-match` (`=> match`) | 778 | 875 | +12.5% | - | 13 | 13 |
+| `extract-tuple` | 126 | 86 | -31.7% | - | 70 | 2 |
+| `bool-arm` (`P => true, _ => false`) | 334 | 40 | **-88.0%** | ~25 | 20 | 5 |
+| `mem.eql(u8` / `mem.eql-literal` | 1,036 / 720 | 46 / 0 | **-95.6% / -100%** | 54 / 18 | 1 / 0 | 0 / 0 |
+| `tag-const` (`const X: uN = <int>`) | 251 | 797 | +217.5% | 135 | 212 | 192 |
+| `.get(as usize)` / `.get_mut(as usize)` | 590 / 143 | 894 / 228 | +51.5% / +59.4% | 1 / 0 | 2 / 1 | 0 / 0 |
+| `u32.try_from(len)` | 278 | 376 | +35.3% | 0 | 0 | 0 |
+| `NONE` / `== NONE` | 1,439 / 567 | 1,255 / 395 | -12.8% / -30.3% | 0 / 0 | 0 / 0 | 0 / 0 |
+| `accessor fn` / `ck.ds()` | 125 / 1,170 | 0 / 0 | **-100%** | - | 6 / 0 | 0 / 0 |
+| `Text` | 1,873 | 2,106 | +12.4% | 48 | 62 | 0 |
+| `packed-key` / `Map(u64` | 87 / 77 | 44 / 44 | **-49.4% / -42.9%** | 0 / 2 | 0 / 3 | 1 / 3 |
+| `[0]T = []` / `[0..0]` / `no_labels()` | 159 / 48 / 44 | 109 / 5 / 0 | **-31% / -90% / -100%** | 1 / 1 / 0 | 0 / 1 / 0 | 5 / 0 / 0 |
+| `heap.page()` | 759 | 731 | -3.7% | 30 | 57 | 0 |
+| `coalesce-&0` (`?? &0` / `?? 0`) | 402 | 58 | **-85.6%** | 65 | 23 | 10 |
+| `+% 1` / `while i <` / `for i in 0..` | 1,967 / 1,346 / 30 | 3,483 (`3,467`) / 928 / 36 | +76.3% / **-31.0%** / +20% | 331 / 113 / 20 | 471 / 103 / 43 | 104 / 25 / 3 |
+| `let _ =` | 721 | 1,139 | +58.0% | 101 | 145 | 119 |
+| `copy-out` (`= *(..)`) | 1,096 | 788 | **-28.1%** | 39 | 50 | 8 |
+| `name-arm` (`.Variant => "Variant"`) | 260 | 132 | **-49.2%** | - | 22 | 16 |
+| `map_err` | 15 | 23 | +53.3% | 0 | 0 | 0 |
+| `unlock` | - | 0 | - | - | 15 | 15 |
+| `hand-back-arm` | - | 9 | - | - | 19 | 15 |
+| `sort-fn` | - | 14 | - | - | 11 | 0 |
+| `String.new` | - | 0 | - | - | 2 | 0 |
+| `unsafe` | - | 271 | - | - | 993 | 0 |
+| `closure-typed-params` | - | 1 | - | - | 8 | 3 |
+| `closure-empty-captures` | - | 0 | - | - | 0 | 0 |
+| `explicit-comptime-arg` | - | 9 | - | - | 4 | 0 |
+
+### What collapsed and what genuinely remains
+
+**Resolved across the tree:**
+- **Error lifting & `?` on options (`11f`, `11g`):** `oom(` calls dropped `2,713 -> 105` (-96.1%, 1 remaining `fn oom`), `?? return Err(Abort.Internal)` fell `1,773 -> 214` (-87.9%), and `Ok({})` dropped `2,015 -> 6` (-99.7%, `11b`).
+- **String equality, literal patterns & `pub mut` (`11h`, `11i`, `11j`, `11w`):** `mem.eql` against a literal dropped `720 -> 0` (-100%), `mem.eql(u8` `1,036 -> 46` (-95.6%), and `accessor fn` / `ck.ds()` went `125 / 1,170 -> 0 / 0` (-100%).
+- **Pattern tests & `defer` (`11c`, `11d`, `11e`):** `bool-arm` fell `334 -> 40` (-88.0%), `None => {}` `1,518 -> 351` (-76.9%), `Ok(_) => {}` `320 -> 105` (-67.2%), and `errdefer` `1,667 -> 950` (-43.0%) as `defer x.deinit()` reached `2,470` call sites in `charmc`.
+- **Flow facts (`11n` + `11n-phaseb`):** `coalesce-&0` (`?? &0` / `?? 0`) dropped `402 -> 58` (-85.6%) and `while i <` dropped `1,346 -> 928` (-31.0%), with `11n-phaseb` eliminating the remaining 16 `mem.index_of` `[k + 1..len]` slice fallbacks.
+- **Map keys & `tag_name` (`11s`):** `packed-key` / `Map(u64` nearly halved (`87/77 -> 44/44`), and `.Variant => "Variant"` arms halved (`260 -> 132`).
+
+**Remaining friction and unmigrated sites:**
+1. **`charmc/src` list-backed ids vs `Arena` (`11l` migration):** While `charmc/src/ids.charmi` defines niche `distinct` ids, much of `charmc` (including Phase 12's new modules) still stores parallel `List`s with `NONE` (`1,255` uses, `395` `== NONE`), `.get(as usize)` (`894`), `.get_mut(as usize)` (`228`), and `u32.try_from(len)` (`376`), plus `788` copy-outs (`= *(..)`). Migrating those tables to `Arena(T, Id)` and `?Id` is mechanical cleanup (`11l` / port artifacts), not missing language support.
+2. **Allocator-less helper functions (`heap.page()`):** `11t` migrated ~870 sites where an allocator was in reach, leaving `731` `heap.page()` calls in functions without an allocator parameter (`docs/backlog.md` `#8e` / `D-1793`).
+3. **Integer constants in new code (`tag-const` `251 -> 797`, `+% 1` `1,967 -> 3,483`):** Phase 12 codegen/wire/ELF/Mach-O modules added protocol and binary encoding constants (genuine byte/opcode values rather than shadow tag enums) and wrapping counters (`N1`; no `+%=`).
+4. **Remaining language & std ergonomics (re-ranked in `docs/backlog.md`, corroborated by the 405-line `tests/run/ergo_log_query.charmi` review, `D-1815`):**
+   - Capturing closures in `sort_by` / `sort_by_key` (generic `comptime F: type` lacks an expected `fn` shape for `T064`, `D-1782`) and `closure-typed-params` (`11x` reviews).
+   - `Str` / `[]u8` ordering (`<` / `.cmp()`; `sa.name < sb.name` currently prints `T007: == does not compare structs`) and `map.get(&"lit")` requiring `let k: Str = "lit"` before `&k` (`&"lit"` hits `T001`).
+   - `for x in list` direct iteration (currently requires `.as_slice()` / `.iter()`), `min(a.len, b.len)` loop-bound flow facts, `let .. else |other|` variant narrowing (`11e` reviews), per-field binding modes in `match &mut` (`11j` reviews), and `+%=` wrapping assignment.
+   - Manual `deinit(self: Self)` `L011` on `self.field.deinit()` (requires destructuring `self`, mitigated by `11aa`'s generated `deinit` / `std.meta.release_fields`).
+   - Remaining unmigrated sites in `charmc`, `std`, and `examples/minecraft`: `214` `internal`, `105` `oom(`, `132` `name-arm`, `15` `unlock` in `minecraft` (`with_lock`), and `2` `String.new` in `std`.

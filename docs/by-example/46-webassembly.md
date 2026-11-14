@@ -47,7 +47,7 @@ To keep the module, `charmi build 46-webassembly.charmi --target wasm32-wasi -o 
   preopening); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in [Files](29-files.md), not an error number: WASI's differ
   from Linux's.
 - Threads, sockets, `std.event`, [fibers](28-fibers.md) and `std.crypto` are not available: importing one is
-  compile error D005 (error codes are listed in [llm.md](../llm.md)). Spawning a process fails at run time.
+  compile error D005 (error codes are listed in [internals.md](../internals.md)). Spawning a process fails at run time.
 - WASI preview 1 only: no components and no browser target.
 - Next steps: [examples/](../../examples/README.md) for longer programs, [spec.md](../spec.md) for the target list.
 
