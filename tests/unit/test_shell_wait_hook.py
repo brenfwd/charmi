@@ -46,6 +46,10 @@ class WaitHookTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
+        # The hook pauses between looks for a call in the transcript; the tests must not.
+        pause = mock.patch.object(hook.time, "sleep", lambda seconds: None)
+        pause.start()
+        self.addCleanup(pause.stop)
         log = mock.patch.object(hook, "LOG", os.path.join(tmp.name, "hook.log"))
         log.start()
         self.addCleanup(log.stop)
@@ -139,9 +143,23 @@ class WaitHookTest(unittest.TestCase):
         self.assertEqual(hook.called_tool(self.payload("toolu_sub", main)), "Monitor")
         self.assertEqual(self.run_payload(self.payload("toolu_sub", main)), "")
 
+    def test_a_call_written_a_moment_later_is_found_on_a_later_look(self):
+        main = self.transcript("", "toolu_other", "Bash")
+        pauses = []
+
+        def harness_writes_the_call(seconds):
+            pauses.append(seconds)
+            if len(pauses) == 3:
+                self.transcript("", "toolu_late", "Monitor")
+
+        self.assertEqual(hook.called_tool(self.payload("toolu_late", main), pause=harness_writes_the_call), "Monitor")
+        self.assertEqual(pauses, [hook.LOOKUP_PAUSE] * 3)
+
     def test_an_unknown_call_is_treated_as_bash(self):
         main = self.transcript("", "toolu_other", "Monitor")
-        self.assertEqual(hook.called_tool(self.payload("toolu_missing", main)), "")
+        looks = []
+        self.assertEqual(hook.called_tool(self.payload("toolu_missing", main), pause=looks.append), "")
+        self.assertEqual(len(looks), hook.LOOKUP_ATTEMPTS - 1)
         self.assertIn('"deny"', self.run_payload(self.payload("toolu_missing", main)))
         self.assertIn('"deny"', self.run_payload({"tool_name": "Bash", "tool_input": {"command": self.LOOP}}))
         self.assertFalse(hook.holds_the_turn({"command": "x", "run_in_background": True}))
