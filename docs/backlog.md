@@ -580,3 +580,5 @@ package (and kept across requests), so references cost one package analysis, not
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
+
+* Overwriting a field does not drop the loan it held (`rd.src = &tmp; rd.src = &arr` keeps `tmp` borrowed) — imprecision, not unsound (sealedview review, D-3281).
