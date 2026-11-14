@@ -1626,7 +1626,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [x] 11p. Comptime toolkit: `std.meta` string and type helpers, type match, `@compile_error` as `never`, an unshadowable reflection spelling.
 - [x] 11q. Field and type annotations readable by reflection; a reflective struct constructor; `std.wire`, declarative binary protocols (packets as annotated structs, explicit varint kinds, byte order and limits, custom wire types, framing); `std.json` field renaming.
 - [x] 11r. std: linear-aware option and result helpers, scoped locking with closures, `List.find` / `position` / `resize`, `std.ascii`, one constructor name.
-- [x] 11s. std: composite map keys, `sort_by_key` / `sort_by_ctx` (capturing closures deferred, D-1782), `meta.tag_name`, `fmt` into `List(u8)` and run-time widths.
+- [x] 11s. std: composite map keys, `sort_by_key` / `sort_by_ctx` (capturing closures: `sort_by` takes a closure bound, D-2720; was deferred, D-1782), `meta.tag_name`, `fmt` into `List(u8)` and run-time widths.
 - [x] 11t. std: allocating like an existing value, and `Shared(T)` for shared immutable data.
 - [x] 11u. std: `std.cli`, an argument parser derived from structs: subcommands as enums of structs, library flag groups composed without globals, fully qualified flag names with compile-time collision warnings, typed values, flag > env > config file > default layering, generated help, man page and shell completions.
 - [x] 11v. Docs and the re-study: the Rust mapping in `docs/getting-started.md`, `docs/idioms.md` without resolved "Awkward today" notes, counts after Phase 11.
