@@ -74,13 +74,12 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 
 #### Remaining ergonomics backlog (re-ranked 2026-11-14)
 
-1. **Closure shape inference from `comptime F: type` (`T064` / `std #10` follow-up, D-1782, D-1831):** allow capturing closures in `sort_by` / `sort_by_key` and user generic helpers (`apply`, `once`) without explicit parameter annotations or manual `sort_by_ctx`, and infer closure `Ok` / `Err` types in generic combinators (`11x` reviews).
-2. **`Str` / `[]u8` ordering & `&"lit"` coercion (`11v` review, D-1815):** add `<` / `.cmp()` on `Str` (fixing `T007`'s `"== does not compare structs"` wording when the operator is `<`) and allow `&"lit"` to coerce cleanly to `&Str` in calls such as `Map(Str, V).get(&"key")`.
-3. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`.
-4. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
-5. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
-6. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
-7. **Other open language/std follow-ups:** `@noescape` limits on promised interfaces without `@satisfies` (`D-1721`), `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
+1. **`Str` / `[]u8` ordering & `&"lit"` coercion (`11v` review, D-1815):** add `<` / `.cmp()` on `Str` (fixing `T007`'s `"== does not compare structs"` wording when the operator is `<`) and allow `&"lit"` to coerce cleanly to `&Str` in calls such as `Map(Str, V).get(&"key")`.
+2. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`.
+3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
+4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
+5. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
+6. **Other open language/std follow-ups:** `@noescape` limits on promised interfaces without `@satisfies` (`D-1721`), `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
 
 #### Closed Phase 11 items (2026-11-08 .. 2026-11-14)
 
@@ -311,9 +310,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 * A malformed glob such as `["["]` is a literal `[` (there are no character classes) and reports "matches no file".
 ### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
 
-- **Untyped parameters of a closure passed for a `comptime F: type`** (D-351: `spawn`, `apply`, `once`): `F` has no
-  `fn` signature to take parameter types from, so such closures (which have captures, and so never coerce to `fn`)
-  still write their parameter types.  Closing it needs a bound on `F` (`F: fn(&T) bool`-like), a design of its own.
+- **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
+  before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
+  closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
+  result standing for `_`.
 - **11x review friction (2026-11-11), deferred.**  (1) A left-out result with no expected type is `void` and a
   non-void tail is dropped silently (`let c = fn (x: i32) { x }`): infer `R` from the tail, or a note at the use's
   T001 (a declared `fn g(x: i32) void { x }` is accepted too, so a wider rule).  (2) In an `if` / `while` head `fn (`
@@ -484,11 +484,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   attribute std puts on the function, which needs a seed link before std may use it, or a summary of the callee's body).
 - A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check.
 
-- 11s (D-1782, user decision default), `sort_by` with a capturing closure: a closure passed for a `comptime F: type`
-  parameter gets no expected `fn` type (T064 for `fn (a, b) {..}`), so 11s kept `sort_by(fn(&T, &T) bool)` and added
-  `sort_by_ctx(&ctx, ..)`.  A capturing form needs a compiler rule giving a closure literal an expected shape from the
-  callee (a bound such as `comptime F: fn(&T, &T) bool`).  Repro: `fn run(comptime F: type, f: F) .. run(fn (p, q) {
-  *p < *q })` is T064.
 - 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
   private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
   hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.

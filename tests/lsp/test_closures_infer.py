@@ -1,6 +1,7 @@
 """The language server and phase 11x's inference (decisions D-1831, D-1833): hover on a closure parameter written
 without a type shows the type the expected `fn` type gives it; signature help at a call that leaves out a comptime
-type argument (`mem.swap(&mut a, &mut b)`) highlights the parameter the argument fills, not `comptime T: type`."""
+type argument (`mem.swap(&mut a, &mut b)`) highlights the parameter the argument fills, not `comptime T: type`; the
+same for a closure bound `comptime F: fn(u32) bool` (D-2690), whose closure's parameters hover with the bound's types."""
 
 from __future__ import annotations
 
@@ -17,8 +18,13 @@ fn apply(f: fn(u32, &i64) bool, x: u32) bool {
     f(x, &y)
 }
 
+fn apply_bound(comptime F: fn(u32) bool, x: u32, f: F) bool { f(x) }
+
 pub fn main(env: Env) void {
     let ok = apply(fn (n, lim) { (n as i64) < *lim }, 1)
+    let cap: u32 = 3
+    let big = apply_bound(4, fn |cap| (m) { m > cap })
+    _ = big
     var a: u32 = 1
     var b: u32 = 2
     mem.swap(&mut a, &mut b)
@@ -75,6 +81,13 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertIn("lim: &i64", self.hover("fn (n, lim)", len("fn (n, ")))
         # a use in the body has the same type
         self.assertIn("lim: &i64", self.hover("*lim }", 1))
+
+    def test_closure_bound(self):
+        self.assertIn("m: u32", self.hover("fn |cap| (m)", len("fn |cap| (")))
+        sh = self.signature("apply_bound(4, ", len("apply_bound("))
+        self.assertEqual(self.active_label(sh), "x: u32")
+        sh = self.signature("apply_bound(4, ", len("apply_bound(4, "))
+        self.assertEqual(self.active_label(sh), "f: F")
 
     def test_signature_help_with_the_type_argument_left_out(self):
         sh = self.signature("mem.swap(&mut a, &mut b)", len("mem.swap("))

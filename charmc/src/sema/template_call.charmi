@@ -81,13 +81,134 @@ const Inferred = struct {
     param: usize,
     ty: TypeId,
     at: Span,
+    /// A closure literal passed for a bound `comptime F: fn(..) R` (D-2690): checked when `F` is bound, against the
+    /// bound evaluated with the earlier parameters known, so `ty` is not known yet.
+    closure: ?ast.NodeId,
 }
 
-fn inferred_at(xs: []Inferred, i: usize) (TypeId, Span) {
+fn inferred_at(xs: []Inferred, i: usize) ?Inferred {
     for x in xs {
-        if x.param == i { return (x.ty, x.at) }
+        if x.param == i { return Some(x) }
     }
-    (core.ERR, NO_SPAN)
+    None
+}
+
+/// Where a call's comptime parameter types are evaluated: the callee's module, owner and parameter scope (the earlier
+/// parameters bound), and the parameter's name.
+const BoundSite = struct {
+    module: ?ids.ModId,
+    owner: ?TypeId,
+    scope: ids.ScopeId,
+    pname: ast.Sym,
+}
+
+/// The type a left-out comptime parameter `params[i]` is bound to and the argument that gave it (`ERR` after an
+/// error).  For a closure bound `comptime F: fn(P1, .., Pn) R` (D-2690) the bound is evaluated here, with the earlier
+/// parameters known (`T` of `fn(&T, &T) bool`); a closure literal argument is checked against it, so its left-out
+/// parameter and result types are the bound's; any other argument's type must match the bound (T001).
+fn left_out_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    site: BoundSite,
+    params: []ast.NodeId,
+    i: usize,
+    inferred: []Inferred,
+    prechecked: &mut List(Prechecked),
+) Abort!(TypeId, Span) {
+    let inf = inferred_at(inferred, i) ?? return Ok((core.ERR, NO_SPAN))
+    let bnode = ct_for.closure_bound(ck, params, i) ?? return Ok((inf.ty, inf.at))
+    let prev = state.enter(ck, site.module)
+    let r = comptime_param_type_in(ck, bnode, site.owner, Some(site.scope))
+    state.leave(ck, prev)
+    let (bty, _) = r?
+    let t = match inf.closure {
+        Some(a) => {
+            let h = expr.check_expr(ck, bc, a, if core.is_err(bty) { None } else { Some(bty) })?
+            prechecked.push(Prechecked { node: a, h: h })?
+            hty(ck, h)
+        },
+        None => inf.ty,
+    }
+    if core.is_err(bty) or core.is_err(t) or failed_closure(ck, t) { return Ok((core.ERR, inf.at)) }
+    if not meets_bound(ck, t, bty) {
+        report_bound(ck, site.pname, t, bty, inf.at)?
+        return Ok((core.ERR, inf.at))
+    }
+    Ok((t, inf.at))
+}
+
+/// `t` (a closure's or a function's type) is callable as the bound `fn(P1, .., Pn) R`: the same parameter types and
+/// result (D-2690).
+fn meets_bound(ck: &Checker, t: TypeId, bound: TypeId) bool {
+    if t == bound { return true }
+    let want = match ck.ts.kind(bound) {
+        Ty.Fn(f) => f,
+        _ => return false,
+    }
+    let (ps, ret) = match signature_of(ck, t) {
+        Some(s) => s,
+        None => return false,
+    }
+    if ps.len != want.params.len or ret != want.ret { return false }
+    var k: u32 = 0
+    while k < ps.len {
+        if ck.ts.elem(ps, k) != ck.ts.elem(want.params, k) { return false }
+        k = k +% 1
+    }
+    true
+}
+
+/// A closure's or a (non-variadic) function's parameter types and result.
+fn signature_of(ck: &Checker, t: TypeId) ?(types.Elems, TypeId) {
+    if ck.ts.closure_of(t) is Some(info) { return Some((info.params, info.ret)) }
+    match ck.ts.kind(t) {
+        Ty.Fn(f) => if f.variadic { None } else { Some((f.params, f.ret)) },
+        _ => None,
+    }
+}
+
+/// T001 at an argument whose type does not match its parameter's closure bound: "`fn(&u64, &u64) bool` does not match
+/// the bound of `F`, `fn(&u32, &u32) bool`", the closure's signature written as a `fn` type.
+fn report_bound(ck: &mut Checker, pname: ast.Sym, t: TypeId, bound: TypeId, at: Span) Abort!void {
+    let shown = match signature_of(ck, t) {
+        Some((ps, ret)) => {
+            var pl = List(TypeId).init(ck.alloc)
+            defer pl.deinit()
+            var k: u32 = 0
+            while k < ps.len {
+                pl.push(ck.ts.elem(ps, k))?
+                k = k +% 1
+            }
+            ck.ts.fn_type(pl.as_slice(), ret, false, false)?
+        },
+        None => t,
+    }
+    let name = state.sym_text(ck, pname)?
+    let is_closure = ck.ts.closure_of(t).is_some()
+    say(ck, if is_closure { "this closure's signature `" } else { "the type `" })?
+    say_ty(ck, shown)?
+    say(ck, "` does not match the bound of `")?
+    say_text(ck, name)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    say(ck, "expected `")?
+    say_ty(ck, bound)?
+    say(ck, "`")?
+    let label = take(ck)?
+    say(ck, "`")?
+    say_text(ck, name)?
+    say(ck, ": ")?
+    say_ty(ck, bound)?
+    say(ck, "` takes a closure or function with exactly these parameter and result types")?
+    if is_closure {
+        say(
+            ck,
+            "; leave the closure's types out (`fn |..| (a, b) { .. }`) to take them from the bound",
+        )?
+    }
+    say(ck, " (decisions D-2690)")?
+    let help = take(ck)?
+    state.error_full(ck, "T001", msg, Some(at), label, &[], &[], Some(help))
 }
 
 const NO_SPAN: Span = Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE }
@@ -112,8 +233,18 @@ fn infer_type_args(
     var i = n_pre
     while i < argmap.len {
         if (*(argmap.get(i) ?? break)).is_none() {
+            if bound_closure_arg(ck, params, i, argmap)? is Some(a) {
+                out.push(Inferred {
+                    param: i,
+                    ty: core.ERR,
+                    at: node_span(ck, a),
+                    closure: Some(a)
+                })?
+                i = i +% 1
+                continue
+            }
             match infer_type_arg(ck, bc, sym, params, i, n_pre, argmap, prechecked)? {
-                Some((t, at)) => out.push(Inferred { param: i, ty: t, at: at })?,
+                Some((t, at)) => out.push(Inferred { param: i, ty: t, at: at, closure: None })?,
                 None => {
                     // undo: the arguments are checked again, against their parameters, after the T002
                     prechecked.truncate(pre_mark)
@@ -126,6 +257,27 @@ fn infer_type_args(
         i = i +% 1
     }
     Ok(true)
+}
+
+/// The closure literal passed for `params[i]`'s run-time parameter when `params[i]` is a closure bound (D-2690).
+fn bound_closure_arg(
+    ck: &Checker,
+    params: []ast.NodeId,
+    i: usize,
+    argmap: []?ast.NodeId,
+) Abort!?ast.NodeId {
+    if ct_for.closure_bound(ck, params, i).is_none() { return Ok(None) }
+    var srcs = List(ct_for.Source).init(ck.alloc)
+    defer srcs.deinit()
+    ct_for.sources_of(ck, params, i, &mut srcs)?
+    for src in srcs.as_slice() {
+        if src.shape != ct_for.Shape.Whole or src.applied.is_some() { continue }
+        let a = (*(argmap.get(src.param) ?? continue)) ?? continue
+        if ck.ast.get(ct_for.unparen(ck, a)) is Some(n) and n.kind is Kind.Closure(_) {
+            return Ok(Some(a))
+        }
+    }
+    Ok(None)
 }
 
 /// A given argument for a comptime parameter that is not a `type` is itself a type (`g(i32, x)` for `fn g(comptime T:
@@ -142,7 +294,7 @@ fn type_for_value_param(
     while i < argmap.len {
         let p = param_at(ck, *(params.get(i) ?? break)) ?? return Ok(false)
         if p.is_comptime and
-            not ct_for.is_type_param(ck, p) and
+            not ct_for.is_omittable_type_param(ck, params, i) and
             argmap.get(i) is Some(slot) and
             slot.is_some() {
             let a = (*slot) ?? break
@@ -1035,8 +1187,22 @@ fn call_in(
             Some(a) => a,
             None => {
                 // `comptime T: type` left out (D-351, D-1833): bound to the type its source arguments gave
-                // (`infer_type_args`, before the arity check).
-                let (cty, at) = inferred_at(inferred.as_slice(), i)
+                // (`infer_type_args`, before the arity check); a closure bound's closure is checked here (D-2690).
+                let bound = BoundSite {
+                    module: x.module,
+                    owner: owner,
+                    scope: pscope,
+                    pname: p.name
+                }
+                let (cty, at) = left_out_type(
+                    ck,
+                    bc,
+                    bound,
+                    params.as_slice(),
+                    i,
+                    inferred.as_slice(),
+                    prechecked,
+                )?
                 if core.is_err(cty) or failed_closure(ck, cty) {
                     ok = false
                     i = i +% 1
@@ -1085,7 +1251,15 @@ fn call_in(
         let pr = comptime_param_type_in(ck, p.ty, owner, pscope)  // `comptime W: Writer` (4g)
         state.leave(ck, prev)
         let _ = ck.insts.param_types_evaluating().remove(&key)
-        let (pty, cons) = pr?
+        let (decl_ty, cons) = pr?
+        // A closure bound (D-2690) given explicitly takes a type (`once(@type_of(c), c)`), checked against the bound.
+        let bound_ty: ?TypeId = if ct_for.closure_bound(ck, params.as_slice(), i).is_some() and
+            not core.is_err(decl_ty) {
+            Some(decl_ty)
+        } else {
+            None
+        }
+        let pty = if bound_ty.is_some() { types.TYPE } else { decl_ty }
         let ptsp = node_span(ck, p.ty)
         if core.is_err(pty) or not templates.check_comptime_param_type(ck, pty, ptsp)? {
             // a type argument is no misplaced value (no C008 cascade)
@@ -1170,6 +1344,12 @@ fn call_in(
         let cv = helpers.result_const(ck, res)
         var bcons: ?TypeId = None
         if cv.value is CtVal.Type(t) {
+            if bound_ty is Some(b) and not meets_bound(ck, t, b) {
+                report_bound(ck, p.name, t, b, asp)?
+                ok = false
+                i = i +% 1
+                continue
+            }
             if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
                 templates.type_too_large(ck, t, asp)?  // D-153
                 ok = false
