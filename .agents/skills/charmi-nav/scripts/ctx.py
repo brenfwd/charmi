@@ -229,7 +229,7 @@ DECISION_RANGE = re.compile(r"D-(\d{1,5})(?:\s*\.\.\s*D-(\d{1,5}))?")
 DECISION_BULLET = re.compile(r"^\* \*\*D-(\d{1,5})\b")
 FULL_DECISIONS = 3  # up to this many ids print in full; more print title, first lines and line range
 D_SUMMARY_LINES = 4  # the title and its first 3 lines
-D_FULL_LINES = 80
+D_FULL_LINES = 40
 MAX_DECISION_RANGE = 199
 
 
@@ -892,6 +892,9 @@ def pick_compiler(top: str) -> tuple[str, bool]:
     return newest, os.path.getmtime(newest) < sources
 
 
+TRY_MODES = ("run", "check", "test", "build")
+
+
 def cmd_try(args: argparse.Namespace) -> int:
     """Compile and run (or check, or test) a small Charmi program from a file or stdin, capped and time-limited."""
     top = git("rev-parse", "--show-toplevel") or ROOT
@@ -945,7 +948,7 @@ def main(argv: list[str]) -> int:
                        "more than 3 ids print title, 3 lines and line range")
     d.add_argument("ids", nargs="*")
     d.add_argument("-k", metavar="PATTERN")
-    d.add_argument("-n", "--lines", type=int, default=None, help="full text, at most N lines per entry (default 80)")
+    d.add_argument("-n", "--lines", type=int, default=None, help="full text, at most N lines per entry (default 40, then the line range to read)")
     d.set_defaults(run=cmd_d)
 
     c = sub.add_parser("doc", help="one section of a Markdown file by heading text; no query lists the headings")
@@ -1007,7 +1010,7 @@ def main(argv: list[str]) -> int:
     st.set_defaults(run=cmd_st)
 
     tr = sub.add_parser("try", help="compile and run a small Charmi program from a file or stdin")
-    tr.add_argument("mode", nargs="?", default="run", choices=["run", "check", "test", "build"])
+    tr.add_argument("mode", nargs="?", default="run", help="run (default), check, test or build; omit it for `try FILE`")
     tr.add_argument("file", nargs="?", help="a .charmi file; omitted or `-`: the program is read from stdin")
     tr.add_argument("-t", type=int, default=60, metavar="SECONDS")
     tr.add_argument("flags", nargs=argparse.REMAINDER, help="after --: extra compiler flags")
@@ -1016,8 +1019,10 @@ def main(argv: list[str]) -> int:
     args = p.parse_args(argv)
     if args.cmd == "try":
         args.flags = [f for f in args.flags if f != "--"]
-        if args.mode not in ("run", "check", "test", "build"):
-            p.error("try: mode is run, check, test or build")
+        if args.mode not in TRY_MODES:  # `try FILE`: the first positional is the file
+            if args.file is not None:
+                p.error("try: mode is run, check, test or build")
+            args.mode, args.file = "run", args.mode
     if args.cmd == "doc" and args.items and args.lead is not None:
         p.error("doc: --items and --lead are exclusive")
     if args.cmd == "doc" and args.lead is not None and args.lead < 0:

@@ -480,6 +480,23 @@ class CtxTest(unittest.TestCase):
         self.assertIn("continued here", out)
         self.assertNotIn("Sema", out)
 
+    def test_decision_default_cap_names_the_rest(self):
+        body = "".join(f"line {i}\n" for i in range(60))
+        self.write("docs/decisions.md", "# D\n\n## D-001 Long\n" + body)
+        _, out = self.run_ctx("d", "1")
+        self.assertIn("(22 more lines: read docs/decisions.md:43-64)", out)
+        self.assertNotIn("line 50", out)
+        _, out = self.run_ctx("d", "1", "-n", "100")
+        self.assertIn("line 59", out)
+
+    def test_try_accepts_a_file_with_or_without_a_mode(self):
+        seen = []
+        self.addCleanup(setattr, ctx, "cmd_try", ctx.cmd_try)
+        ctx.cmd_try = lambda args: seen.append((args.mode, args.file)) or 0
+        for argv in (["a.charmi"], ["check", "a.charmi"], [], ["check"], ["-"]):
+            self.run_ctx("try", *argv)
+        self.assertEqual(seen, [("run", "a.charmi"), ("check", "a.charmi"), ("run", None), ("check", None), ("run", "-")])
+
     def test_decision_range_prints_a_shared_heading_once_and_skips_unassigned_ids(self):
         code, out = self.run_ctx("d", "D-010..D-012")
         self.assertEqual(code, 0)
