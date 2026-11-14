@@ -99,12 +99,12 @@ class ReferencesBoundTest(unittest.TestCase):
         assert self.c is not None
         self.c.open(self.uri(rel), self.texts[rel])
 
-    def references(self) -> tuple[list, tuple, list]:
-        """References of `helper` at its use in main: (locations, the counts of the trace line, warnings)."""
+    def references(self, rel: str = "src/main.charmi", use: str = "helper(1") -> tuple[list, tuple, list]:
+        """References of `helper` at its use `use` in `rel`: (locations, the counts of the trace line, warnings)."""
         assert self.c is not None
-        line, ch = find(self.texts["src/main.charmi"], "helper(1")
+        line, ch = find(self.texts[rel], use)
         self.c.notifications.clear()
-        refs = self.c.request("textDocument/references", {**self.c.pos(self.uri("src/main.charmi"), line, ch),
+        refs = self.c.request("textDocument/references", {**self.c.pos(self.uri(rel), line, ch),
                                                           "context": {"includeDeclaration": True}})
         logs = [n["params"] for n in self.c.notifications if n.get("method") == "window/logMessage"]
         self.c.notifications.clear()
@@ -186,6 +186,30 @@ class ReferencesBoundTest(unittest.TestCase):
         self.open("src/helpers_mod.charmi")
         _, counts, _ = self.references()
         self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0, 0))
+
+    def test_requests_from_different_files_share_the_kept_indexes(self):
+        self.start({})
+        self.open("src/other.charmi")
+        self.references()
+        # The requesting file is part of the fingerprint like any other: alternating files do not drop the cache.
+        for rel, use in (("src/other.charmi", "helper(3"), ("src/main.charmi", "helper(1")):
+            _, counts, _ = self.references(rel, use)
+            self.assertEqual(counts[2], 0, (rel, counts))
+
+    def test_a_manifest_changed_on_disk_without_a_notice_drops_the_kept_indexes(self):
+        self.start({})
+        self.references()
+        with open(os.path.join(self.tmp, "charmi.toml"), "a", encoding="utf-8") as f:
+            f.write("# edited\n")
+        _, counts, _ = self.references()
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0, 0))
+
+    def test_cached_candidates_do_not_count_against_the_bound(self):
+        self.start({"maxReferenceFiles": 1})
+        for cached in range(CANDIDATES):
+            _, counts, _ = self.references()
+            self.assertEqual(counts[5], cached)
+            self.assertEqual(counts[2], min(1, CANDIDATES - cached))
 
     def test_a_file_changed_on_disk_without_a_notice_drops_the_kept_indexes(self):
         self.start({})
