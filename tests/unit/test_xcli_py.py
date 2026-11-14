@@ -5,9 +5,11 @@ import contextlib
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -286,6 +288,28 @@ class LanguageServerTests(PyTestCase):
         self.put("charmi.toml", '[package]\nname = "pkg"\nversion = "0.1.0"\nmain = "main"\n')
         os.makedirs(os.path.join(self.dir, "src"))
         return self.put("src/main.charmi", self.MAIN), self.put("src/util.charmi", self.UTIL)
+
+    def test_fmt_refuses_a_non_charmi_file(self):
+        self.fails(f'fmt("{self.put("a.txt", "x\n")}")', "a.txt: formatting: not a Charmi file")
+
+    def test_fmt_formatter_hang_and_missing_compiler_are_edit_errors(self):
+        with unittest.mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("charmc", 1)):
+            with self.assertRaisesRegex(pyprelude.EditError, "the formatter hung"):
+                pyprelude.formatted(COMPILER, "x", "a.charmi")
+        with self.assertRaisesRegex(pyprelude.EditError, "cannot run /no/such/charmc"):
+            pyprelude.formatted("/no/such/charmc", "x", "a.charmi")
+
+    def test_fmt_formats_the_staged_text_with_the_compiler(self):
+        a = self.put("a.charmi", "fn   main( ) void {\nlet x=1}\n")
+        code, text = self.run_py(f'fmt("{a}")')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.disk("a.charmi"), "fn main() void {\n    let x = 1\n}\n")
+
+    def test_fmt_error_raises_and_writes_nothing(self):
+        a = self.put("a.charmi", "fn main( {\n")
+        b = self.put("b.txt", "one\n")
+        self.fails(f'sub("{b}", "one", "1")\nfmt("{a}")', "a.charmi: formatting: error[", "nothing written")
+        self.assertEqual((self.disk("a.charmi"), self.disk("b.txt")), ("fn main( {\n", "one\n"))
 
     def test_rename_across_two_files_with_non_ascii_before_the_name(self):
         main, util = self.package()

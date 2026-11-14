@@ -89,6 +89,10 @@ def ensure_test_charmc() -> None:
     os.environ["CHARMC"] = cand
 
 
+class FmtPathError(Exception):
+    """A `./x fmt` argument that is neither a .charmi file nor a directory."""
+
+
 class TestModuleError(Exception):
     """A bare `test_foo` that names no module or several (the message says which)."""
 
@@ -192,11 +196,25 @@ def cmd_check(argv: list[str]) -> int:
     return exec_or_report([compiler, "check", "src/main.charmi", "--stdlib", os.path.join(ROOT, "std"), *argv])
 
 
+def fmt_arguments(argv: list[str]) -> tuple[list[str], list[str]]:
+    """(flags, paths) for `charmc fmt`: the paths named, else the default trees.  Only .charmi files and directories
+    are the formatter's; any other file raises FmtPathError, so nothing is formatted."""
+    flags = [a for a in argv if a.startswith("-")]
+    paths = [a for a in argv if not a.startswith("-")]
+    for path in paths:
+        if not path.endswith(".charmi") and not os.path.isdir(os.path.join(ROOT, path)):
+            raise FmtPathError(f"x fmt: not a Charmi file or directory: {path} (Python is checked by ruff in ci.sh's lint)")
+    return flags, paths or FMT_DEFAULT_PATHS
+
+
 def cmd_fmt(argv: list[str]) -> int:
+    try:
+        flags, paths = fmt_arguments(argv)
+    except FmtPathError as error:
+        print(error, file=sys.stderr)
+        return 2
     compiler = find_fast_charmc()
     os.chdir(ROOT)
-    flags = [a for a in argv if a.startswith("-")]
-    paths = [a for a in argv if not a.startswith("-")] or FMT_DEFAULT_PATHS
     return exec_or_report([compiler, "fmt", *flags, *paths])
 
 
