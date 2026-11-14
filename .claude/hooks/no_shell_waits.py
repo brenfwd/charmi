@@ -12,7 +12,7 @@ Not refused: a shorter pause that lets a process settle (`kill $pid; sleep 1; ..
 it holds no turn, and the agent is woken when it ends); text inside a heredoc (a script being written is not being
 run); a
 command carrying `# wait-ok: <reason>` (logged).  A loop inside `sh -c '...'` is a loop.  A Monitor call is let
-through (see holds_the_turn): it is where a wait loop belongs.
+through (see called_tool): it is where a wait loop belongs.
 
 $CHARMI_SHELL_WAIT_HOOK = deny (default) | warn (allow, with the advice as context) | off.
 Refusals, warnings and marker uses are appended to ~/.local/state/charmi-shell-wait-hook.log.
@@ -83,11 +83,57 @@ def verdict(command: str) -> tuple[str, str]:
 
 
 def holds_the_turn(tool_input: dict) -> bool:
-    """Whether this call makes the agent wait for the command.  A Bash call with run_in_background does not, and
-    neither does a Monitor call: the harness sends Monitor through this same Bash hook (its refusals read
-    "PreToolUse:Monitor hook error"), with the tool name "Bash" and Monitor's own input, which has `timeout_ms`
-    where Bash has `timeout`."""
+    """Whether this call, as the payload describes it, makes the agent wait for the command: a Bash call with
+    run_in_background does not.  (A Monitor call does not either, but the payload cannot show that: see
+    called_tool.)"""
     return not (tool_input.get("run_in_background") or "timeout_ms" in tool_input or "persistent" in tool_input)
+
+
+TRANSCRIPT_TAIL = 600_000
+RECENT_SECONDS = 120
+
+
+def transcript_candidates(payload: dict) -> list[str]:
+    """The session's transcript, then its subagents' transcripts written in the last two minutes: a subagent's
+    call is recorded in its own file."""
+    main = payload.get("transcript_path") or ""
+    found = [main] if os.path.isfile(main) else []
+    folder = os.path.join(os.path.splitext(main)[0], "subagents") if main else ""
+    if os.path.isdir(folder):
+        now = time.time()
+        recent = [os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".jsonl")]
+        found += sorted((f for f in recent if now - os.path.getmtime(f) < RECENT_SECONDS), key=os.path.getmtime,
+                        reverse=True)
+    return found
+
+
+def called_tool(payload: dict) -> str:
+    """The tool the model actually called, read from the transcript by the call's id ("" when not found).
+
+    The harness runs this Bash hook for the Monitor tool too and describes the call as Bash with only `command`
+    and `description` (captured 2026-11-14), which is exactly a foreground Bash call.  The transcript already holds
+    the model's own tool_use block when the hook runs, with the real name."""
+    call_id = payload.get("tool_use_id") or ""
+    if not call_id:
+        return ""
+    for path in transcript_candidates(payload):
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(0, os.path.getsize(path) - TRANSCRIPT_TAIL))
+                tail = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in reversed(tail.split("\n")):
+            if call_id not in line:
+                continue
+            try:
+                content = (json.loads(line).get("message") or {}).get("content") or []
+            except ValueError:
+                continue
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") == call_id:
+                    return str(block.get("name") or "")
+    return ""
 
 
 def log(kind: str, message: str, command: str) -> None:
@@ -119,12 +165,15 @@ def main() -> int:
     if kind == "marker":
         log("ALLOWED-BY-MARKER", found, command)
         return 0
+    tool = called_tool(payload)
+    if tool == "Monitor":
+        return 0
     message = f"Refused: this command waits in the shell ({found}). {ADVICE}"
     if mode == "warn":
-        log("WARNED", found, command)
+        log("WARNED", f"{found} [tool in transcript: {tool or 'not found'}]", command)
         out = {"hookEventName": "PreToolUse", "additionalContext": "Next time: " + message}
     else:
-        log("DENIED", f"{found} [input keys: {','.join(sorted(tool_input))}]", command)
+        log("DENIED", f"{found} [tool in transcript: {tool or 'not found'}]", command)
         out = {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": message}
     print(json.dumps({"hookSpecificOutput": out}))
     return 0

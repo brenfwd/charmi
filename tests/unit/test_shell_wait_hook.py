@@ -45,6 +45,7 @@ class WaitHookTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
         log = mock.patch.object(hook, "LOG", os.path.join(tmp.name, "hook.log"))
         log.start()
         self.addCleanup(log.stop)
@@ -96,16 +97,54 @@ class WaitHookTest(unittest.TestCase):
         self.assertIn('"deny"', self.run_main(loop)[1])
         self.assertIn("run_in_background set", self.run_main(loop)[1])
 
-    def test_a_monitor_call_may_wait(self):
-        # What the harness sends for the Monitor tool (seen 2026-11-14): the tool name Bash, Monitor's input.
-        payload = {"tool_name": "Bash", "tool_input": {
-            "command": "while kill -0 2733304 2>/dev/null; do sleep 2; done; echo dev build finished",
-            "description": "pkgcmd dev build finishing", "timeout_ms": 900000}}
+    LOOP = "while kill -0 2733304 2>/dev/null; do sleep 2; done; echo dev build finished"
+
+    def transcript(self, name, call_id, tool, subagent=False):
+        """A session transcript (or one of its subagents') holding the model's tool_use block for `call_id`."""
+        main = os.path.join(self.dir, "session.jsonl")
+        if not os.path.exists(main):
+            with open(main, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+        path = main
+        if subagent:
+            os.makedirs(os.path.join(self.dir, "session", "subagents"), exist_ok=True)
+            path = os.path.join(self.dir, "session", "subagents", name)
+        block = {"type": "tool_use", "id": call_id, "name": tool, "input": {"command": self.LOOP}}
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "x"}, block]}}))
+            f.write("\n")
+        return main
+
+    def run_payload(self, payload):
         out = io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), mock.patch.object(sys, "stdout", out):
             self.assertEqual(hook.main(), 0)
-        self.assertEqual(out.getvalue(), "")
-        self.assertFalse(hook.holds_the_turn({"command": "x", "persistent": True}))
+        return out.getvalue()
+
+    def payload(self, call_id, transcript):
+        # What the harness sends for Monitor and for a foreground Bash call alike (captured 2026-11-14).
+        return {"tool_name": "Bash", "tool_use_id": call_id, "transcript_path": transcript,
+                "tool_input": {"command": self.LOOP, "description": "dev build finishing"}}
+
+    def test_a_monitor_call_is_recognised_from_the_transcript(self):
+        main = self.transcript("", "toolu_monitor", "Monitor")
+        self.transcript("", "toolu_bash", "Bash")
+        self.assertEqual(self.run_payload(self.payload("toolu_monitor", main)), "")
+        self.assertIn('"deny"', self.run_payload(self.payload("toolu_bash", main)))
+        with open(hook.LOG, encoding="utf-8") as f:
+            self.assertIn("[tool in transcript: Bash]", f.read())
+
+    def test_a_subagents_monitor_call_is_found_in_its_own_transcript(self):
+        main = self.transcript("agent-a1.jsonl", "toolu_sub", "Monitor", subagent=True)
+        self.assertEqual(hook.called_tool(self.payload("toolu_sub", main)), "Monitor")
+        self.assertEqual(self.run_payload(self.payload("toolu_sub", main)), "")
+
+    def test_an_unknown_call_is_treated_as_bash(self):
+        main = self.transcript("", "toolu_other", "Monitor")
+        self.assertEqual(hook.called_tool(self.payload("toolu_missing", main)), "")
+        self.assertIn('"deny"', self.run_payload(self.payload("toolu_missing", main)))
+        self.assertIn('"deny"', self.run_payload({"tool_name": "Bash", "tool_input": {"command": self.LOOP}}))
+        self.assertFalse(hook.holds_the_turn({"command": "x", "run_in_background": True}))
         self.assertTrue(hook.holds_the_turn({"command": "x", "timeout": 600000}))
 
     def test_main_modes_other_tools_and_plain_commands(self):
