@@ -84,6 +84,7 @@ area 12, vowels 5
 ```console
 $ charmi test -j 2
      Testing app
+no tests found
 test result: ok. 0 passed; 0 failed; 0 filtered out
      Testing geometry
 test shapes: "area" ... ok

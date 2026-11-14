@@ -146,7 +146,7 @@ class TripleTests(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0, out)
                 self.assertIn("D005", out)
                 self.assertIn(f"the standard library does not support the target `{text}`", out)
-                self.assertIn("did you mean `--target wasm32-wasi`? (WASI preview 1, decisions D-1940)", out)
+                self.assertIn("did you mean `--target wasm32-wasi`? (WASI preview 1)", out)
 
 
 # targets.data_layout (charmc/src/targets.charmi), the table D-1946 keeps.
