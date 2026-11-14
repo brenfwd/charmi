@@ -23,11 +23,13 @@ to read next.
 | What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
 | What a call on a line resolves to | `./x def FILE:LINE[:WORD]` | the same, plus where each is defined |
 | Who uses a name | `./x uses NAME [paths...]` | each use with the declaration it is in |
-| A pattern, not a name | `./x grep [-i] [-F] [-w] [-l\|-c] REGEX [paths...]` | hits grouped by file with the declaration, at most 60 |
+| A pattern, not a name | `./x grep [-i] [-F] [-w] [-l\|-c] REGEX [paths...]` | hits grouped by file with the declaration (Markdown: the nearest heading, `[4.6 Defer]`), at most 60 |
 | What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
 | One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
 | A doc's table of contents | `./x doc internals` | headings with line ranges |
+| A list of items (backlog, checklist) | `./x doc backlog --items` (a heading narrows; `--lead 3`: each heading with 3 lines) | `start-end` and first line per list item, under its heading |
 | A decision | `./x d D-1953 2482` | those entries only |
+| Many decisions | `./x d D-1760..D-1769` (`-n 40` for full text) | more than 3 ids: title, 3 lines, line range each |
 | Decisions about a topic | `./x d -k 'wasm seed'` | matching titles with line ranges |
 | What is left in a slice | `./x todo 11c` (no argument: every checklist with open items) | open items only |
 | Where this lane stands | `./x st` | branch, commits, dirty files, compiler, last gate, master-ci |
