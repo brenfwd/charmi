@@ -76,7 +76,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 
 1. **Closure shape inference from `comptime F: type` (`T064` / `std #10` follow-up, D-1782, D-1831):** allow capturing closures in `sort_by` / `sort_by_key` and user generic helpers (`apply`, `once`) without explicit parameter annotations or manual `sort_by_ctx`, and infer closure `Ok` / `Err` types in generic combinators (`11x` reviews).
 2. **`Str` / `[]u8` ordering & `&"lit"` coercion (`11v` review, D-1815):** add `<` / `.cmp()` on `Str` (fixing `T007`'s `"== does not compare structs"` wording when the operator is `<`) and allow `&"lit"` to coerce cleanly to `&Str` in calls such as `Map(Str, V).get(&"key")`.
-3. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`; add `+%=` for wrapping counters (`N1`).
+3. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`.
 4. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 5. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
 6. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
@@ -163,8 +163,6 @@ consuming method on a field behind a `&mut` and the L005 help for assigning over
   non-writable fields as `&T` (per-field binding modes) would fix it; until then read `s.name` before the match.
 - `let Server { stats, ticks } = s` with `s: &mut Server` is T001 "found struct pattern" with no help; only a one-arm `match` works.
   Irrefutable `let` patterns through references (Rust's binding modes) or a help pointing at `match`.
-- There is no `+%=`, and `+=` on an unbounded counter needs a proof (P001), so `x = x +% 1` stays the wrapping counter (11j's `after`
-  for `bc.v().dead_foreign = bc.v.dead_foreign +% 1` is `bc.v.dead_foreign = bc.v.dead_foreign +% 1`, not `+= 1`).
 
 ### Found by the 11b ergonomics review (2026-11-10)
 
@@ -408,10 +406,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   re-add of the same path keeps the entry as written).
 ### 11ab findings (charmc code generation readability, 2026-11-11; D-1883)
 
-- **A method cannot be named after a built-in type** (11w naming table): `fn i64(self: &mut Self, v: i64)` on
-  `FnBuilder` is N002 "`i64` is a built-in type and cannot be redefined", although `fb.i64(0)` (the slice's target
-  spelling, like Cranelift's `ins().iconst(types::I64, 0)`) is unambiguous after a `.`; charmc spells it
-  `fb.const_i64(0)`.  Repro: any struct with `fn i64(self: &Self) i64 { 0 }`.
 - **Reading a Copy field of a base passed `&mut` in the same call is B001** (borrow checker, two-phase borrows):
   `global_or_declare(fb.g, "environ", fb.g.ptr_type)` and `message_with(fb.g, .., wasi_stack_size(fb.g.opts.main_stack), ..)`
   (charmc/src/codegen.charmi `gen_main_wasi`, `gen_main`, `protect_relro`: 4 sites) need the field in a `let` first,
@@ -716,7 +710,11 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 
 ## Compiler build & table ergonomics follow-ups (lane workflow-dx, 2026-11-13; D-2480..D-2487)
 
-- **`[_]T` inferred array-literal length.** `charmc/src/` has ~150 fixed-size `[N]T` lookup tables (`codes.charmi`, `cli.charmi`, `sema/builtins.charmi`, etc.) where adding one entry requires manually bumping `[N]` and risks merge conflicts across parallel lanes. Add Phase A support for `[_]T = [...]` in parser/sema, refresh the Wasm seed (`./x seed-step`), and migrate compiler tables in Phase B.
+- **Phase B of `[_]T` (lane arrinfer-b, D-2650).** `[_]T = [...]` landed in phase A; after the seed refresh, migrate
+  charmc's hand-counted `const NAME: [N]T = [...]` tables (`codes.charmi`'s `ERROR_CODES`, `lexer.PUNCTS`,
+  `ast.ASSIGN_OPS`, `parser.ASSIGN_TEXTS`, declare_fns, reflect, lsp/features, macros, ...) to `[_]T`, the
+  `x = x +% y` lines to `x +%= y` (D-2651) and `const_i64` / `const_i32` / `const_bool` to `i64` / `i32` / `bool`
+  (D-2652).
 - **Multi-shard `.o` codegen partitioning for `-O0` `charmc` dev builds.** `./x dev` links in ~0.3s with `lld` (`-fuse-ld=lld`, `CHARMI_DEV_LINK=dynamic|static`), leaving single-module LLVM IR emission + `-O0` instruction selection on `charmc`'s 280+ modules (~75s) as the dominant self-compile cost. Partitioning `-O0` codegen by module group into cached `.o` shards in `buildcache` would reduce 1-file compiler rebuilds to ~10-15s.
 
 

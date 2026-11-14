@@ -16,7 +16,7 @@ fn to_digit(c: u8) ?Digit {
 fn average(xs: []u32) u32 {
     if xs.len == 0 { return 0 }
     var s: u64 = 0
-    for x in xs { s = s +% (x as u64) }
+    for x in xs { s +%= x as u64 }  // `s +%= v` is `s = s +% v`
     u32.try_from(s / (xs.len as u64)) ?? u32.MAX  // the divisor is proven non-zero
 }
 
@@ -69,6 +69,6 @@ deep: stack exhausted
 - `Range(T, lo, hi)` carries a bound in the type, so values of that type need no checks later.
 - Recursion must be bounded: `@recursive(max_depth = N)` makes call N+1 return `Err(.StackExhausted)`
   instead of overflowing the stack.
-- Accumulating in a loop with `s += x` cannot be proven; write `s = s +% x` or use `checked_add`.
+- Accumulating in a loop with `s += x` cannot be proven; write `s +%= x` (wrapping) or use `checked_add`.
 
 Previous: [Guards and let-else](13-guards-and-let-else.md) | [Index](README.md) | Next: [Distinct types and units](15-distinct-types-and-units.md)

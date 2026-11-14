@@ -65,8 +65,10 @@ import sema.state.say_ty
 import sema.state.take
 import sema.state.txt
 import sema.templates
+import sema.trycoalesce
 import sema.type_eval
 import sema.type_path as tpath
+import sema.untaken
 import sema.visibility
 import std.collections.List
 import std.mem
@@ -679,6 +681,85 @@ pub fn eval_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!Ty
     let sp = type_eval.node_span(&ck.ast, e)
     if not error_sets.ensure_error_sets(ck, t, Some(sp), false)? { return Ok(core.ERR) }
     Ok(t)
+}
+
+/// The declared type `ty` of a `let`, `var` or `const` initialized with
+/// `value`: `eval_type`, except that an array length `_` (`[_]T`, also
+/// nested: `[_][_]T`, `[2][_]T`, from the first element) is the element
+/// count of the array literal `value` (D-2650).
+@recursive(max_depth = 256)
+pub fn eval_decl_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: ast.NodeId,
+    value: ast.NodeId,
+) Abort!TypeId {
+    let ty_node = helpers.unparen(&ck.ast, ty)
+    let hole = inferred_length_hole(ck, bc, ty_node) ?? return eval_type(ck, bc, ty)
+    let Some(Kind.ArrayType(at)) = untaken.node_kind(ck, ty_node) else {
+        return eval_type(ck, bc, ty)
+    }
+    let value_node = helpers.unparen(&ck.ast, value)
+    let Some(Kind.ArrayLit(lit)) = untaken.node_kind(ck, value_node) else {
+        let hole_span = type_eval.node_span(&ck.ast, hole)
+        type_eval.inferred_length_error(
+            ck,
+            hole_span,
+            "cannot infer the array length: the initializer is not an array literal",
+            "`[_]` needs an array literal to count",
+            "write the length (`[N]T`), or leave the type out and let the initializer give it; `[_]` counts only the elements of an array literal `[a, b, ..]`, not of `[x] ** N` or a call (decisions D-2650)",
+        )?
+        return Ok(core.ERR)
+    }
+    var len = lit.elems.len as u64
+    if not is_inferred_length(ck, bc, at.length) {
+        let sc = scope_opt(ck, bc)
+        len = type_eval.eval_array_length(ck, at.length, bc.v.owner, sc)? ?? return Ok(core.ERR)
+    }
+    let first: ?ast.NodeId = match ck.ast.list(lit.elems).get(0) {
+        Some(x) => Some(*x),
+        None => None,
+    }
+    let elem = match first {
+        Some(x) => eval_decl_type(ck, bc, at.elem, x)?,
+        None => {
+            if inferred_length_hole(ck, bc, at.elem) is Some(inner) {
+                let inner_span = type_eval.node_span(&ck.ast, inner)
+                type_eval.inferred_length_error(
+                    ck,
+                    inner_span,
+                    "cannot infer the inner array length: the array literal is empty",
+                    "no first element to count",
+                    "write the inner length (`[_][3]u8 = []`); a nested `[_]` counts the first element (decisions D-2650)",
+                )?
+                return Ok(core.ERR)
+            }
+            eval_type(ck, bc, at.elem)?
+        },
+    }
+    if core.is_err(elem) { return Ok(core.ERR) }
+    let t = ck.ts.array(elem, len)?
+    let sp = type_eval.node_span(&ck.ast, ty_node)
+    type_eval.bounded_type(ck, t, sp)
+}
+
+/// The first array length `_` of the array type `ty` (`[_]T`, `[2][_]T`)
+/// that asks for inference, else None.
+fn inferred_length_hole(ck: &mut Checker, bc: &mut BodyChecker, ty: ast.NodeId) ?ast.NodeId {
+    var cur = ty
+    loop {
+        let node = helpers.unparen(&ck.ast, cur)
+        let Some(Kind.ArrayType(at)) = untaken.node_kind(ck, node) else { return None }
+        if is_inferred_length(ck, bc, at.length) { return Some(at.length) }
+        cur = at.elem
+    }
+}
+
+/// An array length `_` that is not an enclosing pipeline's value (`4 |>
+/// [_]u8` keeps meaning `[4]u8`, D-133).
+fn is_inferred_length(ck: &mut Checker, bc: &mut BodyChecker, length: ast.NodeId) bool {
+    let hyg = type_eval.underscore_length(ck, length) ?? return false
+    trycoalesce.topic_index(ck, bc, hyg) < 0
 }
 
 /// The `@type_of(x)` operands in the type expression `e`, typed by this

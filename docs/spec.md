@@ -76,7 +76,7 @@ stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt | errdefer_s
             | "return" [ expr ] ;
 let_stmt    = "let" pattern [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] block ] ;
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr ;
-assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" ) expr ;
+assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "+%=" | "-%=" | "*%=" ) expr ;
 defer_stmt  = "defer" ( block | postfix ) ;  (* a call, run at every exit; a block: free values only; see 4.6 *)
 errdefer_stmt = "errdefer" postfix ;     (* one call, run on error exits only; see 4.6 *)
 
@@ -250,7 +250,7 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
   An enum without payloads and with a tag type may number its variants: `enum(u8) { Add = 1, Sub = 2, Mul }`; a variant without `= N` is the previous one plus 1, the first is 0; the values are constant integers that fit the tag type and are distinct (T056).  `e as u8` gives the discriminant, `E.try_from(n)` (an `?E`, `None` for a value no variant has, also one that does not fit the tag type; without `= N` the number is the variant's index) is its inverse, `match` and `==` see the variants; `@tag_of(&e)` stays the variant's index (the stored tag is the index, so `@bit_cast` of such an enum shows the index, not the discriminant).
 - **Equality.**  `==` and `!=` are defined on integers, floats, `bool`, raw pointers, enums without payloads, `?T`, `[]T`, `[N]T` and `&[N]T` (and tuples of these), where `T` is again comparable: variants are equal when they are the same variant; `None == None`, `Some(a) == Some(b)` iff `a == b`; slices and arrays are equal when their lengths and then their elements are (`s == "fn"` compares contents, never pointers; a `[]T`, an `&[N]T` and a `[N]T` compare with each other).  A comparison reads its operands (a linear enum is not consumed).  Floats compare as `==` on floats does, so a slice holding a NaN is not equal to itself.  Not defined (T007): enums with payloads (test a variant with `e is .V(_)`), structs (compare fields, or write an `eql` method), results `E!T`, inferred error sets, views (`dyn`), and the ordering operators on any of these.
 - **Untagged unions:** `union { a: u32, b: f32 }`. Reading a field is `unsafe`. Fields must be free.
-- **Arrays:** `[N]T`, length a comptime `usize`. Kind follows `T`.
+- **Arrays:** `[N]T`, length a comptime `usize`. Kind follows `T`.  In the type of a `let`, `var` or `const` whose initializer is an array literal, the length may be written `_` and is the literal's element count: `const CODES: [_][]u8 = ["E001", "E002"]` is a `[2][]u8`, so adding an entry never means recounting (nested too: `[_][_]u8 = [[1, 2], [3, 4]]` and `[2][_]u8` count the first element).  The elements are still checked against `T`.  Anywhere else (a field, a parameter, a return type) with a non-literal initializer (a call, `[x] ** N`) and for a nested `[_]` of an empty literal `[_]` is T066 (a field or parameter of any length is a slice `[]T`); inside a pipeline's right-hand side `_` stays the pipeline's value (`3 |> [_]u32` is `[3]u32`, D-134) (D-2650).
 - **Slices:** `[]T` is a fat pointer (ptr, len) to borrowed data; always free (it is a borrow).
 - **References:** `&T` (shared, free, copyable) and `&mut T` (exclusive, free but not copyable: moved like an affine value, released at end of its scope). See section 4.
 - **Owning pointer:** `Box(T)` from std, linear; it keeps the allocator it was made with. `Box(T).new(alloc, x)` returns `AllocError!Box(T)` for a disposable T (a value it cannot store is destroyed through its own deinit); `Box(T).try_new(alloc, x)` returns `(AllocError, T)!Box(T)` for every T. Freed by `box.deinit()` or consumed by `box.unbox()`; neither takes an allocator.
@@ -276,6 +276,8 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 ### 3.1 Methods
 
 Functions declared inside a struct/enum body are associated functions. If the first parameter is named `self` with type `Self`, `&Self` or `&mut Self`, it is callable with method syntax `x.f()`. Method-call auto-borrows: `x.len()` where `len(self: &Self)` takes `&x` automatically. It never auto-moves a linear value; consuming calls must name the value (`tx.commit()` where `commit(self: Self)` is allowed because the receiver expression is a whole local and the move is visible).
+
+An associated function (also an interface method) may be named after a built-in type, since it is only reached after a `.`: `fn i64(self: &mut Self, v: i64) Value` is called `fb.i64(0)` and `Wire.u8(7)`, and inside the body `i64` still names the type.  Module-level items, locals and associated constants still may not (N002, D-023, D-2652).
 
 ### 3.2 Type reflection (comptime only)
 
@@ -647,7 +649,7 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 | Operation | Rule |
 | --- | --- |
 | `a + b`, `a - b`, `a * b` | Allowed only when the range analysis proves no overflow. Otherwise compile error `P001` suggesting `checked_*`, `wrapping` (`+%`), or `saturating_*`. |
-| `a +% b`, `-%`, `*%` | Wrapping; always allowed. |
+| `a +% b`, `-%`, `*%` | Wrapping; always allowed.  `x +%= y`, `-%=`, `*%=` are `x = x +% y` (`hits +%= 1` for a counter that may wrap, D-2651). |
 | `a.checked_add(b)` | Returns `?T`. |
 | `a / b`, `a % b` | `b` must have a range excluding 0 (`P002`); for signed `a`, additionally `a` excludes `MIN` or `b` excludes `-1` (`P003`). `checked_div` returns `?T`. |
 | `a << b`, `a >> b` | `b` must be in `Range(u32, 0, bits)` (`P004`); or use `a.shl_wrapping(b)` which masks. |
