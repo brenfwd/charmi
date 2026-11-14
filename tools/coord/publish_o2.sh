@@ -9,6 +9,7 @@ W=${CHARMI_O2_WORKTREE:-$(dirname "$R")/charmi-o2}
 P=${CHARMI_O2_CACHE:-$HOME/.cache/charmi-ci/charmc-O2}
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
+. "$S/lib.sh"
 
 cd "$R" && git fetch -q origin || exit 2
 sha=$(git rev-parse origin/master)
@@ -21,12 +22,7 @@ fi
 [ -d "$W" ] || git worktree add -q --detach "$W" "$sha" || exit 2
 cd "$W" && git checkout -q --detach "$sha" && uv sync -q || exit 2
 
-SCOPE=""
-if [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1; then
-    if ! grep -q '/charmi\.slice/' /proc/self/cgroup 2>/dev/null; then
-        SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
-    fi
-fi
+charmi_scope
 
 export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
 # shellcheck disable=SC2086

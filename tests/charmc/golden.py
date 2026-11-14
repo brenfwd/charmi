@@ -45,6 +45,8 @@ TIMEOUT = 300 * max(1.0, run_tests.TIMEOUT_SCALE)
 LINUX_HOST_ONLY = {"cir std/heap/cexport.charmi", "cir reject/n002_export_reserved.charmi"}
 EXTERN_SYM_RE = re.compile(r'extern\s+"[^"]*"\s+fn\s+@([A-Za-z0-9_$.:]+)\s*\(')
 IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+SYMBOL_END_RE = re.compile(r"\((?:%|\))")  # where a cir fn's parameter list starts
+CONST_DECL_RE = re.compile(r"^\s*(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]*)?=", re.M)
 
 
 def linux_host() -> bool:
@@ -87,19 +89,35 @@ def normalize(text: str) -> str:
     return re.sub(re.escape(tmp) + r"/charm(?:i0|c)-[A-Za-z0-9_-]+/", "<tmp>/", text)
 
 
-def user_identifiers(c: Case) -> set[str]:
-    """Identifiers appearing in the user case's own `.charmi` file(s)."""
-    idents: set[str] = set()
+def _user_source_texts(c: Case) -> list[str]:
+    """The text of the user case's own `.charmi` file(s)."""
+    paths: list[str] = []
     if c.package and os.path.isdir(c.path):
         for d, _, files in os.walk(c.path):
-            for fn in files:
-                if fn.endswith(".charmi"):
-                    with open(os.path.join(d, fn), encoding="utf-8", errors="replace") as fh:
-                        idents.update(IDENT_RE.findall(fh.read()))
+            paths.extend(os.path.join(d, fn) for fn in sorted(files) if fn.endswith(".charmi"))
     elif os.path.isfile(c.path):
-        with open(c.path, encoding="utf-8", errors="replace") as fh:
-            idents.update(IDENT_RE.findall(fh.read()))
-    return idents
+        paths.append(c.path)
+    texts = []
+    for path in paths:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            texts.append(fh.read())
+    return texts
+
+
+def user_identifiers(c: Case) -> set[str]:
+    """Identifiers appearing in the user case's own `.charmi` file(s)."""
+    return {ident for text in _user_source_texts(c) for ident in IDENT_RE.findall(text)}
+
+
+def user_type_names(c: Case) -> set[str]:
+    """Names the user case declares with `const NAME =` (its types among them)."""
+    return {name for text in _user_source_texts(c) for name in CONST_DECL_RE.findall(text)}
+
+
+def is_user_instance(first_line: str, user_types: set[str]) -> bool:
+    """True for a std generic instantiated with a user type (`fn @charmi.std.collections:...List(P).init(...)`)."""
+    symbol = SYMBOL_END_RE.split(first_line, maxsplit=1)[0]  # the name with its type arguments, not the signature
+    return not user_types.isdisjoint(IDENT_RE.findall(symbol))
 
 
 def _strip_cir_comment_prefix(block: str) -> str:
@@ -108,7 +126,8 @@ def _strip_cir_comment_prefix(block: str) -> str:
     return block
 
 
-def filter_user_dump(c: Case, mode: str, stdout: str, user_idents: set[str] | None = None) -> str:
+def filter_user_dump(c: Case, mode: str, stdout: str, user_idents: set[str] | None = None,
+                     user_types: set[str] | None = None) -> str:
     """Exclude `<std>` internal modules/items from `modules` and `cir` dumps for non-`std/` corpus cases (D-2483)."""
     if c.is_std() or not stdout:
         return stdout
@@ -117,6 +136,7 @@ def filter_user_dump(c: Case, mode: str, stdout: str, user_idents: set[str] | No
         return "\n".join(kept) + ("\n" if stdout.endswith("\n") and kept else "")
     if mode == "cir":
         raw_blocks = [b for b in stdout.rstrip("\n").split("\n\n") if b.strip()]
+        types = user_types if user_types is not None else user_type_names(c)
         extern_blocks: list[tuple[str, str]] = []
         kept_body_blocks: list[str] = []
         for blk in raw_blocks:
@@ -126,8 +146,9 @@ def filter_user_dump(c: Case, mode: str, stdout: str, user_idents: set[str] | No
                 extern_blocks.append((m_ext.group(1), blk))
                 continue
             first_line = body.splitlines()[0] if body else ""
-            # Drop std functions (`fn @charmi.std.<mod>:...`, optionally preceded by `@attr(...) `)
-            if "fn @charmi.std." in first_line:
+            # Drop std functions (`fn @charmi.std.<mod>:...`, optionally preceded by `@attr(...) `), except
+            # std generics monomorphized for a user type: they are part of what the user program compiles to.
+            if "fn @charmi.std." in first_line and not is_user_instance(first_line, types):
                 continue
             # Drop pure std-internal vtables (`vtable @... = std.<Concrete> as std.<Iface> {`),
             # while preserving user types implementing std interfaces (`= MyType as std.io.Writer {`).

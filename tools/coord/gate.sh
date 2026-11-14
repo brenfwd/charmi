@@ -8,6 +8,7 @@
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
+. "$S/lib.sh"
 
 no_preflight=${CHARMI_NO_PREFLIGHT:-}
 pos1=""
@@ -36,8 +37,7 @@ cd "$W" || exit 2
 git fetch -q origin 2>/dev/null || true
 docs_only=0
 mb=$(git merge-base HEAD origin/master 2>/dev/null || true)
-if [ -n "$mb" ] && [ -z "$(git diff --name-only "$mb" HEAD | grep -v -E '^docs/|^CLAUDE\.md$|^AGENTS\.md$|^README\.md$')" ] \
-        && [ -n "$(git diff --name-only "$mb" HEAD)" ]; then
+if [ -n "$mb" ] && [ -n "$(git diff --name-only "$mb" HEAD)" ] && [ -z "$(ci_paths "$mb" HEAD)" ]; then
     docs_only=1
 fi
 
@@ -93,7 +93,7 @@ fi
 head=$(git rev-parse HEAD)
 patches=$(git format-patch -q --stdout "$base..$head" | git patch-id --stable | awk '{print $1}' | sha256sum | cut -c1-16)
 changed=$(git diff --name-only "$base" "$head")
-if [ -z "$(printf '%s\n' "$changed" | grep -v -E '^docs/|^CLAUDE\.md$|^AGENTS\.md$|^README\.md$')" ]; then
+if [ -z "$(ci_paths "$base" "$head")" ]; then
     if [ -z "$no_preflight" ] && [ -f tools/preflight.py ]; then
         python3 -I tools/preflight.py --base "$base" --skip-fmt --skip-seed || { echo "VERIFY docs=1 bootstrap=1 (preflight failed)"; exit 1; }
     fi
@@ -192,12 +192,7 @@ export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
 mkdir -p "$CHARMI_CHAIN_LINKS"
 t0=$(date +%s)
 
-SCOPE=""
-if [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1; then
-    if ! grep -q '/charmi\.slice/' /proc/self/cgroup 2>/dev/null; then
-        SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
-    fi
-fi
+charmi_scope
 
 # Build HEAD's charmc once so both main ci.sh and --bootstrap share the warm wasm-head cache entry.
 # shellcheck disable=SC2086
@@ -214,10 +209,10 @@ fi
 
 if [ "$need_bs" = 1 ]; then
     # Running inside a second scope when systemd-run is available so main and bootstrap get independent 8G caps inside 24G charmi.slice.
+    SCOPE_MAIN=$SCOPE
+    charmi_scope nested
     BS_SCOPE=$SCOPE
-    if [ -z "$BS_SCOPE" ] && [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1; then
-        BS_SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
-    fi
+    SCOPE=$SCOPE_MAIN
     # shellcheck disable=SC2086
     CHARMI_TEST_JOBS=4 $BS_SCOPE timeout 4000 ./ci.sh --bootstrap$aff$npf > "$L/g-bs.log" 2>&1 &
 else
@@ -246,8 +241,7 @@ if [ "$a" -ne 0 ] && [ "$tag" = full ]; then
             a=0
             echo "PERF RETRY 1 PASS (only the performance stage had failed)"
         else
-            echo "PERF WARN: only the performance stage failed (twice, load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo ?)); passing, master-ci re-checks"
-            a=0
+            echo "PERF RETRY 1 FAIL: only the performance stage failed, twice (load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo ?)); gate fails"
         fi
     fi
 fi

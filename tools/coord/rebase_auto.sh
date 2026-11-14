@@ -3,7 +3,6 @@
 # Rebase onto TARGET_REF (default: origin/master; merge for integration branches with merges),
 # automatically resolving non-semantic conflicts:
 #   - generated files (tests/charmc/goldens.txt, tests/charmc/goldens/dumps/*, editors/vscode/test/grammar/spec/*)
-#   - deleted docs/llm.md when absent on TARGET_REF
 #   - append-only logs (docs/decisions.md, docs/backlog.md) keeping both sides
 #   - tree-verified Wasm seed manifests (bootstrap/charmc.wasm.txt restamped via tools/wasm_seed.py --restamp)
 # Any real code conflict aborts cleanly (exit 1, listing the conflicting file).
@@ -34,13 +33,6 @@ resolve_conflict_file() {
     mode=$1 # "merge" (ours=HEAD, theirs=target) or "rebase" (ours=target, theirs=commit)
     f=$2
     case "$f" in
-        docs/llm.md)
-            if ! git cat-file -e "$target_sha:docs/llm.md" 2>/dev/null; then
-                git rm -q -f -- "$f"
-                return 0
-            fi
-            return 1
-            ;;
         tests/charmc/goldens.txt|tests/charmc/goldens/dumps/*|editors/vscode/test/grammar/spec/*)
             if git cat-file -e "$target_sha:$f" 2>/dev/null; then
                 if [ "$mode" = "merge" ]; then
@@ -62,8 +54,17 @@ resolve_conflict_file() {
             python3 -I -c '
 import sys
 p = sys.argv[1]
+out, inside = [], False  # `=======` (a markdown heading underline) is a marker only between <<<<<<< and >>>>>>>
 with open(p, encoding="utf-8") as fh:
-    out = [ln for ln in fh if not (ln.startswith("<<<<<<< ") or ln == "=======\n" or ln.startswith(">>>>>>> "))]
+    for ln in fh:
+        if ln.startswith("<<<<<<< "):
+            inside = True
+        elif inside and ln.rstrip("\n") == "=======":
+            pass
+        elif inside and ln.startswith(">>>>>>> "):
+            inside = False
+        else:
+            out.append(ln)
 with open(p, "w", encoding="utf-8") as fh:
     fh.writelines(out)
 ' "$f"

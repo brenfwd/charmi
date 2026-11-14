@@ -7,6 +7,7 @@
 set -e
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$ROOT/tools/coord/lib.sh"
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 
@@ -65,12 +66,10 @@ enter_slice_if_needed() {
     if [ "${CHARMI_X_NO_SLICE:-}" = "1" ]; then
         return 0
     fi
-    if [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1; then
-        if ! grep -q '/charmi\.slice/' /proc/self/cgroup 2>/dev/null; then
-            exec systemd-run --user --scope -q --slice=charmi.slice \
-                -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 -- \
-                "$ROOT/x" "$cmd" "$@"
-        fi
+    charmi_scope
+    if [ -n "$SCOPE" ]; then
+        # shellcheck disable=SC2086
+        exec $SCOPE "$ROOT/x" "$cmd" "$@"
     fi
 }
 
@@ -108,6 +107,10 @@ ensure_test_charmc() {
     if [ "${CHARMI_USE_WASM_HEAD:-}" != "1" ] && [ -x "$ROOT/build/dev/charmc" ]; then
         CHARMC="$ROOT/build/dev/charmc"
         export CHARMC
+        stale=$(find "$ROOT/charmc/src" -name '*.charmi' -newer "$CHARMC" 2>/dev/null | head -1)
+        if [ -n "$stale" ]; then
+            echo "x: warning: build/dev/charmc is older than charmc/src (e.g. ${stale#"$ROOT"/}); tests run the OLD compiler: ./x dev" >&2
+        fi
         return 0
     fi
     cand=$(python3 -I "$ROOT/tests/compiler.py" 2>/dev/null || true)
@@ -209,13 +212,23 @@ case "$cmd" in
         if [ $# -eq 0 ]; then
             exec "$ROOT/ci.sh" --quick
         fi
-        ensure_test_charmc
         # If arguments name Python unittest modules/files (and no run_tests.py-only flags), run unittest directly.
         all_unittest=1
         mod_args=""
+        want_value=0
         for a in "$@"; do
+            if [ "$want_value" -eq 1 ]; then
+                # The value of `-k PATTERN` (unittest's name filter): keep it with its flag.
+                mod_args="$mod_args '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
+                want_value=0
+                continue
+            fi
             case "$a" in
-                -v|--verbose|-f|--failfast|-b|--buffer|-k)
+                -k)
+                    mod_args="$mod_args $a"
+                    want_value=1
+                    ;;
+                -v|--verbose|-f|--failfast|-b|--buffer)
                     mod_args="$mod_args $a"
                     ;;
                 tests.*.py|tests/*/*.py)
@@ -237,9 +250,12 @@ case "$cmd" in
             case "$a" in tests.*) has_dotted_mod=1 ;; esac
         done
         if [ "$all_unittest" -eq 1 ] && [ "$has_dotted_mod" -eq 1 ]; then
-            # shellcheck disable=SC2086
-            exec uv run --group bindgen python -m unittest $mod_args
+            if [ -n "${CHARMI_X_DRY_RUN:-}" ]; then echo "unittest$mod_args"; exit 0; fi
+            ensure_test_charmc
+            eval "exec uv run --group bindgen python -m unittest $mod_args"
         fi
+        if [ -n "${CHARMI_X_DRY_RUN:-}" ]; then echo "run_tests $*"; exit 0; fi
+        ensure_test_charmc
         exec uv run --group bindgen python tests/run_tests.py "$@"
         ;;
     run)

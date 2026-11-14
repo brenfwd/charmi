@@ -141,7 +141,11 @@ def run_preflight(
     changed = changed_files(base, root)
     cc, cc_is_current = find_cached_compiler(root)
 
+    skipped: list[str] = []
+
     # 2. Fast formatting check using cached compiler (~6s across repo).
+    if not skip_fmt and not cc:
+        skipped.append("fmt (no cached compiler: build one with ./x dev)")
     if not skip_fmt and cc:
         syntax_changed = any(p.startswith(SYNTAX_SENSITIVE_PREFIXES) for p in changed)
         # If parser/lexer/fmt changed and our cached compiler predates this tree, check only charmc + std
@@ -175,6 +179,8 @@ def run_preflight(
             pass
 
         stage1 = find_stage1_compiler()
+        if not stage1 and not exact_wasm_cached:
+            skipped.append("seed compatibility check (no wasm stage 1 compiler cached)")
         if stage1 and not exact_wasm_cached:
             if not quiet:
                 print(f"preflight: checking D-1953 wasm-seed compatibility with {stage1} ...")
@@ -191,8 +197,11 @@ def run_preflight(
                 )
                 return 1
 
+    for what in skipped:
+        print(f"preflight: SKIP {what}", file=sys.stderr)
     if not quiet:
-        print(f"preflight: ok ({time.monotonic() - t0:.1f} s)")
+        note = f", {len(skipped)} check(s) skipped" if skipped else ""
+        print(f"preflight: ok ({time.monotonic() - t0:.1f} s{note})")
     return 0
 
 
