@@ -506,18 +506,39 @@ fn rec_less(log: []u8, recs: &List(Record), x: u32, y: u32) bool {
     diagnostics.compare_bytes(inputs.part(log, a.a0, a.a1), inputs.part(log, b.a0, b.a1)) < 0
 }
 
-// Whether a source file's value path (what comptime code sees as
-// `span.file`, D-179: a path as found for the program's own files, `<std>/`
-// for std's) names an anchor directory: code may have computed with it
-// (its length, a hash in an instance key) in ways `mentions` cannot see in
-// the output.
-fn files_mention(ds: &Diagnostics, anchors: []u8) bool {
+const NOT_STORED_GIT: []u8 = "not stored: it ran git (a dependency's checkout)"
+
+// The pin of an entry (`buildcache.pin_of`; empty: not pinned) whose
+// diagnostics are `dx` and link arguments `la`: the anchors that what it
+// wrote names (a diagnostic with an absolute path, `-g`'s directories, a path
+// in a constant), and those of the source files' value paths (what comptime
+// code sees as `span.file`, D-179: a path as found for the program's own
+// files, `<std>/` for std's), with which code may have computed (its length,
+// a hash in an instance key) in ways the output does not show.  A file read
+// that names an anchor (`ds.log.pinned`) pins them all.
+fn pin_for(
+    ds: &Diagnostics,
+    anchors: []u8,
+    dx: []u8,
+    la: []u8,
+    res: &Result,
+    out: &mut List(u8),
+) Abort!void {
+    var letters = List(u8).init(ds.alloc())
+    defer letters.deinit()
     var i: u32 = 0
-    loop {
-        let f = ds.file(i) ?? return false
-        if buildcache.mentions(anchors, ds.get_text(f.value_path)) { return true }
+    while ds.file(i) is Some(f) {
+        buildcache.add_mentions(anchors, ds.get_text(f.value_path), &mut letters)?
         i = i +% 1
     }
+    for s in &[dx, la, res.libs.as_slice(), res.object.as_slice()] {
+        buildcache.add_mentions(anchors, s, &mut letters)?
+    }
+    buildcache.add_ir_mentions(anchors, res.ir.as_slice(), &mut letters)?
+    buildcache.add_ir_mentions(anchors, res.ir_out.as_slice(), &mut letters)?
+    if ds.log.pinned { buildcache.add_all_letters(anchors, &mut letters)? }
+    if letters.len() == 0 { return Ok() }
+    buildcache.pin_of(anchors, letters.as_slice(), out)
 }
 
 // The records of `log` (deduplicated) with their arguments and answers
@@ -558,7 +579,11 @@ pub fn store(
 ) Abort!void {
     ds.log_stop()
     if key.len == 0 { return Ok() }
-    store_in(env, ds, key, start, path, opts, res, compiled)
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    store_in(env, ds, key, start, path, opts, res, compiled, &mut why)?
+    if opts.explain_cache and why.len() > 0 { explain(env, path, why.as_slice())? }
+    Ok()
 }
 
 fn store_in(
@@ -570,25 +595,38 @@ fn store_in(
     opts: &Options,
     res: &Result,
     compiled: ?bool,
+    why: &mut List(u8),
 ) Abort!void {
-    let ok = compiled ?? return Ok()
-    if ds.log.tainted { return Ok() }
+    let ok = compiled
+        ?? return put(
+            why,
+            "not stored: the compile was cut short (the error limit or an internal error)",
+        )
+    if ds.log.tainted { return put(why, NOT_STORED_GIT) }
     var has_error = false
     var i = start
     while i < ds.len() {
-        let d = *(ds.get(ds.item(i)) ?? return Ok())
+        let d = *(ds.get(ds.item(i))
+            ?? return put(why, "not stored: its diagnostics could not be read"))
         for c in &UNCACHEABLE {
-            if mem.eql(u8, &d.code, c) { return Ok() }
+            if mem.eql(u8, &d.code, c) {
+                put(why, "not stored: it reported ")?
+                put(why, c)?
+                return put(
+                    why,
+                    " (an internal error, an unreadable input, an LLVM failure, a limit or a generator failure)",
+                )
+            }
         }
         if d.severity is diagnostics.Severity.Error { has_error = true }
         i = i +% 1
     }
-    if not ok and not has_error { return Ok() }
+    if not ok and not has_error { return put(why, "not stored: it failed without an error") }
     // Code generation ran (its object exists): a hit must write what it
     // wrote (`--emit-llvm`), from the `obj` entry.
     let codegen_ran = not opts.check_only and res.object.len() > 0
-    if codegen_ran and res.obj_key.len() == 0 { return Ok() }
-    if ok and not opts.check_only and res.obj_key.len() == 0 { return Ok() }
+    let no_obj = (codegen_ran or (ok and not opts.check_only)) and res.obj_key.len() == 0
+    if no_obj { return put(why, "not stored: its object has no `obj` entry to replay") }
     // The `--emit-deps` list, asked with the log on (the lock's presence is
     // one of its questions), before the log is written.
     var deps = List(Text).init(ds.alloc())
@@ -599,15 +637,13 @@ fn store_in(
         ds.log_stop()
         got?
     }
-    if ds.log.tainted {
-        return Ok()
-    }
+    if ds.log.tainted { return put(why, NOT_STORED_GIT) }
     var payload = List(u8).init(ds.alloc())
     defer payload.deinit()
     var log = List(u8).init(ds.alloc())
     defer log.deinit()
     if not dedupe(ds.log.bytes.as_slice(), &mut log)? {
-        return Ok()
+        return put(why, "not stored: a question of its input log had two answers")
     }
     // Relocated (D-2006): the log's paths and the `--emit-deps` list hang
     // from the anchors as tokens.
@@ -618,7 +654,7 @@ fn store_in(
     var rel = List(u8).init(ds.alloc())
     defer rel.deinit()
     if not relocate_log(a, log.as_slice(), &mut rel)? {
-        return Ok()
+        return put(why, "not stored: its input log is malformed")
     }
     buildcache.w_bytes(&mut payload, rel.as_slice())?
     log.deinit()
@@ -632,20 +668,12 @@ fn store_in(
     // absolute path, `-g`'s directories, a path in a constant) is the same
     // only with the same anchors: such an entry is pinned to them (by their
     // digest, so the entry still holds no path).
+    // Only to the anchors it names (D-2803): a path below the package root
+    // does not pin `$HOME`.
     var pin = List(u8).init(ds.alloc())
     errdefer pin.deinit()
-    if ds.log.pinned or
-        files_mention(ds, a) or
-        buildcache.mentions(a, dx.as_slice()) or
-        buildcache.mentions(a, la.as_slice()) or
-        buildcache.mentions(a, res.libs.as_slice()) or
-        buildcache.mentions(a, res.ir.as_slice()) or
-        buildcache.mentions(a, res.ir_out.as_slice()) or
-        buildcache.mentions(a, res.object.as_slice()) {
-        buildcache.digest(a, &mut pin)?
-    }
+    pin_for(ds, a, dx.as_slice(), la.as_slice(), res, &mut pin)?
     buildcache.w_bytes(&mut payload, pin.as_slice())?
-    pin.deinit()
     buildcache.w_bytes(&mut payload, dx.as_slice())?
     dx.deinit()
     buildcache.w_bool(&mut payload, ok)?
@@ -686,6 +714,16 @@ fn store_in(
     errdefer local.deinit()
     local_key(a, entry_key, &mut local)?
     let stored = buildcache.store_here(env, "build", local.as_slice(), payload.as_slice())
+    if not stored {
+        put(why, "not stored: the entry could not be written")?
+    } else if pin.len() > 0 {
+        put(why, "stored, pinned to ")?
+        pin_names(pin.as_slice(), why)?
+        put(why, " (what it wrote or read names them)")?
+    } else {
+        put(why, "stored")?
+    }
+    pin.deinit()
     if stored and ds.log.want_fast and opts.check_only and ok and ds.len() == start {
         record_fast_log(ds, local.as_slice(), a, rel.as_slice())?
     }
@@ -718,6 +756,7 @@ pub fn replay(
     var key = List(u8).init(ds.alloc())
     defer key.deinit()
     if not build_key(env, ds, path, opts, &mut key)? {
+        if opts.explain_cache { explain_off(env, opts, path)? }
         return Ok(None)
     }
     // An entry with diagnostics is kept under the key of the command's own
@@ -729,9 +768,82 @@ pub fn replay(
     // Both keys are asked of the remote side by side (a cold build would
     // otherwise pay two round trips, D-2256).
     buildcache.prefetch(env, &opts.remote, &["build", key.as_slice(), "build", spelled.as_slice()])
-    var got = replay_pair(env, ds, path, opts, key.as_slice(), tests)?
-    if got.is_none() { got = replay_pair(env, ds, path, opts, spelled.as_slice(), tests)? }
+    // Why the first entry found did not hold (`--explain-cache`).
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    var got = replay_pair(env, ds, path, opts, key.as_slice(), tests, &mut why)?
+    if got.is_none() {
+        got = replay_pair(env, ds, path, opts, spelled.as_slice(), tests, &mut why)?
+    }
+    if opts.explain_cache {
+        var line = List(u8).init(ds.alloc())
+        defer line.deinit()
+        if got.is_some() {
+            put(&mut line, "hit")?
+        } else if why.len() > 0 {
+            put(&mut line, "miss: ")?
+            put(&mut line, why.as_slice())?
+        } else {
+            put(
+                &mut line,
+                "miss: no entry (the first compile with this compiler, these flags and this environment)",
+            )?
+        }
+        explain(env, path, line.as_slice())?
+        var note = List(u8).init(ds.alloc())
+        defer note.deinit()
+        buildcache.bad_limit_note(env, &mut note)?
+        if note.len() > 0 { explain(env, path, note.as_slice())? }
+    }
     Ok(got)
+}
+
+/// Writes `cache: PATH: WHAT` to stderr (`--explain-cache`, D-2802; PATH:
+/// the entry file as given, `.` for the package around the working
+/// directory).  Not part of the compile's output: spec 8.7's promise is
+/// about a compile without the flag.
+fn explain(env: &Env, path: []u8, what: []u8) Abort!void {
+    var line = List(u8).init(env.allocator())
+    defer line.deinit()
+    put(&mut line, "cache: ")?
+    put(&mut line, if path.len == 0 { "." } else { path })?
+    put(&mut line, ": ")?
+    put(&mut line, what)?
+    put(&mut line, "\n")?
+    var e = env.stderr()
+    let _ = e.write_all(line.as_slice())
+    Ok()
+}
+
+// `--explain-cache` for a compile that does not use the `build` namespace.
+fn explain_off(env: &Env, opts: &Options, path: []u8) Abort!void {
+    var root = List(u8).init(env.allocator())
+    defer root.deinit()
+    buildcache.root_dir(env, &mut root)?
+    let unusable = buildcache.unusable_reason(env, root.as_slice())
+    let why: []u8 = if not opts.use_cache {
+        "--no-cache"
+    } else if opts.static ?? false {
+        "a `--static` build has no `build` entry (its object comes from the `obj` namespace)"
+    } else if opts.front_only or
+        opts.dump_cir_lowered or
+        opts.stop_after != 0 or
+        opts.emit_llvm_raw_path.is_some() {
+        "not cached with `--dump-*`, `--stop-after` or `--emit-llvm-raw`"
+    } else if buildcache.env_disabled(env) {
+        "CHARMI_NO_CACHE is set"
+    } else if not buildcache.namespace_enabled(env, "build") {
+        "CHARMI_CACHE_ONLY leaves out `build`"
+    } else if unusable.len > 0 {
+        unusable
+    } else {
+        "this charmc has no identity to key entries by (spec 8.7), or the working directory is unknown"
+    }
+    var line = List(u8).init(env.allocator())
+    defer line.deinit()
+    put(&mut line, "not used: ")?
+    put(&mut line, why)?
+    explain(env, path, line.as_slice())
 }
 
 /// The entry `key`: this checkout's own copy first, then the shared one
@@ -743,6 +855,7 @@ fn replay_pair(
     opts: &Options,
     key: []u8,
     tests: &mut List(TestEntry),
+    why: &mut List(u8),
 ) Abort!?bool {
     var an = List(u8).init(ds.alloc())
     errdefer an.deinit()
@@ -751,8 +864,8 @@ fn replay_pair(
     defer local.deinit()
     local_key(an.as_slice(), key, &mut local)?
     an.deinit()
-    var got = replay_key(env, ds, path, opts, local.as_slice(), tests)?
-    if got.is_none() { got = replay_key(env, ds, path, opts, key, tests)? }
+    var got = replay_key(env, ds, path, opts, local.as_slice(), tests, why)?
+    if got.is_none() { got = replay_key(env, ds, path, opts, key, tests, why)? }
     Ok(got)
 }
 
@@ -782,12 +895,17 @@ fn replay_key(
     opts: &Options,
     key: []u8,
     tests: &mut List(TestEntry),
+    why: &mut List(u8),
 ) Abort!?bool {
     var data = List(u8).init(ds.alloc())
     defer data.deinit()
     var got: ?bool = None
     if buildcache.load_here(env, "build", key, &mut data) {
-        got = replay_in(env, ds, path, opts, key, data.as_slice(), tests)?
+        // Only the first entry found explains the miss.
+        var mine = List(u8).init(ds.alloc())
+        defer mine.deinit()
+        got = replay_in(env, ds, path, opts, key, data.as_slice(), tests, &mut mine)?
+        if why.len() == 0 { put(why, mine.as_slice())? }
     }
     Ok(got)
 }
@@ -815,6 +933,7 @@ fn replay_in(
     entry_key: []u8,
     d: []u8,
     tests: &mut List(TestEntry),
+    why: &mut List(u8),
 ) Abort!?bool {
     var rd = Rd.init()
     let log = buildcache.at(d, rd.bytes(d))
@@ -842,8 +961,14 @@ fn replay_in(
         let _ = rd.r_u32(d)
         k = k +% 1
     }
-    if not rd.done(d) { return Ok(None) }
-    if ds.logging() { return Ok(None) }
+    if not rd.done(d) {
+        put(why, "the entry is damaged or of another format")?
+        return Ok(None)
+    }
+    if ds.logging() {
+        put(why, "a compile with the input log on is not served from an entry")?
+        return Ok(None)
+    }
     var an = List(u8).init(ds.alloc())
     defer an.deinit()
     anchors_of(env, path, opts, &mut an)?
@@ -859,7 +984,10 @@ fn replay_in(
         k = k +% 1
     }
     x.deinit()
-    if hit { hit = replay_check(env, ds, an.as_slice(), log, pin)? }
+    if not hit {
+        put(why, "the entry's `--emit-deps` list names a directory this compile does not have")?
+    }
+    if hit { hit = replay_check(env, ds, an.as_slice(), log, pin, why)? }
     if not hit {
         return Ok(None)
     }
@@ -884,6 +1012,12 @@ fn replay_in(
         ntests,
         tests_at,
     )?
+    if got.is_none() {
+        put(
+            why,
+            "the entry's object is gone from the `obj` namespace or lacks the `--emit-llvm` text",
+        )?
+    }
     if got is Some(true) and ds.log.want_fast and opts.check_only and ds.len() == ds_before {
         record_fast_log(ds, entry_key, an.as_slice(), log)?
     }
@@ -917,17 +1051,55 @@ fn record_fast_log(ds: &mut Diagnostics, build_key: []u8, anchors: []u8, rel_log
 
 // Whether entry with relocated `log` and `pin` holds for this compile
 // (`anchors`): pinned to the same anchors if pinned, and every question
-// of the log, its paths expanded, still has its answer.
-fn replay_check(env: &Env, ds: &mut Diagnostics, anchors: []u8, log: []u8, pin: []u8) Abort!bool {
-    if pin.len > 0 {
-        var now = List(u8).init(ds.alloc())
-        errdefer now.deinit()
-        buildcache.digest(anchors, &mut now)?
-        let same = mem.eql(u8, now.as_slice(), pin)
-        now.deinit()
-        if not same { return Ok(false) }
+// of the log, its paths expanded, still has its answer; why not into `why`.
+fn replay_check(
+    env: &Env,
+    ds: &mut Diagnostics,
+    anchors: []u8,
+    log: []u8,
+    pin: []u8,
+    why: &mut List(u8),
+) Abort!bool {
+    if pin.len > 0 and not buildcache.pin_holds(anchors, pin)? {
+        put(why, "the entry is pinned to ")?
+        pin_names(pin, why)?
+        put(why, " of another directory (what it wrote or read names them)")?
+        return Ok(false)
     }
-    inputs.replay(env, ds, log, anchors)
+    inputs.replay_why(env, ds, log, anchors, why)
+}
+
+// The anchors a pin names, as words: `the package root and $HOME`.
+fn pin_names(pin: []u8, out: &mut List(u8)) Abort!void {
+    let letters = pin.slice(0, pin.len -% buildcache.PIN_DIGEST_LEN) ?? ""
+    // An anchor and its real path read the same: named once.
+    var names = List([]u8).init(out.alloc)
+    defer names.deinit()
+    for l in letters {
+        let n = anchor_name(l)
+        var seen = false
+        for m in names.iter() { if *m == n { seen = true } }
+        if not seen { names.push(n)? }
+    }
+    var k: usize = 0
+    for n in names.iter() {
+        if k > 0 { put(out, if k +% 1 == names.len() { " and " } else { ", " })? }
+        put(out, *n)?
+        k = k +% 1
+    }
+    Ok()
+}
+
+// What anchor `letter` is (`buildcache.ANCHOR_*`; its real path's lower
+// case reads the same).
+fn anchor_name(letter: u8) []u8 {
+    let up = letter & 223
+    if up == buildcache.ANCHOR_PACKAGE { return "the package root" }
+    if up == buildcache.ANCHOR_REPO { return "the repository" }
+    if up == buildcache.ANCHOR_STD { return "std" }
+    if up == buildcache.ANCHOR_PKG_CACHE { return "the package cache" }
+    if up == buildcache.ANCHOR_HOME { return "$HOME" }
+    "a directory"
 }
 
 fn replay_hit(

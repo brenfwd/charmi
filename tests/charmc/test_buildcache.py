@@ -1013,5 +1013,118 @@ class CacheCommandTests(CacheCase):
             self.assertIn(b"usage:", r.stderr, r.show())
 
 
+class ExplainTests(CacheCase):
+    """``--explain-cache`` (D-2802): one ``cache: PATH: ...`` line on stderr
+    per lookup and per store, and nothing else changes."""
+
+    def explained(self, args: list[str], outputs: tuple[str, ...] = (), extra_env: dict[str, str] | None = None,
+                  cwd: str | None = None) -> tuple[Result, list[str]]:
+        r = self.run_charmc(args + ["--explain-cache"], outputs, extra_env, cwd)
+        lines = [ln for ln in r.stderr.decode().splitlines() if ln.startswith("cache: ")]
+        return r, lines
+
+    def test_miss_store_hit(self) -> None:
+        args, outs = self.build_args()
+        r1, l1 = self.explained(args, outs)
+        self.assertEqual(r1.status, 0, r1.show())
+        self.assertEqual(l1, ["cache: src/main.charmi: miss: no entry (the first compile with this compiler, these "
+                              "flags and this environment)", "cache: src/main.charmi: stored"], r1.show())
+        r2, l2 = self.explained(args, outs)
+        self.assertEqual(l2, ["cache: src/main.charmi: hit"], r2.show())
+        # The flag adds its lines and changes nothing else.
+        plain = self.run_charmc(args, outs)
+        stripped = b"".join(ln for ln in r2.stderr.splitlines(keepends=True) if not ln.startswith(b"cache: "))
+        self.assertEqual((r2.status, r2.stdout, stripped, r2.files),
+                         (plain.status, plain.stdout, plain.stderr, plain.files))
+
+    def test_names_the_changed_file(self) -> None:
+        args = ["check", "src/main.charmi"]
+        self.explained(args)
+        write(os.path.join(self.pkg, "src", "util.charmi"), "pub fn value() i32 { 42 }\n")
+        r, lines = self.explained(args)
+        self.assertIn("cache: src/main.charmi: miss: the file `src/util.charmi` changed", lines, r.show())
+
+    def test_names_a_new_module(self) -> None:
+        args = ["check", "src/main.charmi"]
+        self.explained(args)
+        write(os.path.join(self.pkg, "src", "added.charmi"), "pub fn f() {}\n")
+        r, lines = self.explained(args)
+        self.assertTrue(any(ln.startswith("cache: src/main.charmi: miss: ") and "`src`" in ln for ln in lines),
+                        r.show())
+
+    def test_says_why_the_cache_is_not_used(self) -> None:
+        args = ["check", "src/main.charmi"]
+        for flags, env, want in (
+                (["--no-cache"], None, "not used: --no-cache"),
+                ([], {"CHARMI_NO_CACHE": "true"}, "not used: CHARMI_NO_CACHE is set"),
+                ([], {"CHARMI_CACHE_ONLY": "obj"}, "not used: CHARMI_CACHE_ONLY leaves out `build`")):
+            r, lines = self.explained(args + flags, extra_env=env)
+            self.assertEqual(lines, ["cache: src/main.charmi: " + want], r.show())
+
+    def test_says_a_limit_is_not_a_size(self) -> None:
+        r, lines = self.explained(["check", "src/main.charmi"], extra_env={"CHARMI_CACHE_MAX": "lots"})
+        self.assertIn("cache: src/main.charmi: CHARMI_CACHE_MAX=`lots` is not a size (a number with K, M or G, as "
+                      "`500M` or `1.5G`; 0 for none), so the default", lines, r.show())
+
+    def test_says_what_an_entry_is_pinned_to(self) -> None:
+        # An absolute entry path pins the entry to the package root (`span.file`): another copy is told so.
+        a = os.path.join(self.tmp, "a", "pkg")
+        b = os.path.join(self.tmp, "b", "pkg")
+        for d in (a, b):
+            shutil.copytree(self.pkg, d)
+        ra, la = self.explained(["check", os.path.join(a, "src", "main.charmi")], cwd=a)
+        self.assertTrue(any(ln.endswith(": stored, pinned to the package root (what it wrote or read names them)")
+                            for ln in la), ra.show())
+        rb, lb = self.explained(["check", os.path.join(b, "src", "main.charmi")], cwd=b)
+        self.assertTrue(any("miss: the entry is pinned to the package root of another directory" in ln
+                            for ln in lb), rb.show())
+
+
+class SwitchAndSizeTests(CacheCase):
+    """D-2801: ``CHARMI_NO_CACHE`` reads as a switch; ``CHARMI_CACHE_MAX``
+    takes decimals."""
+
+    def test_no_cache_spellings(self) -> None:
+        args = ["check", "src/main.charmi"]
+        for v in ("true", "YES", "on"):
+            self.run_charmc(args, extra_env={"CHARMI_NO_CACHE": v})
+            self.assertEqual(all_files(self.xdg, ("build",)), [], f"CHARMI_NO_CACHE={v} stored an entry")
+        for v in ("0", "false", "off", ""):
+            shutil.rmtree(os.path.join(self.xdg, "charmi"), True)
+            self.run_charmc(args, extra_env={"CHARMI_NO_CACHE": v})
+            self.assertNotEqual(all_files(self.xdg, ("build",)), [], f"CHARMI_NO_CACHE={v!r} stored nothing")
+
+    def test_decimal_limit(self) -> None:
+        r = self.run_charmc(["cache", "stats"], extra_env={"CHARMI_CACHE_MAX": "1.5K"})
+        self.assertIn(b"limit: 1536 bytes", r.stdout, r.show())
+
+
+class PackageRootKeyTests(CacheCase):
+    """BC2 (6), D-2804: `build` with no FILE is one entry from the package
+    root and from a directory below it."""
+
+    def test_build_without_file_hits_from_a_subdirectory(self) -> None:
+        r1, o1 = self.compile(["build"])
+        self.assertOutcome(o1, "miss", "`build` in the package root", r1)
+        r2, o2 = self.compile(["build"], cwd=os.path.join(self.pkg, "src"))
+        self.assertOutcome(o2, "hit", "`build` in src/", r2)
+
+
+class PinTests(CacheCase):
+    """BC2 (7), D-2803: a pinned entry holds only to the anchors its output
+    names."""
+
+    def test_pinned_entry_hits_under_another_home(self) -> None:
+        # The entry names the package root (an absolute entry path), not $HOME (outside it): another $HOME hits.
+        home = os.path.join(self.tmp, "home")
+        os.mkdir(home)
+        args = ["check", os.path.join(self.pkg, "src", "main.charmi")]
+        r1, o1 = self.compile(args)
+        self.assertOutcome(o1, "miss", "first compile", r1)
+        r2, o2 = self.compile(args, extra_env={"HOME": home})
+        self.assertOutcome(o2, "hit", "the same package under another $HOME", r2)
+        self.assertSameResult(r1, r2, "another $HOME")
+
+
 if __name__ == "__main__":
     unittest.main()
