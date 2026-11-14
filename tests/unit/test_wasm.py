@@ -20,7 +20,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
 * SeedTests: bootstrap/charmc.wasm.gz matches its manifest; the seed builds a
   program for the host and checks its own commit's charmc (D-1952);
   `tools/wasm_seed.py --check` reproduces it while charmc/ and std/ are the
-  seed's commit's.
+  seed's commit's; HEAD's seed entry point type-checks for wasm32-wasi (D-3220).
 * WasmCorpusTests (the `cross` stage; the unit stage skips it with
   CHARMI_CROSS=skip): every tests/run program that does not keep itself off
   wasm (`// run-hosts:` without `wasm32` / `wasi`, D-1947) builds for
@@ -458,6 +458,13 @@ def c_facts() -> str:
 class SeedTests(unittest.TestCase):
     """The wasm seed (D-1949): its manifest, and that it compiles like HEAD's charmc."""
 
+    def test_head_entry_point_checks_for_wasm(self):
+        # What tools/wasm_seed.py builds, check-only: charmc's wasm entry point and every module it imports must be
+        # available on wasm32-wasi (D-3220: `watch` imported std.fiber through cli, D005, and only a seed refresh saw
+        # it).  About 10 s, no SDK.
+        r = charmc(["check", "src/main_wasm.charmi", "--target", TRIPLE, "--error-format=short"],
+                   cwd=os.path.join(REPO, "charmc"))
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
     def test_manifest_names_the_seed(self):
         with open(os.path.join(REPO, "bootstrap", "charmc.wasm.txt"), encoding="utf-8") as f:
             text = f.read()
