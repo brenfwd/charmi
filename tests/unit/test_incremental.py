@@ -1217,5 +1217,52 @@ class SpeedTests(unittest.TestCase):
         self.assertLess(min(leaf), 0.75 * min(cold), (leaf, cold))
 
 
+class ShardTests(unittest.TestCase):
+    """`-O0` code generation in shards, one `obj` entry per module (D-2880);
+    ``CHARMI_CODEGEN_SHARDS=1`` shards this small package too."""
+
+    SHARDS = {"CHARMI_CODEGEN_SHARDS": "1"}
+    WHOLE = {"CHARMI_CODEGEN_SHARDS": "0"}
+
+    def build(self, lab: Lab, env: dict[str, str], cache: bool = True) -> Run:
+        """A build without ``--emit-llvm`` (which keeps one module), the executable run."""
+        out = lab.path("out")
+        shutil.rmtree(out, ignore_errors=True)
+        os.makedirs(out)
+        exe = os.path.join(out, "exe")
+        r = lab.charmi(["build", "-o", exe, "--error-format=short"], cache=cache, env=env)
+        self.assertEqual(r.rc, 0, r.err)
+        p = subprocess.run([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        r.program = f"{p.returncode}\n{p.stdout}{p.stderr}"
+        return r
+
+    def test_an_edit_reruns_llvm_on_its_shard_only(self) -> None:
+        lab = Lab(self)
+        first = self.build(lab, self.SHARDS)
+        self.assertEqual(first.program, "0\n" + EXPECT)
+        shards = first.count("shard_misses")
+        self.assertGreater(shards, 2)
+        self.assertEqual((first.count("shard_hits"), first.count("obj_misses")), (0, 1))
+        lab.write({"pkg/src/util.charmi": "pub fn twice(x: i32) i32 { x *% 3 }\n"})
+        second = self.build(lab, self.SHARDS)
+        # Only util's shard changed: the others' texts are as they were.
+        self.assertEqual((second.count("shard_misses"), second.count("shard_hits")), (1, shards - 1))
+        whole = self.build(lab, self.WHOLE, cache=False)
+        self.assertEqual(second.program, whole.program)
+        self.assertEqual(second.program, "0\n63 7 104 11 42\n")
+        # The same shards again: the combined object is one `obj` hit.
+        lab.write({"pkg/src/util.charmi": "pub fn twice(x: i32) i32 { x *% 2 }\n"})
+        third = self.build(lab, self.SHARDS)
+        self.assertEqual((third.count("obj_hits"), third.count("shard_hits"), third.count("shard_misses")), (1, 0, 0))
+        self.assertEqual(third.program, first.program)
+
+    def test_the_switch_is_part_of_the_build_key(self) -> None:
+        lab = Lab(self)
+        self.build(lab, self.SHARDS)
+        whole = self.build(lab, self.WHOLE)
+        self.assertEqual(hits(whole), (0, 1))
+        self.assertEqual(whole.count("shard_misses"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
