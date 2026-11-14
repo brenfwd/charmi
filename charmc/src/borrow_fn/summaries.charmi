@@ -3,7 +3,10 @@
 import borrow.LoanId
 import borrow.TypeMemos
 import borrow_fn.Fc
+import borrow_fn.NONE
+import borrow_fn.NO_STORE_TARGETS
 import borrow_fn.SINK_HOLDER
+import borrow_fn.STORE_TARGETS
 import borrow_fn.SUMMARY_PARAMS
 import borrow_fn.Summary
 import borrow_fn.UNKNOWN_SUMMARY
@@ -44,11 +47,14 @@ import types.Types
 /// stored beyond the call (for the note of a later conflict, D-1720).
 /// `slot`: the call went through a `dyn` view (`callee` None): no body to
 /// name, so the note suggests the member's `@noescape` promise (D-1721).
+/// `behind`: the parameter whose memory the summary stores it behind
+/// (`Summary.into`, D-2853), or NONE.
 pub const Kept = struct {
     pub mut lid: LoanId,
     pub mut callee: ?cir.FnId,
     pub mut param: u32,
     pub mut slot: ?cir.ViewSlot,
+    pub mut behind: u32,
 }
 
 pub fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []LoanId) Abort!void {
@@ -64,9 +70,98 @@ pub fn note_kept(k: &mut Fc, call: &cir.Call, param: usize, loans: []LoanId) Abo
         for x in k.kept.as_slice() {
             if x.lid == lid { seen = true }
         }
-        if not seen { oom(k.kept.push(Kept { lid: lid, callee: callee, param: pi, slot: slot }))? }
+        if not seen {
+            oom(k.kept.push(Kept {
+                lid: lid,
+                callee: callee,
+                param: pi,
+                slot: slot,
+                behind: NONE
+            }))?
+        }
     }
     Ok()
+}
+
+/// A summarised call stored `loans` (of its argument `param`) behind its
+/// argument `behind` (`Summary.into`, D-2853): the note of a later conflict
+/// names both.
+pub fn note_kept_behind(
+    k: &mut Fc,
+    call: &cir.Call,
+    param: usize,
+    behind: usize,
+    loans: []LoanId,
+) Abort!void {
+    let callee = match call.callee {
+        Callee.Fn(f) => f,
+        _ => return Ok(),
+    }
+    let pi = u32.try_from(param) ?? return Ok()
+    let bi = u32.try_from(behind) ?? return Ok()
+    for lid in loans {
+        if is_ext(k, lid) { continue }
+        let kept = Kept { lid: lid, callee: Some(callee), param: pi, slot: None, behind: bi }
+        var i: usize = 0
+        while i < k.kept.len() and k.kept[i].lid != lid { i = i +% 1 }
+        match k.kept.get_mut(i) {
+            Some(x) => { *x = kept },
+            None => oom(k.kept.push(kept))?,
+        }
+    }
+    Ok()
+}
+
+/// The parameter name of `g`'s parameter `i`.
+fn param_name(c: &Cir, g: &cir.Function, i: u32) Abort!?Text {
+    let pid = *(c.params(g).get(i as usize) ?? return Ok(None))
+    Ok(
+        match c.local(g, cir.LocalId.try_from(pid)?) {
+            Some(loc) => loc.name,
+            None => None,
+        },
+    )
+}
+
+/// "`f` stores its argument `x` behind its argument `q`, inside a value that
+/// holds what it borrows (such as a `JoinHandle`) ..." for a conflict with a
+/// loan a call stored behind another argument (D-2853).
+fn behind_note(c: &Cir, ds: &mut Diagnostics, g: &cir.Function, x: Kept) Abort!Text {
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(c.bytes(g.name))?
+    ds.push("` may store its argument")?
+    push_param_name(c, ds, g, x.param)?
+    ds.push(" behind its argument")?
+    push_param_name(c, ds, g, x.behind)?
+    ds.push(
+        ", inside a value that holds what it borrows (such as a `JoinHandle`), so the borrow lasts as long as that argument's value (decisions D-2853)",
+    )?
+    Ok(ds.since(m))
+}
+
+fn push_param_name(c: &Cir, ds: &mut Diagnostics, g: &cir.Function, i: u32) Abort!void {
+    if param_name(c, g, i)? is Some(n) {
+        ds.push(" `")?
+        ds.push(c.bytes(n))?
+        ds.push("`")?
+    }
+    Ok()
+}
+
+/// The help for a conflict with a loan a call stored behind another argument
+/// (`Kept.behind`, D-2853), or None.
+pub fn kept_help(k: &Fc, c: &Cir, ds: &mut Diagnostics, lid: LoanId) Abort!?Text {
+    for x in k.kept.as_slice() {
+        if x.lid != lid or x.behind == NONE { continue }
+        let g = c.func(x.callee ?? return Ok(None)) ?? return Ok(None)
+        let m = ds.mark()
+        ds.push("use it again only once the value stored behind")?
+        push_param_name(c, ds, g, x.behind)?
+        ds.push(" is gone (a `JoinHandle`: after `join`)")?
+        return Ok(Some(ds.since(m)))
+    }
+    Ok(None)
 }
 
 /// The note for a loan a call through a `dyn` view kept: "the call to
@@ -121,11 +216,8 @@ pub fn kept_note(
     if x.slot is Some(vs) { return Ok(Some(slot_kept_note(c, ts, ds, vs, x.param)?)) }
     let callee = x.callee ?? return Ok(None)
     let g = c.func(callee) ?? return Ok(None)
-    let pid = *(c.params(g).get(x.param as usize) ?? return Ok(None))
-    let pname = match c.local(g, cir.LocalId.try_from(pid)?) {
-        Some(loc) => loc.name,
-        None => None,
-    }
+    if x.behind != NONE { return Ok(Some(behind_note(c, ds, g, x)?)) }
+    let pname = param_name(c, g, x.param)?
     let site = store_site(k, c, ts, ds, callee, x.param)?
     let m = ds.mark()
     ds.push("`")?
@@ -320,6 +412,7 @@ fn join_summaries(a: Summary, b: Summary) Summary {
         known: true,
         result: a.result | b.result,
         stored: a.stored | b.stored,
+        into: join_rows(a.into, b.into),
         fabricates: a.fabricates or b.fabricates,
         laundered: a.laundered | b.laundered,
     }
@@ -329,6 +422,7 @@ fn same_summary(a: Summary, b: Summary) bool {
     a.known == b.known and
         a.result == b.result and
         a.stored == b.stored and
+        a.into == b.into and
         a.fabricates == b.fabricates and
         a.laundered == b.laundered
 }
@@ -339,8 +433,15 @@ pub const NOTHING_ESCAPES: Summary = Summary {
     known: true,
     result: 0,
     stored: 0,
+    into: NO_STORE_TARGETS,
     fabricates: false,
     laundered: 0
+}
+
+fn join_rows(a: [STORE_TARGETS]u64, b: [STORE_TARGETS]u64) [STORE_TARGETS]u64 {
+    var out = a
+    for j in 0..STORE_TARGETS { out[j] = a[j] | b[j] }
+    out
 }
 
 /// Summarises the functions `members` of one strongly connected component of
@@ -665,6 +766,7 @@ pub fn boundary_promise(k: &Fc, c: &Cir, ts: &mut Types, call: &cir.Call) Abort!
         known: true,
         result: ~promised,
         stored: ~promised,
+        into: NO_STORE_TARGETS,
         fabricates: false,
         laundered: 0,
     }))

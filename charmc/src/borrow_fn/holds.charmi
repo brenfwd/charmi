@@ -18,6 +18,7 @@ import borrow_fn.escape.escape_untracked
 import borrow_fn.escape.forges
 import borrow_fn.escape.hands_off
 import borrow_fn.escape.note_call_laundering
+import borrow_fn.escape.note_stored_into
 import borrow_fn.escape.reads_into_byte_ptr
 import borrow_fn.escape.reads_into_ret_ptr
 import borrow_fn.escape.stores_outside
@@ -44,8 +45,10 @@ import borrow_fn.sdel_loan
 import borrow_fn.set_holds
 import borrow_fn.shas
 import borrow_fn.shas_loan
+import borrow_fn.stored_into
 import borrow_fn.summaries.boundary_promise
 import borrow_fn.summaries.note_kept
+import borrow_fn.summaries.note_kept_behind
 import borrow_fn.sunion
 import borrow_fn.sunion_loan
 import cir
@@ -342,6 +345,9 @@ fn write_holds(
             add_hold(h, holder(dest.local), l)?
             note_self_store(k, c, dest, l)?
         }
+        if holds_anchor(k, ts, written)? {
+            note_stored_into(k, c, h.as_slice(), base.as_slice(), new)?
+        }
         if k.summarizing and stores_outside(k, c, h.as_slice(), base.as_slice())? {
             escape_loans(k, h, new)?
         }
@@ -483,7 +489,7 @@ pub fn transfer_holds(
                     }
                 }
             }
-            call_stores(k, c, ts, h, &call, arg_loans.as_slice())?
+            call_stores(k, c, ts, h, &call, sum, arg_loans.as_slice())?
             if call.dest is Some(d) {
                 write_holds(k, c, ts, h, d, new.as_slice())?
                 if d.proj.len == 0 { kill_deref_loans(k, h, d.local) }
@@ -721,6 +727,11 @@ const Stores = linear struct {
     pub mut tmp: List(LoanId),
     pub mut inner: List(TypeId),
     pub mut one: List(TypeId),
+    /// `store_summarized`: the loans the summary stores, the argument's targets.
+    pub mut forced: List(LoanId),
+    pub mut targets: List(LoanId),
+    /// `note_hidden_stores`: the stored loans a loan-hiding argument carries.
+    pub mut hidden: List(LoanId),
 
     fn init(alloc: Allocator) Stores {
         Stores {
@@ -734,6 +745,9 @@ const Stores = linear struct {
             tmp: List(LoanId).init(alloc),
             inner: List(TypeId).init(alloc),
             one: List(TypeId).init(alloc),
+            forced: List(LoanId).init(alloc),
+            targets: List(LoanId).init(alloc),
+            hidden: List(LoanId).init(alloc),
         }
     }
 
@@ -749,6 +763,9 @@ const Stores = linear struct {
             tmp,
             inner,
             one,
+            forced,
+            targets,
+            hidden,
         } = self
         opaque.deinit()
         opool.deinit()
@@ -760,6 +777,9 @@ const Stores = linear struct {
         tmp.deinit()
         inner.deinit()
         one.deinit()
+        forced.deinit()
+        targets.deinit()
+        hidden.deinit()
     }
 }
 
@@ -772,11 +792,12 @@ fn call_stores(
     ts: &mut Types,
     h: &mut List(u64),
     call: &cir.Call,
+    sum: ?Summary,
     arg_loans: []LoanId,
 ) Abort!void {
     var s = Stores.init(k.alloc)
     defer s.deinit()
-    call_stores_in(k, c, ts, h, call, arg_loans, &mut s)?
+    call_stores_in(k, c, ts, h, call, sum, arg_loans, &mut s)?
     Ok()
 }
 
@@ -792,6 +813,7 @@ fn call_stores_in(
     ts: &mut Types,
     h: &mut List(u64),
     call: &cir.Call,
+    sum: ?Summary,
     arg_loans: []LoanId,
     s: &mut Stores,
 ) Abort!void {
@@ -803,6 +825,7 @@ fn call_stores_in(
         let here = ai
         ai = ai +% 1
         let ap = op_place(a) ?? continue
+        if sum is Some(sm) { store_summarized(k, c, ts, h, call, args, here, ap, &sm, s)? }
         let aty = otype(k, c, ts, a)?
         let wr = writable_of(k, ts, aty, false)?
         if not types.contains_mut_ref(ts, aty)? and not reaches_raw(k, ts, aty)? and wr.len == 0 {
@@ -915,6 +938,64 @@ fn call_stores_in(
     Ok()
 }
 
+/// The loans of the arguments the callee's summary stores behind argument
+/// `here` (`Summary.into`): its targets hold them whatever their types say --
+/// a `JoinHandle` or another raw-pointer owner hides what it borrows (D-2853).
+fn store_summarized(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    call: &cir.Call,
+    args: []Operand,
+    here: usize,
+    ap: Place,
+    sm: &Summary,
+    s: &mut Stores,
+) Abort!void {
+    let sources = stored_into(sm, here)
+    if sources == 0 { return Ok() }
+    s.forced.clear()
+    var bi: usize = 0
+    for b in args {
+        let from = bi
+        bi = bi +% 1
+        if sources & param_bit(from) == 0 { continue }
+        let start = s.forced.len()
+        operand_loans(k, c, ts, h.as_slice(), b, &mut s.forced)?
+        if not k.summarizing {
+            note_kept_behind(
+                k,
+                call,
+                from,
+                here,
+                s.forced.as_slice().slice(start, s.forced.len()) ?? &[],
+            )?
+        }
+    }
+    if s.forced.len() == 0 { return Ok() }
+    s.targets.clear()
+    held(h.as_slice(), holder(ap.local), &mut s.targets)?
+    if k.summarizing and s.targets.len() == 0 { escape_loans(k, h, s.forced.as_slice())? }
+    for tl in s.targets.as_slice() {
+        let tloan = loan(k, tl)?
+        if tloan.external() {
+            for sl in s.forced.as_slice() { add_hold(h, SINK_HOLDER, sl)? }
+            note_stored_into(k, c, h.as_slice(), &[tl], s.forced.as_slice())?
+            continue
+        }
+        if k.summarizing and stores_outside(k, c, h.as_slice(), &[tl])? {
+            escape_loans(k, h, s.forced.as_slice())?
+            note_stored_into(k, c, h.as_slice(), &[tl], s.forced.as_slice())?
+        }
+        for sl in s.forced.as_slice() {
+            if sl != tl { hold_stored(k, c, ts, h, tloan.place, sl)? }
+        }
+    }
+    for sl in s.forced.as_slice() { add_hold(h, holder(ap.local), sl)? }
+    Ok()
+}
+
 /// `target` (a target loan's place) now holds `sl`.
 /// A target that is itself a reference or a `dyn` view stands for the memory
 /// behind it, where the callee's store lands: not a self-referential store.
@@ -979,13 +1060,39 @@ fn store_into(
                 add_hold(h, SINK_HOLDER, sl)?
             }
         }
+        if not (dyn_arg and s.holders.len() == 0) {
+            note_hidden_stores(
+                k,
+                c,
+                ts,
+                h.as_slice(),
+                &s.opaque,
+                s.opool.as_slice(),
+                s.holders.as_slice(),
+                tl,
+                s.stored.as_slice(),
+                &mut s.hidden,
+            )?
+        }
         return Ok()
     }
     let target = tloan.place
+    let tty = ptype(k, c, ts, target)?
     if k.summarizing and stores_outside(k, c, h.as_slice(), &[tl])? {
         escape_loans(k, h, s.stored.as_slice())?
+        note_hidden_stores(
+            k,
+            c,
+            ts,
+            h.as_slice(),
+            &s.opaque,
+            s.opool.as_slice(),
+            &[tty],
+            tl,
+            s.stored.as_slice(),
+            &mut s.hidden,
+        )?
     }
-    let tty = ptype(k, c, ts, target)?
     if dyn_arg and not view_stores(k, ts, aty, tty)? { return Ok() }
     let shared_only = not tloan.mut_ and
         not (borrow.interior_mut(ts, tty) and reaches_inside(k, ts, tty, s.reachable.as_slice())?)
@@ -1039,6 +1146,83 @@ fn store_into(
     Ok()
 }
 
+/// A value of type `ty` holds loans its type cannot place: it reaches a raw
+/// pointer to memory that holds references (D-099).
+fn opaque_type(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    match ts.kind(ty) {
+        Ty.Ref(_) => return Ok(false),
+        Ty.Slice(_) => return Ok(false),
+        Ty.Dyn(_) => return Ok(false),
+        _ => {},
+    }
+    Ok(reaches_raw(k, ts, ty)? and holds_raw_ref_memory(k, ts, ty)?)
+}
+
+/// A value of type `ty` reaches a raw pointer to a sealed std struct holding a
+/// reference -- a `JoinHandle`'s or a `Scheduler`'s `Anchor` (D-394, D-400):
+/// it carries every loan of the call that made it, which no type names.
+fn holds_anchor(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    if not reaches_raw(k, ts, ty)? { return Ok(false) }
+    let pts = raw_pointees_of(k, ts, ty, false)?
+    var i: u32 = 0
+    while i < pts.len {
+        let pt = memo_ty(k, pts, i)
+        i = i +% 1
+        let sealed = match ts.struct_of(pt) {
+            Some(s) => s.sealed_fields,
+            None => false,
+        }
+        if sealed and types.contains_ref(ts, pt)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// The anchored argument (`holds_anchor`) of `opaque` holding `lid`, that a
+/// value of a type in `holders` may keep.
+fn anchored_fits(
+    k: &mut Fc,
+    ts: &mut Types,
+    opaque: &List(Opaque),
+    pool: []LoanId,
+    lid: LoanId,
+    holders: []TypeId,
+) Abort!bool {
+    for e in opaque.as_slice() {
+        if not opaque_holds(pool, &e, lid) or not holds_anchor(k, ts, e.ty)? { continue }
+        for ht in holders {
+            if has_part(k, ts, ht, e.ty)? { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+/// Summary mode: the loans of `loans` that an anchored argument carries
+/// (`holds_anchor`), and that a value of its type in `holders` (behind `tl`)
+/// may keep, were stored behind the parameters `tl` reaches: a caller cannot
+/// place them by their own types (`Summary.into`, D-2853).
+fn note_hidden_stores(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    opaque: &List(Opaque),
+    pool: []LoanId,
+    holders: []TypeId,
+    tl: LoanId,
+    loans: []LoanId,
+    hidden: &mut List(LoanId),
+) Abort!void {
+    if not k.summarizing { return Ok() }
+    let ext_target = loan(k, tl)?.external()
+    hidden.clear()
+    for sl in loans {
+        if not anchored_fits(k, ts, opaque, pool, sl, holders)? { continue }
+        if ext_target and not opaque_fits_ext(k, c, ts, opaque, pool, sl, tl)? { continue }
+        hidden.push(sl)?
+    }
+    note_stored_into(k, c, h, &[tl], hidden.as_slice())
+}
+
 /// The arguments whose loans their types cannot place (D-099).
 fn opaque_args(
     k: &mut Fc,
@@ -1052,13 +1236,7 @@ fn opaque_args(
     for b in c.op_list(call.args) {
         if op_place(b).is_none() { continue }
         let bty = otype(k, c, ts, b)?
-        match ts.kind(bty) {
-            Ty.Ref(_) => continue,
-            Ty.Slice(_) => continue,
-            Ty.Dyn(_) => continue,
-            _ => {},
-        }
-        if not reaches_raw(k, ts, bty)? or not holds_raw_ref_memory(k, ts, bty)? { continue }
+        if not opaque_type(k, ts, bty)? { continue }
         var bl = List(LoanId).init(k.alloc)
         defer bl.deinit()
         operand_loans(k, c, ts, h, b, &mut bl)?
