@@ -224,6 +224,25 @@ if flag is "-v" | "--verbose" { verbose = true }
   `match s.bytes() { .. }`, `match s.as_bytes() { .. }`.
 - Patterns work in comptime code like any other (`const P: u32 = prec("*")` with `prec` a `match` on its argument).
 
+### Binding modes and `var` bindings
+
+Matching through a reference binds references: `match r { S { a, b } => .. }` with `r: &mut S` binds `a: &mut A`,
+`b: &mut B` (`&` through a `&S`, D-069).  A field this module may not change (a plain `pub` field of another module's
+linear struct, D-086) is bound `&` even then, so an arm can read it while it changes the `pub mut` ones; writing
+through that binding is `T005`, whose help offers `pub mut` (D-2740).  An irrefutable `let` takes a struct apart
+through a reference the same way (D-2741), and the struct stays borrowed while a binding is used:
+
+```
+fn serve(s: &mut Server) void {
+    let Server { stats, name, .. } = s     // stats: &mut Stats (pub mut), name: &u32 (pub)
+    stats.hits = stats.hits +% *name
+}
+```
+
+`var name` in a pattern binds a mutable local, as `var` declares one; a plain name binds like `let` (D-2743):
+`let (n, var acc) = pair`, `Some(var x) => ..`, `Point { var x, y }`, `Err((_, var f)) => f()` (a closure that
+changes its captures).  It binds a value, so `var` in a pattern matched through a reference is `T016`.
+
 ## 3. Type system
 
 Every type has a **kind**: `free` (may be copied and discarded implicitly) or `linear` (must be consumed exactly once). Kind is computed, never guessed: a type is linear if it is declared `linear` or contains any linear component.

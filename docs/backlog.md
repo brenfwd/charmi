@@ -77,6 +77,8 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 1. **`Str` / `[]u8` ordering & `&"lit"` coercion (`11v` review, D-1815):** add `<` / `.cmp()` on `Str` (fixing `T007`'s `"== does not compare structs"` wording when the operator is `<`) and allow `&"lit"` to coerce cleanly to `&Str` in calls such as `Map(Str, V).get(&"key")`.
 2. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`.
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** done in wave 21 (D-2760..D-2763).  Left from its review: `for x in &mut xs` on a `List` (T001 says `&mut &mut List` for a `&mut List` parameter; `as_mut_slice()` is the form); `math.min(usize, a.len, b.len)` is not proven (a call; `a.len.min(b.len)` is); P005's help after a kill should say "test the index after the change"; the T001 `for` help is one long clause.
+2. **Pattern narrowing (`11e` review):** narrow `let .. else |other|` to the remaining enum variants (lane patterns unit 2).  Per-field binding modes, `let S { a, b } = ref` and N008's `pub mut` are done (D-2740..D-2742).
+3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
 5. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
 6. **Other open language/std follow-ups:** `@noescape` limits on promised interfaces without `@satisfies` (`D-1721`), `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
@@ -139,22 +141,8 @@ S007 for `is` chained with a comparison.  Recorded, not fixed:
 ### Found by the 11j ergonomics review (2026-11-10)
 Fixed in the slice: S001 for module-level `pub mut const` and for `mut pub x: T` (one error each, no cascade); the L011 help for a
 consuming method on a field behind a `&mut` and the L005 help for assigning over a linear value behind a reference now name
-`mem.replace(T, &mut place, new)`; llm.md shows that idiom.  Recorded, not fixed:
-- N008 for a *write* to a private field of another module (`srv.secret = 1`) helps "declare it `pub secret`", which leads straight into
-  T005; it should say `pub mut` when the use is an assignment or a `&mut` borrow (the N008 report does not know the use today).
-- A struct pattern matched through `&mut` outside the defining module binds every field `&mut`, so naming a plain-`pub` field there is
-  T006 even when the arm only reads it (`match s { Server { stats, name } => stats.hits = stats.hits +% *name }`).  Binding the
-  non-writable fields as `&T` (per-field binding modes) would fix it; until then read `s.name` before the match.
-- `let Server { stats, ticks } = s` with `s: &mut Server` is T001 "found struct pattern" with no help; only a one-arm `match` works.
-  Irrefutable `let` patterns through references (Rust's binding modes) or a help pointing at `match`.
-
-### Found by the 11b ergonomics review (2026-11-10)
-
-* W002 does not cover function parameters named like an alias (the common case); parameters are bound in declare_fns / entry, not
-  through `pat_support.scope_define`.  The T018 help for an all-constructor `match` does not say that a typed arm fixes it.
-
-* A hand-back closure bound by a pattern (`Err((_, f)) => f()`) cannot be called when it mutates its captures (T006); `var g = f; g()` stays in
-  examples/minecraft (9 sites).  A `var` binding in patterns (`Err((_, var f))`) would remove it.
+`mem.replace(T, &mut place, new)`; llm.md shows that idiom.  The rest (N008 `pub mut` for a write, per-field binding
+modes, `let S { .. } = ref`) is done: D-2740..D-2742.
 
 ### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
 
