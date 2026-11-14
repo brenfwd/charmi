@@ -107,9 +107,8 @@ class SemaMessageTests(MessageTestCase):
         d = self.only("fn f(a: u32, b: u32) u32 {\n    var v: u32 = b\n    v += a\n    v\n}\n", "P001")
         self.assertIn("`+=`", d.message)
         self.assertEqual((d.span.line, d.span.col), (3, 7))
-        self.assertIn("`v = v +% a`", d.help)
+        self.assertIn("`v +%= a`", d.help)  # the wrapping compound assignment (D-2651)
         self.assertIn("saturating_add", d.help)
-        self.assertNotIn("+%=", d.help)
         self.assertTrue(any("[0, 4294967295]" in n for n in d.notes), d.notes)
 
     def test_t017_explains_the_self_parameter(self):

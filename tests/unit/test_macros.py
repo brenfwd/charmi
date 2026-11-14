@@ -43,7 +43,7 @@ pub fn main() i32 {
         r = subprocess.run([*compiler.command(), "check", path], cwd=ROOT, capture_output=True,
                            text=True)
         self.assertIn("error[P001]", r.stderr)
-        self.assertIn("help: write `i = i +% 1` (there are no wrapping compound assignments)", r.stderr)
+        self.assertIn("help: write `i +%= 1` (wraps on overflow)", r.stderr)
 
 
 def build(test: unittest.TestCase, path: str, cwd: str, extra_env: dict, extra: list[str]) -> str:
