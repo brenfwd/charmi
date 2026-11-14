@@ -930,11 +930,17 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(lines[-1], "read src/many.charmi:211-300")
 
     def test_at_bad_ranges_are_error_lines_and_other_targets_still_print(self):
-        for rng in ("5-3", "0-2", "1-999"):
+        for rng in ("5-3", "0-2", "999-1000"):
             code, out = self.run_ctx("at", f"src/demo.charmi:{rng}", "src/demo.charmi:8")
             self.assertEqual(code, 1)
             self.assertIn(f"x at: bad range src/demo.charmi:{rng}", out)
             self.assertIn("== src/demo.charmi:7-9", out)
+
+    def test_at_an_end_past_the_file_is_clamped(self):
+        code, out = self.run_ctx("at", "src/demo.charmi:2-999")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"^== src/demo.charmi:2-2\d\n")
+        self.assertNotIn("bad range", out)
 
     def test_at_mixed_line_and_range_targets_in_markdown_and_charmi(self):
         code, out = self.run_ctx("at", "docs/guide.md:10-11", "src/demo.charmi:20", "docs/guide.md:1-2")
