@@ -230,7 +230,7 @@ class FactsTests(unittest.TestCase):
                    re.finditer(r"^pub\(package\) const ([A-Z_0-9]+): [a-z0-9]+ = (0x[0-9a-f]+|-?[0-9]+)$", f.read(),
                                re.M)}
         with open(os.path.join(REPO, "charmc", "src", "targets.charmi"), encoding="utf-8") as f:
-            m = re.search(r"WASI_C_LAYOUT: \[6\]i64 = \[([0-9, ]+)\]", f.read())
+            m = re.search(r"WASI_C_LAYOUT: \[[_6]\]i64 = \[([0-9, ]+)\]", f.read())
         self.assertIsNotNone(m)
         for k, v in enumerate(m.group(1).split(",")):
             std[f"layout{k}"] = int(v)
