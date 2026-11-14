@@ -419,6 +419,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   * `Error.name()` exists (D-2780), but `types.wire_name` stays: it maps to the protocol's own names, which
     tests/minecraft/test_fuzz.py pins ("OutOfRange").
   * Done: Known Packs decode into `wire.Seq` (D-3314).
+- From the D-3310..D-3312 ergonomics review (owner: a comptime-meta lane): an unknown member of a reflection row
+  (`v.index`) is N003 without a help listing the row's members; branching on an annotation needs
+  `comptime { match v.annotation(A) { Some(a) => a.name ?? v.name, None => v.name } }` (a `comptime if .. is Some(a)`
+  that binds, or an option chain, would shorten the common renamer).
 - Done: list-valued annotation fields take a bare `[..]` (D-3310); `@wire.skip(..)` on the dispatch enum is std's
   (lane std-wire-2), which writes the bare form after the next seed.
 

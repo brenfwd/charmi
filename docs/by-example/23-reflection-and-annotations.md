@@ -94,7 +94,8 @@ free
 - `@field(x, "name")` reads a field by a comptime name.
 - `build(P, fn (comptime f) { .. })` builds a struct field by field, and `build_variant(v, ..)` (both in
   `std.meta.build`) builds the variant of a `variants` row: the generic code needs no macro.
-- Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`), `variants` (`name`, `payload`), `decls`.
+- Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`, `owner`, `is_pub`, `annotation(A)`), `variants` (`name`,
+  `tag`, `payload`, `has_payload`, `owner`, `annotation(A)`), `decls`.
 - `fields` lists only the fields visible where it is written; `T.private_fields` counts the rest, so generic code
   that must see the whole value checks `T.private_fields == 0` (structs and tuples only: test `T.kind_of` first).
 - A method or constant named like a member wins: `Channel(u32).send` is the channel's method, not the `bool`
