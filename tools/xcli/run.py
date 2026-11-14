@@ -28,15 +28,17 @@ WHY_BLOCK_LINES = 20
 # or a Python traceback.
 FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Traceback ")
 UNITTEST_HEADER = re.compile(r"^(?:ERROR|FAIL): ")
-BLOCK_END = re.compile(r"^={20,}$")
+NESTED_HEADER = re.compile(r"^\s*(?:ERROR|FAIL): \w+ \(")  # a test run nested in another (a ci.sh stage)
+BLOCK_END = re.compile(r"^={20,}$|^==== ci\.sh: ")  # a unittest separator or the next ci.sh stage
 
 
-def print_failures(lines: list[str], limit: int, where: str) -> None:
-    """The distinct failure lines (numbers folded together), each with its line number."""
+def print_failures(lines: list[str], limit: int, where: str, first_line: int = 1, skip: range = range(0)) -> None:
+    """The distinct failure lines (numbers folded together), each with its line number (FIRST_LINE for lines[0]);
+    the indices in SKIP (a block already printed) are left out."""
     seen: set[str] = set()
-    for n, line in enumerate(lines, 1):
+    for n, line in enumerate(lines, first_line):
         key = re.sub(r"\d+", "N", line)
-        if not FAILURE.search(line) or key in seen:
+        if not FAILURE.search(line) or key in seen or n - first_line in skip:
             continue
         seen.add(key)
         if len(seen) > limit:
@@ -61,14 +63,15 @@ def failure_block(lines: list[str], start: int, limit: int = Q_BLOCK) -> list[st
     return block
 
 
-def failure_starts(lines: list[str], count: int) -> list[int]:
+def failure_starts(lines: list[str], count: int, nested: bool = False) -> list[int]:
     """Indices of the first COUNT distinct failure headers (numbers folded together): `ERROR:`/`FAIL:` lines, else
     `error[...]` lines and tracebacks (a real test failure beats a traceback a passing test printed)."""
-    for header in (UNITTEST_HEADER, FAILURE_START):
+    unittest_header = NESTED_HEADER if nested else UNITTEST_HEADER
+    for header in (unittest_header, FAILURE_START):
         starts: list[int] = []
         seen: set[str] = set()
         for i, line in enumerate(lines):
-            key = line if header is UNITTEST_HEADER else re.sub(r"\d+", "N", line)  # test names are unique
+            key = line if header is unittest_header else re.sub(r"\d+", "N", line)  # test names are unique
             if header.search(line) and key not in seen:
                 seen.add(key)
                 starts.append(i)
@@ -79,10 +82,11 @@ def failure_starts(lines: list[str], count: int) -> list[int]:
     return []
 
 
-def print_failure_blocks(lines: list[str], count: int, limit: int = Q_BLOCK, label: str = "failure") -> None:
+def print_failure_blocks(lines: list[str], count: int, limit: int = Q_BLOCK, label: str = "failure",
+                         first_line: int = 1, nested: bool = False) -> None:
     """The block (header through the assertion message) of each of the first COUNT distinct failures."""
-    for n in failure_starts(lines, count):
-        print(f"-- {label} (line {n + 1})")
+    for n in failure_starts(lines, count, nested):
+        print(f"-- {label} (line {n + first_line})")
         print("\n".join(clip(row) for row in failure_block(lines, n, limit)))
 
 
@@ -178,6 +182,117 @@ GATE_VERDICT = re.compile(r"^(VERIFY |GATE |PUSHED |BASE |HEAD |bootstrap: |boot
 STAGE_ROW = re.compile(r"^  \S.*\s(PASS|FAIL|SKIP|WARN)\b")
 
 
+STAGE_HEADER = re.compile(r"^==== ci\.sh: (.+) \((\d+) s, exit (\d+)\) ====$")
+STAGE_RESULT = re.compile(r"^  (\S.*?)\s+(PASS|FAIL|SKIP|WARN)\b")
+STAGE_SUMMARY = re.compile(r"^ci\.sh stage ")
+STAGE_OTHER_FAILURES = 8  # distinct failure lines printed after a stage's first failure block
+STAGE_DUMP_LINES = 200  # `./x why --stage`: lines printed of one stage
+
+
+class Stage:
+    """One `==== ci.sh: NAME (N s, exit K) ====` section of a gate log; `first`/`last` are 1-based line numbers."""
+
+    def __init__(self, name: str, first: int, last: int, code: int) -> None:
+        self.name, self.first, self.last, self.code = name, first, last, code
+
+    def lines(self, lines: list[str]) -> list[str]:
+        return lines[self.first - 1 : self.last]
+
+    def span(self) -> str:
+        return f"lines {self.first}-{self.last}"
+
+
+def split_stages(lines: list[str]) -> list[Stage]:
+    """The stage sections of a ci.sh log: from each header to the line before the next (the last runs to the end)."""
+    heads = [(i, m) for i, line in enumerate(lines) if (m := STAGE_HEADER.match(line))]
+    end = next((i for i, line in enumerate(lines) if STAGE_SUMMARY.match(line)), len(lines))  # the result table
+    return [Stage(m.group(1), i + 1, heads[k + 1][0] if k + 1 < len(heads) else end, int(m.group(3)))
+            for k, (i, m) in enumerate(heads)]
+
+
+def failed_stages(lines: list[str], stages: list[Stage]) -> list[Stage]:
+    """The stages whose summary row is not PASS/SKIP; without a summary, those whose header says a non-zero exit."""
+    rows = {m.group(1): m.group(2) for line in lines if (m := STAGE_RESULT.match(line))}
+    return [s for s in stages if s.code != 0 or rows.get(s.name) in ("FAIL", "WARN")]
+
+
+def first_failure_key(rows: list[str]) -> str | None:
+    """The first failure's header line with numbers folded, or None when the section has no failure header."""
+    starts = failure_starts(rows, 1, nested=True)
+    return re.sub(r"\d+", "N", rows[starts[0]]) if starts else None
+
+
+def print_stage_failures(lines: list[str], stages: list[Stage], path: str) -> None:
+    """Per failed stage: its first failure block and its other distinct failure lines.  A first error that opens
+    several stages is printed once, with the stages it also opened."""
+    sections = [s.lines(lines) for s in stages]
+    keys = [first_failure_key(rows) for rows in sections]
+    owner: dict[str, int] = {}  # folded first error -> index of the first stage it opened
+    also: dict[int, list[str]] = {}  # owner index -> names of the later stages with the same first error
+    for i, key in enumerate(keys):
+        if key is not None and owner.setdefault(key, i) != i:
+            also.setdefault(owner[key], []).append(stages[i].name)
+    for i, (s, rows, key) in enumerate(zip(stages, sections, keys)):
+        print(f"-- {s.name} ({s.span()})")
+        printed = range(0)  # the rows of the block printed below
+        if key is not None and owner[key] != i:
+            print(f"first failure: the same as in {stages[owner[key]].name}")
+        elif key is not None:
+            printed = print_block_at(rows, failure_starts(rows, 1, nested=True)[0], s.first, "first failure")
+            if i in also:
+                print(f"also the first error of: {', '.join(also[i])}")
+        print_failures(rows, STAGE_OTHER_FAILURES, path, s.first, printed)
+
+
+def print_block_at(rows: list[str], start: int, first_line: int, label: str) -> range:
+    """Print the failure block starting at rows[start]; the indices of the rows it covers."""
+    block = failure_block(rows, start, WHY_BLOCK_LINES)
+    print(f"-- {label} (line {start + first_line})")
+    print("\n".join(clip(row) for row in block))
+    return range(start, start + len(block))
+
+
+def match_blocks(lines: list[str], pattern: re.Pattern, first_line: int = 1) -> bool:
+    """Print every failure block (unittest header or compiler diagnostic) whose text matches PATTERN; whether any."""
+    found = False
+    for n, line in enumerate(lines):
+        if (NESTED_HEADER.search(line) or FAILURE_START.search(line)) and any(
+                pattern.search(row) for row in failure_block(lines, n, WHY_BLOCK_LINES)):
+            print_block_at(lines, n, first_line, "match")
+            found = True
+    return found
+
+
+def dump_stage(s: Stage, lines: list[str]) -> None:
+    """The first STAGE_DUMP_LINES lines of a stage."""
+    rows = s.lines(lines)
+    print(f"-- {s.name} ({s.span()})")
+    print("\n".join(clip(row) for row in rows[:STAGE_DUMP_LINES]))
+    if len(rows) > STAGE_DUMP_LINES:
+        print(f"(... {len(rows) - STAGE_DUMP_LINES} more lines: {s.first + STAGE_DUMP_LINES}-{s.last})")
+
+
+def print_stage_selection(lines: list[str], stages: list[Stage], args: argparse.Namespace) -> None:
+    """`--stage NAME` (a substring of the stage name): the stage's lines, or with -k its matching blocks; `-k` alone
+    searches the whole log."""
+    try:
+        pat = re.compile(args.k, re.IGNORECASE) if args.k else None
+    except re.error as e:
+        sys.exit(f"x why: bad -k pattern {args.k}: {e}")
+    if not args.stage:
+        if not match_blocks(lines, pat):
+            print(f"(no failure block matches {args.k})")
+        return
+    picked = [s for s in stages if args.stage.lower() in s.name.lower()]
+    if not picked:
+        print(f"(no stage name contains {args.stage})")
+    for s in picked:
+        if pat is None:
+            dump_stage(s, lines)
+        elif not match_blocks(s.lines(lines), pat, s.first):
+            print(f"-- {s.name}: no failure block matches {args.k}")
+
+
 def cmd_why(args: argparse.Namespace) -> int:
     """Why a gate failed: the verdict lines, the stages that did not pass, and the distinct failure lines."""
     lane = args.lane or re.sub(r"^charmi-", "", os.path.basename(os.getcwd()))
@@ -202,8 +317,14 @@ def cmd_why(args: argparse.Namespace) -> int:
         print(f"-- {name} ({len(lines)} lines)")
         for line in gate_lines[-3:] + bad_rows:
             print(shorten(line))
-        print_failures(lines, Q_FAILURE_LINES, path)
-        print_failure_blocks(lines, WHY_BLOCKS, WHY_BLOCK_LINES)
+        stages = split_stages(lines)
+        if args.stage or args.k:
+            print_stage_selection(lines, stages, args)
+        elif stages and failed_stages(lines, stages):
+            print_stage_failures(lines, failed_stages(lines, stages), path)
+        else:
+            print_failures(lines, Q_FAILURE_LINES, path)
+            print_failure_blocks(lines, WHY_BLOCKS, WHY_BLOCK_LINES)
     print(f"latest verdict: {last_verdict or 'none'}")
     return 0
 
@@ -304,6 +425,8 @@ def add_q(sub) -> None:
 def add_why(sub) -> None:
     w = sub.add_parser("why")
     w.add_argument("lane", nargs="?", help="a lane name (~/.cache/charmi-tmp/LANE) or a log directory")
+    w.add_argument("--stage", help="everything in the stage whose name contains this text")
+    w.add_argument("-k", metavar="PATTERN", help="only the failure blocks whose text matches (case-insensitive)")
     w.set_defaults(run=cmd_why)
 
 
