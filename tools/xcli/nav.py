@@ -75,6 +75,8 @@ def cmd_sym(args: argparse.Namespace) -> int:
         match = [e for e in entries_of(full, lines, consts=True) if e.start == line]
         found.append((full, lines, match[0] if match else Entry(line, 0, lines[line - 1], args.name)))
     show_body = args.body or len(found) == 1
+    if args.sigs and not (show_body and len(found) <= 3):
+        print("(--sigs needs the body of up to 3 definitions: pass a path to narrow, or -b)")
     for full, lines, e in found[:30]:
         if show_body and len(found) <= 3:
             print_range(full, lines, e.start, e.end, MAX_BODY)
@@ -171,12 +173,6 @@ def enclosing_entry(entries: list[Entry], line: int) -> Entry | None:
     return max(holders, key=lambda e: e.start) if holders else None
 
 
-def enclosing(entries: list[Entry], line: int) -> str:
-    """The name of the innermost declaration that holds `line`."""
-    holder = enclosing_entry(entries, line)
-    return holder.name if holder else ""
-
-
 def enclosing_label(entries: list[Entry], line: int) -> str:
     """`[name start-end] ` for the innermost declaration holding `line` (Markdown: the nearest heading), else ""."""
     holder = enclosing_entry(entries, line)
@@ -241,8 +237,8 @@ def cmd_grep(args: argparse.Namespace) -> int:
     what = f"match of `{args.regex}`"
     if args.files_only or args.count:
         return print_file_counts(hits, what, paths, with_counts=args.count)
-    context = min(max(args.after, args.before, args.context), MAX_CONTEXT)
-    return print_hits(hits, what, paths, context)
+    before, after = (min(max(n, args.context), MAX_CONTEXT) for n in (args.before, args.after))
+    return print_hits(hits, what, paths, before, after)
 
 
 def print_no_hits(what: str, paths: list[str]) -> int:
@@ -259,9 +255,10 @@ def print_file_counts(hits: dict[str, list[tuple[int, str]]], what: str, paths: 
     return 0
 
 
-def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str], context: int = 0) -> int:
-    """At most MAX_USES hits, the biggest files first, each with the declaration it is in and `context` lines around
-    it; per-file counts for the rest."""
+def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str], before: int = 0,
+               after: int = 0) -> int:
+    """At most MAX_USES hits, the biggest files first, each with the declaration it is in and `before` / `after`
+    context lines around it; per-file counts for the rest."""
     total = sum(len(v) for v in hits.values())
     if not total:
         return print_no_hits(what, paths)
@@ -279,18 +276,22 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
         lines = read_lines(full)
         entries = entries_of(full, lines, consts=True) if path.endswith(HIT_CONTEXT_FILES) else []
         print(f"{path} ({len(rows)})")
-        printed: set[int] = set()
+        last_printed = 0
         hit_lines = {line for line, _ in rows}
         for line, text in rows[: MAX_USES - shown]:
-            around = range(max(1, line - context), min(len(lines), line + context) + 1)
+            around = range(max(1, line - before), min(len(lines), line + after) + 1)
             for n in around:
+                if n <= last_printed or (n in hit_lines and n != line):  # shown already, or shown as its own hit
+                    continue
+                if last_printed and n > last_printed + 1 and (before or after):
+                    print("  --")
                 if n == line:
                     print(f"  {line}\t{enclosing_label(entries, line)}{shorten(text)[:100]}")
-                elif n not in printed and n not in hit_lines:
+                else:
                     print(f"  {n}-\t{shorten(lines[n - 1])[:100]}")
-                printed.add(n)
+                last_printed = n
         shown += len(rows)
-    if context:
+    if before or after:
         print("(context lines are marked N-; the whole declaration: ./x at FILE:LINE)")
     return 0
 

@@ -151,7 +151,9 @@ def print_overview(lines: list[str], sections: list[Entry], start: int, end: int
 
 
 MAX_HEADING_HITS = 40
-DOC_TREES = (":(glob)docs/**/*.md", ":(glob).agents/**/*.md")
+DOCS_GLOB = ":(glob)docs/**/*.md"
+AGENTS_GLOB = ":(glob).agents/**/*.md"
+HEADING_SEARCH_SKIP = "docs/decisions.md"  # 2 MB of decision titles: `./x d -k PATTERN`
 
 
 def find_doc(name: str) -> str | None:
@@ -161,7 +163,7 @@ def find_doc(name: str) -> str | None:
     if found:
         return found
     base = name.removesuffix(".md") + ".md"
-    same = [f for f in git("ls-files", "--", *DOC_TREES, cwd=ROOT).split("\n") if os.path.basename(f) == base]
+    same = [f for f in git("ls-files", "--", DOCS_GLOB, AGENTS_GLOB, cwd=ROOT).split("\n") if os.path.basename(f) == base]
     if len(same) > 1:
         sys.exit(f"x doc: `{name}` is ambiguous: {', '.join(same)}")
     return os.path.join(ROOT, same[0]) if same else None
@@ -171,8 +173,8 @@ def print_heading_search(query: str) -> int:
     """No file is named `query`: the headings of docs/**/*.md that contain it, each with its file and range."""
     wanted = query.lower()
     rows = []
-    for rel in git("ls-files", "--", DOC_TREES[0], cwd=ROOT).split("\n"):
-        if rel == "docs/decisions.md":  # 2 MB of decision titles: `./x d -k PATTERN`
+    for rel in git("ls-files", "--", DOCS_GLOB, cwd=ROOT).split("\n"):
+        if rel == HEADING_SEARCH_SKIP:
             continue
         rows += [f"{rel}:{e.start}-{e.end}\t{shorten(e.text)}"
                  for e in md_entries(read_lines(os.path.join(ROOT, rel))) if wanted in e.name.lower()]

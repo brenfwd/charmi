@@ -214,24 +214,34 @@ def newest_mtime(folder: str) -> float:
     return max((os.path.getmtime(os.path.join(d, n)) for d, _, names in os.walk(folder) for n in names), default=0.0)
 
 
+def stale_source(compiler: str, top: str) -> str | None:
+    """A charmc/src file of `top` newer than `compiler`, if any."""
+    limit = os.path.getmtime(compiler)
+    for folder, _, names in os.walk(os.path.join(top, "charmc", "src")):
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.endswith(".charmi") and os.path.getmtime(path) > limit:
+                return path
+    return None
+
+
 def pick_compiler(top: str) -> tuple[str, bool]:
-    """The compiler for a probe and whether it is older than charmc/src: $CHARMC, else an up-to-date
-    build/dev/charmc, else the cached HEAD compiler (tests/compiler.py), else the newest cached one."""
+    """The compiler for a probe and whether it is older than charmc/src: $CHARMC, else build/dev/charmc when it
+    exists (the one `./x test` uses), else the cached HEAD compiler (tests/compiler.py), else the newest cached one."""
     named = os.environ.get("CHARMC")
     if named and os.path.isfile(named):
         return named, False
-    sources = newest_mtime(os.path.join(top, "charmc", "src"))
     dev = os.path.join(top, "build", "dev", "charmc")
-    if os.path.isfile(dev) and os.path.getmtime(dev) >= sources:
-        return dev, False
+    if os.path.isfile(dev):
+        return dev, stale_source(dev, top) is not None
     head = subprocess.run([sys.executable, "-I", os.path.join(top, "tests", "compiler.py")], capture_output=True,
                           text=True, check=False).stdout.strip()
     if head and os.path.isfile(head):
         return head, False
     cached = glob.glob(os.path.expanduser("~/.cache/charmi-chain/wasm-head/*/charmc"))
-    cached += [p for p in (dev, os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc")) if os.path.isfile(p)]
+    cached += [p for p in (os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc"),) if os.path.isfile(p)]
     if not cached:
         return "", False
     newest = max(cached, key=os.path.getmtime)
-    return newest, os.path.getmtime(newest) < sources
+    return newest, stale_source(newest, top) is not None
 

@@ -304,7 +304,7 @@ def check_files(files: list[str]) -> int:
     """`./x check FILE.charmi...`: the language server's diagnostics for each file; 1 when there are any (or no
     answer).  The server analyzes one document, so cross-file errors need the whole-compiler `./x check`."""
     top = top_level()
-    paths = [os.path.abspath(resolve(f)) for f in files]
+    paths = list(dict.fromkeys(os.path.abspath(resolve(f)) for f in files))
     server, note = start(top, paths[0], IMMEDIATE_DIAGNOSTICS)
     if not server:
         print(f"x check: {note}")
@@ -321,12 +321,13 @@ def check_files(files: list[str]) -> int:
         for diagnostic in published[path]:
             print(diagnostic_line(top, path, diagnostic))
             count += 1
-    print(f"{count} diagnostics in {len(paths)} files" if count else "ok")
+    print(f"{count} diagnostics in {len(paths)} file(s)" if count else "ok")
     print(FILE_LOCAL_NOTE)
     return 1 if count else 0
 
 
 MAX_SIGS = 25
+STRING_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"')
 LOCAL_BINDING = re.compile(r"\b(?:let|var) +(?:mut +)?([A-Za-z_]\w*)|\b([A-Za-z_]\w*) *:(?!:)")
 NOT_CALLEE_DIRS = ("tests/", "examples/")  # their fixtures define throwaway functions and types
 
@@ -334,7 +335,7 @@ NOT_CALLEE_DIRS = ("tests/", "examples/")  # their fixtures define throwaway fun
 def referenced_names(lines: list[str], own: str) -> list[str]:
     """The identifiers of a body (comments dropped; keywords, `own`, and names the body binds as parameters or
     locals skipped) in order of first appearance."""
-    code = [text.split("//")[0] for text in lines]
+    code = [STRING_LITERAL.sub('""', text).split("//")[0] for text in lines]
     bound = {m[m.lastindex] for text in code for m in LOCAL_BINDING.finditer(text)}
     seen: dict[str, None] = {}
     for text in code:
@@ -377,6 +378,7 @@ def print_signatures(top: str, path: str, lines: list[str], entry: Entry) -> Non
                 lines_of = hover_text(server.at("textDocument/hover", os.path.join(top, where), line, col), top)
                 signature = lines_of[0] if lines_of else signature
             except NoAnswer:
+                server.close()
                 server = None
         print(f"  {signature}\t{where}:{line}")
     if server:

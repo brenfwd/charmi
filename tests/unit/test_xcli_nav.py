@@ -200,10 +200,10 @@ class CtxTest(unittest.TestCase):
 
     def test_enclosing_names_the_innermost_declaration(self):
         entries = ctx.entries_of("demo.charmi", SOURCE.split("\n"), consts=True)
-        self.assertEqual(ctx.enclosing(entries, 8), "norm")
-        self.assertEqual(ctx.enclosing(entries, 5), "Point")
-        self.assertEqual(ctx.enclosing(entries, 14), "helper")
-        self.assertEqual(ctx.enclosing(entries, 11), "")
+        self.assertEqual(ctx.enclosing_label(entries, 8), "[norm 7-9] ")
+        self.assertEqual(ctx.enclosing_label(entries, 5), "[Point 4-10] ")
+        self.assertEqual(ctx.enclosing_label(entries, 14), "[helper 12-17] ")
+        self.assertEqual(ctx.enclosing_label(entries, 11), "")
 
     def test_failure_lines_are_deduplicated(self):
         out = io.StringIO()
@@ -601,6 +601,42 @@ class CtxTest(unittest.TestCase):
         self.assertIn("  14\t[helper 12-17] return a", out)
         self.assertIn("  15-\t}", out)
         self.assertIn("./x at FILE:LINE", out)
+
+    def test_grep_after_and_before_are_one_sided_and_gaps_are_marked(self):
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "-A", "1", "-F", "return a", "src")
+        self.assertIn("  15-\t}", out)
+        self.assertNotIn("  13-", out)
+        _, out = self.run_ctx("grep", "-B", "1", "-F", "return a", "src")
+        self.assertIn("  13-\tif a > 0 {", out)
+        self.assertNotIn("  15-", out)
+
+    def test_gaps_between_context_groups_get_a_separator(self):
+        self.write("src/gap.charmi", "fn g() {\n    mark\n    a\n    b\n    c\n    d\n    mark\n}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "-C", "1", "mark", "src/gap.charmi")
+        self.assertIn("  3-\ta\n  --\n  6-\td\n", out)
+        _, out = self.run_ctx("grep", "-C", "2", "mark", "src/gap.charmi")  # the groups touch: no separator
+        self.assertNotIn("  --", out)
+
+    def test_try_and_lsp_pick_build_dev_charmc_even_when_stale(self):
+        os.makedirs(os.path.join(self.root, "charmc", "src"))
+        os.makedirs(os.path.join(self.root, "build", "dev"))
+        source = os.path.join(self.root, "charmc", "src", "a.charmi")
+        dev = os.path.join(self.root, "build", "dev", "charmc")
+        for path in (source, dev):
+            self.write(os.path.relpath(path, self.root), "x")
+        saved = os.environ.pop("CHARMC", None)
+        self.addCleanup(lambda: saved is None or os.environ.__setitem__("CHARMC", saved))
+        os.utime(source, (1000, 1000))
+        os.utime(dev, (2000, 2000))
+        self.assertEqual(ctx.pick_compiler(self.root), (dev, False))
+        os.utime(source, (3000, 3000))  # a source newer than the compiler: still it, flagged
+        self.assertEqual(ctx.pick_compiler(self.root), (dev, True))
+        os.environ["CHARMC"] = source  # $CHARMC wins
+        self.assertEqual(ctx.pick_compiler(self.root), (source, False))
 
     def test_doc_finds_a_file_by_basename_or_lists_matching_headings(self):
         os.makedirs(os.path.join(self.root, "docs", "by-example"))
