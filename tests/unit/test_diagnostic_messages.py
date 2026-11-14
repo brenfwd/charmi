@@ -231,6 +231,53 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertTrue(notes[0].startswith("in the instance `narrow(n = 3)`, first instantiated at "), notes)
         self.assertTrue(notes[0].endswith("t.charmi:6:13"), notes)
 
+    def test_long_struct_argument_is_abbreviated_in_the_instance_note(self):
+        # D-2623 (backlog EM1): a comptime struct argument too long to read is
+        # `Table { .. }`, not the start of its bytes.
+        src = ("const Table = struct { blob: []u8, n: u32 }\n"
+               "const T = Table { blob: \"0123456789abcdefghijklmnopqrstuvwxyz0123456789\", n: 3 }\n"
+               "fn row(comptime t: Table, comptime i: u32) u8 {\n    let x: u8 = i\n    x\n}\n"
+               "pub fn main() i32 {\n    let a = row(T, 1)\n    0\n}\n")
+        d = self.only(src, "T001")
+        notes = [n for n in d.notes if n.startswith("in the instance")]
+        self.assertTrue(notes[0].startswith("in the instance `row(t = Table { .. }, i = 1)`"), notes)
+
+
+class UserSpanTests(MessageTestCase):
+    """Errors in library code that the user's code caused are reported at the user's code (D-2621, D-2622)."""
+
+    def test_b004_of_a_std_member_is_reported_at_the_user_call(self):
+        # backlog ST2: `Shared(&T).new` is B004 inside std/sync.charmi.
+        src = ("import std.sync.Shared\nimport std.heap\n\n"
+               "pub fn main() void {\n    var x: i32 = 5\n"
+               "    match Shared(&i32).new(heap.page(), &x) {\n        Ok(s) => s.deinit(),\n        Err(_) => {},\n    }\n}\n")
+        ds = [d for d in self.check(src) if d.code == "B004"]
+        self.assertEqual(len(ds), 1, [d.message for d in ds])
+        d = ds[0]
+        self.assertTrue(d.span.path.endswith("t.charmi"), d.span)
+        self.assertEqual(d.span.line, 6)
+        self.assertEqual(d.label, "reported here, where the library was used")
+        self.assertTrue(any(s.span.path.endswith("std/sync.charmi") and s.message.startswith("in the standard library: ")
+                            for s in d.secondary), d.secondary)
+
+    def test_recursion_a_dyn_conversion_closes_is_reported_once_at_it(self):
+        # backlog T6: a ZlibWriter nested in a ZlibWriter through `dyn io.Writer` (checked, never run).
+        src = ("import std.compress.deflate\nimport std.compress.zlib\nimport std.fs.File\nimport std.io\n\n"
+               "pub fn main(env: Env) !void {\n    errdefer env.finish()\n    let a = env.allocator()\n"
+               "    var f = File.create(env.fs(), \"nested.zz\")?\n    errdefer f.close()\n"
+               "    var outer = zlib.ZlibWriter.init(dyn io.Writer(&mut f), deflate.Deflater.init(a, 1)?)\n"
+               "    errdefer outer.deinit()\n"
+               "    var inner = zlib.ZlibWriter.init(dyn io.Writer(&mut outer), deflate.Deflater.init(a, 9)?)\n"
+               "    inner.close()?\n    outer.close()?\n    f.close()?\n    env.finish()\n    Ok({})\n}\n")
+        ds = [d for d in self.check(src) if d.severity == "error"]
+        self.assertEqual([d.code for d in ds], ["P006"], [d.message for d in ds])
+        d = ds[0]
+        self.assertTrue(d.span.path.endswith("t.charmi"), d.span)
+        self.assertEqual(d.span.line, 13)
+        self.assertTrue(d.label.startswith("here `std.compress.zlib.ZlibWriter` becomes a `dyn std.io.Writer`"), d.label)
+        self.assertTrue(d.notes[0].startswith("the method: `std.io.Writer."), d.notes)
+        self.assertTrue(any(n.startswith("also through this view: ") for n in d.notes), d.notes)
+
 
 class SyntaxMessageTests(MessageTestCase):
     def test_struct_literal_in_if_head(self):

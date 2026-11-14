@@ -31,6 +31,7 @@ import sema.expr
 import sema.helpers
 import sema.state
 import sema.state.Checker
+import sema.templates
 import sema.type_eval
 import std.collections.List
 import std.mem
@@ -48,6 +49,20 @@ fn mk_ct_builtin(ck: &mut Checker, sp: Span, name: []u8, args: []hir.ExprId) Abo
         args: r,
         type_arg: None,
         at: None
+    }))
+}
+
+/// `@caller_span()` (D-2620): a `Span` the comptime interpreter makes from
+/// `at`, the call that reached this code (`user_call_span`).
+fn mk_caller_span(ck: &mut Checker, sp: Span, at: Span) Abort!HId {
+    let n = ck.ds.text("caller_span")?
+    let none: [0]hir.ExprId = []
+    let r = ck.hir.expr_run(&none)?
+    ck.hir.add_expr(types.SPAN, sp, HExprKind.ComptimeBuiltin(hir.HComptimeBuiltin {
+        name: n,
+        args: r,
+        type_arg: None,
+        at: Some(at)
     }))
 }
 
@@ -69,8 +84,8 @@ fn builtin_args_label(ck: &mut Checker, b: ast.BuiltinCall) Abort!Text {
     Ok(take(ck))
 }
 
-/// `@compile_error_at(at, msg)` (D-188, D-1897): `at` is a `Span`, a type
-/// or a `T.fields` row.
+/// `@compile_error_at(at, msg)` (D-188, D-1897, D-2620): `at` is a `Span`
+/// (`@caller_span()`), a type, or a `T.fields` / `T.variants` row.
 pub fn compile_error_at(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -94,17 +109,18 @@ pub fn compile_error_at(
             "`@compile_error_at` is only available in compile-time code",
             sp,
             "run-time code",
-            "call it from a macro or other comptime code, with the span of a token or node of the code it rejects (spec 6.4, decisions D-188)",
+            "call it from comptime code: `comptime @compile_error_at(@caller_span(), msg)` in a taken `comptime if` branch reports at the caller; a macro passes the span of a token it rejects (spec 6.4, decisions D-188, D-2620)",
         )?
         return expr.err_expr(ck, sp)
     }
     let a0 = vecops.arg(ck, b.args, 0)
     let a1 = vecops.arg(ck, b.args, 1)
     // A `Span`, or what has a declaration to point at: a type or a
-    // `T.fields` row (D-1897).
+    // `T.fields` row (D-1897) or a `T.variants` row (D-2620).
     var at = rc.check_expr(ck, bc, a0.i, None)?
     let at_ty = rc.hty(ck, at)
-    if at_ty != types.TYPE and (ck.v.reflect_b != 1 or at_ty != ck.rb.field) {
+    let is_row = ck.v.reflect_b == 1 and (at_ty == ck.rb.field or at_ty == ck.rb.variant)
+    if at_ty != types.TYPE and not is_row {
         at = rc.coerce(ck, bc, at, Some(types.SPAN))?
     }
     let bt = bytes_t(ck)?
@@ -396,8 +412,10 @@ const BUILTIN_PAYLOAD_OF: u32 = 12
 const BUILTIN_EMBED_DIR: u32 = 13
 /// phase 11u, D-1807
 const BUILTIN_COMPILE_WARNING: u32 = 14
+/// D-2620
+const BUILTIN_CALLER_SPAN: u32 = 15
 /// Not a builtin.
-const NOT_A_BUILTIN: u32 = 15
+const NOT_A_BUILTIN: u32 = 16
 
 /// Which builtin `name` is: an index of `type_eval.KNOWN_BUILTINS`, or
 /// NOT_A_BUILTIN.
@@ -434,6 +452,7 @@ pub fn check_builtin_call(
     if i == BUILTIN_EMBED_FILE { return embed_check.check_embed_file(ck, e) }  // phase 4d (D-162)
     if i == BUILTIN_EMBED_DIR { return embed_dir_check.check_embed_dir(ck, bc, e) }  // phase 9a (D-1900)
     if i == BUILTIN_COMPILE_WARNING { return check_compile_warning(ck, bc, e, b) }
+    if i == BUILTIN_CALLER_SPAN { return check_caller_span(ck, bc, e, b) }
     state.say(ck, "cannot find the builtin `@")?
     state.say_sym(ck, b.name)?
     state.say(ck, "`")?
@@ -608,15 +627,54 @@ pub fn check_compile_warning(
 /// library function that reached `sp`); else None.
 pub fn user_span(ck: &mut Checker, sp: Span) ?Span {
     if not diagnostics.in_std_file(&ck.ds, Some(sp)) { return None }
+    templates.innermost_user_call(ck)
+}
+
+/// The call `@caller_span()` at `sp` names (D-2620): in the standard
+/// library the user's call that reached it (`user_span`); in other code the
+/// call that instantiated the function being checked; `sp` itself when the
+/// function is not an instance (nothing called it with comptime arguments).
+fn caller_span_of(ck: &mut Checker, sp: Span) Span {
+    if user_span(ck, sp) is Some(at) { return at }
+    if diagnostics.in_std_file(&ck.ds, Some(sp)) { return sp }
     var i = ck.insts.instantiating.len()
     while i > 0 {
         i = i -% 1
         let st = *(ck.insts.instantiating.get(i) ?? break)
-        if st.span.file != ids.NONE and not diagnostics.in_std_file(&ck.ds, Some(st.span)) {
-            return Some(st.span)
-        }
+        if st.span.file != ids.NONE { return st.span }
     }
-    None
+    sp
+}
+
+/// `@caller_span()` (D-2620): the `Span` of the call that reached this
+/// code, for `@compile_error_at(@caller_span(), msg)` in a function whose
+/// comptime arguments the caller got wrong.
+pub fn check_caller_span(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = expr.node_span(ck, e)
+    if b.args.len != 0 or b.kwargs.len != 0 {
+        let m = casts.txt(ck, "`@caller_span` takes no arguments")?
+        let l = builtin_args_label(ck, b)?
+        control.error(ck, "T002", m, sp, l, EMPTY)?
+        return expr.err_expr(ck, sp)
+    }
+    if not expr.in_comptime(bc) {
+        err_s(
+            ck,
+            "C008",
+            "`@caller_span()` is only available in compile-time code",
+            sp,
+            "run-time code",
+            "report at the caller from a taken `comptime if` branch: `comptime @compile_error_at(@caller_span(), msg)` (decisions D-2620)",
+        )?
+        return expr.err_expr(ck, sp)
+    }
+    let at = if bc.v.precheck { sp } else { caller_span_of(ck, sp) }
+    mk_caller_span(ck, sp, at)
 }
 
 /// A comptime builtin of type `void` (lowered to nothing).
