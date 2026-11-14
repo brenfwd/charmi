@@ -8,7 +8,7 @@ You own <lane>: docs/checklists/<file> items <N..M>.  <One sentence: what is tru
 Worktree <path>, branch <lane>, base origin/master <sha>.
 Skills: charmi-nav, charmi-inner-loop, charmi-land<, charmi-language-feature><, charmi-seed> (read each SKILL.md if
 your harness does not load it).
-Tools (CLAUDE.md table): first call `./x st; ./x todo <checklist>`.  Find with `./x sym|uses|outline|map|doc|d`,
+Tools (CLAUDE.md table): first call `./x st; ./x todo <checklist> -k <lane>`.  Find with `./x sym|uses|outline|map|doc|d`,
 then read a line range; never grep -rn, cat, or page with sed/head/tail.  Build/test/probe only as `./x q check|dev|
 test <mods>`, `./x q -- <cmd>`, `./x try`; grep build/q/*.log, never re-run for more output.
 Reserved error codes: <codes>.  Decisions: ./x decision new <slug> "Title".

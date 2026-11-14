@@ -25,6 +25,7 @@ MD_HEADING = re.compile(r"^(?P<hashes>#{1,6}) +(?P<title>.+?)\s*$")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 MAX_OUTLINE = 250
+PATH_EXTENSIONS = (".charmi", ".py", ".md", ".sh", ".ts", ".json", ".toml")
 MAX_BODY = 150
 MAX_SECTION = 150
 TEXT_WIDTH = 120
@@ -77,6 +78,33 @@ def missing_file(path: str):
     """Exit with `no such file` and the tracked files closest to it."""
     close = closest_files(path)
     sys.exit(f"x: no such file: {path}" + (f" (did you mean: {', '.join(close)}?)" if close else ""))
+
+
+def looks_like_path(word: str) -> bool:
+    """An existing file or directory, or something spelled like one (`a/b`, `x.charmi`): never a NAME."""
+    return os.path.exists(word) or os.path.exists(os.path.join(ROOT, word)) \
+        or "/" in word or os.path.splitext(word)[1] in PATH_EXTENSIONS
+
+
+def split_names(words: list[str]) -> tuple[list[str], list[str]]:
+    """`NAME... [PATH...]`: the leading words that are not paths are names, the rest are paths."""
+    cut = next((i for i, w in enumerate(words) if looks_like_path(w)), len(words))
+    return (words[:cut] or words[:1]), words[max(cut, 1):]
+
+
+def per_name(run: Callable) -> Callable:
+    """Make `run(args, ...)` of a NAME-and-PATHS command take several names: one block per name, in order."""
+
+    def wrapper(args: argparse.Namespace, *rest) -> int:
+        names, paths = split_names([args.name, *args.paths])
+        code = 0
+        for i, name in enumerate(names):
+            if len(names) > 1:
+                print(f"{'' if i == 0 else chr(10)}== {name}")
+            code = max(code, run(argparse.Namespace(**{**vars(args), "name": name, "paths": paths}), *rest))
+        return code
+
+    return wrapper
 
 
 def shorten(text: str) -> str:

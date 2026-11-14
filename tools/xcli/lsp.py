@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-from xcli.common import CHARMI_DECL, ROOT, Entry, dispatch, entries_of, git, pick_compiler, read_lines, resolve
+from xcli.common import CHARMI_DECL, ROOT, Entry, dispatch, entries_of, git, per_name, pick_compiler, read_lines, resolve
 from xcli.nav import ALL_SOURCES, definition_hits, definition_pattern
 
 REQUEST_SECONDS = 20
@@ -496,6 +496,7 @@ def top_level() -> str:
     return git("rev-parse", "--show-toplevel") or ROOT
 
 
+@per_name
 def run_sig(args: argparse.Namespace) -> int:
     return cmd_sig(args, top_level())
 
