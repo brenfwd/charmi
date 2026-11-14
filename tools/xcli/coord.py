@@ -11,19 +11,26 @@ SH = "sh"
 PY = ["python3", "-I"]
 COORD = os.path.join(ROOT, "tools", "coord")
 
-# name -> (chdir to the repo root first, argv of the script before the user's arguments)
+class Script:
+    """A coordination script: its argv before the user's arguments, and whether it runs from the repo root."""
+
+    def __init__(self, argv: list[str], chdir_root: bool = False):
+        self.argv = argv
+        self.chdir_root = chdir_root
+
+
 SCRIPTS = {
-    "doctor": (False, [*PY, os.path.join(ROOT, "tools", "doctor.py")]),
-    "decision": (False, [*PY, os.path.join(COORD, "decisions.py"), "--root", ROOT]),
-    "rebase": (True, [SH, os.path.join(COORD, "rebase_auto.sh")]),
-    "clean-wave": (False, [*PY, os.path.join(COORD, "clean_wave.py"), "--root", ROOT]),
-    "gate": (True, [SH, os.path.join(COORD, "gate.sh")]),
-    "land": (True, [SH, os.path.join(COORD, "gatepush.sh")]),
-    "queue": (True, [*PY, os.path.join(COORD, "merge_queue.py"), "--root", ROOT]),
-    "preflight": (True, [*PY, os.path.join(ROOT, "tools", "preflight.py")]),
-    "regen": (True, [SH, os.path.join(COORD, "regen.sh")]),
-    "seed-step": (True, [*PY, os.path.join(COORD, "seed_step.py"), "--root", ROOT]),
-    "dev": (True, [SH, os.path.join(COORD, "devbuild.sh")]),
+    "doctor": Script([*PY, os.path.join(ROOT, "tools", "doctor.py")]),
+    "decision": Script([*PY, os.path.join(COORD, "decisions.py"), "--root", ROOT]),
+    "rebase": Script([SH, os.path.join(COORD, "rebase_auto.sh")], chdir_root=True),
+    "clean-wave": Script([*PY, os.path.join(COORD, "clean_wave.py"), "--root", ROOT]),
+    "gate": Script([SH, os.path.join(COORD, "gate.sh")], chdir_root=True),
+    "land": Script([SH, os.path.join(COORD, "gatepush.sh")], chdir_root=True),
+    "queue": Script([*PY, os.path.join(COORD, "merge_queue.py"), "--root", ROOT], chdir_root=True),
+    "preflight": Script([*PY, os.path.join(ROOT, "tools", "preflight.py")], chdir_root=True),
+    "regen": Script([SH, os.path.join(COORD, "regen.sh")], chdir_root=True),
+    "seed-step": Script([*PY, os.path.join(COORD, "seed_step.py"), "--root", ROOT], chdir_root=True),
+    "dev": Script([SH, os.path.join(COORD, "devbuild.sh")], chdir_root=True),
 }
 
 
@@ -40,7 +47,7 @@ def run_command(argv: list[str]) -> int:
 def main(cmd: str, argv: list[str]) -> int:
     if cmd == "run":
         return run_command(argv)
-    chdir, prefix = SCRIPTS[cmd]
-    if chdir:
+    script = SCRIPTS[cmd]
+    if script.chdir_root:
         os.chdir(ROOT)
-    return exec_or_report([*prefix, *argv])
+    return exec_or_report([*script.argv, *argv])

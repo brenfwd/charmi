@@ -11,8 +11,7 @@ import subprocess
 import sys
 import time
 
-from xcli.common import ROOT, TEXT_WIDTH, dispatch, git, read_lines, shorten
-
+from xcli.common import ROOT, TEXT_WIDTH, dispatch, git, newest_mtime, pick_compiler, read_lines, shorten
 
 
 FAILURE = re.compile(
@@ -127,7 +126,7 @@ def cmd_q_last(args: argparse.Namespace) -> int:
     try:
         pat = re.compile(args.k, re.IGNORECASE)
     except re.error as e:
-        sys.exit(f"ctx: bad -k pattern {args.k}: {e}")
+        sys.exit(f"x q: bad -k pattern {args.k}: {e}")
     for n, line in enumerate(lines):
         if pat.search(line):
             print(f"-- first match (line {n + 1})")
@@ -185,7 +184,7 @@ def cmd_why(args: argparse.Namespace) -> int:
     log_dir = lane if os.path.isdir(lane) else os.path.join(
         os.environ.get("CHARMI_GATE_LOG_DIR") or os.path.expanduser("~/.cache/charmi-tmp"), lane)
     if not os.path.isdir(log_dir):
-        sys.exit(f"ctx: no gate logs in {log_dir} (pass a lane name or a log directory)")
+        sys.exit(f"x why: no gate logs in {log_dir} (pass a lane name or a log directory)")
     names = sorted((n for n in os.listdir(log_dir) if n.endswith((".out", ".log"))),
                    key=lambda n: os.path.getmtime(os.path.join(log_dir, n)))
     print(f"== {log_dir} ({len(names)} logs, oldest first; only logs with a failure are shown)")
@@ -207,9 +206,6 @@ def cmd_why(args: argparse.Namespace) -> int:
         print_failure_blocks(lines, WHY_BLOCKS, WHY_BLOCK_LINES)
     print(f"latest verdict: {last_verdict or 'none'}")
     return 0
-
-def newest_mtime(folder: str) -> float:
-    return max((os.path.getmtime(os.path.join(d, n)) for d, _, names in os.walk(folder) for n in names), default=0.0)
 
 
 def cmd_st(args: argparse.Namespace) -> int:
@@ -260,28 +256,6 @@ def cmd_st(args: argparse.Namespace) -> int:
 TRY_OUTPUT = 60
 
 
-def pick_compiler(top: str) -> tuple[str, bool]:
-    """The compiler for a probe and whether it is older than charmc/src: $CHARMC, else an up-to-date
-    build/dev/charmc, else the cached HEAD compiler (tests/compiler.py), else the newest cached one."""
-    named = os.environ.get("CHARMC")
-    if named and os.path.isfile(named):
-        return named, False
-    sources = newest_mtime(os.path.join(top, "charmc", "src"))
-    dev = os.path.join(top, "build", "dev", "charmc")
-    if os.path.isfile(dev) and os.path.getmtime(dev) >= sources:
-        return dev, False
-    head = subprocess.run([sys.executable, "-I", os.path.join(top, "tests", "compiler.py")], capture_output=True,
-                          text=True, check=False).stdout.strip()
-    if head and os.path.isfile(head):
-        return head, False
-    cached = glob.glob(os.path.expanduser("~/.cache/charmi-chain/wasm-head/*/charmc"))
-    cached += [p for p in (dev, os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc")) if os.path.isfile(p)]
-    if not cached:
-        return "", False
-    newest = max(cached, key=os.path.getmtime)
-    return newest, os.path.getmtime(newest) < sources
-
-
 TRY_MODES = ("run", "check", "test", "build")
 
 
@@ -298,7 +272,7 @@ def cmd_try(args: argparse.Namespace) -> int:
         source = os.path.abspath(args.file)
     compiler, stale = pick_compiler(top)
     if not compiler:
-        sys.exit("ctx: no compiler built: run ./x dev (or ./x test once, which builds HEAD's)")
+        sys.exit("x try: no compiler built: run ./x dev (or ./x test once, which builds HEAD's)")
     argv = [os.path.join(top, "x"), "run", "--", "timeout", str(args.t), compiler, args.mode, source,
             "--stdlib", os.path.join(top, "std"), *args.flags]
     done = subprocess.run(argv, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
@@ -318,9 +292,8 @@ def cmd_try(args: argparse.Namespace) -> int:
     return done.returncode
 
 
-
 def add_q(sub) -> None:
-    q = sub.add_parser("q", help="run a command with its output in a log; print only the result and failures")
+    q = sub.add_parser("q")
     q.add_argument("-t", type=int, default=None, metavar="SECONDS", help="stop a hung command")
     q.add_argument("--last", action="store_true", help="show the newest log (or its first line matching -k)")
     q.add_argument("-k", metavar="PATTERN", help="with --last: the block starting at the first matching line")
@@ -329,19 +302,19 @@ def add_q(sub) -> None:
 
 
 def add_why(sub) -> None:
-    w = sub.add_parser("why", help="why a gate failed: verdict, failed stages and distinct failure lines")
+    w = sub.add_parser("why")
     w.add_argument("lane", nargs="?", help="a lane name (~/.cache/charmi-tmp/LANE) or a log directory")
     w.set_defaults(run=cmd_why)
 
 
 def add_st(sub) -> None:
-    st = sub.add_parser("st", help="one screen of lane state: branch, commits, dirty files, compiler, last gate")
+    st = sub.add_parser("st")
     st.add_argument("-n", type=int, default=8, help="commits to list")
     st.set_defaults(run=cmd_st)
 
 
 def add_try(sub) -> None:
-    tr = sub.add_parser("try", help="compile and run a small Charmi program from a file or stdin")
+    tr = sub.add_parser("try")
     tr.add_argument("mode", nargs="?", default="run", help="run (default), check, test or build; omit it for `try FILE`")
     tr.add_argument("file", nargs="?", help="a .charmi file; omitted or `-`: the program is read from stdin")
     tr.add_argument("-t", type=int, default=60, metavar="SECONDS")

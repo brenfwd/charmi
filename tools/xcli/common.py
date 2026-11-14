@@ -4,6 +4,7 @@ Standard library only (run with `python3 -I`)."""
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import re
 import subprocess
@@ -47,7 +48,7 @@ def resolve(path: str) -> str:
                  os.path.join(ROOT, "docs", path)):
         if os.path.isfile(cand):
             return cand
-    sys.exit(f"ctx: no such file: {path}")
+    sys.exit(f"x: no such file: {path}")
 
 
 def shorten(text: str) -> str:
@@ -152,11 +153,9 @@ def print_range(path: str, lines: list[str], start: int, end: int, limit: int, c
         print(f"({end - last} more lines: read {rel}:{last + 1}-{end})")
 
 
-
 def git(*argv: str, cwd: str | None = None) -> str:
     return subprocess.run(["git", *argv], cwd=cwd or os.getcwd(), capture_output=True, text=True,
                           check=False).stdout.strip("\n")
-
 
 
 def exec_or_report(argv: list[str]) -> int:
@@ -181,3 +180,30 @@ def dispatch(cmd: str, argv: list[str], adders: dict[str, Callable], validate: C
     if validate:
         validate(p, args)
     return args.run(args)
+
+
+def newest_mtime(folder: str) -> float:
+    return max((os.path.getmtime(os.path.join(d, n)) for d, _, names in os.walk(folder) for n in names), default=0.0)
+
+
+def pick_compiler(top: str) -> tuple[str, bool]:
+    """The compiler for a probe and whether it is older than charmc/src: $CHARMC, else an up-to-date
+    build/dev/charmc, else the cached HEAD compiler (tests/compiler.py), else the newest cached one."""
+    named = os.environ.get("CHARMC")
+    if named and os.path.isfile(named):
+        return named, False
+    sources = newest_mtime(os.path.join(top, "charmc", "src"))
+    dev = os.path.join(top, "build", "dev", "charmc")
+    if os.path.isfile(dev) and os.path.getmtime(dev) >= sources:
+        return dev, False
+    head = subprocess.run([sys.executable, "-I", os.path.join(top, "tests", "compiler.py")], capture_output=True,
+                          text=True, check=False).stdout.strip()
+    if head and os.path.isfile(head):
+        return head, False
+    cached = glob.glob(os.path.expanduser("~/.cache/charmi-chain/wasm-head/*/charmc"))
+    cached += [p for p in (dev, os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc")) if os.path.isfile(p)]
+    if not cached:
+        return "", False
+    newest = max(cached, key=os.path.getmtime)
+    return newest, os.path.getmtime(newest) < sources
+

@@ -37,12 +37,12 @@ class TestRoutingTests(unittest.TestCase):
         self.assertEqual(route("-k", "tests.foo"), "run_tests -k tests.foo")
 
     def test_a_missing_or_ambiguous_bare_name_exits_2(self):
-        with self.assertRaises(SystemExit) as raised:
+        with self.assertRaisesRegex(build.TestModuleError, "no module tests/.*/test_no_such_module_anywhere.py"):
             build.unittest_arguments(["test_no_such_module_anywhere"])
-        self.assertEqual(raised.exception.code, 2)
 
     def test_resolve_names_none_or_several(self):
-        self.assertIsNone(build.resolve_test_module("test_no_such_module_anywhere"))
+        with self.assertRaises(build.TestModuleError):
+            build.resolve_test_module("test_no_such_module_anywhere")
         self.assertEqual(build.resolve_test_module("test_xcli_build"), "tests.unit.test_xcli_build")
 
 

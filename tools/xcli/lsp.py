@@ -18,9 +18,8 @@ import subprocess
 import sys
 import time
 
-from xcli.common import ROOT, dispatch, entries_of, git, read_lines, resolve
+from xcli.common import ROOT, dispatch, entries_of, git, pick_compiler, read_lines, resolve
 from xcli.nav import ALL_SOURCES, definition_hits, definition_pattern
-from xcli.run import pick_compiler
 
 REQUEST_SECONDS = 20
 MAX_HOVER_LINES = 10
@@ -136,12 +135,12 @@ class Target:
     def __init__(self, spec: str):
         parts = spec.split(":")
         if len(parts) < 2 or not parts[1].isdigit():
-            sys.exit(f"lspq: expected FILE:LINE[:WORD] (e.g. charmc/src/types.charmi:2114:is_integer), got {spec}")
+            sys.exit(f"x hover/def: expected FILE:LINE[:WORD] (e.g. charmc/src/types.charmi:2114:is_integer), got {spec}")
         self.path = os.path.abspath(resolve(parts[0]))
         self.line = int(parts[1])
         lines = read_lines(self.path)
         if not 1 <= self.line <= len(lines):
-            sys.exit(f"lspq: {parts[0]} has {len(lines)} lines")
+            sys.exit(f"x hover/def: {parts[0]} has {len(lines)} lines")
         self.text = lines[self.line - 1]
         want = parts[2] if len(parts) > 2 else ""
         self.places: list[tuple[str, int]] = []  # (word, 1-based UTF-16 column)
@@ -158,7 +157,7 @@ class Target:
             if want:
                 break
         if want and not self.places:
-            sys.exit(f"lspq: `{want}` is not on {parts[0]}:{self.line}: {self.text.strip()[:100]}")
+            sys.exit(f"x hover/def: `{want}` is not on {parts[0]}:{self.line}: {self.text.strip()[:100]}")
 
 
 def hover_text(result, top: str = "") -> list[str]:
@@ -274,31 +273,38 @@ def cmd_sig(args: argparse.Namespace, top: str) -> int:
 
 
 def add_sig(sub) -> None:
-    s = sub.add_parser("sig", help="signature, kind and doc comment of each definition of NAME (no body)")
+    s = sub.add_parser("sig")
     s.add_argument("name")
     s.add_argument("paths", nargs="*")
     s.add_argument("-n", type=int, default=5, help="definitions to show (default 5)")
-    s.set_defaults(run=run_command)
+    s.set_defaults(run=run_sig)
 
 
 def add_hover(sub) -> None:
-    h = sub.add_parser("hover", help="types and signatures of the names on a line: FILE:LINE[:WORD]")
+    h = sub.add_parser("hover")
     h.add_argument("targets", nargs="+", metavar="FILE:LINE[:WORD]")
-    h.set_defaults(run=run_command)
+    h.set_defaults(run=run_hover)
 
 
 def add_def(sub) -> None:
-    h = sub.add_parser("def", help="the same, and where each name is defined (methods and `Self` resolved)")
+    h = sub.add_parser("def")
     h.add_argument("targets", nargs="+", metavar="FILE:LINE[:WORD]")
-    h.set_defaults(run=run_command)
+    h.set_defaults(run=run_hover)
 
 
 ADDERS = {"sig": add_sig, "hover": add_hover, "def": add_def}
 
 
-def run_command(args: argparse.Namespace) -> int:
-    top = git("rev-parse", "--show-toplevel") or ROOT
-    return cmd_sig(args, top) if args.cmd == "sig" else cmd_hover(args, top)
+def top_level() -> str:
+    return git("rev-parse", "--show-toplevel") or ROOT
+
+
+def run_sig(args: argparse.Namespace) -> int:
+    return cmd_sig(args, top_level())
+
+
+def run_hover(args: argparse.Namespace) -> int:  # `def` is hover plus the definition (args.cmd tells them apart)
+    return cmd_hover(args, top_level())
 
 
 def main(cmd: str, argv: list[str]) -> int:

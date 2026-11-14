@@ -7,8 +7,10 @@ import os
 import re
 import sys
 
-from xcli.common import (FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, md_entries, next_fence, print_entries, print_range, read_lines, resolve, shorten)
-
+from xcli.common import (
+    FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, md_entries, next_fence, print_entries, print_range,
+    read_lines, resolve, shorten,
+)
 
 
 DECISION_RANGE = re.compile(r"D-(\d{1,5})(?:\s*\.\.\s*D-(\d{1,5}))?")
@@ -22,7 +24,7 @@ MAX_DECISION_RANGE = 199
 def decision_number(text: str) -> int:
     m = re.fullmatch(r"(?:D-?)?(\d{1,5})", text.strip(), re.IGNORECASE)
     if not m:
-        sys.exit(f"ctx: not a decision id: {text} (expected D-1479 or 1479)")
+        sys.exit(f"x d: not a decision id: {text} (expected D-1479 or 1479)")
     return int(m.group(1))
 
 
@@ -86,7 +88,7 @@ def decision_numbers(ids: list[str]) -> list[tuple[int, bool]]:
         first = decision_number(lo)
         last = decision_number(hi) if dots else first
         if not first <= last <= first + MAX_DECISION_RANGE:
-            sys.exit(f"ctx: bad decision range: {text} (at most {MAX_DECISION_RANGE + 1} ids, ascending)")
+            sys.exit(f"x d: bad decision range: {text} (at most {MAX_DECISION_RANGE + 1} ids, ascending)")
         out += [(n, bool(dots)) for n in range(first, last + 1)]
     return out
 
@@ -196,7 +198,7 @@ def checklist_path(name: str) -> str:
     exact = [n for n in found if n in (name + ".md", f"phase{name}.md") or n.startswith(f"phase{name}-")]
     found = exact or found
     if len(found) != 1:
-        sys.exit(f"ctx: `{name}` names {len(found)} checklists" + (": " + " ".join(found[:12]) if found else ""))
+        sys.exit(f"x todo: `{name}` names {len(found)} checklists" + (": " + " ".join(found[:12]) if found else ""))
     return os.path.join(folder, found[0])
 
 
@@ -240,8 +242,7 @@ def cmd_todo(args: argparse.Namespace) -> int:
 
 
 def add_d(sub) -> None:
-    d = sub.add_parser("d", help="print decisions by number or range (D-1479 1953 1760..1769), or -k to search titles; "
-                       "more than 3 ids print title, 3 lines and line range")
+    d = sub.add_parser("d")
     d.add_argument("ids", nargs="*")
     d.add_argument("-k", metavar="PATTERN")
     d.add_argument("-n", "--lines", type=int, default=None, help="full text, at most N lines per entry (default 40, then the line range to read)")
@@ -249,7 +250,7 @@ def add_d(sub) -> None:
 
 
 def add_doc(sub) -> None:
-    c = sub.add_parser("doc", help="one section of a Markdown file by heading text; no query lists the headings")
+    c = sub.add_parser("doc")
     c.add_argument("file", help="a path, or a docs/ name: spec, internals, std, backlog, ...")
     c.add_argument("query", nargs="*")
     c.add_argument("-n", "--lines", type=int, default=MAX_SECTION)
@@ -261,7 +262,7 @@ def add_doc(sub) -> None:
 
 
 def add_todo(sub) -> None:
-    t = sub.add_parser("todo", help="open items of a checklist; no argument lists checklists with open items")
+    t = sub.add_parser("todo")
     t.add_argument("file", nargs="?", help="a path or a fragment of the file name: 11c, phase12a")
     t.add_argument("-k", metavar="PATTERN")
     t.add_argument("--all", action="store_true", help="ticked items too")

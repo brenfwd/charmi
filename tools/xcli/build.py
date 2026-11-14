@@ -100,27 +100,34 @@ def ensure_test_charmc() -> None:
     os.environ["CHARMC"] = cand
 
 
-def resolve_test_module(name: str) -> str | None:
-    """`test_foo` -> `tests.unit.test_foo` (the one tests/*/test_foo.py); None, with an error printed, on none or several."""
+class TestModuleError(Exception):
+    """A bare `test_foo` that names no module or several (the message says which)."""
+
+
+class Pattern(str):
+    """The value of a `-k PATTERN` (unittest's name filter): kept with its flag, quoted in the dry-run line."""
+
+
+def resolve_test_module(name: str) -> str:
+    """`test_foo` -> `tests.unit.test_foo` (the one tests/*/test_foo.py)."""
     dirs = [os.path.basename(os.path.dirname(f)) for f in sorted(glob.glob(os.path.join(ROOT, "tests", "*", name + ".py")))
             if os.path.isfile(f)]
     if len(dirs) == 1:
         return f"tests.{dirs[0]}.{name}"
     if not dirs:
-        print(f"x test: no module tests/*/{name}.py (a corpus filter is -k PATTERN)", file=sys.stderr)
-    else:
-        print(f"x test: {name} is ambiguous; name one of:" + "".join(f" tests.{d}.{name}" for d in dirs), file=sys.stderr)
-    return None
+        raise TestModuleError(f"x test: no module tests/*/{name}.py (a corpus filter is -k PATTERN)")
+    raise TestModuleError(f"x test: {name} is ambiguous; name one of:" + "".join(f" tests.{d}.{name}" for d in dirs))
 
 
 def unittest_arguments(argv: list[str]) -> list[str] | None:
     """The `python -m unittest` arguments when every argument names a unittest module, file or flag; else None
-    (a run_tests.py corpus filter).  A bare `test_foo` is resolved to its module; exits 2 when it cannot be."""
+    (a run_tests.py corpus filter).  A bare `test_foo` is resolved to its module (TestModuleError when it cannot be);
+    each `-k` value is a Pattern."""
     out: list[str] = []
     want_value = False
     for arg in argv:
         if want_value:  # the value of `-k PATTERN` (unittest's name filter) stays with its flag
-            out.append(arg)
+            out.append(Pattern(arg))
             want_value = False
         elif arg == "-k":
             out.append(arg)
@@ -135,10 +142,7 @@ def unittest_arguments(argv: list[str]) -> list[str] | None:
             name = arg.removesuffix(".py")
             if "/" in name or "." in name:
                 return None
-            module = resolve_test_module(name)
-            if module is None:
-                raise SystemExit(2)
-            out.append(module)
+            out.append(resolve_test_module(name))
         else:
             return None
     return out
@@ -146,12 +150,7 @@ def unittest_arguments(argv: list[str]) -> list[str] | None:
 
 def names_a_module(arguments: list[str]) -> bool:
     """Whether a dotted `tests.*` module is among unittest `arguments` (a `-k` value is a pattern, not a module)."""
-    after_k = False
-    for a in arguments:
-        if not after_k and a.startswith("tests."):
-            return True
-        after_k = a == "-k" and not after_k
-    return False
+    return any(a.startswith("tests.") and not isinstance(a, Pattern) for a in arguments)
 
 
 def shell_quote(text: str) -> str:
@@ -162,18 +161,18 @@ def dry_run_line(arguments: list[str], argv: list[str], unittest: bool) -> str:
     """What CHARMI_X_DRY_RUN prints (tests pin the routing with it)."""
     if not unittest:
         return "run_tests " + " ".join(argv)
-    quoted, after_k = [], False
-    for a in arguments:
-        quoted.append(shell_quote(a) if after_k else a)
-        after_k = a == "-k" and not after_k
-    return "unittest" + "".join(" " + a for a in quoted)
+    return "unittest" + "".join(" " + (shell_quote(a) if isinstance(a, Pattern) else a) for a in arguments)
 
 
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
-    arguments = unittest_arguments(argv)
+    try:
+        arguments = unittest_arguments(argv)
+    except TestModuleError as error:
+        print(error, file=sys.stderr)
+        return 2
     unittest = arguments is not None and names_a_module(arguments)
     if os.environ.get("CHARMI_X_DRY_RUN"):
         print(dry_run_line(arguments or [], argv, unittest))

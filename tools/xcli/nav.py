@@ -8,7 +8,10 @@ import re
 import subprocess
 import sys
 
-from xcli.common import (MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, print_entries, print_range, read_lines, resolve, shorten)
+from xcli.common import (
+    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, print_entries, print_range, read_lines,
+    resolve, shorten,
+)
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
@@ -79,7 +82,7 @@ def cmd_map(args: argparse.Namespace) -> int:
     """Each source file under a directory: its line count and the first line of its header comment."""
     base = os.path.join(ROOT, args.dir) if not os.path.isdir(args.dir) else args.dir
     if not os.path.isdir(base):
-        sys.exit(f"ctx: no such directory: {args.dir}")
+        sys.exit(f"x map: no such directory: {args.dir}")
     rows = []
     for folder, dirs, files in os.walk(base):
         dirs[:] = sorted(d for d in dirs if not d.startswith((".", "__")))
@@ -124,7 +127,7 @@ def git_grep_hits(flags: list[str], pattern: str, paths: list[str]) -> dict[str,
     res = subprocess.run(["git", "-C", ROOT, "grep", "-nI", *flags, "-e", pattern, "--", *paths],
                          capture_output=True, text=True, check=False)
     if res.returncode > 1:
-        sys.exit(f"ctx: git grep failed: {res.stderr.strip() or 'rc=' + str(res.returncode)}")
+        sys.exit(f"x grep: git grep failed: {res.stderr.strip() or 'rc=' + str(res.returncode)}")
     hits: dict[str, list[tuple[int, str]]] = {}
     for row in res.stdout.splitlines():
         parts = row.split(":", 2)
@@ -243,7 +246,7 @@ def cmd_changed(args: argparse.Namespace) -> int:
 
 
 def add_outline(sub) -> None:
-    o = sub.add_parser("outline", help="declarations (or headings) of one file with their line ranges")
+    o = sub.add_parser("outline")
     o.add_argument("file")
     o.add_argument("-k", metavar="PATTERN", help="only entries matching this regex")
     o.add_argument("--all", action="store_true", help="also plain constants")
@@ -251,7 +254,7 @@ def add_outline(sub) -> None:
 
 
 def add_sym(sub) -> None:
-    s = sub.add_parser("sym", help="where NAME is defined; prints the body when there is one definition")
+    s = sub.add_parser("sym")
     s.add_argument("name")
     s.add_argument("paths", nargs="*")
     s.add_argument("-b", "--body", action="store_true", help="print bodies for up to 3 definitions")
@@ -259,21 +262,21 @@ def add_sym(sub) -> None:
 
 
 def add_map(sub) -> None:
-    m = sub.add_parser("map", help="files of a directory with line counts and header-comment summaries")
+    m = sub.add_parser("map")
     m.add_argument("dir", nargs="?", default="charmc/src")
     m.add_argument("-k", metavar="PATTERN")
     m.set_defaults(run=cmd_map)
 
 
 def add_uses(sub) -> None:
-    u = sub.add_parser("uses", help="every use of NAME with the declaration it is in")
+    u = sub.add_parser("uses")
     u.add_argument("name")
     u.add_argument("paths", nargs="*")
     u.set_defaults(run=cmd_uses)
 
 
 def add_grep(sub) -> None:
-    g = sub.add_parser("grep", help="regex search grouped by file, each hit with its declaration, capped")
+    g = sub.add_parser("grep")
     g.add_argument("regex")
     g.add_argument("paths", nargs="*")
     g.add_argument("-i", "--ignore-case", action="store_true")
@@ -288,7 +291,7 @@ def add_grep(sub) -> None:
 
 
 def add_changed(sub) -> None:
-    ch = sub.add_parser("changed", help="files changed since BASE with +/- and the declarations touched")
+    ch = sub.add_parser("changed")
     ch.add_argument("base", nargs="?", help="a commit (default: merge-base with origin/master)")
     ch.set_defaults(run=cmd_changed)
 
