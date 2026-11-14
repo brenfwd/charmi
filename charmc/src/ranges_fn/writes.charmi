@@ -11,6 +11,7 @@ import cir.Cir
 import diagnostics.Abort
 import ranges
 import ranges_fn.Fr
+import ranges_fn.facts.is_raw
 import std.collections.List
 import types.Types
 
@@ -22,6 +23,9 @@ const MAX_PARAMS: usize = 8
 
 /// Field indexes past this one do not fit the mask (`ALL_FIELDS`).
 const MAX_FIELD: u32 = 62
+
+/// Helper chains deeper than this are not followed (`ALL_FIELDS`).
+const MAX_DEPTH: u32 = 4
 
 /// Bit `i`: the call may change field `i` of `*p` for the `&mut` argument
 /// `p` at `param` of `fid`; `ALL_FIELDS` when not known.
@@ -42,7 +46,7 @@ fn field_writes_in(
     if fr.writes_known.get(slot) is Some(known) and *known {
         return Ok(*(fr.writes.get(slot) ?? return Err(Abort.Internal)))
     }
-    comptime if depth >= 4 {
+    comptime if depth >= MAX_DEPTH {
         return Ok(ALL_FIELDS)
     } else {
         while fr.writes_known.len() <= slot {
@@ -80,8 +84,16 @@ fn scan(
         if returns_alias(&bb, aliases.as_slice()) { return Ok(ALL_FIELDS) }
         for inst in c.inst_list(&bb) {
             let m = match inst {
-                cir.Inst.Assign(a) => assign_writes(c, &a, aliases.as_slice(), &mut uses)?,
-                cir.Inst.Call(call) => call_writes(depth, fr, c, ts, &call, aliases.as_slice())?,
+                cir.Inst.Assign(a) => assign_writes(c, ts, &f, &a, aliases.as_slice(), &mut uses)?,
+                cir.Inst.Call(call) => call_writes(
+                    depth,
+                    fr,
+                    c,
+                    ts,
+                    fid,
+                    &call,
+                    aliases.as_slice(),
+                )?,
                 cir.Inst.StorageLive(_) => 0,
                 cir.Inst.StorageDead(_) => 0,
                 cir.Inst.Discard(_) => 0,  // dropping a reference writes nothing
@@ -162,7 +174,14 @@ fn alias_source(c: &Cir, rv: &cir.Rvalue) ?u32 {
     }
 }
 
-fn assign_writes(c: &Cir, a: &cir.Assign, aliases: []u32, uses: &mut List(cir.Place)) Abort!u64 {
+fn assign_writes(
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    a: &cir.Assign,
+    aliases: []u32,
+    uses: &mut List(cir.Place),
+) Abort!u64 {
     if a.dest.proj.len == 0 and has(aliases, a.dest.local.raw()) {
         // An alias made here (collect_aliases) or reassigned: only a reborrow is followed.
         return Ok(if alias_source(c, &a.value).is_some() { 0 } else { ALL_FIELDS })
@@ -179,7 +198,8 @@ fn assign_writes(c: &Cir, a: &cir.Assign, aliases: []u32, uses: &mut List(cir.Pl
     uses.clear()
     ranges.rvalue_places(c, &a.value, uses)?
     for pl in uses.iter() {
-        if pl.proj.len == 0 and has(aliases, pl.local.raw()) { return Ok(ALL_FIELDS) }
+        if not has(aliases, pl.local.raw()) { continue }
+        if pl.proj.len == 0 or raw_field(c, ts, f, *pl)? { return Ok(ALL_FIELDS) }
     }
     Ok(mask)
 }
@@ -189,6 +209,7 @@ fn call_writes(
     fr: &mut Fr,
     c: &Cir,
     ts: &mut Types,
+    fid: cir.FnId,
     call: &cir.Call,
     aliases: []u32,
 ) Abort!u64 {
@@ -200,9 +221,14 @@ fn call_writes(
         k = k +% 1
         let pl = ranges.op_place(arg) ?? continue
         if arg is cir.Operand.Const(_) or not has(aliases, pl.local.raw()) { continue }
-        if pl.proj.len != 0 { continue }  // a field's value: a copy
+        if pl.proj.len != 0 {
+            // A field's value is a copy, but a raw pointer in it may lead back into `*p`.
+            let f = *(c.func(fid) ?? return Ok(ALL_FIELDS))
+            if raw_field(c, ts, &f, pl)? { return Ok(ALL_FIELDS) }
+            continue
+        }
         let cir.Callee.Fn(callee) = call.callee else { return Ok(ALL_FIELDS) }
-        comptime if depth >= 3 {
+        comptime if depth >= MAX_DEPTH - 1 {
             return Ok(ALL_FIELDS)
         } else {
             mask |= field_writes_in(depth + 1, fr, c, ts, callee, i)?
@@ -224,6 +250,12 @@ fn place_write(c: &Cir, place: cir.Place, aliases: []u32) u64 {
     }
     if fl.index > MAX_FIELD { return ALL_FIELDS }
     (1 as u64) << fl.index
+}
+
+/// `place` (a part of `*p`) holds a raw pointer, which may point back into `*p`.
+fn raw_field(c: &Cir, ts: &mut Types, f: &cir.Function, place: cir.Place) Abort!bool {
+    let t = c.place_type(ts, f, place)?
+    Ok(is_raw(ts, t))
 }
 
 fn rooted(aliases: []u32, place: cir.Place) bool { has(aliases, place.local.raw()) }
