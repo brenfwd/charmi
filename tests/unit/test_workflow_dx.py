@@ -70,6 +70,11 @@ class XWrapperTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def setUp(self) -> None:  # lint runs real unittest subprocesses on the real tree: tested in test_xlint
+        patcher = unittest.mock.patch.object(preflight.lint, "run_lint", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_tracked_scratch_fails_while_untracked_passes(self) -> None:
         with tempfile.TemporaryDirectory() as repo:
             _git_init(repo)

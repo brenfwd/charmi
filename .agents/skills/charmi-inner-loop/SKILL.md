@@ -22,6 +22,7 @@ Cost of an agent = turns x context size. Keep both down: quiet commands, few rou
 | One charmc file's in-file `test` blocks | `./x q test charmc/src/NAME.charmi [...]` | ~1 min | links LLVM for you; never `charmc test charmc/src/...` by hand (it fails to link) |
 | Try a small program | `./x try [run\|check\|test] [FILE]` | seconds | FILE or stdin; 60 s limit, output capped |
 | Format | `./x fmt PATHS` | seconds | format what you touched before committing |
+| Cross-lane lint | `./x lint` | ~2 s | codes table, check keys, corpus lint, CLI flags (`tools/lint.py` `LINT_CHECKS`); one FAIL line per check naming the fix; `./x preflight` runs it too |
 
 `./x q <subcommand...>` (or `./x q -- <any command>`) runs the command inside the memory-capped `charmi.slice`,
 writes the full output to `build/q/<time>-<label>.log`, and prints only: exit status, line count, the log path,
@@ -32,6 +33,7 @@ the first `error[...]` diagnostic). Logs always go to the repository root's `bui
 anything. `./x q` is for builds and tests, not for wrapping `grep`, `git` or `sh`; it already truncates and prints the
 log path, so never pipe it through `tail` or `grep`. Read more of a log with the read tool (offset/limit). Never
 re-run a command to see another part of its output.
+`./x test` exports `CHARMI_TIMEOUT_SCALE=3` unless set (the gate's timeout margins).
 Tests: `./x q test test_foo` finds `tests/*/test_foo.py` (an error when none or several match); with `-k` a module
 goes to unittest (`./x q test tests.charmc.test_x -k name`), `-k` alone filters the corpus.
 
