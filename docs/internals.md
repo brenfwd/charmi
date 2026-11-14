@@ -3469,6 +3469,10 @@ D-288) have no `phases.count` call in charmc.  A self-check of charmc (D-1870, 2
 cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
 ```
 
+**Stack** (D-3230).  `CHARMI_STACK_REPORT=1` prints the program entry's static stack bound (P007) on stderr: every
+note of its deepest path, none left out (each recursion's pieces: `max_depth` times the deepest path back into the
+recursion, per `@recursive` function), then the 60 largest frames.  The wasm seed's bound is held under tests/unit/test_wasm.py's `STACK_BUDGET`.
+
 **Memory** (D-1964).  `CHARMI_MEM_STATS=1` prints `charmc mem: STAGE live N MiB, peak N MiB` on stderr after each
 stage (the process allocator's counters; the wasm seed prints them too).  A compile that goes past the checkers frees
 the front end once `lower` has made the CIR (`driver.release_front_end`: the syntax trees, the tokens and the HIR's

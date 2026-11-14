@@ -1047,63 +1047,33 @@ pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!
         }
     }
     let branches_before = branches
+    var parts = new_run_parts(ck, site, label, quota, branches)?
     ck.v.quota_state = ids.NONE
     ck.v.ct_runs = ck.v.ct_runs +% 1
-    var ev = ct.eval.Evaluator.init(ck.alloc, site, label)
-    ev.set_quota(quota, branches)
-    var hir_a = hir.Hir.init(ck.alloc)
-    var ts_a = types.Types.empty(ck.alloc)
-    var ds_a = diagnostics.Diagnostics.init(ck.alloc)
-    var code_a = macros.Code.init(ck.alloc)
-    var tk_a = lexer.TokenArena.init(ck.alloc)
-    var ast_a = ast.Ast.init(ck.alloc)
-    state.lend_parts(
-        ck,
-        &mut hir_a,
-        &mut ts_a,
-        &mut ds_a,
-        &mut code_a,
-        &mut tk_a,
-        &mut ast_a,
-        &mut ev.vals,
-    )
+    let p = parts.get_mut()
+    lend_run_parts(ck, p)
     let r = run_in(
         ck,
-        &mut ev,
-        &mut hir_a,
-        &mut ts_a,
-        &mut ds_a,
-        &mut code_a,
-        &mut tk_a,
-        &mut ast_a,
+        &mut p.ev,
+        &mut p.hir,
+        &mut p.ts,
+        &mut p.ds,
+        &mut p.code,
+        &mut p.tk,
+        &mut p.ast,
         h,
     )
-    state.lend_parts(
-        ck,
-        &mut hir_a,
-        &mut ts_a,
-        &mut ds_a,
-        &mut code_a,
-        &mut tk_a,
-        &mut ast_a,
-        &mut ev.vals,
-    )
+    lend_run_parts(ck, p)
     if qs != ids.NONE and ck.mac.expansions.quota_mut(qs) is Some(q) {
-        q.quota = u64.try_from(ev.quota) ?? 0
-        q.branches = u64.try_from(ev.branches) ?? 0
+        q.quota = u64.try_from(p.ev.quota) ?? 0
+        q.branches = u64.try_from(p.ev.branches) ?? 0
     }
     ck.v.quota_state = qs
     ck.v.ct_runs = ck.v.ct_runs -% 1
     if use_gen_quota and ck.v.ct_runs == 0 {
-        ck.ds.gen_used = ck.ds.gen_used +% (ev.branches -% branches_before)
+        ck.ds.gen_used = ck.ds.gen_used +% (p.ev.branches -% branches_before)
     }
-    ev.deinit()
-    ast_a.deinit()
-    tk_a.deinit()
-    code_a.deinit()
-    ds_a.deinit()
-    ts_a.deinit()
-    hir_a.deinit()
+    free_run_parts(parts)
     let v = r?
     if ck.v.ct_runs == 0 and (ck.v.satisfies_next as usize) < ck.ifs.satisfies_queue.len() {
         // The types this evaluation made (a type function's instances) are
@@ -1114,6 +1084,71 @@ pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!
         Some(x) => Ok(Some(state.CtVal.V(x))),
         None => Ok(None),
     }
+}
+
+/// What a comptime run swaps into the checker (`state.lend_parts`) and its
+/// evaluator: one heap block rather than locals, so `run_comptime`'s frame,
+/// counted once per level of the comptime recursion in the wasm seed's stack
+/// bound (P007), stays small (it held 10 KiB of these, D-3230).
+const RunParts = linear struct {
+    ev: ct.eval.Evaluator,
+    hir: hir.Hir,
+    ts: types.Types,
+    ds: diagnostics.Diagnostics,
+    code: macros.Code,
+    tk: lexer.TokenArena,
+    ast: ast.Ast,
+}
+
+fn new_run_parts(ck: &Checker, site: Span, label: Text, quota: i64, branches: i64) Abort!mem.Box(
+    RunParts,
+) {
+    var ev = ct.eval.Evaluator.init(ck.alloc, site, label)
+    ev.set_quota(quota, branches)
+    let parts = RunParts {
+        ev: ev,
+        hir: hir.Hir.init(ck.alloc),
+        ts: types.Types.empty(ck.alloc),
+        ds: diagnostics.Diagnostics.init(ck.alloc),
+        code: macros.Code.init(ck.alloc),
+        tk: lexer.TokenArena.init(ck.alloc),
+        ast: ast.Ast.init(ck.alloc),
+    }
+    match mem.Box(RunParts).try_new(ck.alloc, parts) {
+        Ok(b) => Ok(b),
+        Err((_, back)) => {
+            deinit_run_parts(back)
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// Swaps the parts with the checker's (once to lend them, once to take
+/// them back).
+fn lend_run_parts(ck: &mut Checker, p: &mut RunParts) void {
+    state.lend_parts(
+        ck,
+        &mut p.hir,
+        &mut p.ts,
+        &mut p.ds,
+        &mut p.code,
+        &mut p.tk,
+        &mut p.ast,
+        &mut p.ev.vals,
+    )
+}
+
+fn free_run_parts(b: mem.Box(RunParts)) void { deinit_run_parts(b.unbox()) }
+
+fn deinit_run_parts(p: RunParts) void {
+    let RunParts { ev, hir, ts, ds, code, tk, ast } = p
+    ev.deinit()
+    ast.deinit()
+    tk.deinit()
+    code.deinit()
+    ds.deinit()
+    ts.deinit()
+    hir.deinit()
 }
 
 /// `ev.run(h)` over the checker's arenas (lent to the evaluation), the
@@ -1242,6 +1277,11 @@ pub fn drain_satisfies(ck: &mut Checker) Abort!void {
     r
 }
 
+// At most one activation: `drain_satisfies`'s `draining_satisfies` guard
+// keeps a drain from starting inside another.  Counting it here ends the
+// pieces of the comptime recursion at the drain, which every comptime run
+// may call, instead of adding the drain's path to each of them (D-3230).
+@recursive(max_depth = 1)
 fn drain_loop(ck: &mut Checker) Abort!void {
     while (ck.v.satisfies_next as usize) < ck.ifs.satisfies_queue.len() {
         let item = *(ck.ifs.satisfies_queue.get(ck.v.satisfies_next as usize)

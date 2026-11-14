@@ -218,6 +218,19 @@ class FrameSizeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "")
 
+    def test_stack_report_lists_the_whole_path(self):
+        # CHARMI_STACK_REPORT (D-3230): the entry's bound, each recursion's pieces and the largest frames on stderr,
+        # also when the bound fits.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_program(tmp, "r.charmi", FULL_DEPTH)
+            env = dict(os.environ, CHARMI_STACK_REPORT="1", CHARMI_NO_CACHE="1")
+            r = subprocess.run([*compiler.command(), "build", path, "-o", os.path.join(tmp, "r")],
+                               capture_output=True, text=True, cwd=ROOT, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stderr, r"stack report: `[^`]+` may need \d+ bytes")
+        self.assertIn("`depth` is `@recursive(max_depth = 30)`: up to 30 activations", r.stderr)
+        self.assertIn("largest frames:", r.stderr)
+
 
 # ---------------------------------------------------------------------------
 # Bounds on given frames
