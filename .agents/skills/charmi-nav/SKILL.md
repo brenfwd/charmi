@@ -24,7 +24,7 @@ to read next.
 | What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
 | What a call on a line resolves to | `./x def FILE:LINE[:WORD]` | the same, plus where each is defined |
 | Who uses a name | `./x uses NAME [paths...]` | each use with the declaration it is in |
-| A pattern, not a name (also `git grep -n -E 'a\|b' -- dirs`) | `./x grep [-i] [-F] [-w] [-l\|-c] [-C N] REGEX [paths...]` (a pattern git rejects is retried as basic regex, then fixed string, with a note) | hits grouped by file with the declaration and its range (`[check_attrs 812-861]`; Markdown: the nearest heading), at most 60 |
+| A pattern, not a name (also `git grep -n -E 'a\|b' -- dirs`) | `./x grep [-i] [-F] [-w] [-l\|-c] [-m N] [-C N] REGEX [paths...]` (a pattern git rejects is retried as basic regex, then fixed string, with a note) | hits grouped by file with the declaration and its range (`[check_attrs 812-861]`; Markdown: the nearest heading), at most 60 (`-m N`: N, the rest as per-file counts) |
 | What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
 | One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
 | A doc's table of contents | `./x doc internals` | headings with line ranges |
