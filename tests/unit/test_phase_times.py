@@ -19,7 +19,7 @@ class PhaseTimesTests(unittest.TestCase):
             src = os.path.join(d, "a.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(MAIN)
-            env = dict(os.environ, CHARMI_PHASE_TIMES=times.replace("@DIR", d), CHARMI_NO_CACHE="1")
+            env = dict(os.environ, CHARMI_PHASE_TIMES=times, CHARMI_NO_CACHE="1")
             return subprocess.run([*compiler.command(), "check", src], env=env, capture_output=True, text=True,
                                   timeout=120)
 
@@ -30,7 +30,7 @@ class PhaseTimesTests(unittest.TestCase):
             with open(out, encoding="utf-8") as f:
                 line = json.loads(f.readline())
         self.assertIn("total", line["stages"])
-        self.assertGreaterEqual(line["stages"]["total"], line["stages"].get("sema", 0.0))
+        self.assertGreaterEqual(line["stages"]["total"], line["stages"]["stage_sema"])
 
     def test_dash_prints_a_table_on_stderr(self):
         r = self.check("-")
