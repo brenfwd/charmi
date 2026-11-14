@@ -81,6 +81,10 @@ http: not a number
 - `@from Io(IoError)`: `?` on an `IoError` returns `ConnError.Io(e)`.
 - `@from(AllocError) OutOfMemory`: a payload-free variant; the original error is dropped.
 - `@from(None) Missing`: in a function returning this error type, `?` on a `None` returns `Missing`. One per enum.
+- A whole result lifts too: in a function returning `ConnError!u32`, the tail `read(n)` (an `IoError!u32`) is
+  returned as is; no `Ok(read(n)?)` (D-2770).
+- `@from(ProtoError, AllocError) Proto(ProtoError)`, where `ProtoError` has `@from(AllocError) OutOfMemory`,
+  turns an `AllocError` into `Proto(ProtoError.OutOfMemory)` (D-2773).
 - Unmarked variants are converted by hand. `.map_err(ConnError.Proto)` works because a payload variant is a
   function from its payload to the enum.
 - In `!T`, each `error.Name` adds a variant. The set is named `port.Error`, and `match` on it is checked for

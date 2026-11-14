@@ -6,6 +6,7 @@ over them. Annotations attach your own data to fields and types.
 ```charmi
 import std.io
 import std.meta
+import std.meta.variant.build_variant
 import std.str.fmt
 
 pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation is a plain struct
@@ -18,6 +19,14 @@ const User = struct {
 }
 
 const Color = enum { Red, Green, Blue }
+
+// The variant named `word`: `build_variant(v)` is the variant whose row is `v` (`build_variant(v, x)` with a payload).
+fn color_named(word: []u8) ?Color {
+    comptime for v in Color.variants {
+        if word == v.name { return Some(build_variant(v)) }
+    }
+    None
+}
 
 // Works for any struct: the loop is unrolled at compile time, one step per field.
 fn show(comptime T: type, x: &T, out: &mut io.Stdout) io.IoError!void {
@@ -46,6 +55,7 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "")?
     let c = Color.Green
     io.println(&mut out, "{} is variant {}", meta.tag_name(Color, &c), c as u8)?
+    if color_named("Blue") is Some(Color.Blue) { io.println(&mut out, "\"Blue\" names Color.Blue")? }
     io.println(
         &mut out,
         "u16: {} bits, max {}; User has `admin`: {}",
@@ -67,6 +77,7 @@ User (4 fields, 40 bytes):
   admin: true
 Color: Red Green Blue
 Green is variant 1
+"Blue" names Color.Blue
 u16: 16 bits, max 65535; User has `admin`: true
 free
 ```
@@ -78,6 +89,8 @@ free
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
   `@cli.arg(..)` (see [Command-line arguments](31-command-line.md)).
 - `@field(x, "name")` reads a field by a comptime name.
+- `build(P, fn (comptime f) { .. })` builds a struct field by field, and `build_variant(v, ..)` (in
+  `std.meta.build` and `std.meta.variant`) builds the variant of a `variants` row: the generic code needs no macro.
 - Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`), `variants` (`name`, `payload`), `decls`.
 - A method or constant named like a member wins: `Channel(u32).send` is the channel's method, not the `bool`
   property. Generic code that asks about any `T` calls `std.meta`'s `send(T)`, `sync(T)`, `size(T)`, `align(T)`

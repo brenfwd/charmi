@@ -109,7 +109,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 
 *(Original `11a` / `11u` / `11f` detailed review notes preserved below where open items remain.)*
 
-- 11f reviews (2026-11-10), open: (a) tail `E2!T` -> `Ok(x?)`; (b) nested `AllocError` lifting; (c) `.V` for `fn(P) ?E`; (d) multi-value variant as `fn((A, B)) E`; (e) `CE.W == e` help; (f) bare `CE.W` discard warning; (g) T055 on still-defined linear struct; (h) generic `Ok`/`Err` without expected type.
+- 11f reviews (2026-11-10): (a)-(f) done in errlift (D-2770..D-2774).  (g), (h) done in errlift2 (D-2776, D-2777).  Open from errlift ergonomics review: T001 for a multi-payload / payload-free constructor where a `fn(u32)` is expected has no help naming the arity; W008 does not cover a bare payload-free `E.A` statement; the L001 of `build` with a linear field without `deinit` could say to add one.
 - 11u reviews (2026-11-11), open: (a) bare `bool` annotation fields (`@arg(positional)`); (b) reflective enum variant constructor; (c) untyped integer in tuple `T004` help; (d) comptime `cli` default validation; (e) std `@compile_error` call-site primary span (`D-1807`); (f) shell-quoting program names in `write_completions`/`write_man`; (g) `W003` instantiation notes; (h) overflowing duration diagnostic; (i) `µs` unit alias; (j) enum variant `.doc` rows; (k) `--no-x` / nested subcommand completions (`D-1810`).
 
 
@@ -585,3 +585,4 @@ package is slow up to the bound and then incomplete.  Wanted: per-file reference
 package (and kept across requests), so references cost one package analysis, not one per file.  Repro: references on a
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
+- errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.

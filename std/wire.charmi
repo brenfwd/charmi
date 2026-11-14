@@ -34,7 +34,8 @@
 // `[]T` lists (encode), and types with their own codec (`wire_decode` /
 // `wire_encode`, D-1763).  `@wire.packet(id)` structs and dispatch enums,
 // `Ctx` (the protocol version) and `Framing` come with unit 4 (D-1767).  A
-// field of another type, and a linear field, is a compile error naming it.
+// field of another type, and a linear field without `deinit`, is a compile
+// error naming it (a decode that fails releases what it read, D-2775).
 
 import std.collections.List
 import std.heap
@@ -1387,10 +1388,11 @@ pub fn decode(comptime proto: Protocol, comptime P: type, data: []u8) Error!P {
 
 /// `decode` at the version `cx` names (`@wire.since` / `@wire.until` fields).
 pub fn decode_with(comptime proto: Protocol, comptime P: type, data: []u8, cx: Ctx) Error!P {
-    comptime if P.linear { @compile_error(linear_message(P)) }
+    comptime if linear_problem(P).len > 0 { @compile_error(linear_problem(P)) }
     var r = In { pos: 0 }
     let p = read_with(proto, P, data, &mut r, cx)?
     if r.remaining(data) != 0 {
+        comptime if P.linear { p.deinit() } else { let _ = p }
         return Err(
             Error.TrailingBytes(
                 fault(comptime short_name(P), r.pos, r.remaining(data).bit_cast(i64), 0),
@@ -1414,7 +1416,7 @@ pub fn read_with(
     r: &mut In,
     cx: Ctx,
 ) Error!P {
-    comptime if P.linear { @compile_error(linear_message(P)) }
+    comptime if linear_problem(P).len > 0 { @compile_error(linear_problem(P)) }
     read_field(proto, P, None, data, r, cx, comptime short_name(P))
 }
 
@@ -1658,7 +1660,7 @@ fn read_struct(
     cx: Ctx,
     comptime path: []u8,
 ) Error!P {
-    comptime if P.linear { @compile_error(linear_message(P)) }
+    comptime if linear_problem(P).len > 0 { @compile_error(linear_problem(P)) }
     comptime check_struct(P, path)
     // A recursive type is `check_struct`'s error; its fields are not
     // instantiated, which would only reach the instantiation limit.
@@ -2603,7 +2605,7 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
     comptime if P.kind_of != TypeKind.Struct {
         @compile_error(text.fmt("std.wire: `{}` (at `{}`) is not a struct", (P, path)))
     }
-    comptime if P.linear { @compile_error(linear_message(P)) }
+    comptime if linear_problem(P).len > 0 { @compile_error(linear_problem(P)) }
     comptime for f in P.fields {
         comptime if reaches(f.ty, P, 0) {
             comptime @compile_error_at(
@@ -2811,19 +2813,29 @@ fn flag_problem(
     ""
 }
 
-// The error for a linear message `P`, naming its first linear field.
-fn linear_message(comptime P: type) []u8 {
+// Why a linear message `P` cannot be decoded, or "": a linear message and
+// each of its linear fields need `deinit(self: Self) void`, which a decode
+// that fails after reading them calls (`build` releases the fields read so
+// far, D-2775; `decode` releases the message on trailing bytes).
+fn linear_problem(comptime P: type) []u8 {
+    comptime if not P.linear { return "" }
     comptime if P.kind_of == TypeKind.Struct {
         comptime for f in P.fields {
-            comptime if f.ty.linear {
+            comptime if f.ty.linear and not f.ty.satisfies(mem.Deinit) {
                 return text.fmt(
-                    "std.wire: `{}.{}` is a `{}`, which is linear; a wire message holds no linear fields (a decode that fails later could not release it)",
+                    "std.wire: `{}.{}` is a `{}`, which is linear without `deinit(self: Self) void`; a decode that fails after reading it must release it",
                     (short_name(P), f.name, f.ty),
                 )
             }
         }
     }
-    text.fmt("std.wire: `{}` is linear; a wire message holds no linear fields", P)
+    comptime if not P.satisfies(mem.Deinit) {
+        return text.fmt(
+            "std.wire: `{}` is linear without `deinit(self: Self) void`; a decode that fails after reading it must release it",
+            P,
+        )
+    }
+    ""
 }
 
 // What is wrong with the field `path` of type `T` and annotation `a`, or

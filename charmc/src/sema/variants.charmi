@@ -343,11 +343,8 @@ fn err_payload(ck: &mut Checker, bc: &mut BodyChecker, a0: NodeId, p: TypeId) Ab
     let sp = coerce.hspan(ck, h)
     match ck.ts.lift_of(p, src) {
         Some(l) => {
-            check_lift_visible(ck, p, l.variant, sp)?
-            if types.variant_payload(&ck.ts, p, l.variant).is_some() {
-                return coerce.mk_make_enum(ck, p, sp, l.variant, Some(h))
-            }
-            let v = coerce.mk_make_enum(ck, p, sp, l.variant, None)?
+            let (v, used) = lift_value(ck, p, l, h, sp)?
+            if used { return Ok(v) }
             let w = mk_pat_wild(ck, sp, src)?
             let s = mk_let(ck, sp, w, h)?
             let stmts: [_]StmtId = [s]
@@ -375,6 +372,29 @@ fn err_payload(ck: &mut Checker, bc: &mut BodyChecker, a0: NodeId, p: TypeId) Ab
         return expr.err_expr(ck, sp)
     }
     coerce.coerce(ck, bc, h, Some(p))
+}
+
+/// The error `x` lifted into the enum `owner` by its `@from` entry `l`: `E.V(x)`, `E.V` for a payload-free
+/// variant (D-1650), `E.V(P.W(x))` for a nested lift (D-2773).  The flag says whether `x` is in the value
+/// (the caller drops it otherwise).
+pub fn lift_value(ck: &mut Checker, owner: TypeId, l: types.Lift, x: ExprId, sp: Span) Abort!(
+    ExprId,
+    bool,
+) {
+    check_lift_visible(ck, owner, l.variant, sp)?
+    var inner: ?ExprId = None
+    var used = false
+    if l.via is Some(w) {
+        let p = types.variant_payload(&ck.ts, owner, l.variant) ?? return Err(Abort.Internal)
+        check_lift_visible(ck, p, w, sp)?
+        used = types.variant_payload(&ck.ts, p, w).is_some()
+        let pl: ?ExprId = if used { Some(x) } else { None }
+        inner = Some(coerce.mk_make_enum(ck, p, sp, w, pl)?)
+    } else if types.variant_payload(&ck.ts, owner, l.variant).is_some() {
+        inner = Some(x)
+        used = true
+    }
+    Ok((coerce.mk_make_enum(ck, owner, sp, l.variant, inner)?, used))
 }
 
 /// The function type a constructor passed to `map` / `map_err` is checked
@@ -433,32 +453,109 @@ pub fn check_lift_visible(ck: &mut Checker, e: TypeId, k: u32, sp: Span) Abort!v
 }
 
 /// `(param, ret)` of an expected function type with one parameter.
-fn expected_fn(ck: &mut Checker, expected: ?TypeId) ?(TypeId, TypeId) {
+fn expected_fn(ck: &mut Checker, expected: ?TypeId) ?(u32, TypeId) {
     let x = expected ?? return None
     match ck.ts.kind(x) {
-        Ty.Fn(f) => if f.params.len == 1 { Some((ck.ts.elem(f.params, 0), f.ret)) } else { None },
+        Ty.Fn(f) => Some((f.params.len, f.ret)),
         _ => None,
     }
 }
 
+/// The generic function type of a built-in constructor named as a value.
+fn builtin_ctor_fn_shape(name: []u8) []u8 {
+    match name {
+        "Some" => "fn(T) ?T",
+        "Ok" => "fn(T) E!T",
+        _ => "fn(E) E!T",
+    }
+}
+
+/// How a constructor value's closure type prints: "`CE.Proto` as a function".
+const CTOR_VALUE_SUFFIX: []u8 = "` as a function"
+
+/// `t` is a variant constructor named as a function value (D-1651).
+pub fn is_ctor_value(ck: &mut Checker, t: TypeId) bool {
+    if ck.ts.closure_of(t).is_none() { return false }
+    let nm = ck.ts.nominal_name(t)
+    nm.len > CTOR_VALUE_SUFFIX.len + 1 and
+        mem.eql(u8, nm.slice(nm.len - CTOR_VALUE_SUFFIX.len, nm.len) ?? "", CTOR_VALUE_SUFFIX)
+}
+
+/// The help of a T007 where an operand is a constructor value: `CE.W == e`
+/// meant `e is CE.W(_)` (D-2772).
+pub fn ctor_value_cmp_help(ck: &mut Checker, lt: TypeId, rt: TypeId) Abort!?Text {
+    let t = if is_ctor_value(ck, lt) {
+        lt
+    } else if is_ctor_value(ck, rt) {
+        rt
+    } else {
+        return Ok(None)
+    }
+    var nb = List(u8).init(ck.alloc)
+    defer nb.deinit()
+    nb.extend_from_slice(ck.ts.nominal_name(t))?
+    let full = nb.as_slice()
+    let v = full.slice(1, full.len -% CTOR_VALUE_SUFFIX.len) ?? return Ok(None)  // "`CE.W` as a function" -> "CE.W"
+    say(ck, "`")?
+    say(ck, v)?
+    say(ck, "` without a payload is its constructor as a function: test the variant with `x is ")?
+    say(ck, v)?
+    say(ck, "(_)`, or compare with a value, `")?
+    say(ck, v)?
+    say(ck, "(..)` (decisions D-1651)")?
+    Ok(Some(take(ck)?))
+}
+
+/// The enum a `.V` used as a function builds for an expected result `r`:
+/// `r` itself, or `E` for a `?E` (D-2771).
+fn ctor_result_enum(ck: &mut Checker, r: TypeId) TypeId {
+    if is_builtin_option(ck, r) { targ(ck, r, 0) } else { r }
+}
+
 /// Variant `k` of `et`, whose payload is `p`, as a function value `fn(p) et`
-/// (D-1651).
+/// (D-1651).  A tuple payload `(A, B)` is `fn(A, B) et` unless a
+/// `fn((A, B)) R` is expected; a `fn(..) ?et` expected gives `Some(et.V(..))`
+/// (D-2771).
 pub fn ctor_value(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     et: TypeId,
     k: u32,
     p: TypeId,
+    expected: ?TypeId,
     sp: Span,
 ) Abort!ExprId {
+    var ret = et
+    var arity: ?u32 = None
+    if expected_fn(ck, expected) is Some((n, r)) {
+        arity = Some(n)
+        if r != et and ctor_result_enum(ck, r) == et { ret = r }
+    }
+    var ptys = List(TypeId).init(ck.alloc)
+    defer ptys.deinit()
+    var spread = false
+    if ck.ts.kind(p) is Ty.Tuple(t) and t.len > 1 and arity != Some(1) {
+        spread = true
+        for i in 0..t.len { ptys.push(ck.ts.elem(t, i))? }
+    } else {
+        ptys.push(p)?
+    }
     say(ck, "`")?
     say_variant_display(ck, et, k)?
-    say(ck, "` as a function")?
+    say(ck, CTOR_VALUE_SUFFIX)?
     let tname = take(ck)?
-    let (v, cfn, pref) = closures.ctor_closure(ck, bc, p, et, sp, tname)?
-    let val = variant_value(ck, et, k, Some(pref), sp)?
+    var refs = List(ExprId).init(ck.alloc)
+    defer refs.deinit()
+    let (v, cfn) = closures.ctor_closure(ck, bc, ptys.as_slice(), ret, sp, tname, &mut refs)?
+    let payload = if spread {
+        mk_tuple_lit(ck, p, sp, refs.as_slice())?
+    } else {
+        *(refs.get(0) ?? return Err(Abort.Internal))
+    }
+    var val = variant_value(ck, et, k, Some(payload), sp)?
+    if ret != et { val = coerce.mk_make_enum(ck, ret, sp, types.SOME_VARIANT, Some(val))? }
     let nostmts: [0]StmtId = []
-    let body = mk_block(ck, et, sp, nostmts[0..0], val)?
+    let body = mk_block(ck, ret, sp, nostmts[0..0], val)?
     closures.set_ctor_body(ck, cfn, body)?
     Ok(v)
 }
@@ -529,10 +626,10 @@ pub fn check_builtin_ctor(
         return expr.err_expr(ck, sp)
     }
     if args.is_none() and
-        expected_fn(ck, expected) is Some((_, r)) and
+        expected_fn(ck, expected) is Some((1, r)) and
         ctor_target(ck, is_result, Some(r)) is Some(target) {
         if types.variant_payload_mk(&mut ck.ts, target, k)? is Some(p) {
-            return ctor_value(ck, bc, target, k, p, sp)  // `Some` as `fn(u32) ?u32` (D-1651)
+            return ctor_value(ck, bc, target, k, p, expected, sp)  // `Some` as `fn(u32) ?u32` (D-1651)
         }
     }
     if ctor_target(ck, is_result, expected) is Some(target) {
@@ -584,14 +681,33 @@ pub fn check_builtin_ctor(
         say_ty(ck, x)?
         say(ck, "`, found `")?
         say(ck, name)?
-        if dots { say(ck, "(...)")? }
-        say(ck, if is_result { "` (a value of `E!T`)" } else { "` (a value of `?T`)" })?
+        let as_fn = args.is_none() and dots and expected_fn(ck, expected).is_some()
+        if as_fn {
+            // `let f: fn(u32) u32 = Some` (D-2772).
+            say(ck, "` used as a function, `")?
+            say(ck, builtin_ctor_fn_shape(name))?
+            say(ck, "`")?
+        } else {
+            if dots { say(ck, "(...)")? }
+            say(ck, if is_result { "` (a value of `E!T`)" } else { "` (a value of `?T`)" })?
+        }
         let m = take(ck)?
         say(ck, "expected `")?
         say_ty(ck, x)?
         say(ck, "`")?
         let l = take(ck)?
-        report(ck, "T001", m, sp, l, None)?
+        var hp: ?Text = None
+        if as_fn {
+            say(ck, "`")?
+            say(ck, name)?
+            say(ck, "` as a function returns ")?
+            say(ck, if is_result { "a result" } else { "an option" })?
+            say(ck, ": give the function type that result (`")?
+            say(ck, builtin_ctor_fn_shape(name))?
+            say(ck, "`), or write a closure that converts it (decisions D-1651)")?
+            hp = Some(take(ck)?)
+        }
+        report(ck, "T001", m, sp, l, hp)?
         return expr.err_expr(ck, sp)
     }
     if args.is_none() and dots {
@@ -654,6 +770,10 @@ pub fn report_cannot_infer(
     report(ck, "T018", m, sp, l, Some(hp))?
     expr.err_expr(ck, sp)
 }
+
+/// The codes `ctor_code` gives `Ok` and `Err` (deferred match arms, D-1610).
+pub const DEFERRED_OK: u32 = 2
+pub const DEFERRED_ERR: u32 = 3
 
 /// The code of a built-in constructor name (`Some` 0, `None` 1, `Ok` 2, `Err` 3), when
 /// `node` is a bare name that is not shadowed (D-1610).
@@ -1090,14 +1210,13 @@ fn dot_variant_of(
             }
         }
     }
-    if target.is_none() and
-        args.is_none() and
-        expected_fn(ck, expected) is Some((_, r)) and
-        types.is_enum_like(&ck.ts, r) {
-        if types.variant_index_of(&ck.ts, r, ck.ds.pool.get(nm)) is Some(k) {
+    if target.is_none() and args.is_none() and expected_fn(ck, expected) is Some((_, r0)) {
+        let r = ctor_result_enum(ck, r0)  // `.V` for a `fn(P) ?E` too (D-2771)
+        if types.is_enum_like(&ck.ts, r) and
+            types.variant_index_of(&ck.ts, r, ck.ds.pool.get(nm)) is Some(k) {
             if types.variant_payload(&ck.ts, r, k) is Some(p) {
                 check_variant_visible(ck, r, nm, name_span)?
-                return ctor_value(ck, bc, r, k, p, sp)  // `.Proto` as `fn(ProtoError) CE` (D-1651)
+                return ctor_value(ck, bc, r, k, p, expected, sp)  // `.Proto` as `fn(ProtoError) CE` (D-1651)
             }
         }
     }
@@ -1214,7 +1333,7 @@ fn assoc_value_in(
         bc.v.ctor_expected = None
         if types.variant_payload(&ck.ts, tp, k) is Some(p) and
             (x.is_none() or expected_fn(ck, x).is_some()) {
-            return ctor_value(ck, bc, tp, k, p, sp)  // `CE.Proto`: `fn(ProtoError) CE` (D-1651)
+            return ctor_value(ck, bc, tp, k, p, x, sp)  // `CE.Proto`: `fn(ProtoError) CE` (D-1651)
         }
         return make_variant(ck, bc, tp, k, None, sp, name_span)
     }

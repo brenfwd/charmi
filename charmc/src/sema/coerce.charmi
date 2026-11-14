@@ -44,6 +44,7 @@ import sema.state.say_ty
 import sema.state.take
 import sema.strs
 import sema.trycoalesce
+import sema.variants
 import sema.views
 import sema.visibility
 import std.collections.List
@@ -191,6 +192,16 @@ pub fn widens_result_into(
     widens_into(ck, bc, s1, t1)
 }
 
+/// `src` is `E2!T`, `target` is `E!T` and a variant of `E` is marked
+/// `@from(E2)`: the whole result lifts (D-2770).
+pub fn result_lift(ck: &mut Checker, src: TypeId, target: TypeId) ?types.Lift {
+    if not types.is_result(&ck.ts, src) or not types.is_result(&ck.ts, target) { return None }
+    if targ(ck, src, 0) != targ(ck, target, 0) { return None }
+    let owner = targ(ck, target, 1)
+    let source = targ(ck, src, 1)
+    ck.ts.lift_of(owner, Some(source))
+}
+
 /// The widening `h` -> `target`, recording the source in the set.
 pub fn widen_error(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: TypeId) Abort!ExprId {
     let src = hty(ck, h)
@@ -299,6 +310,9 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
     if widens_into(ck, bc, src, target) or widens_result_into(ck, bc, src, target) {
         // Into this `!T` function's inferred error set (spec 5.1, D-124).
         return widen_error(ck, bc, h, target)
+    }
+    if result_lift(ck, src, target) is Some(l) {
+        return trycoalesce.lift_result(ck, bc, h, target, l)  // a whole `E2!T` (D-2770)
     }
     if is_option(ck, target) {
         let payload = targ(ck, target, 0)
@@ -508,25 +522,11 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                 let tres = types.is_result(&ck.ts, target)
                 let sres = types.is_result(&ck.ts, src)
                 let t1 = if tres { targ(ck, target, 1) } else { types.VOID }
-                let s1_ = if sres { targ(ck, src, 1) } else { types.VOID }
                 if types.is_error_set(&ck.ts, target) or (tres and types.is_error_set(&ck.ts, t1)) {
                     help = help_text(
                         ck,
                         "errors widen into an inferred error set only inside the `!T` function it is inferred for (with `?`, `Err(e)` or by returning the result); elsewhere it is a fixed enum (decisions D-124)",
                     )?
-                } else if tres and
-                    sres and
-                    targ(ck, src, 0) == targ(ck, target, 0) and
-                    ck.ts.lift_of(t1, Some(s1_)).is_some() {
-                    // `@from` lifts on `?` and `Err(..)` only (D-1650).
-                    let s1 = targ(ck, src, 1)
-                    say(ck, "`@from` lifts `")?
-                    trycoalesce.say_user_ty(ck, s1)?
-                    say(
-                        ck,
-                        "` only on `?` and `Err(..)`: write `Ok(x?)` to return the value (decisions D-1650)",
-                    )?
-                    help = Some(take(ck)?)
                 } else if not tres and ck.ts.lift_of(target, Some(src)) is Some(l) {
                     say(ck, "wrap it: `")?
                     trycoalesce.say_user_ty(ck, target)?
@@ -536,11 +536,19 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                         let nm = v.name
                         state.say_ts_text(ck, nm)?
                     }
-                    say(ck, "(..)`; `@from` lifts only on `?` and `Err(..)` (decisions D-1650)")?
+                    say(
+                        ck,
+                        "(..)`; `@from` lifts only on `?`, `Err(..)` and whole results (decisions D-1650, D-2770)",
+                    )?
                     help = Some(take(ck)?)
                 } else if tres and sres and targ(ck, src, 0) == targ(ck, target, 0) {
                     let s1 = targ(ck, src, 1)
-                    if macro_util.is_error_enum(&ck.ts, Some(s1)) {
+                    if macro_util.is_error_enum(&ck.ts, Some(s1)) and
+                        trycoalesce.markable_enum(ck, t1) {
+                        // a whole result lifts through `@from` (D-2770)
+                        trycoalesce.say_from_help(ck, t1, s1)?
+                        help = Some(take(ck)?)
+                    } else if macro_util.is_error_enum(&ck.ts, Some(s1)) {
                         help = help_text(
                             ck,
                             "an explicit error type takes only its own errors: declare the function with `!T` to infer an error set, or convert with `map_err` (decisions D-124)",
@@ -709,6 +717,7 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
     if widens_into(ck, bc, src, target) or widens_result_into(ck, bc, src, target) {
         return Ok(true)
     }
+    if result_lift(ck, src, target).is_some() { return Ok(true) }
     if is_option(ck, target) {
         let p = targ(ck, target, 0)
         if coerces_to(ck, bc, h, p)? { return Ok(true) }
@@ -888,9 +897,15 @@ pub fn closure_to_fn(ck: &mut Checker, h: ExprId, st: TypeId, target: TypeId) Ab
         if sig != bare {
             say(ck, "mismatched types: expected `")?
             say_ty(ck, target)?
-            say(ck, "`, found closure `")?
-            say_ty(ck, st)?
-            say(ck, "` of type `")?
+            if variants.is_ctor_value(ck, st) {
+                say(ck, "`, found ")?  // "`CE.W` as a function" (D-2772)
+                say_ty(ck, st)?
+                say(ck, ", of type `")?
+            } else {
+                say(ck, "`, found closure `")?
+                say_ty(ck, st)?
+                say(ck, "` of type `")?
+            }
             say_ty(ck, sig)?
             say(ck, "`")?
             let m = take(ck)?
