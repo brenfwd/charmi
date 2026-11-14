@@ -13,8 +13,11 @@ USAGE = ("usage: ./x sub [-a] FILE [--] OLD NEW [OLD NEW ...]   (after --, -a an
          "       blocks on stdin:  <<<<<<< / old lines / ======= / new lines / >>>>>>>")
 
 
-class SubError(Exception):
-    pass
+class EditError(Exception):
+    """A checked edit did not apply (anchor missing or ambiguous, bad range, ...)."""
+
+
+SubError = EditError
 
 
 class Target:
@@ -102,23 +105,40 @@ def closest_line(text: str, old: str) -> str:
     return f"closest line {lines.index(best[0]) + 1}: {best[0].strip()[:120]}"
 
 
+def locate(text: str, old: str, where: str, expect: int | None = 1, hint: str = "add context to make it unique, or use -a",
+           ) -> list[int]:
+    """The offsets of OLD in TEXT; `expect` is the exact count required (None: any, at least one).  The one place that
+    words the zero-match and ambiguous-match errors, for ./x sub and ./x py."""
+    if not old:
+        raise EditError(f"{where}: OLD is empty")
+    offsets = all_offsets(text, old)
+    if not offsets:
+        raise EditError(f"{where}: OLD not found ({closest_line(text, old)})")
+    if expect is None or len(offsets) == expect:
+        return offsets
+    if expect == 1:
+        lines = [text.count("\n", 0, i) + 1 for i in offsets]
+        raise EditError(f"{where}: OLD occurs {len(offsets)} times (lines {', '.join(map(str, lines[:8]))}); {hint}")
+    raise EditError(f"{where}: OLD occurs {len(offsets)} times, expected {expect}")
+
+
+def match_eol(text: str, snippet: str) -> str:
+    """SNIPPET with the line ends of TEXT (CRLF when TEXT has any)."""
+    return snippet.replace("\r\n", "\n").replace("\n", "\r\n") if "\r\n" in text else snippet
+
+
+def replace_literal(text: str, old: str, new: str, where: str, expect: int | None = 1,
+                    hint: str = "add context to make it unique, or use -a") -> tuple[str, int, int]:
+    """TEXT with OLD replaced by NEW (CRLF kept); returns (text, line of the first replacement, count)."""
+    old, new = (match_eol(text, s) for s in (old, new))
+    offsets = locate(text, old, where, expect, hint)
+    return text.replace(old, new), text.count("\n", 0, offsets[0]) + 1, len(offsets)
+
+
 def apply_pairs(target: Target, text: str, every: bool) -> tuple[str, list[str]]:
-    crlf = "\r\n" in text
     report = []
     for n, (old, new) in enumerate(target.pairs, 1):
-        if crlf:
-            old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
-        if not old:
-            raise SubError(f"{target.path}: pair {n}: OLD is empty")
-        count = text.count(old)
-        if count == 0:
-            raise SubError(f"{target.path}: pair {n}: OLD not found ({closest_line(text, old)})")
-        if count > 1 and not every:
-            lines = [text.count("\n", 0, i) + 1 for i in all_offsets(text, old)]
-            raise SubError(f"{target.path}: pair {n}: OLD occurs {count} times (lines {', '.join(map(str, lines[:8]))});"
-                           " add context to make it unique, or use -a")
-        line = text.count("\n", 0, text.index(old)) + 1
-        text = text.replace(old, new)
+        text, line, count = replace_literal(text, old, new, f"{target.path}: pair {n}", None if every else 1)
         shape = f"{old.count(chr(10)) + 1} lines -> {new.count(chr(10)) + 1} lines"
         report.append(f"{target.path}:{line} replaced ({shape})" if count == 1
                       else f"{target.path}:{line} replaced {count} occurrences ({shape} each)")
@@ -133,15 +153,36 @@ def all_offsets(text: str, sub: str) -> list[int]:
     return out
 
 
-def write_atomic(path: str, text: str) -> None:
+def prepare_write(path: str, text: str) -> str:
+    """Write TEXT next to PATH under a temporary name (mode of PATH, else 0644); returns that name."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".xsub-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)
-        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
-        os.replace(tmp, path)
+        os.chmod(tmp, os.stat(path).st_mode & 0o7777 if os.path.exists(path) else 0o644)
     except BaseException:
         os.unlink(tmp)
+        raise
+    return tmp
+
+
+def write_atomic(path: str, text: str) -> None:
+    os.replace(prepare_write(path, text), path)
+
+
+def commit(files: dict[str, str]) -> None:
+    """Write every file or none of them: all temporary files are made first, then renamed over their targets."""
+    tmps: list[tuple[str, str]] = []
+    try:
+        for path, text in files.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmps.append((prepare_write(path, text), path))
+        for tmp, path in tmps:
+            os.replace(tmp, path)
+    except BaseException:
+        for tmp, _ in tmps:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         raise
 
 

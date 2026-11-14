@@ -59,6 +59,25 @@ or an unchecked `python3 - <<EOF ... s.replace(...)`: 43% of such scripts never 
 miss is silent. The reason is checked application, not size. A codemod over many files is a script in
 `tools/codemods/`, run once.
 
+Several edits, a rename, or edit-then-check are one script, `./x py` (stdlib Python plus checked helpers; `--help`
+lists them). Files are written only when the whole script succeeds, reads see the staged text, an exception prints one
+line (the script line and the message) and writes nothing; `--dry` shows the diff, `-c` checks the changed `.charmi`
+files with the language server afterwards.
+
+```
+./x py -c <<'EOF'
+sub("charmc/src/sema/calls.charmi", "check_args(ck, call)", "check_args(ck, call, site)")
+insert_after_decl("charmc/src/sema/calls.charmi", "check_args", NEW_HELPER_TEXT)
+rename("charmc/src/types.charmi", 2114, "is_integer", "is_int")
+for p, line, text in grep(r"check_args\(", "charmc/src"):
+    print(p, line)
+EOF
+```
+
+`rename` follows references across the package and refuses (nothing written) when the server reports a partial
+result or the name is macro-generated; `fix(p, line, "title")` applies a quick fix; `sh(cmd)` runs inside `charmi.slice`
+and sees the files on disk, not the staged text.
+
 ## Rules
 
 - **Everything that compiles or runs Charmi code goes through `./x`** (memory cap; see CLAUDE.md). A command killed

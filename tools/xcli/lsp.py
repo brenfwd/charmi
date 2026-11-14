@@ -38,6 +38,10 @@ class NoAnswer(Exception):
     """The server did not answer in time or went away."""
 
 
+class ServerError(Exception):
+    """The server answered a request with an error (its message)."""
+
+
 class Server:
     """A `charmc lsp` process spoken to over stdio; one per invocation."""
 
@@ -47,6 +51,10 @@ class Server:
                                      stderr=subprocess.DEVNULL, cwd=root, env=env)
         self.next_id = 0
         self.opened: set[str] = set()
+        self.versions: dict[str, int] = {}
+        self.texts: dict[str, str] = {}  # the text each open document has on the server
+        self.published: dict[str, list[dict]] = {}  # uri -> the latest diagnostics
+        self.logs: list[str] = []  # window/logMessage texts, in order
         self.buffer = b""
         self.request("initialize", {"processId": os.getpid(), "rootUri": "file://" + root, "capabilities": {},
                                     "initializationOptions": {"diagnosticsDelayMs": diagnostics_delay_ms}})
@@ -81,25 +89,52 @@ class Server:
             self.fill(deadline)
             head, rest = self.buffer.split(b"\r\n\r\n", 1)
         self.buffer = rest[length:]
-        return json.loads(rest[:length])
+        message = json.loads(rest[:length])
+        self.observe(message)
+        return message
 
-    def request(self, method: str, params: dict | None):
+    def observe(self, message: dict) -> None:
+        """Remember the notifications a request loop would otherwise drop."""
+        method = message.get("method")
+        if method == "textDocument/publishDiagnostics":
+            self.published[message["params"]["uri"]] = message["params"]["diagnostics"]
+        elif method == "window/logMessage":
+            self.logs.append(message["params"].get("message", ""))
+
+    def request(self, method: str, params: dict | None, raise_errors: bool = False):
+        """The result of a request; with `raise_errors`, an error answer is a ServerError (else it is a None result)."""
         self.next_id += 1
         self.write({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         deadline = time.monotonic() + REQUEST_SECONDS
         while True:
             message = self.read_message(deadline)
             if message.get("id") == self.next_id and "method" not in message:
+                if raise_errors and "error" in message:
+                    raise ServerError(message["error"].get("message", "request failed"))
                 return message.get("result")
+
+    def sync(self, path: str, text: str) -> str:
+        """Make the server's copy of `path` read `text` (didOpen the first time, then didChange); returns the uri."""
+        uri = "file://" + path
+        if uri not in self.opened:
+            self.opened.add(uri)
+            self.versions[uri] = 1
+            self.texts[uri] = text
+            self.notify("textDocument/didOpen",
+                        {"textDocument": {"uri": uri, "languageId": "charmi", "version": 1, "text": text}})
+        elif self.texts[uri] != text:
+            self.versions[uri] += 1
+            self.texts[uri] = text
+            self.published.pop(uri, None)
+            self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": self.versions[uri]},
+                                                   "contentChanges": [{"text": text}]})
+        return uri
 
     def open(self, path: str) -> str:
         uri = "file://" + path
         if uri not in self.opened:
-            self.opened.add(uri)
             with open(path, encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            self.notify("textDocument/didOpen",
-                        {"textDocument": {"uri": uri, "languageId": "charmi", "version": 1, "text": text}})
+                self.sync(path, f.read())
         return uri
 
     def at(self, method: str, path: str, line: int, col: int):
@@ -110,15 +145,10 @@ class Server:
     def diagnostics(self, paths: list[str]) -> dict[str, list[dict]]:
         """Open `paths` and wait for the server to publish diagnostics for each: {path: [diagnostic]}."""
         uris = {self.open(path): path for path in paths}
-        published: dict[str, list[dict]] = {}
         deadline = time.monotonic() + REQUEST_SECONDS
-        while len(published) < len(uris):
-            message = self.read_message(deadline)
-            if message.get("method") == "textDocument/publishDiagnostics":
-                params = message["params"]
-                if params["uri"] in uris:
-                    published[uris[params["uri"]]] = params["diagnostics"]
-        return published
+        while any(uri not in self.published for uri in uris):
+            self.read_message(deadline)
+        return {path: self.published[uri] for uri, path in uris.items()}
 
     def close(self) -> None:
         try:
@@ -144,6 +174,40 @@ def package_root(path: str, top: str) -> str:
             return folder
         folder = os.path.dirname(folder)
     return top
+
+
+def utf16_index(line: str, column: int) -> int:
+    """The index into `line` of the 0-based UTF-16 `column` (the inverse of `utf16_col`; clamped to the line's end)."""
+    units = 0
+    for index, char in enumerate(line):
+        if units >= column:
+            return index
+        units += 2 if ord(char) > 0xFFFF else 1
+    return len(line)
+
+
+def text_offset(text: str, position: dict, starts: list[int]) -> int:
+    """The index into `text` of a protocol position (0-based line, UTF-16 character); `starts` are the indices where
+    its lines start."""
+    line = position["line"]
+    if line >= len(starts):
+        return len(text)
+    end = starts[line + 1] - 1 if line + 1 < len(starts) else len(text)
+    return starts[line] + utf16_index(text[starts[line]:end].removesuffix("\r"), position["character"])
+
+
+def apply_text_edits(text: str, edits: list[dict]) -> str:
+    """`text` with LSP TextEdits applied (positions in UTF-16 units, all relative to the original text)."""
+    starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
+    spans = sorted(((text_offset(text, e["range"]["start"], starts), text_offset(text, e["range"]["end"], starts),
+                     e["newText"]) for e in edits), key=lambda s: s[:2])  # stable: same-position inserts keep their order
+    out, last = [], 0
+    for begin, end, new in spans:
+        if end < begin or begin < last:
+            raise ValueError("overlapping text edits")
+        out += [text[last:begin], new]
+        last = end
+    return "".join(out) + text[last:]
 
 
 class Target:
