@@ -120,7 +120,9 @@ class CliTests(CodegenTestCase):
     def test_cli_exit_codes(self):
         proc = run_cli(["frob"])
         self.assertEqual(proc.returncode, 2)
-        self.assertIn("usage:", proc.stderr)
+        # An unknown command prints one error with a help line, not the overview (pkgcmd C3c, D-2700).
+        self.assertIn("unknown command `frob`", proc.stderr)
+        self.assertIn("charmi help", proc.stderr)
         proc = run_cli(["--help"])
         self.assertEqual(proc.returncode, 0)
         self.assertIn("usage:", proc.stdout)

@@ -367,7 +367,8 @@ class PipelineTest(ServerTest):
                 "}\n"
                 "pub fn main() i32 { 0 }\n")
         d = self.doc(text)
-        self.assertEqual(sorted(d.codes()), [("L001", 4), ("L001", 6), ("P001", 5)])
+        # One L001 per value (diag-linear, D-2710): the early return is a label of the same error.
+        self.assertEqual(sorted(d.codes()), [("L001", 6), ("P001", 5)])
         # (the order of the stages run, `a.stages_run`, has no protocol
         # equivalent: the fault injection below shows `ranges` runs.)
 
