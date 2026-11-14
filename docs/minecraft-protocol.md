@@ -8,8 +8,9 @@ only, so a version bump touches just them and this page:
 * `examples/minecraft/src/mc/version.charmi` -- everything else: the release
   name, the protocol and data versions, the NBT depth limit, the block states,
   items, item-to-block table and entity types this server uses, the known pack
-  and the registries (parsed at compile time from
-  `examples/minecraft/src/mc/data/registries.json`).
+  and the registries (a `const` table in
+  `examples/minecraft/src/mc/registries.charmi`, generated from the extract
+  by `examples/minecraft/scripts/gen_registries.py`).
 
 Sources: minecraft.wiki's protocol page for 1.21.1,
 <https://minecraft.wiki/w/Java_Edition_protocol?oldid=2789623> (the revision
@@ -17,7 +18,7 @@ the wiki's "Protocol version numbers" table links for PVN 767), and the
 vendored extract of PrismarineJS minecraft-data (`tests/minecraft/data/`,
 commit `bd8b5c6048e5af9694374b83f25f5b4aade619cc`).
 `tests/minecraft/test_data.py` checks the tables below, `ids.charmi`,
-`version.charmi` and `registries.json` against the extract.  Decisions:
+`version.charmi` and `registries.charmi` against the extract.  Decisions:
 docs/decisions.md D-401 .. D-410 (6.1a), D-411 .. D-418 (6.1b).
 
 ## Wire types

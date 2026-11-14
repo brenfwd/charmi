@@ -2,10 +2,11 @@
 minecraft-data extract (tests/minecraft/data): every packet ID in
 mc/proto/ids.charmi and every row of docs/minecraft-protocol.md's packet
 table, the protocol version, block states, items, entity types and
-registries in mc/version.charmi and mc/data/registries.json, and the rule
+registries in mc/version.charmi and the generated mc/registries.charmi, and the rule
 that version numbers and names live in those files only.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -25,7 +26,15 @@ def load(name):
 
 
 PROTO = load("protocol-1.21.1.json")
-REGISTRIES = os.path.join(SRC, "mc", "data", "registries.json")
+REGISTRIES = os.path.join(SRC, "mc", "registries.charmi")
+GEN_REGISTRIES = os.path.join(ROOT, "examples", "minecraft", "scripts", "gen_registries.py")
+
+
+def gen_registries():
+    spec = importlib.util.spec_from_file_location("gen_registries", GEN_REGISTRIES)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def table(state, direction):
@@ -182,13 +191,15 @@ class TablesTest(unittest.TestCase):
                       self.version_text())
 
     def test_registries(self):
-        want = load("registries-1.21.1.json")["registries"]
+        extract = load("registries-1.21.1.json")
+        want = extract["registries"]
         with open(REGISTRIES, encoding="utf-8") as f:
-            got = json.load(f)
-        got.pop("_source")
-        self.assertEqual(list(got), [r["id"] for r in want])
-        for r in want:
-            self.assertEqual(got[r["id"]], r["entries"], r["id"])
+            got = f.read()
+        # the committed table is what the script writes from the extract
+        self.assertEqual(got, gen_registries().render(extract),
+                         "mc/registries.charmi is stale: run examples/minecraft/scripts/gen_registries.py")
+        ids = re.findall(r'Registry \{ id: "([^"]+)", first: \d+, count: (\d+) \}', got)
+        self.assertEqual([(r["id"], str(len(r["entries"]))) for r in want], ids)
         sizes = {r["id"].split(":")[1]: len(r["entries"]) for r in want}
         self.assertEqual(sizes, {"worldgen/biome": 64, "chat_type": 7, "trim_pattern": 18, "trim_material": 10,
                                  "wolf_variant": 9, "painting_variant": 50, "dimension_type": 4, "damage_type": 47,
@@ -229,14 +240,14 @@ class VersionNumbersTest(unittest.TestCase):
 
     def test_names_live_in_version_charmi(self):
         # registry, pack and feature names (string literals) only in
-        # version.charmi and data/registries.json
+        # version.charmi and the generated registries.charmi
         for dirpath, _, filenames in os.walk(SRC):
             for name in filenames:
                 if not name.endswith(".charmi"):
                     continue
                 path = os.path.join(dirpath, name)
                 rel = os.path.relpath(path, SRC)
-                if rel == os.path.join("mc", "version.charmi"):
+                if rel in (os.path.join("mc", "version.charmi"), os.path.join("mc", "registries.charmi")):
                     continue
                 with open(path, encoding="utf-8") as f:
                     for i, line in enumerate(f, 1):
