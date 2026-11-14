@@ -1,7 +1,7 @@
 # Effective Charmi: idioms
 
 Date: 2026-11-08.  The definition of idiomatic Charmi: numbered, checkable rules that reviews and rewrites cite
-("idioms E2").  `docs/spec.md` defines the language and `docs/llm.md` the compact reference; `docs/style.md`
+("idioms E2").  `docs/spec.md` defines the language and `docs/getting-started.md` the tour (with a Rust mapping); `docs/style.md`
 covers layout (the formatter's job) and is not repeated here.  This guide covers what to write: which construct,
 which data shape, which std API.
 
@@ -675,7 +675,7 @@ that forgot it (T022), and the codes no longer need comments.
 A kind read from text is one `match` on the bytes into the enum (`"add" => Op.Add, .., _ => return None`,
 D-1680), not a table of names searched with `mem.eql`.
 
-*Awkward today:* see D2 for kinds that are also wire numbers.
+*Wire codes:* see D2 for kinds that are also wire numbers.
 
 ### D2. Wire codes: still an enum, plus one pair of conversion functions
 
@@ -757,8 +757,8 @@ let id = self.functions.push(f)?          // the accessor is gone: `c.functions.
 ```
 
 Keep ids comparison-only (a niche type has no arithmetic, T059); when an id must be computed, compute on
-`id.raw()` and come back with `FnId.try_from(x)`.  charmc itself still uses `u32` aliases until its migration
-lane (D-1714).
+`id.raw()` and come back with `FnId.try_from(x)`.  charmc migrated its compiler ids to
+`distinct(.niche = u32.MAX) u32` in `charmc/src/ids.charmi` (11l, D-1714).
 
 ### D6. Carry bounds in `Range` types instead of re-checking
 
@@ -766,7 +766,7 @@ lane (D-1714).
 `if n < 36 { out[n] = .. }` guards that are always true.
 
 *Write:* a `Range(T, lo, hi)` parameter, field or result type (`xs.Index` for an array), so the proof travels with
-the value (llm.md §7; `Stack.len: Range(usize, 0, 17)`).
+the value (spec.md §2.3 `Range`; `Stack.len: Range(usize, 0, 17)`).
 
 *Why:* range analysis is intraprocedural; a `Range` is how a fact crosses a call or lives in a struct.
 
@@ -839,7 +839,7 @@ such failure.
 *Look for:* `while work.len() > 0 { let cur = work.pop() ?? break ..` (sema/stmts.charmi:100), `while true`.
 
 *Write:* `loop { let cur = work.pop() ?? break  .. }`.  Any type with `next(&mut self) ?T` works in `for x in it`.
-A linear container of linear elements is emptied with `for t in xs.drain() {..}` and `free_empty()` (llm.md §8).
+A linear container of linear elements is emptied with `for t in xs.drain() {..}` and `free_empty()` (std.md `List.drain`).
 
 ### I4. Use the bulk operation std already has
 
@@ -1386,15 +1386,15 @@ only for loop indexes and the parameters of tiny closures.
 | E6 | never drop an error silently | |
 | E7 | `?T` for absence, `E!T` for failure | |
 | O1 | `opt ?? default` | |
-| O2 | `?? return / break / continue`; `let P = e else { return }` for other patterns | |
+| O2 | `?? return / break / continue`; `let P = e else { return }` for other patterns | `let .. else \|other\|` lacks variant narrowing (11e reviews) |
 | O3 | nested patterns, tuple scrutinees, or-patterns | |
 | O4 | match the real enum; no shadow tag enums, no tag casts; `==` on payload-free enums; `e is PAT` for a yes/no test | |
 | O5 | `if e is PAT { .. }`, not an empty arm | |
 | L1 | linear iff it owns something | |
 | L2 | borrow by default | |
 | L3 | a pass borrows caller data in a view; no `mem.replace` dance | |
-| L4 | borrow fields, find-then-mutate, sub-struct | #7 closed (D-1740) |
-| L5 | long-lived data holds ids; views are short-lived | #6a closed (D-1720, D-1722) |
+| L4 | borrow fields, find-then-mutate, sub-struct | |
+| L5 | long-lived data holds ids; views are short-lived | |
 | L6 | the allocator you were given (`xs.new_like()`); no `heap.page()` scratch; arenas for batches | #8e |
 | D1 | closed set of kinds = enum with payloads | |
 | D2 | wire codes: an enum with explicit discriminants, `as u8` and `try_from` | |
@@ -1404,13 +1404,13 @@ only for loop indexes and the parameters of tiny closures.
 | D6 | `Range` types carry bounds | |
 | D7 | methods on small types | |
 | D8 | pass the narrowest state | |
-| I1 | iterate the collection, not its indexes | #6 List length facts |
+| I1 | iterate the collection, not its indexes | #6 remaining loop-invariant / multi-index list facts |
 | I2 | `for i in a..b` | |
 | I3 | `loop { let x = w.pop() ?? break }` | |
 | I4 | std bulk operations; deterministic order | |
-| I5 | `sort_by_key`, `sort_by_ctx` | |
+| I5 | `sort_by_key`, `sort_by_ctx` | std #10 capturing closures in `sort_by` / `sort_by_key` (D-1782) |
 | I6 | tuple / struct / enum keys | |
-| S1 | `fmt` + `format` views, not append chains | |
+| S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C011` span (D-1827); `out.println` method |
 | S2 | `b'x'` / `'x'`, never numeric codes | |
 | S3 | std text functions | |
 | S4 | `String` owns, `[]u8`/`Str` borrow | |
@@ -1419,9 +1419,9 @@ only for loop indexes and the parameters of tiny closures.
 | G3 | `@satisfies` at the type | |
 | G4 | comptime tables | |
 | G5 | `meta.tag_name`, reflection for tables | |
-| M1 | function first; macro only for code input | |
+| M1 | function first; macro only for code input | #5 reflective struct / variant builder |
 | M2 | expand to a call | |
-| M3 | errors at the user's span | |
+| M3 | errors at the user's span | 9a `@compile_error` call-site span |
 | V1 | private by default | |
 | V2 | one module, one job; no forwarders | |
 | V3 | import what you use | |
@@ -1433,7 +1433,7 @@ only for loop indexes and the parameters of tiny closures.
 | A6 | option structs / enums, not `bool` positions | |
 | A7 | `pub mut` for shared state, methods for invariants | |
 | A8 | wire protocol = declared `pipe.Stack`; protocol switch = `upgrade_to` | |
-| N1 | plain operators where proven; `+%` with a reason | |
+| N1 | plain operators where proven; `+%` with a reason | no `+%=` wrapping assign (11j reviews) |
 | N2 | prove indexes by structure | |
 | T1 | test blocks with `expect_eq` / `expect_err` | |
 | T2 | tests take `(alloc: Allocator)` | |

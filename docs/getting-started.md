@@ -307,15 +307,101 @@ charmi audit --deny-unsafe --require-safety   # every `unsafe` must be allowed a
 [Audited functions](by-example/49-audited.md) adds `@audited("reason")`.
 
 `--json` on `build`, `check`, `run` and `test` prints one JSON object per line for tools. `charmi toolchain pin`
-records which compiler build a workspace expects ([llm.md](llm.md) section 13).
+records which compiler build a workspace expects ([spec.md](spec.md#76-packages) / `charmi toolchain --help`).
 
-## 10. Where to go next
+## 10. Charmi for Rust developers
+
+Charmi has Rust-like ownership (no GC, explicit errors, exhaustive `match`) with Zig-like explicit allocation and
+compile-time safety proofs instead of panics or lifetime parameters.
+
+| Rust | Charmi | Notes |
+|---|---|---|
+| `if let Some(x) = e` / `while let` | `if e is Some(x)` / `while it.next() is Some(x)` | `is` binds in `if` / `while` and `and` chains (`if a is Some(x) and x > 0`); `e is P` is also a boolean test |
+| `let P(x) = e else { return .. }` | `let P(x) = e else { return .. }` | Linear non-matching value: `else \|other\| { other.deinit()  return .. }` |
+| `?` with `impl From<E1> for E2` | `@from` on enum variant, or `.map_err(E.V)?` | `@from(AllocError, None) Internal` also lifts `?T` (`None` -> `Internal`); `opt.ok_or(e)?` for explicit errors |
+| `Drop` (implicit) | `defer x.deinit()` (explicit, linear-checked) | Runs on every exit unless consumed/returned; use `errdefer` only for rollbacks |
+| `==` / `matches!(e, P)` | `==` / `e is P` | `==` works on payload-free enums, `?T`, slices, `Str`, `String`, and arrays |
+| `struct Id(u32);` (newtype) | `const Id = distinct u32` | `distinct(.niche = u32.MAX) u32` packs `?Id` into 4 bytes; `.additive` / `.all` opt into arithmetic |
+| `IndexVec<Id, T>` | `std.collections.Arena(T, Id)` | `arena.push(x)?` mints `Id`; `arena.get(id)?` borrows `&T` |
+| `&str` / `String` / `&[u8]` | `Str` / `String` / `[]u8` | String literals coerce to `Str` (UTF-8 checked at compile time) or `[]u8` |
+| `println!("x = {}", x)` | `io.println(&mut env.stdout(), "x = {}", x)?` | Also `out.println(val)?` or `fmt(..).write_to(&mut out)?` |
+| `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.new_like()`) |
+| `#[derive(..)]` / traits | `std.meta` + interfaces (`dyn I`, `@satisfies(I)`) | Comptime reflection and inferred escape analysis; no lifetime annotations |
+| `panic!` / bounds panic | No panics; compile-time proofs | Bounds and overflow proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`, `+%` |
+| `#[must_use]` / `let _ =` | `W001` on linear, `!T`, and `?T` results | Plain integer returns (e.g. `atomic.fetch_add`) are not `W001`, so `let _ =` is not needed |
+
+Std already provides `std.str.trim` / `Str.trim()`, `std.mem.eql` (prefer `==` on `[]u8`, `Str`, `String`),
+`std.math.to_be_bytes`, byte literals (`b'x'`, `u8`) and Unicode scalar literals (`'x'`, `u32`).
+
+```charmi
+import std.collections.Arena
+import std.io
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.Str
+import std.sync.Atomic
+import std.testing
+
+const ItemId = distinct(.niche = u32.MAX) u32
+
+const ParseError = enum {
+    @from(AllocError, None) Internal,
+    @from Io(io.IoError),
+    Empty,
+}
+
+const Entry = struct {
+    name: Str,
+    count: u32,
+}
+
+fn parse_line(line: Str) ParseError!(Str, u32) {
+    let Some((k, v)) = line.split_once("=") else { return Err(ParseError.Empty) }
+    let n = v.trim().parse_int(10).ok_or(ParseError.Empty)?
+    let count = u32.try_from(n)?
+    Ok((k.trim(), count))
+}
+
+fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
+    var items = Arena(Entry, ItemId).init(alloc)
+    defer items.deinit()
+
+    let (name, count) = parse_line("apples = 3")?
+    let id = items.push(Entry { name, count })?
+    let entry = items.get(id)?
+    if entry.name == "apples" and entry.count is 3 {
+        io.println(out, "item: {} ({})", entry.name, entry.count)?
+    }
+
+    var hits = Atomic(u32).init(0)
+    defer hits.deinit()
+    hits.fetch_add(1, .Relaxed) // plain u32 result: no W001, no `let _ =`
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    run_demo(env.allocator(), &mut out)?
+    Ok()
+}
+
+test "rust mapping demo" (alloc: Allocator) {
+    var items = Arena(Entry, ItemId).init(alloc)
+    defer items.deinit()
+    let (name, count) = parse_line("widgets = 7")?
+    let id = items.push(Entry { name, count })?
+    let got = testing.expect_some(&Entry, items.get(id))?
+    testing.expect(got.name == "widgets")?
+    testing.expect_eq(u32, 7, got.count)?
+}
+```
+
+## 11. Where to go next
 
 - [Charmi by Example](by-example/README.md): one short, runnable program per feature, from values to
   networking, and on to time, hashing, crypto, compression, SIMD, line and datagram framing, protocol upgrades,
   `@audited`, property tests, build options, workspaces, embedded files and WebAssembly.
-- [docs/llm.md](llm.md): a dense reference of the whole language, its rules and its error codes, with
-  Rust and Zig equivalents.
 - [docs/idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
 - [docs/spec.md](spec.md): the language specification, the source of truth.
 - [docs/std.md](std.md): the standard library, module by module.

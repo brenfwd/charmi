@@ -97,7 +97,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 ## More
 
-- [docs/llm.md](../llm.md): the whole language on one page, with Rust and Zig equivalents and every error code.
+- [Getting started](../getting-started.md): install, packages, dependencies, profiles, and a Rust-to-Charmi mapping.
 - [docs/idioms.md](../idioms.md): rules for idiomatic Charmi, each with a before and after.
 - [docs/std.md](../std.md): the standard library in detail, including what these pages leave out (RSA,
   ChaCha20-Poly1305, streaming compression, `std.arch` and run-time CPU dispatch, `std.pipe` layers).
