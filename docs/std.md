@@ -1753,7 +1753,7 @@ What the functions do (as Scudo, except where marked):
 | `valloc(n)` / `pvalloc(n)` | page-aligned (`pvalloc` rounds up to whole pages) |
 | `malloc_usable_size(p)` | the size asked (0 for NULL) |
 | `free(NULL)` | nothing |
-| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read) |
+| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read; a block whose slab was given back to the OS faults, D-2901) |
 
 **Threads.** Every call takes the lock of one of 16 heaps (a thread's own, chosen round
 robin at its first call; a block is freed into the heap it came from; a waiter parks

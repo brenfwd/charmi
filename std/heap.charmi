@@ -481,9 +481,13 @@ const SLAB_LIVE: usize = 24
 // class, prev, next (the live list, or the free list: both doubly linked),
 // base (a small block's slab), total (a large block's mapping size).
 pub(package) const HDR: usize = 64
+const B_SIZE: usize = 8
+const B_ALIGN: usize = 16
+const B_CLASS: usize = 24  // the class, and the heap from bit 8
 const B_PREV: usize = 32
 const B_NEXT: usize = 40
 const B_BASE: usize = 48
+const B_TOTAL: usize = 56
 const MAGIC_LIVE: usize = 0x4c495645
 const MAGIC_FREE: usize = 0x46524545
 // A freed small block's bytes are overwritten with this (phase 7h, D-521):
@@ -722,12 +726,17 @@ unsafe fn settle(st: *mut GpaState, k: usize) void {
     // heap's lock.
     unsafe {
         lock_class(s +% G_PEAK_LOCK)
+        // Read without k's lock: only a bound for the stealing; what is
+        // left is read again under the lock below (a surplus stays as k's slack).
         let debt = 0usize -% sys.atomic_load(usize, word(k +% H_SLACK), sys.RELAXED)
         var got: usize = 0
         var j: usize = 0
         while j < GPA_STRIPES and got < debt and debt <= ISIZE_MAX {
             let other = s +% j *% STRIPE_REC
-            if other != k {
+            // A heap with no slack is skipped without its lock (its slack
+            // grows only by a free, which may come after this read anyway).
+            let seen = sys.atomic_load(usize, word(other +% H_SLACK), sys.RELAXED)
+            if other != k and seen != 0 and seen <= ISIZE_MAX {
                 lock_class(other)
                 let v = load(other +% H_SLACK)
                 if v != 0 and v <= ISIZE_MAX {
@@ -776,6 +785,9 @@ unsafe fn live_and_peak(cr: Credit) (usize, usize) {
 // The credit words of the Gpa state `st`.
 fn gpa_credit(st: *mut GpaState) Credit {
     comptime if GPA_STRIPES != PEAK_STRIPES { @compile_error("a Gpa heap per credit stripe") }
+    comptime if H_FREE + CLASSES * 8 > H_KEPT or H_SLACK + 8 > STRIPE_REC {
+        @compile_error("the heap record's words overlap")
+    }
     let s = state_at(st)
     Credit { first: s +% H_SLACK, step: STRIPE_REC, peak: s +% G_PEAK, lock: s +% G_PEAK_LOCK }
 }
@@ -944,8 +956,8 @@ unsafe fn large_block(st: *mut GpaState, backing: Allocator, size: usize, align:
             got = (addr_of(base), total)
         }
         let hdr = got.0 +% (room -% HDR)
-        store(hdr +% 48, got.0)
-        store(hdr +% 56, got.1)
+        store(hdr +% B_BASE, got.0)
+        store(hdr +% B_TOTAL, got.1)
         hdr
     }
 }
@@ -975,7 +987,7 @@ pub(package) unsafe fn gpa_alloc(
             }
             hdr = load(fl)
             list_unlink(fl, hdr)
-            store(hdr +% 56, 0)
+            store(hdr +% B_TOTAL, 0)
             let s = load(hdr +% B_BASE)
             let used = load(s +% SLAB_LIVE)
             // The heap's kept empty slab of the class is in use again.
@@ -989,9 +1001,9 @@ pub(package) unsafe fn gpa_alloc(
             }
         }
         store(hdr, MAGIC_LIVE)
-        store(hdr +% 8, size)
-        store(hdr +% 16, align)
-        store(hdr +% 24, c | (h << 8))
+        store(hdr +% B_SIZE, size)
+        store(hdr +% B_ALIGN, align)
+        store(hdr +% B_CLASS, c | (h << 8))
         // Link into the heap's live list.
         list_push(k +% H_LIVE_LIST, hdr)
         store(k +% H_LIVE, load(k +% H_LIVE) +% 1)
@@ -1013,8 +1025,8 @@ unsafe fn live_header(st: *mut GpaState, p: *mut u8) usize {
     unsafe {
         if a < HDR or
             load(a -% HDR) != MAGIC_LIVE or
-            (load(a -% HDR +% 24) & 255) > LARGE or
-            (load(a -% HDR +% 24) >> 8) >= GPA_STRIPES {
+            (load(a -% HDR +% B_CLASS) & 255) > LARGE or
+            (load(a -% HDR +% B_CLASS) >> 8) >= GPA_STRIPES {
             bad_free(st)
             return 0
         }
@@ -1030,7 +1042,7 @@ pub(package) unsafe fn gpa_block(p: *mut u8) ?(usize, usize) {
     // SAFETY: the caller's guarantee (see above).
     unsafe {
         if a < HDR or load(a -% HDR) != MAGIC_LIVE { return None }
-        Some((load((a -% HDR) +% 8), load((a -% HDR) +% 16)))
+        Some((load((a -% HDR) +% B_SIZE), load((a -% HDR) +% B_ALIGN)))
     }
 }
 
@@ -1040,7 +1052,7 @@ pub(package) unsafe fn gpa_free(st: *mut GpaState, backing: Allocator, p: *mut u
     unsafe {
         let hdr = live_header(st, p)
         if hdr == 0 { return }
-        let w = load(hdr +% 24)
+        let w = load(hdr +% B_CLASS)
         let c = w & 255
         let k = state_at(st) +% (w >> 8) *% STRIPE_REC
         lock_class(k)
@@ -1050,7 +1062,7 @@ pub(package) unsafe fn gpa_free(st: *mut GpaState, backing: Allocator, p: *mut u
             bad_free(st)
             return
         }
-        let size = load(hdr +% 8)
+        let size = load(hdr +% B_SIZE)
         list_unlink(k +% H_LIVE_LIST, hdr)
         store(k +% H_LIVE, load(k +% H_LIVE) -% 1)
         store(hdr, MAGIC_FREE)
@@ -1060,11 +1072,11 @@ pub(package) unsafe fn gpa_free(st: *mut GpaState, backing: Allocator, p: *mut u
             set_raw(ptr_at(hdr +% HDR), POISON, size)
             free_small(st, backing, k, c, hdr)
         } else {
-            let align = load(hdr +% 16)
+            let align = load(hdr +% B_ALIGN)
             var room = align
             if room < HDR { room = HDR }
-            let base = load(hdr +% 48)
-            let total = load(hdr +% 56)
+            let base = load(hdr +% B_BASE)
+            let total = load(hdr +% B_TOTAL)
             var kept = false
             if room == HDR {
                 let cl = state_at(st) +% G_CACHE_LOCK
@@ -1119,15 +1131,15 @@ pub(package) unsafe fn gpa_resize(
     unsafe {
         let hdr = live_header(st, p)
         if hdr == 0 { return false }
-        let c = load(hdr +% 24) & 255
-        let k = state_at(st) +% (load(hdr +% 24) >> 8) *% STRIPE_REC
+        let c = load(hdr +% B_CLASS) & 255
+        let k = state_at(st) +% (load(hdr +% B_CLASS) >> 8) *% STRIPE_REC
         lock_class(k)
         if load(hdr) != MAGIC_LIVE {
             unlock_class(k)
             bad_free(st)
             return false
         }
-        let old = load(hdr +% 8)
+        let old = load(hdr +% B_SIZE)
         if c < CLASSES {
             if new_size > class_size(c) {
                 unlock_class(k)
@@ -1136,18 +1148,23 @@ pub(package) unsafe fn gpa_resize(
             // A shrunk tail is poisoned now (`gpa_free` poisons the live bytes).
             if new_size < old { set_raw(ptr_at(hdr +% HDR +% new_size), POISON, old -% new_size) }
         } else {
-            let align = load(hdr +% 16)
+            let align = load(hdr +% B_ALIGN)
             var room = align
             if room < HDR { room = HDR }
             let total = new_size.checked_add(room) ?? 0
             if total == 0 or
-                not backing.resize_bytes(ptr_at(load(hdr +% 48)), load(hdr +% 56), total, room) {
+                not backing.resize_bytes(
+                    ptr_at(load(hdr +% B_BASE)),
+                    load(hdr +% B_TOTAL),
+                    total,
+                    room,
+                ) {
                 unlock_class(k)
                 return false
             }
-            store(hdr +% 56, total)
+            store(hdr +% B_TOTAL, total)
         }
-        store(hdr +% 8, new_size)
+        store(hdr +% B_SIZE, new_size)
         var covered = true
         if new_size >= old { covered = spend(k, new_size -% old) } else { give(k, old -% new_size) }
         unlock_class(k)
@@ -1273,23 +1290,23 @@ pub const Gpa = @satisfies(mem.RawAllocator) linear struct {
             var c: usize = 0
             while c < GPA_STRIPES {
                 let k = s +% c *% STRIPE_REC
-                var h = load(k +% 8)
+                var h = load(k +% H_LIVE_LIST)
                 while h != 0 {
-                    let next = load(h +% 40)
+                    let next = load(h +% B_NEXT)
                     leaks.allocations = leaks.allocations +% 1
-                    leaks.bytes = leaks.bytes +% load(h +% 8)
-                    if (load(h +% 24) & 255) == LARGE {
-                        let align = load(h +% 16)
+                    leaks.bytes = leaks.bytes +% load(h +% B_SIZE)
+                    if (load(h +% B_CLASS) & 255) == LARGE {
+                        let align = load(h +% B_ALIGN)
                         var room = align
                         if room < HDR { room = HDR }
-                        backing.free_bytes(ptr_at(load(h +% 48)), load(h +% 56), room)
+                        backing.free_bytes(ptr_at(load(h +% B_BASE)), load(h +% B_TOTAL), room)
                     }
                     h = next
                 }
-                var sl = load(k +% 16)
+                var sl = load(k +% H_SLABS)
                 while sl != 0 {
-                    let next = load(sl)
-                    backing.free_bytes(ptr_at(sl), load(sl +% 8), HDR)
+                    let next = load(sl +% SLAB_NEXT)
+                    backing.free_bytes(ptr_at(sl), load(sl +% SLAB_SIZE), HDR)
                     sl = next
                 }
                 c += 1
