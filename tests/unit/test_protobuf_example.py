@@ -117,6 +117,13 @@ BAD = [
      "x.proto:4:1: error: expected `;`, found `}`"),
     ('edition = "2023";\n',
      "x.proto:1:1: error: editions are not supported; use `syntax = \"proto3\";`"),
+    # a pool limit names the limit (it used to be a blank C011)
+    ('syntax = "proto3";\n' + "".join(f"message M{i} {{}}\n" for i in range(33)),
+     "schema too large: more than 32 messages"),
+    ('syntax = "proto3";\nmessage M {\n' + "".join(f"  int32 f{i} = {i + 1};\n" for i in range(129)) + "}\n",
+     "schema too large: more than 128 fields"),
+    ('syntax = "proto3";\nenum E {\n' + "".join(f"  V{i} = {i};\n" for i in range(65)) + "}\n",
+     "schema too large: more than 64 enum values"),
 ]
 
 

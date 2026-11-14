@@ -31,8 +31,9 @@ pub fn List(comptime T: type) type { collections.List(T) }
 pub fn Map(comptime K: type, comptime V: type) type { collections.Map(K, V) }
 pub fn Box(comptime T: type) type { mem.Box(T) }
 
-/// The module stem of a `.proto` file path (`"dir/timestamp.proto"` -> `"timestamp"`).
-pub fn stem_of(path: []u8) []u8 {
+/// The module stem of a `.proto` file path before identifier cleanup
+/// (`"dir/timestamp.proto"` -> `"timestamp"`).
+fn raw_stem(path: []u8) []u8 {
     var base = path
     for (i, c) in path.enumerate() {
         if c == b'/' or c == b'\\' {
@@ -45,9 +46,23 @@ pub fn stem_of(path: []u8) []u8 {
     base
 }
 
+const StemBuf = sc.BytePool(256)
+
+/// The module stem of a `.proto` file path as an identifier: `"dir/my-types.proto"` -> `"my_types"`
+/// (`-` and `.` become `_`).
+pub fn stem_of(path: []u8) Fail!StemBuf {
+    let base = raw_stem(path)
+    var out = StemBuf.init()
+    for c in base {
+        out.push(if c == b'-' or c == b'.' { b'_' } else { c })?
+    }
+    Ok(out)
+}
+
 fn load_one(s: &mut Schema, path: []u8, src: []u8) Fail!u32 {
     let p = s.add(path)?
-    let st = s.add(stem_of(path))?
+    let stem = stem_of(path)?
+    let st = s.add(stem.as_slice())?
     let file = s.add_file(sc.File {
         path: p,
         stem: st,
@@ -59,29 +74,47 @@ fn load_one(s: &mut Schema, path: []u8, src: []u8) Fail!u32 {
     Ok(file)
 }
 
+// The loaded file with exactly this path (imports bind by path, never by stem: `a/x.proto`
+// and `b/x.proto` are different files).
 fn find_loaded(s: &Schema, name: []u8) ?u32 {
-    let want_stem = stem_of(name)
     for (i, f) in s.files.as_slice().enumerate() {
-        if mem.eql(u8, s.get(f.path), name) or mem.eql(u8, s.get(f.stem), want_stem) {
-            return Some(i.truncate(u32))
-        }
+        if mem.eql(u8, s.get(f.path), name) { return Some(i.truncate(u32)) }
     }
     None
 }
 
 fn find_dep(deps: [][2][]u8, name: []u8) ?[2][]u8 {
-    let want_stem = stem_of(name)
     for d in deps {
-        if mem.eql(u8, d[0], name) or mem.eql(u8, stem_of(d[0]), want_stem) {
-            return Some(d)
-        }
+        if mem.eql(u8, d[0], name) { return Some(d) }
     }
     None
 }
 
+// Two files with one stem would both become the module `stem`.
+fn check_unique_stems(s: &mut Schema) Fail!void {
+    for a in 0..s.files.len() {
+        let fa = *(s.files.get(a) ?? break)
+        for b in 0..a {
+            let fb = *(s.files.get(b) ?? continue)
+            if mem.eql(u8, s.get(fa.stem), s.get(fb.stem)) {
+                let pos = sc.Pos { file: a.truncate(u32), line: 1, col: 1 }
+                return Err(s.fail_text(pos, "two files would both generate `", "", fa.stem, "`"))
+            }
+        }
+    }
+    Ok()
+}
+
 /// Parses `src` (named `path`) and any transitive imports from `deps`, then checks
-/// the schema; returns the root file id or sets `s.error` on failure.
+/// the schema; returns the root file id or sets `s.error` on failure.  A schema past the
+/// fixed pools' limits fails with a message naming the limit.
 pub fn validate(s: &mut Schema, path: []u8, src: []u8, deps: [][2][]u8) Fail!u32 {
+    let r = load_all(s, path, src, deps)
+    if r is Err(_) { s.fail_limit() }
+    r
+}
+
+fn load_all(s: &mut Schema, path: []u8, src: []u8, deps: [][2][]u8) Fail!u32 {
     let root = load_one(s, path, src)?
     var i: usize = 0
     while i < s.imports.len() {
@@ -102,6 +135,7 @@ pub fn validate(s: &mut Schema, path: []u8, src: []u8, deps: [][2][]u8) Fail!u32
         i = i +% 1
     }
     check.check(s)?
+    check_unique_stems(s)?
     Ok(root)
 }
 
@@ -206,6 +240,57 @@ test "bad .proto schemas report exact diagnostics" {
         testing.expect(validate(&mut s, "x.proto", c[0], &[]) is Err(.Invalid))?
         testing.expect_eq([]u8, c[1], s.error.as_slice())?
     }
+}
+
+test "stems are identifiers: `-` and `.` become `_`" {
+    testing.expect_eq([]u8, "my_types", stem_of("dir/my-types.proto")?.as_slice())?
+    testing.expect_eq([]u8, "a_b_c", stem_of("a.b-c.proto")?.as_slice())?
+    testing.expect_eq([]u8, "timestamp", stem_of("timestamp.proto")?.as_slice())?
+}
+
+test "imports bind by path, and two files with one stem are an error" {
+    // `other/x.proto` is not the already loaded root `x.proto`.
+    var s = Schema.init()
+    let root = "syntax = \"proto3\";\nimport \"other/x.proto\";\n"
+    let deps: [1][2][]u8 = [["other/x.proto", "syntax = \"proto3\";\nmessage Y {}\n"]]
+    testing.expect(validate(&mut s, "x.proto", root, &deps) is Err(.Invalid))?
+    testing.expect_eq(
+        []u8,
+        "other/x.proto:1:1: error: two files would both generate `x`",
+        s.error.as_slice(),
+    )?
+    // `a/x.proto` and `b/x.proto` are two files, and clash.
+    var t = Schema.init()
+    let both = "syntax = \"proto3\";\nimport \"a/x.proto\";\nimport \"b/x.proto\";\n"
+    let two: [2][2][]u8 = [
+        ["a/x.proto", "syntax = \"proto3\";\n"],
+        ["b/x.proto", "syntax = \"proto3\";\n"],
+    ]
+    testing.expect(validate(&mut t, "main.proto", both, &two) is Err(.Invalid))?
+    testing.expect_eq(
+        []u8,
+        "b/x.proto:1:1: error: two files would both generate `x`",
+        t.error.as_slice(),
+    )?
+}
+
+test "a schema past a pool limit names the limit" {
+    var s = Schema.init()
+    var src = sc.BytePool(2048).init()
+    src.extend_from_slice("syntax = \"proto3\";\n")?
+    var n: u32 = 0
+    while n < 33 {
+        src.extend_from_slice("message M")?
+        src.push_u32(n)?
+        src.extend_from_slice(" {}\n")?
+        n = n +% 1
+    }
+    testing.expect(validate(&mut s, "big.proto", src.as_slice(), &[]) is Err(.OutOfMemory))?
+    testing.expect_eq(
+        []u8,
+        "schema too large: more than 32 messages (split the schema or raise the MAX_* limits in protobuf's schema.charmi)",
+        s.error.as_slice(),
+    )?
 }
 
 schema(
