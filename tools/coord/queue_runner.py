@@ -38,6 +38,9 @@ import merge_queue
 BATCH = {"smoke": 8, "full": 4}  # lanes per batch, by the gate their changes need
 IDLE_SECONDS = 1800
 QUEUE_LANE = "queue"
+FIX_ROUNDS = 2  # a red batch is offered for repair this many times before it is bisected
+FIX_WAIT = int(os.environ.get("CHARMI_QUEUE_FIX_WAIT", "1500"))  # seconds to wait for each fix; 0: bisect at once
+FIX_POLL = 30
 GATE_CPU_WEIGHT = "10000"  # cgroup v2 maximum; lane scopes have 1000
 
 
@@ -210,6 +213,20 @@ class Steps:
         return self.sh("sh", os.path.join(self.worktree, "tools", "coord", "gatepush.sh"), "auto",
                        env={"LANE": QUEUE_LANE, "GATE_TESTS": tests, "CHARMI_GATE_LOG_DIR": self.log_dir}, timeout=14400)
 
+    def wait_for_fix(self, red: str) -> bool:
+        """Publish the red batch as origin/queue and wait for someone to push a fix on top of it.  (A remote
+        branch has nothing to watch, so this daemon looks every FIX_POLL seconds; agents use `./x wait` on the
+        queue's log instead.)"""
+        self.sh("git", "push", "-q", "-f", "origin", f"{red}:refs/heads/{QUEUE_LANE}", timeout=300)
+        deadline = time.monotonic() + FIX_WAIT
+        while time.monotonic() < deadline:
+            time.sleep(FIX_POLL)
+            git(self.worktree, "fetch", "-q", "origin", QUEUE_LANE)
+            tip = git(self.worktree, "rev-parse", f"origin/{QUEUE_LANE}").stdout.strip()
+            if tip != red and git(self.worktree, "merge-base", "--is-ancestor", red, tip).returncode == 0:
+                return True
+        return False
+
     def publish(self) -> None:
         """After a landing: the -O2 compiler of the new master for the agents (not fatal when it fails)."""
         script = os.path.join(self.worktree, "tools", "coord", "publish_o2.sh")
@@ -268,6 +285,30 @@ def first_bad(worktree: str, entries: list[Entry], check) -> Entry:
     return entries[lo - 1]
 
 
+def fix_forward(worktree: str, entries: list[Entry], steps: Steps, tests: str, out: str) -> tuple[bool, str]:
+    """A batch of several lanes whose gate is red is repaired where it stands instead of being taken apart: most
+    such failures are a few lines between two lanes (a duplicate error code, a stale expectation).  The merged
+    batch stays on origin/queue; whoever fixes it pushes commits on top, and the gate runs again.  False when
+    nobody did in time or FIX_ROUNDS fixes were not enough: the caller then bisects and bounces."""
+    lanes = " ".join(e.lane for e in entries)
+    for round_no in range(1, FIX_ROUNDS + 1):
+        red = git(worktree, "rev-parse", "HEAD").stdout.strip()
+        log(f"RED {lanes} at {red[:9]} (./x why {QUEUE_LANE}): {last_lines(out)}; fix {round_no} of {FIX_ROUNDS}: "
+            f"push commits on top of origin/{QUEUE_LANE} within {FIX_WAIT // 60} min")
+        if not steps.wait_for_fix(red):
+            log(f"NOFIX {lanes}: nothing was pushed on top of {red[:9]}; taking the batch apart")
+            return False, out
+        git(worktree, "fetch", "-q", "origin")
+        git(worktree, "reset", "-q", "--hard", f"origin/{QUEUE_LANE}")
+        log(f"FIXED {lanes}: gating {git(worktree, 'rev-parse', '--short', 'HEAD').stdout.strip()}")
+        ok, out = steps.cheap()
+        if ok:
+            ok, out = steps.gate_and_push(tests)
+        if ok:
+            return True, out
+    return False, out
+
+
 def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[Entry], list[Entry]]:
     """Land what can land of `entries`; returns (landed, bounced)."""
     bounced: list[Entry] = []
@@ -311,6 +352,8 @@ def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[E
         if ok:
             ok, out = steps.gate_and_push(tests)
             stage, check = "gate", (lambda t=tests: steps.gate_only(t))
+            if not ok and len(remaining) > 1 and FIX_WAIT > 0:
+                ok, out = fix_forward(worktree, remaining, steps, tests, out)
         if ok:
             head = git(worktree, "rev-parse", "--short", "HEAD").stdout.strip()
             for e in remaining:

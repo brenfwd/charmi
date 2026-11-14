@@ -157,10 +157,15 @@ wait for a wave:
 - **One runner lands batches of up to four**, oldest first, in its own worktree (`charmi-queue`): `--no-ff` merge
   per lane, `./x preflight` (with the lint tests), regen, the ordinary gate (smoke or full by the changed paths),
   push, fast-forward of the main checkout.  `./x queue add` starts it; it exits when idle.
-- **A lane that conflicts or fails is BOUNCED alone** with the reason (cheap checks are bisected in seconds, a
-  failed gate by re-gating halves); a lane built on it is bounced too; the rest land.  A bounced lane gets a short
-  fixer agent with the reason and `./x why queue`, then `./x queue add` again.
-- **You watch one file:** `./x wait --new ~/.local/share/charmi-coord/queue/log -k 'LANDED|BOUNCED'` in the
+- **A red gate is fixed forward first.**  On `RED <lanes> at <sha> ... fix N of 2`, the merged batch is
+  `origin/queue`: give a short fixer agent the line and `./x why queue`; it works in a worktree of `origin/queue`,
+  commits the fix and pushes it on top (`git push origin HEAD:queue`, never a force push).  The runner sees the
+  push, gates again and lands the whole batch with the fix.  No push in 25 minutes, or two fixes that did not
+  help: the batch is taken apart.
+- **A lane that conflicts, breaks the cheap checks or survives no fix is BOUNCED alone** with the reason (found by
+  bisection); a lane built on it is bounced too; the rest land.  A bounced lane gets a short fixer agent with the
+  reason, then `./x queue add` again.
+- **You watch one file:** `./x wait --new ~/.local/share/charmi-coord/queue/log -k 'LANDED|BOUNCED|RED'` in the
   background, re-armed after each event; `./x queue list` shows the runner, the pending lanes and the last events.
   Log each LANDED/BOUNCED in `waves.txt` as before.
 - **Only the queue pushes master.**  Do not merge, gate or push an integration branch by hand, and do not land

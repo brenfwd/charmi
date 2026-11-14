@@ -64,7 +64,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **Before the gate, only the cheap checks**: `./x preflight`, `./x regen` if goldens changed, `./x test <your
   tests>`.  Not `./ci.sh --quick` (the gate runs it), not an `-O2` HEAD build.
 - **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`: the merge queue
-  lands it in the next batch of up to four lanes, or bounces it with the reason (`./x queue list`).  There are no
+  lands it in the next batch (a red batch is fixed on `origin/queue`), or bounces it with the reason (`./x queue list`).  There are no
   waves and no integration branches.  Never amend or edit a branch that is in the queue.
 - **Kill only processes you started.**  Never `pkill -f`; never a gate you do not own.
 - **Always push** after a commit (`git push -u origin <branch>`; retry with backoff).

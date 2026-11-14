@@ -57,6 +57,17 @@ class FakeSteps:
     def publish(self):
         self.calls.append("publish")
 
+    fixes = ()  # what the fixer does in each round: a function, or None for "nobody came"
+
+    def wait_for_fix(self, red):
+        self.calls.append("wait")
+        fix, self.fixes = (self.fixes[0] if self.fixes else None), self.fixes[1:]
+        if fix is None:
+            return False
+        fix()
+        git(self.worktree, "push", "-q", "-f", "origin", "HEAD:refs/heads/queue")
+        return True
+
     def gate_and_push(self, tests):
         ok, out = self.gate_only(tests)
         self.tests = tests
@@ -173,8 +184,39 @@ class QueueTest(unittest.TestCase):
         landed, bounced = self.run_queue()
         self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a", "b"], ["c"]))
         self.assertIn(" BOUNCED c: gate failed", self.events())
+        self.assertIn(" NOFIX a b c: nothing was pushed", self.events())
         self.assertFalse(self.on_master("gate-bad"))
         self.assertTrue(self.on_master("b.txt"))
+
+    def remove_from_batch(self, name):
+        git(self.worktree, "rm", "-q", name)
+        git(self.worktree, "commit", "-q", "-m", f"fix: remove {name}")
+
+    def test_a_red_batch_that_is_fixed_on_the_queue_branch_lands_whole_with_the_fix(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("c", "gate-bad", "x")
+        self.add("a")
+        self.add("c")
+        self.steps.fixes = (lambda: self.remove_from_batch("gate-bad"),)
+        landed, bounced = self.run_queue()
+        self.assertEqual(([e.lane for e in landed], bounced), (["a", "c"], []))
+        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate", "wait", "cheap", "gate"])
+        self.assertTrue(self.on_master("a.txt"))
+        self.assertFalse(self.on_master("gate-bad"))
+        self.assertRegex(self.events(), r" RED a c at [0-9a-f]{9} .*fix 1 of 2: push commits on top of origin/queue")
+        self.assertIn(" FIXED a c: gating ", self.events())
+
+    def test_after_two_fixes_that_do_not_help_the_batch_is_taken_apart(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("c", "gate-bad", "x")
+        self.add("a")
+        self.add("c")
+        self.steps.fixes = (lambda: self.remove_from_batch("a.txt"), lambda: self.remove_from_batch("base.txt"))
+        landed, bounced = self.run_queue()
+        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a"], ["c"]))
+        self.assertEqual(self.steps.calls.count("wait"), 2)
+        self.assertTrue(self.on_master("a.txt"))  # the fixes that did not help are not landed
+        self.assertTrue(self.on_master("base.txt"))
 
     def test_a_lane_built_on_a_bounced_lane_is_bounced_with_it(self):
         self.commit("a", "gate-bad", "x")
