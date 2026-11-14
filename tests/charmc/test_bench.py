@@ -253,6 +253,20 @@ class TestBench(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("no tests found\ntest result: ok. 0 passed; 0 failed; 0 filtered out\n", r.stdout)
 
+    def test_test_with_only_benches_names_charmi_bench(self) -> None:
+        # BN1 (D-2701): sema leaves the benches out of `charmi test`, but counts them; the second run is a
+        # build cache hit, which must still know them.
+        d = self.package_without_blocks("onlybench")
+        with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write(MAIN.replace(MAIN[MAIN.index('test "sum adds"'):MAIN.index('bench "sum"')], ""))
+        note = "note: 2 `bench` blocks are not run by `charmi test`: `charmi bench` runs them\n"
+        for run in ("compiled", "cached"):
+            r = self.run_cmd("test", cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("no tests found\ntest result: ok. 0 passed; 0 failed; 0 filtered out\n" + note, r.stdout, run)
+        r = self.run_cmd("test", "--list", cwd=d)
+        self.assertNotIn("bench", r.stdout)
+
     def test_fmt(self) -> None:
         d = os.path.join(self.tmp, "fmt")
         os.makedirs(d, exist_ok=True)

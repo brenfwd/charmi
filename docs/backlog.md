@@ -652,11 +652,6 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   changed)` needs the walk to keep per-file hashes (a map of up to 20000 paths per walk, a redesign of the
   fingerprint); not a bug.
 
-### `charmi bench` follow-ups (phase 12i unit 2, 2026-11-11; D-2069..D-2071)
-
-- **`charmi test` on a package whose only blocks are benches** prints `0 passed`; a line naming `charmi bench`
-  would help.  Needs sema to count the benches it skipped into the test list (small); not a bug.
-
 ## std.pipe friction from the Minecraft migration (11y unit 7 ergonomics review, D-1894)
 - A `pipe.Error` has no short name / kind: `fault().why` and a match over `Reject` is 20 lines in each of conn.charmi (`link_name`) and the bot.  Wanted: `Error.kind()` or a name method.
 - Every socket send repeats `consume_all_output`, `write`, a drain loop over `output()`; wanted a `send(writer)` that keeps an offset for retries (the server needs the offset for its `broken` flag and `check(w)` between waits).
