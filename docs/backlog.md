@@ -353,6 +353,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   call" also inside a closure, where it needs a capture too, and its span is the whole `fmt(..)` call, not `w$`;
   `io.println(out, ..)` with `out` not a reference names the macro's expansion in its T001; `u.eq("abc")` with
   `u: Str` is T001 (`&Str` vs `&[3]u8`: a literal argument is not read as a `Str`).
+- **By-value match of a linear option tested with a literal** (D-3288 review): `match o { Some("x") => .., Some(s) =>
+  s.deinit(), None => .. }` with `o: ?String` by value is L006 "linear temporary .. is discarded" at `"x"` (sound: that
+  arm drops the `String`, as `Some(_)` does); the help should say to match `&o` or bind the part.
 - **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
   resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
   `out.println(fmt("x = {}", x))`.  (`String` as an `io.Writer`, so `io.print(&mut s, ..)` appends: done, D-3280.)
