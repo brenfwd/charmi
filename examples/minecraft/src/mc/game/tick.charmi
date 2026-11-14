@@ -81,8 +81,8 @@ pub const CHUNKS_PER_TICK: usize = 16
 pub const REACH: f64 = 6.0
 /// A move longer than this teleports the player back.
 pub const MAX_MOVE: f64 = 100.0
-/// An entity move longer than this (in any axis) is a Teleport Entity.
-pub const DELTA_LIMIT: f64 = 8.0
+/// An entity move of 8 blocks or more in any axis (past an `i16` of
+/// 1/4096 blocks) is a Teleport Entity; a shorter one a delta.
 /// How long the stop path waits for the fibers' `Left` messages.
 pub const STOP_WAIT_MS: u64 = 10000
 /// The spawn point: on the grass of the flat world.
@@ -105,10 +105,12 @@ pub const Stats = struct {
     /// Ticks skipped because the thread fell more than 10 behind.
     pub overruns: u64,
     pub joined: u64,
-    /// Payloads encoded once for several players, and the copies made (one
-    /// per broadcast into its shared payload, D-1791).
+    /// Payloads encoded once and shared by their recipients (D-1791; the
+    /// encoded bytes themselves, not a copy, since D-2910).
     pub broadcasts: u64,
-    pub copies: u64,
+    /// Chunk Data payloads handed to a player from another player's queue
+    /// instead of encoded again (decisions D-2910).
+    pub chunks_shared: u64,
     /// Batches handed back by a full inbox (merged into the next).
     pub handed_back: u64,
     /// Saves that wrote something (autosaves and the one at stop).
@@ -299,6 +301,8 @@ pub const Outbox = linear struct {
     out: List(Out),
     pub stats: Stats,
     alloc: Allocator,
+    // the Chunk Data payloads some queue still holds (`chunk`)
+    chunks: List(SentChunk),
 
     pub fn init(alloc: Allocator) Outbox {
         Outbox {
@@ -308,11 +312,12 @@ pub const Outbox = linear struct {
                 overruns: 0,
                 joined: 0,
                 broadcasts: 0,
-                copies: 0,
+                chunks_shared: 0,
                 handed_back: 0,
                 saves: 0,
             },
             alloc: alloc,
+            chunks: List(SentChunk).init(alloc),
         }
     }
 
@@ -337,13 +342,63 @@ pub const Outbox = linear struct {
         }
     }
 
-    // One copy of `bytes` in a shared payload, for `push_payload` to hand a
-    // handle of to each recipient (decisions D-1791); None when out of memory.
-    fn share(self: &mut Self, bytes: &List(u8)) ?Payload {
-        let Ok(c) = List(u8).from_slice(self.alloc, bytes.as_slice()) else { return None }
-        let Ok(p) = Payload.new(self.alloc, c) else { return None }
-        self.stats.copies = self.stats.copies +% 1
+    // `bytes` as a shared payload, for `push_payload` to hand a handle of
+    // to each recipient (decisions D-1791; no copy since D-2910); None when
+    // out of memory.
+    fn share(self: &Self, bytes: List(u8)) ?Payload { Payload.new(self.alloc, bytes).ok() }
+
+    // A handle of chunk `k`'s Chunk Data payload if a queue still holds
+    // one: players joining together share their chunks.
+    fn kept_chunk(self: &mut Self, k: u64) ?Payload {
+        for c in self.chunks.as_slice() {
+            if c.key == k {
+                self.stats.chunks_shared = self.stats.chunks_shared +% 1
+                return Some(c.bytes.clone())
+            }
+        }
+        None
+    }
+
+    // `bytes`, chunk `k`'s new Chunk Data payload, shared and kept for the
+    // next player (None: out of memory).
+    fn keep_chunk(self: &mut Self, k: u64, bytes: List(u8)) ?Payload {
+        let Ok(p) = Payload.new(self.alloc, bytes) else { return None }
+        let _ = self.chunks.try_push(SentChunk { key: k, bytes: p.clone() }).or_dispose()
         Some(p)
+    }
+
+    // Drops the kept Chunk Data payloads no queue holds any more (the kept
+    // handle is the last one), and chunk `changed`'s (a block changed in
+    // it: the next player gets a new encoding).
+    fn forget_chunks(self: &mut Self, changed: ?u64) void {
+        let old = mem.replace(&mut self.chunks, List(SentChunk).init(self.alloc))
+        let empty = for c in old.drain() {
+            if c.bytes.count() > 1 and changed != Some(c.key) {
+                let _ = self.chunks.try_push(c).or_dispose()
+            } else {
+                c.deinit()
+            }
+        }
+        empty.free_empty()
+    }
+
+    fn deinit(self: Self) void {
+        let Outbox { out, stats: _, alloc: _, chunks } = self
+        out.deinit()
+        chunks.deinit()
+    }
+}
+
+// A Chunk Data payload kept for the next player streamed the same chunk.
+const SentChunk = linear struct {
+    key: u64,
+    bytes: Payload,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let SentChunk { key: _, bytes } = self
+        bytes.deinit()
     }
 }
 
@@ -386,8 +441,7 @@ pub const Game = linear struct {
         } = self
         world.deinit()
         players.deinit()
-        let Outbox { out, stats: _, alloc: _ } = outbox
-        out.deinit()
+        outbox.deinit()
         kicks.deinit()
     }
 
@@ -403,7 +457,7 @@ pub const Game = linear struct {
 
     // Shares `bytes` with every ready player (but `except`) that sees the
     // entity `entity` (any entity: None).
-    fn to_viewers(self: &mut Self, bytes: &List(u8), entity: ?EntityId, except: ?EntityId) void {
+    fn to_viewers(self: &mut Self, bytes: List(u8), entity: ?EntityId, except: ?EntityId) void {
         self.outbox.stats.broadcasts = self.outbox.stats.broadcasts +% 1
         let Some(shared) = self.outbox.share(bytes) else { return }
         for p in self.players.as_slice() {
@@ -577,8 +631,7 @@ pub const Game = linear struct {
         }
         others.deinit()
         if self.info_update(entity) is Some(one) {
-            self.to_viewers(&one, None, Some(entity))
-            one.deinit()
+            self.to_viewers(one, None, Some(entity))
         }
         var slots: [46]Slot = [Slot.empty()] ** 46
         for k in 0usize..9usize { slots[36 + k] = Slot.of(version.HOTBAR[k], 64) }
@@ -661,8 +714,7 @@ pub const Game = linear struct {
             self.alloc,
         ) {
             Ok(b) => {
-                self.to_viewers(&b, Some(entity), None)
-                b.deinit()
+                self.to_viewers(b, Some(entity), None)
             },
             Err(_) => {},
         }
@@ -675,8 +727,7 @@ pub const Game = linear struct {
             self.alloc,
         ) {
             Ok(b) => {
-                self.to_viewers(&b, None, None)
-                b.deinit()
+                self.to_viewers(b, None, None)
             },
             Err(_) => {},
         }
@@ -880,20 +931,27 @@ pub const Game = linear struct {
         self.outbox.emit(id, play.ChunkBatchStart, &play.ChunkBatchStart.new())
         var sent: i32 = 0
         for k in want.as_slice() {
-            var b = wire.Out.init(self.alloc)
-            match self.world.encode_chunk(world.key_x(k), world.key_z(k), &mut b) {
-                Ok(_) => {
-                    self.outbox.push(id, b.into_list())
-                    sent = sent +% 1
-                    if self.players.get_mut(i) is Some(p) {
-                        let _ = p.loaded.insert(k)
-                    }
-                },
-                Err(_) => b.deinit(),
+            if self.chunk_payload(k) is Some(bytes) {
+                self.outbox.push_payload(id, bytes)
+                sent = sent +% 1
+                if self.players.get_mut(i) is Some(p) {
+                    let _ = p.loaded.insert(k)
+                }
             }
         }
         want.deinit()
         self.outbox.emit(id, play.ChunkBatchFinished, &play.ChunkBatchFinished { size: sent })
+    }
+
+    // Chunk `k`'s Chunk Data payload: a kept one, else a new encoding.
+    fn chunk_payload(self: &mut Self, k: u64) ?Payload {
+        if self.outbox.kept_chunk(k) is Some(p) { return Some(p) }
+        var b = wire.Out.init(self.alloc)
+        if self.world.encode_chunk(world.key_x(k), world.key_z(k), &mut b).is_err() {
+            b.deinit()
+            return None
+        }
+        self.outbox.keep_chunk(k, b.into_list())
     }
 
     fn chat(self: &mut Self, i: usize, text: []u8) void {
@@ -906,8 +964,7 @@ pub const Game = linear struct {
             None => false,
         }
         if ok and chat_packet(line.as_slice(), self.alloc) is Ok(b) {
-            self.to_viewers(&b, None, None)
-            b.deinit()
+            self.to_viewers(b, None, None)
         }
         line.deinit()
     }
@@ -946,17 +1003,14 @@ pub const Game = linear struct {
         }
         self.outbox.stats.broadcasts = self.outbox.stats.broadcasts +% 1
         let k = world.chunk_key(world.chunk_of(x), world.chunk_of(z))
-        let Some(shared) = self.outbox.share(&b) else {
-            b.deinit()
-            return
-        }
+        self.outbox.forget_chunks(Some(k))
+        let Some(shared) = self.outbox.share(b) else { return }
         for p in self.players.as_slice() {
             if p.ready and not p.kicked and p.loaded.contains(&k) {
                 self.outbox.push_payload(p.id, shared.clone())
             }
         }
         shared.deinit()
-        b.deinit()
     }
 
     fn in_world(y: i32) bool { y >= version.MIN_Y and y < version.MIN_Y + version.HEIGHT }
@@ -1081,12 +1135,10 @@ pub const Game = linear struct {
             }
             if step is Some((entity, a, b)) {
                 if a is Some(x) {
-                    self.to_viewers(&x, Some(entity), Some(entity))
-                    x.deinit()
+                    self.to_viewers(x, Some(entity), Some(entity))
                 }
                 if b is Some(x) {
-                    self.to_viewers(&x, Some(entity), Some(entity))
-                    x.deinit()
+                    self.to_viewers(x, Some(entity), Some(entity))
                 }
             }
             i = i +% 1
@@ -1218,6 +1270,7 @@ pub const Game = linear struct {
         kicks.deinit()
         let rest = mem.replace(&mut self.kicks, keep)
         rest.deinit()
+        self.outbox.forget_chunks(None)
         if self.outbox.out.len() == 0 { return }
         let batch = mem.replace(&mut self.outbox.out, List(Out).init(self.alloc))
         match net.try_send(ToNet.Batch(batch)) {
@@ -1272,10 +1325,32 @@ fn move_packets(p: &mut Player, alloc: Allocator) ?(EntityId, ?List(u8), ?List(u
     let dx = fx -% p.sent_x
     let dy = fy -% p.sent_y
     let dz = fz -% p.sent_z
-    let lim = fixed(DELTA_LIMIT)
-    let far = abs64(dx) >= abs64(lim) or abs64(dy) >= abs64(lim) or abs64(dz) >= abs64(lim)
+    // within 8 blocks on every axis, the move fits the deltas' `i16`s
+    let delta: ?(i16, i16, i16) = if i16.try_from(dx) is Some(x) and
+        i16.try_from(dy) is Some(y) and
+        i16.try_from(dz) is Some(z) {
+        Some((x, y, z))
+    } else {
+        None
+    }
     let id = p.entity.raw()
-    let first: ?List(u8) = if far {
+    let first: ?List(u8) = if delta is Some((x, y, z)) {
+        if turned {
+            let t = play.EntityPositionRotation {
+                id: id,
+                dx: x,
+                dy: y,
+                dz: z,
+                yaw: yaw,
+                pitch: pitch,
+                on_ground: p.on_ground,
+            }
+            encode(play.EntityPositionRotation, &t, alloc).ok()
+        } else {
+            let t = play.EntityPosition { id: id, dx: x, dy: y, dz: z, on_ground: p.on_ground }
+            encode(play.EntityPosition, &t, alloc).ok()
+        }
+    } else {
         let t = play.TeleportEntity {
             id: id,
             x: p.x,
@@ -1285,36 +1360,7 @@ fn move_packets(p: &mut Player, alloc: Allocator) ?(EntityId, ?List(u8), ?List(u
             pitch: pitch,
             on_ground: p.on_ground,
         }
-        match encode(play.TeleportEntity, &t, alloc) {
-            Ok(b) => Some(b),
-            Err(_) => None,
-        }
-    } else if turned {
-        let t = play.EntityPositionRotation {
-            id: id,
-            dx: (i16.try_from(dx) ?? 0),
-            dy: (i16.try_from(dy) ?? 0),
-            dz: (i16.try_from(dz) ?? 0),
-            yaw: yaw,
-            pitch: pitch,
-            on_ground: p.on_ground,
-        }
-        match encode(play.EntityPositionRotation, &t, alloc) {
-            Ok(b) => Some(b),
-            Err(_) => None,
-        }
-    } else {
-        let t = play.EntityPosition {
-            id: id,
-            dx: (i16.try_from(dx) ?? 0),
-            dy: (i16.try_from(dy) ?? 0),
-            dz: (i16.try_from(dz) ?? 0),
-            on_ground: p.on_ground,
-        }
-        match encode(play.EntityPosition, &t, alloc) {
-            Ok(b) => Some(b),
-            Err(_) => None,
-        }
+        encode(play.TeleportEntity, &t, alloc).ok()
     }
     let head: ?List(u8) = if yaw != p.sent_yaw {
         match encode(play.HeadRotation, &play.HeadRotation { id: id, yaw: yaw }, alloc) {
@@ -1571,17 +1617,38 @@ test "a broadcast is encoded once and shared by its recipients" (env: Env) {
     let _ = joined(&mut g, "Cid", 2, env.clock())?
     clear_out(&mut g)
     let b0 = g.outbox.stats.broadcasts
-    let c0 = g.outbox.stats.copies
     var text = List(u8).init(alloc)
     errdefer text.deinit()
     text.extend_from_slice("hi")?
     let _ = g.handle(ToTick.Packet(a, PlayIn.Chat(text)), env.clock())
     testing.expect_eq(u64, b0 +% 1, g.outbox.stats.broadcasts)?
-    testing.expect_eq(u64, c0 +% 1, g.outbox.stats.copies)?
     testing.expect_eq(usize, 3, g.pending())?
     // a command is answered to its sender only
     let _ = g.handle(ToTick.Packet(a, PlayIn.Command), env.clock())
     testing.expect_eq(usize, 4, g.pending())?
+    g.deinit()
+    env.finish()
+}
+
+test "chunks streamed to players joining together are encoded once" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var g = Game.init(alloc, test_settings())
+    errdefer g.deinit()
+    let _ = joined(&mut g, "Ann", 0, env.clock())?
+    let kept = g.outbox.chunks.len()
+    testing.expect(kept > 0 and g.outbox.stats.chunks_shared == 0)?
+    // Bob's chunks are Ann's payloads, still in her queue
+    let _ = joined(&mut g, "Bob", 1, env.clock())?
+    testing.expect(g.outbox.stats.chunks_shared > 0)?
+    testing.expect_eq(usize, kept, g.outbox.chunks.len())?
+    // a block change drops its chunk's payload (the next player gets a new one)
+    g.block_changed(0, -61, 0, version.STATE_STONE)
+    testing.expect_eq(usize, kept -% 1, g.outbox.chunks.len())?
+    // once no queue holds them, none is kept
+    clear_out(&mut g)
+    g.outbox.forget_chunks(None)
+    testing.expect_eq(usize, 0, g.outbox.chunks.len())?
     g.deinit()
     env.finish()
 }
