@@ -9,6 +9,15 @@ import std.io
 
 fn twice(f: fn(i32) i32, x: i32) i32 { f(f(x)) }
 
+// `F: fn(&u32) bool` is a bound: `pred` may be a capturing closure, and its types come from the bound.
+fn count_if(xs: []u32, comptime F: fn(&u32) bool, pred: F) usize {
+    var n: usize = 0
+    for x in xs {
+        if pred(&x) { n = n +% 1 }
+    }
+    n
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -31,6 +40,8 @@ pub fn main(env: Env) !void {
     let limit: u32 = 4
     let big = xs.find(fn |limit| (x: &u32) bool { *x > limit })  // the first element over 4
     io.println(&mut out, "sorted first {}, found {}", *(xs.first() ?? &0), *(big ?? &0))?
+    let over = count_if(xs.as_slice(), fn |limit| (x) { *x > limit })  // `x: &u32` from the bound
+    io.println(&mut out, "over the limit: {}", over)?
     Ok()
 }
 ```
@@ -41,9 +52,12 @@ twice inc: 7
 inline: 18
 add_step: 11, calls: 2
 sorted first 9, found 9
+over the limit: 2
 ```
 
 - Where the expected type is known (a `fn(i32) i32` parameter), parameter and result types can be left out.
+- A generic function taking a closure that may capture declares its type with a bound, `comptime F: fn(&u32)
+  bool, pred: F`; the call leaves `F` out and the closure's types come from the bound.
 - A closure with a `&mut` capture must be a `var`, because calling it changes it.
 - `sort_by` takes `fn (a, b) bool` that returns true when `a` comes first; `a` and `b` are references.
 - A closure without captures is an ordinary `fn` value and can be stored or returned.
