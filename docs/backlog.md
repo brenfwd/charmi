@@ -185,9 +185,6 @@ consuming method on a field behind a `&mut` and the L005 help for assigning over
 ### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
 
 - `Ok(..)` as a match arm's value needs a type annotation (same as 11f review (h)).
-- `f(ck, g(ck).x)` with `f` taking `&mut` is B001: two-phase borrows (D-048) cover receivers only, not a `&mut`
-  argument followed by a shared read of the same place; the read must move to a `let` first (seen 2026-11-09 in
-  sema.generics `precheck_binds`).
 - Arenas moved into a `Checker` and back (8zb item 5, 2026-11-09): `mem.replace(T, &mut x, T.init(alloc))` pairs remain in
   driver.charmi (15), fmt.charmi (9), macros.charmi (8), lsp (6): each moves an owned arena (Diagnostics, Ast,
   TokenArena, Resolve) into a struct that owns it for the phase and takes it back, because a struct cannot hold a `&mut`
@@ -430,12 +427,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `FnBuilder` is N002 "`i64` is a built-in type and cannot be redefined", although `fb.i64(0)` (the slice's target
   spelling, like Cranelift's `ins().iconst(types::I64, 0)`) is unambiguous after a `.`; charmc spells it
   `fb.const_i64(0)`.  Repro: any struct with `fn i64(self: &Self) i64 { 0 }`.
-- **Reading a Copy field of a base passed `&mut` in the same call is B001** (borrow checker, two-phase borrows):
-  `global_or_declare(fb.g, "environ", fb.g.ptr_type)` and `message_with(fb.g, .., wasi_stack_size(fb.g.opts.main_stack), ..)`
-  (charmc/src/codegen.charmi `gen_main_wasi`, `gen_main`, `protect_relro`: 4 sites) need the field in a `let` first,
-  while `fb.store_i64(thread_stack_size(fb.g.opts.main_stack), size)` (a method receiver) is accepted.  Rust evaluates
-  the arguments before activating the `&mut` (two-phase borrows).  Repro: `fn f(a: &mut S, n: i64) {}` called as
-  `f(x.s, x.s.n)` with `x.s: &mut S`.
 - **No default arguments** (11x): `fb.binop(op, l, r, "")`, `fb.ptr_to_i64(v, "")`, `fb.load_i64(p, "")` pass an empty
   IR name at nearly every call (FnBuilder could grow `_named` variants, which is the copy-a-variant pattern the
   conventions forbid).
@@ -509,12 +500,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   Still open: `mem.index_of`'s result `< s.len` (needs a fact on an `Option` payload from a loop function; either an
   attribute std puts on the function, which needs a seed link before std may use it, or a summary of the callee's body).
 - A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check.
-- `xs[xs.len() - 1] = v` and `xs[f(&xs)] = v` on a `List` are B001: `xs[i] = v` is `xs.as_mut_slice()[i]`, and
-  the `&mut xs` borrow is taken before the index is evaluated (no two-phase borrow for it).  Bind the index first
-  (`let last = xs.len() - 1`).  Correctness review of 11n.
-- A `&mut self` method on a `List` element (`rows[i].push(x)`) borrows the element through `as_slice()` (shared),
-  so it is rejected; only assignment targets and `&mut` operands select `as_mut_slice()`.  Workaround:
-  `rows.as_mut_slice()[i].push(x)`.  Wanted: method receivers that need `&mut` mark the index (11n follow-up).
 
 - 11s (D-1782, user decision default), `sort_by` with a capturing closure: a closure passed for a `comptime F: type`
   parameter gets no expected `fn` type (T064 for `fn (a, b) {..}`), so 11s kept `sort_by(fn(&T, &T) bool)` and added
