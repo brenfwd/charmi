@@ -21,7 +21,7 @@ harness does not load skills by itself, read the file.
 
 ## Context budget (mandatory)
 
-An agent's cost is turns x context size: every turn re-reads the whole conversation (measured: 99.9% of input).
+An agent's cost is turns x context size: every turn re-reads the whole conversation (measured: 97% of input tokens are re-reads).
 
 - **Locate, then read a range.**  `./x map`, `./x outline FILE`, `./x sym NAME`, `./x doc NAME [heading]`,
   `./x d D-NNNN`.  Never `cat` or page through a whole source file, doc, checklist or log; never read
@@ -30,6 +30,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   `./x q -- <command>`: full output in `build/q/*.log`, only status and failure lines printed.  Never re-run a
   command to see another part of its output; grep the log.
 - **Fewer turns.**  Batch independent commands and lookups into one call; chain dependent steps with `&&`.
+- **Small contexts.**  Stay under ~200k tokens of context: generations above that were 68% of all Claude Code
+  input.  Do not grow into a 1M window; hand off.
 - **Short agents.**  One landable unit, 2 hours of wall time at most, about 100 turns.  Past ~150 tool calls, or
   when the conversation has been summarized: commit, push, write `scratch/STATE.md`, report, end.  A gate failure
   goes to a fresh, short agent with the failure and STATE.md.
@@ -122,9 +124,10 @@ systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwap
   conflicts and failures there, runs ONE full gate, lands on master; then the next wave starts.  An integration
   branch catches up by merging master, never by a rebase.  A migration that needs a seed goes in the wave after its
   feature lands.
-- **Models.**  Smallest tier for searches and log reading; middle tier for mechanical or well-specified edits,
-  merges, codemods, seed cuts, clear gate failures and reviewers; strongest tier for designing and implementing a
-  language feature, deep compiler bugs, and work a middle-tier attempt failed.
+- **Models.**  Smallest tier (Haiku; Gemini Flash) for searches and log reading; middle tier (Sonnet; Gemini 4
+  Hydrogen) for mechanical or well-specified edits, merges, codemods, seed cuts, clear gate failures and reviewers;
+  strongest tier (Opus; Gemini 4 Argon) for designing and implementing a language feature, deep compiler bugs, and
+  work a middle-tier attempt failed.  In Antigravity use Gemini models only: its Claude quota is very small.
 - **Branch cleanup after every wave (standing approval, user, 2026-11-11).**  Once a wave is on master, delete from
   origin the `wip/*` snapshots and lane branches it made redundant: tip an ancestor of origin/master or of a kept
   branch, or every commit on master by patch id (`git cherry origin/master B` prints no `+` line).  Verify each one

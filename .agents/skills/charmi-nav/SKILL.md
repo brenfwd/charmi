@@ -9,7 +9,7 @@ description: >-
 
 # Finding things in Charmi without paging through files
 
-Measured over 1,000 past agent transcripts: 83 MB of tool output was `sed -n` paging and 30 MB `grep -n`, mostly
+Measured over 885 past agent transcripts: 40% of all shell output was `sed -n` paging and 14% `grep -n`, mostly
 over the compiler sources, `docs/spec.md`, `docs/decisions.md` and `docs/internals.md`. Every byte of it is re-read
 on every later turn. Ask for the exact thing instead; each command below prints a bounded answer and the line range
 to read next.
