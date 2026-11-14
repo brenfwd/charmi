@@ -1,0 +1,105 @@
+""".claude/hooks/no_shell_waits.py: wait loops and long sleeps in a Bash command are refused; short settles, push
+retries and scripts being written are not.  (The hook reads commands; nothing here sleeps.)"""
+
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+HOOK = os.path.join(ROOT, ".claude", "hooks", "no_shell_waits.py")
+spec = importlib.util.spec_from_file_location("no_shell_waits", HOOK)
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+
+REFUSED = (
+    "t=0; until grep -q 'EXIT' build.log || [ $t -ge 580 ]; do sleep 10; t=$((t+10)); done; tail -5 build.log",
+    "while ! grep -q VERIFY gp1.out; do sleep 30; done",
+    "while pgrep -f wasm_build >/dev/null; do sleep 2; done; echo built",
+    "for i in 1 2 3 4 5 6; do git fetch -q; git log -1 origin/master; sleep 60; done",
+    "for i in $(seq 1 20); do [ -f out.txt ] && break; sleep 1; done",
+    "sleep 60; cat ~/.cache/charmi-tmp/embed/build.log",
+    "cd /home/x/charmi-12a && grep -n check tests/unit/test_x.py | head; sleep 20; cat scratch/bld.out",
+    "sleep 2m && tail -3 log",
+    "sleep 10",
+    "timeout 580 sh -c 'until grep -q BUILD bfix.log; do sleep 5; done'; head -20 bfix.log",
+    'timeout 590 bash -c "while [ ! -s out.txt ]; do sleep 3; done"; cat out.txt',
+)
+ALLOWED = (
+    "kill 2570437 2>/dev/null; sleep 1; pgrep -f 'agy --hub' || echo gone",
+    "systemctl --user restart agy-hub; sleep 4; tail -3 hub.log",
+    "./server & sleep 0.5; curl -s localhost:8080/health",
+    "for i in 1 2 3 4; do git push -u origin lane && break; sleep $((i * 2)); done",
+    "cat > wait.sh <<'EOF'\nuntil grep -q done log; do sleep 30; done\nEOF\nchmod +x wait.sh",
+    "echo 'until x; do sleep 60; done' > notes.txt",
+    "git grep -n 'sleep 30' -- tests",
+    "ls sleepy_dir && wc -l sleep.charmi",
+)
+
+
+class WaitHookTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log = mock.patch.object(hook, "LOG", os.path.join(tmp.name, "hook.log"))
+        log.start()
+        self.addCleanup(log.stop)
+
+    def test_waits_are_refused(self):
+        for command in REFUSED:
+            self.assertEqual(hook.verdict(command)[0], "deny", command)
+
+    def test_settles_push_retries_and_written_scripts_pass(self):
+        for command in ALLOWED:
+            self.assertEqual(hook.verdict(command)[0], "", command)
+
+    def test_what_was_found_is_named(self):
+        self.assertEqual(hook.verdict("until x; do sleep 5; done"), ("deny", "a loop that sleeps"))
+        self.assertEqual(hook.verdict("sleep 90; cat log"), ("deny", "sleep 90 s"))
+        self.assertEqual(hook.verdict("sleep 1.5m"), ("deny", "sleep 90 s"))
+
+    def test_the_marker_lets_a_wait_through(self):
+        kind, found = hook.verdict("sleep 45; curl -s host/status  # wait-ok: rate limit of the remote API")
+        self.assertEqual(kind, "marker")
+        self.assertIn("rate limit of the remote API", found)
+
+    def run_main(self, command, mode=None, tool="Bash"):
+        payload = {"tool_name": tool, "tool_input": {"command": command}}
+        env = {k: v for k, v in os.environ.items() if k != "CHARMI_SHELL_WAIT_HOOK"}
+        if mode:
+            env["CHARMI_SHELL_WAIT_HOOK"] = mode
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "stdout", out), mock.patch.dict(os.environ, env, clear=True):
+            code = hook.main()
+        return code, out.getvalue()
+
+    def test_main_prints_a_deny_decision_with_the_alternatives_and_logs_it(self):
+        code, out = self.run_main("until grep -q EXIT log; do sleep 10; done")
+        self.assertEqual(code, 0)
+        decision = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "deny")
+        reason = decision["permissionDecisionReason"]
+        self.assertIn("a loop that sleeps", reason)
+        self.assertIn("run_in_background", reason)
+        self.assertIn("Monitor tool", reason)
+        with open(hook.LOG, encoding="utf-8") as f:
+            self.assertIn(" DENIED a loop that sleeps ", f.read())
+
+    def test_main_modes_other_tools_and_plain_commands(self):
+        self.assertEqual(self.run_main("ls -la"), (0, ""))
+        self.assertEqual(self.run_main("sleep 60", mode="off"), (0, ""))
+        self.assertEqual(self.run_main("until x; do sleep 9; done", tool="Monitor"), (0, ""))
+        self.assertEqual(self.run_main("sleep 60 # wait-ok: reason"), (0, ""))
+        _, out = self.run_main("sleep 60", mode="warn")
+        warned = json.loads(out)["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", warned)
+        self.assertIn("run_in_background", warned["additionalContext"])
+
+
+if __name__ == "__main__":
+    unittest.main()
