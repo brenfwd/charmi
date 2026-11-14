@@ -54,6 +54,9 @@ class FakeSteps:
         self.calls.append("gate")
         return (not self.has("gate-bad"), "VERIFY full=1 bootstrap=0\nFAIL: test_x")
 
+    def publish(self):
+        self.calls.append("publish")
+
     def gate_and_push(self, tests):
         ok, out = self.gate_only(tests)
         self.tests = tests
@@ -106,7 +109,7 @@ class QueueTest(unittest.TestCase):
 
     def run_queue(self):
         with contextlib.redirect_stdout(io.StringIO()):
-            return qr.run_batch(self.worktree, qr.pending()[: qr.BATCH], self.steps)
+            return qr.run_batch(self.worktree, qr.pending()[:4], self.steps)
 
     def lanes(self, kind):
         return sorted(n.split("-", 1)[1][:-5] for n in os.listdir(qr.state(kind)))
@@ -216,11 +219,32 @@ class QueueTest(unittest.TestCase):
             self.commit(f"l{i}", f"l{i}.txt", "x")
             self.add(f"l{i}")
         args = type("Args", (), {"once": False, "idle": 0})()
+        full = {"l1", "l4"}  # two lanes need the full gate; the other four share one smoke batch
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(qr, "after_landing", lambda main: None):
-            self.assertEqual(qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None), 0)
+            code = qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None,
+                              tier_of=lambda e: "full" if e.lane in full else "smoke")
+        self.assertEqual(code, 0)
         self.assertEqual(len(self.lanes("landed")), 6)
-        self.assertEqual(self.steps.calls.count("gate"), 2)  # a batch of 4, then a batch of 2
+        self.assertEqual(self.steps.calls.count("gate"), 2)
+        self.assertEqual(self.steps.calls.count("publish"), 2)
+        self.assertIn(" NEXT smoke gate: l0 l2 l3 l5\n", self.events())
+        self.assertIn(" NEXT full gate: l1 l4\n", self.events())
         self.assertFalse(qr.runner_alive())
+
+    def test_a_batch_is_the_oldest_lane_and_the_others_of_its_tier(self):
+        class E:
+            def __init__(self, lane):
+                self.lane = lane
+
+        tier_of = lambda e: "full" if e.lane.startswith("f") else "smoke"
+        pending = [E(n) for n in ("f1", "s1", "s2", "f2", "s3")]
+        tier, batch = qr.select_batch(pending, tier_of)
+        self.assertEqual((tier, [e.lane for e in batch]), ("full", ["f1", "f2"]))
+        tier, batch = qr.select_batch(pending[1:], tier_of)
+        self.assertEqual((tier, [e.lane for e in batch]), ("smoke", ["s1", "s2", "s3"]))
+        many = [E(f"s{i}") for i in range(12)]
+        self.assertEqual(len(qr.select_batch(many, tier_of)[1]), qr.BATCH["smoke"])
+        self.assertEqual(qr.select_batch([], tier_of), ("", []))
 
 
 if __name__ == "__main__":

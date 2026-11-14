@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The continuous merge queue: `./x queue add | run | list | rm` (replaces waves and integ<N> branches).
 
-A lane that is done is added to the queue; it does not wait for a wave.  One runner takes the oldest entries, at
-most BATCH of them, merges each onto origin/master (`--no-ff`, one merge commit per lane, so master-ci's bisect can
+A lane that is done is added to the queue; it does not wait for a wave.  One runner takes the oldest entry and
+every other pending lane that needs the same gate (smoke or full, by its changed paths: up to 8 smoke lanes or 4
+full ones, so a tooling or seed lane does not drag feature lanes into the full gate), merges each onto origin/master (`--no-ff`, one merge commit per lane, so master-ci's bisect can
 name a lane), and lands the batch through the ordinary gate:
 
     merge  ->  ./x preflight (fmt, scratch, seed check, lint: seconds)  ->  regen  ->  gate + push  ->  next batch
@@ -34,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 import merge_queue
 
-BATCH = 4
+BATCH = {"smoke": 8, "full": 4}  # lanes per batch, by the gate their changes need
 IDLE_SECONDS = 1800
 QUEUE_LANE = "queue"
 
@@ -89,6 +90,26 @@ class Entry:
 def pending() -> list[Entry]:
     names = sorted(n for n in os.listdir(state("pending")) if n.endswith(".json"))
     return [Entry(os.path.join(state("pending"), n)) for n in names]
+
+
+def gate_tier(top: str, entry: Entry) -> str:
+    """"smoke" or "full": the gate the lane's own changes need (tools/affected.py --gate; unknown is full)."""
+    base = git(top, "merge-base", "origin/master", entry.ref).stdout.strip()
+    affected = os.path.join(top, "tools", "affected.py")
+    if not base or not os.path.isfile(affected):
+        return "full"
+    done = subprocess.run([sys.executable, "-I", affected, "--gate", "--base", base, "--head", entry.ref], cwd=top,
+                          capture_output=True, text=True, check=False)
+    return "smoke" if done.stdout.strip() == "smoke" else "full"
+
+
+def select_batch(entries: list[Entry], tier_of) -> tuple[str, list[Entry]]:
+    """The oldest entry's gate tier, and the pending lanes of that tier, oldest first, up to the tier's size."""
+    if not entries:
+        return "", []
+    tiers = [tier_of(e) for e in entries]
+    tier = tiers[0]
+    return tier, [e for e, t in zip(entries, tiers) if t == tier][: BATCH[tier]]
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -180,9 +201,19 @@ class Steps:
         return self.sh("sh", os.path.join(self.worktree, "tools", "coord", "regen.sh"), env={"L": self.log_dir})
 
     def gate_and_push(self, tests: str) -> tuple[bool, str]:
-        """The ordinary gate (smoke or full by the changed paths) and, when it is green, the push to master."""
+        """The ordinary gate (smoke or full by the changed paths) and, when it is green, the push to master.  The
+        batch is pushed as origin/queue first, so that what is being gated can be looked at from any worktree."""
+        self.sh("git", "push", "-q", "-f", "origin", f"HEAD:refs/heads/{QUEUE_LANE}", timeout=300)
         return self.sh("sh", os.path.join(self.worktree, "tools", "coord", "gatepush.sh"), "auto",
                        env={"LANE": QUEUE_LANE, "GATE_TESTS": tests, "CHARMI_GATE_LOG_DIR": self.log_dir}, timeout=14400)
+
+    def publish(self) -> None:
+        """After a landing: the -O2 compiler of the new master for the agents (not fatal when it fails)."""
+        script = os.path.join(self.worktree, "tools", "coord", "publish_o2.sh")
+        if os.path.isfile(script):
+            ok, out = self.sh("sh", script, timeout=1800)
+            if not ok:
+                log(f"NOTE publish_o2.sh failed: {last_lines(out, 2)}")
 
     def gate_only(self, tests: str) -> tuple[bool, str]:
         """The gate without the push: what the bisection of a failed batch runs on each half."""
@@ -304,7 +335,7 @@ def after_landing(main: str) -> None:
     git(main, "merge", "-q", "--ff-only", "origin/master")
 
 
-def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None) -> int:
+def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, tier_of=None) -> int:
     os.makedirs(queue_dir(), exist_ok=True)
     lock = open(os.path.join(queue_dir(), "lock"), "a+", encoding="utf-8")  # noqa: SIM115 (held for the run)
     try:
@@ -319,11 +350,14 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None) -> 
     log(f"RUNNER started pid={os.getpid()} worktree={worktree}")
     idle_since = time.time()
     while True:
-        entries = pending()[:BATCH]
+        git(worktree, "fetch", "-q", "origin")
+        tier, entries = select_batch(pending(), tier_of or (lambda e: gate_tier(worktree, e)))
         if entries:
+            log(f"NEXT {tier} gate: {' '.join(e.lane for e in entries)}")
             landed, _ = run_batch(worktree, entries, steps)
             if landed:
                 after_landing(main)
+                steps.publish()
             idle_since = time.time()
             if args.once:
                 break
