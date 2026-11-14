@@ -299,6 +299,60 @@ class PreflightSkipTests(unittest.TestCase):
         self.assertNotIn("skipped", out)
 
 
+class Stage1SeedTests(unittest.TestCase):
+    """D-3276: preflight's seed check runs the stage-1 compiler of THIS tree's seed, not the newest cached one."""
+
+    def test_stage1_comes_from_the_seed_keyed_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "key1", "charmc")
+            os.makedirs(os.path.dirname(fake))
+            with open(fake, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(fake, 0o755)
+            newer = os.path.join(tmp, "key2", "charmc")  # a newer seed's compiler: must not be picked
+            os.makedirs(os.path.dirname(newer))
+            shutil.copy(fake, newer)
+            os.utime(newer, (2_000_000_000, 2_000_000_000))
+            os.makedirs(os.path.join(tmp, "root", "bootstrap"))
+            with open(os.path.join(tmp, "root", "bootstrap", "wasm_bootstrap.sh"), "w", encoding="utf-8") as f:
+                f.write(f'[ "$1" = --print-stage1 ] && echo "wasm_bootstrap: facts" >&2 && echo {fake}\n')
+            self.assertEqual(preflight.find_stage1_compiler(os.path.join(tmp, "root")), fake)
+
+    def test_uncached_seed_is_empty_not_a_newer_compiler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "bootstrap"))
+            with open(os.path.join(tmp, "bootstrap", "wasm_bootstrap.sh"), "w", encoding="utf-8") as f:
+                f.write(f"echo {tmp}/none/charmc\n")
+            self.assertEqual(preflight.find_stage1_compiler(tmp), "")
+
+    def test_real_script_names_the_seed_cache_entry(self) -> None:
+        # The real script: its --print-stage1 path is <cache>/<key>/charmc, a key of the seed and host.
+        with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryDirectory() as out:
+            env = dict(os.environ, CHARMI_WASM_STAGE1_CACHE=cache)
+            r = subprocess.run(["sh", os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh"), "--print-stage1",
+                                "--out", out], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True)
+            if r.returncode != 0 and "llvm-config" in r.stderr:
+                self.skipTest("no LLVM 22 on this host")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stdout.strip(), re.escape(cache) + r"/[0-9a-f]{16}/charmc$")
+
+    def test_seed_check_runs_check_with_that_compiler(self) -> None:
+        calls: list[list[str]] = []
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(preflight, "find_cached_compiler", return_value=("", False)), \
+                mock.patch.object(preflight, "find_stage1_compiler", return_value="/x/stage1/charmc"), \
+                mock.patch.object(preflight, "exact_wasm_head_cached", return_value=False), \
+                mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
+                mock.patch.object(preflight, "changed_files", return_value=["std/x.charmi"]), \
+                mock.patch.object(preflight.subprocess, "run",
+                                  side_effect=lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=1)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = preflight.run_preflight(ROOT, base="HEAD", skip_fmt=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", "src/main.charmi"])
+
+
 class RebaseMarkerTests(unittest.TestCase):
     def test_setext_underline_in_a_log_survives_conflict_resolution(self) -> None:
         # Covered end to end by tests/unit/test_workflow_dx.py (rebase_auto); here the marker filter alone.

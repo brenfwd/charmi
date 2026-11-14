@@ -18,6 +18,7 @@ import glob
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -88,12 +89,20 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
     return cached, False
 
 
-def find_stage1_compiler() -> str:
-    stage1_dir = os.environ.get("CHARMI_WASM_STAGE1_CACHE", "") or os.path.join(
-        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"),
-        "charmi-chain", "wasm-stage1",
-    )
-    return _newest_executable([os.path.join(stage1_dir, "*", "charmc")])
+def find_stage1_compiler(root: str = ROOT) -> str:
+    """The stage-1 charmc of THIS tree's seed (bootstrap/charmc.wasm.txt), or "" when it is not cached yet.
+
+    The cache is keyed by the seed's sha256 and the host (D-3276); `wasm_bootstrap.sh --print-stage1` computes the
+    key, so the compiler is the one the gate's `--stop-after head` build starts from.  Never "the newest cached
+    one": that is a newer seed's compiler after a refresh, and accepts what this seed rejects."""
+    script = os.path.join(root, "bootstrap", "wasm_bootstrap.sh")
+    if not os.path.isfile(script):
+        return ""
+    with tempfile.TemporaryDirectory(prefix="preflight-stage1-") as out:
+        r = subprocess.run(["sh", script, "--print-stage1", "--out", out], cwd=root,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    path = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+    return path if path and os.access(path, os.X_OK) else ""
 
 
 def exact_wasm_head_cached(root: str) -> bool:
@@ -181,9 +190,9 @@ def run_preflight(
     if not skip_seed and charmc_or_std_changed and not seed_refreshed:
         # Skip if exact wasm-head binary for this tree already exists in cache (already compiled by stage1!).
         exact_wasm_cached = exact_wasm_head_cached(root)
-        stage1 = find_stage1_compiler()
+        stage1 = find_stage1_compiler(root)
         if not stage1 and not exact_wasm_cached:
-            skipped.append("seed compatibility check (no wasm stage 1 compiler cached)")
+            skipped.append("seed compatibility check (this seed's wasm stage 1 compiler is not cached: `./x q -- sh bootstrap/wasm_bootstrap.sh --stop-after 1`)")
         if stage1 and not exact_wasm_cached:
             if not quiet:
                 print(f"preflight: checking D-1953 wasm-seed compatibility with {stage1} ...")
