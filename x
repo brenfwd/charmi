@@ -32,6 +32,20 @@ Bootstrap, landing & coordination:
   ./x clean-wave [lanes...]    Archive STATE.md and prune merged remote branches & worktrees
   ./x decision <new|assign>    Manage conflict-free notes in docs/decisions/unassigned/
   ./x doctor [--clean-tmp]     Check required/optional toolchain, lld/wasmtime, slice & /tmp
+
+Small-output navigation for agents (.agents/skills/charmi-nav):
+  ./x map [DIR] [-k PAT]       Files of DIR (default charmc/src): line counts and header summaries
+  ./x outline FILE [-k PAT]    Declarations (or Markdown headings) of a file with line ranges
+  ./x sym NAME [paths...]      Where NAME is defined; prints the body when there is one definition
+  ./x uses NAME [paths...]     Every use of NAME, each with the declaration it is in
+  ./x todo [CHECKLIST]         Open items of a checklist (11c, phase12a, a path); no argument: all with open items
+  ./x st                       One screen of lane state: branch, commits, dirty files, compiler, last gate
+  ./x try [run|check|test] [FILE]  Compile and run a small program (FILE or stdin), time-limited, output capped
+  ./x d D-1479 [...] | -k PAT  Print decisions by number, or search decision titles
+  ./x doc NAME [heading...]    One section of docs/NAME.md (spec, internals, std, ...); no heading lists them
+  ./x q [-t SECS] <cmd...>     Run an ./x subcommand (or `-- command`) with output in build/q/*.log;
+                               print only exit status, failure lines and the tail
+  ./x why [LANE|LOGDIR]        Why a gate failed: verdict, failed stages, distinct failure lines
 EOF
 }
 
@@ -106,6 +120,9 @@ ensure_test_charmc() {
 }
 
 case "$cmd" in
+    map|outline|sym|uses|d|doc|todo|st|try|q|why)
+        exec python3 -I "$ROOT/.agents/skills/charmi-nav/scripts/ctx.py" "$cmd" "$@"
+        ;;
     doctor)
         exec python3 -I "$ROOT/tools/doctor.py" "$@"
         ;;

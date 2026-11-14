@@ -5,7 +5,8 @@ description: >-
   swarm: planning waves of lanes, writing lane briefs, the author -> verifier -> shepherd protocol, gates and
   integration branches (integ<N>), master-ci, wasm seed refreshes and Phase B, branch cleanup, model/quota policy, and
   the user's standing preferences. Use when resuming or running Charmi lanes/waves, checking wave or checklist status,
-  doing a health check, or when quota runs low mid-wave.
+  doing a health check, or when quota runs low mid-wave. For handing one piece of work to one agent (brief, model
+  tier, budgets, report shape) use charmi-delegate; this skill is the wave-level role on top of it.
 ---
 
 # Charmi coordinator runbook
@@ -15,6 +16,10 @@ Read first: `CLAUDE.md` in the repo (mandatory rules; `AGENTS.md` symlinks to it
 Project orientation: [references/project.md](references/project.md). Brief template:
 [references/lane-brief.md](references/lane-brief.md).
 
+Scope: this is the coordinator's role -- one agent running a wave of lanes end to end.  How to brief a single worker
+cheaply, the model tier table (Claude and Gemini names) and the token budgets are in the `charmi-delegate` skill,
+which every agent uses; do not repeat them in briefs.
+
 ## User preferences (standing)
 
 - **Delegate; don't do it yourself.** The coordinator doesn't write code or run builds inline. New requests made
@@ -22,12 +27,16 @@ Project orientation: [references/project.md](references/project.md). Brief templ
   yourself", don't read those files, not even to write the brief.
 - **Everything runs in a native swarm** (`native_swarm` skill). End status/creation replies with the Swarm UI link on
   its own line.
-- **Models (2026-11-13):** Gemini only, because Claude quota is scarce. Implementers, verifiers and shepherd use
-  `gemini-4-hydrogen-high`. Hard lanes and escalation use `gemini-4-argon-medium`. Holistic analysis "on Carbon" uses
-  `gemini-4-carbon-high`. If a worker fails, switch its model in place (`swarm{action:"model"}`); never kill and re-add
+- **Models (2026-11-13):** in an Antigravity swarm, Gemini only: **never pick a Claude model in Antigravity**, its
+  Claude quota is very small. Implementers, verifiers and shepherd use `gemini-4-hydrogen-high` (Claude Code
+  equivalent: Sonnet 5.5). Hard lanes and escalation use `gemini-4-argon-medium` (Claude Code: Opus 5.5). Holistic
+  analysis "on Carbon" uses `gemini-4-carbon-high` (Claude Code: Opus 5.5 at high effort). Searches and log reading:
+  Gemini Flash (Claude Code: Haiku 5.5). When the coordinator runs in Claude Code instead, use the Claude column of
+  the tier table in `charmi-delegate`. If a worker fails, switch its model in place (`swarm{action:"model"}`); never kill and re-add
   it. Use human-readable model names in chat. (Outside the swarm, the earlier convention was to put the model at the
   start of the subagent title: `[model] [lane] description`.)
-- **Quota:** watch it. All Gemini models share ONE pool; Claude and GPT-OSS share another. When the pool is low:
+- **Quota:** watch it. In Antigravity all Gemini models share ONE pool; Claude and GPT-OSS share another, small
+  one (not used). When the pool is low:
   stop non-essential board pings, and schedule ONE one-shot wakeup for just after the reset
   (`schedule{DurationSeconds}`, `TimerCondition:"never"`). After the reset, revive parked/429'd workers by
   @mentioning them on the board; their conversation and worktree are kept. If the user says not to restart workers,
