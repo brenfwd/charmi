@@ -104,6 +104,7 @@ class QueueTest(unittest.TestCase):
     def commit(self, branch, name, text, branch_from="master"):
         if branch_from:
             git(self.main, "checkout", "-q", "-B", branch, branch_from)
+        os.makedirs(os.path.dirname(os.path.join(self.main, name)), exist_ok=True)
         with open(os.path.join(self.main, name), "w", encoding="utf-8") as f:
             f.write(text)
         git(self.main, "add", name)
@@ -218,6 +219,21 @@ class QueueTest(unittest.TestCase):
         self.assertTrue(self.on_master("a.txt"))  # the fixes that did not help are not landed
         self.assertTrue(self.on_master("base.txt"))
 
+    def test_a_seed_refresh_is_its_own_tier(self):
+        self.commit("s", "bootstrap/charmc.wasm.txt", "seed")
+        self.commit("a", "a.txt", "a")
+        self.add("s")
+        self.add("a")
+        self.assertEqual([qr.gate_tier(self.worktree, e)[:4] for e in qr.pending()], ["seed", "full"])
+
+    def test_nofix_ends_the_wait_once(self):
+        self.assertFalse(qr.take_nofix())
+        with contextlib.redirect_stdout(io.StringIO()):
+            qr.main(["nofix"])
+        self.assertTrue(qr.take_nofix())
+        self.assertFalse(qr.take_nofix())
+        self.assertIn(" NOFIX requested", self.events())
+
     def test_a_lane_built_on_a_bounced_lane_is_bounced_with_it(self):
         self.commit("a", "gate-bad", "x")
         self.commit("a2", "a2.txt", "on top of a", branch_from="a")
@@ -284,6 +300,12 @@ class QueueTest(unittest.TestCase):
         self.assertEqual((tier, [e.lane for e in batch]), ("full", ["f1", "f2"]))
         tier, batch = qr.select_batch(pending[1:], tier_of)
         self.assertEqual((tier, [e.lane for e in batch]), ("smoke", ["s1", "s2", "s3"]))
+        seed_first = [E("seed"), E("s1"), E("f1")]
+        tier_seed = lambda e: "seed" if e.lane == "seed" else tier_of(e)
+        self.assertEqual(qr.select_batch(seed_first, tier_seed, lambda e: 60)[1][0].lane, "s1")
+        self.assertEqual(qr.select_batch(seed_first[:1], tier_seed, lambda e: 60), ("seed", seed_first[:1]))
+        old = qr.select_batch(seed_first, tier_seed, lambda e: qr.SEED_MAX_WAIT)
+        self.assertEqual((old[0], [e.lane for e in old[1]]), ("seed", ["seed"]))
         many = [E(f"s{i}") for i in range(12)]
         self.assertEqual(len(qr.select_batch(many, tier_of)[1]), qr.BATCH["smoke"])
         self.assertEqual(qr.select_batch([], tier_of), ("", []))

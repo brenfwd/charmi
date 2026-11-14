@@ -35,7 +35,11 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 import merge_queue
 
-BATCH = {"smoke": 8, "full": 4}  # lanes per batch, by the gate their changes need
+BATCH = {"smoke": 8, "full": 4, "seed": 1}  # lanes per batch, by the gate their changes need
+# A seed refresh is cut on one commit: it is gated alone, on the master it lands on, and after the other pending
+# lanes (so that the next seed carries them), unless it has waited SEED_MAX_WAIT seconds.
+SEED_PATHS = ("bootstrap/charmc.wasm.gz", "bootstrap/charmc.wasm.txt", "bootstrap/chain.txt")
+SEED_MAX_WAIT = 7200
 IDLE_SECONDS = 1800
 QUEUE_LANE = "queue"
 FIX_ROUNDS = 2  # a red batch is offered for repair this many times before it is bisected
@@ -97,8 +101,11 @@ def pending() -> list[Entry]:
 
 
 def gate_tier(top: str, entry: Entry) -> str:
-    """"smoke" or "full": the gate the lane's own changes need (tools/affected.py --gate; unknown is full)."""
+    """"seed" for a seed refresh; else "smoke" or "full", the gate the lane's own changes need
+    (tools/affected.py --gate; unknown is full)."""
     base = git(top, "merge-base", "origin/master", entry.ref).stdout.strip()
+    if base and git(top, "diff", "--name-only", base, entry.ref, "--", *SEED_PATHS).stdout.strip():
+        return "seed"
     affected = os.path.join(top, "tools", "affected.py")
     if not base or not os.path.isfile(affected):
         return "full"
@@ -107,13 +114,20 @@ def gate_tier(top: str, entry: Entry) -> str:
     return "smoke" if done.stdout.strip() == "smoke" else "full"
 
 
-def select_batch(entries: list[Entry], tier_of) -> tuple[str, list[Entry]]:
-    """The oldest entry's gate tier, and the pending lanes of that tier, oldest first, up to the tier's size."""
-    if not entries:
-        return "", []
+def waited(entry: Entry) -> float:
+    return time.time() - os.path.getmtime(entry.path)
+
+
+def select_batch(entries: list[Entry], tier_of, waited_of=waited) -> tuple[str, list[Entry]]:
+    """The oldest entry's gate tier, and the pending lanes of that tier, oldest first, up to the tier's size.  A
+    seed refresh goes after every other lane unless it has waited SEED_MAX_WAIT seconds."""
     tiers = [tier_of(e) for e in entries]
-    tier = tiers[0]
-    return tier, [e for e, t in zip(entries, tiers) if t == tier][: BATCH[tier]]
+    order = [i for i, t in enumerate(tiers) if t != "seed" or waited_of(entries[i]) >= SEED_MAX_WAIT]
+    order = order or list(range(len(entries)))
+    if not order:
+        return "", []
+    tier = tiers[order[0]]
+    return tier, [entries[i] for i in range(len(entries)) if tiers[i] == tier][: BATCH[tier]]
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -221,6 +235,8 @@ class Steps:
         deadline = time.monotonic() + FIX_WAIT
         while time.monotonic() < deadline:
             time.sleep(FIX_POLL)
+            if take_nofix():
+                return False
             git(self.worktree, "fetch", "-q", "origin", QUEUE_LANE)
             tip = git(self.worktree, "rev-parse", f"origin/{QUEUE_LANE}").stdout.strip()
             if tip != red and git(self.worktree, "merge-base", "--is-ancestor", red, tip).returncode == 0:
@@ -426,6 +442,28 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
+def nofix_path() -> str:
+    return os.path.join(queue_dir(), "nofix")
+
+
+def take_nofix() -> bool:
+    """`./x queue nofix` was run since the batch went red (the request is used up)."""
+    try:
+        os.remove(nofix_path())
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def cmd_nofix(args: argparse.Namespace) -> int:
+    os.makedirs(queue_dir(), exist_ok=True)
+    with open(nofix_path(), "w", encoding="utf-8") as f:
+        f.write(now() + "\n")
+    log("NOFIX requested: the red batch is taken apart now")
+    print("queue: the runner stops waiting for a fix within a minute and bisects the red batch")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="./x queue", description="The continuous merge queue (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -444,6 +482,8 @@ def main(argv: list[str]) -> int:
     rm = sub.add_parser("rm", help="take a pending lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
+    nf = sub.add_parser("nofix", help="nobody will fix the red batch: bisect it now instead of waiting")
+    nf.set_defaults(run=cmd_nofix)
     args = ap.parse_args(argv)
     return args.run(args)
 
