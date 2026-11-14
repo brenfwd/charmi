@@ -24,12 +24,14 @@
 //   the new one, never half of each.
 package mc.world
 
+import mc.blocks
 import mc.nbt
 import mc.proto.types.ProtoError
 import mc.version
 import mc.world
 import mc.world.Chunk
 import mc.world.SectionStore
+import mc.world.palette
 import std.bench
 import std.collections.List
 import std.compress.InflateError
@@ -163,62 +165,17 @@ pub fn data_longs(bits: Range(u32, 4, 13)) usize {
     ((4096 + per - 1) / per) as usize
 }
 
-// The block named `name` (namespaced) with its one property, if this
-// server knows it.
-fn state_named(name: []u8, key: []u8, value: []u8, has_prop: bool) ?u16 {
-    for b in &version.BLOCKS {
-        if b.ident != name { continue }
-        var want: ?version.BlockProp = None
-        for p in &version.BLOCK_PROPS {
-            if p.state == b.state { want = Some(p) }
-        }
-        match want {
-            Some(p) => {
-                if has_prop and p.key == key and p.value == value {
-                    return Some(b.state)
-                }
-                return None
-            },
-            None => {
-                if has_prop { return None }
-                return Some(b.state)
-            },
-        }
-    }
-    None
-}
-
-// The table entry of a state (None: not one this server knows).
-fn block_info(state: u16) ?version.BlockInfo {
-    for b in &version.BLOCKS {
-        if b.state == state { return Some(b) }
-    }
-    None
-}
-
-fn block_prop(state: u16) ?version.BlockProp {
-    for p in &version.BLOCK_PROPS {
-        if p.state == state { return Some(p) }
-    }
-    None
-}
-
-// Every block state of the chunk is one this server can name.
+// Every block state of the chunk is one of the release (an in-memory
+// chunk holds no other; the check keeps a corrupt one off the disk).
 fn all_known(c: &Chunk) bool {
     for s in c.sections.as_slice() {
         match s {
             SectionStore.Uniform(v) => {
-                if block_info(*v).is_none() { return false }
+                if palette.block_of(*v).is_none() { return false }
             },
             SectionStore.Full(b) => {
-                let cells = b.get()
-                var last: u16 = version.STATE_AIR
-                for i in 0usize..4096usize {
-                    let v = cells[i]
-                    if v != last {
-                        if block_info(v).is_none() { return false }
-                        last = v
-                    }
+                for v in b.get() {
+                    if (v as u32) >= blocks.STATE_COUNT { return false }
                 }
             },
         }
@@ -226,15 +183,21 @@ fn all_known(c: &Chunk) bool {
     true
 }
 
-// One palette entry: `{Name: "minecraft:..", Properties: {k: v}}` (an
-// unknown state, which `all_known` rules out first, is air).
+// One palette entry: `{Name: "minecraft:..", Properties: {k: v, ..}}` (a
+// state past the last, which `all_known` rules out first, is air).
 fn put_entry(w: &mut nbt.Writer, state: u16) ProtoError!void {
-    let b = block_info(state) ?? version.BLOCKS[0]
+    let b = palette.block_of(state)
+        ?? palette.block_of(version.STATE_AIR)
+        ?? return Err(ProtoError.OutOfRange)
     w.begin_compound("", false)?
-    w.string("Name", b.ident, false)?
-    if block_prop(state) is Some(p) {
+    w.string("Name", b.name, false)?
+    if b.count > 0 {
         w.begin_compound("Properties", false)?
-        w.string(p.key, p.value, false)?
+        for k in 0usize..(b.count as usize) {
+            if palette.prop(b, k) is Some(p) and palette.value_of(b, state, k) is Some(v) {
+                w.string(p.name, v, false)?
+            }
+        }
         w.end_compound()?
     }
     w.end_compound()
@@ -402,29 +365,27 @@ fn elements(doc: &nbt.Document, l: usize, out: &mut List(usize)) ChunkError!void
     Ok()
 }
 
-// The state of a palette entry compound at `e`.
+// The state of a palette entry compound at `e`: its block by `Name`, its
+// properties from `Properties` (a property left out keeps the default
+// state's value; one the block does not have is ignored, as vanilla does).
 fn entry_state(doc: &nbt.Document, e: usize) ChunkError!u16 {
     let name_node = member(doc, e, "Name", nbt.TAG_STRING)?
-    let full = doc.data_of(&name_node)
-    let found = match doc.get(e, "Properties") {
+    let b = palette.named(doc.data_of(&name_node)) ?? return Err(ChunkError.UnknownBlock)
+    let props: ?usize = match doc.get(e, "Properties") {
         Some(pi) => {
-            let props = doc.node(pi) ?? return Err(ChunkError.BadChunk)
-            if props.tag != nbt.TAG_COMPOUND { return Err(ChunkError.BadChunk) }
-            if props.next > pi +% 2 { return Err(ChunkError.UnknownBlock) }  // more than one property
-            if props.next == pi +% 2 {
-                let p = doc.node(pi +% 1) ?? return Err(ChunkError.BadChunk)
-                if p.tag != nbt.TAG_STRING { return Err(ChunkError.UnknownBlock) }
-                state_named(full, doc.name_of(&p), doc.data_of(&p), true)
-            } else {
-                state_named(full, "", "", false)
-            }
+            let n = doc.node(pi) ?? return Err(ChunkError.BadChunk)
+            if n.tag != nbt.TAG_COMPOUND { return Err(ChunkError.BadChunk) }
+            Some(pi)
         },
-        None => state_named(full, "", "", false),
+        None => None,
     }
-    match found {
-        Some(v) => Ok(v),
-        None => Err(ChunkError.UnknownBlock),
-    }
+    let state = palette.state_of(b, fn |doc, props| (key: []u8) ?[]u8 {
+        let pi = props ?? return None
+        let v = doc.node(doc.get(pi, key) ?? return None) ?? return None
+        if v.tag != nbt.TAG_STRING { return None }
+        Some(doc.data_of(&v))
+    })
+    Ok(state ?? return Err(ChunkError.UnknownBlock))
 }
 
 // Puts the section compound at `s` into `c` at its index (Y + 4).
@@ -783,7 +744,50 @@ fn sample(alloc: Allocator) !Chunk {
     let _ = c.set(5, -60, 5, version.STATE_OAK_LOG)?
     let _ = c.set(15, 100, 15, version.STATE_BRICKS)?
     let _ = c.set(0, -64, 0, version.STATE_AIR)?
+    // states of vanilla blocks with several properties: oak stairs facing
+    // east, and the release's last state
+    let _ = c.set(7, 10, 7, OAK_STAIRS_EAST)?
+    let _ = c.set(8, 10, 7, (blocks.STATE_COUNT -% 1).truncate(u16))?
     Ok(c)
+}
+
+// `oak_stairs` (first state 2874) facing=east (3 x 20), half=bottom (1 x
+// 10), shape=straight, waterlogged=false (1).
+const OAK_STAIRS_EAST: u16 = 2874 + 3 * 20 + 10 + 1
+
+// The state of a palette entry written as vanilla writes one.
+fn state_of_entry(alloc: Allocator, name: []u8, props: []([]u8, []u8)) !u16 {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    var w = nbt.Writer.new(&mut out)
+    w.begin_compound("", true)?
+    w.string("Name", name, false)?
+    w.begin_compound("Properties", false)?
+    for (k, v) in props { w.string(k, v, false)? }
+    w.end_compound()?
+    w.end_compound()?
+    let (doc, _) = nbt.parse(alloc, out.as_slice(), nbt.Form.File)?
+    let r = entry_state(&doc, 0)
+    doc.deinit()
+    Ok(r?)
+}
+
+test "vanilla palette entries: any order, defaults for the rest, unknown values refused" (
+    alloc: Allocator,
+) {
+    let east = state_of_entry(
+        alloc,
+        "minecraft:oak_stairs",
+        &[("waterlogged", "false"), ("facing", "east")],
+    )?
+    testing.expect(east == OAK_STAIRS_EAST)?
+    let lit = state_of_entry(alloc, "minecraft:redstone_lamp", &[("lit", "true")])?
+    let unlit = state_of_entry(alloc, "minecraft:redstone_lamp", &[])?
+    testing.expect(lit +% 1 == unlit)?
+    let bad = state_of_entry(alloc, "minecraft:oak_stairs", &[("facing", "up")])
+    testing.expect(bad is Err(_))?
+    let unknown = state_of_entry(alloc, "minecraft:nothing", &[])
+    testing.expect(unknown is Err(_))?
 }
 
 fn same_blocks(a: &Chunk, b: &Chunk) bool {
@@ -938,7 +942,7 @@ test "a cut or corrupt region never panics" (alloc: Allocator) {
 test "an unknown block or a missing field is refused" (alloc: Allocator) {
     var c = Chunk.flat(alloc)?
     defer c.deinit()
-    let _ = c.set(0, 0, 0, 4242)?
+    let _ = c.set(0, 0, 0, blocks.STATE_COUNT.truncate(u16))?
     var out = List(u8).init(alloc)
     defer out.deinit()
     let unknown = match encode_nbt(&c, 0, 0, &mut out) {

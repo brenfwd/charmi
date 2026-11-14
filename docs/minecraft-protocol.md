@@ -10,7 +10,9 @@ only, so a version bump touches just them and this page:
   items, item-to-block table and entity types this server uses, the known pack
   and the registries (a `const` table in
   `examples/minecraft/src/mc/registries.charmi`, generated from the extract
-  by `examples/minecraft/scripts/gen_registries.py`).
+  by `examples/minecraft/scripts/gen_data.py`; the same script writes
+  `examples/minecraft/src/mc/blocks.charmi`, every block state by name and
+  properties, which the Anvil reader and writer use).
 
 Sources: minecraft.wiki's protocol page for 1.21.1,
 <https://minecraft.wiki/w/Java_Edition_protocol?oldid=2789623> (the revision

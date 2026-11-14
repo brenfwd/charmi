@@ -27,11 +27,15 @@ def load(name):
 
 PROTO = load("protocol-1.21.1.json")
 REGISTRIES = os.path.join(SRC, "mc", "registries.charmi")
-GEN_REGISTRIES = os.path.join(ROOT, "examples", "minecraft", "scripts", "gen_registries.py")
+GEN_DATA = os.path.join(ROOT, "examples", "minecraft", "scripts", "gen_data.py")
 
 
-def gen_registries():
-    spec = importlib.util.spec_from_file_location("gen_registries", GEN_REGISTRIES)
+GENERATED_OR_VERSION = (os.path.join("mc", "version.charmi"), os.path.join("mc", "registries.charmi"),
+                        os.path.join("mc", "blocks.charmi"))
+
+
+def gen_data():
+    spec = importlib.util.spec_from_file_location("gen_data", GEN_DATA)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -157,17 +161,22 @@ class TablesTest(unittest.TestCase):
                 self.assertEqual(int(state), b["defaultState"], name)
             else:
                 self.assertEqual(int(state), b["defaultState"])  # axis=y
-        # the table repeats the constants with the block IDs, and the
-        # namespaced names the world files use (6.1c, decisions D-420)
-        infos = re.findall(r'BlockInfo \{\s*name: "(\w+)",\s*id: (\d+),\s*state: \w+,\s*ident: "([\w:]+)",?\s*\}',
-                           text)
-        self.assertEqual(len(infos), 11)
-        for name, bid, ident in infos:
-            self.assertEqual(int(bid), by_name[name]["id"], name)
-            self.assertEqual(ident, "minecraft:" + name)
-        # the one property of the two states that have properties
-        props = re.findall(r'BlockProp \{ state: STATE_(\w+), key: "(\w+)", value: "(\w+)" \}', text)
-        self.assertEqual(sorted(props), [("GRASS_BLOCK", "snowy", "false"), ("OAK_LOG", "axis", "y")])
+        # the full block-state extract the world files' palette reads
+        # (mc.blocks, decisions D-2910) agrees with the trimmed one
+        full = {b["name"]: b for b in load("blockstates-1.21.1.json")["blocks"]}
+        self.assertEqual(max(b["maxStateId"] for b in full.values()) + 1, 26684)
+        for name, b in by_name.items():
+            for key in ("id", "minStateId", "maxStateId", "defaultState"):
+                self.assertEqual(full[name][key], b[key], f"{name} {key}")
+
+    def test_generated_tables(self):
+        # mc/registries.charmi and mc/blocks.charmi are what the script
+        # writes from the extracts
+        gen = gen_data()
+        for out, extract, render in gen.TABLES:
+            with open(os.path.join(SRC, "mc", out), encoding="utf-8") as f:
+                self.assertEqual(f.read(), render(load(extract)),
+                                 f"mc/{out} is stale: run examples/minecraft/scripts/gen_data.py")
 
     def test_items_and_item_to_block(self):
         data = load("items-1.21.1.json")
@@ -191,13 +200,9 @@ class TablesTest(unittest.TestCase):
                       self.version_text())
 
     def test_registries(self):
-        extract = load("registries-1.21.1.json")
-        want = extract["registries"]
+        want = load("registries-1.21.1.json")["registries"]
         with open(REGISTRIES, encoding="utf-8") as f:
             got = f.read()
-        # the committed table is what the script writes from the extract
-        self.assertEqual(got, gen_registries().render(extract),
-                         "mc/registries.charmi is stale: run examples/minecraft/scripts/gen_registries.py")
         ids = re.findall(r'Registry \{ id: "([^"]+)", first: \d+, count: (\d+) \}', got)
         self.assertEqual([(r["id"], str(len(r["entries"]))) for r in want], ids)
         sizes = {r["id"].split(":")[1]: len(r["entries"]) for r in want}
@@ -232,7 +237,7 @@ class VersionNumbersTest(unittest.TestCase):
                 for i, line in enumerate(code_lines(path), 1):
                     if rel != os.path.join("mc", "proto", "ids.charmi"):
                         self.assertNotRegex(line, r"@wire\.packet\(\s*[-0-9]", f"{rel}:{i}: an ID outside ids.charmi")
-                    if rel != os.path.join("mc", "version.charmi"):
+                    if rel not in GENERATED_OR_VERSION:
                         self.assertNotRegex(line, r"\b(767|3955|26684|1333)\b",
                                             f"{rel}:{i}: a version number outside version.charmi")
                         self.assertNotRegex(line, r"pub const (STATE|ITEM|ENTITY)_\w+: \w+ = \d",
@@ -247,7 +252,7 @@ class VersionNumbersTest(unittest.TestCase):
                     continue
                 path = os.path.join(dirpath, name)
                 rel = os.path.relpath(path, SRC)
-                if rel in (os.path.join("mc", "version.charmi"), os.path.join("mc", "registries.charmi")):
+                if rel in GENERATED_OR_VERSION:
                     continue
                 with open(path, encoding="utf-8") as f:
                     for i, line in enumerate(f, 1):
