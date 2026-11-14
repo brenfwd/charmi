@@ -51,9 +51,13 @@ output names the compiler and says when it is stale) and `--stdlib ./std`; extra
 
 ## Editing
 
-Use the harness's own edit tool, several edits in one turn. Do not edit with `python3 - <<EOF ... s.replace(...)`
-or `sed -i`: 43% of such scripts had no check that the text was found, so a miss is silent, and the script is
-paid for as output. A codemod over many files is a script in `tools/codemods/`, run once.
+A small literal edit is `./x sub FILE OLD NEW [OLD NEW ...]`: each OLD must occur exactly once (`-a`: every
+occurrence), nothing is written unless every pair matched, and the output is one line per pair (a miss prints the
+closest line). Several files: repeat `-f FILE` before its pairs; a multi-line pair is `./x sub FILE <<'EOF'` with
+`<<<<<<<` old `=======` new `>>>>>>>` blocks. A larger rewrite of a block: the harness's edit tool. Never `sed -i`
+or an unchecked `python3 - <<EOF ... s.replace(...)`: 43% of such scripts never checked the text was found, so a
+miss is silent. The reason is checked application, not size. A codemod over many files is a script in
+`tools/codemods/`, run once.
 
 ## Rules
 
