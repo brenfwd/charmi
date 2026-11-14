@@ -35,7 +35,7 @@ tokens are re-reads).
 | a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |
 | `grep -n REGEX`, `git grep -n -E 'a\|b' -- dirs`, `git diff` of a whole lane | `./x grep REGEX [paths]` (hits with their declaration; a bad regex is retried as basic, then fixed), `./x changed [BASE]` (files, +/-, declarations) |
 | a scratch file plus a hand-written `systemd-run ... charmc run` | `./x try [run\|check\|test] [FILE]` (or stdin) |
-| `sed -i`, `python3 - <<EOF ... replace` | the edit tool |
+| `sed -i`, `python3 - <<EOF ... replace` (a miss is silent) | `./x sub FILE OLD NEW [OLD NEW ...]` (literal, checked, one line of output; `-a` for every occurrence; `<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin), the edit tool for a larger rewrite of a block, a script in `tools/codemods/` for many files |
 | reading a gate log | `./x why <lane>` |
 
 - **The first row is your first call**: half of a typical agent's tool output came before its first edit.

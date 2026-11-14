@@ -92,6 +92,9 @@ COMMANDS = (
             "files, most hits first", NAV, "nav"),
     Command("changed", "changed [BASE]",
             "Files changed since BASE (default: merge-base with origin/master): +/- and declarations", NAV, "nav"),
+    Command("sub", "sub [-a] FILE OLD NEW [...]",
+            "Checked literal replace: each OLD must occur once (-a: all); all pairs match or nothing is written;\n"
+            "`<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin; `-f FILE` repeats for several files", NAV, "edit"),
     Command("q", "q [-t SECS] <cmd...>",
             "Run an ./x subcommand (or `-- command`) with output in build/q/*.log;\n"
             "print only exit status, failure lines and the tail", NAV, "run"),
