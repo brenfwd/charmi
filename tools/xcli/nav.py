@@ -234,7 +234,8 @@ def filtered_pathspecs(paths: list[str], include: list[str], exclude: list[str])
     so the globs narrow the paths instead of adding to them) and cut by `--exclude` globs, each matched at any depth."""
     if include:
         paths = [spec for p in paths for spec in
-                 ([p] if os.path.isfile(os.path.join(ROOT, p))  # a named file is searched whatever its name
+                 ([p] if p.startswith(":(") or os.path.isfile(os.path.join(ROOT, p))  # pathspec magic or a named file:
+                  # kept as given, whatever its name
                   else [f":(glob){p.rstrip('/') or '.'}/**/{g}" for g in include])]
     # `**/` matches at any depth; a glob pathspec does not match below a directory it names, so `/**` too
     return paths + [f":(exclude,glob)**/{g}{below}" for g in exclude for below in ("", "/**")]

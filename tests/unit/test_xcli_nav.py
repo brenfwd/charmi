@@ -368,6 +368,8 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi", "src/notes.md"])
         _, out = self.run_ctx("grep", "-l", "foo", "src/a.charmi", "--include", "*.md")
         self.assertEqual(out.splitlines(), ["src/a.charmi"])
+        _, out = self.run_ctx("grep", "-l", "foo", ":(glob)src/*.charmi", "--include", "*.md")
+        self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi"])
         code, _ = self.run_ctx("grep", "-l", "foo", "src", "--include", "*.rs")
         self.assertEqual(code, 1)
 
@@ -590,6 +592,8 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out.splitlines()[1:], ["5-15\t  ## Parser", "14-14\t    1. numbered item"])
         self.assertEqual(self.run_ctx("doc", "backlog", "-k", "nothing matches")[0], 1)
+        with self.assertRaises(SystemExit):
+            self.run_ctx("doc", "backlog", "-k", "")
         self.assertEqual(self.run_ctx("doc", "backlog", "-k", "nothing", "--items")[0], 1)
 
     def test_doc_lead_prints_each_heading_with_its_first_lines(self):

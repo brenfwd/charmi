@@ -328,6 +328,8 @@ def add_todo(sub) -> None:
 def validate(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.cmd == "doc" and args.items and args.lead is not None:
         p.error("doc: --items and --lead are exclusive")
+    if args.cmd == "doc" and args.k == "":
+        p.error("doc: -k needs a non-empty REGEX")
     if args.cmd == "doc" and args.k and args.query:
         p.error("doc: -k filters the listing; give a heading or -k, not both")
     if args.cmd == "doc" and args.lead is not None and args.lead < 0:
