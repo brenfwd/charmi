@@ -435,15 +435,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
   * Bit fields: done (`@wire.bits`, D-2780; examples/dns `Flags` migrated).  examples/websocket `Frame` stays a custom
     codec: its 7-bit length selects one of three extended-length forms, which `present_if` (nonzero) cannot express.
-  * Custom codec state: `Ctx` carries only the version, so DNS name *compression on encode* (which needs the names
-    already written) is a `Compressor` outside the codec (examples/dns `msg.charmi`).  A `Ctx` user value (`cx.user`) or
-    an `Out` that can hold codec state would put it inside.
-  * Delimiter / line framing (`Framing` kind with a delimiter and a max): examples/http parses CRLF text by hand
-    (`parse_head`, `parse_chunked`, `Session`: std.pipe's idea written again for text).
-  * A framer interface for std.pipe: a WebSocket frame's length is in its header in three forms, so `pipe.Framed` (length
-    prefix) cannot cut it; examples/websocket keeps its own buffer.  A framer that is "decode a whole frame from the front,
-    or need more" (`Frame.wire_decode` itself) would also make masking a frame layer.  The HTTP -> frames protocol switch is
-    hand-written for the same reason (`pipe.Switch` swaps byte layers only).
+  * ~~Custom codec state~~ done in std-wire-3 (D-3301): `Out.remember` / `Out.recall`; DNS name compression is inside
+    `Name.wire_encode`, the `Compressor` is gone.
+  * ~~Delimiter / line framing~~ done: `pipe.Delimited` / `pipe.Lines` existed; examples/http now runs on `pipe.Http`
+    (head, `Content-Length` and chunked bodies cut by std.pipe, D-3301); `parse_chunked` and the hand-made buffer are gone.
+  * ~~A framer interface for std.pipe~~ done: examples/websocket cuts frames with `pipe.WebSocket` and switches from
+    HTTP with `upgrade_to` (D-3301).  Masking as a frame layer is not done: the frame codec still unmasks into the message.
   * `std.wire.Error.Truncated` and `std.pipe.Error.Truncated` share a variant name, so a function meeting both cannot use an
     inferred `!T` (T030): each demo declares an enum with `@from`.  Renaming one (`pipe.Error.StreamEnd`) would remove it.
   * std has no base64 (examples/websocket/src/ws/base64.charmi: encode only).
