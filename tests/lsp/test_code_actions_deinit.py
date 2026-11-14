@@ -201,7 +201,7 @@ class ReviewFindingsTest(unittest.TestCase):
 
     def test_no_generated_deinit_beside_a_fallible_release(self):
         self.assertEqual(self.titles_at("const F", 6), [])
-        self.assertEqual(self.titles_at("let f = F"), [])
+        self.assertEqual(self.titles_at("let f = F"), ["Add `defer f.close()`"])
 
     def test_deinit_only_and_after_the_comment(self):
         pos = offset_to_pos(REVIEW_PROGRAM, REVIEW_PROGRAM.index("let t = T"))
@@ -305,3 +305,103 @@ class ReviewFindingsTest(unittest.TestCase):
         after_all = apply_edits(after_gen, acts2[0]["edit"]["changes"][u2])
         diags = self.c.open(uri_for("code_actions_deinit_unmask_3.charmi"), after_all)
         self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
+
+    def test_generate_deinit_with_meta_release_fields(self):
+        src = (
+            "import std.collections.List\n"
+            "import std.meta\n\n"
+            "const Pair = linear struct {\n"
+            "    first: List(u8),\n"
+            "    second: List(u8),\n"
+            "    tag: u32,\n"
+            "}\n\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_deinit_meta.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("Pair") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        titles = [a["title"] for a in acts]
+        self.assertIn("Generate `deinit` for `Pair`", titles)
+        self.assertIn("Generate `deinit` for `Pair` (`std.meta.release_fields`)", titles)
+        meta_act = [a for a in acts if "release_fields" in a["title"]][0]
+        after = apply_edits(src, meta_act["edit"]["changes"][uri])
+        self.assertIn("meta.release_fields(self)", after)
+        diags = self.c.open(uri_for("code_actions_deinit_meta_after.charmi"), after)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
+
+    def test_generate_deinit_enum_tuple_payloads(self):
+        src = (
+            "import std.collections.List\n\n"
+            "const Item = linear enum {\n"
+            "    Empty,\n"
+            "    Pair(List(u8), List(u8)),\n"
+            "    Mixed(u32, List(u8)),\n"
+            "}\n\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_deinit_enum_tuple.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("Item") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Generate `deinit` for `Item`"])
+        after = apply_edits(src, acts[0]["edit"]["changes"][uri])
+        self.assertIn(".Pair(x0, x1) => {", after)
+        self.assertIn("x1.deinit()", after)
+        self.assertIn("x0.deinit()", after)
+        self.assertIn(".Mixed(_, x1) => {", after)
+        diags = self.c.open(uri_for("code_actions_deinit_enum_tuple_after.charmi"), after)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
+
+    def test_generate_deinit_fallible_field_and_enum(self):
+        src = (
+            "import std.collections.List\n\n"
+            "const Port = linear struct {\n"
+            "    id: u32,\n"
+            "    pub fn close(self: Self) !void {\n"
+            "        let Port { id: _ } = self\n"
+            "        Ok()\n"
+            "    }\n"
+            "}\n\n"
+            "const Session = linear struct {\n"
+            "    buf: List(u8),\n"
+            "    port: Port,\n"
+            "}\n\n"
+            "const Handle = linear enum {\n"
+            "    Closed,\n"
+            "    Open(Port, List(u8)),\n"
+            "}\n\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_deinit_fallible.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("Session") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []}})
+        self.assertIn("Generate `deinit` for `Session`", [a["title"] for a in acts])
+        session_act = [a for a in acts if a["title"] == "Generate `deinit` for `Session`"][0]
+        after_s = apply_edits(src, session_act["edit"]["changes"][uri])
+        self.assertIn("pub fn deinit(self: Self) !void {", after_s)
+        self.assertIn("let _r0 = port.close()", after_s)
+        self.assertIn("buf.deinit()", after_s)
+        self.assertIn("_r0?", after_s)
+        self.assertIn("Ok()", after_s)
+        diags_s = self.c.open(uri_for("code_actions_deinit_fallible_s.charmi"), after_s)
+        self.assertEqual([d.get("code") for d in diags_s if d.get("severity") == 1], [])
+
+        u2 = uri_for("code_actions_deinit_fallible_enum.charmi")
+        self.c.open(u2, after_s)
+        pos2 = offset_to_pos(after_s, after_s.index("Handle") + 1)
+        acts2 = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": u2}, "range": {"start": pos2, "end": pos2},
+            "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts2], ["Generate `deinit` for `Handle`"])
+        after_e = apply_edits(after_s, acts2[0]["edit"]["changes"][u2])
+        self.assertIn(".Open(x0, x1) => {", after_e)
+        diags_e = self.c.open(uri_for("code_actions_deinit_fallible_e.charmi"), after_e)
+        self.assertEqual([d.get("code") for d in diags_e if d.get("severity") == 1], [])

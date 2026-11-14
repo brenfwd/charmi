@@ -126,7 +126,7 @@ class CodeActionTest(unittest.TestCase):
         self.assertIn("Release `b` before this `return`", titles)
         act = acts[titles.index("Release `b` before this `return`")]
         text, errors = self.after(act)
-        self.assertIn("    if stop {\n        b.deinit()\n        return 0 }\n", text)
+        self.assertIn("    if stop {\n        b.deinit()\n        return 0\n    }\n", text)
         self.assertEqual(errors.count("L001"), 3)
 
     def test_add_defer_for_a_parameter(self):
@@ -193,6 +193,221 @@ class CodeActionTest(unittest.TestCase):
     def test_an_action_that_would_not_compile_is_not_offered(self):
         # `Mutex(Buf).deinit()` needs a disposable `Buf`: the check rejects the generated body.
         self.assertEqual(self.actions_at("const Guarded", 6), [])
+
+    def check_doc_fix(self, src: str, needle: str, expected_title: str, expect_clean: bool = True, delta: int = 0) -> tuple[str, list]:
+        CodeActionTest.n += 1
+        uri = uri_for(f"code_actions_extra_{self.n}.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index(needle) + delta)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri},
+            "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []},
+        })
+        titles = [a["title"] for a in acts]
+        self.assertIn(expected_title, titles, f"got {titles} at {needle!r}")
+        act = acts[titles.index(expected_title)]
+        text = apply_edits(src, act["edit"]["changes"][uri])
+        diags = self.c.open(uri_for(f"code_actions_extra_after_{self.n}.charmi"), text)
+        errs = [d.get("code") for d in diags if d.get("severity") == 1]
+        if expect_clean:
+            self.assertEqual(errs, [], f"errors after {expected_title}: {diags}\n{text}")
+        return text, errs
+
+    def test_fallible_release_defer_and_non_fallible_rejection(self):
+        src = (
+            "const E = enum { Bad }\n"
+            "const File = linear struct {\n"
+            "    fd: i32,\n"
+            "    pub fn close(self: Self) E!void {\n"
+            "        let File { fd: _ } = self\n"
+            "        Ok()\n"
+            "    }\n"
+            "}\n"
+            "fn ok_fn() E!void {\n"
+            "    let f = File { fd: 1 }\n"
+            "    return Ok()\n"
+            "}\n"
+            "fn no_err() void {\n"
+            "    let g = File { fd: 2 }\n"
+            "    return\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        text, _ = self.check_doc_fix(src, "let f = File", "Add `defer f.close()`", expect_clean=False)
+        self.assertIn("    let f = File { fd: 1 }\n    defer f.close()\n    return Ok()\n", text)
+        text_ret, _ = self.check_doc_fix(src, "return Ok()", "Release `f` before this `return`", expect_clean=False)
+        self.assertIn("    f.close()?\n    return Ok()\n", text_ret)
+        # Non-fallible function `no_err` must NOT be offered `Release g before this return` (`g.close()?` fails to check).
+        uri = uri_for("code_actions_fallible_reject.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index("    return\n}") + 4)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri},
+            "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": []},
+        })
+        self.assertNotIn("Release `g` before this `return`", [a["title"] for a in acts])
+
+    def test_option_linear_local_release(self):
+        src = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n"
+            "fn maybe(flag: bool) ?Buf { if flag { Some(Buf { n: 1 }) } else { None } }\n"
+            "fn f(flag: bool) void {\n"
+            "    let o = maybe(flag)\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        text, _ = self.check_doc_fix(src, "let o = maybe", "Release `o` before end of scope")
+        self.assertIn("    if o is Some(v) { v.deinit() }\n", text)
+
+    def test_tuple_pattern_bindings(self):
+        src = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n"
+            "fn pair() (Buf, Buf) { (Buf { n: 1 }, Buf { n: 2 }) }\n"
+            "fn f() void {\n"
+            "    let (a, b) = pair()\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        text, errs = self.check_doc_fix(src, "let (a, b)", "Add `defer a.deinit()`", expect_clean=False)
+        self.assertEqual(errs, ["L001"])
+        text2, _ = self.check_doc_fix(text, "b) = pair()", "Add `defer b.deinit()`")
+        self.assertIn("defer a.deinit()", text2)
+        self.assertIn("defer b.deinit()", text2)
+
+    def test_errdefer_when_consumed_on_success(self):
+        src = (
+            "const E = enum { Fail }\n"
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n"
+            "fn check(ok: bool) E!void { if ok { Ok() } else { Err(E.Fail) } }\n"
+            "fn build(ok: bool) E!Buf {\n"
+            "    let b = Buf { n: 1 }\n"
+            "    check(ok)?\n"
+            "    Ok(b)\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        text, _ = self.check_doc_fix(src, "let b = Buf", "Add `errdefer b.deinit()`")
+        self.assertIn("    let b = Buf { n: 1 }\n    errdefer b.deinit()\n    check(ok)?\n", text)
+
+    def test_duplicate_and_borrowed_release(self):
+        src_dup = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n"
+            "fn dup() void {\n"
+            "    let b = Buf { n: 1 }\n"
+            "    b.deinit()\n"
+            "    b.deinit()\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        after1, _ = self.check_doc_fix(src_dup, "    b.deinit()\n}", "Remove duplicate release", delta=4)
+        self.assertEqual(after1.count("b.deinit()"), 1)
+
+        src_borr = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n"
+            "fn borrowed(b: &Buf) void {\n"
+            "    b.deinit()\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        after2, _ = self.check_doc_fix(src_borr, "fn borrowed(b: &Buf) void {\n    b.deinit()", "Remove release of borrowed value", delta=len("fn borrowed(b: &Buf) void {\n    "))
+        self.assertEqual(after2.count("b.deinit()"), 0)
+
+    def test_borrow_and_clone_quick_fixes(self):
+        src_t001 = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n"
+            "fn read_b(b: &Buf) u32 { b.n }\n"
+            "fn f() u32 {\n"
+            "    let b = Buf { n: 1 }\n"
+            "    let n = read_b(b)\n"
+            "    b.deinit()\n"
+            "    n\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        t1, _ = self.check_doc_fix(src_t001, "read_b(b)", "Borrow instead of move (`&b`)", delta=7)
+        self.assertIn("read_b(&b)", t1)
+
+        src_clone = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "    pub fn clone(self: &Self) Buf { Buf { n: self.n } }\n"
+            "}\n"
+            "fn take(b: Buf) void { b.deinit() }\n"
+            "fn read_b(b: &Buf) u32 { b.n }\n"
+            "fn twice() void {\n"
+            "    let b = Buf { n: 1 }\n"
+            "    take(b)\n"
+            "    take(b)\n"
+            "}\n"
+            "fn while_borrowed() u32 {\n"
+            "    var b = Buf { n: 2 }\n"
+            "    let r = &b\n"
+            "    take(b)\n"
+            "    let n = read_b(r)\n"
+            "    b.deinit()\n"
+            "    n\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        t2, _ = self.check_doc_fix(src_clone, "    take(b)\n    take(b)", "Clone value (`b.clone()`)", expect_clean=False, delta=21)
+        self.assertIn("take(b.clone())", t2)
+        t3, _ = self.check_doc_fix(src_clone, "    let r = &b\n    take(b)", "Clone value (`b.clone()`)", expect_clean=False, delta=24)
+        self.assertIn("take(b.clone())", t3)
+
+    def test_formatter_on_changed_range_preserves_unrelated_lines(self):
+        import os, subprocess, sys
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tests"))
+        import compiler
+        src = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n"
+            "fn messy(  )   void { }\n"
+            "fn leak() void {\n"
+            "    let b = Buf { n: 1 }\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        text, _ = self.check_doc_fix(src, "let b = Buf", "Add `defer b.deinit()`")
+        # Untouched messy line stays verbatim, while edited function is formatted.
+        self.assertIn("fn messy(  )   void { }\n", text)
+        self.assertIn("fn leak() void {\n    let b = Buf { n: 1 }\n    defer b.deinit()\n}\n", text)
+        # Clean input remains `fmt --check` clean after the code action.
+        clean_src = (
+            "const Buf = linear struct {\n"
+            "    n: u32,\n\n"
+            "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
+            "}\n\n"
+            "fn leak() void {\n"
+            "    let b = Buf { n: 1 }\n"
+            "}\n\n"
+            "pub fn main() void {}\n"
+        )
+        clean_after, _ = self.check_doc_fix(clean_src, "let b = Buf", "Add `defer b.deinit()`")
+        fmt_chk = subprocess.run([compiler.charmc_binary(), "fmt", "--check", "-"], input=clean_after, capture_output=True, text=True)
+        self.assertEqual(fmt_chk.returncode, 0, fmt_chk.stdout + fmt_chk.stderr)
 
 
 if __name__ == "__main__":

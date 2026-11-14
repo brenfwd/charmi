@@ -133,8 +133,24 @@ class SkeletonsTest(unittest.TestCase):
         self.assertEqual([a["title"] for a in acts],
                          ["Add `wire_decode` and `wire_encode` to `Msg` (placeholder bodies)"])
         after = apply_edits(src, acts[0]["edit"]["changes"][uri])
-        self.assertIn("pub fn wire_decode(comptime proto: wire.Protocol, r: &mut wire.In, data: []u8, cx: wire.Ctx) wire.Error!Self { loop {} }", after)
-        self.assertIn("pub fn wire_encode(self: &Self, comptime proto: wire.Protocol, out: &mut wire.Out, cx: wire.Ctx) wire.Error!void { Ok() }", after)
+        self.assertIn(
+            "    pub fn wire_decode(\n"
+            "        comptime proto: wire.Protocol,\n"
+            "        r: &mut wire.In,\n"
+            "        data: []u8,\n"
+            "        cx: wire.Ctx,\n"
+            "    ) wire.Error!Self { loop {} }",
+            after,
+        )
+        self.assertIn(
+            "    pub fn wire_encode(\n"
+            "        self: &Self,\n"
+            "        comptime proto: wire.Protocol,\n"
+            "        out: &mut wire.Out,\n"
+            "        cx: wire.Ctx,\n"
+            "    ) wire.Error!void { Ok() }",
+            after,
+        )
         self.assertEqual(self.compile_check(after), [])
 
     def test_header_skeleton_generators_and_charmc_fix_ignores_placeholders(self):
