@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -353,6 +354,49 @@ class CtxTest(unittest.TestCase):
         self.assertIn("[helper works 19-21] ", out)
         code, out = self.run_ctx("grep", "nomatchanywhere", "src")
         self.assertEqual(code, 1)
+
+    def calls_fixture(self):
+        self.write("src/names.py", "def alpha():\n    pass\n\n\ndef beta():\n    alpha()\n\n\ndef gamma():\n    alpha()\n    beta()\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+
+    def test_grep_at_prints_the_first_declarations_hit(self):
+        self.calls_fixture()
+        code, out = self.run_ctx("grep", "alpha\\(", "src/names.py", "--at", "1")
+        self.assertEqual(code, 0)
+        self.assertIn("== src/names.py:1-2", out)
+        self.assertNotIn("== src/names.py:5-6", out)
+        _, out = self.run_ctx("grep", "--at", "alpha\\(", "src/names.py")  # a bare --at takes the default, 3
+        self.assertIn("== src/names.py:5-6", out)
+        self.assertIn("== src/names.py:9-11", out)
+
+    def test_grep_repeated_e_gives_one_block_per_pattern(self):
+        self.calls_fixture()
+        for argv in (("-e", "alpha\\(", "-e", "beta\\(", "src"), ("alpha\\(", "-e", "beta\\(", "src")):
+            code, out = self.run_ctx("grep", *argv)
+            self.assertEqual(code, 0)
+            self.assertIn("== alpha\\(\n3 hits in 1 files", out)
+            self.assertIn("== beta\\(\n2 hits in 1 files", out)
+        code, out = self.run_ctx("grep", "-e", "alpha\\(", "-e", "nothingmatches", "src")
+        self.assertEqual(code, 0)  # fails only when every pattern misses
+        self.assertIn("no match of `nothingmatches`", out)
+
+    def test_grep_no_match_names_the_closest_identifiers(self):
+        self.calls_fixture()
+        code, out = self.run_ctx("grep", "alpah", "src")
+        self.assertEqual(code, 1)
+        self.assertIn("closest names: alpha", out)
+
+    def test_find_gives_definition_and_uses_per_name(self):
+        self.calls_fixture()
+        with unittest.mock.patch("xcli.lsp.pick_compiler", return_value=("", False)):
+            code, out = self.run_ctx("find", "alpha", "beta", "src")
+        self.assertEqual(code, 0)
+        self.assertLess(out.index("== alpha"), out.index("== beta"))
+        self.assertIn("src/names.py:1-2\n  def alpha():", out)
+        self.assertIn("(declaration text only", out)
+        self.assertIn("-- uses\n3 hits in 1 files", out)
+        self.assertIn("[gamma 9-11] alpha()", out)
 
     def test_grep_k_keeps_hits_whose_line_or_declaration_matches(self):
         self.write("src/k.charmi", "fn alpha() {\n    marker(1)\n}\nfn beta() {\n    marker(2)\n    other\n}\n")
@@ -930,11 +974,17 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(lines[-1], "read src/many.charmi:211-300")
 
     def test_at_bad_ranges_are_error_lines_and_other_targets_still_print(self):
-        for rng in ("5-3", "0-2", "1-999"):
+        for rng in ("5-3", "0-2", "999-1000"):
             code, out = self.run_ctx("at", f"src/demo.charmi:{rng}", "src/demo.charmi:8")
             self.assertEqual(code, 1)
             self.assertIn(f"x at: bad range src/demo.charmi:{rng}", out)
             self.assertIn("== src/demo.charmi:7-9", out)
+
+    def test_at_an_end_past_the_file_is_clamped(self):
+        code, out = self.run_ctx("at", "src/demo.charmi:2-999")
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"^== src/demo.charmi:2-2\d\n")
+        self.assertNotIn("bad range", out)
 
     def test_at_mixed_line_and_range_targets_in_markdown_and_charmi(self):
         code, out = self.run_ctx("at", "docs/guide.md:10-11", "src/demo.charmi:20", "docs/guide.md:1-2")

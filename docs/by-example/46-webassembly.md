@@ -8,6 +8,7 @@ argument 0 is the program, so `one two` gives 3.
 
 ```charmi
 import std.io
+import std.str.String
 import std.target
 
 // `comptime if` picks the branch while compiling, so only the matching code is built.
@@ -27,6 +28,15 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "hello from {}", platform())?
     let args = env.args()
     io.println(&mut out, "arguments: {}", args.len())?  // argument 0 is the program, as on any target
+
+    // Files work under a directory the runtime preopens (`--dir .`, which `charmi run` passes).
+    let fs = env.fs()
+    fs.write_file("note.txt", "kept in the current directory\n")?
+    var text = String.init(env.allocator())
+    defer text.deinit()
+    let n = fs.read_to_string("note.txt", &mut text)?
+    io.println(&mut out, "read back {} bytes", n)?
+    fs.remove_file("note.txt")?
     Ok()
 }
 ```
@@ -35,16 +45,19 @@ pub fn main(env: Env) !void {
 $ charmi run 46-webassembly.charmi --target wasm32-wasi -- one two
 hello from WebAssembly (WASI)
 arguments: 3
+read back 30 bytes
 ```
 
 To keep the module, `charmi build 46-webassembly.charmi --target wasm32-wasi -o hello.wasm` writes it, and
-`wasmtime run hello.wasm` runs it.
+`wasmtime run --dir . hello.wasm` runs it (`--dir .` preopens the current directory, which the program's file
+calls need; `charmi run` passes it for you, and `$CHARMI_WASM_RUNNER` replaces the whole command, flags included).
+`charmi test --target wasm32-wasi` runs the tests the same way, each in its own process.
 
 - `comptime if target.is_wasi() { .. }` selects code while compiling, so the other branch is never built. The
   same program runs natively and as wasm; the output above says which it was.
 - Pointers are 4 bytes, but `usize` stays 64 bits.
 - A file path works only under a directory you grant the runtime (`wasmtime run --dir . hello.wasm`, called
-  preopening); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in [Files](29-files.md), not an error number: WASI's differ
+  preopening, as the program above needs); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in [Files](29-files.md), not an error number: WASI's differ
   from Linux's.
 - Threads, sockets, `std.event`, [fibers](28-fibers.md) and `std.crypto` are not available: importing one is
   compile error D005 (error codes are listed in [internals.md](../internals.md)). Spawning a process fails at run time.

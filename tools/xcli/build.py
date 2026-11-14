@@ -18,6 +18,7 @@ COMPILER_PY = os.path.join(ROOT, "tests", "compiler.py")
 FMT_DEFAULT_PATHS = ["std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc"]
 UV_TESTS = ["uv", "run", "--group", "bindgen", "python"]
 UNITTEST_FLAGS = ("-v", "--verbose", "-f", "--failfast", "-b", "--buffer")
+GATE_TIMEOUT_SCALE = "3"
 MODULE_FILE_PATTERNS = ("tests.*.py", "tests/*/*.py")
 
 
@@ -264,6 +265,7 @@ def llvm_link_words() -> list[str]:
 
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
+    os.environ.setdefault("CHARMI_TIMEOUT_SCALE", GATE_TIMEOUT_SCALE)  # the gate's timeout margins (tools/coord/gate.sh)
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
     if is_charmc_module_tests(argv):

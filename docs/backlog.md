@@ -70,7 +70,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 2. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`.
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** done in wave 21 (D-2760..D-2763).  Left from its review: `for x in &mut xs` on a `List` (T001 says `&mut &mut List` for a `&mut List` parameter; `as_mut_slice()` is the form); `math.min(usize, a.len, b.len)` is not proven (a call; `a.len.min(b.len)` is); P005's help after a kill should say "test the index after the change"; the T001 `for` help is one long clause.
 2. **Pattern narrowing (`11e` review):** narrow `let .. else |other|` to the remaining enum variants (lane patterns unit 2).  Per-field binding modes, `let S { a, b } = ref` and N008's `pub mut` are done (D-2740..D-2742).
-1. **`Str` / `[]u8` ordering & `&"lit"` coercion:** done (D-2747, D-2748).  Left from the patterns unit 2 ergonomics review: `"a".cmp("b")` on a literal receiver is N004 (a literal could be a `Str` when the method exists only there) and `x.cmp(..) == .Less` after that N004 adds a T018 cascade; `let ws: []Str = ["pear", "fig"]` is T001 `&[4]u8` vs `&[3]u8` (the `[]Str` element target is not pushed into the literals; `[2]Str` works); `s < 3` with `s: Str` has no help; N004 has no did-you-mean (`Map.put` -> `insert`, `List.items` -> `as_slice`).
+1. **`Str` / `[]u8` ordering & `&"lit"` coercion:** done (D-2747, D-2748).  The patterns unit 2 review's leftovers are done (w21 diag-misc).
 2. **Pattern narrowing (`11e` review):** done (D-2745): `else |other|` is narrowed for `match other` and `let .V(x) = other`.  Per-field binding modes, `let S { a, b } = ref` and N008's `pub mut` are done (D-2740..D-2742).
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
@@ -127,9 +127,7 @@ what `else |other|` binds.  Recorded, not fixed:
 
 ### Found by the 11d reviews (2026-11-10)
 Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
-S007 for `is` chained with a comparison.  Recorded, not fixed:
-- Matching through a reference binds references (`while xs.get(i) is Some(e)`: `e: &T`), as `match` does; the T007 for `t +% e` does not
-  hint `*e` (a general T007 help, not `is`).
+S007 for `is` chained with a comparison.  (The T007 `*e` help for `t +% e` with `e: &T`: done, D-1831.)
 
 ### Found by the 11j ergonomics review (2026-11-10)
 Fixed in the slice: S001 for module-level `pub mut const` and for `mut pub x: T` (one error each, no cascade); the L011 help for a
@@ -158,12 +156,16 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
 ### Distinct numeric types and units of measure (user, 2026-11-07; design answers below, not yet scheduled)
 
 **`distinct` landed in phase 11k (D-1700..D-1705); open friction from its reviews (2026-11-11):**
-- `NodeId.MAX` / `MIN` on a distinct int: the base's constant arrives as an untyped `comptime_int` (T004 "does
-  not fit in `i32`" without context).  11l kept that (D-1713 (5)): on a niche type `NodeId.MAX` is usually the niche,
-  and using it as a `NodeId` is T059; a typed `NodeId.MAX` (the largest valid id) is still open.
 - `std.mem.zero_is_valid(T)` is true for every integer kind, so a `distinct(.niche = 0)` type counts as
-  zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`); it should be false for a niche-0 type (needs a
-  reflection member for the niche).  The range analysis ignores niches (a precision loss, not a hole).  (D-1715)
+  zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`).  `T.niche` exists (D-2840); phase B (lane
+  lang-misc, DN4-B): `return T.niche != Some(0)` in the integer branch, std/mem.charmi:609.  The range analysis
+  ignores niches (a precision loss, not a hole).  (D-1715)
+- `fuzz` of a niche distinct type can generate the niche (`fuzz "x" (a: distinct(.niche = 255) u8)` fails with
+  a = 255): std/testing.charmi `fuzz_int` truncates raw bits to `T`.  Phase B with DN4-B (lane lang-misc): skip
+  `T.niche` there (`T.try_from(x) ?? T.MAX`, typed since D-2842).  (lane reflect review)
+- `?comptime_int` (lane reflect, D-2840): `==` is T007 and `x is Some(5)` is T001 "expected `comptime_int`, found an
+  integer pattern" (sema/pattern.charmi `int_pattern` has no `ComptimeInt` arm); comptime_int is comparable, so its
+  option should be too.  Repro: `const A: ?comptime_int = Some(5)` then `comptime if A is Some(5) { .. }`.
 - `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
   needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
 - `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
@@ -244,9 +246,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
 
 ## 9a `@embed_dir` leftovers (ergonomics review, 2026-11-10)
-* `hash_hex()` returns `[64]u8` by value, so comparing it with a header takes a binding and a slice; a `Entry.etag()` helper
-  or slice-returning API waits for how `std.str` wants to spell small fixed strings.
-* A malformed glob such as `["["]` is a literal `[` (there are no character classes) and reports "matches no file".
+* `Entry.etag()` / `etag_matches` added (D-2820); `etag_matches` takes one tag, not an `If-None-Match` list or `*`.
+* A `[` in a glob is C004 (no character classes; D-2820), so a literal `[id].html` name cannot be matched.
 ### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
 
 - **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
@@ -261,11 +262,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **11r-2 ergonomics review (2026-11-11), deferred.**  (1) A `void` closure accepts a trailing value
   (`fn (back) { back.deinit(); 7 }` compiles; `return 7` is T001): general tail-value rule for `void` functions,
   not the helpers'; decide with the language owner whether a non-`void` tail in a `void` body is an error.
+- **11r ergonomics review (2026-11-11), deferred.**  ((1)-(3) done in w21 diag-misc.)  (4) No `String.push_bytes([]u8)` / `Str.from_ascii`: ASCII bytes go through
+  `Str.from_utf8(..)?`.
 - **11r ergonomics review (2026-11-11), deferred.**  (1) `ok_or` / `ok_or_else` take no hint from a `let` annotation
   (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
   capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import
-  std.str.String" help.  (4) No `String.push_bytes([]u8)` / `Str.from_ascii`: ASCII bytes go through
-  `Str.from_utf8(..)?`.
+  std.str.String" help.  (4) `String.push_bytes([]u8)` / `Str.from_ascii` added (D-2820).
 - **LSP: a `let` bound to a desugared built-in call** (`let r = o.ok_or(.X)`) has no type in the index, so `r.`
   completes nothing (a `let w = f()` does).  The index takes a `let`'s type from its init; the desugared block's
   type is not recorded there.
@@ -338,11 +340,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### Strings and printing follow-ups (phase 11w, 2026-11-11; D-1820..D-1826)
 
 - **11w review leftovers** (D-1827): C011 of a malformed `io.println(..)` points into std/io.charmi instead of the
-  call; N001 for `Str` could suggest `import std.str.Str`; a bare `let x = "abc"` is `&[3]u8` (by design; the N004
+  call; a bare `let x = "abc"` is `&[3]u8` (by design; the N004
   help names the annotation).  (LSP hover on a coerced literal and `len` in completion after `xs.`: done, D-1829.)
+- **w21 diag-misc ergonomics review, open (minor):** a `!void` body ending in a `let` or in a value-yielding `x?`
+  (`E!u32` -> `u32`) has no T001 help (only a `void` tail does); the fmt-width N001 help says "declare it before the
+  call" also inside a closure, where it needs a capture too, and its span is the whole `fmt(..)` call, not `w$`;
+  `io.println(out, ..)` with `out` not a reference names the macro's expansion in its T001; `u.eq("abc")` with
+  `u: Str` is T001 (`&Str` vs `&[3]u8`: a literal argument is not read as a `Str`).  DN10 (a warning for a local
+  shadowing an import alias; a module naming itself by its full path) was not started (time box).
 - **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
   resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
-  `out.println(fmt("x = {}", x))`.  Also `String` as an `io.Writer` (so `io.print(&mut s, ..)` appends).
+  `out.println(fmt("x = {}", x))`.  (`String` as an `io.Writer`, so `io.print(&mut s, ..)` appends: done, D-3280.)
 - **11w unit 2 ergonomics review** (D-1829): a `!void` body ending in `x?` (a `void`) is T001 with the D-124
   inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
   `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
@@ -364,9 +372,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 - 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
   private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
-  hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
+  hidden fields (`T.private_fields`, D-2841, landed in phase A) would allow padding; needs a seed.
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
+  hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
 - 11s, remaining migration items (item 8; `charmc` typed tuple-key maps and `support/sort.charmi` -> `sort_by_ctx`/`mem.compare`
   done, bit-tagged/hash `u64` maps like `llvmir.bases` and `resolve` `mkey` intentionally kept): the ~255 irregular name
   arms (most map to text that differs from the variant name; `sema/macro_body.charmi` `delim_text` needs `import std.meta as ..`
@@ -379,8 +388,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (`mem.dispose`) when a later one fails; owner: 11q unit 5 (Minecraft migration, which needs it for `gen_decode`).
 - `f.annotation(A)` / `of_field` accept any struct `A`, also one never used as an annotation: a typo of `json` for an
   unrelated struct reads `None` silently.  Needs a notion of "annotation type" (D-1760 has none by design).
-- T008 for an unknown annotation argument (`@json(nme = ..)`) has no "did you mean `name`" (nor does any struct
-  literal's T008).
 
 ### std.wire follow-ups (phase 11q unit 3, 2026-11-11; D-1766 "Reviews"; owner: 11q unit 4 unless noted)
 - Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
@@ -401,7 +408,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
   prefixes (only `.Sub` and varint fields have it); conditional fields block a declarative MQTT PUBLISH.
 - From the Minecraft migration (unit 5, D-1768; owner: a std.wire follow-up unit unless noted):
-  * A protocol default string unit (`Protocol.unit`): every Minecraft string repeats `unit = .Utf16` (17 fields).
+  * Done (lane fielddefaults-b, D-3265): `Protocol.unit` (default `.Bytes`); Minecraft sets `unit: .Utf16` once.
   * `dispatch_skipping(.., &E.SKIP)` (D-2780) removed `codec.dispatch`'s loop; the server's `read_login` still loops
     (it reads frames, not packets), and `skip = (..)` on the enum waits for the item below.
   * T030 (charmc; owner: a charmc lane): an inferred error set that gets both `ProtoError` (which lifts
@@ -418,8 +425,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
   all need them: done, `In.line` / `In.decimal` / `In.peek`, with `negative` / `truncated` / `too_deep` and
   `Error.TooDeep`, D-2780).  Open: a custom `wire_encode` must end in a bare `out.raw(..)` (an `Ok()` tail gives T001);
-  a `Protocol.prefix = .Decimal` text length; `Protocol.unit` (needs struct field defaults: every `Protocol` literal
-  would change); a `Ctx` user value for codec state (DNS compression on encode).
+  a `Protocol.prefix = .Decimal` text length (`Protocol.unit` is done); a `Ctx` user value for codec state (DNS compression on encode).
 
 - From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
   * Bit fields: done (`@wire.bits`, D-2780; examples/dns `Flags` migrated).  examples/websocket `Frame` stays a custom
@@ -542,11 +548,6 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - Every socket send repeats `consume_all_output`, `write`, a drain loop over `output()`; wanted a `send(writer)` that keeps an offset for retries (the server needs the offset for its `broken` flag and `check(w)` between waits).
 - `feed` copies from a caller's read buffer (`fill(reader)` cannot express the 50 ms park + `check`); a `fill` taking a read closure or a spare-capacity slice would avoid the copy.
 - A frame that failed to reach the socket with encryption on has advanced the cipher: fixed in conn.charmi (`broken` also when `crypt.is_on()`); no regression test (needs a failing socket under the fiber scheduler).
-## 12j fuzz blocks: review findings left open (2026-11-11)
-
-- A struct with a non-`pub` field reaches `build` and gets N008 (its help already says to declare every field `pub`) instead of C011: field rows have no visibility to test in `fuzz_kind`.
-- A tuple parameter gives C011 (the stray C012 is fixed).
-
 ## std.pipe unit 6 leftovers (lane 11y-u5, D-2192; D-2280, D-2281)
 
 - Done in 11y-c (D-2280): hover lists a stack's layers (a const bound to `pipe.Stack(..)`); `upgrade_to` is symmetric (a
@@ -574,3 +575,5 @@ package (and kept across requests), so references cost one package analysis, not
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
+
+* Overwriting a field does not drop the loan it held (`rd.src = &tmp; rd.src = &arr` keeps `tmp` borrowed) — imprecision, not unsound (sealedview review, D-3281).
