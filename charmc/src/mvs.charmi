@@ -612,3 +612,244 @@ test "allowed hosts" {
     testing.expect(not host_allowed("git.corp", "file"))?
     testing.expect(not host_allowed("git", "git.corp"))?
 }
+
+// -- canonical URLs and reverse-DNS package ids (phase 12g, D-2002 / D-2004) -------------
+
+fn trim_git_url(url: []u8) []u8 {
+    var s = url
+    while s.len > 0 and byte(s, s.len -% 1) == 47 { s = s.slice(0, s.len -% 1) ?? "" }
+    if mem.ends_with(u8, s, ".git") { s = s.slice(0, s.len -% 4) ?? "" }
+    while s.len > 0 and byte(s, s.len -% 1) == 47 { s = s.slice(0, s.len -% 1) ?? "" }
+    s
+}
+
+/// Splits `trim_git_url(url)` into `(is_file, auth_no_user, path_without_leading_slash)`.
+/// For `file:` or local paths, `is_file` is true, `auth_no_user` is `"file"`, and `path` is the local path.
+fn split_repo_parts(s: []u8) (bool, []u8, []u8) {
+    if mem.index_of(u8, s, 58) is Some(k) and byte(s, k +% 1) == 47 and byte(s, k +% 2) == 47 {
+        let scheme = s.slice(0, k) ?? ""
+        let rest = s.slice(k +% 3, s.len) ?? ""
+        if scheme == "file" {
+            var p = rest
+            while p.len > 0 and byte(p, 0) == 47 { p = p.slice(1, p.len) ?? "" }
+            return (true, "file", p)
+        }
+        var slash = rest.len
+        var i: usize = 0
+        while i < rest.len {
+            if byte(rest, i) == 47 {
+                slash = i
+                break
+            }
+            i = i +% 1
+        }
+        var auth = rest.slice(0, slash) ?? ""
+        if last_index(auth, 64) is Some(at) { auth = auth.slice(at +% 1, auth.len) ?? "" }
+        let path = if slash < rest.len { rest.slice(slash +% 1, rest.len) ?? "" } else { "" }
+        return (false, auth, path)
+    }
+    if byte(s, 0) == 47 or byte(s, 0) == 46 {
+        var p = s
+        while p.len > 0 and byte(p, 0) == 47 { p = p.slice(1, p.len) ?? "" }
+        return (true, "file", p)
+    }
+    // Either SCP `user@host:path` (`:` before any `/`) or `host/user/repo`.
+    var i: usize = 0
+    while i < s.len {
+        let c = byte(s, i)
+        if c == 58 {  // ':'
+            var auth = s.slice(0, i) ?? ""
+            if last_index(auth, 64) is Some(at) { auth = auth.slice(at +% 1, auth.len) ?? "" }
+            var path = s.slice(i +% 1, s.len) ?? ""
+            while path.len > 0 and byte(path, 0) == 47 { path = path.slice(1, path.len) ?? "" }
+            return (false, auth, path)
+        }
+        if c == 47 {  // '/'
+            var auth = s.slice(0, i) ?? ""
+            if last_index(auth, 64) is Some(at) { auth = auth.slice(at +% 1, auth.len) ?? "" }
+            let path = s.slice(i +% 1, s.len) ?? ""
+            return (false, auth, path)
+        }
+        i = i +% 1
+    }
+    var auth = s
+    if last_index(auth, 64) is Some(at) { auth = auth.slice(at +% 1, auth.len) ?? "" }
+    (false, auth, "")
+}
+
+/// Canonical repository URL identity for deduplication and MVS matching:
+/// strips trailing `/`, `.git`, protocol (`https://`, `ssh://`, `git://`), `user@`,
+/// normalizes SCP `:` to `/` and lowercases host; keeps `file:///...` paths intact (less `.git`).
+pub fn canonical_repo_url(url: []u8, out: &mut List(u8)) AllocError!void {
+    let s = trim_git_url(url)
+    let (is_file, auth, path) = split_repo_parts(s)
+    if is_file {
+        if mem.starts_with(u8, s, "file://") {
+            return out.extend_from_slice(s)
+        }
+        out.extend_from_slice("file:///")?
+        return out.extend_from_slice(path)
+    }
+    var ha = auth
+    while ha.len > 1 and byte(ha, ha.len -% 1) == 46 { ha = ha.slice(0, ha.len -% 1) ?? "" }
+    for c in ha {
+        out.push(if c >= 65 and c <= 90 { c +% 32 } else { c })?
+    }
+    if path.len > 0 {
+        out.push(47)?
+        out.extend_from_slice(path)?
+    }
+    Ok()
+}
+
+fn is_charmi_keyword(seg: []u8) bool {
+    let kws: [39][]u8 = [
+        "fn",
+        "struct",
+        "enum",
+        "union",
+        "type",
+        "const",
+        "let",
+        "var",
+        "mut",
+        "if",
+        "else",
+        "while",
+        "for",
+        "in",
+        "loop",
+        "break",
+        "continue",
+        "return",
+        "match",
+        "comptime",
+        "pub",
+        "import",
+        "package",
+        "extern",
+        "unsafe",
+        "linear",
+        "and",
+        "or",
+        "not",
+        "true",
+        "false",
+        "null",
+        "defer",
+        "try",
+        "as",
+        "quote",
+        "interface",
+        "dyn",
+        "errdefer",
+    ]
+    for kw in kws {
+        if seg == kw { return true }
+    }
+    false
+}
+
+fn push_id_seg(raw: []u8, first_seg: &mut bool, out: &mut List(u8)) AllocError!void {
+    if raw.len == 0 { return Ok() }
+    let start_idx = out.len()
+    if not *first_seg { out.push(46)? }
+    let seg_start = out.len()
+    var i: usize = 0
+    while i < raw.len {
+        let c = byte(raw, i)
+        let lc = if c >= 65 and c <= 90 { c +% 32 } else { c }
+        let ok = (lc >= 97 and lc <= 122) or (lc >= 48 and lc <= 57) or lc == 95
+        if i == 0 and lc >= 48 and lc <= 57 {
+            out.push(95)?
+        }
+        out.push(if ok { lc } else { 95 })?
+        i = i +% 1
+    }
+    let slice = out.as_slice().slice(seg_start, out.len()) ?? ""
+    if slice.len == 0 {
+        out.truncate(start_idx)
+        return Ok()
+    }
+    if is_charmi_keyword(slice) { out.push(95)? }
+    *first_seg = false
+    Ok()
+}
+
+/// Maps a repository URL (`github.com/foo/http`, `https://github.com/foo/http.git`, ...)
+/// to its reverse-DNS package identifier (`com.github.foo.http`), sanitizing segments
+/// into valid Charmi identifiers.
+pub fn reverse_dns_id(url: []u8, out: &mut List(u8)) AllocError!void {
+    let s = trim_git_url(url)
+    let (is_file, auth, path) = split_repo_parts(s)
+    var first_seg = true
+    if is_file {
+        push_id_seg("file", &mut first_seg, out)?
+    } else {
+        // Strip optional :port (or [ipv6]:port) from host before splitting on '.'.
+        var host = auth
+        if byte(host, 0) == 91 {
+            if mem.index_of(u8, host, 93) is Some(b) { host = host.slice(1, b) ?? "" }
+        } else if mem.index_of(u8, host, 58) is Some(c) {
+            host = host.slice(0, c) ?? ""
+        }
+        while host.len > 1 and byte(host, host.len -% 1) == 46 {
+            host = host.slice(0, host.len -% 1) ?? ""
+        }
+        // Reverse host components separated by '.' (and ':' for literal IPv6).
+        var end = host.len
+        var i = host.len
+        while i > 0 {
+            i = i -% 1
+            let c = byte(host, i)
+            if c == 46 or c == 58 {
+                let part = host.slice(i +% 1, end) ?? ""
+                push_id_seg(part, &mut first_seg, out)?
+                end = i
+            }
+        }
+        let head = host.slice(0, end) ?? ""
+        push_id_seg(head, &mut first_seg, out)?
+    }
+    // Forward path components separated by '/'.
+    var pstart: usize = 0
+    var j: usize = 0
+    while j <= path.len {
+        if j == path.len or byte(path, j) == 47 {
+            let seg = path.slice(pstart, j) ?? ""
+            push_id_seg(seg, &mut first_seg, out)?
+            pstart = j +% 1
+        }
+        j = j +% 1
+    }
+    Ok()
+}
+
+test "canonical repo url and reverse dns id" {
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    canonical_repo_url("https://GitHub.com/foo/http.git", &mut o)?
+    testing.expect_eq([]u8, "github.com/foo/http", o.as_slice())?
+    o.clear()
+    canonical_repo_url("git@github.com:foo/http.git/", &mut o)?
+    testing.expect_eq([]u8, "github.com/foo/http", o.as_slice())?
+    o.clear()
+    canonical_repo_url("ssh://git@github.com/foo/http", &mut o)?
+    testing.expect_eq([]u8, "github.com/foo/http", o.as_slice())?
+    o.clear()
+    canonical_repo_url("file:///tmp/123/http.git", &mut o)?
+    testing.expect_eq([]u8, "file:///tmp/123/http", o.as_slice())?
+
+    o.clear()
+    reverse_dns_id("https://github.com/foo/http.git", &mut o)?
+    testing.expect_eq([]u8, "com.github.foo.http", o.as_slice())?
+    o.clear()
+    reverse_dns_id("git@GitHub.com:Foo/my-http.git", &mut o)?
+    testing.expect_eq([]u8, "com.github.foo.my_http", o.as_slice())?
+    o.clear()
+    reverse_dns_id("https://example.in/123/http-2", &mut o)?
+    testing.expect_eq([]u8, "in_.example._123.http_2", o.as_slice())?
+    o.clear()
+    reverse_dns_id("file:///tmp/123/http.git", &mut o)?
+    testing.expect_eq([]u8, "file.tmp._123.http", o.as_slice())?
+}

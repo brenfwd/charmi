@@ -907,7 +907,7 @@ pub fn commit_with_prefix(
     Ok(Git.Ok)
 }
 
-fn kind_name(k: RefKind) []u8 {
+pub fn kind_name(k: RefKind) []u8 {
     match k {
         RefKind.Rev => "rev",
         RefKind.Tag => "tag",
@@ -1840,13 +1840,15 @@ pub fn toml_string(s: []u8, out: &mut List(u8)) Abort!void {
     put(out, "\"")
 }
 
-/// One `[[package]]` of `charmi.lock`: `deps` a range of `Lock.dep_names`.
+/// One `[[package]]` of `charmi.lock`: `deps` / `aliases` are ranges of `Lock.dep_names` / `Lock.alias_names`.
 pub const LockedPackage = struct {
     pub name: Text,
     pub version: Text,
     pub source: Text,
     pub dep0: u32,
     pub dep1: u32,
+    pub alias0: u32,
+    pub alias1: u32,
     pub rev: Text,
     pub tag: Text,
     pub branch: Text,
@@ -1866,6 +1868,8 @@ pub fn locked_package(name: Text) LockedPackage {
         source: e,
         dep0: 0,
         dep1: 0,
+        alias0: 0,
+        alias1: 0,
         rev: e,
         tag: e,
         branch: e,
@@ -1888,25 +1892,39 @@ pub const Lock = linear struct {
     pub version: i128,
     pub packages: List(LockedPackage),
     pub dep_names: List(Text),
+    pub alias_names: List(Text),
 
     pub fn init() Lock {
         Lock {
             version: LOCK_VERSION,
             packages: List(LockedPackage).init(heap.page()),
-            dep_names: List(Text).init(heap.page())
+            dep_names: List(Text).init(heap.page()),
+            alias_names: List(Text).init(heap.page()),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Lock { version: _, packages, dep_names } = self
+        let Lock { version: _, packages, dep_names, alias_names } = self
         packages.deinit()
         dep_names.deinit()
+        alias_names.deinit()
     }
 }
 
 pub fn lock_get(ds: &Diagnostics, lock: &Lock, name: []u8) ?LockedPackage {
     for p in lock.packages.as_slice() {
         if ds.get_text(p.name) == name { return Some(p) }
+    }
+    None
+}
+
+/// Finds a lock entry whose primary `name` OR one of its `aliases` equals `name`.
+pub fn lock_get_any(ds: &Diagnostics, lock: &Lock, name: []u8) ?LockedPackage {
+    if lock_get(ds, lock, name) is Some(p) { return Some(p) }
+    for p in lock.packages.as_slice() {
+        for a in sub_texts(&lock.alias_names, p.alias0, p.alias1) {
+            if ds.get_text(a) == name { return Some(p) }
+        }
     }
     None
 }
@@ -1951,6 +1969,19 @@ pub fn serialize_lock(ds: &mut Diagnostics, lock: &Lock, out: &mut List(u8)) Abo
             k = k +% 1
         }
         put(out, "]")?
+        if p.alias1 > p.alias0 {
+            deps.clear()
+            deps.extend_from_slice(sub_texts(&lock.alias_names, p.alias0, p.alias1))?
+            diagnostics.sort_texts(ds, &mut deps)
+            put(out, "\naliases = [")?
+            var ak: usize = 0
+            for a in deps.as_slice() {
+                if ak > 0 { put(out, ", ")? }
+                toml_string(ds.get_text(a), out)?
+                ak = ak +% 1
+            }
+            put(out, "]")?
+        }
         if p.rev.len != 0 { line_kv(out, ds, "rev", p.rev)? }
         if p.tag.len != 0 { line_kv(out, ds, "tag", p.tag)? }
         if p.branch.len != 0 { line_kv(out, ds, "branch", p.branch)? }
@@ -2105,6 +2136,8 @@ fn parse_lock_doc(
         var p = locked_package(nm)
         p.dep0 = u32.try_from(lock.dep_names.len()) ?? 0
         p.dep1 = p.dep0
+        p.alias0 = u32.try_from(lock.alias_names.len()) ?? 0
+        p.alias1 = p.alias0
         var k = doc.node(x).first
         while k != 4294967295 {
             let ke = doc.entry(k) ?? break
@@ -2140,6 +2173,34 @@ fn parse_lock_doc(
                         return Ok(false)
                     }
                     p.dep1 = u32.try_from(lock.dep_names.len()) ?? 0
+                },
+                "aliases" => {
+                    var ok = kind_is(v.kind, toml.Kind.Array)
+                    if ok {
+                        var d = v.first
+                        while d != 4294967295 {
+                            let de = doc.entry(d) ?? break
+                            d = de.next
+                            let dv = doc.node(de.val)
+                            if not kind_is(dv.kind, toml.Kind.Str) {
+                                ok = false
+                            } else {
+                                lock.alias_names.push(dv.text)?
+                            }
+                        }
+                    }
+                    if not ok {
+                        let m = ds.mark()
+                        ds.push("`aliases` of `")?
+                        ds.push_text(nm)?
+                        ds.push("` in `")?
+                        ds.push(path)?
+                        ds.push("` must be a list of strings")?
+                        let t = ds.since(m)
+                        lock_error(ds, file, t, 1)?
+                        return Ok(false)
+                    }
+                    p.alias1 = u32.try_from(lock.alias_names.len()) ?? 0
                 },
                 "version" |
                     "source" |
@@ -2322,6 +2383,27 @@ fn by_name(ds: &Diagnostics, sp: &SearchPath, g: &Graph, name: []u8) ?u32 {
     None
 }
 
+fn same_canon_url(alloc: mem.Allocator, a: []u8, b: []u8) Abort!bool {
+    var ca = List(u8).init(alloc)
+    defer ca.deinit()
+    var cb = List(u8).init(alloc)
+    defer cb.deinit()
+    oom(mvs.canonical_repo_url(strip_git_prefix(a), &mut ca))?
+    oom(mvs.canonical_repo_url(strip_git_prefix(b), &mut cb))?
+    Ok(ca.as_slice() == cb.as_slice())
+}
+
+fn by_canon_url(ds: &Diagnostics, sp: &SearchPath, g: &Graph, url: []u8) Abort!?u32 {
+    for i in g.packages.as_slice() {
+        if sp.packages.get(i as usize) is Some(p) and p.url.len != 0 {
+            if same_canon_url(ds.alloc(), ds.get_text(p.url), url)? {
+                return Ok(Some(i))
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Adds the packages' roots to `sp` (after the `-I` roots, before std).
 pub fn install(ds: &mut Diagnostics, g: &Graph, sp: &mut SearchPath) Abort!void {
     sp.deps.clear()
@@ -2409,6 +2491,7 @@ fn spec_source_text(ds: &mut Diagnostics, spec: &DepSpec) Abort!void {
 /// The tag chosen for a repository whose requirements are string-form (`"URL@v1.4"`, vsel.charmi).
 pub const Pick = struct {
     pub url: Text,
+    pub canon_url: Text,
     pub tag: Text,
 }
 
@@ -2508,6 +2591,13 @@ pub fn keep_other_entries(ds: &Diagnostics, old: &Lock, now: &mut Lock) Abort!vo
             k = k +% 1
         }
         q.dep1 = u32.try_from(now.dep_names.len()) ?? return Err(Abort.Internal)
+        q.alias0 = u32.try_from(now.alias_names.len()) ?? return Err(Abort.Internal)
+        var ak = p.alias0
+        while ak < p.alias1 {
+            if old.alias_names.get(ak as usize) is Some(a) { now.alias_names.push(*a)? }
+            ak = ak +% 1
+        }
+        q.alias1 = u32.try_from(now.alias_names.len()) ?? return Err(Abort.Internal)
         now.packages.push(q)?
     }
     Ok()
@@ -2738,9 +2828,49 @@ fn push_unique(xs: &mut List(u32), v: u32) Abort!void {
     Ok()
 }
 
-fn add_edge(sp: &mut SearchPath, r: &mut Resolver, req: &Request, pkg: u32) Abort!void {
+fn push_unique_text(ds: &Diagnostics, xs: &mut List(Text), t: Text) Abort!void {
+    for x in xs.as_slice() {
+        if ds.text_eq(x, t) { return Ok() }
+    }
+    xs.push(t)?
+    Ok()
+}
+
+fn push_dep_mount(
+    ds: &Diagnostics,
+    mounts: &mut List(project.DepMount),
+    pkg: u32,
+    prefix: Text,
+    dev: bool,
+) Abort!void {
+    for m in mounts.as_slice() {
+        if m.pkg == pkg and ds.text_eq(m.prefix, prefix) and m.dev == dev { return Ok() }
+    }
+    mounts.push(project.DepMount { pkg: pkg, prefix: prefix, dev: dev })?
+    Ok()
+}
+
+fn add_edge(
+    ds: &Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    pkg: u32,
+) Abort!void {
+    let target_name = match sp.packages.get(pkg as usize) {
+        Some(tp) => tp.name,
+        None => req.spec.name,
+    }
+    if not ds.text_eq(req.spec.name, target_name) {
+        if sp.pkg_mut(pkg) is Some(tp) {
+            push_unique_text(ds, &mut tp.aliases, req.spec.name)?
+        }
+    }
     match req.requester {
         None => {
+            if sp.pkg_mut(sp.root_pkg) is Some(rp) {
+                push_dep_mount(ds, &mut rp.dep_mounts, pkg, req.spec.name, req.spec.dev)?
+            }
             if req.spec.dev {
                 push_unique(&mut r.graph.root_dev_deps, pkg)
             } else {
@@ -2748,7 +2878,10 @@ fn add_edge(sp: &mut SearchPath, r: &mut Resolver, req: &Request, pkg: u32) Abor
             }
         },
         Some(q) => match sp.pkg_mut(q) {
-            Some(p) => push_unique(&mut p.deps, pkg),
+            Some(p) => {
+                push_dep_mount(ds, &mut p.dep_mounts, pkg, req.spec.name, false)?
+                push_unique(&mut p.deps, pkg)
+            },
             None => Ok(),
         },
     }
@@ -2769,17 +2902,17 @@ fn select_spec(
     let url = req.spec.git ?? diagnostics.EMPTY
     var tag: ?Text = None
     if r.fetch {
+        var canon = List(u8).init(ds.alloc())
+        defer canon.deinit()
+        oom(mvs.canonical_repo_url(ds.get_text(url), &mut canon))?
         for p in r.sel.as_slice() {
-            if ds.text_eq(p.url, url) { tag = Some(p.tag) }
+            if ds.get_text(p.canon_url) == canon.as_slice() { tag = Some(p.tag) }
         }
     } else if get_lock(env, ds, sp, r)? {
-        let e = lock_get(ds, &r.lock, ds.get_text(req.spec.name))
+        let e = lock_get_any(ds, &r.lock, ds.get_text(req.spec.name))
         if e is Some(entry) {
-            var src = List(u8).init(ds.alloc())
-            defer src.deinit()
-            put(&mut src, "git+")?
-            put(&mut src, ds.get_text(url))?
-            if entry.tag.len != 0 and ds.get_text(entry.source) == src.as_slice() {
+            if entry.tag.len != 0 and
+                same_canon_url(ds.alloc(), ds.get_text(entry.source), ds.get_text(url))? {
                 tag = Some(entry.tag)
             }
         }
@@ -2860,45 +2993,26 @@ fn stale_lock(
     let m = ds.mark()
     var help = List(u8).init(ds.alloc())
     defer help.deinit()
-    var span = req.spec.span
-    let fetching = r.fetch
-    if fetching {
-        // Only a requirement behind a pinned (`tag` / `rev` / `branch`) dependency gets here: it is not followed.
-        chain_text(ds, chain_of_req(r, req), req.spec.name)?
-        ds.push(" asks for `")?
-        ds.push_text(req.spec.git ?? diagnostics.EMPTY)?
-        ds.push("@")?
-        ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
-        ds.push("`, behind a dependency that is pinned to a tag, revision or branch")?
-        span = root_entry_span(sp, r, ds, req)
-        put(&mut help, "name it in the root `[dependencies]` too: `")?
-        put(&mut help, ds.get_text(req.spec.name))?
-        put(&mut help, " = \"")?
-        put(&mut help, ds.get_text(req.spec.git ?? diagnostics.EMPTY))?
-        put(&mut help, "@")?
-        put(&mut help, ds.get_text(req.spec.req ?? diagnostics.EMPTY))?
-        put(&mut help, "\"` (requirements behind a pinned dependency are not followed)")?
-    } else {
-        ds.push("`charmi.lock` ")?
-        ds.push(why)?
-        ds.push(" `")?
-        ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
-        ds.push("`: `")?
-        ds.push_text(req.spec.name)?
-        ds.push("` of `")?
-        ds.push_text(req.spec.git ?? diagnostics.EMPTY)?
-        ds.push("` needs it")?
-        put(
-            &mut help,
-            "run `charmi fetch` to choose the versions again and write `charmi.lock` (D-2054)",
-        )?
-    }
+    let span = req.spec.span
+    ds.push("`charmi.lock` ")?
+    ds.push(why)?
+    ds.push(" `")?
+    ds.push_text(req.spec.req ?? diagnostics.EMPTY)?
+    ds.push("`: `")?
+    ds.push_text(req.spec.name)?
+    ds.push("` of `")?
+    ds.push_text(req.spec.git ?? diagnostics.EMPTY)?
+    ds.push("` needs it")?
+    put(
+        &mut help,
+        "run `charmi fetch` to choose the versions again and write `charmi.lock` (D-2054)",
+    )?
     let t = ds.since(m)
     let m2 = ds.mark()
     ds.push("required by ")?
     chain_text(ds, chain_of_req(r, req), req.spec.name)?
     let n = ds.since(m2)
-    let label: []u8 = if fetching { "pinned here" } else { "not covered" }
+    let label: []u8 = if r.fetch { "missing selection" } else { "not covered" }
     fail(r, ds, "D018", t, span, label, &[n], help.as_slice())
 }
 
@@ -2915,6 +3029,11 @@ fn resolve_request(
     if by_name(ds, sp, &r.graph, ds.get_text(req.spec.name)) is Some(e) {
         return merge_with_existing(env, ds, sp, r, req, e)
     }
+    if req.spec.git is Some(gu) {
+        if by_canon_url(ds, sp, &r.graph, ds.get_text(gu))? is Some(e) {
+            return merge_with_existing(env, ds, sp, r, req, e)
+        }
+    }
     let pkg = load_package(env, ds, sp, r, req)? ?? return Ok(None)
     if req.requester.is_some() {
         if req.spec.branch is Some(br) {
@@ -2930,7 +3049,7 @@ fn resolve_request(
         }
     }
     r.graph.packages.push(pkg)?
-    add_edge(sp, r, req, pkg)?
+    add_edge(ds, sp, r, req, pkg)?
     Ok(Some(pkg))
 }
 
@@ -3002,7 +3121,7 @@ fn merge_with_existing(
     if spec.version.is_some() and eversion.len != 0 {
         let _ = check_version(ds, sp, r, &spec, existing)?
     }
-    add_edge(sp, r, req, existing)?
+    add_edge(ds, sp, r, req, existing)?
     Ok(None)  // its own dependencies were queued when it was loaded
 }
 
@@ -3034,7 +3153,9 @@ fn same_source(
         Some(p) => (p.url, p.subdir, p.spec, p.commit),
         None => return Ok(None),
     }
-    if not ds.text_eq(eurl, git) or esub.len != 0 { return Ok(Some(false)) }
+    if esub.len != 0 or not same_canon_url(ds.alloc(), ds.get_text(eurl), ds.get_text(git))? {
+        return Ok(Some(false))
+    }
     let (ekind, evalue) = match espec {
         Some(s) => project.dep_ref(s),
         None => (RefKind.NoRef, diagnostics.EMPTY),
@@ -3444,8 +3565,8 @@ fn make_package(
     ds.push("required by ")?
     chain_text(ds, chain_of_req(r, req), spec.name)?
     let where_ = ds.since(m0)
-    let (name, version) = match sp.manifests.get(mi as usize) {
-        Some(m) => (m.name, m.version),
+    let (name, version, decl_id, _) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.name, m.version, m.id, m.id_span),
         None => return Ok(None),
     }
     // A package without `[package] version` (what `charmi new` makes, D-2019)
@@ -3475,7 +3596,7 @@ fn make_package(
     var norm = List(u8).init(ds.alloc())
     defer norm.deinit()
     for b in ds.get_text(n) { norm.push(if b == 45 { 95 } else { b })? }
-    if norm.as_slice() != ds.get_text(spec.name) {
+    if spec.path.is_some() and norm.as_slice() != ds.get_text(spec.name) {
         let m = ds.mark()
         ds.push("the dependency `")?
         ds.push_text(spec.name)?
@@ -3537,10 +3658,44 @@ fn make_package(
         rel.deinit()
         ds.since(m)
     }
+    var derived_id = diagnostics.EMPTY
+    if url.len != 0 {
+        var id_buf = List(u8).init(ds.alloc())
+        defer id_buf.deinit()
+        oom(mvs.reverse_dns_id(ds.get_text(url), &mut id_buf))?
+        derived_id = ds.text(id_buf.as_slice())?
+        if decl_id is Some(did) and ds.get_text(did) != ds.get_text(derived_id) {
+            let m = ds.mark()
+            ds.push("package `")?
+            ds.push_text(n)?
+            ds.push("` declares `[package] id = \"")?
+            ds.push_text(did)?
+            ds.push("\"` which differs from repository URL id `")?
+            ds.push_text(derived_id)?
+            ds.push("`")?
+            let msg = ds.since(m)
+            let lbl = ds.text("package id differs from repository URL")?
+            let wid = ds.warning("D027", msg, spec.span, lbl)?
+            let mh = ds.mark()
+            ds.push("forks and mirrors still build; import by local key `")?
+            ds.push_text(spec.name)?
+            ds.push("` or repository id `")?
+            ds.push_text(derived_id)?
+            ds.push("`")?
+            ds.set_help(wid, ds.since(mh))
+        }
+    }
     var info = PackageInfo.init(ds.alloc(), spec.name, pkg_dir, real, Some(mi), PackageKind.Dep)
     for c in chain_of_req(r, req) { let _ = info.chain.push(c) }
     let _ = info.chain.push(spec.name)
     info.set_dep_fields(v, spec, source, url, commit, hash, subdir, checkout)
+    if url.len != 0 {
+        info.id = derived_id
+        if decl_id is Some(did) { info.declared_id = did }
+    } else if decl_id is Some(did) {
+        info.id = did
+        info.declared_id = did
+    }
     let pi = project.push_package(sp, info)?
     if spec.version.is_some() and not check_version(ds, sp, r, &spec, pi)? { return Ok(None) }
     if ds.text_eq(real, r.root_real) {
@@ -3744,12 +3899,8 @@ fn git_package(
 fn lock_matches(ds: &mut Diagnostics, entry: &LockedPackage, spec: &DepSpec) Abort!bool {
     let (kind, value) = project.dep_ref(*spec)
     let (ekind, evalue) = locked_ref(entry)
-    let m = ds.mark()
-    ds.push("git+")?
-    ds.push_text(spec.git ?? diagnostics.EMPTY)?
-    let src = ds.since(m)
-    let same = ds.text_eq(entry.source, src)
-    ds.reset(m)
+    let git_url = ds.get_text(spec.git ?? diagnostics.EMPTY)
+    let same = same_canon_url(ds.alloc(), ds.get_text(entry.source), git_url)?
     Ok(
         same and
             kind_name(kind) == kind_name(ekind) and
@@ -3952,7 +4103,7 @@ fn git_locked(
         fail(r, ds, "D009", t, spec.span, "not locked", &[], help)?
         return Ok(None)
     }
-    let entry = lock_get(ds, &r.lock, ds.get_text(spec.name))
+    let entry = lock_get_any(ds, &r.lock, ds.get_text(spec.name))
     let matches = match entry {
         Some(e) => lock_matches(ds, &e, spec)?,
         None => false,
@@ -4009,7 +4160,7 @@ fn git_locked(
     let missing_vendor = match vstate { VendorState.MissingDir => true, _ => false }
     if not vendored and not missing_vendor {
         d.clear()
-        src_path(cache.as_slice(), nm.as_slice(), cm.as_slice(), &mut d)?
+        src_path(cache.as_slice(), ename.as_slice(), cm.as_slice(), &mut d)?
     }
     let marker: ?Marker = if vendored or missing_vendor {
         None
@@ -4022,7 +4173,8 @@ fn git_locked(
         false
     } else {
         match marker {
-            Some(mk) => ds.text_eq(mk.commit, e.commit) and ds.text_eq(mk.url, git),
+            Some(mk) => ds.text_eq(mk.commit, e.commit) and
+                same_canon_url(ds.alloc(), ds.get_text(mk.url), ds.get_text(git))?,
             None => false,
         }
     }
@@ -4595,6 +4747,11 @@ pub fn lock_of(ds: &Diagnostics, sp: &SearchPath, g: &Graph, lock: &mut Lock) Ab
             }
         }
         e.dep1 = u32.try_from(lock.dep_names.len()) ?? 0
+        e.alias0 = u32.try_from(lock.alias_names.len()) ?? 0
+        for al in p.aliases.as_slice() {
+            lock.alias_names.push(al)?
+        }
+        e.alias1 = u32.try_from(lock.alias_names.len()) ?? 0
         if p.url.len != 0 {
             e.commit = p.commit
             e.hash = p.hash
@@ -4933,14 +5090,29 @@ pub fn check_roots(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!void 
                 },
                 None => false,
             }
-            var has = false
-            for t in tops.as_slice() {
-                if ds.text_eq(t, pname) { has = true }
+            var clash_name: ?Text = None
+            if seen_unprefixed {
+                let owner_pkg = match r.pkg { Some(x) => x, None => sp.root_pkg }
+                var checked_mount = false
+                if sp.packages.get(owner_pkg as usize) is Some(op) and op.dep_mounts.len() > 0 {
+                    for dm in op.dep_mounts.as_slice() {
+                        if dm.pkg != pi { continue }
+                        checked_mount = true
+                        for t in tops.as_slice() {
+                            if ds.text_eq(t, dm.prefix) { clash_name = Some(dm.prefix) }
+                        }
+                    }
+                }
+                if not checked_mount {
+                    for t in tops.as_slice() {
+                        if ds.text_eq(t, pname) { clash_name = Some(pname) }
+                    }
+                }
             }
-            if seen_unprefixed and has {
+            if clash_name is Some(cn) {
                 key.clear()
                 put(&mut key, "name:")?
-                put(&mut key, ds.get_text(pname))?
+                put(&mut key, ds.get_text(cn))?
                 put(&mut key, ":")?
                 put(&mut key, ds.get_text(r.real))?
                 put(&mut key, "\x01")?
@@ -4948,14 +5120,14 @@ pub fn check_roots(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!void 
                     put(&mut reported, key.as_slice())?
                     let m = ds.mark()
                     ds.push("the package name `")?
-                    ds.push_text(pname)?
+                    ds.push_text(cn)?
                     ds.push("` is also a module or directory of the source root `")?
                     ds.push_text(r.dir)?
                     ds.push("`")?
                     let t = ds.since(m)
                     let m2 = ds.mark()
                     ds.push("`import ")?
-                    ds.push_text(pname)?
+                    ds.push_text(cn)?
                     ds.push(".…` would be ambiguous")?
                     let n = ds.since(m2)
                     let l = ds.text("name collision")?

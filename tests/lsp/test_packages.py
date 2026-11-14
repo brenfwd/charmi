@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import LspClient, charmc_check, find, uri_for
+from tests import compiler as _compiler
+from tests import gitrepo
+from tests.lsp.lsp_client import Doc, LspClient, charmc_check, find, uri_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -786,3 +789,151 @@ class StaticCryptoTest(unittest.TestCase):
         finally:
             c.shutdown_and_exit()
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class LockedGitDepNavigationTest(unittest.TestCase):
+    """Phase 12g item 16: go-to-definition, hover, and import completion across
+    locked git dependencies (package cache and `vendor/`), including reverse-DNS
+    package id imports."""
+
+    def test_definition_hover_and_completion_through_lock_cache_and_vendor(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-gitdep-"))
+        home = os.path.join(tmp, "home")
+        cache = os.path.join(home, ".cache")
+        repos = os.path.join(tmp, "repos")
+        app = os.path.join(tmp, "app")
+        bin_dir = os.path.join(tmp, "bin")
+        os.makedirs(home)
+        os.makedirs(repos)
+        os.makedirs(os.path.join(app, "src"))
+        os.makedirs(bin_dir)
+        try:
+            repo = gitrepo.Repo(repos, "foo_http")
+            repo.commit(
+                {
+                    "charmi.toml": '[package]\nname = "http"\nversion = "1.0.0"\nid = "com.github.foo.http"\n',
+                    "src/client.charmi": (
+                        "/// Sends an HTTP probe.\n"
+                        "pub fn probe() i32 { 7 }\n"
+                    ),
+                },
+                "v1.0.0",
+                "v1.0.0",
+            )
+            repo.push()
+
+            gh_url = "https://github.com/foo/http"
+            real_git = shutil.which("git")
+            assert real_git is not None
+            git_wrap = os.path.join(bin_dir, "git")
+            with open(git_wrap, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    f"REAL = {real_git!r}\n"
+                    f"URL = {gh_url!r}\n"
+                    f"TARGET = {repo.url!r}\n"
+                    "argv = [REAL]\n"
+                    "for a in sys.argv[1:]:\n"
+                    "    if a in (URL, URL + '.git', URL + '/', URL + '.git/'):\n"
+                    "        argv.append(TARGET)\n"
+                    "    else:\n"
+                    "        argv.append(a)\n"
+                    "os.execv(REAL, argv)\n"
+                )
+            os.chmod(git_wrap, 0o755)
+
+            with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{gh_url}@v1.0.0"\n')
+            main_src = textwrap.dedent("""\
+                import http.client
+                import com.github.foo.http.client as rclient
+
+                pub fn main() i32 {
+                    client.probe() +% rclient.probe()
+                }
+                """)
+            main_path = os.path.join(app, "src", "main.charmi")
+            with open(main_path, "w", encoding="utf-8") as f:
+                f.write(main_src)
+
+            env = dict(os.environ)
+            env["HOME"] = home
+            env["XDG_CACHE_HOME"] = cache
+            env["CHARMI_ALLOW_HOSTS"] = "github.com,file"
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
+            r = subprocess.run(
+                [*_compiler.command(), "fetch"],
+                cwd=app,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            # 1. LSP navigation through charmi.lock + package cache (no git needed).
+            lsp_env = dict(os.environ)
+            lsp_env["HOME"] = home
+            lsp_env["XDG_CACHE_HOME"] = cache
+            c = LspClient(env=lsp_env, cwd=app)
+            try:
+                c.initialize()
+                d = Doc(c, "src/main.charmi", main_src, uri=uri_of(main_path))
+                self.assertEqual(d.diagnostics, [], d.diagnostics)
+
+                # Definition on `probe()` from local key AND from reverse-DNS import.
+                locs1 = d.definition(d.at("probe() +%"))
+                locs2 = d.definition(d.at("probe()", nth=1))
+                self.assertTrue(locs1 and locs1[0][0].endswith("/src/client.charmi"), locs1)
+                self.assertEqual(locs1[0][1], 1)
+                self.assertEqual(locs1, locs2)
+
+                # Definition on `client` module in `import com.github.foo.http.client`.
+                mod_locs = d.definition(d.at("client as rclient"))
+                self.assertTrue(mod_locs and mod_locs[0][0].endswith("/src/client.charmi"), mod_locs)
+
+                # Hover on `rclient.probe` includes doc comment from cached dep.
+                hv = d.hover(d.at("probe()", nth=1))
+                self.assertIsNotNone(hv)
+                self.assertIn("Sends an HTTP probe.", hv[0])
+
+                # Completion of reverse-DNS import prefix segments (`com.` -> `github`).
+                c.change(d.uri, 2, [{"text": "import com.\n" + main_src}])
+                d.text = "import com.\n" + main_src
+                labels = {item["label"] for item in d.completion(len("import com."))}
+                self.assertIn("github", labels)
+            finally:
+                c.shutdown_and_exit()
+
+            # 2. Vendor + delete package cache: LSP resolves into `vendor/http/src/client.charmi`.
+            rv = subprocess.run(
+                [*_compiler.command(), "vendor"],
+                cwd=app,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stderr)
+            gitrepo.rmtree_force(cache)
+
+            c2 = LspClient(env=lsp_env, cwd=app)
+            try:
+                c2.initialize()
+                d2 = Doc(c2, "src/main.charmi", main_src, uri=uri_of(main_path))
+                self.assertEqual(d2.diagnostics, [], d2.diagnostics)
+                vlocs = d2.definition(d2.at("probe()", nth=1))
+                expected_vendor = uri_of(os.path.join(app, "vendor", "http", "src", "client.charmi"))
+                self.assertEqual(vlocs[0][0], expected_vendor, vlocs)
+                vhv = d2.hover(d2.at("probe()", nth=1))
+                self.assertIsNotNone(vhv)
+                self.assertIn("Sends an HTTP probe.", vhv[0])
+            finally:
+                c2.shutdown_and_exit()
+        finally:
+            gitrepo.rmtree_force(tmp)

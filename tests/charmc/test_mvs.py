@@ -623,19 +623,43 @@ class ReviewFixTests(MvsCase):
         r = self.charmi("fetch", cwd=app)
         self.assertIn("the newest `v1` release is v1.4.2", r.stderr)
 
-    def test_a_requirement_behind_a_pinned_dependency_names_the_line_to_add(self) -> None:
+    def test_a_requirement_behind_a_pinned_dependency_resolves_via_mvs(self) -> None:
         self.package("http", {"v1.0.0": {}, "v1.2.0": {}})
         client = self.package("client", {"v1.0.0": {"http": self.req("http", "v1.2.0")}})
-        app = self.app({"client": f'PLACEHOLDER'})
+        app = self.app({"client": "PLACEHOLDER"})
         with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
             f.write(f'[package]\nname = "app"\n\n[dependencies]\nclient = {{ git = "{client.url}", tag = "v1.0.0" }}\n')
         r = self.charmi("fetch", cwd=app)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D018]", r.stderr)
-        self.assertIn("pinned to a tag, revision or branch", r.stderr)
-        self.assertIn(f'`http = "{self.remotes["http"].url}@v1.2.0"`', r.stderr)
-        self.assertIn("charmi.toml:", r.stderr)
-        self.assertNotIn("D-2054", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app)["http"], "v1.2.0")
+
+        # Also works behind a `rev = "..."` pin and runs end to end.
+        rev_sha = subprocess.check_output(
+            ["git", "--git-dir", client.bare, "rev-parse", "v1.0.0^{commit}"], text=True
+        ).strip()
+        app_rev = self.app({"client": "PLACEHOLDER"}, "app_rev")
+        with open(os.path.join(app_rev, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "app_rev"\n\n[dependencies]\nclient = {{ git = "{client.url}", rev = "{rev_sha}" }}\n')
+        r2 = self.charmi("fetch", cwd=app_rev)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.lock_tags(app_rev)["http"], "v1.2.0")
+
+        # Conflicting major behind a pinned dependency still triggers D016.
+        app_bad = self.app({"http": self.req("http", "v2.0.0")}, "app_bad")
+        self.remotes["http"].commit({"charmi.toml": '[package]\nname = "http"\nversion = "2.0.0"\n',
+                                     "src/http.charmi": 'pub fn version() []u8 { "v2.0.0" }\n'},
+                                    "v2.0.0", "v2.0.0")
+        self.remotes["http"].push()
+        with open(os.path.join(app_bad, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(
+                '[package]\nname = "app_bad"\n\n[dependencies]\n'
+                f'http = "{self.req("http", "v2.0.0")}"\n'
+                f'client = {{ git = "{client.url}", tag = "v1.0.0" }}\n'
+            )
+        r3 = self.charmi("fetch", cwd=app_bad)
+        self.assertEqual(r3.returncode, 1)
+        self.assertIn("error[D016]", r3.stderr)
+        self.assertIn("two major versions of", r3.stderr)
 
     def test_a_stale_lock_says_what_it_has(self) -> None:
         self.package("http", {"v1.0.0": {}, "v1.1.0": {}})
@@ -1231,3 +1255,214 @@ class Phase12gFeatureTests(MvsCase):
         r_bad = self.charmi("check", cwd=ws)
         self.assertEqual(r_bad.returncode, 1)
         self.assertIn("error[D004]", r_bad.stderr)
+
+    def _git_rewrite_path(self, mapping: dict[str, str]) -> str:
+        real_git = shutil.which("git")
+        assert real_git is not None
+        bin_dir = tempfile.mkdtemp(prefix="git-wrap-", dir=self.tmp)
+        script = os.path.join(bin_dir, "git")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                f"REAL = {real_git!r}\n"
+                f"MAP = {mapping!r}\n"
+                "argv = [REAL]\n"
+                "for a in sys.argv[1:]:\n"
+                "    out = a\n"
+                "    for k, v in MAP.items():\n"
+                "        if a == k or a == k + '.git' or a == k + '/' or a == k + '.git/':\n"
+                "            out = v\n"
+                "            break\n"
+                "    argv.append(out)\n"
+                "os.execv(REAL, argv)\n"
+            )
+        os.chmod(script, 0o755)
+        return bin_dir
+
+    def test_two_local_names_and_url_variants_for_one_repo_resolve_cleanly(self) -> None:
+        repo = self.package("http", {"v1.0.0": {}, "v1.2.0": {}})
+        # Also test conflicting major in another app below.
+        app = self.app({"http": f"{repo.url}@v1.0.0", "web": f"{repo.url}@v1.2.0"}, "dual_app")
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write(
+                "import http\n"
+                "import web\n"
+                "import std.env.Env\n"
+                "import std.io\n"
+                "pub fn main(env: Env) void {\n"
+                "    defer env.finish()\n"
+                "    var out = env.stdout()\n"
+                "    let _ = io.println(&mut out, \"{}\", http.version())\n"
+                "    let _ = io.println(&mut out, \"{}\", web.version())\n"
+                "}\n"
+            )
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(app), {"http": "v1.2.0"})
+        lock_text = self.read(os.path.join(app, "charmi.lock"))
+        self.assertIn('aliases = ["web"]', lock_text)
+        run = self.charmi("run", cwd=app)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.strip().splitlines(), ["v1.2.0", "v1.2.0"])
+
+        # URL spelling variant (without `.git`, matching canonical URL) also canonicalizes under one version.
+        no_git_url = repo.url[:-4] if repo.url.endswith(".git") else repo.url
+        app_var = self.app({"http": f"{repo.url}@v1.0.0", "mirror": f"{no_git_url}@v1.2.0"}, "var_app")
+        r_var = self.charmi("fetch", cwd=app_var)
+        self.assertEqual(r_var.returncode, 0, r_var.stderr)
+        self.assertEqual(self.lock_tags(app_var), {"http": "v1.2.0"})
+
+        # Conflicting majors across two local names diagnose D016.
+        repo.commit(
+            {"charmi.toml": '[package]\nname = "http"\nversion = "2.0.0"\n',
+             "src/http.charmi": 'pub fn version() []u8 { "v2.0.0" }\n'},
+            "v2.0.0",
+            "v2.0.0",
+        )
+        repo.push()
+        app_bad = self.app({"http": f"{repo.url}@v1.0.0", "web": f"{repo.url}@v2.0.0"}, "dual_bad")
+        r_bad = self.charmi("fetch", cwd=app_bad)
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("error[D016]", r_bad.stderr)
+        self.assertIn("two major versions of", r_bad.stderr)
+
+    def test_import_by_reverse_dns_id_and_n013_shadowing(self) -> None:
+        repo = gitrepo.Repo(self.repos, "foo_http")
+        repo.commit(
+            {
+                "charmi.toml": '[package]\nname = "http"\nversion = "1.0.0"\nid = "com.github.foo.http"\n',
+                "src/client.charmi": 'pub fn greeting() []u8 { "hello-id" }\n',
+            },
+            "v1.0.0",
+            "v1.0.0",
+        )
+        repo.push()
+        gh_url = "https://github.com/foo/http"
+        path_dir = self._git_rewrite_path({gh_url: repo.url})
+        env = {"CHARMI_ALLOW_HOSTS": "github.com,file"}
+
+        # 1. Both local key (`http.client`) and reverse-DNS id (`com.github.foo.http.client`) work cleanly.
+        app = self.app({"http": f"{gh_url}@v1.0.0"}, "rdns_app")
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write(
+                "import http.client as h\n"
+                "import com.github.foo.http.client as r\n"
+                "import std.env.Env\n"
+                "import std.io\n"
+                "pub fn main(env: Env) void {\n"
+                "    defer env.finish()\n"
+                "    var out = env.stdout()\n"
+                "    let _ = io.println(&mut out, \"{}\", h.greeting())\n"
+                "    let _ = io.println(&mut out, \"{}\", r.greeting())\n"
+                "}\n"
+            )
+        rf = self.charmi("fetch", cwd=app, path_dir=path_dir, extra_env=env)
+        self.assertEqual(rf.returncode, 0, rf.stderr)
+        rr = self.charmi("run", cwd=app, path_dir=path_dir, extra_env=env)
+        self.assertEqual(rr.returncode, 0, rr.stderr)
+        self.assertNotIn("N013", rr.stderr)
+        self.assertEqual(rr.stdout.strip().splitlines(), ["hello-id", "hello-id"])
+
+        # 2. Local module `src/com.charmi` shadows the first segment (`com`): local wins + warning[N013].
+        with open(os.path.join(app, "src", "com.charmi"), "w", encoding="utf-8") as f:
+            f.write('pub fn local() []u8 { "local-com" }\n')
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write(
+                "import com\n"
+                "import http.client\n"
+                "import std.env.Env\n"
+                "import std.io\n"
+                "pub fn main(env: Env) void {\n"
+                "    defer env.finish()\n"
+                "    var out = env.stdout()\n"
+                "    let _ = io.println(&mut out, \"{}\", com.local())\n"
+                "    let _ = io.println(&mut out, \"{}\", client.greeting())\n"
+                "}\n"
+            )
+        rs = self.charmi("run", cwd=app, path_dir=path_dir, extra_env=env)
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        self.assertIn("warning[N013]", rs.stderr)
+        self.assertIn("com.github.foo.http", rs.stderr)
+        self.assertIn("= help:", rs.stderr)
+        self.assertEqual(rs.stdout.strip().splitlines(), ["local-com", "hello-id"])
+
+        # 3. Full local path `src/com/github/foo/http/client.charmi` also wins + emits warning[N013].
+        app_full = self.app({"http": f"{gh_url}@v1.0.0"}, "rdns_full")
+        os.makedirs(os.path.join(app_full, "src", "com", "github", "foo", "http"), exist_ok=True)
+        with open(os.path.join(app_full, "src", "com", "github", "foo", "http", "client.charmi"), "w", encoding="utf-8") as f:
+            f.write('pub fn greeting() []u8 { "local-full" }\n')
+        with open(os.path.join(app_full, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write(
+                "import com.github.foo.http.client\n"
+                "import std.env.Env\n"
+                "import std.io\n"
+                "pub fn main(env: Env) void {\n"
+                "    defer env.finish()\n"
+                "    var out = env.stdout()\n"
+                "    let _ = io.println(&mut out, \"{}\", client.greeting())\n"
+                "}\n"
+            )
+        self.assertEqual(self.charmi("fetch", cwd=app_full, path_dir=path_dir, extra_env=env).returncode, 0)
+        rf2 = self.charmi("run", cwd=app_full, path_dir=path_dir, extra_env=env)
+        self.assertEqual(rf2.returncode, 0, rf2.stderr)
+        self.assertIn("warning[N013]", rf2.stderr)
+        self.assertIn("com.github.foo.http", rf2.stderr)
+        self.assertEqual(rf2.stdout.strip(), "local-full")
+
+    def test_package_id_mismatch_warns_d027_and_audit_allow_unsafe_by_id(self) -> None:
+        repo = gitrepo.Repo(self.repos, "fork_http")
+        repo.commit(
+            {
+                "charmi.toml": '[package]\nname = "http"\nversion = "1.0.0"\nid = "com.github.upstream.http"\n',
+                "src/client.charmi": (
+                    "pub fn danger() i32 {\n"
+                    "    // SAFETY: test probe for audit allow_unsafe.\n"
+                    "    unsafe { 42 }\n"
+                    "}\n"
+                ),
+            },
+            "v1.0.0",
+            "v1.0.0",
+        )
+        repo.push()
+        fork_url = "https://github.com/fork/http"
+        path_dir = self._git_rewrite_path({fork_url: repo.url})
+        env = {"CHARMI_ALLOW_HOSTS": "github.com,file"}
+
+        app = os.path.join(self.work, "fork_app")
+        os.makedirs(os.path.join(app, "src"), exist_ok=True)
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "fork_app"\n\n[dependencies]\nhttp = "{fork_url}@v1.0.0"\n')
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("import com.github.fork.http.client\npub fn main() i32 { client.danger() }\n")
+
+        rf = self.charmi("fetch", cwd=app, path_dir=path_dir, extra_env=env)
+        self.assertEqual(rf.returncode, 0, rf.stderr)
+
+        rc = self.charmi("check", cwd=app, path_dir=path_dir, extra_env=env)
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+        self.assertIn("warning[D027]", rc.stderr)
+        self.assertIn("com.github.upstream.http", rc.stderr)
+        self.assertIn("com.github.fork.http", rc.stderr)
+
+        # Without allow_unsafe, `audit --deny-unsafe` fails.
+        ra_fail = self.charmi("audit", "--deny-unsafe", cwd=app)
+        self.assertEqual(ra_fail.returncode, 1, ra_fail.stderr)
+        self.assertIn("D010", ra_fail.stdout + ra_fail.stderr)
+
+        # Both the derived reverse-DNS id and `[package] id` (or `id.*`, or short name) satisfy `[audit] allow_unsafe`.
+        for allow_entry in (
+            "com.github.fork.http",
+            "com.github.fork.http.*",
+            "com.github.upstream.http",
+            "http",
+        ):
+            with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '[package]\nname = "fork_app"\n\n'
+                    f'[dependencies]\nhttp = "{fork_url}@v1.0.0"\n\n'
+                    f'[audit]\nallow_unsafe = ["{allow_entry}"]\n'
+                )
+            ra_ok = self.charmi("audit", "--deny-unsafe", cwd=app)
+            self.assertEqual(ra_ok.returncode, 0, f"{allow_entry}: {ra_ok.stderr}")
