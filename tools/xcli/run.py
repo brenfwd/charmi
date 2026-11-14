@@ -225,62 +225,72 @@ def first_failure_key(rows: list[str]) -> str | None:
 def print_stage_failures(lines: list[str], stages: list[Stage], path: str) -> None:
     """Per failed stage: its first failure block and its other distinct failure lines.  A first error that opens
     several stages is printed once, with the stages it also opened."""
-    sections = {s.name: s.lines(lines) for s in stages}
-    owner: dict[str, Stage] = {}  # folded first error -> the first stage it opened
-    also: dict[str, list[str]] = {}
-    for s in stages:
-        key = first_failure_key(sections[s.name])
-        if key is not None and key not in owner:
-            owner[key] = s
-        elif key is not None:
-            also.setdefault(owner[key].name, []).append(s.name)
-    for s in stages:
-        rows = sections[s.name]
-        key = first_failure_key(rows)
+    sections = [s.lines(lines) for s in stages]
+    keys = [first_failure_key(rows) for rows in sections]
+    owner: dict[str, int] = {}  # folded first error -> index of the first stage it opened
+    also: dict[int, list[str]] = {}  # owner index -> names of the later stages with the same first error
+    for i, key in enumerate(keys):
+        if key is not None and owner.setdefault(key, i) != i:
+            also.setdefault(owner[key], []).append(stages[i].name)
+    for i, (s, rows, key) in enumerate(zip(stages, sections, keys)):
         print(f"-- {s.name} ({s.span()})")
         printed = range(0)  # the rows of the block printed below
-        if key is None:
-            pass
-        elif owner[key] is s:
-            print_failure_blocks(rows, 1, WHY_BLOCK_LINES, "first failure", s.first, nested=True)
-            start = failure_starts(rows, 1, nested=True)[0]
-            printed = range(start, start + len(failure_block(rows, start, WHY_BLOCK_LINES)))
-            if also.get(s.name):
-                print(f"also the first error of: {', '.join(also[s.name])}")
-        else:
-            print(f"first failure: the same as in {owner[key].name}")
+        if key is not None and owner[key] != i:
+            print(f"first failure: the same as in {stages[owner[key]].name}")
+        elif key is not None:
+            printed = print_block_at(rows, failure_starts(rows, 1, nested=True)[0], s.first, "first failure")
+            if i in also:
+                print(f"also the first error of: {', '.join(also[i])}")
         print_failures(rows, STAGE_OTHER_FAILURES, path, s.first, printed)
 
 
-def print_matching_blocks(lines: list[str], pattern: re.Pattern, first_line: int = 1) -> None:
-    """Every failure block whose text matches PATTERN."""
-    for n in failure_starts(lines, len(lines), nested=True):
-        block = failure_block(lines, n, WHY_BLOCK_LINES)
-        if any(pattern.search(row) for row in block):
-            print(f"-- match (line {n + first_line})")
-            print("\n".join(clip(row) for row in block))
+def print_block_at(rows: list[str], start: int, first_line: int, label: str) -> range:
+    """Print the failure block starting at rows[start]; the indices of the rows it covers."""
+    block = failure_block(rows, start, WHY_BLOCK_LINES)
+    print(f"-- {label} (line {start + first_line})")
+    print("\n".join(clip(row) for row in block))
+    return range(start, start + len(block))
 
 
-def print_stage_selection(lines: list[str], stages: list[Stage], args: argparse.Namespace) -> bool:
+def match_blocks(lines: list[str], pattern: re.Pattern, first_line: int = 1) -> bool:
+    """Print every failure block (unittest header or compiler diagnostic) whose text matches PATTERN; whether any."""
+    found = False
+    for n, line in enumerate(lines):
+        if (NESTED_HEADER.search(line) or FAILURE_START.search(line)) and any(
+                pattern.search(row) for row in failure_block(lines, n, WHY_BLOCK_LINES)):
+            print_block_at(lines, n, first_line, "match")
+            found = True
+    return found
+
+
+def dump_stage(s: Stage, lines: list[str]) -> None:
+    """The first STAGE_DUMP_LINES lines of a stage."""
+    rows = s.lines(lines)
+    print(f"-- {s.name} ({s.span()})")
+    print("\n".join(clip(row) for row in rows[:STAGE_DUMP_LINES]))
+    if len(rows) > STAGE_DUMP_LINES:
+        print(f"(... {len(rows) - STAGE_DUMP_LINES} more lines: {s.first + STAGE_DUMP_LINES}-{s.last})")
+
+
+def print_stage_selection(lines: list[str], stages: list[Stage], args: argparse.Namespace) -> None:
     """`--stage NAME` (a substring of the stage name): the stage's lines, or with -k its matching blocks; `-k` alone
-    searches the whole log.  False when nothing was selected."""
+    searches the whole log."""
     try:
         pat = re.compile(args.k, re.IGNORECASE) if args.k else None
     except re.error as e:
         sys.exit(f"x why: bad -k pattern {args.k}: {e}")
-    picked = [s for s in stages if args.stage.lower() in s.name.lower()] if args.stage else [None]
-    if args.stage and not picked:
-        return False
+    if not args.stage:
+        if not match_blocks(lines, pat):
+            print(f"(no failure block matches {args.k})")
+        return
+    picked = [s for s in stages if args.stage.lower() in s.name.lower()]
+    if not picked:
+        print(f"(no stage name contains {args.stage})")
     for s in picked:
-        rows, first = (lines, 1) if s is None else (s.lines(lines), s.first)
-        if pat is not None:
-            print_matching_blocks(rows, pat, first)
-        else:
-            print(f"-- {s.name} ({s.span()})")
-            print("\n".join(clip(row) for row in rows[:STAGE_DUMP_LINES]))
-            if len(rows) > STAGE_DUMP_LINES:
-                print(f"(... {len(rows) - STAGE_DUMP_LINES} more lines: {s.first + STAGE_DUMP_LINES}-{s.last})")
-    return True
+        if pat is None:
+            dump_stage(s, lines)
+        elif not match_blocks(s.lines(lines), pat, s.first):
+            print(f"-- {s.name}: no failure block matches {args.k}")
 
 
 def cmd_why(args: argparse.Namespace) -> int:
@@ -309,8 +319,7 @@ def cmd_why(args: argparse.Namespace) -> int:
             print(shorten(line))
         stages = split_stages(lines)
         if args.stage or args.k:
-            if not print_stage_selection(lines, stages, args):
-                print(f"(no stage name contains {args.stage})")
+            print_stage_selection(lines, stages, args)
         elif stages and failed_stages(lines, stages):
             print_stage_failures(lines, failed_stages(lines, stages), path)
         else:

@@ -438,6 +438,14 @@ class CtxTest(unittest.TestCase):
         self.assertIn("same as in alpha", out)
         self.assertIn("AssertionError: gamma only", out)
 
+    def test_why_k_finds_compiler_diagnostic_blocks_next_to_unittest_failures(self):
+        os.makedirs(os.path.join(self.root, "lane"))
+        self.write("lane/g.log", "==== ci.sh: only (3 s, exit 1) ====\nerror[T008]: missing field `zork`\n  --> a.charmi:1\nFAIL: test_x (m.C)\nboom\nci.sh stage  result  seconds\n  only  FAIL  3\n")
+        out = self.run_ctx("why", os.path.join(self.root, "lane"), "-k", "zork")[1]
+        self.assertIn("-- match (line 2)", out)
+        self.assertEqual(out.count("-- match"), 1)
+        self.assertIn("no failure block matches", self.run_ctx("why", os.path.join(self.root, "lane"), "-k", "qqq")[1])
+
     def test_why_keeps_the_summary_table_out_of_the_last_stage_and_reads_suffixed_rows(self):
         os.makedirs(os.path.join(self.root, "lane"))
         self.write("lane/g.log", "==== ci.sh: only (3 s, exit 1) ====\nFAIL: test_x (m.C)\nboom\n\nci.sh stage  result  seconds\n"
