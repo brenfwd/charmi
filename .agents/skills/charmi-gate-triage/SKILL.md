@@ -12,9 +12,12 @@ A full gate log is 3,000-5,000 lines. Do not open it; ask what failed.
 
 1. `./x why <lane>` (or `./x why <log directory>`; default: the current worktree's lane). Logs live in
    `~/.cache/charmi-tmp/<lane>/`: `gp<N>.out` (the gate's own output and verdict), `g-main.log` (`ci.sh`),
-   `g-bs.log` (bootstrap), `g-build.log` (the HEAD compiler build), `g-preflight.log`. It prints the verdict, the
-   stages that did not pass, and the distinct failure lines with line numbers.
-2. Read around one failure line only: the read tool with offset/limit on that log, or `grep -n -A20 'FAIL: test_x'`.
+   `g-bs.log` (bootstrap), `g-build.log` (the HEAD compiler build), `g-preflight.log`. It prints the verdict and,
+   for each stage that did not pass, the stage's line range, its first failure block (the traceback or the
+   diagnostic with its span) and its other distinct failure lines. An error that opens several stages is printed
+   once with the stages it opens: fix that one first, the others are usually its echo.
+2. For more of one stage: `./x why <lane> --stage NAME`; for the blocks about one thing: `./x why <lane> -k PATTERN`.
+   Only then a line range of the log (`./x at LOG:A-B`). Never page through the log.
 3. Reproduce the one failing test: `./x q test tests.unit.test_x` or `./x q test -k NAME`. Do not re-run the gate
    to reproduce.
 4. Fix, add a regression test if it was a real bug, then the `charmi-land` checklist again.

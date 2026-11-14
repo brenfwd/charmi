@@ -35,6 +35,13 @@ this one.
 
 So: many short agents with small contexts, each started from a small brief, beat a few long ones.
 
+After the `./x` tools and the hooks (lane agents started after 2026-11-14 12:00 UTC, 101 of them, against the 868
+before): input per agent 7.2 M -> 2.7 M (median), context per turn 208k -> 144k (mean), turns per agent 61 -> 29,
+share of input from turns over 200k 67% -> 32%. Part of that is smaller briefs. What is left is lookups in runs:
+48% of a lane's calls are read-only lookups and 31% of all calls are the second-or-later lookup of a consecutive
+run, so name what you need first and ask for it in one call, and give an exploration of eight or more lookups to
+a smallest-tier search agent.
+
 ## Rules
 
 1. **One landable unit per agent**, sized for under ~100 turns. Split a slice by checklist item groups when it is

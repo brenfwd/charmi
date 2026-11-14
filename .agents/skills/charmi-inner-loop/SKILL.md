@@ -80,6 +80,19 @@ EOF
 result or the name is macro-generated; `fix(p, line, "title")` applies a quick fix; `sh(cmd)` runs inside `charmi.slice`
 and sees the files on disk, not the staged text.
 
+## What the harness refuses (Claude Code hooks)
+
+- **Shell edits of repository files** (`sed -i`, `perl -i`, inline python that writes one): use `./x sub`, `./x py`
+  or the edit tool. Scratch files, ignored files and files outside the worktree are not covered.
+- **Waiting in the foreground** (an `until`/`while`/`for` loop that sleeps, a `sleep` of 10 s or more): start the
+  job with the Bash tool's run_in_background and end the turn (you are woken when it exits), or watch a condition
+  with the Monitor tool. A pause under 10 s to let a process settle is fine.
+- After three lookups in a row you get one line of advice to put the rest in one call; it does not block.
+
+Each refusal names the replacement. When the tools really cannot do it, add `# x-ok: <reason>` (edits) or
+`# wait-ok: <reason>` (waits) to the command and say so in your report: the reason is logged and becomes a tool
+fix. Antigravity has no such hooks; the rules are the same.
+
 ## Rules
 
 - **Everything that compiles or runs Charmi code goes through `./x`** (memory cap; see CLAUDE.md). A command killed
