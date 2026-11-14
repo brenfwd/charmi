@@ -487,7 +487,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **Ergonomics review of units 2b/3** (unit 6): `Stack.with` needs a named layers struct with every field repeated
   (a `from(.{..})` that fills `init()` layers); Translate/Tap do not descend into a dispatch enum's payloads (documented);
   a linear or borrowing field in a layer cascades T006/B004/L011 errors from std (one C011 at the field is wanted);
-  `main` returning a `pipe.Error` prints only the variant; `make_layer`'s C011 points into std, not at the user's field
+  `make_layer`'s C011 points into std, not at the user's field
   (same span need as the order error).
 - **`pipe.TapStderr`** (unit 6): a std sink for `Tap` that writes to stderr; std has no fd writer without an `Env`.
 - **The order error's span** (unit 6, or with std.wire's same need, D-1767): C011's primary span is std's
