@@ -553,8 +553,9 @@ handy way to poke the server by hand.
   own source roots, not `[source] path` or `-I` roots.  Each such file is a
   separate analysis (with its imports), so the request is bounded (D-2580..
   D-2582): a file whose text never spells the name as a whole identifier is
-  not analyzed (a module, whose name has no single spelling, disables this
-  prefilter), an open document reuses its own analysis, and at most
+  not analyzed (a def whose name is not a plain identifier, such as a module,
+  disables this prefilter), an open document whose analysis is current
+  (re-analyzed since its last edit) reuses it, and at most
   `maxReferenceFiles` (default 32) files are analyzed; the files over the
   bound are left out and a warning (`references: partial result: N files
   that mention ...`) is logged.  With tracing on, every request logs

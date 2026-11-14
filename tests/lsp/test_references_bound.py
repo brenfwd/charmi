@@ -39,6 +39,12 @@ FILES = {
 
         pub fn twice() i32 { util.helper(3) }
         """,
+    # Uses `helper` under an alias: the import spells the name, so it stays a candidate.
+    "src/aliased.charmi": """\
+        import util.helper as h
+
+        pub fn thrice() i32 { h(5) }
+        """,
     # A longer identifier that contains the name: not a mention.
     "src/helpers_mod.charmi": """\
         pub fn helpers() i32 { 0 }
@@ -49,6 +55,8 @@ for k in range(FILLERS):
 
 # The package's other files: every file but main.
 OTHER_FILES = len(FILES) - 2
+# The other files that spell `helper`: util, other, aliased.
+CANDIDATES = 3
 STATS = re.compile(r"references: `(\w*)`: (\d+) other package files, (\d+) mention it, (\d+) analyzed, "
                    r"(\d+) reused, (\d+) skipped")
 
@@ -112,24 +120,47 @@ class ReferencesBoundTest(unittest.TestCase):
     def test_only_files_that_mention_the_name_are_analyzed(self):
         self.start({})
         refs, counts, warnings = self.references()
-        # 24 other files; util and other mention `helper` (not helpers_mod, not the fillers): two analyses.
-        self.assertEqual(counts, (OTHER_FILES, 2, 2, 0, 0))
-        self.assertEqual(self.files_of(refs), sorted(self.uri(r) for r in
-                                                     ("src/main.charmi", "src/util.charmi", "src/other.charmi")))
+        # util, other and aliased mention `helper` (not helpers_mod, not the fillers): three analyses.
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0))
+        files = ("src/main.charmi", "src/util.charmi", "src/other.charmi", "src/aliased.charmi")
+        self.assertEqual(sorted(set(self.files_of(refs))), sorted(self.uri(r) for r in files))
+        # The alias's use `h(5)` is a reference too: its file spells the name in the import.
+        line, ch = find(self.texts["src/aliased.charmi"], "h(5")
+        self.assertIn({"line": line, "character": ch},
+                      [r["range"]["start"] for r in refs if r["uri"] == self.uri("src/aliased.charmi")])
         self.assertEqual(warnings, [])
 
     def test_an_open_documents_analysis_is_reused(self):
         self.start({})
         self.open("src/other.charmi")
         refs, counts, _ = self.references()
-        self.assertEqual(counts, (OTHER_FILES, 2, 1, 1, 0))
-        self.assertEqual(len(refs), 3)
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES - 1, 1, 0))
+        line, ch = find(self.texts["src/other.charmi"], "helper(3")
+        got = [r["range"]["start"] for r in refs if r["uri"] == self.uri("src/other.charmi")]
+        self.assertEqual(got, [{"line": line, "character": ch}])
+
+    def test_an_edited_open_document_answers_from_its_current_text(self):
+        # A long debounce: the edit is not re-analyzed by itself, so a reused analysis would be the old text's.
+        self.start({"diagnosticsDelayMs": 60000})
+        self.open("src/other.charmi")
+        assert self.c is not None
+        edited = "\n\n" + self.texts["src/other.charmi"]
+        self.c.change(self.uri("src/other.charmi"), 2, [{"text": edited}])
+        refs, counts, _ = self.references()
+        _, _, analyzed, reused, _ = counts
+        # util, and other: analyzed now, or reused once current, never stale.
+        self.assertEqual(analyzed + reused, CANDIDATES)
+        line, ch = find(edited, "helper(3")
+        got = [r["range"]["start"] for r in refs if r["uri"] == self.uri("src/other.charmi")]
+        self.assertEqual(got, [{"line": line, "character": ch}])
 
     def test_the_bound_gives_a_partial_result_with_a_warning(self):
         self.start({"maxReferenceFiles": 1})
         refs, counts, warnings = self.references()
-        self.assertEqual(counts, (OTHER_FILES, 2, 1, 0, 1))
-        self.assertEqual(len(refs), 2)  # main's use and one of the two other files
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, 1, 0, CANDIDATES - 1))
+        # main's use and the references of exactly one other file.
+        others = {r["uri"] for r in refs} - {self.uri("src/main.charmi")}
+        self.assertEqual(len(others), 1)
         self.assertEqual(len(warnings), 1)
         self.assertIn("maxReferenceFiles = 1", warnings[0])
 
