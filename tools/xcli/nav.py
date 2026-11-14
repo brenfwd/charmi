@@ -98,7 +98,7 @@ AT_AROUND = 25
 def split_target(spec: str) -> tuple[str, int]:
     path, _, line = spec.rpartition(":")
     if not path or not line.isdigit():
-        sys.exit(f"x at: expected FILE:LINE (e.g. charmc/src/types.charmi:812), got {spec}")
+        sys.exit(f"x at: expected FILE:LINE or FILE:A-B (e.g. charmc/src/types.charmi:812), got {spec}")
     return resolve(path), int(line)
 
 
@@ -131,11 +131,40 @@ def print_at(path: str, line: int) -> None:
         print(f"... ({end - last} more lines: read {rel}:{last + 1}-{end})")
 
 
+AT_RANGE_CAP = 200
+
+
+def print_range_at(path: str, first: int, last: int) -> bool:
+    """Lines FIRST..LAST (the first AT_RANGE_CAP, then the outline of the declarations in the rest and a pointer).
+    False, after an error line naming the target, when the range is bad."""
+    lines = read_lines(path)
+    rel = os.path.relpath(path, ROOT)
+    if first < 1 or last < first or last > len(lines):
+        print(f"x at: bad range {rel}:{first}-{last} ({rel} has {len(lines)} lines)")
+        return False
+    shown = min(last, first + AT_RANGE_CAP - 1)
+    print(f"== {rel}:{first}-{shown}")
+    print_numbered(lines, first, shown)
+    if shown < last:
+        rest = [e for e in entries_of(path, lines, consts=True) if shown < e.start <= last]
+        print(f"... ({last - shown} more lines in {shown + 1}-{last}; declarations there:)")
+        print_entries(rest)
+        print(f"read {rel}:{shown + 1}-{last}")
+    return True
+
+
 def cmd_at(args: argparse.Namespace) -> int:
-    """For each FILE:LINE the declaration that holds it: what `sed -n 'A,Bp'` after a grep would print."""
+    """For each FILE:LINE the declaration that holds it, for each FILE:A-B those lines: what `sed -n 'A,Bp'` after
+    a grep would print.  A bad range is an error line; the other targets still print."""
+    failed = False
     for spec in args.targets:
-        print_at(*split_target(spec))
-    return 0
+        path, _, tail = spec.rpartition(":")
+        span = LINE_RANGE.fullmatch(tail)
+        if path and span:
+            failed |= not print_range_at(resolve(path), *map(int, span.groups()))
+        else:
+            print_at(*split_target(spec))
+    return 1 if failed else 0
 
 
 def cmd_map(args: argparse.Namespace) -> int:
@@ -391,7 +420,7 @@ def add_sym(sub) -> None:
 
 def add_at(sub) -> None:
     a = sub.add_parser("at")
-    a.add_argument("targets", nargs="+", metavar="FILE:LINE")
+    a.add_argument("targets", nargs="+", metavar="FILE:LINE|FILE:A-B")
     a.set_defaults(run=cmd_at)
 
 

@@ -804,6 +804,40 @@ class CtxTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_ctx("at", "src/demo.charmi:999")
 
+    def test_at_ranges_inside_one_declaration_and_across_several(self):
+        _, out = self.run_ctx("at", "src/demo.charmi:7-8")
+        self.assertEqual(out.splitlines()[0], "== src/demo.charmi:7-8")
+        self.assertEqual(len(out.splitlines()), 3)
+        _, out = self.run_ctx("at", "src/demo.charmi:4-19")
+        self.assertIn("4\tpub const Point", out)
+        self.assertIn("19\ttest \"helper works\" {", out)
+        self.assertNotIn("more lines", out)
+
+    def test_at_range_over_the_cap_prints_200_lines_then_outlines_the_rest(self):
+        body = "".join(f"fn f{i}() {{}}\n" for i in range(1, 301))
+        self.write("src/many.charmi", body)
+        code, out = self.run_ctx("at", "src/many.charmi:11-300")
+        lines = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], "== src/many.charmi:11-210")
+        self.assertEqual(lines[200], "210\tfn f210() {}")
+        self.assertIn("211-211\tfn f211() {}", out)
+        self.assertEqual(lines[-1], "read src/many.charmi:211-300")
+
+    def test_at_bad_ranges_are_error_lines_and_other_targets_still_print(self):
+        for rng in ("5-3", "0-2", "1-999"):
+            code, out = self.run_ctx("at", f"src/demo.charmi:{rng}", "src/demo.charmi:8")
+            self.assertEqual(code, 1)
+            self.assertIn(f"x at: bad range src/demo.charmi:{rng}", out)
+            self.assertIn("== src/demo.charmi:7-9", out)
+
+    def test_at_mixed_line_and_range_targets_in_markdown_and_charmi(self):
+        code, out = self.run_ctx("at", "docs/guide.md:10-11", "src/demo.charmi:20", "docs/guide.md:1-2")
+        self.assertEqual(code, 0)
+        self.assertEqual(sum(line.startswith("== ") for line in out.splitlines()), 3)
+        self.assertIn("== docs/guide.md:10-11\n10\t## Beta\n11\tb1", out)
+        self.assertIn("== src/demo.charmi:19-21", out)
+
 
 if __name__ == "__main__":
     unittest.main()
