@@ -20,7 +20,7 @@ to read next.
 | What is in a file | `./x outline FILE [-k PAT]` | each declaration with `start-end` lines |
 | One function, type or constant | `./x sym NAME [paths...]` | the body (one definition) or the locations |
 | Who uses a name | `./x uses NAME [paths...]` | each use with the declaration it is in |
-| A pattern, not a name | `./x grep REGEX [paths...]` (`-i`) | hits grouped by file with the declaration, at most 60 |
+| A pattern, not a name | `./x grep [-i] [-F] [-w] [-l\|-c] REGEX [paths...]` | hits grouped by file with the declaration, at most 60 |
 | What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
 | One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
 | A doc's table of contents | `./x doc internals` | headings with line ranges |

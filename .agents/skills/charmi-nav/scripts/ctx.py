@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small-output navigation and command running for agents:
 ./x map | outline | sym | uses | grep | changed | d | doc | todo | st | try | q | why.
+Search usage: ./x grep [-i] [-F] [-w] [-l|-c] REGEX [paths...]
 
 Every subcommand prints a bounded amount of text and names the exact line range to read next, so an agent does not
 page through a 6,000-line source file or the 2 MB docs/decisions.md to find one function or one decision.
@@ -497,16 +498,33 @@ def cmd_uses(args: argparse.Namespace) -> int:
 def cmd_grep(args: argparse.Namespace) -> int:
     """A regex search grouped by file, each hit with its declaration."""
     paths = args.paths or DEFAULT_SEARCH_PATHS + ["docs"]
-    flags = ["-E"] + (["-i"] if args.ignore_case else [])
-    return print_hits(git_grep_hits(flags, args.regex, paths), f"match of `{args.regex}`", paths)
+    flags = ["-F" if args.fixed else "-E"] + (["-i"] if args.ignore_case else []) + (["-w"] if args.word else [])
+    hits = git_grep_hits(flags, args.regex, paths)
+    what = f"match of `{args.regex}`"
+    if args.files_only or args.count:
+        return print_file_counts(hits, what, paths, with_counts=args.count)
+    return print_hits(hits, what, paths)
+
+
+def print_no_hits(what: str, paths: list[str]) -> int:
+    print(f"no {what} under {' '.join(paths)}")
+    return 1
+
+
+def print_file_counts(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str], with_counts: bool) -> int:
+    """`grep -l` / `grep -c`: the files with hits, the biggest first; no hit text."""
+    if not hits:
+        return print_no_hits(what, paths)
+    for path, rows in sorted(hits.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        print(f"{path}\t{len(rows)}" if with_counts else path)
+    return 0
 
 
 def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str]) -> int:
     """At most MAX_USES hits, the biggest files first, each with the declaration it is in; per-file counts for the rest."""
     total = sum(len(v) for v in hits.values())
     if not total:
-        print(f"no {what} under {' '.join(paths)}")
-        return 1
+        return print_no_hits(what, paths)
     print(f"{total} hits in {len(hits)} files")
     shown = 0
     files = sorted(hits.items(), key=lambda kv: -len(kv[1]))
@@ -802,6 +820,11 @@ def main(argv: list[str]) -> int:
     g.add_argument("regex")
     g.add_argument("paths", nargs="*")
     g.add_argument("-i", "--ignore-case", action="store_true")
+    g.add_argument("-F", "--fixed", action="store_true", help="REGEX is a fixed string")
+    g.add_argument("-w", "--word", action="store_true", help="match whole words only")
+    only = g.add_mutually_exclusive_group()
+    only.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
+    only.add_argument("-c", "--count", action="store_true", help="only file names with their hit counts")
     g.set_defaults(run=cmd_grep)
 
     ch = sub.add_parser("changed", help="files changed since BASE with +/- and the declarations touched")
