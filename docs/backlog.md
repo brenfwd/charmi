@@ -233,22 +233,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
 
-- **Relocatable entries**: done in 12a2 (D-2006).  Left (its reviews, 2026-11-11): (1) an absolute entry path,
-  `-I` or `[source] path` root makes `span.file` absolute, which pins the entry (a value path relative to the package
-  root would make it shareable, but changes what `span.file` says: a language decision); (2) a `-g` build is pinned
-  unless `--debug-prefix-map` maps every anchor away (12l, the remote cache, is where it pays); (3) a checkout and a
-  symlinked one may miss each other (an anchor as found vs. its real path: sound, not shared); (4) a directory
-  listing is logged whole, so a stray file in a source root (`.x.swp`, `charmc build` with no FILE from `src/`
-  writing `./x` there) is a miss: log only the names an import can use (`*.charmi` and directories); (5) a cache
-  directory owned by another user, or a symlink to a group-writable one, is ignored silently: `cache stats` / `cache
-  dir` should say "not used: <reason>" (coordinate with 12c's `cache` commands); (6) `charmc build` with no FILE is
-  keyed by the working directory, so `build` from `src/` and from the root are two entries: 12c's `charmi` command
-  should resolve the package first and key from its root, as Cargo does; (7) the pin digest covers every anchor, so a
-  pinned entry misses under another `$HOME` even when its output names only the package root; (8) the IR text is
-  searched for anchors as written, not in LLVM's escaped form (`\C3\A9`): the value-path and file-content pins cover
-  the ways known to put a path into a constant.
-- **`--variants` and static builds** have no `build` entry yet (each variant's object comes from `obj`; a static
-  link's checks read the CIR).
+- **`--static` builds** have no `build` entry yet (D-2804: log the LLVM-libc / OpenSSL archives as inputs, store
+  only a successful static build, then key it; M).  `--variants` stays `obj`-only until measured (D-2804).
 - **Incremental sema (proposed slice, D-2010, user's call).**  12b's measurements: a one-function edit of
   examples/minecraft re-runs resolve, sema, comptime and lowering of the whole program (7-8 s of a 10.4 s `check` on
   a loaded host); 12b's `check` namespace removes only the checkers' share (27%; 56% for charmc).  The planned "< 300 ms
@@ -262,15 +248,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   answered; hover, completion, definition and signature help read only the index (sema).  Answer requests after
   resolve + sema, then run lowering and the checkers for diagnostics (check first that `index.build` needs no CIR);
   an analysis cannot be cancelled once started.
-- **Ergonomics review of 12a (2026-11-11), deferred.**  (1) A hit is silent and nothing says why a compile missed:
-  right for scripts (spec 8.7 promises identical output), but a user cannot tell; Cargo's `Fresh` / `Compiling`
-  status lines are slice 12c's, and a `--explain-cache` (which input changed) belongs with them.  The counters exist
-  (`CHARMI_PHASE_TIMES`: `build_hits`, `build_misses`, `obj_hits`, `obj_misses`).  (2) A `CHARMI_CACHE_MAX` that is
-  not a size means the default silently during a compile (`cache stats` says so; a compile warning would change
-  every compile's output); decimals (`1.5G`) are not sizes.  (3) `CHARMI_NO_CACHE` turns the cache off only when it is
-  exactly `1` (charmi0's rule, documented).  (4) `cache clean` reports files removed, not bytes freed, and has no
-  `--dry-run`.
-- **The replay re-hashes every file the compile read** (sha256 of std and the program on each hit); a stat-keyed
+- **The replay re-hashes every file the compile read** (measured D-2800: a hit is 0.02 s user, not worth a memo) (sha256 of std and the program on each hit); a stat-keyed
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
 
 ## 9a `@embed_dir` leftovers (ergonomics review, 2026-11-10)

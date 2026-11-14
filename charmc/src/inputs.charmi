@@ -52,6 +52,7 @@ pub const OP_CSYMS: u8 = 11
 pub const OP_CFACTS: u8 = 12
 pub const OP_DIRNAMES: u8 = 13
 pub const OP_KIND: u8 = 14
+pub const OP_LISTMODS: u8 = 15
 
 /// Records question (`op`, `path`) and its `answer`, the path made absolute
 /// when it is relative: a log replays from any working directory, so the
@@ -157,14 +158,67 @@ pub fn realpath(ds: &mut Diagnostics, path: []u8, out: &mut List(u8)) bool {
 /// texts of the pool appended to `out`; false where charmi0 raises.  The
 /// answer recorded is the digest of the sorted names.
 pub fn listdir(env: &Env, ds: &mut Diagnostics, path: []u8, out: &mut List(Text)) Abort!bool {
+    listdir_op(env, ds, OP_LISTDIR, path, out)
+}
+
+/// `listdir` of a source root, for the names an import can use only (`*.charmi`
+/// and names without a dot, the module directories): the recorded answer
+/// digests those, so a stray `.x.swp` or `notes.md` there is not a cache miss.
+pub fn listdir_modules(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    out: &mut List(Text),
+) Abort!bool {
+    listdir_op(env, ds, OP_LISTMODS, path, out)
+}
+
+/// The names of `names_now` that an import can use (`OP_LISTMODS`), NUL-ended
+/// into `out`.
+fn keep_module_names(names: []u8, out: &mut List(u8)) Abort!void {
+    var a: usize = 0
+    while a < names.len {
+        var b = a
+        var dotted = false
+        while b < names.len and names[b] != 0 {
+            if names[b] == 46 { dotted = true }
+            b += 1
+        }
+        let name = names.slice(a, b) ?? ""
+        if not dotted or mem.ends_with(u8, name, ".charmi") {
+            put(out, name)?
+            put(out, "\x00")?
+        }
+        a = b +% 1
+    }
+    Ok()
+}
+
+/// The directory's names as `OP_LISTDIR` or `OP_LISTMODS` sees them.
+fn names_for(env: &Env, op: u8, path: []u8, out: &mut List(u8)) Abort!bool {
+    if op != OP_LISTMODS { return Ok(names_now(env, path, out)) }
+    var all = List(u8).init(out.alloc)
+    defer all.deinit()
+    if not names_now(env, path, &mut all) { return Ok(false) }
+    keep_module_names(all.as_slice(), out)?
+    Ok(true)
+}
+
+fn listdir_op(
+    env: &Env,
+    ds: &mut Diagnostics,
+    op: u8,
+    path: []u8,
+    out: &mut List(Text),
+) Abort!bool {
     var names = List(u8).init(ds.alloc())
     defer names.deinit()
-    let ok = names_now(env, path, &mut names)
+    let ok = names_for(env, op, path, &mut names)?
     if ds.logging() {
         var dg = List(u8).init(ds.alloc())
         defer dg.deinit()
         if ok { names_digest(names.as_slice(), &mut dg)? } else { put(&mut dg, "!")? }
-        note_path(ds, OP_LISTDIR, path, dg.as_slice())
+        note_path(ds, op, path, dg.as_slice())
     }
     if ok {
         let all = names.as_slice()
@@ -373,7 +427,7 @@ pub fn exact_case(env: &Env, ds: &mut Diagnostics, base: []u8, parts: []Text) Ab
     for part in parts {
         names.clear()
         let m = ds.mark()
-        if not listdir(env, ds, d.as_slice(), &mut names)? {
+        if not listdir_modules(env, ds, d.as_slice(), &mut names)? {
             ok = false
             break
         }
@@ -965,10 +1019,10 @@ pub fn answer_now(
         put(out, if ok { got.as_slice() } else { "!" })?
         return Ok()
     }
-    if op == OP_LISTDIR {
+    if op == OP_LISTDIR or op == OP_LISTMODS {
         var names = List(u8).init(ds.alloc())
         defer names.deinit()
-        if names_now(env, arg, &mut names) {
+        if names_for(env, op, arg, &mut names)? {
             names_digest(names.as_slice(), out)?
         } else {
             put(out, "!")?
@@ -1034,6 +1088,20 @@ fn parse_u64(s: []u8) u64 {
 /// relocated form.  The log must be off (`ds.logging()` false): nothing is
 /// recorded.
 pub fn replay(env: &Env, ds: &mut Diagnostics, log: []u8, anchors: []u8) Abort!bool {
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    replay_why(env, ds, log, anchors, &mut why)
+}
+
+/// `replay`, and when an answer changed, what changed into `why`
+/// (`--explain-cache`, D-2802): ``the file `src/a.charmi` changed``.
+pub fn replay_why(
+    env: &Env,
+    ds: &mut Diagnostics,
+    log: []u8,
+    anchors: []u8,
+    why: &mut List(u8),
+) Abort!bool {
     var recs = List(Record).init(ds.alloc())
     defer recs.deinit()
     var now = List(u8).init(ds.alloc())
@@ -1047,6 +1115,7 @@ pub fn replay(env: &Env, ds: &mut Diagnostics, log: []u8, anchors: []u8) Abort!b
         for r in recs.iter() {
             arg.clear()
             if not buildcache.expand(anchors, part(log, r.a0, r.a1), &mut arg)? {
+                put(why, "the entry names a directory this compile does not have")?
                 ok = false
                 break
             }
@@ -1055,10 +1124,58 @@ pub fn replay(env: &Env, ds: &mut Diagnostics, log: []u8, anchors: []u8) Abort!b
             rel.clear()
             buildcache.tokenize(anchors, now.as_slice(), &mut rel)?
             if not mem.eql(u8, rel.as_slice(), part(log, r.b0, r.b1)) {
+                describe_change(r.op, arg.as_slice(), part(log, r.b0, r.b1), why)?
                 ok = false
                 break
             }
         }
+    } else {
+        put(why, "the entry's input log is damaged")?
     }
     Ok(ok)
+}
+
+// What a changed answer to question `op` about `path` (recorded answer
+// `was`) means, for `--explain-cache`.
+fn describe_change(op: u8, path: []u8, was: []u8, why: &mut List(u8)) Abort!void {
+    let (before, after) = change_words(op, was == bool_answer(true))
+    put(why, before)?
+    shown_path(path, why)?
+    put(why, after)
+}
+
+// The words around the path in `describe_change` (`existed`: a yes/no
+// question was answered yes).
+fn change_words(op: u8, existed: bool) ([]u8, []u8) {
+    if op == OP_READ { return ("the file `", "` changed") }
+    if op == OP_EMBED { return ("the embedded file `", "` changed") }
+    if op == OP_TREE { return ("the embedded directory `", "` changed") }
+    if op == OP_ISFILE or op == OP_ISDIR or op == OP_EXISTS {
+        return ("`", if existed { "` no longer exists" } else { "` was created" })
+    }
+    if op == OP_ISLINK or op == OP_KIND { return ("`", "` was created, removed or changed kind") }
+    if op == OP_REALPATH or op == OP_READLINK { return ("where `", "` leads changed") }
+    if op == OP_LISTDIR or op == OP_DIRNAMES {
+        return ("the names in the directory `", "` changed")
+    }
+    if op == OP_LISTMODS {
+        return ("the modules in the directory `", "` changed (a `.charmi` file or directory)")
+    }
+    if op == OP_CSYMS { return ("the symbols of the C library `", "` changed") }
+    if op == OP_CFACTS { return ("the C headers' facts (`", "`) changed") }
+    ("the answer about `", "` changed")
+}
+
+/// `path` as a message shows it: relative to the working directory when
+/// it is below it.
+pub fn shown_path(path: []u8, out: &mut List(u8)) Abort!void {
+    var cwd = List(u8).init(out.alloc)
+    defer cwd.deinit()
+    if sys.cwd_into(&mut cwd) and
+        cwd.len() > 1 and
+        mem.starts_with(u8, path, cwd.as_slice()) and
+        *(path.get(cwd.len()) ?? &0u8) == 47 {
+        return put(out, path.slice(cwd.len() +% 1, path.len) ?? path)
+    }
+    put(out, path)
 }
