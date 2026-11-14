@@ -3,6 +3,7 @@ arguments to unittest, tests/run_tests.py or the quick tier."""
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import glob
 import os
@@ -217,6 +218,43 @@ def is_charmc_module_tests(argv: list[str]) -> bool:
     return bool(argv) and all(a.endswith(".charmi") and a.startswith("charmc/") for a in argv)
 
 
+STD_DIR = os.path.join(ROOT, "std")
+STD_MODULE_SUGGESTIONS = 5
+
+
+def std_module_names() -> list[str]:
+    """Every std module, dotted (`std.os.sigcap` for std/os/sigcap.charmi), sorted."""
+    found = glob.glob(os.path.join(STD_DIR, "**", "*.charmi"), recursive=True)
+    return sorted("std." + os.path.relpath(f, STD_DIR).removesuffix(".charmi").replace(os.sep, ".") for f in found)
+
+
+def std_module_name(arg: str) -> str | None:
+    """`std/os/sigcap.charmi` or `std.os.sigcap` -> `std.os.sigcap`; None when `arg` names neither form."""
+    if arg.startswith("std/") and arg.endswith(".charmi"):
+        return arg.removesuffix(".charmi").replace("/", ".")
+    if arg.startswith("std.") and BARE_NAME.match(arg):
+        return arg
+    return None
+
+
+def is_std_module_tests(argv: list[str]) -> bool:
+    """Whether every argument names a std module (`std.NAME` or `std/NAME.charmi`): its in-file `test` blocks."""
+    return bool(argv) and all(std_module_name(a) for a in argv)
+
+
+def std_module_files(argv: list[str]) -> list[str]:
+    """The std/ files of the modules `argv` names; TestModuleError (one line, the closest names) for an unknown one."""
+    known = std_module_names()
+    files = []
+    for arg in argv:
+        name = std_module_name(arg) or arg
+        if name not in known:
+            close = difflib.get_close_matches(name, known, n=STD_MODULE_SUGGESTIONS, cutoff=0.5)
+            raise TestModuleError(f"x test: no std module {name}" + (f"; closest: {' '.join(close)}" if close else ""))
+        files.append("std/" + name.removeprefix("std.").replace(".", "/") + ".charmi")
+    return files
+
+
 def llvm_link_words() -> list[str]:
     """The `--link-arg=` words charmc's own tests link LLVM with (std.llvm; tools/ci_charmc.sh passes the same)."""
     out = subprocess.run(["uv", "run", "python", os.path.join(ROOT, "tools", "llvm_config.py"), "--link", "static"],
@@ -234,6 +272,17 @@ def cmd_test(argv: list[str]) -> int:
             return 0
         ensure_test_charmc()
         return exec_or_report([os.environ["CHARMC"], "test", *argv, *llvm_link_words()])
+    if is_std_module_tests(argv):  # ci.sh's `std -O0` stage for these files
+        try:
+            files = std_module_files(argv)
+        except TestModuleError as error:
+            print(error, file=sys.stderr)
+            return 2
+        if os.environ.get("CHARMI_X_DRY_RUN"):
+            print("charmc test " + " ".join(files))
+            return 0
+        ensure_test_charmc()
+        return exec_or_report([os.environ["CHARMC"], "test", *files])
     try:
         argv = corpus_filter_arguments(argv)
         arguments = unittest_arguments(argv)

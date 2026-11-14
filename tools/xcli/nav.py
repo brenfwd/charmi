@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from xcli.common import (
-    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, missing_file, per_name, print_entries, print_range,
+    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, k_pattern, missing_file, per_name, print_entries, print_range,
     read_lines, resolve, shorten,
 )
 
@@ -24,7 +24,7 @@ def cmd_outline(args: argparse.Namespace) -> int:
         first, last = map(int, LINE_RANGE.fullmatch(args.range).groups())
         entries = [e for e in entries if first <= e.start <= last]
     if args.k:
-        pat = re.compile(args.k, re.IGNORECASE)
+        pat = k_pattern(args.k)
         entries = [e for e in entries if pat.search(e.text)]
     print(f"== {os.path.relpath(path, ROOT)} ({len(lines)} lines)")
     print_entries(entries)
@@ -184,7 +184,7 @@ def cmd_map(args: argparse.Namespace) -> int:
             head = re.sub(r'^\s*(//[/!]?|#|""")\s*', "", head)
             rows.append((os.path.relpath(os.path.join(folder, name), ROOT), len(lines), head))
     if args.k:
-        pat = re.compile(args.k, re.IGNORECASE)
+        pat = k_pattern(args.k)
         rows = [r for r in rows if pat.search(r[0]) or pat.search(r[2])]
     for path, count, head in rows[:MAX_OUTLINE]:
         print(f"{count:6}  {path}\t{shorten(head)[:90]}")
@@ -469,7 +469,7 @@ def add_grep(sub) -> None:
     g.add_argument("-i", "--ignore-case", action="store_true")
     g.add_argument("-F", "--fixed", action="store_true", help="REGEX is a fixed string")
     g.add_argument("-w", "--word", action="store_true", help="match whole words only")
-    g.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
+    g.add_argument("-l", "--files-only", "--files", "--names", action="store_true", help="only the names of files with hits")
     g.add_argument("-c", "--count", action="store_true",
                    help="only file names with their hit counts (with -l too: the same as -c)")
     g.add_argument("--include", action="append", default=[], metavar="GLOB",

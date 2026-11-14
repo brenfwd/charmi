@@ -391,6 +391,33 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("1 hits in 1 files", out)
 
+    def test_grep_names_and_files_are_aliases_of_l(self):
+        self.grep_fixture()
+        _, listed = self.run_ctx("grep", "-l", "foo", "src")
+        for alias in ("--names", "--files"):
+            self.assertEqual(self.run_ctx("grep", "foo", "src", alias)[1], listed)
+
+    def test_an_unknown_grep_flag_is_one_line_ending_with_the_flag_list(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            ctx.main(["grep", "foo", "src", "--bogus"])
+        text = err.getvalue()
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertNotIn("usage:", text)
+        self.assertIn("unrecognized arguments: --bogus", text)
+        self.assertIn("flags: ", text)
+        self.assertIn("-l/--files-only/--files/--names", text.rsplit("flags: ", 1)[1])
+
+    def test_d_full_lifts_the_line_cap_and_the_tail_names_it(self):
+        body = "".join(f"line {n}\n" for n in range(60))
+        self.write("docs/decisions.md", "# Design decisions\n\n## D-001 Long\n" + body)
+        _, capped = self.run_ctx("d", "D-001")
+        self.assertIn("more lines: read docs/decisions.md:", capped)
+        self.assertIn("--full", capped)
+        _, full = self.run_ctx("d", "D-001", "--full")
+        self.assertIn("line 59", full)
+        self.assertNotIn("more lines", full)
+
     def test_grep_ignore_case_matches_other_cases(self):
         self.grep_fixture()
         _, out = self.run_ctx("grep", "-i", "-w", "foo", "src")
@@ -704,7 +731,7 @@ class CtxTest(unittest.TestCase):
         body = "".join(f"line {i}\n" for i in range(60))
         self.write("docs/decisions.md", "# D\n\n## D-001 Long\n" + body)
         _, out = self.run_ctx("d", "1")
-        self.assertIn("(22 more lines: read docs/decisions.md:43-64)", out)
+        self.assertIn("(22 more lines: read docs/decisions.md:43-64; or rerun with --full)", out)
         self.assertNotIn("line 50", out)
         _, out = self.run_ctx("d", "1", "-n", "100")
         self.assertIn("line 59", out)
@@ -915,6 +942,19 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(sum(line.startswith("== ") for line in out.splitlines()), 3)
         self.assertIn("== docs/guide.md:10-11\n10\t## Beta\n11\tb1", out)
         self.assertIn("== src/demo.charmi:19-21", out)
+
+
+class KPatternTest(unittest.TestCase):
+    def test_a_bad_regex_is_matched_literally_with_a_note(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pat = common.k_pattern(r"\{\}(")
+        self.assertTrue(pat.search(r"see \{\}( here"))
+        self.assertFalse(pat.search("{}"))
+        self.assertIn("matching it literally", err.getvalue())
+
+    def test_a_good_regex_is_case_insensitive(self):
+        self.assertTrue(common.k_pattern("a|B").search("b"))
 
 
 if __name__ == "__main__":

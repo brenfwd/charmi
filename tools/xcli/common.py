@@ -25,6 +25,17 @@ MD_HEADING = re.compile(r"^(?P<hashes>#{1,6}) +(?P<title>.+?)\s*$")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 MAX_OUTLINE = 250
+
+
+def k_pattern(pattern: str) -> re.Pattern[str]:
+    """The case-insensitive regex of a `-k PATTERN`; one that does not compile (`\\{\\}`, `a(b`) is matched literally,
+    with a note on stderr, instead of a traceback."""
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as error:
+        print(f"x: -k `{pattern}` is not a valid regex ({error}); matching it literally", file=sys.stderr)
+        return re.compile(re.escape(pattern), re.IGNORECASE)
+
 PATH_EXTENSIONS = (".charmi", ".py", ".md", ".sh", ".ts", ".json", ".toml")
 MAX_BODY = 150
 MAX_SECTION = 150
@@ -208,14 +219,15 @@ def print_entries(entries: list[Entry], limit: int = MAX_OUTLINE) -> None:
         print(note)
 
 
-def print_range(path: str, lines: list[str], start: int, end: int, limit: int, clip_lines: bool = False) -> None:
+def print_range(path: str, lines: list[str], start: int, end: int, limit: int, clip_lines: bool = False,
+                more_hint: str = "") -> None:
     rel = os.path.relpath(path, ROOT)
     last = min(end, start + limit - 1)
     print(f"== {rel}:{start}-{end}")
     for n in range(start, last + 1):
         print(f"{n}\t{shorten(lines[n - 1]) if clip_lines else lines[n - 1]}")
     if last < end:
-        print(f"({end - last} more lines: read {rel}:{last + 1}-{end})")
+        print(f"({end - last} more lines: read {rel}:{last + 1}-{end}{more_hint})")
 
 
 def git(*argv: str, cwd: str | None = None) -> str:
@@ -236,11 +248,30 @@ def exec_or_report(argv: list[str]) -> int:
         return 126
 
 
+def flag_list(parser: argparse.ArgumentParser) -> str:
+    """One line naming every flag of `parser` (hidden habit flags left out)."""
+    names = []
+    for action in parser._actions:
+        if action.option_strings and action.help != argparse.SUPPRESS and action.dest != "help":
+            names.append("/".join(action.option_strings) + (f" {action.metavar or action.dest.upper()}" if action.nargs != 0 else ""))
+    return ", ".join(names)
+
+
+class OneLineErrorParser(argparse.ArgumentParser):
+    """A bad flag is one line ending with the flags the command takes, not argparse's usage block."""
+    flag_list = ""
+
+    def error(self, message: str):
+        flags = f"; flags: {self.flag_list}" if self.flag_list else ""
+        self.exit(2, f"./x: {message}{flags}\n")
+
+
 def dispatch(cmd: str, argv: list[str], adders: dict[str, Callable], validate: Callable | None = None) -> int:
     """Parse `argv` with only `cmd`'s parser (built by `adders[cmd](subparsers)`) and run its handler."""
-    p = argparse.ArgumentParser(prog="./x")
+    p = OneLineErrorParser(prog="./x")
     sub = p.add_subparsers(dest="cmd", required=True)
     adders[cmd](sub)
+    p.flag_list = flag_list(sub.choices[cmd])
     args = p.parse_args([cmd, *argv])
     if validate:
         validate(p, args)

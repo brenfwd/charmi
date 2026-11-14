@@ -18,6 +18,8 @@ Cost of an agent = turns x context size. Keep both down: quiet commands, few rou
 | Check one file | `./x check FILE.charmi [...]` | ~1 s | language server, `path:line code message`, exit 1 if any; **file-local**: it does not see edits in other files, so `./x q check` before committing |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test tests.unit.test_x` / `./x q test -k NAME` | varies | uses `build/dev/charmc` when built |
+| One std module's `test` blocks | `./x q test std.NAME [...]` or `std/NAME.charmi` | seconds | nested: `std.os.sigcap`; what ci.sh's `std -O0` stage runs per file; unknown name: closest names |
+| One charmc file's in-file `test` blocks | `./x q test charmc/src/NAME.charmi [...]` | ~1 min | links LLVM for you; never `charmc test charmc/src/...` by hand (it fails to link) |
 | Try a small program | `./x try [run\|check\|test] [FILE]` | seconds | FILE or stdin; 60 s limit, output capped |
 | Format | `./x fmt PATHS` | seconds | format what you touched before committing |
 
@@ -33,7 +35,7 @@ re-run a command to see another part of its output.
 Tests: `./x q test test_foo` finds `tests/*/test_foo.py` (an error when none or several match); with `-k` a module
 goes to unittest (`./x q test tests.charmc.test_x -k name`), `-k` alone filters the corpus.
 
-A probe is one call, with no scratch directory, `systemd-run` or `timeout` to spell out:
+A probe program goes on stdin (`./x try [run|check|test] <<'EOF' ... EOF`), never a heredoc into a scratch .charmi file and then a run. It is one call, with no scratch directory, `systemd-run` or `timeout` to spell out:
 
 ```
 ./x try <<'EOF'
