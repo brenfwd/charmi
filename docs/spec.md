@@ -38,6 +38,14 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 ### Tokens
 
 - **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module, D-2083; `charmi doc` renders them, D-2082). No block comments.
+- **`@doc("text")`** (decisions D-2610): `///` lines are sugar for this attribute. It documents the declaration after it (an item, a field, an enum variant or an interface member) exactly as a `///` comment does; a declaration's doc is all its `///` runs and `@doc` arguments joined with a newline in source order, and hover, `charmi doc`, doc tests and `f.doc` read that one text. The argument is one string literal (`S001` otherwise; a `@doc` with no declaration after it is `S001`, one before a type expression `T062`). A macro emits docs with it, splicing a computed text as a literal: `let d = meta.lit(text)` then `quote { @doc($d) pub const $n = struct { .. } }`. The formatter keeps whichever form was written.
+
+  ```
+  /// The address book.
+  pub const Book = struct {
+      @doc("Unique ID number for this person.") pub id: i32,
+  }
+  ```
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants are `PascalCase` by convention only.
 - **Integer literals:** `123`, `0x7f`, `0b1010`, `0o17`, `1_000_000`, optional suffix `u8 i32 usize` etc. Unsuffixed literals have type `comptime_int` until coerced.
 - **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64`.
@@ -270,7 +278,7 @@ Functions declared inside a struct/enum body are associated functions. If the fi
 
 For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u8`, `T.kind_of: TypeKind` (enum: Int, Float, Struct, Enum, ...), `T.fields: []Field` for structs, `T.variants: []Variant` for enums, `T.decls` for associated functions and constants, `T.has(name): bool`; `T.lanes: usize` for vectors (3.6).
 
-**Annotations** (decisions D-1760). A struct field and a `struct`, `enum` or `union` type expression (or the `const` that binds one, as for `@repr`) may carry user annotations: `@name`, `@name(arg)` or `@name(arg, k = v, ..)`, where `name` is not one of the compiler's attributes (`@link`, `@recursive`, `@intrinsic`, `@target_features`, `@export`, `@audited`, `@thread_spawn`, `@thread_start`, `@stack_hint`, `@satisfies`, `@send`, `@sync`, `@not_send`, `@repr`, `@from`). `name` is a type path, one name or a dotted path written without spaces (`@json.field`: the struct type `field` of the imported module `json`; `@json .field` is `S001`); it resolves like a type name in the declaring scope and must be a struct type `A` (an unknown name is `N001`; any other type is `T062`); the annotation is the struct literal `A { k: v, .. }`, in which a field left out is `None` when its type is `?T` and `false` when it is `bool` (any other field must be given: `T008`), and at most one positional argument fills `A`'s first field. It is type-checked and evaluated at compile time once, when the annotated type is created, so its errors are reported at the annotation. The same annotation type twice on one place, a compiler attribute on a field, and an annotation on a function, a plain `const` or a module are `T062`. Annotations change nothing in the program; comptime code reads them with `std.meta.annotation.of_type(T, A)` and `.of_field(T, "f", A)`, each `?A`:
+**Annotations** (decisions D-1760). A struct field and a `struct`, `enum` or `union` type expression (or the `const` that binds one, as for `@repr`) may carry user annotations: `@name`, `@name(arg)` or `@name(arg, k = v, ..)`, where `name` is not one of the compiler's attributes (`@link`, `@recursive`, `@intrinsic`, `@target_features`, `@export`, `@audited`, `@thread_spawn`, `@thread_start`, `@stack_hint`, `@satisfies`, `@send`, `@sync`, `@not_send`, `@repr`, `@from`, `@doc`). `name` is a type path, one name or a dotted path written without spaces (`@json.field`: the struct type `field` of the imported module `json`; `@json .field` is `S001`); it resolves like a type name in the declaring scope and must be a struct type `A` (an unknown name is `N001`; any other type is `T062`); the annotation is the struct literal `A { k: v, .. }`, in which a field left out is `None` when its type is `?T` and `false` when it is `bool` (any other field must be given: `T008`), and at most one positional argument fills `A`'s first field. It is type-checked and evaluated at compile time once, when the annotated type is created, so its errors are reported at the annotation. The same annotation type twice on one place, a compiler attribute on a field, and an annotation on a function, a plain `const` or a module are `T062`. Annotations change nothing in the program; comptime code reads them with `std.meta.annotation.of_type(T, A)` and `.of_field(T, "f", A)`, each `?A`:
 
 ```
 pub const json = struct { name: ?[]u8, skip: bool }
@@ -795,7 +803,7 @@ Comptime functions can take and return code. There is no separate macro language
 
 - `Tokens`: a token tree. Each element is a `Token` (kind, text, span, hygiene context) or a `Group` (delimiter `{}`/`()`/`[]` + nested `Tokens`). Methods: `len`, iteration, `get(i)`, `slice`, `concat`, `push`, `parse(K) !Ast(K)`, `span`.
 - `Ast(K)` where `K` is one of the comptime enum `AstKind { Expr, Stmt, Block, Item, Type, Pattern }`. Read via `node.kind_of`, `node.children`, typed accessors (`node.as_call() ?CallNode`, etc.). Build with constructors in `std.meta.ast` or by `quote`. `node.to_tokens() Tokens`.
-- `quote { ... }`: a comptime expression producing `Tokens` from literal source. Inside, `$x` splices a comptime value (a `Tokens`, an `Ast`, an identifier, or a literal converted with `std.meta.lit`), and `$( ... )*` repeats over a comptime slice. `$$` is a literal `$`.
+- `quote { ... }`: a comptime expression producing `Tokens` from literal source. Inside, `$x` splices a comptime value (a `Tokens`, an `Ast`, an identifier, or a literal converted with `std.meta.lit`), and `$( ... )*` repeats over a comptime slice. `$$` is a literal `$`. A doc for emitted code is the attribute `@doc($d)` with `let d = meta.lit(text)` (decisions D-2610).
 
 **Passing code in: brace arguments.** At a call site, an argument written as a bare `{ ... }` group is lexed as a **raw token tree**, not parsed. During semantic analysis the parameter type decides what it becomes:
 

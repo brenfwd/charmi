@@ -2008,6 +2008,102 @@ fn doc_of(p: &mut Parser, t: &Token) PErr!?Text {
     Ok(Some(ab(Text, p.ast.add_text(s))?))
 }
 
+/// The attribute run before an item, field, variant or interface member and
+/// the declaration's doc (D-2610): `///` is sugar for `@doc("..")`, so the
+/// doc is every `///` run and every `@doc` argument written there, joined
+/// with a newline in source order.  The `@doc` attributes stay in the run
+/// (the formatter prints them as written); sema skips them.
+fn parse_head_attrs(p: &mut Parser) PErr!(?Text, Range) {
+    var doc = List(u8).init(p.ds.alloc())
+    defer doc.deinit()
+    var has_doc = false
+    let mark = begin(p)
+    while true {
+        let t = cur(p)
+        if t.has_doc {
+            add_doc_part(&mut doc, has_doc, p.ds.get_text(t.doc))?
+            has_doc = true
+        }
+        if not is_kind(&t, TokKind.Builtin) { break }
+        let a = parse_attribute(p)?
+        push(p, a)?
+        if doc_attr_text(p, a)? is Some(s) {
+            add_doc_part(&mut doc, has_doc, p.ast.bytes(s))?
+            has_doc = true
+        }
+    }
+    let attrs = finish(p, mark)?
+    if not has_doc { return Ok((None, attrs)) }
+    let text = ab(Text, p.ast.add_text(doc.as_slice()))?
+    Ok((Some(text), attrs))
+}
+
+/// Appends one doc part to `doc`, after a newline when a part came before.
+fn add_doc_part(doc: &mut List(u8), after: bool, part: []u8) PErr!void {
+    if after and doc.push(10) is Err(_) { return Err(PErr.Internal) }
+    if doc.extend_from_slice(part) is Err(_) { return Err(PErr.Internal) }
+    Ok()
+}
+
+/// The attribute `a` is `@doc`.
+fn is_doc_attr(p: &Parser, a: NodeId) bool {
+    match p.ast.get(a) {
+        Some(n) => match n.kind {
+            Kind.Attribute(at) => p.ast.names.get(at.name) == "doc",
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// The text of a `@doc("..")` attribute (D-2610); `None` for another
+/// attribute.  A `@doc` that is not one string literal is S001 (and adds no
+/// text): the doc is read by syntax-level tools (`charmi doc`, the language
+/// server's index), which do not evaluate expressions.
+fn doc_attr_text(p: &mut Parser, a: NodeId) PErr!?Text {
+    if not is_doc_attr(p, a) { return Ok(None) }
+    let n = *(p.ast.get(a) ?? return Err(PErr.Internal))
+    let Kind.Attribute(at) = n.kind else { return Err(PErr.Internal) }
+    if at.args.len == 1 and at.kwargs.len == 0 {
+        let arg = *(p.ast.list(at.args).get(0) ?? return Err(PErr.Internal))
+        if p.ast.get(arg) is Some(an) and an.kind is Kind.StrLit(s) { return Ok(Some(s.value)) }
+    }
+    clear(p)
+    m(p, if at.args.len == 0 and at.kwargs.len == 0 {
+        "`@doc` needs its text: `@doc(\"..\")`"
+    } else {
+        "`@doc` takes one string literal"
+    })?
+    lab(p, "not one string literal")?
+    hlp(
+        p,
+        "write the text as a string, `@doc(\"Adds two numbers.\")`, or as a `///` comment; a macro computes it and splices it as a literal: `let d = meta.lit(text)`, then `quote { @doc($d) pub fn .. }` (decisions D-2610)",
+    )?
+    report(p, "S001", n.span)?
+    Ok(None)
+}
+
+/// S001 for the `@doc` attribute `d` with no declaration after it.
+fn doc_without_item(p: &mut Parser, d: NodeId) PErr!void {
+    clear(p)
+    m(p, "`@doc` documents the declaration after it, and none follows")?
+    lab(p, "nothing to document")?
+    hlp(
+        p,
+        "move it before an item, a field, a variant or an interface member; a module's own doc is the `//` comment at the top of its file (decisions D-2610)",
+    )?
+    let sp = span_of(p, d)
+    report(p, "S001", sp)
+}
+
+/// The first `@doc` among `attrs`, if any.
+fn first_doc_attr(p: &Parser, attrs: Range) ?NodeId {
+    for a in p.ast.list(attrs) {
+        if is_doc_attr(p, a) { return Some(a) }
+    }
+    None
+}
+
 // TODO(8e): `errors="replace"` for invalid UTF-8; the bytes as they are.
 /// A string token's value as text of the arena.
 fn str_value(p: &mut Parser, t: &Token) PErr!Text {
@@ -2347,10 +2443,10 @@ fn builtin_args_loop(p: &mut Parser, kws: &mut List(NodeId)) PErr!void {
 fn parse_item(p: &mut Parser) PErr!?NodeId {
     let first = cur(p)
     let start = first.span.start
-    let doc = doc_of(p, &first)?
-    let attrs = parse_attributes(p)?
+    let (doc, attrs) = parse_head_attrs(p)?
     if at_eof(p) {
         // Module-level directives with no item after them (D-041).
+        if first_doc_attr(p, attrs) is Some(d) { doc_without_item(p, d)? }
         for a in p.ast.list(attrs) {
             if p.module_attrs.push(a) is Err(_) {
                 return Err(PErr.Internal)
@@ -2459,6 +2555,7 @@ fn parse_test_decl(
     while ai < attrs.len {
         let a = *(p.ast.list(attrs).get(ai as usize) ?? break)
         ai = ai +% 1
+        if is_doc_attr(p, a) { continue }  // documents the test (D-2610)
         let (sp, name) = match p.ast.get(a) {
             Some(nd) => match nd.kind {
                 Kind.Attribute(at) => (nd.span, at.name),
@@ -3045,8 +3142,7 @@ fn parse_extern_block(
 fn extern_fn(p: &mut Parser, abi: Text) PErr!NodeId {
     let first = cur(p)
     let fstart = first.span.start
-    let fdoc = doc_of(p, &first)?
-    let fattrs = parse_attributes(p)?
+    let (fdoc, fattrs) = parse_head_attrs(p)?
     let (fpub, fpkg) = parse_visibility(p)?
     if not at(p, "fn") { return Err(fail_expected(p, "`fn` declaration in extern block")) }
     let f = parse_fn_decl(p, fstart, fpub, fattrs, fdoc, true, Some(abi))?
@@ -5466,15 +5562,22 @@ fn parse_interface_member(
 ) PErr!void {
     let first = cur(p)
     let mstart = first.span.start
-    let doc = doc_of(p, &first)?
+    var doc = doc_of(p, &first)?
+    var attrs = ast.NONE
     if is_kind(&first, TokKind.Builtin) and attrs_before_member_ahead(p) {
-        let attrs = parse_attributes(p)?
-        let a0 = *p.ast.list(attrs).get(0)?
-        clear(p)
-        m(p, "attributes are not allowed on interface members")?
-        lab(p, "not allowed here")?
-        let sp = span_of(p, a0)
-        return Err(fail(p, "S001", Some(sp)))
+        // Only `@doc` (D-2610).
+        let (d, run) = parse_head_attrs(p)?
+        for a in p.ast.list(run) {
+            if is_doc_attr(p, a) { continue }
+            clear(p)
+            m(p, "attributes are not allowed on interface members")?
+            lab(p, "not allowed here")?
+            hlp(p, "an interface member takes only a doc: `///` or `@doc(\"..\")` (decisions D-2610)")?
+            let sp = span_of(p, a)
+            return Err(fail(p, "S001", Some(sp)))
+        }
+        doc = d
+        attrs = run
     }
     if at(p, "pub") {
         let pub_tok = cur(p)
@@ -5492,7 +5595,7 @@ fn parse_interface_member(
     let n1 = peek(p, 1)
     if is_test_kw(p, &t) and is_kind(&n1, TokKind.Str) {
         if p.ds.is_doc_file(p.file) {
-            return lift_doc_test(p, mstart, &t, ast.NONE, doc)
+            return lift_doc_test(p, mstart, &t, attrs, doc)
         }
         let kw: []u8 = test_kw_quoted(p, &t)
         clear(p)
@@ -5501,10 +5604,10 @@ fn parse_interface_member(
         return Err(fail(p, "S008", None))  // D-210
     }
     if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
-        let f = parse_interface_fn(p, mstart, doc)?
+        let f = parse_interface_fn(p, mstart, attrs, doc)?
         push_node(decls, f)?
     } else if at(p, "const") {
-        let c = parse_interface_const(p, mstart, doc)?
+        let c = parse_interface_const(p, mstart, attrs, doc)?
         push_node(decls, c)?
     } else if is_ident(&t) and tok_is(p, &n1, ":") {
         clear(p)
@@ -5541,7 +5644,7 @@ fn interface_separator(p: &mut Parser) PErr!void {
 }
 
 /// A method signature, or a default method when a body follows.
-fn parse_interface_fn(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
+fn parse_interface_fn(p: &mut Parser, start: u32, attrs: Range, doc: ?Text) PErr!NodeId {
     var is_unsafe = false
     var unsafe_span: ?Span = None
     if at(p, "unsafe") {
@@ -5557,7 +5660,7 @@ fn parse_interface_fn(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
     if at(p, "{") { body = Some(parse_block(p, false, false, None)?) }
     let name = intern_tok(p, &name_tok)?
     node_from(p, start, Kind.FnDecl(ast.FnDecl {
-        head: head(false, ast.NONE, doc),
+        head: head(false, attrs, doc),
         name: name,
         name_span: name_tok.span,
         params: params,
@@ -5575,7 +5678,7 @@ fn parse_interface_fn(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
 }
 
 /// `const NAME [: T] [= value]`.
-fn parse_interface_const(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
+fn parse_interface_const(p: &mut Parser, start: u32, attrs: Range, doc: ?Text) PErr!NodeId {
     _ = expect(p, "const")?
     let name_tok = expect_ident(p, "constant name")?
     var ty: ?ExprId = None
@@ -5584,7 +5687,7 @@ fn parse_interface_const(p: &mut Parser, start: u32, doc: ?Text) PErr!NodeId {
     if accept(p, "=")? { value = Some(parse_expr(p, 0, false)?) }
     let name = intern_tok(p, &name_tok)?
     node_from(p, start, Kind.ConstDecl(ast.ConstDecl {
-        head: head(false, ast.NONE, doc),
+        head: head(false, attrs, doc),
         name: name,
         name_span: name_tok.span,
         ty: ty,
@@ -5649,8 +5752,7 @@ fn parse_member(
 ) PErr!void {
     let first = cur(p)
     let mstart = first.span.start
-    let doc = doc_of(p, &first)?
-    let attrs = parse_attributes(p)?
+    let (doc, attrs) = parse_head_attrs(p)?
     let (vis_pub, vis_pkg) = parse_visibility(p)?
     var is_pub = vis_pub
     var pub_package = vis_pkg
@@ -5737,14 +5839,14 @@ fn parse_member(
             ai = ai +% 1
             let is_from = match p.ast.get(a) {
                 Some(n) => match n.kind {
-                    Kind.Attribute(at) => p.ast.name(at.name) == "from",
+                    Kind.Attribute(at) => p.ast.name(at.name) == "from" or p.ast.name(at.name) == "doc",
                     _ => false,
                 },
                 None => false,
             }
             if not is_from {
                 clear(p)
-                m(p, "attributes are not allowed on enum variants (only `@from`)")?
+                m(p, "attributes are not allowed on enum variants (only `@from` and `@doc`)")?
                 let sp = span_of(p, a)
                 report(p, "S001", sp)?
             }
@@ -5770,6 +5872,7 @@ fn parse_member(
             payload: payload,
             discr: discr,
             attrs: attrs,
+            doc: doc,
         }))?
         push_node(fields, vd)?
         member_separator(p, "`,` or `}` after variant")?

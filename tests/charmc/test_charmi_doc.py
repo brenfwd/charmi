@@ -71,6 +71,16 @@ pub fn dist(a: Point, alloc: Allocator) i32 { a.sum() }
 pub const GREETING: []u8 = "<b>hi</b>"
 
 fn private_helper() void {}
+
+@doc("Twice `n`, from an attribute.")
+pub fn twice(n: i32) i32 { n *% 2 }
+
+/// A direction.
+pub const Dir = enum {
+    @doc("Upward.") Up,
+    /// Downward.
+    Down,
+}
 '''
 
 
@@ -123,6 +133,11 @@ class DocTest(unittest.TestCase):
         self.assertIn("<p>The column.</p>", g)
         self.assertIn('<h3 class="member" id="Point.new">', g)
         self.assertIn('<pre class="sig"><code>pub fn sum(self: &amp;Self) i32</code></pre>', g)
+        # `@doc("..")` is a doc like `///` (D-2610): shown as the doc, not in the signature
+        self.assertIn("<p>Twice <code>n</code>, from an attribute.</p>", g)
+        self.assertIn('<pre class="sig"><code>pub fn twice(n: i32) i32</code></pre>', g)
+        self.assertIn("<p>Upward.</p>", g)
+        self.assertIn("<p>Downward.</p>", g)
         self.assertNotIn("hidden", g)
         # the private method `Point.secret` has no anchor or member (the nav links std.crypto.secret)
         self.assertNotIn("Point.secret", g)
