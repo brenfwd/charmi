@@ -157,20 +157,37 @@ def cmd_outline(args: argparse.Namespace) -> int:
     return 0
 
 
+SOURCE_GLOBS = ("*.charmi", "*.py")
+ALL_SOURCES = "every tracked *.charmi and *.py file"
+
+
+def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str, int, str]]:
+    """`(path, line, text)` of the tracked source files (`*.charmi`, `*.py`) matching PATTERN: all of them by
+    default, only those under PATHS (directories or files) when given."""
+    specs = list(SOURCE_GLOBS)
+    if paths:
+        specs = []
+        for p in paths:
+            if os.path.isdir(os.path.join(top, p)):
+                specs += [f":(glob){p}/**/{g}" for g in SOURCE_GLOBS]
+            else:
+                specs.append(p)
+    res = subprocess.run(["git", "-C", top, "grep", "-nE", pattern, "--", *specs], capture_output=True, text=True,
+                         check=False)
+    hits = []
+    for row in res.stdout.splitlines():
+        path, line, text = row.split(":", 2)
+        hits.append((path, int(line), text))
+    return hits
+
+
 def cmd_sym(args: argparse.Namespace) -> int:
     name = re.escape(args.name)
     pattern = rf"\b(fn|macro|const|def|class) +{name}\b"
-    paths = args.paths or ["charmc", "std", "tests", "tools", "examples"]
-    globs = [f":(glob){p}/**/*.charmi" if os.path.isdir(os.path.join(ROOT, p)) else p for p in paths]
-    globs += [f":(glob){p}/**/*.py" for p in paths if os.path.isdir(os.path.join(ROOT, p))]
-    res = subprocess.run(["git", "-C", ROOT, "grep", "-nE", pattern, "--", *globs], capture_output=True, text=True,
-                         check=False)
-    hits: list[tuple[str, int]] = []
-    for row in res.stdout.splitlines():
-        path, line, _ = row.split(":", 2)
-        hits.append((path, int(line)))
+    hits = [(path, line) for path, line, _ in definition_hits(ROOT, pattern, args.paths)]
     if not hits:
-        print(f"no definition of `{args.name}` under {' '.join(paths)} (try: git grep -n '{args.name}')")
+        print(f"no definition of `{args.name}` under {' '.join(args.paths) or ALL_SOURCES} "
+              f"(try: git grep -n '{args.name}')")
         return 1
     found: list[tuple[str, list[str], Entry]] = []
     for path, line in hits:
@@ -270,6 +287,8 @@ Q_SMALL = 40
 Q_FAILURE_LINES = 25
 Q_TAIL = 12
 Q_BLOCK = 25
+WHY_BLOCKS = 2  # `./x why`: failure blocks printed per failed log
+WHY_BLOCK_LINES = 20
 # Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmc diagnostic,
 # or a Python traceback.
 FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Traceback ")
@@ -307,14 +326,34 @@ def failure_block(lines: list[str], start: int, limit: int = Q_BLOCK) -> list[st
     return block
 
 
+def failure_starts(lines: list[str], count: int) -> list[int]:
+    """Indices of the first COUNT distinct failure headers (numbers folded together): `ERROR:`/`FAIL:` lines, else
+    `error[...]` lines and tracebacks (a real test failure beats a traceback a passing test printed)."""
+    for header in (UNITTEST_HEADER, FAILURE_START):
+        starts: list[int] = []
+        seen: set[str] = set()
+        for i, line in enumerate(lines):
+            key = re.sub(r"\d+", "N", line)
+            if header.search(line) and key not in seen:
+                seen.add(key)
+                starts.append(i)
+                if len(starts) == count:
+                    break
+        if starts:
+            return starts
+    return []
+
+
+def print_failure_blocks(lines: list[str], count: int, limit: int = Q_BLOCK, label: str = "failure") -> None:
+    """The block (header through the assertion message) of each of the first COUNT distinct failures."""
+    for n in failure_starts(lines, count):
+        print(f"-- {label} (line {n + 1})")
+        print("\n".join(clip(row) for row in failure_block(lines, n, limit)))
+
+
 def print_first_failure(lines: list[str]) -> None:
     """The block of the first failure: the traceback after the first `ERROR:`/`FAIL:`, or the first `error[...]`."""
-    for header in (UNITTEST_HEADER, FAILURE_START):  # a real test failure beats a traceback a passing test printed
-        n = next((i for i, line in enumerate(lines) if header.search(line)), None)
-        if n is not None:
-            print(f"-- first failure (line {n + 1})")
-            print("\n".join(clip(row) for row in failure_block(lines, n)))
-            return
+    print_failure_blocks(lines, 1, label="first failure")
 
 
 def print_log_report(lines: list[str], code: int, log: str) -> None:
@@ -428,6 +467,7 @@ def cmd_why(args: argparse.Namespace) -> int:
         for line in gate_lines[-3:] + bad_rows:
             print(shorten(line))
         print_failures(lines, Q_FAILURE_LINES, path)
+        print_failure_blocks(lines, WHY_BLOCKS, WHY_BLOCK_LINES)
     print(f"latest verdict: {last_verdict or 'none'}")
     return 0
 
@@ -491,7 +531,7 @@ def git_grep_hits(flags: list[str], pattern: str, paths: list[str]) -> dict[str,
 
 def cmd_uses(args: argparse.Namespace) -> int:
     """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
-    paths = args.paths or DEFAULT_SEARCH_PATHS
+    paths = args.paths or list(SOURCE_GLOBS)
     return print_hits(git_grep_hits(["-w", "-F"], args.name, paths), f"use of `{args.name}`", paths)
 
 
@@ -822,9 +862,11 @@ def main(argv: list[str]) -> int:
     g.add_argument("-i", "--ignore-case", action="store_true")
     g.add_argument("-F", "--fixed", action="store_true", help="REGEX is a fixed string")
     g.add_argument("-w", "--word", action="store_true", help="match whole words only")
-    only = g.add_mutually_exclusive_group()
-    only.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
-    only.add_argument("-c", "--count", action="store_true", help="only file names with their hit counts")
+    g.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
+    g.add_argument("-c", "--count", action="store_true",
+                   help="only file names with their hit counts (with -l too: the same as -c)")
+    for flag in ("-n", "-r", "-R", "-E", "-H"):  # already what this command does; accepted so habits do not fail
+        g.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
     g.set_defaults(run=cmd_grep)
 
     ch = sub.add_parser("changed", help="files changed since BASE with +/- and the declarations touched")

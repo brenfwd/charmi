@@ -316,13 +316,64 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "no match of `absent` under src\n")
 
-    def test_grep_files_only_and_count_are_mutually_exclusive(self):
+    def test_grep_files_only_and_count_together_mean_count(self):
         self.grep_fixture()
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
-            self.run_ctx("grep", "-l", "-c", "foo", "src")
-        self.assertEqual(raised.exception.code, 2)
-        self.assertIn("not allowed with", err.getvalue())
+        both = self.run_ctx("grep", "-l", "-c", "foo", "src")
+        self.assertEqual(both, self.run_ctx("grep", "-c", "foo", "src"))
+        self.assertEqual(both[0], 0)
+
+    def test_grep_accepts_flags_that_are_already_its_behaviour(self):
+        self.grep_fixture()
+        plain = self.run_ctx("grep", "foo", "src")
+        self.assertEqual(plain[0], 0)
+        for flag in ("-n", "-r", "-R", "-E", "-H"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.run_ctx("grep", flag, "foo", "src"), plain)
+
+    def test_sym_and_uses_default_to_every_tracked_source_file(self):
+        os.makedirs(os.path.join(self.root, "tools", "x"))
+        os.makedirs(os.path.join(self.root, "scripts", "deep"))
+        self.write("tools/x/helper.py", "def special_helper(a):\n    return a\n")
+        self.write("scripts/deep/tool.charmi", "fn special_helper2() {\n    special_helper(1)\n}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        code, out = self.run_ctx("sym", "special_helper")
+        self.assertEqual(code, 0)
+        self.assertIn("def special_helper(a)", out)
+        code, out = self.run_ctx("sym", "special_helper2")
+        self.assertEqual(code, 0)
+        self.assertIn("scripts/deep/tool.charmi", out)
+        _, out = self.run_ctx("uses", "special_helper")
+        self.assertIn("tools/x/helper.py", out)
+        self.assertIn("scripts/deep/tool.charmi", out)
+        code, out = self.run_ctx("sym", "special_helper", "scripts")
+        self.assertEqual(code, 1)
+        self.assertIn("no definition", out)
+
+    def test_why_prints_the_blocks_of_the_first_two_distinct_failures(self):
+        logs = os.path.join(self.root, "lane")
+        os.makedirs(logs)
+        self.write("lane/gp2.out", textwrap.dedent("""\
+            FAIL: test_alpha (tests.unit.test_a.A)
+            ----------------------------------------------------------------------
+            Traceback (most recent call last):
+              File "t.py", line 3, in test_alpha
+            AssertionError: 1 != 2
+            ======================================================================
+            FAIL: test_beta (tests.unit.test_b.B)
+            ----------------------------------------------------------------------
+            Traceback (most recent call last):
+              File "t.py", line 9, in test_beta
+            AssertionError: beta broke
+            ======================================================================
+            FAIL: test_gamma (tests.unit.test_c.C)
+            AssertionError: gamma broke
+            VERIFY full=1 bootstrap=0 12 s
+            """))
+        _, out = self.run_ctx("why", logs)
+        self.assertIn("AssertionError: 1 != 2", out)
+        self.assertIn("AssertionError: beta broke", out)
+        self.assertEqual(out.count("-- failure (line"), 2)
 
     def test_grep_files_only_lists_the_file_with_most_hits_first(self):
         self.write("src/few.charmi", "foo\n")

@@ -242,25 +242,22 @@ def cmd_hover(args: argparse.Namespace, top: str) -> int:
 
 def cmd_sig(args: argparse.Namespace, top: str) -> int:
     """The signature, kind and doc comment of each definition of NAME: what a reader of the body is usually after."""
-    pattern = rf"\b(fn|macro|const) +{re.escape(args.name)}\b"
-    paths = args.paths or ["charmc", "std", "examples", "tests"]
-    globs = [f":(glob){p}/**/*.charmi" if os.path.isdir(os.path.join(top, p)) else p for p in paths]
-    grep = subprocess.run(["git", "-C", top, "grep", "-nE", pattern, "--", *globs], capture_output=True, text=True,
-                          check=False)
+    pattern = rf"\b(fn|macro|const|def) +{re.escape(args.name)}\b"
     hits = []
-    for row in grep.stdout.splitlines():
-        path, line, text = row.split(":", 2)
+    for path, line, text in ctx.definition_hits(top, pattern, args.paths):
         m = re.search(rf"\b{re.escape(args.name)}\b", text)
-        hits.append((os.path.join(top, path), int(line), utf16_col(text, m.start()), text))
+        hits.append((os.path.join(top, path), line, utf16_col(text, m.start()), text))
     if not hits:
-        print(f"no definition of `{args.name}` under {' '.join(paths)}")
+        print(f"no definition of `{args.name}` under {' '.join(args.paths) or ctx.ALL_SOURCES}")
         return 1
-    server, note = start(top, hits[0][0])
+    charmi_hits = [h for h in hits if h[0].endswith(".charmi")]
+    server, note = start(top, charmi_hits[0][0]) if charmi_hits else (None, "not a Charmi file")
     shown = hits[: args.n]
     for path, line, col, text in shown:
         print(describe(top, path, line))
         try:
-            lines = hover_text(server.at("textDocument/hover", path, line, col), top) if server else []
+            lines = hover_text(server.at("textDocument/hover", path, line, col), top) \
+                if server and path.endswith(".charmi") else []
         except NoAnswer as e:
             note, server, lines = str(e), None, []
         if not lines:

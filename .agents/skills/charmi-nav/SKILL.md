@@ -17,7 +17,7 @@ to read next.
 | You want | Run | Prints |
 |---|---|---|
 | Which file does X live in | `./x map [DIR] [-k PAT]` (default `charmc/src`) | each file: lines, header summary |
-| What is in a file | `./x outline FILE [-k PAT]` | each declaration with `start-end` lines |
+| What is in a file | `./x outline FILE [-k PAT]` (narrow with -k, not a pipe through sed/grep/head) | each declaration with `start-end` lines |
 | One function, type or constant | `./x sym NAME [paths...]` | the body (one definition) or the locations |
 | A function's signature and doc, not its body | `./x sig NAME [paths...]` | signature, kind, doc comment, `start-end` |
 | What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
