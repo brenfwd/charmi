@@ -443,6 +443,14 @@ class CtxTest(unittest.TestCase):
         "- " + "long " * 40 + "\n"           # 20
     )
 
+    def test_fence_closes_only_with_its_own_marker_and_length(self):
+        text = "# T\n\n````\n```\n## in four\n~~~\n## in tilde\n````\n\n~~~\n```\n## in tilde two\n~~~\n\n## Real\n"
+        self.write("docs/fences.md", text)
+        _, out = self.run_ctx("doc", "fences")
+        self.assertIn("## Real", out)
+        for hidden in ("in four", "in tilde"):
+            self.assertNotIn(hidden, out)
+
     def test_doc_items_lists_top_level_items_under_their_headings(self):
         self.write("docs/backlog.md", self.BACKLOG)
         code, out = self.run_ctx("doc", "backlog", "--items")

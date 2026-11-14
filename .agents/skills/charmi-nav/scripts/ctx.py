@@ -30,7 +30,7 @@ CHARMI_DECL = re.compile(
 CHARMI_CONST = re.compile(r"^(?P<indent> *)(?:pub )?const (?P<name>[A-Za-z_]\w*)")
 PY_DECL = re.compile(r"^(?P<indent> *)(?:async )?(?:def|class) (?P<name>\w+)")
 MD_HEADING = re.compile(r"^(?P<hashes>#{1,6}) +(?P<title>.+?)\s*$")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 MAX_OUTLINE = 250
 MAX_BODY = 150
@@ -96,13 +96,25 @@ def block_end(lines: list[str], start: int, indent: int) -> int:
     return end + 1
 
 
+def next_fence(line: str, marker: str) -> str:
+    """The open code fence after `line`: "" outside one, else its marker run.  A fence closes only with the same
+    character, at least as many, and nothing else on the line (CommonMark)."""
+    m = FENCE.match(line)
+    if not m:
+        return marker
+    run, rest = m.group(1), m.group(2)
+    if not marker:
+        return "" if run[0] == "`" and "`" in rest else run
+    return "" if run[0] == marker[0] and len(run) >= len(marker) and not rest.strip() else marker
+
+
 def md_entries(lines: list[str]) -> list[Entry]:
     out: list[Entry] = []
-    fenced = False
+    fence = ""
     for i, line in enumerate(lines):
-        if FENCE.match(line):
-            fenced = not fenced
-        m = None if fenced else MD_HEADING.match(line)
+        was_open = bool(fence)
+        fence = next_fence(line, fence)
+        m = None if fence or was_open else MD_HEADING.match(line)
         if m:
             out.append(Entry(i + 1, len(m.group("hashes")) - 1, line, m.group("title")))
     open_entries: list[Entry] = []  # headings whose section is still open, shallowest first
@@ -302,16 +314,15 @@ def list_items(lines: list[str], start: int, end: int) -> list[Entry]:
     over the indented lines after it."""
     out: list[Entry] = []
     current: Entry | None = None
-    fenced = False
+    fence = ""
     for n in range(start, end + 1):
         line = lines[n - 1]
         if not line.strip():
             continue
         indented = line[0].isspace()
         is_fence = bool(FENCE.match(line))
-        if is_fence:
-            fenced = not fenced
-        if is_fence or fenced:
+        fence = next_fence(line, fence)
+        if is_fence or fence:
             if indented and current:
                 current.end = n
             elif not indented and is_fence:
