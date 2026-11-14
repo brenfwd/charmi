@@ -233,8 +233,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
 
-- **`--static` builds** have no `build` entry yet (D-2804: log the LLVM-libc / OpenSSL archives as inputs, store
-  only a successful static build, then key it; M).  `--variants` stays `obj`-only until measured (D-2804).
+- `--static` builds have a `build` entry (D-2805).  `build --variants` stays `obj`-only until measured (D-2804).
 - **Incremental sema (proposed slice, D-2010, user's call).**  12b's measurements: a one-function edit of
   examples/minecraft re-runs resolve, sema, comptime and lowering of the whole program (7-8 s of a 10.4 s `check` on
   a loaded host); 12b's `check` namespace removes only the checkers' share (27%; 56% for charmc).  The planned "< 300 ms

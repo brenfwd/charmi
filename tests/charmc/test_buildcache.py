@@ -1126,5 +1126,94 @@ class PinTests(CacheCase):
         self.assertSameResult(r1, r2, "another $HOME")
 
 
+def host_llvm_libc() -> str | None:
+    """The host's LLVM-libc directory ($CHARMI_LLVM_LIBC, else the newest
+    complete entry of the libc cache), or None."""
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        return None
+    given = os.environ.get("CHARMI_LLVM_LIBC", "")
+    if given:
+        return given if os.path.isfile(os.path.join(given, "lib", "libc.a")) else None
+    root = os.environ.get("CHARMI_LLVM_LIBC_CACHE") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
+    if not os.path.isdir(root):
+        return None
+    found = [os.path.join(root, d) for d in sorted(os.listdir(root))
+             if "-x86_64-" in d and not d.startswith("openssl-") and os.path.isfile(os.path.join(root, d, "COMPLETE"))]
+    return found[-1] if found else None
+
+
+class StaticBuildTests(CacheCase):
+    """BC3, D-2805: a `--static` build is one entry whose log holds the
+    LLVM-libc archives it linked."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        libc = host_llvm_libc()
+        if libc is None:
+            self.skipTest("no x86-64 LLVM-libc on this host (`uv run python tools/llvm_libc_build.py`)")
+        self.libc = os.path.join(self.tmp, "libc")
+        shutil.copytree(libc, self.libc)
+        self.no_openssl = {"CHARMI_OPENSSL": os.path.join(self.tmp, "none")}
+        self.prog = os.path.join(self.out, "prog")
+        self.args = ["build", "src/main.charmi", "-o", self.prog, "--static", "--llvm-libc", self.libc]
+
+    def static_build(self, args: list[str] | None = None) -> tuple[Result, str]:
+        return self.compile(args or self.args, (self.prog,), self.no_openssl)
+
+    def test_static_build_is_stored_and_hits(self) -> None:
+        r1, o1 = self.static_build()
+        self.assertOutcome(o1, "miss", "the first static build", r1)
+        self.assertEqual(r1.status, 0, r1.show())
+        self.assertEqual(self.run_prog(), EXPECTED)
+        self.assertTrue(entries(self.xdg, ("build",)), "a static build stored no `build` entry")
+        r2, o2 = self.static_build()
+        self.assertOutcome(o2, "hit", "the second static build", r2)
+        self.assertSameResult(r1, r2, "a static build and its hit")
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+    def test_static_and_dynamic_are_separate_entries(self) -> None:
+        r1, o1 = self.static_build()
+        self.assertOutcome(o1, "miss", "static", r1)
+        dyn = ["build", "src/main.charmi", "-o", self.prog]
+        r2, o2 = self.compile(dyn, (self.prog,))
+        self.assertOutcome(o2, "miss", "the dynamic build after the static one", r2)
+
+    def test_a_changed_archive_misses_and_is_named(self) -> None:
+        self.static_build()
+        # An empty archive in place of libm.a: valid, and nothing of this program is in it.
+        with open(os.path.join(self.libc, "lib", "libm.a"), "wb") as f:
+            f.write(b"!<arch>\n")
+        r = self.run_charmc(self.args + ["--explain-cache"], (self.prog,), self.no_openssl)
+        lines = [ln for ln in r.stderr.decode().splitlines() if ln.startswith("cache: ")]
+        self.assertEqual(r.status, 0, r.show())
+        self.assertTrue(any("miss: the file `" in ln and ln.endswith("lib/libm.a` changed") for ln in lines),
+                        r.show())
+        self.assertEqual(self.run_prog(), EXPECTED)
+
+    def test_touching_an_archive_hits(self) -> None:
+        self.static_build()
+        os.utime(os.path.join(self.libc, "lib", "libc.a"), (1, 1))
+        r, o = self.static_build()
+        self.assertOutcome(o, "hit", "a static build after touching libc.a", r)
+
+    def test_another_libc_directory_misses(self) -> None:
+        self.static_build()
+        other = os.path.join(self.tmp, "libc2")
+        shutil.copytree(self.libc, other)
+        args = self.args[:-1] + [other]
+        r, o = self.static_build(args)
+        self.assertOutcome(o, "miss", "a static build against another directory", r)
+
+    def test_a_failed_static_link_stores_nothing(self) -> None:
+        write(os.path.join(self.pkg, "src", "util.charmi"),
+              'extern "c" {\n    fn no_such_function_anywhere() i32\n}\n\n'
+              "pub fn value() i32 { unsafe { no_such_function_anywhere() } }\n")
+        before = entries(self.xdg, ("build",))
+        r, _ = self.static_build()
+        self.assertNotEqual(r.status, 0, r.show())
+        self.assertEqual(entries(self.xdg, ("build",)), before, "a failed static build stored a `build` entry")
+
+
 if __name__ == "__main__":
     unittest.main()
