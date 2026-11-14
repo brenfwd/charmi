@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 
-from xcli.common import ROOT, exec_or_report
+from xcli.common import ROOT, exec_or_report, stale_source
 
 CHARMC_SLOT = os.path.join(ROOT, "tools", "coord", "charmc-slot")
 COMPILER_PY = os.path.join(ROOT, "tests", "compiler.py")
@@ -70,17 +70,6 @@ def find_fast_charmc() -> str:
     return compiler_py(check=True)
 
 
-def stale_source(compiler: str) -> str | None:
-    """A charmc/src file newer than `compiler`, if any."""
-    limit = os.path.getmtime(compiler)
-    for folder, _, names in os.walk(os.path.join(ROOT, "charmc", "src")):
-        for name in names:
-            path = os.path.join(folder, name)
-            if name.endswith(".charmi") and os.path.getmtime(path) > limit:
-                return path
-    return None
-
-
 def ensure_test_charmc() -> None:
     """Set CHARMC to the compiler to test against: build/dev/charmc if built, else tests/compiler.py (bootstrapping)."""
     if is_executable(os.environ.get("CHARMC", "")):
@@ -88,7 +77,7 @@ def ensure_test_charmc() -> None:
     dev = os.path.join(ROOT, "build", "dev", "charmc")
     if os.environ.get("CHARMI_USE_WASM_HEAD") != "1" and is_executable(dev):
         os.environ["CHARMC"] = dev
-        stale = stale_source(dev)
+        stale = stale_source(dev, ROOT)
         if stale:
             print(f"x: warning: build/dev/charmc is older than charmc/src (e.g. {os.path.relpath(stale, ROOT)}); "
                   "tests run the OLD compiler: ./x dev", file=sys.stderr)
@@ -183,11 +172,22 @@ def cmd_test(argv: list[str]) -> int:
     return exec_or_report([*UV_TESTS, "tests/run_tests.py", *argv])
 
 
+def check_files(argv: list[str]) -> list[str]:
+    """The `.charmi` files `./x check` is asked about (empty: the whole-compiler check, which takes any flags);
+    files with anything else beside them are a usage error."""
+    files = [a for a in argv if a.endswith(".charmi")]
+    if files and len(files) != len(argv):
+        sys.exit("x check: pass only .charmi files (or nothing, for the whole-compiler check)")
+    return files
+
+
 def cmd_check(argv: list[str]) -> int:
+    files = check_files(argv)
+    if files:
+        from xcli import lsp
+
+        return lsp.check_files(files)
     compiler = find_fast_charmc()
-    explicit_files = any(a.endswith(".charmi") for a in argv)
-    if explicit_files:
-        return exec_or_report([compiler, "check", *argv])
     os.chdir(os.path.join(ROOT, "charmc"))
     return exec_or_report([compiler, "check", "src/main.charmi", "--stdlib", os.path.join(ROOT, "std"), *argv])
 

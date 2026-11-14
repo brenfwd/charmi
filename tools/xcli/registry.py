@@ -27,8 +27,9 @@ class Command:
 
 
 COMMANDS = (
-    Command("check", "check [args...]", "Fast type-check of charmc/src/main.charmi (~8s, no link)", INNER, "build",
-            needs_slice=True),
+    Command("check", "check [FILE.charmi...]",
+            "Fast type-check of charmc/src/main.charmi (~8s, no link); with files: their diagnostics from the language\n"
+            "server (file-local, ~1s)", INNER, "build", needs_slice=True),
     Command("dev", "dev [prev_charmc]", "Build -O0 build/dev/charmc under charmc-slot + lld (~90s)", INNER, "coord",
             needs_slice=True, aliases=("devbuild",)),
     Command("fmt", "fmt [--check] [paths...]", "Format Charmi trees (or check formatting with --check)", INNER, "build",
@@ -60,9 +61,14 @@ COMMANDS = (
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
     Command("map", "map [DIR] [-k PAT]", "Files of DIR (default charmc/src): line counts and header summaries", NAV, "nav"),
-    Command("outline", "outline FILE [-k PAT]", "Declarations (or Markdown headings) of a file with line ranges", NAV,
+    Command("outline", "outline FILE [A-B] [-k PAT]",
+            "Declarations (or Markdown headings) of a file with line ranges; A-B: only those in those lines", NAV,
             "nav"),
-    Command("sym", "sym NAME [paths...]", "Where NAME is defined; prints the body when there is one definition", NAV, "nav"),
+    Command("at", "at FILE:LINE [...]",
+            "The declaration holding each line (whole if <= 80 lines, else signature + 25 lines around it)", NAV, "nav"),
+    Command("sym", "sym NAME [paths...] [--sigs]",
+            "Where NAME is defined; prints the body when there is one definition (--sigs: and what it calls)", NAV,
+            "nav"),
     Command("sig", "sig NAME [paths...]",
             "Signature, kind and doc comment of NAME's definitions, from the language server", NAV, "lsp",
             needs_slice=True),

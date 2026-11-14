@@ -42,13 +42,41 @@ def read_lines(path: str) -> list[str]:
         return f.read().split("\n")
 
 
-def resolve(path: str) -> str:
-    """A path as given, or relative to the repository, or a docs/ shorthand (`spec` -> docs/spec.md)."""
+MAX_SUGGESTIONS = 5
+
+
+def find_file(path: str) -> str | None:
+    """A path as given, or relative to the repository, or a docs/ shorthand (`spec` -> docs/spec.md); None if none exists."""
     for cand in (path, os.path.join(ROOT, path), os.path.join(ROOT, "docs", path + ".md"),
                  os.path.join(ROOT, "docs", path)):
         if os.path.isfile(cand):
             return cand
-    sys.exit(f"x: no such file: {path}")
+    return None
+
+
+def resolve(path: str) -> str:
+    found = find_file(path)
+    return found if found else missing_file(path)
+
+
+def closest_files(path: str) -> list[str]:
+    """Up to MAX_SUGGESTIONS tracked files whose path, then whose basename, is closest to `path`."""
+    import difflib
+
+    tracked = git("ls-files", cwd=ROOT).split("\n")
+    by_name: dict[str, list[str]] = {}
+    for f in tracked:
+        by_name.setdefault(os.path.basename(f), []).append(f)
+    close = difflib.get_close_matches(path, tracked, n=MAX_SUGGESTIONS, cutoff=0.5)
+    for name in difflib.get_close_matches(os.path.basename(path), list(by_name), n=MAX_SUGGESTIONS, cutoff=0.6):
+        close += [f for f in by_name[name] if f not in close]
+    return close[:MAX_SUGGESTIONS]
+
+
+def missing_file(path: str):
+    """Exit with `no such file` and the tracked files closest to it."""
+    close = closest_files(path)
+    sys.exit(f"x: no such file: {path}" + (f" (did you mean: {', '.join(close)}?)" if close else ""))
 
 
 def shorten(text: str) -> str:
@@ -186,24 +214,34 @@ def newest_mtime(folder: str) -> float:
     return max((os.path.getmtime(os.path.join(d, n)) for d, _, names in os.walk(folder) for n in names), default=0.0)
 
 
+def stale_source(compiler: str, top: str) -> str | None:
+    """A charmc/src file of `top` newer than `compiler`, if any."""
+    limit = os.path.getmtime(compiler)
+    for folder, _, names in os.walk(os.path.join(top, "charmc", "src")):
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.endswith(".charmi") and os.path.getmtime(path) > limit:
+                return path
+    return None
+
+
 def pick_compiler(top: str) -> tuple[str, bool]:
-    """The compiler for a probe and whether it is older than charmc/src: $CHARMC, else an up-to-date
-    build/dev/charmc, else the cached HEAD compiler (tests/compiler.py), else the newest cached one."""
+    """The compiler for a probe and whether it is older than charmc/src: $CHARMC, else build/dev/charmc when it
+    exists (the one `./x test` uses), else the cached HEAD compiler (tests/compiler.py), else the newest cached one."""
     named = os.environ.get("CHARMC")
     if named and os.path.isfile(named):
         return named, False
-    sources = newest_mtime(os.path.join(top, "charmc", "src"))
     dev = os.path.join(top, "build", "dev", "charmc")
-    if os.path.isfile(dev) and os.path.getmtime(dev) >= sources:
-        return dev, False
+    if os.path.isfile(dev):
+        return dev, stale_source(dev, top) is not None
     head = subprocess.run([sys.executable, "-I", os.path.join(top, "tests", "compiler.py")], capture_output=True,
                           text=True, check=False).stdout.strip()
     if head and os.path.isfile(head):
         return head, False
     cached = glob.glob(os.path.expanduser("~/.cache/charmi-chain/wasm-head/*/charmc"))
-    cached += [p for p in (dev, os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc")) if os.path.isfile(p)]
+    cached += [p for p in (os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc"),) if os.path.isfile(p)]
     if not cached:
         return "", False
     newest = max(cached, key=os.path.getmtime)
-    return newest, os.path.getmtime(newest) < sources
+    return newest, stale_source(newest, top) is not None
 
