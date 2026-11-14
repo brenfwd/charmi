@@ -1561,8 +1561,7 @@ pub fn run(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Ab
     if not is_command(first) and first != "lsp" and not mem.starts_with(u8, first, "-") {
         diagnostics.add(&mut out.stderr, "error: unknown command `")?
         diagnostics.add(&mut out.stderr, first)?
-        diagnostics.add(&mut out.stderr, "`\n\n")?
-        diagnostics.add(&mut out.stderr, OVERVIEW)?
+        diagnostics.add(&mut out.stderr, "`\n  = help: `charmi help` lists the commands\n")?
         return Ok(2)
     }
     run_cmd(env, argv, ds, out)
@@ -1718,8 +1717,7 @@ fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) A
     }
     diagnostics.add(&mut out.stderr, "error: no command `")?
     diagnostics.add(&mut out.stderr, c)?
-    diagnostics.add(&mut out.stderr, "`\n\n")?
-    diagnostics.add(&mut out.stderr, OVERVIEW)?
+    diagnostics.add(&mut out.stderr, "`\n  = help: `charmi help` lists the commands\n")?
     Ok(2)
 }
 
@@ -1914,9 +1912,37 @@ fn apply_profile(env: &Env, argv: &List([]u8), a: &mut CliArgs, out: &mut Out) A
                 pre.render(false, &mut out.stderr)?
                 return Ok(Some(1))
             }
-            diagnostics.add(&mut out.stderr, "error: there is no profile `")?
-            diagnostics.add(&mut out.stderr, name)?
-            diagnostics.add(&mut out.stderr, "`\n  = help: the profiles are ")?
+            // The profile names there are, `,`-joined (for the nearest one) and in the help.
+            var known = List(u8).init(heap.page())
+            defer known.deinit()
+            for b in &project.BUILTIN_PROFILES {
+                if known.len() > 0 { known.push(44)? }
+                known.extend_from_slice(b)?
+            }
+            for sp_ in specs {
+                if project.builtin_profile(pre.get_text(sp_.name)).is_none() {
+                    known.push(44)?
+                    known.extend_from_slice(pre.get_text(sp_.name))?
+                }
+            }
+            if project.is_profile_name(name) {
+                diagnostics.add(&mut out.stderr, "error: there is no profile `")?
+                diagnostics.add(&mut out.stderr, name)?
+                diagnostics.add(&mut out.stderr, "`")?
+                if features.closest(pre.alloc(), known.as_slice(), name)? is Some(c) {
+                    diagnostics.add(&mut out.stderr, " (did you mean `")?
+                    diagnostics.add(&mut out.stderr, c)?
+                    diagnostics.add(&mut out.stderr, "`?)")?
+                }
+            } else {
+                diagnostics.add(&mut out.stderr, "error: `")?
+                diagnostics.add(&mut out.stderr, name)?
+                diagnostics.add(
+                    &mut out.stderr,
+                    "` is not a profile name (letters, digits, `-` and `_`)",
+                )?
+            }
+            diagnostics.add(&mut out.stderr, "\n  = help: the profiles are ")?
             for b in &project.BUILTIN_PROFILES {
                 diagnostics.add(&mut out.stderr, b)?
                 diagnostics.add(&mut out.stderr, ", ")?
@@ -2069,14 +2095,9 @@ fn run_package(
     let mpath = match found {
         Some(t) => t,
         None => {
-            diagnostics.add(&mut out.stderr, "error: `")?
-            diagnostics.add(&mut out.stderr, command(a))?
-            diagnostics.add(
-                &mut out.stderr,
-                "` needs a FILE, or must run inside a package (a directory with `charmi.toml`, here or above)\n  = help: make one with `charmi new NAME`, or name a file: `charmi ",
-            )?
-            diagnostics.add(&mut out.stderr, command(a))?
-            diagnostics.add(&mut out.stderr, " FILE.charmi`\n\n")?
+            diagnostics.add(&mut out.stderr, "error: ")?
+            project.not_in_package(&mut out.stderr, command(a), "a FILE")?
+            diagnostics.add(&mut out.stderr, "\n\n")?
             return usage_hint(command(a), &mut out.stderr)
         },
     }
@@ -2857,6 +2878,7 @@ fn flags_to_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) v
         opts.leak_check = if a.leak_all { project.LeakCheck.All } else { project.LeakCheck.On }
     } else {
         opts.leak_check = a.profile_leak
+        opts.leak_profile = a.profile_name.as_slice()
     }
     match a.cpu { Some(t) => { opts.cpu = Some(val(argv, t)) }, None => {} }
     match a.target_features { Some(t) => { opts.target_features = Some(val(argv, t)) }, None => {} }
@@ -3243,7 +3265,6 @@ fn compile_with(
     out: &mut Out,
 ) Abort!bool {
     let t0 = env.clock().now()
-    let hits_before = ds.log.counts[diagnostics.BUILD_HITS]
     var las = List([]u8).init(ds.alloc())
     defer las.deinit()
     words_of(argv, &a.link_arg_list, &mut las)?
@@ -3277,6 +3298,12 @@ fn compile_with(
     }
     var dumped = List(u8).init(ds.alloc())
     errdefer dumped.deinit()
+    // `Compiling` is written by the driver when the compile starts and is not a cache hit.
+    let status = shows_status(a, argv)
+    var progress = List(u8).init(ds.alloc())
+    defer progress.deinit()
+    if status and not a.json { compiling_line(path, unit, &mut progress)? }
+    opts.progress = progress.as_slice()
     // A generator's own compile (phase 12h, D-2266): the files it may read in, its outputs out.
     generate.child_setup(env, ds)?
     let r = driver.compile_file(env, path, a.dump, &opts, ds, &mut dumped)
@@ -3315,12 +3342,6 @@ fn compile_with(
             events.put_finished_profile(exit, profile_of(a), &mut out.stdout)?
         }
         return Ok(ok)
-    }
-    let status = shows_status(a, argv)
-    if status and ds.log.counts[diagnostics.BUILD_HITS] == hits_before {
-        // Not a whole-compile cache hit: Cargo's `Compiling`, before the
-        // compile's diagnostics.
-        compiling_line(path, unit, &mut out.stderr)?
     }
     if status and ds.feature_sets.len > 0 {
         status_line(&mut out.stderr, "Features", ds.get_text(ds.feature_sets), "")?
@@ -3562,9 +3583,7 @@ fn cmd_test(
                 let m = ds.mark()
                 ds.push("`--target ")?
                 ds.push(tv)?
-                ds.push(
-                    "` needs `--no-run` with `test`: its tests cannot run on this machine (decisions D-387)",
-                )?
+                ds.push("` needs `--no-run` with `test`: its tests cannot run on this machine")?
                 let msg = ds.since(m)
                 return usage_error(ds, msg, command(a), out)
             }

@@ -229,6 +229,30 @@ class TestBench(unittest.TestCase):
         r = self.run_cmd("bench", cwd=d)
         self.assertEqual((r.returncode, r.stdout), (0, "no `bench` blocks to run\n"), r.stderr)
 
+    def package_without_blocks(self, name: str) -> str:
+        d = os.path.join(self.tmp, name)
+        os.makedirs(os.path.join(d, "src"), exist_ok=True)
+        with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "%s"\n' % name)
+        with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() void {}\n")
+        return d
+
+    def test_compare_with_a_missing_file_fails_before_the_build(self) -> None:
+        d = self.package_without_blocks("cmp")
+        r = self.run_cmd("bench", "--compare", "nothing", cwd=d)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stderr, "error: there are no saved results `nothing` (target/bench/nothing.json)\n"
+                         "  = help: save them first: `charmi bench --save nothing`\n")
+        self.assertFalse(os.path.exists(os.path.join(d, "target", "dev")), "the build ran")
+        self.assertFalse(os.path.exists(os.path.join(d, "target", "release")), "the build ran")
+
+    def test_test_without_tests_says_so(self) -> None:
+        d = self.package_without_blocks("none2")
+        r = self.run_cmd("test", cwd=d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no tests found\ntest result: ok. 0 passed; 0 failed; 0 filtered out\n", r.stdout)
+
     def test_fmt(self) -> None:
         d = os.path.join(self.tmp, "fmt")
         os.makedirs(d, exist_ok=True)
