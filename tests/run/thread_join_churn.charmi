@@ -1,4 +1,4 @@
-// Spawn / join churn (decisions D-1963): 3,000 short scoped threads in
+// Spawn / join churn (decisions D-1963): 1,000 short scoped threads in
 // rounds of 32 (more threads than cores, each long enough that `join`
 // waits for it), 1,000 plain spawns each joined at once, and 8 threads
 // that each spawn and join 250 threads at the same time.  On macOS
@@ -9,15 +9,18 @@
 // parallel; thread_robust: 1 in 300 at 5-way).  pthread now allocates the
 // stacks on macOS.  Each round's last thread also recurses 1,000 deep, so
 // `@recursive`'s limit (set from the stack's low bound, D-458) is checked
-// on pthread's stacks too.  The threads spin rather than `yield_now` (a
-// scoped thread yields once): on a host loaded 3x past its cores each
+// on pthread's stacks too.  The threads spin rather than `yield_now`: on a host loaded 3x past its cores each
 // yield gave the core away for a time slice, and a run took 14-18 s
 // against 0.13 s idle (CPU time 0.4 s either way), past the 10 s hang
-// guard; now about 4 s (D-2779).
+// guard.  Even without yields each thread start waits about one time
+// slice on such a host (a run under 64 busy loops on 16 cores: 7-20 s),
+// so the scoped threads were cut from 3,000 to 1,000 and the hang guard
+// is 30 s (D-2779).
+// run-timeout: 30
 // expect-output:
-// scoped: 3000 threads, sum 1500000
+// scoped: 1000 threads, sum 500000
 // plain: 1000 threads, sum 500500
-// recursion: 1000 in each of 93 rounds
+// recursion: 1000 in each of 31 rounds
 // spawners: 8 threads, each 250 spawn / join, sum 2000
 import std.collections.List
 import std.heap
@@ -27,7 +30,9 @@ import std.sync.Atomic
 import std.thread
 
 const STACK: usize = 64 * 1024
-const ROUNDS: u32 = 93
+/// Scoped threads: ROUNDS full rounds of WIDTH, then the rest.
+const SCOPED: u32 = 1000
+const ROUNDS: u32 = 31
 const WIDTH: u32 = 32
 /// Threads spawned and joined one at a time, and by each spawner.
 const PLAIN: u64 = 1000
@@ -55,7 +60,7 @@ fn scoped(env: &Env) !(u64, u32) {
     while r < ROUNDS + 1 {
         var s = thread.Scope.init(env.allocator())
         var hs = List(thread.ScopedHandle(void)).init(env.allocator())
-        let width = if r < ROUNDS { WIDTH } else { 3000 - ROUNDS * WIDTH }
+        let width = if r < ROUNDS { WIDTH } else { SCOPED - ROUNDS * WIDTH }
         var i: u32 = 0
         while i < width {
             let last = r < ROUNDS and i + 1 == width
@@ -64,7 +69,6 @@ fn scoped(env: &Env) !(u64, u32) {
                 var k: u32 = 0
                 while k < 500 {
                     let _ = n.fetch_add(1, .Relaxed)
-                    if k == 250 { thread.yield_now() }  // once: under load a yield costs a time slice
                     k += 1
                 }
                 if last {
@@ -85,7 +89,7 @@ fn scoped(env: &Env) !(u64, u32) {
         r += 1
     }
     let d = deep.into_inner()
-    if started != 3000 { return Err(error.Count) }
+    if started != SCOPED { return Err(error.Count) }
     Ok((n.into_inner(), u32.try_from(d) ?? 0))
 }
 
@@ -94,7 +98,6 @@ fn spawn_join_each(done: &Atomic(u64)) void {
     var i: u32 = 0
     while i < PER_SPAWNER {
         let got = match thread.spawn(heap.page(), STACK, fn () u64 {
-            thread.yield_now()
             1
         }) {
             Ok(h) => h.join(),
@@ -127,7 +130,7 @@ fn spawners(env: &Env) u64 {
 
 fn run(env: &Env, w: dyn io.Writer) !void {
     let (sum, deep) = scoped(env)?
-    fmt("scoped: 3000 threads, sum {}\n", sum).write_to(w)?
+    fmt("scoped: {} threads, sum {}\n", SCOPED, sum).write_to(w)?
     var total: u64 = 0
     var k: u64 = 1
     while k <= PLAIN {
@@ -150,7 +153,9 @@ fn run(env: &Env, w: dyn io.Writer) !void {
     }
     fmt("plain: {} threads, sum {}\n", PLAIN, total).write_to(w)?
     fmt("recursion: 1000 in each of {} rounds\n", deep).write_to(w)?
-    fmt("spawners: 8 threads, each {} spawn / join, sum {}\n", PER_SPAWNER, spawners(env)).write_to(w)?
+    fmt("spawners: 8 threads, each {} spawn / join, sum {}\n", PER_SPAWNER, spawners(env)).write_to(
+        w,
+    )?
     Ok({})
 }
 

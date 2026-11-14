@@ -62,6 +62,9 @@ Test kinds:
   ``// run-env: KEY=VALUE`` lines added to its environment, and an ``//
   expect-stderr:`` block its standard error must equal exactly (stderr is
   unchecked otherwise).  Unknown ``expect-`` / ``run-`` names are TEST BUGs.
+  ``// run-timeout: SECONDS`` (at most ``MAX_RUN_TIMEOUT``, scaled like the
+  default) widens the program's hang guard for a test whose wall time
+  follows the host's load, not its own work (thread churn, D-2779).
 * ``tests/unit/test_*.py``: unittest modules, run with ``--unit``, alongside
   the corpus (reported after it): every module is its own ``python -m
   unittest MODULE`` process (``SPLIT_MODULES``: one per class or test
@@ -142,6 +145,8 @@ ROOT = os.path.dirname(TESTS_DIR)
 TIMEOUT_SCALE = max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))
 DEFAULT_COMPILE_TIMEOUT = 120.0 * TIMEOUT_SCALE
 DEFAULT_RUN_TIMEOUT = 10.0 * TIMEOUT_SCALE
+# The largest `// run-timeout:` a test may ask for (before scaling): a hang guard, not a budget (D-2779).
+MAX_RUN_TIMEOUT = 60.0
 
 # How much compiler/program output to show for a failing test.
 MAX_DETAIL_LINES = 60
@@ -180,6 +185,7 @@ CODE_RE = re.compile(r"[A-Z][0-9]{3}")
 # `# <- D004` in charmi.toml (a package test's manifest).
 TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)")
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
+                    "run-timeout",
                     "c-source", "c-bindgen", "compiler")
 # `// expect-compiler: charmc` (phase 8za, D-1366): a case only the
 # self-hosted charmc passes (language the bootstrap chain's last link does not accept); `charmc` is the only value.
@@ -356,6 +362,7 @@ class Expectations:
         self.run_args: list[str] = []
         self.has_run_args = False
         self.run_env: list[tuple[str, str]] = []
+        self.run_timeout: float | None = None  # `// run-timeout: SECONDS`, unscaled (D-2779)
         # Phase 6a (D-338): `// c-source: FILE.c` -- C files (relative to
         # the test) compiled with `cc -c` at each build's -O level and
         # linked through `--link-arg`.
@@ -471,6 +478,18 @@ def parse_expectations(text: str) -> Expectations:
                 exp.problems.append(f"line {lineno}: malformed `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`")
             else:
                 exp.bindgens.append(words)
+            i += 1
+            continue
+        if name == "run-timeout":
+            try:
+                secs = float(rest)
+            except ValueError:
+                secs = 0.0
+            if exp.run_timeout is not None or not 0.0 < secs <= MAX_RUN_TIMEOUT:
+                exp.problems.append(f"line {lineno}: `// run-timeout:` needs one number of seconds up to "
+                                    f"{MAX_RUN_TIMEOUT:g}, once")
+            else:
+                exp.run_timeout = secs
             i += 1
             continue
         if name == "run-args":
@@ -1747,14 +1766,17 @@ def judge_run_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -
         penv = dict(COMPILER_ENV)
         for k, v in exp.run_env:
             penv[k] = v
-    prog = run_process([exe] + exp.run_args, opts.run_timeout, b.run_dir, exp.stdin, penv)
+    run_timeout = opts.run_timeout
+    if exp.run_timeout is not None:
+        run_timeout = max(run_timeout, exp.run_timeout * TIMEOUT_SCALE)
+    prog = run_process([exe] + exp.run_args, run_timeout, b.run_dir, exp.stdin, penv)
     if prog.start_error != "":
         return Result(case, FAIL, prog.start_error)
     if prog.timed_out:
         return Result(
             case,
             FAIL,
-            f"program timed out after {opts.run_timeout:g}s\nstdout so far:\n{clip(prog.stdout)}",
+            f"program timed out after {run_timeout:g}s\nstdout so far:\n{clip(prog.stdout)}",
         )
     msgs: list[str] = []
     if prog.stdout != expected_out:

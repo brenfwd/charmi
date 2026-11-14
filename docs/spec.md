@@ -336,6 +336,17 @@ fn decode(comptime P: type, r: &mut Reader) Error!P {
 }
 ```
 
+**Reflective variant construction** (decisions D-2778). `std.meta.variant.build_variant(v, a, ..)` is `E.V(a, ..)` and `build_variant(v)` is the payload-free `E.V`, where `v` is the row of `V` in `E.variants`, known at compile time (usually the variable of `comptime for v in E.variants`); the enum is the row's `owner`. The payload is checked against the variant's payload type as in a call written by hand (`build_variant(v, a, b)` for a variant of two values, D-2771; `Err` lifting through `@from` as in `E.V(x)`). A first argument that is not a variant row, a missing payload, or a payload for a variant without one is `C013`; a run-time `if` around the call is checked for every variant, so code over variants of both kinds tests `comptime if v.has_payload`:
+
+```
+fn named(comptime E: type, word: []u8) ?E {
+    comptime for v in E.variants {
+        comptime if not v.has_payload { if word == v.name { return Some(build_variant(v)) } }
+    }
+    None
+}
+```
+
 An associated item of `T` named like a reflection member wins over it (`T.name` is a user's `fn name` when `T` has one), so generic code that must name any type uses `std.meta.text.name(T)`, which no member hides (decisions D-1752). Types compare with `==` / `!=` in comptime code: `comptime if F == u8 { .. } else if F.kind_of == .Struct { .. }`.
 
 ### 3.3 Closures
@@ -348,7 +359,7 @@ Where a closure is checked against an expected `fn(P1, .., Pn) R` (or `?fn(..)`)
 
 Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`, and likewise a mutable view `dyn I` to `dyn &I` (3.5); `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges; inside a function returning `!T`, an error enum or inferred error set (and an `E!T`) to that function's own inferred error set (5.1); a string the compiler knows (a literal, `@embed_file`) to std's `Str`, its bytes checked as UTF-8 at compile time (T063 otherwise; Phase 11w, D-1821). All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
 
-Four conveniences take their type from context (Phase 11b, D-1610).  `Ok()` is `Ok({})` when the payload type is `void` (the expected type decides; so is `.Done()` for a user variant `Done(void)`; with any other payload `Ok()` stays T002).  An empty array `&[]` where a `[]T` is expected (a parameter, a struct field, an annotated `let`, a return, a `Some(..)` or variant payload) is the empty slice of `T`, with no storage; with no expected type, `[]` is T018.  A non-empty `&[a, b]` where a `[]T` is expected checks its elements against `T`, as `[a, b]` does where a `[2]T` is expected (`let ys: []?u32 = &[Some(1), None]`; also the right operand of `==` against a slice, D-1674).  When an `if`/`else` or the arms of a `match` have no expected type and their values are `&[N]T` and `&[M]T` of one element type `T`, the result is `[]T` (so `if n == 1 { "" } else { "s" }` is a `[]u8`); this is the only join, not a general least upper bound.  And a built-in constructor (`Ok(..)`, `Err(..)`, `None`; `Some(x)` already infers `?T` from `x`) that is the first arm of a `match` with no expected type takes its type from the first later arm that has one (an arm's payload is checked on its own, then converted).
+Four conveniences take their type from context (Phase 11b, D-1610).  `Ok()` is `Ok({})` when the payload type is `void` (the expected type decides; so is `.Done()` for a user variant `Done(void)`; with any other payload `Ok()` stays T002).  An empty array `&[]` where a `[]T` is expected (a parameter, a struct field, an annotated `let`, a return, a `Some(..)` or variant payload) is the empty slice of `T`, with no storage; with no expected type, `[]` is T018.  A non-empty `&[a, b]` where a `[]T` is expected checks its elements against `T`, as `[a, b]` does where a `[2]T` is expected (`let ys: []?u32 = &[Some(1), None]`; also the right operand of `==` against a slice, D-1674).  When an `if`/`else` or the arms of a `match` have no expected type and their values are `&[N]T` and `&[M]T` of one element type `T`, the result is `[]T` (so `if n == 1 { "" } else { "s" }` is a `[]u8`); this is the only join, not a general least upper bound.  And a built-in constructor (`Ok(..)`, `Err(..)`, `None`; `Some(x)` already infers `?T` from `x`) that is the first arm of a `match` with no expected type takes its type from the first later arm that has one (an arm's payload is checked on its own, then converted); when every arm is such a constructor, the arms' payloads give the type `E!T`: `T` from an `Ok` arm (one whose payload has a type before a literal, which alone is `i32` / `f64` as in `let`) and `E` from an `Err` arm whose payload is an enum, so `let r = match x { 1 => Ok(2), _ => Err(CE.Z) }` is a `CE!i32` (decisions D-2777); with no `Ok` or no `Err` arm it is T018.
 
 ```
 fn plural(n: u32) []u8 { if n == 1 { "" } else { "s" } }
