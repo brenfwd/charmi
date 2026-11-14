@@ -38,7 +38,7 @@ master-ci: `cat ~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED <st
 | `minecraft load` FAIL once, passes alone | a known load flake | re-run that stage; if it repeats, it is a bug |
 
 Which tier runs what, what the smoke and full gates cover, remote stages, `--charmc-only`, and build costs:
-[references/test-tiers.md](references/test-tiers.md) (read one section: `./x doc .agents/skills/charmi-gate-triage/references/test-tiers.md`).
+[references/test-tiers.md](references/test-tiers.md).
 
 A failure in code you did not touch is still yours to fix when the fix is reasonable ("pre-existing" is not an
 outcome); otherwise a minimal repro in `tests/backlog/` and `docs/backlog.md`.
