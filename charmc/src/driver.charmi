@@ -101,6 +101,8 @@ pub const TestEntry = struct {
     /// A `bench` block: run by `charmi bench` only (D-2069).
     pub is_bench: bool,
     pub is_fuzz: bool,
+    /// A `bench` block `charmi test` left out (D-2701): not in the executable, listed after the tests that are.
+    pub skipped: bool,
 }
 
 /// Compiles `path`: front end, CIR checks, and (unless `check_only`)
@@ -233,6 +235,10 @@ fn compile_cached(
         flush_phases(env, &mut res, ds, &c0)?
         return Ok(b)
     }
+    if opts.progress.len > 0 {
+        var e = env.stderr()
+        let _ = e.write_all(opts.progress)
+    }
     var key = List(u8).init(ds.alloc())
     errdefer key.deinit()
     if buildstore.begin(env, ds, path, opts, &mut key)? { ds.count(diagnostics.BUILD_MISSES) }
@@ -298,7 +304,7 @@ fn compile_miss(
 
 // TEMP(8xd): `HProgram.tests` is empty until 8t fills it (sema.run.build_hprogram);
 // the HIR's own test list is in the same order (`Hir.add_test`).
-/// The `test` blocks of the program sema checked, into `out`.
+/// The `test` blocks of the program sema checked, into `out`, then the `bench` blocks it left out.
 pub fn collect_tests(res: &Result, out: &mut List(TestEntry)) Abort!void {
     if &res.sema is Some(sp) {
         for t in sp.hir.tests.as_slice() {
@@ -306,11 +312,21 @@ pub fn collect_tests(res: &Result, out: &mut List(TestEntry)) Abort!void {
                 module: t.module,
                 name: t.name,
                 is_bench: t.is_bench,
-                is_fuzz: t.is_fuzz
+                is_fuzz: t.is_fuzz,
+                skipped: false,
             }) {
                 Ok(_) => {},
                 Err(_) => return Err(Abort.Internal),
             }
+        }
+        for b in sp.hir.skipped_benches.as_slice() {
+            out.push(TestEntry {
+                module: b.module,
+                name: b.name,
+                is_bench: true,
+                is_fuzz: false,
+                skipped: true
+            })?
         }
     }
     Ok()
@@ -781,6 +797,12 @@ pub const Options = struct {
     pub dump_cir_lowered: bool,
     /// `--leak-check` (Unset: the manifest's, else off).
     pub leak_check: project.LeakCheck,
+    /// The profile that set `leak_check` (empty: the flag, or no profile did), for D014 to name the
+    /// setting the user wrote.
+    pub leak_profile: []u8,
+    /// A progress line (`   Compiling kv v0.1.0\n`) written to stderr when the compile is not a build
+    /// cache hit, before it starts (empty: none).
+    pub progress: []u8,
     /// `test`: compile the tests of the test roots (`opts.tests`).
     pub tests: bool,
     /// Which modules are test roots (`opts.test_scope`).
@@ -870,6 +892,8 @@ pub fn default_options() Options {
         fuzz: false,
         dump_cir_lowered: false,
         leak_check: project.LeakCheck.Unset,
+        leak_profile: "",
+        progress: "",
         tests: false,
         test_scope: TestScope.File,
         emit_deps_path: None,
@@ -996,13 +1020,13 @@ pub fn report_no_main(res: &Result, ds: &mut Diagnostics) Abort!bool {
             let mk = ds.mark()
             ds.push("run its tests with `charmi test ")?
             ds.push_text(path)?
-            ds.push("`, or add `pub fn main() void { ... }` (decisions D-016, D-219)")?
+            ds.push("`, or add `pub fn main() void { ... }`")?
             help = ds.since(mk)
         },
         None => {
             label = ds.text("no `main` in this module")?
             help = ds.text(
-                "add `pub fn main() void { ... }` (or `pub fn main() i32`) to the entry module (decisions D-016)",
+                "add `pub fn main() void { ... }` (or `pub fn main() i32`) to the entry module",
             )?
         },
     }
@@ -1380,7 +1404,7 @@ fn reserved_error(ds: &mut Diagnostics, span: Span, name: Text, why: []u8) Abort
     ds.push("every call to it in the process, the C library's and the compiler's own included, ")?
     ds.push("would reach this function; choose a name of your own, such as `myproj_")?
     ds.push_text(name)?
-    ds.push("` (decisions D-339)")?
+    ds.push("`")?
     let help = ds.since(mk2)
     let _ = ds.error_full("N002", msg, Some(span), label, &[], &[], Some(help))?
     Ok()
@@ -2238,9 +2262,7 @@ fn link_stage(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics)
             "`[build] c_sources` and `system_libs` are not supported for wasm32-wasi links yet",
         )?
         let id = ds.error(csources.CODE, msg, None, diagnostics.EMPTY)?
-        let h = ds.text(
-            "link dynamically or statically for the host or a native `--target` (decisions D-2059)",
-        )?
+        let h = ds.text("link dynamically or statically for the host or a native `--target`")?
         ds.set_help(id, h)
         return Ok(false)
     }
@@ -2664,7 +2686,7 @@ pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
             "a dynamic executable's C code uses the platform's own `malloc` (glibc, libSystem): it serves the dynamic loader and every shared library too, and is not replaced",
         )?
         ds.add_note(id, n)?
-        let h = ds.text("build with `--static`, or drop `--c-malloc=charmi` (decisions D-508)")?
+        let h = ds.text("build with `--static`, or drop `--c-malloc=charmi`")?
         ds.set_help(id, h)
         return Ok(None)
     }
@@ -2672,15 +2694,25 @@ pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
     if unset_leak { leak = facts.leak_check }
     let all = match leak { project.LeakCheck.All => true, _ => false }
     if all and not charmi {
-        let msg = ds.text("`--leak-check=all` needs `--c-malloc=charmi`")?
+        // The setting the user wrote: the flag, a profile's `leak-check`, or `[build] leak-check`.
+        let m = ds.mark()
+        if not unset_leak and opts.leak_profile.len == 0 {
+            ds.push("`--leak-check=all`")?
+        } else if not unset_leak {
+            ds.push("`leak-check = \"all\"` of `[profile.")?
+            ds.push(opts.leak_profile)?
+            ds.push("]`")?
+        } else {
+            ds.push("`leak-check = \"all\"` of `[build]`")?
+        }
+        ds.push(" needs `--c-malloc=charmi`")?
+        let msg = ds.since(m)
         let id = ds.error("D014", msg, None, diagnostics.EMPTY)?
         let n = ds.text(
             "it also checks the blocks of the allocator `--c-malloc=charmi` gives C code; C's own `malloc` (Scudo, glibc) keeps no count",
         )?
         ds.add_note(id, n)?
-        let h = ds.text(
-            "build with `--static --c-malloc=charmi`, or use `--leak-check` (decisions D-512)",
-        )?
+        let h = ds.text("build with `--static --c-malloc=charmi`, or use `--leak-check`")?
         ds.set_help(id, h)
         return Ok(None)
     }
@@ -2736,7 +2768,7 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
                 )?
                 let msg = ds.since(m)
                 let h = ds.text(
-                    "build with `--static` to link LLVM-libc without host sysroot libraries (decisions D-448, D-2430)",
+                    "build with `--static` to link LLVM-libc without host sysroot libraries",
                 )?
                 let _ = ds.note(msg, None, Some(h))?
             }
@@ -2770,7 +2802,7 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         let m2 = ds.mark()
         ds.push("`--static` links LLVM-libc, which exists for x86-64 and AArch64 Linux; ")?
         ds.push(os_name)?
-        ds.push(" has no static executables (decisions D-447)")?
+        ds.push(" has no static executables")?
         let n = ds.since(m2)
         ds.add_note(id, n)?
         return Ok(None)
@@ -2861,7 +2893,7 @@ fn find_static_libc(env: &Env, opts: &Options, ds: &mut Diagnostics) Abort!Text 
         ds.push(root.as_slice())?
         ds.push("), or name a directory with `--llvm-libc DIR`, `[build] llvm-libc` or `$")?
         ds.push(staticlink.LIBC_ENV)?
-        ds.push("` (decisions D-448)")?
+        ds.push("`")?
         let h = ds.since(m2)
         ds.set_help(id, h)
         return Ok(diagnostics.EMPTY)
@@ -2877,9 +2909,7 @@ fn find_static_libc(env: &Env, opts: &Options, ds: &mut Diagnostics) Abort!Text 
         let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
         let n = ds.text(why.as_slice())?
         ds.add_note(id, n)?
-        let h = ds.text(
-            "rebuild it with `uv run python tools/llvm_libc_build.py` (decisions D-448, D-455)",
-        )?
+        let h = ds.text("rebuild it with `uv run python tools/llvm_libc_build.py`")?
         ds.set_help(id, h)
         return Ok(diagnostics.EMPTY)
     }
@@ -2935,7 +2965,7 @@ pub fn static_openssl(
         ds.push(root.as_slice())?
         ds.push("), or name a directory with `--openssl DIR`, `[build] openssl` or `$")?
         ds.push(staticlink.OPENSSL_ENV)?
-        ds.push("` (decisions D-459)")?
+        ds.push("`")?
         let h = ds.since(m2)
         ds.set_help(id, h)
         root.deinit()
@@ -2960,7 +2990,7 @@ pub fn static_openssl(
         let m2 = ds.mark()
         ds.push("rebuild it with `uv run python tools/openssl_build.py --arch ")?
         ds.push(arch)?
-        ds.push("`, or name the entry of this architecture (decisions D-460)")?
+        ds.push("`, or name the entry of this architecture")?
         let h = ds.since(m2)
         ds.set_help(id, h)
         why.deinit()
@@ -3038,7 +3068,7 @@ pub fn refused_static_libs(libs: []u8, ds: &mut Diagnostics) Abort!bool {
         let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
         let nt = ds.text(why)?
         ds.add_note(id, nt)?
-        let h = ds.text("build without `--static` to link it (decisions D-450, D-459)")?
+        let h = ds.text("build without `--static` to link it")?
         ds.set_help(id, h)
     }
     Ok(n == 0)
@@ -3094,7 +3124,7 @@ pub fn check_static_symbols(
                 put(&mut help, name)?
                 put(
                     &mut help,
-                    "` is a libcrypto function: put its `extern` in an `@link(\"crypto\")` block, or call `std.crypto` (decisions D-460)",
+                    "` is a libcrypto function: put its `extern` in an `@link(\"crypto\")` block, or call `std.crypto`",
                 )?
             }
         }
@@ -3184,9 +3214,7 @@ pub fn check_c_malloc_family(env: &Env, object: []u8, libc: []u8, ds: &mut Diagn
     ds.push(if mem.ends_with(u8, libc, "/") { "" } else { "/" })?
     ds.push("lib/libc.a`'s `")?
     ds.push(staticlink.MALLOC_MEMBER)?
-    ds.push(
-        "` (Scudo) defines it: the link would mix Scudo's blocks with Charmi's (decisions D-511)",
-    )?
+    ds.push("` (Scudo) defines it: the link would mix Scudo's blocks with Charmi's")?
     let nt = ds.since(m2)
     ds.add_note(id, nt)?
     let h = ds.text(
@@ -3336,7 +3364,7 @@ fn check_wasi_imports(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!vo
             let l = ds.text(why)?
             let id = ds.error("D005", msg, Some(s.name_span), l)?
             let h = ds.text(
-                "a wasm32-wasi program has files (through the runtime's preopened directories), clocks, random numbers, its arguments and its environment; build this one for a native target (decisions D-1945)",
+                "a wasm32-wasi program has files (through the runtime's preopened directories), clocks, random numbers, its arguments and its environment; build this one for a native target",
             )?
             ds.set_help(id, h)
         }
@@ -3371,7 +3399,7 @@ pub fn check_std_target(res: &Result, triple: ?[]u8, ds: &mut Diagnostics) Abort
             let n = ds.since(m2)
             ds.add_note(id, n)?
             let h = ds.text(
-                "use `--static` for a static executable (it links LLVM-libc; there is no musl target, decisions D-447)",
+                "use `--static` for a static executable (it links LLVM-libc; there is no musl target)",
             )?
             ds.set_help(id, h)
         }
@@ -3393,16 +3421,16 @@ pub fn check_std_target(res: &Result, triple: ?[]u8, ds: &mut Diagnostics) Abort
     let m2 = ds.mark()
     ds.push("std's operating-system layer (std.sys) supports ")?
     push_triples(ds)?
-    ds.push("; Windows and x86-64 macOS are not supported in v1 (decisions D-383)")?
+    ds.push("; Windows and x86-64 macOS are not supported in v1")?
     let n = ds.since(m2)
     ds.add_note(id, n)?
     if musl {
         let h = ds.text(
-            "use `--static` for a static executable (it links LLVM-libc; there is no musl target, decisions D-447)",
+            "use `--static` for a static executable (it links LLVM-libc; there is no musl target)",
         )?
         ds.set_help(id, h)
     } else if mem.starts_with(u8, t, "wasm") or t == "wasi" {
-        let h = ds.text("did you mean `--target wasm32-wasi`? (WASI preview 1, decisions D-1940)")?
+        let h = ds.text("did you mean `--target wasm32-wasi`? (WASI preview 1)")?
         ds.set_help(id, h)
     }
     Ok()
@@ -4047,7 +4075,7 @@ fn wasi_link(
         let msg = ds.since(m)
         let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
         let h = ds.text(
-            "install it once with `uv run python tools/wasi_sdk.py` (wasi-sdk 34, about 190 MB, into ~/.cache/charmc/wasi-sdk), or name one with `$CHARMI_WASI_SDK` (decisions D-1943)",
+            "install it once with `uv run python tools/wasi_sdk.py` (wasi-sdk 34, about 190 MB, into ~/.cache/charmc/wasi-sdk), or name one with `$CHARMI_WASI_SDK`",
         )?
         ds.set_help(id, h)
         sdk.deinit()
@@ -4502,7 +4530,7 @@ fn link_in(
     let out = text.as_slice()
     if crypto and (contains(out, "'crypto'") or contains(out, "-lcrypto")) {
         let h = ds.text(
-            "install OpenSSL 3 (macOS: `brew install openssl@3`; Debian: `apt install libssl-dev`), or name its library directory with `$CHARMI_OPENSSL_LIBDIR` or `--link-arg=-LDIR` (decisions D-515)",
+            "install OpenSSL 3 (macOS: `brew install openssl@3`; Debian: `apt install libssl-dev`), or name its library directory with `$CHARMI_OPENSSL_LIBDIR` or `--link-arg=-LDIR`",
         )?
         ds.set_help(id, h)
     }
@@ -4627,7 +4655,7 @@ fn link_failed(
     if undefined_llvm(text) {
         // A std.llvm program linked without LLVM's libraries (D-473).
         let h = ds.text(
-            "the undefined `LLVM...` symbols are LLVM's C API (std.llvm): link LLVM with the words `uv run python tools/llvm_config.py --link static` prints, as `--link-arg` options or a `[build] link_args` entry (decisions D-473)",
+            "the undefined `LLVM...` symbols are LLVM's C API (std.llvm): link LLVM with the words `uv run python tools/llvm_config.py --link static` prints, as `--link-arg` options or a `[build] link_args` entry",
         )?
         ds.add_note(id, h)?
     }
@@ -4800,7 +4828,7 @@ fn static_link(
         t.deinit()
         let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
         let n = ds.text(
-            "a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it (decisions D-448)",
+            "a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it",
         )?
         ds.add_note(id, n)?
         return Ok(false)
@@ -4846,7 +4874,7 @@ fn static_link(
         if pie and
             (contains(out, "-fPIE") or contains(out, "-fPIC") or contains(out, "PIE object")) {
             help = Some(
-                "this input is not position-independent; rebuild it with `-fPIE` or build with `--no-pie` (decisions D-504)",
+                "this input is not position-independent; rebuild it with `-fPIE` or build with `--no-pie`",
             )
         }
         let dup = duplicate_malloc(out)
@@ -4864,7 +4892,7 @@ fn static_link(
             let m = ds.mark()
             ds.push("`--c-malloc=charmi` already defines the malloc family (`")?
             ds.push(dup)?
-            ds.push("`); drop the C definition or use `--c-malloc=scudo` (decisions D-511)")?
+            ds.push("`); drop the C definition or use `--c-malloc=scudo`")?
             let h = ds.since(m)
             ds.set_help(id, h)
         } else {
@@ -4894,9 +4922,7 @@ fn static_link(
             why.deinit()
             let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
             command_note(ds, id, cmd.as_slice())?
-            let n = ds.text(
-                "the self-relocation entry applies only `RELATIVE` relocations (decisions D-501, D-504)",
-            )?
+            let n = ds.text("the self-relocation entry applies only `RELATIVE` relocations")?
             ds.add_note(id, n)?
             var inputs_ = List(u8).init(ds.alloc())
             errdefer inputs_.deinit()
@@ -5061,7 +5087,7 @@ pub fn cross_link_hint(cc_set: bool, triple: ?[]u8, out: &mut List(u8)) Abort!vo
     if t.os == targets.LINUX and
         t.arch == targets.AARCH64 and
         not (targets.triple_env(tg, t) == targets.STATIC_ENV) {
-        more = " (or build static with `--static`, which links LLVM-libc; decisions D-448)"
+        more = " (or build static with `--static`, which links LLVM-libc)"
     }
     if zig.len == 0 { return Ok() }
     put(out, "a cross build links with the C compiler in `$CC`; for `")?
@@ -5172,7 +5198,7 @@ pub fn run_executable_with(
             let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
             if runner.len > 0 {
                 let h = ds.text(
-                    "a wasm32-wasi module runs under a WASI runtime: install wasmtime, or set `CHARMI_WASM_RUNNER` to the command that runs one (e.g. `wasm` built from bootstrap/wasm.c); or build it with `charmi build --target wasm32-wasi -o prog.wasm` and run that (decisions D-1947)",
+                    "a wasm32-wasi module runs under a WASI runtime: install wasmtime, or set `CHARMI_WASM_RUNNER` to the command that runs one (e.g. `wasm` built from bootstrap/wasm.c); or build it with `charmi build --target wasm32-wasi -o prog.wasm` and run that",
                 )?
                 ds.set_help(id, h)
             }

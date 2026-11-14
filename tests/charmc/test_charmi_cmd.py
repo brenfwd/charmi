@@ -205,7 +205,27 @@ class HelpTests(CharmiTest):
     def test_unknown_command(self) -> None:
         r = self.charmi("frob")
         self.assertEqual(r.returncode, 2)
-        self.assertTrue(r.stderr.startswith("error: unknown command `frob`\n\ncharmi: the Charmi build tool"))
+        # the error and one help line, not the whole overview
+        self.assertEqual(r.stderr, "error: unknown command `frob`\n  = help: `charmi help` lists the commands\n")
+        r = self.charmi("help", "frob")
+        self.assertEqual((r.returncode, r.stderr),
+                         (2, "error: no command `frob`\n  = help: `charmi help` lists the commands\n"))
+
+    def test_overview_names_clean_cache(self) -> None:
+        self.assertIn("clean --cache", self.charmi().stdout)
+
+    def test_no_package_refusals_share_one_wording(self) -> None:
+        for cmd in ("tree", "clean", "add ../x"):
+            r = self.charmi(*cmd.split())
+            self.assertEqual(r.returncode, 1, cmd)
+            self.assertIn("works on a package, and there is no charmi.toml here or above\n  = help: make a package with "
+                          "`charmi init`, or cd into one\n", r.stderr, cmd)
+        for cmd in ("build", "test"):
+            r = self.charmi(cmd)
+            self.assertEqual(r.returncode, 2, cmd)
+            self.assertIn("must run inside a package (a directory with `charmi.toml`, here or above)\n"
+                          "  = help: make one with `charmi new NAME`, or name a file: `charmi " + cmd + " FILE.charmi`",
+                          r.stderr, cmd)
 
     def test_version(self) -> None:
         for args in (("--version",), ("-V",), ("version",)):
@@ -413,7 +433,7 @@ class PackageCommandTests(CharmiTest):
         self.assertEqual(self.read("app", "charmi.toml"), original)
         r = self.charmi("remove", "util", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr, "error: `util` is not in [dependencies]\n = help: [dependencies] is empty\n")
+        self.assertEqual(r.stderr, "error: `util` is not in [dependencies]\n  = help: [dependencies] is empty\n")
 
     def test_add_refusals(self) -> None:
         r = self.charmi("add", "../x")
@@ -494,6 +514,16 @@ class PackageCommandTests(CharmiTest):
         self.assertEqual(r.stderr, f"    Updating gl main ({head[:7]}) -> main ({new[:7]})\n")
         r = self.charmi("update", cwd=app)
         self.assertEqual(r.stderr, "   Unchanged 1 package\n")
+        # a re-add of the same URL without a ref flag keeps the entry as written
+        before = self.read("app", "charmi.toml")
+        r = self.charmi("add", repo.url, cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("app", "charmi.toml"), before)
+        # without a lock `update` says `Locking`, not `Adding`
+        os.remove(os.path.join(app, "charmi.lock"))
+        r = self.charmi("update", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stderr, r"^     Locking gl main \([0-9a-f]{7}\)\n$")
         # another source under the same name is refused
         self.write("other/charmi.toml", '[package]\nname = "gl"\n')
         r = self.charmi("add", "../other", cwd=app)
@@ -506,6 +536,14 @@ class PackageCommandTests(CharmiTest):
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"error: `{bare.url}` has no version tag (like v1.2.3)", r.stderr)
         self.assertIn("`--tag T`, `--branch B` or `--rev COMMIT`", r.stderr)
+
+    def test_remove_cuts_the_blank_lines_of_a_sub_table(self) -> None:
+        app = self.app('[package]\nname = "app"\n\n[dependencies.x]\npath = "x"\n\n\n# next\n[profile.dev]\n')
+        self.write("app/x/charmi.toml", '[package]\nname = "x"\n')
+        self.write("app/x/src/x.charmi", "pub fn f() i32 { 1 }\n")
+        r = self.charmi("remove", "x", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("app", "charmi.toml"), '[package]\nname = "app"\n\n# next\n[profile.dev]\n')
 
     def test_clean(self) -> None:
         app = self.app()
@@ -655,6 +693,34 @@ class ProfileTests(CharmiTest):
         self.assertIn("Compiling hello", r.stderr)
         r = self.charmi("build", "-v", "-O3", cwd=pkg)  # dev at -O3 is faster's settings in another directory
         self.assertNotIn("Compiling", r.stderr)
+
+    def test_profile_typos(self) -> None:
+        pkg = self.package("\n[profile.bench]\ninherits = \"release\"\n")
+        r = self.charmi("build", "--profile", "benc", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr.startswith("error: there is no profile `benc` (did you mean `bench`?)\n"), r.stderr)
+        r = self.charmi("build", "--profile", "a b", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr.startswith("error: `a b` is not a profile name (letters, digits, `-` and `_`)\n"),
+                        r.stderr)
+
+    def test_d014_names_the_setting_the_user_wrote(self) -> None:
+        pkg = self.package('\n[profile.dev]\nleak-check = "all"\n')
+        r = self.charmi("build", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[D014]: `leak-check = \"all\"` of `[profile.dev]` needs `--c-malloc=charmi`", r.stderr)
+        r = self.charmi("build", "--leak-check=all", cwd=pkg)
+        self.assertIn("error[D014]: `--leak-check=all` needs `--c-malloc=charmi`", r.stderr)
+
+    def test_check_release_sets_the_profile(self) -> None:
+        pkg = self.package(main='import std.build\n'
+                                'pub fn main() void {\n'
+                                '    comptime if build.profile() == build.Profile.Release { @compile_error("is release") }\n'
+                                '}\n')
+        self.assertEqual(self.charmi("check", cwd=pkg).returncode, 0)
+        r = self.charmi("check", "--release", cwd=pkg)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is release", r.stderr)
 
     def test_errors(self) -> None:
         pkg = self.package("\n[profile.bench]\ninherits = \"release\"\n")

@@ -115,7 +115,7 @@ fn scan(t: []u8, out: &mut List(Stmt)) Abort!void {
 }
 
 // The dotted key at `i` of `t` (a header's after its `[` / `[[`), its
-// segments (unquoted, escapes kept as written) into `out`.
+// segments as written (a quoted one with its quotes: `seg_is` knows a literal `'...'` from a basic `"..."`) into `out`.
 fn key_path(t: []u8, at: usize, out: &mut List([]u8)) Abort!void {
     out.clear()
     var i = at
@@ -125,8 +125,7 @@ fn key_path(t: []u8, at: usize, out: &mut List([]u8)) Abort!void {
         let c = byte(t, i)
         if c == 34 or c == 39 {
             let e = skip_string(t, i)
-            let seg = t.slice(i +% 1, if e > i +% 1 { e -% 1 } else { i +% 1 }) ?? ""
-            out.push(seg)?
+            out.push(t.slice(i, e) ?? "")?
             i = e
         } else {
             let s = i
@@ -146,6 +145,32 @@ fn seg(xs: &List([]u8), i: usize) []u8 {
         Some(s) => *s,
         None => "",
     }
+}
+
+// Whether the key segment `seg`, as written in the manifest (`key_path`), names `name`: `a`, `'a'` and `"a"` are
+// the same key, and so are `"a\"b"` and `a"b` (the escapes `\"` and `\\` of a basic string are resolved; a
+// literal string has none).  Nothing is allocated.
+fn seg_is(written: []u8, name: []u8) bool {
+    let open = byte(written, 0)
+    if open != 34 and open != 39 { return eq(written, name) }
+    let seg = written.slice(1, if written.len >= 2 { written.len -% 1 } else { 1 }) ?? ""
+    if open == 39 { return eq(seg, name) }
+    var i: usize = 0
+    var j: usize = 0
+    while i < seg.len {
+        var c = byte(seg, i)
+        if c == 92 and i +% 1 < seg.len {
+            let next = byte(seg, i +% 1)
+            if next == 34 or next == 92 {
+                c = next
+                i = i +% 1
+            }
+        }
+        if j >= name.len or byte(name, j) != c { return false }
+        i = i +% 1
+        j = j +% 1
+    }
+    j == name.len
 }
 
 // Where entry `name` of `table` is in `t`: the byte ranges to cut, the
@@ -178,21 +203,29 @@ fn find(t: []u8, table: []u8, name: []u8) Abort!Found {
     var in_sub = false
     for s in stmts.as_slice() {
         match s.kind {
-            Kind.Trivia => {},
+            Kind.Trivia => {
+                // A cut sub-table takes its blank lines with it (a comment stays: it may be the next table's).
+                let c = byte(t, s.k0)
+                if in_sub and (s.k0 >= t.len or c == 10 or c == 13) {
+                    f.cuts.push(Cut { start: s.start, end: s.end, line: false })?
+                }
+            },
             Kind.Header => {
                 key_path(t, s.k0, &mut key)?
                 in_root = false
-                in_table = key.len() == 1 and eq(seg(&key, 0), table)
-                in_sub = key.len() >= 2 and eq(seg(&key, 0), table) and eq(seg(&key, 1), name)
+                in_table = key.len() == 1 and seg_is(seg(&key, 0), table)
+                in_sub = key.len() >= 2 and
+                    seg_is(seg(&key, 0), table) and
+                    seg_is(seg(&key, 1), name)
                 if in_table { f.ins = Some(s.end) }
                 if in_sub { f.cuts.push(Cut { start: s.start, end: s.end, line: false })? }
             },
             Kind.KeyVal => {
                 key_path(t, s.k0, &mut key)?
-                if in_root and eq(seg(&key, 0), table) { f.unsupported = true }
+                if in_root and seg_is(seg(&key, 0), table) { f.unsupported = true }
                 if in_table {
                     f.ins = Some(s.end)
-                    if eq(seg(&key, 0), name) {
+                    if seg_is(seg(&key, 0), name) {
                         f.cuts.push(Cut { start: s.start, end: s.end, line: true })?
                     }
                 }
@@ -420,6 +453,46 @@ fn expect_remove(t: []u8, name: []u8, want: []u8) !void {
     Ok()
 }
 
+test "remove: a sub-table takes its blank lines, a comment stays" {
+    expect_remove(
+        "[dependencies]\nb = 1\n\n[dependencies.a]\ngit = \"u\"\n\n\n# next\n[x]\n",
+        "a",
+        "[dependencies]\nb = 1\n\n# next\n[x]\n",
+    )?
+}
+
+test "keys are compared unescaped: a re-add finds the entry" {
+    expect_upsert(
+        "[dependencies]\n\"a\\\"b\" = { path = \"l\" }\n",
+        "a\"b",
+        "{ path = \"m\" }",
+        "[dependencies]\n\"a\\\"b\" = { path = \"m\" }\n",
+    )?
+    expect_remove(
+        "[dependencies]\n\"a\\\"b\" = { path = \"l\" }\nc = 1\n",
+        "a\"b",
+        "[dependencies]\nc = 1\n",
+    )?
+}
+
+test "a literal key has no escapes: 'a\\b' is a backslash and a b" {
+    expect_remove(
+        "[dependencies]\n'a\\b' = 1\n'a\\\\b' = 2\n\"x\" = 3\n",
+        "a\\b",
+        "[dependencies]\n'a\\\\b' = 2\n\"x\" = 3\n",
+    )?
+    expect_remove(
+        "[dependencies]\n'a\\\\b' = 2\n\"x\" = 3\n",
+        "x",
+        "[dependencies]\n'a\\\\b' = 2\n",
+    )?
+    expect_remove(
+        "[dependencies]\nb = 1\n\n['dependencies'.'c\\\"']\ngit = \"u\"\n",
+        "c\\\"",
+        "[dependencies]\nb = 1\n\n",
+    )?
+}
+
 test "add: table made at the end, no trailing newline" {
     expect_upsert(
         "[package]\nname = \"a\"",
@@ -455,7 +528,7 @@ test "add: a sub-table entry becomes one line; dotted keys replaced" {
         "[dependencies]\nx = { path = \"x\" }\n\n[dependencies.a]\ngit = \"u\"\ntag = \"v1\"\n\n[z]\n",
         "a",
         "{ git = \"u\", tag = \"v2\" }",
-        "[dependencies]\nx = { path = \"x\" }\na = { git = \"u\", tag = \"v2\" }\n\n\n[z]\n",
+        "[dependencies]\nx = { path = \"x\" }\na = { git = \"u\", tag = \"v2\" }\n\n[z]\n",
     )?
     expect_upsert(
         "[dependencies]\na.git = \"u\"\na.tag = \"v1\"\nb = { path = \"b\" }\n",

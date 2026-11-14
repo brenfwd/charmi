@@ -124,6 +124,7 @@ pub fn write_summary(
     filtered: u64,
 ) Abort!void {
     if any_run { add(out, "\n")? }
+    if passed == 0 and failed == 0 and filtered == 0 { add(out, "no tests found\n")? }
     add(out, "test result: ")?
     add(out, if failed > 0 { "FAILED" } else { "ok" })?
     add(out, ". ")?
@@ -691,10 +692,10 @@ fn select_in(
         let found = driver.abspath(".", &mut dir) and driver.find_manifest(env, &mut dir)
         dir.deinit()
         if not found {
-            let t = ds.text(
-                "`test` needs a FILE or a DIR, or must run inside a package (a directory with `charmi.toml`, here or above)",
-            )?
-            return Ok(Selected.Usage(t))
+            var m = List(u8).init(heap.page())
+            defer m.deinit()
+            project.not_in_package(&mut m, "test", "a FILE or a DIR")?
+            return Ok(Selected.Usage(ds.text(m.as_slice())?))
         }
         // relative to the working directory, so paths print short (as charmi0's)
         let mt = project.find_manifest(env, ds, ".")?
@@ -943,6 +944,8 @@ pub const TestArgs = struct {
     /// `--save NAME`, `--compare NAME`: target/bench/NAME.json.
     pub bench_save: ?[]u8,
     pub bench_compare: ?[]u8,
+    /// The text of `--compare NAME`'s file (`read_baseline`, before the build); empty without `--compare`.
+    pub bench_baseline: []u8,
     /// `charmi fuzz` and `--fuzz-cases N` / `--fuzz-time S` / `--seed S` (phase 12j).
     pub fuzz: bool,
     pub fuzz_cases: u64,
@@ -1085,6 +1088,32 @@ fn add_label(out: &mut List(u8), module: []u8, name: []u8) Abort!void {
     Ok()
 }
 
+// The `bench` blocks `charmi test` left out (D-2701), listed after the tests: cut from `tests`, counted.
+fn take_skipped_benches(tests: &mut List(driver.TestEntry)) usize {
+    var n = tests.len()
+    while n > 0 and tests.as_slice()[n -% 1].skipped { n = n -% 1 }
+    let left_out = tests.len() -% n
+    tests.truncate(n)
+    left_out
+}
+
+// After `no tests found`, when the package has only `bench` blocks: `charmi bench` runs them (D-2701).
+fn name_charmi_bench(
+    env: &Env,
+    args: &TestArgs,
+    benches: usize,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!void {
+    if args.json or args.list or args.no_run { return Ok() }
+    add(stdout, "note: ")?
+    add_dec(stdout, benches as u64)?
+    add(stdout, if benches == 1 { " `bench` block is" } else { " `bench` blocks are" })?
+    add(stdout, " not run by `charmi test`: `charmi bench` runs them\n")?
+    flush_live(env, args, stdout, stderr)
+    Ok()
+}
+
 /// After the build of a test executable `exe` (in `tmp`): its diagnostics, then (if it
 /// built) each selected test's run and the report; the exit status.
 pub fn run_built(
@@ -1162,6 +1191,27 @@ fn host_name(env: &Env, out: &mut List(u8)) void {
     }
 }
 
+// `error: there are no saved results NAME`, for `--compare NAME` when `path` cannot be read.
+fn add_no_baseline(stderr: &mut List(u8), name: []u8, path: []u8) Abort!void {
+    add(stderr, "error: there are no saved results `")?
+    add(stderr, name)?
+    add(stderr, "` (")?
+    add(stderr, path)?
+    add(stderr, ")\n  = help: save them first: `charmi bench --save ")?
+    add(stderr, name)?
+    add(stderr, "`\n")
+}
+
+// `--compare NAME`: the saved results NAME into `text`, read once, before the build (which a typo would waste).
+// False after the error is written.
+pub fn read_baseline(env: &Env, name: []u8, text: &mut List(u8), stderr: &mut List(u8)) Abort!bool {
+    var path = List(u8).init(text.alloc)
+    defer path.deinit()
+    baseline_path(env, name, &mut path)?
+    if env.fs().read_into(path.as_slice(), text).is_ok() { return Ok(true) }
+    add_no_baseline(stderr, name, path.as_slice())?
+    Ok(false)
+}
 // `charmi bench` (D-2069..D-2071): each selected benchmark in its own process, its timings
 // reported (or `--json` records), saved (`--save`) and compared (`--compare`).
 fn run_benches(
@@ -1195,26 +1245,10 @@ fn run_benches(
     var host = List(u8).init(alloc)
     defer host.deinit()
     host_name(env, &mut host)
-    var base_text = List(u8).init(alloc)
-    defer base_text.deinit()
     if args.bench_compare is Some(name) {
-        var path = List(u8).init(alloc)
-        defer path.deinit()
-        baseline_path(env, name, &mut path)?
-        if env.fs().read_into(path.as_slice(), &mut base_text) is Err(_) {
-            add(stderr, "error: there are no saved results `")?
-            add(stderr, name)?
-            add(stderr, "` (")?
-            add(stderr, path.as_slice())?
-            add(stderr, ")\n  = help: save them first: `charmi bench --save ")?
-            add(stderr, name)?
-            add(stderr, "`\n")?
-            flush_live(env, args, stdout, stderr)
-            return Ok(2)
-        }
         var bh = List(u8).init(alloc)
         defer bh.deinit()
-        benchrun.baseline_host(base_text.as_slice(), alloc, &mut bh)?
+        benchrun.baseline_host(args.bench_baseline, alloc, &mut bh)?
         var ours = List(u8).init(alloc)
         defer ours.deinit()
         events.put_string(host.as_slice(), &mut ours)?
@@ -1280,8 +1314,8 @@ fn run_benches(
         match st {
             Some(s) => {
                 var base: ?benchrun.Stats = None
-                if base_text.len() > 0 {
-                    if benchrun.baseline_of(base_text.as_slice(), label, alloc)? is Some(b) {
+                if args.bench_baseline.len > 0 {
+                    if benchrun.baseline_of(args.bench_baseline, label, alloc)? is Some(b) {
                         base = Some(b.0)
                     }
                 }
@@ -1796,12 +1830,16 @@ fn test_in_tmp(
         Err(Abort.TooManyErrors) => {},
         Err(e) => { res = Err(e) },
     }
+    let left_out = take_skipped_benches(&mut tests)
     var status: u8 = 2
     if res.is_ok() {
         match run_built(env, &eff_args, built, exe, tmp, &tests, &tds, stdout, stderr) {
             Ok(st) => { status = st },
             Err(e) => { res = Err(e) },
         }
+    }
+    if res.is_ok() and status == 0 and built and tests.len() == 0 and left_out > 0 {
+        res = name_charmi_bench(env, &eff_args, left_out, stdout, stderr)
     }
     tests.deinit()
     dumped.deinit()

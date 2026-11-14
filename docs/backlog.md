@@ -374,39 +374,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `--dir` in the docs (llm.md says that without `--dir` every open is `Os(44)`, WASI's ENOENT, and to test the
   error kind).  (F8, the WASI SDK's location, is in llm.md.)
 
-## 12d profiles (D-2027) review findings left open (2026-11-11)
-
-- Ergonomics: `--profile benc` lists the profiles but has no "did you mean `bench`?" (no edit-distance helper in
-  cli yet; the list is short); `--profile "a b"` says "no profile" rather than "not a profile name".
-- Correctness: D014 for `leak-check = "all"` from a profile says "`--leak-check=all` needs `--c-malloc=charmi`",
-  naming the flag the user did not write; the driver does not know where the setting came from.  Needs the
-  setting's origin in driver.Options (one more field); small, next profile-touching slice (12f).
-- `charmi check --release` is accepted and changes nothing (check generates no code); Cargo's check does switch
-  profile, which matters only once 12f's `std.build` exposes the profile at comptime.
-
 ## 12c part 3 (D-2023) left open (2026-11-11)
 
-- `Compiling` is printed with the compile's diagnostics, not before the compile starts: whether a compile is a cache
-  hit is known only after the lookup inside driver.compile_file.  A progress line needs a callback from the driver.
-- Ergonomics review (sonnet, part 3): unknown command / `help nope` still print the whole overview after the error
-  (the overview is one screen, which part 1 chose, D-2019); `test` outside a package lacks the `= help: charmi new`
-  line that build/run have, and `tree` / `clean` outside a package exit 1 with ` = help:` (one space) while the
-  build commands exit 2: one shared "not in a package" helper for pkgcmd, testrun and cli.  `charmi test` with no
-  tests says `0 passed` without "no tests found".  `clean --cache` is not in the overview.  D-numbers in user-facing
-  helps (L001's `(decisions D-1620)`, D008/D009's D-424): a sweep over every help text, not this slice.
-- Part 2's F6 (a help naming `charmi add` when an import's first segment names no package, e.g. `import util` after
-  `charmi remove util` gives N009 with a help pointing at the spec; resolve.not_found_error) is not done.
+- D-numbers in user-facing helps: swept in the build-command messages (deps, driver, resolve, project, features,
+  targets; D-2700).  Still there: the sema checkers' helps (`linearity`, `borrow_fn`, `ct/*`, `callgraph`), which
+  say `(decisions D-NNN)`; a sweep of those is its own change.
 
-## 12c part 2 review findings left for part 3 (2026-11-11)
-
-- Correctness (nit 4): removing a `[dependencies.x]` sub-table leaves its trailing comment and blank lines (only
-  statements are cut, D-2020); replacing one in place leaves two blank lines.  Cosmetic; the result re-parses equal.
-- Correctness (nit 6): keys are compared as written, so `"a\"b"` and `a"b` differ: a re-add is then refused
-  (Unsupported, file unchanged) and `remove` says not found.  Unescape key segments in manifest_edit.key_path.
-- Correctness (nit 7): `update` without a lock reports every package as `Adding`, and a source change with the same
-  commit and version is not reported.
-- `charmi add URL` with the same URL replaces the entry with the table form, dropping other keys of it (a
-  re-add of the same path keeps the entry as written).
 ### 11ab findings (charmc code generation readability, 2026-11-11; D-1883)
 
 - **Reading a Copy field of a base passed `&mut` in the same call is B001** (borrow checker, two-phase borrows):
@@ -679,13 +652,6 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **watch: which file changed, a run counter** (ergonomics review): `[Running charmi test] (src/main.charmi
   changed)` needs the walk to keep per-file hashes (a map of up to 20000 paths per walk, a redesign of the
   fingerprint); not a bug.
-
-### `charmi bench` follow-ups (phase 12i unit 2, 2026-11-11; D-2069..D-2071)
-
-- **`charmi test` on a package whose only blocks are benches** prints `0 passed`; a line naming `charmi bench`
-  would help.  Needs sema to count the benches it skipped into the test list (small); not a bug.
-- **`--compare NAME` with a missing file** is reported after the build, not before it (the file is read in the
-  runner).  Cheap to move into the CLI; harmless.
 
 ## std.pipe friction from the Minecraft migration (11y unit 7 ergonomics review, D-1894)
 - A `pipe.Error` has no short name / kind: `fault().why` and a match over `Reject` is 20 lines in each of conn.charmi (`link_name`) and the bot.  Wanted: `Error.kind()` or a name method.
