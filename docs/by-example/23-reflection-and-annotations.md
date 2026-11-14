@@ -92,6 +92,8 @@ free
 - `build(P, fn (comptime f) { .. })` builds a struct field by field, and `build_variant(v, ..)` (in
   `std.meta.build` and `std.meta.variant`) builds the variant of a `variants` row: the generic code needs no macro.
 - Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`), `variants` (`name`, `payload`), `decls`.
+- `fields` lists only the fields visible where it is written; `T.private_fields` counts the rest, so generic code
+  that must see the whole value checks `T.private_fields == 0` (structs and tuples only: test `T.kind_of` first).
 - A method or constant named like a member wins: `Channel(u32).send` is the channel's method, not the `bool`
   property. Generic code that asks about any `T` calls `std.meta`'s `send(T)`, `sync(T)`, `size(T)`, `align(T)`
   or `std.meta.text.name(T)`, which no member hides.

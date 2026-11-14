@@ -166,12 +166,16 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
 ### Distinct numeric types and units of measure (user, 2026-11-07; design answers below, not yet scheduled)
 
 **`distinct` landed in phase 11k (D-1700..D-1705); open friction from its reviews (2026-11-11):**
-- `NodeId.MAX` / `MIN` on a distinct int: the base's constant arrives as an untyped `comptime_int` (T004 "does
-  not fit in `i32`" without context).  11l kept that (D-1713 (5)): on a niche type `NodeId.MAX` is usually the niche,
-  and using it as a `NodeId` is T059; a typed `NodeId.MAX` (the largest valid id) is still open.
 - `std.mem.zero_is_valid(T)` is true for every integer kind, so a `distinct(.niche = 0)` type counts as
-  zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`); it should be false for a niche-0 type (needs a
-  reflection member for the niche).  The range analysis ignores niches (a precision loss, not a hole).  (D-1715)
+  zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`).  `T.niche` exists (D-2840); phase B (lane
+  lang-misc, DN4-B): `return T.niche != Some(0)` in the integer branch, std/mem.charmi:609.  The range analysis
+  ignores niches (a precision loss, not a hole).  (D-1715)
+- `fuzz` of a niche distinct type can generate the niche (`fuzz "x" (a: distinct(.niche = 255) u8)` fails with
+  a = 255): std/testing.charmi `fuzz_int` truncates raw bits to `T`.  Phase B with DN4-B (lane lang-misc): skip
+  `T.niche` there (`T.try_from(x) ?? T.MAX`, typed since D-2842).  (lane reflect review)
+- `?comptime_int` (lane reflect, D-2840): `==` is T007 and `x is Some(5)` is T001 "expected `comptime_int`, found an
+  integer pattern" (sema/pattern.charmi `int_pattern` has no `ComptimeInt` arm); comptime_int is comparable, so its
+  option should be too.  Repro: `const A: ?comptime_int = Some(5)` then `comptime if A is Some(5) { .. }`.
 - `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
   needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
 - `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
@@ -376,7 +380,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 - 11s (D-1781), struct keys need `pub` fields and no padding: std's reflection sees only `pub` fields, so it proves no
   private data by `sum(field sizes) == K.size`; `{ pub a: u32, pub b: u8 }` is refused.  A reflection member counting
-  hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
+  hidden fields (`T.private_fields`, D-2841, landed in phase A) would allow padding; needs a seed.
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
 - 11s, remaining migration items (item 8; `charmc` typed tuple-key maps and `support/sort.charmi` -> `sort_by_ctx`/`mem.compare`
@@ -554,11 +558,6 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - Every socket send repeats `consume_all_output`, `write`, a drain loop over `output()`; wanted a `send(writer)` that keeps an offset for retries (the server needs the offset for its `broken` flag and `check(w)` between waits).
 - `feed` copies from a caller's read buffer (`fill(reader)` cannot express the 50 ms park + `check`); a `fill` taking a read closure or a spare-capacity slice would avoid the copy.
 - A frame that failed to reach the socket with encryption on has advanced the cipher: fixed in conn.charmi (`broken` also when `crypt.is_on()`); no regression test (needs a failing socket under the fiber scheduler).
-## 12j fuzz blocks: review findings left open (2026-11-11)
-
-- A struct with a non-`pub` field reaches `build` and gets N008 (its help already says to declare every field `pub`) instead of C011: field rows have no visibility to test in `fuzz_kind`.
-- A tuple parameter gives C011 (the stray C012 is fixed).
-
 ## std.pipe unit 6 leftovers (lane 11y-u5, D-2192; D-2280, D-2281)
 
 - Done in 11y-c (D-2280): hover lists a stack's layers (a const bound to `pipe.Stack(..)`); `upgrade_to` is symmetric (a

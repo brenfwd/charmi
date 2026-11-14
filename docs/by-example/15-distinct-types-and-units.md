@@ -49,6 +49,7 @@ distance 300.0 m, speed 5.0 m/s
 - `distinct(.additive) f64` also has `+`, `-` and scaling by the base type: units of measure.
 - `distinct(.all) i64` has every operator.
 - `UserId.from(x)` goes in, `id.raw()` goes out. A literal coerces directly.
-- `distinct(.niche = u32.MAX) u32` makes `?UserId` four bytes (spec section on typed ids).
+- `distinct(.niche = u32.MAX) u32` makes `?UserId` four bytes (spec section on typed ids). `UserId.MAX` is then the
+  largest valid id, a `UserId` (`u32.MAX - 1`), and `UserId.niche` is `Some(u32.MAX)`.
 
 Previous: [No-panic arithmetic](14-no-panic-arithmetic.md) | [Index](README.md) | Next: [Generics and comptime](16-generics-and-comptime.md)

@@ -33,6 +33,7 @@ import sema.consts
 import sema.core
 import sema.error_sets
 import sema.helpers
+import sema.layout_checks
 import sema.macro_check
 import sema.macro_util.ReflectStatus
 import sema.macro_util.Reflected
@@ -163,7 +164,7 @@ pub fn member_type(ck: &mut Checker, member: []u8) Abort!TypeId {
     }
     if in_names(&rf.FLOAT_ONLY_MEMBERS, member) { return Ok(types.F64) }
     match member {
-        "size" | "align" | "lanes" => return Ok(types.USIZE),
+        "size" | "align" | "lanes" | "private_fields" => return Ok(types.USIZE),
         "name" => return ck.ts.slice(types.U8, false),
         "kind_of" => return Ok(ck.rb.type_kind),
         "fields" => {
@@ -250,6 +251,34 @@ fn is_user_nominal(ck: &Checker, t: TypeId) bool {
 fn nominal_uid_defining(ck: &Checker, t: TypeId) bool {
     if ck.ts.struct_of(t).is_none() and ck.ts.enum_of(t).is_none() { return false }
     ck.defining.contains(&t)
+}
+
+/// `T.niche` (D-2840): `Some(N)` of the base type for `distinct(.niche = N) B`,
+/// else `None` of `?T` (`?B` of a `Range`'s base `B`).
+fn niche_value(ck: &mut Checker, t: TypeId) Abort!Reflected {
+    let base = match ck.ts.distinct_of(t) {
+        Some(d) => d.base,
+        None => match ck.ts.kind(t) { Ty.Range(r) => r.base, _ => t },
+    }
+    let opt = layout_checks.option_of(ck, base)?
+    let v = match rf.niche_of(&ck.ts, t) {
+        Some(n) => {
+            let iv = bound_value(ck, n)?
+            ck.cvals.enum_(opt, types.SOME_VARIANT as i64, iv)?
+        },
+        None => ck.cvals.enum_(opt, types.NONE_VARIANT as i64, Value.Uninit)?,
+    }
+    Ok(ok_r(v, opt))
+}
+
+/// A bound as a comptime integer value.
+fn bound_value(ck: &mut Checker, bd: types.Bound) Abort!Value {
+    let Ok(m) = ck.ints().from_u128(bd.mag) else { return Err(Abort.Internal) }
+    if not bd.neg { return Ok(Value.Int(m)) }
+    match ck.ints().neg(m) {
+        Ok(x) => Ok(Value.Int(x)),
+        Err(_) => Err(Abort.Internal),
+    }
 }
 
 fn int_value(ck: &mut Checker, n: i128) Abort!Value {
@@ -462,25 +491,20 @@ fn reflect_in(
             let c = rf.child_type(&ck.ts, t)?
             return reflected(ck, ok_r(Value.Type(c), types.TYPE), t, member, name_span, quiet)
         }
+        if member == "niche" {
+            let v = niche_value(ck, t)?
+            return reflected(ck, v, t, member, name_span, quiet)
+        }
+        // A distinct type's `MIN` / `MAX` are typed values of it (D-2842).
+        let bound_ty = if ck.ts.distinct_of(t).is_some() { t } else { types.COMPTIME_INT }
         match rf.int_member(&ck.ts, member, t) {
             Some(rf.IntAnswer.Flag(b)) => {
                 return reflected(ck, ok_r(Value.Bool(b), types.BOOL), t, member, name_span, quiet)
             },
             Some(rf.IntAnswer.Num(bd)) => {
-                let Ok(m) = ck.ints().from_u128(bd.mag) else { return Err(Abort.Internal) }
-                let v = if bd.neg {
-                    match ck.ints().neg(m) { Ok(x) => x, Err(_) => return Err(Abort.Internal) }
-                } else {
-                    m
-                }
-                return reflected(
-                    ck,
-                    ok_r(Value.Int(v), types.COMPTIME_INT),
-                    t,
-                    member,
-                    name_span,
-                    quiet,
-                )
+                let v = bound_value(ck, bd)?
+                let ty = if member == "BITS" { types.COMPTIME_INT } else { bound_ty }
+                return reflected(ck, ok_r(v, ty), t, member, name_span, quiet)
             },
             None => return Ok(error_r()),
         }
@@ -495,7 +519,9 @@ fn reflect_in(
     if member != "decls" and not error_sets.ensure_error_sets(ck, t, Some(span), false)? {
         return Ok(error_r())
     }
-    let is_layout = member == "size" or member == "align" or member == "fields"
+    // `private_fields` counts what `fields` hides, so it shares its checks.
+    let is_fields = member == "fields" or member == "private_fields"
+    let is_layout = member == "size" or member == "align" or is_fields
     // 0: none, 1: "defining", 2: "recursive" / "unresolved", 3: another
     var problem: u8 = 0
     if is_layout {
@@ -532,7 +558,7 @@ fn reflect_in(
         if problem == 2 {
             return Ok(error_r())  // T019 / T031 is reported for the type
         }
-        if problem != 0 and member != "fields" {
+        if problem != 0 and not is_fields {
             if not quiet {
                 say(ck, "`")?
                 state.say_ty(ck, t)?
@@ -565,7 +591,7 @@ fn reflect_in(
             if not quiet { report_too_large(ck, t, lay.size, span)? }
             return Ok(error_r())
         }
-        if member == "fields" and lay.size < 0 and problem == 0 {
+        if is_fields and lay.size < 0 and problem == 0 {
             return Ok(error_r())  // a field whose type is an error (D-342)
         }
     }
@@ -577,6 +603,10 @@ fn reflect_in(
         return reflected(ck, ok_r(v, types.USIZE), t, member, name_span, quiet)
     }
     let view = reflect_view(ck, t, ms)
+    if member == "private_fields" {
+        let n = int_value(ck, rf.hidden_field_count(&ck.ts, t, view) as i128)?
+        return reflected(ck, ok_r(n, types.USIZE), t, member, name_span, quiet)
+    }
     if member == "has" {
         let name: []u8 = if has_arg { arg } else { "" }
         var buf = List(u8).init(ck.alloc)
@@ -688,6 +718,18 @@ fn reflected_text(ck: &mut Checker, v: Value, member: []u8, out: &mut List(u8)) 
         Value.Float(f) => lexer.float_repr(f, out),
         Value.Enum(e) => {
             let ve = ck.cvals.enum_of(e)
+            if member == "niche" {
+                if ve.variant != types.SOME_VARIANT as i64 {
+                    return Ok(out.extend_from_slice("None")?)
+                }
+                out.extend_from_slice("Some(")?
+                let Value.Int(n) = ve.payload else { return Err(Abort.Internal) }
+                match ck.ints().write_dec(out, n) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+                return Ok(out.extend_from_slice(")")?)
+            }
             out.extend_from_slice("TypeKind.")?
             let nm = *(rf.TYPE_KIND_NAMES.get(usize.try_from(ve.variant) ?? 0) ?? &EMPTY_NAME)
             Ok(out.extend_from_slice(nm)?)
