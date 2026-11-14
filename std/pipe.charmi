@@ -30,6 +30,21 @@
 // side every frame is encoded completely by `write_frame`, so a switch
 // applies from the next frame written.
 //
+// A framer is a `Level.Framer` type.  `Framed(proto, framing)` cuts by a length
+// prefix; the scanning ones (`Lines`, `Delimited`, `Datagrams`, `Mqtt`,
+// `WebSocket`, or your own) find the frame in the bytes: `SCAN = true`, the
+// constants `NAME`, `DGRAM`, `TERMINATOR` (what `write_frame` appends),
+// `PROTO`, `FRAMING` (its `max` bounds a frame), `PREFIX_MAX` (the longest
+// header), `init()`, and
+//   `scan(data, limit, skip, work) Reject!?Found`  `None` until a whole frame is in
+//   (`Found { head, body, tail }`: bytes before, in and after the frame body),
+//   `TooLarge` as soon as the size is known to be over `limit`; `skip` bytes
+//   are already scanned, `work` counts the positions looked at;
+//   `check(body, limit) Reject!void`  what `write_frame` refuses.
+// `tests/run/pipe_scan_mqtt.charmi` writes one by hand.  A program that
+// returns a `pipe.Error` from `main` prints only its variant (`error: Layer`):
+// match it and print it with `{}` (`"{}", e` gives "framing: frame 3: ...").
+//
 // Bounds (D-1842): the framer's `max` bounds a frame; the read-ahead holds at
 // most one maximal frame (with its prefix) plus `READ_CHUNK`; `feed` past
 // that is `Error.Buffered`.  No layer allocates past the frame it is given.
@@ -593,6 +608,105 @@ pub fn Datagrams(comptime max: usize) type {
             if body.len > limit { return Err(too_large(body.len, limit)) }
             Ok()
         }
+    }
+}
+
+// A frame that is the whole packet (header included, `total` bytes), `None` until all of it is in.
+fn whole_packet(data: []u8, total: usize, limit: usize) Reject!?Found {
+    if total > limit { return Err(too_large(total, limit)) }
+    if data.len < total { return Ok(None) }
+    Ok(Some(Found { head: 0, body: total, tail: 0 }))
+}
+
+// The checks of `write_frame` for a framer whose frames are whole packets.
+fn check_packet(body: []u8, limit: usize) Reject!void {
+    if body.len > limit { return Err(too_large(body.len, limit)) }
+    Ok()
+}
+
+/// MQTT packets (a type/flags byte, then a remaining length of 1..4 bytes, 7
+/// bits each): a frame is the whole packet, header included, at most `max`
+/// bytes; a declared length over the bound is `TooLarge` as soon as the header
+/// is in, and a length that does not end in 4 bytes is `Malformed` (the fifth
+/// byte).  A scanning framer: no byte layer may sit below it.  The framer
+/// interface is documented at the top of this file; this one is a user-level
+/// `scan` of 15 lines that std ships.
+pub fn Mqtt(comptime max: usize) type {
+    struct {
+        pub const LEVEL: Level = Level.Framer
+        pub const NAME: []u8 = "mqtt"
+        pub const SCAN: bool = true
+        pub const DGRAM: bool = false
+        pub const TERMINATOR: []u8 = ""
+        pub const PROTO: wire.Protocol = SCAN_PROTO
+        pub const FRAMING: wire.Framing = scan_framing(max)
+        pub const PREFIX_MAX: usize = 5
+
+        pub fn init() Self { Self {} }
+
+        pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) Reject!?Found {
+            var len: usize = 0
+            var mul: usize = 1
+            var i: usize = 1
+            while i < 5 {
+                if i >= data.len { return Ok(None) }
+                let b = data[i] as usize
+                len = len +% ((b & 127) *% mul)
+                mul = mul *% 128
+                i += 1
+                if b & 128 == 0 { return whole_packet(data, i +% len, limit) }
+            }
+            Err(Reject.malformed(byte_at(data, 4) as i64))
+        }
+
+        pub fn check(body: []u8, limit: usize) Reject!void { check_packet(body, limit) }
+    }
+}
+
+/// WebSocket frames (RFC 6455 5.2: flags and opcode, the mask bit and a 7-bit
+/// length, a 16- or 64-bit extended length for 126 / 127, a 4-byte mask key
+/// when masked): a frame is the whole wire frame, header included, at most
+/// `max` bytes; a declared size over the bound is `TooLarge` as soon as the
+/// header is in.  Unmasking, fragmentation and control frames stay with the
+/// caller.  A scanning framer: no byte layer may sit below it (TLS is the
+/// transport's).
+pub fn WebSocket(comptime max: usize) type {
+    struct {
+        pub const LEVEL: Level = Level.Framer
+        pub const NAME: []u8 = "websocket"
+        pub const SCAN: bool = true
+        pub const DGRAM: bool = false
+        pub const TERMINATOR: []u8 = ""
+        pub const PROTO: wire.Protocol = SCAN_PROTO
+        pub const FRAMING: wire.Framing = scan_framing(max)
+        pub const PREFIX_MAX: usize = 14
+
+        pub fn init() Self { Self {} }
+
+        pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) Reject!?Found {
+            if data.len < 2 { return Ok(None) }
+            let masked: usize = if data[1] & 128 != 0 { 4 } else { 0 }
+            let short = (data[1] & 127) as usize
+            var head: usize = 2
+            var len = short
+            if short == 126 { head = 4 }
+            if short == 127 { head = 10 }
+            if data.len < head { return Ok(None) }
+            if short >= 126 {
+                len = 0
+                var i: usize = 2
+                while i < head {
+                    // A length over 2^56 is over any `max`: it saturates instead of wrapping.
+                    if len >= (1usize << 56) { return Err(too_large(max +% 1, limit)) }
+                    len = (len << 8) | (data[i] as usize)
+                    i += 1
+                }
+            }
+            if len > limit { return Err(too_large(len, limit)) }
+            whole_packet(data, head +% masked +% len, limit)
+        }
+
+        pub fn check(body: []u8, limit: usize) Reject!void { check_packet(body, limit) }
     }
 }
 

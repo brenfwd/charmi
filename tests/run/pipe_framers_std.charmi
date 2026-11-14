@@ -1,0 +1,93 @@
+// std.pipe shipped scanning framers (PP7): `pipe.Mqtt(max)` (a type byte and a 1..4 byte remaining length) and
+// `pipe.WebSocket(max)` (RFC 6455 headers: 7-bit, 16-bit and 64-bit lengths, masked or not), fed one byte at a
+// time; a declared size over the bound is refused from the header, before the bytes arrive.
+// expect-output:
+// mqtt: 12 131
+// mqtt too large: mqtt: frame 0: size 5003 exceeds max 4096
+// mqtt bad length: mqtt: frame 0: malformed value 128
+// ws: 7 11 138 2
+// ws too large: websocket: frame 0: size 70000 exceeds max 4096
+// ws huge: websocket: frame 0: size 4097 exceeds max 4096
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+
+const M = pipe.Stack(struct { pub framing: pipe.Mqtt(4096) })
+const W = pipe.Stack(struct { pub framing: pipe.WebSocket(4096) })
+
+// Feeds `bytes` one at a time and prints the length of every frame that comes out.
+fn pump(comptime S: type, bytes: []u8, w: dyn io.Writer) !void {
+    var l = S.init(heap.page())
+    defer l.deinit()
+    for k in 0..bytes.len {
+        l.feed(bytes.slice(k, k + 1) ?? break)?
+        while true {
+            let f = l.next()? ?? break
+            fmt(" {}", f.len).write_to(w)?
+        }
+    }
+    Ok()
+}
+
+// What the first frame of `bytes` fails with.
+fn refused(comptime S: type, bytes: []u8, w: dyn io.Writer) !void {
+    var l = S.init(heap.page())
+    defer l.deinit()
+    l.feed(bytes)?
+    match l.next() {
+        Ok(_) => fmt("accepted\n").write_to(w)?,
+        Err(e) => fmt("{}\n", e).write_to(w)?,
+    }
+    Ok()
+}
+
+fn zeros(out: &mut List(u8), n: usize) !void {
+    for _ in 0..n { out.push(0u8)? }
+    Ok()
+}
+
+fn run(w: dyn io.Writer) !void {
+    var pkt = List(u8).init(heap.page())
+    defer pkt.deinit()
+    // MQTT: remaining length 10 (one byte), then 128 (0x80 0x01: two bytes).
+    pkt.extend_from_slice(&[0x30u8, 10u8])?
+    zeros(&mut pkt, 10)?
+    pkt.extend_from_slice(&[0x30u8, 0x80u8, 0x01u8])?
+    zeros(&mut pkt, 128)?
+    fmt("mqtt:").write_to(w)?
+    pump(M, pkt.as_slice(), w)?
+    fmt("\n").write_to(w)?
+    fmt("mqtt too large: ").write_to(w)?
+    refused(M, &[0x30u8, 0x88u8, 0x27u8], w)?
+    fmt("mqtt bad length: ").write_to(w)?
+    refused(M, &[0x30u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8], w)?
+
+    // WebSocket: 5 bytes unmasked (2 + 5), 5 masked (2 + 4 + 5), 16-bit length 130 (4 + 130 + 4 mask), a bare 2-byte close.
+    var ws = List(u8).init(heap.page())
+    defer ws.deinit()
+    ws.extend_from_slice(&[0x81u8, 5u8])?
+    zeros(&mut ws, 5)?
+    ws.extend_from_slice(&[0x81u8, 0x85u8])?
+    zeros(&mut ws, 4 + 5)?
+    ws.extend_from_slice(&[0x82u8, 0xFEu8, 0u8, 130u8])?
+    zeros(&mut ws, 4 + 130)?
+    ws.extend_from_slice(&[0x88u8, 0u8])?
+    fmt("ws:").write_to(w)?
+    pump(W, ws.as_slice(), w)?
+    fmt("\n").write_to(w)?
+    fmt("ws too large: ").write_to(w)?
+    refused(W, &[0x82u8, 0x7Fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x11u8, 0x70u8], w)?
+    fmt("ws huge: ").write_to(w)?
+    refused(W, &[0x82u8, 0x7Eu8, 0x10u8, 0x01u8], w)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
