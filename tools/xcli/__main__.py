@@ -118,7 +118,7 @@ def main(argv: list[str]) -> int:
     if entry is None:
         print(f"x: unknown subcommand '{cmd}' (run './x help' for usage)", file=sys.stderr)
         return 2
-    if entry.needs_slice:
+    if entry.needs_slice and not (entry.name == "run" and args in ([], ["--"])):  # `./x run`: usage error first
         from xcli import scope
 
         scope.enter(cmd, args)

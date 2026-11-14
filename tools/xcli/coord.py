@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 
-from xcli.common import ROOT
+from xcli.common import ROOT, exec_or_report
 
 SH = "sh"
 PY = ["python3", "-I"]
@@ -34,14 +34,7 @@ def run_command(argv: list[str]) -> int:
     if not argv:
         print("usage: ./x run [--] <command...>", file=sys.stderr)
         return 2
-    try:
-        os.execvp(argv[0], argv)
-    except FileNotFoundError:
-        print(f"x: {argv[0]}: not found", file=sys.stderr)
-        return 127
-    except PermissionError:
-        print(f"x: {argv[0]}: permission denied", file=sys.stderr)
-        return 126
+    return exec_or_report(argv)
 
 
 def main(cmd: str, argv: list[str]) -> int:
@@ -50,4 +43,4 @@ def main(cmd: str, argv: list[str]) -> int:
     chdir, prefix = SCRIPTS[cmd]
     if chdir:
         os.chdir(ROOT)
-    os.execvp(prefix[0], [*prefix, *argv])
+    return exec_or_report([*prefix, *argv])

@@ -146,8 +146,9 @@ def cmd_q(args: argparse.Namespace) -> int:
     if not command:
         sys.exit("usage: ./x q [-t SECONDS] <x-subcommand...> | ./x q -- <command...> | ./x q --last [-k PATTERN]")
     label = re.sub(r"[^A-Za-z0-9_.-]+", "-", " ".join(command[:3]))[:40].strip("-")
-    x_commands = {"check", "dev", "fmt", "test", "preflight", "regen", "gate", "land", "queue", "rebase", "doctor",
-                  "seed-step", "clean-wave", "decision"}
+    from xcli.__main__ import COMMANDS  # the build and coordination subcommands run as they are; the rest via `x run`
+
+    x_commands = {c.name for c in COMMANDS if c.module in ("build", "coord") and c.name != "run"}
     argv = [os.path.join(ROOT, "x"), *command] if command[0] in x_commands else [os.path.join(ROOT, "x"), "run",
                                                                                  "--", *command]
     log_dir = q_log_dir()

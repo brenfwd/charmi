@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 
-from xcli.common import ROOT
+from xcli.common import ROOT, exec_or_report
 
 CHARMC_SLOT = os.path.join(ROOT, "tools", "coord", "charmc-slot")
 COMPILER_PY = os.path.join(ROOT, "tests", "compiler.py")
@@ -144,6 +144,16 @@ def unittest_arguments(argv: list[str]) -> list[str] | None:
     return out
 
 
+def names_a_module(arguments: list[str]) -> bool:
+    """Whether a dotted `tests.*` module is among unittest `arguments` (a `-k` value is a pattern, not a module)."""
+    after_k = False
+    for a in arguments:
+        if not after_k and a.startswith("tests."):
+            return True
+        after_k = a == "-k" and not after_k
+    return False
+
+
 def shell_quote(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
 
@@ -162,25 +172,25 @@ def dry_run_line(arguments: list[str], argv: list[str], unittest: bool) -> str:
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
     if not argv:
-        os.execv(os.path.join(ROOT, "ci.sh"), [os.path.join(ROOT, "ci.sh"), "--quick"])
+        return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
     arguments = unittest_arguments(argv)
-    unittest = arguments is not None and any(a.startswith("tests.") for a in arguments)
+    unittest = arguments is not None and names_a_module(arguments)
     if os.environ.get("CHARMI_X_DRY_RUN"):
         print(dry_run_line(arguments or [], argv, unittest))
         return 0
     ensure_test_charmc()
     if unittest:
-        os.execvp("uv", [*UV_TESTS, "-m", "unittest", *arguments])
-    os.execvp("uv", [*UV_TESTS, "tests/run_tests.py", *argv])
+        return exec_or_report([*UV_TESTS, "-m", "unittest", *arguments])
+    return exec_or_report([*UV_TESTS, "tests/run_tests.py", *argv])
 
 
 def cmd_check(argv: list[str]) -> int:
     compiler = find_fast_charmc()
     explicit_files = any(a.endswith(".charmi") for a in argv)
     if explicit_files:
-        os.execv(compiler, [compiler, "check", *argv])
+        return exec_or_report([compiler, "check", *argv])
     os.chdir(os.path.join(ROOT, "charmc"))
-    os.execv(compiler, [compiler, "check", "src/main.charmi", "--stdlib", os.path.join(ROOT, "std"), *argv])
+    return exec_or_report([compiler, "check", "src/main.charmi", "--stdlib", os.path.join(ROOT, "std"), *argv])
 
 
 def cmd_fmt(argv: list[str]) -> int:
@@ -188,7 +198,7 @@ def cmd_fmt(argv: list[str]) -> int:
     os.chdir(ROOT)
     flags = [a for a in argv if a.startswith("-")]
     paths = [a for a in argv if not a.startswith("-")] or FMT_DEFAULT_PATHS
-    os.execv(compiler, [compiler, "fmt", *flags, *paths])
+    return exec_or_report([compiler, "fmt", *flags, *paths])
 
 
 HANDLERS = {"check": cmd_check, "fmt": cmd_fmt, "test": cmd_test}

@@ -13,7 +13,7 @@ from xcli import run as xrun  # noqa: E402
 
 def route(*argv: str) -> str:
     arguments = build.unittest_arguments(list(argv))
-    unittest_mode = arguments is not None and any(a.startswith("tests.") for a in arguments)
+    unittest_mode = arguments is not None and build.names_a_module(arguments)
     return build.dry_run_line(arguments or [], list(argv), unittest_mode)
 
 
@@ -32,6 +32,9 @@ class TestRoutingTests(unittest.TestCase):
         self.assertEqual(route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
         self.assertEqual(route("-v"), "run_tests -v")
         self.assertEqual(route("test_a.b"), "run_tests test_a.b")
+
+    def test_a_k_value_that_looks_like_a_module_is_still_a_filter(self):
+        self.assertEqual(route("-k", "tests.foo"), "run_tests -k tests.foo")
 
     def test_a_missing_or_ambiguous_bare_name_exits_2(self):
         with self.assertRaises(SystemExit) as raised:

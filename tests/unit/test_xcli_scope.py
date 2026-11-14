@@ -31,7 +31,7 @@ class ScopeTests(unittest.TestCase):
         path = os.path.join(self.tmp.name, "cgroup")
         with open(path, "w", encoding="utf-8") as f:
             f.write(cgroup)
-        base = {"CHARMI_CGROUP_FILE": path, "PATH": self.bindir}
+        base = {"CHARMI_CGROUP_FILE": path, "PATH": self.bindir, "CHARMI_X_NO_SLICE": ""}
         return mock.patch.dict(os.environ, {**base, **extra}, clear=False)
 
     def test_outside_the_slice_the_prefix_is_systemd_run(self):

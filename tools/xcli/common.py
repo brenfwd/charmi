@@ -159,6 +159,19 @@ def git(*argv: str, cwd: str | None = None) -> str:
 
 
 
+def exec_or_report(argv: list[str]) -> int:
+    """Replace this process with `argv` (found on PATH); a program that is missing or not executable is an exit status
+    (127, 126) with a message, as in sh, not a traceback.  Returns only on failure."""
+    try:
+        os.execvp(argv[0], argv)
+    except FileNotFoundError:
+        print(f"x: {argv[0]}: not found", file=sys.stderr)
+        return 127
+    except PermissionError:
+        print(f"x: {argv[0]}: permission denied", file=sys.stderr)
+        return 126
+
+
 def dispatch(cmd: str, argv: list[str], adders: dict[str, Callable], validate: Callable | None = None) -> int:
     """Parse `argv` with only `cmd`'s parser (built by `adders[cmd](subparsers)`) and run its handler."""
     p = argparse.ArgumentParser(prog="./x")
