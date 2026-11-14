@@ -67,8 +67,8 @@ class WaitHookTest(unittest.TestCase):
         self.assertEqual(kind, "marker")
         self.assertIn("rate limit of the remote API", found)
 
-    def run_main(self, command, mode=None, tool="Bash"):
-        payload = {"tool_name": tool, "tool_input": {"command": command}}
+    def run_main(self, command, mode=None, tool="Bash", background=False):
+        payload = {"tool_name": tool, "tool_input": {"command": command, "run_in_background": background}}
         env = {k: v for k, v in os.environ.items() if k != "CHARMI_SHELL_WAIT_HOOK"}
         if mode:
             env["CHARMI_SHELL_WAIT_HOOK"] = mode
@@ -89,6 +89,12 @@ class WaitHookTest(unittest.TestCase):
         self.assertIn("Monitor tool", reason)
         with open(hook.LOG, encoding="utf-8") as f:
             self.assertIn(" DENIED a loop that sleeps ", f.read())
+
+    def test_a_background_command_may_wait(self):
+        loop = "until grep -q '^done' corpus.out; do sleep 5; done; tail -3 corpus.out"
+        self.assertEqual(self.run_main(loop, background=True), (0, ""))
+        self.assertIn('"deny"', self.run_main(loop)[1])
+        self.assertIn("run_in_background set", self.run_main(loop)[1])
 
     def test_main_modes_other_tools_and_plain_commands(self):
         self.assertEqual(self.run_main("ls -la"), (0, ""))

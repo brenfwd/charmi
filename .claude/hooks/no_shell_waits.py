@@ -8,7 +8,9 @@ turn that re-read the whole conversation to learn "not yet".
 
 Refused: a loop (`until` / `while` / `for`) that sleeps, and any `sleep` of WAIT_SECONDS or more.
 Not refused: a shorter pause that lets a process settle (`kill $pid; sleep 1; ...`); a retry loop around `git push`
-(CLAUDE.md asks for retries with backoff); text inside a heredoc (a script being written is not being run); a
+(CLAUDE.md asks for retries with backoff); a command the Bash tool runs in the background (`run_in_background`:
+it holds no turn, and the agent is woken when it ends); text inside a heredoc (a script being written is not being
+run); a
 command carrying `# wait-ok: <reason>` (logged).  A loop inside `sh -c '...'` is a loop.  The Monitor tool is not
 Bash and is unaffected: it is where a wait loop belongs.
 
@@ -39,7 +41,8 @@ ADVICE = (
     "Waiting in the shell costs a full turn per look. Instead:\n"
     "  - a job you start: run it in the background (the Bash tool's run_in_background, e.g. with ./x q ...) and end "
     "your turn or do other work; you are woken when it exits, then read its log once;\n"
-    "  - a condition you do not own (a log line, a gate verdict, a file): the Monitor tool with this same loop;\n"
+    "  - a condition you do not own (a log line, a gate verdict, a file): this same loop with the Bash tool's "
+    "run_in_background set (you are woken when it ends), or the Monitor tool;\n"
     "  - a process settling: a pause under 10 s is allowed.\n"
     "If none of these fits, add the comment `# wait-ok: <reason>` to the command (it is logged) and report the gap."
 )
@@ -100,7 +103,7 @@ def main() -> int:
         return 0
     tool_input = payload.get("tool_input") or {}
     command = tool_input.get("command") or ""
-    if "sleep" not in command:
+    if "sleep" not in command or tool_input.get("run_in_background"):
         return 0
     kind, found = verdict(command)
     if not kind:

@@ -89,6 +89,8 @@ class HookTest(unittest.TestCase):
         kind, message = self.decide(script)
         self.assertEqual(kind, "deny")
         self.assertIn("./x py <<'EOF'", message)
+        self.assertIn("replace_lines(p, start, end, text, expect=", message)
+        self.assertIn("sub(p, '- [ ] 3.', '- [x] 3.')", message)
         self.assertNotIn("./x sub FILE", message)
         self.assertEqual(self.decide("python3 -c \"open('std/io.charmi','a').write('x')\"")[0], "deny")
 
