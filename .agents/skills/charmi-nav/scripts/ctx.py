@@ -105,9 +105,13 @@ def md_entries(lines: list[str]) -> list[Entry]:
         m = None if fenced else MD_HEADING.match(line)
         if m:
             out.append(Entry(i + 1, len(m.group("hashes")) - 1, line, m.group("title")))
-    for k, e in enumerate(out):
-        later = [o.start for o in out[k + 1:] if o.depth <= e.depth]
-        e.end = (later[0] - 1) if later else len(lines)
+    open_entries: list[Entry] = []  # headings whose section is still open, shallowest first
+    for e in out:
+        while open_entries and open_entries[-1].depth >= e.depth:
+            open_entries.pop().end = e.start - 1
+        open_entries.append(e)
+    for e in open_entries:
+        e.end = len(lines)
     return out
 
 
@@ -135,12 +139,12 @@ def print_entries(entries: list[Entry], limit: int = MAX_OUTLINE) -> None:
         print(note)
 
 
-def print_range(path: str, lines: list[str], start: int, end: int, limit: int) -> None:
+def print_range(path: str, lines: list[str], start: int, end: int, limit: int, clip_lines: bool = False) -> None:
     rel = os.path.relpath(path, ROOT)
     last = min(end, start + limit - 1)
     print(f"== {rel}:{start}-{end}")
     for n in range(start, last + 1):
-        print(f"{n}\t{lines[n - 1]}")
+        print(f"{n}\t{shorten(lines[n - 1]) if clip_lines else lines[n - 1]}")
     if last < end:
         print(f"({end - last} more lines: read {rel}:{last + 1}-{end})")
 
@@ -240,26 +244,28 @@ def cmd_d(args: argparse.Namespace) -> int:
         return 0 if hits else 1
     wanted_ids = decision_numbers(args.ids)
     summary = len(wanted_ids) > FULL_DECISIONS and args.lines is None
-    limit = D_SUMMARY_LINES if summary else (args.lines or D_FULL_LINES)
-    bullets = {int(m.group(1)): i + 1 for i, line in enumerate(lines) if (m := DECISION_BULLET.match(line))}
-    found_any = False
+    limit = D_SUMMARY_LINES if summary else (D_FULL_LINES if args.lines is None else args.lines)
+    bullets: dict[int, int] = {}
+    for i, line in enumerate(lines):
+        if m := DECISION_BULLET.match(line):
+            bullets.setdefault(int(m.group(1)), i + 1)  # the first bullet of an id wins
+    found_any = missing = False
     printed: set[int] = set()
     for wanted, from_range in wanted_ids:
         found = find_decision(bullets, sections, wanted)
         if found is None:
             if not from_range:  # a range skips the ids nobody assigned
+                missing = True
                 print(f"D-{wanted}: not in docs/decisions.md (unassigned notes: docs/decisions/unassigned/)")
         else:
             found_any = True
             if found[0] not in printed:  # a heading that covers several ids prints once
                 printed.add(found[0])
-                if summary and found[0] == found[1]:  # a one-line bullet: its title, not its whole text
-                    print(f"== {os.path.relpath(path, ROOT)}:{found[0]}\n{found[0]}\t{shorten(lines[found[0] - 1])}")
-                else:
-                    print_range(path, lines, found[0], found[1], 1 if found[0] == found[1] else limit)
-    if not found_any and all(from_range for _, from_range in wanted_ids):
+                one_line = found[0] == found[1]
+                print_range(path, lines, found[0], found[1], 1 if one_line else limit, clip_lines=summary)
+    if not found_any and not missing:
         print(f"no decision in {args.ids} (unassigned notes: docs/decisions/unassigned/)")
-    return 0 if found_any else 1
+    return 0 if found_any and not missing else 1
 
 
 def find_decision(bullets: dict[int, int], sections: list[Entry], wanted: int) -> tuple[int, int] | None:
@@ -1001,6 +1007,10 @@ def main(argv: list[str]) -> int:
         args.flags = [f for f in args.flags if f != "--"]
         if args.mode not in ("run", "check", "test", "build"):
             p.error("try: mode is run, check, test or build")
+    if args.cmd == "doc" and args.items and args.lead is not None:
+        p.error("doc: --items and --lead are exclusive")
+    if args.cmd == "doc" and args.lead is not None and args.lead < 0:
+        p.error("doc: --lead needs N >= 0")
     if args.cmd == "d" and not args.ids and not args.k:
         p.error("d needs decision numbers or -k PATTERN")
     return args.run(args)
