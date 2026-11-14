@@ -316,10 +316,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
   item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
   type (cosmetic, no codemod yet).
-- Borrow (D-2853 review, 2026-11-14): a handle moved behind a parameter by unsafe std code (`mem.swap(q, &mut tmp)`
-  with `tmp` a local deque of handles) gets no `Summary.into` row: the body untracks the move, the caller filters the
-  kept loan by type and drops it.  Needs content moves through `&mut` arguments in summaries (what `tmp` holds lands
-  behind `q`), not only loans of the arguments.  Repro: tests/backlog/borrow_handle_swapped_behind_param.charmi.
 - The Minecraft writer fiber can now clone each `Payload` under the queue lock (D-2850: a `Shared` clone keeps
   no loan on the guard); the server still copies bytes into its `stash` (unchanged code).
 
