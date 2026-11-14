@@ -976,16 +976,19 @@ class WorkspaceSeedTests(MvsCase):
     """D-2173: the workspace's members ask for their requirements too, so the shared lock does not depend on which
     member is fetched."""
 
+    def write_member(self, root: str, name: str, reqs: dict[str, str]) -> None:
+        d = os.path.join(root, name)
+        os.makedirs(os.path.join(d, "src"), exist_ok=True)
+        deps = "".join(f'{k} = "{v}"\n' for k, v in reqs.items())
+        with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write(f'[package]\nname = "{name}"\n\n[dependencies]\n{deps}')
+        with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
+
     def workspace(self, a_req: dict[str, str], b_req: dict[str, str]) -> str:
         root = os.path.join(self.work, "ws")
         for name, reqs in (("a", a_req), ("b", b_req)):
-            d = os.path.join(root, name)
-            os.makedirs(os.path.join(d, "src"), exist_ok=True)
-            deps = "".join(f'{k} = "{v}"\n' for k, v in reqs.items())
-            with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
-                f.write(f'[package]\nname = "{name}"\n\n[dependencies]\n{deps}')
-            with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
-                f.write("pub fn main() i32 { 0 }\n")
+            self.write_member(root, name, reqs)
         with open(os.path.join(root, "charmi.toml"), "w", encoding="utf-8") as f:
             f.write('[workspace]\nmembers = ["a", "b"]\n')
         return root
@@ -1004,6 +1007,31 @@ class WorkspaceSeedTests(MvsCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[D016]", r.stderr)
         self.assertIn("`b -> http` needs v2.0", r.stderr)
+
+    def test_the_lock_is_the_exact_union_of_the_members(self) -> None:
+        # WK1: a requirement dropped by one member leaves the shared lock at the next fetch, from any member
+        self.package("http", {"v1.0.0": {}})
+        self.package("old", {"v1.0.0": {}})
+        both = {"http": self.req("http", "v1.0"), "old": self.req("old", "v1.0")}
+        root = self.workspace({"http": self.req("http", "v1.0")}, both)
+        self.assertEqual(self.charmi("fetch", cwd=os.path.join(root, "a")).returncode, 0)
+        self.assertEqual(self.lock_tags(root), {"http": "v1.0.0", "old": "v1.0.0"})
+        self.write_member(root, "b", {"http": self.req("http", "v1.0")})
+        r = self.charmi("fetch", cwd=os.path.join(root, "a"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(root), {"http": "v1.0.0"})
+
+    def test_fetch_and_update_at_a_virtual_root_resolve_every_member(self) -> None:
+        # WK3
+        self.package("http", {"v1.0.0": {}, "v1.2.0": {}})
+        root = self.workspace({"http": self.req("http", "v1.0")}, {"http": self.req("http", "v1.2")})
+        r = self.charmi("fetch", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(root), {"http": "v1.2.0"})
+        os.remove(os.path.join(root, "charmi.lock"))
+        r = self.charmi("update", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lock_tags(root), {"http": "v1.2.0"})
 
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")

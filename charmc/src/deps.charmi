@@ -49,6 +49,7 @@ import support.pyfmt
 import sys
 import toml
 import vsel
+import workspace
 
 pub const LOCK_NAME: []u8 = "charmi.lock"
 pub const LOCK_VERSION: i128 = 2
@@ -2725,6 +2726,51 @@ fn push_chain(r: &mut Resolver, xs: []Text, more: ?Text) Abort!(u32, u32) {
 
 fn chain_of_req(r: &Resolver, req: &Request) []Text { sub_texts(&r.chains, req.c0, req.c1) }
 
+/// A workspace shares one `charmi.lock`, so a fetch asks for the dependencies and dev-dependencies of every other member
+/// too and the lock is the exact union of the members' graphs (D-2750).  At a virtual root, which has no
+/// dependencies of its own, that is all a fetch resolves.  A member whose manifest has errors is reported by reading it.
+fn queue_other_members(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    queue: &mut List(Request),
+) Abort!void {
+    let root = (sp.manifests.get(r.manifest as usize) ?? return Ok()).workspace ?? return Ok()
+    var here = List(u8).init(ds.alloc())
+    defer here.deinit()
+    put(&mut here, ds.get_text(root))?
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    let before = ds.error_count()
+    if not workspace.load(env, ds, here.as_slice(), &mut ws)? or ds.error_count() != before { return Ok() }
+    var own = List(u8).init(ds.alloc())
+    defer own.deinit()
+    project.normpath(ds.get_text(mdir(sp, r.manifest)), &mut own)?
+    var specs = List(DepSpec).init(ds.alloc())
+    defer specs.deinit()
+    for member in ws.members.as_slice() {
+        var dir = List(u8).init(ds.alloc())
+        defer dir.deinit()
+        project.normpath(ds.get_text(member.dir), &mut dir)?
+        if dir.as_slice() == own.as_slice() { continue }
+        var path = List(u8).init(ds.alloc())
+        defer path.deinit()
+        join(&mut path, dir.as_slice(), project.MANIFEST_NAME)?
+        let mi = project.read_manifest(env, ds, sp, path.as_slice(), true)? ?? continue
+        specs.clear()
+        if sp.manifests.get(mi as usize) is Some(m) {
+            specs.extend_from_slice(m.dependencies.as_slice())?
+            specs.extend_from_slice(m.dev_dependencies.as_slice())?
+        }
+        for s in specs.as_slice() {
+            let (c0, c1) = push_chain(r, &[member.name], None)?
+            queue.push(Request { spec: s, requester: None, c0: c0, c1: c1 })?
+        }
+    }
+    Ok()
+}
+
 /// Resolves the graph breadth first.
 pub fn run(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath, r: &mut Resolver) Abort!void {
     let root_name = match mname(sp, r.manifest) {
@@ -2782,6 +2828,7 @@ pub fn run(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath, r: &mut Resolve
         let (c0, c1) = push_chain(r, &[root_name], None)?
         queue.push(Request { spec: spec, requester: None, c0: c0, c1: c1 })?
     }
+    if r.fetch { queue_other_members(env, ds, sp, r, &mut queue)? }
     var i: usize = 0
     while i < queue.len() {
         let req = queue[i]
@@ -4900,13 +4947,6 @@ fn fetch_rest(
         var lock = Lock.init()
         defer lock.deinit()
         lock_of(ds, sp, g, &mut lock)?
-        if in_workspace(sp, mi) and inputs.exists(env, ds, path.as_slice()) {
-            var old = Lock.init()
-            defer old.deinit()
-            if read_lock(env, ds, path.as_slice(), &mut old)? == LockRead.Good {
-                keep_other_entries(ds, &old, &mut lock)?
-            }
-        }
         if mode == LockMode.Check {
             if not lock_unchanged(env, ds, path.as_slice(), &lock)? { g.ok = false }
         } else if mode == LockMode.Skip {
@@ -4986,6 +5026,7 @@ pub fn verify_locked_graph(
     var now = Lock.init()
     defer now.deinit()
     lock_of(ds, sp, g, &mut now)?
+    // A run from the lock (not a fetch) reaches one member's graph only: the other members' entries stay (D-2035).
     if in_workspace(sp, mi) { keep_other_entries(ds, &old, &mut now)? }
     var idx: usize = 0
     while idx < now.packages.len() {
@@ -5388,9 +5429,6 @@ pub fn fetch_here(
             var now = Lock.init()
             defer now.deinit()
             lock_of(ds, &sp, &g, &mut now)?
-            // A workspace's lock keeps the other members' entries (D-2035):
-            // report only what is written.
-            if in_workspace(&sp, m) { keep_other_entries(ds, &old, &mut now)? }
             report_moves(ds, &old, &now, old.packages.len() == 0, &mut moved)?
         }
     }
