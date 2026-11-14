@@ -29,7 +29,7 @@ tokens are re-reads).
 | Instead of | Run |
 |---|---|
 | `git status`, `git log`, `git branch`, `date`, reading the whole checklist | `./x st; ./x todo <slice or checklist path>` (your first call) |
-| `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME` (definition + body), `./x uses NAME [paths]` (uses + enclosing decl) |
+| `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME` (definition + body), `./x sig NAME` (signature and doc only), `./x hover\|def FILE:LINE` (types, where a call goes), `./x uses NAME [paths]` (uses + enclosing decl) |
 | `cat FILE`, paging with `sed -n`, `head`, `tail` | `./x outline FILE [-k PAT]` or `./x map DIR -k PAT`, then read that line range only |
 | reading `docs/spec.md`, `docs/internals.md`, `docs/decisions.md` (2 MB) | `./x doc spec <heading>`, `./x d D-NNNN`, `./x d -k PAT` |
 | a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |

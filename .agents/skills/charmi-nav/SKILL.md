@@ -2,7 +2,7 @@
 name: charmi-nav
 description: >-
   Find code, docs and design decisions in the Charmi repository with small output: `./x map`, `./x outline`,
-  `./x sym`, `./x uses`, `./x grep`, `./x changed`, `./x doc`, `./x d`, `./x todo`, `./x st`. Use BEFORE reading or grepping any file under charmc/, std/, tests/ or docs/ --
+  `./x sym`, `./x sig`, `./x hover`, `./x def`, `./x uses`, `./x grep`, `./x changed`, `./x doc`, `./x d`, `./x todo`, `./x st`. Use BEFORE reading or grepping any file under charmc/, std/, tests/ or docs/ --
   especially docs/spec.md, docs/internals.md and docs/decisions.md (2 MB), which must never be read whole or paged
   through with sed/cat.
 ---
@@ -19,6 +19,9 @@ to read next.
 | Which file does X live in | `./x map [DIR] [-k PAT]` (default `charmc/src`) | each file: lines, header summary |
 | What is in a file | `./x outline FILE [-k PAT]` | each declaration with `start-end` lines |
 | One function, type or constant | `./x sym NAME [paths...]` | the body (one definition) or the locations |
+| A function's signature and doc, not its body | `./x sig NAME [paths...]` | signature, kind, doc comment, `start-end` |
+| What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
+| What a call on a line resolves to | `./x def FILE:LINE[:WORD]` | the same, plus where each is defined |
 | Who uses a name | `./x uses NAME [paths...]` | each use with the declaration it is in |
 | A pattern, not a name | `./x grep [-i] [-F] [-w] [-l\|-c] REGEX [paths...]` | hits grouped by file with the declaration, at most 60 |
 | What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
@@ -31,6 +34,12 @@ to read next.
 
 `./x doc NAME` takes any `docs/NAME.md` (`spec`, `internals`, `std`, `backlog`, `bootstrap`, `idioms`, `lsp`,
 `style`) or a path, e.g. `./x doc docs/checklists/phase11c-defer.md`.
+
+`sig`, `hover` and `def` ask the language server (about one second; methods, `Self`, inferred types and imported
+names are resolved, which text search cannot do). Prefer `./x sig NAME` to `./x sym NAME` when you need to call
+something, not change it: most definitions are read only for their signature. If the tree does not compile or
+the compiler is older than the tree they fall back to the declaration's text and say so. Uses of a name across the
+package stay with `./x uses` (the server's package-wide references take minutes inside charmc).
 
 ## Starting a task (measured: half of an agent's tool output came before its first edit)
 
