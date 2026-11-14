@@ -119,18 +119,8 @@ run/defer_block_argument); L012 says "consumed by another `defer`" when a later 
 (reject/l012_defer_consumed_by_defer); the L010 help for a value made inside a `defer` block no longer suggests a `defer` there
 (reject/l010_defer_block_value_made_inside); `defer t.redeem` is one T038 that names `defer t.redeem()`, without the N003
 (reject/t038_defer_method_without_call); the L001 help for a parameter says "at the top of the body" (reject/l001_param_defer_help);
-std.sync is in llm.md §8.  Friction and design, not bugs (the diagnostics are right):
-- L003 at the join after a one-branch hand-off of a value a `defer` names (`if n > 0 { insert(key, ..)? }`): the message does not point
-  at the `defer` nor suggest `else { key.deinit() }` (the docs do).  Needs linearity to know which copies name the joined local.
-- One forgotten release gives one L001 per `?` exit (6 for one value in the review program); report once per value with "and N other
-  exits" (pre-existing, more visible now that the help suggests a `defer`).
-- `defer f.close()` drops `close()`'s error silently (no W001; documented in spec 4.6, llm.md §6, idioms E5).  A lint for a deferred call
-  whose result is an `E!T` of a type the program otherwise checks could follow.
-- L001 help names `defer <a call consuming env>` for `Env` (it knows `deinit` only for disposable types); a table of consuming methods
-  (`finish`, `close`, `unlock`) would name them.
-- A call-form `defer` inside a block argument of a deferred call is T038, a block-form one is accepted (D-1620 item 4).
-- `defer { r }.drop()` parses as `defer { r }` and a statement `.drop()`: L010 and a T018; a help for a `.` right after a `defer` block
-  could name `defer r.drop()`.
+std.sync is in llm.md §8.  The review friction (L003 at a one-branch hand-off, one L001 per value, consuming methods, nested
+call-form `defer`, `defer { r }.drop()`, a deferred `E!T`) was settled in w21 diag-linear (D-2710..D-2719).
 
 ### Found by the 11e reviews (2026-11-10)
 Fixed in the slice: no N001 cascade after a `let .. else` pattern of the wrong type, an N001 help for a pattern name used in the
@@ -140,15 +130,10 @@ what `else |other|` binds.  Recorded, not fixed:
 - `else |other|` binds the whole value, and a `match other` must still name the variant that matched (no narrowing), so a linear
   `Result` / enum without a consuming method needs a never-taken arm.  Fix: flow facts (11n) narrowing a value to the variants a
   failed test leaves, or binding the payload when exactly one other variant carries one; both need a design decision.
-- `let x = opt else { .. }` (a bare name: T023 with a help naming `let Some(x) = ..`) is followed by the T001s of the later uses of
-  `x` (which has type `?T`).
-- With `else |_| { .. }` on a linear scrutinee, L014's help still says `else |other|`; it could say that `|_|` drops the value.
 
 ### Found by the 11d reviews (2026-11-10)
 Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
 S007 for `is` chained with a comparison.  Recorded, not fixed:
-- A binding used in the `else` is a plain N001 "cannot find value"; a help "`x` is bound only in the then-branch of the `is` test"
-  needs the name's origin in the resolver.
 - Matching through a reference binds references (`while xs.get(i) is Some(e)`: `e: &T`), as `match` does; the T007 for `t +% e` does not
   hint `*e` (a general T007 help, not `is`).
 
@@ -199,9 +184,6 @@ consuming method on a field behind a `&mut` and the L005 help for assigning over
 - `std.mem.zero_is_valid(T)` is true for every integer kind, so a `distinct(.niche = 0)` type counts as
   zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`); it should be false for a niche-0 type (needs a
   reflection member for the niche).  The range analysis ignores niches (a precision loss, not a hole).  (D-1715)
-- T014 "type `?&Node` has no fields" after `arena.get(id).field` gives no help; it should suggest `?` (with
-  `@from(None)`) or `?? return Err(..)`.  A linear local without `defer` gives one L001 per scope exit (21 in one
-  program); collapse to one at the declaration.  (11l ergonomics review, D-1715)
 - `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
   needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
 - `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
@@ -348,8 +330,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   x.deinit() })` covers the call sites, and std's `mem.disposable` would need an `is option` comptime query.
 - **11r-2 ergonomics review (2026-11-11), deferred.**  (1) A `void` closure accepts a trailing value
   (`fn (back) { back.deinit(); 7 }` compiles; `return 7` is T001): general tail-value rule for `void` functions,
-  not the helpers'; decide with the language owner whether a non-`void` tail in a `void` body is an error.  (2) L001
-  in a `consume` / `or_else_back` closure has the generic help; it could name `x.deinit()` when the type has one.
+  not the helpers'; decide with the language owner whether a non-`void` tail in a `void` body is an error.
 - **11r ergonomics review (2026-11-11), deferred.**  (1) `ok_or` / `ok_or_else` take no hint from a `let` annotation
   (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
   capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import

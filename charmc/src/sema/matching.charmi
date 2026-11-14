@@ -391,7 +391,8 @@ pub const MatchLists = linear struct {
     /// A pattern of this `match` binds a name.
     pub binds: bool,
     /// Origin 3 (`let P = e else`, D-1640): the annotation (the value's type), the names the pattern arm binds,
-    /// and whether the `else` arm binds the other value (`else |other|`).
+    /// and whether the `else` arm binds the other value (`else |other|`).  Origin 2 (an `is` test in a condition):
+    /// `let_names` holds the names the pattern arm binds, hidden from the `else` arm (D-2714).
     pub let_ann: ?TypeId,
     pub let_names: List(PatEntry),
     pub else_binds: bool,
@@ -511,18 +512,39 @@ pub fn check_let_else(
     r
 }
 
+/// The names the pattern arm of an `is` test in a condition binds (origin 2), into `ls.let_names`: an N001 for one
+/// of them in the `else` branch says it is bound only in the then-branch (D-2714).
+fn keep_test_names(bc: &BodyChecker, first: ?pattern.EntryRange, ls: &mut MatchLists) Abort!void {
+    ls.let_names.clear()
+    let r = first ?? return Ok()
+    var i = r.start
+    while i < r.start +% r.len {
+        ls.let_names.push(*bc.pat_entries.get(i as usize)?)?
+        i = i +% 1
+    }
+    Ok()
+}
+
 /// The value of a `let .. else` pattern arm (D-1640): the names the first alternative bound, as a tuple.
 fn let_else_value(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     first: ?pattern.EntryRange,
     sp: Span,
+    mty: TypeId,
     ls: &mut MatchLists,
 ) Abort!ExprId {
     ls.let_names.clear()
     let r = first ?? return expr.err_expr(ck, sp)
     for p in ls.hpats.as_slice() {
         if pattern_has_error(&ck.hir, Some(p))? { return expr.err_expr(ck, sp) }  // no N001 cascade later
+        if r.len > 0 and
+            pat_irrefutable(ck, p) and
+            (types.is_option(&ck.ts, mty) or types.is_result(&ck.ts, mty)) {
+            // `let x = opt else { .. }` is T023 (its help names `let Some(x) = ..`); the names are then errors,
+            // not the option, so later uses of `x` are not T001s too (11e review, D-2716).
+            return expr.err_expr(ck, sp)
+        }
     }
     var i = r.start
     while i < r.start +% r.len {
@@ -786,13 +808,19 @@ fn match_arms(
             }
             first_bound = reuse
         }
+        if ls.origin == 2 and arm_ix == 0 { keep_test_names(bc, first_bound, ls)? }
         let dead_arm = target_k >= 0 and not arm_matches(&ck.hir, ls.hpats.as_slice(), target_k)
         if dead_arm { bc.v.dead_foreign = bc.v.dead_foreign +% 1 }
         var body: ExprId = 0
+        // The `_` arm of an `is` test is the `else` branch: the pattern's names are not bound there (D-2714).
+        let hidden_mark = bc.is_test_hidden.len()
+        if ls.origin == 2 and arm_ix > 0 {
+            for pe in ls.let_names.as_slice() { bc.is_test_hidden.push(pe.name)? }
+        }
         if ls.origin == 3 {
             // `let P = e else { .. }` (D-1640): the pattern arm's value is the names it bound.
             if arm_ix == 0 {
-                body = let_else_value(ck, bc, first_bound, pat_span, ls)?
+                body = let_else_value(ck, bc, first_bound, pat_span, mty, ls)?
                 let bt = ps.ety(ck, body)
                 if is_err(bt) { arm_err = true } else { found = Some(bt) }
             } else {
@@ -859,6 +887,7 @@ fn match_arms(
                 },
             }
         }
+        bc.is_test_hidden.truncate(hidden_mark)
         if dead_arm { bc.v.dead_foreign = bc.v.dead_foreign -% 1 }
         ps.pop_scope(bc, saved_scope)
         arm_ix = arm_ix +% 1
@@ -1110,6 +1139,15 @@ fn pat_irrefutable(ck: &Checker, p0: PatId) bool {
 
 /// L014 (D-1630): an `if e is PAT(x)` that binds consumes the linear `e`, and the `else` path would drop a variant
 /// the pattern does not name when that variant carries a linear payload.
+/// Whether a `let .. else` names the other value `|_|` (the `else` arm's pattern is the `_`, not the `else` keyword):
+/// the L014 help says that `_` drops it (11e review, D-2713).
+fn else_drops_with_wildcard(ck: &Checker, ls: &MatchLists) bool {
+    match ls.pat_spans.get(ls.pat_spans.len() -% 1) {
+        Some(sp) => ps.source_text(&ck.ds, *sp) == "_",
+        None => false,
+    }
+}
+
 fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLists) Abort!void {
     let n = ck.ts.enum_variant_count(mty)
     if n == 0 and ls.origin == 3 and is_linear_ty(ck, mty) {
@@ -1132,7 +1170,11 @@ fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLis
         let msg = state.take(ck)?
         let l = ck.ds.text("the `else` path drops it")?
         let h = ck.ds.text(
-            "name the other value and consume it: `else |other| { .. }`, or use `match` to handle every case",
+            if else_drops_with_wildcard(ck, ls) {
+                "`|_|` drops the other value without consuming it: name it and consume it, `else |other| { .. }`, or use `match` to handle every case"
+            } else {
+                "name the other value and consume it: `else |other| { .. }`, or use `match` to handle every case"
+            },
         )?
         return ps.error(ck, "L014", msg, sp, l, Some(h))
     }
@@ -1217,10 +1259,15 @@ fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLis
     let msg = state.take(ck)?
     let l = ck.ds.text("the `else` path drops it")?
     if let_else {
-        state.say(
-            ck,
-            "name the other value and consume it: `else |other| { .. }`, or use `match` to handle every variant",
-        )?
+        if else_drops_with_wildcard(ck, ls) {
+            state.say(
+                ck,
+                "`|_|` drops the other value without consuming it: name it and consume it, ",
+            )?
+        } else {
+            state.say(ck, "name the other value and consume it: ")?
+        }
+        state.say(ck, "`else |other| { .. }`, or use `match` to handle every variant")?
     } else {
         state.say(ck, "use `match` to handle every variant, or test a reference: `if &")?
         state.say_source(ck, ssp)?
