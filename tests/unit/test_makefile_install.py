@@ -15,7 +15,7 @@ TIMEOUT = 60
 @unittest.skipUnless(shutil.which("make"), "make is not installed")
 class MakefileInstallTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.prefix = tempfile.mkdtemp(prefix="charmi-make-install-")
+        self.prefix = tempfile.mkdtemp(prefix="charmi make install ")  # spaces: every path is quoted
         self.addCleanup(shutil.rmtree, self.prefix, True)
         self.bin = os.path.join(self.prefix, "bin")
 

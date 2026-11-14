@@ -79,14 +79,14 @@ install-compiler: compiler ## Link charmi/charmc into $(PREFIX)/bin (std is foun
 
 # The links alone (no build).  A file there that is not a link is the user's: never replaced.
 link-compiler:
-	mkdir -p $(PREFIX)/bin
+	mkdir -p "$(PREFIX)/bin"
 	@for n in $(LINKED); do \
 		if [ -e "$(PREFIX)/bin/$$n" ] && [ ! -L "$(PREFIX)/bin/$$n" ]; then \
 			echo "error: $(PREFIX)/bin/$$n is a file, not a link: not replacing it (move it away, or set PREFIX)"; exit 1; \
 		fi; \
 	done
-	@for n in $(LINKED); do ln -sfn $(BIN)/$$n $(PREFIX)/bin/$$n; done
-	@echo "installed: $(PREFIX)/bin/charmi -> $$(readlink $(BIN)/charmi)"
+	@for n in $(LINKED); do ln -sfn "$(BIN)/$$n" "$(PREFIX)/bin/$$n"; done
+	@echo "installed: $(PREFIX)/bin/charmi -> $$(readlink "$(BIN)/charmi")"
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "note: add $(PREFIX)/bin to your PATH";; esac
 
 install-vscode: vscode ## Install the .vsix into VS Code (skips with a note if `code` is not on PATH)

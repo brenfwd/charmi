@@ -1099,11 +1099,23 @@ class Phase12gFeatureTests(MvsCase):
         self.assertIn("= help: give a new or empty directory", r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(app, "src", "main.charmi")))
         self.assertFalse(os.path.exists(os.path.join(app, "src", "lib")))
-        # An existing empty directory is fine.
+        # An existing directory that is empty but for dot files is fine.
         os.makedirs(os.path.join(app, "empty"))
+        with open(os.path.join(app, "empty", ".gitkeep"), "w", encoding="utf-8"):
+            pass
         r = self.charmi("vendor", "empty", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isdir(os.path.join(app, "empty", "lib")))
+        # A directory in a vendor directory that charmi-vendor.txt does not list is never replaced.
+        os.makedirs(os.path.join(app, "third", "lib"))
+        with open(os.path.join(app, "third", "lib", "mine.txt"), "w", encoding="utf-8") as f:
+            f.write("mine\n")
+        with open(os.path.join(app, "third", "charmi-vendor.txt"), "w", encoding="utf-8") as f:
+            f.write("# charmi-vendor 1\n")
+        r = self.charmi("vendor", "third", cwd=app)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("is in the way: it is not a package charmi-vendor.txt lists", r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(app, "third", "lib", "mine.txt")))
 
     def test_a_lock_package_name_cannot_leave_the_vendor_directory(self) -> None:
         self.package("lib", {"v1.0.0": {}})
@@ -1113,13 +1125,14 @@ class Phase12gFeatureTests(MvsCase):
         lock = os.path.join(app, "charmi.lock")
         text = self.read(lock)
         self.assertIn('name = "lib"', text)
-        with open(lock, "w", encoding="utf-8") as f:
-            f.write(text.replace('name = "lib"', 'name = "../../escaped"'))
-        for args in (("vendor", "--offline", "--locked"), ("check",)):
-            r = self.charmi(*args, cwd=app)
-            self.assertEqual(r.returncode, 1, (args, r.stderr))
-            self.assertIn("error[D009]", r.stderr)
-            self.assertIn("has the name `../../escaped`, which is not a package name", r.stderr)
+        for bad in ("../../escaped", ".git", "charmi-vendor.txt", "a b"):
+            with open(lock, "w", encoding="utf-8") as f:
+                f.write(text.replace('name = "lib"', f'name = "{bad}"'))
+            for args in (("vendor", "--offline", "--locked"), ("check",)):
+                r = self.charmi(*args, cwd=app)
+                self.assertEqual(r.returncode, 1, (bad, args, r.stderr))
+                self.assertIn("error[D009]", r.stderr)
+                self.assertIn(f"has the name `{bad}`, which is not a package name", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.work, "escaped")))
         self.assertTrue(os.path.isdir(os.path.join(app, "vendor", "lib")))
 
