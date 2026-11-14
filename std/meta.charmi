@@ -3,6 +3,7 @@
 // (phase 5a, decisions D-217) read the code these make as text at run time,
 // through `comptime { ... .to_text() }`.
 
+import std.mem
 import std.testing
 
 /// Makes one literal token from a comptime value: an integer in decimal
@@ -50,6 +51,65 @@ pub fn tag_name(comptime E: type, e: &E) []u8 {
     ""
 }
 
+/// Consumes a linear struct `self` and releases every linear field in reverse
+/// declaration order (`deinit()` first, else `close()`, handling `?T` and
+/// `[N]T` elements; free and borrowed fields are skipped).  Intended as the
+/// one-line body of `pub fn deinit(self: Self) void` when reverse declaration
+/// order is right (phase 11aa item 3).
+pub fn release_fields(comptime args: ..Ast(.Expr)) Tokens {
+    comptime if args.len != 1 {
+        @compile_error("std.meta.release_fields(self) takes one argument")
+    }
+    let x = args[0]
+    quote {
+        {
+            let _rf_v = $x
+            release_fields_of(@type_of(_rf_v), _rf_v)
+        }
+    }
+}
+
+fn release_value(comptime T: type, val: T) void {
+    comptime if not T.linear {
+        return
+    } else if T.kind_of == .Enum and (T.name.len > 0 and T.name[0] == 63) {
+        if val is Some(inner) {
+            release_value(T.variants[0].payload, inner)
+        }
+    } else if T.kind_of == .Array {
+        for el in val {
+            release_value(T.child, el)
+        }
+    } else if T.has("deinit") {
+        val.deinit()
+    } else if T.has("close") {
+        val.close()
+    } else {
+        @compile_error("std.meta.release_fields: field type has no deinit() or close() method")
+    }
+}
+
+fn read_and_release_field(comptime F: type, r: &F) void {
+    let fv = unsafe { (r as *F).read() }
+    release_value(F, fv)
+}
+
+/// Reflection helper behind `std.meta.release_fields(self)`.
+pub fn release_fields_of(comptime T: type, val: T) void {
+    comptime if T.kind_of != .Struct {
+        @compile_error("std.meta.release_fields(self) requires a struct value")
+    }
+    comptime for (idx, _) in T.fields.enumerate() {
+        comptime if T.fields[T.fields.len -% 1 -% idx].ty.linear {
+            read_and_release_field(
+                T.fields[T.fields.len -% 1 -% idx].ty,
+                &@field(val, T.fields[T.fields.len -% 1 -% idx].name),
+            )
+        }
+    }
+    unsafe { mem.leak(T, val) }
+}
+
 test "assert" {
     comptime { assert(u8.size == 1) }
     comptime { assert(not u8.linear) }
@@ -83,4 +143,60 @@ test "tag_name" {
     testing.expect_eq([]u8, "Dot", tag_name(Shape, &Shape.Dot))?
     testing.expect_eq([]u8, "Circle", tag_name(Shape, &Shape.Circle(3)))?
     testing.expect_eq([]u8, "Rect", tag_name(Shape, &Shape.Rect(1, 2)))?
+}
+
+const RfLog = struct {
+    buf: [4]u32,
+    len: usize,
+    pub fn push(self: &mut Self, v: u32) void {
+        if self.len < 4 {
+            self.buf[self.len] = v
+            self.len = self.len +% 1
+        }
+    }
+}
+
+const RfConn = linear struct {
+    id: u32,
+    log: *mut RfLog,
+    pub fn close(self: Self) void {
+        let RfConn { id, log } = self
+        unsafe { (*log).push(id) }
+    }
+}
+
+const RfBuf = linear struct {
+    id: u32,
+    log: *mut RfLog,
+    pub fn deinit(self: Self) void {
+        let RfBuf { id, log } = self
+        unsafe { (*log).push(id) }
+    }
+}
+
+const RfPair = linear struct {
+    tag: u32,
+    first: RfConn,
+    opt: ?RfBuf,
+    arr: [2]RfBuf,
+    pub fn deinit(self: Self) void {
+        release_fields(self)
+    }
+}
+
+test "release_fields releases in reverse declaration order" {
+    var order = RfLog { buf: [0u32, 0, 0, 0], len: 0 }
+    let lp = &mut order as *mut RfLog
+    let p = RfPair {
+        tag: 7,
+        first: RfConn { id: 1, log: lp },
+        opt: Some(RfBuf { id: 2, log: lp }),
+        arr: [RfBuf { id: 3, log: lp }, RfBuf { id: 4, log: lp }],
+    }
+    p.deinit()
+    testing.expect_eq(usize, 4, order.len)?
+    testing.expect_eq(u32, 3, order.buf[0])?
+    testing.expect_eq(u32, 4, order.buf[1])?
+    testing.expect_eq(u32, 2, order.buf[2])?
+    testing.expect_eq(u32, 1, order.buf[3])?
 }

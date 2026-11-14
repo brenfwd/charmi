@@ -1600,6 +1600,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [x] 11x. Closures and inference: closure parameter and result types from the expected `fn` type, an optional empty capture list, inferred error sets for closures, and a comptime type parameter inferred from a `T` / `&T` argument.
 - [x] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.
 - [x] 11z. Network demos on `std.wire` and `std.pipe`: minimal HTTP/1.1, WebSocket and DNS servers and a port of the protobuf example, proving the two modules fit protocols other than Minecraft's.
+- [x] 11aa. Language-server quick fixes and code generation (`docs/checklists/phase11aa-lsp-fixes-codegen.md`, D-1860..D-1867, D-2275..D-2279, D-2286, D-2360..D-2364, D-2500..D-2503): structured diagnostic fixes (`--error-format=json`), `charmc fix` / `charmi fix` (`--dry-run`) across files, packages and workspaces, linearity and borrow quick fixes (`defer`, `errdefer`, release before exit, `?T`, tuple patterns, duplicate/borrowed release removal, borrow/clone), recursive and fallible `Generate deinit` (`std.meta.release_fields`, containers, enums with tuple payloads), interface/match/struct/import/wire/format/hash generators, Phase 11 idiom refactors (`if .. is`, `let .. else`, `?` with `@from`, `==`), and changed-range formatting.
 
 ### Phase 12: The build tool
 

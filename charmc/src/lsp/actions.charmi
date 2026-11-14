@@ -17,6 +17,8 @@ import diagnostics.NONE
 import diagnostics.Severity
 import diagnostics.Span
 import diagnostics.Text
+import driver
+import fmt
 import fmt.cli
 import fmt.diff
 import fmt.lex_and_parse
@@ -40,10 +42,12 @@ import resolve
 import std.collections.List
 import std.env.Env
 import std.hash.fxhash.FxHasher
+import std.heap
 import std.json
 import std.json.JsonRef
 import std.mem
 import types
+import workspace
 
 fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
@@ -102,7 +106,7 @@ const RBRACE: u8 = 125
 /// At most this many actions are checked per request (each check is one
 /// analysis of the document, D-1862), in document order; the rest are not
 /// offered.  A verdict the server remembers (D-1863) costs no check.
-const MAX_CHECKED: usize = 4
+const MAX_CHECKED: usize = 8
 
 /// The server remembers at most this many verdicts; a full list starts again.
 const MAX_VERDICTS: usize = 64
@@ -138,6 +142,7 @@ const Action = struct {
     diag: u32,
     preferred: bool,
     placeholders: bool,
+    maybe_incorrect: bool,
 }
 
 /// The actions of one request, built before any is checked.
@@ -165,7 +170,7 @@ const Actions = linear struct {
 
     /// Starts an action titled `title` (its edits follow with `edit`).
     fn begin(self: &mut Self, kind: ActionKind, title: []u8, diag: u32) Abort!void {
-        self.begin_with(kind, title, diag, false)
+        self.begin_full(kind, title, diag, false, false)
     }
 
     /// `begin` for an action that writes placeholders (D-1864).
@@ -175,6 +180,22 @@ const Actions = linear struct {
         title: []u8,
         diag: u32,
         placeholders: bool,
+    ) Abort!void {
+        self.begin_full(kind, title, diag, placeholders, false)
+    }
+
+    /// `begin` for a heuristic / non-batch-safe fix (`MaybeIncorrect`).
+    fn begin_maybe(self: &mut Self, kind: ActionKind, title: []u8, diag: u32) Abort!void {
+        self.begin_full(kind, title, diag, false, true)
+    }
+
+    fn begin_full(
+        self: &mut Self,
+        kind: ActionKind,
+        title: []u8,
+        diag: u32,
+        placeholders: bool,
+        maybe_incorrect: bool,
     ) Abort!void {
         let from = self.buf.len()
         add(&mut self.buf, title)?
@@ -187,6 +208,7 @@ const Actions = linear struct {
             diag: diag,
             preferred: false,
             placeholders: placeholders,
+            maybe_incorrect: maybe_incorrect,
         }
         Ok(self.acts.push(a)?)
     }
@@ -274,6 +296,15 @@ fn first_on_line(text: []u8, off: u32) bool {
 // ---------------------------------------------------------------------------
 // Types and their release methods
 
+/// `s` without leading or trailing whitespace.
+fn trim_ws(s: []u8) []u8 {
+    var a: usize = 0
+    while a < s.len and is_blank(byte(s, a)) { a = a +% 1 }
+    var b = s.len
+    while b > a and is_blank(byte(s, b -% 1)) { b = b -% 1 }
+    s.slice(a, b) ?? ""
+}
+
 /// The struct or enum def named `name` in the document (NONE: none).
 fn type_def_named(ix: &Index, name: []u8) u32 {
     var d: u32 = 0
@@ -288,14 +319,82 @@ fn type_def_named(ix: &Index, name: []u8) u32 {
     NONE
 }
 
-/// The def of the type of value def `d`: sema's link, else the type's name
-/// as written (`T`, `?T`) looked up in the document.
+/// Struct or enum def named `raw` (in the document first, else imported; strips module prefix).
+fn type_def_named_any(ix: &Index, raw: []u8) u32 {
+    var w = trim_ws(raw)
+    var k = w.len
+    while k > 0 {
+        k = k -% 1
+        if byte(w, k) == DOT {
+            w = w.slice(k +% 1, w.len) ?? w
+            break
+        }
+    }
+    if w.len == 0 { return NONE }
+    let own = type_def_named(ix, w)
+    if own != NONE { return own }
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if (x.kind == index.K_STRUCT or x.kind == index.K_ENUM) and eq(ix.name(d), w) {
+            return d
+        }
+        d = d +% 1
+    }
+    NONE
+}
+
+/// Whether `d`'s type is `?T` (sema Option or `?` type annotation).
+fn is_option_local(an: &Analysis, ix: &Index, d: u32) bool {
+    let x = *(ix.def(d) ?? return false)
+    if x.hir_ty is Some(ty) and &an.res.sema is Some(sp) and types.is_option(&sp.ts, ty) {
+        return true
+    }
+    let w = trim_ws(node_src(an, x.type_node))
+    w.len > 0 and byte(w, 0) == QUESTION
+}
+
+/// Payload type def of `?T` local `d` (NONE: none).
+fn option_payload_def(an: &Analysis, ix: &Index, d: u32) u32 {
+    let x = *(ix.def(d) ?? return NONE)
+    if x.hir_ty is Some(ty) and &an.res.sema is Some(sp) {
+        let ts = &sp.ts
+        if types.is_option(ts, ty) and ts.enum_of(ty) is Some(ei) {
+            for v in ei.variants.as_slice() {
+                if v.payload is Some(p) {
+                    let full = match ts.struct_of(p) {
+                        Some(si) => ts.text(si.name),
+                        None => match ts.enum_of(p) {
+                            Some(ei2) => ts.text(ei2.name),
+                            None => "",
+                        },
+                    }
+                    if full.len > 0 {
+                        var end: usize = 0
+                        while end < full.len and byte(full, end) != LPAREN { end = end +% 1 }
+                        let found = type_def_named_any(ix, full.slice(0, end) ?? full)
+                        if found != NONE { return found }
+                    }
+                }
+            }
+        }
+    }
+    var w = trim_ws(node_src(an, x.type_node))
+    if w.len > 0 and byte(w, 0) == QUESTION {
+        return type_def_named_any(ix, w.slice(1, w.len) ?? "")
+    }
+    NONE
+}
+
+/// The def of the type of value def `d`: sema's link, else `?T` payload or
+/// type name looked up in the document/imports.
 fn value_type_def(an: &Analysis, ix: &Index, d: u32) u32 {
     let x = *(ix.def(d) ?? return NONE)
     if x.ty_def != NONE { return x.ty_def }
-    var w = node_src(an, x.type_node)
-    if w.len > 0 and byte(w, 0) == QUESTION { w = w.slice(1, w.len) ?? "" }
-    type_def_named(ix, w)
+    let opt = option_payload_def(an, ix, d)
+    if opt != NONE { return opt }
+    var w = trim_ws(node_src(an, x.type_node))
+    if w.len > 0 and byte(w, 0) == QUESTION { w = trim_ws(w.slice(1, w.len) ?? "") }
+    type_def_named_any(ix, w)
 }
 
 /// Whether method def `m` releases its receiver: `fn name(self: Self) void`
@@ -437,37 +536,153 @@ fn add_pending(types: &mut List(u32), t: u32) Abort!void {
     Ok(types.push(t)?)
 }
 
+const ReleaseInfo = struct {
+    ok: bool,
+    fallible: bool,
+}
+
+/// Whether `w` (a type source slice) is known linear in `an`/`ix`.
+fn type_src_is_linear(an: &Analysis, ix: &Index, raw: []u8) Abort!bool {
+    var w = trim_ws(raw)
+    while w.len > 0 {
+        if byte(w, 0) == QUESTION {
+            w = trim_ws(w.slice(1, w.len) ?? "")
+        } else if w.len > 1 and byte(w, 0) == LBRACKET and byte(w, 1) != RBRACKET {
+            let close = mem.index_of(u8, w, RBRACKET) ?? return Ok(false)
+            w = trim_ws(w.slice(close +% 1, w.len) ?? "")
+        } else {
+            break
+        }
+    }
+    if w.len == 0 { return Ok(false) }
+    if drained_element(w).len > 0 or map_comma(w) > 0 or mem.starts_with(u8, w, "Set(") {
+        return Ok(true)
+    }
+    let td = type_def_named_any(ix, w)
+    if td == NONE { return Ok(false) }
+    if own_linear_type(an, ix, td) { return Ok(true) }
+    var rel = List(u32).init(ix.pool.alloc)
+    defer rel.deinit()
+    release_methods(an, ix, td, true, &mut rel)?
+    if rel.len() > 0 { return Ok(true) }
+    var fs = List(u32).init(ix.pool.alloc)
+    defer fs.deinit()
+    members_by_kind(ix, td, index.K_FIELD, &mut fs)?
+    for f in fs.as_slice() { if is_linear_member(ix, f) { return Ok(true) } }
+    var vs = List(u32).init(ix.pool.alloc)
+    defer vs.deinit()
+    members_by_kind(ix, td, index.K_VARIANT, &mut vs)?
+    for v in vs.as_slice() { if is_linear_member(ix, v) { return Ok(true) } }
+    Ok(false)
+}
+
+@recursive(max_depth = 16)
+fn value_src_release_fallible(an: &Analysis, ix: &Index, raw: []u8, depth: u32) Abort!bool {
+    if depth >= 8 { return Ok(false) }
+    let w = trim_ws(raw)
+    if w.len == 0 { return Ok(false) }
+    if byte(w, 0) == QUESTION {
+        return value_src_release_fallible(an, ix, w.slice(1, w.len) ?? "", depth +% 1)
+    }
+    if w.len > 1 and byte(w, 0) == LBRACKET and byte(w, 1) != RBRACKET {
+        let close = mem.index_of(u8, w, RBRACKET) ?? return Ok(false)
+        return value_src_release_fallible(an, ix, w.slice(close +% 1, w.len) ?? "", depth +% 1)
+    }
+    let mv = map_value(w)
+    if mv.len > 0 { return value_src_release_fallible(an, ix, mv, depth +% 1) }
+    let el = drained_element(w)
+    if el.len > 0 { return value_src_release_fallible(an, ix, el, depth +% 1) }
+    let td = type_def_named_any(ix, w)
+    if td == NONE { return Ok(false) }
+    var rel = List(u32).init(ix.pool.alloc)
+    defer rel.deinit()
+    release_methods(an, ix, td, false, &mut rel)?
+    if rel.len() > 0 { return Ok(false) }
+    if needs_deinit(an, ix, td)? { return type_deinit_fallible(an, ix, td, depth +% 1) }
+    release_methods(an, ix, td, true, &mut rel)?
+    Ok(rel.len() > 0)
+}
+
+@recursive(max_depth = 16)
+fn type_deinit_fallible(an: &Analysis, ix: &Index, t: u32, depth: u32) Abort!bool {
+    if t == NONE or depth >= 8 { return Ok(false) }
+    let x = *(ix.def(t) ?? return Ok(false))
+    if x.kind == index.K_ENUM {
+        var vs = List(u32).init(ix.pool.alloc)
+        defer vs.deinit()
+        members_by_kind(ix, t, index.K_VARIANT, &mut vs)?
+        for v in vs.as_slice() {
+            if not is_linear_member(ix, v) { continue }
+            let vx = *(ix.def(v) ?? continue)
+            if opt_node(vx.type_node) is Some(pn) and
+                an.res.ast.get(pn) is Some(pnode) and
+                pnode.kind is Kind.Tuple(tup) {
+                for en in an.res.ast.list(tup.elems) {
+                    let ew = node_id_src(an, en)
+                    if type_src_is_linear(an, ix, ew)? and
+                        value_src_release_fallible(an, ix, ew, depth +% 1)? {
+                        return Ok(true)
+                    }
+                }
+            } else {
+                let w = node_src(an, vx.type_node)
+                if w.len > 0 and value_src_release_fallible(an, ix, w, depth +% 1)? {
+                    return Ok(true)
+                }
+            }
+        }
+        return Ok(false)
+    }
+    var fs = List(u32).init(ix.pool.alloc)
+    defer fs.deinit()
+    members_by_kind(ix, t, index.K_FIELD, &mut fs)?
+    for f in fs.as_slice() {
+        if not is_linear_member(ix, f) { continue }
+        let w = match ix.def(f) { Some(fx) => node_src(an, fx.type_node), None => "" }
+        if value_src_release_fallible(an, ix, w, depth +% 1)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
 /// Appends the release method name for a value of the type written `w` (a
 /// name); false when it has none.  A type the document does not declare (a
 /// std type, a generic instance) gets `deinit`, which the check confirms; a
 /// linear type of the document without one gets a generated one (`pending`).
-fn put_release(
+fn put_release_info(
     an: &Analysis,
     ix: &Index,
     w: []u8,
     pending: &mut List(u32),
     out: &mut List(u8),
-) Abort!bool {
-    let td = type_def_named(ix, w)
+) Abort!ReleaseInfo {
+    let td = type_def_named_any(ix, w)
     if td == NONE {
         add(out, "deinit")?
-        return Ok(true)
+        return Ok(ReleaseInfo { ok: true, fallible: false })
     }
     var rel = List(u32).init(out.alloc)
     errdefer rel.deinit()
     release_methods(an, ix, td, false, &mut rel)?
-    var ok = true
+    var info = ReleaseInfo { ok: true, fallible: false }
     match rel.get(0) {
         Some(m) => add(out, ix.name(*m))?,
         None => if needs_deinit(an, ix, td)? {
             add_pending(pending, td)?
             add(out, "deinit")?
+            info.fallible = type_deinit_fallible(an, ix, td, 0)?
         } else {
-            ok = false
+            release_methods(an, ix, td, true, &mut rel)?
+            match rel.get(0) {
+                Some(m) => {
+                    add(out, ix.name(*m))?
+                    info.fallible = true
+                },
+                None => { info.ok = false },
+            }
         },
     }
     rel.deinit()
-    Ok(ok)
+    Ok(info)
 }
 
 /// The containers whose elements `deinit` releases only when disposable,
@@ -556,59 +771,80 @@ fn disposable(ix: &Index, t: u32) Abort!bool {
     Ok(yes)
 }
 
-/// The release of the value bound to `name`, of the type written `w`, as one
-/// line into `out` (D-1861): `?T` when present, an array element by element,
-/// a container of non-disposable values of the document drained, else the
-/// type's release method.  False when no release is known.
-fn put_value_release(
+/// Emits one release line for `name` (of type `w`), tracking any fallible
+/// call bindings in `err_ids` so every value is released before propagating.
+fn put_value_release_mode(
     an: &Analysis,
     ix: &Index,
     name: []u8,
-    w: []u8,
+    raw_w: []u8,
     indent: []u8,
     pending: &mut List(u32),
+    err_ids: &mut List(u32),
+    next_err: &mut u32,
     out: &mut List(u8),
 ) Abort!bool {
+    let w = trim_ws(raw_w)
     var call = List(u8).init(out.alloc)
     errdefer call.deinit()
     var ok = true
     let elem = drained_element(w)
-    let elem_def = if elem.len > 0 { type_def_named(ix, elem) } else { NONE }
+    let elem_def = if elem.len > 0 { type_def_named_any(ix, elem) } else { NONE }
     let val = map_value(w)
-    let val_def = if val.len > 0 { type_def_named(ix, val) } else { NONE }
+    let val_def = if val.len > 0 { type_def_named_any(ix, val) } else { NONE }
     if w.len > 0 and byte(w, 0) == QUESTION {
         add(&mut call, "if ")?
         add(&mut call, name)?
         add(&mut call, " is Some(v) { v.")?
-        ok = put_release(an, ix, w.slice(1, w.len) ?? "", pending, &mut call)?
-        add(&mut call, "() }")?
+        let ri = put_release_info(an, ix, w.slice(1, w.len) ?? "", pending, &mut call)?
+        ok = ri.ok
+        add(&mut call, if ri.fallible { "()? }" } else { "() }" })?
     } else if w.len > 1 and byte(w, 0) == LBRACKET and byte(w, 1) != RBRACKET {
         // `[N]T`: each element.
         let close = mem.index_of(u8, w, RBRACKET) ?? 0
         add(&mut call, "for x in ")?
         add(&mut call, name)?
         add(&mut call, " { x.")?
-        ok = put_release(an, ix, w.slice(close +% 1, w.len) ?? "", pending, &mut call)?
-        add(&mut call, "() }")?
+        let ri = put_release_info(an, ix, w.slice(close +% 1, w.len) ?? "", pending, &mut call)?
+        ok = ri.ok
+        add(&mut call, if ri.fallible { "()? }" } else { "() }" })?
     } else if val_def != NONE and not disposable(ix, val_def)? {
         // A `Map` of linear values: drain it, release each value, free the marker.
         add(&mut call, "for (_, v) in ")?
         add(&mut call, name)?
         add(&mut call, ".drain() { v.")?
-        ok = put_release(an, ix, val, pending, &mut call)?
-        add(&mut call, "() } |> _.free_empty()")?
+        let ri = put_release_info(an, ix, val, pending, &mut call)?
+        ok = ri.ok
+        add(
+            &mut call,
+            if ri.fallible { "()? } |> _.free_empty()" } else { "() } |> _.free_empty()" },
+        )?
     } else if elem_def != NONE and not disposable(ix, elem_def)? {
         add(&mut call, name)?
         add(&mut call, ".drain_each(")?
         add(&mut call, elem)?
         add(&mut call, ".")?
-        ok = put_release(an, ix, elem, pending, &mut call)?
+        let ri = put_release_info(an, ix, elem, pending, &mut call)?
+        ok = ri.ok and not ri.fallible
         add(&mut call, ").free_empty()")?
     } else {
+        var rname = List(u8).init(out.alloc)
+        errdefer rname.deinit()
+        let ri = put_release_info(an, ix, w, pending, &mut rname)?
+        ok = ri.ok
+        if ri.fallible {
+            let eid = *next_err
+            *next_err = eid +% 1
+            err_ids.push(eid)?
+            add(&mut call, "let _r")?
+            jsonrpc.put_u64(&mut call, eid as u64)?
+            add(&mut call, " = ")?
+        }
         add(&mut call, name)?
         add(&mut call, ".")?
-        ok = put_release(an, ix, w, pending, &mut call)?
+        add(&mut call, rname.as_slice())?
         add(&mut call, "()")?
+        rname.deinit()
     }
     if ok {
         add(out, indent)?
@@ -619,6 +855,17 @@ fn put_value_release(
     Ok(ok)
 }
 
+fn emit_err_checks_and_ok(indent: []u8, err_ids: []u32, out: &mut List(u8)) Abort!void {
+    for eid in err_ids {
+        add(out, indent)?
+        add(out, "_r")?
+        jsonrpc.put_u64(out, eid as u64)?
+        add(out, "?\n")?
+    }
+    add(out, indent)?
+    add(out, "Ok()\n")
+}
+
 /// The body of a struct's generated `deinit`: one destructuring of `self`
 /// (free and `&` fields bound to `_`), then the linear fields' releases in
 /// reverse declaration order.
@@ -627,6 +874,7 @@ fn struct_deinit_body(
     ix: &Index,
     t: u32,
     inner: []u8,
+    fallible: bool,
     pending: &mut List(u32),
     body: &mut List(u8),
 ) Abort!bool {
@@ -646,6 +894,9 @@ fn struct_deinit_body(
     }
     add(body, " } = self\n")?
     var ok = true
+    var err_ids = List(u32).init(body.alloc)
+    errdefer err_ids.deinit()
+    var next_err: u32 = 0
     var k = fs.len()
     while k > 0 {
         k = k - 1
@@ -655,20 +906,106 @@ fn struct_deinit_body(
         let key_def = if map_key(w).len > 0 { type_def_named(ix, map_key(w)) } else { NONE }
         if key_def != NONE and own_linear_type(an, ix, key_def) { ok = false }
         if not is_linear_member(ix, f) { continue }
-        if not put_value_release(an, ix, ix.name(f), w, inner, pending, body)? { ok = false }
+        if not put_value_release_mode(
+            an,
+            ix,
+            ix.name(f),
+            w,
+            inner,
+            pending,
+            &mut err_ids,
+            &mut next_err,
+            body,
+        )? {
+            ok = false
+        }
     }
+    if ok and fallible { emit_err_checks_and_ok(inner, err_ids.as_slice(), body)? }
+    err_ids.deinit()
     fs.deinit()
     Ok(ok)
 }
 
+/// Emits one `let` / match arm body for a multi-element tuple payload `tup` in
+/// an enum variant, releasing all linear elements in reverse order.
+fn emit_enum_tuple_arm(
+    an: &Analysis,
+    ix: &Index,
+    elems: []ast.NodeId,
+    inner: []u8,
+    fallible: bool,
+    pending: &mut List(u32),
+    body: &mut List(u8),
+) Abort!bool {
+    var lin = List(bool).init(body.alloc)
+    errdefer lin.deinit()
+    var ok = true
+    add(body, "(")?
+    var j: usize = 0
+    while j < elems.len {
+        if j > 0 { add(body, ", ")? }
+        let ew = trim_ws(node_id_src(an, *(elems.get(j) ?? break)))
+        let is_lin = type_src_is_linear(an, ix, ew)?
+        lin.push(is_lin)?
+        if is_lin {
+            add(body, "x")?
+            jsonrpc.put_u64(body, j as u64)?
+        } else {
+            add(body, "_")?
+        }
+        j = j +% 1
+    }
+    add(body, ") => {\n")?
+    var arm_ind = List(u8).init(body.alloc)
+    errdefer arm_ind.deinit()
+    add(&mut arm_ind, inner)?
+    add(&mut arm_ind, "    ")?
+    var err_ids = List(u32).init(body.alloc)
+    errdefer err_ids.deinit()
+    var next_err: u32 = 0
+    var bind = List(u8).init(body.alloc)
+    errdefer bind.deinit()
+    j = elems.len
+    while j > 0 {
+        j = j -% 1
+        if not *(lin.get(j) ?? &false) { continue }
+        let ew = node_id_src(an, *(elems.get(j) ?? break))
+        bind.clear()
+        add(&mut bind, "x")?
+        jsonrpc.put_u64(&mut bind, j as u64)?
+        if not put_value_release_mode(
+            an,
+            ix,
+            bind.as_slice(),
+            ew,
+            arm_ind.as_slice(),
+            pending,
+            &mut err_ids,
+            &mut next_err,
+            body,
+        )? {
+            ok = false
+        }
+    }
+    if ok and fallible { emit_err_checks_and_ok(arm_ind.as_slice(), err_ids.as_slice(), body)? }
+    bind.deinit()
+    err_ids.deinit()
+    arm_ind.deinit()
+    lin.deinit()
+    add(body, inner)?
+    add(body, "    },\n")?
+    Ok(ok)
+}
+
 /// The body of an enum's generated `deinit`: a `match` with one arm per
-/// variant in declaration order, a linear payload released, the others `{}`
-/// (no `_` arm: it would discard a linear payload, L006).
+/// variant in declaration order, a linear payload (including multi-field tuple
+/// payloads in reverse order) released, the others `{}` / `Ok()`.
 fn enum_deinit_body(
     an: &Analysis,
     ix: &Index,
     t: u32,
     inner: []u8,
+    fallible: bool,
     pending: &mut List(u32),
     body: &mut List(u8),
 ) Abort!bool {
@@ -678,21 +1015,66 @@ fn enum_deinit_body(
     add(body, inner)?
     add(body, "match self {\n")?
     var ok = true
+    let empty_arm = if fallible { "Ok(),\n" } else { "{},\n" }
     for v in vs.as_slice() {
-        let w = match ix.def(v) { Some(x) => node_src(an, x.type_node), None => "" }
+        let vx = *(ix.def(v) ?? continue)
+        let w = trim_ws(node_src(an, vx.type_node))
         add(body, inner)?
         add(body, "    .")?
         add(body, ix.name(v))?
         if w.len == 0 {
-            add(body, " => {},\n")?
+            add(body, " => ")?
+            add(body, empty_arm)?
         } else if not is_linear_member(ix, v) {
-            add(body, "(_) => {},\n")?
-        } else if mem.index_of(u8, w, COMMA).is_some() {
-            ok = false  // a tuple payload: not generated yet
+            add(body, "(_) => ")?
+            add(body, empty_arm)?
+        } else if opt_node(vx.type_node) is Some(pn) and
+            an.res.ast.get(pn) is Some(pnode) and
+            pnode.kind is Kind.Tuple(tup) {
+            let elems = an.res.ast.list(tup.elems)
+            if not emit_enum_tuple_arm(an, ix, elems, inner, fallible, pending, body)? {
+                ok = false
+            }
         } else {
-            add(body, "(x) => x.")?
-            if not put_release(an, ix, w, pending, body)? { ok = false }
-            add(body, "(),\n")?
+            let is_plain = byte(w, 0) != QUESTION and
+                not (w.len > 1 and byte(w, 0) == LBRACKET and byte(w, 1) != RBRACKET) and
+                drained_element(w).len == 0 and
+                map_comma(w) == 0
+            if not fallible and is_plain {
+                add(body, "(x) => x.")?
+                let ri = put_release_info(an, ix, w, pending, body)?
+                if not ri.ok or ri.fallible { ok = false }
+                add(body, "(),\n")?
+            } else {
+                add(body, "(x) => {\n")?
+                var arm_ind = List(u8).init(body.alloc)
+                errdefer arm_ind.deinit()
+                add(&mut arm_ind, inner)?
+                add(&mut arm_ind, "        ")?
+                var err_ids = List(u32).init(body.alloc)
+                errdefer err_ids.deinit()
+                var next_err: u32 = 0
+                if not put_value_release_mode(
+                    an,
+                    ix,
+                    "x",
+                    w,
+                    arm_ind.as_slice(),
+                    pending,
+                    &mut err_ids,
+                    &mut next_err,
+                    body,
+                )? {
+                    ok = false
+                }
+                if ok and fallible {
+                    emit_err_checks_and_ok(arm_ind.as_slice(), err_ids.as_slice(), body)?
+                }
+                err_ids.deinit()
+                arm_ind.deinit()
+                add(body, inner)?
+                add(body, "    },\n")?
+            }
         }
     }
     add(body, inner)?
@@ -911,11 +1293,19 @@ fn gen_deinit(
             add(&mut member, ind)?
             add(&mut member, unit)?
         }
-        add(&mut member, "pub fn deinit(self: Self) void {\n")?
+        let fal = type_deinit_fallible(an, ix, u, 0)?
+        add(
+            &mut member,
+            if fal {
+                "pub fn deinit(self: Self) !void {\n"
+            } else {
+                "pub fn deinit(self: Self) void {\n"
+            },
+        )?
         ok = if x.kind == index.K_ENUM {
-            enum_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut member)?
+            enum_deinit_body(an, ix, u, inner.as_slice(), fal, &mut pending, &mut member)?
         } else {
-            struct_deinit_body(an, ix, u, inner.as_slice(), &mut pending, &mut member)?
+            struct_deinit_body(an, ix, u, inner.as_slice(), fal, &mut pending, &mut member)?
         }
         add(&mut member, ind)?
         add(&mut member, unit)?
@@ -1024,11 +1414,142 @@ fn deinit_for_file(
     Ok()
 }
 
+/// Whether struct `u` can use `std.meta.release_fields(self)` directly: it has
+/// at least one linear field, all linear fields release infallibly via `deinit`,
+/// `close`, `?T`, or `[N]T`, and none is a container requiring `.drain`/`.drain_each`.
+fn struct_supports_meta_release(an: &Analysis, ix: &Index, u: u32) Abort!bool {
+    let x = *(ix.def(u) ?? return Ok(false))
+    if x.kind != index.K_STRUCT or not needs_deinit(an, ix, u)? { return Ok(false) }
+    if type_deinit_fallible(an, ix, u, 0)? { return Ok(false) }
+    var fs = List(u32).init(ix.pool.alloc)
+    defer fs.deinit()
+    members_by_kind(ix, u, index.K_FIELD, &mut fs)?
+    var has_lin = false
+    for f in fs.as_slice() {
+        if not is_linear_member(ix, f) { continue }
+        has_lin = true
+        var w = trim_ws(match ix.def(f) { Some(fx) => node_src(an, fx.type_node), None => "" })
+        while w.len > 0 {
+            if byte(w, 0) == QUESTION {
+                w = trim_ws(w.slice(1, w.len) ?? "")
+            } else if w.len > 1 and byte(w, 0) == LBRACKET and byte(w, 1) != RBRACKET {
+                let close = mem.index_of(u8, w, RBRACKET) ?? return Ok(false)
+                w = trim_ws(w.slice(close +% 1, w.len) ?? "")
+            } else {
+                break
+            }
+        }
+        if w.len == 0 or mem.starts_with(u8, w, "Set(") {
+            return Ok(false)
+        }
+        let de = drained_element(w)
+        if de.len > 0 and type_src_is_linear(an, ix, de)? {
+            return Ok(false)
+        }
+        let mc = map_comma(w)
+        if mc > 0 {
+            let vsrc = trim_ws(w.slice(mc +% 1, w.len -% 1) ?? "")
+            if type_src_is_linear(an, ix, vsrc)? { return Ok(false) }
+        }
+        let td = type_def_named_any(ix, w)
+        if td != NONE {
+            var rel = List(u32).init(ix.pool.alloc)
+            errdefer rel.deinit()
+            release_methods(an, ix, td, false, &mut rel)?
+            let has_rel = rel.len() > 0
+            rel.deinit()
+            if not has_rel { return Ok(false) }
+        }
+    }
+    Ok(has_lin)
+}
+
+/// Offers "Generate `deinit` for `T` (`std.meta.release_fields`)" when `std.meta`
+/// (or `std`) is already imported in the file and `t` qualifies.
+fn gen_deinit_meta(an: &Analysis, ix: &Index, text: []u8, t: u32, acts: &mut Actions) Abort!void {
+    if t == NONE or not struct_supports_meta_release(an, ix, t)? { return Ok() }
+    var call = List(u8).init(acts.buf.alloc)
+    defer call.deinit()
+    if module_import_alias(an, "std.meta")? is Some(al) {
+        if al.len > 0 {
+            add(&mut call, al)?
+            add(&mut call, ".")?
+        }
+    } else if module_import_alias(an, "std")? is Some(al) {
+        if al.len > 0 {
+            add(&mut call, al)?
+            add(&mut call, ".")?
+        }
+        add(&mut call, "meta.")?
+    } else {
+        return Ok()
+    }
+    add(&mut call, "release_fields(self)\n")?
+    let sp = match an.res.ast.span(type_node(an, ix, t) ?? ast.NodeId { i: ids.NodeId.from(0) }) {
+        Some(sp) => sp,
+        None => return Ok(),
+    }
+    let close = if sp.end > 0 { sp.end - 1 } else { 0 }
+    if sp.file != an.file or byte(text, close as usize) != RBRACE { return Ok() }
+    let x = *(ix.def(t) ?? return Ok())
+    let ind = indent_at(text, x.start)
+    let nl = line_break(text, x.start)
+    let unit = indent_unit(ind)
+    var member = List(u8).init(acts.buf.alloc)
+    defer member.deinit()
+    add(&mut member, ind)?
+    add(&mut member, unit)?
+    if used_in_container(an, ix, ix.name(t)) and not disposable(ix, t)? {
+        add(&mut member, "pub const DISPOSABLE = true")?
+        add(&mut member, nl)?
+        add(&mut member, nl)?
+        add(&mut member, ind)?
+        add(&mut member, unit)?
+    }
+    add(&mut member, "pub fn deinit(self: Self) void {\n")?
+    add(&mut member, ind)?
+    add(&mut member, unit)?
+    add(&mut member, unit)?
+    add(&mut member, call.as_slice())?
+    add(&mut member, ind)?
+    add(&mut member, unit)?
+    add(&mut member, "}\n")?
+    var bodies = List(u8).init(acts.buf.alloc)
+    defer bodies.deinit()
+    var cuts = List(usize).init(acts.buf.alloc)
+    defer cuts.deinit()
+    var froms = List(u32).init(acts.buf.alloc)
+    defer froms.deinit()
+    var tos = List(u32).init(acts.buf.alloc)
+    defer tos.deinit()
+    if not queue_type_members(
+        text,
+        x.start,
+        close,
+        ind,
+        member.as_slice(),
+        true,
+        &mut bodies,
+        &mut cuts,
+        &mut froms,
+        &mut tos,
+    )? {
+        return Ok()
+    }
+    var title = List(u8).init(acts.buf.alloc)
+    defer title.deinit()
+    add(&mut title, "Generate `deinit` for `")?
+    add(&mut title, ix.name(t))?
+    add(&mut title, "` (`std.meta.release_fields`)")?
+    acts.begin(ActionKind.Generate, title.as_slice(), NONE)?
+    flush_member_edits(acts, bodies.as_slice(), cuts.as_slice(), froms.as_slice(), tos.as_slice())
+}
+
 // ---------------------------------------------------------------------------
 // L001: "Add `defer x.<release>()`" (D-1861)
 
 /// The local def named by label "`x` created here" of diagnostic `id`
-/// (NONE: none): a `let`, `var` or parameter of the document.
+/// (NONE: none): a `let`, `var`, pattern binding or parameter of the document.
 fn created_local(an: &Analysis, id: u32) Abort!u32 {
     var labels = List(Label).init(an.ix.pool.alloc)
     errdefer labels.deinit()
@@ -1040,7 +1561,10 @@ fn created_local(an: &Analysis, id: u32) Abort!u32 {
         if l.span.file != an.file { continue }
         var d: u32 = 0
         for x in an.ix.defs.as_slice() {
-            if (x.kind == index.K_LET or x.kind == index.K_VAR or x.kind == index.K_PARAM) and
+            if (x.kind == index.K_LET or
+                x.kind == index.K_VAR or
+                x.kind == index.K_PARAM or
+                x.kind == index.K_BINDING) and
                 x.file == an.ix.file and
                 x.name_start == l.span.start {
                 found = d
@@ -1052,43 +1576,102 @@ fn created_local(an: &Analysis, id: u32) Abort!u32 {
     Ok(found)
 }
 
-/// The quick fixes of L001 diagnostic `id` about local def `d`: one "Add `defer x.m()`" per
-/// release method `m` of the value's type (`deinit` preferred); for a linear
-/// struct of the document with none, the generated `deinit` and its `defer`
+/// Whether `text` at `off` is a `?` or `return Err...` early error exit.
+fn is_err_exit_at(text: []u8, off: u32) bool {
+    if byte(text, off as usize) == QUESTION { return true }
+    if eq(exit_word(text, off), "return") {
+        let rest = trim_front(text.slice((off as usize) +% 6, text.len) ?? "")
+        if mem.starts_with(u8, rest, "Err") and not is_word_byte(byte(rest, 3)) { return true }
+    }
+    false
+}
+
+/// Whether every published `L001` for local `v` is an error-exit leak (`?` or
+/// `return Err(...)`), meaning `v` is consumed on the success path (`errdefer`).
+fn l001_err_exit_only(an: &Analysis, text: []u8, v: u32) Abort!bool {
+    var any_err = false
+    var i: u32 = 0
+    while i < published(an) {
+        let oid = an.ds.item(i)
+        i = i +% 1
+        let d = *(an.ds.get(oid) ?? continue)
+        if not eq(&d.code, "L001") or not d.has_span or d.span.file != an.file { continue }
+        if created_local(an, oid)? != v { continue }
+        if is_err_exit_at(text, d.span.start) {
+            any_err = true
+        } else {
+            return Ok(false)
+        }
+    }
+    Ok(any_err)
+}
+
+/// Picks the release methods of `td` (infallible first, falling back to
+/// fallible `!void`/`E!void`), returning whether only fallible releases exist.
+fn pick_release_methods(an: &Analysis, ix: &Index, td: u32, rel: &mut List(u32)) Abort!bool {
+    release_methods(an, ix, td, false, rel)?
+    if rel.len() > 0 or td == NONE { return Ok(false) }
+    release_methods(an, ix, td, true, rel)?
+    Ok(rel.len() > 0)
+}
+
+/// The quick fixes of L001 diagnostic `id` about local def `d`: one "Add `defer x.m()`"
+/// (or `errdefer` / `x.m()?` when fallible) per release method `m` (`deinit` preferred);
+/// for a linear struct of the document with none, the generated `deinit` and its `defer`
 /// as one action.
 fn l001_fixes(an: &Analysis, text: []u8, id: u32, d: u32, acts: &mut Actions) Abort!void {
     let ix = &an.ix
     if d == NONE { return Ok() }
+    if is_option_local(an, ix, d) { return Ok() }
     let x = *(ix.def(d) ?? return Ok())
     let name = ix.name(d)
     let td = value_type_def(an, ix, d)
     var rel = List(u32).init(acts.buf.alloc)
     errdefer rel.deinit()
+    var fallible_rel = false
+    var need_gen = false
     release_methods(an, ix, td, false, &mut rel)?
+    if rel.len() == 0 {
+        need_gen = needs_deinit(an, ix, td)?
+        if not need_gen and td != NONE {
+            release_methods(an, ix, td, true, &mut rel)?
+            fallible_rel = rel.len() > 0
+            if not fallible_rel {
+                rel.deinit()
+                return Ok()
+            }
+        }
+    }
     var line = List(u8).init(acts.buf.alloc)
     errdefer line.deinit()
     var title = List(u8).init(acts.buf.alloc)
     errdefer title.deinit()
-    // After the `let` / `var`; for a parameter, first in the function's body.
     let param = x.kind == index.K_PARAM
-    if param and byte(text, x.vis_from as usize) != LBRACE { return free_lists(rel, line, title) }
-    let after = if param { x.vis_from +% 1 } else { x.end }
+    let in_brace = (param or x.kind == index.K_BINDING) and
+        byte(text, x.vis_from as usize) == LBRACE
+    if param and not in_brace { return free_lists(rel, line, title) }
+    let after = if in_brace {
+        x.vis_from +% 1
+    } else if x.kind == index.K_BINDING {
+        x.vis_from
+    } else {
+        x.end
+    }
     // The `defer` goes on its own line: after a trailing comment, and not at all
     // when code follows on the line (a one-line block).
     let insert_at = match line_rest_end(text, after) {
         Some(e) => e,
         None => return free_lists(rel, line, title),
     }
-    let ind = indent_at(text, if param { x.vis_from } else { x.start })
+    let ind = indent_at(text, if in_brace { x.vis_from } else { x.start })
+    let err_only = l001_err_exit_only(an, text, d)?
+    let kw = if err_only { "errdefer " } else { "defer " }
     var generated = false
-    // A type of the document whose only releases are fallible: no fix yet (D-1861).
-    if rel.len() == 0 and td != NONE and not needs_deinit(an, ix, td)? {
-        return free_lists(rel, line, title)
-    }
-    if rel.len() == 0 and needs_deinit(an, ix, td)? {
-        // The type has no release method yet: generate it, and the `defer`.
+    if rel.len() == 0 and need_gen {
+        // The type has no release method yet: generate it, and the `defer` / `errdefer`.
         title.clear()
-        add(&mut title, " and add `defer ")?
+        add(&mut title, " and add `")?
+        add(&mut title, kw)?
         add(&mut title, name)?
         add(&mut title, ".deinit()`")?
         generated = gen_deinit(an, ix, text, &[td], title.as_slice(), id, acts)?
@@ -1101,22 +1684,26 @@ fn l001_fixes(an: &Analysis, text: []u8, id: u32, d: u32, acts: &mut Actions) Ab
     let n: usize = if generated or rel.len() == 0 or has_deinit { 1 } else { rel.len() }
     while k < n {
         let m = match rel.get(k) { Some(m) => ix.name(*m), None => "deinit" }
+        // Per spec §4.6 and T024, `?` cannot leave `defer`/`errdefer`; deferred calls discard their error.
+        let suffix = "()"
         line.clear()
         add(&mut line, "\n")?
         add(&mut line, ind)?
-        if param { add(&mut line, "    ")? }
-        add(&mut line, "defer ")?
+        if in_brace { add(&mut line, "    ")? }
+        add(&mut line, kw)?
         add(&mut line, name)?
         add(&mut line, ".")?
         add(&mut line, m)?
-        add(&mut line, "()")?
+        add(&mut line, suffix)?
         if not generated {
             title.clear()
-            add(&mut title, "Add `defer ")?
+            add(&mut title, "Add `")?
+            add(&mut title, kw)?
             add(&mut title, name)?
             add(&mut title, ".")?
             add(&mut title, m)?
-            add(&mut title, "()`")?
+            add(&mut title, suffix)?
+            add(&mut title, "`")?
             acts.begin(ActionKind.QuickFix, title.as_slice(), id)?
         }
         acts.edit(insert_at, insert_at, line.as_slice())?
@@ -1151,18 +1738,41 @@ fn exit_word(text: []u8, start: u32) []u8 {
 
 const EXIT_WORDS: [3][]u8 = ["return", "break", "continue"]
 
-/// "Release `x` before this `return`" for L001 `id` (about local `v`): the release call goes in
-/// front of the exit statement the diagnostic names, on its own line.
+fn put_stmt_release(
+    name: []u8,
+    m: []u8,
+    is_opt: bool,
+    fallible: bool,
+    out: &mut List(u8),
+) Abort!void {
+    if is_opt {
+        add(out, "if ")?
+        add(out, name)?
+        add(out, " is Some(v) { v.")?
+        add(out, m)?
+        add(out, if fallible { "()? }" } else { "() }" })
+    } else {
+        add(out, name)?
+        add(out, ".")?
+        add(out, m)?
+        add(out, if fallible { "()?" } else { "()" })
+    }
+}
+
+/// "Release `x` before this `return`" (or end of scope for `?T`) for L001 `id` (about local `v`):
+/// the release call goes in front of the exit statement or closing `}`, on its own line.
 fn release_before_exit(an: &Analysis, text: []u8, id: u32, v: u32, acts: &mut Actions) Abort!void {
     let ix = &an.ix
     if v == NONE { return Ok() }
     let d = *(an.ds.get(id) ?? return Ok())
+    let is_opt = is_option_local(an, ix, v)
     let word = exit_word(text, d.span.start)
-    if word.len == 0 { return Ok() }
+    let at_rbrace = byte(text, d.span.start as usize) == RBRACE
+    if word.len == 0 and not (is_opt and at_rbrace) { return Ok() }
     let td = value_type_def(an, ix, v)
     var rel = List(u32).init(acts.buf.alloc)
     errdefer rel.deinit()
-    release_methods(an, ix, td, false, &mut rel)?
+    let fallible = pick_release_methods(an, ix, td, &mut rel)?
     let m = match rel.get(0) { Some(m) => ix.name(*m), None => "" }
     if m.len == 0 {
         rel.deinit()
@@ -1175,40 +1785,219 @@ fn release_before_exit(an: &Analysis, text: []u8, id: u32, v: u32, acts: &mut Ac
     let brk = line_break(text, d.span.start)
     var title = List(u8).init(acts.buf.alloc)
     errdefer title.deinit()
-    add(&mut title, "Release `")?
-    add(&mut title, name)?
-    add(&mut title, "` before this `")?
-    add(&mut title, word)?
-    add(&mut title, "`")?
+    if word.len > 0 {
+        add(&mut title, "Release `")?
+        add(&mut title, name)?
+        add(&mut title, "` before this `")?
+        add(&mut title, word)?
+        add(&mut title, "`")?
+    } else {
+        add(&mut title, "Release `")?
+        add(&mut title, name)?
+        add(&mut title, "` before end of scope")?
+    }
     acts.begin(ActionKind.QuickFix, title.as_slice(), id)?
     var from = d.span.start
-    if first_on_line(text, d.span.start) {
-        add(&mut call, name)?
-        add(&mut call, ".")?
-        add(&mut call, m)?
-        add(&mut call, "()")?
+    if word.len > 0 and first_on_line(text, d.span.start) {
+        put_stmt_release(name, m, is_opt, fallible, &mut call)?
         add(&mut call, brk)?
         add(&mut call, ind)?
-    } else {
+    } else if word.len > 0 {
         // In a one-line block (`{ return 0 }`): the exit moves to a line of its own.
         let unit = indent_unit(ind)
         from = last_token_end(text, d.span.start)
         add(&mut call, brk)?
         add(&mut call, ind)?
         add(&mut call, unit)?
-        add(&mut call, name)?
-        add(&mut call, ".")?
-        add(&mut call, m)?
-        add(&mut call, "()")?
+        put_stmt_release(name, m, is_opt, fallible, &mut call)?
         add(&mut call, brk)?
         add(&mut call, ind)?
         add(&mut call, unit)?
+    } else if first_on_line(text, d.span.start) {
+        let unit = indent_unit(ind)
+        add(&mut call, unit)?
+        put_stmt_release(name, m, is_opt, fallible, &mut call)?
+        add(&mut call, brk)?
+        add(&mut call, ind)?
+    } else {
+        let unit = indent_unit(ind)
+        from = last_token_end(text, d.span.start)
+        add(&mut call, brk)?
+        add(&mut call, ind)?
+        add(&mut call, unit)?
+        put_stmt_release(name, m, is_opt, fallible, &mut call)?
+        add(&mut call, brk)?
+        add(&mut call, ind)?
     }
     acts.edit(from, d.span.start, call.as_slice())?
     call.deinit()
     title.deinit()
     rel.deinit()
     Ok()
+}
+
+// ---------------------------------------------------------------------------
+// L002, L011, T001, B001/B002/L008: duplicate/borrowed release, borrow & clone
+
+/// Whether `s` is a non-empty identifier or dotted field path (`b` or `self.b`).
+fn is_ident_path(s: []u8) bool {
+    if s.len == 0 { return false }
+    let first = byte(s, 0)
+    if not ((first >= LOWER_A and first <= LOWER_Z) or
+        (first >= UPPER_A and first <= UPPER_Z) or
+        first == UNDERSCORE) {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len {
+        let c = byte(s, i)
+        if not is_word_byte(c) and c != DOT { return false }
+        if c == DOT and (i +% 1 == s.len or byte(s, i +% 1) == DOT) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+/// The `[from, to)` byte range deleting the line holding `off` when that line
+/// is a standalone `place.method()` release call (trailing `//` comments ignored).
+fn standalone_release_line(text: []u8, off: u32) ?(u32, u32) {
+    let ls = line_start(text, off)
+    var i = ls as usize
+    while i < text.len and byte(text, i) != NEWLINE and byte(text, i) != CARRIAGE_RETURN {
+        if byte(text, i) == SLASH and byte(text, i +% 1) == SLASH { break }
+        i = i +% 1
+    }
+    let body = trim_ws(text.slice(ls as usize, i) ?? "")
+    if body.len < 5 or not mem.ends_with(u8, body, "()") { return None }
+    let target = trim_ws(body.slice(0, body.len -% 2) ?? "")
+    if not mem.index_of(u8, target, DOT).is_some() or not is_ident_path(target) { return None }
+    var end = ls as usize
+    while end < text.len and byte(text, end) != NEWLINE { end = end +% 1 }
+    if end < text.len and byte(text, end) == NEWLINE { end = end +% 1 }
+    Some((ls, u32_of(end)))
+}
+
+/// Whether `name` refers to a local/param def in `ix` whose type has a `clone` method.
+fn local_has_clone(an: &Analysis, ix: &Index, name: []u8, near: u32) bool {
+    if mem.index_of(u8, name, DOT).is_some() { return false }
+    var best = NONE
+    var best_start: u32 = 0
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if (x.kind == index.K_LET or
+            x.kind == index.K_VAR or
+            x.kind == index.K_PARAM or
+            x.kind == index.K_BINDING) and
+            x.file == ix.file and
+            x.start <= near and
+            eq(ix.name(d), name) and
+            x.start >= best_start {
+            best = d
+            best_start = x.start
+        }
+        d = d +% 1
+    }
+    if best == NONE { return false }
+    let td = value_type_def(an, ix, best)
+    td != NONE and type_has_member(ix, td, "clone")
+}
+
+/// Emits "Clone value (`what.clone()`)" replacing `span` when `what` is a local
+/// with `.clone()` and is not already part of a field/method access.
+fn maybe_clone_at(an: &Analysis, text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    if sp.file != an.file or sp.end <= sp.start { return Ok() }
+    let what = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    if not is_ident_path(what) or byte(text, sp.end as usize) == DOT { return Ok() }
+    if not local_has_clone(an, &an.ix, what, sp.start) { return Ok() }
+    var title = List(u8).init(acts.buf.alloc)
+    defer title.deinit()
+    add(&mut title, "Clone value (`")?
+    add(&mut title, what)?
+    add(&mut title, ".clone()`)")?
+    acts.begin_maybe(ActionKind.QuickFix, title.as_slice(), id)?
+    acts.edit(sp.end, sp.end, ".clone()")
+}
+
+/// Quick fixes for `L002` (use-after-consume): "Remove duplicate release",
+/// pipeline borrow ("Borrow instead of move (`&x`)"), and "Clone value (`x.clone()`)".
+fn l002_fixes(an: &Analysis, text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    let d = *(an.ds.get(id) ?? return Ok())
+    var labels = List(Label).init(acts.buf.alloc)
+    defer labels.deinit()
+    an.ds.labels_of(id, &mut labels)?
+    var consumed: ?Span = None
+    for l in labels.as_slice() {
+        let msg = an.ds.get_text(l.message)
+        if mem.ends_with(u8, msg, "consumed here") and l.span.file == an.file {
+            consumed = Some(l.span)
+            break
+        }
+    }
+    if consumed is Some(csp) {
+        if standalone_release_line(text, sp.start) is Some(pair) and
+            standalone_release_line(text, csp.start).is_some() {
+            let (from, to) = pair
+            if line_start(text, sp.start) != line_start(text, csp.start) {
+                acts.begin(ActionKind.QuickFix, "Remove duplicate release", id)?
+                acts.edit(from, to, "")?
+            }
+        }
+        let help = if d.has_help { an.ds.get_text(d.help) } else { "" }
+        if contains(help, "pipe a borrow") and byte(text, csp.start as usize) != AMPERSAND {
+            let what = text.slice(csp.start as usize, csp.end as usize) ?? ""
+            if is_ident_path(what) {
+                var title = List(u8).init(acts.buf.alloc)
+                defer title.deinit()
+                add(&mut title, "Borrow instead of move (`&")?
+                add(&mut title, what)?
+                add(&mut title, "`)")?
+                acts.begin_maybe(ActionKind.QuickFix, title.as_slice(), id)?
+                acts.edit(csp.start, csp.start, "&")?
+            }
+        }
+        maybe_clone_at(an, text, id, csp, acts)?
+    }
+    maybe_clone_at(an, text, id, sp, acts)
+}
+
+/// Quick fix for `L011` (release of borrowed value): "Remove release of borrowed value".
+fn l011_fixes(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    if standalone_release_line(text, sp.start) is Some(pair) {
+        let (from, to) = pair
+        acts.begin(ActionKind.QuickFix, "Remove release of borrowed value", id)?
+        acts.edit(from, to, "")?
+    }
+    Ok()
+}
+
+/// Quick fix for `T001` when passing a value where `&T` / `&mut T` is expected:
+/// "Borrow instead of move (`&x`)" / "(`&mut x`)".
+fn t001_borrow_fix(text: []u8, id: u32, sp: Span, msg: []u8, acts: &mut Actions) Abort!void {
+    if not mem.starts_with(u8, msg, "mismatched types: expected `&") { return Ok() }
+    if byte(text, sp.start as usize) == AMPERSAND { return Ok() }
+    let what = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    if not is_ident_path(what) { return Ok() }
+    let mut_ref = mem.starts_with(u8, msg, "mismatched types: expected `&mut ")
+    let prefix = if mut_ref { "&mut " } else { "&" }
+    var title = List(u8).init(acts.buf.alloc)
+    defer title.deinit()
+    add(&mut title, "Borrow instead of move (`")?
+    add(&mut title, prefix)?
+    add(&mut title, what)?
+    add(&mut title, "`)")?
+    acts.begin_maybe(ActionKind.QuickFix, title.as_slice(), id)?
+    acts.edit(sp.start, sp.start, prefix)
+}
+
+/// Quick fixes for `B001`, `B002`, `L008` (borrow/consume conflicts): clone the value.
+fn borrow_conflict_fixes(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    sp: Span,
+    acts: &mut Actions,
+) Abort!void {
+    maybe_clone_at(an, text, id, sp, acts)
 }
 
 // ---------------------------------------------------------------------------
@@ -2517,7 +3306,7 @@ fn file_exports_name(
     src_buf: &mut List(u8),
 ) Abort!bool {
     src_buf.clear()
-    if fmt.cli.read_file(env, full, src_buf)? != 0 { return Ok(false) }
+    if cli.read_file(env, full, src_buf)? != 0 { return Ok(false) }
     if not contains(src_buf.as_slice(), name) { return Ok(false) }
     var ds = Diagnostics.init(alloc)
     defer ds.deinit()
@@ -3358,7 +4147,7 @@ fn analyze_edited(env: &Env, how: &Reanalyze, text: []u8, an: &mut Analysis) Abo
 }
 
 /// Whether action `a` keeps the document's errors (and, for a quick fix,
-/// removes at least one): the document re-analysed with its edits.
+/// removes at least one): the document re-analysed with its formatted edits.
 fn passes(
     env: &Env,
     how: &Reanalyze,
@@ -3370,7 +4159,7 @@ fn passes(
 ) Abort!bool {
     var edited = List(u8).init(acts.buf.alloc)
     errdefer edited.deinit()
-    apply(acts, a, text, &mut edited)?
+    let _ = format_action_text(acts.buf.alloc, text, how.path, acts, a, &mut edited)?
     let ok = edited_passes(
         env,
         acts.buf.alloc,
@@ -3495,6 +4284,197 @@ fn recall(xs: []Verdict, key: u64, len: usize) ?bool {
 // ---------------------------------------------------------------------------
 // The request
 
+fn line_starts_lf(t: []u8, out: &mut List(u32)) Abort!void {
+    out.clear()
+    out.push(0)?
+    var k: usize = 0
+    while k < t.len {
+        if byte(t, k) == NEWLINE and k +% 1 < t.len { out.push(u32_of(k +% 1))? }
+        k = k +% 1
+    }
+    Ok()
+}
+
+fn overlaps_raw_change(raw_ops: []u32, fi1: u32, fi2: u32) bool {
+    var q: usize = 0
+    while q +% 4 < raw_ops.len {
+        let tag = *(raw_ops.get(q) ?? break)
+        let j1 = *(raw_ops.get(q +% 3) ?? break)
+        let j2 = *(raw_ops.get(q +% 4) ?? break)
+        q = q +% 5
+        if tag == 1 { continue }
+        if j1 < j2 and fi1 < fi2 {
+            if fi1 < j2 and j1 < fi2 { return true }
+        } else if fi1 == fi2 {
+            if j1 <= fi1 and fi1 <= j2 { return true }
+        } else {
+            if fi1 <= j1 and j1 <= fi2 { return true }
+        }
+    }
+    false
+}
+
+/// Applies `a` to `text` and formats only the lines overlapping `a`'s edits
+/// via `fmt.format_source` + `fmt.diff.line_ops`, returning whether formatting
+/// changed the edited text.
+fn format_action_text(
+    alloc: mem.Allocator,
+    text: []u8,
+    path: []u8,
+    acts: &Actions,
+    a: &Action,
+    edited: &mut List(u8),
+) Abort!bool {
+    var raw = List(u8).init(alloc)
+    defer raw.deinit()
+    apply(acts, a, text, &mut raw)?
+    if mem.index_of(u8, text, CARRIAGE_RETURN).is_some() or mem.index_of(u8, text, TAB).is_some() {
+        edited.clear()
+        add(edited, raw.as_slice())?
+        return Ok(false)
+    }
+    let r = fmt.format_source(alloc, raw.as_slice(), path)?
+    if not r.status.is(fmt.Status.Ok) {
+        r.deinit()
+        edited.clear()
+        add(edited, raw.as_slice())?
+        return Ok(false)
+    }
+    var norm_orig = List(u8).init(alloc)
+    defer norm_orig.deinit()
+    var norm_raw = List(u8).init(alloc)
+    defer norm_raw.deinit()
+    if fmt.normalize(text, &mut norm_orig) is Err(e) {
+        r.deinit()
+        return Err(e)
+    }
+    if fmt.normalize(raw.as_slice(), &mut norm_raw) is Err(e) {
+        r.deinit()
+        return Err(e)
+    }
+    if norm_raw.as_slice() == r.text.as_slice() {
+        r.deinit()
+        edited.clear()
+        add(edited, raw.as_slice())?
+        return Ok(false)
+    }
+    var raw_ops = List(u32).init(alloc)
+    defer raw_ops.deinit()
+    var fmt_ops = List(u32).init(alloc)
+    defer fmt_ops.deinit()
+    var nl_raw = List(u32).init(alloc)
+    defer nl_raw.deinit()
+    var nl_fmt = List(u32).init(alloc)
+    defer nl_fmt.deinit()
+    let rdiff = diff_and_splice(
+        alloc,
+        norm_orig.as_slice(),
+        norm_raw.as_slice(),
+        r.text.as_slice(),
+        &mut raw_ops,
+        &mut fmt_ops,
+        &mut nl_raw,
+        &mut nl_fmt,
+        edited,
+    )
+    r.deinit()
+    rdiff?
+    if edited.as_slice() == norm_raw.as_slice() {
+        edited.clear()
+        add(edited, raw.as_slice())?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+fn diff_and_splice(
+    alloc: mem.Allocator,
+    norm_orig: []u8,
+    norm_raw: []u8,
+    formatted: []u8,
+    raw_ops: &mut List(u32),
+    fmt_ops: &mut List(u32),
+    nl_raw: &mut List(u32),
+    nl_fmt: &mut List(u32),
+    out: &mut List(u8),
+) Abort!void {
+    out.clear()
+    diff.line_ops(alloc, norm_orig, norm_raw, raw_ops)?
+    diff.line_ops(alloc, norm_raw, formatted, fmt_ops)?
+    line_starts_lf(norm_raw, nl_raw)?
+    line_starts_lf(formatted, nl_fmt)?
+    let rlen = u32_of(norm_raw.len)
+    let flen = u32_of(formatted.len)
+    let os = fmt_ops.as_slice()
+    var q: usize = 0
+    while q +% 4 < os.len {
+        let ftag = *(os.get(q) ?? break)
+        let fi1 = *(os.get(q +% 1) ?? break)
+        let fi2 = *(os.get(q +% 2) ?? break)
+        let fj1 = *(os.get(q +% 3) ?? break)
+        let fj2 = *(os.get(q +% 4) ?? break)
+        q = q +% 5
+        let ra = *(nl_raw.get(fi1 as usize) ?? &rlen)
+        let rb = *(nl_raw.get(fi2 as usize) ?? &rlen)
+        let raw_chunk = norm_raw.slice(ra as usize, rb as usize) ?? ""
+        if ftag != 1 and
+            overlaps_raw_change(raw_ops.as_slice(), fi1, fi2) and
+            not contains(raw_chunk, "//") {
+            let a = *(nl_fmt.get(fj1 as usize) ?? &flen)
+            let b = *(nl_fmt.get(fj2 as usize) ?? &flen)
+            add(out, formatted.slice(a as usize, b as usize) ?? "")?
+        } else {
+            add(out, raw_chunk)?
+        }
+    }
+    Ok()
+}
+
+fn put_formatted_lsp_edits(
+    alloc: mem.Allocator,
+    li: &LineIndex,
+    text: []u8,
+    edited: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    var norm = List(u8).init(alloc)
+    defer norm.deinit()
+    fmt.normalize(text, &mut norm)?
+    var ops = List(u32).init(alloc)
+    defer ops.deinit()
+    diff.line_ops(alloc, norm.as_slice(), edited, &mut ops)?
+    var nl = List(u32).init(alloc)
+    defer nl.deinit()
+    line_starts_lf(edited, &mut nl)?
+    let nlen = u32_of(edited.len)
+    let n = li.line_count()
+    let olen = u32_of(text.len)
+    var first = true
+    let os = ops.as_slice()
+    var q: usize = 0
+    while q +% 4 < os.len {
+        let tag = *(os.get(q) ?? break)
+        let i1 = *(os.get(q +% 1) ?? break)
+        let i2 = *(os.get(q +% 2) ?? break)
+        let j1 = *(os.get(q +% 3) ?? break)
+        let j2 = *(os.get(q +% 4) ?? break)
+        q = q +% 5
+        if tag == 1 { continue }
+        let start = if i1 < n { li.start_of(i1) } else { olen }
+        let end = if i2 < n { li.start_of(i2) } else { olen }
+        let a = *(nl.get(j1 as usize) ?? &nlen)
+        let b = *(nl.get(j2 as usize) ?? &nlen)
+        if not first { add(out, ",")? }
+        first = false
+        add(out, "{\"range\":")?
+        documents.put_range(li, text, start, end, out)?
+        add(out, ",\"newText\":")?
+        jsonrpc.put_str(out, edited.slice(a as usize, b as usize) ?? "")?
+        add(out, "}")?
+    }
+    Ok()
+}
+
 fn put_action(
     an: &Analysis,
     uri: []u8,
@@ -3518,16 +4498,22 @@ fn put_action(
     add(out, ",\"edit\":{\"changes\":{")?
     jsonrpc.put_str(out, uri)?
     add(out, ":[")?
-    var k = a.first
-    while k < a.first +% a.count {
-        let e = *(acts.edits.get(k) ?? break)
-        if k != a.first { add(out, ",")? }
-        add(out, "{\"range\":")?
-        documents.put_range(li, text, e.start, e.end, out)?
-        add(out, ",\"newText\":")?
-        jsonrpc.put_str(out, acts.text(e.from, e.to))?
-        add(out, "}")?
-        k = k +% 1
+    var edited = List(u8).init(acts.buf.alloc)
+    defer edited.deinit()
+    if format_action_text(acts.buf.alloc, text, path, acts, a, &mut edited)? {
+        put_formatted_lsp_edits(acts.buf.alloc, li, text, edited.as_slice(), out)?
+    } else {
+        var k = a.first
+        while k < a.first +% a.count {
+            let e = *(acts.edits.get(k) ?? break)
+            if k != a.first { add(out, ",")? }
+            add(out, "{\"range\":")?
+            documents.put_range(li, text, e.start, e.end, out)?
+            add(out, ",\"newText\":")?
+            jsonrpc.put_str(out, acts.text(e.from, e.to))?
+            add(out, "}")?
+            k = k +% 1
+        }
     }
     add(out, "]}}}")
 }
@@ -3586,12 +4572,35 @@ fn collect(env: &Env, an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Ac
             list_fixes(an, text, id, lo, hi, acts)?
             continue
         }
+        if eq(code, "T001") {
+            if sp.start <= hi and sp.end >= lo {
+                t001_borrow_fix(text, id, sp, an.ds.get_text(d.message), acts)?
+            }
+            continue
+        }
+        if eq(code, "L002") {
+            if sp.start <= hi and sp.end >= lo { l002_fixes(an, text, id, sp, acts)? }
+            continue
+        }
+        if eq(code, "L011") {
+            if sp.start <= hi and sp.end >= lo { l011_fixes(text, id, sp, acts)? }
+            continue
+        }
+        if eq(code, "B001") or eq(code, "B002") or eq(code, "L008") {
+            if sp.start <= hi and sp.end >= lo {
+                borrow_conflict_fixes(an, text, id, sp, acts)?
+            }
+            continue
+        }
         if not eq(code, "L001") { continue }
         // Offered at the exit the diagnostic names and on the binding that created the value.
         let v = created_local(an, id)?
         let at_exit = sp.start <= hi and sp.end >= lo
         let at_binding = match an.ix.def(v) {
-            Some(x) => x.start <= hi and x.end >= lo,
+            Some(x) => (x.start <= hi and x.end >= lo) or
+                (x.kind == index.K_BINDING and
+                    line_start(text, x.start) <= hi and
+                    x.vis_from >= lo),
             None => false,
         }
         if (at_exit or at_binding) and not has_value(done.as_slice(), v) {
@@ -3599,7 +4608,9 @@ fn collect(env: &Env, an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Ac
             done.push(v)?
             l001_fixes(an, text, id, v, acts)?
         }
-        if at_exit { release_before_exit(an, text, id, v, acts)? }
+        if at_exit or (at_binding and is_option_local(an, &an.ix, v)) {
+            release_before_exit(an, text, id, v, acts)?
+        }
     }
     done.deinit()
     match_to_is(an, text, lo, hi, acts)?
@@ -3610,7 +4621,9 @@ fn collect(env: &Env, an: &Analysis, text: []u8, lo: u32, hi: u32, acts: &mut Ac
     let t = type_without_release(an, &an.ix, lo, hi)?
     let e0 = acts.edits.len()
     if t != NONE { let _ = gen_deinit(an, &an.ix, text, &[t], "", NONE, acts)? }
-    deinit_for_file(an, text, lo, hi, acts.edits.len() -% e0, acts)?
+    let single_edits = acts.edits.len() -% e0
+    if t != NONE { gen_deinit_meta(an, &an.ix, text, t, acts)? }
+    deinit_for_file(an, text, lo, hi, single_edits, acts)?
     skeleton_generators(an, text, lo, hi, acts)?
     Ok()
 }
@@ -3707,7 +4720,7 @@ fn respond(
         k = k +% 1
         var pass = false
         if wanted(only, a.kind) {
-            apply(&acts, &a, text, &mut edited)?
+            let _ = format_action_text(s.alloc, text, d.path.as_slice(), &acts, &a, &mut edited)?
             let key = text_key(context, &a, edited.as_slice())
             let len = edited.len()
             if recall(s.verdicts.as_slice(), key, len) is Some(v) {
@@ -3738,6 +4751,7 @@ fn respond(
         let a = acts.acts[k]
         if a.diag != NONE and
             not a.placeholders and
+            not a.maybe_incorrect and
             checked_fixes(&acts, ok.as_slice(), a.diag) == 1 {
             if acts.acts.get_mut(k) is Some(am) { am.preferred = true }
         }
@@ -3784,7 +4798,7 @@ fn machine_applicable(
     while k < acts.acts.len() {
         let a = acts.acts[k]
         k = k +% 1
-        if a.diag == NONE or a.placeholders { continue }
+        if a.diag == NONE or a.placeholders or a.maybe_incorrect { continue }
         var same: u32 = 0
         for b in acts.acts.as_slice() { if b.diag == a.diag { same = same +% 1 } }
         if same != 1 { continue }
@@ -3827,7 +4841,7 @@ pub fn fix_text(
             out.as_slice(),
         )?
         if pick is Some(k) and acts.acts.get(k) is Some(a) {
-            apply(&acts, a, out.as_slice(), &mut next)?
+            let _ = format_action_text(alloc, out.as_slice(), path, &acts, a, &mut next)?
             out.clear()
             add(out, next.as_slice())?
             applied = applied +% 1
@@ -3841,10 +4855,309 @@ pub fn fix_text(
     Ok(applied)
 }
 
-const FIX_USAGE: []u8 =
-    "usage: charmi fix FILE... [--dry-run]\n  apply every machine-applicable fix (decisions D-1860) to each FILE, re-checking after each;\n  --dry-run prints the unified diff instead of writing\n"
+// ---------------------------------------------------------------------------
+// `--error-format=json` fixes (item 1)
 
-/// `charmc fix FILE... [--dry-run]`: 0, or 2 for a usage error or an
+/// Per-file analysis and candidate action cache used while streaming
+/// `--error-format=json` diagnostics.
+pub const JsonFixCache = linear struct {
+    alloc: mem.Allocator,
+    file_id: u32,
+    path: List(u8),
+    an: Analysis,
+    acts: Actions,
+    before: List(CodeCount),
+    before_lin: bool,
+
+    pub fn init(alloc: mem.Allocator) JsonFixCache {
+        JsonFixCache {
+            alloc: alloc,
+            file_id: NONE,
+            path: List(u8).init(alloc),
+            an: Analysis.init(alloc),
+            acts: Actions.init(alloc),
+            before: List(CodeCount).init(alloc),
+            before_lin: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let JsonFixCache { alloc: _, file_id: _, path, an, acts, before, before_lin: _ } = self
+        path.deinit()
+        an.deinit()
+        acts.deinit()
+        before.deinit()
+    }
+}
+
+fn prepare_json_cache(
+    env: &Env,
+    ds: &Diagnostics,
+    file_id: u32,
+    cache: &mut JsonFixCache,
+) Abort!bool {
+    let text = ds.file_text(file_id)
+    let path = ds.file_path(file_id)
+    if text.len == 0 or path.len == 0 { return Ok(false) }
+    if cache.file_id == file_id { return Ok(true) }
+    cache.file_id = file_id
+    cache.path.clear()
+    add(&mut cache.path, path)?
+    mem.replace(Actions, &mut cache.acts, Actions.init(cache.alloc)).deinit()
+    mem.replace(Analysis, &mut cache.an, Analysis.init(cache.alloc)).deinit()
+    cache.before.clear()
+    analysis.analyze(env, &mut cache.an, path, text, None)?
+    collect(env, &cache.an, text, 0, u32_of(text.len), &mut cache.acts)?
+    error_counts(&cache.an, &mut cache.before)?
+    cache.before_lin = ran_linearity(&cache.an)
+    Ok(true)
+}
+
+fn match_cached_diag(ds: &Diagnostics, diag_id: u32, an: &Analysis) u32 {
+    let d = *(ds.get(diag_id) ?? return NONE)
+    if not d.has_span { return NONE }
+    let msg = ds.get_text(d.message)
+    var i: u32 = 0
+    while i < published(an) {
+        let cid = an.ds.item(i)
+        i = i +% 1
+        let cd = *(an.ds.get(cid) ?? continue)
+        if cd.has_span and
+            eq(&cd.code, &d.code) and
+            cd.span.start == d.span.start and
+            cd.span.end == d.span.end and
+            eq(an.ds.get_text(cd.message), msg) {
+            return cid
+        }
+    }
+    NONE
+}
+
+fn put_formatted_json_edits(
+    alloc: mem.Allocator,
+    path: []u8,
+    text: []u8,
+    edited: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    var norm = List(u8).init(alloc)
+    defer norm.deinit()
+    fmt.normalize(text, &mut norm)?
+    var li = LineIndex.init(alloc)
+    defer li.deinit()
+    li.build(text)?
+    var ops = List(u32).init(alloc)
+    defer ops.deinit()
+    diff.line_ops(alloc, norm.as_slice(), edited, &mut ops)?
+    var nl = List(u32).init(alloc)
+    defer nl.deinit()
+    line_starts_lf(edited, &mut nl)?
+    let nlen = u32_of(edited.len)
+    let n = li.line_count()
+    let olen = u32_of(text.len)
+    var first = true
+    let os = ops.as_slice()
+    var q: usize = 0
+    while q +% 4 < os.len {
+        let tag = *(os.get(q) ?? break)
+        let i1 = *(os.get(q +% 1) ?? break)
+        let i2 = *(os.get(q +% 2) ?? break)
+        let j1 = *(os.get(q +% 3) ?? break)
+        let j2 = *(os.get(q +% 4) ?? break)
+        q = q +% 5
+        if tag == 1 { continue }
+        let start = if i1 < n { li.start_of(i1) } else { olen }
+        let end = if i2 < n { li.start_of(i2) } else { olen }
+        let a = *(nl.get(j1 as usize) ?? &nlen)
+        let b = *(nl.get(j2 as usize) ?? &nlen)
+        if not first { add(out, ",")? }
+        first = false
+        add(out, "{\"file\":")?
+        jsonrpc.put_str(out, path)?
+        add(out, ",\"start\":")?
+        jsonrpc.put_u64(out, start as u64)?
+        add(out, ",\"end\":")?
+        jsonrpc.put_u64(out, end as u64)?
+        add(out, ",\"text\":")?
+        jsonrpc.put_str(out, edited.slice(a as usize, b as usize) ?? "")?
+        add(out, "}")?
+    }
+    Ok()
+}
+
+/// Emits the JSON `fixes` array (`[{title, safety, edits: [{file, start, end, text}]}]`)
+/// for diagnostic `diag_id` of `ds` into `o`.
+pub fn put_json_fixes(
+    env: &Env,
+    ds: &Diagnostics,
+    diag_id: u32,
+    cache: &mut JsonFixCache,
+    o: &mut List(u8),
+) Abort!void {
+    let d = *(ds.get(diag_id) ?? return add(o, "[]"))
+    if not d.has_span or not prepare_json_cache(env, ds, d.span.file, cache)? {
+        return add(o, "[]")
+    }
+    let cid = match_cached_diag(ds, diag_id, &cache.an)
+    if cid == NONE { return add(o, "[]") }
+    let text = ds.file_text(d.span.file)
+    let path = cache.path.as_slice()
+    let how = Reanalyze { srv: None, doc: 0, path: path }
+    var passing = List(usize).init(cache.alloc)
+    defer passing.deinit()
+    var fmt_flags = List(bool).init(cache.alloc)
+    defer fmt_flags.deinit()
+    var edited = List(u8).init(cache.alloc)
+    defer edited.deinit()
+    let fixed_msg = ds.get_text(d.message)
+    let fixed_count = with_message(&cache.an, fixed_msg)
+    var k: usize = 0
+    while k < cache.acts.acts.len() {
+        let a = cache.acts.acts[k]
+        if a.diag == cid {
+            let used_fmt = format_action_text(
+                cache.alloc,
+                text,
+                path,
+                &cache.acts,
+                &a,
+                &mut edited,
+            )?
+            if edited_passes(
+                env,
+                cache.alloc,
+                &how,
+                cache.before.as_slice(),
+                cache.before_lin,
+                &cache.acts,
+                &a,
+                true,
+                fixed_msg,
+                fixed_count,
+                edited.as_slice(),
+            )? {
+                passing.push(k)?
+                fmt_flags.push(used_fmt)?
+            }
+        }
+        k = k +% 1
+    }
+    add(o, "[")?
+    var j: usize = 0
+    while j < passing.len() {
+        let idx = *(passing.get(j) ?? break)
+        let a = *(cache.acts.acts.get(idx) ?? break)
+        let used_fmt = *(fmt_flags.get(j) ?? &false)
+        if j > 0 { add(o, ",")? }
+        add(o, "{\"title\":")?
+        jsonrpc.put_str(o, cache.acts.text(a.title_from, a.title_to))?
+        add(o, ",\"safety\":")?
+        let safety = if a.placeholders {
+            "\"HasPlaceholders\""
+        } else if not a.maybe_incorrect and passing.len() == 1 {
+            "\"MachineApplicable\""
+        } else {
+            "\"MaybeIncorrect\""
+        }
+        add(o, safety)?
+        add(o, ",\"edits\":[")?
+        if used_fmt {
+            let _ = format_action_text(cache.alloc, text, path, &cache.acts, &a, &mut edited)?
+            put_formatted_json_edits(cache.alloc, path, text, edited.as_slice(), o)?
+        } else {
+            var ek = a.first
+            while ek < a.first +% a.count {
+                let e = *(cache.acts.edits.get(ek) ?? break)
+                if ek != a.first { add(o, ",")? }
+                add(o, "{\"file\":")?
+                jsonrpc.put_str(o, path)?
+                add(o, ",\"start\":")?
+                jsonrpc.put_u64(o, e.start as u64)?
+                add(o, ",\"end\":")?
+                jsonrpc.put_u64(o, e.end as u64)?
+                add(o, ",\"text\":")?
+                jsonrpc.put_str(o, cache.acts.text(e.from, e.to))?
+                add(o, "}")?
+                ek = ek +% 1
+            }
+        }
+        add(o, "]}")?
+        j = j +% 1
+    }
+    add(o, "]")
+}
+
+// ---------------------------------------------------------------------------
+// `charmc fix` (packages, workspaces, directories, files)
+
+fn join_subpath(out: &mut List(u8), base: []u8, sub: []u8) Abort!void {
+    out.clear()
+    if eq(base, ".") {
+        add(out, sub)
+    } else if eq(sub, ".") {
+        add(out, base)
+    } else {
+        add(out, base)?
+        if base.len > 0 and byte(base, base.len -% 1) != SLASH { add(out, "/")? }
+        add(out, sub)
+    }
+}
+
+fn walk_package_dir(env: &Env, ds: &mut Diagnostics, dir: []u8, files: &mut cli.Files) Abort!void {
+    var mpath = List(u8).init(ds.alloc())
+    defer mpath.deinit()
+    join_subpath(&mut mpath, dir, "charmi.toml")?
+    var quiet = Diagnostics.init(ds.alloc())
+    defer quiet.deinit()
+    var sp = project.search_path_init(&mut quiet, "")?
+    defer sp.deinit()
+    var walked_manifest = false
+    if project.read_manifest(env, &mut quiet, &mut sp, mpath.as_slice(), false)? is Some(i) and
+        sp.manifests.get(i as usize) is Some(m) {
+        walked_manifest = true
+        let mdir = quiet.get_text(m.dir)
+        var sub = List(u8).init(ds.alloc())
+        defer sub.deinit()
+        for r in m.roots.iter() {
+            join_subpath(&mut sub, mdir, quiet.get_text(*r))?
+            if driver.is_dir(env, sub.as_slice()) {
+                cli.walk_dir(env, ds, sub.as_slice(), files)?
+            }
+        }
+        join_subpath(&mut sub, mdir, "tests")?
+        if driver.is_dir(env, sub.as_slice()) {
+            cli.walk_dir(env, ds, sub.as_slice(), files)?
+        }
+    }
+    if not walked_manifest and driver.is_dir(env, dir) { cli.walk_dir(env, ds, dir, files)? }
+    Ok()
+}
+
+fn walk_workspace_or_dir(
+    env: &Env,
+    ds: &mut Diagnostics,
+    dir: []u8,
+    files: &mut cli.Files,
+) Abort!void {
+    var ws_ds = Diagnostics.init(ds.alloc())
+    defer ws_ds.deinit()
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    let found = workspace.load(env, &mut ws_ds, dir, &mut ws)?
+    if found and ws.is_workspace {
+        for m in ws.members.as_slice() {
+            walk_package_dir(env, ds, ws_ds.get_text(m.dir), files)?
+        }
+        return Ok()
+    }
+    if found { return walk_package_dir(env, ds, dir, files) }
+    cli.walk_dir(env, ds, dir, files)
+}
+
+const FIX_USAGE: []u8 =
+    "usage: charmi fix [FILE|DIR...] [--dry-run]\n  apply every machine-applicable fix (decisions D-1860) to each FILE, directory, package or workspace, re-checking after each;\n  --dry-run prints the unified diff instead of writing\n"
+
+/// `charmc fix [FILE|DIR...] [--dry-run]`: 0, or 2 for a usage error or an
 /// unreadable or unwritable file.
 pub fn fix_main(
     env: &Env,
@@ -3854,7 +5167,7 @@ pub fn fix_main(
     stderr: &mut List(u8),
 ) Abort!u8 {
     var dry = false
-    var files: u32 = 0
+    var arg_paths: u32 = 0
     for a in argv {
         if eq(a, "--dry-run") {
             dry = true
@@ -3868,24 +5181,51 @@ pub fn fix_main(
             add(stderr, FIX_USAGE)?
             return Ok(2)
         } else {
-            files = files +% 1
+            arg_paths = arg_paths +% 1
         }
     }
-    if files == 0 {
-        add(stderr, FIX_USAGE)?
-        return Ok(2)
-    }
     let alloc = ds.alloc()
+    var files = cli.Files.init(ds)
+    defer files.deinit()
+    if arg_paths == 0 {
+        var ws_ds = Diagnostics.init(alloc)
+        defer ws_ds.deinit()
+        var ws = workspace.Workspace.init()
+        defer ws.deinit()
+        let found = workspace.load(env, &mut ws_ds, ".", &mut ws)?
+        if not found {
+            add(stderr, FIX_USAGE)?
+            return Ok(2)
+        }
+        if ws.is_workspace and ws.here.is_none() {
+            for m in ws.members.as_slice() {
+                walk_package_dir(env, ds, ws_ds.get_text(m.dir), &mut files)?
+            }
+        } else {
+            let _ = cli.package_files(env, ds, &mut files)?
+        }
+    } else {
+        for path in argv {
+            if path.len == 0 or byte(path, 0) == 45 { continue }
+            if driver.is_dir(env, path) {
+                walk_workspace_or_dir(env, ds, path, &mut files)?
+            } else {
+                cli.add_file(&mut files, path)?
+            }
+        }
+    }
     var status: u8 = 0
-    for path in argv {
-        if path.len == 0 or byte(path, 0) == 45 { continue }
+    var k: usize = 0
+    while k < files.count() {
+        let path = files.path(k)
+        k = k +% 1
         var old = List(u8).init(alloc)
         errdefer old.deinit()
         var new = List(u8).init(alloc)
         errdefer new.deinit()
         var err = List(u8).init(alloc)
         errdefer err.deinit()
-        if fmt.cli.read_file(env, path, &mut old)? != 0 {
+        if cli.read_file(env, path, &mut old)? != 0 {
             add(stderr, "error: cannot read `")?
             add(stderr, path)?
             add(stderr, "`\n")?
@@ -3893,8 +5233,8 @@ pub fn fix_main(
         } else {
             let n = fix_text(env, alloc, path, old.as_slice(), &mut new)?
             if dry {
-                fmt.diff.unified(alloc, old.as_slice(), new.as_slice(), path, path, stdout)?
-            } else if n > 0 and not fmt.cli.write_atomic(env, path, new.as_slice(), &mut err)? {
+                diff.unified(alloc, old.as_slice(), new.as_slice(), path, path, stdout)?
+            } else if n > 0 and not cli.write_atomic(env, path, new.as_slice(), &mut err)? {
                 add(stderr, "error: ")?
                 add(stderr, err.as_slice())?
                 add(stderr, "\n")?

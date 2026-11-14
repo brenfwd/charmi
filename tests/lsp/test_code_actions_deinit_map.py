@@ -101,8 +101,20 @@ class MapDrainTest(unittest.TestCase):
         diags = self.c.open(uri_for("code_actions_deinit_map_after.charmi"), text)
         self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], ["C011"])  # `Bad`'s key stays
 
-    def test_fallible_release_gets_no_generated_deinit(self):
-        self.assertEqual(self.actions_at("const Holder", 6), [])
+    def test_fallible_release_gets_fallible_generated_deinit(self):
+        acts = self.actions_at("const Holder", 6)
+        self.assertIn("Generate `deinit` for `Holder`", [a["title"] for a in acts])
+        act = [a for a in acts if a["title"] == "Generate `deinit` for `Holder`"][0]
+        text = apply_edits(PROGRAM, act["edit"]["changes"][self.uri])
+        self.assertIn(
+            "    pub fn deinit(self: Self) !void {\n"
+            "        let Holder { conn, n: _ } = self\n"
+            "        let _r0 = conn.close()\n"
+            "        _r0?\n"
+            "        Ok()\n"
+            "    }\n",
+            text,
+        )
 
 
 if __name__ == "__main__":
