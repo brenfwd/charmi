@@ -275,6 +275,11 @@ class ScopeHelperTests(unittest.TestCase):
 class PreflightSkipTests(unittest.TestCase):
     """B6: a skipped check is reported, not hidden behind "preflight: ok"."""
 
+    def setUp(self) -> None:  # lint runs real unittest subprocesses on the real tree: tested in test_xlint
+        patcher = mock.patch.object(preflight.lint, "run_lint", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def run_preflight(self, **kw) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(preflight, "find_cached_compiler", return_value=("", False)), \
@@ -301,6 +306,12 @@ class PreflightSkipTests(unittest.TestCase):
 
 class Stage1SeedTests(unittest.TestCase):
     """D-3276: preflight's seed check runs the stage-1 compiler of THIS tree's seed, not the newest cached one."""
+
+    def setUp(self) -> None:  # lint runs real unittest subprocesses on the real tree: tested in test_xlint
+        patcher = mock.patch.object(preflight.lint, "run_lint", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
 
     def test_stage1_comes_from_the_seed_keyed_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
