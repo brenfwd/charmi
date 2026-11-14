@@ -22,6 +22,7 @@
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import driver
+import inputs
 import project
 import std.collections.List
 import std.env.Env
@@ -42,6 +43,7 @@ import std.time.Instant
 import support.pyfmt
 import sys
 import watch_usage
+import workspace
 
 /// The commands `watch` repeats.
 const WATCHABLE: [_][]u8 = ["check", "build", "run", "test", "bench", "fmt"]
@@ -88,6 +90,10 @@ const ZOMBIE: u8 = 90
 const MAX_FILES: u64 = 20000
 // The most of a .gitignore read (a larger one is read up to here).
 const GITIGNORE_MAX: u64 = 1000000
+/// The bytes kept of the path of the file that changed last (its tail).
+const NEWEST_CAP: usize = 240
+/// What the `[Run N, changed ...]` line says when the files fell in number.
+const REMOVED_NOTE: []u8 = "a file was removed"
 
 const SIGTERM: i32 = 15
 const SIGKILL: i32 = 9
@@ -131,6 +137,9 @@ pub fn is_watchable(command: []u8) bool {
 pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var clear = true
     var quiet = false
+    // The `--ignore` patterns, one per line.
+    var ignore = List(u8).init(heap.page())
+    defer ignore.deinit()
     var k: usize = 0
     while k < argv.len {
         let a = argv[k]
@@ -148,13 +157,29 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             clear = false
         } else if eq(a, "-q") or eq(a, "--quiet") {
             quiet = true
+        } else if eq(a, "--ignore") or mem.starts_with(u8, a, "--ignore=") {
+            var pat: []u8 = a.slice(9, a.len) ?? ""
+            if eq(a, "--ignore") {
+                k += 1
+                if k >= argv.len or argv[k].len == 0 {
+                    error_help(
+                        env,
+                        "`--ignore` needs a pattern",
+                        "for example `charmi watch --ignore '*.log' test`",
+                    )
+                    return Ok(2)
+                }
+                pat = argv[k]
+            }
+            put(&mut ignore, pat)?
+            ignore.push(10)?
         } else if mem.starts_with(u8, a, "-") {
             say(env, "error: unknown option `")
             say(env, a)
             say(env, "` of `charmi watch` (its own options come before the command)\n\n")
             say(
                 env,
-                "usage: charmi watch [--no-clear] [-q] [CMD [ARGS...]]\nrun `charmi help watch` for its options\n",
+                "usage: charmi watch [--no-clear] [-q] [--ignore GLOB]... [CMD [ARGS...]]\nrun `charmi help watch` for its options\n",
             )
             return Ok(2)
         } else {
@@ -209,9 +234,11 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     // (the working directory itself stays readable after `rm -r`).
     var root = List(u8).init(heap.page())
     defer root.deinit()
+    var has_manifest = true
     let rel: []u8 = match project.find_manifest(env, ds, ".")? {
         Some(f) => dir_of(ds.get_text(f)),
         None => {
+            has_manifest = false
             if not has_path {
                 error_help(
                     env,
@@ -235,6 +262,16 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     } else {
         put(&mut root, rel)?
     }
+    // The package's directory, then the directories of the workspace's members and of path
+    // dependencies (relative to the package's, an absolute path each), NUL-separated.
+    var root_words = List(u8).init(heap.page())
+    defer root_words.deinit()
+    put(&mut root_words, root.as_slice())?
+    root_words.push(0)?
+    if has_manifest { add_related_roots(env, ds, &mut root_words)? }
+    var roots = List([]u8).init(heap.page())
+    defer roots.deinit()
+    driver.split_words(root_words.as_slice(), &mut roots)?
     let cancel = eq(command, "run") or eq(command, "test") or eq(command, "bench")
     var label = List(u8).init(heap.page())
     defer label.deinit()
@@ -253,14 +290,15 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         rescan_after: eq(command, "fmt"),
         label: label.as_slice(),
     }
-    watch_with_signals(env, root.as_slice(), child_argv.as_slice(), opts)
+    let tree = Tree { roots: roots.as_slice(), ignore: ignore.as_slice() }
+    watch_with_signals(env, tree, child_argv.as_slice(), opts)
 }
 
 // SIGINT, SIGTERM and SIGHUP stop the run in progress, its program
 // included, then the watch (WT4, decisions D-2644): `kill PID` of the
 // watcher alone leaves nothing running.  The exit status is the shell's for
 // the signal (128 + its number).
-fn watch_with_signals(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!u8 {
+fn watch_with_signals(env: &Env, tree: Tree, argv: [][]u8, opts: Options) Abort!u8 {
     var signals = Inbox(Signal).init(heap.page(), signal.DEFAULT_CAP)?
     defer signals.deinit()
     let listening = match signal.listen(
@@ -277,7 +315,7 @@ fn watch_with_signals(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!
     defer listening.stop()
     var rx = signals.receiver() ?? return Ok(1)
     defer rx.close()
-    watch_loop(env, root, argv, opts, &mut rx)
+    watch_loop(env, tree, argv, opts, &mut rx)
 }
 
 // What to try after `listen` failed.
@@ -327,6 +365,54 @@ fn dir_of(p: []u8) []u8 {
     p.slice(0, k -% 1) ?? "."
 }
 
+// The package's directory: the first of the tree's roots.
+fn primary(tree: Tree) []u8 {
+    match tree.roots.get(0) {
+        Some(r) => *r,
+        None => ".",
+    }
+}
+
+// Adds to `words` the real path (NUL-terminated) of directory `dir` (relative to the working
+// directory), unless it, or a directory above it, is there already.
+fn add_root(dir: []u8, words: &mut List(u8)) Abort!void {
+    var real = List(u8).init(heap.page())
+    defer real.deinit()
+    if not inputs.realpath_now(dir, &mut real) { return Ok() }
+    let r = real.as_slice()
+    var i: usize = 0
+    let all = words.as_slice()
+    while i < all.len {
+        var j = i
+        while j < all.len and all[j] != 0 { j += 1 }
+        let have = all.slice(i, j) ?? ""
+        if eq(have, r) or
+            (mem.starts_with(u8, r, have) and r.len > have.len and r[have.len] == SLASH) {
+            return Ok()
+        }
+        i = j +% 1
+    }
+    put(words, r)?
+    words.push(0)?
+    Ok()
+}
+
+// The directories whose files also change what the package builds (WT3): the other members of its
+// workspace and the path dependencies of the members.  (A dependency's own path dependencies are
+// not followed.)
+fn add_related_roots(env: &Env, ds: &mut Diagnostics, words: &mut List(u8)) Abort!void {
+    var ws = workspace.Workspace.init()
+    defer ws.deinit()
+    if not workspace.load(env, ds, ".", &mut ws)? { return Ok() }
+    for m in ws.members.as_slice() { add_root(ds.get_text(m.dir), words)? }
+    for d in ws.deps.as_slice() {
+        let owner = ws.members.get(d.member as usize) ?? continue
+        let dep = workspace.join_text(ds, owner.dir, d.path)?
+        add_root(ds.get_text(dep), words)?
+    }
+    Ok()
+}
+
 fn ms(d: u64) Duration { Duration.from_millis(d) }
 
 fn elapsed_ms(env: &Env, since: Instant) u64 {
@@ -350,21 +436,26 @@ const State = struct {
     /// it without an event.
     last_walk: Instant,
     walk_every: u64,
+    /// The runs started (the `[Run N]` counter).
+    runs: u64,
+    /// What changed since the last run started: a path (the tail of it), or REMOVED_NOTE.
+    changed: [NEWEST_CAP]u8,
+    changed_len: usize,
 }
 
 // The loop: run, poll, run again; returns only when the root goes away.
 fn watch_loop(
     env: &Env,
-    root: []u8,
+    tree: Tree,
     argv: [][]u8,
     opts: Options,
     rx: &mut InboxReceiver(Signal),
 ) Abort!u8 {
     let notify = sys.notify_open()
     defer sys.close_fd(notify)
-    let fp = match scan(root, notify) {
+    let fp = match scan(tree, notify) {
         Ok(f) => f,
-        Err(why) => return Ok(walk_failed(env, root, why)),
+        Err(why) => return Ok(walk_failed(env, primary(tree), why)),
     }
     var st = State {
         fp: fp,
@@ -373,23 +464,28 @@ fn watch_loop(
         notify: notify,
         last_walk: env.clock().now(),
         walk_every: if notify >= 0 { NOTIFY_WALK_MS } else { POLL_MIN_MS },
+        runs: 0,
+        changed: [0u8] ** NEWEST_CAP,
+        changed_len: 0,
     }
     loop {
         if signalled(rx) is Some(sig) { return Ok(stopped_by(env, sig, opts)) }
         if st.pending and elapsed_ms(env, st.last_change) >= DEBOUNCE_MS {
             st.pending = false
+            st.runs = st.runs +% 1
             if opts.clear { say_out(env, CLEAR_SCREEN) }
             if not opts.quiet {
+                say_run(env, primary(tree), &mut st)
                 say(env, "[Running ")
                 say(env, opts.label)
                 say(env, "]\n")
             }
             let c = Command.new(argv)
             match env.spawner().spawn(heap.page(), &c) {
-                Ok(ch) => match supervise(env, root, ch, &mut st, opts, rx) {
+                Ok(ch) => match supervise(env, tree, ch, &mut st, opts, rx) {
                     Ok(None) => {},
                     Ok(Some(sig)) => return Ok(stopped_by(env, sig, opts)),
-                    Err(why) => return Ok(walk_failed(env, root, why)),
+                    Err(why) => return Ok(walk_failed(env, primary(tree), why)),
                 },
                 Err(_) => {
                     error_help(env, "cannot start the command", "run it by hand to see why")
@@ -399,7 +495,7 @@ fn watch_loop(
             continue
         }
         env.clock().sleep(ms(TICK_MS))
-        if poll(env, root, &mut st) is Err(why) { return Ok(walk_failed(env, root, why)) }
+        if poll(env, tree, &mut st) is Err(why) { return Ok(walk_failed(env, primary(tree), why)) }
     }
 }
 
@@ -407,21 +503,58 @@ fn watch_loop(
 // is no inotify, or when `walk_every` has passed; a change sets `pending`
 // and `last_change`.  The walks stay POLL_FACTOR times their own time
 // apart.  True when the tree changed.
-fn poll(env: &Env, root: []u8, st: &mut State) WalkError!bool {
+fn poll(env: &Env, tree: Tree, st: &mut State) WalkError!bool {
     let hinted = sys.notify_drain(st.notify)
     if not hinted and elapsed_ms(env, st.last_walk) < st.walk_every { return Ok(false) }
     let walk_start = env.clock().now()
-    let now_fp = scan(root, st.notify)?
+    let now_fp = scan(tree, st.notify)?
     st.last_walk = env.clock().now()
     let walk_ms = elapsed_ms(env, walk_start)
     let floor = if st.notify >= 0 { NOTIFY_WALK_MS } else { POLL_MIN_MS }
     let spaced = if walk_ms *% POLL_FACTOR > floor { walk_ms *% POLL_FACTOR } else { floor }
     st.walk_every = if spaced > WALK_MAX_MS { WALK_MAX_MS } else { spaced }
     if now_fp.same(&st.fp) { return Ok(false) }
+    note_change(st, &now_fp)
     st.fp = now_fp
     st.pending = true
     st.last_change = env.clock().now()
     Ok(true)
+}
+
+// Remembers what `now_fp` (a tree that differs from `st.fp`) changed: the file saved last, or that
+// files went away.
+fn note_change(st: &mut State, now_fp: &Fingerprint) void {
+    let what: []u8 = if now_fp.files < st.fp.files or now_fp.newest_len == 0 {
+        REMOVED_NOTE
+    } else {
+        now_fp.newest_path()
+    }
+    var k: usize = 0
+    while k < what.len and k < NEWEST_CAP {
+        st.changed[k] = what[k]
+        k += 1
+    }
+    st.changed_len = k
+}
+
+// `[Run 3, changed src/main.charmi]` (`[Run 1]` for the first run); the file's path is relative to
+// the package's directory `root` when it is below it.  Forgets the change.
+fn say_run(env: &Env, root: []u8, st: &mut State) void {
+    var m = List(u8).init(heap.page())
+    defer m.deinit()
+    var ok = m.extend_from_slice("[Run ").is_ok()
+    ok = ok and put_dec(&mut m, st.runs).is_ok()
+    if st.changed_len > 0 {
+        var what: []u8 = st.changed.slice(0, st.changed_len) ?? ""
+        if mem.starts_with(u8, what, root) and what.len > root.len and what[root.len] == SLASH {
+            what = what[root.len +% 1..what.len]
+        }
+        ok = ok and m.extend_from_slice(", changed ").is_ok()
+        ok = ok and m.extend_from_slice(what).is_ok()
+    }
+    ok = ok and m.extend_from_slice("]\n").is_ok()
+    if ok { say(env, m.as_slice()) }
+    st.changed_len = 0
 }
 
 // Waits for run `child` to end, polling the tree meanwhile: a change
@@ -431,7 +564,7 @@ fn poll(env: &Env, root: []u8, st: &mut State) WalkError!bool {
 // is seen at the next save).  A signal stops the child and comes back.
 fn supervise(
     env: &Env,
-    root: []u8,
+    tree: Tree,
     child: process.Child,
     st: &mut State,
     opts: Options,
@@ -457,7 +590,7 @@ fn supervise(
                 if not opts.quiet { say_finished(env, status, elapsed_ms(env, started)) }
                 if opts.rescan_after {
                     let _ = sys.notify_drain(st.notify)
-                    if scan(root, st.notify) is Ok(f) { st.fp = f }
+                    if scan(tree, st.notify) is Ok(f) { st.fp = f }
                 }
                 if held is Some(_) { return Ok(held) }
                 if not opts.quiet and not st.pending { say(env, "Waiting for changes...\n") }
@@ -468,7 +601,7 @@ fn supervise(
             Err(_) => return Ok(None),
         }
         if opts.rescan_after { continue }
-        let changed = match poll(env, root, st) {
+        let changed = match poll(env, tree, st) {
             Ok(c) => c,
             Err(why) => {
                 stop(env, ch)
@@ -723,9 +856,46 @@ const WalkError = enum {
 const Fingerprint = struct {
     sum: u64,
     files: u64,
+    /// The file with the latest modification time (its time, and the tail of its path): the file a
+    /// save changed, for the `[Run N, changed ...]` line.
+    newest_mtime: u64,
+    newest_len: usize,
+    newest: [NEWEST_CAP]u8,
+
+    fn empty() Fingerprint {
+        Fingerprint {
+            sum: 0,
+            files: 0,
+            newest_mtime: 0,
+            newest_len: 0,
+            newest: [0u8] ** NEWEST_CAP
+        }
+    }
 
     fn same(self: &Self, other: &Fingerprint) bool {
         self.sum == other.sum and self.files == other.files
+    }
+
+    fn newest_path(self: &Self) []u8 { self.newest.slice(0, self.newest_len) ?? "" }
+
+    /// `path` (modified at `mtime`) becomes the newest file when it is newer than the one held.
+    fn note(self: &mut Self, path: []u8, mtime: u64) {
+        if mtime <= self.newest_mtime { return }
+        let keep = if path.len > NEWEST_CAP { NEWEST_CAP } else { path.len }
+        var k: usize = 0
+        for b in path.slice(path.len -% keep, path.len) ?? "" {
+            if k < NEWEST_CAP { self.newest[k] = b }
+            k = k +% 1
+        }
+        self.newest_len = keep
+        self.newest_mtime = mtime
+    }
+
+    /// The fingerprint of two trees together.
+    fn merge(self: &mut Self, other: &Fingerprint) {
+        self.sum = self.sum +% other.sum
+        self.files = self.files +% other.files
+        self.note(other.newest_path(), other.newest_mtime)
     }
 }
 
@@ -744,12 +914,21 @@ pub fn ignored(name: []u8, at_root: bool) bool {
 /// Whether the root's .gitignore `text` excludes `rel` (a path under the root, `/`-separated; `is_dir`
 /// for a directory).  The common subset: `#` comments, `name`, `*.log` and `?` (in any directory),
 /// `/x` and `a/b` (from the root), `dir/` (directories only), `**/`; later lines win, `!pat`
-/// re-includes.  Only the root's file is read (a nested .gitignore is not).
+/// re-includes.
 pub fn gitignored(text: []u8, rel: []u8, is_dir: bool) bool {
+    gitignore_verdict(text, rel, is_dir) == VERDICT_IGNORE
+}
+
+/// What a .gitignore says of a path: nothing, ignore it, or (`!pat`) keep it.
+const VERDICT_NONE: u8 = 0
+const VERDICT_IGNORE: u8 = 1
+const VERDICT_KEEP: u8 = 2
+
+fn gitignore_verdict(text: []u8, rel: []u8, is_dir: bool) u8 {
     var b = rel.len
     while b > 0 and rel[b -% 1] != SLASH { b = b -% 1 }
     let base = rel.slice(b, rel.len) ?? rel
-    var out = false
+    var out = VERDICT_NONE
     var rest = text
     while rest.len > 0 {
         var line = match mem.index_of(u8, rest, 10) {
@@ -783,7 +962,7 @@ pub fn gitignored(text: []u8, rel: []u8, is_dir: bool) bool {
         let anchored = mem.index_of(u8, line, SLASH).is_some()
         if mem.starts_with(u8, line, "/") { line = line.slice(1, line.len) ?? "" }
         let hit = if anchored { glob(line, rel) } else { glob(line, base) }
-        if hit { out = not neg }
+        if hit { out = if neg { VERDICT_KEEP } else { VERDICT_IGNORE } }
     }
     out
 }
@@ -850,18 +1029,104 @@ fn fnv_u64(h: u64, v: u64) u64 {
 }
 
 // `fingerprint`, out of memory as a WalkError.
-fn scan(root: []u8, notify: i32) WalkError!Fingerprint {
-    match fingerprint(root, notify) {
-        Ok(r) => r,
-        Err(_) => Err(WalkError.NoMemory),
+fn scan(tree: Tree, notify: i32) WalkError!Fingerprint {
+    var total = Fingerprint.empty()
+    var k: usize = 0
+    for root in tree.roots {
+        match fingerprint(root, tree.ignore, notify) {
+            Ok(Ok(f)) => {
+                total.merge(&f)
+                if total.files > MAX_FILES { return Err(WalkError.TooMany) }
+            },
+            // A path dependency that is not there (yet) is not watched; only the package must be.
+            Ok(Err(WalkError.Gone)) => if k == 0 { return Err(WalkError.Gone) },
+            Ok(Err(why)) => return Err(why),
+            Err(_) => return Err(WalkError.NoMemory),
+        }
+        k = k +% 1
     }
+    Ok(total)
+}
+
+/// What is watched: the package's directory first, then those of its workspace members and path
+/// dependencies, and the `--ignore` patterns (.gitignore syntax, one per line).
+const Tree = struct {
+    roots: [][]u8,
+    ignore: []u8,
+}
+
+/// One .gitignore in effect: its directory and text, as ranges of the walk's buffer.
+const IgnoreEntry = struct {
+    dir_from: usize,
+    dir_to: usize,
+    text_from: usize,
+    text_to: usize,
+}
+
+// Drops the .gitignore files of directories that do not hold `dir` (the walk has left them).
+fn pop_ignores(buf: &List(u8), entries: &mut List(IgnoreEntry), dir: []u8) void {
+    while entries.len() > 0 {
+        let e = *(entries.get(entries.len() -% 1) ?? return)
+        let d = buf.as_slice().slice(e.dir_from, e.dir_to) ?? return
+        let inside = mem.starts_with(u8, dir, d) and dir.len > d.len and dir[d.len] == SLASH
+        if eq(dir, d) or inside { return }
+        entries.truncate(entries.len() -% 1)
+    }
+}
+
+// Reads `dir/.gitignore` (when there is one) into the buffer and makes it the innermost entry.
+fn push_ignores(
+    buf: &mut List(u8),
+    entries: &mut List(IgnoreEntry),
+    dir: []u8,
+    scratch: &mut List(u8),
+) Abort!void {
+    scratch.clear()
+    put(scratch, dir)?
+    put(scratch, "/.gitignore")?
+    let text_from = buf.len() +% dir.len
+    put(buf, dir)?
+    let _ = sys.read_regular(scratch.as_slice(), GITIGNORE_MAX, buf)
+    if buf.len() == text_from {
+        buf.truncate(text_from -% dir.len)
+        return Ok()
+    }
+    entries.push(IgnoreEntry {
+        dir_from: text_from -% dir.len,
+        dir_to: text_from,
+        text_from: text_from,
+        text_to: buf.len(),
+    })?
+    Ok()
+}
+
+// Whether the .gitignore files in effect, then the `--ignore` patterns (relative to `root`), exclude `path`.
+fn is_excluded(
+    buf: &List(u8),
+    entries: &List(IgnoreEntry),
+    cli: []u8,
+    root: []u8,
+    path: []u8,
+    is_dir: bool,
+) bool {
+    var verdict = VERDICT_NONE
+    for e in entries.as_slice() {
+        let rel = path.slice(e.dir_to -% e.dir_from +% 1, path.len) ?? continue
+        let v = gitignore_verdict(buf.as_slice().slice(e.text_from, e.text_to) ?? "", rel, is_dir)
+        if v != VERDICT_NONE { verdict = v }
+    }
+    if cli.len > 0 {
+        let v = gitignore_verdict(cli, path.slice(root.len +% 1, path.len) ?? path, is_dir)
+        if v != VERDICT_NONE { verdict = v }
+    }
+    verdict == VERDICT_IGNORE
 }
 
 /// The fingerprint of the tree under `root` (symbolic links are not
 /// followed into directories); each directory read is watched on inotify
 /// descriptor `notify` (when not -1), so a new one is watched from its
 /// first walk on.
-fn fingerprint(root: []u8, notify: i32) Abort!WalkError!Fingerprint {
+fn fingerprint(root: []u8, cli_ignore: []u8, notify: i32) Abort!WalkError!Fingerprint {
     let top = match sys.stat_ids(root, false) {
         Some(t) => t,
         None => return Ok(
@@ -869,7 +1134,7 @@ fn fingerprint(root: []u8, notify: i32) Abort!WalkError!Fingerprint {
         ),
     }
     if (top.mode & S_IFMT) != S_IFDIR { return Ok(Err(WalkError.Gone)) }
-    var fp = Fingerprint { sum: 0, files: 0 }
+    var fp = Fingerprint.empty()
     // Directories still to read: their paths, NUL-separated.
     var todo = List(u8).init(heap.page())
     defer todo.deinit()
@@ -879,13 +1144,12 @@ fn fingerprint(root: []u8, notify: i32) Abort!WalkError!Fingerprint {
     defer dir.deinit()
     var path = List(u8).init(heap.page())
     defer path.deinit()
-    // The root's .gitignore (D-2067 "Reviews"): read on every walk, so an edit to it applies at once.
-    var gi = List(u8).init(heap.page())
-    defer gi.deinit()
-    path.clear()
-    put(&mut path, root)?
-    put(&mut path, "/.gitignore")?
-    let _ = sys.read_regular(path.as_slice(), GITIGNORE_MAX, &mut gi)
+    // The .gitignore files of the directories above the one being read (D-2067 "Reviews"), read
+    // on every walk, so an edit to one applies at once; a nested file applies below its directory.
+    var gi_buf = List(u8).init(heap.page())
+    defer gi_buf.deinit()
+    var gi_entries = List(IgnoreEntry).init(heap.page())
+    defer gi_entries.deinit()
     put(&mut todo, root)?
     todo.push(0)?
     while todo.len() > 0 {
@@ -897,6 +1161,8 @@ fn fingerprint(root: []u8, notify: i32) Abort!WalkError!Fingerprint {
         put(&mut dir, all.slice(s, all.len -% 1) ?? "")?
         todo.truncate(s)
         let at_root = eq(dir.as_slice(), root)
+        pop_ignores(&gi_buf, &mut gi_entries, dir.as_slice())
+        push_ignores(&mut gi_buf, &mut gi_entries, dir.as_slice(), &mut path)?
         names.clear()
         let _ = sys.notify_add(notify, dir.as_slice())
         if sys.list_dir(dir.as_slice(), &mut names) != 0 {
@@ -917,8 +1183,16 @@ fn fingerprint(root: []u8, notify: i32) Abort!WalkError!Fingerprint {
             put(&mut path, name)?
             let ids = sys.stat_ids(path.as_slice(), true) ?? continue
             let kind = ids.mode & S_IFMT
-            let rel = path.as_slice().slice(root.len +% 1, path.len()) ?? ""
-            if gitignored(gi.as_slice(), rel, kind == S_IFDIR) { continue }
+            if is_excluded(
+                &gi_buf,
+                &gi_entries,
+                cli_ignore,
+                root,
+                path.as_slice(),
+                kind == S_IFDIR,
+            ) {
+                continue
+            }
             if kind == S_IFDIR {
                 put(&mut todo, path.as_slice())?
                 todo.push(0)?
@@ -937,6 +1211,7 @@ fn fingerprint(root: []u8, notify: i32) Abort!WalkError!Fingerprint {
             h = fnv_u64(h, f.ino)
             h = fnv_u64(h, f.size)
             h = fnv_u64(h, u64.try_from(f.mtime_ns) ?? 0)
+            fp.note(path.as_slice(), u64.try_from(f.mtime_ns) ?? 0)
             fp.sum = fp.sum +% h
             fp.files = fp.files +% 1
             if fp.files > MAX_FILES { return Ok(Err(WalkError.TooMany)) }
@@ -997,4 +1272,33 @@ test "a manifest's directory" {
     testing.expect(eq(dir_of("../charmi.toml"), ".."))?
     testing.expect(eq(dir_of("/charmi.toml"), "/"))?
     testing.expect(eq(dir_of("a/b/charmi.toml"), "a/b"))?
+}
+
+test "a .gitignore says ignore, keep or nothing" {
+    testing.expect(gitignore_verdict("*.gen\n!keep.gen\n", "a.gen", false) == VERDICT_IGNORE)?
+    testing.expect(gitignore_verdict("*.gen\n!keep.gen\n", "keep.gen", false) == VERDICT_KEEP)?
+    testing.expect(gitignore_verdict("*.gen\n", "a.rs", false) == VERDICT_NONE)?
+}
+
+test "the fingerprint remembers the newest file's path, its tail when long" {
+    var a = Fingerprint.empty()
+    a.note("src/old.charmi", 5)
+    a.note("src/new.charmi", 9)
+    a.note("src/older.charmi", 7)
+    testing.expect(eq(a.newest_path(), "src/new.charmi"))?
+    var b = Fingerprint.empty()
+    b.note("lib/other.charmi", 12)
+    a.merge(&b)
+    testing.expect(eq(a.newest_path(), "lib/other.charmi"))?
+    var long = List(u8).init(heap.page())
+    defer long.deinit()
+    var k: usize = 0
+    while k < NEWEST_CAP +% 10 {
+        long.push(97)?
+        k += 1
+    }
+    long.push(98)?
+    a.note(long.as_slice(), 20)
+    testing.expect(a.newest_len == NEWEST_CAP)?
+    testing.expect(*(a.newest_path().get(NEWEST_CAP -% 1) ?? &0) == 98)?
 }

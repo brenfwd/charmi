@@ -154,11 +154,14 @@ class WatchTest(unittest.TestCase):
     def test_runs_again_on_save(self) -> None:
         w = self.watch("fmt", "--check")
         w.wait_for(WAITING)
-        self.assertEqual(w.seen[0], "[Running charmi fmt --check]")
-        self.assertRegex(w.seen[1], r"^\[Finished: ok in \d+\.\d\ds\]$")
-        self.assertEqual(w.seen[2:], [WAITING])
+        self.assertEqual(w.seen[0], "[Run 1]")
+        self.assertEqual(w.seen[1], "[Running charmi fmt --check]")
+        self.assertRegex(w.seen[2], r"^\[Finished: ok in \d+\.\d\ds\]$")
+        self.assertEqual(w.seen[3:], [WAITING])
         self.write("src/main.charmi", MAIN + "\n// edited\n")
         w.wait_for(WAITING, 10)
+        # WT6: the run counter and the file that changed.
+        self.assertEqual(w.seen[4], "[Run 2, changed src/main.charmi]")
         # From a subdirectory: the package's root is watched (the nearest charmi.toml).
         w2 = Watcher(os.path.join(self.pkg, "src"), self.env, "fmt", "--check")
         self.watchers.append(w2)
@@ -186,6 +189,50 @@ class WatchTest(unittest.TestCase):
         self.write("src/data", "not ignored: /data/ is a directory at the root")
         w.wait_for(WAITING, 10)
         self.assertEqual(w.runs(), 3, w.seen)
+
+    def test_ignore_option_and_nested_gitignore(self) -> None:
+        # WT5: `--ignore GLOB` (repeatable, `--ignore=GLOB`) and a .gitignore below the root.
+        self.write("src/.gitignore", "*.gen\n!keep.gen\n")
+        w = self.watch("--ignore", "*.tmp", "--ignore=scratch/", "fmt", "--check")
+        w.wait_for(WAITING)
+        for rel in ("a.tmp", "src/b.tmp", "scratch/c", "src/x.gen", "src/deep/y.gen"):
+            self.write(rel, "x")
+        w.sentinel_run(self)
+        # The nested file applies below its directory only, and `!keep.gen` re-includes.
+        self.write("x.gen", "not ignored here")
+        w.wait_for(WAITING, 10)
+        self.write("src/keep.gen", "re-included")
+        w.wait_for(WAITING, 10)
+        self.assertEqual(w.runs(), 4, w.seen)
+        self.assertEqual(self.charmi("watch", "--ignore").returncode, 2)
+
+    def test_path_dependencies_and_members_are_watched(self) -> None:
+        # WT3: a path dependency's files and the other members of a workspace.
+        lib = os.path.join(self.tmp, "lib")
+        os.makedirs(os.path.join(lib, "src"))
+        with open(os.path.join(lib, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "watchlib"\n')
+        with open(os.path.join(lib, "src", "lib.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn one() u32 { 1 }\n")
+        self.write("charmi.toml", '[package]\nname = "watchapp"\n\n[dependencies]\nwatchlib = { path = "../lib" }\n')
+        w = self.watch("fmt", "--check")
+        w.wait_for(WAITING)
+        with open(os.path.join(lib, "src", "lib.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn one() u32 { 2 }\n")
+        w.wait_for(WAITING, 10)
+        self.assertIn("[Run 2, changed " + os.path.join(os.path.realpath(lib), "src", "lib.charmi") + "]", w.seen)
+
+    def test_workspace_members_are_watched(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        for name in ("a", "b"):
+            self.write(f"crates/{name}/charmi.toml", f'[package]\nname = "m{name}"\n')
+            self.write(f"crates/{name}/src/lib.charmi", "pub fn one() u32 { 1 }\n")
+        w = Watcher(os.path.join(self.pkg, "crates", "a"), self.env, "fmt", "--check")
+        self.watchers.append(w)
+        w.wait_for(WAITING)
+        self.write("crates/b/src/lib.charmi", "pub fn one() u32 { 2 }\n")
+        w.wait_for(WAITING, 10)
+        self.assertEqual(w.runs(), 2, w.seen)
 
     def test_rename_save_and_new_directory(self) -> None:
         w = self.watch("fmt", "--check")
@@ -311,7 +358,7 @@ class WatchTest(unittest.TestCase):
         self.assertTrue(r.stderr.startswith("error: unknown option `--poll` of `charmi watch`"), r.stderr)
         r = self.charmi("help", "watch")
         self.assertEqual(r.returncode, 0)
-        self.assertTrue(r.stdout.startswith("usage: charmi watch [--no-clear] [-q] [CMD [ARGS...]]"), r.stdout)
+        self.assertTrue(r.stdout.startswith("usage: charmi watch [--no-clear] [-q] [--ignore GLOB]... [CMD [ARGS...]]"), r.stdout)
         self.assertEqual(self.charmi("watch", "--help").stdout, r.stdout)
         self.assertIn("watch [CMD]", self.charmi("help").stdout)
         # cargo-watch's `--` before the command.
