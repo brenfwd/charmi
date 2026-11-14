@@ -45,6 +45,7 @@ import std.io
 import std.mem
 import std.meta.build.build
 import std.meta.text
+import std.os
 import std.str.fmt
 import std.testing
 import std.wire
@@ -69,6 +70,9 @@ pub const Level = enum {
     Messages,
 }
 
+// `spare_at` while no `spare` slice is outstanding.
+const NO_SPARE: usize = 0xFFFFFFFFFFFFFFFF
+
 /// How much the read-ahead takes from a reader at a time.
 pub const READ_CHUNK: usize = 16384
 
@@ -79,9 +83,9 @@ pub const NAME_MAX: usize = 32
 pub const Reject = enum {
     /// A size (`value`) over its limit (`max`), e.g. an inflated size.
     TooLarge(Limit),
-    /// A value the layer rejects (a bad checksum, a bad tag), as the layer
-    /// says.
-    Invalid(i64),
+    /// A value the layer rejects (a bad checksum): `value` found, `expected`
+    /// the right one (0 when the layer has none: a malformed header).
+    Invalid(Expect),
     /// The framer's (or the codec's) error: a bad prefix, a frame over `max`.
     Wire(wire.Error),
     /// A size (`value`) under its minimum (`min`), e.g. a data length below
@@ -107,6 +111,36 @@ pub const Reject = enum {
     /// `at`): written as it is, the reader would cut it in two.
     Delimiter(u64),
     @from(mem.AllocError) OutOfMemory,
+
+    /// A short name for the reason, for logs and close codes: "too-large",
+    /// "invalid", "wire", "too-small", "mismatch", "inflate", "auth-failed",
+    /// "cipher", "nonce-exhausted", "delimiter", "out-of-memory".
+    pub fn name(self: &Self) []u8 {
+        match *self {
+            Reject.TooLarge(_) => "too-large",
+            Reject.Invalid(_) => "invalid",
+            Reject.Wire(_) => "wire",
+            Reject.TooSmall(_) => "too-small",
+            Reject.Mismatch(_) => "mismatch",
+            Reject.Inflate(_) => "inflate",
+            Reject.AuthFailed => "auth-failed",
+            Reject.Cipher(_) => "cipher",
+            Reject.NonceExhausted => "nonce-exhausted",
+            Reject.Delimiter(_) => "delimiter",
+            Reject.OutOfMemory => "out-of-memory",
+        }
+    }
+
+    /// `Invalid` for a malformed value with no single right one (a bad
+    /// header field): printed as the signed `value`.
+    pub fn malformed(value: i64) Self {
+        Reject.Invalid(Expect { value: value.bit_cast(u64), expected: 0 })
+    }
+
+    /// `Invalid` for a value that should have been `expected` (a checksum).
+    pub fn invalid(value: u64, expected: u64) Self {
+        Reject.Invalid(Expect { value: value, expected: expected })
+    }
 }
 
 /// `value` against `max`.
@@ -146,7 +180,7 @@ pub const Error = enum {
     Layer(Fault),
     /// The stream ended inside a frame (`why`: `TooLarge` with the bytes
     /// held as `value`).
-    Truncated(Fault),
+    StreamEnd(Fault),
     /// `enable` / `disable` of a byte layer while a frame is partly cut.
     NotAtBoundary(Fault),
     /// `feed` past the read-ahead bound (`why`: `TooLarge`).
@@ -157,11 +191,26 @@ pub const Error = enum {
     @from Io(io.IoError),
     @from(mem.AllocError) OutOfMemory,
 
+    /// A short name of what went wrong, for logs and close codes: a layer's
+    /// `Reject.name()` for `Layer`, else the variant ("stream-end",
+    /// "not-at-boundary", "buffered", "already-on", "io", "out-of-memory").
+    pub fn kind(self: &Self) []u8 {
+        match *self {
+            Error.Layer(f) => f.why.name(),
+            Error.StreamEnd(_) => "stream-end",
+            Error.NotAtBoundary(_) => "not-at-boundary",
+            Error.Buffered(_) => "buffered",
+            Error.AlreadyOn(_) => "already-on",
+            Error.Io(_) => "io",
+            Error.OutOfMemory => "out-of-memory",
+        }
+    }
+
     /// The fault, or None for `Io` and `OutOfMemory`.
     pub fn fault(self: &Self) ?Fault {
         match *self {
             Error.Layer(f) => Some(f),
-            Error.Truncated(f) => Some(f),
+            Error.StreamEnd(f) => Some(f),
             Error.NotAtBoundary(f) => Some(f),
             Error.Buffered(f) => Some(f),
             Error.AlreadyOn(f) => Some(f),
@@ -177,7 +226,7 @@ pub const Error = enum {
                 fmt("{}: frame {}: ", f.layer(), f.frame).write_to(w)?
                 write_reject(&f.why, w)
             },
-            Error.Truncated(f) => fmt(
+            Error.StreamEnd(f) => fmt(
                 "{}: the stream ends inside frame {} ({} bytes of it read)",
                 f.layer(),
                 f.frame,
@@ -209,7 +258,11 @@ pub const Error = enum {
 fn write_reject(r: &Reject, w: dyn io.Writer) io.IoError!void {
     match *r {
         Reject.TooLarge(l) => fmt("size {} exceeds max {}", l.value, l.max).write_to(w),
-        Reject.Invalid(v) => fmt("invalid value {}", v).write_to(w),
+        Reject.Invalid(x) => if x.expected == 0 {
+            fmt("invalid value {}", x.value.bit_cast(i64)).write_to(w)
+        } else {
+            fmt("invalid value {}, expected {}", x.value, x.expected).write_to(w)
+        },
         Reject.Wire(e) => fmt("{}", e).write_to(w),
         Reject.TooSmall(f) => fmt("size {} is below the minimum {}", f.value, f.min).write_to(w),
         Reject.Mismatch(x) => fmt("size {}, expected {}", x.value, x.expected).write_to(w),
@@ -829,7 +882,7 @@ pub const Zlib = struct {
             Err(e) => return Err(Reject.Wire(e)),
         }
         if declared < 0 {
-            return Err(Reject.Invalid(declared as i64))
+            return Err(Reject.malformed(declared as i64))
         }
         let size = (declared as i64).bit_cast(u64) as usize
         if size > self.inflate_max { return Err(too_large(size, self.inflate_max)) }
@@ -979,7 +1032,7 @@ fn inflate_raw(data: []u8, out: &mut List(u8), max: usize) Reject!void {
 /// Appends a 4-byte big-endian CRC-32/ISO-HDLC trailer (`std.hash.crc32`) to
 /// each frame on write and checks and strips it on read.  A frame shorter than
 /// 4 bytes is `Reject.TooSmall`; a bad checksum is `Reject.Invalid` with the
-/// received value.
+/// received and the computed value.
 pub const Crc32 = struct {
     pub const LEVEL: Level = Level.Frames
     pub const NAME: []u8 = "crc32"
@@ -1001,7 +1054,7 @@ pub const Crc32 = struct {
             (raw[body_len +% 3] as u32)
         let expected = crc32.crc32(raw[0..body_len])
         if got != expected {
-            return Err(Reject.Invalid(got as i64))
+            return Err(Reject.invalid(got as u64, expected as u64))
         }
         frame.truncate(body_len)
         Ok()
@@ -1089,6 +1142,23 @@ const TapLine = @satisfies(io.Writer) struct {
     pub fn flush(self: &mut Self) io.IoError!void { Ok() }
 
     fn text(self: &Self) []u8 { self.buf.slice(0, self.len) ?? "" }
+}
+
+/// A `Tap` sink that prints each message to standard error, one line:
+/// `read 3 Chat { text: "hi" }`.  A failed write to stderr is ignored (a
+/// tap must not fail the stream).
+///
+///     pub tap: pipe.Tap(pipe.TapStderr),
+pub const TapStderr = struct {
+    pub fn init() Self { Self {} }
+
+    pub fn line(self: &mut Self, dir: []u8, n: u64, text: []u8) void {
+        var buf = TapLine { buf: [0u8] ** TAP_LINE, len: 0 }
+        let _ = fmt("{} {} {}\n", dir, n, text).write_to(&mut buf)
+        // A line cut at `TAP_LINE` still ends in a newline.
+        if buf.len == TAP_LINE { buf.buf[TAP_LINE - 1] = 10 }
+        let _ = os.write_fd(2, buf.text())
+    }
 }
 
 /// Rewrites the messages of the type `E` (a dispatch enum or a packet): `on_read`
@@ -1495,6 +1565,8 @@ pub fn Stack(comptime L: type) type {
         // The longest frame `next` accepts (the framer's `max` until
         // `limit_reads`).
         read_max: usize,
+        // Where the last `spare` slice starts in `raw`.
+        spare_at: usize,
         alloc: mem.Allocator,
         /// The protocol version the codec reads and writes (`wire.Ctx.LATEST`
         /// until set: `stack.cx = wire.Ctx.at(v)`).
@@ -1550,6 +1622,7 @@ pub fn Stack(comptime L: type) type {
                 dropped_in: 0,
                 dropped_out: 0,
                 read_max: FRAMING.max,
+                spare_at: NO_SPARE,
                 alloc: alloc,
                 cx: wire.Ctx.LATEST,
             }
@@ -1574,6 +1647,7 @@ pub fn Stack(comptime L: type) type {
                 dropped_in,
                 dropped_out,
                 read_max: _,
+                spare_at: _,
                 alloc,
                 cx,
             } = self
@@ -1692,11 +1766,32 @@ pub fn Stack(comptime L: type) type {
         /// bytes, and never past `BUFFER_MAX`); returns how many (0: the end
         /// of the stream).
         pub fn fill(self: &mut Self, r: dyn io.Reader) Error!usize {
+            let dst = self.spare()?
+            let n = match r.read(dst) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.commit(0)
+                    return Err(Error.Io(e))
+                },
+            }
+            Ok(self.commit(n))
+        }
+
+        /// The read-ahead's free tail (at most `READ_CHUNK` bytes, never past
+        /// `BUFFER_MAX`) for a transport to read into directly, with no copy
+        /// (`feed` copies): when the read needs more than `fill`'s `io.Reader`
+        /// (a park between reads, a cancel check), read into this and call
+        /// `commit(n)` with the bytes that arrived.  `Buffered` when the
+        /// read-ahead is full.  Call `commit` before any other method.
+        pub fn spare(self: &mut Self) Error![]mut u8 {
             comptime if DGRAM {
                 @compile_error(
-                    "a datagram stack is fed one datagram at a time with `feed_datagram`: `fill` reads a byte stream",
+                    "a datagram stack is fed one datagram at a time with `feed_datagram`: `spare` and `fill` read a byte stream",
                 )
             }
+            // An unused earlier `spare` is dropped, not kept as data.
+            if self.spare_at != NO_SPARE { self.raw.truncate(self.spare_at) }
+            self.spare_at = NO_SPARE
             self.compact()
             let len = self.raw.len()
             let room = BUFFER_MAX -% (len -% self.pos)
@@ -1709,18 +1804,23 @@ pub fn Stack(comptime L: type) type {
                 )
             }
             self.raw.resize(len +% want, 0)?
-            let dst = self.raw.as_mut_slice().slice_mut(len, len +% want)
-                ?? return Err(Error.Io(io.IoError.Short))
-            let n = match r.read(dst) {
-                Ok(n) => n,
-                Err(e) => {
-                    self.raw.truncate(len)
-                    return Err(Error.Io(e))
-                },
-            }
-            let got = if n > want { want } else { n }
-            self.raw.truncate(len +% got)
-            Ok(got)
+            self.spare_at = len
+            Ok(
+                self.raw.as_mut_slice().slice_mut(len, len +% want)
+                    ?? return Err(Error.Io(io.IoError.Short)),
+            )
+        }
+
+        /// The first `n` bytes of the last `spare` slice arrived (0: the end
+        /// of the stream, or nothing yet); returns how many were kept (`n`,
+        /// at most the slice).
+        pub fn commit(self: &mut Self, n: usize) usize {
+            if self.spare_at == NO_SPARE { return 0 }
+            let room = self.raw.len() -% self.spare_at
+            let got = if n > room { room } else { n }
+            self.raw.truncate(self.spare_at +% got)
+            self.spare_at = NO_SPARE
+            got
         }
 
         /// Accepts frames of at most `max` bytes from now on (`max` is clamped to
@@ -1830,7 +1930,7 @@ pub fn Stack(comptime L: type) type {
         }
 
         /// `fill` from `r` until a frame is whole: the frame, or None at the
-        /// end of the stream between frames (`Truncated` inside one).
+        /// end of the stream between frames (`StreamEnd` inside one).
         pub fn read_frame(self: &mut Self, r: dyn io.Reader) Error!?[]u8 {
             loop {
                 if self.has_frame()? { return self.next() }
@@ -1838,7 +1938,7 @@ pub fn Stack(comptime L: type) type {
                     let held = self.raw.len() -% self.pos
                     if held == 0 { return Ok(None) }
                     return Err(
-                        Error.Truncated(fault(FRAMER_NAME, self.frames_in, too_large(held, 0))),
+                        Error.StreamEnd(fault(FRAMER_NAME, self.frames_in, too_large(held, 0))),
                     )
                 }
             }
@@ -2123,25 +2223,41 @@ pub fn Stack(comptime L: type) type {
             }
         }
 
-        /// The end of the input on the feed path: `Truncated` when the
+        /// The end of the input on the feed path: `StreamEnd` when the
         /// read-ahead still holds part of a frame (what `read_frame` reports
         /// at the end of a reader).
         pub fn finish(self: &mut Self) Error!void {
             self.compact()
             let held = self.raw.len() -% self.pos
             if held == 0 { return Ok() }
-            Err(Error.Truncated(fault(FRAMER_NAME, self.frames_in, too_large(held, 0))))
+            Err(Error.StreamEnd(fault(FRAMER_NAME, self.frames_in, too_large(held, 0))))
         }
 
-        /// Writes all the output to `w` and flushes it.
-        /// On an error the bytes `w` took are gone from the output and the
-        /// rest stays, so a retry sends exactly the unsent tail.
-        pub fn flush_to(self: &mut Self, w: dyn io.Writer) Error!void {
+        /// Output bytes not yet taken by the transport (0 after `send_to`).
+        pub fn unsent(self: &Self) usize { self.out.mark() }
+
+        /// Writes the output to `w` until it is all taken, without flushing
+        /// (a socket needs no flush: `flush_to` is `send_to` then `w.flush()`).
+        /// Not named `send`: a member of that name would hide the
+        /// `T.send` type property on every stack type.
+        /// The stack keeps the offset: on an error the bytes `w` took are gone
+        /// from the output and the rest stays (`unsent()` says how many), so
+        /// calling `send_to` again sends exactly the unsent tail.  A frame that
+        /// was encoded is never dropped: with a stream cipher on, retrying
+        /// keeps the stream decodable, where discarding the output would not
+        /// (the cipher has advanced past those bytes).
+        pub fn send_to(self: &mut Self, w: dyn io.Writer) Error!void {
             while self.out.mark() > 0 {
                 let n = w.write(self.out.as_slice())?
                 if n == 0 { return Err(Error.Io(io.IoError.Short)) }
                 self.consume_output(n)
             }
+            Ok()
+        }
+
+        /// Writes all the output to `w` and flushes it; `send_to` then `flush`.
+        pub fn flush_to(self: &mut Self, w: dyn io.Writer) Error!void {
+            self.send_to(w)?
             w.flush()?
             Ok()
         }

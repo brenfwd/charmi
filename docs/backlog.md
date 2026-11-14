@@ -570,6 +570,10 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   changed)` needs the walk to keep per-file hashes (a map of up to 20000 paths per walk, a redesign of the
   fingerprint); not a bug.
 
+## std.pipe: left open (std-pipe lane, wave 21)
+- Done: `Error.kind()`, `send_to` / `unsent`, `spare` / `commit`, `TapStderr`, `StreamEnd`, `Invalid(Expect)`, std.base64.  A stack member named `send` hides the built-in `T.send` property (`Link.send` is then the method): the method is `send_to` (a member shadowing a type property is itself worth a diagnostic).
+- Open: PP2 (a per-direction inflater state and `Zlib.at(level)`: needs a `level` field, which breaks every `pipe.Zlib { .. }` literal, or an inflate API that reuses its tables); PP3 (`Stack.with` from `.{..}`, `main` error print, linear-field cascades); PP7 (framer interface docs, MQTT fixed-header framer, HTTP/WebSocket scanning framer); PP8 (non-copyable byte layers: snapshot); PU1 (hover shows a user layer's `LEVEL`); WR12 path-dependency module naming docs.
+
 ## std.pipe friction from the Minecraft migration (11y unit 7 ergonomics review, D-1894)
 - A `pipe.Error` has no short name / kind: `fault().why` and a match over `Reject` is 20 lines in each of conn.charmi (`link_name`) and the bot.  Wanted: `Error.kind()` or a name method.
 - Every socket send repeats `consume_all_output`, `write`, a drain loop over `output()`; wanted a `send(writer)` that keeps an offset for retries (the server needs the offset for its `broken` flag and `check(w)` between waits).

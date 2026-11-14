@@ -1,0 +1,197 @@
+// std.base64: RFC 4648 base64, standard (`+/`) and URL-safe (`-_`) alphabets, always padded with `=`.
+//
+//     import std.base64
+//
+//     var text = List(u8).init(alloc)
+//     base64.encode("hello", &mut text)?                  // "aGVsbG8="
+//     var raw = List(u8).init(alloc)
+//     base64.decode(text.as_slice(), &mut raw)?           // "hello"
+//     base64.encode_with(.Url, data, &mut text)?          // `-` and `_` for `+` and `/`
+//
+// Decoding is strict (canonical): the length is a multiple of 4, `=` only at the end (one or two), and the
+// unused low bits of the last symbol are zero, so one byte string has exactly one text (what a signature or a
+// handshake key check wants).  Both functions append to `out`; on a bad text `out` is left as it was (decode reserves its
+// whole output first, so no push after that can fail).
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+
+/// Which 64 symbols encode and decode use.
+pub const Alphabet = enum {
+    /// `A-Z a-z 0-9 + /` (RFC 4648 section 4).
+    Standard,
+    /// `A-Z a-z 0-9 - _` (RFC 4648 section 5): safe in a URL or a file name.
+    Url,
+}
+
+/// Why a text does not decode.
+pub const Base64Error = enum {
+    /// A byte that is no symbol of the alphabet, at this index of the text.
+    InvalidSymbol(usize),
+    /// The text length is not a multiple of 4.
+    BadLength,
+    /// `=` somewhere but at the end, or more than two of them.
+    BadPadding,
+    /// The unused bits of the last symbol are not zero (the text is not the canonical encoding).
+    NonCanonical,
+    @from(mem.AllocError) OutOfMemory,
+}
+
+const STANDARD: []u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const URL: []u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+const PAD: u8 = b'='
+const NONE: u32 = 0xFFFF
+
+fn symbols(a: Alphabet) []u8 {
+    match a {
+        Alphabet.Standard => STANDARD,
+        Alphabet.Url => URL,
+    }
+}
+
+fn symbol(table: []u8, v: u32) u8 { *(table.get((v & 63) as usize) ?? return PAD) }
+
+// The 6-bit value of `c`, or NONE.
+fn value(table: []u8, c: u8) u32 {
+    var k: usize = 0
+    while k < 64 {
+        if *(table.get(k) ?? return NONE) == c { return k.truncate(u32) }
+        k = k +% 1
+    }
+    NONE
+}
+
+/// The length of the text of `n` bytes.
+pub fn encoded_len(n: usize) usize { ((n +% 2) / 3) *% 4 }
+
+/// The standard-alphabet base64 text of `data`, appended to `out`.
+pub fn encode(data: []u8, out: &mut List(u8)) mem.AllocError!void {
+    encode_with(Alphabet.Standard, data, out)
+}
+
+/// The base64 text of `data` in `alphabet`, appended to `out`.
+pub fn encode_with(alphabet: Alphabet, data: []u8, out: &mut List(u8)) mem.AllocError!void {
+    let table = symbols(alphabet)
+    out.reserve(encoded_len(data.len))?
+    var i: usize = 0
+    while i < data.len {
+        let b0 = *(data.get(i) ?? break) as u32
+        let b1 = data.get(i +% 1)
+        let b2 = data.get(i +% 2)
+        let v = (b0 << 16) |
+            (if b1 is Some(x) { *x as u32 << 8 } else { 0 }) |
+            (if b2 is Some(y) { *y as u32 } else { 0 })
+        out.push(symbol(table, v >> 18))?
+        out.push(symbol(table, v >> 12))?
+        out.push(if b1 is Some(_) { symbol(table, v >> 6) } else { PAD })?
+        out.push(if b2 is Some(_) { symbol(table, v) } else { PAD })?
+        i = i +% 3
+    }
+    Ok()
+}
+
+/// The bytes of standard-alphabet `text`, appended to `out`.
+pub fn decode(text: []u8, out: &mut List(u8)) Base64Error!void {
+    decode_with(Alphabet.Standard, text, out)
+}
+
+/// The bytes of `text` in `alphabet`, appended to `out` (strict: see the module comment).
+pub fn decode_with(alphabet: Alphabet, text: []u8, out: &mut List(u8)) Base64Error!void {
+    if text.len % 4 != 0 { return Err(Base64Error.BadLength) }
+    let table = symbols(alphabet)
+    let start = out.len()
+    out.reserve(text.len / 4 *% 3)?
+    var i: usize = 0
+    while i < text.len {
+        var v: u32 = 0
+        var pads: usize = 0
+        for j in 0usize..4 {
+            let at = i +% j
+            let c = *(text.get(at) ?? return Err(Base64Error.BadLength))
+            if c == PAD {
+                // Padding ends the text: the last group's third or fourth symbol, nothing after.
+                if i +% 4 != text.len or j < 2 { return fail(out, start, Base64Error.BadPadding) }
+                pads = pads +% 1
+                v = v << 6
+            } else {
+                if pads > 0 { return fail(out, start, Base64Error.BadPadding) }
+                let x = value(table, c)
+                if x == NONE { return fail(out, start, Base64Error.InvalidSymbol(at)) }
+                v = (v << 6) | x
+            }
+        }
+        // 3 bytes, 2 with one `=`, 1 with two; the bits under the padding must be zero.
+        if pads == 2 and v & 0xFFFF != 0 { return fail(out, start, Base64Error.NonCanonical) }
+        if pads == 1 and v & 0xFF != 0 { return fail(out, start, Base64Error.NonCanonical) }
+        out.push((v >> 16).truncate(u8))?
+        if pads < 2 { out.push((v >> 8).truncate(u8))? }
+        if pads < 1 { out.push(v.truncate(u8))? }
+        i = i +% 4
+    }
+    Ok()
+}
+
+// `out` back to `start`, and the error.
+fn fail(out: &mut List(u8), start: usize, e: Base64Error) Base64Error!void {
+    out.truncate(start)
+    Err(e)
+}
+
+// -- tests ----------------------------------------------------------------------
+
+fn round(text: []u8, raw: []u8) testing.TestError!void {
+    var enc = List(u8).init(heap_alloc())
+    defer enc.deinit()
+    testing.expect(encode(raw, &mut enc) is Ok(_))?
+    testing.expect_eq([]u8, text, enc.as_slice())?
+    var dec = List(u8).init(heap_alloc())
+    defer dec.deinit()
+    testing.expect(decode(text, &mut dec) is Ok(_))?
+    testing.expect_eq([]u8, raw, dec.as_slice())?
+    Ok()
+}
+
+test "the RFC 4648 vectors encode and decode" {
+    round("", "")?
+    round("Zg==", "f")?
+    round("Zm8=", "fo")?
+    round("Zm9v", "foo")?
+    round("Zm9vYg==", "foob")?
+    round("Zm9vYmE=", "fooba")?
+    round("Zm9vYmFy", "foobar")?
+}
+
+test "the URL alphabet uses - and _ and round-trips every byte" {
+    let raw = [0xFBu8, 0xFF, 0xBE]
+    var enc = List(u8).init(heap_alloc())
+    defer enc.deinit()
+    encode_with(.Url, &raw, &mut enc)?
+    testing.expect_eq([]u8, "-_--", enc.as_slice())?
+    var std_enc = List(u8).init(heap_alloc())
+    defer std_enc.deinit()
+    encode(&raw, &mut std_enc)?
+    testing.expect_eq([]u8, "+/++", std_enc.as_slice())?
+    var dec = List(u8).init(heap_alloc())
+    defer dec.deinit()
+    decode_with(.Url, enc.as_slice(), &mut dec)?
+    testing.expect_eq([]u8, &raw, dec.as_slice())?
+    testing.expect(decode(enc.as_slice(), &mut dec) is Err(Base64Error.InvalidSymbol(0)))?
+}
+
+test "a bad text is refused and leaves the output as it was" {
+    var out = List(u8).init(heap_alloc())
+    defer out.deinit()
+    out.extend_from_slice("keep")?
+    testing.expect(decode("abc", &mut out) is Err(Base64Error.BadLength))?
+    testing.expect(decode("Zm9v!A==", &mut out) is Err(Base64Error.InvalidSymbol(4)))?
+    testing.expect(decode("Zm=v", &mut out) is Err(Base64Error.BadPadding))?
+    testing.expect(decode("Zg==Zg==", &mut out) is Err(Base64Error.BadPadding))?
+    testing.expect(decode("Z===", &mut out) is Err(Base64Error.BadPadding))?
+    testing.expect(decode("Zh==", &mut out) is Err(Base64Error.NonCanonical))?
+    testing.expect(decode("Zm9=", &mut out) is Err(Base64Error.NonCanonical))?
+    testing.expect_eq([]u8, "keep", out.as_slice())?
+}
+
+fn heap_alloc() mem.Allocator { heap.page() }

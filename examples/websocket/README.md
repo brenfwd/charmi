@@ -36,4 +36,4 @@ timers (nothing here reads a clock), the echo is the only behaviour, a message i
 * A custom codec cannot raise `Error.TooLong` (its `fault` helper is private), so `Frame` reports an over-size frame as
   `Invalid` with a positive length (negative values are the other reasons): std.wire should export the constructors.
 * No bit-field wire kind: the first two bytes are decoded by hand with shifts and masks (as DNS's flag word).
-* std has no base64.
+* base64 comes from std.base64 (`ws.base64` keeps only the key-shape check).

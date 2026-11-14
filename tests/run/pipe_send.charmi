@@ -1,0 +1,168 @@
+// std.pipe transport helpers: `send_to` keeps the offset across a failing writer (PF2, PF5: a frame encoded under
+// a stream cipher is never dropped, so the peer still decodes the whole stream), `spare` / `commit` read into the
+// read-ahead without a copy (PF3), `Error.kind()` names an error (PF1), `Reject.invalid` shows the expected value
+// (PP1), and `StreamEnd` is the stream ending inside a frame.
+// expect-output:
+// io;io;io;io;io;io;
+// sent 20 of 20, 6 failures, 0 unsent
+// committed 20
+// hello
+// world
+// none
+// spare is 16384 bytes, kept 0
+// invalid: crc32: frame 0: invalid value 891568578, expected 887499765
+// stream-end: framing: the stream ends inside frame 0 (3 bytes of it read)
+// invalid
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const MC = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767
+}
+
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+// A byte layer: XOR with a counter (a stand-in for a stream cipher): it advances on every byte it encodes.
+pub const Xor = struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "xor"
+    pub key: u8,
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
+        for k in 0..buf.len {
+            buf[k] = buf[k] ^ self.key
+            self.key = self.key +% 1
+        }
+        Ok()
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
+        self.decode_in_place(buf)
+    }
+}
+
+const Link = pipe.Stack(
+    struct {
+        pub cipher: pipe.Switch(Xor),
+        pub framing: pipe.Framed(MC, FRAME),
+        pub sum: pipe.Crc32,
+    },
+)
+
+// A transport taking at most 3 bytes per call and failing (`WouldBlock`) on every other call.
+const Flaky = @satisfies(io.Writer) struct {
+    got: [256]u8,
+    len: usize,
+    calls: usize,
+
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        self.calls = self.calls +% 1
+        if self.calls % 2 == 0 { return Err(io.IoError.WouldBlock) }
+        var n: usize = 0
+        while n < buf.len and n < 3 and self.len < 256 {
+            self.got[self.len] = buf[n]
+            self.len = self.len +% 1
+            n = n +% 1
+        }
+        Ok(n)
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+}
+
+// A reader handing out its bytes one at a time, as a socket with a park between reads would.
+fn one_by_one(rx: &mut Link, data: []u8) !usize {
+    var used: usize = 0
+    for x in data {
+        let room = rx.spare()?
+        if room.len > 0 { room[0] = x }
+        used = used +% rx.commit(1)
+    }
+    Ok(used)
+}
+
+fn run(w: dyn io.Writer) !void {
+    // A cipher'd stream sent through a flaky transport: every retry resumes at the unsent tail.
+    var tx = Link.init(heap.page())
+    defer tx.deinit()
+    tx.enable(Xor { key: 9 })?
+    tx.write_frame("hello")?
+    tx.write_frame("world")?
+    let total = tx.unsent()
+    var flaky = Flaky { got: [0u8] ** 256, len: 0, calls: 0 }
+    var failures: usize = 0
+    loop {
+        match tx.send_to(dyn io.Writer(&mut flaky)) {
+            Ok(_) => break,
+            Err(e) => {
+                failures = failures +% 1
+                if failures > 100 { break }
+                fmt("{};", e.kind()).write_to(w)?
+                let _ = e
+            },
+        }
+    }
+    fmt(
+        "\nsent {} of {}, {} failures, {} unsent\n",
+        flaky.len,
+        total,
+        failures,
+        tx.unsent(),
+    ).write_to(w)?
+
+    // The peer reads it back, the bytes fed one at a time through `spare` / `commit`.
+    var rx = Link.init(heap.page())
+    defer rx.deinit()
+    rx.enable(Xor { key: 9 })?
+    let used = one_by_one(&mut rx, flaky.got.slice(0, flaky.len) ?? "")?
+    fmt("committed {}\n", used).write_to(w)?
+    fmt("{}\n", rx.next()? ?? "none").write_to(w)?
+    fmt("{}\n", rx.next()? ?? "none").write_to(w)?
+    fmt("{}\n", rx.next()? ?? "none").write_to(w)?
+
+    // `commit(0)` keeps nothing; the read-ahead holds only what was committed.
+    let room = rx.spare()?
+    fmt("spare is {} bytes, ", room.len).write_to(w)?
+    fmt("kept {}\n", rx.commit(0)).write_to(w)?
+
+    // Error names.
+    var bad = Link.init(heap.page())
+    defer bad.deinit()
+    var framed = Link.init(heap.page())
+    defer framed.deinit()
+    framed.write_frame("abc")?
+    // Flip a byte of the body: the CRC check fails.
+    let out = framed.output()
+    var raw = [0u8] ** 16
+    for k in 0..raw.len { if k < out.len { raw[k] = out[k] } }
+    raw[1] = raw[1] ^ 1
+    bad.feed(raw.slice(0, out.len) ?? "")?
+    match bad.next() {
+        Err(e) => fmt("{}: {}\n", e.kind(), e).write_to(w)?,
+        Ok(_) => fmt("no error\n").write_to(w)?,
+    }
+    var cut = Link.init(heap.page())
+    defer cut.deinit()
+    cut.feed(raw.slice(0, 3) ?? "")?
+    match cut.finish() {
+        Err(e) => fmt("{}: {}\n", e.kind(), e).write_to(w)?,
+        Ok(_) => fmt("no error\n").write_to(w)?,
+    }
+    fmt("{}\n", pipe.Reject.invalid(5, 7).name()).write_to(w)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}

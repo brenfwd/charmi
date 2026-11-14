@@ -784,6 +784,13 @@ g.deinit()
   `OutOfMemory`, `InvalidLength` (an output of the wrong size: nothing is
   written), `InvalidKey`, `DecryptFailed`, `AuthFailed`, `Backend(code)`.
 
+## Base64: `std.base64`
+
+`import std.base64`: `encode(data, &mut out)` appends the RFC 4648 text (padded, `+/`); `decode(text, &mut out)` appends the
+bytes and is strict (a length that is not a multiple of 4, `=` anywhere but the end, a byte outside the alphabet, or non-zero
+unused bits in the last symbol is a `Base64Error`, and `out` is left as it was), so one byte string has one text.
+`encode_with(.Url, ..)` / `decode_with(.Url, ..)` use `-_` (RFC 4648 section 5); `encoded_len(n)` sizes a buffer.
+
 ## JSON (phase 6g)
 
 `std.json` (decisions D-376..D-381) is RFC 8259: a flat `Document` you read by reference, a streaming `Writer`, and
@@ -1242,7 +1249,7 @@ frame (what `next` returns after the frame layers), then `tail` bytes of framing
 `tail: 0`), so the application reads the type from `f[0]` and the length is already checked; a protocol whose type
 byte should not be in the body would use `head: 1`.  `Err(pipe.Reject.TooLarge(pipe.Limit { value, max }))` is the
 usual refusal (printed "mqtt: frame 0: size 5003 exceeds max 4096") and ends the stream (only a framer error is final);
-`Reject.Invalid(n)` is for a malformed header.  On the write side the stack calls `check(body, limit)`, writes the body,
+`Reject.malformed(n)` (`Invalid` with no expected value) is for a malformed header.  On the write side the stack calls `check(body, limit)`, writes the body,
 then `TERMINATOR`: a framer whose frames carry their own header (MQTT) writes the whole packet as the body, as the
 example does.  Full program: tests/run/pipe_scan_mqtt (byte-by-byte delivery, an oversize packet).
 
@@ -1316,8 +1323,8 @@ pub const Sum = struct {
     }
 
     pub fn decode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void {
-        let got = frame.pop() ?? return Err(pipe.Reject.Invalid(-1))
-        if got != sum(frame.as_slice()) { return Err(pipe.Reject.Invalid(got as i64)) }
+        let got = frame.pop() ?? return Err(pipe.Reject.malformed(-1))
+        if got != sum(frame.as_slice()) { return Err(pipe.Reject.invalid(got as u64, sum(frame.as_slice()) as u64)) }
         Ok()
     }
 }
@@ -1354,10 +1361,16 @@ use `Translate(In)` and `match` inside.  `decode` is generic, so test the type w
 `if` is checked for every `M`: T014).  Strings are views of the frame: rewrite by assigning a new slice
 (`c.text = "[redacted]"`), not by writing into it.  Tap sinks and counters are plain copyable values (no `List`, no
 `dyn`, no stdout): read them from `link.reading.tap.sink` (messages read) and `link.writing.tap.sink` (written).
+Print a `TapStderr` sink (`pub tap: pipe.Tap(pipe.TapStderr)`) to see every message on standard error.
 `Reject` is `TooLarge(Limit { value, max })`, `TooSmall(Floor { value, min })`, `Mismatch(Expect { value, expected })`,
-`Invalid(i64)`, `Inflate(e)`, `Wire(e)`, `OutOfMemory`.  Only a framer error is final; a refusal by a frame or
+`Invalid(Expect { value, expected })` (`Reject.invalid(got, want)`, `Reject.malformed(n)`), `Inflate(e)`, `Wire(e)`, `OutOfMemory`.  Only a framer error is final; a refusal by a frame or
 message layer consumes its frame and the stream reads on.  Enabling a `Switch` applies to both directions.  Print an
-`Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant.  With no frame layer
+`Error` with `fmt("{}", e)`: a `main` that returns it prints only the variant; `e.kind()` is a short name for logs and close
+codes (`Reject.name()` for a layer's refusal: "too-large", "invalid", "auth-failed"; "stream-end", "buffered", "io", ..).
+The stream ending inside a frame is `Error.StreamEnd`.  Transports: `link.send_to(w)` writes the output and keeps the offset
+across a failing `w` (`link.unsent()` bytes remain; call it again: the encoded frames, and a cipher that has advanced past
+them, stay consistent), `flush_to(w)` is `send_to` then `w.flush()`; `link.spare()` hands out the read-ahead's free tail to read
+into directly and `link.commit(n)` keeps the `n` bytes that arrived (no copy, for a transport that parks between reads).  With no frame layer
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
 framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
 
