@@ -70,7 +70,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 2. **Pattern narrowing & binding modes (`11e` & `11j` reviews):** narrow `let .. else |other|` to the remaining enum variants; support per-field binding modes in `match &mut` and irrefutable `let S { a, b } = ref` (`T001` help); emit `pub mut` in `N008` when the site writes or takes `&mut`.
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** done in wave 21 (D-2760..D-2763).  Left from its review: `for x in &mut xs` on a `List` (T001 says `&mut &mut List` for a `&mut List` parameter; `as_mut_slice()` is the form); `math.min(usize, a.len, b.len)` is not proven (a call; `a.len.min(b.len)` is); P005's help after a kill should say "test the index after the change"; the T001 `for` help is one long clause.
 2. **Pattern narrowing (`11e` review):** narrow `let .. else |other|` to the remaining enum variants (lane patterns unit 2).  Per-field binding modes, `let S { a, b } = ref` and N008's `pub mut` are done (D-2740..D-2742).
-1. **`Str` / `[]u8` ordering & `&"lit"` coercion:** done (D-2747, D-2748).  Left from the patterns unit 2 ergonomics review: `"a".cmp("b")` on a literal receiver is N004 (a literal could be a `Str` when the method exists only there) and `x.cmp(..) == .Less` after that N004 adds a T018 cascade; `let ws: []Str = ["pear", "fig"]` is T001 `&[4]u8` vs `&[3]u8` (the `[]Str` element target is not pushed into the literals; `[2]Str` works); `s < 3` with `s: Str` has no help; N004 has no did-you-mean (`Map.put` -> `insert`, `List.items` -> `as_slice`).
+1. **`Str` / `[]u8` ordering & `&"lit"` coercion:** done (D-2747, D-2748).  The patterns unit 2 review's leftovers are done (w21 diag-misc).
 2. **Pattern narrowing (`11e` review):** done (D-2745): `else |other|` is narrowed for `match other` and `let .V(x) = other`.  Per-field binding modes, `let S { a, b } = ref` and N008's `pub mut` are done (D-2740..D-2742).
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
@@ -127,9 +127,7 @@ what `else |other|` binds.  Recorded, not fixed:
 
 ### Found by the 11d reviews (2026-11-10)
 Fixed in the slice: the L014 hole for a refutable sub-pattern under a named variant (`Ok((a, Some(c)))`), the T052 help for `or` / `not`,
-S007 for `is` chained with a comparison.  Recorded, not fixed:
-- Matching through a reference binds references (`while xs.get(i) is Some(e)`: `e: &T`), as `match` does; the T007 for `t +% e` does not
-  hint `*e` (a general T007 help, not `is`).
+S007 for `is` chained with a comparison.  (The T007 `*e` help for `t +% e` with `e: &T`: done, D-1831.)
 
 ### Found by the 11j ergonomics review (2026-11-10)
 Fixed in the slice: S001 for module-level `pub mut const` and for `mut pub x: T` (one error each, no cascade); the L011 help for a
@@ -265,10 +263,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **11r-2 ergonomics review (2026-11-11), deferred.**  (1) A `void` closure accepts a trailing value
   (`fn (back) { back.deinit(); 7 }` compiles; `return 7` is T001): general tail-value rule for `void` functions,
   not the helpers'; decide with the language owner whether a non-`void` tail in a `void` body is an error.
-- **11r ergonomics review (2026-11-11), deferred.**  (1) `ok_or` / `ok_or_else` take no hint from a `let` annotation
-  (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
-  capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import
-  std.str.String" help.  (4) No `String.push_bytes([]u8)` / `Str.from_ascii`: ASCII bytes go through
+- **11r ergonomics review (2026-11-11), deferred.**  ((1)-(3) done in w21 diag-misc.)  (4) No `String.push_bytes([]u8)` / `Str.from_ascii`: ASCII bytes go through
   `Str.from_utf8(..)?`.
 - **LSP: a `let` bound to a desugared built-in call** (`let r = o.ok_or(.X)`) has no type in the index, so `r.`
   completes nothing (a `let w = f()` does).  The index takes a `let`'s type from its init; the desugared block's
@@ -347,15 +342,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### Strings and printing follow-ups (phase 11w, 2026-11-11; D-1820..D-1826)
 
 - **11w review leftovers** (D-1827): C011 of a malformed `io.println(..)` points into std/io.charmi instead of the
-  call; N001 for `Str` could suggest `import std.str.Str`; a bare `let x = "abc"` is `&[3]u8` (by design; the N004
+  call; a bare `let x = "abc"` is `&[3]u8` (by design; the N004
   help names the annotation).  (LSP hover on a coerced literal and `len` in completion after `xs.`: done, D-1829.)
+- **w21 diag-misc ergonomics review, open (minor):** a `!void` body ending in a `let` or in a value-yielding `x?`
+  (`E!u32` -> `u32`) has no T001 help (only a `void` tail does); the fmt-width N001 help says "declare it before the
+  call" also inside a closure, where it needs a capture too, and its span is the whole `fmt(..)` call, not `w$`;
+  `io.println(out, ..)` with `out` not a reference names the macro's expansion in its T001; `u.eq("abc")` with
+  `u: Str` is T001 (`&Str` vs `&[3]u8`: a literal argument is not read as a `Str`).  DN10 (a warning for a local
+  shadowing an import alias; a module naming itself by its full path) was not started (time box).
 - **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
   resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
   `out.println(fmt("x = {}", x))`.  Also `String` as an `io.Writer` (so `io.print(&mut s, ..)` appends).
-- **11w unit 2 ergonomics review** (D-1829): a `!void` body ending in `x?` (a `void`) is T001 with the D-124
-  inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
-  `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
-  i64` print); `out.println(&s)` with `s: Str` errs inside std (T001 on `[]u8`), a reference should be read through.
 - **`String` inside another value in a pattern or `==`** (D-1829 (1), (2); deferred again by D-2746: needs a view pattern
   kind with its own lowering in `test_pattern`, M-L): `Some("x")` on a `?String` is T016,
   `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.
@@ -376,6 +373,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   hidden fields (`T.private_fields`, D-2841, landed in phase A) would allow padding; needs a seed.
 - 11s (D-1785), `fmt("{:>w$}", x)` with no `w` in scope is N001 at the call without a fmt-specific help (the macro
   cannot test whether a name exists).
+  hidden fields (`T.private_fields`, charmc reflect.charmi `field_rows_in`) would allow padding; needs a seed.
 - 11s, remaining migration items (item 8; `charmc` typed tuple-key maps and `support/sort.charmi` -> `sort_by_ctx`/`mem.compare`
   done, bit-tagged/hash `u64` maps like `llvmir.bases` and `resolve` `mkey` intentionally kept): the ~255 irregular name
   arms (most map to text that differs from the variant name; `sema/macro_body.charmi` `delim_text` needs `import std.meta as ..`
@@ -388,8 +386,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (`mem.dispose`) when a later one fails; owner: 11q unit 5 (Minecraft migration, which needs it for `gen_decode`).
 - `f.annotation(A)` / `of_field` accept any struct `A`, also one never used as an annotation: a typo of `json` for an
   unrelated struct reads `None` silently.  Needs a notion of "annotation type" (D-1760 has none by design).
-- T008 for an unknown annotation argument (`@json(nme = ..)`) has no "did you mean `name`" (nor does any struct
-  literal's T008).
 
 ### std.wire follow-ups (phase 11q unit 3, 2026-11-11; D-1766 "Reviews"; owner: 11q unit 4 unless noted)
 - Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
