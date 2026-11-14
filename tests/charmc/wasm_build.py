@@ -23,7 +23,9 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+import toolchain_index  # noqa: E402
 from tests import compiler  # noqa: E402
 
 TIMEOUT = int(3600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled (D-1478)
@@ -109,6 +111,10 @@ def build(out: str) -> int:
     part = os.path.join(out, f"charmc.part.{os.getpid()}")
     shutil.copy2(head, part)
     os.replace(part, os.path.join(out, "charmc"))
+    try:  # the hash -> commit index (WK8): a build that cannot be recorded is still a build
+        toolchain_index.record(os.path.join(out, "charmc"), toolchain_index.head_commit(), toolchain_index.index_path())
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"wasm: not recorded in the toolchain index: {e}", file=sys.stderr)
     return 0
 
 

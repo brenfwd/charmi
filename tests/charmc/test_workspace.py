@@ -207,6 +207,35 @@ class LayoutTests(WorkspaceTest):
         self.assertEqual(r.returncode, 1)
         self.assertIn("or one you define: `[profile.nope]` in ../../charmi.toml\n", r.stderr)
 
+    def test_check_of_a_library_member(self) -> None:
+        # WK4: a library has no entry module, so `check` checks its modules as `test --no-run` does
+        self.make_workspace()
+        util = os.path.join(self.work, "crates", "util")
+        r = self.charmi("check", "-p", "util")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.charmi("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Skipping util", r.stderr)
+        r = self.charmi("check", cwd=util)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        src = os.path.join(util, "src", "util.charmi")
+        with open(src, "a", encoding="utf-8") as f:
+            f.write("\npub fn broken() i32 { true }\n")
+        for args, cwd in ((("check", "-p", "util"), self.work), (("check",), util), (("check",), self.work)):
+            r = self.charmi(*args, cwd=cwd)
+            self.assertNotEqual(r.returncode, 0, (args, cwd))
+            self.assertIn("util.charmi", r.stderr)
+        # `build` still has nothing to build in a library
+        r = self.charmi("build", "-p", "util")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is a library: `build` works on programs", r.stderr)
+
+    def test_new_in_a_workspace_writes_no_member_gitignore(self) -> None:
+        # WK6 (h): the member builds into the root's target/, so its own .gitignore would ignore nothing
+        self.make_workspace()
+        self.assertFalse(self.exists("crates", "app", ".gitignore"))
+        self.assertFalse(self.exists("crates", "util", ".gitignore"))
+
     def test_clean_of_a_library_says_nothing_was_built(self) -> None:
         self.make_workspace()
         r = self.charmi("clean", "-p", "util")
@@ -290,6 +319,28 @@ class MemberDirectoryTests(WorkspaceTest):
                       "(`toolchain` in the root charmi.toml's `[workspace]`; `charmi toolchain pin` writes it)", r.stderr)
 
 
+@unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
+class SymlinkedMemberTests(WorkspaceTest):
+    """WK6 (e), D-2750: the real path of a directory decides where it is.  A member that is a symlink to a package
+    outside the workspace is a member of it from the root; from inside (where the working directory is the real
+    path) the package is on its own, with its own `target/`."""
+
+    def test_the_real_path_wins(self) -> None:
+        self.write("charmi.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        real = os.path.join(self.tmp, "ext", "pkg")
+        r = self.charmi("new", real, "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        os.makedirs(os.path.join(self.work, "crates"))
+        os.symlink(real, os.path.join(self.work, "crates", "pkg"))
+        r = self.charmi("build", "-p", "pkg")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.exists("target", "dev", "pkg"))
+        self.assertFalse(os.path.exists(os.path.join(real, "target")))
+        r = self.charmi("build", cwd=os.path.join(self.work, "crates", "pkg"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(real, "target", "dev", "pkg")))
+
+
 class ErrorTests(WorkspaceTest):
     def test_missing_member(self) -> None:
         self.write("charmi.toml", '[workspace]\nmembers = ["app"]\n')
@@ -298,6 +349,8 @@ class ErrorTests(WorkspaceTest):
         self.assertIn("error[D008]: workspace member `app` does not exist", r.stderr)
         self.assertIn("= help: make it a package (`charmi new app`), or remove it from `[workspace] members`"
                       " in `charmi.toml`", r.stderr)
+        # WK6 (g): the error points at the `members` key
+        self.assertRegex(r.stderr, r"--> charmi\.toml:2:1\n")
 
     def test_duplicate_names_and_entries(self) -> None:
         self.write("charmi.toml", '[workspace]\nmembers = ["a", "b"]\n')
@@ -306,6 +359,7 @@ class ErrorTests(WorkspaceTest):
         r = self.charmi("build")
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[D004]: two workspace members are named `x`: `a` and `b`", r.stderr)
+        self.assertRegex(r.stderr, r"--> charmi\.toml:2:1\n")
         self.write("charmi.toml", '[workspace]\nmembers = ["a", "a"]\n')
         r = self.charmi("build")
         self.assertEqual(r.returncode, 1)

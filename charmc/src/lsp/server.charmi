@@ -18,6 +18,7 @@
 // responses is sent.
 
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import embed
 import inputs
 import lsp.actions
@@ -28,12 +29,15 @@ import lsp.documents.LineIndex
 import lsp.features
 import lsp.io
 import lsp.jsonrpc
+import project
 import std.collections.List
 import std.json
 import std.json.JsonRef
 import std.mem
 import std.target
 import std.time
+import toolchain
+import workspace
 
 pub const SERVER_NAME: []u8 = "charmc-lsp"
 pub const SERVER_VERSION: []u8 = "0.1.0"
@@ -251,6 +255,8 @@ pub const Server = linear struct {
     pub registrations: u64,
     /// The code actions' recent check results (D-1863), oldest first.
     pub verdicts: List(Verdict),
+    /// The toolchain pins of opened packages already logged as different from this server's build, one per line.
+    pub toolchain_noted: List(u8),
 
     pub fn deinit(self: Self) void {
         let Server {
@@ -290,7 +296,9 @@ pub const Server = linear struct {
             broad_trees,
             registrations: _,
             verdicts,
+            toolchain_noted,
         } = self
+        toolchain_noted.deinit()
         verdicts.deinit()
         watched.deinit()
         patterns.deinit()
@@ -1155,7 +1163,31 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
         return Err(Abort.Internal)
     }
     let i = srv.docs.len() -% 1
+    note_toolchain(env, srv, i)?
     refresh(env, srv, i)
+}
+
+/// Logs once per pin that the package of document `i` is in a workspace pinning another compiler build than this
+/// server's (D-2753): the build says it too, but an editor user never runs one.
+fn note_toolchain(env: &Env, srv: &mut Server, i: usize) Abort!void {
+    var dir = List(u8).init(srv.alloc)
+    defer dir.deinit()
+    add(&mut dir, dirname((srv.docs.get(i) ?? return Ok()).path.as_slice()))?
+    var quiet = Diagnostics.init(srv.alloc)
+    defer quiet.deinit()
+    var sp = project.search_path_init(&mut quiet, ".")?
+    defer sp.deinit()
+    let found = workspace.root_manifest(env, &mut quiet, &mut sp, dir.as_slice())?
+    let ri = found.root ?? return Ok()
+    let want = (sp.manifests.get(ri as usize) ?? return Ok()).toolchain ?? return Ok()
+    let pin = quiet.get_text(want)
+    if has_line(srv.toolchain_noted.as_slice(), pin) { return Ok() }
+    var msg = List(u8).init(srv.alloc)
+    defer msg.deinit()
+    if not toolchain.mismatch(env, pin, "the language server", &mut msg)? { return Ok() }
+    add(&mut srv.toolchain_noted, pin)?
+    add(&mut srv.toolchain_noted, "\n")?
+    log(srv, msg.as_slice(), 2)
 }
 
 /// (line, character) of an LSP Position; None after a params error.
@@ -1855,6 +1887,7 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
         broad_trees: List(u8).init(alloc),
         registrations: 0,
         verdicts: List(Verdict).init(alloc),
+        toolchain_noted: List(u8).init(alloc),
     }
     let _ = srv.trace.extend_from_slice("off")
     srv.next_parent_check = srv.parent_poll_ms
