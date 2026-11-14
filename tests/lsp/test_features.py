@@ -989,7 +989,7 @@ class ReflectionFeatureTest(unittest.TestCase):
             # An integer type also has phase 5a's members (D-214), not `child`.
             self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
                                     "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable", "send", "sync",
-                                    "try_from"])
+                                    "niche", "try_from"])
         finally:
             self.c.change(self.uri, 3, [{"text": REFLECT}])
 

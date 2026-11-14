@@ -367,8 +367,9 @@ class PipelineTest(ServerTest):
                 "}\n"
                 "pub fn main() i32 { 0 }\n")
         d = self.doc(text)
-        # One L001 per value (diag-linear, D-2710): the early return is a label of the same error.
-        self.assertEqual(sorted(d.codes()), [("L001", 6), ("P001", 5)])
+        # One L001 per value (diag-linear, D-2710); its primary span is the earliest exit where `t` is live
+        # (diag-misc): the early `return` on line 4, not the tail on line 6.
+        self.assertEqual(sorted(d.codes()), [("L001", 4), ("P001", 5)])
         # (the order of the stages run, `a.stages_run`, has no protocol
         # equivalent: the fault injection below shows `ranges` runs.)
 
