@@ -24,6 +24,8 @@ import codegen.fibers.errno_location
 import codegen.fibers.fg_fiber_switch
 import codegen.fibers.fiber_slot
 import codegen.fibers.spawn_chdir
+import codegen.forward
+import codegen.forward.forwarded_temps
 import codegen.rstart.cpu_detect
 import codegen.startup.Slot
 import codegen.startup.i64c
@@ -1876,6 +1878,8 @@ pub const Fg = linear struct {
     pub mut low: Set(u32),
     /// The function's `DISubprogram` with -g (8w).
     pub mut sub: ?debuginfo.Subprogram,
+    /// A move into a temp that the next call takes in its place (`forward.arg_forward`, D-2872).
+    pub mut forward: ?forward.ArgForward,
 
     pub fn deinit(self: Self) void {
         let Fg {
@@ -1890,6 +1894,7 @@ pub const Fg = linear struct {
             entry: _,
             low,
             sub: _,
+            forward: _,
         } = self
         allocas.deinit()
         blocks.deinit()
@@ -2006,6 +2011,7 @@ pub fn new_fg(
         entry: llvmir.NONE,
         low: Set(u32).init(ts.alloc),
         sub: None,
+        forward: None,
     })
 }
 
@@ -2047,7 +2053,18 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
         fg.b.dbg = sub.entry_loc
         fg.sub = Some(sub)
     }
+    var homes = List(llvmir.Val).init(ts.alloc)
+    defer homes.deinit()
+    param_homes(g, c, ts, fg, &mut homes)?
+    var forwarded = List(bool).init(ts.alloc)
+    defer forwarded.deinit()
+    forwarded_temps(c, ts, &f, reach.as_slice(), &mut forwarded)?
     for k in 0u32..f.locals.len {
+        let home = *homes.get(k as usize)?
+        if home != llvmir.NONE or *forwarded.get(k as usize)? {
+            fg.allocas.push(home)?  // NONE for a forwarded temp: nothing names it
+            continue
+        }
         let loc = local_of(c, &f, k)?
         let t = mem_type(g, ts, loc.ty)?
         nm.clear()
@@ -2076,10 +2093,13 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
         if is_novalue(loc.ty) { continue }
         let arg = g.m.arg(fg.llfn, k)?
         let slot = *fg.allocas.get(lid as usize)?
-        if by_pointer(ts, loc.ty)? {
-            copy_memory(g, ts, fg, slot, arg, loc.ty, false)?
-        } else {
-            store(g, fg, arg, slot, None)?
+        // A parameter whose home is the caller's memory (`param_homes`) needs no copy.
+        if slot != arg {
+            if by_pointer(ts, loc.ty)? {
+                copy_memory(g, ts, fg, slot, arg, loc.ty, false)?
+            } else {
+                store(g, fg, arg, slot, None)?
+            }
         }
         k = k +% 1
     }
@@ -2090,16 +2110,90 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
         let bb = *c.block(&f, bid)?
         let blk = *fg.blocks.get(&bb.id)?
         g.m.position_at_end(&mut fg.b, blk)?
-        for ins in c.inst_list(&bb) {
-            set_location(g, fg, inst_span(&ins))?
-            inst(g, c, ts, fg, ins)?
-        }
+        insts(g, c, ts, fg, c.inst_list(&bb))?
         if bb.term is Some(t) {
             set_location(g, fg, term_span(&t))?
         }
         term(g, c, ts, fg, &bb)?
     }
     Ok()
+}
+
+/// `homes[l]`: the incoming pointer of parameter `l` when the function keeps it in the caller's memory, else NONE.
+/// A by-pointer parameter that is not copyable is one: every caller lends a value it moved or a copy it made
+/// (`arg_address`), so the callee's own copy would be a second one (backlog 5f, D-2872).
+fn param_homes(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    homes: &mut List(llvmir.Val),
+) Abort!void {
+    let f = fg.f
+    homes.clear()
+    for _ in 0u32..f.locals.len { homes.push(llvmir.NONE)? }
+    var k: u32 = if fg.sret { 1 } else { 0 }
+    for lid in c.params(&f) {
+        let loc = local_of(c, &f, lid)?
+        if is_novalue(loc.ty) { continue }
+        if by_pointer(ts, loc.ty)? and not types.is_copyable(ts, loc.ty)? {
+            *homes.get_mut(lid as usize)? = g.m.arg(fg.llfn, k)?
+        }
+        k = k +% 1
+    }
+    Ok()
+}
+
+/// The instructions of one block, with their moves forwarded (`forward.plan_block`).
+fn insts(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, list: []cir.Inst) Abort!void {
+    let f = fg.f
+    var steps = List(forward.Step).init(ts.alloc)
+    defer steps.deinit()
+    forward.plan_block(c, ts, &f, list, &mut steps)?
+    var i: usize = 0
+    for s in steps.as_slice() {
+        let ins = *list.get(i)?
+        i = i +% 1
+        match s {
+            forward.Step.Skip => continue,
+            forward.Step.Arg(a) => {
+                fg.forward = Some(a)
+                continue
+            },
+            _ => {},
+        }
+        set_location(g, fg, inst_span(&ins))?
+        match (s, ins) {
+            (forward.Step.Call(dest), cir.Inst.Call(call)) => {
+                var direct = call
+                direct.dest = Some(dest)
+                fg_call(g, c, ts, fg, &direct)?
+            },
+            _ => inst(g, c, ts, fg, ins)?,
+        }
+        if ins is cir.Inst.Call(_) { fg.forward = None }
+    }
+    Ok()
+}
+
+/// `op`, or the place a forwarded move into its temp came from (`Fg.forward`).
+fn forwarded_arg(fg: &Fg, op: cir.Operand) cir.Operand {
+    match (fg.forward, op) {
+        (Some(a), cir.Operand.Move(p)) => if p.local == a.temp and p.proj.len == 0 {
+            cir.Operand.Move(a.place)
+        } else {
+            op
+        },
+        _ => op,
+    }
+}
+
+/// Whether an argument of `args` moves (`forwarded_arg`) out of local `l`.
+fn moves_from(c: &Cir, fg: &Fg, args: cir.Range, l: cir.LocalId) bool {
+    for op in c.op_list(args) {
+        if forwarded_arg(fg, op) is cir.Operand.Move(p) and p.local == l { return true }
+    }
+    false
 }
 
 // --- `@recursive` (D-129) ---------------------------------------------
@@ -2149,6 +2243,11 @@ pub fn place_address(
 ) Abort!llvmir.Val {
     var ptr = *fg.allocas.get(place.local as usize)?
     var ty = local_of(c, &fg.f, place.local.raw())?.ty
+    if ptr == llvmir.NONE {
+        // A temp forwarded elsewhere (`forward.forwarded_temps`) that this instruction names: its slot after all.
+        ptr = entry_alloca(g, ts, fg, ty, "fwd")?
+        *fg.allocas.get_mut(place.local as usize)? = ptr
+    }
     for p in c.proj_list(place) {
         match p {
             cir.Proj.Deref => {
@@ -2553,7 +2652,18 @@ fn arg_address(
     op: cir.Operand,
 ) Abort!llvmir.Val {
     let ty = operand_ty(c, ts, fg, op)?
-    if is_indirect(ts, ty)? { return operand_address(g, c, ts, fg, op) }
+    if is_indirect(ts, ty)? {
+        let op = forwarded_arg(fg, op)
+        // A callee keeps a non-copyable parameter in the caller's memory (`param_homes`): a moved value is lent
+        // as it is, anything else copied first.
+        if op is cir.Operand.Move(_) or types.is_copyable(ts, ty)? {
+            return operand_address(g, c, ts, fg, op)
+        }
+        let slot = entry_alloca(g, ts, fg, ty, "arg")?
+        let src = operand_address(g, c, ts, fg, op)?
+        copy_memory(g, ts, fg, slot, src, ty, false)?
+        return Ok(slot)
+    }
     let slot = entry_alloca(g, ts, fg, ty, "arg")?
     let v = operand(g, c, ts, fg, op)?
     let mt = mem_type(g, ts, ty)?
@@ -3067,7 +3177,8 @@ fn fg_call(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, call: &cir.C
     var sret_direct = false
     if sret {
         if call.dest is Some(d) {
-            sret_direct = not has_deref(c, d)
+            // Not into a place an argument is moved from: the callee may read that argument in place.
+            sret_direct = not has_deref(c, d) and not moves_from(c, fg, call.args, d.local)
         }
         sret_slot = match call.dest {
             Some(d) => if sret_direct {

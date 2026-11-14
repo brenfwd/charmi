@@ -1,0 +1,182 @@
+// codegen.forward: move forwarding of by-pointer values (D-2872).  At -O0 every CIR local is its own `alloca`, so a
+// 2 MiB `BufWriter` returned into a temp and moved into a `let`, or moved into a temp to be passed to a call, keeps a
+// copy per temp in the frame (backlog 5f: 5 x N bytes on the path `go` -> `init`).  Two shapes are forwarded, each
+// a temp that only carries a value from one instruction into the next:
+// - `%t = call f(..); %x = move %t`: the call writes `%x` directly (`sret_forward`);
+// - `%t = move %p; call f(.., move %t, ..)`: the call is passed `%p`'s address (`arg_forward`).
+// The temp gets no slot.  Only values that are not copyable qualify: a moved one cannot be read again, so the temp
+// has no other use.
+
+import cir
+import cir.Cir
+import cir.Inst
+import cir.LocalKind
+import cir.Operand
+import cir.Place
+import cir.Rvalue
+import codegen.by_pointer
+import diagnostics.Abort
+import std.collections.List
+import types
+import types.Types
+
+/// Whether `p` is a whole lowering temp of a by-pointer, non-copyable type.
+pub fn forwardable_temp(c: &Cir, ts: &mut Types, f: &cir.Function, p: Place) Abort!bool {
+    if p.proj.len != 0 { return Ok(false) }
+    let loc = c.local(f, p.local) ?? return Err(Abort.Internal)
+    if loc.kind != LocalKind.Temp { return Ok(false) }
+    Ok(by_pointer(ts, loc.ty)? and not types.is_copyable(ts, loc.ty)?)
+}
+
+/// The index of the instruction after `i`, past `storage_live` markers (codegen emits nothing for them).
+fn next_inst(insts: []Inst, i: usize) ?usize {
+    var j = i +% 1
+    while j < insts.len {
+        if not (insts[j] is Inst.StorageLive(_)) { return Some(j) }
+        j = j +% 1
+    }
+    None
+}
+
+/// Whether `op` moves the whole local `t`.
+fn moves_whole(op: Operand, t: cir.LocalId) bool {
+    match op {
+        Operand.Move(p) => p.local == t and p.proj.len == 0,
+        _ => false,
+    }
+}
+
+/// Whether `op` names local `l` (moved or copied).
+fn names_local(op: Operand, l: cir.LocalId) bool {
+    match op {
+        Operand.Move(p) => p.local == l,
+        Operand.Copy(p) => p.local == l,
+        Operand.Const(_) => false,
+    }
+}
+
+/// A call into a temp whose next instruction moves the temp whole into a place without a dereference: that place
+/// and the index of the move (which the call's write into the place replaces).  None: not that shape.
+pub fn sret_forward(c: &Cir, ts: &mut Types, f: &cir.Function, insts: []Inst, i: usize) Abort!?(
+    Place,
+    usize,
+) {
+    let Inst.Call(call) = *(insts.get(i) ?? return Ok(None)) else { return Ok(None) }
+    let d = call.dest ?? return Ok(None)
+    if not forwardable_temp(c, ts, f, d)? { return Ok(None) }
+    let j = next_inst(insts, i) ?? return Ok(None)
+    let Inst.Assign(a) = *(insts.get(j) ?? return Ok(None)) else { return Ok(None) }
+    let Rvalue.Use(u) = a.value else { return Ok(None) }
+    if not moves_whole(u.operand, d.local) or c.has_deref(a.dest) { return Ok(None) }
+    Ok(Some((a.dest, j)))
+}
+
+/// A move of a place without a dereference into a temp that the next instruction, a call, passes as one of its
+/// arguments (`move %t`) and names nowhere else: the place, whose address the call passes instead.  None: not that
+/// shape.
+pub fn arg_forward(
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    insts: []Inst,
+    i: usize,
+) Abort!?Place {
+    let Inst.Assign(a) = *(insts.get(i) ?? return Ok(None)) else { return Ok(None) }
+    let Rvalue.Use(u) = a.value else { return Ok(None) }
+    let Operand.Move(p) = u.operand else { return Ok(None) }
+    if c.has_deref(p) or not forwardable_temp(c, ts, f, a.dest)? { return Ok(None) }
+    let t = a.dest.local
+    let j = next_inst(insts, i) ?? return Ok(None)
+    let Inst.Call(call) = *(insts.get(j) ?? return Ok(None)) else { return Ok(None) }
+    if call.callee is cir.Callee.Indirect(op) and names_local(op, t) { return Ok(None) }
+    if call.dest is Some(d) and (d.local == t or d.local == p.local) { return Ok(None) }
+    var moved = 0u32
+    for op in c.op_list(call.args) {
+        if moves_whole(op, t) {
+            moved = moved +% 1
+        } else if names_local(op, t) {
+            return Ok(None)
+        }
+    }
+    Ok(if moved == 1 { Some(p) } else { None })
+}
+
+/// `%t = move %p` forwarded into the next call (`arg_forward`): the call passes `place` for `move %t`.
+pub const ArgForward = struct {
+    pub temp: cir.LocalId,
+    pub place: Place,
+}
+
+/// What codegen does with one instruction of a block.
+pub const Step = enum {
+    /// Emitted as it is.
+    Plain,
+    /// The move of a call result into a place the call wrote directly: nothing.
+    Skip,
+    /// `%t = move %p` (`arg_forward`): nothing; the next call passes `%p`.
+    Arg(ArgForward),
+    /// A call that writes this place instead of its temp (`sret_forward`).
+    Call(Place),
+}
+
+/// The `Step` of each instruction of `insts` into `out`.
+pub fn plan_block(
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    insts: []Inst,
+    out: &mut List(Step),
+) Abort!void {
+    out.clear()
+    for _ in insts { out.push(Step.Plain)? }
+    var i: usize = 0
+    while i < insts.len {
+        let at = i
+        i = i +% 1
+        if *out.get(at)? is Step.Skip { continue }
+        if arg_forward(c, ts, f, insts, at)? is Some(p) {
+            let Inst.Assign(a) = *insts.get(at)? else { return Err(Abort.Internal) }
+            *out.get_mut(at)? = Step.Arg(ArgForward { temp: a.dest.local, place: p })
+            continue
+        }
+        if sret_forward(c, ts, f, insts, at)? is Some((dest, j)) {
+            *out.get_mut(at)? = Step.Call(dest)
+            *out.get_mut(j)? = Step.Skip
+        }
+    }
+    Ok()
+}
+
+/// `forwarded[l]`: local `l` of `f` is a temp every use of which is forwarded (it needs no slot); over the blocks
+/// `reach`.
+pub fn forwarded_temps(
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    reach: []cir.BlockId,
+    forwarded: &mut List(bool),
+) Abort!void {
+    forwarded.clear()
+    for _ in 0u32..f.locals.len { forwarded.push(false)? }
+    var steps = List(Step).init(ts.alloc)
+    defer steps.deinit()
+    for bid in reach {
+        let bb = *c.block(f, bid)?
+        let insts = c.inst_list(&bb)
+        plan_block(c, ts, f, insts, &mut steps)?
+        var i: usize = 0
+        for s in steps.as_slice() {
+            let temp: ?cir.LocalId = match s {
+                Step.Arg(a) => Some(a.temp),
+                Step.Call(_) => match *insts.get(i)? {
+                    Inst.Call(call) => match call.dest { Some(d) => Some(d.local), None => None },
+                    _ => None,
+                },
+                _ => None,
+            }
+            i = i +% 1
+            if temp is Some(t) { *forwarded.get_mut(t as usize)? = true }
+        }
+    }
+    Ok()
+}
