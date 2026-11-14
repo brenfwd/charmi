@@ -795,15 +795,30 @@ pub fn Switch(comptime L: type) type {
             }
         }
 
-        // Puts `l` in the slot (None: off).
+        // Puts `l` in the slot (None: off), releasing the state the layer there
+        // kept (`Zlib`'s decoder); `l` starts without state of its own (it may be
+        // a copy of another slot's layer).
         fn put(self: &mut Self, l: ?L, alloc: mem.Allocator) Error!void {
+            self.clear(alloc)
             self.on = l
+            self.forget()
             Ok()
         }
 
-        fn clear(self: &mut Self, alloc: mem.Allocator) void { self.on = None }
+        fn clear(self: &mut Self, alloc: mem.Allocator) void {
+            match &mut self.on {
+                Some(l) => drop_layer(L, l, alloc),
+                None => {},
+            }
+            self.on = None
+        }
 
-        fn forget(self: &mut Self) void {}
+        fn forget(self: &mut Self) void {
+            match &mut self.on {
+                Some(l) => forget_layer(L, l),
+                None => {},
+            }
+        }
     }
 }
 
@@ -821,22 +836,16 @@ fn Owned(comptime L: type) type {
         pub const LEVEL: Level = L.LEVEL
         pub const NAME: []u8 = L.NAME
         pub const INNER: type = L
-        // The block's address (0: off), from the stack's allocator.
-        h: usize,
+        // The layer (none: off), in a block of the stack's allocator.
+        held: Held(L),
 
         /// The slot, off.
-        pub fn init() Self { Self { h: 0 } }
+        pub fn init() Self { Self { held: Held(L).none() } }
 
         /// Whether the layer is on.
-        pub fn is_on(self: &Self) bool { self.h != 0 }
+        pub fn is_on(self: &Self) bool { self.held.is_some() }
 
-        fn at(self: &mut Self) ?&mut L {
-            if self.h == 0 { return None }
-            // SAFETY: a nonzero `h` is the block `put` filled with an `L`, freed
-            // only by `clear`, which zeroes `h`; only the stack's own slot
-            // reaches it (the methods are private to std.pipe).
-            Some(unsafe { &mut *@bit_cast(*mut L, self.h) })
-        }
+        fn at(self: &mut Self) ?&mut L { self.held.at() }
 
         fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
             match self.at() {
@@ -873,50 +882,82 @@ fn Owned(comptime L: type) type {
             }
         }
 
-        // Puts `l` in the slot (None: off), releasing what was there.  The new
-        // block is made first, so on `OutOfMemory` the slot is as it was.
+        // Puts `l` in the slot (None: off), releasing what was there.
         fn put(self: &mut Self, l: ?L, alloc: mem.Allocator) Error!void {
             match l {
-                Some(x) => match alloc.create(L) {
-                    Ok(p) => {
-                        self.clear(alloc)
-                        // SAFETY: `p` is a fresh block for one `L`.
-                        unsafe { p.write(x) }
-                        // SAFETY: reading a pointer's bits.
-                        self.h = unsafe { @bit_cast(usize, p) }
-                        Ok()
-                    },
-                    Err(_) => {
-                        x.deinit()
-                        Err(Error.OutOfMemory)
-                    },
-                },
+                Some(x) => self.held.put(x, alloc),
                 None => {
-                    self.clear(alloc)
+                    self.held.clear(alloc)
                     Ok()
                 },
             }
         }
 
-        // Forgets the address without releasing it: a slot given to
-        // `Stack.with` / `with_each` (a copy of another stack's layers) owns
-        // nothing.
+        // A slot given to `Stack.with` / `with_each` (a copy of another stack's
+        // layers) owns nothing.
+        fn forget(self: &mut Self) void { self.held.forget() }
+
+        fn clear(self: &mut Self, alloc: mem.Allocator) void { self.held.clear(alloc) }
+    }
+}
+
+// A linear `T` in a block of an allocator, kept by the block's address (0: none),
+// so the struct holding it stays a free value that std.pipe may update (fields
+// of a linear struct are read-only outside its module, D-086).  Its methods are
+// private: only the stack's own layers reach the value, a copy is `forget`-ed
+// before use (D-1891), and the stack releases it (`clear`) with the allocator
+// `put` was given (the stack's).
+fn Held(comptime T: type) type {
+    struct {
+        h: usize,
+
+        fn none() Self { Self { h: 0 } }
+
+        fn is_some(self: &Self) bool { self.h != 0 }
+
+        fn at(self: &mut Self) ?&mut T {
+            if self.h == 0 { return None }
+            // SAFETY: a nonzero `h` is the block `put` filled with a `T`, freed
+            // only by `clear`, which zeroes `h`; only the stack's own layers
+            // reach it (the methods are private to std.pipe).
+            Some(unsafe { &mut *@bit_cast(*mut T, self.h) })
+        }
+
+        // Holds `x`, releasing what was held.  The new block is made first, so
+        // on `OutOfMemory` (`x` released) the value held is as it was.
+        fn put(self: &mut Self, x: T, alloc: mem.Allocator) Error!void {
+            match alloc.create(T) {
+                Ok(p) => {
+                    self.clear(alloc)
+                    // SAFETY: `p` is a fresh block for one `T`.
+                    unsafe { p.write(x) }
+                    // SAFETY: reading a pointer's bits.
+                    self.h = unsafe { @bit_cast(usize, p) }
+                    Ok()
+                },
+                Err(_) => {
+                    x.deinit()
+                    Err(Error.OutOfMemory)
+                },
+            }
+        }
+
+        // Forgets the address without releasing it (a copy owns nothing).
         fn forget(self: &mut Self) void { self.h = 0 }
 
-        // Releases the layer (its `deinit`) and frees its block (`alloc` is the
-        // stack's, which `put` was given).
+        // Releases the value (its `deinit`) and frees its block.
         fn clear(self: &mut Self, alloc: mem.Allocator) void {
             if self.h == 0 { return }
             // SAFETY: an integer-to-pointer cast of the block `put` made.
-            let p = unsafe { @bit_cast(*mut L, self.h) }
+            let p = unsafe { @bit_cast(*mut T, self.h) }
             self.h = 0
-            // SAFETY: the block holds an `L`, read once; then it is freed through
+            // SAFETY: the block holds a `T`, read once; then it is freed through
             // the allocator it came from, and `h` no longer names it.
             let x = unsafe { p.read() }
-            // SAFETY: the block is `L.size` bytes, no longer read; the wipe takes
+            // SAFETY: the block is `T.size` bytes, no longer read; the wipe takes
             // the key copies a cipher layer holds off the freed heap.
-            unsafe { ct.zero(mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, p), L.size)) }
-            unsafe { alloc.destroy(L, p) }
+            unsafe { ct.zero(mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, p), T.size)) }
+            unsafe { alloc.destroy(T, p) }
             x.deinit()
         }
     }
@@ -994,6 +1035,10 @@ pub const Zlib = struct {
     pub inflate_max: usize,
     /// The compression level frames are written at (0-9, default `COMPRESS_LEVEL`).
     pub level: Range(u8, 0, 10) = COMPRESS_LEVEL,
+    /// The stack's: leave it out.  The reading direction's decoder, made on the
+    /// first compressed frame and reset for each (PP2); `pub` only so a
+    /// literal may leave it out, and nothing outside std.pipe can use it.
+    pub inf: Held(inflate.Inflater) = NO_DECODER,
 
     /// Compression above `threshold` bytes, inflating to at most
     /// `inflate_max`, at `COMPRESS_LEVEL`: `pipe.Zlib.new(256, 8 * MiB)`.
@@ -1007,7 +1052,13 @@ pub const Zlib = struct {
         Zlib { threshold: self.threshold, inflate_max: self.inflate_max, level: level }
     }
 
-    pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+    fn forget_state(self: &mut Self) void { self.inf.forget() }
+
+    fn drop_state(self: &mut Self, alloc: mem.Allocator) void { self.inf.clear(alloc) }
+
+    // Private, as the decoder it keeps is the stack's: a copy of the layer
+    // (`link.reading.z`) cannot reach it.
+    fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
         var r = wire.In { pos: 0 }
         let body = frame.as_slice()
         let declared = match r.varint("data length", body, i32, LENGTH_PROTO.varint) {
@@ -1031,9 +1082,9 @@ pub const Zlib = struct {
         if size < self.threshold {
             return Err(Reject.TooSmall(Floor { value: size as u64, min: self.threshold as u64 }))
         }
+        let d = inflater(&mut self.inf, frame.alloc, inflate.Format.Zlib)?
         var out = frame.new_like()
-        let rest = r.rest(body)
-        let result = inflate_exact(rest, &mut out, size)
+        let result = inflate_exact(d, r.rest(body), &mut out, size)
         match result {
             Ok(_) => {
                 mem.swap(List(u8), frame, &mut out)
@@ -1090,10 +1141,37 @@ fn compress_into(out: &mut List(u8), data: []u8, level: Range(u8, 0, 10)) Reject
     Ok()
 }
 
-// The zlib stream `data` inflated into `out`, which must come to exactly `size`
-// bytes: never more is produced (the decoder stops at `size` + 1).
-fn inflate_exact(data: []u8, out: &mut List(u8), size: usize) Reject!void {
-    match zlib.decompress(data, out, size) {
+// No decoder yet: `Zlib` and `Deflate` make theirs on the first frame they read.
+const NO_DECODER = Held(inflate.Inflater) { h: 0 }
+
+// The layer's decoder in `held`, made from `alloc` (the stack's, whose frames
+// are inflated) the first time: one per direction, as the stack keeps a layer
+// value per direction, released with the stack (`drop_state`).
+fn inflater(
+    held: &mut Held(inflate.Inflater),
+    alloc: mem.Allocator,
+    format: inflate.Format,
+) Reject!&mut inflate.Inflater {
+    if not held.is_some() {
+        match inflate.Inflater.init_format(alloc, format) {
+            Ok(d) => {
+                if held.put(d, alloc) is Err(_) { return Err(Reject.OutOfMemory) }
+            },
+            Err(_) => return Err(Reject.OutOfMemory),
+        }
+    }
+    held.at().ok_or(Reject.OutOfMemory)
+}
+
+// The zlib stream `data` inflated by `d` into `out`, which must come to exactly
+// `size` bytes: never more is produced (the decoder stops at `size` + 1).
+fn inflate_exact(
+    d: &mut inflate.Inflater,
+    data: []u8,
+    out: &mut List(u8),
+    size: usize,
+) Reject!void {
+    match zlib.decompress_with(d, data, out, size) {
         Ok(_) => {},
         Err(e) => return Err(Reject.Inflate(e)),
     }
@@ -1117,6 +1195,8 @@ pub const Deflate = struct {
     /// The compression level frames are written at (0-9: `COMPRESS_LEVEL`
     /// until `at`).
     pub level: Range(u8, 0, 10) = COMPRESS_LEVEL,
+    /// The stack's: leave it out (as `Zlib.inf`).
+    pub inf: Held(inflate.Inflater) = NO_DECODER,
 
     /// Inflating to at most `inflate_max`, at `COMPRESS_LEVEL`:
     /// `pipe.Deflate.new(1 * MiB)`.
@@ -1129,9 +1209,15 @@ pub const Deflate = struct {
         Deflate { inflate_max: self.inflate_max, level: level }
     }
 
-    pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+    fn forget_state(self: &mut Self) void { self.inf.forget() }
+
+    fn drop_state(self: &mut Self, alloc: mem.Allocator) void { self.inf.clear(alloc) }
+
+    // Private, as `Zlib.decode`.
+    fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+        let d = inflater(&mut self.inf, frame.alloc, inflate.Format.Raw)?
         var out = frame.new_like()
-        let r = inflate_raw(frame.as_slice(), &mut out, self.inflate_max)
+        let r = inflate_raw(d, frame.as_slice(), &mut out, self.inflate_max)
         match r {
             Ok(_) => {
                 mem.swap(List(u8), frame, &mut out)
@@ -1162,9 +1248,10 @@ pub const Deflate = struct {
     }
 }
 
-// The raw deflate stream `data` (all of it) inflated into `out`, at most `max` bytes.
-fn inflate_raw(data: []u8, out: &mut List(u8), max: usize) Reject!void {
-    match inflate.decompress(data, out, max) {
+// The raw deflate stream `data` (all of it) inflated by `d` into `out`, at most
+// `max` bytes.
+fn inflate_raw(d: &mut inflate.Inflater, data: []u8, out: &mut List(u8), max: usize) Reject!void {
+    match d.decompress(data, out, max) {
         Ok(used) => {
             if used != data.len {
                 return Err(Reject.Inflate(inflate.InflateError.BadHeader))
@@ -2724,17 +2811,32 @@ fn peek_bytes(comptime L: type, layers: &mut L, buf: []mut u8, index: u64) Error
     Ok()
 }
 
-// Turns off the linear layers' slots without releasing them (copies).
+// Forgets the state the layers keep in the stack's allocator without releasing
+// it (copies of another stack's layers).
 fn forget_switches(comptime L: type, layers: &mut L) void {
-    comptime for f in L.fields {
-        comptime if is_owned(f.ty) { (&mut @field(*layers, f.name)).forget() }
+    comptime for f in L.fields { forget_layer(f.ty, &mut @field(*layers, f.name)) }
+}
+
+// Releases the state the layers of one direction keep in the stack's allocator.
+fn clear_switches(comptime L: type, layers: &mut L, alloc: mem.Allocator) void {
+    comptime for f in L.fields { drop_layer(f.ty, &mut @field(*layers, f.name), alloc) }
+}
+
+// State a layer keeps in the stack's allocator: a `Switch` slot's layer, or a
+// layer's own (`drop_state`: `Zlib` and `Deflate` keep their decoder).
+fn forget_layer(comptime T: type, l: &mut T) void {
+    comptime if T.has("INNER") {
+        l.forget()
+    } else if T.has("drop_state") {
+        l.forget_state()
     }
 }
 
-// Releases the linear layers of one direction (`Switch` slots that are on).
-fn clear_switches(comptime L: type, layers: &mut L, alloc: mem.Allocator) void {
-    comptime for f in L.fields {
-        comptime if is_owned(f.ty) { (&mut @field(*layers, f.name)).clear(alloc) }
+fn drop_layer(comptime T: type, l: &mut T, alloc: mem.Allocator) void {
+    comptime if T.has("INNER") {
+        l.clear(alloc)
+    } else if T.has("drop_state") {
+        l.drop_state(alloc)
     }
 }
 
@@ -2951,4 +3053,62 @@ test "Crc32 appends and checks a 4-byte CRC-32 trailer and recovers after a bad 
     testing.expect(bad.next() is Err(Error.Layer(_)))?
     testing.expect(bad.next() is Err(Error.Layer(_)))?
     testing.expect_eq([]u8, "", bad.next()? ?? "wrong")?
+}
+
+const TestZlibStack = Stack(
+    struct {
+        pub framing: Framed(TEST_PROTO, TEST_FRAMING),
+        pub z: Zlib,
+    },
+)
+
+const TestDeflateStack = Stack(
+    struct {
+        pub framing: Framed(TEST_PROTO, TEST_FRAMING),
+        pub d: Deflate,
+    },
+)
+
+test "Zlib and Deflate keep one decoder per direction across frames (PP2)" (alloc: mem.Allocator) {
+    let layers = TestZlibStack.Layers {
+        framing: Framed(TEST_PROTO, TEST_FRAMING).init(),
+        z: Zlib.new(4, 4096)
+    }
+    var tx = TestZlibStack.with(alloc, layers)
+    defer tx.deinit()
+    var rx = TestZlibStack.with(alloc, layers)
+    defer rx.deinit()
+    tx.write_frame("compressed frame one")?
+    tx.write_frame("compressed frame two")?
+    rx.feed(tx.output())?
+    testing.expect_eq([]u8, "compressed frame one", rx.next()? ?? "")?
+    let made = rx.reading.z.inf.h
+    testing.expect_eq([]u8, "compressed frame two", rx.next()? ?? "")?
+    // The writing direction never inflates, so it never made a decoder.
+    testing.expect(made != 0 and rx.reading.z.inf.h == made and tx.writing.z.inf.h == 0)?
+    // A copy of the layers owns nothing: its stack makes its own decoder.
+    var copy = TestZlibStack.with(alloc, rx.reading)
+    defer copy.deinit()
+    testing.expect(copy.reading.z.inf.h == 0)?
+
+    var dtx = TestDeflateStack.with(alloc, TestDeflateStack.Layers {
+        framing: Framed(TEST_PROTO, TEST_FRAMING).init(),
+        d: Deflate.new(4096),
+    })
+    defer dtx.deinit()
+    var drx = TestDeflateStack.with(alloc, TestDeflateStack.Layers {
+        framing: Framed(TEST_PROTO, TEST_FRAMING).init(),
+        d: Deflate.new(4096),
+    })
+    defer drx.deinit()
+    dtx.write_frame("raw one")?
+    dtx.write_frame("raw two")?
+    // A frame that is not a deflate stream fails without losing the decoder.
+    drx.feed("\x01\x07")?
+    drx.feed(dtx.output())?
+    testing.expect(drx.next().is_err())?
+    let dmade = drx.reading.d.inf.h
+    testing.expect_eq([]u8, "raw one", drx.next()? ?? "")?
+    testing.expect_eq([]u8, "raw two", drx.next()? ?? "")?
+    testing.expect(dmade != 0 and drx.reading.d.inf.h == dmade)?
 }
