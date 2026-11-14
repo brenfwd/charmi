@@ -1,0 +1,53 @@
+---
+name: charmi-inner-loop
+description: >-
+  The edit -> check -> build -> test loop for Charmi work (charmc compiler, std, corpus tests, examples) and how to
+  run it cheaply: `./x q check`, `./x q dev`, `./x q test ...`. Use whenever you are about to compile, type-check,
+  format or test Charmi code, run ci.sh or a test binary, or read a build or test log.
+---
+
+# Charmi inner loop
+
+Cost of an agent = turns x context size. Keep both down: quiet commands, few round trips.
+
+## The loop
+
+| Step | Command | Time | Notes |
+|---|---|---|---|
+| Compile errors in charmc | `./x q check` | ~10 s | no link; run after every batch of edits |
+| Check one program | `./x q check path/to/file.charmi` | seconds | |
+| Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
+| Run tests | `./x q test tests.unit.test_x` / `./x q test -k NAME` | varies | uses `build/dev/charmc` when built |
+| Format | `./x fmt PATHS` | seconds | format what you touched before committing |
+
+`./x q <subcommand...>` (or `./x q -- <any command>`) runs the command inside the memory-capped `charmi.slice`,
+writes the full output to `build/q/<time>-<label>.log`, and prints only: exit status, line count, the log path,
+the distinct failure lines (with line numbers) and the last 12 lines. Output of 40 lines or fewer is printed whole.
+Then read just the part of the log you need (`grep -n`, or the read tool with offset/limit). Never re-run a command
+to see another part of its output.
+
+## Rules
+
+- **Everything that compiles or runs Charmi code goes through `./x`** (memory cap; see CLAUDE.md). A command killed
+  with exit 137 was over the cap: report it as a finding, check `~/.local/state/charmi-rss-guard.log`.
+- **No `-O2` HEAD build in the loop** (`tests/charmc/wasm_build.py`, `./ci.sh`, `./x gate`): that is the gate's job.
+  Do not run `./ci.sh --quick` before queueing either; the smoke gate runs it.
+- **Batch.** Make all the edits for one idea, then `./x q check` once. Chain dependent steps in one call:
+  `./x q check && ./x q dev && ./x q test tests.unit.test_x`.
+- **Long jobs** (`dev`, big test modules) run in the background (the shell tool's background option); do other work
+  or end the turn. Never a shell wait loop. Give commands that run compiled test binaries a limit: `./x q -t 600 ...`
+  (exit 124 means hung, not slow).
+- **std or examples-only work** needs no compiler build: `./x q test` picks the cached compiler.
+- **Tests you add:** no wall-clock assertions and no `sleep` synchronization; small inputs (100, 1,000) that show a
+  scaling problem, never huge ones.
+- **A bug you find is fixed now**, with a regression test, unless it needs a redesign (then `tests/backlog/` +
+  `docs/backlog.md`).
+
+## Where a test goes
+
+- Program that must run and print: `tests/run/NAME.charmi` (+ expected output); must be rejected with a diagnostic:
+  `tests/reject/`; `test` blocks: `tests/test/`. Run one: `./x q test -k NAME`.
+- Compiler behaviour needing Python orchestration: `tests/unit/test_*.py` (`./x q test tests.unit.test_x`).
+- Dump goldens and VS Code snapshots changed on purpose: `./x q regen`, then review `git diff --stat`, not the diff.
+
+When the unit is ready, use the `charmi-land` skill.

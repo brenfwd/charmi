@@ -1,5 +1,8 @@
 # Lane brief template (swarm)
 
+The short, harness-neutral template is `../../charmi-delegate/references/brief.md`: prefer it, and name the skills
+(`charmi-nav`, `charmi-inner-loop`, `charmi-land`) instead of restating their rules.  The swarm form:
+
 @lane-<id> You own lane `<lane>`: `docs/checklists/<EXACT FILE — ls it first>` items <N..M>.
 - Worktree `/home/user/source/charmi-<lane>`, branch `<lane>`, base origin/master `<sha>`; push after each green step.
 - Read `CLAUDE.md` first (use `./x` for memory caps on every compile/run, `tools/coord/charmc-slot`, no shell wait

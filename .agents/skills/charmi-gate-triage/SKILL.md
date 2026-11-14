@@ -1,0 +1,44 @@
+---
+name: charmi-gate-triage
+description: >-
+  Diagnose a failed or refused Charmi gate, `./ci.sh` run or master-ci RED from its logs without reading them whole:
+  `./x why <lane>`. Use when a gate prints `VERIFY ...=1`, `GATE REFUSED`, `GATE FAILED PREFLIGHT`, a stage row says
+  FAIL, master-ci reads RED, or a run ended without its summary line.
+---
+
+# Gate failure triage
+
+A full gate log is 3,000-5,000 lines. Do not open it; ask what failed.
+
+1. `./x why <lane>` (or `./x why <log directory>`; default: the current worktree's lane). Logs live in
+   `~/.cache/charmi-tmp/<lane>/`: `gp<N>.out` (the gate's own output and verdict), `g-main.log` (`ci.sh`),
+   `g-bs.log` (bootstrap), `g-build.log` (the HEAD compiler build), `g-preflight.log`. It prints the verdict, the
+   stages that did not pass, and the distinct failure lines with line numbers.
+2. Read around one failure line only: the read tool with offset/limit on that log, or `grep -n -A20 'FAIL: test_x'`.
+3. Reproduce the one failing test: `./x q test tests.unit.test_x` or `./x q test -k NAME`. Do not re-run the gate
+   to reproduce.
+4. Fix, add a regression test if it was a real bug, then the `charmi-land` checklist again.
+
+master-ci: `cat ~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED <stages> [culprit <sha>]`; then
+`./x why ~/.cache/charmi-tmp/master-ci`. A red master is fixed or reverted at once.
+
+## Reading the verdict
+
+| Output | Meaning | Do |
+|---|---|---|
+| `GATE FAILED PREFLIGHT` | fmt, tracked `scratch/*`, or seed compatibility | `./x q preflight`, fix, re-queue |
+| `GATE REFUSED: ... not rebased` | origin/master moved | `./x rebase` |
+| `GATE REFUSED: ... needs the full gate` | paths outside the smoke tier (`tools/affected.py --explain`) | `./x gate full` |
+| `fmt --check FAIL` only | unformatted file | `./x fmt`, commit |
+| `charmc` stage FAIL on goldens | dump goldens changed | `./x q regen`, review `git diff --stat`, commit |
+| stage 1 cannot compile `charmc/` or `std/` | they use a feature newer than the wasm seed | skill `charmi-seed` (phase A / phase B) |
+| `bootstrap` FAIL (stage 2 != stage 3) | nondeterminism or a miscompile in charmc | a deep bug: `tools/bootstrap_diff.py`, strongest model |
+| `performance (serial) FAIL` | a CPU-time budget | re-run alone: `./x q -- uv run python tests/run_tests.py --perf`; never widen a budget because it failed under load |
+| no summary line, exit 137 | killed for memory | `~/.local/state/charmi-rss-guard.log`; a finding, not "still running" |
+| `minecraft load` FAIL once, passes alone | a known load flake | re-run that stage; if it repeats, it is a bug |
+
+Which tier runs what, what the smoke and full gates cover, remote stages, `--charmc-only`, and build costs:
+[references/test-tiers.md](references/test-tiers.md) (read one section: `./x doc .agents/skills/charmi-gate-triage/references/test-tiers.md`).
+
+A failure in code you did not touch is still yours to fix when the fix is reasonable ("pre-existing" is not an
+outcome); otherwise a minimal repro in `tests/backlog/` and `docs/backlog.md`.

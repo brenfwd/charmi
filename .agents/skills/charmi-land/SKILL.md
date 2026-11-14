@@ -1,0 +1,57 @@
+---
+name: charmi-land
+description: >-
+  Finish and hand off a Charmi lane: cheap pre-gate checks (`./x preflight`, `./x regen`, targeted tests), commit and
+  push, rebase, queue the gate, write scratch/STATE.md, and the final report format. Use when a unit of work is ready
+  to land, when your 2-hour time box or context is running out, or when asked for a status/hand-off.
+---
+
+# Landing a lane
+
+## Checklist (one pass, in order)
+
+1. `./x fmt <paths you touched>`
+2. `./x q regen` only if dump goldens, VS Code spec snapshots or decisions changed.
+3. `./x q test <the tests you added or touched>` -- these names become `GATE_TESTS`.
+4. Tick the slice's `docs/checklists/*.md` items you can show evidence for (test name, commit, file:line). Leave the
+   rest unticked and say why in the report.
+5. New decisions: `./x decision new <slug> "Title"` (a conflict-free note; the gate assigns the `D-NNNN`). Do not
+   append to `docs/decisions.md` by hand.
+6. Commit (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
+7. `git push -u origin <branch>` (retry with backoff on network errors).
+8. Queue the gate the way your brief says (swarm: post `DONE <branch> <sha> GATE_TESTS="..."`; solo:
+   `./x land auto` in the background). Never run `./ci.sh --quick` first, never wait in a shell loop, and never
+   amend or edit a worktree whose gate is queued or running.
+9. Write `scratch/STATE.md` (below), stop your monitors, report once, end.
+
+A gate that fails goes to a fresh short agent with the failure and `STATE.md` (skill `charmi-gate-triage`).
+
+## scratch/STATE.md
+
+Written for an agent with no other context; 40 lines at most.
+
+```
+# <lane> -- <UTC time>
+Branch <branch> @ <sha>, base origin/master <sha>. Gate: <queued|running|green|failed: one line>.
+GATE_TESTS="tests.unit.test_x tests.unit.test_y"
+
+## Done
+- <checklist item>: <evidence>
+
+## Left
+- <item>: <exact next step: file:line, command to run>
+
+## Traps
+- <anything that cost time and would cost the next agent time>
+```
+
+## Final report (25 lines at most)
+
+Per checklist item: `done (evidence)` / `not done (reason)`. Then: branch and sha, gate state, bugs found and fixed,
+anything recorded in the backlog and why. No narrative of what you tried, no pasted logs (name the log file).
+
+## When to stop early
+
+Hand off (STATE.md + report) rather than push on when: 2 hours of wall time have passed; you have made roughly 150
+tool calls; or the harness says the conversation was summarized. A fresh agent with a 40-line STATE.md is cheaper
+than a long one: every turn re-reads the whole conversation.
