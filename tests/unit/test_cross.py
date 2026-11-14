@@ -467,8 +467,8 @@ class IrTests(unittest.TestCase):
                         continue
                     m = re.search(r'^define [^\n]*std\.sys\.macos\.accept_fd"\(.*?^}', text, re.M | re.S)
                     assert m is not None
-                    self.assertIn("std.sys.macos.set_blocking", m.group(0))
-                    m = re.search(r'^define [^\n]*std\.sys\.macos\.set_blocking"\(.*?^}', text, re.M | re.S)
+                    self.assertIn("std.sys.macos.set_nonblocking", m.group(0))
+                    m = re.search(r'^define [^\n]*std\.sys\.macos\.set_nonblocking"\(.*?^}', text, re.M | re.S)
                     assert m is not None
                     self.assertIn("@fcntl(i32 %", m.group(0))
                     self.assertRegex(m.group(0), r"@fcntl\(i32 %[\w.]+, i32 4, i32 %")

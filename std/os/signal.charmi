@@ -2,7 +2,7 @@
 // backlog T10, decisions D-2640..D-2643).
 //
 //     var signals = Inbox(Signal).init(alloc, 4)?
-//     let listening = env.signals().listen(&signals, &[.Interrupt, .Terminate])?
+//     let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate])?
 //     var rx = signals.receiver() ?? return Err(error.NoReceiver)
 //     match rx.recv() { Ok(sig) => save_and_stop(sig), Err(_) => {} }
 //     rx.close()
@@ -35,12 +35,13 @@
 import std.fiber.Inbox
 import std.fiber.InboxSender
 import std.mem
+import std.os.sigcap
 import std.sys
 import std.target
 import std.testing
 import std.thread
 
-/// A signal a program can receive (`Signals.listen`).
+/// A signal a program can receive (`listen`).
 pub const Signal = enum {
     /// SIGHUP: the terminal went away (a closed terminal window or SSH
     /// session); daemons also take it as "reload".
@@ -122,94 +123,90 @@ pub const ListenError = enum {
     Os(i32),
 }
 
-/// The capability to receive signals (`env.signals()`).
-pub const Signals = @sync(true) pub(package) destructure linear struct {
-    // A token: it carries nothing.
-    unused: u8,
+/// The capability to receive signals (`env.signals()`).  It lives in
+/// std.os.sigcap so that std.env does not import this module (D-2640).
+pub const Signals = sigcap.Signals
 
-    /// Delivers each of `signals` to `inbox` as a message from now until
-    /// `stop`, instead of its default action (ending the process).  The
-    /// returned `Listener` lends `inbox` a sender; receive through
-    /// `inbox.receiver()` (a fiber parks, a thread blocks).  One listener
-    /// per process: a second is `AlreadyListening`.
-    pub fn listen(self: &Self, inbox: &Inbox(Signal), signals: []Signal) ListenError!Listener {
-        // A separate method: WebAssembly never builds the thread and fiber code of the body.
-        comptime if target.is_wasi() {
-            Err(ListenError.Unsupported)
-        } else {
-            self.listen_posix(inbox, signals)
-        }
+/// Delivers each of `signals` to `inbox` as a message from now until
+/// `stop`, instead of its default action (ending the process).  The
+/// returned `Listener` lends `inbox` a sender; receive through
+/// `inbox.receiver()` (a fiber parks, a thread blocks).  One listener per
+/// process: a second is `AlreadyListening`.
+pub fn listen(cap: &Signals, inbox: &Inbox(Signal), signals: []Signal) ListenError!Listener {
+    // The capability is the permission; it carries nothing.
+    let _ = cap
+    // A separate function: WebAssembly never builds the thread and fiber code of the body.
+    comptime if target.is_wasi() {
+        Err(ListenError.Unsupported)
+    } else {
+        listen_posix(inbox, signals)
     }
+}
 
-    fn listen_posix(self: &Self, inbox: &Inbox(Signal), signals: []Signal) ListenError!Listener {
-        var fds: [2]i32 = [-1, -1]
-        // SAFETY: `fds` is a writable `int[2]`.
-        if unsafe { sys.pipe_cloexec(@bit_cast(*mut i32, &mut fds as *mut [2]i32)) } != 0 {
-            return Err(ListenError.Os(sys.errno()))
-        }
-        let read_fd = fds[0]
-        let write_fd = fds[1]
-        if not sys.set_nonblocking(write_fd, true) {
-            let e = sys.errno()
+fn listen_posix(inbox: &Inbox(Signal), signals: []Signal) ListenError!Listener {
+    var fds: [2]i32 = [-1, -1]
+    // SAFETY: `fds` is a writable `int[2]`.
+    if unsafe { sys.pipe_cloexec(@bit_cast(*mut i32, &mut fds as *mut [2]i32)) } != 0 {
+        return Err(ListenError.Os(sys.errno()))
+    }
+    let read_fd = fds[0]
+    let write_fd = fds[1]
+    if not sys.set_nonblocking(write_fd, true) {
+        let e = sys.errno()
+        close_pair(read_fd, write_fd)
+        return Err(ListenError.Os(e))
+    }
+    // `pipe` gave a descriptor of at least 0.
+    let word = (u32.try_from(write_fd) ?? 0) +% 1
+    // SAFETY: std.sys's signal word, accessed atomically everywhere.
+    if unsafe { sys.atomic_cmpxchg(u32, sys.signal_pipe_word(), 0, word, SEQ_CST, SEQ_CST) } != 0 {
+        close_pair(read_fd, write_fd)
+        return Err(ListenError.AlreadyListening)
+    }
+    // An address, so the thread holds no loan: the `Listener` holds it
+    // (its sender) and `stop` joins the thread first.
+    // SAFETY: reading a pointer's bits is defined.
+    let inbox_at = unsafe { @bit_cast(usize, inbox as *Inbox(Signal)) }
+    let forwarder = match thread.spawn(inbox.alloc, FORWARD_STACK, fn |inbox_at, read_fd| () void {
+        forward(inbox_at, read_fd)
+    }) {
+        Ok(h) => h,
+        Err((why, _)) => {
+            // SAFETY: as above; no handler is installed yet.
+            unsafe { sys.atomic_store(u32, sys.signal_pipe_word(), 0, SEQ_CST) }
             close_pair(read_fd, write_fd)
-            return Err(ListenError.Os(e))
-        }
-        // `pipe` gave a descriptor of at least 0.
-        let word = (u32.try_from(write_fd) ?? 0) +% 1
-        // SAFETY: std.sys's signal word, accessed atomically everywhere.
-        if unsafe { sys.atomic_cmpxchg(u32, sys.signal_pipe_word(), 0, word, SEQ_CST, SEQ_CST) } !=
-            0 {
-            close_pair(read_fd, write_fd)
-            return Err(ListenError.AlreadyListening)
-        }
-        // An address, so the thread holds no loan: the `Listener` holds it
-        // (its sender) and `stop` joins the thread first.
-        // SAFETY: reading a pointer's bits is defined.
-        let inbox_at = unsafe { @bit_cast(usize, inbox as *Inbox(Signal)) }
-        let forwarder = match thread.spawn(inbox.alloc, FORWARD_STACK, fn |
-            inbox_at,
-            read_fd,
-        | () void {
-            forward(inbox_at, read_fd)
-        }) {
-            Ok(h) => h,
-            Err((why, _)) => {
-                // SAFETY: as above; no handler is installed yet.
-                unsafe { sys.atomic_store(u32, sys.signal_pipe_word(), 0, SEQ_CST) }
-                close_pair(read_fd, write_fd)
-                return Err(
-                    match why {
-                        thread.SpawnError.OutOfMemory => ListenError.OutOfMemory,
-                        thread.SpawnError.Os(e) => ListenError.Os(e),
-                    },
-                )
-            },
-        }
-        var set: u8 = 0
-        var before: [3]usize = [SIG_DFL] ** 3
-        for s in signals {
-            if set & bit(s) == 0 {
-                // SAFETY: `on_signal` is async-signal-safe (the module comment).
-                let prev = unsafe { set_action(s.number(), handler_address()) }
-                if prev == SIG_IGN {
-                    // `nohup`, a background job: stays ignored.
-                    // SAFETY: SIG_IGN puts back what was there.
-                    let _ = unsafe { set_action(s.number(), SIG_IGN) }
-                } else {
-                    set |= bit(s)
-                    before[slot(s) % 3] = prev
-                }
+            return Err(
+                match why {
+                    thread.SpawnError.OutOfMemory => ListenError.OutOfMemory,
+                    thread.SpawnError.Os(e) => ListenError.Os(e),
+                },
+            )
+        },
+    }
+    var set: u8 = 0
+    var before: [3]usize = [SIG_DFL] ** 3
+    for s in signals {
+        if set & bit(s) == 0 {
+            // SAFETY: `on_signal` is async-signal-safe (the module comment).
+            let prev = unsafe { set_action(s.number(), handler_address()) }
+            if prev == SIG_IGN {
+                // `nohup`, a background job: stays ignored.
+                // SAFETY: SIG_IGN puts back what was there.
+                let _ = unsafe { set_action(s.number(), SIG_IGN) }
+            } else {
+                set |= bit(s)
+                before[slot(s) % 3] = prev
             }
         }
-        Ok(Listener {
-            sender: inbox.sender(),
-            forwarder: forwarder,
-            read_fd: read_fd,
-            write_fd: write_fd,
-            set: set,
-            before: before
-        })
     }
+    Ok(Listener {
+        sender: inbox.sender(),
+        forwarder: forwarder,
+        read_fd: read_fd,
+        write_fd: write_fd,
+        set: set,
+        before: before
+    })
 }
 
 /// An active `listen`: linear, so the signals go back to their default
@@ -247,13 +244,6 @@ pub const Listener = linear struct {
     }
 }
 
-pub(package) fn make_signals() Signals { Signals { unused: 0 } }
-
-/// Consumes the signals token (`env.finish()`).
-pub(package) fn retire_signals(s: Signals) void {
-    let Signals { unused: _ } = s
-}
-
 /// The inbox size `listen` callers use for a few stop signals.
 pub const DEFAULT_CAP: usize = 4
 
@@ -272,10 +262,10 @@ extern "c" {
 // SAFETY: `action` is SIG_DFL, SIG_IGN, `on_signal` or an address `signal` returned.
 unsafe fn set_action(sig: i32, action: usize) usize {
     // WebAssembly has no signals, and its function pointers are narrower than `usize`.
-    // SAFETY: a handler pointer is its address; `?fn` is a nullable pointer.
     comptime if target.is_wasi() {
         SIG_DFL
     } else {
+        // SAFETY: a handler pointer is its address; `?fn` is a nullable pointer.
         unsafe { signal(sig, @bit_cast(?extern "c" fn(i32) void, action)) }
     }
 }
@@ -370,7 +360,7 @@ test "a signal arrives in the inbox, in order" (env: Env) {
     comptime if target.is_wasi() { return Ok() }
     var inbox = Inbox(Signal).init(env.allocator(), 4)?
     defer inbox.deinit()
-    let listening = env.signals().listen(&inbox, &[Signal.Terminate, Signal.Hangup])?
+    let listening = listen(env.signals(), &inbox, &[Signal.Terminate, Signal.Hangup])?
     defer listening.stop()
     var rx = inbox.receiver() ?? return Err(error.NoReceiver)
     defer rx.close()
@@ -387,8 +377,8 @@ test "one listener at a time; stop frees the slot" (env: Env) {
     defer a.deinit()
     var b = Inbox(Signal).init(env.allocator(), 1)?
     defer b.deinit()
-    let first = env.signals().listen(&a, &[Signal.Hangup])?
-    let busy = match env.signals().listen(&b, &[Signal.Hangup]) {
+    let first = listen(env.signals(), &a, &[Signal.Hangup])?
+    let busy = match listen(env.signals(), &b, &[Signal.Hangup]) {
         Ok(l) => {
             l.stop()
             false
@@ -397,7 +387,7 @@ test "one listener at a time; stop frees the slot" (env: Env) {
     }
     first.stop()
     testing.expect(busy)?
-    let again = env.signals().listen(&b, &[Signal.Hangup])?
+    let again = listen(env.signals(), &b, &[Signal.Hangup])?
     defer again.stop()
     var rx = b.receiver() ?? return Err(error.NoReceiver)
     defer rx.close()
@@ -412,7 +402,7 @@ test "an ignored signal stays ignored; stop restores what was there" (env: Env) 
     defer inbox.deinit()
     // SAFETY: SIG_IGN is an action `signal` accepts.
     let _ = unsafe { set_action(Signal.Hangup.number(), SIG_IGN) }
-    let listening = env.signals().listen(&inbox, &[Signal.Hangup, Signal.Terminate])?
+    let listening = listen(env.signals(), &inbox, &[Signal.Hangup, Signal.Terminate])?
     var rx = match inbox.receiver() {
         Some(r) => r,
         None => {

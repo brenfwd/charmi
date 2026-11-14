@@ -320,7 +320,7 @@ class SignalStopTest(unittest.TestCase):
                 p = join(s.port, "Mason")
                 self.assertEqual(place_stone(p, 5, -61, 5), ((5, -60, 5), STATE_STONE))
                 s.proc.send_signal(signal.SIGINT)
-                res = s._finish(15)
+                res = s.wait_exit(15)
                 p.close()
             _build.check_clean_exit(self, res)
             self.assertIn("Stopping the server (SIGINT)", res[1])
@@ -334,7 +334,7 @@ class SignalStopTest(unittest.TestCase):
         for sig in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(sig=sig.name), _build.Server() as s:
                 s.proc.send_signal(sig)
-                res = s._finish(15)
+                res = s.wait_exit(15)
                 _build.check_clean_exit(self, res)
                 self.assertIn(f"Stopping the server ({sig.name})", res[1])
 

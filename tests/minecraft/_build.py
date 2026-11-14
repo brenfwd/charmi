@@ -195,6 +195,15 @@ class Server:
         self.command("stop")
         return self._finish(timeout)
 
+    def wait_exit(self, timeout=10):
+        """Waits for the server to stop by itself (a signal) with stdin still
+        open: `_finish` closes stdin, an end of input that also stops the
+        server and would race the signal."""
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        return self._finish(10)
     def eof(self, timeout=10):
         # `communicate` closes stdin: the end of the server's input
         return self._finish(timeout)

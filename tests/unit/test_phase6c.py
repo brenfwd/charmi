@@ -99,7 +99,7 @@ class CompileTests(unittest.TestCase):
     def test_env_program_does_not_load_net(self):
         lib = os.path.join(self.tmp.name, "std")
         shutil.copytree(os.path.join(REPO, "std"), lib)
-        for name in ("net.charmi", "event.charmi"):
+        for name in ("net.charmi", "event.charmi", "fiber.charmi", "os/signal.charmi"):
             with open(os.path.join(lib, name), "w", encoding="utf-8") as f:
                 f.write("this does not parse (\n")
         src = self.write("hello.charmi", "pub fn main(env: Env) !void {\n    errdefer env.finish()\n"

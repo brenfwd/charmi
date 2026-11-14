@@ -23,7 +23,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.clock()` | `&time.Clock`: `now()`, `wall()`, `sleep(d)`, `sleep_until(t)` |
 | `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom; phase 6f) |
 | `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)` |
-| `env.signals()` | `&signal.Signals`: `listen(&inbox, &[Signal.Interrupt, ...])`, SIGINT / SIGTERM / SIGHUP as `Inbox` messages (std.os.signal) |
+| `env.signals()` | `&signal.Signals`: `signal.listen(env.signals(), &inbox, &[Signal.Interrupt, ...])`, SIGINT / SIGTERM / SIGHUP as `Inbox` messages (std.os.signal) |
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
 | `env.allocator()` | the process allocator, a `mem.Allocator`: the platform's `malloc`, or std's correctness allocator (the process `Gpa`) under `--leak-check` |
 | `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released; `bad_frees` only under `--leak-check`) |
@@ -141,7 +141,7 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   `try_wait`, `kill`, piped ends `take_stdin` / `take_stdout` /
   `take_stderr`), `ExitStatus`.
 * `std.os.signal`: `Signal` (`Interrupt`, `Terminate`, `Hangup`; `number`,
-  `exit_code`, `name`), `Signals.listen` (`env.signals()`), `Listener`
+  `exit_code`, `name`), `listen(env.signals(), ...)`, `Listener`
   (linear: `stop`), `ListenError` -- see "Signals" below.
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
   `SystemTime`, `UNIX_EPOCH`, `Clock`.
@@ -626,7 +626,7 @@ import std.os.signal.Signal
 
 var signals = Inbox(Signal).init(env.allocator(), 4)?
 defer signals.deinit()
-let listening = env.signals().listen(&signals, &[.Interrupt, .Terminate])?
+let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate])?
 defer listening.stop()
 var rx = signals.receiver() ?? return Err(error.NoReceiver)
 defer rx.close()
