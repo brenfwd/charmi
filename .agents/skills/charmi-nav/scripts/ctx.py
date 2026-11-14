@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Small-output navigation and command running for agents: ./x map | outline | sym | d | doc | q | why.
+"""Small-output navigation and command running for agents:
+./x map | outline | sym | uses | d | doc | todo | st | try | q | why.
 
 Every subcommand prints a bounded amount of text and names the exact line range to read next, so an agent does not
 page through a 6,000-line source file or the 2 MB docs/decisions.md to find one function or one decision.
@@ -9,6 +10,7 @@ Standard library only (run with `python3 -I`).
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import re
 import signal
@@ -382,6 +384,217 @@ def cmd_map(args: argparse.Namespace) -> int:
     return 0
 
 
+MAX_USES = 60
+
+
+def enclosing(entries: list[Entry], line: int) -> str:
+    """The name of the innermost declaration that holds `line`."""
+    holders = [e for e in entries if e.start <= line <= e.end and e.name]
+    return max(holders, key=lambda e: e.start).name if holders else ""
+
+
+def cmd_uses(args: argparse.Namespace) -> int:
+    """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
+    paths = args.paths or ["charmc", "std", "tests", "tools", "examples"]
+    res = subprocess.run(["git", "-C", ROOT, "grep", "-nw", "-F", args.name, "--", *paths], capture_output=True,
+                         text=True, check=False)
+    hits: dict[str, list[tuple[int, str]]] = {}
+    for row in res.stdout.splitlines():
+        parts = row.split(":", 2)
+        if len(parts) == 3 and parts[1].isdigit():
+            hits.setdefault(parts[0], []).append((int(parts[1]), parts[2]))
+    total = sum(len(v) for v in hits.values())
+    if not total:
+        print(f"no use of `{args.name}` under {' '.join(paths)}")
+        return 1
+    print(f"{total} uses in {len(hits)} files")
+    shown = 0
+    files = sorted(hits.items(), key=lambda kv: -len(kv[1]))
+    for n, (path, rows) in enumerate(files):
+        if shown >= MAX_USES:
+            rest = files[n:]
+            print(f"({sum(len(r) for _, r in rest)} more in: "
+                  + ", ".join(f"{p} ({len(r)})" for p, r in rest[:12]) + (" ..." if len(rest) > 12 else "")
+                  + "; pass a path to see them)")
+            break
+        full = os.path.join(ROOT, path)
+        entries = entries_of(full, read_lines(full), consts=True) if path.endswith((".charmi", ".py")) else []
+        print(f"{path} ({len(rows)})")
+        for line, text in rows[: MAX_USES - shown]:
+            where = enclosing(entries, line)
+            print(f"  {line}\t{'[' + where + '] ' if where else ''}{shorten(text)[:100]}")
+        shown += len(rows)
+    return 0
+
+
+ITEM = re.compile(r"^(?P<indent>\s*)- \[(?P<mark>[ x~])\] ?(?P<text>.*)$")
+MAX_ITEM_LINES = 4
+
+
+def checklist_path(name: str) -> str:
+    """A checklist by path, or by a fragment of its file name (`11c` -> docs/checklists/phase11c-defer.md)."""
+    if os.path.isfile(name) or os.path.isfile(os.path.join(ROOT, name)):
+        return resolve(name)
+    folder = os.path.join(ROOT, "docs", "checklists")
+    found = sorted(n for n in os.listdir(folder) if name in n)
+    exact = [n for n in found if n in (name + ".md", f"phase{name}.md") or n.startswith(f"phase{name}-")]
+    found = exact or found
+    if len(found) != 1:
+        sys.exit(f"ctx: `{name}` names {len(found)} checklists" + (": " + " ".join(found[:12]) if found else ""))
+    return os.path.join(folder, found[0])
+
+
+def cmd_todo(args: argparse.Namespace) -> int:
+    """The open items of a checklist (not the ticked ones); no argument: every checklist with open items."""
+    folder = os.path.join(ROOT, "docs", "checklists")
+    if not args.file:
+        for name in sorted(os.listdir(folder)):
+            marks = [m.group("mark") for line in read_lines(os.path.join(folder, name)) if (m := ITEM.match(line))]
+            if any(mark != "x" for mark in marks):
+                print(f"{marks.count('x'):4} done {len(marks) - marks.count('x'):4} open  docs/checklists/{name}")
+        return 0
+    path = checklist_path(args.file)
+    lines = read_lines(path)
+    headings = md_entries(lines)
+    marks = [m.group("mark") for line in lines if (m := ITEM.match(line))]
+    print(f"== {os.path.relpath(path, ROOT)}: {marks.count('x')} done, {len(marks) - marks.count('x')} open")
+    pat = re.compile(args.k, re.IGNORECASE) if args.k else None
+    last_heading = None
+    for i, line in enumerate(lines):
+        m = ITEM.match(line)
+        if not m or (m.group("mark") == "x" and not args.all):
+            continue
+        body = [line]
+        for nxt in lines[i + 1:]:
+            if not nxt.strip() or ITEM.match(nxt) or MD_HEADING.match(nxt):
+                break
+            body.append(nxt)
+        if pat and not pat.search("\n".join(body)):
+            continue
+        heading = next((h for h in reversed(headings) if h.start <= i + 1), None)
+        if heading is not None and heading is not last_heading:
+            print(shorten(heading.text))
+            last_heading = heading
+        print(f"{i + 1}\t{shorten(body[0])}")
+        for extra in body[1:MAX_ITEM_LINES]:
+            print(f"\t{shorten(extra)}")
+        if len(body) > MAX_ITEM_LINES:
+            print(f"\t({len(body) - MAX_ITEM_LINES} more lines: read {i + 1 + MAX_ITEM_LINES}-{i + len(body)})")
+    return 0
+
+
+def git(*argv: str, cwd: str | None = None) -> str:
+    return subprocess.run(["git", *argv], cwd=cwd or os.getcwd(), capture_output=True, text=True,
+                          check=False).stdout.strip("\n")
+
+
+def newest_mtime(folder: str) -> float:
+    return max((os.path.getmtime(os.path.join(d, n)) for d, _, names in os.walk(folder) for n in names), default=0.0)
+
+
+def cmd_st(args: argparse.Namespace) -> int:
+    """One screen of lane state: what `git status`, `git log`, `date`, the gate logs and STATE.md would say."""
+    top = git("rev-parse", "--show-toplevel") or ROOT
+    lane = re.sub(r"^charmi-", "", os.path.basename(top))
+    print(f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}  {top}")
+    counts = git("rev-list", "--left-right", "--count", "origin/master...HEAD", cwd=top).split()
+    ahead_behind = f"{counts[1]} ahead, {counts[0]} behind origin/master (as last fetched)" if len(counts) == 2 else ""
+    print(f"branch {git('rev-parse', '--abbrev-ref', 'HEAD', cwd=top)} @ {git('rev-parse', '--short', 'HEAD', cwd=top)}"
+          f": {ahead_behind}")
+    upstream = git("rev-list", "--count", "@{u}..HEAD", cwd=top)
+    print(f"unpushed commits: {upstream if upstream else 'no upstream branch (git push -u origin HEAD)'}")
+    for row in git("log", "--oneline", "-n", str(args.n), "origin/master..HEAD", cwd=top).splitlines():
+        print(f"  {shorten(row)}")
+    dirty = [r for r in git("status", "--porcelain", cwd=top).splitlines() if r]
+    print(f"uncommitted: {len(dirty)} files" + ("" if dirty else " (clean)"))
+    for row in dirty[:10]:
+        print(f"  {row}")
+    if len(dirty) > 10:
+        print(f"  ({len(dirty) - 10} more)")
+    dev = os.path.join(top, "build", "dev", "charmc")
+    if os.path.isfile(dev):
+        stale = newest_mtime(os.path.join(top, "charmc", "src")) > os.path.getmtime(dev)
+        print("build/dev/charmc: " + ("older than charmc/src (./x dev to rebuild)" if stale else "up to date"))
+    else:
+        print("build/dev/charmc: not built (./x test uses the cached HEAD compiler)")
+    log_dir = os.path.join(os.environ.get("CHARMI_GATE_LOG_DIR") or os.path.expanduser("~/.cache/charmi-tmp"), lane)
+    verdict = ""
+    if os.path.isdir(log_dir):
+        outs = sorted((n for n in os.listdir(log_dir) if n.endswith(".out") or n == "gatepush.log"),
+                      key=lambda n: os.path.getmtime(os.path.join(log_dir, n)))
+        for name in outs:
+            rows = [r for r in read_lines(os.path.join(log_dir, name)) if r.startswith(("VERIFY ", "GATE ", "PUSHED "))]
+            if rows:
+                verdict = f"{name}: {rows[-1]}"
+    failed = "=1" in verdict or "REFUSED" in verdict
+    print(f"last gate: {verdict or 'none'}" + (f"  (./x why {lane})" if failed else ""))
+    latest = os.path.expanduser("~/.cache/charmi-tmp/master-ci/latest")
+    if os.path.isfile(latest):
+        print(f"master-ci: {shorten(read_lines(latest)[0])}")
+    state = os.path.join(top, "scratch", "STATE.md")
+    if os.path.isfile(state):
+        print(f"scratch/STATE.md: {len(read_lines(state))} lines (read it before anything else)")
+    return 0
+
+
+TRY_OUTPUT = 60
+
+
+def pick_compiler(top: str) -> tuple[str, bool]:
+    """The compiler for a probe and whether it is older than charmc/src: $CHARMC, else an up-to-date
+    build/dev/charmc, else the cached HEAD compiler (tests/compiler.py), else the newest cached one."""
+    named = os.environ.get("CHARMC")
+    if named and os.path.isfile(named):
+        return named, False
+    sources = newest_mtime(os.path.join(top, "charmc", "src"))
+    dev = os.path.join(top, "build", "dev", "charmc")
+    if os.path.isfile(dev) and os.path.getmtime(dev) >= sources:
+        return dev, False
+    head = subprocess.run([sys.executable, "-I", os.path.join(top, "tests", "compiler.py")], capture_output=True,
+                          text=True, check=False).stdout.strip()
+    if head and os.path.isfile(head):
+        return head, False
+    cached = glob.glob(os.path.expanduser("~/.cache/charmi-chain/wasm-head/*/charmc"))
+    cached += [p for p in (dev, os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc")) if os.path.isfile(p)]
+    if not cached:
+        return "", False
+    newest = max(cached, key=os.path.getmtime)
+    return newest, os.path.getmtime(newest) < sources
+
+
+def cmd_try(args: argparse.Namespace) -> int:
+    """Compile and run (or check, or test) a small Charmi program from a file or stdin, capped and time-limited."""
+    top = git("rev-parse", "--show-toplevel") or ROOT
+    out_dir = os.path.join(top, "build", "try")
+    os.makedirs(out_dir, exist_ok=True)
+    if args.file in (None, "-"):
+        source = os.path.join(out_dir, f"t{time.strftime('%H%M%S', time.gmtime())}.charmi")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(sys.stdin.read())
+    else:
+        source = os.path.abspath(args.file)
+    compiler, stale = pick_compiler(top)
+    if not compiler:
+        sys.exit("ctx: no compiler built: run ./x dev (or ./x test once, which builds HEAD's)")
+    argv = [os.path.join(top, "x"), "run", "--", "timeout", str(args.t), compiler, args.mode, source,
+            "--stdlib", os.path.join(top, "std"), *args.flags]
+    done = subprocess.run(argv, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                          check=False, cwd=out_dir)
+    lines = (done.stdout + done.stderr).rstrip("\n").split("\n")
+    note = {124: " (stopped: ran longer than the limit)", 137: " (killed for memory)"}.get(done.returncode, "")
+    shown = os.path.relpath(compiler, top) if compiler.startswith(top) else compiler.replace(os.path.expanduser("~"), "~")
+    print(f"exit={done.returncode}{note} {args.mode} {os.path.relpath(source, top)} with {shown}"
+          + (" (older than charmc/src: ./x dev for this tree's compiler)" if stale else ""))
+    for line in lines[:TRY_OUTPUT]:
+        print(line[:400])
+    if len(lines) > TRY_OUTPUT:
+        log = source + ".out"
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        print(f"({len(lines) - TRY_OUTPUT} more lines in {os.path.relpath(log, top)})")
+    return done.returncode
+
+
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="./x", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -425,7 +638,33 @@ def main(argv: list[str]) -> int:
     m.add_argument("-k", metavar="PATTERN")
     m.set_defaults(run=cmd_map)
 
+    u = sub.add_parser("uses", help="every use of NAME with the declaration it is in")
+    u.add_argument("name")
+    u.add_argument("paths", nargs="*")
+    u.set_defaults(run=cmd_uses)
+
+    t = sub.add_parser("todo", help="open items of a checklist; no argument lists checklists with open items")
+    t.add_argument("file", nargs="?", help="a path or a fragment of the file name: 11c, phase12a")
+    t.add_argument("-k", metavar="PATTERN")
+    t.add_argument("--all", action="store_true", help="ticked items too")
+    t.set_defaults(run=cmd_todo)
+
+    st = sub.add_parser("st", help="one screen of lane state: branch, commits, dirty files, compiler, last gate")
+    st.add_argument("-n", type=int, default=8, help="commits to list")
+    st.set_defaults(run=cmd_st)
+
+    tr = sub.add_parser("try", help="compile and run a small Charmi program from a file or stdin")
+    tr.add_argument("mode", nargs="?", default="run", choices=["run", "check", "test", "build"])
+    tr.add_argument("file", nargs="?", help="a .charmi file; omitted or `-`: the program is read from stdin")
+    tr.add_argument("-t", type=int, default=60, metavar="SECONDS")
+    tr.add_argument("flags", nargs=argparse.REMAINDER, help="after --: extra compiler flags")
+    tr.set_defaults(run=cmd_try)
+
     args = p.parse_args(argv)
+    if args.cmd == "try":
+        args.flags = [f for f in args.flags if f != "--"]
+        if args.mode not in ("run", "check", "test", "build"):
+            p.error("try: mode is run, check, test or build")
     if args.cmd == "d" and not args.ids and not args.k:
         p.error("d needs decision numbers or -k PATTERN")
     return args.run(args)

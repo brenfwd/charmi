@@ -2,7 +2,7 @@
 name: charmi-inner-loop
 description: >-
   The edit -> check -> build -> test loop for Charmi work (charmc compiler, std, corpus tests, examples) and how to
-  run it cheaply: `./x q check`, `./x q dev`, `./x q test ...`. Use whenever you are about to compile, type-check,
+  run it cheaply: `./x q check`, `./x q dev`, `./x q test ...`, `./x try` for a small program. Use whenever you are about to compile, type-check,
   format or test Charmi code, run ci.sh or a test binary, or read a build or test log.
 ---
 
@@ -18,6 +18,7 @@ Cost of an agent = turns x context size. Keep both down: quiet commands, few rou
 | Check one program | `./x q check path/to/file.charmi` | seconds | |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test tests.unit.test_x` / `./x q test -k NAME` | varies | uses `build/dev/charmc` when built |
+| Try a small program | `./x try [run\|check\|test] [FILE]` | seconds | FILE or stdin; 60 s limit, output capped |
 | Format | `./x fmt PATHS` | seconds | format what you touched before committing |
 
 `./x q <subcommand...>` (or `./x q -- <any command>`) runs the command inside the memory-capped `charmi.slice`,
@@ -25,6 +26,28 @@ writes the full output to `build/q/<time>-<label>.log`, and prints only: exit st
 the distinct failure lines (with line numbers) and the last 12 lines. Output of 40 lines or fewer is printed whole.
 Then read just the part of the log you need (`grep -n`, or the read tool with offset/limit). Never re-run a command
 to see another part of its output.
+
+A probe is one call, with no scratch directory, `systemd-run` or `timeout` to spell out:
+
+```
+./x try <<'EOF'
+import std.io
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    io.println(&mut env.stdout(), "{}", 6 * 7)
+}
+EOF
+```
+
+It uses `build/dev/charmc` when that is newer than `charmc/src` (else the cached HEAD compiler; the first line of
+output names the compiler and says when it is stale) and `--stdlib ./std`; extra compiler flags go after `--`. A probe that shows a bug becomes a test in `tests/run/` or `tests/reject/`.
+
+## Editing
+
+Use the harness's own edit tool, several edits in one turn. Do not edit with `python3 - <<EOF ... s.replace(...)`
+or `sed -i`: 43% of such scripts had no check that the text was found, so a miss is silent, and the script is
+paid for as output. A codemod over many files is a script in `tools/codemods/`, run once.
 
 ## Rules
 

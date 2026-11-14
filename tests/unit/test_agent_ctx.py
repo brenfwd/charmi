@@ -155,6 +155,34 @@ class CtxTest(unittest.TestCase):
         self.assertIn("1\tFAIL     test_x: 1 failure", out)
         self.assertIn("latest verdict: gp1.out: VERIFY full=1", out)
 
+    def test_todo_prints_only_open_items_under_their_heading(self):
+        os.makedirs(os.path.join(self.root, "docs", "checklists"))
+        self.write("docs/checklists/phase9z-demo.md", textwrap.dedent("""\
+            # Demo
+            ## Parser
+            - [x] 1. done thing
+            - [ ] 2. open thing
+              with a second line
+            ## Docs
+            - [~] 3. partly done
+            """))
+        code, out = self.run_ctx("todo", "9z")
+        self.assertEqual(code, 0)
+        self.assertIn("1 done, 2 open", out)
+        self.assertIn("4\t- [ ] 2. open thing", out)
+        self.assertIn("with a second line", out)
+        self.assertIn("## Docs", out)
+        self.assertNotIn("done thing", out)
+        _, out = self.run_ctx("todo")
+        self.assertIn("1 done    2 open  docs/checklists/phase9z-demo.md", out)
+
+    def test_enclosing_names_the_innermost_declaration(self):
+        entries = ctx.entries_of("demo.charmi", SOURCE.split("\n"), consts=True)
+        self.assertEqual(ctx.enclosing(entries, 8), "norm")
+        self.assertEqual(ctx.enclosing(entries, 5), "Point")
+        self.assertEqual(ctx.enclosing(entries, 14), "helper")
+        self.assertEqual(ctx.enclosing(entries, 11), "")
+
     def test_failure_lines_are_deduplicated(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

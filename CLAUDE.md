@@ -21,14 +21,19 @@ harness does not load skills by itself, read the file.
 
 ## Context budget (mandatory)
 
-An agent's cost is turns x context size: every turn re-reads the whole conversation (measured: 97% of input tokens are re-reads).
+An agent's cost is turns x context size: every turn re-reads the whole conversation (measured: 97% of input
+tokens are re-reads).
 
-- **Locate, then read a range.**  `./x map`, `./x outline FILE`, `./x sym NAME`, `./x doc NAME [heading]`,
-  `./x d D-NNNN`.  Never `cat` or page through a whole source file, doc, checklist or log; never read
-  `docs/decisions.md` (2 MB) directly.
+- **Start with one call**: `./x st; ./x todo <slice>` (lane state and the open checklist items), not `git status`,
+  `git log`, `date` and the whole checklist.  Half of a typical agent's tool output came before its first edit.
+- **Locate, then read a range.**  `./x map`, `./x outline FILE`, `./x sym NAME`, `./x uses NAME`,
+  `./x doc NAME [heading]`, `./x d D-NNNN`.  Never `cat` or page through a whole source file, doc, checklist or
+  log; never read `docs/decisions.md` (2 MB) directly.
 - **Quiet commands.**  Anything that can print more than ~40 lines runs as `./x q <x-subcommand...>` or
   `./x q -- <command>`: full output in `build/q/*.log`, only status and failure lines printed.  Never re-run a
   command to see another part of its output; grep the log.
+- **Probes and edits.**  A small test program is `./x try` (file or stdin), not a scratch file plus a hand-written
+  `systemd-run ... timeout ... charmc run`.  Edit with the edit tool, not `python3 - <<EOF ... replace` or `sed -i`.
 - **Fewer turns.**  Batch independent commands and lookups into one call; chain dependent steps with `&&`.
 - **Small contexts.**  Stay under ~200k tokens of context: generations above that were 68% of all Claude Code
   input.  Do not grow into a 1M window; hand off.
