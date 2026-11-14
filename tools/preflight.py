@@ -96,6 +96,23 @@ def find_stage1_compiler() -> str:
     return _newest_executable([os.path.join(stage1_dir, "*", "charmc")])
 
 
+def exact_wasm_head_cached(root: str) -> bool:
+    """True when the wasm-head charmc for exactly this tree is cached: stage 1 already compiled charmc/ and std/.
+
+    Only the wasm-head build counts here (build/dev/charmc counts as current for fmt, not for seed compatibility)."""
+    try:
+        sys.path.insert(0, os.path.join(root, "scripts"))
+        import chain_hash  # noqa: E402
+        head_hash = chain_hash.wasm_head_hash(chain_hash.HEAD_LEVEL, root)
+    except Exception:  # noqa: BLE001
+        return False
+    cache_base = os.environ.get("CHARMI_WASM_HEAD", "") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"),
+        "charmi-chain", "wasm-head",
+    )
+    return os.access(os.path.join(cache_base, head_hash, "charmc"), os.X_OK)
+
+
 def changed_files(base: str, root: str = ROOT) -> list[str]:
     if not base:
         r_mb = _git("merge-base", "HEAD", "origin/master", root=root)
@@ -163,21 +180,7 @@ def run_preflight(
     seed_refreshed = "bootstrap/charmc.wasm.gz" in changed or "bootstrap/charmc.wasm.txt" in changed
     if not skip_seed and charmc_or_std_changed and not seed_refreshed:
         # Skip if exact wasm-head binary for this tree already exists in cache (already compiled by stage1!).
-        _, exact_built = find_cached_compiler(root)
-        # Note: dev/charmc counts as current for fmt, so check wasm-head specifically here:
-        exact_wasm_cached = False
-        try:
-            sys.path.insert(0, os.path.join(root, "scripts"))
-            import chain_hash  # noqa: E402
-            wh = chain_hash.wasm_head_hash(chain_hash.HEAD_LEVEL, root)
-            cache_base = os.environ.get("CHARMI_WASM_HEAD", "") or os.path.join(
-                os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"),
-                "charmi-chain", "wasm-head",
-            )
-            exact_wasm_cached = os.access(os.path.join(cache_base, wh, "charmc"), os.X_OK)
-        except Exception:  # noqa: BLE001
-            pass
-
+        exact_wasm_cached = exact_wasm_head_cached(root)
         stage1 = find_stage1_compiler()
         if not stage1 and not exact_wasm_cached:
             skipped.append("seed compatibility check (no wasm stage 1 compiler cached)")

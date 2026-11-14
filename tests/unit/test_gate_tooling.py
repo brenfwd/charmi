@@ -279,6 +279,7 @@ class PreflightSkipTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(preflight, "find_cached_compiler", return_value=("", False)), \
                 mock.patch.object(preflight, "find_stage1_compiler", return_value=""), \
+                mock.patch.object(preflight, "exact_wasm_head_cached", return_value=False), \
                 mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
                 mock.patch.object(preflight, "changed_files", return_value=["charmc/src/x.charmi"]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
