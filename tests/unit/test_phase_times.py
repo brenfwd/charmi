@@ -41,7 +41,8 @@ class PhaseTimesTests(unittest.TestCase):
         self.assertEqual(r.stdout, "")
 
     def test_help_names_the_variable(self):
-        r = subprocess.run([*compiler.command(), "--help"], capture_output=True, text=True, timeout=60)
+        # Documented under `charmi help build` (the top-level overview stays under 40 lines).
+        r = subprocess.run([*compiler.command(), "help", "build"], capture_output=True, text=True, timeout=60)
         self.assertIn("CHARMI_PHASE_TIMES", r.stdout)
 
 
