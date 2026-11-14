@@ -6,7 +6,7 @@ over them. Annotations attach your own data to fields and types.
 ```charmi
 import std.io
 import std.meta
-import std.meta.variant.build_variant
+import std.meta.build.build_variant
 import std.str.fmt
 
 pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation is a plain struct
@@ -89,8 +89,8 @@ free
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
   `@cli.arg(..)` (see [Command-line arguments](31-command-line.md)).
 - `@field(x, "name")` reads a field by a comptime name.
-- `build(P, fn (comptime f) { .. })` builds a struct field by field, and `build_variant(v, ..)` (in
-  `std.meta.build` and `std.meta.variant`) builds the variant of a `variants` row: the generic code needs no macro.
+- `build(P, fn (comptime f) { .. })` builds a struct field by field, and `build_variant(v, ..)` (both in
+  `std.meta.build`) builds the variant of a `variants` row: the generic code needs no macro.
 - Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`), `variants` (`name`, `payload`), `decls`.
 - `fields` lists only the fields visible where it is written; `T.private_fields` counts the rest, so generic code
   that must see the whole value checks `T.private_fields == 0` (structs and tuples only: test `T.kind_of` first).
