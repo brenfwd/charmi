@@ -153,6 +153,7 @@ sends no Update Tags yet, decisions D-412).
 | --- | --- |
 | `main` | the options, the listener, the channels, the console, net and tick threads in a `thread.Scope` |
 | `mc.version` | every version number except packet IDs (1.21.1, 767, data version 3955) |
+| `mc.registries`, `mc.blocks` | generated `const` tables (`scripts/gen_data.py`, from tests/minecraft/data): the registries sent, and every block state |
 | `mc.nbt` | NBT: a flat node list, explicit stack (depth 512), file and network forms, modified UTF-8 |
 | `mc.proto.types` | the types std.wire has no built-in form for (`Position`, `Identifier`, `Slot`, `NbtBytes`: custom codecs), `Uuid` and `ProtoError` |
 | `mc.proto.codec` | the protocol `MC` for `std.wire` (big-endian, lenient VarInts, strict bools), `encode_packet`, and `dispatch` of a state's packets (ids in `SKIP` are ignored) |
@@ -162,6 +163,7 @@ sends no Update Tags yet, decisions D-412).
 | `mc.net.msg` | the messages between the threads (`ToTick`, `ToNet`) and the per-connection output queues |
 | `mc.net.server` | the fiber scheduler: acceptor, router, one fiber per connection; status, login, configuration and play |
 | `mc.world` | the flat world: chunks of 24 sections (`SectionStore`), Chunk Data and Update Light, dirty chunks, load on first use and save |
+| `mc.world.palette` | every block state by its block's name and properties (`minecraft:oak_stairs`, `facing=east`, ..) over `mc.blocks` |
 | `mc.world.anvil` | the Anvil region files: the 8 KiB header, zlib chunks of file-form NBT (palettes of `{Name, Properties}`), rebuilding a region into `.tmp` and renaming it |
 | `mc.game.tick` | the tick thread: the players, keep-alives, chunk streaming, entities, chat, blocks |
 | `mc.auth.{offline,online,session}` | names and offline UUIDs; RSA and the server hash; the `curl` session check |

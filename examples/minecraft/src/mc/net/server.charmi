@@ -106,19 +106,18 @@ import std.time.Duration
 import std.wire
 import std.wire.In
 
-/// The stack of each connection fiber.  P007's bound of the handler's
-/// deepest path (the online login spawning `curl`: `posix_spawnp` has the
-/// default 64 KiB extern stack hint) is 84 KiB at -O0 and 78 KiB at -O2
-/// (2026-11-02), over the 48 KiB a 64 KiB stack leaves below std.fiber's
-/// 16 KiB reserve: so 128 KiB (decisions D-401).  With the connection's
-/// std.pipe stack (D-1894) the deepest path also runs through its layers
-/// down to OpenSSL's `ERR_get_error` (the same 64 KiB default hint): 123 KiB
-/// at -O0, so 256 KiB.  Only the pages a fiber touches are resident.
-pub const CONN_STACK: usize = 262144
+/// The stack of each connection fiber: P007's bound of the handler's
+/// deepest path, 95 KiB at -O0 (std.wire decoding a chat message) and
+/// under 48 KiB at -O2 (2026-11-14), plus std.fiber's 16 KiB reserve, rounded up
+/// (decisions D-401).  It was 256 KiB while `posix_spawnp` and OpenSSL's
+/// calls counted the 64 KiB of an extern without a `@stack_hint`; std's
+/// measured hints (D-2910) halved it.  Only the pages a fiber touches are
+/// resident.
+pub const CONN_STACK: usize = 131072
 /// The acceptor's stack: it may run a connection's closure itself (a
-/// failed spawn), so it needs a connection's and a little more (86 KiB at
-/// -O0; 126 KiB with the stack's layers).
-pub const ACCEPT_STACK: usize = 262144
+/// failed spawn), so it needs a connection's and a little more (97 KiB at
+/// -O0, 48 KiB at -O2).
+pub const ACCEPT_STACK: usize = 131072
 /// The router's stack.
 pub const ROUTER_STACK: usize = 65536
 /// The most players a status sample lists (vanilla's 12).
@@ -399,27 +398,25 @@ fn route(
 // whose bytes and the frames being written pass `QUEUE_LIMIT` is kicked
 // "too slow" and emptied (decisions D-415).
 fn deliver(b: List(Out), queues: &Mutex(Queues), kicks: &Mutex(KickTable)) void {
-    var g = fiber.lock(Queues, queues)
-    defer g.unlock()
-    let empty = for o in b.drain() {
-        let Out { to, bytes } = o
-        let too_slow = match g.get_mut().get_mut(to) {
-            Some(q) => q.append(bytes),
-            None => {
-                bytes.deinit()
-                false
-            },
+    fiber.with_lock(Queues, queues, fn |b, kicks| (qs: &mut Queues) void {
+        let empty = for o in b.drain() {
+            let Out { to, bytes } = o
+            let too_slow = match qs.get_mut(to) {
+                Some(q) => q.append(bytes),
+                None => {
+                    bytes.deinit()
+                    false
+                },
+            }
+            if too_slow { mark_kicked(kicks, to) }
         }
-        if too_slow { mark_kicked(kicks, to) }
-    }
-    empty.free_empty()
+        empty.free_empty()
+    })
 }
 
 // Marks `id` in the kick table (a fiber stalled in a write sees it).
 fn mark_kicked(kicks: &Mutex(KickTable), id: ConnId) void {
-    var g = fiber.lock(KickTable, kicks)
-    defer g.unlock()
-    g.get_mut().mark(id)
+    fiber.with_lock(KickTable, kicks, fn |id| (t: &mut KickTable) void { t.mark(id) })
 }
 
 // Marks the connection's queue kicked (its fiber sees it at its next
@@ -587,9 +584,7 @@ fn serve(c: fiber.Conn, ctx: Ctx, id: u64) void {
     }
     if seat.online {
         let _ = ctx.online.fetch_sub(1, .AcqRel)
-        var g = fiber.lock(Roster, ctx.roster)
-        defer g.unlock()
-        g.get_mut().remove(id)
+        fiber.with_lock(Roster, ctx.roster, fn |id| (r: &mut Roster) void { r.remove(id) })
     }
     conn.disconnect(reason, ctx.counters, ctx.clock)
 }
@@ -680,13 +675,12 @@ fn status_state(c: &mut Connection, ctx: Ctx, w: &Wait, buf: &mut List(u8)) Conn
 }
 
 fn send_status(c: &mut Connection, ctx: Ctx, w: &Wait) ConnError!void {
-    // The sample, copied out under the roster's lock.
+    // The sample, from a copy of the roster taken under its lock.
     var names: [12][16]u8 = [[0u8] ** 16] ** 12
     var lens: [12]u8 = [0u8] ** 12
     var ids: [12][36]u8 = [[0u8] ** 36] ** 12
     var k: usize = 0
-    var g = fiber.lock(Roster, ctx.roster)
-    let ro = g.get()
+    let ro = fiber.with_lock(Roster, ctx.roster, fn (r: &mut Roster) Roster { *r })
     for i in 0usize..12usize {
         if ro.used[i] and k < 12 {
             names[k] = ro.names[i]
@@ -695,7 +689,6 @@ fn send_status(c: &mut Connection, ctx: Ctx, w: &Wait) ConnError!void {
             k += 1
         }
     }
-    g.unlock()
     var entries: [12]SampleEntry = [SampleEntry { name: "", id: "" }] ** 12
     for i in 0usize..12usize {
         if i < k {
@@ -767,12 +760,10 @@ fn login_state(
     // The name, copied out of the payload buffer (read again below).
     var name: [16]u8 = [0u8] ** 16
     let nlen = start.name.len
-    if not offline.valid_name(start.name) { return Ok(Reason.BadName) }
-    for i in 0usize..16usize {
-        if i < nlen { name[i] = start.name[i] }
-    }
+    if not offline.valid_name(start.name) or nlen > 16 { return Ok(Reason.BadName) }
+    for i in 0usize..nlen { name[i] = start.name[i] }
     let nm: []u8 = &name
-    let player = nm.slice(0, nlen) ?? nm
+    let player = nm[0..nlen]
     if ctx.online.load(.Acquire) >= ctx.cfg.max_players { return Ok(Reason.Full) }
     match ctx.key {
         None => {
@@ -931,9 +922,9 @@ fn login_success(
         }
     }
     let u = profile.uuid
-    var g = fiber.lock(Roster, ctx.roster)
-    g.get_mut().add(id, copy, len, u)
-    g.unlock()
+    fiber.with_lock(Roster, ctx.roster, fn |id, copy, len, u| (r: &mut Roster) void {
+        r.add(id, copy, len, u)
+    })
     read_login(c, w, buf)?
     match login_in(buf)? {
         LoginIn.Acknowledged(_) => {},
@@ -1029,8 +1020,8 @@ fn configure(c: &mut Connection, ctx: Ctx, w: &Wait, buf: &mut List(u8)) ConnErr
     Ok(Configured.Ready(info))
 }
 
-// One Registry Data per registry of mc.version (the comptime table from
-// data/registries.json), every entry without data.
+// One Registry Data per registry of mc.version (the generated table of
+// mc.registries), every entry without data.
 fn send_registries(c: &mut Connection, w: &Wait) ConnError!void {
     for g in &version.REGISTRIES {
         var es: [64]RegistryEntry = [
@@ -1046,7 +1037,7 @@ fn send_registries(c: &mut Connection, w: &Wait) ConnError!void {
         let all: []RegistryEntry = &es
         let rd = configuration.RegistryData {
             registry: Identifier.of(g.id),
-            entries: all.slice(0, k) ?? all,
+            entries: all[0..k],
         }
         c.send_packet(configuration.RegistryData, &rd, w)?
     }
@@ -1073,9 +1064,7 @@ fn play_state(
             nlen = nlen +% 1
         }
     }
-    var g = fiber.lock(Queues, ctx.queues)
-    let made = g.get_mut().try_insert(OutQueue.new(ctx.alloc)).or_dispose().ok()
-    g.unlock()
+    let made = new_queue(ctx.queues, ctx.alloc)
     let key = match made {
         Some(k) => k,
         None => {
@@ -1123,17 +1112,19 @@ fn play_state(
 
 // Removes the queue of `key` (freeing what it holds); its kick reason.
 fn drop_queue(ctx: Ctx, key: ConnId) ?Reason {
-    var g = fiber.lock(Queues, ctx.queues)
-    defer g.unlock()
-    let k: ?Reason = match g.get_mut().remove(key) {
-        Some(x) => {
-            let k = x.kick
-            x.deinit()
-            k
-        },
-        None => None,
-    }
-    k
+    fiber.with_lock(Queues, ctx.queues, fn |key| (qs: &mut Queues) ?Reason {
+        let x = qs.remove(key) ?? return None
+        let k = x.kick
+        x.deinit()
+        k
+    })
+}
+
+// A new, empty queue in `queues`; None when out of memory or out of slots.
+fn new_queue(queues: &Mutex(Queues), alloc: mem.Allocator) ?ConnId {
+    fiber.with_lock(Queues, queues, fn |alloc| (qs: &mut Queues) ?ConnId {
+        qs.try_insert(OutQueue.new(alloc)).or_dispose().ok()
+    })
 }
 
 // Reads play packets (waiting at most 50 ms each time) and sends them to
@@ -1175,39 +1166,30 @@ fn drain(
     stash: &mut List(u8),
 ) ConnError!?Reason {
     stash.clear()
-    var g = fiber.lock(Queues, ctx.queues)
-    var copied: usize = 0
-    let kick: ?Reason = match g.get().get(key) {
-        Some(q) => {
-            let k = q.kick
-            if k.is_none() {
-                for p in q.packets.as_slice() {
-                    let n = p.get().len()
-                    // a copy of `u8`s keeps no loan on the guard (D-419)
-                    if stash.reserve(n +% 4).is_err() { break }
-                    let _ = stash.push_be(u32, n.truncate(u32))
-                    let _ = stash.extend_from_slice(p.get().as_slice())
-                    copied = copied +% 1
-                }
-            }
-            k
-        },
-        None => Some(Reason.Closed),
-    }
-    if copied > 0 and g.get_mut().get_mut(key) is Some(q) {
-        q.taken(copied)
-    }
-    g.unlock()
+    let into = &mut *stash
+    let kick = fiber.with_lock(Queues, ctx.queues, fn |key, into| (qs: &mut Queues) ?Reason {
+        let q = qs.get_mut(key) ?? return Some(Reason.Closed)
+        if q.kick is Some(k) { return Some(k) }
+        var copied: usize = 0
+        for p in q.packets.as_slice() {
+            let n = p.get().len()
+            // a copy of `u8`s keeps no loan on the lock (D-419)
+            if into.reserve(n +% 4).is_err() { break }
+            let _ = into.push_be(u32, n.truncate(u32))
+            let _ = into.extend_from_slice(p.get().as_slice())
+            copied = copied +% 1
+        }
+        if copied > 0 { q.taken(copied) }
+        None
+    })
     if kick is Some(r) {
         return Ok(Some(r))
     }
     if stash.len() == 0 { return Ok(None) }
     let res = send_stash(c, stash.as_slice(), w)
-    var g2 = fiber.lock(Queues, ctx.queues)
-    if g2.get_mut().get_mut(key) is Some(q) {
-        q.written()
-    }
-    g2.unlock()
+    fiber.with_lock(Queues, ctx.queues, fn |key| (qs: &mut Queues) void {
+        if qs.get_mut(key) is Some(q) { q.written() }
+    })
     res?
     Ok(None)
 }
@@ -1416,35 +1398,27 @@ fn queue_fiber(
     me: u32,
     keys: &Mutex([4]ConnId),
 ) (bool, usize) {
-    var g = fiber.lock(Queues, queues)
-    let made = g.get_mut().try_insert(OutQueue.new(alloc)).or_dispose().ok()
-    g.unlock()
-    let key = made ?? return (false, 0)
-    var kg = fiber.lock([4]ConnId, keys)
-    if me < 4 { kg.get_mut()[me as usize] = key }
-    kg.unlock()
+    let key = new_queue(queues, alloc) ?? return (false, 0)
+    fiber.with_lock([4]ConnId, keys, fn |me, key| (ks: &mut [4]ConnId) void {
+        if me < 4 { ks[me as usize] = key }
+    })
     // the others run meanwhile (the router delivers, then kicks fiber 1)
     var waited: u32 = 0
     var kicked = false
     while waited < 50 and not kicked {
         fiber.sleep(Duration.from_millis(2))
-        var t = fiber.lock(KickTable, kicks)
-        kicked = t.get().marked(key)
-        t.unlock()
+        kicked = fiber.with_lock(KickTable, kicks, fn |key| (t: &mut KickTable) bool {
+            t.marked(key)
+        })
         waited += 1
     }
-    var stash = List(u8).init(alloc)
-    var g2 = fiber.lock(Queues, queues)
-    var n: usize = 0
-    if g2.get().get(key) is Some(q) {
-        n = q.packets.len()
-    }
     // freed on leaving (Left) and on kick alike
-    if g2.get_mut().remove(key) is Some(q) {
+    let n = fiber.with_lock(Queues, queues, fn |key| (qs: &mut Queues) usize {
+        let q = qs.remove(key) ?? return 0
+        let n = q.packets.len()
         q.deinit()
-    }
-    g2.unlock()
-    stash.deinit()
+        n
+    })
     (kicked, n)
 }
 
@@ -1478,10 +1452,9 @@ test "the queue mutex lent to every fiber: batches, a stale key, a kick" (env: E
     })
     let router = s.spawn(65536, fn |&queues, &kicks, alloc, &keys| () void {
         fiber.sleep(Duration.from_millis(10))
-        var kg = fiber.lock([4]ConnId, &keys)
-        let k0 = kg.get()[0]
-        let k1 = kg.get()[1]
-        kg.unlock()
+        let (k0, k1) = fiber.with_lock([4]ConnId, &keys, fn (ks: &mut [4]ConnId) (ConnId, ConnId) {
+            (ks[0], ks[1])
+        })
         deliver(batch_of(alloc, k0, 3), &queues, &kicks)
         deliver(batch_of(alloc, k1, 2), &queues, &kicks)
         // a stale key (an older generation of slot 0) finds None
