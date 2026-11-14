@@ -270,6 +270,25 @@ def filtered_pathspecs(paths: list[str], include: list[str], exclude: list[str])
     return paths + [f":(exclude,glob)**/{g}{below}" for g in exclude for below in ("", "/**")]
 
 
+def keep_matching(hits: dict[str, list[tuple[int, str]]], pattern: str) -> dict[str, list[tuple[int, str]]]:
+    """The hits whose line text or enclosing declaration (its name or first line) matches the regex `pattern`."""
+    try:
+        wanted = re.compile(pattern)
+    except re.error as e:
+        sys.exit(f"x grep: bad -k pattern: {e}")
+    kept: dict[str, list[tuple[int, str]]] = {}
+    for path, rows in hits.items():
+        full = os.path.join(ROOT, path)
+        lines = read_lines(full)
+        entries = entries_of(full, lines, consts=True) if path.endswith(HIT_CONTEXT_FILES) else []
+        for line, text in rows:
+            holder = enclosing_entry(entries, line)
+            declaration = lines[holder.start - 1] if holder else ""
+            if wanted.search(text) or wanted.search(declaration) or wanted.search(enclosing_label(entries, line)):
+                kept.setdefault(path, []).append((line, text))
+    return kept
+
+
 def cmd_grep(args: argparse.Namespace) -> int:
     """A regex search grouped by file, each hit with its declaration."""
     paths = args.paths or DEFAULT_SEARCH_PATHS + ["docs"]
@@ -277,6 +296,9 @@ def cmd_grep(args: argparse.Namespace) -> int:
     flags = (["-i"] if args.ignore_case else []) + (["-w"] if args.word else [])
     hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, args.regex, specs)
     what = f"match of `{args.regex}`"
+    if args.keep:
+        hits = keep_matching(hits, args.keep)
+        what += f" in a line or declaration matching `{args.keep}`"
     if args.files_only or args.count:
         return print_file_counts(hits, what, paths, with_counts=args.count)
     before, after = (min(max(n, args.context), MAX_CONTEXT) for n in (args.before, args.after))
@@ -452,6 +474,8 @@ def add_grep(sub) -> None:
                    help="only files (any depth, below the paths) matching GLOB; repeatable; named files are kept")
     g.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip files and directories (any depth) matching GLOB; repeatable")
+    g.add_argument("-k", "--keep", metavar="PATTERN",
+                   help="keep only hits whose line or enclosing declaration matches this regex")
     g.add_argument("-m", "--max", type=int, default=0, metavar="N",
                    help=f"show at most N hits (default {MAX_USES}); the rest as per-file counts")
     for flag, dest in (("-A", "after"), ("-B", "before"), ("-C", "context")):

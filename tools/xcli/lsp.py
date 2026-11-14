@@ -22,6 +22,9 @@ from xcli.common import CHARMI_DECL, ROOT, Entry, dispatch, entries_of, git, pic
 from xcli.nav import ALL_SOURCES, definition_hits, definition_pattern
 
 REQUEST_SECONDS = 20
+DIAGNOSTICS_SECONDS = 90  # a check of a file that imports the compiler takes ~10 s idle and more than 20 s under load
+SLOW_CHECK_SECONDS = 5  # a check slower than this ends with a note on the cost
+NOT_CHECKED = 3  # exit code of `./x check FILE...` when the server gave no answer: neither "errors" (1) nor "clean" (0)
 NO_DIAGNOSTICS = 60000  # diagnosticsDelayMs for probes that never wait for diagnostics
 IMMEDIATE_DIAGNOSTICS = 0
 MAX_HOVER_LINES = 10
@@ -56,6 +59,7 @@ class Server:
         self.published: dict[str, list[dict]] = {}  # uri -> the latest diagnostics
         self.logs: list[str] = []  # window/logMessage texts, in order
         self.buffer = b""
+        self.clock = time.monotonic  # injected by tests
         self.request("initialize", {"processId": os.getpid(), "rootUri": "file://" + root, "capabilities": {},
                                     "initializationOptions": {"diagnosticsDelayMs": diagnostics_delay_ms}})
         self.notify("initialized", {})
@@ -72,9 +76,9 @@ class Server:
         self.write({"jsonrpc": "2.0", "method": method, "params": params})
 
     def fill(self, deadline: float) -> None:
-        left = deadline - time.monotonic()
+        left = deadline - self.clock()
         if left <= 0 or not select.select([self.proc.stdout], [], [], left)[0]:
-            raise NoAnswer(f"no answer in {REQUEST_SECONDS} s")
+            raise NoAnswer("no answer in time")
         chunk = os.read(self.proc.stdout.fileno(), 1 << 16)
         if not chunk:
             raise NoAnswer("the server exited")
@@ -105,7 +109,7 @@ class Server:
         """The result of a request; with `raise_errors`, an error answer is a ServerError (else it is a None result)."""
         self.next_id += 1
         self.write({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
-        deadline = time.monotonic() + REQUEST_SECONDS
+        deadline = self.clock() + REQUEST_SECONDS
         while True:
             message = self.read_message(deadline)
             if message.get("id") == self.next_id and "method" not in message:
@@ -142,13 +146,18 @@ class Server:
         uri = self.open(path)
         return self.request(method, {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}})
 
-    def diagnostics(self, paths: list[str]) -> dict[str, list[dict]]:
-        """Open `paths` and wait for the server to publish diagnostics for each: {path: [diagnostic]}."""
+    def diagnostics(self, paths: list[str], seconds: float = DIAGNOSTICS_SECONDS) -> dict[str, list[dict]]:
+        """Open `paths` and wait (at most `seconds`) for the server to publish diagnostics for each:
+        {path: [diagnostic]}."""
         uris = {self.open(path): path for path in paths}
-        deadline = time.monotonic() + REQUEST_SECONDS
+        deadline = self.clock() + seconds
         while any(uri not in self.published for uri in uris):
             self.read_message(deadline)
         return {path: self.published[uri] for uri, path in uris.items()}
+
+    def unanswered(self, paths: list[str]) -> list[str]:
+        """The `paths` the server has published nothing for."""
+        return [path for path in paths if "file://" + path not in self.published]
 
     def close(self) -> None:
         try:
@@ -364,21 +373,29 @@ def diagnostic_line(top: str, path: str, diagnostic: dict) -> str:
     return f"{shown}:{line} {diagnostic.get('code', '')} {message}"
 
 
-def check_files(files: list[str]) -> int:
-    """`./x check FILE.charmi...`: the language server's diagnostics for each file; 1 when there are any (or no
-    answer).  The server analyzes one document, so cross-file errors need the whole-compiler `./x check`."""
+def check_files(files: list[str], clock=time.monotonic, starter=start) -> int:
+    """`./x check FILE.charmi...`: the language server's diagnostics for each file.  Exit 1 when there are any, 0 when
+    clean, NOT_CHECKED (3) when the server gave no answer in DIAGNOSTICS_SECONDS (or did not start): never read as
+    "has errors" or "clean".  The server analyzes one document, so cross-file errors need the whole-compiler
+    `./x check`.  `clock` and `starter` are for tests."""
     top = top_level()
     paths = list(dict.fromkeys(os.path.abspath(resolve(f)) for f in files))
-    server, note = start(top, paths[0], IMMEDIATE_DIAGNOSTICS)
+    server, note = starter(top, paths[0], IMMEDIATE_DIAGNOSTICS)
     if not server:
-        print(f"x check: {note}")
-        return 1
+        print(f"x check: {note}; not checked (run ./x q check)")
+        return NOT_CHECKED
+    server.clock = clock
+    if note:
+        print(f"x check: {note}; diagnostics may be wrong")
+    began = clock()
     count = 0
     try:
         published = server.diagnostics(paths)
-    except NoAnswer as e:
-        print(f"x check: no diagnostics from the language server: {e}")
-        return 1
+    except NoAnswer:
+        shown = ", ".join(os.path.relpath(p, top) if p.startswith(top + "/") else p for p in server.unanswered(paths))
+        print(f"x check: {shown}: no answer from the language server in {DIAGNOSTICS_SECONDS} s; "
+              "not checked (run ./x q check)")
+        return NOT_CHECKED
     finally:
         server.close()
     for path in paths:
@@ -387,6 +404,9 @@ def check_files(files: list[str]) -> int:
             count += 1
     print(f"{count} diagnostics in {len(paths)} file(s)" if count else "ok")
     print(FILE_LOCAL_NOTE)
+    elapsed = clock() - began
+    if elapsed > SLOW_CHECK_SECONDS:
+        print(f"({elapsed:.1f} s: this file imports most of the compiler; ./x q check costs about the same)")
     return 1 if count else 0
 
 

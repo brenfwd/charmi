@@ -291,6 +291,21 @@ class CtxTest(unittest.TestCase):
         code, out = self.run_ctx("grep", "nomatchanywhere", "src")
         self.assertEqual(code, 1)
 
+    def test_grep_k_keeps_hits_whose_line_or_declaration_matches(self):
+        self.write("src/k.charmi", "fn alpha() {\n    marker(1)\n}\nfn beta() {\n    marker(2)\n    other\n}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        code, out = self.run_ctx("grep", "marker", "src/k.charmi", "-k", "beta")
+        self.assertEqual(code, 0)
+        self.assertIn("1 hits in 1 files", out)
+        self.assertIn("marker(2)", out)
+        self.assertNotIn("marker(1)", out)
+        _, out = self.run_ctx("grep", "marker", "src/k.charmi", "-k", r"\(1\)")
+        self.assertIn("marker(1)", out)
+        self.assertNotIn("marker(2)", out)
+        code, out = self.run_ctx("grep", "marker", "src/k.charmi", "-k", "zzz")
+        self.assertEqual(code, 1)
+
     def test_grep_caps_hits_and_counts_the_rest(self):
         self.write("src/many.charmi", "".join(f"fn f{i}() {{\n    marker\n}}\n" for i in range(ctx.MAX_USES + 20)))
         self.write("src/few.charmi", "fn g() {\n    marker\n}\n")
