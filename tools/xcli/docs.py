@@ -43,8 +43,9 @@ def cmd_d(args: argparse.Namespace) -> int:
             print(f"({len(hits) - 60} older matches not shown)")
         return 0 if hits else 1
     wanted_ids = decision_numbers(args.ids)
-    summary = len(wanted_ids) > FULL_DECISIONS and args.lines is None
-    limit = D_SUMMARY_LINES if summary else (D_FULL_LINES if args.lines is None else args.lines)
+    explicit = args.lines is not None or args.full
+    summary = len(wanted_ids) > FULL_DECISIONS and not explicit
+    limit = len(lines) if args.full else D_SUMMARY_LINES if summary else (D_FULL_LINES if args.lines is None else args.lines)
     bullets: dict[int, int] = {}
     for i, line in enumerate(lines):
         if m := DECISION_BULLET.match(line):
@@ -62,7 +63,8 @@ def cmd_d(args: argparse.Namespace) -> int:
             if found[0] not in printed:  # a heading that covers several ids prints once
                 printed.add(found[0])
                 one_line = found[0] == found[1]
-                print_range(path, lines, found[0], found[1], 1 if one_line else limit, clip_lines=summary)
+                print_range(path, lines, found[0], found[1], 1 if one_line else limit, clip_lines=summary,
+                            more_hint="; or rerun with --full" if not args.full else "")
     if not found_any and not missing:
         print(f"no decision in {args.ids} (unassigned notes: docs/decisions/unassigned/)")
     return 0 if found_any and not missing else 1
@@ -334,6 +336,7 @@ def add_d(sub) -> None:
     d.add_argument("ids", nargs="*")
     d.add_argument("-k", metavar="PATTERN")
     d.add_argument("-n", "--lines", type=int, default=None, help="full text, at most N lines per entry (default 40, then the line range to read)")
+    d.add_argument("--full", action="store_true", help="full text of each entry, no line cap")
     d.set_defaults(run=cmd_d)
 
 

@@ -469,7 +469,7 @@ def add_grep(sub) -> None:
     g.add_argument("-i", "--ignore-case", action="store_true")
     g.add_argument("-F", "--fixed", action="store_true", help="REGEX is a fixed string")
     g.add_argument("-w", "--word", action="store_true", help="match whole words only")
-    g.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
+    g.add_argument("-l", "--files-only", "--files", "--names", action="store_true", help="only the names of files with hits")
     g.add_argument("-c", "--count", action="store_true",
                    help="only file names with their hit counts (with -l too: the same as -c)")
     g.add_argument("--include", action="append", default=[], metavar="GLOB",
