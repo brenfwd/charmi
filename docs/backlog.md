@@ -246,9 +246,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   memo of file hashes would make a hit cheaper (Go's approach), if measurements show the hashing matters.
 
 ## 9a `@embed_dir` leftovers (ergonomics review, 2026-11-10)
-* `hash_hex()` returns `[64]u8` by value, so comparing it with a header takes a binding and a slice; a `Entry.etag()` helper
-  or slice-returning API waits for how `std.str` wants to spell small fixed strings.
-* A malformed glob such as `["["]` is a literal `[` (there are no character classes) and reports "matches no file".
+* `Entry.etag()` / `etag_matches` added (D-2820); `etag_matches` takes one tag, not an `If-None-Match` list or `*`.
+* A `[` in a glob is C004 (no character classes; D-2820), so a literal `[id].html` name cannot be matched.
 ### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
 
 - **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
@@ -265,6 +264,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   not the helpers'; decide with the language owner whether a non-`void` tail in a `void` body is an error.
 - **11r ergonomics review (2026-11-11), deferred.**  ((1)-(3) done in w21 diag-misc.)  (4) No `String.push_bytes([]u8)` / `Str.from_ascii`: ASCII bytes go through
   `Str.from_utf8(..)?`.
+- **11r ergonomics review (2026-11-11), deferred.**  (1) `ok_or` / `ok_or_else` take no hint from a `let` annotation
+  (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
+  capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import
+  std.str.String" help.  (4) `String.push_bytes([]u8)` / `Str.from_ascii` added (D-2820).
 - **LSP: a `let` bound to a desugared built-in call** (`let r = o.ok_or(.X)`) has no type in the index, so `r.`
   completes nothing (a `let w = f()` does).  The index takes a `let`'s type from its init; the desugared block's
   type is not recorded there.
@@ -353,6 +356,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
   resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
   `out.println(fmt("x = {}", x))`.  Also `String` as an `io.Writer` (so `io.print(&mut s, ..)` appends).
+  `out.println(fmt("x = {}", x))`.  Also `String` as an `io.Writer` (so `io.print(&mut s, ..)` appends): blocked by the dyn-writer analysis (D-378; D-2820 says why).
+- **11w unit 2 ergonomics review** (D-1829): a `!void` body ending in `x?` (a `void`) is T001 with the D-124
+  inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
+  `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
+  i64` print); `out.println(&s)` with `s: Str` errs inside std (T001 on `[]u8`), a reference should be read through.
 - **`String` inside another value in a pattern or `==`** (D-1829 (1), (2); deferred again by D-2746: needs a view pattern
   kind with its own lowering in `test_pattern`, M-L): `Some("x")` on a `?String` is T016,
   `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.

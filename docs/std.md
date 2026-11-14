@@ -931,8 +931,10 @@ type; a field's own `@wire.field` wins.  `max_bytes = K` on a varint field caps 
 (Minecraft's 3-byte frame length); on `.Str`, `.Bytes`, `.List` and `.Sub` it caps a varint length prefix (MQTT's
 4-byte "remaining length": `@wire.field(.Sub, max = 268435455, max_bytes = 4)`).  A longer varint is `VarIntTooLong` on decode, and encoding a value
 that needs more is `VarIntTooLong` too (nothing is written).  Decoding a `[]T` list (`T` not `u8`)
-is a compile error: it would need storage, and std.wire decodes without allocating; decode a fixed count as `[N]T`,
-or take `.Rest` and `read` the items in a loop (`r.remaining(data) > 0`).
+is a compile error: it would need storage, and std.wire decodes without allocating; declare the field as
+`wire.Seq(PROTO, T, MAX)` instead (a plain field, no `@wire.field`): decoding validates the items once and keeps a
+borrowed view, `len()` counts them and `iter()` decodes them again one by one (nothing allocates, nothing fails while
+iterating); or decode a fixed count as `[N]T`, or take `.Rest` and `read` the items in a loop.
 
 A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves out is the protocol's `max_len`.  Any
 other field type (an enum with payloads, a pointer), a parameter a kind does not take (`max` on an integer, `unit` on
