@@ -60,6 +60,13 @@ class MapTests(unittest.TestCase):
                   "tests/charmc/wasm_build.py", "bootstrap/charmc.wasm.txt"):
             self.assertEqual(self.stages(p), list(affected.ALL), p)
 
+    def test_xcli_package_runs_the_unit_stage_only(self) -> None:
+        for p in ("tools/xcli/__main__.py", "tools/xcli/nav.py", "tools/xcli/build.py"):
+            self.assertEqual(self.stages(p), ["corpus"], p)
+        self.assertEqual(self.stages("x"), list(affected.ALL))
+        self.assertEqual(self.stages("tools/coord/gate.sh"), list(affected.ALL))
+        self.assertEqual(self.stages(".agents/skills/charmi-nav/SKILL.md"), [])
+
     def test_compiler_and_std_run_everything(self) -> None:
         for p in ("charmc/src/sema/expr.charmi", "charmc/src/driver.charmi", "charmc/charmi.toml",
                   "std/collections.charmi", "std/llvm/ir.charmi"):

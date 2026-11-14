@@ -205,8 +205,8 @@ class XTestArgsTests(unittest.TestCase):
         self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
 
     def test_bare_module_names_resolve_to_their_package(self) -> None:
-        self.assertEqual(self.route("test_agent_ctx", "test_remote_cache"),
-                         "unittest tests.unit.test_agent_ctx tests.charmc.test_remote_cache")
+        self.assertEqual(self.route("test_xcli_nav", "test_remote_cache"),
+                         "unittest tests.unit.test_xcli_nav tests.charmc.test_remote_cache")
         self.assertEqual(self.route("test_remote_cache.py", "-k", "fuzz_seed"),
                          "unittest tests.charmc.test_remote_cache -k 'fuzz_seed'")
 

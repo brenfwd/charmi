@@ -1,0 +1,83 @@
+"""tools/xcli/scope.py: the idempotent charmi.slice entry (a fake /proc/self/cgroup and a fake systemd-run)."""
+
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from xcli import scope  # noqa: E402
+
+OUTSIDE = "0::/user.slice/user-1000.slice/session-1.scope\n"
+INSIDE = "0::/user.slice/user-1000.slice/charmi.slice/run-1.scope\n"
+
+
+class ScopeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.bindir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(self.bindir)
+
+    def fake_systemd_run(self, exit_code: int) -> None:
+        path = os.path.join(self.bindir, "systemd-run")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\nexit {exit_code}\n")
+        os.chmod(path, 0o755)
+
+    def env(self, cgroup: str, **extra):
+        path = os.path.join(self.tmp.name, "cgroup")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cgroup)
+        base = {"CHARMI_CGROUP_FILE": path, "PATH": self.bindir}
+        return mock.patch.dict(os.environ, {**base, **extra}, clear=False)
+
+    def test_outside_the_slice_the_prefix_is_systemd_run(self):
+        self.fake_systemd_run(0)
+        with self.env(OUTSIDE):
+            prefix = scope.scope_prefix()
+        self.assertEqual(prefix[0], "systemd-run")
+        self.assertIn("--slice=charmi.slice", prefix)
+        self.assertIn("MemoryMax=8G", prefix)
+        self.assertEqual(prefix[-1], "--")
+
+    def test_inside_the_slice_there_is_no_prefix_unless_nested(self):
+        self.fake_systemd_run(0)
+        with self.env(INSIDE):
+            self.assertEqual(scope.scope_prefix(), [])
+            self.assertNotEqual(scope.scope_prefix(nested=True), [])
+
+    def test_a_scope_that_cannot_start_warns_and_runs_uncapped(self):
+        self.fake_systemd_run(1)
+        with self.env(OUTSIDE), mock.patch("sys.stderr") as err:
+            self.assertEqual(scope.scope_prefix(), [])
+        written = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn("WITHOUT the 8G memory cap", written)
+
+    def test_no_systemd_run_is_silent(self):
+        with self.env(OUTSIDE), mock.patch("sys.stderr") as err:
+            self.assertEqual(scope.scope_prefix(), [])
+        err.write.assert_not_called()
+
+    def test_enter_re_execs_x_with_the_same_arguments(self):
+        self.fake_systemd_run(0)
+        with self.env(OUTSIDE), mock.patch("os.execvp") as execvp:
+            scope.enter("test", ["tests.unit.test_x", "-k", "a b"])
+        prog, argv = execvp.call_args.args
+        self.assertEqual(prog, "systemd-run")
+        self.assertEqual(argv[-5:], [os.path.join(scope.ROOT, "x"), "test", "tests.unit.test_x", "-k", "a b"])
+
+    def test_enter_does_nothing_inside_the_slice_or_with_the_opt_out(self):
+        self.fake_systemd_run(0)
+        with self.env(INSIDE), mock.patch("os.execvp") as execvp:
+            scope.enter("check", [])
+        execvp.assert_not_called()
+        with self.env(OUTSIDE, CHARMI_X_NO_SLICE="1"), mock.patch("os.execvp") as execvp:
+            scope.enter("check", [])
+        execvp.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

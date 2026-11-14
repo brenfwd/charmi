@@ -10,7 +10,6 @@ from __future__ import annotations
 import importlib
 import os
 import sys
-from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # tools/, for `import xcli`
 
@@ -20,14 +19,18 @@ NAV = "Small-output navigation for agents (.agents/skills/charmi-nav):"
 HELP_COLUMN = 25
 
 
-class Command(NamedTuple):
-    name: str
-    usage: str  # what follows `./x ` in the help
-    help: str  # the right column; a newline continues on the next line
-    group: str
-    module: str  # handler module: xcli.<module>.main(name, argv)
-    needs_slice: bool = False  # re-exec inside charmi.slice first (gate, land and queue open two scopes themselves)
-    aliases: tuple[str, ...] = ()
+class Command:
+    """One subcommand.  (A plain class: `typing.NamedTuple` would cost every `./x` call an import of `typing`.)"""
+
+    def __init__(self, name: str, usage: str, help: str, group: str, module: str, needs_slice: bool = False,
+                 aliases: tuple[str, ...] = ()):
+        self.name = name
+        self.usage = usage  # what follows `./x ` in the help
+        self.help = help  # the right column; a newline continues on the next line
+        self.group = group
+        self.module = module  # handler module: xcli.<module>.main(name, argv)
+        self.needs_slice = needs_slice  # re-exec inside charmi.slice first (gate, land and queue open two scopes)
+        self.aliases = aliases
 
 
 COMMANDS = (

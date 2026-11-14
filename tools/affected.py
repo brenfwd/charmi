@@ -33,6 +33,8 @@ EVERY_CI = CI_STAGES
 UNKNOWN = ALL
 
 RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
+    # The ./x package (x itself stays a machinery file below): only its unit tests read it, and they run in `corpus`.
+    (("tools/xcli/*",), ("corpus",), "tests/unit/test_xcli_*.py (the unit tests run in the corpus stage)"),
     # The test machinery: everything.
     (("ci.sh", "x", "Makefile", "tools/*", "scripts/*", "bootstrap/*", "pyproject.toml", "uv.lock",
       "tests/run_tests.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
@@ -44,7 +46,6 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
      "tests/unit/test_phase6d.py, editors/vscode/test (spec examples, keywords), tests/unit/test_std_perf.py"),
     (("docs/internals.md",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
     (("docs/minecraft-protocol.md",), ("minecraft", "static"), "tests/minecraft/test_data.py (static runs it too)"),
-    ((".agents/skills/*/scripts/*",), ("corpus",), "tests/unit/test_agent_ctx.py runs the skills' scripts"),
     (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md", ".agents/*", ".claude/*", ".gitignore"), (),
      "documentation"),
     # The editor extension: only its own tests read it (no test outside editors/ names it).

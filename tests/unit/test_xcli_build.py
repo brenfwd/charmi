@@ -1,0 +1,70 @@
+"""./x test routing (tools/xcli/build.py): bare module names, dotted modules with -k, corpus filters, the dry-run line;
+and the argument forms of `./x try`."""
+
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from xcli import build  # noqa: E402
+from xcli import run as xrun  # noqa: E402
+
+
+def route(*argv: str) -> str:
+    arguments = build.unittest_arguments(list(argv))
+    unittest_mode = arguments is not None and any(a.startswith("tests.") for a in arguments)
+    return build.dry_run_line(arguments or [], list(argv), unittest_mode)
+
+
+class TestRoutingTests(unittest.TestCase):
+    def test_bare_names_resolve_to_their_package(self):
+        self.assertEqual(route("test_xcli_nav", "test_remote_cache"),
+                         "unittest tests.unit.test_xcli_nav tests.charmc.test_remote_cache")
+        self.assertEqual(route("test_remote_cache.py", "-v"), "unittest tests.charmc.test_remote_cache -v")
+
+    def test_dotted_module_with_k_stays_with_unittest_and_quotes_the_value(self):
+        self.assertEqual(route("tests.unit.test_x", "-k", "it's"), "unittest tests.unit.test_x -k 'it'\\''s'")
+        self.assertEqual(route("tests/unit/test_x.py", "-v", "-k", "a b"), "unittest tests.unit.test_x -v -k 'a b'")
+
+    def test_corpus_filters_go_to_run_tests(self):
+        self.assertEqual(route("-k", "foo"), "run_tests -k foo")
+        self.assertEqual(route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
+        self.assertEqual(route("-v"), "run_tests -v")
+        self.assertEqual(route("test_a.b"), "run_tests test_a.b")
+
+    def test_a_missing_or_ambiguous_bare_name_exits_2(self):
+        with self.assertRaises(SystemExit) as raised:
+            build.unittest_arguments(["test_no_such_module_anywhere"])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_resolve_names_none_or_several(self):
+        self.assertIsNone(build.resolve_test_module("test_no_such_module_anywhere"))
+        self.assertEqual(build.resolve_test_module("test_xcli_build"), "tests.unit.test_xcli_build")
+
+
+class TryFormTests(unittest.TestCase):
+    def parse(self, *argv: str):
+        import argparse
+        p = argparse.ArgumentParser(prog="./x")
+        sub = p.add_subparsers(dest="cmd", required=True)
+        xrun.add_try(sub)
+        args = p.parse_args(["try", *argv])
+        xrun.validate(p, args)
+        return args.mode, args.file
+
+    def test_forms(self):
+        self.assertEqual(self.parse("a.charmi"), ("run", "a.charmi"))
+        self.assertEqual(self.parse("check", "a.charmi"), ("check", "a.charmi"))
+        self.assertEqual(self.parse(), ("run", None))
+        self.assertEqual(self.parse("check"), ("check", None))
+        self.assertEqual(self.parse("-"), ("run", "-"))
+
+    def test_two_positionals_need_a_mode(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.parse("a.charmi", "b.charmi")
+        self.assertEqual(raised.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
