@@ -38,7 +38,7 @@ import std.testing
 import testrun
 
 pub const DOC_USAGE: []u8 =
-    \\usage: charmi doc [std|DIR] [--open] [-o DIR] [--stdlib DIR]
+    \\usage: charmi doc [std|DIR] [--open] [--private] [-o DIR] [--stdlib DIR]
     \\
     \\  Writes the documentation of the package around the current directory
     \\  (or of the package in DIR) and of the standard library as HTML into the
@@ -47,6 +47,7 @@ pub const DOC_USAGE: []u8 =
     \\  signature as written and its `///` comment as Markdown; a module's doc
     \\  is the file's leading `//` comment.  No configuration, no network.
     \\
+    \\  --private      document private items too
     \\  --open         open target/doc/index.html in the browser afterwards
     \\                 ($BROWSER, else xdg-open or open)
     \\  -o DIR         write the site into DIR instead
@@ -87,12 +88,12 @@ fn kind_word(k: u8) []u8 {
 const Module = struct {
     /// `geo.point`, `std.mem`.
     name: R,
-    /// The file's path as given (for messages).
-    path: R,
     file: u32,
     is_std: bool,
     /// The leading `//` comment's text.
     doc: R,
+    /// The module's import lines, as written, one per line (doc examples see them).
+    imports: R,
     first: u32,
     end: u32,
 }
@@ -116,9 +117,11 @@ const Site = linear struct {
     mods: List(Module),
     items: List(Item),
     warnings: u32,
+    /// `--private`.
+    private: bool,
 
     fn deinit(self: Self) void {
-        let Site { pool, mods, items, warnings: _ } = self
+        let Site { pool, mods, items, warnings: _, private: _ } = self
         pool.deinit()
         mods.deinit()
         items.deinit()
@@ -302,6 +305,8 @@ const Walk = struct {
     // Byte ranges (start, end pairs) of every `@doc` attribute in the file:
     // none is part of a signature, wherever it is written (D-2610).
     doc_attrs: []u32,
+    // `--private`: private items are documented too.
+    private: bool,
 }
 
 fn push_item(
@@ -319,7 +324,7 @@ fn push_item(
         nm
     } else {
         let pa = match site.items.get(parent as usize) {
-            Some(p) => p.name,
+            Some(p) => p.anchor,
             None => return Err(Abort.Internal),
         }
         let a0 = site.mark()
@@ -426,12 +431,16 @@ fn skip_blanks_and_comments(text: []u8, i: u32) u32 {
     k.truncate(u32)
 }
 
-// A const's shown text: all of it when it is one short line, else up to its
-// value (`pub const N: u32 = ...`).
-fn const_sig_end(text: []u8, start: usize, end: usize, value_start: usize) usize {
+// The longest declaration shown whole as a signature, if on one line: a
+// constant (`pub const N: u32 = 4`) or a type (`pub const Color = enum { Red }`).
+const SIG_MAX_CONST: usize = 100
+const SIG_MAX_TYPE: usize = 80
+
+// Where a signature ends: `end` when `start..end` is one line of at most
+// `max` bytes, else `cut` (a const's value, a type's `{`).
+fn sig_end(text: []u8, start: usize, end: usize, max: usize, cut: usize) usize {
     let whole = sub(text, start, end)
-    if whole.len <= 100 and not contains(whole, "\n") { return end }
-    value_start
+    if whole.len <= max and not contains(whole, "\n") { end } else { cut }
 }
 
 // The text up to the type's `{` (`pub const Point = linear struct`).
@@ -442,7 +451,8 @@ fn header_end(text: []u8, from: usize, end: usize) usize {
 }
 
 // The members of type node `t` (fields, variants, methods, constants) under
-// item `parent`.
+// item `parent`; nested types list theirs in turn.
+@recursive(max_depth = 64)
 fn add_members(
     site: &mut Site,
     a: &Ast,
@@ -466,7 +476,7 @@ fn add_members(
         match node_kind(a, f) {
             Some(k) => match k {
                 Kind.FieldDecl(fd) => {
-                    if not fd.is_pub { continue }
+                    if not shown(w, fd.is_pub, false) { continue }
                     let nm = a.name(fd.name)
                     let end = if byte(w.text, (sp.end -% 1) as usize) == b',' {
                         sp.end -% 1
@@ -503,55 +513,173 @@ fn add_members(
         }
     }
     for d in a.list(decls) {
-        let sp = past_doc_attrs(a, w.text, d, span_of(a, d) ?? continue)
-        match node_kind(a, d) {
-            Some(k) => match k {
-                Kind.FnDecl(fd) => {
-                    if not fd.head.is_pub and not is_iface { continue }
-                    let end = match fd.body {
-                        Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
-                        None => sp.end,
-                    }
-                    let nm = a.name(fd.name)
-                    _ = push_item(
-                        site,
-                        w,
-                        parent,
-                        K_FN,
-                        nm,
-                        sp.start as usize,
-                        end as usize,
-                        doc_of(a, fd.head),
-                    )?
-                },
-                Kind.ConstDecl(cd) => {
-                    if not cd.head.is_pub { continue }
-                    let vs = match cd.value {
-                        Some(v) => match span_of(a, v) { Some(s) => s.start, None => sp.end },
-                        None => sp.end,
-                    }
-                    let end = const_sig_end(w.text, sp.start as usize, sp.end as usize, vs as usize)
-                    let nm = a.name(cd.name)
-                    _ = push_item(
-                        site,
-                        w,
-                        parent,
-                        K_CONST,
-                        nm,
-                        sp.start as usize,
-                        end,
-                        doc_of(a, cd.head),
-                    )?
-                },
-                _ => {},
-            },
-            None => {},
-        }
+        add_decl(site, a, w, parent, d, is_iface)?
     }
     Ok()
 }
 
-// The public items of module node `m`.
+// Whether a declaration is documented: a public one, any with `--private`, and
+// every method of an interface (they have no `pub`).
+fn shown(w: &Walk, is_pub: bool, is_iface: bool) bool { is_pub or w.private or is_iface }
+
+// A function (a method, an `extern` function): its signature up to its body;
+// a function returning a type also lists that type's members under it.
+fn add_fn(
+    site: &mut Site,
+    a: &Ast,
+    w: &Walk,
+    parent: u32,
+    sp: diagnostics.Span,
+    fd: &ast.FnDecl,
+) Abort!void {
+    let end = match fd.body {
+        Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
+        None => sp.end,
+    }
+    let idx = push_item(
+        site,
+        w,
+        parent,
+        K_FN,
+        a.name(fd.name),
+        sp.start as usize,
+        end as usize,
+        doc_of(a, fd.head),
+    )?
+    if returned_type(a, fd.body) is Some(t) { add_members(site, a, w, idx, t, false)? }
+    Ok()
+}
+
+// A constant, or a type (`const T = struct { .. }`) with its members.
+fn add_const(
+    site: &mut Site,
+    a: &Ast,
+    w: &Walk,
+    parent: u32,
+    sp: diagnostics.Span,
+    cd: &ast.ConstDecl,
+) Abort!void {
+    let nm = a.name(cd.name)
+    if cd.value is Some(t) and is_type_node(a, t) {
+        let ts = span_of(a, t) ?? return Ok()
+        let iface = match node_kind(a, t) {
+            Some(tk) => tk is Kind.InterfaceType(_),
+            None => false,
+        }
+        let end = sig_end(
+            w.text,
+            ts.start as usize,
+            ts.end as usize,
+            SIG_MAX_TYPE,
+            header_end(w.text, ts.start as usize, ts.end as usize),
+        )
+        let idx = push_item(
+            site,
+            w,
+            parent,
+            K_TYPE,
+            nm,
+            sp.start as usize,
+            end,
+            doc_of(a, cd.head),
+        )?
+        return add_members(site, a, w, idx, t, iface)
+    }
+    let vs = match cd.value {
+        Some(x) => match span_of(a, x) { Some(s) => s.start, None => sp.end },
+        None => sp.end,
+    }
+    let end = sig_end(w.text, sp.start as usize, sp.end as usize, SIG_MAX_CONST, vs as usize)
+    _ = push_item(site, w, parent, K_CONST, nm, sp.start as usize, end, doc_of(a, cd.head))?
+    Ok()
+}
+
+// One declaration of a type's body or of a module: a function, a constant or
+// type, or (in a module) a macro, an import or an `extern` block's functions.
+fn add_decl(site: &mut Site, a: &Ast, w: &Walk, parent: u32, d: NodeId, is_iface: bool) Abort!void {
+    let sp = past_doc_attrs(a, w.text, d, span_of(a, d) ?? return Ok())
+    let k = node_kind(a, d) ?? return Ok()
+    match k {
+        Kind.FnDecl(fd) => {
+            if shown(w, fd.head.is_pub, is_iface) { add_fn(site, a, w, parent, sp, fd)? }
+        },
+        Kind.ConstDecl(cd) => {
+            if shown(w, cd.head.is_pub, false) { add_const(site, a, w, parent, sp, cd)? }
+        },
+        Kind.ExternBlock(eb) => {
+            if parent != NO_PARENT { return Ok() }
+            for f in a.list(eb.fns) {
+                let fsp = past_doc_attrs(a, w.text, f, span_of(a, f) ?? continue)
+                let fk = node_kind(a, f) ?? continue
+                // an extern block's functions carry no `pub`: they are public with the block
+                if fk is Kind.FnDecl(fd) and shown(w, true, false) {
+                    add_fn(site, a, w, NO_PARENT, fsp, fd)?
+                }
+            }
+        },
+        Kind.MacroItem(mi) => {
+            if parent != NO_PARENT or not shown(w, mi.head.is_pub, false) { return Ok() }
+            let first = sub(
+                w.text,
+                sp.start as usize,
+                header_end(w.text, sp.start as usize, sp.end as usize),
+            )
+            let end = sp.start as usize +% first.len
+            _ = push_item(
+                site,
+                w,
+                NO_PARENT,
+                K_MACRO,
+                doctest.item_name(first),
+                sp.start as usize,
+                end,
+                doc_of(a, mi.head),
+            )?
+        },
+        Kind.ImportDecl(im) => {
+            // even with `--private`: every import is on the module page already (collect_imports)
+            if parent != NO_PARENT or not im.head.is_pub { return Ok() }
+            let segs = a.sym_list(im.path)
+            let last = match segs.get(segs.len -% 1) { Some(s) => a.name(*s), None => "" }
+            let nm = match im.alias { Some(al) => a.name(al), None => last }
+            _ = push_item(
+                site,
+                w,
+                NO_PARENT,
+                K_IMPORT,
+                nm,
+                sp.start as usize,
+                sp.end as usize,
+                doc_of(a, im.head),
+            )?
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+// The import lines of module node `m` as written, one per line, public or not.
+fn collect_imports(site: &mut Site, a: &Ast, w: &Walk, m: NodeId) Abort!R {
+    let a0 = site.mark()
+    let items = match node_kind(a, m) {
+        Some(k) => match k {
+            Kind.Module(x) => x.items,
+            _ => return Ok(site.since(a0)),
+        },
+        None => return Ok(site.since(a0)),
+    }
+    for id in a.list(items) {
+        let sp = past_doc_attrs(a, w.text, id, span_of(a, id) ?? continue)
+        let k = node_kind(a, id) ?? continue
+        if k is Kind.ImportDecl(_) {
+            site.pool.extend_from_slice(sub(w.text, sp.start as usize, sp.end as usize))?
+            site.pool.push(10)?
+        }
+    }
+    Ok(site.since(a0))
+}
+
+// The documented items of module node `m`.
 fn add_items(site: &mut Site, a: &Ast, w: &Walk, m: NodeId) Abort!void {
     let items = match node_kind(a, m) {
         Some(k) => match k {
@@ -561,106 +689,7 @@ fn add_items(site: &mut Site, a: &Ast, w: &Walk, m: NodeId) Abort!void {
         None => return Ok(),
     }
     for id in a.list(items) {
-        let sp = past_doc_attrs(a, w.text, id, span_of(a, id) ?? continue)
-        let k = node_kind(a, id) ?? continue
-        match k {
-            Kind.FnDecl(fd) => {
-                if not fd.head.is_pub { continue }
-                let end = match fd.body {
-                    Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
-                    None => sp.end,
-                }
-                let nm = a.name(fd.name)
-                let idx = push_item(
-                    site,
-                    w,
-                    NO_PARENT,
-                    K_FN,
-                    nm,
-                    sp.start as usize,
-                    end as usize,
-                    doc_of(a, fd.head),
-                )?
-                if returned_type(a, fd.body) is Some(t) { add_members(site, a, w, idx, t, false)? }
-            },
-            Kind.ConstDecl(cd) => {
-                if not cd.head.is_pub { continue }
-                let nm = a.name(cd.name)
-                let v = cd.value
-                if v is Some(t) and is_type_node(a, t) {
-                    let ts = span_of(a, t) ?? continue
-                    let iface = match node_kind(a, t) {
-                        Some(tk) => tk is Kind.InterfaceType(_),
-                        None => false,
-                    }
-                    let end = header_end(w.text, ts.start as usize, ts.end as usize)
-                    let idx = push_item(
-                        site,
-                        w,
-                        NO_PARENT,
-                        K_TYPE,
-                        nm,
-                        sp.start as usize,
-                        end,
-                        doc_of(a, cd.head),
-                    )?
-                    add_members(site, a, w, idx, t, iface)?
-                } else {
-                    let vs = match v {
-                        Some(x) => match span_of(a, x) { Some(s) => s.start, None => sp.end },
-                        None => sp.end,
-                    }
-                    let end = const_sig_end(w.text, sp.start as usize, sp.end as usize, vs as usize)
-                    _ = push_item(
-                        site,
-                        w,
-                        NO_PARENT,
-                        K_CONST,
-                        nm,
-                        sp.start as usize,
-                        end,
-                        doc_of(a, cd.head),
-                    )?
-                }
-            },
-            Kind.MacroItem(mi) => {
-                if not mi.head.is_pub { continue }
-                let first = sub(
-                    w.text,
-                    sp.start as usize,
-                    header_end(w.text, sp.start as usize, sp.end as usize),
-                )
-                let nm = doctest.item_name(first)
-                let end = sp.start as usize +% first.len
-                _ = push_item(
-                    site,
-                    w,
-                    NO_PARENT,
-                    K_MACRO,
-                    nm,
-                    sp.start as usize,
-                    end,
-                    doc_of(a, mi.head),
-                )?
-            },
-            Kind.ImportDecl(im) => {
-                if not im.head.is_pub { continue }
-                let segs = a.sym_list(im.path)
-                let last = match segs.get(segs.len -% 1) { Some(s) => a.name(*s), None => "" }
-                let nm = match im.alias { Some(al) => a.name(al), None => last }
-                _ = push_item(
-                    site,
-                    w,
-                    NO_PARENT,
-                    K_IMPORT,
-                    nm,
-                    sp.start as usize,
-                    sp.end as usize,
-                    doc_of(a, im.head),
-                )?
-            },
-            _ => {},
-        }
+        add_decl(site, a, w, NO_PARENT, id, false)?
     }
     Ok()
 }
@@ -707,16 +736,15 @@ fn read_module(
     defer starts.deinit()
     line_starts(text, &mut starts)?
     let nm = site.put(name)?
-    let pt = site.put(path)?
     let doc = module_doc(site, text)?
     let mi = site.mods.len().truncate(u32)
     let first = site.items.len().truncate(u32)
     site.mods.push(Module {
         name: nm,
-        path: pt,
         file: file,
         is_std: is_std,
         doc: doc,
+        imports: R { a: 0, b: 0 },
         first: first,
         end: first,
     })?
@@ -729,7 +757,10 @@ fn read_module(
             text: text,
             starts: starts.as_slice(),
             doc_attrs: doc_attrs.as_slice(),
+            private: site.private,
         }
+        let imports = collect_imports(site, &a, &w, root)?
+        if site.mods.get_mut(mi as usize) is Some(md) { md.imports = imports }
         add_items(site, &a, &w, root)?
     }
     let end = site.items.len().truncate(u32)
@@ -927,7 +958,7 @@ const STYLE: []u8 =
     \\@media (prefers-color-scheme:dark){:root{--fg:#d8dadd;--bg:#16181b;--muted:#8b949e;--code:#22262b;--link:#7aa7f0;--line:#2c3036}}
     \\*{box-sizing:border-box}body{margin:0;display:flex;font:15px/1.55 system-ui,sans-serif;color:var(--fg);background:var(--bg)}
     \\nav{width:260px;flex:none;height:100vh;position:sticky;top:0;overflow:auto;padding:16px;border-right:1px solid var(--line)}
-    \\nav ul{list-style:none;padding:0;margin:4px 0 12px}nav li{margin:2px 0;overflow-wrap:anywhere}
+    \\nav ul{list-style:none;padding:0;margin:4px 0 12px}nav li{margin:2px 0;overflow-wrap:anywhere}nav li.d1{padding-left:12px}nav li.d2{padding-left:24px}nav li.d3{padding-left:36px}nav summary{cursor:pointer}
     \\main{flex:1;min-width:0;max-width:960px;padding:16px 32px}
     \\a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
     \\code,pre{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:4px}
@@ -938,6 +969,7 @@ const STYLE: []u8 =
     \\.src{float:right;font-size:12px;font-weight:normal}.members{margin-left:20px}
     \\#search{width:100%;padding:6px 8px;font:inherit;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--fg)}
     \\#results li{font-size:13px}.summary td{padding:2px 12px 2px 0;vertical-align:top}
+    \\pre.imports{margin:6px 0}pre.imports::before{content:"imports (in scope in the examples)";display:block;font:11px system-ui,sans-serif;color:var(--muted);margin-bottom:4px}
     \\pre.lines{line-height:1.45}pre.lines span{display:block}pre.lines span:target{background:#ffe9a8;color:#000}
     \\@media (max-width:720px){body{display:block}nav{width:auto;height:auto;position:static;border-right:0}main{padding:12px 16px}}
     \\
@@ -976,6 +1008,35 @@ const SEARCH_JS: []u8 =
     \\})();
     \\
 
+// A side bar line for module `name`: a submodule is indented by its depth and
+// shows its last segment (`std.io.file` under `std.io`).
+fn sidebar_entry(out: &mut List(u8), name: []u8, is_std: bool, root: []u8) Abort!void {
+    var depth: usize = 0
+    var last: usize = 0
+    var i: usize = 0
+    while i < name.len {
+        if byte(name, i) == b'.' {
+            depth = depth +% 1
+            last = i +% 1
+        }
+        i = i +% 1
+    }
+    // `std.` is the group's own name
+    if is_std and depth > 0 { depth = depth -% 1 }
+    add(out, "<li class=\"d")?
+    doctest.add_dec(out, depth as u64)?
+    add(out, "\"><a href=\"")?
+    add(out, root)?
+    add(out, "m/")?
+    docmd.escape(out, name)?
+    add(out, ".html\" title=\"")?
+    docmd.escape(out, name)?
+    add(out, "\">")?
+    docmd.escape(out, if depth > 0 { sub(name, last, name.len) } else { name })?
+    add(out, "</a></li>\n")?
+    Ok()
+}
+
 // The page head and the side bar; `root` is the way back to the site root
 // (`` or `../`).
 fn page_head(out: &mut List(u8), site: &Site, title: []u8, root: []u8, pkg: []u8) Abort!void {
@@ -998,18 +1059,17 @@ fn page_head(out: &mut List(u8), site: &Site, title: []u8, root: []u8, pkg: []u8
     add(out, "<ul>\n")?
     for md in site.mods.as_slice() {
         if md.is_std and not std_open {
-            add(out, "</ul>\n<p class=\"kind\">std</p>\n<ul>\n")?
+            // std is collapsed (open on the page of `charmi doc std`)
+            add(out, "</ul>\n<details")?
+            add(out, if pkg == "std" { " open" } else { "" })?
+            add(out, "><summary class=\"kind\">std</summary>\n<ul>\n")?
             std_open = true
         }
-        add(out, "<li><a href=\"")?
-        add(out, root)?
-        add(out, "m/")?
-        docmd.escape(out, site.get(md.name))?
-        add(out, ".html\">")?
-        docmd.escape(out, site.get(md.name))?
-        add(out, "</a></li>\n")?
+        sidebar_entry(out, site.get(md.name), md.is_std, root)?
     }
-    add(out, "</ul>\n</nav>\n<main>\n")?
+    add(out, "</ul>\n")?
+    if std_open { add(out, "</details>\n")? }
+    add(out, "</nav>\n<main>\n")?
     Ok()
 }
 
@@ -1034,38 +1094,31 @@ fn seen_line(lines: []u8, end: usize, name: []u8) bool {
     false
 }
 
-// Doc text `doc` rendered; unresolved links are warned about at `where`.
+// Where a doc comment is, for its warnings: the file and the 1-based line of
+// the item it documents, or MODULE_COMMENT for the module's leading `//` comment.
+const DocAt = struct { file: u32, line: u32 }
+
+const MODULE_COMMENT: u32 = 0
+
+// Doc text `doc` rendered; an unclosed fence and unresolved links are warnings
+// (W007, W006) at their place in the comment.
 fn render_doc(
     env: &Env,
-    site: &Site,
+    ds: &mut Diagnostics,
     warn: &mut u32,
     out: &mut List(u8),
     doc: []u8,
     ls: &LinkSet,
-    file_path: []u8,
-    line: u32,
+    at: DocAt,
 ) Abort!void {
     if doc.len == 0 { return Ok() }
-    // `./src/a.charmi` reads as `src/a.charmi`
-    let path = if mem.starts_with(u8, file_path, "./") {
-        sub(file_path, 2, file_path.len)
-    } else {
-        file_path
-    }
-    if docmd.unclosed_fence(doc) {
-        var msg = List(u8).init(out.alloc)
-        defer msg.deinit()
-        add(
-            &mut msg,
-            "warning: a ``` block in this doc comment has no closing ``` line (`charmi test` fails on it)\n  --> ",
+    if docmd.unclosed_fence_line(doc) is Some(k) {
+        let msg = ds.text("a fenced code block in this doc comment is never closed")?
+        let label = ds.text("opened here")?
+        let help = ds.text(
+            "close it with a line of the same fence characters, at least as many (`charmi test` fails on an unclosed example)",
         )?
-        add(&mut msg, path)?
-        add(&mut msg, ":")?
-        doctest.add_dec(&mut msg, line as u64)?
-        add(&mut msg, "\n")?
-        var e = env.stderr()
-        let _ = e.write_all(msg.as_slice())
-        *warn = *warn +% 1
+        warn_at(env, ds, warn, "W007", msg, comment_line_span(ds, at, k), label, help)?
     }
     var un = List(u8).init(out.alloc)
     defer un.deinit()
@@ -1073,68 +1126,161 @@ fn render_doc(
     add(out, "<div class=\"doc\">\n")?
     docmd.render(out, doc, &links, &mut un)?
     add(out, "</div>\n")?
-    if un.len() > 0 {
-        var e = env.stderr()
-        var msg = List(u8).init(out.alloc)
-        defer msg.deinit()
-        let all = un.as_slice()
-        var from: usize = 0
-        while from < all.len {
-            var to = from
-            while to < all.len and byte(all, to) != 10 { to = to +% 1 }
-            let nm = sub(all, from, to)
-            from = to +% 1
-            // once per name in a doc comment, not per occurrence
-            if nm.len == 0 or seen_line(all, from -% nm.len -% 1, nm) { continue }
-            add(&mut msg, "warning: unresolved link to `")?
-            add(&mut msg, nm)?
-            add(&mut msg, "`\n  --> ")?
-            add(&mut msg, path)?
-            add(&mut msg, ":")?
-            doctest.add_dec(&mut msg, line as u64)?
-            add(
-                &mut msg,
-                "\n  = help: name an item as `[`name`]`, `[`Type.member`]` or `[`module.name`]`; write it without brackets if it is not a link\n",
-            )?
-            *warn = *warn +% 1
-        }
-        let _ = e.write_all(msg.as_slice())
+    let all = un.as_slice()
+    var from: usize = 0
+    while from < all.len {
+        var to = from
+        while to < all.len and byte(all, to) != 10 { to = to +% 1 }
+        let nm = sub(all, from, to)
+        from = to +% 1
+        // once per name in a doc comment, not per occurrence
+        if nm.len == 0 or seen_line(all, from -% nm.len -% 1, nm) { continue }
+        let m = ds.mark()
+        ds.push("unresolved link to `")?
+        ds.push(nm)?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let label = ds.text("no item has this name")?
+        let help = ds.text(
+            "name an item as `[`name`]`, `[`Type.member`]` or `[`module.name`]`; write it without brackets if it is not a link",
+        )?
+        warn_at(env, ds, warn, "W006", msg, link_span(ds, at, nm), label, help)?
     }
     Ok()
 }
 
+// A warning at `sp`, printed now (the pages are written as they are rendered).
+fn warn_at(
+    env: &Env,
+    ds: &mut Diagnostics,
+    warn: &mut u32,
+    code: []u8,
+    msg: Text,
+    sp: diagnostics.Span,
+    label: Text,
+    help: Text,
+) Abort!void {
+    let id = ds.warning(code, msg, Some(sp), label)?
+    ds.set_help(id, help)
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    diagnostics.render_human(ds, id, &mut o)?
+    var e = env.stderr()
+    let _ = e.write_all(o.as_slice())
+    *warn = *warn +% 1
+    Ok()
+}
+
+// The comment of `at`: its byte range in the file and the marker its lines
+// start with.  An item's is the `///` and attribute lines just above it; with
+// none (its doc is an `@doc` string on its own line) the range is empty.
+const Comment = struct { from: usize, to: usize, marker: []u8 }
+
+fn comment_of(text: []u8, at: DocAt) Comment {
+    var starts_at: usize = 0
+    var line: u32 = 1
+    while line < at.line and starts_at < text.len {
+        while starts_at < text.len and byte(text, starts_at) != 10 { starts_at = starts_at +% 1 }
+        starts_at = starts_at +% 1
+        line += 1
+    }
+    if at.line == MODULE_COMMENT {
+        // the module's leading `//` lines (module_doc)
+        var to: usize = 0
+        while to < text.len {
+            let t = doctest.trim(sub(text, to, line_end(text, to)))
+            if not mem.starts_with(u8, t, "//") or mem.starts_with(u8, t, "///") { break }
+            to = line_end(text, to) +% 1
+        }
+        return Comment { from: 0, to: to, marker: "//" }
+    }
+    var from = starts_at
+    while from > 0 {
+        var prev = from -% 1
+        while prev > 0 and byte(text, prev -% 1) != 10 { prev = prev -% 1 }
+        let t = doctest.trim(sub(text, prev, from -% 1))
+        if doctest.doc_text_at(t) is None and not mem.starts_with(u8, t, "@") { break }
+        from = prev
+    }
+    Comment { from: from, to: starts_at, marker: "///" }
+}
+
+fn line_end(text: []u8, from: usize) usize {
+    var e = from
+    while e < text.len and byte(text, e) != 10 { e = e +% 1 }
+    e
+}
+
+fn file_span(file: u32, start: usize, end: usize) diagnostics.Span {
+    diagnostics.Span {
+        file: file,
+        start: start.truncate(u32),
+        end: end.truncate(u32),
+        expansion: diagnostics.NONE,
+    }
+}
+
+// The span of doc line `k` (0-based) of the comment at `at`: the k-th of its
+// comment lines, past the marker; the item's line when it has no such line.
+fn comment_line_span(ds: &Diagnostics, at: DocAt, k: usize) diagnostics.Span {
+    let text = ds.file_text(at.file)
+    let c = comment_of(text, at)
+    var i = c.from
+    var n: usize = 0
+    while i < c.to {
+        let e = line_end(text, i)
+        let t = sub(text, i, e)
+        let lead = t.len -% doctest.trim(t).len
+        let body = sub(t, lead, t.len)
+        if mem.starts_with(u8, body, c.marker) {
+            if n == k { return file_span(at.file, i +% lead, e) }
+            n = n +% 1
+        }
+        i = e +% 1
+    }
+    file_span(at.file, c.to, line_end(text, c.to))
+}
+
+// The span of the first `[name` or `` [`name `` in the comment at `at`.
+fn link_span(ds: &Diagnostics, at: DocAt, name: []u8) diagnostics.Span {
+    let text = ds.file_text(at.file)
+    let c = comment_of(text, at)
+    var i = c.from
+    while i < c.to {
+        if byte(text, i) == b'[' {
+            let n = if byte(text, i +% 1) == b'`' { i +% 2 } else { i +% 1 }
+            if mem.starts_with(u8, sub(text, n, c.to), name) {
+                return file_span(at.file, n, n +% name.len)
+            }
+        }
+        i = i +% 1
+    }
+    comment_line_span(ds, at, 0)
+}
+
 fn item_html(
     env: &Env,
+    ds: &mut Diagnostics,
     site: &Site,
     warn: &mut u32,
     out: &mut List(u8),
     i: usize,
     ls: &LinkSet,
     src_page: []u8,
-    path: []u8,
+    file: u32,
 ) Abort!void {
     let it = *(site.items.get(i) ?? return Ok())
     let member = it.parent != NO_PARENT
-    var anchor = List(u8).init(out.alloc)
-    defer anchor.deinit()
-    add(&mut anchor, site.get(it.anchor))?
-    var name = List(u8).init(out.alloc)
-    defer name.deinit()
-    add(&mut name, site.get(it.name))?
-    var sig = List(u8).init(out.alloc)
-    defer sig.deinit()
-    add(&mut sig, site.get(it.sig))?
-    var doc = List(u8).init(out.alloc)
-    defer doc.deinit()
-    add(&mut doc, site.get(it.doc))?
+    let anchor = site.get(it.anchor)
+    let name = site.get(it.name)
     add(out, if member { "<h3 class=\"member\" id=\"" } else { "<h2 id=\"" })?
-    docmd.escape(out, anchor.as_slice())?
+    docmd.escape(out, anchor)?
     add(out, "\"><span class=\"kind\">")?
     add(out, kind_word(it.kind))?
     add(out, "</span> <a href=\"#")?
-    docmd.escape(out, anchor.as_slice())?
+    docmd.escape(out, anchor)?
     add(out, "\">")?
-    docmd.escape(out, name.as_slice())?
+    docmd.escape(out, name)?
     add(out, "</a><a class=\"src\" href=\"../src/")?
     docmd.escape(out, src_page)?
     add(out, ".html#L")?
@@ -1142,14 +1288,31 @@ fn item_html(
     add(out, "\">source</a>")?
     add(out, if member { "</h3>\n" } else { "</h2>\n" })?
     add(out, "<pre class=\"sig\"><code>")?
-    render_sig(out, sig.as_slice(), name.as_slice(), ls)?
+    render_sig(out, site.get(it.sig), name, ls)?
     add(out, "</code></pre>\n")?
-    render_doc(env, site, warn, out, doc.as_slice(), ls, path, it.line)?
+    render_doc(env, ds, warn, out, site.get(it.doc), ls, DocAt { file: file, line: it.line })?
     Ok()
 }
 
+// `doc` without its leading blank and `#` heading lines and the list marker
+// of its first line: a summary is prose, never raw Markdown block syntax.
+fn summary_start(doc: []u8) []u8 {
+    var rest = doctest.trim(doc)
+    while byte(rest, 0) == b'#' {
+        var nl: usize = 0
+        while nl < rest.len and byte(rest, nl) != 10 { nl = nl +% 1 }
+        rest = doctest.trim(sub(rest, nl, rest.len))
+    }
+    let c = byte(rest, 0)
+    if (c == b'-' or c == b'*' or c == b'+') and byte(rest, 1) == 32 {
+        rest = doctest.trim(sub(rest, 2, rest.len))
+    }
+    rest
+}
+
 // The first sentence of a doc (the summary table's text).
-fn summary_of(doc: []u8) []u8 {
+fn summary_of(whole: []u8) []u8 {
+    let doc = summary_start(whole)
     var i: usize = 0
     while i < doc.len {
         let c = byte(doc, i)
@@ -1164,6 +1327,7 @@ fn summary_of(doc: []u8) []u8 {
 
 fn module_page(
     env: &Env,
+    ds: &mut Diagnostics,
     site: &Site,
     warn: &mut u32,
     m: u32,
@@ -1172,32 +1336,31 @@ fn module_page(
     out: &mut List(u8),
 ) Abort!void {
     let md = *(site.mods.get(m as usize) ?? return Ok())
-    var name = List(u8).init(out.alloc)
-    defer name.deinit()
-    add(&mut name, site.get(md.name))?
-    var path = List(u8).init(out.alloc)
-    defer path.deinit()
-    add(&mut path, site.get(md.path))?
-    var mdoc = List(u8).init(out.alloc)
-    defer mdoc.deinit()
-    add(&mut mdoc, site.get(md.doc))?
+    let name = site.get(md.name)
     var title = List(u8).init(out.alloc)
     defer title.deinit()
-    add(&mut title, name.as_slice())?
+    add(&mut title, name)?
     add(&mut title, " - ")?
     add(&mut title, pkg)?
     page_head(out, site, title.as_slice(), "../", pkg)?
     add(out, "<h1>Module <code>")?
-    docmd.escape(out, name.as_slice())?
+    docmd.escape(out, name)?
     add(out, "</code><a class=\"src\" href=\"../src/")?
-    docmd.escape(out, name.as_slice())?
+    docmd.escape(out, name)?
     add(out, ".html\">source</a></h1>\n")?
-    render_doc(env, site, warn, out, mdoc.as_slice(), ls, path.as_slice(), 1)?
+    render_doc(env, ds, warn, out, site.get(md.doc), ls, DocAt {
+        file: md.file,
+        line: MODULE_COMMENT
+    })?
+    if md.imports.b > md.imports.a {
+        // the doc examples of this module are compiled with these in scope
+        add(out, "<pre class=\"imports\"><code>")?
+        docmd.escape(out, site.get(md.imports))?
+        add(out, "</code></pre>\n")?
+    }
     // the summary: each top-level item and its first sentence
     var any = false
     var i = md.first as usize
-    var plain = List(u8).init(out.alloc)
-    defer plain.deinit()
     var un = List(u8).init(out.alloc)
     defer un.deinit()
     while i < md.end as usize {
@@ -1212,11 +1375,9 @@ fn module_page(
             add(out, "\">")?
             docmd.escape(out, site.get(it.name))?
             add(out, "</a></td><td>")?
-            plain.clear()
-            add(&mut plain, summary_of(doctest.trim(site.get(it.doc))))?
             un.clear()
             let links = docmd.Links { names: ls.names.as_slice(), hrefs: ls.hrefs.as_slice() }
-            docmd.inline(out, plain.as_slice(), &links, &mut un)?
+            docmd.inline(out, summary_of(doctest.trim(site.get(it.doc))), &links, &mut un)?
             add(out, "</td></tr>\n")?
         }
         i = i +% 1
@@ -1227,17 +1388,17 @@ fn module_page(
         let it = *(site.items.get(i) ?? break)
         if it.parent == NO_PARENT {
             add(out, "<section>\n")?
-            item_html(env, site, warn, out, i, ls, name.as_slice(), path.as_slice())?
+            item_html(env, ds, site, warn, out, i, ls, name, md.file)?
             var j = i +% 1
             var open = false
             while j < md.end as usize {
                 let mb = *(site.items.get(j) ?? break)
-                if mb.parent != i.truncate(u32) { break }
+                if mb.parent == NO_PARENT { break }
                 if not open {
                     add(out, "<div class=\"members\">\n")?
                     open = true
                 }
-                item_html(env, site, warn, out, j, ls, name.as_slice(), path.as_slice())?
+                item_html(env, ds, site, warn, out, j, ls, name, md.file)?
                 j = j +% 1
             }
             if open { add(out, "</div>\n")? }
@@ -1412,7 +1573,7 @@ fn refuse(env: &Env, msg: []u8, help: []u8) u8 {
 // Writes the site into `dir`; false when a file cannot be written.
 fn write_site(
     env: &Env,
-    ds: &Diagnostics,
+    ds: &mut Diagnostics,
     site: &Site,
     dir: []u8,
     pkg: []u8,
@@ -1466,7 +1627,11 @@ fn write_site(
             &mut ls,
         )
         out.clear()
-        let r = if lr.is_ok() { module_page(env, site, warn, m, &ls, pkg, &mut out) } else { lr }
+        let r = if lr.is_ok() {
+            module_page(env, ds, site, warn, m, &ls, pkg, &mut out)
+        } else {
+            lr
+        }
         ls.deinit()
         r?
         let nm = match site.mods.get(m as usize) { Some(x) => x.name, None => break }
@@ -1539,6 +1704,7 @@ fn contains(hay: []u8, needle: []u8) bool {
 /// `charmi doc` (argv after `doc`): the exit status.
 pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var open = false
+    var private = false
     var out_dir: ?[]u8 = None
     var stdlib: ?[]u8 = None
     var what: ?[]u8 = None
@@ -1551,6 +1717,8 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             return Ok(0)
         } else if eq(a, "--open") {
             open = true
+        } else if eq(a, "--private") {
+            private = true
         } else if eq(a, "-o") or eq(a, "--stdlib") {
             i = i +% 1
             let v = *(argv.get(i) ?? return Ok(usage(env, "`", a, "` needs a DIR")))
@@ -1572,6 +1740,7 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         mods: List(Module).init(heap.page()),
         items: List(Item).init(heap.page()),
         warnings: 0,
+        private: private,
     }
     let r = run(env, ds, &mut site, what, out_dir, std_dir.as_slice(), open)
     site.deinit()
@@ -1649,10 +1818,14 @@ fn run(
         }
         add(&mut target, "target/doc")?
         // the package's own modules: src/ when there is one, else its directory
+        // (`src`, not `./src`: the paths of its warnings read short)
         var src = List(u8).init(heap.page())
         defer src.deinit()
-        add(&mut src, pdir)?
-        add(&mut src, "/src")?
+        if not eq(pdir, ".") {
+            add(&mut src, pdir)?
+            add(&mut src, "/")?
+        }
+        add(&mut src, "src")?
         if not driver.is_dir(env, src.as_slice()) {
             src.clear()
             add(&mut src, pdir)?
