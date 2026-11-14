@@ -80,6 +80,14 @@ pub const Dir = enum {
     @doc("Upward.") Up,
     /// Downward.
     Down,
+    @doc("Left.")
+    Left,
+}
+
+/// A size.
+pub const Size = struct {
+    @doc("The width.") pub w: i32,
+    pub h: i32,
 }
 '''
 
@@ -138,6 +146,10 @@ class DocTest(unittest.TestCase):
         self.assertIn('<pre class="sig"><code>pub fn twice(n: i32) i32</code></pre>', g)
         self.assertIn("<p>Upward.</p>", g)
         self.assertIn("<p>Downward.</p>", g)
+        self.assertIn("<p>Left.</p>", g)
+        self.assertEqual(g.count("<p>Downward.</p>"), 1)  # `Left` has its own doc, not the line above it
+        self.assertIn("<p>The width.</p>", g)
+        self.assertIn('<pre class="sig"><code>pub w: i32</code></pre>', g)
         self.assertNotIn("hidden", g)
         # the private method `Point.secret` has no anchor or member (the nav links std.crypto.secret)
         self.assertNotIn("Point.secret", g)

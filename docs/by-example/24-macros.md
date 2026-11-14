@@ -58,6 +58,8 @@ sum: 10
   function) or a type.
 - A `{..}` argument is passed as code, unevaluated. `count_words() { .. }` passes a trailing block.
 - Integers, booleans and strings are spliced through `meta.lit(v)`.
+- Emitted items get docs with `@doc($d)`, the attribute `///` is sugar for; a computed text goes through
+  `let d = meta.lit(text)` first (decisions D-2610).
 - Names in `quote` are hygienic. `meta.ident("n")` names something on purpose.
 - Prefer a generic function when one works. Macros are for new syntax and generated items.
 

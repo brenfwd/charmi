@@ -44,6 +44,9 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
   /// The address book.
   pub const Book = struct {
       @doc("Unique ID number for this person.") pub id: i32,
+      /// The owner's name,
+      @doc("as written.")  // the doc is "The owner's name,\nas written."
+      pub owner: []u8,
   }
   ```
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants are `PascalCase` by convention only.

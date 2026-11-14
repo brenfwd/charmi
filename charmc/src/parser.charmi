@@ -2027,7 +2027,8 @@ fn parse_head_attrs(p: &mut Parser) PErr!(?Text, Range) {
         if not is_kind(&t, TokKind.Builtin) { break }
         let a = parse_attribute(p)?
         push(p, a)?
-        if doc_attr_text(p, a)? is Some(s) {
+        // `@doc("")` adds nothing (no empty line in a join).
+        if doc_attr_text(p, a)? is Some(s) and p.ast.bytes(s).len > 0 {
             add_doc_part(&mut doc, has_doc, p.ast.bytes(s))?
             has_doc = true
         }
@@ -2069,15 +2070,18 @@ fn doc_attr_text(p: &mut Parser, a: NodeId) PErr!?Text {
         if p.ast.get(arg) is Some(an) and an.kind is Kind.StrLit(s) { return Ok(Some(s.value)) }
     }
     clear(p)
-    m(p, if at.args.len == 0 and at.kwargs.len == 0 {
-        "`@doc` needs its text: `@doc(\"..\")`"
-    } else {
-        "`@doc` takes one string literal"
-    })?
+    m(
+        p,
+        if at.args.len == 0 and at.kwargs.len == 0 {
+            "`@doc` needs its text: `@doc(\"..\")`"
+        } else {
+            "`@doc` takes one string literal"
+        },
+    )?
     lab(p, "not one string literal")?
     hlp(
         p,
-        "write the text as a string, `@doc(\"Adds two numbers.\")`, or as a `///` comment; a macro computes it and splices it as a literal: `let d = meta.lit(text)`, then `quote { @doc($d) pub fn .. }` (decisions D-2610)",
+        "write the text as one string, `@doc(\"Adds two numbers.\")` (no names or expressions: tools read it without evaluating), or as a `///` comment; a macro computes it and splices it as a literal: `let d = meta.lit(text)`, then `quote { @doc($d) pub fn .. }`; `@doc` is always the compiler's, so a user annotation needs another name (decisions D-2610)",
     )?
     report(p, "S001", n.span)?
     Ok(None)
@@ -2510,6 +2514,18 @@ fn parse_item(p: &mut Parser) PErr!?NodeId {
             lab(p, "the generated items carry their own visibility")?
             report(p, "S008", pub_tok.span)?
         }
+        if first_doc_attr(p, attrs) is Some(d) {
+            // The generated items carry their own docs (D-2610).
+            clear(p)
+            m(p, "`@doc` cannot document a module-level macro call")?
+            lab(p, "the items the macro generates carry their own docs")?
+            hlp(
+                p,
+                "write the doc in the macro: `let d = meta.lit(text)`, then `quote { @doc($d) pub fn .. }` (decisions D-2610)",
+            )?
+            let sp = span_of(p, d)
+            report(p, "S008", sp)?
+        }
         let h = head(is_pub, attrs, doc)
         let mi = ast.MacroItem { head: h, expr: expr, expanded: ast.NONE }
         return Ok(Some(node_from(p, start, Kind.MacroItem(mi))?))
@@ -2638,7 +2654,8 @@ fn parse_test_decl(
         )?
         report(p, "S010", name_tok.span)?
     }
-    let h = head(false, ast.NONE, doc)
+    // Kept for the formatter: a test's attributes are `@doc` only (others are S008 above).
+    let h = head(false, attrs, doc)
     node_from(p, start, Kind.TestDecl(ast.TestDecl {
         head: h,
         name: name,
@@ -5567,12 +5584,16 @@ fn parse_interface_member(
     if is_kind(&first, TokKind.Builtin) and attrs_before_member_ahead(p) {
         // Only `@doc` (D-2610).
         let (d, run) = parse_head_attrs(p)?
+        if at(p, "}") and first_doc_attr(p, run) is Some(x) { return doc_without_item(p, x) }
         for a in p.ast.list(run) {
             if is_doc_attr(p, a) { continue }
             clear(p)
             m(p, "attributes are not allowed on interface members")?
             lab(p, "not allowed here")?
-            hlp(p, "an interface member takes only a doc: `///` or `@doc(\"..\")` (decisions D-2610)")?
+            hlp(
+                p,
+                "an interface member takes only a doc: `///` or `@doc(\"..\")` (decisions D-2610)",
+            )?
             let sp = span_of(p, a)
             return Err(fail(p, "S001", Some(sp)))
         }
@@ -5632,7 +5653,17 @@ fn parse_interface_member(
 fn attrs_before_member_ahead(p: &Parser) bool {
     let j = skip_attr_run(p) ?? return false
     let t = tok_at(p, j)
-    tok_is(p, &t, "fn") or tok_is(p, &t, "const") or tok_is(p, &t, "unsafe") or tok_is(p, &t, "pub")
+    tok_is(p, &t, "fn") or
+        tok_is(p, &t, "const") or
+        tok_is(p, &t, "unsafe") or
+        tok_is(p, &t, "pub") or
+        (tok_is(p, &t, "}") and is_doc_attr_token(p))
+}
+
+/// The current token is `@doc` (a builtin token named `doc`).
+fn is_doc_attr_token(p: &Parser) bool {
+    let t = cur(p)
+    is_kind(&t, TokKind.Builtin) and p.ds.get_text(tok_bytes(&t)) == "doc"
 }
 
 /// Interface members are separated by `,` or a newline (spec 3.5).
@@ -5753,6 +5784,7 @@ fn parse_member(
     let first = cur(p)
     let mstart = first.span.start
     let (doc, attrs) = parse_head_attrs(p)?
+    if at(p, "}") and first_doc_attr(p, attrs) is Some(d) { return doc_without_item(p, d) }
     let (vis_pub, vis_pkg) = parse_visibility(p)?
     var is_pub = vis_pub
     var pub_package = vis_pkg
@@ -5839,7 +5871,8 @@ fn parse_member(
             ai = ai +% 1
             let is_from = match p.ast.get(a) {
                 Some(n) => match n.kind {
-                    Kind.Attribute(at) => p.ast.name(at.name) == "from" or p.ast.name(at.name) == "doc",
+                    Kind.Attribute(at) => p.ast.name(at.name) == "from" or
+                        p.ast.name(at.name) == "doc",
                     _ => false,
                 },
                 None => false,
