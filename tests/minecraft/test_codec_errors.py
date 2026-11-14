@@ -79,12 +79,11 @@ pub fn main() i32 {
 }
 """)
         self.assertNotEqual(rc, 0)
-        self.assertGreaterEqual(len(errors), 1, text)
-        # std.wire stops at the instantiation limit (no hang, no run-time
-        # recursion); a "recursive packet type" message is a std.wire
-        # follow-up (docs/backlog.md).
-        self.assertIn("exceeds the limit of 128 nested instantiations", text)
-        self.assertIn("Node.kids[]", text)
+        self.assertEqual(len(errors), 1, text)
+        # One C011 at the field (lane std-wire), not the instantiation limit.
+        self.assertIn("C011", errors[0])
+        self.assertIn("`Node.kids` holds a `Node` again", text)
+        self.assertNotIn("nested instantiations", text)
 
     def test_a_dispatch_of_a_struct_that_is_no_packet(self):
         rc, errors, text = check("""
@@ -130,7 +129,8 @@ pub fn main() i32 {
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
         self.assertIn("C011", errors[0])
-        self.assertIn("in `Wrong` both have packet id 1", text)
+        # One type in two variants names the variants (lane std-wire), not the type twice.
+        self.assertIn("`Wrong.Ping` and `Wrong.Ping2` both carry a", text)
 
 
 if __name__ == "__main__":

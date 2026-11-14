@@ -1120,9 +1120,9 @@ bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
 as its largest frame.  (`std.pipe` owns the buffer for you: "Stream pipelines" below.)
 
 The same `mark` / `prefix_from` pair, or a `.Sub` field, covers a length-delimited part inside a message (MQTT's
-remaining length, protobuf's embedded messages).  A field that is present only when an earlier field says so (MQTT's
-packet id when `qos > 0`) has no declarative form yet: write the message's `wire_decode` / `wire_encode` by hand with
-the primitives (docs/backlog.md "std.wire follow-ups": conditional fields).
+remaining length, protobuf's embedded messages).  A field present only when an earlier field of the same struct is
+nonzero is `@wire.present_if` (above); a flag in an outer struct (MQTT's `qos` in the fixed header, the packet id in
+the body) is copied into the inner one or read by a custom codec.
 
 **Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
