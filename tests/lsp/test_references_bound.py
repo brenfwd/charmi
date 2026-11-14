@@ -1,7 +1,8 @@
 """Bounded ``textDocument/references`` across a package (lane lsprefs, D-2580..D-2582): only the package files
 whose text mentions the symbol's name are analyzed, an open document's analysis is reused, and at most
-``maxReferenceFiles`` files are analyzed per request, the rest reported as a partial result.  The assertions
-count analyses through the server's ``references: ...`` trace line, never elapsed time.
+``maxReferenceFiles`` files are analyzed per request, the rest reported as a partial result.  Each analyzed file's
+reference index is kept across requests until the package changes (LR1, D-2960).  The assertions count analyses
+through the server's ``references: ...`` trace line, never elapsed time.
 
     uv run python -m unittest tests.lsp.test_references_bound
 """
@@ -58,7 +59,7 @@ OTHER_FILES = len(FILES) - 2
 # The other files that spell `helper`: util, other, aliased.
 CANDIDATES = 3
 STATS = re.compile(r"references: `(\w*)`: (\d+) other package files, (\d+) mention it, (\d+) analyzed, "
-                   r"(\d+) reused, (\d+) skipped")
+                   r"(\d+) reused, (\d+) skipped, (\d+) cached")
 
 
 def uri_of(path: str) -> str:
@@ -121,7 +122,7 @@ class ReferencesBoundTest(unittest.TestCase):
         self.start({})
         refs, counts, warnings = self.references()
         # util, other and aliased mention `helper` (not helpers_mod, not the fillers): three analyses.
-        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0))
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0, 0))
         files = ("src/main.charmi", "src/util.charmi", "src/other.charmi", "src/aliased.charmi")
         self.assertEqual(sorted(set(self.files_of(refs))), sorted(self.uri(r) for r in files))
         # The alias's use `h(5)` is a reference too: its file spells the name in the import.
@@ -134,7 +135,7 @@ class ReferencesBoundTest(unittest.TestCase):
         self.start({})
         self.open("src/other.charmi")
         refs, counts, _ = self.references()
-        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES - 1, 1, 0))
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES - 1, 1, 0, 0))
         line, ch = find(self.texts["src/other.charmi"], "helper(3")
         got = [r["range"]["start"] for r in refs if r["uri"] == self.uri("src/other.charmi")]
         self.assertEqual(got, [{"line": line, "character": ch}])
@@ -147,7 +148,7 @@ class ReferencesBoundTest(unittest.TestCase):
         edited = "\n\n" + self.texts["src/other.charmi"]
         self.c.change(self.uri("src/other.charmi"), 2, [{"text": edited}])
         refs, counts, _ = self.references()
-        _, _, analyzed, reused, _ = counts
+        _, _, analyzed, reused, _, _ = counts
         # util, and other: analyzed now, or reused once current, never stale.
         self.assertEqual(analyzed + reused, CANDIDATES)
         line, ch = find(edited, "helper(3")
@@ -157,12 +158,47 @@ class ReferencesBoundTest(unittest.TestCase):
     def test_the_bound_gives_a_partial_result_with_a_warning(self):
         self.start({"maxReferenceFiles": 1})
         refs, counts, warnings = self.references()
-        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, 1, 0, CANDIDATES - 1))
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, 1, 0, CANDIDATES - 1, 0))
         # main's use and the references of exactly one other file.
         others = {r["uri"] for r in refs} - {self.uri("src/main.charmi")}
         self.assertEqual(len(others), 1)
         self.assertEqual(len(warnings), 1)
         self.assertIn("maxReferenceFiles = 1", warnings[0])
+        # The kept index answers for that file next time: the bound goes to one more file.
+        refs, counts, warnings = self.references()
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, 1, 0, CANDIDATES - 2, 1))
+        self.assertEqual(len({r["uri"] for r in refs} - {self.uri("src/main.charmi")}), 2)
+
+    def test_a_second_request_reuses_the_kept_indexes(self):
+        self.start({})
+        first, counts, _ = self.references()
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0, 0))
+        # The package did not change: no analysis, the same answer from the kept indexes.
+        second, counts, _ = self.references()
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, 0, 0, 0, CANDIDATES))
+        key = lambda r: (r["uri"], r["range"]["start"]["line"], r["range"]["start"]["character"])
+        self.assertEqual(sorted(second, key=key), sorted(first, key=key))
+
+    def test_a_package_change_drops_the_kept_indexes(self):
+        self.start({})
+        self.references()
+        # Opening a document is a change to the package as the server sees it.
+        self.open("src/helpers_mod.charmi")
+        _, counts, _ = self.references()
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0, 0))
+
+    def test_a_file_changed_on_disk_without_a_notice_drops_the_kept_indexes(self):
+        self.start({})
+        self.references()
+        edited = "\n\n" + self.texts["src/other.charmi"]
+        with open(os.path.join(self.tmp, "src/other.charmi"), "w", encoding="utf-8") as f:
+            f.write(edited)
+        refs, counts, _ = self.references()
+        # Any package file changed: every index is dropped, not only the changed file's (D-2961).
+        self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0, 0))
+        line, ch = find(edited, "helper(3")
+        got = [r["range"]["start"] for r in refs if r["uri"] == self.uri("src/other.charmi")]
+        self.assertEqual(got, [{"line": line, "character": ch}])
 
 
 if __name__ == "__main__":

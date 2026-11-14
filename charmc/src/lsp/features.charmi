@@ -31,7 +31,11 @@ import lsp.documents.LineIndex
 import lsp.formatting
 import lsp.index
 import lsp.index.Index
+import lsp.index.follow
 import lsp.jsonrpc
+import lsp.refindex
+import lsp.refindex.RefCache
+import lsp.refindex.real_of
 import lsp.server
 import lsp.server.Server
 import macros
@@ -40,6 +44,7 @@ import reflect
 import resolve
 import std.collections.List
 import std.env.Env
+import std.hash.fxhash.FxHasher
 import std.json.JsonRef
 import std.mem
 import types
@@ -1148,12 +1153,6 @@ fn put_hover(md: []u8, li: &LineIndex, text: []u8, s: u32, e: u32, out: &mut Lis
 }
 
 /// The def to describe for `d`: an import's target.
-fn follow(ix: &Index, d: u32) u32 {
-    match ix.def(d) {
-        Some(x) => if x.kind == index.K_IMPORT and x.target != NONE { x.target } else { d },
-        None => d,
-    }
-}
 
 fn def_hover(an: &Analysis, ix: &Index, d: u32, md: &mut List(u8)) Abort!void {
     def_hover_pre(an, ix, d, "", "", md)
@@ -3122,6 +3121,9 @@ pub const RefStats = struct {
     pub reused: usize,
     /// Candidates left out by the `maxReferenceFiles` bound.
     pub skipped: usize,
+    /// Candidates answered from the reference index kept from an earlier
+    /// request's analysis (LR1, D-2960).
+    pub cached: usize,
     /// The bound in force.
     pub limit: u64,
 
@@ -3133,6 +3135,7 @@ pub const RefStats = struct {
             analyzed: 0,
             reused: 0,
             skipped: 0,
+            cached: 0,
             limit,
         }
     }
@@ -3145,15 +3148,11 @@ pub const RefStats = struct {
             analyzed: _,
             reused: _,
             skipped: _,
+            cached: _,
             limit: _,
         } = self
         name.deinit()
     }
-}
-
-fn real_of(path: []u8, out: &mut List(u8)) Abort!void {
-    if not inputs.realpath_now(path, out) { add(out, path)? }
-    Ok()
 }
 
 /// `w` occurs in `text` as a whole identifier (not inside a longer one).
@@ -3173,47 +3172,6 @@ fn mentions_word(text: []u8, w: []u8) bool {
     false
 }
 
-/// The occurrences in `an2`'s document (`uri`, `li2`, `text`) of the def
-/// named by `x` in the file whose real path is `kpath`, appended to `out`.
-fn put_package_refs(
-    an2: &Analysis,
-    uri: []u8,
-    li2: &LineIndex,
-    text: []u8,
-    x: &index.Def,
-    kpath: []u8,
-    decl: bool,
-    first: &mut bool,
-    out: &mut List(u8),
-) Abort!void {
-    let ix2 = &an2.ix
-    var last_s = NONE
-    var last_e = NONE
-    for r in ix2.occs.as_slice() {
-        let d2 = follow(ix2, r.def)
-        let x2 = *(ix2.def(d2) ?? continue)
-        if x2.name_start != x.name_start or x2.name_end != x.name_end { continue }
-        var kp2 = out.new_like()
-        errdefer kp2.deinit()
-        real_of(an2.ds.file_path(x2.file), &mut kp2)?
-        let same = kp2.as_slice() == kpath
-        kp2.deinit()
-        if not same { continue }
-        if r.is_def and not decl { continue }
-        if r.start == last_s and r.end == last_e { continue }
-        last_s = r.start
-        last_e = r.end
-        if not *first { add(out, ",")? }
-        *first = false
-        add(out, "{\"uri\":")?
-        jsonrpc.put_str(out, uri)?
-        add(out, ",\"range\":")?
-        documents.put_range(li2, text, r.start, r.end, out)?
-        add(out, "}")?
-    }
-    Ok()
-}
-
 /// The index in `srv.docs` of the open document whose real path is `real`.
 fn open_doc_of(srv: &Server, real: []u8) Abort!?usize {
     var j: usize = 0
@@ -3227,14 +3185,34 @@ fn open_doc_of(srv: &Server, real: []u8) Abort!?usize {
     Ok(None)
 }
 
+/// A package file a references request looks at: its path (`sds`), its real
+/// path (`seen[real_start..real_end]`), and its open document or its text read
+/// from disk (`rds`).
+const Candidate = struct {
+    path: Text,
+    real_start: usize,
+    real_end: usize,
+    open: ?usize,
+    text: ?Text,
+}
+
+/// Candidate `c`'s text: its open document's, else the one read from disk.
+fn candidate_text(srv: &Server, rds: &Diagnostics, c: &Candidate) []u8 {
+    if c.open is Some(j) and srv.docs.get(j) is Some(o) { return o.text.as_slice() }
+    match c.text { Some(t) => rds.get_text(t), None => "" }
+}
+
 /// References of the symbol under `off` in the document and in the other
 /// files of its package's own source roots (phase 2.1).  Bounded (D-2580,
 /// D-2581): only files whose text mentions the symbol's name are candidates;
-/// an open document's analysis is reused; at most `stats.limit` candidates
-/// are analyzed, the rest counted in `stats.skipped` (a partial result).
+/// an open document's analysis is reused; a candidate's reference index is
+/// kept in `cache` across requests (LR1, D-2960); at most `stats.limit`
+/// candidates are analyzed, the rest counted in `stats.skipped` (a partial
+/// result).
 fn references_in_package(
     env: &Env,
     srv: &Server,
+    cache: &mut RefCache,
     i: usize,
     off: u32,
     decl: bool,
@@ -3280,9 +3258,14 @@ fn references_in_package(
             }
         }
     }
-    let target: ?[]u8 = if srv.has_target { Some(srv.target.as_slice()) } else { None }
+    // The package's other files (their real paths `\n`-terminated in `seen`)
+    // and their texts.  A change to any of them since the indexes were kept,
+    // even one no notification told of, drops every index (D-2961).
     var seen = out.new_like()
     errdefer seen.deinit()
+    var cands = List(Candidate).init(out.alloc)
+    errdefer cands.deinit()
+    var fp = FxHasher.init()
     for ft in files.as_slice() {
         let path = sds.get_text(ft)
         var real = out.new_like()
@@ -3292,81 +3275,71 @@ fn references_in_package(
             has_line_bytes(seen.as_slice(), real.as_slice()) {
             continue
         }
-        add(&mut seen, real.as_slice())?
-        add(&mut seen, "\n")?
         stats.files = stats.files +% 1
         // An open document: its text, and its analysis when it has one.
-        let open = match open_doc_of(srv, real.as_slice())? {
-            Some(j) => srv.docs.get(j),
-            None => None,
-        }
-        var text = out.new_like()
-        defer text.deinit()
-        match open {
-            Some(o) => add(&mut text, o.text.as_slice())?,
-            None => match inputs.read_text(env, &mut rds, path)? {
-                inputs.ReadResult.Text(t) => { add(&mut text, rds.get_text(t))? },
+        let open = open_doc_of(srv, real.as_slice())?
+        let text: ?Text = if open.is_some() {
+            None
+        } else {
+            match inputs.read_text(env, &mut rds, path)? {
+                inputs.ReadResult.Text(t) => Some(t),
                 inputs.ReadResult.Error(_) => continue,
-            },
+            }
         }
+        let c = Candidate {
+            path: ft,
+            real_start: seen.len(),
+            real_end: seen.len() +% real.len(),
+            open,
+            text
+        }
+        add(&mut seen, real.as_slice())?
+        add(&mut seen, "\n")?
+        let ktext = candidate_text(srv, &rds, &c)
+        fp.update(real.as_slice())
+        fp.update_u64(ktext.len as u64)
+        fp.update(ktext)
+        cands.push(c)?
+    }
+    cache.validate(fp.finish())
+    for c in cands.as_slice() {
+        let path = sds.get_text(c.path)
+        let real = seen.as_slice().slice(c.real_start, c.real_end) ?? continue
+        let ktext = candidate_text(srv, &rds, &c)
         // The prefilter: a file that never spells the name cannot refer to it.
-        if stats.name.len() > 0 and not mentions_word(text.as_slice(), stats.name.as_slice()) {
+        if stats.name.len() > 0 and not mentions_word(ktext, stats.name.as_slice()) {
             continue
         }
         stats.candidates = stats.candidates +% 1
+        let open = match c.open { Some(j) => srv.docs.get(j), None => None }
         // Reused only while current (as `server.refresh` judges it): an
         // edit not yet re-analyzed would give the old text's occurrences.
         if open is Some(o) and
             o.fresh and
-            o.analyzed.as_slice() == o.text.as_slice() and
+            o.analyzed.as_slice() == ktext and
             &o.analysis is Some(oan) {
-            put_package_refs(
-                oan,
-                o.uri.as_slice(),
-                &o.li,
-                o.text.as_slice(),
-                &x,
-                kpath.as_slice(),
-                decl,
-                &mut first,
-                out,
-            )?
-            stats.reused = stats.reused +% 1
-            continue
-        }
-        if (stats.analyzed as u64) >= stats.limit {
-            stats.skipped = stats.skipped +% 1
-            continue
-        }
-        stats.analyzed = stats.analyzed +% 1
-        var an2 = Analysis.init(out.alloc)
-        defer an2.deinit()
-        for o in srv.docs.as_slice() {
-            if not documents.is_unsaved_path(o.path.as_slice()) and o.path.as_slice() != path {
-                analysis.add_overlay(&mut an2, o.path.as_slice(), o.text.as_slice())?
+            if cache.find(real, ktext).is_none() {
+                cache.keep(refindex.build(out.alloc, oan, real, o.uri.as_slice(), ktext)?)?
             }
-        }
-        if analysis.analyze(env, &mut an2, path, text.as_slice(), target) is Err(_) {
+            stats.reused = stats.reused +% 1
+        } else if cache.find(real, ktext).is_some() {
+            stats.cached = stats.cached +% 1
+        } else if not analyze_candidate(env, srv, cache, path, real, ktext, stats)? {
             continue
         }
-        var li2 = LineIndex.init(out.alloc)
-        defer li2.deinit()
-        li2.build(text.as_slice())?
-        var uri = out.new_like()
-        defer uri.deinit()
-        documents.path_to_uri(path, &mut uri)?
-        put_package_refs(
-            &an2,
-            uri.as_slice(),
-            &li2,
-            text.as_slice(),
-            &x,
+        let fr = cache.find(real, ktext) ?? continue
+        refindex.put_refs(
+            fr,
+            ktext,
             kpath.as_slice(),
+            x.name_start,
+            x.name_end,
             decl,
             &mut first,
             out,
         )?
     }
+    cands.deinit()
     seen.deinit()
     files.deinit()
     sds.deinit()
@@ -3374,6 +3347,40 @@ fn references_in_package(
     kpath.deinit()
     own_real.deinit()
     add(out, "]")
+}
+
+/// Analyzes candidate `path` (real path `real`, text `text`) of a references
+/// request with the open documents as overlays and keeps its reference index
+/// in `cache`; false when it was not analyzed (the bound, or a failure).
+fn analyze_candidate(
+    env: &Env,
+    srv: &Server,
+    cache: &mut RefCache,
+    path: []u8,
+    real: []u8,
+    text: []u8,
+    stats: &mut RefStats,
+) Abort!bool {
+    if (stats.analyzed as u64) >= stats.limit {
+        stats.skipped = stats.skipped +% 1
+        return Ok(false)
+    }
+    stats.analyzed = stats.analyzed +% 1
+    let alloc = stats.name.alloc
+    var an2 = Analysis.init(alloc)
+    defer an2.deinit()
+    for o in srv.docs.as_slice() {
+        if not documents.is_unsaved_path(o.path.as_slice()) and o.path.as_slice() != path {
+            analysis.add_overlay(&mut an2, o.path.as_slice(), o.text.as_slice())?
+        }
+    }
+    let target: ?[]u8 = if srv.has_target { Some(srv.target.as_slice()) } else { None }
+    if analysis.analyze(env, &mut an2, path, text, target) is Err(_) { return Ok(false) }
+    var uri = List(u8).init(alloc)
+    defer uri.deinit()
+    documents.path_to_uri(path, &mut uri)?
+    cache.keep(refindex.build(alloc, &an2, real, uri.as_slice(), text)?)?
+    Ok(true)
 }
 
 fn put_count(m: &mut List(u8), n: usize, what: []u8) Abort!void {
@@ -3393,7 +3400,8 @@ fn log_reference_stats(srv: &mut Server, st: &RefStats) Abort!void {
     put_count(&mut m, st.candidates, " mention it, ")?
     put_count(&mut m, st.analyzed, " analyzed, ")?
     put_count(&mut m, st.reused, " reused, ")?
-    put_count(&mut m, st.skipped, " skipped")?
+    put_count(&mut m, st.skipped, " skipped, ")?
+    put_count(&mut m, st.cached, " cached")?
     server.log(srv, m.as_slice(), 4)?
     if st.skipped == 0 { return Ok() }
     m.clear()
@@ -6930,7 +6938,11 @@ pub fn on_feature(
             }
             var stats = RefStats.init(out.alloc, srv.max_reference_files)
             defer stats.deinit()
-            references_in_package(env, srv, i, off, incl, &mut stats, out)?
+            // The kept indexes, out of `srv` while the request reads its documents.
+            var cache = mem.replace(&mut srv.refs, RefCache.init(srv.alloc))
+            let r = references_in_package(env, srv, &mut cache, i, off, incl, &mut stats, out)
+            mem.replace(&mut srv.refs, cache).deinit()
+            r?
             return log_reference_stats(srv, &stats)
         },
         "textDocument/documentHighlight" => return highlights(an, li, text, off, out),
