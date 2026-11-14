@@ -285,6 +285,19 @@ pub const Parser = linear struct {
     /// Copies of `open_stack` saved by `silent_begin`.
     open_saves: List(u32),
     eof_reported: bool,
+    /// How many more `{` than `}` the file has, less the bodies resync has
+    /// closed: unclosed-brace recovery is on while it is not 0 (`at_resync`, D-3150).
+    brace_surplus: u32,
+    /// The offset of the first token of the statement, arm or member being
+    /// parsed (NONE: none yet): its line's indentation is what a `}` of a
+    /// body it opens should have (`note_misindented`).
+    entry_head: u32,
+    /// The `{` (flat index) of the latest body whose `}` starts a line at another
+    /// indentation than the line of its statement, and that `}`'s offset (`note_misindented`); NONE: none.
+    misindented_open: u32,
+    misindented_close: u32,
+    /// The resync point (flat index) whose unclosed `{` was reported; NONE: none.
+    resync_reported: u32,
     nl_sensitive: bool,
     module_attrs: List(NodeId),
     /// The `test` blocks of doc examples in members (doctest.expand), lifted
@@ -345,6 +358,11 @@ pub const Parser = linear struct {
             open_stack,
             open_saves,
             eof_reported: _,
+            brace_surplus: _,
+            entry_head: _,
+            misindented_open: _,
+            misindented_close: _,
+            resync_reported: _,
             nl_sensitive: _,
             module_attrs,
             lifted_tests,
@@ -474,6 +492,11 @@ pub fn init(
         open_stack: List(u32).init(alloc),
         open_saves: List(u32).init(alloc),
         eof_reported: false,
+        brace_surplus: 0,
+        entry_head: NONE,
+        misindented_open: NONE,
+        misindented_close: NONE,
+        resync_reported: NONE,
         nl_sensitive: true,
         module_attrs: List(NodeId).init(alloc),
         lifted_tests: List(NodeId).init(alloc),
@@ -513,7 +536,25 @@ fn setup(p: &mut Parser, tokens: lexer.TokList) PErr!void {
     let unterminated = flatten_groups(p, tokens)?
     p.eof_reported = unterminated
     if p.tokens.len() == 0 { return Err(PErr.Internal) }
+    p.brace_surplus = count_brace_surplus(p)
     Ok()
+}
+
+/// How many more `{` than `}` the flat tokens have (0 if not more).
+fn count_brace_surplus(p: &Parser) u32 {
+    var opens: usize = 0
+    var closes: usize = 0
+    for i in 0..p.tokens.len() {
+        let t = tok_at(p, u32.try_from(i) ?? break)
+        if not is_kind(&t, TokKind.Punct) { continue }
+        let s = text(p, &t)
+        if s == "{" {
+            opens = opens +% 1
+        } else if s == "}" {
+            closes = closes +% 1
+        }
+    }
+    if opens > closes { u32.try_from(opens -% closes) ?? NONE } else { 0 }
 }
 
 /// One list `flatten_groups` walks, its next index and its group token
@@ -1901,6 +1942,128 @@ fn at_col1(p: &Parser, t: &Token) bool {
     }
 }
 
+/// A resync point of unclosed-brace recovery (D-3150): in a file with more
+/// `{` than `}`, an item start in column 1 ends every brace body still open
+/// (`close_body`), so one missing `}` costs one diagnostic and the items
+/// after it keep their symbols.  A valid program has no surplus, so its
+/// parse never changes.
+fn at_resync(p: &Parser) bool {
+    if p.in_fragment { return false }
+    // The bodies around the innermost one stop at the point it reported.
+    if p.pos == p.resync_reported { return true }
+    if p.brace_surplus == 0 { return false }
+    let t = cur(p)
+    at_col1(p, &t) and at_item_start(p)
+}
+
+/// The first token of a statement, arm or member is next (`entry_head`).
+fn mark_entry(p: &mut Parser) void { p.entry_head = cur(p).span.start }
+
+/// Ends the brace body opened at flat index `open_i` within the entry that
+/// starts at offset `head` (`entry_head` when the body began, restored here):
+/// its `}`, or at a resync point the unclosed-brace error and a zero-width
+/// stand-in after the body's last token.
+fn close_body(p: &mut Parser, open_i: u32, head: u32) PErr!Span {
+    p.entry_head = head
+    if not at_resync(p) {
+        let close = expect_close(p, "}", "")?
+        note_misindented(p, open_i, head, &close)
+        return Ok(close.span)
+    }
+    report_unclosed(p, open_i)?
+    if p.silent == 0 and p.brace_surplus > 0 { p.brace_surplus = p.brace_surplus - 1 }
+    drop_open(p, open_i)
+    Ok(mk_span(p, p.prev_end, p.prev_end))
+}
+
+/// Removes the `{` at flat index `open_i` (and any delimiter opened after it)
+/// from `open_stack`.
+fn drop_open(p: &mut Parser, open_i: u32) void {
+    var k = p.open_stack.len()
+    while k > 0 {
+        k = k - 1
+        if p.open_stack[k] == open_i {
+            p.open_stack.truncate(k)
+            return
+        }
+    }
+}
+
+/// In a file with a brace surplus, records the body opened at `open_i` as the
+/// likely unclosed one when its `}` starts a line at another indentation than
+/// the line of `head` (the statement, arm or member holding the body; the
+/// `{` when NONE): that `}` was probably written for an enclosing body.  A
+/// body closed at the right place forgets such a record inside it.
+fn note_misindented(p: &mut Parser, open_i: u32, head: u32, close: &Token) void {
+    if p.brace_surplus == 0 { return }
+    if p.misindented_open != NONE and p.misindented_open > open_i { p.misindented_open = NONE }
+    let src = p.ds.file_text(p.file)
+    let start = if head != NONE { head } else { tok_at(p, open_i).span.start }
+    let close_col = leading_column(src, close.span.start as usize) ?? return
+    if line_indent(src, start as usize) != close_col {
+        p.misindented_open = open_i
+        p.misindented_close = close.span.start
+    }
+}
+
+/// The column of offset `off` when only blanks precede it on its line.
+fn leading_column(src: []u8, off: usize) ?usize {
+    let start = line_start(src, off)
+    if start +% blank_run(src, start) == off { Some(off -% start) } else { None }
+}
+
+/// The width of the leading blanks of the line holding offset `off`.
+fn line_indent(src: []u8, off: usize) usize { blank_run(src, line_start(src, off)) }
+
+/// The offset where the line holding offset `off` starts.
+fn line_start(src: []u8, off: usize) usize {
+    var i = if off < src.len { off } else { src.len }
+    while i > 0 and src[i - 1] != 10 { i = i - 1 }
+    i
+}
+
+/// The number of spaces and tabs from offset `start` on.
+fn blank_run(src: []u8, start: usize) usize {
+    var end = start
+    while end < src.len and (src[end] == 32 or src[end] == 9) { end = end + 1 }
+    end - start
+}
+
+/// S005 for the unclosed `{` at a resync point, once per point (the
+/// innermost body reports; the bodies around it close silently).  The `{`
+/// blamed is the one whose `}` was misindented (`note_misindented`) inside
+/// the body opened at `open_i`, else that body's own.
+fn report_unclosed(p: &mut Parser, open_i: u32) PErr!void {
+    if p.silent == 0 {
+        if p.resync_reported == p.pos { return Ok() }
+        p.resync_reported = p.pos
+    }
+    let item = cur(p)
+    let stolen = p.misindented_open != NONE and p.misindented_open > open_i
+    let blamed = if stolen { p.misindented_open } else { open_i }
+    let open = tok_at(p, blamed)
+    let (line, col) = p.ds.line_col(p.file, open.span.start)
+    clear(p)
+    m(p, "unclosed `{` opened at ")?
+    mnum(p, 0, line as u64)?
+    m(p, ":")?
+    mnum(p, 0, col as u64)?
+    lab(p, "this `{` has no matching `}`")?
+    add_bytes(&mut p.sb, "the next item starts here, so the block is closed before it")?
+    if stolen {
+        let (close_line, _) = p.ds.line_col(p.file, p.misindented_close)
+        hlp(p, "add the missing `}`; the `}` on line ")?
+        mnum(p, 2, close_line as u64)?
+        hlp(p, " closes this block instead of the one around it")?
+    } else {
+        let (item_line, _) = p.ds.line_col(p.file, item.span.start)
+        hlp(p, "add the missing `}` before line ")?
+        mnum(p, 2, item_line as u64)?
+    }
+    p.misindented_open = NONE
+    emit(p, "S005", open.span, Some(item.span))
+}
+
 /// Skips tokens after a syntax error (`mode`: see `Mode`); delimiters the
 /// failed construct opened (`open_stack[mark:]`) are skipped as balanced
 /// groups.
@@ -1930,6 +2093,7 @@ fn recover(p: &mut Parser, start_pos: u32, mark: u32, mode: Mode) PErr!void {
         let t = cur(p)
         if is_eof(&t) { break }
         let progressed = p.pos > start_pos
+        if progressed and at_resync(p) { break }
         if local.len() == 0 and progressed and t.nl_before {
             if not is_item or at_item_start(p) { break }
         }
@@ -3190,6 +3354,8 @@ fn extern_fn(p: &mut Parser, abi: Text) PErr!NodeId {
 fn parse_block(p: &mut Parser, is_unsafe: bool, is_comptime: bool, start: ?u32) PErr!ExprId {
     enter(p)?
     let depth = p.depth
+    let head = p.entry_head
+    let open_i = p.pos
     let open_tok = expect(p, "{")?
     let st = start ?? open_tok.span.start
     let saved = p.nl_sensitive
@@ -3198,8 +3364,9 @@ fn parse_block(p: &mut Parser, is_unsafe: bool, is_comptime: bool, start: ?u32) 
     p.head_kw = Head.None
     let mark = begin(p)
     var count: u32 = 0
-    while not at(p, "}") and not at_eof(p) {
+    while not at(p, "}") and not at_eof(p) and not at_resync(p) {
         let pt = point(p)
+        mark_entry(p)
         match parse_stmt(p) {
             Ok(s) => {
                 if s is Some(stmt) {
@@ -3210,7 +3377,7 @@ fn parse_block(p: &mut Parser, is_unsafe: bool, is_comptime: bool, start: ?u32) 
             Err(e) => caught(p, pt, e, Mode.Stmt)?,
         }
     }
-    let close = expect_close(p, "}", "")?
+    let close = close_body(p, open_i, head)?
     p.nl_sensitive = saved
     p.head_kw = saved_head
     var tail: ?ExprId = None
@@ -3227,7 +3394,7 @@ fn parse_block(p: &mut Parser, is_unsafe: bool, is_comptime: bool, start: ?u32) 
     node_from(p, st, Kind.Block(ast.Block {
         stmts: stmts,
         tail: tail,
-        end_span: close.span,
+        end_span: close,
         is_unsafe: is_unsafe,
         is_comptime: is_comptime,
         macro_origin: 0,
@@ -4943,12 +5110,15 @@ fn parse_if_chain(
 fn parse_match(p: &mut Parser) PErr!ExprId {
     let start = advance(p)?.span.start  // match
     let scrutinee = parse_head(p, Head.Match)?
+    let head = p.entry_head
+    let open_i = p.pos
     _ = expect(p, "{")?
     let saved = p.nl_sensitive
     p.nl_sensitive = true
     let mark = begin(p)
-    while not at(p, "}") and not at_eof(p) {
+    while not at(p, "}") and not at_eof(p) and not at_resync(p) {
         let pt = point(p)
+        mark_entry(p)
         match parse_arm(p) {
             Ok(arm) => {
                 // charmi0 appends the arm before checking its separator.
@@ -4962,7 +5132,7 @@ fn parse_match(p: &mut Parser) PErr!ExprId {
             Err(e) => caught(p, pt, e, Mode.Arm)?,
         }
     }
-    _ = expect_close(p, "}", "")?
+    _ = close_body(p, open_i, head)?
     let arms = finish(p, mark)?
     p.nl_sensitive = saved
     node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms, origin: 0 }))
@@ -5763,6 +5933,8 @@ fn member_is_enum(k: MemberKind) bool {
 /// The body of a struct/union (fields + decls) or enum (variants + decls):
 /// (fields, variants, decls).
 fn parse_members(p: &mut Parser, kind: MemberKind) PErr!(Range, Range, Range) {
+    let head = p.entry_head
+    let open_i = p.pos
     _ = expect(p, "{")?
     let saved = p.nl_sensitive
     p.nl_sensitive = true
@@ -5770,7 +5942,7 @@ fn parse_members(p: &mut Parser, kind: MemberKind) PErr!(Range, Range, Range) {
     defer fields.deinit()
     var decls = List(NodeId).init(p.ds.alloc())
     defer decls.deinit()
-    if members_loop(p, kind, &mut fields, &mut decls) is Err(e) {
+    if members_loop(p, open_i, head, kind, &mut fields, &mut decls) is Err(e) {
         return Err(e)
     }
     let f = list_range(p, &fields)
@@ -5787,17 +5959,20 @@ fn parse_members(p: &mut Parser, kind: MemberKind) PErr!(Range, Range, Range) {
 
 fn members_loop(
     p: &mut Parser,
+    open_i: u32,
+    head: u32,
     kind: MemberKind,
     fields: &mut List(NodeId),
     decls: &mut List(NodeId),
 ) PErr!void {
-    while not at(p, "}") and not at_eof(p) {
+    while not at(p, "}") and not at_eof(p) and not at_resync(p) {
         let pt = point(p)
+        mark_entry(p)
         if parse_member(p, kind, fields, decls) is Err(e) {
             caught(p, pt, e, Mode.Member)?
         }
     }
-    _ = expect_close(p, "}", "")?
+    _ = close_body(p, open_i, head)?
     Ok()
 }
 

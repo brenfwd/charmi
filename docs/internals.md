@@ -417,7 +417,10 @@ struct-literal vs block and array-literal vs array-type disambiguation;
 `comptime expr` is a comptime `Block`; attributes with no following item go
 to `Module.attrs`; S005 points at the innermost unclosed delimiter. The AST
 never contains error nodes: a failed construct is dropped at the recovery
-point. Debug dump: `charmc check --emit-ast FILE` / `--emit-tokens FILE`.
+point.  In a file with more `{` than `}`, an item start in column 1 closes every open
+block, `match` or member body (`at_resync` / `close_body`, D-3150): one S005 names the unclosed `{` (the one
+whose `}` was misindented, else the innermost) and the later items parse as usual.  Debug dump: `charmc check
+--emit-ast FILE` / `--emit-tokens FILE`.
 
 Phase 4f (D-180, D-181): `Parser.__init__` flattens `group` tokens back
 (`flatten_groups`: the braces and inner tokens, `group_end` / `group_tok`
