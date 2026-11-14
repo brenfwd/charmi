@@ -1,0 +1,98 @@
+// std.pipe (PP8): a user byte layer that cannot be copied (a `linear struct` owning a resource) works in a
+// `pipe.Switch`: the framer reads the length prefix through its `peek_in_place` (a copy would advance or duplicate
+// the owner), and `enable_key` makes both directions from one key.
+// expect-output:
+// wire: 23 81 82 83 21 41
+// back: [abc] [!]
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 64
+}
+const F = Framing { prefix: .U8, max_bytes: None, min: 1, max: 100 }
+
+// A key (linear: it is released, not copied).
+pub const Key = linear struct {
+    pub add: u8,
+
+    pub fn deinit(self: Self) void {
+        let Self { add } = self
+    }
+}
+
+// Adds a number to every byte (a stand-in for a stream cipher), written as one counter per direction.
+pub const Shift = linear struct {
+    pub const LEVEL: pipe.Level = .Bytes
+    pub const NAME: []u8 = "shift"
+    pub const KEY: type = Key
+    pub const NO_INIT: []u8 =
+        "`Shift` needs a key: put it in a `pipe.Switch(Shift)` and `enable_key` it"
+    add: u8,
+
+    pub fn reading(key: &Key) pipe.Reject!Self { Ok(Self { add: key.add }) }
+    pub fn writing(key: &Key) pipe.Reject!Self { Ok(Self { add: key.add }) }
+
+    pub fn decode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
+        for i in 0..buf.len { buf[i] = buf[i] -% self.add }
+        Ok()
+    }
+
+    pub fn encode_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
+        for i in 0..buf.len { buf[i] = buf[i] +% self.add }
+        Ok()
+    }
+
+    // Stateless here, so the peek is the decode.
+    pub fn peek_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void {
+        self.decode_in_place(buf)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Self { add } = self
+    }
+}
+
+const Link = pipe.Stack(
+    struct {
+        pub crypt: pipe.Switch(Shift),
+        pub framing: pipe.Framed(P, F),
+    },
+)
+
+fn run(w: dyn io.Writer) !void {
+    var tx = Link.init(heap.page())
+    defer tx.deinit()
+    var rx = Link.init(heap.page())
+    defer rx.deinit()
+    tx.enable_key(Shift, Key { add: 32 })?
+    rx.enable_key(Shift, Key { add: 32 })?
+    tx.write_frame("abc")?
+    tx.write_frame("!")?
+    fmt("wire:").write_to(w)?
+    for b in tx.output() { fmt(" {:02x}", b).write_to(w)? }
+    fmt("\nback:").write_to(w)?
+    rx.feed(tx.output())?
+    while true {
+        let f = rx.next()? ?? break
+        fmt(" [{}]", f).write_to(w)?
+    }
+    fmt("\n").write_to(w)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}

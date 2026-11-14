@@ -37,5 +37,5 @@ TCP connections are served one at a time to the end of the client's stream.
 * A custom codec has no state: `Ctx` holds only the version, so name *compression on encode* (which needs the names
   already written) is a hand-written `Compressor` outside the codec, called by `msg.write_response`.
 * Bit fields: done (`@wire.bits(n)`, D-2780); `Flags` was a 35-line custom codec with shifts and masks.
-* std.wire and std.pipe both have an `Error.Truncated`, so a function that meets both cannot use an inferred `!T`;
+* std.wire and std.pipe are two error types (`wire.Error`, `pipe.Error`), so a function that meets both cannot use an inferred `!T`;
   each demo wraps them in a small enum with `@from` (`DemoError`, `ServeError`).
