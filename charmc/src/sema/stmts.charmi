@@ -1037,6 +1037,14 @@ pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.L
             return mk_let(ck, s_span, pat, c)
         }
         init = rc.materialize(ck, bc, init, None)?
+    } else if ann.is_none() and hint is Some(st) {
+        init = matching.check_expr(ck, bc, l.value, hint)?
+        init = rc.use_value_as(ck, bc, init, hint)?
+        let vty = trycoalesce.hty_of(ck, init)
+        if refers_to(ck, vty, st) {
+            return check_let_through_ref(ck, bc, s_span, p_span, l, init)
+        }
+        init = rc.coerce(ck, bc, init, Some(st))?  // as `let_init` with the pattern's struct for a hint
     } else {
         init = let_init(ck, bc, l.value, ann, hint)?
     }
@@ -1071,7 +1079,67 @@ fn check_let_else(
         let tsp = expr.node_span(ck, t)
         ann = Some(expr.runtime_type(ck, bc, et, tsp, "a `let` binding", false)?)
     }
-    var init = matching.check_let_else(ck, bc, m, ann, names)?
+    let init = matching.check_let_else(ck, bc, m, ann, names)?
+    bind_let_names(ck, bc, s_span, p_span, l, init, names)
+}
+
+/// Whether `ty` is a reference (or a reference to one, ..) to the struct `st`.
+fn refers_to(ck: &Checker, ty: TypeId, st: TypeId) bool {
+    var cur = ty
+    var refs: u32 = 0
+    loop {
+        let Ty.Ref(r) = ck.ts.kind(cur) else { break }
+        cur = r.to
+        refs = refs +% 1
+    }
+    refs > 0 and cur == st
+}
+
+/// `let S { a, b } = r` with `r: &S` or `&mut S` (D-2741): checked as the one-arm `match r { S { a, b } => (a, b) }`,
+/// whose parts bind `&` or `&mut` as in a `match` arm (per-field binding modes, D-2740), the names bound again in the
+/// enclosing scope as for a `let .. else` (D-1640).
+fn check_let_through_ref(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s_span: Span,
+    p_span: Span,
+    l: ast.Let,
+    scrut: HId,
+) Abort!HStmtId {
+    let hole = ck.ast.add(p_span, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: None,
+        end_span: p_span,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))?
+    let arm = ck.ast.add(p_span, Kind.MatchArm(ast.MatchArm { pattern: l.pattern, body: hole }))?
+    let mark = ck.ast.begin()
+    ck.ast.push_id(arm)?
+    let arms = ck.ast.finish(mark)?
+    let m = ck.ast.add(s_span, Kind.Match(ast.Match { scrutinee: l.value, arms: arms, origin: 3 }))?
+    var names = List(body.PatEntry).init(ck.alloc)
+    let init = matching.check_let_through_ref(ck, bc, m, scrut, &mut names)
+    let r = if init is Ok(i) { bind_let_names(ck, bc, s_span, p_span, l, i, &mut names) } else { Err(Abort.Internal) }
+    names.deinit()
+    init?
+    r
+}
+
+/// The `let` of a `let .. else` or of a `let` through a reference: `init` is the `match` whose pattern arm's value is
+/// the tuple of `names`, bound again here.
+fn bind_let_names(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s_span: Span,
+    p_span: Span,
+    l: ast.Let,
+    init0: HId,
+    names: &mut List(body.PatEntry),
+) Abort!HStmtId {
+    var init = init0
     let ity = trycoalesce.hty_of(ck, init)
     if core.is_err(ity) or core.is_never(ity) {
         pattern.bind_error_names(ck, bc, l.pattern)?
@@ -1600,7 +1668,7 @@ pub fn mk_ast_let(
     ty: ?ast.NodeId,
     value: ast.NodeId,
 ) Abort!ast.NodeId {
-    let pat = ck.ast.add(name_span, ast.Kind.BindPat(ast.BindPat { name: name, hygiene: hygiene }))?
+    let pat = ck.ast.add(name_span, ast.Kind.BindPat(ast.BindPat { name: name, hygiene: hygiene, mutable: false }))?
     ck.ast.add(sp, ast.Kind.Let(ast.Let {
         pattern: pat,
         ty: ty,

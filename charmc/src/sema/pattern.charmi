@@ -24,6 +24,7 @@ import ids.TypeId
 import resolve
 import sema.body.BodyChecker
 import sema.body.PatEntry
+import sema.body.ReadOnlyBind
 import sema.calls
 import sema.coerce
 import sema.constrained
@@ -353,10 +354,15 @@ pub fn check_bind_pat(
     var nb = List(u8).init(ck.alloc)
     errdefer nb.deinit()
     nb.extend_from_slice(ck.ast.name(name))?
-    let found = bare_name_item(ck, bc, name, b.hygiene, sp, ty, mode, nb.as_slice())
+    // `var x` always binds a new name (D-2743).
+    var found: Abort!?PatId = Ok(None)
+    if not b.mutable { found = bare_name_item(ck, bc, name, b.hygiene, sp, ty, mode, nb.as_slice()) }
     nb.deinit()
     if found? is Some(p) {
         return Ok(p)
+    }
+    if b.mutable and not (mode is Mode.Value) {
+        var_through_ref(ck, sp, name, mode)?
     }
     let is_user_enum = match ck.ts.enum_of(ty) {
         Some(e) => match e.builtin {
@@ -390,38 +396,29 @@ pub fn check_bind_pat(
         let local = pattern_local(ck, bc, name, ERR, sp, b.hygiene)?
         return ps.add_pat(ck, sp, ERR, HPatKind.Bind(hir.HPatBind { local: local }))
     }
-    if mode is Mode.Mut and bc.v.pat_readonly is Some(owner) {
-        state.say(ck, "cannot bind `")?
-        state.say_sym(ck, name)?
-        state.say(ck, "` as `&mut`: it is part of a field of the linear type `")?
-        state.say_ty(ck, owner)?
-        state.say(ck, "`, read-only outside its module")?
-        let m = state.take(ck)?
-        let l = ck.ds.text("would borrow the field mutably")?
-        let h = match visibility.pub_mut_help(ck, owner, bc.v.pat_readonly_field)? {
-            Some(pm) => {
-                state.say(ck, "match through a shared reference (`match &x`) to read it, or ")?
-                state.say_text(ck, pm)?
-                state.take(ck)?
-            },
-            None => {
-                state.say(
-                    ck,
-                    "match through a shared reference (`match &x`) to read it; only the module that defines `",
-                )?
-                state.say_ty(ck, owner)?
-                state.say(
-                    ck,
-                    "` can change its fields, so call one of its `&mut self` methods instead (decisions D-086)",
-                )?
-                state.take(ck)?
-            },
-        }
-        ps.error(ck, "T006", m, sp, l, Some(h))?
-    }
     let bt = binding_type(ck, ty, mode)?
     let local = pattern_local(ck, bc, name, bt, sp, b.hygiene)?
+    if b.mutable and ck.hir.local_mut(local) is Some(l) {
+        l.mutable = true
+    }
     ps.add_pat(ck, sp, ty, HPatKind.Bind(hir.HPatBind { local: local }))
+}
+
+/// T016: `var x` in a pattern matched through a reference, where `x` would be a reference to the part (D-2743).
+fn var_through_ref(ck: &mut Checker, sp: Span, name: ast.Sym, mode: Mode) Abort!void {
+    state.say(ck, "`var ")?
+    state.say_sym(ck, name)?
+    state.say(ck, "` binds a copy of the part, but this pattern matches through a reference")?
+    let m = state.take(ck)?
+    let l = ck.ds.text("would bind a reference")?
+    let h = ck.ds.text(
+        if mode is Mode.Mut {
+            "drop the `var`: `x` is a `&mut` to the part, so `*x = ..` changes it in place (decisions D-2743)"
+        } else {
+            "drop the `var` and copy the part in the arm (`var y = *x`), or match the value itself (decisions D-2743)"
+        },
+    )?
+    ps.error(ck, "T016", m, sp, l, Some(h))
 }
 
 fn put_bound(ck: &mut Checker, v: Bound) Abort!void {
@@ -1324,19 +1321,17 @@ pub fn check_struct_pattern(
         if r.is_err() { break }
         i = i +% 1
     }
-    let saved_readonly = bc.v.pat_readonly
-    let saved_field = bc.v.pat_readonly_field
     if r.is_ok() {
         let foreign = match mode {
             Mode.Mut => methods.foreign_linear_struct(ck, stt),
             _ => Ok(false),
         }
-        // Its fields are read-only here (D-086), except `pub mut` ones (D-1690).
-        if foreign is Err(e) { r = Err(e) }
-        let ro: ?TypeId = if foreign is Ok(true) { Some(stt) } else { None }
-        if r.is_ok() { r = struct_fields(ck, bc, sp_node.fields, stt, mode, ro, &mut fields) }
-        bc.v.pat_readonly = saved_readonly
-        bc.v.pat_readonly_field = saved_field
+        // Its fields are read-only here (D-086), except `pub mut` ones (D-1690): those bind `&mut`, the others `&`
+        // (per-field binding modes, D-2740).
+        match foreign {
+            Ok(ro) => { r = struct_fields(ck, bc, sp_node.fields, stt, mode, ro, &mut fields) },
+            Err(e) => { r = Err(e) },
+        }
     }
     var out = List(PatId).init(ck.alloc)
     if r.is_ok() { r = struct_out(ck, sp, stt, fields.as_slice(), &mut out) }
@@ -1376,11 +1371,9 @@ fn struct_fields(
     fps: ast.Range,
     stt: TypeId,
     mode: Mode,
-    ro: ?TypeId,
+    read_only: bool,
     fields: &mut List(?PatId),
 ) Abort!void {
-    let outer = bc.v.pat_readonly
-    let outer_field = bc.v.pat_readonly_field
     var j: u32 = 0
     while j < fps.len {
         let fp_node = *ck.ast.list(fps).get(j as usize)?
@@ -1419,14 +1412,19 @@ fn struct_fields(
             continue
         }
         let fty = ck.ts.field_ty(stt, idx)
-        if ro.is_some() and not visibility.field_writable(ck, stt, idx) {
-            bc.v.pat_readonly = ro
-            bc.v.pat_readonly_field = idx
-        } else {
-            bc.v.pat_readonly = outer
-            bc.v.pat_readonly_field = outer_field
+        // A field this module may not write is bound `&`, not `&mut` (D-2740): the bindings of one pattern are
+        // disjoint parts, so a `&` and a `&mut` from it never alias.
+        let ro_field = read_only and not visibility.field_writable(ck, stt, idx)
+        let first_entry = bc.pat_entries.len()
+        let h = check_pat(ck, bc, fp.pattern, fty, if ro_field { Mode.Ref } else { mode })?
+        if ro_field {
+            var k = first_entry
+            while k < bc.pat_entries.len() {
+                let pe = *bc.pat_entries.get(k)?
+                bc.read_only_binds.push(ReadOnlyBind { local: pe.local, owner: stt, field: idx })?
+                k = k +% 1
+            }
         }
-        let h = check_pat(ck, bc, fp.pattern, fty, mode)?
         if fields.get_mut(idx as usize) is Some(slot) {
             *slot = Some(h)
         }
