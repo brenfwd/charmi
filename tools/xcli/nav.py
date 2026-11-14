@@ -137,9 +137,12 @@ AT_RANGE_CAP = 200
 
 def print_range_at(path: str, first: int, last: int) -> bool:
     """Lines FIRST..LAST (the first AT_RANGE_CAP, then the outline of the declarations in the rest and a pointer).
-    False, after an error line naming the target, when the range is bad."""
+    An end past the last line is clamped to it (the header shows the real range).  False, after an error line naming
+    the target, when the range is bad: FIRST past the end, or LAST before FIRST."""
     lines = read_lines(path)
     rel = os.path.relpath(path, ROOT)
+    if first <= len(lines) <= last:
+        last = len(lines)
     if first < 1 or last < first or last > len(lines):
         print(f"x at: bad range {rel}:{first}-{last} ({rel} has {len(lines)} lines)")
         return False
