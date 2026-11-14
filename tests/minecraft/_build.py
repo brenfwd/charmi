@@ -19,6 +19,7 @@ import fcntl
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -154,6 +155,21 @@ def bot_binary():
     return _BOT_BINARY
 
 
+def _child_setup(preexec):
+    """The server starts with the stop signals at their default actions: a
+    background job of a non-interactive shell (ci.sh's stages) inherits
+    SIGINT ignored, and std.os.signal keeps an ignored signal ignored
+    (D-2643), so Ctrl-C would never reach it.  Then `preexec`, if any."""
+
+    def run():
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_DFL)
+        if preexec is not None:
+            preexec()
+
+    return run
+
+
 class Server:
     """The server on a free port: `port`; `stop()` / `eof()` end it and
     return (exit status, stdout, stderr).  Without a `--world` argument it
@@ -169,7 +185,7 @@ class Server:
         self.world = args[args.index("--world") + 1]
         self.proc = subprocess.Popen([binary_path or binary(), "--port", "0"] + args, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     preexec_fn=preexec)
+                                     preexec_fn=_child_setup(preexec))
         line = self.proc.stdout.readline()
         if not line.startswith("listening on "):
             self.proc.kill()
