@@ -88,9 +88,13 @@ COMMANDS = (
     Command("d", "d D-1479 [...] | -k PAT", "Print decisions by number, or search decision titles", NAV, "docs"),
     Command("doc", "doc NAME [heading... | -k REGEX]", "One section of docs/NAME.md (spec, internals, std, ...); no heading lists them",
             NAV, "docs"),
-    Command("grep", "grep [-i] [-F] [-w] [-l|-c] [-m N] [-k PAT] [--include GLOB] [--exclude GLOB] REGEX [paths...]",
+    Command("grep", "grep [-i] [-F] [-w] [-l|-c] [-m N] [-k PAT] [--at [N]] [--include GLOB] [--exclude GLOB] REGEX|-e RE [-e RE...] [paths...]",
             "Regex search grouped by file, each hit with its declaration, capped at ~60 hits; -l/-c (exclusive) list "
-            "files, most hits first; -k keeps hits whose line or declaration matches PAT", NAV, "nav"),
+            "files, most hits first; -k keeps hits whose line or declaration matches PAT; --at [N]: then the first N (3) declarations "
+            "hit; -e repeated: one block per pattern; no match: closest names", NAV, "nav"),
+    Command("find", "find NAME [NAME...] [paths...]",
+            "Per name in one call: definition range + signature/doc (declaration text without a compiler) + uses "
+            "grouped by declaration (max 20)", NAV, "nav"),
     Command("changed", "changed [BASE]",
             "Files changed since BASE (default: merge-base with origin/master): +/- and declarations", NAV, "nav"),
     Command("sub", "sub [-a] FILE OLD NEW [...]",
