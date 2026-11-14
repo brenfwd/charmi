@@ -112,6 +112,38 @@ class SubTests(unittest.TestCase):
         p = self.write("a.txt", b"a\n")
         self.assertEqual(self.sub([p, "a"])[0], 1)
 
+    def test_same_file_twice_keeps_both_edits(self):
+        p = self.write("a.txt", b"a\nb\n")
+        self.assertEqual(self.sub(["-f", p, "a", "A", "-f", p, "b", "B"])[0], 0)
+        self.assertEqual(self.read(p), b"A\nB\n")
+
+    def test_dangling_old_before_f_is_an_error(self):
+        a, b = self.write("a.txt", b"a\n"), self.write("b.txt", b"b\n")
+        self.assertEqual(self.sub(["-f", a, "a", "-f", b, "b", "B"])[0], 1)
+        self.assertEqual((self.read(a), self.read(b)), (b"a\n", b"b\n"))
+
+    def test_double_dash_makes_flags_text(self):
+        p = self.write("a.sh", b"run -a -f\n")
+        self.assertEqual(self.sub([p, "--", "-a", "--all", "-f", "-g"])[0], 0)
+        self.assertEqual(self.read(p), b"run --all -g\n")
+
+    def test_symlink_is_edited_through(self):
+        p = self.write("real.txt", b"a\n")
+        link = os.path.join(self.tmp.name, "link.txt")
+        os.symlink(p, link)
+        self.assertEqual(self.sub([link, "a", "b"])[0], 0)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(self.read(p), b"b\n")
+
+    def test_form_feed_in_a_block_is_kept(self):
+        p = self.write("a.txt", b"x\x0cy\n")
+        self.assertEqual(self.sub([p], "<<<<<<<\nx\x0cy\n=======\nz\n>>>>>>>\n")[0], 0)
+        self.assertEqual(self.read(p), b"z\n")
+
+    def test_binary_file_is_an_error_not_a_traceback(self):
+        p = self.write("a.bin", b"\xff\xfe")
+        self.assertEqual(self.sub([p, "a", "b"])[0], 1)
+
     def test_file_mode_is_kept(self):
         p = self.write("run.sh", b"a\n")
         os.chmod(p, 0o755)

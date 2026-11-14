@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 OPEN, SEP, CLOSE = "<<<<<<<", "=======", ">>>>>>>"
-USAGE = ("usage: ./x sub [-a] FILE OLD NEW [OLD NEW ...]\n"
+USAGE = ("usage: ./x sub [-a] FILE [--] OLD NEW [OLD NEW ...]   (after --, -a and -f are text)\n"
          "       ./x sub [-a] -f FILE [OLD NEW ...] [-f FILE2 ...]   (a file without pairs reads blocks from stdin)\n"
          "       blocks on stdin:  <<<<<<< / old lines / ======= / new lines / >>>>>>>")
 
@@ -30,12 +30,17 @@ def parse_args(argv: list[str]) -> tuple[bool, list[Target]]:
     targets: list[Target] = []
     explicit = False  # -f given: every file is named by -f
     words: list[str] = []
+    literal = False  # after `--`, -a and -f are text
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg == "-a" and not words:
+        if arg == "--" and not literal:
+            literal = True
+        elif arg == "-a" and not literal and not words and not (targets and not explicit):
             every = True
-        elif arg == "-f":
+        elif arg == "-f" and not literal:
+            if words:
+                raise SubError(f"odd number of OLD/NEW arguments (no NEW for {words[0]!r})")
             explicit = True
             i += 1
             if i >= len(argv):
@@ -64,18 +69,18 @@ def parse_blocks(text: str) -> list[tuple[str, str]]:
     old: list[str] = []
     new: list[str] = []
     state = None  # None, "old" or "new"
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.replace("\r\n", "\n").removesuffix("\n").split("\n"), 1):
         if state is None:
             if line.strip() == OPEN:
                 state, old, new = "old", [], []
             elif line.strip():
                 raise SubError(f"stdin line {n}: expected {OPEN}, got {line!r}")
         elif state == "old":
-            if line == SEP:
+            if line.strip() == SEP:
                 state = "new"
             else:
                 old.append(line)
-        elif line == CLOSE:
+        elif line.strip() == CLOSE:
             pairs.append(("\n".join(old), "\n".join(new)))
             state = None
         else:
@@ -146,18 +151,28 @@ def run(argv: list[str], stdin) -> list[str]:
     if len(bare) > 1:
         raise SubError("more than one file without OLD NEW pairs (stdin blocks go to one file)")
     if bare:
+        if stdin.isatty():
+            raise SubError(f"{bare[0].path}: no OLD NEW pairs, and stdin is a terminal (blocks are read from stdin)")
         bare[0].pairs = parse_blocks(stdin.read())
-    results = []
+    merged: dict[str, Target] = {}  # one entry per real file: the same file named twice gets both lists of pairs
     for t in targets:
+        merged.setdefault(os.path.realpath(t.path), Target(t.path)).pairs += t.pairs
+    results = []
+    for real, t in merged.items():
         try:
-            with open(t.path, encoding="utf-8", newline="") as f:
+            with open(real, encoding="utf-8", newline="") as f:
                 text = f.read()
         except OSError as e:
             raise SubError(f"{t.path}: {e.strerror}")
-        results.append((t, *apply_pairs(t, text, every)))
+        except UnicodeDecodeError:
+            raise SubError(f"{t.path}: not UTF-8 text")
+        results.append((real, *apply_pairs(t, text, every)))
     report = []
-    for t, text, lines in results:
-        write_atomic(t.path, text)
+    for real, text, lines in results:
+        try:
+            write_atomic(real, text)
+        except OSError as e:
+            raise SubError(f"{real}: write failed: {e.strerror} (files written before it keep their edits)")
         report += lines
     return report
 
@@ -171,7 +186,8 @@ def main(cmd: str, argv: list[str]) -> int:
     except SubError as e:
         print(f"x sub: {e}\nnothing written", file=sys.stderr)
         return 1
-    print("\n".join(report))
+    if report:
+        print("\n".join(report))
     return 0
 
 
