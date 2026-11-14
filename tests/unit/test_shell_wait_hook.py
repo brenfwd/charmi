@@ -96,6 +96,18 @@ class WaitHookTest(unittest.TestCase):
         self.assertIn('"deny"', self.run_main(loop)[1])
         self.assertIn("run_in_background set", self.run_main(loop)[1])
 
+    def test_a_monitor_call_may_wait(self):
+        # What the harness sends for the Monitor tool (seen 2026-11-14): the tool name Bash, Monitor's input.
+        payload = {"tool_name": "Bash", "tool_input": {
+            "command": "while kill -0 2733304 2>/dev/null; do sleep 2; done; echo dev build finished",
+            "description": "pkgcmd dev build finishing", "timeout_ms": 900000}}
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), mock.patch.object(sys, "stdout", out):
+            self.assertEqual(hook.main(), 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertFalse(hook.holds_the_turn({"command": "x", "persistent": True}))
+        self.assertTrue(hook.holds_the_turn({"command": "x", "timeout": 600000}))
+
     def test_main_modes_other_tools_and_plain_commands(self):
         self.assertEqual(self.run_main("ls -la"), (0, ""))
         self.assertEqual(self.run_main("sleep 60", mode="off"), (0, ""))
