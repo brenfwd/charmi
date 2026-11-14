@@ -6,8 +6,11 @@ Fill in the angle brackets; delete lines that do not apply. Keep it under 25 lin
 You own <lane>: docs/checklists/<file> items <N..M>.  <One sentence: what is true when you are done.>
 
 Worktree <path>, branch <lane>, base origin/master <sha>.
-Skills: charmi-nav (find code/docs: do not page through files), charmi-inner-loop (./x q check|dev|test),
-charmi-land (pre-gate checks, STATE.md, report)<, charmi-language-feature><, charmi-seed>.
+Skills: charmi-nav, charmi-inner-loop, charmi-land<, charmi-language-feature><, charmi-seed> (read each SKILL.md if
+your harness does not load it).
+Tools (CLAUDE.md table): first call `./x st; ./x todo <checklist>`.  Find with `./x sym|uses|outline|map|doc|d`,
+then read a line range; never grep -rn, cat, or page with sed/head/tail.  Build/test/probe only as `./x q check|dev|
+test <mods>`, `./x q -- <cmd>`, `./x try`; grep build/q/*.log, never re-run for more output.
 Reserved error codes: <codes>.  Decisions: ./x decision new <slug> "Title".
 Start at: <file:line or ./x sym NAME -- only if you already know>.
 Known traps / ruled out: <...>.
@@ -20,7 +23,7 @@ Report once, 25 lines at most: per-item status with evidence, branch+sha, GATE_T
 
 ```
 <Question, in one sentence.>  Scope: <paths or log directory>.
-Use ./x map | outline | sym | doc | d | why; do not read whole files or logs.
+Use ./x sym | uses | outline | map | doc | d | why, then read a line range; no grep -rn, cat, or sed/head/tail paging.
 Answer in at most <10> lines: <the exact shape: file:line list / failing test name + first error line / findings
 as file:line -- defect -- scenario>.  No edits, no builds.
 ```

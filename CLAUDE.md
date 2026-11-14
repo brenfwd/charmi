@@ -24,16 +24,21 @@ harness does not load skills by itself, read the file.
 An agent's cost is turns x context size: every turn re-reads the whole conversation (measured: 97% of input
 tokens are re-reads).
 
-- **Start with one call**: `./x st; ./x todo <slice>` (lane state and the open checklist items), not `git status`,
-  `git log`, `date` and the whole checklist.  Half of a typical agent's tool output came before its first edit.
-- **Locate, then read a range.**  `./x map`, `./x outline FILE`, `./x sym NAME`, `./x uses NAME`,
-  `./x doc NAME [heading]`, `./x d D-NNNN`.  Never `cat` or page through a whole source file, doc, checklist or
-  log; never read `docs/decisions.md` (2 MB) directly.
-- **Quiet commands.**  Anything that can print more than ~40 lines runs as `./x q <x-subcommand...>` or
-  `./x q -- <command>`: full output in `build/q/*.log`, only status and failure lines printed.  Never re-run a
-  command to see another part of its output; grep the log.
-- **Probes and edits.**  A small test program is `./x try` (file or stdin), not a scratch file plus a hand-written
-  `systemd-run ... timeout ... charmc run`.  Edit with the edit tool, not `python3 - <<EOF ... replace` or `sed -i`.
+**Use `./x`, not raw shell, for each of these** (it handles Charmi, Python, TypeScript, shell and Markdown):
+
+| Instead of | Run |
+|---|---|
+| `git status`, `git log`, `git branch`, `date`, reading the whole checklist | `./x st; ./x todo <slice or checklist path>` (your first call) |
+| `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME` (definition + body), `./x uses NAME [paths]` (uses + enclosing decl) |
+| `cat FILE`, paging with `sed -n`, `head`, `tail` | `./x outline FILE [-k PAT]` or `./x map DIR -k PAT`, then read that line range only |
+| reading `docs/spec.md`, `docs/internals.md`, `docs/decisions.md` (2 MB) | `./x doc spec <heading>`, `./x d D-NNNN`, `./x d -k PAT` |
+| a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>`; grep `build/q/*.log` |
+| a scratch file plus a hand-written `systemd-run ... charmc run` | `./x try [run\|check\|test] [FILE]` (or stdin) |
+| `sed -i`, `python3 - <<EOF ... replace` | the edit tool |
+| reading a gate log | `./x why <lane>` |
+
+- **The first row is your first call**: half of a typical agent's tool output came before its first edit.
+- **Never re-run a command to see another part of its output**; grep its log.
 - **Fewer turns.**  Batch independent commands and lookups into one call; chain dependent steps with `&&`.
 - **Small contexts.**  Stay under ~200k tokens of context: generations above that were 68% of all Claude Code
   input.  Do not grow into a 1M window; hand off.
