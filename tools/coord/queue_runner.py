@@ -232,6 +232,7 @@ class Steps:
         branch has nothing to watch, so this daemon looks every FIX_POLL seconds; agents use `./x wait` on the
         queue's log instead.)"""
         self.sh("git", "push", "-q", "-f", "origin", f"{red}:refs/heads/{QUEUE_LANE}", timeout=300)
+        take_nofix()  # a request left from an earlier red batch is not about this one
         deadline = time.monotonic() + FIX_WAIT
         while time.monotonic() < deadline:
             time.sleep(FIX_POLL)
