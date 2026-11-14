@@ -80,6 +80,7 @@ existed may need the user to open `/hooks` once.
 |---|---|---|---|
 | `no_shell_edits.py` | refuses `sed -i`, `perl -i`, inline python that writes a repo file; names `./x sub` / `./x py` | `# x-ok: reason` in the command; `CHARMI_SHELL_EDIT_HOOK=warn\|off` | `charmi-shell-edit-hook.log` |
 | `no_shell_waits.py` | refuses foreground wait loops and sleeps of 10 s or more; background calls and Monitor pass | `# wait-ok: reason`; `CHARMI_SHELL_WAIT_HOOK=warn\|off` | `charmi-shell-wait-hook.log` |
+| `use_x.py` | refuses a hand-run `charmc test` on a charmc source (names `./x q test`); advice only for raw `sed -n`, `grep -rn`, `cat` of docs, a hand-run compiler | `# x-ok: reason`; `CHARMI_USE_X_HOOK=off` | `charmi-use-x.log` |
 | `batch_lookups.py` | never blocks: one line of advice after the 3rd and the 8th lookup in a row | `CHARMI_LOOKUP_NUDGE=off` | `charmi-lookup-nudge.log` |
 
 At each health check read the first two logs: a marker use is a missing `./x` feature (give it to a tooling lane);

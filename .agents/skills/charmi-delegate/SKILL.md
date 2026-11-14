@@ -49,4 +49,5 @@ slower per turn than Hydrogen and Flash: escalate to them, do not default to the
 
 One report, once, 25 lines at most: per-item status with evidence, branch and sha, `GATE_TESTS`, bugs found and
 fixed, what is left (also in `scratch/STATE.md`).  An agent that ends its turn to wait for its own background job
-has not reported; it continues when woken.
+has not reported; it continues when woken, and hands back only after its last job has finished and been read.  A
+report that arrives twice, or says "incomplete, still running", is a brief problem: say so in the next brief.

@@ -10,7 +10,8 @@ Worktree <path>, branch <lane>, base origin/master <sha>.
 Skills: charmi-nav, charmi-inner-loop, charmi-land<, charmi-language-feature><, charmi-seed> (read each SKILL.md if
 your harness does not load it).  First call: `./x st; ./x todo <checklist> -k <lane>`.  Then name everything you
 need and look it up in ONE call (`./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`).
-Reserved error codes: <codes>.  Decisions: ./x decision new <slug> "Title".
+Reserved error codes: <codes>.  Decisions: ./x decision new <slug> "Title"; decide open design questions yourself and
+record them.  A deferred item names its blocking slice or an L size; "needs a decision" is not a reason.
 Start at: <file:line or ./x find NAME -- only if you already know>.
 Known traps / ruled out: <...>.
 Budget: 2 h wall time, ~100 turns.  If you run out: commit, push, scratch/STATE.md, report.

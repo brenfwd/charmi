@@ -68,7 +68,9 @@ EOF
   outside files are not covered.
 - Foreground waits: a loop that sleeps, a `sleep` of 10 s or more.  Background calls and the Monitor tool pass; a
   pause under 10 s to let a process settle is fine.
-- After three lookups in a row: one line of advice, no refusal.
+- A hand-run `charmc test charmc/src/X.charmi` (it cannot link LLVM): `./x q test charmc/src/X.charmi`.
+- Advice only, no refusal: after three lookups in a row, and once for raw `sed -n`, `grep -rn`, `cat` of a doc or
+  a hand-run compiler where `./x at`, `./x grep`, `./x doc` or `./x try` does it.
 
 Each refusal names the replacement.  When the tools really cannot do it, add `# x-ok: <reason>` (edits) or
 `# wait-ok: <reason>` (waits) to the command and say so in your report: it is logged and becomes a tool fix.
