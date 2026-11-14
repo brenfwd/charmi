@@ -438,6 +438,13 @@ class CtxTest(unittest.TestCase):
         self.assertIn("same as in alpha", out)
         self.assertIn("AssertionError: gamma only", out)
 
+    def test_why_keeps_the_summary_table_out_of_the_last_stage_and_reads_suffixed_rows(self):
+        os.makedirs(os.path.join(self.root, "lane"))
+        self.write("lane/g.log", "==== ci.sh: only (3 s, exit 1) ====\nFAIL: test_x (m.C)\nboom\n\nci.sh stage  result  seconds\n"
+                   "  only        FAIL    3 host1\n  fine        PASS    ?\n")
+        out = self.run_ctx("why", os.path.join(self.root, "lane"))[1]
+        self.assertIn("-- only (lines 1-4)", out)
+
     def test_why_stage_prints_one_stage_and_k_selects_blocks(self):
         out = self.why_gate_log("--stage", "gamma")
         self.assertIn("-- gamma (lines 7-9)", out)

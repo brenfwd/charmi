@@ -27,7 +27,8 @@ WHY_BLOCK_LINES = 20
 # Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmc diagnostic,
 # or a Python traceback.
 FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Traceback ")
-UNITTEST_HEADER = re.compile(r"^\s*(?:ERROR|FAIL): ")  # indented when a test run is nested in another
+UNITTEST_HEADER = re.compile(r"^(?:ERROR|FAIL): ")
+NESTED_HEADER = re.compile(r"^\s*(?:ERROR|FAIL): \w+ \(")  # a test run nested in another (a ci.sh stage)
 BLOCK_END = re.compile(r"^={20,}$|^==== ci\.sh: ")  # a unittest separator or the next ci.sh stage
 
 
@@ -62,14 +63,15 @@ def failure_block(lines: list[str], start: int, limit: int = Q_BLOCK) -> list[st
     return block
 
 
-def failure_starts(lines: list[str], count: int) -> list[int]:
+def failure_starts(lines: list[str], count: int, nested: bool = False) -> list[int]:
     """Indices of the first COUNT distinct failure headers (numbers folded together): `ERROR:`/`FAIL:` lines, else
     `error[...]` lines and tracebacks (a real test failure beats a traceback a passing test printed)."""
-    for header in (UNITTEST_HEADER, FAILURE_START):
+    unittest_header = NESTED_HEADER if nested else UNITTEST_HEADER
+    for header in (unittest_header, FAILURE_START):
         starts: list[int] = []
         seen: set[str] = set()
         for i, line in enumerate(lines):
-            key = line if header is UNITTEST_HEADER else re.sub(r"\d+", "N", line)  # test names are unique
+            key = line if header is unittest_header else re.sub(r"\d+", "N", line)  # test names are unique
             if header.search(line) and key not in seen:
                 seen.add(key)
                 starts.append(i)
@@ -81,9 +83,9 @@ def failure_starts(lines: list[str], count: int) -> list[int]:
 
 
 def print_failure_blocks(lines: list[str], count: int, limit: int = Q_BLOCK, label: str = "failure",
-                         first_line: int = 1) -> None:
+                         first_line: int = 1, nested: bool = False) -> None:
     """The block (header through the assertion message) of each of the first COUNT distinct failures."""
-    for n in failure_starts(lines, count):
+    for n in failure_starts(lines, count, nested):
         print(f"-- {label} (line {n + first_line})")
         print("\n".join(clip(row) for row in failure_block(lines, n, limit)))
 
@@ -181,7 +183,8 @@ STAGE_ROW = re.compile(r"^  \S.*\s(PASS|FAIL|SKIP|WARN)\b")
 
 
 STAGE_HEADER = re.compile(r"^==== ci\.sh: (.+) \((\d+) s, exit (\d+)\) ====$")
-STAGE_RESULT = re.compile(r"^  (\S.*?)\s+(PASS|FAIL|SKIP|WARN)\s+\d+\s*$")
+STAGE_RESULT = re.compile(r"^  (\S.*?)\s+(PASS|FAIL|SKIP|WARN)\b")
+STAGE_SUMMARY = re.compile(r"^ci\.sh stage ")
 STAGE_OTHER_FAILURES = 8  # distinct failure lines printed after a stage's first failure block
 STAGE_DUMP_LINES = 200  # `./x why --stage`: lines printed of one stage
 
@@ -202,21 +205,20 @@ class Stage:
 def split_stages(lines: list[str]) -> list[Stage]:
     """The stage sections of a ci.sh log: from each header to the line before the next (the last runs to the end)."""
     heads = [(i, m) for i, line in enumerate(lines) if (m := STAGE_HEADER.match(line))]
-    return [Stage(m.group(1), i + 1, heads[k + 1][0] if k + 1 < len(heads) else len(lines), int(m.group(3)))
+    end = next((i for i, line in enumerate(lines) if STAGE_SUMMARY.match(line)), len(lines))  # the result table
+    return [Stage(m.group(1), i + 1, heads[k + 1][0] if k + 1 < len(heads) else end, int(m.group(3)))
             for k, (i, m) in enumerate(heads)]
 
 
 def failed_stages(lines: list[str], stages: list[Stage]) -> list[Stage]:
     """The stages whose summary row is not PASS/SKIP; without a summary, those whose header says a non-zero exit."""
     rows = {m.group(1): m.group(2) for line in lines if (m := STAGE_RESULT.match(line))}
-    if rows:
-        return [s for s in stages if rows.get(s.name, "PASS") not in ("PASS", "SKIP")]
-    return [s for s in stages if s.code != 0]
+    return [s for s in stages if s.code != 0 or rows.get(s.name) in ("FAIL", "WARN")]
 
 
 def first_failure_key(rows: list[str]) -> str | None:
     """The first failure's header line with numbers folded, or None when the section has no failure header."""
-    starts = failure_starts(rows, 1)
+    starts = failure_starts(rows, 1, nested=True)
     return re.sub(r"\d+", "N", rows[starts[0]]) if starts else None
 
 
@@ -240,8 +242,8 @@ def print_stage_failures(lines: list[str], stages: list[Stage], path: str) -> No
         if key is None:
             pass
         elif owner[key] is s:
-            print_failure_blocks(rows, 1, WHY_BLOCK_LINES, "first failure", s.first)
-            start = failure_starts(rows, 1)[0]
+            print_failure_blocks(rows, 1, WHY_BLOCK_LINES, "first failure", s.first, nested=True)
+            start = failure_starts(rows, 1, nested=True)[0]
             printed = range(start, start + len(failure_block(rows, start, WHY_BLOCK_LINES)))
             if also.get(s.name):
                 print(f"also the first error of: {', '.join(also[s.name])}")
@@ -252,7 +254,7 @@ def print_stage_failures(lines: list[str], stages: list[Stage], path: str) -> No
 
 def print_matching_blocks(lines: list[str], pattern: re.Pattern, first_line: int = 1) -> None:
     """Every failure block whose text matches PATTERN."""
-    for n in failure_starts(lines, len(lines)):
+    for n in failure_starts(lines, len(lines), nested=True):
         block = failure_block(lines, n, WHY_BLOCK_LINES)
         if any(pattern.search(row) for row in block):
             print(f"-- match (line {n + first_line})")
@@ -308,7 +310,7 @@ def cmd_why(args: argparse.Namespace) -> int:
         stages = split_stages(lines)
         if args.stage or args.k:
             if not print_stage_selection(lines, stages, args):
-                print(f"no stage name contains {args.stage}")
+                print(f"(no stage name contains {args.stage})")
         elif stages and failed_stages(lines, stages):
             print_stage_failures(lines, failed_stages(lines, stages), path)
         else:
