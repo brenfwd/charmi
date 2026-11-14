@@ -13,6 +13,7 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import hir
 import ids
 import ids.SymId
 import ids.TypeId
@@ -610,11 +611,154 @@ pub fn const_value(
         None => coerce.operand_value(ck, bc, value.i, None)?,
     }
     expr.leave_ct_region(bc, saved)
-    let vspan = expr.node_span(ck, value)
     say(ck, "evaluating the constant `")?
     say_text(ck, name)?
     say(ck, "`")?
     let label = take(ck)?
+    finish_value(ck, h, first, errors_before, value, label)
+}
+
+/// Runs the checked initializer `h` of `value` at compile time: the errors
+/// since `first` / `errors_before` decide whether it is evaluated.
+fn finish_value(
+    ck: &mut Checker,
+    h: hir.ExprId,
+    first: u32,
+    errors_before: u32,
+    value: ast.NodeId,
+    label: Text,
+) Abort!ConstValue {
+    let vspan = expr.node_span(ck, value)
     let res = helpers.finish_comptime(ck, h, first, errors_before, vspan, label)?
     Ok(helpers.result_const(ck, res))
+}
+
+/// The value of the default of field `i` of struct `st` (`name: T = value`,
+/// D-3265), evaluated once, as a constant, where the struct is declared;
+/// `None`: the field has no default.
+pub fn field_default(ck: &mut Checker, st: TypeId, i: u32, use_span: Span) Abort!?ConstValue {
+    let info = ck.ts.struct_of(st) ?? return Ok(None)
+    let f = *(info.fields.get(i as usize) ?? return Ok(None))
+    let d = f.default ?? return Ok(None)
+    if d.value != ids.NONE { return Ok(Some(const_value_of(ck, d.value))) }
+    if core.is_err(f.ty) { return Ok(Some(CONST_ERROR)) }
+    if types.is_linear(&mut ck.ts, f.ty)? {
+        let dsp = expr.node_span(ck, ast.NodeId { i: d.node })
+        say(ck, "field `")?
+        state.say_ts_text(ck, f.name)?
+        say(ck, "` of the linear type `")?
+        state.say_ty(ck, f.ty)?
+        say(ck, "` cannot have a default")?
+        let msg = take(ck)?
+        let label = txt(ck, "a default of a linear type")?
+        say(
+            ck,
+            "a default is a constant copied into each literal, and a linear value is made by code: remove `= ...` and set `",
+        )?
+        state.say_ts_text(ck, f.name)?
+        say(ck, "` in each literal, or add a constructor function (decisions D-3265)")?
+        let help = take(ck)?
+        state.error_full(
+            ck,
+            "T067",
+            msg,
+            Some(dsp),
+            label,
+            &expr.NO_LABELS,
+            &expr.NO_NOTES,
+            Some(help),
+        )?
+        let id = store(ck, CONST_ERROR)?
+        ck.ts.set_field_default_state(st, i, id, false)?
+        return Ok(Some(CONST_ERROR))
+    }
+    if d.evaluating {
+        say(ck, "the default of field `")?
+        state.say_ts_text(ck, f.name)?
+        say(ck, "` of `")?
+        state.say_ty(ck, st)?
+        say(ck, "` depends on itself")?
+        let msg = take(ck)?
+        let label = txt(ck, "cyclic reference")?
+        let help = txt(ck, "give the field a default that does not build the struct itself")?
+        state.error_full(
+            ck,
+            "T018",
+            msg,
+            Some(use_span),
+            label,
+            &expr.NO_LABELS,
+            &expr.NO_NOTES,
+            Some(help),
+        )?
+        return Ok(Some(CONST_ERROR))
+    }
+    ck.ts.set_field_default_state(st, i, ids.NONE, true)?
+    // A real constant, evaluated for real, also from a definition check or
+    // a generic pre-check (D-170, D-148).
+    let saved_defn = ck.v.defn_checks
+    ck.v.defn_checks = 0
+    let saved_pre = ck.v.prechecking
+    ck.v.prechecking = 0
+    ck.ds.set_precheck_depth(0)
+    let prev = state.enter(ck, d.module)
+    ck.v.const_inits = ck.v.const_inits +% 1
+    let saved_spans_on = ck.v.sig_spans_on
+    ck.v.sig_spans_on = false
+    var bc = BodyChecker.init(ck.alloc, None, None, Some(st), 0)
+    let r = default_value_in(ck, &mut bc, d, f, st)
+    bc.deinit()
+    ck.v.sig_spans_on = saved_spans_on
+    ck.v.const_inits = ck.v.const_inits -% 1
+    state.leave(ck, prev)
+    ck.v.prechecking = saved_pre
+    ck.ds.set_precheck_depth(saved_pre)
+    ck.v.defn_checks = saved_defn
+    let v = r?
+    let id = store(ck, v)?
+    ck.ts.set_field_default_state(st, i, id, false)?
+    Ok(Some(v))
+}
+
+/// Evaluates every field default of struct `st` (D-3265), so a default no
+/// literal uses is checked too.
+pub fn check_field_defaults(ck: &mut Checker, st: TypeId) Abort!void {
+    let info = ck.ts.struct_of(st) ?? return Ok()
+    if info.precheck_only or info.is_union { return Ok() }
+    let n = u32.try_from(info.fields.len())?
+    var i: u32 = 0
+    while i < n {
+        let f = *(ck.ts.struct_of(st)?.fields.get(i as usize) ?? return Ok())
+        if f.default is Some(d) {
+            let sp = expr.node_span(ck, ast.NodeId { i: d.node })
+            _ = field_default(ck, st, i, sp)?
+        }
+        i = i +% 1
+    }
+    Ok()
+}
+
+fn default_value_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    d: types.FieldDefault,
+    f: types.StructField,
+    st: TypeId,
+) Abort!ConstValue {
+    let sc = expr.new_scope(ck, bc, d.env)?
+    bc.v.scope = sc
+    bc.v.ct_floor = sc
+    let value = ast.NodeId { i: d.node }
+    let saved = expr.enter_ct_region(ck, bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let h = coerce.expr_to(ck, bc, d.node, f.ty)?
+    expr.leave_ct_region(bc, saved)
+    say(ck, "evaluating the default of field `")?
+    state.say_ts_text(ck, f.name)?
+    say(ck, "` of `")?
+    state.say_ty(ck, st)?
+    say(ck, "`")?
+    let label = take(ck)?
+    finish_value(ck, h, first, errors_before, value, label)
 }
