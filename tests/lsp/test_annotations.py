@@ -5,7 +5,7 @@ indexed, and the formatter keeps a field's annotations on its line.  Unit 2:
 completion inside `@A(` offers `A`'s fields, and after `.` the variants of the
 field's enum type.  Dotted names (`@json.field(..)`, D-1760): each part is a
 reference (the module, then its struct type), and completion works inside
-`@json.field(` and after `@json.`.  Annotations on enum variants (D-2787): hover
+`@json.field(` and after `@json.`.  Annotations on enum variants (D-3311): hover
 and completion as on a field."""
 
 from __future__ import annotations

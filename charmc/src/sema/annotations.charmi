@@ -38,6 +38,7 @@ import sema.state.CtVal
 import sema.state.say
 import sema.state.take
 import sema.state.txt
+import sema.trycoalesce
 import sema.untaken
 import sema.variants
 import std.collections.List
@@ -49,7 +50,7 @@ pub const Place = struct {
     pub owner: TypeId,
     /// The field's or variant's name; None for the type itself.
     pub field: ?ast.Sym,
-    /// `field` names a variant of the enum `owner` (D-2787).
+    /// `field` names a variant of the enum `owner` (D-3311).
     pub variant: bool,
     /// The constructor's bindings (a constructed type, D-146), or NONE.
     pub env: ?ids.ScopeId,
@@ -90,10 +91,13 @@ pub fn eval_all(ck: &mut Checker, attrs: ast.Range, place: Place) Abort!void {
 fn compiler_attr_on_member(ck: &mut Checker, a: Attribute, sp: Span, variant: bool) Abort!void {
     say(ck, "`@")?
     state.say_sym(ck, a.name)?
-    say(ck, if variant { "` does not apply to an enum variant" } else { "` does not apply to a field" })?
+    say(
+        ck,
+        if variant { "` does not apply to an enum variant" } else { "` does not apply to a field" },
+    )?
     let msg = take(ck)?
     let help = if variant {
-        "a variant takes `@from`, `@doc` and annotations: values of a library's annotation type such as `@json.field(name = \"x\")` (decisions D-1650, D-2787)"
+        "a variant takes `@from`, `@doc` and annotations: values of a library's annotation type such as `@json.field(name = \"x\")` (decisions D-1650, D-3311)"
     } else {
         "a field takes only annotations: values of a library's annotation type such as `@json(name = \"x\")` (decisions D-1760)"
     }
@@ -411,7 +415,7 @@ fn struct_literal(
         let arg = *(ck.ast.list(a.args).get(0) ?? return Err(Abort.Internal))
         let fname = first_field ?? return Err(Abort.Internal)
         let arg_span = expr.node_span(ck, arg)
-        push_field_init(ck, fname, arg_span, arg)?
+        push_field_init(ck, fname, arg_span, slice_arg(ck, ann, fname, arg)?)?
     }
     var k: u32 = 0
     while k < a.kwargs.len {
@@ -419,7 +423,7 @@ fn struct_literal(
         k = k +% 1
         let kn = *(ck.ast.get(kid) ?? return Err(Abort.Internal))
         let Kind.KwArg(kw) = kn.kind else { return Err(Abort.Internal) }
-        push_field_init(ck, kw.name, kn.span, kw.value)?
+        push_field_init(ck, kw.name, kn.span, slice_arg(ck, ann, kw.name, kw.value)?)?
     }
     let n_fields = match ck.ts.struct_of(ann) { Some(st) => st.fields.len(), None => 0 }
     var i: usize = 0
@@ -447,6 +451,30 @@ fn struct_literal(
         raw: None,
         expansion: 0
     }))
+}
+
+/// `@A(ids = [1, 2])`: an array literal given for a `[]T` or `?[]T` field
+/// of the annotation `ann` is the static slice `&[1, 2]` (D-3310).  An
+/// annotation's arguments are constants, so the `&` is only ceremony there;
+/// an array literal for any other field type is checked as written.
+fn slice_arg(ck: &mut Checker, ann: TypeId, fname: ast.Sym, value: ast.NodeId) Abort!ast.NodeId {
+    let Some(n) = ck.ast.get(value) else { return Ok(value) }
+    if not (n.kind is Kind.ArrayLit(_)) { return Ok(value) }
+    let Some(ty) = field_type(ck, ann, fname) else { return Ok(value) }
+    let target = trycoalesce.option_payload(ck, ty) ?? ty
+    if not (ck.ts.kind(target) is types.Ty.Slice(_)) { return Ok(value) }
+    let sp = expr.node_span(ck, value)
+    ck.ast.add(sp, Kind.Unary(ast.Unary { op: ast.Op.Ref, operand: value }))
+}
+
+/// The type of the field `fname` of the struct `ann`, if it has one.
+fn field_type(ck: &Checker, ann: TypeId, fname: ast.Sym) ?TypeId {
+    let st = ck.ts.struct_of(ann) ?? return None
+    let want = ck.ast.name(fname)
+    for f in st.fields.as_slice() {
+        if ck.ts.text(f.name) == want { return Some(f.ty) }
+    }
+    None
 }
 
 /// Pushes the `FieldInit` node `name: value` onto the AST's scratch list.
@@ -506,7 +534,7 @@ fn evaluate_in(
 }
 
 /// `base.annotation(A)` where `base` is a `T.fields` or `E.variants` row
-/// (D-2787): the row sugar,
+/// (D-3311): the row sugar,
 /// else None.  `base` is checked as comptime code (a row exists only at
 /// compile time, D-144) when it is a plain path such as `f` or
 /// `T.fields[0]`, whose check has no effects, so a `base` that is no row is
@@ -587,7 +615,7 @@ fn misspelled_row_method(
     let h = txt(
         ck,
         if is_variant {
-            "did you mean `v.annotation(A)`? It reads the annotation of type `A` on this variant (decisions D-2787)"
+            "did you mean `v.annotation(A)`? It reads the annotation of type `A` on this variant (decisions D-3311)"
         } else {
             "did you mean `f.annotation(A)`? It reads the annotation of type `A` on this field (decisions D-1760)"
         },
@@ -635,7 +663,7 @@ fn plain_path(ck: &Checker, e: ast.NodeId) bool {
 }
 
 /// The row sugar `f.annotation(A)` on a `T.fields` row `row` (D-1760), or
-/// `v.annotation(A)` on an `E.variants` row (D-2787):
+/// `v.annotation(A)` on an `E.variants` row (D-3311):
 /// `std.meta.annotation.of_field(f.owner, f.name, A)`, a `?A` evaluated at
 /// compile time wherever it is written.
 pub fn check_row_annotation(
