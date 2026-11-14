@@ -159,6 +159,11 @@ def cmd_outline(args: argparse.Namespace) -> int:
 
 SOURCE_GLOBS = ("*.charmi", "*.py")
 ALL_SOURCES = "every tracked *.charmi and *.py file"
+DEFINITION_KEYWORDS = "fn|macro|const|def|class"
+
+
+def definition_pattern(name: str) -> str:
+    return rf"\b({DEFINITION_KEYWORDS}) +{re.escape(name)}\b"
 
 
 def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str, int, str]]:
@@ -182,9 +187,7 @@ def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str,
 
 
 def cmd_sym(args: argparse.Namespace) -> int:
-    name = re.escape(args.name)
-    pattern = rf"\b(fn|macro|const|def|class) +{name}\b"
-    hits = [(path, line) for path, line, _ in definition_hits(ROOT, pattern, args.paths)]
+    hits = [(path, line) for path, line, _ in definition_hits(ROOT, definition_pattern(args.name), args.paths)]
     if not hits:
         print(f"no definition of `{args.name}` under {' '.join(args.paths) or ALL_SOURCES} "
               f"(try: git grep -n '{args.name}')")
@@ -333,7 +336,7 @@ def failure_starts(lines: list[str], count: int) -> list[int]:
         starts: list[int] = []
         seen: set[str] = set()
         for i, line in enumerate(lines):
-            key = re.sub(r"\d+", "N", line)
+            key = line if header is UNITTEST_HEADER else re.sub(r"\d+", "N", line)  # test names are unique
             if header.search(line) and key not in seen:
                 seen.add(key)
                 starts.append(i)
@@ -532,7 +535,7 @@ def git_grep_hits(flags: list[str], pattern: str, paths: list[str]) -> dict[str,
 def cmd_uses(args: argparse.Namespace) -> int:
     """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
     paths = args.paths or list(SOURCE_GLOBS)
-    return print_hits(git_grep_hits(["-w", "-F"], args.name, paths), f"use of `{args.name}`", paths)
+    return print_hits(git_grep_hits(["-w", "-F"], args.name, paths), f"use of `{args.name}`", args.paths or [ALL_SOURCES])
 
 
 def cmd_grep(args: argparse.Namespace) -> int:

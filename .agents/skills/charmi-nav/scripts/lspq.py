@@ -242,7 +242,7 @@ def cmd_hover(args: argparse.Namespace, top: str) -> int:
 
 def cmd_sig(args: argparse.Namespace, top: str) -> int:
     """The signature, kind and doc comment of each definition of NAME: what a reader of the body is usually after."""
-    pattern = rf"\b(fn|macro|const|def) +{re.escape(args.name)}\b"
+    pattern = ctx.definition_pattern(args.name)
     hits = []
     for path, line, text in ctx.definition_hits(top, pattern, args.paths):
         m = re.search(rf"\b{re.escape(args.name)}\b", text)
