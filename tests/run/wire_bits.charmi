@@ -1,0 +1,222 @@
+// Lane std-wire (WR2, D-2780): `@wire.bits(n)` bit fields (DNS flags, WebSocket's first two bytes, Minecraft's
+// signed block position) and `@wire.present_if` conditional fields (WebSocket's masking key, MQTT's packet id);
+// WR6: `max_bytes` on a `.Str` length prefix.
+// expect-output:
+// dns: 81 80 -> qr true opcode 0 aa false rd true ra true rcode 0
+// dns round trip: 81 80
+// dns opcode 2 rcode 3: 90 03
+// ws: fin true op Text mask true len 5 key 939139389
+// ws encode: 81 85 37 fa 21 3d
+// ws unmasked: 81 05 | key None
+// ws cut: `WsHead.mask_key`: the input ends at byte 2 (4 more bytes needed)
+// ws missing key: `WsHead.mask_key`: no value, but the message has the field here
+// ws bad op: `WsHead.op`: no variant has the value 3 (at byte 0)
+// position: -1 64 300000 -> -1 64 300000
+// out of range: `DnsFlags.opcode`: value 16 does not fit in 4 bits
+// signed out of range: `Position.y`: value 2048 does not fit in 12 bits
+// cut run: `DnsFlags.qr`: the input ends at byte 1 (1 more byte needed)
+// mqtt qos 0: 30 00 | id None
+// mqtt qos 1: 32 00 00 07 | id 7
+// str max_bytes: `Capped.s`: varint too long (at byte 0)
+// str max_bytes ok: hi
+import std.env.Env
+import std.heap
+import std.io
+import std.str.fmt
+import std.wire
+import std.wire.*
+
+const NET = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .U16,
+    max_len: 65535
+}
+
+const LEB_PROTO = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 65535
+}
+
+/// The second DNS header word: `QR opcode(4) AA TC RD RA Z(3) RCODE(4)`.
+pub const DnsFlags = struct {
+    @wire.bits(1) pub qr: bool,
+    @wire.bits(4) pub opcode: u8,
+    @wire.bits(1) pub aa: bool,
+    @wire.bits(1) pub tc: bool,
+    @wire.bits(1) pub rd: bool,
+    @wire.bits(1) pub ra: bool,
+    @wire.bits(3) pub z: u8,
+    @wire.bits(4) pub rcode: u8,
+}
+
+pub const Opcode = enum(u8) { Continuation = 0, Text = 1, Binary = 2, Close = 8, Ping = 9, Pong = 10 }
+
+/// A WebSocket frame header with a short (7-bit) payload length.
+pub const WsHead = struct {
+    @wire.bits(1) pub fin: bool,
+    @wire.bits(3) pub rsv: u8,
+    @wire.bits(4) pub op: Opcode,
+    @wire.bits(1) pub mask: bool,
+    @wire.bits(7) pub len: u8,
+    @wire.present_if("mask") pub mask_key: ?[4]u8,
+}
+
+/// Minecraft's block position: x 26, z 26, y 12 bits, each signed.
+pub const Position = struct {
+    @wire.bits(26) pub x: i32,
+    @wire.bits(26) pub z: i32,
+    @wire.bits(12) pub y: i32,
+}
+
+/// An MQTT PUBLISH fixed header byte and its packet id (present when QoS > 0); the remaining length is left out.
+pub const Publish = struct {
+    @wire.bits(4) pub kind: u8,
+    @wire.bits(1) pub dup: bool,
+    @wire.bits(2) pub qos: u8,
+    @wire.bits(1) pub retain: bool,
+    pub topic_len: u8,
+    @wire.present_if("qos") pub id: ?u16,
+}
+
+/// A string whose varint length prefix takes one byte at most.
+pub const Capped = struct {
+    @wire.field(.Str, max = 1000, max_bytes = 1) pub s: []u8,
+}
+
+fn hex(w: dyn io.Writer, label: []u8, b: []u8) !void {
+    fmt("{}: ", label).write_to(w)?
+    for k in 0..b.len {
+        if k > 0 { fmt(" ").write_to(w)? }
+        let x = *(b.get(k) ?? break)
+        fmt("{}{}", digit(x >> 4), digit(x & 15)).write_to(w)?
+    }
+    Ok()
+}
+
+fn digit(x: u8) []u8 { "0123456789abcdef".slice(x as usize, (x as usize) +% 1) ?? "?" }
+
+fn key_hex(k: ?[4]u8) u32 {
+    match k {
+        Some(a) => (a[0] as u32) << 24 | (a[1] as u32) << 16 | (a[2] as u32) << 8 | a[3] as u32,
+        None => 0,
+    }
+}
+
+fn op_name(o: Opcode) []u8 {
+    match o {
+        Opcode.Continuation => "Continuation",
+        Opcode.Text => "Text",
+        Opcode.Binary => "Binary",
+        Opcode.Close => "Close",
+        Opcode.Ping => "Ping",
+        Opcode.Pong => "Pong",
+    }
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let w = dyn io.Writer(&mut stdout)
+    var out = Out.init(heap.page())
+    let r = run(w, &mut out)
+    out.deinit()
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer, out: &mut Out) !void {
+    // DNS flags.
+    let f = decode(NET, DnsFlags, &[0x81u8, 0x80])?
+    fmt("dns: 81 80 -> qr {} opcode {} aa {} rd {} ra {} rcode {}\n", f.qr, f.opcode, f.aa, f.rd, f.ra, f.rcode).write_to(w)?
+    encode(NET, DnsFlags, &f, out)?
+    hex(w, "dns round trip", out.as_slice())?
+    fmt("\n").write_to(w)?
+    out.clear()
+    let g = DnsFlags { qr: true, opcode: 2, aa: false, tc: false, rd: false, ra: false, z: 0, rcode: 3 }
+    encode(NET, DnsFlags, &g, out)?
+    hex(w, "dns opcode 2 rcode 3", out.as_slice())?
+    fmt("\n").write_to(w)?
+
+    // WebSocket: a masked text frame of 5 bytes.
+    let h = decode(NET, WsHead, &[0x81u8, 0x85, 0x37, 0xfa, 0x21, 0x3d])?
+    fmt("ws: fin {} op {} mask {} len {} key {}\n", h.fin, op_name(h.op), h.mask, h.len, key_hex(h.mask_key)).write_to(w)?
+    out.clear()
+    encode(NET, WsHead, &h, out)?
+    hex(w, "ws encode", out.as_slice())?
+    fmt("\n").write_to(w)?
+    let u = decode(NET, WsHead, &[0x81u8, 0x05])?
+    out.clear()
+    encode(NET, WsHead, &u, out)?
+    hex(w, "ws unmasked", out.as_slice())?
+    fmt(" | key {}\n", if u.mask_key.is_none() { "None" } else { "Some" }).write_to(w)?
+    match decode(NET, WsHead, &[0x81u8, 0x85]) {
+        Ok(_) => fmt("ws cut: decoded\n").write_to(w)?,
+        Err(e) => fmt("ws cut: {}\n", e).write_to(w)?,
+    }
+    out.clear()
+    let no_key = WsHead { fin: true, rsv: 0, op: Opcode.Text, mask: true, len: 5, mask_key: None }
+    match encode(NET, WsHead, &no_key, out) {
+        Ok(_) => fmt("ws missing key: encoded\n").write_to(w)?,
+        Err(e) => fmt("ws missing key: {}\n", e).write_to(w)?,
+    }
+    match decode(NET, WsHead, &[0x83u8, 0x00]) {
+        Ok(_) => fmt("ws bad op: decoded\n").write_to(w)?,
+        Err(e) => fmt("ws bad op: {}\n", e).write_to(w)?,
+    }
+
+    // Signed fields sign-extend.
+    out.clear()
+    let pos = Position { x: -1, z: 300000, y: 64 }
+    encode(NET, Position, &pos, out)?
+    let back = decode(NET, Position, out.as_slice())?
+    fmt("position: {} {} {} -> {} {} {}\n", pos.x, pos.y, pos.z, back.x, back.y, back.z).write_to(w)?
+
+    // Encode checks the range.
+    out.clear()
+    let wide = DnsFlags { qr: false, opcode: 16, aa: false, tc: false, rd: false, ra: false, z: 0, rcode: 0 }
+    match encode(NET, DnsFlags, &wide, out) {
+        Ok(_) => fmt("out of range: encoded\n").write_to(w)?,
+        Err(e) => fmt("out of range: {}\n", e).write_to(w)?,
+    }
+    out.clear()
+    match encode(NET, Position, &Position { x: 0, z: 0, y: 2048 }, out) {
+        Ok(_) => fmt("signed out of range: encoded\n").write_to(w)?,
+        Err(e) => fmt("signed out of range: {}\n", e).write_to(w)?,
+    }
+    match decode(NET, DnsFlags, &[0x81u8]) {
+        Ok(_) => fmt("cut run: decoded\n").write_to(w)?,
+        Err(e) => fmt("cut run: {}\n", e).write_to(w)?,
+    }
+
+    // MQTT: the packet id follows only when QoS > 0.
+    for qos in [0u8, 1] {
+        out.clear()
+        let p = Publish {
+            kind: 3,
+            dup: false,
+            qos: qos,
+            retain: false,
+            topic_len: 0,
+            id: if qos > 0 { Some(7u16) } else { None }
+        }
+        encode(NET, Publish, &p, out)?
+        let q = decode(NET, Publish, out.as_slice())?
+        hex(w, if qos == 0 { "mqtt qos 0" } else { "mqtt qos 1" }, out.as_slice())?
+        match q.id {
+            Some(id) => fmt(" | id {}\n", id).write_to(w)?,
+            None => fmt(" | id None\n").write_to(w)?,
+        }
+    }
+
+    // A two-byte length prefix where one byte is the cap.
+    match decode(LEB_PROTO, Capped, &[0x80u8, 0x01]) {
+        Ok(_) => fmt("str max_bytes: decoded\n").write_to(w)?,
+        Err(e) => fmt("str max_bytes: {}\n", e).write_to(w)?,
+    }
+    fmt("str max_bytes ok: {}\n", decode(LEB_PROTO, Capped, "\x02hi")?.s).write_to(w)?
+    Ok()
+}
