@@ -506,11 +506,15 @@ def cmd_grep(args: argparse.Namespace) -> int:
     return print_hits(hits, what, paths)
 
 
+def print_no_hits(what: str, paths: list[str]) -> int:
+    print(f"no {what} under {' '.join(paths)}")
+    return 1
+
+
 def print_file_counts(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str], with_counts: bool) -> int:
     """`grep -l` / `grep -c`: the files with hits, the biggest first; no hit text."""
     if not hits:
-        print(f"no {what} under {' '.join(paths)}")
-        return 1
+        return print_no_hits(what, paths)
     for path, rows in sorted(hits.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         print(f"{path}\t{len(rows)}" if with_counts else path)
     return 0
@@ -520,8 +524,7 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
     """At most MAX_USES hits, the biggest files first, each with the declaration it is in; per-file counts for the rest."""
     total = sum(len(v) for v in hits.values())
     if not total:
-        print(f"no {what} under {' '.join(paths)}")
-        return 1
+        return print_no_hits(what, paths)
     print(f"{total} hits in {len(hits)} files")
     shown = 0
     files = sorted(hits.items(), key=lambda kv: -len(kv[1]))

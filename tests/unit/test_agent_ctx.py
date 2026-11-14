@@ -284,6 +284,11 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("1 hits in 1 files", out)
 
+    def test_grep_ignore_case_matches_other_cases(self):
+        self.grep_fixture()
+        _, out = self.run_ctx("grep", "-i", "-w", "foo", "src")
+        self.assertIn("3 hits", out)
+
     def test_grep_word_skips_longer_identifiers(self):
         self.grep_fixture()
         _, out = self.run_ctx("grep", "foo", "src")
