@@ -35,7 +35,7 @@ tokens are re-reads).
 | a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |
 | `grep -n REGEX`, `git grep -n -E 'a\|b' -- dirs`, `git diff` of a whole lane | `./x grep REGEX [paths]` (hits with their declaration; a bad regex is retried as basic, then fixed), `./x changed [BASE]` (files, +/-, declarations) |
 | a scratch file plus a hand-written `systemd-run ... charmc run` | `./x try [run\|check\|test] <<'EOF' ... EOF` (a probe goes on stdin; or FILE) |
-| one std module's `test` blocks (ci.sh's `std -O0` stage) | `./x q test std.NAME [...]` or `std/NAME.charmi` (nested: `std.os.sigcap`) |
+| one std module's `test` blocks (ci.sh's `std -O0` stage); a charmc file's in-file tests | `./x q test std.NAME [...]` or `std/NAME.charmi` (nested: `std.os.sigcap`); `./x q test charmc/src/NAME.charmi` (links LLVM; a hand-run `charmc test` cannot) |
 | `sed -i`, `python3 - <<EOF ... replace` (a miss is silent) | `./x sub FILE OLD NEW [OLD NEW ...]` (literal, checked, one line of output; `-a` for every occurrence; `<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin), the edit tool for a larger rewrite of a block, a script in `tools/codemods/` for many files |
 | several edits, a rename, or edit-then-check (a `python3 - <<EOF` script) | `./x py -c <<'EOF' ... EOF`: `sub`, `insert_after_decl`, `rename`, `fix`, `grep`, `sh`, ... as one transaction, nothing written unless the whole script succeeds; `./x py --help` lists them |
 | reading a gate log | `./x why <lane>` |

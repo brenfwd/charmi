@@ -19,6 +19,7 @@ Cost of an agent = turns x context size. Keep both down: quiet commands, few rou
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test tests.unit.test_x` / `./x q test -k NAME` | varies | uses `build/dev/charmc` when built |
 | One std module's `test` blocks | `./x q test std.NAME [...]` or `std/NAME.charmi` | seconds | nested: `std.os.sigcap`; what ci.sh's `std -O0` stage runs per file; unknown name: closest names |
+| One charmc file's in-file `test` blocks | `./x q test charmc/src/NAME.charmi [...]` | ~1 min | links LLVM for you; never `charmc test charmc/src/...` by hand (it fails to link) |
 | Try a small program | `./x try [run\|check\|test] [FILE]` | seconds | FILE or stdin; 60 s limit, output capped |
 | Format | `./x fmt PATHS` | seconds | format what you touched before committing |
 
