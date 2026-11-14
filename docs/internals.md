@@ -3152,7 +3152,8 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   the other facts, CACHE_VERSION 4; D013 when unknown).  `heap.tls_stripe`
   is a thread-local word (`charmi:heap_stripe`) holding the thread's stripe
   (1 + a round-robin index) for the counters and the Gpa's heaps.  Layout of
-  `heap.process_state` (16 KiB): std.llvm's words at 1008/1012, std.sys's
+  `heap.process_state` (16 KiB): std.os.signal's self-pipe and busy words at
+  992/996 (D-2641), std.testing's fuzz SIGINT words at 1000/1004, std.llvm's words at 1008/1012, std.sys's
   descriptor lock at 1020, the parking lot from 1024, the next stripe at
   10176, 16 counter stripes of 64 bytes at 10240, the reported peak at
   11264, the process Gpa from 11392.  `heap.c_state` is 4096 bytes.

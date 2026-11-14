@@ -24,8 +24,8 @@ and the player count.  Type `list`, `status` (live fibers, open connections,
 players) or `help` on the console; `stop` or the end of input (Ctrl-D)
 disconnects everyone, saves the world, joins every fiber and thread and
 prints the tick and world counters and `connections: opened N,
-disconnected N` last.  Ctrl-C kills the process and skips that clean
-shutdown -- and the save: what changed since the last autosave is lost.  To feed the console from elsewhere,
+disconnected N` last.  Ctrl-C (SIGINT), SIGTERM and SIGHUP stop it the
+same way (`std.os.signal`): the world is saved and it exits 0.  To feed the console from elsewhere,
 run it on a FIFO in the background:
 
 ```

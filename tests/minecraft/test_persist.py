@@ -14,6 +14,7 @@ mcclient's NBT reader, standard library only).
 import os
 import resource
 import shutil
+import signal
 import socket
 import struct
 import sys
@@ -304,6 +305,38 @@ class FatalPathTest(unittest.TestCase):
             self.assertIn("error: accepting connections failed", err)
             chunks = read_region(os.path.join(s.world, "region", "r.0.0.mca"))
             self.assertEqual(block_at(chunks[(0, 0)][0], 5, -60, 5), "minecraft:stone")
+
+
+class SignalStopTest(unittest.TestCase):
+    """Ctrl-C, SIGTERM and SIGHUP stop the server as `stop` does: the world is
+    saved, every connection closed, exit 0 (std.os.signal, decisions D-2643).
+    The handlers are installed before `listening on` is printed, so the
+    signal is sent once that line has been read (no sleep)."""
+
+    def test_ctrl_c_saves_the_world(self):
+        world = tempfile.mkdtemp(prefix="charmi-mc-signal-")
+        try:
+            with _build.Server("--world", world) as s:
+                p = join(s.port, "Mason")
+                self.assertEqual(place_stone(p, 5, -61, 5), ((5, -60, 5), STATE_STONE))
+                s.proc.send_signal(signal.SIGINT)
+                res = s._finish(15)
+                p.close()
+            _build.check_clean_exit(self, res)
+            self.assertIn("Stopping the server (SIGINT)", res[1])
+            self.assertRegex(res[1], r"world: chunks loaded 0 \(regenerated 0\), saved 1 in 1 region writes \(0 failed\)")
+            chunks = read_region(os.path.join(world, "region", "r.0.0.mca"))
+            self.assertEqual(block_at(chunks[(0, 0)][0], 5, -60, 5), "minecraft:stone")
+        finally:
+            shutil.rmtree(world, ignore_errors=True)
+
+    def test_sigterm_and_sighup_stop_cleanly(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name), _build.Server() as s:
+                s.proc.send_signal(sig)
+                res = s._finish(15)
+                _build.check_clean_exit(self, res)
+                self.assertIn(f"Stopping the server ({sig.name})", res[1])
 
 
 if __name__ == "__main__":
