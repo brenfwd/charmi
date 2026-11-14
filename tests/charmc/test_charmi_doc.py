@@ -71,6 +71,30 @@ pub fn dist(a: Point, alloc: Allocator) i32 { a.sum() }
 pub const GREETING: []u8 = "<b>hi</b>"
 
 fn private_helper() void {}
+
+@doc("Twice `n`, from an attribute.")
+pub fn twice(n: i32) i32 { n *% 2 }
+
+@audited("signature test")
+@doc("After another attribute.")
+pub fn after_attr(n: i32) i32 { n }
+
+@audited("signature test")  @doc("Same line.")  pub fn same_line(n: i32) i32 { n }
+
+/// A direction.
+pub const Dir = enum {
+    @doc("Upward.") Up,
+    /// Downward.
+    Down,
+    @doc("Left.")
+    Left,
+}
+
+/// A size.
+pub const Size = struct {
+    @doc("The width.") pub w: i32,
+    pub h: i32,
+}
 '''
 
 
@@ -123,6 +147,21 @@ class DocTest(unittest.TestCase):
         self.assertIn("<p>The column.</p>", g)
         self.assertIn('<h3 class="member" id="Point.new">', g)
         self.assertIn('<pre class="sig"><code>pub fn sum(self: &amp;Self) i32</code></pre>', g)
+        # `@doc("..")` is a doc like `///` (D-2610): shown as the doc, not in the signature
+        self.assertIn("<p>Twice <code>n</code>, from an attribute.</p>", g)
+        self.assertIn('<pre class="sig"><code>pub fn twice(n: i32) i32</code></pre>', g)
+        # `@doc` after another attribute is not in the signature either, wherever it is written
+        self.assertIn("<p>After another attribute.</p>", g)
+        self.assertIn("<p>Same line.</p>", g)
+        self.assertNotIn("@doc", g)
+        self.assertIn("pub fn after_attr(n: i32) i32</code>", g)
+        self.assertIn("pub fn same_line(n: i32) i32</code>", g)
+        self.assertIn("<p>Upward.</p>", g)
+        self.assertIn("<p>Downward.</p>", g)
+        self.assertIn("<p>Left.</p>", g)
+        self.assertEqual(g.count("<p>Downward.</p>"), 1)  # `Left` has its own doc, not the line above it
+        self.assertIn("<p>The width.</p>", g)
+        self.assertIn('<pre class="sig"><code>pub w: i32</code></pre>', g)
         self.assertNotIn("hidden", g)
         # the private method `Point.secret` has no anchor or member (the nav links std.crypto.secret)
         self.assertNotIn("Point.secret", g)

@@ -735,14 +735,6 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **Multi-shard `.o` codegen partitioning for `-O0` `charmc` dev builds.** `./x dev` links in ~0.3s with `lld` (`-fuse-ld=lld`, `CHARMI_DEV_LINK=dynamic|static`), leaving single-module LLVM IR emission + `-O0` instruction selection on `charmc`'s 280+ modules (~75s) as the dominant self-compile cost. Partitioning `-O0` codegen by module group into cached `.o` shards in `buildcache` would reduce 1-file compiler rebuilds to ~10-15s.
 
 
-## Macros cannot emit doc comments (lane fixproto, fix19d D4, 2026-11-14; D-2561)
-
-`proto.schema` (examples/protobuf) parses the comments of a `.proto` file (`s.doc` on messages, fields, enums, values and
-oneofs) but cannot put them on the structs and fields it emits: the lexer sets `has_doc` only from source text, `quote` keeps
-only doc text literally written in it, and std.meta has no way to build a doc token from a string (checked: std/meta.charmi,
-spec 6.4, charmc/src/macros.charmi).  Wanted: a `meta.doc(text)` builtin splicing a `///` comment before an item or field.
-Repro: tests/backlog/11z_macro_emits_doc_comment.charmi.  Until then generated protobuf types have no docs.
-
 ## LSP references: one full analysis per mentioning file (lane lsprefs, fix19f, 2026-11-14; D-2580..D-2582)
 
 `textDocument/references` now analyzes only the package files whose text mentions the name, reuses up-to-date open

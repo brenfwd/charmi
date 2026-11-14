@@ -10,9 +10,11 @@ import std.meta
 // A macro is a comptime function that takes or returns code (`Tokens`, `Ast(K)`).
 fn square(comptime e: Ast(.Expr)) Tokens { quote { ($e) *% ($e) } }
 
-// A macro can write items: this one defines a function.
+// A macro can write items: this one defines a function, with a doc (`@doc` is
+// what `///` is sugar for; `meta.lit` makes the text a string literal).
 fn constant(comptime name: Tokens, comptime value: Ast(.Expr)) Tokens {
-    quote { fn $name() i32 { $value } }
+    let d = meta.lit("A constant made by `constant`.")
+    quote { @doc($d) fn $name() i32 { $value } }
 }
 constant({ answer }, { 42 })
 
@@ -56,6 +58,8 @@ sum: 10
   function) or a type.
 - A `{..}` argument is passed as code, unevaluated. `count_words() { .. }` passes a trailing block.
 - Integers, booleans and strings are spliced through `meta.lit(v)`.
+- Emitted items get docs with `@doc($d)`, the attribute `///` is sugar for; a computed text goes through
+  `let d = meta.lit(text)` first (decisions D-2610).
 - Names in `quote` are hygienic. `meta.ident("n")` names something on purpose.
 - Prefer a generic function when one works. Macros are for new syntax and generated items.
 

@@ -146,7 +146,10 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
   `SystemTime`, `UNIX_EPOCH`, `Clock`.
 * `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
-  `std.meta.ast` builds `Ast(.Expr)` nodes.  `std.meta.text` (phase 11p,
+  `std.meta.ast` builds `Ast(.Expr)` nodes.  A macro documents what it emits
+  with the attribute `///` is sugar for: `let d = meta.lit(text)`, then
+  `quote { @doc($d) pub const $n = .. }` (D-2610); a field's doc reads back
+  as `f.doc` on a `T.fields` row (in a `comptime for`).  `std.meta.text` (phase 11p,
   D-1751, D-1752): `concat(a, b)`, `fmt("{} at {}", (F, path))` and
   `name(T)` build `[]u8`s at compile time (no `@comptime_alloc`, no
   `unsafe`); a call runs at compile time wherever it is written.  `fmt`
