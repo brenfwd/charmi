@@ -7,7 +7,6 @@ removes the entries it closes.
 
 
 - user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
-- 2026-11-01, timing tests not marked `@performance` still run in the parallel shards (found while adding ci.sh's serial performance stage, e094910): tests/unit/test_std_perf.py (MB/s floors, isqrt < 1 s, import budget < 3 s, const digests < 2 s), tests/unit/test_embed.py (1 MiB embed adds < 1 s), test_error_sets.py (< 30 s), test_diagnostic_messages.py (< 10 s). Mark each wall/CPU-time assertion `@performance` (it then also leaves `--quick`) or record why it stays.
 - 6e (decisions D-366), a `ZlibReader` made into a `dyn io.Reader` is P006 (its `read` calls `inner.read` through a view that may be a `ZlibReader`): nesting a zlib stream in a zlib stream is real recursion, but its depth is fixed by how the readers were built; consider a bound from the construction, or document `io.read_to_end(zlib.ZlibReader, ..)` as the only form. Repro: `dyn io.Reader(&mut zr)` with `zr: zlib.ZlibReader` in any program.
 
 - 6e review #4 (diagnostic), making a `ZlibWriter` or `ZlibReader` into a `dyn io.Writer` / `dyn io.Reader` gives B001 / B002 / P006 errors located only inside std/compress/zlib.charmi and std/io.charmi (7 for a ZlibWriter nested in a ZlibWriter, 10 for a ZlibReader passed as `dyn io.Reader`), none at the user's conversion: errors that a conversion causes in the converted type's (or std's default) methods should be reported once at the user's `dyn I(&mut x)` with a note naming the method, or the nesting made legal (D-366 documents it as unsupported for both adapters). Repros: tests/backlog/6e_nested_zlib_writer_dyn.charmi, tests/backlog/6e_zlib_reader_as_dyn.charmi.
@@ -27,7 +26,6 @@ removes the entries it closes.
 - 7d (decisions D-447..D-453; reworded by 7e, D-459), native Charmi AES and RSA (and TLS) would remove the dependency on OpenSSL (the gap of static builds is gone: libcrypto is built from source for LLVM-libc) and its 5 MB (a static `examples/40_crypto` is 5.9 MB, 4.8 MB stripped, a static hello 0.7 MB), and the host's libcrypto of dynamic builds.  Repro: `charmc build examples/40_crypto.charmi --static -O2` and `ls -l`.
 - 7f (D-505), RELRO is made read-only by the generated `main`, after LLVM-libc's start-up has run the `.init_array` callbacks; the self-relocation entry could protect it before them (it would need a raw `mprotect` as machine code, like its failure path).  Nothing in Charmi registers an init-array callback today.
 - 7f (D-501), the AArch64 static-PIE's ASLR has only been seen under qemu-user, which picks the load address itself; check it on a real AArch64 Linux kernel (`tests/run/static_pie_aslr.charmi addr`, twice).
-- 7f (D-506), std.fiber's test "timers wake by deadline" (timers 10 ms apart) failed once in the AArch64 std tests under qemu while the full ./ci.sh loaded the host; it passed 3 of 3 alone and in the next full run.  Widen the spacing or order by deadline only once a second flake is seen.
 - 7g (D-511) / 7h (D-522), `--c-malloc=charmi` under contention: tests/c_malloc/threads.charmi (8 std threads and one C thread, 200,000 rounds) takes 0.80 s against Scudo's 0.07 s (2.83 s before 7h's per-thread heaps).  What is left is mostly the `mmap` / `munmap` of blocks above 32 KiB (a 32-entry cache of mappings up to 1 MiB helps only partly); size classes or a larger cache up to a few MiB, or a per-thread mapping cache, would close more.
 - 7g (D-509) / 7h (D-521), the Gpa (the correctness allocator, and C's under `--c-malloc=charmi`) gives a 64-byte header to every block and never returns slabs to the OS (Scudo and glibc release memory): a program that frees many small blocks keeps the RSS.  Returning fully empty slabs needs per-slab free lists (today a class's free list spans slabs).
 - 7g (D-508), dynamic builds keep the platform's `malloc` (`--c-malloc=charmi` is D014 there): replacing glibc's `malloc` from the executable (glibc manual, "Replacing malloc") would also serve `ld.so`, every shared library and `dlopen`'d code, needs `__libc_memalign`-style behaviour and fork handling, and cannot be tested against the host's glibc versions.
@@ -61,10 +59,6 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
 - `lower.lower_for_checks` still builds the `HErrWiden` matches of the whole program for each comptime body it
   lowers (D-1871 only stopped the scan of every expression); a per-`Hir` cache of the check-only matches would
   drop the rest, if the new expression ids it saves change no output (needs the oracle).
-- `generics.set_comptime_params` still scans all of `insts.cparams` per template to find a replaced entry (D-1870
-  removed the two copies), and `comptime_params` scans it per read; a `Map(SymId, u64)` of each template's records
-  would make both O(1) (patch drafted with D-1872, not yet through the oracle).
-- `support.intern.Interner.intern` hashes a new name twice (`find`, then the insert): 7% of the codegen stage.
 
 - **11m `@noescape` limits left after unit 4 (D-1721):** a type that satisfies a promised interface without declaring
   `@satisfies(I)` and is never made into a `dyn` view is not checked (it is never called through the promise);
@@ -307,12 +301,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   answered; hover, completion, definition and signature help read only the index (sema).  Answer requests after
   resolve + sema, then run lowering and the checkers for diagnostics (check first that `index.build` needs no CIR);
   an analysis cannot be cancelled once started.
-- **The editor launches an -O0 charmc** (editors/vscode/src/config.ts `checkoutCharmc`: build/dev, build/charmc,
-  build/chain/head, all -O0); the release (-O2) build is 3-4.5x faster on every check (D-2010).  The extension and
-  12c's `charmi` command should prefer a release charmc.
-- **`CHARMI_PHASE_TIMES` friction** (12b ergonomics review): no `total` (process start, the cache key and store are
-  not in any stage: hello's 30-50 ms show 1.5 ms of stages); the value is only a path (`=1` writes a file `1`); no
-  human-readable form (`-` for a sorted table on stderr); not in `--help`.
 - **Ergonomics review of 12a (2026-11-11), deferred.**  (1) A hit is silent and nothing says why a compile missed:
   right for scripts (spec 8.7 promises identical output), but a user cannot tell; Cargo's `Fresh` / `Compiling`
   status lines are slice 12c's, and a `--explain-cache` (which input changed) belongs with them.  The counters exist

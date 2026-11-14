@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 
+from tests.procs import performance
 from tests.unit.charmc_diag import Diag as Diagnostic
 from tests.unit.charmc_diag import check_file
 
@@ -510,6 +511,7 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertLess(len(ds[0].message), 160, ds[0].message)
         self.assertIn("...", ds[0].message)
 
+    @performance
     def test_doubling_type_argument_is_c002_quickly(self):
         t0 = time.process_time()
         d = self.only("fn deep(comptime T: type) u8 { deep((T, T)) }\nfn f() u8 { deep(u8) }\n", "C002")
