@@ -1,0 +1,123 @@
+"""Optimized code generation in partitions on several threads (D-2920): the
+module after the passes is split into ``CHARMI_CODEGEN_SPLIT`` partitions whose
+objects ``cc -r`` combines.  The executable must not depend on the number of
+threads (``CHARMI_CODEGEN_THREADS``), and must behave as the one-module build."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import unittest
+
+from tests.unit.test_incremental import Lab, Run
+
+# Exported functions (which stay definitions after the passes inline them) in
+# three modules, so that four partitions each get a body, with calls, a private
+# string constant and a constant array that cross partitions.
+FILES = {
+    "pkg/charmi.toml": '[package]\nname = "split"\nversion = "0.1.0"\n',
+    "pkg/src/main.charmi": """\
+import util
+import more
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+@export("split_tri")
+pub fn tri(n: i32) i32 {
+    var s: i32 = 0
+    var i: i32 = 0
+    while i <= n {
+        s = s +% i *% more.bump()
+        i = i +% 1
+    }
+    s
+}
+
+pub fn main() i32 {
+    let a = util.fib(12)
+    let b = tri(6)
+    let c = more.paths(3, 3)
+    unsafe { printf("%d %d %d %s\\n".ptr, a, b, c, util.greeting().ptr) }
+    0
+}
+""",
+    "pkg/src/util.charmi": """\
+@export("split_fib")
+pub fn fib(n: i32) i32 {
+    var a: i32 = 0
+    var b: i32 = 1
+    var i: i32 = 0
+    while i < n {
+        let t = a +% b
+        a = b
+        b = t
+        i = i +% 1
+    }
+    a
+}
+
+pub fn greeting() []u8 { "hello split\\x00" }
+""",
+    "pkg/src/more.charmi": """\
+const STEPS: [4]i32 = [3, 1, 4, 1]
+
+@export("split_bump")
+pub fn bump() i32 { STEPS[2] }
+
+/// (b + 1) * (b + 2) * .. * (b + a).
+@export("split_paths")
+pub fn paths(a: i32, b: i32) i32 {
+    var r: i32 = 1
+    var i: i32 = 0
+    while i < a {
+        r = r *% (b +% i +% 1)
+        i = i +% 1
+    }
+    r
+}
+""",
+}
+EXPECT = "0\n144 84 120 hello split\n"
+
+
+@unittest.skipUnless(platform.system() == "Linux", "the split is for the Linux host (D-2920)")
+class SplitTests(unittest.TestCase):
+
+    def build(self, lab: Lab, split: str, threads: str) -> tuple[Run, str]:
+        """An -O2 build without the cache (every build runs LLVM); the run and the executable's hash."""
+        env = {"CHARMI_CODEGEN_SPLIT": split, "CHARMI_CODEGEN_THREADS": threads}
+        r = lab.build(["-O2"], cache=False, env=env)
+        self.assertEqual(r.rc, 0, r.err)
+        with open(lab.path("out/exe"), "rb") as f:
+            return r, hashlib.sha256(f.read()).hexdigest()
+
+    def test_the_executable_does_not_depend_on_the_threads(self) -> None:
+        lab = Lab(self, FILES)
+        one, h1 = self.build(lab, "4", "1")
+        four, h4 = self.build(lab, "4", "4")
+        self.assertEqual(one.program, EXPECT)
+        self.assertEqual(one.count("codegen_parts"), 4)
+        self.assertEqual(four.count("codegen_parts"), 4)
+        self.assertEqual(h1, h4)
+        two, h2 = self.build(lab, "4", "2")
+        self.assertEqual(h2, h1)
+
+    def test_a_split_build_runs_as_the_one_module_build(self) -> None:
+        lab = Lab(self, FILES)
+        whole, _ = self.build(lab, "0", "4")
+        self.assertEqual(whole.count("codegen_parts"), 0)
+        self.assertEqual(whole.program, EXPECT)
+        split, _ = self.build(lab, "3", "3")
+        self.assertEqual(split.count("codegen_parts"), 3)
+        self.assertEqual(split.program, whole.program)
+
+    def test_a_small_module_is_not_split(self) -> None:
+        lab = Lab(self, FILES)
+        auto, _ = self.build(lab, "", "4")
+        self.assertEqual(auto.count("codegen_parts"), 0)
+        self.assertEqual(auto.program, EXPECT)
+
+
+if __name__ == "__main__":
+    unittest.main()
