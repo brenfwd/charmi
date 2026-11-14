@@ -25,6 +25,17 @@ MD_HEADING = re.compile(r"^(?P<hashes>#{1,6}) +(?P<title>.+?)\s*$")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 MAX_OUTLINE = 250
+
+
+def k_pattern(pattern: str) -> re.Pattern[str]:
+    """The case-insensitive regex of a `-k PATTERN`; one that does not compile (`\\{\\}`, `a(b`) is matched literally,
+    with a note on stderr, instead of a traceback."""
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as error:
+        print(f"x: -k `{pattern}` is not a valid regex ({error}); matching it literally", file=sys.stderr)
+        return re.compile(re.escape(pattern), re.IGNORECASE)
+
 PATH_EXTENSIONS = (".charmi", ".py", ".md", ".sh", ".ts", ".json", ".toml")
 MAX_BODY = 150
 MAX_SECTION = 150

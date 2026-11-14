@@ -917,5 +917,18 @@ class CtxTest(unittest.TestCase):
         self.assertIn("== src/demo.charmi:19-21", out)
 
 
+class KPatternTest(unittest.TestCase):
+    def test_a_bad_regex_is_matched_literally_with_a_note(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pat = common.k_pattern(r"\{\}(")
+        self.assertTrue(pat.search(r"see \{\}( here"))
+        self.assertFalse(pat.search("{}"))
+        self.assertIn("matching it literally", err.getvalue())
+
+    def test_a_good_regex_is_case_insensitive(self):
+        self.assertTrue(common.k_pattern("a|B").search("b"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from xcli.common import ROOT, TEXT_WIDTH, dispatch, git, newest_mtime, pick_compiler, read_lines, shorten
+from xcli.common import ROOT, TEXT_WIDTH, dispatch, git, k_pattern, newest_mtime, pick_compiler, read_lines, shorten
 
 
 FAILURE = re.compile(
@@ -128,7 +128,7 @@ def cmd_q_last(args: argparse.Namespace) -> int:
         print_log_report(lines, 1, log)
         return 0
     try:
-        pat = re.compile(args.k, re.IGNORECASE)
+        pat = k_pattern(args.k)
     except re.error as e:
         sys.exit(f"x q: bad -k pattern {args.k}: {e}")
     for n, line in enumerate(lines):
@@ -276,7 +276,7 @@ def print_stage_selection(lines: list[str], stages: list[Stage], args: argparse.
     """`--stage NAME` (a substring of the stage name): the stage's lines, or with -k its matching blocks; `-k` alone
     searches the whole log."""
     try:
-        pat = re.compile(args.k, re.IGNORECASE) if args.k else None
+        pat = k_pattern(args.k) if args.k else None
     except re.error as e:
         sys.exit(f"x why: bad -k pattern {args.k}: {e}")
     if not args.stage:

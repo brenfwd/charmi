@@ -8,7 +8,7 @@ import re
 import sys
 
 from xcli.common import (
-    FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, find_file, git, md_entries, missing_file, next_fence,
+    FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, find_file, git, k_pattern, md_entries, missing_file, next_fence,
     print_entries, print_range, read_lines, resolve, shorten,
 )
 
@@ -33,7 +33,7 @@ def cmd_d(args: argparse.Namespace) -> int:
     lines = read_lines(path)
     sections = md_entries(lines)
     if args.k:
-        pat = re.compile(args.k, re.IGNORECASE)
+        pat = k_pattern(args.k)
         bullets = [Entry(i + 1, 1, line, "") for i, line in enumerate(lines) if DECISION_BULLET.match(line)]
         for b in bullets:
             b.text = b.text.split(".**")[0]
@@ -129,10 +129,7 @@ def matcher(pattern: str | None):
     """A predicate for text matching the regex `pattern` (any text when None), case-insensitive."""
     if pattern is None:
         return lambda text: True
-    try:
-        regex = re.compile(pattern, re.IGNORECASE)
-    except re.error as error:
-        sys.exit(f"x doc: bad regex `{pattern}`: {error}")
+    regex = k_pattern(pattern)
     return lambda text: bool(regex.search(text))
 
 
@@ -302,7 +299,7 @@ def cmd_todo(args: argparse.Namespace) -> int:
     headings = md_entries(lines)
     marks = [m.group("mark") for line in lines if (m := ITEM.match(line))]
     print(f"== {os.path.relpath(path, ROOT)}: {marks.count('x')} done, {len(marks) - marks.count('x')} open")
-    pat = re.compile(args.k, re.IGNORECASE) if args.k else None
+    pat = k_pattern(args.k) if args.k else None
     opens = [i for i, line in enumerate(lines) if (m := ITEM.match(line)) and m.group("mark") != "x"]
     if not pat and not args.all and len(opens) > TODO_LISTING_LIMIT:
         print_open_counts(lines, headings, opens)
