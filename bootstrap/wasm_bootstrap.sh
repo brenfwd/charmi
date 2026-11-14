@@ -39,6 +39,8 @@
 #   --from-tree  stage 0 compiles this tree's charmc, not the seed's commit
 #                (checks that the seed still compiles HEAD; never cached)
 #   --no-cache   rebuild stage 1 even when the cache has it
+#   --print-stage1  print the cached stage-1 charmc this tree's seed maps to (even if not built yet) and exit;
+#                the seed-compatibility check of tools/preflight.py uses exactly that compiler (D-3276)
 # Environment: CC (default cc) builds the interpreter and runs the C probes;
 # CLANG (default: the clang beside llvm-config, else clang) compiles the IR; LLVM_CONFIG (default: llvm-config-22,
 # llvm-config, ~/.local/opt/llvm-22/bin/llvm-config, Homebrew's llvm@22) gives LLVM's libraries;
@@ -54,6 +56,7 @@ level=O2
 stop=""
 from_tree=""
 use_cache=1
+print_stage1=""
 while [ $# -gt 0 ]; do
     case "$1" in
     --out) shift; out=${1:?--out needs a directory} ;;
@@ -62,6 +65,7 @@ while [ $# -gt 0 ]; do
     --stop-after) shift; stop=${1:?--stop-after needs 0, 1 or head} ;;
     --from-tree) from_tree=1 ;;
     --no-cache) use_cache="" ;;
+    --print-stage1) print_stage1=1 ;;
     -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
     *) echo "wasm_bootstrap: unknown option $1" >&2; exit 2 ;;
     esac
@@ -209,6 +213,7 @@ if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ "$stop" != 0 ]; then
     key=$(printf '%s\n' "$KEYVER" "$want" "$triple" "$facts" "$($LLVM_CONFIG --version)" "$($LLVM_CONFIG --prefix)" \
         "$CLANG" "$($CLANG --version | head -1)" "$llvm_link" "$link_os" | sha | cut -c1-16)
     cache=${CHARMI_WASM_STAGE1_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/charmi-chain/wasm-stage1}/$key
+    [ -n "$print_stage1" ] && { echo "$cache/charmc"; exit 0; }
     if [ -x "$cache/charmc" ]; then
         cp "$cache/charmc" "$out/stage1/charmc" || die "cannot copy $cache/charmc"
         say "stage 0 and stage 1: cached ($cache/charmc)"
