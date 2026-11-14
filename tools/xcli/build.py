@@ -118,6 +118,7 @@ def resolve_test_module(name: str) -> str:
     raise TestModuleError(f"x test: {name} is ambiguous; name one of:" + "".join(f" tests.{d}.{name}" for d in dirs))
 
 
+CORPUS_DIRS = ("run", "reject", "test")  # the trees tests/run_tests.py discovers
 BARE_NAME = re.compile(r"^\w[\w.-]*$")
 
 
@@ -125,7 +126,7 @@ def names_a_corpus_test(name: str) -> bool:
     """Whether `name` is a bare word that is no test module but starts a corpus test's name (tests/run/NAME.charmi,
     tests/reject/NAME*, tests/test/NAME*, ...)."""
     return bool(BARE_NAME.match(name)) and not test_module_packages(name) and any(
-        not f.endswith(".py") for f in glob.glob(os.path.join(ROOT, "tests", "*", glob.escape(name) + "*")))
+        glob.glob(os.path.join(ROOT, "tests", kind, glob.escape(name) + "*")) for kind in CORPUS_DIRS)
 
 
 def corpus_filter_arguments(argv: list[str]) -> list[str]:
@@ -133,15 +134,21 @@ def corpus_filter_arguments(argv: list[str]) -> list[str]:
     TestModuleError when test modules are named in the same run."""
     out: list[str] = []
     rest: list[str] = []
-    after_k = False
-    for arg in argv:
-        if not after_k and arg != "-k" and names_a_corpus_test(arg):
+    converted = False
+    args = iter(argv)
+    for arg in args:
+        if arg == "-k":  # its value is a pattern, whatever it looks like
+            value = next(args, None)
+            kept = [arg] if value is None else [arg, value]
+            rest += kept
+            out += kept
+        elif names_a_corpus_test(arg):
             out += ["-k", arg]
+            converted = True
         else:
             rest.append(arg)
             out.append(arg)
-        after_k = arg == "-k" and not after_k
-    if len(out) != len(rest) and names_a_module(unittest_arguments(rest) or []):
+    if converted and names_a_module(unittest_arguments(rest) or []):
         raise TestModuleError("x test: test modules and corpus test names cannot run together; run them separately")
     return out
 

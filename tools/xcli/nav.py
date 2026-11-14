@@ -234,8 +234,10 @@ def filtered_pathspecs(paths: list[str], include: list[str], exclude: list[str])
     so the globs narrow the paths instead of adding to them) and cut by `--exclude` globs, each matched at any depth."""
     if include:
         paths = [spec for p in paths for spec in
-                 ([p] if os.path.isfile(os.path.join(ROOT, p)) else [f":(glob){p.rstrip('/')}/**/{g}" for g in include])]
-    return paths + [f":(exclude,glob)**/{g}" for g in exclude]
+                 ([p] if os.path.isfile(os.path.join(ROOT, p))  # a named file is searched whatever its name
+                  else [f":(glob){p.rstrip('/') or '.'}/**/{g}" for g in include])]
+    # `**/` matches at any depth; a glob pathspec does not match below a directory it names, so `/**` too
+    return paths + [f":(exclude,glob)**/{g}{below}" for g in exclude for below in ("", "/**")]
 
 
 def cmd_grep(args: argparse.Namespace) -> int:
@@ -414,10 +416,10 @@ def add_grep(sub) -> None:
     g.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
     g.add_argument("-c", "--count", action="store_true",
                    help="only file names with their hit counts (with -l too: the same as -c)")
-    for flag in ("--include", "--exclude"):
-        g.add_argument(flag, action="append", default=[], metavar="GLOB",
-                       help=f"{flag} GLOB: only files (any depth) matching GLOB" if flag == "--include"
-                       else f"{flag} GLOB: skip files (any depth) matching GLOB; repeatable")
+    g.add_argument("--include", action="append", default=[], metavar="GLOB",
+                   help="only files (any depth, below the paths) matching GLOB; repeatable; named files are kept")
+    g.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                   help="skip files and directories (any depth) matching GLOB; repeatable")
     for flag, dest in (("-A", "after"), ("-B", "before"), ("-C", "context")):
         g.add_argument(flag, dest=dest, type=int, default=0, metavar="N",
                        help=f"{flag} N: N context lines per hit (at most {MAX_CONTEXT}); `./x at FILE:LINE` shows more")

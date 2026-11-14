@@ -364,6 +364,10 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(out.splitlines(), ["src/a.charmi", "src/sub/c.charmi"])
         _, out = self.run_ctx("grep", "-l", "foo", "src", "--exclude", "*.md", "--exclude", "sub/*")
         self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi"])
+        _, out = self.run_ctx("grep", "-l", "foo", "src", "--exclude", "sub")
+        self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi", "src/notes.md"])
+        _, out = self.run_ctx("grep", "-l", "foo", "src/a.charmi", "--include", "*.md")
+        self.assertEqual(out.splitlines(), ["src/a.charmi"])
         code, _ = self.run_ctx("grep", "-l", "foo", "src", "--include", "*.rs")
         self.assertEqual(code, 1)
 

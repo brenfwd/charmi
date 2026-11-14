@@ -214,6 +214,8 @@ def cmd_doc(args: argparse.Namespace) -> int:
         keep = matcher(args.k)
         shown = [e for e in sections if (keep(e.name) if args.k else e.depth <= args.depth)]
         print_entries(shown)
+        if not shown:
+            print(f"no heading in {rel} matches /{args.k}/", file=sys.stderr)
         return 0 if shown else 1
     query = " ".join(args.query).lower()
     hits = [e for e in sections if query in e.name.lower()]
