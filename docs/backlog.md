@@ -392,10 +392,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   literals), `try_from` keeping its input's facts (a test), `xs.indices()` (decided against: `0..xs.len()` is proven).
 - A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check
   (FF3, D-2760..D-2769): needs per-function sema error tracking and a lowering that skips errored bodies.
-- The check cache keys a callee's signature, not its body (checkkey), but range analysis reads callee bodies: an
-  accessor (D-1730) edited into a non-accessor leaves a caller's cached "proven" index stale until the caller changes.
-  The write summaries of D-2762 avoid it by not caching such a function (`read_callee_writes`); accessors need the
-  same, or the accessor shape keyed per callee.
 - `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P005 (the slice form is proven): the second test's
   length is a call result whose equality with `xs.len` is dropped at the `and`'s join, while its pred keeps the fact.
 
