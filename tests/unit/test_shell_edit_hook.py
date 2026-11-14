@@ -12,7 +12,8 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-spec = importlib.util.spec_from_file_location("no_shell_edits", os.path.join(ROOT, ".claude", "hooks", "no_shell_edits.py"))
+HOOK = os.path.join(ROOT, ".claude", "hooks", "no_shell_edits.py")
+spec = importlib.util.spec_from_file_location("no_shell_edits", HOOK)
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
 
