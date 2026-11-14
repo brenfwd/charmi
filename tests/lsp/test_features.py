@@ -2857,8 +2857,8 @@ class FiberFeatureTest(unittest.TestCase):
         self.assertIn("InitError!", h)
         # fiber-select (D-2950): the signature and the doc's wake-up order
         h = self.hover("fiber.select(", 7)
-        self.assertIn("fn select(", h)
-        self.assertIn("Selected(T)", h)
+        self.assertIn("fn std.fiber.select(", h)
+        self.assertIn("std.fiber.Selected(u32)", h)
         self.assertIn("A waiting value wins", h)
 
     def test_completion(self):
