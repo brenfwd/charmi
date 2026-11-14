@@ -216,6 +216,71 @@ class DocTest(unittest.TestCase):
         g = self.page("m", "geo.html")
         self.assertIn("<pre><code>```\ninner\n</code></pre>\n<p>after</p>", g)
 
+    def test_unit2_items_imports_nav(self) -> None:
+        """Imports on the page, nested members, extern fns, `--private`, short type signatures, the side bar (12k unit 2)."""
+        with open(os.path.join(self.pkg, "src", "geo.charmi"), "a") as f:
+            f.write("""
+/// A box with a nested type.
+pub const Outer = struct {
+    /// The inner type.
+    pub const Inner = struct {
+        /// Deep field.
+        pub deep: i32,
+    }
+    pub const Color = enum { Red, Green }
+}
+
+extern "C" {
+    /// Adds in C.
+    pub fn c_add(a: i32, b: i32) i32
+}
+
+/// ~~~
+/// let s: []u8 = "```"
+/// testing.expect_eq(usize, 3, s.len)?
+/// ~~~
+pub fn tilded() void {}
+
+/// # Title
+/// - first item of the list.
+pub const LISTY: i32 = 1
+""")
+        r = self.charmi("doc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        g = self.page("m", "geo.html")
+        # the module's imports are on its page (the examples see them)
+        self.assertIn('<pre class="imports"><code>import std.mem.Allocator\nimport std.testing\n</code></pre>', g)
+        # nested type: listed with its members, under the outer type's anchor
+        self.assertIn('id="Outer.Inner"', g)
+        self.assertIn('id="Outer.Inner.deep"', g)
+        self.assertIn("<p>Deep field.</p>", g)
+        # a short type is shown whole
+        self.assertIn("pub const Color = enum { Red, Green }", g)
+        # extern functions
+        self.assertIn('<h2 id="c_add">', g)
+        self.assertIn("<p>Adds in C.</p>", g)
+        # a tilde fence is a block, with a backtick line inside it
+        self.assertIn("<pre class=\"example\"><code>let s: []u8 = &quot;```&quot;", g)
+        # the summary is prose, not raw Markdown
+        self.assertIn("first item of the list.</td>", g)
+        self.assertNotIn("# Title", g.split("<table class=\"summary\">")[1].split("</table>")[0])
+        # std is collapsed in the side bar
+        self.assertIn('<details><summary class="kind">std</summary>', g)
+        self.assertNotIn("private_helper", g)
+        r = self.charmi("doc", "--private")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        g = self.page("m", "geo.html")
+        self.assertIn('<h2 id="private_helper">', g)
+        self.assertIn('id="Point.hidden"', g)
+        self.assertIn('id="Point.secret"', g)
+
+    def test_tilde_fence_example_runs(self) -> None:
+        with open(os.path.join(self.pkg, "src", "geo.charmi"), "a") as f:
+            f.write("\n/// ~~~\n/// let s: []u8 = \"```\"\n/// testing.expect_eq(usize, 3, s.len)?\n/// ~~~\npub fn tilded() void {}\n")
+        r = self.charmi("test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("doc: tilded", r.stdout)
+
     def test_syntax_error_skips_the_module(self) -> None:
         """A module that does not parse is warned about and left out; the others are documented (D-2082)."""
         with open(os.path.join(self.pkg, "src", "broken.charmi"), "w") as f:

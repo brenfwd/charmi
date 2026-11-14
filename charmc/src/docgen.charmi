@@ -38,7 +38,7 @@ import std.testing
 import testrun
 
 pub const DOC_USAGE: []u8 =
-    \\usage: charmi doc [std|DIR] [--open] [-o DIR] [--stdlib DIR]
+    \\usage: charmi doc [std|DIR] [--open] [--private] [-o DIR] [--stdlib DIR]
     \\
     \\  Writes the documentation of the package around the current directory
     \\  (or of the package in DIR) and of the standard library as HTML into the
@@ -47,6 +47,7 @@ pub const DOC_USAGE: []u8 =
     \\  signature as written and its `///` comment as Markdown; a module's doc
     \\  is the file's leading `//` comment.  No configuration, no network.
     \\
+    \\  --private      document private items too
     \\  --open         open target/doc/index.html in the browser afterwards
     \\                 ($BROWSER, else xdg-open or open)
     \\  -o DIR         write the site into DIR instead
@@ -93,6 +94,8 @@ const Module = struct {
     is_std: bool,
     /// The leading `//` comment's text.
     doc: R,
+    /// The module's import lines, as written, one per line (doc examples see them).
+    imports: R,
     first: u32,
     end: u32,
 }
@@ -116,9 +119,11 @@ const Site = linear struct {
     mods: List(Module),
     items: List(Item),
     warnings: u32,
+    /// `--private`.
+    private: bool,
 
     fn deinit(self: Self) void {
-        let Site { pool, mods, items, warnings: _ } = self
+        let Site { pool, mods, items, warnings: _, private: _ } = self
         pool.deinit()
         mods.deinit()
         items.deinit()
@@ -302,6 +307,8 @@ const Walk = struct {
     // Byte ranges (start, end pairs) of every `@doc` attribute in the file:
     // none is part of a signature, wherever it is written (D-2610).
     doc_attrs: []u32,
+    // `--private`: private items are documented too.
+    private: bool,
 }
 
 fn push_item(
@@ -319,7 +326,7 @@ fn push_item(
         nm
     } else {
         let pa = match site.items.get(parent as usize) {
-            Some(p) => p.name,
+            Some(p) => p.anchor,
             None => return Err(Abort.Internal),
         }
         let a0 = site.mark()
@@ -442,7 +449,8 @@ fn header_end(text: []u8, from: usize, end: usize) usize {
 }
 
 // The members of type node `t` (fields, variants, methods, constants) under
-// item `parent`.
+// item `parent`; nested types list theirs in turn.
+@recursive(max_depth = 64)
 fn add_members(
     site: &mut Site,
     a: &Ast,
@@ -466,7 +474,7 @@ fn add_members(
         match node_kind(a, f) {
             Some(k) => match k {
                 Kind.FieldDecl(fd) => {
-                    if not fd.is_pub { continue }
+                    if not shown(w, fd.is_pub, false) { continue }
                     let nm = a.name(fd.name)
                     let end = if byte(w.text, (sp.end -% 1) as usize) == b',' {
                         sp.end -% 1
@@ -503,55 +511,173 @@ fn add_members(
         }
     }
     for d in a.list(decls) {
-        let sp = past_doc_attrs(a, w.text, d, span_of(a, d) ?? continue)
-        match node_kind(a, d) {
-            Some(k) => match k {
-                Kind.FnDecl(fd) => {
-                    if not fd.head.is_pub and not is_iface { continue }
-                    let end = match fd.body {
-                        Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
-                        None => sp.end,
-                    }
-                    let nm = a.name(fd.name)
-                    _ = push_item(
-                        site,
-                        w,
-                        parent,
-                        K_FN,
-                        nm,
-                        sp.start as usize,
-                        end as usize,
-                        doc_of(a, fd.head),
-                    )?
-                },
-                Kind.ConstDecl(cd) => {
-                    if not cd.head.is_pub { continue }
-                    let vs = match cd.value {
-                        Some(v) => match span_of(a, v) { Some(s) => s.start, None => sp.end },
-                        None => sp.end,
-                    }
-                    let end = const_sig_end(w.text, sp.start as usize, sp.end as usize, vs as usize)
-                    let nm = a.name(cd.name)
-                    _ = push_item(
-                        site,
-                        w,
-                        parent,
-                        K_CONST,
-                        nm,
-                        sp.start as usize,
-                        end,
-                        doc_of(a, cd.head),
-                    )?
-                },
-                _ => {},
-            },
-            None => {},
-        }
+        add_decl(site, a, w, parent, d, is_iface)?
     }
     Ok()
 }
 
-// The public items of module node `m`.
+// Whether a declaration is documented: a public one, any with `--private`, and
+// every method of an interface (they have no `pub`).
+fn shown(w: &Walk, is_pub: bool, is_iface: bool) bool { is_pub or w.private or is_iface }
+
+// A function (a method, an `extern` function): its signature up to its body;
+// a function returning a type also lists that type's members under it.
+fn add_fn(
+    site: &mut Site,
+    a: &Ast,
+    w: &Walk,
+    parent: u32,
+    sp: diagnostics.Span,
+    fd: &ast.FnDecl,
+) Abort!void {
+    let end = match fd.body {
+        Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
+        None => sp.end,
+    }
+    let idx = push_item(
+        site,
+        w,
+        parent,
+        K_FN,
+        a.name(fd.name),
+        sp.start as usize,
+        end as usize,
+        doc_of(a, fd.head),
+    )?
+    if returned_type(a, fd.body) is Some(t) { add_members(site, a, w, idx, t, false)? }
+    Ok()
+}
+
+// A constant, or a type (`const T = struct { .. }`) with its members.
+fn add_const(
+    site: &mut Site,
+    a: &Ast,
+    w: &Walk,
+    parent: u32,
+    sp: diagnostics.Span,
+    cd: &ast.ConstDecl,
+) Abort!void {
+    let nm = a.name(cd.name)
+    if cd.value is Some(t) and is_type_node(a, t) {
+        let ts = span_of(a, t) ?? return Ok()
+        let iface = match node_kind(a, t) {
+            Some(tk) => tk is Kind.InterfaceType(_),
+            None => false,
+        }
+        let end = type_sig_end(w.text, ts.start as usize, ts.end as usize)
+        let idx = push_item(
+            site,
+            w,
+            parent,
+            K_TYPE,
+            nm,
+            sp.start as usize,
+            end,
+            doc_of(a, cd.head),
+        )?
+        return add_members(site, a, w, idx, t, iface)
+    }
+    let vs = match cd.value {
+        Some(x) => match span_of(a, x) { Some(s) => s.start, None => sp.end },
+        None => sp.end,
+    }
+    let end = const_sig_end(w.text, sp.start as usize, sp.end as usize, vs as usize)
+    _ = push_item(site, w, parent, K_CONST, nm, sp.start as usize, end, doc_of(a, cd.head))?
+    Ok()
+}
+
+// The text up to a type's `{` (`pub const Point = linear struct`), or all of
+// it when it is one short line (`pub const Color = enum { Red, Green }`).
+fn type_sig_end(text: []u8, from: usize, end: usize) usize {
+    let whole = sub(text, from, end)
+    if whole.len <= 80 and not contains(whole, "\n") { return end }
+    header_end(text, from, end)
+}
+
+// One declaration of a type's body or of a module: a function, a constant or
+// type, or (in a module) a macro, an import or an `extern` block's functions.
+fn add_decl(site: &mut Site, a: &Ast, w: &Walk, parent: u32, d: NodeId, is_iface: bool) Abort!void {
+    let sp = past_doc_attrs(a, w.text, d, span_of(a, d) ?? return Ok())
+    let k = node_kind(a, d) ?? return Ok()
+    match k {
+        Kind.FnDecl(fd) => {
+            if shown(w, fd.head.is_pub, is_iface) { add_fn(site, a, w, parent, sp, fd)? }
+        },
+        Kind.ConstDecl(cd) => {
+            if shown(w, cd.head.is_pub, false) { add_const(site, a, w, parent, sp, cd)? }
+        },
+        Kind.ExternBlock(eb) => {
+            if parent != NO_PARENT { return Ok() }
+            for f in a.list(eb.fns) {
+                let fsp = past_doc_attrs(a, w.text, f, span_of(a, f) ?? continue)
+                let fk = node_kind(a, f) ?? continue
+                if fk is Kind.FnDecl(fd) and shown(w, true, false) {
+                    add_fn(site, a, w, NO_PARENT, fsp, fd)?
+                }
+            }
+        },
+        Kind.MacroItem(mi) => {
+            if parent != NO_PARENT or not shown(w, mi.head.is_pub, false) { return Ok() }
+            let first = sub(
+                w.text,
+                sp.start as usize,
+                header_end(w.text, sp.start as usize, sp.end as usize),
+            )
+            let end = sp.start as usize +% first.len
+            _ = push_item(
+                site,
+                w,
+                NO_PARENT,
+                K_MACRO,
+                doctest.item_name(first),
+                sp.start as usize,
+                end,
+                doc_of(a, mi.head),
+            )?
+        },
+        Kind.ImportDecl(im) => {
+            if parent != NO_PARENT or not im.head.is_pub { return Ok() }
+            let segs = a.sym_list(im.path)
+            let last = match segs.get(segs.len -% 1) { Some(s) => a.name(*s), None => "" }
+            let nm = match im.alias { Some(al) => a.name(al), None => last }
+            _ = push_item(
+                site,
+                w,
+                NO_PARENT,
+                K_IMPORT,
+                nm,
+                sp.start as usize,
+                sp.end as usize,
+                doc_of(a, im.head),
+            )?
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+// The import lines of module node `m` as written, one per line, public or not.
+fn collect_imports(site: &mut Site, a: &Ast, w: &Walk, m: NodeId) Abort!R {
+    let a0 = site.mark()
+    let items = match node_kind(a, m) {
+        Some(k) => match k {
+            Kind.Module(x) => x.items,
+            _ => return Ok(site.since(a0)),
+        },
+        None => return Ok(site.since(a0)),
+    }
+    for id in a.list(items) {
+        let sp = past_doc_attrs(a, w.text, id, span_of(a, id) ?? continue)
+        let k = node_kind(a, id) ?? continue
+        if k is Kind.ImportDecl(_) {
+            site.pool.extend_from_slice(sub(w.text, sp.start as usize, sp.end as usize))?
+            site.pool.push(10)?
+        }
+    }
+    Ok(site.since(a0))
+}
+
+// The documented items of module node `m`.
 fn add_items(site: &mut Site, a: &Ast, w: &Walk, m: NodeId) Abort!void {
     let items = match node_kind(a, m) {
         Some(k) => match k {
@@ -561,106 +687,7 @@ fn add_items(site: &mut Site, a: &Ast, w: &Walk, m: NodeId) Abort!void {
         None => return Ok(),
     }
     for id in a.list(items) {
-        let sp = past_doc_attrs(a, w.text, id, span_of(a, id) ?? continue)
-        let k = node_kind(a, id) ?? continue
-        match k {
-            Kind.FnDecl(fd) => {
-                if not fd.head.is_pub { continue }
-                let end = match fd.body {
-                    Some(b) => match span_of(a, b) { Some(bs) => bs.start, None => sp.end },
-                    None => sp.end,
-                }
-                let nm = a.name(fd.name)
-                let idx = push_item(
-                    site,
-                    w,
-                    NO_PARENT,
-                    K_FN,
-                    nm,
-                    sp.start as usize,
-                    end as usize,
-                    doc_of(a, fd.head),
-                )?
-                if returned_type(a, fd.body) is Some(t) { add_members(site, a, w, idx, t, false)? }
-            },
-            Kind.ConstDecl(cd) => {
-                if not cd.head.is_pub { continue }
-                let nm = a.name(cd.name)
-                let v = cd.value
-                if v is Some(t) and is_type_node(a, t) {
-                    let ts = span_of(a, t) ?? continue
-                    let iface = match node_kind(a, t) {
-                        Some(tk) => tk is Kind.InterfaceType(_),
-                        None => false,
-                    }
-                    let end = header_end(w.text, ts.start as usize, ts.end as usize)
-                    let idx = push_item(
-                        site,
-                        w,
-                        NO_PARENT,
-                        K_TYPE,
-                        nm,
-                        sp.start as usize,
-                        end,
-                        doc_of(a, cd.head),
-                    )?
-                    add_members(site, a, w, idx, t, iface)?
-                } else {
-                    let vs = match v {
-                        Some(x) => match span_of(a, x) { Some(s) => s.start, None => sp.end },
-                        None => sp.end,
-                    }
-                    let end = const_sig_end(w.text, sp.start as usize, sp.end as usize, vs as usize)
-                    _ = push_item(
-                        site,
-                        w,
-                        NO_PARENT,
-                        K_CONST,
-                        nm,
-                        sp.start as usize,
-                        end,
-                        doc_of(a, cd.head),
-                    )?
-                }
-            },
-            Kind.MacroItem(mi) => {
-                if not mi.head.is_pub { continue }
-                let first = sub(
-                    w.text,
-                    sp.start as usize,
-                    header_end(w.text, sp.start as usize, sp.end as usize),
-                )
-                let nm = doctest.item_name(first)
-                let end = sp.start as usize +% first.len
-                _ = push_item(
-                    site,
-                    w,
-                    NO_PARENT,
-                    K_MACRO,
-                    nm,
-                    sp.start as usize,
-                    end,
-                    doc_of(a, mi.head),
-                )?
-            },
-            Kind.ImportDecl(im) => {
-                if not im.head.is_pub { continue }
-                let segs = a.sym_list(im.path)
-                let last = match segs.get(segs.len -% 1) { Some(s) => a.name(*s), None => "" }
-                let nm = match im.alias { Some(al) => a.name(al), None => last }
-                _ = push_item(
-                    site,
-                    w,
-                    NO_PARENT,
-                    K_IMPORT,
-                    nm,
-                    sp.start as usize,
-                    sp.end as usize,
-                    doc_of(a, im.head),
-                )?
-            },
-            _ => {},
-        }
+        add_decl(site, a, w, NO_PARENT, id, false)?
     }
     Ok()
 }
@@ -717,6 +744,7 @@ fn read_module(
         file: file,
         is_std: is_std,
         doc: doc,
+        imports: R { a: 0, b: 0 },
         first: first,
         end: first,
     })?
@@ -729,7 +757,10 @@ fn read_module(
             text: text,
             starts: starts.as_slice(),
             doc_attrs: doc_attrs.as_slice(),
+            private: site.private,
         }
+        let imports = collect_imports(site, &a, &w, root)?
+        if site.mods.get_mut(mi as usize) is Some(md) { md.imports = imports }
         add_items(site, &a, &w, root)?
     }
     let end = site.items.len().truncate(u32)
@@ -927,7 +958,7 @@ const STYLE: []u8 =
     \\@media (prefers-color-scheme:dark){:root{--fg:#d8dadd;--bg:#16181b;--muted:#8b949e;--code:#22262b;--link:#7aa7f0;--line:#2c3036}}
     \\*{box-sizing:border-box}body{margin:0;display:flex;font:15px/1.55 system-ui,sans-serif;color:var(--fg);background:var(--bg)}
     \\nav{width:260px;flex:none;height:100vh;position:sticky;top:0;overflow:auto;padding:16px;border-right:1px solid var(--line)}
-    \\nav ul{list-style:none;padding:0;margin:4px 0 12px}nav li{margin:2px 0;overflow-wrap:anywhere}
+    \\nav ul{list-style:none;padding:0;margin:4px 0 12px}nav li{margin:2px 0;overflow-wrap:anywhere}nav li.d1{padding-left:12px}nav li.d2{padding-left:24px}nav li.d3{padding-left:36px}nav summary{cursor:pointer}
     \\main{flex:1;min-width:0;max-width:960px;padding:16px 32px}
     \\a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
     \\code,pre{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:4px}
@@ -938,6 +969,7 @@ const STYLE: []u8 =
     \\.src{float:right;font-size:12px;font-weight:normal}.members{margin-left:20px}
     \\#search{width:100%;padding:6px 8px;font:inherit;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--fg)}
     \\#results li{font-size:13px}.summary td{padding:2px 12px 2px 0;vertical-align:top}
+    \\pre.imports{margin:6px 0}pre.imports::before{content:"imports (in scope in the examples)";display:block;font:11px system-ui,sans-serif;color:var(--muted);margin-bottom:4px}
     \\pre.lines{line-height:1.45}pre.lines span{display:block}pre.lines span:target{background:#ffe9a8;color:#000}
     \\@media (max-width:720px){body{display:block}nav{width:auto;height:auto;position:static;border-right:0}main{padding:12px 16px}}
     \\
@@ -976,6 +1008,35 @@ const SEARCH_JS: []u8 =
     \\})();
     \\
 
+// A side bar line for module `name`: a submodule is indented by its depth and
+// shows its last segment (`std.io.file` under `std.io`).
+fn sidebar_entry(out: &mut List(u8), name: []u8, is_std: bool, root: []u8) Abort!void {
+    var depth: usize = 0
+    var last: usize = 0
+    var i: usize = 0
+    while i < name.len {
+        if byte(name, i) == b'.' {
+            depth = depth +% 1
+            last = i +% 1
+        }
+        i = i +% 1
+    }
+    // `std.` is the group's own name
+    if is_std and depth > 0 { depth = depth -% 1 }
+    add(out, "<li class=\"d")?
+    doctest.add_dec(out, depth as u64)?
+    add(out, "\"><a href=\"")?
+    add(out, root)?
+    add(out, "m/")?
+    docmd.escape(out, name)?
+    add(out, ".html\" title=\"")?
+    docmd.escape(out, name)?
+    add(out, "\">")?
+    docmd.escape(out, if depth > 0 { sub(name, last, name.len) } else { name })?
+    add(out, "</a></li>\n")?
+    Ok()
+}
+
 // The page head and the side bar; `root` is the way back to the site root
 // (`` or `../`).
 fn page_head(out: &mut List(u8), site: &Site, title: []u8, root: []u8, pkg: []u8) Abort!void {
@@ -998,18 +1059,17 @@ fn page_head(out: &mut List(u8), site: &Site, title: []u8, root: []u8, pkg: []u8
     add(out, "<ul>\n")?
     for md in site.mods.as_slice() {
         if md.is_std and not std_open {
-            add(out, "</ul>\n<p class=\"kind\">std</p>\n<ul>\n")?
+            // std is collapsed (open on the page of `charmi doc std`)
+            add(out, "</ul>\n<details")?
+            add(out, if pkg == "std" { " open" } else { "" })?
+            add(out, "><summary class=\"kind\">std</summary>\n<ul>\n")?
             std_open = true
         }
-        add(out, "<li><a href=\"")?
-        add(out, root)?
-        add(out, "m/")?
-        docmd.escape(out, site.get(md.name))?
-        add(out, ".html\">")?
-        docmd.escape(out, site.get(md.name))?
-        add(out, "</a></li>\n")?
+        sidebar_entry(out, site.get(md.name), md.is_std, root)?
     }
-    add(out, "</ul>\n</nav>\n<main>\n")?
+    add(out, "</ul>\n")?
+    if std_open { add(out, "</details>\n")? }
+    add(out, "</nav>\n<main>\n")?
     Ok()
 }
 
@@ -1148,8 +1208,25 @@ fn item_html(
     Ok()
 }
 
+// `doc` without its leading blank and `#` heading lines and the list marker
+// of its first line: a summary is prose, never raw Markdown block syntax.
+fn summary_start(doc: []u8) []u8 {
+    var rest = doctest.trim(doc)
+    while byte(rest, 0) == b'#' {
+        var nl: usize = 0
+        while nl < rest.len and byte(rest, nl) != 10 { nl = nl +% 1 }
+        rest = doctest.trim(sub(rest, nl, rest.len))
+    }
+    let c = byte(rest, 0)
+    if (c == b'-' or c == b'*' or c == b'+') and byte(rest, 1) == 32 {
+        rest = doctest.trim(sub(rest, 2, rest.len))
+    }
+    rest
+}
+
 // The first sentence of a doc (the summary table's text).
-fn summary_of(doc: []u8) []u8 {
+fn summary_of(whole: []u8) []u8 {
+    let doc = summary_start(whole)
     var i: usize = 0
     while i < doc.len {
         let c = byte(doc, i)
@@ -1193,6 +1270,12 @@ fn module_page(
     docmd.escape(out, name.as_slice())?
     add(out, ".html\">source</a></h1>\n")?
     render_doc(env, site, warn, out, mdoc.as_slice(), ls, path.as_slice(), 1)?
+    if md.imports.b > md.imports.a {
+        // the doc examples of this module are compiled with these in scope
+        add(out, "<pre class=\"imports\"><code>")?
+        docmd.escape(out, site.get(md.imports))?
+        add(out, "</code></pre>\n")?
+    }
     // the summary: each top-level item and its first sentence
     var any = false
     var i = md.first as usize
@@ -1232,7 +1315,7 @@ fn module_page(
             var open = false
             while j < md.end as usize {
                 let mb = *(site.items.get(j) ?? break)
-                if mb.parent != i.truncate(u32) { break }
+                if mb.parent == NO_PARENT { break }
                 if not open {
                     add(out, "<div class=\"members\">\n")?
                     open = true
@@ -1539,6 +1622,7 @@ fn contains(hay: []u8, needle: []u8) bool {
 /// `charmi doc` (argv after `doc`): the exit status.
 pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var open = false
+    var private = false
     var out_dir: ?[]u8 = None
     var stdlib: ?[]u8 = None
     var what: ?[]u8 = None
@@ -1551,6 +1635,8 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             return Ok(0)
         } else if eq(a, "--open") {
             open = true
+        } else if eq(a, "--private") {
+            private = true
         } else if eq(a, "-o") or eq(a, "--stdlib") {
             i = i +% 1
             let v = *(argv.get(i) ?? return Ok(usage(env, "`", a, "` needs a DIR")))
@@ -1572,6 +1658,7 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         mods: List(Module).init(heap.page()),
         items: List(Item).init(heap.page()),
         warnings: 0,
+        private: private,
     }
     let r = run(env, ds, &mut site, what, out_dir, std_dir.as_slice(), open)
     site.deinit()
