@@ -169,6 +169,8 @@ def verdict(command: str, cwd: str) -> tuple[str, str]:
         advice.append("./x py <<'EOF'   with sub(p, old, new), resub(p, regex, repl), insert_after(p, anchor, text), "
                       "replace_decl(p, name, text), ...   (./x py --help lists them; nothing is written unless all "
                       "succeed)")
+        advice.append("  a line range: replace_lines(p, start, end, text, expect='text on the first line')")
+        advice.append("  checklist boxes: sub(p, '- [ ] 3.', '- [x] 3.') once per item")
     return "deny", (
         f"Unchecked shell edit ({', '.join(kinds)}) of {', '.join(files[:6])}"
         + (f" and {len(files) - 6} more" if len(files) > 6 else "")
