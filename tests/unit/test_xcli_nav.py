@@ -351,6 +351,28 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(both, self.run_ctx("grep", "-c", "foo", "src"))
         self.assertEqual(both[0], 0)
 
+    def test_grep_include_and_exclude_globs_narrow_the_paths(self):
+        self.grep_fixture()
+        self.write("src/notes.md", "foo notes\n")
+        os.makedirs(os.path.join(self.root, "src", "sub"))
+        self.write("src/sub/c.charmi", "fn c() {\n    foo\n}\n")
+        self.git("add", ".")
+        self.commit_all("more")
+        _, out = self.run_ctx("grep", "-l", "foo", "src", "--include", "*.md")
+        self.assertEqual(out.splitlines(), ["src/notes.md"])
+        _, out = self.run_ctx("grep", "-l", "foo", "src", "--include=*.charmi", "--exclude=b.*")
+        self.assertEqual(out.splitlines(), ["src/a.charmi", "src/sub/c.charmi"])
+        _, out = self.run_ctx("grep", "-l", "foo", "src", "--exclude", "*.md", "--exclude", "sub/*")
+        self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi"])
+        _, out = self.run_ctx("grep", "-l", "foo", "src", "--exclude", "sub")
+        self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi", "src/notes.md"])
+        _, out = self.run_ctx("grep", "-l", "foo", "src/a.charmi", "--include", "*.md")
+        self.assertEqual(out.splitlines(), ["src/a.charmi"])
+        _, out = self.run_ctx("grep", "-l", "foo", ":(glob)src/*.charmi", "--include", "*.md")
+        self.assertEqual(out.splitlines(), ["src/a.charmi", "src/b.charmi"])
+        code, _ = self.run_ctx("grep", "-l", "foo", "src", "--include", "*.rs")
+        self.assertEqual(code, 1)
+
     def test_grep_accepts_flags_that_are_already_its_behaviour(self):
         self.grep_fixture()
         plain = self.run_ctx("grep", "foo", "src")
@@ -559,6 +581,20 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("first item", out)
         self.assertIn("20-20", out)
+
+    def test_doc_k_filters_the_heading_listing_and_the_items(self):
+        self.write("docs/backlog.md", self.BACKLOG)
+        code, out = self.run_ctx("doc", "backlog", "-k", "^pars|SEMA")
+        self.assertEqual(code, 0)
+        self.assertIn("5-15\t  ## Parser", out.splitlines())
+        self.assertNotIn("Empty", out)
+        code, out = self.run_ctx("doc", "backlog", "-k", "numbered", "--items")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines()[1:], ["5-15\t  ## Parser", "14-14\t    1. numbered item"])
+        self.assertEqual(self.run_ctx("doc", "backlog", "-k", "nothing matches")[0], 1)
+        with self.assertRaises(SystemExit):
+            self.run_ctx("doc", "backlog", "-k", "")
+        self.assertEqual(self.run_ctx("doc", "backlog", "-k", "nothing", "--items")[0], 1)
 
     def test_doc_lead_prints_each_heading_with_its_first_lines(self):
         self.write("docs/backlog.md", self.BACKLOG)
