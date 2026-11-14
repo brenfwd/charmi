@@ -17,7 +17,7 @@ FAIL = r" \?\? return Err\(Abort\.Internal\)"
 RULES = [
     (re.compile(rf"\*\(({CHAIN}){FAIL}\)"), r"*\1?"),
     (re.compile(rf"(?<![\w)\]])\(({CHAIN}){FAIL}\)\.(?=\w)"), r"\1?."),
-    (re.compile(rf"(= )({CHAIN}){FAIL}$"), r"\1\2?"),
+    (re.compile(rf"(?<![=<>!])(= )({CHAIN}){FAIL}$"), r"\1\2?"),
 ]
 
 
