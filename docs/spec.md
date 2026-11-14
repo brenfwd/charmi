@@ -953,7 +953,7 @@ extern "c" {
 
 ### 7.4 Concurrency
 
-- A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type). A method named `send` or `sync` hides the property (3.2); `std.meta.send(T)` and `std.meta.sync(T)` read it for any `T`.
+- A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: every part is `Sync` and there is no interior mutability, or a std sync type; a linear std type is `Sync` only by its declaration, a user's linear type when its fields are). A method named `send` or `sync` hides the property (3.2); `std.meta.send(T)` and `std.meta.sync(T)` read it for any `T`.
 - `std.thread.spawn(alloc, stack_size, f: linear closure) (SpawnError, F)!JoinHandle(R)`: a failed spawn hands the linear closure back (4.7); `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.
 - `var s = std.thread.Scope.init(alloc)`, then `s.spawn(stack_size, f)` and `s.close()`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed, and each `ScopedHandle` (joined like a `JoinHandle`) keeps the closure's borrows alive until it is joined (decisions D-353).
 - `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `Shared(T)` (an immutable `T` behind counted linear handles: `clone()`, `get() &T`, `deinit()` per handle, the last destroys it; `Send` and `Sync` iff `T` is both; D-1791), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.
