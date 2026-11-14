@@ -336,7 +336,7 @@ fn decode(comptime P: type, r: &mut Reader) Error!P {
 }
 ```
 
-An associated item of `T` named like a reflection member wins over it (`T.name` is a user's `fn name` when `T` has one), so generic code that must name any type uses `std.meta.text.name(T)`, which no member hides (decisions D-1752). Types compare with `==` / `!=` in comptime code: `comptime if F == u8 { .. } else if F.kind_of == .Struct { .. }`.
+An associated item of `T` named like a reflection member wins over it (`T.name` is a user's `fn name` when `T` has one, `Channel(T).send` the channel's method), so generic code that must name any type uses `std.meta.text.name(T)`, and code that asks about any type uses `std.meta.send(T)`, `sync(T)`, `size(T)` and `align(T)`, which no member hides (decisions D-1752, D-3260). When such an item is used where the member was meant, the error there (`T001`, `T007`) names the member it hides and the reader to use. Types compare with `==` / `!=` in comptime code: `comptime if F == u8 { .. } else if F.kind_of == .Struct { .. }`.
 
 ### 3.3 Closures
 
@@ -939,7 +939,7 @@ extern "c" {
 
 ### 7.4 Concurrency
 
-- A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type).
+- A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type). A method named `send` or `sync` hides the property (3.2); `std.meta.send(T)` and `std.meta.sync(T)` read it for any `T`.
 - `std.thread.spawn(alloc, stack_size, f: linear closure) (SpawnError, F)!JoinHandle(R)`: a failed spawn hands the linear closure back (4.7); `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.
 - `var s = std.thread.Scope.init(alloc)`, then `s.spawn(stack_size, f)` and `s.close()`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed, and each `ScopedHandle` (joined like a `JoinHandle`) keeps the closure's borrows alive until it is joined (decisions D-353).
 - `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `Shared(T)` (an immutable `T` behind counted linear handles: `clone()`, `get() &T`, `deinit()` per handle, the last destroys it; `Send` and `Sync` iff `T` is both; D-1791), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.

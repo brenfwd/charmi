@@ -79,5 +79,8 @@ free
   `@cli.arg(..)` (see [Command-line arguments](31-command-line.md)).
 - `@field(x, "name")` reads a field by a comptime name.
 - Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`), `variants` (`name`, `payload`), `decls`.
+- A method or constant named like a member wins: `Channel(u32).send` is the channel's method, not the `bool`
+  property. Generic code that asks about any `T` calls `std.meta`'s `send(T)`, `sync(T)`, `size(T)`, `align(T)`
+  or `std.meta.text.name(T)`, which no member hides.
 
 Previous: [Interfaces and dyn](22-interfaces-and-dyn.md) | [Index](README.md) | Next: [Macros](24-macros.md)
