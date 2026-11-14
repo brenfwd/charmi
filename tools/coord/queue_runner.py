@@ -38,6 +38,7 @@ import merge_queue
 BATCH = {"smoke": 8, "full": 4}  # lanes per batch, by the gate their changes need
 IDLE_SECONDS = 1800
 QUEUE_LANE = "queue"
+GATE_CPU_WEIGHT = "10000"  # cgroup v2 maximum; lane scopes have 1000
 
 
 def queue_dir() -> str:
@@ -183,6 +184,8 @@ class Steps:
     def __init__(self, worktree: str):
         self.worktree = worktree
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{QUEUE_LANE}")
+        # Every lane waits on this one gate: its scopes get ten times a lane build's share of the CPUs (lib.sh).
+        os.environ.setdefault("CHARMI_CPU_WEIGHT", GATE_CPU_WEIGHT)
 
     def sh(self, *argv: str, env: dict | None = None, timeout: int = 7200) -> tuple[bool, str]:
         try:
