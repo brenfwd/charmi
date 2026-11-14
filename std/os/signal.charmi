@@ -20,9 +20,17 @@
 // handlers still running (a busy count), closes the write end -- the thread
 // reads the end of the pipe and returns -- and joins the thread.
 //
+// A signal that was ignored when `listen` ran (SIGHUP under `nohup`, SIGINT
+// in a background job) stays ignored and is not delivered; `stop` puts back
+// the action every other signal had.  The handler runs on the stack of the
+// thread it interrupts, with no `sigaltstack`: a fiber stack (32 KiB at the
+// least) must keep room for the kernel's signal frame, a few KiB.
+//
 // One listener per process (`AlreadyListening` otherwise): the handler finds
 // the pipe through one word.  A signal that finds the inbox full is dropped,
-// as the OS merges a signal that is already pending.
+// as the OS merges a signal that is already pending.  The words are
+// process-wide, so std tests that listen share one binary and run
+// sequentially.
 
 import std.fiber.Inbox
 import std.fiber.InboxSender
@@ -84,6 +92,15 @@ fn of_number(n: u8) ?Signal {
     None
 }
 
+// The place of `s` in `ALL`.
+fn slot(s: Signal) usize {
+    match s {
+        Signal.Hangup => 0,
+        Signal.Interrupt => 1,
+        Signal.Terminate => 2,
+    }
+}
+
 // The bit of `s` in a `Listener`'s set.
 fn bit(s: Signal) u8 {
     match s {
@@ -124,7 +141,7 @@ pub const Signals = @sync(true) pub(package) destructure linear struct {
         }
         let read_fd = fds[0]
         let write_fd = fds[1]
-        if not make_nonblocking(write_fd) {
+        if not sys.set_nonblocking(write_fd, true) {
             let e = sys.errno()
             close_pair(read_fd, write_fd)
             return Err(ListenError.Os(e))
@@ -161,11 +178,19 @@ pub const Signals = @sync(true) pub(package) destructure linear struct {
             },
         }
         var set: u8 = 0
+        var before: [3]usize = [SIG_DFL] ** 3
         for s in signals {
             if set & bit(s) == 0 {
-                set |= bit(s)
                 // SAFETY: `on_signal` is async-signal-safe (the module comment).
-                let _ = unsafe { signal(s.number(), Some(on_signal)) }
+                let prev = unsafe { set_action(s.number(), handler_address()) }
+                if prev == SIG_IGN {
+                    // `nohup`, a background job: stays ignored.
+                    // SAFETY: SIG_IGN puts back what was there.
+                    let _ = unsafe { set_action(s.number(), SIG_IGN) }
+                } else {
+                    set |= bit(s)
+                    before[slot(s) % 3] = prev
+                }
             }
         }
         Ok(Listener {
@@ -173,7 +198,8 @@ pub const Signals = @sync(true) pub(package) destructure linear struct {
             forwarder: forwarder,
             read_fd: read_fd,
             write_fd: write_fd,
-            set: set
+            set: set,
+            before: before
         })
     }
 }
@@ -186,16 +212,18 @@ pub const Listener = linear struct {
     forwarder: thread.JoinHandle(void),
     read_fd: i32,
     write_fd: i32,
-    // The signals handled (`bit`).
+    // The signals handled (`bit`) and the actions they had (`slot`): `stop`
+    // puts those back.
     set: u8,
+    before: [3]usize,
 
-    /// Restores the default action of every signal it handled, then stops
-    /// the forwarding thread.  Signals already in the inbox stay there.
+    /// Restores the action each signal it handled had before `listen`, then
+    /// stops the forwarding thread.  Signals already in the inbox stay there.
     pub fn stop(self: Self) void {
-        let Listener { sender: _, forwarder, read_fd, write_fd, set } = self
+        let Listener { sender: _, forwarder, read_fd, write_fd, set, before } = self
         for s in ALL {
-            // SAFETY: SIG_DFL (`None`) for a signal this listener handled.
-            if set & bit(s) != 0 { let _ = unsafe { signal(s.number(), None) } }
+            // SAFETY: an action `signal` returned, for a signal this listener handled.
+            if set & bit(s) != 0 { let _ = unsafe { set_action(s.number(), before[slot(s) % 3]) } }
         }
         // SAFETY: std.sys's signal words, accessed atomically everywhere.
         unsafe {
@@ -218,6 +246,9 @@ pub(package) fn retire_signals(s: Signals) void {
     let Signals { unused: _ } = s
 }
 
+/// The inbox size `listen` callers use for a few stop signals.
+pub const DEFAULT_CAP: usize = 4
+
 const SEQ_CST: u8 = 4
 // The forwarding thread's stack: a `read`, then the inbox's lock and waker.
 const FORWARD_STACK: usize = 65536
@@ -227,6 +258,23 @@ const FORWARD_CHUNK: usize = 16
 extern "c" {
     @stack_hint(16384)
     fn signal(sig: i32, handler: ?extern "c" fn(i32) void) usize
+}
+
+// `signal` with an action as an address: the same one std.testing declares.
+// SAFETY: `action` is SIG_DFL, SIG_IGN, `on_signal` or an address `signal` returned.
+unsafe fn set_action(sig: i32, action: usize) usize {
+    // SAFETY: a handler pointer is its address; `?fn` is a nullable pointer.
+    unsafe { signal(sig, @bit_cast(?extern "c" fn(i32) void, action)) }
+}
+
+// `signal`'s actions: SIG_DFL and SIG_IGN, else a handler's address.
+const SIG_DFL: usize = 0
+const SIG_IGN: usize = 1
+
+fn handler_address() usize {
+    let handler: extern "c" fn(i32) void = on_signal
+    // SAFETY: a function pointer's bits are its address.
+    unsafe { @bit_cast(usize, handler) }
 }
 
 // The handler: one byte, the signal's number, into the self-pipe.  Only
@@ -272,14 +320,6 @@ fn forward(inbox_at: usize, read_fd: i32) void {
             if of_number(buf[i]) is Some(s) { let _ = tx.try_send(s) }
             i += 1
         }
-    }
-}
-
-fn make_nonblocking(fd: i32) bool {
-    // SAFETY: `fcntl(F_GETFL)` / `fcntl(F_SETFL, int)` take no pointer.
-    unsafe {
-        let fl = sys.fcntl(fd, sys.F_GETFL)
-        fl >= 0 and sys.fcntl(fd, sys.F_SETFL, fl | sys.O_NONBLOCK) >= 0
     }
 }
 
@@ -346,4 +386,38 @@ test "one listener at a time; stop frees the slot" (env: Env) {
     defer rx.close()
     raise(Signal.Hangup)
     testing.expect(rx.recv() is Ok(Signal.Hangup))?
+}
+
+test "an ignored signal stays ignored; stop restores what was there" (env: Env) {
+    defer env.finish()
+    comptime if target.is_wasi() { return Ok() }
+    var inbox = Inbox(Signal).init(env.allocator(), 4)?
+    defer inbox.deinit()
+    // SAFETY: SIG_IGN is an action `signal` accepts.
+    let _ = unsafe { set_action(Signal.Hangup.number(), SIG_IGN) }
+    let listening = env.signals().listen(&inbox, &[Signal.Hangup, Signal.Terminate])?
+    var rx = match inbox.receiver() {
+        Some(r) => r,
+        None => {
+            listening.stop()
+            return Err(error.NoReceiver)
+        },
+    }
+    // The ignored SIGHUP is dropped by the kernel; the pipe keeps order, so
+    // the SIGTERM after it is the first message.
+    raise(Signal.Hangup)
+    raise(Signal.Terminate)
+    let first_is_term = rx.recv() is Ok(Signal.Terminate)
+    rx.close()
+    listening.stop()
+    testing.expect(first_is_term)?
+    // SAFETY: SIG_DFL puts the default back; `signal` returns what was there.
+    let (hup, term) = unsafe {
+        (
+            set_action(Signal.Hangup.number(), SIG_DFL),
+            set_action(Signal.Terminate.number(), SIG_DFL),
+        )
+    }
+    testing.expect(hup == SIG_IGN)?
+    testing.expect(term == SIG_DFL)?
 }

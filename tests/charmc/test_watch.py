@@ -46,9 +46,11 @@ if not _available():
 class Watcher:
     """A running `charmi watch`: its stderr lines arrive on a queue (read by a thread)."""
 
-    def __init__(self, cwd: str, env: dict[str, str], *args: str) -> None:
-        # Its own session, so stop() can send SIGINT to the whole group as a terminal's Ctrl-C does.
-        self.proc = subprocess.Popen([*_compiler.command(), "watch", "--no-clear", *args], cwd=cwd, env=env,
+    def __init__(self, cwd: str, env: dict[str, str], *args: str, ignore_hup: bool = False) -> None:
+        # Its own session, so stop() can send SIGINT to the whole group as a terminal's Ctrl-C does.  `ignore_hup`
+        # starts it as `nohup` does (SIGHUP ignored; the disposition survives `exec`).
+        wrapper = ["sh", "-c", 'trap "" HUP; exec "$@"', "sh"] if ignore_hup else []
+        self.proc = subprocess.Popen([*wrapper, *_compiler.command(), "watch", "--no-clear", *args], cwd=cwd, env=env,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                      text=True, start_new_session=True)
         self.lines: queue.Queue[str] = queue.Queue()
@@ -140,8 +142,8 @@ class WatchTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
 
-    def watch(self, *args: str) -> Watcher:
-        w = Watcher(self.pkg, self.env, *args)
+    def watch(self, *args: str, ignore_hup: bool = False) -> Watcher:
+        w = Watcher(self.pkg, self.env, *args, ignore_hup=ignore_hup)
         self.watchers.append(w)
         return w
 
@@ -251,7 +253,7 @@ class WatchTest(unittest.TestCase):
                 f'    let _ = env.fs().write_file("{pidfile}", "started")\n'
                 "    loop { env.clock().sleep(Duration.from_millis(50)) }\n}\n")
         self.write("src/main.charmi", prog)
-        for sig in (signal.SIGTERM, signal.SIGHUP):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(sig=sig.name):
                 if os.path.exists(pidfile):
                     os.remove(pidfile)
@@ -263,6 +265,17 @@ class WatchTest(unittest.TestCase):
                 w.wait_for(f"[Stopped by {sig.name}]", 10)
                 # watch.stop waited for the program to end before the watch exited.
                 self.assertEqual(self.programs(), [])
+
+    def test_ignored_hangup_stays_ignored(self) -> None:
+        # Started under `nohup` (SIGHUP ignored), the watch keeps ignoring it: the SIGHUP is no stop, and the
+        # SIGTERM after it (delivered in order) is the first one the watch sees.
+        w = self.watch("fmt", "--check", ignore_hup=True)
+        w.wait_for(WAITING)
+        os.kill(w.proc.pid, signal.SIGHUP)
+        os.kill(w.proc.pid, signal.SIGTERM)
+        self.assertEqual(w.proc.wait(timeout=TIMEOUT), 128 + signal.SIGTERM)
+        w.wait_for("[Stopped by SIGTERM]", 10)
+        self.assertNotIn("[Stopped by SIGHUP]", w.seen)
 
     def programs(self) -> list[int]:
         """The pids of the running executables of this test's watch (`charmi run` starts a copy in a temporary

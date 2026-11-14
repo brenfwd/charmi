@@ -29,6 +29,7 @@ import std.fiber.Inbox
 import std.fiber.InboxReceiver
 import std.heap
 import std.mem
+import std.os.signal
 import std.os.signal.Signal
 import std.process
 import std.process.Command
@@ -116,8 +117,6 @@ const GITIGNORE_MAX: u64 = 1000000
 
 const SIGTERM: i32 = 15
 const SIGKILL: i32 = 9
-// Signals waiting at once (the first stops the watch).
-const SIGNAL_CAP: usize = 4
 
 /// `st_mode`'s file type bits and the types the walk tells apart.
 const S_IFMT: u32 = 61440
@@ -288,18 +287,31 @@ pub fn main(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
 // watcher alone leaves nothing running.  The exit status is the shell's for
 // the signal (128 + its number).
 fn watch_with_signals(env: &Env, root: []u8, argv: [][]u8, opts: Options) Abort!u8 {
-    var signals = Inbox(Signal).init(heap.page(), SIGNAL_CAP)?
+    var signals = Inbox(Signal).init(heap.page(), signal.DEFAULT_CAP)?
     defer signals.deinit()
-    let Ok(listening) = env
+    let listening = match env
         .signals()
-        .listen(&signals, &[Signal.Interrupt, Signal.Terminate, Signal.Hangup]) else {
-        error_help(env, "cannot watch for signals", "check the limit on open files (`ulimit -n`)")
-        return Ok(1)
+        .listen(&signals, &[Signal.Interrupt, Signal.Terminate, Signal.Hangup]) {
+        Ok(l) => l,
+        Err(why) => {
+            error_help(env, "cannot watch for signals", listen_help(why))
+            return Ok(1)
+        },
     }
     defer listening.stop()
     var rx = signals.receiver() ?? return Ok(1)
     defer rx.close()
     watch_loop(env, root, argv, opts, &mut rx)
+}
+
+// What to try after `listen` failed.
+fn listen_help(why: signal.ListenError) []u8 {
+    match why {
+        signal.ListenError.AlreadyListening => "another part of this process already handles signals",
+        signal.ListenError.Unsupported => "this platform has no signals",
+        signal.ListenError.OutOfMemory => "the machine is out of memory",
+        signal.ListenError.Os(_) => "check the limit on open files (`ulimit -n`) and on threads",
+    }
 }
 
 // The signal waiting, if any (the watch polls it each tick).
@@ -451,11 +463,17 @@ fn supervise(
 ) WalkError!?Signal {
     let started = env.clock().now()
     var ch = child
+    // A `fmt` run finishes first, so a signal does not leave a file half
+    // written: the signal is kept until the child has exited.
+    var held: ?Signal = None
     loop {
         env.clock().sleep(ms(TICK_MS))
-        if signalled(rx) is Some(sig) {
-            stop(env, ch)
-            return Ok(Some(sig))
+        if held is None and signalled(rx) is Some(sig) {
+            if not opts.rescan_after {
+                stop(env, ch)
+                return Ok(Some(sig))
+            }
+            held = Some(sig)
         }
         match ch.try_wait() {
             Ok(Waited.Running(c)) => { ch = c },
@@ -465,6 +483,7 @@ fn supervise(
                     let _ = sys.notify_drain(st.notify)
                     if scan(root, st.notify) is Ok(f) { st.fp = f }
                 }
+                if held is Some(_) { return Ok(held) }
                 if not opts.quiet and not st.pending { say(env, "Waiting for changes...\n") }
                 return Ok(None)
             },
