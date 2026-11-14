@@ -45,6 +45,7 @@ TIMEOUT = 300 * max(1.0, run_tests.TIMEOUT_SCALE)
 LINUX_HOST_ONLY = {"cir std/heap/cexport.charmi", "cir reject/n002_export_reserved.charmi"}
 EXTERN_SYM_RE = re.compile(r'extern\s+"[^"]*"\s+fn\s+@([A-Za-z0-9_$.:]+)\s*\(')
 IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+SYMBOL_END_RE = re.compile(r"\((?:%|\))")  # where a cir fn's parameter list starts
 CONST_DECL_RE = re.compile(r"^\s*(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]*)?=", re.M)
 
 
@@ -115,7 +116,8 @@ def user_type_names(c: Case) -> set[str]:
 
 def is_user_instance(first_line: str, user_types: set[str]) -> bool:
     """True for a std generic instantiated with a user type (`fn @charmi.std.collections:...List(P).init(...)`)."""
-    return not user_types.isdisjoint(IDENT_RE.findall(first_line))
+    symbol = SYMBOL_END_RE.split(first_line, maxsplit=1)[0]  # the name with its type arguments, not the signature
+    return not user_types.isdisjoint(IDENT_RE.findall(symbol))
 
 
 def _strip_cir_comment_prefix(block: str) -> str:

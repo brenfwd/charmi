@@ -219,7 +219,7 @@ case "$cmd" in
         for a in "$@"; do
             if [ "$want_value" -eq 1 ]; then
                 # The value of `-k PATTERN` (unittest's name filter): keep it with its flag.
-                mod_args="$mod_args '$a'"
+                mod_args="$mod_args '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
                 want_value=0
                 continue
             fi

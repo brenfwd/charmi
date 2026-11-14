@@ -85,9 +85,10 @@ def live_worktrees(root: str) -> tuple[set[str], set[str]]:
     return branches, lanes
 
 
-def in_use_reason(root: str, name: str, branches: dict[str, str], now: float, grace_hours: float) -> str:
+def in_use_reason(root: str, name: str, branches: dict[str, str], worktrees: tuple[set[str], set[str]],
+                  now: float, grace_hours: float) -> str:
     """Why the lane of remote branch `name` still looks live ("" when it does not): a worktree or a fresh snapshot."""
-    wt_branches, wt_lanes = live_worktrees(root)
+    wt_branches, wt_lanes = worktrees
     lane = lane_of(name)
     if name in wt_branches or lane in wt_branches or lane in wt_lanes:
         return "live worktree"
@@ -113,6 +114,7 @@ def plan_cleanup(root: str, target_ref: str = "origin/master", remote: str = "or
         wanted = set(only_names) | {f"wip/{n}" for n in only_names}
         branches = {k: v for k, v in branches.items() if k in wanted}
 
+    worktrees = live_worktrees(root)
     to_delete: list[tuple[str, str, str]] = []
     to_keep: list[tuple[str, str, str]] = []
     for name in sorted(branches):
@@ -120,7 +122,7 @@ def plan_cleanup(root: str, target_ref: str = "origin/master", remote: str = "or
         # For a wip/<lane> commit whose single uncommitted snapshot commit sits on top of a merged HEAD,
         # never delete it if its snapshot commit has `+` diff not on master (`is_merged_into` checks `sha` directly!).
         merged, why = is_merged_into(root, target_sha, sha)
-        busy = "" if only_names or not merged else in_use_reason(root, name, branches, now, grace_hours)
+        busy = "" if only_names or not merged else in_use_reason(root, name, branches, worktrees, now, grace_hours)
         if busy:
             to_keep.append((name, sha, busy))
         elif merged:

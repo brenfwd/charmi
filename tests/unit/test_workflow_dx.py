@@ -207,6 +207,9 @@ class GoldenStdFilterTests(unittest.TestCase):
             self.assertIn("List(P).init", filtered)
             self.assertNotIn("List(u32).init", filtered)
             self.assertIn("fn @charmi.gen:main", filtered)
+            # A user type's name in a std signature (not in the instantiation) does not keep the function.
+            sig_only = "fn @charmi.std.io:std.io.use(%x.0: P) -> void {\n  bb0:\n    return\n}\n"
+            self.assertEqual(golden.filter_user_dump(case, "cir", sig_only), "")
 
 
 class DecisionsAndSeedManifestTests(unittest.TestCase):

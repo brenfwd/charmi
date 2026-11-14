@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -177,11 +176,11 @@ class CleanWaveSafetyTests(unittest.TestCase):
     def test_sweep_keeps_lanes_with_a_recent_wip_snapshot(self) -> None:
         self.merged_lane("lane")
         git(self.repo, "push", "-q", "origin", "lane:refs/heads/wip/lane")
-        res = self.clean(grace_hours=1)
-        self.assertEqual(res["deleted"], [])
-        self.assertEqual({why for _, _, why in res["kept"]}, {"recent wip snapshot", "recent wip snapshot"})
-        stale = time.time() + 7200  # two hours later the snapshot is old
-        to_delete, _ = clean_wave.plan_cleanup(self.repo, now=stale, grace_hours=1)
+        snapshot_time = int(git(self.repo, "log", "-1", "--format=%ct", "origin/wip/lane"))
+        to_delete, kept = clean_wave.plan_cleanup(self.repo, now=snapshot_time + 60, grace_hours=1)
+        self.assertEqual(to_delete, [])
+        self.assertEqual({why for _, _, why in kept}, {"recent wip snapshot"})
+        to_delete, _ = clean_wave.plan_cleanup(self.repo, now=snapshot_time + 7200, grace_hours=1)
         self.assertEqual([n for n, _, _ in to_delete], ["lane", "wip/lane"])
 
 
@@ -197,6 +196,9 @@ class XTestArgsTests(unittest.TestCase):
     def test_k_value_does_not_leave_unittest_mode(self) -> None:
         self.assertEqual(self.route("tests.unit.test_x", "-k", "name"), "unittest tests.unit.test_x -k 'name'")
         self.assertEqual(self.route("tests/unit/test_x.py", "-v", "-k", "a b"), "unittest tests.unit.test_x -v -k 'a b'")
+
+    def test_k_value_with_a_quote_is_escaped(self) -> None:
+        self.assertEqual(self.route("tests.unit.test_x", "-k", "it's"), "unittest tests.unit.test_x -k 'it'\\''s'")
 
     def test_corpus_filters_still_go_to_run_tests(self) -> None:
         self.assertEqual(self.route("-k", "foo"), "run_tests -k foo")
