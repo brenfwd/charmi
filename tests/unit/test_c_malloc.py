@@ -26,6 +26,7 @@ With the LLVM-libc and OpenSSL cache entries (ci.sh's `static` stage):
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,6 +44,52 @@ slow = unittest.skipIf(QUICK, "quick tier: the full ./ci.sh runs these")
 linux_host = unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (D-447)")
 
 USES_STD = "import std.heap\npub fn main() void { let _ = heap.page() }\n"
+
+
+class FamilyListTests(unittest.TestCase):
+    """The malloc family is spelled in three places (decisions D-2906): the
+    exports of std.heap.cexport, tools/staticlink.py and charmc's driver; and
+    a built LLVM-libc's Scudo wrappers must be the same set
+    (tools/llvm_libc_bump.py --check-malloc)."""
+
+    def names(self, path: str, pattern: str) -> set[str]:
+        with open(os.path.join(REPO, path), encoding="utf-8") as f:
+            return set(re.findall(pattern, f.read(), re.M))
+
+    def test_the_three_lists_agree(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import staticlink
+        family = set(staticlink.C_MALLOC_FAMILY)
+        self.assertEqual(self.names("std/heap/cexport.charmi", r"^pub fn (\w+)\("), family)
+        with open(os.path.join(REPO, "charmc/src/driver.charmi"), encoding="utf-8") as f:
+            block = f.read().split("const C_MALLOC_FAMILY: [_][]u8 = [", 1)[1].split("]", 1)[0]
+        self.assertEqual(set(re.findall(r'"(\w+)"', block)), family)
+
+    def test_check_malloc_against_the_built_libc(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import llvm_libc_bump
+        for arch in ("x86_64", "aarch64"):
+            libc = real_libc(arch)
+            if libc is None:
+                continue
+            with self.subTest(arch=arch):
+                self.assertEqual(llvm_libc_bump.malloc_family_drift(libc), [])
+
+    def test_check_malloc_reports_drift(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import llvm_libc_bump
+        import staticlink
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(len(llvm_libc_bump.malloc_family_drift(d)), 1)  # no libc.a
+            saved = staticlink.libc_malloc_family
+            staticlink.libc_malloc_family = lambda _d: (set(staticlink.C_MALLOC_FAMILY) - {"pvalloc"}) | {"malloc_new"}
+            try:
+                drift = llvm_libc_bump.malloc_family_drift(d)
+            finally:
+                staticlink.libc_malloc_family = saved
+            self.assertEqual(len(drift), 2)
+            self.assertIn("`malloc_new`: add it", drift[0])
+            self.assertIn("`pvalloc`: drop it", drift[1])
 
 
 class InterfaceTests(unittest.TestCase):
@@ -249,6 +296,7 @@ strdup: hello
 asprintf: 5 as-42
 fopen: 1
 opendir: 1
+fork: child malloc=1
 """
 
     def test_contract_both_allocators_both_arches(self):

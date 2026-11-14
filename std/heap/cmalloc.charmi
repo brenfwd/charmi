@@ -32,6 +32,66 @@ fn c_state() *mut u8
 // SAFETY: an intrinsic; `dst` is writable for `n` bytes
 unsafe fn set_raw(dst: *mut u8, v: u8, n: usize) void
 
+// Words of the global after the Gpa state: whether the fork handlers are
+// registered (0 / 1), and how often the prepare handler ran (for tests).
+const FORK_HANDLERS_AT: usize = 4080
+const FORKS_AT: usize = 4088
+
+// The word at `off` of the C allocator's global.
+fn state_word(off: usize) *mut usize {
+    comptime if heap.GpaState.size > FORK_HANDLERS_AT {
+        @compile_error("GpaState overlaps the fork words of heap.c_state")
+    }
+    // SAFETY: `off` is a word of the 4096-byte, 16-aligned global past the
+    // Gpa state.
+    unsafe { @bit_cast(*mut usize, c_state().add(off)) }
+}
+
+extern "c" {
+    @stack_hint(4096)
+    fn pthread_atfork(
+        prepare: extern "c" fn() void,
+        parent: extern "c" fn() void,
+        child: extern "c" fn() void,
+    ) i32
+}
+
+// `fork` with another thread inside the allocator: the prepare handler
+// takes every lock (waiting for that thread to leave), the parent's and the
+// child's release them, so the child's only thread finds the allocator
+// usable (D-2905; before, a lock held at the fork stayed held in the child).
+extern "c" fn fork_prepare() {
+    // SAFETY: the state's locks; `fork_parent` or `fork_child` releases them.
+    unsafe {
+        let _ = sys.atomic_add(usize, state_word(FORKS_AT), 1, sys.RELAXED)
+        heap.gpa_lock_all(state())
+    }
+}
+
+extern "c" fn fork_parent() {
+    // SAFETY: `fork_prepare` took the locks on this thread.
+    unsafe { heap.gpa_unlock_all(state()) }
+}
+
+extern "c" fn fork_child() {
+    // SAFETY: `fork_prepare` took the locks in the parent; the child's one
+    // thread is the one that holds them.
+    unsafe { heap.gpa_unlock_all(state()) }
+}
+
+// Registers the fork handlers once per process, at the first allocation
+// (`pthread_atfork` may allocate: the flag is set first, so that call does
+// not register again).
+fn ensure_fork_handlers() void {
+    // SAFETY: an atomic word of the global.
+    unsafe {
+        let w = state_word(FORK_HANDLERS_AT)
+        if sys.atomic_load(usize, w, sys.RELAXED) != 0 { return }
+        if sys.atomic_cmpxchg(usize, w, 0, 1, sys.ACQUIRE, sys.RELAXED) != 0 { return }
+        let _ = pthread_atfork(fork_prepare, fork_parent, fork_child)
+    }
+}
+
 // The C allocator's Gpa state.
 fn state() *mut heap.GpaState {
     comptime if heap.GpaState.size > 4096 or heap.GpaState.align > 16 {
@@ -45,6 +105,7 @@ fn state() *mut heap.GpaState {
 // A block of `size` bytes (at least 1) aligned to `align` (a power of two),
 // or None; `errno` is untouched.
 fn alloc(size: usize, align: usize) ?*mut u8 {
+    ensure_fork_handlers()
     var n = size
     if n == 0 { n = 1 }
     var a = align
@@ -215,6 +276,45 @@ pub(package) fn c_stats() heap.GpaStats {
 // -- tests ----------------------------------------------------------------------
 // The state is the process's: in a `--c-malloc=charmi` test run C code shares
 // it, so the tests compare counts before and after.
+
+extern "c" {
+    @stack_hint(4096)
+    fn fork() i32
+    @stack_hint(4096)
+    fn waitpid(pid: i32, status: *mut i32, options: i32) i32
+    @stack_hint(4096)
+    fn _exit(status: i32) never
+}
+
+// In a forked child: allocates and frees (a slab block and a large one),
+// exits 0 when the blocks came: the child handler left every lock free.
+fn forked_child() never {
+    let a = c_malloc(100)
+    let b = c_malloc(100000)
+    let ok = a.is_some() and b.is_some()
+    c_free(a)
+    c_free(b)
+    // SAFETY: the child ends here without running the parent's exit code.
+    unsafe { _exit(if ok { 0 } else { 1 }) }
+}
+
+test "fork: the handlers run and the child can allocate" {
+    c_free(c_malloc(1))
+    // SAFETY: an atomic word of the global.
+    let forks = unsafe { sys.atomic_load(usize, state_word(FORKS_AT), sys.RELAXED) }
+    // SAFETY: the child calls only the allocator and `_exit`.
+    let pid = unsafe { fork() }
+    if pid == 0 { forked_child() }
+    testing.expect(pid > 0)?
+    var status: i32 = 0 - 1
+    // SAFETY: `status` is a writable i32.
+    let waited = unsafe { waitpid(pid, &mut status as *mut i32, 0) }
+    testing.expect(waited == pid and status == 0)?
+    // SAFETY: as above.
+    testing.expect(
+        unsafe { sys.atomic_load(usize, state_word(FORKS_AT), sys.RELAXED) } == forks +% 1,
+    )?
+}
 
 fn addr(p: *mut u8) usize {
     // SAFETY: reading a pointer's bits is defined.
