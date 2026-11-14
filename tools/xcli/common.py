@@ -100,6 +100,13 @@ def code_entries(lines: list[str], decl: re.Pattern, consts: re.Pattern | None) 
     return out
 
 
+def opens_block(line: str) -> bool:
+    """A line at a declaration's own indentation that continues its signature rather than closing it: `) void {` or a
+    lone `{`."""
+    text = line.strip()
+    return text.startswith("{") or (text[0] in ")]" and text.endswith("{"))
+
+
 def block_end(lines: list[str], start: int, indent: int) -> int:
     end = start
     for j in range(start + 1, len(lines)):
@@ -109,6 +116,8 @@ def block_end(lines: list[str], start: int, indent: int) -> int:
         this = len(line) - len(line.lstrip(" "))
         if this > indent:
             end = j
+        elif this == indent and opens_block(line):
+            end = j  # a signature continued over lines: `) void {`, `{`
         elif this == indent and line.lstrip()[0] in "})]":
             return j + 1
         else:
