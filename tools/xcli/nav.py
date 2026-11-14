@@ -10,14 +10,23 @@ import sys
 
 from xcli.common import (
     MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, find_file, git, k_pattern, missing_file, per_name, print_entries, print_range,
-    read_lines, resolve, shorten,
+    read_lines, resolve, revision_file, shorten,
 )
 
 LINE_RANGE = re.compile(r"(\d+)-(\d+)")
 
 
 def cmd_outline(args: argparse.Namespace) -> int:
-    path = resolve(args.file)
+    if args.rev:
+        import tempfile  # only --rev needs it; kept off the startup path of every other command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path, label = revision_copy(f"{args.file}@{args.rev}", tmp)
+            return print_outline(path, label, args)
+    return print_outline(resolve(args.file), "", args)
+
+
+def print_outline(path: str, label: str, args: argparse.Namespace) -> int:
     lines = read_lines(path)
     entries = entries_of(path, lines, consts=args.all)
     if args.range:
@@ -26,7 +35,7 @@ def cmd_outline(args: argparse.Namespace) -> int:
     if args.k:
         pat = k_pattern(args.k)
         entries = [e for e in entries if pat.search(e.text)]
-    print(f"== {os.path.relpath(path, ROOT)} ({len(lines)} lines)")
+    print(f"== {label or os.path.relpath(path, ROOT)} ({len(lines)} lines)")
     print_entries(entries)
     return 0
 
@@ -159,14 +168,12 @@ def revision_copy(spec: str, tmp: str) -> tuple[str, str]:
         return resolve(spec), ""
     found = find_file(file)
     repo_path = os.path.relpath(found, ROOT) if found else file
-    shown = subprocess.run(["git", "show", f"{rev}:{repo_path}"], cwd=ROOT, capture_output=True, text=True, check=False)
-    if shown.returncode:
-        sys.exit(f"x at: no `{repo_path}` at `{rev}` ({shown.stderr.strip().splitlines()[-1] if shown.stderr.strip() else 'git show failed'})")
-    copy = os.path.join(tmp, repo_path)
-    os.makedirs(os.path.dirname(copy), exist_ok=True)
-    with open(copy, "w", encoding="utf-8") as f:
-        f.write(shown.stdout)
-    return copy, f"{repo_path}@{rev}"
+    return revision_file(rev, repo_path, tmp), f"{repo_path}@{rev}"
+
+
+def with_rev(targets: list[str], rev: str | None) -> list[str]:
+    """`--rev REF` is the same as writing FILE@REF on every FILE:LINE target that has no revision of its own."""
+    return [t if not rev or "@" in t else t.replace(":", f"@{rev}:", 1) for t in targets]
 
 
 def cmd_at(args: argparse.Namespace) -> int:
@@ -177,7 +184,7 @@ def cmd_at(args: argparse.Namespace) -> int:
 
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
-        for spec in args.targets:
+        for spec in with_rev(args.targets, args.rev):
             where, _, tail = spec.rpartition(":")
             span = LINE_RANGE.fullmatch(tail)
             if not where or not (span or tail.isdigit()):
@@ -245,26 +252,28 @@ class PatternRejected(Exception):
     """`git grep` refused the pattern (or its arguments); the message is its complaint."""
 
 
-def git_grep_hits(flags: list[str], pattern: str, paths: list[str]) -> dict[str, list[tuple[int, str]]]:
-    """`git grep -n FLAGS PATTERN -- PATHS` as {file: [(line, text)]}; raises PatternRejected on an error."""
-    res = subprocess.run(["git", "-C", ROOT, "grep", "-nI", *flags, "-e", pattern, "--", *paths],
+def git_grep_hits(flags: list[str], pattern: str, paths: list[str], rev: str | None = None) -> dict[str, list[tuple[int, str]]]:
+    """`git grep -n FLAGS PATTERN [REV] -- PATHS` as {file: [(line, text)]}; raises PatternRejected on an error."""
+    res = subprocess.run(["git", "-C", ROOT, "grep", "-nI", *flags, "-e", pattern, *([rev] if rev else []), "--", *paths],
                          capture_output=True, text=True, check=False)
     if res.returncode > 1:
         raise PatternRejected(res.stderr.strip() or f"rc={res.returncode}")
     hits: dict[str, list[tuple[int, str]]] = {}
     for row in res.stdout.splitlines():
+        if rev:  # git prints REV:FILE:LINE:TEXT
+            row = row.removeprefix(rev + ":")
         parts = row.split(":", 2)
         if len(parts) == 3 and parts[1].isdigit():
             hits.setdefault(parts[0], []).append((int(parts[1]), parts[2]))
     return hits
 
 
-def grep_with_fallback(interpretations, flags: list[str], pattern: str, paths: list[str]):
+def grep_with_fallback(interpretations, flags: list[str], pattern: str, paths: list[str], rev: str | None = None):
     """The hits of the first interpretation of `pattern` that `git grep` accepts (a note says which one, when it is
     not the first); an error from the last one ends the command."""
     for n, (flag, meaning) in enumerate(interpretations):
         try:
-            hits = git_grep_hits([flag, *flags], pattern, paths)
+            hits = git_grep_hits([flag, *flags], pattern, paths, rev)
         except PatternRejected as rejected:
             if n == len(interpretations) - 1:
                 sys.exit(f"x grep: git grep failed: {rejected}")
@@ -318,7 +327,23 @@ def cmd_grep(args: argparse.Namespace) -> int:
     paths = args.paths or DEFAULT_SEARCH_PATHS + ["docs"]
     specs = filtered_pathspecs(paths, args.include, args.exclude)
     flags = (["-i"] if args.ignore_case else []) + (["-w"] if args.word else [])
-    hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, args.regex, specs)
+    hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, args.regex, specs, args.rev)
+    if args.rev and hits:
+        import tempfile  # only --rev needs it; kept off the startup path of every other command
+
+        with tempfile.TemporaryDirectory() as tmp:  # the hit files as of REV, where the declarations are read from
+            for path in hits:
+                revision_file(args.rev, path, tmp)
+            global ROOT
+            saved, ROOT = ROOT, tmp
+            try:
+                return print_grep(args, hits, paths)
+            finally:
+                ROOT = saved
+    return print_grep(args, hits, paths)
+
+
+def print_grep(args: argparse.Namespace, hits: dict[str, list[tuple[int, str]]], paths: list[str]) -> int:
     what = f"match of `{args.regex}`"
     if args.keep:
         hits = keep_matching(hits, args.keep)
@@ -535,6 +560,7 @@ def add_outline(sub) -> None:
     o.add_argument("range", nargs="?", metavar="A-B", type=line_range, help="only declarations starting in lines A-B")
     o.add_argument("-k", metavar="PATTERN", help="only entries matching this regex")
     o.add_argument("--all", action="store_true", help="also plain constants")
+    o.add_argument("--rev", metavar="REF", help="the file as of a commit or branch (instead of git show REF:FILE)")
     o.set_defaults(run=cmd_outline)
 
 
@@ -551,6 +577,7 @@ def add_sym(sub) -> None:
 def add_at(sub) -> None:
     a = sub.add_parser("at")
     a.add_argument("targets", nargs="+", metavar="FILE:LINE|FILE:A-B")
+    a.add_argument("--rev", metavar="REF", help="read the files as of REF (the same as FILE@REF)")
     a.set_defaults(run=cmd_at)
 
 
@@ -582,6 +609,7 @@ def add_grep(sub) -> None:
                    help="only files (any depth, below the paths) matching GLOB; repeatable; named files are kept")
     g.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip files and directories (any depth) matching GLOB; repeatable")
+    g.add_argument("--rev", metavar="REF", help="search the files as of a commit or branch (git grep REF; paths as in the repository)")
     g.add_argument("-k", "--keep", metavar="PATTERN",
                    help="keep only hits whose line or enclosing declaration matches this regex")
     g.add_argument("-m", "--max", type=int, default=0, metavar="N",

@@ -268,6 +268,50 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(ctx.enclosing_label(entries, 14), "[helper 12-17] ")
         self.assertEqual(ctx.enclosing_label(entries, 11), "")
 
+    def rev_fixture(self):
+        """A repository whose HEAD~1 (tagged old) differs from the working tree: the --rev options must see the old one."""
+        self.names_fixture()
+        self.write("docs/decisions.md", "# Decisions\n\n* **D-7. Old choice.**\n  body line\n")
+        os.makedirs(os.path.join(self.root, "docs", "decisions", "unassigned"))
+        self.write("docs/decisions/unassigned/note.md", "# note\nrelates to D-9 pending\n")
+        self.commit_all("old")
+        self.git("tag", "old")
+        self.write("src/names.py", "def renamed():\n    pass\n")
+        self.write("docs/decisions.md", "# Decisions\n\n* **D-8. New choice.**\n")
+        self.commit_all("new")
+
+    def test_rev_reads_the_object_store_in_grep_outline_at_and_d(self):
+        self.rev_fixture()
+        _, out = self.run_ctx("grep", "alpha", "src", "--rev", "old")
+        self.assertIn("src/names.py (2)", out)
+        self.assertIn("def alpha", out)
+        code, out = self.run_ctx("grep", "alpha", "src")
+        self.assertEqual(code, 1)
+        _, out = self.run_ctx("outline", "src/names.py", "--rev", "old")
+        self.assertIn("== src/names.py@old", out)
+        self.assertIn("def beta", out)
+        _, out = self.run_ctx("at", "src/names.py:6", "--rev", "old")
+        self.assertIn("src/names.py@old", out)
+        self.assertIn("alpha()", out)
+        _, out = self.run_ctx("at", "src/names.py@HEAD:1", "--rev", "old")  # an explicit @REV wins
+        self.assertIn("renamed", out)
+        code, out = self.run_ctx("d", "D-7", "--rev", "old")
+        self.assertEqual(code, 0)
+        self.assertIn("== docs/decisions.md@old:3-3", out)
+        self.assertIn("Old choice", out)
+        self.assertEqual(self.run_ctx("d", "D-7")[0], 1)
+        _, out = self.run_ctx("d", "-k", "Old", "--rev", "old")
+        self.assertIn("Old choice", out)
+        code, out = self.run_ctx("d", "D-9", "--rev", "old")  # only an unassigned note mentions it
+        self.assertEqual(code, 1)
+        self.assertIn("docs/decisions/unassigned/note.md:2:", out)
+
+    def test_rev_with_an_unknown_revision_or_file_is_one_error_line(self):
+        self.rev_fixture()
+        with self.assertRaises(SystemExit) as raised:
+            self.run_ctx("outline", "src/names.py", "--rev", "nope")
+        self.assertIn("nope", str(raised.exception))
+
     def test_failure_lines_are_deduplicated(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
