@@ -121,8 +121,8 @@ SKIPPED = set()
 def _skipped():
     with open(os.path.join(SRC, "mc", "proto", "packets", "play.charmi"), encoding="utf-8") as f:
         text = f.read()
-    block = text[text.index("pub const SKIP"):]
-    block = block[:block.index("]\n")]
+    block = text[text.index("@wire.skip("):]
+    block = block[:block.index("]")]
     consts = re.findall(r"ids\.(\w+)", block)
     with open(IDS, encoding="utf-8") as f:
         ids = f.read()
