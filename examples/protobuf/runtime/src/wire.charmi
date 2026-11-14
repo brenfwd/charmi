@@ -44,10 +44,15 @@ pub const MAX_FIELD: u32 = 536870911
 /// The largest length of a message or of a length-delimited field (2 GiB - 1).
 pub const MAX_LEN: usize = 2147483647
 
-/// Protobuf protocol defaults under std.wire.
+/// The longest varint (a 64-bit value in 7-bit groups).
+const MAX_VARINT_BYTES: usize = 10
+
+/// Protobuf's protocol defaults under std.wire: little endian, LEB128 that accepts overlong
+/// encodings, any nonzero byte is a true `bool`, varint length prefixes.  The reader and the
+/// writer take their varint kind and byte order from here.
 pub const PROTOCOL: std.wire.Protocol = std.wire.Protocol {
     endian: std.wire.Endian.Little,
-    varint: std.wire.VarKind.LEB,
+    varint: std.wire.VarKind.LEB_LENIENT,
     bools: std.wire.Bools.Nonzero,
     prefix: std.wire.Prefix.Varint,
     max_len: MAX_LEN,
@@ -108,8 +113,8 @@ pub const UInt64 = struct {
 pub const SInt32 = struct {
     pub const Value = i32
     pub const WIDTH: u32 = 0
-    pub fn to_raw(v: i32) u64 { zigzag32(v) as u64 }
-    pub fn from_raw(raw: u64) i32 { unzigzag32(raw.truncate(u32)) }
+    pub fn to_raw(v: i32) u64 { std.wire.zigzag(v as i64).truncate(u32) as u64 }
+    pub fn from_raw(raw: u64) i32 { std.wire.unzigzag(raw.truncate(u32) as u64).truncate(i32) }
     pub fn is_zero(v: i32) bool { v == 0 }
 }
 
@@ -117,8 +122,8 @@ pub const SInt32 = struct {
 pub const SInt64 = struct {
     pub const Value = i64
     pub const WIDTH: u32 = 0
-    pub fn to_raw(v: i64) u64 { zigzag64(v) }
-    pub fn from_raw(raw: u64) i64 { unzigzag64(raw) }
+    pub fn to_raw(v: i64) u64 { std.wire.zigzag(v) }
+    pub fn from_raw(raw: u64) i64 { std.wire.unzigzag(raw) }
     pub fn is_zero(v: i64) bool { v == 0 }
 }
 
@@ -197,18 +202,6 @@ pub fn Enum(comptime E: type) type {
     }
 }
 
-/// ZigZag-encodes `v` (sint32).
-pub fn zigzag32(v: i32) u32 { v.bit_cast(u32).shl_wrapping(1) ^ (v >> 31).bit_cast(u32) }
-
-/// ZigZag-decodes `z`.
-pub fn unzigzag32(z: u32) i32 { ((z >> 1) ^ (0 -% (z & 1))).bit_cast(i32) }
-
-/// ZigZag-encodes `v` (sint64).
-pub fn zigzag64(v: i64) u64 { v.bit_cast(u64).shl_wrapping(1) ^ (v >> 63).bit_cast(u64) }
-
-/// ZigZag-decodes `z`.
-pub fn unzigzag64(z: u64) i64 { ((z >> 1) ^ (0 -% (z & 1))).bit_cast(i64) }
-
 /// The number of bytes `v` takes as a varint (1..10).
 pub fn varint_len(v: u64) usize {
     var n: usize = 1
@@ -234,9 +227,12 @@ pub const Limits = struct {
     pub max_size: usize,
     /// The deepest nesting of embedded messages.
     pub max_depth: u32,
+    /// The most embedded messages in one input, all levels together: each allocates a message, so without a bound a
+    /// 64 MiB input of 2-byte empty messages would allocate gigabytes.
+    pub max_messages: u32,
 
-    /// 64 MiB and 100 levels (the C++ implementation's historical defaults).
-    pub const DEFAULT: Limits = Limits { max_size: 67108864, max_depth: 100 }
+    /// 64 MiB and 100 levels (the C++ implementation's historical defaults), and a million embedded messages.
+    pub const DEFAULT: Limits = Limits { max_size: 67108864, max_depth: 100, max_messages: 1000000 }
 }
 
 /// What a reader reads: the input and the allocator decoded messages own memory from.
@@ -259,6 +255,8 @@ pub const Reader = struct {
     end: usize,
     depth: u32,
     max_depth: u32,
+    messages: u32,
+    max_messages: u32,
     path: Location,
     /// The allocator decoded messages own their memory from.
     pub alloc: mem.Allocator,
@@ -274,6 +272,8 @@ pub const Reader = struct {
             end: input.data.len,
             depth: 0,
             max_depth: limits.max_depth,
+            messages: 0,
+            max_messages: limits.max_messages,
             path: Location.at(0),
             alloc: input.alloc,
         }
@@ -312,54 +312,43 @@ pub const Reader = struct {
         }
     }
 
-    fn byte(self: &mut Self) DecodeError!u8 {
-        if self.wire_in.pos >= self.end { return Err(self.fail(.Truncated)) }
-        match self.wire_in.byte("", self.data.slice(0, self.end) ?? "") {
-            Ok(b) => Ok(b),
+    // The bytes of the message being read (an embedded message narrows them).
+    fn view(self: &Self) []u8 { self.data.slice(0, self.end) ?? "" }
+
+    /// A base-128 varint: at most 10 bytes, and the 10th may only hold bit 63.
+    pub fn varint(self: &mut Self) DecodeError!u64 {
+        let start = self.wire_in.pos
+        let v = match self.wire_in.varint_capped(
+            "",
+            self.view(),
+            u64,
+            PROTOCOL.varint,
+            MAX_VARINT_BYTES,
+        ) {
+            Ok(v) => v,
+            Err(.Truncated(_)) => return Err(self.fail(.Truncated)),
+            Err(_) => return Err(self.fail(.VarintTooLong)),
+        }
+        // std.wire drops the high bits of a 10th byte; protobuf rejects them.
+        let last = *(self.data.get(self.wire_in.pos -% 1) ?? &0)
+        if self.wire_in.pos -% start == MAX_VARINT_BYTES and last > 1 {
+            return Err(self.fail(.VarintOverflow))
+        }
+        Ok(v)
+    }
+
+    // 4 or 8 bytes, little endian.
+    fn fixed32(self: &mut Self) DecodeError!u64 {
+        match self.wire_in.fixed("", self.view(), u32, PROTOCOL.endian) {
+            Ok(v) => Ok(v as u64),
             Err(_) => Err(self.fail(.Truncated)),
         }
     }
 
-    /// A base-128 varint: at most 10 bytes, and the 10th may only hold bit 63.
-    pub fn varint(self: &mut Self) DecodeError!u64 {
-        var v: u64 = 0
-        for i in 0u32..10 {
-            let b = self.byte()?
-            if i == 9 and b > 1 {
-                return Err(
-                    if b & 0x80 != 0 {
-                        self.fail(.VarintTooLong)
-                    } else {
-                        self.fail(.VarintOverflow)
-                    },
-                )
-            }
-            v = v | ((b & 0x7f) as u64).shl_wrapping(i * 7)
-            if b & 0x80 == 0 { return Ok(v) }
-        }
-        Err(self.fail(.VarintTooLong))
-    }
-
-    // `n` (4 or 8) bytes, little endian.
-    fn fixed(self: &mut Self, n: Range(u32, 1, 9)) DecodeError!u64 {
-        let slice = self.data.slice(0, self.end) ?? ""
-        match n {
-            4 => match self.wire_in.fixed("", slice, u32, std.wire.Endian.Little) {
-                Ok(v) => Ok(v as u64),
-                Err(_) => Err(self.fail(.Truncated)),
-            },
-            8 => match self.wire_in.fixed("", slice, u64, std.wire.Endian.Little) {
-                Ok(v) => Ok(v),
-                Err(_) => Err(self.fail(.Truncated)),
-            },
-            _ => {
-                var v: u64 = 0
-                for i in 0u32..n {
-                    let b = self.byte()?
-                    v = v | (b as u64).shl_wrapping(i * 8)
-                }
-                Ok(v)
-            },
+    fn fixed64(self: &mut Self) DecodeError!u64 {
+        match self.wire_in.fixed("", self.view(), u64, PROTOCOL.endian) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(self.fail(.Truncated)),
         }
     }
 
@@ -378,7 +367,7 @@ pub const Reader = struct {
     fn take(self: &mut Self, n: usize) DecodeError![]u8 {
         let stop = self.wire_in.pos.checked_add(n) ?? return Err(self.fail(.TooLarge))
         if stop > self.end { return Err(self.fail(.Truncated)) }
-        match self.wire_in.take("", self.data.slice(0, self.end) ?? "", n) {
+        match self.wire_in.take("", self.view(), n) {
             Ok(s) => Ok(s),
             Err(_) => Err(self.fail(.Truncated)),
         }
@@ -405,7 +394,13 @@ pub const Reader = struct {
 
     // A value of kind `K` from the current position (no key).
     fn value(self: &mut Self, comptime K: type) DecodeError!K.Value {
-        let raw = comptime if K.WIDTH == 0 { self.varint()? } else { self.fixed(K.WIDTH)? }
+        let raw = comptime if K.WIDTH == 0 {
+            self.varint()?
+        } else if K.WIDTH == 4 {
+            self.fixed32()?
+        } else {
+            self.fixed64()?
+        }
         Ok(K.from_raw(raw))
     }
 
@@ -459,6 +454,10 @@ pub const Reader = struct {
         if self.depth >= self.max_depth {
             return Err(DecodeError.Invalid(.TooDeep, Location.at(key.at)))
         }
+        if self.messages >= self.max_messages {
+            return Err(DecodeError.Invalid(.TooManyMessages, Location.at(key.at)))
+        }
+        self.messages = self.messages +% 1  // below `max_messages`
         let m = Mark { end: self.end }
         self.end = self.wire_in.pos +% n  // `length` checked `n <= end - pos`
         self.depth = self.depth +% 1  // below `max_depth`
@@ -504,10 +503,10 @@ pub const Reader = struct {
                 let _ = self.varint()?
             },
             I64 => {
-                let _ = self.fixed(8)?
+                let _ = self.fixed64()?
             },
             I32 => {
-                let _ = self.fixed(4)?
+                let _ = self.fixed32()?
             },
             LEN => {
                 let n = self.length()?
@@ -1044,11 +1043,11 @@ test "zigzag" {
         (-2147483648, 4294967295),
     ]
     for c in cases {
-        testing.expect_eq(u32, c.1, zigzag32(c.0))?
-        testing.expect_eq(i32, c.0, unzigzag32(c.1))?
+        testing.expect_eq(u64, c.1 as u64, SInt32.to_raw(c.0))?
+        testing.expect_eq(i32, c.0, SInt32.from_raw(c.1 as u64))?
     }
-    testing.expect_eq(u64, 18446744073709551615, zigzag64(-9223372036854775808))?
-    testing.expect_eq(i64, -9223372036854775808, unzigzag64(18446744073709551615))?
+    testing.expect_eq(u64, 18446744073709551615, SInt64.to_raw(-9223372036854775808))?
+    testing.expect_eq(i64, -9223372036854775808, SInt64.from_raw(18446744073709551615))?
 }
 
 test "fixed-width values are little endian" (alloc: mem.Allocator) {
@@ -1188,8 +1187,39 @@ test "begin and end move the contents when the length takes two bytes" (alloc: m
     out.deinit()
 }
 
+test "the number of embedded messages is bounded" (alloc: mem.Allocator) {
+    // three empty embedded messages (field 1, length 0) against a limit of two
+    let b: [6]u8 = [0x0a, 0x00, 0x0a, 0x00, 0x0a, 0x00]
+    var r = Reader.with_limits(
+        Input { data: &b, alloc },
+        Limits { max_size: 100, max_depth: 100, max_messages: 2 },
+    )?
+    var seen: u32 = 0
+    loop {
+        let key = match r.next_key() {
+            Ok(Some(k)) => k,
+            _ => break,
+        }
+        match r.enter(key) {
+            Ok(m) => {
+                r.leave(m)
+                seen = seen +% 1
+            },
+            Err(.Invalid(p, _)) => {
+                testing.expect(p is .TooManyMessages)?
+                break
+            },
+            Err(_) => break,
+        }
+    }
+    testing.expect_eq(u32, 2, seen)?
+}
+
 test "the size limit" (alloc: mem.Allocator) {
     let b: [4]u8 = [0x08, 0x01, 0x08, 0x02]
-    let res = Reader.with_limits(Input { data: &b, alloc }, Limits { max_size: 3, max_depth: 100 })
+    let res = Reader.with_limits(
+        Input { data: &b, alloc },
+        Limits { max_size: 3, max_depth: 100, max_messages: 10 },
+    )
     testing.expect(res is Err(.Invalid(.TooLarge, _)))?
 }

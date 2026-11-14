@@ -32,10 +32,6 @@ const nodeVersion = node !== undefined ? cp.execFileSync(node, ["--version"], { 
 const found = node !== undefined ? findBundledServer(ROOT, node) : undefined;
 // The flags are those of the Node that runs the host, not of the test runner's.
 const bundled = found !== undefined ? { ...found, nodeArgs: wasiNodeArgs(nodeVersion) } : undefined;
-const bundleSource =
-  bundled !== undefined && fs.existsSync(path.join(ROOT, "dist", "server", "version.json"))
-    ? (JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "server", "version.json"), "utf8")).source as string | undefined)
-    : undefined;
 
 const SOURCE = `fn add(a: i32, b: i32) i32 { a + b }
 
@@ -107,17 +103,15 @@ describe.skipIf(bundled === undefined)("the bundled wasm server", () => {
       c.send("textDocument/hover", { textDocument: { uri }, position: { line: 3, character: 13 } }, 2);
       const hover = await c.wait((m) => m.id === 2);
       expect(JSON.stringify(hover.result.contents)).toContain("fn add(a: i32, b: i32) i32");
-      if (bundleSource === "tree") {
-        // Tree-built charmc.wasm normalizes Windows drive URIs under WASI (D-2461):
-        // uri_to_path maps file:///C%3A/... and file:///c:/... to /c/..., which relatedInformation emits via path_to_uri.
-        const winSrc = "const L = linear struct { v: i32 }\npub fn f() i32 {\n    let a = L { v: 1 }\n    let b = a\n    let c = a\n    b.v + c.v\n}\n";
-        for (const winUri of ["file:///C%3A/proj/win.charmi", "file:///d:/proj/win2.charmi"]) {
-          const want = winUri.includes("C%3A") ? "file:///c/proj/win.charmi" : "file:///d/proj/win2.charmi";
-          c.send("textDocument/didOpen", { textDocument: { uri: winUri, languageId: "charmi", version: 1, text: winSrc } });
-          const wd = await c.wait((m) => m.method === "textDocument/publishDiagnostics" && m.params.uri === winUri);
-          expect(wd.params.diagnostics.length).toBeGreaterThan(0);
-          expect(wd.params.diagnostics[0].relatedInformation?.[0]?.location?.uri).toBe(want);
-        }
+      // Every bundle (the checked-in seed included, which postdates 1e8378e2) normalizes Windows drive URIs under WASI (D-2461):
+      // uri_to_path maps file:///C%3A/... and file:///c:/... to /c/..., which relatedInformation emits via path_to_uri.
+      const winSrc = "const L = linear struct { v: i32 }\npub fn f() i32 {\n    let a = L { v: 1 }\n    let b = a\n    let c = a\n    b.v + c.v\n}\n";
+      for (const winUri of ["file:///C%3A/proj/win.charmi", "file:///d:/proj/win2.charmi"]) {
+        const want = winUri.includes("C%3A") ? "file:///c/proj/win.charmi" : "file:///d/proj/win2.charmi";
+        c.send("textDocument/didOpen", { textDocument: { uri: winUri, languageId: "charmi", version: 1, text: winSrc } });
+        const wd = await c.wait((m) => m.method === "textDocument/publishDiagnostics" && m.params.uri === winUri);
+        expect(wd.params.diagnostics.length).toBeGreaterThan(0);
+        expect(wd.params.diagnostics[0].relatedInformation?.[0]?.location?.uri).toBe(want);
       }
       c.send("shutdown", null, 3);
       await c.wait((m) => m.id === 3);

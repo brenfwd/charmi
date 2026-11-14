@@ -40,18 +40,26 @@ describe("labelBundledLenses", () => {
 });
 
 describe("Windows WASI drive preopens and URI/path mapping", () => {
-  test("availableDrives probes A..Z roots", () => {
-    expect(availableDrives((r) => r === "C:\\" || r === "D:\\" || r === "Z:\\")).toEqual(["C", "D", "Z"]);
+  const on = (...roots: string[]) => (r: string) => Promise.resolve(roots.includes(r));
+
+  test("availableDrives probes A..Z roots", async () => {
+    expect(await availableDrives(on("C:\\", "D:\\", "Z:\\"))).toEqual(["C", "D", "Z"]);
   });
 
-  test("preopens maps / on POSIX and every available drive on win32 (plus cwd drive)", () => {
-    expect(preopens("/home/u/proj", "linux")).toEqual({ "/": "/" });
-    expect(preopens("D:\\repo", "win32", (r) => r === "C:\\" || r === "D:\\")).toEqual({
+  test("availableDrives does not wait for a probe that never answers, and a failing probe is absent", async () => {
+    const probe = (r: string): Promise<boolean> =>
+      r === "A:\\" ? new Promise<boolean>(() => {}) : r === "B:\\" ? Promise.reject(new Error("EIO")) : Promise.resolve(r === "C:\\");
+    expect(await availableDrives(probe, 1)).toEqual(["C"]);
+  });
+
+  test("preopens maps / on POSIX and every available drive on win32 (plus cwd drive)", async () => {
+    expect(await preopens("/home/u/proj", "linux")).toEqual({ "/": "/" });
+    expect(await preopens("D:\\repo", "win32", on("C:\\", "D:\\"))).toEqual({
       "/c": "C:\\",
       "/d": "D:\\",
     });
     // cwd's drive is always included even if exists() returned false for it
-    expect(preopens("E:\\work", "win32", (r) => r === "C:\\")).toEqual({
+    expect(await preopens("E:\\work", "win32", on("C:\\"))).toEqual({
       "/c": "C:\\",
       "/e": "E:\\",
     });
@@ -101,5 +109,16 @@ describe("web workspace mount URI conversion", () => {
   test("multi-root workspace maps each folder to /workspaces/<name>", () => {
     expect(webUriToWasm("vscode-vfs://github/o/lib/a.charmi", multi)).toBe("file:///workspaces/lib/a.charmi");
     expect(wasmUriToWeb("file:///workspaces/app/main.charmi", multi)).toBe("vscode-vfs://github/o/app/main.charmi");
+  });
+
+  test("folders with one name share one mount: only the first is mapped, and it maps back to itself", () => {
+    const same = [
+      { uri: "vscode-vfs://github/a/lib", name: "lib" },
+      { uri: "vscode-vfs://github/b/lib", name: "lib" },
+      { uri: "vscode-vfs://github/o/app", name: "app" },
+    ];
+    expect(webMounts(same).map((m) => m.mount)).toEqual(["/workspaces/lib", "/workspaces/app"]);
+    expect(wasmUriToWeb("file:///workspaces/lib/x.charmi", same)).toBe("vscode-vfs://github/a/lib/x.charmi");
+    expect(webUriToWasm("vscode-vfs://github/b/lib/x.charmi", same)).toBe("vscode-vfs://github/b/lib/x.charmi");
   });
 });

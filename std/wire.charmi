@@ -643,8 +643,7 @@ pub const In = struct {
                 return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
             }
             comptime if k.enc == VarEnc.Zigzag {
-                let mag = acc >> 1
-                Ok(from_bits(T, if acc & 1 == 1 { ~mag } else { mag }))
+                Ok(from_bits(T, unzigzag(acc).bit_cast(u64)))
             } else {
                 Ok(from_bits(T, acc))
             }
@@ -696,7 +695,18 @@ pub const In = struct {
         comptime cap: usize,
     ) Error!i64 {
         comptime if p == Prefix.Varint {
-            Ok(self.varint_capped(field, data, i32, proto.varint, cap)? as i64)
+            // Read wide, then check: a lenient kind (Overlong.Accept) drops bits past the integer's width, which
+            // would turn a length of 2^32 + 5 into 5 and desynchronize the framing.
+            let at = self.pos
+            let wide = self.varint_capped(
+                field,
+                data,
+                u64,
+                proto.varint,
+                if cap == 0 or cap > 5 { 5 } else { cap },
+            )?
+            if wide > 0xffffffff { return Err(Error.VarIntTooLong(fault(field, at, 0, 0))) }
+            Ok(wide.truncate(u32).bit_cast(i32) as i64)
         } else if p == Prefix.U8 {
             Ok(self.fixed(field, data, u8, proto.endian)? as i64)
         } else if p == Prefix.U16 {
@@ -739,6 +749,13 @@ pub const In = struct {
         Ok(s)
     }
 }
+
+/// Zigzag-maps a signed value so small magnitudes stay small: 0, -1, 1, -2 become 0, 1, 2, 3
+/// (protobuf `sint32` / `sint64`; the low 32 bits of `zigzag(v as i64)` are the 32-bit form).
+pub fn zigzag(v: i64) u64 { v.bit_cast(u64).shl_wrapping(1) ^ (v >> 63).bit_cast(u64) }
+
+/// The inverse of `zigzag`.
+pub fn unzigzag(z: u64) i64 { ((z >> 1) ^ (0 -% (z & 1))).bit_cast(i64) }
 
 // What keeps `T` from being a varint of kind `k`, or "".
 fn varint_problem(comptime T: type, comptime k: VarKind) []u8 {
@@ -949,9 +966,7 @@ pub const Out = struct {
             }
         } else {
             var u = comptime if k.enc == VarEnc.Zigzag {
-                let s = v as i64
-                let z = s.bit_cast(u64).shl_wrapping(1) ^ (s >> 63).bit_cast(u64)
-                z & (0xffffffffffffffff as u64).shr_wrapping(64 -% width(T))
+                zigzag(v as i64) & (0xffffffffffffffff as u64).shr_wrapping(64 -% width(T))
             } else {
                 to_bits(T, v)
             }
@@ -2180,4 +2195,27 @@ test "a Uuid is 16 big-endian bytes under a little-endian protocol" {
         Err(Error.Truncated(f)) => testing.expect_eq([]u8, "TestLogin.id", f.field())?,
         _ => testing.expect(false)?,
     }
+}
+
+test "zigzag maps small magnitudes to small numbers and inverts" {
+    let cases: [5](i64, u64) = [
+        (0, 0),
+        (-1, 1),
+        (1, 2),
+        (-2, 3),
+        (-9223372036854775808, 18446744073709551615),
+    ]
+    for c in cases {
+        testing.expect_eq(u64, c.1, zigzag(c.0))?
+        testing.expect_eq(i64, c.0, unzigzag(c.1))?
+    }
+}
+
+test "a lenient varint length prefix does not drop bits past 32" {
+    let wrapped = &[0x85u8, 0x80, 0x80, 0x80, 0x10, 1, 2, 3, 4, 5]  // 2^32 + 5
+    var r = In { pos: 0 }
+    testing.expect(r.length("x", wrapped, TEST_PROTO, Prefix.Varint, 1000) is Err(_))?
+    let plain = &[0x85u8, 0x80, 0x80, 0x80, 0x00, 1, 2, 3, 4, 5]  // an overlong 5 is accepted by the lenient kind
+    var q = In { pos: 0 }
+    testing.expect_eq(usize, 5, q.length("x", plain, TEST_PROTO, Prefix.Varint, 1000)?)?
 }

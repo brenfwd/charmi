@@ -105,11 +105,33 @@ function setWebStatus(text: string, severity: vscode.LanguageStatusSeverity, det
   status.busy = text.includes("starting");
 }
 
-async function startWebClient(context: vscode.ExtensionContext, deps: WebDeps): Promise<void> {
-  if (client !== undefined) {
-    await client.stop();
-    client = undefined;
+/** Stops the running client and releases its subscriptions (a restart must not leak the old one). */
+async function disposeClient(): Promise<void> {
+  const old = client;
+  client = undefined;
+  if (old === undefined) return;
+  try {
+    await old.stop();
+  } finally {
+    old.dispose();
   }
+}
+
+/** Whether the web host can start a server: the WASI core extension provides it (always, when `deps` are injected). */
+function wasiCoreMissing(deps: WebDeps | undefined): boolean {
+  return deps === undefined && vscode.extensions.getExtension(WASI_CORE_EXTENSION) === undefined;
+}
+
+let starting: Promise<void> = Promise.resolve();
+
+/** Restarts are serialized: two quick `charmi.restartServer` calls must not both start a client. */
+function startWebClient(context: vscode.ExtensionContext, deps: WebDeps): Promise<void> {
+  starting = starting.catch(() => {}).then(() => startWebClientNow(context, deps));
+  return starting;
+}
+
+async function startWebClientNow(context: vscode.ExtensionContext, deps: WebDeps): Promise<void> {
+  await disposeClient();
   const stdUri = vscode.Uri.joinPath(context.extensionUri, "dist", "server", "std").toString();
   const c = new WebLanguageClient(() => startWebServer(context, deps), webClientOptions(stdUri, output));
   client = c;
@@ -139,19 +161,22 @@ export async function activate(context: vscode.ExtensionContext, deps?: WebDeps)
       vscode.commands.registerCommand(cmd, () => vscode.window.showInformationMessage(WEB_NATIVE_MSG)),
     ),
   );
-  if (deps === undefined && vscode.extensions.getExtension(WASI_CORE_EXTENSION) === undefined) {
-    setWebStatus("$(warning) Charmi: WASI core missing", vscode.LanguageStatusSeverity.Warning, `install ${WASI_CORE_EXTENSION}`);
-    void vscode.window.showWarningMessage(
-      `Charmi: the language server needs the WebAssembly Execution Engine extension (${WASI_CORE_EXTENSION}) in the browser; install it and reload.`,
-    );
-    return;
-  }
-  const d = deps ?? (await realDeps());
-  context.subscriptions.push(vscode.commands.registerCommand("charmi.restartServer", () => startWebClient(context, d)));
-  await startWebClient(context, d);
+  // Registered even when the WASI core is missing: the status item points at it, and it re-checks (the user may
+  // have installed the extension since).
+  const restart = async (): Promise<void> => {
+    if (wasiCoreMissing(deps)) {
+      setWebStatus("$(warning) Charmi: WASI core missing", vscode.LanguageStatusSeverity.Warning, `install ${WASI_CORE_EXTENSION}`);
+      void vscode.window.showWarningMessage(
+        `Charmi: the language server needs the WebAssembly Execution Engine extension (${WASI_CORE_EXTENSION}) in the browser; install it and reload.`,
+      );
+      return;
+    }
+    await startWebClient(context, deps ?? (await realDeps()));
+  };
+  context.subscriptions.push(vscode.commands.registerCommand("charmi.restartServer", restart));
+  await restart();
 }
 
 export async function deactivate(): Promise<void> {
-  await client?.stop();
-  client = undefined;
+  await disposeClient();
 }

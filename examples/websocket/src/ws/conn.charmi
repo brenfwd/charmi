@@ -45,7 +45,14 @@ pub const Conn = struct {
     alloc: mem.Allocator,
     pub phase: Phase,
     inbuf: List(u8),
+    /// Bytes of `inbuf` already consumed: frames advance this offset and `process` compacts the buffer once, so a
+    /// read holding many small frames costs linear, not quadratic, copying.
+    start: usize,
     out: Out,
+    /// The payload of the latest ping not yet answered: RFC 6455 5.5.3 lets a server answer only the most recent one,
+    /// so a flood of pings in one read costs one pong, not memory.
+    pong: List(u8),
+    pong_due: bool,
     msg: List(u8),
     msg_text: bool,
     in_msg: bool,
@@ -59,7 +66,10 @@ pub const Conn = struct {
             alloc: alloc,
             phase: Phase.Handshake,
             inbuf: List(u8).init(alloc),
+            start: 0,
             out: Out.init(alloc),
+            pong: List(u8).init(alloc),
+            pong_due: false,
             msg: List(u8).init(alloc),
             msg_text: false,
             in_msg: false,
@@ -74,7 +84,10 @@ pub const Conn = struct {
             alloc,
             phase,
             inbuf,
+            start,
             out,
+            pong,
+            pong_due,
             msg,
             msg_text,
             in_msg,
@@ -84,6 +97,7 @@ pub const Conn = struct {
         } = self
         inbuf.deinit()
         out.deinit()
+        pong.deinit()
         msg.deinit()
     }
 
@@ -115,15 +129,24 @@ pub const Conn = struct {
     pub fn process(self: &mut Self) Error!void {
         loop {
             if self.phase == Phase.Closed { break }
-            let before = self.inbuf.len()
+            let before = unread(&self.inbuf, self.start).len
             if self.phase == Phase.Handshake {
                 if not self.handshake()? { break }
             } else {
                 if not self.frame()? { break }
             }
-            if self.inbuf.len() == 0 and before == 0 { break }
+            if unread(&self.inbuf, self.start).len == 0 and before == 0 { break }
         }
-        Ok()
+        self.compact()?
+        self.flush_pong()
+    }
+
+    // The one pong owed for the pings of this read (none once the session is closed).
+    fn flush_pong(self: &mut Self) Error!void {
+        if not self.pong_due { return Ok() }
+        self.pong_due = false
+        if self.phase == Phase.Closed { return Ok() }
+        emit(&mut self.out, OP_PONG, self.pong.as_slice())
     }
 
     // ---- handshake --------------------------------------------------------------------------------------
@@ -131,7 +154,7 @@ pub const Conn = struct {
     // True when a request was consumed (go on), false when more bytes are needed or the session ended.
     fn handshake(self: &mut Self) Error!bool {
         let lim = Limits { request_line: 1024, headers: 32, header_bytes: 8192, body: 0 }
-        let head = match parse_head(self.inbuf.as_slice(), &lim) {
+        let head = match parse_head(unread(&self.inbuf, self.start), &lim) {
             Parsed.Incomplete => return Ok(false),
             Parsed.Reject(status) => {
                 self.refuse(status, "")?
@@ -202,7 +225,7 @@ pub const Conn = struct {
     // One frame off the front of the buffer: true when one was consumed.
     fn frame(self: &mut Self) Error!bool {
         var r = In { pos: 0 }
-        let data = self.inbuf.as_slice()
+        let data = unread(&self.inbuf, self.start)
         let f = match read(WS, Frame, data, &mut r) {
             Ok(f) => f,
             Err(Error.Truncated(_)) => return Ok(false),     // not whole yet
@@ -221,13 +244,13 @@ pub const Conn = struct {
         let fin = f.fin
         let masked = f.masked
         // the unmasked payload, so that the input buffer can go
-        var body = List(u8).init(self.alloc)
-        defer body.deinit()
-        unmask_into(f.payload, &f.key, &mut body)?
         if not masked {
             self.fail(CLOSE_PROTOCOL)?                          // RFC 6455 5.1: a client must mask
             return Ok(false)
         }
+        var body = List(u8).init(self.alloc)
+        defer body.deinit()
+        unmask_into(f.payload, &f.key, &mut body)?
         self.drop_front(used)?
         if opcode >= 8 {
             self.control(opcode, body.as_slice())?
@@ -239,7 +262,12 @@ pub const Conn = struct {
 
     // A ping, pong or close (its unmasked payload `p`).
     fn control(self: &mut Self, opcode: u8, p: []u8) Error!void {
-        if opcode == OP_PING { return emit(&mut self.out, OP_PONG, p) }
+        if opcode == OP_PING {
+            self.pong.clear()
+            self.pong.extend_from_slice(p)?
+            self.pong_due = true
+            return Ok()
+        }
         if opcode == OP_PONG { return Ok() }
         // close: nothing, or a 2-byte status and a UTF-8 reason
         if p.len == 0 {
@@ -291,6 +319,7 @@ pub const Conn = struct {
             return Ok()
         }
         self.messages = self.messages +% 1
+        self.flush_pong()?  // frames go out in the order their causes arrived
         emit(&mut self.out, if self.msg_text { OP_TEXT } else { OP_BINARY }, self.msg.as_slice())?  // the echo
         Ok()
     }
@@ -299,6 +328,7 @@ pub const Conn = struct {
 
     // A close frame with `code` (none for 1005) and the end of the session.
     fn send_close(self: &mut Self, code: u16) Error!void {
+        self.flush_pong()?
         if code == CLOSE_NO_STATUS {
             emit(&mut self.out, OP_CLOSE, "")?
         } else {
@@ -308,6 +338,7 @@ pub const Conn = struct {
         self.close_code = code
         self.phase = Phase.Closed
         self.inbuf.clear()
+        self.start = 0
         Ok()
     }
 
@@ -315,24 +346,34 @@ pub const Conn = struct {
     fn fail(self: &mut Self, code: u16) Error!void { self.send_close(code) }
 
     fn drop_front(self: &mut Self, n: usize) mem.AllocError!void {
-        let all = self.inbuf.as_slice()
-        let rest = all.slice(n, all.len) ?? ""
+        self.start = self.start +% n
+        Ok()
+    }
+
+    // Forgets the consumed front of `inbuf`: one copy of what is left, once per `process`.
+    fn compact(self: &mut Self) mem.AllocError!void {
+        if self.start == 0 { return Ok() }
         var keep = List(u8).init(self.alloc)
-        errdefer keep.deinit()
-        keep.extend_from_slice(rest)?
+        defer keep.deinit()
+        keep.extend_from_slice(unread(&self.inbuf, self.start))?
         self.inbuf.clear()
         self.inbuf.extend_from_slice(keep.as_slice())?
-        keep.deinit()
+        self.start = 0
         Ok()
     }
 }
 
+// A request body that is really there: `Content-Length: 0` is none (a GET may carry it).
 fn has_body(head: &Head) bool {
     match head.body {
         BodyKind.None => false,
+        BodyKind.Length(0) => false,
         _ => true,
     }
 }
+
+// The bytes of `buf` from `start` on: fed and not consumed yet (a view of the buffer alone, not of the connection).
+fn unread(buf: &List(u8), start: usize) []u8 { buf.as_slice().slice(start, buf.len()) ?? "" }
 
 // Append an unmasked server frame.
 fn emit(out: &mut Out, opcode: u8, payload: []u8) Error!void {

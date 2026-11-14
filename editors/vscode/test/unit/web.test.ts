@@ -7,18 +7,13 @@
 import { describe, expect, mock, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CancellationTokenSource, createVscodeMock, EventEmitter, fakeDocument, type MockState, Uri } from "./vscode-mock";
+import { CancellationTokenSource, createVscodeMock, EventEmitter, fakeDocument, type MockState, Uri, waitUntil } from "./vscode-mock";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
 const WEB_BUNDLE = path.join(ROOT, "dist", "web.js");
 
-async function waitFor(what: string, cond: () => boolean, ms = 5000): Promise<void> {
-  const t0 = Date.now();
-  while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 10));
-  }
-}
+/** Synchronizes on the mock's events (diagnostics published, ...), not on a clock. */
+const waitFor = (_what: string, cond: () => boolean): Promise<void> => waitUntil(state, cond);
 
 const state: MockState = {
   settings: {},
@@ -70,6 +65,10 @@ describe("dist/web.js browser entrypoint", () => {
     expect(state.errors.length).toBe(1);
     expect(state.errors[0]).toContain("ms-vscode.wasm-wasi-core");
     expect(state.status?.text).toContain("WASI core missing");
+    // The status item points at charmi.restartServer: it exists, and warns again while the core is missing.
+    expect(state.commands.has("charmi.restartServer")).toBe(true);
+    await state.commands.get("charmi.restartServer")?.();
+    expect(state.errors.length).toBe(2);
   });
 
   test("mounts workspace + std, maps URIs, runs LSP and relabels code lenses", async () => {

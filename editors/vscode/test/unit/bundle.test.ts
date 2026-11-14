@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { checkoutCharmc } from "../../src/config";
-import { CancellationTokenSource, createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./vscode-mock";
+import { CancellationTokenSource, createVscodeMock, EventEmitter, fakeDocument, type MockState, waitUntil } from "./vscode-mock";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
 const REPO = path.resolve(ROOT, "..", "..");
@@ -36,13 +36,8 @@ const state: MockState = {
 };
 mock.module("vscode", () => createVscodeMock(state));
 
-async function waitFor(what: string, cond: () => boolean, ms = 20000): Promise<void> {
-  const t0 = Date.now();
-  while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}\noutput:\n${state.output.join("\n")}`);
-    await new Promise((r) => setTimeout(r, 25));
-  }
-}
+/** Synchronizes on the mock's events and on the fake server's log directory, not on a clock. */
+const waitFor = (_what: string, cond: () => boolean, _ms?: number): Promise<void> => waitUntil(state, cond, tmp);
 
 // A server's "exit" event can reach the client after the connection close it
 // reacts to (the stdout pipe's EOF and the child's reaping are separate
@@ -244,6 +239,7 @@ describe("bundled client with a fake server", () => {
     try {
       fs.rmSync(serverLog, { force: true });
       resetState({ "charmi.server.env": { FAKE_LSP_LOG: serverLog } }, [fakeDocument(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n")]);
+      const lensProviders = state.codeLensProviders?.length ?? 0;
       await state.commands.get("charmi.restartServer")!();
       await waitFor("the bundled server running", () => (state.status?.text ?? "").includes("bundled"));
       expect(state.errors).toEqual([]);
@@ -254,7 +250,7 @@ describe("bundled client with a fake server", () => {
       await waitFor("the one-time notice", () => (state.infos ?? []).length > 0);
       expect(state.infos!.length).toBe(1);
       // Run test / Run bench / audit lenses are labelled "(needs a native charmi)" (D-2462)
-      await waitFor("bundled codeLens provider", () => (state.codeLensProviders ?? []).length > 0);
+      await waitFor("bundled codeLens provider", () => (state.codeLensProviders ?? []).length > lensProviders);
       const lensProvider = state.codeLensProviders![state.codeLensProviders!.length - 1];
       const bundledLenses = await lensProvider.provideCodeLenses(
         fakeDocument(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n"),
