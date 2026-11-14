@@ -1594,7 +1594,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup (Phase 8).
 - [x] 11s. std: composite map keys, `sort_by_key` / `sort_by_ctx` (capturing closures deferred, D-1782), `meta.tag_name`, `fmt` into `List(u8)` and run-time widths.
 - [x] 11t. std: allocating like an existing value, and `Shared(T)` for shared immutable data.
 - [x] 11u. std: `std.cli`, an argument parser derived from structs: subcommands as enums of structs, library flag groups composed without globals, fully qualified flag names with compile-time collision warnings, typed values, flag > env > config file > default layering, generated help, man page and shell completions.
-- [ ] 11v. Docs and the re-study: the Rust mapping in `docs/getting-started.md`, `docs/idioms.md` without resolved "Awkward today" notes, counts after Phase 11.
+- [x] 11v. Docs and the re-study: the Rust mapping in `docs/getting-started.md`, `docs/idioms.md` without resolved "Awkward today" notes, counts after Phase 11.
 - [x] 11w. Strings and printing: string literals coerce to `Str`, one method naming table across `[]u8` / `Str` / `String`, `==` and string patterns on every string type, one-line printing (`io.println`, a static `write_to`), `.len` on every container.
 - [x] 11x. Closures and inference: closure parameter and result types from the expected `fn` type, an optional empty capture list, inferred error sets for closures, and a comptime type parameter inferred from a `T` / `&T` argument.
 - [x] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.

@@ -1,0 +1,406 @@
+// Structured log query and aggregation tool (Phase 11v item 5 ergonomics review).
+// expect-exit: 0
+// expect-output:
+// events=8 services=3
+// query1=5 query2=2
+// top: auth errs=2 total=3 ms=255
+// top: billing errs=1 total=2 ms=190
+// top: api errs=0 total=3 ms=65
+// pair(auth,Error)=2
+
+import std.collections.Arena
+import std.collections.List
+import std.collections.Map
+import std.io
+import std.mem
+import std.str.Str
+import std.testing
+
+const ServiceId = distinct(.niche = u32.MAX) u32
+const EventId = distinct(.niche = u32.MAX) u32
+
+const Level = enum(u8) {
+    Debug = 0,
+    Info = 1,
+    Warn = 2,
+    Error = 3,
+
+    pub fn parse(s: Str) ?Level {
+        match s {
+            "DEBUG" => Some(.Debug),
+            "INFO" => Some(.Info),
+            "WARN" => Some(.Warn),
+            "ERROR" => Some(.Error),
+            _ => None,
+        }
+    }
+
+    pub fn label(self: Level) Str {
+        match self {
+            .Debug => "DEBUG",
+            .Info => "INFO",
+            .Warn => "WARN",
+            .Error => "ERROR",
+        }
+    }
+
+    pub fn rank(self: Level) u8 {
+        self as u8
+    }
+}
+
+const ParseError = enum {
+    EmptyLine,
+    BadLevel,
+    BadField,
+    MissingField,
+    BadNumber,
+    BadFilter,
+}
+
+const QueryError = enum {
+    @from(mem.AllocError) Alloc(mem.AllocError),
+    @from(ParseError) Parse(ParseError),
+    @from(io.IoError) Io(io.IoError),
+    @from(None) NotFound,
+}
+
+const Service = struct {
+    pub name: Str,
+    pub total_hits: usize,
+    pub error_hits: usize,
+    pub total_ms: u64,
+}
+
+const Event = struct {
+    pub service: ServiceId,
+    pub level: Level,
+    pub status: u16,
+    pub latency_ms: u32,
+    pub path: Str,
+    pub note: Str,
+}
+
+const Filter = struct {
+    pub min_level: Level,
+    pub service_name: ?Str,
+    pub min_status: ?u16,
+    pub path_prefix: ?Str,
+}
+
+const LogStore = linear struct {
+    pub alloc: mem.Allocator,
+    pub services: Arena(Service, ServiceId),
+    pub events: Arena(Event, EventId),
+    pub by_name: Map(Str, ServiceId),
+    pub level_counts: Map((ServiceId, Level), usize),
+
+    pub fn init(alloc: mem.Allocator) LogStore {
+        LogStore {
+            alloc: alloc,
+            services: Arena(Service, ServiceId).init(alloc),
+            events: Arena(Event, EventId).init(alloc),
+            by_name: Map(Str, ServiceId).init(alloc),
+            level_counts: Map((ServiceId, Level), usize).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let LogStore { alloc: _, services, events, by_name, level_counts } = self
+        level_counts.deinit()
+        by_name.deinit()
+        events.deinit()
+        services.deinit()
+    }
+
+    fn intern_service(self: &mut Self, name: Str) QueryError!ServiceId {
+        if self.by_name.get(&name) is Some(id) {
+            return Ok(*id)
+        }
+        let id = self.services.push(Service {
+            name: name,
+            total_hits: 0,
+            error_hits: 0,
+            total_ms: 0,
+        })?
+        self.by_name.insert(name, id)?
+        Ok(id)
+    }
+
+    pub fn ingest_line(self: &mut Self, raw: Str) QueryError!void {
+        let line = raw.trim()
+        if line.len == 0 {
+            return Err(ParseError.EmptyLine)
+        }
+        let Some((lvl_raw, after_lvl)) = line.split_once(" ") else {
+            return Err(ParseError.BadField)
+        }
+        let Some(level) = Level.parse(lvl_raw.trim()) else {
+            return Err(ParseError.BadLevel)
+        }
+        let rest0 = after_lvl.trim_start()
+        let Some((svc_raw, kv_part)) = rest0.split_once(" ") else {
+            return Err(ParseError.MissingField)
+        }
+        let svc_name = svc_raw.trim()
+        if svc_name.len == 0 {
+            return Err(ParseError.MissingField)
+        }
+
+        var status: ?u16 = None
+        var latency_ms: ?u32 = None
+        var path: ?Str = None
+        var note: Str = ""
+
+        var rem = kv_part.trim()
+        while rem.len > 0 {
+            let token: Str = if rem.split_once(" ") is Some((head, tail)) {
+                rem = tail.trim_start()
+                head
+            } else {
+                let last = rem
+                rem = ""
+                last
+            }
+            let Some((k, v)) = token.split_once("=") else {
+                return Err(ParseError.BadField)
+            }
+            match k {
+                "status" => {
+                    let n = v.parse_int(10).ok_or(ParseError.BadNumber)?
+                    let u = u16.try_from(n).ok_or(ParseError.BadNumber)?
+                    status = Some(u)
+                },
+                "ms" => {
+                    let n = v.parse_int(10).ok_or(ParseError.BadNumber)?
+                    let u = u32.try_from(n).ok_or(ParseError.BadNumber)?
+                    latency_ms = Some(u)
+                },
+                "path" => { path = Some(v) },
+                "note" => { note = v },
+                _ => return Err(ParseError.BadField),
+            }
+        }
+
+        let Some(st) = status else { return Err(ParseError.MissingField) }
+        let Some(ms) = latency_ms else { return Err(ParseError.MissingField) }
+        let Some(p) = path else { return Err(ParseError.MissingField) }
+
+        let sid = self.intern_service(svc_name)?
+        let _eid = self.events.push(Event {
+            service: sid,
+            level: level,
+            status: st,
+            latency_ms: ms,
+            path: p,
+            note: note,
+        })?
+
+        let svc = self.services.get_mut(sid)?
+        svc.total_hits = svc.total_hits +% 1
+        svc.total_ms = svc.total_ms +% (ms as u64)
+        if level is .Error {
+            svc.error_hits = svc.error_hits +% 1
+        }
+
+        let prev = self.level_counts.get(&(sid, level))
+        let next_count = if prev is Some(n) { *n +% 1 } else { 1 }
+        self.level_counts.insert((sid, level), next_count)?
+        Ok()
+    }
+
+    pub fn ingest_corpus(self: &mut Self, corpus: Str) QueryError!usize {
+        var loaded: usize = 0
+        for line in corpus.lines() {
+            let trimmed = line.trim()
+            if trimmed.len == 0 or trimmed.starts_with("#") {
+                continue
+            }
+            self.ingest_line(trimmed)?
+            loaded = loaded +% 1
+        }
+        Ok(loaded)
+    }
+
+    pub fn query(self: &Self, filter: &Filter, alloc: mem.Allocator) QueryError!List(EventId) {
+        var out = List(EventId).init(alloc)
+        errdefer out.deinit()
+        let target_sid: ?ServiceId = if filter.service_name is Some(name) {
+            if self.by_name.get(&name) is Some(id) {
+                Some(*id)
+            } else {
+                return Ok(out)
+            }
+        } else {
+            None
+        }
+
+        for eid in self.events.ids() {
+            let ev = self.events.get(eid)?
+            if ev.level.rank() < filter.min_level.rank() {
+                continue
+            }
+            if target_sid is Some(want) and ev.service != want {
+                continue
+            }
+            if filter.min_status is Some(min_st) and ev.status < min_st {
+                continue
+            }
+            if filter.path_prefix is Some(pfx) and not ev.path.starts_with(pfx) {
+                continue
+            }
+            out.push(eid)?
+        }
+        Ok(out)
+    }
+
+    pub fn top_services(self: &Self, alloc: mem.Allocator) QueryError!List(ServiceId) {
+        var ids = List(ServiceId).init(alloc)
+        errdefer ids.deinit()
+        for sid in self.services.ids() {
+            ids.push(sid)?
+        }
+        ids.sort_by_ctx(self, fn (st: &Self, a: &ServiceId, b: &ServiceId) bool {
+            let sa = st.services.get(*a) ?? return false
+            let sb = st.services.get(*b) ?? return false
+            if sa.error_hits != sb.error_hits {
+                return sa.error_hits > sb.error_hits
+            }
+            if sa.total_ms != sb.total_ms {
+                return sa.total_ms > sb.total_ms
+            }
+            str_lt(sa.name, sb.name)
+        })?
+        Ok(ids)
+    }
+}
+
+fn str_lt(a: Str, b: Str) bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    for i in 0..ab.len {
+        if i >= bb.len {
+            return false
+        }
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len < bb.len
+}
+
+fn parse_filter(spec: Str) QueryError!Filter {
+    var f = Filter {
+        min_level: .Debug,
+        service_name: None,
+        min_status: None,
+        path_prefix: None,
+    }
+    var rem = spec.trim()
+    while rem.len > 0 {
+        let tok: Str = if rem.split_once(" ") is Some((head, tail)) {
+            rem = tail.trim_start()
+            head
+        } else {
+            let last = rem
+            rem = ""
+            last
+        }
+        let Some((k, v)) = tok.split_once("=") else {
+            return Err(ParseError.BadFilter)
+        }
+        match k {
+            "level" => {
+                let Some(lvl) = Level.parse(v) else { return Err(ParseError.BadFilter) }
+                f.min_level = lvl
+            },
+            "svc" => { f.service_name = Some(v) },
+            "status" => {
+                let n = v.parse_int(10).ok_or(ParseError.BadFilter)?
+                f.min_status = Some(u16.try_from(n).ok_or(ParseError.BadFilter)?)
+            },
+            "path" => { f.path_prefix = Some(v) },
+            _ => return Err(ParseError.BadFilter),
+        }
+    }
+    Ok(f)
+}
+
+const SAMPLE_LOG: Str =
+    "# synthetic access log\nINFO  api     status=200 ms=12 path=/v1/health note=ok\nWARN  api     status=429 ms=35 path=/v1/search note=rate\nERROR auth    status=503 ms=140 path=/v1/login note=db_down\nINFO  auth    status=200 ms=15 path=/v1/login note=ok\nERROR auth    status=500 ms=100 path=/v1/token note=panic\nWARN  billing status=402 ms=80 path=/v1/charge note=card\nERROR billing status=502 ms=110 path=/v1/charge note=upstream\nINFO  api     status=200 ms=18 path=/v1/items note=ok\n"
+
+pub fn main(env: Env) QueryError!void {
+    defer env.finish()
+    let alloc = env.allocator()
+    var store = LogStore.init(alloc)
+    defer store.deinit()
+
+    let count = store.ingest_corpus(SAMPLE_LOG)?
+    var out = env.stdout()
+    io.println(&mut out, "events={} services={}", count, store.services.len())?
+
+    let f1 = parse_filter("level=WARN")?
+    var q1 = store.query(&f1, alloc)?
+    defer q1.deinit()
+
+    let f2 = parse_filter("svc=auth status=500 path=/v1/")?
+    var q2 = store.query(&f2, alloc)?
+    defer q2.deinit()
+    io.println(&mut out, "query1={} query2={}", q1.len(), q2.len())?
+
+    var ranked = store.top_services(alloc)?
+    defer ranked.deinit()
+    for sid in ranked.as_slice() {
+        let s = store.services.get(sid)?
+        io.println(
+            &mut out,
+            "top: {} errs={} total={} ms={}",
+            s.name,
+            s.error_hits,
+            s.total_hits,
+            s.total_ms,
+        )?
+    }
+
+    let auth_key: Str = "auth"
+    let auth_id = *store.by_name.get(&auth_key)?
+    let auth_errs = *store.level_counts.get(&(auth_id, Level.Error))?
+    io.println(&mut out, "pair(auth,Error)={}", auth_errs)?
+    Ok()
+}
+
+test "ingest and query filters" (a: mem.Allocator) {
+    var store = LogStore.init(a)
+    defer store.deinit()
+
+    let count = store.ingest_corpus(SAMPLE_LOG)?
+    testing.expect_eq(usize, 8, count)?
+
+    let f = parse_filter("level=ERROR path=/v1/")?
+    var hits = store.query(&f, a)?
+    defer hits.deinit()
+    testing.expect_eq(usize, 3, hits.len())?
+
+    let f_none = parse_filter("svc=missing")?
+    var empty = store.query(&f_none, a)?
+    defer empty.deinit()
+    testing.expect_eq(usize, 0, empty.len())?
+}
+
+test "rejects malformed lines and filters" (a: mem.Allocator) {
+    var store = LogStore.init(a)
+    defer store.deinit()
+
+    let _ = testing.expect_err(
+        void,
+        QueryError,
+        store.ingest_line("BOGUS api status=200 ms=1 path=/"),
+    )?
+    let _ = testing.expect_err(
+        void,
+        QueryError,
+        store.ingest_line("INFO api status=abc ms=1 path=/"),
+    )?
+    let _ = testing.expect_err(Filter, QueryError, parse_filter("unknown=1"))?
+    Ok({})
+}
