@@ -229,11 +229,21 @@ def cmd_uses(args: argparse.Namespace) -> int:
     return print_hits(hits, f"use of `{args.name}`", args.paths or [ALL_SOURCES])
 
 
+def filtered_pathspecs(paths: list[str], include: list[str], exclude: list[str]) -> list[str]:
+    """`paths` as git pathspecs narrowed by `--include` globs (a file or directory in `paths` matches only below it,
+    so the globs narrow the paths instead of adding to them) and cut by `--exclude` globs, each matched at any depth."""
+    if include:
+        paths = [spec for p in paths for spec in
+                 ([p] if os.path.isfile(os.path.join(ROOT, p)) else [f":(glob){p.rstrip('/')}/**/{g}" for g in include])]
+    return paths + [f":(exclude,glob)**/{g}" for g in exclude]
+
+
 def cmd_grep(args: argparse.Namespace) -> int:
     """A regex search grouped by file, each hit with its declaration."""
     paths = args.paths or DEFAULT_SEARCH_PATHS + ["docs"]
+    specs = filtered_pathspecs(paths, args.include, args.exclude)
     flags = (["-i"] if args.ignore_case else []) + (["-w"] if args.word else [])
-    hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, args.regex, paths)
+    hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, args.regex, specs)
     what = f"match of `{args.regex}`"
     if args.files_only or args.count:
         return print_file_counts(hits, what, paths, with_counts=args.count)
@@ -404,6 +414,10 @@ def add_grep(sub) -> None:
     g.add_argument("-l", "--files-only", action="store_true", help="only the names of files with hits")
     g.add_argument("-c", "--count", action="store_true",
                    help="only file names with their hit counts (with -l too: the same as -c)")
+    for flag in ("--include", "--exclude"):
+        g.add_argument(flag, action="append", default=[], metavar="GLOB",
+                       help=f"{flag} GLOB: only files (any depth) matching GLOB" if flag == "--include"
+                       else f"{flag} GLOB: skip files (any depth) matching GLOB; repeatable")
     for flag, dest in (("-A", "after"), ("-B", "before"), ("-C", "context")):
         g.add_argument(flag, dest=dest, type=int, default=0, metavar="N",
                        help=f"{flag} N: N context lines per hit (at most {MAX_CONTEXT}); `./x at FILE:LINE` shows more")

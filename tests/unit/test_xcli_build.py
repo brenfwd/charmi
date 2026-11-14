@@ -14,9 +14,10 @@ from xcli import run as xrun  # noqa: E402
 
 
 def route(*argv: str) -> str:
-    arguments = build.unittest_arguments(list(argv))
+    routed = build.corpus_filter_arguments(list(argv))
+    arguments = build.unittest_arguments(routed)
     unittest_mode = arguments is not None and build.names_a_module(arguments)
-    return build.dry_run_line(arguments or [], list(argv), unittest_mode)
+    return build.dry_run_line(arguments or [], routed, unittest_mode)
 
 
 class FmtRoutingTests(unittest.TestCase):
@@ -56,6 +57,19 @@ class TestRoutingTests(unittest.TestCase):
 
     def test_a_k_value_that_looks_like_a_module_is_still_a_filter(self):
         self.assertEqual(route("-k", "tests.foo"), "run_tests -k tests.foo")
+
+    def test_bare_corpus_names_become_repeatable_k_filters(self):
+        self.assertEqual(route("abi_spilled_aggregate_args"), "run_tests -k abi_spilled_aggregate_args")
+        self.assertEqual(route("-v", "abi_spilled", "alias_before_struct"),
+                         "run_tests -v -k abi_spilled -k alias_before_struct")
+
+    def test_modules_and_corpus_names_together_are_an_error(self):
+        with self.assertRaisesRegex(build.TestModuleError, "run them separately"):
+            build.corpus_filter_arguments(["test_xcli_nav", "abi_spilled"])
+
+    def test_an_unknown_name_is_left_alone(self):
+        self.assertEqual(build.corpus_filter_arguments(["no_such_test_anywhere", "-k", "abi_spilled"]),
+                         ["no_such_test_anywhere", "-k", "abi_spilled"])
 
     def test_a_missing_or_ambiguous_bare_name_exits_2(self):
         with self.assertRaisesRegex(build.TestModuleError, "no module tests/.*/test_no_such_module_anywhere.py"):

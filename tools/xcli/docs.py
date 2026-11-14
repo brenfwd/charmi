@@ -125,22 +125,34 @@ def list_items(lines: list[str], start: int, end: int) -> list[Entry]:
     return out
 
 
+def matcher(pattern: str | None):
+    """A predicate for text matching the regex `pattern` (any text when None), case-insensitive."""
+    if pattern is None:
+        return lambda text: True
+    try:
+        regex = re.compile(pattern, re.IGNORECASE)
+    except re.error as error:
+        sys.exit(f"x doc: bad regex `{pattern}`: {error}")
+    return lambda text: bool(regex.search(text))
+
+
 def print_overview(lines: list[str], sections: list[Entry], start: int, end: int, args: argparse.Namespace) -> int:
     """`./x doc --items`: the list items of lines `start..end` under their headings; `--lead N`: each heading
     (whole file: down to `--depth`) with its first N non-blank lines."""
-    heads = [s for s in sections if start <= s.start <= end and (args.items or args.query or s.depth <= args.depth)]
+    keep = matcher(args.k)
+    heads = [s for s in sections if start <= s.start <= end and (args.items or args.query or args.k or s.depth <= args.depth)]
     rows: list[Entry] = []
     first = heads[0].start if heads else end + 1
     if args.items:
-        rows += list_items(lines, start, first - 1)
+        rows += [i for i in list_items(lines, start, first - 1) if keep(i.text)]
     for k, s in enumerate(heads):
         body_end = heads[k + 1].start - 1 if k + 1 < len(heads) else end
         if args.items:
-            items = list_items(lines, s.start + 1, body_end)
+            items = [i for i in list_items(lines, s.start + 1, body_end) if keep(i.text)]
             for item in items:
                 item.depth = s.depth + 1
             rows += ([s] if items else []) + items
-        else:
+        elif keep(s.name):
             body = [n for n in range(s.start + 1, body_end + 1) if lines[n - 1].strip()][: args.lead]
             rows += [s] + [Entry(n, s.depth + 1, lines[n - 1], "") for n in body]
     for e in rows[:MAX_OVERVIEW]:
@@ -199,8 +211,10 @@ def cmd_doc(args: argparse.Namespace) -> int:
         print(f"== {rel} ({len(lines)} lines)")
         if overview:
             return print_overview(lines, sections, 1, len(lines), args)
-        print_entries([e for e in sections if e.depth <= args.depth])
-        return 0
+        keep = matcher(args.k)
+        shown = [e for e in sections if (keep(e.name) if args.k else e.depth <= args.depth)]
+        print_entries(shown)
+        return 0 if shown else 1
     query = " ".join(args.query).lower()
     hits = [e for e in sections if query in e.name.lower()]
     exact = [e for e in hits if e.name.lower() == query or e.name.lower().startswith(query + " ")]
@@ -292,6 +306,7 @@ def add_doc(sub) -> None:
     c = sub.add_parser("doc")
     c.add_argument("file", help="a path, or a docs/ name: spec, internals, std, backlog, ...")
     c.add_argument("query", nargs="*")
+    c.add_argument("-k", metavar="REGEX", help="only the headings (with --items: list items) matching REGEX, at any depth")
     c.add_argument("-n", "--lines", type=int, default=MAX_SECTION)
     c.add_argument("--depth", type=int, default=2, help="heading levels listed without a query (default 3 levels)")
     c.add_argument("--items", action="store_true",
@@ -311,6 +326,8 @@ def add_todo(sub) -> None:
 def validate(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.cmd == "doc" and args.items and args.lead is not None:
         p.error("doc: --items and --lead are exclusive")
+    if args.cmd == "doc" and args.k and args.query:
+        p.error("doc: -k filters the listing; give a heading or -k, not both")
     if args.cmd == "doc" and args.lead is not None and args.lead < 0:
         p.error("doc: --lead needs N >= 0")
     if args.cmd == "d" and not args.ids and not args.k:

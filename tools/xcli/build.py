@@ -6,6 +6,7 @@ from __future__ import annotations
 import fnmatch
 import glob
 import os
+import re
 import subprocess
 import sys
 
@@ -101,15 +102,48 @@ class Pattern(str):
     """The value of a `-k PATTERN` (unittest's name filter): kept with its flag, quoted in the dry-run line."""
 
 
+def test_module_packages(name: str) -> list[str]:
+    """The packages (`unit`, `charmc`, ...) that have a tests/PACKAGE/NAME.py."""
+    return [os.path.basename(os.path.dirname(f)) for f in sorted(glob.glob(os.path.join(ROOT, "tests", "*", name + ".py")))
+            if os.path.isfile(f)]
+
+
 def resolve_test_module(name: str) -> str:
     """`test_foo` -> `tests.unit.test_foo` (the one tests/*/test_foo.py)."""
-    dirs = [os.path.basename(os.path.dirname(f)) for f in sorted(glob.glob(os.path.join(ROOT, "tests", "*", name + ".py")))
-            if os.path.isfile(f)]
+    dirs = test_module_packages(name)
     if len(dirs) == 1:
         return f"tests.{dirs[0]}.{name}"
     if not dirs:
         raise TestModuleError(f"x test: no module tests/*/{name}.py (a corpus filter is -k PATTERN)")
     raise TestModuleError(f"x test: {name} is ambiguous; name one of:" + "".join(f" tests.{d}.{name}" for d in dirs))
+
+
+BARE_NAME = re.compile(r"^\w[\w.-]*$")
+
+
+def names_a_corpus_test(name: str) -> bool:
+    """Whether `name` is a bare word that is no test module but starts a corpus test's name (tests/run/NAME.charmi,
+    tests/reject/NAME*, tests/test/NAME*, ...)."""
+    return bool(BARE_NAME.match(name)) and not test_module_packages(name) and any(
+        not f.endswith(".py") for f in glob.glob(os.path.join(ROOT, "tests", "*", glob.escape(name) + "*")))
+
+
+def corpus_filter_arguments(argv: list[str]) -> list[str]:
+    """`argv` with each bare corpus test name turned into `-k NAME` (run_tests.py takes only -k filters, repeatable);
+    TestModuleError when test modules are named in the same run."""
+    out: list[str] = []
+    rest: list[str] = []
+    after_k = False
+    for arg in argv:
+        if not after_k and arg != "-k" and names_a_corpus_test(arg):
+            out += ["-k", arg]
+        else:
+            rest.append(arg)
+            out.append(arg)
+        after_k = arg == "-k" and not after_k
+    if len(out) != len(rest) and names_a_module(unittest_arguments(rest) or []):
+        raise TestModuleError("x test: test modules and corpus test names cannot run together; run them separately")
+    return out
 
 
 def unittest_arguments(argv: list[str]) -> list[str] | None:
@@ -162,6 +196,7 @@ def cmd_test(argv: list[str]) -> int:
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
     try:
+        argv = corpus_filter_arguments(argv)
         arguments = unittest_arguments(argv)
     except TestModuleError as error:
         print(error, file=sys.stderr)
