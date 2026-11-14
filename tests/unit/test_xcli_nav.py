@@ -634,6 +634,56 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no base commit", out)
 
+    def head(self):
+        return subprocess.run(["git", "-C", self.root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    def test_changed_diff_groups_hunks_by_declaration_and_k_filters(self):
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = self.head()
+        self.write("src/demo.charmi", SOURCE.replace("self.x\n", "self.x + 1\n").replace("a > 0", "a > 1"))
+        self.commit_all("edit")
+        code, out = self.run_ctx("changed", base, "--diff")
+        self.assertEqual(code, 0)
+        self.assertIn("== src/demo.charmi:7-9\tpub fn norm(self: &Self) i32 {", out)
+        self.assertIn("-        self.x\n+        self.x + 1", out)
+        self.assertIn("@@ -8 +8 @@", out)
+        self.assertIn("== src/demo.charmi:12-17\tfn helper(a: i32) i32 {", out)
+        _, out = self.run_ctx("changed", base, "src", "--diff", "-k", "helper")
+        self.assertIn("a > 1", out)
+        self.assertNotIn("self.x + 1", out)
+        _, out = self.run_ctx("changed", base, "--diff", "-k", "nothing")
+        self.assertIn("no changed declarations", out)
+
+    def test_changed_diff_caps_declarations_and_names_the_rest(self):
+        funcs = "".join(f"fn f{i}() i32 {{\n    {i}\n}}\n\n" for i in range(40))
+        self.write("src/many.charmi", funcs)
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = self.head()
+        self.write("src/many.charmi", funcs.replace("\n    ", "\n    1 + "))
+        self.commit_all("edit")
+        _, out = self.run_ctx("changed", base, "--diff")
+        self.assertLess(len(out.splitlines()), 160)
+        self.assertRegex(out, r"\(\d+ more declarations: narrow with -k")
+
+    def test_at_reads_a_file_as_of_a_revision(self):
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = self.head()
+        self.write("src/demo.charmi", SOURCE.replace("self.x\n", "self.x + 1\n"))
+        self.commit_all("edit")
+        code, out = self.run_ctx("at", f"src/demo.charmi@{base}:8", f"src/demo.charmi@{base}:7-8")
+        self.assertEqual(code, 0)
+        self.assertIn(f"== src/demo.charmi@{base}:7-9\n7\t    pub fn norm", out)
+        self.assertIn("8\t        self.x\n", out)
+        self.assertNotIn("self.x + 1", out)
+        self.assertIn(f"== src/demo.charmi@{base}:7-8", out)
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", "src/demo.charmi@deadbeef00:3")
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", f"src/none.charmi@{base}:3")
+
     def test_changed_follows_renames_and_paths_with_spaces(self):
         self.write("src/old name.charmi", SOURCE)
         self.git("init", "-q")

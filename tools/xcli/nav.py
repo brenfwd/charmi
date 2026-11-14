@@ -7,9 +7,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 from xcli.common import (
-    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, k_pattern, missing_file, per_name, print_entries, print_range,
+    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, find_file, git, k_pattern, missing_file, per_name, print_entries, print_range,
     read_lines, resolve, shorten,
 )
 
@@ -96,25 +97,19 @@ AT_WHOLE_LINES = 80
 AT_AROUND = 25
 
 
-def split_target(spec: str) -> tuple[str, int]:
-    path, _, line = spec.rpartition(":")
-    if not path or not line.isdigit():
-        sys.exit(f"x at: expected FILE:LINE or FILE:A-B (e.g. charmc/src/types.charmi:812), got {spec}")
-    return resolve(path), int(line)
-
-
 def print_numbered(lines: list[str], first: int, last: int) -> None:
     for n in range(first, last + 1):
         print(f"{n}\t{lines[n - 1]}")
 
 
-def print_at(path: str, line: int) -> None:
-    """The declaration holding `line`: whole when it is short, else its signature line and the lines around `line`."""
+def print_at(path: str, line: int, label: str = "") -> None:
+    """The declaration holding `line`: whole when it is short, else its signature line and the lines around `line`.
+    `label` replaces the file name in the headers (FILE@REV)."""
     lines = read_lines(path)
+    rel = label or os.path.relpath(path, ROOT)
     if not 1 <= line <= len(lines):
-        sys.exit(f"x at: {os.path.relpath(path, ROOT)} has {len(lines)} lines")
+        sys.exit(f"x at: {rel} has {len(lines)} lines")
     holder = enclosing_entry(entries_of(path, lines, consts=True), line)
-    rel = os.path.relpath(path, ROOT)
     start, end = (holder.start, holder.end) if holder else (line, line)
     if end - start + 1 <= AT_WHOLE_LINES:
         print(f"== {rel}:{start}-{end}")
@@ -135,12 +130,12 @@ def print_at(path: str, line: int) -> None:
 AT_RANGE_CAP = 200
 
 
-def print_range_at(path: str, first: int, last: int) -> bool:
+def print_range_at(path: str, first: int, last: int, label: str = "") -> bool:
     """Lines FIRST..LAST (the first AT_RANGE_CAP, then the outline of the declarations in the rest and a pointer).
     An end past the last line is clamped to it (the header shows the real range).  False, after an error line naming
     the target, when the range is bad: FIRST past the end, or LAST before FIRST."""
     lines = read_lines(path)
-    rel = os.path.relpath(path, ROOT)
+    rel = label or os.path.relpath(path, ROOT)
     if first <= len(lines) <= last:
         last = len(lines)
     if first < 1 or last < first or last > len(lines):
@@ -157,17 +152,40 @@ def print_range_at(path: str, first: int, last: int) -> bool:
     return True
 
 
+def revision_copy(spec: str, tmp: str) -> tuple[str, str]:
+    """For `FILE@REV` the file as of REV written under `tmp` (same name, so declarations are found the same way) and
+    its label; a plain FILE is resolved as always.  A file or revision git does not know is an exit with a message."""
+    file, at, rev = spec.partition("@")
+    if not at:
+        return resolve(spec), ""
+    found = find_file(file)
+    repo_path = os.path.relpath(found, ROOT) if found else file
+    shown = subprocess.run(["git", "show", f"{rev}:{repo_path}"], cwd=ROOT, capture_output=True, text=True, check=False)
+    if shown.returncode:
+        sys.exit(f"x at: no `{repo_path}` at `{rev}` ({shown.stderr.strip().splitlines()[-1] if shown.stderr.strip() else 'git show failed'})")
+    copy = os.path.join(tmp, repo_path)
+    os.makedirs(os.path.dirname(copy), exist_ok=True)
+    with open(copy, "w", encoding="utf-8") as f:
+        f.write(shown.stdout)
+    return copy, f"{repo_path}@{rev}"
+
+
 def cmd_at(args: argparse.Namespace) -> int:
     """For each FILE:LINE the declaration that holds it, for each FILE:A-B those lines: what `sed -n 'A,Bp'` after
-    a grep would print.  A bad range is an error line; the other targets still print."""
+    a grep would print.  FILE@REV reads the file as of a commit (what `git show REV:FILE | sed -n` would).  A bad
+    range is an error line; the other targets still print."""
     failed = False
-    for spec in args.targets:
-        path, _, tail = spec.rpartition(":")
-        span = LINE_RANGE.fullmatch(tail)
-        if path and span:
-            failed |= not print_range_at(resolve(path), *map(int, span.groups()))
-        else:
-            print_at(*split_target(spec))
+    with tempfile.TemporaryDirectory() as tmp:
+        for spec in args.targets:
+            where, _, tail = spec.rpartition(":")
+            span = LINE_RANGE.fullmatch(tail)
+            if not where or not (span or tail.isdigit()):
+                sys.exit(f"x at: expected FILE[@REV]:LINE or FILE[@REV]:A-B (e.g. charmc/src/types.charmi@HEAD~3:812), got {spec}")
+            path, label = revision_copy(where, tmp)
+            if span:
+                failed |= not print_range_at(path, *map(int, span.groups()), label=label)
+            else:
+                print_at(path, int(tail), label)
     return 1 if failed else 0
 
 
@@ -372,9 +390,10 @@ MAX_CHANGED_FILES = 80
 MAX_TOUCHED = 12
 
 
-def changed_lines(base: str) -> dict[str, list[int]]:
+def changed_lines(base: str, paths: list[str] = ()) -> dict[str, list[int]]:
     """{file: new-side line numbers} that differ from `base` in the working tree (tracked files)."""
-    out = git("-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base, cwd=ROOT)
+    out = git("-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base, "--",
+              *paths, cwd=ROOT)
     lines_of: dict[str, list[int]] = {}
     current = ""
     for row in out.split("\n"):
@@ -400,13 +419,23 @@ def touched_declarations(path: str, lines: list[int]) -> list[Entry]:
 
 def cmd_changed(args: argparse.Namespace) -> int:
     """For a reviewer: the files changed since BASE with +/- counts and the declarations touched."""
-    base = args.base or git("merge-base", "origin/master", "HEAD", cwd=ROOT)
+    given = args.args[0] if args.args else ""
+    if given and not git("rev-parse", "--verify", "--quiet", given + "^{commit}", cwd=ROOT) and (
+            os.path.exists(os.path.join(ROOT, given)) or os.path.exists(given)):
+        given = ""  # `./x changed PATH...`: the base is the default
+    else:
+        args.args = args.args[1:]
+    paths = args.args
+    base = given or git("merge-base", "origin/master", "HEAD", cwd=ROOT)
     if not base or not git("rev-parse", "--verify", "--quiet", base + "^{commit}", cwd=ROOT):
-        print(f"no base commit `{args.base or 'merge-base origin/master HEAD'}`: pass one: ./x changed BASE")
+        print(f"no base commit `{given or 'merge-base origin/master HEAD'}`: pass one: ./x changed BASE")
         return 1
+    if args.diff:
+        return print_diff_by_declaration(base, paths, args.k)
     stats = [r.split("\t") for r in
-             git("-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base, cwd=ROOT).split("\n") if r]
-    lines_of = changed_lines(base)
+             git("-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base, "--", *paths, cwd=ROOT).split("\n")
+             if r]
+    lines_of = changed_lines(base, paths)
     print(f"{len(stats)} files changed since {base[:8]}")
     for added, removed, path in stats[:MAX_CHANGED_FILES]:
         print(f"{path}\t+{added} -{removed}" if added != "-" else f"{path}\t(binary)")
@@ -417,6 +446,79 @@ def cmd_changed(args: argparse.Namespace) -> int:
             print(f"  ({len(decls) - MAX_TOUCHED} more declarations)")
     if len(stats) > MAX_CHANGED_FILES:
         print(f"({len(stats) - MAX_CHANGED_FILES} more files: git diff --stat {base[:8]})")
+    return 0
+
+
+MAX_DIFF_LINES = 150
+TOP_LEVEL = "(outside any declaration)"
+
+
+def diff_hunks(base: str, paths: list[str]) -> dict[str, list[tuple[int, list[str]]]]:
+    """{file: [(first changed new-side line, hunk body lines)]} of the working tree against `base` (no context lines; the `@@` header of each stays)."""
+    out = git("-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
+              base, "--", *paths, cwd=ROOT)
+    hunks: dict[str, list[tuple[int, list[str]]]] = {}
+    current = ""
+    body: list[str] | None = None
+    for row in out.split("\n"):
+        if row.startswith("diff --git"):
+            body = None
+        elif body is None and row.startswith("+++ "):
+            current = row[6:].rstrip("\t") if row.startswith("+++ b/") else ""
+        elif body is None and row.startswith("--- "):
+            current = row[6:].rstrip("\t") if row.startswith("--- a/") else current
+        elif m := HUNK.match(row):
+            body = [row]
+            hunks.setdefault(current, []).append((int(m["start"]), body))
+        elif body is not None:
+            body.append(row)
+    result = {}
+    for path, found in hunks.items():
+        result[path] = [(first_changed_line(start, body), body) for start, body in found]
+    return result
+
+
+def first_changed_line(start: int, body: list[str]) -> int:
+    """The new-side line of the first `+` or `-` row of a hunk body that starts at new-side line `start`."""
+    line = start
+    for row in body[1:]:  # the first row is the `@@` header
+        if row[:1] in ("+", "-"):
+            return line
+        line += 1
+    return start
+
+
+def print_diff_by_declaration(base: str, paths: list[str], pattern: str | None) -> int:
+    """The diff since `base` grouped under the declaration each hunk changes (a hunk is under the one holding its
+    first changed line), capped at MAX_DIFF_LINES lines; -k keeps the declarations whose name or signature matches."""
+    pat = k_pattern(pattern) if pattern else None
+    groups: list[tuple[str, list[str]]] = []
+    for path, found in diff_hunks(base, paths).items():
+        full = os.path.join(ROOT, path)
+        known = os.path.isfile(full) and path.endswith((".charmi", ".py", ".md"))
+        entries = entries_of(full, read_lines(full), consts=True) if known else []
+        by_label: dict[str, list[str]] = {}
+        for line, body in found:
+            holder = enclosing_entry(entries, line)
+            label = f"{path}:{holder.start}-{holder.end}\t{shorten(holder.text)}" if holder else f"{path}\t{TOP_LEVEL}"
+            if pat and not (holder and (pat.search(holder.text) or pat.search(holder.name))):
+                continue
+            by_label.setdefault(label, []).extend(body)
+        groups.extend(by_label.items())
+    if not groups:
+        print(f"no changed declarations since {base[:8]}" + (f" matching `{pattern}`" if pattern else ""))
+        return 0
+    used = 0
+    for number, (label, body) in enumerate(groups):
+        if used >= MAX_DIFF_LINES - 1:
+            print(f"({len(groups) - number} more declarations: narrow with -k PATTERN or paths)")
+            return 0
+        shown = body[:MAX_DIFF_LINES - used - 1]
+        print(f"== {label}")
+        print("\n".join(shown))
+        used += 1 + len(shown)
+        if len(shown) < len(body):
+            print(f"({len(body) - len(shown)} more diff lines in this declaration: narrow with -k PATTERN or paths)")
     return 0
 
 
@@ -493,7 +595,10 @@ def add_grep(sub) -> None:
 
 def add_changed(sub) -> None:
     ch = sub.add_parser("changed")
-    ch.add_argument("base", nargs="?", help="a commit (default: merge-base with origin/master)")
+    ch.add_argument("args", nargs="*", metavar="[BASE] [paths]",
+                    help="a commit (default: merge-base with origin/master), then paths to restrict to")
+    ch.add_argument("--diff", action="store_true", help="the diff itself, grouped by the declaration each hunk changes")
+    ch.add_argument("-k", metavar="PATTERN", help="with --diff: only declarations whose name or signature matches")
     ch.set_defaults(run=cmd_changed)
 
 

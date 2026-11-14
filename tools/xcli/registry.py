@@ -65,8 +65,8 @@ COMMANDS = (
     Command("outline", "outline FILE [A-B] [-k PAT]",
             "Declarations (or Markdown headings) of a file with line ranges; A-B: only those in those lines", NAV,
             "nav"),
-    Command("at", "at FILE:LINE|FILE:A-B [...]",
-            "The declaration holding each line (whole if <= 80 lines, else signature + 25 lines around it); A-B: those lines (max 200, then the outline of the rest)", NAV, "nav"),
+    Command("at", "at FILE[@REV]:LINE|FILE[@REV]:A-B [...]",
+            "The declaration holding each line (whole if <= 80 lines, else signature + 25 lines around it); A-B: those lines (max 200, then the outline of the rest); @REV: the file as of that commit (instead of git show REV:FILE | sed)", NAV, "nav"),
     Command("sym", "sym NAME [paths...] [--sigs]",
             "Where NAME is defined; prints the body when there is one definition (--sigs: and what it calls)", NAV,
             "nav"),
@@ -91,8 +91,8 @@ COMMANDS = (
     Command("grep", "grep [-i] [-F] [-w] [-l|-c] [-m N] [-k PAT] [--include GLOB] [--exclude GLOB] REGEX [paths...]",
             "Regex search grouped by file, each hit with its declaration, capped at ~60 hits; -l/-c (exclusive) list "
             "files, most hits first; -k keeps hits whose line or declaration matches PAT", NAV, "nav"),
-    Command("changed", "changed [BASE]",
-            "Files changed since BASE (default: merge-base with origin/master): +/- and declarations", NAV, "nav"),
+    Command("changed", "changed [BASE] [paths] [--diff [-k PAT]]",
+            "Files changed since BASE (default: merge-base with origin/master): +/- and declarations; --diff: the diff grouped by declaration (instead of git diff | head)", NAV, "nav"),
     Command("sub", "sub [-a] FILE OLD NEW [...]",
             "Checked literal replace: each OLD must occur once (-a: all); all pairs match or nothing is written;\n"
             "`<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin; `-f FILE` repeats for several files", NAV, "edit"),

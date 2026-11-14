@@ -18,14 +18,14 @@ to read next.
 |---|---|---|
 | Which file does X live in | `./x map [DIR] [-k WORD]` (default `charmc/src`; cap output with `-k` filters, not `\| head`) | each file: lines, header summary |
 | What is in a file | `./x outline FILE [A-B] [-k PAT]` (narrow with a line range or -k, not a pipe through sed/grep/head) | each declaration with `start-end` lines |
-| The declaration around a line (a hit, a diagnostic), or a line range | `./x at FILE:LINE` or `FILE:A-B`, several per call (replaces `sed -n 'A,Bp'` and `grep -A/-B/-C`) | LINE: whole declaration when <= 80 lines, else signature + 25 lines around it; A-B: those lines, max 200, then the outline of the rest and a `read FILE:C-B` pointer; a bad range is one error line |
+| The declaration around a line (a hit, a diagnostic), or a line range | `./x at FILE:LINE` or `FILE:A-B`, several per call (replaces `sed -n 'A,Bp'` and `grep -A/-B/-C`) | LINE: whole declaration when <= 80 lines, else signature + 25 lines around it; A-B: those lines, max 200, then the outline of the rest and a `read FILE:C-B` pointer; a bad range is one error line; `FILE@REV:LINE` / `FILE@REV:A-B` read it as of a commit (replaces `git show REV:FILE \| sed`) |
 | One function, type or constant | `./x sym NAME... [paths...] [--sigs]` (several names: one block each) | the body (one definition); `--sigs`: and the signature of each function/type it references |
 | A function's signature and doc, not its body | `./x sig NAME... [paths...]` | signature, kind, doc comment, `start-end` |
 | What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
 | What a call on a line resolves to | `./x def FILE:LINE[:WORD]` | the same, plus where each is defined |
 | Who uses a name | `./x uses NAME... [paths...]` | each use with the declaration it is in |
 | A pattern, not a name (also `git grep -n -E 'a\|b' -- dirs`) | `./x grep [-i] [-F] [-w] [-l\|-c] [-m N] [-C N] REGEX [paths...]` (a pattern git rejects is retried as basic regex, then fixed string, with a note) | hits grouped by file with the declaration and its range (`[check_attrs 812-861]`; Markdown: the nearest heading), at most 60 (`-m N`: N, the rest as per-file counts) |
-| What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
+| What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched; `BASE paths --diff [-k PAT]`: the diff grouped by declaration, capped (replaces `git diff BASE -- files \| head`) |
 | One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
 | A doc's table of contents | `./x doc internals` | headings with line ranges |
 | A list of items (backlog, checklist) | `./x doc backlog --items` (a heading narrows; `--lead 3`: each heading with 3 lines) | `start-end` and first line per list item, under its heading |
