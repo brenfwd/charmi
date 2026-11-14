@@ -95,6 +95,10 @@ COMMANDS = (
     Command("sub", "sub [-a] FILE OLD NEW [...]",
             "Checked literal replace: each OLD must occur once (-a: all); all pairs match or nothing is written;\n"
             "`<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin; `-f FILE` repeats for several files", NAV, "edit"),
+    Command("py", "py [--dry] [-c] CODE|FILE.py",
+            "Python with checked edits, search and language-server helpers as one transaction: files are written only if\n"
+            "the script succeeds; `--dry` shows the diff, `-c` checks the result; `./x py --help` lists the helpers",
+            NAV, "py", needs_slice=True),
     Command("q", "q [-t SECS] <cmd...>",
             "Run an ./x subcommand (or `-- command`) with output in build/q/*.log;\n"
             "print only exit status, failure lines and the tail", NAV, "run"),
