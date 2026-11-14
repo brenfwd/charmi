@@ -26,7 +26,8 @@ tokens are re-reads).
 
 - **Start with one call**: `./x st; ./x todo <slice>` (lane state and the open checklist items), not `git status`,
   `git log`, `date` and the whole checklist.  Half of a typical agent's tool output came before its first edit.
-- **Locate, then read a range.**  `./x map`, `./x outline FILE`, `./x sym NAME`, `./x uses NAME`,
+- **Locate, then read a range.**  `./x map`, `./x outline FILE`, `./x sig NAME` (signature and doc only),
+  `./x sym NAME` (the body), `./x hover|def FILE:LINE` (types, where a call goes), `./x uses NAME`,
   `./x doc NAME [heading]`, `./x d D-NNNN`.  Never `cat` or page through a whole source file, doc, checklist or
   log; never read `docs/decisions.md` (2 MB) directly.
 - **Quiet commands.**  Anything that can print more than ~40 lines runs as `./x q <x-subcommand...>` or

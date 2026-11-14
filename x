@@ -37,6 +37,9 @@ Small-output navigation for agents (.agents/skills/charmi-nav):
   ./x map [DIR] [-k PAT]       Files of DIR (default charmc/src): line counts and header summaries
   ./x outline FILE [-k PAT]    Declarations (or Markdown headings) of a file with line ranges
   ./x sym NAME [paths...]      Where NAME is defined; prints the body when there is one definition
+  ./x sig NAME [paths...]      Signature, kind and doc comment of NAME's definitions, from the language server
+  ./x hover FILE:LINE[:WORD]   Types and signatures of the names on a line (locals, fields, calls)
+  ./x def FILE:LINE[:WORD]     The same, and where each name is defined (methods and Self resolved)
   ./x uses NAME [paths...]     Every use of NAME, each with the declaration it is in
   ./x todo [CHECKLIST]         Open items of a checklist (11c, phase12a, a path); no argument: all with open items
   ./x st                       One screen of lane state: branch, commits, dirty files, compiler, last gate
@@ -120,6 +123,10 @@ ensure_test_charmc() {
 }
 
 case "$cmd" in
+    sig|hover|def)
+        enter_slice_if_needed "$@"
+        exec python3 -I "$ROOT/.agents/skills/charmi-nav/scripts/lspq.py" "$cmd" "$@"
+        ;;
     map|outline|sym|uses|d|doc|todo|st|try|q|why)
         exec python3 -I "$ROOT/.agents/skills/charmi-nav/scripts/ctx.py" "$cmd" "$@"
         ;;
