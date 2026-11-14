@@ -500,16 +500,27 @@ pub fn disposable(ts: &Types, t: TypeId) bool {
     has_d and has_i
 }
 
-/// The first method of `t` declared `fn name(self: Self)`: `x.name()` consumes `x` (the L001 help, D-2711).
-fn consuming_method(ts: &Types, t: TypeId) ?Text {
+/// The method that releases a value of type `t` (the L001 help, D-2711): `deinit` for a disposable type, else
+/// the first `fn name(self: Self)` method returning `void`, else the first returning a value.
+fn release_method(ts: &Types, t: TypeId) ?Text {
     let assoc = match ts.struct_of(t) {
         Some(s) => s.assoc.as_slice(),
         None => (ts.enum_of(t) ?? return None).assoc.as_slice(),
     }
+    let want_deinit = disposable(ts, t)
+    var by_value: ?Text = None
     for a in assoc {
-        if a.consumes_self { return Some(a.name) }
+        if want_deinit {
+            if ts.text(a.name) == "deinit" { return Some(a.name) }
+            continue
+        }
+        match a.release {
+            types.SelfRelease.ReturnsVoid => return Some(a.name),
+            types.SelfRelease.ReturnsValue => if by_value.is_none() { by_value = Some(a.name) },
+            types.SelfRelease.No => {},
+        }
     }
-    None
+    by_value
 }
 
 /// One node of a tracked local's type tree (`path` a run of
@@ -942,7 +953,7 @@ const FoldedExit = struct {
 
 /// A local that a `defer <call>` names (`range`: its keyword through the end of its call); the L003
 /// help at a one-branch hand-off names the call (D-2712).
-const DeferMove = struct {
+const DeferName = struct {
     local: cir.LocalId,
     range: Span,
 }
@@ -980,7 +991,7 @@ pub const Checker = linear struct {
     /// The source of each `defer <call>` with copies here: its keyword
     /// through the end of its call (the L004 help, D-1620).
     defer_ranges: List(Span),
-    defer_moves: List(DeferMove),
+    defer_names: List(DeferName),
     topic_spans: List(Span),
     /// The `comptime for` errors reported already (D-161).
     unrolled_seen: List(diagnostics.IterKey),
@@ -1003,7 +1014,7 @@ pub const Checker = linear struct {
             copy_exit: List(?Span).init(alloc),
             copy_every: List(bool).init(alloc),
             defer_ranges: List(Span).init(alloc),
-            defer_moves: List(DeferMove).init(alloc),
+            defer_names: List(DeferName).init(alloc),
             topic_spans: List(Span).init(alloc),
             unrolled_seen: List(diagnostics.IterKey).init(alloc),
         }
@@ -1027,7 +1038,7 @@ pub const Checker = linear struct {
             copy_exit,
             copy_every,
             defer_ranges,
-            defer_moves,
+            defer_names,
             topic_spans,
             unrolled_seen,
         } = self
@@ -1042,7 +1053,7 @@ pub const Checker = linear struct {
         copy_exit.deinit()
         copy_every.deinit()
         defer_ranges.deinit()
-        defer_moves.deinit()
+        defer_names.deinit()
         topic_spans.deinit()
         unrolled_seen.deinit()
     }
@@ -1189,15 +1200,39 @@ fn func(c: &Cir, fid: cir.FnId) Abort!&Function {
     }
 }
 
-/// Builds the tracked locals and the `errdefer` / pipeline tables.
-/// The `defer <call>` that moves `local` (its keyword through the end of its call), if any.
-fn defer_moving(k: &Checker, local: cir.LocalId) ?Span {
-    for d in k.defer_moves.as_slice() {
+/// The length of the keyword `defer`.
+const DEFER_KW_LEN: u32 = 5
+
+/// The `defer` keyword of the source range `r` of a `defer <call>`.
+fn defer_kw_span(r: Span) Span {
+    var kw = r
+    kw.end = r.start +% DEFER_KW_LEN
+    kw
+}
+
+/// The call of the `defer <call>` at `r` (`key.deinit()`), for a help; `None` when it spans lines.
+fn deferred_call_text(ds: &mut Diagnostics, r: Span) Abort!?Text {
+    let all = span_text_of(ds, Some(r))?
+    let src = ds.get_text(all)
+    var from = DEFER_KW_LEN
+    while from < all.len and
+        (*(src.get(from as usize) ?? &0) == 32 or *(src.get(from as usize) ?? &0) == 9) {
+        from = from +% 1
+    }
+    for b in src { if b == 10 { return Ok(None) } }
+    if from >= all.len { return Ok(None) }
+    Ok(Some(Text { start: all.start +% from, len: all.len -% from }))
+}
+
+/// The `defer <call>` that names `local` (its keyword through the end of its call), if any.
+fn defer_naming(k: &Checker, local: cir.LocalId) ?Span {
+    for d in k.defer_names.as_slice() {
         if d.local == local { return Some(d.range) }
     }
     None
 }
 
+/// Builds the tracked locals and the `errdefer` / pipeline tables.
 pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
     let f = func(c, k.fid)?
     for _ in cir.block_ids(f) {
@@ -1234,7 +1269,7 @@ pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
                     }
                     k.defer_ranges.push(r)?
                     for pl in c.place_list(e.places) {
-                        k.defer_moves.push(DeferMove { local: pl.local, range: r })?
+                        k.defer_names.push(DeferName { local: pl.local, range: r })?
                     }
                 }
             }
@@ -1488,7 +1523,7 @@ fn error(
     if code == "L001" and local_id >= 0 and span is Some(sp) {
         for r in k.reported.as_slice() {
             if &r.code == &key.code and r.local == local_id and r.diag != diagnostics.NONE {
-                return Ok(k.folded_exits.push(FoldedExit { local: local_id, span: sp })?)
+                return fold_exit(k, FoldedExit { local: local_id, span: sp })
             }
         }
     }
@@ -1537,6 +1572,14 @@ fn error(
     Ok(k.reported.push(key)?)
 }
 
+/// Records a later exit of a local an L001 was reported for, once (two nodes of one local leak at one exit).
+fn fold_exit(k: &mut Checker, fx: FoldedExit) Abort!void {
+    for o in k.folded_exits.as_slice() {
+        if o.local == fx.local and o.span.same(&fx.span) { return Ok() }
+    }
+    Ok(k.folded_exits.push(fx)?)
+}
+
 /// Adds to each L001 the other exits where its value is still live (D-2710): one forgotten release is one error,
 /// not one per `?`.  Each exit is a label (the LSP's `errdefer` quick fix reads them); a note counts them.
 fn note_folded_exits(k: &Checker, ds: &mut Diagnostics) Abort!void {
@@ -1555,7 +1598,7 @@ fn note_folded_exits(k: &Checker, ds: &mut Diagnostics) Abort!void {
         ds.push("it is also still live at ")?
         ds.push_u64(count as u64)?
         ds.push(if count == 1 { " other exit" } else { " other exits" })?
-        ds.push(" (one release before them, or a `defer`, covers all of them)")?
+        ds.push(", labelled: one release before them, or one `defer`, covers all of them")?
         ds.add_note(r.diag, ds.since(m))?
     }
     Ok()
@@ -2931,23 +2974,18 @@ fn report_unconsumed(
     let disp = k.names.get(n0.display)
     var help: ?Text = None
     var notes: ?Text = None
+    let release: ?Text = if tr.named { release_method(ts, n0.ty) } else { None }
     let m = ds.mark()
-    if disposable(ts, n0.ty) and tr.named {
+    if release is Some(rm) {
         ds.push("release ")?
         name_of(k, ds, tr, 0)?
         ds.push(" with `")?
         ds.push(disp)?
-        ds.push(
-            ".deinit()` (or consume it otherwise: pass it by value, return it, or destructure it) before this point",
-        )?
-    } else if tr.named and consuming_method(ts, n0.ty) is Some(cm) {
-        ds.push("consume ")?
-        name_of(k, ds, tr, 0)?
-        ds.push(" with `")?
-        ds.push(disp)?
         ds.push(".")?
-        ds.push(ts.text(cm))?
-        ds.push("()` (or pass it by value, return it, or destructure it) before this point")?
+        ds.push(ts.text(rm))?
+        ds.push(
+            "()` (or consume it otherwise: pass it by value, return it, or destructure it) before this point",
+        )?
     } else {
         ds.push("consume ")?
         name_of(k, ds, tr, 0)?
@@ -2955,15 +2993,11 @@ fn report_unconsumed(
     }
     if tr.named and not n0.in_closure and not tr.local.topic {
         ds.push("; or write ")?
-        if disposable(ts, n0.ty) {
-            ds.push("`defer ")?
-            ds.push(disp)?
-            ds.push(".deinit()`")?
-        } else if consuming_method(ts, n0.ty) is Some(cm) {
+        if release is Some(rm) {
             ds.push("`defer ")?
             ds.push(disp)?
             ds.push(".")?
-            ds.push(ts.text(cm))?
+            ds.push(ts.text(rm))?
             ds.push("()`")?
         } else {
             ds.push("`defer <a call consuming ")?
@@ -3320,9 +3354,7 @@ fn report_join(
                 if sts.at(e.slot, tr.first +% n) is Some(at) {
                     for r in k.defer_ranges.as_slice() {
                         if r.file == at.file and r.start <= at.start and at.end <= r.end {
-                            var kw = r
-                            kw.end = r.start +% 5
-                            by_defer = Some(kw)
+                            by_defer = Some(defer_kw_span(r))
                         }
                     }
                 }
@@ -3375,15 +3407,11 @@ fn report_join(
             extra = consumed_label(k, ds, tr, sts, e.slot, n)?
         }
     }
-    let by_defer: ?Span = if in_closure or n != 0 { None } else { defer_moving(k, tr.local.id) }
+    let naming_defer: ?Span = if in_closure or n != 0 { None } else { defer_naming(k, tr.local.id) }
     // The deferred call's text, `key.deinit()` of `defer key.deinit()` (before the help's mark: it is pooled too).
-    var deferred_call: ?Text = None
-    if by_defer is Some(r) {
-        let call = span_text_of(ds, Some(r))?
-        let defer_kw: u32 = 6  // `defer `
-        deferred_call = Some(
-            if call.len > defer_kw { Text { start: call.start +% defer_kw, len: call.len -% defer_kw } } else { call },
-        )
+    let deferred_call: ?Text = match naming_defer {
+        Some(r) => deferred_call_text(ds, r)?,
+        None => None,
     }
     let m = ds.mark()
     if in_closure {
@@ -3395,11 +3423,13 @@ fn report_join(
         // the branch that keeps the value must release it itself.
         ds.push("the `defer` releases ")?
         name_of(k, ds, tr, n)?
-        ds.push(
-            " only at the exits, not where the paths join: release it on the path that does not hand it off, e.g. `else { ",
-        )?
+        ds.push(" only at the exits, not where the paths join: release it with `")?
         ds.push_text(after_kw)?
-        ds.push(" }`, or consume it on every path (decisions D-1620)")?
+        ds.push("` on the path that does not hand it off (`else { ")?
+        ds.push_text(after_kw)?
+        ds.push(
+            " }` when the hand-off is in the `then` branch), or consume it on every path (decisions D-1620)",
+        )?
     } else {
         ds.push("consume ")?
         name_of(k, ds, tr, n)?
@@ -3414,10 +3444,11 @@ fn report_join(
     x.help = Some(help)
     x.always = true
     x.extra = extra
-    if by_defer is Some(r) and x.extra.is_none() {
-        var kw = r
-        kw.end = r.start +% 5
-        x.extra = Some(Label { span: kw, message: ds.text("this `defer` runs only at the exits")? })
+    if naming_defer is Some(r) and x.extra.is_none() {
+        x.extra = Some(Label {
+            span: defer_kw_span(r),
+            message: ds.text("this `defer` runs only at the exits")?
+        })
     }
     error(k, c, ds, "L003", Some(*tr), span, msg, x)
 }
