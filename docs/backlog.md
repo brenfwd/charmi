@@ -7,11 +7,9 @@ removes the entries it closes.
 
 
 - user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
-- 6e (decisions D-366), a `ZlibReader` made into a `dyn io.Reader` is P006 (its `read` calls `inner.read` through a view that may be a `ZlibReader`): nesting a zlib stream in a zlib stream is real recursion, but its depth is fixed by how the readers were built; consider a bound from the construction, or document `io.read_to_end(zlib.ZlibReader, ..)` as the only form. Repro: `dyn io.Reader(&mut zr)` with `zr: zlib.ZlibReader` in any program.
 
 - 5f (D-279 (f)), `BufWriter(W, N)` keeps about 5 x N bytes of stack at -O0 (by-value copies of its inline `[N]u8` in `init`, the local, `close`'s argument and destructure), so a 2 MiB buffer is P007 (10 MiB) at -O0 while -O2 keeps one copy: copy elision of by-value aggregates at -O0.  Repro: tests/backlog/5f_bufwriter_stack_copies.charmi (`charmc run`: P007 "may need 10493192 bytes").
 - 6i review #8 (minor), two fibers waiting on one descriptor through `fiber.wait_readable(S, &src)`: on Linux the second gets an `IoError` at once (epoll `EEXIST`), on macOS kqueue replaces the first registration so the first waiter is never woken; documented on the functions (D-400), but a uniform refusal (e.g. the scheduler tracking a waiter per descriptor, or `EV_ADD` checked against an existing registration) would remove the macOS hang. Repro: tests/backlog/6i_two_waiters_one_fd.charmi (prints `a 1 b 3` on Linux).
-- 6i review fixer (minor, D-400), a handle popped from a container of handles (`Deque(JoinHandle(R)).pop_front`, `List.pop`) keeps the container borrowed until joined (D-099: a result reaching a raw pointer keeps every argument loan), so popping a handle and pushing it back is B001; a fiber pool that re-queues unfinished fibers must use a second container. A result filter for values whose raw pointers reach only sealed memory (`Anchor`) that drops the container's own loan -- while keeping `spawn`'s loan of the scheduler -- would accept it. Repro: tests/backlog/6i_pop_push_back_handle.charmi (should compile).
 - 6.1c (write-up, D-415), a fiber cannot wait on its socket and an `Inbox` (or two sources) at once, so every connection fiber in play wakes every 50 ms to drain its queue (the tick thread's packets wait up to 50 ms; an idle server of 50 players does 1,000 wakeups a second).  Repro: mc.net.server `play_loop` (`poll_packet`, then `drain`).
 - 6.1c (write-up, D-401, D-421), P007 bounds are dominated by the default 64 KiB stack hint of `extern` calls without a `@stack_hint`: a connection fiber needs 83,872 bytes at -O2, 64 KiB of it `posix_spawnp` (the curl pipe of `has_joined`); measured hints for std's remaining externs would let a connection fiber fit 64 KiB.  Repro: set `CONN_STACK` in examples/minecraft/src/mc/net/server.charmi to 32768: P007 "may need 83872 bytes", extern `posix_spawnp`: assumed 65536 bytes.
 - 6.1c (write-up), the application's 3 `unsafe` are language gaps: two join strings in compile-time memory (`mc.proto.codec.cat`: `@comptime_alloc` and raw writes; write-up proposal 6) and one consumes a linear value after `@compile_error` in a branch that never runs (`mc.proto.codec.drop`).  Repro: `grep -n unsafe examples/minecraft/src/mc/proto/codec.charmi`.
@@ -58,12 +56,6 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   lowers (D-1871 only stopped the scan of every expression); a per-`Hir` cache of the check-only matches would
   drop the rest, if the new expression ids it saves change no output (needs the oracle).
 
-- **11m `@noescape` limits left after unit 4 (D-1721):** a type that satisfies a promised interface without declaring
-  `@satisfies(I)` and is never made into a `dyn` view is not checked (it is never called through the promise);
-  generic inference does not look through a `fn` type's promise (`fn(T) void` vs `fn(@noescape []u8) void`); the
-  language server offers no completion of `@noescape` inside a `fn` type's parentheses.  A B005 for a function used as a
-  promised `fn` type points at the keeping line in the function, not at the coercion that made the promise (review
-  2026-11-11, minor); a `const` table of promised `fn`s nothing uses is not checked (nothing calls it).
 - **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  Next ideas:
   share the CFG, loans and liveness between a function's summary run and its check run (the setup is the same; about
   a third of what is left); fewer temporary lists per instruction in `transfer_holds` / `untrack_place`.
@@ -83,7 +75,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
 5. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
-6. **Other open language/std follow-ups:** `@noescape` limits on promised interfaces without `@satisfies` (`D-1721`), `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
+6. **Other open language/std follow-ups:** `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
 
 #### Closed Phase 11 items (2026-11-08 .. 2026-11-14)
 
@@ -328,12 +320,13 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
   item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
   type (cosmetic, no codemod yet).
-- The Minecraft writer fiber still copies each payload's bytes into its `stash` under the queue lock: taking a
-  `clone()` of each `Payload` instead keeps the guard borrowed (L008 at `unlock`), because `List(u8)` holds an
-  `Allocator` view, so the clone may carry a loan of what the guard reaches (D-419's limit; tried 2026-11-11).  A
-  rule that an `Allocator` copied out of a std owner borrows nothing (it is `Sync` and outlives its blocks by
-  contract) would let the fiber take handles.  Chunk packets are encoded per player (D-415), so sharing does not
-  apply to them; a cache of encoded chunks as `Payload`s would be a separate change.
+- Borrow (found by the borrow lane's review, 2026-11-14), a call that stores a loan of one `&mut` parameter into memory
+  behind another (`spawn_into(&s, &mut q, &mut x)` pushing a handle of a fiber that borrows `*x` into `q`) does not
+  make the caller's `q` hold the loan of `x`: `x = 7` while the fiber is queued is accepted (unsound).  Summaries say
+  only "kept", not "kept in argument j"; needs a per-parameter store target in `Summary`.  Repro:
+  tests/backlog/borrow_param_stored_into_param.charmi.
+- The Minecraft writer fiber can now clone each `Payload` under the queue lock (D-2850: a `Shared` clone keeps
+  no loan on the guard); the server still copies bytes into its `stash` (unchanged code).
 
 
 - 11p (D-1750 item 5, user decision default), a type match `comptime match F { bool => .., u8 => .., _ => .. }` (C012
