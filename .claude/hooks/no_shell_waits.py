@@ -11,8 +11,8 @@ Not refused: a shorter pause that lets a process settle (`kill $pid; sleep 1; ..
 (CLAUDE.md asks for retries with backoff); a command the Bash tool runs in the background (`run_in_background`:
 it holds no turn, and the agent is woken when it ends); text inside a heredoc (a script being written is not being
 run); a
-command carrying `# wait-ok: <reason>` (logged).  A loop inside `sh -c '...'` is a loop.  The Monitor tool is not
-Bash and is unaffected: it is where a wait loop belongs.
+command carrying `# wait-ok: <reason>` (logged).  A loop inside `sh -c '...'` is a loop.  A Monitor call is let
+through (see holds_the_turn): it is where a wait loop belongs.
 
 $CHARMI_SHELL_WAIT_HOOK = deny (default) | warn (allow, with the advice as context) | off.
 Refusals, warnings and marker uses are appended to ~/.local/state/charmi-shell-wait-hook.log.
@@ -82,6 +82,14 @@ def verdict(command: str) -> tuple[str, str]:
     return "deny", found
 
 
+def holds_the_turn(tool_input: dict) -> bool:
+    """Whether this call makes the agent wait for the command.  A Bash call with run_in_background does not, and
+    neither does a Monitor call: the harness sends Monitor through this same Bash hook (its refusals read
+    "PreToolUse:Monitor hook error"), with the tool name "Bash" and Monitor's own input, which has `timeout_ms`
+    where Bash has `timeout`."""
+    return not (tool_input.get("run_in_background") or "timeout_ms" in tool_input or "persistent" in tool_input)
+
+
 def log(kind: str, message: str, command: str) -> None:
     try:
         os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -103,7 +111,7 @@ def main() -> int:
         return 0
     tool_input = payload.get("tool_input") or {}
     command = tool_input.get("command") or ""
-    if "sleep" not in command or tool_input.get("run_in_background"):
+    if "sleep" not in command or not holds_the_turn(tool_input):
         return 0
     kind, found = verdict(command)
     if not kind:
@@ -116,7 +124,7 @@ def main() -> int:
         log("WARNED", found, command)
         out = {"hookEventName": "PreToolUse", "additionalContext": "Next time: " + message}
     else:
-        log("DENIED", found, command)
+        log("DENIED", f"{found} [input keys: {','.join(sorted(tool_input))}]", command)
         out = {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": message}
     print(json.dumps({"hookSpecificOutput": out}))
     return 0
