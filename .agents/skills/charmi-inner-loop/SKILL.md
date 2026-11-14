@@ -16,6 +16,7 @@ description: >-
 | Run tests | `./x q test test_x` / `tests.unit.test_x -k name` / `-k NAME` | varies | a module name, a module with a unittest filter, or a corpus filter; uses `build/dev/charmc` when built |
 | One file's `test` blocks | `./x q test std.NAME` or `std/NAME.charmi`; `./x q test charmc/src/NAME.charmi` | s; ~1 min | the charmc form links LLVM for you (a hand-run `charmc test` cannot) |
 | Try a small program | `./x try [run\|check\|test] <<'EOF' ... EOF` (or FILE) | seconds | 60 s limit, output capped; flags after `--` |
+| Cross-lane lint | `./x lint` | ~2 s | codes table, check keys, corpus lint, CLI flags; one FAIL line per check naming the fix; `./x preflight` runs it too |
 | Format | `./x fmt PATHS` | seconds | what you touched, before committing; Charmi files only |
 
 **`./x q <subcommand>` / `./x q -- <command>`** runs inside the memory cap, writes everything to
@@ -23,6 +24,8 @@ description: >-
 block, the distinct failure lines and the last 12 lines.  `./x q --last [-k PATTERN]` shows the newest log again
 without running anything.  It is for builds and tests (not for wrapping `grep` or `git`), and it already truncates:
 no `| tail`, no re-run to see more.
+
+`./x test` uses the gate's timeout margins (`CHARMI_TIMEOUT_SCALE=3` unless set).
 
 **A probe** goes on stdin of `./x try`, never into a scratch file first.  The first output line names the compiler
 (`build/dev/charmc` when newer than `charmc/src`, else the cached HEAD compiler) and says when it is stale.  A probe
