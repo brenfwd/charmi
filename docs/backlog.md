@@ -2,15 +2,16 @@
 
 Deferred diagnostic-quality and minor findings, one per line: slice, title, repro.
 
+Triaged 2026-11-14: every entry below has an id, size, model and lane in docs/checklists/w21-backlog-plan.md; a lane
+removes the entries it closes.
 
-- user 2026-11-01, `-O1` and `-O3` optimization levels: `charmc` accepts only `-O0` / `-O2` / `-Os` (charmc/src/cli.charmi flag parsing and `--variants`). Add `-O1` and `-O3` through the same optimisation-level path to `std.llvm.passes`' pass pipelines, in spec §8 / the CLI help, and in `--variants`; add at least one corpus run at each (not a full CI variant unless cheap). Repro (still open 2026-11-10): `charmc build -O3 examples/01_hello.charmi` is rejected as an unknown flag.
+
 - user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
-- 5.1c (decisions D-294), language-server quick fix "add missing members" for a failed `@satisfies(I)`: the server has no code actions yet; a C005 at the attribute could offer stubs (`fn flush(self: &mut Self) IoError!void { .. }`) of the members its notes list, with `Self` kept as written. Repro: open examples/rejected/satisfies_missing.charmi; the C005 has no quick fix.
 - 2026-11-01, timing tests not marked `@performance` still run in the parallel shards (found while adding ci.sh's serial performance stage, e094910): tests/unit/test_std_perf.py (MB/s floors, isqrt < 1 s, import budget < 3 s, const digests < 2 s), tests/unit/test_embed.py (1 MiB embed adds < 1 s), test_error_sets.py (< 30 s), test_diagnostic_messages.py (< 10 s). Mark each wall/CPU-time assertion `@performance` (it then also leaves `--quick`) or record why it stays.
 - 6e (decisions D-366), a `ZlibReader` made into a `dyn io.Reader` is P006 (its `read` calls `inner.read` through a view that may be a `ZlibReader`): nesting a zlib stream in a zlib stream is real recursion, but its depth is fixed by how the readers were built; consider a bound from the construction, or document `io.read_to_end(zlib.ZlibReader, ..)` as the only form. Repro: `dyn io.Reader(&mut zr)` with `zr: zlib.ZlibReader` in any program.
 
 - 6e review #4 (diagnostic), making a `ZlibWriter` or `ZlibReader` into a `dyn io.Writer` / `dyn io.Reader` gives B001 / B002 / P006 errors located only inside std/compress/zlib.charmi and std/io.charmi (7 for a ZlibWriter nested in a ZlibWriter, 10 for a ZlibReader passed as `dyn io.Reader`), none at the user's conversion: errors that a conversion causes in the converted type's (or std's default) methods should be reported once at the user's `dyn I(&mut x)` with a note naming the method, or the nesting made legal (D-366 documents it as unsupported for both adapters). Repros: tests/backlog/6e_nested_zlib_writer_dyn.charmi, tests/backlog/6e_zlib_reader_as_dyn.charmi.
-- 6g review #4 (minor, pre-existing 5d), `Map(Str, V).insert` is B004 at std/collections.charmi `try_insert` ("the returned `(AllocError, Str, u8)!?(Str, u8)` may borrow from `self` and `k`"; its 7 B001 at `insert_new` went with D-1960), so no `Map(Str, V)` value can be built and the documented `Map(Str, V)` encoding (D-379) is untested; `Map(String, V)` is tested.  D-099 multi-parameter return view (not resolved by 11m call summaries). Repro: tests/backlog/6g_map_str_insert_b001.charmi (should compile).
+- 5f (D-279 (f)), `BufWriter(W, N)` keeps about 5 x N bytes of stack at -O0 (by-value copies of its inline `[N]u8` in `init`, the local, `close`'s argument and destructure), so a 2 MiB buffer is P007 (10 MiB) at -O0 while -O2 keeps one copy: copy elision of by-value aggregates at -O0.  Repro: tests/backlog/5f_bufwriter_stack_copies.charmi (`charmc run`: P007 "may need 10493192 bytes").
 - 6i review #8 (minor), two fibers waiting on one descriptor through `fiber.wait_readable(S, &src)`: on Linux the second gets an `IoError` at once (epoll `EEXIST`), on macOS kqueue replaces the first registration so the first waiter is never woken; documented on the functions (D-400), but a uniform refusal (e.g. the scheduler tracking a waiter per descriptor, or `EV_ADD` checked against an existing registration) would remove the macOS hang. Repro: tests/backlog/6i_two_waiters_one_fd.charmi (prints `a 1 b 3` on Linux).
 - 6i review fixer (minor, D-400), a handle popped from a container of handles (`Deque(JoinHandle(R)).pop_front`, `List.pop`) keeps the container borrowed until joined (D-099: a result reaching a raw pointer keeps every argument loan), so popping a handle and pushing it back is B001; a fiber pool that re-queues unfinished fibers must use a second container. A result filter for values whose raw pointers reach only sealed memory (`Anchor`) that drops the container's own loan -- while keeping `spawn`'s loan of the scheduler -- would accept it. Repro: tests/backlog/6i_pop_push_back_handle.charmi (should compile).
 - 6.1c (write-up, D-416), no signal handling: Ctrl-C (SIGINT) or SIGTERM kills the server without `stop`, so the world changes since the last autosave (up to 5 minutes) are lost.  std needs a way to receive signals as messages (a self-pipe `Inbox`; write-up proposal 3).  Repro: run examples/minecraft with `--world /tmp/w`, place a block with a client or a bot, press Ctrl-C: `/tmp/w/region` is not written.
@@ -53,10 +54,6 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   its 185 s in `codegen` (the checkers about 11 s), one thread optimizing and emitting a 200 MB module.  Splitting
   the module for parallel code generation (LLVM's `SplitModule`, as `-flto-jobs`/`codegen-units` do) would cut the
   chain's HEAD build and the bootstrap's stages; the output must stay deterministic (stage 2 == stage 3).
-- **Toy programs take 2-5 s per build** (examples 41_json, 44_fibers, 29_env_io, 2026-11-11): every build re-checks
-  and re-generates the std code the program reaches (codegen about 1.2 s, the checkers the rest), and charmc's build
-  cache stores nothing yet (`charmc cache stats` stays at 0 files, D-625), so an unchanged rebuild costs the same:
-  phase 12a/12b (the build cache).  `hello` builds in 0.2-0.5 s.
 - `heap.page()` scratch lists: about 900 sites (90 in lower.charmi) take a fresh `mmap` per list and an `munmap` per
   free (1.36M of each in one self-check); D-1871 moved the hottest six to the caller's allocator.  The rest (lower's
   `Fl` and `Ctx` lists, `lower_call`, `lower_rvalue`, `Fl.finish`) need an allocator threaded through; std has no
@@ -68,9 +65,6 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   removed the two copies), and `comptime_params` scans it per read; a `Map(SymId, u64)` of each template's records
   would make both O(1) (patch drafted with D-1872, not yet through the oracle).
 - `support.intern.Interner.intern` hashes a new name twice (`find`, then the insert): 7% of the codegen stage.
-- HEAD's charmc is still built by `charmc-seed-5` (the old quadratic lookups; at -O2 since D-1872, 412 s of CPU for
-  HEAD at -O2 against 177 s by HEAD's own charmc): the speed-up reaches the chain build when the next link is cut
-  (docs/bootstrap.md); the bootstrap's stage 2 and 3 get it now.
 
 - **11m `@noescape` limits left after unit 4 (D-1721):** a type that satisfies a promised interface without declaring
   `@satisfies(I)` and is never made into a `dyn` view is not checked (it is never called through the promise);
@@ -123,12 +117,6 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 - 11f reviews (2026-11-10), open: (a) tail `E2!T` -> `Ok(x?)`; (b) nested `AllocError` lifting; (c) `.V` for `fn(P) ?E`; (d) multi-value variant as `fn((A, B)) E`; (e) `CE.W == e` help; (f) bare `CE.W` discard warning; (g) T055 on still-defined linear struct; (h) generic `Ok`/`Err` without expected type.
 - 11u reviews (2026-11-11), open: (a) bare `bool` annotation fields (`@arg(positional)`); (b) reflective enum variant constructor; (c) untyped integer in tuple `T004` help; (d) comptime `cli` default validation; (e) std `@compile_error` call-site primary span (`D-1807`); (f) shell-quoting program names in `write_completions`/`write_man`; (g) `W003` instantiation notes; (h) overflowing duration diagnostic; (i) `µs` unit alias; (j) enum variant `.doc` rows; (k) `--no-x` / nested subcommand completions (`D-1810`).
 
-### Found in the wave-5 integration (integ6, 2026-11-11)
-
-- **borrow_fn is not served from the `check` cache.**  Since D-1720 a function's borrow check reads its callees'
-  inferred escape summaries, which come from their bodies, and checkkey keys only callee headers; integ6 keeps
-  linearity and ranges cached and runs borrow_fn always.  Signed off by the user (D-2010, 2026-11-11): borrow_fn
-  stays uncached.
 
 ### Found by the 11c reviews (2026-11-10)
 Fixed in the slice: `defer unsafe { .. }` / `defer comptime { .. }` (accepted, then a formatter I001) are S001 again; the T024 help names
@@ -169,10 +157,6 @@ Fixed in the slice: the L014 hole for a refutable sub-pattern under a named vari
 S007 for `is` chained with a comparison.  Recorded, not fixed:
 - A binding used in the `else` is a plain N001 "cannot find value"; a help "`x` is bound only in the then-branch of the `is` test"
   needs the name's origin in the resolver.
-- (The `else`-branch errors repeated per conjunct, `not o is None`'s double T001 without a hint, and the two L006 of
-  `if mk() is Some(_)` were fixed by the bugfix lane, 2026-11-11: tests/reject/n001_is_else_branch_once.charmi,
-  t001_not_is_precedence.charmi, l006_if_is_linear_temporary.charmi.  A line starting with `is` does not continue the
-  previous line (N001 `is`); the docs say so.)
 - Matching through a reference binds references (`while xs.get(i) is Some(e)`: `e: &T`), as `match` does; the T007 for `t +% e` does not
   hint `*e` (a general T007 help, not `is`).
 
@@ -192,8 +176,6 @@ consuming method on a field behind a `&mut` and the L005 help for assigning over
 
 ### Found by the 11b ergonomics review (2026-11-10)
 
-* `&[1, 2]` where `[]u32` is expected is T001 (`&[2]i32`), while `&[]` is typed from the expected slice; the hint for a non-empty
-  array literal needs the element type pushed into `check_array_lit` (a `[]T` hint -> `[N]T` of its element).  Documented in llm.md.
 * W002 does not cover function parameters named like an alias (the common case); parameters are bound in declare_fns / entry, not
   through `pat_support.scope_define`.  The T018 help for an all-constructor `match` does not say that a typed arm fixes it.
 
@@ -202,19 +184,10 @@ consuming method on a field behind a `&mut` and the L005 help for assigning over
 
 ### Ergonomics friction found while porting charmc (Phase 8, 2026-11-07)
 
-- An empty `&[]` argument is not inferred from the parameter type it is passed to (T018 today). Numbered ergonomics #14
-  above.
-- `Ok(..)` as a match arm's value needs a type annotation.
+- `Ok(..)` as a match arm's value needs a type annotation (same as 11f review (h)).
 - `f(ck, g(ck).x)` with `f` taking `&mut` is B001: two-phase borrows (D-048) cover receivers only, not a `&mut`
   argument followed by a shared read of the same place; the read must move to a `let` first (seen 2026-11-09 in
   sema.generics `precheck_binds`).
-- `==` does not work on `?T`. Part of ergonomics #4 (charmc keeps `NONE` sentinels partly because of it, #12).
-- A linear struct's fields are read-only outside its module (D-086), so every shared state struct grows setter or
-  accessor methods (charmc's `ck.x()`, `ck.v().x = ..`, D-700); consider field-level `pub mut` or module-group
-  visibility. Numbered ergonomics #13 above (charmc: 125 accessors, ~2,300 calls).
-  The same rule blocks splitting a large module by moving functions out (8zb item 4b: codegen's vector code mutates
-  `Gen.m` and `FnGen.b`), and made 8zb item 4a route every mutation of the new Checker owners through `&mut`
-  accessors (D-1376).
 - Arenas moved into a `Checker` and back (8zb item 5, 2026-11-09): `mem.replace(T, &mut x, T.init(alloc))` pairs remain in
   driver.charmi (15), fmt.charmi (9), macros.charmi (8), lsp (6): each moves an owned arena (Diagnostics, Ast,
   TokenArena, Resolve) into a struct that owns it for the phase and takes it back, because a struct cannot hold a `&mut`
@@ -236,9 +209,6 @@ consuming method on a field behind a `&mut` and the L005 help for assigning over
 - `NodeId.MAX` / `MIN` on a distinct int: the base's constant arrives as an untyped `comptime_int` (T004 "does
   not fit in `i32`" without context).  11l kept that (D-1713 (5)): on a niche type `NodeId.MAX` is usually the niche,
   and using it as a `NodeId` is T059; a typed `NodeId.MAX` (the largest valid id) is still open.
-- An index with a distinct `usize` is T001 even for `.all`; `xs[i.raw()]` works.  Done for ids by 11l:
-  `Arena(T, Id).get(id)` (D-1713).
-- Done (11l, D-1712): `NodeId.try_from(x)` converts any integer in one step (`None` out of range or at the niche).
 - `std.mem.zero_is_valid(T)` is true for every integer kind, so a `distinct(.niche = 0)` type counts as
   zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`); it should be false for a niche-0 type (needs a
   reflection member for the niche).  The range analysis ignores niches (a precision loss, not a hole).  (D-1715)
@@ -286,8 +256,7 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
 Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
-- Aggregate constants emitted as 3 globals; no `CHARMI_PHASE_TIMES` counters (the stage times are written since
-  D-1870, but nothing calls `phases.count`, so the cache counters of 8zb item 7 cannot be observed); the printed name
+- Aggregate constants emitted as 3 globals; the printed name
   of an instance's error set (`parse(T = u8).Error { Bad }`, charmi0 `parse(u8).Error`; cosmetic, the display rule of
   D-124 holds).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
   note; the concurrent `git init` of a package mirror (`fs.File.lock`, D-1962); an entry file in a later source root;
@@ -297,12 +266,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.
 
 ### Annotations (phase 11q, 2026-11-11)
-
-- **std.wire and std.cli spelled through their modules (11q unit 6 follow-up; D-1760 "Dotted annotation names"): done (branch wire-dotted, 2026-11-11).**
-  The field annotation is `std.wire.field` (was `wire`): `import std.wire` and `@wire.field(.Str, max = 16)`,
-  `@wire.packet(..)`, `@wire.since(..)`, `@wire.until(..)`; examples/minecraft, the bot, tests/run/wire_* and pipe_*,
-  tests/reject and the docs use them (about 230 wire sites), and `@arg(..)` is `@cli.arg(..)` after `import std.cli`
-  (no rename; the `import std.cli.arg` lines are gone).
 
 - `@json.field(skip = true)` on a field decoding cannot fill (not `?T` / `bool`) is C011 whose primary span is
   std.json's `@compile_error`, with the user's `decode` call as the secondary and the field only named in the text
@@ -315,14 +278,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### Build cache follow-ups (phase 12a, 2026-11-11; D-2000)
 
-- **`check` namespace, after 12b C2** (D-2010 "Part C2").  *Closed: the user stopped 12b at C2 (D-2010, 2026-11-11);
-  kept as the record of what C3 would have done:* (1) a check that reported anything is not stored, so a
-  function with a warning or an error is checked every compile; replaying reports needs spans relative to the
-  function and expansion links by content (D-2010's plan; test_incremental's `test_reports_with_notes_are_replayed`
-  stays an expected failure until then); (2) a span outside the function is keyed absolutely, so an instance whose
-  CIR points at a closure (or any outside declaration) misses when lines above that declaration move, and a
-  generic instance named after a closure (`Wrapper({closure@f:7:30})`) keys that name; (3) the language server opens
-  a session that stores nothing.
 - **Relocatable entries**: done in 12a2 (D-2006).  Left (its reviews, 2026-11-11): (1) an absolute entry path,
   `-I` or `[source] path` root makes `span.file` absolute, which pins the entry (a value path relative to the package
   root would make it shareable, but changes what `span.file` says: a language decision); (2) a `-g` build is pinned
@@ -339,7 +294,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   the ways known to put a path into a constant.
 - **`--variants` and static builds** have no `build` entry yet (each variant's object comes from `obj`; a static
   link's checks read the CIR).
-- **`ast` and `check` namespaces** and the checked-std cache: slice 12b.
 - **Incremental sema (proposed slice, D-2010, user's call).**  12b's measurements: a one-function edit of
   examples/minecraft re-runs resolve, sema, comptime and lowering of the whole program (7-8 s of a 10.4 s `check` on
   a loaded host); 12b's `check` namespace removes only the checkers' share (27%; 56% for charmc).  The planned "< 300 ms
@@ -430,8 +384,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ### wasm32-wasi follow-ups (lane wasm, 2026-11-11; D-1940..D-1950)
 
-- **The wasm seed (part c).**  bootstrap/charmc.wasm.gz and its manifest, tools/wasm_seed.py and test_wasm's
-  `SeedTests` land in a commit after the target, rebuilt from the landed commit (`--twice` for determinism).
 - **Ergonomics review, deferred.**  (F2) `charmc test --target wasm32-wasi` needs `--no-run`: it could run the test
   binary under the WASI runner as `charmc run` does (wasmtime or `$CHARMI_WASM_RUNNER`).  (F3) D005 is reported at
   the `import`, so a portable program cannot import std.thread at all, even behind `comptime if target.is_wasi()`;
@@ -443,8 +395,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 - Ergonomics: `--profile benc` lists the profiles but has no "did you mean `bench`?" (no edit-distance helper in
   cli yet; the list is short); `--profile "a b"` says "no profile" rather than "not a profile name".
-- Ergonomics / correctness: a D004 in any `[profile.*]` table (even one the command does not use) fails every
-  command, as any manifest error does (Cargo's rule too).  Kept: a manifest is valid or not.
 - Correctness: D014 for `leak-check = "all"` from a profile says "`--leak-check=all` needs `--c-malloc=charmi`",
   naming the flag the user did not write; the driver does not know where the setting came from.  Needs the
   setting's origin in driver.Options (one more field); small, next profile-touching slice (12f).
@@ -453,7 +403,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 ## 12c part 3 (D-2023) left open (2026-11-11)
 
-- `tree --json`: done in 12d's lane (D-2026).  Part 2's F5/F7/F11/F12 (whole usage on a usage error, no `Finished` line) are done in part 3.
 - `Compiling` is printed with the compile's diagnostics, not before the compile starts: whether a compile is a cache
   hit is known only after the lookup inside driver.compile_file.  A progress line needs a callback from the driver.
 - Ergonomics review (sonnet, part 3): unknown command / `help nope` still print the whole overview after the error
@@ -462,16 +411,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   build commands exit 2: one shared "not in a package" helper for pkgcmd, testrun and cli.  `charmi test` with no
   tests says `0 passed` without "no tests found".  `clean --cache` is not in the overview.  D-numbers in user-facing
   helps (L001's `(decisions D-1620)`, D008/D009's D-424): a sweep over every help text, not this slice.
-- Part 2's F6 (a help naming `charmi add` when an import's first segment names no package) is not done.
+- Part 2's F6 (a help naming `charmi add` when an import's first segment names no package, e.g. `import util` after
+  `charmi remove util` gives N009 with a help pointing at the spec; resolve.not_found_error) is not done.
 
 ## 12c part 2 review findings left for part 3 (2026-11-11)
 
-- Ergonomics (F5, F7, F11, F12): messages that name a decision (`(decisions D-424)`) in D008/D009 helps; `build`/`run`
-  outside a package and a one-flag usage error print the whole long usage: both are item 16's per-command usage split;
-  `build` prints no `Finished ... target/dev/app` line: item 12's status lines.
-- Ergonomics (F6): after `charmi remove util`, `import util` gives N009 with a help pointing at the spec; a help "add
-  the package with `charmi add`" when the first segment names no root (resolve.not_found_error).  Not done in part 2:
-  the help needs to know the import is a package name, part 3 with item 16's messages.
 - Correctness (nit 4): removing a `[dependencies.x]` sub-table leaves its trailing comment and blank lines (only
   statements are cut, D-2020); replacing one in place leaves two blank lines.  Cosmetic; the result re-parses equal.
 - Correctness (nit 6): keys are compared as written, so `"a\"b"` and `a"b` differ: a re-add is then refused
@@ -591,21 +535,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   arms (most map to text that differs from the variant name; `sema/macro_body.charmi` `delim_text` needs `import std.meta as ..`
   because a local fn `meta` clashes), and the decimal formatters.
 
-## wasmswitch: the wasm seed no longer fits in wasm32's 4 GiB (2026-11-11, D-1951)
-
-- **Resolved (D-1964, D-1953).**  memcut cut stage 0 to under 3 GiB; the seed was refreshed to 16989ce1 and the
-  route builds no links after it.  The history below is kept for the measurements.
-- **The seed cannot be refreshed past 1c6d0a11.**  A seed built by tools/wasm_seed.py at 9f2a3aa6 (charmc-seed-41;
-  9,311,471 B, `--check` reproduced it) fails stage 0 with `error[I001]: internal compiler error in the command-line
-  driver: Internal` after about 4 minutes: bootstrap/wasm.c now prints `wasm: memory.grow by 4096 pages refused: 3931
-  MiB in use, the limit is 4096 MiB` (the allocation failure that `Internal` hides).  The native IR-only compile of the
-  same tree peaks at 2.29 GB (64-bit); the seed's 576 MiB `--main-stack` (tools/wasm_seed.py) is part of the 4 GiB.
-  Until it fits (a smaller main stack with a measured comptime depth, freeing per-phase data in the seed's IR-only
-  pipeline, or wasm64/memory64 in the interpreter), the wasm route builds the chain's links after the seed's commit
-  (bootstrap/wasm_bootstrap.sh "links"; today charmc-seed-41), so links are still cut.  Repro: build the seed at
-  charmc-seed-41 (`git worktree add W charmc-seed-41`, `CHARMC=<that link's charmc> uv run python
-  tools/wasm_seed.py` in W), copy bootstrap/charmc.wasm.{gz,txt} here, `sh bootstrap/wasm_bootstrap.sh --stop-after 0`.
-
 ### Annotations and `build` follow-ups (phase 11q unit 2, 2026-11-11; D-1760 "Reviews of unit 2")
 - `build(P, ..)` cannot drop the linear fields it built when a later field's value fails (`?`): L001, exactly as a
   hand-written literal (tests/reject/l001_build_linear_partial.charmi).  Decoders with linear fields keep
@@ -652,9 +581,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   * A non-allocating decode of `[]T` (`wire.Seq(T)`): the server's Known Packs list is `.Rest` + `wire.read` per item.
 - `skip = (..)` on a dispatch enum (Minecraft's per-state skipped ids) needs list-valued annotation fields; today the
   caller matches `Error.UnknownId(f)` and checks `f.value`.
-- `import std.wire.*` brings generic names (`Kind`, `Unit`, `Prefix`, `read`, `In`, `Out`): dotted annotation names
-  now exist (D-1760), so users can `import std.wire` and write `@wire.packet(..)`; the rename of `wire.wire` is the
-  "std.wire and std.cli spelled through their modules" item above.
 - A `TooLong` from the byte cap of a `.Scalars` / `.Utf16` string says "length 21 exceeds max 20" for `max = 5`
   (the cap is in bytes): say the unit.  `Protocol { max_len: 0 }` is accepted silently.  `TrailingBytes` prints "1
   bytes".
@@ -696,8 +622,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   a linear or borrowing field in a layer cascades T006/B004/L011 errors from std (one C011 at the field is wanted);
   `main` returning a `pipe.Error` prints only the variant; `make_layer`'s C011 points into std, not at the user's field
   (same span need as the order error).
-- **Message layers run before a failing lower layer** (write side): a `Tap` counter or stateful layer has advanced when
-  the frame then fails (`TooLarge`); documented in `write`.
 - **`pipe.TapStderr`** (unit 6): a std sink for `Tap` that writes to stderr; std has no fd writer without an `Env`.
 - **The order error's span** (unit 6, or with std.wire's same need, D-1767): C011's primary span is std's
   `check_levels`; the user's field needs `@compile_error_at` with a reflection-row span.
@@ -763,36 +687,10 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   for every other warning; not a bug).  Open: (12) no way to find the commit of a hash (a feature: needs a hash to
   commit index, owner: the release/seed tooling); the language server does not warn once in its log about a different
   compiler (no manifest-level log notice exists in the server yet)
-- **Review findings left (2026-11-11)**: (a) a member selected with `-p` from another member's directory prints
-  absolute paths in diagnostics and the `Finished` line (find_manifest returns an absolute path for a start
-  directory above the working directory; print paths relative to the working directory); (b) building one member from
-  the root and then from its own directory recompiles once (the build cache key includes how the entry path is
-  spelled; 12a2's relocation should key it relative to the package root); (c) `--profile nope` in a member says
-  "`[profile.nope]` in charmi.toml" without naming the root's file; (d) the note on a member's ignored `[profile.*]`
-  has no span (key_span finds no `profile` key for `[profile.X]` headers); (e) a symlinked member directory is a member
-  from the root but on its own from inside (find_workspace walks the real path); (f) `clean -p NAME` of a library
-  says "Removed NAME (0 files)"; (g) D004 / D008 for members have no span on the `members` line; (h) `charmi new`
-  inside a workspace still writes a member `.gitignore` with `/target/` (harmless; the root's should be written
-  instead); (i) `--exclude` without `--workspace` is accepted (documented: it implies `--workspace`).
 
 ## 12f features (D-2042..D-2046) left for unit 2 (2026-11-11)
 
 - **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The flag hint's list (`LONG_FLAGS` in cli.charmi) is a hand-written copy of the parser's flags (the parser is an if-chain, not a table): [open] make the parser table-driven.  The off dependency's files are still loaded and checked (cost, not correctness): [open]; examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open] needs it as a package.
-- **`[options]`, `std.build.option(T, "name")`, `profile()`: phase A done (lane 12f-u2, D-2151..D-2156)**; [open] phase B: the
-  declarations in std/build.charmi (text in D-2152) after the seed is refreshed on the phase A master commit, then
-  tests/charmc/test_options.py can drop its stand-in std (`STD_ADDITION`) and the corpus case's std/build.charmi.
-- **A disabled optional dependency is still mounted** (unit 1 resolves and fetches it like any dependency; only its
-  features depend on `dep:`).  Planned rule (D-2047, unit 2): its `import` resolves, but every use outside an untaken
-  `comptime if build.feature(..)` branch is an error naming the feature that turns it on; no `@cfg` needed.  This is
-  what makes a feature able to drop a dependency (and, for examples/minecraft, OpenSSL from an offline-only build).
-- **`charmi tree`** marks feature-gated edges (`http v1.4.2 (feature "tls")`) and `tree --features` lists each
-  package's set; **`charmi add NAME --optional` / `--features a,b`** (12c's editor); **`--features app/tls`** (a
-  member's or a dependency's feature on the command line); the language server's hover and completion of feature
-  names in `std.build.feature("..")` (the server reads manifests only for roots: a dependency's file needs its own
-  manifest read, about one TOML parse per package per analysis).
-- **Weak dependency features** (Cargo's `serde?/derive`, turn on a feature of an optional dependency only if something
-  else built it): not in v0; the explicit `dep:` plus `features = [..]` on the entry covers the common case.
-- **A corpus case with `--features`**: done, the `charmc.flags` sidecar (D-2156, tests/run/features_flags_sidecar).
 ## Phase 12l: remote build cache (units 1-4 landed; D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440)
 
 - **Uploading the `build` entry after exit / surviving a kill** (`obj` and `check` entries now upload in the
@@ -804,7 +702,6 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   program) and of hits whose local entry was evicted (skipped today, not refetched).
 - **A `file://` remote keeps a `.tmp-*` file after a crash** (needs a sweep on upload); a crashed command's journal
   in `<cache>/remote-pending/` is never read by another command (needs a pid-alive check).
-- **The header file is read without a size cap** and may set any header (documented: it is the user's own file).
 ### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 
 - **watch on macOS: the program of a cancelled `run`.**  watch.stop finds the child's descendants in Linux's
@@ -831,20 +728,16 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   would help.  Needs sema to count the benches it skipped into the test list (small); not a bug.
 - **`--compare NAME` with a missing file** is reported after the build, not before it (the file is read in the
   runner).  Cheap to move into the CLI; harmless.
-- **std and examples use `bench`** (phase B, `12i-b`): after the wasm seed refresh on this lane's master commit.
 
 ## std.pipe friction from the Minecraft migration (11y unit 7 ergonomics review, D-1894)
 - A `pipe.Error` has no short name / kind: `fault().why` and a match over `Reject` is 20 lines in each of conn.charmi (`link_name`) and the bot.  Wanted: `Error.kind()` or a name method.
 - Every socket send repeats `consume_all_output`, `write`, a drain loop over `output()`; wanted a `send(writer)` that keeps an offset for retries (the server needs the offset for its `broken` flag and `check(w)` between waits).
 - `feed` copies from a caller's read buffer (`fill(reader)` cannot express the 50 ms park + `check`); a `fill` taking a read closure or a spare-capacity slice would avoid the copy.
-- The server and bot `Layers` differ by one `crypt` line; a stack-composition helper is not worth it for two uses.
 - A frame that failed to reach the socket with encryption on has advanced the cipher: fixed in conn.charmi (`broken` also when `crypt.is_on()`); no regression test (needs a failing socket under the fiber scheduler).
 ## 12j fuzz blocks: review findings left open (2026-11-11)
 
 - A struct with a non-`pub` field reaches `build` and gets N008 (its help already says to declare every field `pub`) instead of C011: field rows have no visibility to test in `fuzz_kind`.
 - A tuple parameter gives C011 (the stray C012 is fixed).
-- Fixed (12j-c, D-2270): shrinking moves value between list elements, so a sum property ends at 4 elements.
-- Fixed in the same lane: `?` on any error in a body, duplicate parameter names (S008), bad `CHARMI_FUZZ_*` values (the test fails naming the variable), missing `import std.testing` (N009 with the fix), reserved `__fuzz_st` / `st.pass()` names, small integers drawn one time in 4.
 
 ## std.pipe unit 6 leftovers (lane 11y-u5, D-2192; D-2280, D-2281)
 
@@ -852,7 +745,6 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   fall-back is a second `upgrade_to`, tested).  Left: a user layer's level in the hover (needs `LEVEL` evaluated in the index).
 - A scanning framer for a length-in-the-header protocol (WebSocket) is a user type: std ships none; the WebSocket demo
   keeps its own `Conn` (D-2281).
-- Switching a framer inside one stack (a runtime-variant stack) was rejected for now (D-2192 item 4).
 
 ## Compiler build & table ergonomics follow-ups (lane workflow-dx, 2026-11-13; D-2480..D-2487)
 
