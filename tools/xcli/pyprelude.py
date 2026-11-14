@@ -189,8 +189,16 @@ def delete(p: str, old: str, n: int | None = 1) -> int:
     return sub(p, old, "", n)
 
 
+def range_holds(held: str, expect: str) -> bool:
+    """`expect` with a newline is the whole range's text; without one, text the range's first line contains."""
+    if "\n" in expect.removesuffix("\n"):
+        return held == expect.removesuffix("\n")
+    return expect in held.split("\n", 1)[0]
+
+
 @api("replace_lines(p, start, end, text, expect=None)",
-     "replace lines start..end (1-based, inclusive); expect: the text they must hold")
+     "replace lines start..end (1-based, inclusive); expect: text the first replaced line must contain (with a "
+     "newline: the exact text of the whole range), a guard against a stale line number")
 def replace_lines(p: str, start: int, end: int, text: str, expect: str | None = None) -> None:
     path = absolute(p)
     body, eol = split_lines(staged_text(path))
@@ -198,8 +206,8 @@ def replace_lines(p: str, start: int, end: int, text: str, expect: str | None = 
     count = len(body) - 1 if final_newline else len(body)
     if not 1 <= start <= end <= count:
         raise EditError(f"{p}: lines {start}-{end} are outside the file's {count} lines")
-    held = "\n".join(body[start - 1:end])
-    if expect is not None and held.replace("\r", "") != expect.removesuffix("\n"):
+    held = "\n".join(body[start - 1:end]).replace("\r", "")
+    if expect is not None and not range_holds(held, expect):
         raise EditError(f"{p}: lines {start}-{end} hold {held[:100]!r}, not the expected text")
     body[start - 1:end] = text.removesuffix("\n").replace("\r\n", "\n").split("\n") if text else []
     stage(path, eol.join(body))
