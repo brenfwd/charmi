@@ -865,11 +865,11 @@ appends to an `Out` buffer.
 import std.wire
 import std.wire.*
 
-pub const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
+pub const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767, unit: .Utf16 }
 
 pub const Handshake = struct {
     @wire.field(.Varint) pub version: i32,
-    @wire.field(.Str, max = 255, unit = .Utf16) pub host: []u8,   // a view into the payload
+    @wire.field(.Str, max = 255) pub host: []u8,   // a view into the payload
     pub port: u16,                                          // big-endian: the protocol says so
     @wire.field(.Varint) pub next: i32,
 }
@@ -901,6 +901,7 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `bools` | `.Strict` (0 / 1, else `BadBool`), `.Nonzero` | how a `bool` byte decodes (encode writes 0 / 1) |
 | `prefix` | `.Varint`, `.U8`, `.U16`, `.U32` | the length prefix of `.Str` / `.Bytes` / `.List` / `.Sub` fields without their own |
 | `max_len` | a `usize` | the limit of every length without its own `max` |
+| `unit` | `.Bytes` (default), `.Scalars`, `.Utf16` | what the `max` of a `.Str` field without its own `unit` counts |
 
 **Representations** (each has a test in tests/run/wire_*.charmi):
 
@@ -1072,7 +1073,7 @@ field) is for `encode_packet` alone: keep the outbound and inbound enums apart, 
 ```
 @wire.packet(0x00)
 pub const Hello = struct {
-    @wire.field(.Str, max = 16, unit = .Utf16) pub name: []u8,
+    @wire.field(.Str, max = 16) pub name: []u8,
     @wire.since(5) @wire.field(.Varint) pub level: ?i32,     // only from version 5 on; no presence byte
     @wire.until(3) pub legacy: ?u8,                     // only below version 3
 }
@@ -1372,15 +1373,15 @@ pub const Sum = struct {
 `pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is `pipe.Framed(proto, framing)` (a length prefix), or one of the framers that look at the bytes (below); a type of
 your own declaring `.Framer` is a compile error unless it is a scanning framer (`SCAN = true`, below).  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.
 
-**Compression.**  `pipe.Zlib.new(threshold, inflate_max)` (`.at(level)` picks the level) is Minecraft's per-frame format as a frame layer: a frame
+**Compression.**  `pipe.Zlib { threshold, inflate_max }` (`level` defaults to `COMPRESS_LEVEL`; `.at(level)` or `level:` picks it) is Minecraft's per-frame format as a frame layer: a frame
 of at least `threshold` bytes is written as `[data length: VarInt][zlib stream]`, a smaller one as `[0][bytes]`.
 Reading refuses a declared size under `threshold` ("zlib: frame 1: size 5 is below the minimum 16") or over
 `inflate_max` ("size 9000 exceeds max 4096", before inflating), inflates at most the declared size, and rejects a
 stream that inflates to more ("the data inflates past its limit") or to less ("size 50, expected 100"): a zlib bomb
 costs at most `inflate_max` bytes.  There is no default `inflate_max`; `Stack.init` cannot make a bare `pipe.Zlib`
 (a compile error saying so): build the stack with `Io.with(alloc, layers)`, or put `pub z: pipe.Switch(pipe.Zlib)` in
-it and `link.enable(pipe.Zlib.new(256, 8 * MiB))?` when the protocol says so.
-`pipe.Deflate.new(inflate_max)` is raw DEFLATE per frame (permessage-deflate): the same bound, a bomb stops at
+it and `link.enable(pipe.Zlib { threshold: 256, inflate_max: 8 * MiB })?` when the protocol says so.
+`pipe.Deflate { inflate_max }` is raw DEFLATE per frame (permessage-deflate): the same bound, a bomb stops at
 `inflate_max` + 1.  Both compress at zlib's fast level 1 and allocate a decoder per compressed frame (a kept decoder
 needs linear layers: unit 4).
 

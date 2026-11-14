@@ -413,7 +413,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
   prefixes (only `.Sub` and varint fields have it); conditional fields block a declarative MQTT PUBLISH.
 - From the Minecraft migration (unit 5, D-1768; owner: a std.wire follow-up unit unless noted):
-  * A protocol default string unit (`Protocol.unit`): every Minecraft string repeats `unit = .Utf16` (17 fields).
+  * Done (lane fielddefaults-b, D-3265): `Protocol.unit` (default `.Bytes`); Minecraft sets `unit: .Utf16` once.
   * `dispatch_skipping(.., &E.SKIP)` (D-2780) removed `codec.dispatch`'s loop; the server's `read_login` still loops
     (it reads frames, not packets), and `skip = (..)` on the enum waits for the item below.
   * T030 (charmc; owner: a charmc lane): an inferred error set that gets both `ProtoError` (which lifts
@@ -430,8 +430,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
   all need them: done, `In.line` / `In.decimal` / `In.peek`, with `negative` / `truncated` / `too_deep` and
   `Error.TooDeep`, D-2780).  Open: a custom `wire_encode` must end in a bare `out.raw(..)` (an `Ok()` tail gives T001);
-  a `Protocol.prefix = .Decimal` text length; `Protocol.unit` (needs struct field defaults: every `Protocol` literal
-  would change); a `Ctx` user value for codec state (DNS compression on encode).
+  a `Protocol.prefix = .Decimal` text length (`Protocol.unit` is done); a `Ctx` user value for codec state (DNS compression on encode).
 
 - From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
   * Bit fields: done (`@wire.bits`, D-2780; examples/dns `Flags` migrated).  examples/websocket `Frame` stays a custom
