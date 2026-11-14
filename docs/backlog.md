@@ -314,6 +314,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
   closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
   result standing for `_`.
+- **Closure-bound diagnostics (D-2690 review, 2026-11-14).**  (1) A closure literal given for the bound itself
+  (`apply(fn .., 3)` with one argument too many) gets type_arg's "`F` is `comptime F: type`: pass a type" help, plus
+  C008 / T064; say "`F` is a closure bound: leave it out".  (2) A written result that differs from the bound reports
+  the T001 bound mismatch and a T001 in the body.  (3) A second `g: F` closure gets T064 after the T001 (each closure
+  is its own type).  (4) A result mismatch with an inferred result could note "from the bound `F: fn(&u32) bool`".
+  (5) An arity mismatch is one T064 per parameter (D-1831's shape): one error on the closure would read better.
 - **11x review friction (2026-11-11), deferred.**  (1) A left-out result with no expected type is `void` and a
   non-void tail is dropped silently (`let c = fn (x: i32) { x }`): infer `R` from the tail, or a note at the use's
   T001 (a declared `fn g(x: i32) void { x }` is accepted too, so a wider rule).  (2) In an `if` / `while` head `fn (`
