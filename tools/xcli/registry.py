@@ -107,6 +107,9 @@ COMMANDS = (
     Command("q", "q [-t SECS] <cmd...>",
             "Run an ./x subcommand (or `-- command`) with output in build/q/*.log;\n"
             "print only exit status, failure lines and the tail", NAV, "run"),
+    Command("wait", "wait FILE... [-k REGEX] | --pid PID | --master-ci [SHA]",
+            "Wake when a file has a matching line, a process has exited, or master-ci has a verdict\n"
+            "(inotify, no polling; exit 124 on a timeout); run it in the background", NAV, "wait"),
     Command("why", "why [LANE|LOGDIR]", "Why a gate failed: verdict, failed stages, distinct failure lines", NAV, "run"),
 )
 

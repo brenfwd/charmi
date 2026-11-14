@@ -81,7 +81,9 @@ Antigravity has no hooks; the rules are the same.
 - **Batch.**  All the edits for one idea, then one check; chain dependent steps:
   `./x q check && ./x q dev && ./x q test tests.unit.test_x`.
 - **Long jobs** (over ~90 s) run as `./x q -t SECS ...` with the Bash tool's run_in_background; end the turn or do
-  other work, then `./x q --last` when woken.  Never an outer `timeout` shorter than `-t`.  Exit 124 = hung, not
+  other work, then `./x q --last` when woken.  To be woken by something you did not start, `./x wait FILE -k REGEX`
+  (or `--pid PID`, `--master-ci [SHA]`), also in the background: it watches the file (inotify), prints the matching
+  line, and exits 124 with "NOT a result" when nothing matched in `-t` seconds.  Never an outer `timeout` shorter than `-t`.  Exit 124 = hung, not
   slow; exit 137 = over the memory cap (`~/.local/state/charmi-rss-guard.log`): report both as findings.
 - **No `-O2` HEAD build in the loop** (`tests/charmc/wasm_build.py`, `./ci.sh`, `./x gate`), and no
   `./ci.sh --quick` before queueing: both are the gate's job.

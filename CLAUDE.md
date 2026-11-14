@@ -57,7 +57,9 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 ## Rules for every agent
 
 - **Never wait in the foreground.**  Start a long job with the Bash tool's run_in_background and end the turn (you
-  are woken when it exits), or watch a condition with the Monitor tool.  End when the work is queued, done or
+  are woken when it exits).  For something you did not start (a log line, a gate verdict, a process, master-ci):
+  `./x wait FILE -k REGEX | --pid PID | --master-ci`, also in the background, or the Monitor tool; never a
+  hand-written `until ...; do sleep N; done`.  End when the work is queued, done or
   blocked on someone else, not after every small step.
 - **Before the gate, only the cheap checks**: `./x preflight`, `./x regen` if goldens changed, `./x test <your
   tests>`.  Not `./ci.sh --quick` (the gate runs it), not an `-O2` HEAD build.

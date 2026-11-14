@@ -63,8 +63,10 @@ which every agent uses; do not repeat them in briefs.
 - **The coordinator's own context is the scarce thing.** It reads reports and verdict lines: `./x st`,
   `./x why <lane>` (failures grouped by stage; `--stage NAME`, `-k PATTERN`), `./x changed <base>`,
   `cat ~/.cache/charmi-tmp/master-ci/latest`. A gate log, a diff or a source file goes to a worker.
-- **Waiting:** start the gate with the Bash tool's run_in_background and end the turn, or watch its output with
-  the Monitor tool. A foreground wait loop is refused by a hook (below).
+- **Waiting:** start the gate with the Bash tool's run_in_background and end the turn. For its verdict, master-ci
+  and other things you did not start: `./x wait <gate output> -k '^VERIFY|^GATE|^PUSHED'`, `./x wait --master-ci
+  [SHA]` (exit 0 GREEN, 1 RED, 124 no verdict yet), `./x wait --pid PID`, each in the background. A foreground
+  wait is refused by a hook (below).
 - **Tooling lanes** (`xtools<N>`: `tools/xcli`, the skills) are small Sonnet lanes, each on the previous xtools
   branch, and ride the next integration's gate. A new `./x` flag goes into charmi-nav's (or charmi-inner-loop's)
   table; CLAUDE.md's short table changes only when a new command replaces a raw-shell habit. Hook branches
