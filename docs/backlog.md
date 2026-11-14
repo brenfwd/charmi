@@ -586,11 +586,3 @@ package (and kept across requests), so references cost one package analysis, not
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
-
-## Sealed views drop the viewed value's own loans when stored (lane dynwriter review, 2026-11-14; D-3280)
-* `borrow.ref_pointees(.., store = true)` returns at a sealed `dyn I` (D-232), so storing a view of a value that
-  already holds a reference (`Reader { src: &arr }` behind a `dyn Sink` whose methods take no reference) does not
-  carry that loan: `arr` may die while the stored view still reads it (tests/backlog/b003_sealed_view_holder_ref.charmi
-  compiles; it should be B003).  D-419's allocator objects rely on the shortcut, so the fix must keep a sealed
-  view's own erased pointees for stores without letting every `u8`-holding allocator enclose `u8` memory.  D-3280
-  kept io.Writer out of this set (its `@noescape` members only make it store-sealed: `writable_pointees`).
