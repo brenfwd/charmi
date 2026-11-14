@@ -771,11 +771,14 @@ fn trim_ows(v: []u8) []u8 {
 
 // A `Content-Length` value (optional spaces and tabs around 1..18 digits), `None` when it is anything else.
 fn content_length_value(v: []u8) ?u64 {
-    let digits = trim_ows(v)
-    if digits.len == 0 or digits.len > 18 { return None }
+    let text = trim_ows(v)
+    if text.len == 0 { return None }
     var n: u64 = 0
-    for c in digits {
+    var significant: usize = 0      // digits after the leading zeros: at most 18, so no overflow
+    for c in text {
         if c < 48 or c > 57 { return None }
+        if n != 0 or c != 48 { significant = significant +% 1 }
+        if significant > 18 { return None }
         n = n *% 10 +% ((c - 48) as u64)
     }
     Some(n)
@@ -821,6 +824,20 @@ fn http_body(head: []u8) Reject!HttpBody {
     Ok(HttpBody.Length(len ?? 0))
 }
 
+// The first line end of the header block in `data[from..to]` that is not a CRLF (a lone LF, or a CR without its LF),
+// the offset of it: such a message is refused, not read leniently (it is the usual request-smuggling lever).
+fn bare_line_end(data: []u8, from: usize, to: usize, work: &mut u64) ?usize {
+    var i = from
+    while i < to {
+        *work = *work +% 1
+        let c = byte_at(data, i)
+        if c == 10 and (i == 0 or byte_at(data, i -% 1) != 13) { return Some(i) }
+        if c == 13 and i +% 1 < data.len and byte_at(data, i +% 1) != 10 { return Some(i) }
+        i += 1
+    }
+    None
+}
+
 // Where `scan` of `Http` is: `Resume.state`.
 const HTTP_HEAD: usize = 0      // looking for the blank line (`skip` resumes it)
 const HTTP_LENGTH: usize = 1    // a `Content-Length` body: `pos` is the end of the message
@@ -835,6 +852,7 @@ const HTTP_CHUNK_LINE_MAX: usize = 64
 fn chunk_size(line: []u8) ?usize {
     var n: usize = 0
     var digits: usize = 0
+    var significant: usize = 0      // digits after the leading zeros: at most 15, so no overflow
     for c in line {
         if c == 59 { break }
         let d: usize = if c >= 48 and c <= 57 {
@@ -846,9 +864,10 @@ fn chunk_size(line: []u8) ?usize {
         } else {
             return None
         }
+        if n != 0 or d != 0 { significant = significant +% 1 }
+        if significant > 15 { return None }
         n = (n << 4) | d
-        digits += 1
-        if digits > 15 { return None }
+        digits = digits +% 1
     }
     if digits == 0 { return None }
     Some(n)
@@ -873,7 +892,11 @@ fn http_chunks(data: []u8, limit: usize, work: &mut u64, resume: &mut Resume) Re
         let eol = match find_from(rest, "\r\n", 0, work) {
             Some(i) => i,
             None => {
-                if rest.len >= reach +% 2 { return Err(Reject.malformed(pos.truncate(i64))) }
+                // A chunk-size line that long is not one; a trailer line past the bound is the message over it.
+                if resume.state == HTTP_CHUNK_LINE and rest.len >= reach +% 2 {
+                    return Err(Reject.malformed(pos.truncate(i64)))
+                }
+                if pos +% rest.len > limit { return Err(too_large(pos +% rest.len, limit)) }
                 return Ok(false)
             },
         }
@@ -934,7 +957,14 @@ pub fn Http(comptime max: usize) type {
             resume: &mut Resume,
         ) Reject!?Found {
             if resume.state == HTTP_HEAD {
-                let end = match find_from(data, "\r\n\r\n", resume_at(skip, "\r\n\r\n"), work) {
+                let from = resume_at(skip, "\r\n\r\n")
+                let found = find_from(data, "\r\n\r\n", from, work)
+                let seen = match found { Some(i) => i +% 4, None => data.len }
+                match bare_line_end(data, from, seen, work) {
+                    Some(at) => return Err(Reject.malformed(at.truncate(i64))),
+                    None => {},
+                }
+                let end = match found {
                     Some(i) => i,
                     None => {
                         // No blank line in the first `max + 4` bytes: the header block is over `max`.
