@@ -25,7 +25,10 @@ key and replays it; `CacheTests` compile with a private `XDG_CACHE_HOME` and rea
 * what a hit replays (linearity's errdefer rewrite, ranges' proven flags) gives the same IR as a check
   (`--emit-llvm` with `CHARMI_CACHE_ONLY=check` against `CHARMI_NO_CACHE=1`);
 * `CHARMI_CHECK_VERIFY=1` checks every hit again and agrees; a corrupt pack is a miss;
-* a function whose check reported anything is not stored: its report comes back on every compile.
+* a function whose check reported anything is not stored: its report comes back on every compile;
+* an accessor's body edited (range analysis reads it, D-1730) misses its callers' ranges checks: a
+  cached proof of `b.as_slice()[i]` under `i < b.len()` is P005 once `len` returns another field or
+  is no accessor (D-3250).
 
     CHARMC=build/dev/charmc uv run python -m unittest tests.charmc.test_checkkey
 """
@@ -371,6 +374,26 @@ class CacheLab(Lab):
         return [os.path.join(d, n) for d, _, names in os.walk(top) for n in names if n.endswith(".entry")]
 
 
+ACC_BUF = """pub const Buf = struct {
+    pub items: []i32,
+    pub n: usize,
+
+    pub fn len(self: &Self) usize { self.items.len }
+
+    pub fn as_slice(self: &Self) []i32 { self.items }
+}
+"""
+
+ACC_MAIN = """import buf
+
+pub fn get(b: &buf.Buf, i: usize) i32 {
+    if i < b.len() { b.as_slice()[i] } else { 0 }
+}
+
+pub fn main() i32 { 0 }
+"""
+
+
 class CacheTests(unittest.TestCase):
     def test_second_compile_replays_every_function(self) -> None:
         lab = CacheLab(self)
@@ -419,6 +442,17 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(warm.misses, 0, rel)
             self.assertEqual(warm_ir, off_ir, rel)
             self.assertEqual(cold_ir, off_ir, rel)
+
+    def test_an_accessor_body_edit_misses_its_callers(self) -> None:
+        for body in ("self.n", "self.items.len +% 0"):  # another field; not an accessor
+            lab = CacheLab(self, {"main.charmi": ACC_MAIN, "buf.charmi": ACC_BUF})
+            first = lab.check()
+            self.assertEqual(first.rc, 0, first.err)
+            lab.write({"buf.charmi": ACC_BUF.replace("self.items.len }", body + " }")})
+            edited = lab.check()
+            self.assertEqual(edited.rc, 1, body + edited.err)
+            self.assertIn("P005", edited.err, body)
+            self.assertIn("main.charmi:4:", edited.err, body)
 
     def test_verify_agrees_with_every_hit(self) -> None:
         lab = CacheLab(self)
