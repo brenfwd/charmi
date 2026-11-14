@@ -769,6 +769,41 @@ class HostPolicyTests(MvsCase):
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_an_scp_url_is_judged_by_the_host_git_connects_to(self) -> None:
+        # git reads `localhost:foo@github.com/x` as ssh to localhost, path `foo@github.com/x`.
+        for url, host in (("localhost:foo@github.com/x", "localhost"), ("git@10.1.2.3:x@github.com/r", "10.1.2.3")):
+            with self.subTest(url=url):
+                name = "a" + str(len(self.remotes))
+                a = gitrepo.Repo(self.repos, name)
+                a.commit({"charmi.toml": f'[package]\nname = "{name}"\nversion = "1.0.0"\n\n[dependencies]\n'
+                                         f'lib = {{ git = "{url}", tag = "v1.0.0" }}\n',
+                          f"src/{name}.charmi": "pub fn f() i32 { 0 }\n"}, "v1.0.0", "v1.0.0")
+                a.push()
+                self.remotes[name] = a
+                app = self.app({name: self.req(name, "v1.0.0")}, name="app" + name)
+                r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_ALLOW_HOSTS": "file"})
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("error[D022]", r.stderr)
+                self.assertIn(f"(`{host}`)", r.stderr)
+
+    def test_a_pinned_dependency_with_an_unsafe_url_is_never_fetched(self) -> None:
+        # The table form of a tag's manifest goes through the same URL check as the string form.
+        canary = os.path.join(self.tmp, "PWNED")
+        for url in (f"-oProxyCommand=touch {canary}", f"ext::sh -c touch% {canary}"):
+            with self.subTest(url=url):
+                name = "a" + str(len(self.remotes))
+                a = gitrepo.Repo(self.repos, name)
+                a.commit({"charmi.toml": f'[package]\nname = "{name}"\nversion = "1.0.0"\n\n[dependencies]\n'
+                                         f'lib = {{ git = "{url}", tag = "v1.0.0" }}\n',
+                          f"src/{name}.charmi": "pub fn f() i32 { 0 }\n"}, "v1.0.0", "v1.0.0")
+                a.push()
+                self.remotes[name] = a
+                app = self.app({name: self.req(name, "v1.0.0")}, name="app" + name)
+                r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_ALLOW_HOSTS": "file"})
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("error[D004]", r.stderr)
+                self.assertFalse(os.path.exists(canary))
+
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class RedactionTests(MvsCase):
@@ -1042,10 +1077,64 @@ class Phase12gFeatureTests(MvsCase):
         r = self.charmi("vendor", custom, cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isdir(os.path.join(custom, "lib")))
-        os.makedirs(os.path.join(custom, "obsolete"), exist_ok=True)
+        # A directory charmi-vendor.txt did not list is the user's: kept.  A package it listed that the lock
+        # no longer has is removed.
+        os.makedirs(os.path.join(custom, "notes"), exist_ok=True)
+        with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "app"\n')
+        with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 { 0 }\n")
         r = self.charmi("vendor", custom, cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(os.path.exists(os.path.join(custom, "obsolete")))
+        self.assertFalse(os.path.exists(os.path.join(custom, "lib")))
+        self.assertTrue(os.path.isdir(os.path.join(custom, "notes")))
+
+    def test_vendor_refuses_a_directory_it_did_not_make(self) -> None:
+        # `charmi vendor src` used to remove every entry of src that was not a vendored package.
+        self.package("lib", {"v1.0.0": {}})
+        app = self.app({"lib": self.req("lib", "v1.0.0")})
+        r = self.charmi("vendor", "src", cwd=app)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("is not empty and has no charmi-vendor.txt", r.stderr)
+        self.assertIn("= help: give a new or empty directory", r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(app, "src", "main.charmi")))
+        self.assertFalse(os.path.exists(os.path.join(app, "src", "lib")))
+        # An existing directory that is empty but for dot files is fine.
+        os.makedirs(os.path.join(app, "empty"))
+        with open(os.path.join(app, "empty", ".gitkeep"), "w", encoding="utf-8"):
+            pass
+        r = self.charmi("vendor", "empty", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(app, "empty", "lib")))
+        # A directory in a vendor directory that charmi-vendor.txt does not list is never replaced.
+        os.makedirs(os.path.join(app, "third", "lib"))
+        with open(os.path.join(app, "third", "lib", "mine.txt"), "w", encoding="utf-8") as f:
+            f.write("mine\n")
+        with open(os.path.join(app, "third", "charmi-vendor.txt"), "w", encoding="utf-8") as f:
+            f.write("# charmi-vendor 1\n")
+        r = self.charmi("vendor", "third", cwd=app)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("is in the way: it is not a package charmi-vendor.txt lists", r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(app, "third", "lib", "mine.txt")))
+
+    def test_a_lock_package_name_cannot_leave_the_vendor_directory(self) -> None:
+        self.package("lib", {"v1.0.0": {}})
+        app = self.app({"lib": self.req("lib", "v1.0.0")})
+        r = self.charmi("vendor", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lock = os.path.join(app, "charmi.lock")
+        text = self.read(lock)
+        self.assertIn('name = "lib"', text)
+        for bad in ("../../escaped", ".git", "charmi-vendor.txt", "a b"):
+            with open(lock, "w", encoding="utf-8") as f:
+                f.write(text.replace('name = "lib"', f'name = "{bad}"'))
+            for args in (("vendor", "--offline", "--locked"), ("check",)):
+                r = self.charmi(*args, cwd=app)
+                self.assertEqual(r.returncode, 1, (bad, args, r.stderr))
+                self.assertIn("error[D009]", r.stderr)
+                self.assertIn(f"has the name `{bad}`, which is not a package name", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.work, "escaped")))
+        self.assertTrue(os.path.isdir(os.path.join(app, "vendor", "lib")))
 
     def test_vendor_in_workspace_uses_workspace_root(self) -> None:
         self.package("http", {"v1.0.0": {}})

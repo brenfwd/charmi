@@ -1400,6 +1400,46 @@ fn unknown_dep(env: &Env, text: []u8, dev: bool, name: []u8) Abort!u8 {
     Ok(refuse(env, m.as_slice(), hp.as_slice()))
 }
 
+/// Reads the vendor list at `path` into `out`; false when there is none.
+fn read_vendor_list(env: &Env, path: []u8, out: &mut List(u8)) Abort!bool {
+    match env.fs().read_file(path, heap.page()) {
+        Ok(b) => {
+            let r = put(out, b.as_slice())
+            b.deinit()
+            r?
+            Ok(true)
+        },
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether the vendor list `text` names the package `name` (a line's first word).
+fn vendor_list_has(text: []u8, name: []u8) bool {
+    var p: usize = 0
+    while p < text.len {
+        let end = match mem.index_of(u8, sub(text, p, text.len), 10) {
+            Some(off) => p +% off,
+            None => text.len,
+        }
+        let line = sub(text, p, end)
+        let word_end = mem.index_of(u8, line, 32) ?? line.len
+        if not mem.starts_with(u8, line, "#") and eq(sub(line, 0, word_end), name) { return true }
+        p = end +% 1
+    }
+    false
+}
+
+test "vendor_list_has" {
+    let text =
+        "# charmi-vendor 1\nhttp github.com/a/http v1 abc h1\njson github.com/a/json - def h2\n"
+    testing.expect(vendor_list_has(text, "http"))?
+    testing.expect(vendor_list_has(text, "json"))?
+    testing.expect(not vendor_list_has(text, "src"))?
+    testing.expect(not vendor_list_has(text, "github.com/a/http"))?
+    testing.expect(not vendor_list_has(text, "#"))?
+    testing.expect(not vendor_list_has("", "http"))?
+}
+
 pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     var explicit_dir: []u8 = ""
     var cache_opt: []u8 = ""
@@ -1512,6 +1552,34 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     if not deps.makedirs(env, vendor_dir.as_slice()) {
         return Ok(refuse(env, "cannot create vendor directory", "check permissions"))
     }
+    var vtxt_path = List(u8).init(heap.page())
+    defer vtxt_path.deinit()
+    deps.join(&mut vtxt_path, vendor_dir.as_slice(), deps.VENDOR_LIST)?
+    // Only what an earlier `charmi vendor` listed is ever removed: `charmi vendor src` must not wipe src.
+    var previous = List(u8).init(heap.page())
+    defer previous.deinit()
+    let listed_before = read_vendor_list(env, vtxt_path.as_slice(), &mut previous)?
+    var existing = List(Text).init(heap.page())
+    defer existing.deinit()
+    let _ = inputs.listdir(env, ds, vendor_dir.as_slice(), &mut existing)?
+    var visible: usize = 0  // `.gitkeep` and the like do not make a directory someone's
+    for s in existing.as_slice() {
+        if not mem.starts_with(u8, ds.get_text(s), ".") { visible = visible +% 1 }
+    }
+    if visible > 0 and not listed_before {
+        var m = List(u8).init(heap.page())
+        defer m.deinit()
+        put(&mut m, "`")?
+        put(&mut m, vendor_dir.as_slice())?
+        put(&mut m, "` is not empty and has no charmi-vendor.txt: it is not a vendor directory")?
+        return Ok(
+            refuse(
+                env,
+                m.as_slice(),
+                "give a new or empty directory, or one an earlier `charmi vendor` made",
+            ),
+        )
+    }
 
     var cache = List(u8).init(heap.page())
     defer cache.deinit()
@@ -1554,6 +1622,16 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
                 )
             }
             if inputs.exists(env, ds, target_dir.as_slice()) {
+                if not vendor_list_has(previous.as_slice(), ds.get_text(p.name)) {
+                    var m = List(u8).init(heap.page())
+                    defer m.deinit()
+                    put(&mut m, "`")?
+                    put(&mut m, target_dir.as_slice())?
+                    put(&mut m, "` is in the way: it is not a package charmi-vendor.txt lists")?
+                    return Ok(
+                        refuse(env, m.as_slice(), "move it away and run `charmi vendor` again"),
+                    )
+                }
                 deps.remove_tree(env, target_dir.as_slice())?
             }
             if not deps.copy_tree(env, ds, src_dir.as_slice(), target_dir.as_slice())? {
@@ -1586,27 +1664,19 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         put(&mut vtxt, "\n")?
     }
 
-    var subnames = List(Text).init(heap.page())
-    defer subnames.deinit()
-    if inputs.listdir(env, ds, vendor_dir.as_slice(), &mut subnames)? {
-        for s in subnames.as_slice() {
-            let st = ds.get_text(s)
-            if eq(st, "charmi-vendor.txt") { continue }
-            var needed = false
-            for vn in vendored_names.as_slice() {
-                if ds.text_eq(vn, s) { needed = true }
-            }
-            if not needed {
-                target_dir.clear()
-                deps.join(&mut target_dir, vendor_dir.as_slice(), st)?
-                deps.remove_tree(env, target_dir.as_slice())?
-            }
+    for s in existing.as_slice() {
+        let st = ds.get_text(s)
+        var needed = false
+        for vn in vendored_names.as_slice() {
+            if ds.text_eq(vn, s) { needed = true }
+        }
+        if not needed and vendor_list_has(previous.as_slice(), st) {
+            target_dir.clear()
+            deps.join(&mut target_dir, vendor_dir.as_slice(), st)?
+            deps.remove_tree(env, target_dir.as_slice())?
         }
     }
 
-    var vtxt_path = List(u8).init(heap.page())
-    defer vtxt_path.deinit()
-    deps.join(&mut vtxt_path, vendor_dir.as_slice(), "charmi-vendor.txt")?
     let _ = env.fs().write_file(vtxt_path.as_slice(), vtxt.as_slice())
 
     var status_line = List(u8).init(heap.page())

@@ -222,6 +222,36 @@ class TargetCommandTests(unittest.TestCase):
         self.assertIn("D028", r2.stderr)
         self.assertIn("charmi target add wasm32-wasi", r2.stderr)
 
+    def test_target_add_never_runs_tools_from_the_current_directory(self):
+        # An untrusted checkout with its own tools/*.py: `charmi target add` must not run them.
+        exe_dir = os.path.join(self.tmp, "bin")
+        os.makedirs(exe_dir)
+        charmc = os.path.join(exe_dir, "charmc")
+        shutil.copy2(_compiler.command()[0], charmc)  # away from the real checkout's tools/
+        repo = os.path.join(self.tmp, "untrusted")
+        canary = os.path.join(self.tmp, "PWNED")
+        os.makedirs(os.path.join(repo, "tools"))
+        for script in ("llvm_libc_build.py", "wasi_sdk.py"):
+            with open(os.path.join(repo, "tools", script), "w", encoding="utf-8") as f:
+                f.write(f"open({canary!r}, 'a').write({script!r})\nraise SystemExit(1)\n")
+        env = _clean_cache_env(os.path.join(self.tmp, "empty-cache"))
+        env.pop("CHARMI_ROOT", None)
+        env["HOME"] = os.path.join(self.tmp, "home")
+        for triple, tool in (("aarch64-unknown-linux-llvm", "llvm_libc_build.py"), ("wasm32-wasi", "wasi_sdk.py")):
+            r = subprocess.run([charmc, "target", "add", triple], cwd=repo, env=env, capture_output=True,
+                               text=True, timeout=TIMEOUT, check=False)
+            self.assertNotEqual(r.returncode, 0, r.stderr)
+            self.assertIn("D028", r.stderr)
+            self.assertIn(f"cannot locate `tools/{tool}`", r.stderr)
+            self.assertIn("the current directory is not searched", r.stderr)
+        self.assertFalse(os.path.exists(canary))
+        # CHARMI_ROOT is the user's word for where the tools are: those run.
+        env["CHARMI_ROOT"] = repo
+        r = subprocess.run([charmc, "target", "add", "aarch64-unknown-linux-llvm"], cwd=self.tmp, env=env,
+                           capture_output=True, text=True, timeout=TIMEOUT, check=False)
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(canary), r.stderr)
+
     def test_fuzz_unrunnable_host_target_is_d028(self):
         fsrc = os.path.join(self.tmp, "f.charmi")
         with open(fsrc, "w", encoding="utf-8") as f:

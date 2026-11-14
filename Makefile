@@ -13,6 +13,7 @@ ROUTE      ?= wasm            # wasm (fast, cached) or chain (the audit path)
 VSCODE_DIR := editors/vscode
 VSIX       := $(VSCODE_DIR)/charmi-0.1.0.vsix
 BIN        := $(CURDIR)/build/bin
+LINKED     := charmi charmc
 
 # Find LLVM 22 when CHARMI_LLVM_CONFIG is not set: llvm-config-22 or llvm-config on PATH (if it is 22.x),
 # ~/.local/opt/llvm-22, then Homebrew's llvm@22.
@@ -43,7 +44,7 @@ else
   BUILD_SCRIPT := tests/charmc/wasm_build.py
 endif
 
-.PHONY: all help doctor deps compiler wasi-sdk vscode install install-compiler install-vscode uninstall hello check test clean
+.PHONY: all help doctor deps compiler wasi-sdk vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
 
 all: compiler ## Build the compiler (run `make vscode` for the VS Code extension)
 
@@ -74,10 +75,18 @@ vscode: wasi-sdk ## Build the VS Code extension (.vsix); needs bun
 install: install-compiler ## Install charmi/charmc on PATH (run `make install-vscode` for the VS Code extension)
 
 install-compiler: compiler ## Link charmi/charmc into $(PREFIX)/bin (std is found through the checkout)
-	mkdir -p $(PREFIX)/bin
-	ln -sf $(BIN)/charmi $(PREFIX)/bin/charmi
-	ln -sf $(BIN)/charmc $(PREFIX)/bin/charmc
-	@echo "installed: $(PREFIX)/bin/charmi -> $$(readlink $(BIN)/charmi)"
+	@$(MAKE) --no-print-directory link-compiler
+
+# The links alone (no build).  A file there that is not a link is the user's: never replaced.
+link-compiler:
+	mkdir -p "$(PREFIX)/bin"
+	@for n in $(LINKED); do \
+		if [ -e "$(PREFIX)/bin/$$n" ] && [ ! -L "$(PREFIX)/bin/$$n" ]; then \
+			echo "error: $(PREFIX)/bin/$$n is a file, not a link: not replacing it (move it away, or set PREFIX)"; exit 1; \
+		fi; \
+	done
+	@for n in $(LINKED); do ln -sfn "$(BIN)/$$n" "$(PREFIX)/bin/$$n"; done
+	@echo "installed: $(PREFIX)/bin/charmi -> $$(readlink "$(BIN)/charmi")"
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "note: add $(PREFIX)/bin to your PATH";; esac
 
 install-vscode: vscode ## Install the .vsix into VS Code (skips with a note if `code` is not on PATH)
@@ -87,8 +96,14 @@ install-vscode: vscode ## Install the .vsix into VS Code (skips with a note if `
 		echo "note: VS Code CLI 'code' is not on PATH; install $(VSIX) manually via Extensions -> Install from VSIX"; \
 	fi
 
-uninstall: ## Remove the links from $(PREFIX)/bin
-	rm -f $(PREFIX)/bin/charmi $(PREFIX)/bin/charmc
+uninstall: ## Remove the links from $(PREFIX)/bin (only links into this checkout)
+	@for n in $(LINKED); do \
+		if [ -L "$(PREFIX)/bin/$$n" ] && [ "$$(readlink "$(PREFIX)/bin/$$n")" = "$(BIN)/$$n" ]; then \
+			rm -f "$(PREFIX)/bin/$$n" && echo "removed $(PREFIX)/bin/$$n"; \
+		elif [ -e "$(PREFIX)/bin/$$n" ] || [ -L "$(PREFIX)/bin/$$n" ]; then \
+			echo "kept $(PREFIX)/bin/$$n: not a link into this checkout"; \
+		fi; \
+	done
 
 hello: ## Create and run a hello-world project in scratch/hello
 	mkdir -p scratch && rm -rf scratch/hello

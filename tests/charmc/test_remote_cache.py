@@ -383,6 +383,25 @@ class FileRemote(RemoteCase):
                                           "OTHER_VAR": "1"}, ["run", prog])
         self.assertEqual((p.returncode, p.stdout.decode()), (0, "token: no\nother: yes\n"), p.stderr.decode())
 
+    def test_tests_with_a_fuzz_seed_do_not_see_the_credentials(self) -> None:
+        # --seed passes CHARMI_FUZZ_* to the test binary, which takes the other copy of the child environment.
+        prog = os.path.join(self.tmp, "env_test.charmi")
+        with open(prog, "w") as f:
+            f.write('import std.testing\n\n'
+                    'extern "c" {\n    fn getenv(name: *u8) ?*u8\n}\n\n'
+                    'test "no credentials" {\n'
+                    '    testing.expect(unsafe { getenv("CHARMI_REMOTE_CACHE_TOKEN".ptr) }.is_none())?\n'
+                    '    testing.expect(unsafe { getenv("CHARMI_REMOTE_CACHE_HEADERS".ptr) }.is_none())?\n'
+                    '    testing.expect(unsafe { getenv("OTHER_VAR".ptr) }.is_some())?\n'
+                    '}\n')
+        headers = os.path.join(self.tmp, "headers")
+        with open(headers, "w") as f:
+            f.write("X-Key: s3cr3t\n")
+        p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_TOKEN": "s3cr3t",
+                                          "CHARMI_REMOTE_CACHE_HEADERS": headers, "OTHER_VAR": "1"},
+                        ["test", prog, "--seed", "1"])
+        self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
+
     def test_no_remote_cache_and_no_cache_bypass_it(self) -> None:
         self.plant(lambda d: d[:-1] + bytes([d[-1] ^ 1]))
         for extra, args in (({"CHARMI_NO_REMOTE_CACHE": "1"}, None),
