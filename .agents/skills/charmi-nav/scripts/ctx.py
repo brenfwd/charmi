@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Small-output navigation and command running for agents:
-./x map | outline | sym | uses | d | doc | todo | st | try | q | why.
+./x map | outline | sym | uses | grep | changed | d | doc | todo | st | try | q | why.
 
 Every subcommand prints a bounded amount of text and names the exact line range to read next, so an agent does not
 page through a 6,000-line source file or the 2 MB docs/decisions.md to find one function or one decision.
@@ -268,6 +268,11 @@ FAILURE = re.compile(
 Q_SMALL = 40
 Q_FAILURE_LINES = 25
 Q_TAIL = 12
+Q_BLOCK = 25
+# Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmc diagnostic,
+# or a Python traceback.
+FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Traceback ")
+BLOCK_END = re.compile(r"^={20,}$")
 
 
 def print_failures(lines: list[str], limit: int, where: str) -> None:
@@ -284,18 +289,87 @@ def print_failures(lines: list[str], limit: int, where: str) -> None:
         print(f"{n}\t{shorten(line)}")
 
 
+def clip(line: str) -> str:
+    """A line cut to the text width, keeping its indentation."""
+    line = line.rstrip()
+    return line if len(line) <= TEXT_WIDTH else line[: TEXT_WIDTH - 3] + "..."
+
+
+def failure_block(lines: list[str], start: int, limit: int = Q_BLOCK) -> list[str]:
+    """`lines[start:]` up to `limit` lines, ending early at a unittest `=====` separator (the next failure)."""
+    block = [lines[start]]
+    for line in lines[start + 1 : start + limit]:
+        if BLOCK_END.match(line):
+            break
+        block.append(line)
+    return block
+
+
+def print_first_failure(lines: list[str]) -> None:
+    """The block of the first failure: the traceback after the first `ERROR:`/`FAIL:`, or the first `error[...]`."""
+    for n, line in enumerate(lines):
+        if FAILURE_START.search(line):
+            print(f"-- first failure (line {n + 1})")
+            print("\n".join(clip(row) for row in failure_block(lines, n)))
+            return
+
+
+def print_log_report(lines: list[str], code: int, log: str) -> None:
+    """What `./x q` prints about a finished log: all of it when short, else failures, first failure and the tail."""
+    if len(lines) <= Q_SMALL:
+        print("\n".join(lines))
+        return
+    tail_from = len(lines) - Q_TAIL
+    if code != 0:
+        print_failures(lines[:tail_from], Q_FAILURE_LINES, log)
+        print_first_failure(lines)
+    print(f"-- last {Q_TAIL} lines")
+    print("\n".join(shorten(line) for line in lines[tail_from:]))
+
+
+def q_log_dir() -> str:
+    """Logs go to the repository root's build/q, whatever the working directory (`/build/` is ignored there)."""
+    return os.environ.get("CHARMI_Q_DIR") or os.path.join(ROOT, "build", "q")
+
+
+def cmd_q_last(args: argparse.Namespace) -> int:
+    """The newest log (or the block of its first line matching -k) without running anything again."""
+    logs = glob.glob(os.path.join(q_log_dir(), "*.log"))
+    if not logs:
+        print(f"no logs in {q_log_dir()}")
+        return 1
+    log = max(logs, key=os.path.getmtime)
+    lines = read_lines(log)
+    if lines and not lines[-1]:
+        lines.pop()
+    print(f"log={log} lines={len(lines)}")
+    if not args.k:
+        print_log_report(lines, 1, log)
+        return 0
+    pat = re.compile(args.k, re.IGNORECASE)
+    for n, line in enumerate(lines):
+        if pat.search(line):
+            print(f"-- first match (line {n + 1})")
+            print("\n".join(clip(row) for row in failure_block(lines, n)))
+            return 0
+    print(f"no line matches {args.k}")
+    return 1
+
+
 def cmd_q(args: argparse.Namespace) -> int:
+    if args.last:
+        return cmd_q_last(args)
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        sys.exit("usage: ./x q [-t SECONDS] <x-subcommand...> | ./x q -- <command...>")
+        sys.exit("usage: ./x q [-t SECONDS] <x-subcommand...> | ./x q -- <command...> | ./x q --last [-k PATTERN]")
     label = re.sub(r"[^A-Za-z0-9_.-]+", "-", " ".join(command[:3]))[:40].strip("-")
     x_commands = {"check", "dev", "fmt", "test", "preflight", "regen", "gate", "land", "queue", "rebase", "doctor",
                   "seed-step", "clean-wave", "decision"}
     argv = [os.path.join(ROOT, "x"), *command] if command[0] in x_commands else [os.path.join(ROOT, "x"), "run",
                                                                                  "--", *command]
-    log_dir = os.environ.get("CHARMI_Q_DIR") or os.path.join(os.getcwd(), "build", "q")
+    log_dir = q_log_dir()
     os.makedirs(log_dir, exist_ok=True)
     log = os.path.join(log_dir, f"{time.strftime('%H%M%S', time.gmtime())}-{label}.log")
     note = ""
@@ -315,14 +389,7 @@ def cmd_q(args: argparse.Namespace) -> int:
     if code == 137:
         note = " (killed for memory: see ~/.local/state/charmi-rss-guard.log)"
     print(f"exit={code}{note} lines={len(lines)} log={log}")
-    if len(lines) <= Q_SMALL:
-        print("\n".join(lines))
-        return code
-    tail_from = len(lines) - Q_TAIL
-    if code != 0:
-        print_failures(lines[:tail_from], Q_FAILURE_LINES, log)
-    print(f"-- last {Q_TAIL} lines")
-    print("\n".join(shorten(line) for line in lines[tail_from:]))
+    print_log_report(lines, code, log)
     return code
 
 
@@ -387,27 +454,55 @@ def cmd_map(args: argparse.Namespace) -> int:
 MAX_USES = 60
 
 
+def enclosing_entry(entries: list[Entry], line: int) -> Entry | None:
+    """The innermost declaration that holds `line`."""
+    holders = [e for e in entries if e.start <= line <= e.end and e.name]
+    return max(holders, key=lambda e: e.start) if holders else None
+
+
 def enclosing(entries: list[Entry], line: int) -> str:
     """The name of the innermost declaration that holds `line`."""
-    holders = [e for e in entries if e.start <= line <= e.end and e.name]
-    return max(holders, key=lambda e: e.start).name if holders else ""
+    holder = enclosing_entry(entries, line)
+    return holder.name if holder else ""
 
 
-def cmd_uses(args: argparse.Namespace) -> int:
-    """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
-    paths = args.paths or ["charmc", "std", "tests", "tools", "examples"]
-    res = subprocess.run(["git", "-C", ROOT, "grep", "-nw", "-F", args.name, "--", *paths], capture_output=True,
-                         text=True, check=False)
+DEFAULT_SEARCH_PATHS = ["charmc", "std", "tests", "tools", "examples"]
+
+
+def git_grep_hits(flags: list[str], pattern: str, paths: list[str]) -> dict[str, list[tuple[int, str]]]:
+    """`git grep -n FLAGS PATTERN -- PATHS` as {file: [(line, text)]}; a bad pattern ends the command."""
+    res = subprocess.run(["git", "-C", ROOT, "grep", "-nI", *flags, "-e", pattern, "--", *paths],
+                         capture_output=True, text=True, check=False)
+    if res.returncode > 1:
+        sys.exit(f"ctx: git grep failed: {res.stderr.strip() or 'rc=' + str(res.returncode)}")
     hits: dict[str, list[tuple[int, str]]] = {}
     for row in res.stdout.splitlines():
         parts = row.split(":", 2)
         if len(parts) == 3 and parts[1].isdigit():
             hits.setdefault(parts[0], []).append((int(parts[1]), parts[2]))
+    return hits
+
+
+def cmd_uses(args: argparse.Namespace) -> int:
+    """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
+    paths = args.paths or DEFAULT_SEARCH_PATHS
+    return print_hits(git_grep_hits(["-w", "-F"], args.name, paths), f"use of `{args.name}`", paths)
+
+
+def cmd_grep(args: argparse.Namespace) -> int:
+    """A regex search grouped by file, each hit with its declaration."""
+    paths = args.paths or DEFAULT_SEARCH_PATHS + ["docs"]
+    flags = ["-E"] + (["-i"] if args.ignore_case else [])
+    return print_hits(git_grep_hits(flags, args.regex, paths), f"match of `{args.regex}`", paths)
+
+
+def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[str]) -> int:
+    """At most MAX_USES hits, the biggest files first, each with the declaration it is in; per-file counts for the rest."""
     total = sum(len(v) for v in hits.values())
     if not total:
-        print(f"no use of `{args.name}` under {' '.join(paths)}")
+        print(f"no {what} under {' '.join(paths)}")
         return 1
-    print(f"{total} uses in {len(hits)} files")
+    print(f"{total} hits in {len(hits)} files")
     shown = 0
     files = sorted(hits.items(), key=lambda kv: -len(kv[1]))
     for n, (path, rows) in enumerate(files):
@@ -424,6 +519,58 @@ def cmd_uses(args: argparse.Namespace) -> int:
             where = enclosing(entries, line)
             print(f"  {line}\t{'[' + where + '] ' if where else ''}{shorten(text)[:100]}")
         shown += len(rows)
+    return 0
+
+
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,(?P<count>\d+))? @@")
+MAX_CHANGED_FILES = 80
+MAX_TOUCHED = 12
+
+
+def changed_lines(base: str) -> dict[str, list[int]]:
+    """{file: new-side line numbers} that differ from `base` in the working tree (tracked files)."""
+    out = git("diff", "-U0", "--no-color", "--no-ext-diff", base, cwd=ROOT)
+    lines_of: dict[str, list[int]] = {}
+    current = ""
+    for row in out.split("\n"):
+        if row.startswith("+++ "):
+            current = row[6:] if row.startswith("+++ b/") else ""
+            continue
+        m = HUNK.match(row)
+        if m and current:
+            start, count = int(m["start"]), int(m["count"] if m["count"] is not None else 1)
+            lines_of.setdefault(current, []).extend(range(start, start + max(count, 1)))
+    return lines_of
+
+
+def touched_declarations(path: str, lines: list[int]) -> list[Entry]:
+    """The innermost declarations holding the changed `lines` of `path`, in file order."""
+    full = os.path.join(ROOT, path)
+    if not os.path.isfile(full) or not path.endswith((".charmi", ".py", ".md")):
+        return []
+    entries = entries_of(full, read_lines(full), consts=True)
+    holders = {id(e): e for e in (enclosing_entry(entries, n) for n in lines) if e}
+    return sorted(holders.values(), key=lambda e: e.start)
+
+
+def cmd_changed(args: argparse.Namespace) -> int:
+    """For a reviewer: the files changed since BASE with +/- counts and the declarations touched."""
+    base = args.base or git("merge-base", "origin/master", "HEAD", cwd=ROOT)
+    if not base or not git("rev-parse", "--verify", "--quiet", base + "^{commit}", cwd=ROOT):
+        print(f"no base commit `{args.base or 'merge-base origin/master HEAD'}`: pass one: ./x changed BASE")
+        return 1
+    stats = [r.split("\t") for r in git("diff", "--numstat", base, cwd=ROOT).split("\n") if r]
+    lines_of = changed_lines(base)
+    print(f"{len(stats)} files changed since {base[:8]}")
+    for added, removed, path in stats[:MAX_CHANGED_FILES]:
+        print(f"{path}\t+{added} -{removed}" if added != "-" else f"{path}\t(binary)")
+        decls = touched_declarations(path, lines_of.get(path, []))
+        for e in decls[:MAX_TOUCHED]:
+            print(f"  {e.start}-{e.end}\t{shorten(e.text)}")
+        if len(decls) > MAX_TOUCHED:
+            print(f"  ({len(decls) - MAX_TOUCHED} more declarations)")
+    if len(stats) > MAX_CHANGED_FILES:
+        print(f"({len(stats) - MAX_CHANGED_FILES} more files: git diff --stat {base[:8]})")
     return 0
 
 
@@ -626,6 +773,8 @@ def main(argv: list[str]) -> int:
 
     q = sub.add_parser("q", help="run a command with its output in a log; print only the result and failures")
     q.add_argument("-t", type=int, default=None, metavar="SECONDS", help="stop a hung command")
+    q.add_argument("--last", action="store_true", help="show the newest log (or its first line matching -k)")
+    q.add_argument("-k", metavar="PATTERN", help="with --last: the block starting at the first matching line")
     q.add_argument("command", nargs=argparse.REMAINDER)
     q.set_defaults(run=cmd_q)
 
@@ -642,6 +791,16 @@ def main(argv: list[str]) -> int:
     u.add_argument("name")
     u.add_argument("paths", nargs="*")
     u.set_defaults(run=cmd_uses)
+
+    g = sub.add_parser("grep", help="regex search grouped by file, each hit with its declaration, capped")
+    g.add_argument("regex")
+    g.add_argument("paths", nargs="*")
+    g.add_argument("-i", "--ignore-case", action="store_true")
+    g.set_defaults(run=cmd_grep)
+
+    ch = sub.add_parser("changed", help="files changed since BASE with +/- and the declarations touched")
+    ch.add_argument("base", nargs="?", help="a commit (default: merge-base with origin/master)")
+    ch.set_defaults(run=cmd_changed)
 
     t = sub.add_parser("todo", help="open items of a checklist; no argument lists checklists with open items")
     t.add_argument("file", nargs="?", help="a path or a fragment of the file name: 11c, phase12a")

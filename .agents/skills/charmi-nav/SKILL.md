@@ -2,7 +2,7 @@
 name: charmi-nav
 description: >-
   Find code, docs and design decisions in the Charmi repository with small output: `./x map`, `./x outline`,
-  `./x sym`, `./x uses`, `./x doc`, `./x d`, `./x todo`, `./x st`. Use BEFORE reading or grepping any file under charmc/, std/, tests/ or docs/ --
+  `./x sym`, `./x uses`, `./x grep`, `./x changed`, `./x doc`, `./x d`, `./x todo`, `./x st`. Use BEFORE reading or grepping any file under charmc/, std/, tests/ or docs/ --
   especially docs/spec.md, docs/internals.md and docs/decisions.md (2 MB), which must never be read whole or paged
   through with sed/cat.
 ---
@@ -20,6 +20,8 @@ to read next.
 | What is in a file | `./x outline FILE [-k PAT]` | each declaration with `start-end` lines |
 | One function, type or constant | `./x sym NAME [paths...]` | the body (one definition) or the locations |
 | Who uses a name | `./x uses NAME [paths...]` | each use with the declaration it is in |
+| A pattern, not a name | `./x grep REGEX [paths...]` (`-i`) | hits grouped by file with the declaration, at most 60 |
+| What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
 | One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
 | A doc's table of contents | `./x doc internals` | headings with line ranges |
 | A decision | `./x d D-1953 2482` | those entries only |
@@ -47,8 +49,10 @@ If `./x st` reports a `scratch/STATE.md`, read that first.
    (offset/limit). Do not read a compiler source file from line 1.
 2. **Never `cat`/`sed` a whole doc or checklist.** `./x doc FILE` for the headings, then one section.
 3. **Search narrowly.** For a name, `./x uses NAME`: it replaces `grep -n` followed by `sed -n` to see where each
-   hit is (44% of greps were followed by one). For a pattern, `git grep -n PATTERN -- charmc/src/sema` with a
-   directory, and `-l` or `-c` first when it may match hundreds of lines.
+   hit is (44% of greps were followed by one). For a pattern, `./x grep REGEX charmc/src/sema`: hits grouped by file,
+   each with its declaration, capped at 60 with per-file counts for the rest.  A reviewer starts with `./x changed`
+   (files, +/-, declarations touched), not `git diff`.  `cat -n` of a whole example or source file: `./x outline`,
+   then a range.
 4. **Do not re-read.** What you read earlier in the conversation is still in context; a file you just edited
    is as you wrote it.
 5. **Batch independent lookups in one tool call** (`./x sym a; ./x sym b; ./x d 1479`): each extra turn re-reads

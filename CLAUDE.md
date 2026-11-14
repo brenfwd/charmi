@@ -32,7 +32,8 @@ tokens are re-reads).
 | `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME` (definition + body), `./x uses NAME [paths]` (uses + enclosing decl) |
 | `cat FILE`, paging with `sed -n`, `head`, `tail` | `./x outline FILE [-k PAT]` or `./x map DIR -k PAT`, then read that line range only |
 | reading `docs/spec.md`, `docs/internals.md`, `docs/decisions.md` (2 MB) | `./x doc spec <heading>`, `./x d D-NNNN`, `./x d -k PAT` |
-| a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>`; grep `build/q/*.log` |
+| a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |
+| `grep -n REGEX` over several files, `git diff` of a whole lane | `./x grep REGEX [paths]` (hits with their declaration), `./x changed [BASE]` (files, +/-, declarations) |
 | a scratch file plus a hand-written `systemd-run ... charmc run` | `./x try [run\|check\|test] [FILE]` (or stdin) |
 | `sed -i`, `python3 - <<EOF ... replace` | the edit tool |
 | reading a gate log | `./x why <lane>` |
