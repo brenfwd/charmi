@@ -56,6 +56,15 @@ class TestRoutingTests(unittest.TestCase):
         self.assertEqual(route("-v"), "run_tests -v")
         self.assertEqual(route("test_a.b"), "run_tests test_a.b")
 
+    def test_several_values_after_one_k_are_all_filters(self):
+        self.assertEqual(build.corpus_filter_arguments(["-k", "reject/n001_is_name", "reject/l001_", "reject/shared_not"]),
+                         ["-k", "reject/n001_is_name", "-k", "reject/l001_", "-k", "reject/shared_not"])
+        self.assertEqual(route("-k", "reject/a", "reject/b"), "run_tests -k reject/a -k reject/b")
+
+    def test_k_values_stop_at_flags_and_test_modules(self):
+        self.assertEqual(build.corpus_filter_arguments(["-k", "a", "-v", "+b"]), ["-k", "a", "-v", "+b"])
+        self.assertEqual(build.corpus_filter_arguments(["-k", "a", "tests.unit.test_x"]), ["-k", "a", "tests.unit.test_x"])
+
     def test_a_k_value_that_looks_like_a_module_is_still_a_filter(self):
         self.assertEqual(route("-k", "tests.foo"), "run_tests -k tests.foo")
 

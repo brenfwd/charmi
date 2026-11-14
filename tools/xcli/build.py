@@ -129,6 +129,11 @@ def names_a_corpus_test(name: str) -> bool:
         glob.glob(os.path.join(ROOT, "tests", kind, glob.escape(name) + "*")) for kind in CORPUS_DIRS)
 
 
+def names_a_test_module(arg: str) -> bool:
+    """Whether `arg` names a unittest module or file (`tests.x.y`, `tests/x/test_y.py`, `test_y`)."""
+    return arg.startswith(("tests.", "test_")) or any(fnmatch.fnmatchcase(arg, p) for p in MODULE_FILE_PATTERNS)
+
+
 def corpus_filter_arguments(argv: list[str]) -> list[str]:
     """`argv` with each bare corpus test name turned into `-k NAME` (run_tests.py takes only -k filters, repeatable);
     TestModuleError when test modules are named in the same run."""
@@ -136,18 +141,27 @@ def corpus_filter_arguments(argv: list[str]) -> list[str]:
     rest: list[str] = []
     converted = False
     args = iter(argv)
+    following_k = False
     for arg in args:
-        if arg == "-k":  # its value is a pattern, whatever it looks like
+        if following_k and not arg.startswith("-") and not names_a_test_module(arg):
+            kept = ["-k", arg]  # `-k A B C` is `-k A -k B -k C`
+            rest += kept
+            out += kept
+            continue
+        elif arg == "-k":  # its value is a pattern, whatever it looks like
             value = next(args, None)
             kept = [arg] if value is None else [arg, value]
             rest += kept
             out += kept
+            following_k = value is not None
+            continue
         elif names_a_corpus_test(arg):
             out += ["-k", arg]
             converted = True
         else:
             rest.append(arg)
             out.append(arg)
+        following_k = False
     if converted and names_a_module(unittest_arguments(rest) or []):
         raise TestModuleError("x test: test modules and corpus test names cannot run together; run them separately")
     return out
