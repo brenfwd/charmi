@@ -1073,7 +1073,7 @@ faults a codec reports have their own constructors: `too_long(offset, value, max
 `proto` is the protocol (comptime, so `proto.varint` works as a kind) and `cx` the run-time context: `cx.version`
 lets a codec change form by protocol version.  A codec that does not use `cx` names its methods `wire_read(comptime
 proto: Protocol, r: &mut In, data: []u8)` and `wire_write(self: &Self, comptime proto: Protocol, out: &mut Out)`
-instead (the same as `wire_decode` / `wire_encode` without the `cx` parameter; a type has one pair or the other).  A view (`[]u8` of the input) can be kept in the result.
+instead (the same as `wire_decode` / `wire_encode` without the `cx` parameter; if a type has both forms, `wire_decode` / `wire_encode` win).  A view (`[]u8` of the input) can be kept in the result.
 tests/run/wire_custom.charmi has Position, Identifier (a validated charset), Slot (the id only when the count is
 positive), BitSet (a view of its words), a chat component that is a string before version 765 and NBT bytes after.
 
