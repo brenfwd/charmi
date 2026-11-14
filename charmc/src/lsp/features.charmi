@@ -3092,22 +3092,138 @@ fn references(
     add(out, "]")
 }
 
-/// The most package files `references_in_package` analyzes (charmi0's MAX_REFERENCE_FILES).
-const MAX_REFERENCE_FILES: usize = 200
+/// What one `references_in_package` request did, by count (D-2582): the
+/// server's trace line, and the partial-result warning when `skipped` > 0.
+pub const RefStats = struct {
+    /// The symbol's name (empty: no text prefilter, e.g. a module).
+    pub name: List(u8),
+    /// The package's other files looked at.
+    pub files: usize,
+    /// Those whose text mentions the name (all of them without a name).
+    pub candidates: usize,
+    /// Candidates analyzed for this request.
+    pub analyzed: usize,
+    /// Candidates answered from their open document's analysis.
+    pub reused: usize,
+    /// Candidates left out by the `maxReferenceFiles` bound.
+    pub skipped: usize,
+    /// The bound in force.
+    pub limit: u64,
+
+    pub fn init(alloc: mem.Allocator, limit: u64) RefStats {
+        RefStats {
+            name: List(u8).init(alloc),
+            files: 0,
+            candidates: 0,
+            analyzed: 0,
+            reused: 0,
+            skipped: 0,
+            limit,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let RefStats {
+            name,
+            files: _,
+            candidates: _,
+            analyzed: _,
+            reused: _,
+            skipped: _,
+            limit: _,
+        } = self
+        name.deinit()
+    }
+}
 
 fn real_of(path: []u8, out: &mut List(u8)) Abort!void {
     if not inputs.realpath_now(path, out) { add(out, path)? }
     Ok()
 }
 
+/// `w` occurs in `text` as a whole identifier (not inside a longer one).
+fn mentions_word(text: []u8, w: []u8) bool {
+    if w.len == 0 or text.len < w.len { return false }
+    let last = text.len - w.len
+    var k: usize = 0
+    while k <= last {
+        let end = k +% w.len
+        if byte(text, k) == byte(w, 0) and (text.slice(k, end) ?? "") == w {
+            let before_ok = k == 0 or not index.is_ident(byte(text, k -% 1))
+            let after_ok = end == text.len or not index.is_ident(byte(text, end))
+            if before_ok and after_ok { return true }
+        }
+        k = k +% 1
+    }
+    false
+}
+
+/// The occurrences in `an2`'s document (`uri`, `li2`, `text`) of the def
+/// named by `x` in the file whose real path is `kpath`, appended to `out`.
+fn put_package_refs(
+    an2: &Analysis,
+    uri: []u8,
+    li2: &LineIndex,
+    text: []u8,
+    x: &index.Def,
+    kpath: []u8,
+    decl: bool,
+    first: &mut bool,
+    out: &mut List(u8),
+) Abort!void {
+    let ix2 = &an2.ix
+    var last_s = NONE
+    var last_e = NONE
+    for r in ix2.occs.as_slice() {
+        let d2 = follow(ix2, r.def)
+        let x2 = *(ix2.def(d2) ?? continue)
+        if x2.name_start != x.name_start or x2.name_end != x.name_end { continue }
+        var kp2 = List(u8).init(out.alloc)
+        errdefer kp2.deinit()
+        real_of(an2.ds.file_path(x2.file), &mut kp2)?
+        let same = kp2.as_slice() == kpath
+        kp2.deinit()
+        if not same { continue }
+        if r.is_def and not decl { continue }
+        if r.start == last_s and r.end == last_e { continue }
+        last_s = r.start
+        last_e = r.end
+        if not *first { add(out, ",")? }
+        *first = false
+        add(out, "{\"uri\":")?
+        jsonrpc.put_str(out, uri)?
+        add(out, ",\"range\":")?
+        documents.put_range(li2, text, r.start, r.end, out)?
+        add(out, "}")?
+    }
+    Ok()
+}
+
+/// The index in `srv.docs` of the open document whose real path is `real`.
+fn open_doc_of(srv: &Server, real: []u8) Abort!?usize {
+    var j: usize = 0
+    for o in srv.docs.as_slice() {
+        var oreal = List(u8).init(srv.alloc)
+        defer oreal.deinit()
+        real_of(o.path.as_slice(), &mut oreal)?
+        if oreal.as_slice() == real { return Ok(Some(j)) }
+        j = j +% 1
+    }
+    Ok(None)
+}
+
 /// References of the symbol under `off` in the document and in the other
-/// files of its package's own source roots (phase 2.1).
+/// files of its package's own source roots (phase 2.1).  Bounded (D-2580,
+/// D-2581): only files whose text mentions the symbol's name are candidates;
+/// an open document's analysis is reused; at most `stats.limit` candidates
+/// are analyzed, the rest counted in `stats.skipped` (a partial result).
 fn references_in_package(
     env: &Env,
     srv: &Server,
     i: usize,
     off: u32,
     decl: bool,
+    stats: &mut RefStats,
     out: &mut List(u8),
 ) Abort!void {
     let d = srv.docs.get(i) ?? return add(out, "null")
@@ -3123,6 +3239,8 @@ fn references_in_package(
     // The def's identity: its real file and name span.
     let dd = follow(ix, occ_def(ix, off))
     let x = *(ix.def(dd) ?? return add(out, "]"))
+    let name = an.ds.file_text(x.file).slice(x.name_start as usize, x.name_end as usize) ?? ""
+    if is_ident_name(name) { add(&mut stats.name, name)? }
     var kpath = List(u8).init(out.alloc)
     errdefer kpath.deinit()
     real_of(an.ds.file_path(x.file), &mut kpath)?
@@ -3148,11 +3266,9 @@ fn references_in_package(
         }
     }
     let target: ?[]u8 = if srv.has_target { Some(srv.target.as_slice()) } else { None }
-    var done: usize = 0
     var seen = List(u8).init(out.alloc)
     errdefer seen.deinit()
     for ft in files.as_slice() {
-        if done >= MAX_REFERENCE_FILES { break }
         let path = sds.get_text(ft)
         var real = List(u8).init(out.alloc)
         defer real.deinit()
@@ -3163,28 +3279,51 @@ fn references_in_package(
         }
         add(&mut seen, real.as_slice())?
         add(&mut seen, "\n")?
-        done = done +% 1
-        // The text: an open document's, else the file's.
+        stats.files = stats.files +% 1
+        // An open document: its text, and its analysis when it has one.
+        let open = match open_doc_of(srv, real.as_slice())? {
+            Some(j) => srv.docs.get(j),
+            None => None,
+        }
         var text = List(u8).init(out.alloc)
         defer text.deinit()
-        var have = false
-        for o in srv.docs.as_slice() {
-            var oreal = List(u8).init(out.alloc)
-            defer oreal.deinit()
-            real_of(o.path.as_slice(), &mut oreal)?
-            if oreal.as_slice() == real.as_slice() {
-                add(&mut text, o.text.as_slice())?
-                have = true
-            }
-        }
-        if not have {
-            match inputs.read_text(env, &mut rds, path)? {
+        match open {
+            Some(o) => add(&mut text, o.text.as_slice())?,
+            None => match inputs.read_text(env, &mut rds, path)? {
                 inputs.ReadResult.Text(t) => { add(&mut text, rds.get_text(t))? },
-                inputs.ReadResult.Error(_) => {
-                    continue
-                },
-            }
+                inputs.ReadResult.Error(_) => continue,
+            },
         }
+        // The prefilter: a file that never spells the name cannot refer to it.
+        if stats.name.len() > 0 and not mentions_word(text.as_slice(), stats.name.as_slice()) {
+            continue
+        }
+        stats.candidates = stats.candidates +% 1
+        // Reused only while current (as `server.refresh` judges it): an
+        // edit not yet re-analyzed would give the old text's occurrences.
+        if open is Some(o) and
+            o.fresh and
+            o.analyzed.as_slice() == o.text.as_slice() and
+            &o.analysis is Some(oan) {
+            put_package_refs(
+                oan,
+                o.uri.as_slice(),
+                &o.li,
+                o.text.as_slice(),
+                &x,
+                kpath.as_slice(),
+                decl,
+                &mut first,
+                out,
+            )?
+            stats.reused = stats.reused +% 1
+            continue
+        }
+        if (stats.analyzed as u64) >= stats.limit {
+            stats.skipped = stats.skipped +% 1
+            continue
+        }
+        stats.analyzed = stats.analyzed +% 1
         var an2 = Analysis.init(out.alloc)
         defer an2.deinit()
         for o in srv.docs.as_slice() {
@@ -3201,31 +3340,17 @@ fn references_in_package(
         var uri = List(u8).init(out.alloc)
         defer uri.deinit()
         documents.path_to_uri(path, &mut uri)?
-        let ix2 = &an2.ix
-        var last_s = NONE
-        var last_e = NONE
-        for r in ix2.occs.as_slice() {
-            let d2 = follow(ix2, r.def)
-            let x2 = *(ix2.def(d2) ?? continue)
-            if x2.name_start != x.name_start or x2.name_end != x.name_end { continue }
-            var kp2 = List(u8).init(out.alloc)
-            errdefer kp2.deinit()
-            real_of(an2.ds.file_path(x2.file), &mut kp2)?
-            let same = kp2.as_slice() == kpath.as_slice()
-            kp2.deinit()
-            if not same { continue }
-            if r.is_def and not decl { continue }
-            if r.start == last_s and r.end == last_e { continue }
-            last_s = r.start
-            last_e = r.end
-            if not first { add(out, ",")? }
-            first = false
-            add(out, "{\"uri\":")?
-            jsonrpc.put_str(out, uri.as_slice())?
-            add(out, ",\"range\":")?
-            documents.put_range(&li2, text.as_slice(), r.start, r.end, out)?
-            add(out, "}")?
-        }
+        put_package_refs(
+            &an2,
+            uri.as_slice(),
+            &li2,
+            text.as_slice(),
+            &x,
+            kpath.as_slice(),
+            decl,
+            &mut first,
+            out,
+        )?
     }
     seen.deinit()
     files.deinit()
@@ -3234,6 +3359,36 @@ fn references_in_package(
     kpath.deinit()
     own_real.deinit()
     add(out, "]")
+}
+
+fn put_count(m: &mut List(u8), n: usize, what: []u8) Abort!void {
+    jsonrpc.put_u64(m, n as u64)?
+    add(m, what)
+}
+
+/// The trace line of one references request (`references: ...`, a log
+/// message the tests count, D-2582), and a warning when the result is partial.
+fn log_reference_stats(srv: &mut Server, st: &RefStats) Abort!void {
+    var m = List(u8).init(srv.alloc)
+    defer m.deinit()
+    add(&mut m, "references: `")?
+    add(&mut m, st.name.as_slice())?
+    add(&mut m, "`: ")?
+    put_count(&mut m, st.files, " other package files, ")?
+    put_count(&mut m, st.candidates, " mention it, ")?
+    put_count(&mut m, st.analyzed, " analyzed, ")?
+    put_count(&mut m, st.reused, " reused, ")?
+    put_count(&mut m, st.skipped, " skipped")?
+    server.log(srv, m.as_slice(), 4)?
+    if st.skipped == 0 { return Ok() }
+    m.clear()
+    add(&mut m, "references: partial result: ")?
+    put_count(&mut m, st.skipped, " files that mention `")?
+    add(&mut m, st.name.as_slice())?
+    add(&mut m, "` were not searched (maxReferenceFiles = ")?
+    jsonrpc.put_u64(&mut m, st.limit)?
+    add(&mut m, ")")?
+    server.log(srv, m.as_slice(), 2)
 }
 
 /// `line` is one of the "\n"-terminated lines of `lines`.
@@ -6698,7 +6853,10 @@ pub fn on_feature(
             if index.topic_at(&an.ix, off) != NONE or occ_def(&an.ix, off) == NONE {
                 return references(an, uri, li, text, off, incl, out)
             }
-            return references_in_package(env, srv, i, off, incl, out)
+            var stats = RefStats.init(out.alloc, srv.max_reference_files)
+            defer stats.deinit()
+            references_in_package(env, srv, i, off, incl, &mut stats, out)?
+            return log_reference_stats(srv, &stats)
         },
         "textDocument/documentHighlight" => return highlights(an, li, text, off, out),
         "textDocument/documentSymbol" => {
