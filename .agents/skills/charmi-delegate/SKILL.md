@@ -30,7 +30,7 @@ this one.
 - **Large contexts are where the tokens go**, not long agents as such: both harnesses run the same number of
   turns per agent, but Claude Code's 1M window let contexts grow to 400k-785k.  Antigravity's 256k cap is most of
   why it used about half the input per unit of work.
-- 31% of Claude Code's tool output came from results over 10 KB (whole logs, whole docs); `sed -n` paging was 40%
+- 35% of Claude Code's tool output came from results over 10 KB (whole logs, whole docs); `sed -n` paging was 40%
   of all shell output and `grep -n` 14%.
 
 So: many short agents with small contexts, each started from a small brief, beat a few long ones.
