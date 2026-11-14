@@ -1,0 +1,170 @@
+"""Shared helpers of the ./x subcommands: paths, declaration and heading outlines, git, argparse dispatch.
+Standard library only (run with `python3 -I`)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # tools/xcli/common.py -> repo root
+
+TYPE_KINDS = "struct|enum|union|interface|distinct"
+CHARMI_DECL = re.compile(
+    r"^(?P<indent> *)(?:pub )?(?:mut )?(?:unsafe )?(?:extern )?(?:comptime )?"
+    rf"(?:(?P<kw>fn|macro|test|bench) *(?P<name>[A-Za-z_]\w*|\"[^\"]*\")?"
+    rf"|const (?P<tname>[A-Za-z_]\w*)(?:\([^)]*\))? *= *(?:{TYPE_KINDS})\b)"
+)
+CHARMI_CONST = re.compile(r"^(?P<indent> *)(?:pub )?const (?P<name>[A-Za-z_]\w*)")
+PY_DECL = re.compile(r"^(?P<indent> *)(?:async )?(?:def|class) (?P<name>\w+)")
+MD_HEADING = re.compile(r"^(?P<hashes>#{1,6}) +(?P<title>.+?)\s*$")
+FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+
+MAX_OUTLINE = 250
+MAX_BODY = 150
+MAX_SECTION = 150
+TEXT_WIDTH = 120
+
+
+class Entry:
+    """One declaration or heading: lines `start..end` (1-based, inclusive), nesting `depth`, and its text."""
+
+    def __init__(self, start: int, depth: int, text: str, name: str):
+        self.start, self.end, self.depth, self.text, self.name = start, start, depth, text, name
+
+
+def read_lines(path: str) -> list[str]:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read().split("\n")
+
+
+def resolve(path: str) -> str:
+    """A path as given, or relative to the repository, or a docs/ shorthand (`spec` -> docs/spec.md)."""
+    for cand in (path, os.path.join(ROOT, path), os.path.join(ROOT, "docs", path + ".md"),
+                 os.path.join(ROOT, "docs", path)):
+        if os.path.isfile(cand):
+            return cand
+    sys.exit(f"ctx: no such file: {path}")
+
+
+def shorten(text: str) -> str:
+    text = text.strip()
+    return text if len(text) <= TEXT_WIDTH else text[: TEXT_WIDTH - 3] + "..."
+
+
+def code_entries(lines: list[str], decl: re.Pattern, consts: re.Pattern | None) -> list[Entry]:
+    """Declarations of a brace or indentation language; a block ends before the next line at its indentation
+    that is not its own closing brace."""
+    out: list[Entry] = []
+    for i, line in enumerate(lines):
+        m = decl.match(line) or (consts.match(line) if consts else None)
+        if not m:
+            continue
+        indent = len(m.group("indent"))
+        name = next((g for g in (m.groupdict().get("name"), m.groupdict().get("tname")) if g), "")
+        e = Entry(i + 1, indent // 4, line, name.strip('"'))
+        e.end = block_end(lines, i, indent)
+        out.append(e)
+    return out
+
+
+def block_end(lines: list[str], start: int, indent: int) -> int:
+    end = start
+    for j in range(start + 1, len(lines)):
+        line = lines[j]
+        if not line.strip():
+            continue
+        this = len(line) - len(line.lstrip(" "))
+        if this > indent:
+            end = j
+        elif this == indent and line.lstrip()[0] in "})]":
+            return j + 1
+        else:
+            break
+    return end + 1
+
+
+def next_fence(line: str, marker: str) -> str:
+    """The open code fence after `line`: "" outside one, else its marker run.  A fence closes only with the same
+    character, at least as many, and nothing else on the line (CommonMark)."""
+    m = FENCE.match(line)
+    if not m:
+        return marker
+    run, rest = m.group(1), m.group(2)
+    if not marker:
+        return "" if run[0] == "`" and "`" in rest else run
+    return "" if run[0] == marker[0] and len(run) >= len(marker) and not rest.strip() else marker
+
+
+def md_entries(lines: list[str]) -> list[Entry]:
+    out: list[Entry] = []
+    fence = ""
+    for i, line in enumerate(lines):
+        was_open = bool(fence)
+        fence = next_fence(line, fence)
+        m = None if fence or was_open else MD_HEADING.match(line)
+        if m:
+            out.append(Entry(i + 1, len(m.group("hashes")) - 1, line, m.group("title")))
+    open_entries: list[Entry] = []  # headings whose section is still open, shallowest first
+    for e in out:
+        while open_entries and open_entries[-1].depth >= e.depth:
+            open_entries.pop().end = e.start - 1
+        open_entries.append(e)
+    for e in open_entries:
+        e.end = len(lines)
+    return out
+
+
+def entries_of(path: str, lines: list[str], consts: bool = False) -> list[Entry]:
+    if path.endswith((".md", ".markdown")):
+        return md_entries(lines)
+    if path.endswith(".py"):
+        return code_entries(lines, PY_DECL, None)
+    return code_entries(lines, CHARMI_DECL, CHARMI_CONST if consts else None)
+
+
+def print_entries(entries: list[Entry], limit: int = MAX_OUTLINE) -> None:
+    shown = entries
+    note = ""
+    if len(entries) > limit:
+        top = min(e.depth for e in entries)
+        shown = [e for e in entries if e.depth == top]
+        note = f"({len(entries)} entries; nested ones hidden: narrow with -k PATTERN)"
+        if len(shown) > 2 * limit:
+            note = f"({len(entries)} entries; first {2 * limit} top-level shown: narrow with -k PATTERN)"
+            shown = shown[: 2 * limit]
+    for e in shown:
+        print(f"{e.start}-{e.end}\t{'  ' * e.depth}{shorten(e.text)}")
+    if note:
+        print(note)
+
+
+def print_range(path: str, lines: list[str], start: int, end: int, limit: int, clip_lines: bool = False) -> None:
+    rel = os.path.relpath(path, ROOT)
+    last = min(end, start + limit - 1)
+    print(f"== {rel}:{start}-{end}")
+    for n in range(start, last + 1):
+        print(f"{n}\t{shorten(lines[n - 1]) if clip_lines else lines[n - 1]}")
+    if last < end:
+        print(f"({end - last} more lines: read {rel}:{last + 1}-{end})")
+
+
+
+def git(*argv: str, cwd: str | None = None) -> str:
+    return subprocess.run(["git", *argv], cwd=cwd or os.getcwd(), capture_output=True, text=True,
+                          check=False).stdout.strip("\n")
+
+
+
+def dispatch(cmd: str, argv: list[str], adders: dict[str, Callable], validate: Callable | None = None) -> int:
+    """Parse `argv` with only `cmd`'s parser (built by `adders[cmd](subparsers)`) and run its handler."""
+    p = argparse.ArgumentParser(prog="./x")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    adders[cmd](sub)
+    args = p.parse_args([cmd, *argv])
+    if validate:
+        validate(p, args)
+    return args.run(args)

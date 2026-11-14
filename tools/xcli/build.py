@@ -1,0 +1,198 @@
+"""./x check | fmt | test: the compiler lookup (find_fast_charmc, ensure_test_charmc) and the routing of `./x test`
+arguments to unittest, tests/run_tests.py or the quick tier."""
+
+from __future__ import annotations
+
+import fnmatch
+import glob
+import os
+import subprocess
+import sys
+
+from xcli.common import ROOT
+
+CHARMC_SLOT = os.path.join(ROOT, "tools", "coord", "charmc-slot")
+COMPILER_PY = os.path.join(ROOT, "tests", "compiler.py")
+FMT_DEFAULT_PATHS = ["std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc"]
+UV_TESTS = ["uv", "run", "--group", "bindgen", "python"]
+UNITTEST_FLAGS = ("-v", "--verbose", "-f", "--failfast", "-b", "--buffer")
+MODULE_FILE_PATTERNS = ("tests.*.py", "tests/*/*.py")
+
+
+def is_executable(path: str) -> bool:
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def compiler_py(check: bool) -> str:
+    """The compiler `tests/compiler.py` names ("" when it fails and `check` is off; exits with its status otherwise)."""
+    done = subprocess.run(["python3", "-I", COMPILER_PY], stdout=subprocess.PIPE, text=True,
+                          stderr=subprocess.DEVNULL if not check else None, check=False)
+    if done.returncode != 0:
+        if check:
+            raise SystemExit(done.returncode)
+        return ""
+    return done.stdout.strip("\n")
+
+
+def build_head_compiler(to_stderr: bool) -> None:
+    """Bootstrap a HEAD compiler under charmc-slot (its output goes to stderr when stdout carries a result)."""
+    done = subprocess.run([CHARMC_SLOT, "uv", "run", "python", "tests/charmc/wasm_build.py"], cwd=ROOT,
+                          stdout=sys.stderr if to_stderr else None, check=False)
+    if done.returncode != 0:
+        raise SystemExit(done.returncode)
+
+
+def cached_compilers() -> list[str]:
+    home = os.path.expanduser("~")
+    wasm_head = os.environ.get("CHARMI_WASM_HEAD") or os.path.join(home, ".cache", "charmi-chain", "wasm-head")
+    stage1 = os.environ.get("CHARMI_WASM_STAGE1_CACHE") or os.path.join(home, ".cache", "charmi-chain", "wasm-stage1")
+    found = glob.glob(os.path.join(wasm_head, "*", "charmc")) \
+        + glob.glob(os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc")) \
+        + glob.glob(os.path.join(stage1, "*", "charmc"))
+    return sorted(found, key=lambda p: -os.path.getmtime(p))
+
+
+def find_fast_charmc() -> str:
+    """The fastest already-built charmc for check/fmt; a full -O2 HEAD build only when nothing exists."""
+    env = os.environ.get("CHARMC", "")
+    if is_executable(env):
+        return env
+    dev = os.path.join(ROOT, "build", "dev", "charmc")
+    if is_executable(dev):
+        return dev
+    cand = compiler_py(check=False)
+    if is_executable(cand):
+        return cand
+    cached = cached_compilers()
+    if cached and is_executable(cached[0]):
+        return cached[0]
+    build_head_compiler(to_stderr=True)
+    return compiler_py(check=True)
+
+
+def stale_source(compiler: str) -> str | None:
+    """A charmc/src file newer than `compiler`, if any."""
+    limit = os.path.getmtime(compiler)
+    for folder, _, names in os.walk(os.path.join(ROOT, "charmc", "src")):
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.endswith(".charmi") and os.path.getmtime(path) > limit:
+                return path
+    return None
+
+
+def ensure_test_charmc() -> None:
+    """Set CHARMC to the compiler to test against: build/dev/charmc if built, else tests/compiler.py (bootstrapping)."""
+    if is_executable(os.environ.get("CHARMC", "")):
+        return
+    dev = os.path.join(ROOT, "build", "dev", "charmc")
+    if os.environ.get("CHARMI_USE_WASM_HEAD") != "1" and is_executable(dev):
+        os.environ["CHARMC"] = dev
+        stale = stale_source(dev)
+        if stale:
+            print(f"x: warning: build/dev/charmc is older than charmc/src (e.g. {os.path.relpath(stale, ROOT)}); "
+                  "tests run the OLD compiler: ./x dev", file=sys.stderr)
+        return
+    cand = compiler_py(check=False)
+    if not is_executable(cand):
+        build_head_compiler(to_stderr=False)
+        cand = compiler_py(check=True)
+    os.environ["CHARMC"] = cand
+
+
+def resolve_test_module(name: str) -> str | None:
+    """`test_foo` -> `tests.unit.test_foo` (the one tests/*/test_foo.py); None, with an error printed, on none or several."""
+    dirs = [os.path.basename(os.path.dirname(f)) for f in sorted(glob.glob(os.path.join(ROOT, "tests", "*", name + ".py")))
+            if os.path.isfile(f)]
+    if len(dirs) == 1:
+        return f"tests.{dirs[0]}.{name}"
+    if not dirs:
+        print(f"x test: no module tests/*/{name}.py (a corpus filter is -k PATTERN)", file=sys.stderr)
+    else:
+        print(f"x test: {name} is ambiguous; name one of:" + "".join(f" tests.{d}.{name}" for d in dirs), file=sys.stderr)
+    return None
+
+
+def unittest_arguments(argv: list[str]) -> list[str] | None:
+    """The `python -m unittest` arguments when every argument names a unittest module, file or flag; else None
+    (a run_tests.py corpus filter).  A bare `test_foo` is resolved to its module; exits 2 when it cannot be."""
+    out: list[str] = []
+    want_value = False
+    for arg in argv:
+        if want_value:  # the value of `-k PATTERN` (unittest's name filter) stays with its flag
+            out.append(arg)
+            want_value = False
+        elif arg == "-k":
+            out.append(arg)
+            want_value = True
+        elif arg in UNITTEST_FLAGS:
+            out.append(arg)
+        elif any(fnmatch.fnmatchcase(arg, pat) for pat in MODULE_FILE_PATTERNS):
+            out.append(arg.removesuffix(".py").replace("/", "."))
+        elif arg.startswith("tests."):
+            out.append(arg)
+        elif arg.startswith("test_"):
+            name = arg.removesuffix(".py")
+            if "/" in name or "." in name:
+                return None
+            module = resolve_test_module(name)
+            if module is None:
+                raise SystemExit(2)
+            out.append(module)
+        else:
+            return None
+    return out
+
+
+def shell_quote(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def dry_run_line(arguments: list[str], argv: list[str], unittest: bool) -> str:
+    """What CHARMI_X_DRY_RUN prints (tests pin the routing with it)."""
+    if not unittest:
+        return "run_tests " + " ".join(argv)
+    quoted, after_k = [], False
+    for a in arguments:
+        quoted.append(shell_quote(a) if after_k else a)
+        after_k = a == "-k" and not after_k
+    return "unittest" + "".join(" " + a for a in quoted)
+
+
+def cmd_test(argv: list[str]) -> int:
+    os.chdir(ROOT)
+    if not argv:
+        os.execv(os.path.join(ROOT, "ci.sh"), [os.path.join(ROOT, "ci.sh"), "--quick"])
+    arguments = unittest_arguments(argv)
+    unittest = arguments is not None and any(a.startswith("tests.") for a in arguments)
+    if os.environ.get("CHARMI_X_DRY_RUN"):
+        print(dry_run_line(arguments or [], argv, unittest))
+        return 0
+    ensure_test_charmc()
+    if unittest:
+        os.execvp("uv", [*UV_TESTS, "-m", "unittest", *arguments])
+    os.execvp("uv", [*UV_TESTS, "tests/run_tests.py", *argv])
+
+
+def cmd_check(argv: list[str]) -> int:
+    compiler = find_fast_charmc()
+    explicit_files = any(a.endswith(".charmi") for a in argv)
+    if explicit_files:
+        os.execv(compiler, [compiler, "check", *argv])
+    os.chdir(os.path.join(ROOT, "charmc"))
+    os.execv(compiler, [compiler, "check", "src/main.charmi", "--stdlib", os.path.join(ROOT, "std"), *argv])
+
+
+def cmd_fmt(argv: list[str]) -> int:
+    compiler = find_fast_charmc()
+    os.chdir(ROOT)
+    flags = [a for a in argv if a.startswith("-")]
+    paths = [a for a in argv if not a.startswith("-")] or FMT_DEFAULT_PATHS
+    os.execv(compiler, [compiler, "fmt", *flags, *paths])
+
+
+HANDLERS = {"check": cmd_check, "fmt": cmd_fmt, "test": cmd_test}
+
+
+def main(cmd: str, argv: list[str]) -> int:
+    return HANDLERS[cmd](argv)

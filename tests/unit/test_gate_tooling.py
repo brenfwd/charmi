@@ -264,8 +264,8 @@ class ScopeHelperTests(unittest.TestCase):
         self.assertEqual((p.stdout.strip(), p.stderr), ("[]", ""))
 
     def test_every_script_uses_the_helper(self) -> None:
-        for rel in ("x", *(os.path.join("tools", "coord", n) for n in
-                           ("gate.sh", "devbuild.sh", "regen.sh", "publish_o2.sh"))):
+        for rel in (os.path.join("tools", "coord", n) for n in
+                    ("gate.sh", "devbuild.sh", "regen.sh", "publish_o2.sh")):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
                 text = f.read()
             self.assertNotIn("--slice=charmi.slice", text, rel)

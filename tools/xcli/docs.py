@@ -1,0 +1,284 @@
+"""./x d | doc | todo: decisions, one section of a Markdown file, checklist items."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+
+from xcli.common import (FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, md_entries, next_fence, print_entries, print_range, read_lines, resolve, shorten)
+
+
+
+DECISION_RANGE = re.compile(r"D-(\d{1,5})(?:\s*\.\.\s*D-(\d{1,5}))?")
+DECISION_BULLET = re.compile(r"^\* \*\*D-(\d{1,5})\b")
+FULL_DECISIONS = 3  # up to this many ids print in full; more print title, first lines and line range
+D_SUMMARY_LINES = 4  # the title and its first 3 lines
+D_FULL_LINES = 40
+MAX_DECISION_RANGE = 199
+
+
+def decision_number(text: str) -> int:
+    m = re.fullmatch(r"(?:D-?)?(\d{1,5})", text.strip(), re.IGNORECASE)
+    if not m:
+        sys.exit(f"ctx: not a decision id: {text} (expected D-1479 or 1479)")
+    return int(m.group(1))
+
+
+def cmd_d(args: argparse.Namespace) -> int:
+    path = os.path.join(ROOT, "docs", "decisions.md")
+    lines = read_lines(path)
+    sections = md_entries(lines)
+    if args.k:
+        pat = re.compile(args.k, re.IGNORECASE)
+        bullets = [Entry(i + 1, 1, line, "") for i, line in enumerate(lines) if DECISION_BULLET.match(line)]
+        for b in bullets:
+            b.text = b.text.split(".**")[0]
+        hits = sorted((e for e in sections + bullets if pat.search(e.text)), key=lambda e: e.start)
+        print_entries(hits[-60:], limit=60)
+        if len(hits) > 60:
+            print(f"({len(hits) - 60} older matches not shown)")
+        return 0 if hits else 1
+    wanted_ids = decision_numbers(args.ids)
+    summary = len(wanted_ids) > FULL_DECISIONS and args.lines is None
+    limit = D_SUMMARY_LINES if summary else (D_FULL_LINES if args.lines is None else args.lines)
+    bullets: dict[int, int] = {}
+    for i, line in enumerate(lines):
+        if m := DECISION_BULLET.match(line):
+            bullets.setdefault(int(m.group(1)), i + 1)  # the first bullet of an id wins
+    found_any = missing = False
+    printed: set[int] = set()
+    for wanted, from_range in wanted_ids:
+        found = find_decision(bullets, sections, wanted)
+        if found is None:
+            if not from_range:  # a range skips the ids nobody assigned
+                missing = True
+                print(f"D-{wanted}: not in docs/decisions.md (unassigned notes: docs/decisions/unassigned/)")
+        else:
+            found_any = True
+            if found[0] not in printed:  # a heading that covers several ids prints once
+                printed.add(found[0])
+                one_line = found[0] == found[1]
+                print_range(path, lines, found[0], found[1], 1 if one_line else limit, clip_lines=summary)
+    if not found_any and not missing:
+        print(f"no decision in {args.ids} (unassigned notes: docs/decisions/unassigned/)")
+    return 0 if found_any and not missing else 1
+
+
+def find_decision(bullets: dict[int, int], sections: list[Entry], wanted: int) -> tuple[int, int] | None:
+    """Lines `start, end` of decision `wanted`: its bullet, else the heading whose id range holds it."""
+    if wanted in bullets:
+        return bullets[wanted], bullets[wanted]
+    section = None
+    for e in sections:
+        for lo, hi in DECISION_RANGE.findall(e.text):
+            if int(lo) <= wanted <= int(hi or lo):
+                section = e
+    return (section.start, section.end) if section else None
+
+
+def decision_numbers(ids: list[str]) -> list[tuple[int, bool]]:
+    """`(number, from_range)` of `D-1479`, `1479` and ranges `D-1760..D-1769` / `1760..1769`."""
+    out: list[tuple[int, bool]] = []
+    for text in ids:
+        lo, dots, hi = text.partition("..")
+        first = decision_number(lo)
+        last = decision_number(hi) if dots else first
+        if not first <= last <= first + MAX_DECISION_RANGE:
+            sys.exit(f"ctx: bad decision range: {text} (at most {MAX_DECISION_RANGE + 1} ids, ascending)")
+        out += [(n, bool(dots)) for n in range(first, last + 1)]
+    return out
+
+
+LIST_ITEM = re.compile(r"^(?:[-*]|\d+\.)\s")
+MAX_OVERVIEW = 300
+
+
+def list_items(lines: list[str], start: int, end: int) -> list[Entry]:
+    """Top-level list items (`- `, `* `, `N. ` at column 0, outside fences) of lines `start..end`; an item runs
+    over the indented lines after it."""
+    out: list[Entry] = []
+    current: Entry | None = None
+    fence = ""
+    for n in range(start, end + 1):
+        line = lines[n - 1]
+        if not line.strip():
+            continue
+        indented = line[0].isspace()
+        is_fence = bool(FENCE.match(line))
+        fence = next_fence(line, fence)
+        if is_fence or fence:
+            if indented and current:
+                current.end = n
+            elif not indented and is_fence:
+                current = None  # a fence at column 0 ends the item
+        elif not indented and LIST_ITEM.match(line):
+            current = Entry(n, 0, line, "")
+            out.append(current)
+        elif indented and current:
+            current.end = n
+        elif not indented:
+            current = None
+    return out
+
+
+def print_overview(lines: list[str], sections: list[Entry], start: int, end: int, args: argparse.Namespace) -> int:
+    """`./x doc --items`: the list items of lines `start..end` under their headings; `--lead N`: each heading
+    (whole file: down to `--depth`) with its first N non-blank lines."""
+    heads = [s for s in sections if start <= s.start <= end and (args.items or args.query or s.depth <= args.depth)]
+    rows: list[Entry] = []
+    first = heads[0].start if heads else end + 1
+    if args.items:
+        rows += list_items(lines, start, first - 1)
+    for k, s in enumerate(heads):
+        body_end = heads[k + 1].start - 1 if k + 1 < len(heads) else end
+        if args.items:
+            items = list_items(lines, s.start + 1, body_end)
+            for item in items:
+                item.depth = s.depth + 1
+            rows += ([s] if items else []) + items
+        else:
+            body = [n for n in range(s.start + 1, body_end + 1) if lines[n - 1].strip()][: args.lead]
+            rows += [s] + [Entry(n, s.depth + 1, lines[n - 1], "") for n in body]
+    for e in rows[:MAX_OVERVIEW]:
+        print(f"{e.start}-{e.end}\t{'  ' * e.depth}{shorten(e.text)}")
+    if len(rows) > MAX_OVERVIEW:
+        print(f"({len(rows) - MAX_OVERVIEW} more rows: pass a heading to narrow)")
+    return 0 if rows else 1
+
+
+def cmd_doc(args: argparse.Namespace) -> int:
+    path = resolve(args.file)
+    lines = read_lines(path)
+    sections = md_entries(lines)
+    rel = os.path.relpath(path, ROOT)
+    overview = args.items or args.lead is not None
+    if not args.query:
+        print(f"== {rel} ({len(lines)} lines)")
+        if overview:
+            return print_overview(lines, sections, 1, len(lines), args)
+        print_entries([e for e in sections if e.depth <= args.depth])
+        return 0
+    query = " ".join(args.query).lower()
+    hits = [e for e in sections if query in e.name.lower()]
+    exact = [e for e in hits if e.name.lower() == query or e.name.lower().startswith(query + " ")]
+    hits = exact or hits
+    if not hits:
+        print(f"no heading in {rel} contains `{query}` (./x doc {args.file} lists the headings)")
+        return 1
+    if len(hits) > 1:
+        print(f"{len(hits)} headings match; pass a longer query:")
+        print_entries(hits, limit=40)
+        return 0
+    e = hits[0]
+    if overview:
+        print(f"== {rel}:{e.start}-{e.end}")
+        return print_overview(lines, sections, e.start, e.end, args)
+    print_range(path, lines, e.start, e.end, args.lines)
+    inner = [s for s in sections if e.start < s.start <= e.end]
+    if e.end - e.start + 1 > args.lines and inner:
+        print("subsections:")
+        print_entries(inner, limit=60)
+    return 0
+
+
+ITEM = re.compile(r"^(?P<indent>\s*)- \[(?P<mark>[ x~])\] ?(?P<text>.*)$")
+MAX_ITEM_LINES = 4
+
+
+def checklist_path(name: str) -> str:
+    """A checklist by path, or by a fragment of its file name (`11c` -> docs/checklists/phase11c-defer.md)."""
+    if os.path.isfile(name) or os.path.isfile(os.path.join(ROOT, name)):
+        return resolve(name)
+    folder = os.path.join(ROOT, "docs", "checklists")
+    found = sorted(n for n in os.listdir(folder) if name in n)
+    exact = [n for n in found if n in (name + ".md", f"phase{name}.md") or n.startswith(f"phase{name}-")]
+    found = exact or found
+    if len(found) != 1:
+        sys.exit(f"ctx: `{name}` names {len(found)} checklists" + (": " + " ".join(found[:12]) if found else ""))
+    return os.path.join(folder, found[0])
+
+
+def cmd_todo(args: argparse.Namespace) -> int:
+    """The open items of a checklist (not the ticked ones); no argument: every checklist with open items."""
+    folder = os.path.join(ROOT, "docs", "checklists")
+    if not args.file:
+        for name in sorted(os.listdir(folder)):
+            marks = [m.group("mark") for line in read_lines(os.path.join(folder, name)) if (m := ITEM.match(line))]
+            if any(mark != "x" for mark in marks):
+                print(f"{marks.count('x'):4} done {len(marks) - marks.count('x'):4} open  docs/checklists/{name}")
+        return 0
+    path = checklist_path(args.file)
+    lines = read_lines(path)
+    headings = md_entries(lines)
+    marks = [m.group("mark") for line in lines if (m := ITEM.match(line))]
+    print(f"== {os.path.relpath(path, ROOT)}: {marks.count('x')} done, {len(marks) - marks.count('x')} open")
+    pat = re.compile(args.k, re.IGNORECASE) if args.k else None
+    last_heading = None
+    for i, line in enumerate(lines):
+        m = ITEM.match(line)
+        if not m or (m.group("mark") == "x" and not args.all):
+            continue
+        body = [line]
+        for nxt in lines[i + 1:]:
+            if not nxt.strip() or ITEM.match(nxt) or MD_HEADING.match(nxt):
+                break
+            body.append(nxt)
+        if pat and not pat.search("\n".join(body)):
+            continue
+        heading = next((h for h in reversed(headings) if h.start <= i + 1), None)
+        if heading is not None and heading is not last_heading:
+            print(shorten(heading.text))
+            last_heading = heading
+        print(f"{i + 1}\t{shorten(body[0])}")
+        for extra in body[1:MAX_ITEM_LINES]:
+            print(f"\t{shorten(extra)}")
+        if len(body) > MAX_ITEM_LINES:
+            print(f"\t({len(body) - MAX_ITEM_LINES} more lines: read {i + 1 + MAX_ITEM_LINES}-{i + len(body)})")
+    return 0
+
+
+def add_d(sub) -> None:
+    d = sub.add_parser("d", help="print decisions by number or range (D-1479 1953 1760..1769), or -k to search titles; "
+                       "more than 3 ids print title, 3 lines and line range")
+    d.add_argument("ids", nargs="*")
+    d.add_argument("-k", metavar="PATTERN")
+    d.add_argument("-n", "--lines", type=int, default=None, help="full text, at most N lines per entry (default 40, then the line range to read)")
+    d.set_defaults(run=cmd_d)
+
+
+def add_doc(sub) -> None:
+    c = sub.add_parser("doc", help="one section of a Markdown file by heading text; no query lists the headings")
+    c.add_argument("file", help="a path, or a docs/ name: spec, internals, std, backlog, ...")
+    c.add_argument("query", nargs="*")
+    c.add_argument("-n", "--lines", type=int, default=MAX_SECTION)
+    c.add_argument("--depth", type=int, default=2, help="heading levels listed without a query (default 3 levels)")
+    c.add_argument("--items", action="store_true",
+                   help="one line per top-level list item (start-end, first line) under its heading, for the section or file")
+    c.add_argument("--lead", type=int, metavar="N", help="each heading with its first N non-blank lines")
+    c.set_defaults(run=cmd_doc)
+
+
+def add_todo(sub) -> None:
+    t = sub.add_parser("todo", help="open items of a checklist; no argument lists checklists with open items")
+    t.add_argument("file", nargs="?", help="a path or a fragment of the file name: 11c, phase12a")
+    t.add_argument("-k", metavar="PATTERN")
+    t.add_argument("--all", action="store_true", help="ticked items too")
+    t.set_defaults(run=cmd_todo)
+
+
+def validate(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.cmd == "doc" and args.items and args.lead is not None:
+        p.error("doc: --items and --lead are exclusive")
+    if args.cmd == "doc" and args.lead is not None and args.lead < 0:
+        p.error("doc: --lead needs N >= 0")
+    if args.cmd == "d" and not args.ids and not args.k:
+        p.error("d needs decision numbers or -k PATTERN")
+
+
+ADDERS = {"d": add_d, "doc": add_doc, "todo": add_todo}
+
+
+def main(cmd: str, argv: list[str]) -> int:
+    return dispatch(cmd, argv, ADDERS, validate)

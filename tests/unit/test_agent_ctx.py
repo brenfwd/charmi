@@ -1,21 +1,42 @@
-"""./x map | outline | sym | d | doc | q | why (.agents/skills/charmi-nav/scripts/ctx.py): the output stays small
+"""./x map | outline | sym | d | doc | q | why (tools/xcli): the output stays small
 and names the right line ranges."""
 
 import contextlib
-import importlib.util
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPT = os.path.join(ROOT, ".agents", "skills", "charmi-nav", "scripts", "ctx.py")
 
-spec = importlib.util.spec_from_file_location("agent_ctx", SCRIPT)
-ctx = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ctx)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from xcli import common, docs, nav, run as xrun  # noqa: E402
+from xcli.__main__ import main as xmain  # noqa: E402
+
+MODULES = (common, nav, docs, xrun)
+
+
+class Ctx:
+    """The split ./x modules as one namespace: attributes are found in any of them, ROOT is set in all."""
+
+    main = staticmethod(xmain)
+
+    def __getattr__(self, name):
+        for module in MODULES:
+            if hasattr(module, name):
+                return getattr(module, name)
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        for module in MODULES:
+            if hasattr(module, name):
+                setattr(module, name, value)
+
+
+ctx = Ctx()
 
 SOURCE = """\
 // demo: a file for the outline test.
