@@ -5,6 +5,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -188,6 +189,125 @@ class CtxTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             ctx.print_failures([f"FAIL test_{i}" for i in range(50)] + ["error: other"], 5, "log")
         self.assertEqual(out.getvalue(), "1\tFAIL test_0\n51\terror: other\n")
+
+    def git(self, *argv):
+        subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True,
+                       capture_output=True)
+
+    def commit_all(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def set_env(self, name, value):
+        old = os.environ.get(name)
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+        self.addCleanup(lambda: os.environ.pop(name, None) if old is None else os.environ.__setitem__(name, old))
+
+    def test_q_logs_go_to_the_repository_root_from_any_directory(self):
+        self.set_env("CHARMI_Q_DIR", None)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(os.path.join(self.root, "src"))
+        self.assertEqual(os.path.realpath(ctx.q_log_dir()), os.path.realpath(os.path.join(self.root, "build", "q")))
+
+    def test_q_prints_the_first_failure_block(self):
+        log = ["noise"] * 50 + ["=" * 70, "FAIL: test_a (m.T)", "Traceback (most recent call last):",
+                                "  File x, line 1", "AssertionError: 1 != 2", "=" * 70, "FAIL: test_b (m.T)", "later"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ctx.print_log_report(log, 1, "x.log")
+        text = out.getvalue()
+        self.assertIn("-- first failure (line 52)", text)
+        self.assertIn("\n  File x, line 1\n", text)
+        block = text.split("-- first failure")[1].split("-- last")[0]
+        self.assertNotIn("test_b", block)
+
+    def test_q_first_failure_block_for_a_compiler_diagnostic(self):
+        log = ["ok"] * 30 + ["error[E0100]: bad thing", " --> a.charmi:3:4", "  |", "3 | let x", "  |     ^ here"] + ["ok"] * 30
+        self.assertEqual(ctx.failure_block(log, 30, 3), log[30:33])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ctx.print_first_failure(log)
+        self.assertIn("3 | let x", out.getvalue())
+
+    def test_q_last_shows_the_newest_log_and_a_matching_block(self):
+        logs = os.path.join(self.root, "qlogs")
+        os.makedirs(logs)
+        self.set_env("CHARMI_Q_DIR", logs)
+        for name, text in (("1-old.log", "old\n"), ("2-new.log", "a\nneedle here\nafter\n")):
+            with open(os.path.join(logs, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        os.utime(os.path.join(logs, "1-old.log"), (1, 1))
+        code, out = self.run_ctx("q", "--last")
+        self.assertEqual(code, 0)
+        self.assertIn("2-new.log", out)
+        code, out = self.run_ctx("q", "--last", "-k", "NEEDLE")
+        self.assertIn("-- first match (line 2)\nneedle here\nafter", out)
+        code, out = self.run_ctx("q", "--last", "-k", "absent")
+        self.assertEqual(code, 1)
+
+    def test_grep_groups_hits_by_file_with_their_declaration(self):
+        self.write("src/other.charmi", "fn other() i32 {\n    helper(2)\n}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        code, out = self.run_ctx("grep", "helper\\(", "src")
+        self.assertEqual(code, 0)
+        self.assertIn("3 hits in 2 files", out)
+        self.assertIn("[other] ", out)
+        self.assertIn("[helper] ", out)
+        self.assertIn("[helper works] ", out)
+        code, out = self.run_ctx("grep", "nomatchanywhere", "src")
+        self.assertEqual(code, 1)
+
+    def test_grep_caps_hits_and_counts_the_rest(self):
+        self.write("src/many.charmi", "".join(f"fn f{i}() {{\n    marker\n}}\n" for i in range(ctx.MAX_USES + 20)))
+        self.write("src/few.charmi", "fn g() {\n    marker\n}\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+        _, out = self.run_ctx("grep", "marker", "src")
+        self.assertIn(f"{ctx.MAX_USES + 21} hits in 2 files", out)
+        self.assertIn("more in: src/few.charmi (1)", out)
+        self.assertLessEqual(len(out.splitlines()), ctx.MAX_USES + 5)
+
+    def test_changed_lists_files_counts_and_touched_declarations(self):
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = subprocess.run(["git", "-C", self.root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.write("src/demo.charmi", SOURCE.replace("self.x\n", "self.x + 1\n"))
+        self.write("docs/new.md", "# New\n\nbody\n")
+        self.commit_all("edit")
+        code, out = self.run_ctx("changed", base)
+        self.assertEqual(code, 0)
+        self.assertIn("2 files changed since", out)
+        self.assertIn("src/demo.charmi\t+1 -1", out)
+        self.assertIn("  7-9\tpub fn norm(self: &Self) i32 {", out)
+        self.assertNotIn("12-17", out)
+        self.assertIn("docs/new.md\t+3 -0", out)
+        code, out = self.run_ctx("changed", "deadbeef00")
+        self.assertEqual(code, 1)
+        self.assertIn("no base commit", out)
+
+    def test_changed_follows_renames_and_paths_with_spaces(self):
+        self.write("src/old name.charmi", SOURCE)
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = subprocess.run(["git", "-C", self.root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.git("mv", "src/old name.charmi", "src/new name.charmi")
+        self.write("src/new name.charmi", SOURCE.replace("a > 0", "a > 1"))
+        self.commit_all("rename")
+        _, out = self.run_ctx("changed", base)
+        self.assertIn("src/new name.charmi\t+21 -0", out)
+        self.assertIn("12-17\tfn helper(a: i32) i32 {", out)
+
+    def test_q_first_failure_prefers_a_test_header_over_an_earlier_traceback(self):
+        log = ["ok"] * 45 + ["Traceback (most recent call last):", "x"] + ["ok"] * 5 + ["FAIL: test_real (m.T)", "boom"] + ["ok"] * 20
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ctx.print_first_failure(log)
+        self.assertIn("(line 53)\nFAIL: test_real", out.getvalue())
 
 
 if __name__ == "__main__":

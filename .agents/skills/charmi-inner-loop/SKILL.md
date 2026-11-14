@@ -24,8 +24,14 @@ Cost of an agent = turns x context size. Keep both down: quiet commands, few rou
 `./x q <subcommand...>` (or `./x q -- <any command>`) runs the command inside the memory-capped `charmi.slice`,
 writes the full output to `build/q/<time>-<label>.log`, and prints only: exit status, line count, the log path,
 the distinct failure lines (with line numbers) and the last 12 lines. Output of 40 lines or fewer is printed whole.
-Then read just the part of the log you need (`grep -n`, or the read tool with offset/limit). Never re-run a command
-to see another part of its output.
+On a failure it also prints the first failure's block (~25 lines: the traceback after the first `ERROR:`/`FAIL:`, or
+the first `error[...]` diagnostic). Logs always go to the repository root's `build/q`, from any directory.
+`./x q --last [-k PATTERN]` shows the newest log (or the block at its first line matching PATTERN) without running
+anything. `./x q` is for builds and tests, not for wrapping `grep`, `git` or `sh`; it already truncates and prints the
+log path, so never pipe it through `tail` or `grep`. Read more of a log with the read tool (offset/limit). Never
+re-run a command to see another part of its output.
+Tests: `./x q test test_foo` finds `tests/*/test_foo.py` (an error when none or several match); with `-k` a module
+goes to unittest (`./x q test tests.charmc.test_x -k name`), `-k` alone filters the corpus.
 
 A probe is one call, with no scratch directory, `systemd-run` or `timeout` to spell out:
 

@@ -204,6 +204,23 @@ class XTestArgsTests(unittest.TestCase):
         self.assertEqual(self.route("-k", "foo"), "run_tests -k foo")
         self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
 
+    def test_bare_module_names_resolve_to_their_package(self) -> None:
+        self.assertEqual(self.route("test_agent_ctx", "test_remote_cache"),
+                         "unittest tests.unit.test_agent_ctx tests.charmc.test_remote_cache")
+        self.assertEqual(self.route("test_remote_cache.py", "-k", "fuzz_seed"),
+                         "unittest tests.charmc.test_remote_cache -k 'fuzz_seed'")
+
+    def test_unknown_bare_module_is_an_error(self) -> None:
+        env = dict(os.environ, CHARMI_X_NO_SLICE="1", CHARMI_X_DRY_RUN="1")
+        p = subprocess.run([os.path.join(ROOT, "x"), "test", "test_no_such_module"], env=env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("no module tests/*/test_no_such_module.py", p.stderr)
+
+    def test_dotted_module_with_k_goes_to_unittest(self) -> None:
+        self.assertEqual(self.route("tests.charmc.test_remote_cache", "-k", "fuzz_seed"),
+                         "unittest tests.charmc.test_remote_cache -k 'fuzz_seed'")
+
 
 class ScopeHelperTests(unittest.TestCase):
     """B5: one charmi_scope helper that falls back when systemd-run cannot start a scope."""

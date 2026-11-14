@@ -50,7 +50,7 @@ class XWrapperTests(unittest.TestCase):
         x_bin = os.path.join(ROOT, "x")
         p = subprocess.run([x_bin, "--help"], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
-        for subcmd in ("check", "dev", "fmt", "test", "preflight", "seed-step", "gate", "land", "queue", "clean-wave", "doctor"):
+        for subcmd in ("check", "dev", "fmt", "test", "preflight", "seed-step", "gate", "land", "queue", "clean-wave", "doctor", "grep", "changed"):
             self.assertIn(f"./x {subcmd}", p.stdout)
 
         env = dict(os.environ, CHARMI_X_NO_SLICE="1")

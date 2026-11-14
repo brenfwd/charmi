@@ -44,6 +44,8 @@ Small-output navigation for agents (.agents/skills/charmi-nav):
   ./x try [run|check|test] [FILE]  Compile and run a small program (FILE or stdin), time-limited, output capped
   ./x d D-1479 [...] | -k PAT  Print decisions by number, or search decision titles
   ./x doc NAME [heading...]    One section of docs/NAME.md (spec, internals, std, ...); no heading lists them
+  ./x grep REGEX [paths...]    Regex search grouped by file, each hit with its declaration, capped at ~60 hits
+  ./x changed [BASE]           Files changed since BASE (default: merge-base with origin/master): +/- and declarations
   ./x q [-t SECS] <cmd...>     Run an ./x subcommand (or `-- command`) with output in build/q/*.log;
                                print only exit status, failure lines and the tail
   ./x why [LANE|LOGDIR]        Why a gate failed: verdict, failed stages, distinct failure lines
@@ -122,8 +124,29 @@ ensure_test_charmc() {
     export CHARMC
 }
 
+# `test_foo` -> `tests.unit.test_foo` (the one tests/*/test_foo.py); an error on none or several.
+resolve_test_module() {
+    found=""
+    count=0
+    for f in "$ROOT"/tests/*/"$1".py; do
+        [ -f "$f" ] || continue
+        found="$found $(basename "$(dirname "$f")")"
+        count=$((count + 1))
+    done
+    if [ "$count" -eq 1 ]; then
+        echo "tests.${found# }.$1"
+        return 0
+    fi
+    if [ "$count" -eq 0 ]; then
+        echo "x test: no module tests/*/$1.py (a corpus filter is -k PATTERN)" >&2
+    else
+        echo "x test: $1 is ambiguous; name one of:$(for d in $found; do printf ' tests.%s.%s' "$d" "$1"; done)" >&2
+    fi
+    return 1
+}
+
 case "$cmd" in
-    map|outline|sym|uses|d|doc|todo|st|try|q|why)
+    map|outline|sym|uses|d|doc|todo|st|try|q|why|grep|changed)
         exec python3 -I "$ROOT/.agents/skills/charmi-nav/scripts/ctx.py" "$cmd" "$@"
         ;;
     doctor)
@@ -237,6 +260,14 @@ case "$cmd" in
                     ;;
                 tests.*)
                     mod_args="$mod_args $a"
+                    ;;
+                test_*)
+                    name=${a%.py}
+                    case "$name" in
+                        */*|*.*) all_unittest=0; break ;;
+                    esac
+                    m=$(resolve_test_module "$name") || exit 2
+                    mod_args="$mod_args $m"
                     ;;
                 *)
                     all_unittest=0
