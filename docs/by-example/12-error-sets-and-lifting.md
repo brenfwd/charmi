@@ -85,5 +85,8 @@ http: not a number
   function from its payload to the enum.
 - In `!T`, each `error.Name` adds a variant. The set is named `port.Error`, and `match` on it is checked for
   every variant.
+- A closure's `!T` set takes the errors of its body, so `match e` on a set that took `io.IoError` must list all of
+  its variants. Name the ones you handle and end with `_ =>` for everything else: `Err(.Closed) => retry(),
+  Err(_) => give_up()`.
 
 Previous: [Errors](11-errors.md) | [Index](README.md) | Next: [Guards and let-else](13-guards-and-let-else.md)

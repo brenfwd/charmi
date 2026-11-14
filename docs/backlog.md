@@ -283,40 +283,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
   closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
   result standing for `_`.
-- **Closure-bound diagnostics (D-2690 review, 2026-11-14).**  (1) A closure literal given for the bound itself
-  (`apply(fn .., 3)` with one argument too many) gets type_arg's "`F` is `comptime F: type`: pass a type" help, plus
-  C008 / T064; say "`F` is a closure bound: leave it out".  (2) A written result that differs from the bound reports
-  the T001 bound mismatch and a T001 in the body.  (3) A second `g: F` closure gets T064 after the T001 (each closure
-  is its own type).  (4) A result mismatch with an inferred result could note "from the bound `F: fn(&u32) bool`".
-  (5) An arity mismatch is one T064 per parameter (D-1831's shape): one error on the closure would read better.
-- **11x review friction (2026-11-11), deferred.**  (1) A left-out result with no expected type is `void` and a
-  non-void tail is dropped silently (`let c = fn (x: i32) { x }`): infer `R` from the tail, or a note at the use's
-  T001 (a declared `fn g(x: i32) void { x }` is accepted too, so a wider rule).  (2) In an `if` / `while` head `fn (`
-  is a type: a closure there gives N001 / S001 instead of "wrap it in parentheses".  (3) S001 at `name:` when the `{` of
-  `fn (x: i32) i32` is on the next line or the `)` is missing says nothing about the closure rule.  (4) An arity
-  mismatch is one T064 per untyped parameter; one error naming both arities would read better.  (5) `&i32 > 0` (a
-  reference against an integer constant) has no dereference help yet.  (6) T001 for a body against an inferred
-  result type has no note naming the expected `fn` type it came from.  (7) `if c { fn (x) {..} } else { fn (x) {..} }`
-  with no expected type cascades into a T001 between two closure types.
-- **11x unit 3 review friction (2026-11-11), deferred.**  (1) The D-1832 T001 ("the closure can fail with `Bad`, which
-  the expected error type `MyError` does not have") labels only the closure's `!T`; a secondary label at each
-  `error.Bad` / `Err(..)` / `?` that added a missing variant needs the set's sources kept per variant (they are
-  flattened at resolution).  (2) `match e` on a closure set that took `io.IoError` lists all its variants; llm.md could
-  show the `_ =>` arm for the "everything else" case.
-- **11x unit 2 review friction (2026-11-11), deferred.**  (1) T065 for a `&T` parameter given `3` says "`&T`, but this
-  argument is `i32`": the `i32` is the defaulted literal; say "a literal has no reference" and suggest `&x`.  (2) The T065
-  wording calls a named constant (`const N = 3`) a literal; a constant is a value with a type of its own (`comptime_int`),
-  and the help should say "give it a type: `const N: u32 = 3`".  (3) A `fn(T) R` parameter is not a source of `T`
-  (`apply(x, f)` with a typed closure still needs `T`).  (4) When only some comptime arguments are given the T002 help
-  names the missing parameter but not which of the given ones was meant for which parameter.
-- **11x unit 4 review friction (2026-11-11), deferred.**  (1) D-1832's T001 names the missing errors bare (`Closed`,
-  `BadId(u8)`); `IoError.Closed` would say where each came from, but the set keeps no per-variant source (unit 3 (1)).
-  (2) T055 "`@from` needs a source type here" always suggests `@from(AllocError)`; an error enum of the file would read
-  better (11f).  (3) After a malformed `@from` (T055), the closure's T001 also suggests "mark a variant with `@from(..)`":
-  suppress it for a source whose `@from` was refused.  (4) `return Err(.Typo)` in a `!T` closure gets the generic help:
-  no did-you-mean against `E`'s variants.  (5) Signature help guesses whether a call leaves out its comptime type
-  arguments from the first argument's text (`&x`, a literal, a local); a call or a field access as the first argument
-  keeps `comptime T: type` highlighted until sema's view of the call is read instead.
+
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
 - **`mem.dispose(T, x)` on `?T`** (11r checklist item 1): not added in unit 2 (D-1776); `o.consume(fn (x) {
