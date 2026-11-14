@@ -25,6 +25,9 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "p = ({}, {}), squared length {}", p.x, p.y, p.len_sq())?
     let Point { x, y } = p  // destructure
     io.println(&mut out, "x = {}, y = {}", x, y)?
+    let Point { y: py, .. } = &mut p  // through a reference: `py` is a `&mut i32`
+    *py = 0
+    io.println(&mut out, "p.y is now {}", p.y)?
     let o = Point.ORIGIN
     io.println(&mut out, "origin: ({}, {})", o.x, o.y)?
     Ok()
@@ -35,6 +38,7 @@ pub fn main(env: Env) !void {
 $ charmi run 05-structs.charmi
 p = (5, -4), squared length 41
 x = 5, y = -4
+p.y is now 0
 origin: (0, 0)
 ```
 
@@ -43,6 +47,8 @@ origin: (0, 0)
   [Linear types](18-linear-types-and-defer.md)) other modules can read `pub` fields but not write them; `pub mut`
   lets them write.
 - Each file is a module. `import std.io` brings a module in; `import std.str.Str` brings one item in.
+- `let Point { y: py, .. } = &mut p` destructures through a reference: each part is bound `&mut` (or `&` through a
+  `&`), as in a `match` arm, and the struct stays borrowed while they are used.
 - `Self { x, y }` is shorthand for `Self { x: x, y: y }`.
 - Structs have no `==`. Compare fields, or write an `eql` method.
 
