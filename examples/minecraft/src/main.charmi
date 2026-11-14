@@ -31,18 +31,17 @@ import mc.net.server.Config
 import mc.world
 import mc.world.anvil
 import std.cli
+import std.collections.List
 import std.fiber.Inbox
 import std.fiber.InboxSender
 import std.io
-import std.mem
 import std.net
 import std.os.signal
 import std.os.signal.Signal
 import std.process
-import std.str.Str
+import std.str
 import std.str.String
 import std.str.fmt
-import std.sync.Atomic
 import std.sync.Channel
 import std.sync.Sender
 import std.thread
@@ -75,38 +74,24 @@ fn parse_args(env: &Env) Config {
 // The console: each line to the net thread; `stop` and the end of the
 // input go to the tick thread as `Stop` and end it.
 fn console(env: &Env, tx: InboxSender(ToNet), tick: Sender(ToTick)) void {
-    var input = env.stdin()
-    var line = String.init(env.allocator())
-    var buf: [512]u8 = [0u8] ** 512
+    var stdin = env.stdin()
+    var input = io.BufReader(io.Stdin, 512).init(&mut stdin)
     loop {
-        let n = match input.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(io.IoError.Interrupted) => continue,
-            Err(_) => break,
+        var bytes = List(u8).init(env.allocator())
+        let Ok(true) = input.read_line(&mut bytes) else {
+            bytes.deinit()
+            break
         }
-        var i: usize = 0
-        while i < n and i < 512 {
-            let b = buf[i]
-            i += 1
-            if b != 10 {
-                if line.len() < 4096 { let _ = line.push_char(b as u32) }
-                continue
-            }
-            let is_stop = trim(line.as_bytes()) == "stop"
-            if is_stop {
-                let out = env.stdout()
-                let _ = out.print("Stopping the server\n")
-                line.deinit()
-                send_stop(&tick)
-                return
-            }
-            let next = String.init(env.allocator())
-            let full = mem.replace(&mut line, next)
-            let _ = tx.send(ToNet.Line(full)).or_dispose()
+        if str.trim(bytes.as_slice()) == "stop" {
+            bytes.deinit()
+            let _ = env.stdout().print("Stopping the server\n")
+            break
+        }
+        match String.from_list(bytes) {
+            Ok(line) => { let _ = tx.send(ToNet.Line(line)).or_dispose() },
+            Err((_, bytes)) => bytes.deinit(),     // not UTF-8: no command
         }
     }
-    line.deinit()
     send_stop(&tick)
 }
 
@@ -130,24 +115,6 @@ fn stop_on_signal(env: &Env, signals: &Inbox(Signal), tick: Sender(ToTick)) bool
     true
 }
 
-// What crosses to the net thread must be `Send` (decisions D-415).
-comptime {
-    comptime if not ToNet.send {
-        @compile_error("main: ToNet must be Send: it crosses to the net thread")
-    }
-    comptime if not ToTick.send {
-        @compile_error("main: ToTick must be Send: it crosses to the tick thread")
-    }
-}
-
-fn trim(s: []u8) []u8 {
-    var b = s.len
-    while b > 0 and (s[b - 1] == 13 or s[b - 1] == 32) { b -= 1 }
-    var a: usize = 0
-    while a < b and a < s.len and s[a] == 32 { a += 1 }
-    if a <= b and b <= s.len { s[a..b] } else { "" }
-}
-
 fn bind(env: &Env, cfg: &Config) !net.TcpListener {
     let ip = net.Ipv4Addr.parse(cfg.bind) ?? return Err(error.BadBindAddress)
     net.TcpListener.bind_addr(env.net(), net.SocketAddr.new_v4(ip, cfg.port))
@@ -157,72 +124,44 @@ pub fn main(env: Env) !void {
     defer env.finish()
     let cfg = parse_args(&env)
     var signals = Inbox(Signal).init(env.allocator(), signal.DEFAULT_CAP)?
-    errdefer signals.deinit()
+    defer signals.deinit()
     let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate, .Hangup])?
     errdefer listening.stop()
     let listener = bind(&env, &cfg)?
+    errdefer listener.close()          // disarmed once the net thread takes it
     var out = env.stdout()
     if listener.local_addr() is Ok(a) {
         let _ = io.println(&mut out, "listening on {}", a)
     }
-    var inbox = match Inbox(ToNet).init(env.allocator(), msg.CHANNEL_CAP) {
-        Ok(i) => i,
-        Err(e) => {
-            listener.close()
-            return Err(e)
-        },
-    }
-    errdefer inbox.deinit()
-    var ticks = match Channel(ToTick).init(env.allocator(), msg.CHANNEL_CAP) {
-        Ok(c) => c,
-        Err(e) => {
-            listener.close()
-            return Err(e)
-        },
-    }
-    errdefer ticks.deinit()
-    let rx = match inbox.receiver() {
-        Some(r) => r,
-        None => {
-            listener.close()
-            return Err(error.NoReceiver)
-        },
-    }
-    let trx = match ticks.receiver() {
-        Some(r) => r,
-        None => {
-            rx.close()
-            listener.close()
-            return Err(error.NoReceiver)
-        },
-    }
-    let stop = Atomic(bool).init(false)
-    let opened = Atomic(u64).init(0)
-    let disconnected = Atomic(u64).init(0)
-    let online = Atomic(u32).init(0)
-    let counters = Counters { opened: &opened, disconnected: &disconnected }
-    var sc = thread.Scope.init(env.allocator())
+    var inbox = Inbox(ToNet).init(env.allocator(), msg.CHANNEL_CAP)?
+    defer inbox.deinit()
+    // Messages still queued at the end (a fiber's `Left` after the tick
+    // thread stopped) are dropped with their payloads.
+    var ticks = Channel(ToTick).init(env.allocator(), msg.CHANNEL_CAP)?
+    defer ticks.deinit()
+    let rx = inbox.receiver() ?? return Err(error.NoReceiver)
+    errdefer rx.close()
+    let trx = ticks.receiver() ?? return Err(error.NoReceiver)
+    let state = server.State.init()
+    defer state.deinit()
     let tx = inbox.sender()
     let ttx = ticks.sender()
-    let e = &env
-    let console_h = sc.spawn(CONSOLE_STACK, fn |e, tx, ttx| () void { console(e, tx, ttx) })
-    let sg = &signals
-    let signal_h = sc.spawn(SIGNAL_STACK, fn |e, sg, ttx| () bool { stop_on_signal(e, sg, ttx) })
-    let c = &cfg
-    let st = &stop
-    let on = &online
-    let net_h = sc.spawn(NET_STACK, fn |
-        e,
-        c,
-        listener,
-        rx,
-        tx,
-        st,
-        counters,
-        on,
-        ttx,
-    | () server.NetError!void {
-        server.run(e, c, listener, rx, tx, st, counters, on, ttx)
+    var sc = thread.Scope.init(env.allocator())
+    defer sc.close()
+    let console_t = sc.spawn_or_defer(CONSOLE_STACK, fn |&env, tx, ttx| () void {
+        console(&env, tx, ttx)
+    })
+    let signal_t = sc.spawn_or_defer(SIGNAL_STACK, fn |&env, &signals, ttx| () bool {
+        stop_on_signal(&env, &signals, ttx)
+    })
+    let shared = server.Shared {
+        stop: &state.stop,
+        counters: Counters { opened: &state.opened, disconnected: &state.disconnected },
+        online: &state.online,
+    }
+    let start = server.Start { listener, shared, rx, tx, tick: ttx }
+    let net_t = sc.spawn_or_defer(NET_STACK, fn |&env, &cfg, start| () server.NetError!void {
+        server.run(&env, &cfg, start)
     })
     let settings = tick.Settings {
         view_distance: cfg.view_distance,
@@ -230,69 +169,54 @@ pub fn main(env: Env) !void {
         max_players: cfg.max_players,
         autosave_ticks: cfg.autosave_ticks,
     }
-    let tick_h = sc.spawn(TICK_STACK, fn |e, c, settings, trx, tx| () (
+    let tick_t = sc.spawn_or_defer(TICK_STACK, fn |&env, &cfg, settings, trx, tx| () (
         tick.Stats,
         world.WorldStats,
     ) {
-        let disk = anvil.Disk { fs: e.fs(), out: e.stdout() }
-        tick.run(e.allocator(), e.clock(), e.random(), settings, trx, tx, Some(disk), c.world)
+        let disk = anvil.Disk { fs: env.fs(), out: env.stdout() }
+        tick.run(
+            env.allocator(),
+            env.clock(),
+            env.random(),
+            settings,
+            trx,
+            tx,
+            Some(disk),
+            cfg.world,
+        )
     })
-    let r = match net_h {
-        Ok(h) => h.join(),
-        Err((_, var f)) => f(),
-    }
-    if r is Err(err) {
-        var errout = env.stderr()
+    if net_t.join() is Err(err) {
         let what: []u8 = match err {
             server.NetError.Init => "the net thread could not start (or stopped on a fatal error)",
             server.NetError.Accept(_) => "accepting connections failed",
             server.NetError.OutOfMemory => "out of memory",
         }
-        let _ = io.println(&mut errout, "error: {}", what)
+        let _ = io.println(&mut env.stderr(), "error: {}", what)
         // The tick thread saves the world first (its stop path, with
         // nobody left to kick, decisions D-420); the console thread
         // may be blocked in `read`: not joined.
         send_stop(&ttx)
-        match tick_h {
-            Ok(h) => { let _ = h.join() },
-            Err((_, var f)) => { let _ = f() },
-        }
+        let _ = tick_t.join()
         process.exit(1)
     }
-    let (stats, ws) = match tick_h {
-        Ok(h) => h.join(),
-        Err((_, var f)) => f(),
-    }
+    let (stats, ws) = tick_t.join()
     // The signal thread returns: `true` when a signal stopped the server,
     // `false` once the inbox is sealed.
     listening.stop()
     signals.seal()
-    let by_signal = match signal_h {
-        Ok(h) => h.join(),
-        Err((_, var f)) => f(),
-    }
-    if by_signal {
+    let counts = (state.opened.load(.Acquire), state.disconnected.load(.Acquire))
+    if signal_t.join() {
         // The console thread may be blocked in `read`: not joined, as on
         // the fatal path (decisions D-2643).
-        let _ = report(&mut out, stats, ws, opened.load(.Acquire), disconnected.load(.Acquire))
+        let _ = report(&mut out, stats, ws, counts)
         process.exit(0)
     }
-    if console_h is Ok(h) {
-        h.join()
-    }
-    sc.close()
-    inbox.deinit()
-    signals.deinit()
-    // Messages still queued (a fiber's `Left` after the tick thread
-    // stopped) are dropped with their payloads.
-    ticks.deinit()
-    stop.deinit()
-    online.deinit()
-    report(&mut out, stats, ws, opened.into_inner(), disconnected.into_inner())
+    console_t.join()
+    report(&mut out, stats, ws, counts)
 }
 
 // The counters, the connection counts last (tests read that line).
-fn report(out: &mut io.Stdout, stats: tick.Stats, ws: world.WorldStats, no: u64, nd: u64) !void {
+fn report(out: &mut io.Stdout, stats: tick.Stats, ws: world.WorldStats, conns: (u64, u64)) !void {
     fmt(
         "ticks: {} (overruns {}, batches handed back {}), players joined {}, broadcasts {}, chunks shared {}\n",
         stats.ticks,
@@ -311,6 +235,6 @@ fn report(out: &mut io.Stdout, stats: tick.Stats, ws: world.WorldStats, no: u64,
         ws.failed,
         stats.saves,
     ).write_to(out)?
-    io.println(out, "connections: opened {}, disconnected {}", no, nd)?
+    io.println(out, "connections: opened {}, disconnected {}", conns.0, conns.1)?
     Ok()
 }

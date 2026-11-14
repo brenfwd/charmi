@@ -98,6 +98,7 @@ import std.process.Spawner
 import std.str.Str
 import std.str.String
 import std.str.fmt
+import std.str.trim
 import std.sync.Atomic
 import std.sync.Mutex
 import std.sync.Sender
@@ -218,6 +219,43 @@ pub const Ctx = struct {
     pub tick: Sender(ToTick),
 }
 
+/// The flags and counters `main` owns and shares with the net thread: the
+/// stop flag, the connection counters (`connections: opened N,
+/// disconnected N` at exit) and the players online.  Threads get a
+/// `Shared` of its fields' borrows: a linear struct is not `Sync` (spec
+/// 7.4), and a method's view would borrow all of it.
+pub const State = linear struct {
+    pub stop: Atomic(bool),
+    pub opened: Atomic(u64),
+    pub disconnected: Atomic(u64),
+    pub online: Atomic(u32),
+
+    pub fn init() State {
+        State {
+            stop: Atomic(bool).init(false),
+            opened: Atomic(u64).init(0),
+            disconnected: Atomic(u64).init(0),
+            online: Atomic(u32).init(0),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let State { stop, opened, disconnected, online } = self
+        stop.deinit()
+        opened.deinit()
+        disconnected.deinit()
+        online.deinit()
+    }
+}
+
+/// The borrows of a `State`'s fields the net thread is given (a free view,
+/// `Send`: each field is `Sync`).
+pub const Shared = struct {
+    pub stop: &Atomic(bool),
+    pub counters: Counters,
+    pub online: &Atomic(u32),
+}
+
 /// What ended the net thread badly.
 pub const NetError = enum {
     /// The scheduler, the listener or the key could not be made.
@@ -229,22 +267,26 @@ pub const NetError = enum {
 
 // -- the net thread ------------------------------------------------------------
 
+/// What `main` hands the net thread: the listener, its view of the shared
+/// state and the ends of the two channels.
+pub const Start = struct {
+    pub listener: net.TcpListener,
+    pub shared: Shared,
+    /// The net thread's inbox (console lines, the tick thread's batches).
+    pub rx: InboxReceiver(ToNet),
+    /// Into the same inbox (each connection's fiber gets a copy).
+    pub tx: InboxSender(ToNet),
+    /// The tick thread's channel.
+    pub tick: Sender(ToTick),
+}
+
 /// Runs the net thread until the router stops it.  It allocates from the
 /// process allocator (thread-safe; covered by `--leak-check`), not a `Gpa`
 /// of its own: a local `Gpa` beside the `InboxSender` into main's inbox is
 /// B003, since a `String` made from it could be sent there (decisions
 /// D-401).
-pub fn run(
-    env: &Env,
-    cfg: &Config,
-    listener: net.TcpListener,
-    rx: InboxReceiver(ToNet),
-    tx: InboxSender(ToNet),
-    stop: &Atomic(bool),
-    counters: Counters,
-    online: &Atomic(u32),
-    tick: Sender(ToTick),
-) NetError!void {
+pub fn run(env: &Env, cfg: &Config, start: Start) NetError!void {
+    let Start { listener, shared, rx, tx, tick } = start
     let alloc = env.allocator()
     defer rx.close()                   // disarmed once the router closure takes `rx`
     var l = Listener.from(listener).or_else_back(fn (back) { back.close() }).ok()
@@ -277,9 +319,9 @@ pub fn run(
     defer kicks.deinit()
     let ctx = Ctx {
         cfg: cfg,
-        stop: stop,
-        counters: counters,
-        online: online,
+        stop: shared.stop,
+        counters: shared.counters,
+        online: shared.online,
         clock: env.clock(),
         alloc: alloc,
         key: key.as_ref(),
@@ -293,20 +335,14 @@ pub fn run(
         tick: tick,
     }
     let net_cap = env.net()
-    let acceptor = s.spawn(ACCEPT_STACK, fn |&mut l, ctx, tx| () NetError!void {
+    let acceptor = s.spawn_or_defer(ACCEPT_STACK, fn |&mut l, ctx, tx| () NetError!void {
         accept_loop(&mut l, ctx, tx)
     })
-    let router = s.spawn(ROUTER_STACK, fn |rx, ctx, net_cap, wake, env| () bool {
+    let router = s.spawn_or_defer(ROUTER_STACK, fn |rx, ctx, net_cap, wake, env| () bool {
         route(rx, ctx, net_cap, wake, env)
     })
-    let ra = match acceptor {
-        Ok(h) => h.join(),
-        Err((_, var f)) => f(),
-    }
-    let fatal = match router {
-        Ok(h) => h.join(),
-        Err((_, var f)) => f(),
-    }
+    let ra = acceptor.join()
+    let fatal = router.join()
     ra?
     if fatal { return Err(NetError.Init) }
     Ok()
@@ -474,14 +510,6 @@ fn command(line: []u8, table: &Map(String, Command), ctx: Ctx, out: &io.Stdout) 
         },
         None => { let _ = out.print("Unknown command (try `help`)\n") },
     }
-}
-
-fn trim(s: []u8) []u8 {
-    var a: usize = 0
-    var b = s.len
-    while a < b and (s[a] == 32 or s[a] == 13) { a += 1 }
-    while b > a and (s[b -% 1] == 32 or s[b -% 1] == 13) { b -= 1 }
-    s.slice(a, b) ?? ""
 }
 
 // -- the acceptor --------------------------------------------------------------
