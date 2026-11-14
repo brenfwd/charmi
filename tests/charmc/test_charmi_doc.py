@@ -197,12 +197,16 @@ class DocTest(unittest.TestCase):
     def test_unresolved_link_warns(self) -> None:
         r = self.charmi("doc")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("warning: unresolved link to `nowhere`", r.stderr)
-        # once per name in a comment, with a path that does not start with `./`
+        self.assertIn("warning[W006]: unresolved link to `nowhere`", r.stderr)
+        # once per name in a comment, at the link's line and column in the comment (the renderer's excerpt)
         self.assertEqual(r.stderr.count("unresolved link to `nowhere`"), 1, r.stderr)
-        self.assertIn("--> src/geo.charmi:", r.stderr)
+        line = next(i for i, t in enumerate(GEO.splitlines(), 1) if "[`nowhere`]" in t)
+        col = GEO.splitlines()[line - 1].index("[`nowhere`]") + 3
+        self.assertIn(f"--> src/geo.charmi:{line}:{col}\n", r.stderr)
         self.assertNotIn("--> ./", r.stderr)
-        self.assertIn("geo.charmi:36", r.stderr)
+        self.assertIn(f"{line} | /// The distance of `a`", r.stderr)
+        self.assertIn(" " * (col - 1) + "^^^^^^^ no item has this name", r.stderr)
+        self.assertIn("= help: name an item as", r.stderr)
         self.assertIn("1 warning", r.stderr)
         self.assertIn("[<code>nowhere</code>]", self.page("m", "geo.html"))
 
@@ -212,9 +216,27 @@ class DocTest(unittest.TestCase):
             f.write("\n/// Shows a fence.\n///\n/// ````text\n/// ```\n/// inner\n/// ````\n/// after\npub fn fenced() void {}\n")
         r = self.charmi("doc")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("no closing", r.stderr)
+        self.assertNotIn("W007", r.stderr)
         g = self.page("m", "geo.html")
         self.assertIn("<pre><code>```\ninner\n</code></pre>\n<p>after</p>", g)
+
+    def test_unclosed_fence_warns_at_its_line(self) -> None:
+        """W007 points at the fence that is never closed, in a module doc and in an item's doc."""
+        path = os.path.join(self.pkg, "src", "geo.charmi")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace("// A second paragraph of the module doc.", "// A second paragraph.\n// ~~~\n// open"))
+            f.write("\n/// Text.\n///\n/// ```text\n/// shown\npub fn unclosed() void {}\n")
+        r = self.charmi("doc")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr.count("warning[W007]: a fenced code block in this doc comment is never closed"), 2, r.stderr)
+        self.assertIn("--> src/geo.charmi:4:1\n", r.stderr)
+        self.assertIn("4 | // ~~~\n", r.stderr)
+        with open(path) as f:
+            fence = f.read().splitlines().index("/// ```text") + 1
+        self.assertIn(f"--> src/geo.charmi:{fence}:1\n", r.stderr)
+        self.assertIn("^^^^^^^^^^^ opened here", r.stderr)
 
     def test_unit2_items_imports_nav(self) -> None:
         """Imports on the page, nested members, extern fns, `--private`, short type signatures, the side bar (12k unit 2)."""
@@ -237,7 +259,6 @@ extern "C" {
 
 /// ~~~
 /// let s: []u8 = "```"
-/// testing.expect_eq(usize, 3, s.len)?
 /// ~~~
 pub fn tilded() void {}
 
@@ -357,6 +378,11 @@ pub const LISTY: i32 = 1
         r = self.charmi("test", "--error-format=short")
         self.assertEqual(r.returncode, 1)
         self.assertIn("src/geo.charmi:25:", r.stderr)
+        # the excerpt shows the line as written and a note names the example
+        r = self.charmi("test")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("25 |     /// testing.expect_eq(i32, 4, Point.new(true, 0).x)?", r.stderr)
+        self.assertIn("= note: in the doc example `doc: new (line 24)`", r.stderr)
         # `check` never sees the examples as code
         r = self.charmi("check", "src/geo.charmi")
         self.assertEqual(r.returncode, 0, r.stderr)

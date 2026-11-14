@@ -1149,7 +1149,7 @@ charmi/
 
 Errors have a code, a primary span, optional secondary spans with labels, and a help line. Format like `rustc`: file:line:col, source excerpt with carets. Linearity errors name the value, where it was created, and the path on which it escapes. The test harness matches on error code and line.
 
-Warnings have a code too and render as `warning[CODE]`; they never fail a build and do not count towards the error limit. The warning codes include `N013` (a module or reverse-DNS package prefix shadowed by an earlier source root, 7.6), `D026` (a branch dependency on a non-root package edge, 7.6), `D027` (`[package] id` differs from its repository URL's reverse-DNS id, 7.6), `M005` (a macro call with a brace argument used as a value in comptime code, 6.4) and `W001` (an unused `E!T` in statement position, 5.1).
+Warnings have a code too and render as `warning[CODE]`; they never fail a build and do not count towards the error limit. The warning codes include `N013` (a module or reverse-DNS package prefix shadowed by an earlier source root, 7.6), `D026` (a branch dependency on a non-root package edge, 7.6), `D027` (`[package] id` differs from its repository URL's reverse-DNS id, 7.6), `M005` (a macro call with a brace argument used as a value in comptime code, 6.4), `W001` (an unused `E!T` in statement position, 5.1), and `charmi doc`'s `W006` (an intra-doc link that names no item) and `W007` (a doc comment's fenced code block that is never closed).
 
 ### 8.6 Bootstrapping plan
 

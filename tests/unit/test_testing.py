@@ -243,6 +243,21 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn(f"{lib}:1:1: error[T013]", proc.stderr)
 
+    def test_a_library_main_in_a_package_is_not_checked(self):
+        """`charmc test FILE` of a package module that is not its entry: its `main`
+        is a plain function, not the program's (D-107); a file in no package keeps T013."""
+        self.write("pkg/charmi.toml", '[package]\nname = "pkg"\n')
+        self.write("pkg/src/main.charmi", "pub fn main() void {}\n")
+        tool = self.write("pkg/src/tool.charmi",
+                         'import std.testing\n\npub fn main(argv: [][]u8) u8 { 0 }\n\ntest "t" { testing.expect(true)? }\n')
+        proc = run_cli(["test", tool])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("T013", proc.stderr)
+        alone = self.write("alone.charmi", 'pub fn main(argv: [][]u8) u8 { 0 }\n')
+        proc = run_cli(["test", alone, "--error-format=short"])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("error[T013]", proc.stderr)
+
     def test_timeout(self):
         """Review 5a #3: a test still running after `--timeout SECS` is
         killed and FAILED, and the next test still runs (D-216)."""
