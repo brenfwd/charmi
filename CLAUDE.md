@@ -28,8 +28,8 @@ tokens are re-reads).
 
 | Instead of | Run |
 |---|---|
-| `git status`, `git log`, `git branch`, `date`, reading the whole checklist | `./x st; ./x todo <slice or checklist path>` (your first call) |
-| `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME` (definition + body), `./x sig NAME` (signature and doc only), `./x hover\|def FILE:LINE` (types, where a call goes), `./x uses NAME [paths]` (uses + enclosing decl) |
+| `git status`, `git log`, `git branch`, `date`, reading the whole checklist | `./x st; ./x todo <checklist> -k <lane>` (your first call; `-k` matches items and headings; a big checklist without `-k` prints counts per heading) |
+| `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME...` (definition + body), `./x sig NAME...` (signature and doc only; several names, then paths), `./x hover\|def FILE:LINE` (types, where a call goes), `./x uses NAME [paths]` (uses + enclosing decl) |
 | `cat FILE`, paging with `sed -n`, `head`, `tail`, `grep -A/-B/-C` | `./x at FILE:LINE` or `FILE:A-B` (a declaration, or up to 200 lines; several targets per call), `./x outline FILE [A-B] [-k PAT]`, `./x map DIR -k PAT`; never a `\| grep` / `\| head` filter on ./x output (use `-k` or paths) |
 | reading `docs/spec.md`, `docs/internals.md`, `docs/decisions.md` (2 MB) | `./x doc spec <heading>`, `./x d D-NNNN`, `./x d -k PAT` |
 | a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |

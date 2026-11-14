@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from xcli.common import (
-    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, missing_file, print_entries, print_range,
+    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, missing_file, per_name, print_entries, print_range,
     read_lines, resolve, shorten,
 )
 
@@ -62,6 +62,7 @@ def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str,
     return hits
 
 
+@per_name
 def cmd_sym(args: argparse.Namespace) -> int:
     hits = [(path, line) for path, line, _ in definition_hits(ROOT, definition_pattern(args.name), args.paths)]
     if not hits:
@@ -251,6 +252,7 @@ def grep_with_fallback(interpretations, flags: list[str], pattern: str, paths: l
         return hits
 
 
+@per_name
 def cmd_uses(args: argparse.Namespace) -> int:
     """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
     paths = args.paths or list(SOURCE_GLOBS)
@@ -432,7 +434,7 @@ def add_outline(sub) -> None:
 
 def add_sym(sub) -> None:
     s = sub.add_parser("sym")
-    s.add_argument("name")
+    s.add_argument("name", metavar="NAME...")
     s.add_argument("paths", nargs="*")
     s.add_argument("-b", "--body", action="store_true", help="print bodies for up to 3 definitions")
     s.add_argument("--sigs", action="store_true",

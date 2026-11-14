@@ -198,6 +198,69 @@ class CtxTest(unittest.TestCase):
         _, out = self.run_ctx("todo")
         self.assertIn("1 done    2 open  docs/checklists/phase9z-demo.md", out)
 
+    def names_fixture(self):
+        self.write("src/names.py", "def alpha():\n    pass\n\n\ndef beta():\n    alpha()\n\n\nclass Gamma:\n    pass\n")
+        self.git("init", "-q")
+        self.commit_all("init")
+
+    def test_sym_and_uses_take_several_names_then_paths(self):
+        self.names_fixture()
+        code, out = self.run_ctx("sym", "alpha", "beta", "Gamma", "src/names.py")
+        self.assertEqual(code, 0)
+        self.assertEqual([line for line in out.splitlines() if line in ("== alpha", "== beta", "== Gamma")],
+                         ["== alpha", "== beta", "== Gamma"])
+        self.assertLess(out.index("def alpha"), out.index("def beta"))
+        self.assertLess(out.index("def beta"), out.index("class Gamma"))
+        _, out = self.run_ctx("uses", "alpha", "beta", "src/names.py")
+        self.assertIn("== alpha", out)
+        self.assertIn("== beta", out)
+
+    def test_a_name_equal_to_no_file_is_a_name_and_a_missing_path_is_still_an_error(self):
+        self.names_fixture()
+        code, out = self.run_ctx("sym", "alpha", "nosuchthing")
+        self.assertEqual(code, 1)
+        self.assertIn("def alpha", out)
+        self.assertIn("no definition of `nosuchthing`", out)
+        with self.assertRaises(SystemExit):
+            self.run_ctx("sym", "alpha", "src/missing.py")
+
+    def test_a_single_name_prints_no_block_header(self):
+        self.names_fixture()
+        _, out = self.run_ctx("sym", "alpha", "src/names.py")
+        self.assertNotIn("== alpha", out)
+
+    def test_todo_k_matches_headings_and_prints_their_open_items(self):
+        os.makedirs(os.path.join(self.root, "docs", "checklists"))
+        self.write("docs/checklists/w9-lanes.md", textwrap.dedent("""\
+            # Plan
+            ## lane-one
+            - [ ] 1. first open
+            - [x] 2. done
+            ### sub part
+            - [ ] 3. nested open
+            ## lane-two
+            - [ ] 4. second open
+            """))
+        _, out = self.run_ctx("todo", "w9", "-k", "lane-one")
+        self.assertIn("first open", out)
+        self.assertIn("nested open", out)
+        self.assertNotIn("second open", out)
+        self.assertNotIn("done", out.split("\n", 1)[1])
+        _, out = self.run_ctx("todo", "w9", "-k", "second")
+        self.assertNotIn("first open", out)
+
+    def test_todo_without_k_counts_per_heading_over_the_threshold(self):
+        os.makedirs(os.path.join(self.root, "docs", "checklists"))
+        rows = "".join(f"- [ ] item {n}\n" for n in range(docs.TODO_LISTING_LIMIT))
+        self.write("docs/checklists/w9-big.md", f"# Plan\n## lane-a\n{rows}## lane-b\n- [ ] one more\n")
+        _, out = self.run_ctx("todo", "w9-big")
+        self.assertNotIn("item 3", out)
+        self.assertIn(f"{docs.TODO_LISTING_LIMIT:4} open  2-{docs.TODO_LISTING_LIMIT + 2}\t## lane-a", out)
+        self.assertIn("   1 open", out)
+        self.assertTrue(out.rstrip().endswith("narrow with -k HEADING"))
+        _, out = self.run_ctx("todo", "w9-big", "-k", "lane-b")
+        self.assertIn("one more", out)
+
     def test_enclosing_names_the_innermost_declaration(self):
         entries = ctx.entries_of("demo.charmi", SOURCE.split("\n"), consts=True)
         self.assertEqual(ctx.enclosing_label(entries, 8), "[norm 7-9] ")

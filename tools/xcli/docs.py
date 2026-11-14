@@ -257,6 +257,37 @@ def checklist_path(name: str) -> str:
     return os.path.join(folder, found[0])
 
 
+def enclosing_headings(headings: list[Entry], lineno: int) -> list[Entry]:
+    """The headings above LINENO that contain it, outermost first (a `##` closes the previous `##` and below)."""
+    chain: list[Entry] = []
+    for h in headings:
+        if h.start > lineno:
+            break
+        level = len(h.text) - len(h.text.lstrip("#"))
+        while chain and len(chain[-1].text) - len(chain[-1].text.lstrip("#")) >= level:
+            chain.pop()
+        chain.append(h)
+    return chain
+
+
+def print_open_counts(lines: list[str], headings: list[Entry], opens: list[int]) -> None:
+    """One row per heading with open items: the count and the heading's own line range."""
+    print(f"({len(opens)} open items, over {TODO_LISTING_LIMIT}: counts per heading; narrow with -k HEADING)")
+    by_heading: dict[int, list[int]] = {}
+    for i in opens:
+        h = enclosing_headings(headings, i + 1)
+        by_heading.setdefault(h[-1].start if h else 0, []).append(i)
+    starts = [h.start for h in headings]
+    for start, items in by_heading.items():
+        end = next((s - 1 for s in starts if s > start), len(lines))
+        title = next((h.text for h in headings if h.start == start), "(before the first heading)")
+        print(f"{len(items):4} open  {start}-{end}\t{shorten(title)}")
+    print("narrow with -k HEADING")
+
+
+TODO_LISTING_LIMIT = 40  # open items above which `./x todo FILE` lists per-heading counts, not the items
+
+
 def cmd_todo(args: argparse.Namespace) -> int:
     """The open items of a checklist (not the ticked ones); no argument: every checklist with open items."""
     folder = os.path.join(ROOT, "docs", "checklists")
@@ -272,6 +303,10 @@ def cmd_todo(args: argparse.Namespace) -> int:
     marks = [m.group("mark") for line in lines if (m := ITEM.match(line))]
     print(f"== {os.path.relpath(path, ROOT)}: {marks.count('x')} done, {len(marks) - marks.count('x')} open")
     pat = re.compile(args.k, re.IGNORECASE) if args.k else None
+    opens = [i for i, line in enumerate(lines) if (m := ITEM.match(line)) and m.group("mark") != "x"]
+    if not pat and not args.all and len(opens) > TODO_LISTING_LIMIT:
+        print_open_counts(lines, headings, opens)
+        return 0
     last_heading = None
     for i, line in enumerate(lines):
         m = ITEM.match(line)
@@ -282,7 +317,8 @@ def cmd_todo(args: argparse.Namespace) -> int:
             if not nxt.strip() or ITEM.match(nxt) or MD_HEADING.match(nxt):
                 break
             body.append(nxt)
-        if pat and not pat.search("\n".join(body)):
+        if pat and not pat.search("\n".join(body)) \
+                and not any(pat.search(h.text) for h in enclosing_headings(headings, i + 1)):
             continue
         heading = next((h for h in reversed(headings) if h.start <= i + 1), None)
         if heading is not None and heading is not last_heading:
@@ -320,7 +356,7 @@ def add_doc(sub) -> None:
 def add_todo(sub) -> None:
     t = sub.add_parser("todo")
     t.add_argument("file", nargs="?", help="a path or a fragment of the file name: 11c, phase12a")
-    t.add_argument("-k", metavar="PATTERN")
+    t.add_argument("-k", metavar="PATTERN", help="items or headings matching (a heading: all its open items)")
     t.add_argument("--all", action="store_true", help="ticked items too")
     t.set_defaults(run=cmd_todo)
 
