@@ -6,6 +6,7 @@ import io
 import os
 import sys
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -79,6 +80,19 @@ class TestRoutingTests(unittest.TestCase):
         with self.assertRaises(build.TestModuleError):
             build.resolve_test_module("test_no_such_module_anywhere")
         self.assertEqual(build.resolve_test_module("test_xcli_build"), "tests.unit.test_xcli_build")
+
+
+class CharmcModuleTestsTests(unittest.TestCase):
+    def test_charmc_source_files_run_their_in_file_tests_with_the_llvm_words(self):
+        self.assertTrue(build.is_charmc_module_tests(["charmc/src/lexer.charmi", "charmc/src/parser.charmi"]))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"CHARMI_X_DRY_RUN": "1"}):
+            self.assertEqual(build.cmd_test(["charmc/src/lexer.charmi"]), 0)
+        self.assertEqual(out.getvalue().strip(), "charmc test charmc/src/lexer.charmi <llvm link words>")
+
+    def test_other_arguments_keep_their_routing(self):
+        for argv in ([], ["std/list.charmi"], ["charmc/src/lexer.charmi", "-k"], ["test_xcli_build"]):
+            self.assertFalse(build.is_charmc_module_tests(argv))
 
 
 class CheckRoutingTests(unittest.TestCase):

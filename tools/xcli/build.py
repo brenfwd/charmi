@@ -198,10 +198,28 @@ def dry_run_line(arguments: list[str], argv: list[str], unittest: bool) -> str:
     return "unittest" + "".join(" " + (shell_quote(a) if isinstance(a, Pattern) else a) for a in arguments)
 
 
+def is_charmc_module_tests(argv: list[str]) -> bool:
+    """Whether every argument is a `.charmi` file of charmc/ (its in-file `test` blocks: `charmc test FILE`)."""
+    return bool(argv) and all(a.endswith(".charmi") and a.startswith("charmc/") for a in argv)
+
+
+def llvm_link_words() -> list[str]:
+    """The `--link-arg=` words charmc's own tests link LLVM with (std.llvm; tools/ci_charmc.sh passes the same)."""
+    out = subprocess.run(["uv", "run", "python", os.path.join(ROOT, "tools", "llvm_config.py"), "--link", "static"],
+                         capture_output=True, text=True, check=True, cwd=ROOT)
+    return out.stdout.split()
+
+
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
+    if is_charmc_module_tests(argv):
+        if os.environ.get("CHARMI_X_DRY_RUN"):
+            print("charmc test " + " ".join(argv) + " <llvm link words>")
+            return 0
+        ensure_test_charmc()
+        return exec_or_report([os.environ["CHARMC"], "test", *argv, *llvm_link_words()])
     try:
         argv = corpus_filter_arguments(argv)
         arguments = unittest_arguments(argv)
