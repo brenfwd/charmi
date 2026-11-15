@@ -286,6 +286,45 @@ and `List(u8).push_be` / `push_le` to append.
 Every container over an allocator is made with `X.init(alloc)`, `String`
 too (`String.init(alloc)`; `String.new` is the old name, D-1774).
 
+### Collections: `StaticMap(K, V)`, a table built at compile time (lane comptime-meta, D-3010)
+
+A read-only map whose entries are a literal: `init` runs at compile time,
+sorts the entries and emits them as static data, so there is no allocator,
+nothing to release, and it works in a module-level `const`, freestanding and
+on wasm.  A key given twice is a compile error (C011 at the `init` call,
+naming the key and both entries).
+
+```charmi
+const MIME = StaticMap([]u8, []u8).init(&[("html", "text/html"), ("css", "text/css"), ("png", "image/png")])
+
+fn content_type(file: []u8) []u8 {
+    MIME.get(path.extension(file) ?? "") ?? "application/octet-stream"
+}
+```
+
+was
+
+```charmi
+const TYPES: [3]([]u8, []u8) = [(".html", "text/html"), (".css", "text/css"), (".png", "image/png")]
+
+fn content_type(path: []u8) []u8 {
+    for (ext, mime) in TYPES {
+        if mem.ends_with(u8, path, ext) { return mime }
+    }
+    "application/octet-stream"
+}
+```
+
+`get(k) ?V`, `contains(k)`, `get_key_value(k) ?(K, V)` (the stored key),
+`iter()` (entries as `(K, V)`, in key order), `len()`, `is_empty()`.  Unlike
+`Map`, keys and values pass by value: they are static data, so `CODES.get("S001")`
+needs no `&`.  Keys are those of `Map`; ordered ones (integers, `[]u8`,
+payload-free enums, tuples of them) are binary-searched above
+`STATIC_MAP_LINEAR_MAX` (16) entries and scanned below it; a `Hashable`
+struct key is always scanned.  Compared: Zig's `std.StaticStringMap` (string
+keys only, sorted by length), Rust's `phf::phf_map!` (a proc-macro crate, a
+perfect hash); Charmi's is ordinary comptime code in std, any `Map` key type.
+
 ### Strings and ASCII (phase 11r, D-1773)
 
 `std.ascii` classifies bytes: `is_digit`, `is_hex_digit`, `is_alpha`,
