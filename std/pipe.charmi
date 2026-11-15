@@ -428,7 +428,14 @@ pub const Found = struct {
 pub const Resume = struct {
     pub state: usize,
     pub pos: usize,
+    /// Set by the stack before each call (`Stack.limit_bodies`): the most a frame's declared body may be, for a framer
+    /// that knows its body from the header (`Http`: a `Content-Length` over it is `TooLarge` from the head, whatever
+    /// `limit` allows for the whole frame).  `NO_BODY_LIMIT` = none.
+    pub body_max: usize,
 }
+
+/// `Resume.body_max` when `limit_bodies` was not called.
+pub const NO_BODY_LIMIT: usize = 0xFFFFFFFFFFFFFFFF
 
 /// How many bytes the internal record of a datagram starts with (its length,
 /// little endian).
@@ -973,7 +980,8 @@ fn http_chunks(data: []u8, limit: usize, work: &mut u64, resume: &mut Resume) Re
 /// name is matched ignoring case, and duplicates must agree), or the chunks of `Transfer-Encoding: chunked`
 /// through the empty line that ends the trailers (chunk extensions and trailers are cut with the frame, not
 /// interpreted).  A header block or a chunked message over `max`, or a declared length that takes the message over
-/// it, is `TooLarge` (a `Content-Length` and each chunk size as soon as it is in, before the bytes arrive); a bad
+/// it, is `TooLarge` (a `Content-Length` and each chunk size as soon as it is in, before the bytes arrive; also a
+/// `Content-Length` over `Stack.limit_bodies`); a bad
 /// or conflicting `Content-Length`, a header line without a colon, a `Transfer-Encoding` that is not `chunked` or
 /// that comes with a `Content-Length`, a bad chunk-size line or a chunk without its CRLF is `Malformed` (the
 /// offset).  Parsing the frame (method, status, headers, decoding the chunks) stays with the caller.  Each line of a
@@ -1020,6 +1028,10 @@ pub fn Http(comptime max: usize) type {
                     HttpBody.Length(n) => {
                         // At most 18 digits: no overflow; a length over any `max` is over this one.
                         if n > limit as u64 { return Err(too_large(limit +% 1, limit)) }
+                        // Over the caller's body limit: refused now, before a byte of the body is read.
+                        if n > resume.body_max as u64 {
+                            return Err(too_large(n as usize, resume.body_max))
+                        }
                         resume.state = HTTP_LENGTH
                         resume.pos = head +% (n as usize)
                     },
@@ -2135,6 +2147,8 @@ pub fn Stack(comptime L: type) type {
         // The longest frame `next` accepts (the framer's `max` until
         // `limit_reads`).
         read_max: usize,
+        // The most a declared body may be (`limit_bodies`), handed to a scanning framer in `Resume`.
+        body_max: usize,
         // Where the last `spare` slice starts in `raw`.
         spare_at: usize,
         alloc: mem.Allocator,
@@ -2187,7 +2201,8 @@ pub fn Stack(comptime L: type) type {
                 out: wire.Out.init(alloc),
                 dgrams: List(usize).init(alloc),
                 scan_work: 0,
-                scan_memo: Resume { state: 0, pos: 0 },
+                body_max: NO_BODY_LIMIT,
+                scan_memo: Resume { state: 0, pos: 0, body_max: NO_BODY_LIMIT },
                 scanned: 0,
                 dgram_head: 0,
                 taken: 0,
@@ -2407,6 +2422,13 @@ pub fn Stack(comptime L: type) type {
             self.read_max = if max < FRAMING.max { max } else { FRAMING.max }
         }
 
+        /// Refuses a frame whose header declares a body over `max` bytes (`Http`: a `Content-Length` over it) as soon
+        /// as the header is in, without buffering the body, though `limit_reads` and the framer's `max` would
+        /// allow the frame.  Only a scanning framer that knows its body from the header uses it.
+        pub fn limit_bodies(self: &mut Self, max: usize) void {
+            self.body_max = max
+        }
+
         /// The next frame, decoded by every layer, or None when the
         /// read-ahead does not hold a whole frame yet (feed or fill more).
         /// The view lives until the next call on the stack.
@@ -2482,7 +2504,7 @@ pub fn Stack(comptime L: type) type {
             self.pos = to +% f.tail
             self.clear = self.pos
             self.scanned = 0
-            self.scan_memo = Resume { state: 0, pos: 0 }
+            self.scan_memo = Resume { state: 0, pos: 0, body_max: NO_BODY_LIMIT }
             comptime if FRAME_LAYERS == 0 {
                 return Ok(Some(Cut { decoded: false, from: from, to: to }))
             }
@@ -2495,6 +2517,7 @@ pub fn Stack(comptime L: type) type {
         // Where the next frame is in the read-ahead (`Found`, relative to `pos`).
         fn scan_front(self: &mut Self) Error!?Found {
             let data = self.raw.as_slice().slice(self.pos, self.raw.len()) ?? ""
+            self.scan_memo.body_max = self.body_max
             match SCAN_FRAMER.scan(
                 data,
                 self.read_max,
@@ -2966,7 +2989,7 @@ pub fn Stack(comptime L: type) type {
             self.pos = self.raw.len()
             self.clear = self.pos
             self.scanned = 0
-            self.scan_memo = Resume { state: 0, pos: 0 }
+            self.scan_memo = Resume { state: 0, pos: 0, body_max: NO_BODY_LIMIT }
             self.consume_all_output()
             Ok()
         }
