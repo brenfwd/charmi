@@ -56,10 +56,16 @@ def rewrite(text: str, skip: set[str]) -> tuple[str, int]:
     lines = text.split("\n")
     n = 0
     repl: str | None = None
+    in_test = False
     for i, line in enumerate(lines):
         m = FN_START.match(line)
         if not m and re.match(r"[A-Za-z]", line):
             repl = None  # a top-level `test` or other declaration: no fn parameters in scope
+        if line.startswith("test "):
+            in_test = True  # a test block never has the enclosing fns' parameters, nor `env`: keep its heap.page()
+        if in_test:
+            in_test = line != "}"
+            continue
         if m:
             repl = None if m.group(1) in skip else allocator_for(header(lines, i))
         if repl and PAGE in line and not KEEP.search(line) and not PROSE.search(line):
