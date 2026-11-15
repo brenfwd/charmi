@@ -286,6 +286,31 @@ and `List(u8).push_be` / `push_le` to append.
 Every container over an allocator is made with `X.init(alloc)`, `String`
 too (`String.init(alloc)`; `String.new` is the old name, D-1774).
 
+### Conventions: collections and streams (lane ergo-std-b)
+
+* **An index out of range** is `None`, never a `bool`: `get`, `remove`, `swap_remove` answer `?T`; `swap` and
+  `String.truncate` answer `?void`; `List.insert`, which can also run out of memory, answers
+  `CollectionError!void` (`OutOfRange`).  An operation for which a large bound is no mistake clamps
+  (`truncate(n)` with `n >= len` does nothing).
+* **`deinit` frees memory** and cannot fail.  **`close` ends an OS resource or a flushing stream**: `IoError!void`
+  where the OS can report something the caller may act on (`File`, `Dir`, `BufWriter`, child pipes), `void` where
+  it cannot (`Receiver`, sockets, `Scheduler`).  So `Receiver.close` is `void` on purpose.
+* **`write_all(&mut self, bytes)`** on every writer, as `write`; `io.Stdout` / `io.Stderr` take `&self` so that
+  `let out = env.stdout()` works.
+* **`Map.get(&k) ?&V` lends; `StaticMap.get(k) ?V` copies**: a `StaticMap` holds comptime data, nothing to borrow.
+* **Verbs:** `push` adds at an end (`List`, `PriorityQueue`, `Arena`, `Deque.push_back`/`push_front`), `insert`
+  places by index or key (`List.insert(i, x)`, `Map.insert(k, v)` returns the displaced value, `Slab.insert(x)` the
+  new key).
+
+```charmi
+xs.swap(i, j) ?? return Err(.Range)                       // ?void
+xs.retain(fn (x: &u32) bool { *x > 2 })                   // keep what holds, dispose the rest
+all.append(&mut batch)?                                    // moves every element, `batch` stays usable
+let n = m.take(&id) ?? 0                                  // remove and keep only the value
+let list = groups.entry_with(id, fn () List(u32) { List(u32).init(a) })?   // built only when absent
+let both = a.common(b)?                                   // Set: `merged` (union), `common`, `without`; `is_subset`, `is_disjoint`
+```
+
 ### Collections: `StaticMap(K, V)`, a table built at compile time (lane comptime-meta, D-3010)
 
 A read-only map whose entries are a literal: `init` runs at compile time,
