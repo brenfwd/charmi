@@ -1169,7 +1169,8 @@ pub const FnSetup = linear struct {
 }
 
 /// The setups of the summarised functions whose check is still to come
-/// (`pending`), at most `max` of them (the oldest goes first): the check
+/// (`pending`), at most `max` of them (then a slot taken in turn, `victim`,
+/// is evicted: O(1), unordered, like `take`'s removal): the check
 /// takes its function's (`take`) instead of building it again, and a later
 /// round of a recursive component reuses it too (`restore`).
 pub const SetupCache = linear struct {
@@ -1179,6 +1180,10 @@ pub const SetupCache = linear struct {
     pub max: usize,
     /// The most entries held at once (`BORROW_SETUP_PEAK`).
     pub peak: usize,
+    /// Taken and evicted entries, whose buffers the next `keep` reuses.
+    spare: List(FnSetup),
+    /// The next slot `keep` evicts when full (in turn).
+    victim: usize,
 
     /// A cache of at most `max` setups (0: keeps none); allocates nothing.
     pub fn init(alloc: Allocator, max: usize) SetupCache {
@@ -1187,8 +1192,13 @@ pub const SetupCache = linear struct {
             pending: List(bool).init(alloc),
             max: max,
             peak: 0,
+            spare: List(FnSetup).init(alloc),
+            victim: 0,
         }
     }
+
+    /// Keeps at most `max` setups from now on (0: none).
+    pub fn set_max(self: &mut Self, max: usize) void { self.max = max }
 
     fn index_of(self: &Self, fid: cir.FnId) ?usize {
         var i: usize = 0
@@ -1235,10 +1245,15 @@ pub const SetupCache = linear struct {
         }
         if self.max == 0 or not self.is_pending(k.fid) { return Ok() }
         if self.entries.len() >= self.max {
-            let old = self.entries.remove(0) ?? return Err(Abort.Internal)
-            old.deinit()
+            let slot = self.victim % self.entries.len()
+            self.victim = slot +% 1
+            let old = self.entries.swap_remove(slot) ?? return Err(Abort.Internal)
+            ds.count(diagnostics.BORROW_SETUP_EVICTIONS)
+            self.put_spare(old)?
         }
-        var e = FnSetup.init(k.alloc, k.fid)
+        // `k` gets a spare's stale buffers: its next `restart` clears them.
+        var e = self.spare.pop() ?? FnSetup.init(k.alloc, k.fid)
+        e.fid = k.fid
         e.forged = k.forged_loan
         e.static_loan = k.static_loan
         e.swap_with(k)
@@ -1259,34 +1274,51 @@ pub const SetupCache = linear struct {
     pub fn take(self: &mut Self, k: &mut Fc, ds: &mut Diagnostics) Abort!bool {
         self.set_pending(k.fid, false)?
         let i = self.index_of(k.fid) ?? return Ok(false)
-        var e = self.entries.remove(i) ?? return Err(Abort.Internal)
+        var e = self.entries.swap_remove(i) ?? return Err(Abort.Internal)
         e.swap_with(k)
-        // `summarize_in` added the forged and static pseudo-loans last.
+        // `summarize_in` added the forged and static pseudo-loans last; the
+        // others go to the (cleared) loans `k` held before.
         var n = k.loans.len()
         if e.forged.is_some() { n = n -% 1 }
         if e.static_loan.is_some() { n = n -% 1 }
-        e.deinit()
-        var real = Arena(Loan, LoanId).init(k.alloc)
-        errdefer real.deinit()
-        for lid in k.loans.ids() {
-            if (lid as usize) >= n { break }
-            if real.push(*k.loans.get(lid)?) is Err(_) { return Err(Abort.Internal) }
+        if copy_loans(&k.loans, n, &mut e.loans) is Err(x) {
+            e.deinit()
+            return Err(x)
         }
-        mem.swap(Arena(Loan, LoanId), &mut k.loans, &mut real)
-        real.deinit()
+        mem.swap(Arena(Loan, LoanId), &mut k.loans, &mut e.loans)
+        self.put_spare(e)?
         clear_outs(k)
         ds.count(diagnostics.BORROW_SETUP_REUSES)
         Ok(true)
     }
 
+    fn put_spare(self: &mut Self, e: FnSetup) Abort!void {
+        if self.spare.try_push(e) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.Internal)
+        }
+        Ok()
+    }
+
     pub fn deinit(self: Self) void {
-        let SetupCache { entries, pending, max: _, peak: _ } = self
+        let SetupCache { entries, pending, max: _, peak: _, spare, victim: _ } = self
         entries.drain_each(drop_setup).free_empty()
+        spare.drain_each(drop_setup).free_empty()
         pending.deinit()
     }
 }
 
 fn drop_setup(s: FnSetup) void { s.deinit() }
+
+/// Makes `to` the first `n` loans of `from`.
+fn copy_loans(from: &Arena(Loan, LoanId), n: usize, to: &mut Arena(Loan, LoanId)) Abort!void {
+    to.clear()
+    for lid in from.ids() {
+        if (lid as usize) >= n { break }
+        if to.push(*from.get(lid)?) is Err(_) { return Err(Abort.Internal) }
+    }
+    Ok()
+}
 
 /// Forgets every block's out-state (a reused setup holds the last run's).
 fn clear_outs(k: &mut Fc) void {

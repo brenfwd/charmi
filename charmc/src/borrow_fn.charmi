@@ -41,6 +41,7 @@ import borrow_fn.summaries.check_promises
 import borrow_fn.summaries.ensure_all
 import borrow_fn.summaries.ensure_for
 import borrow_fn.summaries.ensure_promised
+import borrow_fn.summaries.ensure_through
 import borrow_fn.summaries.plan_summaries
 import borrow_fn.threads.check_inst
 import borrow_fn.threads.check_term
@@ -1507,7 +1508,8 @@ fn check_program_in(
     let taken_sums = mem.replace(sums, List(Summary).init(alloc))
     var k = Fc.init(alloc, no_fn, none, taken, taken_sums)
     var plan = SummaryPlan.init(alloc, all_summaries)
-    var cache = SetupCache.init(alloc, SETUP_CACHE_MAX)
+    // No setups kept before the checks of `prog.functions` (`check_functions`).
+    var cache = SetupCache.init(alloc, 0)
     let r = check_program_with(c, ts, ds, prog, &mut k, &mut plan, &mut cache)
     cache.deinit()
     plan.deinit()
@@ -1558,18 +1560,88 @@ fn check_program_with(
         rl?
         i = i +% 1
     }
-    i = 0
-    while i < prog.functions.len {
-        let fid = *c.fn_list(prog.functions).get(i as usize)?
-        ensure_for(plan, c, ts, ds, k, cache, fid, true)?
+    check_functions(c, ts, ds, prog, k, plan, cache)?
+    ensure_all(plan, c, ts, ds, k, cache)
+}
+
+/// Checks `prog.functions` callees first, each right after its component's
+/// summary run (`ensure_through`), which hands it its setup (`SetupCache`),
+/// then puts their diagnostics back in program order, with the error limit
+/// applied in that order (`Diagnostics.reorder_from`).
+fn check_functions(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    k: &mut Fc,
+    plan: &mut SummaryPlan,
+    cache: &mut SetupCache,
+) Abort!void {
+    var order = List(u32).init(k.alloc)
+    errdefer order.deinit()
+    checks_by_component(plan, c, prog, &mut order)?
+    // By position in `prog.functions`: its check's diagnostics (item positions).
+    var runs = List((u32, u32)).init(k.alloc)
+    errdefer runs.deinit()
+    for _ in c.fn_list(prog.functions) { oom(runs.push((0, 0)))? }
+    // The setups the summaries ahead of the checks would keep are not read
+    // soon: none is kept before.
+    cache.set_max(SETUP_CACHE_MAX)
+    let first = ds.len()
+    let errors_before = ds.error_count()
+    ds.suspend_limit()
+    var r = check_each(c, ts, ds, prog, k, plan, cache, order.as_slice(), &mut runs)
+    if r is Ok(_) { r = ds.reorder_from(first, runs.as_slice(), errors_before) }
+    let rl = ds.resume_limit()
+    r?
+    rl?
+    runs.deinit()
+    order.deinit()
+    Ok()
+}
+
+/// The positions in `prog.functions` by their summary component (callees
+/// first), program order within one.
+fn checks_by_component(plan: &SummaryPlan, c: &Cir, prog: &cir.Program, out: &mut List(u32)) Abort!void {
+    var keys = List(u64).init(out.alloc)
+    errdefer keys.deinit()
+    var pos: u32 = 0
+    for fid in c.fn_list(prog.functions) {
+        oom(keys.push(((plan.component(fid) as u64) << 32) | (pos as u64)))?
+        pos = pos +% 1
+    }
+    keys.sort_unstable()
+    for key in keys.as_slice() { oom(out.push(key.truncate(u32)))? }
+    keys.deinit()
+    Ok()
+}
+
+/// Checks the functions at positions `order` of `prog.functions`, each after
+/// the summaries it reads; `runs[pos]`: the diagnostics its check reported.
+fn check_each(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    k: &mut Fc,
+    plan: &mut SummaryPlan,
+    cache: &mut SetupCache,
+    order: []u32,
+    runs: &mut List((u32, u32)),
+) Abort!void {
+    let fns = c.fn_list(prog.functions)
+    for pos in order {
+        let fid = *fns.get(pos as usize)?
+        ensure_through(plan, c, ts, ds, k, cache, plan.component(fid))?
         let first = ds.len()
         check_with_setup(k, c, ts, ds, fid, cache)?
         let f = *c.func(fid)?
         note_stored_reference(c, ts, ds, &f, first)?
         if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }
-        i = i +% 1
+        let run = runs.get_mut(pos as usize)?
+        *run = (first, ds.len())
     }
-    ensure_all(plan, c, ts, ds, k, cache)
+    Ok()
 }
 
 test "may-hold state pairs" {
