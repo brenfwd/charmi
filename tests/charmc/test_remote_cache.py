@@ -530,8 +530,9 @@ class FileRemote(RemoteCase):
         self.assertTrue(all(w.isdigit() for w in words), words)
         self.assertGreater(int(words[6]), 0)
 
-    def verify(self, xdg: str, extra: list[str] | None = None, pkg: str | None = None):
-        return self.run_on(pkg or self.b, xdg, {}, ["cache", "verify"] + (extra or []))
+    def verify(self, xdg: str, extra: list[str] | None = None, pkg: str | None = None,
+               env: dict[str, str] | None = None):
+        return self.run_on(pkg or self.b, xdg, env or {}, ["cache", "verify"] + (extra or []))
 
     def read_through_b(self) -> None:
         self.write_remote()
@@ -563,10 +564,9 @@ class FileRemote(RemoteCase):
         self.assertEqual(p.returncode, 0, p.stdout.decode() + p.stderr.decode())
         self.assertIn("of 1 commands", p.stdout.decode())
 
-    def test_verify_catches_a_planted_entry(self) -> None:
-        """A writer with a valid hash but another object: what the key check cannot see."""
+    def plant_in_remote(self) -> None:
+        """Replaces one object on the remote by another with a valid hash."""
         import hashlib
-        self.write_remote()
         planted = ""
         for name in sorted(remote_entries(self.remote)):
             if not name.startswith("obj/"):
@@ -584,6 +584,11 @@ class FileRemote(RemoteCase):
                 f.write(head + hashlib.sha256(payload).hexdigest().encode() + b"\0" + payload)
             planted = name
         self.assertTrue(planted)
+
+    def test_verify_catches_a_planted_entry(self) -> None:
+        """A writer with a valid hash but another object: what the key check cannot see."""
+        self.write_remote()
+        self.plant_in_remote()
         p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, ["build", "src/main.charmi", "-o", "out/app"])
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         v = self.verify(self.xb, ["--all"])
@@ -591,6 +596,54 @@ class FileRemote(RemoteCase):
         self.assertRegex(v.stderr.decode(), r"MISMATCH obj/[0-9a-f]{64}: the entry from the remote has sha256 [0-9a-f]{64}, "
                                             r"a local rebuild made [0-9a-f]{64}\n")
         self.assertIn("  = help: delete the entries named above on the remote", v.stderr.decode())
+
+    def evict_local(self, xdg: str) -> None:
+        for ns in ("obj", "build"):
+            shutil.rmtree(os.path.join(xdg, "charmi", ns), ignore_errors=True)
+
+    def test_verify_checks_an_evicted_hit_against_the_remote(self) -> None:
+        self.read_through_b()
+        self.evict_local(self.xb)
+        remote = {"CHARMI_REMOTE_CACHE": self.url}
+        v = self.verify(self.xb, ["--all"], env=remote)
+        self.assertEqual(v.returncode, 0, v.stdout.decode() + v.stderr.decode())
+        self.assertRegex(v.stdout.decode(), r"verified [1-9][0-9]* entries of 1 commands: [1-9][0-9]* identical, 0 different")
+        # Verify's own reads are not hits: the log did not grow.
+        log = os.path.join(self.xb, "charmi", "remote-hits")
+        with open(log) as f:
+            before = f.read()
+        self.verify(self.xb, ["--all"], env=remote)
+        with open(log) as f:
+            self.assertEqual(f.read(), before)
+        # Without the remote's URL the evicted entries are only "not checked".
+        v = self.verify(self.xb, ["--all"])
+        self.assertRegex(v.stdout.decode(), r"verified 0 entries of 1 commands: 0 identical, 0 different, [1-9]")
+
+    def test_verify_catches_a_planted_entry_that_was_evicted(self) -> None:
+        self.read_through_b()
+        self.plant_in_remote()
+        self.evict_local(self.xb)
+        v = self.verify(self.xb, ["--all"], env={"CHARMI_REMOTE_CACHE": self.url})
+        self.assertEqual(v.returncode, 1, v.stdout.decode() + v.stderr.decode())
+        self.assertRegex(v.stderr.decode(), r"MISMATCH obj/[0-9a-f]{64}")
+
+    def test_verify_rebuilds_run_and_test_commands_without_running_them(self) -> None:
+        self.write_remote()
+        marker = os.path.join(self.tmp, "ran")
+        for command, extra in (("run", ["--", marker]), ("test", [])):
+            shutil.rmtree(self.xb, ignore_errors=True)
+            os.mkdir(self.xb)
+            p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, [command, "src/main.charmi"] + extra)
+            self.assertEqual(p.returncode, 0, p.stderr.decode())
+            with open(os.path.join(self.xb, "charmi", "remote-hits")) as f:
+                first = f.readline().rstrip("\n").split("\t")
+            # The program's own arguments (after `--`) are not recorded.
+            self.assertEqual(first, ["cmd", self.b, command, "src/main.charmi"], first)
+            v = self.verify(self.xb, ["--all"])
+            self.assertEqual(v.returncode, 0, command + v.stdout.decode() + v.stderr.decode())
+            self.assertIn("of 1 commands", v.stdout.decode())
+            self.assertNotIn("could not be rebuilt", v.stdout.decode())
+        self.assertFalse(os.path.exists(marker))
 
     def test_verify_arguments(self) -> None:
         p = self.verify(self.xb, ["--bogus"])

@@ -11,9 +11,11 @@
 // with the entry's name and the sha256 of both.  CI runs it on a schedule
 // (`--sample 20`: 20 of the recorded commands, picked at random).
 //
-// Only `build` and `check` commands are recorded for a rebuild (`run` and
-// `test` would run the program again); the rebuilt executable goes to a
-// temporary path (`-o`), never over the one the command wrote.
+// `build` and `check` commands are rebuilt as recorded, `test` with `--no-run`
+// and `run` as a `build` (the program is never run again); the rebuilt
+// executable goes to a temporary path (`-o`), never over the one the command
+// wrote.  A hit whose entry was evicted here is compared with the remote's
+// entry of now (`CHARMI_REMOTE_CACHE`), when it is set.
 
 import buildcache
 import diagnostics.Abort
@@ -31,7 +33,7 @@ import support.pyfmt
 import sys
 
 pub const USAGE: []u8 =
-    "usage: charmi cache verify [--sample N | --all]\n\nRebuilds the commands whose remote cache hits are recorded (a sample of N, default 20, picked at random, or all) with an empty cache and no remote, and compares every entry they took from the remote with the rebuilt one, byte for byte.  Exit 1 when one differs.  Only `build` and `check` commands are recorded.\n"
+    "usage: charmi cache verify [--sample N | --all]\n\nRebuilds the commands whose remote cache hits are recorded (a sample of N, default 20, picked at random, or all) with an empty cache and no remote, and compares every entry they took from the remote with the rebuilt one, byte for byte.  Exit 1 when one differs.  `run` is rebuilt as `build` and `test` with `--no-run`; an evicted hit is refetched from `CHARMI_REMOTE_CACHE` when it is set.\n"
 
 const DEFAULT_SAMPLE: u64 = 20
 
@@ -226,21 +228,26 @@ fn rebuild(env: &Env, f: &List([]u8), tmp: []u8, out_path: []u8) Abort!?u8 {
     defer argv.deinit()
     if argv.push(exe.as_slice()).is_err() { return Err(Abort.Internal) }
     let fs_ = f.as_slice()
+    // `run` is rebuilt as a `build` of the same words, `test` without running.
+    let name = nth(fs_, 2)
+    let as_build = name == "build" or name == "run"
     var k: usize = 2
     var skip = false
     while k < fs_.len {
-        let w = nth(fs_, k)
+        let w = if k == 2 and name == "run" { "build" } else { nth(fs_, k) }
         k = k +% 1
         // The executable goes to the rebuild's own path.
         if skip {
             skip = false
-        } else if w == "-o" {
+        } else if w == "-o" and as_build {
             skip = true
-        } else if not (mem.starts_with(u8, w, "-o") and w.len > 2) {
+        } else if not (mem.starts_with(u8, w, "-o") and w.len > 2 and as_build) and
+            not (name == "test" and w == "--no-run") {
             if argv.push(w).is_err() { return Err(Abort.Internal) }
         }
     }
-    if nth(fs_, 2) == "build" {
+    if name == "test" and argv.push("--no-run").is_err() { return Err(Abort.Internal) }
+    if as_build {
         if argv.push("-o").is_err() or argv.push(out_path).is_err() { return Err(Abort.Internal) }
     }
     var c = Command.new(argv.as_slice())
@@ -283,10 +290,15 @@ fn compare(
     defer mine.deinit()
     var theirs = List(u8).init(env.allocator())
     defer theirs.deinit()
-    // Evicted here, or not made by the rebuild (its inputs changed since the
-    // hit): nothing to compare.
-    if env.fs().read_into(mine_p.as_slice(), &mut mine).is_err() or
-        env.fs().read_into(theirs_p.as_slice(), &mut theirs).is_err() {
+    // Not made by the rebuild (its inputs changed since the hit): nothing to
+    // compare.  Evicted here: the remote's entry now is what is checked (when
+    // `CHARMI_REMOTE_CACHE` names it), as the hit was.
+    if env.fs().read_into(theirs_p.as_slice(), &mut theirs).is_err() {
+        t.skipped = t.skipped +% 1
+        return Ok()
+    }
+    if env.fs().read_into(mine_p.as_slice(), &mut mine).is_err() and
+        not remotecache.peek(env, ns, key, &mut mine) {
         t.skipped = t.skipped +% 1
         return Ok()
     }
@@ -394,7 +406,7 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     rebuildable(text, &lines, &cmds, &mut pool)?
     if pool.len() == 0 {
         let _ = o.write_all(
-            "nothing to verify: the recorded hits are of commands other than `build` and `check`\n",
+            "nothing to verify: the recorded hits are of commands other than `build`, `check`, `run` and `test`\n",
         )
         return Ok(0)
     }

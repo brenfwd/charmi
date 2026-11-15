@@ -488,13 +488,9 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The table-driven flag parser and skipping an off dependency's bodies are done (D-3295); its files are still parsed and resolved (imports need the item names).  examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open, slice `crypto-pkg`] split std.crypto out of std as an optional package.
 ## Phase 12l: remote build cache (units 1-4 landed; D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440)
 
-- **Uploading the `build` entry after exit / surviving a kill** (`obj` and `check` entries now upload in the
-  background while `stage_link` runs, D-2440; the `build` entry is stored after `stage_link` succeeds and flushed before
-  exit; a killed command still drops un-flushed entries).  **Prefetch of a `--variants` build's `obj` entries** (their
-  keys need the front end's IR and each variant's options) and of a package's other members (D-2256 prefetches the two
-  `build` keys of one compile).
-- **`cache verify` of `run` / `test` commands** (only `build` and `check` are recorded: a rebuild must not run the
-  program) and of hits whose local entry was evicted (skipped today, not refetched).
+- **Prefetch of a `--variants` build's `obj` entries** (L; D-3101): the keys hash each variant's generated IR, so they
+  exist only after codegen; needs codegen split from emission across variants.  Also a package's other members'
+  `build` keys.  (RC1's upload-after-kill is D-3100 adoption; upload after exit declined, D-3101; RC2 done, D-3101.)
 - (RC3, D-3100: the `.tmp-*` sweep and the dead-journal adoption landed.)
 ### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 

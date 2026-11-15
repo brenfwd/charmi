@@ -514,7 +514,7 @@ pub fn command_counts(env: &Env, s: &Settings, root: []u8) [5]u64 { counts(env, 
 // `<cache root>/remote-hits`: what `charmi cache verify` rebuilds.  Text,
 // one line each: `cmd TAB CWD TAB ARG TAB ARG...` starts a command (its
 // directory and its arguments, which verify runs again; empty for a command
-// that is not a `build` or `check`, or whose words hold a tab or newline),
+// that is not a `build`, `check`, `run` or `test`, or whose words hold a tab or newline),
 // `hit TAB NS TAB KEY` is an entry it fetched.  The file is thrown away
 // when it passes `HITS_MAX` bytes at the start of a command: it is a sample
 // of the recent hits, not a history.
@@ -523,18 +523,24 @@ pub fn command_counts(env: &Env, s: &Settings, root: []u8) [5]u64 { counts(env, 
 pub const HITS_FILE: []u8 = "/remote-hits"
 const HITS_MAX: u64 = 262144
 
-/// Whether `words` (a command's arguments) are rebuilt by verify.
-fn verifiable(env: &Env) bool {
+/// How many of the command's arguments (counting the command word) verify
+/// records for a rebuild; 0 for a command it cannot rebuild.  `build` and
+/// `check` are rebuilt as they are, `test` with `--no-run`, and `run` as a
+/// `build` of the words before its `--` (the program's own arguments are not
+/// the build's, and the program must not run again).  A word with a tab or a
+/// newline cannot be a log field.
+fn recorded_end(env: &Env) usize {
     let a = env.args()
-    let c = a.get(1) ?? return false
-    if c != "build" and c != "check" { return false }
-    var k: usize = 1
-    while k < a.len() {
-        let w = a.get(k) ?? return false
-        if mem.index_of(u8, w, 9).is_some() or mem.index_of(u8, w, 10).is_some() { return false }
-        k = k +% 1
+    let c = a.get(1) ?? return 0
+    if c != "build" and c != "check" and c != "run" and c != "test" { return 0 }
+    var end: usize = 1
+    while end < a.len() {
+        let w = a.get(end) ?? return 0
+        if c == "run" and w == "--" { break }
+        if mem.index_of(u8, w, 9).is_some() or mem.index_of(u8, w, 10).is_some() { return 0 }
+        end = end +% 1
     }
-    true
+    end
 }
 
 fn append_to(env: &Env, root: []u8, text: []u8, fresh: bool) void {
@@ -566,14 +572,15 @@ fn record_hit(env: &Env, root: []u8, ns: []u8, key: []u8, first: bool) void {
     defer text.deinit()
     if first {
         let _ = put(&mut text, "cmd\t")
-        if verifiable(env) {
+        let end = recorded_end(env)
+        if end > 1 {
             var cwd = List(u8).init(env.allocator())
             defer cwd.deinit()
             if sys.cwd_into(&mut cwd) {
                 let _ = put(&mut text, cwd.as_slice())
                 let a = env.args()
                 var k: usize = 1
-                while k < a.len() {
+                while k < end {
                     let _ = put(&mut text, "\t")
                     let _ = put(&mut text, a.get(k) ?? "")
                     k = k +% 1
@@ -602,17 +609,36 @@ fn unreachable(st: ?u8) bool {
 pub fn fetch(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8, out: &mut List(u8)) bool {
     let u = live(env, s, root)
     if u.len == 0 or key.len < 2 { return false }
-    var where = List(u8).init(env.allocator())
-    defer where.deinit()
-    if not entry_url(u, ns, key, &mut where) { return false }
     var why = List(u8).init(env.allocator())
     defer why.deinit()
-    let got = if mem.starts_with(u8, u, "file://") {
-        fetch_file(file_base(u), where.as_slice(), out, &mut why)
-    } else {
-        fetch_http(env, where.as_slice(), out, &mut why)
-    }
+    let got = read_entry(env, u, ns, key, out, &mut why)
     tally_read(env, s, root, u, ns, key, got, why.as_slice(), out)
+}
+
+/// The remote's entry `key` of `ns` as `CHARMI_REMOTE_CACHE` names it, for
+/// `cache verify` to compare with a rebuild: unchecked, and neither counted
+/// nor recorded as a hit (verify must not feed its own log).  False without
+/// a remote, on a miss, or a failure.
+pub fn peek(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) bool {
+    let u = url(env, &from_env())
+    if u.len == 0 or key.len < 2 { return false }
+    var why = List(u8).init(env.allocator())
+    defer why.deinit()
+    if read_entry(env, u, ns, key, out, &mut why) == Got.Hit { return true }
+    out.clear()
+    false
+}
+
+// One read of entry `key` of `ns` from remote `u`.
+fn read_entry(env: &Env, u: []u8, ns: []u8, key: []u8, out: &mut List(u8), why: &mut List(u8)) Got {
+    var where = List(u8).init(env.allocator())
+    defer where.deinit()
+    if not entry_url(u, ns, key, &mut where) { return Got.Miss }
+    if mem.starts_with(u8, u, "file://") {
+        fetch_file(file_base(u), where.as_slice(), out, why)
+    } else {
+        fetch_http(env, where.as_slice(), out, why)
+    }
 }
 
 // Counts what the remote said for a read of entry `key` of `ns` (the
