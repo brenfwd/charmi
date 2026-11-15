@@ -407,6 +407,9 @@ class FindTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         os.environ.pop(staticlink.OPENSSL_ENV, None)
+        p = mock.patch.object(staticlink, "own_openssl_recipe", return_value="")
+        p.start()
+        self.addCleanup(p.stop)
 
     def entry(self, name: str, libc_recipe: str, complete: bool = True, files: bool = True) -> str:
         d = os.path.join(self.d, "cache", name)
@@ -432,6 +435,20 @@ class FindTests(unittest.TestCase):
         os.makedirs(bare)
         self.assertEqual(staticlink.libc_recipe(bare), "4638d31609ac")  # from the name, without a VERSION
         self.assertEqual(staticlink.libc_recipe(os.path.join(self.d, "somewhere")), "")
+
+    def test_skips_an_entry_another_tree_built_from_another_recipe(self):
+        mine = self.entry("openssl-3.5.9-x86_64-aaaaaaaaaaaa", "111111111111")
+        other = self.entry("openssl-3.5.9-x86_64-bbbbbbbbbbbb", "111111111111")
+        os.utime(os.path.join(other, "COMPLETE"), (2**31, 2**31))  # the newest, so it won without the check
+        for d, rhash in ((mine, "aaaaaaaaaaaa"), (other, "bbbbbbbbbbbb")):
+            write(os.path.join(d, "VERSION"),
+                  "OpenSSL 3.5.9 (x86_64, built against LLVM-libc 111111111111, recipe " + rhash + ")\n")
+        with mock.patch.object(staticlink, "own_openssl_recipe", return_value="aaaaaaaaaaaa"):
+            self.assertEqual(staticlink.find_openssl("x86_64", self.libc("111111111111"), None), (mine, ""))
+        with mock.patch.object(staticlink, "own_openssl_recipe", return_value="cccccccccccc"):
+            got, why = staticlink.find_openssl("x86_64", self.libc("111111111111"), None)
+        self.assertEqual(got, "")
+        self.assertIn("openssl-3.5.9-x86_64-bbbbbbbbbbbb", why)
 
     def test_picks_the_entry_built_against_the_libc_in_use(self):
         a = self.entry("openssl-3.5.9-x86_64-aaaaaaaaaaaa", "111111111111")

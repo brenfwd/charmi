@@ -243,6 +243,20 @@ class QueueTest(unittest.TestCase):
         entry.move("landed", commit="abc")
         self.assertEqual(self.lanes("landed"), ["a"])
 
+    def test_gate_tests_that_match_nothing_are_dropped_with_a_note(self):
+        xcli = os.path.join(self.worktree, "tools", "xcli")
+        os.makedirs(xcli)
+        with open(os.path.join(xcli, "__init__.py"), "w", encoding="utf-8"):
+            pass
+        with open(os.path.join(xcli, "build.py"), "w", encoding="utf-8") as f:
+            f.write("def split_test_targets(argv):\n    return argv\n"
+                    "def unmatched_targets(groups):\n    return ['-k typo', 'std.none']\n")
+
+        class E:
+            lane, tests = "a", "-k typo real std.none tests.unit.test_a typo"
+        self.assertEqual(qr.matched_tests(self.worktree, E()), ["real", "tests.unit.test_a"])
+        self.assertIn(" NOTE a: GATE_TESTS target(s) matching no test, not run: -k typo, std.none", self.events())
+
     def test_nofix_ends_the_wait_once(self):
         self.assertFalse(qr.take_nofix())
         with contextlib.redirect_stdout(io.StringIO()):
