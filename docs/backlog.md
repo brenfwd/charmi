@@ -312,13 +312,11 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **Done (comptime-meta-2, D-3011)**: 11p (D-1750 item 5), a type match `comptime match F { bool => .., u8 | i8 =>
   .., _ => .. }`, no-arm error C014; guards stay `_ => comptime if ..`.  Migrating codec's `put_value` is a minecraft
   follow-up.
-- 11p (D-1750 item 6), `meta.TypeSet`: generators that walk nested types keep the visited set as a byte string of
-  names (codec: `|`-separated `seen_has` / `seen_add`; std.json.derive: length-prefixed); a comptime set of types
-  needs comptime `[]type` values.  Repro: `seen_has` in examples/minecraft/src/mc/proto/codec.charmi.
-- 11p review (D-1755 items 2, 6), comptime string builders: a recursive function that returns a `[]u8` built from a
-  value computed inside a `comptime { }` block (`header(f.ty, text.concat(p, "."))` inside `comptime { for f in .. }`)
-  is C008 "`f` is not known when this call is checked"; and C012 points at the whole `text.fmt` call, not at the
-  tuple element it cannot show.  Repro: a nested CSV header generator over `T.fields` returning `[]u8`.
+- **Done (comptime-meta-3, D-3014)**: `std.meta.TypeSet` with `comptime self` methods.  Phase B: std/json/derive's
+  `seen_add` / `seen_has` become `seen.with(T)` / `seen.has(T)` once the seed accepts `comptime self` method calls.
+- **Done (comptime-meta-3, D-3015)**: C012 at the tuple element / placeholder; C008's help names the index recursion.
+  Left (size L, lane `comptime-lazy-instances`): a recursive builder called with a value its own `comptime { for .. }`
+  computes (comptime arguments evaluated lazily, while the enclosing comptime code runs).
 - 11p phase B (D-1756), std/str/format.charmi keeps a comptime `cat` with `unsafe` writes for `Formatted.text`'s
   buffer (not a message), which `text.concat` could replace once measured.  (`hides_reflection`'s two copies are
   one since D-1757.)
@@ -370,7 +368,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   errdefer-guarded locals.  Fix: `build` reads fields into hidden locals with an `errdefer` that disposes each
   (`mem.dispose`) when a later one fails; owner: 11q unit 5 (Minecraft migration, which needs it for `gen_decode`).
 - `f.annotation(A)` / `of_field` accept any struct `A`, also one never used as an annotation: a typo of `json` for an
-  unrelated struct reads `None` silently.  Needs a notion of "annotation type" (D-1760 has none by design).
+  unrelated struct reads `None` silently.  Decided (D-3016): an `@annotation` marker on the struct, an error for an
+  unmarked one after a phase B marks std's annotation types; size M, lane `annotation-types`.
 
 ### std.wire follow-ups (phase 11q unit 3, 2026-11-11; D-1766 "Reviews"; owner: 11q unit 4 unless noted)
 - Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
