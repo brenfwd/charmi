@@ -26,6 +26,10 @@ import sys
 import time
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
+if COORD_DIR not in sys.path:
+    sys.path.insert(0, COORD_DIR)
+import worktrees  # noqa: E402  (shared worktree state and removal, also `./x worktrees`)
+
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 PROTECTED = {"master", "main", "green", "HEAD"}
 SNAPSHOT_GRACE_HOURS = 1.0  # charmi-wip-snapshot writes every 10 minutes while a lane runs
@@ -153,8 +157,8 @@ def archive_and_remove_worktrees(
         wt = os.path.join(parent, f"charmi-{lane}")
         if not os.path.isdir(wt) or os.path.abspath(wt) == os.path.abspath(root):
             continue
-        dirty = _git(wt, "status", "--porcelain", check=False)
-        if dirty.returncode != 0 or dirty.stdout.strip():
+        tracked, untracked = worktrees.dirty_state(wt, ignore_untracked=False)
+        if tracked or untracked:
             continue
         wt_head = _git(wt, "rev-parse", "HEAD", check=False).stdout.strip()
         if not wt_head:
@@ -167,8 +171,7 @@ def archive_and_remove_worktrees(
             os.makedirs(archive_dir, exist_ok=True)
             shutil.copy2(state_file, os.path.join(archive_dir, f"{lane}-STATE.md"))
         if not dry_run:
-            r = _git(root, "worktree", "remove", wt, check=False)
-            if r.returncode != 0:
+            if worktrees.remove_worktree(root, worktrees.Worktree(wt)):
                 continue
         removed.append(wt)
     return removed

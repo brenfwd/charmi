@@ -37,8 +37,8 @@ pub fn main(env: Env) !void {
 
     var xs: [7]i32 = [1, 2, 3, 4, 5, 6, 7]
     add_all(&mut xs, 100)
-    io.print(&mut out, "added:")?
-    for x in xs { io.print(&mut out, " {}", x)? }
+    out.print("added:")?
+    for x in xs { out.print(" {}", x)? }
     out.println("")?
 
     // `std.simd` has the common loops written already, and they work on any slice length.

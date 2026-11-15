@@ -61,6 +61,10 @@ COMMANDS = (
             "if it conflicts or fails); `queue LANE...` gates one batch by hand", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
+    Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",
+            "Table of every worktree (branch, merged, dirty, pushed, locked, age); --prune removes merged clean ones\n"
+            "(+ `branch -d`) and stale agent-* ones, --unmerged-pushed also the pushed unmerged ones (branch kept)",
+            COORD, "coord"),
     Command("decision", "decision <new|assign>", "Manage conflict-free notes in docs/decisions/unassigned/", COORD,
             "coord", aliases=("decisions",)),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
