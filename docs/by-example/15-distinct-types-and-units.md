@@ -13,6 +13,7 @@ const Seconds = distinct(.additive) f64
 
 const Speed = Meters / Seconds  // a unit of measure: the product of two units
 const Millis = distinct(.additive, .scale = Seconds / 1000) i64  // 1 Millis is Seconds / 1000
+const Micros = distinct(.additive, .scale = Millis / 1000) i64
 const Kilometers = distinct(.additive, .scale = Meters * 1000) f64
 const Hours = distinct(.additive, .scale = Seconds * 3600) f64
 
@@ -40,12 +41,16 @@ pub fn main(env: Env) !void {
     let v = speed(d, Seconds.from(60.0))
     let back: Meters = v * Seconds.from(60.0)  // Meters/Seconds * Seconds is Meters
     out.println("distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
+    out.println("debug {:?}, unit {:u}", v, v)?  // `{:?}` adds the unit, `{:u}` is the unit alone
     let lap = Millis.from(1500)
     out.println("lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
     let kmh = Kilometers.from(90.0) / Hours.from(1.0)  // Kilometers/Hours
     out.println("90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
     let t = Seconds.from(1.2346)
     if t.to_round(Millis) is Some(ms) { out.println("{} s is {} ms", t, ms)? }  // ?Millis: NaN has none
+    let early = Micros.from(-1500)
+    let (lo, near, hi) = (early.to_floor(Millis), early.to_round(Millis), early.to_ceil(Millis))
+    out.println("{:?}: floor {}, round {}, ceil {}", early, lo, near, hi)?
     // `speed(Seconds.from(1.0), d)` would not compile: the units are swapped.
     Ok()
 }
@@ -56,9 +61,11 @@ $ charmi run 15-distinct-types-and-units.charmi
 ids equal: false, raw 8
 user 7: ada
 distance 300.0 m, speed 5.0 m/s, ratio 1.0
+debug 5.0 Speed, unit Speed
 lap speed 200.0 m/s
 90 km/h is 25.0 m/s
 1.2346 s is 1235 ms
+-1500 Micros: floor -2, round -2, ceil -1
 ```
 
 - A plain `distinct u32` has comparison and hashing only, so it works as a `Map` key.

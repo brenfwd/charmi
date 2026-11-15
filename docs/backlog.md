@@ -549,16 +549,9 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 
 ## Units: units-3 ergonomics review leftovers (lane units-3, 2026-11-15; decision unit-rounding-conversions)
 
-- **A unit printed by its full path** (`std.units.Seconds` in a help where the user wrote `units.Seconds`): print the
-  path as written, with item 683's alias names (lane units-4, S).
-- **`x.to_ceil(U)`** is the generic "no method" error suggesting `n.raw().to_ceil(..)`: say `to_floor` / `to_round`
-  exist, or add `to_ceil` (one line beside `to_floor`) when a program asks (S).
-- **`x.to_round(i64)`** says "`to` converts to a unit of measure": name the method called (S; `to_target` takes the
-  name already, the message ignores it).
-- **The `?` of the second method in the T058 help** ("`x.to_round(Millis)?` (or `to_floor`)"): say both share the
-  result type (S).
-- **`std.units` has no integer units** (`Millis` over `i64`), so its rounding examples declare their own; add a few
-  and a `std.units` test of `to_round` / `to_floor` (S).
-- **Spec 'Rounding conversions'** is a run-in inside one long units paragraph (`./x doc spec` cannot find it): split
-  the units bullet into sub-headings (types, scales, rounding, std.units) and add a negative-value floor/round
-  example to by-example 15 (S).
+- Fixed in lane units-5: a unit printed by its full path (`std.units.Seconds`); diagnostics print the last name
+  unless it is ambiguous, and a derived unit by the alias of the module being checked (D-3111 units-5 amendment).
+- Fixed in lane units-4: `x.to_ceil(U)` added; `to_round(i64)` names the method called; the T058 help spells the
+  second method with its `?`; `std.units` has `Nanos` / `Micros` / `Millis` over `i64` with a rounding test; the
+  spec's units text is split into sub-headings, by-example 15 shows negative floor / round / ceil.  `T.unit` and
+  `{:?}` drop module paths (diagnostics too since lane units-5).
