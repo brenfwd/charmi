@@ -785,10 +785,14 @@ See examples/39_compress.charmi.
 constant-time helpers, `Secret(N)` key material, AES-256-GCM and
 ChaCha20-Poly1305 for new protocols, and AES-128-CFB8 and RSA PKCS#1 v1.5
 for old protocols that require them (std.pipe's layers over them:
-"Encryption" in the std.pipe section).  AES and RSA call
-OpenSSL 3 (libcrypto), so a program importing `std.crypto.aes` or
-`std.crypto.rsa` links `-lcrypto`; `std.crypto.random` and `std.crypto.ct`
-link nothing.
+"Encryption" in the std.pipe section).  RSA calls OpenSSL 3 (libcrypto),
+so a program using `std.crypto.rsa` links `-lcrypto`.  The ciphers are
+std's own and link nothing (D-3044, D-3045): AES runs on AES-NI and
+PCLMULQDQ (x86-64) or the ARMv8 AES and PMULL instructions where the CPU
+has them (`arch.cpu_has`, checked when a key is set up), else on a
+constant-time portable path (bit-sliced S-box, no secret-indexed table;
+wasm32 always); ChaCha20-Poly1305 is constant time by construction.
+`std.crypto.random` and `std.crypto.ct` link nothing either.
 
 ```
 import std.crypto.aes
@@ -843,12 +847,23 @@ g.deinit()
   `Aes128Cfb8.encryptor_for(&key, &iv)` / `decryptor_for` take one.  A
   move is a bitwise copy, so the storage a `Secret` moved out of keeps its
   bytes until reused.
-* **`ChaCha20Poly1305`** has `Aes256Gcm`'s interface (OpenSSL's, RFC
-  8439); both also have `seal_in_place` / `open_in_place`.
+* **`ChaCha20Poly1305`** has `Aes256Gcm`'s interface (RFC 8439; fast
+  without AES instructions); both also have `seal_in_place` /
+  `open_in_place`.
 * Every cipher and key is linear: release it with `deinit()`; an
-  `errdefer x.deinit()` covers `?`.  Failures are `CryptoError` values:
-  `OutOfMemory`, `InvalidLength` (an output of the wrong size: nothing is
-  written), `InvalidKey`, `DecryptFailed`, `AuthFailed`, `Backend(code)`.
+  `errdefer x.deinit()` covers `?`.  Failures are `CryptoError` values.
+  The ciphers return only `InvalidLength` (an output of the wrong size:
+  nothing is written; their constructors cannot fail with a key of the
+  right size) and `AuthFailed`; RSA also `OutOfMemory`, `InvalidKey`,
+  `DecryptFailed`, `BadSignature` and `Backend(code)` (an OpenSSL error).
+
+```
+var e = aes.Aes128Cfb8.encryptor(&key, &iv)?   // key, iv: [16]u8
+errdefer e.deinit()
+e.update(plain, &mut out)?                     // out.len == plain.len
+e.update_in_place(&mut more)?                  // a stream: any split gives the same bytes
+e.deinit()
+```
 
 ## Base64: `std.base64`
 
@@ -1520,8 +1535,8 @@ into directly and `link.commit(n)` keeps the `n` bytes that arrived (no copy, fo
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
 framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
 
-**Encryption** (`import std.pipe.cipher`, D-1891; a module of its own so that std.pipe alone links no OpenSSL and
-builds for WASI).  Its layers hold a key and an OpenSSL context per direction, so they are linear: put them in a
+**Encryption** (`import std.pipe.cipher`, D-1891; a module of its own; its ciphers are std's own, D-3044, so it builds
+for WASI too).  Its layers hold an expanded key per direction, so they are linear: put them in a
 `pipe.Switch` and switch them on with `link.enable_key(T, key)?`, which takes a `crypto.Secret` (consumed: the stack
 wipes it once both directions are made, so one key is not enabled twice by accident).
 
@@ -1710,7 +1725,7 @@ the host).  The differences a program can notice:
   with `EEXIST`, and reports a `Waker`'s wake-up once (`reset` has nothing to do).
 * Page sizes differ (4 KiB, up to 64 KiB, 16 KiB): thread stacks are rounded up
   to them.
-* OpenSSL (`std.crypto.aes`, `std.crypto.rsa`) links `-lcrypto` everywhere; on a
+* OpenSSL (`std.crypto.rsa`, `std.tls`) links `-lcrypto` everywhere; on a
   Mac with Homebrew pass `--link-arg -L$(brew --prefix openssl@3)/lib` (or put it
   in `[build] link_args`).
 
@@ -1788,7 +1803,7 @@ limit is exact everywhere.  So files, pipes, sockets,
 * **OpenSSL is built from source for LLVM-libc** (D-459).  A distribution's `libcrypto.a` is
   built for glibc, so `tools/openssl_build.py` compiles OpenSSL 3.5 LTS (pinned, sha256-checked)
   against the LLVM-libc entry's headers and links the result into a program that uses
-  `std.crypto.aes`, `std.crypto.rsa` or an `@link("crypto")`; a program without them links no
+  `std.crypto.rsa`, `std.tls` or an `@link("crypto")` (the ciphers are native, D-3044); a program without them links no
   OpenSSL (a static hello is 0.7 MB, `examples/40_crypto` 5.9 MB, 4.8 MB stripped).  Only
   `libcrypto` is built (no `libssl`: std has no TLS), with no engines, dynamic loading,
   legacy provider, stdio or posix-io BIOs or config file, and `getrandom` as the
@@ -1806,7 +1821,7 @@ limit is exact everywhere.  So files, pipes, sockets,
   `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
   checked against the OpenSSL entry's `libcrypto.a`; objects given with `--link-arg` are
   linked as they are and their undefined symbols are checked too.  A program that imports
-  `std.crypto.aes` or `rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
+  `std.crypto.rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
   entry; an `--openssl` directory of another architecture, or a damaged `libcrypto.a`, is a
   D012 naming it (D-460).
 
