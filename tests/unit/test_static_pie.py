@@ -154,6 +154,7 @@ class PieLinkTests(unittest.TestCase):
                     k = args.index("ld.lld")  # after the wrapper's own words: `[FOO=1] zig`
                     self.assertEqual(args[:k], ([] if wrapper is None else ["FOO=1"] if wrapper == "env" else [])
                                      + ([] if wrapper is None else [args[k - 1]]))
+                    self.assertEqual(os.path.basename(args[k - 1]) if wrapper else "zig", "zig")
                     self.assertEqual(args[k + 1:k + 4], ["-static", "-pie", "--no-dynamic-linker"])
                     self.assertNotIn(sub, args)
                     self.assertNotIn("-target", args)
@@ -404,10 +405,6 @@ class RealPieTests(unittest.TestCase):
             self.assertEqual(p.returncode, 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ZigDetectionMirrorTests(unittest.TestCase):
     """tools/staticlink.py's `is_zig_cc` / `linker_args` (the mirror of charmc's, which
     `PieLinkTests` drives through a fake `$CC`)."""
@@ -433,3 +430,8 @@ class ZigDetectionMirrorTests(unittest.TestCase):
         cmd = staticlink.static_link_command(["ccache", "zig", "cc", "-target", "x"], "/l", "x86_64-linux", "x86_64",
                                              "o.o", "out", [], [], stub_path="s.o")
         self.assertEqual(cmd[:3], ["ccache", "zig", "ld.lld"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
