@@ -143,8 +143,8 @@ unsafe fn cipher_ctx(pkey: *mut Pkey, decrypt: bool, pad: Pad) CryptoError!*mut 
     } else {
         r = openssl.EVP_PKEY_encrypt_init(c)
     }
-    var set: CryptoError!void = Err(backend())
-    if r == 1 { set = set_padding(c, pad) }
+    var set: CryptoError!void = Ok({})
+    if r != 1 { set = Err(backend()) } else { set = set_padding(c, pad) }
     if set.is_err() {
         openssl.EVP_PKEY_CTX_free(c)
         set?
@@ -393,11 +393,12 @@ fn pem_body(text: []u8, private: bool, body: []mut u8) CryptoError!usize {
     loop {
         let line = next_line(text, &mut at) ?? return Err(CryptoError.InvalidKey)
         if pem_label(line, PEM_BEGIN) is Some(l) {
-            label = l
-            break
+            if pem_label_fits(l, private) {
+                label = l
+                break
+            }
         }
     }
-    if not pem_label_fits(label, private) { return Err(CryptoError.InvalidKey) }
     var n: usize = 0
     loop {
         let line = next_line(text, &mut at) ?? return Err(CryptoError.InvalidKey)
@@ -848,8 +849,14 @@ test "fixed OAEP and PKCS#1 v1.5 ciphertexts decrypt" (alloc: Allocator) {
     var m2 = List(u8).init(alloc)
     errdefer m2.deinit()
     k.decrypt_oaep_sha256(c1.as_slice(), &mut m1)?
-    k.decrypt_pkcs1v15(c2.as_slice(), &mut m2)?
-    let ok = ct.eq(m1.as_slice(), TEST_SECRET) and ct.eq(m2.as_slice(), TEST_SECRET)
+    // Below OpenSSL 3.2 `decrypt_pkcs1v15` refuses (no implicit rejection).
+    var ok = ct.eq(m1.as_slice(), TEST_SECRET)
+    if openssl.version_num() < openssl.IMPLICIT_REJECTION_VERSION {
+        ok = ok and (k.decrypt_pkcs1v15(c2.as_slice(), &mut m2) is Err(CryptoError.Backend(0)))
+    } else {
+        k.decrypt_pkcs1v15(c2.as_slice(), &mut m2)?
+        ok = ok and ct.eq(m2.as_slice(), TEST_SECRET)
+    }
     flip(&mut c1, 0)
     m1.clear()
     let tampered = (k.decrypt_oaep_sha256(c1.as_slice(), &mut m1) is Err(CryptoError.DecryptFailed))
@@ -907,30 +914,202 @@ fn private_pem_fails(text: []u8) bool {
     }
 }
 
-test "from_pem refuses the wrong kind of block and broken text" {
-    let mismatched =
-        \\-----BEGIN PRIVATE KEY-----
-        \\MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCwGyoJKNcAmMQ3fVfE0IM4i8fZ
-        \\-----END PUBLIC KEY-----
+fn private_pem_loads(text: []u8) bool {
+    match RsaPrivateKey.from_pem(text) {
+        Ok(k) => {
+            k.deinit()
+            true
+        },
+        Err(_) => false,
+    }
+}
+
+// Appends `text` to `out`.
+fn cat(out: &mut List(u8), text: []u8) !void {
+    for b in text { out.push(b)? }
+    Ok()
+}
+
+// Rebuilds `TEST_KEY_PEM`'s body (PKCS#8, so its BEGIN line is 27 bytes
+// and its END line 25) between `begin` and `end` lines, each followed by a
+// line break unless empty.
+fn retag(out: &mut List(u8), begin: []u8, end: []u8) !void {
+    let body = TEST_KEY_PEM.slice(28, TEST_KEY_PEM.len - 25) ?? ""
+    cat(out, begin)?
+    cat(out, "\n")?
+    cat(out, body)?
+    cat(out, end)
+}
+
+test "from_pem refuses the wrong kind of block and broken text" (alloc: Allocator) {
+    // a valid private-key body under the wrong END line, and under a label
+    // of an encrypted key
+    var mismatched = List(u8).init(alloc)
+    errdefer mismatched.deinit()
+    retag(&mut mismatched, "-----BEGIN PRIVATE KEY-----", "-----END PUBLIC KEY-----")?
+    var encrypted = List(u8).init(alloc)
+    errdefer encrypted.deinit()
+    retag(
+        &mut encrypted,
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----END ENCRYPTED PRIVATE KEY-----",
+    )?
+    var missing_end = List(u8).init(alloc)
+    errdefer missing_end.deinit()
+    retag(&mut missing_end, "-----BEGIN PRIVATE KEY-----", "")?
+    var intact = List(u8).init(alloc)
+    errdefer intact.deinit()
+    retag(&mut intact, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----")?
     let bad_base64 =
         \\-----BEGIN PRIVATE KEY-----
         \\MIGf!!!!
         \\-----END PRIVATE KEY-----
-    let encrypted =
-        \\-----BEGIN ENCRYPTED PRIVATE KEY-----
-        \\MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCwGyoJKNcAmMQ3fVfE0IM4i8fZ
-        \\-----END ENCRYPTED PRIVATE KEY-----
     let refused = private_pem_fails("") and
         private_pem_fails("no block here") and
         private_pem_fails(TEST_PUB_PEM) and
-        private_pem_fails(mismatched) and
+        private_pem_fails(mismatched.as_slice()) and
+        private_pem_fails(missing_end.as_slice()) and
         private_pem_fails(bad_base64) and
-        private_pem_fails(encrypted)
+        private_pem_fails(encrypted.as_slice()) and
+        private_pem_fails(TEST_ED25519_PEM)
+    // the helper itself yields a key when nothing is wrong
+    let control = private_pem_loads(intact.as_slice())
     var pub_refused = false
     match RsaPublicKey.from_pem(TEST_KEY_PEM) {
         Ok(k) => { k.deinit() },
         Err(CryptoError.InvalidKey) => { pub_refused = true },
         Err(_) => {},
     }
-    testing.expect(refused and pub_refused)?
+    intact.deinit()
+    missing_end.deinit()
+    encrypted.deinit()
+    mismatched.deinit()
+    testing.expect(refused and pub_refused and control)?
 }
+
+test "from_pem takes CRLF line breaks and skips a leading CERTIFICATE block" (alloc: Allocator) {
+    var crlf = List(u8).init(alloc)
+    errdefer crlf.deinit()
+    for b in TEST_KEY_PEM {
+        if b == b'\n' { cat(&mut crlf, "\r")? }
+        crlf.push(b)?
+    }
+    var chain = List(u8).init(alloc)
+    errdefer chain.deinit()
+    cat(&mut chain, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")?
+    cat(&mut chain, TEST_KEY_PEM)?
+    let both = private_pem_loads(crlf.as_slice()) and private_pem_loads(chain.as_slice())
+    // a block of another kind alone is still refused
+    let only_cert = private_pem_fails("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    chain.deinit()
+    crlf.deinit()
+    testing.expect(both and only_cert)?
+}
+
+test "from_der refuses bytes after the key" (alloc: Allocator) {
+    let k = RsaPrivateKey.from_pem(TEST_KEY_PEM)?
+    errdefer k.deinit()
+    var der = List(u8).init(alloc)
+    errdefer der.deinit()
+    k.public_key_der(&mut der)?
+    let exact = match RsaPublicKey.from_der(der.as_slice()) {
+        Ok(p) => {
+            p.deinit()
+            true
+        },
+        Err(_) => false,
+    }
+    der.push(0)?
+    let trailing = match RsaPublicKey.from_der(der.as_slice()) {
+        Ok(p) => {
+            p.deinit()
+            false
+        },
+        Err(CryptoError.InvalidKey) => true,
+        Err(_) => false,
+    }
+    der.deinit()
+    k.deinit()
+    testing.expect(exact and trailing)?
+}
+
+test "a 4096-bit PEM key signs and verifies" (alloc: Allocator) {
+    let rng = random.make_random()
+    errdefer random.retire_random(rng)
+    let k = RsaPrivateKey.from_pem(TEST_KEY_4096_PEM)?
+    errdefer k.deinit()
+    let pk = k.public_key()?
+    errdefer pk.deinit()
+    var sig = List(u8).init(alloc)
+    errdefer sig.deinit()
+    k.sign_pss_sha256(&rng, TEST_MSG, &mut sig)?
+    let pss = pk.verify_pss_sha256(TEST_MSG, sig.as_slice()).is_ok()
+    sig.clear()
+    k.sign_pkcs1v15_sha256(TEST_MSG, &mut sig)?
+    let v15 = pk.verify_pkcs1v15_sha256(TEST_MSG, sig.as_slice()).is_ok()
+    let sized = k.bits() == 4096 and pk.bits() == 4096 and sig.len() == 512
+    sig.deinit()
+    pk.deinit()
+    k.deinit()
+    random.retire_random(rng)
+    testing.expect(pss and v15 and sized)?
+}
+
+const TEST_ED25519_PEM =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MC4CAQAwBQYDK2VwBCIEIPOoPF7sG3A5qaCfOp+mgvCpeO4dHJ+V+FvfgkNXaH8H
+    \\-----END PRIVATE KEY-----
+
+const TEST_KEY_4096_PEM =
+    \\-----BEGIN PRIVATE KEY-----
+    \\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
+    \\bmyfxmf29ptgnyXe7DuiuEmsGGupyw==
+    \\-----END PRIVATE KEY-----
