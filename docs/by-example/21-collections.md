@@ -17,6 +17,9 @@ import std.str.Str
 const PORTS = StaticMap([]u8, u16).init(&[("http", 80), ("https", 443), ("ssh", 22)])
 // `K` and `V` from the entries: a `StaticMap([]u8, []u8)`.
 const MIME = static_map(&[("html", "text/html"), ("css", "text/css")])
+// Once one entry names the enum, the others write `.Green`.
+const Light = enum { Red, Amber, Green }
+const WAIT_SECONDS = static_map(&[(Light.Red, 30), (.Amber, 3), (.Green, 0)])
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -65,6 +68,7 @@ pub fn main(env: Env) !void {
         PORTS.contains("ftp"),
         MIME.get("css") ?? "?",
     )?
+    out.println("wait at amber: {} s", WAIT_SECONDS.get(.Amber) ?? 0)?
     Ok()
 }
 ```
@@ -78,6 +82,7 @@ after remove: has a = false
 set: 3 distinct, has 2 = true
 deque front 0
 static: https = 443, has ftp = false, css is text/css
+wait at amber: 3 s
 ```
 
 - `push`, `insert` and `entry` can fail with `AllocError`, so they take `?`.
@@ -88,7 +93,8 @@ static: https = 443, has ftp = false, css is text/css
 - Iterate with `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()`.
 - `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error.
   `static_map(&[..])` takes `K` and `V` from the entries: a string literal is `[]u8`, an integer literal `i32` unless
-  suffixed (`80u16`); `static_map([]u8, u16, &[("http", 80)])` names them.
+  suffixed (`80u16`); `static_map([]u8, u16, &[("http", 80)])` names them. Once one entry names an enum key
+  (`Light.Red`), the others write `.Amber`.
   It takes keys by value (`PORTS.get("https")`), since its entries are static data.
 
 Previous: [Allocators, Box and Shared](20-allocators.md) | [Index](README.md) | Next: [Interfaces and dyn](22-interfaces-and-dyn.md)
