@@ -23,6 +23,7 @@ import borrow_fn.holds_loan
 import borrow_fn.is_ext
 import borrow_fn.liveness.error
 import borrow_fn.liveness.first_report
+import borrow_fn.liveness.inst_uses_defs
 import borrow_fn.liveness.local_name
 import borrow_fn.liveness.pname
 import borrow_fn.liveness.quoted
@@ -605,6 +606,66 @@ fn conflict_help(kind: u8, loan_mut: bool) []u8 {
     "end the earlier borrow (its last use) before moving the value"
 }
 
+/// `conflict_help`, naming the line where the named local holding the earlier borrow `l` is last used after the
+/// conflict at `at` (the borrow ends there).
+fn conflict_help_at(
+    k: &mut Fc,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    kind: u8,
+    l: Loan,
+    at: ?Span,
+) Abort!Text {
+    let base = conflict_help(kind, l.mut_)
+    let holder = loan_holder(k, c, l.id)?
+    if holder == NONE { return ds.text(base) }
+    let line = last_use_line(k, c, ds, holder, at)? ?? return ds.text(base)
+    let hn = local_name(k, c, ds, cir.LocalId.try_from(holder)?, "None")?
+    let m = ds.mark()
+    ds.push(base)?
+    ds.push("; `")?
+    ds.push_text(hn)?
+    ds.push("`, which holds the borrow, is last used on line ")?
+    ds.push_u64(line as u64)?
+    Ok(ds.since(m))
+}
+
+/// The line of the last instruction after `after` (in the same file) that uses local `holder`.
+fn last_use_line(k: &Fc, c: &Cir, ds: &Diagnostics, holder: u32, after: ?Span) Abort!?u32 {
+    let from = after ?? return Ok(None)
+    var best: ?Span = None
+    var redefined: u32 = 0xffffffff
+    var cands = List(Span).init(k.alloc)
+    defer cands.deinit()
+    var uses = List(u32).init(k.alloc)
+    defer uses.deinit()
+    var defs = List(u32).init(k.alloc)
+    defer defs.deinit()
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            let sp = linearity.inst_span(&inst) ?? continue
+            if sp.file != from.file or sp.expansion != from.expansion or sp.start <= from.start {
+                continue
+            }
+            uses.clear()
+            defs.clear()
+            inst_uses_defs(c, &inst, &mut uses, &mut defs)?
+            if shas(defs.as_slice(), holder) and sp.start < redefined { redefined = sp.start }
+            if shas(uses.as_slice(), holder) { cands.push(sp)? }
+        }
+    }
+    // the holder reassigned after the conflict holds another borrow from there on
+    for sp in cands.as_slice() {
+        if sp.start >= redefined { continue }
+        if best is Some(b) and b.start >= sp.start { continue }
+        best = Some(sp)
+    }
+    let sp = best ?? return Ok(None)
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    Ok(Some(line))
+}
+
 fn report_conflict(
     k: &mut Fc,
     c: &Cir,
@@ -671,7 +732,7 @@ fn report_conflict(
     let note = ds.text(if element { ELEMENT_BORROW_NOTE } else { "the borrow is used later" })?
     if help.is_none() { help = kept_help(k, c, ds, l.id)? }
     if help.is_none() and not element and code != "L008" {
-        help = Some(ds.text(conflict_help(kind, l.mut_))?)
+        help = Some(conflict_help_at(k, c, ds, kind, l, span)?)
     }
     if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) {
         let notes = [note, kn]

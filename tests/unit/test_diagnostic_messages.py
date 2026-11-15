@@ -654,10 +654,54 @@ class HelpTextTests(MessageTestCase):
     def test_borrow_conflict_help(self):
         src = "fn f() void {\n    var x: u32 = 1\n    let r = &mut x\n    let q = &mut x\n    *r = 2\n    *q = 3\n}\n"
         self.assertIn("end the earlier borrow", self.diag(src, "B001").help)
+        self.assertIn("`r`, which holds the borrow, is last used on line 5", self.diag(src, "B001").help)
+
+    def test_n001_did_you_mean_local_and_item(self):
+        src = "const LIMIT: u32 = 3\nfn f(count: u32) u32 {\n    let total = count + 1\n    totl + LIMT\n}\n"
+        ds = [d for d in self.check(src) if d.code == "N001"]
+        self.assertEqual(["did you mean `total`?", "did you mean `LIMIT`?"], [d.help for d in ds])
+
+    def test_n001_no_suggestion_for_a_distant_name(self):
+        d = self.diag("fn f(count: u32) u32 {\n    zzzzzz\n}\n", "N001")
+        self.assertEqual("", d.help)
+
+    def test_t002_label_on_the_extra_arguments(self):
+        d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1, 2)\n}\n", "T002")
+        self.assertEqual((2, 23), (d.span.line, d.span.col))
+        d = self.diag("fn g(a: u32) u32 { a }\nfn f() u32 {\n    g(1, 2)\n}\n", "T002")
+        self.assertEqual((3, 10), (d.span.line, d.span.col))
+        self.assertIn("remove the last argument", d.help)
+
+    def test_t002_builtin_method_help(self):
+        d = self.diag("fn f(p: *u8) void {\n    unsafe { let _ = p.add() }\n}\n", "T002")
+        self.assertIn("pass the missing argument", d.help)
+
+    def test_n004_local_shadowing_an_import_alias(self):
+        src = "import std.io\nconst Cfg = struct { a: u32 }\nfn f(io: Cfg) void {\n    io.println(\"x\")\n}\n"
+        d = self.diag(src, "N004")
+        self.assertIn("a local here, so it hides the imported module `io`", d.help)
+
+    def test_l002_part_assignment_help(self):
+        src = (
+            TICKET
+            + "fn dup(p: [257]Ticket) ([257]Ticket, [257]Ticket) {\n    var big = p\n    let a = big\n"
+            + "    big[0] = Ticket.new(9)\n    (a, big)\n}\n"
+        )
+        d = self.diag(src, "L002")
+        self.assertIn("was consumed on line 13", d.help)
+        self.assertIn("assign a whole new value", d.help)
+
+    def test_user_messages_hide_the_instance_counter(self):
+        src = (
+            "const Shape = interface { fn area(self: &Self) u32 }\n"
+            "fn Wrap(comptime T: type) type { return struct { inner: T } }\n"
+            "fn h(comptime T: Shape, x: Wrap(T)) u32 { x.zzz }\n"
+        )
+        self.assertNotIn("#", self.diag(src, "N003").message)
 
     def test_l002_use_after_consume_help(self):
         d = self.diag(TICKET + "fn twice() u32 {\n    let t = Ticket.new(7)\n    let a = t.redeem()\n    a +% t.redeem()\n}\n", "L002")
-        self.assertIn("was consumed at the earlier use", d.help)
+        self.assertIn("was consumed on line 13", d.help)
 
 
 if __name__ == "__main__":
