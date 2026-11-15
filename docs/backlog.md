@@ -6,8 +6,6 @@ Triaged 2026-11-14: every entry below has an id, size, model and lane in docs/ch
 removes the entries it closes.
 
 
-- user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
-
 - 6i review #8 (minor), two fibers waiting on one descriptor through `fiber.wait_readable(S, &src)`: on Linux the second gets an `IoError` at once (epoll `EEXIST`), on macOS kqueue replaces the first registration so the first waiter is never woken; documented on the functions (D-400), but a uniform refusal (e.g. the scheduler tracking a waiter per descriptor, or `EV_ADD` checked against an existing registration) would remove the macOS hang. Repro: tests/backlog/6i_two_waiters_one_fd.charmi (prints `a 1 b 3` on Linux).
 - 6.1c (write-up, D-415), a fiber cannot wait on its socket and an `Inbox` (or two sources) at once, so every connection fiber in play wakes every 50 ms to drain its queue (the tick thread's packets wait up to 50 ms; an idle server of 50 players does 1,000 wakeups a second).  Repro: mc.net.server `play_loop` (`poll_packet`, then `drain`).
 - 6.1c (write-up, D-402, D-414; D-2910), 16 never-taken fallbacks remain of 47 (lane minecraft converted the ones range analysis proves to `xs[a..b]` / `xs[i]`, and derived the move deltas from `i16.try_from`): loop-carried bounds (`trim`'s `a <= b` after two `while` loops, a count `n <= props.len` after a filling loop, `nlen` from another function) and NBT node offsets the parser checked; each needs a range fact kept across a loop or stored in a struct.  Repro: `git grep -nE '\.get\([^)]*\) \?\? &|\.slice\([^)]*\) \?\? (""|[a-z_.]+\b)' -- examples/minecraft`.
@@ -235,11 +233,21 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 * A `[` in a glob is C004 (no character classes; D-2820), so a literal `[id].html` name cannot be matched.
 ### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
 
+- **`impl fn` follow-ups** (D-3030 reviews, 2026-11-15).  (1) A stateful returned closure (a counter factory) cannot
+  be written: a by-value capture is read-only (T005, whose help suggests `&mut`) and `&mut` of a local is B004 once
+  returned; a mutable by-value capture (`fn |var c| () { c += 1; c }`, the closure then called through a `var`) is
+  lane `closure-var-capture` (M: capture field mutability, call through `&mut self`, linearity).  (2) A fallible
+  closure-returning function: `!impl fn(..) R` / `E!impl fn(..) R` is S001 today (the error union's payload would be the
+  body's `Ok(..)` payload type); lane `closure-return-errunion` (S).  (3) `impl fn` written as a parameter type is
+  S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).
+
 - **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
   before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
   closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
   result standing for `_`.  The same lets `sort_by_key(fn (e) { e.id })` leave out `K` (`comptime K: type, comptime F:
-  fn(&T) K`: `K` from the closure's result; D-3289, `K` is written today).
+  fn(&T) K`: `K` from the closure's result; D-3289, `K` is written today).  D-3030 (`impl fn(..) R` results) settles
+  the spelling and the rule (the closure's result stands for `_` as a body's value stands for `impl fn`'s type); lane
+  `closure-bound-result` (M): `template_call.left_out_type` checks the closure before binding the result's parameter.
 
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 

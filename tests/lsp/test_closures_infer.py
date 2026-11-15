@@ -1,7 +1,8 @@
 """The language server and phase 11x's inference (decisions D-1831, D-1833): hover on a closure parameter written
 without a type shows the type the expected `fn` type gives it; signature help at a call that leaves out a comptime
 type argument (`mem.swap(&mut a, &mut b)`) highlights the parameter the argument fills, not `comptime T: type`; the
-same for a closure bound `comptime F: fn(u32) bool` (D-2690), whose closure's parameters hover with the bound's types."""
+same for a closure bound `comptime F: fn(u32) bool` (D-2690), whose closure's parameters hover with the bound's types;
+a function returning `impl fn(u32) u32` (D-3030) hovers with that result."""
 
 from __future__ import annotations
 
@@ -26,6 +27,8 @@ fn read(p: Pt) u32 { p.x }
 
 fn apply_bound(comptime F: fn(u32) bool, x: u32, f: F) bool { f(x) }
 
+fn make_adder(n: u32) impl fn(u32) u32 { fn |n| (k) { k +% n } }
+
 const Shape = interface { fn area(self: &Self) u32 }
 
 const Sq = struct {
@@ -40,6 +43,8 @@ pub fn main(env: Env) void {
     let cap: u32 = 3
     let big = apply_bound(4, fn |cap| (m) { m > cap })
     _ = big
+    let add = make_adder(2)
+    _ = add(1)
     var a: u32 = 1
     var b: u32 = 2
     mem.swap(&mut a, &mut b)
@@ -109,6 +114,11 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertEqual(self.active_label(sh), "x: u32")
         sh = self.signature("apply_bound(4, ", len("apply_bound(4, "))
         self.assertEqual(self.active_label(sh), "f: F")
+
+    def test_impl_fn_result(self):
+        # D-3030: the signature shows `impl fn(..)` as written; the returned closure's parameter has its type
+        self.assertIn("impl fn(u32) u32", self.hover("make_adder(2)", 1))
+        self.assertIn("k: u32", self.hover("fn |n| (k)", len("fn |n| (")))
 
     def test_constrained_type_argument_left_out(self):
         # `comptime S: Shape` is inferred from `s: &S` (lane infer-type-args): the first argument fills `s`
