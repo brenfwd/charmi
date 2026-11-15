@@ -1111,7 +1111,7 @@ of the protocol's kind), decodes the packet with that id from the rest of `data`
 for a packet struct or a dispatch enum value.  Two packets of one enum with the same id are a compile error naming
 both.  `dispatch` decodes every packet of its enum, so an enum holding an encode-only packet (one with a `.List`
 field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`; a protocol that knows and ignores some packets lists them on the enum with
-`@wire.skip(&[0x01, 0x04])` (a list-valued annotation is written `&[..]`); `dispatch_skipping(proto, E, data, cx) Error!?E`
+`@wire.skip([0x01, 0x04])` (an array literal is the list, D-3310); `dispatch_skipping(proto, E, data, cx) Error!?E`
 gives `None` for those ids (their fields unread), `wire.skipped(E)` is the list and `wire.is_skipped(E, id)` asks one:
 
 ```
@@ -1126,7 +1126,7 @@ pub const Hello = struct {
 @wire.since(4)                                          // the packet exists from version 4 on
 pub const Cookie = struct { @wire.field(.Bytes, max = 8) pub data: []u8 }
 
-@wire.skip(&[0x01, 0x04])                               // known, ignored
+@wire.skip([0x01, 0x04])                                // known, ignored
 pub const ServerIn = enum { Hello(Hello), Cookie(Cookie) }
 
 match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version))? {

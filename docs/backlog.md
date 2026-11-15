@@ -371,55 +371,23 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### std.wire follow-ups (phase 11q unit 3, 2026-11-11; D-1766 "Reviews"; owner: 11q unit 4 unless noted)
 - Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
   fails (the entry above); then lift the check (std/wire.charmi `linear_message`).
-- Done in unit 4 (D-1767): length-delimited sub-messages (`.Sub`, `out.mark()` / `out.prefix_from`), a per-field
-  varint byte cap (`max_bytes`).  Bit fields (`@wire.bits(n)`) and conditional fields (`@wire.present_if`) are done
-  (lane std-wire, D-2780).  Open from that lane's reviews: `present_if` reads only a flag of the same struct (MQTT's
-  `qos` is in the outer fixed header); encode drops a `Some` whose flag is clear silently and `Missing` does not name
-  the flag; `OutOfRange` could print the range (-8..7); `VarIntTooLong` does not say its cap; a `.Sub` `TooLong` from
-  `prefix_from` has no unit; an uncaught `wire.Error` out of `main` prints only the variant (not `format`).
-- Done: `wire.Seq(proto, T, max)` (D-2822) decodes a `[]T` without allocating; Minecraft's Known Packs use it, and no
-  `decode_alloc` is added (D-3314).  Annotations on enum variants (D-3311); std.json / std.cli variant renames use
-  them in phase B (after the next seed).
-- From the unit 4 ergonomics review (D-1767 "Reviews"; `max_bytes` on prefixes done, D-2780): `invalid(offset, value)` takes only a number (a reason
-  string would put a reference in `Error`, D-1766: a static-string table index would do); custom codecs repeat
-  `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
-  prefixes (only `.Sub` and varint fields have it); conditional fields block a declarative MQTT PUBLISH.
-- From the Minecraft migration (unit 5, D-1768; owner: a std.wire follow-up unit unless noted):
-  * Done (lane fielddefaults-b, D-3265): `Protocol.unit` (default `.Bytes`); Minecraft sets `unit: .Utf16` once.
-  * `dispatch_skipping(.., &E.SKIP)` (D-2780) removed `codec.dispatch`'s loop; the server's `read_login` still loops
-    (it reads frames, not packets), and `skip = (..)` on the enum waits for the item below.
-  * Done (D-3312): an inferred error set takes `wire.Error` through `ProtoError`'s `@from Wire(..)`; the one-error-type
-    test helpers are gone.
-  * `Error.name()` exists (D-2780), but `types.wire_name` stays: it maps to the protocol's own names, which
-    tests/minecraft/test_fuzz.py pins ("OutOfRange").
-  * Done: Known Packs decode into `wire.Seq` (D-3314).
+- Done (D-1767, D-2780, D-3300, D-3301, D-3310..D-3314, D-3265; closed by lane std-wire-4): `.Sub` and `max_bytes` on
+  every prefix; `@wire.bits(n)`, `@wire.present_if` (also `"header.qos"`), its encode check and messages; the
+  `OutOfRange` range, `VarIntTooLong` cap, `.Sub` unit; `invalid_because`; `wire_read` / `wire_write` without `cx`;
+  `Protocol.unit`; `dispatch_skipping` with `@wire.skip([..])` on the enum (bare list, phase B of D-3310 done);
+  `Error.name()`, `TooDeep`; `In.line` / `In.decimal` / `In.peek`, `Prefix.Decimal`, `Ok()` tail; `wire.Seq`; variant
+  annotations; `@from` lifting in inferred error sets; codec state as `Out.remember` / `Out.recall` (DNS compression);
+  delimiter, HTTP and WebSocket framing in std.pipe; `pipe.Error.StreamEnd`; std/base64.charmi.
+- Kept by design: `types.wire_name` in Minecraft maps to the protocol's own names (tests/minecraft/test_fuzz.py pins
+  "OutOfRange"); examples/websocket `Frame` stays a custom codec (a 7-bit length selecting three extended forms is not a
+  nonzero `present_if`); path-dependency module names `DEP.<path>` (D-3300; phase 12 module graph).
+- Open: masking as a pipe frame layer (the WebSocket codec unmasks into the message once; a layer adds a pass, trigger: a
+  second masked protocol); std.json / std.cli variant renames through `v.annotation(..)` (phase B of D-3311, owner
+  std.json).
 - From the D-3310..D-3312 ergonomics review (owner: a comptime-meta lane): an unknown member of a reflection row
   (`v.index`) is N003 without a help listing the row's members; branching on an annotation needs
   `comptime { match v.annotation(A) { Some(a) => a.name ?? v.name, None => v.name } }` (a `comptime if .. is Some(a)`
   that binds, or an option chain, would shorten the common renamer).
-- Done: list-valued annotation fields take a bare `[..]` (D-3310); `@wire.skip(..)` on the dispatch enum is std's
-  (lane std-wire-2), which writes the bare form after the next seed.
-
-- From the RESP2 review (lane 11q-c, D-2210; a text protocol with decimal lengths): every type needed a custom codec.  Wanted:
-  `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
-  all need them: done, `In.line` / `In.decimal` / `In.peek`, with `negative` / `truncated` / `too_deep` and
-  `Error.TooDeep`, D-2780).  Open: a custom `wire_encode` must end in a bare `out.raw(..)` (an `Ok()` tail gives T001);
-  a `Protocol.prefix = .Decimal` text length (`Protocol.unit` is done); a `Ctx` user value for codec state (DNS compression on encode).
-
-- From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
-  * Bit fields: done (`@wire.bits`, D-2780; examples/dns `Flags` migrated).  examples/websocket `Frame` stays a custom
-    codec: its 7-bit length selects one of three extended-length forms, which `present_if` (nonzero) cannot express.
-  * ~~Custom codec state~~ done in std-wire-3 (D-3301): `Out.remember` / `Out.recall`; DNS name compression is inside
-    `Name.wire_encode`, the `Compressor` is gone.
-  * ~~Delimiter / line framing~~ done: `pipe.Delimited` / `pipe.Lines` existed; examples/http now runs on `pipe.Http`
-    (head, `Content-Length` and chunked bodies cut by std.pipe, D-3301); `parse_chunked` and the hand-made buffer are gone.
-  * ~~A framer interface for std.pipe~~ done: examples/websocket cuts frames with `pipe.WebSocket` and switches from
-    HTTP with `upgrade_to` (D-3301).  Masking as a frame layer is not done: the frame codec still unmasks into the message.
-  * `std.wire.Error.Truncated` and `std.pipe.Error.Truncated` share a variant name, so a function meeting both cannot use an
-    inferred `!T` (T030): each demo declares an enum with `@from`.  Renaming one (`pipe.Error.StreamEnd`) would remove it.
-  * std has no base64 (examples/websocket/src/ws/base64.charmi: encode only).
-  * A path dependency's modules are `DEP.<file path under its src>`: examples/websocket imports the HTTP demo's
-    `src/http/parse.charmi` as `http.http.parse`.
 
 ### std.pipe follow-ups (phase 11y unit 1, 2026-11-11; D-1845 "Reviews"; owner: 11y units 2-6 as noted)
 - ~~`Reject` with the expected value; stream offsets in framer errors~~ done in unit 2b (D-1848: `Reject.Mismatch`,
