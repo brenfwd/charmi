@@ -3,7 +3,6 @@
 import borrow.LoanId
 import borrow_fn.Fc
 import borrow_fn.NONE
-import borrow_fn.ParamAt
 import borrow_fn.SINK_HOLDER
 import borrow_fn.block_of
 import borrow_fn.escape.holds_in
@@ -16,7 +15,6 @@ import borrow_fn.liveness.local_name
 import borrow_fn.liveness.pname
 import borrow_fn.liveness.push_type
 import borrow_fn.liveness.quoted
-import borrow_fn.liveness.run_of
 import borrow_fn.loan
 import borrow_fn.local_of
 import borrow_fn.operand_loans
@@ -25,22 +23,18 @@ import borrow_fn.sadd
 import borrow_fn.sadd_loan
 import borrow_fn.shas
 import borrow_fn.shas_loan
-import borrow_fn.threads.is_closure
 import cir
 import cir.Cir
 import cir.Inst
 import cir.LocalKind
 import cir.Operand
 import cir.Proj
-import cir.Range
 import cir.Terminator
 import diagnostics.Abort
 import diagnostics.Diagnostics
-import diagnostics.Label
 import diagnostics.Span
 import linearity
 import std.collections.List
-import types
 import types.Ty
 import types.Types
 
@@ -54,29 +48,10 @@ fn frame_loans(k: &Fc, c: &Cir, loans: []LoanId, out: &mut List(LoanId)) Abort!v
     Ok()
 }
 
-const Ret = struct {
-    pub mut pos: i64,
-    pub mut block: cir.BlockId,
-    pub mut span: ?Span,
-    pub mut pstart: u32,
-    pub mut plen: u32,
-}
-
-/// Sort key of `collect_returned`'s returns: source position, then block.
-fn return_order(a: &Ret, b: &Ret) bool {
-    a.pos < b.pos or (a.pos == b.pos and a.block < b.block)
-}
-
-/// Fill `returned_bad` and find where the single-parameter rule for
-/// returned views is broken (D-097, D-099, D-144, D-231, D-394).
+/// Fill `returned_bad` (D-097, D-144, D-231) and check fiber results (D-394).
 pub fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
     if k.f.frozen_result { return Ok() }
-    let view = types.contains_view(ts, k.f.ret)?
     let recv = fiber_receiver(k, c, ts)?
-    var rets = List(Ret).init(k.alloc)
-    defer rets.deinit()
-    var ppool = List(u32).init(k.alloc)
-    defer ppool.deinit()
     var h = List(u64).init(k.alloc)
     defer h.deinit()
     var hl = List(LoanId).init(k.alloc)
@@ -114,40 +89,6 @@ pub fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostic
         for lid in bad.as_slice() { sadd_loan(&mut k.returned_bad, lid)? }
         let span = if tspan.is_some() { tspan } else { linearity.fallback_span(c, &k.f, Some(&bb)) }
         if bad.len() == 0 { check_fiber_result(k, c, ts, ds, hl.as_slice(), span)? }
-        if view and bad.len() == 0 {
-            let pos: i64 = match span {
-                Some(s) => s.start as i64,
-                None => -1,
-            }
-            let start = u32.try_from(ppool.len())?
-            external_params(k, hl.as_slice(), &mut ppool)?
-            let n = u32.try_from(ppool.len())? -% start
-            rets.push(Ret { pos: pos, block: bid, span: span, pstart: start, plen: n })?
-        }
-    }
-    rets.sort_unstable_by(return_order)
-    var acc = List(u32).init(k.alloc)
-    defer acc.deinit()
-    for r in rets.as_slice() {
-        for pid in run_of(ppool.as_slice(), Range { start: r.pstart, len: r.plen }) {
-            let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
-            if types.is_linear(ts, pty)? { continue }
-            if is_closure(ts, pty) { continue }
-            var dup = false
-            for x in acc.as_slice() {
-                if x == pid { dup = true }
-            }
-            if not dup {
-                acc.push(pid)?
-                k.view_param_at.push(ParamAt { pid: pid, span: r.span })?
-            }
-        }
-        if acc.len() >= 2 {
-            k.view_report_block = Some(r.block)
-            k.view_params.clear()
-            k.view_params.extend_from_slice(acc.as_slice())?
-            break
-        }
     }
     Ok()
 }
@@ -346,97 +287,8 @@ pub fn check_self_stores(
     Ok()
 }
 
-/// The parameters whose EXTERNAL pseudo-loans are among `hl`, appended.
-fn external_params(k: &Fc, hl: []LoanId, out: &mut List(u32)) Abort!void {
-    let start = out.len()
-    for lid in hl {
-        let l = loan(k, lid)?
-        if not l.external() { continue }
-        var dup = false
-        var i = start
-        while i < out.len() {
-            if *(out.get(i) ?? break) == l.param { dup = true }
-            i = i +% 1
-        }
-        if not dup { out.push(l.param)? }
-    }
-    Ok()
-}
-
-/// A parameter as diagnostics name it, pushed (a closure's hidden receiver
-/// is its captures, D-096, D-099).  Takes a mark-free position: it only
-/// pushes.
-fn param_text(k: &Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, pid: u32) Abort!void {
-    let loc = local_of(k, c, cir.LocalId.try_from(pid)?)?
-    var ty = loc.ty
-    if ts.kind(ty) is Ty.Ref(p) {
-        ty = p.to
-    }
-    if is_closure(ts, ty) {
-        var names = List(u32).init(k.alloc)
-        defer names.deinit()
-        let n = ts.field_count(ty)
-        var i: u32 = 0
-        while i < n {
-            let fty = ts.field_ty(ty, i)
-            if types.contains_ref(ts, fty)? { names.push(i)? }
-            i = i +% 1
-        }
-        let cnt = names.len()
-        if cnt == 1 {
-            ds.push("the closure's capture ")?
-        } else if cnt > 1 {
-            ds.push("the closure's captures ")?
-        } else {
-            ds.push("the closure's captures")?
-        }
-        var j: usize = 0
-        while j < cnt {
-            let fi = *(names.get(j) ?? break)
-            if j > 0 {
-                if j +% 1 == cnt { ds.push(" and ")? } else { ds.push(", ")? }
-            }
-            let ft = match ts.struct_of(ty) {
-                Some(s) => match s.fields.get(fi as usize) {
-                    Some(f) => f.name,
-                    None => return Err(Abort.Internal),
-                },
-                None => return Err(Abort.Internal),
-            }
-            var nb = List(u8).init(k.alloc)
-            errdefer nb.deinit()
-            nb.extend_from_slice(ts.text(ft))?
-            ds.push("`")?
-            ds.push(nb.as_slice())?
-            ds.push("`")?
-            nb.deinit()
-            j = j +% 1
-        }
-        return Ok()
-    }
-    ds.push("`")?
-    match loc.name {
-        Some(n) => ds.push(c.bytes(n))?,
-        None => ds.push("None")?,
-    }
-    ds.push("`")
-}
-
-fn params_text(k: &Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, params: []u32) Abort!void {
-    var i: usize = 0
-    while i < params.len {
-        let pid = *(params.get(i) ?? break)
-        if i > 0 {
-            if i +% 1 == params.len { ds.push(" and ")? } else { ds.push(", ")? }
-        }
-        param_text(k, c, ts, ds, pid)?
-        i = i +% 1
-    }
-    Ok()
-}
-
-/// B004 (spec 4.4, D-097, D-099): a returned value may hold only borrows
-/// derived from a parameter, and a returned view borrows one parameter.
+/// B004 (spec 4.4, D-097): a returned value may hold only borrows derived
+/// from a parameter (from any number of them: decisions view-many-params).
 pub fn check_returned_borrows(
     k: &mut Fc,
     c: &Cir,
@@ -444,7 +296,6 @@ pub fn check_returned_borrows(
     ds: &mut Diagnostics,
     h: []u64,
     v: Operand,
-    block_id: cir.BlockId,
     span0: ?Span,
 ) Abort!void {
     if k.f.frozen_result { return Ok() }
@@ -516,57 +367,6 @@ pub fn check_returned_borrows(
             Some(help),
         )?
         return Ok()
-    }
-    bad.deinit()
-    if k.view_report_block != Some(block_id) {
-        return Ok()
-    }
-    var own = List(u32).init(k.alloc)
-    defer own.deinit()
-    external_params(k, hl.as_slice(), &mut own)?
-    hl.deinit()
-    var secondary = List(Label).init(k.alloc)
-    defer secondary.deinit()
-    var vi: usize = 0
-    while vi < k.view_params.len() {
-        let pid = k.view_params[vi]
-        vi = vi +% 1
-        var mine = false
-        for x in own.as_slice() {
-            if x == pid { mine = true }
-        }
-        if mine { continue }
-        var at: ?Span = None
-        for e in k.view_param_at.as_slice() {
-            if e.pid == pid { at = e.span }
-        }
-        if at is Some(sp) {
-            let m = ds.mark()
-            ds.push("this returned `")?
-            push_type(ds, ts, k.f.ret)?
-            ds.push("` may borrow from ")?
-            param_text(k, c, ts, ds, pid)?
-            secondary.push(Label { span: sp, message: ds.since(m) })?
-        }
-    }
-    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
-    let p0 = *k.view_params.get(0)?
-    if first_report(k, "B004", p0 as i64, span)? {
-        let msg = ds.text("returned view borrows from more than one parameter")?
-        let m = ds.mark()
-        ds.push("the returned `")?
-        push_type(ds, ts, k.f.ret)?
-        ds.push("` may borrow from ")?
-        params_text(k, c, ts, ds, own.as_slice())?
-        let label = ds.since(m)
-        let note = ds.text(
-            "without lifetime parameters, a view type may be returned only when all of its borrows, at every `return`, originate from the same single reference parameter (spec 4.4; decisions D-099)",
-        )?
-        let help = ds.text(
-            "build the view from one parameter only, or return its parts separately",
-        )?
-        let notes = [note]
-        let _ = ds.error_full("B004", msg, span, label, secondary.as_slice(), &notes, Some(help))?
     }
     Ok()
 }
