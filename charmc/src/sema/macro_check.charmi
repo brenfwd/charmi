@@ -328,6 +328,35 @@ pub fn arg_code(ck: &mut Checker, call_n: NodeId, k: u32, ctx: Text) Abort!u32 {
         ck.code.default_span(t, macros.strip_link(asp))
         return Ok(t)
     }
+    span_code(ck, asp, ctx)
+}
+
+/// The receiver `x` of the method call `x.m(..)` (`call_n`) as a code value: from the expansion's tokens when the
+/// call is code a macro returned (its receiver slot follows the arguments' slots), else from the source (D-3060).
+pub fn receiver_code(ck: &mut Checker, call_n: NodeId, ctx: Text) Abort!u32 {
+    let call = match ck.ast.get(call_n) {
+        Some(n) => match n.kind { Kind.Call(c) => c, _ => return Err(Abort.Internal) },
+        None => return Err(Abort.Internal),
+    }
+    let base = match ck.ast.get(unparen(&ck.ast, call.callee)) {
+        Some(n) => match n.kind { Kind.Field(f) => f.base, _ => return Err(Abort.Internal) },
+        None => return Err(Abort.Internal),
+    }
+    let bsp = macros.strip_link(ck.ast.span(base)?)
+    if call.arg_slots is Some(slots) and
+        call.code_frag != 0 and
+        ck.ast.range_list(slots).len > (call.args.len as usize) {
+        let s = *ck.ast.range_list(slots).get(call.args.len as usize)?
+        let f = *ck.code.frags.get((call.code_frag - 1) as usize)?
+        let t = macros.trees_between(&mut ck.code, &f, s.start, s.len)?
+        ck.code.default_span(t, bsp)
+        return Ok(t)
+    }
+    span_code(ck, bsp, ctx)
+}
+
+/// The tokens of the source span `asp` as a code value (`arg_code` of an argument outside an expansion).
+pub fn span_code(ck: &mut Checker, asp: Span, ctx: Text) Abort!u32 {
     let ft = file_tokens(ck, asp.file)?
     var within = List(u32).init(ck.alloc)
     var laid = List(u32).init(ck.alloc)
@@ -977,6 +1006,46 @@ pub fn assoc_lookup(ck: &Checker, t: TypeId, name: []u8) ?SymId {
     }
 }
 
+/// How a method macro's `self` takes the receiver (D-3060).
+pub const SelfCode = enum { Tokens, Expr }
+
+/// `sym`'s first parameter as a method macro's `self`: `comptime self: Tokens` or `comptime self: Ast(.Expr)` of
+/// a function returning code; else None.
+pub fn self_param(ck: &Checker, sym: SymId) ?SelfCode {
+    let d = fn_decl_sym(ck, sym) ?? return None
+    if not macro_util.returns_code(&ck.ast, d.ret) { return None }
+    let p0 = *(ck.ast.list(d.params).get(0) ?? return None)
+    let prm = param_of(ck, p0) ?? return None
+    if not prm.is_comptime or prm.rest or ck.ast.name(prm.name) != "self" { return None }
+    let ty_span = ck.ast.span(prm.ty) ?? return None
+    match source_text(&ck.ds, ty_span) {
+        "Tokens" => Some(SelfCode.Tokens),
+        "Ast(.Expr)" => Some(SelfCode.Expr),
+        _ => None,
+    }
+}
+
+/// The method macro `name` of the type `t`, else None: an associated function returning code whose first
+/// parameter is `comptime self: Ast(.Expr)` (or `Tokens`), called as `x.name(..)` (D-3060).
+pub fn method_macro(ck: &Checker, t: TypeId, name: []u8) ?SymId {
+    let sym = assoc_lookup(ck, t, name) ?? return None
+    if self_param(ck, sym).is_some() { Some(sym) } else { None }
+}
+
+/// Expands `x.m(a, b)`, the call `call_n` of the method macro `sym` (D-3060): the macro is evaluated with the
+/// receiver `x`, as the code it is written as, for `self` (`calls.check_call` reads `method_calls`), then `a`,
+/// `b`.  None after an error (reported).
+pub fn expand_method_call(
+    ck: &mut Checker,
+    call_n: NodeId,
+    sym: SymId,
+    owner: ?TypeId,
+    scope: ?ScopeId,
+) Abort!?NodeId {
+    ck.mac.method_calls.insert(call_n.i, sym)?
+    expand_macro_call(ck, call_n, sym, "Expr", owner, scope)
+}
+
 fn is_nominal_ty(ck: &Checker, t: TypeId) bool {
     ck.ts.struct_of(t).is_some() or ck.ts.enum_of(t).is_some()
 }
@@ -1496,6 +1565,8 @@ pub const Macros = linear struct {
     pub mut member_stubs: OrderedMap((u32, TypeId, TypeId), hir.FnId),
     pub mut this_uses: List(SpanType),
     pub mut literal_topics: List(state.LiteralTopic),
+    /// Each `x.m(..)` of a method macro being expanded, and the macro (D-3060).
+    pub mut method_calls: OrderedMap(ids.NodeId, SymId),
 
     pub fn init(alloc: Allocator) Macros {
         Macros {
@@ -1511,6 +1582,7 @@ pub const Macros = linear struct {
             member_stubs: OrderedMap((u32, TypeId, TypeId), hir.FnId).init(alloc),
             this_uses: List(SpanType).init(alloc),
             literal_topics: List(state.LiteralTopic).init(alloc),
+            method_calls: OrderedMap(ids.NodeId, SymId).init(alloc),
         }
     }
 
@@ -1532,6 +1604,7 @@ pub const Macros = linear struct {
             member_stubs,
             this_uses,
             literal_topics,
+            method_calls,
         } = self
         expanding.deinit()
         expansions.deinit()
@@ -1545,5 +1618,6 @@ pub const Macros = linear struct {
         member_stubs.deinit()
         this_uses.deinit()
         literal_topics.deinit()
+        method_calls.deinit()
     }
 }
