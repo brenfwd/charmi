@@ -258,9 +258,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
   capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import
   std.str.String" help.  (4) `String.push_bytes([]u8)` / `Str.from_ascii` added (D-2820).
-- **LSP: a `let` bound to a desugared built-in call** (`let r = o.ok_or(.X)`) has no type in the index, so `r.`
-  completes nothing (a `let w = f()` does).  The index takes a `let`'s type from its init; the desugared block's
-  type is not recorded there.
 
 ### wasm32-wasi follow-ups (lane wasm, 2026-11-11; D-1940..D-1950)
 

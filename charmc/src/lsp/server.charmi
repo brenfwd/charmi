@@ -14,7 +14,11 @@
 // Diagnostics are published `diagnostics_delay` ms (default 200, clamped to
 // MAX_DELAY_MS) after the last change of a document; didOpen/didSave
 // analyze at once; a request on a document whose analysis is stale
-// analyzes it first.  After `shutdown` no analysis runs and nothing but
+// analyzes its front first (project .. sema and the index, D-2970), and
+// the back (lowering, the CIR checkers) runs when the server is idle.  An
+// analysis runs step by step: a newer edit of its document or the
+// cancellation of its request stops it, and a background one is put aside
+// after its front while messages wait (D-2971).  After `shutdown` no analysis runs and nothing but
 // responses is sent.
 
 import diagnostics.Abort
@@ -261,6 +265,10 @@ pub const Server = linear struct {
     /// The package files' reference indexes kept across references requests
     /// (LR1, D-2960); cleared when the package changes (`package_changed`).
     pub mut refs: RefCache,
+    /// The id key (`id_key`) of the request being handled; empty between requests.
+    pub current_req: List(u8),
+    /// `CHARMI_LSP_PAUSE_BEFORE` has paused an analysis (once per server, D-2973).
+    pub paused: bool,
 
     pub fn deinit(self: Self) void {
         let Server {
@@ -302,7 +310,10 @@ pub const Server = linear struct {
             verdicts,
             toolchain_noted,
             refs,
+            current_req,
+            paused: _,
         } = self
+        current_req.deinit()
         refs.deinit()
         toolchain_noted.deinit()
         verdicts.deinit()
@@ -778,7 +789,13 @@ fn handle_request(
     defer result.deinit()
     srv.err_code = 0
     srv.err_msg.clear()
+    srv.current_req.clear()
+    id_key(Some(id), &mut srv.current_req)?
     let known = request(env, srv, method, params, &mut result)?
+    // A cancellation that came while the request ran is used up (D-2971).
+    var key = mem.replace(&mut srv.current_req, List(u8).init(srv.alloc))
+    defer key.deinit()
+    let _ = take_cancel(srv, key.as_slice())?
     if not known {
         var m = List(u8).init(srv.alloc)
         defer m.deinit()
@@ -855,21 +872,25 @@ fn request(
             return Ok(true)
         },
         "textDocument/codeAction" => {
-            let i = match state_for(env, srv, params)? { Some(i) => i, None => return Ok(true) }
+            let i = match state_for(env, srv, params, Goal.Done)? {
+                Some(i) => i,
+                None => return Ok(true),
+            }
             actions.on_code_action(env, srv, i, params, out)?
             return Ok(true)
         },
         _ => {},
     }
     if not features.is_feature(method) { return Ok(false) }
-    // A feature on an open document: analyzed first if stale.
-    let i = match state_for(env, srv, params)? { Some(i) => i, None => return Ok(true) }
+    // A feature on an open document: its front analyzed first if stale (D-2970).
+    let i = match state_for(env, srv, params, Goal.Front)? { Some(i) => i, None => return Ok(true) }
     features.on_feature(env, srv, i, method, params, out)?
     Ok(true)
 }
 
-/// The open document of a request, analyzed if stale; None after an error.
-pub fn state_for(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!?usize {
+/// The open document of a request, analyzed to `goal` if stale; None after
+/// an error, or when the request was cancelled while its analysis ran.
+pub fn state_for(env: &Env, srv: &mut Server, params: ?JsonRef, goal: Goal) Abort!?usize {
     let uri = match str_of(get(get(params, "textDocument"), "uri")) {
         Some(u) => u,
         None => {
@@ -888,7 +909,10 @@ pub fn state_for(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!?usize {
             return Ok(None)
         },
     }
-    refresh(env, srv, i)?
+    if advance(env, srv, i, goal)? is Outcome.Cancelled {
+        fail(srv, jsonrpc.REQUEST_CANCELLED, "request cancelled")?
+        return Ok(None)
+    }
     Ok(Some(i))
 }
 
@@ -1492,30 +1516,227 @@ fn on_watched_files(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
 // ---------------------------------------------------------------------------
 // Analysis
 
-/// Analyzes document `i` now if its analysis is stale, and publishes.
+/// How far a caller needs document `i`'s analysis (D-2970): a feature
+/// answers from the front (sema's HIR and the symbol index); the published
+/// diagnostics and the code actions need the whole pipeline.
+pub const Goal = enum { Front, Done }
+
+/// Why `advance` returned (D-2971).
+pub const Outcome = enum {
+    /// The goal was reached, or already was.
+    Reached,
+    /// Put aside after the front because messages are waiting; it continues
+    /// (the document's deadline is now) once they are handled.
+    Yielded,
+    /// Stopped in the front: a newer `didChange` / `didClose` of the
+    /// document is waiting, so its result would be thrown away.
+    Edited,
+    /// Stopped: the request it ran for was cancelled (`$/cancelRequest`).
+    Cancelled,
+}
+
+/// Brings document `i`'s analysis to the end if it is stale or unfinished,
+/// and publishes its diagnostics.
 pub fn refresh(env: &Env, srv: &mut Server, i: usize) Abort!void {
+    let _ = advance(env, srv, i, Goal.Done)?
+    Ok()
+}
+
+// The stored analysis is of the document's current text.
+fn is_current(d: &Doc) bool {
+    d.analysis.is_some() and d.fresh and d.analyzed.as_slice() == d.text.as_slice()
+}
+
+fn reached(an: &Analysis, goal: Goal) bool {
+    match goal {
+        Goal.Front => analysis.front_done(an),
+        Goal.Done => analysis.done(an),
+    }
+}
+
+/// Brings document `i`'s analysis to `goal` (D-2970, D-2971): a stale
+/// document is analyzed from the start, a current one continues where its
+/// analysis stopped.  Before each step `checkpoint` may stop or put aside
+/// the analysis.  An analysis whose front is done is stored (the features
+/// answer from it); one that reaches the end publishes its diagnostics.
+fn advance(env: &Env, srv: &mut Server, i: usize, goal: Goal) Abort!Outcome {
+    var path = List(u8).init(srv.alloc)
+    defer path.deinit()
+    var target = List(u8).init(srv.alloc)
+    defer target.deinit()
+    add(&mut target, srv.target.as_slice())?
+    let has_target = srv.has_target
+    var resume = false
     {
-        let d = srv.docs.get_mut(i) ?? return Ok()
-        d.has_deadline = false
-        if d.analysis.is_some() and d.fresh and d.analyzed.as_slice() == d.text.as_slice() {
-            return Ok()
+        let d = srv.docs.get_mut(i) ?? return Ok(Outcome.Reached)
+        if goal is Goal.Done { d.has_deadline = false }
+        add(&mut path, d.path.as_slice())?
+        if is_current(d) {
+            resume = true
+            let ready = match &d.analysis { Some(a) => reached(a, goal), None => false }
+            if ready { return Ok(Outcome.Reached) }
         }
     }
+    var an = if resume { take_analysis(srv, i) } else { start_analysis(env, srv, i)? }
+    errdefer an.deinit()
+    let first_stage = an.stages.len()
+    let tp: ?[]u8 = if has_target { Some(target.as_slice()) } else { None }
+    var out = Outcome.Reached
+    while not reached(&an, goal) {
+        match checkpoint(env, srv, i, &an)? {
+            Some(o) => {
+                out = o
+                break
+            },
+            None => {},
+        }
+        analysis.step(env, &mut an, path.as_slice(), tp)?
+    }
+    trace_analysis(srv, i, &an, first_stage, out)?
+    let finished = analysis.done(&an)
+    if analysis.front_done(&an) { store_analysis(srv, i, an)? } else { an.deinit() }
+    if finished {
+        note_failures(srv, i)?
+        publish(srv, i)?
+        watch_embedded(srv, i)?
+    } else {
+        schedule_rest(env, srv, i)
+    }
+    Ok(out)
+}
+
+// Document `i`'s stored analysis, taken out to continue it.
+fn take_analysis(srv: &mut Server, i: usize) Analysis {
+    let alloc = srv.alloc
+    let d = srv.docs.get_mut(i) ?? return Analysis.init(alloc)
+    match mem.replace(?Analysis, &mut d.analysis, None) {
+        Some(a) => a,
+        None => Analysis.init(alloc),
+    }
+}
+
+// A new analysis of document `i`'s text, the other open documents as the overlay.
+fn start_analysis(env: &Env, srv: &mut Server, i: usize) Abort!Analysis {
     srv.analysis_runs = srv.analysis_runs +% 1
     // wasm32 has 4 GiB in all (the bundled server, D-2113): the old analysis
     // goes before the new one is built, so a program needs one analysis' memory, not two.
     comptime if target.is_wasm32() { drop_analysis(srv, i) }
     var an = Analysis.init(srv.alloc)
     errdefer an.deinit()
-    var failures = List(u8).init(srv.alloc)
-    errdefer failures.deinit()
-    run_analysis(env, srv, i, &mut an)?
-    analysis.failures_of(&an, &mut failures)?
-    let changed = store_analysis(srv, i, an, failures.as_slice())?
-    if changed and failures.len() > 0 { log_failure(srv, i, failures.as_slice())? }
-    failures.deinit()
-    publish(srv, i)?
-    watch_embedded(srv, i)
+    add_overlays(srv, i, &mut an)?
+    let d = srv.docs.get(i)?
+    analysis.begin(&mut an, d.path.as_slice(), d.text.as_slice())?
+    Ok(an)
+}
+
+// The rest of document `i`'s analysis runs when the server is idle: at its
+// debounce deadline, or now when it has none.
+fn schedule_rest(env: &Env, srv: &mut Server, i: usize) void {
+    let now = now_ms(env, srv)
+    let d = srv.docs.get_mut(i) ?? return
+    if d.has_deadline { return }
+    d.has_deadline = true
+    d.deadline = now
+}
+
+const PAUSE_ENV: []u8 = "CHARMI_LSP_PAUSE_BEFORE"
+
+// A test hook (D-2973): `CHARMI_LSP_PAUSE_BEFORE=STAGE` (`STAGE@request`:
+// a request's analysis only) makes the first analysis that reaches step STAGE log "analysis paused before STAGE" and
+// wait for input, so a test can send a message while an analysis is known to
+// be running, and the order of events decides the outcome, not timing.
+fn pause_hook(env: &Env, srv: &mut Server, next: analysis.Step) Abort!void {
+    if srv.paused { return Ok() }
+    let want = env.vars().get(PAUSE_ENV) ?? return Ok()
+    let name = analysis.step_name(next)
+    let serving = srv.current_req.len() > 0
+    let ok = want == name or
+        (serving and
+            mem.starts_with(u8, want, name) and
+            (want.slice(name.len, want.len) ?? "") == "@request")
+    if not ok { return Ok() }
+    srv.paused = true
+    var m = List(u8).init(srv.alloc)
+    defer m.deinit()
+    add(&mut m, "analysis paused before ")?
+    add(&mut m, name)?
+    log(srv, m.as_slice(), 3)?
+    pump(srv, -1)
+}
+
+// Before each step of an analysis (D-2971): None to go on.  A request's
+// analysis stops only when the request is cancelled; any other stops in its
+// front for a waiting edit of its document, and is put aside after its
+// front for any waiting message.
+fn checkpoint(env: &Env, srv: &mut Server, i: usize, an: &Analysis) Abort!?Outcome {
+    pause_hook(env, srv, an.next)?
+    pump(srv, 0)?
+    let serving = srv.current_req.len() > 0
+    if serving {
+        let cancelled = find_key(srv.cancelled.as_slice(), srv.current_req.as_slice()).is_some()
+        return Ok(if cancelled { Some(Outcome.Cancelled) } else { None })
+    }
+    if queue_empty(srv) { return Ok(None) }
+    if analysis.front_done(an) { return Ok(Some(Outcome.Yielded)) }
+    if edit_queued(srv, i)? { return Ok(Some(Outcome.Edited)) }
+    Ok(None)
+}
+
+// A `didChange` / `didClose` of document `i` is waiting in the queue.
+fn edit_queued(srv: &Server, i: usize) Abort!bool {
+    let uri = match srv.docs.get(i) { Some(d) => d.uri.as_slice(), None => return Ok(false) }
+    var k = srv.qhead
+    while k < srv.queue.len() {
+        let item = *(srv.queue.get(k) ?? break)
+        k = k +% 1
+        if item.kind is ItemKind.Framing { continue }
+        let at = item.start as usize
+        let body = srv.qbytes.as_slice().slice(at, at +% (item.len as usize)) ?? ""
+        if not contains(body, "textDocument/didChange") and
+            not contains(body, "textDocument/didClose") {
+            continue
+        }
+        if is_edit_of(srv, body, uri)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// `body` is a `didChange` / `didClose` notification of `uri`.
+fn is_edit_of(srv: &Server, body: []u8, uri: []u8) Abort!bool {
+    var doc = match json.parse(srv.alloc, body, jsonrpc.parse_options()) {
+        Ok(d) => d,
+        Err(_) => return Ok(false),
+    }
+    defer doc.deinit()
+    let root = Some(doc.root())
+    let m = str_of(get(root, "method")) ?? ""
+    if m != "textDocument/didChange" and m != "textDocument/didClose" { return Ok(false) }
+    let target = str_of(get(get(get(root, "params"), "textDocument"), "uri")) ?? ""
+    Ok(target == uri)
+}
+
+// With tracing on, one line per call of `advance` that ran or stopped an
+// analysis (D-2974): `analysis: URI: STAGES -> OUTCOME`.  Tests count them.
+fn trace_analysis(srv: &mut Server, i: usize, an: &Analysis, from: usize, out: Outcome) Abort!void {
+    if srv.trace.as_slice() == "off" { return Ok() }
+    var m = List(u8).init(srv.alloc)
+    defer m.deinit()
+    add(&mut m, "analysis: ")?
+    match srv.docs.get(i) { Some(d) => add(&mut m, d.uri.as_slice())?, None => {} }
+    add(&mut m, ": ")?
+    let ran = an.stages.as_slice()
+    add(&mut m, strip(ran.slice(from, ran.len) ?? ""))?
+    add(&mut m, " -> ")?
+    add(
+        &mut m,
+        match out {
+            Outcome.Reached => if analysis.done(an) { "published" } else { "front" },
+            Outcome.Yielded => "yielded",
+            Outcome.Edited => "stopped: newer edit",
+            Outcome.Cancelled => "stopped: request cancelled",
+        },
+    )?
+    log(srv, m.as_slice(), 4)
 }
 
 fn has_line(lines: []u8, x: []u8) bool {
@@ -1706,11 +1927,6 @@ fn broadly_watched(srv: &Server, real: []u8) bool {
     false
 }
 
-fn run_analysis(env: &Env, srv: &Server, i: usize, an: &mut Analysis) Abort!void {
-    let d = srv.docs.get(i)?
-    analyze_text(env, srv, i, d.text.as_slice(), true, an)
-}
-
 /// Analyses `text` as document `i` (the other open documents as the
 /// overlay): the document's analysis, or with `with_index` false a code action's
 /// check, which needs only the diagnostics (D-1862, D-1863).
@@ -1722,14 +1938,7 @@ pub fn analyze_text(
     with_index: bool,
     an: &mut Analysis,
 ) Abort!void {
-    // The other open documents' texts replace their files (the overlay, D-1460).
-    var k: usize = 0
-    for o in srv.docs.as_slice() {
-        if k != i and not documents.is_unsaved_path(o.path.as_slice()) {
-            analysis.add_overlay(an, o.path.as_slice(), o.text.as_slice())?
-        }
-        k = k +% 1
-    }
+    add_overlays(srv, i, an)?
     let d = srv.docs.get(i)?
     let target: ?[]u8 = if srv.has_target { Some(srv.target.as_slice()) } else { None }
     if with_index {
@@ -1739,15 +1948,26 @@ pub fn analyze_text(
     }
 }
 
+// The other open documents' texts replace their files (the overlay, D-1460).
+fn add_overlays(srv: &Server, i: usize, an: &mut Analysis) Abort!void {
+    var k: usize = 0
+    for o in srv.docs.as_slice() {
+        if k != i and not documents.is_unsaved_path(o.path.as_slice()) {
+            analysis.add_overlay(an, o.path.as_slice(), o.text.as_slice())?
+        }
+        k = k +% 1
+    }
+    Ok()
+}
+
 /// Frees document `i`'s analysis (the features answer from none until the next is stored).
 fn drop_analysis(srv: &mut Server, i: usize) void {
     let d = srv.docs.get_mut(i) ?? return
     match mem.replace(?Analysis, &mut d.analysis, None) { Some(o) => o.deinit(), None => {} }
 }
 
-// Stores `an` as document `i`'s analysis; true if its compiler failures
-// differ from the last ones logged.
-fn store_analysis(srv: &mut Server, i: usize, an: Analysis, failures: []u8) Abort!bool {
+// Stores `an` as document `i`'s analysis, of its current text.
+fn store_analysis(srv: &mut Server, i: usize, an: Analysis) Abort!void {
     let d = match srv.docs.get_mut(i) {
         Some(d) => d,
         None => {
@@ -1760,10 +1980,21 @@ fn store_analysis(srv: &mut Server, i: usize, an: Analysis, failures: []u8) Abor
     let t = d.text.as_slice()
     add(&mut d.analyzed, t)?
     d.fresh = true
-    if failures == d.last_failure.as_slice() { return Ok(false) }
+    Ok()
+}
+
+// Logs the compiler failures of document `i`'s finished analysis when they
+// differ from the last ones logged.
+fn note_failures(srv: &mut Server, i: usize) Abort!void {
+    var failures = List(u8).init(srv.alloc)
+    defer failures.deinit()
+    let d = srv.docs.get_mut(i) ?? return Ok()
+    match &d.analysis { Some(a) => analysis.failures_of(a, &mut failures)?, None => {} }
+    if failures.as_slice() == d.last_failure.as_slice() { return Ok() }
     d.last_failure.clear()
-    add(&mut d.last_failure, failures)?
-    Ok(true)
+    add(&mut d.last_failure, failures.as_slice())?
+    if failures.len() > 0 { log_failure(srv, i, failures.as_slice())? }
+    Ok()
 }
 
 // A persistent compiler failure is logged once, not per keystroke.
@@ -1907,6 +2138,8 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
         verdicts: List(Verdict).init(alloc),
         toolchain_noted: List(u8).init(alloc),
         refs: RefCache.init(alloc),
+        current_req: List(u8).init(alloc),
+        paused: false,
     }
     let _ = srv.trace.extend_from_slice("off")
     srv.next_parent_check = srv.parent_poll_ms

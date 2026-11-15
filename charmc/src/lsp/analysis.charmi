@@ -57,6 +57,18 @@ pub const Analysis = linear struct {
     /// A cached package (`.charmi-pkg` beside its manifest) is analyzed alone: its git
     /// dependencies have no lock of its own, so D009 is not published.
     pub skip_d009: bool,
+    /// The step `step` runs next (D-2970).
+    pub next: Step,
+    /// Where the analysis goes after `Index`: the back's first step, or `Done`.
+    pub after_index: Step,
+    /// Parse or resolve failed: resolve and sema run as scratch stages.
+    pub scratch: bool,
+    /// `settle_static`'s settings (None: not settled, or an unsaved document).
+    pub settled: ?driver.Settled,
+    /// The `target` of `step` is checked for (`usable_target`).
+    pub use_target: bool,
+    /// Building the index failed with `Abort.Internal` (`analyze` returns it).
+    pub index_failed: bool,
 
     pub fn init(alloc: mem.Allocator) Analysis {
         Analysis {
@@ -67,11 +79,31 @@ pub const Analysis = linear struct {
             ix: Index.init(alloc),
             upto: 0xffffffff,
             skip_d009: false,
+            next: Step.Project,
+            after_index: Step.Done,
+            scratch: false,
+            settled: None,
+            use_target: false,
+            index_failed: false,
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Analysis { ds, res, file: _, stages, ix, upto: _, skip_d009: _ } = self
+        let Analysis {
+            ds,
+            res,
+            file: _,
+            stages,
+            ix,
+            upto: _,
+            skip_d009: _,
+            next: _,
+            after_index: _,
+            scratch: _,
+            settled: _,
+            use_target: _,
+            index_failed: _,
+        } = self
         ix.deinit()
         res.deinit()
         ds.deinit()
@@ -182,52 +214,80 @@ fn cached_package_d009(env: &Env, an: &Analysis) Abort!bool {
     Ok(ok)
 }
 
-fn stages(env: &Env, an: &mut Analysis, path: []u8, opts: &driver.Options) Abort!void {
-    if not run_stage(env, an, "project", path, opts)? {
-        if not cached_package_d009(env, an)? { return Ok() }
-        an.skip_d009 = true
+/// The steps of an analysis, in order (D-2970).  The front (`Project` ..
+/// `Sema`, then the symbol index) is what the editor features answer from;
+/// the back (lowering and the CIR checkers, or the range checks after sema
+/// errors) completes the diagnostics.  Between two steps the server may stop
+/// the analysis (a newer edit, a cancelled request) or put it aside and come
+/// back to it (D-2971).
+pub const Step = enum {
+    Project,
+    Parse,
+    Resolve,
+    Sema,
+    Index,
+    Lower,
+    Linearity,
+    Borrow,
+    Ranges,
+    Callgraph,
+    /// FF3: the range checks of the bodies without errors, after sema errors.
+    RangesAfterErrors,
+    Done,
+}
+
+/// The stage name of step `s` (`an.stages`, the trace, `CHARMI_LSP_PAUSE_BEFORE`).
+pub fn step_name(s: Step) []u8 {
+    match s {
+        Step.Project => "project",
+        Step.Parse => "parse",
+        Step.Resolve => "resolve",
+        Step.Sema => "sema",
+        Step.Index => "index",
+        Step.Lower => "lower",
+        Step.Linearity => "linearity",
+        Step.Borrow => "borrow",
+        Step.Ranges => "ranges",
+        Step.Callgraph => "callgraph",
+        Step.RangesAfterErrors => "ranges-after-errors",
+        Step.Done => "done",
     }
-    if not run_stage(env, an, "parse", path, opts)? {
-        // charmi0's scratch runs (D-1461): resolve and sema still give the
-        // index names and types; their diagnostics are not published.
-        if an.res.module.is_none() { return Ok() }
-        an.upto = an.ds.len() as usize
-        if run_scratch(env, an, "resolve", path, opts)? {
-            let _ = run_scratch(env, an, "sema", path, opts)?
-        }
-        return Ok()
+}
+
+/// The step after `Index` has run or been skipped: the symbol index exists (or will not be built).
+pub fn front_done(an: &Analysis) bool {
+    match an.next {
+        Step.Project => false,
+        Step.Parse => false,
+        Step.Resolve => false,
+        Step.Sema => false,
+        Step.Index => false,
+        _ => true,
     }
-    if not run_stage(env, an, "resolve", path, opts)? {
-        if an.res.module.is_none() { return Ok() }
-        an.upto = an.ds.len() as usize
-        let _ = run_scratch(env, an, "sema", path, opts)?
-        return Ok()
-    }
-    // The document is the program's entry point (its `main` is checked)
-    // only if it is its package's entry module, or in no package.
-    let em = is_entry_module(env, an, path)?
-    an.res.set_entry_main(em)
-    let first_sema = an.ds.len()
-    let sema_ok = run_stage(env, an, "sema", path, opts)?
-    if not sema_ok {
-        if not driver.only_obligation_errors(&an.ds, first_sema) {
-            // FF3: the range checks of the bodies without errors.
-            return driver.range_checks_after_errors(env, path, opts, &mut an.res, &mut an.ds)
-        }
-        match &an.res.sema {
-            Some(p) => match &p.hprog {
-                Some(h) => if not h.lowerable { return Ok() },
-                None => return Ok(),
-            },
-            None => return Ok(),
-        }
-    }
-    if not run_stage(env, an, "lower", path, opts)? { return Ok() }
-    let _ = run_stage(env, an, "linearity", path, opts)?
-    let _ = run_stage(env, an, "borrow", path, opts)?
-    let _ = run_stage(env, an, "ranges", path, opts)?
-    let _ = run_stage(env, an, "callgraph", path, opts)?
+}
+
+pub fn done(an: &Analysis) bool { an.next is Step.Done }
+
+// The front stops early (an error, or a failure of charmc): the index is
+// still built, from whatever the stages left; the back does not run.
+fn stop_front(an: &mut Analysis) void {
+    an.next = Step.Index
+    an.after_index = Step.Done
+}
+
+fn stopped_front(an: &mut Analysis) Abort!void {
+    stop_front(an)
     Ok()
+}
+
+fn stop_after(an: &mut Analysis, s: Step) void {
+    match s {
+        Step.Project => stop_front(an),
+        Step.Parse => stop_front(an),
+        Step.Resolve => stop_front(an),
+        Step.Sema => stop_front(an),
+        _ => { an.next = Step.Done },
+    }
 }
 
 /// `path` is the entry module of the package around it (or is in no package).
@@ -237,12 +297,166 @@ fn is_entry_module(env: &Env, an: &mut Analysis, path: []u8) Abort!bool {
     project.is_entry_module(env, &mut an.ds, sp, path)
 }
 
-/// Analyzes `text` as the contents of `path` into `an` (made by
-/// `Analysis.init`; the file on disk is not read); `target`: the triple to
-/// check for (None: the host's).
-pub fn analyze(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]u8) Abort!void {
-    diagnose(env, an, path, text, target)?
-    // The index: a failure leaves it partial (charmi0 logs `index: ...`).
+/// Starts an analysis of `text` as the contents of `path` in `an` (made by
+/// `Analysis.init`, the overlay already added; the file on disk is not
+/// read).  `step` runs it.
+pub fn begin(an: &mut Analysis, path: []u8, text: []u8) Abort!void {
+    an.file = an.ds.add_file_bytes(path, text)?
+    an.res.set_file(an.file)
+    an.next = Step.Project
+    Ok()
+}
+
+/// Runs the next step of `an` (`begin`); `target`: the triple to check for
+/// (None: the host's), the same at every step.  A failure of charmc is an
+/// I001 / D003 diagnostic and stops the analysis like an error.
+pub fn step(env: &Env, an: &mut Analysis, path: []u8, target: ?[]u8) Abort!void {
+    let s = an.next
+    if s is Step.Done { return Ok() }
+    match run_step(env, an, s, path, target) {
+        Ok(_) => {},
+        Err(Abort.TooManyErrors) => stop_after(an, s),
+        Err(Abort.CompileError) => stop_after(an, s),
+        Err(Abort.StackExhausted) => {
+            report_failure(an, "analysis", path, true, "")?
+            stop_after(an, s)
+        },
+        Err(Abort.Internal) => {
+            report_failure(an, "analysis", path, false, "Abort.Internal")?
+            stop_after(an, s)
+        },
+    }
+    Ok()
+}
+
+// `check`'s options for the document (`settle_static`'s settings once the project step has them).
+fn check_options(use_target: bool, settled: ?driver.Settled, target: ?[]u8) driver.Options {
+    var o = driver.default_options()
+    o.check_only = true
+    o.tests = true
+    o.all_summaries = true  // hover shows every function's summary (D-1720)
+    o.target = if use_target { target } else { None }
+    if settled is Some(st) {
+        o.static = st.static
+        o.pie = st.pie
+        o.llvm_libc_text = st.llvm_libc_text
+        o.openssl_text = st.openssl_text
+        o.c_malloc = st.c_malloc
+    }
+    o
+}
+
+// The stop rules of `driver.compile_file_stages`, one stage at a time.
+fn run_step(env: &Env, an: &mut Analysis, s: Step, path: []u8, target: ?[]u8) Abort!void {
+    match s {
+        Step.Project => {
+            an.use_target = usable_target(an, target)?
+            if not documents.is_unsaved_path(path) {
+                let o = check_options(an.use_target, an.settled, target)
+                an.settled = driver.settle_static(env, path, &o, &mut an.ds)?
+                if an.settled.is_none() { return stopped_front(an) }
+            }
+            let o = check_options(an.use_target, an.settled, target)
+            if not run_stage(env, an, "project", path, &o)? {
+                if not cached_package_d009(env, an)? { return stopped_front(an) }
+                an.skip_d009 = true
+            }
+            an.next = Step.Parse
+        },
+        Step.Parse => {
+            let o = check_options(an.use_target, an.settled, target)
+            if not run_stage(env, an, "parse", path, &o)? {
+                // charmi0's scratch runs (D-1461): resolve and sema still give the
+                // index names and types; their diagnostics are not published.
+                if an.res.module.is_none() { return stopped_front(an) }
+                an.upto = an.ds.len() as usize
+                an.scratch = true
+            }
+            an.next = Step.Resolve
+        },
+        Step.Resolve => {
+            let o = check_options(an.use_target, an.settled, target)
+            if an.scratch {
+                if not run_scratch(env, an, "resolve", path, &o)? { return stopped_front(an) }
+            } else if not run_stage(env, an, "resolve", path, &o)? {
+                if an.res.module.is_none() { return stopped_front(an) }
+                an.upto = an.ds.len() as usize
+                an.scratch = true
+            }
+            an.next = Step.Sema
+        },
+        Step.Sema => {
+            let o = check_options(an.use_target, an.settled, target)
+            stop_front(an)
+            if an.scratch {
+                let _ = run_scratch(env, an, "sema", path, &o)?
+                return Ok()
+            }
+            // The document is the program's entry point (its `main` is checked)
+            // only if it is its package's entry module, or in no package.
+            let em = is_entry_module(env, an, path)?
+            an.res.set_entry_main(em)
+            let first_sema = an.ds.len()
+            if run_stage(env, an, "sema", path, &o)? {
+                an.after_index = Step.Lower
+            } else if not driver.only_obligation_errors(&an.ds, first_sema) {
+                an.after_index = Step.RangesAfterErrors
+            } else if lowerable(an) {
+                an.after_index = Step.Lower
+            }
+        },
+        Step.Index => {
+            an.next = an.after_index
+            build_index(an)?
+        },
+        Step.Lower => {
+            let o = check_options(an.use_target, an.settled, target)
+            an.next = if run_stage(env, an, "lower", path, &o)? {
+                Step.Linearity
+            } else {
+                Step.Done
+            }
+        },
+        Step.Linearity => checker(env, an, "linearity", Step.Borrow, path, target)?,
+        Step.Borrow => checker(env, an, "borrow", Step.Ranges, path, target)?,
+        Step.Ranges => checker(env, an, "ranges", Step.Callgraph, path, target)?,
+        Step.Callgraph => checker(env, an, "callgraph", Step.Done, path, target)?,
+        Step.RangesAfterErrors => {
+            let o = check_options(an.use_target, an.settled, target)
+            an.next = Step.Done
+            driver.range_checks_after_errors(env, path, &o, &mut an.res, &mut an.ds)?
+        },
+        Step.Done => {},
+    }
+    Ok()
+}
+
+// A CIR checker: its errors do not stop the ones after it.
+fn checker(
+    env: &Env,
+    an: &mut Analysis,
+    name: []u8,
+    then: Step,
+    path: []u8,
+    target: ?[]u8,
+) Abort!void {
+    let o = check_options(an.use_target, an.settled, target)
+    an.next = then
+    let _ = run_stage(env, an, name, path, &o)?
+    Ok()
+}
+
+// Sema reported only no-panic obligations and left a program lowering accepts.
+fn lowerable(an: &Analysis) bool {
+    match &an.res.sema {
+        Some(p) => match &p.hprog { Some(h) => h.lowerable, None => false },
+        None => false,
+    }
+}
+
+// The symbol index of what the front left: a failure leaves it partial
+// (charmi0 logs `index: ...`); only `Abort.Internal` is kept, for `analyze`.
+fn build_index(an: &mut Analysis) Abort!void {
     var ix = mem.replace(&mut an.ix, Index.init(an.ds.alloc()))
     var r = index.build(&mut ix, an)
     if r.is_ok() {
@@ -265,21 +479,41 @@ pub fn analyze(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]
     }
     mem.replace(&mut an.ix, ix).deinit()
     match r {
-        Ok(_) => {},
-        Err(Abort.Internal) => return Err(Abort.Internal),
-        Err(_) => {},
+        Err(Abort.Internal) => { an.index_failed = true },
+        _ => {},
     }
+    Ok()
+}
+
+/// Analyzes `text` as the contents of `path` into `an` (made by
+/// `Analysis.init`; the file on disk is not read), every step;
+/// `target`: the triple to check for (None: the host's).
+pub fn analyze(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]u8) Abort!void {
+    begin(an, path, text)?
+    while not done(an) { step(env, an, path, target)? }
+    if an.index_failed { return Err(Abort.Internal) }
+    Ok()
+}
+
+/// `analyze` up to the symbol index (D-2970): what another file's references need.
+pub fn analyze_front(
+    env: &Env,
+    an: &mut Analysis,
+    path: []u8,
+    text: []u8,
+    target: ?[]u8,
+) Abort!void {
+    begin(an, path, text)?
+    while not front_done(an) { step(env, an, path, target)? }
+    if an.index_failed { return Err(Abort.Internal) }
     Ok()
 }
 
 /// `analyze` without the index: the diagnostics only (a code action's check, D-1863).
 pub fn diagnose(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]u8) Abort!void {
-    match analyze_into(env, an, path, text, target) {
-        Ok(_) => {},
-        Err(Abort.TooManyErrors) => {},
-        Err(Abort.CompileError) => {},
-        Err(Abort.StackExhausted) => report_failure(an, "analysis", path, true, "")?,
-        Err(Abort.Internal) => report_failure(an, "analysis", path, false, "Abort.Internal")?,
+    begin(an, path, text)?
+    while not done(an) {
+        if an.next is Step.Index { an.next = an.after_index } else { step(env, an, path, target)? }
     }
     Ok()
 }
@@ -295,25 +529,6 @@ fn usable_target(an: &mut Analysis, target: ?[]u8) Abort!bool {
     defer err.deinit()
     let r = targets.resolve_target(&mut an.ds.pool, t, "", "", &mut err)?
     Ok(r.is_some())
-}
-
-fn analyze_into(env: &Env, an: &mut Analysis, path: []u8, text: []u8, target: ?[]u8) Abort!void {
-    an.file = an.ds.add_file_bytes(path, text)?
-    an.res.set_file(an.file)
-    var o = driver.default_options()
-    o.check_only = true
-    o.tests = true
-    o.all_summaries = true  // hover shows every function's summary (D-1720)
-    o.target = if usable_target(an, target)? { target } else { None }
-    if not documents.is_unsaved_path(path) {
-        let st = driver.settle_static(env, path, &o, &mut an.ds)? ?? return Ok()
-        o.static = st.static
-        o.pie = st.pie
-        o.llvm_libc_text = st.llvm_libc_text
-        o.openssl_text = st.openssl_text
-        o.c_malloc = st.c_malloc
-    }
-    stages(env, an, path, &o)
 }
 
 // ---------------------------------------------------------------------------
