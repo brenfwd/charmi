@@ -47,6 +47,7 @@ QUEUE_LANE = "queue"
 FIX_ROUNDS = 2  # a red batch is offered for repair this many times before it is bisected
 FIX_WAIT = int(os.environ.get("CHARMI_QUEUE_FIX_WAIT", "1500"))  # seconds to wait for each fix; 0: bisect at once
 FIX_POLL = 30
+FIX_SETTLE = 120  # after a fix push, wait until origin/queue has not moved for this long: a fix may come in parts
 GATE_CPU_WEIGHT = "10000"  # cgroup v2 maximum; lane scopes have 1000
 
 
@@ -253,8 +254,19 @@ class Steps:
             git(self.worktree, "fetch", "-q", "origin", QUEUE_LANE)
             tip = git(self.worktree, "rev-parse", f"origin/{QUEUE_LANE}").stdout.strip()
             if tip != red and git(self.worktree, "merge-base", "--is-ancestor", red, tip).returncode == 0:
-                return True
+                return self.settled(tip)
         return False
+
+    def settled(self, tip: str) -> bool:
+        """Wait until origin/queue stays at one commit for FIX_SETTLE seconds (a fixer pushing in parts)."""
+        still_since = time.monotonic()
+        while time.monotonic() - still_since < FIX_SETTLE:
+            time.sleep(FIX_POLL)
+            git(self.worktree, "fetch", "-q", "origin", QUEUE_LANE)
+            now_tip = git(self.worktree, "rev-parse", f"origin/{QUEUE_LANE}").stdout.strip()
+            if now_tip != tip:
+                tip, still_since = now_tip, time.monotonic()
+        return True
 
     def publish(self) -> None:
         """After a landing: the -O2 compiler of the new master for the agents (not fatal when it fails)."""
