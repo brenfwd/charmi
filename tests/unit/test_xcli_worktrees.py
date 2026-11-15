@@ -135,6 +135,18 @@ class WorktreesTest(unittest.TestCase):
         self.assertTrue(self.exists("charmi-unpushed"))
         self.assertRegex(out, r"skip +charmi-unpushed +unmerged, branch not pushed")
 
+    def test_missing_directory_and_rebase_in_progress_are_skipped(self) -> None:
+        gone = self.add("charmi-gone", "gone")
+        busy = self.add("charmi-rebasing", "rebasing")
+        git_dir = git(busy, "rev-parse", "--absolute-git-dir")
+        os.makedirs(os.path.join(git_dir, "rebase-merge"))
+        os.rename(gone, gone + ".moved")
+        out = self.prune()
+        self.assertRegex(out, r"skip +charmi-gone +directory missing")
+        self.assertRegex(out, r"skip +charmi-rebasing +rebase-merge in progress")
+        self.assertTrue(self.exists("charmi-rebasing"))
+        self.assertNotIn("gone", git(self.main, "worktree", "list"))
+
     def test_dry_run_changes_nothing(self) -> None:
         self.build_states()
         before = git(self.main, "worktree", "list", "--porcelain")

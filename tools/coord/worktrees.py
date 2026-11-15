@@ -42,6 +42,8 @@ class Worktree:
         self.other_untracked: list[str] = []
         self.pushed = "-"  # yes / no / - (no branch)
         self.commit_time = 0
+        self.missing = False  # the directory is gone (git worktree prune clears the entry)
+        self.in_progress = ""  # a rebase, bisect, cherry-pick or merge under way
 
     @property
     def dirty(self) -> int:
@@ -99,13 +101,24 @@ def rev(root: str, ref: str) -> str:
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+IN_PROGRESS_MARKERS = ("rebase-merge", "rebase-apply", "BISECT_LOG", "CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD")
+
+
+def operation_in_progress(wt_path: str) -> str:
+    git_dir = git(wt_path, "rev-parse", "--absolute-git-dir").stdout.strip()
+    return next((m for m in IN_PROGRESS_MARKERS if os.path.exists(os.path.join(git_dir, m))), "")
+
+
 def collect(root: str, target: str = "origin/master", remote: str = "origin") -> list[Worktree]:
     """Every worktree of the repository at `root` (the main checkout first) with its state filled in."""
     target_sha = rev(root, target)
     wts = parse_worktree_list(git(root, "worktree", "list", "--porcelain").stdout)
     for wt in wts:
         wt.merged = bool(target_sha) and is_ancestor(root, wt.head, target_sha)
-        wt.tracked_dirty, wt.other_untracked = dirty_state(wt.path)
+        wt.missing = not os.path.isdir(wt.path)
+        if not wt.missing:
+            wt.tracked_dirty, wt.other_untracked = dirty_state(wt.path)
+            wt.in_progress = operation_in_progress(wt.path)
         if wt.branch:
             remote_sha = rev(root, f"refs/remotes/{remote}/{wt.branch}")
             wt.pushed = "yes" if remote_sha and remote_sha == wt.head else "no"
@@ -183,11 +196,19 @@ def remove_worktree(root: str, wt: Worktree) -> str:
     if wt.locked:
         git(root, "worktree", "unlock", wt.path)
     p = git(root, "worktree", "remove", "--force", wt.path)
-    return "" if p.returncode == 0 else (p.stderr.strip().splitlines() or ["git worktree remove failed"])[-1]
+    if p.returncode == 0:
+        return ""
+    if wt.locked:
+        git(root, "worktree", "lock", wt.path)
+    return (p.stderr.strip().splitlines() or ["git worktree remove failed"])[-1]
 
 
 def prune_decision(wt: Worktree, unmerged_pushed: bool) -> tuple[str, str]:
     """("remove" | "remove-keep-branch" | "skip", reason) for a worktree that is not on the keep list."""
+    if wt.missing:
+        return "skip", "directory missing (git worktree prune clears it)"
+    if wt.in_progress:
+        return "skip", f"{wt.in_progress} in progress"
     if wt.tracked_dirty:
         return "skip", f"{wt.tracked_dirty} tracked change(s)"
     if wt.other_untracked:
