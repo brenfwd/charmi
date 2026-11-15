@@ -23,8 +23,9 @@ WRITE_TO = re.compile(r"\bfmt\(")
 STREAM = re.compile(r"env\.std(out|err)\(\)")
 PARAM_STREAM = re.compile(r"\b(\w+): &mut (?:io\.)?Std(?:out|err)\b")
 BOUND_STREAM = re.compile(r"\b(?:let|var) (\w+)(?:: (?:io\.)?Std(?:out|err))? = env\.std(?:out|err)\(\)")
-# Tests whose subject is the free `io.println` itself: kept on it.
-EXCLUDE = {"tests/run/println.charmi", "tests/run/fmt_width_user_local.charmi"}
+# Tests whose subject is the free `io.println` itself: kept on it; std.io, whose macros expand to `fmt(..).write_to`
+# (a `w.print` there would expand into itself).
+EXCLUDE = {"tests/run/println.charmi", "tests/run/fmt_width_user_local.charmi", "std/io.charmi"}
 NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 
 
