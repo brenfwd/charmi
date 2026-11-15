@@ -13,7 +13,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
 * FactsTests: std/sys/wasi.charmi's constants and charmc's fixed WASI C facts
   (D-1945) are the SDK's headers' values.
 * BuildTests: a hello world with arguments, the environment and a file runs;
-  importing std.thread for wasm is D005 at the import; a `usize` crosses the C
+  calling into std.thread for wasm is D005 at the call, importing it alone is not; a `usize` crosses the C
   boundary as `size_t` (saturated); the module needs nothing but WASI.
 * InterpTests: bootstrap/wasm.c builds warning-free and runs a small Charmi
   program like wasmtime does (D-1948).
@@ -27,7 +27,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
   CHARMI_CROSS=skip): every tests/run program that does not keep itself off
   wasm (`// run-hosts:` without `wasm32` / `wasi`, D-1947) builds for
   wasm32-wasi and runs with the expected output and exit status; a program
-  whose own modules import a module WASI cannot back (D005) is skipped.
+  that reaches a module WASI cannot back (D005) is skipped.
 """
 
 from __future__ import annotations
@@ -287,6 +287,17 @@ import std.thread
 pub fn main() void {}
 """
 
+# std.thread reached at run time: D005 at the call (D-3094).
+THREADS_REACHED = """\
+import std.thread
+
+fn cores() usize { thread.available_parallelism() }
+
+pub fn main() void {
+    let _ = cores()
+}
+"""
+
 
 class BuildTests(unittest.TestCase):
     def test_cached_build_keeps_the_main_stack(self):
@@ -343,17 +354,46 @@ class BuildTests(unittest.TestCase):
             self.assertIn('"fails" ... FAILED', out)
             self.assertIn("1 passed; 1 failed", out)
 
-    def test_threads_are_d005_at_the_import(self):
-        need_sdk(self)
+    def test_threads_reached_are_d005_at_the_call(self):
+        # D005 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK:
+        # `check` runs the call graph.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "t.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(THREADS_REACHED)
+            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            out = r.stdout + r.stderr
+            self.assertNotEqual(r.returncode, 0, out)
+            self.assertIn("D005", out)
+            self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+            self.assertIn("t.charmi:3:20:", out)
+            self.assertEqual(out.count("D005"), 1, out)
+
+    def test_threads_address_taken_is_d005_where_taken(self):
+        # A refused function reached only by its address (no call edge) is D005 where the address is taken.
+        src_text = ("import std.thread\n\nfn pick() fn() usize { thread.available_parallelism }\n\n"
+                    "pub fn main() void {\n    let _ = pick()\n}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "t.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(src_text)
+            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            out = r.stdout + r.stderr
+            self.assertNotEqual(r.returncode, 0, out)
+            self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+            self.assertIn("t.charmi:3:24:", out)
+
+    def test_threads_imported_but_not_reached_compile(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(THREADS)
+            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            if sdk() is None:
+                return  # check-only without the SDK
             r = build(src, os.path.join(tmp, "t.wasm"))
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("D005", r.stdout + r.stderr)
-            self.assertIn("`std.thread` is not available on `wasm32-wasi`", r.stdout + r.stderr)
-            self.assertIn("t.charmi:1:", r.stdout + r.stderr)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 CORPUS_SKIP_RE = re.compile(r"\bD005\b")
@@ -686,7 +726,7 @@ class WasmCorpusTests(unittest.TestCase):
             results = list(zip(items, pool.map(corpus_one, items)))
         skipped = [os.path.basename(p) for p, (s, _) in results if s == "skip"]
         if skipped:
-            print(f"wasm corpus: {len(skipped)} programs import a module WASI cannot back (D005): "
+            print(f"wasm corpus: {len(skipped)} programs reach a module WASI cannot back (D005): "
                   + ", ".join(skipped), file=sys.stderr)
         for path, (status, detail) in results:
             with self.subTest(program=os.path.relpath(path, REPO)):
