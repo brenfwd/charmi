@@ -15,6 +15,7 @@ connects with the arguments ``ADDR NAME CA|- [dial]`` and prints ``reply <line>`
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -191,6 +192,98 @@ class TlsClient(unittest.TestCase):
 
     def test_another_ca_is_rejected(self) -> None:
         self.assertEqual(self.client("localhost", "other-ca"), "error CertificateInvalid")
+
+
+TLS_SOURCE = os.path.join(ROOT, "std", "tls.charmi")
+
+
+def split_top(text: str) -> list[str]:
+    """``text`` split at the commas outside parentheses."""
+    parts, depth, cur = [], 0, ""
+    for ch in text:
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return parts + [cur]
+
+
+def extern_signatures(block: str) -> dict[str, tuple[list[str], str]]:
+    """``fn NAME(params) RET`` of each extern function: parameter types and result without names, spaces, `?` or
+    attributes; C ``char`` (bindgen's ``i8``) is read as ``u8`` and opaque types by their typedef names."""
+    flat = " ".join(ln.split("//")[0] for ln in block.splitlines())
+    flat = re.sub(r"@\w+(\([^)]*\))?", "", flat)
+    out: dict[str, tuple[list[str], str]] = {}
+    for m in re.finditer(r"\bfn\s+(\w+)\s*\(", flat):
+        depth, i = 1, m.end()
+        while depth:
+            depth += (flat[i] == "(") - (flat[i] == ")")
+            i += 1
+        params = [p.split(":", 1)[1] for p in split_top(flat[m.end():i - 1]) if p.strip()]
+        ret = re.match(r"\s*([^\s{}]*)", flat[i:]).group(1)
+        if ret in ("", "fn"):
+            ret = "void"
+
+        def norm(t: str) -> str:
+            t = re.sub(r"\s+", "", t).replace("?", "").replace("i8", "u8").replace("x509_store_ctx_st", "X509_STORE_CTX")
+            return t.replace("SSL_verify_cb", 'extern"c"fn(i32,*mutX509_STORE_CTX)i32')
+        out[m.group(1)] = ([norm(p) for p in params], norm(ret))
+    return out
+
+
+class Signatures(unittest.TestCase):
+    """The hand-written libssl block and constants of std/tls.charmi against the host's headers."""
+
+    def test_extern_block_matches_the_headers(self) -> None:
+        with open(TLS_SOURCE) as fh:
+            text = fh.read()
+        block = text[text.index('extern "c" {'):]
+        ours = extern_signatures(block[:block.index("\n}")])
+        self.assertGreaterEqual(len(ours), 25)
+        tmp = tempfile.mkdtemp(prefix="charmi-ssl-")
+        try:
+            hdr = os.path.join(tmp, "ssl.h")
+            with open(hdr, "w") as fh:
+                fh.write("#include <openssl/ssl.h>\n#include <openssl/pem.h>\n#include <openssl/x509v3.h>\n")
+            p = subprocess.run([*compiler.command(), "bindgen", hdr, "--allow", "|".join(sorted(ours))], cwd=ROOT,
+                               capture_output=True, text=True, timeout=300)
+            if p.returncode == 2:
+                self.skipTest("no libclang: " + p.stderr.strip()[:200])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            theirs = extern_signatures(p.stdout[p.stdout.index('extern "c" {'):])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        for name, sig in ours.items():
+            self.assertIn(name, theirs, "bindgen found no `%s`" % name)
+            self.assertEqual(sig, theirs[name], name)
+
+    def test_constants_match_the_headers(self) -> None:
+        with open(TLS_SOURCE) as fh:
+            consts = dict(re.findall(r"pub\(package\) const (\w+): i32 = (0x[0-9a-f]+|-?\d+)", fh.read()))
+        self.assertIn("X509_V_ERR_HOSTNAME_MISMATCH", consts)
+        cc = shutil.which("cc")
+        if cc is None:
+            self.skipTest("no C compiler")
+        tmp = tempfile.mkdtemp(prefix="charmi-ssl-")
+        try:
+            src = os.path.join(tmp, "c.c")
+            with open(src, "w") as fh:
+                fh.write("#include <stdio.h>\n#include <openssl/ssl.h>\n#include <openssl/x509_vfy.h>\nint main(void){\n")
+                for n in sorted(consts):
+                    fh.write('printf("%%s %%d\\n", "%s", (int)(%s));\n' % (n, n))
+                fh.write("return 0;}\n")
+            exe = os.path.join(tmp, "c")
+            r = subprocess.run([cc, src, "-o", exe], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = subprocess.run([exe], capture_output=True, text=True, timeout=60).stdout
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        got = dict(line.split() for line in out.splitlines() if line)
+        self.assertEqual(set(got), set(consts))
+        for n, v in consts.items():
+            self.assertEqual(int(v, 0), int(got[n]), n)
 
 
 if __name__ == "__main__":
