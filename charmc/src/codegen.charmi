@@ -2058,7 +2058,7 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
     param_homes(g, c, ts, fg, &mut homes)?
     var forwarded = List(bool).init(ts.alloc)
     defer forwarded.deinit()
-    forwarded_temps(c, ts, &f, reach.as_slice(), &mut forwarded)?
+    forwarded_temps(c, ts, &f, reach.as_slice(), forwards_moves(g), &mut forwarded)?
     for k in 0u32..f.locals.len {
         let home = *homes.get(k as usize)?
         if home != llvmir.NONE or *forwarded.get(k as usize)? {
@@ -2119,6 +2119,14 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
     Ok()
 }
 
+/// Whether this build forwards moves (`codegen.forward`) and keeps non-copyable by-pointer parameters in the
+/// caller's memory (`param_homes`): at -O0 only (D-2872).  At -O2 LLVM already merges those copies (backlog 5f's
+/// repro kept one buffer), and the -O2 IR stays the one the wasm seed's codegen makes, so the wasm route's HEAD charmc
+/// (built by the seed) is byte-identical to stage 2 (built by HEAD; ci.sh --bootstrap).
+fn forwards_moves(g: &Gen) bool {
+    not g.opts.optimized
+}
+
 /// `homes[l]`: the incoming pointer of parameter `l` when the function keeps it in the caller's memory, else NONE.
 /// A by-pointer parameter that is not copyable is one: every caller lends a value it moved or a copy it made
 /// (`arg_address`), so the callee's own copy would be a second one (backlog 5f, D-2872).
@@ -2132,6 +2140,7 @@ fn param_homes(
     let f = fg.f
     homes.clear()
     for _ in 0u32..f.locals.len { homes.push(llvmir.NONE)? }
+    if not forwards_moves(g) { return Ok() }
     var k: u32 = if fg.sret { 1 } else { 0 }
     for lid in c.params(&f) {
         let loc = local_of(c, &f, lid)?
@@ -2149,7 +2158,7 @@ fn insts(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, list: []cir.In
     let f = fg.f
     var steps = List(forward.Step).init(ts.alloc)
     defer steps.deinit()
-    forward.plan_block(c, ts, &f, list, &mut steps)?
+    forward.plan_block(c, ts, &f, list, forwards_moves(g), &mut steps)?
     var i: usize = 0
     for s in steps.as_slice() {
         let ins = *list.get(i)?
@@ -2656,7 +2665,7 @@ fn arg_address(
         let op = forwarded_arg(fg, op)
         // A callee keeps a non-copyable parameter in the caller's memory (`param_homes`): a moved value is lent
         // as it is, anything else copied first.
-        if op is cir.Operand.Move(_) or types.is_copyable(ts, ty)? {
+        if not forwards_moves(g) or op is cir.Operand.Move(_) or types.is_copyable(ts, ty)? {
             return operand_address(g, c, ts, fg, op)
         }
         let slot = entry_alloca(g, ts, fg, ty, "arg")?
@@ -3178,7 +3187,8 @@ fn fg_call(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, call: &cir.C
     if sret {
         if call.dest is Some(d) {
             // Not into a place an argument is moved from: the callee may read that argument in place.
-            sret_direct = not has_deref(c, d) and not moves_from(c, fg, call.args, d.local)
+            sret_direct = not has_deref(c, d) and
+                not (forwards_moves(g) and moves_from(c, fg, call.args, d.local))
         }
         sret_slot = match call.dest {
             Some(d) => if sret_direct {
