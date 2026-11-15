@@ -2680,14 +2680,14 @@ class CryptoFeatureTest(unittest.TestCase):
         self.assertIn("random", labels)
         self.assertIn("clock", labels)
         labels = self.complete("import std.crypto.ct\n", "import std.crypto.\n", "import std.crypto.", 20)
-        for m in ("aes", "ct", "random", "rsa"):
+        for m in ("aes", "ct", "random"):
             self.assertIn(m, labels)
         labels = self.complete("    let _ = r\n", "    let _ = ct.\n", "let _ = ct.", 30)
         for name in ("eq", "select_u8", "zero"):
             self.assertIn(name, labels)
         self.assertNotIn("secure_zero", labels)
         labels = self.complete("    let _ = r\n", "    let _ = crypto.\n", "let _ = crypto.", 40)
-        for name in ("Random", "Aes128Cfb8", "Aes256Gcm", "RsaPrivateKey", "CryptoError", "ct", "aes"):
+        for name in ("Random", "Aes128Cfb8", "Aes256Gcm", "CryptoError", "ct", "aes"):
             self.assertIn(name, labels)
         labels = self.complete("import std.crypto.ct\n", "import std.crypto.ct\nimport std.crypto.random\n"
                                "const X = random.\n", "const X = random.", 50)
@@ -2697,7 +2697,7 @@ class CryptoFeatureTest(unittest.TestCase):
 
     def test_opening_std_crypto_files(self):
         for rel in ("std/crypto.charmi", "std/crypto/random.charmi", "std/crypto/ct.charmi", "std/crypto/aes.charmi",
-                    "std/crypto/rsa.charmi", "std/crypto/openssl.charmi"):
+                    "packages/crypto/src/rsa.charmi", "packages/crypto/src/openssl.charmi"):
             path = os.path.join(ROOT, rel)
             with open(path, encoding="utf-8") as f:
                 text = f.read()

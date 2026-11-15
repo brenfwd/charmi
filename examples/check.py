@@ -224,11 +224,11 @@ def extern_names(path):
 
 def make_stubs(tmp):
     """Per cross target, a directory holding a do-nothing libcrypto and
-    libz (every function std/crypto/openssl.charmi and
+    libz (every function packages/crypto/src/openssl.charmi and
     examples/bindings/zlib.charmi declare): the cross builds link, the host
     still runs against the real libraries."""
     zig = shutil.which("zig")
-    libs = {"crypto": extern_names(os.path.join(ROOT, "std", "crypto", "openssl.charmi")),
+    libs = {"crypto": extern_names(os.path.join(ROOT, "packages", "crypto", "src", "openssl.charmi")),
             "z": extern_names(os.path.join(HERE, "bindings", "zlib.charmi"))}
     for triple, _llvm, zt in CROSS:
         d = os.path.join(tmp, triple)
@@ -282,10 +282,11 @@ def check_cross(target_args, cwd):
 
 
 # The examples also built `--static` (LLVM-libc, phase 7d) when the cache
-# tools/llvm_libc_build.py fills exists; `40_crypto` also needs the OpenSSL
-# entry tools/openssl_build.py fills (phase 7e).
-STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi", "40_crypto.charmi")
-STATIC_NEEDS_OPENSSL = ("40_crypto.charmi",)
+# tools/llvm_libc_build.py fills exists; a program that links OpenSSL also needs the entry
+# tools/openssl_build.py fills (phase 7e); the only example that does is the package
+# examples/packages/crypto_rsa, which tests/unit/test_openssl.py builds statically.
+STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi")
+STATIC_NEEDS_OPENSSL = ()
 
 
 def static_libc_note(name=""):

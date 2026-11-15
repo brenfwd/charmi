@@ -785,8 +785,10 @@ See examples/39_compress.charmi.
 constant-time helpers, `Secret(N)` key material, AES-256-GCM and
 ChaCha20-Poly1305 for new protocols, and AES-128-CFB8 and RSA PKCS#1 v1.5
 for old protocols that require them (std.pipe's layers over them:
-"Encryption" in the std.pipe section).  RSA calls OpenSSL 3 (libcrypto),
-so a program using `std.crypto.rsa` links `-lcrypto`.  The ciphers are
+"Encryption" in the std.pipe section).  RSA and TLS call OpenSSL 3, so
+they are not in std but in the package `crypto` (`packages/crypto`, decision crypto-pkg): a program lists it
+under `[dependencies]` (`crypto = { path = "../packages/crypto" }`), imports `crypto.rsa` / `crypto.tls`, and
+only then links `-lcrypto` (`-lssl` for TLS); `import std.crypto.rsa` is N001 with that help.  The ciphers are
 std's own and link nothing (D-3044, D-3045): AES runs on AES-NI and
 PCLMULQDQ (x86-64) or the ARMv8 AES and PMULL instructions where the CPU
 has them (`arch.cpu_has`, checked when a key is set up), else on a
@@ -1725,7 +1727,7 @@ the host).  The differences a program can notice:
   with `EEXIST`, and reports a `Waker`'s wake-up once (`reset` has nothing to do).
 * Page sizes differ (4 KiB, up to 64 KiB, 16 KiB): thread stacks are rounded up
   to them.
-* OpenSSL (`std.crypto.rsa`, `std.tls`) links `-lcrypto` everywhere; on a
+* OpenSSL (the package `crypto`'s `rsa` and `tls`) links `-lcrypto` everywhere; on a
   Mac with Homebrew pass `--link-arg -L$(brew --prefix openssl@3)/lib` (or put it
   in `[build] link_args`).
 
@@ -1790,7 +1792,7 @@ offsets come from compiling a probe against the headers.  The start-up maps the 
 thread's stack itself on every target (a guard page below it), so the `@recursive`
 limit is exact everywhere.  So files, pipes, sockets,
 `std.event` (epoll, `eventfd`), threads and fibers, `std.process`, `std.time`,
-`std.math`, `net.resolve`, the hashes and all of `std.crypto` (`aes`, `rsa`, `random`,
+`std.math`, `net.resolve`, the hashes and all of `std.crypto` (`aes`, `random`,
 `ct`) have the same API and results as in the dynamic build.  What differs:
 
 * **Name resolution has no NSS.** LLVM-libc's `getaddrinfo` (patch 0013, musl's
@@ -1803,8 +1805,8 @@ limit is exact everywhere.  So files, pipes, sockets,
 * **OpenSSL is built from source for LLVM-libc** (D-459).  A distribution's `libcrypto.a` is
   built for glibc, so `tools/openssl_build.py` compiles OpenSSL 3.5 LTS (pinned, sha256-checked)
   against the LLVM-libc entry's headers and links the result into a program that uses
-  `std.crypto.rsa`, `std.tls` or an `@link("crypto")` (the ciphers are native, D-3044); a program without them links no
-  OpenSSL (a static hello is 0.7 MB, `examples/40_crypto` 5.9 MB, 4.8 MB stripped).  Only
+  the package `crypto` (`crypto.rsa`, `crypto.tls`) or an `@link("crypto")` (the ciphers are native, D-3044); a program without them links no
+  OpenSSL (a static hello is 0.7 MB, `examples/packages/crypto_rsa` 5.9 MB, 4.8 MB stripped).  Only
   `libcrypto` is built (no `libssl`: std has no TLS), with no engines, dynamic loading,
   legacy provider, stdio or posix-io BIOs or config file, and `getrandom` as the
   only entropy source; what LLVM-libc 22.1.2 lacked (`pthread_cond_*`, `getegid`, `usleep`)
@@ -1821,7 +1823,7 @@ limit is exact everywhere.  So files, pipes, sockets,
   `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
   checked against the OpenSSL entry's `libcrypto.a`; objects given with `--link-arg` are
   linked as they are and their undefined symbols are checked too.  A program that imports
-  `std.crypto.rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
+  `crypto.rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
   entry; an `--openssl` directory of another architecture, or a damaged `libcrypto.a`, is a
   D012 naming it (D-460).
 
@@ -1890,7 +1892,7 @@ so a child of a multi-threaded process can call `malloc` before `exec` (D-2905).
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)
 still live at exit` when C blocks are live once `main` returned.  C libraries keep
 process-lifetime state on purpose: OpenSSL's tables are live at that point (7,353
-blocks, 485 KB in examples/40_crypto), so `=all` is for programs whose C code frees
+blocks, 485 KB in examples/packages/crypto_rsa), so `=all` is for programs whose C code frees
 everything.
 
 A C input that defines `malloc` itself collides with the export: the link fails (D002,

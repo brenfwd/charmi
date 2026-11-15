@@ -178,7 +178,9 @@ def stub_link_libs(tmp: str, triple: str) -> str:
     z = zig()
     assert z is not None
     libs = std_link_libs()
-    assert "crypto" in libs and "ssl" in libs, f"std's @link libraries changed: {sorted(libs)}"
+    # std links no foreign library since RSA and TLS moved to the package `crypto` (D-3043): a module that adds
+    # one is stubbed here without editing this test.
+    assert "crypto" not in libs and "ssl" not in libs, f"OpenSSL is linked by std again: {sorted(libs)}"
     for lib, fns in libs.items():
         src = os.path.join(d, lib + ".c")
         with open(src, "w", encoding="utf-8") as f:
