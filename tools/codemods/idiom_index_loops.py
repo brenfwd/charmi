@@ -85,7 +85,7 @@ def element_name(xs: str) -> str:
 def read_only_use(line: str, at: int) -> bool:
     """Is the `XS[i]` ending at `at` in `line` only read (not borrowed, assigned through or mutated by a call)?"""
     rest = line[at:]
-    if AFTER_WRITE.match(rest):
+    if rest.startswith("[") or AFTER_WRITE.match(rest):
         return False
     call = AFTER_CALL.match(rest)
     return not call or call.group(1) in READ_ONLY_CALLS
