@@ -193,7 +193,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   note; the concurrent `git init` of a package mirror (`fs.File.lock`, D-1962); an entry file in a later source root;
   the `--c-malloc=charmi` collision help; `build --emit-obj` of a static manifest without its LLVM-libc.  Not
   charmc's: the dependency entry-point notes (charmc prints them; the test shim reads no `note:` lines).
-- 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: `ct.eval.read` deep-copies every aggregate it reads into the append-only Values arena (copy-on-write needs a share count per aggregate and every writer -- `write`, `set_elem`, `set_payload` -- to un-share first; a missed writer is a silent miscompile), and `main.PIPELINE_STACK` (8 GiB of address space) is sized by `MAX_EVAL_DEPTH = 100000` plus a `-g` charmc's frames (D-1260, D-1364).  Baseline to beat: self-build peak RSS 2,844 MB, stage 2 353 s (-O0).  A slice of its own with the whole comptime corpus (tests/comptime_semantics) as its net; not before Phase 11's language slices.
+- 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: DONE by lane comptime-mem (copy on write, D-2980; the stack measured and kept, D-2981).
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.
 
 ### Annotations (phase 11q, 2026-11-11)
@@ -459,13 +459,9 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The table-driven flag parser and skipping an off dependency's bodies are done (D-3295); its files are still parsed and resolved (imports need the item names).  examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open, slice `crypto-pkg`] split std.crypto out of std as an optional package.
 ## Phase 12l: remote build cache (units 1-4 landed; D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440)
 
-- **Uploading the `build` entry after exit / surviving a kill** (`obj` and `check` entries now upload in the
-  background while `stage_link` runs, D-2440; the `build` entry is stored after `stage_link` succeeds and flushed before
-  exit; a killed command still drops un-flushed entries).  **Prefetch of a `--variants` build's `obj` entries** (their
-  keys need the front end's IR and each variant's options) and of a package's other members (D-2256 prefetches the two
-  `build` keys of one compile).
-- **`cache verify` of `run` / `test` commands** (only `build` and `check` are recorded: a rebuild must not run the
-  program) and of hits whose local entry was evicted (skipped today, not refetched).
+- **Prefetch of a `--variants` build's `obj` entries** (L; D-3101): the keys hash each variant's generated IR, so they
+  exist only after codegen; needs codegen split from emission across variants.  Also a package's other members'
+  `build` keys.  (RC1's upload-after-kill is D-3100 adoption; upload after exit declined, D-3101; RC2 done, D-3101.)
 - (RC3, D-3100: the `.tmp-*` sweep and the dead-journal adoption landed.)
 ### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 
@@ -524,6 +520,19 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 
 ## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
 
+- **`io.Writer.println` / `print` (phase B of lane `method-macros-b`, S, after the seed refresh on its master
+  commit):** the compiler side (interface method macros, D-3062) landed in phase A; the seed rejects an interface's
+  `comptime self` (C005), so std waits.  Then `uv run python tools/codemods/method_macros_println.py --all --write`
+  over examples, tests and std (138 / 1,694 / 82 sites; charmc 0), replacing `Writer.print(self, s)` by the macro.
+- **Completion of interface method macros** (D-3062): `s.` on a value offers its own methods only; the LSP index
+  has no satisfaction relation, so `s.println` from `io.Writer` is not offered (M: an index of interface macros and a
+  structural check in `member_items`).
+- **Interface macro diagnostics** (ergonomics review, method-macros-b; S each): a T001/C006 at a receiver spliced into
+  an expansion has no "`Log.line` made this code" note and its help says `dyn Log(m)` in the caller's code; a
+  T002 of the forwarded call names `log_line`, not the macro; `Log.line(m, ..)` is a bare N004 (say "a method macro:
+  call it as `m.line(..)`"); a `t: &T` receiver's `dyn &Log` T001 should say the macro needs a `&mut` receiver.
+- **Several interfaces declaring the same method macro** for one receiver: the first declared applies (D-3062);
+  Rust reports E0034 "multiple applicable items".  Report it when a second real case appears (S).
 - **Interface method macros** (lane `method-macros-b`, M): a method macro as a default method of `io.Writer`, so
   `w.println("x = {}", x)` / `w.print(..)` work on `List(u8)`, `dyn Writer` and user writers; then a codemod of
   the 553 `io.println(&mut x, ..)` and the `fmt(..).write_to(w)` sites.

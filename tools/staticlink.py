@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import re
+import itertools
 import shlex
 import struct
 
@@ -42,7 +43,7 @@ CACHE_ENV = "CHARMI_LLVM_LIBC_CACHE"
 # and ``include/openssl/``; ``--openssl DIR`` / ``[build] openssl`` /
 # ``$CHARMI_OPENSSL`` name another.
 OPENSSL_ENV = "CHARMI_OPENSSL"
-OPENSSL_REQUIRED = ("lib/libcrypto.a", "include/openssl/opensslv.h")
+OPENSSL_REQUIRED = ("lib/libcrypto.a", "lib/libssl.a", "include/openssl/opensslv.h")
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a
@@ -68,7 +69,6 @@ COMPILER_EMITTED = (
 LIBS_IN_LIBC = ("c", "m", "pthread", "rt", "util")
 LIBS_REFUSED = {
     "dl": "`dlopen` needs a dynamic loader, which static executables do not have",
-    "ssl": "libssl is not built for static executables; std has no TLS",
 }
 
 
@@ -200,12 +200,34 @@ def openssl_built_against(openssl_dir: str) -> str:
     return m.group(1) if m is not None else ""
 
 
+def openssl_recipe(openssl_dir: str) -> str:
+    """The recipe hash the entry's ``VERSION`` names ("" when it does not)."""
+    try:
+        with open(os.path.join(openssl_dir, "VERSION"), encoding="utf-8") as f:
+            m = re.search(r", recipe ([0-9a-f]{12})\)", f.read())
+    except OSError:
+        return ""
+    return m.group(1) if m is not None else ""
+
+
+def own_openssl_recipe(arch: str, libc_recipe_hash: str) -> str:
+    """The recipe hash of the OpenSSL entry THIS tree's `tools/openssl_build.py`
+    builds against that libc ("" when it cannot be told: no clang).
+    The cache is shared by every worktree, and a worktree with another recipe
+    (other Configure options) must not link the entry another tree built."""
+    try:
+        import openssl_build
+        return openssl_build.recipe_hash(arch, libc_recipe_hash, openssl_build.clang_version_line(openssl_build.find_clang()))
+    except (Exception, SystemExit):
+        return ""
+
+
 def find_openssl(arch: str, libc_dir: str, explicit: str | None) -> tuple[str, str]:
     """The OpenSSL directory for ``arch`` and "", or "" and why none:
     ``explicit`` (``--openssl``, ``[build] openssl``), else ``$CHARMI_OPENSSL``,
     else the newest complete cache entry built against the recipe of the
-    LLVM-libc directory in use (a libc directory that names no recipe pairs
-    with any entry).  A named directory is used as is, whatever its libc."""
+    LLVM-libc directory in use and from this tree's own OpenSSL recipe (a libc directory that names no recipe pairs
+    with any entry built from this tree's recipe).  A named directory is used as is, whatever its libc."""
     if explicit is not None and explicit != "":
         why = check_openssl_dir(explicit)
         if why != "":
@@ -218,10 +240,11 @@ def find_openssl(arch: str, libc_dir: str, explicit: str | None) -> tuple[str, s
             return "", "`$" + OPENSSL_ENV + "`: " + why
         return env, ""
     want = libc_recipe(libc_dir) if libc_dir != "" else ""
+    own = own_openssl_recipe(arch, want)
     stale: list[str] = []
     for d in openssl_entries(arch):
         have = openssl_built_against(d)
-        if want == "" or have == want:
+        if (want == "" or have == want) and (own == "" or openssl_recipe(d) == own):
             return d, ""
         stale.append(os.path.basename(d))
     if len(stale) > 0:
@@ -241,20 +264,29 @@ def rand_seed_problem(configuration_h: str, path: str) -> str:
     return ""
 
 
+WRAPPERS = ("env", "ccache", "sccache", "distcc", "icecc")
+
+
+def compiler_index(cc: list[str]) -> int:
+    """The index of the compiler word of ``cc``, after leading wrapper (``ccache``, ``env``) and
+    ``NAME=value`` words; ``len(cc)`` when there is none."""
+    k = 0
+    while k < len(cc) and ((not cc[k].startswith("-") and "=" in cc[k]) or os.path.basename(cc[k]) in WRAPPERS):
+        k += 1
+    return k
+
+
 def is_clang(cc: list[str]) -> bool:
-    """``cc`` drives clang: ``clang``, ``clang-21``, ``zig cc``."""
-    if len(cc) == 0:
-        return False
-    base = os.path.basename(cc[0])
-    if "clang" in base:
-        return True
-    return base == "zig" and len(cc) > 1 and cc[1] == "cc"
+    """``cc`` drives clang: ``clang``, ``clang-21``, ``zig cc``, also behind ``ccache``."""
+    k = compiler_index(cc)
+    return k < len(cc) and ("clang" in os.path.basename(cc[k]) or is_zig_cc(cc))
 
 
 def uses_triple_flag(cc: list[str]) -> bool:
     """``--target=`` is passed to clang proper; ``zig cc`` takes its own
     ``-target`` (from ``$CC``)."""
-    return len(cc) > 0 and "clang" in os.path.basename(cc[0])
+    k = compiler_index(cc)
+    return k < len(cc) and "clang" in os.path.basename(cc[k])
 
 
 def link_flags(libs: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
@@ -276,6 +308,38 @@ def link_flags(libs: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
 
 # The entry symbol of a static-PIE executable (codegen.RSTART_SYMBOL, D-501).
 RSTART_SYMBOL = "__charmi_rstart"
+
+
+def is_zig_cc(cc: list[str]) -> bool:
+    """``zig cc`` / ``zig c++`` (also behind ``ccache``): its driver refuses ``-z pack-relative-relocs``
+    (D-3315), so a static-PIE link goes to ``zig ld.lld`` directly."""
+    k = compiler_index(cc)
+    return k + 1 < len(cc) and os.path.basename(cc[k]) == "zig" and cc[k + 1] in ("cc", "c++")
+
+
+DRIVER_ONLY_FLAGS = ("-pthread", "-static", "-static-pie", "-no-pie", "-rdynamic", "-nostdlib", "-nodefaultlibs",
+                     "-nostartfiles")
+
+
+def linker_args(args: list[str]) -> list[str]:
+    """The clang-driver words ``args`` as the linker takes them, as clang does: ``-Wl,A,B`` is ``A`` ``B``
+    (every comma splits, ``-Wl,--opt=a,b`` too), ``-Xlinker W`` is ``W``."""
+    out: list[str] = []
+    it = iter(args)
+    for a in it:
+        if a == "-Xlinker":
+            out += list(itertools.islice(it, 1))
+            continue
+        if a in DRIVER_ONLY_FLAGS:
+            continue
+        if a.startswith("-Wl,"):
+            out += [w for w in a[4:].split(",") if w]
+        else:
+            out.append(a)
+    return out
+
+
+LLD_PIE_FLAGS = ["-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "pack-relative-relocs", "-e", RSTART_SYMBOL]
 
 
 def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, obj_path: str, output: str,
@@ -307,18 +371,22 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     ``-static`` alone gives a non-PIE ``ET_EXEC`` (clang ignores and warns
     about ``-no-pie`` beside it, measured with the real libc)."""
     lib = os.path.join(libc_dir, "lib")
-    cmd = list(cc)
+    lld = stub_path != "" and is_zig_cc(cc)
+    cmd = cc[:compiler_index(cc) + 1] + ["ld.lld"] if lld else list(cc)
     if uses_triple_flag(cc):
         cmd.append("--target=" + triple)
-    if stub_path == "":
+    if lld:
+        cmd += LLD_PIE_FLAGS + ["-o", output, stub_path]
+    elif stub_path == "":
         cmd += ["-static", "-nostdlib", "-nostartfiles", "-o", output]
     else:
         pie = ["-static-pie"] if uses_triple_flag(cc) else ["-static", "-pie"]
-        cmd += pie + ["-nostdlib", "-nostartfiles", "-Wl,-e," + RSTART_SYMBOL, "-o", output, stub_path]
+        cmd += pie + ["-nostdlib", "-nostartfiles", "-Wl,-e," + RSTART_SYMBOL,
+                      "-Wl,-z,pack-relative-relocs", "-o", output, stub_path]
     cmd.append(os.path.join(lib, "crt1.o"))
     cmd.append(os.path.join(lib, "crti.o"))
     cmd.append(obj_path)
-    for a in link_args:
+    for a in (linker_args(link_args) if lld else link_args):
         cmd.append(a)
     if openssl_dir != "":
         cmd.append("-L" + os.path.join(openssl_dir, "lib"))

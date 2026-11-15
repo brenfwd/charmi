@@ -93,6 +93,7 @@ CHARMI_STATIC= timeout "$(scaled 3000)" uv run python -m unittest \
     tests.unit.test_static.RealLibcTests \
     tests.unit.test_static_pie.RealPieTests \
     tests.unit.test_openssl.RealOpensslTests \
+tests.unit.test_std_tls.StaticTlsTests \
     tests.unit.test_c_malloc.RealCMallocTests \
     tests.unit.test_phase7h.StaticTests \
     tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers \

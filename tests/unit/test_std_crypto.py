@@ -200,6 +200,7 @@ fn code(e: CryptoError) u8 {
         CryptoError.DecryptFailed => 4,
         CryptoError.AuthFailed => 5,
         CryptoError.Backend(_) => 6,
+        CryptoError.BadSignature => 7,
     }
 }
 
@@ -636,9 +637,10 @@ class Signatures(unittest.TestCase):
     def test_constants_match_the_headers(self) -> None:
         with open(os.path.join(CRYPTO_DIR, "openssl.charmi")) as fh:
             text = fh.read()
-        consts = dict(re.findall(r"pub\(package\) const (\w+): i32 = (0x[0-9a-f]+|\d+)", text))
+        consts = dict(re.findall(r"pub\(package\) const (\w+): i32 = (0x[0-9a-f]+|-?\d+)", text))
         self.assertEqual(set(consts), {"EVP_CTRL_AEAD_SET_IVLEN", "EVP_CTRL_AEAD_GET_TAG", "EVP_CTRL_AEAD_SET_TAG",
-                                       "EVP_PKEY_RSA", "RSA_PKCS1_PADDING"})
+                                       "EVP_PKEY_RSA", "RSA_PKCS1_PADDING", "RSA_PKCS1_OAEP_PADDING",
+                                       "RSA_PKCS1_PSS_PADDING", "RSA_PSS_SALTLEN_DIGEST", "RSA_PSS_SALTLEN_AUTO"})
         cc = shutil.which("cc")
         if cc is None:
             self.skipTest("no C compiler")

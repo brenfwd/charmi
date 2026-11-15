@@ -185,7 +185,7 @@ class CleanWaveSafetyTests(unittest.TestCase):
 
 
 class XTestArgsTests(unittest.TestCase):
-    """B4: `-k VALUE` pairs stay with the unittest modules."""
+    """B4: `-k VALUE` pairs stay with the unittest modules; the gate's GATE_TESTS split the same way."""
 
     def route(self, *args: str) -> str:
         env = dict(os.environ, CHARMI_X_NO_SLICE="1", CHARMI_X_DRY_RUN="1")
@@ -194,18 +194,36 @@ class XTestArgsTests(unittest.TestCase):
         return p.stdout.strip()
 
     def test_k_value_does_not_leave_unittest_mode(self) -> None:
-        self.assertEqual(self.route("tests.unit.test_x", "-k", "name"), "unittest tests.unit.test_x -k 'name'")
+        # (a pattern no corpus test name contains: one that does is also a corpus filter)
+        self.assertEqual(self.route("tests.unit.test_x", "-k", "no_corpus_xyzzy"),
+                         "unittest tests.unit.test_x -k 'no_corpus_xyzzy'")
         self.assertEqual(self.route("tests/unit/test_x.py", "-v", "-k", "a b"), "unittest tests.unit.test_x -v -k 'a b'")
 
     def test_k_value_with_a_quote_is_escaped(self) -> None:
         self.assertEqual(self.route("tests.unit.test_x", "-k", "it's"), "unittest tests.unit.test_x -k 'it'\\''s'")
 
     def test_corpus_filters_still_go_to_run_tests(self) -> None:
-        self.assertEqual(self.route("-k", "foo"), "run_tests -k foo")
+        self.assertEqual(self.route("-k", "abi_spilled"), "run_tests -k abi_spilled")
 
     def test_mixed_targets_split_per_runner(self) -> None:
         self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"),
-                         "unittest tests.unit.test_x\nrun_tests run/hello.charmi")
+                         "unittest tests.unit.test_x\nrun_tests -k run/hello.charmi")
+        self.assertEqual(self.route("std.str", "charmc/src/lexer.charmi", "abi_spilled", "-k", "alias_before_struct",
+                                    "tests.charmc.test_remote_cache", "-k", "fuzz_seed"),
+                         "charmc test std/str.charmi\ncharmc test charmc/src/lexer.charmi <llvm link words>\n"
+                         "run_tests -k abi_spilled -k alias_before_struct\n"
+                         "unittest tests.charmc.test_remote_cache -k 'fuzz_seed'")
+
+    def test_targets_that_select_no_test_fail_with_one_line(self) -> None:
+        env = dict(os.environ, CHARMI_X_NO_SLICE="1", CHARMI_X_DRY_RUN="1")
+        p = subprocess.run([os.path.join(ROOT, "x"), "test", "-k", "-k", "abi_spilled", "no_corpus_xyzzy"], env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((p.returncode, p.stderr), (1, "x test: FAILED: no test matched -k -k, -k no_corpus_xyzzy\n"))
+
+    def test_the_gate_runs_lane_tests_with_x_test(self) -> None:
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            body = f.read().split("lane_tests() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("./x test $GATE_TESTS", body)
 
     def test_bare_module_names_resolve_to_their_package(self) -> None:
         self.assertEqual(self.route("test_xcli_nav", "test_remote_cache"),
@@ -275,6 +293,39 @@ class ScopeHelperTests(unittest.TestCase):
             self.assertIn("charmi_scope", text, rel)
 
 
+class ChecklistMergeTests(unittest.TestCase):
+    def test_two_lanes_ticking_neighbouring_items_merge_cleanly(self):
+        with tempfile.TemporaryDirectory() as top:
+            def git(*argv):
+                return subprocess.run(["git", "-C", top, "-c", "user.name=t", "-c", "user.email=t@example.com", *argv],
+                                      capture_output=True, text=True, check=False)
+            os.makedirs(os.path.join(top, "docs", "checklists"))
+            shutil.copy(os.path.join(ROOT, ".gitattributes"), top)
+            plan = os.path.join(top, "docs", "checklists", "plan.md")
+
+            def write(lines):
+                with open(plan, "w", encoding="utf-8") as f:
+                    f.write("".join(line + "\n" for line in lines))
+            items = ["- [ ] a", "- [ ] b", "- [ ] c"]
+            git("init", "-q", "-b", "main")
+            git("config", "merge.checklist.driver",
+                f"python3 -I {os.path.join(ROOT, 'tools', 'coord', 'checklist_merge.py')} %O %A %B")
+            write(items)
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            git("checkout", "-qb", "one")
+            write(["- [x] a", *items[1:]])
+            git("commit", "-qam", "one")
+            git("checkout", "-q", "main")
+            write([items[0], "- [x] b", items[2]])
+            git("commit", "-qam", "two")
+            self.assertEqual(git("merge", "-q", "one").returncode, 0)
+            with open(plan, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "- [x] a\n- [x] b\n- [ ] c\n")
+            git("checkout", "-qb", "three", "HEAD~2")  # base again: changing a line "one" changed still conflicts
+            write(["- [x] a (other note)", *items[1:]])
+            git("commit", "-qam", "three")
+            self.assertNotEqual(git("merge", "-q", "one").returncode, 0)
 class CachedCompilerTests(unittest.TestCase):
     """build/dev/charmc counts as this tree's compiler only while no charmc/src file is newer than it."""
 

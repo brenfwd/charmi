@@ -156,7 +156,7 @@ def cmd_q(args: argparse.Namespace) -> int:
                                                                                  "--", *command]
     log_dir = q_log_dir()
     os.makedirs(log_dir, exist_ok=True)
-    log = os.path.join(log_dir, f"{time.strftime('%H%M%S', time.gmtime())}-{label}.log")
+    log = unique_path(log_dir, f"{time.strftime('%H%M%S', time.gmtime())}-{label}", ".log")
     note = ""
     with open(log, "wb") as out:
         # Its own process group, so that a hung command's children are stopped with it.
@@ -380,13 +380,26 @@ TRY_OUTPUT = 60
 TRY_MODES = ("run", "check", "test", "build")
 
 
+def unique_path(folder: str, stem: str, suffix: str) -> str:
+    """`folder/stem.suffix`, or `stem-2`, `stem-3`, ... when that name is taken: two calls in the same second (an
+    agent and its reviewer in one worktree) must not write each other's probe or log (2026-11-15)."""
+    for n in range(1, 1000):
+        path = os.path.join(folder, (stem if n == 1 else f"{stem}-{n}") + suffix)
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            return path
+        except FileExistsError:
+            continue
+    raise SystemExit(f"x: no free name for {stem}{suffix} in {folder}")
+
+
 def cmd_try(args: argparse.Namespace) -> int:
     """Compile and run (or check, or test) a small Charmi program from a file or stdin, capped and time-limited."""
     top = git("rev-parse", "--show-toplevel") or ROOT
     out_dir = os.path.join(top, "build", "try")
     os.makedirs(out_dir, exist_ok=True)
     if args.file in (None, "-"):
-        source = os.path.join(out_dir, f"t{time.strftime('%H%M%S', time.gmtime())}.charmi")
+        source = unique_path(out_dir, f"t{time.strftime('%H%M%S', time.gmtime())}", ".charmi")
         with open(source, "w", encoding="utf-8") as f:
             f.write(sys.stdin.read())
     else:

@@ -51,6 +51,7 @@ import ct.value.VSlice
 import ct.value.Value
 import ct.value.Values
 import diagnostics.Abort
+import diagnostics.CT_COPIES
 import diagnostics.Diagnostics
 import diagnostics.EMPTY
 import diagnostics.Label
@@ -692,8 +693,10 @@ pub fn charge(cx: &mut Cx, cells: i64, span: ?Span) Abort!bool {
     over_quota(cx, span)
 }
 
-/// `copy_value(v)`, charged as bulk work.
-pub fn copy(cx: &mut Cx, v: Value, span: ?Span) Abort!Value {
+/// `v` as a value its reader holds: charmi0's `copy_value(v)`, charged as
+/// that copy's bulk work, but shared copy on write (`Values.share`, D-2980):
+/// the first write through either holder copies what it writes.
+pub fn read_shared(cx: &mut Cx, v: Value, span: ?Span) Abort!Value {
     let ty = match v {
         Value.Agg(a) => cx.ev.vals.agg_of(a).ty,
         Value.Enum(e) => cx.ev.vals.enum_of(e).ty,
@@ -701,11 +704,14 @@ pub fn copy(cx: &mut Cx, v: Value, span: ?Span) Abort!Value {
     }
     let w = work_of(cx, ty)?
     _ = charge(cx, w, span)?
-    copy_value(cx, v)
+    cx.ev.vals.share(v)?
+    Ok(v)
 }
 
-/// `ct.memory.copy_value`.
-fn copy_value(cx: &mut Cx, v: Value) Abort!Value { memory.copy_value(&mut cx.ev.vals, cx.ts, v) }
+/// Counts a copy-on-write un-share (`CT_COPIES`).
+fn count_copy(cx: &mut Cx, copied: bool) void {
+    if copied { cx.ds.count(CT_COPIES) }
+}
 
 /// Counts a temporary value of `ty` toward the memory bound: the cells
 /// added, or -1 after C002.
@@ -1056,11 +1062,7 @@ pub fn peek(cx: &mut Cx, o: ObjId, path: Path, span: ?Span) Abort!Value {
 
 pub fn read(cx: &mut Cx, o: ObjId, path: Path, span: ?Span) Abort!Value {
     let v = peek(cx, o, path, span)?
-    match v {
-        Value.Agg(_) => copy(cx, v, span),
-        Value.Enum(_) => copy(cx, v, span),
-        _ => Ok(v),
-    }
+    read_shared(cx, v, span)
 }
 
 pub fn write(cx: &mut Cx, o: ObjId, path: Path, v: Value, span: ?Span) Abort!void {
@@ -1076,16 +1078,18 @@ pub fn write(cx: &mut Cx, o: ObjId, path: Path, v: Value, span: ?Span) Abort!voi
         }
         return Ok()
     }
-    var parent = r.value
+    // Copy on write: each shared value on the path is copied (one level)
+    // before it is written or walked through.
+    let root = cx.ev.vals.unshare_root(o)?
+    count_copy(cx, root.copied)
+    var parent = root.value
     var i: u32 = 0
     while i +% 1 < path.len {
         let s = cx.ev.vals.step(path, i)
-        match parent {
-            Value.Uninit => break,
-            Value.Agg(a) => { parent = cx.ev.vals.elem(a, s) },
-            Value.Enum(e) => { parent = cx.ev.vals.enum_of(e).payload },
-            _ => {},
-        }
+        if parent is Value.Uninit { break }
+        let next = cx.ev.vals.unshare_step(parent, s)?
+        count_copy(cx, next.copied)
+        parent = next.value
         i = i +% 1
     }
     let last = cx.ev.vals.step(path, path.len -% 1)
@@ -1612,11 +1616,7 @@ fn ev_view(cx: &mut Cx, sp: Span) Abort!Value {
 fn ev_local_ref(cx: &mut Cx, l: LocalId, sp: Span) Abort!Value {
     let o = lookup_local(cx, l, sp)? ?? return Ok(Value.Void)
     let v = cx.ev.vals.obj(o).value
-    match v {
-        Value.Agg(_) => copy(cx, v, Some(sp)),
-        Value.Enum(_) => copy(cx, v, Some(sp)),
-        _ => Ok(v),
-    }
+    read_shared(cx, v, Some(sp))
 }
 
 fn is_slice_ty(cx: &Cx, t: TypeId) bool {
@@ -1967,21 +1967,6 @@ fn ev_lit_agg(cx: &mut Cx, x: &HExpr, elems: hir.ExprRun, what: []u8) Abort!Valu
     list_agg(cx, x.ty, elems)
 }
 
-/// Elements of `ty` (an array) are immutable scalars or handles (charmi0's
-/// `flat_memo` is a cache only: the answer is one kind lookup here).
-fn is_flat(cx: &Cx, ty: TypeId) bool {
-    match cx.ts.kind(ty) {
-        Ty.Array(a) => match cx.ts.kind(a.elem) {
-            Ty.Array(_) => false,
-            Ty.Struct(_) => false,
-            Ty.Tuple(_) => false,
-            Ty.Enum(_) => false,
-            _ => true,
-        },
-        _ => true,
-    }
-}
-
 fn ev_array_repeat(cx: &mut Cx, x: &HExpr, r: hir.HArrayRepeat) Abort!Value {
     let c = cells_of(cx, x.ty)?
     if not reserve(cx, c, Some(x.span))? { return Ok(Value.Void) }
@@ -1995,16 +1980,16 @@ fn ev_array_repeat(cx: &mut Cx, x: &HExpr, r: hir.HArrayRepeat) Abort!Value {
     let total = bl.saturating_mul(count)
     let out = cx.ev.vals.agg_fill(x.ty, total, Value.Uninit)?
     let Value.Agg(oa) = out else { return Err(Abort.Internal) }
-    // Flat elements are shared; aggregates copied (copy_value).
-    let flat = is_flat(cx, x.ty)
+    // Every repetition holds the base's elements: aggregates among them are
+    // shared copy on write (D-2980).
     var k: u32 = 0
     var j: u32 = 0
     while k < count {
         var i: u32 = 0
         while i < bl {
             let v = cx.ev.vals.elem(ba, i as i64)
-            let c2 = if flat { v } else { copy_value(cx, v)? }
-            cx.ev.vals.set_elem(oa, j as i64, c2)
+            cx.ev.vals.share(v)?
+            cx.ev.vals.set_elem(oa, j as i64, v)
             j = j +% 1
             i = i +% 1
         }
@@ -2184,7 +2169,11 @@ fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
             span,
         )?
         if hit.entry == NONE { return Ok(abort(cx)) }
-        if hit.state == MEMO_DONE { return copy_value(cx, hit.value) }
+        if hit.state == MEMO_DONE {
+            // The memo's frozen value is never written: callers share it.
+            cx.ev.vals.share(hit.value)?
+            return Ok(hit.value)
+        }
         if hit.state == MEMO_FAILED { return Ok(abort(cx)) }
         if hit.partial is Some(t) {
             return Ok(Value.Type(t))

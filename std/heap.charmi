@@ -470,26 +470,42 @@ const LARGE: usize = 15
 const SLAB: usize = 65536
 const BIG_SLAB: usize = 262144
 const HUGE_SLAB: usize = 2097152
-// A slab's first HDR bytes: the slab list's links, its size, its live
-// blocks and its class.  An empty slab goes back to the backing unless it
-// is its heap's one kept empty slab of that class (D-2901).
-const SLAB_NEXT: usize = 0
-const SLAB_SIZE: usize = 8
-const SLAB_PREV: usize = 16
+// A slab's first SLAB_HDR bytes (D-2901, D-3140): its links in the heap's
+// list of slabs (next, prev), its size, its live blocks, its first free
+// slot, the first slot never handed out (slots are carved on demand, so a
+// slab's unused tail is never touched), and its links in the heap's list
+// of the class's slabs with room.  An empty slab goes back to the backing
+// unless it is its heap's one kept empty slab of that class.
+const SLAB_HDR: usize = 64
+const SLABS_LINK: usize = 0
+const SLAB_SIZE: usize = 16
 const SLAB_LIVE: usize = 24
-// Every block has a 64-byte header just before it: magic, size, align,
-// class, prev, next (the live list, or the free list: both doubly linked),
-// base (a small block's slab), total (a large block's mapping size).
+const SLAB_FREE: usize = 32
+const SLAB_CARVE: usize = 40
+const ROOM_LINK: usize = 48
+// Every block has a TAG-byte tag just before it (D-3140): the tag word
+// (`tag_word`: magic, the tag's offset in its slab, the alignment, the heap
+// and the class), then the size asked for.  A slab's slot is the class's
+// room led by the tag; from WIDE_CLASS (1 KiB) up by HDR bytes ending in the
+// tag, so the room is 64-aligned.  A smaller class reaches an alignment
+// above 16 by padding inside the slot (`class_of`).  A free slot's first
+// word is the slab's next free slot ored with FREE_MARK: never a live tag,
+// whose magic is in bits TAG_MAGIC_AT.. (an address is below 2^47).
+const TAG: usize = 16
+const T_SIZE: usize = 8
+const FREE_MARK: usize = 1
+const MAGIC_LIVE: usize = 0x4c4956
+const TAG_MAGIC_AT: usize = 40
+const TAG_OFFSET_AT: usize = 16
+const TAG_ALIGN_AT: usize = 8
+const TAG_HEAP_AT: usize = 4
+const WIDE_CLASS: usize = 6
+// A large block (class LARGE) has an HDR-byte header ending in its tag: its
+// mapping's base and size, its links in its heap's list of large blocks.
 pub(package) const HDR: usize = 64
-const B_SIZE: usize = 8
-const B_ALIGN: usize = 16
-const B_CLASS: usize = 24  // the class, and the heap from bit 8
-const B_PREV: usize = 32
-const B_NEXT: usize = 40
-const B_BASE: usize = 48
-const B_TOTAL: usize = 56
-const MAGIC_LIVE: usize = 0x4c495645
-const MAGIC_FREE: usize = 0x46524545
+const L_BASE: usize = 0
+const L_TOTAL: usize = 8
+const LIVE_LINK: usize = 16
 // A freed small block's bytes are overwritten with this (phase 7h, D-521):
 // a use after free reads garbage that is easy to recognise, never the old
 // data.
@@ -499,9 +515,9 @@ const POISON: u8 = 0xdd
 // empty state.  GPA_STRIPES heaps of 192 bytes; a thread allocates from
 // the heap its thread-local word's address hashes to (`thread_stripe`), so
 // threads rarely wait for one another, and a block goes back to the heap
-// it came from (its header names it), whichever thread frees it.  A heap:
-//   +0 lock word (u32)  +8 live list  +16 slab list
-//   +24 live allocations  +32 total allocations  +40 free lists (CLASSES words)
+// it came from (its tag names it), whichever thread frees it.  A heap:
+//   +0 lock word (u32)  +8 its large blocks  +16 its slabs
+//   +24 live allocations  +32 total allocations  +40 slabs with room (a list per class)
 //   +160 the classes with a kept empty slab (a bit each)  +168 peak slack (`Credit`)
 // then the shared words (`G_AT`), then the large-mapping cache (`CACHE_AT`:
 // CACHED pairs of base and total).  No word is written by every call: a
@@ -514,7 +530,7 @@ const H_LIVE_LIST: usize = 8
 const H_SLABS: usize = 16
 const H_LIVE: usize = 24
 const H_TOTAL: usize = 32
-const H_FREE: usize = 40
+const H_ROOM: usize = 40
 const H_KEPT: usize = 160
 const H_SLACK: usize = 168
 const G_AT: usize = 16 * 192
@@ -554,15 +570,69 @@ fn class_size(c: usize) usize {
     16usize << c.truncate(u32)
 }
 
-// The class of a request, or LARGE.
+// The bytes of a slot of class `c` before its room: the tag, or HDR bytes
+// ending in it from WIDE_CLASS up.  Also the alignment of the room.
+fn lead(c: usize) usize {
+    if c >= WIDE_CLASS { return HDR }
+    TAG
+}
+
+// The class of a request, or LARGE.  An alignment above the room's own
+// (`lead`) is reached by padding inside the slot, which the class must hold.
 fn class_of(size: usize, align: usize) usize {
     if align > HDR { return LARGE }
     var c: usize = 0
     while c < CLASSES {
-        if size <= class_size(c) { return c }
+        var pad: usize = 0
+        if align > lead(c) { pad = align -% lead(c) }
+        if size +% pad <= class_size(c) { return c }
         c += 1
     }
     LARGE
+}
+
+// `a` rounded up to the power of two `align` (no overflow: a slot address).
+fn round_up(a: usize, align: usize) usize {
+    (a +% align -% 1) & ~(align -% 1)
+}
+
+// The tag word of a live block (D-3140): MAGIC_LIVE, the tag's offset from
+// its slab's start (0 for a large block), log2 of the alignment, the heap
+// and the class.
+fn tag_word(c: usize, h: usize, align: usize, offset: usize) usize {
+    var log: usize = 0
+    while log < 63 and 1usize.shl_wrapping(log) < align { log += 1 }
+    (MAGIC_LIVE << TAG_MAGIC_AT) |
+        (offset << TAG_OFFSET_AT) |
+        (log << TAG_ALIGN_AT) |
+        (h << TAG_HEAP_AT) |
+        c
+}
+
+fn tag_live(w: usize) bool {
+    w >> TAG_MAGIC_AT == MAGIC_LIVE
+}
+
+fn tag_class(w: usize) usize {
+    w & 15
+}
+
+fn tag_heap(w: usize) usize {
+    (w >> TAG_HEAP_AT) & 15
+}
+
+fn tag_align(w: usize) usize {
+    1usize.shl_wrapping((w >> TAG_ALIGN_AT) & 63)
+}
+
+fn tag_offset(w: usize) usize {
+    (w >> TAG_OFFSET_AT) & 0xffffff
+}
+
+// The room before a large block's data: its alignment, at least HDR.
+fn large_room(align: usize) usize {
+    if align < HDR { return HDR }
+    align
 }
 
 // The bit of class `c` in a heap's kept-empty-slab word.
@@ -570,9 +640,9 @@ fn class_bit(c: usize) usize {
     1usize.shl_wrapping(c)
 }
 
-// The distance between two blocks of class `c` in a slab.
+// The distance between two slots of class `c` in a slab.
 fn stride(c: usize) usize {
-    mem.align_forward(HDR +% class_size(c), HDR) ?? SLAB
+    lead(c) +% class_size(c)
 }
 
 fn state_at(st: *mut GpaState) usize {
@@ -785,8 +855,11 @@ unsafe fn live_and_peak(cr: Credit) (usize, usize) {
 // The credit words of the Gpa state `st`.
 fn gpa_credit(st: *mut GpaState) Credit {
     comptime if GPA_STRIPES != PEAK_STRIPES { @compile_error("a Gpa heap per credit stripe") }
-    comptime if H_FREE + CLASSES * 8 > H_KEPT or H_SLACK + 8 > STRIPE_REC {
+    comptime if H_ROOM + CLASSES * 8 > H_KEPT or H_SLACK + 8 > STRIPE_REC {
         @compile_error("the heap record's words overlap")
+    }
+    comptime if GPA_STRIPES > 16 or LARGE > 15 or HUGE_SLAB > 0xffffff {
+        @compile_error("a tag word's heap, class or offset field is too narrow")
     }
     let s = state_at(st)
     Credit { first: s +% H_SLACK, step: STRIPE_REC, peak: s +% G_PEAK, lock: s +% G_PEAK_LOCK }
@@ -847,89 +920,124 @@ unsafe fn cache_put(st: *mut GpaState, base: usize, total: usize) bool {
     }
 }
 
-// Pushes the block `b` on the doubly linked list whose head is the word `fl`
-// (a heap's live list or one of its free lists).
-// SAFETY: `fl` is a list of a locked heap, `b` a block header not on it.
-unsafe fn list_push(fl: usize, b: usize) void {
+// Pushes `b` on the doubly linked list whose head is the word `head`; `b`'s
+// links are at `b + at` (next) and `b + at + 8` (prev): a heap's slabs
+// (SLABS_LINK), its slabs of a class with room (ROOM_LINK), its large blocks
+// (LIVE_LINK).
+// SAFETY: `head` is a list of a locked heap, `b` a slab or large header not on it.
+unsafe fn list_push(head: usize, b: usize, at: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe {
-        let head = load(fl)
-        store(b +% B_PREV, 0)
-        store(b +% B_NEXT, head)
-        if head != 0 { store(head +% B_PREV, b) }
-        store(fl, b)
+        let first = load(head)
+        store(b +% at, first)
+        store(b +% at +% 8, 0)
+        if first != 0 { store(first +% at +% 8, b) }
+        store(head, b)
     }
 }
 
-// Takes the block `b` off the list `fl` (as `list_push`).
-// SAFETY: `fl` is a list of a locked heap and `b` is on it.
-unsafe fn list_unlink(fl: usize, b: usize) void {
+// Takes `b` off the list `head` (as `list_push`).
+// SAFETY: `head` is a list of a locked heap and `b` is on it.
+unsafe fn list_unlink(head: usize, b: usize, at: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe {
-        let prev = load(b +% B_PREV)
-        let next = load(b +% B_NEXT)
-        if prev != 0 { store(prev +% B_NEXT, next) } else { store(fl, next) }
-        if next != 0 { store(next +% B_PREV, prev) }
+        let next = load(b +% at)
+        let prev = load(b +% at +% 8)
+        if prev != 0 { store(prev +% at, next) } else { store(head, next) }
+        if next != 0 { store(next +% at +% 8, prev) }
     }
 }
 
-// Carves a fresh slab into the free list `fl` of class `c` of the heap `k`;
-// false when the backing has no memory.  Apart from `gpa_alloc` to keep its
-// frame small (it is a layer, D-224 (f)).
-// SAFETY: `k` is a locked heap of the live Gpa state `st`, `fl` its list of class `c`.
-unsafe fn refill(st: *mut GpaState, backing: Allocator, k: usize, fl: usize, c: usize) bool {
+// Puts a fresh slab of class `c` on the heap `k`'s slabs and on its list
+// `rl` of the class's slabs with room; false when the backing has no
+// memory.  Apart from `gpa_alloc` to keep its frame small (it is a layer,
+// D-224 (f)).
+// SAFETY: `k` is a locked heap of the live Gpa state `st`, `rl` its list of class `c`.
+unsafe fn refill(st: *mut GpaState, backing: Allocator, k: usize, rl: usize, c: usize) bool {
     let size = slab_size(c)
     let Ok(slab) = backing.bytes(size, HDR) else { return false }
-    // SAFETY: the caller's guarantee; the slab is fresh: its first HDR
-    // bytes are the slab's own (SLAB_*).
+    // SAFETY: the caller's guarantee; the slab is fresh: its first
+    // SLAB_HDR bytes are the slab's own (SLAB_*).
     unsafe {
         count(st, G_MAPS)
         let s = addr_of(slab)
-        let head = load(k +% H_SLABS)
-        store(s +% SLAB_NEXT, head)
-        store(s +% SLAB_PREV, 0)
-        if head != 0 { store(head +% SLAB_PREV, s) }
         store(s +% SLAB_SIZE, size)
         store(s +% SLAB_LIVE, 0)
-        store(k +% H_SLABS, s)
-        let step = stride(c)
-        var b = s +% HDR
-        while b +% step <= s +% size {
-            store(b, MAGIC_FREE)
-            store(b +% B_BASE, s)
-            list_push(fl, b)
-            b = b +% step
-        }
+        store(s +% SLAB_FREE, 0)
+        store(s +% SLAB_CARVE, s +% SLAB_HDR)
+        list_push(k +% H_SLABS, s, SLABS_LINK)
+        list_push(rl, s, ROOM_LINK)
     }
     true
 }
 
-// Gives the empty slab `s` of class `c` back to the backing: its blocks
-// leave the free list `fl`, the slab the heap `k`'s slab list (D-2901).
-// SAFETY: `k` is a locked heap of the live Gpa state `st`; `s` is its slab
-// of class `c`, every block of it free.
-unsafe fn release_slab(
-    st: *mut GpaState,
-    backing: Allocator,
-    k: usize,
-    fl: usize,
-    c: usize,
-    s: usize,
-) void {
+// True when the slab `s` of class `c` has no free slot and no room to carve one.
+// SAFETY: `s` is a slab of a locked heap.
+unsafe fn slab_full(s: usize, c: usize) bool {
     // SAFETY: the caller's guarantee.
     unsafe {
-        let size = load(s +% SLAB_SIZE)
-        let step = stride(c)
-        var b = s +% HDR
-        while b +% step <= s +% size {
-            list_unlink(fl, b)
-            b = b +% step
+        load(s +% SLAB_FREE) == 0 and load(s +% SLAB_CARVE) +% stride(c) > s +% load(s +% SLAB_SIZE)
+    }
+}
+
+// The slot of class `c` that holds the tag `t` of the slab `s`.
+fn slot_of(s: usize, c: usize, t: usize) usize {
+    let step = stride(c)
+    if step == 0 { return s }  // never: every class has a stride
+    s +% SLAB_HDR +% (t -% s -% SLAB_HDR) / step *% step
+}
+
+// A slot of the slab `s` (the head of the heap `k`'s list `rl` of class
+// `c`): its first free slot, else a fresh one carved from its tail.  A full
+// slab leaves the list; an empty one taken is the heap's kept slab, no longer
+// empty (D-2901).
+// SAFETY: `k` is a locked heap, `s` on its list `rl` (so it has room).
+unsafe fn take_slot(k: usize, rl: usize, c: usize, s: usize) usize {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        var slot = load(s +% SLAB_FREE)
+        if slot != 0 {
+            store(s +% SLAB_FREE, load(slot) & ~FREE_MARK)
+        } else {
+            slot = load(s +% SLAB_CARVE)
+            store(s +% SLAB_CARVE, slot +% stride(c))
         }
-        let prev = load(s +% SLAB_PREV)
-        let next = load(s +% SLAB_NEXT)
-        if prev != 0 { store(prev +% SLAB_NEXT, next) } else { store(k +% H_SLABS, next) }
-        if next != 0 { store(next +% SLAB_PREV, prev) }
-        backing.free_bytes(ptr_at(s), size, HDR)
+        let used = load(s +% SLAB_LIVE)
+        if used == 0 { store(k +% H_KEPT, load(k +% H_KEPT) & ~class_bit(c)) }
+        store(s +% SLAB_LIVE, used +% 1)
+        if slab_full(s, c) { list_unlink(rl, s, ROOM_LINK) }
+        slot
+    }
+}
+
+// The tag of a fresh block of class `c` aligned to `align` and its offset
+// in its slab; (0, 0) when the backing has no memory.
+// SAFETY: `k` is a locked heap of the live Gpa state `st`.
+unsafe fn small_block(st: *mut GpaState, backing: Allocator, k: usize, c: usize, align: usize) (
+    usize,
+    usize,
+) {
+    let rl = k +% H_ROOM +% c *% 8
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        if load(rl) == 0 and not refill(st, backing, k, rl, c) { return (0, 0) }
+        let s = load(rl)
+        let slot = take_slot(k, rl, c, s)
+        let t = round_up(slot +% lead(c), align) -% TAG
+        (t, t -% s)
+    }
+}
+
+// Gives the empty slab `s` back to the backing: it leaves the heap `k`'s
+// list `rl` of slabs with room and its slabs (D-2901).
+// SAFETY: `k` is a locked heap of the live Gpa state `st`; `s` is its slab
+// on the list `rl`, every slot of it free.
+unsafe fn release_slab(st: *mut GpaState, backing: Allocator, k: usize, rl: usize, s: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        list_unlink(rl, s, ROOM_LINK)
+        list_unlink(k +% H_SLABS, s, SLABS_LINK)
+        backing.free_bytes(ptr_at(s), load(s +% SLAB_SIZE), HDR)
         count(st, G_UNMAPS)
     }
 }
@@ -938,8 +1046,7 @@ unsafe fn release_slab(
 // base and total recorded; 0 when there is no memory.
 // SAFETY: `st` is a live Gpa state whose heap the caller has locked.
 unsafe fn large_block(st: *mut GpaState, backing: Allocator, size: usize, align: usize) usize {
-    var room = align
-    if room < HDR { room = HDR }
+    let room = large_room(align)
     let total = size.checked_add(room) ?? return 0
     var got = (0usize, 0usize)
     // SAFETY: the caller's guarantee; the cache is used under its lock.
@@ -956,8 +1063,8 @@ unsafe fn large_block(st: *mut GpaState, backing: Allocator, size: usize, align:
             got = (addr_of(base), total)
         }
         let hdr = got.0 +% (room -% HDR)
-        store(hdr +% B_BASE, got.0)
-        store(hdr +% B_TOTAL, got.1)
+        store(hdr +% L_BASE, got.0)
+        store(hdr +% L_TOTAL, got.1)
         hdr
     }
 }
@@ -974,138 +1081,136 @@ pub(package) unsafe fn gpa_alloc(
     let c = class_of(size, align)
     let h = thread_stripe()
     let k = state_at(st) +% h *% STRIPE_REC
-    var hdr: usize = 0
+    var t: usize = 0
+    var off: usize = 0
     // SAFETY: the caller's guarantee (see above); the heap is used only
-    // under its lock, and every header written lies in a block of this Gpa.
+    // under its lock, and every tag and header written lies in a block of
+    // this Gpa.
     unsafe {
         lock_class(k)
         if c < CLASSES {
-            let fl = k +% H_FREE +% c *% 8
-            if load(fl) == 0 and not refill(st, backing, k, fl, c) {
-                unlock_class(k)
-                return Err(OOM)
-            }
-            hdr = load(fl)
-            list_unlink(fl, hdr)
-            store(hdr +% B_TOTAL, 0)
-            let s = load(hdr +% B_BASE)
-            let used = load(s +% SLAB_LIVE)
-            // The heap's kept empty slab of the class is in use again.
-            if used == 0 { store(k +% H_KEPT, load(k +% H_KEPT) & ~class_bit(c)) }
-            store(s +% SLAB_LIVE, used +% 1)
+            let (tag, offset) = small_block(st, backing, k, c, align)
+            t = tag
+            off = offset
         } else {
-            hdr = large_block(st, backing, size, align)
-            if hdr == 0 {
-                unlock_class(k)
-                return Err(OOM)
+            let hdr = large_block(st, backing, size, align)
+            if hdr != 0 {
+                list_push(k +% H_LIVE_LIST, hdr, LIVE_LINK)
+                t = hdr +% (HDR -% TAG)
             }
         }
-        store(hdr, MAGIC_LIVE)
-        store(hdr +% B_SIZE, size)
-        store(hdr +% B_ALIGN, align)
-        store(hdr +% B_CLASS, c | (h << 8))
-        // Link into the heap's live list.
-        list_push(k +% H_LIVE_LIST, hdr)
+        if t == 0 {
+            unlock_class(k)
+            return Err(OOM)
+        }
+        store(t, tag_word(c, h, align, off))
+        store(t +% T_SIZE, size)
         store(k +% H_LIVE, load(k +% H_LIVE) +% 1)
         store(k +% H_TOTAL, load(k +% H_TOTAL) +% 1)
         let covered = spend(k, size)
         unlock_class(k)
         if not covered { settle(st, k) }
-        Ok(ptr_at(hdr +% HDR))
+        Ok(ptr_at(t +% TAG))
     }
 }
 
-// The header of what looks like a live block at `p` (its magic and class
-// read before any lock), or 0, counted in `bad_frees`.
-// SAFETY: as `gpa_alloc`; `p` came from this Gpa (a double free is
-// detected by its magic, best effort).
-unsafe fn live_header(st: *mut GpaState, p: *mut u8) usize {
+// The tag of what looks like a live block at `p` (read before any lock),
+// or 0.
+// SAFETY: `p` came from a Gpa (a double free is detected by the tag's
+// magic, best effort).
+unsafe fn tag_of(p: *mut u8) usize {
     let a = addr_of(p)
     // SAFETY: the caller's guarantee (see above).
     unsafe {
-        if a < HDR or
-            load(a -% HDR) != MAGIC_LIVE or
-            (load(a -% HDR +% B_CLASS) & 255) > LARGE or
-            (load(a -% HDR +% B_CLASS) >> 8) >= GPA_STRIPES {
-            bad_free(st)
-            return 0
-        }
+        if a < TAG or a % TAG != 0 or not tag_live(load(a -% TAG)) { return 0 }
     }
-    a -% HDR
+    a -% TAG
+}
+
+// The tag of the live block `p`, or 0, counted in `bad_frees`.
+// SAFETY: as `tag_of`; `st` is a live Gpa state.
+unsafe fn live_tag(st: *mut GpaState, p: *mut u8) usize {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let t = tag_of(p)
+        if t == 0 { bad_free(st) }
+        t
+    }
 }
 
 // The size and alignment recorded for the live block at `p`, or None (not
 // counted: std.heap.cmalloc's `malloc_usable_size` and `realloc`, D-509).
-// SAFETY: as `live_header`.
+// SAFETY: as `tag_of`.
 pub(package) unsafe fn gpa_block(p: *mut u8) ?(usize, usize) {
-    let a = addr_of(p)
     // SAFETY: the caller's guarantee (see above).
     unsafe {
-        if a < HDR or load(a -% HDR) != MAGIC_LIVE { return None }
-        Some((load((a -% HDR) +% B_SIZE), load((a -% HDR) +% B_ALIGN)))
+        let t = tag_of(p)
+        if t == 0 { return None }
+        Some((load(t +% T_SIZE), tag_align(load(t))))
     }
 }
 
-// SAFETY: as `live_header`.
+// The heap record of the live block whose tag is `t`, locked; 0 (and
+// unlocked, counted in `bad_frees`) when another thread freed the block
+// since its tag was read.
+// SAFETY: `t` is the tag of a block of the live Gpa state `st`.
+unsafe fn lock_owner(st: *mut GpaState, t: usize) usize {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let k = state_at(st) +% tag_heap(load(t)) *% STRIPE_REC
+        lock_class(k)
+        if not tag_live(load(t)) {
+            unlock_class(k)
+            bad_free(st)
+            return 0
+        }
+        k
+    }
+}
+
+// SAFETY: as `live_tag`.
 pub(package) unsafe fn gpa_free(st: *mut GpaState, backing: Allocator, p: *mut u8) void {
     // SAFETY: the caller's guarantee (see above).
     unsafe {
-        let hdr = live_header(st, p)
-        if hdr == 0 { return }
-        let w = load(hdr +% B_CLASS)
-        let c = w & 255
-        let k = state_at(st) +% (w >> 8) *% STRIPE_REC
-        lock_class(k)
-        if load(hdr) != MAGIC_LIVE {
-            // Freed by another thread since the check above.
-            unlock_class(k)
-            bad_free(st)
-            return
-        }
-        let size = load(hdr +% B_SIZE)
-        list_unlink(k +% H_LIVE_LIST, hdr)
+        let t = live_tag(st, p)
+        if t == 0 { return }
+        let k = lock_owner(st, t)
+        if k == 0 { return }
+        let w = load(t)
+        let c = tag_class(w)
+        let size = load(t +% T_SIZE)
         store(k +% H_LIVE, load(k +% H_LIVE) -% 1)
-        store(hdr, MAGIC_FREE)
         if c < CLASSES {
             // Only the live bytes: the rest of the class's room is poison
             // already (or fresh zeros; `gpa_resize` poisons a shrunk tail).
-            set_raw(ptr_at(hdr +% HDR), POISON, size)
-            free_small(st, backing, k, c, hdr)
+            set_raw(ptr_at(t +% TAG), POISON, size)
+            free_small(st, backing, k, c, t)
         } else {
-            let align = load(hdr +% B_ALIGN)
-            var room = align
-            if room < HDR { room = HDR }
-            let base = load(hdr +% B_BASE)
-            let total = load(hdr +% B_TOTAL)
-            var kept = false
-            if room == HDR {
-                let cl = state_at(st) +% G_CACHE_LOCK
-                lock_class(cl)
-                kept = cache_put(st, base, total)
-                unlock_class(cl)
-            }
-            if not kept {
-                backing.free_bytes(ptr_at(base), total, room)
-                count(st, G_UNMAPS)
-            }
+            free_large(st, backing, k, t -% (HDR -% TAG), tag_align(w))
         }
         give(k, size)
         unlock_class(k)
     }
 }
 
-// Puts the freed block `hdr` of class `c` back on its heap's free list;
-// when that empties its slab, the slab is kept (the heap's first empty one
-// of the class) or given back (D-2901).  Apart from `gpa_free` to keep its
-// frame small.
-// SAFETY: `k` is the locked heap of the live Gpa state `st` that `hdr`
-// belongs to; `hdr` is a block of class `c` just taken off the live list.
-unsafe fn free_small(st: *mut GpaState, backing: Allocator, k: usize, c: usize, hdr: usize) void {
+// Puts the slot of the freed tag `t` of class `c` on its slab's free slots
+// (and the slab on its heap's list of slabs with room, if it was full); when
+// that empties the slab, it is kept (the heap's first empty one of the
+// class) or given back (D-2901).  Apart from `gpa_free` to keep its frame small.
+// SAFETY: `k` is the locked heap of the live Gpa state `st` that `t`
+// belongs to; `t` is the tag of a live block of class `c`.
+unsafe fn free_small(st: *mut GpaState, backing: Allocator, k: usize, c: usize, t: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe {
-        let fl = k +% H_FREE +% c *% 8
-        list_push(fl, hdr)
-        let s = load(hdr +% B_BASE)
+        let s = t -% tag_offset(load(t))
+        let slot = slot_of(s, c, t)
+        let rl = k +% H_ROOM +% c *% 8
+        let was_full = slab_full(s, c)
+        // The tag first: a padded block's tag is not its slot's first word.
+        store(t, FREE_MARK)
+        store(slot, load(s +% SLAB_FREE) | FREE_MARK)
+        store(s +% SLAB_FREE, slot)
+        if was_full { list_push(rl, s, ROOM_LINK) }
         let used = load(s +% SLAB_LIVE) -% 1
         store(s +% SLAB_LIVE, used)
         if used != 0 { return }
@@ -1114,12 +1219,43 @@ unsafe fn free_small(st: *mut GpaState, backing: Allocator, k: usize, c: usize, 
         if kept & bit == 0 {
             store(k +% H_KEPT, kept | bit)
         } else {
-            release_slab(st, backing, k, fl, c, s)
+            release_slab(st, backing, k, rl, s)
         }
     }
 }
 
-// SAFETY: as `live_header`.
+// Takes the large block `hdr` off its heap's list and gives its mapping to
+// the cache or back to the backing.
+// SAFETY: `k` is the locked heap of the live Gpa state `st` whose list holds `hdr`.
+unsafe fn free_large(
+    st: *mut GpaState,
+    backing: Allocator,
+    k: usize,
+    hdr: usize,
+    align: usize,
+) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        list_unlink(k +% H_LIVE_LIST, hdr, LIVE_LINK)
+        store(hdr +% (HDR -% TAG), FREE_MARK)
+        let room = large_room(align)
+        let base = load(hdr +% L_BASE)
+        let total = load(hdr +% L_TOTAL)
+        var kept = false
+        if room == HDR {
+            let cl = state_at(st) +% G_CACHE_LOCK
+            lock_class(cl)
+            kept = cache_put(st, base, total)
+            unlock_class(cl)
+        }
+        if not kept {
+            backing.free_bytes(ptr_at(base), total, room)
+            count(st, G_UNMAPS)
+        }
+    }
+}
+
+// SAFETY: as `live_tag`.
 pub(package) unsafe fn gpa_resize(
     st: *mut GpaState,
     backing: Allocator,
@@ -1129,42 +1265,41 @@ pub(package) unsafe fn gpa_resize(
     if new_size == 0 or new_size > ISIZE_MAX { return false }
     // SAFETY: the caller's guarantee (see above).
     unsafe {
-        let hdr = live_header(st, p)
-        if hdr == 0 { return false }
-        let c = load(hdr +% B_CLASS) & 255
-        let k = state_at(st) +% (load(hdr +% B_CLASS) >> 8) *% STRIPE_REC
-        lock_class(k)
-        if load(hdr) != MAGIC_LIVE {
-            unlock_class(k)
-            bad_free(st)
-            return false
-        }
-        let old = load(hdr +% B_SIZE)
+        let t = live_tag(st, p)
+        if t == 0 { return false }
+        let k = lock_owner(st, t)
+        if k == 0 { return false }
+        let w = load(t)
+        let c = tag_class(w)
+        let old = load(t +% T_SIZE)
         if c < CLASSES {
-            if new_size > class_size(c) {
+            // The room left in the slot after `p` (less than the class's
+            // own when the block is padded for its alignment).
+            let s = t -% tag_offset(w)
+            let room = slot_of(s, c, t) +% stride(c) -% (t +% TAG)
+            if new_size > room {
                 unlock_class(k)
                 return false
             }
             // A shrunk tail is poisoned now (`gpa_free` poisons the live bytes).
-            if new_size < old { set_raw(ptr_at(hdr +% HDR +% new_size), POISON, old -% new_size) }
+            if new_size < old { set_raw(ptr_at(t +% TAG +% new_size), POISON, old -% new_size) }
         } else {
-            let align = load(hdr +% B_ALIGN)
-            var room = align
-            if room < HDR { room = HDR }
+            let hdr = t -% (HDR -% TAG)
+            let room = large_room(tag_align(w))
             let total = new_size.checked_add(room) ?? 0
             if total == 0 or
                 not backing.resize_bytes(
-                    ptr_at(load(hdr +% B_BASE)),
-                    load(hdr +% B_TOTAL),
+                    ptr_at(load(hdr +% L_BASE)),
+                    load(hdr +% L_TOTAL),
                     total,
                     room,
                 ) {
                 unlock_class(k)
                 return false
             }
-            store(hdr +% B_TOTAL, total)
+            store(hdr +% L_TOTAL, total)
         }
-        store(hdr +% B_SIZE, new_size)
+        store(t +% T_SIZE, new_size)
         var covered = true
         if new_size >= old { covered = spend(k, new_size -% old) } else { give(k, old -% new_size) }
         unlock_class(k)
@@ -1282,9 +1417,11 @@ pub const Gpa = @satisfies(mem.RawAllocator) linear struct {
     /// counts when allocations were still live.
     pub fn deinit(self: Gpa) GpaError!void {
         let Gpa { state, backing, depth: _ } = self
-        var leaks = Leaks { allocations: 0, bytes: 0 }
-        // SAFETY: the state and its lists belong to this Gpa; no
-        // `Allocator` of it is live (it is consumed here).
+        // SAFETY: no `Allocator` of the Gpa is live (it is consumed here),
+        // so its counts are exact: the leaks are what is still live.
+        let live = unsafe { gpa_stats(state) }
+        let leaks = Leaks { allocations: live.live_allocations, bytes: live.live_bytes }
+        // SAFETY: the state and its lists belong to this Gpa (see above).
         unsafe {
             let s = state_at(state)
             var c: usize = 0
@@ -1292,20 +1429,14 @@ pub const Gpa = @satisfies(mem.RawAllocator) linear struct {
                 let k = s +% c *% STRIPE_REC
                 var h = load(k +% H_LIVE_LIST)
                 while h != 0 {
-                    let next = load(h +% B_NEXT)
-                    leaks.allocations = leaks.allocations +% 1
-                    leaks.bytes = leaks.bytes +% load(h +% B_SIZE)
-                    if (load(h +% B_CLASS) & 255) == LARGE {
-                        let align = load(h +% B_ALIGN)
-                        var room = align
-                        if room < HDR { room = HDR }
-                        backing.free_bytes(ptr_at(load(h +% B_BASE)), load(h +% B_TOTAL), room)
-                    }
+                    let next = load(h +% LIVE_LINK)
+                    let room = large_room(tag_align(load(h +% (HDR -% TAG))))
+                    backing.free_bytes(ptr_at(load(h +% L_BASE)), load(h +% L_TOTAL), room)
                     h = next
                 }
                 var sl = load(k +% H_SLABS)
                 while sl != 0 {
-                    let next = load(sl +% SLAB_NEXT)
+                    let next = load(sl +% SLABS_LINK)
                     backing.free_bytes(ptr_at(sl), load(sl +% SLAB_SIZE), HDR)
                     sl = next
                 }
@@ -1893,10 +2024,11 @@ test "gpa: blocks up to 256 KiB come from slabs: 3 mappings for 1,000 blocks" {
     testing.expect(maps? == 3)?
 }
 
-// Wave 21 (D-2901): SMALL_BLOCKS 16-byte blocks fill 4 slabs of 511; freed,
-// 3 slabs go back and 1 is kept, so a block allocated and freed 100 times
-// then maps nothing.  The (maps, unmaps) after the frees and after the churn.
-const SMALL_BLOCKS: usize = 1600
+// Wave 21 (D-2901): SMALL_BLOCKS 16-byte blocks fill 4 slabs of 2,046
+// (D-3140); freed, 3 slabs go back and 1 is kept, so a block allocated and
+// freed 100 times then maps nothing.  The (maps, unmaps) after the frees and
+// after the churn.
+const SMALL_BLOCKS: usize = 7000
 fn slab_return(gpa: &Gpa) AllocError!((usize, usize), (usize, usize)) {
     let ptrs = page().alloc(usize, SMALL_BLOCKS)?
     var i: usize = 0
@@ -1931,6 +2063,84 @@ fn slab_return(gpa: &Gpa) AllocError!((usize, usize), (usize, usize)) {
     }
     // SAFETY: the Gpa's own state.
     Ok((freed, unsafe { gpa_mappings(gpa.state) }))
+}
+
+// D-3140: a 16-byte block costs its 16-byte tag, no more: LIVE_BLOCKS of
+// them live at once take 5 slabs of 64 KiB (2,046 slots each), 32.8 bytes
+// a block (with the 64-byte header of wave 21, 20 slabs).  The mappings are
+// counted, not the RSS.
+const LIVE_BLOCKS: usize = 10000
+fn small_block_maps(gpa: &Gpa) AllocError!usize {
+    let ptrs = page().alloc(usize, LIVE_BLOCKS)?
+    var n: usize = 0
+    while n < LIVE_BLOCKS {
+        match gpa.alloc_bytes(16, 8) {
+            // SAFETY: `ptrs` holds LIVE_BLOCKS words.
+            Ok(p) => unsafe { ptrs.add(n).write(addr_of(p)) },
+            Err(_) => break,
+        }
+        n += 1
+    }
+    // SAFETY: the Gpa's own state.
+    let maps = unsafe { gpa_mappings(gpa.state) }.0
+    var j: usize = 0
+    while j < n {
+        // SAFETY: the blocks just allocated, each freed once.
+        unsafe { gpa.free_bytes(ptr_at(ptrs.add(j).read()), 16, 8) }
+        j += 1
+    }
+    // SAFETY: `ptrs` came from `page()` for LIVE_BLOCKS words.
+    unsafe { page().free(usize, ptrs, LIVE_BLOCKS) }
+    if n < LIVE_BLOCKS { return Err(OOM) }
+    Ok(maps)
+}
+
+test "gpa: 10,000 live 16-byte blocks take 5 slabs of 64 KiB" {
+    let gpa = Gpa.init(page())?
+    let maps = small_block_maps(&gpa)
+    testing.expect(gpa.deinit().is_ok())?
+    testing.expect(maps? == 5)?
+}
+
+// D-3140: a small block aligned above 16 is padded inside its slot: aligned,
+// its alignment recorded, resizable up to its slot's end, its double free
+// counted.
+fn padded_blocks(gpa: &Gpa) AllocError!bool {
+    let p = gpa.alloc_bytes(24, 32)?
+    let q = gpa.alloc_bytes(40, 64)?
+    let r = gpa.alloc_bytes(16, 16)?
+    // SAFETY: `p`, `q` and `r` are live blocks of this Gpa; `q` is freed
+    // twice on purpose (a bad free, counted).
+    unsafe {
+        let aligned = addr_of(p) % 32 == 0 and addr_of(q) % 64 == 0
+        let recorded = gpa_block(q) == Some((40usize, 64usize)) and
+            gpa_block(r) == Some((16usize, 16usize))
+        set_raw(q, 7, 40)
+        let grown = gpa.resize_bytes(q, 40, 64, 64)
+        let too_big = gpa.resize_bytes(q, 64, 4096, 64)
+        let kept = q.add(39).read() == 7
+        gpa.free_bytes(p, 24, 32)
+        gpa.free_bytes(q, 64, 64)
+        gpa.free_bytes(q, 64, 64)
+        gpa.free_bytes(r, 16, 16)
+        let s = gpa.stats()
+        Ok(
+            aligned and
+                recorded and
+                grown and
+                not too_big and
+                kept and
+                s.bad_frees == 1 and
+                s.live_bytes == 0,
+        )
+    }
+}
+
+test "gpa: small blocks aligned above 16 are padded in their slot" {
+    let gpa = Gpa.init(page())?
+    let r = padded_blocks(&gpa)
+    testing.expect(gpa.deinit().is_ok())?
+    testing.expect(r?)?
 }
 
 test "gpa: empty slabs go back to the backing, one kept per class" {
