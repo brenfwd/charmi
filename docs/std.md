@@ -134,7 +134,8 @@ Output another program reads keeps `out.println(..)?` (decision ergo-audit-m).
 
 `{}` of an enum whose variants all have a `///` doc prints the variant's doc (its lines joined by a space): an
 error enum's messages are written once, next to the variants (Rust's thiserror `#[error("..")]`).
-`meta.tag_name(E, &e)` is the variant's name, `meta.tag_doc(E, &e)` its doc.
+`meta.tag_name(E, &e)` is the variant's name, `meta.tag_doc(E, &e)` its doc (`import std.meta`).  An
+undocumented variant is named by C011: ``variant `B` has no `///` doc``.
 
 ```charmi
 /// What ended the net thread badly.
@@ -592,8 +593,16 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   `sender()` gives copyable `Sender(T)`s (`send` blocks while full,
   `try_send`, `send_timeout`; a refused value comes back with its error),
   `receiver()` the one linear `Receiver(T)` (`recv`, `try_recv`,
-  `recv_timeout`, `close`); `let (tx, rx) = ch.split()` takes both at once
-  (a second `split` gets a receiver closed from the start, never a panic).  `seal()` ends sending: the receiver gets the
+  `recv_timeout`, `close`); `let (tx, var rx) = ch.split()` takes both at
+  once (a second `split` gets a receiver closed from the start, never a
+  panic).  The usual start:
+
+  ```charmi
+  var ch = Channel(Job).init(alloc, 64)?
+  defer ch.deinit()
+  let (tx, var rx) = ch.split()
+  defer rx.close()
+  ```  `seal()` ends sending: the receiver gets the
   values left, then `Closed`.  Senders and the receiver borrow the
   channel, so in v1 the threads that share one run in a `thread.Scope` (or
   the channel lives in a `Box` that outlives them).
@@ -682,7 +691,7 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   receiving fiber, share the inbox instead (`sync.Shared(Inbox(T))`,
   store a `clone()`; examples/minecraft's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
-  fiber until a value arrives (`let (tx, rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
+  fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
   `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
   timeout to poll (decisions D-2950).  From a fiber to a thread, send on a
