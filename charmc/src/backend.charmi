@@ -31,7 +31,6 @@ import std.str.trim
 import std.sys
 import std.target as build
 import std.testing
-import std.thread
 import targets
 import types
 
@@ -185,12 +184,6 @@ pub const EmitIn = struct {
     pub ir_only: bool,
     /// Run no pass (`self_relocation_object`).
     pub no_passes: bool,
-    /// Code generation in partitions after the passes (D-2920): 0 one module, `AUTO_PARTS` as
-    /// many as the module's size gives, else that many (at most `MAX_PARTS`).
-    pub parts: u32,
-    /// The threads that run the partitions' code generation (at least 1; the object does not
-    /// depend on it).
-    pub threads: u32,
 }
 
 /// What `emit_object` gives: the object, the module text (`want_ir`), the
@@ -202,9 +195,6 @@ pub const EmitOut = pub destructure linear struct {
     pub frames: stack.Frames,
     pub leftover: List(u8),
     pub err_text: List(u8),
-    /// Empty, or `object` holds one object per partition (D-2920), partition `i` ending at
-    /// `part_ends[i]`, for the caller to combine.
-    pub part_ends: List(usize),
 }
 
 /// Puts a cached object, its module text and frame sizes into `out` (the
@@ -222,13 +212,11 @@ pub fn emit_out(alloc: Allocator) EmitOut {
         frames: stack.frames_init(alloc),
         leftover: List(u8).init(alloc),
         err_text: List(u8).init(alloc),
-        part_ends: List(usize).init(alloc),
     }
 }
 
 pub fn emit_out_free(o: EmitOut) void {
-    let EmitOut { object, ir, frames, leftover, err_text, part_ends } = o
-    part_ends.deinit()
+    let EmitOut { object, ir, frames, leftover, err_text } = o
     object.deinit()
     ir.deinit()
     stack.frames_free(frames)
@@ -312,9 +300,7 @@ pub fn self_relocation_object(
         debug: false,
         want_ir: false,
         ir_only: false,
-        no_passes: true,
-        parts: 0,
-        threads: 1,
+        no_passes: true
     }
     emit_object(alloc, ir_text, inp, out)
 }
@@ -493,9 +479,6 @@ pub fn emit_parsed(
         },
     }
     msg.deinit()
-    if inp.parts > 0 {
-        if emit_partitions(alloc, m, tm, inp, out)? is Some(ok) { return Ok(ok) }
-    }
     emit_capturing_stderr(
         tm,
         m,
@@ -504,539 +487,6 @@ pub fn emit_parsed(
         &mut out.leftover,
         &mut out.err_text,
     )
-}
-
-// -- code generation in partitions (D-2920) ---------------------------------------------
-
-/// `EmitIn.parts`: as many partitions as the module's size gives.
-pub const AUTO_PARTS: u32 = 0xffffffff
-/// At most this many partitions (and threads).
-pub const MAX_PARTS: u32 = 16
-/// `AUTO_PARTS` makes one partition per this many instructions (fewer than two: one module).
-const PART_INSTRUCTIONS: u64 = 50000
-/// A worker thread's stack: LLVM's code generation under `@stack_hint`s of 2 MiB (std.llvm.heavy)
-/// and its own recursion on large functions.
-const WORKER_STACK: usize = 64 * 1024 * 1024
-/// Turns the functions and variables another partition defines into declarations and drops
-/// what is left unused.
-const STRIP_PASSES: []u8 = "elim-avail-extern,globaldce"
-
-/// The optimized module `m` emitted as `inp.parts` partitions on `inp.threads` threads.  Each
-/// partition's object goes into `out.object` and its end into `out.part_ends`, in partition
-/// order, so the result does not depend on the number of threads.  None: the module does not
-/// split (too small, or a global this split cannot place); `m` is unchanged then.
-fn emit_partitions(
-    alloc: Allocator,
-    m: &mut ir.Module,
-    tm: &target.TargetMachine,
-    inp: EmitIn,
-    out: &mut EmitOut,
-) Abort!?bool {
-    var owner = List(u32).init(alloc)
-    defer owner.deinit()
-    let n = plan(m, inp.parts, &mut owner)?
-    if n < 2 { return Ok(None) }
-    externalize(m)
-    let Ok(tr) = tm.triple() else { return Err(Abort.Internal) }
-    defer tr.deinit()
-    // Each worker parses the whole module and keeps its partitions' bodies (`emit_part`).
-    let Ok(full) = m.write_bitcode() else { return Err(Abort.Internal) }
-    defer full.deinit()
-    let workers: u32 = if inp.threads < 1 { 1 } else if inp.threads > n { n } else { inp.threads }
-    var running = Running.init(alloc)
-    var merged = Merged { ok: true, aborted: false }
-    var w: u32 = 0
-    while w < workers {
-        // Worker `w` takes a contiguous run of partitions, so the workers' outputs, in worker
-        // order, are in partition order.
-        let job = match Job.init(
-            tr.as_bytes(),
-            inp,
-            &full,
-            owner.as_slice(),
-            share(w, n, workers),
-            share(w +% 1, n, workers),
-        ) {
-            Ok(j) => j,
-            Err(_) => {
-                merged.take_all(running.finish(), out)
-                return Err(Abort.Internal)
-            },
-        }
-        if w +% 1 == workers {
-            // The last run on this thread, while the others work.
-            let done = box_done(run_job(job))
-            merged.take_all(running.finish(), out)
-            merged.take_boxed(done, out)
-            return Ok(Some(merged.result()?))
-        }
-        if running.start(job) is Some(done) {
-            // No thread: it ran here; merged after the earlier ones.
-            merged.take_all(running.join_all(), out)
-            merged.take_boxed(done, out)
-        }
-        w = w +% 1
-    }
-    merged.take_all(running.finish(), out)
-    Ok(Some(merged.result()?))
-}
-
-/// Which partition defines each function (`owner[i]` for the module's `i`-th function; a
-/// declaration's entry is not read); the number of partitions, below 2 when the module is not
-/// split: too few instructions or functions, an alias or ifunc, or a definition other
-/// partitions could not declare (`linkonce`, `weak`, `common`: a partition would drop or
-/// duplicate it).  Partitions are contiguous runs of functions of about equal instruction counts.
-fn plan(m: &ir.Module, wanted: u32, owner: &mut List(u32)) Abort!u32 {
-    if m.has_aliases() { return Ok(0) }
-    var vars = m.variables()
-    while vars.next() is Some(v) {
-        if not v.is_declaration() and not placeable(v.linkage()) { return Ok(0) }
-    }
-    var weights = List(u64).init(owner.alloc)
-    defer weights.deinit()
-    var total: u64 = 0
-    var bodies: u32 = 0
-    var fns = m.functions()
-    while fns.next() is Some(f) {
-        var weight: u64 = 0
-        if not f.is_declaration() {
-            if not placeable(f.linkage()) { return Ok(0) }
-            weight = f.instruction_count() +% 1
-            bodies = bodies +% 1
-        }
-        weights.push(weight)?
-        total = total +% weight
-    }
-    let by_size = total / PART_INSTRUCTIONS
-    var n = MAX_PARTS
-    if wanted != AUTO_PARTS and wanted < n { n = wanted }
-    if wanted == AUTO_PARTS and by_size < (n as u64) { n = by_size.truncate(u32) }
-    if n > bodies { n = bodies }
-    if n < 2 or total == 0 { return Ok(0) }
-    // A function goes to the partition its first instruction falls in.
-    var before: u64 = 0
-    for weight in weights.as_slice() {
-        owner.push((before *% (n as u64) / total).truncate(u32))?
-        before = before +% weight
-    }
-    Ok(n)
-}
-
-/// `i * n / d` (the first partition of worker `i` of `d`), without overflow.
-fn share(i: u32, n: u32, d: u32) u32 {
-    if d == 0 { return 0 }
-    ((i as u64) *% (n as u64) / (d as u64)).truncate(u32)
-}
-
-fn placeable(l: ir.Linkage) bool {
-    match l {
-        .External | .Internal | .Private | .Appending | .AvailableExternally => true,
-        _ => false,
-    }
-}
-
-fn is_local(l: ir.Linkage) bool { l == ir.Linkage.Internal or l == ir.Linkage.Private }
-
-/// Makes every local definition another partition may reach an external, hidden one, named when
-/// it had no name (`charmi.split`, which LLVM numbers): functions, and variables but the
-/// constants whose address is not significant, which each partition that uses one keeps a copy
-/// of.
-fn externalize(m: &ir.Module) void {
-    var fns = m.functions()
-    while fns.next() is Some(f) { externalize_one(f) }
-    var vars = m.variables()
-    while vars.next() is Some(v) {
-        if not v.is_copyable_constant() { externalize_one(v) }
-    }
-}
-
-fn externalize_one(g: ir.Global) void {
-    if g.is_declaration() or not is_local(g.linkage()) { return }
-    g.set_linkage(ir.Linkage.External)
-    g.set_hidden()
-    if g.name().len == 0 { g.set_name("charmi.split") }
-}
-
-/// Partition `p` of a copy of the module: every function another partition owns, and in
-/// partitions other than 0 every non-local variable (partition 0 defines them all; the copyable
-/// constants stay local everywhere), is made `available_externally`, which `STRIP_PASSES` turns
-/// into a declaration.  `appending` variables (`llvm.global_ctors`) and the module's inline
-/// assembly stay in partition 0 only.
-fn mark_partition(part: &ir.Module, owner: []u32, p: u32) void {
-    var i: usize = 0
-    var fns = part.functions()
-    while fns.next() is Some(f) {
-        if not f.is_declaration() and *(owner.get(i) ?? &p) != p {
-            f.set_linkage(ir.Linkage.AvailableExternally)
-        }
-        i = i +% 1
-    }
-    if p == 0 { return }
-    var vars = part.variables()
-    while vars.next() is Some(v) {
-        let l = v.linkage()
-        if l == ir.Linkage.Appending {
-            v.erase()
-        } else if not v.is_declaration() and not is_local(l) {
-            v.set_linkage(ir.Linkage.AvailableExternally)
-        }
-    }
-    part.clear_inline_asm()
-}
-
-fn strip(part: &ir.Module, tm: &target.TargetMachine, msg: &mut String) LlvmError!void {
-    let opts = passes.PassBuilderOptions.init()?
-    let r = passes.run(part, tm, STRIP_PASSES, &opts, msg)
-    opts.deinit()
-    r
-}
-
-/// One worker's partitions `first .. last` of the module (`bits`: its bitcode after the passes;
-/// `owner`: `plan`'s) and what code generation needs, owned: a worker thread borrows nothing.
-const Job = linear struct {
-    bits: List(u8),
-    owner: List(u32),
-    first: u32,
-    last: u32,
-    triple: List(u8),
-    cpu: List(u8),
-    features: List(u8),
-    level: OptLevel,
-
-    fn init(
-        triple: []u8,
-        inp: EmitIn,
-        bits: &List(u8),
-        owner: []u32,
-        first: u32,
-        last: u32,
-    ) Abort!Job {
-        let alloc = heap.page()
-        var job = Job {
-            bits: List(u8).init(alloc),
-            owner: List(u32).init(alloc),
-            first: first,
-            last: last,
-            triple: List(u8).init(alloc),
-            cpu: List(u8).init(alloc),
-            features: List(u8).init(alloc),
-            level: inp.level,
-        }
-        let copied = put(&mut job.bits, bits.as_slice()).is_ok() and
-            job.owner.extend_from_slice(owner).is_ok() and
-            put(&mut job.triple, triple).is_ok() and
-            put(&mut job.cpu, inp.cpu).is_ok() and
-            put(&mut job.features, inp.features).is_ok()
-        if not copied {
-            job.deinit()
-            return Err(Abort.Internal)
-        }
-        Ok(job)
-    }
-
-    fn deinit(self: Self) void {
-        let Job { bits, owner, first: _, last: _, triple, cpu, features, level: _ } = self
-        bits.deinit()
-        owner.deinit()
-        triple.deinit()
-        cpu.deinit()
-        features.deinit()
-    }
-}
-
-/// A worker's result: its partitions' objects (`out.part_ends` relative to its own `object`),
-/// frame sizes and LLVM's other lines; `status` false with D002's message in `out.err_text`.
-const Done = linear struct {
-    status: Abort!bool,
-    out: EmitOut,
-}
-
-/// A worker's `Done` boxed (`heap.page()`), as the box's address: a thread's result may hold no
-/// reference (D-360), and `Done`'s lists hold their allocator.  0 when the box could not be made
-/// (the result is freed).
-fn box_done(d: Done) usize {
-    match box_addr(Done, d) {
-        Ok(a) => a,
-        Err(back) => {
-            let Done { status: _, out } = back
-            emit_out_free(out)
-            0
-        },
-    }
-}
-
-/// The `Done` `box_done` boxed at `addr` (its box freed); None for 0.
-fn unbox_done(addr: usize) ?Done {
-    if addr == 0 { return None }
-    // SAFETY: `addr` is a box `box_done` made, taken once.
-    Some(unsafe { unbox_addr(Done, addr) })
-}
-
-/// `v` in a box of `heap.page()`, as the box's address (`v` back when there is no room).  A
-/// worker's `Job` and `Done` cross between threads so: a thread's closure and result may hold no
-/// loan (D-360), and their lists hold their allocator.
-fn box_addr(comptime T: type, v: T) T!usize {
-    let Ok(p) = heap.page().create(T) else { return Err(v) }
-    // SAFETY: `p` is a fresh block for one `T`.
-    unsafe {
-        p.write(v)
-        Ok(@bit_cast(usize, p))
-    }
-}
-
-/// The value `box_addr` boxed at `addr`; the box is freed.
-// SAFETY: `addr` came from `box_addr(T, ..)` and is taken once
-unsafe fn unbox_addr(comptime T: type, addr: usize) T {
-    // SAFETY: the caller's guarantee.
-    unsafe {
-        let p = @bit_cast(*mut T, addr)
-        let v = p.read()
-        heap.page().destroy(T, p)
-        v
-    }
-}
-
-/// Puts the combined object of the partitions (`object`) in place of theirs.
-pub fn set_combined(out: &mut EmitOut, object: &mut List(u8)) void {
-    mem.swap(&mut out.object, object)
-    out.part_ends.clear()
-}
-
-/// Code generation of a job's partitions, in order, each in its own context and machine (LLVM's
-/// objects are not shared between threads); no pass runs (`emit_parsed` ran them).
-fn run_job(job: Job) Done {
-    var out = emit_out(heap.page())
-    var status: Abort!bool = Ok(true)
-    var p = job.first
-    while p < job.last {
-        status = emit_part(&job, p, &mut out)
-        if not (status is Ok(true)) { break }
-        if out.part_ends.push(out.object.len()) is Err(_) {
-            status = Err(Abort.Internal)
-            break
-        }
-        p = p +% 1
-    }
-    job.deinit()
-    Done { status: status, out: out }
-}
-
-/// Partition `p` of the job's module (verified, the passes run, the triple and layout set) made
-/// an object for the job's machine, appended to `out`.
-fn emit_part(job: &Job, p: u32, out: &mut EmitOut) Abort!bool {
-    let alloc = heap.page()
-    var msg = String.init(alloc)
-    let tm = match target.TargetMachine.create(
-        alloc,
-        job.triple.as_slice(),
-        job.cpu.as_slice(),
-        job.features.as_slice(),
-        job.level,
-        &mut msg,
-    ) {
-        Ok(t) => t,
-        Err(LlvmError.OutOfMemory) => {
-            msg.deinit()
-            return Err(Abort.Internal)
-        },
-        Err(_) => return fail(
-            &mut out.err_text,
-            "unknown target triple `",
-            job.triple.as_slice(),
-            "`: ",
-            msg,
-            false,
-        ),
-    }
-    msg.deinit()
-    let Ok(ctx) = ir.Context.init(alloc) else {
-        tm.deinit()
-        return Err(Abort.Internal)
-    }
-    let r = emit_in(&tm, &ctx, job, p, out)
-    ctx.deinit()
-    tm.deinit()
-    r
-}
-
-fn emit_in(
-    tm: &target.TargetMachine,
-    ctx: &ir.Context,
-    job: &Job,
-    p: u32,
-    out: &mut EmitOut,
-) Abort!bool {
-    let Ok(buf) = ir.MemoryBuffer.copy(job.bits.as_slice()) else { return Err(Abort.Internal) }
-    let m = match ir.parse_ir(ctx, buf) {
-        Ok(m) => m,
-        Err(LlvmError.OutOfMemory) => return Err(Abort.Internal),
-        Err(_) => {
-            var msg = String.init(ctx.alloc)
-            let _ = ctx.take_message(&mut msg)
-            return fail(
-                &mut out.err_text,
-                "LLVM rejected the module of a code generation partition: ",
-                "",
-                "",
-                msg,
-                false,
-            )
-        },
-    }
-    mark_partition(&m, job.owner.as_slice(), p)
-    var msg = String.init(ctx.alloc)
-    match strip(&m, tm, &mut msg) {
-        Ok(_) => msg.deinit(),
-        Err(e) => {
-            m.deinit()
-            if e == LlvmError.OutOfMemory {
-                msg.deinit()
-                return Err(Abort.Internal)
-            }
-            return fail(
-                &mut out.err_text,
-                "LLVM failed to split the module for code generation: ",
-                "",
-                "",
-                msg,
-                false,
-            )
-        },
-    }
-    let r = emit_capturing_stderr(
-        tm,
-        &m,
-        &mut out.object,
-        &mut out.frames,
-        &mut out.leftover,
-        &mut out.err_text,
-    )
-    m.deinit()
-    r
-}
-
-/// Appends a worker's result to `out` (objects, ends, frame sizes in its order, LLVM's lines) and
-/// frees it.
-fn merge(done: Done, out: &mut EmitOut) Abort!bool {
-    let Done { status, out: d } = done
-    let r = merge_out(&d, out)
-    emit_out_free(d)
-    r?
-    status
-}
-
-fn merge_out(d: &EmitOut, out: &mut EmitOut) Abort!void {
-    if d.err_text.len() > 0 { put(&mut out.err_text, d.err_text.as_slice())? }
-    let base = out.object.len()
-    put(&mut out.object, d.object.as_slice())?
-    for end in d.part_ends.as_slice() { out.part_ends.push(base +% end)? }
-    var j: u32 = 0
-    while j < stack.frames_count(&d.frames) {
-        let (name, size) = stack.frames_entry(&d.frames, j)
-        if size >= 0 { stack.frames_add(&mut out.frames, name, size)? }
-        j = j +% 1
-    }
-    put(&mut out.leftover, d.leftover.as_slice())
-}
-
-/// The worker threads started so far, in partition order.  `Running` never sees `out`: a thread
-/// handle counts every loan of what its owner's methods are given (D-099).
-const Running = linear struct {
-    handles: List(thread.JoinHandle(usize)),
-
-    fn init(alloc: Allocator) Running {
-        Running { handles: List(thread.JoinHandle(usize)).init(alloc) }
-    }
-
-    /// Starts a thread on `job`; when none can be started (or kept), runs it here and returns
-    /// its boxed result, for the caller to merge after the earlier ones (`join_all`).
-    fn start(self: &mut Self, job: Job) ?usize {
-        let addr = match box_addr(Job, job) {
-            Ok(a) => a,
-            Err(back) => return Some(box_done(run_job(back))),
-        }
-        // SAFETY: the thread (or this one, when none starts) takes the box once.
-        match thread.spawn(heap.page(), WORKER_STACK, fn |addr| () usize {
-            box_done(run_job(unsafe { unbox_addr(Job, addr) }))
-        }) {
-            Ok(h) => {
-                match self.handles.try_push(h) {
-                    Ok(_) => None,
-                    Err((_, back)) => Some(back.join()),
-                }
-            },
-            Err((_, f)) => Some(f()),
-        }
-    }
-
-    /// Joins every thread started so far: their boxed results, in order (0 for one that could
-    /// not be kept: it is freed).
-    fn join_all(self: &mut Self) ?List(usize) {
-        join_list(mem.replace(&mut self.handles, List(thread.JoinHandle(usize)).init(heap.page())))
-    }
-
-    /// Joins the rest (`join_all`) and ends.
-    fn finish(self: Self) ?List(usize) {
-        let Running { handles } = self
-        join_list(handles)
-    }
-}
-
-/// The threads' boxed results, in order; None when there was no room for the list (each result
-/// is freed).
-fn join_list(started: List(thread.JoinHandle(usize))) ?List(usize) {
-    var boxes = List(usize).init(heap.page())
-    let room = boxes.reserve(started.len()).is_ok()
-    let e = for h in started.drain() {
-        let d = h.join()
-        if room {
-            let _ = boxes.push(d)  // room reserved
-        } else {
-            drop_boxed(d)
-        }
-    }
-    e.free_empty()
-    if room { return Some(boxes) }
-    boxes.deinit()
-    None
-}
-
-/// Whether the merged results succeeded so far (D002's message is in `out.err_text` when not),
-/// and whether one aborted (`Internal`).
-const Merged = struct {
-    ok: bool,
-    aborted: bool,
-
-    /// Merges boxed results into `out`, in order, and frees them.
-    fn take_all(self: &mut Self, joined: ?List(usize), out: &mut EmitOut) void {
-        let Some(boxes) = joined else {
-            self.aborted = true
-            return
-        }
-        for d in boxes.as_slice() { self.take_boxed(d, out) }
-        boxes.deinit()
-    }
-
-    fn take_boxed(self: &mut Self, done: usize, out: &mut EmitOut) void {
-        match unbox_done(done) {
-            Some(d) => {
-                match merge(d, out) {
-                    Ok(b) => { self.ok = self.ok and b },
-                    Err(_) => { self.aborted = true },
-                }
-            },
-            None => { self.aborted = true },
-        }
-    }
-
-    fn result(self: Self) Abort!bool {
-        if self.aborted { Err(Abort.Internal) } else { Ok(self.ok) }
-    }
-}
-
-/// Frees a boxed result unmerged.
-fn drop_boxed(addr: usize) void {
-    if unbox_done(addr) is Some(Done { status: _, out }) { emit_out_free(out) }
 }
 
 /// Pointer size of address space 0 in an LLVM data layout string
@@ -1120,9 +570,7 @@ test "backend: emit_object makes an object and reports frame sizes" {
         debug: false,
         want_ir: true,
         ir_only: false,
-        no_passes: false,
-        parts: 0,
-        threads: 1,
+        no_passes: false
     }
     let ok = emit_object(alloc, text, inp, &mut out)
     let good = match ok {
@@ -1150,9 +598,7 @@ test "backend: a parse failure is D002's text" {
         debug: false,
         want_ir: false,
         ir_only: false,
-        no_passes: false,
-        parts: 0,
-        threads: 1,
+        no_passes: false
     }
     let ok = emit_object(alloc, "define void @f( {", inp, &mut out)
     let refused = match ok {
