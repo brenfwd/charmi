@@ -26,14 +26,14 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     const MAX: u32 = build.option(u32, "max_players")
     let motd = build.option([]u8, "motd")
-    io.println(&mut out, "server starting (max {}, motd: {})", MAX, motd)?
+    out.println("server starting (max {}, motd: {})", MAX, motd)?
     comptime if build.option(bool, "verbose") {
-        io.println(&mut out, "verbose logging on")?
+        out.println("verbose logging on")?
     }
     comptime if build.profile() == build.Profile.Debug {
-        io.println(&mut out, "profile: debug")?
+        out.println("profile: debug")?
     } else {
-        io.println(&mut out, "profile: release/size")?
+        out.println("profile: release/size")?
     }
     Ok()
 }

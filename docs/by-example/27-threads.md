@@ -38,7 +38,7 @@ pub fn main(env: Env) !void {
         let part = data.slice(q * 25, q * 25 + 25) ?? break
         let job = fn |part, &total, &log| () void {
             _ = total.fetch_add(sum(part), .Relaxed)
-            log.with(fn (n: &mut u32) void { *n = *n +% 1 })  // runs under the lock
+            log.with(fn (n) { *n = *n +% 1 })  // runs under the lock
         }
         match scope.spawn(STACK, job) {
             Ok(h) => { _ = hs.try_push(h).or_else_back(fn (h) { h.join() }) },  // no room: join now
@@ -48,7 +48,7 @@ pub fn main(env: Env) !void {
     }
     join_all(hs)
     scope.close()
-    io.println(&mut out, "{} threads summed 1..100: {}", log.into_inner(), total.into_inner())?
+    out.println("{} threads summed 1..100: {}", log.into_inner(), total.into_inner())?
     Ok()
 }
 ```
@@ -64,7 +64,7 @@ $ charmi run 27-threads.charmi
   `free_empty()` frees it. `try_push` hands the value back when it cannot allocate, and `or_else_back` handles it.
 - `.Relaxed` is the memory ordering of the atomic add. `STACK` is each thread's stack size; the compiler checks the
   closure fits.
-- `m.with(fn (x: &mut T) { .. })` runs a closure while holding the lock. `m.lock()` gives a guard you `unlock()`.
+- `m.with(fn (x) { .. })` runs a closure while holding the lock. `m.lock()` gives a guard you `unlock()`.
 - Data crossing threads must be `Send`/`Sync`; the compiler checks the captures.
 - `thread.spawn(alloc, stack_size, closure)` starts a thread that cannot borrow; it returns its result
   through `join`.

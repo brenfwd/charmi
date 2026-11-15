@@ -223,6 +223,89 @@ test "a lazy bitcode parse reads the bodies left at materialize_all" (alloc: All
     ctx.deinit()
 }
 
+extern "c" {
+    fn open(path: *u8, flags: i32, ...) i32
+    fn read(fd: i32, @noescape buf: *mut u8, n: usize) isize
+    fn close(fd: i32) i32
+    fn getpagesize() i32
+}
+
+/// This process's resident set in bytes (`/proc/self/statm`'s second field, in pages); None
+/// without /proc.
+fn resident_bytes() ?u64 {
+    var text: [128]u8 = [0u8] ** 128
+    let dst: []mut u8 = &mut text
+    // SAFETY: a NUL-terminated literal path; `text` has room for the count read.
+    let n = unsafe {
+        let fd = open(@bit_cast(*u8, "/proc/self/statm\x00".ptr), 0)
+        if fd < 0 { return None }
+        let got = read(fd, dst.ptr, dst.len)
+        let _ = close(fd)
+        got
+    }
+    if n <= 0 { return None }
+    // "size resident shared ...": the second number (the rest of `text` is NUL).
+    var field: u32 = 0
+    var pages: u64 = 0
+    for ch in text {
+        if ch == b' ' or ch == 0 {
+            field = field +% 1
+            if field == 2 { break }
+        } else if field == 1 and ch >= b'0' and ch <= b'9' {
+            pages = pages *% 10 +% ((ch -% b'0') as u64)
+        }
+    }
+    // SAFETY: no preconditions.
+    let page = u64.try_from(unsafe { getpagesize() }) ?? return None
+    if pages == 0 { None } else { Some(pages *% page) }
+}
+
+// The codegen-split-2 review: a lazy parse that fails frees the buffer it was given (LLVM 22
+// returns it unfreed).  Counted, not timed: 64 failed parses of 1 MiB each would keep 64 MiB
+// resident if the buffers leaked; freed, each copy reuses the last one's memory.
+test "a failed lazy bitcode parse frees its buffer" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    var junk = List(u8).init(alloc)
+    errdefer junk.deinit()
+    fill_junk(&mut junk, LEAK_BUFFER)?
+    let Some(before) = resident_bytes() else {
+        junk.deinit()
+        ctx.deinit()
+        return Ok()  // no /proc: nothing to count
+    }
+    var i: u32 = 0
+    while i < LEAK_PARSES {
+        match ir.parse_bitcode_lazy(&ctx, ir.MemoryBuffer.copy(junk.as_slice())?) {
+            Ok(m) => {
+                m.deinit()
+                return Err(testing.fail("parsed bytes that are not bitcode"))
+            },
+            Err(e) => testing.expect(e == LlvmError.ParseFailed)?,
+        }
+        i = i +% 1
+    }
+    let after = resident_bytes() ?? before
+    let grown = if after > before { after - before } else { 0 }
+    // Half of what the leak would keep.
+    testing.expect(grown < (LEAK_PARSES as u64) * (LEAK_BUFFER as u64) / 2)?
+    junk.deinit()
+    ctx.deinit()
+}
+
+const LEAK_PARSES: u32 = 64
+const LEAK_BUFFER: usize = 1 << 20
+
+/// `n` bytes that are not bitcode.
+fn fill_junk(out: &mut List(u8), n: usize) !void {
+    var i: usize = 0
+    while i < n {
+        out.push(b'x')?
+        i = i +% 1
+    }
+    Ok()
+}
+
 test "a module's triple and data layout" (alloc: Allocator) {
     let ctx = ir.Context.init(alloc)?
     errdefer ctx.deinit()

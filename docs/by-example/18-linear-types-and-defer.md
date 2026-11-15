@@ -11,11 +11,11 @@ const Conn = linear struct {
     id: u32,
     pub fn open(id: u32) Conn { Conn { id } }
     pub fn send(self: &Self, out: &mut io.Stdout, msg: []u8) io.IoError!void {
-        io.println(out, "conn {}: send {}", self.id, msg)
+        out.println("conn {}: send {}", self.id, msg)
     }
     pub fn close(self: Self, out: &mut io.Stdout) void {  // takes `self` by value: consumes it
         let Conn { id } = self
-        _ = io.println(out, "conn {}: closed", id)
+        _ = out.println("conn {}: closed", id)
     }
 }
 
@@ -37,9 +37,9 @@ pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
     talk(&mut out, true)?
-    io.println(&mut out, "---")?
+    out.println("---")?
     let r = talk(&mut out, false)
-    io.println(&mut out, "second call failed: {}", r.is_err())?
+    out.println("second call failed: {}", r.is_err())?
     Ok()
 }
 ```

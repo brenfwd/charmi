@@ -21,7 +21,7 @@ fn fetch(env: &Env, host: []u8) !void {
     var line = buf.slice(0, n) ?? ""
     if mem.index_of(u8, line, b'\r') is Some(end) { line = line.slice(0, end) ?? line }
     var out = env.stdout()
-    io.println(&mut out, "{}", line)?
+    out.println("{}", line)?
     Ok()
 }
 
@@ -42,9 +42,9 @@ pub fn main(env: Env) !void {
 
     match tls.connect(tcp, "localhost") {  // the stream is consumed; closed on failure
         Ok(conn) => conn.close(),
-        Err(.CertificateInvalid(code)) => io.println(&mut out, "untrusted certificate ({})", code)?,
-        Err(.HostnameMismatch) => io.println(&mut out, "certificate for another host")?,
-        Err(.HandshakeFailed(_)) => io.println(&mut out, "handshake failed: not a TLS server")?,
+        Err(.CertificateInvalid(code)) => out.println("untrusted certificate ({})", code)?,
+        Err(.HostnameMismatch) => out.println("certificate for another host")?,
+        Err(.HandshakeFailed(_)) => out.println("handshake failed: not a TLS server")?,
         Err(e) => return Err(e),
     }
     Ok()

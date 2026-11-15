@@ -13,7 +13,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
 * FactsTests: std/sys/wasi.charmi's constants and charmc's fixed WASI C facts
   (D-1945) are the SDK's headers' values.
 * BuildTests: a hello world with arguments, the environment and a file runs;
-  importing std.thread for wasm is D005 at the import; a `usize` crosses the C
+  calling into std.thread for wasm is D005 at the call, importing it alone is not; a `usize` crosses the C
   boundary as `size_t` (saturated); the module needs nothing but WASI.
 * InterpTests: bootstrap/wasm.c builds warning-free and runs a small Charmi
   program like wasmtime does (D-1948).
@@ -27,7 +27,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
   CHARMI_CROSS=skip): every tests/run program that does not keep itself off
   wasm (`// run-hosts:` without `wasm32` / `wasi`, D-1947) builds for
   wasm32-wasi and runs with the expected output and exit status; a program
-  whose own modules import a module WASI cannot back (D005) is skipped.
+  that reaches a module WASI cannot back (D005) is skipped.
 """
 
 from __future__ import annotations
@@ -287,6 +287,57 @@ import std.thread
 pub fn main() void {}
 """
 
+# std.thread reached at run time: D005 at the call (D-3094).
+NATIVE_CIPHERS = """\
+import std.crypto
+import std.crypto.ct
+import std.io
+
+fn round_trip(comptime A: type) crypto.CryptoError!bool {
+    let key: [32]u8 = [7u8] ** 32
+    let nonce: [12]u8 = [1u8] ** 12
+    var c = A.init(&key)?
+    defer c.deinit()
+    var sealed: [5]u8 = [0u8] ** 5
+    var tag: [16]u8 = [0u8] ** 16
+    c.seal(&nonce, "aad", "hello", &mut sealed, &mut tag)?
+    var back: [5]u8 = [0u8] ** 5
+    c.open(&nonce, "aad", &sealed, &tag, &mut back)?
+    Ok(ct.eq(&back, "hello"))
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let gcm = round_trip(crypto.Aes256Gcm)?
+    let cha = round_trip(crypto.ChaCha20Poly1305)?
+    io.println(&mut env.stdout(), "sealed and opened: {} {}", gcm, cha)
+}
+"""
+
+RSA_REACHED = """\
+import std.crypto.rsa
+
+pub fn main() i32 {
+    match rsa.RsaPublicKey.from_der("x") {
+        Ok(k) => {
+            k.deinit()
+            0
+        },
+        Err(_) => 1,
+    }
+}
+"""
+
+THREADS_REACHED = """\
+import std.thread
+
+fn cores() usize { thread.available_parallelism() }
+
+pub fn main() void {
+    let _ = cores()
+}
+"""
+
 
 class BuildTests(unittest.TestCase):
     def test_cached_build_keeps_the_main_stack(self):
@@ -343,17 +394,85 @@ class BuildTests(unittest.TestCase):
             self.assertIn('"fails" ... FAILED', out)
             self.assertIn("1 passed; 1 failed", out)
 
-    def test_threads_are_d005_at_the_import(self):
-        need_sdk(self)
+    def test_threads_reached_are_d005_at_the_call(self):
+        # D005 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK: the
+        # call graph runs before code generation.  `build` frees the syntax trees the module spans live in before
+        # the call graph (D-1964), which once made it miss every D005 and fail at link time instead.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "t.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(THREADS_REACHED)
+            for args in (["check"], ["build", "-o", os.path.join(tmp, "t.wasm")]):
+                with self.subTest(command=args[0]):
+                    r = charmc(args[:1] + [src, "--target", TRIPLE, "--error-format=short"] + args[1:], cwd=tmp)
+                    out = r.stdout + r.stderr
+                    self.assertNotEqual(r.returncode, 0, out)
+                    self.assertIn("D005", out)
+                    self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+                    self.assertIn("t.charmi:3:20:", out)
+                    self.assertEqual(out.count("D005"), 1, out)
+
+    def test_threads_reached_are_d005_in_a_build_too(self):
+        # A build frees the syntax trees before the call graph's check: the D005 must survive that (it did not,
+        # so a build trapped at run time where `check` refused it).
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "t.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(THREADS_REACHED)
+            r = build(src, os.path.join(tmp, "t.wasm"))
+            out = r.stdout + r.stderr
+            self.assertNotEqual(r.returncode, 0, out)
+            self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+            self.assertIn("t.charmi:3:20:", out)
+
+    def test_native_ciphers_build_and_rsa_is_d005(self):
+        # D-3044: AES-GCM, ChaCha20-Poly1305 and CFB8 are std's own, so they build for WASI even through the
+        # std.crypto facade (which also imports the OpenSSL-backed RSA: no `-lcrypto` for an import alone);
+        # calling RSA is D005.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "c.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(NATIVE_CIPHERS)
+            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rsa = os.path.join(tmp, "r.charmi")
+            with open(rsa, "w", encoding="utf-8") as f:
+                f.write(RSA_REACHED)
+            r = charmc(["check", rsa, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            self.assertIn("`std.crypto.rsa` is not available on `wasm32-wasi`", r.stdout + r.stderr)
+            if sdk() is None:
+                return  # check-only without the SDK
+            wasm = os.path.join(tmp, "c.wasm")
+            r = build(src, wasm)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = run_module(wasm, [], tmp)
+            self.assertEqual(p.stdout, "sealed and opened: true true\n", p.stdout + p.stderr)
+
+    def test_threads_address_taken_is_d005_where_taken(self):
+        # A refused function reached only by its address (no call edge) is D005 where the address is taken.
+        src_text = ("import std.thread\n\nfn pick() fn() usize { thread.available_parallelism }\n\n"
+                    "pub fn main() void {\n    let _ = pick()\n}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "t.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(src_text)
+            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            out = r.stdout + r.stderr
+            self.assertNotEqual(r.returncode, 0, out)
+            self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+            self.assertIn("t.charmi:3:24:", out)
+
+    def test_threads_imported_but_not_reached_compile(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(THREADS)
+            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            if sdk() is None:
+                return  # check-only without the SDK
             r = build(src, os.path.join(tmp, "t.wasm"))
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("D005", r.stdout + r.stderr)
-            self.assertIn("`std.thread` is not available on `wasm32-wasi`", r.stdout + r.stderr)
-            self.assertIn("t.charmi:1:", r.stdout + r.stderr)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 CORPUS_SKIP_RE = re.compile(r"\bD005\b")
@@ -591,7 +710,11 @@ class SeedTests(unittest.TestCase):
 # tools/wasm_seed.py's larger `--main-stack`, so a regrowth fails here first and the seed keeps its margin.  The
 # bound was 584 MiB on 8e1586f2, 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
 # in one component, each counted at its own max_depth) and 298 MiB after D-3294 (the checker's tree recursions share a
-# counted nesting limit of 1024 instead of declaring 4096 each).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
+# counted nesting limit of 1024 instead of declaring 4096 each).  It regrew to 318 MiB on ee6c2003 (comptime-meta-4's
+# `comptime match` path put a 4 KiB piece, `check_match` -> `untaken.check_comptime_match` -> `no_type_arm` ->
+# `eval_type`, under `sema.matching.check_match`'s 4096) and is 302 MiB once `check_match`, `check_arm_body`,
+# `control.check_if_branches` and `control.check_else`, which recurse only under nesting-counted callers, declare 1024
+# (docs/decisions/unassigned/wasm-stack-nesting-callees.md).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
 # src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
 # recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending D-3230.
 STACK_BUDGET = "310M"
@@ -686,7 +809,7 @@ class WasmCorpusTests(unittest.TestCase):
             results = list(zip(items, pool.map(corpus_one, items)))
         skipped = [os.path.basename(p) for p, (s, _) in results if s == "skip"]
         if skipped:
-            print(f"wasm corpus: {len(skipped)} programs import a module WASI cannot back (D005): "
+            print(f"wasm corpus: {len(skipped)} programs reach a module WASI cannot back (D005): "
                   + ", ".join(skipped), file=sys.stderr)
         for path, (status, detail) in results:
             with self.subTest(program=os.path.relpath(path, REPO)):

@@ -1,0 +1,395 @@
+// std.crypto.evp: AES-128-CFB8, AES-256-GCM and ChaCha20-Poly1305 through
+// OpenSSL 3's EVP interface, kept only to cross-check std's native ciphers
+// (std.crypto.aes_core, std.crypto.chacha) against OpenSSL in this module's
+// tests (decision D-3044).  This was std.crypto.aes's implementation until
+// those ciphers went native (phase 6f, D-368, D-371, D-372): every OpenSSL
+// pointer result is null-checked, every status checked, and a length is
+// split into calls of at most 2^30 bytes.  Nothing else imports it, so no
+// AES or AEAD program links libcrypto.
+
+import std.crypto.aes
+import std.crypto.ct
+import std.crypto.openssl
+import std.testing
+
+const CryptoError = aes.CryptoError
+const AeadAlgo = aes.AeadAlgo
+
+const Ctx = openssl.EVP_CIPHER_CTX
+
+// The most bytes one `EVP_CipherUpdate` call is given (below `i32.MAX`).
+const MAX_CALL: usize = 1073741824
+
+fn backend() CryptoError { CryptoError.Backend(openssl.take_error()) }
+
+// A new cipher context, as its address; `OutOfMemory` when OpenSSL cannot
+// make one.  Ciphers keep the address as a `usize`, not a raw pointer, so
+// a cipher holds no loan of what its constructor was given (a raw pointer
+// in a result keeps every argument's loans, D-240; D-371).
+fn new_ctx() CryptoError!usize {
+    // SAFETY: allocates a context or returns NULL; no arguments.
+    let p = unsafe { openssl.EVP_CIPHER_CTX_new() } ?? return Err(CryptoError.OutOfMemory)
+    // SAFETY: reading a pointer's bits.
+    Ok(unsafe { @bit_cast(usize, p) })
+}
+
+// The context at address `h` (making a raw pointer is safe; using it is
+// not).
+fn ctx_at(h: usize) *mut Ctx {
+    // SAFETY: an integer-to-pointer cast; nothing is dereferenced.
+    unsafe { @bit_cast(*mut Ctx, h) }
+}
+
+// Frees a context `new_ctx` made (once: only a cipher's `deinit` calls it).
+// SAFETY: `p` came from `new_ctx` and is not used again.
+unsafe fn free_ctx(p: *mut Ctx) void {
+    openssl.EVP_CIPHER_CTX_free(p)
+}
+
+// `EVP_CipherUpdate` of `dst.len` bytes from `src` (None: `dst` itself, in
+// place, which OpenSSL allows) to `dst` (a stream mode: the count must come
+// back equal), split into calls of at most `MAX_CALL` bytes.  The byte
+// pointers only reach OpenSSL's `@noescape` parameters, so the borrow checker
+// sees that nothing of `src` or `dst` is kept (D-1722, D-2231).
+// SAFETY: `ctx` is a live context initialized for a stream cipher.
+unsafe fn stream(ctx: *mut Ctx, dst: []mut u8, src: ?[]u8) CryptoError!void {
+    if src is Some(s) and s.len != dst.len { return Err(CryptoError.InvalidLength) }
+    var done: usize = 0
+    while done < dst.len {
+        var take = dst.len -% done  // `done < dst.len`
+        if take > MAX_CALL { take = MAX_CALL }
+        let end = done + take
+        let inl = i32.try_from(take) ?? return Err(CryptoError.InvalidLength)
+        let to = dst.slice_mut(done, end) ?? return Err(CryptoError.InvalidLength)
+        let out = to.ptr
+        let from: *u8 = match src {
+            Some(s) => (s.slice(done, end) ?? return Err(CryptoError.InvalidLength)).ptr,
+            None => out as *u8,
+        }
+        var outl: i32 = 0
+        let r = openssl.EVP_CipherUpdate(ctx, Some(out), &mut outl as *mut i32, from, inl)
+        if r != 1 { return Err(backend()) }
+        if outl != inl { return Err(CryptoError.Backend(0)) }
+        done = end
+    }
+    Ok()
+}
+
+// `EVP_CipherInit_ex` with any of its arguments; 1 is success.
+// SAFETY: `ctx` is live; `key` / `iv` are NULL or the cipher's lengths.
+unsafe fn cipher_init(
+    ctx: *mut Ctx,
+    cipher: ?*openssl.EVP_CIPHER,
+    key: ?*u8,
+    iv: ?*u8,
+    enc: i32,
+) CryptoError!void {
+    let r = openssl.EVP_CipherInit_ex(ctx, cipher, None, key, iv, enc)
+    if r != 1 { return Err(backend()) }
+    Ok()
+}
+
+/// AES-128-CFB8 by OpenSSL, one direction per value.
+pub(package) const EvpCfb8 = linear struct {
+    h: usize,
+
+    /// A cipher for `key` and `iv`, encrypting when `encrypting`.
+    pub(package) fn init(key: &[16]u8, iv: &[16]u8, encrypting: bool) CryptoError!EvpCfb8 {
+        let c = EvpCfb8 { h: new_ctx()? }
+        errdefer c.deinit()
+        // SAFETY: a constant query.
+        let cipher = unsafe { openssl.EVP_aes_128_cfb8() } ?? return Err(backend())
+        let ks: []u8 = key
+        let ivs: []u8 = iv
+        let enc: i32 = if encrypting { 1 } else { 0 }
+        // SAFETY: the context is live; `key` and `iv` are 16 bytes, AES-128-CFB8's key and IV lengths.
+        unsafe { cipher_init(ctx_at(c.h), Some(cipher), Some(ks.ptr), Some(ivs.ptr), enc)? }
+        Ok(c)
+    }
+
+    /// Transforms `input` into `out` (the same length).
+    pub(package) fn update(self: &mut Self, input: []u8, out: []mut u8) CryptoError!void {
+        // SAFETY: the context is live (owned by `self`).
+        unsafe { stream(ctx_at(self.h), out, Some(input)) }
+    }
+
+    /// Frees the context.
+    pub(package) fn deinit(self: Self) void {
+        let EvpCfb8 { h } = self
+        // SAFETY: `h` came from `new_ctx` and this is its only release.
+        unsafe { free_ctx(ctx_at(h)) }
+    }
+}
+
+/// The AEAD `algo` by OpenSSL: one context and the key.
+pub(package) fn EvpAead(comptime algo: AeadAlgo) type {
+    linear struct {
+        key: [32]u8,
+        h: usize,
+
+        /// A cipher for `key`.
+        pub(package) fn init(key: &[32]u8) CryptoError!Self {
+            let c = Self { key: *key, h: new_ctx()? }
+            errdefer c.deinit()
+            // SAFETY: the context is live; no key or IV yet.
+            unsafe { cipher_init(ctx_at(c.h), Some(evp_aead(algo)?), None, None, 1)? }
+            Ok(c)
+        }
+
+        /// Encrypts `plaintext` into `out` (the same length) and writes the tag.
+        pub(package) fn seal(
+            self: &mut Self,
+            nonce: &[12]u8,
+            aad: []u8,
+            plaintext: []u8,
+            out: []mut u8,
+            tag: &mut [16]u8,
+        ) CryptoError!void {
+            aead_seal(self.h, algo, &self.key, nonce, aad, out, Some(plaintext), tag)
+        }
+
+        /// Checks `tag` and decrypts `ciphertext` into `out`.
+        pub(package) fn open(
+            self: &mut Self,
+            nonce: &[12]u8,
+            aad: []u8,
+            ciphertext: []u8,
+            tag: &[16]u8,
+            out: []mut u8,
+        ) CryptoError!void {
+            aead_open(self.h, algo, &self.key, nonce, aad, out, Some(ciphertext), tag)
+        }
+
+        /// Wipes the key and frees the context.
+        pub(package) fn deinit(self: Self) void {
+            let Self { key, h } = self
+            var k = key
+            ct.zero(&mut k)
+            // SAFETY: `h` came from `new_ctx` and this is its only release.
+            unsafe { free_ctx(ctx_at(h)) }
+        }
+    }
+}
+
+// OpenSSL's cipher for `algo`.
+fn evp_aead(algo: AeadAlgo) CryptoError!*openssl.EVP_CIPHER {
+    // SAFETY: constant queries.
+    let c = unsafe {
+        match algo {
+            AeadAlgo.Aes256Gcm => openssl.EVP_aes_256_gcm(),
+            AeadAlgo.ChaCha20Poly1305 => openssl.EVP_chacha20_poly1305(),
+        }
+    }
+    match c {
+        Some(p) => Ok(p),
+        None => Err(backend()),
+    }
+}
+
+// Re-initializes context `h` for one message: the cipher, a 12-byte IV, then
+// the key and `nonce`, in direction `enc`; then the additional data.
+fn aead_begin(
+    h: usize,
+    algo: AeadAlgo,
+    key: &[32]u8,
+    nonce: &[12]u8,
+    aad: []u8,
+    enc: i32,
+) CryptoError!void {
+    let cipher = evp_aead(algo)?
+    let ks: []u8 = key
+    let ns: []u8 = nonce
+    // SAFETY: the context is live; the key is 32 bytes and the nonce 12,
+    // the IV length set just before it.
+    unsafe {
+        cipher_init(ctx_at(h), Some(cipher), None, None, enc)?
+        let r = openssl.EVP_CIPHER_CTX_ctrl(ctx_at(h), openssl.EVP_CTRL_AEAD_SET_IVLEN, 12, None)
+        if r != 1 { return Err(backend()) }
+        cipher_init(ctx_at(h), None, Some(ks.ptr), Some(ns.ptr), enc)?
+    }
+    var rest = aad
+    while rest.len > 0 {
+        var take = rest.len
+        if take > MAX_CALL { take = MAX_CALL }
+        let part = rest.slice(0, take) ?? return Err(CryptoError.InvalidLength)
+        let inl = i32.try_from(take) ?? return Err(CryptoError.InvalidLength)
+        var outl: i32 = 0
+        // SAFETY: `part` is `inl` readable bytes; a NULL output makes it
+        // additional data; the context is live.
+        let r = unsafe {
+            openssl.EVP_CipherUpdate(ctx_at(h), None, &mut outl as *mut i32, part.ptr, inl)
+        }
+        if r != 1 { return Err(backend()) }
+        rest = rest.slice(take, rest.len) ?? return Err(CryptoError.InvalidLength)
+    }
+    Ok()
+}
+
+// `EVP_CipherFinal_ex`: an AEAD emits no bytes here; 0 is a tag mismatch
+// when decrypting.
+fn aead_final(h: usize) bool {
+    var tail: [16]u8 = [0u8] ** 16
+    var outl: i32 = 0
+    // SAFETY: `tail` has room for a block (the AEADs write none); the context
+    // is live.
+    let r = unsafe {
+        openssl.EVP_CipherFinal_ex(
+            ctx_at(h),
+            @bit_cast(*mut u8, &mut tail as *mut [16]u8),
+            &mut outl as *mut i32,
+        )
+    }
+    r == 1 and outl == 0
+}
+
+// Seals `src` into `dst` (None: `dst` in place; the same length, as
+// `stream` checks) and writes the tag.
+fn aead_seal(
+    h: usize,
+    algo: AeadAlgo,
+    key: &[32]u8,
+    nonce: &[12]u8,
+    aad: []u8,
+    dst: []mut u8,
+    src: ?[]u8,
+    tag: &mut [16]u8,
+) CryptoError!void {
+    aead_begin(h, algo, key, nonce, aad, 1)?
+    // SAFETY: the context is live.
+    unsafe { stream(ctx_at(h), dst, src)? }
+    if not aead_final(h) { return Err(backend()) }
+    // SAFETY: `tag` is 16 writable bytes, the tag length asked for.
+    let r = unsafe {
+        openssl.EVP_CIPHER_CTX_ctrl(
+            ctx_at(h),
+            openssl.EVP_CTRL_AEAD_GET_TAG,
+            16,
+            Some(@bit_cast(*mut u8, tag as *mut [16]u8)),
+        )
+    }
+    if r != 1 { return Err(backend()) }
+    Ok()
+}
+
+// Decrypts the `n` bytes at `src` into `dst` and checks `tag`
+// (`AuthFailed`); the callers wipe `dst` on `Err`.
+fn aead_open(
+    h: usize,
+    algo: AeadAlgo,
+    key: &[32]u8,
+    nonce: &[12]u8,
+    aad: []u8,
+    dst: []mut u8,
+    src: ?[]u8,
+    tag: &[16]u8,
+) CryptoError!void {
+    aead_begin(h, algo, key, nonce, aad, 0)?
+    // SAFETY: as in `aead_seal`.
+    unsafe { stream(ctx_at(h), dst, src)? }
+    var expected: [16]u8 = *tag
+    // SAFETY: `expected` is the 16-byte tag; OpenSSL copies it.
+    let r = unsafe {
+        openssl.EVP_CIPHER_CTX_ctrl(
+            ctx_at(h),
+            openssl.EVP_CTRL_AEAD_SET_TAG,
+            16,
+            Some(@bit_cast(*mut u8, &mut expected as *mut [16]u8)),
+        )
+    }
+    if r != 1 { return Err(backend()) }
+    if not aead_final(h) {
+        let _ = openssl.take_error()
+        return Err(CryptoError.AuthFailed)
+    }
+    Ok()
+}
+
+// -- tests ----------------------------------------------------------------------
+
+// A deterministic message: byte i is a mix of i and `seed`.
+fn pattern(buf: []mut u8, seed: u8) void {
+    for i in 0usize..buf.len { buf[i] = (i *% 131 +% 7).truncate(u8) ^ seed }
+}
+
+// The lengths every cross-check runs: empty, around one AES block, around one
+// ChaCha20 block and four AES blocks (one portable CTR step), and longer.
+const LENGTHS: [12]usize = [0, 1, 15, 16, 17, 63, 64, 65, 127, 129, 255, 300]
+
+test "AES-128-CFB8 agrees with OpenSSL at every length, both directions" {
+    var key: [16]u8 = [0u8] ** 16
+    pattern(&mut key, 0x5a)
+    let iv: [16]u8 = [3u8] ** 16
+    var msg: [300]u8 = [0u8] ** 300
+    pattern(&mut msg, 0x99)
+    var mine: [300]u8 = [0u8] ** 300
+    var theirs: [300]u8 = [0u8] ** 300
+    let all: []u8 = &msg
+    for len in LENGTHS {
+        for encrypting in [true, false] {
+            let src = all.slice(0, len) ?? ""
+            let m_all: []mut u8 = &mut mine
+            let t_all: []mut u8 = &mut theirs
+            let m = m_all.slice_mut(0, len) ?? return testing.expect(false)
+            let t = t_all.slice_mut(0, len) ?? return testing.expect(false)
+            var c = if encrypting {
+                aes.Aes128Cfb8.encryptor(&key, &iv)?
+            } else {
+                aes.Aes128Cfb8.decryptor(&key, &iv)?
+            }
+            errdefer c.deinit()
+            c.update(src, m)?
+            c.deinit()
+            var e = EvpCfb8.init(&key, &iv, encrypting)?
+            errdefer e.deinit()
+            e.update(src, t)?
+            e.deinit()
+            testing.expect(ct.eq(m, t))?
+        }
+    }
+}
+
+// `algo` sealed by std and by OpenSSL at every length (AAD lengths 0..37 with
+// them), then each opens the other's message.
+fn aead_agrees(comptime algo: AeadAlgo) !void {
+    var key: [32]u8 = [0u8] ** 32
+    pattern(&mut key, 0x5a)
+    let nonce: [12]u8 = [0xc3u8] ** 12
+    var aad: [37]u8 = [0u8] ** 37
+    pattern(&mut aad, 0x11)
+    var msg: [300]u8 = [0u8] ** 300
+    pattern(&mut msg, 0x99)
+    var mine: [300]u8 = [0u8] ** 300
+    var theirs: [300]u8 = [0u8] ** 300
+    var back: [300]u8 = [0u8] ** 300
+    let all: []u8 = &msg
+    var n = aes.Aead(algo).init(&key)?
+    defer n.deinit()
+    var o = EvpAead(algo).init(&key)?
+    defer o.deinit()
+    for len in LENGTHS {
+        let src = all.slice(0, len) ?? ""
+        let m_all: []mut u8 = &mut mine
+        let t_all: []mut u8 = &mut theirs
+        let b_all: []mut u8 = &mut back
+        let m = m_all.slice_mut(0, len) ?? return testing.expect(false)
+        let t = t_all.slice_mut(0, len) ?? return testing.expect(false)
+        let b = b_all.slice_mut(0, len) ?? return testing.expect(false)
+        var tag_m: [16]u8 = [0u8] ** 16
+        var tag_t: [16]u8 = [0u8] ** 16
+        let ad = aad.slice(0, len % 38) ?? ""
+        n.seal(&nonce, ad, src, m, &mut tag_m)?
+        o.seal(&nonce, ad, src, t, &mut tag_t)?
+        testing.expect(ct.eq(m, t) and ct.eq(&tag_m, &tag_t))?
+        o.open(&nonce, ad, m, &tag_m, b)?
+        testing.expect(ct.eq(b, src))?
+        n.open(&nonce, ad, t, &tag_t, b)?
+        testing.expect(ct.eq(b, src))?
+    }
+    Ok()
+}
+
+test "AES-256-GCM agrees with OpenSSL at every length" { aead_agrees(AeadAlgo.Aes256Gcm)? }
+
+test "ChaCha20-Poly1305 agrees with OpenSSL at every length" {
+    aead_agrees(AeadAlgo.ChaCha20Poly1305)?
+}

@@ -122,7 +122,7 @@ binds the `Str` view; inside another value, a `String` is compared with `==`).
 | split | — | `split_once("=")`, `split(u32)`, `lines()` | `split_once`, `lines()` |
 | parse | `str.parse_int(b, radix)` | `parse_int(radix)` | `parse_int(radix)` |
 
-Printing: `io.println(&mut env.stdout(), "{} = {}", k, v)?` and `io.print(..)` format like `fmt` (checked at
+Printing: `env.stdout().println("{} = {}", k, v)?` and `print(..)` format like `fmt` (checked at
 compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `env.stdout().println(x)?` (also
 `Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
 `fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer` (D-1824, D-1829).
@@ -394,7 +394,7 @@ allocator):
 | `drop(v)` | `v.deinit()` |
 | `*m.entry(w).or_insert(0) += 1` | `let n = m.entry_str(w, 0)?` then `*n = (*n).saturating_add(1)` |
 | `v.sort_unstable()` | `v.sort_unstable()` |
-| `v.sort_by_key(\|r\| r.id)` | `v.sort_by_key(u32, fn (r) { r.id })?` |
+| `v.sort_by_key(\|r\| r.id)` | `v.sort_by_key(fn (r) { r.id })?` |
 | `ids.sort_by(\|a, b\| s[*a].cmp(&s[*b]))` (captures `s`) | `ids.sort_by_ctx(&s, fn (s, a, b) { .. })?` (the state is the context) |
 | `HashMap<(u32, u32), V>` / `#[derive(Hash, Eq)] struct K` | `Map((u32, u32), V)` / `struct { pub a: u32, pub b: u32 }`, no derive |
 | `write!(buf, "{}:{}", h, p)?` (`buf: Vec<u8>`) | `fmt("{}:{}", h, p).append_to_bytes(&mut buf)?` |
@@ -558,7 +558,7 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   let stats = Mutex(Stats).init(Stats { total: 0 })
   defer stats.deinit()
   let n: u64 = 5                             // `|n|` captures this local
-  let total = stats.with(fn |n| (s: &mut Stats) u64 {
+  let total = stats.with(fn |n| (s) {
       s.total = s.total +% n
       s.total
   })
@@ -785,10 +785,14 @@ See examples/39_compress.charmi.
 constant-time helpers, `Secret(N)` key material, AES-256-GCM and
 ChaCha20-Poly1305 for new protocols, and AES-128-CFB8 and RSA PKCS#1 v1.5
 for old protocols that require them (std.pipe's layers over them:
-"Encryption" in the std.pipe section).  AES and RSA call
-OpenSSL 3 (libcrypto), so a program importing `std.crypto.aes` or
-`std.crypto.rsa` links `-lcrypto`; `std.crypto.random` and `std.crypto.ct`
-link nothing.
+"Encryption" in the std.pipe section).  RSA calls OpenSSL 3 (libcrypto),
+so a program using `std.crypto.rsa` links `-lcrypto`.  The ciphers are
+std's own and link nothing (D-3044, D-3045): AES runs on AES-NI and
+PCLMULQDQ (x86-64) or the ARMv8 AES and PMULL instructions where the CPU
+has them (`arch.cpu_has`, checked when a key is set up), else on a
+constant-time portable path (bit-sliced S-box, no secret-indexed table;
+wasm32 always); ChaCha20-Poly1305 is constant time by construction.
+`std.crypto.random` and `std.crypto.ct` link nothing either.
 
 ```
 import std.crypto.aes
@@ -843,19 +847,30 @@ g.deinit()
   `Aes128Cfb8.encryptor_for(&key, &iv)` / `decryptor_for` take one.  A
   move is a bitwise copy, so the storage a `Secret` moved out of keeps its
   bytes until reused.
-* **`ChaCha20Poly1305`** has `Aes256Gcm`'s interface (OpenSSL's, RFC
-  8439); both also have `seal_in_place` / `open_in_place`.
+* **`ChaCha20Poly1305`** has `Aes256Gcm`'s interface (RFC 8439; fast
+  without AES instructions); both also have `seal_in_place` /
+  `open_in_place`.
 * Every cipher and key is linear: release it with `deinit()`; an
-  `errdefer x.deinit()` covers `?`.  Failures are `CryptoError` values:
-  `OutOfMemory`, `InvalidLength` (an output of the wrong size: nothing is
-  written), `InvalidKey`, `DecryptFailed`, `AuthFailed`, `Backend(code)`.
+  `errdefer x.deinit()` covers `?`.  Failures are `CryptoError` values.
+  The ciphers return only `InvalidLength` (an output of the wrong size:
+  nothing is written; their constructors cannot fail with a key of the
+  right size) and `AuthFailed`; RSA also `OutOfMemory`, `InvalidKey`,
+  `DecryptFailed`, `BadSignature` and `Backend(code)` (an OpenSSL error).
+
+```
+var e = aes.Aes128Cfb8.encryptor(&key, &iv)?   // key, iv: [16]u8
+errdefer e.deinit()
+e.update(plain, &mut out)?                     // out.len == plain.len
+e.update_in_place(&mut more)?                  // a stream: any split gives the same bytes
+e.deinit()
+```
 
 ## Base64: `std.base64`
 
 `import std.base64`: `encode(data, &mut out)` appends the RFC 4648 text (padded, `+/`); `decode(text, &mut out)` appends the
 bytes and is strict (a length that is not a multiple of 4, `=` anywhere but the end, a byte outside the alphabet, or non-zero
 unused bits in the last symbol is a `Base64Error`, and `out` is left as it was), so one byte string has one text.
-`encode_with(.Url, ..)` / `decode_with(.Url, ..)` use `-_` (RFC 4648 section 5); `encoded_len(n)` sizes a buffer.
+a last argument `.Url` (`encode(data, &mut out, .Url)`, `decode(text, &mut out, .Url)`) uses `-_` (RFC 4648 section 5); `encoded_len(n)` sizes a buffer.
 
 ## JSON (phase 6g)
 
@@ -1183,8 +1198,8 @@ match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version))? {
 ```
 
 `Ctx { version }` is the run-time context (`Ctx.at(765)`; `Ctx.LATEST`, every `@wire.since` field present and every
-`@wire.until` one absent, is what `decode`, `read` and `encode` use; `decode_with`, `read_with` and `encode_with` take
-one).  A versioned field must be `?T`: outside its range it decodes as `None` and is not written; inside it, encoding
+`@wire.until` one absent, is the default of the trailing `cx` parameter of `decode`, `read` and `encode`:
+`decode(MC, Say, bytes, Ctx.at(764))`).  A versioned field must be `?T`: outside its range it decodes as `None` and is not written; inside it, encoding
 `None` is `Missing`.  `@wire.since(a)` is "version >= a", `@wire.until(b)` "version < b".  A packet's own `@wire.since` / `@wire.until`
 makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
 packet; a version table is slice 11y's translation layer).
@@ -1520,8 +1535,8 @@ into directly and `link.commit(n)` keeps the `n` bytes that arrived (no copy, fo
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
 framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
 
-**Encryption** (`import std.pipe.cipher`, D-1891; a module of its own so that std.pipe alone links no OpenSSL and
-builds for WASI).  Its layers hold a key and an OpenSSL context per direction, so they are linear: put them in a
+**Encryption** (`import std.pipe.cipher`, D-1891; a module of its own; its ciphers are std's own, D-3044, so it builds
+for WASI too).  Its layers hold an expanded key per direction, so they are linear: put them in a
 `pipe.Switch` and switch them on with `link.enable_key(T, key)?`, which takes a `crypto.Secret` (consumed: the stack
 wipes it once both directions are made, so one key is not enabled twice by accident).
 
@@ -1574,7 +1589,7 @@ pub const Level = enum { Debug, Info, Warn }
 @cli.arg("A small web server.")
 const Config = struct {
     @cli.arg("Port to listen on", short = 'p', default = "8080", env = "PORT") pub port: Range(u16, 1, 65536),
-    @cli.arg("Directory to serve", positional = true) pub root: []u8,
+    @cli.arg("Directory to serve", positional) pub root: []u8,
     @cli.arg("Log level", default = "info") pub level: Level,
     @cli.arg("Print every request", short = 'v') pub verbose: bool,
     @cli.arg("Seconds before an idle connection closes", value_name = "SECS") pub idle_timeout: ?u32,
@@ -1592,10 +1607,11 @@ pub fn main(env: Env) !void {
   `time.Duration` (`90s`, `5m`, `1h30m`, `250ms`: numbers with units d, h, m, s, ms, us or µs, ns, summed) and
   payload-free enums take a value: `--port 80`, `--port=80`, `-p 80`, `-p80`; an enum by its variant name in kebab
   case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins.
-* **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.
+* **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.  An enum option whose variants have `///` docs lists them under the text, one `- debug: Verbose output`
+  row per variant (D-3073); without variant docs the help ends `[possible values: debug, info]`.
 * **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
   `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C011 at the field, D-3071), `value_name = "N"` (the help's
-  `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional = true` means the same, D-3074), `flatten = true` with an optional `prefix = "log"` (a
+  `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same, D-3074), `flatten = true` with an optional `prefix = "log"` (a
   library's option group, below), `subcommand = true` (below).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
 * **Where a value comes from**: the command line, then `env`, then `default`, then `None` for a `?T` and `false` for
@@ -1605,7 +1621,7 @@ pub fn main(env: Env) !void {
 
   ```charmi
   @cli.arg("Serve a directory") const Serve = struct { @cli.arg("Port", short = 'p', default = "8080") pub port: u16 }
-  @cli.arg("Convert a file") const Convert = struct { @cli.arg("Input", positional = true) pub input: []u8 }
+  @cli.arg("Convert a file") const Convert = struct { @cli.arg("Input", positional) pub input: []u8 }
   const Command = enum { Serve(Serve), Convert(Convert), Status }
 
   match cli.parse(Command, &env) {
@@ -1658,7 +1674,7 @@ pub fn main(env: Env) !void {
 * `cli.write_help(T, prog, w)` and `cli.write_usage(T, prog, w)` write the help and the usage line;
   `cli.write_completions(T, prog, cli.Shell.Fish, w)` (also `.Bash`, `.Zsh`) a completion script: options with their
   help, short forms and enum values, subcommands (nested ones too) and their options, and `--no-x` for a switch that is on by default (D-3075); a program name that needs it is quoted (D-3072).  A program offers it as it likes, e.g. a
-  `Completions(CompletionsArgs)` command whose struct has `@cli.arg(positional = true) pub shell: cli.Shell`.
+  `Completions(CompletionsArgs)` command whose struct has `@cli.arg(positional) pub shell: cli.Shell`.
   `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).
 * A duration that is well formed but longer than `time.Duration` holds (`99999999999999999999d`) says so (D-3070).
 * Small print: a `Range(T, lo, hi)` excludes `hi` (`Range(u16, 1, 65536)` is `1..65535` in messages); a word
@@ -1709,7 +1725,7 @@ the host).  The differences a program can notice:
   with `EEXIST`, and reports a `Waker`'s wake-up once (`reset` has nothing to do).
 * Page sizes differ (4 KiB, up to 64 KiB, 16 KiB): thread stacks are rounded up
   to them.
-* OpenSSL (`std.crypto.aes`, `std.crypto.rsa`) links `-lcrypto` everywhere; on a
+* OpenSSL (`std.crypto.rsa`, `std.tls`) links `-lcrypto` everywhere; on a
   Mac with Homebrew pass `--link-arg -L$(brew --prefix openssl@3)/lib` (or put it
   in `[build] link_args`).
 
@@ -1787,7 +1803,7 @@ limit is exact everywhere.  So files, pipes, sockets,
 * **OpenSSL is built from source for LLVM-libc** (D-459).  A distribution's `libcrypto.a` is
   built for glibc, so `tools/openssl_build.py` compiles OpenSSL 3.5 LTS (pinned, sha256-checked)
   against the LLVM-libc entry's headers and links the result into a program that uses
-  `std.crypto.aes`, `std.crypto.rsa` or an `@link("crypto")`; a program without them links no
+  `std.crypto.rsa`, `std.tls` or an `@link("crypto")` (the ciphers are native, D-3044); a program without them links no
   OpenSSL (a static hello is 0.7 MB, `examples/40_crypto` 5.9 MB, 4.8 MB stripped).  Only
   `libcrypto` is built (no `libssl`: std has no TLS), with no engines, dynamic loading,
   legacy provider, stdio or posix-io BIOs or config file, and `getrandom` as the
@@ -1805,7 +1821,7 @@ limit is exact everywhere.  So files, pipes, sockets,
   `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
   checked against the OpenSSL entry's `libcrypto.a`; objects given with `--link-arg` are
   linked as they are and their undefined symbols are checked too.  A program that imports
-  `std.crypto.aes` or `rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
+  `std.crypto.rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
   entry; an `--openssl` directory of another architecture, or a damaged `libcrypto.a`, is a
   D012 naming it (D-460).
 
@@ -1890,12 +1906,12 @@ says how to fix that part.  Enums with payloads and structs with private fields 
 `collections.Hashable` (D-1781).
 
 `List` sorts: `sort()` (integers, `bool`, `Range`, `[]u8` bytewise, tuples part by part, `Ordered`), `sort_by(fn (a,
-b) { .. })`, `sort_by_key(K, fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (c, a, b) { .. })` when the
-comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` takes a plain `fn`, so state a
-closure would capture goes in the context (D-1782).
+b) { .. })`, `sort_by_key(fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (c, a, b) { .. })` when the
+comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` and `sort_by_key` take closures that may
+capture (D-3031); `sort_by_ctx` passes shared state as the context.
 
 ```charmi
-recs.sort_by_key(u32, fn (r) { r.id })?
+recs.sort_by_key(fn (r) { r.id })?
 ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?
 var out = List(u8).init(a)
 fmt("{:<col$}|{:>8}\n", name, total).append_to_bytes(&mut out)?   // `col: usize` in scope

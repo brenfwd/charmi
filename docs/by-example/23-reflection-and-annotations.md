@@ -9,7 +9,7 @@ import std.meta
 import std.meta.build.build_variant
 import std.str.fmt
 
-pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation is a plain struct
+@annotation pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation type is a marked struct
 
 const User = struct {
     @label(name = "user id") pub id: u32,
@@ -30,16 +30,16 @@ fn color_named(word: []u8) ?Color {
 
 // Works for any struct: the loop is unrolled at compile time, one step per field.
 fn show(comptime T: type, x: &T, out: &mut io.Stdout) io.IoError!void {
-    io.println(out, "{} ({} fields, {} bytes):", T.name, T.fields.len, T.size)?
+    out.println("{} ({} fields, {} bytes):", T.name, T.fields.len, T.size)?
     comptime for f in T.fields {
         const hidden = comptime { match f.annotation(label) { Some(l) => l.hidden, None => false } }
         const key = comptime {
             match f.annotation(label) { Some(l) => l.name ?? f.name, None => f.name }
         }
         comptime if hidden {
-            io.println(out, "  {}: ***", key)?
+            out.println("  {}: ***", key)?
         } else {
-            io.println(out, "  {}: {}", key, @field(x, f.name))?
+            out.println("  {}: {}", key, @field(x, f.name))?
         }
     }
     Ok()
@@ -55,18 +55,17 @@ pub fn main(env: Env) !void {
         const word = comptime { match v.annotation(label) { Some(l) => l.name ?? v.name, None => v.name } }
         io.print(&mut out, " {}", word)?
     }
-    io.println(&mut out, "")?
+    out.println("")?
     let c = Color.Green
-    io.println(&mut out, "{} is variant {}", meta.tag_name(Color, &c), c as u8)?
-    if color_named("Blue") is Some(Color.Blue) { io.println(&mut out, "\"Blue\" names Color.Blue")? }
-    io.println(
-        &mut out,
+    out.println("{} is variant {}", meta.tag_name(Color, &c), c as u8)?
+    if color_named("Blue") is Some(Color.Blue) { out.println("\"Blue\" names Color.Blue")? }
+    out.println(
         "u16: {} bits, max {}; User has `admin`: {}",
         u16.BITS,
         u16.MAX,
         User.has("admin"),
     )?
-    fmt("{}\n", comptime { if User.linear { "linear" } else { "free" } }).write_to(&mut out)?
+    out.print("{}\n", comptime { if User.linear { "linear" } else { "free" } })?
     Ok()
 }
 ```
@@ -85,8 +84,10 @@ u16: 16 bits, max 65535; User has `admin`: true
 free
 ```
 
-- An annotation is a plain struct. `@label(name = "user id")` is checked like the literal
-  `label { name: "user id" }`; a left-out `?T` field is `None` and a `bool` is `false`.
+- An annotation type is a struct marked `@annotation`. `@label(name = "user id")` is checked like the literal
+  `label { name: "user id" }`; a left-out field takes its default (`?T` is `None`, `bool` is `false`). Writing or
+  reading an unmarked struct (`@User`, `f.annotation(User)`) is an error that asks you to mark it, so an ordinary
+  struct or a typo can never pass for an annotation and read `None` silently.
 - Read one with `f.annotation(label)` on a field row (`v.annotation(label)` on a variant row), or `annotation.of_field(T, "name", label)` from
   `std.meta.annotation`.
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),

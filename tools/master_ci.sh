@@ -94,9 +94,12 @@ blocking() {
 # whole full tier (2026-11-14: 20+ minutes at load 90).  So a run also yields to a queue that is not empty, unless
 # the newest verdict is more than MASTER_CI_MAX_YIELD seconds old.  Every batch the queue lands has passed a full
 # gate already, so the limit is long: at 2 hours the run took the slots twice in one evening for ~30 minutes each
-# while 7-17 lanes waited (2026-11-15).
+# while 7-17 lanes waited (2026-11-15).  A run someone needs now (a seed refresh needs GREEN on a recent commit) is
+# asked for with `touch ~/.cache/charmi-tmp/master-ci/wanted`: it then takes the slots between two batches (a queue
+# that never empties held a run 4 hours, 2026-11-15).  The run removes the file once it has the slots.
 MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-21600}
 queue_waiting() {
+    [ -e "$O/wanted" ] && return 1
     pending=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}/pending
     [ -n "$(ls "$pending" 2>/dev/null)" ] || return 1
     [ -f "$O/latest" ] || return 0
@@ -123,6 +126,7 @@ release_slots() { flock -u 6; flock -u 9; }
 trap 'rm -f "$O/running"' EXIT
 t_wait=$(date +%s)
 take_slots run
+rm -f "$O/wanted"
 # Pushes that landed while this run waited coalesce into it.
 sha=$(newest) || { echo "master-ci: git fetch failed"; exit 1; }
 [ -e "$O/$sha.out" ] && exit 0

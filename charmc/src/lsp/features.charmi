@@ -42,7 +42,9 @@ import macros
 import project
 import reflect
 import resolve
+import sema.unit_symbols
 import std.collections.List
+import std.collections.StaticMap
 import std.env.Env
 import std.hash.fxhash.FxHasher
 import std.json.JsonRef
@@ -252,7 +254,7 @@ fn write_type(an: &Analysis, ty: ?TypeId, out: &mut List(u8)) Abort!bool {
     let t = ty ?? return Ok(false)
     let p = match &an.res.sema { Some(p) => p, None => return Ok(false) }
     let m = out.len()
-    types.write_type(&p.ts, t, out)?
+    types.write_type_in(&p.ts, t, own_module_prefix(an), out)?  // units as diagnostics name them (D-3111)
     own_module_short(an, m, out)?
     let w = out.as_slice().slice(m, out.len()) ?? ""
     if w.len == 0 or mem.starts_with(u8, w, "{error") or mem.starts_with(u8, w, "<error") {
@@ -480,6 +482,30 @@ fn fn_signature(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!voi
     for c in parts.as_slice() { if c == 0 { add(out, ", ")? } else { out.push(c)? } }
     add(out, tail.as_slice())?
     Ok()
+}
+
+/// After `@`: this module's structs marked `@annotation` (D-3016), beside
+/// the compiler's attributes from `builtin_items`.
+fn annotation_type_items(an: &Analysis, ix: &Index, out: &mut List(u8)) Abort!void {
+    for d in index.module_scope(ix) {
+        let x = *(ix.def(d) ?? continue)
+        if x.kind != index.K_STRUCT or not marked_annotation(an, type_value_node(an, ix, d)) {
+            continue
+        }
+        completion_item(an, ix, d, completion_kind(x.kind), "0", false, out)?
+    }
+    Ok()
+}
+
+/// The struct type expression `v` is marked `@annotation` (D-3016).
+fn marked_annotation(an: &Analysis, v: u32) bool {
+    let node = get_node(&an.res.ast, v) ?? return false
+    let Kind.StructType(st) = node.kind else { return false }
+    for a in an.res.ast.list(st.attrs) {
+        let n = *(an.res.ast.get(a) ?? continue)
+        if n.kind is Kind.Attribute(at) and an.res.ast.name(at.name) == "annotation" { return true }
+    }
+    false
 }
 
 fn type_value_node(an: &Analysis, ix: &Index, d: u32) u32 {
@@ -2033,6 +2059,7 @@ const MEMBER_TYPES: [_][2][]u8 = [
     ["result", "type"],
     ["niche", "?B"],
     ["private_fields", "usize"],
+    ["unit", "[]u8"],
     ["", ""],
 ]
 
@@ -5163,79 +5190,108 @@ const BUILTINS: [_]([]u8, []u8, []u8) = [
 ]
 
 /// Item attributes: hover on `@name` and completion after `@`.
-const ATTRIBUTES: [_]([]u8, []u8, []u8) = [
+const ATTRIBUTES = StaticMap([]u8, ([]u8, []u8)).init(&[
     (
         "doc",
-        "@doc(\"text\")",
-        "the doc of the declaration after it, as a `///` comment is (`///` lines are sugar for it); one string literal; a macro splices `meta.lit(text)`: `quote { @doc($d) .. }` (D-2610)",
+        (
+            "@doc(\"text\")",
+            "the doc of the declaration after it, as a `///` comment is (`///` lines are sugar for it); one string literal; a macro splices `meta.lit(text)`: `quote { @doc($d) .. }` (D-2610)",
+        ),
     ),
     (
         "repr",
-        "@repr(c) / @repr(c, packed)",
-        "C layout for a struct or union type expression: fields in declaration order with C padding; `packed` drops padding (alignment 1) and forbids references to its fields (T051); on an enum with a tag type and no payloads (`@repr(c) enum(i32) { A = 1 }`) the stored tag is the discriminant, C's enum (spec 7.2, D-330, D-331, D-3093)",
+        (
+            "@repr(c) / @repr(c, packed)",
+            "C layout for a struct or union type expression: fields in declaration order with C padding; `packed` drops padding (alignment 1) and forbids references to its fields (T051); on an enum with a tag type and no payloads (`@repr(c) enum(i32) { A = 1 }`) the stored tag is the discriminant, C's enum (spec 7.2, D-330, D-331, D-3093)",
+        ),
     ),
     (
         "audited",
-        "@audited(\"reason\") fn",
-        "the author vouches for this function, in words `charmc audit` lists; `--deny-audited` rejects it outside `[audit] allow_unsafe` (D021, D-2190)",
+        (
+            "@audited(\"reason\") fn",
+            "the author vouches for this function, in words `charmc audit` lists; `--deny-audited` rejects it outside `[audit] allow_unsafe` (D021, D-2190)",
+        ),
     ),
     (
         "export",
-        "@export(\"symbol\") pub fn",
-        "export a `pub fn` under a C symbol with the C ABI, callable from C on any thread; FFI-safe signature (spec 7.2, D-335)",
+        (
+            "@export(\"symbol\") pub fn",
+            "export a `pub fn` under a C symbol with the C ABI, callable from C on any thread; FFI-safe signature (spec 7.2, D-335)",
+        ),
     ),
     (
         "link",
-        "@link(\"name\")",
-        "link the C library `name` (`-lname`), once per program in first-seen order (spec 7.2, D-337)",
+        (
+            "@link(\"name\")",
+            "link the C library `name` (`-lname`), once per program in first-seen order (spec 7.2, D-337)",
+        ),
     ),
     (
         "recursive",
-        "@recursive(max_depth = N)",
-        "allow recursion through this function: depth checked at run time, `!T` return (spec 5.5, D-128)",
+        (
+            "@recursive(max_depth = N)",
+            "allow recursion through this function: depth checked at run time, `!T` return (spec 5.5, D-128)",
+        ),
     ),
     (
         "result_below",
-        "@result_below(s) pub fn",
-        "std only: the `Some` payload of the `?usize` result is below `s.len` for the slice parameter `s` (range analysis, D-1734)",
+        (
+            "@result_below(s) pub fn",
+            "std only: the `Some` payload of the `?usize` result is below `s.len` for the slice parameter `s` (range analysis, D-1734)",
+        ),
     ),
     (
         "stack_hint",
-        "@stack_hint(bytes)",
-        "the stack bytes an extern function needs, for the static stack bound (P007)",
+        (
+            "@stack_hint(bytes)",
+            "the stack bytes an extern function needs, for the static stack bound (P007)",
+        ),
     ),
     (
         "satisfies",
-        "@satisfies(I, ..)",
-        "declare that a type satisfies interfaces; checked here (D-294)",
+        ("@satisfies(I, ..)", "declare that a type satisfies interfaces; checked here (D-294)"),
     ),
-    ("not_send", "@not_send", "values of this type may not cross threads (spec 7.4)"),
+    ("not_send", ("@not_send", "values of this type may not cross threads (spec 7.4)")),
+    (
+        "annotation",
+        (
+            "@annotation pub const name = struct { .. }",
+            "marks a struct as an annotation type: its values are written `@name(field = value)` on fields, variants and types, and read with `f.annotation(name)` (spec 7.6, D-3016)",
+        ),
+    ),
     (
         "not_sync",
-        "@not_sync",
-        "values may move to another thread, but `&T` may not be shared between threads: for an unsafe wrapper whose `&self` methods are not thread-safe (spec 7.4, decisions sync-opt-out)",
+        (
+            "@not_sync",
+            "values may move to another thread, but `&T` may not be shared between threads: for an unsafe wrapper whose `&self` methods are not thread-safe (spec 7.4, decisions sync-opt-out)",
+        ),
     ),
     (
         "from",
-        "@from Variant(E) / @from(E, ..) Variant",
-        "on an enum variant: `?` and `Err(e)` lift an `E` error into this variant; `@from(None)`: `?` on an option turns `None` into it (D-1650, D-1660)",
+        (
+            "@from Variant(E) / @from(E, ..) Variant",
+            "on an enum variant: `?` and `Err(e)` lift an `E` error into this variant; `@from(None)`: `?` on an option turns `None` into it (D-1650, D-1660)",
+        ),
     ),
     (
         "target_features",
-        "@target_features(\"..\")",
-        "CPU features this function may use (phase 5.3, D-325)",
+        ("@target_features(\"..\")", "CPU features this function may use (phase 5.3, D-325)"),
     ),
     (
         "noescape",
-        "@noescape name: T",
-        "a parameter promise: the function (or every implementation of an interface member) does not keep the argument beyond the call; checked (B005), and calls through `dyn` rely on it (spec 4.4, D-1721)",
+        (
+            "@noescape name: T",
+            "a parameter promise: the function (or every implementation of an interface member) does not keep the argument beyond the call; checked (B005), and calls through `dyn` rely on it (spec 4.4, D-1721)",
+        ),
     ),
     (
         "escapes",
-        "@escapes name: T",
-        "a parameter reservation: callers keep the argument borrowed as if the function kept it, whatever the body does now (spec 4.4, D-1721)",
+        (
+            "@escapes name: T",
+            "a parameter reservation: callers keep the argument borrowed as if the function kept it, whatever the body does now (spec 4.4, D-1721)",
+        ),
     ),
-]
+])
 
 const REPR_ARGS: [_]([]u8, []u8) = [
     ("c", "C layout: declaration order, C padding and alignment"),
@@ -5277,8 +5333,8 @@ fn builtin_items(out: &mut List(u8)) Abort!void {
         put_doc_item(n, 3, sig, doc, "0", first, out)?
         first = false
     }
-    for b in &ATTRIBUTES {
-        let (n, sig, doc) = b
+    for b in ATTRIBUTES.iter() {
+        let (n, (sig, doc)) = b
         put_doc_item(n, 14, sig, doc, "1", first, out)?
         first = false
     }
@@ -5322,6 +5378,83 @@ const DISTINCT_OPTIONS: [_]([]u8, []u8) = [
     ),
 ]
 
+/// The cursor (`j`, the start of the word being typed) is in the unit of
+/// `f64 in m/s`: after `in` that follows a number type, past symbols, `*`,
+/// `/`, `^`, powers and parentheses (decision si-unit-symbols).
+fn after_unit_in(text: []u8, j: usize) bool {
+    var start = j
+    while start > 0 and is_unit_text_byte(byte(text, start -% 1)) { start = start -% 1 }
+    // The last ` in ` of `text[start..j]`, then the word before it.
+    var k = j
+    while k >= start +% 4 {
+        if text.slice(k -% 4, k) is Some(w) and w == " in " {
+            // `(f64 in m) / x`: the unit ended at a `)` it did not open.
+            if closes_more_than_opens(text, k, j) { return false }
+            var b = k -% 4
+            while b > start and byte(text, b -% 1) == 32 { b = b -% 1 }
+            var a = b
+            while a > start and index.is_ident(byte(text, a -% 1)) { a = a -% 1 }
+            return ast.is_number_type_name(text.slice(a, b) ?? "")
+        }
+        k = k -% 1
+    }
+    false
+}
+
+// Whether `text[a..b]` has a `)` with no `(` before it.
+fn closes_more_than_opens(text: []u8, a: usize, b: usize) bool {
+    var depth: usize = 0
+    var i = a
+    while i < b {
+        let c = byte(text, i)
+        if c == b'(' { depth +%= 1 }
+        if c == b')' {
+            if depth == 0 { return true }
+            depth -%= 1
+        }
+        i +%= 1
+    }
+    false
+}
+
+// A byte of `f64 in kg*m/s^-2` or of the code before it on the line.
+fn is_unit_text_byte(c: u8) bool {
+    index.is_ident(c) or
+        c == 32 or
+        c == b'*' or
+        c == b'/' or
+        c == b'^' or
+        c == b'-' or
+        c == b'(' or
+        c == b')'
+}
+
+/// The SI symbols of `f64 in m/s` (decision si-unit-symbols).
+fn unit_symbol_items(out: &mut List(u8)) Abort!void {
+    var first = true
+    var detail = out.new_like()
+    defer detail.deinit()
+    var doc = out.new_like()
+    defer doc.deinit()
+    var i: usize = 0
+    while unit_symbols.symbols(i) is Some(row) {
+        let (sym, unit) = row
+        detail.clear()
+        add(&mut detail, "std.units.")?
+        add(&mut detail, unit)?
+        doc.clear()
+        add(&mut doc, "The SI symbol of `std.units.")?
+        add(&mut doc, unit)?
+        add(&mut doc, "`: `f64 in ")?
+        add(&mut doc, sym)?
+        add(&mut doc, "` is that unit.")?
+        put_doc_item(sym, 11, detail.as_slice(), doc.as_slice(), "0", first, out)?
+        first = false
+        i +%= 1
+    }
+    Ok()
+}
+
 fn distinct_option_items(out: &mut List(u8)) Abort!void {
     var first = true
     var d = out.new_like()
@@ -5360,11 +5493,8 @@ fn attribute_at(text: []u8, off: u32) ?(u32, u32, []u8, []u8) {
     if s == 0 or byte(text, (s -% 1) as usize) != 64 { return None }
     if in_comment_or_string(text, off) { return None }
     let w = text.slice(s as usize, e as usize) ?? ""
-    for a in &ATTRIBUTES {
-        let (n, sig, doc) = a
-        if n == w { return Some((s -% 1, e, sig, doc)) }
-    }
-    None
+    let (sig, doc) = ATTRIBUTES.get(w) ?? return None
+    Some((s -% 1, e, sig, doc))
 }
 
 /// The reflection members of a type value, less the names in `hidden`
@@ -5632,7 +5762,7 @@ fn builtin_method_at(text: []u8, off: u32) ?(u32, u32, []u8, []u8) {
 
 /// Phase 4e (spec 6.4, D-170..D-176): the built-in types of macros, for
 /// hover (a user declaration of the same name wins: it has an occurrence).
-const META_DOCS: [_]([]u8, []u8) = [
+const META_DOCS = StaticMap([]u8, []u8).init(&[
     ("Tokens", "a token tree (comptime only): a sequence of `TokenTree`s, made by `quote { ... }`"),
     (
         "Ast",
@@ -5678,19 +5808,12 @@ const META_DOCS: [_]([]u8, []u8) = [
         "`struct { op: Token, lhs: Ast(.Expr), rhs: Ast(.Expr) }` (comptime only): `node.as_binary()`",
     ),
     ("FieldNode", "`struct { base: Ast(.Expr), name: Token }` (comptime only): `node.as_field()`"),
-    ("", ""),
-    ("", ""),
-]
+])
 
 const AST_KIND_NAMES: [_][]u8 = ["Expr", "Stmt", "Block", "Item", "Type", "Pattern"]
 
 fn meta_doc(w: []u8) ?[]u8 {
-    if w.len == 0 { return None }
-    for m in &META_DOCS {
-        let (n, d) = m
-        if n == w { return Some(d) }
-    }
-    None
+    META_DOCS.get(w)
 }
 
 /// (name, type or signature, is a method) of the API of code type `name`, into `out`.
@@ -6221,10 +6344,15 @@ fn completion(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort!voi
     add(out, "{\"isIncomplete\":false,\"items\":[")?
     if j > 0 and byte(text, j - 1) == 64 {
         builtin_items(out)?
+        annotation_type_items(an, ix, out)?
         return add(out, "]}")
     }
     if in_repr_args(text, j) {
         repr_arg_items(out)?
+        return add(out, "]}")
+    }
+    if after_unit_in(text, j) {
+        unit_symbol_items(out)?
         return add(out, "]}")
     }
     let ann = annotation_at(an, ix, text, off, out.alloc)?

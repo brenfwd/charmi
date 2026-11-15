@@ -59,21 +59,19 @@ const FIB_30: u64 = fib(30)  // ... run by the compiler: a module `const` is com
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    io.println(&mut out, "{} {} {}", max(u8, 3, 9), max(f64, 2.5, -1.0), largest(&[4u32, 11, 7]))?
+    out.println("{} {} {}", max(u8, 3, 9), max(f64, 2.5, -1.0), largest(&[4u32, 11, 7]))?
     var s = Stack(u32, 2).init(0)
     let pushed = [s.push(1), s.push(2), s.push(3)]
-    io.println(
-        &mut out,
+    out.println(
         "pushed {} {} {}, popped {}",
         pushed[0],
         pushed[1],
         pushed[2],
         s.pop() ?? 0,
     )?
-    io.println(&mut out, "fib(30) = {}", FIB_30)?
-    io.println(&mut out, "{} {} {}", kind_name(f64), kind_name(bool), kind_name(u8))?
-    io.println(
-        &mut out,
+    out.println("fib(30) = {}", FIB_30)?
+    out.println("{} {} {}", kind_name(f64), kind_name(bool), kind_name(u8))?
+    out.println(
         "{} is {} bytes",
         comptime { @type_of(s).name },
         comptime { @type_of(s).size },
@@ -98,6 +96,9 @@ Stack(u32, 2) is 16 bytes
   starting at `TypeSet.EMPTY`: `comptime if seen.has(T) { .. } else { walk(T.child, seen.with(T)) }` stops at a type
   that contains itself (spec 6.1).
 - Each distinct argument list (`Stack(u32, 2)`) is one instance, compiled and checked separately.
+- Comptime code may call a generic with a type it computes, `for f in T.fields { s = text.concat(s, shape(f.ty)) }`
+  inside a `comptime { .. }` block: the instance is made when the call runs, as long as the callee's signature names
+  none of its parameters (`fn shape(comptime T: type) []u8`; spec 6.1).
 - A module-level `const` is computed by the compiler. `fib(30)` costs nothing at run time.
 - Types answer questions: `T.size`, `T.name`, `T.kind_of`, `T.MAX` (see
   [Reflection](23-reflection-and-annotations.md)).

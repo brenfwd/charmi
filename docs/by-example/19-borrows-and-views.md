@@ -33,16 +33,16 @@ pub fn main(env: Env) !void {
     let text = "the quick  brown fox"
     var best: []u8 = ""
     for w in Words.of(text) { best = longest(best, w) }
-    io.println(&mut out, "longest word: {}", best)?
+    out.println("longest word: {}", best)?
 
     var xs = List(u32).init(env.allocator())
     defer xs.deinit()
     xs.push(1)?
     xs.push(2)?
     let first = xs.first()  // a shared borrow ...
-    io.println(&mut out, "first: {}", *(first ?? &0))?  // ... that ends after its last use
+    out.println("first: {}", *(first ?? &0))?  // ... that ends after its last use
     bump_all(&mut xs)  // so an exclusive borrow is fine here
-    for x in xs.iter() { io.println(&mut out, "after bump: {}", *x)? }
+    for x in xs.iter() { out.println("after bump: {}", *x)? }
     Ok()
 }
 ```

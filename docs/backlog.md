@@ -37,7 +37,7 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   `Fl` and `Ctx` lists, `lower_call`, `lower_rvalue`, `Fl.finish`) need an allocator threaded through; std has no
   public malloc-backed allocator outside `env.allocator()`.
 
-- **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  Size L (perf-compiler, w21 CS9: 23,154 summary dataflows against 29,421 checks; the two passes run in different orders, so sharing needs per-function storage or a reordered check).  Next ideas:
+- **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  The CFG / loans / liveness are now shared (perf-cs9, 2026-11-15: checks run callees first, each right after its summary run; 22,888 of 30,675 checks reuse the setup).  Next ideas:
   share the CFG, loans and liveness between a function's summary run and its check run (the setup is the same; about
   a third of what is left); fewer temporary lists per instruction in `transfer_holds` / `untrack_place`.
 
@@ -243,8 +243,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).
 
 - **A closure bound's result taken from the closure**: done in charmc (D-3031, `comptime F: fn(&mut T) _`); phase B
-  after the next seed moves `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` to it and drops the written types
-  at their callers (D-3031 lists the sites).
+  done (lane `phaseb-std-sites`): `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` use it and their callers
+  dropped the written types.
 
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
@@ -524,10 +524,6 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 
 ## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
 
-- **`io.Writer.println` / `print` (phase B of lane `method-macros-b`, S, after the seed refresh on its master
-  commit):** the compiler side (interface method macros, D-3062) landed in phase A; the seed rejects an interface's
-  `comptime self` (C005), so std waits.  Then `uv run python tools/codemods/method_macros_println.py --all --write`
-  over examples, tests and std (138 / 1,694 / 82 sites; charmc 0), replacing `Writer.print(self, s)` by the macro.
 - **Completion of interface method macros** (D-3062): `s.` on a value offers its own methods only; the LSP index
   has no satisfaction relation, so `s.println` from `io.Writer` is not offered (M: an index of interface macros and a
   structural check in `member_items`).
@@ -545,5 +541,18 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
   (S; the coercion of a code argument in `calls.check_args`).
 - **`out.println(\\multi {}` / `\\line)`**: a multi-line `\\` string is not taken for a format (`io.line_call` tests
   the first character for `"`); read the literal's kind through `as_lit()` once `meta` exposes it (S).
+- **Default arguments, phase B in std** (lane `phaseb-std-sites`): done for `base64.encode` / `decode` (alphabet) and `wire.encode` /
+  `decode` / `read` (`cx`); `open_with`, `decompress_with` and the private `rsa` / `aes` helpers stay (not a constant default).
+  charmc's IR builder (`fb.binop(op, l, r, "")`) is lane `11ab`.
 - **Default arguments** (lane `default-args`, M): D-3061's design (parser `Param.default`, `check_args` filling the
   suffix from the field-default evaluator, formatter, signature help, by-example 04-functions).
+
+## Units: units-3 ergonomics review leftovers (lane units-3, 2026-11-15; decision unit-rounding-conversions)
+
+- Fixed in lane units-5: a unit printed by its full path (`std.units.Seconds`); diagnostics print the last name
+  unless it is ambiguous, and a derived unit by the alias of the module being checked (D-3111 units-5 amendment).
+- Fixed in lane units-4: `x.to_ceil(U)` added; `to_round(i64)` names the method called; the T058 help spells the
+  second method with its `?`; `std.units` has `Nanos` / `Micros` / `Millis` over `i64` with a rounding test; the
+  spec's units text is split into sub-headings, by-example 15 shows negative floor / round / ceil.  `T.unit` and
+  `{:?}` drop module paths (diagnostics too since lane units-5).
+- C008 "not known when this call is checked" could name the callee's disqualifying signature shape (`x: T`, result `T`, `!T`) instead of listing all of them; needs the callee at the argument check (ergonomics review of comptime-lazy-instances; size S).

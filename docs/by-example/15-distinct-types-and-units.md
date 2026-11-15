@@ -13,6 +13,7 @@ const Seconds = distinct(.additive) f64
 
 const Speed = Meters / Seconds  // a unit of measure: the product of two units
 const Millis = distinct(.additive, .scale = Seconds / 1000) i64  // 1 Millis is Seconds / 1000
+const Micros = distinct(.additive, .scale = Millis / 1000) i64
 const Kilometers = distinct(.additive, .scale = Meters * 1000) f64
 const Hours = distinct(.additive, .scale = Seconds * 3600) f64
 
@@ -29,21 +30,31 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let id: UserId = 7  // a literal coerces
     let other = UserId.from(8)
-    io.println(&mut out, "ids equal: {}, raw {}", id == other, other.raw())?
+    out.println("ids equal: {}, raw {}", id == other, other.raw())?
 
     var names = Map(UserId, []u8).init(env.allocator())  // distinct types hash and compare
     defer names.deinit()
     _ = names.insert(id, "ada")?
-    if names.get(&id) is Some(name) { io.println(&mut out, "user {}: {}", id.raw(), *name)? }
+    if names.get(&id) is Some(name) { out.println("user {}: {}", id.raw(), *name)? }
 
     let d = total(&[Meters.from(100.0), Meters.from(50.0)]) * 2.0
     let v = speed(d, Seconds.from(60.0))
     let back: Meters = v * Seconds.from(60.0)  // Meters/Seconds * Seconds is Meters
-    io.println(&mut out, "distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
+    out.println("distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
+    out.println("debug {:?}, unit {:u}", v, v)?  // `{:?}` adds the unit, `{:u}` is the unit alone
     let lap = Millis.from(1500)
-    io.println(&mut out, "lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
+    out.println("lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
     let kmh = Kilometers.from(90.0) / Hours.from(1.0)  // Kilometers/Hours
-    io.println(&mut out, "90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
+    out.println("90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
+    let g: f64 in m/s^2 = 9.81  // SI symbols: std.units' units, nothing to declare
+    let fall: f64 in s = 2.0
+    let drop: f64 in m = g * fall * fall / 2.0
+    out.println("falls {:?} in {:?}", drop, fall)?
+    let t = Seconds.from(1.2346)
+    if t.to_round(Millis) is Some(ms) { out.println("{} s is {} ms", t, ms)? }  // ?Millis: NaN has none
+    let early = Micros.from(-1500)
+    let (lo, near, hi) = (early.to_floor(Millis), early.to_round(Millis), early.to_ceil(Millis))
+    out.println("{:?}: floor {}, round {}, ceil {}", early, lo, near, hi)?
     // `speed(Seconds.from(1.0), d)` would not compile: the units are swapped.
     Ok()
 }
@@ -54,8 +65,12 @@ $ charmi run 15-distinct-types-and-units.charmi
 ids equal: false, raw 8
 user 7: ada
 distance 300.0 m, speed 5.0 m/s, ratio 1.0
+debug 5.0 Speed, unit Speed
 lap speed 200.0 m/s
 90 km/h is 25.0 m/s
+falls 19.62 m in 2.0 s
+1.2346 s is 1235 ms
+-1500 Micros: floor -2, round -2, ceil -1
 ```
 
 - A plain `distinct u32` has comparison and hashing only, so it works as a `Map` key.
@@ -64,12 +79,19 @@ lap speed 200.0 m/s
   the base: `back / d` is a plain `f64`. A wrong formula names both units and the factor between them: "expected
   `Meters/Seconds^2`, found `Meters/Seconds`", help "`Meters/Seconds` is `Meters/Seconds^2` times `Seconds`: check
   the formula". Messages print a product by its factors, in the order the units are declared, not by an alias
-  (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types: no new syntax
-  beyond `*` and `/` in a type.
+  (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types (and `f64 in m/s`
+  below is F#'s spelling without declaring `m` and `s`).
+- `f64 in m/s^2` spells a unit with SI symbols: `m`, `s`, `kg`, `N`, `Hz`, `km`, `ms`, ... name the units of
+  `std.units`, with no declaration or import, and the symbols exist only after `in` (a variable `m` is
+  untouched). Before: `const Meters = distinct(.additive) f64`, `const Seconds = ...`, `const Accel = Meters /
+  (Seconds * Seconds)`, then `let g: Accel`; after: `let g: f64 in m/s^2`. It is the same type as
+  `std.units.Meters / (std.units.Seconds * std.units.Seconds)`, and this file's messages and `{:?}` print it as
+  written (`19.62 m`). `i64 in ms` is whole milliseconds; `f64 in kg*m/s^2` and `f64 in N` are one type.
 - `.scale = Seconds / 1000` declares a unit as a multiple of another, and `x.to(U)` converts: `lap.to(Seconds)`
   turns `i64` milliseconds into `f64` seconds, and `(km / h).to(Meters / Seconds)` converts factor by factor. A
   conversion that could lose something (a float unit into an integer one, `Micros` into `Millis`) does not compile;
-  its help shows the explicit line, e.g. `Millis.from(i64.try_from(float.round(x.raw() * 1000.0))?)`.
+  say how instead: `x.to_round(Millis)` (nearest), `x.to_floor(Millis)` (down) or `x.checked_to(Millis)` (`None`
+  unless exact). The result is `?Millis` where a value may not fit (a float may be NaN), else `Millis`.
 - `{}` prints a unit value as its number (`d`, not `d.raw()`), like F#'s `printf`: write the unit in the format
   text.
 - `distinct(.all) i64` has every operator.

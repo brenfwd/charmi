@@ -87,6 +87,19 @@ const Inferred = struct {
     closure: ?ast.NodeId,
 }
 
+/// `params[j]` is a source of a left-out type parameter of the call.
+fn gives_left_out(ck: &Checker, params: []ast.NodeId, j: usize, inferred: []Inferred) Abort!bool {
+    var srcs = List(ct_for.Source).init(ck.alloc)
+    defer srcs.deinit()
+    for inf in inferred {
+        ct_for.sources_of(ck, params, inf.param, &mut srcs)?
+        for src in srcs.as_slice() {
+            if src.param == j { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
 fn inferred_at(xs: []Inferred, i: usize) ?Inferred {
     for x in xs {
         if x.param == i { return Some(x) }
@@ -341,7 +354,9 @@ fn bound_closure_arg(
     defer srcs.deinit()
     ct_for.sources_of(ck, params, i, &mut srcs)?
     for src in srcs.as_slice() {
-        if src.shape != ct_for.Shape.Whole or src.applied.is_some() { continue }
+        if src.shape != ct_for.Shape.Whole or src.applied.is_some() or src.elem.is_some() {
+            continue
+        }
         let a = (*(argmap.get(src.param) ?? continue)) ?? continue
         if is_closure_literal(ck, a) { return Ok(Some(a)) }
     }
@@ -498,6 +513,7 @@ fn infer_type_arg(
             return Ok(None)  // a type where a value goes: a forgotten argument, T002
         }
         if core.is_err(t) {
+            if q.is_comptime { note_failed_source(ck, sym, params, n_pre, mark)? }
             failed = true
             continue
         }
@@ -638,13 +654,40 @@ fn literal_derived(ck: &Checker, a: ast.NodeId) Abort!bool {
 /// `T` from an argument of type `t` for the source parameter `src`: through its shape, then, when the parameter's type
 /// applies a type constructor to `T`, out of the call that made that type.  None when `t` has not that form.
 fn from_source(ck: &mut Checker, sym: ids.SymId, t: TypeId, src: ct_for.Source) Abort!?TypeId {
-    let inner = match from_shape(ck, t, src) {
+    let viewed = match from_shape(ck, t, src) {
         Some(x) => x,
         None => return Ok(None),
+    }
+    let inner = match src.elem {
+        Some(k) => match ck.ts.kind(viewed) {
+            Ty.Tuple(es) => if k < es.len {
+                entry_type(ck, ck.ts.elem(es, k))?
+            } else {
+                return Ok(None)
+            },
+            _ => return Ok(None),
+        },
+        None => viewed,
     }
     match src.applied {
         Some(ap) => applied_type(ck, sym, inner, ap),
         None => Ok(Some(inner)),
+    }
+}
+
+/// The type a table entry's element `t` gives (`[](K, V)` given `&[("a", "x")]`): a string literal's `&[N]u8` is
+/// `[]u8`, so `V` is not `&[1]u8` when every value has one byte (staticmap-infer).
+fn entry_type(ck: &mut Checker, t: TypeId) Abort!TypeId {
+    match ck.ts.kind(t) {
+        Ty.Ref(r) => if r.mut_ {
+            Ok(t)
+        } else {
+            match ck.ts.kind(r.to) {
+                Ty.Array(arr) => ck.ts.slice(arr.elem, false),
+                _ => Ok(t),
+            }
+        },
+        _ => Ok(t),
     }
 }
 
@@ -788,6 +831,42 @@ fn from_shape(ck: &Checker, t: TypeId, src: ct_for.Source) ?TypeId {
 }
 
 /// "pass `T` explicitly as argument N" (the comptime parameter `params[i]` after `n_pre` receiver parameters).
+/// The errors checking a comptime source argument reported (since `mark`) say that the left-out types were to come
+/// from it: "the types are inferred from this argument; or write them first: `static_map(K, V, ..)`" (staticmap-infer).
+/// Not for a run-time argument: its error is about its own expression (`println("{}", a + b)`).
+fn note_failed_source(
+    ck: &mut Checker,
+    sym: ids.SymId,
+    params: []ast.NodeId,
+    n_pre: usize,
+    mark: u32,
+) Abort!void {
+    if ck.ds.len() == mark { return Ok() }
+    let callee = match ck.res.sym(sym) {
+        Some(x) => x.name,
+        None => return Ok(),
+    }
+    say(ck, "the types are inferred from this argument; or write them first: `")?
+    say_text(ck, callee)?
+    say(ck, "(")?
+    var k = n_pre
+    while k < params.len {
+        if ct_for.is_omittable_type_param(ck, params, k) {
+            say_param_name(ck, params, k)?
+            say(ck, ", ")?
+        }
+        k = k +% 1
+    }
+    say(ck, "..)`")?
+    let note = take(ck)?
+    var k = mark
+    while k < ck.ds.len() {
+        ck.ds.add_note(ck.ds.item(k), note)?
+        k = k +% 1
+    }
+    Ok()
+}
+
 fn say_pass_explicitly(ck: &mut Checker, params: []ast.NodeId, i: usize, n_pre: usize) Abort!void {
     let p = param_at(ck, *params.get(i)?)?
     let name = state.sym_text(ck, p.name)?
@@ -1518,6 +1597,12 @@ fn call_in(
         }
         if not p.is_comptime {
             runtime.push(a)?
+            i = i +% 1
+            continue
+        }
+        if not ok and gives_left_out(ck, params.as_slice(), i, inferred.as_slice())? {
+            // a comptime source of a left-out type that failed (`entries: [](K, V)`): its type names that type, and
+            // the argument's errors are reported
             i = i +% 1
             continue
         }

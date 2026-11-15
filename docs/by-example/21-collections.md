@@ -9,11 +9,14 @@ import std.collections.List
 import std.collections.Map
 import std.collections.Set
 import std.collections.StaticMap
+import std.collections.static_map
 import std.io
 import std.str.Str
 
 // Built at compile time into static data: no allocator, no `deinit`.
 const PORTS = StaticMap([]u8, u16).init(&[("http", 80), ("https", 443), ("ssh", 22)])
+// `K` and `V` from the entries: a `StaticMap([]u8, []u8)`.
+const MIME = static_map(&[("html", "text/html"), ("css", "text/css")])
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -24,15 +27,14 @@ pub fn main(env: Env) !void {
     defer xs.deinit()
     xs.extend_from_slice(&[30u32, 10, 20])?
     xs.sort()?
-    io.println(
-        &mut out,
+    out.println(
         "list: {} items, first {}, has 20 at {}",
         xs.len(),
         *(xs.first() ?? &0),
         xs.position(fn (x: &u32) bool { *x == 20 }) ?? 99,
     )?
     let n = xs.pop() ?? 0
-    io.println(&mut out, "popped {}, now {}", n, xs.len())?
+    out.println("popped {}, now {}", n, xs.len())?
 
     var counts = Map(Str, u32).init(alloc)
     defer counts.deinit()
@@ -42,26 +44,26 @@ pub fn main(env: Env) !void {
         *c = *c +% 1
     }
     let key: Str = "a"
-    io.println(&mut out, "map: {} keys, a = {}", counts.len(), *(counts.get(&key) ?? &0))?
+    out.println("map: {} keys, a = {}", counts.len(), *(counts.get(&key) ?? &0))?
     _ = counts.remove(&key)
-    io.println(&mut out, "after remove: has a = {}", counts.get(&key).is_some())?
+    out.println("after remove: has a = {}", counts.get(&key).is_some())?
 
     var seen = Set(u32).init(alloc)
     defer seen.deinit()
     for x in [3u32, 1, 3, 2, 1] { _ = seen.insert(x)? }
-    io.println(&mut out, "set: {} distinct, has 2 = {}", seen.len(), seen.contains(&2))?
+    out.println("set: {} distinct, has 2 = {}", seen.len(), seen.contains(&2))?
 
     var q = Deque(u32).init(alloc)
     defer q.deinit()
     q.push_back(1)?
     q.push_front(0)?
-    io.println(&mut out, "deque front {}", q.pop_front() ?? 99)?
+    out.println("deque front {}", q.pop_front() ?? 99)?
 
-    io.println(
-        &mut out,
-        "static: https = {}, has ftp = {}",
+    out.println(
+        "static: https = {}, has ftp = {}, css is {}",
         PORTS.get("https") ?? 0,
         PORTS.contains("ftp"),
+        MIME.get("css") ?? "?",
     )?
     Ok()
 }
@@ -75,7 +77,7 @@ map: 3 keys, a = 3
 after remove: has a = false
 set: 3 distinct, has 2 = true
 deque front 0
-static: https = 443, has ftp = false
+static: https = 443, has ftp = false, css is text/css
 ```
 
 - `push`, `insert` and `entry` can fail with `AllocError`, so they take `?`.
@@ -85,6 +87,8 @@ static: https = 443, has ftp = false
   not keys.
 - Iterate with `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()`.
 - `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error.
+  `static_map(&[..])` takes `K` and `V` from the entries: a string literal is `[]u8`, an integer literal `i32` unless
+  suffixed (`80u16`); `static_map([]u8, u16, &[("http", 80)])` names them.
   It takes keys by value (`PORTS.get("https")`), since its entries are static data.
 
 Previous: [Allocators, Box and Shared](20-allocators.md) | [Index](README.md) | Next: [Interfaces and dyn](22-interfaces-and-dyn.md)

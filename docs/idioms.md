@@ -864,8 +864,8 @@ or a record type made only so that `sort()` finds a `less`.
 `sort_by` for a plain comparison.  The closures' parameter types are inferred:
 
 ```charmi
-recs.sort_by_key(u32, fn (r) { r.id })?                      // stable
-names.sort_by_key((usize, []u8), fn (n) { (n.len, *n) })?   // by length, then bytes
+recs.sort_by_key(fn (r) { r.id })?                // stable
+names.sort_by_key(fn (n) { (n.len, *n) })?        // by length, then bytes
 ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highest score first
 ids.sort_unstable_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
 ```
@@ -889,9 +889,9 @@ while i < xs.len() {
 
 After: `xs.sort_unstable_by_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
 
-A closure that captures state cannot be passed to `sort_by` or `sort_by_key` (their parameters are plain `fn`s,
-T027 names the capture); pass the state as the context instead, through a context type with an infallible accessor
-(`scores.of(i)`), so the closure stays one comparison.
+A closure passed to `sort_by` or `sort_by_key` may capture (`xs.sort_by(fn |by| (a, b) { a.size > by })?`, D-3031); when the
+comparison reads a table of other state, `sort_by_ctx` with a context type and an infallible accessor (`scores.of(i)`)
+keeps the closure one comparison.
 
 ### I6. Composite keys: a tuple, a small struct or an enum
 
@@ -922,7 +922,7 @@ struct; C011 says so otherwise): order the fields widest first, or use a tuple. 
 sema/coerce.charmi:240-256 is fourteen calls for one message); `push_u64`/`put_int`/`write_num` helpers (29 in
 charmc) that format numbers by hand.
 
-*Write:* `io.println(&mut out, "..", a, b)?` to print a line (D-1824), `fmt("..", a, b).append_to(&mut s)?` into a `String`, `.append_to_bytes(&mut out)?` into a `List(u8)`, or
+*Write:* `out.println("..", a, b)?` to print a line (D-1824; `io.println(&mut w, ..)` for any writer), `fmt("..", a, b).append_to(&mut s)?` into a `String`, `.append_to_bytes(&mut out)?` into a `List(u8)`, or
 `.write_to(w)?` into a `dyn io.Writer`.  A width known only at run time is `{:>w$}` with a `usize` named `w` in
 scope (`fmt("{:<col$}|{}", key, val)`), so columns need no padding loop.  A type
 that appears in messages gets a small view with a `format` method, returned by a method of the owner:
@@ -1408,7 +1408,7 @@ only for loop indexes and the parameters of tiny closures.
 | I2 | `for i in a..b` | |
 | I3 | `loop { let x = w.pop() ?? break }` | |
 | I4 | std bulk operations; deterministic order | |
-| I5 | `sort_by_key`, `sort_by_ctx` | std #10 capturing closures in `sort_by` / `sort_by_key` (D-1782) |
+| I5 | `sort_by_key`, `sort_by_ctx` | |
 | I6 | tuple / struct / enum keys | |
 | S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C011` span (D-1827); `out.println` method |
 | S2 | `b'x'` / `'x'`, never numeric codes | |
