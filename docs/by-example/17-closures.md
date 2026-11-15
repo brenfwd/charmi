@@ -71,6 +71,8 @@ add5: 7
 - A closure without captures is an ordinary `fn` value and can be stored or returned.
 - A function returns a capturing closure with the result type `impl fn(i32) i32`: the caller gets the closure's own
   type, callable as `fn(i32) i32` (linear if it captured a linear value), and the closure leaves its types out.
+  It is not a `fn` value: `let f: fn(i32) i32 = make_adder(5)` is an error; `let f = make_adder(5)` keeps its type.
+  A returned closure cannot borrow the function's locals (`fn |&mut count|` is B004): capture values.
 - `sort_by` takes a comparison, `find` and `position` take a predicate.
 
 Previous: [Generics and comptime](16-generics-and-comptime.md) | [Index](README.md) | Next: [Linear types and defer](18-linear-types-and-defer.md)
