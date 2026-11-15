@@ -3400,7 +3400,12 @@ pub fn libcrypto_names(env: &Env, arch: []u8, libc: []u8, out: &mut staticlink.S
 
 /// `[build] link_args` (plus any `[targets."TRIPLE"].link_args`) of the program's
 /// charmi.toml and its dependencies', then the `--link-arg` flags (D-337, D-424), as NUL words.
-pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+pub fn link_args_of(
+    res: &Result,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    out: &mut List(u8),
+) Abort!void {
     package_link_args_for(res, opts.target, ds, out)?
     for a in opts.link_args { word(out, a)? }
     Ok()
@@ -3408,15 +3413,39 @@ pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut Li
 
 /// The link arguments charmi.toml files give: the root's, then the
 /// dependencies' (a self-contained `-L` / `-l` / `-Wl,` flag once).
-pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+pub fn package_link_args_of(res: &Result, ds: &mut Diagnostics, out: &mut List(u8)) Abort!void {
     package_link_args_for(res, None, ds, out)
+}
+
+/// D004 for a dependency's `[build] link_args` entry `arg` that the policy
+/// (`project.dependency_link_arg_allowed`, D-3001) refuses.
+fn refuse_dependency_link_arg(ds: &mut Diagnostics, m: &project.Manifest, arg: Text) Abort!void {
+    var name = List(u8).init(ds.alloc())
+    defer name.deinit()
+    put(&mut name, ds.get_text(m.name ?? diagnostics.EMPTY))?
+    var flag = List(u8).init(ds.alloc())
+    defer flag.deinit()
+    put(&mut flag, ds.get_text(arg))?
+    let mk = ds.mark()
+    ds.push("dependency `")?
+    ds.push(name.as_slice())?
+    ds.push("` passes the linker `")?
+    ds.push(flag.as_slice())?
+    ds.push("`, which a dependency's `[build] link_args` may not")?
+    let msg = ds.since(mk)
+    let id = ds.error("D004", msg, None, diagnostics.EMPTY)?
+    let h = ds.text(
+        "a dependency may pass `-lNAME`, `-LDIR`, `-Wl,-rpath,DIR` and `-Wl,` `--as-needed`, `--no-as-needed`, `--start-group`, `--end-group`, `--push-state`, `--pop-state`, `-Bstatic`, `-Bdynamic`, `-z,now`, `-z,relro`, `-z,noexecstack`; put any other flag in your own `[build] link_args` or pass `--link-arg`",
+    )?
+    ds.set_help(id, h)
+    Err(Abort.CompileError)
 }
 
 /// Same as `package_link_args_of`, also applying `[targets."TRIPLE"]` overrides.
 pub fn package_link_args_for(
     res: &Result,
     target_triple: ?[]u8,
-    ds: &Diagnostics,
+    ds: &mut Diagnostics,
     out: &mut List(u8),
 ) Abort!void {
     if res.pkg_link_cached { return put(out, res.pkg_link_args.as_slice()) }
@@ -3439,6 +3468,9 @@ pub fn package_link_args_for(
         let m = sp.manifests.get(mi as usize) ?? continue
         for t in m.link_args.as_slice() {
             let a = ds.get_text(t)
+            if not project.dependency_link_arg_allowed(a) {
+                return refuse_dependency_link_arg(ds, m, t)
+            }
             let flag = mem.starts_with(u8, a, "-L") or
                 mem.starts_with(u8, a, "-l") or
                 mem.starts_with(u8, a, "-Wl,")
@@ -5057,13 +5089,36 @@ fn link_failed(
     text: []u8,
     triple: ?[]u8,
 ) Abort!u32 {
+    // A link that cannot find the placeholder of a C fact (`uses_c_facts`) is
+    // D013, not D002: the program reached the unresolved `errno` or
+    // `addchdir` function, so the target's headers were never found (T34).
+    let facts = contains(text, ERRNO_UNRESOLVED) or contains(text, SPAWN_CHDIR_UNRESOLVED)
     let m = ds.mark()
-    ds.push("linking failed (exit status ")?
-    if code < 0 { ds.push("-")? }
-    ds.push_u64(u64.try_from(if code < 0 { 0 -% code } else { code }) ?? 0)?
-    ds.push(")")?
+    if facts {
+        if triple is Some(t) {
+            ds.push("the C headers of target `")?
+            ds.push(t)?
+            ds.push("`")?
+        } else {
+            ds.push("the C headers of the host")?
+        }
+        ds.push(
+            " cannot be found, and this program needs them (`errno`, `posix_spawn`'s `addchdir`)",
+        )?
+    } else {
+        ds.push("linking failed (exit status ")?
+        if code < 0 { ds.push("-")? }
+        ds.push_u64(u64.try_from(if code < 0 { 0 -% code } else { code }) ?? 0)?
+        ds.push(")")?
+    }
     let msg = ds.since(m)
-    let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    let id = ds.error(if facts { "D013" } else { "D002" }, msg, None, diagnostics.EMPTY)?
+    if facts {
+        let h = ds.text(
+            "install `zig` (its `zig cc` ships the target's headers), or point `$CC` at a clang with that target's sysroot (`CC=\"clang --sysroot=DIR\"`), or, for a Linux target, build with `--static` (LLVM-libc)",
+        )?
+        ds.set_help(id, h)
+    }
     command_note(ds, id, cmd)?
     // `.strip()` leaves text: the note shows it `.rstrip()`ped.
     var e = text.len
