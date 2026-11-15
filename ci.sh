@@ -178,7 +178,7 @@ done
 # a skipped stage would have caught is found there, after landing.
 # `--smoke` (D-1480): the quick tier plus fmt --check, charmc's dump and tools
 # goldens, the VS Code tests and the lane's own tests (GATE_TESTS="tests.unit.test_x
-# NAME ...": unittest names, and corpus names for run_tests.py -k); with
+# NAME std.x ...": `./x test` targets, split per runner); with
 # --affected, each only when the change can affect it.  It is gate.sh smoke's
 # tier.  `--only=STAGE,...` (master-ci's bisect) runs just those stages.
 affected_stages=""
@@ -472,19 +472,12 @@ fmt_check() {
     "$CHARMC" fmt --check $FMT_TREES
 }
 
-# lane_tests: GATE_TESTS's unittest names (tests.*) with unittest, the others
-# as corpus names (tests/run_tests.py -k NAME, every flag set of the quick tier).
+# lane_tests: GATE_TESTS with `./x test`'s splitter (tools/xcli/build.py split_test_targets): charmc in-file test
+# files, std modules, unittest modules and corpus names (tests/run_tests.py -k NAME) each with their runner, against
+# the gate's $CHARMC; a target that selects no test fails the stage.
 lane_tests() {
-    units=""; ks=""
-    for t in $GATE_TESTS; do
-        case $t in tests.*) units="$units $t" ;; *) ks="$ks -k $t" ;; esac
-    done
-    rc=0
     # shellcheck disable=SC2086
-    [ -z "$units" ] || uv run --group bindgen python -m unittest $units || rc=1
-    # shellcheck disable=SC2086
-    [ -z "$ks" ] || uv run --group bindgen python tests/run_tests.py $ks || rc=1
-    return $rc
+    ./x test $GATE_TESTS
 }
 
 stages=""

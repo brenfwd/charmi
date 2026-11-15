@@ -15,10 +15,10 @@ from xcli import run as xrun  # noqa: E402
 
 
 def route(*argv: str) -> str:
-    routed = build.corpus_filter_arguments(list(argv))
-    arguments = build.unittest_arguments(routed)
-    unittest_mode = arguments is not None and build.names_a_module(arguments)
-    return build.dry_run_line(arguments or [], routed, unittest_mode)
+    """The dry-run lines of `./x test ARGV`, one per runner."""
+    return "\n".join(build.test_group_plan(kind, args)[0] for kind, args in build.split_test_targets(list(argv)).items())
+
+NO_CORPUS = "no_corpus_xyzzy"  # a -k pattern no corpus test name contains
 
 
 class FmtRoutingTests(unittest.TestCase):
@@ -52,34 +52,46 @@ class TestRoutingTests(unittest.TestCase):
 
     def test_corpus_filters_go_to_run_tests(self):
         self.assertEqual(route("-k", "foo"), "run_tests -k foo")
-        self.assertEqual(route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
-        self.assertEqual(route("-v"), "run_tests -v")
-        self.assertEqual(route("test_a.b"), "run_tests test_a.b")
+        self.assertEqual(route("tests.unit.test_x", "tests/run/hello.charmi"),
+                         "unittest tests.unit.test_x\nrun_tests -k run/hello.charmi")
+        self.assertEqual(route("-j", "4", "abi_spilled"), "run_tests -j 4 -k abi_spilled")
+
+    def test_a_dotted_test_name_that_is_no_module_is_an_error(self):
+        with self.assertRaisesRegex(build.TestModuleError, "not a unittest module: test_a.b"):
+            route("test_a.b")
 
     def test_several_values_after_one_k_are_all_filters(self):
-        self.assertEqual(build.corpus_filter_arguments(["-k", "reject/n001_is_name", "reject/l001_", "reject/shared_not"]),
-                         ["-k", "reject/n001_is_name", "-k", "reject/l001_", "-k", "reject/shared_not"])
         self.assertEqual(route("-k", "reject/a", "reject/b"), "run_tests -k reject/a -k reject/b")
 
     def test_k_values_stop_at_flags_and_test_modules(self):
-        self.assertEqual(build.corpus_filter_arguments(["-k", "a", "-v", "+b"]), ["-k", "a", "-v", "+b"])
-        self.assertEqual(build.corpus_filter_arguments(["-k", "a", "tests.unit.test_x"]), ["-k", "a", "tests.unit.test_x"])
+        self.assertEqual(route("-k", "abi_spilled", "-v", "tests.unit.test_x"),
+                         "unittest -v tests.unit.test_x\nrun_tests -k abi_spilled")
 
     def test_a_k_value_that_looks_like_a_module_is_still_a_filter(self):
         self.assertEqual(route("-k", "tests.foo"), "run_tests -k tests.foo")
 
+    def test_a_k_pattern_goes_to_each_runner_it_selects_tests_of(self):
+        # a test method of the named module: unittest; a corpus test's name: the corpus; neither: unittest, as a
+        # module is named (it may generate its tests at load time)
+        self.assertEqual(route("tests.unit.test_xcli_build", "-k", "dotted_test_name", "-k", "abi_spilled",
+                               "-k", NO_CORPUS, "-k", "*Routing*dotted*"),
+                         f"unittest tests.unit.test_xcli_build -k 'dotted_test_name' -k '{NO_CORPUS}' -k '*Routing*dotted*'\n"
+                         "run_tests -k abi_spilled")
+        self.assertEqual(route("tests.unit.test_xcli_build", "-k", "corpus_filters"),
+                         "unittest tests.unit.test_xcli_build -k 'corpus_filters'")
+
     def test_bare_corpus_names_become_repeatable_k_filters(self):
         self.assertEqual(route("abi_spilled_aggregate_args"), "run_tests -k abi_spilled_aggregate_args")
-        self.assertEqual(route("-v", "abi_spilled", "alias_before_struct"),
-                         "run_tests -v -k abi_spilled -k alias_before_struct")
+        self.assertEqual(route("--variants", "-O0", "abi_spilled", "alias_before_struct"),
+                         "run_tests --variants -O0 -k abi_spilled -k alias_before_struct")
 
     def test_modules_and_corpus_names_split_into_groups(self):
         self.assertEqual(build.split_test_targets(["test_xcli_nav", "abi_spilled"]),
-                         {"unittest": ["test_xcli_nav"], "corpus": ["abi_spilled"]})
+                         {"unittest": ["test_xcli_nav"], "corpus": ["-k", "abi_spilled"]})
 
-    def test_an_unknown_name_is_left_alone(self):
-        self.assertEqual(build.corpus_filter_arguments(["no_such_test_anywhere", "-k", "abi_spilled"]),
-                         ["no_such_test_anywhere", "-k", "abi_spilled"])
+    def test_corpus_targets_that_match_no_test_are_named(self):
+        groups = build.split_test_targets([NO_CORPUS, "-k", "abi_spilled", "-k", "-k"])
+        self.assertEqual(build.unmatched_targets(groups), [f"-k {NO_CORPUS}", "-k -k"])
 
     def test_a_missing_or_ambiguous_bare_name_exits_2(self):
         with self.assertRaisesRegex(build.TestModuleError, "no module tests/.*/test_no_such_module_anywhere.py"):
@@ -142,12 +154,46 @@ class MixedTargetsTests(unittest.TestCase):
         self.assertEqual(build.split_test_targets(["std.str", "tests.unit.test_a", "charmc/src/x.charmi",
                                                    "tests.lsp.test_b", "-v", "alias_before_struct", "std/list.charmi"]),
                          {"std": ["std.str", "std/list.charmi"], "unittest": ["tests.unit.test_a", "tests.lsp.test_b", "-v"],
-                          "charmc": ["charmc/src/x.charmi"], "corpus": ["alias_before_struct"]})
+                          "charmc": ["charmc/src/x.charmi"], "corpus": ["-k", "alias_before_struct"]})
 
     def test_k_goes_to_unittest_with_modules_and_to_the_corpus_without(self):
-        self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "foo", "bar"]),
-                         {"unittest": ["tests.unit.test_a", "-k", "foo", "-k", "bar"]})
+        self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "foo", NO_CORPUS]),
+                         {"unittest": ["tests.unit.test_a", "-k", "foo", "-k", NO_CORPUS]})
         self.assertEqual(build.split_test_targets(["std.str", "-k", "foo"]), {"std": ["std.str"], "corpus": ["-k", "foo"]})
+
+    def test_a_lanes_gate_tests_split_per_runner(self):
+        # charmi-method-macros-b's GATE_TESTS: the corpus has iface_method_macro and method_macro tests, so both
+        # patterns are corpus filters, not unittest name filters that select nothing (unittest's "NO TESTS RAN")
+        corpus = ("run/iface_method_macro.charmi", "reject/method_macro_arity.charmi", "run/pipe_chain.charmi",
+                  "test/doc_examples.charmi")
+        with unittest.mock.patch.object(build, "corpus_test_names", return_value=corpus):
+            groups = build.split_test_targets(["-k", "iface_method_macro", "-k", "method_macro",
+                                               "tests.unit.test_by_example", "std.compress", "charmc/src/shards.charmi",
+                                               "pipe_", "examples"])
+            self.assertEqual(build.unmatched_targets(groups), [])
+        self.assertEqual(groups, {"unittest": ["tests.unit.test_by_example"], "std": ["std.compress"],
+                                  "charmc": ["charmc/src/shards.charmi"],
+                                  "corpus": ["-k", "pipe_", "-k", "examples", "-k", "iface_method_macro",
+                                             "-k", "method_macro"]})
+
+    def test_a_target_that_selects_no_test_fails_before_anything_runs(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), unittest.mock.patch.object(build.subprocess, "run") as run, \
+                unittest.mock.patch.object(build, "exec_or_report") as exec_:
+            self.assertEqual(build.cmd_test(["std.str", "std.llvm", "abi_spilled", NO_CORPUS]), 1)
+        self.assertEqual(err.getvalue().splitlines(), [f"x test: FAILED: no test matched -k {NO_CORPUS}, std.llvm"])
+        run.assert_not_called()
+        exec_.assert_not_called()
+
+    def test_a_unittest_group_that_ran_nothing_names_its_targets(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.object(build, "ensure_test_charmc"), \
+                unittest.mock.patch.dict(os.environ, {"CHARMC": "/fake/charmc"}), \
+                unittest.mock.patch.object(build.subprocess, "run", return_value=unittest.mock.Mock(returncode=5)):
+            self.assertEqual(build.cmd_test(["tests.unit.test_xcli_build", "-k", NO_CORPUS]), 5)
+        self.assertEqual(out.getvalue().splitlines(),
+                         [f"x test: no unittest test matched: tests.unit.test_xcli_build -k {NO_CORPUS}",
+                          "x test: unittest FAILED (no test matched)"])
 
     def test_dry_run_prints_one_line_per_group(self):
         out = io.StringIO()

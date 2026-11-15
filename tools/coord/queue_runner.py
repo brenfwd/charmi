@@ -341,6 +341,38 @@ def depends_on(worktree: str, entry: Entry, bounced: list[Entry]) -> Entry | Non
     return None
 
 
+UNMATCHED_PROBE = """
+import sys
+sys.path.insert(0, "tools")
+from xcli import build
+if hasattr(build, "unmatched_targets"):
+    print("\\n".join(build.unmatched_targets(build.split_test_targets(sys.argv[1:]))))
+"""
+
+
+def matched_tests(worktree: str, entry: Entry) -> list[str]:
+    """The lane's GATE_TESTS words without the targets that match no test in the merged tree (`./x test` fails on
+    those, and a typo in one lane must not turn the whole batch red); each dropped target is logged."""
+    words = entry.tests.split()
+    if not words:
+        return []
+    done = subprocess.run([sys.executable, "-I", "-c", UNMATCHED_PROBE, *words], cwd=worktree, capture_output=True,
+                          text=True, check=False, timeout=120)
+    unmatched = set(done.stdout.split("\n")) - {""} if done.returncode == 0 else set()
+    if not unmatched:
+        return words
+    log(f"NOTE {entry.lane}: GATE_TESTS target(s) matching no test, not run: {', '.join(sorted(unmatched))}")
+    kept, args = [], iter(words)
+    for word in args:
+        if word == "-k":
+            value = next(args, "")
+            if f"-k {value}" not in unmatched and value not in unmatched:
+                kept += ["-k", value]
+        elif word not in unmatched and f"-k {word}" not in unmatched:  # a bare corpus name is reported as -k NAME
+            kept.append(word)
+    return kept
+
+
 def merges_cleanly(worktree: str, base: str, ref: str) -> bool:
     return git(worktree, "merge-tree", "--write-tree", "--no-messages", base, ref).returncode == 0
 
@@ -427,7 +459,7 @@ def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[E
         log("BATCH " + " ".join(e.lane for e in remaining))
         set_gating(remaining)
         started = time.time()
-        tests = " ".join(dict.fromkeys(t for e in remaining for t in e.tests.split()))
+        tests = " ".join(dict.fromkeys(t for e in remaining for t in matched_tests(worktree, e)))
         ok, out = steps.cheap()
         stage, check = "preflight", steps.cheap
         if ok:

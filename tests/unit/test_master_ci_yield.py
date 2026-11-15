@@ -54,10 +54,12 @@ class QueueWaitingTest(unittest.TestCase):
         self.assertTrue(self.waiting())  # no verdict yet
         self.verdict(600)
         self.assertTrue(self.waiting())
+        self.verdict(3 * 3600)  # the queue's own full gates have checked what landed meanwhile
+        self.assertTrue(self.waiting())
 
     def test_an_old_verdict_ends_the_yield(self):
         self.add_lane()
-        self.verdict(3 * 3600)
+        self.verdict(7 * 3600)
         self.assertFalse(self.waiting())
 
 
