@@ -623,7 +623,7 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
   - `T060`: an unknown parameter attribute, both or a repeated one on one parameter, one on a `comptime` parameter, on
     an extern function (`@escapes`, and `@noescape` on a parameter that is not a pointer), on a closure's or a test's parameter (closures are always
     inferred), or on a function parameter whose type holds no reference ("`@noescape` applies to parameters that can
-    hold a reference; `n: u32` holds none"; a generic parameter `x: T` is exempt in instances where `T` holds none,
+    hold a reference; `n: u32` holds none"; a generic parameter `x: T` is exempt in instances where `T` holds none, as is a method's parameter in a struct a type constructor made (`Counter(u32)`),
     and an interface member's parameter whose type depends on `Self`), and on a C function pointer type.
   - On an **extern function's** pointer parameter (decisions D-1722): `fn write(fd: i32, @noescape buf: *u8, n: usize)
     isize` is a trusted promise that the C function does not keep the pointer after it returns.  Nothing checks it (the
