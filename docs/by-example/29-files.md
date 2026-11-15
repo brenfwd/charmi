@@ -21,19 +21,19 @@ pub fn main(env: Env) !void {
     opts.append = true
     var f = File.open_with(fs, "notes.txt", opts)?  // a `File` is linear: it must be closed
     defer f.close()  // closes it if a `?` below leaves early
-    io.println(&mut f, "gamma {}", 3)?  // a `File` is a writer like stdout
+    f.println("gamma {}", 3)?  // a `File` is a writer like stdout
     f.close()?  // close by hand to see the error; this disarms the `defer`
 
     var text = String.init(env.allocator())
     defer text.deinit()
     let n = fs.read_to_string("notes.txt", &mut text)?
-    io.println(&mut out, "read {} bytes, size {}", n, fs.stat("notes.txt")?.size())?
-    for line in text.lines() { io.println(&mut out, "> {}", line)? }
+    out.println("read {} bytes, size {}", n, fs.stat("notes.txt")?.size())?
+    for line in text.lines() { out.println("> {}", line)? }
 
     match File.open(fs, "missing.txt") {
         Ok(g) => g.close()?,
         Err(e) => if e.kind().is(ErrorKind.NotFound) {
-            io.println(&mut out, "missing.txt: not found")?
+            out.println("missing.txt: not found")?
         },
     }
     fs.remove_file("notes.txt")?

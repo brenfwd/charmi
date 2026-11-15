@@ -13,14 +13,14 @@ fn sign(x: i32) []u8 {
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    io.println(&mut out, "{} {}", sign(-4), sign(0))?
+    out.println("{} {}", sign(-4), sign(0))?
 
     var total: u32 = 0
     for i in 0u32..5 { total = total +% i }  // half-open range
-    io.println(&mut out, "sum 0..5 = {}", total)?
+    out.println("sum 0..5 = {}", total)?
 
     for (i, w) in ["a", "b", "c"].enumerate() { io.print(&mut out, "{}={} ", i, w)? }
-    io.println(&mut out, "")?
+    out.println("")?
 
     var n: u32 = 27
     var steps: u32 = 0
@@ -28,7 +28,7 @@ pub fn main(env: Env) !void {
         n = if n % 2 == 0 { n / 2 } else { n *% 3 +% 1 }
         steps = steps +% 1  // `steps += 1` is an error: the compiler cannot prove it never overflows
     }
-    io.println(&mut out, "collatz(27) takes {} steps", steps)?
+    out.println("collatz(27) takes {} steps", steps)?
 
     var i: u32 = 0
     let first = loop {  // only `loop` can `break` with a value
@@ -40,7 +40,7 @@ pub fn main(env: Env) !void {
         1 | 2 | 3 => "small",
         _ => "large",
     }
-    io.println(&mut out, "first square over 50: {}^2 ({})", first, size)?
+    out.println("first square over 50: {}^2 ({})", first, size)?
     Ok()
 }
 ```

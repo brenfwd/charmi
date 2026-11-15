@@ -1254,7 +1254,7 @@ import std.io
 
 pub fn main(env: Env) !void {
     defer env.finish()                                // consumes the linear Env at every exit
-    io.println(&mut env.stdout(), "Hello, {}!", "Charmi")
+    env.stdout().println("Hello, {}!", "Charmi")
 }
 ```
 

@@ -10,7 +10,7 @@ import std.io
 
 pub fn main(env: Env) !void {
     defer env.finish()
-    io.println(&mut env.stdout(), "Hello, {}!", "world")
+    env.stdout().println("Hello, {}!", "world")
 }
 ```
 
@@ -23,8 +23,10 @@ Hello, world!
 - `{}` is a placeholder for the next argument.
 - A trailing `?` after a call passes an error up to the caller; `??` gives a default when an option is `None`.
   Both appear on every page; [Options](10-options.md) and [Errors](11-errors.md) explain them.
-- `io.println` formats like `fmt` (see [Formatting](09-formatting.md)) and returns an `io.IoError!void`.
-  Here it is the last expression, so its result is `main`'s result.
+- `println` formats like `fmt` (see [Formatting](09-formatting.md)) and returns an `io.IoError!void`.
+  Here it is the last expression, so its result is `main`'s result. Later pages keep the console in a variable:
+  `var out = env.stdout()`, then `out.println("x = {}", x)?`; `out.print(..)` writes without the newline.
+  `io.println(&mut w, ..)` still exists and prints to any writer.
 - `main` may also be `pub fn main() i32` (the exit status) or `pub fn main() void` when it needs no I/O.
 - `charmi run FILE` builds and runs one file; a project uses `charmi new` (see [Getting started](../getting-started.md)).
 

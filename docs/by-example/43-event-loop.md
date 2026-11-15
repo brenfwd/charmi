@@ -33,14 +33,14 @@ pub fn main(env: Env) !void {
     defer waker.close()
 
     let n = poller.poll(8, &mut events, no_wait)?
-    io.println(&mut out, "nothing happened yet: {} events", n)?
+    out.println("nothing happened yet: {} events", n)?
 
     // A connection arriving makes the listener readable.
     var client = TcpStream.connect(net, listener.local_addr()?)?
     defer client.close()
     poller.poll(8, &mut events, Some(Duration.from_secs(5)))?  // a limit only so a bug cannot hang
     for ev in events.iter() {
-        io.println(&mut out, "token {}: readable {}", ev.token, ev.readable)?
+        out.println("token {}: readable {}", ev.token, ev.readable)?
     }
     var server = listener.accept()?
     defer server.close()
@@ -50,17 +50,17 @@ pub fn main(env: Env) !void {
     client.write_all("ping")?
     poller.poll(8, &mut events, Some(Duration.from_secs(5)))?
     for ev in events.iter() {
-        io.println(&mut out, "token {}: readable {}", ev.token, ev.readable)?
+        out.println("token {}: readable {}", ev.token, ev.readable)?
     }
     var buf: [16]u8 = [0u8] ** 16
     let got = server.read(&mut buf)?
-    io.println(&mut out, "read {}", buf.slice(0, got) ?? "")?
+    out.println("read {}", buf.slice(0, got) ?? "")?
 
     // A `Waker` interrupts a `poll` from another thread; here we only wake ourselves.
     waker.wake()?
     poller.poll(8, &mut events, Some(Duration.from_secs(5)))?
     for ev in events.iter() {
-        io.println(&mut out, "token {}: woken", ev.token)?
+        out.println("token {}: woken", ev.token)?
     }
     waker.reset()?  // level-triggered: it stays ready until reset
     Ok()

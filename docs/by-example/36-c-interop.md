@@ -29,12 +29,12 @@ fn c_len(s: []u8) usize {
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    io.println(&mut out, "strlen: {}", c_len("hello"))?
+    out.println("strlen: {}", c_len("hello"))?
     let d = unsafe { ldiv(1000, 7) }  // every call into C is `unsafe`
-    io.println(&mut out, "1000 / 7 = {} rest {}", d.quot, d.rem)?
+    out.println("1000 / 7 = {} rest {}", d.quot, d.rem)?
     var xs = [5i32, -2, 9, 0]
     unsafe { qsort(@bit_cast(*mut u8, xs.ptr), xs.len, i32.size, by_value) }
-    io.println(&mut out, "sorted by C: {} {} {} {}", xs[0], xs[1], xs[2], xs[3])?
+    out.println("sorted by C: {} {} {} {}", xs[0], xs[1], xs[2], xs[3])?
     Ok()
 }
 ```

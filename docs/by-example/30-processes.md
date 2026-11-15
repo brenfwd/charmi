@@ -13,25 +13,25 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
 
     let args = env.args()  // argument 0 is the program
-    io.println(&mut out, "{} arguments after the program", args.len() -% 1)?
+    out.println("{} arguments after the program", args.len() -% 1)?
     var i: usize = 1
     while args.get(i) is Some(a) {
-        io.println(&mut out, "  {}: {}", i, a)?
+        out.println("  {}: {}", i, a)?
         i = i +% 1
     }
 
     let level = env.vars().get("BY_EXAMPLE_LEVEL") ?? "info"  // an environment variable, or a default
-    io.println(&mut out, "level: {}", level)?
+    out.println("level: {}", level)?
 
     let argv: [3][]u8 = ["/bin/sh", "-c", "echo from the child; exit 3"]
     let cmd = process.Command.new(&argv)  // the child inherits stdout unless told otherwise
     let child = env.spawner().spawn(env.allocator(), &cmd)?
     match child.wait()? {  // `wait` consumes the linear `Child`
-        .Exited(code) => io.println(&mut out, "the child exited with {}", code)?,
-        .Signaled(sig) => io.println(&mut out, "the child was killed by signal {}", sig)?,
+        .Exited(code) => out.println("the child exited with {}", code)?,
+        .Signaled(sig) => out.println("the child was killed by signal {}", sig)?,
     }
     let d = Duration.from_millis(1500)
-    io.println(&mut out, "1.5 s is {} ns", d.as_nanos())?
+    out.println("1.5 s is {} ns", d.as_nanos())?
     Ok()
 }
 ```
