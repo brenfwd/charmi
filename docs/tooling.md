@@ -38,12 +38,35 @@ A rule (`std.syntax.Rule`) is:
 | Field | Meaning |
 |---|---|
 | `name` | its name in findings, `[fmt.rules]` and `// fmt-allow:`; kebab-case (`a-z`, `0-9`, `-`) |
-| `on` | the matcher: `.Call("std.heap.page")` (a call of that function; `heap.page()` after `import std.heap` matches), `.Method("unwrap")` (a method call by name on any receiver, not a module function), `.Literal(.Str)` (`.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`), `.Import("std.process")` (an import of the module or of something in it) |
+| `on` | the matcher (`std.syntax.Match`, below) |
 | `action` | `.Lint` (a warning), `.Forbid` (an error: `charmc fmt` exits 1, with or without `--check`), `.Rewrite` (the match is replaced) |
 | `message`, `help` | what the finding says, and how to fix it (`help` is optional) |
 | `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver, `$$` a `$`; a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
 | `args` | optional: match a call only with this many arguments |
 | `skip_tests` | optional: match nothing inside `test` blocks |
+
+The matchers (`on:`); a path is written in full, a type in full or by its last segment (`"Option"`, `"List"`):
+
+| Matcher | Matches |
+|---|---|
+| `.Call("std.heap.page")` | a call of that function (`heap.page()` after `import std.heap`; not when a parameter or local named `heap` hides the import) |
+| `.Method("unwrap")` | a method call by name on any receiver (not a module function) |
+| `.MethodOn("Option", "unwrap")` | a method call whose receiver the file declares of that type: a parameter or `let`/`var` with a type (`x: ?i32`, `l: List(u8)`), `let x = Some(..)` / `P { .. }`, `self.field` of the enclosing struct; a receiver whose type the file does not declare is not matched |
+| `.Literal(.Str)` | a literal of the kind (`.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`) |
+| `.Import("std.process")` | an import of the module or of something in it |
+| `.StructLit("Point")` | a struct literal of the type |
+| `.Field("len")` | a field read by name (`p.len`; not a method call, not a module path) |
+| `.MatchOn("Shape")` | a `match` whose arms name the type's variants (`Shape.Circle`; `Some`/`None` for `Option`, `Ok`/`Err` for `Result`) or whose scrutinee is declared of the type |
+| `.For(.Index)` | a `for` loop: `.Index` (`for i in 0..xs.len`), `.Range` (`a..b`), `.Each` (`for x in xs`), `.Any` |
+| `.Attr("inline")` | a declaration (function, constant, test, field, parameter, variant) with that `@` attribute |
+| `.Fn("main")` | a function declaration with the name |
+| `.InTest` | anything inside a `test` block |
+| `.All(&[..])`, `.Any(&[..])` | code every one / one of the matchers matches |
+| `.Not(&m)`, `.Inside(&m)` | code `m` does not match; code inside something `m` matches |
+
+For example `on: .All(&[.MethodOn("Option", "unwrap"), .Not(&.InTest), .Inside(&.Fn("main"))])`.  Put a
+narrow matcher first in `.All`: the rest are tried only where it matches.  A finding is reported at the method's
+name for `.Method`, `.MethodOn`, `.Field` (and an `.All` that starts with one), elsewhere at the code's start.
 
 The rules are read as constant data, not run: every field is a literal (a string, an integer, a bool, an enum
 shorthand) written in the `Rule { ... }` itself, so a plugin cannot do I/O and its result depends only on the
@@ -51,11 +74,13 @@ source.  A `const`, a helper function or `++` is not followed (each is an error 
 text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmc check tools/fmt/rules.charmi`
 type-checks it, and the editor completes `Rule` and its fields.
 
-Matching is syntactic: `.Call` sees through the file's imports (`import std.heap as h` then `h.page()`, or
-`import std.heap.page` then `page()`), and a name that is not imported matches only when written in full.
-`.Method` does not know types: it skips calls on an imported module but matches a call on a local value or a
-type of the same name (type-aware matchers are unit 2).  `.Literal` matches every literal of its kind, in tests too
-(add `skip_tests: true`).
+Matching works on one file at a time, without running the type checker: `.Call` sees through the file's imports
+(`import std.heap as h` then `h.page()`, or `import std.heap.page` then `page()`) and its local bindings (a
+parameter `heap` makes `heap.page()` a method call), and a name that is not imported matches only when written in
+full.  `.Method` does not know types: it skips calls on an imported module but matches any receiver; use
+`.MethodOn` to name the receiver's type, which counts only types the file declares (so it can miss, never match
+the wrong type).  `.Literal` matches every literal of its kind, in tests too (add `skip_tests: true` or
+`.Not(&.InTest)`).
 
 ### Using plugins
 
@@ -74,10 +99,29 @@ replacement for a rewrite), sorted by position; rewrites are applied and then fo
 `--check` shows them in the file's diff.  A method call is reported at its name (`x.unwrap()` at `unwrap`).
 A rewrite whose result does not parse is an error naming the rule and leaves the file alone.  When two rewrites
 overlap (`f(f(1))`), the outer one is applied and the inner one is reported "run again".  A file with
-`// fmt: ignore-file` is left to itself by the plugins too.  A dependency's plugin (`"dep:NAME/path.charmi"`) is
-not supported yet.
+`// fmt: ignore-file` is left to itself by the plugins too.  Mistakes in `[fmt]` name their line,
+`charmi.toml:7: error: ...`, and a misspelt rule name gets a "did you mean".
 
-Silence a finding with `// fmt-allow: NAME` (several: `NAME, NAME`) at the end of its line, alone on the line
+### Plugins from dependencies
+
+A package publishes plugins for its dependents in its own charmi.toml, and a dependent names them with `dep:`:
+
+```
+# lintlib/charmi.toml                  # app/charmi.toml
+[fmt]                                  [dependencies]
+export = ["fmt/rules.charmi"]          lintlib = { path = "../lintlib" }
+
+                                       [fmt]
+                                       plugins = ["dep:lintlib"]   # or "dep:lintlib/fmt/rules.charmi"
+```
+
+`dep:NAME` loads every plugin NAME exports; `dep:NAME/path.charmi` one file of NAME (paths stay inside the
+package).  NAME is a `[dependencies]` key (or package name), found the way `charmi build` finds it: a path
+dependency, or a git or registry dependency from `charmi.lock` and the package cache (`charmi fetch` first; no
+network).  `[fmt.rules]` overrides a dependency's rules like the package's own.
+
+Silence a finding with a `// fmt-allow: NAME` comment (several: `NAME, NAME`; a string holding the text does not
+count) at the end of its line, alone on the line
 above it, or alone on the line above anything holding it that starts a line (an item, a method, a statement).
 A name in `// fmt-allow:` that no plugin defines is a warning, so a misspelling does not silently silence
 nothing.

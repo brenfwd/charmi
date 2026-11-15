@@ -1639,7 +1639,7 @@ Runs after Phase 5.1 and 5.1c, the last 5.x step before 5.3 (moved here from Pha
 - [x] Every comment and doc comment is kept, raw brace-group macro arguments (6.4) are left byte for byte, output is idempotent, and the parse tree is unchanged (checked by a round-trip test over every `.charmi` file in the repository); a file that does not parse is reported and left untouched.
 - [x] Language server `textDocument/formatting` and range formatting, so the VS Code extension formats on demand and on save with no extra setup.
 - [x] `std/`, `examples/` and `tests/` formatted; `./ci.sh` runs `charmc fmt --check`.
-- [x] fmt plugins (decision fmt-plugins; `docs/tooling.md` "fmt plugins"): `std.syntax.Rule` lists in a Charmi module, named by `[fmt] plugins` in charmi.toml or `charmc fmt --rule FILE`, lint, forbid or rewrite matched calls, method calls, literals and imports; `// fmt-allow: NAME` silences one.
+- [x] fmt plugins (decision fmt-plugins; `docs/tooling.md` "fmt plugins"): `std.syntax.Rule` lists in a Charmi module, named by `[fmt] plugins` in charmi.toml or `charmc fmt --rule FILE`, lint, forbid or rewrite matched calls, method calls (by name, or `.MethodOn("Option", "unwrap")` by the receiver's declared type), literals, imports, struct literals, field reads, `match`es over a type, `for` loop shapes, attributed declarations and functions, combined with `.All`, `.Any`, `.Not`, `.Inside` and `.InTest`; a dependency publishes rules with `[fmt] export` and a dependent names them `"dep:NAME"`; `// fmt-allow: NAME` silences one.
 
 ### Phase 5.3: Vectors and SIMD
 
