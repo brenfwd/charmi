@@ -142,7 +142,7 @@ export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 # full tier the gates' offloaded stages rely on.  CHARMI_CI_REMOTE= (empty) turns it off.
 export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-machost:performance}
 mkdir -p "$CHARMI_CHAIN_LINKS"
-SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
+SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --"
 
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
 checkout() {
