@@ -614,7 +614,10 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   not store a borrow of its closure's own by-value captures outside it
   (B003): they live on its stack.
 * `fiber.Inbox(T).init(alloc, cap)?` is a queue other threads send to:
-  `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`),
+  `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`)
+  that borrow the inbox: to keep one in a table that outlives the
+  receiving fiber, share the inbox instead (`sync.Shared(Inbox(T))`,
+  store a `clone()`; examples/minecraft's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
   fiber until a value arrives.  `fiber.select(S, &src, T, &mut rx)?` waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
