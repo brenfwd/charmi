@@ -394,7 +394,7 @@ allocator):
 | `drop(v)` | `v.deinit()` |
 | `*m.entry(w).or_insert(0) += 1` | `let n = m.entry_str(w, 0)?` then `*n = (*n).saturating_add(1)` |
 | `v.sort_unstable()` | `v.sort_unstable()` |
-| `v.sort_by_key(\|r\| r.id)` | `v.sort_by_key(u32, fn (r) { r.id })?` |
+| `v.sort_by_key(\|r\| r.id)` | `v.sort_by_key(fn (r) { r.id })?` |
 | `ids.sort_by(\|a, b\| s[*a].cmp(&s[*b]))` (captures `s`) | `ids.sort_by_ctx(&s, fn (s, a, b) { .. })?` (the state is the context) |
 | `HashMap<(u32, u32), V>` / `#[derive(Hash, Eq)] struct K` | `Map((u32, u32), V)` / `struct { pub a: u32, pub b: u32 }`, no derive |
 | `write!(buf, "{}:{}", h, p)?` (`buf: Vec<u8>`) | `fmt("{}:{}", h, p).append_to_bytes(&mut buf)?` |
@@ -558,7 +558,7 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   let stats = Mutex(Stats).init(Stats { total: 0 })
   defer stats.deinit()
   let n: u64 = 5                             // `|n|` captures this local
-  let total = stats.with(fn |n| (s: &mut Stats) u64 {
+  let total = stats.with(fn |n| (s) {
       s.total = s.total +% n
       s.total
   })
@@ -855,7 +855,7 @@ g.deinit()
 `import std.base64`: `encode(data, &mut out)` appends the RFC 4648 text (padded, `+/`); `decode(text, &mut out)` appends the
 bytes and is strict (a length that is not a multiple of 4, `=` anywhere but the end, a byte outside the alphabet, or non-zero
 unused bits in the last symbol is a `Base64Error`, and `out` is left as it was), so one byte string has one text.
-`encode_with(.Url, ..)` / `decode_with(.Url, ..)` use `-_` (RFC 4648 section 5); `encoded_len(n)` sizes a buffer.
+a last argument `.Url` (`encode(data, &mut out, .Url)`, `decode(text, &mut out, .Url)`) uses `-_` (RFC 4648 section 5); `encoded_len(n)` sizes a buffer.
 
 ## JSON (phase 6g)
 
@@ -1183,8 +1183,8 @@ match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version))? {
 ```
 
 `Ctx { version }` is the run-time context (`Ctx.at(765)`; `Ctx.LATEST`, every `@wire.since` field present and every
-`@wire.until` one absent, is what `decode`, `read` and `encode` use; `decode_with`, `read_with` and `encode_with` take
-one).  A versioned field must be `?T`: outside its range it decodes as `None` and is not written; inside it, encoding
+`@wire.until` one absent, is the default of the trailing `cx` parameter of `decode`, `read` and `encode`:
+`decode(MC, Say, bytes, Ctx.at(764))`).  A versioned field must be `?T`: outside its range it decodes as `None` and is not written; inside it, encoding
 `None` is `Missing`.  `@wire.since(a)` is "version >= a", `@wire.until(b)` "version < b".  A packet's own `@wire.since` / `@wire.until`
 makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
 packet; a version table is slice 11y's translation layer).
@@ -1890,12 +1890,12 @@ says how to fix that part.  Enums with payloads and structs with private fields 
 `collections.Hashable` (D-1781).
 
 `List` sorts: `sort()` (integers, `bool`, `Range`, `[]u8` bytewise, tuples part by part, `Ordered`), `sort_by(fn (a,
-b) { .. })`, `sort_by_key(K, fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (c, a, b) { .. })` when the
+b) { .. })`, `sort_by_key(fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (c, a, b) { .. })` when the
 comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` takes a plain `fn`, so state a
 closure would capture goes in the context (D-1782).
 
 ```charmi
-recs.sort_by_key(u32, fn (r) { r.id })?
+recs.sort_by_key(fn (r) { r.id })?
 ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?
 var out = List(u8).init(a)
 fmt("{:<col$}|{:>8}\n", name, total).append_to_bytes(&mut out)?   // `col: usize` in scope

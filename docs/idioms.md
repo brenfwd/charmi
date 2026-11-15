@@ -864,8 +864,8 @@ or a record type made only so that `sort()` finds a `less`.
 `sort_by` for a plain comparison.  The closures' parameter types are inferred:
 
 ```charmi
-recs.sort_by_key(u32, fn (r) { r.id })?                      // stable
-names.sort_by_key((usize, []u8), fn (n) { (n.len, *n) })?   // by length, then bytes
+recs.sort_by_key(fn (r) { r.id })?                // stable
+names.sort_by_key(fn (n) { (n.len, *n) })?        // by length, then bytes
 ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highest score first
 ids.sort_unstable_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
 ```
