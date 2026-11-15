@@ -916,7 +916,9 @@ doc.deinit()                                                       // after the 
 
 * **Reading.** `JsonRef`: `kind`, `as_bool`, `as_i64` / `as_u64` / `as_int(T)` (an integer literal only: `1.0` is
   `None`; a number keeps its text, so `u64.MAX` and 128-bit integers survive), `as_f64`, `as_number_text`, `as_str`,
-  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `items()`, `entries()`.  A `JsonRef` borrows its
+  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
+  `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
+  `items()`, `entries()`.  A `JsonRef` borrows its
   `Document`: `doc.deinit()` while one is used later is `L008`.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
