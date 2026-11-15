@@ -243,8 +243,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).
 
 - **A closure bound's result taken from the closure**: done in charmc (D-3031, `comptime F: fn(&mut T) _`); phase B
-  after the next seed moves `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` to it and drops the written types
-  at their callers (D-3031 lists the sites).
+  done (lane `phaseb-std-sites`): `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` use it and their callers
+  dropped the written types.
 
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
@@ -544,5 +544,8 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
   (S; the coercion of a code argument in `calls.check_args`).
 - **`out.println(\\multi {}` / `\\line)`**: a multi-line `\\` string is not taken for a format (`io.line_call` tests
   the first character for `"`); read the literal's kind through `as_lit()` once `meta` exposes it (S).
+- **Default arguments, phase B in std** (lane `phaseb-std-sites`): done for `base64.encode` / `decode` (alphabet) and `wire.encode` /
+  `decode` / `read` (`cx`); `open_with`, `decompress_with` and the private `rsa` / `aes` helpers stay (not a constant default).
+  charmc's IR builder (`fb.binop(op, l, r, "")`) is lane `11ab`.
 - **Default arguments** (lane `default-args`, M): D-3061's design (parser `Param.default`, `check_args` filling the
   suffix from the field-default evaluator, formatter, signature help, by-example 04-functions).
