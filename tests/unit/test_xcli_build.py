@@ -161,6 +161,19 @@ class MixedTargetsTests(unittest.TestCase):
                          {"unittest": ["tests.unit.test_a", "-k", "foo", "-k", NO_CORPUS]})
         self.assertEqual(build.split_test_targets(["std.str", "-k", "foo"]), {"std": ["std.str"], "corpus": ["-k", "foo"]})
 
+    def test_a_corpus_filter_does_not_narrow_a_named_module(self):
+        # charmi-units-2c's GATE_TESTS: `units_convert` matches a corpus test AND a test of test_distinct; the module
+        # must still run whole (it ran 1 of its 29 tests while the filter went to unittest too)
+        corpus = ("run/units_convert.charmi", "run/units_scale_generic.charmi")
+        ids = ["tests.lsp.test_distinct.DistinctTest.test_units_convert_hover",
+               "tests.lsp.test_distinct.DistinctTest.test_other"]
+        with unittest.mock.patch.object(build, "corpus_test_names", return_value=corpus), \
+                unittest.mock.patch.object(build, "unittest_test_ids", return_value=ids):
+            groups = build.split_test_targets(["-k", "units_convert", "-k", "units_scale_generic",
+                                               "tests.lsp.test_distinct"])
+        self.assertEqual(groups, {"unittest": ["tests.lsp.test_distinct"],
+                                  "corpus": ["-k", "units_convert", "-k", "units_scale_generic"]})
+
     def test_a_lanes_gate_tests_split_per_runner(self):
         # charmi-method-macros-b's GATE_TESTS: the corpus has iface_method_macro and method_macro tests, so both
         # patterns are corpus filters, not unittest name filters that select nothing (unittest's "NO TESTS RAN")
