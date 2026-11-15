@@ -437,6 +437,46 @@ class FileRemote(RemoteCase):
         self.assertEqual(len(up), 1, st.stdout.decode())
         self.assertNotRegex(up[0], r" 0 bytes up,")
 
+    @staticmethod
+    def dead_pid() -> int:
+        """The pid of a process that has exited and been reaped."""
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        return child.pid
+
+    def test_a_dead_commands_journal_is_sent_by_the_next_writer(self) -> None:
+        self.write_remote()
+        ns, name = next(k.split("/") for k in remote_entries(self.remote) if k.startswith("obj/"))
+        key = name.removesuffix(".entry")
+        shutil.rmtree(os.path.join(self.remote, "obj"))
+        pending = os.path.join(self.xa, "charmi", "remote-pending")
+        os.makedirs(pending, exist_ok=True)
+        local = os.path.join(self.xa, "charmi", ns, key[:2], key + ".entry")
+        dead = os.path.join(pending, f"{self.dead_pid()}-1")
+        live = os.path.join(pending, f"{os.getpid()}-1")
+        for path in (dead, live):
+            with open(path, "w") as f:
+                f.write(f"{ns}\t{key}\t{local}\n")
+        p = self.run_on(self.a, self.xa, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "1"})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertEqual(local_entry(self.xa, ns, key), remote_entries(self.remote).get(f"{ns}/{name}"))
+        self.assertFalse(os.path.exists(dead), "a dead command's journal is consumed")
+        self.assertTrue(os.path.exists(live), "a live command's journal is left alone")
+
+    def test_a_dead_writers_tmp_file_is_swept_and_a_live_ones_kept(self) -> None:
+        for ns in ("obj", "build"):
+            os.makedirs(os.path.join(self.remote, ns))
+        dead = os.path.join(self.remote, "obj", f"ab12.tmp-{self.dead_pid()}-1f")
+        live = os.path.join(self.remote, "build", f"cd34.tmp-{os.getpid()}-1f")
+        other = os.path.join(self.remote, "obj", "ef56.tmp-notapid")
+        for path in (dead, live, other):
+            with open(path, "w") as f:
+                f.write("partial")
+        self.write_remote()
+        self.assertFalse(os.path.exists(dead))
+        self.assertTrue(os.path.exists(live))
+        self.assertTrue(os.path.exists(other))
+
     def test_without_write_nothing_is_queued(self) -> None:
         p = self.run_on(self.a, self.xa, {"CHARMI_REMOTE_CACHE": self.url})
         self.assertEqual(p.returncode, 0, p.stderr.decode())
