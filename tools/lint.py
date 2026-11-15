@@ -33,6 +33,13 @@ LINT_CHECKS = (
               "fix the corpus file the failing test names (tests/run|reject|test), or its expected-output header"),
     LintCheck("cli flags", "tests.unit.test_cli_flags",
               "regenerate the long-flag suggestion list to match the parser (the failing test prints the diff)"),
+    # Three checks that bounced or held up merge-queue batches on 2026-11-15, each a few seconds without a compiler.
+    LintCheck("by-example code", "tests.unit.test_by_example.ByExample.test_every_page_shows_its_program",
+              "make docs/by-example/NN-topic.charmi match the page's code block (or run the test with --update)"),
+    LintCheck("std module tests", "tests.unit.test_std_tests",
+              "give the std module the failing test names a `test` block (decisions D-217)"),
+    LintCheck("std.str source", "tests.unit.test_std_str.StdStrSource",
+              "add the `///` doc comment (or remove the extern/unsafe) the failing test names in std/str.charmi"),
 )
 
 
