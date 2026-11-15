@@ -142,6 +142,7 @@ class TlsClient(unittest.TestCase):
     tmp = ""
     exe = ""
     server: Server | None = None
+    build_flags: list[str] = []
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -153,7 +154,7 @@ class TlsClient(unittest.TestCase):
         with open(src, "w") as fh:
             fh.write(CLIENT)
         cls.exe = os.path.join(cls.tmp, "client")
-        r = subprocess.run([*compiler.command(), "build", src, "--leak-check", "-o", cls.exe], cwd=ROOT,
+        r = subprocess.run([*compiler.command(), "build", src, "--leak-check", *cls.build_flags, "-o", cls.exe], cwd=ROOT,
                            capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             raise AssertionError(r.stdout + r.stderr)
@@ -192,6 +193,27 @@ class TlsClient(unittest.TestCase):
 
     def test_another_ca_is_rejected(self) -> None:
         self.assertEqual(self.client("localhost", "other-ca"), "error CertificateInvalid")
+
+
+class StaticTlsTests(TlsClient):
+    """The same cases with the client built ``--static`` (LLVM-libc, OpenSSL's libssl.a and libcrypto.a; T35).
+    Needs the entries of tools/llvm_libc_build.py and tools/openssl_build.py: ci.sh's ``static`` stage runs it."""
+
+    build_flags = ["--static"]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if os.environ.get("CHARMI_STATIC", "") == "skip":
+            raise unittest.SkipTest("CHARMI_STATIC=skip: ./ci.sh runs these in its own `static` stage")
+        import sys
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import staticlink
+        libc, _ = staticlink.find_libc("x86_64", None)
+        if libc == "" or staticlink.find_openssl("x86_64", libc, None)[0] == "":
+            if os.environ.get("CHARMI_CI", "") == "1":
+                raise AssertionError("no LLVM-libc / OpenSSL entry; ci.sh's static stage builds them")
+            raise unittest.SkipTest("no LLVM-libc / OpenSSL entry (tools/llvm_libc_build.py, tools/openssl_build.py)")
+        super().setUpClass()
 
 
 TLS_SOURCE = os.path.join(ROOT, "std", "tls.charmi")

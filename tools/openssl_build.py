@@ -106,6 +106,7 @@ OPTIONS = (
     ("no-default-thread-pool", "as no-thread-pool"),
     ("--with-rand-seed=getrandom", "the only entropy source is the getrandom system call"),
     ("-fPIE", "position-independent code, for the static-PIE slice"),
+    ("-DRIO_POLL_METHOD=3", "libssl's SSL_poll without select/poll (RIO_POLL_METHOD_NONE): only QUIC polls, and LLVM-libc's <sys/select.h> has no fd_set"),
     ("-DNO_SYSLOG", "LLVM-libc has no syslog.h; BIO_s_log becomes a stub"),
     ('-DDEVRANDOM=\\"/dev/urandom\\"', "rand.h's device list given (unused with getrandom-only seeding), so it "
                                        "defines no DEVRANDOM_WAIT and rand_unix.c includes no <sys/shm.h>"),
@@ -336,6 +337,19 @@ def archive_audit(archive: str, libc_dir: str, arch: str, beside: str = "") -> t
     missing = [n for n in needs if n not in avail and n not in staticlink.LINKER_SYMBOLS]
     return needs, missing
 
+def archives_audit(lib_dir: str, libc_dir: str, arch: str) -> tuple[list[str], list[str]]:
+    """``archive_audit`` of every archive of ``ARCHIVES`` in ``lib_dir`` (libssl's
+    with libcrypto beside it), merged: what they need, and what of it the libc lacks."""
+    crypto = os.path.join(lib_dir, ARCHIVES[0])
+    needed: set[str] = set()
+    missing: set[str] = set()
+    for name in ARCHIVES:
+        archive = os.path.join(lib_dir, name)
+        needs, lacks = archive_audit(archive, libc_dir, arch, "" if archive == crypto else crypto)
+        needed |= set(needs)
+        missing |= set(lacks)
+    return sorted(needed), sorted(missing)
+
 
 def entrypoint_note(arch: str, name: str) -> str:
     path = os.path.join(ROOT, "tests", "data", "llvm_libc_entrypoints", arch + ".txt")
@@ -425,16 +439,10 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, to
     run([tools.perl, os.path.join(src, "Configure")] + args, obj_dir, env)
     for targets in MAKE_RUNS:
         run([tools.make, "-j", str(jobs)] + list(targets), obj_dir, env)
-    needed: list[str] = []
-    missing: list[str] = []
-    crypto = os.path.join(obj_dir, ARCHIVES[0])
     for name in ARCHIVES:
-        archive = os.path.join(obj_dir, name)
-        if not os.path.isfile(archive):
+        if not os.path.isfile(os.path.join(obj_dir, name)):
             die("the build produced no " + name)
-        needs, lacks = archive_audit(archive, libc_dir, arch, "" if archive == crypto else crypto)
-        needed = sorted(set(needed) | set(needs))
-        missing += [n for n in lacks if n not in missing]
+    needed, missing = archives_audit(obj_dir, libc_dir, arch)
     if len(missing) > 0:
         lines = ["libcrypto.a / libssl.a need symbols that " + libc_dir + " does not define:"]
         for n in missing:

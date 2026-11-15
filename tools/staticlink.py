@@ -42,7 +42,7 @@ CACHE_ENV = "CHARMI_LLVM_LIBC_CACHE"
 # and ``include/openssl/``; ``--openssl DIR`` / ``[build] openssl`` /
 # ``$CHARMI_OPENSSL`` name another.
 OPENSSL_ENV = "CHARMI_OPENSSL"
-OPENSSL_REQUIRED = ("lib/libcrypto.a", "include/openssl/opensslv.h")
+OPENSSL_REQUIRED = ("lib/libcrypto.a", "lib/libssl.a", "include/openssl/opensslv.h")
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a
@@ -68,7 +68,6 @@ COMPILER_EMITTED = (
 LIBS_IN_LIBC = ("c", "m", "pthread", "rt", "util")
 LIBS_REFUSED = {
     "dl": "`dlopen` needs a dynamic loader, which static executables do not have",
-    "ssl": "libssl is not built for static executables; std has no TLS",
 }
 
 

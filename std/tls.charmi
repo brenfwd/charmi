@@ -43,6 +43,7 @@ import std.net.TcpStream
 import std.net.resolve
 import std.os
 import std.sys
+import std.target
 import std.testing
 import std.time.Duration
 
@@ -90,8 +91,12 @@ pub(package) const X509_V_ERR_HOSTNAME_MISMATCH: i32 = 62
 pub(package) const X509_V_ERR_IP_ADDRESS_MISMATCH: i32 = 64
 pub(package) const SSL_R_UNEXPECTED_EOF_WHILE_READING: i32 = 294
 
-// `ERR_GET_REASON`'s mask (OpenSSL 3's packed error code).
+// `ERR_GET_LIB` / `ERR_GET_REASON` of OpenSSL 3's packed error code, and
+// <openssl/pem.h>'s end-of-input reason.
 const ERR_REASON_MASK: u64 = 0x7FFFFF
+const ERR_LIB_SHIFT: u64 = 23
+const ERR_LIB_PEM: u64 = 9
+const PEM_R_NO_START_LINE: u64 = 108
 
 /// C `SSL_METHOD` (opaque).
 pub(package) const SSL_METHOD = @repr(c) struct {}
@@ -168,7 +173,28 @@ pub(package) extern "c" {
     fn SSL_write(ssl: *mut SSL, @noescape buf: *u8, num: i32) i32
     @stack_hint(32768)
     fn SSL_shutdown(s: *mut SSL) i32
+    @stack_hint(32768)
+    fn SSL_CTX_load_verify_locations(ctx: *mut SSL_CTX, CAfile: ?*u8, CApath: ?*u8) i32
 }
+
+// The C library's (static builds' root search below).
+extern "c" {
+    @stack_hint(4096)
+    fn getenv(name: *u8) ?*u8
+}
+
+// Static builds: OpenSSL's compiled-in directory is a placeholder
+// (`/nonexistent/ssl`, tools/openssl_build.py), so the roots are looked up
+// where Linux distributions put them, as Go's crypto/x509 does: the first
+// bundle that loads, then the hashed directory.
+const STATIC_ROOT_FILES: [_][]u8 = [
+    "/etc/ssl/certs/ca-certificates.crt\x00",  // Debian, Ubuntu, Arch, Gentoo
+    "/etc/pki/tls/certs/ca-bundle.crt\x00",  // Fedora, RHEL
+    "/etc/ssl/ca-bundle.pem\x00",  // openSUSE
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem\x00",  // CentOS, RHEL 7
+    "/etc/ssl/cert.pem\x00",  // Alpine
+]
+const STATIC_ROOT_DIR = "/etc/ssl/certs\x00"
 
 // The longest DNS name (RFC 1035), and the C string it is copied into.
 const NAME_MAX: usize = 253
@@ -177,8 +203,9 @@ const NAME_BUF: usize = 256
 // The most one `SSL_read` / `SSL_write` is asked for (C `int` counts).
 const CHUNK: usize = 1 << 30
 
-// The arena `dial` resolves into (a few dozen addresses at most).
-const RESOLVE_ARENA: usize = 2048
+// The arena `dial` resolves into: a `List` that doubles keeps its old
+// buffers there, so room for about a hundred addresses.
+const RESOLVE_ARENA: usize = 8192
 
 fn ctx_at(h: usize) *mut SSL_CTX {
     // SAFETY: an integer-to-pointer cast; nothing is dereferenced.
@@ -205,6 +232,7 @@ pub const Config = @send(true) linear struct {
     /// uses).
     pub fn new() TlsError!Config {
         let c = new_ctx()?
+        if target.is_static() and not cert_env_set() { load_static_roots(c) }
         // SAFETY: `c` is a live context made above.
         if unsafe { SSL_CTX_set_default_verify_paths(c) } != 1 {
             // SAFETY: `c` is released once, here.
@@ -293,6 +321,7 @@ pub const TlsStream = @satisfies(io.Reader, io.Writer, io.Stream) linear struct 
         if buf.len == 0 { return Ok(0) }
         let n = i32.try_from(if buf.len > CHUNK { CHUNK } else { buf.len }) ?? 0
         openssl.clear_error()
+        sys.set_errno(0)
         // SAFETY: `self.ssl` is live; `buf` has `n` writable bytes.
         let r = unsafe { SSL_read(ssl_at(self.ssl), buf.ptr, n) }
         if r > 0 { return Ok(r as usize) }
@@ -307,11 +336,16 @@ pub const TlsStream = @satisfies(io.Reader, io.Writer, io.Stream) linear struct 
         if buf.len == 0 { return Ok(0) }
         let n = i32.try_from(if buf.len > CHUNK { CHUNK } else { buf.len }) ?? 0
         openssl.clear_error()
+        sys.set_errno(0)
         // SAFETY: `self.ssl` is live; `buf` has `n` readable bytes.
         let r = unsafe { SSL_write(ssl_at(self.ssl), buf.ptr, n) }
         if r > 0 { return Ok(r as usize) }
-        let e = io_failure(self.ssl, r) ?? IoError.BrokenPipe
-        Err(e)
+        // A write never sees close_notify; a peer gone is a broken pipe.
+        match io_failure(self.ssl, r) {
+            Some(IoError.EndOfStream) => Err(IoError.BrokenPipe),
+            Some(e) => Err(e),
+            None => Err(IoError.BrokenPipe),
+        }
     }
 
     /// Writes all of `buf`.
@@ -368,6 +402,24 @@ fn new_ctx() TlsError!*mut SSL_CTX {
     Ok(c)
 }
 
+// True when `SSL_CERT_FILE` or `SSL_CERT_DIR` names the roots (OpenSSL's
+// default paths read them).
+fn cert_env_set() bool {
+    // SAFETY: NUL-terminated literals; the results are only compared with NULL.
+    unsafe { getenv("SSL_CERT_FILE\x00".ptr).is_some() or getenv("SSL_CERT_DIR\x00".ptr).is_some() }
+}
+
+// The distribution's roots into `c` (static builds); a missing file is no error.
+fn load_static_roots(c: *mut SSL_CTX) void {
+    for f in STATIC_ROOT_FILES {
+        // SAFETY: `c` is live and `f` NUL-terminated.
+        if unsafe { SSL_CTX_load_verify_locations(c, Some(f.ptr), None) } == 1 { break }
+    }
+    // SAFETY: as above; a directory is only listed, its files read on demand.
+    let _ = unsafe { SSL_CTX_load_verify_locations(c, None, Some(STATIC_ROOT_DIR.ptr)) }
+    openssl.clear_error()
+}
+
 // Adds every certificate of `pem` to `c`'s trusted roots.
 fn add_pem_roots(c: *mut SSL_CTX, pem: []u8) TlsError!void {
     let len = i32.try_from(pem.len) ?? return Err(TlsError.InvalidCertificate)
@@ -390,22 +442,30 @@ fn add_pem_roots(c: *mut SSL_CTX, pem: []u8) TlsError!void {
                     X509_free(x)
                 }
             },
-            None => { break },
+            None => {
+                if not pem_ended(openssl.take_error()) { failed = true }
+                break
+            },
         }
     }
     // SAFETY: `bio` is released once, here.
     unsafe {
         let _ = BIO_free(bio)
     }
-    // The last read always fails (no more PEM blocks): forget its error.
     openssl.clear_error()
     if failed or added == 0 { return Err(TlsError.InvalidCertificate) }
     Ok()
 }
 
+// True when `PEM_read_bio_X509` failed with `code` because no certificate
+// is left (PEM_R_NO_START_LINE), not because one is malformed.
+fn pem_ended(code: u64) bool {
+    ((code >> ERR_LIB_SHIFT) & 0xFF) == ERR_LIB_PEM and (code & ERR_REASON_MASK) == PEM_R_NO_START_LINE
+}
+
 // The handshake over `tcp`; `tcp` is closed on an error.
 fn handshake(c: *mut SSL_CTX, tcp: TcpStream, server_name: []u8) TlsError!TlsStream {
-    var name: [256]u8 = [0u8] ** 256
+    var name: [NAME_BUF]u8 = [0u8] ** NAME_BUF
     if not c_name(server_name, &mut name) {
         tcp.close()
         return Err(TlsError.InvalidServerName)
@@ -431,7 +491,7 @@ fn handshake(c: *mut SSL_CTX, tcp: TcpStream, server_name: []u8) TlsError!TlsStr
 
 // Names the server (SNI and the verified name), binds `fd` and runs the
 // handshake on `s`.
-fn start(s: *mut SSL, fd: i32, server_name: []u8, name: &[256]u8) TlsError!void {
+fn start(s: *mut SSL, fd: i32, server_name: []u8, name: &[NAME_BUF]u8) TlsError!void {
     let cname = name.ptr as *u8
     let is_ip = Ipv4Addr.parse(server_name).is_some() or Ipv6Addr.parse(server_name).is_some()
     // SAFETY: `s` is live; `cname` is NUL-terminated and outlives the
@@ -456,6 +516,7 @@ fn start(s: *mut SSL, fd: i32, server_name: []u8, name: &[256]u8) TlsError!void 
         let b = BIO_new_fd(fd, BIO_NOCLOSE) ?? return Err(TlsError.OutOfMemory)
         SSL_set_bio(s, Some(b), Some(b))
     }
+    sys.set_errno(0)
     // SAFETY: `s` is live and bound to `fd`.
     let r = unsafe { SSL_connect(s) }
     if r == 1 { return Ok() }
@@ -474,9 +535,11 @@ fn start(s: *mut SSL, fd: i32, server_name: []u8, name: &[256]u8) TlsError!void 
 
 // `server_name` as a NUL-terminated C string in `out`; false when it is
 // empty, too long or holds a NUL.
-fn c_name(server_name: []u8, out: &mut [256]u8) bool {
+fn c_name(server_name: []u8, out: &mut [NAME_BUF]u8) bool {
     if server_name.len == 0 or server_name.len > NAME_MAX { return false }
     if mem.index_of(u8, server_name, 0).is_some() { return false }
+    // `[::1]` is URL syntax: the name of an IPv6 server is `::1`.
+    if mem.index_of(u8, server_name, b'[').is_some() { return false }
     let whole: []mut u8 = out
     let dst = whole.slice_mut(0, server_name.len) ?? return false
     mem.copy(u8, dst, server_name).is_ok()
@@ -502,7 +565,7 @@ fn io_failure(h: usize, r: i32) ?IoError {
 // A TCP connection to the first address of `host` that accepts (the last
 // address's error when none does).
 fn connect_tcp(net: &Net, host: []u8, port: u16) TlsError!TcpStream {
-    var arena: [2048]u8 = [0u8] ** 2048
+    var arena: [RESOLVE_ARENA]u8 = [0u8] ** RESOLVE_ARENA
     let fb = heap.FixedBuffer.init(&mut arena)
     var addrs = resolve(net, fb.allocator(), host, port)?
     defer addrs.deinit()
@@ -519,8 +582,9 @@ fn connect_tcp(net: &Net, host: []u8, port: u16) TlsError!TcpStream {
 // -- tests ----------------------------------------------------------------------
 
 test "server names are checked before any I/O" {
-    var name: [256]u8 = [0u8] ** 256
+    var name: [NAME_BUF]u8 = [0u8] ** NAME_BUF
     testing.expect(c_name("example.com", &mut name) and name[11] == 0)?
+    testing.expect(c_name("::1", &mut name) and not c_name("[::1]", &mut name))?
     testing.expect(not c_name("", &mut name))?
     testing.expect(not c_name("a\x00b", &mut name))?
     var long: [254]u8 = [b'a'] ** 254
@@ -530,6 +594,47 @@ test "server names are checked before any I/O" {
 test "roots that are not PEM certificates are InvalidCertificate" {
     var bad = false
     match Config.with_roots_pem("not a certificate") {
+        Ok(c) => c.deinit(),
+        Err(TlsError.InvalidCertificate) => { bad = true },
+        Err(_) => {},
+    }
+    testing.expect(bad)?
+}
+
+// A self-signed P-256 certificate (`openssl req -x509 -newkey ec`).
+const TEST_ROOT =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBejCCAR+gAwIBAgIUaSNX/XWVJxBvL/2SmxbQhBD1KoAwCgYIKoZIzj0EAwIw
+    \\EjEQMA4GA1UEAwwHdGVzdC1jYTAeFw0yNjExMTUwNTU3NDJaFw0zNjExMTIwNTU3
+    \\NDJaMBIxEDAOBgNVBAMMB3Rlc3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+    \\AASBqoUzJOKUAIRXL714EivBpF5fC0vbMHoRlMZH5TIk1boxPhEC9n/9DuUIXVG2
+    \\wE5JGIjMBznvLnYCtonik6g1o1MwUTAdBgNVHQ4EFgQUXPJpRdn6wsBA4GVyr9DQ
+    \\MdJKK4swHwYDVR0jBBgwFoAUXPJpRdn6wsBA4GVyr9DQMdJKK4swDwYDVR0TAQH/
+    \\BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEAi3HFPwp2fgQV9nfnQyrejGZMjs1+
+    \\Ya2FIGG4klQC7vYCIQDP9EZOd/LJZOfVyWWto4KYwwV5ElatOMpxU1RtNU5YpQ==
+    \\-----END CERTIFICATE-----
+
+// The same certificate, then a block whose contents do not decode.
+const ROOT_THEN_BROKEN =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBejCCAR+gAwIBAgIUaSNX/XWVJxBvL/2SmxbQhBD1KoAwCgYIKoZIzj0EAwIw
+    \\EjEQMA4GA1UEAwwHdGVzdC1jYTAeFw0yNjExMTUwNTU3NDJaFw0zNjExMTIwNTU3
+    \\NDJaMBIxEDAOBgNVBAMMB3Rlc3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+    \\AASBqoUzJOKUAIRXL714EivBpF5fC0vbMHoRlMZH5TIk1boxPhEC9n/9DuUIXVG2
+    \\wE5JGIjMBznvLnYCtonik6g1o1MwUTAdBgNVHQ4EFgQUXPJpRdn6wsBA4GVyr9DQ
+    \\MdJKK4swHwYDVR0jBBgwFoAUXPJpRdn6wsBA4GVyr9DQMdJKK4swDwYDVR0TAQH/
+    \\BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEAi3HFPwp2fgQV9nfnQyrejGZMjs1+
+    \\Ya2FIGG4klQC7vYCIQDP9EZOd/LJZOfVyWWto4KYwwV5ElatOMpxU1RtNU5YpQ==
+    \\-----END CERTIFICATE-----
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBejCCAR+gAwIBAgIUaSNX/XWVJxBvL/2Smx
+    \\-----END CERTIFICATE-----
+
+test "PEM roots: a certificate is read, a malformed one after it is InvalidCertificate" {
+    let good = Config.with_roots_pem(TEST_ROOT)?
+    good.deinit()
+    var bad = false
+    match Config.with_roots_pem(ROOT_THEN_BROKEN) {
         Ok(c) => c.deinit(),
         Err(TlsError.InvalidCertificate) => { bad = true },
         Err(_) => {},
