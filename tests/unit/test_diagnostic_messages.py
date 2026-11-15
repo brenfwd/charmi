@@ -666,7 +666,7 @@ class HelpTextTests(MessageTestCase):
     def test_n004_local_shadowing_an_import_alias(self):
         src = "import std.io\nconst Cfg = struct { a: u32 }\nfn f(io: Cfg) void {\n    io.println(\"x\")\n}\n"
         d = self.diag(src, "N004")
-        self.assertIn("a local that hides the imported module `io`", d.help)
+        self.assertIn("a local here, so it hides the imported module `io`", d.help)
 
     def test_l002_part_assignment_help(self):
         src = (
