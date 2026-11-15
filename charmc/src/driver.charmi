@@ -1119,8 +1119,8 @@ pub const Result = linear struct {
     pub cprog: ?cir.Program,
     /// The call graph (`callgraph`; 8w's stack bounds read it).
     pub callgraph: callgraph.CallGraph,
-    /// Each source file's `WASI_REFUSED` module and ownership, noted before
-    /// `release_front_end` frees the syntax trees `check_wasi_calls` needs.
+    /// What `check_wasi_calls` knows of each source file, made before `release_front_end` frees the syntax trees
+    /// it reads the files' spans from (`collect_wasi_files`).
     pub wasi_files: List(WasiFile),
     /// The functions' escape summaries (`borrow`; the language server's hover, D-1720).
     pub escapes: List(borrow_fn.FnEscape),
@@ -1321,11 +1321,7 @@ pub fn compile_file_stages(
     // The CIR checkers and the back end read the CIR: free the front end's data before them,
     // unless a check-only compile (the language server) keeps it, or T013 will read the syntax
     // trees (D-1964).
-    if not opts.check_only and not lacks_main(opts, res) {
-        // A wasm32-wasi build's D005 check needs each file's module, which the syntax trees hold.
-        if targets.os_of_triple(opts.target ?? "") == targets.WASI { note_wasi_files(res, ds)? }
-        release_front_end(res, ds)
-    }
+    if not opts.check_only and not lacks_main(opts, res) { release_front_end(res, ds) }
     check_and_finish(env, path, opts, res, ds, sema_ok)
 }
 
@@ -1570,6 +1566,7 @@ fn lacks_main(opts: &Options, res: &Result) bool {
 /// no-op.  Then `Cir.make_check_room`.
 fn release_front_end(res: &mut Result, ds: &Diagnostics) void {
     let alloc = ds.alloc()
+    collect_wasi_files(res, ds)
     mem.replace(Ast, &mut res.ast, Ast.init(alloc)).deinit()
     mem.replace(TokenArena, &mut res.tk, TokenArena.init(alloc)).deinit()
     match &mut res.sema {
@@ -2042,10 +2039,7 @@ pub fn do_stage(
             let al = ds.alloc()
             callgraph.check_program(&mut res.cir, &mut sp.ts, ds, &p, al, &mut res.callgraph)?
             let tg = opts.target ?? ""
-            if targets.os_of_triple(tg) == targets.WASI {
-                if res.wasi_files.len() == 0 { note_wasi_files(res, ds)? }
-                check_wasi_calls(res, tg, ds)?
-            }
+            if targets.os_of_triple(tg) == targets.WASI { check_wasi_calls(res, tg, ds)? }
             return Ok(true)
         },
         "codegen" => {
@@ -3589,21 +3583,20 @@ fn wasi_file(files: []WasiFile, sp: ?Span) WasiFile {
     *(files.get(s.file as usize) ?? return WasiFile { refused: None, own: false })
 }
 
-// `res.wasi_files` from the modules and their syntax trees (before
-// `release_front_end`).
-fn note_wasi_files(res: &mut Result, ds: &Diagnostics) Abort!void {
-    res.wasi_files.clear()
+/// Fill `res.wasi_files` from the module graph while the syntax trees that hold the modules' spans are alive
+/// (`release_front_end` frees them before the build's call graph exists, so reading them then finds no module).
+fn collect_wasi_files(res: &mut Result, ds: &Diagnostics) void {
+    if res.wasi_files.len() > 0 { return }
     for ms in res.scope.mods.as_slice() {
         let sp = res.ast.span(ms.module) ?? continue
         while res.wasi_files.len() <= (sp.file as usize) {
-            res.wasi_files.push(WasiFile { refused: None, own: false })?
+            if res.wasi_files.push(WasiFile { refused: None, own: false }) is Err(_) { return }
         }
         if res.wasi_files.get_mut(sp.file as usize) is Some(wf) {
             wf.refused = wasi_refused(ds.get_text(ms.module_path))
             wf.own = not (ms.is_std or ms.under_std)
         }
     }
-    Ok()
 }
 
 // D005 at the first call reached at run time (the call graph, D-207) from a
@@ -3613,8 +3606,9 @@ fn note_wasi_files(res: &mut Result, ds: &Diagnostics) Abort!void {
 // builds for wasm32-wasi.  A function of a refused module whose address is
 // taken outside it is reached as well.  One D005 per refused module, at a
 // use in the program's own modules when there is one.
-fn check_wasi_calls(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!void {
-    let files = &res.wasi_files
+fn check_wasi_calls(res: &mut Result, triple: []u8, ds: &mut Diagnostics) Abort!void {
+    collect_wasi_files(res, ds)
+    let files = res.wasi_files.as_slice()
     var calls = List(?WasiCall).init(ds.alloc())
     defer calls.deinit()
     for _ in 0..WASI_REFUSED.len() { calls.push(None)? }
@@ -3622,7 +3616,7 @@ fn check_wasi_calls(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!void
     var i: u32 = 0
     while i < g.len() {
         let caller_fn = res.cir.func(*g.functions.get(i as usize)?) ?? return Err(Abort.Internal)
-        let caller = wasi_file(files.as_slice(), caller_fn.span)
+        let caller = wasi_file(files, caller_fn.span)
         let edges = g.edges_of(i)
         i = i +% 1
         if caller.refused.is_some() { continue }
@@ -3632,16 +3626,16 @@ fn check_wasi_calls(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!void
                 _ => continue,
             }
             let callee_fn = res.cir.func(callee_id) ?? continue
-            let k = wasi_file(files.as_slice(), callee_fn.span).refused ?? continue
+            let k = wasi_file(files, callee_fn.span).refused ?? continue
             note_wasi_use(&mut calls, k, caller.own, e.first.span)
         }
     }
     for t in g.taken.as_slice() {
-        let taker = wasi_file(files.as_slice(), t.span)
+        let taker = wasi_file(files, t.span)
         if t.span.is_none() or taker.refused.is_some() { continue }
         let taken_fn = res.cir.func(t.fn_id) ?? continue
         if not taken_fn.reachable { continue }
-        let k = wasi_file(files.as_slice(), taken_fn.span).refused ?? continue
+        let k = wasi_file(files, taken_fn.span).refused ?? continue
         note_wasi_use(&mut calls, k, taker.own, t.span)
     }
     var k: usize = 0
@@ -4721,6 +4715,7 @@ const LIBM_INTRINSICS: [_][]u8 = [
 /// True if the IR declares an LLVM intrinsic the backend may expand into a
 /// libm call (D-329).
 pub fn needs_libm(ir: []u8) bool {
+    // heap.page(): a leaf `[]u8` helper with a small bounded scratch; its callers sit several layers from an allocator, so a parameter would cascade (kept)
     var pat = List(u8).init(heap.page())
     let found = needs_libm_in(ir, &mut pat)
     pat.deinit()
@@ -5771,6 +5766,7 @@ pub fn duplicate_malloc(linker_output: []u8) []u8 {
 
 // "multiple definition of `NAME'" or "multiple definition of 'NAME'" in `line`.
 fn multiple_definition(line: []u8, name: []u8) bool {
+    // heap.page(): a leaf `[]u8` helper with a small bounded scratch; its callers sit several layers from an allocator, so a parameter would cascade (kept)
     var p = List(u8).init(heap.page())
     var found = false
     for q in &MD_QUOTES {

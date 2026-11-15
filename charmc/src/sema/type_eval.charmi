@@ -23,6 +23,7 @@ import sema.error_sets
 import sema.escape_attrs
 import sema.ffi
 import sema.layout_checks
+import sema.macro_check
 import sema.member_sigs
 import sema.soft_types
 import sema.state
@@ -85,8 +86,6 @@ pub const KNOWN_BUILTINS: [_][]u8 = [
     "compile_warning",
     "caller_span",
 ]
-// TEMP(8r): reflect.charmi owns the table.
-const RF_MEMBERS: [0][]u8 = []
 
 /// `text`, cut to `limit` characters ending in `...` if longer.
 pub fn clip_text(text: []u8, limit: usize, out: &mut List(u8)) Abort!void {
@@ -285,12 +284,12 @@ pub fn is_type_like(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Scope)
         },
         Kind.BuiltinCall(b) => Ok(ck.ast.name(b.name) == "This"),
         // `Meters / Seconds`, `1 / Seconds`: a unit of measure (D-3021).
+        // `2 / Seconds`, `Seconds * 60`: a number in a unit, T057 in `eval_unit_type`.
         Kind.Binary(b) => {
             if not is_unit_op(b.op) { return Ok(false) }
-            if not (is_one(&ck.ast, b.lhs) or is_type_like(ck, b.lhs, owner, scope)?) {
-                return Ok(false)
-            }
-            is_type_like(ck, b.rhs, owner, scope)
+            if is_number(&ck.ast, b.lhs) { return is_type_like(ck, b.rhs, owner, scope) }
+            if not is_type_like(ck, b.lhs, owner, scope)? { return Ok(false) }
+            Ok(is_number(&ck.ast, b.rhs) or is_type_like(ck, b.rhs, owner, scope)?)
         },
         _ => Ok(false),
     }
@@ -306,6 +305,30 @@ fn is_one(a: &ast.Ast, e: NodeId) bool {
     }
 }
 
+// Whether `e` is a number literal (`2`, `0.5`) or a product of them written
+// left to right (`60 * 60`, `1000 / 3`).
+fn is_number(a: &ast.Ast, e: NodeId) bool {
+    var at = e
+    loop {
+        match &(*(a.get(unparen(a, at)) ?? return false)).kind {
+            Kind.Binary(b) => {
+                if not is_unit_op(b.op) or not is_literal_number(a, b.rhs) { return false }
+                at = b.lhs
+            },
+            _ => return is_literal_number(a, at),
+        }
+    }
+}
+
+// Whether `e` is a number literal (`2`, `0.5`).
+fn is_literal_number(a: &ast.Ast, e: NodeId) bool {
+    match &(*(a.get(unparen(a, e)) ?? return false)).kind {
+        Kind.IntLit(_) => true,
+        Kind.FloatLit(_) => true,
+        _ => false,
+    }
+}
+
 // `A * B`, `A / B` and `1 / B` of units in a type (D-3021): the product
 // unit, or the base when the units cancel.
 fn eval_unit_type(
@@ -315,6 +338,14 @@ fn eval_unit_type(
     owner: ?TypeId,
     scope: ?Scope,
 ) Abort!TypeId {
+    let num_left = is_number(&ck.ast, b.lhs) and not (is_one(&ck.ast, b.lhs) and b.op == Op.Div)
+    if num_left or is_number(&ck.ast, b.rhs) {
+        let unit_side = if num_left { b.rhs } else { b.lhs }
+        let ut = eval_type(ck, unit_side, owner, scope)?
+        if core.is_err(ut) { return Ok(core.ERR) }
+        if not ck.ts.is_unit(ut) { return not_a_unit(ck, ut, unit_side) }
+        return number_in_unit(ck, b, span, ut)
+    }
     let rt = eval_type(ck, b.rhs, owner, scope)?
     if core.is_err(rt) { return Ok(core.ERR) }
     let lt: ?TypeId = if is_one(&ck.ast, b.lhs) {
@@ -384,6 +415,47 @@ fn not_a_unit(ck: &mut Checker, t: TypeId, e: NodeId) Abort!TypeId {
         )?
     }
     err_help(ck, "T015", msg, Some(node_span(&ck.ast, e)), "not a unit", help)
+}
+
+// `const A = 2 / S`, `S * 60` (T057): a number in a unit of measure.  A
+// multiple of `S` is a unit with a `.scale` (D-3110), spelled with the
+// product as written when it is a scale's form (`k * U`, `U * k`, `U / k`).
+fn number_in_unit(ck: &mut Checker, b: ast.Binary, span: Span, unit: TypeId) Abort!TypeId {
+    var wb = List(u8).init(ck.alloc)
+    defer wb.deinit()
+    oom(wb.extend_from_slice(macro_check.source_text(&ck.ds, span)))?
+    let written = wb.as_slice()
+    state.say(ck, "`")?
+    state.say(ck, written)?
+    state.say(ck, "` is not a unit of measure: the unit `")?
+    state.say_ty(ck, unit)?
+    state.say(ck, "` has a number in it")?
+    let msg = state.take(ck)?
+    let base = (ck.ts.distinct_of(unit) ?? return Err(Abort.Internal)).base
+    if is_number(&ck.ast, b.lhs) and b.op == Op.Div {
+        // `k / U` is no scale's form.
+        state.say(ck, "a unit's only number is the `1` of `1 / ")?
+        state.say_ty(ck, unit)?
+        state.say(ck, "` (per `")?
+        state.say_ty(ck, unit)?
+        state.say(
+            ck,
+            "`); a multiple of a unit is a unit with a scale, `distinct(.additive, .scale = ",
+        )?
+        state.say_ty(ck, unit)?
+        state.say(ck, " * 2) ")?
+    } else {
+        state.say(
+            ck,
+            "a multiple of a unit is a unit with a scale: `distinct(.additive, .scale = ",
+        )?
+        state.say(ck, written)?
+        state.say(ck, ") ")?
+    }
+    state.say_ty(ck, base)?
+    state.say(ck, "`, converted with `.to` (decisions D-3110)")?
+    let help = state.take(ck)?
+    err_help(ck, "T057", msg, Some(span), "a number in a unit", help)
 }
 
 /// The function `e` calls when it is declared to return `type` -- a type

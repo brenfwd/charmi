@@ -27,6 +27,7 @@ import ids.ScopeId
 import ids.SpanId
 import ids.SymId
 import ids.TypeId
+import std.ascii
 import std.collections.Arena
 import std.collections.List
 import std.collections.Map
@@ -237,6 +238,13 @@ pub const DistinctInfo = struct {
     /// `.additive` type (a base unit), a product for a derived unit
     /// (`Meters/Seconds^2`), empty otherwise.
     pub factors: UnitRun,
+}
+
+/// `const Speed = Meters / Seconds` (D-3111): `name`, qualified, names the
+/// derived unit `unit` in diagnostics.
+const UnitAlias = struct {
+    unit: TypeId,
+    name: Text,
 }
 
 /// One factor of a unit of measure (D-3021): a base unit (an `.additive`
@@ -935,6 +943,9 @@ pub const Types = linear struct {
     /// The structs and enums declared in a file of the standard library
     /// (`in_std_file(t.span)`, set by sema; borrow's `reference_keeper`).
     pub std_nominals: List(TypeId),
+    /// The structs marked `@annotation` (D-3016): the types `@name(..)`
+    /// and `f.annotation(A)` accept.
+    pub annotation_types: List(TypeId),
     /// The `@from` table (D-1650), searched by owner and source.
     pub lifts: List(Lift),
     /// The target's pointer size in bytes (8; 4 on wasm32, D-1941), set by
@@ -951,6 +962,12 @@ pub const Types = linear struct {
     derived_older: Map(TypeId, TypeId),
     /// The `.scale` of a base unit (D-3110), by type id.
     unit_scales: Map(TypeId, UnitScale),
+    /// `const Speed = Meters / Seconds`: the aliases that name derived units
+    /// in diagnostics (D-3111, `write_type_in`), in evaluation order.
+    unit_aliases: List(UnitAlias),
+    /// The qualified names of the distinct types and the unit aliases: a
+    /// short name printed by `write_type_in` must name only one of them.
+    nominal_names: List(Text),
 
     /// An arena without the singletons: a placeholder that holds nothing
     /// (`sema.fnbody.run_comptime` lends the compile's arena out, D-1260).
@@ -975,6 +992,7 @@ pub const Types = linear struct {
             u32s: List(u32).init(alloc),
             offs: List(i128).init(alloc),
             std_nominals: List(TypeId).init(alloc),
+            annotation_types: List(TypeId).init(alloc),
             lifts: List(Lift).init(alloc),
             ptr_bytes: 8,
             distincts: Map(TypeId, DistinctInfo).init(alloc),
@@ -982,6 +1000,8 @@ pub const Types = linear struct {
             derived_units: Map(u64, TypeId).init(alloc),
             derived_older: Map(TypeId, TypeId).init(alloc),
             unit_scales: Map(TypeId, UnitScale).init(alloc),
+            unit_aliases: List(UnitAlias).init(alloc),
+            nominal_names: List(Text).init(alloc),
         }
     }
 
@@ -1010,6 +1030,7 @@ pub const Types = linear struct {
             u32s: List(u32).init(alloc),
             offs: List(i128).init(alloc),
             std_nominals: List(TypeId).init(alloc),
+            annotation_types: List(TypeId).init(alloc),
             lifts: List(Lift).init(alloc),
             ptr_bytes: 8,
             distincts: Map(TypeId, DistinctInfo).init(alloc),
@@ -1017,6 +1038,8 @@ pub const Types = linear struct {
             derived_units: Map(u64, TypeId).init(alloc),
             derived_older: Map(TypeId, TypeId).init(alloc),
             unit_scales: Map(TypeId, UnitScale).init(alloc),
+            unit_aliases: List(UnitAlias).init(alloc),
+            nominal_names: List(Text).init(alloc),
         }
         errdefer ts.deinit()
         ts.add_singletons()?
@@ -1044,6 +1067,7 @@ pub const Types = linear struct {
             u32s,
             offs,
             std_nominals,
+            annotation_types,
             lifts,
             ptr_bytes: _,
             distincts,
@@ -1051,6 +1075,8 @@ pub const Types = linear struct {
             derived_units,
             derived_older,
             unit_scales,
+            unit_aliases,
+            nominal_names,
         } = self
         names.deinit()
         kinds.deinit()
@@ -1070,12 +1096,15 @@ pub const Types = linear struct {
         u32s.deinit()
         offs.deinit()
         std_nominals.deinit()
+        annotation_types.deinit()
         lifts.deinit()
         distincts.deinit()
         unit_pows.deinit()
         derived_units.deinit()
         derived_older.deinit()
         unit_scales.deinit()
+        unit_aliases.deinit()
+        nominal_names.deinit()
     }
 
     fn add_singletons(self: &mut Self) Abort!void {
@@ -1466,6 +1495,7 @@ pub const Types = linear struct {
         niche: ?Bound,
     ) Abort!TypeId {
         let n = self.name(name)?
+        oom(self.nominal_names.push(n))?
         let t = self.push_kind(self.kind(base))?
         var factors = NO_FACTORS
         if ops == DistinctOps.Additive {
@@ -1679,34 +1709,118 @@ pub const Types = linear struct {
         Ok(Some(t))
     }
 
+    /// `const Force = Kilograms * Meters / Seconds^2` names the derived unit
+    /// `t` (D-3111, `write_type_in`): diagnostics, `T.name` and `T.unit` print
+    /// `Force` instead of the product.  A base unit (`const S = Seconds`) is
+    /// never renamed.  The type keeps its product name for `write_type`.
+    pub fn name_unit(self: &mut Self, t: TypeId, name: []u8) Abort!void {
+        if self.distinct_of(t).is_none() or self.is_base_unit(t) { return Ok() }
+        let n = self.name(name)?
+        oom(self.unit_aliases.push(UnitAlias { unit: t, name: n }))?
+        oom(self.nominal_names.push(n))
+    }
+
+    // A unit with no factor but itself: `Seconds`, `Millis`.
+    fn is_base_unit(self: &Self, t: TypeId) bool {
+        let fs = self.unit_factors(t)
+        fs.len == 0 or (fs.len == 1 and fs[0].unit == t)
+    }
+
+    /// The unit `t` as diagnostics in module `view` print it (D-3111, lane
+    /// units-5): an alias declared in `view`, else one declared beside the
+    /// unit's base units (`std.units.MetersPerSecond`), else the product
+    /// of its factors; each name without its module path when that is
+    /// unambiguous (`short_name`).
+    fn write_unit_in(self: &Self, t: TypeId, view: []u8, out: &mut List(u8)) Abort!void {
+        let d = self.distinct_of(t) ?? return Err(Abort.Internal)
+        if self.is_base_unit(t) { return self.short_name(d.name, view, out) }
+        let fs = self.unit_factors(t)
+        if self.alias_in(t, fs, view) is Some(a) { return self.short_name(a, view, out) }
+        self.write_unit_view(fs, Some(view), out)
+    }
+
+    // The alias of the derived unit `t` (factors `fs`) that `write_unit_in` prints.
+    fn alias_in(self: &Self, t: TypeId, fs: []UnitPow, view: []u8) ?Text {
+        var beside_units: ?Text = None
+        for a in self.unit_aliases.as_slice() {
+            if a.unit != t { continue }
+            let m = module_of(self.text(a.name))
+            if m == view { return Some(a.name) }
+            if beside_units.is_none() and self.declares_factor(fs, m) {
+                beside_units = Some(a.name)
+            }
+        }
+        beside_units
+    }
+
+    // True when the module `m` declares one of the base units `fs`.
+    fn declares_factor(self: &Self, fs: []UnitPow, m: []u8) bool {
+        for f in fs {
+            if self.distinct_of(f.unit) is Some(d) and module_of(self.text(d.name)) == m {
+                return true
+            }
+        }
+        false
+    }
+
+    // `q` (a qualified name) without its module path when it is declared in
+    // `view` or no other distinct type or unit alias has the same last segment.
+    fn short_name(self: &Self, q: Text, view: []u8, out: &mut List(u8)) Abort!void {
+        let full = self.text(q)
+        let m = module_of(full)
+        let short = last_segment(full)
+        var unique = true
+        if m.len > 0 and m != view {
+            for other in self.nominal_names.as_slice() {
+                let o = self.text(other)
+                if o != full and last_segment(o) == short { unique = false }
+            }
+        }
+        oom(out.extend_from_slice(if unique { short } else { full }))
+    }
+
     /// `fs` as a unit in the diagnostics' spelling (D-3022): `Meters/Seconds^2`,
     /// `Kilograms*Meters/Seconds^2`, `Meters/(Kilograms*Seconds)`, `1/Seconds`.
     fn write_unit(self: &Self, fs: []UnitPow, out: &mut List(u8)) Abort!void {
+        self.write_unit_view(fs, None, out)
+    }
+
+    // `write_unit`, each factor named as `short_name` gives it in `view`.
+    fn write_unit_view(self: &Self, fs: []UnitPow, view: ?[]u8, out: &mut List(u8)) Abort!void {
         var ups: usize = 0
         var downs: usize = 0
         for f in fs {
             if f.pow > 0 { ups +%= 1 } else { downs +%= 1 }
         }
         if ups == 0 { oom(out.push(49))? }  // "1/Seconds"
-        self.write_factors(fs, true, out)?
+        self.write_factors(fs, true, view, out)?
         if downs == 0 { return Ok() }
         oom(out.push(47))?  // `/`
         if downs > 1 { oom(out.push(40))? }
-        self.write_factors(fs, false, out)?
+        self.write_factors(fs, false, view, out)?
         if downs > 1 { oom(out.push(41))? }
         Ok()
     }
 
     // The factors of `fs` with positive powers (`up`) or negative ones, as
     // `A*B^2` (the exponent's magnitude).
-    fn write_factors(self: &Self, fs: []UnitPow, up: bool, out: &mut List(u8)) Abort!void {
+    fn write_factors(
+        self: &Self,
+        fs: []UnitPow,
+        up: bool,
+        view: ?[]u8,
+        out: &mut List(u8),
+    ) Abort!void {
         var first = true
         for f in fs {
             if (f.pow > 0) != up { continue }
             if not first { oom(out.push(42))? }  // `*`
             first = false
             let d = self.distinct_of(f.unit) ?? return Err(Abort.Internal)
-            oom(out.extend_from_slice(self.text(d.name)))?
+            match view {
+                Some(v) => self.short_name(d.name, v, out)?,
+                None => oom(out.extend_from_slice(self.text(d.name)))?,
+            }
             let p = f.pow as i64
             let mag: u64 = if p < 0 { (0 - p) as u64 } else { p as u64 }
             if mag != 1 {
@@ -2109,6 +2223,18 @@ pub const Types = linear struct {
     /// Whether struct / enum `t` was declared in the standard library.
     pub fn is_std(self: &Self, t: TypeId) bool {
         mem.index_of(TypeId, self.std_nominals.as_slice(), t).is_some()
+    }
+
+    /// Records struct `t` as marked `@annotation` (D-3016).
+    pub fn mark_annotation(self: &mut Self, t: TypeId) Abort!void {
+        Ok(self.annotation_types.push(t)?)
+    }
+
+    /// Whether `t` may be written as `@t(..)` and read with
+    /// `f.annotation(t)`: a struct marked `@annotation`, or (until phase B
+    /// marks std's own, D-3016) any struct of the standard library.
+    pub fn is_annotation_type(self: &Self, t: TypeId) bool {
+        mem.index_of(TypeId, self.annotation_types.as_slice(), t).is_some() or self.is_std(t)
     }
 
     /// Sets the span, module, hygiene and gensym link base of struct /
@@ -3248,9 +3374,65 @@ const Piece = enum { T(TypeId), S(u32), Name(Text), Num(u64), Lo(Bound), Hi(Boun
 /// parts (sema's C002), so it needs no recursion.
 pub fn write_type(ts: &Types, t: TypeId, out: &mut List(u8)) Abort!void {
     var st = List(Piece).init(ts.alloc)
-    let r = write_pieces(ts, t, out, &mut st)
+    let r = write_pieces(ts, t, None, out, &mut st)
     st.deinit()
     r
+}
+
+/// `t` as a diagnostic about code in the module `view` (its qualified
+/// name, "" for the root) prints it: `write_type`, except that a unit of
+/// measure prints by `Types.write_unit_in` (an alias, short names; D-3111).
+pub fn write_type_in(ts: &Types, t: TypeId, view: []u8, out: &mut List(u8)) Abort!void {
+    var st = List(Piece).init(ts.alloc)
+    let r = write_pieces(ts, t, Some(view), out, &mut st)
+    st.deinit()
+    r
+}
+
+// The module path of the qualified name `q`: `std.units` of
+// `std.units.Seconds`, "" for a name without one.
+fn module_of(q: []u8) []u8 {
+    match last_dot(q) {
+        Some(i) => q.slice(0, i) ?? "",
+        None => "",
+    }
+}
+
+// The last segment of the qualified name `q`: `Seconds` of `std.units.Seconds`.
+fn last_segment(q: []u8) []u8 {
+    match last_dot(q) {
+        Some(i) => q.slice(i +% 1, q.len) ?? q,  // `i` < `q.len`
+        None => q,
+    }
+}
+
+fn last_dot(q: []u8) ?usize {
+    var i = q.len
+    while i > 0 {
+        i -= 1
+        if q[i] == b'.' { return Some(i) }
+    }
+    None
+}
+
+/// The unit of measure `t` as `T.unit` gives it (D-3111 amended, lane
+/// units-4): `write_type_in`'s spelling in `view` without module paths, so
+/// `std.units.Meters/std.units.Seconds` is `Meters/Seconds`.
+pub fn write_unit_name(ts: &Types, t: TypeId, view: []u8, out: &mut List(u8)) Abort!void {
+    var full = List(u8).init(ts.alloc)
+    defer full.deinit()
+    write_type_in(ts, t, view, &mut full)?
+    // Where the identifier being copied starts: a `.` after it drops it.
+    var segment = out.len()
+    for c in full.as_slice() {
+        if c == b'.' {
+            out.truncate(segment)
+            continue
+        }
+        oom(out.push(c))?
+        if not (ascii.is_alnum(c) or c == b'_') { segment = out.len() }
+    }
+    Ok()
 }
 
 /// charmi0's `repr(t)` for debugging output: `<type bool>`,
@@ -3308,25 +3490,29 @@ pub fn write_member_repr(ts: &Types, m: &InterfaceMember, out: &mut List(u8)) Ab
 
 fn spush(st: &mut List(Piece), p: Piece) Abort!void { Ok(st.push(p)?) }
 
-fn write_pieces(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+fn write_pieces(
+    ts: &Types,
+    t: TypeId,
+    view: ?[]u8,
+    out: &mut List(u8),
+    st: &mut List(Piece),
+) Abort!void {
     spush(st, Piece.T(t))?
-    loop {
-        let p = st.pop() ?? break
-        match p {
-            Piece.S(s) => put(out, at(LITS.get(s as usize)))?,
-            Piece.Name(n) => put(out, ts.text(n))?,
-            Piece.Num(n) => put_u64(out, n)?,
-            Piece.Lo(b) => put_bound(out, b)?,
-            Piece.Hi(b) => put_bound_plus_one(out, b)?,
-            Piece.T(id) => write_one(ts, id, out, st)?,
-        }
-    }
-    Ok()
+    write_rest(ts, view, out, st)
 }
 
 // Writes the head of `t` and pushes its parts (in reverse).
-fn write_one(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
-    if ts.distinct_of(t) is Some(d) { return put(out, ts.text(d.name)) }
+fn write_one(
+    ts: &Types,
+    t: TypeId,
+    view: ?[]u8,
+    out: &mut List(u8),
+    st: &mut List(Piece),
+) Abort!void {
+    if ts.distinct_of(t) is Some(d) {
+        if view is Some(v) and ts.is_unit(t) { return ts.write_unit_in(t, v, out) }
+        return put(out, ts.text(d.name))
+    }
     match k(ts, t) {
         Ty.Int(i) => put(out, at(INT_NAMES.get(i as usize)))?,
         Ty.Float(b) => put(out, if b == 32 { "f32" } else { "f64" })?,
@@ -3524,7 +3710,7 @@ fn push_result(
 pub fn option_name(ts: &Types, payload: TypeId, out: &mut List(u8)) Abort!void {
     var st = List(Piece).init(ts.alloc)
     let r = match push_option(ts, payload, out, &mut st) {
-        Ok(_) => write_rest(ts, out, &mut st),
+        Ok(_) => write_rest(ts, None, out, &mut st),
         Err(e) => Err(e),
     }
     st.deinit()
@@ -3535,14 +3721,14 @@ pub fn option_name(ts: &Types, payload: TypeId, out: &mut List(u8)) Abort!void {
 pub fn result_name(ts: &Types, ok: TypeId, err: TypeId, out: &mut List(u8)) Abort!void {
     var st = List(Piece).init(ts.alloc)
     let r = match push_result(ts, ok, err, out, &mut st) {
-        Ok(_) => write_rest(ts, out, &mut st),
+        Ok(_) => write_rest(ts, None, out, &mut st),
         Err(e) => Err(e),
     }
     st.deinit()
     r
 }
 
-fn write_rest(ts: &Types, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
+fn write_rest(ts: &Types, view: ?[]u8, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
     loop {
         let p = st.pop() ?? break
         match p {
@@ -3551,7 +3737,7 @@ fn write_rest(ts: &Types, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
             Piece.Num(n) => put_u64(out, n)?,
             Piece.Lo(b) => put_bound(out, b)?,
             Piece.Hi(b) => put_bound_plus_one(out, b)?,
-            Piece.T(id) => write_one(ts, id, out, st)?,
+            Piece.T(id) => write_one(ts, id, view, out, st)?,
         }
     }
     Ok()

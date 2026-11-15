@@ -69,9 +69,10 @@ class DistinctTest(unittest.TestCase):
         self.assertIn("let n: NodeId", self.hover("n == 3"))
 
     def test_hover_on_a_derived_unit(self):
-        # Units of measure (D-3021, D-3022): the product prints as its factors.
+        # Units of measure (D-3021, D-3022): the alias's hover shows the product
+        # as its factors; a value of the alias type prints the alias by name.
         self.assertIn("const Speed: type = Meters/Seconds", self.hover("Speed = Meters"))
-        self.assertIn("v: Meters/Seconds", self.hover("v = speed"))
+        self.assertIn("let v: Speed", self.hover("v = speed"))
 
     def test_hover_on_a_niche_type(self):
         h = self.hover("EdgeId = distinct")
