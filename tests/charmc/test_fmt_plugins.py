@@ -37,7 +37,7 @@ FINDINGS = (
     "  help: take an `Allocator` parameter\n"
     "a.charmi:6:5: note[println-method]: call `println` on the writer\n"
     "  rewrite: out.println(x.unwrap())\n"
-    "a.charmi:6:21: warning[unwrap]: `unwrap` panics on `None`\n"
+    "a.charmi:6:23: warning[unwrap]: `unwrap` panics on `None`\n"
     "  help: match the option, or use `??`\n"
 )
 
@@ -67,7 +67,7 @@ class RuleFlagTests(Tmp):
         self.write("a.charmi", "fn f(x: ?i32) i32 {\n    x.unwrap()\n}\n")
         r = run(["--rule", RULES, "--check", "a.charmi"], self.dir)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertEqual(r.stderr, "a.charmi:2:5: warning[unwrap]: `unwrap` panics on `None`\n"
+        self.assertEqual(r.stderr, "a.charmi:2:7: warning[unwrap]: `unwrap` panics on `None`\n"
                                    "  help: match the option, or use `??`\n")
 
     def test_a_module_path_call_is_not_a_method(self) -> None:
@@ -75,7 +75,7 @@ class RuleFlagTests(Tmp):
                                        '    Rule { name: "page", on: .Method("page"), action: .Lint, message: "m" },\n]\n')
         self.write("a.charmi", "import std.heap\n\nfn f() void {\n    let a = heap.page()\n    let b = x.page()\n}\n")
         r = run(["--rule", rules, "--check", "a.charmi"], self.dir)
-        self.assertEqual(r.stderr, "a.charmi:5:13: warning[page]: m\n")
+        self.assertEqual(r.stderr, "a.charmi:5:15: warning[page]: m\n")
 
     def test_literal_and_import_matchers(self) -> None:
         rules = self.write("r.charmi", 'import std.syntax.Rule\n\npub const rules = [\n'
@@ -103,7 +103,7 @@ fn g(x: ?i32) void {
 """)
         r = run(["--rule", RULES, "--check", "a.charmi"], self.dir)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertEqual(r.stderr, "a.charmi:7:13: warning[unwrap]: `unwrap` panics on `None`\n"
+        self.assertEqual(r.stderr, "a.charmi:7:15: warning[unwrap]: `unwrap` panics on `None`\n"
                                    "  help: match the option, or use `??`\n")
 
     def test_same_output_twice(self) -> None:
@@ -123,7 +123,7 @@ fn g(x: ?i32) void {
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stderr,
                          f"{rules}:6:18: error: this field must be a string literal\n"
-                         "  help: plugins are read as constant data: write the text itself\n"
+                         "  help: plugins are read as constant data: write the text itself (a `const` or `++` is not followed)\n"
                          f"{rules}:6:66: error: `Rule` has no field `colour`\n"
                          "  help: its fields: name, on, action, message, help, rewrite, args, skip_tests\n")
 
@@ -133,7 +133,7 @@ fn g(x: ?i32) void {
         p = self.write("a.charmi", "fn h() void {\n    f(1)\n}\n")
         r = run(["--rule", rules, "a.charmi"], self.dir)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("a.charmi:2:5: note[r]: m (not rewritten: its `rewrite` names", r.stderr)
+        self.assertIn("a.charmi:2:5: note[r]: m (not rewritten: its `rewrite` uses `$2`, and this call has fewer arguments)\n", r.stderr)
         self.assertEqual(read(p), "fn h() void {\n    f(1)\n}\n")
 
     def test_usage(self) -> None:
@@ -145,6 +145,108 @@ fn g(x: ?i32) void {
         p = subprocess.run([charmc(), "check", RULES, "--stdlib", os.path.join(ROOT, "std")],
                            capture_output=True, text=True, timeout=300)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+def plugin(*rules: str) -> str:
+    """A plugin source with these `Rule { ... }` lines."""
+    return "import std.syntax.Rule\n\npub const rules = [\n" + "".join(f"    {r},\n" for r in rules) + "]\n"
+
+
+UNWRAP = 'Rule { name: "unwrap", on: .Method("unwrap"), action: .Lint, message: "m" }'
+PAGE = 'Rule { name: "page", on: .Call("std.heap.page"), action: .Forbid, message: "m" }'
+
+
+class ReviewRegressionTests(Tmp):
+    """Findings of the unit-1 correctness and ergonomics reviews."""
+
+    def check(self, rules: str, src: str, write: bool = False) -> subprocess.CompletedProcess:
+        r = self.write("r.charmi", rules)
+        self.write("a.charmi", src)
+        return run(["--rule", r, *([] if write else ["--check"]), "a.charmi"], self.dir)
+
+    def test_a_method_is_reported_at_its_name_and_suppressed_on_that_line(self) -> None:
+        chain = "fn f(x: ?i32) i32 {\n    x\n        .unwrap()\n}\n"
+        self.assertEqual(self.check(plugin(UNWRAP), chain).stderr, "a.charmi:3:10: warning[unwrap]: m\n")
+        allowed = chain.replace("        .unwrap()", "        // fmt-allow: unwrap\n        .unwrap()")
+        self.assertEqual(self.check(plugin(UNWRAP), allowed).stderr, "")
+
+    def test_suppression_with_crlf_and_on_a_member(self) -> None:
+        crlf = "fn f(x: ?i32) i32 {\r\n    x.unwrap()  // fmt-allow: unwrap\r\n}\r\n"
+        self.assertEqual(self.check(plugin(UNWRAP), crlf).stderr, "")
+        member = ("const S = struct {\n    v: i32,\n\n    // fmt-allow: unwrap\n"
+                  "    fn g(x: ?i32) i32 {\n        x.unwrap()\n    }\n}\n")
+        self.assertEqual(self.check(plugin(UNWRAP), member).stderr, "")
+
+    def test_an_allow_inside_a_string_silences_nothing(self) -> None:
+        src = 'fn f(x: ?i32) void {\n    g(x.unwrap(), "// fmt-allow: unwrap")\n}\n'
+        self.assertEqual(self.check(plugin(UNWRAP), src).stderr, "a.charmi:2:9: warning[unwrap]: m\n")
+
+    def test_calls_through_an_alias_or_an_item_import_but_not_an_unimported_name(self) -> None:
+        src = ("import std.heap as h\nimport std.heap.page\n\nfn f() void {\n"
+               "    let a = h.page()\n    let b = page()\n}\n")
+        r = self.check(plugin(PAGE), src)
+        self.assertEqual(r.stderr, "a.charmi:5:13: error[page]: m\na.charmi:6:13: error[page]: m\n")
+        self.assertEqual(self.check(plugin(PAGE), "fn f() void {\n    let a = heap.page()\n}\n").stderr, "")
+
+    def test_a_compound_receiver_is_parenthesized(self) -> None:
+        rule = 'Rule { name: "r", on: .Call("f"), args: 2, action: .Rewrite, message: "m", rewrite: "$1.g($2)" }'
+        r = self.check(plugin(rule), "fn h() void {\n    f(a + b, 1)\n}\n", write=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(os.path.join(self.dir, "a.charmi")), "fn h() void {\n    (a + b).g(1)\n}\n")
+
+    def test_overlapping_rewrites_apply_the_outer_one(self) -> None:
+        rule = 'Rule { name: "r", on: .Call("f"), action: .Rewrite, message: "m", rewrite: "g($1)" }'
+        r = self.check(plugin(rule), "fn h() void {\n    f(f(1))\n}\n")
+        self.assertEqual(r.stderr, "a.charmi:2:5: note[r]: m\n  rewrite: g(f(1))\n"
+                                   "a.charmi:2:7: note[r]: m (not rewritten: inside another rewrite; run again)\n"
+                                   "1 of 1 files would be rewritten\n")
+
+    def test_a_rewrite_that_does_not_parse_names_its_rule(self) -> None:
+        rule = 'Rule { name: "r", on: .Call("f"), action: .Rewrite, message: "m", rewrite: "$1 +" }'
+        r = self.check(plugin(rule), "fn h() void {\n    f(1)\n}\n", write=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a.charmi: the rewrites of `r` give code that does not parse; the file is left unchanged",
+                      r.stderr)
+        self.assertEqual(read(os.path.join(self.dir, "a.charmi")), "fn h() void {\n    f(1)\n}\n")
+
+    def test_an_ignored_file_is_left_to_itself(self) -> None:
+        r = self.check(plugin(PAGE), "// fmt: ignore-file\nimport std.heap\n\nfn f() void {\n    let a = heap.page()\n}\n")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_template_placeholders_are_checked_when_loading(self) -> None:
+        for tmpl, msg in (("g($10)", "names an argument past `$9`"), ("g($argsx)", "unknown `$` placeholder"),
+                          ("g($x)", "unknown `$` placeholder")):
+            rule = 'Rule { name: "r", on: .Call("f"), action: .Rewrite, message: "m", rewrite: "%s" }' % tmpl
+            r = self.check(plugin(rule), "fn h() void {}\n")
+            self.assertEqual(r.returncode, 2, tmpl)
+            self.assertIn(msg, r.stderr)
+
+    def test_plugin_shape_mistakes(self) -> None:
+        cases = (
+            (plugin(UNWRAP).replace("import std.syntax.Rule\n", ""), "does not import `std.syntax.Rule`"),
+            (plugin(UNWRAP.replace('"unwrap", on', '"Bad_Name", on')), "a rule's name is not kebab-case"),
+            (plugin(UNWRAP.replace('message: "m"', 'message: "m", message: "n"')), "this field is given twice"),
+            ("import std.syntax.Rule\n\nconst R = " + UNWRAP + "\n\npub const rules = [R]\n",
+             "each rule must be a `Rule { ... }` literal"),
+        )
+        for rules, msg in cases:
+            r = self.check(rules, "fn h() void {}\n")
+            self.assertEqual(r.returncode, 2, rules)
+            self.assertIn(msg, r.stderr)
+
+    def test_rule_flag_mistakes(self) -> None:
+        self.write("a.charmi", "fn h() void {}\n")
+        r = run(["--rule", "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`--rule` needs a FILE, a fmt plugin (not the option `--check`)", r.stderr)
+        r = run(["--rule", "nope.charmi", "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("error: cannot read fmt plugin `nope.charmi`", r.stderr)
+        one = self.write("one.charmi", plugin(UNWRAP))
+        two = self.write("two.charmi", plugin(UNWRAP))
+        r = run(["--rule", one, "--rule", two, "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("two rules have this name", r.stderr)
 
 
 class ManifestTests(Tmp):
@@ -184,7 +286,29 @@ class ManifestTests(Tmp):
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stderr, "error: `[fmt.rules]` names `nope`, which no fmt plugin defines\n"
-                                   "error: `fmt.rules.unwrap` must be \"allow\", \"lint\" or \"forbid\"\n")
+                                   "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
+                                   "error: `fmt.rules.unwrap` is \"loud\"\n"
+                                   "  help: write \"allow\" (off), \"lint\" (a warning) or \"forbid\" (an error)\n")
+
+    def test_every_unknown_name_is_reported_with_the_known_ones(self) -> None:
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrapp = "lint"\nnope = "warn"\nother = "lint"\n')
+        r = run(["--check", "src"], pkg)
+        self.assertEqual(r.returncode, 2)
+        known = "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
+        self.assertEqual(r.stderr, "error: `[fmt.rules]` names `unwrapp`, which no fmt plugin defines\n" + known +
+                         "error: `fmt.rules.nope` is \"warn\"\n"
+                         "  help: write \"allow\" (off), \"lint\" (a warning) or \"forbid\" (an error)\n"
+                         "error: `[fmt.rules]` names `other`, which no fmt plugin defines\n" + known)
+
+    def test_a_misspelt_allow_is_a_warning(self) -> None:
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nno-page-alloc = "allow"\n'
+                           'println-method = "allow"\n')
+        self.write("pkg/src/main.charmi", "fn main() void {}\n\nfn f(x: ?i32) i32 {\n    x.unwrap()  // fmt-allow: unwrapp\n}\n")
+        r = run(["--check", "src"], pkg)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("src/main.charmi:4:7: warning[unwrap]", r.stderr)
+        self.assertIn("src/main.charmi:4:31: warning: `// fmt-allow:` names `unwrapp`, which no fmt plugin defines\n",
+                      r.stderr)
 
     def test_without_fmt_nothing_changes(self) -> None:
         pkg = self.package("")

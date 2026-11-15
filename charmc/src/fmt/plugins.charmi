@@ -107,7 +107,38 @@ pub const Outcome = struct {
     pub rewrote: bool,
 }
 
+// Bytes the scanners below look for.
+const TAB: u8 = 9
+const NEWLINE: u8 = 10
+const CR: u8 = 13
+const SPACE: u8 = 32
+const DOLLAR: u8 = 36
+const COMMA: u8 = 44
+const DOT: u8 = 46
+const DASH: u8 = 45
+const BACKTICK: u8 = 96
+
+/// The suppression comment's marker: `// fmt-allow: NAME, NAME`.
+const ALLOW: []u8 = "fmt-allow:"
+
 fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn is_digit(b: u8) bool { b >= 48 and b <= 57 }
+
+fn is_ident_byte(b: u8) bool {
+    is_digit(b) or (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95
+}
+
+// `a.b.c` of an import's segments into `out`.
+fn join_syms(a: &Ast, segs: []ast.Sym, out: &mut List(u8)) Abort!void {
+    var k: usize = 0
+    for s in segs {
+        if k > 0 { add(out, ".")? }
+        add(out, a.name(s))?
+        k = k +% 1
+    }
+    Ok()
+}
 
 fn add_u32(out: &mut List(u8), n: u32) Abort!void {
     var div: u32 = 1000000000
@@ -259,13 +290,22 @@ fn str_lit(a: &Ast, id: NodeId) ?[]u8 {
     }
 }
 
-// An integer literal, or `Some(` one `)`.
+// The largest `args` a rule may name (a call has far fewer arguments).
+const MAX_ARGS: u32 = 255
+
+// An integer literal up to `MAX_ARGS`, or `Some(` one `)`.
 fn int_lit(a: &Ast, id: NodeId) ?u32 {
     let n = a.get(id) ?? return None
     let lit = match n.kind {
         Kind.IntLit(x) => x,
         Kind.Call(c) => {
             if c.args.len != 1 { return None }
+            let callee = a.get(c.callee) ?? return None
+            let is_some = match callee.kind {
+                Kind.Name(nm) => a.name(nm.ident) == "Some",
+                _ => false,
+            }
+            if not is_some { return None }
             let inner = a.get(*(a.list(c.args).get(0) ?? return None)) ?? return None
             match inner.kind {
                 Kind.IntLit(x) => x,
@@ -276,8 +316,10 @@ fn int_lit(a: &Ast, id: NodeId) ?u32 {
     }
     var v: u32 = 0
     for b in a.bytes(lit.value.digits) {
-        if b < 48 or b > 57 { return None }
+        if b == 95 { continue }  // `1_0`
+        if not is_digit(b) { return None }
         v = v *% 10 +% (b -% 48) as u32
+        if v > MAX_ARGS { return None }
     }
     Some(v)
 }
@@ -393,7 +435,14 @@ fn read_rule(
     let fields = match n.kind {
         Kind.StructLit(s) => a.list(s.fields),
         _ => {
-            bad(err, t, path, n.span.start, "each rule must be a `Rule { ... }` literal", "")?
+            bad(
+                err,
+                t,
+                path,
+                n.span.start,
+                "each rule must be a `Rule { ... }` literal",
+                "plugins are read as constant data: a `const` or a function call is not followed, so write the rule itself here",
+            )?
             return Ok(false)
         },
     }
@@ -411,6 +460,8 @@ fn read_rule(
     var ok = true
     var has_on = false
     var has_action = false
+    var seen = List([]u8).init(alloc)
+    defer seen.deinit()
     for f in fields {
         let fi = match a.get(f) {
             Some(x) => match x.kind {
@@ -422,20 +473,19 @@ fn read_rule(
         let key = a.name(fi.name)
         let v = fi.value
         let at = start_of(t, v)
+        var twice = false
+        for k in seen.iter() {
+            if *k == key { twice = true }
+        }
+        if twice {
+            bad(err, t, path, start_of(t, f), "this field is given twice", "keep one of them")?
+            ok = false
+            continue
+        }
+        seen.push(key)?
         if key == "name" or key == "message" or key == "help" or key == "rewrite" {
-            match str_lit(a, v) {
-                Some(s) => {
-                    let kept = set.keep(s)?
-                    if key == "name" {
-                        r.name = kept
-                    } else if key == "message" {
-                        r.message = kept
-                    } else if key == "help" {
-                        r.help = kept
-                    } else {
-                        r.rewrite = kept
-                    }
-                },
+            let s = match str_lit(a, v) {
+                Some(s) => s,
                 None => {
                     bad(
                         err,
@@ -443,10 +493,34 @@ fn read_rule(
                         path,
                         at,
                         "this field must be a string literal",
-                        "plugins are read as constant data: write the text itself",
+                        "plugins are read as constant data: write the text itself (a `const` or `++` is not followed)",
                     )?
                     ok = false
+                    continue
                 },
+            }
+            let problem = if key == "name" {
+                name_problem(s)
+            } else if key == "rewrite" {
+                template_problem(s)
+            } else {
+                None
+            }
+            if problem is Some(pr) {
+                let (msg, help) = pr
+                bad(err, t, path, at, msg, help)?
+                ok = false
+                continue
+            }
+            let kept = set.keep(s)?
+            if key == "name" {
+                r.name = kept
+            } else if key == "message" {
+                r.message = kept
+            } else if key == "help" {
+                r.help = kept
+            } else {
+                r.rewrite = kept
             }
         } else if key == "on" {
             has_on = true
@@ -554,6 +628,54 @@ fn read_rule(
     Ok(ok)
 }
 
+// Why `s` is not a rule name (kebab-case: `a-z`, `0-9`, `-`): a message and
+// its help, or None.
+fn name_problem(s: []u8) ?([]u8, []u8) {
+    let help = "rule names are kebab-case (`a-z`, `0-9` and `-`), e.g. `no-page-alloc`"
+    if s.len == 0 { return Some(("a rule's name is empty", help)) }
+    for b in s {
+        if not (is_digit(b) or (b >= 97 and b <= 122) or b == DASH) {
+            return Some(("a rule's name is not kebab-case", help))
+        }
+    }
+    None
+}
+
+// Why the `rewrite` template `s` cannot be filled in: a message and its help,
+// or None.  `$1`..`$9` are single digits; `$args` and `$recv` end at a byte
+// that cannot continue a name.
+fn template_problem(s: []u8) ?([]u8, []u8) {
+    let help =
+        "`$0` the match, `$1`..`$9` the arguments, `$args` all of them, `$recv` the receiver, `$$` a `$`"
+    var i: usize = 0
+    while i < s.len {
+        if s[i] != DOLLAR {
+            i = i +% 1
+            continue
+        }
+        let rest = s.slice(i, s.len) ?? ""
+        let next = *(s.get(i +% 1) ?? &0u8)
+        var len: usize = 0
+        if next == DOLLAR {
+            len = 2
+        } else if is_digit(next) {
+            if is_digit(*(s.get(i +% 2) ?? &0u8)) {
+                return Some(("a `rewrite` names an argument past `$9`", help))
+            }
+            len = 2
+        } else if mem.starts_with(u8, rest, "$args") or mem.starts_with(u8, rest, "$recv") {
+            len = 5
+        } else {
+            return Some(("a `rewrite` has an unknown `$` placeholder", help))
+        }
+        if len == 5 and is_ident_byte(*(s.get(i +% len) ?? &0u8)) {
+            return Some(("a `rewrite` has an unknown `$` placeholder", help))
+        }
+        i = i +% len
+    }
+    None
+}
+
 /// Reads the plugin at `path` into `set`; false after messages in `err`.
 pub fn load_file(
     env: &Env,
@@ -583,6 +705,18 @@ pub fn load_file(
         add(err, "error: fmt plugin `")?
         add(err, path)?
         add(err, "` has syntax errors\n")?
+        return Ok(false)
+    }
+    var imps = List(u8).init(alloc)
+    defer imps.deinit()
+    imports_of(&t, &mut imps)?
+    if not imports_syntax(imps.as_slice()) {
+        add(err, "error: fmt plugin `")?
+        add(err, path)?
+        add(
+            err,
+            "` does not import `std.syntax.Rule`\n  help: add `import std.syntax.Rule`: the rules are `std.syntax.Rule` values, which `charmc check` type-checks\n",
+        )?
         return Ok(false)
     }
     var value: ?NodeId = None
@@ -628,6 +762,33 @@ pub fn load_file(
         if not read_rule(alloc, &t, path, e, set, err)? { ok = false }
     }
     Ok(ok)
+}
+
+// Whether the imports (`imports_of`) bring in `std.syntax` or a name in it.
+fn imports_syntax(imps: []u8) bool {
+    var start: usize = 0
+    while index_of(imps, start, "\n") is Some(nl) {
+        let line = imps.slice(start, nl) ?? ""
+        start = nl +% 1
+        let eq = index_of(line, 0, "=") ?? continue
+        let full = line.slice(eq +% 1, line.len) ?? ""
+        if full == "std.syntax" or mem.starts_with(u8, full, "std.syntax.") { return true }
+    }
+    false
+}
+
+// `  help: the rules: a, b, c` (of the loaded plugins) into `err`.
+fn rule_names_help(set: &Set, err: &mut List(u8)) Abort!void {
+    if set.rules.len() == 0 { return Ok() }
+    add(err, "  help: the rules of the fmt plugins: ")?
+    var k: usize = 0
+    for r in set.rules.iter() {
+        if k > 0 { add(err, ", ")? }
+        add(err, set.text(r.name))?
+        k = k +% 1
+    }
+    add(err, "\n")?
+    Ok()
 }
 
 fn dirname(p: []u8) []u8 {
@@ -739,11 +900,13 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
             ok = false
             continue
         }
-        var full = copy(alloc, dir)?
+        // A relative path is relative to charmi.toml's directory.
+        var full = copy(alloc, if mem.starts_with(u8, p, "/") { "" } else { dir })?
         defer full.deinit()
         add(&mut full, p)?
         if not load_file(env, ds, set, full.as_slice(), err)? { ok = false }
     }
+    let plugins_ok = ok
     start = 0
     let ls = levels.as_slice()
     while index_of(ls, start, "\n") is Some(nl) {
@@ -757,7 +920,18 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
             None => {
                 add(err, "error: `fmt.rules.")?
                 add(err, name)?
-                add(err, "` must be \"allow\", \"lint\" or \"forbid\"\n")?
+                add(err, "` is ")?
+                if lv.len == 0 {
+                    add(err, "not a string")?
+                } else {
+                    add(err, "\"")?
+                    add(err, lv)?
+                    add(err, "\"")?
+                }
+                add(
+                    err,
+                    "\n  help: write \"allow\" (off), \"lint\" (a warning) or \"forbid\" (an error)\n",
+                )?
                 ok = false
                 continue
             },
@@ -772,10 +946,12 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
             },
             None => false,
         }
-        if not found and ok {
+        // After a plugin failed to load, its rules are unknown: say nothing.
+        if not found and plugins_ok {
             add(err, "error: `[fmt.rules]` names `")?
             add(err, name)?
             add(err, "`, which no fmt plugin defines\n")?
+            rule_names_help(set, err)?
             ok = false
         }
     }
@@ -818,12 +994,7 @@ fn imports_of(t: &Tree, out: &mut List(u8)) Abort!void {
         let last = *(segs.get(segs.len -% 1) ?? continue)
         add(out, a.name(d.alias ?? last))?
         add(out, "=")?
-        var k: usize = 0
-        for s in segs {
-            if k > 0 { add(out, ".")? }
-            add(out, a.name(s))?
-            k = k +% 1
-        }
+        join_syms(a, segs, out)?
         add(out, "\n")?
     }
     Ok()
@@ -890,7 +1061,7 @@ fn matches(alloc: mem.Allocator, a: &Ast, imps: []u8, r: &Rule, what: []u8, id: 
                 var full = List(u8).init(alloc)
                 defer full.deinit()
                 expand(imps, p.as_slice(), &mut full)?
-                return Ok(full.as_slice() == what or p.as_slice() == what)
+                return Ok(full.as_slice() == what)
             }
             let f = match a.get(c.callee) {
                 Some(cn) => match cn.kind {
@@ -907,14 +1078,9 @@ fn matches(alloc: mem.Allocator, a: &Ast, imps: []u8, r: &Rule, what: []u8, id: 
             if r.on != On.Import { return Ok(false) }
             var p = List(u8).init(alloc)
             defer p.deinit()
-            var k: usize = 0
-            for s in a.sym_list(d.path) {
-                if k > 0 { add(&mut p, ".")? }
-                add(&mut p, a.name(s))?
-                k = k +% 1
-            }
+            join_syms(a, a.sym_list(d.path), &mut p)?
             let ps = p.as_slice()
-            Ok(ps == what or (mem.starts_with(u8, ps, what) and *(ps.get(what.len) ?? &0u8) == 46))
+            Ok(ps == what or (mem.starts_with(u8, ps, what) and *(ps.get(what.len) ?? &0u8) == DOT))
         },
         _ => {
             if r.on != On.Literal { return Ok(false) }
@@ -928,12 +1094,14 @@ fn matches(alloc: mem.Allocator, a: &Ast, imps: []u8, r: &Rule, what: []u8, id: 
     }
 }
 
-/// One match.
+/// One match: `start`..`end` is the matched code (what a rewrite replaces);
+/// `at` is where it is reported and suppressed (a method call's name).
 const Finding = struct {
     rule: u32,
     node: NodeId,
     start: u32,
     end: u32,
+    at: u32,
 }
 
 // Position order, the outermost first, then rule order.
@@ -943,77 +1111,143 @@ fn before(x: &Finding, y: &Finding) bool {
     x.rule < y.rule
 }
 
-fn sort(fs: &mut List(Finding)) void {
-    var i: usize = 1
-    while i < fs.len() {
-        var j = i
-        while j > 0 and before(&fs[j], &fs[j -% 1]) {
-            let t = fs[j]
-            fs[j] = fs[j -% 1]
-            fs[j -% 1] = t
-            j = j -% 1
-        }
-        i = i +% 1
+fn same(x: &Finding, y: &Finding) bool {
+    x.rule == y.rule and x.start == y.start and x.end == y.end
+}
+
+// Where a match of `r` at node `id` (spanning from `start`) is reported: a
+// method call at its name (`x.unwrap()` at `unwrap`), anything else at its start.
+fn report_at(a: &Ast, r: &Rule, id: NodeId, start: u32) u32 {
+    if r.on != On.Method { return start }
+    let n = a.get(id) ?? return start
+    let c = match n.kind {
+        Kind.Call(c) => c,
+        _ => return start,
+    }
+    match (a.get(c.callee) ?? return start).kind {
+        Kind.Field(f) => f.name_span.start,
+        _ => start,
     }
 }
 
 // -- suppression ----------------------------------------------------------------------
 
-// Whether line `line` (from 1) of `text` holds `// fmt-allow:` naming `name`;
-// `own`: the comment must be alone on its line.
-fn allows_at(t: &Tree, text: []u8, line: u32, name: []u8, own: bool) bool {
-    if line == 0 { return false }
-    let s = *(t.lines.get((line -% 1) as usize) ?? return false) as usize
+fn blank(s: []u8) bool {
+    for b in s {
+        if b != SPACE and b != TAB { return false }
+    }
+    true
+}
+
+fn is_separator(b: u8) bool { b == SPACE or b == COMMA or b == TAB or b == NEWLINE or b == CR }
+
+// Line `line` (from 1) of `text`; "" past the end.
+fn line_text(t: &Tree, text: []u8, line: u32) []u8 {
+    if line == 0 { return "" }
+    let s = *(t.lines.get((line -% 1) as usize) ?? return "") as usize
     let e = match t.lines.get(line as usize) {
         Some(x) => *x as usize,
         None => text.len,
     }
-    let l = text.slice(s, e) ?? ""
+    text.slice(s, e) ?? ""
+}
+
+// The `// fmt-allow:` comment on line text `l`: the offset of its names in
+// `l` and the names' text; None without one.  The `//` starts the line or
+// follows a blank (not a `"// fmt-allow"` in a string or in a comment's
+// quoted example); `own`: the comment must be alone on its line.
+fn allow_names(l: []u8, own: bool) ?(usize, []u8) {
     var from: usize = 0
     while index_of(l, from, "//") is Some(c) {
         from = c +% 2
+        if c > 0 and not blank(l.slice(c -% 1, c) ?? "") { continue }
         var k = c +% 2
-        while k < l.len and l[k] == 32 { k = k +% 1 }
-        let rest = l.slice(k, l.len) ?? ""
-        if not mem.starts_with(u8, rest, "fmt-allow:") { continue }
-        if own {
-            for b in l.slice(0, c) ?? "" {
-                if b != 32 and b != 9 { return false }
-            }
-        }
-        // The names, separated by commas and spaces.
-        let names = rest.slice(10, rest.len) ?? ""
-        var i: usize = 0
-        while i < names.len {
-            while i < names.len and
-                (names[i] == 32 or names[i] == 44 or names[i] == 9 or names[i] == 10) { i = i +% 1 }
-            let st = i
-            while i < names.len and
-                names[i] != 32 and
-                names[i] != 44 and
-                names[i] != 9 and
-                names[i] != 10 { i = i +% 1 }
-            if (names.slice(st, i) ?? "") == name and i > st { return true }
-        }
-        return false
+        while k < l.len and l[k] == SPACE { k = k +% 1 }
+        if not mem.starts_with(u8, l.slice(k, l.len) ?? "", ALLOW) { continue }
+        if own and not blank(l.slice(0, c) ?? "") { return None }
+        let off = k +% ALLOW.len
+        return Some((off, l.slice(off, l.len) ?? ""))
+    }
+    None
+}
+
+// The next name of a comma- or blank-separated list, from `*i`: its offset
+// and text; None at the end.
+fn next_name(names: []u8, i: &mut usize) ?(usize, []u8) {
+    while *i < names.len and is_separator(names[*i]) { *i = *i +% 1 }
+    let st = *i
+    while *i < names.len and not is_separator(names[*i]) { *i = *i +% 1 }
+    if *i == st { return None }
+    Some((st, names.slice(st, *i) ?? ""))
+}
+
+// Whether line `line` holds `// fmt-allow:` naming `name`.
+fn allows_at(t: &Tree, text: []u8, line: u32, name: []u8, own: bool) bool {
+    let names = match allow_names(line_text(t, text, line), own) {
+        Some((_, ns)) => ns,
+        None => return false,
+    }
+    var i: usize = 0
+    while next_name(names, &mut i) is Some((_, n)) {
+        if n == name { return true }
     }
     false
 }
 
-// Whether a finding of `name` at `start` is silenced: by a comment on its line,
-// alone on the line above, or alone on the line above the item it is in.
-fn suppressed(t: &Tree, text: []u8, name: []u8, start: u32) bool {
-    let line = t.line(start)
+// Whether offset `at` is the first non-blank byte of its line.
+fn starts_line(t: &Tree, text: []u8, at: u32) bool {
+    let s = *(t.lines.get((t.line(at) -% 1) as usize) ?? &0u32)
+    blank(text.slice(s as usize, at as usize) ?? "x")
+}
+
+// Whether a finding of `name` reported at `at` (in code from `start`) is
+// silenced: by a comment on its line, alone on the line above, or alone on
+// the line above a construct holding it that starts its line (an item, a
+// member, a statement).
+fn suppressed(t: &Tree, text: []u8, name: []u8, at: u32, start: u32) bool {
+    let line = t.line(at)
     if allows_at(t, text, line, name, false) or allows_at(t, text, line -% 1, name, true) {
         return true
     }
-    for it in t.items() {
-        let sp = t.a.span(it) ?? continue
-        if sp.start <= start and start < sp.end {
-            return allows_at(t, text, t.line(sp.start) -% 1, name, true)
+    var i: u32 = 0
+    while i < t.a.len() {
+        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i = i +% 1
+        let sp = t.a.span(id) ?? continue
+        if sp.start <= start and
+            start < sp.end and
+            starts_line(t, text, sp.start) and
+            allows_at(t, text, t.line(sp.start) -% 1, name, true) {
+            return true
         }
     }
     false
+}
+
+// A warning for each `// fmt-allow:` name that no rule has: a misspelt name
+// would silently silence nothing.
+fn unknown_allows(set: &Set, t: &Tree, text: []u8, path: []u8, out: &mut List(u8)) Abort!void {
+    var line: u32 = 1
+    while (line as usize) <= t.lines.len() {
+        let l = line_text(t, text, line)
+        if allow_names(l, false) is Some((off, names)) {
+            var i: usize = 0
+            while next_name(names, &mut i) is Some((st, n)) {
+                if set.find(n).is_some() { continue }
+                add(out, path)?
+                add(out, ":")?
+                add_u32(out, line)?
+                add(out, ":")?
+                add_u32(out, (u32.try_from(off +% st) ?? 0) +% 1)?
+                add(out, ": warning: `// fmt-allow:` names `")?
+                add(out, n)?
+                add(out, "`, which no fmt plugin defines\n")?
+                rule_names_help(set, out)?
+            }
+        }
+        line = line +% 1
+    }
+    Ok()
 }
 
 fn in_test(t: &Tree, start: u32) bool {
@@ -1028,17 +1262,30 @@ fn in_test(t: &Tree, start: u32) bool {
 
 // -- rewriting --------------------------------------------------------------------------
 
-// The replacement of `r`'s template for node `id` into `out`; false when it
-// names an argument the call does not have.
-fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort!bool {
-    let whole = a.span(id) ?? return Ok(false)
+// Whether node `id` can take `.x` without parentheses.
+fn is_primary(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return true
+    match n.kind {
+        Kind.Name(_) => true,
+        Kind.Field(_) => true,
+        Kind.Call(_) => true,
+        Kind.Index(_) => true,
+        Kind.Paren(_) => true,
+        _ => literal_kind(&n.kind).is_some(),
+    }
+}
+
+// Template `tmpl` filled in for node `id` into `out`: None, or the placeholder
+// (`$3`, `$recv`) this code has nothing for.  A receiver or argument followed
+// by `.` in the template is parenthesized unless primary (`(a + b).f()`).
+fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort!?[]u8 {
     var args: []NodeId = &[]
-    var recv: ?Span = None
+    var recv: ?NodeId = None
     if a.get(id) is Some(n) {
         if n.kind is Kind.Call(c) {
             args = a.list(c.args)
             if a.get(c.callee) is Some(cn) {
-                if cn.kind is Kind.Field(f) { recv = a.span(f.base) }
+                if cn.kind is Kind.Field(f) { recv = Some(f.base) }
             }
         }
     }
@@ -1046,41 +1293,43 @@ fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort
     while tmpl.get(i) is Some(bp) {
         let b = *bp
         let rest = tmpl.slice(i, tmpl.len) ?? ""
-        let digit = *(tmpl.get(i +% 1) ?? &0u8)
-        if b != 36 {
+        let next = *(tmpl.get(i +% 1) ?? &0u8)
+        if b != DOLLAR {
             out.push(b)?
             i = i +% 1
-        } else if mem.starts_with(u8, rest, "$$") {
+            continue
+        }
+        if next == DOLLAR {
             add(out, "$")?
             i = i +% 2
-        } else if mem.starts_with(u8, rest, "$args") {
+            continue
+        }
+        if mem.starts_with(u8, rest, "$args") {
             if args.get(0) is Some(first) {
-                let f = a.span(*first) ?? return Ok(false)
-                let l = a.span(*(args.get(args.len -% 1) ?? first)) ?? return Ok(false)
+                let f = a.span(*first) ?? return Err(Abort.Internal)
+                let l = a.span(*(args.get(args.len -% 1) ?? first)) ?? return Err(Abort.Internal)
                 add(out, text.slice(f.start as usize, l.end as usize) ?? "")?
             }
             i = i +% 5
-        } else if mem.starts_with(u8, rest, "$recv") {
-            match recv {
-                Some(s) => add(out, text_at(text, s))?,
-                None => return Ok(false),
-            }
-            i = i +% 5
-        } else if digit >= 48 and digit <= 57 {
-            let k = (digit -% 48) as usize
-            if k == 0 {
-                add(out, text_at(text, whole))?
-            } else {
-                let arg = *(args.get(k -% 1) ?? return Ok(false))
-                add(out, text_at(text, a.span(arg) ?? return Ok(false)))?
-            }
-            i = i +% 2
-        } else {
-            add(out, "$")?
-            i = i +% 1
+            continue
         }
+        // `$recv`, `$0`..`$9` (`template_problem` refused anything else).
+        let (node, len): (NodeId, usize) = if mem.starts_with(u8, rest, "$recv") {
+            (recv ?? return Ok(Some("$recv")), 5)
+        } else if is_digit(next) {
+            let k = (next -% 48) as usize
+            let nd = if k == 0 { id } else { *(args.get(k -% 1) ?? return Ok(rest.slice(0, 2))) }
+            (nd, 2)
+        } else {
+            return Err(Abort.Internal)
+        }
+        let wrap = *(tmpl.get(i +% len) ?? &0u8) == DOT and not is_primary(a, node)
+        if wrap { add(out, "(")? }
+        add(out, text_at(text, a.span(node) ?? return Err(Abort.Internal)))?
+        if wrap { add(out, ")")? }
+        i = i +% len
     }
-    Ok(true)
+    Ok(None)
 }
 
 // -- the run --------------------------------------------------------------------------
@@ -1145,6 +1394,8 @@ pub fn run(
     var imps = List(u8).init(alloc)
     defer imps.deinit()
     imports_of(&t, &mut imps)?
+    // Most files have no suppression comment: skip the search for them.
+    let any_allow = index_of(text, 0, ALLOW).is_some()
     var found = List(Finding).init(alloc)
     defer found.deinit()
     var i: u32 = 0
@@ -1161,38 +1412,46 @@ pub fn run(
                 continue
             }
             if r.skip_tests and in_test(&t, sp.start) { continue }
-            if suppressed(&t, text, set.text(r.name), sp.start) { continue }
-            // A node the parser made twice (a retried parse) is one finding.
-            var dup = false
-            for f in found.iter() {
-                if f.rule == rk and f.start == sp.start and f.end == sp.end { dup = true }
-            }
-            if not dup { found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end })? }
+            let at = report_at(&t.a, r, id, sp.start)
+            if any_allow and suppressed(&t, text, set.text(r.name), at, sp.start) { continue }
+            found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end, at: at })?
         }
     }
-    sort(&mut found)
+    found.sort_by(before)?
     var last: u32 = 0
     var rep = List(u8).init(alloc)
     defer rep.deinit()
+    // The names of the rules whose rewrites were applied, for a failed parse.
+    var applied = List(u8).init(alloc)
+    defer applied.deinit()
+    var prev: ?Finding = None
     for f in found.iter() {
+        // A node the parser made twice (a retried parse) is one finding.
+        if prev is Some(p) {
+            if same(&p, f) { continue }
+        }
+        prev = Some(*f)
         let r = set.rules.get(f.rule as usize) ?? continue
         if r.level != Level.Rewrite {
             if r.level == Level.Forbid { res.failed = true }
-            report(messages, set, &t, path, r, f.start, None, "")?
+            report(messages, set, &t, path, r, f.at, None, "")?
             continue
         }
         rep.clear()
-        if not render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)? {
-            report(
-                messages,
-                set,
-                &t,
-                path,
-                r,
-                f.start,
-                None,
-                " (not rewritten: its `rewrite` names `$recv` or an argument this code does not have)",
+        if render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)? is Some(missing) {
+            var note = List(u8).init(alloc)
+            defer note.deinit()
+            add(&mut note, " (not rewritten: its `rewrite` uses `")?
+            add(&mut note, missing)?
+            add(
+                &mut note,
+                if missing == "$recv" {
+                    "`, and this call has no receiver)"
+                } else {
+                    "`, and this call has fewer arguments)"
+                },
             )?
+            report(messages, set, &t, path, r, f.at, None, note.as_slice())?
             res.failed = true
             continue
         }
@@ -1203,18 +1462,25 @@ pub fn run(
                 &t,
                 path,
                 r,
-                f.start,
-                Some(rep.as_slice()),
+                f.at,
+                None,
                 " (not rewritten: inside another rewrite; run again)",
             )?
             continue
         }
-        report(messages, set, &t, path, r, f.start, Some(rep.as_slice()), "")?
+        report(messages, set, &t, path, r, f.at, Some(rep.as_slice()), "")?
         add(out, text.slice(last as usize, f.start as usize) ?? "")?
         add(out, rep.as_slice())?
         last = f.end
         res.rewrote = true
+        if not names_listed(applied.as_slice(), set.text(r.name)) {
+            if applied.len() > 0 { add(&mut applied, ", ")? }
+            add(&mut applied, "`")?
+            add(&mut applied, set.text(r.name))?
+            add(&mut applied, "`")?
+        }
     }
+    if any_allow and not set.only { unknown_allows(set, &t, text, path, messages)? }
     if res.rewrote {
         add(out, text.slice(last as usize, text.len) ?? "")?
         var check = parse(alloc, path, out.as_slice())?
@@ -1223,9 +1489,11 @@ pub fn run(
         if not parses {
             add(messages, "error: ")?
             add(messages, path)?
+            add(messages, ": the rewrites of ")?
+            add(messages, applied.as_slice())?
             add(
                 messages,
-                ": the rewrites above give code that does not parse; the file is left unchanged\n  help: fix the rules' `rewrite` templates (`charmc fmt --rule FILE --check` shows the result)\n",
+                " give code that does not parse; the file is left unchanged\n  help: fix the `rewrite` template (`charmc fmt --rule FILE --check` shows each result)\n",
             )?
             out.clear()
             res.rewrote = false
@@ -1233,6 +1501,20 @@ pub fn run(
         }
     }
     Ok(res)
+}
+
+// Whether "`a`, `b`" lists `name`.
+fn names_listed(list: []u8, name: []u8) bool {
+    var start: usize = 0
+    while index_of(list, start, name) is Some(k) {
+        start = k +% 1
+        if k > 0 and
+            *(list.get(k -% 1) ?? &0u8) == BACKTICK and
+            *(list.get(k +% name.len) ?? &0u8) == BACKTICK {
+            return true
+        }
+    }
+    false
 }
 
 test "a template fills in arguments and the receiver" {

@@ -440,11 +440,13 @@ def cmd_fmt_try(args: argparse.Namespace) -> int:
     """Run an ad-hoc fmt plugin (stdin, or --rules FILE) over PATHS: `charmc fmt --rule F --check` (writes with
     --rewrite).  The rule source is kept under build/fmt-try/ so it can be moved into tools/fmt/ when it is right."""
     top = git("rev-parse", "--show-toplevel") or ROOT
+    out_dir = os.path.join(top, "build", "fmt-try")
+    os.makedirs(out_dir, exist_ok=True)
     if args.rules:
         rules = os.path.abspath(args.rules)
     else:
-        out_dir = os.path.join(top, "build", "fmt-try")
-        os.makedirs(out_dir, exist_ok=True)
+        if sys.stdin.isatty():
+            sys.exit("x fmt-try: write the rules on stdin (`./x fmt-try PATHS <<'EOF' ... EOF`) or pass --rules FILE")
         rules = unique_path(out_dir, f"r{time.strftime('%H%M%S', time.gmtime())}", ".charmi")
         with open(rules, "w", encoding="utf-8") as f:
             f.write(sys.stdin.read())
@@ -462,7 +464,7 @@ def cmd_fmt_try(args: argparse.Namespace) -> int:
     for line in lines[:TRY_OUTPUT]:
         print(line[:400])
     if len(lines) > TRY_OUTPUT:
-        log = rules + ".out"
+        log = os.path.join(out_dir, os.path.basename(rules) + ".out")
         with open(log, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         print(f"({len(lines) - TRY_OUTPUT} more lines in {os.path.relpath(log, top)})")
