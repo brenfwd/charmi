@@ -118,7 +118,7 @@ binds the `Str` view; inside another value, a `String` is compared with `==`).
 | equality | `==` | `==` | `==` |
 | trim | `str.trim(b)` (ASCII) | `trim()`, `trim_start()`, `trim_end()` | same |
 | prefix / suffix | `mem.starts_with` | `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix` | same |
-| find | `mem.index_of` (one element) | `find`, `rfind`, `contains` | same |
+| find | `mem.index_of` (one element), `mem.index_of_slice` (a run) | `find`, `rfind`, `contains` | same |
 | split | — | `split_once("=")`, `split(u32)`, `lines()` | `split_once`, `lines()` |
 | parse | `str.parse_int(b, radix)` | `parse_int(radix)` | `parse_int(radix)` |
 
@@ -328,7 +328,8 @@ perfect hash); Charmi's is ordinary comptime code in std, any `Map` key type.
 ### Strings and ASCII (phase 11r, D-1773)
 
 `std.ascii` classifies bytes: `is_digit`, `is_hex_digit`, `is_alpha`,
-`is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, and reads a digit with
+`is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, compares
+header names and keywords with `eq_ignore_case(a, b)`, and reads a digit with
 `to_digit(c) ?u8`; bytes of 0x80 and above are in no class, so
 UTF-8 passes through.  `std.str.parse` has the `u32` code-point forms
 (`is_ascii_digit`, ..); trimming is `Str.trim` in `std.str`.
@@ -1600,9 +1601,13 @@ const Config = struct {
 pub fn main(env: Env) !void {
     defer env.finish()
     let cfg = cli.parse(Config, &env)   // `--help` prints the help and exits 0; an error exits 2
+    if cfg.root.len == 0 { cli.fail(Config, &env, "`--root` is empty") }
     ..
 }
 ```
+
+A value whose type cannot say what is valid is checked after `parse`; `cli.fail(T, &env, why)` rejects it the
+way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint on stderr, exit 2).
 
 * **Options.**  Each field is `--field-name` (`_` in the field is `-` on the command line; both are accepted).
   `bool` is a switch: `--verbose`, `--no-verbose`, `--verbose=false`.  Integers, `Range`s, `f32` / `f64`, `[]u8`,

@@ -25,6 +25,8 @@ const Config = struct {
 pub fn main(env: Env) !void {
     defer env.finish()
     let cfg = cli.parse(Config, &env)  // `--help` prints help and exits 0; a bad option exits 2
+    // A check the type cannot make: rejected as `parse` rejects a bad option.
+    if cfg.root.len == 0 { cli.fail(Config, &env, "the directory is empty") }
     var out = env.stdout()
     out.println("serving {} on port {}", cfg.root, cfg.port)?
     out.println("level is warn: {}, verbose: {}", cfg.level == Level.Warn, cfg.verbose)?
