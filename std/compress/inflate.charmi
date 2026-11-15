@@ -423,6 +423,22 @@ fn next_member(st: &mut State) void {
     st.check = 0
 }
 
+// Starts a new stream of the same format: `fresh_state` but for the window,
+// the code lengths and the tables, which every block sets before it reads
+// them (a match never reaches before the stream's first byte: `BadDistance`).
+fn restart(st: &mut State) void {
+    next_member(st)
+    st.total = 0
+    st.err = 0
+    st.nlen = 0
+    st.ndist = 0
+    st.ncl = 0
+    st.idx = 0
+    st.stored_left = 0
+    if st.format == F_RAW { st.mode = M_BLOCK }
+    if st.format == F_ZLIB { st.check = 1 }
+}
+
 fn error_of(code: u8) InflateError {
     if code == E_TRUNCATED { return InflateError.Truncated }
     if code == E_BLOCK_TYPE { return InflateError.BadBlockType }
@@ -1018,18 +1034,48 @@ pub const Inflater = linear struct {
         // A `State` is plain data; the fields `fresh_state` sets
         // otherwise are set below.
         var b = mem.Box(State).new_zeroed(alloc)?
-        let f = format_code(format)
         let st = b.get_mut()
-        st.format = f
-        if f == F_RAW { st.mode = M_BLOCK } else { st.mode = M_HEADER }
-        st.hstep = G_FIXED
-        if f == F_ZLIB { st.check = 1 }
+        st.format = format_code(format)
+        restart(st)
         Ok(Inflater { st: b, alloc: alloc })
+    }
+
+    /// Makes the decoder ready for a new stream of the same format, keeping
+    /// its memory: one decoder serves every message of a connection
+    /// (`decompress` resets it by itself).  `limit` counts from here.
+    pub fn reset(self: &mut Self) void { restart(self.st.get_mut()) }
+
+    /// Decodes the one whole stream at the start of `data` (a gzip member in
+    /// gzip format) with this decoder's memory, appending at most `limit`
+    /// bytes to `out`; returns the bytes of `data` it used (what follows the
+    /// stream is left alone).  The decoder is `reset` first, so a failed or
+    /// unfinished stream before does not matter.  Input that ends inside the
+    /// stream is `Truncated`; on `Err` `out` is as it was.  The module's
+    /// `decompress` is this on a decoder made for the call.
+    pub fn decompress(
+        self: &mut Self,
+        data: []u8,
+        out: &mut List(u8),
+        limit: usize,
+    ) InflateError!usize {
+        self.reset()
+        let start = out.len()
+        match self.feed(data, out, limit) {
+            Ok(p) => {
+                if p.is_done() { return Ok(p.consumed) }
+                out.truncate(start)
+                Err(InflateError.Truncated)
+            },
+            Err(e) => {
+                out.truncate(start)
+                Err(e)
+            },
+        }
     }
 
     /// Decodes as much of `input` as it can, appending the output to `out`
     /// (grown through the allocator it stores).  `limit` caps the total
-    /// output of the stream since `init`: producing byte `limit + 1` is
+    /// output of the stream since `init` (or `reset`): producing byte `limit + 1` is
     /// `LimitExceeded`, so a protocol decoder passes the message's declared
     /// length and a zip bomb costs no more memory than that.  Any split of
     /// the input gives the same output.  `Done` may leave input unconsumed
@@ -1096,21 +1142,10 @@ pub(package) fn decompress_format(
     out: &mut List(u8),
     limit: usize,
 ) InflateError!usize {
-    let start = out.len()
     var d = Inflater.init_format(out.alloc, format)?
-    let r = d.feed(data, out, limit)
+    let r = d.decompress(data, out, limit)
     d.deinit()
-    match r {
-        Ok(p) => {
-            if p.is_done() { return Ok(p.consumed) }
-            out.truncate(start)
-            Err(InflateError.Truncated)
-        },
-        Err(e) => {
-            out.truncate(start)
-            Err(e)
-        },
-    }
+    r
 }
 
 // -- tests ----------------------------------------------------------------------
@@ -1159,7 +1194,13 @@ test "inflate stored, fixed and errors" (alloc: Allocator) {
 test "the in-place state is the fresh one" (alloc: Allocator) {
     let forms: [3]Format = [Format.Raw, Format.Zlib, Format.Gzip]
     for fm in forms {
-        let d = Inflater.init_format(alloc, fm)?
+        var d = Inflater.init_format(alloc, fm)?
+        // A failed stream, then `reset`: the state is fresh again.
+        var out = List(u8).init(alloc)
+        let junk: [3]u8 = [0xff, 0xff, 0xff]
+        let failed = d.feed(&junk, &mut out, 100).is_err()
+        out.deinit()
+        d.reset()
         let f = fresh_state(format_code(fm))
         let s = d.st.get()
         let same = s.mode == f.mode and
@@ -1168,8 +1209,38 @@ test "the in-place state is the fresh one" (alloc: Allocator) {
             s.check == f.check and
             s.produced == 0 and
             s.win[32767] == 0 and
-            not s.last
+            not s.last and
+            s.err == 0 and
+            s.total == 0
         d.deinit()
-        testing.expect(same)?
+        testing.expect(failed and same)?
     }
+}
+
+test "one decoder serves many streams" (alloc: Allocator) {
+    var d = Inflater.init(alloc)?
+    defer d.deinit()
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    // zlib.compress(b"abc")[2:-4] (a fixed block), then a stored "hi"
+    let fixed: [5]u8 = [0x4b, 0x4c, 0x4a, 0x06, 0x00]
+    let stored: [7]u8 = [1, 2, 0, 0xfd, 0xff, 104, 105]
+    let a = d.decompress(&fixed, &mut out, 3)?
+    testing.expect(a == 5 and same(out.as_slice(), "abc"))?
+    // `limit` counts per stream: 2 more bytes fit although 3 came before.
+    let b = d.decompress(&stored, &mut out, 2)?
+    testing.expect(b == 7 and same(out.as_slice(), "abchi"))?
+    // A failed stream leaves `out` alone, and the next one decodes.
+    let short = d.decompress(stored[0..4], &mut out, 100)
+    testing.expect(match short { Err(InflateError.Truncated) => true, _ => false })?
+    let bad: [1]u8 = [7]
+    testing.expect(d.decompress(&bad, &mut out, 100).is_err())?
+    let c = d.decompress(&fixed, &mut out, 100)?
+    testing.expect(c == 5 and same(out.as_slice(), "abchiabc"))?
+    // A match never reaches into the last stream's window: a fixed block
+    // whose first code is a length-3 match at distance 1 (no byte before it).
+    out.clear()
+    let early: [2]u8 = [0x03, 0x02]
+    let e = d.decompress(&early, &mut out, 100)
+    testing.expect(match e { Err(InflateError.BadDistance) => true, _ => false })?
 }

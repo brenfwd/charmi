@@ -22,6 +22,9 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
+import lint  # noqa: E402
+
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc")
 SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/lexer", "charmc/src/parser", "charmc/src/ast", "charmc/src/fmt")
 
@@ -162,6 +165,11 @@ def run_preflight(
         )
         for p in tracked_scratch:
             print(f"  {p}", file=sys.stderr)
+        return 1
+
+    # 1b. The fast lint tests (./x lint): one FAIL line per failing check.
+    if lint.run_lint(root, quiet=True) != 0:
+        print("preflight: FAIL: lint (run `./x lint`)", file=sys.stderr)
         return 1
 
     changed = changed_files(base, root)
