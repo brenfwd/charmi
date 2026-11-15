@@ -524,9 +524,6 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 
 ## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
 
-- **by-example on `out.println`** (after D-3062 phase B, lane `phaseb-io-macros`, S): `docs/by-example/*.charmi`
-  and their `.md` pages still teach `io.println(&mut out, ..)` (about 225 sites each); run
-  `tools/codemods/method_macros_println.py --all --write docs/by-example`, then `./x regen` for the pages.
 - **Completion of interface method macros** (D-3062): `s.` on a value offers its own methods only; the LSP index
   has no satisfaction relation, so `s.println` from `io.Writer` is not offered (M: an index of interface macros and a
   structural check in `member_items`).

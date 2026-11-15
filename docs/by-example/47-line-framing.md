@@ -28,36 +28,36 @@ pub fn main(env: Env) !void {
     defer rx.deinit()
     rx.feed("PING\r\nSET a")?
     rx.feed(" 1\nQUIT")?
-    while rx.next()? is Some(line) { io.println(&mut out, "line: {}", line)? }
+    while rx.next()? is Some(line) { out.println("line: {}", line)? }
     rx.feed("\r\n")?
-    while rx.next()? is Some(line) { io.println(&mut out, "line: {}", line)? }
+    while rx.next()? is Some(line) { out.println("line: {}", line)? }
 
     // Writing ends every frame with `\r\n`; a body holding the terminator is refused.
     var tx = Text.init(alloc)
     defer tx.deinit()
     tx.write_frame("+OK")?
-    io.println(&mut out, "wrote {} bytes", tx.output().len)?
-    if tx.write_frame("two\nlines") is Err(e) { io.println(&mut out, "error: {}", e)? }
+    out.println("wrote {} bytes", tx.output().len)?
+    if tx.write_frame("two\nlines") is Err(e) { out.println("error: {}", e)? }
 
     // A line over the limit is an error, not an unbounded buffer.
     var long = Text.init(alloc)
     defer long.deinit()
     long.feed("this line is much longer than thirty-two bytes\n")?
-    if long.next() is Err(e) { io.println(&mut out, "error: {}", e)? }
+    if long.next() is Err(e) { out.println("error: {}", e)? }
 
     var rec = Records.init(alloc)
     defer rec.deinit()
     rec.feed("one\0two\0\0")?
-    while rec.next()? is Some(r) { io.println(&mut out, "record of {} bytes: {}", r.len, r)? }
+    while rec.next()? is Some(r) { out.println("record of {} bytes: {}", r.len, r)? }
 
     // Datagrams: each `feed_datagram` is one frame and each written frame is one datagram out.
     var peer = Packets.init(alloc)
     defer peer.deinit()
     peer.feed_datagram("hello")?
     peer.feed_datagram("")?
-    while peer.next()? is Some(p) { io.println(&mut out, "datagram of {} bytes", p.len)? }
+    while peer.next()? is Some(p) { out.println("datagram of {} bytes", p.len)? }
     peer.write_frame("reply")?
-    while peer.next_datagram() is Some(d) { io.println(&mut out, "send {}", d)? }
+    while peer.next_datagram() is Some(d) { out.println("send {}", d)? }
     Ok()
 }
 ```

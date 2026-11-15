@@ -38,14 +38,14 @@ pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
     match sum("12", "30") {
-        Ok(v) => io.println(&mut out, "sum = {}", v)?,
-        Err(_) => io.println(&mut out, "no sum")?,
+        Ok(v) => out.println("sum = {}", v)?,
+        Err(_) => out.println("no sum")?,
     }
     let inputs: [4][]u8 = ["7", "", "4x", "99999999999"]
-    for s in inputs { io.println(&mut out, "{:?}: {}", s, describe(parse(s)))? }
-    io.println(&mut out, "is_err: {}", parse("x").is_err())?
+    for s in inputs { out.println("{:?}: {}", s, describe(parse(s)))? }
+    out.println("is_err: {}", parse("x").is_err())?
     let v = parse("5")?  // in `main`, an error ends the program with `error: Variant`, exit 1
-    io.println(&mut out, "v = {}", v)?
+    out.println("v = {}", v)?
     Ok()
 }
 ```

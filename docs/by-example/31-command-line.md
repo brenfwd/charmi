@@ -26,9 +26,9 @@ pub fn main(env: Env) !void {
     defer env.finish()
     let cfg = cli.parse(Config, &env)  // `--help` prints help and exits 0; a bad option exits 2
     var out = env.stdout()
-    io.println(&mut out, "serving {} on port {}", cfg.root, cfg.port)?
-    io.println(&mut out, "level is warn: {}, verbose: {}", cfg.level == Level.Warn, cfg.verbose)?
-    io.println(&mut out, "idle timeout: {}", cfg.idle_timeout ?? 0)?
+    out.println("serving {} on port {}", cfg.root, cfg.port)?
+    out.println("level is warn: {}, verbose: {}", cfg.level == Level.Warn, cfg.verbose)?
+    out.println("idle timeout: {}", cfg.idle_timeout ?? 0)?
     Ok()
 }
 ```

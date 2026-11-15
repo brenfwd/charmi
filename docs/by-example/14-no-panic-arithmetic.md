@@ -37,16 +37,16 @@ pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
     let a: u8 = 250
-    io.println(&mut out, "wrapping: {}", a +% 10)?
-    io.println(&mut out, "saturating: {}", a.saturating_add(10))?
-    io.println(&mut out, "checked: {}", (a.checked_add(10) ?? 0))?
-    io.println(&mut out, "digit: {}", to_digit(b'7') ?? 0)?
-    io.println(&mut out, "average: {}", average(&[1u32, 2, 6]))?
-    io.println(&mut out, "last: {:c}", last("abc") ?? b'?')?
-    io.println(&mut out, "depth(10) = {}", depth(10)?)?
+    out.println("wrapping: {}", a +% 10)?
+    out.println("saturating: {}", a.saturating_add(10))?
+    out.println("checked: {}", (a.checked_add(10) ?? 0))?
+    out.println("digit: {}", to_digit(b'7') ?? 0)?
+    out.println("average: {}", average(&[1u32, 2, 6]))?
+    out.println("last: {:c}", last("abc") ?? b'?')?
+    out.println("depth(10) = {}", depth(10)?)?
     match depth(100) {
-        Ok(_) => io.println(&mut out, "deep: ok")?,
-        Err(.StackExhausted) => io.println(&mut out, "deep: stack exhausted")?,
+        Ok(_) => out.println("deep: ok")?,
+        Err(.StackExhausted) => out.println("deep: stack exhausted")?,
     }
     Ok()
 }

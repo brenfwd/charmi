@@ -29,21 +29,21 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let id: UserId = 7  // a literal coerces
     let other = UserId.from(8)
-    io.println(&mut out, "ids equal: {}, raw {}", id == other, other.raw())?
+    out.println("ids equal: {}, raw {}", id == other, other.raw())?
 
     var names = Map(UserId, []u8).init(env.allocator())  // distinct types hash and compare
     defer names.deinit()
     _ = names.insert(id, "ada")?
-    if names.get(&id) is Some(name) { io.println(&mut out, "user {}: {}", id.raw(), *name)? }
+    if names.get(&id) is Some(name) { out.println("user {}: {}", id.raw(), *name)? }
 
     let d = total(&[Meters.from(100.0), Meters.from(50.0)]) * 2.0
     let v = speed(d, Seconds.from(60.0))
     let back: Meters = v * Seconds.from(60.0)  // Meters/Seconds * Seconds is Meters
-    io.println(&mut out, "distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
+    out.println("distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
     let lap = Millis.from(1500)
-    io.println(&mut out, "lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
+    out.println("lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
     let kmh = Kilometers.from(90.0) / Hours.from(1.0)  // Kilometers/Hours
-    io.println(&mut out, "90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
+    out.println("90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
     // `speed(Seconds.from(1.0), d)` would not compile: the units are swapped.
     Ok()
 }

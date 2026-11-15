@@ -49,8 +49,8 @@ pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
     let inc = fn (x: i32) i32 { x +% 1 }  // no captures: an ordinary `fn` value
-    io.println(&mut out, "twice inc: {}", twice(inc, 5))?
-    io.println(&mut out, "inline: {}", twice(fn (x) { x *% 3 }, 2))?  // types from the expected `fn(i32) i32`
+    out.println("twice inc: {}", twice(inc, 5))?
+    out.println("inline: {}", twice(fn (x) { x *% 3 }, 2))?  // types from the expected `fn(i32) i32`
 
     let step: i32 = 10
     let add_step = fn |step| (x: i32) i32 { x +% step }  // captures are listed: by value ...
@@ -58,7 +58,7 @@ pub fn main(env: Env) !void {
     var count = fn |&mut calls| () void { calls = calls +% 1 }  // ... or by `&mut` (then the closure is a `var`)
     count()
     count()
-    io.println(&mut out, "add_step: {}, calls: {}", add_step(1), calls)?
+    out.println("add_step: {}, calls: {}", add_step(1), calls)?
 
     var xs = List(u32).init(env.allocator())
     defer xs.deinit()
@@ -66,25 +66,25 @@ pub fn main(env: Env) !void {
     xs.sort_by(fn (a, b) { *a > *b })?  // descending (a stable sort may allocate)
     let limit: u32 = 4
     let big = xs.find(fn |limit| (x: &u32) bool { *x > limit })  // the first element over 4
-    io.println(&mut out, "sorted first {}, found {}", *(xs.first() ?? &0), *(big ?? &0))?
+    out.println("sorted first {}, found {}", *(xs.first() ?? &0), *(big ?? &0))?
     let over = count_if(xs.as_slice(), fn |limit| (x) { *x > limit })  // `x: &u32` from the bound
-    io.println(&mut out, "over the limit: {}", over)?
+    out.println("over the limit: {}", over)?
     let add5 = make_adder(5)
-    io.println(&mut out, "add5: {}", add5(2))?
+    out.println("add5: {}", add5(2))?
     let checked = checked_adder(6)?  // `?` unwraps the closure
-    io.println(&mut out, "checked: {}", checked(2))?
+    out.println("checked: {}", checked(2))?
     var next = make_counter()  // a `var`: each call changes the closure's count
     let first = next()
-    io.println(&mut out, "count: {} {}", first, next())?
+    out.println("count: {} {}", first, next())?
     var other = make_counter()
-    io.println(&mut out, "twice: {}", call_twice(&mut other))?
+    out.println("twice: {}", call_twice(&mut other))?
     var n: u32 = 7
     let doubled = update(&mut n, fn (x) {
         *x = *x *% 2
         *x  // the result is `u32`, from the tail
     })
     let big = update(&mut n, fn |limit| (x) { *x > limit })  // ... here `bool`
-    io.println(&mut out, "first: {}, big: {}", doubled, big)?
+    out.println("first: {}, big: {}", doubled, big)?
     Ok()
 }
 ```

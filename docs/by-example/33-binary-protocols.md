@@ -44,11 +44,10 @@ pub fn main(env: Env) !void {
     let bytes = buf.as_slice()
     io.print(&mut out, "{} bytes:", bytes.len)?
     for b in bytes { io.print(&mut out, " {:02x}", b)? }
-    io.println(&mut out, "")?
+    out.println("")?
 
     let back = decode(MC, Handshake, bytes)?  // checks every length and the bytes left over
-    io.println(
-        &mut out,
+    out.println(
         "decoded: {} {}:{} secure={}",
         back.version,
         back.host,
@@ -57,12 +56,12 @@ pub fn main(env: Env) !void {
     )?
 
     match decode(MC, Handshake, bytes.slice(0, 5) ?? "") {  // a truncated message is an error value
-        Ok(_) => io.println(&mut out, "unexpected")?,
-        Err(e) => io.println(&mut out, "error: {}", e)?,
+        Ok(_) => out.println("unexpected")?,
+        Err(e) => out.println("error: {}", e)?,
     }
 
     let f = decode(MC, Flags, &[0x81u8, 0x83])?
-    io.println(&mut out, "flags: qr={} opcode={} rcode={}", f.qr, f.opcode, f.rcode)?
+    out.println("flags: qr={} opcode={} rcode={}", f.qr, f.opcode, f.rcode)?
     Ok()
 }
 ```

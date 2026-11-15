@@ -122,7 +122,7 @@ binds the `Str` view; inside another value, a `String` is compared with `==`).
 | split | — | `split_once("=")`, `split(u32)`, `lines()` | `split_once`, `lines()` |
 | parse | `str.parse_int(b, radix)` | `parse_int(radix)` | `parse_int(radix)` |
 
-Printing: `io.println(&mut env.stdout(), "{} = {}", k, v)?` and `io.print(..)` format like `fmt` (checked at
+Printing: `env.stdout().println("{} = {}", k, v)?` and `print(..)` format like `fmt` (checked at
 compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `env.stdout().println(x)?` (also
 `Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
 `fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer` (D-1824, D-1829).
@@ -1892,8 +1892,8 @@ says how to fix that part.  Enums with payloads and structs with private fields 
 
 `List` sorts: `sort()` (integers, `bool`, `Range`, `[]u8` bytewise, tuples part by part, `Ordered`), `sort_by(fn (a,
 b) { .. })`, `sort_by_key(fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (c, a, b) { .. })` when the
-comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` takes a plain `fn`, so state a
-closure would capture goes in the context (D-1782).
+comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` and `sort_by_key` take closures that may
+capture (D-3031); `sort_by_ctx` passes shared state as the context.
 
 ```charmi
 recs.sort_by_key(fn (r) { r.id })?

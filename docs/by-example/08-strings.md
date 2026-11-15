@@ -21,27 +21,26 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let line: Str = "  name = Charmi  "  // `Str`: a UTF-8 view
     let (k, v) = line.trim().split_once("=") ?? ("", "")
-    io.println(&mut out, "key '{}' value '{}'", k.trim(), v.trim())?
-    io.println(&mut out, "starts with 'na': {}", k.trim().starts_with("na"))?
-    io.println(&mut out, "{} / {}", command("-h"), command("fly"))?
+    out.println("key '{}' value '{}'", k.trim(), v.trim())?
+    out.println("starts with 'na': {}", k.trim().starts_with("na"))?
+    out.println("{} / {}", command("-h"), command("fly"))?
 
     var s = String.from(env.allocator(), "abc")?  // `String`: owned and growable
     defer s.deinit()
     s.push_str("déf")?
     s.push_char('!')?
-    io.println(&mut out, "{} has {} bytes", &s, s.len())?
+    out.println("{} has {} bytes", &s, s.len())?
     var n: u32 = 0
     for _ in s.chars() { n = n +% 1 }
-    io.println(&mut out, "and {} characters", n)?
-    io.println(&mut out, "equal to \"abcdéf!\": {}", s == "abcdéf!")?
-    io.println(
-        &mut out,
+    out.println("and {} characters", n)?
+    out.println("equal to \"abcdéf!\": {}", s == "abcdéf!")?
+    out.println(
         "sorts before \"b\": {}, \"app\" < \"apple\": {}",
         s < "b",
         "app" < "apple",
     )?
     let num = Str.from_utf8("42")?.parse_int(10) ?? 0
-    io.println(&mut out, "parsed {}", num)?
+    out.println("parsed {}", num)?
     Ok()
 }
 ```

@@ -28,16 +28,16 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     var p = Point.new(3, -4)
     p.shift(2)  // the receiver is borrowed for you
-    io.println(&mut out, "p = ({}, {}), squared length {}", p.x, p.y, p.len_sq())?
+    out.println("p = ({}, {}), squared length {}", p.x, p.y, p.len_sq())?
     let Point { x, y } = p  // destructure
-    io.println(&mut out, "x = {}, y = {}", x, y)?
+    out.println("x = {}, y = {}", x, y)?
     let Point { y: py, .. } = &mut p  // through a reference: `py` is a `&mut i32`
     *py = 0
-    io.println(&mut out, "p.y is now {}", p.y)?
+    out.println("p.y is now {}", p.y)?
     let o = Point.ORIGIN
-    io.println(&mut out, "origin: ({}, {})", o.x, o.y)?
+    out.println("origin: ({}, {})", o.x, o.y)?
     let w = Window { title: "demo", height: 400 }  // width is 800
-    io.println(&mut out, "{} is {}x{}", w.title, w.width, w.height)?
+    out.println("{} is {}x{}", w.title, w.width, w.height)?
     Ok()
 }
 ```

@@ -22,7 +22,7 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let sample: Str = "the quick brown fox jumps over the lazy dog the end"
     let n = words.count(sample)
-    io.println(&mut out, "{} words", n)?
+    out.println("{} words", n)?
     report.print_longest(&mut out, sample)?
     Ok()
 }
@@ -70,7 +70,7 @@ import text.words
 
 /// Prints the longest word of `s`.
 pub fn print_longest(out: &mut io.Stdout, s: Str) io.IoError!void {
-    io.println(out, "longest: {}", words.longest(s))?
+    out.println("longest: {}", words.longest(s))?
     Ok()
 }
 ```

@@ -48,7 +48,7 @@ pub fn main(env: Env) !void {
     }
     join_all(hs)
     scope.close()
-    io.println(&mut out, "{} threads summed 1..100: {}", log.into_inner(), total.into_inner())?
+    out.println("{} threads summed 1..100: {}", log.into_inner(), total.into_inner())?
     Ok()
 }
 ```

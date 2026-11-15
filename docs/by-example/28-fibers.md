@@ -16,7 +16,7 @@ fn worker(env: &Env, name: []u8, steps: u32) u32 {
     var out = env.stdout()
     var i: u32 = 0
     while i < steps {
-        _ = io.println(&mut out, "{} step {}", name, i)
+        _ = out.println("{} step {}", name, i)
         fiber.yield_now()  // let the other fibers run
         i += 1
     }
@@ -39,7 +39,7 @@ pub fn main(env: Env) !void {
     }
     sched.close()
     var out = env.stdout()
-    io.println(&mut out, "{} steps in all", total)?
+    out.println("{} steps in all", total)?
     Ok()
 }
 ```
