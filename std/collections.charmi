@@ -797,16 +797,59 @@ pub fn List(comptime T: type) type {
             }
         }
 
-        /// Exchanges the elements at `i` and `j`; false when either is out
-        /// of range.
-        pub fn swap(self: &mut Self, i: usize, j: usize) bool {
-            if i >= self.len or j >= self.len { return false }
+        /// Exchanges the elements at `i` and `j`; None (nothing moved) when
+        /// either is out of range.
+        pub fn swap(self: &mut Self, i: usize, j: usize) ?void {
+            if i >= self.len or j >= self.len { return None }
             if i != j {
                 // SAFETY: both slots hold elements; distinct slots do not
                 // overlap.
                 unsafe { mem.swap(&mut *self.buf.at(i), &mut *self.buf.at(j)) }
             }
-            true
+            Some({})
+        }
+
+        /// Keeps the elements for which `keep` holds, in order, disposing the
+        /// others: `xs.retain(fn (x: &u32) bool { *x > 2 })`.  `keep` may
+        /// capture (`F` is left out for a closure literal).
+        pub fn retain(self: &mut Self, comptime F: type, keep: F) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "retain() would discard linear elements; pop() them or drain() the list",
+                )
+            }
+            let n = self.len
+            var w: usize = 0
+            for r in 0..n {
+                // SAFETY: `r < n <= len`: slot `r` holds an element, moved
+                // out here and written back at `w <= r` or disposed.
+                let x = unsafe { self.buf.at(r).read() }
+                if keep(&x) {
+                    // SAFETY: `w <= r`: slot `w` is empty (moved out above
+                    // or by an earlier round).
+                    unsafe { self.buf.at(w).write(x) }
+                    w = w +% 1  // w <= r < n
+                } else {
+                    mem.dispose(T, x)
+                }
+            }
+            self.len = w
+        }
+
+        /// Moves every element of `other` onto the end of this list, leaving
+        /// `other` empty (still usable).  On `Err` nothing moved.  See
+        /// `extend_from_slice` to copy from a slice.
+        pub fn append(self: &mut Self, other: &mut Self) AllocError!void {
+            self.reserve(other.len)?
+            for i in 0..other.len {
+                // SAFETY: `len + i < cap` after `reserve`; slot `i` of
+                // `other` holds an element, moved out once (`other.len` is
+                // cleared below).
+                unsafe { self.buf.at(self.len +% i).write(other.buf.at(i).read()) }
+            }
+            self.len = self.len +% other.len  // <= cap after reserve
+            other.len = 0
+            Ok()
         }
 
         /// Reverses the order of the elements in place.
@@ -1189,7 +1232,18 @@ fn list_helpers(xs: &mut List(u32)) !void {
     xs.resize(1, 0)?
     testing.expect(xs.len() == 1 and *(xs.first() ?? &0) == 9)?
     xs.push_n(0, 1)?
-    testing.expect(xs.len() == 1)
+    testing.expect(xs.len() == 1)?
+    xs.resize(6, 1)?
+    for i in 0..6 { *(xs.get_mut(i as usize) ?? return Err(testing.fail("get_mut"))) = i as u32 }
+    let above: u32 = 2
+    xs.retain(fn |above| (x: &u32) bool { *x > above })
+    testing.expect(xs.len() == 3 and *(xs.first() ?? &0) == 3 and *(xs.last() ?? &0) == 5)?
+    var tail = List(u32).init(xs.alloc)
+    defer tail.deinit()
+    tail.push(7)?
+    tail.push(8)?
+    xs.append(&mut tail)?
+    testing.expect(xs.len() == 5 and tail.is_empty() and *(xs.last() ?? &0) == 8)
 }
 
 test "list push_be, push_le" {
@@ -1228,7 +1282,7 @@ fn list_basics(xs: &mut List(u32)) !void {
     testing.expect((xs.swap_remove(0) ?? 9) == 0)?
     testing.expect(*(xs.first() ?? return Err(testing.fail("first"))) == 8)?
     testing.expect(match xs.replace(1, 7) { Ok(o) => o == 1, Err(_) => false })?
-    testing.expect(xs.swap(0, 1) and not xs.swap(0, 99))?
+    testing.expect(xs.swap(0, 1).is_some() and xs.swap(0, 99).is_none())?
     xs.truncate(3)
     testing.expect(xs.len() == 3)?
     let more: [2]u32 = [5, 6]
@@ -2538,6 +2592,8 @@ pub fn Map(comptime K: type, comptime V: type) type {
         }
 
         /// The value under `k`.
+        /// Lends the value under `k`.  (`StaticMap.get` copies instead: its
+        /// keys and values are comptime data, nothing to borrow.)
         pub fn get(self: &Self, k: &K) ?&V {
             let i = self.find(k, hash_key(K, k)) ?? return None
             // SAFETY: slot `i` is full.
@@ -2599,6 +2655,48 @@ pub fn Map(comptime K: type, comptime V: type) type {
             }
             let _ = self.write_new(h, k, v)
             Ok(None)
+        }
+
+        /// Removes the entry under `k` and returns its value (the stored key
+        /// is disposed); `remove` keeps the key too.
+        pub fn take(self: &mut Self, k: &K) ?V {
+            comptime if not mem.disposable(K) {
+                @compile_error(
+                    "Map.take() would discard a linear key; use remove(), which returns it",
+                )
+            }
+            let (key, v) = self.remove(k) ?? return None
+            mem.dispose(K, key)
+            Some(v)
+        }
+
+        /// As `entry`, but the default is `make()`, called only when `k` is
+        /// absent (so a costly or linear default is not built, then
+        /// disposed): `m.entry_with(id, fn () List(u32) { List(u32).init(a) })?`.
+        /// `k` is disposed when it is present, or on failure.
+        pub fn entry_with(self: &mut Self, k: K, comptime F: type, make: F) AllocError!&mut V {
+            comptime if not mem.disposable(K) {
+                @compile_error(
+                    "Map.entry_with() cannot destroy a key it does not store; use get_mut() and try_insert()",
+                )
+            }
+            let h = hash_key(K, &k)
+            var slot: usize = 0
+            match self.find(&k, h) {
+                Some(i) => {
+                    mem.dispose(K, k)
+                    slot = i
+                },
+                None => {
+                    if self.ensure_slot(h) is Err(e) {
+                        mem.dispose(K, k)
+                        return Err(e)
+                    }
+                    slot = self.write_new(h, k, make())
+                },
+            }
+            // SAFETY: slot `slot` is full, reached only through this `&mut`.
+            Ok(unsafe { &mut *self.vals.at(slot) })
         }
 
         /// The value under `k`, inserting `default` when `k` is absent
@@ -2978,6 +3076,72 @@ pub fn Set(comptime T: type) type {
             Some(k)
         }
 
+        /// True when every element of this set is in `other`.
+        pub fn is_subset(self: &Self, other: &Self) bool {
+            for x in self.iter() {
+                if not other.contains(x) { return false }
+            }
+            true
+        }
+
+        /// True when no element is in both sets.
+        pub fn is_disjoint(self: &Self, other: &Self) bool {
+            for x in self.iter() {
+                if other.contains(x) { return false }
+            }
+            true
+        }
+
+        /// The union (`union` is a keyword): a new set (on this set's
+        /// allocator) of the elements in either set.  T must be copyable.
+        pub fn merged(self: &Self, other: &Self) AllocError!Self {
+            var out = Self.with_capacity(self.alloc, self.len() +% other.len())?  // sizes of live sets: no wrap
+            var r = out.fill(self, self, None)
+            if r is Ok(_) { r = out.fill(other, other, None) }
+            out.finished(r)
+        }
+
+        /// A new set of the elements in both sets (the intersection; as `merged`).
+        pub fn common(self: &Self, other: &Self) AllocError!Self {
+            var out = Self.with_capacity(self.alloc, self.len())?
+            let r = out.fill(self, other, Some(true))
+            out.finished(r)
+        }
+
+        /// A new set of the elements of this set that are not in `other`
+        /// (the difference; as `merged`).
+        pub fn without(self: &Self, other: &Self) AllocError!Self {
+            var out = Self.with_capacity(self.alloc, self.len())?
+            let r = out.fill(self, other, Some(false))
+            out.finished(r)
+        }
+
+        // Copies the elements `x` of `src` with `other.contains(x) == only`
+        // (every element when `only` is None) into this set.
+        fn fill(self: &mut Self, src: &Self, other: &Self, only: ?bool) AllocError!void {
+            comptime if not T.copyable {
+                @compile_error(
+                    "merged(), common() and without() copy their elements; T must be copyable (T.copyable)",
+                )
+            }
+            for x in src.iter() {
+                if only is Some(want) and other.contains(x) != want { continue }
+                let _ = self.insert(*x)?
+            }
+            Ok()
+        }
+
+        // `self` when `r` is Ok; otherwise frees it and passes the error on.
+        fn finished(self: Self, r: AllocError!void) AllocError!Self {
+            match r {
+                Ok(_) => Ok(self),
+                Err(e) => {
+                    self.deinit()
+                    Err(e)
+                },
+            }
+        }
+
         pub fn clear(self: &mut Self) void {
             comptime if not mem.disposable(T) {
                 @compile_error(
@@ -3114,7 +3278,8 @@ pub fn StaticMap(comptime K: type, comptime V: type) type {
         pub fn is_empty(self: &Self) bool { self.es.len == 0 }
 
         /// The value of key `k`, if the map has it.  Keys and values are
-        /// static data, so both pass by value: `CODES.get("S001") ?? ""`.
+        /// static data, so both pass by value: `CODES.get("S001") ?? ""`
+        /// (`Map.get` borrows: `&K` in, `?&V` out).
         pub fn get(self: &Self, k: K) ?V {
             let e = self.find(&k) ?? return None
             Some(e.1)
@@ -3366,7 +3531,52 @@ fn map_worker(m: &mut Map(u64, u64), st: &mut Set(u8)) !void {
     testing.expect(m.get_or(&500, 7) == 2 and m.get_or(&3, 7) == 7)?
     testing.expect(st.insert(1)? and not st.insert(1)?)?
     testing.expect((st.remove(&1) ?? 0) == 1 and st.is_empty())?
+    testing.expect(m.take(&500) == Some(2) and m.take(&500).is_none() and not m.contains(&500))?
+    var made: u64 = 0
+    let e2 = m.entry_with(600, fn |made| () u64 { 41 })?
+    *e2 = *e2 +% 1
+    let e3 = m.entry_with(600, fn () u64 { 0 })?  // present: the default is not built
+    testing.expect(*e3 == 42 and made == 0)?
     Ok()
+}
+
+test "set merged, common, without, is_subset" {
+    var gpa = heap.Gpa.init(heap.page())?
+    var a = Set(u8).init(gpa.allocator())
+    var b = Set(u8).init(gpa.allocator())
+    let r = set_algebra(&mut a, &mut b)
+    a.deinit()
+    b.deinit()
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn set_algebra(a: &mut Set(u8), b: &mut Set(u8)) !void {
+    for x in 1..5 { let _ = a.insert(x as u8)? }
+    for x in 3..6 { let _ = b.insert(x as u8)? }
+    var u = a.merged(b)?
+    defer u.deinit()
+    var i = a.common(b)?
+    defer i.deinit()
+    var d = a.without(b)?
+    defer d.deinit()
+    let sizes = u.len() == 5 and i.len() == 2 and d.len() == 2
+    let members = i.contains(&3) and
+        i.contains(&4) and
+        d.contains(&1) and
+        d.contains(&2) and
+        not d.contains(&3)
+    let subsets = i.is_subset(a) and
+        i.is_subset(b) and
+        not a.is_subset(b) and
+        d.is_disjoint(b) and
+        not a.is_disjoint(b)
+    testing.expect(sizes and members and subsets)
 }
 
 test "hash_key known answers" {
