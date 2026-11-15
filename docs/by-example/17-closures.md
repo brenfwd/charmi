@@ -27,6 +27,12 @@ fn make_adder(n: i32) impl fn(i32) i32 {
     fn |n| (x) { x +% n }  // `x: i32` and the result from `impl fn(i32) i32`
 }
 
+// `!impl fn(..)`: a fallible function returns a closure; the closure is the `Ok` payload's own type.
+fn checked_adder(n: i32) !impl fn(i32) i32 {
+    if n < 0 { return Err(error.Negative) }
+    Ok(fn |n| (x) { x +% n })
+}
+
 // `|var c|`: the closure's own copy of `c`, which its calls change: a counter.
 fn make_counter() impl fn() u32 {
     let c: u32 = 0
@@ -65,6 +71,8 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "over the limit: {}", over)?
     let add5 = make_adder(5)
     io.println(&mut out, "add5: {}", add5(2))?
+    let checked = checked_adder(6)?  // `?` unwraps the closure
+    io.println(&mut out, "checked: {}", checked(2))?
     var next = make_counter()  // a `var`: each call changes the closure's count
     let first = next()
     io.println(&mut out, "count: {} {}", first, next())?
@@ -89,6 +97,7 @@ add_step: 11, calls: 2
 sorted first 9, found 9
 over the limit: 2
 add5: 7
+checked: 8
 count: 1 2
 twice: 3
 first: 14, big: true
@@ -103,6 +112,8 @@ first: 14, big: true
 - A function returns a capturing closure with the result type `impl fn(i32) i32`: the caller gets the closure's own
   type, callable as `fn(i32) i32` (linear if it captured a linear value), and the closure leaves its types out.
   It is not a `fn` value: `let f: fn(i32) i32 = make_adder(5)` is an error; `let f = make_adder(5)` keeps its type.
+- A fallible function writes `!impl fn(i32) i32` (or `Fail!impl fn(i32) i32`) and returns `Ok(fn |n| (x) { .. })`; the caller
+  writes `let f = make_adder(5)?`.  As a parameter type use a bound, `comptime F: fn(i32) i32, f: F`.
   A returned closure cannot borrow the function's locals (`fn |&mut count|` is B004): capture values.
 - A `var` capture is the closure's own copy, which its body may change, and the change is kept from one call to the
   next: `make_counter` above counts its calls.  The variable it was copied from is not changed (it may be a
