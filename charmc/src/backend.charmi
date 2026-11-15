@@ -102,6 +102,39 @@ pub fn optimize(
     passes.run_passes(m, tm, level, debug, msg)
 }
 
+/// `default<O2>`'s two halves (`passes.split_pipeline`) when code generation may split
+/// (`EmitIn.parts`, with threads): the partitions then run the second half each.
+fn split_halves(tm: &target.TargetMachine, inp: EmitIn) ?passes.Halves {
+    if inp.parts == 0 or inp.run_all is None or inp.no_passes { return None }
+    let Ok(t) = tm.triple() else { return None }
+    let arch = targets.arch_of_triple(t.as_bytes())
+    t.deinit()
+    passes.split_pipeline(inp.level, inp.debug, targets.arch_text(arch))
+}
+
+/// One half of a split pipeline (`split_halves`) on `m`, with `level`'s options.
+fn run_half(
+    m: &ir.Module,
+    tm: &target.TargetMachine,
+    level: OptLevel,
+    text: []u8,
+    msg: &mut String,
+) LlvmError!void {
+    let opts = passes.PassBuilderOptions.for_level(level)?
+    let r = passes.run(m, tm, text, &opts, msg)
+    opts.deinit()
+    r
+}
+
+/// What `emit_parsed` returns when the passes failed with `e` (LLVM's report in `msg`).
+fn passes_failed(e: LlvmError, msg: String, out: &mut EmitOut) Abort!bool {
+    if e == LlvmError.OutOfMemory {
+        msg.deinit()
+        return Err(Abort.Internal)
+    }
+    fail(&mut out.err_text, "LLVM IR verification failed after optimization: ", "", "", msg, false)
+}
+
 /// The frame sizes of an emission into `frames` (symbol -> bytes, the
 /// largest wins); std.llvm's sink already split LLVM's frame reports
 /// (`FRAME_SIZE_RE`) from its other lines, which go to `rest`.
@@ -469,27 +502,17 @@ pub fn emit_parsed(
     if inp.ir_only {
         return Ok(true)
     }
+    // A split build runs the module optimization half of the pipeline per partition.
+    let halves = split_halves(tm, inp)
     let passes_r: LlvmError!void = if inp.no_passes {
         Ok()
     } else {
-        optimize(m, tm, inp.level, inp.debug, &mut msg)
+        match halves {
+            Some(h) => run_half(m, tm, inp.level, h.serial, &mut msg),
+            None => optimize(m, tm, inp.level, inp.debug, &mut msg),
+        }
     }
-    match passes_r {
-        Ok(_) => {},
-        Err(LlvmError.OutOfMemory) => {
-            return Err(Abort.Internal)
-        },
-        Err(_) => {
-            return fail(
-                &mut out.err_text,
-                "LLVM IR verification failed after optimization: ",
-                "",
-                "",
-                msg,
-                false,
-            )
-        },
-    }
+    if passes_r is Err(e) { return passes_failed(e, msg, out) }
     match m.verify(&mut msg) {
         Ok(_) => {},
         Err(LlvmError.OutOfMemory) => {
@@ -507,8 +530,20 @@ pub fn emit_parsed(
         },
     }
     msg.deinit()
+    let per_partition = match halves {
+        Some(h) => h.per_partition,
+        None => "",
+    }
     if inp.parts > 0 {
-        if emit_partitions(alloc, m, tm, inp, out)? is Some(ok) { return Ok(ok) }
+        if emit_partitions(alloc, m, tm, inp, per_partition, out)? is Some(ok) { return Ok(ok) }
+    }
+    if per_partition.len > 0 {
+        // Not split after all: the second half on the whole module.
+        var rest_msg = String.init(alloc)
+        if run_half(m, tm, inp.level, per_partition, &mut rest_msg) is Err(e) {
+            return passes_failed(e, rest_msg, out)
+        }
+        rest_msg.deinit()
     }
     emit_capturing_stderr(
         tm,
@@ -543,6 +578,7 @@ fn emit_partitions(
     m: &mut ir.Module,
     tm: &target.TargetMachine,
     inp: EmitIn,
+    per_partition: []u8,
     out: &mut EmitOut,
 ) Abort!?bool {
     let Some(run_all) = inp.run_all else { return Ok(None) }
@@ -570,6 +606,7 @@ fn emit_partitions(
         let Ok(job) = Job.init(
             tr.as_bytes(),
             inp,
+            per_partition,
             &full,
             owner.as_slice(),
             share(w, n, workers),
@@ -716,20 +753,25 @@ fn mark_partition(part: &ir.Module, owner: []u32, p: u32) void {
 }
 
 /// A lazily parsed partition (`mark_partition`) reduced to its own bodies, which only then are
-/// read, and what they use.
-fn strip(part: &ir.Module, tm: &target.TargetMachine, msg: &mut String) LlvmError!void {
+/// read, and what they use; then the job's half of the passes (`Job.passes`), if any.
+fn strip(part: &ir.Module, tm: &target.TargetMachine, job: &Job, msg: &mut String) LlvmError!void {
     let opts = passes.PassBuilderOptions.init()?
     var r = passes.run(part, tm, DROP_OTHERS, &opts, msg)
     if r is Ok(_) { r = part.materialize_all() }
     if r is Ok(_) { r = passes.run(part, tm, DROP_UNUSED, &opts, msg) }
     opts.deinit()
+    if r is Ok(_) and job.passes.len() > 0 {
+        r = run_half(part, tm, job.level, job.passes.as_slice(), msg)
+    }
     r
 }
 
-/// One worker's partitions `first .. last` of the module (`bits`: its bitcode after the passes;
-/// `owner`: `plan`'s) and what code generation needs, owned: a worker thread borrows nothing.
+/// One worker's partitions `first .. last` of the module (`bits`: its bitcode after the passes, or
+/// after the first half of them, `passes`: the second, which each partition runs; `owner`:
+/// `plan`'s) and what code generation needs, owned: a worker thread borrows nothing.
 const Job = linear struct {
     bits: List(u8),
+    passes: List(u8),
     owner: List(u32),
     first: u32,
     last: u32,
@@ -741,6 +783,7 @@ const Job = linear struct {
     fn init(
         triple: []u8,
         inp: EmitIn,
+        passes: []u8,
         bits: &List(u8),
         owner: []u32,
         first: u32,
@@ -750,6 +793,7 @@ const Job = linear struct {
         let alloc = heap.page()
         var job = Job {
             bits: List(u8).init(alloc),
+            passes: List(u8).init(alloc),
             owner: List(u32).init(alloc),
             first: first,
             last: last,
@@ -759,6 +803,7 @@ const Job = linear struct {
             level: inp.level,
         }
         let copied = put(&mut job.bits, bits.as_slice()).is_ok() and
+            put(&mut job.passes, passes).is_ok() and
             job.owner.extend_from_slice(owner).is_ok() and
             put(&mut job.triple, triple).is_ok() and
             put(&mut job.cpu, inp.cpu).is_ok() and
@@ -771,8 +816,9 @@ const Job = linear struct {
     }
 
     fn deinit(self: Self) void {
-        let Job { bits, owner, first: _, last: _, triple, cpu, features, level: _ } = self
+        let Job { bits, passes, owner, first: _, last: _, triple, cpu, features, level: _ } = self
         bits.deinit()
+        passes.deinit()
         owner.deinit()
         triple.deinit()
         cpu.deinit()
@@ -925,7 +971,7 @@ fn emit_in(
     }
     mark_partition(&m, job.owner.as_slice(), p)
     var msg = String.init(ctx.alloc)
-    match strip(&m, tm, &mut msg) {
+    match strip(&m, tm, job, &mut msg) {
         Ok(_) => msg.deinit(),
         Err(e) => {
             m.deinit()
