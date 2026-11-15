@@ -1,0 +1,1144 @@
+// fmt.plugins: the rules of `charmc fmt` plugins (decision fmt-plugins;
+// docs/tooling.md "fmt plugins"; the plugin-facing API is std/syntax.charmi).
+//
+// * `load_file` reads a plugin's `pub const rules = [Rule { ... }, ...]` as
+//   constant data: each field is a literal (a string, an integer, a bool, an
+//   enum shorthand), checked here with a message naming the field.  Nothing
+//   of the plugin runs: it cannot do I/O, loop or depend on the clock.
+// * `load_config` reads `[fmt] plugins` and `[fmt.rules]` of the charmi.toml
+//   around the current directory.
+// * `run` matches every rule over one file's syntax tree (syntactically,
+//   seeing through the file's imports), prints the findings sorted by
+//   position and applies the rewrites, outermost first.
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import fmt
+import ids
+import inputs
+import inputs.ReadResult
+import lexer.TokenArena
+import lexer.TriviaSink
+import project
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+import toml
+import toml.Doc
+
+/// What a rule matches (`std.syntax.Match`).
+pub const On = enum { Call, Method, Literal, Import }
+
+/// What a finding does: the rule's action after `[fmt.rules]`.
+pub const Level = enum { Allow, Lint, Forbid, Rewrite }
+
+/// A text of `Set.texts`.
+pub const Str = struct { start: u32, len: u32 }
+
+const NO_TEXT: Str = Str { start: 0, len: 0 }
+
+/// One rule; its texts are in `Set.texts`.
+pub const Rule = struct {
+    pub name: Str,
+    pub on: On,
+    /// The path or method name; for `Literal`, the kind (`Str`).
+    pub what: Str,
+    pub level: Level,
+    pub message: Str,
+    pub help: Str,
+    pub rewrite: Str,
+    pub args: ?u32,
+    pub skip_tests: bool,
+}
+
+/// The rules of a run.  `only` (`--rule FILE`): the rules run alone, the
+/// text is not reformatted.
+pub const Set = linear struct {
+    pub rules: List(Rule),
+    texts: List(u8),
+    pub mut only: bool,
+
+    pub fn init(alloc: mem.Allocator) Set {
+        Set { rules: List(Rule).init(alloc), texts: List(u8).init(alloc), only: false }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Set { rules, texts, only: _ } = self
+        rules.deinit()
+        texts.deinit()
+    }
+
+    /// Whether `run` has anything to do.
+    pub fn active(self: &Self) bool { self.only or self.rules.len() > 0 }
+
+    /// A copy of `s`, kept for the run.
+    pub fn keep(self: &mut Self, s: []u8) Abort!Str {
+        let start = u32.try_from(self.texts.len()) ?? return Err(Abort.Internal)
+        self.texts.extend_from_slice(s)?
+        Ok(Str { start: start, len: u32.try_from(s.len) ?? 0 })
+    }
+
+    pub fn text(self: &Self, s: Str) []u8 {
+        self.texts.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+    }
+
+    /// The index of the rule named `name`.
+    pub fn find(self: &Self, name: []u8) ?usize {
+        var j: usize = 0
+        for r in self.rules.iter() {
+            if self.text(r.name) == name { return Some(j) }
+            j = j +% 1
+        }
+        None
+    }
+}
+
+/// What `run` found in one file.
+pub const Outcome = struct {
+    /// A `Forbid` finding, or a rewrite that did not parse: exit 1.
+    pub failed: bool,
+    /// `out` holds the rewritten text.
+    pub rewrote: bool,
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn add_u32(out: &mut List(u8), n: u32) Abort!void {
+    var div: u32 = 1000000000
+    var started = false
+    while div > 0 {
+        let d = (n / div) % 10
+        if d != 0 or started or div == 1 {
+            out.push(48 + (u8.try_from(d) ?? 0))?
+            started = true
+        }
+        div = div / 10
+    }
+    Ok()
+}
+
+fn index_of(s: []u8, from: usize, pat: []u8) ?usize {
+    var i = from
+    while i +% pat.len <= s.len {
+        if mem.starts_with(u8, s.slice(i, s.len) ?? "", pat) { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+fn text_at(text: []u8, sp: Span) []u8 { text.slice(sp.start as usize, sp.end as usize) ?? "" }
+
+// -- a parsed file ----------------------------------------------------------------
+
+/// A file's syntax tree and its line starts (lines and columns from 1, bytes).
+const Tree = linear struct {
+    ds: Diagnostics,
+    a: Ast,
+    tk: TokenArena,
+    module: ?NodeId,
+    lines: List(u32),
+
+    fn deinit(self: Self) void {
+        let Tree { ds, a, tk, module: _, lines } = self
+        ds.deinit()
+        a.deinit()
+        tk.deinit()
+        lines.deinit()
+    }
+
+    fn line(self: &Self, offset: u32) u32 {
+        var k: usize = 0
+        while *(self.lines.get(k +% 1) ?? &u32.MAX) <= offset { k = k +% 1 }
+        (u32.try_from(k) ?? 0) +% 1
+    }
+
+    fn col(self: &Self, offset: u32) u32 {
+        let l = self.line(offset)
+        let start = *(self.lines.get((l -% 1) as usize) ?? &0u32)
+        offset -% start +% 1
+    }
+
+    fn items(self: &Self) []NodeId {
+        let m = self.module ?? return &[]
+        match self.a.get(m) {
+            Some(n) => match n.kind {
+                Kind.Module(md) => self.a.list(md.items),
+                _ => &[],
+            },
+            None => &[],
+        }
+    }
+}
+
+// Parses `text`; `module` is None when it has a syntax error (`ds` holds them).
+fn parse(alloc: mem.Allocator, path: []u8, text: []u8) Abort!Tree {
+    var ds = Diagnostics.init(alloc)
+    var a = Ast.init(alloc)
+    var tk = TokenArena.init(alloc)
+    var sink = TriviaSink.init(alloc)
+    var flat = List(u32).init(alloc)
+    var lines = List(u32).init(alloc)
+    let r = fmt.lex_and_parse(&mut ds, &mut a, &mut tk, path, text, &mut sink, &mut flat)
+    sink.deinit()
+    flat.deinit()
+    var lr: Abort!void = Ok()
+    if lines.push(0).is_err() { lr = Err(Abort.Internal) }
+    var i: usize = 0
+    while i < text.len {
+        if text[i] == 10 and lines.push(u32.try_from(i +% 1) ?? 0).is_err() { lr = Err(Abort.Internal) }
+        i = i +% 1
+    }
+    let module: ?NodeId = match r {
+        Ok(p) => if ds.error_count() > 0 { None } else { p.module },
+        Err(_) => None,
+    }
+    let t = Tree { ds: ds, a: a, tk: tk, module: module, lines: lines }
+    if r.is_err() or lr.is_err() {
+        t.deinit()
+        return Err(Abort.Internal)
+    }
+    Ok(t)
+}
+
+// -- loading plugins ----------------------------------------------------------------
+
+/// The fields of `std.syntax.Rule`, for the message about an unknown one.
+const RULE_FIELDS: []u8 = "name, on, action, message, help, rewrite, args, skip_tests"
+
+// `path:LINE:COL: error: msg` (a plugin's own mistake) into `err`.
+fn bad(err: &mut List(u8), t: &Tree, path: []u8, at: u32, msg: []u8, help: []u8) Abort!void {
+    add(err, path)?
+    add(err, ":")?
+    add_u32(err, t.line(at))?
+    add(err, ":")?
+    add_u32(err, t.col(at))?
+    add(err, ": error: ")?
+    add(err, msg)?
+    add(err, "\n")?
+    if help.len > 0 {
+        add(err, "  help: ")?
+        add(err, help)?
+        add(err, "\n")?
+    }
+    Ok()
+}
+
+fn start_of(t: &Tree, id: NodeId) u32 {
+    match t.a.span(id) {
+        Some(s) => s.start,
+        None => 0,
+    }
+}
+
+// The name of an enum shorthand `.X` or a path `E.X`.
+fn tag_of(a: &Ast, id: NodeId) ?[]u8 {
+    let n = a.get(id) ?? return None
+    match n.kind {
+        Kind.DotName(d) => match d.ident {
+            Some(s) => Some(a.name(s)),
+            None => None,
+        },
+        Kind.Field(f) => Some(a.name(f.name)),
+        _ => None,
+    }
+}
+
+fn str_lit(a: &Ast, id: NodeId) ?[]u8 {
+    let n = a.get(id) ?? return None
+    match n.kind {
+        Kind.StrLit(s) => Some(a.bytes(s.value)),
+        _ => None,
+    }
+}
+
+// An integer literal, or `Some(` one `)`.
+fn int_lit(a: &Ast, id: NodeId) ?u32 {
+    let n = a.get(id) ?? return None
+    let lit = match n.kind {
+        Kind.IntLit(x) => x,
+        Kind.Call(c) => {
+            if c.args.len != 1 { return None }
+            let inner = a.get(*(a.list(c.args).get(0) ?? return None)) ?? return None
+            match inner.kind {
+                Kind.IntLit(x) => x,
+                _ => return None,
+            }
+        },
+        _ => return None,
+    }
+    var v: u32 = 0
+    for b in a.bytes(lit.value.digits) {
+        if b < 48 or b > 57 { return None }
+        v = v *% 10 +% (b -% 48) as u32
+    }
+    Some(v)
+}
+
+// `.Call("x")` / `Match.Call("x")`: the variant and its argument.
+fn variant_call(a: &Ast, id: NodeId) ?(NodeId, NodeId) {
+    let n = a.get(id) ?? return None
+    match n.kind {
+        Kind.Call(c) => {
+            let args = a.list(c.args)
+            if args.len != 1 { return None }
+            Some((c.callee, *(args.get(0) ?? return None)))
+        },
+        _ => None,
+    }
+}
+
+fn copy(alloc: mem.Allocator, s: []u8) Abort!List(u8) {
+    var l = List(u8).init(alloc)
+    errdefer l.deinit()
+    add(&mut l, s)?
+    Ok(l)
+}
+
+const LITERALS: [6][]u8 = ["Int", "Float", "Str", "Char", "Bool", "Null"]
+
+fn is_literal_kind(s: []u8) bool {
+    for k in LITERALS { if k == s { return true } }
+    false
+}
+
+// The `on:` field into `r`; false after a message.
+fn read_on(t: &Tree, path: []u8, v: NodeId, set: &mut Set, r: &mut Rule, err: &mut List(u8)) Abort!bool {
+    let a = &t.a
+    let help = "write `.Call(\"std.heap.page\")`, `.Method(\"unwrap\")`, `.Literal(.Str)` or `.Import(\"std.process\")`"
+    let (callee, arg) = match variant_call(a, v) {
+        Some(p) => p,
+        None => {
+            bad(err, t, path, start_of(t, v), "`on` must be a matcher", help)?
+            return Ok(false)
+        },
+    }
+    let tag = tag_of(a, callee) ?? ""
+    if tag == "Literal" {
+        let k = tag_of(a, arg) ?? ""
+        if not is_literal_kind(k) {
+            bad(err, t, path, start_of(t, arg), "`.Literal` takes a literal kind", "one of `.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`")?
+            return Ok(false)
+        }
+        r.on = On.Literal
+        r.what = set.keep(k)?
+        return Ok(true)
+    }
+    r.on = if tag == "Call" {
+        On.Call
+    } else if tag == "Method" {
+        On.Method
+    } else if tag == "Import" {
+        On.Import
+    } else {
+        bad(err, t, path, start_of(t, callee), "unknown matcher", help)?
+        return Ok(false)
+    }
+    match str_lit(a, arg) {
+        Some(s) => {
+            if s.len == 0 {
+                bad(err, t, path, start_of(t, arg), "a matcher's name is empty", help)?
+                return Ok(false)
+            }
+            r.what = set.keep(s)?
+        },
+        None => {
+            bad(err, t, path, start_of(t, arg), "a matcher's argument must be a string literal", help)?
+            return Ok(false)
+        },
+    }
+    Ok(true)
+}
+
+// One `Rule { ... }` literal into `set`; false after a message.
+fn read_rule(
+    alloc: mem.Allocator,
+    t: &Tree,
+    path: []u8,
+    id: NodeId,
+    set: &mut Set,
+    err: &mut List(u8),
+) Abort!bool {
+    let a = &t.a
+    let n = a.get(id) ?? return Err(Abort.Internal)
+    let fields = match n.kind {
+        Kind.StructLit(s) => a.list(s.fields),
+        _ => {
+            bad(err, t, path, n.span.start, "each rule must be a `Rule { ... }` literal", "")?
+            return Ok(false)
+        },
+    }
+    var r = Rule {
+        name: NO_TEXT,
+        on: On.Call,
+        what: NO_TEXT,
+        level: Level.Lint,
+        message: NO_TEXT,
+        help: NO_TEXT,
+        rewrite: NO_TEXT,
+        args: None,
+        skip_tests: false,
+    }
+    var ok = true
+    var has_on = false
+    var has_action = false
+    for f in fields {
+        let fi = match a.get(f) {
+            Some(x) => match x.kind {
+                Kind.FieldInit(fi) => fi,
+                _ => continue,
+            },
+            None => continue,
+        }
+        let key = a.name(fi.name)
+        let v = fi.value
+        let at = start_of(t, v)
+        if key == "name" or key == "message" or key == "help" or key == "rewrite" {
+            match str_lit(a, v) {
+                Some(s) => {
+                    let kept = set.keep(s)?
+                    if key == "name" {
+                        r.name = kept
+                    } else if key == "message" {
+                        r.message = kept
+                    } else if key == "help" {
+                        r.help = kept
+                    } else {
+                        r.rewrite = kept
+                    }
+                },
+                None => {
+                    bad(err, t, path, at, "this field must be a string literal", "plugins are read as constant data: write the text itself")?
+                    ok = false
+                },
+            }
+        } else if key == "on" {
+            has_on = true
+            if not read_on(t, path, v, set, &mut r, err)? { ok = false }
+        } else if key == "action" {
+            has_action = true
+            let tag = tag_of(a, v) ?? ""
+            if tag == "Lint" {
+                r.level = Level.Lint
+            } else if tag == "Forbid" {
+                r.level = Level.Forbid
+            } else if tag == "Rewrite" {
+                r.level = Level.Rewrite
+            } else {
+                bad(err, t, path, at, "unknown action", "one of `.Lint`, `.Forbid`, `.Rewrite`")?
+                ok = false
+            }
+        } else if key == "args" {
+            let none = match tag_of(a, v) {
+                Some(s) => s == "None",
+                None => false,
+            }
+            let is_name_none = match a.get(v) {
+                Some(x) => match x.kind {
+                    Kind.Name(nm) => a.name(nm.ident) == "None",
+                    _ => false,
+                },
+                None => false,
+            }
+            if not none and not is_name_none {
+                match int_lit(a, v) {
+                    Some(k) => { r.args = Some(k) },
+                    None => {
+                        bad(err, t, path, at, "`args` must be an integer literal", "e.g. `args: 2`")?
+                        ok = false
+                    },
+                }
+            }
+        } else if key == "skip_tests" {
+            match a.get(v) {
+                Some(x) => match x.kind {
+                    Kind.BoolLit(b) => { r.skip_tests = b.value },
+                    _ => {
+                        bad(err, t, path, at, "`skip_tests` must be `true` or `false`", "")?
+                        ok = false
+                    },
+                },
+                None => {},
+            }
+        } else {
+            var m = List(u8).init(alloc)
+            defer m.deinit()
+            add(&mut m, "`Rule` has no field `")?
+            add(&mut m, key)?
+            add(&mut m, "`")?
+            var h = List(u8).init(alloc)
+            defer h.deinit()
+            add(&mut h, "its fields: ")?
+            add(&mut h, RULE_FIELDS)?
+            bad(err, t, path, start_of(t, f), m.as_slice(), h.as_slice())?
+            ok = false
+        }
+    }
+    if ok and (r.name.len == 0 or not has_on or not has_action or r.message.len == 0) {
+        bad(err, t, path, n.span.start, "a rule needs `name`, `on`, `action` and `message`", "e.g. `Rule { name: \"no-unwrap\", on: .Method(\"unwrap\"), action: .Lint, message: \"`unwrap` panics\" }`")?
+        ok = false
+    }
+    if ok and r.level == Level.Rewrite and r.rewrite.len == 0 {
+        bad(err, t, path, n.span.start, "a `.Rewrite` rule needs `rewrite`, its replacement", "e.g. `rewrite: \"$1.println($2)\"` (`$0` the match, `$1`.. the arguments, `$recv` the receiver)")?
+        ok = false
+    }
+    if ok and set.find(set.text(r.name)).is_some() {
+        bad(err, t, path, n.span.start, "two rules have this name", "rule names are what `[fmt.rules]` and `// fmt-allow:` refer to: rename one")?
+        ok = false
+    }
+    if ok { set.rules.push(r)? }
+    Ok(ok)
+}
+
+/// Reads the plugin at `path` into `set`; false after messages in `err`.
+pub fn load_file(env: &Env, ds: &mut Diagnostics, set: &mut Set, path: []u8, err: &mut List(u8)) Abort!bool {
+    let alloc = ds.alloc()
+    var src = List(u8).init(alloc)
+    defer src.deinit()
+    match inputs.read_text(env, ds, path)? {
+        ReadResult.Text(x) => add(&mut src, ds.get_text(x))?,
+        ReadResult.Error(e) => {
+            add(err, "error: cannot read fmt plugin `")?
+            add(err, path)?
+            add(err, "`: ")?
+            add(err, ds.get_text(e))?
+            add(err, "\n")?
+            return Ok(false)
+        },
+    }
+    var t = parse(alloc, path, src.as_slice())?
+    defer t.deinit()
+    if t.module.is_none() {
+        t.ds.render(false, err)?
+        add(err, "error: fmt plugin `")?
+        add(err, path)?
+        add(err, "` has syntax errors\n")?
+        return Ok(false)
+    }
+    var value: ?NodeId = None
+    for it in t.items() {
+        if t.a.get(it) is Some(n) {
+            if n.kind is Kind.ConstDecl(c) {
+                if t.a.name(c.name) == "rules" { value = c.value }
+            }
+        }
+    }
+    let v = match value {
+        Some(v) => v,
+        None => {
+            add(err, "error: fmt plugin `")?
+            add(err, path)?
+            add(err, "` has no `pub const rules = [Rule { ... }, ...]`\n  help: `import std.syntax.Rule`, then list the rules (docs/tooling.md \"fmt plugins\")\n")?
+            return Ok(false)
+        },
+    }
+    let elems = match t.a.get(v) {
+        Some(n) => match n.kind {
+            Kind.ArrayLit(l) => t.a.list(l.elems),
+            Kind.Tuple(l) => t.a.list(l.elems),
+            _ => {
+                bad(err, &t, path, n.span.start, "`rules` must be a list literal `[Rule { ... }, ...]`", "plugins are read as constant data: list the rules themselves")?
+                return Ok(false)
+            },
+        },
+        None => return Err(Abort.Internal),
+    }
+    var ok = true
+    for e in elems {
+        if not read_rule(alloc, &t, path, e, set, err)? { ok = false }
+    }
+    Ok(ok)
+}
+
+fn dirname(p: []u8) []u8 {
+    var i = p.len
+    while i > 0 {
+        i = i -% 1
+        if p[i] == 47 { return p.slice(0, i +% 1) ?? "" }
+    }
+    ""
+}
+
+fn level_named(s: []u8) ?Level {
+    if s == "allow" { return Some(Level.Allow) }
+    if s == "lint" { return Some(Level.Lint) }
+    if s == "forbid" { return Some(Level.Forbid) }
+    None
+}
+
+/// Reads `[fmt] plugins` and `[fmt.rules]` of the charmi.toml around the
+/// current directory into `set` (nothing outside a package); false after
+/// messages in `err`.
+pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut List(u8)) Abort!bool {
+    let alloc = ds.alloc()
+    let mt = match project.find_manifest(env, ds, ".")? {
+        Some(t) => t,
+        None => return Ok(true),
+    }
+    var mpath = copy(alloc, ds.get_text(mt))?
+    defer mpath.deinit()
+    var src = List(u8).init(alloc)
+    defer src.deinit()
+    match inputs.read_text(env, ds, mpath.as_slice())? {
+        ReadResult.Text(x) => add(&mut src, ds.get_text(x))?,
+        // The manifest's own readers report it.
+        ReadResult.Error(_) => return Ok(true),
+    }
+    var doc = Doc.init(alloc)
+    defer doc.deinit()
+    let root = match toml.loads(&mut doc, &mut ds.pool, src.as_slice()) {
+        Ok(r) => r,
+        Err(_) => return Ok(true),
+    }
+    let fmt_t = match toml.lookup(&doc, &ds.pool, root, "fmt") {
+        Some(x) => x,
+        None => return Ok(true),
+    }
+    // Copy the table out first: loading a plugin adds texts to `ds`.
+    var plugins = List(u8).init(alloc)
+    defer plugins.deinit()
+    var levels = List(u8).init(alloc)
+    defer levels.deinit()
+    var ok = true
+    let dir = dirname(mpath.as_slice())
+    let ft = doc.node(fmt_t)
+    if not (ft.kind == toml.Kind.Table) {
+        add(err, "error: `fmt` in `")?
+        add(err, mpath.as_slice())?
+        add(err, "` must be a table (`[fmt]`)\n")?
+        return Ok(false)
+    }
+    var e = ft.first
+    while doc.entry(e) is Some(en) {
+        e = en.next
+        let key = ds.get_text(en.key)
+        let val = doc.node(en.val)
+        if key == "plugins" and val.kind == toml.Kind.Array {
+            var k = val.first
+            while doc.entry(k) is Some(ke) {
+                k = ke.next
+                let x = doc.node(ke.val)
+                if x.kind != toml.Kind.Str { continue }
+                add(&mut plugins, ds.get_text(x.text))?
+                add(&mut plugins, "\n")?
+            }
+        } else if key == "rules" and val.kind == toml.Kind.Table {
+            var k = val.first
+            while doc.entry(k) is Some(ke) {
+                k = ke.next
+                let x = doc.node(ke.val)
+                add(&mut levels, ds.get_text(ke.key))?
+                add(&mut levels, "=")?
+                if x.kind == toml.Kind.Str { add(&mut levels, ds.get_text(x.text))? }
+                add(&mut levels, "\n")?
+            }
+        } else {
+            add(err, "error: `fmt.")?
+            add(err, key)?
+            add(err, "` in `")?
+            add(err, mpath.as_slice())?
+            add(err, "` is not known\n  help: `[fmt]` has `plugins = [\"tools/fmt/rules.charmi\"]` and the table `[fmt.rules]` (`NAME = \"allow\" | \"lint\" | \"forbid\"`)\n")?
+            ok = false
+        }
+    }
+    var start: usize = 0
+    let ps = plugins.as_slice()
+    while index_of(ps, start, "\n") is Some(nl) {
+        let p = ps.slice(start, nl) ?? ""
+        start = nl +% 1
+        if mem.starts_with(u8, p, "dep:") {
+            add(err, "error: the fmt plugin `")?
+            add(err, p)?
+            add(err, "` comes from a dependency, which charmc cannot load yet\n  help: copy the plugin into the package and name its path (dependency plugins: docs/checklists/w21-backlog-plan.md \"fmt-plugins\")\n")?
+            ok = false
+            continue
+        }
+        var full = copy(alloc, dir)?
+        defer full.deinit()
+        add(&mut full, p)?
+        if not load_file(env, ds, set, full.as_slice(), err)? { ok = false }
+    }
+    start = 0
+    let ls = levels.as_slice()
+    while index_of(ls, start, "\n") is Some(nl) {
+        let line = ls.slice(start, nl) ?? ""
+        start = nl +% 1
+        let eq = index_of(line, 0, "=") ?? continue
+        let name = line.slice(0, eq) ?? ""
+        let lv = line.slice(eq +% 1, line.len) ?? ""
+        let level = match level_named(lv) {
+            Some(l) => l,
+            None => {
+                add(err, "error: `fmt.rules.")?
+                add(err, name)?
+                add(err, "` must be \"allow\", \"lint\" or \"forbid\"\n")?
+                ok = false
+                continue
+            },
+        }
+        let found = match set.find(name) {
+            Some(j) => match set.rules.get_mut(j) {
+                Some(r) => {
+                    r.level = level
+                    true
+                },
+                None => false,
+            },
+            None => false,
+        }
+        if not found and ok {
+            add(err, "error: `[fmt.rules]` names `")?
+            add(err, name)?
+            add(err, "`, which no fmt plugin defines\n")?
+            ok = false
+        }
+    }
+    Ok(ok)
+}
+
+// -- matching -------------------------------------------------------------------------
+
+// `a.b.c` of a name or field chain into `out`; false for anything else.
+@recursive(max_depth = 256)
+fn path_of(a: &Ast, id: NodeId, out: &mut List(u8)) Abort!bool {
+    let n = a.get(id) ?? return Ok(false)
+    match n.kind {
+        Kind.Name(x) => {
+            add(out, a.name(x.ident))?
+            Ok(true)
+        },
+        Kind.Field(f) => {
+            if not path_of(a, f.base, out)? { return Ok(false) }
+            add(out, ".")?
+            add(out, a.name(f.name))?
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
+// The file's imports, `local=full\n` each (`import std.heap` is
+// `heap=std.heap`; `as h`, `h=std.heap`).
+fn imports_of(t: &Tree, out: &mut List(u8)) Abort!void {
+    let a = &t.a
+    for it in t.items() {
+        let n = a.get(it) ?? continue
+        let d = match n.kind {
+            Kind.ImportDecl(d) => d,
+            _ => continue,
+        }
+        if d.star or d.relative { continue }
+        let segs = a.sym_list(d.path)
+        let last = *(segs.get(segs.len -% 1) ?? continue)
+        add(out, a.name(d.alias ?? last))?
+        add(out, "=")?
+        var k: usize = 0
+        for s in segs {
+            if k > 0 { add(out, ".")? }
+            add(out, a.name(s))?
+            k = k +% 1
+        }
+        add(out, "\n")?
+    }
+    Ok()
+}
+
+// The full path an import gives local name `local`.
+fn import_full(imps: []u8, local: []u8) ?[]u8 {
+    var start: usize = 0
+    while index_of(imps, start, "\n") is Some(nl) {
+        let line = imps.slice(start, nl) ?? ""
+        start = nl +% 1
+        let eq = index_of(line, 0, "=") ?? continue
+        if (line.slice(0, eq) ?? "") == local { return line.slice(eq +% 1, line.len) }
+    }
+    None
+}
+
+fn first_seg(p: []u8) []u8 {
+    match index_of(p, 0, ".") {
+        Some(i) => p.slice(0, i) ?? p,
+        None => p,
+    }
+}
+
+// `p` with its first segment replaced by the import it names, into `out`.
+fn expand(imps: []u8, p: []u8, out: &mut List(u8)) Abort!void {
+    let seg = first_seg(p)
+    match import_full(imps, seg) {
+        Some(full) => {
+            add(out, full)?
+            add(out, p.slice(seg.len, p.len) ?? "")?
+        },
+        None => add(out, p)?,
+    }
+    Ok()
+}
+
+fn literal_kind(k: &Kind) ?[]u8 {
+    match *k {
+        Kind.IntLit(_) => Some("Int"),
+        Kind.FloatLit(_) => Some("Float"),
+        Kind.StrLit(_) => Some("Str"),
+        Kind.CharLit(_) => Some("Char"),
+        Kind.BoolLit(_) => Some("Bool"),
+        Kind.NullLit => Some("Null"),
+        _ => None,
+    }
+}
+
+// Whether rule `r` matches node `id`.
+fn matches(alloc: mem.Allocator, a: &Ast, imps: []u8, r: &Rule, what: []u8, id: NodeId) Abort!bool {
+    let n = a.get(id) ?? return Ok(false)
+    match n.kind {
+        Kind.Call(c) => {
+            if r.on != On.Call and r.on != On.Method { return Ok(false) }
+            if r.args is Some(k) {
+                if c.args.len != k { return Ok(false) }
+            }
+            var p = List(u8).init(alloc)
+            defer p.deinit()
+            let is_path = path_of(a, c.callee, &mut p)?
+            if r.on == On.Call {
+                if not is_path { return Ok(false) }
+                var full = List(u8).init(alloc)
+                defer full.deinit()
+                expand(imps, p.as_slice(), &mut full)?
+                return Ok(full.as_slice() == what or p.as_slice() == what)
+            }
+            let f = match a.get(c.callee) {
+                Some(cn) => match cn.kind {
+                    Kind.Field(f) => f,
+                    _ => return Ok(false),
+                },
+                None => return Ok(false),
+            }
+            if a.name(f.name) != what { return Ok(false) }
+            // `heap.page()` after `import std.heap` is a function, not a method.
+            Ok(not (is_path and import_full(imps, first_seg(p.as_slice())).is_some()))
+        },
+        Kind.ImportDecl(d) => {
+            if r.on != On.Import { return Ok(false) }
+            var p = List(u8).init(alloc)
+            defer p.deinit()
+            var k: usize = 0
+            for s in a.sym_list(d.path) {
+                if k > 0 { add(&mut p, ".")? }
+                add(&mut p, a.name(s))?
+                k = k +% 1
+            }
+            let ps = p.as_slice()
+            Ok(ps == what or (mem.starts_with(u8, ps, what) and *(ps.get(what.len) ?? &0u8) == 46))
+        },
+        _ => {
+            if r.on != On.Literal { return Ok(false) }
+            Ok(match literal_kind(&n.kind) {
+                Some(k) => k == what,
+                None => false,
+            })
+        },
+    }
+}
+
+/// One match.
+const Finding = struct {
+    rule: u32,
+    node: NodeId,
+    start: u32,
+    end: u32,
+}
+
+// Position order, the outermost first, then rule order.
+fn before(x: &Finding, y: &Finding) bool {
+    if x.start != y.start { return x.start < y.start }
+    if x.end != y.end { return x.end > y.end }
+    x.rule < y.rule
+}
+
+fn sort(fs: &mut List(Finding)) void {
+    var i: usize = 1
+    while i < fs.len() {
+        var j = i
+        while j > 0 and before(&fs[j], &fs[j -% 1]) {
+            let t = fs[j]
+            fs[j] = fs[j -% 1]
+            fs[j -% 1] = t
+            j = j -% 1
+        }
+        i = i +% 1
+    }
+}
+
+// -- suppression ----------------------------------------------------------------------
+
+// Whether line `line` (from 1) of `text` holds `// fmt-allow:` naming `name`;
+// `own`: the comment must be alone on its line.
+fn allows_at(t: &Tree, text: []u8, line: u32, name: []u8, own: bool) bool {
+    if line == 0 { return false }
+    let s = *(t.lines.get((line -% 1) as usize) ?? return false) as usize
+    let e = match t.lines.get(line as usize) {
+        Some(x) => *x as usize,
+        None => text.len,
+    }
+    let l = text.slice(s, e) ?? ""
+    var from: usize = 0
+    while index_of(l, from, "//") is Some(c) {
+        from = c +% 2
+        var k = c +% 2
+        while k < l.len and l[k] == 32 { k = k +% 1 }
+        let rest = l.slice(k, l.len) ?? ""
+        if not mem.starts_with(u8, rest, "fmt-allow:") { continue }
+        if own {
+            for b in l.slice(0, c) ?? "" {
+                if b != 32 and b != 9 { return false }
+            }
+        }
+        // The names, separated by commas and spaces.
+        let names = rest.slice(10, rest.len) ?? ""
+        var i: usize = 0
+        while i < names.len {
+            while i < names.len and (names[i] == 32 or names[i] == 44 or names[i] == 9 or names[i] == 10) { i = i +% 1 }
+            let st = i
+            while i < names.len and names[i] != 32 and names[i] != 44 and names[i] != 9 and names[i] != 10 { i = i +% 1 }
+            if (names.slice(st, i) ?? "") == name and i > st { return true }
+        }
+        return false
+    }
+    false
+}
+
+// Whether a finding of `name` at `start` is silenced: by a comment on its line,
+// alone on the line above, or alone on the line above the item it is in.
+fn suppressed(t: &Tree, text: []u8, name: []u8, start: u32) bool {
+    let line = t.line(start)
+    if allows_at(t, text, line, name, false) or allows_at(t, text, line -% 1, name, true) { return true }
+    for it in t.items() {
+        let sp = t.a.span(it) ?? continue
+        if sp.start <= start and start < sp.end {
+            return allows_at(t, text, t.line(sp.start) -% 1, name, true)
+        }
+    }
+    false
+}
+
+fn in_test(t: &Tree, start: u32) bool {
+    for it in t.items() {
+        let n = t.a.get(it) ?? continue
+        if n.kind is Kind.TestDecl(_) and n.span.start <= start and start < n.span.end { return true }
+    }
+    false
+}
+
+// -- rewriting --------------------------------------------------------------------------
+
+// The replacement of `r`'s template for node `id` into `out`; false when it
+// names an argument the call does not have.
+fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort!bool {
+    let whole = a.span(id) ?? return Ok(false)
+    var args: []NodeId = &[]
+    var recv: ?Span = None
+    if a.get(id) is Some(n) {
+        if n.kind is Kind.Call(c) {
+            args = a.list(c.args)
+            if a.get(c.callee) is Some(cn) {
+                if cn.kind is Kind.Field(f) { recv = a.span(f.base) }
+            }
+        }
+    }
+    var i: usize = 0
+    while tmpl.get(i) is Some(bp) {
+        let b = *bp
+        let rest = tmpl.slice(i, tmpl.len) ?? ""
+        let digit = *(tmpl.get(i +% 1) ?? &0u8)
+        if b != 36 {
+            out.push(b)?
+            i = i +% 1
+        } else if mem.starts_with(u8, rest, "$$") {
+            add(out, "$")?
+            i = i +% 2
+        } else if mem.starts_with(u8, rest, "$args") {
+            if args.get(0) is Some(first) {
+                let f = a.span(*first) ?? return Ok(false)
+                let l = a.span(*(args.get(args.len -% 1) ?? first)) ?? return Ok(false)
+                add(out, text.slice(f.start as usize, l.end as usize) ?? "")?
+            }
+            i = i +% 5
+        } else if mem.starts_with(u8, rest, "$recv") {
+            match recv {
+                Some(s) => add(out, text_at(text, s))?,
+                None => return Ok(false),
+            }
+            i = i +% 5
+        } else if digit >= 48 and digit <= 57 {
+            let k = (digit -% 48) as usize
+            if k == 0 {
+                add(out, text_at(text, whole))?
+            } else {
+                let arg = *(args.get(k -% 1) ?? return Ok(false))
+                add(out, text_at(text, a.span(arg) ?? return Ok(false)))?
+            }
+            i = i +% 2
+        } else {
+            add(out, "$")?
+            i = i +% 1
+        }
+    }
+    Ok(true)
+}
+
+// -- the run --------------------------------------------------------------------------
+
+fn report(
+    out: &mut List(u8),
+    set: &Set,
+    t: &Tree,
+    path: []u8,
+    r: &Rule,
+    start: u32,
+    replacement: ?[]u8,
+    note: []u8,
+) Abort!void {
+    add(out, path)?
+    add(out, ":")?
+    add_u32(out, t.line(start))?
+    add(out, ":")?
+    add_u32(out, t.col(start))?
+    add(out, match r.level {
+        Level.Forbid => ": error[",
+        Level.Rewrite => ": note[",
+        _ => ": warning[",
+    })?
+    add(out, set.text(r.name))?
+    add(out, "]: ")?
+    add(out, set.text(r.message))?
+    add(out, note)?
+    add(out, "\n")?
+    if r.help.len > 0 {
+        add(out, "  help: ")?
+        add(out, set.text(r.help))?
+        add(out, "\n")?
+    }
+    if replacement is Some(s) {
+        add(out, "  rewrite: ")?
+        add(out, s)?
+        add(out, "\n")?
+    }
+    Ok()
+}
+
+/// Runs `set`'s rules over `text` (the file `path`): the findings into
+/// `messages`, the rewritten text (when `rewrote`) into `out`.  A file that
+/// does not parse has no findings (the formatter reports it).
+pub fn run(
+    alloc: mem.Allocator,
+    set: &Set,
+    path: []u8,
+    text: []u8,
+    out: &mut List(u8),
+    messages: &mut List(u8),
+) Abort!Outcome {
+    var res = Outcome { failed: false, rewrote: false }
+    if set.rules.len() == 0 { return Ok(res) }
+    var t = parse(alloc, path, text)?
+    defer t.deinit()
+    if t.module.is_none() { return Ok(res) }
+    var imps = List(u8).init(alloc)
+    defer imps.deinit()
+    imports_of(&t, &mut imps)?
+    var found = List(Finding).init(alloc)
+    defer found.deinit()
+    var i: u32 = 0
+    while i < t.a.len() {
+        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i = i +% 1
+        let sp = t.a.span(id) ?? continue
+        var k: u32 = 0
+        for r in set.rules.iter() {
+            let rk = k
+            k = k +% 1
+            if r.level == Level.Allow or not matches(alloc, &t.a, imps.as_slice(), r, set.text(r.what), id)? { continue }
+            if r.skip_tests and in_test(&t, sp.start) { continue }
+            if suppressed(&t, text, set.text(r.name), sp.start) { continue }
+            // A node the parser made twice (a retried parse) is one finding.
+            var dup = false
+            for f in found.iter() {
+                if f.rule == rk and f.start == sp.start and f.end == sp.end { dup = true }
+            }
+            if not dup { found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end })? }
+        }
+    }
+    sort(&mut found)
+    var last: u32 = 0
+    var rep = List(u8).init(alloc)
+    defer rep.deinit()
+    for f in found.iter() {
+        let r = set.rules.get(f.rule as usize) ?? continue
+        if r.level != Level.Rewrite {
+            if r.level == Level.Forbid { res.failed = true }
+            report(messages, set, &t, path, r, f.start, None, "")?
+            continue
+        }
+        rep.clear()
+        if not render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)? {
+            report(messages, set, &t, path, r, f.start, None, " (not rewritten: its `rewrite` names `$recv` or an argument this code does not have)")?
+            res.failed = true
+            continue
+        }
+        if f.start < last {
+            report(messages, set, &t, path, r, f.start, Some(rep.as_slice()), " (not rewritten: inside another rewrite; run again)")?
+            continue
+        }
+        report(messages, set, &t, path, r, f.start, Some(rep.as_slice()), "")?
+        add(out, text.slice(last as usize, f.start as usize) ?? "")?
+        add(out, rep.as_slice())?
+        last = f.end
+        res.rewrote = true
+    }
+    if res.rewrote {
+        add(out, text.slice(last as usize, text.len) ?? "")?
+        var check = parse(alloc, path, out.as_slice())?
+        let parses = check.module.is_some()
+        check.deinit()
+        if not parses {
+            add(messages, "error: ")?
+            add(messages, path)?
+            add(messages, ": the rewrites above give code that does not parse; the file is left unchanged\n  help: fix the rules' `rewrite` templates (`charmc fmt --rule FILE --check` shows the result)\n")?
+            out.clear()
+            res.rewrote = false
+            res.failed = true
+        }
+    }
+    Ok(res)
+}
+
+test "a template fills in arguments and the receiver" {
+    let alloc = heap.page()
+    var set = Set.init(alloc)
+    defer set.deinit()
+    let r = Rule {
+        name: set.keep("println")?,
+        on: On.Call,
+        what: set.keep("std.io.println")?,
+        level: Level.Rewrite,
+        message: set.keep("m")?,
+        help: NO_TEXT,
+        rewrite: set.keep("$1.println($2)")?,
+        args: Some(2),
+        skip_tests: false,
+    }
+    set.rules.push(r)?
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    var msgs = List(u8).init(alloc)
+    defer msgs.deinit()
+    let src = "import std.io\n\nfn f(o: Out) void {\n    io.println(o, 1)\n    io.println(o)\n}\n"
+    let r = run(alloc, &set, "a.charmi", src, &mut out, &mut msgs)?
+    testing.expect(r.rewrote and not r.failed)?
+    testing.expect(out.as_slice() == "import std.io\n\nfn f(o: Out) void {\n    o.println(1)\n    io.println(o)\n}\n")?
+    testing.expect(msgs.as_slice() == "a.charmi:4:5: note[println]: m\n  rewrite: o.println(1)\n")?
+}

@@ -1,4 +1,4 @@
-// fmt.cli: `charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...`
+// fmt.cli: `charmc fmt [--check] [--rule FILE] [--error-format=human|short] [FILE|DIR|-]...`
 // (charmi0/fmt/cli.py, spec 11 Phase 5.2; decisions D-309, D-310; the
 // charmc port D-1415).
 //
@@ -13,6 +13,11 @@
 //   found unformatted files, or a file does not parse or holds a lone
 //   `\r`; 2 usage or I/O errors, a non-UTF-8 file, or I001.
 //
+// * fmt plugins (decision fmt-plugins, fmt/plugins.charmi): the rules of
+//   `[fmt] plugins` in charmi.toml run on each file before it is formatted
+//   (their findings on stderr, their rewrites formatted with the rest);
+//   `--rule FILE` runs that plugin's rules alone and does not reformat.
+//
 // An unchanged file is never written (its mtime stays); a changed one is
 // written atomically (`write_atomic`).  The output is gathered in the
 // caller's stdout / stderr lists (cli.run writes them at the end).
@@ -26,6 +31,7 @@ import fmt
 import fmt.FormatResult
 import fmt.Status
 import fmt.diff
+import fmt.plugins
 import inputs
 import project
 import std.collections.List
@@ -44,7 +50,7 @@ extern "c" {
 }
 
 pub const USAGE: []u8 =
-    "usage: charmi fmt [--check] [--error-format=human|short] [FILE|DIR|-]...\n\n  format FILE in place, every .charmi file below DIR, or stdin (-) to\n  stdout; without a path, every .charmi file of the package around the\n  current directory (its [source] roots and its tests/ directory)\n\n  --check                  write nothing: print a diff for each file that\n                           would change and exit 1 if any would\n  --error-format=FORMAT    human (default) or short, for syntax errors\n\n  a file with `// fmt: ignore-file` as its first or last line is skipped\n  exit status: 0 formatted, 1 unformatted (--check) or syntax errors,\n  2 usage, I/O or internal errors\n"
+    "usage: charmi fmt [--check] [--rule FILE]... [--error-format=human|short] [FILE|DIR|-]...\n\n  format FILE in place, every .charmi file below DIR, or stdin (-) to\n  stdout; without a path, every .charmi file of the package around the\n  current directory (its [source] roots and its tests/ directory)\n\n  --check                  write nothing: print a diff for each file that\n                           would change and exit 1 if any would\n  --rule FILE              run the rules of the fmt plugin FILE alone (not\n                           the charmi.toml `[fmt] plugins`) and do not\n                           reformat: findings, and rewrites (a diff with\n                           --check)\n  --error-format=FORMAT    human (default) or short, for syntax errors\n\n  a file with `// fmt: ignore-file` as its first or last line is skipped\n  exit status: 0 formatted, 1 unformatted (--check) or syntax errors,\n  2 usage, I/O or internal errors; a `forbid` finding of a plugin exits 1\n"
 
 // (charmi0's note that its formatter is frozen: charmc prints none, D-1415.)
 
@@ -64,11 +70,14 @@ const Options = linear struct {
     check: bool,
     short: bool,
     paths: List(u32),
+    /// The plugins of `--rule FILE` (indices of argv).
+    rules: List(u32),
     stdin: bool,
 
     fn deinit(self: Self) void {
-        let Options { check: _, short: _, paths, stdin: _ } = self
+        let Options { check: _, short: _, paths, rules, stdin: _ } = self
         paths.deinit()
+        rules.deinit()
     }
 }
 
@@ -78,8 +87,17 @@ const Parsed = enum { Fine, Help, Usage }
 // Parses `argv` into `o`; a usage error's message into `msg`.
 fn parse(argv: [][]u8, o: &mut Options, msg: &mut List(u8)) Abort!Parsed {
     var k: u32 = 0
+    var rule_next = false
     for a in argv {
-        if a == "--check" {
+        if rule_next {
+            o.rules.push(k)?
+            rule_next = false
+        } else if a == "--rule" {
+            rule_next = true
+        } else if starts(a, "--rule=") {
+            // The value is the argument from byte 7 on (`rule_path`).
+            o.rules.push(k)?
+        } else if a == "--check" {
             o.check = true
         } else if starts(a, "--error-format=") {
             let v = a.slice(15, a.len) ?? ""
@@ -100,13 +118,21 @@ fn parse(argv: [][]u8, o: &mut Options, msg: &mut List(u8)) Abort!Parsed {
             if a == "-I" or starts(a, "--stdlib") or a == "--path" or starts(a, "-I") {
                 add(msg, "` is not a `fmt` option: the formatter never resolves imports")?
             } else {
-                add(msg, "` is not a `fmt` option (only --check and --error-format)")?
+                add(msg, "` is not a `fmt` option (only --check, --rule and --error-format)")?
             }
             return Ok(Parsed.Usage)
         } else {
             o.paths.push(k)?
         }
         k = k +% 1
+    }
+    if rule_next {
+        add(msg, "`--rule` needs a FILE, a fmt plugin")?
+        return Ok(Parsed.Usage)
+    }
+    if o.stdin and o.rules.len() > 0 {
+        add(msg, "`--rule` cannot be combined with `-` (stdin)")?
+        return Ok(Parsed.Usage)
     }
     if o.stdin and o.paths.len() > 0 {
         add(msg, "`-` (stdin) cannot be combined with other paths")?
@@ -629,6 +655,7 @@ fn file(
     ds: &mut Diagnostics,
     run: &mut Run,
     o: &Options,
+    ps: &plugins.Set,
     path: []u8,
     stdout: &mut List(u8),
     stderr: &mut List(u8),
@@ -653,8 +680,23 @@ fn file(
         bump(run, 2)
         return Ok()
     }
-    var r = fmt.format_source(ds.alloc(), data.as_slice(), path)?
-    let res = file_result(env, ds, run, o, path, data.as_slice(), &r, stdout, stderr)
+    var rewritten = List(u8).init(ds.alloc())
+    defer rewritten.deinit()
+    var rewrote = false
+    if ps.active() {
+        let oc = plugins.run(ds.alloc(), ps, path, data.as_slice(), &mut rewritten, stderr)?
+        if oc.failed { bump(run, 1) }
+        rewrote = oc.rewrote
+    }
+    if ps.only {
+        if rewrote { emit_change(env, ds, run, o, path, data.as_slice(), rewritten.as_slice(), stdout, stderr)? }
+        return Ok()
+    }
+    let src = if rewrote { rewritten.as_slice() } else { data.as_slice() }
+    var r = fmt.format_source(ds.alloc(), src, path)?
+    // A rewrite the formatter undid changes nothing.
+    let changed = if rewrote { r.text.as_slice() != data.as_slice() } else { r.changed }
+    let res = file_result(env, ds, run, o, path, data.as_slice(), &r, changed, stdout, stderr)
     r.deinit()
     res
 }
@@ -667,11 +709,27 @@ fn file_result(
     path: []u8,
     text: []u8,
     r: &FormatResult,
+    changed: bool,
     stdout: &mut List(u8),
     stderr: &mut List(u8),
 ) Abort!void {
     if not report_result(run, o, path, r, stderr)? { return Ok() }
-    if not r.changed { return Ok() }
+    if not changed { return Ok() }
+    emit_change(env, ds, run, o, path, text, r.text.as_slice(), stdout, stderr)
+}
+
+// A file whose text `old` becomes `new`: its diff (`--check`) or the write.
+fn emit_change(
+    env: &Env,
+    ds: &Diagnostics,
+    run: &mut Run,
+    o: &Options,
+    path: []u8,
+    old: []u8,
+    new: []u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!void {
     run.changed = run.changed +% 1
     if o.check {
         add(stdout, "Diff in ")?
@@ -681,14 +739,14 @@ fn file_result(
         errdefer to.deinit()
         add(&mut to, path)?
         add(&mut to, " (formatted)")?
-        unified(ds, text, r.text.as_slice(), path, to.as_slice(), stdout)?
+        unified(ds, old, new, path, to.as_slice(), stdout)?
         to.deinit()
         bump(run, 1)
         return Ok()
     }
     var err = List(u8).init(ds.alloc())
     defer err.deinit()
-    if not write_atomic(env, path, r.text.as_slice(), &mut err)? {
+    if not write_atomic(env, path, new, &mut err)? {
         add(stderr, "error: ")?
         add(stderr, err.as_slice())?
         add(stderr, "\n")?
@@ -764,7 +822,13 @@ pub fn main(
     stdout: &mut List(u8),
     stderr: &mut List(u8),
 ) Abort!u8 {
-    var o = Options { check: false, short: false, paths: List(u32).init(ds.alloc()), stdin: false }
+    var o = Options {
+        check: false,
+        short: false,
+        paths: List(u32).init(ds.alloc()),
+        rules: List(u32).init(ds.alloc()),
+        stdin: false,
+    }
     defer o.deinit()
     var msg = List(u8).init(ds.alloc())
     defer msg.deinit()
@@ -783,10 +847,39 @@ pub fn main(
         Parsed.Fine => {},
     }
     msg.deinit()
+    var ps = plugins.Set.init(ds.alloc())
+    defer ps.deinit()
+    if not load_plugins(env, ds, argv, &o, &mut ps, stderr)? { return Ok(2) }
     var files = Files.init(ds)
-    let r = run_all(env, ds, argv, &o, &mut files, stdout, stderr)
+    let r = run_all(env, ds, argv, &o, &ps, &mut files, stdout, stderr)
     files.deinit()
     r
+}
+
+// The value of the `--rule` argument at argv index `k`.
+fn rule_path(argv: [][]u8, k: u32) []u8 {
+    let a = *(argv.get(k as usize) ?? return "")
+    if starts(a, "--rule=") { a.slice(7, a.len) ?? "" } else { a }
+}
+
+// The plugins of `--rule` (alone), else of charmi.toml's `[fmt] plugins`;
+// false after messages in `stderr`.
+fn load_plugins(
+    env: &Env,
+    ds: &mut Diagnostics,
+    argv: [][]u8,
+    o: &Options,
+    ps: &mut plugins.Set,
+    stderr: &mut List(u8),
+) Abort!bool {
+    if o.stdin { return Ok(true) }
+    if o.rules.len() == 0 { return plugins.load_config(env, ds, ps, stderr) }
+    ps.only = true
+    var ok = true
+    for k in o.rules.iter() {
+        if not plugins.load_file(env, ds, ps, rule_path(argv, *k), stderr)? { ok = false }
+    }
+    Ok(ok)
 }
 
 fn run_all(
@@ -794,6 +887,7 @@ fn run_all(
     ds: &mut Diagnostics,
     argv: [][]u8,
     o: &Options,
+    ps: &plugins.Set,
     files: &mut Files,
     stdout: &mut List(u8),
     stderr: &mut List(u8),
@@ -833,7 +927,7 @@ fn run_all(
         var p = List(u8).init(ds.alloc())
         errdefer p.deinit()
         add(&mut p, files.path(i))?
-        file(env, ds, &mut run, o, p.as_slice(), stdout, stderr)?
+        file(env, ds, &mut run, o, ps, p.as_slice(), stdout, stderr)?
         p.deinit()
         i = i +% 1
     }
@@ -842,7 +936,7 @@ fn run_all(
         add(stderr, dec(&mut buf, run.changed))?
         add(stderr, " of ")?
         add(stderr, dec(&mut buf, run.total))?
-        add(stderr, " files would be reformatted\n")?
+        add(stderr, if ps.only { " files would be rewritten\n" } else { " files would be reformatted\n" })?
     }
     Ok(run.status)
 }
