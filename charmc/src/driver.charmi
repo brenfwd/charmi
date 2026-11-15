@@ -67,6 +67,7 @@ import std.process
 import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
+import std.str
 import std.str.String
 import std.str.fmt_u64
 import std.str.utf8
@@ -869,6 +870,9 @@ pub const Options = struct {
     pub options_lenient: bool,
     /// `-v`: record the selected feature sets in `Diagnostics.feature_sets`.
     pub show_features: bool,
+    /// Threads for code generation in partitions (D-2920): the native entry point's
+    /// (`cli.Extra`); None on wasm32-wasi, where code generation stays one module.
+    pub workers: ?backend.Workers,
 }
 
 /// `driver.test_roots`' `how`: "file", "package" or "std".
@@ -928,6 +932,7 @@ pub fn default_options() Options {
         options: "",
         options_lenient: false,
         show_features: false,
+        workers: None,
     }
 }
 
@@ -4018,6 +4023,9 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
             want_ir: false,
             ir_only: false,
             no_passes: false,
+            parts: 0,
+            threads: 1,
+            run_all: None,
         }
         match emit_sharded(env, opts, res, &sin, ds)? {
             Some(ok) => return Ok(ok),
@@ -4034,6 +4042,9 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         want_ir: opts.emit_llvm_path.is_some(),
         ir_only: false,
         no_passes: false,
+        parts: split_parts(env, opts, ti.static),
+        threads: codegen_threads(env, opts),
+        run_all: if opts.workers is Some(w) { Some(w.run_all) } else { None },
     }
     // The `obj` namespace of the build cache (spec 8.7, D-2000): LLVM runs
     // only when this IR text and these flags have no entry.
@@ -4057,6 +4068,13 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
             backend.emit_out_free(out)
             return r
         }
+        if out.part_ends.len() > 0 {
+            let combined = combine_parts(env, &mut out, ds)
+            if not (combined is Ok(true)) {
+                backend.emit_out_free(out)
+                return combined
+            }
+        }
         if key.len() > 0 { buildcache.store_obj(env, &opts.remote, key.as_slice(), &out) }
     }
     if keyed { ds.count(if hit { diagnostics.OBJ_HITS } else { diagnostics.OBJ_MISSES }) }
@@ -4070,7 +4088,8 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
 /// `stage_codegen`'s result: the object, its key, `--emit-llvm`'s text and the frame sizes.
 fn take_emitted(res: &mut Result, key: List(u8), out: backend.EmitOut) void {
     mem.replace(&mut res.obj_key, key).deinit()
-    let backend.EmitOut { object, ir, frames, leftover, err_text } = out
+    let backend.EmitOut { object, ir, frames, leftover, err_text, part_ends } = out
+    part_ends.deinit()
     mem.replace(&mut res.object, object).deinit()
     mem.replace(&mut res.ir_out, ir).deinit()
     stack.frames_free(mem.replace(stack.Frames, &mut res.frames, frames))
@@ -4100,6 +4119,115 @@ fn sharding_wanted(env: &Env, opts: &Options, static_build: bool, ir_len: usize)
         tg.len == 0 and
         targets.os_of_triple(targets.host_triple_guess()) == targets.LINUX and
         buildcache.active(env, "obj")
+}
+
+/// `EmitIn.parts` (D-2920): code generation in partitions on several threads for an optimized
+/// compile without `-g` for the Linux host and no static build (its object is combined by `cc -r`,
+/// as D-2880's shards), only when `CHARMI_CODEGEN_SPLIT=N` asks for it: N partitions (2 or more) or
+/// `auto` (as many as the module's size gives).  Off otherwise: measured slower on charmc than one
+/// module (D-2920), it is kept for the follow-up that makes it pay.  Off without threads
+/// (`Options.workers`: the wasm build).
+fn split_parts(env: &Env, opts: &Options, static_build: bool) u32 {
+    let set = env.vars().get("CHARMI_CODEGEN_SPLIT") ?? ""
+    if set.len == 0 or set == "0" or opts.workers is None { return 0 }
+    let tg = opts.target ?? ""
+    if opts.opt_level == 0 or
+        opts.debug or
+        static_build or
+        tg.len > 0 or
+        targets.os_of_triple(targets.host_triple_guess()) != targets.LINUX {
+        return 0
+    }
+    if set == "auto" { return backend.AUTO_PARTS }
+    let n = str.parse_uint(set, 10) ?? 0
+    if n < 2 { return 0 }
+    if n > (backend.MAX_PARTS as u64) { backend.MAX_PARTS } else { n.truncate(u32) }
+}
+
+/// The threads of a split code generation by default, at most: each holds the whole module while
+/// it strips a partition (D-2920; charmc -O2: peak RSS 3.0 GB in one module, 4.2 GB on 3 threads,
+/// 7.4 GB on 8).
+const DEFAULT_CODEGEN_THREADS: u64 = 4
+
+/// The threads of a split code generation: `CHARMI_CODEGEN_THREADS` (1 or more), else the CPUs
+/// this process may use (`Options.workers`), at most `DEFAULT_CODEGEN_THREADS`.  The object does
+/// not depend on it.
+fn codegen_threads(env: &Env, opts: &Options) u32 {
+    let cpus: usize = if opts.workers is Some(w) { (w.cpus)() } else { 1 }
+    let n = match str.parse_uint(env.vars().get("CHARMI_CODEGEN_THREADS") ?? "", 10) {
+        Some(k) => k,
+        None => (cpus as u64).min(DEFAULT_CODEGEN_THREADS),
+    }
+    if n < 1 {
+        1
+    } else if n > (backend.MAX_PARTS as u64) {
+        backend.MAX_PARTS
+    } else {
+        n.truncate(u32)
+    }
+}
+
+/// The partitions' objects in `out` (D-2920) combined by `cc -r` into one object, as the shards'
+/// (`relocatable`).
+fn combine_parts(env: &Env, out: &mut backend.EmitOut, ds: &mut Diagnostics) Abort!bool {
+    let alloc = ds.alloc()
+    var tmp = List(u8).init(alloc)
+    defer tmp.deinit()
+    if not make_temp_dir(env, "charmc-parts-", &mut tmp) {
+        return d002(
+            ds,
+            "cannot create a temporary directory for ",
+            "the code generation partitions",
+        )
+    }
+    var made = List(u8).init(alloc)
+    defer made.deinit()
+    var paths = List(u8).init(alloc)
+    defer paths.deinit()
+    var object = List(u8).init(alloc)
+    defer object.deinit()
+    let r = match write_parts(env, out, tmp.as_slice(), &mut made, &mut paths, ds) {
+        Ok(true) => relocatable(env, tmp.as_slice(), paths.as_slice(), &mut made, &mut object, ds),
+        other => other,
+    }
+    csources.remove_made(env, tmp.as_slice(), made.as_slice())
+    let ok = r?
+    if ok {
+        for _ in out.part_ends.as_slice() { ds.count(diagnostics.CODEGEN_PARTS) }
+        backend.set_combined(out, &mut object)
+    }
+    Ok(ok)
+}
+
+/// Each partition's object written to `tmp/<i>.o`; the paths as linker words into `paths` and,
+/// NUL-terminated, into `made`.
+fn write_parts(
+    env: &Env,
+    out: &backend.EmitOut,
+    tmp: []u8,
+    made: &mut List(u8),
+    paths: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    var path = List(u8).init(ds.alloc())
+    defer path.deinit()
+    var start: usize = 0
+    var i: u64 = 0
+    for end in out.part_ends.as_slice() {
+        path.clear()
+        put(&mut path, tmp)?
+        put(&mut path, "/")?
+        push_dec(&mut path, i)?
+        put(&mut path, ".o")?
+        put(made, path.as_slice())?
+        put(made, "\x00")?
+        let bytes = out.object.as_slice().slice(start, end) ?? return Err(Abort.Internal)
+        if not write_object(env, bytes, path.as_slice(), ds)? { return Ok(false) }
+        word(paths, path.as_slice())?
+        start = end
+        i = i +% 1
+    }
+    Ok(true)
 }
 
 /// `res.ir` emitted as shards (D-2880): each shard an `obj` entry of its own, combined by
@@ -4251,17 +4379,8 @@ fn emit_shard_objects(
 ) Abort!bool {
     let ShardTexts { texts, ends, keys } = parts
     let alloc = ds.alloc()
-    var words = List(u8).init(alloc)
-    defer words.deinit()
-    linker_words(env, &mut words)?
-    word(&mut words, "-r")?
-    word(&mut words, "-nostdlib")?
-    word(&mut words, "-o")?
-    var all = List(u8).init(alloc)
-    defer all.deinit()
-    put(&mut all, tmp)?
-    put(&mut all, "/all.o")?
-    word(&mut words, all.as_slice())?
+    var paths = List(u8).init(alloc)
+    defer paths.deinit()
     var path = List(u8).init(alloc)
     defer path.deinit()
     var start: usize = 0
@@ -4285,10 +4404,37 @@ fn emit_shard_objects(
         let wrote = shard_object(env, opts, text, key, inp, &mut so, frames, path.as_slice(), ds)
         backend.emit_out_free(so)
         if not wrote? { return Ok(false) }
-        word(&mut words, path.as_slice())?
+        word(&mut paths, path.as_slice())?
         start = end
         i = i +% 1
     }
+    relocatable(env, tmp, paths.as_slice(), made, object, ds)
+}
+
+/// The objects `paths` (linker words) combined by `cc -r` into `tmp/all.o`, read into `object`;
+/// `all.o` is listed in `made` (NUL-terminated) for the caller to remove.  D-2880's shards and
+/// D-2920's partitions.
+fn relocatable(
+    env: &Env,
+    tmp: []u8,
+    paths: []u8,
+    made: &mut List(u8),
+    object: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let alloc = ds.alloc()
+    var words = List(u8).init(alloc)
+    defer words.deinit()
+    linker_words(env, &mut words)?
+    word(&mut words, "-r")?
+    word(&mut words, "-nostdlib")?
+    word(&mut words, "-o")?
+    var all = List(u8).init(alloc)
+    defer all.deinit()
+    put(&mut all, tmp)?
+    put(&mut all, "/all.o")?
+    word(&mut words, all.as_slice())?
+    put(&mut words, paths)?
     put(made, all.as_slice())?
     put(made, "\x00")?
     var text = List(u8).init(alloc)
@@ -5750,7 +5896,8 @@ pub fn result_load_object(
         backend.emit_out_free(out)
         return Ok(false)
     }
-    let backend.EmitOut { object, ir, frames, leftover, err_text } = out
+    let backend.EmitOut { object, ir, frames, leftover, err_text, part_ends } = out
+    part_ends.deinit()
     mem.replace(&mut res.object, object).deinit()
     mem.replace(&mut res.ir_out, ir).deinit()
     stack.frames_free(mem.replace(stack.Frames, &mut res.frames, frames))
