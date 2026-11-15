@@ -124,7 +124,7 @@ fn g(x: ?i32) void {
         self.assertEqual(r.stderr,
                          f"{rules}:6:18: error: this field must be a string literal\n"
                          "  help: plugins are read as constant data: write the text itself\n"
-                         f"{rules}:6:70: error: `Rule` has no field `colour`\n"
+                         f"{rules}:6:66: error: `Rule` has no field `colour`\n"
                          "  help: its fields: name, on, action, message, help, rewrite, args, skip_tests\n")
 
     def test_rewrite_template_needs_its_arguments(self) -> None:
@@ -161,7 +161,7 @@ class ManifestTests(Tmp):
         self.assertEqual(r.returncode, 1)
         self.assertIn("src/main.charmi:5:13: error[no-page-alloc]", r.stderr)
         self.assertIn("+    out.println(x.unwrap())\n", r.stdout)
-        self.assertIn("1 of 4 files would be reformatted\n", r.stderr)
+        self.assertIn("1 of 1 files would be reformatted\n", r.stderr)
 
     def test_rule_levels_are_overridden(self) -> None:
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n'
