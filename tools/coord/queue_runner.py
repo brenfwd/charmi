@@ -289,17 +289,21 @@ def depends_on(worktree: str, entry: Entry, bounced: list[Entry]) -> Entry | Non
     return None
 
 
-def first_bad(worktree: str, entries: list[Entry], check) -> Entry:
-    """The first entry whose prefix of the batch fails `check` (the whole batch is known to fail)."""
+def first_bad(worktree: str, entries: list[Entry], check, out: str) -> tuple[Entry, str]:
+    """The first entry whose prefix of the batch fails `check` (the whole batch is known to fail, with `out`), and
+    the output of the smallest failing prefix: what the bounced lane's author needs to read."""
     lo, hi = 1, len(entries)
+    failed = {hi: out}
     while lo < hi:
         mid = (lo + hi) // 2
         merge_queue.merge_lanes(worktree, "origin/master", [e.ref for e in entries[:mid]])
-        if check()[0]:
+        ok, mid_out = check()
+        if ok:
             lo = mid + 1
         else:
             hi = mid
-    return entries[lo - 1]
+            failed[mid] = mid_out
+    return entries[lo - 1], failed[lo]
 
 
 def fix_forward(worktree: str, entries: list[Entry], steps: Steps, tests: str, out: str) -> tuple[bool, str]:
@@ -377,10 +381,10 @@ def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[E
                 e.move("landed", commit=head)
             log(f"LANDED {' '.join(e.lane for e in remaining)} at {head} ({int(time.time() - started)} s)")
             return remaining, bounced
-        if len(remaining) == 1 or stage == "regen":
-            culprit = remaining[0] if len(remaining) == 1 else first_bad(worktree, remaining, steps.regen)
+        if len(remaining) == 1:
+            culprit = remaining[0]
         else:
-            culprit = first_bad(worktree, remaining, check)
+            culprit, out = first_bad(worktree, remaining, steps.regen if stage == "regen" else check, out)
         remaining.remove(culprit)
         bounce(culprit, f"{stage} failed (./x why {QUEUE_LANE}): {last_lines(out)}")
     git(worktree, "reset", "--hard", "origin/master")

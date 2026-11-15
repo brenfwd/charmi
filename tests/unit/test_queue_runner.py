@@ -52,7 +52,8 @@ class FakeSteps:
 
     def gate_only(self, tests):
         self.calls.append("gate")
-        return (not self.has("gate-bad"), "VERIFY full=1 bootstrap=0\nFAIL: test_x")
+        merges = git(self.worktree, "rev-list", "--count", "--merges", "origin/master..HEAD")
+        return (not self.has("gate-bad"), f"VERIFY full=1 bootstrap=0\nFAIL: test_x with {merges} lanes merged")
 
     def publish(self):
         self.calls.append("publish")
@@ -233,6 +234,18 @@ class QueueTest(unittest.TestCase):
         self.assertTrue(qr.take_nofix())
         self.assertFalse(qr.take_nofix())
         self.assertIn(" NOFIX requested", self.events())
+
+    def test_a_bounce_quotes_the_gate_of_the_lane_alone(self):
+        self.commit("a", "gate-bad", "x")
+        self.commit("b", "b.txt", "b")
+        self.commit("c", "c.txt", "c")
+        for lane in "abc":
+            self.add(lane)
+        with mock.patch.object(qr, "FIX_WAIT", 0):
+            landed, bounced = self.run_queue()
+        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["b", "c"], ["a"]))
+        self.assertIn(" BOUNCED a: gate failed (./x why queue): VERIFY full=1 bootstrap=0 | FAIL: test_x with 1 lanes merged",
+                      self.events())
 
     def test_a_lane_built_on_a_bounced_lane_is_bounced_with_it(self):
         self.commit("a", "gate-bad", "x")
