@@ -252,7 +252,7 @@ if [ -n "$bootstrap" ]; then
     else
         brc=1
     fi
-    crc=1
+    crc="not run"  # the stage-2 corpus runs only after a good bootstrap
     if [ "$brc" -eq 0 ] && [ -n "$stage2_only" ]; then
         # stage 2 == the wasm route's HEAD charmc, so stage 3 (stage 2 building the same
         # sources) is that build again, and the stage-2 corpus is the full tier's
@@ -271,7 +271,7 @@ if [ -n "$bootstrap" ]; then
         sh scripts/bootstrap.sh --level O0 -g --stage1 "$head_cc" --out build/bootstrap-g "$@" || brc=$?
         cat build/bootstrap-O0/report.txt build/bootstrap-g/report.txt 2>/dev/null
     fi
-    if [ "$brc" -eq 0 ] && [ "$crc" -eq 0 ]; then
+    if [ "$brc" -eq 0 ] && [ "$crc" = 0 ]; then
         echo "bootstrap: PASS ($(($(date +%s) - t0)) s)"
         exit 0
     fi

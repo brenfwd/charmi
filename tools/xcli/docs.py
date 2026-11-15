@@ -9,7 +9,7 @@ import sys
 
 from xcli.common import (
     FENCE, MAX_SECTION, MD_HEADING, ROOT, Entry, dispatch, find_file, git, k_pattern, md_entries, missing_file, next_fence,
-    print_entries, print_range, read_lines, resolve, shorten,
+    print_entries, print_range, read_lines, resolve, revision_file, shorten,
 )
 
 
@@ -19,6 +19,7 @@ FULL_DECISIONS = 3  # up to this many ids print in full; more print title, first
 D_SUMMARY_LINES = 4  # the title and its first 3 lines
 D_FULL_LINES = 40
 MAX_DECISION_RANGE = 199
+MAX_UNASSIGNED = 20  # notes listed under docs/decisions/unassigned/ for --rev
 
 
 def decision_number(text: str) -> int:
@@ -28,8 +29,26 @@ def decision_number(text: str) -> int:
     return int(m.group(1))
 
 
+UNASSIGNED = "docs/decisions/unassigned"
+
+
 def cmd_d(args: argparse.Namespace) -> int:
-    path = os.path.join(ROOT, "docs", "decisions.md")
+    if not args.rev:
+        return print_decisions(args, os.path.join(ROOT, "docs", "decisions.md"), "")
+    import tempfile  # only --rev needs it; kept off the startup path of every other command
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = revision_file(args.rev, "docs/decisions.md", tmp)
+        return print_decisions(args, path, f"docs/decisions.md@{args.rev}")
+
+
+def unassigned_hits(rev: str, pattern: str) -> list[str]:
+    """`FILE:LINE text` rows of the notes under docs/decisions/unassigned/ at `rev` that mention `pattern` (a regex)."""
+    rows = git("grep", "-nIiE", "-e", pattern, rev, "--", UNASSIGNED, cwd=ROOT)
+    return [row.removeprefix(rev + ":")[:160] for row in rows.split("\n") if row][:MAX_UNASSIGNED]
+
+
+def print_decisions(args: argparse.Namespace, path: str, label: str) -> int:
     lines = read_lines(path)
     sections = md_entries(lines)
     if args.k:
@@ -41,7 +60,10 @@ def cmd_d(args: argparse.Namespace) -> int:
         print_entries(hits[-60:], limit=60)
         if len(hits) > 60:
             print(f"({len(hits) - 60} older matches not shown)")
-        return 0 if hits else 1
+        notes = unassigned_hits(args.rev, args.k) if args.rev else []
+        if notes:
+            print(f"unassigned notes at {args.rev}:", *notes, sep="\n  ")
+        return 0 if hits or notes else 1
     wanted_ids = decision_numbers(args.ids)
     explicit = args.lines is not None or args.full
     summary = len(wanted_ids) > FULL_DECISIONS and not explicit
@@ -57,14 +79,16 @@ def cmd_d(args: argparse.Namespace) -> int:
         if found is None:
             if not from_range:  # a range skips the ids nobody assigned
                 missing = True
-                print(f"D-{wanted}: not in docs/decisions.md (unassigned notes: docs/decisions/unassigned/)")
+                print(f"D-{wanted}: not in {label or 'docs/decisions.md'} (unassigned notes: {UNASSIGNED}/)")
+                for row in unassigned_hits(args.rev, rf"\bD-{wanted}\b") if args.rev else []:
+                    print(f"  {row}")
         else:
             found_any = True
             if found[0] not in printed:  # a heading that covers several ids prints once
                 printed.add(found[0])
                 one_line = found[0] == found[1]
                 print_range(path, lines, found[0], found[1], 1 if one_line else limit, clip_lines=summary,
-                            more_hint="; or rerun with --full" if not args.full else "")
+                            more_hint="; or rerun with --full" if not args.full else "", label=label)
     if not found_any and not missing:
         print(f"no decision in {args.ids} (unassigned notes: docs/decisions/unassigned/)")
     return 0 if found_any and not missing else 1
@@ -337,6 +361,7 @@ def add_d(sub) -> None:
     d.add_argument("-k", metavar="PATTERN")
     d.add_argument("-n", "--lines", type=int, default=None, help="full text, at most N lines per entry (default 40, then the line range to read)")
     d.add_argument("--full", action="store_true", help="full text of each entry, no line cap")
+    d.add_argument("--rev", metavar="REF", help="read docs/decisions.md (and the unassigned notes) as of a commit or branch")
     d.set_defaults(run=cmd_d)
 
 

@@ -269,6 +269,50 @@ class CtxTest(unittest.TestCase):
         self.assertEqual(ctx.enclosing_label(entries, 14), "[helper 12-17] ")
         self.assertEqual(ctx.enclosing_label(entries, 11), "")
 
+    def rev_fixture(self):
+        """A repository whose HEAD~1 (tagged old) differs from the working tree: the --rev options must see the old one."""
+        self.names_fixture()
+        self.write("docs/decisions.md", "# Decisions\n\n* **D-7. Old choice.**\n  body line\n")
+        os.makedirs(os.path.join(self.root, "docs", "decisions", "unassigned"))
+        self.write("docs/decisions/unassigned/note.md", "# note\nrelates to D-9 pending\n")
+        self.commit_all("old")
+        self.git("tag", "old")
+        self.write("src/names.py", "def renamed():\n    pass\n")
+        self.write("docs/decisions.md", "# Decisions\n\n* **D-8. New choice.**\n")
+        self.commit_all("new")
+
+    def test_rev_reads_the_object_store_in_grep_outline_at_and_d(self):
+        self.rev_fixture()
+        _, out = self.run_ctx("grep", "alpha", "src", "--rev", "old")
+        self.assertIn("src/names.py (2)", out)
+        self.assertIn("def alpha", out)
+        code, out = self.run_ctx("grep", "alpha", "src")
+        self.assertEqual(code, 1)
+        _, out = self.run_ctx("outline", "src/names.py", "--rev", "old")
+        self.assertIn("== src/names.py@old", out)
+        self.assertIn("def beta", out)
+        _, out = self.run_ctx("at", "src/names.py:6", "--rev", "old")
+        self.assertIn("src/names.py@old", out)
+        self.assertIn("alpha()", out)
+        _, out = self.run_ctx("at", "src/names.py@HEAD:1", "--rev", "old")  # an explicit @REV wins
+        self.assertIn("renamed", out)
+        code, out = self.run_ctx("d", "D-7", "--rev", "old")
+        self.assertEqual(code, 0)
+        self.assertIn("== docs/decisions.md@old:3-3", out)
+        self.assertIn("Old choice", out)
+        self.assertEqual(self.run_ctx("d", "D-7")[0], 1)
+        _, out = self.run_ctx("d", "-k", "Old", "--rev", "old")
+        self.assertIn("Old choice", out)
+        code, out = self.run_ctx("d", "D-9", "--rev", "old")  # only an unassigned note mentions it
+        self.assertEqual(code, 1)
+        self.assertIn("docs/decisions/unassigned/note.md:2:", out)
+
+    def test_rev_with_an_unknown_revision_or_file_is_one_error_line(self):
+        self.rev_fixture()
+        with self.assertRaises(SystemExit) as raised:
+            self.run_ctx("outline", "src/names.py", "--rev", "nope")
+        self.assertIn("nope", str(raised.exception))
+
     def test_failure_lines_are_deduplicated(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -677,6 +721,56 @@ class CtxTest(unittest.TestCase):
         code, out = self.run_ctx("changed", "deadbeef00")
         self.assertEqual(code, 1)
         self.assertIn("no base commit", out)
+
+    def head(self):
+        return subprocess.run(["git", "-C", self.root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    def test_changed_diff_groups_hunks_by_declaration_and_k_filters(self):
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = self.head()
+        self.write("src/demo.charmi", SOURCE.replace("self.x\n", "self.x + 1\n").replace("a > 0", "a > 1"))
+        self.commit_all("edit")
+        code, out = self.run_ctx("changed", base, "--diff")
+        self.assertEqual(code, 0)
+        self.assertIn("== src/demo.charmi:7-9\tpub fn norm(self: &Self) i32 {", out)
+        self.assertIn("-        self.x\n+        self.x + 1", out)
+        self.assertIn("@@ -8 +8 @@", out)
+        self.assertIn("== src/demo.charmi:12-17\tfn helper(a: i32) i32 {", out)
+        _, out = self.run_ctx("changed", base, "src", "--diff", "-k", "helper")
+        self.assertIn("a > 1", out)
+        self.assertNotIn("self.x + 1", out)
+        _, out = self.run_ctx("changed", base, "--diff", "-k", "nothing")
+        self.assertIn("no changed declarations", out)
+
+    def test_changed_diff_caps_declarations_and_names_the_rest(self):
+        funcs = "".join(f"fn f{i}() i32 {{\n    {i}\n}}\n\n" for i in range(40))
+        self.write("src/many.charmi", funcs)
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = self.head()
+        self.write("src/many.charmi", funcs.replace("\n    ", "\n    1 + "))
+        self.commit_all("edit")
+        _, out = self.run_ctx("changed", base, "--diff")
+        self.assertLess(len(out.splitlines()), 160)
+        self.assertRegex(out, r"\(\d+ more declarations: narrow with -k")
+
+    def test_at_reads_a_file_as_of_a_revision(self):
+        self.git("init", "-q")
+        self.commit_all("base")
+        base = self.head()
+        self.write("src/demo.charmi", SOURCE.replace("self.x\n", "self.x + 1\n"))
+        self.commit_all("edit")
+        code, out = self.run_ctx("at", f"src/demo.charmi@{base}:8", f"src/demo.charmi@{base}:7-8")
+        self.assertEqual(code, 0)
+        self.assertIn(f"== src/demo.charmi@{base}:7-9\n7\t    pub fn norm", out)
+        self.assertIn("8\t        self.x\n", out)
+        self.assertNotIn("self.x + 1", out)
+        self.assertIn(f"== src/demo.charmi@{base}:7-8", out)
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", "src/demo.charmi@deadbeef00:3")
+        with self.assertRaises(SystemExit):
+            self.run_ctx("at", f"src/none.charmi@{base}:3")
 
     def test_changed_follows_renames_and_paths_with_spaces(self):
         self.write("src/old name.charmi", SOURCE)

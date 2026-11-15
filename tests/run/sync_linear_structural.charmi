@@ -1,0 +1,93 @@
+// A user `linear struct` is `Sync` when every field is (decisions
+// sync-structural, refines D-350): `&State` of atomics crosses threads, and
+// a `Shared(Payload)` of a `List(u8)` moves to a thread, as in Rust's auto
+// traits.  A linear std type stays `Sync` only by its own `@sync`
+// (`TcpStream`), and a user struct holding one is not `Sync`.
+// expect-output:
+// State sync=true, Payload sync=true, Wrapped sync=false, TcpStream sync=false
+// 3 threads counted 3, stop=true
+// payload of 4 bytes freed on its thread
+import std.collections.List
+import std.heap
+import std.io
+import std.net.TcpStream
+import std.str.fmt
+import std.sync.Atomic
+import std.sync.Shared
+import std.thread
+
+const STACK: usize = 64 * 1024
+
+/// What main lends its threads: atomics only, linear so it is released once.
+const State = linear struct {
+    hits: Atomic(u32),
+    stop: Atomic(bool),
+
+    pub fn deinit(self: State) void {
+        let State { hits, stop } = self
+        hits.deinit()
+        stop.deinit()
+    }
+}
+
+const Payload = linear struct {
+    bytes: List(u8),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Payload) void {
+        let Payload { bytes } = self
+        bytes.deinit()
+    }
+}
+
+const Wrapped = linear struct {
+    sock: TcpStream,
+}
+
+fn yn(b: bool) []u8 { if b { "true" } else { "false" } }
+
+fn count(st: &State) void {
+    let _ = st.hits.fetch_add(1, .SeqCst)
+    st.stop.store(true, .SeqCst)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    fmt(
+        "State sync={}, Payload sync={}, Wrapped sync={}, TcpStream sync={}\n",
+        yn(State.sync),
+        yn(Payload.sync),
+        yn(Wrapped.sync),
+        yn(TcpStream.sync),
+    ).write_to(w)?
+    let state = State { hits: Atomic(u32).init(0), stop: Atomic(bool).init(false) }
+    defer state.deinit()
+    var s = thread.Scope.init(env.allocator())
+    var i: u32 = 0
+    while i < 3 {
+        match s.spawn(STACK, fn |&state| () void { count(&state) }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+        i += 1
+    }
+    s.close()
+    fmt(
+        "3 threads counted {}, stop={}\n",
+        state.hits.load(.SeqCst),
+        yn(state.stop.load(.SeqCst)),
+    ).write_to(w)?
+    var bytes = List(u8).init(heap.page())
+    let _ = bytes.extend_from_slice("abcd")
+    let h = Shared(Payload).new(heap.page(), Payload { bytes })?
+    let n = h.get().bytes.len()
+    match thread.spawn(heap.page(), STACK, fn |h| () void { h.deinit() }) {
+        Ok(j) => j.join(),
+        Err((_, f)) => f(),
+    }
+    fmt("payload of {} bytes freed on its thread\n", n).write_to(w)?
+    Ok()
+}

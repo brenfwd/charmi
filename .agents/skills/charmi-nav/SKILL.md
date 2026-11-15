@@ -28,8 +28,8 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 | The names on a line; where a call goes | `./x hover FILE:LINE[:WORD]`; `./x def FILE:LINE[:WORD]` | types and signatures; plus the definition's place |
 | The declaration around a line, or a range | `./x at FILE:LINE` or `FILE:A-B`, several per call | the declaration (<= 80 lines, else signature + 25 lines around); a range up to 200 lines, then the outline of the rest |
 | What is in a file / a directory | `./x outline FILE [A-B] [-k PAT]`; `./x map [DIR] [-k WORD]` | declarations with `start-end`; files with size and header line |
-| A pattern | `./x grep REGEX [paths]`, `-e A -e B`; flags `-i -F -w -l -c -m N -C N --at [N] --include/--exclude GLOB -k PAT` | hits by file with declaration and range (Markdown: heading), max 60; `--at`: the first N declarations too; no match: closest names |
-| What a lane changed | `./x changed [BASE]` | files since the merge base, +/-, declarations touched |
+| A pattern | `./x grep REGEX [paths]`, `-e A -e B`; flags `-i -F -w -l -c -m N -C N --rev REF --at [N] --include/--exclude GLOB -k PAT` | hits by file with declaration and range (Markdown: heading), max 60; `--at`: the first N declarations too; no match: closest names |
+| What a lane changed | `./x changed [BASE] [paths] [--diff [-k PAT]]` | files since the merge base, +/-, declarations touched; `--diff`: the diff grouped by declaration, capped (replaces `git diff BASE -- files`) |
 | A doc section; its contents; its list items | `./x doc NAME "heading"`; `./x doc NAME [-k PAT]`; `./x doc NAME --items` (`--lead N`) | the section (capped); headings with ranges; one line per item |
 | Decisions | `./x d D-1953 2482`; `./x d D-1760..D-1769`; `./x d -k 'wasm seed'` (`--full`, `-n N`) | the entries (40 lines each; over 3 ids: title + 3 lines); matching titles |
 | What is left in a slice | `./x todo [CHECKLIST] [-k LANE]` | open items (no argument: every checklist's counts; `-k` matches items and headings) |

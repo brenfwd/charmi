@@ -27,6 +27,8 @@ import fcntl
 import json
 import os
 import subprocess
+import re
+import signal
 import sys
 import time
 
@@ -35,7 +37,11 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 import merge_queue
 
-BATCH = {"smoke": 8, "full": 4}  # lanes per batch, by the gate their changes need
+MAX_BATCH = 30  # every pending lane goes into the next batch (user, 2026-11-15): one merge, one gate, one fixer
+# A seed refresh is cut on one commit: it is gated alone, on the master it lands on, and after the other pending
+# lanes (so that the next seed carries them), unless it has waited SEED_MAX_WAIT seconds.
+SEED_PATHS = ("bootstrap/charmc.wasm.gz", "bootstrap/charmc.wasm.txt", "bootstrap/chain.txt")
+SEED_MAX_WAIT = 7200
 IDLE_SECONDS = 1800
 QUEUE_LANE = "queue"
 FIX_ROUNDS = 2  # a red batch is offered for repair this many times before it is bisected
@@ -97,8 +103,11 @@ def pending() -> list[Entry]:
 
 
 def gate_tier(top: str, entry: Entry) -> str:
-    """"smoke" or "full": the gate the lane's own changes need (tools/affected.py --gate; unknown is full)."""
+    """"seed" for a seed refresh; else "smoke" or "full", the gate the lane's own changes need
+    (tools/affected.py --gate; unknown is full)."""
     base = git(top, "merge-base", "origin/master", entry.ref).stdout.strip()
+    if base and git(top, "diff", "--name-only", base, entry.ref, "--", *SEED_PATHS).stdout.strip():
+        return "seed"
     affected = os.path.join(top, "tools", "affected.py")
     if not base or not os.path.isfile(affected):
         return "full"
@@ -107,13 +116,26 @@ def gate_tier(top: str, entry: Entry) -> str:
     return "smoke" if done.stdout.strip() == "smoke" else "full"
 
 
-def select_batch(entries: list[Entry], tier_of) -> tuple[str, list[Entry]]:
-    """The oldest entry's gate tier, and the pending lanes of that tier, oldest first, up to the tier's size."""
-    if not entries:
-        return "", []
+def waited(entry: Entry) -> float:
+    return time.time() - os.path.getmtime(entry.path)
+
+
+def select_batch(entries: list[Entry], tier_of, waited_of=waited, contains=None) -> tuple[str, list[Entry]]:
+    """Every pending lane, oldest first (up to MAX_BATCH), and the gate they need together: "full" when any lane
+    needs it.  A seed refresh is gated after the other lanes (unless it has waited SEED_MAX_WAIT seconds), alone or
+    with the lanes its branch is built on: a lane that changes charmc's -O2 code generation passes the wasm-route
+    check only together with a seed cut on it, so it waits for that seed and lands with it.
+    `contains(a, b)`: lane b's branch contains lane a's tip."""
+    contains = contains or (lambda a, b: False)
     tiers = [tier_of(e) for e in entries]
-    tier = tiers[0]
-    return tier, [e for e, t in zip(entries, tiers) if t == tier][: BATCH[tier]]
+    seeds = [e for e, t in zip(entries, tiers) if t == "seed"]
+    others = [(e, t) for e, t in zip(entries, tiers) if t != "seed" and not any(contains(e, s) for s in seeds)]
+    if seeds and (not others or waited_of(seeds[0]) >= SEED_MAX_WAIT):
+        return "seed", [e for e in entries if e is not seeds[0] and contains(e, seeds[0])] + [seeds[0]]
+    batch = others[:MAX_BATCH]
+    if not batch:
+        return "", []
+    return ("full" if any(t == "full" for _, t in batch) else "smoke"), [e for e, _ in batch]
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -204,7 +226,11 @@ class Steps:
 
     def regen(self) -> tuple[bool, str]:
         """Goldens, VS Code snapshots and decision numbers of the merged tree, committed."""
-        return self.sh("sh", os.path.join(self.worktree, "tools", "coord", "regen.sh"), env={"L": self.log_dir})
+        ok, out = self.sh("sh", os.path.join(self.worktree, "tools", "coord", "regen.sh"), env={"L": self.log_dir})
+        steps = re.findall(r"^regen: (.+ \d+ s)$", out, re.MULTILINE)
+        if steps:
+            log("REGEN " + ", ".join(steps))
+        return ok, out
 
     def gate_and_push(self, tests: str) -> tuple[bool, str]:
         """The ordinary gate (smoke or full by the changed paths) and, when it is green, the push to master.  The
@@ -218,9 +244,12 @@ class Steps:
         branch has nothing to watch, so this daemon looks every FIX_POLL seconds; agents use `./x wait` on the
         queue's log instead.)"""
         self.sh("git", "push", "-q", "-f", "origin", f"{red}:refs/heads/{QUEUE_LANE}", timeout=300)
+        take_nofix()  # a request left from an earlier red batch is not about this one
         deadline = time.monotonic() + FIX_WAIT
         while time.monotonic() < deadline:
             time.sleep(FIX_POLL)
+            if take_nofix():
+                return False
             git(self.worktree, "fetch", "-q", "origin", QUEUE_LANE)
             tip = git(self.worktree, "rev-parse", f"origin/{QUEUE_LANE}").stdout.strip()
             if tip != red and git(self.worktree, "merge-base", "--is-ancestor", red, tip).returncode == 0:
@@ -272,17 +301,25 @@ def depends_on(worktree: str, entry: Entry, bounced: list[Entry]) -> Entry | Non
     return None
 
 
-def first_bad(worktree: str, entries: list[Entry], check) -> Entry:
-    """The first entry whose prefix of the batch fails `check` (the whole batch is known to fail)."""
+def merges_cleanly(worktree: str, base: str, ref: str) -> bool:
+    return git(worktree, "merge-tree", "--write-tree", "--no-messages", base, ref).returncode == 0
+
+
+def first_bad(worktree: str, entries: list[Entry], check, out: str) -> tuple[Entry, str]:
+    """The first entry whose prefix of the batch fails `check` (the whole batch is known to fail, with `out`), and
+    the output of the smallest failing prefix: what the bounced lane's author needs to read."""
     lo, hi = 1, len(entries)
+    failed = {hi: out}
     while lo < hi:
         mid = (lo + hi) // 2
         merge_queue.merge_lanes(worktree, "origin/master", [e.ref for e in entries[:mid]])
-        if check()[0]:
+        ok, mid_out = check()
+        if ok:
             lo = mid + 1
         else:
             hi = mid
-    return entries[lo - 1]
+            failed[mid] = mid_out
+    return entries[lo - 1], failed[lo]
 
 
 def fix_forward(worktree: str, entries: list[Entry], steps: Steps, tests: str, out: str) -> tuple[bool, str]:
@@ -302,6 +339,8 @@ def fix_forward(worktree: str, entries: list[Entry], steps: Steps, tests: str, o
         git(worktree, "reset", "-q", "--hard", f"origin/{QUEUE_LANE}")
         log(f"FIXED {lanes}: gating {git(worktree, 'rev-parse', '--short', 'HEAD').stdout.strip()}")
         ok, out = steps.cheap()
+        if ok:  # a fix that reverts a lane or changes a dumped file leaves the goldens stale (2026-11-15)
+            ok, out = steps.regen()
         if ok:
             ok, out = steps.gate_and_push(tests)
         if ok:
@@ -330,7 +369,11 @@ def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[E
         for ref, why in skipped:
             e = next(x for x in remaining if x.ref == ref)
             remaining.remove(e)
-            bounce(e, "merge conflict with master or an earlier lane of the batch: " + ", ".join(why)[:300])
+            files = ", ".join(why)[:300]
+            if merges_cleanly(worktree, "origin/master", ref):  # it conflicts only with a lane of this batch
+                log(f"DEFERRED {e.lane}: conflicts with an earlier lane of the batch ({files}); it goes in the next one")
+            else:
+                bounce(e, "merge conflict with master: " + files)
         for e in list(remaining):
             if e.ref in merged:
                 continue
@@ -360,10 +403,10 @@ def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[E
                 e.move("landed", commit=head)
             log(f"LANDED {' '.join(e.lane for e in remaining)} at {head} ({int(time.time() - started)} s)")
             return remaining, bounced
-        if len(remaining) == 1 or stage == "regen":
-            culprit = remaining[0] if len(remaining) == 1 else first_bad(worktree, remaining, steps.regen)
+        if len(remaining) == 1:
+            culprit = remaining[0]
         else:
-            culprit = first_bad(worktree, remaining, check)
+            culprit, out = first_bad(worktree, remaining, steps.regen if stage == "regen" else check, out)
         remaining.remove(culprit)
         bounce(culprit, f"{stage} failed (./x why {QUEUE_LANE}): {last_lines(out)}")
     git(worktree, "reset", "--hard", "origin/master")
@@ -389,6 +432,10 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, tie
     except OSError:
         print("queue: a runner is already running")
         return 0
+    # Gates inherit ignored signals: under `nohup` SIGHUP stayed ignored and std.os.signal's tests (which keep an
+    # ignored signal ignored, as specified) failed in every gate (2026-11-15).
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)
     main = git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
     main = os.path.dirname(main) if main.endswith("/.git") else ROOT
     worktree = ensure_worktree(main)
@@ -397,7 +444,9 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, tie
     idle_since = time.time()
     while True:
         git(worktree, "fetch", "-q", "origin")
-        tier, entries = select_batch(pending(), tier_of or (lambda e: gate_tier(worktree, e)))
+        tier, entries = select_batch(pending(), tier_of or (lambda e: gate_tier(worktree, e)),
+                                     contains=lambda a, b: git(worktree, "merge-base", "--is-ancestor", a.ref,
+                                                               b.ref).returncode == 0)
         if entries:
             log(f"NEXT {tier} gate: {' '.join(e.lane for e in entries)}")
             landed, _ = run_batch(worktree, entries, steps)
@@ -426,6 +475,28 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
+def nofix_path() -> str:
+    return os.path.join(queue_dir(), "nofix")
+
+
+def take_nofix() -> bool:
+    """`./x queue nofix` was run since the batch went red (the request is used up)."""
+    try:
+        os.remove(nofix_path())
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def cmd_nofix(args: argparse.Namespace) -> int:
+    os.makedirs(queue_dir(), exist_ok=True)
+    with open(nofix_path(), "w", encoding="utf-8") as f:
+        f.write(now() + "\n")
+    log("NOFIX requested: the red batch is taken apart now")
+    print("queue: the runner stops waiting for a fix within a minute and bisects the red batch")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="./x queue", description="The continuous merge queue (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -444,6 +515,8 @@ def main(argv: list[str]) -> int:
     rm = sub.add_parser("rm", help="take a pending lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
+    nf = sub.add_parser("nofix", help="nobody will fix the red batch: bisect it now instead of waiting")
+    nf.set_defaults(run=cmd_nofix)
     args = ap.parse_args(argv)
     return args.run(args)
 
