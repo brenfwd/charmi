@@ -13,9 +13,9 @@
 //   and the payload is freed; a queue and the frames being written past
 //   4 MiB are kicked "too slow"); its `Kick`s; and `Shutdown` (the tick
 //   thread stops), which sets the stop flag and wakes the acceptor by
-//   connecting to the listener once.  Every other fiber sees the flag at
-//   its next park (reads wait at most 50 ms) and disconnects with "Server
-//   closed".
+//   connecting to the listener once, and rings every doorbell.  Every
+//   other fiber sees the flag at its next park (reads before play wait at
+//   most 50 ms) and disconnects with "Server closed".
 // * A connection fiber owns its `Connection` across every park and ends it
 //   with `disconnect` on every path: handshake, then status (the JSON from
 //   std.json's reflection, then Pong) or login (offline, or online with
@@ -25,9 +25,10 @@
 //   play: the fiber puts its queue in the slab, sends `Joined` to the tick
 //   thread, then decodes each play packet into an owned `PlayIn` sent with
 //   `fiber.send` (a full channel parks only this fiber) and, after each
-//   packet and each 50 ms read timeout, writes what its queue holds (6i
-//   cannot wait on a socket and an inbox at once, decisions D-415).  On
-//   leaving it removes its queue, then sends `Left`.
+//   packet and each ring of its doorbell (the router rings it when it fills
+//   or kicks the queue, and when the server stops), writes what its queue
+//   holds: it waits on its socket and the doorbell at once (`fiber.select`,
+//   decisions D-2951).  On leaving it removes its queue, then sends `Left`.
 package mc.net
 
 import mc.auth.offline
@@ -48,6 +49,7 @@ import mc.net.msg
 import mc.net.msg.ClientInfo
 import mc.net.msg.ConnId
 import mc.net.msg.Dig
+import mc.net.msg.Doorbell
 import mc.net.msg.KickTable
 import mc.net.msg.Move
 import mc.net.msg.Out
@@ -65,6 +67,7 @@ import mc.proto.codec.MC
 import mc.proto.packets.configuration
 import mc.proto.packets.configuration.ConfigIn
 import mc.proto.packets.configuration.KnownPack
+import mc.proto.packets.configuration.KnownPacksIn
 import mc.proto.packets.configuration.RegistryEntry
 import mc.proto.packets.handshake.HandshakeIn
 import mc.proto.packets.login
@@ -98,6 +101,7 @@ import std.process.Spawner
 import std.str.Str
 import std.str.String
 import std.str.fmt
+import std.str.trim
 import std.sync.Atomic
 import std.sync.Mutex
 import std.sync.Sender
@@ -218,6 +222,43 @@ pub const Ctx = struct {
     pub tick: Sender(ToTick),
 }
 
+/// The flags and counters `main` owns and shares with the net thread: the
+/// stop flag, the connection counters (`connections: opened N,
+/// disconnected N` at exit) and the players online.  Threads get a
+/// `Shared` of its fields' borrows: a linear struct is not `Sync` (spec
+/// 7.4), and a method's view would borrow all of it.
+pub const State = linear struct {
+    pub stop: Atomic(bool),
+    pub opened: Atomic(u64),
+    pub disconnected: Atomic(u64),
+    pub online: Atomic(u32),
+
+    pub fn init() State {
+        State {
+            stop: Atomic(bool).init(false),
+            opened: Atomic(u64).init(0),
+            disconnected: Atomic(u64).init(0),
+            online: Atomic(u32).init(0),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let State { stop, opened, disconnected, online } = self
+        stop.deinit()
+        opened.deinit()
+        disconnected.deinit()
+        online.deinit()
+    }
+}
+
+/// The borrows of a `State`'s fields the net thread is given (a free view,
+/// `Send`: each field is `Sync`).
+pub const Shared = struct {
+    pub stop: &Atomic(bool),
+    pub counters: Counters,
+    pub online: &Atomic(u32),
+}
+
 /// What ended the net thread badly.
 pub const NetError = enum {
     /// The scheduler, the listener or the key could not be made.
@@ -229,22 +270,26 @@ pub const NetError = enum {
 
 // -- the net thread ------------------------------------------------------------
 
+/// What `main` hands the net thread: the listener, its view of the shared
+/// state and the ends of the two channels.
+pub const Start = struct {
+    pub listener: net.TcpListener,
+    pub shared: Shared,
+    /// The net thread's inbox (console lines, the tick thread's batches).
+    pub rx: InboxReceiver(ToNet),
+    /// Into the same inbox (each connection's fiber gets a copy).
+    pub tx: InboxSender(ToNet),
+    /// The tick thread's channel.
+    pub tick: Sender(ToTick),
+}
+
 /// Runs the net thread until the router stops it.  It allocates from the
 /// process allocator (thread-safe; covered by `--leak-check`), not a `Gpa`
 /// of its own: a local `Gpa` beside the `InboxSender` into main's inbox is
 /// B003, since a `String` made from it could be sent there (decisions
 /// D-401).
-pub fn run(
-    env: &Env,
-    cfg: &Config,
-    listener: net.TcpListener,
-    rx: InboxReceiver(ToNet),
-    tx: InboxSender(ToNet),
-    stop: &Atomic(bool),
-    counters: Counters,
-    online: &Atomic(u32),
-    tick: Sender(ToTick),
-) NetError!void {
+pub fn run(env: &Env, cfg: &Config, start: Start) NetError!void {
+    let Start { listener, shared, rx, tx, tick } = start
     let alloc = env.allocator()
     defer rx.close()                   // disarmed once the router closure takes `rx`
     var l = Listener.from(listener).or_else_back(fn (back) { back.close() }).ok()
@@ -277,9 +322,9 @@ pub fn run(
     defer kicks.deinit()
     let ctx = Ctx {
         cfg: cfg,
-        stop: stop,
-        counters: counters,
-        online: online,
+        stop: shared.stop,
+        counters: shared.counters,
+        online: shared.online,
         clock: env.clock(),
         alloc: alloc,
         key: key.as_ref(),
@@ -293,20 +338,14 @@ pub fn run(
         tick: tick,
     }
     let net_cap = env.net()
-    let acceptor = s.spawn(ACCEPT_STACK, fn |&mut l, ctx, tx| () NetError!void {
+    let acceptor = s.spawn_or_defer(ACCEPT_STACK, fn |&mut l, ctx, tx| () NetError!void {
         accept_loop(&mut l, ctx, tx)
     })
-    let router = s.spawn(ROUTER_STACK, fn |rx, ctx, net_cap, wake, env| () bool {
+    let router = s.spawn_or_defer(ROUTER_STACK, fn |rx, ctx, net_cap, wake, env| () bool {
         route(rx, ctx, net_cap, wake, env)
     })
-    let ra = match acceptor {
-        Ok(h) => h.join(),
-        Err((_, var f)) => f(),
-    }
-    let fatal = match router {
-        Ok(h) => h.join(),
-        Err((_, var f)) => f(),
-    }
+    let ra = acceptor.join()
+    let fatal = router.join()
     ra?
     if fatal { return Err(NetError.Init) }
     Ok()
@@ -386,6 +425,8 @@ fn route(
     table.deinit()
     r.close()
     ctx.stop.store(true, .Release)
+    // Wake the playing fibers, parked in `select`.
+    fiber.with_lock(Queues, ctx.queues, fn (qs: &mut Queues) void { msg.ring_all(qs) })
     // Wake the acceptor, parked in `accept`.
     if fiber.connect(net_cap, wake) is Ok(c) {
         c.close()
@@ -474,14 +515,6 @@ fn command(line: []u8, table: &Map(String, Command), ctx: Ctx, out: &io.Stdout) 
         },
         None => { let _ = out.print("Unknown command (try `help`)\n") },
     }
-}
-
-fn trim(s: []u8) []u8 {
-    var a: usize = 0
-    var b = s.len
-    while a < b and (s[a] == 32 or s[a] == 13) { a += 1 }
-    while b > a and (s[b -% 1] == 32 or s[b -% 1] == 13) { b -= 1 }
-    s.slice(a, b) ?? ""
 }
 
 // -- the acceptor --------------------------------------------------------------
@@ -953,19 +986,14 @@ fn info_of(ci: &configuration.ClientInformation) ClientInfo {
     }
 }
 
-// True if the serverbound Known Packs `packs` (the payload) list
-// `minecraft:core` (any version: the client then has the registries'
-// data, decisions D-412).
-fn has_core(packs: []u8) ConnError!bool {
-    var r = In { pos: 0 }
-    let n = r.length("KnownPacks.packs", packs, MC, MC.prefix, 64)?
-    var found = false
-    for _ in 0..n {
-        let p = wire.read(MC, KnownPack, packs, &mut r)?
-        if p.namespace == version.PACK_NAMESPACE and p.id == version.PACK_ID { found = true }
+// True if the serverbound Known Packs `kp` list `minecraft:core` (any
+// version: the client then has the registries' data, decisions D-412).
+fn has_core(kp: &KnownPacksIn) bool {
+    var it = kp.packs.iter()
+    while it.next() is Some(p) {
+        if p.namespace == version.PACK_NAMESPACE and p.id == version.PACK_ID { return true }
     }
-    if r.remaining(packs) != 0 { return Err(ProtoError.TrailingBytes) }
-    Ok(found)
+    false
 }
 
 // Feature Flags, Known Packs, the client's Known Packs, one Registry Data
@@ -989,7 +1017,7 @@ fn configure(c: &mut Connection, ctx: Ctx, w: &Wait, buf: &mut List(u8)) ConnErr
         match codec.dispatch(ConfigIn, buf.as_slice())? {
             Some(ConfigIn.Information(ci)) => { info = info_of(&ci) },
             Some(ConfigIn.KnownPacks(kp)) => {
-                if not has_core(kp.packs)? {
+                if not has_core(&kp) {
                     return Ok(Configured.Refused(Reason.NoCorePack))
                 }
                 break
@@ -1064,7 +1092,12 @@ fn play_state(
             nlen = nlen +% 1
         }
     }
-    let made = new_queue(ctx.queues, ctx.alloc)
+    let Ok(bell) = msg.doorbell(ctx.alloc) else {
+        profile.deinit()
+        return Err(mem.AllocError.OutOfMemory)
+    }
+    defer bell.deinit()
+    let made = new_queue(ctx.queues, ctx.alloc, &bell)
     let key = match made {
         Some(k) => k,
         None => {
@@ -1088,7 +1121,16 @@ fn play_state(
         kick: Some(KickSlot { table: ctx.kicks, id: key }),
     }
     var stash = List(u8).init(ctx.alloc)
-    let r = play_loop(c, ctx, key, &w, buf, &mut stash)
+    // the doorbell's one receiver (the first `receiver()` is never None)
+    let r = match bell.get().receiver() {
+        Some(rings) => {
+            var rx = rings
+            let r = play_loop(c, ctx, key, &w, &mut rx, buf, &mut stash)
+            rx.close()
+            r
+        },
+        None => Ok(Reason.Closed),
+    }
     stash.deinit()
     // The queue goes first: a later batch entry for `key` finds `None`.
     let kicked = drop_queue(ctx, key)
@@ -1120,35 +1162,36 @@ fn drop_queue(ctx: Ctx, key: ConnId) ?Reason {
     })
 }
 
-// A new, empty queue in `queues`; None when out of memory or out of slots.
-fn new_queue(queues: &Mutex(Queues), alloc: mem.Allocator) ?ConnId {
-    fiber.with_lock(Queues, queues, fn |alloc| (qs: &mut Queues) ?ConnId {
-        qs.try_insert(OutQueue.new(alloc)).or_dispose().ok()
+// A new, empty queue in `queues` that rings `bell`; None when out of
+// memory or out of slots.
+fn new_queue(queues: &Mutex(Queues), alloc: mem.Allocator, bell: &Doorbell) ?ConnId {
+    fiber.with_lock(Queues, queues, fn |alloc, bell| (qs: &mut Queues) ?ConnId {
+        qs.try_insert(OutQueue.with_bell(alloc, bell.clone())).or_dispose().ok()
     })
 }
 
-// Reads play packets (waiting at most 50 ms each time) and sends them to
-// the tick thread; after each, writes what the queue holds.
+// Reads play packets and sends them to the tick thread; after each, and
+// each ring of `bell`, writes what the queue holds.
 fn play_loop(
     c: &mut Connection,
     ctx: Ctx,
     key: ConnId,
     w: &Wait,
+    bell: &mut InboxReceiver(u8),
     buf: &mut List(u8),
     stash: &mut List(u8),
 ) ConnError!Reason {
+    // A queue made after the router's last `ring_all` gets no ring: the stop
+    // flag, stored before it, is seen here.
+    conn.check(w)?
     loop {
-        match c.poll_packet(w, buf)? {
-            Some(_) => match decode_play(buf.as_slice(), ctx.alloc)? {
-                Some(m) => {
-                    let packet = ToTick.Packet(key, m)
-                    if fiber.send(ToTick, &ctx.tick, packet).or_dispose().is_err() {
-                        return Ok(Reason.Closed)
-                    }
-                },
-                None => {},
-            },
-            None => {},
+        if c.packet_or_ring(w, bell, buf)? is Some(_) {
+            if decode_play(buf.as_slice(), ctx.alloc)? is Some(m) {
+                let packet = ToTick.Packet(key, m)
+                if fiber.send(ToTick, &ctx.tick, packet).or_dispose().is_err() {
+                    return Ok(Reason.Closed)
+                }
+            }
         }
         if drain(c, ctx, key, w, stash)? is Some(r) {
             return Ok(r)
@@ -1359,7 +1402,7 @@ test "Known Packs: minecraft:core is needed, any version" {
         50,
         49,
     ]
-    testing.expect(has_core(&p)?)?
+    testing.expect(has_core(&wire.decode(MC, KnownPacksIn, &p)?))?
     let q: [20]u8 = [
         1,
         9,
@@ -1382,11 +1425,11 @@ test "Known Packs: minecraft:core is needed, any version" {
         50,
         49,
     ]
-    testing.expect(not has_core(&q)?)?
+    testing.expect(not has_core(&wire.decode(MC, KnownPacksIn, &q)?))?
     let none: [1]u8 = [0]
-    testing.expect(not has_core(&none)?)?
+    testing.expect(not has_core(&wire.decode(MC, KnownPacksIn, &none)?))?
     let cut: []u8 = &p
-    testing.expect(has_core(cut.slice(0, 18) ?? cut).is_err())?
+    testing.expect(wire.decode(MC, KnownPacksIn, cut.slice(0, 18) ?? cut).is_err())?
 }
 
 // A connection fiber's play queue: inserted into the shared slab, filled by
@@ -1398,7 +1441,9 @@ fn queue_fiber(
     me: u32,
     keys: &Mutex([4]ConnId),
 ) (bool, usize) {
-    let key = new_queue(queues, alloc) ?? return (false, 0)
+    let Ok(bell) = msg.doorbell(alloc) else { return (false, 0) }
+    defer bell.deinit()
+    let key = new_queue(queues, alloc, &bell) ?? return (false, 0)
     fiber.with_lock([4]ConnId, keys, fn |me, key| (ks: &mut [4]ConnId) void {
         if me < 4 { ks[me as usize] = key }
     })

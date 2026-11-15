@@ -1,10 +1,9 @@
 // ws.conn: one WebSocket connection as a state machine over bytes, apart from any socket.
 //
-// The connection starts as HTTP and *switches protocol in the middle of the byte stream*: `feed` appends whatever
-// arrived to one buffer; in the `Handshake` phase the HTTP demo's parser (http.parse) reads the Upgrade request off the
-// front of it, the 101 response is queued, and the same buffer, with whatever followed the request in the same read,
-// becomes the input of the frame decoder (`Open`).  Nothing is copied or re-read at the switch.  (std.pipe's `Switch`
-// swaps byte layers under one framer; swapping the framer itself is not expressible there: docs/backlog.md.)
+// The connection starts as HTTP and *switches protocol in the middle of the byte stream*: in the `Handshake` phase
+// std.pipe's `Http` framer cuts the Upgrade request off the front of the input and the HTTP demo's parser (http.parse)
+// reads it; the 101 response is queued, and `upgrade_to` hands whatever followed the request in the same read to a
+// second stack, framed by `pipe.WebSocket` (`Open`).  The frame codec (ws.frame) then decodes each whole frame.
 //
 // Open phase, per RFC 6455: every client frame must be masked (else close 1002), no RSV bits, opcodes 0-2 and 8-10,
 // control frames at most 125 bytes and never fragmented, minimal length forms; a frame over 1 MiB is refused from its
@@ -17,6 +16,7 @@ import http.http.parse.*
 import std.collections.List
 import std.hash.sha1
 import std.mem
+import std.pipe
 import std.str.Str
 import std.wire.*
 import ws.base64
@@ -29,6 +29,14 @@ pub const CLOSE_PROTOCOL: u16 = 1002
 pub const CLOSE_NO_STATUS: u16 = 1005
 pub const CLOSE_BAD_DATA: u16 = 1007
 pub const CLOSE_TOO_BIG: u16 = 1009
+
+/// The Upgrade request: the request line (at most 1024 bytes), up to 8192 bytes of header fields and the blank line.
+const HANDSHAKE_LIMITS = Limits { request_line: 1024, headers: 32, header_bytes: 8192, body: 0 }
+const HANDSHAKE_MAX: usize = 1024 + 2 + 8192 + 2
+
+/// The Upgrade request's framing, and then the frames': a frame is at most `WS.max_len` of payload and 14 bytes of header.
+const HeadLink = pipe.Stack(struct { pub framing: pipe.Http(HANDSHAKE_MAX + WS.max_len + 14) })
+const FrameLink = pipe.Stack(struct { pub framing: pipe.WebSocket(WS.max_len + 14) })
 
 pub const Phase = enum { Handshake, Open, Closed }
 
@@ -44,10 +52,12 @@ pub fn accept_for(key: []u8, out: &mut List(u8)) mem.AllocError!void {
 pub const Conn = struct {
     alloc: mem.Allocator,
     pub phase: Phase,
-    inbuf: List(u8),
-    /// Bytes of `inbuf` already consumed: frames advance this offset and `process` compacts the buffer once, so a
-    /// read holding many small frames costs linear, not quadratic, copying.
-    start: usize,
+    /// The input while `Handshake`; empty once `Open`.
+    head_link: HeadLink,
+    /// The input once `Open` (the handshake's leftover bytes move here).
+    frame_link: FrameLink,
+    /// The input outgrew its bound (`feed` could not hold it): `process` ends the session.
+    overflow: bool,
     out: Out,
     /// The payload of the latest ping not yet answered: RFC 6455 5.5.3 lets a server answer only the most recent one,
     /// so a flood of pings in one read costs one pong, not memory.
@@ -62,11 +72,16 @@ pub const Conn = struct {
     pub messages: usize,
 
     pub fn init(alloc: mem.Allocator, max_message: usize) Conn {
+        // The read-ahead bound is the type's: room for the request and the frame that came with it; the request alone
+        // is capped at `HANDSHAKE_MAX`.
+        var head_link = HeadLink.init(alloc)
+        head_link.limit_reads(HANDSHAKE_MAX)
         Conn {
             alloc: alloc,
             phase: Phase.Handshake,
-            inbuf: List(u8).init(alloc),
-            start: 0,
+            head_link: head_link,
+            frame_link: FrameLink.init(alloc),
+            overflow: false,
             out: Out.init(alloc),
             pong: List(u8).init(alloc),
             pong_due: false,
@@ -83,8 +98,9 @@ pub const Conn = struct {
         let Conn {
             alloc,
             phase,
-            inbuf,
-            start,
+            head_link,
+            frame_link,
+            overflow,
             out,
             pong,
             pong_due,
@@ -95,7 +111,8 @@ pub const Conn = struct {
             close_code,
             messages,
         } = self
-        inbuf.deinit()
+        head_link.deinit()
+        frame_link.deinit()
         out.deinit()
         pong.deinit()
         msg.deinit()
@@ -103,7 +120,19 @@ pub const Conn = struct {
 
     pub fn feed(self: &mut Self, bytes: []u8) mem.AllocError!void {
         if self.phase == Phase.Closed { return Ok() }
-        self.inbuf.extend_from_slice(bytes)
+        let fed = if self.phase == Phase.Handshake {
+            self.head_link.feed(bytes)
+        } else {
+            self.frame_link.feed(bytes)
+        }
+        match fed {
+            Ok(_) => Ok(),
+            Err(pipe.Error.OutOfMemory) => Err(mem.AllocError.OutOfMemory),
+            Err(_) => {
+                self.overflow = true
+                Ok()
+            },
+        }
     }
 
     pub fn output(self: &Self) []u8 { self.out.as_slice() }
@@ -129,15 +158,17 @@ pub const Conn = struct {
     pub fn process(self: &mut Self) Error!void {
         loop {
             if self.phase == Phase.Closed { break }
-            let before = unread(&self.inbuf, self.start).len
-            if self.phase == Phase.Handshake {
-                if not self.handshake()? { break }
-            } else {
-                if not self.frame()? { break }
+            if self.overflow {
+                if self.phase == Phase.Handshake {
+                    self.refuse(431, "")?
+                } else {
+                    self.fail(CLOSE_TOO_BIG)?
+                }
+                break
             }
-            if unread(&self.inbuf, self.start).len == 0 and before == 0 { break }
+            let more = if self.phase == Phase.Handshake { self.handshake()? } else { self.frame()? }
+            if not more { break }
         }
-        self.compact()?
         self.flush_pong()
     }
 
@@ -153,9 +184,28 @@ pub const Conn = struct {
 
     // True when a request was consumed (go on), false when more bytes are needed or the session ended.
     fn handshake(self: &mut Self) Error!bool {
-        let lim = Limits { request_line: 1024, headers: 32, header_bytes: 8192, body: 0 }
-        let head = match parse_head(unread(&self.inbuf, self.start), &lim) {
-            Parsed.Incomplete => return Ok(false),
+        let request = match self.head_link.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(false),
+            Err(pipe.Error.OutOfMemory) => return Err(Error.OutOfMemory),
+            Err(pipe.Error.Layer(f)) => {
+                // not a whole request within the bound: malformed, or over it
+                match f.why {
+                    pipe.Reject.Malformed(_) => self.refuse(400, "")?,
+                    _ => self.refuse(431, "")?,
+                }
+                return Ok(false)
+            },
+            Err(_) => {
+                self.refuse(400, "")?
+                return Ok(false)
+            },
+        }
+        let head = match parse_head(request, &HANDSHAKE_LIMITS) {
+            Parsed.Incomplete => {
+                self.refuse(400, "")?
+                return Ok(false)
+            },
             Parsed.Reject(status) => {
                 self.refuse(status, "")?
                 return Ok(false)
@@ -193,10 +243,15 @@ pub const Conn = struct {
         )?
         self.out.raw(accept.as_slice())?
         self.out.raw("\r\n\r\n")?
-        let used = head.len
-        self.drop_front(used)?
         self.phase = Phase.Open
-        Ok(true)
+        match self.head_link.upgrade_to(FrameLink, &mut self.frame_link) {
+            Ok(_) => Ok(true),
+            Err(pipe.Error.OutOfMemory) => Err(Error.OutOfMemory),
+            Err(_) => {
+                self.fail(CLOSE_TOO_BIG)?
+                Ok(false)
+            },
+        }
     }
 
     // An HTTP error response and the end of the session.
@@ -224,11 +279,29 @@ pub const Conn = struct {
 
     // One frame off the front of the buffer: true when one was consumed.
     fn frame(self: &mut Self) Error!bool {
+        let data = match self.frame_link.next() {
+            Ok(Some(d)) => d,
+            Ok(None) => return Ok(false),                    // not whole yet
+            Err(pipe.Error.OutOfMemory) => return Err(Error.OutOfMemory),
+            Err(pipe.Error.Layer(fault)) => {
+                match fault.why {
+                    pipe.Reject.TooLarge(_) => self.fail(CLOSE_TOO_BIG)?,
+                    _ => self.fail(CLOSE_PROTOCOL)?,
+                }
+                return Ok(false)
+            },
+            Err(_) => {
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok(false)
+            },
+        }
         var r = In { pos: 0 }
-        let data = unread(&self.inbuf, self.start)
         let f = match read(WS, Frame, data, &mut r) {
             Ok(f) => f,
-            Err(Error.Truncated(_)) => return Ok(false),     // not whole yet
+            Err(Error.Truncated(_)) => {  // the framer cut a whole frame: cannot happen
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok(false)
+            },
             Err(Error.TooLong(_)) => {
                 self.fail(CLOSE_TOO_BIG)?
                 return Ok(false)
@@ -239,7 +312,6 @@ pub const Conn = struct {
             },
             Err(e) => return Err(e),
         }
-        let used = r.pos
         let opcode = f.opcode
         let fin = f.fin
         let masked = f.masked
@@ -251,7 +323,6 @@ pub const Conn = struct {
         var body = List(u8).init(self.alloc)
         defer body.deinit()
         unmask_into(f.payload, &f.key, &mut body)?
-        self.drop_front(used)?
         if opcode >= 8 {
             self.control(opcode, body.as_slice())?
         } else {
@@ -337,30 +408,11 @@ pub const Conn = struct {
         }
         self.close_code = code
         self.phase = Phase.Closed
-        self.inbuf.clear()
-        self.start = 0
         Ok()
     }
 
     // A protocol failure: close with the status code.
     fn fail(self: &mut Self, code: u16) Error!void { self.send_close(code) }
-
-    fn drop_front(self: &mut Self, n: usize) mem.AllocError!void {
-        self.start = self.start +% n
-        Ok()
-    }
-
-    // Forgets the consumed front of `inbuf`: one copy of what is left, once per `process`.
-    fn compact(self: &mut Self) mem.AllocError!void {
-        if self.start == 0 { return Ok() }
-        var keep = List(u8).init(self.alloc)
-        defer keep.deinit()
-        keep.extend_from_slice(unread(&self.inbuf, self.start))?
-        self.inbuf.clear()
-        self.inbuf.extend_from_slice(keep.as_slice())?
-        self.start = 0
-        Ok()
-    }
 }
 
 // A request body that is really there: `Content-Length: 0` is none (a GET may carry it).
@@ -373,7 +425,6 @@ fn has_body(head: &Head) bool {
 }
 
 // The bytes of `buf` from `start` on: fed and not consumed yet (a view of the buffer alone, not of the connection).
-fn unread(buf: &List(u8), start: usize) []u8 { buf.as_slice().slice(start, buf.len()) ?? "" }
 
 // Append an unmasked server frame.
 fn emit(out: &mut Out, opcode: u8, payload: []u8) Error!void {

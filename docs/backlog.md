@@ -17,13 +17,8 @@ removes the entries it closes.
 - 7d (decisions D-447..D-453; reworded by 7e, D-459), native Charmi AES and RSA (and TLS) would remove the dependency on OpenSSL (the gap of static builds is gone: libcrypto is built from source for LLVM-libc) and its 5 MB (a static `examples/40_crypto` is 5.9 MB, 4.8 MB stripped, a static hello 0.7 MB), and the host's libcrypto of dynamic builds.  Repro: `charmc build examples/40_crypto.charmi --static -O2` and `ls -l`.
 - 7f (D-505), RELRO is made read-only by the generated `main`, after LLVM-libc's start-up has run the `.init_array` callbacks; the self-relocation entry could protect it before them (it would need a raw `mprotect` as machine code, like its failure path).  Nothing in Charmi registers an init-array callback today.
 - 7f (D-501), the AArch64 static-PIE's ASLR has only been seen under qemu-user, which picks the load address itself; check it on a real AArch64 Linux kernel (`tests/run/static_pie_aslr.charmi addr`, twice).
-- 7g (D-511) / 7h (D-522), `--c-malloc=charmi` under contention: tests/c_malloc/threads.charmi (8 std threads and one C thread, 200,000 rounds) takes 0.80 s against Scudo's 0.07 s (2.83 s before 7h's per-thread heaps).  What is left is mostly the `mmap` / `munmap` of blocks above 32 KiB (a 32-entry cache of mappings up to 1 MiB helps only partly); size classes or a larger cache up to a few MiB, or a per-thread mapping cache, would close more.
-- 7g (D-509) / 7h (D-521), the Gpa (the correctness allocator, and C's under `--c-malloc=charmi`) gives a 64-byte header to every block and never returns slabs to the OS (Scudo and glibc release memory): a program that frees many small blocks keeps the RSS.  Returning fully empty slabs needs per-slab free lists (today a class's free list spans slabs).
+- 7g (D-509) / 7h (D-521), the Gpa (the correctness allocator, and C's under `--c-malloc=charmi`) gives a 64-byte header to every block (a 16-byte block takes a 128-byte stride); empty slabs go back to the OS since D-2901, but a slab with one live block stays.
 - 7g (D-508), dynamic builds keep the platform's `malloc` (`--c-malloc=charmi` is D014 there): replacing glibc's `malloc` from the executable (glibc manual, "Replacing malloc") would also serve `ld.so`, every shared library and `dlopen`'d code, needs `__libc_memalign`-style behaviour and fork handling, and cannot be tested against the host's glibc versions.
-- 7g (D-509), C's `malloc` family under `--c-malloc=charmi` has no `fork` handler: a child that calls `malloc` after a fork while another thread of the parent held the allocator's lock deadlocks (glibc and Scudo register atfork handlers; bionic's `malloc_disable` / `malloc_enable`, which cexport implements, are the manual form).  std never forks (it spawns with `posix_spawn`).
-- 7h (D-519), `RawAllocator` has only in-place `resize_bytes`, so `Allocator.realloc` over the platform `malloc` always copies (glibc's `realloc` could `mremap` a large block, and grow small ones in place): a moving `remap_bytes` in the interface, used by `List` growth, would let the default allocator use `realloc`.
-- 7h (D-520), `alloc_stats().peak_bytes` is a lower bound when several threads allocate (no counter shared by all threads; exact for one thread).
-- 7g (D-511), a newer LLVM-libc that adds a malloc-family function to Scudo's `wrappers_c.cpp.o` fails the `--c-malloc=charmi` link with D002 naming it (by design, so Scudo is never mixed in): add it to std/heap/cexport.charmi and `staticlink.C_MALLOC_FAMILY` at the pin bump.
 - 7f (D-503), a static-PIE that links libcrypto carries about 23,300 `RELATIVE` relocations (RELA: 24 bytes each, about 560 KB of the 6.5 MB executable); `-z pack-relative-relocs` (RELR, which the entry already applies) would shrink them to a few KB, but `zig cc` (the AArch64 linker) filters that flag out: decide once both linkers can take it.
 - 7d (D-456), LLVM-libc's `getaddrinfo` (tools/llvm-libc-patches 0013) has no DNS over TCP after a truncated answer, no EDNS0 and no RFC 6724 ordering, and ignores `AI_ADDRCONFIG`: a static build keeps the addresses that fit in 512 bytes, in the order found.  Repro: a name with more than 16 addresses, or a server that sets TC.
 - 7d (D-456), submit tools/llvm-libc-patches upstream (all unsubmitted): each needs LLVM-libc unit tests under `libc/test/src/`, and 0008 (`sinh`/`cosh`/`tanh`) correctly rounded results; drop each patch once a pinned release has it.
@@ -313,11 +308,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
   item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
   type (cosmetic, no codemod yet).
-- Borrow (found by the borrow lane's review, 2026-11-14), a call that stores a loan of one `&mut` parameter into memory
-  behind another (`spawn_into(&s, &mut q, &mut x)` pushing a handle of a fiber that borrows `*x` into `q`) does not
-  make the caller's `q` hold the loan of `x`: `x = 7` while the fiber is queued is accepted (unsound).  Summaries say
-  only "kept", not "kept in argument j"; needs a per-parameter store target in `Summary`.  Repro:
-  tests/backlog/borrow_param_stored_into_param.charmi.
 - The Minecraft writer fiber can now clone each `Payload` under the queue lock (D-2850: a `Shared` clone keeps
   no loan on the guard); the server still copies bytes into its `stash` (unchanged code).
 
@@ -365,8 +355,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### Flow facts follow-ups (phase 11n, 2026-11-11; D-1730..D-1732)
 - 11n-c (D-1733): done: `x as usize` after `x >= 0` (a P008 obligation, sema T012 only for narrowing and negative
   literals), `try_from` keeping its input's facts (a test), `xs.indices()` (decided against: `0..xs.len()` is proven).
-- A sema error (T007 for a temporary list) hides every P005 of the file, since ranges runs only on a clean check
-  (FF3, D-2760..D-2769): needs per-function sema error tracking and a lowering that skips errored bodies.
 - `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P005 (the slice form is proven): the second test's
   length is a call result whose equality with `xs.len` is dropped at the `and`'s join, while its pred keeps the fact.
 
@@ -398,11 +386,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `qos` is in the outer fixed header); encode drops a `Some` whose flag is clear silently and `Missing` does not name
   the flag; `OutOfRange` could print the range (-8..7); `VarIntTooLong` does not say its cap; a `.Sub` `TooLong` from
   `prefix_from` has no unit; an uncaught `wire.Error` out of `main` prints only the variant (not `format`).
-- Decoding a `[]T` list (T not `u8`) is a compile error (decode never allocates): a lazily decoded view type
-  (`wire.Seq(T)`: validated at decode, items decoded again on iteration) or an allocator-taking `decode_alloc`; the
-  Minecraft codec needs neither (its non-byte lists are clientbound).
-- Annotations on enum variants (11f's `@from` path in parser.charmi `parse_member`): no std.wire form needs them since
-  dispatch enums carry `@packet` structs; wanted by std.json / std.cli variant renames.
+- Done: `wire.Seq(proto, T, max)` (D-2822) decodes a `[]T` without allocating; Minecraft's Known Packs use it, and no
+  `decode_alloc` is added (D-3314).  Annotations on enum variants (D-3311); std.json / std.cli variant renames use
+  them in phase B (after the next seed).
 - From the unit 4 ergonomics review (D-1767 "Reviews"; `max_bytes` on prefixes done, D-2780): `invalid(offset, value)` takes only a number (a reason
   string would put a reference in `Error`, D-1766: a static-string table index would do); custom codecs repeat
   `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
@@ -411,15 +397,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   * Done (lane fielddefaults-b, D-3265): `Protocol.unit` (default `.Bytes`); Minecraft sets `unit: .Utf16` once.
   * `dispatch_skipping(.., &E.SKIP)` (D-2780) removed `codec.dispatch`'s loop; the server's `read_login` still loops
     (it reads frames, not packets), and `skip = (..)` on the enum waits for the item below.
-  * T030 (charmc; owner: a charmc lane): an inferred error set that gets both `ProtoError` (which lifts
-    `@from Wire(wire.Error)`) and `wire.Error` reports "conflicting variants `Truncated`"; the example's tests use
-    helpers with one error type (world.charmi `sections_ok`, configuration.charmi `biomes_plains`).  Lifting through
-    `@from` should unify them.
+  * Done (D-3312): an inferred error set takes `wire.Error` through `ProtoError`'s `@from Wire(..)`; the one-error-type
+    test helpers are gone.
   * `Error.name()` exists (D-2780), but `types.wire_name` stays: it maps to the protocol's own names, which
     tests/minecraft/test_fuzz.py pins ("OutOfRange").
-  * A non-allocating decode of `[]T` (`wire.Seq(T)`): the server's Known Packs list is `.Rest` + `wire.read` per item.
-- `skip = (..)` on a dispatch enum (Minecraft's per-state skipped ids) needs list-valued annotation fields; today the
-  caller matches `Error.UnknownId(f)` and checks `f.value`.
+  * Done: Known Packs decode into `wire.Seq` (D-3314).
+- From the D-3310..D-3312 ergonomics review (owner: a comptime-meta lane): an unknown member of a reflection row
+  (`v.index`) is N003 without a help listing the row's members; branching on an annotation needs
+  `comptime { match v.annotation(A) { Some(a) => a.name ?? v.name, None => v.name } }` (a `comptime if .. is Some(a)`
+  that binds, or an option chain, would shorten the common renamer).
+- Done: list-valued annotation fields take a bare `[..]` (D-3310); `@wire.skip(..)` on the dispatch enum is std's
+  (lane std-wire-2), which writes the bare form after the next seed.
 
 - From the RESP2 review (lane 11q-c, D-2210; a text protocol with decimal lengths): every type needed a custom codec.  Wanted:
   `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
@@ -430,15 +418,12 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
   * Bit fields: done (`@wire.bits`, D-2780; examples/dns `Flags` migrated).  examples/websocket `Frame` stays a custom
     codec: its 7-bit length selects one of three extended-length forms, which `present_if` (nonzero) cannot express.
-  * Custom codec state: `Ctx` carries only the version, so DNS name *compression on encode* (which needs the names
-    already written) is a `Compressor` outside the codec (examples/dns `msg.charmi`).  A `Ctx` user value (`cx.user`) or
-    an `Out` that can hold codec state would put it inside.
-  * Delimiter / line framing (`Framing` kind with a delimiter and a max): examples/http parses CRLF text by hand
-    (`parse_head`, `parse_chunked`, `Session`: std.pipe's idea written again for text).
-  * A framer interface for std.pipe: a WebSocket frame's length is in its header in three forms, so `pipe.Framed` (length
-    prefix) cannot cut it; examples/websocket keeps its own buffer.  A framer that is "decode a whole frame from the front,
-    or need more" (`Frame.wire_decode` itself) would also make masking a frame layer.  The HTTP -> frames protocol switch is
-    hand-written for the same reason (`pipe.Switch` swaps byte layers only).
+  * ~~Custom codec state~~ done in std-wire-3 (D-3301): `Out.remember` / `Out.recall`; DNS name compression is inside
+    `Name.wire_encode`, the `Compressor` is gone.
+  * ~~Delimiter / line framing~~ done: `pipe.Delimited` / `pipe.Lines` existed; examples/http now runs on `pipe.Http`
+    (head, `Content-Length` and chunked bodies cut by std.pipe, D-3301); `parse_chunked` and the hand-made buffer are gone.
+  * ~~A framer interface for std.pipe~~ done: examples/websocket cuts frames with `pipe.WebSocket` and switches from
+    HTTP with `upgrade_to` (D-3301).  Masking as a frame layer is not done: the frame codec still unmasks into the message.
   * `std.wire.Error.Truncated` and `std.pipe.Error.Truncated` share a variant name, so a function meeting both cannot use an
     inferred `!T` (T030): each demo declares an enum with `@from`.  Renaming one (`pipe.Error.StreamEnd`) would remove it.
   * std has no base64 (examples/websocket/src/ws/base64.charmi: encode only).
@@ -458,8 +443,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `make_layer`'s C011 points into std, not at the user's field
   (same span need as the order error).
 - **`pipe.TapStderr`** (unit 6): a std sink for `Tap` that writes to stderr; std has no fd writer without an `Env`.
-- **The order error's span** (unit 6, or with std.wire's same need, D-1767): C011's primary span is std's
-  `check_levels`; the user's field needs `@compile_error_at` with a reflection-row span.
+- Done: **the order error's span** is the user's field (`@compile_error_at` on the row; D-3313).
 - **User framers, lines, MQTT** (unit 6, D-1844): a framer interface (`find_frame(buf)`), `Lines`, `Delimited`,
   and a fixed header before the length (MQTT's type byte) as a `Framing` option.
 - **Byte layers that cannot be copied** (unit 4): the prefix is read through a copy of the reading layers (D-1841);
@@ -510,7 +494,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 
 ## 12f features (D-2042..D-2046) left for unit 2 (2026-11-11)
 
-- **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The flag hint's list (`LONG_FLAGS` in cli.charmi) is a hand-written copy of the parser's flags (the parser is an if-chain, not a table); tests/unit/test_cli_flags.py keeps it equal (D-2755); [open, L] make the parser table-driven.  The off dependency's files are still loaded and checked (cost, not correctness): [open]; examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open] needs it as a package.
+- **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The table-driven flag parser and skipping an off dependency's bodies are done (D-3295); its files are still parsed and resolved (imports need the item names).  examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open, slice `crypto-pkg`] split std.crypto out of std as an optional package.
 ## Phase 12l: remote build cache (units 1-4 landed; D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440)
 
 - **Uploading the `build` entry after exit / surviving a kill** (`obj` and `check` entries now upload in the

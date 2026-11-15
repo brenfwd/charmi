@@ -2774,7 +2774,18 @@ class JsonFeatureTest(unittest.TestCase):
 
 FIBER_PROGRAM = """\
 import std.fiber
+import std.fiber.Conn
+import std.fiber.InboxReceiver
 import std.fiber.Scheduler
+
+fn next(c: &Conn, rx: &mut InboxReceiver(u32)) u32 {
+    match fiber.select(Conn, c, u32, rx) {
+        Ok(.Message(v)) => v,
+        Ok(.Readable) => 1,
+        Ok(.Closed) => 2,
+        Err(_) => 3,
+    }
+}
 
 fn serve(env: &Env) !u32 {
     let s = Scheduler.init(env.allocator(), env.clock())?
@@ -2844,13 +2855,18 @@ class FiberFeatureTest(unittest.TestCase):
         self.assertIn("queued fibers", h)
         h = self.hover("Scheduler.init(", 11)
         self.assertIn("InitError!", h)
+        # fiber-select (D-2950): the signature and the doc's wake-up order
+        h = self.hover("fiber.select(", 7)
+        self.assertIn("fn std.fiber.select(", h)
+        self.assertIn("std.fiber.Selected(u32)", h)
+        self.assertIn("A waiting value wins", h)
 
     def test_completion(self):
         labels = self.complete("        fiber.yield_now()\n", "        fiber.\n        fiber.yield_now()\n",
                                "        fiber.", 10)
         for name in ("Scheduler", "JoinHandle", "Conn", "Listener", "Inbox", "InboxSender", "InboxReceiver",
                      "SpawnError", "InitError", "spawn", "yield_now", "sleep", "wait_readable", "wait_writable",
-                     "connect", "send", "lock"):
+                     "connect", "send", "lock", "select", "Selected"):
             self.assertIn(name, labels)
         for hidden in ("switch", "tls_slot", "Context", "State", "drive", "park"):
             self.assertNotIn(hidden, labels)

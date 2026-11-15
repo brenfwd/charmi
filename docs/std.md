@@ -55,8 +55,12 @@ error: 1 allocations (40 bytes) still live at exit
 
 `env.alloc_stats()` works in both modes: `live_allocations` and
 `live_bytes` are exact whenever no other thread is allocating;
-`peak_bytes` is exact for single-threaded allocation, a lower bound
-otherwise.  `charmc test`'s per-test leak check uses the same counts.
+`peak_bytes` is exact with any number of threads -- the largest live total
+the calls reached, kept by per-thread credit rather than a counter every
+call writes (D-2904).  `charmc test`'s per-test leak check uses the same
+counts.  `Allocator.realloc` moves a block of the platform allocator with
+C's `realloc` (the allocator's `remap_bytes`, D-2903), so a growing `List`
+needs no copy of its own.
 
 ## Owning values and `?`: `errdefer`
 
@@ -128,7 +132,10 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
 * `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
   `WriteCloser`; `IoError` and `ErrorKind` (`e.kind().is(ErrorKind.NotFound)`
   works on every OS); `BufWriter(W, N)` (linear: `close` flushes),
-  `BufReader(R, N)` with `read_until`; `io.copy`, `io.read_to_end`.
+  `BufReader(R, N)` with `read_until` and `read_line` (blocking, so it
+also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
+false at the end with nothing appended: one `var line` before the loop,
+`line.clear()` in it, `if not r.read_line(&mut line)? { break }`); `io.copy`, `io.read_to_end`.
 * `std.fs`: `File` (linear; `close(self) IoError!void`; advisory whole-file
   locks `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, which
   `close` also releases), `OpenOptions`,
@@ -471,6 +478,15 @@ wrong; std itself uses neither.
   borrows nothing and may move in).  Its result holds no reference.  `stack_size` is a
   constant, and the closure's deepest call must fit it (P007, as for
   `main`).  `JoinHandle(R)` is linear: `h.join()` waits and gives the `R`.
+* `spawn_or_defer` (on `thread`, `Scope`, `fiber` and `Scheduler`, the same
+  arguments as `spawn`) never fails: it gives a linear `thread.Task(H, F)`
+  whose `join()` waits for the thread, or, when none could start, runs the
+  kept closure on the joining thread.  `let t = sc.spawn_or_defer(STACK,
+  fn |&cfg| () R { .. })` ... `let r = t.join()` replaces `match h { Ok(h)
+  => h.join(), Err((_, var f)) => f() }`.  `join()` is the whole API of a
+  `Task` (not a future).  Use `spawn` where a failed spawn must be seen, or
+  where the closure must not wait for `join()`: tasks that wait on each
+  other, or on a later spawn, would run one after the other, or block.
 * `thread.Scope.init(alloc)` makes a linear scope; `s.spawn(stack_size,
   closure)` starts a scoped thread whose closure may borrow from the
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
@@ -603,7 +619,10 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   receiving fiber, share the inbox instead (`sync.Shared(Inbox(T))`,
   store a `clone()`; examples/minecraft's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
-  fiber until a value arrives.  From a fiber to a thread, send on a
+  fiber until a value arrives.  `fiber.select(S, &src, T, &mut rx)?` waits
+  on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
+  `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
+  timeout to poll (decisions D-2950).  From a fiber to a thread, send on a
   `sync.Channel` with `fiber.send(T, &sender, x)`, which parks while it is
   full.  `fiber.lock(T, &mutex)` takes a `Mutex` by yielding until it is
   free.
@@ -1124,6 +1143,13 @@ one).  A versioned field must be `?T`: outside its range it decodes as `None` an
 makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
 packet; a version table is slice 11y's translation layer).
 
+**State a codec keeps while encoding** (D-3301): `Ctx` carries the version only; the state of a codec that points back at
+what it already wrote lives in the `Out`.  `out.remember(key, at)` notes that the bytes `key` were written at offset
+`at`, `out.recall(key)` gives the earliest such offset or `None`; `clear` and `truncate` drop what they cut off.  DNS
+name compression (RFC 1035 4.1.4) is then the custom `Name.wire_encode`: it recalls the lower-cased label suffixes of
+the name, writes a pointer to the longest one found, and remembers the suffixes it wrote (examples/dns `name.charmi`;
+tests/run/wire_backref.charmi), so `encode(DNS, Record, ..)` compresses without a compressor value passed around.
+
 **Framing.**  `Framing { prefix, max_bytes, min, max }` says how a stream is cut into messages: a length prefix
 (`max_bytes`: a cap on a varint prefix, `Some(3)` for Minecraft, else `None`; `Some(0)` is no cap), then that many bytes, at least `min`
 and at most `max`.  `next_frame(proto, f, data, &mut r)` returns the next frame's body as a view, or `None` while
@@ -1158,12 +1184,13 @@ fixed header, the packet id in the body).
 
 **Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
-text parser, Content-Length and chunked bodies, keep-alive: what std.wire does not cover), `examples/websocket` (the
-frame header's bit fields and three length forms as one custom codec, masking, a protocol switch from HTTP),
+head parser and chunked-body decoder over messages cut by `pipe.Http`, keep-alive), `examples/websocket` (`pipe.Http`
+cuts the Upgrade request, `upgrade_to` hands the stream to a `pipe.WebSocket` stack, the frame header's bit fields and
+three length forms are one custom codec, masking),
 `examples/protobuf` (wire format runtime, code generator, and demo on std.wire: varint kinds, ZigZag, little-endian fixed widths, length-delimited fields, unknown-field preservation), and
 `examples/minecraft`.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
 
-**Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` shows what a `Framing` cannot cut (a length inside the header) and keeps its own buffer.
+**Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
 
 ## Stream pipelines: `std.pipe` (phase 11y)
 
@@ -1268,6 +1295,12 @@ const Rec  = pipe.Stack(struct { pub rec: pipe.Delimited("\0", 4096) })       //
 const Udp  = pipe.Stack(struct { pub dg: pipe.Datagrams(1200), pub codec: pipe.Codec(P) })
 ```
 
+`Http(max)` cuts HTTP/1.1 messages, request or response (RFC 9112): the header block through the blank line, then a
+`Content-Length` body or a `Transfer-Encoding: chunked` one through the last chunk and trailers; chunk sizes and the
+declared length are checked against `max` as they arrive, a lone LF or CR in the head, a bad length, `Transfer-Encoding`
+next to `Content-Length` or a coding other than `chunked` is `Malformed`, and each line of a chunked body is parsed once
+however the bytes arrive.  `WebSocket(max)` also refuses a header RFC 6455 forbids (a length not in its shortest form, a
+fragmented or long control frame) before the payload.  Parsing the cut message stays with the caller.
 `Lines(max)` and `Delimited(delim, max)` end a frame at the terminator (a `\r` before a `\n` is not part of a
 line), refuse a frame over `max` before it is buffered whole (`Error.Layer`, `TooLarge`), and refuse to write a body that
 contains the terminator (`Reject.Delimiter`: the reader would cut it in two).  `Datagrams(max)` is for a transport that
@@ -1290,8 +1323,10 @@ pub const Mqtt = struct {                              // MQTT: a type byte, a v
 
     // `data` is everything not yet cut; `limit` the frame size cap (FRAMING.max, or what limit_reads lowered it to);
     // `skip` how many bytes of `data` an earlier call already scanned without finding a frame (resume there: a slow
-    // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at).
-    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) pipe.Reject!?pipe.Found {
+    // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at); `resume` is two words
+    // the framer keeps for the frame it has not finished (`pipe.Http` remembers how far into a chunked body it parsed;
+    // zeroed when a frame is cut; ignore it when `skip` is enough).
+    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64, resume: &mut pipe.Resume) pipe.Reject!?pipe.Found {
         if data.len < 2 { return Ok(None) }                // None: not enough bytes yet
         var len: usize = 0
         // ... decode the varint at data[1..] into `len`, return Ok(None) if it is cut ...
@@ -1746,8 +1781,9 @@ bindgen'd libraries).  `--c-malloc` chooses what serves them:
   `malloc_iterate` (-1), `malloc_disable` / `malloc_enable` (hold / release the lock) and
   Scudo's `malloc_set_*` (no-ops) -- so the linker never takes Scudo (a static hello is
   75 KB instead of 785 KB).  The blocks come from std.heap.cmalloc: std's correctness
-  allocator, the Gpa (16 B..32 KiB classes in slabs, larger or over-aligned blocks mapped
-  alone with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
+  allocator, the Gpa (16 B..256 KiB classes in slabs, an empty slab given back unless it is
+  its heap's one kept empty slab of the class; larger or over-aligned blocks mapped alone
+  with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
   poisoned) over its own zero-initialised state, so C blocks are counted apart
   (`env.c_alloc_stats()`) and a bad C pointer cannot reach Charmi's heap.  It is a
   debugging mode (D-523): Scudo stays the default.  Without `--leak-check`, Charmi's own
@@ -1770,7 +1806,7 @@ What the functions do (as Scudo, except where marked):
 | `valloc(n)` / `pvalloc(n)` | page-aligned (`pvalloc` rounds up to whole pages) |
 | `malloc_usable_size(p)` | the size asked (0 for NULL) |
 | `free(NULL)` | nothing |
-| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read) |
+| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read; a block whose slab was given back to the OS faults, D-2901) |
 
 **Threads.** Every call takes the lock of one of 16 heaps (a thread's own, chosen round
 robin at its first call; a block is freed into the heap it came from; a waiter parks
@@ -1778,14 +1814,13 @@ through std.sys's parking lot, `pthread_mutex` / `pthread_cond`, which allocate
 nothing), so calls from any thread -- C's own, OpenSSL's, LLVM-libc's TSS destructors
 at thread exit -- are safe, and the first call from any thread at any time works (no
 set-up).  An exported entry needs at most 7.7 KB of stack (the compiler's bound).
-Under contention it is still slower than Scudo's per-thread caches: 0.8 s against
-0.07 s on the 8-thread mixed stress test (2.8 s with 7g's single lock; D-522,
-docs/backlog.md), mostly the mappings of blocks above 32 KiB.  **Not
-async-signal-safe**: a signal handler that calls `malloc` while the interrupted code
-holds the lock deadlocks (true of `malloc` in every C library).  **fork**: no atfork
-handler; a child of a multi-threaded process that calls `malloc` before `exec` can
-deadlock (call `malloc_disable()` before and `malloc_enable()` after the `fork`, in
-both processes).
+On the 8-thread mixed stress test it is about Scudo's speed since wave 21 (D-2900: the
+classes up to 256 KiB cut its system calls from 12,832 to 225 at 20,000 rounds; it
+was 0.8 s against 0.07 s, 2.8 s with 7g's single lock).  **Not async-signal-safe**: a
+signal handler that calls `malloc` while the interrupted code holds the lock deadlocks
+(true of `malloc` in every C library).  **fork**: atfork handlers (registered at the
+first allocation) take every lock before a `fork` and release them in both processes,
+so a child of a multi-threaded process can call `malloc` before `exec` (D-2905).
 
 **Leaks.** `--leak-check` checks the process allocator (then the correctness allocator) only; `--leak-check=all` (`[build]
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)

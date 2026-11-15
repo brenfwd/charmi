@@ -447,11 +447,17 @@ pub fn BufReader(comptime R: Reader, comptime N: usize) type {
 
         /// Appends bytes to `out` up to and including `delim` (or to the
         /// end of the input) and returns how many; 0 at the end.  `out`
-        /// grows through the allocator it stores.
+        /// grows through the allocator it stores.  A read interrupted by a
+        /// signal is retried (as Rust's `BufRead::read_until`).
         pub fn read_until(self: &mut Self, delim: u8, out: &mut List(u8)) !usize {
             var total: usize = 0
             loop {
-                if not self.fill()? { return Ok(total) }
+                let more = match self.fill() {
+                    Ok(m) => m,
+                    Err(IoError.Interrupted) => continue,
+                    Err(e) => return Err(e),
+                }
+                if not more { return Ok(total) }
                 let avail = self.buf.slice(self.pos, self.len) ?? return Err(IoError.Short)
                 match mem.index_of(u8, avail, delim) {
                     Some(i) => {
@@ -467,6 +473,26 @@ pub fn BufReader(comptime R: Reader, comptime N: usize) type {
                     },
                 }
             }
+        }
+
+        /// Appends the next line to `out` without its `\n` (and a `\r`
+        /// before it); false at the end of the input.  A last line without
+        /// `\n` still counts.  Blocking: for a pipe or file stdin, which
+        /// epoll cannot wait on.
+        ///
+        ///     var r = io.BufReader(io.Stdin, 512).init(&mut stdin)
+        ///     var line = List(u8).init(alloc)
+        ///     while r.read_line(&mut line)? { ..; line.clear() }
+        pub fn read_line(self: &mut Self, out: &mut List(u8)) !bool {
+            let start = out.len()
+            if self.read_until(b'\n', out)? == 0 { return Ok(false) }
+            var end = out.len()
+            if end > start and out.as_slice()[end -% 1] == b'\n' {
+                end = end -% 1
+                if end > start and out.as_slice()[end -% 1] == b'\r' { end = end -% 1 }
+            }
+            out.truncate(end)
+            Ok(true)
         }
     }
 }
@@ -678,6 +704,19 @@ test "BufReader: read, read_until, read_to_end and copy" {
     let d = rest.as_slice() == "d"
     rest.deinit()
     testing.expect(all and d)?
+    var lines = Bytes.of("a\r\nb\n\nc", 3)  // at most 8 bytes
+    var lr = BufReader(Bytes, 4).init(&mut lines)
+    var got = List(u8).init(heap.page())
+    var seen: usize = 0
+    var ok_lines = true
+    while lr.read_line(&mut got) is Ok(true) {
+        let want: []u8 = match seen { 0 => "a", 1 => "b", 2 => "", _ => "c" }
+        ok_lines = ok_lines and got.as_slice() == want
+        seen = seen +% 1
+        got.clear()
+    }
+    got.deinit()
+    testing.expect(ok_lines and seen == 4)?
     var from = Bytes.of("hello", 2)
     var to = Sink.new(8, 0)
     var buf: [3]u8 = [0, 0, 0]
