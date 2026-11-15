@@ -1,0 +1,168 @@
+// A call that stores one argument's loans behind another argument, inside a
+// value no type names them in (a `JoinHandle`), makes the second argument's
+// value hold them (decisions D-2853) -- and nothing more: the sound neighbours
+// of tests/reject/b001_param_stored_behind_param.
+// * `x` may be written once the handles stored in `q` are joined.
+// * An argument the callee only reads (`step`) stays free after the call.
+// * Inlined, the same spawn is accepted as before.
+// * A deque of handles `mem.replace`d into a parameter keeps `x` only until
+//   the caller joins it (and the scheduler is not stored in the caller's deque
+//   as the deque's own loan).
+// * Common std stores into a parameter keep their type-based rule: owned
+//   values pushed into a `List`, a `Map` filled from a borrowed list, bytes
+//   copied into a writer; the borrowed sources are free after the call.
+// expect-output:
+// spawned 3 x 3
+// inline 1 x 3
+// replaced x 22
+// filled 3 sum 60 copied 3
+import std.collections.Deque
+import std.collections.List
+import std.collections.Map
+import std.fiber
+import std.fiber.JoinHandle
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.mem
+
+fn put32(q: &mut Deque(JoinHandle(u32)), h: JoinHandle(u32)) void {
+    match q.try_push_back(h) { Ok(_) => {}, Err((_, h2)) => { let _ = h2.join() } }
+}
+
+fn drain32(q: Deque(JoinHandle(u32))) u32 {
+    var last: u32 = 0
+    let e = for h in q.drain() { last = h.join() }
+    e.free_empty()
+    last
+}
+
+fn spawn_into(s: &Scheduler, q: &mut Deque(JoinHandle(u32)), x: &mut u32, step: &u32) void {
+    let by = *step
+    match s.spawn(65536, fn |x, by| () u32 {
+        fiber.yield_now()
+        *x = *x +% by
+        *x
+    }) {
+        Ok(h) => put32(q, h),
+        Err((_, f)) => { let _ = f },
+    }
+}
+
+fn spawned(env: &Env) !(u32, u32) {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    var x: u32 = 1
+    var step: u32 = 1
+    var q = Deque(JoinHandle(u32)).init(heap.page())
+    spawn_into(&s, &mut q, &mut x, &step)
+    step = 5
+    let last = drain32(q)
+    x = x +% step -% 4
+    s.close()
+    Ok((last +% 1, x))
+}
+
+fn inline(env: &Env) !(u32, u32) {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    var x: u32 = 1
+    var q = Deque(JoinHandle(u32)).init(heap.page())
+    let xr = &mut x
+    match s.spawn(65536, fn |xr| () u32 {
+        *xr = *xr +% 1
+        *xr
+    }) {
+        Ok(h) => put32(&mut q, h),
+        Err((_, f)) => { let _ = f },
+    }
+    let n = q.len()
+    let _ = drain32(q)
+    x = x +% 1
+    s.close()
+    Ok((u32.try_from(n) ?? 0, x))
+}
+
+fn refill(s: &Scheduler, q: &mut Deque(JoinHandle(u32)), x: &mut u32) void {
+    var tmp = Deque(JoinHandle(u32)).init(heap.page())
+    match s.spawn(65536, fn |x| () u32 {
+        *x = *x +% 10
+        *x
+    }) {
+        Ok(h) => put32(&mut tmp, h),
+        Err((_, f)) => { let _ = f },
+    }
+    let _ = drain32(mem.replace(q, tmp))
+}
+
+fn replaced(env: &Env) !u32 {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    var x: u32 = 1
+    var q = Deque(JoinHandle(u32)).init(heap.page())
+    refill(&s, &mut q, &mut x)
+    let got = drain32(q)
+    x = x +% got
+    s.close()
+    Ok(x)
+}
+
+fn fill(m: &mut Map(u32, u32), xs: &List(u32)) !void {
+    for x in xs.as_slice() { let _ = m.insert(x, x *% 10)? }
+    Ok()
+}
+
+fn push_owned(out: &mut List(u32), src: &List(u8)) !void {
+    for b in src.as_slice() { out.push(b as u32)? }
+    Ok()
+}
+
+fn copy_into(w: &mut List(u8), src: &[]u8) !void {
+    w.extend_from_slice(*src)?
+    Ok()
+}
+
+fn std_stores() !(usize, u32, usize) {
+    var xs = List(u32).init(heap.page())
+    errdefer xs.deinit()
+    xs.push(1)?
+    xs.push(2)?
+    xs.push(3)?
+    var m = Map(u32, u32).init(heap.page())
+    errdefer m.deinit()
+    fill(&mut m, &xs)?
+    xs.push(4)?
+    var sum: u32 = 0
+    for x in xs.as_slice() { sum = sum +% (*(m.get(&x) ?? &0)) }
+    var src = List(u8).init(heap.page())
+    errdefer src.deinit()
+    src.push(7)?
+    var owned = List(u32).init(heap.page())
+    errdefer owned.deinit()
+    push_owned(&mut owned, &src)?
+    src.push(8)?
+    var w = List(u8).init(heap.page())
+    errdefer w.deinit()
+    let bytes = src.as_slice()
+    copy_into(&mut w, &bytes)?
+    src.push(9)?
+    let copied = w.len() +% owned.len()
+    owned.deinit()
+    w.deinit()
+    src.deinit()
+    let filled = m.len()
+    m.deinit()
+    xs.deinit()
+    Ok((filled, sum, copied))
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let (n, x) = spawned(&env)?
+    io.println(&mut out, "spawned {} x {}", n, x)?
+    let (k, y) = inline(&env)?
+    io.println(&mut out, "inline {} x {}", k, y)?
+    io.println(&mut out, "replaced x {}", replaced(&env)?)?
+    let (filled, sum, copied) = std_stores()?
+    io.println(&mut out, "filled {} sum {} copied {}", filled, sum, copied)?
+    env.finish()
+    Ok()
+}

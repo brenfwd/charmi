@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from xcli.common import (
-    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, k_pattern, missing_file, per_name, print_entries, print_range,
+    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, git, k_pattern, looks_like_path, missing_file, per_name, print_entries, print_range,
     read_lines, resolve, shorten,
 )
 
@@ -263,6 +263,23 @@ def cmd_uses(args: argparse.Namespace) -> int:
     return print_hits(hits, f"use of `{args.name}`", args.paths or [ALL_SOURCES])
 
 
+FIND_USES = 20
+
+
+@per_name
+def cmd_find(args: argparse.Namespace) -> int:
+    """Per name: where it is defined with its signature and doc (the declaration text without a compiler), then its
+    uses grouped by declaration (at most FIND_USES): what `sig` and `uses` print, in one call."""
+    from xcli import lsp  # the language-server client is loaded only here
+
+    print("-- definition")
+    code = lsp.cmd_sig(argparse.Namespace(name=args.name, paths=args.paths, n=3), ROOT)
+    hits = grep_with_fallback(FIXED_ONLY, ["-w"], args.name, args.paths or list(SOURCE_GLOBS))
+    print("-- uses")
+    print_hits(hits, f"use of `{args.name}`", args.paths or [ALL_SOURCES], limit=FIND_USES)
+    return code
+
+
 def filtered_pathspecs(paths: list[str], include: list[str], exclude: list[str]) -> list[str]:
     """`paths` as git pathspecs narrowed by `--include` globs (a file or directory in `paths` matches only below it,
     so the globs narrow the paths instead of adding to them) and cut by `--exclude` globs, each matched at any depth."""
@@ -294,20 +311,88 @@ def keep_matching(hits: dict[str, list[tuple[int, str]]], pattern: str) -> dict[
     return kept
 
 
-def cmd_grep(args: argparse.Namespace) -> int:
-    """A regex search grouped by file, each hit with its declaration."""
-    paths = args.paths or DEFAULT_SEARCH_PATHS + ["docs"]
-    specs = filtered_pathspecs(paths, args.include, args.exclude)
+AT_DEFAULT = 3
+CLOSEST_NAMES = 5
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+
+
+def grep_patterns(args: argparse.Namespace) -> tuple[list[str], list[str]]:
+    """(patterns, paths): the `-e` patterns, then the positional REGEX; with `-e` the positional words that look
+    like paths (`./x grep -e a -e b dir`) are paths, the first other one is one more pattern."""
+    words = [args.regex] if args.regex is not None else []
+    words += args.paths
+    if not args.patterns:
+        if not words:
+            sys.exit("x grep: expected REGEX (or -e REGEX)")
+        return words[:1], words[1:]
+    extra = [] if not words or looks_like_path(words[0]) else words[:1]
+    return args.patterns + extra, words[len(extra):]
+
+
+def closest_names(pattern: str, specs: list[str]) -> list[str]:
+    """Up to CLOSEST_NAMES identifiers of the searched files nearest (difflib) to the longest word in `pattern`."""
+    import difflib  # loaded only when a search found nothing
+
+    words = IDENTIFIER.findall(pattern)
+    if not words:
+        return []
+    res = subprocess.run(["git", "-C", ROOT, "grep", "-ohIE", IDENTIFIER.pattern, "--", *specs],
+                         capture_output=True, text=True, check=False)
+    known = sorted(set(res.stdout.split()))
+    return difflib.get_close_matches(max(words, key=len), known, n=CLOSEST_NAMES, cutoff=0.6)
+
+
+def first_declarations(hits: dict[str, list[tuple[int, str]]], count: int) -> list[tuple[str, int]]:
+    """`(file, line)` of the first COUNT distinct declarations holding a hit, in the order `print_hits` lists them."""
+    found: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for path, rows in sorted(hits.items(), key=lambda kv: -len(kv[1])):
+        if not path.endswith(HIT_CONTEXT_FILES):
+            continue
+        full = os.path.join(ROOT, path)
+        entries = entries_of(full, read_lines(full), consts=True)
+        for line, _ in rows:
+            holder = enclosing_entry(entries, line)
+            if holder and (path, holder.start) not in seen:
+                seen.add((path, holder.start))
+                found.append((full, line))
+                if len(found) == count:
+                    return found
+    return found
+
+
+def grep_one(args: argparse.Namespace, pattern: str, paths: list[str], specs: list[str]) -> int:
     flags = (["-i"] if args.ignore_case else []) + (["-w"] if args.word else [])
-    hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, args.regex, specs)
-    what = f"match of `{args.regex}`"
+    hits = grep_with_fallback(FIXED_ONLY if args.fixed else INTERPRETATIONS, flags, pattern, specs)
+    what = f"match of `{pattern}`"
     if args.keep:
         hits = keep_matching(hits, args.keep)
         what += f" in a line or declaration matching `{args.keep}`"
     if args.files_only or args.count:
         return print_file_counts(hits, what, paths, with_counts=args.count)
     before, after = (min(max(n, args.context), MAX_CONTEXT) for n in (args.before, args.after))
-    return print_hits(hits, what, paths, before, after, args.max or MAX_USES)
+    code = print_hits(hits, what, paths, before, after, args.max or MAX_USES)
+    if code:
+        near = closest_names(pattern, specs)
+        if near:
+            print("closest names: " + ", ".join(near))
+    elif args.at:
+        for full, line in first_declarations(hits, args.at):
+            print_at(full, line)
+    return code
+
+
+def cmd_grep(args: argparse.Namespace) -> int:
+    """A regex search grouped by file, each hit with its declaration; several patterns (`-e`): one block each."""
+    patterns, given = grep_patterns(args)
+    paths = given or DEFAULT_SEARCH_PATHS + ["docs"]
+    specs = filtered_pathspecs(paths, args.include, args.exclude)
+    codes = []
+    for i, pattern in enumerate(patterns):
+        if len(patterns) > 1:
+            print(f"{'' if i == 0 else chr(10)}== {pattern}")
+        codes.append(grep_one(args, pattern, paths, specs))
+    return min(codes)  # fails only when every pattern missed
 
 
 def print_no_hits(what: str, paths: list[str]) -> int:
@@ -467,8 +552,12 @@ def add_uses(sub) -> None:
 
 def add_grep(sub) -> None:
     g = sub.add_parser("grep")
-    g.add_argument("regex")
+    g.add_argument("regex", nargs="?")
     g.add_argument("paths", nargs="*")
+    g.add_argument("-e", dest="patterns", action="append", default=[], metavar="REGEX",
+                   help="a pattern; repeatable: one result block per pattern")
+    g.add_argument("--at", dest="at", nargs="?", type=int, const=AT_DEFAULT, default=0, metavar="N",
+                   help=f"after the hits, print the declaration of the first N (default {AT_DEFAULT}) distinct ones hit")
     g.add_argument("-i", "--ignore-case", action="store_true")
     g.add_argument("-F", "--fixed", action="store_true", help="REGEX is a fixed string")
     g.add_argument("-w", "--word", action="store_true", help="match whole words only")
@@ -491,6 +580,13 @@ def add_grep(sub) -> None:
     g.set_defaults(run=cmd_grep)
 
 
+def add_find(sub) -> None:
+    f = sub.add_parser("find")
+    f.add_argument("name", metavar="NAME...")
+    f.add_argument("paths", nargs="*")
+    f.set_defaults(run=cmd_find)
+
+
 def add_changed(sub) -> None:
     ch = sub.add_parser("changed")
     ch.add_argument("base", nargs="?", help="a commit (default: merge-base with origin/master)")
@@ -498,8 +594,14 @@ def add_changed(sub) -> None:
 
 
 ADDERS = {"at": add_at, "outline": add_outline, "sym": add_sym, "map": add_map, "uses": add_uses, "grep": add_grep,
-          "changed": add_changed}
+          "find": add_find, "changed": add_changed}
+
+
+def bare_at_means_default(argv: list[str]) -> list[str]:
+    """A `--at` not followed by a number is `--at=3`, so it does not swallow the path after it."""
+    return [f"--at={AT_DEFAULT}" if a == "--at" and not (i + 1 < len(argv) and argv[i + 1].isdigit()) else a
+            for i, a in enumerate(argv)]
 
 
 def main(cmd: str, argv: list[str]) -> int:
-    return dispatch(cmd, argv, ADDERS)
+    return dispatch(cmd, bare_at_means_default(argv) if cmd == "grep" else argv, ADDERS)

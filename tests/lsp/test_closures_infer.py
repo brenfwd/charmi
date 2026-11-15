@@ -26,6 +26,15 @@ fn read(p: Pt) u32 { p.x }
 
 fn apply_bound(comptime F: fn(u32) bool, x: u32, f: F) bool { f(x) }
 
+const Shape = interface { fn area(self: &Self) u32 }
+
+const Sq = struct {
+    side: u32,
+    pub fn area(self: &Sq) u32 { self.side }
+}
+
+fn area_of(comptime S: Shape, s: &S, scale: u32) u32 { s.area() *% scale }
+
 pub fn main(env: Env) void {
     let ok = apply(fn (n, lim) { (n as i64) < *lim }, 1)
     let cap: u32 = 3
@@ -42,6 +51,8 @@ pub fn main(env: Env) void {
     show(pt.x)
     show(read(pt))
     show(u32, 1)
+    let sq = Sq { side: 2 }
+    _ = area_of(&sq, 3)
     _ = ok
     env.finish()
 }
@@ -98,6 +109,16 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertEqual(self.active_label(sh), "x: u32")
         sh = self.signature("apply_bound(4, ", len("apply_bound(4, "))
         self.assertEqual(self.active_label(sh), "f: F")
+
+    def test_constrained_type_argument_left_out(self):
+        # `comptime S: Shape` is inferred from `s: &S` (lane infer-type-args): the first argument fills `s`
+        sh = self.signature("area_of(&sq, 3)", len("area_of("))
+        self.assertIn("comptime S: Shape", sh["signatures"][0]["label"])
+        self.assertEqual(self.active_label(sh), "s: &S")
+        sh = self.signature("area_of(&sq, 3)", len("area_of(&sq, "))
+        self.assertEqual(self.active_label(sh), "scale: u32")
+        # hover on the call shows the instance with the inferred type
+        self.assertIn("comptime S: type = Sq, s: &Sq", self.hover("area_of(&sq, 3)"))
 
     def test_signature_help_with_the_type_argument_left_out(self):
         sh = self.signature("mem.swap(&mut a, &mut b)", len("mem.swap("))

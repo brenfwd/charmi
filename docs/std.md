@@ -55,8 +55,12 @@ error: 1 allocations (40 bytes) still live at exit
 
 `env.alloc_stats()` works in both modes: `live_allocations` and
 `live_bytes` are exact whenever no other thread is allocating;
-`peak_bytes` is exact for single-threaded allocation, a lower bound
-otherwise.  `charmc test`'s per-test leak check uses the same counts.
+`peak_bytes` is exact with any number of threads -- the largest live total
+the calls reached, kept by per-thread credit rather than a counter every
+call writes (D-2904).  `charmc test`'s per-test leak check uses the same
+counts.  `Allocator.realloc` moves a block of the platform allocator with
+C's `realloc` (the allocator's `remap_bytes`, D-2903), so a growing `List`
+needs no copy of its own.
 
 ## Owning values and `?`: `errdefer`
 
@@ -128,7 +132,10 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
 * `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
   `WriteCloser`; `IoError` and `ErrorKind` (`e.kind().is(ErrorKind.NotFound)`
   works on every OS); `BufWriter(W, N)` (linear: `close` flushes),
-  `BufReader(R, N)` with `read_until`; `io.copy`, `io.read_to_end`.
+  `BufReader(R, N)` with `read_until` and `read_line` (blocking, so it
+also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
+false at the end with nothing appended: one `var line` before the loop,
+`line.clear()` in it, `if not r.read_line(&mut line)? { break }`); `io.copy`, `io.read_to_end`.
 * `std.fs`: `File` (linear; `close(self) IoError!void`; advisory whole-file
   locks `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, which
   `close` also releases), `OpenOptions`,
@@ -471,6 +478,15 @@ wrong; std itself uses neither.
   borrows nothing and may move in).  Its result holds no reference.  `stack_size` is a
   constant, and the closure's deepest call must fit it (P007, as for
   `main`).  `JoinHandle(R)` is linear: `h.join()` waits and gives the `R`.
+* `spawn_or_defer` (on `thread`, `Scope`, `fiber` and `Scheduler`, the same
+  arguments as `spawn`) never fails: it gives a linear `thread.Task(H, F)`
+  whose `join()` waits for the thread, or, when none could start, runs the
+  kept closure on the joining thread.  `let t = sc.spawn_or_defer(STACK,
+  fn |&cfg| () R { .. })` ... `let r = t.join()` replaces `match h { Ok(h)
+  => h.join(), Err((_, var f)) => f() }`.  `join()` is the whole API of a
+  `Task` (not a future).  Use `spawn` where a failed spawn must be seen, or
+  where the closure must not wait for `join()`: tasks that wait on each
+  other, or on a later spawn, would run one after the other, or block.
 * `thread.Scope.init(alloc)` makes a linear scope; `s.spawn(stack_size,
   closure)` starts a scoped thread whose closure may borrow from the
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
@@ -600,7 +616,10 @@ async and no coloured functions; decisions D-391..D-400 give the details.
 * `fiber.Inbox(T).init(alloc, cap)?` is a queue other threads send to:
   `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
-  fiber until a value arrives.  From a fiber to a thread, send on a
+  fiber until a value arrives.  `fiber.select(S, &src, T, &mut rx)?` waits
+  on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
+  `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
+  timeout to poll (decisions D-2950).  From a fiber to a thread, send on a
   `sync.Channel` with `fiber.send(T, &sender, x)`, which parks while it is
   full.  `fiber.lock(T, &mutex)` takes a `Mutex` by yielding until it is
   free.
@@ -695,6 +714,11 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
   has `write`, `flush` (everything so far becomes decodable) and `finish`,
   which hands the encoder back if `out` cannot grow.  Both are linear:
   release them with `deinit()` (an `errdefer d.deinit()` covers `?`).
+* Many messages, one decoder: keep `var d = zlib.decoder(alloc)?` and call
+  `zlib.decompress_with(&mut d, msg, &mut out, limit)?` per message (raw:
+  `d.decompress(msg, &mut out, limit)?`, which returns the bytes used); each
+  call resets the decoder and keeps its 44 KiB of state (`d.reset()` by hand
+  for `feed`).  std.pipe's `Zlib` / `Deflate` layers keep one per direction.
 * `zlib.ZlibReader.init(dyn io.Reader(&mut file), zlib.decoder(alloc)?)`
   is an `io.Reader` of the decompressed data and `zlib.ZlibWriter.init(dyn
   io.Writer(&mut file), deflate.Deflater.init(alloc, 6)?)` an `io.Writer`
@@ -947,7 +971,7 @@ before the last field (also a struct ending in `.Rest`) and a linear field are c
 into a run of whole bytes, from the most significant bit of the run's first byte (network bit order: DNS, WebSocket,
 IP, MQTT).  Decode reads each field's bits unsigned (a signed field is sign-extended; an enum value no variant has is
 `BadEnum`); encode writes them and rejects a value that does not fit with `OutOfRange` ("`Flags.opcode`: value 16
-does not fit in 4 bits").  A run that does not fill whole bytes is a compile error naming its last field and the
+is outside 0..15 (4 bits, at byte 2)").  A run that does not fill whole bytes is a compile error naming its last field and the
 reserved field to add.  A reserved gap is a field of its own (encode writes what it holds):
 
 ```
@@ -961,8 +985,12 @@ pub const Flags = struct {                  // DNS: QR opcode(4) AA TC RD RA Z(3
 
 **Conditional fields.**  `@wire.present_if("mask")` on a `?T` field: no presence byte; the field is there when the
 earlier field `mask` is nonzero (`true`, a nonzero integer or discriminant).  Encode writes the value when the flag
-is set (`None` there is `Missing`) and nothing when it is not (a `Some` is then not written, as for a field outside
-its `@wire.since` range).  The flag must be an earlier field of the same struct (a compile error says so):
+is set (`None` there is `Missing`, "`WsHead.key`: no value, but `mask` is set, so the field is present") and nothing
+when it is not: a `Some` there is `Unexpected` ("has a value, but `mask` is clear, so the field is absent"; a
+`@wire.since` / `@wire.until` field outside its versions is still dropped silently, since one struct serves every
+version).  The flag must be an earlier field of the same struct, or `"outer.flag"`: the field `flag` of an earlier
+struct field `outer` (a compile error says so; MQTT PUBLISH's `qos` lives in a fixed-header struct and the packet id
+is `@wire.present_if("header.qos") pub id: ?u16`, see tests/run/wire_bits.charmi `MqttPublish`):
 
 ```
 pub const WsHead = struct {                 // WebSocket: FIN RSV(3) opcode(4) MASK len(7), then the masking key
@@ -992,13 +1020,19 @@ first (`max`, `4 * max` scalars, `3 * max` UTF-16 units) and against the remaini
 bytes exceeds max 6 bytes" for the byte cap, "length 3 UTF-16 units exceeds max 2 UTF-16 units" for the count).  Encode checks the same limit and the prefix's
 own range (a 300-byte string under `prefix = .U8` is `TooLong`): an over-long string is an error, never truncated.
 
+**Text length prefix.**  `Protocol.prefix = .Decimal` (or `@wire.field(.Bytes, prefix = .Decimal)`) writes a length as
+ASCII digits and CRLF ("11\r\nhello world"): RESP's bulk strings, SMTP/HTTP-style counts.  `In.decimal` / `Out.decimal`
+read and write one number for a codec of your own; a non-digit is `Invalid`, a negative length `Negative`, a number that
+does not fit `OutOfRange`.
+
 **Errors.**  `Error` is an enum whose variants carry a `Fault` (`field()` the path such as `Login.name`, `offset`,
 `value`, `max`): `Truncated` (`value` the bytes still needed), `TooLong` (`value` the length, `max` the limit),
-`TooShort` (a frame under its `min`), `Negative`, `VarIntTooLong`, `BadUtf8`, `BadBool` (`value` the byte),
+`TooShort` (a frame under its `min`), `Negative`, `VarIntTooLong` (`max` the byte cap that was passed, 0 for not canonical or out of range: "varint is longer than its cap of 3 bytes"), `BadUtf8`, `BadBool` (`value` the byte),
 `BadEnum` (`value` the discriminant), `UnknownId` (`value` the packet id), `Invalid` (a custom codec's rejection,
-`value` what it says), `OutOfRange` (encode: a `@wire.bits` value that does not fit, `max` the bits), `TooDeep` (a
+`value` what it says), `OutOfRange` (a `@wire.bits` value on encode, or a `.Decimal` number on decode, that does not fit: `max` the bits, printed as the range -8..7 or 0..15), `TooDeep` (a
 recursive custom codec past its depth limit `max`), `Missing` (encode: a versioned or `present_if` field is `None`
-where the message has it), `TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `e.name()` is the
+where the message has it), `Unexpected` (encode: a `present_if` field has a value but its flag is clear),
+`TrailingBytes` (`value` the count), and `OutOfMemory` (encode only).  `e.name()` is the
 variant's name (`"TooLong"`) for logs and metrics.  `format` prints "`Login.name`: length 70000 bytes exceeds max
 1024 bytes (at byte 3)".  An `Error` holds no reference (the path is copied, at most `PATH_MAX` = 64 bytes), so `?` can carry it
 out of the function that owns the input or the `Out`.
@@ -1055,11 +1089,15 @@ pub const Position = struct {          // Minecraft: x 26 bits, z 26, y 12 in on
 A custom type is then used like a built-in: as a field, as `?Position`, `[4]Position`, or `.List` items.  The codec
 uses the primitives with a field name of `""` (or its own part name, `"count"`): std.wire puts the user's field path
 in front, so an error reads "`Spawn.at`: the input ends at byte 3 (8 more bytes needed)" or "`Inv.held.count`: ...".
-A value the codec rejects is `Err(invalid(offset, value))` ("`Spawn.dim`: invalid value 66 (at byte 17)"); the other
+A value the codec rejects is `Err(invalid(offset, value))` ("`Spawn.dim`: invalid value 66 (at byte 17)"), or
+`Err(invalid_because(offset, value, "not a-z 0-9 _ . - : /"))` with a reason (a literal, copied into the error, the first 32
+bytes of it: "`Spawn.dim`: invalid value 66: not a-z 0-9 _ . - : / (at byte 17)"); the other
 faults a codec reports have their own constructors: `too_long(offset, value, max)`, `negative(offset, value)`,
 `truncated(offset, needed)` and `too_deep(offset, max)` (a recursive codec passes its depth down and stops at a limit).
 `proto` is the protocol (comptime, so `proto.varint` works as a kind) and `cx` the run-time context: `cx.version`
-lets a codec change form by protocol version.  A view (`[]u8` of the input) can be kept in the result.
+lets a codec change form by protocol version.  A codec that does not use `cx` names its methods `wire_read(comptime
+proto: Protocol, r: &mut In, data: []u8)` and `wire_write(self: &Self, comptime proto: Protocol, out: &mut Out)`
+instead (the same as `wire_decode` / `wire_encode` without the `cx` parameter; if a type has both forms, `wire_decode` / `wire_encode` win).  A view (`[]u8` of the input) can be kept in the result.
 tests/run/wire_custom.charmi has Position, Identifier (a validated charset), Slot (the id only when the count is
 positive), BitSet (a view of its words), a chat component that is a string before version 765 and NBT bytes after.
 
@@ -1069,8 +1107,9 @@ of the protocol's kind), decodes the packet with that id from the rest of `data`
 `TrailingBytes`) and returns `E`'s variant; `encode_packet(proto, P, &p, &mut out, cx)` writes the id and the fields,
 for a packet struct or a dispatch enum value.  Two packets of one enum with the same id are a compile error naming
 both.  `dispatch` decodes every packet of its enum, so an enum holding an encode-only packet (one with a `.List`
-field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`; a protocol that knows and ignores some packets lists them for
-`dispatch_skipping(proto, E, data, cx, &SKIP) Error!?E`, which gives `None` for those ids (their fields unread):
+field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`; a protocol that knows and ignores some packets lists them on the enum with
+`@wire.skip(&[0x01, 0x04])` (a list-valued annotation is written `&[..]`); `dispatch_skipping(proto, E, data, cx) Error!?E`
+gives `None` for those ids (their fields unread), `wire.skipped(E)` is the list and `wire.is_skipped(E, id)` asks one:
 
 ```
 @wire.packet(0x00)
@@ -1084,11 +1123,10 @@ pub const Hello = struct {
 @wire.since(4)                                          // the packet exists from version 4 on
 pub const Cookie = struct { @wire.field(.Bytes, max = 8) pub data: []u8 }
 
+@wire.skip(&[0x01, 0x04])                               // known, ignored
 pub const ServerIn = enum { Hello(Hello), Cookie(Cookie) }
 
-const SKIP: [2]i32 = [0x01, 0x04]                      // known, ignored
-
-match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version), &SKIP)? {
+match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version))? {
     Some(ServerIn.Hello(h)) => greet(h.name, h.level ?? 0),
     Some(ServerIn.Cookie(c)) => store(c.data),
     None => {},                                         // a skipped id; any other unknown id is `UnknownId`
@@ -1101,6 +1139,13 @@ one).  A versioned field must be `?T`: outside its range it decodes as `None` an
 `None` is `Missing`.  `@wire.since(a)` is "version >= a", `@wire.until(b)` "version < b".  A packet's own `@wire.since` / `@wire.until`
 makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
 packet; a version table is slice 11y's translation layer).
+
+**State a codec keeps while encoding** (D-3301): `Ctx` carries the version only; the state of a codec that points back at
+what it already wrote lives in the `Out`.  `out.remember(key, at)` notes that the bytes `key` were written at offset
+`at`, `out.recall(key)` gives the earliest such offset or `None`; `clear` and `truncate` drop what they cut off.  DNS
+name compression (RFC 1035 4.1.4) is then the custom `Name.wire_encode`: it recalls the lower-cased label suffixes of
+the name, writes a pointer to the longest one found, and remembers the suffixes it wrote (examples/dns `name.charmi`;
+tests/run/wire_backref.charmi), so `encode(DNS, Record, ..)` compresses without a compressor value passed around.
 
 **Framing.**  `Framing { prefix, max_bytes, min, max }` says how a stream is cut into messages: a length prefix
 (`max_bytes`: a cap on a varint prefix, `Some(3)` for Minecraft, else `None`; `Some(0)` is no cap), then that many bytes, at least `min`
@@ -1131,17 +1176,18 @@ as its largest frame.  (`std.pipe` owns the buffer for you: "Stream pipelines" b
 
 The same `mark` / `prefix_from` pair, or a `.Sub` field, covers a length-delimited part inside a message (MQTT's
 remaining length, protobuf's embedded messages).  A field present only when an earlier field of the same struct is
-nonzero is `@wire.present_if` (above); a flag in an outer struct (MQTT's `qos` in the fixed header, the packet id in
-the body) is copied into the inner one or read by a custom codec.
+nonzero is `@wire.present_if` (above), and `"header.qos"` reaches into an earlier struct field (MQTT's `qos` in the
+fixed header, the packet id in the body).
 
 **Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
-text parser, Content-Length and chunked bodies, keep-alive: what std.wire does not cover), `examples/websocket` (the
-frame header's bit fields and three length forms as one custom codec, masking, a protocol switch from HTTP),
+head parser and chunked-body decoder over messages cut by `pipe.Http`, keep-alive), `examples/websocket` (`pipe.Http`
+cuts the Upgrade request, `upgrade_to` hands the stream to a `pipe.WebSocket` stack, the frame header's bit fields and
+three length forms are one custom codec, masking),
 `examples/protobuf` (wire format runtime, code generator, and demo on std.wire: varint kinds, ZigZag, little-endian fixed widths, length-delimited fields, unknown-field preservation), and
 `examples/minecraft`.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
 
-**Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` shows what a `Framing` cannot cut (a length inside the header) and keeps its own buffer.
+**Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
 
 ## Stream pipelines: `std.pipe` (phase 11y)
 
@@ -1246,6 +1292,12 @@ const Rec  = pipe.Stack(struct { pub rec: pipe.Delimited("\0", 4096) })       //
 const Udp  = pipe.Stack(struct { pub dg: pipe.Datagrams(1200), pub codec: pipe.Codec(P) })
 ```
 
+`Http(max)` cuts HTTP/1.1 messages, request or response (RFC 9112): the header block through the blank line, then a
+`Content-Length` body or a `Transfer-Encoding: chunked` one through the last chunk and trailers; chunk sizes and the
+declared length are checked against `max` as they arrive, a lone LF or CR in the head, a bad length, `Transfer-Encoding`
+next to `Content-Length` or a coding other than `chunked` is `Malformed`, and each line of a chunked body is parsed once
+however the bytes arrive.  `WebSocket(max)` also refuses a header RFC 6455 forbids (a length not in its shortest form, a
+fragmented or long control frame) before the payload.  Parsing the cut message stays with the caller.
 `Lines(max)` and `Delimited(delim, max)` end a frame at the terminator (a `\r` before a `\n` is not part of a
 line), refuse a frame over `max` before it is buffered whole (`Error.Layer`, `TooLarge`), and refuse to write a body that
 contains the terminator (`Reject.Delimiter`: the reader would cut it in two).  `Datagrams(max)` is for a transport that
@@ -1268,8 +1320,10 @@ pub const Mqtt = struct {                              // MQTT: a type byte, a v
 
     // `data` is everything not yet cut; `limit` the frame size cap (FRAMING.max, or what limit_reads lowered it to);
     // `skip` how many bytes of `data` an earlier call already scanned without finding a frame (resume there: a slow
-    // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at).
-    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) pipe.Reject!?pipe.Found {
+    // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at); `resume` is two words
+    // the framer keeps for the frame it has not finished (`pipe.Http` remembers how far into a chunked body it parsed;
+    // zeroed when a frame is cut; ignore it when `skip` is enough).
+    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64, resume: &mut pipe.Resume) pipe.Reject!?pipe.Found {
         if data.len < 2 { return Ok(None) }                // None: not enough bytes yet
         var len: usize = 0
         // ... decode the varint at data[1..] into `len`, return Ok(None) if it is cut ...
@@ -1724,8 +1778,9 @@ bindgen'd libraries).  `--c-malloc` chooses what serves them:
   `malloc_iterate` (-1), `malloc_disable` / `malloc_enable` (hold / release the lock) and
   Scudo's `malloc_set_*` (no-ops) -- so the linker never takes Scudo (a static hello is
   75 KB instead of 785 KB).  The blocks come from std.heap.cmalloc: std's correctness
-  allocator, the Gpa (16 B..32 KiB classes in slabs, larger or over-aligned blocks mapped
-  alone with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
+  allocator, the Gpa (16 B..256 KiB classes in slabs, an empty slab given back unless it is
+  its heap's one kept empty slab of the class; larger or over-aligned blocks mapped alone
+  with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
   poisoned) over its own zero-initialised state, so C blocks are counted apart
   (`env.c_alloc_stats()`) and a bad C pointer cannot reach Charmi's heap.  It is a
   debugging mode (D-523): Scudo stays the default.  Without `--leak-check`, Charmi's own
@@ -1748,7 +1803,7 @@ What the functions do (as Scudo, except where marked):
 | `valloc(n)` / `pvalloc(n)` | page-aligned (`pvalloc` rounds up to whole pages) |
 | `malloc_usable_size(p)` | the size asked (0 for NULL) |
 | `free(NULL)` | nothing |
-| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read) |
+| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read; a block whose slab was given back to the OS faults, D-2901) |
 
 **Threads.** Every call takes the lock of one of 16 heaps (a thread's own, chosen round
 robin at its first call; a block is freed into the heap it came from; a waiter parks
@@ -1756,14 +1811,13 @@ through std.sys's parking lot, `pthread_mutex` / `pthread_cond`, which allocate
 nothing), so calls from any thread -- C's own, OpenSSL's, LLVM-libc's TSS destructors
 at thread exit -- are safe, and the first call from any thread at any time works (no
 set-up).  An exported entry needs at most 7.7 KB of stack (the compiler's bound).
-Under contention it is still slower than Scudo's per-thread caches: 0.8 s against
-0.07 s on the 8-thread mixed stress test (2.8 s with 7g's single lock; D-522,
-docs/backlog.md), mostly the mappings of blocks above 32 KiB.  **Not
-async-signal-safe**: a signal handler that calls `malloc` while the interrupted code
-holds the lock deadlocks (true of `malloc` in every C library).  **fork**: no atfork
-handler; a child of a multi-threaded process that calls `malloc` before `exec` can
-deadlock (call `malloc_disable()` before and `malloc_enable()` after the `fork`, in
-both processes).
+On the 8-thread mixed stress test it is about Scudo's speed since wave 21 (D-2900: the
+classes up to 256 KiB cut its system calls from 12,832 to 225 at 20,000 rounds; it
+was 0.8 s against 0.07 s, 2.8 s with 7g's single lock).  **Not async-signal-safe**: a
+signal handler that calls `malloc` while the interrupted code holds the lock deadlocks
+(true of `malloc` in every C library).  **fork**: atfork handlers (registered at the
+first allocation) take every lock before a `fork` and release them in both processes,
+so a child of a multi-threaded process can call `malloc` before `exec` (D-2905).
 
 **Leaks.** `--leak-check` checks the process allocator (then the correctness allocator) only; `--leak-check=all` (`[build]
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)

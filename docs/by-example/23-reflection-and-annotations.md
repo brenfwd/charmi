@@ -18,7 +18,7 @@ const User = struct {
     pub admin: bool,
 }
 
-const Color = enum { Red, Green, Blue }
+const Color = enum { Red, @label(name = "verdant") Green, Blue }  // a variant takes annotations too
 
 // The variant named `word`: `build_variant(v)` is the variant whose row is `v` (`build_variant(v, x)` with a payload).
 fn color_named(word: []u8) ?Color {
@@ -51,7 +51,10 @@ pub fn main(env: Env) !void {
     let u = User { id: 7, name: "ada", password: "hunter2", admin: true }
     show(User, &u, &mut out)?
     io.print(&mut out, "Color:")?
-    comptime for v in Color.variants { io.print(&mut out, " {}", v.name)? }
+    comptime for v in Color.variants {
+        const word = comptime { match v.annotation(label) { Some(l) => l.name ?? v.name, None => v.name } }
+        io.print(&mut out, " {}", word)?
+    }
     io.println(&mut out, "")?
     let c = Color.Green
     io.println(&mut out, "{} is variant {}", meta.tag_name(Color, &c), c as u8)?
@@ -75,7 +78,7 @@ User (4 fields, 40 bytes):
   name: ada
   password: ***
   admin: true
-Color: Red Green Blue
+Color: Red verdant Blue
 Green is variant 1
 "Blue" names Color.Blue
 u16: 16 bits, max 65535; User has `admin`: true
@@ -84,14 +87,15 @@ free
 
 - An annotation is a plain struct. `@label(name = "user id")` is checked like the literal
   `label { name: "user id" }`; a left-out `?T` field is `None` and a `bool` is `false`.
-- Read one with `f.annotation(label)` on a field row, or `annotation.of_field(T, "name", label)` from
+- Read one with `f.annotation(label)` on a field row (`v.annotation(label)` on a variant row), or `annotation.of_field(T, "name", label)` from
   `std.meta.annotation`.
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
   `@cli.arg(..)` (see [Command-line arguments](31-command-line.md)).
 - `@field(x, "name")` reads a field by a comptime name.
 - `build(P, fn (comptime f) { .. })` builds a struct field by field, and `build_variant(v, ..)` (both in
   `std.meta.build`) builds the variant of a `variants` row: the generic code needs no macro.
-- Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`), `variants` (`name`, `payload`), `decls`.
+- Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`, `owner`, `is_pub`, `annotation(A)`), `variants` (`name`,
+  `tag`, `payload`, `has_payload`, `owner`, `annotation(A)`), `decls`.
 - `fields` lists only the fields visible where it is written; `T.private_fields` counts the rest, so generic code
   that must see the whole value checks `T.private_fields == 0` (structs and tuples only: test `T.kind_of` first).
 - A method or constant named like a member wins: `Channel(u32).send` is the channel's method, not the `bool`

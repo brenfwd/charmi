@@ -2,10 +2,11 @@
 minecraft-data extract (tests/minecraft/data): every packet ID in
 mc/proto/ids.charmi and every row of docs/minecraft-protocol.md's packet
 table, the protocol version, block states, items, entity types and
-registries in mc/version.charmi and mc/data/registries.json, and the rule
+registries in mc/version.charmi and the generated mc/registries.charmi, and the rule
 that version numbers and names live in those files only.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -25,7 +26,19 @@ def load(name):
 
 
 PROTO = load("protocol-1.21.1.json")
-REGISTRIES = os.path.join(SRC, "mc", "data", "registries.json")
+REGISTRIES = os.path.join(SRC, "mc", "registries.charmi")
+GEN_DATA = os.path.join(ROOT, "examples", "minecraft", "scripts", "gen_data.py")
+
+
+GENERATED_OR_VERSION = (os.path.join("mc", "version.charmi"), os.path.join("mc", "registries.charmi"),
+                        os.path.join("mc", "blocks.charmi"))
+
+
+def gen_data():
+    spec = importlib.util.spec_from_file_location("gen_data", GEN_DATA)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def table(state, direction):
@@ -108,8 +121,8 @@ SKIPPED = set()
 def _skipped():
     with open(os.path.join(SRC, "mc", "proto", "packets", "play.charmi"), encoding="utf-8") as f:
         text = f.read()
-    block = text[text.index("pub const SKIP"):]
-    block = block[:block.index("]\n")]
+    block = text[text.index("@wire.skip("):]
+    block = block[:block.index("]")]
     consts = re.findall(r"ids\.(\w+)", block)
     with open(IDS, encoding="utf-8") as f:
         ids = f.read()
@@ -148,17 +161,22 @@ class TablesTest(unittest.TestCase):
                 self.assertEqual(int(state), b["defaultState"], name)
             else:
                 self.assertEqual(int(state), b["defaultState"])  # axis=y
-        # the table repeats the constants with the block IDs, and the
-        # namespaced names the world files use (6.1c, decisions D-420)
-        infos = re.findall(r'BlockInfo \{\s*name: "(\w+)",\s*id: (\d+),\s*state: \w+,\s*ident: "([\w:]+)",?\s*\}',
-                           text)
-        self.assertEqual(len(infos), 11)
-        for name, bid, ident in infos:
-            self.assertEqual(int(bid), by_name[name]["id"], name)
-            self.assertEqual(ident, "minecraft:" + name)
-        # the one property of the two states that have properties
-        props = re.findall(r'BlockProp \{ state: STATE_(\w+), key: "(\w+)", value: "(\w+)" \}', text)
-        self.assertEqual(sorted(props), [("GRASS_BLOCK", "snowy", "false"), ("OAK_LOG", "axis", "y")])
+        # the full block-state extract the world files' palette reads
+        # (mc.blocks, decisions D-2910) agrees with the trimmed one
+        full = {b["name"]: b for b in load("blockstates-1.21.1.json")["blocks"]}
+        self.assertEqual(max(b["maxStateId"] for b in full.values()) + 1, 26684)
+        for name, b in by_name.items():
+            for key in ("id", "minStateId", "maxStateId", "defaultState"):
+                self.assertEqual(full[name][key], b[key], f"{name} {key}")
+
+    def test_generated_tables(self):
+        # mc/registries.charmi and mc/blocks.charmi are what the script
+        # writes from the extracts
+        gen = gen_data()
+        for out, extract, render in gen.TABLES:
+            with open(os.path.join(SRC, "mc", out), encoding="utf-8") as f:
+                self.assertEqual(f.read(), render(load(extract)),
+                                 f"mc/{out} is stale: run examples/minecraft/scripts/gen_data.py")
 
     def test_items_and_item_to_block(self):
         data = load("items-1.21.1.json")
@@ -184,11 +202,9 @@ class TablesTest(unittest.TestCase):
     def test_registries(self):
         want = load("registries-1.21.1.json")["registries"]
         with open(REGISTRIES, encoding="utf-8") as f:
-            got = json.load(f)
-        got.pop("_source")
-        self.assertEqual(list(got), [r["id"] for r in want])
-        for r in want:
-            self.assertEqual(got[r["id"]], r["entries"], r["id"])
+            got = f.read()
+        ids = re.findall(r'Registry \{ id: "([^"]+)", first: \d+, count: (\d+) \}', got)
+        self.assertEqual([(r["id"], str(len(r["entries"]))) for r in want], ids)
         sizes = {r["id"].split(":")[1]: len(r["entries"]) for r in want}
         self.assertEqual(sizes, {"worldgen/biome": 64, "chat_type": 7, "trim_pattern": 18, "trim_material": 10,
                                  "wolf_variant": 9, "painting_variant": 50, "dimension_type": 4, "damage_type": 47,
@@ -221,7 +237,7 @@ class VersionNumbersTest(unittest.TestCase):
                 for i, line in enumerate(code_lines(path), 1):
                     if rel != os.path.join("mc", "proto", "ids.charmi"):
                         self.assertNotRegex(line, r"@wire\.packet\(\s*[-0-9]", f"{rel}:{i}: an ID outside ids.charmi")
-                    if rel != os.path.join("mc", "version.charmi"):
+                    if rel not in GENERATED_OR_VERSION:
                         self.assertNotRegex(line, r"\b(767|3955|26684|1333)\b",
                                             f"{rel}:{i}: a version number outside version.charmi")
                         self.assertNotRegex(line, r"pub const (STATE|ITEM|ENTITY)_\w+: \w+ = \d",
@@ -229,14 +245,14 @@ class VersionNumbersTest(unittest.TestCase):
 
     def test_names_live_in_version_charmi(self):
         # registry, pack and feature names (string literals) only in
-        # version.charmi and data/registries.json
+        # version.charmi and the generated registries.charmi
         for dirpath, _, filenames in os.walk(SRC):
             for name in filenames:
                 if not name.endswith(".charmi"):
                     continue
                 path = os.path.join(dirpath, name)
                 rel = os.path.relpath(path, SRC)
-                if rel == os.path.join("mc", "version.charmi"):
+                if rel in GENERATED_OR_VERSION:
                     continue
                 with open(path, encoding="utf-8") as f:
                     for i, line in enumerate(f, 1):

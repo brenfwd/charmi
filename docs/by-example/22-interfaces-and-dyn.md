@@ -40,7 +40,7 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let sq = Square { side: 3 }
     let r = Rect { w: 2, h: 5 }
-    io.println(&mut out, "total of squares: {}", total(Square, &[sq, Square { side: 1 }]))?
+    io.println(&mut out, "total of squares: {}", total(&[sq, Square { side: 1 }]))?
     show(&mut out, dyn Shape(&sq))?
     show(&mut out, dyn Shape(&r))?
     let shapes: [2]dyn &Shape = [dyn Shape(&sq), dyn Shape(&r)]  // mixed types in one array
@@ -66,7 +66,8 @@ Rect satisfies Shape: true
   a `dyn Shape` and can call `&mut Self` methods too.
 - A default method is called through the interface: `Shape.describe(&sq)`. `sq.describe()` is an error, because
   `Square` itself has no `describe`.
-- `total(Square, &[..])` passes the type explicitly, then a slice of an array literal.
+- `total(&[..])` leaves `T` out: it is the element type of the argument for `xs: []T`, and must satisfy `Shape`.
+  `total(Square, &[..])` passes it explicitly; a call gives all such type arguments or none.
 - `T.satisfies(I)` asks at compile time.
 
 Previous: [Collections](21-collections.md) | [Index](README.md) | Next: [Reflection and annotations](23-reflection-and-annotations.md)

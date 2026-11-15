@@ -1,0 +1,157 @@
+// mc.world.palette: every block state of the release by its block's name
+// and properties, as the world files' palettes write them
+// (`{Name: "minecraft:oak_stairs", Properties: {facing: "east", ..}}`),
+// over the generated tables of mc.blocks (decisions D-2910).  A state is
+// `first + sum(index_k * stride_k)` over its block's properties in order,
+// where `stride_k` is the product of the value counts of the properties
+// after k (the last varies fastest).
+//
+// The tables' indices into one another (`BY_NAME`, `PROPS`, `KINDS`,
+// `VALUES`) are in range by construction (tests/minecraft/test_data.py
+// checks the file is what the generator writes); their lookups still go
+// through `get`, so a broken table is "no such block", never a panic.
+package mc.world
+
+import mc.blocks
+import mc.blocks.Block
+import mc.blocks.Prop
+import std.testing
+
+/// The block whose states hold `state` (None past the release's last state).
+pub fn block_of(state: u16) ?Block {
+    if (state as u32) >= blocks.STATE_COUNT { return None }
+    // the last block whose first state is at most `state` (BLOCKS[0].first is 0)
+    var lo: usize = 0
+    var hi: usize = blocks.BLOCK_COUNT
+    while hi -% lo > 1 {
+        let mid = lo +% (hi -% lo) / 2
+        let b = blocks.BLOCKS.get(mid) ?? return None
+        if b.first <= state { lo = mid } else { hi = mid }
+    }
+    let b = blocks.BLOCKS.get(lo) ?? return None
+    Some(*b)
+}
+
+/// The block named `name` (namespaced: `minecraft:stone`).
+pub fn named(name: []u8) ?Block {
+    var lo: usize = 0
+    var hi: usize = blocks.BLOCK_COUNT
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        let at = blocks.BY_NAME.get(mid) ?? return None
+        let b = blocks.BLOCKS.get(*at as usize) ?? return None
+        if b.name == name { return Some(*b) }
+        if b.name < name { lo = mid +% 1 } else { hi = mid }
+    }
+    None
+}
+
+/// Property `k` of `b` (None for `k >= b.count`).
+pub fn prop(b: Block, k: usize) ?Prop {
+    if k >= (b.count as usize) { return None }
+    let kind = blocks.PROPS.get((b.props as usize) +% k) ?? return None
+    let p = blocks.KINDS.get(*kind as usize) ?? return None
+    Some(*p)
+}
+
+// The product of the value counts of `b`'s properties after `k`.
+fn stride(b: Block, k: usize) u32 {
+    var s: u32 = 1
+    var j = k +% 1
+    while j < (b.count as usize) {
+        if prop(b, j) is Some(p) { s = s *% (p.count as u32) }
+        j = j +% 1
+    }
+    s
+}
+
+/// The value of property `k` in `state`, a state of `b`.
+pub fn value_of(b: Block, state: u16, k: usize) ?[]u8 {
+    let p = prop(b, k) ?? return None
+    let s = stride(b, k)
+    if state < b.first or p.count == 0 or s == 0 { return None }
+    let i = (((state -% b.first) as u32) / s) % (p.count as u32)
+    let v = blocks.VALUES.get((p.values as usize) +% (i as usize)) ?? return None
+    Some(*v)
+}
+
+// The index of the value named `v` of `p`.
+fn value_index(p: Prop, v: []u8) ?u32 {
+    var i: u32 = 0
+    while i < (p.count as u32) {
+        let name = blocks.VALUES.get((p.values as usize) +% (i as usize)) ?? return None
+        if *name == v { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+/// The state of `b` whose property values `lookup(name)` gives; a property
+/// it does not give keeps the default state's value (as vanilla reads a
+/// palette); None for a value the property does not have.
+pub fn state_of(b: Block, comptime F: type, lookup: F) ?u16 {
+    var call = lookup
+    var state: u32 = b.first as u32
+    for k in 0usize..(b.count as usize) {
+        let p = prop(b, k) ?? return None
+        let s = stride(b, k)
+        if p.count == 0 or s == 0 { return None }
+        let i = match call(p.name) {
+            Some(v) => value_index(p, v) ?? return None,
+            None => (((b.default -% b.first) as u32) / s) % (p.count as u32),
+        }
+        state = state +% i *% s
+    }
+    u16.try_from(state)
+}
+
+// -- tests ----------------------------------------------------------------------
+
+fn no_props(name: []u8) ?[]u8 {
+    let _ = name
+    None
+}
+
+test "states by name and properties, and back" {
+    let stairs = named("minecraft:oak_stairs") ?? return Err(error.Missing)
+    testing.expect(stairs.first == 2874 and stairs.default == 2885 and stairs.count == 4)?
+    // the default state, with every property left out
+    testing.expect((state_of(stairs, no_props) ?? 0) == 2885)?
+    // facing=east (index 3), half=bottom, shape=straight, waterlogged=false
+    let east = state_of(stairs, fn (k: []u8) ?[]u8 {
+        if k == "facing" { Some("east") } else { None }
+    })
+    testing.expect((east ?? 0) == 2874 + 3 * 20 + 10 + 1)?
+    let b = block_of(2874 + 3 * 20 + 10 + 1) ?? return Err(error.Missing)
+    testing.expect(b.name == "minecraft:oak_stairs")?
+    testing.expect((value_of(b, 2874 + 3 * 20 + 10 + 1, 0) ?? "") == "east")?
+    testing.expect((value_of(b, 2874 + 3 * 20 + 10 + 1, 3) ?? "") == "false")?
+    // the first and the last state, an unknown name and value
+    testing.expect((block_of(0) ?? stairs).name == "minecraft:air")?
+    testing.expect(block_of((blocks.STATE_COUNT -% 1).truncate(u16)) is Some(_))?
+    testing.expect(block_of(blocks.STATE_COUNT.truncate(u16)) is None)?
+    testing.expect(named("minecraft:nothing") is None)?
+    let bad = state_of(stairs, fn (k: []u8) ?[]u8 { if k == "facing" { Some("up") } else { None } })
+    testing.expect(bad is None)?
+}
+
+test "every block: found by name, its states end where the next block's begin" {
+    var next_first: u32 = blocks.STATE_COUNT
+    var i = blocks.BLOCK_COUNT
+    while i > 0 {
+        i -= 1
+        let b = *(blocks.BLOCKS.get(i) ?? return Err(error.Missing))
+        testing.expect((named(b.name) ?? return Err(error.Missing)).first == b.first)?
+        testing.expect((state_of(b, no_props) ?? 0) == b.default)?
+        // the product of the value counts is the number of states
+        var states: u32 = 1
+        for k in 0usize..(b.count as usize) {
+            states = states *% ((prop(b, k) ?? return Err(error.Missing)).count as u32)
+        }
+        testing.expect((b.first as u32) +% states == next_first)?
+        // the block's last state is its own
+        let last = ((b.first as u32) +% states -% 1).truncate(u16)
+        testing.expect((block_of(last) ?? return Err(error.Missing)).first == b.first)?
+        next_first = b.first as u32
+    }
+}

@@ -1,0 +1,166 @@
+// `fiber.select` (decisions D-2950): a fiber waits on a socket and an
+// `Inbox` at once, in each order of readiness.  Off the fibers it looks
+// once (`WouldBlock`, then `Readable`).  On a fiber, with the steps
+// sequenced by a stage counter (no sleeps): a value and data both waiting
+// (the inbox wins), data alone, a value sent while it is parked, data
+// written while it is parked, a wake-up for another fiber's inbox (it stays
+// parked), a value after an I/O wake-up (it rejoins the inbox waiters),
+// and the inbox sealed.  Trace digits: a value, 7 for `Readable`, 9 for
+// `Closed`, 5 for the other fiber's receive.
+// expect-output:
+// off the fibers: WouldBlock, then Readable
+// trace 17375769
+// bytes read 6
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Inbox
+import std.fiber.InboxReceiver
+import std.fiber.InboxSender
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.fiber.Selected
+import std.io
+import std.io.IoError
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+import std.sync.Atomic
+import std.time
+
+fn pair(env: &Env) !(Conn, TcpStream) {
+    let tl = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    defer l.close()
+    let addr = l.local_addr()?
+    let peer = TcpStream.connect(env.net(), addr)?
+    errdefer peer.close()
+    let c = l.accept()?
+    Ok((c, peer))
+}
+
+// Appends the digit `k` to the trace.
+fn note(log: &Atomic(u64), k: u64) void {
+    let _ = log.store(log.load(.Relaxed) *% 10 +% k, .Relaxed)
+}
+
+fn off_fiber_name(r: IoError!Selected(u32)) []u8 {
+    match r {
+        Ok(.Readable) => "Readable",
+        Ok(_) => "a value",
+        Err(IoError.WouldBlock) => "WouldBlock",
+        Err(_) => "an error",
+    }
+}
+
+// Seven selects, each after setting `stage` to its number; the bytes read.
+fn selector(
+    c: &mut Conn,
+    rx: &mut InboxReceiver(u32),
+    stage: &Atomic(u32),
+    log: &Atomic(u64),
+) usize {
+    var buf: [8]u8 = [0u8] ** 8
+    var bytes: usize = 0
+    var i: u32 = 1
+    while i <= 7 {
+        stage.store(i, .Relaxed)
+        match fiber.select(Conn, c, u32, rx) {
+            Ok(.Message(v)) => note(log, v as u64),
+            Ok(.Readable) => {
+                note(log, 7)
+                if c.read(&mut buf) is Ok(n) { bytes = bytes +% n }
+            },
+            Ok(.Closed) => note(log, 9),
+            Err(_) => note(log, 0),
+        }
+        i += 1
+    }
+    bytes
+}
+
+// Acts once the selector is parked in select number `k`.
+fn at_stage(stage: &Atomic(u32), k: u32) void {
+    while stage.load(.Relaxed) < k { fiber.yield_now() }
+}
+
+fn driver(
+    p: &mut TcpStream,
+    tx: InboxSender(u32),
+    other: InboxSender(u32),
+    stage: &Atomic(u32),
+    log: &Atomic(u64),
+) void {
+    at_stage(stage, 3)
+    let _ = tx.try_send(3)
+    at_stage(stage, 4)
+    let _ = p.write_all("cd")
+    at_stage(stage, 5)
+    // Another fiber's inbox wakes every inbox waiter; the selector parks again.
+    let _ = other.try_send(5)
+    while log.load(.Relaxed) % 10 != 5 { fiber.yield_now() }
+    let _ = p.write_all("ef")
+    at_stage(stage, 6)
+    let _ = tx.try_send(6)
+    at_stage(stage, 7)
+    tx.seal()
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let (conn, peer) = pair(env)?
+    var c = conn
+    defer c.close()
+    var p = peer
+    defer p.close()
+    var ib = Inbox(u32).init(env.allocator(), 4)?
+    defer ib.deinit()
+    var ob = Inbox(u32).init(env.allocator(), 4)?
+    defer ob.deinit()
+    var rx = ib.receiver() ?? return Err(error.NoReceiver)
+    defer rx.close()
+
+    let first = off_fiber_name(fiber.select(Conn, &c, u32, &mut rx))
+    p.write_all("ab")?
+    let second = off_fiber_name(fiber.select(Conn, &c, u32, &mut rx))
+    let tx = ib.sender()
+    let _ = tx.try_send(1)
+
+    let stage = Atomic(u32).init(0)
+    defer stage.deinit()
+    let log = Atomic(u64).init(0)
+    defer log.deinit()
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    defer s.close()
+    let other = ob.sender()
+    let orx = ob.receiver() ?? return Err(error.NoReceiver)
+    let r = s.spawn(65536, fn |orx, &log| () void {
+        var x = orx
+        if x.recv() is Ok(v) { note(&log, v as u64) }
+        x.close()
+    })
+    let sel = s.spawn(65536, fn |&mut c, &mut rx, &stage, &log| () usize {
+        selector(&mut c, &mut rx, &stage, &log)
+    })
+    let d = s.spawn(65536, fn |&mut p, tx, other, &stage, &log| () void {
+        driver(&mut p, tx, other, &stage, &log)
+    })
+    match r { Ok(h) => h.join(), Err((_, f)) => f() }
+    let bytes = match sel { Ok(h) => h.join(), Err((_, var f)) => f() }
+    match d { Ok(h) => h.join(), Err((_, var f)) => f() }
+    fmt("off the fibers: {}, then {}\n", first, second).write_to(w)?
+    fmt("trace {}\n", log.load(.Relaxed)).write_to(w)?
+    fmt("bytes read {}\n", bytes).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

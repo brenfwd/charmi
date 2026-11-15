@@ -150,7 +150,15 @@ def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = 
     return lanes[lo - 1]
 
 
+QUEUE_COMMANDS = ("add", "run", "list", "rm")
+
+
 def main(argv: list[str]) -> int:
+    rest = [a for i, a in enumerate(argv) if not (a == "--root" or (i and argv[i - 1] == "--root"))]
+    if rest and rest[0] in QUEUE_COMMANDS:  # the continuous queue: ./x queue add | run | list | rm
+        sys.path.insert(0, COORD_DIR)
+        import queue_runner
+        return queue_runner.main(rest)
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default="", help="worktree root (must be clean)")
     ap.add_argument("--target", default="origin/master", help="target base ref (default: origin/master)")

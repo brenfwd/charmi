@@ -126,6 +126,11 @@ class MapTests(unittest.TestCase):
         for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/chain.txt", "tests/run_tests.py",
                   "charmc/src/driver.charmi", "charmc/src/backend.charmi", "charmc/src/ct/eval.charmi"):
             self.assertEqual(affected.needs_full([p]), [p])
+        # developer tooling with its own unit tests does not force the full gate; the gate's own scripts do
+        self.assertEqual(affected.needs_full(["tools/xcli/nav.py", "tools/coord/queue_runner.py", "tools/lint.py",
+                                              "tools/coord/merge_queue.py"]), [])
+        self.assertEqual(affected.needs_full(["tools/coord/gate.sh", "tools/preflight.py"]),
+                         ["tools/coord/gate.sh", "tools/preflight.py"])
         r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--gate", "std/a.charmi",
                             "charmc/src/staticlink.charmi"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.strip(), "full")
