@@ -3400,7 +3400,7 @@ pub fn libcrypto_names(env: &Env, arch: []u8, libc: []u8, out: &mut staticlink.S
 
 /// `[build] link_args` (plus any `[targets."TRIPLE"].link_args`) of the program's
 /// charmi.toml and its dependencies', then the `--link-arg` flags (D-337, D-424), as NUL words.
-pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+pub fn link_args_of(res: &Result, opts: &Options, ds: &mut Diagnostics, out: &mut List(u8)) Abort!void {
     package_link_args_for(res, opts.target, ds, out)?
     for a in opts.link_args { word(out, a)? }
     Ok()
@@ -3408,15 +3408,39 @@ pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut Li
 
 /// The link arguments charmi.toml files give: the root's, then the
 /// dependencies' (a self-contained `-L` / `-l` / `-Wl,` flag once).
-pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+pub fn package_link_args_of(res: &Result, ds: &mut Diagnostics, out: &mut List(u8)) Abort!void {
     package_link_args_for(res, None, ds, out)
+}
+
+/// D004 for a dependency's `[build] link_args` entry `arg` that the policy
+/// (`project.dependency_link_arg_allowed`, D-3001) refuses.
+fn refuse_dependency_link_arg(ds: &mut Diagnostics, m: &project.Manifest, arg: Text) Abort!void {
+    var name = List(u8).init(ds.alloc())
+    defer name.deinit()
+    put(&mut name, ds.get_text(m.name ?? diagnostics.EMPTY))?
+    var flag = List(u8).init(ds.alloc())
+    defer flag.deinit()
+    put(&mut flag, ds.get_text(arg))?
+    let mk = ds.mark()
+    ds.push("dependency `")?
+    ds.push(name.as_slice())?
+    ds.push("` passes the linker `")?
+    ds.push(flag.as_slice())?
+    ds.push("`, which a dependency's `[build] link_args` may not")?
+    let msg = ds.since(mk)
+    let id = ds.error("D004", msg, None, diagnostics.EMPTY)?
+    let h = ds.text(
+        "a dependency may pass `-lNAME`, `-LDIR`, `-Wl,-rpath,DIR` and `-Wl,` `--as-needed`, `--no-as-needed`, `--start-group`, `--end-group`, `--push-state`, `--pop-state`, `-Bstatic`, `-Bdynamic`, `-z,now`, `-z,relro`, `-z,noexecstack`; put any other flag in your own `[build] link_args` or pass `--link-arg`",
+    )?
+    ds.set_help(id, h)
+    Err(Abort.CompileError)
 }
 
 /// Same as `package_link_args_of`, also applying `[targets."TRIPLE"]` overrides.
 pub fn package_link_args_for(
     res: &Result,
     target_triple: ?[]u8,
-    ds: &Diagnostics,
+    ds: &mut Diagnostics,
     out: &mut List(u8),
 ) Abort!void {
     if res.pkg_link_cached { return put(out, res.pkg_link_args.as_slice()) }
@@ -3439,6 +3463,9 @@ pub fn package_link_args_for(
         let m = sp.manifests.get(mi as usize) ?? continue
         for t in m.link_args.as_slice() {
             let a = ds.get_text(t)
+            if not project.dependency_link_arg_allowed(a) {
+                return refuse_dependency_link_arg(ds, m, t)
+            }
             let flag = mem.starts_with(u8, a, "-L") or
                 mem.starts_with(u8, a, "-l") or
                 mem.starts_with(u8, a, "-Wl,")
@@ -3603,6 +3630,23 @@ fn push_triples(ds: &mut Diagnostics) Abort!void {
 // TEMP(8x): charmi0 asks lazily and reports D013 for a fact the program uses.
 const ERRNO_UNRESOLVED: []u8 = "charmi.errno.unresolved"
 const SPAWN_CHDIR_UNRESOLVED: []u8 = "charmi.spawn_chdir.unresolved"
+
+/// D013 for a program that uses a fact of the target's C headers the link's C
+/// compiler could not supply (T34): a cross target with no `zig` on `PATH` and
+/// a C compiler without that target's sysroot.  The help names the three fixes.
+fn report_c_facts_unresolved(ds: &mut Diagnostics, triple: []u8) Abort!bool {
+    let m = ds.mark()
+    ds.push("the C headers of target `")?
+    ds.push(if triple.len > 0 { triple } else { "the host" })?
+    ds.push("` cannot be found, and this program needs them (`errno`, `struct stat`, ...)")?
+    let msg = ds.since(m)
+    let id = ds.error("D013", msg, None, diagnostics.EMPTY)?
+    let h = ds.text(
+        "install `zig` (its `zig cc` ships the target's headers), or point `$CC` at a clang with that target's sysroot (`CC=\"clang --sysroot=DIR\"`), or, for a Linux target, build with `--static` (LLVM-libc)",
+    )?
+    ds.set_help(id, h)
+    Ok(false)
+}
 
 // Whether module text `ir` uses a fact of the target's C headers: the
 // errno function, the `addchdir` file action or `sys.c_layout` (D-457, D-458).
@@ -3956,6 +4000,10 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
     if deferred and uses_c_facts(res.ir.as_slice()) {
         let _ = static_libc(env, res, opts, ds)?
         return Ok(false)
+    }
+    if not deferred and uses_c_facts(res.ir.as_slice()) and not res.c_fact_failed {
+        res.c_fact_failed = true
+        return report_c_facts_unresolved(ds, opts.target ?? "")
     }
     res.needs_libm = needs_libm(res.ir.as_slice())
     var libs = List(u8).init(alloc)

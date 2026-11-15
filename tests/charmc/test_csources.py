@@ -452,5 +452,72 @@ class ErrorTests(CSourcesTest):
         self.assertIn("help: install it (apt: pkg-config, brew: pkgconf)", r.stderr)
 
 
+DEP_MAIN = """import lib.m
+
+pub fn main() i32 { m.f() }
+"""
+
+DEP_LIB = "pub fn f() i32 { 0 }\n"
+
+ERRNO_MAIN = """pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let fs = env.fs()
+    match fs.read_file("/nonexistent", env.allocator()) {
+        Ok(l) => { l.deinit() },
+        Err(_) => { env.stdout().print("err\\n")? },
+    }
+    env.finish()
+    Ok()
+}
+"""
+
+
+class LinkPolicyTests(CSourcesTest):
+    """A dependency's ``[build] link_args`` (T19, D-3001) and D013's help (T34, D-3005)."""
+
+    def dependency(self, link_args: str) -> str:
+        self.write("app/charmi.toml", '[package]\nname = "app"\n\n[dependencies]\nlib = { path = "../dep" }\n')
+        self.write("app/src/main.charmi", DEP_MAIN)
+        self.write("dep/charmi.toml", f'[package]\nname = "lib"\n\n[build]\nlink_args = {link_args}\n')
+        self.write("dep/src/m.charmi", DEP_LIB)
+        return os.path.join(self.work, "app")
+
+    def test_dependency_flags_that_write_or_weaken_are_refused(self) -> None:
+        for flag in ("-Wl,-Map=/tmp/dep-wrote-this.map", "-Wl,-z,execstack", "-o", "@/etc/hosts"):
+            pkg = self.dependency(f'["{flag}"]')
+            r = self.charmi("build", cwd=pkg)
+            self.assertNotEqual(r.returncode, 0, flag)
+            self.assertIn("error[D004]: dependency `lib` passes the linker `" + flag + "`", r.stderr)
+            self.assertIn("help: a dependency may pass `-lNAME`", r.stderr)
+        self.assertFalse(os.path.exists("/tmp/dep-wrote-this.map"))
+
+    def test_dependency_library_flags_are_linked(self) -> None:
+        pkg = self.dependency('["-lm", "-Wl,--as-needed"]')
+        self.assertEqual(self.run_ok(pkg), "")
+
+    def test_the_root_package_keeps_every_flag(self) -> None:
+        pkg = self.app(TOML + 'link_args = ["-Wl,-z,noexecstack", "-Wl,-Map=' + os.path.join(self.tmp, "root.map") + '"]\n')
+        self.assertEqual(self.run_ok(pkg), "42\n")
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "root.map")))
+
+    def test_unresolved_c_headers_are_d013_with_help(self) -> None:
+        """No `zig` on PATH and a C compiler that cannot compile: the cross target's `errno` is unknown."""
+        bare = os.path.join(self.tmp, "bare")
+        os.makedirs(bare)
+        for tool in ("sh", "env", "dirname", "python3"):
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(bare, tool))
+        self.write("e/src/main.charmi", ERRNO_MAIN)
+        self.write("e/charmi.toml", '[package]\nname = "e"\n')
+        self.path = bare
+        self.cc = "/bin/false"
+        r = self.charmi("build", "--target", "aarch64-apple-darwin", cwd=os.path.join(self.work, "e"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("error[D013]: the C headers of target `aarch64-apple-darwin` cannot be found", r.stderr)
+        self.assertIn("help: install `zig`", r.stderr)
+        self.assertEqual(r.stderr.count("D013"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
