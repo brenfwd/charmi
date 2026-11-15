@@ -21,6 +21,34 @@ def route(*argv: str) -> str:
 NO_CORPUS = "no_corpus_xyzzy"  # a -k pattern no corpus test name contains
 
 
+class StaleDevCompilerTests(unittest.TestCase):
+    """./x test rebuilds a build/dev/charmc older than charmc/src instead of testing the old compiler."""
+
+    def ensure(self, stale, build_exit=0):
+        env = {k: v for k, v in os.environ.items() if k not in ("CHARMC", "CHARMI_USE_WASM_HEAD")}
+        done = unittest.mock.Mock(returncode=build_exit)
+        with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                unittest.mock.patch.object(build, "is_executable", side_effect=bool), \
+                unittest.mock.patch.object(build, "stale_source", return_value=stale), \
+                unittest.mock.patch.object(build.subprocess, "run", return_value=done) as run, \
+                contextlib.redirect_stderr(io.StringIO()):
+            build.ensure_test_charmc()
+            return run, os.environ["CHARMC"]
+
+    def test_a_current_compiler_is_used_as_is(self):
+        run, charmc = self.ensure(stale=None)
+        run.assert_not_called()
+        self.assertTrue(charmc.endswith(os.path.join("build", "dev", "charmc")))
+
+    def test_a_stale_compiler_is_rebuilt_first(self):
+        run, _ = self.ensure(stale=os.path.join(ROOT, "charmc", "src", "main.charmi"))
+        self.assertTrue(run.call_args.args[0][-1].endswith("devbuild.sh"))
+
+    def test_a_failed_rebuild_stops_the_run(self):
+        with self.assertRaises(SystemExit):
+            self.ensure(stale=os.path.join(ROOT, "charmc", "src", "main.charmi"), build_exit=1)
+
+
 class FmtRoutingTests(unittest.TestCase):
     def test_charmi_files_and_directories_pass_and_flags_split_off(self):
         self.assertEqual(build.fmt_arguments(["--check", "std", "charmc/src/main.charmi"]),
