@@ -373,7 +373,7 @@ fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
     let id = items.push(Entry { name, count })?
     let entry = items.get(id)?
     if entry.name == "apples" and entry.count is 3 {
-        io.println(out, "item: {} ({})", entry.name, entry.count)?
+        out.println("item: {} ({})", entry.name, entry.count)?
     }
 
     var hits = Atomic(u32).init(0)

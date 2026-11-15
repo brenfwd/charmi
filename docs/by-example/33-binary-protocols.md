@@ -42,8 +42,8 @@ pub fn main(env: Env) !void {
     defer buf.deinit()
     encode(MC, &h, &mut buf)?
     let bytes = buf.as_slice()
-    io.print(&mut out, "{} bytes:", bytes.len)?
-    for b in bytes { io.print(&mut out, " {:02x}", b)? }
+    out.print("{} bytes:", bytes.len)?
+    for b in bytes { out.print(" {:02x}", b)? }
     out.println("")?
 
     let back = decode(MC, Handshake, bytes)?  // checks every length and the bytes left over

@@ -40,7 +40,7 @@ const PAGES = @embed_dir("../assets/pages")
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    io.print(&mut out, "{}", GREETING)?
+    out.print("{}", GREETING)?
 
     for e in PAGES.entries() {
         let hx = e.hash_hex()  // the sha256 of the file, computed at compile time
@@ -51,7 +51,7 @@ pub fn main(env: Env) !void {
     // Lookups are safe at run time: a missing path is `None`, never a crash.
     out.println("has about.html: {}", PAGES.contains("about.html"))?
     let home = PAGES.get("index.html") ?? ""
-    io.print(&mut out, "{}", home)?
+    out.print("{}", home)?
     out.println("missing: {}", PAGES.get("nope.html").is_none())?
     Ok()
 }
