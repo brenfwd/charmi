@@ -29,21 +29,23 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let id: UserId = 7  // a literal coerces
     let other = UserId.from(8)
-    io.println(&mut out, "ids equal: {}, raw {}", id == other, other.raw())?
+    out.println("ids equal: {}, raw {}", id == other, other.raw())?
 
     var names = Map(UserId, []u8).init(env.allocator())  // distinct types hash and compare
     defer names.deinit()
     _ = names.insert(id, "ada")?
-    if names.get(&id) is Some(name) { io.println(&mut out, "user {}: {}", id.raw(), *name)? }
+    if names.get(&id) is Some(name) { out.println("user {}: {}", id.raw(), *name)? }
 
     let d = total(&[Meters.from(100.0), Meters.from(50.0)]) * 2.0
     let v = speed(d, Seconds.from(60.0))
     let back: Meters = v * Seconds.from(60.0)  // Meters/Seconds * Seconds is Meters
-    io.println(&mut out, "distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
+    out.println("distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
     let lap = Millis.from(1500)
-    io.println(&mut out, "lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
+    out.println("lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
     let kmh = Kilometers.from(90.0) / Hours.from(1.0)  // Kilometers/Hours
-    io.println(&mut out, "90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
+    out.println("90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
+    let t = Seconds.from(1.2346)
+    if t.to_round(Millis) is Some(ms) { out.println("{} s is {} ms", t, ms)? }  // ?Millis: NaN has none
     // `speed(Seconds.from(1.0), d)` would not compile: the units are swapped.
     Ok()
 }
@@ -56,6 +58,7 @@ user 7: ada
 distance 300.0 m, speed 5.0 m/s, ratio 1.0
 lap speed 200.0 m/s
 90 km/h is 25.0 m/s
+1.2346 s is 1235 ms
 ```
 
 - A plain `distinct u32` has comparison and hashing only, so it works as a `Map` key.
@@ -69,7 +72,8 @@ lap speed 200.0 m/s
 - `.scale = Seconds / 1000` declares a unit as a multiple of another, and `x.to(U)` converts: `lap.to(Seconds)`
   turns `i64` milliseconds into `f64` seconds, and `(km / h).to(Meters / Seconds)` converts factor by factor. A
   conversion that could lose something (a float unit into an integer one, `Micros` into `Millis`) does not compile;
-  its help shows the explicit line, e.g. `Millis.from(i64.try_from(float.round(x.raw() * 1000.0))?)`.
+  say how instead: `x.to_round(Millis)` (nearest), `x.to_floor(Millis)` (down) or `x.checked_to(Millis)` (`None`
+  unless exact). The result is `?Millis` where a value may not fit (a float may be NaN), else `Millis`.
 - `{}` prints a unit value as its number (`d`, not `d.raw()`), like F#'s `printf`: write the unit in the format
   text.
 - `distinct(.all) i64` has every operator.

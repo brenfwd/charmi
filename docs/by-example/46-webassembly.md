@@ -25,9 +25,9 @@ fn platform() []u8 {
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    io.println(&mut out, "hello from {}", platform())?
+    out.println("hello from {}", platform())?
     let args = env.args()
-    io.println(&mut out, "arguments: {}", args.len())?  // argument 0 is the program, as on any target
+    out.println("arguments: {}", args.len())?  // argument 0 is the program, as on any target
 
     // Files work under a directory the runtime preopens (`--dir .`, which `charmi run` passes).
     let fs = env.fs()
@@ -35,7 +35,7 @@ pub fn main(env: Env) !void {
     var text = String.init(env.allocator())
     defer text.deinit()
     let n = fs.read_to_string("note.txt", &mut text)?
-    io.println(&mut out, "read back {} bytes", n)?
+    out.println("read back {} bytes", n)?
     fs.remove_file("note.txt")?
     Ok()
 }

@@ -23,8 +23,10 @@ import sema.calls
 import sema.casts
 import sema.coerce
 import sema.coerce.ExprId
+import sema.control
 import sema.core
 import sema.expr
+import sema.layout_checks
 import sema.methods
 import sema.ops
 import sema.state
@@ -34,6 +36,7 @@ import sema.state.say
 import sema.state.say_text
 import sema.state.say_ty
 import sema.state.take
+import sema.trycoalesce
 import sema.variants
 import std.mem
 import types
@@ -445,17 +448,43 @@ fn say_too_large(ck: &mut Checker, src: TypeId, target: TypeId) Abort!void {
     say(ck, "` and `")?
     say_ty(ck, target)?
     say(ck, "` is too large to convert (a part passes 2^100): ")?
-    let root = scale_root(ck, src)
-    if root != src and root != target and via_root_is_exact(ck, src, root, target)? {
-        say(ck, "convert through the shared unscaled unit, `x.to(")?
-        say_ty(ck, root)?
-        say(ck, ").to(")?
-        say_ty(ck, target)?
-        say(ck, ")`")?
-    } else {
-        say(ck, "declare the units nearer each other")?
-    }
+    // Either side may be the scaled one, and the unit between them may be
+    // scaled itself (`Liters`, of `Meters^3`): not "the unscaled unit".
+    if not say_two_steps(ck, src, target)? { say(ck, "declare the units nearer each other")? }
     say(ck, " (decisions D-3110)")
+}
+
+// "convert through a unit between them, `x.to(Liters).to(Specks)`", when
+// either scale chain has a unit both convert through exactly; false (and
+// nothing said) when neither has.
+fn say_two_steps(ck: &mut Checker, src: TypeId, target: TypeId) Abort!bool {
+    let via = match chain_via(ck, src, src, target)? {
+        Some(u) => Some(u),
+        None => chain_via(ck, target, src, target)?,
+    }
+    let u = via ?? return Ok(false)
+    say(ck, "convert through a unit between them, `x.to(")?
+    say_ty(ck, u)?
+    say(ck, ").to(")?
+    say_ty(ck, target)?
+    say(ck, ")`")?
+    Ok(true)
+}
+
+// The first unit up the scale chain of `start` (`Nanos`, `Micros`, ...)
+// that `src` and `target` both convert to and from exactly, for the
+// two-step `.to` help; None when there is none.
+fn chain_via(ck: &mut Checker, start: TypeId, src: TypeId, target: TypeId) Abort!?TypeId {
+    var cur = start
+    var steps: u32 = 0
+    while steps < 64 and ck.ts.unit_scale(cur) is Some(s) and is_base_unit(ck, s.of) {
+        cur = s.of
+        steps += 1
+        if cur != src and cur != target and via_root_is_exact(ck, src, cur, target)? {
+            return Ok(Some(cur))
+        }
+    }
+    Ok(None)
 }
 
 // Whether `src` to `root` and `root` to `target` are both `.to` conversions
@@ -769,7 +798,8 @@ fn from_runtime_error(ck: &mut Checker, t: TypeId, sp: Span) Abort!void {
     error_at(ck, "T059", m, sp, lb, &[], &[], Some(help))
 }
 
-/// `n.raw()`: the base value of a distinct `n`.  Other methods exist only on
+/// `n.raw()`: the base value of a distinct `n`; on a unit also `x.to(U)` and
+/// the rounding conversions (D-3110, decision unit-rounding-conversions).  Other methods exist only on
 /// `.all` types (their base's).
 pub fn check_method_call(
     ck: &mut Checker,
@@ -780,8 +810,13 @@ pub fn check_method_call(
 ) Abort!?ExprId {
     let d = ck.ts.distinct_of(st) ?? return Ok(None)
     let c = methods.mcall(ck, e)
-    if methods.text_is(ck, c.name, "to") and ck.ts.is_unit(st) {
-        return Ok(Some(check_to(ck, bc, c, cur, st, d)?))
+    if ck.ts.is_unit(st) {
+        if methods.text_is(ck, c.name, "to") {
+            return Ok(Some(check_to(ck, bc, c, cur, st, d)?))
+        }
+        if to_mode(ck, c.name) is Some(mode) {
+            return Ok(Some(check_to_mode(ck, bc, c, cur, st, d, mode)?))
+        }
     }
     if not methods.text_is(ck, c.name, "raw") {
         if d.ops == DistinctOps.All { return Ok(None) }
@@ -855,52 +890,346 @@ fn check_to(
     st: TypeId,
     d: DistinctInfo,
 ) Abort!ExprId {
+    let t = to_target(ck, bc, c, st, "to")? ?? return expr.err_expr(ck, c.span)
+    if not to_is_exact(ck, st, t.unit, t.ratio) { return to_lossy(ck, st, t.unit, t.ratio, c.span) }
+    exact_to(ck, bc, cur, d.base, t, c.span)
+}
+
+// The unit `x.to(U)` (or `to_round`, ...) converts into, its base, and the
+// ratio from `x`'s unit; None when an error was reported.
+const ToTarget = struct { unit: TypeId, base: TypeId, ratio: types.Ratio }
+
+fn to_target(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: methods.MCall,
+    st: TypeId,
+    name: []u8,
+) Abort!?ToTarget {
     if c.args.len != 1 {
-        say(ck, "`to` takes 1 argument, the unit to convert to")?
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "` takes 1 argument, the unit to convert to")?
         let m = take(ck)?
         let lb = label(ck, "expected 1 argument")?
-        let help = label(ck, "write `x.to(Seconds)` (decisions D-3110)")?
+        say(ck, "write `x.")?
+        say(ck, name)?
+        say(ck, "(Seconds)` (decisions D-3110)")?
+        let help = take(ck)?
         error_at(ck, "T002", m, c.span, lb, &[], &[], Some(help))?
         variants.infer_unused_args(ck, bc, c.args)?
-        return expr.err_expr(ck, c.span)
+        return Ok(None)
     }
     let a0 = variants.arg(ck, c.args, 0)
     let target = calls.eval_type(ck, bc, a0)?
-    if core.is_err(target) { return expr.err_expr(ck, c.span) }
+    if core.is_err(target) { return Ok(None) }
     let asp = variants.node_span(ck, a0)
-    let td = match ck.ts.distinct_of(target) {
-        Some(x) => if ck.ts.is_unit(target) { x } else { return to_not_unit(ck, target, asp) },
-        None => return to_not_unit(ck, target, asp),
+    let td = ck.ts.distinct_of(target)
+    if td.is_none() or not ck.ts.is_unit(target) {
+        to_not_unit(ck, target, asp)?
+        return Ok(None)
     }
     let ratio = match ck.ts.unit_ratio(st, target)? {
         types.UnitRatio.Same(r) => r,
-        types.UnitRatio.Unrelated => return to_other_quantity(ck, st, target, c.span),
-        types.UnitRatio.TooLarge => return to_too_large(ck, st, target, c.span),
+        types.UnitRatio.Unrelated => {
+            to_other_quantity(ck, st, target, c.span)?
+            return Ok(None)
+        },
+        types.UnitRatio.TooLarge => {
+            to_too_large(ck, st, target, c.span)?
+            return Ok(None)
+        },
     }
-    if not to_is_exact(ck, st, target, ratio) { return to_lossy(ck, st, target, ratio, c.span) }
-    let sb = d.base
-    let tb = td.base
+    let base = (td ?? return Err(Abort.Internal)).base
+    Ok(Some(ToTarget { unit: target, base: base, ratio: ratio }))
+}
+
+// `x.to(U)` that `to_is_exact` allows: `x`'s base value (over `sb`) converted
+// to `U`'s base and multiplied by the ratio.
+fn exact_to(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cur: ExprId,
+    sb: TypeId,
+    t: ToTarget,
+    sp: Span,
+) Abort!ExprId {
+    let tb = t.base
     let v0 = coerce.use_value(ck, bc, cur)?
-    var v = convert(ck, sb, c.span, v0)?
-    if sb != tb { v = ck.hir.add_expr(tb, c.span, HExprKind.Cast(hir.HCast { expr: v }))? }
+    var v = convert(ck, sb, sp, v0)?
+    if sb != tb { v = ck.hir.add_expr(tb, sp, HExprKind.Cast(hir.HCast { expr: v }))? }
     if types.is_float(&ck.ts, tb) {
-        v = scale_by(ck, bc, Op.Mul, v, tb, ratio.num, c.span)?
-        v = scale_by(ck, bc, Op.Div, v, tb, ratio.den, c.span)?
-        return as_unit(ck, target, c.span, v)
+        v = scale_by(ck, bc, Op.Mul, v, tb, t.ratio.num, sp)?
+        v = scale_by(ck, bc, Op.Div, v, tb, t.ratio.den, sp)?
+        return as_unit(ck, t.unit, sp, v)
     }
     // An integer up-scale is the base's `*`: proven not to overflow (D-113).
-    v = scale_by(ck, bc, Op.Mul, v, tb, ratio.num, c.span)?
-    as_unit(ck, target, c.span, v)
+    v = scale_by(ck, bc, Op.Mul, v, tb, t.ratio.num, sp)?
+    as_unit(ck, t.unit, sp, v)
+}
+
+// The conversions that say how to lose precision (decision unit-rounding-conversions).
+const ToMode = enum { Round, Floor, Checked }
+
+fn to_mode(ck: &mut Checker, name: Text) ?ToMode {
+    if methods.text_is(ck, name, "to_round") { return Some(ToMode.Round) }
+    if methods.text_is(ck, name, "to_floor") { return Some(ToMode.Floor) }
+    if methods.text_is(ck, name, "checked_to") { return Some(ToMode.Checked) }
+    None
+}
+
+fn mode_name(mode: ToMode) []u8 {
+    match mode {
+        ToMode.Round => "to_round",
+        ToMode.Floor => "to_floor",
+        ToMode.Checked => "checked_to",
+    }
+}
+
+// The widest source base and ratio part the integer rounding conversions
+// compute with in `i128` without overflow: |x| < 2^64, a part below 2^62,
+// so `x * num` and `+ den / 2` stay below 2^127.
+const WIDE_SOURCE_BITS: u32 = 64
+const MAX_WIDE_PART: u128 = 4611686018427387904  // 2^62
+
+/// `x.to_round(U)`, `x.to_floor(U)`, `x.checked_to(U)` (decision unit-rounding-conversions): `x` in `U`
+/// rounded to the nearest whole `U` (ties away from zero, as `float.round`),
+/// down to one, or None unless exact.  Into an integer unit the result is
+/// `?U` when a value may not fit (`checked_to` always), else `U`.
+fn check_to_mode(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: methods.MCall,
+    cur: ExprId,
+    st: TypeId,
+    d: DistinctInfo,
+    mode: ToMode,
+) Abort!ExprId {
+    let t = to_target(ck, bc, c, st, mode_name(mode))? ?? return expr.err_expr(ck, c.span)
+    let sp = c.span
+    let sb = d.base
+    let tb = t.base
+    let float_src = types.is_float(&ck.ts, sb)
+    if mode == ToMode.Checked and (float_src or types.is_float(&ck.ts, tb)) {
+        return checked_float_error(ck, st, t.unit, float_src, sp)
+    }
+    if types.is_float(&ck.ts, tb) {
+        // A whole number of `U`, in `U`'s float base.
+        let v = exact_to(ck, bc, cur, sb, t, sp)?
+        let raw = convert(ck, tb, sp, v)?
+        let w = float_whole(ck, tb, mode, raw, sp)?
+        return as_unit(ck, t.unit, sp, w)
+    }
+    if float_src {
+        // Scaled and rounded in the source's float base, then entered: `None`
+        // for NaN, an infinity, or a value `U`'s base does not hold.
+        let v0 = coerce.use_value(ck, bc, cur)?
+        var v = convert(ck, sb, sp, v0)?
+        v = scale_by(ck, bc, Op.Mul, v, sb, t.ratio.num, sp)?
+        v = scale_by(ck, bc, Op.Div, v, sb, t.ratio.den, sp)?
+        v = float_whole(ck, sb, mode, v, sp)?
+        let opt = layout_checks.option_of(ck, t.unit)?
+        return methods.mk_num_convert(ck, opt, sp, "try_from", v)
+    }
+    // `checked_to` up-scales in `i128` where it can, so an overflow is `None`.
+    let checked_scale = mode == ToMode.Checked and t.ratio.num != 1 and wide_enough(ck, sb, t.ratio)
+    if to_is_exact(ck, st, t.unit, t.ratio) and not checked_scale {
+        let v = exact_to(ck, bc, cur, sb, t, sp)?
+        if mode != ToMode.Checked { return Ok(v) }
+        let opt = layout_checks.option_of(ck, t.unit)?
+        return coerce.mk_make_enum(ck, opt, sp, types.SOME_VARIANT, Some(v))
+    }
+    if not wide_enough(ck, sb, t.ratio) { return to_lossy(ck, st, t.unit, t.ratio, sp) }
+    // In `i128`: `x * num`, then divided by `den` as `mode` says.
+    let v0 = coerce.use_value(ck, bc, cur)?
+    let raw = convert(ck, sb, sp, v0)?
+    let wide = ck.hir.add_expr(types.I128, sp, HExprKind.Cast(hir.HCast { expr: raw }))?
+    let scaled = scale_by(ck, bc, Op.Mul, wide, types.I128, t.ratio.num, sp)?
+    let opt = layout_checks.option_of(ck, t.unit)?
+    if t.ratio.den == 1 {
+        // A narrower base: nothing to round, only the fit to check.
+        return methods.mk_int_convert(ck, opt, sp, "try_from", scaled)
+    }
+    let w = expr.new_local(ck, bc, state.txt(ck, "scaled")?, types.I128, false, sp)?
+    let bind = trycoalesce.mk_let_bind(ck, sp, types.I128, w, scaled)?
+    let body = if mode == ToMode.Checked {
+        checked_quotient(ck, bc, w, t.ratio.den, opt, sp)?
+    } else {
+        let q = rounded_quotient(ck, bc, w, t.ratio.den, mode, sp)?
+        if quotient_fits(ck, sb, tb, t.ratio) {
+            methods.mk_int_convert(ck, t.unit, sp, "truncate", q)?
+        } else {
+            methods.mk_int_convert(ck, opt, sp, "try_from", q)?
+        }
+    }
+    coerce.mk_block_of(ck, coerce.hty(ck, body), sp, &[bind], body)
+}
+
+// `float.round(v)` or `float.floor(v)` over the float type `ft`.
+fn float_whole(ck: &mut Checker, ft: TypeId, mode: ToMode, v: ExprId, sp: Span) Abort!ExprId {
+    let name = state.txt(ck, if mode == ToMode.Floor { "float.floor" } else { "float.round" })?
+    let args = ck.hir.expr_run(&[v])?
+    ck.hir.add_expr(ft, sp, HExprKind.IntrinsicCall(hir.HIntrinsicCall {
+        name: name,
+        args: args,
+        type_arg: None
+    }))
+}
+
+// Whether `i128` holds `x * num` and the rounding offset for every `x` of
+// the integer base `sb` (WIDE_SOURCE_BITS, MAX_WIDE_PART).
+fn wide_enough(ck: &Checker, sb: TypeId, r: types.Ratio) bool {
+    let (bits, _) = types.int_info(&ck.ts, sb) ?? return false
+    bits <= WIDE_SOURCE_BITS and r.num <= MAX_WIDE_PART and r.den <= MAX_WIDE_PART
+}
+
+// Whether every `x * num / den` (rounded either way) of the integer base
+// `sb` is a value of the integer base `tb`.
+fn quotient_fits(ck: &Checker, sb: TypeId, tb: TypeId, r: types.Ratio) bool {
+    let smax = types.int_max(&ck.ts, sb).mag
+    let smin = types.int_min(&ck.ts, sb)
+    let tmax = types.int_max(&ck.ts, tb).mag
+    let tmin = types.int_min(&ck.ts, tb)
+    let hi = scaled_up(smax, r) ?? return false
+    if hi > tmax { return false }
+    if not smin.neg or smin.mag == 0 { return true }
+    let lo = scaled_up(smin.mag, r) ?? return false
+    tmin.neg and lo <= tmin.mag
+}
+
+// `ceil(m * num / den)`, None past u128 (a ratio's `den` is at least 1).
+fn scaled_up(m: u128, r: types.Ratio) ?u128 {
+    if r.den == 0 { return None }
+    let p = m.checked_mul(r.num)?
+    let q = p / r.den
+    if p % r.den == 0 { Some(q) } else { q.checked_add(1) }
+}
+
+// `(if w >= 0 { w + k } else { w - k }) / den` over `i128`, with `k` 0 and
+// `den - 1` for floor (`w` negative only), `den / 2` both ways for round.
+fn rounded_quotient(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    w: hir.LocalId,
+    den: u128,
+    mode: ToMode,
+    sp: Span,
+) Abort!ExprId {
+    let half = den / 2
+    let up: u128 = if mode == ToMode.Floor { 0 } else { half }
+    let down: u128 = if mode == ToMode.Floor { den.saturating_sub(1) } else { half }
+    let r0 = trycoalesce.mk_local_ref(ck, types.I128, sp, w)?
+    let zero = casts.mk_int(ck, types.I128, sp, 0)?
+    let cond = ops.binary_op(ck, bc, Op.Ge, r0, zero, sp, sp, None)?
+    let r1 = trycoalesce.mk_local_ref(ck, types.I128, sp, w)?
+    let then = offset_by(ck, bc, Op.Add, r1, up, sp)?
+    let r2 = trycoalesce.mk_local_ref(ck, types.I128, sp, w)?
+    let els = offset_by(ck, bc, Op.Sub, r2, down, sp)?
+    let shifted = branch(ck, types.I128, cond, then, els, sp)?
+    let dv = casts.mk_int(ck, types.I128, sp, i128.try_from(den) ?? return Err(Abort.Internal))?
+    ops.binary_op(ck, bc, Op.Div, shifted, dv, sp, sp, Some(types.I128))
+}
+
+// `v op k` over `i128`, or `v` when `k` is 0.
+fn offset_by(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    op: Op,
+    v: ExprId,
+    k: u128,
+    sp: Span,
+) Abort!ExprId {
+    if k == 0 { return Ok(v) }
+    let ki = i128.try_from(k) ?? return Err(Abort.Internal)  // at most MAX_WIDE_PART
+    let lit = casts.mk_int(ck, types.I128, sp, ki)?
+    ops.binary_op(ck, bc, op, v, lit, sp, sp, Some(types.I128))
+}
+
+// `if w % den == 0 { U.try_from(w / den) } else { None }`: `checked_to`
+// with a remainder.
+fn checked_quotient(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    w: hir.LocalId,
+    den: u128,
+    opt: TypeId,
+    sp: Span,
+) Abort!ExprId {
+    let dk = i128.try_from(den) ?? return Err(Abort.Internal)
+    let r0 = trycoalesce.mk_local_ref(ck, types.I128, sp, w)?
+    let d0 = casts.mk_int(ck, types.I128, sp, dk)?
+    let rem = ops.binary_op(ck, bc, Op.Rem, r0, d0, sp, sp, Some(types.I128))?
+    let zero = casts.mk_int(ck, types.I128, sp, 0)?
+    let cond = ops.binary_op(ck, bc, Op.Eq, rem, zero, sp, sp, None)?
+    let r1 = trycoalesce.mk_local_ref(ck, types.I128, sp, w)?
+    let d1 = casts.mk_int(ck, types.I128, sp, dk)?
+    let q = ops.binary_op(ck, bc, Op.Div, r1, d1, sp, sp, Some(types.I128))?
+    let then = methods.mk_int_convert(ck, opt, sp, "try_from", q)?
+    let els = coerce.mk_make_enum(ck, opt, sp, types.NONE_VARIANT, None)?
+    branch(ck, opt, cond, then, els, sp)
+}
+
+// `if cond { then } else { els }` of type `t` (each arm a block, as the
+// parser makes them).
+fn branch(
+    ck: &mut Checker,
+    t: TypeId,
+    cond: ExprId,
+    then: ExprId,
+    els: ExprId,
+    sp: Span,
+) Abort!ExprId {
+    let tb = coerce.mk_block_of(ck, t, sp, &[], then)?
+    let eb = coerce.mk_block_of(ck, t, sp, &[], els)?
+    control.mk_if(ck, t, sp, cond, tb, Some(eb), sp)
+}
+
+// T058: `checked_to` from or into a float unit, where "exact" is not the
+// question: say which conversion to use.
+fn checked_float_error(
+    ck: &mut Checker,
+    src: TypeId,
+    target: TypeId,
+    float_src: bool,
+    sp: Span,
+) Abort!ExprId {
+    say(ck, "`checked_to` converts between integer units, found `")?
+    say_ty(ck, if float_src { src } else { target })?
+    say(ck, "` over a float")?
+    let m = take(ck)?
+    let lb = label(ck, "float unit")?
+    if float_src {
+        say(ck, "say how to round: `x.to_round(")?
+        say_ty(ck, target)?
+        say(ck, ")` or `x.to_floor(")?
+        say_ty(ck, target)?
+        say(ck, ")`")?
+    } else {
+        say(ck, "into a float unit nothing is lost: ")?
+        say_to(ck, target)?
+    }
+    say(ck, " (decisions D-3110)")?
+    let help = take(ck)?
+    error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))?
+    expr.err_expr(ck, sp)
 }
 
 // True when `x.to(target)` from the unit `src` keeps every value exactly
 // (D-3110): into a float unit, or an integer up-scale into an integer base
-// that holds every value of `src`'s.
+// that holds every value of `src`'s and the factor itself.
 fn to_is_exact(ck: &Checker, src: TypeId, target: TypeId, r: types.Ratio) bool {
     let sb = match ck.ts.distinct_of(src) { Some(d) => d.base, None => return false }
     let tb = match ck.ts.distinct_of(target) { Some(d) => d.base, None => return false }
     if types.is_float(&ck.ts, tb) { return true }
-    not types.is_float(&ck.ts, sb) and r.den == 1 and int_widens(ck, sb, tb)
+    not types.is_float(&ck.ts, sb) and
+        r.den == 1 and
+        int_widens(ck, sb, tb) and
+        factor_fits(ck, tb, r)
+}
+
+// Whether the factor of the up-scale `r` is a value of the integer base `tb`.
+fn factor_fits(ck: &Checker, tb: TypeId, r: types.Ratio) bool {
+    r.num <= types.int_max(&ck.ts, tb).mag
 }
 
 // `v op k` over the base `t` (a float or integer literal `k`), or `v` when
@@ -1000,7 +1329,7 @@ fn to_lossy(
     say_loss(ck, src, target, ratio)?
     let m = take(ck)?
     let lb = label(ck, "lossy conversion")?
-    say(ck, "say how on the base value: ")?
+    say(ck, "say how: ")?
     say_explicit(ck, src, target, ratio)?
     say(ck, ", or convert to a float unit (decisions D-3110)")?
     let help = take(ck)?
@@ -1021,6 +1350,12 @@ fn say_loss(ck: &mut Checker, src: TypeId, target: TypeId, r: types.Ratio) Abort
         say(ck, "`")
     } else if r.den != 1 {
         say(ck, "would drop a remainder")
+    } else if int_widens(ck, sb, tb) and not factor_fits(ck, tb, r) {
+        say(ck, "would overflow: the factor ")?
+        say_u128(ck, r.num)?
+        say(ck, " passes `")?
+        say_ty(ck, tb)?
+        say(ck, "`")
     } else {
         say(ck, "may not fit: `")?
         say_ty(ck, tb)?
@@ -1030,26 +1365,69 @@ fn say_loss(ck: &mut Checker, src: TypeId, target: TypeId, r: types.Ratio) Abort
     }
 }
 
-// The working line for a lossy `x.to(target)` (D-3110), e.g.
-// `Millis.from(i64.try_from(float.round(x.raw() * 1000.0))?)` (with
-// `import std.math.float`), `Millis.from(x.raw() / 1000)`,
-// `Small.from(i32.try_from(x.raw())?)`.
+// The working line for a lossy `x.to(target)` (decision unit-rounding-conversions): `x.to_round(Millis)?`
+// (or `to_floor`) from a float unit, `x.to_floor(Millis)` (or `to_round`) for
+// a remainder, `x.checked_to(Small)?` for a narrower base; the base-value
+// line when the rounding conversions cannot compute it in `i128`.
 fn say_explicit(ck: &mut Checker, src: TypeId, target: TypeId, r: types.Ratio) Abort!void {
     let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
     let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
     let float_src = types.is_float(&ck.ts, sb)
+    if not float_src and not wide_enough(ck, sb, r) {
+        return say_base_line(ck, src, sb, tb, target, r)
+    }
+    if not float_src and r.den == 1 {
+        say(ck, "`x.checked_to(")?
+        say_ty(ck, target)?
+        return say(ck, ")?`")
+    }
+    // `?` where the result is `?U`: a float source, or a quotient that may not fit.
+    let opt = float_src or not quotient_fits(ck, sb, tb, r)
+    let (first, second): ([]u8, []u8) = if float_src {
+        ("to_round", "to_floor")
+    } else {
+        ("to_floor", "to_round")
+    }
+    say_mode_call(ck, first, target, opt)?
+    say(ck, " (or `")?
+    say(ck, second)?
+    say(ck, "`)")
+}
+
+// "`x.to_floor(Millis)`", with a `?` when the result is an option.
+fn say_mode_call(ck: &mut Checker, name: []u8, target: TypeId, opt: bool) Abort!void {
+    say(ck, "`x.")?
+    say(ck, name)?
+    say(ck, "(")?
+    say_ty(ck, target)?
+    say(ck, if opt { ")?`" } else { ")`" })
+}
+
+// The lossy conversion on the integer base value (D-3110), where the
+// rounding conversions cannot compute it in `i128`: `Millis.from(x.raw() / 1000)`,
+// `Small.from(i32.try_from(x.raw())?)`, or two steps when a factor does not
+// fit the base.
+fn say_base_line(
+    ck: &mut Checker,
+    src: TypeId,
+    sb: TypeId,
+    tb: TypeId,
+    target: TypeId,
+    r: types.Ratio,
+) Abort!void {
     // `checked_mul(N)` takes an `N` of the base type; a factor it cannot hold
     // would not compile, so point at the steps that do.
-    if not float_src and
-        (r.num > types.int_max(&ck.ts, sb).mag or r.den > types.int_max(&ck.ts, sb).mag) {
+    let smax = types.int_max(&ck.ts, sb).mag
+    if r.num > smax or r.den > smax {
         say(ck, "the factor ")?
-        say_u128(ck, if r.num > types.int_max(&ck.ts, sb).mag { r.num } else { r.den })?
+        say_u128(ck, if r.num > smax { r.num } else { r.den })?
         say(ck, " does not fit `")?
         say_ty(ck, sb)?
-        say(ck, "`: use two `.to` steps through a unit between them")?
-        return Ok()
+        say(ck, "`: ")?
+        if say_two_steps(ck, src, target)? { return Ok() }
+        return say(ck, "declare the units nearer each other")
     }
-    let fallible = float_src or sb != tb
+    let fallible = sb != tb
     say(ck, "`")?
     say_ty(ck, target)?
     say(ck, ".from(")?
@@ -1057,36 +1435,18 @@ fn say_explicit(ck: &mut Checker, src: TypeId, target: TypeId, r: types.Ratio) A
         say_ty(ck, tb)?
         say(ck, ".try_from(")?
     }
-    if float_src {
-        let is_f32 = match ck.ts.kind(sb) { types.Ty.Float(bits) => bits == 32, _ => false }
-        say(ck, if is_f32 { "float.round_f32(x.raw()" } else { "float.round(x.raw()" })?
-        if r.num != 1 {
-            say(ck, " * ")?
-            say_u128(ck, r.num)?
-            say(ck, ".0")?
-        }
-        if r.den != 1 {
-            say(ck, " / ")?
-            say_u128(ck, r.den)?
-            say(ck, ".0")?
-        }
-        say(ck, ")")?
-    } else {
-        say(ck, "x.raw()")?
-        if r.num != 1 {
-            say(ck, ".checked_mul(")?
-            say_u128(ck, r.num)?
-            say(ck, ")?")?
-        }
-        if r.den != 1 {
-            say(ck, " / ")?
-            say_u128(ck, r.den)?
-        }
+    say(ck, "x.raw()")?
+    if r.num != 1 {
+        say(ck, ".checked_mul(")?
+        say_u128(ck, r.num)?
+        say(ck, ")?")?
+    }
+    if r.den != 1 {
+        say(ck, " / ")?
+        say_u128(ck, r.den)?
     }
     if fallible { say(ck, ")?")? }
-    say(ck, ")`")?
-    if float_src { say(ck, " (`float` is `std.math.float`)")? }
-    Ok()
+    say(ck, ")`")
 }
 
 // `n` in decimal (a ratio part: at most MAX_RATIO_PART, past u64).

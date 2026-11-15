@@ -22,13 +22,13 @@ fn scale(x: i32, by: i32 = 10) i32 { x *% by }  // `by` may be left out
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    io.println(&mut out, "add: {}", add(2, 3))?
+    out.println("add: {}", add(2, 3))?
     let (q, r) = divmod(17, 5) ?? (0, 0)
-    io.println(&mut out, "17 / 5 = {} rest {}", q, r)?
-    io.println(&mut out, "apply: {}", apply(double, 21))?
+    out.println("17 / 5 = {} rest {}", q, r)?
+    out.println("apply: {}", apply(double, 21))?
     let n = 10 |> add(_, 5) |> double(_)  // a pipeline: `_` is the value so far
-    io.println(&mut out, "pipeline: {}", n)?
-    io.println(&mut out, "scale: {} {}", scale(5), scale(5, 3))?
+    out.println("pipeline: {}", n)?
+    out.println("scale: {} {}", scale(5), scale(5, 3))?
     Ok()
 }
 ```

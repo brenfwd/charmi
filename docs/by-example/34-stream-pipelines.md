@@ -44,18 +44,18 @@ pub fn main(env: Env) !void {
 
     client.write(Login, &Login { name: "ada" })?  // encode, frame, append to the output
     client.write(Chat, &Chat { text: "hello" })?
-    io.println(&mut out, "client wrote {} bytes", client.output().len)?
+    out.println("client wrote {} bytes", client.output().len)?
     client.drain_to(&mut server)?  // in a real program: `client.flush_to(dyn io.Writer(&mut socket))?`
 
     loop {
         match server.read(In)? {  // `None`: no whole frame yet
-            Some(In.Login(l)) => io.println(&mut out, "login {}", l.name)?,
-            Some(In.Chat(c)) => io.println(&mut out, "chat {}", c.text)?,
+            Some(In.Login(l)) => out.println("login {}", l.name)?,
+            Some(In.Chat(c)) => out.println("chat {}", c.text)?,
             None => break,
         }
     }
     let long = Chat { text: "this text is longer than thirty-two bytes" }
-    if client.write(Chat, &long) is Err(e) { io.println(&mut out, "error: {}", e)? }  // errors name the field
+    if client.write(Chat, &long) is Err(e) { out.println("error: {}", e)? }  // errors name the field
     Ok()
 }
 ```

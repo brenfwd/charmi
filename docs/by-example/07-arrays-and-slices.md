@@ -27,15 +27,15 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     var a = [1u32, 2, 3, 4, 5]  // [5]u32
     let zeros = [0u8] ** 4  // repeat
-    io.println(&mut out, "len {} sum {} zeros {}", a.len, sum(&a), zeros.len)?
-    io.println(&mut out, "middle sum {}", sum(a[1..4]))?  // elements 1, 2, 3
-    io.println(&mut out, "{} primes, sum {}", PRIMES.len, sum(&PRIMES))?
-    io.println(&mut out, "a[9] exists: {}", a.get(9) is Some(_))?  // `get` never fails
+    out.println("len {} sum {} zeros {}", a.len, sum(&a), zeros.len)?
+    out.println("middle sum {}", sum(a[1..4]))?  // elements 1, 2, 3
+    out.println("{} primes, sum {}", PRIMES.len, sum(&PRIMES))?
+    out.println("a[9] exists: {}", a.get(9) is Some(_))?  // `get` never fails
     for x in &mut a { *x = *x *% 10 }
-    io.println(&mut out, "after *10: {}", sum(&a))?
+    out.println("after *10: {}", sum(&a))?
     zero(&mut a)
-    io.println(&mut out, "after zero: {}", sum(&a))?
-    io.println(&mut out, "equal: {}", a == [0u32] ** 5)?
+    out.println("after zero: {}", sum(&a))?
+    out.println("equal: {}", a == [0u32] ** 5)?
     Ok()
 }
 ```

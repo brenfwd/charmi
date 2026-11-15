@@ -150,11 +150,77 @@ pub const Writer = interface {
         self.write_all(&one)
     }
 
-    /// Writes the bytes of `s` (spec 9.1's `out.print`, the same as
-    /// `write_all`).
-    fn print(self: &mut Self, @noescape s: []u8) IoError!void {
-        self.write_all(s)
+    /// `w.println("x = {}", x)` formats like `fmt("x = {}", x)` (the format checked at compile time) and writes the
+    /// text and a newline; `w.println(x)` with one argument that is not a string literal writes `x` as `write_value`
+    /// does.  An `IoError!void` (an interface method macro: every writer has it, D-3062).
+    fn println(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
+        writer_call(self, args, meta.lit("\n"))
     }
+
+    /// `println` without the newline (spec 9.1's `out.print`): `w.print(bytes)` writes them as they are.
+    fn print(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
+        writer_call(self, args, meta.lit(""))
+    }
+}
+
+/// The expansion of `Writer.println` / `Writer.print` on the borrowed writer `out` (D-3062), then the bytes `tail`
+/// (a literal).
+fn writer_call(
+    comptime out: Ast(.Expr),
+    comptime args: []Ast(.Expr),
+    comptime tail: Tokens,
+) Tokens {
+    check_print_args(args)
+    if is_one_value(args) {
+        let x = args[0]
+        return quote {
+            {
+                let value = $x  // before `out` is borrowed: `w.println(w.len())`
+                write_value(dyn Writer($out), value, $tail)
+            }
+        }
+    }
+    formatted_to(out, args, tail)
+}
+
+/// `fmt(args..)` written to the writer `out`, then the bytes `tail` (a literal).
+fn formatted_to(
+    comptime out: Ast(.Expr),
+    comptime args: []Ast(.Expr),
+    comptime tail: Tokens,
+) Tokens {
+    quote {
+        {
+            let text = fmt( $( $args, )* )  // before `out` is borrowed: `w.print("{}", w.len())`
+            let w = dyn Writer($out)
+            write_then(text.write_to(w), w, $tail)
+        }
+    }
+}
+
+/// Writes `x`, then `end`: bytes (`"text"`, a `[]u8`) as they are, a number or `bool` as `{}` prints it, a value
+/// with a `format` method (`fmt(..)`, a `Str`) formatted (D-1829).  The one-value form of `w.println(x)` /
+/// `w.print(x)` (public because their expansion names it).
+pub fn write_value(w: dyn Writer, comptime T: type, x: T, end: []u8) IoError!void {
+    comptime if T == never {
+        return Ok()  // `x` already failed to check (a bad `fmt(..)`, reported): no second error here
+    }
+    comptime if T.linear {
+        comptime @compile_error_at(
+            @caller_span(),
+            "`println` would consume this linear value: print a `String` as `s.as_str()`",
+        )
+    }
+    comptime if formats_itself(T) {
+        x.format(w)?  // through a reference too: `out.println(&s)`
+    } else if prints_as_number(T) {
+        fmt("{}", x).write_to(w)?
+    } else if T.kind_of == .Ref and T.child.kind_of == .Ref {
+        w.write_all(*x)?  // `&"text"`: a reference to bytes
+    } else {
+        w.write_all(x)?
+    }
+    w.write_all(end)
 }
 
 /// `io.println(out, "x = {}", x)` formats like `fmt("x = {}", x)` and writes the text and a
@@ -174,15 +240,8 @@ pub fn write_ended(comptime end: []u8, comptime args: ..Ast(.Expr)) Tokens {
             "`io.print(out, \"format\", args..)` and `io.println` take a writer and a format string",
         )
     }
-    let out = args[0]
     let rest: []Ast(.Expr) = args[1..args.len]
-    let tail = meta.lit(end)
-    quote {
-        {
-            let w = dyn Writer($out)
-            write_then(fmt( $( $rest, )* ).write_to(w), w, $tail)
-        }
-    }
+    formatted_to(args[0], rest, meta.lit(end))
 }
 
 /// `first`, then `tail` written to `w` unless `first` failed (part of `write_ended`'s expansion).
@@ -262,12 +321,14 @@ pub const Stdout = @satisfies(Writer) struct {
     /// Writes all of `buf` (callable on a `let`: spec 9.1's `out.print`).
     pub fn write_all(self: &Self, buf: []u8) IoError!void { os.write_all_fd(self.tok.fd, buf) }
 
-    /// Writes the bytes of `s`.
-    pub fn print(self: &Self, s: []u8) IoError!void { os.write_all_fd(self.tok.fd, s) }
+    /// `out.print("x = {}", x)` formats like `fmt("x = {}", x)` (the format checked at compile time) and writes
+    /// the text; `out.print(x)` with one argument that is not a string literal writes `x` as `write_text` does
+    /// (bytes as they are).  An `IoError!void`; callable on a `let` (a method macro, D-3060, D-3062).
+    pub fn print(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
+        text_call(self, args)
+    }
 
-    /// `out.println("x = {}", x)` formats like `fmt("x = {}", x)` (the format checked at compile time) and
-    /// writes the text and a newline; `out.println(x)` with one argument that is not a string literal writes
-    /// `x` as `write_line` does.  An `IoError!void` (a method macro, D-3060).
+    /// `print` and a newline; `out.println(x)` writes `x` as `write_line` does.
     pub fn println(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
         line_call(self, args)
     }
@@ -276,6 +337,11 @@ pub const Stdout = @satisfies(Writer) struct {
     /// a value with a `format` method (`fmt(..)`, a `Str`) formatted (D-1829).
     pub fn write_line(self: &Self, comptime T: type, x: T) IoError!void {
         print_fd(self.tok.fd, T, x, "\n")
+    }
+
+    /// `write_line` without the newline.
+    pub fn write_text(self: &Self, comptime T: type, x: T) IoError!void {
+        print_fd(self.tok.fd, T, x, "")
     }
 }
 
@@ -289,7 +355,10 @@ pub const Stderr = @satisfies(Writer) struct {
 
     pub fn write_all(self: &Self, buf: []u8) IoError!void { os.write_all_fd(self.tok.fd, buf) }
 
-    pub fn print(self: &Self, s: []u8) IoError!void { os.write_all_fd(self.tok.fd, s) }
+    /// `Stdout.print` on fd 2 (D-3062).
+    pub fn print(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
+        text_call(self, args)
+    }
 
     /// `Stdout.println` on fd 2 (D-3060).
     pub fn println(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
@@ -299,26 +368,52 @@ pub const Stderr = @satisfies(Writer) struct {
     pub fn write_line(self: &Self, comptime T: type, x: T) IoError!void {
         print_fd(self.tok.fd, T, x, "\n")
     }
+
+    pub fn write_text(self: &Self, comptime T: type, x: T) IoError!void {
+        print_fd(self.tok.fd, T, x, "")
+    }
 }
 
 /// The expansion of `Stdout.println` / `Stderr.println` (public because their code names it): `out.write_line`
 /// of `fmt(args..)`, or of the one argument that is not a string literal.
 pub fn line_call(comptime out: Ast(.Expr), comptime args: []Ast(.Expr)) Tokens {
-    comptime if args.len == 0 {
+    check_print_args(args)
+    let value = value_code(args)
+    quote { ($out).write_line($value) }
+}
+
+/// The expansion of `Stdout.print` / `Stderr.print`: `line_call` with `write_text`, no newline.
+pub fn text_call(comptime out: Ast(.Expr), comptime args: []Ast(.Expr)) Tokens {
+    check_print_args(args)
+    let value = value_code(args)
+    quote { ($out).write_text($value) }
+}
+
+/// The code of what `println` / `print` writes: the one value, or `fmt(args..)`.
+fn value_code(comptime args: []Ast(.Expr)) Tokens {
+    if is_one_value(args) {
+        let x = args[0]
+        return quote { $x }
+    }
+    quote { fmt( $( $args, )* ) }
+}
+
+/// `println(x)` / `print(x)`: one argument that is not a string literal is a value, written as it is.
+fn is_one_value(comptime args: []Ast(.Expr)) bool {
+    args.len == 1 and not is_string_literal(args[0].to_text())
+}
+
+/// The errors of `println` / `print`'s arguments: none, or several not led by a format string literal.
+fn check_print_args(comptime args: []Ast(.Expr)) void {
+    if args.len == 0 {
         @compile_error("`out.println(\"format\", args..)` takes a format string or one value")
     }
-    let first = args[0].to_text()
-    comptime if args.len == 1 and not is_string_literal(first) {
-        let x = args[0]
-        return quote { ($out).write_line($x) }
-    }
-    if not is_string_literal(first) {
+    if args.len > 1 and not is_string_literal(args[0].to_text()) {
         @compile_error_at(
             args[0].span,
             "`out.println(\"format\", args..)`: with more than one argument the first is a format string literal",
         )
     }
-    quote { ($out).write_line(fmt( $( $args, )* )) }
 }
 
 const QUOTE_CHAR: u8 = 34
@@ -380,32 +475,8 @@ const FdOut = @satisfies(Writer) struct {
 
 // `x` (bytes, or a value with a `format` method), then `end`, to the stream `fd`.
 fn print_fd(fd: i32, comptime T: type, x: T, end: []u8) IoError!void {
-    comptime if T == never {
-        Ok()  // `x` already failed to check (a bad `fmt(..)`, reported): no second error here
-    } else {
-        print_value_fd(fd, T, x, end)
-    }
-}
-
-fn print_value_fd(fd: i32, comptime T: type, x: T, end: []u8) IoError!void {
-    comptime if T.linear {
-        comptime @compile_error_at(
-            @caller_span(),
-            "`println` would consume this linear value: print a `String` as `s.as_str()`",
-        )
-    }
-    comptime if formats_itself(T) {
-        var o = FdOut { fd: fd }
-        x.format(dyn Writer(&mut o))?  // through a reference too: `out.println(&s)`
-    } else if prints_as_number(T) {
-        var o = FdOut { fd: fd }
-        fmt("{}", x).write_to(dyn Writer(&mut o))?  // made here: `FdOut`'s methods are private
-    } else if T.kind_of == .Ref and T.child.kind_of == .Ref {
-        os.write_all_fd(fd, *x)?  // `&"text"`: a reference to bytes
-    } else {
-        os.write_all_fd(fd, x)?
-    }
-    os.write_all_fd(fd, end)
+    var o = FdOut { fd: fd }
+    write_value(dyn Writer(&mut o), T, x, end)
 }
 
 /// `T`, or the value `T` refers to, has a `format` method (`Str`, `&Str`, `fmt(..)`).
@@ -731,7 +802,7 @@ test "write_all, write_u8 and print" {
     var w = Sink.new(2, 0)
     Writer.write_all(&mut w, "abc")?
     Writer.write_u8(&mut w, b'd')?
-    Writer.print(&mut w, "e")?
+    w.print("e")?
     let got = testing.expect_some([]u8, w.data.slice(0, w.len))?
     testing.expect_eq([]u8, "abcde", got)?
 }

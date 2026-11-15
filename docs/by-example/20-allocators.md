@@ -27,23 +27,23 @@ pub fn main(env: Env) !void {
 
     let xs = squares(gpa, 5)?
     defer xs.deinit()
-    io.println(&mut out, "{} squares, last {}", xs.len(), *(xs.last() ?? &0))?
+    out.println("{} squares, last {}", xs.len(), *(xs.last() ?? &0))?
 
     let arena = heap.Arena.init(heap.page())?  // many allocations, one free
     defer arena.deinit()
     let ys = squares(arena.allocator(), 1000)?
     defer ys.deinit()
-    io.println(&mut out, "arena list: {}", ys.len())?
+    out.println("arena list: {}", ys.len())?
 
     let b = Box(Config).new(gpa, Config { port: 8080, workers: 4 })?  // one value on the heap
     defer b.deinit()
-    io.println(&mut out, "boxed: port {}", b.get().port)?
+    out.println("boxed: port {}", b.get().port)?
 
     let h = Shared(Config).new(gpa, Config { port: 9090, workers: 2 })?  // reference counted
     defer h.deinit()
     let h2 = h.clone()  // one more handle, no copy; the last `deinit` frees the value
     defer h2.deinit()
-    io.println(&mut out, "shared: {} workers via two handles", h2.get().workers)?
+    out.println("shared: {} workers via two handles", h2.get().workers)?
     Ok()
 }
 ```
