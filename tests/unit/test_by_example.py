@@ -134,13 +134,20 @@ class ByExample(unittest.TestCase):
             self.assertEqual(text, read(os.path.join(DIR, name, path)),
                              f"{name}.md's `{path}` differs from the file (run with --update)")
 
+    def test_every_page_shows_its_program(self):
+        """The page's code is its program, file for file (no compiler: preflight's lint runs it)."""
+        names = programs()
+        self.assertGreater(len(names), 0)
+        for name in names:
+            with self.subTest(page=name):
+                self.check_code(name, read(os.path.join(DIR, name + ".md")))
+
     def test_pages(self):
         names = programs()
         self.assertGreater(len(names), 0)
         for name in names:
             with self.subTest(page=name):
                 page = read(os.path.join(DIR, name + ".md"))
-                self.check_code(name, page)
                 consoles = list(CONSOLE.finditer(page))
                 self.assertTrue(consoles, f"{name}.md has no ```console block")
                 for out in consoles:
