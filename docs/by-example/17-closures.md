@@ -59,6 +59,8 @@ pub fn main(env: Env) !void {
     count()
     count()
     out.println("add_step: {}, calls: {}", add_step(1), calls)?
+    let later = fn |step| () { step *% 4 }  // no expected `fn` type: the result is the body's, `i32`
+    out.println("later: {}", later())?
 
     var xs = List(u32).init(env.allocator())
     defer xs.deinit()
@@ -94,6 +96,7 @@ $ charmi run 17-closures.charmi
 twice inc: 7
 inline: 18
 add_step: 11, calls: 2
+later: 40
 sorted first 9, found 9
 over the limit: 2
 add5: 7

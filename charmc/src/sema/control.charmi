@@ -28,6 +28,7 @@ import sema.closures
 import sema.coerce as rc
 import sema.core
 import sema.expr
+import sema.scopes
 import sema.fnbody
 import sema.helpers
 import sema.impl_result
@@ -542,11 +543,14 @@ pub fn check_for_range(
         ty = t2
     }
     if core.is_comptime_int(ty) {
-        let h8_96 = i32_t(ck)
-        lo = rc.coerce(ck, bc, lo, Some(h8_96))?
-        let h8_97 = i32_t(ck)
-        hi = rc.coerce(ck, bc, hi, Some(h8_97))?
-        ty = i32_t(ck)
+        // `usize` when the body indexes with the loop variable (decision ergo-infer), else the literals' default `i32` (D-003)
+        let indexed = range_var_indexes(ck, f)?
+        let var_default = if indexed { usize_t(ck) } else { i32_t(ck) }
+        let binding = expr.node_span(ck, f.pattern)
+        ck.scopes.literal_range_vars.push(scopes.LiteralRangeVar { binding, indexed })?
+        lo = rc.coerce(ck, bc, lo, Some(var_default))?
+        hi = rc.coerce(ck, bc, hi, Some(var_default))?
+        ty = var_default
         let h8_98 = trycoalesce.hty_of(ck, lo)
         let h8_99 = trycoalesce.hty_of(ck, hi)
         if core.is_err(h8_98) or core.is_err(h8_99) {
@@ -595,6 +599,99 @@ pub fn check_for_range(
         false,
         Some(var_ty),
     )
+}
+
+/// `for i in 0..5` over two untyped constants: the body indexes with `i` (`xs[i]`, `xs[i + 1]`, `xs[i..]`), so `i`
+/// is `usize`, the type an index must have (decision ergo-infer).  Read off the syntax before the body is checked; a
+/// body that binds the same name again keeps `i32`.
+fn range_var_indexes(ck: &mut Checker, f: ast.For) Abort!bool {
+    let lv = match untaken.node_kind(ck, f.pattern) {
+        Some(Kind.BindPat(x)) => x,
+        _ => return Ok(false),
+    }
+    var stack = List(ast.NodeId).init(ck.ds.alloc())
+    var terms = List(ast.NodeId).init(ck.ds.alloc())
+    let r = indexes_with(ck, lv, f.body, &mut stack, &mut terms)
+    stack.deinit()
+    terms.deinit()
+    r
+}
+
+/// `body` indexes with the loop variable `lv` and binds no other `lv`: the walk over `body` (`stack`) looks into each
+/// index and slice bound (`terms`).
+fn indexes_with(
+    ck: &mut Checker,
+    lv: ast.BindPat,
+    body: ast.NodeId,
+    stack: &mut List(ast.NodeId),
+    terms: &mut List(ast.NodeId),
+) Abort!bool {
+    push_node(stack, body)?
+    var indexes = false
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        terms.clear()
+        match untaken.node_kind(ck, cur) {
+            Some(Kind.Index(ix)) => push_node(terms, ix.index)?,
+            Some(Kind.SliceExpr(sx)) => {
+                if sx.lo is Some(lo) { push_node(terms, lo)? }
+                if sx.hi is Some(hi) { push_node(terms, hi)? }
+            },
+            // another binding of the name (`let i = ..`, a closure's `|i|`, a pattern, a nested `for i`) may hide the
+            // loop variable where it indexes: keep the literals' `i32`, as before (the walk does not track scopes)
+            Some(Kind.BindPat(p)) => {
+                if same_binding(p, lv) { return Ok(false) }
+            },
+            Some(Kind.Param(p)) => {
+                if p.name.i == lv.name.i and p.hygiene == lv.hygiene { return Ok(false) }
+            },
+            _ => {},
+        }
+        if index_arith_on(ck, lv, terms)? { indexes = true }  // the whole body is walked: a later binding may hide it
+        macros.ast_kids(&ck.ast, cur, stack)?
+    }
+    Ok(indexes)
+}
+
+fn same_binding(a: ast.BindPat, b: ast.BindPat) bool {
+    a.name.i == b.name.i and a.hygiene == b.hygiene
+}
+
+/// One of `terms` (emptied) is the loop variable `lv` or integer arithmetic on it (`i`, `i + 1`, `(2 * i) % n`,
+/// `i..i + 2`).
+fn index_arith_on(ck: &mut Checker, lv: ast.BindPat, terms: &mut List(ast.NodeId)) Abort!bool {
+    while terms.len() > 0 {
+        let cur = terms.pop() ?? break
+        match untaken.node_kind(ck, cur) {
+            Some(Kind.Name(n)) => {
+                if n.ident.i == lv.name.i and n.hygiene == lv.hygiene { return Ok(true) }
+            },
+            Some(Kind.Paren(p)) => push_node(terms, p.inner)?,
+            Some(Kind.Binary(b)) => {
+                if is_index_arith(b.op) {
+                    push_node(terms, b.lhs)?
+                    push_node(terms, b.rhs)?
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+fn is_index_arith(op: ast.Op) bool {
+    match op {
+        Op.Add |
+            Op.Sub |
+            Op.Mul |
+            Op.Div |
+            Op.Rem |
+            Op.AddWrap |
+            Op.SubWrap |
+            Op.MulWrap |
+            Op.DotDot => true,
+        _ => false,
+    }
 }
 
 fn diverging_for2(
