@@ -10,6 +10,11 @@
   file; nothing else was changed.
 * `version-1.21.1.json` -- `data/pc/1.21.1/version.json` from the same
   commit.
+* `blockstates-1.21.1.json` -- `data/pc/1.21.1/blocks.json` from the same
+  commit, each block trimmed to `id`, `name`, `minStateId`, `maxStateId`,
+  `defaultState` and `states` (one block to a line).  The source of
+  `examples/minecraft/src/mc/blocks.charmi`, which
+  `examples/minecraft/scripts/gen_data.py` writes (decisions D-2910).
 
 The packet descriptions were also checked against minecraft.wiki's protocol
 page for 1.21.1: <https://minecraft.wiki/w/Java_Edition_protocol?oldid=2789623>

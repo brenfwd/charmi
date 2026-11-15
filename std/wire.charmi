@@ -87,7 +87,9 @@ pub const Bools = enum { Strict, Nonzero }
 /// A length prefix: the protocol's varint kind (read as an `i32`: a negative
 /// length is `Negative`), or an unsigned fixed-width integer in the
 /// protocol's byte order.
-pub const Prefix = enum { Varint, U8, U16, U32 }
+/// `Decimal` is a text length: ASCII decimal digits, then CRLF (RESP's
+/// `$5\r\n` after its type byte); at most `u32.MAX`.
+pub const Prefix = enum { Varint, U8, U16, U32, Decimal }
 
 /// What a string's `max` counts.  The byte cap checked on the prefix before
 /// anything is read is `max` for `Bytes`, `4 * max` for `Scalars` and
@@ -182,8 +184,11 @@ pub const bits = struct {
 /// `@wire.present_if("flag")` on a `?T` field: present (with no presence
 /// byte) when the earlier field `flag` (a `bool`, integer or plain enum) is
 /// nonzero, `None` when it is zero: WebSocket's masking key after its
-/// `MASK` bit, MQTT's packet id when QoS > 0.  Encode writes the value when
-/// the flag is set (`None` there is `Missing`) and nothing when it is not.
+/// `MASK` bit.  `"header.qos"` reads the flag `qos` of the earlier struct
+/// field `header` (MQTT PUBLISH's packet id when QoS > 0, `qos` being in the
+/// fixed header).  Encode writes the value when the flag is set (`None` there
+/// is `Missing`, naming the flag) and nothing when it is not (a value there
+/// is `Unexpected`).
 pub const present_if = struct {
     pub field: []u8,
 }
@@ -192,6 +197,14 @@ pub const present_if = struct {
 /// `dispatch` matches (a varint of the protocol's kind before the fields).
 pub const packet = struct {
     pub id: i32,
+}
+
+/// `@wire.skip(&[id, ..])` on a dispatch enum: the packet ids of its state
+/// that are known and ignored.  `dispatch_skipping` gives `None` for them
+/// (their fields unread); `skipped(E)` is the list.  An enum without it
+/// skips nothing.
+pub const skip = struct {
+    pub ids: []i32,
 }
 
 /// The run-time context of a decode or encode: the protocol version that
@@ -212,6 +225,9 @@ pub const Ctx = struct {
 /// bytes after "..".
 pub const PATH_MAX: usize = 64
 
+// The longest note (a `@wire.present_if` flag, a reason) a `Fault` remembers.
+const NOTE_MAX: usize = 32
+
 /// Where and what: `field()` is the path (`Login.name`, `Outer.inner.x`),
 /// `offset` the byte where the faulty item starts; `value` and `max` as each
 /// `Error` variant says (0 when unused).
@@ -225,9 +241,16 @@ pub const Fault = struct {
     pub max: u64,
     // What a `TooLong` length counts (its message names it).
     measure: Measure,
+    // The `@wire.present_if` flag a `Missing` / `Unexpected` is about ("" for a version), or an `Invalid`'s reason.
+    note: [NOTE_MAX]u8,
+    note_len: usize,
 
     /// The field path: `Login.name`.
     pub fn field(self: &Self) []u8 { self.path.slice(0, self.path_len) ?? "" }
+
+    /// A short note: the flag (`mask`, `header.qos`) of the `@wire.present_if` that a `Missing` or `Unexpected` is
+    /// about, or the reason a custom codec gave to `invalid_because`.
+    pub fn note(self: &Self) []u8 { self.note.slice(0, self.note_len) ?? "" }
 
     // This fault with the path `outer.<path>` (or `outer`), keeping the
     // tail after ".." when it is longer than `PATH_MAX`.
@@ -236,12 +259,12 @@ pub const Fault = struct {
         let sep: usize = if inner.len > 0 { 1 } else { 0 }
         let total = outer.len +% sep +% inner.len
         let n = if total > PATH_MAX { PATH_MAX } else { total }
-        let skip = total -% n
+        let dropped = total -% n
         var a: [PATH_MAX]u8 = [0u8] ** PATH_MAX
         for k in 0..PATH_MAX {
             if k >= n { break }
-            let i = skip +% k
-            a[k] = if skip > 0 and k < 2 {
+            let i = dropped +% k
+            a[k] = if dropped > 0 and k < 2 {
                 b'.'
             } else if i < outer.len {
                 *(outer.get(i) ?? break)
@@ -257,7 +280,9 @@ pub const Fault = struct {
             offset: self.offset,
             value: self.value,
             max: self.max,
-            measure: self.measure
+            measure: self.measure,
+            note: self.note,
+            note_len: self.note_len
         }
     }
 
@@ -269,13 +294,15 @@ pub const Fault = struct {
             offset: self.offset,
             value: self.value,
             max: self.max,
-            measure: m
+            measure: m,
+            note: self.note,
+            note_len: self.note_len
         }
     }
 }
 
-// What a length counts: items or a plain number, bytes, or a string's units.
-const Measure = enum { Plain, Bytes, Scalars, Utf16 }
+// What a fault's number counts: items or a plain number, bytes, or a string's units.  `SignedBits` / `UnsignedBits` mark an `OutOfRange` (its message prints the range).
+const Measure = enum { Plain, Bytes, Scalars, Utf16, SignedBits, UnsignedBits }
 
 // " bytes", " UTF-16 units", ..: the word after a length in a message.
 fn measure_word(m: Measure) []u8 {
@@ -284,7 +311,31 @@ fn measure_word(m: Measure) []u8 {
         Measure.Bytes => " bytes",
         Measure.Scalars => " scalars",
         Measure.Utf16 => " UTF-16 units",
+        // (An `OutOfRange` prints its range, not a unit.)
+        Measure.SignedBits => "",
+        Measure.UnsignedBits => "",
     }
+}
+
+// The bounds of an `OutOfRange`: `bits` wide, signed or not.
+fn range_lo(bits: u64, m: Measure) i64 {
+    if m == Measure.SignedBits { 0 -% (1 as i64).shl_wrapping(bits -% 1) } else { 0 }
+}
+
+fn range_hi(bits: u64, m: Measure) u64 {
+    if m == Measure.SignedBits {
+        if bits >= 64 { i64.MAX as u64 } else { (1 as u64).shl_wrapping(bits -% 1) -% 1 }
+    } else if bits >= 64 {
+        u64.MAX
+    } else {
+        (1 as u64).shl_wrapping(bits) -% 1
+    }
+}
+
+// `OutOfRange` for `value` in a `bits`-wide signed or unsigned slot.
+fn out_of_range(comptime field: []u8, offset: usize, value: i64, bits: u64, signed: bool) Error {
+    let m = if signed { Measure.SignedBits } else { Measure.UnsignedBits }
+    Error.OutOfRange(fault(field, offset, value, bits).counting(m))
 }
 
 fn measure_of(comptime u: Unit) Measure {
@@ -333,6 +384,10 @@ pub const Error = enum {
     /// Encode: a `@wire.since` / `@wire.until` field is `None` at a version where the
     /// protocol has it.
     Missing(Fault),
+    /// Encode: a `@wire.present_if` field has a value, but its flag (`flag()`) is clear, so the protocol has no
+    /// place for it (a `@wire.since` / `@wire.until` field outside its versions is not an error: one struct serves
+    /// every version).
+    Unexpected(Fault),
     /// `value` bytes left after the message or sub-message (`field`).
     TrailingBytes(Fault),
     /// Encode could not grow its buffer.
@@ -354,6 +409,7 @@ pub const Error = enum {
             Error.OutOfRange(f) => Some(f),
             Error.TooDeep(f) => Some(f),
             Error.Missing(f) => Some(f),
+            Error.Unexpected(f) => Some(f),
             Error.TrailingBytes(f) => Some(f),
             Error.OutOfMemory => None,
         }
@@ -391,11 +447,22 @@ pub const Error = enum {
                 f.value,
                 f.offset,
             ).write_to(w),
-            Error.VarIntTooLong(f) => fmt(
-                "`{}`: varint too long (at byte {})",
-                f.field(),
-                f.offset,
-            ).write_to(w),
+            // `max` is the byte cap that was exceeded; 0: not canonical or out of range.
+            Error.VarIntTooLong(f) => if f.max == 0 {
+                fmt(
+                    "`{}`: varint is not canonical or out of range (at byte {})",
+                    f.field(),
+                    f.offset,
+                ).write_to(w)
+            } else {
+                fmt(
+                    "`{}`: varint is longer than its cap of {} {} (at byte {})",
+                    f.field(),
+                    f.max,
+                    bytes_word(f.max.bit_cast(i64)),
+                    f.offset,
+                ).write_to(w)
+            },
             Error.BadUtf8(f) => fmt(
                 "`{}`: invalid UTF-8 (at byte {})",
                 f.field(),
@@ -419,17 +486,25 @@ pub const Error = enum {
                 f.value,
                 f.offset,
             ).write_to(w),
-            Error.Invalid(f) => fmt(
-                "`{}`: invalid value {} (at byte {})",
-                f.field(),
-                f.value,
-                f.offset,
-            ).write_to(w),
+            Error.Invalid(f) => if f.note_len > 0 {
+                fmt(
+                    "`{}`: invalid value {}: {} (at byte {})",
+                    f.field(),
+                    f.value,
+                    f.note(),
+                    f.offset,
+                ).write_to(w)
+            } else {
+                fmt("`{}`: invalid value {} (at byte {})", f.field(), f.value, f.offset).write_to(w)
+            },
             Error.OutOfRange(f) => fmt(
-                "`{}`: value {} does not fit in {} bits",
+                "`{}`: value {} is outside {}..{} ({} bits, at byte {})",
                 f.field(),
                 f.value,
+                range_lo(f.max, f.measure),
+                range_hi(f.max, f.measure),
                 f.max,
+                f.offset,
             ).write_to(w),
             Error.TooDeep(f) => fmt(
                 "`{}`: nesting deeper than {} (at byte {})",
@@ -437,9 +512,19 @@ pub const Error = enum {
                 f.max,
                 f.offset,
             ).write_to(w),
-            Error.Missing(f) => fmt(
-                "`{}`: no value, but the message has the field here",
+            Error.Missing(f) => if f.note_len > 0 {
+                fmt(
+                    "`{}`: no value, but `{}` is set, so the field is present",
+                    f.field(),
+                    f.note(),
+                ).write_to(w)
+            } else {
+                fmt("`{}`: no value, but the message has the field here", f.field()).write_to(w)
+            },
+            Error.Unexpected(f) => fmt(
+                "`{}`: has a value, but `{}` is clear, so the field is absent",
                 f.field(),
+                f.note(),
             ).write_to(w),
             Error.TrailingBytes(f) => fmt(
                 "`{}`: {} {} after the message (at byte {})",
@@ -469,6 +554,7 @@ pub const Error = enum {
             Error.OutOfRange(_) => "OutOfRange",
             Error.TooDeep(_) => "TooDeep",
             Error.Missing(_) => "Missing",
+            Error.Unexpected(_) => "Unexpected",
             Error.TrailingBytes(_) => "TrailingBytes",
             Error.OutOfMemory => "OutOfMemory",
         }
@@ -493,7 +579,9 @@ pub const Error = enum {
                 offset: offset,
                 value: f.value,
                 max: f.max,
-                measure: f.measure
+                measure: f.measure,
+                note: f.note,
+                note_len: f.note_len
             }),
             None => self,
         }
@@ -523,6 +611,7 @@ pub const Error = enum {
             Error.OutOfRange(_) => Error.OutOfRange(f),
             Error.TooDeep(_) => Error.TooDeep(f),
             Error.Missing(_) => Error.Missing(f),
+            Error.Unexpected(_) => Error.Unexpected(f),
             Error.TrailingBytes(_) => Error.TrailingBytes(f),
             Error.OutOfMemory => Error.OutOfMemory,
         }
@@ -532,6 +621,22 @@ pub const Error = enum {
 /// A custom codec's rejection of a value: `Error.Invalid` at byte `offset`
 /// (the path is the field the codec decodes).
 pub fn invalid(offset: usize, value: i64) Error { Error.Invalid(fault("", offset, value, 0)) }
+
+/// `invalid` with a reason ("bad checksum"): a literal, kept in the error (the first 32 bytes, or its tail after ".."),
+/// so the error still holds no reference.  `format` prints "`Msg.crc`: invalid value 9: bad checksum (at byte 4)".
+pub fn invalid_because(offset: usize, value: i64, comptime why: []u8) Error {
+    let f = conditional("", offset, why)
+    Error.Invalid(Fault {
+        path: f.path,
+        path_len: f.path_len,
+        offset: offset,
+        value: value,
+        max: 0,
+        measure: Measure.Plain,
+        note: f.note,
+        note_len: f.note_len
+    })
+}
 
 /// A custom codec's rejection of a length over its limit: `Error.TooLong` at byte `offset`, the offending `value`
 /// and the limit `max` ("length 70000 exceeds max 1024").
@@ -559,23 +664,44 @@ fn fault(comptime field: []u8, offset: usize, value: i64, max: u64) Fault {
         offset: offset,
         value: value,
         max: max,
-        measure: Measure.Plain
+        measure: Measure.Plain,
+        note: [0u8] ** NOTE_MAX,
+        note_len: 0
+    }
+}
+
+// A `Fault` about the `@wire.present_if` flag `note`.
+fn conditional(comptime field: []u8, offset: usize, comptime note: []u8) Fault {
+    Fault {
+        path: comptime path_bytes(field),
+        path_len: comptime path_len(field),
+        offset: offset,
+        value: 0,
+        max: 0,
+        measure: Measure.Plain,
+        note: comptime clipped(NOTE_MAX, note),
+        note_len: comptime clipped_len(NOTE_MAX, note)
     }
 }
 
 // The bytes of `field` that a `Fault` keeps: all of it, or ".." and its tail.
-fn path_bytes(field: []u8) [PATH_MAX]u8 {
-    var a: [PATH_MAX]u8 = [0u8] ** PATH_MAX
-    let n = path_len(field)
-    let skip = field.len -% n
-    for k in 0..PATH_MAX {
+fn path_bytes(field: []u8) [PATH_MAX]u8 { clipped(PATH_MAX, field) }
+
+fn path_len(field: []u8) usize { clipped_len(PATH_MAX, field) }
+
+// `s` in an `N`-byte array: all of it, or ".." and its tail.
+fn clipped(comptime N: usize, s: []u8) [N]u8 {
+    var a: [N]u8 = [0u8] ** N
+    let n = clipped_len(N, s)
+    let dropped = s.len -% n
+    for k in 0..N {
         if k >= n { break }
-        a[k] = if skip > 0 and k < 2 { b'.' } else { *(field.get(skip +% k) ?? break) }
+        a[k] = if dropped > 0 and k < 2 { b'.' } else { *(s.get(dropped +% k) ?? break) }
     }
     a
 }
 
-fn path_len(field: []u8) usize { if field.len > PATH_MAX { PATH_MAX } else { field.len } }
+fn clipped_len(comptime N: usize, s: []u8) usize { if s.len > N { N } else { s.len } }
 
 // The bytes `n` needs beyond the `have` that remain (n > have).
 fn missing(n: usize, have: usize) i64 { (n -% have).bit_cast(i64) }
@@ -766,9 +892,9 @@ pub const In = struct {
                 return Err(Error.Invalid(fault(field, off, c as i64, 0)))
             }
             n = n.checked_mul(10)
-                ?? return Err(Error.OutOfRange(fault(field, at, i64.MAX, width(T))))
+                ?? return Err(out_of_range(field, at, i64.MAX, width(T), signed_int(T)))
             n = n.checked_add((c -% b'0') as u64)
-                ?? return Err(Error.OutOfRange(fault(field, at, i64.MAX, width(T))))
+                ?? return Err(out_of_range(field, at, i64.MAX, width(T), signed_int(T)))
             k = k +% 1
         }
         comptime if T == u64 {
@@ -776,13 +902,13 @@ pub const In = struct {
         }
         let v: i64 = if neg {
             if n > (i64.MAX as u64) +% 1 {
-                return Err(Error.OutOfRange(fault(field, at, i64.MIN, width(T))))
+                return Err(out_of_range(field, at, i64.MIN, width(T), signed_int(T)))
             }
             0 -% n.bit_cast(i64)
         } else {
-            i64.try_from(n) ?? return Err(Error.OutOfRange(fault(field, at, i64.MAX, width(T))))
+            i64.try_from(n) ?? return Err(out_of_range(field, at, i64.MAX, width(T), signed_int(T)))
         }
-        Ok(T.try_from(v) ?? return Err(Error.OutOfRange(fault(field, at, v, width(T)))))
+        Ok(T.try_from(v) ?? return Err(out_of_range(field, at, v, width(T), signed_int(T))))
     }
 
     /// A fixed-width integer or float in byte order `e`.
@@ -851,7 +977,7 @@ pub const In = struct {
         var last: u8 = 0
         var prev: u8 = 0
         loop {
-            if i == max_bytes { return Err(Error.VarIntTooLong(fault(field, at, 0, 0))) }
+            if i == max_bytes { return Err(Error.VarIntTooLong(fault(field, at, 0, max_bytes))) }
             prev = last
             last = self.byte(field, data)?
             acc = acc | ((last & 0x7f) as u64).shl_wrapping(7 *% i)
@@ -954,6 +1080,8 @@ pub const In = struct {
             Ok(self.fixed(field, data, u8, proto.endian)? as i64)
         } else if p == Prefix.U16 {
             Ok(self.fixed(field, data, u16, proto.endian)? as i64)
+        } else if p == Prefix.Decimal {
+            self.decimal(field, data, i64, DECIMAL_TERM)
         } else {
             Ok(self.fixed(field, data, u32, proto.endian)? as i64)
         }
@@ -1148,7 +1276,7 @@ pub const Out = struct {
         let end = self.buf.len()
         match self.length_capped(field, proto, p, comptime max_bytes ?? 0, body, max) {
             Ok(_) => {},
-            Err(e) => return Err(e.at(start)),
+            Err(e) => return Err(e.at(start).counting(Measure.Bytes)),
         }
         // Rotate the prefix (written at the end) in front of the body.
         let len = self.buf.len()
@@ -1185,6 +1313,23 @@ pub const Out = struct {
             i = i +% 1
         }
         Ok()
+    }
+
+    /// `n` in ASCII decimal digits, then `term` (`In.decimal`'s inverse for
+    /// a length or count: RESP's `:42\r\n` after its type byte).
+    pub fn decimal(self: &mut Self, n: u64, comptime term: []u8) Error!void {
+        // 20 digits hold every `u64`.
+        var digits: [20]u8 = [0u8] ** 20
+        var k: usize = 20
+        var v = n
+        while k > 0 {
+            k = k - 1
+            digits[k] = b'0' +% (v % 10).truncate(u8)
+            v = v / 10
+            if v == 0 { break }
+        }
+        self.raw(digits.slice(k, 20) ?? "")?
+        self.raw(term)
     }
 
     pub fn boolean(self: &mut Self, comptime field: []u8, v: bool) Error!void {
@@ -1288,6 +1433,7 @@ pub const Out = struct {
         } else if p == Prefix.U16 {
             u16.MAX as usize
         } else {
+            // `U32` and `Decimal`.
             u32.MAX as usize
         }
         let limit = if max < cap { max } else { cap }
@@ -1300,6 +1446,8 @@ pub const Out = struct {
             self.fixed(field, u8, proto.endian, n.truncate(u8))
         } else if p == Prefix.U16 {
             self.fixed(field, u16, proto.endian, n.truncate(u16))
+        } else if p == Prefix.Decimal {
+            self.decimal(n as u64, DECIMAL_TERM)
         } else {
             self.fixed(field, u32, proto.endian, n.truncate(u32))
         }
@@ -1566,34 +1714,46 @@ pub fn dispatch(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx)
 }
 
 /// `dispatch` for a state whose packets `E` handles some and ignores
-/// others: `None` for an id in `skip` (known, ignored: its fields are not
-/// read), `UnknownId` for an id in neither.  An id `E` has a packet for is
-/// decoded even when `skip` lists it.
+/// others: `None` for an id in `E`'s `@wire.skip(..)` (known, ignored: its
+/// fields are not read), `UnknownId` for an id in neither.  An id `E` has a
+/// packet for is decoded even when `@wire.skip` lists it.
 ///
-///     match dispatch_skipping(MC, LoginIn, packet, cx, &[LOGIN_PLUGIN_RESPONSE])? {
+///     @wire.skip(&[LOGIN_PLUGIN_RESPONSE, LOGIN_COOKIE_RESPONSE])
+///     pub const LoginIn = enum { Start(LoginStart), Acknowledged(LoginAcknowledged) }
+///
+///     match dispatch_skipping(MC, LoginIn, packet, cx)? {
 ///         Some(p) => handle(p),
 ///         None => {},
 ///     }
-pub fn dispatch_skipping(
-    comptime proto: Protocol,
-    comptime E: type,
-    data: []u8,
-    cx: Ctx,
-    skip: []i32,
-) Error!?E {
+pub fn dispatch_skipping(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx) Error!?E {
     comptime check_dispatch(E)
     var r = In { pos: 0 }
     let id = r.varint(comptime short_name(E), data, i32, proto.varint)?
     match dispatch_id(proto, E, data, &mut r, id, cx)? {
         Some(p) => Ok(Some(p)),
         None => {
-            for s in skip {
-                if s == id { return Ok(None) }
-            }
+            if is_skipped(E, id) { return Ok(None) }
             Err(Error.UnknownId(fault(comptime short_name(E), 0, id as i64, 0)))
         },
     }
 }
+
+/// The ids `E`'s `@wire.skip(..)` lists (empty without one).
+pub fn skipped(comptime E: type) []i32 {
+    comptime {
+        match annotation.of_type(E, skip) { Some(s) => s.ids, None => &NO_IDS }
+    }
+}
+
+/// `id` is in `E`'s `@wire.skip(..)`.
+pub fn is_skipped(comptime E: type, id: i32) bool {
+    for s in skipped(E) {
+        if s == id { return true }
+    }
+    false
+}
+
+const NO_IDS: [0]i32 = []
 
 // The packet of `E` with id `id` (read already), decoded from `r` to the
 // end of `data`; None when `E` has no packet with that id at `cx`'s version.
@@ -1756,7 +1916,7 @@ fn read_fields(
     cx: Ctx,
     comptime path: []u8,
 ) Error!P {
-    // The values of the fields a `@wire.present_if` names, as they are read.
+    // For each `@wire.present_if` field (by its own index): whether its flag is set, once the flag is read.
     var flags: [P.fields.len]i64 = [0i64] ** P.fields.len
     Ok(build(P, fn (comptime f) {
         let v = comptime if bit_slot(P, f.name).is_some() {
@@ -1772,7 +1932,7 @@ fn read_fields(
                 proto,
                 f.ty,
                 comptime f.annotation(field),
-                flags[comptime flag_index(P, f.annotation(present_if))] != 0,
+                flags[comptime field_index(P, f.name) ?? 0] != 0,
                 data,
                 r,
                 cx,
@@ -1790,8 +1950,12 @@ fn read_fields(
                 comptime field_path(path, f.name),
             )?
         }
-        comptime if is_flag(P, f.name) {
-            flags[comptime field_index(P, f.name) ?? 0] = flag_value(f.ty, &v)
+        // Each field that is `@wire.present_if` this one (or a field of it) learns its flag.
+        comptime for g in P.fields {
+            comptime if flag_root(g.annotation(present_if)) == f.name {
+                flags[comptime field_index(P, g.name)
+                    ?? 0] = flag_value_at(f.ty, &v, comptime flag_tail(g.annotation(present_if)))
+            }
         }
         v
     }))
@@ -1832,12 +1996,18 @@ fn write_fields(
                 comptime field_path(path, f.name),
             )?
         } else if f.annotation(present_if).is_some() and is_option(f.ty) {
-            let flag = &@field(*p, comptime flag_name(f.annotation(present_if)))
+            let root = &@field(*p, comptime flag_root(f.annotation(present_if)))
             write_present(
                 proto,
                 f.ty,
                 comptime f.annotation(field),
-                flag_value(flag_type(P, f.annotation(present_if)), flag) != 0,
+                flag_value_at(
+                    comptime holder_type(P, flag_name(f.annotation(present_if))),
+                    root,
+                    comptime flag_tail(f.annotation(present_if)),
+                ) !=
+                    0,
+                comptime flag_name(f.annotation(present_if)),
                 &@field(*p, f.name),
                 out,
                 cx,
@@ -1906,27 +2076,45 @@ fn write_member(
 ) Error!void {
     // (A versioned field that is not `?T` is `check_struct`'s error.)
     comptime if v.given() and is_option(T) {
-        write_present(proto, T, a, v.has(cx.version), x, out, cx, path)
+        write_present(proto, T, a, v.has(cx.version), "", x, out, cx, path)
     } else {
         write_field(proto, T, a, x, out, cx, path)
     }
 }
 
 // A `?T` field with no presence byte: its value when `present` (`None`
-// there is `Missing`), nothing when not.
+// there is `Missing`), nothing when not.  `flag` is the `@wire.present_if`
+// flag ("" for a versioned field): a value with the flag clear is `Unexpected`,
+// where a versioned field's value outside its versions is dropped.
 fn write_present(
     comptime proto: Protocol,
     comptime T: type,
     comptime a: ?field,
     present: bool,
+    comptime flag: []u8,
     x: &T,
     out: &mut Out,
     cx: Ctx,
     comptime path: []u8,
 ) Error!void {
-    if not present { return Ok() }
+    if not present {
+        comptime if flag.len > 0 {
+            if (@payload_of(x, 0)).is_some() {
+                return Err(Error.Unexpected(conditional(path, out.mark(), flag)))
+            }
+        }
+        return Ok()
+    }
     let inner = @payload_of(x, 0)
-        ?? return Err(Error.Missing(fault(path, out.mark(), cx.version, 0)))
+        ?? return Err(
+            Error.Missing(
+                comptime if flag.len > 0 {
+                    conditional(path, out.mark(), flag)
+                } else {
+                    fault(path, out.mark(), cx.version, 0)
+                },
+            ),
+        )
     write_field(proto, option_inner(T), a, inner, out, cx, path)
 }
 
@@ -2058,7 +2246,7 @@ fn write_bits(
         unsigned_fits
     }
     if not fits {
-        return Err(Error.OutOfRange(fault(path, out.mark(), value, s.width as u64)))
+        return Err(out_of_range(path, out.mark(), value, s.width as u64, comptime signed_int(T)))
     }
     let placed = (value.bit_cast(u64) & (comptime low_mask(s.width))).shl_wrapping(
         comptime slot_shift(s),
@@ -2085,21 +2273,57 @@ fn field_index(comptime P: type, comptime name: []u8) ?usize {
     None
 }
 
+// The text of a `@wire.present_if`: "mask", or "header.qos" (the field `qos` of the earlier struct field `header`).
 fn flag_name(comptime c: ?present_if) []u8 {
     match c { Some(x) => x.field, None => "" }
 }
 
-// The index of the field a `@wire.present_if` names (`check_struct` checks it is there).
-fn flag_index(comptime P: type, comptime c: ?present_if) usize { field_index(P, flag_name(c)) ?? 0 }
-
-fn flag_type(comptime P: type, comptime c: ?present_if) type { P.fields[flag_index(P, c)].ty }
-
-// Some field of `P` is `@wire.present_if(name)`.
-fn is_flag(comptime P: type, comptime name: []u8) bool {
-    comptime for f in P.fields {
-        comptime if flag_name(f.annotation(present_if)) == name { return true }
+// The byte of `flag` that ends the field's name: its first '.'.
+fn dot_at(comptime flag: []u8) ?usize {
+    for k in 0..flag.len {
+        if *(flag.get(k) ?? break) == b'.' { return Some(k) }
     }
-    false
+    None
+}
+
+// The field of the struct that holds the flag ("header"), and the field inside it ("qos"; "" when the flag is
+// the field itself).
+fn root_of(comptime flag: []u8) []u8 {
+    match dot_at(flag) { Some(k) => flag.slice(0, k) ?? flag, None => flag }
+}
+
+fn tail_of(comptime flag: []u8) []u8 {
+    match dot_at(flag) { Some(k) => flag.slice(k +% 1, flag.len) ?? "", None => "" }
+}
+
+fn flag_root(comptime c: ?present_if) []u8 { root_of(flag_name(c)) }
+
+fn flag_tail(comptime c: ?present_if) []u8 { tail_of(flag_name(c)) }
+
+// The type of the field `flag` starts with (a `bool`, an integer, or the struct that holds the flag).
+fn holder_type(comptime P: type, comptime flag: []u8) type { member_type(P, root_of(flag)) }
+
+// The type of the flag itself.
+fn flag_type(comptime P: type, comptime flag: []u8) type {
+    comptime if tail_of(flag).len > 0 {
+        member_type(holder_type(P, flag), tail_of(flag))
+    } else {
+        holder_type(P, flag)
+    }
+}
+
+// The type of `T`'s field `name` (a struct holding a flag).
+fn member_type(comptime T: type, comptime name: []u8) type {
+    T.fields[field_index(T, name) ?? 0].ty
+}
+
+// The value of the flag `tail` inside `x` (`x` itself when `tail` is empty).
+fn flag_value_at(comptime T: type, x: &T, comptime tail: []u8) i64 {
+    comptime if tail.len == 0 {
+        flag_value(T, x)
+    } else {
+        flag_value(member_type(T, tail), &@field(*x, tail))
+    }
 }
 
 // A flag's value: nonzero means "present".
@@ -2132,7 +2356,7 @@ fn read_field(
     } else if field_problem(T, a, path).len > 0 {
         @compile_error(field_problem(T, a, path))
     } else if has_codec(T) {
-        comptime if not T.has("wire_decode") {
+        comptime if not has_decoder(T) {
             @compile_error(
                 text.fmt(
                     "std.wire: `{}` is a `{}`, which has `wire_encode` but no `wire_decode`, so it cannot be decoded",
@@ -2140,7 +2364,7 @@ fn read_field(
                 ),
             )
         }
-        match T.wire_decode(proto, r, data, cx) {
+        match custom_decode(proto, T, r, data, cx) {
             Ok(v) => Ok(v),
             Err(e) => Err(e.under(path)),
         }
@@ -2264,7 +2488,7 @@ fn write_field(
     } else if field_problem(T, a, path).len > 0 {
         @compile_error(field_problem(T, a, path))
     } else if has_codec(T) {
-        comptime if not T.has("wire_encode") {
+        comptime if not has_encoder(T) {
             @compile_error(
                 text.fmt(
                     "std.wire: `{}` is a `{}`, which has `wire_decode` but no `wire_encode`, so it cannot be encoded",
@@ -2272,7 +2496,7 @@ fn write_field(
                 ),
             )
         }
-        match v.wire_encode(proto, out, cx) {
+        match custom_encode(proto, T, v, out, cx) {
             Ok(_) => Ok(),
             Err(e) => Err(e.under(path)),
         }
@@ -2386,10 +2610,13 @@ fn write_field(
 const EMPTY_PROTOCOL: []u8 =
     "std.wire: the protocol's `max_len` is 0, so every length-prefixed field without its own `max` would have to be empty: give the longest length the protocol allows (`max_len: 65535`)"
 
-// The error for `max_bytes` on a field whose length prefix is fixed-width.
+// What ends a `Prefix.Decimal` length.
+const DECIMAL_TERM: []u8 = "\r\n"
+
+// The error for `max_bytes` on a field whose length prefix is not a varint.
 fn fixed_prefix_cap(comptime path: []u8) []u8 {
     text.fmt(
-        "std.wire: `{}`: `max_bytes` caps a varint length prefix, but this field's prefix is fixed-width: add `prefix = .Varint`, or drop `max_bytes`",
+        "std.wire: `{}`: `max_bytes` caps a varint length prefix, but this field's prefix is not a varint: add `prefix = .Varint`, or drop `max_bytes`",
         path,
     )
 }
@@ -2499,9 +2726,43 @@ fn option_inner(comptime T: type) type { T.variants[0].payload }
 // `T` defines its own wire form (`wire_decode` / `wire_encode`).
 fn has_codec(comptime T: type) bool {
     comptime if T.kind_of == TypeKind.Struct or (T.kind_of == TypeKind.Enum and not is_option(T)) {
-        return T.has("wire_decode") or T.has("wire_encode")
+        return has_decoder(T) or has_encoder(T)
     }
     false
+}
+
+// A custom codec's reader: `wire_decode(proto, r, data, cx)`, or `wire_read(proto, r, data)` when it needs no `Ctx`.
+fn has_decoder(comptime T: type) bool { T.has("wire_decode") or T.has("wire_read") }
+
+// Its writer: `wire_encode(self, proto, out, cx)` or `wire_write(self, proto, out)`.
+fn has_encoder(comptime T: type) bool { T.has("wire_encode") or T.has("wire_write") }
+
+fn custom_decode(
+    comptime proto: Protocol,
+    comptime T: type,
+    r: &mut In,
+    data: []u8,
+    cx: Ctx,
+) Error!T {
+    comptime if T.has("wire_decode") {
+        T.wire_decode(proto, r, data, cx)
+    } else {
+        T.wire_read(proto, r, data)
+    }
+}
+
+fn custom_encode(
+    comptime proto: Protocol,
+    comptime T: type,
+    v: &T,
+    out: &mut Out,
+    cx: Ctx,
+) Error!void {
+    comptime if T.has("wire_encode") {
+        v.wire_encode(proto, out, cx)
+    } else {
+        v.wire_write(proto, out)
+    }
 }
 
 // An enum without payloads (a discriminant on the wire).
@@ -2683,6 +2944,15 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
         @compile_error(text.fmt("std.wire: `{}` (at `{}`) is not a struct", (P, path)))
     }
     comptime if linear_problem(P).len > 0 { @compile_error(linear_problem(P)) }
+    // A field std.wire cannot see would be left out of the wire form silently.
+    comptime if P.private_fields > 0 {
+        @compile_error(
+            text.fmt(
+                "std.wire: `{}` (at `{}`) has {} field(s) that are not `pub`, which std.wire cannot read or build: make every field of a wire message `pub`, or give `{}` a custom codec (`wire_decode` / `wire_encode`)",
+                (short_name(P), path, P.private_fields, short_name(P)),
+            ),
+        )
+    }
     comptime for f in P.fields {
         comptime if reaches(f.ty, P, 0) {
             comptime @compile_error_at(
@@ -2869,22 +3139,32 @@ fn flag_problem(
             field_path(path, name),
         )
     }
-    comptime if field_index(P, flag).is_none() {
+    comptime if field_index(P, root_of(flag)).is_none() {
         return text.fmt(
-            "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` has no field `{}` (a flag is a field of the same struct: copy an outer flag into it, or write a custom codec)",
-            (field_path(path, name), flag, short_name(P), flag),
+            "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` has no field `{}` (a flag is an earlier field of the same struct, or `\"outer.flag\"`: a field of an earlier struct field)",
+            (field_path(path, name), flag, short_name(P), root_of(flag)),
         )
     }
-    comptime if (field_index(P, flag) ?? 0) >= (field_index(P, name) ?? 0) {
+    comptime if (field_index(P, root_of(flag)) ?? 0) >= (field_index(P, name) ?? 0) {
         return text.fmt(
             "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` is not an earlier field: decode reads the flag first",
-            (field_path(path, name), flag, flag),
+            (field_path(path, name), flag, root_of(flag)),
         )
     }
-    comptime if not is_flag_type(P.fields[field_index(P, flag) ?? 0].ty) {
+    comptime if tail_of(flag).len > 0 {
+        comptime if holder_type(P, flag).kind_of != TypeKind.Struct or
+            has_codec(holder_type(P, flag)) or
+            field_index(holder_type(P, flag), tail_of(flag)).is_none() {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` is a `{}`, not a message struct with a field `{}`",
+                (field_path(path, name), flag, root_of(flag), holder_type(P, flag), tail_of(flag)),
+            )
+        }
+    }
+    comptime if not is_flag_type(flag_type(P, flag)) {
         return text.fmt(
             "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` is a `{}`; a flag is a `bool`, integer or plain enum",
-            (field_path(path, name), flag, flag, P.fields[field_index(P, flag) ?? 0].ty),
+            (field_path(path, name), flag, flag, flag_type(P, flag)),
         )
     }
     ""
@@ -3169,4 +3449,42 @@ test "a lenient varint length prefix does not drop bits past 32" {
     let plain = &[0x85u8, 0x80, 0x80, 0x80, 0x00, 1, 2, 3, 4, 5]  // an overlong 5 is accepted by the lenient kind
     var q = In { pos: 0 }
     testing.expect_eq(usize, 5, q.length("x", plain, TEST_PROTO, Prefix.Varint, 1000)?)?
+}
+
+const TEST_TEXT: Protocol = Protocol {
+    endian: Endian.Big,
+    varint: VarKind.LEB,
+    bools: Bools.Strict,
+    prefix: Prefix.Decimal,
+    max_len: 100,
+}
+
+const TestBulk = struct {
+    @field(.Bytes) body: []u8,
+    @field(.Str, prefix = .U8) tag: []u8,
+}
+
+test "a decimal length prefix is digits and CRLF (RESP's bulk length)" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    encode(TEST_TEXT, &TestBulk { body: "hello world", tag: "x" }, &mut out)?
+    testing.expect_eq([]u8, "11\r\nhello world\x01x", out.as_slice())?
+    let d = decode(TEST_TEXT, TestBulk, out.as_slice())?
+    testing.expect_eq([]u8, "hello world", d.body)?
+    match decode(TEST_TEXT, TestBulk, "101\r\nhello") {
+        Err(Error.TooLong(f)) => testing.expect_eq([]u8, "TestBulk.body", f.field())?,
+        _ => testing.expect(false)?,
+    }
+    match decode(TEST_TEXT, TestBulk, "1") {
+        Err(Error.Truncated(_)) => {},
+        _ => testing.expect(false)?,
+    }
+    match decode(TEST_TEXT, TestBulk, "-1\r\n") {
+        Err(Error.Negative(_)) => {},
+        _ => testing.expect(false)?,
+    }
+    var zero = Out.init(heap.page())
+    defer zero.deinit()
+    zero.decimal(0, "\r\n")?
+    testing.expect_eq([]u8, "0\r\n", zero.as_slice())?
 }
