@@ -1,90 +1,56 @@
 ---
 name: charmi-nav
 description: >-
-  Find code, docs and design decisions in the Charmi repository with small output: `./x map`, `./x outline`,
-  `./x sym`, `./x sig`, `./x hover`, `./x def`, `./x uses`, `./x grep`, `./x changed`, `./x doc`, `./x d`, `./x todo`, `./x st`. Use BEFORE reading or grepping any file under charmc/, std/, tests/ or docs/ --
-  especially docs/spec.md, docs/internals.md and docs/decisions.md (2 MB), which must never be read whole or paged
-  through with sed/cat.
+  Find code, docs, decisions and checklist items in the Charmi repository with small output (`./x find`, `at`,
+  `sym`, `sig`, `uses`, `grep`, `outline`, `map`, `doc`, `d`, `todo`, `st`, `changed`). Use BEFORE reading or
+  searching anything under charmc/, std/, tests/ or docs/; never read docs/spec.md, docs/internals.md or
+  docs/decisions.md (2 MB) whole.
 ---
 
-# Finding things in Charmi without paging through files
+# Finding things in Charmi
 
-Measured over 885 past agent transcripts: 40% of all shell output was `sed -n` paging and 14% `grep -n`, mostly
-over the compiler sources, `docs/spec.md`, `docs/decisions.md` and `docs/internals.md`. Every byte of it is re-read
-on every later turn. Ask for the exact thing instead; each command below prints a bounded answer and the line range
-to read next.
+Each command prints a bounded answer and the line range to read next.  Everything a later turn does not need is
+paid for again on every turn, so ask for the exact thing.
+
+**Start of a task, one call:** `./x st; ./x todo <checklist> -k <lane>; ./x map charmc/src -k <word>`.  If `./x st`
+reports a `scratch/STATE.md`, read that first.  Do not read a doc "for background".
+
+**Then one call per question.**  Name everything the checklist item needs, and ask for it together:
+`./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of 8+ lookups goes to a
+smallest-tier search agent that returns `file:line` conclusions (`charmi-delegate`).
 
 | You want | Run | Prints |
 |---|---|---|
-| Which file does X live in | `./x map [DIR] [-k WORD]` (default `charmc/src`; cap output with `-k` filters, not `\| head`) | each file: lines, header summary |
-| What is in a file | `./x outline FILE [A-B] [-k PAT]` (narrow with a line range or -k, not a pipe through sed/grep/head) | each declaration with `start-end` lines |
-| The declaration around a line (a hit, a diagnostic), or a line range | `./x at FILE:LINE` or `FILE:A-B`, several per call (replaces `sed -n 'A,Bp'` and `grep -A/-B/-C`) | LINE: whole declaration when <= 80 lines, else signature + 25 lines around it; A-B: those lines, max 200, then the outline of the rest and a `read FILE:C-B` pointer; a bad range is one error line |
-| One function, type or constant | `./x sym NAME... [paths...] [--sigs]` (several names: one block each) | the body (one definition); `--sigs`: and the signature of each function/type it references |
-| A function's signature and doc, not its body | `./x sig NAME... [paths...]` | signature, kind, doc comment, `start-end` |
-| What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
-| What a call on a line resolves to | `./x def FILE:LINE[:WORD]` | the same, plus where each is defined |
-| Who uses a name | `./x uses NAME... [paths...]` | each use with the declaration it is in |
-| A pattern, not a name (also `git grep -n -E 'a\|b' -- dirs`) | `./x grep [-i] [-F] [-w] [-l\|-c] [-m N] [-C N] [--at [N]] REGEX|-e RE [-e RE...] [paths...]` (a pattern git rejects is retried as basic regex, then fixed string, with a note) | hits grouped by file with the declaration and its range (`[check_attrs 812-861]`; Markdown: the nearest heading), at most 60 (`-m N`: N, the rest as per-file counts); `--at [N]`: then the first N (3) declarations hit, as `./x at` prints them; repeated `-e`: one block per pattern; no match: `closest names: ...` |
-| Everything about a few names at once | `./x find NAME... [paths...]` | per name: definition range + signature/doc (declaration text without a compiler) + uses grouped by declaration (max 20) |
-| What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched |
-| One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
-| A doc's table of contents | `./x doc internals` | headings with line ranges |
-| A list of items (backlog, checklist) | `./x doc backlog --items` (a heading narrows; `--lead 3`: each heading with 3 lines) | `start-end` and first line per list item, under its heading |
-| A decision | `./x d D-1953 2482` | those entries only |
-| Many decisions | `./x d D-1760..D-1769` (`-n 200` for more than 40 lines each) | more than 3 ids: title, 3 lines, line range each |
-| Decisions about a topic | `./x d -k 'wasm seed'` | matching titles with line ranges |
-| What is left in a slice | `./x todo 11c [-k LANE]` (no argument: every checklist with open items; `-k` matches items and headings; over 40 open items and no `-k`: counts per heading) | open items only |
+| Everything about a few names | `./x find NAME... [paths]` | per name: definition range, signature and doc, uses by declaration (max 20) |
+| A definition's body | `./x sym NAME... [paths] [--sigs]` | the body; `--sigs`: also the signature of what it references |
+| A signature and doc only | `./x sig NAME... [paths]` | signature, kind, doc comment, `start-end` |
+| Who uses a name | `./x uses NAME... [paths]` | each use with its declaration and range |
+| The names on a line; where a call goes | `./x hover FILE:LINE[:WORD]`; `./x def FILE:LINE[:WORD]` | types and signatures; plus the definition's place |
+| The declaration around a line, or a range | `./x at FILE:LINE` or `FILE:A-B`, several per call | the declaration (<= 80 lines, else signature + 25 lines around); a range up to 200 lines, then the outline of the rest |
+| What is in a file / a directory | `./x outline FILE [A-B] [-k PAT]`; `./x map [DIR] [-k WORD]` | declarations with `start-end`; files with size and header line |
+| A pattern | `./x grep REGEX [paths]`, `-e A -e B`; flags `-i -F -w -l -c -m N -C N --at [N] --include/--exclude GLOB -k PAT` | hits by file with declaration and range (Markdown: heading), max 60; `--at`: the first N declarations too; no match: closest names |
+| What a lane changed | `./x changed [BASE]` | files since the merge base, +/-, declarations touched |
+| A doc section; its contents; its list items | `./x doc NAME "heading"`; `./x doc NAME [-k PAT]`; `./x doc NAME --items` (`--lead N`) | the section (capped); headings with ranges; one line per item |
+| Decisions | `./x d D-1953 2482`; `./x d D-1760..D-1769`; `./x d -k 'wasm seed'` (`--full`, `-n N`) | the entries (40 lines each; over 3 ids: title + 3 lines); matching titles |
+| What is left in a slice | `./x todo [CHECKLIST] [-k LANE]` | open items (no argument: every checklist's counts; `-k` matches items and headings) |
 | Where this lane stands | `./x st` | branch, commits, dirty files, compiler, last gate, master-ci |
 
-`./x doc NAME` takes any `docs/NAME.md` (`spec`, `internals`, `std`, `backlog`, `bootstrap`, `idioms`, `lsp`,
-`style`) or a path, e.g. `./x doc docs/checklists/phase11c-defer.md`.
-
-`sig`, `hover` and `def` ask the language server (about one second; methods, `Self`, inferred types and imported
-names are resolved, which text search cannot do). Prefer `./x sig NAME` to `./x sym NAME` when you need to call
-something, not change it: most definitions are read only for their signature. If the tree does not compile or
-the compiler is older than the tree they fall back to the declaration's text and say so. Uses of a name across the
-package stay with `./x uses` (the server's package-wide references take minutes inside charmc).
-
-## Starting a task (measured: half of an agent's tool output came before its first edit)
-
-One call, then read only what it points at:
-
-```
-./x st; ./x todo <checklist> -k <lane>; ./x map charmc/src -k <word>
-```
-
-Do not open the whole checklist, `git log`, `git status` and `date` separately, or read a doc "for background".
-If `./x st` reports a `scratch/STATE.md`, read that first.
-
-## Rules
-
-1. **Locate, then read the range.** After `outline` or `sym`, read only `start-end` with the file-read tool
-   (offset/limit). Do not read a compiler source file from line 1.
-2. **Never `cat`/`sed` a whole doc or checklist.** `./x doc FILE` for the headings, then one section.
-3. **Search narrowly.** For a name, `./x uses NAME`: it replaces `grep -n` followed by `sed -n` to see where each
-   hit is (44% of greps were followed by one). For a pattern, `./x grep REGEX charmc/src/sema`: hits grouped by file,
-   each with its declaration, capped at 60 with per-file counts for the rest.  `-l` (names) and `-c` (names with counts) are mutually
-   exclusive and list the file with the most hits first.  A reviewer starts with `./x changed`
-   (files, +/-, declarations touched), not `git diff`.  `cat -n` of a whole example or source file: `./x outline`,
-   then a range.
-4. **Do not re-read.** What you read earlier in the conversation is still in context; a file you just edited
-   is as you wrote it.
-5. **One call per task** (measured: 48% of lane tool calls were read-only lookups, 31% the 2nd+ of a run).  Name
-   everything you need from the checklist item first, then one call:
-   `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration needing 8+ lookups goes to a
-   smallest-tier search agent that returns file:line conclusions.
-6. **Batch independent lookups in one tool call** (`./x sym a; ./x sym b; ./x d 1479`): each extra turn re-reads
-   the whole conversation.
+- `NAME` in `./x doc` is any `docs/**/NAME.md` or a path; with no file match it is searched as a heading.
+- `sig`, `hover`, `def` and `find` ask the language server (~1 s; methods, `Self`, inferred types and imports are
+  resolved).  When the tree does not compile, or the compiler is older than the tree, they fall back to the
+  declaration's text and say so.  Prefer `sig`/`find` to `sym` when you only need to call something.
+- Narrow with `-k`, a path or a range, never with `| grep` or `| head`.  A flag a command does not know is answered
+  with its flag list.
+- Do not re-read: what you read earlier is still in context, and a file you just edited is as you wrote it.
 
 ## Where things are
 
-- `charmc/src/` -- the compiler (Charmi). Pipeline: `lexer` -> `parser` (`ast`) -> `resolve` -> `sema/` (`hir`,
-  `types`) -> `lower` (`cir`) -> checkers (`linearity`, `borrow`, `ranges`) -> `codegen` -> `driver`/`cli`.
-  `comptime*`, `macros`: compile-time evaluation. `fmt/`: formatter. `lsp/`: language server. `project`, `deps`:
-  packages and the build tool. Run `./x map charmc/src -k WORD` rather than trusting this list.
-- `std/` -- the standard library. `examples/minecraft` -- the largest real program.
-- `tests/run`, `tests/reject`, `tests/test` -- the corpus (programs that run, are rejected, test blocks);
-  `tests/unit` -- Python unittest modules; `tests/charmc` -- goldens and the bootstrap builds; `tests/lsp`.
-- `docs/spec.md` (the language; source of truth), `docs/internals.md` (how the compiler works),
-  `docs/decisions.md` (every `D-NNNN`), `docs/checklists/` (one file per slice), `docs/backlog.md`.
-- `tools/coord/` -- gate, landing and seed scripts behind `./x`.
+- `charmc/src/`: the compiler.  `lexer` -> `parser` (`ast`) -> `resolve` -> `sema/` (`hir`, `types`) -> `lower`
+  (`cir`) -> checkers (`linearity`, `borrow`, `ranges`) -> `codegen` -> `driver`/`cli`.  `comptime*`, `macros`:
+  compile-time evaluation; `fmt/`: formatter; `lsp/`: language server; `project`, `deps`: packages and build tool.
+- `std/`: the standard library.  `examples/minecraft`: the largest real program.
+- `tests/run`, `tests/reject`, `tests/test`: the corpus (runs, is rejected, test blocks); `tests/unit`: Python
+  unittest modules; `tests/charmc`: goldens and bootstrap builds; `tests/lsp`.
+- `docs/spec.md` (the language), `docs/internals.md` (the compiler), `docs/decisions.md` (every `D-NNNN`),
+  `docs/checklists/` (one file per slice or wave), `docs/backlog.md`.
+- `tools/xcli/`: `./x` itself; `tools/coord/`: gate, landing and seed scripts behind it; `.claude/hooks/`.

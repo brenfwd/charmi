@@ -12,17 +12,25 @@ description: >-
 
 1. `./x fmt <paths you touched>`
 2. `./x q regen` only if dump goldens, VS Code spec snapshots or decisions changed.
-3. `./x q test <the tests you added or touched>` -- these names become `GATE_TESTS`.
-4. Tick the slice's `docs/checklists/*.md` items you can show evidence for (test name, commit, file:line). Leave the
-   rest unticked and say why in the report.
-5. New decisions: `./x decision new <slug> "Title"` (a conflict-free note; the gate assigns the `D-NNNN`). Do not
-   append to `docs/decisions.md` by hand.
+3. `./x q test <the tests you added or touched>` -- these names become `GATE_TESTS` -- and, for a compiler or std
+   change, the corpus it can affect (`./x q test -k run/ -k reject/`).  **The last such run must come after your
+   last code commit.**  If it did not, the report's first line says so in bold.
+4. Tick the slice's `docs/checklists/*.md` items you can show evidence for (test name, commit, file:line), with
+   `./x sub FILE '- [ ] 3.' '- [x] 3.'` per item. Leave the rest unticked and say why in the report.
+   `./x changed` (files, +/-, declarations touched since the base) is the list to check your report against.
+5. New decisions: `./x decision new <slug> "Title"` (a conflict-free note; the gate assigns the `D-NNNN`), with the
+   decision's text written: no stub is left in `docs/decisions/unassigned/`.  Do not append to `docs/decisions.md`
+   by hand.  Ticks and decision text are done BEFORE the report, not promised in it.
 6. Commit (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
 7. `git push -u origin <branch>` (retry with backoff on network errors).
-8. Queue the gate the way your brief says (swarm: post `DONE <branch> <sha> GATE_TESTS="..."`; solo:
-   `./x land auto` in the background). Never run `./ci.sh --quick` first, never wait in a shell loop, and never
-   amend or edit a worktree whose gate is queued or running.
-9. Write `scratch/STATE.md` (below), stop your monitors, report once, end.
+8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"`.  The merge queue lands it in its next batch (up to
+   four lanes, one gate) or bounces it with the reason; you do not gate it yourself, wait for it, or merge
+   anything.  Never run `./ci.sh --quick` first, and never amend or edit a branch that is in the queue: push a
+   fix as a new commit and add it again after a bounce.  (In an Antigravity swarm: post
+   `DONE <branch> <sha> GATE_TESTS="..."`; the shepherd adds it.)
+9. Write `scratch/STATE.md` (below), stop your monitors, report once, end.  **Hand back only after your last
+   background job has finished and you have read its result**: no "INCOMPLETE, job still running", and never the
+   same report a second time when a later job wakes you.
 
 A gate that fails goes to a fresh short agent with the failure and `STATE.md` (skill `charmi-gate-triage`).
 
@@ -49,6 +57,10 @@ GATE_TESTS="tests.unit.test_x tests.unit.test_y"
 
 Per checklist item: `done (evidence)` / `not done (reason)`. Then: branch and sha, gate state, bugs found and fixed,
 anything recorded in the backlog and why. No narrative of what you tried, no pasted logs (name the log file).
+
+**"Not done" needs a real reason:** the slice that blocks it, by name, or an L size (a redesign, many sites) with
+what makes it large.  "Needs a design decision" is not a reason: decide, record the decision
+(`./x decision new`), and do it.  Do not overstate: what you did not re-run or re-check, say.
 
 ## When to stop early
 

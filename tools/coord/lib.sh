@@ -12,7 +12,8 @@ charmi_scope() {
     if [ "${1:-}" != nested ] && grep -q '/charmi\.slice/' "${CHARMI_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null; then
         return 0
     fi
-    _charmi_props="-p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000"
+    # CHARMI_CPU_WEIGHT: the merge queue's gate asks for 10000, so lane builds do not slow the one gate everyone waits on.
+    _charmi_props="-p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=${CHARMI_CPU_WEIGHT:-1000}"
     # shellcheck disable=SC2086
     if systemd-run --user --scope -q --slice=charmi.slice $_charmi_props -- true >/dev/null 2>&1; then
         SCOPE="systemd-run --user --scope -q --slice=charmi.slice $_charmi_props --"
