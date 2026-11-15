@@ -10,6 +10,7 @@ import borrow_fn.SINK_HOLDER
 import borrow_fn.SUMMARY_PARAMS
 import borrow_fn.Summary
 import borrow_fn.UNKNOWN_SUMMARY
+import borrow_fn.Ud
 import borrow_fn.add_hold
 import borrow_fn.block_of
 import borrow_fn.collect_loans
@@ -65,8 +66,11 @@ import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.oom
 import ids.TypeId
+import std.collections.Arena
 import std.collections.List
+import std.collections.Map
 import std.mem
+import std.mem.Allocator
 import types
 import types.Ty
 import types.Types
@@ -932,25 +936,35 @@ fn carries_any_loan(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!bool {
 /// The summary of the function `k` checks: the dataflow of `run` without its
 /// reports; SINK's loans at any block's end are `stored`, the returned
 /// values' loans `result` (D-1720).
-pub fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!Summary {
+pub fn summarize_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    cache: &mut SetupCache,
+) Abort!Summary {
     if (c.params(&k.f).len as usize) > SUMMARY_PARAMS or k.f.blocks.len == 0 {
         return Ok(UNKNOWN_SUMMARY)
     }
     if not carries_any_loan(k, c, ts)? { return Ok(NOTHING_ESCAPES) }
     k.summarizing = true
     ds.count(diagnostics.BORROW_SUMMARIES)
-    make_cfg(k, c)?
+    if not cache.restore(k, ds)? {
+        make_cfg(k, c)?
+        collect_loans(k, c, ts, ds)?
+        let fl = k.loans.next_id()?
+        k.forged_loan = Some(fl)
+        let sink = Place { local: borrow.SINK_LOCAL, proj: cir.EMPTY }
+        k.loans.push(Loan.new(fl, sink, true, None, false, NONE, NONE))?
+        let sl = k.loans.next_id()?
+        k.static_loan = Some(sl)
+        k.loans.push(Loan.new(sl, sink, false, None, false, NONE, NONE))?
+        liveness(k, c)?
+    }
+    // After the setup: these read the callees' summaries, which a later round
+    // of a recursive component changes.
     find_byte_ptrs(k, c, ts)?
     find_const_ptrs(k, c)?
-    collect_loans(k, c, ts, ds)?
-    let fl = k.loans.next_id()?
-    k.forged_loan = Some(fl)
-    let sink = Place { local: borrow.SINK_LOCAL, proj: cir.EMPTY }
-    k.loans.push(Loan.new(fl, sink, true, None, false, NONE, NONE))?
-    let sl = k.loans.next_id()?
-    k.static_loan = Some(sl)
-    k.loans.push(Loan.new(sl, sink, false, None, false, NONE, NONE))?
-    liveness(k, c)?
     may_hold(k, c, ts)?
     var stored: u64 = 0
     var result: u64 = 0
@@ -1006,19 +1020,320 @@ pub fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) A
 }
 
 /// Summarises function `fid` into `k.sums` (D-1720), with the pass's checker
-/// `k` restarted for it.
+/// `k` restarted for it; its setup goes to `cache` for its check.
 pub fn summarize(
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     k: &mut Fc,
     fid: cir.FnId,
+    cache: &mut SetupCache,
 ) Abort!void {
     let f = *c.func(fid)?
     k.restart(fid, f)
-    let sm = summarize_in(k, c, ts, ds)?
+    let sm = summarize_in(k, c, ts, ds, cache)?
+    cache.keep(k, ds)?
     if k.sums.get_mut(fid as usize) is Some(x) {
         *x = sm
     }
     Ok()
+}
+
+// --- the setup the summary run and the check share (perf-cs9) ---------------------
+
+/// The most function setups `SetupCache` holds at once.  The checks follow the
+/// summaries closely (`summaries.SummaryPlan`), so a small window keeps most
+/// of them (counters `borrow_setup_reuses`, `borrow_setup_peak`).
+pub const SETUP_CACHE_MAX: usize = 256
+
+/// The most taken or evicted setups `SetupCache` keeps to reuse their buffers.
+const SETUP_SPARE_MAX: usize = 8
+
+/// The part of a function's borrow run that depends on the function alone:
+/// its CFG, its loans (with the two pseudo-loans `summarize_in` adds after
+/// `collect_loans`) and its liveness, with the per-block memos built on the
+/// way.  Moved between the checker and the cache, never copied (`swap_with`).
+pub const FnSetup = linear struct {
+    pub fid: cir.FnId,
+    pub forged: ?LoanId,
+    pub static_loan: ?LoanId,
+    pub order: List(cir.BlockId),
+    pub rpo: List(u32),
+    pub pstart: List(u32),
+    pub preds: List(cir.BlockId),
+    pub outs_at: List(Range),
+    pub loans: Arena(Loan, LoanId),
+    pub loan_at: Map((cir.BlockId, u32), LoanId),
+    pub local_ref: Map(u32, u32),
+    pub deref_loans: List(u64),
+    pub ext_loan: Map(u32, LoanId),
+    pub live_pool: List(u32),
+    pub live_at: List(Range),
+    pub ud_first: List(u32),
+    pub ud: List(Ud),
+    pub ud_pool: List(u32),
+    pub gk_gen: List(Range),
+    pub gk_kill: List(Range),
+    pub gk_pool: List(u32),
+
+    /// An empty setup of function `fid` (allocates nothing).
+    pub fn init(alloc: Allocator, fid: cir.FnId) FnSetup {
+        FnSetup {
+            fid: fid,
+            forged: None,
+            static_loan: None,
+            order: List(cir.BlockId).init(alloc),
+            rpo: List(u32).init(alloc),
+            pstart: List(u32).init(alloc),
+            preds: List(cir.BlockId).init(alloc),
+            outs_at: List(Range).init(alloc),
+            loans: Arena(Loan, LoanId).init(alloc),
+            loan_at: Map((cir.BlockId, u32), LoanId).init(alloc),
+            local_ref: Map(u32, u32).init(alloc),
+            deref_loans: List(u64).init(alloc),
+            ext_loan: Map(u32, LoanId).init(alloc),
+            live_pool: List(u32).init(alloc),
+            live_at: List(Range).init(alloc),
+            ud_first: List(u32).init(alloc),
+            ud: List(Ud).init(alloc),
+            ud_pool: List(u32).init(alloc),
+            gk_gen: List(Range).init(alloc),
+            gk_kill: List(Range).init(alloc),
+            gk_pool: List(u32).init(alloc),
+        }
+    }
+
+    /// Exchanges this setup with checker `k`'s: `k` gets the stored one and
+    /// this takes what `k` held.
+    pub fn swap_with(self: &mut Self, k: &mut Fc) void {
+        mem.swap(List(cir.BlockId), &mut self.order, &mut k.order)
+        mem.swap(List(u32), &mut self.rpo, &mut k.rpo)
+        mem.swap(List(u32), &mut self.pstart, &mut k.pstart)
+        mem.swap(List(cir.BlockId), &mut self.preds, &mut k.preds)
+        mem.swap(List(Range), &mut self.outs_at, &mut k.outs_at)
+        mem.swap(Arena(Loan, LoanId), &mut self.loans, &mut k.loans)
+        mem.swap(Map((cir.BlockId, u32), LoanId), &mut self.loan_at, &mut k.loan_at)
+        mem.swap(Map(u32, u32), &mut self.local_ref, &mut k.local_ref)
+        mem.swap(List(u64), &mut self.deref_loans, &mut k.deref_loans)
+        mem.swap(Map(u32, LoanId), &mut self.ext_loan, &mut k.ext_loan)
+        mem.swap(List(u32), &mut self.live_pool, &mut k.live_pool)
+        mem.swap(List(Range), &mut self.live_at, &mut k.live_at)
+        mem.swap(List(u32), &mut self.ud_first, &mut k.ud_first)
+        mem.swap(List(Ud), &mut self.ud, &mut k.ud)
+        mem.swap(List(u32), &mut self.ud_pool, &mut k.ud_pool)
+        mem.swap(List(Range), &mut self.gk_gen, &mut k.gk_gen)
+        mem.swap(List(Range), &mut self.gk_kill, &mut k.gk_kill)
+        mem.swap(List(u32), &mut self.gk_pool, &mut k.gk_pool)
+    }
+
+    pub fn deinit(self: Self) void {
+        let FnSetup {
+            fid: _,
+            forged: _,
+            static_loan: _,
+            order,
+            rpo,
+            pstart,
+            preds,
+            outs_at,
+            loans,
+            loan_at,
+            local_ref,
+            deref_loans,
+            ext_loan,
+            live_pool,
+            live_at,
+            ud_first,
+            ud,
+            ud_pool,
+            gk_gen,
+            gk_kill,
+            gk_pool,
+        } = self
+        order.deinit()
+        rpo.deinit()
+        pstart.deinit()
+        preds.deinit()
+        outs_at.deinit()
+        loans.deinit()
+        loan_at.deinit()
+        local_ref.deinit()
+        deref_loans.deinit()
+        ext_loan.deinit()
+        live_pool.deinit()
+        live_at.deinit()
+        ud_first.deinit()
+        ud.deinit()
+        ud_pool.deinit()
+        gk_gen.deinit()
+        gk_kill.deinit()
+        gk_pool.deinit()
+    }
+}
+
+/// The setups of the summarised functions whose check is still to come
+/// (`pending`), at most `max` of them (then a slot taken in turn, `victim`,
+/// is evicted: O(1), unordered, like `take`'s removal): the check
+/// takes its function's (`take`) instead of building it again, and a later
+/// round of a recursive component reuses it too (`restore`).
+pub const SetupCache = linear struct {
+    pub entries: List(FnSetup),
+    /// By function: its check is still to come (only these are kept).
+    pub pending: List(bool),
+    pub max: usize,
+    /// The most entries held at once (`BORROW_SETUP_PEAK`).
+    pub peak: usize,
+    /// Taken and evicted entries, whose buffers the next `keep` reuses.
+    spare: List(FnSetup),
+    /// The next slot `keep` evicts when full (in turn).
+    victim: usize,
+
+    /// A cache of at most `max` setups (0: keeps none); allocates nothing.
+    pub fn init(alloc: Allocator, max: usize) SetupCache {
+        SetupCache {
+            entries: List(FnSetup).init(alloc),
+            pending: List(bool).init(alloc),
+            max: max,
+            peak: 0,
+            spare: List(FnSetup).init(alloc),
+            victim: 0,
+        }
+    }
+
+    /// Keeps at most `max` setups from now on (0: none).
+    pub fn set_max(self: &mut Self, max: usize) void { self.max = max }
+
+    fn index_of(self: &Self, fid: cir.FnId) ?usize {
+        var i: usize = 0
+        for e in self.entries.as_slice() {
+            if e.fid == fid { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    /// Marks function `fid`'s check as still to come (or, `on` false, done).
+    pub fn set_pending(self: &mut Self, fid: cir.FnId, on: bool) Abort!void {
+        while self.pending.len() <= (fid as usize) { oom(self.pending.push(false))? }
+        let p = self.pending.get_mut(fid as usize)?
+        *p = on
+        Ok()
+    }
+
+    fn is_pending(self: &Self, fid: cir.FnId) bool {
+        *(self.pending.get(fid as usize) ?? return false)
+    }
+
+    /// Summary run: gives checker `k` (restarted for its function) the
+    /// function's stored setup, if any; false: `k` builds it.
+    pub fn restore(self: &mut Self, k: &mut Fc, ds: &mut Diagnostics) Abort!bool {
+        let i = self.index_of(k.fid) ?? return Ok(false)
+        let e = self.entries.get_mut(i)?
+        e.swap_with(k)
+        k.forged_loan = e.forged
+        k.static_loan = e.static_loan
+        clear_outs(k)
+        ds.count(diagnostics.BORROW_SETUP_REUSES)
+        Ok(true)
+    }
+
+    /// After a summary run: keeps `k`'s setup for the function's check (or
+    /// puts a restored one back).
+    pub fn keep(self: &mut Self, k: &mut Fc, ds: &mut Diagnostics) Abort!void {
+        if not k.summarizing { return Ok() }
+        if self.index_of(k.fid) is Some(i) {
+            let e = self.entries.get_mut(i)?
+            e.swap_with(k)
+            return Ok()
+        }
+        if self.max == 0 or not self.is_pending(k.fid) { return Ok() }
+        if self.entries.len() >= self.max {
+            let slot = self.victim % self.entries.len()
+            self.victim = slot +% 1
+            let old = self.entries.swap_remove(slot) ?? return Err(Abort.Internal)
+            ds.count(diagnostics.BORROW_SETUP_EVICTIONS)
+            self.put_spare(old)?
+        }
+        // `k` gets a spare's stale buffers: its next `restart` clears them.
+        var e = self.spare.pop() ?? FnSetup.init(k.alloc, k.fid)
+        e.fid = k.fid
+        e.forged = k.forged_loan
+        e.static_loan = k.static_loan
+        e.swap_with(k)
+        if self.entries.try_push(e) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.Internal)
+        }
+        while self.peak < self.entries.len() {
+            self.peak = self.peak +% 1
+            ds.count(diagnostics.BORROW_SETUP_PEAK)
+        }
+        Ok()
+    }
+
+    /// Check run: gives checker `k` (restarted for its function) the setup
+    /// its summary run built, without the summary's pseudo-loans, and drops
+    /// it from the cache; false: `k` builds it.
+    pub fn take(self: &mut Self, k: &mut Fc, ds: &mut Diagnostics) Abort!bool {
+        self.set_pending(k.fid, false)?
+        let i = self.index_of(k.fid) ?? return Ok(false)
+        var e = self.entries.swap_remove(i) ?? return Err(Abort.Internal)
+        e.swap_with(k)
+        // `summarize_in` added the forged and static pseudo-loans last; the
+        // others go to the (cleared) loans `k` held before.
+        var n = k.loans.len()
+        if e.forged.is_some() { n = n -% 1 }
+        if e.static_loan.is_some() { n = n -% 1 }
+        if copy_loans(&k.loans, n, &mut e.loans) is Err(x) {
+            e.deinit()
+            return Err(x)
+        }
+        mem.swap(Arena(Loan, LoanId), &mut k.loans, &mut e.loans)
+        self.put_spare(e)?
+        clear_outs(k)
+        ds.count(diagnostics.BORROW_SETUP_REUSES)
+        Ok(true)
+    }
+
+    /// Keeps `e`'s buffers for a later `keep`, up to SETUP_SPARE_MAX of them.
+    fn put_spare(self: &mut Self, e: FnSetup) Abort!void {
+        if self.spare.len() >= SETUP_SPARE_MAX {
+            e.deinit()
+            return Ok()
+        }
+        if self.spare.try_push(e) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.Internal)
+        }
+        Ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let SetupCache { entries, pending, max: _, peak: _, spare, victim: _ } = self
+        entries.drain_each(drop_setup).free_empty()
+        spare.drain_each(drop_setup).free_empty()
+        pending.deinit()
+    }
+}
+
+fn drop_setup(s: FnSetup) void { s.deinit() }
+
+/// Makes `to` the first `n` loans of `from`.
+fn copy_loans(from: &Arena(Loan, LoanId), n: usize, to: &mut Arena(Loan, LoanId)) Abort!void {
+    to.clear()
+    for lid in from.ids() {
+        if (lid as usize) >= n { break }
+        if to.push(*from.get(lid)?) is Err(_) { return Err(Abort.Internal) }
+    }
+    Ok()
+}
+
+/// Forgets every block's out-state (a reused setup holds the last run's).
+fn clear_outs(k: &mut Fc) void {
+    k.outs_pool.clear()
+    var i: usize = 0
+    while k.outs_at.get_mut(i) is Some(r) {
+        *r = Range { start: 0, len: NONE }
+        i = i +% 1
+    }
 }

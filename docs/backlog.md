@@ -37,7 +37,7 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   `Fl` and `Ctx` lists, `lower_call`, `lower_rvalue`, `Fl.finish`) need an allocator threaded through; std has no
   public malloc-backed allocator outside `env.allocator()`.
 
-- **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  Size L (perf-compiler, w21 CS9: 23,154 summary dataflows against 29,421 checks; the two passes run in different orders, so sharing needs per-function storage or a reordered check).  Next ideas:
+- **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  The CFG / loans / liveness are now shared (perf-cs9, 2026-11-15: checks run callees first, each right after its summary run; 22,888 of 30,675 checks reuse the setup).  Next ideas:
   share the CFG, loans and liveness between a function's summary run and its check run (the setup is the same; about
   a third of what is left); fewer temporary lists per instruction in `transfer_holds` / `untrack_place`.
 
