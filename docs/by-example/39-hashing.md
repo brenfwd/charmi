@@ -23,7 +23,7 @@ pub fn main(env: Env) !void {
 
     // Every hasher is an `io.Writer`: formatted output can go straight into it.
     var w = hash.Sha256.init()
-    io.print(&mut w, "hel{}", "lo")?
+    w.print("hel{}", "lo")?
     out.println("as a writer: {}", w.finish() == digest)?
 
     out.println("crc32: {:x}", hash.crc32.crc32("hello"))?

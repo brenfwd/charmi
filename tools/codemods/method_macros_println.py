@@ -1,4 +1,4 @@
-"""method-macros-b (D-3060, D-3062): `io.println(&mut X, args..)` -> `X.println(args..)`.
+"""method-macros-b (D-3060, D-3062): `io.println(&mut X, args..)` -> `X.println(args..)`, `io.print` likewise.
 
 Phase A (default): only where `X` is a standard stream, which already has the `println` method macro: `env.stdout()`
 / `env.stderr()` themselves, a name the same file binds to one (`var out = env.stdout()`), or a parameter declared
@@ -18,7 +18,7 @@ import pathlib
 import re
 import sys
 
-CALL = re.compile(r"\bio\.println\(")
+CALL = re.compile(r"\bio\.(print|println)\(")
 WRITE_TO = re.compile(r"\bfmt\(")
 STREAM = re.compile(r"env\.std(out|err)\(\)")
 PARAM_STREAM = re.compile(r"\b(\w+): &mut (?:io\.)?Std(?:out|err)\b")
@@ -109,7 +109,7 @@ def rewrite(s: str, every: bool) -> tuple[str, int]:
             continue  # the formatter would split `env.stdout().println(` into a chain over three lines
         rest = s[comma + 1 : end].lstrip(" ")
         out.append(s[pos : m.start()])
-        out.append(f"{x}.println({rest})")
+        out.append(f"{x}.{m.group(1)}({rest})")
         pos = end + 1
         n += 1
     out.append(s[pos:])
