@@ -1,7 +1,7 @@
 """Phase 6f: std.crypto (decisions D-368..D-374).
 
 * Signatures: the hand-written ``extern "c"`` block of
-  std/crypto/openssl.charmi against the host's real OpenSSL headers,
+  packages/crypto/src/openssl.charmi against the host's real OpenSSL headers,
   through ``charmc bindgen`` (skipped without libclang), and its
   constants against the headers' ``#define``s (a small C file compiled
   with ``cc``).
@@ -45,6 +45,9 @@ if ROOT not in sys.path:
 
 
 CRYPTO_DIR = os.path.join(ROOT, "std", "crypto")
+# The OpenSSL-backed modules (RSA, TLS, the libcrypto bindings) are the package `crypto` (D-3043, crypto-pkg).
+OPENSSL_PKG = os.path.join(ROOT, "packages", "crypto")
+OPENSSL_SRC = os.path.join(OPENSSL_PKG, "src")
 
 # -- a pure-Python AES (FIPS 197), CFB8 (SP 800-38A) and GCM (SP 800-38D) ------
 
@@ -175,8 +178,8 @@ def gcm_seal(key: bytes, nonce: bytes, aad: bytes, pt: bytes) -> tuple[bytes, by
 
 HARNESS = r"""
 import std.collections.List
+import crypto.rsa
 import std.crypto.aes
-import std.crypto.rsa
 import std.mem
 
 const CryptoError = aes.CryptoError
@@ -421,12 +424,15 @@ class Harness:
         if cls.exe:
             return
         cls.tmp = tempfile.mkdtemp(prefix="charmi-crypto-")
-        src = os.path.join(cls.tmp, "h.charmi")
-        with open(src, "w") as fh:
+        pkg = os.path.join(cls.tmp, "h")  # a package: RSA is the dependency `crypto`
+        os.makedirs(os.path.join(pkg, "src"))
+        with open(os.path.join(pkg, "charmi.toml"), "w") as fh:
+            fh.write('[package]\nname = "h"\n\n[dependencies]\ncrypto = { path = "' + OPENSSL_PKG + '" }\n')
+        with open(os.path.join(pkg, "src", "main.charmi"), "w") as fh:
             fh.write(HARNESS)
-        exe = os.path.join(cls.tmp, "h")
-        r = subprocess.run([*compiler.command(), "build", src, "-O2", "--leak-check", "-o", exe],
-                           cwd=ROOT, capture_output=True, text=True, timeout=900)
+        exe = os.path.join(cls.tmp, "h.exe")
+        r = subprocess.run([*compiler.command(), "build", "-O2", "--leak-check", "-o", exe],
+                           cwd=pkg, capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             raise AssertionError(r.stdout + r.stderr)
         cls.exe = exe
@@ -608,7 +614,7 @@ def openssl_include_args() -> list[str]:
 
 class Signatures(unittest.TestCase):
     def test_extern_block_matches_the_headers(self) -> None:
-        with open(os.path.join(CRYPTO_DIR, "openssl.charmi")) as fh:
+        with open(os.path.join(OPENSSL_SRC, "openssl.charmi")) as fh:
             ours_text = fh.read()
         block = ours_text[ours_text.index('extern "c" {'):]
         block = block[:block.index("\n}")]
@@ -635,7 +641,7 @@ class Signatures(unittest.TestCase):
             self.assertEqual(sig, theirs[name], name)
 
     def test_constants_match_the_headers(self) -> None:
-        with open(os.path.join(CRYPTO_DIR, "openssl.charmi")) as fh:
+        with open(os.path.join(OPENSSL_SRC, "openssl.charmi")) as fh:
             text = fh.read()
         consts = dict(re.findall(r"pub\(package\) const (\w+): i32 = (0x[0-9a-f]+|-?\d+)", text))
         self.assertEqual(set(consts), {"EVP_CTRL_AEAD_SET_IVLEN", "EVP_CTRL_AEAD_GET_TAG", "EVP_CTRL_AEAD_SET_TAG",
@@ -770,8 +776,8 @@ def branches_on_loads(body: str) -> list[str]:
 
 class Source(unittest.TestCase):
     def test_unsafe_only_near_openssl_with_safety(self) -> None:
-        for name in sorted(os.listdir(CRYPTO_DIR)):
-            with open(os.path.join(CRYPTO_DIR, name)) as fh:
+        for root, name in sorted((d, n) for d in (CRYPTO_DIR, OPENSSL_SRC) for n in os.listdir(d) if n.endswith(".charmi")):
+            with open(os.path.join(root, name)) as fh:
                 lines = fh.read().split("\n")
             if name in ("ct.charmi", "random.charmi"):
                 self.assertFalse(any(re.search(r"\bunsafe\b", ln.split("//")[0]) for ln in lines), name)

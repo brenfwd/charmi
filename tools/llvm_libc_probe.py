@@ -24,7 +24,7 @@ else).
 
 The symbol list is built from the standard library: every ``extern "c"``
 block and one-line ``extern "c" fn`` of std/**/*.charmi, the OpenSSL file
-(std/crypto/openssl.charmi) and std.llvm's LLVM-C API (std/llvm.charmi, std/llvm/, linked from LLVM's
+(packages/crypto/src/openssl.charmi) and std.llvm's LLVM-C API (std/llvm.charmi, std/llvm/, linked from LLVM's
 own libraries, D-473) listed apart, the names only std/sys/macos.charmi
 declares dropped, plus the C functions the generated start-up calls
 (``staticlink.STARTUP_C_FUNCTIONS``) and the ones the compiler emits calls to
@@ -50,7 +50,9 @@ sys.path.insert(0, HERE)
 import cheaders  # noqa: E402  (tools/cheaders.py, stdlib only)
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
-OPENSSL_FILE = os.path.join("crypto", "openssl.charmi")
+# The libcrypto bindings are in the package `crypto`, beside std (D-3043, crypto-pkg).
+OPENSSL_PACKAGE_SRC = os.path.join("packages", "crypto", "src")
+OPENSSL_FILE = "openssl.charmi"
 MACOS_FILE = os.path.join("sys", "macos.charmi")
 LLVM_DIR = "llvm" + os.sep
 LLVM_FILE = "llvm.charmi"
@@ -170,11 +172,13 @@ def symbol_list(std: str) -> dict[str, list[str]]:
     macos_only: set[str] = set()
     macos_all: set[str] = set()
     other: set[str] = set()
-    for path in std_files(std):
-        rel = os.path.relpath(path, std)
+    package_src = os.path.join(os.path.dirname(os.path.abspath(std)), OPENSSL_PACKAGE_SRC)
+    files = [(p, os.path.relpath(p, std)) for p in std_files(std)]
+    files += [(p, "crypto." + os.path.basename(p)) for p in std_files(package_src)]
+    for path, rel in files:
         with open(path, encoding="utf-8") as f:
             names = extern_names(f.read())
-        if rel == OPENSSL_FILE:
+        if rel == "crypto." + OPENSSL_FILE:
             openssl |= set(names)
         elif rel.startswith(LLVM_DIR) or rel == LLVM_FILE:
             llvm |= set(names)

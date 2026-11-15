@@ -740,10 +740,11 @@ if __name__ == "__main__":
 
 
 STATIC_CRYPTO_FILES = {
-    "charmi.toml": '[package]\nname = "staticcrypto"\n\n[build]\nstatic = true\n',
+    "charmi.toml": '[package]\nname = "staticcrypto"\n\n[build]\nstatic = true\n\n[dependencies]\n'
+                   'crypto = { path = "' + os.path.join(ROOT, "packages", "crypto") + '" }\n',
     "src/main.charmi": """\
         import std.crypto.aes
-        import std.crypto.rsa.RsaPublicKey
+        import crypto.rsa.RsaPublicKey
         import wrapper
 
         pub fn main() i32 { wrapper.f() }
@@ -766,7 +767,7 @@ STATIC_CRYPTO_FILES = {
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (decisions D-447)")
 class StaticCryptoTest(unittest.TestCase):
-    """Phase 7e (decisions D-459): `std.crypto.aes` / `rsa` are available in
+    """Phase 7e (decisions D-459): `std.crypto.aes` and the package `crypto`'s `rsa` are available in
     static builds, so a package with `[build] static = true` that imports them
     -- in the entry module, as an item import, in another module -- shows no
     diagnostic (phase 7d reported D012 at each import)."""
