@@ -14,6 +14,14 @@ import std.crypto.secret
 import std.hash
 import std.io
 
+const PUBLIC_PEM =
+    \\-----BEGIN PUBLIC KEY-----
+    \\MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCwGyoJKNcAmMQ3fVfE0IM4i8fZ
+    \\ECDyNdSv6EAcC3xvdAX41KS7a4auH0FgUjozTKQiqtrN4ku7Bwc67wAeXFjUUgAz
+    \\1dMAxiF0rC577QNGhfAixc8RcnbjzYY6lSi929AT5j8PW8EgUvIZhSmSRrjsyI5X
+    \\BR3PwPVNaxb/DYFO+QIDAQAB
+    \\-----END PUBLIC KEY-----
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -68,6 +76,21 @@ pub fn main(env: Env) !void {
         Err(aes.CryptoError.BadSignature) => io.println(&mut out, "forgery rejected")?,
         Err(e) => return Err(e),
     }
+
+    // Encrypt with the public key, decrypt with the private one. OAEP fits at most (key bytes - 66) bytes, so
+    // encrypt a symmetric key, not a document.
+    var boxed = List(u8).init(env.allocator())
+    defer boxed.deinit()
+    verifier.encrypt_oaep_sha256(rng, "sixteen byte key", &mut boxed)?
+    var opened = List(u8).init(env.allocator())
+    defer opened.deinit()
+    signer.decrypt_oaep_sha256(boxed.as_slice(), &mut opened)?
+    io.println(&mut out, "decrypted: {}", opened.as_slice())?
+
+    // A key you were given arrives as PEM text, here a `\\` multiline string.
+    let given = rsa.RsaPublicKey.from_pem(PUBLIC_PEM)?
+    defer given.deinit()
+    io.println(&mut out, "given key bits: {}", given.bits())?
     Ok()
 }
 ```
@@ -81,6 +104,8 @@ opened: attack at dawn
 tampering detected
 signature verifies
 forgery rejected
+decrypted: sixteen byte key
+given key bits: 1024
 ```
 
 - A nonce is a number used once per message; the tag is the check value `seal` produces and `open` verifies; the
@@ -96,5 +121,9 @@ forgery rejected
   `verify_*`, which returns `Err(CryptoError.BadSignature)` rather than a `bool` that is easy to ignore.  Encrypt
   with `encrypt_oaep_sha256`; the PKCS#1 v1.5 encryption methods are for legacy protocols only.  Keys come from
   `generate`, `from_pem` (`-----BEGIN PRIVATE KEY-----`, `RSA PRIVATE KEY`, `PUBLIC KEY`) or `from_der`.
+- `rsa.CryptoError` and `aes.CryptoError` are one type, so a function mixing AES and RSA returns a single error set
+  (the `match` arms above spell it `aes.CryptoError.BadSignature`).
+- PEM text goes in a `\\` multiline string, as `PUBLIC_PEM` above. Such a string ends at its last line, so the
+  constant has no trailing `;` (Charmi has no semicolons: `let x = 1;` is error S001).
 
 Previous: [Hashing](39-hashing.md) | [Index](README.md) | Next: [Compression](41-compression.md)
