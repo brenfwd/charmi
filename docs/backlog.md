@@ -234,10 +234,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **`impl fn` follow-ups** (D-3030 reviews, 2026-11-15).  (1) A stateful returned closure (a counter factory) cannot
   be written: a by-value capture is read-only (T005, whose help suggests `&mut`) and `&mut` of a local is B004 once
   returned; a mutable by-value capture (`fn |var c| () { c += 1; c }`, the closure then called through a `var`) is
-  lane `closure-var-capture` (M: capture field mutability, call through `&mut self`, linearity).  (2) A fallible
-  closure-returning function: `!impl fn(..) R` / `E!impl fn(..) R` is S001 today (the error union's payload would be the
-  body's `Ok(..)` payload type); lane `closure-return-errunion` (S).  (3) `impl fn` written as a parameter type is
-  S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).
+  lane `closure-var-capture` (M: capture field mutability, call through `&mut self`, linearity).  (2) done (lane
+  `closure-return-errunion`): `!impl fn(..) R` / `E!impl fn(..) R`, the success type being the first `Ok(..)` payload's
+  closure type (value forms other than `Ok(x)` before it are plain mismatches).  (3) done: `impl fn` as a parameter type
+  is S001 with a help naming closure bounds.
 
 - **A closure bound's result taken from the closure**: done in charmc (D-3031, `comptime F: fn(&mut T) _`); phase B
   after the next seed moves `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` to it and drops the written types

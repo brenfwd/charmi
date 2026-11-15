@@ -26,6 +26,12 @@ fn make_adder(n: i32) impl fn(i32) i32 {
     fn |n| (x) { x +% n }  // `x: i32` and the result from `impl fn(i32) i32`
 }
 
+// `!impl fn(..)`: a fallible function returns a closure; the closure is the `Ok` payload's own type.
+fn checked_adder(n: i32) !impl fn(i32) i32 {
+    if n < 0 { return Err(error.Negative) }
+    Ok(fn |n| (x) { x +% n })
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -52,6 +58,8 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "over the limit: {}", over)?
     let add5 = make_adder(5)
     io.println(&mut out, "add5: {}", add5(2))?
+    let checked = checked_adder(6)?  // `?` unwraps the closure
+    io.println(&mut out, "checked: {}", checked(2))?
     var n: u32 = 7
     let doubled = update(&mut n, fn (x) {
         *x = *x *% 2
@@ -71,6 +79,7 @@ add_step: 11, calls: 2
 sorted first 9, found 9
 over the limit: 2
 add5: 7
+checked: 8
 first: 14, big: true
 ```
 
@@ -83,6 +92,8 @@ first: 14, big: true
 - A function returns a capturing closure with the result type `impl fn(i32) i32`: the caller gets the closure's own
   type, callable as `fn(i32) i32` (linear if it captured a linear value), and the closure leaves its types out.
   It is not a `fn` value: `let f: fn(i32) i32 = make_adder(5)` is an error; `let f = make_adder(5)` keeps its type.
+- A fallible function writes `!impl fn(i32) i32` (or `Fail!impl fn(i32) i32`) and returns `Ok(fn |n| (x) { .. })`; the caller
+  writes `let f = make_adder(5)?`.  As a parameter type use a bound, `comptime F: fn(i32) i32, f: F`.
   A returned closure cannot borrow the function's locals (`fn |&mut count|` is B004): capture values.
 - A bound may leave the result to the closure, `comptime F: fn(&mut u32) _, f: F`: the closure's result is what
   its body gives (its tail, or its first `return`), and the callee names it `F.result`, so a helper returns whatever

@@ -32,6 +32,8 @@ fn make_adder(n: u32) impl fn(u32) u32 { fn |n| (k) { k +% n } }
 
 fn apply_any(comptime F: fn(u32) _, x: u32, f: F) F.result { f(x) }
 
+fn try_adder(n: u32) !impl fn(u32) u32 { Ok(fn |n| (k) { k +% n }) }
+
 const Shape = interface { fn area(self: &Self) u32 }
 
 const Sq = struct {
@@ -131,6 +133,10 @@ class ClosureInferenceLspTest(unittest.TestCase):
         # D-3030: the signature shows `impl fn(..)` as written; the returned closure's parameter has its type
         self.assertIn("impl fn(u32) u32", self.hover("make_adder(2)", 1))
         self.assertIn("k: u32", self.hover("fn |n| (k)", len("fn |n| (")))
+        # `!impl fn(..) R`: the `impl` is part of the written result
+        sig = self.hover("try_adder(n", 1)
+        self.assertIn("!impl fn(u32) u32", sig)
+        self.assertNotIn("impl !", sig)
 
     def test_constrained_type_argument_left_out(self):
         # `comptime S: Shape` is inferred from `s: &S` (lane infer-type-args): the first argument fills `s`

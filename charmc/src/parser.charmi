@@ -299,6 +299,10 @@ pub const Parser = linear struct {
     /// The resync point (flat index) whose unclosed `{` was reported; NONE: none.
     resync_reported: u32,
     nl_sensitive: bool,
+    /// While a function's result type is parsed: where it starts, so that `!impl fn(..) R` / `E!impl fn(..) R` at its top
+    /// level (D-3030) is read, and the `impl`'s span (`ret_impl_in`); NONE: not in a result type.
+    ret_start: u32,
+    ret_impl_in: ?Span,
     module_attrs: List(NodeId),
     /// The `test` blocks of doc examples in members (doctest.expand), lifted
     /// to module level (D-2083).
@@ -364,6 +368,8 @@ pub const Parser = linear struct {
             misindented_close: _,
             resync_reported: _,
             nl_sensitive: _,
+            ret_start: _,
+            ret_impl_in: _,
             module_attrs,
             lifted_tests,
             quote_base: _,
@@ -498,6 +504,8 @@ pub fn init(
         misindented_close: NONE,
         resync_reported: NONE,
         nl_sensitive: true,
+        ret_start: NONE,
+        ret_impl_in: None,
         module_attrs: List(NodeId).init(alloc),
         lifted_tests: List(NodeId).init(alloc),
         quote_base: 0,
@@ -3036,7 +3044,11 @@ fn parse_fn_decl(
     } else {
         if not at(p, "{") {
             ret_impl = impl_result(p)?
+            p.ret_start = start_offset(p)
+            p.ret_impl_in = None
             ret = Some(parse_type(p)?)
+            p.ret_start = NONE
+            if ret_impl.is_none() { ret_impl = p.ret_impl_in }
         }
         if not at(p, "{") and has_attr(p, attrs, "intrinsic") {
             body = None  // `@intrinsic("...")`: the compiler implements it (std only, D-173)
@@ -3160,6 +3172,7 @@ fn parse_param(p: &mut Parser, type_optional: bool) PErr!NodeId {
         _ = advance(p)?
         rest = true
     }
+    reject_impl_param(p)?
     let ty = parse_type(p)?
     let name = intern_tok(p, &name_tok)?
     node_from(p, start, Kind.Param(ast.Param {
@@ -3171,6 +3184,23 @@ fn parse_param(p: &mut Parser, type_optional: bool) PErr!NodeId {
         hygiene: 0,
         rest: rest,
     }))
+}
+
+/// `impl fn(..) R` written as a parameter's type: `impl` names only a function's result (D-3030), so S001 with the way
+/// to take a closure.
+fn reject_impl_param(p: &mut Parser) PErr!void {
+    let t = cur(p)
+    if not (is_ident(&t) and text(p, &t) == "impl") { return Ok() }
+    let n = peek(p, 1)
+    if n.nl_before or not tok_is(p, &n, "fn") { return Ok() }
+    clear(p)
+    m(p, "`impl fn(..)` is only a function's result type, not a parameter's")?
+    lab(p, "not allowed in a parameter")?
+    hlp(
+        p,
+        "take a closure through a bound: `comptime F: fn(A) R, f: F` accepts any closure or function of that shape, capturing or not (D-3030, D-2690)",
+    )?
+    Err(fail(p, "S001", Some(t.span)))
 }
 
 /// A type expression: any expression, without struct literals.
@@ -4052,6 +4082,14 @@ fn impl_result(p: &mut Parser) PErr!?Span {
     Ok(Some(advance(p)?.span))
 }
 
+/// `impl` after the `!` of a function's result type, `!impl fn(..) R` or `E!impl fn(..) R` (D-3030): `union_start` is where
+/// the union begins; only the whole result type counts, not one nested in it.  The span goes to `ret_impl_in`.
+fn union_impl(p: &mut Parser, union_start: u32) PErr!void {
+    if p.ret_start != union_start { return Ok() }
+    p.ret_impl_in = impl_result(p)?
+    Ok()
+}
+
 /// `distinct` is a keyword only where a type follows on the same line, or
 /// `(.` an option list (D-1700): `distinct u32`, `distinct(.all) i64`.
 fn is_distinct_start(p: &Parser) bool {
@@ -4197,6 +4235,7 @@ fn parse_unary(p: &mut Parser, no_struct: bool) PErr!ExprId {
     if tok_is(p, &t, "!") {
         enter(p)?
         _ = advance(p)?
+        union_impl(p, start)?
         let ok = prefix_operand(p, no_struct)?
         return node_from(p, start, Kind.ErrorUnionType(ast.ErrorUnionType { error: None, ok: ok }))
     }
@@ -4218,6 +4257,7 @@ fn parse_unary(p: &mut Parser, no_struct: bool) PErr!ExprId {
         level_check(p)?
         _ = advance(p)?
         p.depth = p.depth +% 1
+        union_impl(p, span_of(p, e).start)?
         let ok_ty = parse_unary(p, no_struct)?
         let sp = span_from(p, span_of(p, e).start)
         e = node(p, sp, Kind.ErrorUnionType(ast.ErrorUnionType { error: Some(e), ok: ok_ty }))?
