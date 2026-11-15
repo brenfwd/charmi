@@ -5,7 +5,7 @@
 # files, a full one (`gate.sh full`: `./ci.sh --affected` beside `./ci.sh --bootstrap --affected`).  This script is
 # the other half: on each new origin/master (several pushes since the last run coalesce into one run of the newest)
 # it runs every stage of `./ci.sh` and `./ci.sh --bootstrap` in a worktree of its own, like a full gate (two capped
-# scopes side by side, CHARMI_CI_JOBS=12), and publishes the IR keys of that commit with its cross and static
+# scopes side by side, CHARMI_CI_JOBS=8), and publishes the IR keys of that commit with its cross and static
 # results (~/.cache/charmi-ci/irhash/<sha>.json), which later --affected runs compare against.
 #
 # GREEN: the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
@@ -139,7 +139,8 @@ fi
 cd "$W" || exit 1
 
 export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
-export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-12}
+# 8 like the gates (gate.sh): at 12 the 8G scope OOM-killed two charmc processes, a false RED (2026-11-15).
+export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-8}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 # The CPU-budget performance stage runs on the idle Mac (D-1481, ./ci.sh --remote; here when the Mac does not answer):
 # on this host, at load 20-40, its budgets failed on load alone.  Every other stage stays on Linux: this run is the

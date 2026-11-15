@@ -75,6 +75,18 @@ def find_fast_charmc() -> str:
     return compiler_py(check=True)
 
 
+def rebuild_stale_dev(newer: str) -> None:
+    """Rebuild build/dev/charmc (`./x dev`, ~90 s) before a test run: results from the old compiler look like
+    regressions or fixes that are not there (2026-11-15: a master-ci failure was \"reproduced\" with a dev charmc
+    8 hours old).  Exits if the build fails.  To test an older compiler on purpose, set CHARMC."""
+    print(f"x: build/dev/charmc is older than charmc/src (e.g. {newer}); rebuilding it first (./x dev)",
+          file=sys.stderr)
+    done = subprocess.run(["sh", os.path.join(ROOT, "tools", "coord", "devbuild.sh")], cwd=ROOT,
+                          stdout=sys.stderr, check=False)
+    if done.returncode != 0:
+        sys.exit(f"x: ./x dev failed (exit {done.returncode}); fix the build, or set CHARMC to test another compiler")
+
+
 def ensure_test_charmc() -> None:
     """Set CHARMC to the compiler to test against: build/dev/charmc if built, else tests/compiler.py (bootstrapping)."""
     if is_executable(os.environ.get("CHARMC", "")):
@@ -84,8 +96,7 @@ def ensure_test_charmc() -> None:
         os.environ["CHARMC"] = dev
         stale = stale_source(dev, ROOT)
         if stale:
-            print(f"x: warning: build/dev/charmc is older than charmc/src (e.g. {os.path.relpath(stale, ROOT)}); "
-                  "tests run the OLD compiler: ./x dev", file=sys.stderr)
+            rebuild_stale_dev(os.path.relpath(stale, ROOT))
         return
     cand = compiler_py(check=False)
     if not is_executable(cand):
