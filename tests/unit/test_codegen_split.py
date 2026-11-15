@@ -8,6 +8,9 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import re
+import shutil
+import subprocess
 import unittest
 
 from tests.unit.test_incremental import Lab, Run
@@ -119,6 +122,63 @@ class SplitTests(unittest.TestCase):
             r, _ = self.build(lab, split, "4")
             self.assertEqual(r.count("codegen_parts"), 0, split)
             self.assertEqual(r.program, EXPECT)
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def llvm_bindir() -> str | None:
+    """The bin directory of the llvm-config std.llvm links against (tools/llvm_config.py), or None without LLVM."""
+    try:
+        config = subprocess.run(["uv", "run", "python", "tools/llvm_config.py", "--config"], cwd=ROOT,
+                                capture_output=True, text=True, timeout=120, check=True).stdout.strip()
+        return subprocess.run([config, "--bindir"], capture_output=True, text=True, timeout=60,
+                              check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def pinned_version() -> str:
+    """The LLVM major.minor `passes.pinned_llvm` accepts, e.g. "22.1"."""
+    with open(os.path.join(ROOT, "std", "llvm", "passes.charmi"), encoding="utf-8") as f:
+        m = re.search(r"major == (\d+) and minor == (\d+)", f.read())
+    assert m, "passes.pinned_llvm's version test"
+    return m.group(1) + "." + m.group(2)
+
+
+def pinned_text(name: str) -> str:
+    with open(os.path.join(ROOT, "std", "llvm", "passes.charmi"), encoding="utf-8") as f:
+        m = re.search(r'^const ' + name + r': \[\]u8 =\s*"([^"]*)"$', f.read(), re.M)
+    assert m, name
+    return m.group(1)
+
+
+class PipelineHalvesTests(unittest.TestCase):
+    """`passes.split_pipeline`'s pinned texts (codegen-split-3): the two halves, in order, are
+    `default<O2>` as the linked LLVM prints it for each target, with charmc's options."""
+
+    def test_the_halves_are_default_o2(self) -> None:
+        bindir = llvm_bindir()
+        if bindir is None:
+            self.skipTest("no LLVM")
+        opt = os.path.join(bindir, "opt")
+        # An LLVM without `opt`, or a pin bump, fails here: the per-partition split must not
+        # silently fall back to whole-module passes (pinned_llvm() false) without a red test.
+        self.assertIsNotNone(shutil.which(opt), "the pinned pipeline texts are checked with " + opt)
+        version = subprocess.run([opt, "--version"], capture_output=True, text=True, timeout=60).stdout
+        pinned = pinned_version()
+        self.assertIn("version " + pinned + ".", version,
+                      "std/llvm/passes.charmi's pipeline texts are LLVM " + pinned
+                      + "'s: regenerate them with `opt -print-pipeline-passes` and bump pinned_llvm")
+        rest = pinned_text("O2_PER_PARTITION")
+        self.assertTrue(rest.startswith("recompute-globalsaa,"))
+        for triple, serial in (("x86_64-unknown-linux-gnu", "O2_SERIAL_X86_64"),
+                               ("aarch64-unknown-linux-gnu", "O2_SERIAL_AARCH64")):
+            printed = subprocess.run(
+                [opt, "-vectorize-slp=false", "-mtriple=" + triple, "-passes=default<O2>",
+                 "-print-pipeline-passes", "-disable-output", "-"],
+                input="", capture_output=True, text=True, timeout=120, check=True).stdout.strip()
+            self.assertEqual(pinned_text(serial) + "," + rest, printed, triple)
 
 
 if __name__ == "__main__":
