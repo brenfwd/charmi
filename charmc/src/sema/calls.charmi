@@ -1623,6 +1623,121 @@ pub fn check_args(
     Ok()
 }
 
+/// `check_args` for a call of the declared function `sym` (`hfn`): the
+/// trailing arguments the call leaves out get their parameters' defaults
+/// (`name: T = value`, D-3061).  False when an argument without a default is
+/// missing (T002, reported here with the defaults in its help).
+fn check_fn_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    name: Text,
+    params: []TypeId,
+    pre: []ExprId,
+    hfn: hir.FnId,
+    out: &mut List(ExprId),
+) Abort!bool {
+    let c = call_info(ck, e)
+    let n = params.len.truncate(u32)
+    let given = pre.len.truncate(u32) +% c.args.len
+    let first = consts.first_param_default(ck, sym, n)
+    if given > n and first < n {
+        arity_error(ck, sym, hfn, name, first, n, given, pre.len.truncate(u32), c.span)?
+        _ = give_up(ck, bc, c.args, c.span)?  // the arguments are checked for their own errors
+        return Ok(false)
+    }
+    if given == n or first == n {
+        check_args(ck, bc, e, name, params, false, pre, Some(hfn), out)?
+        return Ok(true)
+    }
+    let passed = params.slice(0, given as usize) ?? params
+    if given < first {
+        arity_error(ck, sym, hfn, name, first, n, given, pre.len.truncate(u32), c.span)?
+        // The arguments written are still checked for their own errors.
+        check_args(ck, bc, e, name, passed, false, pre, Some(hfn), out)?
+        return Ok(false)
+    }
+    check_args(ck, bc, e, name, passed, false, pre, Some(hfn), out)?
+    consts.push_param_defaults(ck, bc, sym, params, given, n, c.span, out)?
+    Ok(true)
+}
+
+/// T002 for a call of a function with parameter defaults (D-3061) and too
+/// few or too many arguments: "`f` takes 2 to 4 arguments but 1 was given";
+/// too few: the missing parameter in the label and the defaults
+/// (`name = value`) in the help.
+fn arity_error(
+    ck: &mut Checker,
+    sym: SymId,
+    hfn: hir.FnId,
+    name: Text,
+    first: u32,
+    n: u32,
+    given: u32,
+    npre: u32,
+    sp: Span,
+) Abort!void {
+    say(ck, "`")?
+    say_text(ck, name)?
+    say(ck, "` takes ")?
+    put_u32(ck, first -% npre)?
+    say(ck, " to ")?
+    put_u32(ck, n -% npre)?
+    say(ck, " arguments but ")?
+    put_u32(ck, given -% npre)?
+    say(ck, if given -% npre == 1 { " was given" } else { " were given" })?
+    let m = take(ck)?
+    if given > n {
+        say(ck, "expected at most ")?
+        put_u32(ck, n -% npre)?
+        say(ck, " arguments")?
+        let l = take(ck)?
+        let extra = given -% n
+        if extra == 1 {
+            say(ck, "remove the last argument")?
+        } else {
+            say(ck, "remove the last ")?
+            put_u32(ck, extra)?
+            say(ck, " arguments")?
+        }
+        say(ck, " (decisions D-3061)")?
+        let h = take(ck)?
+        return report(ck, "T002", m, sp, l, Some(h))
+    }
+    let (_, missing) = hfn_param(ck, hfn, given)
+    say(ck, "missing `")?
+    say_text(ck, missing)?
+    say(ck, "`")?
+    let l = take(ck)?
+    say(ck, "pass `")?
+    say_text(ck, missing)?
+    say(ck, "`")?
+    if first -% given > 1 { say(ck, " and the arguments after it")? }
+    say(ck, "; ")?
+    say_defaults(ck, sym, first, n)?
+    let h = take(ck)?
+    report(ck, "T002", m, sp, l, Some(h))
+}
+
+/// Says "these have defaults: `b = 3`, `c = \"x\"` (decisions D-3061)" for
+/// the parameters `first..n` of `sym`'s declaration, in a T002 help.
+pub fn say_defaults(ck: &mut Checker, sym: SymId, first: u32, n: u32) Abort!void {
+    say(ck, "these have defaults: ")?
+    var i = first
+    while i < n {
+        if i != first { say(ck, ", ")? }
+        let p = consts.param_decl(ck, sym, i) ?? return Err(Abort.Internal)
+        say(ck, "`")?
+        state.say_sym(ck, p.name)?
+        say(ck, " = ")?
+        if p.default is Some(dn) { paths.say_src(ck, expr.node_span(ck, ast.NodeId { i: dn.i }))? }
+        say(ck, "`")?
+        i = i +% 1
+    }
+    say(ck, " (decisions D-3061)")
+}
+
 /// The help of the T001 `coerce.arg_to` reported first (`first`, the number of live diagnostics before it) for the plain expression `a` given to
 /// a fixed code parameter of type `pt` (`l.expect_eq(1)` for `comptime want: Ast(.Expr)`): pass the code as a brace
 /// argument (spec 6.4).
@@ -2009,8 +2124,18 @@ pub fn finish_fn_call(
     defer args.deinit()
     if rest.is_some() {
         check_rest_args(ck, bc, e, fi.qual_name, params.as_slice(), pre, sym, &mut args)?
-    } else {
-        check_args(ck, bc, e, fi.qual_name, params.as_slice(), false, pre, Some(hfn), &mut args)?
+    } else if not check_fn_args(
+        ck,
+        bc,
+        e,
+        sym,
+        fi.qual_name,
+        params.as_slice(),
+        pre,
+        hfn,
+        &mut args,
+    )? {
+        return expr.err_expr(ck, c.span)
     }
     mk_call(ck, fi.ret, c.span, hfn, args.as_slice())
 }
@@ -2066,13 +2191,28 @@ pub fn comptime_only_call(
     }
     var args = List(ExprId).init(ck.alloc)
     errdefer args.deinit()
+    var counted = true
     if rest.is_some() {
         check_rest_args(ck, bc, e, fi.qual_name, params.as_slice(), pre, sym, &mut args)?
     } else {
-        check_args(ck, bc, e, fi.qual_name, params.as_slice(), false, pre, Some(hfn), &mut args)?
+        counted = check_fn_args(
+            ck,
+            bc,
+            e,
+            sym,
+            fi.qual_name,
+            params.as_slice(),
+            pre,
+            hfn,
+            &mut args,
+        )?
     }
     params.deinit()
     expr.leave_ct_region(bc, saved)
+    if not counted {
+        args.deinit()
+        return expr.err_expr(ck, c.span)
+    }
     if types.is_code_type(&ck.ts, fi.ret) {
         // A macro reached through method-call syntax: only `m(..)`,
         // `module.m(..)` and `Type.m(..)` calls are spliced (D-182).

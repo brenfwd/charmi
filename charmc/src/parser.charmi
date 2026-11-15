@@ -2867,7 +2867,7 @@ fn parse_test_decl(
     var params = ast.NONE
     if at(p, "(") {
         // `test "x" (env: Env, alloc: Allocator) { ... }` (phase 5f, D-262).
-        let (ps, _) = parse_params(p, ParamsOf.Function)?
+        let (ps, _) = parse_params(p, ParamsOf.Test)?
         params = ps
     }
     if is_fuzz and params.len == 0 {
@@ -3102,8 +3102,9 @@ fn extern_ret_follows(p: &Parser) bool {
 }
 
 /// Whose parameter list `parse_params` reads: a declared function's (every parameter typed), an `extern` function's
-/// (also `...`), or a closure's (a parameter may leave out `: Type`, D-1831).
-const ParamsOf = enum { Function, ExternFunction, Closure }
+/// (also `...`), a closure's (a parameter may leave out `: Type`, D-1831), an interface method's or a test's (typed,
+/// no defaults, D-3061).
+const ParamsOf = enum { Function, ExternFunction, Closure, InterfaceMethod, Test }
 
 fn parse_params(p: &mut Parser, of: ParamsOf) PErr!(Range, bool) {
     let allow_variadic = of is ParamsOf.ExternFunction
@@ -3112,6 +3113,7 @@ fn parse_params(p: &mut Parser, of: ParamsOf) PErr!(Range, bool) {
     p.nl_sensitive = false
     let mark = begin(p)
     var variadic = false
+    var defaulted: ?Span = None  // the first parameter with `= value` (D-3061)
     while not at(p, ")") {
         if at(p, "...") {
             let t = advance(p)?
@@ -3126,6 +3128,7 @@ fn parse_params(p: &mut Parser, of: ParamsOf) PErr!(Range, bool) {
             break
         }
         let prm = parse_param(p, of is ParamsOf.Closure)?
+        check_param_default(p, prm, of, &mut defaulted)?
         push(p, prm)?
         if not accept(p, ",")? { break }
     }
@@ -3133,6 +3136,68 @@ fn parse_params(p: &mut Parser, of: ParamsOf) PErr!(Range, bool) {
     let params = finish(p, mark)?
     p.nl_sensitive = saved
     Ok((params, variadic))
+}
+
+/// T067 for a parameter default where none is allowed (D-3061): not on a
+/// closure's, an `extern` function's, a `comptime` or variadic parameter, and
+/// only on trailing parameters.  `defaulted`: the first default seen so far.
+fn check_param_default(p: &mut Parser, prm: NodeId, of: ParamsOf, defaulted: &mut ?Span) PErr!void {
+    let n = *(p.ast.get(prm) ?? return Ok())
+    let Kind.Param(pm) = n.kind else { return Ok() }
+    let dv = pm.default ?? {
+        if *defaulted is Some(first) {
+            clear(p)
+            m(p, "a parameter without a default follows one with a default")?
+            lab(p, "needs a default")?
+            add_bytes(&mut p.sb, "the first default")?
+            hlp(
+                p,
+                "a call can leave out only trailing arguments: move the defaulted parameters last, or give this one a default too (decisions D-3061)",
+            )?
+            emit(p, "T067", pm.name_span, Some(first))?
+        }
+        return Ok()
+    }
+    let dsp = p.ast.span(dv) ?? pm.name_span
+    if defaulted.is_none() { *defaulted = Some(dsp) }
+    let (what, help): ([]u8, []u8) = if of is ParamsOf.Closure {
+        (
+            "a closure parameter cannot have a default",
+            "a closure is called through a `fn` type, which carries no defaults: remove `= ...` and pass the value at each call (decisions D-3061)",
+        )
+    } else if of is ParamsOf.ExternFunction {
+        (
+            "an `extern` function's parameter cannot have a default",
+            "C has no default arguments: remove `= ...`, or wrap the function in a Charmi `fn` whose parameter has the default (decisions D-3061)",
+        )
+    } else if of is ParamsOf.InterfaceMethod {
+        (
+            "an interface method's parameter cannot have a default",
+            "a call through a `dyn` view or a constraint passes every argument, and each implementation would need the same default: remove `= ...`, or add a non-interface helper with the default (decisions D-3061)",
+        )
+    } else if of is ParamsOf.Test {
+        (
+            "a test's parameter cannot have a default",
+            "the test runner passes a test's parameters: remove `= ...` (decisions D-3061)",
+        )
+    } else if pm.is_comptime {
+        (
+            "a `comptime` parameter cannot have a default",
+            "a comptime argument is inferred from the other arguments or written at each call: remove `= ...` (decisions D-3061)",
+        )
+    } else if pm.rest {
+        (
+            "a variadic parameter cannot have a default",
+            "a call that leaves the variadic arguments out passes none: remove `= ...` (decisions D-3061)",
+        )
+    } else {
+        return Ok()
+    }
+    clear(p)
+    m(p, what)?
+    lab(p, "a default")?
+    hlp(p, help)?
+    emit(p, "T067", dsp, None)
 }
 
 /// One parameter `[comptime] name: Type`; with `type_optional` (a closure's), `name` alone, whose type comes from the
@@ -3163,6 +3228,7 @@ fn parse_param(p: &mut Parser, type_optional: bool) PErr!NodeId {
             is_comptime: is_comptime,
             hygiene: 0,
             rest: false,
+            default: None,
         }))
     }
     _ = expect(p, ":")?
@@ -3174,6 +3240,12 @@ fn parse_param(p: &mut Parser, type_optional: bool) PErr!NodeId {
     }
     reject_impl_param(p)?
     let ty = parse_type(p)?
+    // `name: T = value`: the parameter's default (D-3061)
+    var default: ?ast.ExprId = None
+    if at(p, "=") {
+        _ = advance(p)?
+        default = Some(parse_expr(p, 0, false)?)
+    }
     let name = intern_tok(p, &name_tok)?
     node_from(p, start, Kind.Param(ast.Param {
         attrs: attrs,
@@ -3183,6 +3255,7 @@ fn parse_param(p: &mut Parser, type_optional: bool) PErr!NodeId {
         is_comptime: is_comptime,
         hygiene: 0,
         rest: rest,
+        default: default,
     }))
 }
 
@@ -4726,7 +4799,7 @@ fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
             return node(p, t.span, Kind.Name(ast.Name { ident: s, hygiene: 0 }))
         },
         "if" => return parse_if(p, start, false),
-        "match" => return parse_match(p),
+        "match" => return parse_match(p, None),
         "while" => {
             _ = advance(p)?
             let (cond, body) = parse_head_and_block(p, Head.While)?
@@ -5239,8 +5312,12 @@ fn parse_if_chain(
     }
 }
 
-fn parse_match(p: &mut Parser) PErr!ExprId {
-    let start = advance(p)?.span.start  // match
+/// `match e { .. }`; after `comptime` (its start in `comptime_start`), a type match whose arms are types
+/// (`ast.MATCH_TYPES`, D-3011).
+fn parse_match(p: &mut Parser, comptime_start: ?u32) PErr!ExprId {
+    let kw = advance(p)?.span.start  // match
+    let start = comptime_start ?? kw
+    let types = comptime_start is Some(_)
     let scrutinee = parse_head(p, Head.Match)?
     let head = p.entry_head
     let open_i = p.pos
@@ -5251,7 +5328,7 @@ fn parse_match(p: &mut Parser) PErr!ExprId {
     while not at(p, "}") and not at_eof(p) and not at_resync(p) {
         let pt = point(p)
         mark_entry(p)
-        match parse_arm(p) {
+        match parse_arm(p, types) {
             Ok(arm) => {
                 // charmi0 appends the arm before checking its separator.
                 push(p, arm.0)?
@@ -5267,17 +5344,48 @@ fn parse_match(p: &mut Parser) PErr!ExprId {
     _ = close_body(p, open_i, head)?
     let arms = finish(p, mark)?
     p.nl_sensitive = saved
-    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms, origin: 0 }))
+    let origin: u8 = if types { ast.MATCH_TYPES } else { 0 }
+    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms, origin: origin }))
 }
 
-fn parse_arm(p: &mut Parser) PErr!(NodeId, ExprId) {
+fn parse_arm(p: &mut Parser, types: bool) PErr!(NodeId, ExprId) {
     let arm_start = start_offset(p)
-    let pattern = parse_pattern(p)?
+    let pattern = if types { parse_type_arm(p)? } else { parse_pattern(p)? }
     _ = expect(p, "=>")?
     let body = parse_expr(p, 0, false)?
     let arm = node_from(p, arm_start, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))?
     Ok((arm, body))
 }
+
+/// A type match's arm head (D-3011): `_`, or types separated by `|`, each a `LitPat` holding the type expression.
+fn parse_type_arm(p: &mut Parser) PErr!NodeId {
+    let t = cur(p)
+    if is_ident(&t) and text(p, &t) == "_" {
+        _ = advance(p)?
+        return node(p, t.span, Kind.WildPat)
+    }
+    let start = start_offset(p)
+    let first = parse_arm_type(p)?
+    if not at(p, "|") { return Ok(first) }
+    let mark = begin(p)
+    push(p, first)?
+    while accept(p, "|")? {
+        let alt = parse_arm_type(p)?
+        push(p, alt)?
+    }
+    let alts = finish(p, mark)?
+    node_from(p, start, Kind.OrPat(ast.OrPat { alts: alts }))
+}
+
+/// One type of a type match's arm: an expression without struct literals that stops before `|`.
+fn parse_arm_type(p: &mut Parser) PErr!NodeId {
+    let start = start_offset(p)
+    let ty = parse_expr(p, TYPE_ARM_MIN_BP, true)?
+    node_from(p, start, Kind.LitPat(ast.LitPat { value: ty }))
+}
+
+/// Binds tighter than `|` (`binary_bp`): `u8 | u16` in a type arm is two alternatives.
+const TYPE_ARM_MIN_BP: u8 = 8
 
 fn arm_separator(p: &mut Parser, body: ExprId) PErr!void {
     if accept(p, ",")? { return Ok() }
@@ -5305,6 +5413,7 @@ fn parse_comptime(p: &mut Parser, no_struct: bool) PErr!ExprId {
     if at(p, "{") { return parse_block(p, false, true, Some(start)) }
     if at(p, "if") { return parse_if(p, start, true) }
     if at(p, "for") { return parse_for(p, start, true) }
+    if at(p, "match") { return parse_match(p, Some(start)) }
     // `comptime expr` is `comptime { expr }` (D-040).
     let e = parse_expr(p, 0, no_struct)?
     let ee = span_of(p, e).end
@@ -6044,7 +6153,7 @@ fn parse_interface_fn(p: &mut Parser, start: u32, attrs: Range, doc: ?Text) PErr
     }
     _ = expect(p, "fn")?
     let name_tok = expect_ident(p, "method name")?
-    let (params, _) = parse_params(p, ParamsOf.Function)?
+    let (params, _) = parse_params(p, ParamsOf.InterfaceMethod)?
     var ret: ?ExprId = None
     if not at(p, "{") and extern_ret_follows(p) { ret = Some(parse_type(p)?) }
     var body: ?ExprId = None
