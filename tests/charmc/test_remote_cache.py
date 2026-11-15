@@ -481,7 +481,7 @@ class FileRemote(RemoteCase):
     def writer_identity() -> str:
         """The identity charmc puts in the names of its journals and tmp files (D-3102)."""
         with open("/proc/sys/kernel/hostname") as f:
-            host = f.read().split("\n")[0]
+            host = f.read().split("\n")[0][:64]
         ident = "".join(c if c.isascii() and (c.isalnum() or c in ".-") else "_" for c in host) or "host"
         try:
             ident += "_" + "".join(c for c in os.readlink("/proc/self/ns/pid") if c.isdigit())
@@ -489,6 +489,7 @@ class FileRemote(RemoteCase):
             pass
         return ident
 
+    @unittest.skipUnless(os.path.exists("/proc/sys/kernel/hostname"), "identity comes from /proc")
     def test_a_foreign_writers_files_are_left_alone_whatever_their_pid(self) -> None:
         for ns in ("obj", "build"):
             os.makedirs(os.path.join(self.remote, ns))
@@ -502,6 +503,7 @@ class FileRemote(RemoteCase):
         self.assertTrue(os.path.exists(foreign), "another host's tmp file is not swept by pid")
         self.assertFalse(os.path.exists(ours), "a tmp file of this identity with a dead pid is swept")
 
+    @unittest.skipUnless(os.path.exists("/proc/sys/kernel/hostname"), "identity comes from /proc")
     def test_a_foreign_writers_journal_is_not_adopted(self) -> None:
         self.write_remote()
         ns, name = next(k.split("/") for k in remote_entries(self.remote) if k.startswith("obj/"))
