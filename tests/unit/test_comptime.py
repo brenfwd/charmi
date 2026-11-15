@@ -69,7 +69,6 @@ def build(test: unittest.TestCase, text: str, extra_env: dict | None = None,
 
 
 class StaticDataTests(unittest.TestCase):
-    @unittest.expectedFailure  # charmc gap (docs/backlog.md, M4 port): an aggregate constant is emitted as 3 globals, charmi0 emitted 1
     def test_an_aggregate_constant_is_one_global(self):
         ir, exe = build(self, CRC)
         defs = [line for line in ir.splitlines() if line.startswith("@.static.") or line.startswith("@\".static.")]

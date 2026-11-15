@@ -184,7 +184,7 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
 Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
-- Aggregate constants emitted as 3 globals (lane lang-misc-2).  The printed name of an instance's error set: done
+- Aggregate constants emitted as 3 globals: done (lane lang-misc-2, one static object per constant; lands with a seed cut).  The printed name of an instance's error set: done
   (D-3091).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
   note; the concurrent `git init` of a package mirror (`fs.File.lock`, D-1962); an entry file in a later source root;
   the `--c-malloc=charmi` collision help; `build --emit-obj` of a static manifest without its LLVM-libc.  Not
