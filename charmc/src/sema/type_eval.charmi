@@ -283,8 +283,81 @@ pub fn is_type_like(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Scope)
             Ok(ctor_symbol(ck, e, owner, scope)?.is_some())
         },
         Kind.BuiltinCall(b) => Ok(ck.ast.name(b.name) == "This"),
+        // `Meters / Seconds`, `1 / Seconds`: a unit of measure (D-3021).
+        Kind.Binary(b) => {
+            if not is_unit_op(b.op) { return Ok(false) }
+            if not (is_one(&ck.ast, b.lhs) or is_type_like(ck, b.lhs, owner, scope)?) {
+                return Ok(false)
+            }
+            is_type_like(ck, b.rhs, owner, scope)
+        },
         _ => Ok(false),
     }
+}
+
+fn is_unit_op(op: Op) bool { op == Op.Mul or op == Op.Div }
+
+// Whether `e` is the literal `1` (the numerator of `1 / Seconds`).
+fn is_one(a: &ast.Ast, e: NodeId) bool {
+    match &(*(a.get(unparen(a, e)) ?? return false)).kind {
+        Kind.IntLit(x) => x.suffix.is_none() and a.bytes(x.value.digits) == "1",
+        _ => false,
+    }
+}
+
+// `A * B`, `A / B` and `1 / B` of units in a type (D-3021): the product
+// unit, or the base when the units cancel.
+fn eval_unit_type(
+    ck: &mut Checker,
+    b: ast.Binary,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let rt = eval_type(ck, b.rhs, owner, scope)?
+    if core.is_err(rt) { return Ok(core.ERR) }
+    let lt: ?TypeId = if is_one(&ck.ast, b.lhs) {
+        None
+    } else {
+        Some(eval_type(ck, b.lhs, owner, scope)?)
+    }
+    if lt is Some(t) and core.is_err(t) { return Ok(core.ERR) }
+    let base = match ck.ts.distinct_of(rt) {
+        Some(d) => if ck.ts.is_unit(rt) { d.base } else { return not_a_unit(ck, rt, b.rhs) },
+        None => return not_a_unit(ck, rt, b.rhs),
+    }
+    let left = lt ?? base
+    if lt.is_some() and not ck.ts.is_unit(left) { return not_a_unit(ck, left, b.lhs) }
+    let left_base = match ck.ts.distinct_of(left) {
+        Some(d) => d.base,
+        None => base,  // `1 / Seconds`
+    }
+    if left_base != base {
+        state.say(ck, "units over different base types: `")?
+        state.say_ty(ck, left)?
+        state.say(ck, "` and `")?
+        state.say_ty(ck, rt)?
+        state.say(ck, "`")?
+        let msg = state.take(ck)?
+        let help = txt(
+            ck,
+            "declare both units over one base type, e.g. `distinct(.additive) f64` (decisions D-3021)",
+        )?
+        return err_help(ck, "T057", msg, Some(span), "a product of units needs one base", help)
+    }
+    ck.ts.unit_product(base, left, rt, b.op == Op.Div)
+}
+
+fn not_a_unit(ck: &mut Checker, t: TypeId, e: NodeId) Abort!TypeId {
+    state.say(ck, "`")?
+    state.say_ty(ck, t)?
+    state.say(ck, "` is not a unit of measure, so it has no `*` or `/` in a type")?
+    let msg = state.take(ck)?
+    let help = txt(
+        ck,
+        "units are `distinct(.additive)` types: `const Meters = distinct(.additive) f64`, then `Meters / Seconds` (decisions D-3021)",
+    )?
+    err_help(ck, "T015", msg, Some(node_span(&ck.ast, e)), "not a unit", help)
 }
 
 /// The function `e` calls when it is declared to return `type` -- a type
@@ -765,6 +838,11 @@ pub fn eval_type_inner(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Sco
                 None => {},
             }
             eval_ctor_call(ck, e, owner, scope)
+        },
+        Kind.Binary(b) => {
+            if is_unit_op(b.op) { return eval_unit_type(ck, *b, span, owner, scope) }
+            let msg = txt(ck, "expected a type, found an expression")?
+            err_plain(ck, "N005", msg, Some(span), "not a type")
         },
         Kind.Index(_) => {
             if value_rooted(ck, e, scope)? {

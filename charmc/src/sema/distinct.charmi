@@ -4,7 +4,9 @@
 // that goes by kind already treats it as the base; these are the places where
 // sema must tell it apart: operators by the declared set (T058), mixing with
 // the base or another distinct type (T057), `as` into it (T012), and the
-// conversions `NodeId.from(x)` / `n.raw()`.
+// conversions `NodeId.from(x)` / `n.raw()`.  An `.additive` type is also a
+// unit of measure (D-3020..D-3022): `*` and `/` of units give the product
+// unit (`Meters/Seconds`), and `Meters / Meters` the base.
 
 import ast
 import ast.Op
@@ -113,14 +115,23 @@ fn is_constant(t: TypeId) bool {
     t == types.COMPTIME_INT or t == types.COMPTIME_FLOAT or t == types.NEVER
 }
 
+/// `l op r` after the checks of distinct operands.
+pub const Operands = struct {
+    pub l: ExprId,
+    pub r: ExprId,
+    /// `Some(t)`: a product or quotient of units (D-3021); `l` and `r` are
+    /// converted to the base, the operation is the base's, its result has
+    /// type `t` (the base itself when the units cancel).
+    pub unit: ?TypeId,
+}
+
+fn plain(l: ExprId, r: ExprId) Abort!?Operands { Ok(Some(Operands { l: l, r: r, unit: None })) }
+
 /// The operands of `l op r` when either is of a distinct type, the base
 /// operand of a scaling converted to it; `None` after reporting T057 (mixed
 /// types) or T058 (an operator outside the type's set).  Other operands
 /// are returned as they are.
-pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Span) Abort!?(
-    ExprId,
-    ExprId,
-) {
+pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Span) Abort!?Operands {
     let lt = coerce.hty(ck, l)
     let rt = coerce.hty(ck, r)
     let ld = ck.ts.distinct_of(lt)
@@ -128,10 +139,13 @@ pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Spa
     let (d, dt, distinct_left) = match (ld, rd) {
         (Some(x), _) => (x, lt, true),
         (None, Some(y)) => (y, rt, false),
-        (None, None) => return Ok(Some((l, r))),
+        (None, None) => return plain(l, r),
     }
     let other_t = if distinct_left { rt } else { lt }
-    if core.is_err(other_t) { return Ok(Some((l, r))) }
+    if core.is_err(other_t) { return plain(l, r) }
+    if unit_operation(ck, op, lt, rt) {
+        return unit_operands(ck, op, l, r, lt, rt, d.base, op_span)
+    }
     var l2 = l
     var r2 = r
     var scaled = false
@@ -152,15 +166,72 @@ pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Spa
         }
         scaled = true
     }
-    if is_compare(op) { return Ok(Some((l2, r2))) }
+    if is_compare(op) { return plain(l2, r2) }
     let allowed = match d.ops {
         DistinctOps.All => true,
         DistinctOps.Additive => is_additive(op) or scaled,
         DistinctOps.Compare => false,
     }
-    if allowed { return Ok(Some((l2, r2))) }
+    if allowed { return plain(l2, r2) }
     op_error(ck, op, dt, d, other_t == dt, op_span)?
     Ok(None)
+}
+
+// -- units of measure (D-3021) -----------------------------------------------
+
+fn is_product(op: Op) bool {
+    match op {
+        Op.Mul => true,
+        Op.MulWrap => true,
+        Op.Div => true,
+        _ => false,
+    }
+}
+
+// Whether `l op r` combines units: `*` or `/` of two units, or a base value
+// or a literal divided by a unit (`1.0 / t`, a `1/Seconds`).  A unit times
+// or divided by a base value is a scaling and keeps the unit (D-1701).
+fn unit_operation(ck: &mut Checker, op: Op, lt: TypeId, rt: TypeId) bool {
+    if not is_product(op) { return false }
+    let lu = ck.ts.is_unit(lt)
+    let ru = ck.ts.is_unit(rt)
+    if lu and ru { return true }
+    if not ru or op != Op.Div or ck.ts.is_distinct(lt) { return false }
+    let base = (ck.ts.distinct_of(rt) ?? return false).base
+    lt == base or is_constant(lt)
+}
+
+// `l op r` of units: both operands converted to the base, the result type
+// the product of their units; T057 when the units have different bases.
+fn unit_operands(
+    ck: &mut Checker,
+    op: Op,
+    l: ExprId,
+    r: ExprId,
+    lt: TypeId,
+    rt: TypeId,
+    base: TypeId,
+    op_span: Span,
+) Abort!?Operands {
+    for t in [lt, rt] {
+        if ck.ts.distinct_of(t) is Some(x) and x.base != base {
+            mix_error(ck, l, r, lt, rt, op_span)?
+            return Ok(None)
+        }
+    }
+    let unit = ck.ts.unit_product(base, lt, rt, op == Op.Div)?
+    let lsp = coerce.hspan(ck, l)
+    let rsp = coerce.hspan(ck, r)
+    let l2 = convert(ck, base, lsp, l)?
+    let r2 = convert(ck, base, rsp, r)?
+    Ok(Some(Operands { l: l2, r: r2, unit: Some(unit) }))
+}
+
+/// The base value `h` (the result of a product of units) as a value of
+/// the unit `t`; `h` itself when `t` is the base.
+pub fn as_unit(ck: &mut Checker, t: TypeId, sp: Span, h: ExprId) Abort!ExprId {
+    if coerce.hty(ck, h) == t { return Ok(h) }
+    convert(ck, t, sp, h)
 }
 
 // T057: `l op r` mixes a distinct type with its base or another type.
@@ -198,6 +269,18 @@ fn convert_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!Text {
     let enter: []u8 = match td {
         Some(d) => if d.niche.is_some() { ".try_from(" } else { ".from(" },
         None => ".from(",
+    }
+    if ck.ts.is_unit(src) and ck.ts.is_unit(target) and sd?.base == td?.base {
+        // Two units over one base: say by which unit they differ (D-3022).
+        let q = ck.ts.unit_product(td?.base, src, target, true)?
+        say(ck, "`")?
+        say_ty(ck, src)?
+        say(ck, "` is `")?
+        say_ty(ck, target)?
+        say(ck, "` times `")?
+        say_ty(ck, q)?
+        say(ck, "`: check the formula (decisions D-3022)")?
+        return take(ck)
     }
     match (sd, td) {
         (Some(_), Some(_)) => {
