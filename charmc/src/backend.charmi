@@ -528,9 +528,11 @@ pub const AUTO_PARTS: u32 = 0xffffffff
 pub const MAX_PARTS: u32 = 16
 /// `AUTO_PARTS` makes one partition per this many instructions (fewer than two: one module).
 const PART_INSTRUCTIONS: u64 = 50000
-/// Turns the functions and variables another partition defines into declarations and drops
-/// what is left unused.
-const STRIP_PASSES: []u8 = "elim-avail-extern,globaldce"
+/// Turns the functions and variables another partition defines into declarations, before their
+/// bodies are read (`ir.parse_bitcode_lazy`).
+const DROP_OTHERS: []u8 = "elim-avail-extern"
+/// Drops what the partition does not use, once its bodies are read.
+const DROP_UNUSED: []u8 = "globaldce"
 
 /// The optimized module `m` emitted as `inp.parts` partitions on `inp.threads` threads.  Each
 /// partition's object goes into `out.object` and its end into `out.part_ends`, in partition
@@ -551,7 +553,8 @@ fn emit_partitions(
     externalize(m)
     let Ok(tr) = tm.triple() else { return Err(Abort.Internal) }
     defer tr.deinit()
-    // Each worker parses the whole module and keeps its partitions' bodies (`emit_part`).
+    // Each worker parses the whole module but the bodies lazily and reads only its partitions'
+    // (`emit_part`).
     let Ok(full) = m.write_bitcode() else { return Err(Abort.Internal) }
     defer full.deinit()
     let workers: u32 = if inp.threads < 1 { 1 } else if inp.threads > n { n } else { inp.threads }
@@ -687,7 +690,7 @@ fn externalize_one(g: ir.Global) void {
 
 /// Partition `p` of a copy of the module: every function another partition owns, and in
 /// partitions other than 0 every non-local variable (partition 0 defines them all; the copyable
-/// constants stay local everywhere), is made `available_externally`, which `STRIP_PASSES` turns
+/// constants stay local everywhere), is made `available_externally`, which `DROP_OTHERS` turns
 /// into a declaration.  `appending` variables (`llvm.global_ctors`) and the module's inline
 /// assembly stay in partition 0 only.
 fn mark_partition(part: &ir.Module, owner: []u32, p: u32) void {
@@ -712,9 +715,13 @@ fn mark_partition(part: &ir.Module, owner: []u32, p: u32) void {
     part.clear_inline_asm()
 }
 
+/// A lazily parsed partition (`mark_partition`) reduced to its own bodies, which only then are
+/// read, and what they use.
 fn strip(part: &ir.Module, tm: &target.TargetMachine, msg: &mut String) LlvmError!void {
     let opts = passes.PassBuilderOptions.init()?
-    let r = passes.run(part, tm, STRIP_PASSES, &opts, msg)
+    var r = passes.run(part, tm, DROP_OTHERS, &opts, msg)
+    if r is Ok(_) { r = part.materialize_all() }
+    if r is Ok(_) { r = passes.run(part, tm, DROP_UNUSED, &opts, msg) }
     opts.deinit()
     r
 }
@@ -895,7 +902,7 @@ fn emit_in(
     out: &mut EmitOut,
 ) Abort!bool {
     let Ok(buf) = ir.MemoryBuffer.copy(job.bits.as_slice()) else { return Err(Abort.Internal) }
-    let m = match ir.parse_ir(ctx, buf) {
+    let m = match ir.parse_bitcode_lazy(ctx, buf) {
         Ok(m) => m,
         Err(LlvmError.OutOfMemory) => return Err(Abort.Internal),
         Err(_) => {
