@@ -214,6 +214,7 @@ listed there may be emitted. The **line** of the primary span is part of the tes
 | M005 (phase 5e, warning) | sema (`BodyChecker.warn_unexpanded_macro`, from `check_method_call`) | in comptime code, a method call on a call of a function returning code written with a brace argument or passing arguments to a variadic code parameter (`fmt("{}", 12).len()` in a `const` initializer is `Tokens.len`; once per call site; D-254, D-292) |
 | M006 (phase 5.1c) | sema (`Checker.check_rest_params` from `declare_fn_in_module`, once per declaration; `BodyChecker.rest_call_ok` from `check_template_call`, `comptime_only_call`, `finish_fn_call`) | the variadic parameter that is not the last, the second of two, not `comptime`, of an element type other than `Ast(.Expr)` / `Tokens`, or in a function returning no code; the trailing brace argument of a call of a macro with one; after a declaration's M006 (`FnSymbol.rest_error`) its calls report nothing (D-292) |
 | T039 (phase 5.1c) | sema (`Checker.satisfies_attr_form` from `check_attrs`; `check_declared_satisfies`) | a `@satisfies` on anything but a `struct` / `enum` type expression (a `fn`, an `interface`, a `const` of anything else, module attributes), with no argument, a keyword argument (at its value), or an interface listed twice (the second, with a label at the first); a `union` reports only its T015 (D-294) |
+| T001 / T015 / T018 (`impl fn(..)` results, D-3030) | sema (`impl_result.declare` from `declare_fns.params_and_ret`; `impl_result.result_value` from `check_return` and `closures.check_block`; `impl_result.ensure_known` from `signatures.ensure_declared`) | T015: `impl` before a type other than `fn(..) R`, or on a body-less function (the `impl`); T001: the returned value not callable as the `fn` type, or a second closure literal returned (the value; the first as a secondary label); T018: the function used in its own body before its result is set (the use) |
 | C005 (`@satisfies`, phase 5.1c) | sema (`Checker.check_declared_satisfies`, through `report_unsatisfied`; queued by `queue_satisfies`, drained by `drain_satisfies` / `satisfies_first`) | the attribute's argument naming the interface, label "`@satisfies` declares `T` satisfies `I`", notes and labels as for a constraint, plus a mismatch for a member less visible than both the type and the interface (`visibility_mismatches`); an instance's gets its instance note and a label at the outermost call that made it.  The failed pair (`Checker.declared_failed`) makes later `require_satisfies` calls fail silently.  N005 (no interface) and N001 (`Self` / `@This()`, `self_in_satisfies`) at the argument (D-294) |
 | T001 (intrinsics, phase 4e) | sema (`Checker.intrinsic_attr`, `check_intrinsic_sig`) | an unknown intrinsic name; the name of a declaration whose signature differs from the operation's (`INTRINSIC_SIGS`; its calls then report nothing, D-173, D-179) |
 | T006 (`push`, phase 4e) | sema (`BodyChecker.check_meta_method`, `check_borrow`; `code_readonly_reason`) | the receiver of `push` that is no mutable place -- a constant, a comptime parameter, a read-only field such as `g.tokens`, a temporary -- and `&mut` of a constant code value or a read-only field (D-173, D-179) |
@@ -2555,8 +2556,9 @@ when some Writer implementer holds a `&mut File`.
   `borrow.owned_field` makes each raw pointer field count as its pointee
   stored inline in `ref_pointees`, `writable_pointees`, `has_component`
   and `_reaches`.
-* The single-parameter view rule (D-231) ignores linear by-value
-  parameters (`collect_returned`).
+* The single-parameter view rule (D-231) ignored linear by-value
+  parameters (`collect_returned`); the rule is gone (decisions
+  view-many-params).
 * Ranges (review fix): `FunctionRanges.reborrowed` maps a temporary
   assigned `&mut *s` of a slice to `s`, and `length_of` reads `s.len` for
   it, so `s[a..s.len]` of a `[]mut` is proven like a `[]T`'s.
@@ -3992,8 +3994,9 @@ examples and std's tests for whoever has one.
   pointers to `Anchor { pin: &Pin }`: reference-holding memory, so the
   results of `init` and `spawn` carry every loan of their arguments, but of
   a type no caller reference fits, so no call stores a loan there.
-  `borrow.collect_returned` does not count a by-value closure parameter as
-  a source of the single-parameter view rule, and `check_fiber_result`
+  `borrow.collect_returned` did not count a by-value closure parameter as
+  a source of the single-parameter view rule (gone since decisions
+  view-many-params), and `check_fiber_result`
   reports B004 when a fiber entry's call function returns a value holding
   a loan on its captures' own storage (replayed without the receiver's
   `StorageDead`, which would fold those loans into the receiver's
@@ -4097,7 +4100,7 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   `pending` and is kept in `failed` for every later `read` (D-367);
   `zlib.ZlibWriter` stages a `Deflater`'s output and writes it to the inner
   writer after each call.  The constructors take the `Inflater` /
-  `Deflater` by value (B004's single-parameter rule, D-366).
+  `Deflater` by value (B004's single-parameter rule, D-366; lifted by decisions view-many-params).
 
 ### std.json (phase 6g, D-376..D-381)
 
