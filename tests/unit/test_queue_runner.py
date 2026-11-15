@@ -321,6 +321,13 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(qr.select_batch(seed_first[:1], tier_seed, lambda e: 60), ("seed", seed_first[:1]))
         old = qr.select_batch(seed_first, tier_seed, lambda e: qr.SEED_MAX_WAIT)
         self.assertEqual((old[0], [e.lane for e in old[1]]), ("seed", ["seed"]))
+        codegen, seed, other = E("codegen"), E("seed"), E("s1")
+        built_on = lambda a, b: (a.lane, b.lane) == ("codegen", "seed")
+        tier_cs = lambda e: {"seed": "seed", "codegen": "full"}.get(e.lane, "smoke")
+        batch = qr.select_batch([codegen, other, seed], tier_cs, lambda e: 60, built_on)
+        self.assertEqual((batch[0], [e.lane for e in batch[1]]), ("smoke", ["s1"]))  # codegen waits for its seed
+        batch = qr.select_batch([codegen, seed], tier_cs, lambda e: 60, built_on)
+        self.assertEqual((batch[0], [e.lane for e in batch[1]]), ("seed", ["codegen", "seed"]))
         many = [E(f"s{i}") for i in range(qr.MAX_BATCH + 5)]
         self.assertEqual(len(qr.select_batch(many, tier_of)[1]), qr.MAX_BATCH)
         self.assertEqual(qr.select_batch([], tier_of), ("", []))

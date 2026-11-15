@@ -119,14 +119,18 @@ def waited(entry: Entry) -> float:
     return time.time() - os.path.getmtime(entry.path)
 
 
-def select_batch(entries: list[Entry], tier_of, waited_of=waited) -> tuple[str, list[Entry]]:
+def select_batch(entries: list[Entry], tier_of, waited_of=waited, contains=None) -> tuple[str, list[Entry]]:
     """Every pending lane, oldest first (up to MAX_BATCH), and the gate they need together: "full" when any lane
-    needs it.  A seed refresh is gated alone, after the other lanes, unless it has waited SEED_MAX_WAIT seconds."""
+    needs it.  A seed refresh is gated after the other lanes (unless it has waited SEED_MAX_WAIT seconds), alone or
+    with the lanes its branch is built on: a lane that changes charmc's -O2 code generation passes the wasm-route
+    check only together with a seed cut on it, so it waits for that seed and lands with it.
+    `contains(a, b)`: lane b's branch contains lane a's tip."""
+    contains = contains or (lambda a, b: False)
     tiers = [tier_of(e) for e in entries]
     seeds = [e for e, t in zip(entries, tiers) if t == "seed"]
-    others = [(e, t) for e, t in zip(entries, tiers) if t != "seed"]
+    others = [(e, t) for e, t in zip(entries, tiers) if t != "seed" and not any(contains(e, s) for s in seeds)]
     if seeds and (not others or waited_of(seeds[0]) >= SEED_MAX_WAIT):
-        return "seed", seeds[:1]
+        return "seed", [e for e in entries if e is not seeds[0] and contains(e, seeds[0])] + [seeds[0]]
     batch = others[:MAX_BATCH]
     if not batch:
         return "", []
@@ -433,7 +437,9 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, tie
     idle_since = time.time()
     while True:
         git(worktree, "fetch", "-q", "origin")
-        tier, entries = select_batch(pending(), tier_of or (lambda e: gate_tier(worktree, e)))
+        tier, entries = select_batch(pending(), tier_of or (lambda e: gate_tier(worktree, e)),
+                                     contains=lambda a, b: git(worktree, "merge-base", "--is-ancestor", a.ref,
+                                                               b.ref).returncode == 0)
         if entries:
             log(f"NEXT {tier} gate: {' '.join(e.lane for e in entries)}")
             landed, _ = run_batch(worktree, entries, steps)
