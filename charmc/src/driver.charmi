@@ -2030,6 +2030,8 @@ pub fn do_stage(
             let sp = match &mut res.sema { Some(s) => s, None => return Ok(false) }
             let al = ds.alloc()
             callgraph.check_program(&mut res.cir, &mut sp.ts, ds, &p, al, &mut res.callgraph)?
+            let tg = opts.target ?? ""
+            if targets.os_of_triple(tg) == targets.WASI { check_wasi_calls(res, tg, ds)? }
             return Ok(true)
         },
         "codegen" => {
@@ -3537,38 +3539,112 @@ fn wasi_refused(path: []u8) ?usize {
     None
 }
 
-// D005 at each import, in the program's own modules (not std's), of a std
-// module WASI cannot back: the module, the target and why (D-1945).
-fn check_wasi_imports(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!void {
-    let r = &res.scope
-    for s in r.syms.as_slice() {
-        let owner_mod = s.module ?? continue
-        let owner = r.module(owner_mod) ?? continue
-        if owner.is_std or owner.under_std { continue }
-        let target = match s.kind {
-            resolve.SymKind.Import(i) => i.target,
-            resolve.SymKind.ItemImport(ii) => ii.from_module,
-            _ => continue,
+/// What `check_wasi_calls` knows of one source file: the `WASI_REFUSED`
+/// index of its module, and whether the module is the program's own.
+const WasiFile = struct {
+    refused: ?usize,
+    own: bool,
+}
+
+/// A call into a refused module (or its address taken): where, and how
+/// good a place it is to report (`wasi_rank`).
+const WasiCall = struct {
+    span: ?Span,
+    rank: u8,
+}
+
+/// A use in the program's own modules is reported before one in std's, and
+/// one with a span before one without (a compiler-made function's call).
+fn wasi_rank(own: bool, span: ?Span) u8 {
+    if span.is_none() { return 0 }
+    if own { 2 } else { 1 }
+}
+
+/// Keep the use at `span` for refused module `k` when it is a better place to
+/// report than the one kept.
+fn note_wasi_use(calls: &mut List(?WasiCall), k: usize, own: bool, span: ?Span) void {
+    let slot = calls.get_mut(k) ?? return
+    let rank = wasi_rank(own, span)
+    let better = match *slot {
+        None => true,
+        Some(c) => rank > c.rank,
+    }
+    if better { *slot = Some(WasiCall { span: span, rank: rank }) }
+}
+
+fn wasi_file(files: []WasiFile, sp: ?Span) WasiFile {
+    let s = sp ?? return WasiFile { refused: None, own: false }
+    *(files.get(s.file as usize) ?? return WasiFile { refused: None, own: false })
+}
+
+// D005 at the first call reached at run time (the call graph, D-207) from a
+// module WASI can back into one it cannot: the module, the target and why
+// (D-1945).  Importing one is fine while none of its functions is reached
+// (D-3094), so a module that uses std.thread on native targets only still
+// builds for wasm32-wasi.  A function of a refused module whose address is
+// taken outside it is reached as well.  One D005 per refused module, at a
+// use in the program's own modules when there is one.
+fn check_wasi_calls(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!void {
+    var files = List(WasiFile).init(ds.alloc())
+    defer files.deinit()
+    for ms in res.scope.mods.as_slice() {
+        let sp = res.ast.span(ms.module) ?? continue
+        while files.len() <= (sp.file as usize) {
+            files.push(WasiFile { refused: None, own: false })?
         }
-            ?? continue
-        let t = r.module(target) ?? continue
-        let k = wasi_refused(ds.get_text(t.module_path)) ?? continue
-        if WASI_REFUSED.get(k) is Some(e) {
-            let (name, why) = *e
-            let m = ds.mark()
-            ds.push("`")?
-            ds.push(name)?
-            ds.push("` is not available on `")?
-            ds.push(triple)?
-            ds.push("`")?
-            let msg = ds.since(m)
-            let l = ds.text(why)?
-            let id = ds.error("D005", msg, Some(s.name_span), l)?
-            let h = ds.text(
-                "a wasm32-wasi program has files (through the runtime's preopened directories), clocks, random numbers, its arguments and its environment; build this one for a native target",
-            )?
-            ds.set_help(id, h)
+        if files.get_mut(sp.file as usize) is Some(wf) {
+            wf.refused = wasi_refused(ds.get_text(ms.module_path))
+            wf.own = not (ms.is_std or ms.under_std)
         }
+    }
+    var calls = List(?WasiCall).init(ds.alloc())
+    defer calls.deinit()
+    for _ in &WASI_REFUSED { calls.push(None)? }
+    let g = &res.callgraph
+    var i: u32 = 0
+    while i < g.len() {
+        let caller_fn = res.cir.func(*g.functions.get(i as usize)?) ?? return Err(Abort.Internal)
+        let caller = wasi_file(files.as_slice(), caller_fn.span)
+        let edges = g.edges_of(i)
+        i = i +% 1
+        if caller.refused.is_some() { continue }
+        for e in edges {
+            let callee_id = match e.callee {
+                callgraph.Callee.Fn(f) => f,
+                _ => continue,
+            }
+            let callee_fn = res.cir.func(callee_id) ?? continue
+            let k = wasi_file(files.as_slice(), callee_fn.span).refused ?? continue
+            note_wasi_use(&mut calls, k, caller.own, e.first.span)
+        }
+    }
+    for t in g.taken.as_slice() {
+        let taker = wasi_file(files.as_slice(), t.span)
+        if t.span.is_none() or taker.refused.is_some() { continue }
+        let taken_fn = res.cir.func(t.fn_id) ?? continue
+        if not taken_fn.reachable { continue }
+        let k = wasi_file(files.as_slice(), taken_fn.span).refused ?? continue
+        note_wasi_use(&mut calls, k, taker.own, t.span)
+    }
+    var k: usize = 0
+    for e in &WASI_REFUSED {
+        let call = *(calls.get(k) ?? &None)
+        k = k +% 1
+        let c = call ?? continue
+        let (name, why) = e
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(name)?
+        ds.push("` is not available on `")?
+        ds.push(triple)?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let l = ds.text(why)?
+        let id = ds.error("D005", msg, c.span, l)?
+        let h = ds.text(
+            "a wasm32-wasi program has files (through the runtime's preopened directories), clocks, random numbers, its arguments and its environment; build this one for a native target",
+        )?
+        ds.set_help(id, h)
     }
     Ok()
 }
@@ -3578,9 +3654,6 @@ fn check_wasi_imports(res: &Result, triple: []u8, ds: &mut Diagnostics) Abort!vo
 /// target is D005 without std too (D-447, D-455).
 pub fn check_std_target(res: &Result, triple: ?[]u8, ds: &mut Diagnostics) Abort!void {
     if not res.resolved { return Ok() }
-    if targets.os_of_triple(triple ?? "") == targets.WASI {
-        check_wasi_imports(res, triple ?? "", ds)?
-    }
     var found = false
     for ms in res.scope.mods.as_slice() {
         if ds.get_text(ms.display_name) == "std.sys" { found = true }
