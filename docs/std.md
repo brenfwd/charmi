@@ -308,7 +308,7 @@ xs.retain(fn (x: &u32) bool { *x > 2 })                   // keep what holds, di
 all.append(&mut batch)?                                    // moves every element, `batch` stays usable
 let n = m.take(&id) ?? 0                                  // remove and keep only the value
 let list = groups.entry_with(id, fn () List(u32) { List(u32).init(a) })?   // built only when absent
-let both = a.common(b)?                                   // Set: `merged` (union), `common`, `without`; `is_subset`, `is_disjoint`
+let both = a.common(b)?                                   // Set: `a.merged(b)` is the union, `common` the intersection, `without` the difference
 ```
 
 ### Collections: `StaticMap(K, V)`, a table built at compile time (lane comptime-meta, D-3010)
