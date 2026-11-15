@@ -128,7 +128,8 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
   driver.charmi (15), fmt.charmi (9), macros.charmi (8), lsp (6): each moves an owned arena (Diagnostics, Ast,
   TokenArena, Resolve) into a struct that owns it for the phase and takes it back, because a struct cannot hold a `&mut`
   to a caller's value across calls (no struct-lifetime borrows, D-086).  sema.run's repeated list moves went to two
-  generic helpers (`move_list`, `put`).  A view struct with `&mut` fields would remove the rest; blocked by D-086.
+  generic helpers (`move_list`, `put`).  A view struct with `&mut` fields would remove the rest; its `init` may now borrow
+  several arenas (decisions view-many-params); the charmc migration is lane `checker-view` (L, after a seed refresh).
 
 ### macOS, unverified without a Mac (D-514..D-518, 2026-11-07)
 - Rerun tools/target_smoke.sh on the Mac (scratch/macos-recheck.md) and record it under D-386: the case-exact lookup,

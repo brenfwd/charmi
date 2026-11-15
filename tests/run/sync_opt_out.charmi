@@ -1,0 +1,96 @@
+// `@not_sync` (decisions sync-opt-out, refines sync-structural): a user's
+// unsafe wrapper of a foreign handle stays `Send` (it moves to a thread) but
+// is never `Sync`, nor is a struct holding it, as Rust's `impl !Sync`.  The
+// std descriptor types whose `&self` methods are thread-safe system calls
+// are `Sync`: one `&TcpListener` is lent to several scoped threads.
+// expect-output:
+// Handle send=true sync=false, Holder send=true sync=false
+// TcpListener sync=true, TcpStream sync=true, UdpSocket sync=true, File sync=true, Child sync=true
+// handle 7 used on its thread
+// 3 threads read the same port: true
+import std.fs.File
+import std.io
+import std.meta
+import std.net
+import std.net.TcpListener
+import std.net.TcpStream
+import std.net.UdpSocket
+import std.process.Child
+import std.str.fmt
+import std.sync.Atomic
+import std.thread
+
+const STACK: usize = 64 * 1024
+
+/// A foreign handle whose `&self` methods would race: `Send`, not `Sync`.
+const Handle = @not_sync linear struct {
+    raw: i32,
+
+    pub fn raw(self: &Self) i32 { self.raw }
+
+    pub fn close(self: Self) void {
+        let Handle { raw: _ } = self
+    }
+}
+
+const Holder = struct { h: ?Handle }
+
+fn yn(b: bool) []u8 { if b { "true" } else { "false" } }
+
+fn port_of(l: &TcpListener) u16 {
+    match l.local_addr() {
+        Ok(a) => a.port(),
+        Err(_) => 0,
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    fmt(
+        "Handle send={} sync={}, Holder send={} sync={}\n",
+        yn(Handle.send),
+        yn(Handle.sync),
+        yn(Holder.send),
+        yn(Holder.sync),
+    ).write_to(w)?
+    fmt(
+        "TcpListener sync={}, TcpStream sync={}, UdpSocket sync={}, File sync={}, Child sync={}\n",
+        yn(TcpListener.sync),
+        yn(TcpStream.sync),
+        yn(UdpSocket.sync),
+        yn(meta.sync(File)),  // `File.sync` is its method (spec 3.2)
+        yn(Child.sync),
+    ).write_to(w)?
+    let l = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    defer l.close()
+    let h = Handle { raw: 7 }
+    let seen = Atomic(i32).init(0)
+    defer seen.deinit()
+    var s = thread.Scope.init(env.allocator())
+    match s.spawn(STACK, fn |h, &seen| () void {
+        seen.store(h.raw(), .SeqCst)
+        h.close()
+    }) {
+        Ok(j) => j.join(),
+        Err((_, f)) => f(),
+    }
+    let port = port_of(&l)
+    let same = Atomic(u32).init(0)
+    defer same.deinit()
+    var i: u32 = 0
+    while i < 3 {
+        match s.spawn(STACK, fn |&l, &same, port| () void {
+            if port_of(&l) == port { let _ = same.fetch_add(1, .SeqCst) }
+        }) {
+            Ok(j) => j.join(),
+            Err((_, f)) => f(),
+        }
+        i += 1
+    }
+    s.close()
+    fmt("handle {} used on its thread\n", seen.load(.SeqCst)).write_to(w)?
+    fmt("3 threads read the same port: {}\n", yn(same.load(.SeqCst) == 3)).write_to(w)?
+    Ok()
+}

@@ -2554,8 +2554,9 @@ when some Writer implementer holds a `&mut File`.
   `borrow.owned_field` makes each raw pointer field count as its pointee
   stored inline in `ref_pointees`, `writable_pointees`, `has_component`
   and `_reaches`.
-* The single-parameter view rule (D-231) ignores linear by-value
-  parameters (`collect_returned`).
+* The single-parameter view rule (D-231) ignored linear by-value
+  parameters (`collect_returned`); the rule is gone (decisions
+  view-many-params).
 * Ranges (review fix): `FunctionRanges.reborrowed` maps a temporary
   assigned `&mut *s` of a slice to `s`, and `length_of` reads `s.len` for
   it, so `s[a..s.len]` of a `[]mut` is proven like a `[]T`'s.
@@ -3991,8 +3992,9 @@ examples and std's tests for whoever has one.
   pointers to `Anchor { pin: &Pin }`: reference-holding memory, so the
   results of `init` and `spawn` carry every loan of their arguments, but of
   a type no caller reference fits, so no call stores a loan there.
-  `borrow.collect_returned` does not count a by-value closure parameter as
-  a source of the single-parameter view rule, and `check_fiber_result`
+  `borrow.collect_returned` did not count a by-value closure parameter as
+  a source of the single-parameter view rule (gone since decisions
+  view-many-params), and `check_fiber_result`
   reports B004 when a fiber entry's call function returns a value holding
   a loan on its captures' own storage (replayed without the receiver's
   `StorageDead`, which would fold those loans into the receiver's
@@ -4096,7 +4098,7 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   `pending` and is kept in `failed` for every later `read` (D-367);
   `zlib.ZlibWriter` stages a `Deflater`'s output and writes it to the inner
   writer after each call.  The constructors take the `Inflater` /
-  `Deflater` by value (B004's single-parameter rule, D-366).
+  `Deflater` by value (B004's single-parameter rule, D-366; lifted by decisions view-many-params).
 
 ### std.json (phase 6g, D-376..D-381)
 
