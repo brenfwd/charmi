@@ -62,6 +62,12 @@ class QueueWaitingTest(unittest.TestCase):
         self.verdict(7 * 3600)
         self.assertFalse(self.waiting())
 
+    def test_a_wanted_run_does_not_yield(self):
+        self.add_lane()
+        self.verdict(600)
+        open(os.path.join(self.verdicts, "wanted"), "w", encoding="utf-8").close()
+        self.assertFalse(self.waiting())
+
 
 if __name__ == "__main__":
     unittest.main()
