@@ -24,6 +24,7 @@ SCRIPTS = {
     "decision": Script([*PY, os.path.join(COORD, "decisions.py"), "--root", ROOT]),
     "rebase": Script([SH, os.path.join(COORD, "rebase_auto.sh")], chdir_root=True),
     "clean-wave": Script([*PY, os.path.join(COORD, "clean_wave.py"), "--root", ROOT]),
+    "worktrees": Script([*PY, os.path.join(COORD, "worktrees.py"), "--root", ROOT]),
     "gate": Script([SH, os.path.join(COORD, "gate.sh")], chdir_root=True),
     "land": Script([SH, os.path.join(COORD, "gatepush.sh")], chdir_root=True),
     "queue": Script([*PY, os.path.join(COORD, "merge_queue.py"), "--root", ROOT], chdir_root=True),
