@@ -55,8 +55,12 @@ error: 1 allocations (40 bytes) still live at exit
 
 `env.alloc_stats()` works in both modes: `live_allocations` and
 `live_bytes` are exact whenever no other thread is allocating;
-`peak_bytes` is exact for single-threaded allocation, a lower bound
-otherwise.  `charmc test`'s per-test leak check uses the same counts.
+`peak_bytes` is exact with any number of threads -- the largest live total
+the calls reached, kept by per-thread credit rather than a counter every
+call writes (D-2904).  `charmc test`'s per-test leak check uses the same
+counts.  `Allocator.realloc` moves a block of the platform allocator with
+C's `realloc` (the allocator's `remap_bytes`, D-2903), so a growing `List`
+needs no copy of its own.
 
 ## Owning values and `?`: `errdefer`
 
@@ -1743,8 +1747,9 @@ bindgen'd libraries).  `--c-malloc` chooses what serves them:
   `malloc_iterate` (-1), `malloc_disable` / `malloc_enable` (hold / release the lock) and
   Scudo's `malloc_set_*` (no-ops) -- so the linker never takes Scudo (a static hello is
   75 KB instead of 785 KB).  The blocks come from std.heap.cmalloc: std's correctness
-  allocator, the Gpa (16 B..32 KiB classes in slabs, larger or over-aligned blocks mapped
-  alone with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
+  allocator, the Gpa (16 B..256 KiB classes in slabs, an empty slab given back unless it is
+  its heap's one kept empty slab of the class; larger or over-aligned blocks mapped alone
+  with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
   poisoned) over its own zero-initialised state, so C blocks are counted apart
   (`env.c_alloc_stats()`) and a bad C pointer cannot reach Charmi's heap.  It is a
   debugging mode (D-523): Scudo stays the default.  Without `--leak-check`, Charmi's own
@@ -1767,7 +1772,7 @@ What the functions do (as Scudo, except where marked):
 | `valloc(n)` / `pvalloc(n)` | page-aligned (`pvalloc` rounds up to whole pages) |
 | `malloc_usable_size(p)` | the size asked (0 for NULL) |
 | `free(NULL)` | nothing |
-| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read) |
+| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read; a block whose slab was given back to the OS faults, D-2901) |
 
 **Threads.** Every call takes the lock of one of 16 heaps (a thread's own, chosen round
 robin at its first call; a block is freed into the heap it came from; a waiter parks
@@ -1775,14 +1780,13 @@ through std.sys's parking lot, `pthread_mutex` / `pthread_cond`, which allocate
 nothing), so calls from any thread -- C's own, OpenSSL's, LLVM-libc's TSS destructors
 at thread exit -- are safe, and the first call from any thread at any time works (no
 set-up).  An exported entry needs at most 7.7 KB of stack (the compiler's bound).
-Under contention it is still slower than Scudo's per-thread caches: 0.8 s against
-0.07 s on the 8-thread mixed stress test (2.8 s with 7g's single lock; D-522,
-docs/backlog.md), mostly the mappings of blocks above 32 KiB.  **Not
-async-signal-safe**: a signal handler that calls `malloc` while the interrupted code
-holds the lock deadlocks (true of `malloc` in every C library).  **fork**: no atfork
-handler; a child of a multi-threaded process that calls `malloc` before `exec` can
-deadlock (call `malloc_disable()` before and `malloc_enable()` after the `fork`, in
-both processes).
+On the 8-thread mixed stress test it is about Scudo's speed since wave 21 (D-2900: the
+classes up to 256 KiB cut its system calls from 12,832 to 225 at 20,000 rounds; it
+was 0.8 s against 0.07 s, 2.8 s with 7g's single lock).  **Not async-signal-safe**: a
+signal handler that calls `malloc` while the interrupted code holds the lock deadlocks
+(true of `malloc` in every C library).  **fork**: atfork handlers (registered at the
+first allocation) take every lock before a `fork` and release them in both processes,
+so a child of a multi-threaded process can call `malloc` before `exec` (D-2905).
 
 **Leaks.** `--leak-check` checks the process allocator (then the correctness allocator) only; `--leak-check=all` (`[build]
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)

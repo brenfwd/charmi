@@ -16,6 +16,15 @@ LLVM-libc is built from LLVM's main branch, pinned to one commit
    ``LLVM_VERSION`` in tools/llvm_libc_build.py and regenerates
    tests/data/llvm_libc_entrypoints/ from the new commit.
 
+    uv run python tools/llvm_libc_bump.py --check-malloc LIBC_DIR
+
+checks a built LLVM-libc (``LIBC_DIR/lib/libc.a``) after a bump: the C
+functions Scudo's wrappers define must be exactly the malloc family
+std.heap.cexport exports (``C_MALLOC_FAMILY`` in tools/staticlink.py and
+charmc/src/driver.charmi).  A wrapper Scudo gained would be linked beside
+Charmi's allocator under ``--c-malloc=charmi`` (D-511); one it lost is an
+export nothing replaces (decisions D-2906).
+
 When a patch does not apply, it stops in the work tree: resolve it there
 (``git am --continue``; a patch the new commit makes unnecessary is ``git am
 --skip``), then run again with ``--export`` to do step 4 from the work tree's
@@ -108,7 +117,23 @@ def export(work: str, base: str) -> None:
             f.write("# tests/unit/test_static.py's coverage tests (decisions D-450, D-454).\n")
             f.write("".join(n + "\n" for n in names))
     sys.stdout.write("llvm_libc_bump: pinned " + base + " (" + date + ", LLVM " + version_of(work) + "), "
-                     + str(len(b.patch_files())) + " patches; now build both architectures and run ./ci.sh\n")
+                     + str(len(b.patch_files())) + " patches; now build both architectures, run --check-malloc on each"
+                     " and ./ci.sh\n")
+
+
+def malloc_family_drift(libc_dir: str) -> list[str]:
+    """What differs between the Scudo wrappers of the LLVM-libc at
+    ``libc_dir`` and ``C_MALLOC_FAMILY`` (one line each; empty when they
+    agree); one line when the libc has no Scudo member."""
+    got = staticlink.libc_malloc_family(libc_dir)
+    if not got:
+        return ["no " + staticlink.MALLOC_MEMBER + " in " + os.path.join(libc_dir, "lib", "libc.a")]
+    want = set(staticlink.C_MALLOC_FAMILY)
+    out = ["Scudo defines `" + n + "`: add it to std/heap/cexport.charmi and C_MALLOC_FAMILY "
+           "(tools/staticlink.py, charmc/src/driver.charmi)" for n in sorted(got - want)]
+    out += ["Scudo no longer defines `" + n + "`: drop it from std/heap/cexport.charmi and C_MALLOC_FAMILY"
+            for n in sorted(want - got)]
+    return out
 
 
 def main(argv: list[str]) -> int:
@@ -125,6 +150,11 @@ def main(argv: list[str]) -> int:
             i += 1
         elif argv[i] == "--export":
             only_export = True
+        elif argv[i] == "--check-malloc" and i + 1 < len(argv):
+            drift = malloc_family_drift(os.path.abspath(argv[i + 1]))
+            sys.stdout.write("".join("llvm_libc_bump: " + d + "\n" for d in drift)
+                             or "llvm_libc_bump: Scudo's wrappers are the malloc family std.heap.cexport exports\n")
+            return 1 if drift else 0
         else:
             sys.stderr.write(__doc__ or "")
             return 2
