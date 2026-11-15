@@ -17,18 +17,25 @@
 // the 8 planes.  Only the forward cipher is here: CFB8 decryption and GCM
 // both use the encrypting direction.
 //
+// Hardware.  Where the CPU has AES instructions (AES-NI, ARMv8 `aese`) and
+// a carry-less multiply (PCLMULQDQ, `pmull`), a schedule also keeps its round
+// keys in byte form and the block function, CFB8 and GHASH run on
+// std.crypto.aes_hw; the planes stay the fallback (D-3044).  The choice is
+// made once per key (`Schedule.of_on`), and both paths give the same bytes.
+//
 // Only std uses this module (its items are `pub(package)`); the public
-// types are std.crypto.aes's.  The AES-NI / ARMv8 path and the switch of
-// those types to this module wait for the seed that knows the hardware
-// intrinsics (D-3042, phase B).
+// types are std.crypto.aes's, which hold these.
 
-import std.crypto.aes
+import std.crypto.aes_hw
 import std.crypto.ct
 import std.mem
 import std.testing
 
 /// Up to four blocks as bit planes (see the module comment).
 pub(package) const Planes = [8]u64
+
+// A round key's planes (lane 0 only; `rep` spreads it over the four lanes).
+const RoundMask = [8]u16
 
 // Blocks per `Planes` value, and the bits each one takes.
 const LANES: usize = 4
@@ -55,19 +62,34 @@ const COL_UP: u64 = rep(0x8888)
 // The most rounds (AES-256) and the round-key count it needs.
 const MAX_ROUNDS: usize = 14
 
-/// An expanded key: each round key as `Planes`, in all four lanes.
+/// An expanded key: each round key as a `RoundMask` (kept narrow: this sits in
+/// every cipher state, and std.pipe copies those around fiber stacks), and in
+/// byte form for the AES instructions.
 pub(package) const Schedule = struct {
-    rk: [15]Planes,
+    rk: [15]RoundMask,
+    keys: aes_hw.Keys,
     // 10, 12 or 14.
     rounds: usize,
+    // Whether the block function runs on the AES instructions.
+    hw: bool,
 
-    /// The schedule of a 16-, 24- or 32-byte key (None for another length).
-    pub(package) fn of(key: []u8) ?Schedule {
+    /// The schedule of a 16-, 24- or 32-byte key (None for another length),
+    /// on the AES instructions when the CPU has them.
+    pub(package) fn of(key: []u8) ?Schedule { Schedule.of_on(key, true) }
+
+    /// `of`, on the AES instructions only when `hardware` is true and the CPU
+    /// has them (the tests run both paths).
+    pub(package) fn of_on(key: []u8, hardware: bool) ?Schedule {
         let nk = key.len / 4
         if key.len % 4 != 0 or (nk != 4 and nk != 6 and nk != 8) { return None }
         var w: [60]u32 = [0u32] ** 60
         let rounds = expand(key, nk, &mut w)
-        var s = Schedule { rk: [[0u64] ** 8] ** 15, rounds: rounds }
+        var s = Schedule {
+            rk: [[0u16] ** 8] ** 15,
+            keys: aes_hw.Keys { rk: [[0u8] ** 16] ** 15, rounds: rounds },
+            rounds: rounds,
+            hw: hardware and aes_hw.has_aes(),
+        }
         for r in 0usize..15usize {
             if r > rounds { break }
             var block: [16]u8 = [0u8] ** 16
@@ -77,8 +99,11 @@ pub(package) const Schedule = struct {
                     block[4 * c + b] = word.shr_wrapping((24 - 8 * b).truncate(u32)).truncate(u8)
                 }
             }
-            put_block(&mut s.rk[r], 0, &block)
-            for i in 0usize..8usize { s.rk[r][i] = rep(s.rk[r][i]) }
+            var q: Planes = [0u64] ** 8
+            put_block(&mut q, 0, &block)
+            for i in 0usize..8usize { s.rk[r][i] = q[i].truncate(u16) }
+            wipe_planes(&mut q)
+            s.keys.rk[r] = block
             ct.zero(&mut block)
         }
         wipe_words(&mut w)
@@ -102,6 +127,10 @@ pub(package) const Schedule = struct {
 
     /// Encrypts one block in place.
     pub(package) fn encrypt_block(self: &Self, block: &mut [16]u8) void {
+        if self.hw {
+            // SAFETY: `hw` is set only when the CPU has the AES instructions.
+            return unsafe { aes_hw.encrypt_block(&self.keys, block) }
+        }
         var q: Planes = [0u64] ** 8
         put_block(&mut q, 0, block)
         self.encrypt(&mut q)
@@ -111,7 +140,12 @@ pub(package) const Schedule = struct {
 
     /// Overwrites the round keys with zeros (a store the optimizer keeps).
     pub(package) fn wipe(self: &mut Self) void {
-        for r in 0usize..15usize { wipe_planes(&mut self.rk[r]) }
+        // SAFETY: `rk` is 240 writable bytes, viewed as bytes only for this call.
+        let bytes = unsafe {
+            mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, &mut self.rk as *mut [15]RoundMask), 240)
+        }
+        ct.zero(bytes)
+        self.keys.wipe()
     }
 }
 
@@ -231,8 +265,8 @@ pub(package) fn first_byte(q: &Planes) u8 {
     byte.truncate(u8)
 }
 
-fn add_round_key(q: &mut Planes, k: &Planes) void {
-    for i in 0usize..8usize { q[i] = q[i] ^ k[i] }
+fn add_round_key(q: &mut Planes, k: &RoundMask) void {
+    for i in 0usize..8usize { q[i] = q[i] ^ rep(k[i] as u64) }
 }
 
 fn shift_rows(q: &mut Planes) void {
@@ -429,7 +463,12 @@ pub(package) const Cfb8 = struct {
 
     /// A cipher for `key` (16, 24 or 32 bytes; None otherwise) and `iv`.
     pub(package) fn init(key: []u8, iv: &[16]u8, encrypting: bool) ?Cfb8 {
-        Some(Cfb8 { sched: Schedule.of(key)?, iv: *iv, encrypting: encrypting })
+        Cfb8.init_on(key, iv, encrypting, true)
+    }
+
+    /// `init`, on the AES instructions only when `hardware` (`Schedule.of_on`).
+    pub(package) fn init_on(key: []u8, iv: &[16]u8, encrypting: bool, hardware: bool) ?Cfb8 {
+        Some(Cfb8 { sched: Schedule.of_on(key, hardware)?, iv: *iv, encrypting: encrypting })
     }
 
     // The keystream byte for the next position.
@@ -455,6 +494,14 @@ pub(package) const Cfb8 = struct {
     /// Only the shorter length is processed: a byte with nowhere to go does
     /// not advance the register.
     pub(package) fn update(self: &mut Self, input: []u8, out: []mut u8) void {
+        if self.sched.hw {
+            let n = up_to(input.len, out.len)
+            let dst = out.slice_mut(0, n) ?? return
+            // SAFETY: `hw` is set only when the CPU has the AES instructions.
+            return unsafe {
+                aes_hw.cfb8(&self.sched.keys, &mut self.iv, self.encrypting, dst, input.slice(0, n))
+            }
+        }
         for (i, x) in input.enumerate() {
             let o = out.get_mut(i) ?? return
             *o = self.step(x)
@@ -463,6 +510,12 @@ pub(package) const Cfb8 = struct {
 
     /// Transforms `buf` in place.
     pub(package) fn update_in_place(self: &mut Self, buf: []mut u8) void {
+        if self.sched.hw {
+            // SAFETY: `hw` is set only when the CPU has the AES instructions.
+            return unsafe {
+                aes_hw.cfb8(&self.sched.keys, &mut self.iv, self.encrypting, buf, None)
+            }
+        }
         for i in 0usize..buf.len { buf[i] = self.step(buf[i]) }
     }
 
@@ -490,15 +543,31 @@ pub(package) const Gcm = struct {
     sched: Schedule,
     // The hash key H = E(K, 0^128), big endian, high half first.
     h: [2]u64,
+    // Whether GHASH runs on the carry-less multiply.
+    clmul: bool,
 
-    /// A cipher for `key` (16, 24 or 32 bytes; None otherwise).
-    pub(package) fn init(key: []u8) ?Gcm {
-        let sched = Schedule.of(key)?
+    /// A cipher for `key` (16, 24 or 32 bytes; None otherwise), on the AES
+    /// and carry-less multiply instructions when the CPU has them.
+    pub(package) fn init(key: []u8) ?Gcm { Gcm.init_on(key, true) }
+
+    /// `init`, on the instructions only when `hardware` (`Schedule.of_on`).
+    pub(package) fn init_on(key: []u8, hardware: bool) ?Gcm {
+        // Built in place: no named copy of the schedule is left unwiped.
+        var g = Gcm {
+            sched: Schedule.of_on(key, hardware)?,
+            h: [0u64] ** 2,
+            clmul: hardware and aes_hw.has_clmul()
+        }
         var zero: [16]u8 = [0u8] ** 16
-        sched.encrypt_block(&mut zero)
-        let h = [be64(&zero, 0), be64(&zero, 8)]
+        g.sched.encrypt_block(&mut zero)
+        g.h = [be64(&zero, 0), be64(&zero, 8)]
         ct.zero(&mut zero)
-        Some(Gcm { sched: sched, h: h })
+        Some(g)
+    }
+
+    /// Whether a message of `len` bytes with `aad` fits GCM's limits.
+    pub(package) fn fits(aad: []u8, len: usize) bool {
+        len as u64 <= GCM_MAX and aad.len as u64 <= GCM_MAX
     }
 
     /// Encrypts `src` (None: `dst` in place) into `dst` and writes the tag
@@ -545,10 +614,10 @@ pub(package) const Gcm = struct {
     // The tag: E(K, J0) ^ GHASH(aad, ciphertext, lengths).
     fn tag_of(self: &Self, nonce: &[12]u8, aad: []u8, ctext: []u8) [16]u8 {
         var acc: [2]u64 = [0u64, 0u64]
-        ghash(&mut acc, &self.h, aad)
-        ghash(&mut acc, &self.h, ctext)
+        ghash(&mut acc, &self.h, aad, self.clmul)
+        ghash(&mut acc, &self.h, ctext, self.clmul)
         let lens = [(aad.len as u64).shl_wrapping(3), (ctext.len as u64).shl_wrapping(3)]
-        ghash_block(&mut acc, &self.h, lens)
+        ghash_block(&mut acc, &self.h, lens, self.clmul)
         var j0 = counter_block(nonce, 1)
         self.sched.encrypt_block(&mut j0)
         var tag: [16]u8 = [0u8] ** 16
@@ -559,8 +628,9 @@ pub(package) const Gcm = struct {
     }
 
     // CTR mode from counter 2: `dst = src ^ keystream`, four blocks per
-    // call of the block function.
+    // call of the portable block function, one per instruction call.
     fn ctr(self: &Self, nonce: &[12]u8, dst: []mut u8, src: ?[]u8) void {
+        if self.sched.hw { return self.ctr_by_block(nonce, dst, src) }
         var counter: u32 = 2
         var at: usize = 0
         while at < dst.len {
@@ -595,6 +665,32 @@ pub(package) const Gcm = struct {
         }
     }
 
+    // `ctr` one block at a time (the AES instructions).
+    fn ctr_by_block(self: &Self, nonce: &[12]u8, dst: []mut u8, src: ?[]u8) void {
+        var counter: u32 = 2
+        var at: usize = 0
+        while at < dst.len {
+            let left = dst.len - at
+            var ks = counter_block(nonce, counter)
+            self.sched.encrypt_block(&mut ks)
+            for j in 0usize..16usize {
+                if j >= left { break }
+                let k = at +% j
+                let x = match src {
+                    Some(s) => s.get(k),
+                    None => dst.get(k),
+                }
+                if x is Some(v) {
+                    let y = *v ^ ks[j]
+                    if dst.get_mut(k) is Some(o) { *o = y }
+                }
+            }
+            ct.zero(&mut ks)
+            counter = counter +% 1
+            at = at +% up_to(left, 16)
+        }
+    }
+
     /// Wipes the round keys and H.
     pub(package) fn wipe(self: &mut Self) void {
         self.sched.wipe()
@@ -614,7 +710,7 @@ fn wipe_pair(p: &mut [2]u64) void {
 // fields of the final GHASH block never wrap.
 fn lengths_ok(aad: []u8, dst: []mut u8, src: ?[]u8) bool {
     if src is Some(s) and s.len != dst.len { return false }
-    dst.len as u64 <= GCM_MAX and aad.len as u64 <= GCM_MAX
+    Gcm.fits(aad, dst.len)
 }
 
 // `nonce || counter` (big endian).
@@ -640,7 +736,7 @@ fn put_be64(b: &mut [16]u8, at: usize, x: u64) void {
 }
 
 // GHASH of `data`, zero-padded to whole blocks, into `acc`.
-fn ghash(acc: &mut [2]u64, h: &[2]u64, data: []u8) void {
+fn ghash(acc: &mut [2]u64, h: &[2]u64, data: []u8, clmul: bool) void {
     var at: usize = 0
     while at < data.len {
         let left = data.len - at
@@ -649,7 +745,7 @@ fn ghash(acc: &mut [2]u64, h: &[2]u64, data: []u8) void {
             if j >= left { break }
             if data.get(at +% j) is Some(x) { block[j] = *x }
         }
-        ghash_block(acc, h, [be64(&block, 0), be64(&block, 8)])
+        ghash_block(acc, h, [be64(&block, 0), be64(&block, 8)], clmul)
         ct.zero(&mut block)
         at = at +% up_to(left, 16)
     }
@@ -658,10 +754,20 @@ fn ghash(acc: &mut [2]u64, h: &[2]u64, data: []u8) void {
 // `n`, or `left` when fewer remain: a step that cannot pass the end.
 fn up_to(left: usize, n: usize) usize { if left < n { left } else { n } }
 
+// `acc = (acc ^ x) * h` in GF(2^128), by the carry-less multiply when
+// `clmul` (set only when the CPU has it), else by masks.
+fn ghash_block(acc: &mut [2]u64, h: &[2]u64, x: [2]u64, clmul: bool) void {
+    if clmul {
+        // SAFETY: `clmul` is set only when the CPU has the instruction.
+        return unsafe { aes_hw.ghash_block(acc, h, x) }
+    }
+    ghash_block_portable(acc, h, x)
+}
+
 // `acc = (acc ^ x) * h` in GF(2^128) with GCM's bit order (SP 800-38D
 // 6.3): bit 0 is the high bit of the first byte.  Masks, not branches: the
 // work does not depend on `acc`, `x` or `h`.
-fn ghash_block(acc: &mut [2]u64, h: &[2]u64, x: [2]u64) void {
+fn ghash_block_portable(acc: &mut [2]u64, h: &[2]u64, x: [2]u64) void {
     var a = [acc[0] ^ x[0], acc[1] ^ x[1]]
     var z: [2]u64 = [0u64, 0u64]
     var v: [2]u64 = *h
@@ -716,10 +822,14 @@ fn counting_key(comptime N: usize) [N]u8 {
     key
 }
 
+// Both paths: the portable planes, then the AES instructions (the planes
+// again on a CPU without them).
+const PATHS: [2]bool = [false, true]
+
 // `block` encrypted under `key` (an all-zero block for a bad key length).
-fn encrypt_with(key: []u8, block: [16]u8) [16]u8 {
+fn encrypt_with(key: []u8, block: [16]u8, hw: bool) [16]u8 {
     var b = block
-    match Schedule.of(key) {
+    match Schedule.of_on(key, hw) {
         Some(s) => s.encrypt_block(&mut b),
         None => { b = [0u8] ** 16 },
     }
@@ -729,29 +839,35 @@ fn encrypt_with(key: []u8, block: [16]u8) [16]u8 {
 test "FIPS-197 C.1, C.2 and C.3: AES-128, AES-192 and AES-256" {
     var pt: [16]u8 = [0u8] ** 16
     unhex("00112233445566778899aabbccddeeff", &mut pt)
-    testing.expect(
-        hex_is(&encrypt_with(&counting_key(16), pt), "69c4e0d86a7b0430d8cdb78070b4c55a"),
-    )?
-    testing.expect(
-        hex_is(&encrypt_with(&counting_key(24), pt), "dda97ca4864cdfe06eaf70a0ec0d7191"),
-    )?
-    testing.expect(
-        hex_is(&encrypt_with(&counting_key(32), pt), "8ea2b7ca516745bfeafc49904b496089"),
-    )?
+    for hw in PATHS {
+        testing.expect(
+            hex_is(&encrypt_with(&counting_key(16), pt, hw), "69c4e0d86a7b0430d8cdb78070b4c55a"),
+        )?
+        testing.expect(
+            hex_is(&encrypt_with(&counting_key(24), pt, hw), "dda97ca4864cdfe06eaf70a0ec0d7191"),
+        )?
+        testing.expect(
+            hex_is(&encrypt_with(&counting_key(32), pt, hw), "8ea2b7ca516745bfeafc49904b496089"),
+        )?
+    }
     testing.expect(Schedule.of(&counting_key(20)) is None)?
 }
 
 test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128), F.3.9 (AES-192) and F.3.11 (AES-256)" {
+    for hw in PATHS { cfb8_vectors(hw)? }
+}
+
+fn cfb8_vectors(hw: bool) testing.TestError!void {
     var key: [32]u8 = [0u8] ** 32
     unhex("2b7e151628aed2a6abf7158809cf4f3c", &mut key)
     let iv = counting_key(16)
     var pt: [18]u8 = [0u8] ** 18
     unhex("6bc1bee22e409f96e93d7e117393172aae2d", &mut pt)
     var ctv: [18]u8 = [0u8] ** 18
-    var e = Cfb8.init(key.slice(0, 16) ?? "", &iv, true) ?? return testing.expect(false)
+    var e = Cfb8.init_on(key.slice(0, 16) ?? "", &iv, true, hw) ?? return testing.expect(false)
     e.update(&pt, &mut ctv)
     testing.expect(hex_is(&ctv, "3b79424c9c0dd436bace9e0ed4586a4f32b9"))?
-    var d = Cfb8.init(key.slice(0, 16) ?? "", &iv, false) ?? return testing.expect(false)
+    var d = Cfb8.init_on(key.slice(0, 16) ?? "", &iv, false, hw) ?? return testing.expect(false)
     // Any split of the message gives the same bytes.
     let whole: []mut u8 = &mut ctv
     d.update_in_place(whole.slice_mut(0, 5) ?? return testing.expect(false))
@@ -759,7 +875,7 @@ test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128), F.3.9 (AES-192) and F.3.11 (
     testing.expect(ct.eq(&ctv, &pt))?
     // A short output buffer: only the bytes that fit move the register.
     var short: [5]u8 = [0u8] ** 5
-    var s = Cfb8.init(key.slice(0, 16) ?? "", &iv, true) ?? return testing.expect(false)
+    var s = Cfb8.init_on(key.slice(0, 16) ?? "", &iv, true, hw) ?? return testing.expect(false)
     s.update(&pt, &mut short)
     let rest: []mut u8 = &mut ctv
     s.update(pt.slice(5, 18) ?? "", rest.slice_mut(5, 18) ?? return testing.expect(false))
@@ -768,11 +884,11 @@ test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128), F.3.9 (AES-192) and F.3.11 (
             hex_is(ctv.slice(5, 18) ?? "", "0dd436bace9e0ed4586a4f32b9"),
     )?
     unhex("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b", &mut key)
-    var e192 = Cfb8.init(key.slice(0, 24) ?? "", &iv, true) ?? return testing.expect(false)
+    var e192 = Cfb8.init_on(key.slice(0, 24) ?? "", &iv, true, hw) ?? return testing.expect(false)
     e192.update(&pt, &mut ctv)
     testing.expect(hex_is(&ctv, "cda2521ef0a905ca44cd057cbf0d47a0678a"))?
     unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", &mut key)
-    var e256 = Cfb8.init(&key, &iv, true) ?? return testing.expect(false)
+    var e256 = Cfb8.init_on(&key, &iv, true, hw) ?? return testing.expect(false)
     e256.update(&pt, &mut ctv)
     testing.expect(hex_is(&ctv, "dc1f1a8520a64db55fcc8ac554844e889700"))?
     // The register is the last 16 ciphertext bytes; a restart replays them.
@@ -787,12 +903,26 @@ test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128), F.3.9 (AES-192) and F.3.11 (
     s.wipe()
     e192.wipe()
     e256.wipe()
+    Ok()
 }
 
 // McGrew and Viega's GCM test case `key, nonce, aad, pt -> ct, tag`, then
 // open (also in place), then a flipped bit in the tag, the ciphertext, the
 // AAD or the nonce, each refused with the output untouched.
 fn gcm_case(
+    key: []u8,
+    nonce: []u8,
+    aad: []u8,
+    pt: []u8,
+    want_ct: []u8,
+    want_tag: []u8,
+) testing.TestError!void {
+    for hw in PATHS { gcm_case_on(hw, key, nonce, aad, pt, want_ct, want_tag)? }
+    Ok()
+}
+
+fn gcm_case_on(
+    hw: bool,
     key: []u8,
     nonce: []u8,
     aad: []u8,
@@ -813,7 +943,7 @@ fn gcm_case(
     let p_all: []mut u8 = &mut p
     let ps = p_all.slice_mut(0, len) ?? return testing.expect(false)
     unhex(pt, ps)
-    var g = Gcm.init(k.slice(0, key.len / 2) ?? "") ?? return testing.expect(false)
+    var g = Gcm.init_on(k.slice(0, key.len / 2) ?? "", hw) ?? return testing.expect(false)
     let ad = a.slice(0, a_len) ?? ""
     var c: [64]u8 = [0u8] ** 64
     let c_all: []mut u8 = &mut c
@@ -958,7 +1088,7 @@ fn pattern(buf: []mut u8, seed: u8) void {
     for i in 0usize..buf.len { buf[i] = (i *% 131 +% 7).truncate(u8) ^ seed }
 }
 
-test "CFB8 and GCM agree with the OpenSSL path at every length" {
+test "the AES instructions and the planes agree at every length" {
     var key: [32]u8 = [0u8] ** 32
     pattern(&mut key, 0x5a)
     let iv: [16]u8 = [3u8] ** 16
@@ -967,46 +1097,66 @@ test "CFB8 and GCM agree with the OpenSSL path at every length" {
     pattern(&mut aad, 0x11)
     var msg: [300]u8 = [0u8] ** 300
     pattern(&mut msg, 0x99)
-    var mine: [300]u8 = [0u8] ** 300
-    var theirs: [300]u8 = [0u8] ** 300
-    var in_place: [300]u8 = [0u8] ** 300
+    var hw_out: [300]u8 = [0u8] ** 300
+    var sw_out: [300]u8 = [0u8] ** 300
     let all: []u8 = &msg
-    let k16 = key.slice(0, 16) ?? ""
-    var k16a: [16]u8 = [0u8] ** 16
-    for i in 0usize..16usize { k16a[i] = key[i] }
-    var g = Gcm.init(&key) ?? return testing.expect(false)
-    var o = aes.Aead(aes.AeadAlgo.Aes256Gcm).init(&key)?
-    defer o.deinit()
-    for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 127, 129, 300] {
-        let src = all.slice(0, len) ?? ""
-        let m_all: []mut u8 = &mut mine
-        let t_all: []mut u8 = &mut theirs
-        let m = m_all.slice_mut(0, len) ?? return testing.expect(false)
-        let t = t_all.slice_mut(0, len) ?? return testing.expect(false)
-        var c = Cfb8.init(k16, &iv, true) ?? return testing.expect(false)
-        c.update(src, m)
-        c.wipe()
-        var e = aes.Aes128Cfb8.encryptor(&k16a, &iv)?
-        errdefer e.deinit()
-        e.update(src, t)?
-        e.deinit()
-        testing.expect(ct.eq(m, t))?
-        var tag_m: [16]u8 = [0u8] ** 16
-        var tag_t: [16]u8 = [0u8] ** 16
-        // AAD lengths 0, 1, 15, 16, 17, ... with the message lengths.
-        let ad = aad.slice(0, len % 38) ?? ""
-        testing.expect(g.seal(&nonce, ad, m, Some(src), &mut tag_m))?
-        o.seal(&nonce, ad, src, t, &mut tag_t)?
-        testing.expect(ct.eq(m, t) and ct.eq(&tag_m, &tag_t))?
-        // In place, over more than one four-block CTR step.
-        let i_all: []mut u8 = &mut in_place
-        let ip = i_all.slice_mut(0, len) ?? return testing.expect(false)
-        for (j, b) in src.enumerate() {
-            if ip.get_mut(j) is Some(o) { *o = b }
+    for klen in [16usize, 24, 32] {
+        let k = key.slice(0, klen) ?? ""
+        var gh = Gcm.init_on(k, true) ?? return testing.expect(false)
+        var gs = Gcm.init_on(k, false) ?? return testing.expect(false)
+        for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 127, 129, 300] {
+            let src = all.slice(0, len) ?? ""
+            let h_all: []mut u8 = &mut hw_out
+            let s_all: []mut u8 = &mut sw_out
+            let h = h_all.slice_mut(0, len) ?? return testing.expect(false)
+            let s = s_all.slice_mut(0, len) ?? return testing.expect(false)
+            for encrypting in [true, false] {
+                var ch = Cfb8.init_on(k, &iv, encrypting, true) ?? return testing.expect(false)
+                var cs = Cfb8.init_on(k, &iv, encrypting, false) ?? return testing.expect(false)
+                ch.update(src, h)
+                cs.update(src, s)
+                let reg_h = ch.current_iv()
+                let reg_s = cs.current_iv()
+                testing.expect(ct.eq(h, s) and ct.eq(&reg_h, &reg_s))?
+                ch.wipe()
+                cs.wipe()
+            }
+            var tag_h: [16]u8 = [0u8] ** 16
+            var tag_s: [16]u8 = [0u8] ** 16
+            // AAD lengths 0, 1, 15, 16, 17, ... with the message lengths.
+            let ad = aad.slice(0, len % 38) ?? ""
+            testing.expect(gh.seal(&nonce, ad, h, Some(src), &mut tag_h))?
+            testing.expect(gs.seal(&nonce, ad, s, Some(src), &mut tag_s))?
+            testing.expect(ct.eq(h, s) and ct.eq(&tag_h, &tag_s))?
+            // In place, the other path's tag.
+            testing.expect(gh.open(&nonce, ad, h, None, &tag_s))?
+            testing.expect(ct.eq(h, src))?
         }
-        var tag_i: [16]u8 = [0u8] ** 16
-        testing.expect(g.seal(&nonce, ad, ip, None, &mut tag_i))?
-        testing.expect(ct.eq(ip, t) and ct.eq(&tag_i, &tag_t))?
+        gh.wipe()
+        gs.wipe()
     }
-    g.wipe()
+}
+
+test "GHASH: the carry-less multiply and the masks agree" {
+    if not aes_hw.has_clmul() { return Ok() }
+    var x: u64 = 0x0123456789abcdef
+    for i in 0usize..200usize {
+        // xorshift64: a deterministic spread of values; the first two keys are the field's edges.
+        x = x ^ x.shl_wrapping(13)
+        x = x ^ (x >> 7)
+        x = x ^ x.shl_wrapping(17)
+        let h: [2]u64 = if i == 0 {
+            [0u64, 1u64]
+        } else if i == 1 {
+            [1u64 << 63, 0u64]
+        } else {
+            [x, x *% 0x9e3779b97f4a7c15]
+        }
+        let m: [2]u64 = [~x, x *% 0xc2b2ae3d27d4eb4f]
+        var a: [2]u64 = [x >> 3, x *% 3]
+        var b = a
+        ghash_block(&mut a, &h, m, true)
+        ghash_block_portable(&mut b, &h, m)
+        testing.expect(a[0] == b[0] and a[1] == b[1])?
+    }
 }

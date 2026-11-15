@@ -344,9 +344,9 @@ pub fn main() i32 {
 @performance
 class Crypto(Tmp):
     def test_cfb8_throughput(self) -> None:
-        """Phase 6f (D-371): AES-128-CFB8 through OpenSSL at -O2 runs at 50 MB/s
-        or more (measured about 81 MB/s on the development host, 2026-11-02:
-        one AES block per byte)."""
+        """Phase 6f (D-371): AES-128-CFB8 at -O2 runs at 50 MB/s or more (one AES
+        block per byte; about 81 MB/s through OpenSSL on the development host,
+        2026-11-02; native on AES-NI / ARMv8 AES since D-3044)."""
         exe = self.build(CFB8)
         best = float("inf")
         for _ in range(3):
