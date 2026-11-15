@@ -1295,7 +1295,10 @@ pub fn compile_file_stages(
         return Ok(res.ok)
     }
     if not sema_ok {
-        if not only_obligation_errors(ds, first_sema_item) { return Ok(false) }
+        if not only_obligation_errors(ds, first_sema_item) {
+            range_checks_after_errors(env, path, opts, res, ds)?
+            return Ok(false)
+        }
         match hprog_of(res) {
             Some(h) => if not h.lowerable { return Ok(false) },  // left to one of its P005s (D-119)
             None => {},
@@ -1309,25 +1312,10 @@ pub fn compile_file_stages(
     check_and_finish(env, path, opts, res, ds, sema_ok)
 }
 
-/// No-panic obligations sema reports while folding constants (D-044,
-/// D-114, D-119) and C003 (D-148): they do not stop lowering.
-const OBLIGATION_CODES: [_][]u8 = ["P001", "P002", "P003", "P004", "P005", "C003"]
-
-/// True iff every error reported since live diagnostic `first` is one of
-/// `OBLIGATION_CODES` (so sema's HIR is complete and well typed).
+/// True iff every error reported since live diagnostic `first` is a no-panic
+/// obligation (`diagnostics.OBLIGATION_CODES`).
 pub fn only_obligation_errors(ds: &Diagnostics, first: u32) bool {
-    var i = first
-    while i < ds.len() {
-        let d = ds.get(ds.item(i)) ?? return false
-        if d.severity is diagnostics.Severity.Error {
-            let code: []u8 = &d.code
-            var known = false
-            for c in &OBLIGATION_CODES { if c == code { known = true } }
-            if not known { return false }
-        }
-        i = i +% 1
-    }
-    true
+    ds.only_obligation_errors(first)
 }
 
 // The HIR program sema made (None before sema, or when it stopped).
@@ -1412,6 +1400,55 @@ fn reserved_error(ds: &mut Diagnostics, span: Span, name: Text, why: []u8) Abort
     let help = ds.since(mk2)
     let _ = ds.error_full("N002", msg, Some(span), label, &[], &[], Some(help))?
     Ok()
+}
+
+/// FF3: after sema errors that are all inside function bodies, lowers the
+/// other functions and runs the range checks on them, so a T-error does not
+/// hide the P-codes of the rest of the file.  The other checkers wait for a
+/// clean check (their summaries of a skipped callee would be guesses).
+pub fn range_checks_after_errors(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!void {
+    if not lowerable_after_errors(hprog_of(res)) { return Ok() }
+    let first = ds.len()
+    let ok = match run_stage(env, "lower", path, opts, res, ds) {
+        Ok(true) => match run_stage(env, "ranges", path, opts, res, ds) {
+            Ok(_) => true,
+            Err(Abort.TooManyErrors) => return Err(Abort.TooManyErrors),
+            Err(_) => false,
+        },
+        Err(Abort.TooManyErrors) => return Err(Abort.TooManyErrors),
+        _ => false,
+    }
+    keep_range_codes(ds, first, ok)
+    Ok()
+}
+
+/// Of the diagnostics since `first` of a lowering after errors, keeps the range checks' P-codes,
+/// or none when the lowering or the checks failed: they are extra findings, and a body that
+/// slipped past `HFunction.body_errors` (an erroneous constant it reads) must not add an I001.
+fn keep_range_codes(ds: &mut Diagnostics, first: u32, ok: bool) void {
+    var i = ds.len()
+    while i > first {
+        i -%= 1
+        let keep = match ds.get(ds.item(i)) {
+            Some(d) => ok and d.code[0] == 80,  // 'P'
+            None => false,
+        }
+        if not keep { ds.remove_at(i) }
+    }
+}
+
+/// True iff sema's program can be lowered without its erroneous bodies (FF3).
+pub fn lowerable_after_errors(h: ?hir.HProgram) bool {
+    match h {
+        Some(p) => p.lowerable and p.errors_in_bodies_only,
+        None => false,
+    }
 }
 
 fn hprog_of(res: &Result) ?hir.HProgram {
@@ -1536,9 +1573,28 @@ pub fn program_entry(res: &Result) ?cir.FnId {
     None
 }
 
+/// D003 for a stage that ran out of stack or of nesting (`Abort.StackExhausted`).
+pub fn report_too_deep(ds: &mut Diagnostics, stage: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("the program nests too deeply for charmc (stage `")?
+    ds.push(stage)?
+    ds.push("`)")?
+    let msg = ds.since(m)
+    let id = match ds.error("D003", msg, None, diagnostics.EMPTY) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok(),
+        Err(e) => return Err(e),
+    }
+    let n = ds.text(
+        "charmc checks 256 levels of nested source code, and code a macro expansion nests to 1024 levels of its checker (decisions D-3294); if this program is not that deeply nested, this is a bug in charmc",
+    )?
+    ds.add_note(id, n)?
+    Ok()
+}
+
 /// Runs one stage: false if it reported errors (or could not run).
-/// `TooManyErrors` and `StackExhausted` propagate; `StackExhausted` is D003
-/// at the CLI.  The dependency packages' diagnostics are marked after it.
+/// `TooManyErrors` propagates; `StackExhausted` is D003 (`report_too_deep`).
+/// The dependency packages' diagnostics are marked after it.
 pub fn run_stage(
     env: &Env,
     name: []u8,
@@ -1571,6 +1627,10 @@ pub fn run_stage(
             } else if ds.error_count() == before {
                 report_internal_error(ds, name, path, "CompileError without a diagnostic")?
             }
+            false
+        },
+        Err(Abort.StackExhausted) => {
+            report_too_deep(ds, name)?
             false
         },
         Err(e) => return Err(e),

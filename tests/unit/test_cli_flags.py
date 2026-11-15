@@ -1,6 +1,6 @@
-"""cli.charmi's LONG_FLAGS (what `unknown_option` suggests from) names every long flag `parse_args` takes (FT1).
+"""cli.charmi's LONG_FLAGS (what `unknown_option` suggests from) names every long flag of the FLAGS table (FT1).
 
-The parser is an if-chain, so the list is a copy; this keeps the copy from drifting until the parser is a table."""
+`parse_args` looks flags up in FLAGS; LONG_FLAGS is a separate string, so this keeps the two from drifting."""
 
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ def long_flags(text: str) -> set[str]:
 
 
 def parser_flags(text: str) -> set[str]:
-    start = text.index("pub fn parse_args(")
-    end = text.index("\nfn ", start)
-    return {f.rstrip("=") for f in re.findall(r'"(--[a-z0-9][a-z0-9-]*=?)"', text[start:end])}
+    start = text.index("const FLAGS: [_]Flag = [")
+    end = text.index("\n]\n", start)
+    return set(re.findall(r'name: "(--[a-z0-9][a-z0-9-]*)', text[start:end]))
 
 
 class LongFlagsTests(unittest.TestCase):
