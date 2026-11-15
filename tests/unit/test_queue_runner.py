@@ -290,16 +290,15 @@ class QueueTest(unittest.TestCase):
             self.commit(f"l{i}", f"l{i}.txt", "x")
             self.add(f"l{i}")
         args = type("Args", (), {"once": False, "idle": 0})()
-        full = {"l1", "l4"}  # two lanes need the full gate; the other four share one smoke batch
+        full = {"l1", "l4"}  # two lanes need the full gate: all six go through it together
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(qr, "after_landing", lambda main: None):
             code = qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None,
                               tier_of=lambda e: "full" if e.lane in full else "smoke")
         self.assertEqual(code, 0)
         self.assertEqual(len(self.lanes("landed")), 6)
-        self.assertEqual(self.steps.calls.count("gate"), 2)
-        self.assertEqual(self.steps.calls.count("publish"), 2)
-        self.assertIn(" NEXT smoke gate: l0 l2 l3 l5\n", self.events())
-        self.assertIn(" NEXT full gate: l1 l4\n", self.events())
+        self.assertEqual(self.steps.calls.count("gate"), 1)
+        self.assertEqual(self.steps.calls.count("publish"), 1)
+        self.assertIn(" NEXT full gate: l0 l1 l2 l3 l4 l5\n", self.events())
         self.assertFalse(qr.runner_alive())
 
     def test_a_batch_is_the_oldest_lane_and_the_others_of_its_tier(self):
@@ -310,17 +309,17 @@ class QueueTest(unittest.TestCase):
         tier_of = lambda e: "full" if e.lane.startswith("f") else "smoke"
         pending = [E(n) for n in ("f1", "s1", "s2", "f2", "s3")]
         tier, batch = qr.select_batch(pending, tier_of)
-        self.assertEqual((tier, [e.lane for e in batch]), ("full", ["f1", "f2"]))
-        tier, batch = qr.select_batch(pending[1:], tier_of)
+        self.assertEqual((tier, [e.lane for e in batch]), ("full", ["f1", "s1", "s2", "f2", "s3"]))
+        tier, batch = qr.select_batch([e for e in pending if e.lane.startswith("s")], tier_of)
         self.assertEqual((tier, [e.lane for e in batch]), ("smoke", ["s1", "s2", "s3"]))
         seed_first = [E("seed"), E("s1"), E("f1")]
         tier_seed = lambda e: "seed" if e.lane == "seed" else tier_of(e)
-        self.assertEqual(qr.select_batch(seed_first, tier_seed, lambda e: 60)[1][0].lane, "s1")
+        self.assertEqual([e.lane for e in qr.select_batch(seed_first, tier_seed, lambda e: 60)[1]], ["s1", "f1"])
         self.assertEqual(qr.select_batch(seed_first[:1], tier_seed, lambda e: 60), ("seed", seed_first[:1]))
         old = qr.select_batch(seed_first, tier_seed, lambda e: qr.SEED_MAX_WAIT)
         self.assertEqual((old[0], [e.lane for e in old[1]]), ("seed", ["seed"]))
-        many = [E(f"s{i}") for i in range(12)]
-        self.assertEqual(len(qr.select_batch(many, tier_of)[1]), qr.BATCH["smoke"])
+        many = [E(f"s{i}") for i in range(qr.MAX_BATCH + 5)]
+        self.assertEqual(len(qr.select_batch(many, tier_of)[1]), qr.MAX_BATCH)
         self.assertEqual(qr.select_batch([], tier_of), ("", []))
 
 

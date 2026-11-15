@@ -35,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 import merge_queue
 
-BATCH = {"smoke": 12, "full": 10, "seed": 1}  # lanes per batch, by the gate their changes need
+MAX_BATCH = 30  # every pending lane goes into the next batch (user, 2026-11-15): one merge, one gate, one fixer
 # A seed refresh is cut on one commit: it is gated alone, on the master it lands on, and after the other pending
 # lanes (so that the next seed carries them), unless it has waited SEED_MAX_WAIT seconds.
 SEED_PATHS = ("bootstrap/charmc.wasm.gz", "bootstrap/charmc.wasm.txt", "bootstrap/chain.txt")
@@ -119,15 +119,17 @@ def waited(entry: Entry) -> float:
 
 
 def select_batch(entries: list[Entry], tier_of, waited_of=waited) -> tuple[str, list[Entry]]:
-    """The oldest entry's gate tier, and the pending lanes of that tier, oldest first, up to the tier's size.  A
-    seed refresh goes after every other lane unless it has waited SEED_MAX_WAIT seconds."""
+    """Every pending lane, oldest first (up to MAX_BATCH), and the gate they need together: "full" when any lane
+    needs it.  A seed refresh is gated alone, after the other lanes, unless it has waited SEED_MAX_WAIT seconds."""
     tiers = [tier_of(e) for e in entries]
-    order = [i for i, t in enumerate(tiers) if t != "seed" or waited_of(entries[i]) >= SEED_MAX_WAIT]
-    order = order or list(range(len(entries)))
-    if not order:
+    seeds = [e for e, t in zip(entries, tiers) if t == "seed"]
+    others = [(e, t) for e, t in zip(entries, tiers) if t != "seed"]
+    if seeds and (not others or waited_of(seeds[0]) >= SEED_MAX_WAIT):
+        return "seed", seeds[:1]
+    batch = others[:MAX_BATCH]
+    if not batch:
         return "", []
-    tier = tiers[order[0]]
-    return tier, [entries[i] for i in range(len(entries)) if tiers[i] == tier][: BATCH[tier]]
+    return ("full" if any(t == "full" for _, t in batch) else "smoke"), [e for e, _ in batch]
 
 
 def cmd_add(args: argparse.Namespace) -> int:
