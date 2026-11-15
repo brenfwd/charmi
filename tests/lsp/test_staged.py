@@ -72,7 +72,7 @@ class StagedAnalysisTest(unittest.TestCase):
         return out
 
     def test_request_answered_after_the_front(self):
-        # A long debounce: only the request (and then the save) analyzes the edited text.
+        # A long debounce: only the request starts an analysis of the edited text.
         self.start(60000)
         self.did_open()
         self.c.diagnostics_for(self.uri, 1)
@@ -81,12 +81,10 @@ class StagedAnalysisTest(unittest.TestCase):
         self.c.change(self.uri, 2, [{"text": edited}])
         r = self.c.wait_response(self.hover_async(edited, "sum(p)"))
         self.assertIn("fn sum", r["result"]["contents"]["value"])
-        # The hover waited for the front only.
-        self.assertEqual(self.traces(), [f"{FRONT} -> front"])
-        # The back continues from the stored front: no second front.
-        self.c.notify("textDocument/didSave", {"textDocument": {"uri": self.uri}})
+        # The hover waited for the front only; the back continues from the stored front once the server is idle,
+        # whatever the debounce (the text is analyzed already): no second front.
         self.c.diagnostics_for(self.uri, 2)
-        self.assertEqual(self.traces(), [f"{BACK} -> published"])
+        self.assertEqual(self.traces(), [f"{FRONT} -> front", f"{BACK} -> published"])
 
     def test_background_analysis_yields_to_a_request(self):
         self.start(0, pause="lower")
@@ -122,8 +120,10 @@ class StagedAnalysisTest(unittest.TestCase):
         # The next request analyzes again and is answered.
         r2 = self.c.wait_response(self.hover_async(edited, "sum(p)"))
         self.assertIn("fn sum", r2["result"]["contents"]["value"])
+        self.c.diagnostics_for(self.uri, 2)
         self.assertEqual(self.traces(), [
-            f"{FRONT} {BACK} -> published", "project parse resolve -> stopped: request cancelled", f"{FRONT} -> front"])
+            f"{FRONT} {BACK} -> published", "project parse resolve -> stopped: request cancelled", f"{FRONT} -> front",
+            f"{BACK} -> published"])
 
     def test_code_action_waits_for_the_whole_pipeline(self):
         self.start(60000)

@@ -150,7 +150,7 @@ charmc/src/lsp/   (one .charmi module of each name; `charmc lsp` starts the serv
   (`analysis.Step`): the *front* (project, parse, resolve, sema, then the symbol index) and the *back*
   (lower, linearity, borrow, ranges, callgraph; or the range checks after sema errors).  A request on a stale
   document waits for the front only (`Goal.Front`) and is answered from it; the front-complete analysis is
-  stored and the back continues from it when the server is idle, at the document's debounce deadline; the
+  stored and the back continues from it as soon as the server is idle (its text is analyzed already); the
   diagnostics are published when the back has run.  Code actions need the whole pipeline (`Goal.Done`), and
   so does the escape summary in hover (D-1720), which appears once the back has run.  Between two steps
   `server.checkpoint` reads what stdin has: a request's analysis stops when the request is cancelled
