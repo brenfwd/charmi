@@ -477,6 +477,49 @@ class FileRemote(RemoteCase):
         self.assertTrue(os.path.exists(live))
         self.assertTrue(os.path.exists(other))
 
+    @staticmethod
+    def writer_identity() -> str:
+        """The identity charmc puts in the names of its journals and tmp files (D-3102)."""
+        with open("/proc/sys/kernel/hostname") as f:
+            host = f.read().split("\n")[0]
+        ident = "".join(c if c.isascii() and (c.isalnum() or c in ".-") else "_" for c in host) or "host"
+        try:
+            ident += "_" + "".join(c for c in os.readlink("/proc/self/ns/pid") if c.isdigit())
+        except OSError:
+            pass
+        return ident
+
+    def test_a_foreign_writers_files_are_left_alone_whatever_their_pid(self) -> None:
+        for ns in ("obj", "build"):
+            os.makedirs(os.path.join(self.remote, ns))
+        dead = self.dead_pid()
+        foreign = os.path.join(self.remote, "obj", f"ab12.tmp-otherhost_4026@{dead}-1f")
+        ours = os.path.join(self.remote, "build", f"cd34.tmp-{self.writer_identity()}@{dead}-1f")
+        for path in (foreign, ours):
+            with open(path, "w") as f:
+                f.write("partial")
+        self.write_remote()
+        self.assertTrue(os.path.exists(foreign), "another host's tmp file is not swept by pid")
+        self.assertFalse(os.path.exists(ours), "a tmp file of this identity with a dead pid is swept")
+
+    def test_a_foreign_writers_journal_is_not_adopted(self) -> None:
+        self.write_remote()
+        ns, name = next(k.split("/") for k in remote_entries(self.remote) if k.startswith("obj/"))
+        key = name.removesuffix(".entry")
+        shutil.rmtree(os.path.join(self.remote, "obj"))
+        pending = os.path.join(self.xa, "charmi", "remote-pending")
+        os.makedirs(pending, exist_ok=True)
+        local = os.path.join(self.xa, "charmi", ns, key[:2], key + ".entry")
+        foreign = os.path.join(pending, f"otherhost_4026@{self.dead_pid()}-1")
+        ours = os.path.join(pending, f"{self.writer_identity()}@{self.dead_pid()}-2")
+        for path in (foreign, ours):
+            with open(path, "w") as f:
+                f.write(f"{ns}\t{key}\t{local}\n")
+        p = self.run_on(self.a, self.xa, {"CHARMI_REMOTE_CACHE": self.url, "CHARMI_REMOTE_CACHE_WRITE": "1"})
+        self.assertEqual(p.returncode, 0, p.stderr.decode())
+        self.assertTrue(os.path.exists(foreign), "another host's journal is left for its owner")
+        self.assertFalse(os.path.exists(ours), "a journal of this identity with a dead pid is adopted")
+
     def test_without_write_nothing_is_queued(self) -> None:
         p = self.run_on(self.a, self.xa, {"CHARMI_REMOTE_CACHE": self.url})
         self.assertEqual(p.returncode, 0, p.stderr.decode())

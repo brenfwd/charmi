@@ -1083,11 +1083,10 @@ pub const PENDING_DIR: []u8 = "/remote-pending"
 
 // `<root>/remote-pending/<pid>-<nonce>`: this command's journal.
 fn pending_path(env: &Env, s: &Settings, root: []u8, out: &mut List(u8)) bool {
-    let _ = env
     put(out, root) and
         put(out, PENDING_DIR) and
         put(out, "/") and
-        pyfmt.fmt_i64(out, sys.pid() as i64, 10, false, 0, false).is_ok() and
+        put_writer(env, out) and
         put(out, "-") and
         pyfmt.fmt_i64(out, i64.try_from(s.nonce) ?? 0, 10, false, 0, false).is_ok()
 }
@@ -1197,27 +1196,75 @@ fn pid_in(name: []u8, skip: usize) ?i32 {
 }
 
 /// Whether a file named `name` (the NUL-free name from `sys.list_dir`) was
-/// made by a process that no longer exists: `PID-NONCE` for a journal,
-/// `KEY.tmp-PID-RANDOM` for a half-written `file://` entry.  Names of any
-/// other shape, and this process's own, are not orphans.
-fn orphan_of(name: []u8, tmp: bool) bool {
+/// made by a process that no longer exists: `WRITER-NONCE` for a journal,
+/// `KEY.tmp-WRITER-RANDOM` for a half-written `file://` entry, where WRITER is
+/// `IDENTITY@PID` (D-3102).  Only a name with this host's and PID namespace's
+/// identity can be judged by pid (a pid means nothing on another host or in
+/// another container sharing the cache); a name with another identity is
+/// never an orphan.  An old name without `@` is `PID-...` of this host.  Names
+/// of any other shape, and this process's own, are not orphans.
+fn orphan_of(env: &Env, name: []u8, tmp: bool) bool {
     var skip: usize = 0
     if tmp {
         let dot = mem.index_of(u8, name, 46) ?? return false
         if not mem.starts_with(u8, name.slice(dot +% 1, name.len) ?? "", "tmp-") { return false }
         skip = dot +% 5
     }
+    let rest = name.slice(skip, name.len) ?? return false
+    match mem.index_of(u8, rest, WRITER_SEP) {
+        Some(at) => {
+            var mine = List(u8).init(env.allocator())
+            defer mine.deinit()
+            if not put_identity(env, &mut mine) { return false }
+            if not mem.eql(u8, rest.slice(0, at) ?? "", mine.as_slice()) { return false }
+            skip = skip +% at +% 1
+        },
+        None => {},
+    }
     let pid = pid_in(name, skip) ?? return false
     pid != sys.pid() and not sys.pid_exists(pid)
 }
 
-/// Appends to `journal` the entries that commands that died before their
-/// `flush` queued (`<root>/remote-pending/PID-NONCE` of a process that is gone)
-/// and removes those files (processes are looked up in this machine's pid
-/// namespace: commands sharing a cache root share it), so a crashed command's uploads are sent by the
-/// next writer (this command's remote, whichever the dead one used: entries
-/// are named by key and verified by their reader).  Another command that
-/// adopts the same file at once only sends the same bytes twice.
+/// Separates a writer's identity from its pid in a file name.
+const WRITER_SEP: u8 = 64
+
+/// Appends the identity of this process's pid space: the host name (what
+/// `/proc/sys/kernel/hostname` says, as file-name-safe characters) and, where
+/// `/proc/self/ns/pid` exists, the digits of its `pid:[INODE]` link, which
+/// differ between containers of one host.
+fn put_identity(env: &Env, out: &mut List(u8)) bool {
+    var host = List(u8).init(env.allocator())
+    defer host.deinit()
+    let _ = env.fs().read_into("/proc/sys/kernel/hostname", &mut host)
+    let name = host.as_slice()
+    var ok = true
+    var i: usize = 0
+    while i < name.len and byte(name, i) != 10 {
+        let c = byte(name, i)
+        let plain = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 45
+        ok = ok and out.push(if plain { c } else { 95 }).is_ok()
+        i = i +% 1
+    }
+    if i == 0 { ok = ok and put(out, "host") }
+    var ns = List(u8).init(env.allocator())
+    defer ns.deinit()
+    if sys.readlink_into("/proc/self/ns/pid", &mut ns) {
+        ok = ok and put(out, "_")
+        for c in ns.as_slice() {
+            if c >= 48 and c <= 57 { ok = ok and out.push(c).is_ok() }
+        }
+    }
+    ok
+}
+
+/// Appends `IDENTITY@PID`, the part of a journal or tmp file's name that says
+/// who wrote it.
+fn put_writer(env: &Env, out: &mut List(u8)) bool {
+    put_identity(env, out) and
+        out.push(WRITER_SEP).is_ok() and
+        pyfmt.fmt_i64(out, sys.pid() as i64, 10, false, 0, false).is_ok()
+}
+
 fn adopt_orphans(env: &Env, root: []u8, journal: &mut List(u8)) void {
     var dir = List(u8).init(env.allocator())
     defer dir.deinit()
@@ -1232,7 +1279,7 @@ fn adopt_orphans(env: &Env, root: []u8, journal: &mut List(u8)) void {
         while e < all.len and byte(all, e) != 0 { e = e +% 1 }
         let name = all.slice(at, e) ?? ""
         at = e +% 1
-        if not orphan_of(name, false) { continue }
+        if not orphan_of(env, name, false) { continue }
         var full = List(u8).init(env.allocator())
         defer full.deinit()
         if not line(&mut full, &[dir.as_slice(), "/", name]) { continue }
@@ -1263,7 +1310,7 @@ fn sweep_tmp(env: &Env, base: []u8) void {
             while e < all.len and byte(all, e) != 0 { e = e +% 1 }
             let name = all.slice(at, e) ?? ""
             at = e +% 1
-            if not orphan_of(name, true) { continue }
+            if not orphan_of(env, name, true) { continue }
             var full = List(u8).init(env.allocator())
             defer full.deinit()
             if line(&mut full, &[dir.as_slice(), "/", name]) {
@@ -1455,7 +1502,7 @@ fn put_file(env: &Env, path: []u8, a: []u8, b: []u8, why: &mut List(u8)) bool {
         },
     }
     let named = line(&mut tmp, &[path, ".tmp-"]) and
-        pyfmt.fmt_i64(&mut tmp, sys.pid() as i64, 10, false, 0, false).is_ok() and
+        put_writer(env, &mut tmp) and
         put(&mut tmp, "-") and
         pyfmt.fmt_i64(&mut tmp, i64.try_from(r >> 1) ?? 0, 16, false, 0, false).is_ok()
     var ok = named and match File.create(env.fs(), tmp.as_slice()) {
