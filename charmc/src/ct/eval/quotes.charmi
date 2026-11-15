@@ -874,10 +874,14 @@ fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
             } else {
                 index_from(f.as_slice(), i +% 2, b'}') ?? f.len()
             }
-            if close >= f.len() { return fmt_brace_error(cx, x, "{") }
+            if close >= f.len() {
+                return fmt_brace_error(cx, format_span(cx, x, m, f.len(), i, i +% 1)?, "{")
+            }
             var spec = NO_SPEC
+            let hole = part(f.as_slice(), i, close +% 1)
+            let hole_span = format_span(cx, x, m, f.len(), i, close +% 1)?
             if parse_spec(part(f.as_slice(), i +% 2, close), &mut spec) is Some(why) {
-                return fmt_spec_error(cx, x, part(f.as_slice(), i, close +% 1), why)
+                return fmt_spec_error(cx, hole_span, hole, why)
             }
             if next >= n_args { return fmt_count_error(cx, x, f.as_slice(), n_args) }
             let (ety, v) = match types_tuple {
@@ -888,14 +892,15 @@ fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
                 if flowing(cx) { return Ok(Value.Void) }
                 let numeric_only = spec.base != 10 or spec.plus or spec.zero
                 if numeric_only and not (v is Value.Int(_)) {
-                    return fmt_number_spec_error(cx, x, part(f.as_slice(), i, close +% 1), ety)
+                    return fmt_number_spec_error(cx, hole_span, hole, ety)
                 }
-                return fmt_value_error(cx, x, ety, next)
+                return fmt_value_error(cx, value_span(cx, x, m, next, n_args)?, ety)
             }
             next = next +% 1
             i = close +% 1
         } else if c == b'{' or c == b'}' {
-            return fmt_brace_error(cx, x, if c == b'{' { "{" } else { "}" })
+            let at = format_span(cx, x, m, f.len(), i, i +% 1)?
+            return fmt_brace_error(cx, at, if c == b'{' { "{" } else { "}" })
         } else {
             out.push(c)?
             i = i +% 1
@@ -906,16 +911,50 @@ fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
 }
 
 /// A lone `{` or `}` in a `text.fmt` format: C012.
-fn fmt_brace_error(cx: &mut Cx, x: &HExpr, brace: []u8) Abort!Value {
+/// The bytes `from..to` of a `text.fmt` format inside its string literal; the whole call when the format is not a
+/// literal or its source spelling differs from its bytes (an escape, a raw string), so offsets do not line up.
+fn format_span(cx: &Cx, x: &HExpr, m: hir.HMeta, f_len: usize, from: usize, to: usize) Abort!Span {
+    var lit = expr(cx, run_expr(cx, m.args, 0)?)?
+    // A literal reaches `[]u8` through a coercion of its `&[N]u8` (or the slice made of it).
+    loop {
+        lit = match lit.kind {
+            hir.HExprKind.Coerce(c) => expr(cx, c.expr)?,
+            hir.HExprKind.MakeSlice(ms) => expr(cx, ms.ptr)?,
+            hir.HExprKind.AddrOf(a) => expr(cx, a.place)?,
+            _ => break,
+        }
+    }
+    let plain = lit.kind is hir.HExprKind.StrLit(_) and
+        (lit.span.end -% lit.span.start) as usize == f_len +% 2
+    if not plain { return Ok(x.span) }
+    let open = lit.span.start +% 1  // after the opening `"`
+    var at = lit.span
+    at.start = open +% from.truncate(u32)
+    at.end = open +% to.truncate(u32)
+    Ok(at)
+}
+
+/// Value `k` of a `text.fmt` call: its element when the values are a tuple literal, the values argument when it is a
+/// single value, the whole call otherwise.
+fn value_span(cx: &Cx, x: &HExpr, m: hir.HMeta, k: u32, n_args: u32) Abort!Span {
+    var vals = expr(cx, run_expr(cx, m.args, 1)?)?
+    if vals.kind is hir.HExprKind.Coerce(c) { vals = expr(cx, c.expr)? }
+    match vals.kind {
+        hir.HExprKind.TupleLit(t) => Ok(expr(cx, run_expr(cx, t.elems, k)?)?.span),
+        _ => Ok(if n_args == 1 { vals.span } else { x.span }),
+    }
+}
+
+fn fmt_brace_error(cx: &mut Cx, at: Span, brace: []u8) Abort!Value {
     let mt = msg3(cx, "`std.meta.text.fmt`: a lone `", brace, "` in the format")?
     let h = cx.ds.text(
         "a placeholder is `{}` or `{:spec}` (the next value); write `{{` or `}}` for a brace (decisions D-1751)",
     )?
-    fail1(cx, "C012", mt, Some(x.span), "in this format", Some(h))
+    fail1(cx, "C012", mt, Some(at), "in this format", Some(h))
 }
 
-/// A `text.fmt` placeholder spec it cannot use (`why`): C012.
-fn fmt_spec_error(cx: &mut Cx, x: &HExpr, hole: []u8, why: []u8) Abort!Value {
+/// A `text.fmt` placeholder spec it cannot use (`why`): C012 at the placeholder.
+fn fmt_spec_error(cx: &mut Cx, at: Span, hole: []u8, why: []u8) Abort!Value {
     let mk = cx.ds.mark()
     cx.ds.push("`std.meta.text.fmt`: the placeholder `")?
     cx.ds.push(hole)?
@@ -925,17 +964,17 @@ fn fmt_spec_error(cx: &mut Cx, x: &HExpr, hole: []u8, why: []u8) Abort!Value {
     let h = cx.ds.text(
         "a spec is `{:[[fill]<|>|^][+][0][width][x|X|b|o]}`, width at most 255, as run-time `fmt` writes it (decisions D-3012)",
     )?
-    fail1(cx, "C012", mt, Some(x.span), "in this format", Some(h))
+    fail1(cx, "C012", mt, Some(at), "this placeholder", Some(h))
 }
 
 /// A number-only spec (`x X o b`, `+`, `0`) on a value of type `ty` that is not an integer: C012.
-fn fmt_number_spec_error(cx: &mut Cx, x: &HExpr, hole: []u8, ty: TypeId) Abort!Value {
+fn fmt_number_spec_error(cx: &mut Cx, at: Span, hole: []u8, ty: TypeId) Abort!Value {
     var t = List(u8).init(cx.ds.alloc())
     defer t.deinit()
     t.extend_from_slice("it needs an integer, found `")?
     types.write_type(cx.ts, ty, &mut t)?
     t.extend_from_slice("`")?
-    fmt_spec_error(cx, x, hole, t.as_slice())
+    fmt_spec_error(cx, at, hole, t.as_slice())
 }
 
 /// A `text.fmt` placeholder's spec (D-3012): the integer and text subset of run-time `fmt`'s grammar.
@@ -1217,7 +1256,7 @@ fn push_count(cx: &mut Cx, n: u32, one: []u8, many: []u8) Abort!void {
     Ok()
 }
 
-fn fmt_value_error(cx: &mut Cx, x: &HExpr, ty: TypeId, k: u32) Abort!Value {
+fn fmt_value_error(cx: &mut Cx, at: Span, ty: TypeId) Abort!Value {
     var t = List(u8).init(cx.ds.alloc())
     defer t.deinit()
     types.write_type(cx.ts, ty, &mut t)?
@@ -1225,8 +1264,7 @@ fn fmt_value_error(cx: &mut Cx, x: &HExpr, ty: TypeId, k: u32) Abort!Value {
     let h = cx.ds.text(
         "`text.fmt` shows a `[]u8`, an integer, a `bool` or a `type` (its name); show other values with `std.str.fmt` at run time (decisions D-1751)",
     )?
-    let _ = k
-    fail1(cx, "C012", mt, Some(x.span), "this value has no comptime text", Some(h))
+    fail1(cx, "C012", mt, Some(at), "this value has no comptime text", Some(h))
 }
 
 fn meta_lit(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {

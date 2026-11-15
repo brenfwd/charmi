@@ -94,6 +94,9 @@ Stack(u32, 2) is 16 bytes
 - `max(u8, 3, 9)` passes the type explicitly; `max(m, x)` infers it from a typed argument.
 - `comptime if` checks only the branch taken; `@compile_error` reports misuse at the caller.
 - `comptime match T { .. }` is the same choice written by type: arms name types (`f32 | f64`), `_` takes the rest.
+- A generator that walks nested types keeps the types it has visited in a `std.meta.TypeSet`, a comptime parameter
+  starting at `TypeSet.EMPTY`: `comptime if seen.has(T) { .. } else { walk(T.child, seen.with(T)) }` stops at a type
+  that contains itself (spec 6.1).
 - Each distinct argument list (`Stack(u32, 2)`) is one instance, compiled and checked separately.
 - A module-level `const` is computed by the compiler. `fib(30)` costs nothing at run time.
 - Types answer questions: `T.size`, `T.name`, `T.kind_of`, `T.MAX` (see
