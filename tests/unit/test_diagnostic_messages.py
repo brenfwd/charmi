@@ -416,6 +416,7 @@ class GenericMessageTests(MessageTestCase):
                "const M = static_map(&[(\"a\", 1), (\"a\", 2)])\n"
                "pub fn main() void { _ = M.len() }\n")
         d = self.only(src, "C011")
+        self.assertEqual((d.span.line, d.span.col), (2, 34))  # at the second entry
         notes = [n for n in d.notes if n.startswith("in the instance")]
         self.assertEqual(len(notes), 1, d.notes)
         self.assertTrue(notes[0].startswith("in the instance `std.collections.static_map(K = []u8, V = i32, "), notes)
