@@ -27,6 +27,7 @@ import fcntl
 import json
 import os
 import subprocess
+import signal
 import sys
 import time
 
@@ -412,6 +413,10 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, tie
     except OSError:
         print("queue: a runner is already running")
         return 0
+    # Gates inherit ignored signals: under `nohup` SIGHUP stayed ignored and std.os.signal's tests (which keep an
+    # ignored signal ignored, as specified) failed in every gate (2026-11-15).
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)
     main = git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
     main = os.path.dirname(main) if main.endswith("/.git") else ROOT
     worktree = ensure_worktree(main)
