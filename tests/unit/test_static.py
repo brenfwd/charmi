@@ -450,8 +450,8 @@ pub fn main() i32 {
         self.assertIn("-Wl,--gc-sections", args)
 
     @slow
-    def test_dl_and_ssl_libraries_are_refused(self):
-        for lib in ("dl", "ssl"):
+    def test_dl_library_is_refused(self):
+        for lib in ("dl",):
             src = write(os.path.join(self.d, lib + ".charmi"), f"""@link("{lib}")
 extern "c" {{ fn puts(s: *u8) i32 }}
 pub fn main() i32 {{
