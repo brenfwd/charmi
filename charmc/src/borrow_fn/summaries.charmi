@@ -11,6 +11,7 @@ import borrow_fn.SUMMARY_PARAMS
 import borrow_fn.Summary
 import borrow_fn.UNKNOWN_SUMMARY
 import borrow_fn.block_of
+import borrow_fn.escape.SetupCache
 import borrow_fn.escape.holds_in
 import borrow_fn.escape.summarize
 import borrow_fn.escape.summarize_in
@@ -325,7 +326,11 @@ fn store_site_in(
     ds: &mut Diagnostics,
     param: u32,
 ) Abort!?StoreSite {
-    let _ = summarize_in(k, c, ts, ds)?
+    // No cache: the setup stays in `k` for the walk below.
+    var no_cache = SetupCache.init(k.alloc, 0)
+    let r = summarize_in(k, c, ts, ds, &mut no_cache)
+    no_cache.deinit()
+    let _ = r?
     let pid = *(c.params(&k.f).get(param as usize) ?? return Ok(None))
     let lid = *(k.ext_loan.get(&pid) ?? return Ok(None))
     var h = List(u64).init(k.alloc)
@@ -466,9 +471,10 @@ fn summarize_component(
     s_start: &List(u32),
     s_list: &List(u32),
     k: &mut Fc,
+    cache: &mut SetupCache,
 ) Abort!void {
     if not recursive {
-        for v in members { summarize(c, ts, ds, k, cir.FnId.try_from(v)?)? }
+        for v in members { summarize(c, ts, ds, k, cir.FnId.try_from(v)?, cache)? }
         return Ok()
     }
     for fid in members {
@@ -481,6 +487,10 @@ fn summarize_component(
     var stale = List(bool).init(k.alloc)
     errdefer stale.deinit()
     for _ in members { oom(stale.push(true))? }
+    // `ran[i]`: member i's full dataflow ran already (`BORROW_SUMMARY_REPEATS`).
+    var ran = List(bool).init(k.alloc)
+    errdefer ran.deinit()
+    for _ in members { oom(ran.push(false))? }
     var changed = true
     while changed {
         changed = false
@@ -492,7 +502,13 @@ fn summarize_component(
             if not *s { continue }
             *s = false
             let before = *k.sums.get(fid as usize)?
-            summarize(c, ts, ds, k, fid)?
+            let full0 = ds.log.counts[diagnostics.BORROW_SUMMARIES]
+            summarize(c, ts, ds, k, fid, cache)?
+            if ds.log.counts[diagnostics.BORROW_SUMMARIES] != full0 {
+                let r = ran.get_mut(i -% 1)?
+                if *r { ds.count(diagnostics.BORROW_SUMMARY_REPEATS) }
+                *r = true
+            }
             let x = k.sums.get_mut(fid as usize)?
             let now = join_summaries(before, *x)
             *x = now
@@ -501,6 +517,7 @@ fn summarize_component(
             mark_callers_stale(s_start, s_list, members, fid as u32, &mut stale)
         }
     }
+    ran.deinit()
     stale.deinit()
     Ok()
 }
@@ -522,110 +539,273 @@ fn mark_callers_stale(
     }
 }
 
-/// The summary pass (D-1720): the program's functions callees first, one
-/// strongly connected component of the direct call graph at a time.  Only
-/// the summaries something reads are computed (`used_summaries`), unless
-/// `all` (the language server's hover shows every function's).
-pub fn summarize_program(
+/// The summary pass (D-1720) as a plan: the program's direct call graph and
+/// its strongly connected components, callees first.  The checks summarise
+/// what each reads just before it (`ensure_for`), so a function's summary run
+/// comes shortly before its check and hands it its setup (`SetupCache`,
+/// perf-cs9); `ensure_all` summarises the rest.  Only the summaries something
+/// reads are computed (`used_summaries`), unless `all` (the language server's
+/// hover shows every function's).
+pub const SummaryPlan = linear struct {
+    pub all: bool,
+    /// By function: in the program; its summary is read; a promise names it.
+    wanted: List(bool),
+    used: List(bool),
+    promised: List(bool),
+    /// The direct call graph (`direct_call_graph`) and its components
+    /// (`callgraph.sccs`: callees first).
+    s_start: List(u32),
+    s_list: List(u32),
+    c_start: List(u32),
+    c_list: List(u32),
+    /// Function -> its component (an index of `c_start`; NONE: none).
+    comp_of: List(u32),
+    /// Component -> summarised (or skipped) already; queued by `ensure_for`.
+    done: List(bool),
+    queued: List(bool),
+    /// `ensure_for`'s scratch: functions to visit, components to summarise.
+    stack: List(u32),
+    marked: List(u32),
+    pool: List(cir.FnId),
+
+    /// An empty plan (allocates nothing); `plan_summaries` fills it.
+    pub fn init(alloc: Allocator, all: bool) SummaryPlan {
+        SummaryPlan {
+            all: all,
+            wanted: List(bool).init(alloc),
+            used: List(bool).init(alloc),
+            promised: List(bool).init(alloc),
+            s_start: List(u32).init(alloc),
+            s_list: List(u32).init(alloc),
+            c_start: List(u32).init(alloc),
+            c_list: List(u32).init(alloc),
+            comp_of: List(u32).init(alloc),
+            done: List(bool).init(alloc),
+            queued: List(bool).init(alloc),
+            stack: List(u32).init(alloc),
+            marked: List(u32).init(alloc),
+            pool: List(cir.FnId).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let SummaryPlan {
+            all: _,
+            wanted,
+            used,
+            promised,
+            s_start,
+            s_list,
+            c_start,
+            c_list,
+            comp_of,
+            done,
+            queued,
+            stack,
+            marked,
+            pool,
+        } = self
+        wanted.deinit()
+        used.deinit()
+        promised.deinit()
+        s_start.deinit()
+        s_list.deinit()
+        c_start.deinit()
+        c_list.deinit()
+        comp_of.deinit()
+        done.deinit()
+        queued.deinit()
+        stack.deinit()
+        marked.deinit()
+        pool.deinit()
+    }
+
+    /// The members of component `ci`.
+    fn members(self: &Self, ci: usize) Abort![]u32 {
+        let a = *self.c_start.get(ci)? as usize
+        let e = *self.c_start.get(ci +% 1)? as usize
+        Ok(self.c_list.as_slice().slice(a, e)?)
+    }
+
+    /// The functions `f` calls directly in the program (its successor run).
+    fn callees(self: &Self, f: u32) Abort![]u32 {
+        let a = *(self.s_start.get(f as usize) ?? return Ok(&[])) as usize
+        let e = *(self.s_start.get((f as usize) +% 1) ?? return Ok(&[])) as usize
+        Ok(self.s_list.as_slice().slice(a, e)?)
+    }
+}
+
+/// Plans the summary pass of `prog` (`SummaryPlan`); every function's summary
+/// starts as UNKNOWN_SUMMARY in `sums`.
+pub fn plan_summaries(
+    plan: &mut SummaryPlan,
     c: &Cir,
     ts: &mut Types,
-    ds: &mut Diagnostics,
     prog: &cir.Program,
-    all: bool,
-    memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
-    let alloc = memos.alloc
-    var wanted = List(bool).init(alloc)
-    errdefer wanted.deinit()
+    let alloc = plan.wanted.alloc
     for _ in c.functions.as_slice() {
         oom(sums.push(UNKNOWN_SUMMARY))?
-        oom(wanted.push(false))?
+        oom(plan.wanted.push(false))?
+        oom(plan.comp_of.push(NONE))?
     }
     for fid in c.fn_list(prog.functions) {
-        if wanted.get_mut(fid as usize) is Some(w) {
+        if plan.wanted.get_mut(fid as usize) is Some(w) {
             *w = true
         }
     }
-    var s_start = List(u32).init(alloc)
-    errdefer s_start.deinit()
-    var s_list = List(u32).init(alloc)
-    errdefer s_list.deinit()
-    direct_call_graph(c, alloc, wanted.as_slice(), &mut s_start, &mut s_list)?
-    var c_start = List(u32).init(alloc)
-    errdefer c_start.deinit()
-    var c_list = List(u32).init(alloc)
-    errdefer c_list.deinit()
-    let n = u32.try_from(wanted.len())?
-    callgraph.sccs(alloc, n, &s_start, &s_list, &mut c_start, &mut c_list)?
-    var used = List(bool).init(alloc)
-    errdefer used.deinit()
-    if not all { used_summaries(c, ts, prog, wanted.as_slice(), &s_start, &s_list, &mut used)? }
-    // One checker for the whole pass (`Fc.restart`): it owns the memos and
-    // the summaries meanwhile.
-    // `restart` sets the checker's function before each use.
-    let no_fn = cir.FnId.try_from(0 as u32)?
-    let taken = mem.replace(memos, TypeMemos.init(alloc))
-    let taken_sums = mem.replace(sums, List(Summary).init(alloc))
-    let none = cir.new_function(diagnostics.EMPTY, diagnostics.EMPTY, types.VOID, None)
-    var k = Fc.init(alloc, no_fn, none, taken, taken_sums)
-    let r = summarize_components(
+    direct_call_graph(c, alloc, plan.wanted.as_slice(), &mut plan.s_start, &mut plan.s_list)?
+    let n = u32.try_from(plan.wanted.len())?
+    callgraph.sccs(alloc, n, &plan.s_start, &plan.s_list, &mut plan.c_start, &mut plan.c_list)?
+    used_summaries(
         c,
         ts,
-        ds,
-        &mut k,
-        if all { None } else { Some(used.as_slice()) },
-        wanted.as_slice(),
-        &c_start,
-        &c_list,
-        &s_start,
-        &s_list,
-    )
-    let (back, back_sums) = k.finish()
-    let empty = mem.replace(memos, back)
-    empty.deinit()
-    let empty_sums = mem.replace(sums, back_sums)
-    empty_sums.deinit()
-    r?
-    used.deinit()
-    c_list.deinit()
-    c_start.deinit()
-    s_list.deinit()
-    s_start.deinit()
-    wanted.deinit()
+        prog,
+        plan.wanted.as_slice(),
+        &plan.s_start,
+        &plan.s_list,
+        &mut plan.used,
+        &mut plan.promised,
+    )?
+    var ci: usize = 0
+    while ci +% 1 < plan.c_start.len() {
+        let a = *plan.c_start.get(ci)? as usize
+        let e = *plan.c_start.get(ci +% 1)? as usize
+        var j = a
+        while j < e {
+            let m = *plan.c_list.get(j)?
+            let x = plan.comp_of.get_mut(m as usize)?
+            *x = u32.try_from(ci)?
+            j = j +% 1
+        }
+        oom(plan.done.push(false))?
+        oom(plan.queued.push(false))?
+        ci = ci +% 1
+    }
     Ok()
 }
 
-/// Summarises the components `c_start` / `c_list` (callees first, reverse
-/// topological order) of the program's functions (`wanted`) with checker `k`;
-/// `used`: the functions whose summary something reads (None: every one).
-fn summarize_components(
+/// Summarises component `ci` of `plan` with checker `k`, unless nothing would
+/// read its summary.
+fn summarize_at(
+    plan: &SummaryPlan,
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     k: &mut Fc,
-    used: ?[]bool,
-    wanted: []bool,
-    c_start: &List(u32),
-    c_list: &List(u32),
-    s_start: &List(u32),
-    s_list: &List(u32),
+    cache: &mut SetupCache,
+    ci: usize,
+) Abort!void {
+    let members = plan.members(ci)?
+    let first = *(members.get(0) ?? return Ok())
+    if not *(plan.wanted.get(first as usize) ?? return Ok()) { return Ok() }
+    // A function no summarised call reaches and no promise names: its
+    // summary would never be read (it keeps UNKNOWN_SUMMARY).
+    if not plan.all and members.len == 1 and not *(plan.used.get(first as usize) ?? return Ok()) {
+        return Ok()
+    }
+    let recursive = members.len > 1 or calls_itself(&plan.s_start, &plan.s_list, first)
+    summarize_component(c, ts, ds, members, recursive, &plan.s_start, &plan.s_list, k, cache)
+}
+
+/// Summarises every component not summarised yet, callees first.
+pub fn ensure_all(
+    plan: &mut SummaryPlan,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    k: &mut Fc,
+    cache: &mut SetupCache,
 ) Abort!void {
     var ci: usize = 0
-    while ci +% 1 < c_start.len() {
-        let a = *(c_start.get(ci) ?? break) as usize
-        let e = *(c_start.get(ci +% 1) ?? break) as usize
+    while ci < plan.done.len() {
+        let d = plan.done.get_mut(ci)?
+        let skip = *d
+        *d = true
+        if not skip { summarize_at(plan, c, ts, ds, k, cache, ci)? }
         ci = ci +% 1
-        let members = c_list.as_slice().slice(a, e)?
-        let first = *(members.get(0) ?? continue)
-        if not *(wanted.get(first as usize) ?? continue) { continue }
-        // A function no summarised call reaches and no promise names: its
-        // summary would never be read (it keeps UNKNOWN_SUMMARY).
-        if used is Some(u) {
-            if members.len == 1 and not *(u.get(first as usize) ?? continue) { continue }
+    }
+    Ok()
+}
+
+/// Summarises what the check of `fid` reads: its direct callees' components
+/// and theirs, callees first (the components' global order), and, `with_self`,
+/// `fid`'s own, so that its setup is in `cache` for its check.
+pub fn ensure_for(
+    plan: &mut SummaryPlan,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    k: &mut Fc,
+    cache: &mut SetupCache,
+    fid: cir.FnId,
+    with_self: bool,
+) Abort!void {
+    plan.stack.clear()
+    plan.marked.clear()
+    plan.pool.clear()
+    let _ = direct_callees(c, fid, &mut plan.pool)?
+    var i: usize = 0
+    while i < plan.pool.len() {
+        let g = *plan.pool.get(i)?
+        oom(plan.stack.push(g.raw()))?
+        i = i +% 1
+    }
+    if with_self { oom(plan.stack.push(fid.raw()))? }
+    while plan.stack.pop() is Some(f) {
+        let ci = *(plan.comp_of.get(f as usize) ?? continue)
+        if ci == NONE or *plan.done.get(ci as usize)? { continue }
+        let q = plan.queued.get_mut(ci as usize)?
+        if *q { continue }
+        *q = true
+        oom(plan.marked.push(ci))?
+        // A summarised component's callees are summarised (callees first).
+        let a = *plan.c_start.get(ci as usize)? as usize
+        let e = *plan.c_start.get((ci as usize) +% 1)? as usize
+        var j = a
+        while j < e {
+            let m = *plan.c_list.get(j)?
+            let sa = *plan.s_start.get(m as usize)? as usize
+            let se = *plan.s_start.get((m as usize) +% 1)? as usize
+            var x = sa
+            while x < se {
+                let g = *plan.s_list.get(x)?
+                oom(plan.stack.push(g))?
+                x = x +% 1
+            }
+            j = j +% 1
         }
-        let recursive = members.len > 1 or calls_itself(s_start, s_list, first)
-        summarize_component(c, ts, ds, members, recursive, s_start, s_list, k)?
+    }
+    plan.marked.sort_unstable()
+    i = 0
+    while i < plan.marked.len() {
+        let ci = *plan.marked.get(i)? as usize
+        i = i +% 1
+        let q = plan.queued.get_mut(ci)?
+        *q = false
+        let d = plan.done.get_mut(ci)?
+        *d = true
+        summarize_at(plan, c, ts, ds, k, cache, ci)?
+    }
+    Ok()
+}
+
+/// Summarises every function a `@noescape` promise names (and what those
+/// read): `check_promises` reads them before any check.
+pub fn ensure_promised(
+    plan: &mut SummaryPlan,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    k: &mut Fc,
+    cache: &mut SetupCache,
+) Abort!void {
+    var f: usize = 0
+    while f < plan.promised.len() {
+        let p = *plan.promised.get(f)?
+        if p { ensure_for(plan, c, ts, ds, k, cache, cir.FnId.try_from(f)?, true)? }
+        f = f +% 1
     }
     Ok()
 }
@@ -634,7 +814,7 @@ fn summarize_components(
 /// direct call (`Callee.Fn`) from another function of the program or a
 /// pre-check, and every
 /// function checked against a `@noescape` promise (its own, an interface
-/// member's in a function table, a promised `fn` type's).  Entry points,
+/// member's in a function table, a promised `fn` type's; also `promised[f]`).  Entry points,
 /// tests and functions only called through `dyn` views or `fn` values have
 /// no reader (measured on charmc's own check: D-1720 item 6).
 fn used_summaries(
@@ -645,8 +825,12 @@ fn used_summaries(
     s_start: &List(u32),
     s_list: &List(u32),
     used: &mut List(bool),
+    promised: &mut List(bool),
 ) Abort!void {
-    for _ in wanted { oom(used.push(false))? }
+    for _ in wanted {
+        oom(used.push(false))?
+        oom(promised.push(false))?
+    }
     var f: usize = 0
     while f < wanted.len {
         let a = *(s_start.get(f) ?? break) as usize
@@ -671,7 +855,7 @@ fn used_summaries(
     }
     var fid: u32 = 0
     for g in c.functions.as_slice() {
-        if g.noescape != 0 and used.get_mut(fid as usize) is Some(x) {
+        if g.noescape != 0 and promised.get_mut(fid as usize) is Some(x) {
             *x = true
         }
         fid = fid +% 1
@@ -682,7 +866,7 @@ fn used_summaries(
         var i: usize = 0
         while i < fns.len and i < names.len {
             if member_promise(ts, vt.iface, c.bytes(names[i])) != 0 and
-                used.get_mut(fns[i] as usize) is Some(x) {
+                promised.get_mut(fns[i] as usize) is Some(x) {
                 *x = true
             }
             i = i +% 1
@@ -690,10 +874,17 @@ fn used_summaries(
     }
     for k in c.consts.as_slice() {
         if k.value is cir.ConstValue.Fn(g) and fn_type_promise(ts, k.ty) != 0 {
-            if used.get_mut(g as usize) is Some(x) {
+            if promised.get_mut(g as usize) is Some(x) {
                 *x = true
             }
         }
+    }
+    var f: usize = 0
+    while f < used.len() {
+        let p = *promised.get(f)?
+        let u = used.get_mut(f)?
+        *u = *u or p
+        f = f +% 1
     }
     Ok()
 }

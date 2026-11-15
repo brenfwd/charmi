@@ -16,6 +16,8 @@
 import borrow
 import borrow.Loan
 import borrow.TypeMemos
+import borrow_fn.escape.SETUP_CACHE_MAX
+import borrow_fn.escape.SetupCache
 import borrow_fn.escape.holds_in
 import borrow_fn.escape.liveness
 import borrow_fn.escape.may_hold
@@ -34,8 +36,12 @@ import borrow_fn.returns.check_self_stores
 import borrow_fn.returns.collect_returned
 import borrow_fn.returns.fiber_receiver
 import borrow_fn.summaries.Kept
+import borrow_fn.summaries.SummaryPlan
 import borrow_fn.summaries.check_promises
-import borrow_fn.summaries.summarize_program
+import borrow_fn.summaries.ensure_all
+import borrow_fn.summaries.ensure_for
+import borrow_fn.summaries.ensure_promised
+import borrow_fn.summaries.plan_summaries
 import borrow_fn.threads.check_inst
 import borrow_fn.threads.check_term
 import borrow_fn.threads.check_thread_inflow
@@ -928,6 +934,26 @@ pub fn reserves(a: &cir.Assign) bool {
     }
 }
 
+/// T051: no borrow of a packed struct's field (a check run only).
+fn check_packed_refs(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = k.order[oi]
+        oi = oi +% 1
+        let b = block_of(k, c, bid)?
+        for inst in c.inst_list(&b) {
+            if inst is Inst.Assign(a) {
+                match a.value {
+                    Rvalue.Ref(r) => check_packed_ref(k, c, ts, ds, r.place, a.span)?,
+                    Rvalue.RawAddr(r) => check_packed_ref(k, c, ts, ds, r.place, a.span)?,
+                    _ => {},
+                }
+            }
+        }
+    }
+    Ok()
+}
+
 pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
     collect_local_refs(k, c)?
     for pid in c.params(&k.f) {
@@ -949,11 +975,6 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
         var i: u32 = 0
         for inst in c.inst_list(&b) {
             if inst is Inst.Assign(a) {
-                match a.value {
-                    Rvalue.Ref(r) => check_packed_ref(k, c, ts, ds, r.place, a.span)?,
-                    Rvalue.RawAddr(r) => check_packed_ref(k, c, ts, ds, r.place, a.span)?,
-                    _ => {},
-                }
                 if a.value is Rvalue.Ref(r) {
                     let two_phase = reserves(&a)
                     let origin = if two_phase { a.dest.local.raw() } else { NONE }
@@ -1070,11 +1091,14 @@ pub fn make_cfg(k: &mut Fc, c: &Cir) Abort!void {
     Ok()
 }
 
-fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
-    make_cfg(k, c)?
+/// The check of `k.f`; `reused`: its CFG, loans and liveness are the ones
+/// its summary run built (`SetupCache.take`).
+fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, reused: bool) Abort!void {
+    if not reused { make_cfg(k, c)? }
     linearity.check_terminators(c, ts, &k.f, k.order.as_slice())?
-    collect_loans(k, c, ts, ds)?
-    liveness(k, c)?
+    if not reused { collect_loans(k, c, ts, ds)? }
+    check_packed_refs(k, c, ts, ds)?
+    if not reused { liveness(k, c)? }
     may_hold(k, c, ts)?
     collect_returned(k, c, ts, ds)?
     let fiber_recv = fiber_receiver(k, c, ts)?
@@ -1170,6 +1194,23 @@ fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
     Ok()
 }
 
+/// Checks function `fid` with checker `k` (which owns the program's memos and
+/// summaries), restarted for it, and the setup its summary run left in `cache`.
+fn check_with_setup(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    cache: &mut SetupCache,
+) Abort!void {
+    let f = *c.func(fid)?
+    k.restart(fid, f)
+    ds.count(diagnostics.BORROW_CHECKS)
+    let reused = cache.take(k, ds)?
+    run(k, c, ts, ds, reused)
+}
+
 /// Checks function `fid` with the program's memos and escape summaries.
 pub fn check_function(
     c: &Cir,
@@ -1185,7 +1226,7 @@ pub fn check_function(
     let taken_sums = mem.replace(sums, List(Summary).init(alloc))
     var k = Fc.init(alloc, fid, f, taken, taken_sums)
     ds.count(diagnostics.BORROW_CHECKS)
-    let r = run(&mut k, c, ts, ds)
+    let r = run(&mut k, c, ts, ds, false)
     let (back, back_sums) = k.finish()
     let empty = mem.replace(memos, back)
     empty.deinit()
@@ -1444,6 +1485,11 @@ fn escapes_of(c: &Cir, ts: &mut Types, sums: []Summary, out: &mut List(FnEscape)
     Ok()
 }
 
+/// The checks are not cached (D-2010): since D-1720 a caller's check reads
+/// its callees' inferred escape summaries, which come from their bodies, and
+/// checkkey keys only callee headers, so a replayed record could hide an
+/// error after a callee's edit.  One checker `k` runs the summaries and the
+/// checks; it owns the memos and the summaries meanwhile.
 fn check_program_in(
     c: &Cir,
     ts: &mut Types,
@@ -1453,15 +1499,57 @@ fn check_program_in(
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
-    summarize_program(c, ts, ds, prog, all_summaries, memos, sums)?
-    check_promises(c, ts, ds, prog, memos, sums)?
+    let alloc = memos.alloc
+    // `restart` sets the checker's function before each use.
+    let no_fn = cir.FnId.try_from(0 as u32)?
+    let none = cir.new_function(diagnostics.EMPTY, diagnostics.EMPTY, types.VOID, None)
+    let taken = mem.replace(memos, TypeMemos.init(alloc))
+    let taken_sums = mem.replace(sums, List(Summary).init(alloc))
+    var k = Fc.init(alloc, no_fn, none, taken, taken_sums)
+    var plan = SummaryPlan.init(alloc, all_summaries)
+    var cache = SetupCache.init(alloc, SETUP_CACHE_MAX)
+    let r = check_program_with(c, ts, ds, prog, &mut k, &mut plan, &mut cache)
+    cache.deinit()
+    plan.deinit()
+    let (back, back_sums) = k.finish()
+    let empty = mem.replace(memos, back)
+    empty.deinit()
+    let empty_sums = mem.replace(sums, back_sums)
+    empty_sums.deinit()
+    r
+}
+
+/// The summary pass (D-1720), the promises, the pre-check functions (D-148),
+/// then every function.  Each check is preceded by the summaries it reads
+/// (`ensure_for`), its own included, so it takes its setup from `cache`
+/// (perf-cs9); the language server's hover (`plan.all`) has every summary
+/// first, and what no check read is summarised at the end, so the summaries
+/// are the same either way.
+fn check_program_with(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    k: &mut Fc,
+    plan: &mut SummaryPlan,
+    cache: &mut SetupCache,
+) Abort!void {
+    plan_summaries(plan, c, ts, prog, &mut k.sums)?
+    for fid in c.fn_list(prog.functions) { cache.set_pending(fid, true)? }
+    if plan.all {
+        ensure_all(plan, c, ts, ds, k, cache)?
+    } else {
+        ensure_promised(plan, c, ts, ds, k, cache)?
+    }
+    check_promises(c, ts, ds, prog, &mut k.memos, &mut k.sums)?
     var i: u32 = 0
     while i < prog.prechecks.len {
         let fid = *c.fn_list(prog.prechecks).get(i as usize)?
+        ensure_for(plan, c, ts, ds, k, cache, fid, false)?
         let first = ds.len()
         ds.suspend_limit()
         ds.precheck_step(true)
-        let r = check_cached(c, ts, ds, fid, memos, sums)
+        let r = check_with_setup(k, c, ts, ds, fid, cache)
         ds.precheck_step(false)
         let f = *c.func(fid)?
         precheck_errors(c, ds, first, &f)?
@@ -1473,14 +1561,15 @@ fn check_program_in(
     i = 0
     while i < prog.functions.len {
         let fid = *c.fn_list(prog.functions).get(i as usize)?
+        ensure_for(plan, c, ts, ds, k, cache, fid, true)?
         let first = ds.len()
-        check_cached(c, ts, ds, fid, memos, sums)?
+        check_with_setup(k, c, ts, ds, fid, cache)?
         let f = *c.func(fid)?
         note_stored_reference(c, ts, ds, &f, first)?
         if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }
         i = i +% 1
     }
-    Ok()
+    ensure_all(plan, c, ts, ds, k, cache)
 }
 
 test "may-hold state pairs" {
