@@ -75,7 +75,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 - **#12 (niche `distinct` ids & `Arena(T, Id)`):** **Done in 11l (D-1710..D-1719);** `charmc/src/ids.charmi` migrated, `List`-backed call-site migration open in item 6.
 - **#13 (`pub mut` fields):** **Done in 11j (D-1690..D-1699).** `accessor fn` / `ck.ds()` `125 / 1,170 -> 0 / 0` (-100%).
 - **#15d, std #1, std #2, std #4, std #8 (std helpers, `with_lock`, `std.ascii`, `List.find`/`position`, `X.init`):** **Done in 11r (D-1770..D-1779).**
-- **std #5 (`std.cli`):** **Done in 11u (D-1800..D-1812);** 11u findings `(a)`–`(k)` remain below.
+- **std #5 (`std.cli`):** **Done in 11u (D-1800..D-1812);** 11u findings `(a)`–`(k)`: see below.
 - **std #7 (`std.wire`):** **Done in 11q (D-1760..D-1769).**
 - **std #9, #10, #11, #12 (composite map keys, `sort_by_key`/`sort_by_ctx`, `meta.tag_name`, `fmt` to `List(u8)` + widths):** **Done in 11s (D-1780..D-1785).** `packed-key` `87 -> 44`, `name-arm` `260 -> 132`.
 - **Additional Phase 11 slices:** `11k` `distinct` numerics (`D-1700..D-1709`), `11w` `Str`/printing (`D-1820..D-1829`), `11x` closures/inference (`D-1830..D-1833`), `11y` `std.pipe` (`D-1840..D-1849`), `11z` network demos (`D-1850..D-1859`), `11aa` LSP quick fixes & generated `deinit` (`D-1860..D-1869`), `11ab` codegen builder (`D-1880..D-1889`), and `11v` Rust mapping in `docs/getting-started.md`, `idioms.md` cleanup, & re-study (`D-1813..D-1815`).
@@ -83,7 +83,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 *(Original `11a` / `11u` / `11f` detailed review notes preserved below where open items remain.)*
 
 - 11f reviews (2026-11-10): (a)-(f) done in errlift (D-2770..D-2774).  (g), (h) done in errlift2 (D-2776, D-2777).  Open from errlift ergonomics review: T001 for a multi-payload / payload-free constructor where a `fn(u32)` is expected has no help naming the arity; W008 does not cover a bare payload-free `E.A` statement; the L001 of `build` with a linear field without `deinit` could say to add one.
-- 11u reviews (2026-11-11), open: (a) bare `bool` annotation fields (`@arg(positional)`); (b) reflective enum variant constructor; (c) untyped integer in tuple `T004` help; (d) comptime `cli` default validation; (e) std `@compile_error` call-site primary span (`D-1807`); (f) shell-quoting program names in `write_completions`/`write_man`; (g) `W003` instantiation notes; (h) overflowing duration diagnostic; (i) `µs` unit alias; (j) enum variant `.doc` rows; (k) `--no-x` / nested subcommand completions (`D-1810`).
+- 11u reviews (2026-11-11): (a) (c) (d) (f) (g) (h) (i) (k) done in std-cli (D-3070..D-3075); (j) `v.doc` done (D-3073), std.cli's variant-doc rows wait for phase B (`std-cli-phaseb`); open: (b) reflective enum variant constructor (errlift); (e) std `@compile_error` call-site primary span (userspan).
 
 
 ### Found by the 11c reviews (2026-11-10)

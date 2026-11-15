@@ -18,6 +18,7 @@ const Config = struct {
     @cli.arg(short = 'p', default = "80", env = "PORT") pub port: u16,
     @cli.arg("Directory", positional = true) pub web_root: []u8,
     @cli.arg(long = "dry-run") pub dry: bool,
+    @cli.arg("Output", positional) pub out_file: []u8,
     pub plain_field: bool,
 }
 
@@ -55,6 +56,10 @@ class CliTest(unittest.TestCase):
     def test_positional_and_long(self):
         self.assertIn("command line (`std.cli`): `<web-root>`", self.hover("web_root: []u8"))
         self.assertIn("command line (`std.cli`): `--dry-run`", self.hover("dry: bool"))
+
+    def test_bare_flag(self):
+        # a bare name among the arguments is a `bool` field set to true (D-3074)
+        self.assertIn("command line (`std.cli`): `<out-file>`", self.hover("out_file: []u8"))
 
     def test_no_annotation(self):
         self.assertNotIn("command line", self.hover("plain_field: bool"))
