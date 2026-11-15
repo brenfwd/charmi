@@ -1,0 +1,67 @@
+# 53. TLS
+
+`std.tls` is a TLS client over a `TcpStream` (OpenSSL's libssl).  `tls.connect(tcp, name)` sends the name (SNI),
+makes the handshake and verifies the certificate against the system's trusted roots and the name; there is no switch
+to turn verification off.  The result is a `TlsStream`, a reader and writer like the socket it wraps.
+
+```charmi
+import std.io
+import std.mem
+import std.net.TcpListener
+import std.net.TcpStream
+import std.tls
+
+// An HTTPS request: `charmi run 53-tls.charmi -- example.com`.
+fn fetch(env: &Env, host: []u8) !void {
+    var conn = tls.dial(env.net(), host, 443)?  // resolve, connect, handshake, verify
+    defer conn.close()
+    io.print(&mut conn, "HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", host)?
+    var buf: [256]u8 = [0u8] ** 256
+    let n = conn.read(&mut buf)?
+    var line = buf.slice(0, n) ?? ""
+    if mem.index_of(u8, line, b'\r') is Some(end) { line = line.slice(0, end) ?? line }
+    var out = env.stdout()
+    io.println(&mut out, "{}", line)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let net = env.net()
+    if env.args().get(1) is Some(host) { return fetch(&env, host) }
+
+    // Without the network: a local server that does not speak TLS.
+    var listener = TcpListener.bind(net, "127.0.0.1:0")?
+    defer listener.close()
+    let tcp = TcpStream.connect(net, listener.local_addr()?)?
+    defer tcp.close()  // runs only if a `?` leaves before `tls.connect` takes it
+    var server = listener.accept()?
+    defer server.close()
+    server.write_all("HTTP/1.0 400 Bad Request\r\n\r\n")?
+
+    match tls.connect(tcp, "localhost") {  // the stream is consumed; closed on failure
+        Ok(conn) => conn.close(),
+        Err(.CertificateInvalid(code)) => io.println(&mut out, "untrusted certificate ({})", code)?,
+        Err(.HostnameMismatch) => io.println(&mut out, "certificate for another host")?,
+        Err(.HandshakeFailed(_)) => io.println(&mut out, "handshake failed: not a TLS server")?,
+        Err(e) => return Err(e),
+    }
+    Ok()
+}
+```
+
+```console
+$ charmi run 53-tls.charmi
+handshake failed: not a TLS server
+```
+
+- `tls.dial(net, host, port)` resolves, connects and makes the handshake; `tls.connect(tcp, name)` wraps a stream
+  you connected.  Both consume the `TcpStream` (closed on failure); `close()` sends the TLS close_notify.
+- Failures are `TlsError` values: `CertificateInvalid(code)` (an untrusted, expired or malformed chain, by the
+  `openssl verify` number), `HostnameMismatch`, `HandshakeFailed(code)`, `Io(e)`; `?` lifts an `IoError`.
+- A private CA: `var cfg = Config.with_roots_pem(pem)?` trusts only those roots, `cfg.add_roots_pem(pem)?` adds to
+  the system's; `cfg.connect(tcp, name)` and `cfg.dial(net, host, port)` use it.  A `Config` is linear (`deinit`).
+- `read` returns 0 only at the peer's close_notify; a connection cut without one is `Err(IoError.EndOfStream)`.
+
+Previous: [Workspaces](52-workspaces.md) | [Index](README.md)

@@ -990,6 +990,7 @@ extern "c" {
 | `std.target` | the build target at compile time: `arch` (`TargetArch`), `os` (`TargetOs`), `cpu`, `has_feature(name)` (3.6), `is_x86_64()` / `is_aarch64()` / `is_wasm32()`, `is_linux()` / `is_macos()` / `is_windows()` / `is_wasi()`, `is_static()` (8.3), `macos_min` |
 | `std.hint` | `likely`, `unlikely`, `prefetch`; `assume` and `unreachable` (unsafe) (3.6) |
 | `std.crypto` | AES-128-CFB8, AES-256-GCM (AEAD), ChaCha20-Poly1305, RSA (1024 to 4096 bits) through OpenSSL's libcrypto (also in `--static` builds, 8.3): RSASSA-PSS and PKCS#1 v1.5 signatures over SHA-256 (`sign_pss_sha256` / `verify_pss_sha256`, a failed check is `Err(BadSignature)`), OAEP-SHA-256 and legacy PKCS#1 v1.5 encryption, keys from `generate`, PEM or DER (decisions D-3120..D-3123); secure random, constant-time comparison |
+| `std.tls` | a TLS client over OpenSSL's libssl: `tls.connect(tcp, name)` (consumes a `TcpStream`) and `tls.dial(net, host, port)` give a linear `TlsStream` (`io.Reader` / `io.Writer`, `close` sends close_notify); SNI, TLS 1.2 or later, the certificate always verified against the system roots and the name; a linear `Config` trusts other roots (`with_roots_pem`, `add_roots_pem`); failures are `TlsError` (`CertificateInvalid(code)`, `HostnameMismatch`, `HandshakeFailed(code)`, `Io`) (decision tls-client) |
 | `std.compress` | zlib inflate/deflate (pure Charmi or FFI to zlib) |
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
