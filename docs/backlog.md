@@ -560,3 +560,16 @@ package (and kept across requests), so references cost one package analysis, not
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
+
+## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
+
+- **Interface method macros** (lane `method-macros-b`, M): a method macro as a default method of `io.Writer`, so
+  `w.println("x = {}", x)` / `w.print(..)` work on `List(u8)`, `dyn Writer` and user writers; then a codemod of
+  the 553 `io.println(&mut x, ..)` and the `fmt(..).write_to(w)` sites.
+- **A fixed `Ast` parameter given a plain expression** (`l.expect_eq(1)` for `comptime want: Ast(.Expr)`) is a bare
+  T001 `expected Ast(.Expr), found integer constant`; add a help `pass code as a brace argument: expect_eq({ 1 })`
+  (S; the coercion of a code argument in `calls.check_args`).
+- **`out.println(\\multi {}` / `\\line)`**: a multi-line `\\` string is not taken for a format (`io.line_call` tests
+  the first character for `"`); read the literal's kind through `as_lit()` once `meta` exposes it (S).
+- **Default arguments** (lane `default-args`, M): D-3061's design (parser `Param.default`, `check_args` filling the
+  suffix from the field-default evaluator, formatter, signature help, by-example 04-functions).
