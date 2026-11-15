@@ -1,0 +1,328 @@
+// sema/unit_symbols: the unit type `f64 in m/s` (decision si-unit-symbols).
+// The SI symbols after `in` name std.units' units (`m` is `std.units.Meters`);
+// `*`, `/`, `1 / U` and `^n` build the product as in `Meters / Seconds`, so
+// `f64 in m/s` and `Meters / Seconds` are one type.  The symbols are not
+// names: they exist only after `in`, and no `m` or `s` is declared anywhere.
+// Diagnostics in the module that writes the spelling print it as written.
+
+import ast
+import ast.Kind
+import ast.NodeId
+import ast.Op
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import features
+import ids.TypeId
+import resolve
+import sema.core
+import sema.distinct
+import sema.state
+import sema.state.Checker
+import sema.type_eval
+import std.collections.List
+import types
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+/// The highest power `^n` writes (`m^3`, `s^-2`): a unit's factor stores at
+/// most 2^20 (D-3021), but a power past this is a typo.
+const MAX_WRITTEN_POW: u64 = 64
+
+/// The SI symbols: (symbol, the std.units unit over `f64`, the one over `i64`
+/// or "").  Prefixes are the scaled units std.units declares (`km`, `ms`).
+const SI_SYMBOLS: [_]([]u8, []u8, []u8) = [
+    ("s", "Seconds", ""),
+    ("m", "Meters", ""),
+    ("kg", "Kilograms", ""),
+    ("A", "Amperes", ""),
+    ("K", "Kelvins", ""),
+    ("mol", "Moles", ""),
+    ("cd", "Candelas", ""),
+    ("ns", "Nanoseconds", "Nanos"),
+    ("us", "Microseconds", "Micros"),
+    ("ms", "Milliseconds", "Millis"),
+    ("min", "Minutes", ""),
+    ("h", "Hours", ""),
+    ("d", "Days", ""),
+    ("mm", "Millimeters", ""),
+    ("cm", "Centimeters", ""),
+    ("km", "Kilometers", ""),
+    ("ft", "Feet", ""),
+    ("mi", "Miles", ""),
+    ("g", "Grams", ""),
+    ("mg", "Milligrams", ""),
+    ("L", "Liters", ""),
+    ("N", "Newtons", ""),
+    ("J", "Joules", ""),
+    ("W", "Watts", ""),
+    ("Pa", "Pascals", ""),
+    ("Hz", "Hertz", ""),
+    ("C", "Coulombs", ""),
+    ("V", "Volts", ""),
+]
+
+/// The SI symbols, for the language server's completion after `in`:
+/// (symbol, the std.units unit over `f64`).
+pub fn symbols(i: usize) ?([]u8, []u8) {
+    if i >= SI_SYMBOLS.len { return None }
+    let (s, unit, _) = SI_SYMBOLS[i]
+    Some((s, unit))
+}
+
+/// The type `T in U` names: `base` (already evaluated) in the unit `u.unit`.
+pub fn eval_unit_type(ck: &mut Checker, base: TypeId, u: ast.UnitType, span: Span) Abort!TypeId {
+    let t = unit_of_expr(ck, base, u.unit)?
+    if core.is_err(t) { return Ok(t) }
+    var written = List(u8).init(ck.alloc)
+    defer written.deinit()
+    ast.write_unit_type(&ck.ast, u, &mut written)?
+    if t == base {
+        state.say(ck, "the unit of `")?
+        state.say(ck, written.as_slice())?
+        state.say(ck, "` cancels")?
+        let msg = state.take(ck)?
+        state.say(ck, "a number with no unit is `")?
+        state.say_ty(ck, base)?
+        state.say(ck, "`")?
+        let help = state.take(ck)?
+        return err_help(ck, "T015", msg, span, "no unit is left", help)
+    }
+    // `f64 in m/s` prints as written in this module (decision si-unit-symbols).
+    var name = List(u8).init(ck.alloc)
+    defer name.deinit()
+    oom(name.extend_from_slice(state.module_text(ck, ck.v.module)))?
+    oom(name.push(b'.'))?
+    oom(name.extend_from_slice(written.as_slice()))?
+    ck.ts.name_unit_written(t, name.as_slice())?
+    Ok(t)
+}
+
+/// The unit an expression after `in` names, over `base`.
+@recursive(max_depth = 272)
+fn unit_of_expr(ck: &mut Checker, base: TypeId, e: NodeId) Abort!TypeId {
+    let n = *(ck.ast.get(e) ?? return Err(Abort.Internal))
+    let sp = n.span
+    match n.kind {
+        Kind.Name(x) => {
+            var sym = List(u8).init(ck.alloc)
+            defer sym.deinit()
+            oom(sym.extend_from_slice(ck.ast.name(x.ident)))?
+            symbol_unit(ck, base, sym.as_slice(), sp)
+        },
+        Kind.Paren(x) => unit_of_expr(ck, base, x.inner),
+        Kind.Binary(b) => {
+            if b.op == Op.BitXor { return power(ck, base, b, sp) }
+            // `1/s`: per second.
+            let l = if int_value(&ck.ast, b.lhs) == Some(1) and b.op == Op.Div {
+                base
+            } else {
+                unit_of_expr(ck, base, b.lhs)?
+            }
+            if core.is_err(l) { return Ok(l) }
+            let r = unit_of_expr(ck, base, b.rhs)?
+            if core.is_err(r) { return Ok(r) }
+            distinct.unit_of(ck, base, l, r, b.op == Op.Div, sp)
+        },
+        _ => {
+            let msg = state.txt(ck, "a unit after `in` has no number but the `1` of `1/s`")?
+            let help = state.txt(
+                ck,
+                "a multiple of a unit is a unit with a scale: `const Kilometers = distinct(.additive, .scale = Meters * 1000) f64` (decisions D-3110)",
+            )?
+            err_help(ck, "T015", msg, sp, "a number in a unit", help)
+        },
+    }
+}
+
+/// `U^n`, `U^-n`: `n` factors of `U` (`s^-1` is `1/s`).
+fn power(ck: &mut Checker, base: TypeId, b: ast.Binary, sp: Span) Abort!TypeId {
+    let u = unit_of_expr(ck, base, b.lhs)?
+    if core.is_err(u) { return Ok(u) }
+    var negative = false
+    var digits = b.rhs
+    if ck.ast.get(b.rhs) is Some(n) and n.kind is Kind.Unary(x) {
+        negative = true
+        digits = x.operand
+    }
+    let n = int_value(&ck.ast, digits) ?? 0
+    if n == 0 or n > MAX_WRITTEN_POW {
+        let msg = state.txt(
+            ck,
+            "a power of a unit is a whole number from 1 to 64, or its negative",
+        )?
+        let help = state.txt(ck, "write `m^2`, `s^-1`; a unit to the power 0 is no unit")?
+        return err_help(
+            ck,
+            "T015",
+            msg,
+            type_eval.node_span(&ck.ast, b.rhs),
+            "not a power of a unit",
+            help,
+        )
+    }
+    var acc = base
+    var i: u64 = 0
+    while i < n {
+        acc = distinct.unit_of(ck, base, acc, u, negative, sp)?
+        if core.is_err(acc) { return Ok(acc) }
+        i += 1
+    }
+    Ok(acc)
+}
+
+/// The value of the integer literal `e` (no suffix), if it is one.
+fn int_value(a: &ast.Ast, e: NodeId) ?u64 {
+    let n = a.get(e) ?? return None
+    let x = match n.kind {
+        Kind.IntLit(x) => x,
+        _ => return None,
+    }
+    if x.suffix.is_some() { return None }
+    var v: u64 = 0
+    for c in a.bytes(x.value.digits) {
+        if c < b'0' or c > b'9' { return None }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?
+    }
+    Some(v)
+}
+
+/// The std.units unit the symbol `sym` names over `base`.
+fn symbol_unit(ck: &mut Checker, base: TypeId, sym: []u8, sp: Span) Abort!TypeId {
+    let is_i64 = types.primitive("i64") == Some(base)
+    for row in SI_SYMBOLS {
+        let (s, over_f64, over_i64) = row
+        if s != sym { continue }
+        let name = if is_i64 and over_i64.len > 0 { over_i64 } else { over_f64 }
+        let t = std_unit(ck, name, sp)?
+        if core.is_err(t) { return Ok(t) }
+        let ub = (ck.ts.distinct_of(t) ?? return Err(Abort.Internal)).base
+        if ub != base { return wrong_base(ck, base, sym, name, ub, sp) }
+        ck.ts.note_unit_symbol(t, sym)?
+        return Ok(t)
+    }
+    unknown_symbol(ck, sym, sp)
+}
+
+/// `std.units.<name>` as a type.
+fn std_unit(ck: &mut Checker, name: []u8, sp: Span) Abort!TypeId {
+    let found = match resolve.by_module_path(&ck.res, resolve.UNITS_MODULE) {
+        Some(mid) => ck.res.lookup(mid, name),
+        None => None,
+    }
+    match found {
+        Some(sym) => {
+            let t = state.txt(ck, name)?
+            type_eval.symbol_type(ck, sym, sp, t)
+        },
+        None => {
+            state.say(ck, "the unit `std.units.")?
+            state.say(ck, name)?
+            state.say(ck, "` is not available")?
+            let msg = state.take(ck)?
+            let help = state.txt(ck, "the SI symbols need the standard library's `std.units`")?
+            err_help(ck, "N001", msg, sp, "not found", help)
+        },
+    }
+}
+
+// `f32 in m`, `i64 in s` (T057): std.units declares the unit over another base.
+fn wrong_base(
+    ck: &mut Checker,
+    base: TypeId,
+    sym: []u8,
+    unit: []u8,
+    ub: TypeId,
+    sp: Span,
+) Abort!TypeId {
+    state.say(ck, "the unit `")?
+    state.say(ck, sym)?
+    state.say(ck, "` (`std.units.")?
+    state.say(ck, unit)?
+    state.say(ck, "`) is over `")?
+    state.say_ty(ck, ub)?
+    state.say(ck, "`, not `")?
+    state.say_ty(ck, base)?
+    state.say(ck, "`")?
+    let msg = state.take(ck)?
+    if types.is_integer(&ck.ts, base) {
+        state.say(
+            ck,
+            "std.units' whole-number units are `ns`, `us` and `ms` over `i64`: write `i64 in ms` for whole milliseconds, or `",
+        )?
+        state.say_ty(ck, ub)?
+        state.say(ck, " in ")?
+        state.say(ck, sym)?
+        state.say(ck, "` (decisions si-unit-symbols)")?
+    } else {
+        state.say(ck, "write `")?
+        state.say_ty(ck, ub)?
+        state.say(ck, " in ")?
+        state.say(ck, sym)?
+        state.say(ck, "`, or declare a unit over `")?
+        state.say_ty(ck, base)?
+        state.say(ck, "`: `distinct(.additive) ")?
+        state.say_ty(ck, base)?
+        state.say(ck, "` (decisions si-unit-symbols)")?
+    }
+    let help = state.take(ck)?
+    err_help(ck, "T057", msg, sp, "a unit over another base type", help)
+}
+
+// N001 for a symbol that is not one of `SI_SYMBOLS`, with the nearest one, or
+// the symbol of a unit spelled by its name (`f64 in Meters`).
+fn unknown_symbol(ck: &mut Checker, sym: []u8, sp: Span) Abort!TypeId {
+    state.say(ck, "unknown unit symbol `")?
+    state.say(ck, sym)?
+    state.say(ck, "`")?
+    let msg = state.take(ck)?
+    var names = List(u8).init(ck.alloc)
+    defer names.deinit()
+    var by_name: ?[]u8 = None
+    for row in SI_SYMBOLS {
+        let (s, over_f64, over_i64) = row
+        if names.len() > 0 { oom(names.push(b','))? }
+        oom(names.extend_from_slice(s))?
+        if sym == over_f64 or sym == over_i64 { by_name = Some(s) }
+    }
+    if by_name is Some(s) {
+        state.say(ck, "after `in` write the SI symbol `")?
+        state.say(ck, s)?
+        state.say(ck, "`, or the type `")?
+        state.say(ck, sym)?
+        state.say(ck, "` without `in`")?
+    } else {
+        if features.closest(ck.alloc, names.as_slice(), sym)? is Some(c) {
+            state.say(ck, "did you mean `")?
+            state.say(ck, c)?
+            state.say(ck, "`?  ")?
+        }
+        state.say(ck, "the SI symbols are ")?
+        var first = true
+        for row in SI_SYMBOLS {
+            let (s, _, _) = row
+            if not first { state.say(ck, ", ")? }
+            first = false
+            state.say(ck, s)?
+        }
+        state.say(ck, " (decisions si-unit-symbols)")?
+    }
+    let help = state.take(ck)?
+    err_help(ck, "N001", msg, sp, "not an SI symbol", help)
+}
+
+fn err_help(
+    ck: &mut Checker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: []u8,
+    help: Text,
+) Abort!TypeId {
+    let l = state.txt(ck, label)?
+    let _ = ck.ds.error_full(code, msg, Some(sp), l, NO_LABELS[..], NO_NOTES[..], Some(help))?
+    Ok(core.ERR)
+}

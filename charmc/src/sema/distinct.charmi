@@ -261,8 +261,7 @@ pub fn unit_of(
     say(ck, "` is out of range")?
     let m = take(ck)?
     let lb = label(ck, "unit exponent out of range")?
-    say(ck, "a factor of a unit has a power of at most ")?
-    say(ck, "2^20 (decisions D-3021)")?
+    say(ck, "a factor of a unit has a power of at most 2^20 (decisions D-3021)")?
     let help = take(ck)?
     error_at(ck, "T015", m, sp, lb, &[], &[], Some(help))?
     Ok(core.ERR)
@@ -520,6 +519,17 @@ fn scale_root(ck: &Checker, t: TypeId) TypeId {
 fn say_unrelated(ck: &mut Checker, src: TypeId, target: TypeId, convert: bool) Abort!void {
     let sr = scale_root(ck, src)
     let tr = scale_root(ck, target)
+    if sr == src and
+        tr == target and
+        ck.ts.symbol_of(src).is_some() and
+        ck.ts.symbol_of(target).is_some() {
+        // Two SI units that are no multiples (`f64 in m`, `f64 in s`): different quantities.
+        say(ck, "`")?
+        say_ty(ck, src)?
+        say(ck, "` and `")?
+        say_ty(ck, target)?
+        return say(ck, "` are different quantities: check the formula (decisions si-unit-symbols)")
+    }
     if sr == src and tr == target {
         say(ck, "`")?
         say_ty(ck, src)?
@@ -926,7 +936,7 @@ fn to_target(
     let asp = variants.node_span(ck, a0)
     let td = ck.ts.distinct_of(target)
     if td.is_none() or not ck.ts.is_unit(target) {
-        to_not_unit(ck, target, asp)?
+        to_not_unit(ck, target, asp, name)?
         return Ok(None)
     }
     let ratio = match ck.ts.unit_ratio(st, target)? {
@@ -969,11 +979,12 @@ fn exact_to(
 }
 
 // The conversions that say how to lose precision (decision unit-rounding-conversions).
-const ToMode = enum { Round, Floor, Checked }
+const ToMode = enum { Round, Floor, Ceil, Checked }
 
 fn to_mode(ck: &mut Checker, name: Text) ?ToMode {
     if methods.text_is(ck, name, "to_round") { return Some(ToMode.Round) }
     if methods.text_is(ck, name, "to_floor") { return Some(ToMode.Floor) }
+    if methods.text_is(ck, name, "to_ceil") { return Some(ToMode.Ceil) }
     if methods.text_is(ck, name, "checked_to") { return Some(ToMode.Checked) }
     None
 }
@@ -982,6 +993,7 @@ fn mode_name(mode: ToMode) []u8 {
     match mode {
         ToMode.Round => "to_round",
         ToMode.Floor => "to_floor",
+        ToMode.Ceil => "to_ceil",
         ToMode.Checked => "checked_to",
     }
 }
@@ -992,9 +1004,9 @@ fn mode_name(mode: ToMode) []u8 {
 const WIDE_SOURCE_BITS: u32 = 64
 const MAX_WIDE_PART: u128 = 4611686018427387904  // 2^62
 
-/// `x.to_round(U)`, `x.to_floor(U)`, `x.checked_to(U)` (decision unit-rounding-conversions): `x` in `U`
-/// rounded to the nearest whole `U` (ties away from zero, as `float.round`),
-/// down to one, or None unless exact.  Into an integer unit the result is
+/// `x.to_round(U)`, `x.to_floor(U)`, `x.to_ceil(U)`, `x.checked_to(U)` (decision
+/// unit-rounding-conversions): `x` in `U` rounded to the nearest whole `U` (ties away from
+/// zero, as `float.round`), down or up to one, or None unless exact.  Into an integer unit the result is
 /// `?U` when a value may not fit (`checked_to` always), else `U`.
 fn check_to_mode(
     ck: &mut Checker,
@@ -1065,9 +1077,14 @@ fn check_to_mode(
     coerce.mk_block_of(ck, coerce.hty(ck, body), sp, &[bind], body)
 }
 
-// `float.round(v)` or `float.floor(v)` over the float type `ft`.
+// `float.round(v)`, `float.floor(v)` or `float.ceil(v)` over the float type `ft`.
 fn float_whole(ck: &mut Checker, ft: TypeId, mode: ToMode, v: ExprId, sp: Span) Abort!ExprId {
-    let name = state.txt(ck, if mode == ToMode.Floor { "float.floor" } else { "float.round" })?
+    let intrinsic = match mode {
+        ToMode.Floor => "float.floor",
+        ToMode.Ceil => "float.ceil",
+        _ => "float.round",
+    }
+    let name = state.txt(ck, intrinsic)?
     let args = ck.hir.expr_run(&[v])?
     ck.hir.add_expr(ft, sp, HExprKind.IntrinsicCall(hir.HIntrinsicCall {
         name: name,
@@ -1105,8 +1122,9 @@ fn scaled_up(m: u128, r: types.Ratio) ?u128 {
     if p % r.den == 0 { Some(q) } else { q.checked_add(1) }
 }
 
-// `(if w >= 0 { w + k } else { w - k }) / den` over `i128`, with `k` 0 and
-// `den - 1` for floor (`w` negative only), `den / 2` both ways for round.
+// `(if w >= 0 { w + up } else { w - down }) / den` over `i128` (`/` truncates
+// toward zero): `up` 0 and `down` `den - 1` for floor, the reverse for ceil,
+// `den / 2` both ways for round.
 fn rounded_quotient(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -1116,8 +1134,11 @@ fn rounded_quotient(
     sp: Span,
 ) Abort!ExprId {
     let half = den / 2
-    let up: u128 = if mode == ToMode.Floor { 0 } else { half }
-    let down: u128 = if mode == ToMode.Floor { den.saturating_sub(1) } else { half }
+    let (up, down): (u128, u128) = match mode {
+        ToMode.Floor => (0, den.saturating_sub(1)),
+        ToMode.Ceil => (den.saturating_sub(1), 0),
+        _ => (half, half),
+    }
     let r0 = trycoalesce.mk_local_ref(ck, types.I128, sp, w)?
     let zero = casts.mk_int(ck, types.I128, sp, 0)?
     let cond = ops.binary_op(ck, bc, Op.Ge, r0, zero, sp, sp, None)?
@@ -1262,16 +1283,20 @@ fn int_widens(ck: &Checker, s: TypeId, t: TypeId) bool {
     tsigned and tbits > sbits
 }
 
-fn to_not_unit(ck: &mut Checker, t: TypeId, sp: Span) Abort!ExprId {
-    say(ck, "`to` converts to a unit of measure, found `")?
+fn to_not_unit(ck: &mut Checker, t: TypeId, sp: Span, method: []u8) Abort!ExprId {
+    say(ck, "`")?
+    say(ck, method)?
+    say(ck, "` converts to a unit of measure, found `")?
     say_ty(ck, t)?
     say(ck, "`")?
     let m = take(ck)?
     let lb = label(ck, "not a unit")?
-    let help = label(
-        ck,
-        "for the base value write `x.raw()`; `x.to(U)` takes a unit, e.g. `x.to(Seconds)` (decisions D-3110)",
-    )?
+    say(ck, "for the base value write `x.raw()`; `x.")?
+    say(ck, method)?
+    say(ck, "(U)` takes a unit, e.g. `x.")?
+    say(ck, method)?
+    say(ck, "(Seconds)` (decisions D-3110)")?
+    let help = take(ck)?
     error_at(ck, "T001", m, sp, lb, &[], &[], Some(help))?
     expr.err_expr(ck, sp)
 }
@@ -1388,10 +1413,11 @@ fn say_explicit(ck: &mut Checker, src: TypeId, target: TypeId, r: types.Ratio) A
     } else {
         ("to_floor", "to_round")
     }
+    // Both rounding methods give the same type: the second keeps the `?`.
     say_mode_call(ck, first, target, opt)?
-    say(ck, " (or `")?
-    say(ck, second)?
-    say(ck, "`)")
+    say(ck, " (or ")?
+    say_mode_call(ck, second, target, opt)?
+    say(ck, ")")
 }
 
 // "`x.to_floor(Millis)`", with a `?` when the result is an option.

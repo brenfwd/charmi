@@ -395,19 +395,22 @@ class BuildTests(unittest.TestCase):
             self.assertIn("1 passed; 1 failed", out)
 
     def test_threads_reached_are_d005_at_the_call(self):
-        # D005 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK:
-        # `check` runs the call graph.
+        # D005 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK: the
+        # call graph runs before code generation.  `build` frees the syntax trees the module spans live in before
+        # the call graph (D-1964), which once made it miss every D005 and fail at link time instead.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(THREADS_REACHED)
-            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
-            out = r.stdout + r.stderr
-            self.assertNotEqual(r.returncode, 0, out)
-            self.assertIn("D005", out)
-            self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
-            self.assertIn("t.charmi:3:20:", out)
-            self.assertEqual(out.count("D005"), 1, out)
+            for args in (["check"], ["build", "-o", os.path.join(tmp, "t.wasm")]):
+                with self.subTest(command=args[0]):
+                    r = charmc(args[:1] + [src, "--target", TRIPLE, "--error-format=short"] + args[1:], cwd=tmp)
+                    out = r.stdout + r.stderr
+                    self.assertNotEqual(r.returncode, 0, out)
+                    self.assertIn("D005", out)
+                    self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+                    self.assertIn("t.charmi:3:20:", out)
+                    self.assertEqual(out.count("D005"), 1, out)
 
     def test_threads_reached_are_d005_in_a_build_too(self):
         # A build frees the syntax trees before the call graph's check: the D005 must survive that (it did not,
@@ -709,7 +712,11 @@ class SeedTests(unittest.TestCase):
 # tools/wasm_seed.py's larger `--main-stack`, so a regrowth fails here first and the seed keeps its margin.  The
 # bound was 584 MiB on 8e1586f2, 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
 # in one component, each counted at its own max_depth) and 298 MiB after D-3294 (the checker's tree recursions share a
-# counted nesting limit of 1024 instead of declaring 4096 each).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
+# counted nesting limit of 1024 instead of declaring 4096 each).  It regrew to 318 MiB on ee6c2003 (comptime-meta-4's
+# `comptime match` path put a 4 KiB piece, `check_match` -> `untaken.check_comptime_match` -> `no_type_arm` ->
+# `eval_type`, under `sema.matching.check_match`'s 4096) and is 302 MiB once `check_match`, `check_arm_body`,
+# `control.check_if_branches` and `control.check_else`, which recurse only under nesting-counted callers, declare 1024
+# (docs/decisions/unassigned/wasm-stack-nesting-callees.md).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
 # src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
 # recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending D-3230.
 STACK_BUDGET = "310M"

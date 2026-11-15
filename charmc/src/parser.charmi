@@ -2474,6 +2474,7 @@ pub fn parse_module(p: &mut Parser) PErr!NodeId {
         package_seg_spans: mh.package_seg_spans,
         names_env: false,
         names_embed_dir: false,
+        names_units: false,
         item_groups: Some(item_groups),
     }))
 }
@@ -3282,7 +3283,15 @@ fn reject_impl_param(p: &mut Parser) PErr!void {
 @recursive(max_depth = 272)
 fn parse_type(p: &mut Parser) PErr!ExprId { parse_expr(p, 0, true) }
 
-const MOVED_ATTRS: [_][]u8 = ["satisfies", "repr", "not_send", "not_sync", "send", "sync"]
+const MOVED_ATTRS: [_][]u8 = [
+    "satisfies",
+    "repr",
+    "not_send",
+    "not_sync",
+    "send",
+    "sync",
+    "annotation",
+]
 
 /// An attribute that belongs to the type expression of `const S = struct`:
 /// the compiler's `MOVED_ATTRS` and every user annotation (D-1760).
@@ -4351,6 +4360,7 @@ fn parse_unary(p: &mut Parser, no_struct: bool) PErr!ExprId {
     } else {
         let prim = parse_primary(p, no_struct)?
         e = parse_postfix(p, prim, no_struct)?
+        if at_unit_in(p, e) { e = parse_unit_type(p, e)? }
     }
     if at(p, "!") {
         level_check(p)?
@@ -4363,6 +4373,96 @@ fn parse_unary(p: &mut Parser, no_struct: bool) PErr!ExprId {
     }
     p.depth = depth
     Ok(e)
+}
+
+/// `e` is a number type (`f64`) followed by `in` on its line: the unit type `f64 in m/s`.
+fn at_unit_in(p: &Parser, e: ExprId) bool {
+    let t = cur(p)
+    if not tok_is(p, &t, "in") or t.nl_before { return false }
+    match kind_of(p, e) {
+        Kind.Name(x) => ast.is_number_type_name(p.ast.name(x.ident)),
+        _ => false,
+    }
+}
+
+/// `f64 in m/s` (decision si-unit-symbols): `in` binds tighter than the
+/// prefixes, so `[]f64 in m` is a slice of `f64 in m`.
+fn parse_unit_type(p: &mut Parser, base: ExprId) PErr!ExprId {
+    _ = advance(p)?  // in
+    let unit = parse_unit_expr(p)?
+    let sp = span_from(p, span_of(p, base).start)
+    node(p, sp, Kind.UnitType(ast.UnitType { base: base, unit: unit }))
+}
+
+/// The `*` or `/` joining two factors of a unit after `in`, on the factor's line.
+fn unit_op(p: &Parser, t: &Token) ?Op {
+    if t.nl_before { return None }
+    if tok_is(p, t, "*") { return Some(Op.Mul) }
+    if tok_is(p, t, "/") { return Some(Op.Div) }
+    None
+}
+
+/// A unit after `in`: powers joined by `*` and `/`, left to right (`kg*m/s^2`).
+@recursive(max_depth = 272)
+fn parse_unit_expr(p: &mut Parser) PErr!ExprId {
+    enter(p)?
+    var lhs = parse_unit_power(p)?
+    loop {
+        let t = cur(p)
+        let op = unit_op(p, &t) ?? break
+        _ = advance(p)?
+        let rhs = parse_unit_power(p)?
+        let sp = span_from(p, span_of(p, lhs).start)
+        lhs = node(p, sp, binary_kind(p, op, lhs, rhs, t.span))?
+    }
+    p.depth = p.depth -% 1
+    Ok(lhs)
+}
+
+/// A symbol, `1` or `( unit )`, with an optional power `^2` / `^-1`
+/// (a `Binary` with `Op.BitXor` whose right is the integer).
+fn parse_unit_power(p: &mut Parser) PErr!ExprId {
+    let atom = parse_unit_atom(p)?
+    let t = cur(p)
+    if not tok_is(p, &t, "^") or t.nl_before { return Ok(atom) }
+    _ = advance(p)?
+    let start = cur(p).span.start
+    let negative = accept(p, "-")?
+    let n = cur(p)
+    if not is_kind(&n, TokKind.Int) {
+        clear(p)
+        m(p, "expected the power of a unit, an integer, found ")?
+        describe(p, &n)?
+        hlp(p, "write the power as an integer: `m/s^2`, `s^-1`")?
+        return Err(fail(p, "S001", None))
+    }
+    var pow = parse_primary(p, true)?
+    if negative { pow = node_from(p, start, Kind.Unary(ast.Unary { op: Op.Neg, operand: pow }))? }
+    let again = cur(p)
+    if tok_is(p, &again, "^") and not again.nl_before {
+        clear(p)
+        m(p, "a unit has one power: `^` cannot follow a power")?
+        hlp(p, "multiply the powers: `m^6`, or parenthesise a product: `(m/s)^2`")?
+        return Err(fail(p, "S001", None))
+    }
+    let sp = span_from(p, span_of(p, atom).start)
+    node(p, sp, binary_kind(p, Op.BitXor, atom, pow, t.span))
+}
+
+fn parse_unit_atom(p: &mut Parser) PErr!ExprId {
+    let t = cur(p)
+    if tok_is(p, &t, "(") {
+        _ = advance(p)?
+        let inner = parse_unit_expr(p)?
+        _ = expect(p, ")")?
+        return node_from(p, t.span.start, Kind.Paren(ast.Paren { inner: inner, invisible: false }))
+    }
+    if is_kind(&t, TokKind.Ident) or is_kind(&t, TokKind.Int) { return parse_primary(p, true) }
+    clear(p)
+    m(p, "expected a unit after `in`, found ")?
+    describe(p, &t)?
+    hlp(p, "write the unit with SI symbols: `f64 in m/s`, `f64 in kg*m/s^2`, `f64 in 1/s`")?
+    Err(fail(p, "S001", None))
 }
 
 /// `[N]T`, `[]T`, `[]mut T` (types) or `[a, b]` (array literal).
@@ -5396,25 +5496,68 @@ fn parse_type_arm(p: &mut Parser) PErr!NodeId {
     if not at(p, "|") and not at(p, ",") { return Ok(first) }
     let mark = begin(p)
     push(p, first)?
+    var last = first
     while at(p, "|") or at(p, ",") {
         let comma = at(p, ",")
-        if comma { comma_in_type_arm(p)? }
+        if comma { comma_in_type_arm(p, start, last)? }
         _ = advance(p)?
         if comma and at(p, "=>") { break }  // `u8 | i8, =>`: a trailing `,`, reported above
-        let alt = parse_arm_type(p)?
-        push(p, alt)?
+        last = parse_arm_type(p)?
+        push(p, last)?
     }
     let alts = finish(p, mark)?
     node_from(p, start, Kind.OrPat(ast.OrPat { alts: alts }))
 }
 
 /// `comptime match T { u8, i8 => .. }`: S001 at the `,`, then parsed as `|` (D-3016).
-fn comma_in_type_arm(p: &mut Parser) PErr!void {
+///
+/// S001 at the `,` after the arm type `before`, in the arm that starts at
+/// offset `start`.  The help writes the arm with `|`: its text up to
+/// `before` and the names that follow, joined by `,` or `|` (`bool | u8 |
+/// i8`); a `,` right before `=>` is to be removed.
+fn comma_in_type_arm(p: &mut Parser, start: u32, before: NodeId) PErr!void {
     let at_comma = cur(p).span
+    let sp = span_of(p, before)
+    var arm = List(u8).init(p.ds.alloc())
+    defer arm.deinit()
+    let src = p.ds.file_text(sp.file)
+    // The arm so far, with an earlier `,` written as ` |`.
+    for c in src.slice(start as usize, sp.end as usize) ?? "T" {
+        let r = if c == (',' as u8) { arm.extend_from_slice(" |") } else { arm.push(c) }
+        if r is Err(_) { return Err(PErr.Internal) }
+    }
+    let trailing = tok_is(p, &peek(p, 1), "=>")
+    // The names after the comma; a type of several tokens (`std.X`, `[]u8`)
+    // is shown as `..`.
+    var k: u32 = 1
+    var whole = trailing
+    while is_ident(&peek(p, k)) {
+        let name = peek(p, k)
+        let sep = peek(p, k +% 1)
+        let ends = tok_is(p, &sep, "=>")
+        if not ends and not tok_is(p, &sep, ",") and not tok_is(p, &sep, "|") { break }
+        if arm.extend_from_slice(" | ") is Err(_) or
+            arm.extend_from_slice(text(p, &name)) is Err(_) {
+            return Err(PErr.Internal)
+        }
+        if ends {
+            whole = true
+            break
+        }
+        k = k +% 2
+    }
+    if not whole and arm.extend_from_slice(" | ..") is Err(_) { return Err(PErr.Internal) }
     clear(p)
     m(p, "the types of a `comptime match` arm are joined with `|`, not `,`")?
-    lab(p, "write `|` here")?
-    hlp(p, "one arm for several types is `u8 | i8 => ..` (decisions D-3011)")?
+    if trailing {
+        lab(p, "remove this `,`")?
+        hlp(p, "an arm's types end at `=>`: `")?
+    } else {
+        lab(p, "write `|` here")?
+        hlp(p, "one arm for several types joins them with `|`: `")?
+    }
+    hlp(p, arm.as_slice())?
+    hlp(p, " => ..` (decisions D-3011)")?
     emit(p, "S001", at_comma, None)
 }
 
@@ -5944,6 +6087,7 @@ fn parse_fragment_items(p: &mut Parser, before: usize) PErr!NodeId {
         package_seg_spans: ast.NONE,
         names_env: false,
         names_embed_dir: false,
+        names_units: false,
         item_groups: None,
     }))
 }
@@ -6747,10 +6891,17 @@ pub fn parse(p: &mut Parser, before: u32) Abort!NodeId {
     var k: usize = 0
     var names_env = false
     var names_embed_dir = false
+    var names_units = false
     while k < p.tokens.len() {
         let t = tok_at(p, u32.try_from(k) ?? 0)
         if ident_is(p, &t, ENV_NAME) {
             names_env = true  // resolve loads std.env (phase 5f, D-255)
+        }
+        if is_kind(&t, TokKind.Ident) and ast.is_number_type_name(text(p, &t)) {
+            let n = tok_at(p, u32.try_from(k +% 1) ?? 0)
+            if tok_is(p, &n, "in") and not n.nl_before {
+                names_units = true  // resolve loads std.units (decision si-unit-symbols)
+            }
         }
         if ident_is(p, &t, EMBED_DIR_NAME) or
             (is_kind(&t, TokKind.Builtin) and
@@ -6759,10 +6910,11 @@ pub fn parse(p: &mut Parser, before: u32) Abort!NodeId {
         }
         k = k + 1
     }
-    if (names_env or names_embed_dir) and kind_of(p, module) is Kind.Module(mo) {
+    if (names_env or names_embed_dir or names_units) and kind_of(p, module) is Kind.Module(mo) {
         var m2 = mo
         m2.names_env = names_env
         m2.names_embed_dir = names_embed_dir
+        m2.names_units = names_units
         if set_kind(p, module, Kind.Module(m2)) is Err(e) {
             return Err(down(e))
         }
