@@ -2,14 +2,28 @@
 
 `std.crypto` has secure random numbers (a capability: `env.random()`), `Secret(N)` for key material, constant-time
 comparison, authenticated encryption with AES-256-GCM (and ChaCha20-Poly1305, with the same interface), and RSA
-signatures and encryption. RSA calls OpenSSL 3, so the program links `libcrypto`. The output below is the part
+signatures and encryption. RSA calls OpenSSL 3, so it is the package `crypto`, not std: add it to `[dependencies]`
+(`crypto = { path = ".." }`) and import `crypto.rsa`; only a program that does links `libcrypto`. The output below is the part
 that does not depend on the random key. It does not run on WebAssembly ([46](46-webassembly.md)).
 
+`charmi.toml`
+```toml
+# The RSA and TLS part of the crypto library is the package `crypto` (packages/crypto in the
+# Charmi repository): add it as a dependency, by path or git URL, and import `crypto.rsa` / `crypto.tls`.
+[package]
+name = "crypto_page"
+version = "0.1.0"
+
+[dependencies]
+crypto = { path = "../../../packages/crypto" }
+```
+
+`src/main.charmi`
 ```charmi
 import std.collections.List
 import std.crypto.aes
 import std.crypto.ct
-import std.crypto.rsa
+import crypto.rsa
 import std.crypto.secret
 import std.hash
 import std.io
@@ -96,7 +110,7 @@ pub fn main(env: Env) !void {
 ```
 
 ```console
-$ charmi run 40-crypto.charmi
+$ charmi run
 a die roll is below 6: true
 copies are equal: true
 ciphertext differs: true

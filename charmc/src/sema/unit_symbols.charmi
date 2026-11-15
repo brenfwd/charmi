@@ -15,14 +15,18 @@ import diagnostics.Span
 import diagnostics.Text
 import diagnostics.oom
 import features
+import ids
 import ids.TypeId
+import lexer
 import resolve
 import sema.core
 import sema.distinct
 import sema.state
 import sema.state.Checker
 import sema.type_eval
+import std.ascii
 import std.collections.List
+import std.mem
 import types
 
 const NO_LABELS: [0]Label = []
@@ -51,6 +55,7 @@ const SI_SYMBOLS: [_]([]u8, []u8, []u8) = [
     ("mm", "Millimeters", ""),
     ("cm", "Centimeters", ""),
     ("km", "Kilometers", ""),
+    ("inch", "Inches", ""),
     ("ft", "Feet", ""),
     ("mi", "Miles", ""),
     ("g", "Grams", ""),
@@ -65,6 +70,42 @@ const SI_SYMBOLS: [_]([]u8, []u8, []u8) = [
     ("V", "Volts", ""),
 ]
 
+/// The SI prefixes (decision si-unit-symbols): (prefix, num, den, the scale
+/// as written), one of the prefixed unit is `num / den` of the unit it
+/// prefixes, the `.scale` std.units gives `Kilometers` (`Meters * 1000`).
+/// `µ` and `μ` are `u`.
+const PREFIXES: [_]([]u8, u128, u128, []u8) = [
+    ("k", 1000, 1, " * 1000"),
+    ("M", 1000000, 1, " * 1000000"),
+    ("G", 1000000000, 1, " * 1000000000"),
+    ("m", 1, 1000, " / 1000"),
+    ("u", 1, 1000000, " / 1000000"),
+    ("n", 1, 1000000000, " / 1000000000"),
+]
+
+/// The symbols a prefix goes on: the SI units with no prefix of their own
+/// (`kg` is `k` on `g`; `km`, `ms` are std.units' own units).
+const PREFIXABLE: [_][]u8 = [
+    "s",
+    "m",
+    "g",
+    "A",
+    "K",
+    "mol",
+    "cd",
+    "N",
+    "J",
+    "W",
+    "Pa",
+    "Hz",
+    "C",
+    "V",
+    "L",
+]
+
+/// The micro sign `µ` (U+00B5) and the Greek `μ` (U+03BC): `µs` is `us`.
+const MICRO_SIGNS: [_][]u8 = ["\u{b5}", "\u{3bc}"]
+
 /// The SI symbols, for the language server's completion after `in`:
 /// (symbol, the std.units unit over `f64`).
 pub fn symbols(i: usize) ?([]u8, []u8) {
@@ -73,13 +114,81 @@ pub fn symbols(i: usize) ?([]u8, []u8) {
     Some((s, unit))
 }
 
+/// The language server's hover on the symbol `written` after `in`: the unit
+/// it names in `code` (`kN: std.units.Newtons * 1000`) and what it is in
+/// `notes`; false when it is no SI symbol or prefixed one.
+pub fn describe(written: []u8, code: &mut List(u8), notes: &mut List(u8)) Abort!bool {
+    var ascii = code.new_like()
+    defer ascii.deinit()
+    let rest = without_micro_sign(written)
+    if rest.len < written.len { oom(ascii.push(b'u'))? }
+    oom(ascii.extend_from_slice(rest))?
+    let sym = ascii.as_slice()
+    if table_names(sym) is Some((over_f64, over_i64)) {
+        put_all(code, &[written, ": std.units.", over_f64])?
+        put_all(notes, &[
+            "The SI symbol of `std.units.",
+            over_f64,
+            "`: `f64 in ",
+            written,
+            "` is that unit",
+        ])?
+        if over_i64.len > 0 {
+            put_all(notes, &["; `i64 in ", written, "` is `std.units.", over_i64, "`"])?
+        }
+        put_all(notes, &[" (decision si-unit-symbols)."])?
+        return Ok(true)
+    }
+    for row in PREFIXES {
+        let (prefix, _, _, scale) = row
+        if sym.len <= prefix.len or not mem.starts_with(u8, sym, prefix) { continue }
+        let root = sym.slice(prefix.len, sym.len) ?? continue
+        if not is_prefixable(root) { continue }
+        let (unit, _) = table_names(root) ?? continue
+        put_all(code, &[written, ": std.units.", unit, scale])?
+        put_all(notes, &[
+            "The SI prefix `",
+            prefix,
+            "` on `",
+            root,
+            "`: the unit with `.scale = ",
+            unit,
+            scale,
+            "`, as std.units declares `Kilometers` (`.scale = Meters * 1000`); every module's `",
+            written,
+            "` is this one unit, converted with `.to(f64 in ",
+            root,
+            ")` (decision si-unit-symbols).",
+        ])?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// The std.units units of the SI symbol `sym` over `f64` and `i64` ("" if none).
+fn table_names(sym: []u8) ?([]u8, []u8) {
+    for row in SI_SYMBOLS {
+        let (s, over_f64, over_i64) = row
+        if s == sym { return Some((over_f64, over_i64)) }
+    }
+    None
+}
+
+fn put_all(out: &mut List(u8), parts: [][]u8) Abort!void {
+    for p in parts { oom(out.extend_from_slice(p))? }
+    Ok()
+}
+
 /// The type `T in U` names: `base` (already evaluated) in the unit `u.unit`.
 pub fn eval_unit_type(ck: &mut Checker, base: TypeId, u: ast.UnitType, span: Span) Abort!TypeId {
     let t = unit_of_expr(ck, base, u.unit)?
     if core.is_err(t) { return Ok(t) }
+    // `f64 in m/s`, also for the value `3.0 in m/s`.
     var written = List(u8).init(ck.alloc)
     defer written.deinit()
-    ast.write_unit_type(&ck.ast, u, &mut written)?
+    types.write_type(&ck.ts, base, &mut written)?
+    oom(written.extend_from_slice(" in "))?
+    ast.write_unit(&ck.ast, u.unit, &mut written)?
     if t == base {
         state.say(ck, "the unit of `")?
         state.say(ck, written.as_slice())?
@@ -99,6 +208,49 @@ pub fn eval_unit_type(ck: &mut Checker, base: TypeId, u: ast.UnitType, span: Spa
     oom(name.extend_from_slice(written.as_slice()))?
     ck.ts.name_unit_written(t, name.as_slice())?
     Ok(t)
+}
+
+/// Whether every symbol of the unit `e` has a whole-number unit over `i64`
+/// (`ms`, `µs`): `250 in ms` is then `i64 in ms`, and `3 in m` is `f64 in m`.
+pub fn over_i64(ck: &Checker, e: NodeId) Abort!bool {
+    var text = List(u8).init(ck.alloc)
+    defer text.deinit()
+    ast.write_unit(&ck.ast, e, &mut text)?
+    // The symbols are the names between `*`, `/`, `^`, `(` and `)`; `1` and
+    // powers are digits.
+    let t = text.as_slice()
+    var i: usize = 0
+    while i < t.len {
+        var j = i
+        while j < t.len and not is_unit_punct(t[j]) { j += 1 }
+        let w = t.slice(i, j) ?? ""
+        if w.len > 0 and not (w[0] >= b'0' and w[0] <= b'9') and not whole_number_symbol(w) {
+            return Ok(false)
+        }
+        i = j +% 1
+    }
+    Ok(true)
+}
+
+fn is_unit_punct(c: u8) bool {
+    c == b'*' or c == b'/' or c == b'^' or c == b'(' or c == b')' or c == b'-'
+}
+
+// `ms`, `µs`: a symbol std.units has over `i64`.
+fn whole_number_symbol(w: []u8) bool {
+    let rest = without_micro_sign(w)
+    for row in SI_SYMBOLS {
+        let (s, _, over_i64) = row
+        if over_i64.len == 0 { continue }
+        if s == w { return true }
+        if rest.len < w.len and
+            s.len == rest.len +% 1 and
+            s[0] == b'u' and
+            mem.ends_with(u8, s, rest) {
+            return true
+        }
+    }
+    false
 }
 
 /// The unit an expression after `in` names, over `base`.
@@ -190,21 +342,169 @@ fn int_value(a: &ast.Ast, e: NodeId) ?u64 {
     Some(v)
 }
 
-/// The std.units unit the symbol `sym` names over `base`.
-fn symbol_unit(ck: &mut Checker, base: TypeId, sym: []u8, sp: Span) Abort!TypeId {
-    let is_i64 = types.primitive("i64") == Some(base)
-    for row in SI_SYMBOLS {
-        let (s, over_f64, over_i64) = row
-        if s != sym { continue }
-        let name = if is_i64 and over_i64.len > 0 { over_i64 } else { over_f64 }
-        let t = std_unit(ck, name, sp)?
-        if core.is_err(t) { return Ok(t) }
-        let ub = (ck.ts.distinct_of(t) ?? return Err(Abort.Internal)).base
-        if ub != base { return wrong_base(ck, base, sym, name, ub, sp) }
-        ck.ts.note_unit_symbol(t, sym)?
-        return Ok(t)
+/// The unit the symbol `written` names over `base`: an SI symbol (`µs` is
+/// `us`), a symbol a user's unit declares (`@unit_symbol("ft")`), or an SI
+/// prefix on an SI symbol (`kN`).
+fn symbol_unit(ck: &mut Checker, base: TypeId, written: []u8, sp: Span) Abort!TypeId {
+    var ascii = List(u8).init(ck.alloc)
+    defer ascii.deinit()
+    let rest = without_micro_sign(written)
+    if rest.len < written.len { oom(ascii.push(b'u'))? }
+    oom(ascii.extend_from_slice(rest))?
+    let sym = ascii.as_slice()
+    if table_unit(ck, base, sym, written, sp)? is Some(t) { return Ok(t) }
+    if user_unit(ck, base, written, sp)? is Some(t) { return Ok(t) }
+    if prefixed_unit(ck, base, sym, written, sp)? is Some(t) { return Ok(t) }
+    unknown_symbol(ck, written, sp)
+}
+
+// `s` without a leading micro sign (`µs` -> `s`), or `s` itself.
+fn without_micro_sign(s: []u8) []u8 {
+    for mu in MICRO_SIGNS {
+        if s.len > mu.len and mem.starts_with(u8, s, mu) { return s.slice(mu.len, s.len) ?? s }
     }
-    unknown_symbol(ck, sym, sp)
+    s
+}
+
+// The std.units unit of the SI symbol `sym` (`SI_SYMBOLS`) over `base`.
+fn table_unit(ck: &mut Checker, base: TypeId, sym: []u8, written: []u8, sp: Span) Abort!?TypeId {
+    let (over_f64, over_i64) = table_names(sym) ?? return Ok(None)
+    let is_i64 = types.primitive("i64") == Some(base)
+    let name = if is_i64 and over_i64.len > 0 { over_i64 } else { over_f64 }
+    let t = std_unit(ck, name, sp)?
+    if core.is_err(t) { return Ok(Some(t)) }
+    let ub = (ck.ts.distinct_of(t) ?? return Err(Abort.Internal)).base
+    if ub != base { return Ok(Some(wrong_base(ck, base, written, name, ub, sp)?)) }
+    ck.ts.note_unit_symbol(t, written)?
+    Ok(Some(t))
+}
+
+// `kN`: an SI prefix on a symbol of `PREFIXABLE`, the unit with the
+// `.scale = N * 1000` std.units would declare, made once per scale.
+fn prefixed_unit(ck: &mut Checker, base: TypeId, sym: []u8, written: []u8, sp: Span) Abort!?TypeId {
+    let f64_ty = types.primitive("f64") ?? return Err(Abort.Internal)
+    for row in PREFIXES {
+        let (prefix, num, den, _) = row
+        if sym.len <= prefix.len or not mem.starts_with(u8, sym, prefix) { continue }
+        let root = sym.slice(prefix.len, sym.len) ?? continue
+        if not is_prefixable(root) { continue }
+        let of = (table_unit(ck, f64_ty, root, root, sp)? ?? return Err(Abort.Internal))
+        if core.is_err(of) { return Ok(Some(of)) }
+        if base != f64_ty { return Ok(Some(wrong_base(ck, base, written, "", f64_ty, sp)?)) }
+        let scale = types.UnitScale { of: of, ratio: types.Ratio { num: num, den: den } }
+        let t = ck.ts.prefixed_unit(sym, base, scale)?
+        ck.ts.note_unit_symbol(t, written)?
+        return Ok(Some(t))
+    }
+    Ok(None)
+}
+
+fn is_prefixable(sym: []u8) bool {
+    for s in PREFIXABLE {
+        if s == sym { return true }
+    }
+    false
+}
+
+/// The `"ft"` of `@unit_symbol("ft")` among `attrs`, with the attribute's
+/// span; None when there is none (decision si-unit-symbols).
+pub fn symbol_attr(a: &ast.Ast, attrs: ast.Range) ?(NodeId, Span) {
+    for id in a.list(attrs) {
+        let n = a.get(id) ?? continue
+        let at = match n.kind {
+            Kind.Attribute(x) => x,
+            _ => continue,
+        }
+        if a.name(at.name) != "unit_symbol" { continue }
+        return Some((id, n.span))
+    }
+    None
+}
+
+/// The text of `@unit_symbol("ft")` (the attribute node `attr`), if its one
+/// argument is a string literal.
+pub fn symbol_attr_text(a: &ast.Ast, attr: NodeId) ?[]u8 {
+    let n = a.get(attr)?
+    let at = match n.kind {
+        Kind.Attribute(x) => x,
+        _ => return None,
+    }
+    if at.args.len != 1 or at.kwargs.len != 0 { return None }
+    let arg = a.get(*a.list(at.args).get(0)?)?
+    match arg.kind {
+        Kind.StrLit(sl) => Some(a.text.get(sl.value)),
+        _ => None,
+    }
+}
+
+// The unit a `const` with `@unit_symbol(written)` declares, in this module or
+// a module it imports (decision si-unit-symbols).
+fn user_unit(ck: &mut Checker, base: TypeId, written: []u8, sp: Span) Abort!?TypeId {
+    let here = ck.v.module
+    var mods = List(ids.ModId).init(ck.alloc)
+    defer mods.deinit()
+    oom(mods.push(here))?
+    var imports = List(ids.SymId).init(ck.alloc)
+    defer imports.deinit()
+    ck.res.imports_of(here, &mut imports)?
+    for s in imports.as_slice() {
+        let x = ck.res.sym(s) ?? continue
+        if x.kind is resolve.SymKind.Import(im) and im.target is Some(m) { oom(mods.push(m))? }
+    }
+    for m in mods.as_slice() {
+        let found = declared_symbol(ck, m, written)? ?? continue
+        let name = state.txt(ck, written)?
+        let t = type_eval.symbol_type(ck, found, sp, name)?
+        if core.is_err(t) { return Ok(Some(t)) }
+        let d = ck.ts.distinct_of(t) ?? return Ok(Some(core.ERR))
+        if d.base != base { return Ok(Some(wrong_base(ck, base, written, "", d.base, sp)?)) }
+        return Ok(Some(t))
+    }
+    Ok(None)
+}
+
+/// The `const` of module `m` whose `@unit_symbol` is `sym`.
+pub fn declared_symbol(ck: &mut Checker, m: ids.ModId, sym: []u8) Abort!?ids.SymId {
+    var order = List(ids.SymId).init(ck.alloc)
+    defer order.deinit()
+    ck.res.order_of(m, &mut order)?
+    for s in order.as_slice() {
+        let x = ck.res.sym(s) ?? continue
+        let n = ck.ast.get(x.decl) ?? continue
+        let d = match n.kind {
+            Kind.ConstDecl(d) => d,
+            _ => continue,
+        }
+        let (attr, _) = symbol_attr(&ck.ast, d.head.attrs) ?? continue
+        if symbol_attr_text(&ck.ast, attr) == Some(sym) { return Ok(Some(s)) }
+    }
+    Ok(None)
+}
+
+/// Why `sym` cannot be a user's unit symbol, or None: it must be a name
+/// (`ft`, `nmi`) that is not an SI symbol or a prefixed one (`km`, `kN`).
+pub fn symbol_clash(sym: []u8) ?[]u8 {
+    if sym.len == 0 or not lexer.is_ident_start(sym[0]) {
+        return Some("a unit symbol is a name: letters, digits and `_`")
+    }
+    for c in sym {
+        if not lexer.is_ident_char(c) {
+            return Some("a unit symbol is a name: letters, digits and `_`")
+        }
+    }
+    for row in SI_SYMBOLS {
+        let (s, _, _) = row
+        if s == sym { return Some("it is an SI symbol of std.units") }
+    }
+    for row in PREFIXES {
+        let (prefix, _, _, _) = row
+        if sym.len > prefix.len and
+            mem.starts_with(u8, sym, prefix) and
+            is_prefixable(sym.slice(prefix.len, sym.len) ?? "") {
+            return Some("it is an SI prefix on an SI symbol")
+        }
+    }
+    None
 }
 
 /// `std.units.<name>` as a type.
@@ -240,9 +540,13 @@ fn wrong_base(
 ) Abort!TypeId {
     state.say(ck, "the unit `")?
     state.say(ck, sym)?
-    state.say(ck, "` (`std.units.")?
-    state.say(ck, unit)?
-    state.say(ck, "`) is over `")?
+    if unit.len > 0 {
+        state.say(ck, "` (`std.units.")?
+        state.say(ck, unit)?
+        state.say(ck, "`) is over `")?
+    } else {
+        state.say(ck, "` is over `")?
+    }
     state.say_ty(ck, ub)?
     state.say(ck, "`, not `")?
     state.say_ty(ck, base)?
@@ -295,7 +599,20 @@ fn unknown_symbol(ck: &mut Checker, sym: []u8, sp: Span) Abort!TypeId {
         state.say(ck, sym)?
         state.say(ck, "` without `in`")?
     } else {
-        if features.closest(ck.alloc, names.as_slice(), sym)? is Some(c) {
+        var near = fold_match(names.as_slice(), sym)
+        if near.is_none() { near = features.closest(ck.alloc, names.as_slice(), sym)? }
+        var path = List(u8).init(ck.alloc)
+        defer path.deinit()
+        if declaring_module(ck, sym, &mut path)? {
+            state.say(ck, "`")?
+            state.say(ck, sym)?
+            state.say(ck, "` is a unit symbol of module `")?
+            state.say(ck, path.as_slice())?
+            state.say(ck, "`: write `import ")?
+            state.say(ck, path.as_slice())?
+            state.say(ck, "` to use it;  ")?
+        }
+        if near is Some(c) {
             state.say(ck, "did you mean `")?
             state.say(ck, c)?
             state.say(ck, "`?  ")?
@@ -308,10 +625,45 @@ fn unknown_symbol(ck: &mut Checker, sym: []u8, sp: Span) Abort!TypeId {
             first = false
             state.say(ck, s)?
         }
-        state.say(ck, " (decisions si-unit-symbols)")?
+        state.say(
+            ck,
+            "; a prefix `k`, `M`, `G`, `m`, `u` (`µ`) or `n` goes on `s m g A K mol cd N J W Pa Hz C V L` (`kN`, `µs`), and a unit of yours takes a symbol with `@unit_symbol(\"ft\")` (decisions si-unit-symbols)",
+        )?
     }
     let help = state.take(ck)?
     err_help(ck, "N001", msg, sp, "not an SI symbol", help)
+}
+
+// The item of the comma-separated `names` that is `want` up to ASCII case (`Km` is `km`).
+fn fold_match(names: []u8, want: []u8) ?[]u8 {
+    var at: usize = 0
+    while features.next_item(names, &mut at) is Some(n) {
+        if n.len != want.len { continue }
+        var same = true
+        var i: usize = 0
+        while i < n.len {
+            if ascii.to_lower(n[i]) != ascii.to_lower(want[i]) { same = false }
+            i = i +% 1
+        }
+        if same { return Some(n) }
+    }
+    None
+}
+
+// Whether a module other than this one declares `@unit_symbol(sym)`; its path goes to `path`.
+fn declaring_module(ck: &mut Checker, sym: []u8, path: &mut List(u8)) Abort!bool {
+    // Collect the ids first: `declared_symbol` borrows `ck` mutably.
+    var all = List(ids.ModId).init(ck.alloc)
+    defer all.deinit()
+    for ms in ck.res.mods.as_slice() { oom(all.push(ms.index))? }
+    for m in all.as_slice() {
+        if m == ck.v.module { continue }
+        if declared_symbol(ck, m, sym)? is None { continue }
+        let ms = ck.res.module(m) ?? continue
+        oom(path.extend_from_slice(ck.ds.get_text(ms.module_path)))?
+        return Ok(true)
+    }
+    Ok(false)
 }
 
 fn err_help(

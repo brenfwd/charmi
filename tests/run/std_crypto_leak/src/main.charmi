@@ -1,0 +1,83 @@
+import crypto.rsa
+// std.crypto's OpenSSL objects are freed (phase 6f, decisions D-374):
+// 1,000 rounds each make and free an `Aes128Cfb8`, an `Aes256Gcm` (with a
+// seal) and an `RsaPublicKey` parsed from DER.  OpenSSL's memory is
+// outside Charmi's allocator and its leak check, so the process's resident
+// set (/proc/self/statm) is compared instead: after a warm-up of 100
+// rounds it grows by less than 384 KiB over the next 900 (leaking the 900
+// public keys alone adds about 740 KiB; measured 2026-11-02).  Charmi's own
+// allocations (the DER list) are all released.
+// It reads /proc/self/statm (Linux only).
+// run-hosts: linux
+// expect-output:
+// 1000 rounds done
+// resident set flat: true
+// live allocations: 0
+import std.collections.List
+import std.crypto.aes
+import std.fs
+import std.io
+import std.str.fmt
+import std.str.parse
+
+// The resident set in pages (statm's second field); 0 when unreadable.
+fn rss_pages(f: &fs.Fs, buf: &mut List(u8)) usize {
+    buf.clear()
+    match f.read_into("/proc/self/statm", buf) {
+        Ok(_) => {},
+        Err(_) => return 0,
+    }
+    let s = buf.as_slice()
+    var i: usize = 0
+    while i < s.len and s[i] != b' ' { i = i + 1 }
+    i = i +% 1
+    var j = i
+    while j < s.len and s[j] != b' ' { j = j + 1 }
+    let field = s.slice(i, j) ?? return 0
+    parse.parse(usize, field, 10) ?? 0
+}
+
+fn round(der: []u8) aes.CryptoError!void {
+    let k16: [16]u8 = [1u8] ** 16
+    var c = aes.Aes128Cfb8.encryptor(&k16, &k16)?
+    c.deinit()
+    let k32: [32]u8 = [2u8] ** 32
+    var g = aes.Aes256Gcm.init(&k32)?
+    errdefer g.deinit()
+    let nonce: [12]u8 = [3u8] ** 12
+    var out: [5]u8 = [0u8] ** 5
+    var tag: [16]u8 = [0u8] ** 16
+    g.seal(&nonce, "", "hello", &mut out, &mut tag)?
+    g.deinit()
+    let pk = rsa.RsaPublicKey.from_der(der)?
+    pk.deinit()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let a = env.allocator()
+    var der = List(u8).init(a)
+    errdefer der.deinit()
+    var buf = List(u8).init(a)
+    errdefer buf.deinit()
+    let key = rsa.RsaPrivateKey.generate(env.random(), 1024)?
+    errdefer key.deinit()
+    key.public_key_der(&mut der)?
+    key.deinit()
+    var before: usize = 0
+    for i in 0usize..1000 {
+        if i == 100 { before = rss_pages(env.fs(), &mut buf) }
+        round(der.as_slice())?
+    }
+    let after = rss_pages(env.fs(), &mut buf)
+    w.print("1000 rounds done\n")?
+    w.print("resident set flat: {}\n", before > 0 and after < before +% 96)?
+    buf.deinit()
+    der.deinit()
+    w.print("live allocations: {}\n", env.alloc_stats().live_allocations)?
+    env.finish()
+    Ok({})
+}

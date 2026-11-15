@@ -315,7 +315,7 @@ pub fn main(env: Env) !void {
 """
 
 RSA_REACHED = """\
-import std.crypto.rsa
+import crypto.rsa
 
 pub fn main() i32 {
     match rsa.RsaPublicKey.from_der("x") {
@@ -427,19 +427,21 @@ class BuildTests(unittest.TestCase):
 
     def test_native_ciphers_build_and_rsa_is_d005(self):
         # D-3044: AES-GCM, ChaCha20-Poly1305 and CFB8 are std's own, so they build for WASI even through the
-        # std.crypto facade (which also imports the OpenSSL-backed RSA: no `-lcrypto` for an import alone);
-        # calling RSA is D005.
+        # std.crypto facade; calling RSA (the package `crypto`) is D005.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "c.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(NATIVE_CIPHERS)
             r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            rsa = os.path.join(tmp, "r.charmi")
-            with open(rsa, "w", encoding="utf-8") as f:
+            pkg = os.path.join(tmp, "r")  # RSA is the package `crypto` (D-3043), a path dependency
+            os.makedirs(os.path.join(pkg, "src"))
+            with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write('[package]\nname = "r"\n\n[dependencies]\ncrypto = { path = "' + os.path.join(REPO, "packages", "crypto") + '" }\n')
+            with open(os.path.join(pkg, "src", "main.charmi"), "w", encoding="utf-8") as f:
                 f.write(RSA_REACHED)
-            r = charmc(["check", rsa, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
-            self.assertIn("`std.crypto.rsa` is not available on `wasm32-wasi`", r.stdout + r.stderr)
+            r = charmc(["check", "--target", TRIPLE, "--error-format=short"], cwd=pkg)
+            self.assertIn("`crypto.rsa` is not available on `wasm32-wasi`", r.stdout + r.stderr)
             if sdk() is None:
                 return  # check-only without the SDK
             wasm = os.path.join(tmp, "c.wasm")

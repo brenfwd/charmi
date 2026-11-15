@@ -1,17 +1,31 @@
 # 53. TLS
 
-`std.tls` is a TLS client over a `TcpStream` (OpenSSL's libssl).  `tls.connect(tcp, name)` sends the name (SNI),
+`crypto.tls` is a TLS client over a `TcpStream` (OpenSSL's libssl).  It is in the package `crypto`, not in std:
+add `crypto = { path = ".." }` (or a git dependency) to `[dependencies]`, and only a program that does links OpenSSL.  `tls.connect(tcp, name)` sends the name (SNI),
 makes the handshake and verifies the certificate against the system's trusted roots and the name; there is no switch
 to turn verification off.  The result is a `TlsStream`, a reader and writer like the socket it wraps.
 
+`charmi.toml`
+```toml
+# The RSA and TLS part of the crypto library is the package `crypto` (packages/crypto in the
+# Charmi repository): add it as a dependency, by path or git URL, and import `crypto.rsa` / `crypto.tls`.
+[package]
+name = "tls_page"
+version = "0.1.0"
+
+[dependencies]
+crypto = { path = "../../../packages/crypto" }
+```
+
+`src/main.charmi`
 ```charmi
 import std.io
 import std.mem
 import std.net.TcpListener
 import std.net.TcpStream
-import std.tls
+import crypto.tls
 
-// An HTTPS request: `charmi run 53-tls.charmi -- example.com`.
+// An HTTPS request: `charmi run -- example.com`.
 fn fetch(env: &Env, host: []u8) !void {
     var conn = tls.dial(env.net(), host, 443)?  // resolve, connect, handshake, verify
     defer conn.close()
@@ -52,7 +66,7 @@ pub fn main(env: Env) !void {
 ```
 
 ```console
-$ charmi run 53-tls.charmi
+$ charmi run
 handshake failed: not a TLS server
 ```
 

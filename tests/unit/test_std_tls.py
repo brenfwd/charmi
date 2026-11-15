@@ -1,4 +1,4 @@
-"""std.tls against a local ``openssl s_server`` (w21 T20 part 3; decision tls-client).
+"""crypto.tls (package `crypto`, D-3043) against a local ``openssl s_server`` (w21 T20 part 3; decision tls-client).
 
 No external network: a CA and a server certificate for ``localhost`` / ``127.0.0.1`` are made here with the
 ``openssl`` CLI, one ``s_server -rev`` (it sends each line back reversed) listens on 127.0.0.1 at a port the OS
@@ -25,15 +25,16 @@ import unittest
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CRYPTO_PACKAGE = os.path.join(ROOT, "packages", "crypto")
 
 CLIENT = r"""
 import std.io
 import std.net.SocketAddr
 import std.net.TcpStream
 import std.str.String
-import std.tls.Config
-import std.tls.TlsError
-import std.tls.TlsStream
+import crypto.tls.Config
+import crypto.tls.TlsError
+import crypto.tls.TlsStream
 
 fn variant(e: TlsError) []u8 {
     match e {
@@ -164,11 +165,14 @@ class TlsClient(unittest.TestCase):
         make_ca(cls.tmp, "ca")
         make_ca(cls.tmp, "other-ca")
         make_leaf(cls.tmp, "server", "ca", "DNS:localhost,IP:127.0.0.1")
-        src = os.path.join(cls.tmp, "client.charmi")
-        with open(src, "w") as fh:
+        pkg = os.path.join(cls.tmp, "client.pkg")  # a package: TLS is the dependency `crypto`
+        os.makedirs(os.path.join(pkg, "src"))
+        with open(os.path.join(pkg, "charmi.toml"), "w") as fh:
+            fh.write('[package]\nname = "client"\n\n[dependencies]\ncrypto = { path = "' + CRYPTO_PACKAGE + '" }\n')
+        with open(os.path.join(pkg, "src", "main.charmi"), "w") as fh:
             fh.write(CLIENT)
         cls.exe = os.path.join(cls.tmp, "client")
-        r = subprocess.run([*compiler.command(), "build", src, "--leak-check", *cls.build_flags, "-o", cls.exe], cwd=ROOT,
+        r = subprocess.run([*compiler.command(), "build", "--leak-check", *cls.build_flags, "-o", cls.exe], cwd=pkg,
                            capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
             raise AssertionError(r.stdout + r.stderr)
@@ -240,7 +244,7 @@ class StaticTlsTests(TlsClient):
         super().setUpClass()
 
 
-TLS_SOURCE = os.path.join(ROOT, "std", "tls.charmi")
+TLS_SOURCE = os.path.join(CRYPTO_PACKAGE, "src", "tls.charmi")
 
 
 def split_top(text: str) -> list[str]:
@@ -280,7 +284,7 @@ def extern_signatures(block: str) -> dict[str, tuple[list[str], str]]:
 
 
 class Signatures(unittest.TestCase):
-    """The hand-written libssl block and constants of std/tls.charmi against the host's headers."""
+    """The hand-written libssl block and constants of packages/crypto/src/tls.charmi against the host's headers."""
 
     def test_extern_block_matches_the_headers(self) -> None:
         with open(TLS_SOURCE) as fh:

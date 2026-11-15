@@ -653,7 +653,7 @@ def patched_entrypoints(arch: str) -> set[str]:
 
 def openssl_names() -> set[str]:
     out: set[str] = set()
-    with open(os.path.join(REPO, "std", "crypto", "openssl.charmi"), encoding="utf-8") as f:
+    with open(os.path.join(REPO, "packages", "crypto", "src", "openssl.charmi"), encoding="utf-8") as f:
         for line in f:
             m = re.match(r"^\s+fn (\w+)\(", line)
             if m:
@@ -1025,9 +1025,11 @@ NO_PIE_PROGRAMS = ("examples/01_hello.charmi", "examples/44_fibers.charmi", "tes
 # The programs that link libcrypto (phase 7e, D-459): `test_openssl.RealOpensslTests`
 # runs them statically; here only their object files are checked (the
 # functions of libcrypto itself are the OpenSSL entry's, not LLVM-libc's).
-OPENSSL_PROGRAMS = tuple("tests/run/std_crypto_" + n + ".charmi" for n in (
+# The ones that use RSA are packages with the dependency `crypto` (D-3043), the others single files.
+OPENSSL_PROGRAMS = tuple("tests/run/std_crypto_" + n + (".charmi" if n not in ("rsa", "leak", "interactions", "threads")
+                                                        else "") for n in (
     "gcm", "cfb8", "rsa", "connection", "leak", "random", "user_openssl", "interactions", "exit_main",
-    "exit_process", "exit_zero", "threads", "thread_churn")) + ("examples/40_crypto.charmi",)
+    "exit_process", "exit_zero", "threads", "thread_churn")) + ("examples/packages/crypto_rsa",)
 
 
 class ProgramCoverageTests(unittest.TestCase):

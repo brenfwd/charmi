@@ -506,9 +506,9 @@ class FindTests(unittest.TestCase):
 
 def fake_openssl(path: str) -> str:
     """An OpenSSL directory whose libcrypto.a defines every function of
-    std/crypto/openssl.charmi as an empty one."""
+    packages/crypto/src/openssl.charmi as an empty one."""
     names: list[str] = []
-    with open(os.path.join(REPO, "std", "crypto", "openssl.charmi"), encoding="utf-8") as f:
+    with open(os.path.join(REPO, "packages", "crypto", "src", "openssl.charmi"), encoding="utf-8") as f:
         for line in f:
             m = re.match(r"^\s+fn (\w+)\(", line)
             if m:
@@ -525,8 +525,20 @@ def fake_openssl(path: str) -> str:
     return path
 
 
-# A program that links libcrypto: std.crypto.rsa (AES and the AEADs are native since D-3044).
-OPENSSL_USE = """import std.crypto.rsa
+CRYPTO_DEPENDENCY = '[dependencies]\ncrypto = { path = "' + os.path.join(REPO, "packages", "crypto") + '" }\n'
+
+
+def crypto_app(root: str, name: str, text: str) -> str:
+    """A package `name` under `root` that depends on the package `crypto` (RSA and TLS live there, not in std)
+    and has `text` as its `main` module; its directory."""
+    pkg = os.path.join(root, name + ".pkg")
+    write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "' + name + '"\n\n' + CRYPTO_DEPENDENCY)
+    write(os.path.join(pkg, "src", "main.charmi"), text)
+    return pkg
+
+
+# A program that links libcrypto: the package `crypto`'s rsa (AES and the AEADs are native since D-3044).
+OPENSSL_USE = """import crypto.rsa
 fn run() rsa.CryptoError!void {
     let k = rsa.RsaPublicKey.from_der("x")?
     k.deinit()
@@ -539,7 +551,7 @@ pub fn main() i32 {
     }
 }
 """
-ITEM_USE = """import std.crypto.rsa.RsaPublicKey
+ITEM_USE = """import crypto.rsa.RsaPublicKey
 pub fn main() i32 {
     match RsaPublicKey.from_der("x") {
         Ok(k) => {
@@ -550,7 +562,7 @@ pub fn main() i32 {
     }
 }
 """
-MACRO_USE = """import std.crypto.rsa
+MACRO_USE = """import crypto.rsa
 fn parse_key(comptime ok: Ast(.Expr)) Tokens {
     quote {
         let k = rsa.RsaPublicKey.from_der("x")?
@@ -589,12 +601,13 @@ class LinkTests(unittest.TestCase):
             return f.read().split("\n")[:-1]
 
     def build(self, text: str, extra: list[str] | None = None, name: str = "p", env: dict[str, str] | None = None):
-        src = write(os.path.join(self.d, name + ".charmi"), text)
         e = dict(self.env)
         if env is not None:
             e.update(env)
-        return charmi0(["build", src, "--static", "--llvm-libc", self.libc, "-o", os.path.join(self.d, name + ".out")]
-                       + (extra or []), env_extra=e)
+        args = ["--static", "--llvm-libc", self.libc, "-o", os.path.join(self.d, name + ".out")] + (extra or [])
+        if "import crypto." in text:
+            return charmi0(["build"] + args, cwd=crypto_app(self.d, name, text), env_extra=e)
+        return charmi0(["build", write(os.path.join(self.d, name + ".charmi"), text)] + args, env_extra=e)
 
     def test_link_flags_crypto_and_ssl_are_linked_dl_is_refused(self):
         flags, refused = staticlink.link_flags(["crypto", "m", "z"])
@@ -664,7 +677,8 @@ class LinkTests(unittest.TestCase):
         ossl = fake_openssl(os.path.join(self.d, "ossl"))
         pkg = os.path.join(self.d, "pkg")
         write(os.path.join(pkg, "charmi.toml"),
-              '[package]\nname = "pkg"\n\n[build]\nstatic = true\nllvm-libc = "' + self.libc + '"\nopenssl = "../ossl"\n')
+              '[package]\nname = "pkg"\n\n[build]\nstatic = true\nllvm-libc = "' + self.libc + '"\nopenssl = "../ossl"\n\n'
+              + CRYPTO_DEPENDENCY)
         write(os.path.join(pkg, "src", "main.charmi"), OPENSSL_USE)
         r = charmi0(["build", "-o", os.path.join(pkg, "p")], cwd=pkg, env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -755,7 +769,7 @@ pub fn main() i32 {
                            ("facade", "import std.crypto\nimport std.crypto.random\npub fn main() i32 { 0 }\n"),
                            ("block", '@link("crypto")\nextern "c" { fn OpenSSL_version_num() u64 }\n'
                                      'pub fn main() i32 { 0 }\n'),
-                           ("item", "import std.crypto.rsa.RsaPublicKey\nfn f(k: RsaPublicKey) void { k.deinit() }\n"
+                           ("item", "import crypto.rsa.RsaPublicKey\nfn f(k: RsaPublicKey) void { k.deinit() }\n"
                                     "pub fn main() i32 { 0 }\n")):
             with self.subTest(form=name):
                 r = self.build(text, name=name)
@@ -830,8 +844,8 @@ pub fn main() i32 {{
     @slow
     def test_crypto_in_a_dynamic_build_is_untouched(self):
         # --no-static: the host's libcrypto, no OpenSSL entry asked for
-        src = write(os.path.join(self.d, "d.charmi"), OPENSSL_USE)
-        r = charmi0(["build", src, "--no-static", "--emit-obj", os.path.join(self.d, "d.o")], env_extra=self.env)
+        pkg = crypto_app(self.d, "d", OPENSSL_USE)
+        r = charmi0(["build", "--no-static", "--emit-obj", os.path.join(self.d, "d.o")], cwd=pkg, env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_help_documents_openssl(self):
@@ -913,8 +927,8 @@ class RealOpensslTests(unittest.TestCase):
                 self.assertIn("OpenSSL 3.5.9 (" + arch + ", built against LLVM-libc " + staticlink.libc_recipe(libc), text)
                 self.assertTrue(os.path.isfile(os.path.join(ossl, "LICENSE.txt")))
         _, ossl = self.pair_or_skip("x86_64")
-        from tests.unit.test_std_crypto import CRYPTO_DIR, extern_signatures
-        with open(os.path.join(CRYPTO_DIR, "openssl.charmi"), encoding="utf-8") as fh:
+        from tests.unit.test_std_crypto import OPENSSL_SRC, extern_signatures
+        with open(os.path.join(OPENSSL_SRC, "openssl.charmi"), encoding="utf-8") as fh:
             text = fh.read()
         block = text[text.index('extern "c" {'):]
         ours = extern_signatures(block[:block.index("\n}")])
@@ -948,7 +962,9 @@ class RealOpensslTests(unittest.TestCase):
 
     def run_program(self, arch: str, prog: str, tmp: str) -> None:
         from tests.run_tests import parse_expectations
-        with open(os.path.join(REPO, prog), encoding="utf-8") as f:
+        is_package = os.path.isdir(os.path.join(REPO, prog))  # a package test: its directives are in src/main.charmi
+        with open(os.path.join(REPO, prog, "src", "main.charmi") if is_package else os.path.join(REPO, prog),
+                  encoding="utf-8") as f:
             exp = parse_expectations(f.read())
         exe = os.path.join(tmp, os.path.basename(prog) + "-" + arch)
         env: dict[str, str] = {}
@@ -963,7 +979,10 @@ class RealOpensslTests(unittest.TestCase):
             env["CC"] = z + " cc -target aarch64-linux-none"
             q = shutil.which("qemu-aarch64")
             argv_run = [q, exe] if q else [exe]
-        r = charmi0(["build", os.path.join(REPO, prog), "--target", triple, "-o", exe], env_extra=env)
+        if is_package:
+            r = charmi0(["build", "--target", triple, "-o", exe], cwd=os.path.join(REPO, prog), env_extra=env)
+        else:
+            r = charmi0(["build", os.path.join(REPO, prog), "--target", triple, "-o", exe], env_extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.check_static(exe)
         p = run_with_timeout(argv_run + exp.run_args, 180)
@@ -991,8 +1010,8 @@ class RealOpensslTests(unittest.TestCase):
             sums = []
             for k in range(2):
                 exe = os.path.join(tmp, f"c{k}")
-                r = charmi0(["build", os.path.join(REPO, "examples", "40_crypto.charmi"), "--static", "-o", exe,
-                             "--no-cache"], env_extra={"PYTHONHASHSEED": str(k + 1)})
+                r = charmi0(["build", "--static", "-o", exe, "--no-cache"], cwd=os.path.join(REPO, "examples", "packages", "crypto_rsa"),
+                            env_extra={"PYTHONHASHSEED": str(k + 1)})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(exe, "rb") as f:
                     sums.append(f.read())

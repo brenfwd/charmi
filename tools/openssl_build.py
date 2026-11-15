@@ -61,7 +61,7 @@ sys.path.insert(0, HERE)
 
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
-# OpenSSL 3.5 is the LTS line (supported to 2030-04-08); std/crypto/openssl.charmi
+# OpenSSL 3.5 is the LTS line (supported to 2030-04-08); packages/crypto/src/openssl.charmi
 # binds the OpenSSL 3 ABI, so 3.6 and 4.x are not tried (D-459).
 OPENSSL_VERSION = "3.5.9"
 TARBALL_NAME = "openssl-" + OPENSSL_VERSION + ".tar.gz"

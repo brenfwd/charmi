@@ -1,0 +1,169 @@
+import crypto.rsa
+// OpenSSL from several threads and from fibers at once (phase 7e, decisions
+// D-459): libcrypto's RCU lock, its per-thread ERR state and per-thread DRBGs
+// under LLVM-libc's pthread and C11 primitives (the dynamic build runs the
+// same program against glibc's).  Four `std.thread` threads each do 200
+// AES-256-GCM seal / open round trips with a key of their own (one tampered
+// tag per thread is rejected) while the main thread runs three fibers doing
+// 50 round trips each and then generates two RSA keys (1024 bits), encrypts
+// to each public key and decrypts with the private one.  The output is the
+// counts, not the timing.
+// expect-output:
+// threads: 4 x 200 round trips, 4 x 1 tampered tag rejected
+// fibers: 3 x 50 round trips
+// rsa: two keys, each decrypts its own message, keys differ: true
+import std.collections.List
+import std.crypto.aes
+import std.crypto.ct
+import std.crypto.random
+import std.fiber
+import std.io
+import std.mem
+import std.str.fmt
+import std.sync.Atomic
+import std.thread
+
+const NONCE: [12]u8 = [9u8] ** 12
+
+// `n` seal / open round trips under a key made from `seed`: (those that
+// decrypted back, tampered tags rejected).
+fn rounds(seed: u8, n: u32, tamper: bool) (u32, u32) {
+    let key: [32]u8 = [seed] ** 32
+    var g = match aes.Aes256Gcm.init(&key) {
+        Ok(g) => g,
+        Err(_) => return (0, 0),
+    }
+    var good: u32 = 0
+    var rejected: u32 = 0
+    var i: u32 = 0
+    while i < n {
+        let msg: [24]u8 = [seed] ** 24
+        var sealed: [24]u8 = [0u8] ** 24
+        var tag: [16]u8 = [0u8] ** 16
+        match g.seal(&NONCE, "aad", &msg, &mut sealed, &mut tag) {
+            Ok(_) => {
+                var back: [24]u8 = [0u8] ** 24
+                if tamper and i == 0 {
+                    var bad = tag
+                    bad[0] = bad[0] ^ 1
+                    match g.open(&NONCE, "aad", &sealed, &bad, &mut back) {
+                        Err(_) => { rejected = rejected +% 1 },
+                        Ok(_) => {},
+                    }
+                }
+                match g.open(&NONCE, "aad", &sealed, &tag, &mut back) {
+                    Ok(_) => { if ct.eq(&back, &msg) { good = good +% 1 } },
+                    Err(_) => {},
+                }
+            },
+            Err(_) => {},
+        }
+        i = i +% 1
+    }
+    g.deinit()
+    (good, rejected)
+}
+
+fn fiber_rounds(seed: u8, good: &Atomic(u32)) void {
+    let r = rounds(seed, 50, false)
+    let _ = good.fetch_add(r.0, .Relaxed)
+}
+
+// Generates a key, encrypts `msg` to its public half (through the DER) and
+// decrypts it with the private half; appends the public DER to `der`.
+fn rsa_round(rng: &random.Random, a: mem.Allocator, msg: []u8, der: &mut List(u8)) !bool {
+    let k = rsa.RsaPrivateKey.generate(rng, 1024)?
+    errdefer k.deinit()
+    k.public_key_der(der)?
+    let pk = rsa.RsaPublicKey.from_der(der.as_slice())?
+    errdefer pk.deinit()
+    var c = List(u8).init(a)
+    errdefer c.deinit()
+    pk.encrypt_pkcs1v15(rng, msg, &mut c)?
+    var back = List(u8).init(a)
+    errdefer back.deinit()
+    k.decrypt_pkcs1v15(c.as_slice(), &mut back)?
+    let ok = ct.eq(back.as_slice(), msg)
+    back.deinit()
+    c.deinit()
+    pk.deinit()
+    k.deinit()
+    Ok(ok)
+}
+
+fn rsa_ok(rng: &random.Random, a: mem.Allocator, msg: []u8, der: &mut List(u8)) bool {
+    match rsa_round(rng, a, msg, der) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let alloc = env.allocator()
+    let s = fiber.Scheduler.init(alloc, env.clock())?
+    // no `?` from here to the end of the work: every handle is joined
+    let fgood = Atomic(u32).init(0)
+    // four threads, running while the rest of main goes on
+    var ts = List(thread.JoinHandle((u32, u32))).init(alloc)
+    var k: u8 = 1
+    while k <= 4 {
+        match thread.spawn(alloc, 128 * 1024, fn |k| () (u32, u32) { rounds(k, 200, true) }) {
+            Ok(h) => match ts.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => { let _ = back.join() },
+            },
+            Err((_, f)) => { let _ = f() },
+        }
+        k = k +% 1
+    }
+    // three fibers on this thread
+    var fs = List(fiber.JoinHandle(void)).init(alloc)
+    var q: u8 = 11
+    while q <= 13 {
+        match s.spawn(128 * 1024, fn |q, &fgood| () void { fiber_rounds(q, &fgood) }) {
+            Ok(h) => match fs.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => { back.join() },
+            },
+            Err((_, f)) => {
+                var g = f
+                g()
+            },
+        }
+        q = q +% 1
+    }
+    s.run()
+    let fempty = for h in fs.drain() { h.join() }
+    fempty.free_empty()
+    s.close()
+    // two RSA keys while the threads may still be running
+    var d1 = List(u8).init(alloc)
+    var d2 = List(u8).init(alloc)
+    let r1 = rsa_ok(env.random(), alloc, "first message", &mut d1)
+    let r2 = rsa_ok(env.random(), alloc, "second message", &mut d2)
+    let differ = not ct.eq(d1.as_slice(), d2.as_slice())
+    d1.deinit()
+    d2.deinit()
+    var total: u32 = 0
+    var rej: u32 = 0
+    let tempty = for h in ts.drain() {
+        let r = h.join()
+        total = total +% r.0
+        rej = rej +% r.1
+    }
+    tempty.free_empty()
+    let fcount = fgood.into_inner()
+    fmt("threads: 4 x {} round trips, 4 x {} tampered tag rejected\n", total / 4, rej / 4).write_to(
+        w,
+    )?
+    w.print("fibers: 3 x {} round trips\n", fcount / 3)?
+    w.print(
+        "rsa: two keys, each decrypts its own message, keys differ: {}\n",
+        r1 and r2 and differ,
+    )?
+    env.finish()
+    Ok({})
+}

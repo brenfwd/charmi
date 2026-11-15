@@ -1,0 +1,237 @@
+import crypto.rsa
+// std.crypto with earlier features (phase 6f, decisions D-368..D-374):
+// * linearity: ciphers and keys consumed exactly once on every path --
+//   block tail, `if` / `else`, `match` arm, after `open`'s `Err` --, under
+//   `errdefer` (spec 4.6), and through a generic instance constrained by an
+//   interface;
+// * `dyn io.Writer`: a test-local `EncryptingWriter` wraps a `dyn
+//   io.Writer` and satisfies `io.Writer` (a stream cipher's shape); it is
+//   used statically, since making it a `dyn` view would make its `write`
+//   recursive for P006, as for std.compress's `ZlibWriter` (D-366);
+// * borrows: `&Random` from `env.random()` beside `env.stdout()` and
+//   `env.clock()`;
+// * comptime: `ct.eq` of two `const` arrays evaluates; a macro-made seal
+//   and an untaken `comptime if` naming `rsa`;
+// * modules: `import std.crypto.*` beside `import std.crypto.aes` and the
+//   umbrella `std.crypto`;
+// * 5g's SHA-1 hex digest.
+// expect-output:
+// comptime ct.eq: true false
+// tail, if, match: 3 3 3
+// open after a tampered tag: AuthFailed, cipher reused: ok
+// macro-made seal: 22 bytes + tag
+// generic instance: ok
+// encrypting writer: 31 bytes, decrypts back: true
+// random beside stdout and clock: 16 bytes
+// sha1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+import std.crypto
+import std.crypto.aes
+import std.crypto.*
+import std.hash
+import std.hash.sha1
+import std.io
+import std.str.fmt
+
+const CryptoError = aes.CryptoError
+const IoError = io.IoError
+
+const A: [4]u8 = [1, 2, 3, 4]
+const B: [4]u8 = [1, 2, 3, 4]
+const C: [4]u8 = [1, 2, 3, 5]
+const SAME = ct.eq(&A, &B)
+const DIFF = ct.eq(&A, &C)
+
+const KEY: [16]u8 = [7u8] ** 16
+const IV: [16]u8 = [9u8] ** 16
+
+// By block tail: the cipher is consumed by the tail expression's call.
+fn by_tail(buf: []mut u8) CryptoError!usize {
+    var c = crypto.Aes128Cfb8.encryptor(&KEY, &IV)?
+    errdefer c.deinit()
+    c.update_in_place(buf)?
+    {
+        c.deinit()
+        Ok(buf.len)
+    }
+}
+
+fn by_if(buf: []mut u8, early: bool) CryptoError!usize {
+    var c = crypto.Aes128Cfb8.encryptor(&KEY, &IV)?
+    errdefer c.deinit()
+    if early {
+        c.deinit()
+        return Ok(0)
+    } else {
+        c.update_in_place(buf)?
+        c.deinit()
+    }
+    Ok(buf.len)
+}
+
+fn by_match(buf: []mut u8) CryptoError!usize {
+    match crypto.Aes128Cfb8.encryptor(&KEY, &IV) {
+        Ok(c) => {
+            var c2 = c
+            let r = c2.update_in_place(buf)
+            c2.deinit()
+            r?
+            Ok(buf.len)
+        },
+        Err(e) => Err(e),
+    }
+}
+
+// A stream cipher's shape, for a constrained generic.
+const InPlace = interface {
+    fn update_in_place(self: &mut Self, buf: []mut u8) CryptoError!void
+    fn deinit(self: Self) void
+}
+
+// Consumes `c` on both paths.
+fn run_and_free(comptime T: InPlace, c: T, buf: []mut u8) CryptoError!void {
+    var x = c
+    let r = x.update_in_place(buf)
+    x.deinit()
+    r
+}
+
+// A writer that encrypts what it is given before passing it on.
+const EncryptingWriter = @satisfies(io.Writer) linear struct {
+    inner: dyn io.Writer,
+    cipher: aes.Aes128Cfb8,
+
+    fn write(self: &mut Self, buf: []u8) IoError!usize {
+        var tmp: [64]u8 = [0u8] ** 64
+        let n = buf.len.min(64)
+        let src = buf.slice(0, n) ?? return Err(IoError.Short)
+        let ts: []mut u8 = &mut tmp
+        let dst = ts.slice_mut(0, n) ?? return Err(IoError.Short)
+        match self.cipher.update(src, dst) {
+            Ok(_) => {},
+            Err(_) => return Err(IoError.Short),
+        }
+        self.inner.write_all(dst)?
+        Ok(n)
+    }
+
+    fn flush(self: &mut Self) IoError!void { self.inner.flush() }
+
+    fn finish(self: Self) void {
+        let EncryptingWriter { inner: _, cipher } = self
+        cipher.deinit()
+    }
+}
+
+// A fixed-capacity sink.
+const Sink = struct {
+    buf: [256]u8,
+    len: usize,
+
+    fn write(self: &mut Self, data: []u8) IoError!usize {
+        for b in data {
+            if self.len >= 256 { return Err(IoError.Short) }
+            self.buf[self.len] = b
+            self.len = self.len + 1
+        }
+        Ok(data.len)
+    }
+
+    fn flush(self: &mut Self) IoError!void { Ok({}) }
+}
+
+fn sealed_len(comptime g: Ast(.Expr), comptime msg: Ast(.Expr), comptime n: Ast(.Expr)) Tokens {
+    quote {
+        let mnonce: [12]u8 = [1u8] ** 12
+        var mout: [64]u8 = [0u8] ** 64
+        let mos: []mut u8 = &mut mout
+        let mmsg: []u8 = $msg
+        let mdst = mos.slice_mut(0, mmsg.len) ?? return Err(error.Slice)
+        var mtag: [16]u8 = [0u8] ** 16
+        ($g).seal(&mnonce, "", mmsg, mdst, &mut mtag)?
+        $n = mdst.len
+    }
+}
+
+fn gcm_paths(w: dyn io.Writer) !void {
+    let key: [32]u8 = [5u8] ** 32
+    let nonce: [12]u8 = [6u8] ** 12
+    var g = crypto.Aes256Gcm.init(&key)?
+    errdefer g.deinit()
+    var c: [8]u8 = [0u8] ** 8
+    var tag: [16]u8 = [0u8] ** 16
+    g.seal(&nonce, "aad", "message!", &mut c, &mut tag)?
+    tag[0] = tag[0] ^ 1
+    var out: [8]u8 = [0u8] ** 8
+    let r = g.open(&nonce, "aad", &c, &tag, &mut out)
+    var name: []u8 = "?"
+    match r {
+        Err(CryptoError.AuthFailed) => { name = "AuthFailed" },
+        _ => {},
+    }
+    tag[0] = tag[0] ^ 1
+    g.open(&nonce, "aad", &c, &tag, &mut out)?
+    let reused: []u8 = if ct.eq(&out, "message!") { "ok" } else { "broken" }
+    w.print("open after a tampered tag: {}, cipher reused: {}\n", name, reused)?
+    var n: usize = 0
+    sealed_len({ g }, { "macro-made message...." }, { n })
+    w.print("macro-made seal: {} bytes + tag\n", n)?
+    g.deinit()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    w.print("comptime ct.eq: {} {}\n", SAME, DIFF)?
+    comptime if false {
+        // untaken: only name-resolved
+        let k = rsa.RsaPrivateKey.generate(env.random(), 1024)?
+        k.deinit()
+    }
+    var b1: [3]u8 = [1u8] ** 3
+    var b2: [3]u8 = [1u8] ** 3
+    var b3: [3]u8 = [1u8] ** 3
+    let t = by_tail(&mut b1)?
+    let i = by_if(&mut b2, false)?
+    let m = by_match(&mut b3)?
+    w.print("tail, if, match: {} {} {}\n", t, i, m)?
+    gcm_paths(w)?
+    // the generic instance decrypts what `by_tail` encrypted
+    var b4: [3]u8 = b1
+    run_and_free(aes.Aes128Cfb8, crypto.Aes128Cfb8.decryptor(&KEY, &IV)?, &mut b4)?
+    let ok: []u8 = if ct.eq(&b4, &[1u8, 1, 1]) and not ct.eq(&b1, &b4) { "ok" } else { "broken" }
+    w.print("generic instance: {}\n", ok)?
+
+    var sink = Sink { buf: [0u8] ** 256, len: 0 }
+    var ew = EncryptingWriter {
+        inner: dyn io.Writer(&mut sink),
+        cipher: aes.Aes128Cfb8.encryptor(&KEY, &IV)?
+    }
+    let text = "a stream cipher behind a Writer"
+    let wr = io.Writer.write_all(&mut ew, text)
+    ew.finish()
+    wr?
+    var dec = aes.Aes128Cfb8.decryptor(&KEY, &IV)?
+    errdefer dec.deinit()
+    let got = sink.buf.slice(0, sink.len) ?? return Err(error.Slice)
+    var plain: [64]u8 = [0u8] ** 64
+    let ps: []mut u8 = &mut plain
+    let pd = ps.slice_mut(0, got.len) ?? return Err(error.Slice)
+    dec.update(got, pd)?
+    dec.deinit()
+    w.print("encrypting writer: {} bytes, decrypts back: {}\n", sink.len, ct.eq(pd, text))?
+
+    let rng = env.random()
+    let clock = env.clock()
+    let start = clock.now()
+    var secret: [16]u8 = [0u8] ** 16
+    rng.fill(&mut secret)?
+    let _ = clock.now().since(start)
+    w.print("random beside stdout and clock: {} bytes\n", secret.len)?
+    let d = sha1.digest("abc")
+    let hx = hash.to_hex(20, &d)
+    w.print("sha1(\"abc\") = {}\n", &hx)?
+    env.finish()
+    Ok({})
+}

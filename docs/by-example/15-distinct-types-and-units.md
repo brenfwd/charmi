@@ -16,6 +16,8 @@ const Millis = distinct(.additive, .scale = Seconds / 1000) i64  // 1 Millis is 
 const Micros = distinct(.additive, .scale = Millis / 1000) i64
 const Kilometers = distinct(.additive, .scale = Meters * 1000) f64
 const Hours = distinct(.additive, .scale = Seconds * 3600) f64
+@unit_symbol("nmi")  // its symbol after `in`: `f64 in nmi`, `3.0 in nmi`
+const NauticalMiles = distinct(.additive, .scale = Meters * 1852) f64
 
 fn speed(d: Meters, t: Seconds) Speed { d / t }
 
@@ -50,6 +52,17 @@ pub fn main(env: Env) !void {
     let fall: f64 in s = 2.0
     let drop: f64 in m = g * fall * fall / 2.0
     out.println("falls {:?} in {:?}", drop, fall)?
+    let thrust = 2.5 in kN  // a literal in a unit; any SI prefix on any SI symbol
+    let pulse = 250 in ms  // over i64: `ms` has whole milliseconds
+    out.println(
+        "{:?} is {:?}; {:?} is {:?}",
+        thrust,
+        thrust.to(f64 in N),
+        pulse,
+        pulse.to(i64 in µs),
+    )?
+    out.println("a foot is {:?}", (12.0 in inch).to(f64 in m))?  // `inch`: `in` is a keyword
+    out.println("{:?} is {} m", 3.0 in nmi, (3.0 in nmi).to(Meters))?
     let t = Seconds.from(1.2346)
     if t.to_round(Millis) is Some(ms) { out.println("{} s is {} ms", t, ms)? }  // ?Millis: NaN has none
     let early = Micros.from(-1500)
@@ -69,6 +82,9 @@ debug 5.0 Speed, unit Speed
 lap speed 200.0 m/s
 90 km/h is 25.0 m/s
 falls 19.62 m in 2.0 s
+2.5 kN is 2500.0 N; 250 ms is 250000 µs
+a foot is 0.3048 m
+3.0 nmi is 5556.0 m
 1.2346 s is 1235 ms
 -1500 Micros: floor -2, round -2, ceil -1
 ```

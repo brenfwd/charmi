@@ -30,6 +30,10 @@ FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Tracebac
 UNITTEST_HEADER = re.compile(r"^(?:ERROR|FAIL): ")
 NESTED_HEADER = re.compile(r"^\s*(?:ERROR|FAIL): \w+ \(")  # a test run nested in another (a ci.sh stage)
 BLOCK_END = re.compile(r"^={20,}$|^==== ci\.sh: ")  # a unittest separator or the next ci.sh stage
+# A runner's closing line (bun/npm: `error: script "test:crosscheck" exited with code 1`) says only that a script
+# failed: the failure is the output before it.  Passing lines (`✓ ...`) are left out of that context.
+RUNNER_EXIT = re.compile(r'^error: script "[^"]*" exited with code \d+')
+PASSING_LINE = re.compile(r"^\s*(?:✓|\$ )")
 
 
 def print_failures(lines: list[str], limit: int, where: str, first_line: int = 1, skip: range = range(0)) -> None:
@@ -245,7 +249,13 @@ def print_stage_failures(lines: list[str], stages: list[Stage], path: str) -> No
 
 
 def print_block_at(rows: list[str], start: int, first_line: int, label: str) -> range:
-    """Print the failure block starting at rows[start]; the indices of the rows it covers."""
+    """Print the failure block starting at rows[start]; the indices of the rows it covers.  For a runner's closing
+    line, the block is the output before it (RUNNER_EXIT)."""
+    if RUNNER_EXIT.match(rows[start]):
+        context = [i for i in range(start) if rows[i].strip() and not PASSING_LINE.match(rows[i])][-WHY_BLOCK_LINES:]
+        print(f"-- {label} (line {start + first_line}: {clip(rows[start])}); the output before it:")
+        print("\n".join(clip(rows[i]) for i in context))
+        return range(context[0] if context else start, start + 1)
     block = failure_block(rows, start, WHY_BLOCK_LINES)
     print(f"-- {label} (line {start + first_line})")
     print("\n".join(clip(row) for row in block))
