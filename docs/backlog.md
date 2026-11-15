@@ -554,13 +554,14 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 
 ## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
 
-- **Interface method macros** (lane `method-macros-b`, M): a method macro as a default method of `io.Writer`, so
-  `w.println("x = {}", x)` / `w.print(..)` work on `List(u8)`, `dyn Writer` and user writers; then a codemod of
-  the 553 `io.println(&mut x, ..)` and the `fmt(..).write_to(w)` sites.
-- **A fixed `Ast` parameter given a plain expression** (`l.expect_eq(1)` for `comptime want: Ast(.Expr)`) is a bare
-  T001 `expected Ast(.Expr), found integer constant`; add a help `pass code as a brace argument: expect_eq({ 1 })`
-  (S; the coercion of a code argument in `calls.check_args`).
-- **`out.println(\\multi {}` / `\\line)`**: a multi-line `\\` string is not taken for a format (`io.line_call` tests
-  the first character for `"`); read the literal's kind through `as_lit()` once `meta` exposes it (S).
+- **`io.Writer.println` / `print` (phase B of lane `method-macros-b`, S, after the seed refresh on its master
+  commit):** the compiler side (interface method macros, D-3062) landed in phase A; the seed rejects an interface's
+  `comptime self` (C005), so std waits.  Then `uv run python tools/codemods/method_macros_println.py --all --write`
+  over examples, tests and std (138 / 1,694 / 82 sites; charmc 0), replacing `Writer.print(self, s)` by the macro.
+- **Completion of interface method macros** (D-3062): `s.` on a value offers its own methods only; the LSP index
+  has no satisfaction relation, so `s.println` from `io.Writer` is not offered (M: an index of interface macros and a
+  structural check in `member_items`).
+- **Several interfaces declaring the same method macro** for one receiver: the first declared applies (D-3062);
+  Rust reports E0034 "multiple applicable items".  Report it when a second real case appears (S).
 - **Default arguments** (lane `default-args`, M): D-3061's design (parser `Param.default`, `check_args` filling the
   suffix from the field-default evaluator, formatter, signature help, by-example 04-functions).

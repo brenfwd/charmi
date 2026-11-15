@@ -33,8 +33,10 @@ import resolve.SymKind
 import sema.body.BodyChecker
 import sema.body.ScopeId
 import sema.coerce
+import sema.defaults
 import sema.expr
 import sema.helpers
+import sema.interfaces
 import sema.macro_util
 import sema.state
 import sema.state.Checker
@@ -1012,7 +1014,11 @@ pub const SelfCode = enum { Tokens, Expr }
 /// `sym`'s first parameter as a method macro's `self`: `comptime self: Tokens` or `comptime self: Ast(.Expr)` of
 /// a function returning code; else None.
 pub fn self_param(ck: &Checker, sym: SymId) ?SelfCode {
-    let d = fn_decl_sym(ck, sym) ?? return None
+    self_code(ck, fn_decl_sym(ck, sym) ?? return None)
+}
+
+/// `self_param` of the declaration `d`: how a method macro declared as `d` takes its receiver, else None.
+pub fn self_code(ck: &Checker, d: ast.FnDecl) ?SelfCode {
     if not macro_util.returns_code(&ck.ast, d.ret) { return None }
     let p0 = *(ck.ast.list(d.params).get(0) ?? return None)
     let prm = param_of(ck, p0) ?? return None
@@ -1044,6 +1050,85 @@ pub fn expand_method_call(
 ) Abort!?NodeId {
     ck.mac.method_calls.insert(call_n.i, sym)?
     expand_macro_call(ck, call_n, sym, "Expr", owner, scope)
+}
+
+/// A method macro an interface declares (`fn println(comptime self: Ast(.Expr), ..) Tokens { .. }` in its body):
+/// no member, but `x.println(..)` expands it for every `x` whose type satisfies the interface (D-3062).
+pub const IfaceMacro = struct {
+    pub iface: TypeId,
+    pub decl: NodeId,
+    /// The function the expansion calls, made on first use (`defaults.new_fn_sym`).
+    pub sym: ?SymId,
+}
+
+/// The interface method macro `name` for a receiver of type `t` (through references), with `t`'s own associated
+/// functions searched first by the caller: of the interface of a `dyn I` (or one `I` embeds), of a type parameter's
+/// constraint, else of an interface visible here that the concrete `t` satisfies, the first in declaration order
+/// (D-3062).  The index in `Macros.iface_macros`.
+pub fn iface_method_macro(ck: &mut Checker, t: TypeId, name: []u8) Abort!?usize {
+    var k: usize = 0
+    while k < ck.mac.iface_macros.len() {
+        let im = *(ck.mac.iface_macros.get(k) ?? break)
+        k += 1
+        let d = match ck.ast.get(im.decl) {
+            Some(n) => match n.kind { Kind.FnDecl(f) => f, _ => continue },
+            None => continue,
+        }
+        if ck.ast.name(d.name) != name { continue }
+        if receiver_has(ck, t, im.iface)? { return Ok(Some(k - 1)) }
+    }
+    Ok(None)
+}
+
+/// A receiver of type `t` can call the method macros of the interface `it` (D-3062).
+fn receiver_has(ck: &mut Checker, t: TypeId, it: TypeId) Abort!bool {
+    if ck.ts.kind(t) is types.Ty.Dyn(p) { return embeds_iface(ck, p.to, it) }
+    if types.constraint_of(&ck.ts, t) is Some(c) { return embeds_iface(ck, c, it) }
+    if not is_nominal_ty(ck, t) { return Ok(false) }
+    match ck.ts.iface_of(it) {
+        Some(info) => if info.has_error or not info.built { return Ok(false) },
+        None => return Ok(false),
+    }
+    if not interfaces.interface_visible(ck, it) { return Ok(false) }
+    Ok(interfaces.satisfies(ck, t, it, None)?.len == 0)
+}
+
+/// `outer` is the interface `inner` or embeds it.
+fn embeds_iface(ck: &Checker, outer: TypeId, inner: TypeId) Abort!bool {
+    var todo = List(TypeId).init(ck.alloc)
+    defer todo.deinit()
+    todo.push(outer)?
+    var k: usize = 0
+    while k < todo.len() {
+        let it = *(todo.get(k) ?? break)
+        k += 1
+        if it == inner { return Ok(true) }
+        if ck.ts.iface_of(it) is Some(info) { todo.extend_from_slice(info.embeds.as_slice())? }
+    }
+    Ok(false)
+}
+
+/// The function of the interface method macro `k` (`Macros.iface_macros`), made once, named `I.m` in the
+/// interface's module.
+pub fn iface_macro_sym(ck: &mut Checker, k: usize) Abort!SymId {
+    let im = *(ck.mac.iface_macros.get(k) ?? return Err(Abort.Internal))
+    if im.sym is Some(s) { return Ok(s) }
+    let (module, iname, exported, pkg) = match ck.ts.iface_of(im.iface) {
+        Some(info) => (info.module, info.name, info.exported, info.package_exported),
+        None => return Err(Abort.Internal),
+    }
+    let mname = match ck.ast.get(im.decl) {
+        Some(n) => match n.kind { Kind.FnDecl(f) => f.name, _ => return Err(Abort.Internal) },
+        None => return Err(Abort.Internal),
+    }
+    let mk = ck.ds.mark()
+    state.push_types_text(ck, iname)?
+    ck.ds.push(".")?
+    ck.ds.push(ck.ast.name(mname))?
+    let qual = ck.ds.since(mk)
+    let s = defaults.new_fn_sym(ck, im.decl, module, qual, exported, pkg)?
+    if ck.mac.iface_macros.get_mut(k) is Some(x) { x.sym = Some(s) }
+    Ok(s)
 }
 
 fn is_nominal_ty(ck: &Checker, t: TypeId) bool {
@@ -1567,6 +1652,10 @@ pub const Macros = linear struct {
     pub mut literal_topics: List(state.LiteralTopic),
     /// Each `x.m(..)` of a method macro being expanded, and the macro (D-3060).
     pub mut method_calls: OrderedMap(ids.NodeId, SymId),
+    /// The method macros interfaces declare, in declaration order (D-3062).
+    pub mut iface_macros: List(IfaceMacro),
+    /// Each `x.m(..)` of an interface method macro whose receiver `x` is passed borrowed, as `(&mut x)` (D-3062).
+    pub mut borrowed_receivers: OrderedMap(ids.NodeId, bool),
 
     pub fn init(alloc: Allocator) Macros {
         Macros {
@@ -1583,6 +1672,8 @@ pub const Macros = linear struct {
             this_uses: List(SpanType).init(alloc),
             literal_topics: List(state.LiteralTopic).init(alloc),
             method_calls: OrderedMap(ids.NodeId, SymId).init(alloc),
+            iface_macros: List(IfaceMacro).init(alloc),
+            borrowed_receivers: OrderedMap(ids.NodeId, bool).init(alloc),
         }
     }
 
@@ -1605,6 +1696,8 @@ pub const Macros = linear struct {
             this_uses,
             literal_topics,
             method_calls,
+            iface_macros,
+            borrowed_receivers,
         } = self
         expanding.deinit()
         expansions.deinit()
@@ -1619,5 +1712,7 @@ pub const Macros = linear struct {
         this_uses.deinit()
         literal_topics.deinit()
         method_calls.deinit()
+        iface_macros.deinit()
+        borrowed_receivers.deinit()
     }
 }
