@@ -86,7 +86,8 @@ free
 
 - An annotation type is a struct marked `@annotation`. `@label(name = "user id")` is checked like the literal
   `label { name: "user id" }`; a left-out field takes its default (`?T` is `None`, `bool` is `false`). Writing or
-  reading an unmarked struct (`@User`, `f.annotation(User)`) is an error that asks you to mark it.
+  reading an unmarked struct (`@User`, `f.annotation(User)`) is an error that asks you to mark it, so an ordinary
+  struct or a typo can never pass for an annotation and read `None` silently.
 - Read one with `f.annotation(label)` on a field row (`v.annotation(label)` on a variant row), or `annotation.of_field(T, "name", label)` from
   `std.meta.annotation`.
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
