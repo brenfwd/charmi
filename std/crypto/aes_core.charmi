@@ -34,6 +34,9 @@ import std.testing
 /// Up to four blocks as bit planes (see the module comment).
 pub(package) const Planes = [8]u64
 
+// A round key's planes (lane 0 only; `rep` spreads it over the four lanes).
+const RoundMask = [8]u16
+
 // Blocks per `Planes` value, and the bits each one takes.
 const LANES: usize = 4
 const LANE_BITS: usize = 16
@@ -59,10 +62,11 @@ const COL_UP: u64 = rep(0x8888)
 // The most rounds (AES-256) and the round-key count it needs.
 const MAX_ROUNDS: usize = 14
 
-/// An expanded key: each round key as `Planes`, in all four lanes, and in
+/// An expanded key: each round key as a `RoundMask` (kept narrow: this sits in
+/// every cipher state, and std.pipe copies those around fiber stacks), and in
 /// byte form for the AES instructions.
 pub(package) const Schedule = struct {
-    rk: [15]Planes,
+    rk: [15]RoundMask,
     keys: aes_hw.Keys,
     // 10, 12 or 14.
     rounds: usize,
@@ -81,7 +85,7 @@ pub(package) const Schedule = struct {
         var w: [60]u32 = [0u32] ** 60
         let rounds = expand(key, nk, &mut w)
         var s = Schedule {
-            rk: [[0u64] ** 8] ** 15,
+            rk: [[0u16] ** 8] ** 15,
             keys: aes_hw.Keys { rk: [[0u8] ** 16] ** 15, rounds: rounds },
             rounds: rounds,
             hw: hardware and aes_hw.has_aes(),
@@ -95,8 +99,10 @@ pub(package) const Schedule = struct {
                     block[4 * c + b] = word.shr_wrapping((24 - 8 * b).truncate(u32)).truncate(u8)
                 }
             }
-            put_block(&mut s.rk[r], 0, &block)
-            for i in 0usize..8usize { s.rk[r][i] = rep(s.rk[r][i]) }
+            var q: Planes = [0u64] ** 8
+            put_block(&mut q, 0, &block)
+            for i in 0usize..8usize { s.rk[r][i] = q[i].truncate(u16) }
+            wipe_planes(&mut q)
             s.keys.rk[r] = block
             ct.zero(&mut block)
         }
@@ -134,7 +140,11 @@ pub(package) const Schedule = struct {
 
     /// Overwrites the round keys with zeros (a store the optimizer keeps).
     pub(package) fn wipe(self: &mut Self) void {
-        for r in 0usize..15usize { wipe_planes(&mut self.rk[r]) }
+        // SAFETY: `rk` is 240 writable bytes, viewed as bytes only for this call.
+        let bytes = unsafe {
+            mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, &mut self.rk as *mut [15]RoundMask), 240)
+        }
+        ct.zero(bytes)
         self.keys.wipe()
     }
 }
@@ -255,8 +265,8 @@ pub(package) fn first_byte(q: &Planes) u8 {
     byte.truncate(u8)
 }
 
-fn add_round_key(q: &mut Planes, k: &Planes) void {
-    for i in 0usize..8usize { q[i] = q[i] ^ k[i] }
+fn add_round_key(q: &mut Planes, k: &RoundMask) void {
+    for i in 0usize..8usize { q[i] = q[i] ^ rep(k[i] as u64) }
 }
 
 fn shift_rows(q: &mut Planes) void {
