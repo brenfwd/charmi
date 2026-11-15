@@ -561,6 +561,10 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 - **Completion of interface method macros** (D-3062): `s.` on a value offers its own methods only; the LSP index
   has no satisfaction relation, so `s.println` from `io.Writer` is not offered (M: an index of interface macros and a
   structural check in `member_items`).
+- **Interface macro diagnostics** (ergonomics review, method-macros-b; S each): a T001/C006 at a receiver spliced into
+  an expansion has no "`Log.line` made this code" note and its help says `dyn Log(m)` in the caller's code; a
+  T002 of the forwarded call names `log_line`, not the macro; `Log.line(m, ..)` is a bare N004 (say "a method macro:
+  call it as `m.line(..)`"); a `t: &T` receiver's `dyn &Log` T001 should say the macro needs a `&mut` receiver.
 - **Several interfaces declaring the same method macro** for one receiver: the first declared applies (D-3062);
   Rust reports E0034 "multiple applicable items".  Report it when a second real case appears (S).
 - **Default arguments** (lane `default-args`, M): D-3061's design (parser `Param.default`, `check_args` filling the

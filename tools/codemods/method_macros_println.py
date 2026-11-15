@@ -116,8 +116,6 @@ def rewrite(s: str, every: bool) -> tuple[str, int]:
     if every:
         s, k = rewrite_write_to(s)
         n += k
-    if n and not re.search(r"\bio\.", s):
-        s = re.sub(r"^import std\.io\n", "", s, flags=re.M)  # nothing else used it
     return s, n
 
 
