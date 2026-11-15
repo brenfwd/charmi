@@ -5,7 +5,8 @@
 #
 #   tools/gen_std_llvm.sh [OUT.charmi]     (default std/llvm/c.charmi)
 #
-# Bound: the declarations of the llvm-c headers llvm_c.h includes (plus
+# Bound: the declarations of the llvm-c headers llvm_c.h includes, except
+# BitReader.h, which is included for heavy.charmi's lazy parse (D-2920) and not bound (plus
 # Types.h, which they share) and the X86 and AArch64 initializers that
 # Target.h declares through llvm/Config/*.def.  Blocked: every other
 # target's initializers, the deprecated functions (marked
@@ -19,7 +20,7 @@ cd "$(dirname "$0")/.."
 out=${1:-std/llvm/c.charmi}
 inc=$(uv run python tools/llvm_config.py --include)
 deprecated='LLVMGetGlobalContext|LLVMGetMDKindID|LLVMModuleCreateWithName|LLVMInt(1|8|16|32|64|128)?Type|LLVMHalfType|LLVMBFloatType|LLVMFloatType|LLVMDoubleType|LLVMX86FP80Type|LLVMFP128Type|LLVMPPCFP128Type|LLVMStructType|LLVMVoidType|LLVMLabelType|LLVMX86AMXType|LLVMConstString|LLVMConstStruct|LLVMGetElementAsConstant|LLVMConstNUWNeg|LLVMMDString|LLVMMDNode|LLVMAppendBasicBlock|LLVMInsertBasicBlock|LLVMCreateBuilder|LLVMBuildNUWNeg|LLVMIntPtrType|LLVMIntPtrTypeForAS|LLVMGetTypeByName|LLVMSetModuleInlineAsm|LLVMGetValueName|LLVMSetValueName|LLVMConstInlineAsm|LLVMHasUnnamedAddr|LLVMSetUnnamedAddr|LLVMIntrinsicCopyOverloadedName|LLVMMDStringInContext|LLVMMDNodeInContext|LLVMBuildGlobalStringPtr|LLVMBuildIntCast|LLVMCreateFunctionPassManager|LLVMStartMultithreaded|LLVMStopMultithreaded|LLVMWriteBitcodeToFileHandle'
-heavy='LLVMParseIRInContext2?|LLVMVerifyModule|LLVMRunPasses|LLVMTargetMachineEmitToMemoryBuffer|LLVMPrintModuleToString|LLVMWriteBitcodeToMemoryBuffer|LLVMDisposeModule|LLVMContextDispose|LLVMCreateTargetMachine|LLVMCreateTargetMachineWithOptions|LLVMGetHostCPUFeatures|LLVMParseCommandLineOptions'
+heavy='LLVMParseIRInContext2?|LLVMVerifyModule|LLVMRunPasses|LLVMTargetMachineEmitToMemoryBuffer|LLVMPrintModuleToString|LLVMWriteBitcodeToMemoryBuffer|LLVMDisposeModule|LLVMContextDispose|LLVMCreateTargetMachine|LLVMCreateTargetMachineWithOptions|LLVMGetHostCPUFeatures|LLVMParseCommandLineOptions|LLVMGetBitcodeModuleInContext2|LLVMRunFunctionPassManager'
 "$(uv run python tests/compiler.py)" bindgen std/llvm/llvm_c.h -o "$out" --clang-arg "-I$inc" \
     --target x86_64-unknown-linux-gnu \
     --allow '.*/llvm-c/(Core|IRReader|Target|TargetMachine|Analysis|BitWriter|Support|Error|ErrorHandling|Types)\.h' \

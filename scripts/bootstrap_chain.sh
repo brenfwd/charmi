@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
 done
 case $level in O0|O2|Os) ;; *) echo "chain: --level takes O0, O2 or Os" >&2; exit 2 ;; esac
 tmo=$(awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" 'BEGIN { if (s + 0 < 1) s = 1; print int(1800 * s) }')  # a hang guard (D-1478)
-scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --}
+scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --}
 # no systemd (macOS): no scope unless CHARMI_BOOTSTRAP_SCOPE names one
 if [ -z "${CHARMI_BOOTSTRAP_SCOPE+set}" ] && ! command -v systemd-run >/dev/null 2>&1; then scope=""; fi
 mkdir -p "$out" || exit 2

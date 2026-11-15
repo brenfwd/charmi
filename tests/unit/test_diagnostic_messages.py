@@ -526,7 +526,6 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertLess(len(d.message), 160)
         self.assertLess(time.process_time() - t0, 10.0)
 
-    @unittest.expectedFailure  # charmc gap (backlog, M4 port): the instance's error set prints as `parse(T = u8).Error { Bad }`, charmi0 `parse(u8).Error`
     def test_error_set_help_names_no_instance_set(self):
         src = ("const E = enum { Bad }\n"
                "fn parse(comptime T: type, x: T) !T { if x > 3 { return Err(E.Bad) } Ok(x) }\n"

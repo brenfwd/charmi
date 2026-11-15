@@ -56,7 +56,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
 5. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
-6. **Other open language/std follow-ups:** `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
+6. **Other open language/std follow-ups:** `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`: done, D-3093).
 
 #### Closed Phase 11 items (2026-11-08 .. 2026-11-14)
 
@@ -75,7 +75,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 - **#12 (niche `distinct` ids & `Arena(T, Id)`):** **Done in 11l (D-1710..D-1719);** `charmc/src/ids.charmi` migrated, `List`-backed call-site migration open in item 6.
 - **#13 (`pub mut` fields):** **Done in 11j (D-1690..D-1699).** `accessor fn` / `ck.ds()` `125 / 1,170 -> 0 / 0` (-100%).
 - **#15d, std #1, std #2, std #4, std #8 (std helpers, `with_lock`, `std.ascii`, `List.find`/`position`, `X.init`):** **Done in 11r (D-1770..D-1779).**
-- **std #5 (`std.cli`):** **Done in 11u (D-1800..D-1812);** 11u findings `(a)`–`(k)` remain below.
+- **std #5 (`std.cli`):** **Done in 11u (D-1800..D-1812);** 11u findings `(a)`–`(k)`: see below.
 - **std #7 (`std.wire`):** **Done in 11q (D-1760..D-1769).**
 - **std #9, #10, #11, #12 (composite map keys, `sort_by_key`/`sort_by_ctx`, `meta.tag_name`, `fmt` to `List(u8)` + widths):** **Done in 11s (D-1780..D-1785).** `packed-key` `87 -> 44`, `name-arm` `260 -> 132`.
 - **Additional Phase 11 slices:** `11k` `distinct` numerics (`D-1700..D-1709`), `11w` `Str`/printing (`D-1820..D-1829`), `11x` closures/inference (`D-1830..D-1833`), `11y` `std.pipe` (`D-1840..D-1849`), `11z` network demos (`D-1850..D-1859`), `11aa` LSP quick fixes & generated `deinit` (`D-1860..D-1869`), `11ab` codegen builder (`D-1880..D-1889`), and `11v` Rust mapping in `docs/getting-started.md`, `idioms.md` cleanup, & re-study (`D-1813..D-1815`).
@@ -83,7 +83,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 *(Original `11a` / `11u` / `11f` detailed review notes preserved below where open items remain.)*
 
 - 11f reviews (2026-11-10): (a)-(f) done in errlift (D-2770..D-2774).  (g), (h) done in errlift2 (D-2776, D-2777).  Open from errlift ergonomics review: T001 for a multi-payload / payload-free constructor where a `fn(u32)` is expected has no help naming the arity; W008 does not cover a bare payload-free `E.A` statement; the L001 of `build` with a linear field without `deinit` could say to add one.
-- 11u reviews (2026-11-11), open: (a) bare `bool` annotation fields (`@arg(positional)`); (b) reflective enum variant constructor; (c) untyped integer in tuple `T004` help; (d) comptime `cli` default validation; (e) std `@compile_error` call-site primary span (`D-1807`); (f) shell-quoting program names in `write_completions`/`write_man`; (g) `W003` instantiation notes; (h) overflowing duration diagnostic; (i) `µs` unit alias; (j) enum variant `.doc` rows; (k) `--no-x` / nested subcommand completions (`D-1810`).
+- 11u reviews (2026-11-11): (a) (c) (d) (f) (g) (h) (i) (k) done in std-cli (D-3070..D-3075); (j) `v.doc` done (D-3073), std.cli's variant-doc rows wait for phase B (`std-cli-phaseb`); open: (b) reflective enum variant constructor (errlift); (e) std `@compile_error` call-site primary span (userspan).
 
 
 ### Found by the 11c reviews (2026-11-10)
@@ -138,16 +138,13 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
 ### Distinct numeric types and units of measure (user, 2026-11-07; design answers below, not yet scheduled)
 
 **`distinct` landed in phase 11k (D-1700..D-1705); open friction from its reviews (2026-11-11):**
-- `std.mem.zero_is_valid(T)` is true for every integer kind, so a `distinct(.niche = 0)` type counts as
-  zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`).  `T.niche` exists (D-2840); phase B (lane
-  lang-misc, DN4-B): `return T.niche != Some(0)` in the integer branch, std/mem.charmi:609.  The range analysis
-  ignores niches (a precision loss, not a hole).  (D-1715)
-- `fuzz` of a niche distinct type can generate the niche (`fuzz "x" (a: distinct(.niche = 255) u8)` fails with
-  a = 255): std/testing.charmi `fuzz_int` truncates raw bits to `T`.  Phase B with DN4-B (lane lang-misc): skip
-  `T.niche` there (`T.try_from(x) ?? T.MAX`, typed since D-2842).  (lane reflect review)
+- The range analysis ignores niches (a precision loss, not a hole; D-1715).  `zero_is_valid` and `fuzz` of a niche
+  type: done (D-3092).
 - `?comptime_int` (lane reflect, D-2840): `==` is T007 and `x is Some(5)` is T001 "expected `comptime_int`, found an
   integer pattern" (sema/pattern.charmi `int_pattern` has no `ComptimeInt` arm); comptime_int is comparable, so its
   option should be too.  Repro: `const A: ?comptime_int = Some(5)` then `comptime if A is Some(5) { .. }`.
+- `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
+  it to the base automatically, so it waits for them.
 - `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
   needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
 
@@ -187,9 +184,8 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
 Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
-- Aggregate constants emitted as 3 globals; the printed name
-  of an instance's error set (`parse(T = u8).Error { Bad }`, charmi0 `parse(u8).Error`; cosmetic, the display rule of
-  D-124 holds).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
+- Aggregate constants emitted as 3 globals (lane lang-misc-2).  The printed name of an instance's error set: done
+  (D-3091).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
   note; the concurrent `git init` of a package mirror (`fs.File.lock`, D-1962); an entry file in a later source root;
   the `--c-malloc=charmi` collision help; `build --emit-obj` of a static manifest without its LLVM-libc.  Not
   charmc's: the dependency entry-point notes (charmc prints them; the test shim reads no `note:` lines).
@@ -232,9 +228,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
 
 - **`impl fn` follow-ups** (D-3030 reviews, 2026-11-15).  (1) A stateful returned closure (a counter factory) cannot
-  be written: a by-value capture is read-only (T005, whose help suggests `&mut`) and `&mut` of a local is B004 once
-  returned; a mutable by-value capture (`fn |var c| () { c += 1; c }`, the closure then called through a `var`) is
-  lane `closure-var-capture` (M: capture field mutability, call through `&mut self`, linearity).  (2) A fallible
+  be written: done, `fn |var c|` (decision closure-var-capture, lane closure-var-capture); its follow-ups: a capture
+  initializer `|var c = 0|` saving a counter factory's `let c` line (M, not S: decision closure-var-capture, follow-up; lane `closure-capture-init`), and a closure-bound parameter `f: F` whose
+  closure's call takes `&mut self` needing `var f = f` in the callee (Rust's `mut f`; S, a `var` parameter or an
+  implicit mutable copy).  (2) A fallible
   closure-returning function: `!impl fn(..) R` / `E!impl fn(..) R` is S001 today (the error union's payload would be the
   body's `Ok(..)` payload type); lane `closure-return-errunion` (S).  (3) `impl fn` written as a parameter type is
   S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).

@@ -1,5 +1,5 @@
 """The language server and `distinct` types (phase 11k, D-1700, D-1701): hover
-on the constant names the operator set (and, phase 11l, the niche) and a derived unit's factors (D-3022),
+on the constant names the operator set (and, phase 11l, the niche; units-2, the scale, D-3110) and a derived unit's factors (D-3022),
 completion offers `distinct` and the options after `distinct(.`, and the program checks clean."""
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ const Meters = distinct(.additive) f64
 const EdgeId = distinct(.niche = u32.MAX) u32
 const Seconds = distinct(.additive) f64
 const Speed = Meters / Seconds
+const Millis = distinct(.additive, .scale = Seconds / 1000) i64
 
 fn twice(d: Meters) Meters { d * 2.0 }
 fn speed(d: Meters, t: Seconds) Speed { d / t }
@@ -24,6 +25,8 @@ pub fn main() i32 {
     let d = twice(1.5)
     let v = speed(d, 2.0)
     let _ = v
+    let s = Millis.from(1500).to(Seconds)
+    let _ = s
     if n == 3 and d > 2.0 { return 0 }
     1
 }
@@ -75,10 +78,17 @@ class DistinctTest(unittest.TestCase):
         self.assertIn("const EdgeId = distinct(.niche = u32.MAX) u32", h)
         self.assertIn("`?EdgeId` has the size of `EdgeId` (niche)", h)
 
+    def test_hover_on_a_scaled_unit(self):
+        # D-3110: the declaration with its scale, and `.to(U)` named.
+        h = self.hover("Millis = distinct")
+        self.assertIn("const Millis = distinct(.additive, .scale = Seconds / 1000) i64", h)
+        self.assertIn("a scaled unit: `x.to(U)` converts it", h)
+        self.assertIn("let s: Seconds", self.hover("s = Millis"))
+
     def test_completion_of_options(self):
         text = PROGRAM.replace("distinct(.additive)", "distinct(.)")
         labels = self.labels_at(text, "distinct(.)", len("distinct(."))
-        self.assertEqual(sorted(labels), ["additive", "all", "niche"])
+        self.assertEqual(sorted(labels), ["additive", "all", "niche", "scale"])
         self.assertIn("distinct", self.labels_at(PROGRAM, "    1\n", 4))
 
 

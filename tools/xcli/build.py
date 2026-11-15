@@ -304,9 +304,10 @@ def split_test_targets(argv: list[str]) -> dict[str, list[str]]:
     """`argv` grouped by the runner that takes each argument, in the order the kinds first appear: charmc in-file test
     files (`charmc/src/x.charmi`), std modules (`std.NAME`), unittest modules and files (with unittest flags), corpus
     filters for run_tests.py (bare names and paths become `-k NAME`; run_tests.py flags keep their values).  A
-    `-k PATTERN` goes to each runner with a test it selects: unittest when it matches a test of a named module,
-    the corpus when it matches a corpus test's name; when it matches neither, unittest if a module is named (the
-    tests a module generates at load time), else the corpus (where the no-match check reports it)."""
+    `-k PATTERN` that matches a corpus test's name filters the corpus only, so a named module still runs whole
+    (2026-11-15: `-k units_convert ... tests.lsp.test_distinct` ran 1 of the module's 29 tests); otherwise it is a
+    unittest name filter when it matches a test of a named module, or when a module is named at all (the tests a
+    module generates at load time), else a corpus filter (where the no-match check reports it)."""
     groups: dict[str, list[str]] = {}
     patterns: list[str] = []
     following_k = False
@@ -336,9 +337,9 @@ def split_test_targets(argv: list[str]) -> dict[str, list[str]]:
     for pattern in patterns:
         in_unittest = any(unittest_pattern_matches(pattern, i) for i in test_ids)
         in_corpus = matches_a_corpus_test(pattern)
-        if in_unittest or (has_module and not in_corpus):
+        if not in_corpus and (in_unittest or has_module):
             groups.setdefault(KIND_UNITTEST, []).extend(["-k", pattern])
-        if in_corpus or not (in_unittest or has_module):
+        else:
             groups.setdefault(KIND_CORPUS, []).extend(["-k", pattern])
     return groups
 
