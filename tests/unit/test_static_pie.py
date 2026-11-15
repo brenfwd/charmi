@@ -95,7 +95,7 @@ class PieLinkTests(unittest.TestCase):
         self.assertEqual(args[-4:-2], [os.path.join(lib, "libc.a"), os.path.join(lib, "libm.a")])
         self.assertNotIn("-pthread", args)
         self.assertNotIn("-Wl,-z,now", args)
-        self.assertFalse([a for a in args if "pack-relative-relocs" in a])
+        self.assertIn("-Wl,-z,pack-relative-relocs", args)  # RELR (D-3315)
 
     def test_no_pie_is_7d_command(self):
         for how in (["--no-pie"], ["--pie", "--no-pie"]):
@@ -109,7 +109,7 @@ class PieLinkTests(unittest.TestCase):
                              ["crt1.o", "crti.o", "main.o", "crtn.o"])
 
     @slow
-    def test_zig_cc_gets_static_pie_as_two_flags(self):
+    def test_zig_cc_is_replaced_by_zig_ld_lld_for_relr(self):
         zdir = os.path.join(self.d, "zigbin")
         os.makedirs(zdir)
         zig = make_fake_cc(zdir, "zig")
@@ -121,11 +121,13 @@ class PieLinkTests(unittest.TestCase):
                     env_extra={"CC": zig + " cc -target aarch64-linux-none", "FAKE_CC_LOG": self.log,
                                "FAKE_CC_COPY": self.image})
         self.assertEqual(r.returncode, 0, r.stderr)
+        # `zig cc` refuses `-z pack-relative-relocs`, so the link is `zig ld.lld` (D-3315)
         args = self.command()
-        self.assertEqual(args[:3], ["cc", "-target", "aarch64-linux-none"])
-        self.assertEqual(args[3:8], ["-static", "-pie", "-nostdlib", "-nostartfiles", "-Wl,-e,__charmi_rstart"])
-        self.assertNotIn("-static-pie", args)
-        self.assertFalse([a for a in args if a.startswith("--target")])
+        self.assertEqual(args[:11], ["ld.lld", "-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z",
+                                     "pack-relative-relocs", "-e", "__charmi_rstart", "-o"])
+        self.assertNotIn("cc", args)
+        self.assertEqual([a for a in args if a.startswith("-") and (a.startswith("-Wl,") or a.startswith("--target")
+                                                                    or a in ("-nostdlib", "-static-pie"))], [])
         self.assertNotIn("-lc", args)
 
     @slow
@@ -311,6 +313,21 @@ class RealPieTests(unittest.TestCase):
                         perms = f[1]
                 self.assertEqual(perms, "r--p", p.stdout)
 
+
+    def test_static_pie_packs_relative_relocations_as_relr(self):
+        """Both architectures link with DT_RELR and the entry applies it (T31, D-3315)."""
+        prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
+        for arch in ("x86_64", "aarch64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory(prefix="charmi-pie-relr-") as tmp:
+                self.libc_or_skip(arch)
+                pre, env = self.runner(arch)
+                exe = os.path.join(tmp, "p")
+                r = charmi0(["build", prog, "--target", TRIPLES[arch], "-o", exe], env_extra=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                dyn = run_with_timeout(["readelf", "-dW", exe]).stdout
+                self.assertRegex(dyn, r"\(RELR\)")
+                self.assertRegex(dyn, r"\(RELRSZ\)")
+                self.assertRegex(self.aslr_line(exe, pre), r"^[0-9a-f]+$")  # it runs: its pointers were relocated
 
     def test_ifunc_and_non_pic_inputs_are_refused(self):
         self.libc_or_skip("x86_64")
