@@ -292,6 +292,10 @@ def depends_on(worktree: str, entry: Entry, bounced: list[Entry]) -> Entry | Non
     return None
 
 
+def merges_cleanly(worktree: str, base: str, ref: str) -> bool:
+    return git(worktree, "merge-tree", "--write-tree", "--no-messages", base, ref).returncode == 0
+
+
 def first_bad(worktree: str, entries: list[Entry], check, out: str) -> tuple[Entry, str]:
     """The first entry whose prefix of the batch fails `check` (the whole batch is known to fail, with `out`), and
     the output of the smallest failing prefix: what the bounced lane's author needs to read."""
@@ -354,7 +358,11 @@ def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[E
         for ref, why in skipped:
             e = next(x for x in remaining if x.ref == ref)
             remaining.remove(e)
-            bounce(e, "merge conflict with master or an earlier lane of the batch: " + ", ".join(why)[:300])
+            files = ", ".join(why)[:300]
+            if merges_cleanly(worktree, "origin/master", ref):  # it conflicts only with a lane of this batch
+                log(f"DEFERRED {e.lane}: conflicts with an earlier lane of the batch ({files}); it goes in the next one")
+            else:
+                bounce(e, "merge conflict with master: " + files)
         for e in list(remaining):
             if e.ref in merged:
                 continue

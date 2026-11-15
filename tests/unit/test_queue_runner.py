@@ -160,9 +160,12 @@ class QueueTest(unittest.TestCase):
         for lane in "abc":
             self.add(lane)
         landed, bounced = self.run_queue()
-        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a", "c"], ["b"]))
-        self.assertIn(" BOUNCED b: merge conflict", self.events())
-        self.assertIn("base.txt", self.events())
+        self.assertEqual(([e.lane for e in landed], bounced), (["a", "c"], []))
+        self.assertIn(" DEFERRED b: conflicts with an earlier lane of the batch (base.txt)", self.events())
+        self.assertEqual(self.lanes("pending"), ["b"])  # it waits for the next batch; there it conflicts with master
+        landed, bounced = self.run_queue()
+        self.assertEqual((landed, [e.lane for e in bounced]), ([], ["b"]))
+        self.assertIn(" BOUNCED b: merge conflict with master: base.txt", self.events())
 
     def test_a_lane_that_breaks_the_cheap_checks_is_found_without_a_gate(self):
         self.commit("a", "a.txt", "a")
