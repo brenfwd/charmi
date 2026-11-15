@@ -24,6 +24,7 @@ import std.hash.fxhash
 import std.heap
 import std.math
 import std.mem
+import std.meta.text
 import std.str
 import std.testing
 
@@ -2992,6 +2993,234 @@ pub fn Set(comptime T: type) type {
         /// Borrows every element.
         pub fn iter(self: &Self) MapKeys(T, void) { self.m.keys() }
     }
+}
+
+/// The most entries a `StaticMap` finds by a linear scan; a larger table of
+/// ordered keys is binary-searched.  Measured with the `StaticMap` benches
+/// below (D-3010).
+pub const STATIC_MAP_LINEAR_MAX: usize = 16
+
+/// A read-only map whose entries are fixed when the program is compiled:
+/// `init` runs at compile time on a literal and the table becomes static
+/// data, so it needs no allocator, has nothing to release and works in a
+/// module-level `const`, freestanding and on wasm.
+///
+///     const MIME = StaticMap([]u8, []u8).init(&[("html", "text/html"), ("css", "text/css")])
+///     let mime = MIME.get(ext) ?? "application/octet-stream"
+///
+/// A key given twice is a compile error.  Ordered keys (`orderable(K)`:
+/// integers, `[]u8`, enums, tuples of them) are kept sorted and found by
+/// binary search above `STATIC_MAP_LINEAR_MAX` entries; other keys (a
+/// `Hashable` struct) by a linear scan.  An `Ordered` key's `less` must
+/// agree with its equality (equal keys neither less than the other, and
+/// keys neither less than the other equal): lookups and the repeated-key
+/// check rely on it.  `get`, `contains`, `iter` and
+/// `len` are `Map`'s, but take and return keys and values by value (they
+/// are static data); `iter` yields the entries in key order.
+pub fn StaticMap(comptime K: type, comptime V: type) type {
+    comptime if not hashable(K) { reject_key(K) }
+    return struct {
+        es: [](K, V),
+
+        const Self = @This()
+        pub const Iter = StaticMapIter(K, V)
+
+        /// The map of `entries`, built at compile time; a key given twice
+        /// is a compile error naming both entries.
+        pub fn init(comptime entries: [](K, V)) Self {
+            comptime if entries.len == 0 {
+                Self { es: entries }
+            } else {
+                comptime {
+                    // Sorted through a permutation of positions: swapping
+                    // the entries themselves would move borrowed data.
+                    var order = [0usize] ** entries.len
+                    for i in 0..entries.len { order[i] = i }
+                    if orderable(K) { sort_order(K, V, entries, &mut order) }
+                    var es = [entries[0]] ** entries.len
+                    for i in 0..entries.len {
+                        if entries.get(order[i]) is Some(e) { es[i] = *e }
+                    }
+                    if repeated_key(K, V, entries, &es) is Some((first, second)) {
+                        // C011 at the `init` call; the key is shown when
+                        // `std.meta.text.fmt` can show a `K`.
+                        @compile_error_at(
+                            @caller_span(),
+                            comptime if is_bytes(K) {
+                                text.fmt(
+                                    "StaticMap: the key \"{}\" is given twice (entries {} and {}, counting from 0); remove one of them",
+                                    (entries[first].0, first, second),
+                                )
+                            } else if K.kind_of == .Int {
+                                text.fmt(
+                                    "StaticMap: the key {} is given twice (entries {} and {}, counting from 0); remove one of them",
+                                    (entries[first].0, first, second),
+                                )
+                            } else {
+                                text.fmt(
+                                    "StaticMap: entries {} and {} have the same key (counting from 0); remove one of them",
+                                    (first, second),
+                                )
+                            },
+                        )
+                    }
+                    Self { es: &es }
+                }
+            }
+        }
+
+        pub fn len(self: &Self) usize { self.es.len }
+        pub fn is_empty(self: &Self) bool { self.es.len == 0 }
+
+        /// The value of key `k`, if the map has it.  Keys and values are
+        /// static data, so both pass by value: `CODES.get("S001") ?? ""`.
+        pub fn get(self: &Self, k: K) ?V {
+            let e = self.find(&k) ?? return None
+            Some(e.1)
+        }
+
+        /// The stored key equal to `k` and its value, if the map has it: the
+        /// key is the table's (static data), not `k`.
+        pub fn get_key_value(self: &Self, k: K) ?(K, V) {
+            let e = self.find(&k) ?? return None
+            Some(*e)
+        }
+
+        /// True if `k` is a key of the map.
+        pub fn contains(self: &Self, k: K) bool { self.find(&k).is_some() }
+
+        /// The entries as `(K, V)`, in key order for ordered keys (else in
+        /// the order `init` was given them).
+        pub fn iter(self: &Self) StaticMapIter(K, V) { StaticMapIter(K, V) { es: self.es, i: 0 } }
+
+        fn find(self: &Self, @noescape k: &K) ?&(K, V) {
+            comptime if orderable(K) {
+                if self.es.len > STATIC_MAP_LINEAR_MAX { return self.search(k) }
+            }
+            for i in 0..self.es.len {
+                if keys_equal(K, &self.es[i].0, k) { return Some(&self.es[i]) }
+            }
+            None
+        }
+
+        // Binary search of the sorted entries (`orderable(K)`).
+        fn search(self: &Self, @noescape k: &K) ?&(K, V) {
+            var lo: usize = 0
+            var hi = self.es.len
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let e = self.es.get(mid) ?? return None
+                if less_than(K, &e.0, k) { lo = mid + 1 } else { hi = mid }
+            }
+            let e = self.es.get(lo) ?? return None
+            if keys_equal(K, &e.0, k) { Some(e) } else { None }
+        }
+    }
+}
+
+fn StaticMapIter(comptime K: type, comptime V: type) type {
+    return struct {
+        es: [](K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(K, V) {
+            let e = self.es.get(self.i) ?? return None
+            self.i += 1
+            Some(*e)
+        }
+    }
+}
+
+// Heapsort of the positions `order` by the keys of `entries`: no
+// allocation, run by `StaticMap.init` at compile time.  Not stable; the keys
+// are unique once `repeated_key` passes.
+fn sort_order(comptime K: type, comptime V: type, entries: [](K, V), order: []mut usize) void {
+    var start = order.len / 2
+    while start > 0 {
+        start -= 1
+        sift_order(K, V, entries, order, start, order.len)
+    }
+    var end = order.len
+    while end > 1 {
+        end -= 1
+        swap_order(order, 0, end)
+        sift_order(K, V, entries, order, 0, end)
+    }
+}
+
+// Moves position `root` down the max-heap `order[..end]` to its place.
+fn sift_order(
+    comptime K: type,
+    comptime V: type,
+    entries: [](K, V),
+    order: []mut usize,
+    root: usize,
+    end: usize,
+) void {
+    var r = root
+    loop {
+        let child = (r *% 2) +% 1  // r < end <= order.len, at most isize.MAX
+        if child >= end { return }
+        var big = child
+        if child + 1 < end and order_less(K, V, entries, order, child, child + 1) {
+            big = child + 1
+        }
+        if not order_less(K, V, entries, order, r, big) { return }
+        swap_order(order, r, big)
+        r = big
+    }
+}
+
+// The key at `order[i]` sorts before the key at `order[j]`.
+fn order_less(
+    comptime K: type,
+    comptime V: type,
+    entries: [](K, V),
+    order: []usize,
+    i: usize,
+    j: usize,
+) bool {
+    let a = entries.get(*(order.get(i) ?? return false)) ?? return false
+    let b = entries.get(*(order.get(j) ?? return false)) ?? return false
+    less_than(K, &a.0, &b.0)
+}
+
+fn swap_order(order: []mut usize, i: usize, j: usize) void {
+    if i < order.len and j < order.len {
+        let t = order[i]
+        order[i] = order[j]
+        order[j] = t
+    }
+}
+
+// The first two positions in `entries` (as written) of a key given twice,
+// if one is.  `es` is the table as stored: sorted when `orderable(K)`, so a
+// repeat is the next entry.
+fn repeated_key(comptime K: type, comptime V: type, entries: [](K, V), es: [](K, V)) ?(
+    usize,
+    usize,
+) {
+    for i in 0..es.len {
+        let last = if orderable(K) { math.min(usize, i + 2, es.len) } else { es.len }
+        for j in i + 1..last {
+            if j < es.len and keys_equal(K, &es[i].0, &es[j].0) {
+                return positions_of(K, V, entries, &es[i].0)
+            }
+        }
+    }
+    None
+}
+
+// The first two positions of key `k` in `entries`.
+fn positions_of(comptime K: type, comptime V: type, entries: [](K, V), k: &K) ?(usize, usize) {
+    var first: ?usize = None
+    for i in 0..entries.len {
+        if keys_equal(K, &entries[i].0, k) {
+            if first is Some(f) { return Some((f, i)) }
+            first = Some(i)
+        }
+    }
+    None
 }
 
 test "deque ring and growth" {

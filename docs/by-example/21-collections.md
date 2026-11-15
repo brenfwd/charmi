@@ -8,8 +8,12 @@ import std.collections.Deque
 import std.collections.List
 import std.collections.Map
 import std.collections.Set
+import std.collections.StaticMap
 import std.io
 import std.str.Str
+
+// Built at compile time into static data: no allocator, no `deinit`.
+const PORTS = StaticMap([]u8, u16).init(&[("http", 80), ("https", 443), ("ssh", 22)])
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -52,6 +56,13 @@ pub fn main(env: Env) !void {
     q.push_back(1)?
     q.push_front(0)?
     io.println(&mut out, "deque front {}", q.pop_front() ?? 99)?
+
+    io.println(
+        &mut out,
+        "static: https = {}, has ftp = {}",
+        PORTS.get("https") ?? 0,
+        PORTS.contains("ftp"),
+    )?
     Ok()
 }
 ```
@@ -64,6 +75,7 @@ map: 3 keys, a = 3
 after remove: has a = false
 set: 3 distinct, has 2 = true
 deque front 0
+static: https = 443, has ftp = false
 ```
 
 - `push`, `insert` and `entry` can fail with `AllocError`, so they take `?`.
@@ -72,5 +84,7 @@ deque front 0
 - `Map` and `Set` keys can be integers, `[]u8`, `Str`, payload-free enums, tuples and structs of keys. Floats are
   not keys.
 - Iterate with `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()`.
+- `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error.
+  It takes keys by value (`PORTS.get("https")`), since its entries are static data.
 
 Previous: [Allocators, Box and Shared](20-allocators.md) | [Index](README.md) | Next: [Interfaces and dyn](22-interfaces-and-dyn.md)
