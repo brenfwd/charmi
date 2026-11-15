@@ -237,7 +237,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   lane `closure-var-capture` (M: capture field mutability, call through `&mut self`, linearity).  (2) done (lane
   `closure-return-errunion`): `!impl fn(..) R` / `E!impl fn(..) R`, the success type being the first `Ok(..)` payload's
   closure type (value forms other than `Ok(x)` before it are plain mismatches).  (3) done: `impl fn` as a parameter type
-  is S001 with a help naming closure bounds.  Limit (S, lane `closure-return-errunion-branches`): `Ok(closure)` as the tail of an `if` / `match` branch is T001 for `!impl` (only the body's own tail and `return Ok(..)` set the result, as `impl_result.result_value` skips nested block tails); write `return Ok(..)` in the branch.  Limit (S, lane `closure-return-errunion-branches`): `Ok(closure)` as the tail of an `if` / `match` branch is T001 for `!impl` (only the body's own tail and `return Ok(..)` set the result, as `impl_result.result_value` skips nested block tails); write `return Ok(..)` in the branch.
+  is S001 with a help naming closure bounds.  `Ok(closure)` as an `if` / `match` branch tail also sets the result (done, lane `closure-return-errunion-branches`, D-3332).
 
 - **A closure bound's result taken from the closure**: done in charmc (D-3031, `comptime F: fn(&mut T) _`); phase B
   after the next seed moves `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` to it and drops the written types
