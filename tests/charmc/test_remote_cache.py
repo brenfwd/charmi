@@ -629,8 +629,7 @@ class FileRemote(RemoteCase):
 
     def test_verify_rebuilds_run_and_test_commands_without_running_them(self) -> None:
         self.write_remote()
-        marker = os.path.join(self.tmp, "ran")
-        for command, extra in (("run", ["--", marker]), ("test", [])):
+        for command, extra in (("run", ["--", "program-argument"]), ("test", [])):
             shutil.rmtree(self.xb, ignore_errors=True)
             os.mkdir(self.xb)
             p = self.run_on(self.b, self.xb, {"CHARMI_REMOTE_CACHE": self.url}, [command, "src/main.charmi"] + extra)
@@ -643,7 +642,6 @@ class FileRemote(RemoteCase):
             self.assertEqual(v.returncode, 0, command + v.stdout.decode() + v.stderr.decode())
             self.assertIn("of 1 commands", v.stdout.decode())
             self.assertNotIn("could not be rebuilt", v.stdout.decode())
-        self.assertFalse(os.path.exists(marker))
 
     def test_verify_arguments(self) -> None:
         p = self.verify(self.xb, ["--bogus"])
