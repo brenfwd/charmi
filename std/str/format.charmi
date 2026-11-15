@@ -17,8 +17,8 @@
 // [width] [`.` precision] [type]] `}` with align `<` `>` `^`, width at most
 // 255 or `name$` (a run-time `usize` named in the caller's scope, which the
 // `fmt` macro appends to the arguments; D-1785), precision at most 64 and
-// type one of `x X b o e c ?`; no positional or named arguments.  Widths
-// count code points.
+// type one of `x X b o e c ? u` (`u`: a unit of measure's unit alone); no
+// positional or named arguments.  Widths count code points.
 //
 // The parser and the checks are plain Charmi run by the comptime
 // interpreter; the only `unsafe` here writes the cells of comptime-only
@@ -112,7 +112,14 @@ fn align_code(c: u8) u8 {
 }
 
 fn is_type_char(c: u8) bool {
-    c == b'x' or c == b'X' or c == b'b' or c == b'o' or c == b'e' or c == b'c' or c == b'?'
+    c == b'x' or
+        c == b'X' or
+        c == b'b' or
+        c == b'o' or
+        c == b'e' or
+        c == b'c' or
+        c == b'?' or
+        c == b'u'
 }
 
 /// The parsed format string `f` (fmt's machinery): its layout, its text
@@ -355,8 +362,46 @@ const CODE_VALUE: u32 = 2048
 // A type that refuses to be printed (`pub const NO_FORMAT: []u8`, its reason:
 // `crypto.Secret(N)`, D-1890).
 const NO_FORMAT: u32 = 4096
+// A unit of measure (`T.unit` is not empty): `{:?}` appends the unit, `{:u}`
+// prints it alone (D-3111 amended).
+const UNIT: u32 = 8192
 // The verdict code of a `NO_FORMAT` argument (its message is the type's).
 const E_NO_FORMAT: u8 = 21
+// `{:u}` with a number flag, and `{:u}` of a type that is no unit.
+const E_UNIT_FLAG: u8 = 22
+const E_NOT_UNIT: u8 = 23
+
+// The unit of measure of `T` (references stripped) as `{:u}` prints it
+// (`Meters/Seconds`), "" when it is none.
+fn unit_of(comptime T: type) []u8 {
+    comptime if T.kind_of == .Ref {
+        unit_of(T.child)
+    } else if (T.kind_of == .Int or T.kind_of == .Float) and not is_builtin_number(T) {
+        T.unit
+    } else {
+        ""
+    }
+}
+
+// `T` is one of the built-in number types.  Only a distinct number can be a
+// unit, and only it is asked for `T.unit`, so the wasm seed, which predates
+// the member, still compiles std (phase B, after a seed: ask every `T`).
+fn is_builtin_number(comptime T: type) bool {
+    T == i8 or
+        T == i16 or
+        T == i32 or
+        T == i64 or
+        T == i128 or
+        T == isize or
+        T == u8 or
+        T == u16 or
+        T == u32 or
+        T == u64 or
+        T == u128 or
+        T == usize or
+        T == f32 or
+        T == f64
+}
 
 // `T` (references stripped) declares `NO_FORMAT`.
 fn refuses(comptime T: type) bool {
@@ -382,7 +427,7 @@ fn type_code(comptime T: type) u32 {
     } else if T.kind_of == .Code {
         CODE_VALUE
     } else if T.kind_of == .Ref {
-        comptime if T.child.kind_of == .Code { CODE_VALUE } else { (kind(T.child) as u32) }
+        comptime if T.child.kind_of == .Code { CODE_VALUE } else { kind_code(T.child) }
     } else if T.linear {
         LINEAR
     } else if T.kind_of == .Pointer {
@@ -390,8 +435,13 @@ fn type_code(comptime T: type) u32 {
     } else if T.kind_of == .Type {
         TYPE_VALUE
     } else {
-        (kind(T) as u32)
+        kind_code(T)
     }
+}
+
+// The `K_*` kind of `T`, plus `UNIT` for a unit of measure.
+fn kind_code(comptime T: type) u32 {
+    comptime if unit_of(T).len > 0 { (kind(T) as u32) | UNIT } else { (kind(T) as u32) }
 }
 
 // The codes of the argument types `A` (one instance per tuple type,
@@ -462,6 +512,12 @@ fn check_codes(sl: []Slot, cols: []usize, widths: usize, codes: []u32) (
                 let ty = s.ty
                 if ty == b'?' {
                     if s.plus or s.zero or s.has_prec { code = 18 }
+                } else if ty == b'u' {
+                    if s.plus or s.zero or s.has_prec {
+                        code = E_UNIT_FLAG
+                    } else if c & UNIT == 0 {
+                        code = E_NOT_UNIT
+                    }
                 } else if k == K_NONE {
                     code = 13
                 } else if (s.plus or s.zero) and k != K_INT and k != K_FLOAT {
@@ -517,7 +573,7 @@ fn why_text(comptime F: []u8, comptime A: type) ([]u8, comptime_int) {
     }
     if code < 10 {
         var what: []u8 =
-            "unknown or misplaced character in a placeholder (no positional or named arguments in v1; the form is `{:[[fill]align][+][0][width][.precision][type]}` with type one of `x X b o e c ?`)"
+            "unknown or misplaced character in a placeholder (no positional or named arguments in v1; the form is `{:[[fill]align][+][0][width][.precision][type]}` with type one of `x X b o e c ? u`)"
         if code == E_UNCLOSED { what = "unclosed `{` (write `{{` for a literal brace)" }
         if code == E_STRAY { what = "stray `}` (write `}}` for a literal brace)" }
         if code == E_WIDTH { what = "width over 255" }
@@ -545,6 +601,8 @@ fn why_text(comptime F: []u8, comptime A: type) ([]u8, comptime_int) {
         16 => "a precision `.N` and `e` apply only to floats",
         17 => "`c` applies only to integers (a char's code point)",
         18 => "`{:?}` takes no `+`, `0` or precision",
+        22 => "`{:u}` takes no `+`, `0` or precision",
+        23 => "`u` prints the unit of a unit of measure (a `distinct(.additive)` type such as `Meters`), and this type is none (help: `{}` prints the value)",
         _ => "this argument has no `{}` form (help: use `{:?}`, or give the type a `format(self: &Self, w: dyn io.Writer) io.IoError!void` method)",
     }
     let msg = text.fmt(
@@ -952,7 +1010,10 @@ fn write_arg(
 ) io.IoError!void {
     comptime if T.kind_of == .Ref {
         write_arg(T.child, *x, s, width, W, w)
-    } else if s.ty != b'c' and s.ty != b'?' and (kind(T) == K_INT or kind(T) == K_FLOAT) {
+    } else if s.ty != b'c' and
+        s.ty != b'?' and
+        s.ty != b'u' and
+        (kind(T) == K_INT or kind(T) == K_FLOAT) {
         write_number(T, x, s, width, W, w)
     } else if s.width == 0 and s.width_arg == 0 {
         write_plain(T, x, s, W, w)
@@ -1013,6 +1074,8 @@ fn write_plain(
 ) io.IoError!void {
     comptime if s.ty == b'?' {
         write_debug(T, x, 0, W, w)
+    } else if s.ty == b'u' {
+        w.write_all(unit_of(T))
     } else if s.ty == b'c' {
         write_char(T, x, W, w)
     } else if kind(T) == K_BOOL {
@@ -1210,7 +1273,14 @@ fn write_debug(
     } else if kind(T) == K_BOOL {
         write_plain(T, x, blank(), W, w)
     } else if kind(T) == K_INT or kind(T) == K_FLOAT {
-        write_number(T, x, blank(), 0, W, w)
+        write_number(T, x, blank(), 0, W, w)?
+        // A unit of measure with its unit: `93.5 Seconds` (D-3111 amended).
+        comptime if unit_of(T).len > 0 {
+            w.write_all(" ")?
+            w.write_all(unit_of(T))
+        } else {
+            Ok()
+        }
     } else if kind(T) == K_BYTES {
         write_quoted(bytes_of(T, x), W, w)
     } else if is_text(T) {
