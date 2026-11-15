@@ -48,6 +48,8 @@ pub fn main() i32 {
     let j = comptime annotation.of_field(Status, "enforces_secure_chat", json)
     if j.is_some() { 0 } else { 1 }
 }
+
+pub const tag = json
 """
 
 
@@ -113,6 +115,7 @@ class AnnotationsTest(unittest.TestCase):
         self.assertIn("json", labels)
         self.assertIn("wire", labels)
         self.assertIn("annotation", labels)
+        self.assertIn("tag", labels)  # a constant aliasing an annotation type
         self.assertNotIn("Status", labels)
         self.assertNotIn("Mode", labels)
 
