@@ -10,7 +10,8 @@ import sys
 
 from xcli.common import ROOT
 
-SLICE_PROPS = ["-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G", "-p", "CPUWeight=1000"]
+# OOMPolicy=continue: a process over the cap is killed alone; by default systemd then stops the whole scope.
+SLICE_PROPS = ["-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G", "-p", "OOMPolicy=continue", "-p", "CPUWeight=1000"]
 SYSTEMD_RUN = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice"]
 ALREADY_INSIDE = "/charmi.slice/"
 

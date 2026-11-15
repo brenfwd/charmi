@@ -31,7 +31,7 @@ from tests import compiler  # noqa: E402
 TIMEOUT = int(3600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled (D-1478)
 # How many HEAD builds the host keeps (each about 130 MB); the newest used ones stay.
 KEEP = 16
-SCOPE = "systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 --"
+SCOPE = "systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --"
 
 
 def in_charmi_slice() -> bool:
