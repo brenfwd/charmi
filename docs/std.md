@@ -1373,6 +1373,7 @@ lines.upgrade_to(Binary, &mut bin)?                // `bin` reads the rest, whol
 never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX`): `feed` past it is
 `Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
 and one output buffer.  A protocol that accepts only small frames until a login lowers the cap while it runs:
+`io.limit_bodies(max)` refuses, from the head, a body the header declares over `max` (`Http`: its `Content-Length`; `Resume.body_max`).
 `io.limit_reads(2048)` (a value over the framer's `max` is clamped to it, so `FRAME.max` lifts the cap again); a longer frame
 is refused from its prefix with the framer's usual error, as examples/minecraft does for its handshake, status and
 login states.
