@@ -142,7 +142,7 @@ def llvm_opt() -> str | None:
 
 def pinned_text(name: str) -> str:
     with open(os.path.join(ROOT, "std", "llvm", "passes.charmi"), encoding="utf-8") as f:
-        m = re.search(r'^const ' + name + r': \[\]u8 = "([^"]*)"$', f.read(), re.M)
+        m = re.search(r'^const ' + name + r': \[\]u8 =\s*"([^"]*)"$', f.read(), re.M)
     assert m, name
     return m.group(1)
 
