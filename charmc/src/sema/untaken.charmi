@@ -15,6 +15,7 @@ import ast
 import ast.Kind
 import diagnostics.Abort
 import diagnostics.EMPTY
+import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import hir.ExprId as HId
@@ -1366,12 +1367,34 @@ pub fn comptime_cond(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) A
 }
 
 /// `comptime_cond` for the condition of `what` (a `comptime if` condition, a `comptime match` arm).
+@recursive(max_depth = 512)
 fn comptime_cond_of(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     cond: ast.NodeId,
     what: []u8,
 ) Abort!CondValue {
+    if negated_short_circuit(ck, cond) is Some(inner) {
+        // `not (a and b)`: the negation of the short-circuited `a and b`.
+        return match comptime_cond_of(ck, bc, inner, what)? {
+            CondValue.True => Ok(CondValue.False),
+            CondValue.False => Ok(CondValue.True),
+            other => Ok(other),
+        }
+    }
+    if short_circuit(ck, cond) is Some(b) {
+        // `a and b` / `a or b`: `b` is checked only when `a` does not decide the
+        // condition, as at run time, so `T.kind_of == .Struct and T.fields.len > 0`
+        // is false for a `u8` instead of N004 on `fields` (D-3017).
+        let decides = if b.op is ast.Op.And { CondValue.False } else { CondValue.True }
+        let lhs = comptime_cond_of(ck, bc, b.lhs, what)?
+        if lhs is CondValue.Error { return Ok(CondValue.Error) }
+        if same_cond(lhs, decides) {
+            resolve_untaken(ck, bc, b.rhs, None, false)?
+            return Ok(decides)
+        }
+        if not (lhs is CondValue.Unknown) { return comptime_cond_of(ck, bc, b.rhs, what) }
+    }
     let saved = ct_for.enter_ct_region(ck, bc)?
     ct_for.select_region(ck, bc, saved, what)?
     let first = diag_items_len(ck)
@@ -1405,6 +1428,27 @@ fn comptime_cond_of(
 /// `comptime if` condition `S == A or S == B` (so a type equals exactly as `==` folds it); the first that holds, or
 /// `_`, is checked and the others are only name-resolved.  When the pre-check of a generic cannot know a condition,
 /// the match is checked as the `comptime if` chain it means.  No arm and no `_`: C014.
+/// The operand of a `not` condition whose operand is an `and` / `or`.
+fn negated_short_circuit(ck: &mut Checker, cond: ast.NodeId) ?ast.NodeId {
+    let Some(Kind.Unary(u)) = node_kind(ck, unparen(ck, cond)) else { return None }
+    if not (u.op is ast.Op.Not) or short_circuit(ck, u.operand) is None { return None }
+    Some(u.operand)
+}
+
+/// The `and` / `or` a condition is, under any parentheses.
+fn short_circuit(ck: &mut Checker, cond: ast.NodeId) ?ast.Binary {
+    let Some(Kind.Binary(b)) = node_kind(ck, unparen(ck, cond)) else { return None }
+    if b.op is ast.Op.And or b.op is ast.Op.Or { Some(b) } else { None }
+}
+
+fn same_cond(a: CondValue, b: CondValue) bool {
+    match (a, b) {
+        (CondValue.True, CondValue.True) => true,
+        (CondValue.False, CondValue.False) => true,
+        _ => false,
+    }
+}
+
 pub fn check_comptime_match(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -1414,6 +1458,7 @@ pub fn check_comptime_match(
     alt_opt: ?TypeId,
 ) Abort!HId {
     let e_span = span_of(ck, e)
+    repeated_arm_types(ck, m)?
     var taken: ?ast.MatchArm = None
     var i: u32 = 0
     while i < m.arms.len and taken is None {
@@ -1463,6 +1508,72 @@ pub fn check_comptime_match(
 }
 
 /// `S == A or S == B ..` for a type arm's pattern (a `LitPat` or an `OrPat` of them), at the pattern's span.
+/// T023 for a type in a `comptime match` arm spelled as a type of an earlier arm (`u8 => .., u8 => ..`): it never
+/// matches, as a repeated pattern of a plain `match` never does.  Compared as written, so it does not depend on the
+/// instance (D-3017).
+fn repeated_arm_types(ck: &mut Checker, m: ast.Match) Abort!void {
+    var i: u32 = 0
+    while i < m.arms.len {
+        let pattern = arm_pattern(ck, m, i)?
+        var j: u32 = 0
+        while j < arm_type_count(ck, pattern) {
+            let sp = span_of(ck, arm_type_at(ck, pattern, j) ?? return Err(Abort.Internal))
+            if first_spelled_as(ck, m, i, j, sp)? is Some(first) {
+                report_repeated_arm_type(ck, sp, first)?
+            }
+            j += 1
+        }
+        i += 1
+    }
+    Ok()
+}
+
+/// The pattern of arm `i` of `m`.
+fn arm_pattern(ck: &mut Checker, m: ast.Match, i: u32) Abort!ast.NodeId {
+    let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(ck, m.arms, i)) else {
+        return Err(Abort.Internal)
+    }
+    Ok(a.pattern)
+}
+
+/// The span of the first arm type of `m` before type `j` of arm `i` that is spelled as `sp`.
+fn first_spelled_as(ck: &mut Checker, m: ast.Match, i: u32, j: u32, sp: Span) Abort!?Span {
+    var ai: u32 = 0
+    while ai <= i {
+        let pattern = arm_pattern(ck, m, ai)?
+        var aj: u32 = 0
+        while aj < arm_type_count(ck, pattern) and (ai < i or aj < j) {
+            let other = span_of(ck, arm_type_at(ck, pattern, aj) ?? return Err(Abort.Internal))
+            if spelled(ck, other) == spelled(ck, sp) { return Ok(Some(other)) }
+            aj += 1
+        }
+        ai = ai +% 1
+    }
+    Ok(None)
+}
+
+fn spelled(ck: &Checker, sp: Span) []u8 {
+    ck.ds.file_text(sp.file).slice(sp.start as usize, sp.end as usize) ?? ""
+}
+
+fn report_repeated_arm_type(ck: &mut Checker, sp: Span, first: Span) Abort!void {
+    state.say(ck, "unreachable `comptime match` arm type: `")?
+    state.say_source(ck, sp)?
+    state.say(ck, "` is already matched by an earlier arm")?
+    let msg = state.take(ck)?
+    let label = state.txt(ck, "never matches")?
+    state.say(ck, "`")?
+    state.say_source(ck, first)?
+    state.say(ck, "` first matched here")?
+    let sec = Label { span: first, message: state.take(ck)? }
+    let help = state.txt(
+        ck,
+        "remove it: the first arm that matches a type is the one that runs (decisions D-068)",
+    )?
+    state.error_full(ck, "T023", msg, Some(sp), label, &[sec], &expr.NO_NOTES, Some(help))?
+    Ok()
+}
+
 fn type_arm_cond(ck: &mut Checker, scrutinee: ast.NodeId, pattern: ast.NodeId) Abort!ast.NodeId {
     let sp = span_of(ck, pattern)
     var cond: ?ast.NodeId = None
