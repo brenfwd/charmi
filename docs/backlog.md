@@ -555,3 +555,4 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
   second method with its `?`; `std.units` has `Nanos` / `Micros` / `Millis` over `i64` with a rounding test; the
   spec's units text is split into sub-headings, by-example 15 shows negative floor / round / ceil.  `T.unit` and
   `{:?}` drop module paths (diagnostics too since lane units-5).
+- C008 "not known when this call is checked" could name the callee's disqualifying signature shape (`x: T`, result `T`, `!T`) instead of listing all of them; needs the callee at the argument check (ergonomics review of comptime-lazy-instances; size S).
