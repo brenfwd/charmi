@@ -77,7 +77,9 @@ class HookTest(unittest.TestCase):
 
     def test_files_outside_the_repository_ignored_files_and_variables_pass(self):
         for command in (f"sed -i 's/a/b/' {self.outside}", "sed -i 's/a/b/' build/out.txt",
-                        "sed -i 's/a/b/' \"$F\"", "sed -i 's/a/b/' $S/t.charmi", "sed -i 's/a/b/' std/*.charmi"):
+                        "sed -i 's/a/b/' \"$F\"", "sed -i 's/a/b/' $S/t.charmi", "sed -i 's/a/b/' std/*.charmi",
+                        # a script holding `;` and a word that names a repository file (./x) edits only $f
+                        "f=build/out.txt; sed -i 's/s += x/s +%= x/; s/a/b/' $f"):
             self.assertEqual(self.decide(command)[0], "", command)
 
     def test_an_untracked_file_that_is_not_ignored_counts(self):

@@ -243,5 +243,53 @@ class MemoryTests(CodegenTestCase):
         self.assertRegex(proc.stderr, r"charmc mem: sema live \d+ MiB, peak \d+ MiB\n")
 
 
+# A non-copyable by-pointer value moved into a call (D-2872).
+MOVE_INTO_CALL = """\
+const Big = linear struct {
+    data: [256]u8,
+    n: u32,
+}
+
+fn take(b: Big) u32 {
+    let Big { data: _, n } = b
+    n
+}
+
+pub fn main() i32 {
+    let b = Big { data: [0u8] ** 256, n: 3 }
+    take(b).truncate(i32)
+}
+"""
+
+
+class MoveForwardTests(CodegenTestCase):
+    """Move forwarding and caller-kept parameters (`codegen.forwards_moves`) are -O0 only: -O2's IR stays the one
+    the wasm seed's codegen makes, so the wasm route's HEAD charmc equals stage 2 (ci.sh --bootstrap)."""
+
+    def callee_ir(self, level: str) -> str:
+        src = os.path.join(self.tmp, "move.charmi")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(MOVE_INTO_CALL)
+        exe = os.path.join(self.tmp, "move" + level)
+        ll = exe + ".ll"
+        proc = run_cli(["build", src, "-" + level, "-o", exe, "--emit-llvm=" + ll, "--error-format=short"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.run_exe(exe).returncode, 3)
+        with open(ll, encoding="utf-8") as f:
+            m = re.search(r"^define internal i32 @charmi\.take\(.*?^}", f.read(), re.M | re.S)
+        self.assertIsNotNone(m)
+        return m.group(0)
+
+    def test_o0_callee_uses_the_callers_memory(self):
+        body = self.callee_ir("O0")
+        self.assertNotIn("%b.0 = alloca", body)
+        self.assertNotIn("llvm.memcpy", body)
+
+    def test_o2_callee_keeps_its_entry_copy(self):
+        body = self.callee_ir("O2")
+        self.assertIn("%b.0 = alloca", body)
+        self.assertIn("llvm.memcpy", body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -248,6 +248,40 @@ class RealPieTests(unittest.TestCase):
                 self.assertNotEqual(a, b)
                 self.assertNotEqual(int(a, 16), 0x400000)
 
+    CTOR = r'''
+    /* A constructor probing whether RELRO is read-only: the kernel's read(2) into a read-only page is EFAULT. */
+    static void *const table[1] = {(void *)&table};
+    static long sys3(long n, long a, long b, long c) {
+        long r;
+        __asm__ volatile("syscall" : "=a"(r) : "0"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+        return r;
+    }
+    __attribute__((constructor)) static void probe(void) {
+        long fd = sys3(2, (long)"/dev/zero", 0, 0);   /* open */
+        long r = sys3(0, fd, (long)&table[0], 8);     /* read into the RELRO word */
+        if (r == -14) sys3(1, 2, (long)"relro-ro\n", 9); else sys3(1, 2, (long)"relro-rw\n", 9);
+    }
+    '''
+
+    def test_relro_is_read_only_before_init_array(self):
+        """The static-PIE entry protects RELRO before `_start` runs the constructors (T21, D-3003)."""
+        prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
+        self.libc_or_skip("x86_64")
+        cc = clang()
+        if cc is None:
+            self.skipTest("no clang to compile the constructor")
+        with tempfile.TemporaryDirectory(prefix="charmi-pie-ctor-") as tmp:
+            src = write(os.path.join(tmp, "ctor.c"), self.CTOR)
+            obj = os.path.join(tmp, "ctor.o")
+            subprocess.run([str(cc), "--target=x86_64-linux-gnu", "-O1", "-fPIC", "-ffreestanding", "-c", src, "-o", obj],
+                           check=True, timeout=120)
+            exe = os.path.join(tmp, "p")
+            r = charmi0(["build", prog, "--static", "--link-arg", obj, "-o", exe])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            p = run_with_timeout([exe, "addr"], 60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stderr.strip(), "relro-ro")
+
     def test_relro_is_read_only(self):
         prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
         libc = self.libc_or_skip("x86_64")

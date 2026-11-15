@@ -220,14 +220,27 @@ def print_entries(entries: list[Entry], limit: int = MAX_OUTLINE) -> None:
 
 
 def print_range(path: str, lines: list[str], start: int, end: int, limit: int, clip_lines: bool = False,
-                more_hint: str = "") -> None:
-    rel = os.path.relpath(path, ROOT)
+                more_hint: str = "", label: str = "") -> None:
+    rel = label or os.path.relpath(path, ROOT)
     last = min(end, start + limit - 1)
     print(f"== {rel}:{start}-{end}")
     for n in range(start, last + 1):
         print(f"{n}\t{shorten(lines[n - 1]) if clip_lines else lines[n - 1]}")
     if last < end:
         print(f"({end - last} more lines: read {rel}:{last + 1}-{end}{more_hint})")
+
+
+def revision_file(rev: str, repo_path: str, tmp: str) -> str:
+    """`repo_path` as of `rev` written under the folder `tmp` (same relative name, so declarations are found the same
+    way) and its path there.  A file or revision git does not know is an exit with a message."""
+    shown = subprocess.run(["git", "show", f"{rev}:{repo_path}"], cwd=ROOT, capture_output=True, text=True, check=False)
+    if shown.returncode:
+        sys.exit(f"x: no `{repo_path}` at `{rev}` ({shown.stderr.strip().splitlines()[-1] if shown.stderr.strip() else 'git show failed'})")
+    copy = os.path.join(tmp, repo_path)
+    os.makedirs(os.path.dirname(copy), exist_ok=True)
+    with open(copy, "w", encoding="utf-8") as f:
+        f.write(shown.stdout)
+    return copy
 
 
 def git(*argv: str, cwd: str | None = None) -> str:

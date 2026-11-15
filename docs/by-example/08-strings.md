@@ -62,7 +62,8 @@ parsed 42
 - `chars()` yields code points, not grapheme clusters.
 - `==`, `<`, `<=`, `>` and `>=` compare a `Str`, a `String` and a literal by their bytes (code point order); `a.cmp(b)`
   gives the `mem.Order` for a `sort_by` comparator.
-- `match` on a string compares bytes, so commands and keywords need no `if` chains.
+- `match` on a string compares bytes, so commands and keywords need no `if` chains.  A literal also matches a `String`
+  inside an option, tuple or struct: `match &arg { Some("-v") => .., Some(other) => .., None => .. }`.
 - `Str` and `String` share their methods: `trim`, `split_once`, `starts_with`, `find`, `lines`, `chars`,
   `parse_int`.
 - `String.from` allocates, so it can fail: `?` passes the `AllocError` on. `Str.from_utf8(bytes)?` checks bytes

@@ -140,12 +140,26 @@ charmc/src/lsp/   (one .charmi module of each name; `charmc lsp` starts the serv
   D-2010): every analysis (charmc/src/lsp/analysis.charmi, after the
   debounce, and before a request on a stale document) runs the whole front
   end -- parse, resolve, sema, lowering, the three CIR checkers and the call
-  graph, with the test blocks -- on the program, std included; it reads and
+  graph, with the test blocks, in stages (below) -- on the program, std included; it reads and
   writes no `obj` or `build` entry.  The text this section had (an `ast`
   namespace, `checkcache.lsp_session`, unpickled entries) described charmi0's
   Python server.  12b's `check` namespace (part C) and `ast` (part B) are to
   be read and written by the server too; an unsaved buffer's functions are
   checked and never stored.
+* **Staged, cancellable analysis** (BC6, D-2970..D-2974).  An analysis is a sequence of steps
+  (`analysis.Step`): the *front* (project, parse, resolve, sema, then the symbol index) and the *back*
+  (lower, linearity, borrow, ranges, callgraph; or the range checks after sema errors).  A request on a stale
+  document waits for the front only (`Goal.Front`) and is answered from it; the front-complete analysis is
+  stored and the back continues from it as soon as the server is idle (its text is analyzed already); the
+  diagnostics are published when the back has run.  Code actions need the whole pipeline (`Goal.Done`), and
+  so does the escape summary in hover (D-1720), which appears once the back has run.  Between two steps
+  `server.checkpoint` reads what stdin has: a request's analysis stops when the request is cancelled
+  (`RequestCancelled`); a background analysis stops in its front when a `didChange` / `didClose` of
+  its document waits, and after its front it is put aside for any waiting message (it continues later; no
+  step is run twice).  A references search analyzes the other package files' fronts only.  With tracing on,
+  each run logs `analysis: URI: STAGES -> OUTCOME` (`front`, `published`, `yielded`, `stopped: newer
+  edit`, `stopped: request cancelled`); `CHARMI_LSP_PAUSE_BEFORE=STAGE` (`STAGE@request`) pauses the first
+  such analysis before STAGE until input arrives, so tests/lsp/test_staged.py orders events, not time.
 * **Threads.** A reader thread decodes frames from stdin into a queue (and
   records `$/cancelRequest` ids at once); the main thread handles messages in
   order and runs analyses. Only the main thread runs the compiler. Protocol

@@ -160,9 +160,129 @@ done:
   ret void
 }
 
-define void @__charmi_rstart() nounwind "stackrealign" {
+define internal void @"charmi:protect_relro"(i64 %sp) noinline nounwind "no-builtins" "no-stack-protector" {
+entry:
+  %base = ptrtoint ptr @__ehdr_start to i64
+  %ev = alloca i64
+  %av = alloca i64
+  %page = alloca i64
+  %i = alloca i64
+  %load_vaddr = alloca i64
+  %relro_vaddr = alloca i64
+  %relro_size = alloca i64
+  %argcp = inttoptr i64 %sp to ptr
+  %argc = load i64, ptr %argcp
+  %argv_words = add i64 %argc, 1
+  %argv_bytes = shl i64 %argv_words, 3
+  %argv = add i64 %sp, 8
+  %envp = add i64 %argv, %argv_bytes
+  store i64 %envp, ptr %ev
+  store i64 4096, ptr %page
+  store i64 -1, ptr %load_vaddr
+  store i64 0, ptr %relro_vaddr
+  store i64 0, ptr %relro_size
+  store i64 0, ptr %i
+  br label %env_loop
+env_loop:
+  %e = load i64, ptr %ev
+  %ep = inttoptr i64 %e to ptr
+  %ew = load i64, ptr %ep
+  %e8 = add i64 %e, 8
+  store i64 %e8, ptr %ev
+  %env_end = icmp eq i64 %ew, 0
+  br i1 %env_end, label %aux_start, label %env_loop
+aux_start:
+  store i64 %e8, ptr %av
+  br label %aux_loop
+aux_loop:
+  %a = load i64, ptr %av
+  %ap = inttoptr i64 %a to ptr
+  %atype = load i64, ptr %ap
+  %avp = getelementptr i8, ptr %ap, i64 8
+  %aval = load i64, ptr %avp
+  %a16 = add i64 %a, 16
+  store i64 %a16, ptr %av
+  %aux_end = icmp eq i64 %atype, 0
+  %is_pagesz = icmp eq i64 %atype, 6
+  %page_old = load i64, ptr %page
+  %page_new = select i1 %is_pagesz, i64 %aval, i64 %page_old
+  store i64 %page_new, ptr %page
+  br i1 %aux_end, label %phdr_start, label %aux_loop
+phdr_start:
+  %phoff_p = getelementptr i8, ptr @__ehdr_start, i64 32
+  %phoff = load i64, ptr %phoff_p
+  %phnum_p = getelementptr i8, ptr @__ehdr_start, i64 56
+  %phnum16 = load i16, ptr %phnum_p
+  %phnum = zext i16 %phnum16 to i64
+  %phdrs = add i64 %base, %phoff
+  br label %phdr_loop
+phdr_loop:
+  %k = load i64, ptr %i
+  %more = icmp ult i64 %k, %phnum
+  br i1 %more, label %phdr_body, label %phdr_done
+phdr_body:
+  %k_off = mul i64 %k, 56
+  %ph = add i64 %phdrs, %k_off
+  %php = inttoptr i64 %ph to ptr
+  %p_type = load i32, ptr %php
+  %p_offset_p = getelementptr i8, ptr %php, i64 8
+  %p_offset = load i64, ptr %p_offset_p
+  %p_vaddr_p = getelementptr i8, ptr %php, i64 16
+  %p_vaddr = load i64, ptr %p_vaddr_p
+  %p_memsz_p = getelementptr i8, ptr %php, i64 40
+  %p_memsz = load i64, ptr %p_memsz_p
+  %is_load = icmp eq i32 %p_type, 1
+  %at_zero = icmp eq i64 %p_offset, 0
+  %load0 = and i1 %is_load, %at_zero
+  %lv_now = load i64, ptr %load_vaddr
+  %lv_unset = icmp eq i64 %lv_now, -1
+  %first = and i1 %load0, %lv_unset
+  %lv_new = select i1 %first, i64 %p_vaddr, i64 %lv_now
+  store i64 %lv_new, ptr %load_vaddr
+  %is_relro = icmp eq i32 %p_type, 1685382482
+  %rv_now = load i64, ptr %relro_vaddr
+  %rv_new = select i1 %is_relro, i64 %p_vaddr, i64 %rv_now
+  store i64 %rv_new, ptr %relro_vaddr
+  %rs_now = load i64, ptr %relro_size
+  %rs_new = select i1 %is_relro, i64 %p_memsz, i64 %rs_now
+  store i64 %rs_new, ptr %relro_size
+  %k1 = add i64 %k, 1
+  store i64 %k1, ptr %i
+  br label %phdr_loop
+phdr_done:
+  %lv = load i64, ptr %load_vaddr
+  %size = load i64, ptr %relro_size
+  %no_load = icmp eq i64 %lv, -1
+  %no_relro = icmp eq i64 %size, 0
+  %missing = or i1 %no_load, %no_relro
+  br i1 %missing, label %out, label %found
+found:
+  %bias = sub i64 %base, %lv
+  %rv = load i64, ptr %relro_vaddr
+  %start = add i64 %bias, %rv
+  %end = add i64 %start, %size
+  %pg = load i64, ptr %page
+  %mask = sub i64 0, %pg
+  %lo = and i64 %start, %mask
+  %hi = and i64 %end, %mask
+  %some = icmp ugt i64 %hi, %lo
+  br i1 %some, label %whole, label %out
+whole:
+  %len = sub i64 %hi, %lo
+  %rc = call i64 asm sideeffect "syscall", "={ax},0,{di},{si},{dx},~{rcx},~{r11},~{memory}"(i64 10, i64 %lo, i64 %len, i64 1)
+  br label %out
+out:
+  ret void
+}
+
+define hidden void @charmi_rstart_main(i64 %sp) noinline nounwind "no-builtins" "no-stack-protector" {
 entry:
   call void @"charmi:self_relocate"()
-  musttail call void @_start()
+  call void @"charmi:protect_relro"(i64 %sp)
   ret void
+}
+
+define void @__charmi_rstart() naked nounwind {
+  call void asm sideeffect "mov %rsp, %rbx\0A\09mov %rdx, %r12\0A\09mov %rsp, %rdi\0A\09and $$-16, %rsp\0A\09call charmi_rstart_main\0A\09mov %rbx, %rsp\0A\09mov %r12, %rdx\0A\09jmp _start", ""()
+  unreachable
 }
