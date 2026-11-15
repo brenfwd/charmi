@@ -345,7 +345,7 @@ new file mode 100644
 index 00000000..6dc0f538
 --- /dev/null
 +++ b/libc/src/netdb/linux/getaddrinfo.cpp
-@@ -0,0 +1,1127 @@
+@@ -0,0 +1,1580 @@
 +//===-- Linux implementation of getaddrinfo -------------------------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -355,11 +355,13 @@ index 00000000..6dc0f538
 +//===----------------------------------------------------------------------===//
 +//
 +// Name resolution without NSS, as in musl: numeric addresses, /etc/hosts,
-+// then DNS over UDP to the nameservers of /etc/resolv.conf (A and AAAA
-+// queries, the `search`, `domain` and `options ndots: timeout: attempts:`
-+// directives).  Not supported: DNS over TCP (a truncated answer is used as
-+// far as it goes), EDNS, DNSSEC, nsswitch.conf, mDNS, AI_ADDRCONFIG (ignored)
-+// and the RFC 6724 ordering of the results (they come in the order found).
++// then DNS to the nameservers of /etc/resolv.conf (A and AAAA queries over
++// UDP with an EDNS0 OPT record (RFC 6891), repeated without it for a server
++// that rejects it, and over TCP for an answer that comes back truncated; the
++// `search`, `domain` and `options ndots: timeout: attempts:` directives).
++// AI_ADDRCONFIG drops the non-loopback addresses of a family this host has
++// no route for, and the results are put in the destination order of RFC 6724
++// (rules 1, 2, 5, 6, 8, 9, 10).  Not supported: DNSSEC, nsswitch.conf, mDNS.
 +// Services are numeric or looked up in /etc/services.
 +//
 +//===----------------------------------------------------------------------===//
@@ -396,11 +398,14 @@ index 00000000..6dc0f538
 +constexpr uint16_t DNS_TYPE_A = 1;
 +constexpr uint16_t DNS_TYPE_CNAME = 5;
 +constexpr uint16_t DNS_TYPE_AAAA = 28;
++constexpr uint16_t DNS_TYPE_OPT = 41;
 +constexpr uint16_t DNS_CLASS_IN = 1;
 +constexpr size_t MAX_NAME = 255; // a host name in text, without the NUL
 +constexpr size_t MAX_ADDRESSES = 64;
 +constexpr size_t MAX_SERVERS = 3;
 +constexpr size_t MAX_SEARCH = 6;
++constexpr uint16_t DNS_PORT = 53;
++constexpr uint16_t EDNS_UDP_SIZE = 1232; // the payload size we advertise
 +
 +// -- text --------------------------------------------------------------------
 +
@@ -732,6 +737,7 @@ index 00000000..6dc0f538
 +  int ndots = 1;
 +  int timeout_s = 5;
 +  int attempts = 2;
++  uint16_t port = DNS_PORT; // not configurable: for the tests
 +};
 +
 +int parse_small_int(const char *s, size_t n, int max) {
@@ -920,31 +926,47 @@ index 00000000..6dc0f538
 +  return EAI_SERVICE;
 +}
 +
-+// -- DNS over UDP
-+// --------------------------------------------------------------
++// -- DNS ---------------------------------------------------------------------
 +
-+enum class Answer { FOUND, NO_NAME, FAILED };
++// NO_EDNS: the server does not understand the OPT record (FORMERR or NOTIMP
++// for a query that has one); the query is sent again without it.
++enum class Answer { FOUND, NO_NAME, FAILED, NO_EDNS };
++
++constexpr size_t DNS_HEADER = 12;
++constexpr size_t MAX_QUERY = 300;      // header, name, question and OPT
++constexpr size_t MAX_UDP_REPLY = 1500; // above the EDNS size we advertise
++constexpr size_t OPT_RECORD = 11;
++constexpr uint8_t FLAG_TC = 0x02; // in byte 2 of a header: truncated
++constexpr int RCODE_FORMERR = 1;
++constexpr int RCODE_NXDOMAIN = 3;
++constexpr int RCODE_NOTIMP = 4;
++constexpr short POLL_IN = 0x001;
++constexpr short POLL_OUT = 0x004;
++constexpr int NOSIGNAL_FLAG = 0x4000;  // MSG_NOSIGNAL
++constexpr int SOCKOPT_LEVEL = 1;       // SOL_SOCKET
++constexpr int SOCKOPT_ERROR = 4;       // SO_ERROR
 +
 +// The question for |name| (|n| bytes, no trailing dot) of type |qtype| into
-+// |buf|; its length, or 0 when the name cannot be encoded.
++// |buf|, with an EDNS0 OPT record (RFC 6891) when |edns|; its length, or 0
++// when the name cannot be encoded.
 +size_t build_query(uint8_t *buf, uint16_t id, const char *name, size_t n,
-+                   uint16_t qtype) {
++                   uint16_t qtype, bool edns) {
 +  if (n == 0 || n > 253)
 +    return 0;
 +  size_t at = 0;
-+  const uint8_t header[12] = {static_cast<uint8_t>(id >> 8),
-+                              static_cast<uint8_t>(id),
-+                              0x01, // RD: recursion desired
-+                              0,
-+                              0,
-+                              1, // QDCOUNT
-+                              0,
-+                              0,
-+                              0,
-+                              0,
-+                              0,
-+                              0};
-+  for (; at < 12; ++at)
++  const uint8_t header[DNS_HEADER] = {static_cast<uint8_t>(id >> 8),
++                                      static_cast<uint8_t>(id),
++                                      0x01, // RD: recursion desired
++                                      0,
++                                      0,
++                                      1, // QDCOUNT
++                                      0,
++                                      0,
++                                      0,
++                                      0,
++                                      0,
++                                      static_cast<uint8_t>(edns ? 1 : 0)};
++  for (; at < DNS_HEADER; ++at)
 +    buf[at] = header[at];
 +  size_t start = 0;
 +  for (size_t i = 0; i <= n; ++i) {
@@ -963,7 +985,50 @@ index 00000000..6dc0f538
 +  buf[at++] = static_cast<uint8_t>(qtype);
 +  buf[at++] = 0;
 +  buf[at++] = DNS_CLASS_IN;
++  if (edns) {
++    // The root name, type OPT, the class field is the largest UDP payload
++    // we take, then the extended rcode, version and flags (all zero) and an
++    // empty RDATA.
++    const uint8_t opt[OPT_RECORD] = {0,
++                                     0,
++                                     DNS_TYPE_OPT,
++                                     static_cast<uint8_t>(EDNS_UDP_SIZE >> 8),
++                                     static_cast<uint8_t>(EDNS_UDP_SIZE),
++                                     0,
++                                     0,
++                                     0,
++                                     0,
++                                     0,
++                                     0};
++    for (size_t k = 0; k < OPT_RECORD; ++k)
++      buf[at++] = opt[k];
++  }
 +  return at;
++}
++
++// The A and/or AAAA question for one name, as sent in one go.
++struct Queries {
++  uint8_t msg[2][MAX_QUERY];
++  size_t len[2];
++  size_t count = 0;
++};
++
++// False when the name cannot be encoded.
++bool build_queries(Queries &qs, uint16_t id, const char *name, size_t n,
++                   bool want4, bool want6, bool edns) {
++  qs.count = 0;
++  const bool wanted[2] = {want4, want6};
++  const uint16_t types[2] = {DNS_TYPE_A, DNS_TYPE_AAAA};
++  for (size_t t = 0; t < 2; ++t) {
++    if (!wanted[t])
++      continue;
++    size_t q = qs.count++;
++    qs.len[q] = build_query(qs.msg[q], static_cast<uint16_t>(id + t), name, n,
++                            types[t], edns);
++    if (qs.len[q] == 0)
++      return false;
++  }
++  return true;
 +}
 +
 +// The offset after the (possibly compressed) name at |at|; 0 when the
@@ -987,14 +1052,18 @@ index 00000000..6dc0f538
 +// The name at |at| in text into |out| (MAX_NAME + 1 bytes); false when it
 +// is malformed or too long.
 +bool read_name(const uint8_t *msg, size_t len, size_t at, char *out) {
++  char name[MAX_NAME + 1]; // |out| is left alone unless the whole name reads
 +  size_t n = 0;
 +  for (int guard = 0; guard < 128; ++guard) {
 +    if (at >= len)
 +      return false;
 +    uint8_t c = msg[at];
 +    if (c == 0) {
-+      out[n] = '\0';
-+      return n > 0;
++      if (n == 0)
++        return false;
++      name[n] = '\0';
++      copy(out, name, n + 1);
++      return true;
 +    }
 +    if ((c & 0xc0) == 0xc0) {
 +      if (at + 1 >= len)
@@ -1005,9 +1074,9 @@ index 00000000..6dc0f538
 +    if ((c & 0xc0) != 0 || at + 1 + c > len || n + c + 1 > MAX_NAME)
 +      return false;
 +    if (n > 0)
-+      out[n++] = '.';
++      name[n++] = '.';
 +    for (size_t k = 0; k < c; ++k)
-+      out[n++] = static_cast<char>(msg[at + 1 + k]);
++      name[n++] = static_cast<char>(msg[at + 1 + k]);
 +    at += 1 + c;
 +  }
 +  return false;
@@ -1028,23 +1097,31 @@ index 00000000..6dc0f538
 +// addresses into |out|, the last CNAME target into |canon|.
 +Answer parse_answer(const uint8_t *msg, size_t len, const uint8_t *query,
 +                    size_t query_len, AddressList &out, char *canon) {
-+  if (len < 12 || (msg[2] & 0x80) == 0) // not a response
++  if (len < DNS_HEADER || (msg[2] & 0x80) == 0) // not a response
 +    return Answer::FAILED;
 +  int rcode = msg[3] & 0x0f;
-+  if (rcode == 3) // NXDOMAIN
++  if (rcode == RCODE_NXDOMAIN)
 +    return Answer::NO_NAME;
++  bool sent_opt = get16(query + 10) != 0; // ARCOUNT of the query
++  if (sent_opt && (rcode == RCODE_FORMERR || rcode == RCODE_NOTIMP))
++    return Answer::NO_EDNS;
 +  if (rcode != 0)
 +    return Answer::FAILED;
 +  if (get16(msg + 4) != 1)
 +    return Answer::FAILED;
-+  // The question must be ours (case-insensitively, RFC 4343).
-+  if (len < query_len)
++  // The question (the query up to its OPT record) must be ours,
++  // case-insensitively (RFC 4343).
++  size_t question_end = skip_name(query, query_len, DNS_HEADER);
++  if (question_end == 0)
 +    return Answer::FAILED;
-+  for (size_t i = 12; i < query_len; ++i)
++  question_end += 4; // QTYPE and QCLASS
++  if (len < question_end || question_end > query_len)
++    return Answer::FAILED;
++  for (size_t i = DNS_HEADER; i < question_end; ++i)
 +    if (lower(static_cast<char>(msg[i])) != lower(static_cast<char>(query[i])))
 +      return Answer::FAILED;
-+  uint16_t qtype = get16(query + query_len - 4);
-+  size_t at = query_len;
++  uint16_t qtype = get16(query + question_end - 4);
++  size_t at = question_end;
 +  unsigned ancount = get16(msg + 6);
 +  for (unsigned k = 0; k < ancount; ++k) {
 +    at = skip_name(msg, len, at);
@@ -1085,77 +1162,202 @@ index 00000000..6dc0f538
 +  return id;
 +}
 +
++// -- sockets -----------------------------------------------------------------
++
 +struct PollFd {
 +  int fd;
 +  short events;
 +  short revents;
 +};
 +
-+// Asks |server| for each of the |nq| queries (A and/or AAAA for one name)
-+// within |timeout_ms|.
-+Answer ask(const Address &server, uint8_t (*queries)[300],
-+           const size_t *query_len, size_t nq, int timeout_ms, AddressList &out,
-+           char *canon) {
-+  netdb::SockaddrIn sin = {};
-+  netdb::SockaddrIn6 sin6 = {};
-+  const void *addr;
-+  unsigned addr_len;
-+  if (server.family == AF_INET) {
-+    sin.family = AF_INET;
-+    put16(&sin.port, 53);
-+    copy(reinterpret_cast<char *>(sin.addr),
-+         reinterpret_cast<const char *>(server.bytes), 4);
-+    addr = &sin;
-+    addr_len = sizeof(sin);
-+  } else {
-+    sin6.family = AF_INET6;
-+    put16(&sin6.port, 53);
-+    copy(reinterpret_cast<char *>(sin6.addr),
-+         reinterpret_cast<const char *>(server.bytes), 16);
-+    sin6.scope_id = server.scope_id;
-+    addr = &sin6;
-+    addr_len = sizeof(sin6);
++// A socket address of the kernel's layout for |a| and |port|.
++class SocketAddress {
++  netdb::SockaddrIn in = {};
++  netdb::SockaddrIn6 in6 = {};
++
++public:
++  const void *data;
++  unsigned size;
++
++  SocketAddress(const Address &a, uint16_t port) {
++    if (a.family == AF_INET) {
++      in.family = AF_INET;
++      put16(&in.port, port);
++      for (size_t k = 0; k < 4; ++k)
++        in.addr[k] = a.bytes[k];
++      data = &in;
++      size = sizeof(in);
++    } else {
++      in6.family = AF_INET6;
++      put16(&in6.port, port);
++      for (size_t k = 0; k < 16; ++k)
++        in6.addr[k] = a.bytes[k];
++      in6.scope_id = a.scope_id;
++      data = &in6;
++      size = sizeof(in6);
++    }
 +  }
-+  int fd = LIBC_NAMESPACE::syscall_impl<int>(
-+      SYS_socket, server.family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-+  if (fd < 0)
-+    return Answer::FAILED;
-+  // Connected, so that only the server's datagrams arrive.
-+  if (LIBC_NAMESPACE::syscall_impl<int>(SYS_connect, fd, addr, addr_len) < 0) {
-+    LIBC_NAMESPACE::syscall_impl<long>(SYS_close, fd);
-+    return Answer::FAILED;
-+  }
-+  bool answered[2] = {false, false};
-+  Answer result[2] = {Answer::FAILED, Answer::FAILED};
-+  for (size_t q = 0; q < nq; ++q)
-+    LIBC_NAMESPACE::syscall_impl<long>(SYS_sendto, fd, queries[q], query_len[q],
-+                                       0, nullptr, 0);
-+  int64_t deadline = now_ms() + timeout_ms;
-+  size_t pending = nq;
-+  while (pending > 0) {
++  SocketAddress(const SocketAddress &) = delete;
++  SocketAddress &operator=(const SocketAddress &) = delete;
++};
++
++// A non-blocking close-on-exec socket; negative when there is none.
++int open_socket(int family, int type) {
++  return LIBC_NAMESPACE::syscall_impl<int>(
++      SYS_socket, family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++}
++
++void close_fd(int fd) { LIBC_NAMESPACE::syscall_impl<long>(SYS_close, fd); }
++
++// Waits until |fd| is ready for |events|; false at the deadline (a
++// CLOCK_MONOTONIC time in milliseconds) or on an error.
++bool wait_fd(int fd, short events, int64_t deadline) {
++  for (;;) {
 +    int64_t left = deadline - now_ms();
 +    if (left <= 0)
-+      break;
-+    PollFd p = {fd, 1 /* POLLIN */, 0};
++      return false;
++    PollFd p = {fd, events, 0};
 +    timespec ts = {static_cast<time_t>(left / 1000),
 +                   static_cast<long>(left % 1000) * 1000000};
 +    int r =
 +        LIBC_NAMESPACE::syscall_impl<int>(SYS_ppoll, &p, 1, &ts, nullptr, 0);
++    if (r != -EINTR)
++      return r > 0;
++  }
++}
++
++bool tcp_connect(int fd, const SocketAddress &to, int64_t deadline) {
++  int r = LIBC_NAMESPACE::syscall_impl<int>(SYS_connect, fd, to.data, to.size);
++  if (r == 0)
++    return true;
++  if (r != -EINPROGRESS || !wait_fd(fd, POLL_OUT, deadline))
++    return false;
++  int error = 1;
++  unsigned error_len = sizeof(error);
++  return LIBC_NAMESPACE::syscall_impl<int>(SYS_getsockopt, fd, SOCKOPT_LEVEL,
++                                           SOCKOPT_ERROR, &error,
++                                           &error_len) == 0 &&
++         error == 0;
++}
++
++bool send_all(int fd, const uint8_t *buf, size_t n, int64_t deadline) {
++  size_t sent = 0;
++  while (sent < n) {
++    long r = LIBC_NAMESPACE::syscall_impl<long>(
++        SYS_sendto, fd, buf + sent, n - sent, NOSIGNAL_FLAG, nullptr, 0);
 +    if (r == -EINTR)
 +      continue;
++    if (r == -EAGAIN) {
++      if (!wait_fd(fd, POLL_OUT, deadline))
++        return false;
++      continue;
++    }
 +    if (r <= 0)
-+      break;
-+    uint8_t msg[1500];
++      return false;
++    sent += static_cast<size_t>(r);
++  }
++  return true;
++}
++
++// Exactly |n| bytes; false on an error, the peer closing, or the deadline.
++bool recv_all(int fd, uint8_t *buf, size_t n, int64_t deadline) {
++  size_t got = 0;
++  while (got < n) {
++    long r = LIBC_NAMESPACE::syscall_impl<long>(SYS_recvfrom, fd, buf + got,
++                                                n - got, 0, nullptr, nullptr);
++    if (r == -EINTR)
++      continue;
++    if (r == -EAGAIN) {
++      if (!wait_fd(fd, POLL_IN, deadline))
++        return false;
++      continue;
++    }
++    if (r <= 0)
++      return false;
++    got += static_cast<size_t>(r);
++  }
++  return true;
++}
++
++// -- asking a server ---------------------------------------------------------
++
++// The query over TCP (RFC 7766: each message after a two-byte length), for a
++// UDP answer that came back truncated.  FAILED when the server cannot be
++// reached this way: the caller falls back on the truncated answer.
++Answer ask_tcp(const Address &server, uint16_t port, const uint8_t *query,
++               size_t query_len, int timeout_ms, AddressList &out,
++               char *canon) {
++  SocketAddress to(server, port);
++  int fd = open_socket(server.family, SOCK_STREAM);
++  if (fd < 0)
++    return Answer::FAILED;
++  int64_t deadline = now_ms() + timeout_ms;
++  Answer result = Answer::FAILED;
++  uint8_t frame[2 + MAX_QUERY];
++  put16(frame, static_cast<uint16_t>(query_len));
++  for (size_t i = 0; i < query_len; ++i)
++    frame[2 + i] = query[i];
++  uint8_t prefix[2];
++  if (tcp_connect(fd, to, deadline) &&
++      send_all(fd, frame, 2 + query_len, deadline) &&
++      recv_all(fd, prefix, sizeof(prefix), deadline)) {
++    size_t n = get16(prefix);
++    AllocChecker ac;
++    auto *msg = new (ac) uint8_t[n > 0 ? n : 1];
++    if (ac) {
++      if (n >= DNS_HEADER && recv_all(fd, msg, n, deadline) &&
++          msg[0] == query[0] && msg[1] == query[1])
++        result = parse_answer(msg, n, query, query_len, out, canon);
++      delete[] msg;
++    }
++  }
++  close_fd(fd);
++  return result;
++}
++
++// Asks |server| (at |port|) each of the queries |qs| over UDP within
++// |timeout_ms|; a truncated answer is taken again over TCP.
++Answer ask(const Address &server, uint16_t port, const Queries &qs,
++           int timeout_ms, AddressList &out, char *canon) {
++  SocketAddress to(server, port);
++  int fd = open_socket(server.family, SOCK_DGRAM);
++  if (fd < 0)
++    return Answer::FAILED;
++  // Connected, so that only the server's datagrams arrive.
++  if (LIBC_NAMESPACE::syscall_impl<int>(SYS_connect, fd, to.data, to.size) <
++      0) {
++    close_fd(fd);
++    return Answer::FAILED;
++  }
++  bool answered[2] = {false, false};
++  Answer result[2] = {Answer::FAILED, Answer::FAILED};
++  for (size_t q = 0; q < qs.count; ++q)
++    LIBC_NAMESPACE::syscall_impl<long>(SYS_sendto, fd, qs.msg[q], qs.len[q], 0,
++                                       nullptr, 0);
++  int64_t deadline = now_ms() + timeout_ms;
++  size_t pending = qs.count;
++  while (pending > 0 && wait_fd(fd, POLL_IN, deadline)) {
++    uint8_t msg[MAX_UDP_REPLY];
 +    long n = LIBC_NAMESPACE::syscall_impl<long>(
 +        SYS_recvfrom, fd, msg, sizeof(msg), 0, nullptr, nullptr);
-+    if (n < 12)
++    if (n < static_cast<long>(DNS_HEADER))
 +      continue; // an error (ECONNREFUSED: no server) or a runt
-+    for (size_t q = 0; q < nq; ++q) {
-+      if (answered[q] || msg[0] != queries[q][0] || msg[1] != queries[q][1])
++    for (size_t q = 0; q < qs.count; ++q) {
++      if (answered[q] || msg[0] != qs.msg[q][0] || msg[1] != qs.msg[q][1])
 +        continue;
-+      Answer a = parse_answer(msg, static_cast<size_t>(n), queries[q],
-+                              query_len[q], out, canon);
-+      if (a == Answer::FAILED && (msg[3] & 0x0f) == 0)
++      Answer a = Answer::FAILED;
++      if (msg[2] & FLAG_TC)
++        a = ask_tcp(server, port, qs.msg[q], qs.len[q], timeout_ms, out, canon);
++      if (a == Answer::FAILED) {
++        const size_t before = out.count;
++        a = parse_answer(msg, static_cast<size_t>(n), qs.msg[q], qs.len[q], out,
++                         canon);
++        // A truncated answer without addresses, and no TCP to complete it,
++        // is a failure to try again, not "the name has no such records".
++        if ((msg[2] & FLAG_TC) && a == Answer::FOUND && out.count == before)
++          a = Answer::FAILED;
++      }
++      if (a == Answer::FAILED && (msg[3] & 0x0f) == 0 && !(msg[2] & FLAG_TC))
 +        continue; // not an answer to this question: keep waiting
 +      answered[q] = true;
 +      result[q] = a;
@@ -1163,50 +1365,51 @@ index 00000000..6dc0f538
 +      break;
 +    }
 +  }
-+  LIBC_NAMESPACE::syscall_impl<long>(SYS_close, fd);
++  close_fd(fd);
 +  // Found if any query found the name; no such name only if every query
 +  // says so.
 +  bool any_found = false;
-+  bool all_no_name = nq > 0;
-+  for (size_t q = 0; q < nq; ++q) {
++  bool any_no_edns = false;
++  bool all_no_name = qs.count > 0;
++  for (size_t q = 0; q < qs.count; ++q) {
 +    any_found = any_found || result[q] == Answer::FOUND;
++    any_no_edns = any_no_edns || result[q] == Answer::NO_EDNS;
 +    all_no_name = all_no_name && result[q] == Answer::NO_NAME;
 +  }
 +  if (any_found)
 +    return Answer::FOUND;
++  if (any_no_edns)
++    return Answer::NO_EDNS;
 +  return all_no_name ? Answer::NO_NAME : Answer::FAILED;
 +}
 +
-+// Resolves one fully qualified |name| with the servers of |cfg|.
++// Resolves one fully qualified |name| with the servers of |cfg|, with EDNS0
++// until a server rejects it.
 +Answer query_name(const ResolverConfig &cfg, const char *name, size_t n,
 +                  bool want4, bool want6, AddressList &out, char *canon) {
-+  uint8_t queries[2][300];
-+  size_t query_len[2];
-+  size_t nq = 0;
++  Queries with_edns;
++  Queries plain;
 +  uint16_t id = random_id();
-+  if (want4) {
-+    query_len[nq] = build_query(queries[nq], id, name, n, DNS_TYPE_A);
-+    if (query_len[nq] == 0)
-+      return Answer::NO_NAME;
-+    ++nq;
-+  }
-+  if (want6) {
-+    query_len[nq] = build_query(queries[nq], static_cast<uint16_t>(id + 1),
-+                                name, n, DNS_TYPE_AAAA);
-+    if (query_len[nq] == 0)
-+      return Answer::NO_NAME;
-+    ++nq;
-+  }
++  if (!build_queries(with_edns, id, name, n, want4, want6, true) ||
++      !build_queries(plain, id, name, n, want4, want6, false))
++    return Answer::NO_NAME;
++  bool server_is_plain[MAX_SERVERS] = {};
 +  bool any_answer = false;
 +  for (int attempt = 0; attempt < cfg.attempts; ++attempt) {
 +    for (size_t s = 0; s < cfg.server_count; ++s) {
-+      Answer a = ask(cfg.servers[s], queries, query_len, nq,
-+                     cfg.timeout_s * 1000, out, canon);
++      const int timeout_ms = cfg.timeout_s * 1000;
++      Answer a = Answer::NO_EDNS;
++      if (!server_is_plain[s])
++        a = ask(cfg.servers[s], cfg.port, with_edns, timeout_ms, out, canon);
++      if (a == Answer::NO_EDNS) {
++        server_is_plain[s] = true;
++        a = ask(cfg.servers[s], cfg.port, plain, timeout_ms, out, canon);
++      }
 +      if (a == Answer::FOUND)
 +        return Answer::FOUND;
 +      if (a == Answer::NO_NAME)
 +        return Answer::NO_NAME; // authoritative: the other servers agree
-+      any_answer = any_answer || a != Answer::FAILED;
++      any_answer = any_answer || (a != Answer::FAILED && a != Answer::NO_EDNS);
 +    }
 +  }
 +  return any_answer ? Answer::NO_NAME : Answer::FAILED;
@@ -1214,10 +1417,8 @@ index 00000000..6dc0f538
 +
 +// DNS with the search list: a name with at least `ndots` dots (or a final
 +// dot) is tried as given first, others after the search domains.
-+int lookup_dns(const char *name, size_t n, bool want4, bool want6,
-+               AddressList &out, char *canon) {
-+  ResolverConfig cfg;
-+  read_resolv_conf(cfg);
++int lookup_dns_with(const ResolverConfig &cfg, const char *name, size_t n,
++                    bool want4, bool want6, AddressList &out, char *canon) {
 +  bool absolute = n > 0 && name[n - 1] == '.';
 +  n = trim_dot(name, n);
 +  int dots = 0;
@@ -1253,6 +1454,274 @@ index 00000000..6dc0f538
 +    failed = failed || a == Answer::FAILED;
 +  }
 +  return failed ? EAI_AGAIN : EAI_NONAME;
++}
++
++int lookup_dns(const char *name, size_t n, bool want4, bool want6,
++               AddressList &out, char *canon) {
++  ResolverConfig cfg;
++  read_resolv_conf(cfg);
++  return lookup_dns_with(cfg, name, n, want4, want6, out, canon);
++}
++
++// -- AI_ADDRCONFIG -----------------------------------------------------------
++
++// Whether a datagram to an address of |family| outside this host has a route:
++// a connected UDP socket sends nothing but needs one (the probe of musl and
++// glibc), here to documentation addresses (192.0.2.1, 2001:db8::1).
++bool has_route(int family) {
++  Address probe = {};
++  probe.family = family;
++  if (family == AF_INET) {
++    probe.bytes[0] = 192;
++    probe.bytes[2] = 2;
++    probe.bytes[3] = 1;
++  } else {
++    probe.bytes[0] = 0x20;
++    probe.bytes[1] = 0x01;
++    probe.bytes[2] = 0x0d;
++    probe.bytes[3] = 0xb8;
++    probe.bytes[15] = 1;
++  }
++  SocketAddress to(probe, 9);
++  int fd = open_socket(family, SOCK_DGRAM);
++  if (fd < 0)
++    return false;
++  bool routed =
++      LIBC_NAMESPACE::syscall_impl<int>(SYS_connect, fd, to.data, to.size) == 0;
++  close_fd(fd);
++  return routed;
++}
++
++bool is_loopback(const Address &a) {
++  if (a.family == AF_INET)
++    return a.bytes[0] == 127;
++  for (size_t k = 0; k < 15; ++k)
++    if (a.bytes[k] != 0)
++      return false;
++  return a.bytes[15] == 1;
++}
++
++// Drops the addresses of a family this host has no address for (|have4|,
++// |have6|); loopback addresses stay: they work without a network.
++void apply_addrconfig(AddressList &list, bool have4, bool have6) {
++  size_t kept = 0;
++  for (size_t i = 0; i < list.count; ++i) {
++    const Address &a = list.items[i];
++    bool configured = a.family == AF_INET ? have4 : have6;
++    if (configured || is_loopback(a))
++      list.items[kept++] = a;
++  }
++  list.count = kept;
++}
++
++// -- destination ordering (RFC 6724) -----------------------------------------
++
++constexpr int SCOPE_LINK = 2;
++constexpr int SCOPE_SITE = 5;
++constexpr int SCOPE_GLOBAL = 14;
++constexpr uint16_t PORT_DISCARD = 9; // a port for connecting a probe socket
++
++// One row of the default policy table (RFC 6724, section 2.1).
++struct Policy {
++  uint8_t prefix[16];
++  uint8_t bits;
++  uint8_t precedence;
++  uint8_t label;
++};
++
++constexpr Policy POLICY[] = {
++    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 128, 50, 0}, // ::1/128
++    {{}, 0, 40, 1},                                                  // ::/0
++    {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff}, 96, 35, 4},  // ::ffff:0:0/96
++    {{0x20, 0x02}, 16, 30, 2},                                // 2002::/16
++    {{0x20, 0x01}, 32, 5, 5},                                 // 2001::/32
++    {{0xfc}, 7, 3, 13},                                       // fc00::/7
++    {{}, 96, 1, 3},                                           // ::/96
++    {{0xfe, 0xc0}, 10, 1, 11},                                // fec0::/10
++    {{0x3f, 0xfe}, 16, 1, 12},                                // 3ffe::/16
++};
++
++// The number of leading bits |a| and |b| share, at most |limit|.
++size_t common_prefix(const uint8_t *a, const uint8_t *b, size_t limit) {
++  size_t bits = 0;
++  while (bits < limit) {
++    uint8_t diff = a[bits / 8] ^ b[bits / 8];
++    uint8_t mask = static_cast<uint8_t>(0x80 >> (bits % 8));
++    if ((diff & mask) != 0)
++      break;
++    ++bits;
++  }
++  return bits;
++}
++
++// The row of the policy table with the longest prefix matching |a|.
++const Policy &policy_of(const uint8_t *a) {
++  const Policy *best = &POLICY[1];
++  for (const Policy &p : POLICY)
++    if (p.bits >= best->bits && common_prefix(a, p.prefix, p.bits) == p.bits)
++      best = &p;
++  return *best;
++}
++
++bool is_v4_mapped(const uint8_t *a) {
++  for (size_t k = 0; k < 10; ++k)
++    if (a[k] != 0)
++      return false;
++  return a[10] == 0xff && a[11] == 0xff;
++}
++
++// |a| as 16 bytes, an IPv4 address in its ::ffff:a.b.c.d form.
++void to_ipv6(const Address &a, uint8_t out[16]) {
++  if (a.family == AF_INET6) {
++    for (size_t k = 0; k < 16; ++k)
++      out[k] = a.bytes[k];
++    return;
++  }
++  for (size_t k = 0; k < 16; ++k)
++    out[k] = k == 10 || k == 11 ? 0xff : 0;
++  for (size_t k = 0; k < 4; ++k)
++    out[12 + k] = a.bytes[k];
++}
++
++// The scope of RFC 6724 section 3.1; for IPv4 the loopback and link-local
++// ranges are link-local, all others global (section 3.2).
++int address_scope(const uint8_t *a) {
++  if (a[0] == 0xff)
++    return a[1] & 0x0f;
++  if (is_v4_mapped(a))
++    return a[12] == 127 || (a[12] == 169 && a[13] == 254) ? SCOPE_LINK
++                                                           : SCOPE_GLOBAL;
++  if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80)
++    return SCOPE_LINK;
++  if (a[0] == 0xfe && (a[1] & 0xc0) == 0xc0)
++    return SCOPE_SITE;
++  if (common_prefix(a, POLICY[0].prefix, 128) == 128)
++    return SCOPE_LINK; // ::1
++  return SCOPE_GLOBAL;
++}
++
++// A destination with the source address this host would use for it.
++struct Candidate {
++  uint8_t dest[16];
++  uint8_t source[16];
++  bool reachable;
++};
++
++// Whether |a| is the better destination (a strict order, so that equal
++// candidates keep the order found; rule 10).  Of RFC 6724 section 6 this
++// implements rules 1 (avoid an unreachable destination), 2 (matching scope),
++// 5 (matching label), 6 (precedence), 8 (smaller scope) and 9 (longest
++// matching prefix); rules 3, 4 and 7 need the interface's address state.
++bool prefer(const Candidate &a, const Candidate &b) {
++  if (a.reachable != b.reachable)
++    return a.reachable;
++  if (!a.reachable)
++    return false;
++  bool a_scope = address_scope(a.source) == address_scope(a.dest);
++  bool b_scope = address_scope(b.source) == address_scope(b.dest);
++  if (a_scope != b_scope)
++    return a_scope;
++  bool a_label = policy_of(a.source).label == policy_of(a.dest).label;
++  bool b_label = policy_of(b.source).label == policy_of(b.dest).label;
++  if (a_label != b_label)
++    return a_label;
++  int a_precedence = policy_of(a.dest).precedence;
++  int b_precedence = policy_of(b.dest).precedence;
++  if (a_precedence != b_precedence)
++    return a_precedence > b_precedence;
++  int a_dest_scope = address_scope(a.dest);
++  int b_dest_scope = address_scope(b.dest);
++  if (a_dest_scope != b_dest_scope)
++    return a_dest_scope < b_dest_scope;
++  if (is_v4_mapped(a.dest) == is_v4_mapped(b.dest))
++    return common_prefix(a.source, a.dest, 128) >
++           common_prefix(b.source, b.dest, 128);
++  return false;
++}
++
++// The source address the kernel would pick for |dest|: connect a UDP
++// socket (nothing is sent) and read its name.  False when there is no route.
++bool source_for(const Address &dest, uint8_t source[16]) {
++  SocketAddress to(dest, PORT_DISCARD);
++  int fd = open_socket(dest.family, SOCK_DGRAM);
++  if (fd < 0)
++    return false;
++  union {
++    netdb::SockaddrIn in;
++    netdb::SockaddrIn6 in6;
++  } name = {};
++  unsigned name_len = sizeof(name);
++  bool known =
++      LIBC_NAMESPACE::syscall_impl<int>(SYS_connect, fd, to.data, to.size) ==
++          0 &&
++      LIBC_NAMESPACE::syscall_impl<int>(SYS_getsockname, fd, &name,
++                                        &name_len) == 0;
++  close_fd(fd);
++  if (!known)
++    return false;
++  Address src = {};
++  src.family = dest.family;
++  for (size_t k = 0; k < (dest.family == AF_INET ? 4u : 16u); ++k)
++    src.bytes[k] = dest.family == AF_INET ? name.in.addr[k] : name.in6.addr[k];
++  to_ipv6(src, source);
++  return true;
++}
++
++// Orders |list| best destination first (a stable insertion sort).
++void sort_destinations(AddressList &list) {
++  if (list.count < 2)
++    return;
++  Candidate candidates[MAX_ADDRESSES];
++  for (size_t i = 0; i < list.count; ++i) {
++    to_ipv6(list.items[i], candidates[i].dest);
++    candidates[i].reachable = source_for(list.items[i], candidates[i].source);
++  }
++  for (size_t i = 1; i < list.count; ++i) {
++    for (size_t j = i; j > 0 && prefer(candidates[j], candidates[j - 1]); --j) {
++      Candidate c = candidates[j];
++      candidates[j] = candidates[j - 1];
++      candidates[j - 1] = c;
++      Address a = list.items[j];
++      list.items[j] = list.items[j - 1];
++      list.items[j - 1] = a;
++    }
++  }
++}
++
++// A host name (not an address): /etc/hosts, the localhost names, then DNS.
++// With AI_ADDRCONFIG only the families this host has a route for count.
++int lookup_host_name(const char *node, size_t n, int flags, bool want4,
++                     bool want6, AddressList &addrs, char *canon) {
++  lookup_hosts(node, n, addrs, canon);
++  if (addrs.count == 0 &&
++      (same_name(node, n, "localhost", 9) ||
++       (n > 10 && same_name(node + n - 10, 10, ".localhost", 10)))) {
++    // RFC 6761: localhost names are the loopback addresses even without a
++    // hosts file.
++    const uint8_t v4[4] = {127, 0, 0, 1};
++    const uint8_t v6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
++    if (want4)
++      addrs.add(AF_INET, v4);
++    if (want6)
++      addrs.add(AF_INET6, v6);
++  }
++  const bool from_files = addrs.count > 0;
++  if (flags & AI_ADDRCONFIG) {
++    const bool have4 = has_route(AF_INET);
++    const bool have6 = has_route(AF_INET6);
++    apply_addrconfig(addrs, have4, have6);
++    want4 = want4 && have4;
++    want6 = want6 && have6;
++  }
++  int err = 0;
++  if (!from_files)
++    err = want4 || want6 ? lookup_dns(node, n, want4, want6, addrs, canon)
++                         : EAI_NONAME;
++  if (canon[0] == '\0' && n <= MAX_NAME) {
++    copy(canon, node, n);
++    canon[n] = '\0';
++  }
++  return err;
 +}
 +
 +// -- the result list
@@ -1414,26 +1883,8 @@ index 00000000..6dc0f538
 +    } else if (n > MAX_NAME) {
 +      err = EAI_NONAME;
 +    } else {
-+      bool want4_names = want4 || mapped;
-+      lookup_hosts(node, n, *addrs, canon);
-+      if (addrs->count == 0 &&
-+          (same_name(node, n, "localhost", 9) ||
-+           (n > 10 && same_name(node + n - 10, 10, ".localhost", 10)))) {
-+        // RFC 6761: localhost names are the loopback addresses even
-+        // without a hosts file.
-+        const uint8_t v4[4] = {127, 0, 0, 1};
-+        const uint8_t v6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-+        if (want4_names)
-+          addrs->add(AF_INET, v4);
-+        if (want6)
-+          addrs->add(AF_INET6, v6);
-+      }
-+      if (addrs->count == 0)
-+        err = lookup_dns(node, n, want4_names, want6, *addrs, canon);
-+      if (canon[0] == '\0' && n <= MAX_NAME) {
-+        copy(canon, node, n);
-+        canon[n] = '\0';
-+      }
++      err = lookup_host_name(node, n, hints.ai_flags, want4 || mapped, want6,
++                             *addrs, canon);
 +    }
 +  }
 +
@@ -1465,6 +1916,8 @@ index 00000000..6dc0f538
 +    if (kept == 0)
 +      err = EAI_NONAME;
 +  }
++  if (err == 0 && node != nullptr)
++    sort_destinations(*addrs);
 +  if (err == 0)
 +    err = build_list(*addrs, hints, service != nullptr, port,
 +                     node != nullptr ? canon : nullptr, res);

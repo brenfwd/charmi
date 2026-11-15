@@ -137,8 +137,7 @@ def names_a_test_module(arg: str) -> bool:
 
 
 def corpus_filter_arguments(argv: list[str]) -> list[str]:
-    """`argv` with each bare corpus test name turned into `-k NAME` (run_tests.py takes only -k filters, repeatable);
-    TestModuleError when test modules are named in the same run."""
+    """`argv` with each bare corpus test name turned into `-k NAME` (run_tests.py takes only -k filters, repeatable)."""
     out: list[str] = []
     rest: list[str] = []
     converted = False
@@ -164,8 +163,6 @@ def corpus_filter_arguments(argv: list[str]) -> list[str]:
             rest.append(arg)
             out.append(arg)
         following_k = False
-    if converted and names_a_module(unittest_arguments(rest) or []):
-        raise TestModuleError("x test: test modules and corpus test names cannot run together; run them separately")
     return out
 
 
@@ -263,42 +260,90 @@ def llvm_link_words() -> list[str]:
     return out.stdout.split()
 
 
+KIND_CHARMC, KIND_STD, KIND_UNITTEST, KIND_CORPUS = "charmc", "std", "unittest", "corpus"
+
+
+def split_test_targets(argv: list[str]) -> dict[str, list[str]]:
+    """`argv` grouped by the runner that takes each argument, in the order the kinds first appear: charmc in-file test
+    files, std modules, unittest modules (with unittest flags), corpus filters (bare names, run_tests.py flags).  A
+    `-k PATTERN` belongs to the unittest group when a module is named (unittest's name filter), else to the corpus
+    group."""
+    groups: dict[str, list[str]] = {}
+    filters: list[str] = []
+    has_module = any(names_a_test_module(a) for a in argv)
+    following_k = False
+    args = iter(argv)
+    for arg in args:
+        if arg == "-k":
+            value = next(args, None)
+            filters += [arg] if value is None else [arg, value]
+            following_k = value is not None
+            continue
+        if following_k and not arg.startswith("-") and not names_a_test_module(arg) and not std_module_name(arg):
+            filters += ["-k", arg]  # `-k A B C` is `-k A -k B -k C`
+            continue
+        following_k = False
+        if is_charmc_module_tests([arg]):
+            kind = KIND_CHARMC
+        elif std_module_name(arg):
+            kind = KIND_STD
+        elif names_a_test_module(arg) or arg in UNITTEST_FLAGS:
+            kind = KIND_UNITTEST
+        else:
+            kind = KIND_CORPUS  # a bare corpus name or a run_tests.py flag
+        groups.setdefault(kind, []).append(arg)
+    if filters:
+        groups.setdefault(KIND_UNITTEST if has_module else KIND_CORPUS, []).extend(filters)
+    return groups
+
+
+def test_group_plan(kind: str, argv: list[str]) -> tuple[str, list[str]]:
+    """(the dry-run line, the command) of one group of targets; TestModuleError for a bad target."""
+    if kind == KIND_CHARMC:
+        return "charmc test " + " ".join(argv) + " <llvm link words>", [os.environ.get("CHARMC", "charmc"), "test", *argv]
+    if kind == KIND_STD:
+        files = std_module_files(argv)
+        return "charmc test " + " ".join(files), [os.environ.get("CHARMC", "charmc"), "test", *files]
+    if kind == KIND_UNITTEST:
+        arguments = unittest_arguments(argv) or []
+        return dry_run_line(arguments, argv, True), [*UV_TESTS, "-m", "unittest", *arguments]
+    routed = corpus_filter_arguments(argv)
+    return dry_run_line([], routed, False), [*UV_TESTS, "tests/run_tests.py", *routed]
+
+
+def run_test_groups(plans: list[tuple[str, list[str]]]) -> int:
+    """Run each group's command in turn (stdout and stderr shared); one summary line, nonzero when any group failed."""
+    results = []
+    for kind, command in plans:
+        if kind == KIND_CHARMC:
+            command = [*command, *llvm_link_words()]
+        results.append((kind, subprocess.run(command, cwd=ROOT).returncode))
+    print("x test: " + ", ".join(f"{kind} {'passed' if code == 0 else f'FAILED (exit {code})'}" for kind, code in results))
+    return max((code for _, code in results), default=0)
+
+
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
     os.environ.setdefault("CHARMI_TIMEOUT_SCALE", GATE_TIMEOUT_SCALE)  # the gate's timeout margins (tools/coord/gate.sh)
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
-    if is_charmc_module_tests(argv):
-        if os.environ.get("CHARMI_X_DRY_RUN"):
-            print("charmc test " + " ".join(argv) + " <llvm link words>")
-            return 0
-        ensure_test_charmc()
-        return exec_or_report([os.environ["CHARMC"], "test", *argv, *llvm_link_words()])
-    if is_std_module_tests(argv):  # ci.sh's `std -O0` stage for these files
-        try:
-            files = std_module_files(argv)
-        except TestModuleError as error:
-            print(error, file=sys.stderr)
-            return 2
-        if os.environ.get("CHARMI_X_DRY_RUN"):
-            print("charmc test " + " ".join(files))
-            return 0
-        ensure_test_charmc()
-        return exec_or_report([os.environ["CHARMC"], "test", *files])
     try:
-        argv = corpus_filter_arguments(argv)
-        arguments = unittest_arguments(argv)
+        groups = split_test_targets(argv)
+        plans = [(kind, test_group_plan(kind, args)) for kind, args in groups.items()]
     except TestModuleError as error:
         print(error, file=sys.stderr)
         return 2
-    unittest = arguments is not None and names_a_module(arguments)
     if os.environ.get("CHARMI_X_DRY_RUN"):
-        print(dry_run_line(arguments or [], argv, unittest))
+        for _, (line, _command) in plans:
+            print(line)
         return 0
-    ensure_test_charmc()
-    if unittest:
-        return exec_or_report([*UV_TESTS, "-m", "unittest", *arguments])
-    return exec_or_report([*UV_TESTS, "tests/run_tests.py", *argv])
+    ensure_test_charmc()  # sets CHARMC, which the commands above read at run time
+    commands = [(kind, [os.environ["CHARMC"], *command[1:]] if kind in (KIND_CHARMC, KIND_STD) else command)
+                for kind, (_line, command) in plans]
+    if len(commands) == 1:  # one runner: it takes over this process
+        kind, command = commands[0]
+        return exec_or_report(command + (llvm_link_words() if kind == KIND_CHARMC else []))
+    return run_test_groups(commands)
 
 
 def check_files(argv: list[str]) -> list[str]:
@@ -339,6 +384,10 @@ def cmd_fmt(argv: list[str]) -> int:
         print(error, file=sys.stderr)
         return 2
     compiler = find_fast_charmc()
+    stale = stale_source(compiler, ROOT) if compiler.endswith(os.path.join("build", "dev", "charmc")) else None
+    if stale:
+        print(f"x fmt: warning: build/dev/charmc is older than charmc/src (e.g. {os.path.relpath(stale, ROOT)}); "
+              "if the formatter changed, `./x dev` first", file=sys.stderr)
     os.chdir(ROOT)
     return exec_or_report([compiler, "fmt", *flags, *paths])
 
