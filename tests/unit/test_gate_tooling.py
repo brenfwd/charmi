@@ -293,6 +293,39 @@ class ScopeHelperTests(unittest.TestCase):
             self.assertIn("charmi_scope", text, rel)
 
 
+class ChecklistMergeTests(unittest.TestCase):
+    def test_two_lanes_ticking_neighbouring_items_merge_cleanly(self):
+        with tempfile.TemporaryDirectory() as top:
+            def git(*argv):
+                return subprocess.run(["git", "-C", top, "-c", "user.name=t", "-c", "user.email=t@example.com", *argv],
+                                      capture_output=True, text=True, check=False)
+            os.makedirs(os.path.join(top, "docs", "checklists"))
+            shutil.copy(os.path.join(ROOT, ".gitattributes"), top)
+            plan = os.path.join(top, "docs", "checklists", "plan.md")
+
+            def write(lines):
+                with open(plan, "w", encoding="utf-8") as f:
+                    f.write("".join(line + "\n" for line in lines))
+            items = ["- [ ] a", "- [ ] b", "- [ ] c"]
+            git("init", "-q", "-b", "main")
+            git("config", "merge.checklist.driver",
+                f"python3 -I {os.path.join(ROOT, 'tools', 'coord', 'checklist_merge.py')} %O %A %B")
+            write(items)
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            git("checkout", "-qb", "one")
+            write(["- [x] a", *items[1:]])
+            git("commit", "-qam", "one")
+            git("checkout", "-q", "main")
+            write([items[0], "- [x] b", items[2]])
+            git("commit", "-qam", "two")
+            self.assertEqual(git("merge", "-q", "one").returncode, 0)
+            with open(plan, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "- [x] a\n- [x] b\n- [ ] c\n")
+            git("checkout", "-qb", "three", "HEAD~2")  # base again: changing a line "one" changed still conflicts
+            write(["- [x] a (other note)", *items[1:]])
+            git("commit", "-qam", "three")
+            self.assertNotEqual(git("merge", "-q", "one").returncode, 0)
 class CachedCompilerTests(unittest.TestCase):
     """build/dev/charmc counts as this tree's compiler only while no charmc/src file is newer than it."""
 

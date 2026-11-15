@@ -215,6 +215,9 @@ test "add" {
 
 `charmi run` now prints `Hello, world! 2 + 3 = 5`.
 
+A dependency's modules are named by the dependency, then their path under its `src/`: `src/http/parse.charmi` of
+dependency `http` is `import http.http.parse`. A library that wants shorter names re-exports them from its root file.
+
 A git dependency works the same way: `charmi add github.com/foo/http` picks the highest version tag, and
 `charmi add github.com/foo/http@v1.4.1` (or `--tag`, `--branch`, `--rev`) a given one. `charmi update` moves
 tag and branch dependencies to their current commits; `charmi remove NAME` removes one. Only `charmi add`,

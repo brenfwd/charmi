@@ -55,7 +55,11 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 MARKER = "charmi_errno_expansion"
 PROBE = "#include <errno.h>\n" + MARKER + " errno\n"
@@ -352,14 +356,11 @@ def file_stamp(path: str) -> list[object]:
 
 
 def is_clang_like(cc: list[str]) -> bool:
-    if len(cc) == 0:
-        return False
-    base = os.path.basename(cc[0])
-    return "clang" in base or (base == "zig" and len(cc) > 1 and cc[1] == "cc")
+    return staticlink.is_clang(cc)
 
 
 def is_zig_cc(cc: list[str]) -> bool:
-    return len(cc) > 1 and os.path.basename(cc[0]) == "zig" and cc[1] == "cc"
+    return staticlink.is_zig_cc(cc)
 
 
 def resource_dir(cc: list[str]) -> str:

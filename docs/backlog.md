@@ -193,7 +193,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   note; the concurrent `git init` of a package mirror (`fs.File.lock`, D-1962); an entry file in a later source root;
   the `--c-malloc=charmi` collision help; `build --emit-obj` of a static manifest without its LLVM-libc.  Not
   charmc's: the dependency entry-point notes (charmc prints them; the test shim reads no `note:` lines).
-- 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: `ct.eval.read` deep-copies every aggregate it reads into the append-only Values arena (copy-on-write needs a share count per aggregate and every writer -- `write`, `set_elem`, `set_payload` -- to un-share first; a missed writer is a silent miscompile), and `main.PIPELINE_STACK` (8 GiB of address space) is sized by `MAX_EVAL_DEPTH = 100000` plus a `-g` charmc's frames (D-1260, D-1364).  Baseline to beat: self-build peak RSS 2,844 MB, stage 2 353 s (-O0).  A slice of its own with the whole comptime corpus (tests/comptime_semantics) as its net; not before Phase 11's language slices.
+- 8zb item 7 (2026-11-09), comptime memory and the 8 GiB pipeline stack: DONE by lane comptime-mem (copy on write, D-2980; the stack measured and kept, D-2981).
 - audit 2026-11-10, 8zb leftovers: item 4a (split sema's `Checker` / `BodyChecker` god objects), item 7 (comptime `read` deep copies; see below) and item 9 (idiomatic rewrite of the transliterated code: about 1,900 index loops, 2,400 `say` message builders) are open in docs/checklists/phase8zb-cleanup.md, and charmc/src still has 645 `TEMP(` markers (`grep -rn 'TEMP(' charmc/src`, 654 -> 645 since item 10's count) that name work not done; spec 11 Phase 8's "Post-bootstrap cleanup" box stays unticked for this.
 
 ### Annotations (phase 11q, 2026-11-11)
@@ -289,7 +289,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   conventions forbid).
 - **A message with a number known at generation time** still takes `List(u8)` + `[20]u8` + `fmt_u64` + `deinit` in
   charmc (now once, in `message_with`); std's `fmt(..)` gives a `Formatted` that still needs an allocator and a release
-  to become bytes (11w: a comptime `fmt` to a `[]u8` when every argument is comptime-known would make it one line).
+  to become bytes (11w: a comptime `fmt` to a `[]u8` when every argument is comptime-known would make it one line; comptime-meta-2
+  gave `std.meta.text.fmt` run-time `fmt`'s integer specs, D-3012, but charmc's numbers are known at generation
+  time, not compile time, so this stays).
 - **11g follow-up: arena accessors that only held the `None` fallback** (D-1661).  With `Abort.Internal` marked
   `@from(None)`, an accessor `fn node(self, id) Abort!&Node { match self.nodes.get(..) { Some(n) => Ok(n), None =>
   Err(.Internal) } }` can return `?&Node` (idioms E4); changing them touches every caller, so phase B left them.  Also
@@ -307,10 +309,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   no loan on the guard); the server still copies bytes into its `stash` (unchanged code).
 
 
-- 11p (D-1750 item 5, user decision default), a type match `comptime match F { bool => .., u8 => .., _ => .. }` (C012
-  was planned for "no arm matches"): deferred in favour of `comptime if F == bool {..} else if F == u8 ..` chains, which
-  11h made legal; a match needs arms that parse as types (`List(u8)`, `?T`, `[]u8` are not patterns) and guards for
-  the `is_option(F)` / `.Struct and F.has("WIRE")` arms.  Repro: examples/minecraft/src/mc/proto/codec.charmi `put_value`.
+- **Done (comptime-meta-2, D-3011)**: 11p (D-1750 item 5), a type match `comptime match F { bool => .., u8 | i8 =>
+  .., _ => .. }`, no-arm error C014; guards stay `_ => comptime if ..`.  Migrating codec's `put_value` is a minecraft
+  follow-up.
 - 11p (D-1750 item 6), `meta.TypeSet`: generators that walk nested types keep the visited set as a byte string of
   names (codec: `|`-separated `seen_has` / `seen_add`; std.json.derive: length-prefixed); a comptime set of types
   needs comptime `[]type` values.  Repro: `seen_has` in examples/minecraft/src/mc/proto/codec.charmi.
@@ -459,13 +460,9 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - **Unit 2b (2026-11-11), done in 12f-2**: the optional-dependency rule (D-2047), `tree` marks and `--features`, `add --optional/--features`, `--features pkg/feat`, `-v` sets, flag hint, LSP feature names.  Still left: everything below marked [open].  The table-driven flag parser and skipping an off dependency's bodies are done (D-3295); its files are still parsed and resolved (imports need the item names).  examples/minecraft's OpenSSL comes from std.crypto, not a dependency: [open, slice `crypto-pkg`] split std.crypto out of std as an optional package.
 ## Phase 12l: remote build cache (units 1-4 landed; D-2090..D-2093, D-2130..D-2132, D-2255..D-2257, D-2440)
 
-- **Uploading the `build` entry after exit / surviving a kill** (`obj` and `check` entries now upload in the
-  background while `stage_link` runs, D-2440; the `build` entry is stored after `stage_link` succeeds and flushed before
-  exit; a killed command still drops un-flushed entries).  **Prefetch of a `--variants` build's `obj` entries** (their
-  keys need the front end's IR and each variant's options) and of a package's other members (D-2256 prefetches the two
-  `build` keys of one compile).
-- **`cache verify` of `run` / `test` commands** (only `build` and `check` are recorded: a rebuild must not run the
-  program) and of hits whose local entry was evicted (skipped today, not refetched).
+- **Prefetch of a `--variants` build's `obj` entries** (L; D-3101): the keys hash each variant's generated IR, so they
+  exist only after codegen; needs codegen split from emission across variants.  Also a package's other members'
+  `build` keys.  (RC1's upload-after-kill is D-3100 adoption; upload after exit declined, D-3101; RC2 done, D-3101.)
 - (RC3, D-3100: the `.tmp-*` sweep and the dead-journal adoption landed.)
 ### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 
@@ -487,7 +484,8 @@ per comment with a `src/..` path, a module that does not parse is warned about a
 - Done: `Error.kind()`, `send_to` / `unsent`, `spare` / `commit`, `TapStderr`, `StreamEnd`, `Invalid(Expect)`, std.base64.  A stack member named `send` hides the built-in `T.send` property (`Link.send` is then the method): the method is `send_to` (a member shadowing a type property is itself worth a diagnostic).
 - Done in std-pipe2 (wave 21): `Reject.Malformed(i64)` (an `Invalid` with a real expected value 0 was printed as malformed), `Reject.format`, `Stack.Layers` (`Link.with(alloc, Link.Layers { .. })`: `.{..}` literals are gone, D-293), `Zlib` / `Deflate` `new(..)` + `at(level)` (a `level` field; no field defaults yet, so the literals became `new`; after lane fielddefaults' seed the field can default and the two-field literal work again), `pipe.Mqtt(max)` and `pipe.WebSocket(max)` framers, the framer interface in the header comment, a user linear byte layer through `Switch` + `peek_in_place` (PP8: tested; linear is the only non-copyable kind).
 - Done (sweep-pipe): PP2 per-direction inflater (D-2797: `Inflater.reset` / `decompress`, `zlib.decompress_with`), PU1 hover of a user layer's `LEVEL` (D-2798).
-- Open: PP3d linear-field cascades (lane userspan); PP7 HTTP scanning framer (needs header parsing: the http example keeps its parser); WR12 path-dependency module naming docs.
+- Done (std-pipe-2, D-2790): PP7 / PP8 audited as done (`Http` framer exists; tests/run/pipe_framers_std, pipe_linear_layer); path-dependency module naming documented in spec 7.6 and getting-started.
+- Open: PP3d linear-field cascades (lane userspan); WebSocket masking as a frame layer (trigger: a second masked protocol, D-2790).
 
 ## std.pipe friction from the Minecraft migration (11y unit 7 ergonomics review, D-1894)
 - A `pipe.Error` has no short name / kind: `fault().why` and a match over `Reject` is 20 lines in each of conn.charmi (`link_name`) and the bot.  Wanted: `Error.kind()` or a name method.
