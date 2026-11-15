@@ -702,6 +702,150 @@ pub fn tbl1(t: []Lane, idx: []Lane, out: &mut List(Lane)) AllocError!void {
     Ok()
 }
 
+/// AES `xtime`: multiplication by x in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1.
+fn aes_xtime(x: u32) u32 {
+    let d = (x *% 2) & 0xFF
+    if (x & 0x80) != 0 { d ^ 0x1B } else { d }
+}
+
+fn aes_gf_mul(a: u32, b: u32) u32 {
+    var acc: u32 = 0
+    var p = a
+    var q = b
+    while q != 0 {
+        if (q & 1) != 0 { acc = acc ^ p }
+        p = aes_xtime(p)
+        q = q.shr_wrapping(1)
+    }
+    acc
+}
+
+/// The AES S-box: the multiplicative inverse in GF(2^8) (0 for 0), then the affine map.
+pub fn aes_sbox(x: u32) u32 {
+    var inv: u32 = 1
+    var k: u32 = 0
+    while k < 254 {  // x^254 is the inverse of x, and 0 stays 0
+        inv = aes_gf_mul(inv, x)
+        k = k +% 1
+    }
+    if x == 0 { inv = 0 }
+    var r = inv ^ 0x63
+    var rot: u32 = 1
+    while rot < 5 {
+        r = r ^ (((inv *% (1 as u32).shl_wrapping(rot)) | inv.shr_wrapping(8 -% rot)) & 0xFF)
+        rot = rot +% 1
+    }
+    r
+}
+
+const AES_STATE_BYTES: usize = 16
+
+/// The 16 state bytes (FIPS-197 column-major order: byte i is row i % 4, column i / 4).
+fn aes_load(xs: []Lane, t: &mut [16]u32) void {
+    var i: usize = 0
+    while i < AES_STATE_BYTES {
+        t[i] = (ints(xs, i) & 0xFF).truncate(u32)
+        i = i +% 1
+    }
+}
+
+fn aes_store(t: &[16]u32, out: &mut List(Lane)) AllocError!void {
+    var i: usize = 0
+    while i < AES_STATE_BYTES {
+        out.push(Lane.I(t[i] as i128))?
+        i = i +% 1
+    }
+    Ok()
+}
+
+/// `SubBytes` then `ShiftRows` (the two commute).
+fn aes_sub_shift(t: &mut [16]u32) void {
+    var o: [16]u32 = [0u32] ** 16
+    var i: usize = 0
+    while i < AES_STATE_BYTES {
+        let row = i % 4
+        let col = i / 4
+        o[i] = aes_sbox(t[((col +% row) % 4) *% 4 +% row])
+        i = i +% 1
+    }
+    *t = o
+}
+
+fn aes_mix_columns(t: &mut [16]u32) void {
+    var c: usize = 0
+    while c < 4 {
+        let a0 = t[c *% 4]
+        let a1 = t[c *% 4 +% 1]
+        let a2 = t[c *% 4 +% 2]
+        let a3 = t[c *% 4 +% 3]
+        t[c *% 4] = aes_xtime(a0) ^ (aes_xtime(a1) ^ a1) ^ a2 ^ a3
+        t[c *% 4 +% 1] = a0 ^ aes_xtime(a1) ^ (aes_xtime(a2) ^ a2) ^ a3
+        t[c *% 4 +% 2] = a0 ^ a1 ^ aes_xtime(a2) ^ (aes_xtime(a3) ^ a3)
+        t[c *% 4 +% 3] = (aes_xtime(a0) ^ a0) ^ a1 ^ a2 ^ aes_xtime(a3)
+        c = c +% 1
+    }
+}
+
+fn aes_xor_key(t: &mut [16]u32, key: []Lane) void {
+    var i: usize = 0
+    while i < AES_STATE_BYTES {
+        t[i] = t[i] ^ (ints(key, i) & 0xFF).truncate(u32)
+        i = i +% 1
+    }
+}
+
+/// x86 `aesenc`: ShiftRows, SubBytes, MixColumns, then XOR the round key.
+pub fn aesenc(state: []Lane, rk: []Lane, out: &mut List(Lane)) AllocError!void {
+    var t: [16]u32 = [0u32] ** 16
+    aes_load(state, &mut t)
+    aes_sub_shift(&mut t)
+    aes_mix_columns(&mut t)
+    aes_xor_key(&mut t, rk)
+    aes_store(&t, out)
+}
+
+/// x86 `aesenclast`: `aesenc` without MixColumns.
+pub fn aesenclast(state: []Lane, rk: []Lane, out: &mut List(Lane)) AllocError!void {
+    var t: [16]u32 = [0u32] ** 16
+    aes_load(state, &mut t)
+    aes_sub_shift(&mut t)
+    aes_xor_key(&mut t, rk)
+    aes_store(&t, out)
+}
+
+/// AArch64 `aese`: XOR the key into the data, then SubBytes and ShiftRows.
+pub fn aese(data: []Lane, key: []Lane, out: &mut List(Lane)) AllocError!void {
+    var t: [16]u32 = [0u32] ** 16
+    aes_load(data, &mut t)
+    aes_xor_key(&mut t, key)
+    aes_sub_shift(&mut t)
+    aes_store(&t, out)
+}
+
+/// AArch64 `aesmc`: MixColumns.
+pub fn aesmc(data: []Lane, out: &mut List(Lane)) AllocError!void {
+    var t: [16]u32 = [0u32] ** 16
+    aes_load(data, &mut t)
+    aes_mix_columns(&mut t)
+    aes_store(&t, out)
+}
+
+/// The 128-bit carry-less product of `a` and `b` as (low 64 bits, high 64 bits)
+/// (x86 `pclmulqdq`, AArch64 `pmull`).
+pub fn clmul64(a: u64, b: u64) (u64, u64) {
+    var lo: u64 = 0
+    var hi: u64 = 0
+    var i: u32 = 0
+    while i < 64 {
+        if (b.shr_wrapping(i) & 1) != 0 {
+            lo = lo ^ a.shl_wrapping(i)
+            if i > 0 { hi = hi ^ a.shr_wrapping(64 -% i) }
+        }
+        i = i +% 1
+    }
+    (lo, hi)
+}
+
 pub const CRC32C_POLY: u32 = 0x82F63B78  // Castagnoli, reflected (x86 `crc32`, AArch64 `crc32c*`)
 pub const CRC32_POLY: u32 = 0xEDB88320  // IEEE 802.3, reflected (AArch64 `crc32*`, std.hash's CRC32)
 
@@ -755,6 +899,9 @@ test "simdfold lanes" {
     testing.expect(match r { Lane.I(v) => v == 127, _ => false })?
     testing.expect(match m { Lane.I(v) => v == 18446744073709551615, _ => false })?
     testing.expect(crc_step(0, 0x31, 1, CRC32C_POLY) != 0)?
+    testing.expect(aes_sbox(0) == 0x63 and aes_sbox(0x53) == 0xED and aes_sbox(0xFF) == 0x16)?
+    let (lo, hi) = clmul64(0x87, 2)
+    testing.expect(lo == 0x10E and hi == 0)?
     let ls = [Lane.B(true), Lane.B(false), Lane.B(true)]
     testing.expect(to_bits(&ls) == 5)?
     testing.expect(match try_lane(Lane.I(16777217), LaneTy.Float(32)) { None => true, _ => false })?

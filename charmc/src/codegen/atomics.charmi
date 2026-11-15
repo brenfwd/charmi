@@ -164,6 +164,60 @@ pub fn narrow(g: &mut Gen, fg: &mut Fg, v: llvmir.Val, is_bool: bool) Abort!llvm
     g.m.icmp_unsigned(&mut fg.b, "!=", v, z, "")
 }
 
+/// An AES instruction on `<16 x i8>` operands; the x86 intrinsics take `<2 x i64>`, so bitcast in and out.
+fn aes_intrinsic(g: &mut Gen, fg: &mut Fg, name: []u8, args: &List(llvmir.Val)) Abort!llvmir.Val {
+    let i8t = g.m.int(8)?
+    let i64t = g.m.int(64)?
+    let v16 = g.m.vector(i8t, 16)?
+    if name == "aarch64.aesmc" {
+        let one: [_]llvmir.Ty = [v16]
+        let f = llvm_intrinsic(g, "llvm.aarch64.crypto.aesmc", v16, &one)?
+        return call_v(g, fg, f, args.as_slice())
+    }
+    if name == "aarch64.aese" {
+        let two: [_]llvmir.Ty = [v16, v16]
+        let f = llvm_intrinsic(g, "llvm.aarch64.crypto.aese", v16, &two)?
+        return call_v(g, fg, f, args.as_slice())
+    }
+    let v2 = g.m.vector(i64t, 2)?
+    let two: [_]llvmir.Ty = [v2, v2]
+    let iname: []u8 = if name == "x86.aesenc" {
+        "llvm.x86.aesni.aesenc"
+    } else {
+        "llvm.x86.aesni.aesenclast"
+    }
+    let f = llvm_intrinsic(g, iname, v2, &two)?
+    let x = g.m.cast(&mut fg.b, "bitcast", arg_n(args, 0)?, v2, "")?
+    let k = g.m.cast(&mut fg.b, "bitcast", arg_n(args, 1)?, v2, "")?
+    let a: [_]llvmir.Val = [x, k]
+    let r = call_v(g, fg, f, &a)?
+    g.m.cast(&mut fg.b, "bitcast", r, v16, "")
+}
+
+/// A carry-less multiply of two `u64`s as a `<2 x i64>` (low, high 64 bits of the product).
+fn clmul_intrinsic(g: &mut Gen, fg: &mut Fg, name: []u8, args: &List(llvmir.Val)) Abort!llvmir.Val {
+    let i8t = g.m.int(8)?
+    let i64t = g.m.int(64)?
+    let v2 = g.m.vector(i64t, 2)?
+    if name == "aarch64.pmull64" {
+        let v16 = g.m.vector(i8t, 16)?
+        let two: [_]llvmir.Ty = [i64t, i64t]
+        let f = llvm_intrinsic(g, "llvm.aarch64.neon.pmull64", v16, &two)?
+        let r = call_v(g, fg, f, args.as_slice())?
+        return g.m.cast(&mut fg.b, "bitcast", r, v2, "")
+    }
+    // pclmulqdq multiplies lane 0 of each operand (immediate 0).
+    let zero = g.m.const_int(i64t, 0)?
+    let base = g.m.const_null(v2)?
+    let a = g.m.insert_element(&mut fg.b, base, arg_n(args, 0)?, zero, "")?
+    let b = g.m.insert_element(&mut fg.b, base, arg_n(args, 1)?, zero, "")?
+    let imm = g.m.const_int(i8t, 0)?
+    let three: [_]llvmir.Ty = [v2, v2, i8t]
+    let f = llvm_intrinsic(g, "llvm.x86.pclmulqdq", v2, &three)?
+    let ops: [_]llvmir.Val = [a, b, imm]
+    call_v(g, fg, f, &ops)
+}
+
 /// std.hint, std.arch.cpu_has and the std.arch instructions (D-326).
 pub fn arch_intrinsic(
     g: &mut Gen,
@@ -232,6 +286,12 @@ pub fn arch_intrinsic(
             }
             let f = llvm_intrinsic(g, iname, v16, &two)?
             out = call_v(g, fg, f, args.as_slice())?
+        },
+        "x86.aesenc" | "x86.aesenclast" | "aarch64.aese" | "aarch64.aesmc" => {
+            out = aes_intrinsic(g, fg, name, &args)?
+        },
+        "x86.clmul" | "aarch64.pmull64" => {
+            out = clmul_intrinsic(g, fg, name, &args)?
         },
         _ => if starts_with(name, "x86.crc32c_") {
             let w = name.slice(11, name.len)?
