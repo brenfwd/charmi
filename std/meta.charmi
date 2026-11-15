@@ -4,6 +4,7 @@
 // through `comptime { ... .to_text() }`.
 
 import std.mem
+import std.meta.text
 import std.testing
 
 /// Makes one literal token from a comptime value: an integer in decimal
@@ -49,6 +50,57 @@ pub fn tag_name(comptime E: type, e: &E) []u8 {
         if tag == v.tag { return v.name }
     }
     ""
+}
+
+/// A set of types built at compile time: the "already visited" set of a generator that walks nested types
+/// (a serializer meeting a recursive struct), keyed by the types themselves, not their names.  A value exists only at
+/// compile time, so it is passed as a `comptime` parameter, starting from `TypeSet.EMPTY`:
+///
+///     fn walk(comptime T: type, comptime seen: TypeSet) []u8 {
+///         comptime if seen.has(T) { "(recursive)" } else { inner(T, seen.with(T)) }
+///     }
+///     const SHAPE = walk(Tree, TypeSet.EMPTY)
+///
+/// `with` returns a new set; the set it is called on is unchanged (decisions D-3014).
+pub const TypeSet = struct {
+    /// The members, in the order they were added; iterate with `for t in seen.types`.
+    pub types: []type,
+
+    /// The set with no types.
+    pub const EMPTY: TypeSet = TypeSet { types: &[] }
+
+    /// Whether `T` is in the set (`==` on types).
+    pub fn has(comptime self: Self, comptime T: type) bool {
+        comptime {
+            var found = false
+            for t in self.types {
+                if t == T { found = true }
+            }
+            found
+        }
+    }
+
+    /// The set with `T` added (the same set when it already has `T`).
+    pub fn with(comptime self: Self, comptime T: type) TypeSet {
+        comptime {
+            if self.has(T) { return self }
+            let n = self.types.len +% 1
+            let buf = @comptime_alloc(type, n)
+            var k: usize = 0
+            for t in self.types {
+                unsafe { *buf.add(k) = t }  // SAFETY: `k < n`, each slot written once
+                k = k +% 1
+            }
+            unsafe { *buf.add(k) = T }  // SAFETY: `k == n - 1`
+            TypeSet { types: @comptime_slice(buf, n) }
+        }
+    }
+
+    /// The number of types in the set.
+    pub fn len(comptime self: Self) usize { self.types.len }
+
+    /// Whether the set has no types.
+    pub fn is_empty(comptime self: Self) bool { self.types.len == 0 }
 }
 
 // The four readers below give `T`'s reflection member through `[1]T`, which has the same value of it and no
@@ -157,6 +209,41 @@ pub fn release_fields_of(comptime T: type, val: T) void {
     }
     // SAFETY: every linear field of val was moved out and released above, so leaking val leaves no unreleased resource.
     unsafe { mem.leak(T, val) }
+}
+
+const Tree = struct { value: u8, kids: []Tree }
+
+// A walk over nested types that stops at a type it has seen: `Tree` holds `[]Tree`.
+fn shape(comptime T: type, comptime seen: TypeSet) []u8 {
+    comptime if seen.has(T) {
+        "..."
+    } else if T.kind_of == .Slice {
+        text.concat("[]", shape(T.child, seen))
+    } else if T.kind_of == .Struct {
+        text.concat(T.name, text.concat("{", text.concat(shape_fields(T, seen.with(T), 0), "}")))
+    } else {
+        T.name
+    }
+}
+
+fn shape_fields(comptime T: type, comptime seen: TypeSet, comptime i: usize) []u8 {
+    comptime if i == T.fields.len {
+        ""
+    } else {
+        const SEP = if i == 0 { "" } else { " " }
+        text.concat(SEP, text.concat(shape(T.fields[i].ty, seen), shape_fields(T, seen, i +% 1)))
+    }
+}
+
+test "TypeSet" {
+    const ONE = TypeSet.EMPTY.with(u8)
+    const TWO = ONE.with(bool).with(u8)
+    testing.expect(TypeSet.EMPTY.is_empty() and not ONE.is_empty())?
+    testing.expect(ONE.has(u8) and not ONE.has(bool) and not ONE.has(u16))?
+    testing.expect(TWO.has(u8) and TWO.has(bool))?
+    testing.expect_eq(usize, 2, TWO.len())?
+    testing.expect_eq(usize, 1, ONE.len())?
+    testing.expect_eq([]u8, "std.meta.Tree{u8 []...}", shape(Tree, TypeSet.EMPTY))?
 }
 
 test "assert" {
