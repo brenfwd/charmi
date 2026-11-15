@@ -240,13 +240,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   body's `Ok(..)` payload type); lane `closure-return-errunion` (S).  (3) `impl fn` written as a parameter type is
   S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).
 
-- **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
-  before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
-  closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
-  result standing for `_`.  The same lets `sort_by_key(fn (e) { e.id })` leave out `K` (`comptime K: type, comptime F:
-  fn(&T) K`: `K` from the closure's result; D-3289, `K` is written today).  D-3030 (`impl fn(..) R` results) settles
-  the spelling and the rule (the closure's result stands for `_` as a body's value stands for `impl fn`'s type); lane
-  `closure-bound-result` (M): `template_call.left_out_type` checks the closure before binding the result's parameter.
+- **A closure bound's result taken from the closure**: done in charmc (D-3031, `comptime F: fn(&mut T) _`); phase B
+  after the next seed moves `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` to it and drops the written types
+  at their callers (D-3031 lists the sites).
 
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
