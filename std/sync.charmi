@@ -823,8 +823,16 @@ pub fn Channel(comptime T: type) type {
             let first = not st.taken
             st.taken = true
             self.leave()
-            if first { return Some(Receiver(T) { ch: self }) }
+            if first { return Some(Receiver(T) { ch: self, live: true }) }
             None
+        }
+
+        /// A sender and the receiver, the usual start: `let (tx, rx) = ch.split()`.  The receiver is
+        /// handed out once: a later `split()` (or one after `receiver()`) gets a receiver that is closed
+        /// from the start (its `recv` is `Closed`; its `close` leaves the channel as it is).
+        pub fn split(self: &Self) (Sender(T), Receiver(T)) {
+            let rx = self.receiver() ?? Receiver(T) { ch: self, live: false }
+            (self.sender(), rx)
         }
 
         /// Ends sending: later sends hand their value back with `Closed`;
@@ -1087,15 +1095,21 @@ pub fn Sender(comptime T: type) type {
 pub fn Receiver(comptime T: type) type {
     return linear struct {
         ch: &Channel(T),
+        // False for the closed receiver of a second `split()`.
+        live: bool,
 
         const Self = @This()
 
         /// The next value, waiting for one; `Closed` once the channel is
         /// sealed and empty.
-        pub fn recv(self: &mut Self) RecvError!T { self.ch.recv_until(0 - 1) }
+        pub fn recv(self: &mut Self) RecvError!T {
+            if not self.live { return Err(RecvError.Closed) }
+            self.ch.recv_until(0 - 1)
+        }
 
         /// The next value if one is waiting (`Empty` otherwise).
         pub fn try_recv(self: &mut Self) RecvError!T {
+            if not self.live { return Err(RecvError.Closed) }
             match self.ch.take() {
                 Ok(x) => Ok(x),
                 Err((e, _)) => Err(e),
@@ -1104,6 +1118,7 @@ pub fn Receiver(comptime T: type) type {
 
         /// The next value, waiting at most `d` (`Timeout` then).
         pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T {
+            if not self.live { return Err(RecvError.Closed) }
             self.ch.recv_until(now_ns().saturating_add(nanos_of(d)))
         }
 
@@ -1112,8 +1127,8 @@ pub fn Receiver(comptime T: type) type {
 
         /// Ends receiving: every later send hands its value back.
         pub fn close(self: Self) void {
-            let Self { ch } = self
-            ch.close_receiving()
+            let Self { ch, live } = self
+            if live { ch.close_receiving() }
         }
     }
 }
@@ -1264,6 +1279,19 @@ test "channel on one thread" {
     testing.expect(recv_error(rx.recv()) == 9)?
     testing.expect(recv_error(rx.recv()) == 0)?
     rx.close()
+}
+
+test "split: a sender and the receiver; a second split's receiver is closed" {
+    var ch = Channel(u32).init(heap.page(), 2)?
+    defer ch.deinit()
+    let (tx, var rx) = ch.split()
+    let (_, var again) = ch.split()
+    let sent = send_error(tx.send(1)) == 9
+    let closed = recv_error(again.recv()) == 0 and recv_error(again.try_recv()) == 0
+    again.close()  // leaves the channel open for `rx`
+    let got = rx.recv() is Ok(1) and send_error(tx.send(2)) == 9
+    rx.close()
+    testing.expect(sent and closed and got)?
 }
 
 // The compiler's atomics at compile time: exact, single-threaded (D-354).

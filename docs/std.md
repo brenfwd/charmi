@@ -29,6 +29,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released; `bad_frees` only under `--leak-check`) |
 | `env.c_alloc_stats()` | the same for the allocator `--c-malloc=charmi` gives C code (`malloc` from LLVM-libc and the C libraries of a static build); all zero in any other build |
 | `env.caps()` | a `Caps` struct holding every capability, for one helper argument |
+| `env.println(..)` / `print` / `eprintln` / `eprint` | a best-effort status line: formats as `out.println` does, `void`, a failed write dropped (no `let _ =`) |
 | `env.finish()` | consumes the `Env`; no I/O |
 
 Each view borrows `env`, so `env.finish()` while one is still used is
@@ -127,6 +128,27 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
 `Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
 `fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer` (D-1824, D-1829).
 
+A program's own status lines, where a failed write leaves nothing to do, use `env.println("listening on {}", a)`
+(also `print`, and `eprintln` / `eprint` for standard error): the same formatting, but `void`, so no `let _ =`.
+Output another program reads keeps `out.println(..)?` (decision ergo-audit-m).
+
+`{}` of an enum whose variants all have a `///` doc prints the variant's doc (its lines joined by a space): an
+error enum's messages are written once, next to the variants (Rust's thiserror `#[error("..")]`).
+`meta.tag_name(E, &e)` is the variant's name, `meta.tag_doc(E, &e)` its doc (`import std.meta`).  An
+undocumented variant is named by C011: ``variant `B` has no `///` doc``.
+
+```charmi
+/// What ended the net thread badly.
+pub const NetError = enum {
+    /// accepting connections failed
+    @from Accept(IoError),
+    /// out of memory
+    @from(mem.AllocError) OutOfMemory,
+}
+
+env.eprintln("error: {}", err)  // error: accepting connections failed
+```
+
 ## Modules
 
 * `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
@@ -135,7 +157,8 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   `BufReader(R, N)` with `read_until` and `read_line` (blocking, so it
 also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
 false at the end with nothing appended: one `var line` before the loop,
-`line.clear()` in it, `if not r.read_line(&mut line)? { break }`); `io.copy`, `io.read_to_end`.
+`line.clear()` in it, `if not r.read_line(&mut line)? { break }`), and `read_line_string(&mut s)` into a
+`String` (a line that is not UTF-8 is read past and is `Err(.NotUtf8)`, `s` unchanged); `io.copy`, `io.read_to_end`.
 * `std.fs`: `File` (linear; `close(self) IoError!void`; advisory whole-file
   locks `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, which
   `close` also releases), `OpenOptions`,
@@ -570,7 +593,16 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   `sender()` gives copyable `Sender(T)`s (`send` blocks while full,
   `try_send`, `send_timeout`; a refused value comes back with its error),
   `receiver()` the one linear `Receiver(T)` (`recv`, `try_recv`,
-  `recv_timeout`, `close`).  `seal()` ends sending: the receiver gets the
+  `recv_timeout`, `close`); `let (tx, var rx) = ch.split()` takes both at
+  once (a second `split` gets a receiver closed from the start, never a
+  panic).  The usual start:
+
+  ```charmi
+  var ch = Channel(Job).init(alloc, 64)?
+  defer ch.deinit()
+  let (tx, var rx) = ch.split()
+  defer rx.close()
+  ```  `seal()` ends sending: the receiver gets the
   values left, then `Closed`.  Senders and the receiver borrow the
   channel, so in v1 the threads that share one run in a `thread.Scope` (or
   the channel lives in a `Box` that outlives them).
@@ -659,7 +691,7 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   receiving fiber, share the inbox instead (`sync.Shared(Inbox(T))`,
   store a `clone()`; examples/minecraft's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
-  fiber until a value arrives.  `fiber.select(S, &src, T, &mut rx)?` waits
+  fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
   `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
   timeout to poll (decisions D-2950).  From a fiber to a thread, send on a
@@ -893,7 +925,9 @@ doc.deinit()                                                       // after the 
 
 * **Reading.** `JsonRef`: `kind`, `as_bool`, `as_i64` / `as_u64` / `as_int(T)` (an integer literal only: `1.0` is
   `None`; a number keeps its text, so `u64.MAX` and 128-bit integers survive), `as_f64`, `as_number_text`, `as_str`,
-  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `items()`, `entries()`.  A `JsonRef` borrows its
+  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
+  `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
+  `items()`, `entries()`.  A `JsonRef` borrows its
   `Document`: `doc.deinit()` while one is used later is `L008`.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
