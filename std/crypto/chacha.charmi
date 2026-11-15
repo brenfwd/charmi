@@ -426,6 +426,131 @@ test "Poly1305: RFC 8439 2.5.2" {
     testing.expect(hex_is(&tag, "a8061dc1305136c6c22b8baf0c0127a9"))?
 }
 
+// Poly1305 under the one-time key `otk_hex` of `msg_hex` (whole blocks, at
+// most 64 bytes) is `want`.
+fn poly1305_is(otk_hex: []u8, msg_hex: []u8, want: []u8) bool {
+    var otk: [32]u8 = [0u8] ** 32
+    unhex(otk_hex, &mut otk)
+    var mac = Poly1305.init(&otk)
+    var msg: [64]u8 = [0u8] ** 64
+    unhex(msg_hex, &mut msg)
+    var b: [16]u8 = [0u8] ** 16
+    for at in 0usize..4usize {
+        if 32 * at >= msg_hex.len { break }
+        for i in 0usize..16usize { b[i] = msg[16 * at + i] }
+        mac.block(&b)
+    }
+    let tag = mac.finish()
+    hex_is(&tag, want)
+}
+
+// RFC 8439 A.3 vectors 5-11: the corners of the limb arithmetic and the final
+// reduction (h >= p, h exactly p and p - 1, an all-ones limb taking a carry,
+// `pad` overflowing 2^128, the 131-bit 5*H+L results).
+test "Poly1305: RFC 8439 A.3 vectors 5-11" {
+    let r1 = "0100000000000000000000000000000000000000000000000000000000000000"
+    let r2 = "0200000000000000000000000000000000000000000000000000000000000000"
+    let r1_hi = "0100000000000000040000000000000000000000000000000000000000000000"
+    let ten_prefix = "e33594d7505e43b900000000000000003394d7505e4379cd010000000000000000000000000000000000000000000000"
+    testing.expect(poly1305_is(r2, "ffffffffffffffffffffffffffffffff", "03000000000000000000000000000000"))?
+    testing.expect(
+        poly1305_is(
+            "02000000000000000000000000000000ffffffffffffffffffffffffffffffff",
+            "02000000000000000000000000000000",
+            "03000000000000000000000000000000",
+        ),
+    )?
+    testing.expect(
+        poly1305_is(
+            r1,
+            "fffffffffffffffffffffffffffffffff0ffffffffffffffffffffffffffffff11000000000000000000000000000000",
+            "05000000000000000000000000000000",
+        ),
+    )?
+    testing.expect(
+        poly1305_is(
+            r1,
+            "fffffffffffffffffffffffffffffffffbfefefefefefefefefefefefefefefe01010101010101010101010101010101",
+            "00000000000000000000000000000000",
+        ),
+    )?
+    testing.expect(poly1305_is(r2, "fdffffffffffffffffffffffffffffff", "faffffffffffffffffffffffffffffff"))?
+    testing.expect(
+        poly1305_is(
+            r1_hi,
+            "e33594d7505e43b900000000000000003394d7505e4379cd01000000000000000000000000000000000000000000000001000000000000000000000000000000",
+            "14000000000000005500000000000000",
+        ),
+    )?
+    testing.expect(poly1305_is(r1_hi, ten_prefix, "13000000000000000000000000000000"))?
+}
+
+fn pattern(buf: []mut u8, seed: u8) void {
+    for i in 0usize..buf.len { buf[i] = (i *% 131 +% 7).truncate(u8) ^ seed }
+}
+
+// The lengths the sweep runs: empty, around one Poly1305 block, around one
+// ChaCha20 block, and longer.
+const SWEEP: [10]usize = [0, 1, 15, 16, 17, 63, 64, 65, 129, 300]
+
+// Flips one bit of the first (`last` false) or last byte of `ctext`, or of
+// `tag` when the message is empty.  Twice restores both.
+fn tamper(ctext: []mut u8, tag: &mut [16]u8, last: bool) void {
+    let bytes: []mut u8 = if ctext.len == 0 { tag } else { ctext }
+    let at = if last { bytes.len - 1 } else { 0 }
+    if bytes.get_mut(at) is Some(x) { *x = *x ^ 1 }
+}
+
+// Native only (std.crypto.evp's sweep needs OpenSSL): at every length, with
+// empty and nonempty AAD, sealing in place and out of place agree, `open`
+// restores the message both ways, and a flipped first or last ciphertext byte
+// (the tag's for an empty message) is refused with the output untouched.
+test "ChaCha20-Poly1305: seal and open at every length, in place and out" {
+    var key: [32]u8 = [0u8] ** 32
+    pattern(&mut key, 0x5a)
+    let nonce: [12]u8 = [0xc3u8] ** 12
+    var aad_buf: [21]u8 = [0u8] ** 21
+    pattern(&mut aad_buf, 0x11)
+    var msg: [300]u8 = [0u8] ** 300
+    pattern(&mut msg, 0x99)
+    var sealed: [300]u8 = [0u8] ** 300
+    var in_place: [300]u8 = [0u8] ** 300
+    var back: [300]u8 = [0u8] ** 300
+    let all: []u8 = &msg
+    var c = ChaChaPoly.init(&key)
+    for len in SWEEP {
+        for aad_len in [0usize, 21usize] {
+            let aad = aad_buf.slice(0, aad_len) ?? ""
+            let src = all.slice(0, len) ?? ""
+            let s_all: []mut u8 = &mut sealed
+            let p_all: []mut u8 = &mut in_place
+            let b_all: []mut u8 = &mut back
+            let s = s_all.slice_mut(0, len) ?? return testing.expect(false)
+            let p = p_all.slice_mut(0, len) ?? return testing.expect(false)
+            let b = b_all.slice_mut(0, len) ?? return testing.expect(false)
+            var tag: [16]u8 = [0u8] ** 16
+            var tag_in_place: [16]u8 = [0u8] ** 16
+            testing.expect(c.seal(&nonce, aad, s, Some(src), &mut tag))?
+            mem.copy(p, src)?
+            testing.expect(c.seal(&nonce, aad, p, None, &mut tag_in_place))?
+            testing.expect(ct.eq(s, p) and ct.eq(&tag, &tag_in_place))?
+            testing.expect(len == 0 or not ct.eq(s, src))?
+            testing.expect(c.open(&nonce, aad, b, Some(s), &tag))?
+            testing.expect(ct.eq(b, src))?
+            testing.expect(c.open(&nonce, aad, p, None, &tag))?
+            testing.expect(ct.eq(p, src))?
+            for last in [false, true] {
+                tamper(s, &mut tag, last)
+                for i in 0usize..b.len { b[i] = 0xa5 }
+                testing.expect(not c.open(&nonce, aad, b, Some(s), &tag))?
+                for i in 0usize..b.len { testing.expect(b[i] == 0xa5)? }
+                tamper(s, &mut tag, last)
+            }
+        }
+    }
+    c.wipe()
+}
+
 // The tag after a short last block `rest` (< 16 bytes): RFC 8439 2.5 pads it
 // with 0x01 and zeros and adds no 2^128 bit.  `block` always adds that bit,
 // so this subtracts it back: the block is `rest || 01 || 0...` minus 2^128,
