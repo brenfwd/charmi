@@ -1358,8 +1358,18 @@ pub fn resolve_untaken(
 /// The value of a `comptime if` condition: true, false, unknown (the
 /// pre-check cannot know it) or error.
 pub fn comptime_cond(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) Abort!CondValue {
+    comptime_cond_of(ck, bc, cond, "`comptime if` condition")
+}
+
+/// `comptime_cond` for the condition of `what` (a `comptime if` condition, a `comptime match` arm).
+fn comptime_cond_of(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cond: ast.NodeId,
+    what: []u8,
+) Abort!CondValue {
     let saved = ct_for.enter_ct_region(ck, bc)?
-    ct_for.select_region(ck, bc, saved, "`comptime if` condition")?
+    ct_for.select_region(ck, bc, saved, what)?
     let first = diag_items_len(ck)
     let errors_before = error_count(ck)
     let h8_136 = bool_t(ck)
@@ -1385,6 +1395,207 @@ pub fn comptime_cond(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) A
     if not res.ok { return Ok(CondValue.Error) }
     if res.is_true { return Ok(CondValue.True) }
     Ok(CondValue.False)
+}
+
+/// A type match `comptime match S { A | B => x, _ => y }` (D-3011): the arms are tried in order, each as the
+/// `comptime if` condition `S == A or S == B` (so a type equals exactly as `==` folds it); the first that holds, or
+/// `_`, is checked and the others are only name-resolved.  When the pre-check of a generic cannot know a condition,
+/// the match is checked as the `comptime if` chain it means.  No arm and no `_`: C014.
+pub fn check_comptime_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    m: ast.Match,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId {
+    let e_span = span_of(ck, e)
+    var taken: ?ast.MatchArm = None
+    var i: u32 = 0
+    while i < m.arms.len and taken is None {
+        let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(ck, m.arms, i)) else {
+            return Err(Abort.Internal)
+        }
+        i += 1
+        if node_kind(ck, a.pattern) is Some(Kind.WildPat) {
+            taken = Some(a)
+            break
+        }
+        let cond = type_arm_cond(ck, m.scrutinee, a.pattern)?
+        match comptime_cond_of(ck, bc, cond, "`comptime match` arm")? {
+            CondValue.Error => return err_expr(ck, e_span),
+            CondValue.Unknown => {
+                let chain = type_match_chain(ck, m)?
+                let Some(Kind.If(ci)) = node_kind(ck, chain) else { return Err(Abort.Internal) }
+                return control.check_if(ck, bc, chain, ci, expected, alt_opt, None)
+            },
+            CondValue.True => { taken = Some(a) },
+            CondValue.False => {},
+        }
+    }
+    var k: u32 = 0
+    while k < m.arms.len {
+        let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(ck, m.arms, k)) else {
+            return Err(Abort.Internal)
+        }
+        k += 1
+        let is_taken = match taken {
+            Some(t) => t.body.i == a.body.i,
+            None => false,
+        }
+        if is_taken { continue }
+        if k > i { resolve_type_arm(ck, bc, a.pattern)? }  // not evaluated: its types are only name-resolved
+        resolve_untaken(ck, bc, a.body, None, false)?
+    }
+    let Some(arm) = taken else {
+        no_type_arm(ck, bc, m)?
+        return err_expr(ck, e_span)
+    }
+    checked_branch(ck, arm.body)?
+    if node_kind(ck, arm.body) is Some(Kind.Block(_)) {
+        return check_block(ck, bc, arm.body, expected, alt_opt, None)
+    }
+    expr.check_expr(ck, bc, arm.body, expected)
+}
+
+/// `S == A or S == B ..` for a type arm's pattern (a `LitPat` or an `OrPat` of them), at the pattern's span.
+fn type_arm_cond(ck: &mut Checker, scrutinee: ast.NodeId, pattern: ast.NodeId) Abort!ast.NodeId {
+    let sp = span_of(ck, pattern)
+    var cond: ?ast.NodeId = None
+    var j: u32 = 0
+    while j < arm_type_count(ck, pattern) {
+        let ty = arm_type_at(ck, pattern, j) ?? return Err(Abort.Internal)
+        j += 1
+        let one = binary(ck, sp, ast.Op.Eq, scrutinee, ty)?
+        cond = Some(
+            match cond {
+                Some(c) => binary(ck, sp, ast.Op.Or, c, one)?,
+                None => one,
+            },
+        )
+    }
+    Ok(cond ?? return Err(Abort.Internal))
+}
+
+fn binary(
+    ck: &mut Checker,
+    sp: Span,
+    op: ast.Op,
+    lhs: ast.NodeId,
+    rhs: ast.NodeId,
+) Abort!ast.NodeId {
+    ck.ast.add(sp, Kind.Binary(ast.Binary {
+        op: op,
+        lhs: lhs,
+        rhs: rhs,
+        op_span: None,
+        hygiene: 0
+    }))
+}
+
+/// How many types a type arm's pattern names: an `OrPat`'s alternatives, one `LitPat`, none for `_`.
+fn arm_type_count(ck: &mut Checker, pattern: ast.NodeId) u32 {
+    match node_kind(ck, pattern) {
+        Some(Kind.OrPat(o)) => o.alts.len,
+        Some(Kind.LitPat(_)) => 1,
+        _ => 0,
+    }
+}
+
+/// The `j`th type expression of a type arm's pattern.
+fn arm_type_at(ck: &mut Checker, pattern: ast.NodeId, j: u32) ?ast.NodeId {
+    let alt = match node_kind(ck, pattern) {
+        Some(Kind.OrPat(o)) => range_at(ck, o.alts, j),
+        _ => pattern,
+    }
+    match node_kind(ck, alt) {
+        Some(Kind.LitPat(l)) => Some(l.value),
+        _ => None,
+    }
+}
+
+/// Name-resolves the types of an arm that was not evaluated.
+fn resolve_type_arm(ck: &mut Checker, bc: &mut BodyChecker, pattern: ast.NodeId) Abort!void {
+    var j: u32 = 0
+    while j < arm_type_count(ck, pattern) {
+        if arm_type_at(ck, pattern, j) is Some(ty) { resolve_untaken(ck, bc, ty, None, true)? }
+        j += 1
+    }
+    Ok()
+}
+
+/// The `comptime if` chain a type match means, for a pre-check that cannot know its conditions: an arm without
+/// `_` after it ends in `loop {}` (never), as a match over the instance's type is checked again with that type.
+fn type_match_chain(ck: &mut Checker, m: ast.Match) Abort!ast.NodeId {
+    var tail: ?ast.NodeId = None
+    var i = m.arms.len
+    while i > 0 {
+        i -= 1
+        let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(ck, m.arms, i)) else {
+            return Err(Abort.Internal)
+        }
+        let body = as_block(ck, a.body)?
+        if node_kind(ck, a.pattern) is Some(Kind.WildPat) {
+            tail = Some(body)
+            continue
+        }
+        let sp = span_of(ck, a.pattern)
+        let otherwise = match tail {
+            Some(t) => t,
+            None => {
+                let empty = block_of(ck, sp, None)?
+                let never = ck.ast.add(sp, Kind.Loop(ast.Loop { body: empty }))?
+                block_of(ck, sp, Some(never))?
+            },
+        }
+        let cond = type_arm_cond(ck, m.scrutinee, a.pattern)?
+        tail = Some(ck.ast.add(sp, Kind.If(ast.If {
+                cond: cond,
+                then: body,
+                else_: Some(otherwise),
+                is_comptime: true,
+                lowered: None,
+            }))?)
+    }
+    Ok(tail ?? return Err(Abort.Internal))
+}
+
+/// `body` itself when it is a block, else a block whose tail it is.
+fn as_block(ck: &mut Checker, body: ast.NodeId) Abort!ast.NodeId {
+    if node_kind(ck, body) is Some(Kind.Block(_)) { return Ok(body) }
+    let sp = span_of(ck, body)
+    block_of(ck, sp, Some(body))
+}
+
+fn block_of(ck: &mut Checker, sp: Span, tail: ?ast.NodeId) Abort!ast.NodeId {
+    ck.ast.add(sp, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: tail,
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+/// C014: no arm of a type match matches the scrutinee's type, and there is no `_`.
+fn no_type_arm(ck: &mut Checker, bc: &mut BodyChecker, m: ast.Match) Abort!void {
+    let t = fnbody.eval_type(ck, bc, m.scrutinee)?
+    state.say(ck, "no arm of this `comptime match` matches `")?
+    state.say_ty(ck, t)?
+    state.say(ck, "`")?
+    let msg = state.take(ck)?
+    let label = state.txt(ck, "this type")?
+    state.say(ck, "add an arm `")?
+    state.say_ty(ck, t)?
+    state.say(
+        ck,
+        " => ..`, or `_ => ..` for every other type (`_ => @compile_error(..)` to refuse it with a message)",
+    )?
+    let help = state.take(ck)?
+    let sp = span_of(ck, m.scrutinee)
+    state.error_full(ck, "C014", msg, Some(sp), label, &expr.NO_LABELS, &expr.NO_NOTES, Some(help))
 }
 
 /// The generic pre-check of a `comptime if` whose condition it cannot

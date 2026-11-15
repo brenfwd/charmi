@@ -69,6 +69,7 @@ import macros.Tree
 import std.collections.List
 import support.bigint.Int
 import support.pyfloat
+import support.pyfmt
 import types
 import types.Ty
 
@@ -866,25 +867,39 @@ fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
         if (c == b'{' and d == b'{') or (c == b'}' and d == b'}') {
             out.push(c)?
             i = i +% 2
-        } else if c == b'{' and d == b'}' {
+        } else if c == b'{' and (d == b'}' or d == b':') {
+            // `{}` or `{:spec}` (D-3012): the spec runs to the next `}`.
+            let close = if d == b'}' {
+                i +% 1
+            } else {
+                index_from(f.as_slice(), i +% 2, b'}') ?? f.len()
+            }
+            if close >= f.len() { return fmt_brace_error(cx, x, "{") }
+            var spec = NO_SPEC
+            if parse_spec(part(f.as_slice(), i +% 2, close), &mut spec) is Some(why) {
+                return fmt_spec_error(cx, x, part(f.as_slice(), i, close +% 1), why)
+            }
             if next >= n_args { return fmt_count_error(cx, x, f.as_slice(), n_args) }
             let (ety, v) = match types_tuple {
                 Some(e) => (types.TYPE, Value.Type(cx.ts.elem(e, next))),
                 None => fmt_arg(cx, args_ty, args, next),
             }
-            if not show_value(cx, x, ety, v, &mut out)? {
+            if not show_spec(cx, x, ety, v, spec, &mut out)? {
                 if flowing(cx) { return Ok(Value.Void) }
+                if spec.base != 10 and not (v is Value.Int(_)) {
+                    return fmt_spec_error(
+                        cx,
+                        x,
+                        part(f.as_slice(), i, close +% 1),
+                        "it shows an integer in another base",
+                    )
+                }
                 return fmt_value_error(cx, x, ety, next)
             }
             next = next +% 1
-            i = i +% 2
+            i = close +% 1
         } else if c == b'{' or c == b'}' {
-            let brace: []u8 = if c == b'{' { "{" } else { "}" }
-            let mt = msg3(cx, "`std.meta.text.fmt`: a lone `", brace, "` in the format")?
-            let h = cx.ds.text(
-                "`text.fmt` knows only `{}` (the next value); write `{{` or `}}` for a brace (decisions D-1751)",
-            )?
-            return fail1(cx, "C012", mt, Some(x.span), "in this format", Some(h))
+            return fmt_brace_error(cx, x, if c == b'{' { "{" } else { "}" })
         } else {
             out.push(c)?
             i = i +% 1
@@ -892,6 +907,204 @@ fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
     }
     if next != n_args { return fmt_count_error(cx, x, f.as_slice(), n_args) }
     ct_string(cx, x, out.as_slice())
+}
+
+/// A lone `{` or `}` in a `text.fmt` format: C012.
+fn fmt_brace_error(cx: &mut Cx, x: &HExpr, brace: []u8) Abort!Value {
+    let mt = msg3(cx, "`std.meta.text.fmt`: a lone `", brace, "` in the format")?
+    let h = cx.ds.text(
+        "a placeholder is `{}` or `{:spec}` (the next value); write `{{` or `}}` for a brace (decisions D-1751)",
+    )?
+    fail1(cx, "C012", mt, Some(x.span), "in this format", Some(h))
+}
+
+/// A `text.fmt` placeholder spec it cannot use (`why`): C012.
+fn fmt_spec_error(cx: &mut Cx, x: &HExpr, hole: []u8, why: []u8) Abort!Value {
+    let mk = cx.ds.mark()
+    cx.ds.push("`std.meta.text.fmt`: the placeholder `")?
+    cx.ds.push(hole)?
+    cx.ds.push("` cannot be used: ")?
+    cx.ds.push(why)?
+    let mt = cx.ds.since(mk)
+    let h = cx.ds.text(
+        "a spec is `{:[[fill]<|>|^][+][0][width][x|X|b|o]}`, width at most 255, as run-time `fmt` writes it (decisions D-3012)",
+    )?
+    fail1(cx, "C012", mt, Some(x.span), "in this format", Some(h))
+}
+
+/// A `text.fmt` placeholder's spec (D-3012): the integer and text subset of run-time `fmt`'s grammar.
+const FmtSpec = struct {
+    /// The fill character's UTF-8 bytes (a space by default).
+    fill: []u8,
+    /// `ALIGN_*`: `NONE` takes the value's own side (numbers right, the rest left).
+    align: u8,
+    plus: bool,
+    zero: bool,
+    width: usize,
+    /// 10, or 16 / 8 / 2 for `x` `X` / `o` / `b`.
+    base: u32,
+    upper: bool,
+}
+
+const ALIGN_NONE: u8 = 0
+const ALIGN_LEFT: u8 = 1
+const ALIGN_RIGHT: u8 = 2
+const ALIGN_CENTER: u8 = 3
+const MAX_WIDTH: usize = 255
+
+const UNKNOWN_SPEC: []u8 = "it is not a spec `text.fmt` knows"
+
+fn align_of(c: u8) u8 {
+    match c {
+        b'<' => ALIGN_LEFT,
+        b'>' => ALIGN_RIGHT,
+        b'^' => ALIGN_CENTER,
+        _ => ALIGN_NONE,
+    }
+}
+
+/// The length of the UTF-8 sequence that starts with `c` (1 for a stray byte).
+fn utf8_len(c: u8) usize {
+    if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
+}
+
+/// The code points of `s` (its bytes that do not continue a sequence).
+fn code_points(s: []u8) usize {
+    var n: usize = 0
+    for b in s {
+        if (b & 0xC0) != 0x80 { n = n +% 1 }
+    }
+    n
+}
+
+fn index_from(s: []u8, from: usize, c: u8) ?usize {
+    var i = from
+    while i < s.len {
+        if *(s.get(i) ?? return None) == c { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+/// The spec of `{}`.
+const NO_SPEC = FmtSpec {
+    fill: " ",
+    align: ALIGN_NONE,
+    plus: false,
+    zero: false,
+    width: 0,
+    base: 10,
+    upper: false
+}
+
+fn byte_at(s: []u8, i: usize) u8 { *(s.get(i) ?? return 0) }
+
+/// `s[a .. b]`, empty when out of range.
+fn part(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+/// Parses the spec after `{:` into `r`; else says why it cannot be used.
+fn parse_spec(s: []u8, r: &mut FmtSpec) ?[]u8 {
+    var i: usize = 0
+    if s.len == 0 { return None }
+    let first = byte_at(s, 0)
+    let n = utf8_len(first)
+    if n < s.len and align_of(byte_at(s, n)) != ALIGN_NONE {
+        r.fill = part(s, 0, n)
+        r.align = align_of(byte_at(s, n))
+        i = n +% 1
+    } else if align_of(first) != ALIGN_NONE {
+        r.align = align_of(first)
+        i = 1
+    }
+    if s.get(i) is Some(c) and *c == b'+' {
+        r.plus = true
+        i = i +% 1
+    }
+    if s.get(i) is Some(c) and *c == b'0' {
+        r.zero = true
+        i = i +% 1
+    }
+    while s.get(i) is Some(c) and *c >= b'0' and *c <= b'9' {
+        r.width = r.width *% 10 +% (*c - b'0') as usize
+        if r.width > MAX_WIDTH { return Some("the width is more than 255") }
+        i = i +% 1
+    }
+    let Some(t) = s.get(i) else { return None }
+    match *t {
+        b'x' => { r.base = 16 },
+        b'X' => {
+            r.base = 16
+            r.upper = true
+        },
+        b'o' => { r.base = 8 },
+        b'b' => { r.base = 2 },
+        b'.' => return Some("`text.fmt` shows no fractions, so it has no precision"),
+        b'$' => return Some("a run-time width `name$` is not known at compile time"),
+        _ => return Some(UNKNOWN_SPEC),
+    }
+    if i +% 1 < s.len { return Some(UNKNOWN_SPEC) }
+    None
+}
+
+/// Appends `v` as `show_value` does, shaped by `spec`; false for a value it cannot show (a base other than 10 needs
+/// an integer).
+fn show_spec(
+    cx: &mut Cx,
+    x: &HExpr,
+    ty: TypeId,
+    v: Value,
+    spec: FmtSpec,
+    out: &mut List(u8),
+) Abort!bool {
+    var body = List(u8).init(cx.ds.alloc())
+    defer body.deinit()
+    let is_int = v is Value.Int(_)
+    match v {
+        Value.Int(iv) => {
+            let z = &mut cx.ev.vals.ints
+            if spec.plus and z.cmp(iv, Int.of(0)) >= 0 { body.push(b'+')? }
+            pyfmt.fmt_int(&mut body, z, iv, spec.base, spec.upper, 0, false)?
+        },
+        _ => {
+            if spec.base != 10 { return Ok(false) }
+            if not show_value(cx, x, ty, v, &mut body)? { return Ok(false) }
+        },
+    }
+    let b = body.as_slice()
+    let cps = code_points(b)
+    let pad = if spec.width > cps { spec.width - cps } else { 0 }
+    if spec.zero and is_int and spec.align == ALIGN_NONE {
+        let sign: usize = if b.len > 0 and (b[0] == b'-' or b[0] == b'+') { 1 } else { 0 }
+        out.extend_from_slice(part(b, 0, sign))?
+        push_n(out, "0", pad)?
+        out.extend_from_slice(part(b, sign, b.len))?
+        return Ok(true)
+    }
+    let align = if spec.align != ALIGN_NONE {
+        spec.align
+    } else if is_int {
+        ALIGN_RIGHT
+    } else {
+        ALIGN_LEFT
+    }
+    let before = match align {
+        ALIGN_RIGHT => pad,
+        ALIGN_CENTER => pad / 2,
+        _ => 0,
+    }
+    push_n(out, spec.fill, before)?
+    out.extend_from_slice(b)?
+    push_n(out, spec.fill, pad -% before)?
+    Ok(true)
+}
+
+fn push_n(out: &mut List(u8), s: []u8, n: usize) Abort!void {
+    var k: usize = 0
+    while k < n {
+        out.extend_from_slice(s)?
+        k = k +% 1
+    }
+    Ok()
 }
 
 /// The type and value of argument `k` of `meta.fmt`'s `args`.
@@ -928,6 +1141,14 @@ fn show_value(cx: &mut Cx, x: &HExpr, ty: TypeId, v: Value, out: &mut List(u8)) 
             Ok(true)
         },
         Value.Type(t) => type_name(cx, x, t, out),
+        Value.Enum(id) => {
+            // A unit variant as it is written in a pattern: `.Red` (D-3012).
+            let ev = cx.ev.vals.enum_of(id)
+            if not (ev.payload is Value.Uninit) { return Ok(false) }
+            out.push(b'.')?
+            out.extend_from_slice(types.variant_name(cx.ts, ev.ty, u32.try_from(ev.variant) ?? 0))?
+            Ok(true)
+        },
         _ => {
             if not core_is_byte_string(cx, ty) { return Ok(false) }
             arg_bytes(cx, v, out)
@@ -961,13 +1182,18 @@ fn fmt_count_error(cx: &mut Cx, x: &HExpr, f: []u8, n_args: u32) Abort!Value {
     fail1(cx, "C012", mt, Some(x.span), "in this call", Some(h))
 }
 
-/// The `{}` placeholders of a `meta.fmt` format (`{{` / `}}` are braces).
+/// The `{}` / `{:spec}` placeholders of a `meta.fmt` format (`{{` / `}}` are braces).
 fn count_holes(f: []u8) u32 {
     var n: u32 = 0
     var i: usize = 0
     while i +% 1 < f.len {
         let c = *(f.get(i) ?? break)
         let d = *(f.get(i +% 1) ?? break)
+        if c == b'{' and d == b':' {
+            n = n +% 1  // `{:spec}`
+            i = (index_from(f, i, b'}') ?? f.len) +% 1
+            continue
+        }
         if c == b'{' and d == b'}' { n = n +% 1 }
         let pair = (c == b'{' and (d == b'{' or d == b'}')) or (c == b'}' and d == b'}')
         i = i +% (if pair { 2 } else { 1 })

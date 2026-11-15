@@ -291,7 +291,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   conventions forbid).
 - **A message with a number known at generation time** still takes `List(u8)` + `[20]u8` + `fmt_u64` + `deinit` in
   charmc (now once, in `message_with`); std's `fmt(..)` gives a `Formatted` that still needs an allocator and a release
-  to become bytes (11w: a comptime `fmt` to a `[]u8` when every argument is comptime-known would make it one line).
+  to become bytes (11w: a comptime `fmt` to a `[]u8` when every argument is comptime-known would make it one line; comptime-meta-2
+  gave `std.meta.text.fmt` run-time `fmt`'s integer specs, D-3012, but charmc's numbers are known at generation
+  time, not compile time, so this stays).
 - **11g follow-up: arena accessors that only held the `None` fallback** (D-1661).  With `Abort.Internal` marked
   `@from(None)`, an accessor `fn node(self, id) Abort!&Node { match self.nodes.get(..) { Some(n) => Ok(n), None =>
   Err(.Internal) } }` can return `?&Node` (idioms E4); changing them touches every caller, so phase B left them.  Also
@@ -309,10 +311,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   no loan on the guard); the server still copies bytes into its `stash` (unchanged code).
 
 
-- 11p (D-1750 item 5, user decision default), a type match `comptime match F { bool => .., u8 => .., _ => .. }` (C012
-  was planned for "no arm matches"): deferred in favour of `comptime if F == bool {..} else if F == u8 ..` chains, which
-  11h made legal; a match needs arms that parse as types (`List(u8)`, `?T`, `[]u8` are not patterns) and guards for
-  the `is_option(F)` / `.Struct and F.has("WIRE")` arms.  Repro: examples/minecraft/src/mc/proto/codec.charmi `put_value`.
+- **Done (comptime-meta-2, D-3011)**: 11p (D-1750 item 5), a type match `comptime match F { bool => .., u8 | i8 =>
+  .., _ => .. }`, no-arm error C014; guards stay `_ => comptime if ..`.  Migrating codec's `put_value` is a minecraft
+  follow-up.
 - 11p (D-1750 item 6), `meta.TypeSet`: generators that walk nested types keep the visited set as a byte string of
   names (codec: `|`-separated `seen_has` / `seen_add`; std.json.derive: length-prefixed); a comptime set of types
   needs comptime `[]type` values.  Repro: `seen_has` in examples/minecraft/src/mc/proto/codec.charmi.
