@@ -23,6 +23,7 @@ IDLE_SECONDS without work.  Standard library only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -87,13 +88,17 @@ class Entry:
         self.ref = f"origin/{self.lane}"
 
     def move(self, kind: str, **extra) -> None:
-        with open(self.path, encoding="utf-8") as f:
-            data = json.load(f)
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:  # its file went away while it was being gated; record it all the same
+            data = {"lane": self.lane, "tests": self.tests}
         data.update(extra, finished=now())
         target = os.path.join(state(kind), os.path.basename(self.path))
         with open(target, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1)
-        os.remove(self.path)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.path)
         self.path = target
 
 
@@ -161,9 +166,32 @@ def cmd_add(args: argparse.Namespace) -> int:
     return 0
 
 
+def gating_path() -> str:
+    return os.path.join(queue_dir(), "gating")
+
+
+def set_gating(entries: list[Entry]) -> None:
+    """The lanes of the batch being gated: `rm` cannot take them out (they land or are bounced with it)."""
+    with open(gating_path(), "w", encoding="utf-8") as f:
+        f.write("".join(e.lane + "\n" for e in entries))
+
+
+def gating() -> list[str]:
+    try:
+        with open(gating_path(), encoding="utf-8") as f:
+            return f.read().split()
+    except FileNotFoundError:
+        return []
+
+
 def cmd_rm(args: argparse.Namespace) -> int:
+    lane = args.lane.removeprefix("origin/")
+    if lane in gating() and runner_alive():
+        print(f"queue: {lane} is in the batch being gated; it lands or is bounced with it.  Queue the follow-up "
+              "branch with `./x queue add` (it lands in the next batch).", file=sys.stderr)
+        return 1
     for e in pending():
-        if e.lane == args.lane.removeprefix("origin/"):
+        if e.lane == lane:
             e.move("bounced", reason="removed by hand")
             log(f"REMOVED {e.lane}")
             return 0
@@ -385,6 +413,7 @@ def run_batch(worktree: str, entries: list[Entry], steps: Steps) -> tuple[list[E
         if not merged:
             break  # nothing new to land
         log("BATCH " + " ".join(e.lane for e in remaining))
+        set_gating(remaining)
         started = time.time()
         tests = " ".join(dict.fromkeys(t for e in remaining for t in e.tests.split()))
         ok, out = steps.cheap()
@@ -450,6 +479,7 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, tie
         if entries:
             log(f"NEXT {tier} gate: {' '.join(e.lane for e in entries)}")
             landed, _ = run_batch(worktree, entries, steps)
+            set_gating([])
             if landed:
                 after_landing(main)
                 steps.publish()

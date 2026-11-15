@@ -202,7 +202,10 @@ class XTestArgsTests(unittest.TestCase):
 
     def test_corpus_filters_still_go_to_run_tests(self) -> None:
         self.assertEqual(self.route("-k", "foo"), "run_tests -k foo")
-        self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
+
+    def test_mixed_targets_split_per_runner(self) -> None:
+        self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"),
+                         "unittest tests.unit.test_x\nrun_tests run/hello.charmi")
 
     def test_bare_module_names_resolve_to_their_package(self) -> None:
         self.assertEqual(self.route("test_xcli_nav", "test_remote_cache"),
