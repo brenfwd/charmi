@@ -185,10 +185,13 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertIn("... 5 more frames", d.notes)
 
     def test_c008_for_a_comptime_argument_computed_by_comptime_code(self):
-        d = self.only("fn twice(comptime n: u64) u64 { n *% 2 }\n"
-                      "const X: u64 = {\n    var s: u64 = 0\n    for i in 0..4 { s = s +% twice(i) }\n    s\n}\n"
+        # The signature names `T`, so the call is checked eagerly (decision comptime-lazy-instances).
+        d = self.only("fn pick(comptime T: type, x: T) T { x }\n"
+                      "const X: u64 = {\n    var s: u64 = 0\n    var t: type = u64\n"
+                      "    for i in 0..4 { s = s +% pick(t, i) }\n    s\n}\n"
                       "pub fn main() i32 { 0 }\n", "C008")
-        self.assertEqual(d.message, "`i` is not known when this call is checked")
+        self.assertEqual(d.message, "`t` is not known when this call is checked")
+        self.assertIn("names no comptime parameter", d.help)
         self.assertTrue(any("evaluated when the call is checked" in n for n in d.notes), d.notes)
         d = self.only("fn f(n: usize, a: [n]u8) usize { a.len }\npub fn main() i32 { 0 }\n", "C008")
         self.assertEqual(d.message, "the parameter `n` is a run-time value; it is not known at compile time")

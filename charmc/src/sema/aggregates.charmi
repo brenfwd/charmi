@@ -142,16 +142,7 @@ pub fn check_array_lit(
         None => None,
     }
     if (shaped, ea) is (Some(exp), Some((elem, length))) {
-        var bad = false
-        var i: u32 = 0
-        while i < n {
-            let el = vecops.arg(ck, al.elems, i)
-            let h = rc.expr_to(ck, bc, el.i, elem)?
-            if is_err(ty(ck, h)) { bad = true }
-            push(&mut out, h)?
-            i = i +% 1
-        }
-        if bad {
+        if not elems_to(ck, bc, al, elem, &mut out)? {
             return expr.err_expr(ck, sp)
         }
         if length != (n as u64) {
@@ -222,11 +213,18 @@ pub fn check_array_lit(
             j = j +% 1
         }
     }
-    let et = elem_ty ?? types.NEVER
+    let first = elem_ty ?? types.NEVER
+    // `["a", "bc"]`: the elements are converted to the views they share (staticmap-infer)
+    let joined = joined_elem(ck, first, raw.as_slice())?
+    let et = joined ?? first
     j = 0
     while j < raw.len() {
         let h = raw[j]
-        let c = rc.coerce(ck, bc, h, Some(et))?
+        let c = if joined.is_some() {
+            to_joined(ck, bc, h, et)?
+        } else {
+            rc.coerce(ck, bc, h, Some(et))?
+        }
         let ct = ty(ck, c)
         if is_err(ct) or (ct != et and not is_never(ct)) { bad = true }
         push(&mut out, c)?
@@ -238,6 +236,105 @@ pub fn check_array_lit(
     }
     let at = array_of(ck, et, n as u64)?
     mk_array(ck, at, sp, out.as_slice())
+}
+
+/// Each element of `al` checked against `elem`, into `out`; false when one of them is an error.
+fn elems_to(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    al: ast.ArrayLit,
+    elem: TypeId,
+    out: &mut List(HId),
+) Abort!bool {
+    var ok = true
+    var i: u32 = 0
+    while i < al.elems.len {
+        let el = vecops.arg(ck, al.elems, i)
+        let h = rc.expr_to(ck, bc, el.i, elem)?
+        if is_err(ty(ck, h)) { ok = false }
+        push(out, h)?
+        i = i +% 1
+    }
+    Ok(ok)
+}
+
+/// The type the elements of an array literal without an expected type share when they differ only in the length of a
+/// `&[N]T` (string literals: `["a", "bc"]`, `[("a", 1), ("bc", 2)]`): `[]T` there, also inside tuples
+/// (staticmap-infer).  None when an element has another type: the T001 at it stays.
+fn joined_elem(ck: &mut Checker, first: TypeId, raw: []HId) Abort!?TypeId {
+    var acc = first
+    for h in raw {
+        let t = ty(ck, h)
+        if is_comptime_int(t) or is_comptime_float(t) or is_null_t(t) or is_never(t) { continue }
+        acc = join_view(ck, acc, t)? ?? return Ok(None)
+    }
+    Ok(Some(acc))
+}
+
+/// `a` and `b` joined by `joined_elem`: equal, two shared views of the same element type (`&[1]u8`, `&[2]u8` or
+/// `[]u8`: `[]u8`), or tuples of such.
+@recursive(max_depth = 1024)
+fn join_view(ck: &mut Checker, a: TypeId, b: TypeId) Abort!?TypeId {
+    if a == b { return Ok(Some(a)) }
+    if (shared_view_elem(ck, a), shared_view_elem(ck, b)) is (Some(x), Some(y)) and x == y {
+        return Ok(Some(ck.ts.slice(x, false)?))
+    }
+    let (ea, eb) = match (ck.ts.kind(a), ck.ts.kind(b)) {
+        (Ty.Tuple(ea), Ty.Tuple(eb)) => (ea, eb),
+        _ => return Ok(None),
+    }
+    if ea.len != eb.len { return Ok(None) }
+    var es = List(TypeId).init(ck.alloc)
+    defer es.deinit()
+    var k: u32 = 0
+    while k < ea.len {
+        es.push(join_view(ck, ck.ts.elem(ea, k), ck.ts.elem(eb, k))? ?? return Ok(None))?
+        k = k +% 1
+    }
+    Ok(Some(ck.ts.tuple(es.as_slice())?))
+}
+
+/// `h` converted to `t`, the type `joined_elem` gave: a tuple literal element by element (`("a", 1)` to
+/// `([]u8, i32)`), so no element is checked twice.
+@recursive(max_depth = 1024)
+fn to_joined(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: TypeId) Abort!HId {
+    let lit = match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.TupleLit(tl) => Some((tl.elems, x.span)),
+            _ => None,
+        },
+        None => None,
+    }
+    if ty(ck, h) != t and ck.ts.kind(t) is Ty.Tuple(te) and lit is Some((elems, sp)) {
+        var parts = List(HId).init(ck.alloc)
+        defer parts.deinit()
+        parts.extend_from_slice(ck.hir.exprs_of(elems))?
+        var es = List(HId).init(ck.alloc)
+        defer es.deinit()
+        var k: u32 = 0
+        for el in parts.as_slice() {
+            es.push(to_joined(ck, bc, el, ck.ts.elem(te, k))?)?
+            k = k +% 1
+        }
+        return mk_tuple(ck, t, sp, es.as_slice())
+    }
+    rc.coerce(ck, bc, h, Some(t))
+}
+
+/// The element type of a shared view of elements, `&[N]T` or `[]T`.
+fn shared_view_elem(ck: &Checker, t: TypeId) ?TypeId {
+    match ck.ts.kind(t) {
+        Ty.Ref(r) => if r.mut_ {
+            None
+        } else {
+            match ck.ts.kind(r.to) {
+                Ty.Array(arr) => Some(arr.elem),
+                _ => None,
+            }
+        },
+        Ty.Slice(sl) => if sl.mut_ { None } else { Some(sl.to) },
+        _ => None,
+    }
 }
 
 /// A `usize` operand known at compile time (D-143); -1 after an error.
