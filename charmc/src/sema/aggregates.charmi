@@ -175,13 +175,38 @@ pub fn check_array_lit(
         )?
         return expr.err_expr(ck, sp)
     }
-    var raw = List(hir.ExprId).init(ck.ds.alloc())
-    defer raw.deinit()
-    var bad = false
+    // An element naming a variant as `.Green` is checked after the others, against the type the first of them has
+    // (`[(Color.Red, "red"), (.Green, "green")]`; ergo-staticmap).
+    var checked = List(?hir.ExprId).init(ck.ds.alloc())
+    defer checked.deinit()
+    var hint: ?TypeId = None
     var i: u32 = 0
     while i < n {
         let el = vecops.arg(ck, al.elems, i)
-        let h = rc.operand_value(ck, bc, el.i, None)?
+        if names_variant(ck, el) {
+            checked.push(None)?
+        } else {
+            let h = rc.operand_value(ck, bc, el.i, None)?
+            let ht = ty(ck, h)
+            if hint.is_none() and
+                not is_err(ht) and
+                not is_never(ht) and
+                not is_untyped_constant(ht) {
+                hint = Some(views_widened(ck, ht)?)
+            }
+            checked.push(Some(h))?
+        }
+        i = i +% 1
+    }
+    var raw = List(hir.ExprId).init(ck.ds.alloc())
+    defer raw.deinit()
+    var bad = false
+    i = 0
+    while i < n {
+        let h = match *(checked.get(i as usize) ?? break) {
+            Some(h) => h,
+            None => rc.operand_value(ck, bc, vecops.arg(ck, al.elems, i).i, hint)?,
+        }
         if is_err(ty(ck, h)) { bad = true }
         push(&mut raw, h)?
         i = i +% 1
@@ -194,8 +219,9 @@ pub fn check_array_lit(
     while j < raw.len() {
         let h = raw[j]
         let ht = ty(ck, h)
-        let constant = is_comptime_int(ht) or is_comptime_float(ht) or is_null_t(ht)
-        if elem_ty.is_none() and not is_never(ht) and not constant { elem_ty = Some(ht) }
+        if elem_ty.is_none() and not is_never(ht) and not is_untyped_constant(ht) {
+            elem_ty = Some(ht)
+        }
         j = j +% 1
     }
     if elem_ty.is_none() {
@@ -215,16 +241,11 @@ pub fn check_array_lit(
     }
     let first = elem_ty ?? types.NEVER
     // `["a", "bc"]`: the elements are converted to the views they share (staticmap-infer)
-    let joined = joined_elem(ck, first, raw.as_slice())?
-    let et = joined ?? first
+    let et = joined_elem(ck, first, raw.as_slice())?
     j = 0
     while j < raw.len() {
         let h = raw[j]
-        let c = if joined.is_some() {
-            to_joined(ck, bc, h, et)?
-        } else {
-            rc.coerce(ck, bc, h, Some(et))?
-        }
+        let c = to_joined(ck, bc, h, et)?
         let ct = ty(ck, c)
         if is_err(ct) or (ct != et and not is_never(ct)) { bad = true }
         push(&mut out, c)?
@@ -260,15 +281,65 @@ fn elems_to(
 
 /// The type the elements of an array literal without an expected type share when they differ only in the length of a
 /// `&[N]T` (string literals: `["a", "bc"]`, `[("a", 1), ("bc", 2)]`): `[]T` there, also inside tuples
-/// (staticmap-infer).  None when an element has another type: the T001 at it stays.
-fn joined_elem(ck: &mut Checker, first: TypeId, raw: []HId) Abort!?TypeId {
+/// (staticmap-infer).  An element of another type is left out of the join: its T001 shows the type the others share,
+/// string literals as `[]u8` (`[("a", 1), (2, "b")]`: expected `([]u8, i32)`; ergo-staticmap).
+fn joined_elem(ck: &mut Checker, first: TypeId, raw: []HId) Abort!TypeId {
     var acc = first
+    var odd = false
     for h in raw {
         let t = ty(ck, h)
-        if is_comptime_int(t) or is_comptime_float(t) or is_null_t(t) or is_never(t) { continue }
-        acc = join_view(ck, acc, t)? ?? return Ok(None)
+        if is_untyped_constant(t) or is_never(t) { continue }
+        match join_view(ck, acc, t)? {
+            Some(j) => { acc = j },
+            None => { odd = true },
+        }
     }
-    Ok(Some(acc))
+    if odd { return views_widened(ck, acc) }
+    Ok(acc)
+}
+
+/// An integer or float literal or `null`, whose type the other elements of an array literal decide.
+fn is_untyped_constant(t: TypeId) bool {
+    is_comptime_int(t) or is_comptime_float(t) or is_null_t(t)
+}
+
+/// Element `e` of an array literal names an enum variant as `.Green` (`.Some(1)`), alone or in a tuple.
+fn names_variant(ck: &mut Checker, e: ast.NodeId) bool {
+    let n = helpers.unparen(&ck.ast, e)
+    let Some(Kind.Tuple(t)) = untaken.node_kind(ck, n) else { return is_dot_variant(ck, n) }
+    var k: u32 = 0
+    while k < t.elems.len {
+        let el = vecops.arg(ck, t.elems, k)
+        if is_dot_variant(ck, helpers.unparen(&ck.ast, el)) { return true }
+        k = k +% 1
+    }
+    false
+}
+
+/// `n` is `.Green` or `.Some(..)`.
+fn is_dot_variant(ck: &mut Checker, n: ast.NodeId) bool {
+    match untaken.node_kind(ck, n) {
+        Some(Kind.DotName(_)) => true,
+        Some(Kind.Call(c)) => untaken.node_kind(ck, helpers.unparen(&ck.ast, c.callee)) is Some(
+            Kind.DotName(_)
+        ),
+        _ => false,
+    }
+}
+
+/// `t` with each shared view of an array (`&[N]T`, also inside tuples) as the slice `[]T`.
+@recursive(max_depth = 1024)
+fn views_widened(ck: &mut Checker, t: TypeId) Abort!TypeId {
+    if shared_view_elem(ck, t) is Some(x) { return ck.ts.slice(x, false) }
+    let Ty.Tuple(te) = ck.ts.kind(t) else { return Ok(t) }
+    var es = List(TypeId).init(ck.alloc)
+    defer es.deinit()
+    var k: u32 = 0
+    while k < te.len {
+        es.push(views_widened(ck, ck.ts.elem(te, k))?)?
+        k = k +% 1
+    }
+    ck.ts.tuple(es.as_slice())
 }
 
 /// `a` and `b` joined by `joined_elem`: equal, two shared views of the same element type (`&[1]u8`, `&[2]u8` or
@@ -305,7 +376,9 @@ fn to_joined(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: TypeId) Abort!HI
         },
         None => None,
     }
-    if ty(ck, h) != t and ck.ts.kind(t) is Ty.Tuple(te) and lit is Some((elems, sp)) {
+    // an element the others' type does not join is one T001, at the whole element
+    let joins = join_view(ck, ty(ck, h), t)? == Some(t)
+    if ty(ck, h) != t and joins and ck.ts.kind(t) is Ty.Tuple(te) and lit is Some((elems, sp)) {
         var parts = List(HId).init(ck.alloc)
         defer parts.deinit()
         parts.extend_from_slice(ck.hir.exprs_of(elems))?

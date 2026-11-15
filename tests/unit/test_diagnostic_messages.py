@@ -408,6 +408,19 @@ class GenericMessageTests(MessageTestCase):
         self.assertTrue(d.notes[0].startswith("in the instance `max(T = P)`, first instantiated at "), d.notes)
         self.assertTrue(d.notes[0].endswith(":3:22"), d.notes)
 
+    def test_library_internal_instance_adds_no_note_at_user_code(self):
+        # ergo-staticmap: `static_map` instantiates `StaticMap.init` inside the
+        # library; its duplicate-key C011 at the user's code names only the
+        # user's call, not the library's own instance.
+        src = ("import std.collections.static_map\n"
+               "const M = static_map(&[(\"a\", 1), (\"a\", 2)])\n"
+               "pub fn main() void { _ = M.len() }\n")
+        d = self.only(src, "C011")
+        notes = [n for n in d.notes if n.startswith("in the instance")]
+        self.assertEqual(len(notes), 1, d.notes)
+        self.assertTrue(notes[0].startswith("in the instance `std.collections.static_map(K = []u8, V = i32, "), notes)
+        self.assertTrue(notes[0].endswith("t.charmi:2:11"), notes)
+
     def test_nested_instances_chain_innermost_first(self):
         src = ("fn inner(comptime T: type, a: T) bool { a > a }\n"
                "fn outer(comptime T: type, a: T) bool { inner(T, a) }\n"
