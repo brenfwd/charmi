@@ -36,7 +36,7 @@ pub fn main(env: Env) !void {
     var q: usize = 0
     while q < 4 {
         let part = data.slice(q * 25, q * 25 + 25) ?? break
-        let job = fn |part, &total, &log| () void {
+        let job = fn |part, &total, &log| () {  // the result is the body's: `void`
             _ = total.fetch_add(sum(part), .Relaxed)
             log.with(fn (n) { *n = *n +% 1 })  // runs under the lock
         }

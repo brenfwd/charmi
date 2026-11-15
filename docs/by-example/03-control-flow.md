@@ -18,6 +18,10 @@ pub fn main(env: Env) !void {
     var total: u32 = 0
     for i in 0u32..5 { total = total +% i }  // half-open range
     out.println("sum 0..5 = {}", total)?
+    let squares = [0u32, 1, 4, 9, 16]
+    var sq: u32 = 0
+    for i in 0..5 { sq = sq +% squares[i] }  // `i` indexes, so it is a `usize` (else an `i32`)
+    out.println("sum of squares = {}", sq)?
 
     for (i, w) in ["a", "b", "c"].enumerate() { out.print("{}={} ", i, w)? }
     out.println("")?
@@ -49,6 +53,7 @@ pub fn main(env: Env) !void {
 $ charmi run 03-control-flow.charmi
 negative zero
 sum 0..5 = 10
+sum of squares = 30
 0=a 1=b 2=c 
 collatz(27) takes 111 steps
 first square over 50: 8^2 (large)
