@@ -59,8 +59,10 @@ calls need; `charmi run` passes it for you, and `$CHARMI_WASM_RUNNER` replaces t
 - A file path works only under a directory you grant the runtime (`wasmtime run --dir . hello.wasm`, called
   preopening, as the program above needs); without one every open fails. Test `e.kind().is(ErrorKind.NotFound)` as in [Files](29-files.md), not an error number: WASI's differ
   from Linux's.
-- Threads, sockets, `std.event`, [fibers](28-fibers.md) and `std.crypto` are not available: importing one is
-  compile error D005 (error codes are listed in [internals.md](../internals.md)). Spawning a process fails at run time.
+- Threads, sockets, `std.event`, [fibers](28-fibers.md) and RSA (`std.crypto.rsa`, which calls OpenSSL) are not
+  available: calling one is compile error D005 (error codes are listed in [internals.md](../internals.md)).
+  `std.crypto`'s ciphers (AES-GCM, ChaCha20-Poly1305, CFB8), `Secret`, `ct` and `random` work. Spawning a process
+  fails at run time.
 - WASI preview 1 only: no components and no browser target.
 - Next steps: [examples/](../../examples/README.md) for longer programs, [spec.md](../spec.md) for the target list.
 

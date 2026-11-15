@@ -288,6 +288,46 @@ pub fn main() void {}
 """
 
 # std.thread reached at run time: D005 at the call (D-3094).
+NATIVE_CIPHERS = """\
+import std.crypto
+import std.crypto.ct
+import std.io
+
+fn round_trip(comptime A: type) crypto.CryptoError!bool {
+    let key: [32]u8 = [7u8] ** 32
+    let nonce: [12]u8 = [1u8] ** 12
+    var c = A.init(&key)?
+    defer c.deinit()
+    var sealed: [5]u8 = [0u8] ** 5
+    var tag: [16]u8 = [0u8] ** 16
+    c.seal(&nonce, "aad", "hello", &mut sealed, &mut tag)?
+    var back: [5]u8 = [0u8] ** 5
+    c.open(&nonce, "aad", &sealed, &tag, &mut back)?
+    Ok(ct.eq(&back, "hello"))
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let gcm = round_trip(crypto.Aes256Gcm)?
+    let cha = round_trip(crypto.ChaCha20Poly1305)?
+    io.println(&mut env.stdout(), "sealed and opened: {} {}", gcm, cha)
+}
+"""
+
+RSA_REACHED = """\
+import std.crypto.rsa
+
+pub fn main() i32 {
+    match rsa.RsaPublicKey.from_der("x") {
+        Ok(k) => {
+            k.deinit()
+            0
+        },
+        Err(_) => 1,
+    }
+}
+"""
+
 THREADS_REACHED = """\
 import std.thread
 
@@ -368,6 +408,42 @@ class BuildTests(unittest.TestCase):
             self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
             self.assertIn("t.charmi:3:20:", out)
             self.assertEqual(out.count("D005"), 1, out)
+
+    def test_threads_reached_are_d005_in_a_build_too(self):
+        # A build frees the syntax trees before the call graph's check: the D005 must survive that (it did not,
+        # so a build trapped at run time where `check` refused it).
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "t.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(THREADS_REACHED)
+            r = build(src, os.path.join(tmp, "t.wasm"))
+            out = r.stdout + r.stderr
+            self.assertNotEqual(r.returncode, 0, out)
+            self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+            self.assertIn("t.charmi:3:20:", out)
+
+    def test_native_ciphers_build_and_rsa_is_d005(self):
+        # D-3044: AES-GCM, ChaCha20-Poly1305 and CFB8 are std's own, so they build for WASI even through the
+        # std.crypto facade (which also imports the OpenSSL-backed RSA: no `-lcrypto` for an import alone);
+        # calling RSA is D005.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "c.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(NATIVE_CIPHERS)
+            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rsa = os.path.join(tmp, "r.charmi")
+            with open(rsa, "w", encoding="utf-8") as f:
+                f.write(RSA_REACHED)
+            r = charmc(["check", rsa, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
+            self.assertIn("`std.crypto.rsa` is not available on `wasm32-wasi`", r.stdout + r.stderr)
+            if sdk() is None:
+                return  # check-only without the SDK
+            wasm = os.path.join(tmp, "c.wasm")
+            r = build(src, wasm)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = run_module(wasm, [], tmp)
+            self.assertEqual(p.stdout, "sealed and opened: true true\n", p.stdout + p.stderr)
 
     def test_threads_address_taken_is_d005_where_taken(self):
         # A refused function reached only by its address (no call edge) is D005 where the address is taken.

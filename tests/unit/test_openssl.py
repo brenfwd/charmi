@@ -525,12 +525,11 @@ def fake_openssl(path: str) -> str:
     return path
 
 
-AES_USE = """import std.crypto.aes
-const KEY: [16]u8 = [1u8] ** 16
-const IV: [16]u8 = [2u8] ** 16
-fn run() aes.CryptoError!void {
-    var c = aes.Aes128Cfb8.encryptor(&KEY, &IV)?
-    c.deinit()
+# A program that links libcrypto: std.crypto.rsa (AES and the AEADs are native since D-3044).
+OPENSSL_USE = """import std.crypto.rsa
+fn run() rsa.CryptoError!void {
+    let k = rsa.RsaPublicKey.from_der("x")?
+    k.deinit()
     Ok({})
 }
 pub fn main() i32 {
@@ -551,19 +550,17 @@ pub fn main() i32 {
     }
 }
 """
-MACRO_USE = """import std.crypto.aes
-const KEY: [16]u8 = [1u8] ** 16
-const IV: [16]u8 = [2u8] ** 16
-fn make_cipher(comptime ok: Ast(.Expr)) Tokens {
+MACRO_USE = """import std.crypto.rsa
+fn parse_key(comptime ok: Ast(.Expr)) Tokens {
     quote {
-        var c = aes.Aes128Cfb8.encryptor(&KEY, &IV)?
-        c.deinit()
+        let k = rsa.RsaPublicKey.from_der("x")?
+        k.deinit()
         $ok = true
     }
 }
-fn run() aes.CryptoError!bool {
+fn run() rsa.CryptoError!bool {
     var ok = false
-    make_cipher({ ok })
+    parse_key({ ok })
     Ok(ok)
 }
 pub fn main() i32 {
@@ -627,7 +624,7 @@ class LinkTests(unittest.TestCase):
 
     def test_the_link_line_of_a_program_using_openssl(self):
         ossl = fake_openssl(os.path.join(self.d, "ossl"))
-        r = self.build(AES_USE, ["--openssl", ossl])
+        r = self.build(OPENSSL_USE, ["--openssl", ossl])
         self.assertEqual(r.returncode, 0, r.stderr)
         args = self.command()
         self.assertIn("-L" + os.path.join(ossl, "lib"), args)
@@ -644,7 +641,7 @@ class LinkTests(unittest.TestCase):
 
     @slow
     def test_every_import_form_reaches_the_link_and_reports_no_openssl(self):
-        for name, text in (("module", AES_USE), ("item", ITEM_USE), ("macro", MACRO_USE)):
+        for name, text in (("module", OPENSSL_USE), ("item", ITEM_USE), ("macro", MACRO_USE)):
             with self.subTest(form=name):
                 r = self.build(text, name=name)
                 self.assertEqual(r.returncode, 1, r.stderr)
@@ -657,7 +654,7 @@ class LinkTests(unittest.TestCase):
 
     @slow
     def test_a_named_directory_that_is_no_openssl_is_d012(self):
-        r = self.build(AES_USE, ["--openssl", os.path.join(self.d, "nowhere")])
+        r = self.build(OPENSSL_USE, ["--openssl", os.path.join(self.d, "nowhere")])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[D012]: no OpenSSL", r.stderr)
         self.assertIn("is not a directory", r.stderr)
@@ -668,7 +665,7 @@ class LinkTests(unittest.TestCase):
         pkg = os.path.join(self.d, "pkg")
         write(os.path.join(pkg, "charmi.toml"),
               '[package]\nname = "pkg"\n\n[build]\nstatic = true\nllvm-libc = "' + self.libc + '"\nopenssl = "../ossl"\n')
-        write(os.path.join(pkg, "src", "main.charmi"), AES_USE)
+        write(os.path.join(pkg, "src", "main.charmi"), OPENSSL_USE)
         r = charmi0(["build", "-o", os.path.join(pkg, "p")], cwd=pkg, env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         dirs = [os.path.realpath(os.path.join(pkg, a[2:])) for a in self.command() if a.startswith("-L")]
@@ -679,7 +676,7 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("-L" + os.path.join(other, "lib"), self.command())
         self.assertNotIn(os.path.join(ossl, "lib"), [a[2:] for a in self.command() if a.startswith("-L")])
-        r = self.build(AES_USE, name="e", env={"CHARMI_OPENSSL": ossl})
+        r = self.build(OPENSSL_USE, name="e", env={"CHARMI_OPENSSL": ossl})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("-L" + os.path.join(ossl, "lib"), self.command())
         # a wrong `[build] openssl` is D004
@@ -729,7 +726,7 @@ pub fn main() i32 {
             patched.append((name, body[:18] + struct.pack("<H", 183) + body[20:]))
         with open(os.path.join(arch_dir, "lib", "libcrypto.a"), "wb") as f:
             f.write(ar_archive(patched))
-        r = self.build(AES_USE, ["--openssl", arch_dir])
+        r = self.build(OPENSSL_USE, ["--openssl", arch_dir])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(r.stderr.count("error[D012]"), 1, r.stderr)
         self.assertIn("error[D012]: the OpenSSL in `" + arch_dir + "` cannot be used for `x86_64-unknown-linux-llvm`",
@@ -745,7 +742,7 @@ pub fn main() i32 {
                 ossl = fake_openssl(os.path.join(self.d, "ossl-" + name))
                 with open(os.path.join(ossl, "lib", "libcrypto.a"), "wb") as f:
                     f.write(data)
-                r = self.build(AES_USE, ["--openssl", ossl], name=name)
+                r = self.build(OPENSSL_USE, ["--openssl", ossl], name=name)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertEqual(r.stderr.count("error[D012]"), 1, r.stderr)
                 self.assertIn("libcrypto.a` is not an archive with symbols (damaged or truncated)", r.stderr)
@@ -802,7 +799,7 @@ pub fn main() i32 {
             members = staticlink.ar_members(f.read())
         with open(os.path.join(ossl, "lib", "libcrypto.a"), "wb") as f:
             f.write(ar_archive(members + [("needs.o", obj)]))
-        prog = AES_USE + """extern "c" {
+        prog = OPENSSL_USE + """extern "c" {
     fn charmi_absent_fn() i32
 }
 """
@@ -833,7 +830,7 @@ pub fn main() i32 {{
     @slow
     def test_crypto_in_a_dynamic_build_is_untouched(self):
         # --no-static: the host's libcrypto, no OpenSSL entry asked for
-        src = write(os.path.join(self.d, "d.charmi"), AES_USE)
+        src = write(os.path.join(self.d, "d.charmi"), OPENSSL_USE)
         r = charmi0(["build", src, "--no-static", "--emit-obj", os.path.join(self.d, "d.o")], env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
