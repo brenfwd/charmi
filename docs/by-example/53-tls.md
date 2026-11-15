@@ -56,12 +56,20 @@ $ charmi run 53-tls.charmi
 handshake failed: not a TLS server
 ```
 
-- `tls.dial(net, host, port)` resolves, connects and makes the handshake; `tls.connect(tcp, name)` wraps a stream
-  you connected.  Both consume the `TcpStream` (closed on failure); `close()` sends the TLS close_notify.
+- `tls.dial(net, host, port)` resolves, connects and makes the handshake; `tls.dial_addr(net, addr, name)` connects
+  to an address and verifies `name`; `tls.connect(tcp, name)` wraps a stream you connected.  Each consumes the
+  `TcpStream` (closed on failure); `close()` sends the TLS close_notify.
 - Failures are `TlsError` values: `CertificateInvalid(code)` (an untrusted, expired or malformed chain, by the
-  `openssl verify` number), `HostnameMismatch`, `HandshakeFailed(code)`, `Io(e)`; `?` lifts an `IoError`.
-- A private CA: `var cfg = Config.with_roots_pem(pem)?` trusts only those roots, `cfg.add_roots_pem(pem)?` adds to
-  the system's; `cfg.connect(tcp, name)` and `cfg.dial(net, host, port)` use it.  A `Config` is linear (`deinit`).
+  `openssl verify` number; `tls.verify_reason(code)` names it), `HostnameMismatch`, `HandshakeFailed(code)`,
+  `Io(e)`, `Resolve(e)`, `InvalidServerName`, `InvalidCertificate`, `OutOfMemory`.  `?` lifts an `IoError` or a
+  `ResolveError`; `{}` prints one line (`certificate not trusted: self-signed (X.509 code 18)`).  Match the ones
+  you handle and end with `Err(e) => return Err(e)`, as above.
+- Many connections, or a private CA: make one `Config` and reuse it (each `tls.connect` loads the system roots
+  anew).  `Config.with_roots_pem(pem)?` trusts only those roots, `cfg.add_roots_pem(pem)?` adds to the system's
+  (`Config.new()`); `cfg.connect`, `cfg.dial` and `cfg.dial_addr` use it.  A `Config` is linear (`deinit`).
 - `read` returns 0 only at the peer's close_notify; a connection cut without one is `Err(IoError.EndOfStream)`.
+  A single `read` may return part of a record: for lines, wrap the stream in `io.BufReader`; `read_exact` is
+  `io.Reader.read_exact(&mut conn, &mut buf)`.  `tcp.set_timeout(..)` before `connect` bounds the handshake too.
+- Not supported yet: a server side, client certificates, ALPN, half-close, the peer's certificate.
 
 Previous: [Workspaces](52-workspaces.md) | [Index](README.md)

@@ -56,8 +56,9 @@ fn config(env: &Env, ca: []u8) !Config {
     Config.with_roots_pem(pem.as_bytes())
 }
 
-fn open(env: &Env, cfg: &Config, addr: SocketAddr, name: []u8, dial: bool) TlsError!TlsStream {
-    if dial { return cfg.dial(env.net(), name, addr.port()) }
+fn open(env: &Env, cfg: &Config, addr: SocketAddr, name: []u8, mode: []u8) TlsError!TlsStream {
+    if mode == "dial" { return cfg.dial(env.net(), name, addr.port()) }
+    if mode == "addr" { return cfg.dial_addr(env.net(), addr, name) }
     let tcp = TcpStream.connect(env.net(), addr)?
     cfg.connect(tcp, name)
 }
@@ -70,7 +71,7 @@ pub fn main(env: Env) !void {
     let name = args.get(2) ?? ""
     let cfg = config(&env, args.get(3) ?? "-")?
     defer cfg.deinit()
-    var conn = match open(&env, &cfg, addr, name, args.get(4) is Some(_)) {
+    var conn = match open(&env, &cfg, addr, name, args.get(4) ?? "connect") {
         Ok(c) => c,
         Err(e) => {
             io.println(&mut out, "error {}", variant(e))?
@@ -121,6 +122,7 @@ class Server:
             ["openssl", "s_server", "-accept", "127.0.0.1:0", "-cert", cert + ".pem", "-key", cert + ".key",
              "-rev"], cwd=d, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addr = ""
+        self.drain = threading.Thread()
         assert self.proc.stdout is not None
         for line in self.proc.stdout:  # ends at EOF if the server dies
             if line.startswith("ACCEPT "):
@@ -130,11 +132,16 @@ class Server:
             self.stop()
             raise AssertionError("s_server printed no ACCEPT line")
         # The rest of its output is drained by a thread so it never blocks on a full pipe.
-        threading.Thread(target=self.proc.stdout.read, daemon=True).start()
+        self.drain = threading.Thread(target=self.proc.stdout.read, daemon=True)
+        self.drain.start()
 
     def stop(self) -> None:
         self.proc.terminate()
         self.proc.wait(timeout=30)
+        if self.drain.ident is not None:  # started: it ends at the pipe's EOF
+            self.drain.join(timeout=30)
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
 
 
 @unittest.skipIf(shutil.which("openssl") is None, "no openssl CLI")
@@ -147,6 +154,7 @@ class TlsClient(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.mkdtemp(prefix="charmi-tls-")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)  # also when the build or the server fails
         make_ca(cls.tmp, "ca")
         make_ca(cls.tmp, "other-ca")
         make_leaf(cls.tmp, "server", "ca", "DNS:localhost,IP:127.0.0.1")
@@ -159,12 +167,7 @@ class TlsClient(unittest.TestCase):
         if r.returncode != 0:
             raise AssertionError(r.stdout + r.stderr)
         cls.server = Server(cls.tmp, "server")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        if cls.server is not None:
-            cls.server.stop()
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        cls.addClassCleanup(cls.server.stop)
 
     def client(self, name: str, ca: str, *extra: str) -> str:
         assert self.server is not None
@@ -184,6 +187,10 @@ class TlsClient(unittest.TestCase):
 
     def test_dial_resolves_localhost(self) -> None:
         self.assertEqual(self.client("localhost", "ca", "dial"), "reply slt olleh")
+
+    def test_dial_addr_verifies_the_given_name(self) -> None:
+        self.assertEqual(self.client("localhost", "ca", "addr"), "reply slt olleh")
+        self.assertEqual(self.client("example.com", "ca", "addr"), "error HostnameMismatch")
 
     def test_hostname_mismatch_is_rejected(self) -> None:
         self.assertEqual(self.client("example.com", "ca"), "error HostnameMismatch")
