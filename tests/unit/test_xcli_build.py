@@ -73,9 +73,9 @@ class TestRoutingTests(unittest.TestCase):
         self.assertEqual(route("-v", "abi_spilled", "alias_before_struct"),
                          "run_tests -v -k abi_spilled -k alias_before_struct")
 
-    def test_modules_and_corpus_names_together_are_an_error(self):
-        with self.assertRaisesRegex(build.TestModuleError, "run them separately"):
-            build.corpus_filter_arguments(["test_xcli_nav", "abi_spilled"])
+    def test_modules_and_corpus_names_split_into_groups(self):
+        self.assertEqual(build.split_test_targets(["test_xcli_nav", "abi_spilled"]),
+                         {"unittest": ["test_xcli_nav"], "corpus": ["abi_spilled"]})
 
     def test_an_unknown_name_is_left_alone(self):
         self.assertEqual(build.corpus_filter_arguments(["no_such_test_anywhere", "-k", "abi_spilled"]),
@@ -132,6 +132,55 @@ class StdModuleTestsTests(unittest.TestCase):
     def test_other_arguments_are_not_std_modules(self):
         for argv in ([], ["std"], ["test_xcli_build"], ["std.str", "-k"], ["charmc/src/lexer.charmi"]):
             self.assertFalse(build.is_std_module_tests(argv))
+
+
+class MixedTargetsTests(unittest.TestCase):
+    """Any mix of target kinds in one `./x test`: grouped by kind, one runner each, one summary."""
+    MIX = ["std.crypto.aes_core", "tests.unit.test_xcli_build", "charmc/src/lexer.charmi", "-k", "abi_spilled"]
+
+    def test_arguments_are_grouped_by_kind_in_order(self):
+        self.assertEqual(build.split_test_targets(["std.str", "tests.unit.test_a", "charmc/src/x.charmi",
+                                                   "tests.lsp.test_b", "-v", "alias_before_struct", "std/list.charmi"]),
+                         {"std": ["std.str", "std/list.charmi"], "unittest": ["tests.unit.test_a", "tests.lsp.test_b", "-v"],
+                          "charmc": ["charmc/src/x.charmi"], "corpus": ["alias_before_struct"]})
+
+    def test_k_goes_to_unittest_with_modules_and_to_the_corpus_without(self):
+        self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "foo", "bar"]),
+                         {"unittest": ["tests.unit.test_a", "-k", "foo", "-k", "bar"]})
+        self.assertEqual(build.split_test_targets(["std.str", "-k", "foo"]), {"std": ["std.str"], "corpus": ["-k", "foo"]})
+
+    def test_dry_run_prints_one_line_per_group(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"CHARMI_X_DRY_RUN": "1"}):
+            self.assertEqual(build.cmd_test(["std.str", "tests.unit.test_xcli_build", "charmc/src/lexer.charmi"]), 0)
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["charmc test std/str.charmi", "unittest tests.unit.test_xcli_build",
+                          "charmc test charmc/src/lexer.charmi <llvm link words>"])
+
+    def run_mixed(self, codes: list[int]):
+        out = io.StringIO()
+        results = [unittest.mock.Mock(returncode=c) for c in codes]
+        with contextlib.redirect_stdout(out), \
+                unittest.mock.patch.object(build, "ensure_test_charmc"), \
+                unittest.mock.patch.object(build, "llvm_link_words", return_value=["--link-arg=x"]), \
+                unittest.mock.patch.dict(os.environ, {"CHARMC": "/fake/charmc"}), \
+                unittest.mock.patch.object(build.subprocess, "run", side_effect=results) as run:
+            code = build.cmd_test(["std.str", "tests.unit.test_xcli_build", "charmc/src/lexer.charmi"])
+        return code, out.getvalue().strip(), run
+
+    def test_every_group_runs_and_the_summary_says_how_each_went(self):
+        code, summary, run = self.run_mixed([0, 0, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(summary, "x test: std passed, unittest passed, charmc passed")
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands[0], ["/fake/charmc", "test", "std/str.charmi"])
+        self.assertEqual(commands[2], ["/fake/charmc", "test", "charmc/src/lexer.charmi", "--link-arg=x"])
+
+    def test_one_failed_group_fails_the_run_without_stopping_the_others(self):
+        code, summary, run = self.run_mixed([0, 1, 0])
+        self.assertEqual(code, 1)
+        self.assertEqual(summary, "x test: std passed, unittest FAILED (exit 1), charmc passed")
+        self.assertEqual(run.call_count, 3)
 
 
 class CheckRoutingTests(unittest.TestCase):

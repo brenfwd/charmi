@@ -159,8 +159,8 @@ wait for a wave:
   push, fast-forward of the main checkout.  `./x queue add` starts it; it exits when idle.
 - **A red gate is fixed forward first.**  On `RED <lanes> at <sha> ... fix N of 2`, the merged batch is
   `origin/queue`: give a short fixer agent the line and `./x why queue`; it works in a worktree of `origin/queue`,
-  commits the fix and pushes it on top (`git push origin HEAD:queue`, never a force push).  The runner sees the
-  push, gates again and lands the whole batch with the fix.  No push in 25 minutes, two fixes that did not
+  commits the fix and pushes it on top (`git push origin HEAD:queue`, never a force push).  The runner waits until
+  no push has come for two minutes, gates again and lands the whole batch with the fix.  No push in 25 minutes, two fixes that did not
   help, or `./x queue nofix` (nobody will fix it): the batch is taken apart.  A seed refresh (a lane that changes
   `bootstrap/charmc.wasm.*` or `chain.txt`) is gated alone, after the other pending lanes.
 - **A lane that conflicts, breaks the cheap checks or survives no fix is BOUNCED alone** with the reason (found by
