@@ -1,13 +1,15 @@
 # 40. Cryptography
 
 `std.crypto` has secure random numbers (a capability: `env.random()`), `Secret(N)` for key material, constant-time
-comparison, and authenticated encryption with AES-256-GCM (and ChaCha20-Poly1305, with the same interface). AES
-calls OpenSSL 3, so the program links `libcrypto`. The output below is the part that does not depend on the
-random key. It does not run on WebAssembly ([46](46-webassembly.md)).
+comparison, authenticated encryption with AES-256-GCM (and ChaCha20-Poly1305, with the same interface), and RSA
+signatures and encryption. RSA calls OpenSSL 3, so the program links `libcrypto`. The output below is the part
+that does not depend on the random key. It does not run on WebAssembly ([46](46-webassembly.md)).
 
 ```charmi
+import std.collections.List
 import std.crypto.aes
 import std.crypto.ct
+import std.crypto.rsa
 import std.crypto.secret
 import std.hash
 import std.io
@@ -50,6 +52,22 @@ pub fn main(env: Env) !void {
         Err(aes.CryptoError.AuthFailed) => io.println(&mut out, "tampering detected")?,
         Err(e) => return Err(e),
     }
+
+    // RSA signs with the private key and verifies with the public one (OpenSSL does the arithmetic).
+    let signer = rsa.RsaPrivateKey.generate(rng, 2048)?  // or `RsaPrivateKey.from_pem(text)`
+    defer signer.deinit()
+    let verifier = signer.public_key()?  // or `RsaPublicKey.from_pem(text)` for a key you were given
+    defer verifier.deinit()
+    var sig = List(u8).init(env.allocator())
+    defer sig.deinit()
+    signer.sign_pss_sha256(rng, "release 1.2", &mut sig)?
+    verifier.verify_pss_sha256("release 1.2", sig.as_slice())?
+    io.println(&mut out, "signature verifies")?
+    match verifier.verify_pss_sha256("release 1.3", sig.as_slice()) {
+        Ok(_) => io.println(&mut out, "forgery accepted")?,
+        Err(aes.CryptoError.BadSignature) => io.println(&mut out, "forgery rejected")?,
+        Err(e) => return Err(e),
+    }
     Ok()
 }
 ```
@@ -61,6 +79,8 @@ copies are equal: true
 ciphertext differs: true
 opened: attack at dawn
 tampering detected
+signature verifies
+forgery rejected
 ```
 
 - A nonce is a number used once per message; the tag is the check value `seal` produces and `open` verifies; the
@@ -71,6 +91,10 @@ tampering detected
 - `open` checks the tag before it releases anything, and wipes the output on failure: `CryptoError.AuthFailed`
   means the message or header was changed.
 - Compare tags and tokens with `ct.eq`, never `==`: it takes the same time wherever the bytes differ.
-- Every cipher is linear: `deinit()` it, or write `defer x.deinit()`.
+- Every cipher and key is linear: `deinit()` it, or write `defer x.deinit()`.
+- RSA: sign with `sign_pss_sha256` (or `sign_pkcs1v15_sha256` where a format says RS256), verify with the matching
+  `verify_*`, which returns `Err(CryptoError.BadSignature)` rather than a `bool` that is easy to ignore.  Encrypt
+  with `encrypt_oaep_sha256`; the PKCS#1 v1.5 encryption methods are for legacy protocols only.  Keys come from
+  `generate`, `from_pem` (`-----BEGIN PRIVATE KEY-----`, `RSA PRIVATE KEY`, `PUBLIC KEY`) or `from_der`.
 
 Previous: [Hashing](39-hashing.md) | [Index](README.md) | Next: [Compression](41-compression.md)

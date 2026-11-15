@@ -989,7 +989,7 @@ extern "c" {
 | `std.arch` | `cpu_has(comptime feature)` run-time CPU detection, read once at start-up (`cpuid` on x86-64, `getauxval` on Linux AArch64, `sysctlbyname("hw.optional.*")` on macOS AArch64); `std.arch.x86` and `std.arch.aarch64` target intrinsics (`pshufb`, `crc32c`, `tbl1`, `crc32`, ...), each requiring its target feature (3.6) |
 | `std.target` | the build target at compile time: `arch` (`TargetArch`), `os` (`TargetOs`), `cpu`, `has_feature(name)` (3.6), `is_x86_64()` / `is_aarch64()` / `is_wasm32()`, `is_linux()` / `is_macos()` / `is_windows()` / `is_wasi()`, `is_static()` (8.3), `macos_min` |
 | `std.hint` | `likely`, `unlikely`, `prefetch`; `assume` and `unreachable` (unsafe) (3.6) |
-| `std.crypto` | AES-128-CFB8, AES-256-GCM (AEAD), RSA-1024 PKCS#1 v1.5 (via FFI to OpenSSL acceptable in v1; also in `--static` builds, 8.3), secure random, constant-time comparison |
+| `std.crypto` | AES-128-CFB8, AES-256-GCM (AEAD), ChaCha20-Poly1305, RSA (1024 to 4096 bits) through OpenSSL's libcrypto (also in `--static` builds, 8.3): RSASSA-PSS and PKCS#1 v1.5 signatures over SHA-256 (`sign_pss_sha256` / `verify_pss_sha256`, a failed check is `Err(BadSignature)`), OAEP-SHA-256 and legacy PKCS#1 v1.5 encryption, keys from `generate`, PEM or DER (decisions D-3120..D-3123); secure random, constant-time comparison |
 | `std.compress` | zlib inflate/deflate (pure Charmi or FFI to zlib) |
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
