@@ -1,0 +1,234 @@
+// sema.impl_result: a function whose result is written `impl fn(P1, .., Pn) R` (D-3030).  Its result type is the
+// type of what its body returns (a capturing closure's anonymous type, or a function's), which must be callable as
+// `fn(P1, .., Pn) R`.  A closure literal it returns is checked against that `fn` type, so it leaves its types out.
+// The body is checked before the first use of the signature (`ensure_known`, from `signatures.ensure_declared`).
+
+import ast
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import hir.ExprId
+import ids
+import ids.NodeId
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.closures
+import sema.coerce
+import sema.core
+import sema.expr
+import sema.fnbody
+import sema.state
+import sema.state.Checker
+import sema.state.say
+import sema.state.say_text
+import sema.state.say_ty
+import sema.state.take
+import sema.template_call
+import types
+import types.Ty
+
+/// Records the bound of `sym`'s `impl fn(..) R` result written at `at` (`ret`: the evaluated `fn(..) R`).  T015 when
+/// the type after `impl` is not a `fn` type or the function has no body; the result is then an error.
+pub fn declare(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, ret: TypeId, at: Span) Abort!TypeId {
+    if core.is_err(ret) { return Ok(ret) }
+    let is_fn = match ck.ts.kind(ret) {
+        Ty.Fn(f) => not f.c_abi and not f.variadic,
+        _ => false,
+    }
+    if not is_fn {
+        say(ck, "`impl` takes a `fn` type, not `")?
+        say_ty(ck, ret)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        say(ck, "expected `fn(..) R` after `impl`")?
+        let label = take(ck)?
+        say(
+            ck,
+            "`impl fn(P1, .., Pn) R` returns a closure callable as `fn(P1, .., Pn) R`; for any other type, write ",
+        )?
+        say(ck, "the type itself (decisions D-3030)")?
+        let help = take(ck)?
+        let _ = state.error_full(ck, "T015", msg, Some(at), label, &[], &[], Some(help))?
+        return Ok(core.ERR)
+    }
+    if d.body is None {
+        say(ck, "a function without a body cannot return `impl fn(..)`")?
+        let msg = take(ck)?
+        say(ck, "the result type comes from the body")?
+        let label = take(ck)?
+        say(
+            ck,
+            "write the result's type; an `interface` method returns `dyn` / `linear dyn` views (decisions D-3030)",
+        )?
+        let help = take(ck)?
+        let _ = state.error_full(ck, "T015", msg, Some(at), label, &[], &[], Some(help))?
+        return Ok(core.ERR)
+    }
+    var fs = state.fn_sema(ck, sym)
+    fs.impl_bound = Some(ret)
+    fs.impl_fixed = false
+    state.set_fn_sema(ck, sym, fs)?
+    Ok(ret)
+}
+
+/// `sym`'s result is known: when it is an `impl fn(..)` result its body is checked now.  False after T018 when the
+/// body being checked uses `sym` before its first `return` or tail set the result.
+pub fn ensure_known(ck: &mut Checker, sym: SymId, span: ?Span) Abort!bool {
+    let fs = state.fn_sema(ck, sym)
+    if fs.impl_bound is None or fs.impl_fixed { return Ok(true) }
+    let (body_state, qual, name_span) = match ck.res.sym(sym) {
+        Some(x) => match &x.kind {
+            SymKind.Fn(f) => (f.body_state, f.qual_name, x.name_span),
+            _ => return Ok(true),
+        },
+        None => return Ok(true),
+    }
+    if body_state == resolve.BODY_UNCHECKED {
+        fnbody.check_fn_body(ck, sym, None, None)?
+        return Ok(true)
+    }
+    if body_state == resolve.BODY_CHECKED { return Ok(true) }  // a template, or a body that never set it
+    let sp = span ?? return Ok(false)
+    say(ck, "the result type of `")?
+    say_text(ck, qual)?
+    say(ck, "` is not known yet: it is what its body returns")?
+    let msg = take(ck)?
+    say(ck, "used before its body returned a value")?
+    let label = take(ck)?
+    say(ck, "defined here")?
+    let defined = take(ck)?
+    say(
+        ck,
+        "a function returning `impl fn(..)` may call itself only after a `return` (or a tail) that comes first ",
+    )?
+    say(ck, "in its body (decisions D-3030)")?
+    let help = take(ck)?
+    let sec = [Label { span: name_span, message: defined }]
+    let _ = state.error_full(ck, "T018", msg, Some(sp), label, sec[..], &[], Some(help))?
+    Ok(false)
+}
+
+/// The value `node` that the body of `bc`'s function returns (a `return` value, or the body block `blk`'s tail; None
+/// for a nested block): when that function has an `impl fn(..)` result, the value is checked against the bound (a
+/// closure literal takes its left-out types from it), and the first one sets the result type.  None: not such a
+/// function, nor its own body (a closure's `return`); the caller checks `node` as usual.
+pub fn result_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    node: NodeId,
+    blk: ?NodeId,
+) Abort!?ExprId {
+    let sym = bc.v.sym ?? return Ok(None)
+    let fs = state.fn_sema(ck, sym)
+    let bound = fs.impl_bound ?? return Ok(None)
+    let own = match ck.res.sym(sym) {
+        Some(x) => match &x.kind {
+            SymKind.Fn(f) => f.hfn,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    if bc.v.hfn != own { return Ok(None) }  // a closure in the body: its own result
+    if blk is Some(b) {
+        let d = fnbody.fn_decl(ck, sym) ?? return Ok(None)
+        let body = d.body ?? return Ok(None)
+        if body.i != b { return Ok(None) }  // a nested block's tail
+    }
+    let at = coerce.node_span(ck, node)
+    let h0 = coerce.check_expr(ck, bc, node, Some(bound))?
+    let t = coerce.hty(ck, h0)
+    if fs.impl_fixed {
+        let fixed = coerce.hfn_ret(ck, bc) ?? return Err(Abort.Internal)
+        if t != fixed and ck.ts.closure_of(t).is_some() and ck.ts.closure_of(fixed).is_some() {
+            report_second(ck, sym, at, fs.impl_at)?
+            return Ok(Some(expr.err_expr(ck, at)?))
+        }
+        let h = coerce.use_value_as(ck, bc, h0, Some(fixed))?
+        return Ok(Some(coerce.coerce(ck, bc, h, Some(fixed))?))
+    }
+    if t == types.NEVER { return Ok(Some(h0)) }  // `panic(..)`, a nested `return`: nothing learnt
+    var res = t
+    if core.is_err(t) or template_call.failed_closure(ck, t) {
+        res = core.ERR
+    } else if not template_call.meets_bound(ck, t, bound) {
+        report_mismatch(ck, sym, t, bound, at)?
+        res = core.ERR
+    }
+    var fs2 = state.fn_sema(ck, sym)
+    fs2.impl_fixed = true
+    fs2.impl_at = at
+    state.set_fn_sema(ck, sym, fs2)?
+    if own is Some(o) and ck.hir.func_mut(o) is Some(hf) { hf.ret = res }
+    let h = coerce.use_value_as(ck, bc, h0, Some(res))?
+    if core.is_err(res) { return Ok(Some(expr.err_expr(ck, at)?)) }
+    Ok(Some(h))
+}
+
+/// T001: the returned value's type is not callable as the bound.
+fn report_mismatch(ck: &mut Checker, sym: SymId, t: TypeId, bound: TypeId, at: Span) Abort!void {
+    let shown = template_call.shown_signature(ck, t)?
+    let qual = fn_name(ck, sym)
+    let is_closure = ck.ts.closure_of(t).is_some()
+    say(ck, if is_closure { "this closure's signature `" } else { "the type `" })?
+    say_ty(ck, shown)?
+    say(ck, "` does not match the result of `")?
+    say_text(ck, qual)?
+    say(ck, "`, `impl ")?
+    say_ty(ck, bound)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    say(ck, "expected `")?
+    say_ty(ck, bound)?
+    say(ck, "`")?
+    let label = take(ck)?
+    say(ck, "`impl ")?
+    say_ty(ck, bound)?
+    say(ck, "` returns a closure or function with exactly these parameter and result types")?
+    if is_closure {
+        say(
+            ck,
+            "; leave the closure's types out (`fn |..| (x) { .. }`) to take them from the result type",
+        )?
+    }
+    say(ck, " (decisions D-3030)")?
+    let help = take(ck)?
+    state.error_full(ck, "T001", msg, Some(at), label, &[], &[], Some(help))
+}
+
+/// T001: a second closure literal returned; every closure literal has its own type.
+fn report_second(ck: &mut Checker, sym: SymId, at: Span, first: Span) Abort!void {
+    let qual = fn_name(ck, sym)
+    say(ck, "`")?
+    say_text(ck, qual)?
+    say(ck, "` returns two different closures")?
+    let msg = take(ck)?
+    say(ck, "a second closure type")?
+    let label = take(ck)?
+    say(ck, "the result type is this closure's")?
+    let first_l = take(ck)?
+    say(
+        ck,
+        "each closure literal has its own type, and `impl fn(..)` stands for one type: return one closure that ",
+    )?
+    say(
+        ck,
+        "captures what differs (a flag, or both values) and decides inside its body (decisions D-3030)",
+    )?
+    let help = take(ck)?
+    let sec = [Label { span: first, message: first_l }]
+    state.error_full(ck, "T001", msg, Some(at), label, sec[..], &[], Some(help))
+}
+
+fn fn_name(ck: &Checker, sym: SymId) diagnostics.Text {
+    match ck.res.sym(sym) {
+        Some(x) => match &x.kind {
+            SymKind.Fn(f) => f.qual_name,
+            _ => diagnostics.EMPTY,
+        },
+        None => diagnostics.EMPTY,
+    }
+}
