@@ -69,7 +69,13 @@ pub fn main(env: Env) !void {
     let args = env.args()
     let addr = SocketAddr.parse(args.get(1) ?? "") ?? return Err(error.Usage)
     let name = args.get(2) ?? ""
-    let cfg = config(&env, args.get(3) ?? "-")?
+    let cfg = match config(&env, args.get(3) ?? "-") {
+        Ok(c) => c,
+        Err(_) => {
+            io.println(&mut out, "error InvalidCertificate")?
+            return Ok()
+        },
+    }
     defer cfg.deinit()
     var conn = match open(&env, &cfg, addr, name, args.get(4) ?? "connect") {
         Ok(c) => c,
@@ -200,6 +206,17 @@ class TlsClient(unittest.TestCase):
 
     def test_another_ca_is_rejected(self) -> None:
         self.assertEqual(self.client("localhost", "other-ca"), "error CertificateInvalid")
+
+    def test_trailing_dot_name_is_accepted(self) -> None:
+        self.assertEqual(self.client("localhost.", "ca"), "reply slt olleh")
+
+    def test_corrupt_second_certificate_is_rejected(self) -> None:
+        with open(os.path.join(self.tmp, "ca.pem")) as fh:
+            good = fh.read()
+        corrupt = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        with open(os.path.join(self.tmp, "mixed.pem"), "w") as fh:
+            fh.write(good + corrupt)
+        self.assertEqual(self.client("localhost", "mixed"), "error InvalidCertificate")
 
 
 class StaticTlsTests(TlsClient):
