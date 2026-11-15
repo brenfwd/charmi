@@ -42,12 +42,15 @@ class UnitsSiTest(unittest.TestCase):
         line, ch = find(PROGRAM, needle, 0, delta)
         return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
 
-    def labels_at(self, text: str, needle: str, delta: int) -> list[str]:
+    def completion(self, text: str, needle: str, delta: int) -> dict:
         self.c.change(self.uri, 2, [{"text": text}])
         line, ch = find(text, needle, 0, delta)
         r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
         self.c.change(self.uri, 3, [{"text": PROGRAM}])
-        return [i["label"] for i in r["items"]]
+        return r
+
+    def labels_at(self, text: str, needle: str, delta: int) -> list[str]:
+        return [i["label"] for i in self.completion(text, needle, delta)["items"]]
 
     def test_clean(self):
         self.assertEqual(self.diags, [])
@@ -83,6 +86,16 @@ class UnitsSiTest(unittest.TestCase):
         self.assertIn("kg", labels)
         self.assertIn("km", labels)
         self.assertIn("N", labels)
+        # The prefixed symbols of the prefix typed (decision si-unit-prefixes):
+        # `kN` after `k`, not `MN`; `km` once, from the table.
+        self.assertIn("kN", labels)
+        self.assertIn("kHz", labels)
+        self.assertNotIn("MN", labels)
+        self.assertEqual(labels.count("km"), 1)
+        self.assertIn("MN", self.labels_at(text.replace("in k", "in M"), "f64 in M", len("f64 in M")))
+        # Incomplete, so typing a prefix after `in ` asks again for its symbols.
+        text = PROGRAM.replace("let _ = a", "let b: f64 in ")
+        self.assertTrue(self.completion(text, "f64 in ", len("f64 in "))["isIncomplete"])
         text = PROGRAM.replace("let _ = a", "let b: f64 in kg*m/")
         self.assertIn("s", self.labels_at(text, "kg*m/", len("kg*m/")))
         # `(f64 in m) / x`: the unit ended at its `)`.
