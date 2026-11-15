@@ -1110,12 +1110,18 @@ of the protocol's kind), decodes the packet with that id from the rest of `data`
 `TrailingBytes`) and returns `E`'s variant; `encode_packet(proto, P, &p, &mut out, cx)` writes the id and the fields,
 for a packet struct or a dispatch enum value.  Two packets of one enum with the same id are a compile error naming
 both.  `dispatch` decodes every packet of its enum, so an enum holding an encode-only packet (one with a `.List`
-field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.  An id the enum has no packet for is `UnknownId`; a protocol that knows and ignores some packets lists them on the enum with
-`@wire.skip([0x01, 0x04])` (an array literal is the list, D-3310); `dispatch_skipping(proto, E, data, cx) Error!?E`
-gives `None` for those ids (their fields unread), `wire.skipped(E)` is the list and `wire.is_skipped(E, id)` asks one
-(`MC` is the `Protocol` defined at the top of this section; `payload` is the packet's `[]u8`):
+field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.
+
+An id the enum has no packet for is `UnknownId`.  A protocol that knows and ignores some packets lists them on the
+enum with `@wire.skip([0x01, 0x04])` (an array literal is the list, D-3310).  `dispatch_skipping(proto, E, data, cx)
+Error!?E` gives `None` for those ids (their fields unread); `wire.skipped(E)` is the list and `wire.is_skipped(E, id)`
+asks one.  In the example, `MC` is the `Protocol` defined at the top of this section, `payload` is the packet's `[]u8`
+(a slice of the received bytes), and `Ctx.at(conn.version)` picks the version (`Ctx.LATEST` when the protocol has none):
 
 ```
+import std.wire
+import std.wire.*
+
 @wire.packet(0x00)
 pub const Hello = struct {
     @wire.field(.Str, max = 16) pub name: []u8,
