@@ -1574,7 +1574,7 @@ pub const Level = enum { Debug, Info, Warn }
 @cli.arg("A small web server.")
 const Config = struct {
     @cli.arg("Port to listen on", short = 'p', default = "8080", env = "PORT") pub port: Range(u16, 1, 65536),
-    @cli.arg("Directory to serve", positional = true) pub root: []u8,
+    @cli.arg("Directory to serve", positional) pub root: []u8,
     @cli.arg("Log level", default = "info") pub level: Level,
     @cli.arg("Print every request", short = 'v') pub verbose: bool,
     @cli.arg("Seconds before an idle connection closes", value_name = "SECS") pub idle_timeout: ?u32,
@@ -1592,10 +1592,11 @@ pub fn main(env: Env) !void {
   `time.Duration` (`90s`, `5m`, `1h30m`, `250ms`: numbers with units d, h, m, s, ms, us or µs, ns, summed) and
   payload-free enums take a value: `--port 80`, `--port=80`, `-p 80`, `-p80`; an enum by its variant name in kebab
   case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins.
-* **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.
+* **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.  An enum option whose variants have `///` docs lists them under the text, one `- debug: Verbose output`
+  row per variant (D-3073); without variant docs the help ends `[possible values: debug, info]`.
 * **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
   `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C011 at the field, D-3071), `value_name = "N"` (the help's
-  `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional = true` means the same, D-3074), `flatten = true` with an optional `prefix = "log"` (a
+  `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same, D-3074), `flatten = true` with an optional `prefix = "log"` (a
   library's option group, below), `subcommand = true` (below).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
 * **Where a value comes from**: the command line, then `env`, then `default`, then `None` for a `?T` and `false` for
@@ -1605,7 +1606,7 @@ pub fn main(env: Env) !void {
 
   ```charmi
   @cli.arg("Serve a directory") const Serve = struct { @cli.arg("Port", short = 'p', default = "8080") pub port: u16 }
-  @cli.arg("Convert a file") const Convert = struct { @cli.arg("Input", positional = true) pub input: []u8 }
+  @cli.arg("Convert a file") const Convert = struct { @cli.arg("Input", positional) pub input: []u8 }
   const Command = enum { Serve(Serve), Convert(Convert), Status }
 
   match cli.parse(Command, &env) {
@@ -1658,7 +1659,7 @@ pub fn main(env: Env) !void {
 * `cli.write_help(T, prog, w)` and `cli.write_usage(T, prog, w)` write the help and the usage line;
   `cli.write_completions(T, prog, cli.Shell.Fish, w)` (also `.Bash`, `.Zsh`) a completion script: options with their
   help, short forms and enum values, subcommands (nested ones too) and their options, and `--no-x` for a switch that is on by default (D-3075); a program name that needs it is quoted (D-3072).  A program offers it as it likes, e.g. a
-  `Completions(CompletionsArgs)` command whose struct has `@cli.arg(positional = true) pub shell: cli.Shell`.
+  `Completions(CompletionsArgs)` command whose struct has `@cli.arg(positional) pub shell: cli.Shell`.
   `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).
 * A duration that is well formed but longer than `time.Duration` holds (`99999999999999999999d`) says so (D-3070).
 * Small print: a `Range(T, lo, hi)` excludes `hi` (`Range(u16, 1, 65536)` is `1..65535` in messages); a word

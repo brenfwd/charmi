@@ -12,7 +12,7 @@ pub const Level = enum { Debug, Info, Warn }
 @cli.arg("A small file server.")
 const Config = struct {
     @cli.arg("Port to listen on", short = 'p', default = "8080", env = "PORT") pub port: u16,
-    @cli.arg("Directory to serve", positional = true) pub root: []u8,
+    @cli.arg("Directory to serve", positional) pub root: []u8,
     @cli.arg("Log level", default = "info") pub level: Level,
     /// Print every request
     pub verbose: bool,

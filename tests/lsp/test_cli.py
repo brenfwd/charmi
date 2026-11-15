@@ -16,7 +16,7 @@ import std.cli.Argv
 const Config = struct {
     /// Port to listen on.
     @cli.arg(short = 'p', default = "80", env = "PORT") pub port: u16,
-    @cli.arg("Directory", positional = true) pub web_root: []u8,
+    @cli.arg("Directory", positional) pub web_root: []u8,
     @cli.arg(long = "dry-run") pub dry: bool,
     @cli.arg("Output", positional) pub out_file: []u8,
     pub plain_field: bool,
