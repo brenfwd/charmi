@@ -36,6 +36,9 @@ fn make_counter() impl fn() u32 {
     }
 }
 
+// Calling a closure with a `var` capture changes it, so a callee takes it as `&mut F` (or writes `var f = f`).
+fn call_twice(comptime F: fn() u32, f: &mut F) u32 { f() +% f() }
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -65,6 +68,8 @@ pub fn main(env: Env) !void {
     var next = make_counter()  // a `var`: each call changes the closure's count
     let first = next()
     io.println(&mut out, "count: {} {}", first, next())?
+    var other = make_counter()
+    io.println(&mut out, "twice: {}", call_twice(&mut other))?
     var n: u32 = 7
     let doubled = update(&mut n, fn (x) {
         *x = *x *% 2
@@ -85,6 +90,7 @@ sorted first 9, found 9
 over the limit: 2
 add5: 7
 count: 1 2
+twice: 3
 first: 14, big: true
 ```
 
@@ -102,6 +108,8 @@ first: 14, big: true
   next: `make_counter` above counts its calls.  The variable it was copied from is not changed (it may be a
   `let`).  Calling it changes the closure, so it is a `var` (or passed as `&mut`); a linear `var` capture makes the
   closure linear, as a by-value one does.
+- A closure returned with `impl fn() u32` that has a `var` capture must be bound with `var` by the caller; a callee
+  that calls such a closure takes it as `&mut F` (`call_twice` above) or rebinds it, `var f = f`.
 - A bound may leave the result to the closure, `comptime F: fn(&mut u32) _, f: F`: the closure's result is what
   its body gives (its tail, or its first `return`), and the callee names it `F.result`, so a helper returns whatever
   its closure returns.  A body that cannot give a type (`None`, `Ok(x)`, a `?`) writes the result:

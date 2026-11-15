@@ -233,7 +233,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 
 - **`impl fn` follow-ups** (D-3030 reviews, 2026-11-15).  (1) A stateful returned closure (a counter factory) cannot
   be written: done, `fn |var c|` (decision closure-var-capture, lane closure-var-capture); its follow-ups: a capture
-  initializer `|var c = 0|` saving a counter factory's `let c` line (S), and a closure-bound parameter `f: F` whose
+  initializer `|var c = 0|` saving a counter factory's `let c` line (M, not S: decision closure-var-capture, follow-up; lane `closure-capture-init`), and a closure-bound parameter `f: F` whose
   closure's call takes `&mut self` needing `var f = f` in the callee (Rust's `mut f`; S, a `var` parameter or an
   implicit mutable copy).  (2) A fallible
   closure-returning function: `!impl fn(..) R` / `E!impl fn(..) R` is S001 today (the error union's payload would be the
