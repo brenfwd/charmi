@@ -458,10 +458,8 @@ pub fn check_body(
     sym: SymId,
     body: ast.NodeId,
 ) Abort!ExprId {
-    let base_s = ck.alias_shadows.len()
-    let base_u = ck.alias_uses.len()
     let h = check_body_in(ck, bc, sym, body)?
-    pat_support.report_alias_shadows(ck, base_s, base_u)?
+    pat_support.report_alias_shadows(ck, bc)?
     Ok(h)
 }
 
@@ -567,7 +565,7 @@ fn define_params(
             if ck.ast.name(x.name) != "_" {  // `_` binds no name (D-133)
                 let s = expr.current_scope(bc)?
                 expr.scope_define_h(ck, bc, s, x.name, x.hygiene, p)?
-                pat_support.warn_alias_shadow(ck, x.name, x.hygiene, p)?  // W002 for a parameter too (D-2744)
+                pat_support.warn_alias_shadow(ck, bc, x.name, x.hygiene, p)?  // W002 for a parameter too (D-2744)
             }
         }
         i = i +% 1
@@ -628,42 +626,59 @@ pub const TopicsSaved = linear struct {
     topics: List(TopicCtx),
     closure_on: bool,
     closure: TopicCtx,
+    on: bool,
+    alias_uses: List(u32),
 }
 
 /// Lets the type about to be evaluated see this body's pipelines (D-134);
 /// returns the previous ones, which `restore_type_topics` puts back.
 pub fn lend_type_topics(ck: &mut Checker, bc: &BodyChecker) Abort!TopicsSaved {
     var saved = List(TopicCtx).init(ck.alloc)
-    for t in ck.mac.type_topics.as_slice() {
+    for t in ck.lent.topics.as_slice() {
         if saved.push(t) is Err(_) {
             saved.deinit()
             return Err(Abort.Internal)
         }
     }
+    var saved_uses = List(u32).init(ck.alloc)
+    for u in ck.lent.alias_uses.as_slice() {
+        if saved_uses.push(u) is Err(_) {
+            saved.deinit()
+            saved_uses.deinit()
+            return Err(Abort.Internal)
+        }
+    }
     let out = TopicsSaved {
         topics: saved,
-        closure_on: ck.v.type_closure_topic_on,
-        closure: ck.v.type_closure_topic
+        closure_on: ck.lent.closure_topic_on,
+        closure: ck.lent.closure_topic,
+        on: ck.lent.on,
+        alias_uses: saved_uses,
     }
-    ck.mac.type_topics.clear()
+    ck.lent.topics.clear()
+    ck.lent.alias_uses.clear()
+    ck.lent.on = true
     for t in bc.topics.as_slice() {
-        if ck.mac.type_topics.push(t) is Err(_) {
+        if ck.lent.topics.push(t) is Err(_) {
             restore_type_topics(ck, out)
             return Err(Abort.Internal)
         }
     }
-    ck.v.type_closure_topic_on = bc.v.closure_topic_on
-    ck.v.type_closure_topic = bc.v.closure_topic
+    ck.lent.closure_topic_on = bc.v.closure_topic_on
+    ck.lent.closure_topic = bc.v.closure_topic
     Ok(out)
 }
 
 /// The lent topics back into `bc` (charmi0 lends the list itself, so a
 /// `_` in the type counts as a use of the body's topic, T033, and a
-/// borrowed literal topic's hidden local is the body's).
+/// borrowed literal topic's hidden local is the body's), and the W002 alias
+/// uses the type made.
 pub fn return_type_topics(ck: &mut Checker, bc: &mut BodyChecker) void {
+    for u in ck.lent.alias_uses.as_slice() { let _ = bc.alias_uses.push(u) }
+    ck.lent.alias_uses.clear()
     var i: usize = 0
-    while i < bc.topics.len() and i < ck.mac.type_topics.len() {
-        let t = *(ck.mac.type_topics.get(i) ?? break)
+    while i < bc.topics.len() and i < ck.lent.topics.len() {
+        let t = *(ck.lent.topics.get(i) ?? break)
         if bc.topics.get_mut(i) is Some(x) {
             *x = t
         }
@@ -672,17 +687,21 @@ pub fn return_type_topics(ck: &mut Checker, bc: &mut BodyChecker) void {
 }
 
 pub fn restore_type_topics(ck: &mut Checker, saved: TopicsSaved) void {
-    let TopicsSaved { topics, closure_on, closure } = saved
-    ck.mac.type_topics.clear()
-    for t in topics.as_slice() { let _ = ck.mac.type_topics.push(t) }
+    let TopicsSaved { topics, closure_on, closure, on, alias_uses } = saved
+    ck.lent.topics.clear()
+    for t in topics.as_slice() { let _ = ck.lent.topics.push(t) }
     topics.deinit()
-    ck.v.type_closure_topic_on = closure_on
-    ck.v.type_closure_topic = closure
+    ck.lent.alias_uses.clear()
+    for u in alias_uses.as_slice() { let _ = ck.lent.alias_uses.push(u) }
+    alias_uses.deinit()
+    ck.lent.on = on
+    ck.lent.closure_topic_on = closure_on
+    ck.lent.closure_topic = closure
 }
 
 pub fn eval_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!TypeId {
     let saved = lend_type_topics(ck, bc)?
-    let saved_body = ck.v.type_of_body
+    let saved_body = ck.lent.next_id
     var tkeys = List(NodeId).init(ck.alloc)
     if type_of_args(ck, bc, e, &mut tkeys) is Err(er) {
         for k in tkeys.as_slice() { let _ = ck.syms.type_of_types.remove(&k) }
@@ -690,12 +709,12 @@ pub fn eval_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!Ty
         restore_type_topics(ck, saved)
         return Err(er)
     }
-    ck.v.type_of_body = bc.v.next_id
+    ck.lent.next_id = bc.v.next_id
     let sc = scope_opt(ck, bc)
     let r = type_eval.eval_type(ck, e, bc.v.owner, sc)
     for k in tkeys.as_slice() { let _ = ck.syms.type_of_types.remove(&k) }
     tkeys.deinit()
-    ck.v.type_of_body = saved_body
+    ck.lent.next_id = saved_body
     return_type_topics(ck, bc)
     restore_type_topics(ck, saved)
     let t = r?
@@ -1376,7 +1395,7 @@ pub fn const_macro_call(
         Kind.StructLit(sl) => {
             if sl.raw.is_none() { return Ok(None) }
             var bc = BodyChecker.init(ck.alloc, None, None, owner, 0)
-            let r = macro_callee.struct_macro_call(ck, &bc, init, owner, env)
+            let r = macro_callee.struct_macro_call(ck, &mut bc, init, owner, env)
             bc.deinit()
             r
         },
@@ -1389,7 +1408,7 @@ pub fn const_macro_call(
             }
             if not brace { return Ok(None) }
             var bc = BodyChecker.init(ck.alloc, None, None, owner, 0)
-            let r = macro_callee.code_callee(ck, &bc, init, owner, env)
+            let r = macro_callee.code_callee(ck, &mut bc, init, owner, env)
             bc.deinit()
             if r?.is_some() { return Ok(Some(init)) }
             Ok(None)
