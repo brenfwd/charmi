@@ -1493,9 +1493,17 @@ pub fn Inbox(comptime T: type) type {
                 let first = not (*me).taken
                 (*me).taken = true
                 sys.unlock_word(self.word())
-                if first { return Some(InboxReceiver(T) { inbox: self }) }
+                if first { return Some(InboxReceiver(T) { inbox: self, live: true }) }
             }
             None
+        }
+
+        /// A sender and the receiving end, the usual start: `let (tx, rx) = inbox.split()`.  The
+        /// receiving end is handed out once: a later `split()` (or one after `receiver()`) gets one that
+        /// is closed from the start (its `recv` is `Closed`).
+        pub fn split(self: &Self) (InboxSender(T), InboxReceiver(T)) {
+            let rx = self.receiver() ?? InboxReceiver(T) { inbox: self, live: false }
+            (self.sender(), rx)
         }
 
         /// The next value, parking the fiber while the inbox is empty (off
@@ -1601,20 +1609,28 @@ pub fn Inbox(comptime T: type) type {
 pub fn InboxReceiver(comptime T: type) type {
     return linear struct {
         inbox: &Inbox(T),
+        // False for the closed receiving end of a second `split()`.
+        live: bool,
 
         const Self = @This()
 
         /// The next value, parking the fiber while the inbox is empty (off
         /// the fibers it blocks the thread); `Closed` once it is sealed and
         /// empty.
-        pub fn recv(self: &mut Self) RecvError!T { self.inbox.recv_shared() }
+        pub fn recv(self: &mut Self) RecvError!T {
+            if not self.live { return Err(RecvError.Closed) }
+            self.inbox.recv_shared()
+        }
 
         /// The next value if one is waiting (`Empty` otherwise).
-        pub fn try_recv(self: &mut Self) RecvError!T { self.inbox.ch.take_now() }
+        pub fn try_recv(self: &mut Self) RecvError!T {
+            if not self.live { return Err(RecvError.Closed) }
+            self.inbox.ch.take_now()
+        }
 
         /// Gives the receiving end up.
         pub fn close(self: Self) void {
-            let Self { inbox: _ } = self
+            let Self { inbox: _, live: _ } = self
         }
     }
 }
@@ -1681,6 +1697,7 @@ pub fn select(
     comptime T: type,
     rx: &mut InboxReceiver(T),
 ) IoError!Selected(T) {
+    if not rx.live { return Ok(Selected(T).Closed) }
     let inbox = rx.inbox
     if take_selected(T, inbox) is Some(got) {
         return Ok(got)
@@ -1918,8 +1935,7 @@ fn inbox_sum(clock: &time.Clock) !u32 {
     defer ib.deinit()
     let s = Scheduler.init(heap.page(), clock)?
     defer s.close()
-    let tx = ib.sender()
-    let rx = ib.receiver() ?? return Err(testing.fail("no receiver"))
+    let (tx, rx) = ib.split()
     let r = s.spawn(65536, fn |rx| () u32 {
         var x = rx
         var sum: u32 = 0
@@ -1951,6 +1967,19 @@ fn inbox_sum(clock: &time.Clock) !u32 {
         },
     }
     Ok(sum)
+}
+
+test "a second split gets a closed receiving end" {
+    var ib = Inbox(u32).init(heap.page(), 2)?
+    defer ib.deinit()
+    let (tx, var rx) = ib.split()
+    let (_, var again) = ib.split()
+    let sent = tx.try_send(7) is Ok(_)
+    let closed = again.try_recv() is Err(RecvError.Closed) and again.recv() is Err(RecvError.Closed)
+    again.close()
+    let got = rx.try_recv() is Ok(7)
+    rx.close()
+    testing.expect(sent and closed and got)?
 }
 
 test "an inbox wakes its fiber" {
