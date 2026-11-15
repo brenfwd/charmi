@@ -322,6 +322,16 @@ class ChecklistMergeTests(unittest.TestCase):
             self.assertEqual(git("merge", "-q", "one").returncode, 0)
             with open(plan, encoding="utf-8") as f:
                 self.assertEqual(f.read(), "- [x] a\n- [x] b\n- [ ] c\n")
+            git("checkout", "-qb", "four", "HEAD~2")  # base again: two lanes appending their own sections at the end
+            write([*items, "#### four", "- [ ] d"])
+            git("commit", "-qam", "four")
+            git("checkout", "-qb", "five", "HEAD~1")
+            write([*items, "#### five", "- [ ] e"])
+            git("commit", "-qam", "five")
+            self.assertEqual(git("merge", "-q", "four").returncode, 0)
+            with open(plan, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "".join(line + "\n" for line in
+                                                   [*items, "#### five", "- [ ] e", "#### four", "- [ ] d"]))
             git("checkout", "-qb", "three", "HEAD~2")  # base again: changing a line "one" changed still conflicts
             write(["- [x] a (other note)", *items[1:]])
             git("commit", "-qam", "three")
