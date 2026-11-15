@@ -524,10 +524,9 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 
 ## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
 
-- **`io.Writer.println` / `print` (phase B of lane `method-macros-b`, S, after the seed refresh on its master
-  commit):** the compiler side (interface method macros, D-3062) landed in phase A; the seed rejects an interface's
-  `comptime self` (C005), so std waits.  Then `uv run python tools/codemods/method_macros_println.py --all --write`
-  over examples, tests and std (138 / 1,694 / 82 sites; charmc 0), replacing `Writer.print(self, s)` by the macro.
+- **by-example on `out.println`** (after D-3062 phase B, lane `phaseb-io-macros`, S): `docs/by-example/*.charmi`
+  and their `.md` pages still teach `io.println(&mut out, ..)` (about 225 sites each); run
+  `tools/codemods/method_macros_println.py --all --write docs/by-example`, then `./x regen` for the pages.
 - **Completion of interface method macros** (D-3062): `s.` on a value offers its own methods only; the LSP index
   has no satisfaction relation, so `s.println` from `io.Writer` is not offered (M: an index of interface macros and a
   structural check in `member_items`).
