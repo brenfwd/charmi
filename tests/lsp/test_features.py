@@ -993,6 +993,23 @@ class ReflectionFeatureTest(unittest.TestCase):
         finally:
             self.c.change(self.uri, 3, [{"text": REFLECT}])
 
+    def test_completion_of_type_kind_variants(self):
+        # `T.kind_of == .` and `TypeKind.` list the kinds (D-3017).
+        text = REFLECT.replace("    let s = Point.size\n", "    let s = Point.size\n    let a = Point.kind_of == .\n"
+                                                           "    let b = Point.kind_of != TypeKind.\n")
+        try:
+            self.c.change(self.uri, 2, [{"text": text}])
+            for needle in ("kind_of == .\n", "TypeKind.\n"):
+                items = self.completion(text, needle, len(needle) - 1)
+                labels = [i["label"] for i in items]
+                self.assertIn("Struct", labels)
+                self.assertIn("Enum", labels)
+                self.assertIn("Int", labels)
+                self.assertEqual(len(labels), 23)
+                self.assertEqual(items[0]["detail"], "TypeKind.Bool")
+        finally:
+            self.c.change(self.uri, 3, [{"text": REFLECT}])
+
     def test_completion_after_at_offers_the_new_builtins(self):
         line, ch = find(REFLECT, "This()", 0, 0)
         r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
