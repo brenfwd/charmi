@@ -56,7 +56,7 @@ Phase 11 (`11a`..`11ab`) closed the `11a` combined ranking below.  Re-ranked ope
 3. **Loop-invariant & container flow facts (`#6` / `11n` follow-ups):** join `min(a.len, b.len)` bounds across `if/else` in `for i in 0..limit`, allow direct `for x in list` iteration without `.as_slice()`, and widen list-fact retention across non-mutating helpers.
 4. **Tail-result error lifting & reflective builder (`11f` / `#5` / `11q` / `11u` leftovers):** lift `E2!T` at a function's tail (`Ok(x?)`), allow `@from` constructor mismatches / `CE.W` discard warnings, add a reflective enum/struct variant builder (`meta.build` for variants + partial linear error cleanup, `D-1807`), and move std `@compile_error` primary spans to user call sites (`D-1807`, `9a`, `D-1827`).
 5. **Codebase migration & port-artifact cleanup (no language work needed):** migrate remaining `charmc/src` `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`, replace remaining `214` `internal` / `105` `oom(` / `132` `.Variant => "Variant"` arms, replace `examples/minecraft`'s `15` manual `unlock`s with `with_lock`, and reduce `charmc`'s `731` `heap.page()` sites (`D-1793`).
-6. **Other open language/std follow-ups:** `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`).
+6. **Other open language/std follow-ups:** `mem.dispose(T, x)` on `?T` (`D-1776`), user `linear struct` `Sync` design (`11t` review), and C-compatible `@repr` on enums (`#15b`: done, D-3093).
 
 #### Closed Phase 11 items (2026-11-08 .. 2026-11-14)
 
@@ -138,16 +138,13 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
 ### Distinct numeric types and units of measure (user, 2026-11-07; design answers below, not yet scheduled)
 
 **`distinct` landed in phase 11k (D-1700..D-1705); open friction from its reviews (2026-11-11):**
-- `std.mem.zero_is_valid(T)` is true for every integer kind, so a `distinct(.niche = 0)` type counts as
-  zero-valid (std-internal: `Box.new_zeroed` is `pub(package)`).  `T.niche` exists (D-2840); phase B (lane
-  lang-misc, DN4-B): `return T.niche != Some(0)` in the integer branch, std/mem.charmi:609.  The range analysis
-  ignores niches (a precision loss, not a hole).  (D-1715)
-- `fuzz` of a niche distinct type can generate the niche (`fuzz "x" (a: distinct(.niche = 255) u8)` fails with
-  a = 255): std/testing.charmi `fuzz_int` truncates raw bits to `T`.  Phase B with DN4-B (lane lang-misc): skip
-  `T.niche` there (`T.try_from(x) ?? T.MAX`, typed since D-2842).  (lane reflect review)
+- The range analysis ignores niches (a precision loss, not a hole; D-1715).  `zero_is_valid` and `fuzz` of a niche
+  type: done (D-3092).
 - `?comptime_int` (lane reflect, D-2840): `==` is T007 and `x is Some(5)` is T001 "expected `comptime_int`, found an
   integer pattern" (sema/pattern.charmi `int_pattern` has no `ComptimeInt` arm); comptime_int is comparable, so its
   option should be too.  Repro: `const A: ?comptime_int = Some(5)` then `comptime if A is Some(5) { .. }`.
+- `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
+  it to the base automatically, so it waits for them.
 - `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
   needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
 
@@ -187,9 +184,8 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
 Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix the gap and the test starts passing (remove the marker).
-- Aggregate constants emitted as 3 globals; the printed name
-  of an instance's error set (`parse(T = u8).Error { Bad }`, charmi0 `parse(u8).Error`; cosmetic, the display rule of
-  D-124 holds).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
+- Aggregate constants emitted as 3 globals (lane lang-misc-2).  The printed name of an instance's error set: done
+  (D-3091).  Fixed by the bugfix lane (2026-11-11): P001 help for macro-made code, the cycle span, the T004 member
   note; the concurrent `git init` of a package mirror (`fs.File.lock`, D-1962); an entry file in a later source root;
   the `--c-malloc=charmi` collision help; `build --emit-obj` of a static manifest without its LLVM-libc.  Not
   charmc's: the dependency entry-point notes (charmc prints them; the test shim reads no `note:` lines).
