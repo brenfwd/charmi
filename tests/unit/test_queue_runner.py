@@ -230,6 +230,19 @@ class QueueTest(unittest.TestCase):
         self.add("a")
         self.assertEqual([qr.gate_tier(self.worktree, e)[:4] for e in qr.pending()], ["seed", "full"])
 
+    def test_a_lane_in_the_batch_being_gated_cannot_be_removed(self):
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        qr.set_gating(qr.pending())
+        out = io.StringIO()
+        with mock.patch.object(qr, "runner_alive", lambda: True), contextlib.redirect_stderr(out):
+            self.assertEqual(qr.main(["rm", "a"]), 1)
+        self.assertIn("in the batch being gated", out.getvalue())
+        entry = qr.pending()[0]
+        os.remove(entry.path)  # removed by hand anyway: the landing is still recorded
+        entry.move("landed", commit="abc")
+        self.assertEqual(self.lanes("landed"), ["a"])
+
     def test_nofix_ends_the_wait_once(self):
         self.assertFalse(qr.take_nofix())
         with contextlib.redirect_stdout(io.StringIO()):

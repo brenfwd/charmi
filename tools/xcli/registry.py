@@ -35,7 +35,7 @@ COMMANDS = (
             needs_slice=True, aliases=("devbuild",)),
     Command("fmt", "fmt [--check] [paths...]", "Format Charmi trees (or check formatting with --check)", INNER, "build",
             needs_slice=True),
-    Command("test", "test [targets...]", "Run targeted unittest modules, run_tests.py (-k ...), or quick tier", INNER,
+    Command("test", "test [targets...]", "Run any mix of std modules, charmc/*.charmi files, unittest modules, -k/corpus names (one summary), or quick tier", INNER,
             "build",
             needs_slice=True),
     Command("preflight", "preflight [args...]", "10s fail-fast check: scratch/*, lint, fmt --check, and $STAGE1 check", INNER,

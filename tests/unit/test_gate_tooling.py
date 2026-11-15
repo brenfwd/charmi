@@ -202,7 +202,10 @@ class XTestArgsTests(unittest.TestCase):
 
     def test_corpus_filters_still_go_to_run_tests(self) -> None:
         self.assertEqual(self.route("-k", "foo"), "run_tests -k foo")
-        self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"), "run_tests tests.unit.test_x run/hello.charmi")
+
+    def test_mixed_targets_split_per_runner(self) -> None:
+        self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"),
+                         "unittest tests.unit.test_x\nrun_tests run/hello.charmi")
 
     def test_bare_module_names_resolve_to_their_package(self) -> None:
         self.assertEqual(self.route("test_xcli_nav", "test_remote_cache"),
@@ -270,6 +273,28 @@ class ScopeHelperTests(unittest.TestCase):
                 text = f.read()
             self.assertNotIn("--slice=charmi.slice", text, rel)
             self.assertIn("charmi_scope", text, rel)
+
+
+class CachedCompilerTests(unittest.TestCase):
+    """build/dev/charmc counts as this tree's compiler only while no charmc/src file is newer than it."""
+
+    def test_a_dev_compiler_older_than_the_sources_is_not_current(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "build", "dev"))
+            os.makedirs(os.path.join(root, "charmc", "src"))
+            dev = os.path.join(root, "build", "dev", "charmc")
+            source = os.path.join(root, "charmc", "src", "fmt.charmi")
+            for path in (dev, source):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\n")
+            os.chmod(dev, 0o755)
+            os.utime(dev, (1000, 1000))
+            os.utime(source, (2000, 2000))
+            env = {"CHARMC": "", "CHARMI_WASM_HEAD": os.path.join(root, "none"), "HOME": root}
+            with mock.patch.dict(os.environ, env):
+                self.assertNotEqual(preflight.find_cached_compiler(root), (dev, True))
+                os.utime(dev, (3000, 3000))
+                self.assertEqual(preflight.find_cached_compiler(root), (dev, True))
 
 
 class PreflightSkipTests(unittest.TestCase):

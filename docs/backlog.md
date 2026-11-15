@@ -6,8 +6,6 @@ Triaged 2026-11-14: every entry below has an id, size, model and lane in docs/ch
 removes the entries it closes.
 
 
-- user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
-
 - 6i review #8 (minor), two fibers waiting on one descriptor through `fiber.wait_readable(S, &src)`: on Linux the second gets an `IoError` at once (epoll `EEXIST`), on macOS kqueue replaces the first registration so the first waiter is never woken; documented on the functions (D-400), but a uniform refusal (e.g. the scheduler tracking a waiter per descriptor, or `EV_ADD` checked against an existing registration) would remove the macOS hang. Repro: tests/backlog/6i_two_waiters_one_fd.charmi (prints `a 1 b 3` on Linux).
 - 6.1c (write-up, D-415), a fiber cannot wait on its socket and an `Inbox` (or two sources) at once, so every connection fiber in play wakes every 50 ms to drain its queue (the tick thread's packets wait up to 50 ms; an idle server of 50 players does 1,000 wakeups a second).  Repro: mc.net.server `play_loop` (`poll_packet`, then `drain`).
 - 6.1c (write-up, D-402, D-414; D-2910), 16 never-taken fallbacks remain of 47 (lane minecraft converted the ones range analysis proves to `xs[a..b]` / `xs[i]`, and derived the move deltas from `i16.try_from`): loop-carried bounds (`trim`'s `a <= b` after two `while` loops, a count `n <= props.len` after a filling loop, `nlen` from another function) and NBT node offsets the parser checked; each needs a range fact kept across a loop or stored in a struct.  Repro: `git grep -nE '\.get\([^)]*\) \?\? &|\.slice\([^)]*\) \?\? (""|[a-z_.]+\b)' -- examples/minecraft`.
@@ -16,7 +14,6 @@ removes the entries it closes.
 - 7f (D-505), RELRO is made read-only by the generated `main`, after LLVM-libc's start-up has run the `.init_array` callbacks; the self-relocation entry could protect it before them (it would need a raw `mprotect` as machine code, like its failure path).  Nothing in Charmi registers an init-array callback today.
 - 7f (D-501), the AArch64 static-PIE's ASLR has only been seen under qemu-user, which picks the load address itself; check it on a real AArch64 Linux kernel (`tests/run/static_pie_aslr.charmi addr`, twice).
 - 7g (D-509) / 7h (D-521), the Gpa (the correctness allocator, and C's under `--c-malloc=charmi`) gives a 64-byte header to every block (a 16-byte block takes a 128-byte stride); empty slabs go back to the OS since D-2901, but a slab with one live block stays.
-- 7g (D-508), dynamic builds keep the platform's `malloc` (`--c-malloc=charmi` is D014 there): replacing glibc's `malloc` from the executable (glibc manual, "Replacing malloc") would also serve `ld.so`, every shared library and `dlopen`'d code, needs `__libc_memalign`-style behaviour and fork handling, and cannot be tested against the host's glibc versions.
 - 7f (D-503), a static-PIE that links libcrypto carries about 23,300 `RELATIVE` relocations (RELA: 24 bytes each, about 560 KB of the 6.5 MB executable); `-z pack-relative-relocs` (RELR, which the entry already applies) would shrink them to a few KB, but `zig cc` (the AArch64 linker) filters that flag out: decide once both linkers can take it.
 - 7d (D-456), LLVM-libc's `getaddrinfo` (tools/llvm-libc-patches 0013) has no DNS over TCP after a truncated answer, no EDNS0 and no RFC 6724 ordering, and ignores `AI_ADDRCONFIG`: a static build keeps the addresses that fit in 512 bytes, in the order found.  Repro: a name with more than 16 addresses, or a server that sets TC.
 - 7d (D-456), submit tools/llvm-libc-patches upstream (all unsubmitted): each needs LLVM-libc unit tests under `libc/test/src/`, and 0008 (`sinh`/`cosh`/`tanh`) correctly rounded results; drop each patch once a pinned release has it.
@@ -126,7 +123,8 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
   driver.charmi (15), fmt.charmi (9), macros.charmi (8), lsp (6): each moves an owned arena (Diagnostics, Ast,
   TokenArena, Resolve) into a struct that owns it for the phase and takes it back, because a struct cannot hold a `&mut`
   to a caller's value across calls (no struct-lifetime borrows, D-086).  sema.run's repeated list moves went to two
-  generic helpers (`move_list`, `put`).  A view struct with `&mut` fields would remove the rest; blocked by D-086.
+  generic helpers (`move_list`, `put`).  A view struct with `&mut` fields would remove the rest; its `init` may now borrow
+  several arenas (decisions view-many-params); the charmc migration is lane `checker-view` (L, after a seed refresh).
 
 ### macOS, unverified without a Mac (D-514..D-518, 2026-11-07)
 - Rerun tools/target_smoke.sh on the Mac (scratch/macos-recheck.md) and record it under D-386: the case-exact lookup,
@@ -152,8 +150,6 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
   option should be too.  Repro: `const A: ?comptime_int = Some(5)` then `comptime if A is Some(5) { .. }`.
 - `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
   needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
-- `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
-  it to the base automatically, so it waits for them.
 
 Motivation: safety-critical use (unit confusion, e.g. the Mars Climate Orbiter's lbf*s vs N*s).  Charmi has no
 general operator overloading, so units are a compiler-known type (like `Range(T, lo, hi)`) whose dimensions are
@@ -184,8 +180,9 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
   (`unit.base("..")`, `unit.derived(..)`) or a later package.
 - Both slices follow CLAUDE.md's "Language features must be ergonomic" gate (before/after on real code,
   common case first, readable diagnostics, comparison with F#/Boost.Units/mp-units/uom, an ergonomics reviewer).
-- Still to design: diagnostics that print `m/s^2`-style units (the main usability risk; Rust's `uom` is the
-  cautionary example), generic code over a comptime unit parameter, `sr` and Hz vs rad/s, formatter/LSP support.
+- Designed in lane units (D-3020..D-3025): slice 1 (units as products of `distinct(.additive)` types, `d / d` gives
+  the base, diagnostics print `Meters/Seconds^2`) landed there; slice 2 (lane units-2: `f64 in m`, conversions,
+  `std.units`, generic units, angles / sr / Hz) is scoped in D-3025.
 - 8zb (decisions D-1373), a local binding silently shadows an import alias of the same name (`import sema.variants as tv` and a pattern `TypeValue(tv) => tv.value` in one function): moving code between charmc modules had to rename locals (`hty`, `tv`, `stmts`) or qualify calls. Consider a warning when a local binding shadows an import alias that the same function also uses, and allowing a module to name itself by its full path (`sema.static_paths.x` inside sema/static_paths is N001 today). Repro: any module with `import a.b as x` and `let x = ...` followed by `x.f()`.
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)
@@ -234,11 +231,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 * A `[` in a glob is C004 (no character classes; D-2820), so a literal `[id].html` name cannot be matched.
 ### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
 
-- **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
-  before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
-  closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
-  result standing for `_`.  The same lets `sort_by_key(fn (e) { e.id })` leave out `K` (`comptime K: type, comptime F:
-  fn(&T) K`: `K` from the closure's result; D-3289, `K` is written today).
+- **`impl fn` follow-ups** (D-3030 reviews, 2026-11-15).  (1) A stateful returned closure (a counter factory) cannot
+  be written: a by-value capture is read-only (T005, whose help suggests `&mut`) and `&mut` of a local is B004 once
+  returned; a mutable by-value capture (`fn |var c| () { c += 1; c }`, the closure then called through a `var`) is
+  lane `closure-var-capture` (M: capture field mutability, call through `&mut self`, linearity).  (2) A fallible
+  closure-returning function: `!impl fn(..) R` / `E!impl fn(..) R` is S001 today (the error union's payload would be the
+  body's `Ok(..)` payload type); lane `closure-return-errunion` (S).  (3) `impl fn` written as a parameter type is
+  S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).
+
+- **A closure bound's result taken from the closure**: done in charmc (D-3031, `comptime F: fn(&mut T) _`); phase B
+  after the next seed moves `fiber.with_lock`, `Mutex.with` and `List.sort_by_key` to it and drops the written types
+  at their callers (D-3031 lists the sites).
 
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
@@ -371,55 +374,23 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### std.wire follow-ups (phase 11q unit 3, 2026-11-11; D-1766 "Reviews"; owner: 11q unit 4 unless noted)
 - Linear fields in wire messages are a compile error until `build` releases the fields it built when a later one
   fails (the entry above); then lift the check (std/wire.charmi `linear_message`).
-- Done in unit 4 (D-1767): length-delimited sub-messages (`.Sub`, `out.mark()` / `out.prefix_from`), a per-field
-  varint byte cap (`max_bytes`).  Bit fields (`@wire.bits(n)`) and conditional fields (`@wire.present_if`) are done
-  (lane std-wire, D-2780).  Open from that lane's reviews: `present_if` reads only a flag of the same struct (MQTT's
-  `qos` is in the outer fixed header); encode drops a `Some` whose flag is clear silently and `Missing` does not name
-  the flag; `OutOfRange` could print the range (-8..7); `VarIntTooLong` does not say its cap; a `.Sub` `TooLong` from
-  `prefix_from` has no unit; an uncaught `wire.Error` out of `main` prints only the variant (not `format`).
-- Done: `wire.Seq(proto, T, max)` (D-2822) decodes a `[]T` without allocating; Minecraft's Known Packs use it, and no
-  `decode_alloc` is added (D-3314).  Annotations on enum variants (D-3311); std.json / std.cli variant renames use
-  them in phase B (after the next seed).
-- From the unit 4 ergonomics review (D-1767 "Reviews"; `max_bytes` on prefixes done, D-2780): `invalid(offset, value)` takes only a number (a reason
-  string would put a reference in `Error`, D-1766: a static-string table index would do); custom codecs repeat
-  `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
-  prefixes (only `.Sub` and varint fields have it); conditional fields block a declarative MQTT PUBLISH.
-- From the Minecraft migration (unit 5, D-1768; owner: a std.wire follow-up unit unless noted):
-  * Done (lane fielddefaults-b, D-3265): `Protocol.unit` (default `.Bytes`); Minecraft sets `unit: .Utf16` once.
-  * `dispatch_skipping(.., &E.SKIP)` (D-2780) removed `codec.dispatch`'s loop; the server's `read_login` still loops
-    (it reads frames, not packets), and `skip = (..)` on the enum waits for the item below.
-  * Done (D-3312): an inferred error set takes `wire.Error` through `ProtoError`'s `@from Wire(..)`; the one-error-type
-    test helpers are gone.
-  * `Error.name()` exists (D-2780), but `types.wire_name` stays: it maps to the protocol's own names, which
-    tests/minecraft/test_fuzz.py pins ("OutOfRange").
-  * Done: Known Packs decode into `wire.Seq` (D-3314).
+- Done (D-1767, D-2780, D-3300, D-3301, D-3310..D-3314, D-3265; closed by lane std-wire-4): `.Sub` and `max_bytes` on
+  every prefix; `@wire.bits(n)`, `@wire.present_if` (also `"header.qos"`), its encode check and messages; the
+  `OutOfRange` range, `VarIntTooLong` cap, `.Sub` unit; `invalid_because`; `wire_read` / `wire_write` without `cx`;
+  `Protocol.unit`; `dispatch_skipping` with `@wire.skip([..])` on the enum (bare list, phase B of D-3310 done);
+  `Error.name()`, `TooDeep`; `In.line` / `In.decimal` / `In.peek`, `Prefix.Decimal`, `Ok()` tail; `wire.Seq`; variant
+  annotations; `@from` lifting in inferred error sets; codec state as `Out.remember` / `Out.recall` (DNS compression);
+  delimiter, HTTP and WebSocket framing in std.pipe; `pipe.Error.StreamEnd`; std/base64.charmi.
+- Kept by design: `types.wire_name` in Minecraft maps to the protocol's own names (tests/minecraft/test_fuzz.py pins
+  "OutOfRange"); examples/websocket `Frame` stays a custom codec (a 7-bit length selecting three extended forms is not a
+  nonzero `present_if`); path-dependency module names `DEP.<path>` (D-3300; phase 12 module graph).
+- Open: masking as a pipe frame layer (the WebSocket codec unmasks into the message once; a layer adds a pass, trigger: a
+  second masked protocol); std.json / std.cli variant renames through `v.annotation(..)` (D-3311's phase B, owner
+  std.json; not the D-3310 phase B done here).
 - From the D-3310..D-3312 ergonomics review (owner: a comptime-meta lane): an unknown member of a reflection row
   (`v.index`) is N003 without a help listing the row's members; branching on an annotation needs
   `comptime { match v.annotation(A) { Some(a) => a.name ?? v.name, None => v.name } }` (a `comptime if .. is Some(a)`
   that binds, or an option chain, would shorten the common renamer).
-- Done: list-valued annotation fields take a bare `[..]` (D-3310); `@wire.skip(..)` on the dispatch enum is std's
-  (lane std-wire-2), which writes the bare form after the next seed.
-
-- From the RESP2 review (lane 11q-c, D-2210; a text protocol with decimal lengths): every type needed a custom codec.  Wanted:
-  `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
-  all need them: done, `In.line` / `In.decimal` / `In.peek`, with `negative` / `truncated` / `too_deep` and
-  `Error.TooDeep`, D-2780).  Open: a custom `wire_encode` must end in a bare `out.raw(..)` (an `Ok()` tail gives T001);
-  a `Protocol.prefix = .Decimal` text length (`Protocol.unit` is done); a `Ctx` user value for codec state (DNS compression on encode).
-
-- From the network demos (phase 11z, D-1850..D-1853; owner: a std.wire / std.pipe follow-up unit):
-  * Bit fields: done (`@wire.bits`, D-2780; examples/dns `Flags` migrated).  examples/websocket `Frame` stays a custom
-    codec: its 7-bit length selects one of three extended-length forms, which `present_if` (nonzero) cannot express.
-  * ~~Custom codec state~~ done in std-wire-3 (D-3301): `Out.remember` / `Out.recall`; DNS name compression is inside
-    `Name.wire_encode`, the `Compressor` is gone.
-  * ~~Delimiter / line framing~~ done: `pipe.Delimited` / `pipe.Lines` existed; examples/http now runs on `pipe.Http`
-    (head, `Content-Length` and chunked bodies cut by std.pipe, D-3301); `parse_chunked` and the hand-made buffer are gone.
-  * ~~A framer interface for std.pipe~~ done: examples/websocket cuts frames with `pipe.WebSocket` and switches from
-    HTTP with `upgrade_to` (D-3301).  Masking as a frame layer is not done: the frame codec still unmasks into the message.
-  * `std.wire.Error.Truncated` and `std.pipe.Error.Truncated` share a variant name, so a function meeting both cannot use an
-    inferred `!T` (T030): each demo declares an enum with `@from`.  Renaming one (`pipe.Error.StreamEnd`) would remove it.
-  * std has no base64 (examples/websocket/src/ws/base64.charmi: encode only).
-  * A path dependency's modules are `DEP.<file path under its src>`: examples/websocket imports the HTTP demo's
-    `src/http/parse.charmi` as `http.http.parse`.
 
 ### std.pipe follow-ups (phase 11y unit 1, 2026-11-11; D-1845 "Reviews"; owner: 11y units 2-6 as noted)
 - ~~`Reject` with the expected value; stream offsets in framer errors~~ done in unit 2b (D-1848: `Reject.Mismatch`,
@@ -495,8 +466,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   `build` keys of one compile).
 - **`cache verify` of `run` / `test` commands** (only `build` and `check` are recorded: a rebuild must not run the
   program) and of hits whose local entry was evicted (skipped today, not refetched).
-- **A `file://` remote keeps a `.tmp-*` file after a crash** (needs a sweep on upload); a crashed command's journal
-  in `<cache>/remote-pending/` is never read by another command (needs a pid-alive check).
+- (RC3, D-3100: the `.tmp-*` sweep and the dead-journal adoption landed.)
 ### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 
 - **watch on macOS: the program of a cancelled `run`.**  watch.stop finds the child's descendants in Linux's
@@ -551,3 +521,16 @@ package (and kept across requests), so references cost one package analysis, not
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
+
+## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
+
+- **Interface method macros** (lane `method-macros-b`, M): a method macro as a default method of `io.Writer`, so
+  `w.println("x = {}", x)` / `w.print(..)` work on `List(u8)`, `dyn Writer` and user writers; then a codemod of
+  the 553 `io.println(&mut x, ..)` and the `fmt(..).write_to(w)` sites.
+- **A fixed `Ast` parameter given a plain expression** (`l.expect_eq(1)` for `comptime want: Ast(.Expr)`) is a bare
+  T001 `expected Ast(.Expr), found integer constant`; add a help `pass code as a brace argument: expect_eq({ 1 })`
+  (S; the coercion of a code argument in `calls.check_args`).
+- **`out.println(\\multi {}` / `\\line)`**: a multi-line `\\` string is not taken for a format (`io.line_call` tests
+  the first character for `"`); read the literal's kind through `as_lit()` once `meta` exposes it (S).
+- **Default arguments** (lane `default-args`, M): D-3061's design (parser `Param.default`, `check_args` filling the
+  suffix from the field-default evaluator, formatter, signature help, by-example 04-functions).

@@ -11,7 +11,9 @@ const UserId = distinct u32  // a new type: not interchangeable with u32
 const Meters = distinct(.additive) f64  // adds `+`, `-` and scaling by f64
 const Seconds = distinct(.additive) f64
 
-fn speed(d: Meters, t: Seconds) f64 { d.raw() / t.raw() }
+const Speed = Meters / Seconds  // a unit of measure: the product of two units
+
+fn speed(d: Meters, t: Seconds) Speed { d / t }
 
 fn total(legs: []Meters) Meters {
     var s: Meters = 0.0
@@ -32,7 +34,9 @@ pub fn main(env: Env) !void {
     if names.get(&id) is Some(name) { io.println(&mut out, "user {}: {}", id.raw(), *name)? }
 
     let d = total(&[Meters.from(100.0), Meters.from(50.0)]) * 2.0
-    io.println(&mut out, "distance {} m, speed {} m/s", d.raw(), speed(d, Seconds.from(60.0)))?
+    let v = speed(d, Seconds.from(60.0))
+    let back: Meters = v * Seconds.from(60.0)  // Meters/Seconds * Seconds is Meters
+    io.println(&mut out, "distance {} m, speed {} m/s, ratio {}", d.raw(), v.raw(), back / d)?
     // `speed(Seconds.from(1.0), d)` would not compile: the units are swapped.
     Ok()
 }
@@ -42,11 +46,17 @@ pub fn main(env: Env) !void {
 $ charmi run 15-distinct-types-and-units.charmi
 ids equal: false, raw 8
 user 7: ada
-distance 300.0 m, speed 5.0 m/s
+distance 300.0 m, speed 5.0 m/s, ratio 1.0
 ```
 
 - A plain `distinct u32` has comparison and hashing only, so it works as a `Map` key.
-- `distinct(.additive) f64` also has `+`, `-` and scaling by the base type: units of measure.
+- `distinct(.additive) f64` also has `+`, `-` and scaling by the base type, and is a unit of measure: `*` and `/`
+  of two units give the product (`Meters / Seconds`), which you can also write as a type. Units that cancel give
+  the base: `back / d` is a plain `f64`. A wrong formula names both units and the factor between them: "expected
+  `Meters/Seconds^2`, found `Meters/Seconds`", help "`Meters/Seconds` is `Meters/Seconds^2` times `Seconds`: check
+  the formula". Messages print a product by its factors, in the order the units are declared, not by an alias
+  (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types: no new syntax
+  beyond `*` and `/` in a type, and no conversions between units yet.
 - `distinct(.all) i64` has every operator.
 - `UserId.from(x)` goes in, `id.raw()` goes out. A literal coerces directly.
 - `distinct(.niche = u32.MAX) u32` makes `?UserId` four bytes (spec section on typed ids). `UserId.MAX` is then the
