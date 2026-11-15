@@ -13,7 +13,7 @@ description: >-
 | Check one file | `./x check FILE.charmi [...]` | ~1 s (sema files ~10 s) | language server; **file-local**: it does not see other files' edits. Exit 3 = no answer in time, not checked |
 | Check the compiler | `./x q check` | ~10 s | no link; once per batch of edits, and before committing |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
-| Run tests | `./x q test test_x` / `tests.unit.test_x -k name` / `-k NAME` | varies | a module name, a module with a unittest filter, or a corpus filter; uses `build/dev/charmc` when built |
+| Run tests | `./x q test test_x` / `tests.unit.test_x -k name` / `-k NAME` | varies | a module name, a module with a unittest filter, or a corpus filter; any mix of kinds in one call (std modules, `charmc/src/X.charmi`, unittest modules, `-k`) runs per kind with one summary line; uses `build/dev/charmc` when built |
 | One file's `test` blocks | `./x q test std.NAME` or `std/NAME.charmi`; `./x q test charmc/src/NAME.charmi` | s; ~1 min | the charmc form links LLVM for you (a hand-run `charmc test` cannot) |
 | Try a small program | `./x try [run\|check\|test] <<'EOF' ... EOF` (or FILE) | seconds | 60 s limit, output capped; flags after `--` |
 | Cross-lane lint | `./x lint` | ~2 s | codes table, check keys, corpus lint, CLI flags; one FAIL line per check naming the fix; `./x preflight` runs it too |
