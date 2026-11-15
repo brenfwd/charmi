@@ -382,8 +382,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   "OutOfRange"); examples/websocket `Frame` stays a custom codec (a 7-bit length selecting three extended forms is not a
   nonzero `present_if`); path-dependency module names `DEP.<path>` (D-3300; phase 12 module graph).
 - Open: masking as a pipe frame layer (the WebSocket codec unmasks into the message once; a layer adds a pass, trigger: a
-  second masked protocol); std.json / std.cli variant renames through `v.annotation(..)` (phase B of D-3311, owner
-  std.json).
+  second masked protocol); std.json / std.cli variant renames through `v.annotation(..)` (D-3311's phase B, owner
+  std.json; not the D-3310 phase B done here).
 - From the D-3310..D-3312 ergonomics review (owner: a comptime-meta lane): an unknown member of a reflection row
   (`v.index`) is N003 without a help listing the row's members; branching on an annotation needs
   `comptime { match v.annotation(A) { Some(a) => a.name ?? v.name, None => v.name } }` (a `comptime if .. is Some(a)`
