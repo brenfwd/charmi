@@ -487,6 +487,14 @@ pub const Index = linear struct {
     }
 }
 
+/// The def `d` stands for: an import's target, any other def itself.
+pub fn follow(ix: &Index, d: u32) u32 {
+    match ix.def(d) {
+        Some(x) => if x.kind == K_IMPORT and x.target != NONE { x.target } else { d },
+        None => d,
+    }
+}
+
 fn key_of(start: u32, end: u32) u64 { ((start as u64) << 32) | (end as u64) }
 
 fn own(ix: &Index, s: Span) bool { s.file == ix.file and s.expansion == NONE }
@@ -2472,6 +2480,7 @@ fn walk_anon_type(
     }
     for v in an.res.ast.list(variants) {
         if an.res.ast.get(v) is Some(vnode) and &vnode.kind is Kind.VariantDecl(vd) {
+            walk_attrs(ix, an, vd.attrs)?  // annotations on a variant (D-3311)
             walk_expr(ix, an, opt(vd.payload))?
         }
     }
@@ -2753,6 +2762,7 @@ fn run_job(ix: &mut Index, an: &Analysis, j: Job) Abort!void {
         }
         for v in an.res.ast.list(variants) {
             if an.res.ast.get(v) is Some(vnode) and &vnode.kind is Kind.VariantDecl(vd) {
+                walk_attrs(ix, an, vd.attrs)?  // annotations on a variant (D-3311)
                 walk_expr(ix, an, opt(vd.payload))?
             }
         }
@@ -3445,6 +3455,15 @@ pub fn mark_linear(ix: &mut Index, ts: &mut types.Types) Abort!void {
 
 /// (def, constant value id) of the constant defs whose resolve symbol has
 /// a value (charmi0's `Def.const_value`, D-1468), for `mark_consts`.
+/// Each symbol's evaluated constant (`NONE` for a symbol that is not one), by symbol id: the associated `LEVEL` of a
+/// layer type is found through it (`declared_level`).
+pub fn const_values(scope: &resolve.Resolve, out: &mut List(u32)) Abort!void {
+    for s in scope.syms.as_slice() {
+        out.push(if s.kind is resolve.SymKind.Const(c) { c.value } else { NONE })?
+    }
+    Ok()
+}
+
 pub fn const_ids(ix: &Index, scope: &resolve.Resolve, out: &mut List(u64)) Abort!void {
     var i: u32 = 0
     for x in ix.defs.as_slice() {
@@ -3479,6 +3498,7 @@ pub fn mark_consts(
     ix: &mut Index,
     cids: []u64,
     p: &mut sema.run.Program,
+    const_of_sym: []u32,
     ds: &diagnostics.Diagnostics,
 ) Abort!void {
     var ty = List(u8).init(ix.pool.alloc)
@@ -3523,7 +3543,7 @@ pub fn mark_consts(
             let fl = ix.file
             var layers = List(u8).init(ix.pool.alloc)
             defer layers.deinit()
-            stack_layers_text(&p.ts, tv, &mut layers)?
+            stack_layers_text(p, const_of_sym, ds, tv, &mut layers)?
             push_tool(
                 ix,
                 TL_CONST_TYPE,
@@ -3664,8 +3684,42 @@ fn map_key_kind_note(ts: &types.Types, t: TypeId, out: &mut List(u8)) Abort!void
     Ok()
 }
 
-/// The level a std.pipe layer type sits at (D-1840): std's layers by name (the layer's own `LEVEL` constant is not
-/// evaluated in the index); a user layer or one this table does not know has none.  `Switch(T)` is its `T`'s.
+/// The level a layer type declares in its own `LEVEL` constant (D-2799), when the checker has evaluated it (a layer
+/// used in a `pipe.Stack` has): the variant's lower-case name (`Level.Framer` is "framer").
+fn declared_level(
+    p: &mut sema.run.Program,
+    const_of_sym: []u32,
+    ds: &diagnostics.Diagnostics,
+    layer: TypeId,
+    out: &mut List(u8),
+) Abort!bool {
+    let st = p.ts.struct_of(layer) ?? return Ok(false)
+    var sym: ?ids.SymId = None
+    for a in st.assoc.as_slice() {
+        if p.ts.text(a.name) == "LEVEL" { sym = Some(a.sym) }
+    }
+    let value = *(const_of_sym.get((sym ?? return Ok(false)).raw() as usize) ?? return Ok(false))
+    if value == NONE { return Ok(false) }
+    let cv = *(p.consts.get(value as usize) ?? return Ok(false))
+    let state.CtVal.V(w) = cv.value else { return Ok(false) }
+    var shown = List(u8).init(out.alloc)
+    defer shown.deinit()
+    p.display_value(ds, w, cv.ty, 2, &mut shown)?
+    // `Level.Framer` / `.Framer`: the name after the last dot.
+    var start: usize = 0
+    var i: usize = 0
+    for b in shown.as_slice() {
+        i = i +% 1
+        if b == 46 { start = i }
+    }
+    for b in shown.as_slice().slice(start, shown.len()) ?? return Ok(false) {
+        out.push(if b >= 65 and b <= 90 { b +% 32 } else { b })?
+    }
+    Ok(out.len() > 0)
+}
+
+/// The level a std.pipe layer type sits at (D-1840): std's layers by name when the layer's own `LEVEL` is not
+/// evaluated; a layer this table does not know has none.  `Switch(T)` is its `T`'s.
 fn pipe_level_of(layer: []u8) ?[]u8 {
     var name = layer
     let switched = "std.pipe.Switch("
@@ -3696,21 +3750,41 @@ fn pipe_level_of(layer: []u8) ?[]u8 {
 
 /// For a `std.pipe.Stack(L)` the layers of `L` in declaration order (the compiler checks they are in level order):
 /// `` `cipher`: bytes layer `std.pipe.Switch(Xor)`, `framing`: framer `..` ``.  Empty for any other type.
-fn stack_layers_text(ts: &types.Types, t: TypeId, out: &mut List(u8)) Abort!void {
+fn stack_layers_text(
+    p: &mut sema.run.Program,
+    const_of_sym: []u32,
+    ds: &diagnostics.Diagnostics,
+    t: TypeId,
+    out: &mut List(u8),
+) Abort!void {
     var name = out.new_like()
     defer name.deinit()
-    put_type(ts, t, &mut name)?
+    put_type(&p.ts, t, &mut name)?
     if not mem.starts_with(u8, name.as_slice(), "std.pipe.Stack(") { return Ok() }
-    let st = ts.struct_of(t) ?? return Ok()
+    let st = p.ts.struct_of(t) ?? return Ok()
     var layers: ?TypeId = None
     for f in st.fields.as_slice() {
-        if ts.text(f.name) == "reading" { layers = Some(f.ty) }
+        if p.ts.text(f.name) == "reading" { layers = Some(f.ty) }
     }
     let lt = layers ?? return Ok()
+    // The declared levels first (displaying a value needs `p` mutable), as one text with the end of each.
+    var tys = List(TypeId).init(out.alloc)
+    defer tys.deinit()
+    for f in (p.ts.struct_of(lt) ?? return Ok()).fields.as_slice() { tys.push(f.ty)? }
+    var declared = out.new_like()
+    defer declared.deinit()
+    var ends = List(usize).init(out.alloc)
+    defer ends.deinit()
+    for lty in tys.as_slice() {
+        let _ = declared_level(p, const_of_sym, ds, lty, &mut declared)?
+        ends.push(declared.len())?
+    }
+    let ts = &p.ts
     let ls = ts.struct_of(lt) ?? return Ok()
     var ty = out.new_like()
     defer ty.deinit()
     var k: usize = 0
+    var from: usize = 0
     for f in ls.fields.as_slice() {
         if k > 0 { add(out, ", ")? }
         ty.clear()
@@ -3718,7 +3792,15 @@ fn stack_layers_text(ts: &types.Types, t: TypeId, out: &mut List(u8)) Abort!void
         add(out, "`")?
         add(out, ts.text(f.name))?
         add(out, "`: ")?
-        match pipe_level_of(ty.as_slice()) {
+        let upto = *(ends.get(k) ?? return Ok())
+        let has_declared = upto > from
+        let level = if has_declared {
+            declared.as_slice().slice(from, upto)
+        } else {
+            pipe_level_of(ty.as_slice())
+        }
+        from = upto
+        match level {
             Some(lv) => {
                 add(out, lv)?
                 add(out, " layer ")?

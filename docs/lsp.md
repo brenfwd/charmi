@@ -559,9 +559,14 @@ handy way to poke the server by hand.
   (re-analyzed since its last edit) reuses it, and at most
   `maxReferenceFiles` (default 32) files are analyzed; the files over the
   bound are left out and a warning (`references: partial result: N files
-  that mention ...`) is logged.  With tracing on, every request logs
-  `references: \`name\`: F other package files, C mention it, A analyzed,
-  R reused, S skipped` (tests/lsp/test_references_bound.py counts these).
+  that mention ...`) is logged.  Each analyzed file's reference index is kept
+  across requests (LR1, D-2960..D-2962): a second request while the package is
+  unchanged analyzes nothing.  The kept indexes are dropped when a document is
+  opened, edited, saved or closed, on `workspace/didChangeWatchedFiles`, and
+  when a request finds any of the package's files (paths or texts) changed.
+  With tracing on, every request logs `references: \`name\`: F other package
+  files, C mention it, A analyzed, R reused, S skipped, K cached`
+  (tests/lsp/test_references_bound.py counts these).
 * Member completion and AST-level member resolution know the types of
   annotated bindings, struct literals and call results with declared return
   types; anything else needs sema's HIR (available whenever sema did not crash).

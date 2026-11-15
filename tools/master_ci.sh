@@ -42,7 +42,8 @@
 # the seed's commit compile HEAD differently (docs/bootstrap.md "The chain").
 #
 # The gate slots (gate.lock; gate-smoke.lock, which only smoke gates take besides gate.lock; a full gate holds both):
-# a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting -- and a bisect yields
+# a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting and the merge queue
+# is empty (queue_waiting) -- and a bisect yields
 # only to full gates (it goes ahead of waiting smoke gates; one run at a time, run.lock).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
@@ -88,11 +89,23 @@ blocking() {
         esac
     done
 }
+# queue_waiting: the merge queue (./x queue) has lanes pending.  Between two of its gates (a batch landed, or a red
+# batch is waiting for its fix) no gate.sh is running, and a run that took the slots then held every lane up for a
+# whole full tier (2026-11-14: 20+ minutes at load 90).  So a run also yields to a queue that is not empty, unless
+# the newest verdict is more than MASTER_CI_MAX_YIELD seconds old: master is never left unchecked for longer.
+MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-7200}
+queue_waiting() {
+    pending=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}/pending
+    [ -n "$(ls "$pending" 2>/dev/null)" ] || return 1
+    [ -f "$O/latest" ] || return 0
+    age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || echo 0) ))
+    [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]
+}
 # take_slots MODE: both gate slots, yielding as above.
 take_slots() {
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
     while :; do
-        if [ -z "$(blocking "$1")" ] && flock -n 9; then
+        if [ -z "$(blocking "$1")" ] && ! queue_waiting && flock -n 9; then
             if flock -n 6; then
                 # a lane that started waiting just now goes first
                 [ -z "$(blocking "$1")" ] && return 0

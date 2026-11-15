@@ -56,7 +56,9 @@ COMMANDS = (
     Command("gate", "gate [smoke|full|co]", "Run pre-merge gate (two 8G scopes: affected CI + bootstrap)", COORD, "coord"),
     Command("land", "land [auto|smoke|full]", "Gate and push to origin/master with optimistic rebase retry", COORD,
             "coord", aliases=("gatepush",)),
-    Command("queue", "queue [lanes...]", "Merge, gate, and auto-bisect a 1-4 lane micro-batch", COORD, "coord"),
+    Command("queue", "queue add LANE [--tests T] | list | run | rm",
+            "The merge queue: a done lane is added and lands in the next batch of up to 4 (bounced with the reason\n"
+            "if it conflicts or fails); `queue LANE...` gates one batch by hand", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
     Command("decision", "decision <new|assign>", "Manage conflict-free notes in docs/decisions/unassigned/", COORD,
@@ -109,6 +111,9 @@ COMMANDS = (
     Command("q", "q [-t SECS] <cmd...>",
             "Run an ./x subcommand (or `-- command`) with output in build/q/*.log;\n"
             "print only exit status, failure lines and the tail", NAV, "run"),
+    Command("wait", "wait FILE... [-k REGEX] | --pid PID | --master-ci [SHA]",
+            "Wake when a file has a matching line, a process has exited, or master-ci has a verdict\n"
+            "(inotify, no polling; exit 124 on a timeout); run it in the background", NAV, "wait"),
     Command("why", "why [LANE|LOGDIR]", "Why a gate failed: verdict, failed stages, distinct failure lines", NAV, "run"),
 )
 

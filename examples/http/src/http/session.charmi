@@ -12,6 +12,7 @@ import std.collections.List
 import std.io
 import std.io.IoError
 import std.mem
+import std.pipe
 
 pub const Request = struct {
     pub head: Head,
@@ -67,47 +68,58 @@ const Collect = struct {
     }
 }
 
+/// The framing of a connection's input: whole HTTP messages, cut by std.pipe (a head and its `Content-Length` body or
+/// chunks).  The largest message a session accepts is `Limits.buffered()`, at most `FRAME_MAX`.
+const FRAME_MAX: usize = 16 * 1048576
+
+const Link = pipe.Stack(
+    struct {
+        pub framing: pipe.Http(FRAME_MAX),
+    },
+)
+
 pub const Session = struct {
     lim: Limits,
     alloc: mem.Allocator,
-    inbuf: List(u8),
+    link: Link,
     out: List(u8),
     collect: Collect,
-    chunk: ChunkState,
-    /// Offset of the first unread byte of `inbuf` (consumed requests are dropped lazily, so each byte moves O(1) times).
-    start: usize,
-    /// Bytes copied when the input buffer was compacted (tests: linear in the input).
-    pub copied: usize,
     closed: bool,
     served: usize,
 
     pub fn init(alloc: mem.Allocator, lim: Limits) Session {
+        var link = Link.init(alloc)
+        link.limit_reads(lim.buffered())
         Session {
             lim: lim,
             alloc: alloc,
-            inbuf: List(u8).init(alloc),
+            link: link,
             out: List(u8).init(alloc),
             collect: Collect { list: List(u8).init(alloc) },
-            chunk: ChunkState.new(),
-            start: 0,
-            copied: 0,
             closed: false,
             served: 0
         }
     }
 
     pub fn deinit(self: Session) void {
-        let Session { lim, alloc, inbuf, out, collect, chunk, start, copied, closed, served } = self
+        let Session { lim, alloc, link, out, collect, closed, served } = self
         let Collect { list } = collect
-        inbuf.deinit()
+        link.deinit()
         out.deinit()
         list.deinit()
     }
 
-    /// Bytes that arrived (nothing is kept once the session is closed).
+    /// Bytes that arrived (nothing is kept once the session is closed).  A message that outgrows the bound is
+    /// answered with its error and closes the session.
     pub fn feed(self: &mut Self, bytes: []u8) mem.AllocError!void {
         if self.closed { return Ok() }
-        self.inbuf.extend_from_slice(bytes)
+        match self.link.feed(bytes) {
+            Ok(_) => Ok(),
+            Err(e) => {
+                let _ = self.refuse(&e)?
+                Ok()
+            },
+        }
     }
 
     /// The responses queued so far.
@@ -131,11 +143,8 @@ pub const Session = struct {
     /// True after a request broke a rule or asked to close: write `output()`, then close the connection.
     pub fn closed(self: &Self) bool { self.closed }
 
-    /// Bytes of input held (an incomplete request).
-    pub fn buffered(self: &Self) usize { self.inbuf.len() -% self.start }
-
-    /// Bytes the chunked parser looked at so far (a measure of work).
-    pub fn chunk_work(self: &Self) usize { self.chunk.work }
+    /// Positions the framer compared so far (a measure of work: it stays within a small multiple of the bytes fed).
+    pub fn scan_work(self: &Self) u64 { self.link.scan_work }
 
     /// How many requests the handler has answered.
     pub fn served(self: &Self) usize { self.served }
@@ -143,44 +152,35 @@ pub const Session = struct {
     /// Answer every complete request in the buffer; returns how many.
     pub fn process(self: &mut Self, handler: Handler) mem.AllocError!usize {
         var n: usize = 0
-        while not self.closed and self.start < self.inbuf.len() {
+        while not self.closed {
             if not self.step(handler)? { break }
             n = n +% 1
         }
         Ok(n)
     }
 
-    // One request: false when the buffer holds no whole request (or the session just closed on an error).
+    // One request: false when the input holds no whole request (or the session just closed on an error).
     fn step(self: &mut Self, handler: Handler) mem.AllocError!bool {
-        let pending = self.inbuf.as_slice().slice(self.start, self.inbuf.len()) ?? ""
-        let head = match parse_head(pending, &self.lim) {
-            Parsed.Incomplete => return self.wait(),
+        let message = match self.link.next() {
+            Ok(Some(m)) => m,
+            Ok(None) => return Ok(false),
+            Err(e) => return self.refuse(&e),
+        }
+        let head = match parse_head(message, &self.lim) {
+            Parsed.Incomplete => return self.reject(STATUS_BAD_REQUEST),
             Parsed.Reject(status) => return self.reject(status),
             Parsed.Done(h) => h,
         }
-        let rest = pending.slice(head.len, pending.len) ?? ""
+        let rest = message.slice(head.len, message.len) ?? ""
         var body: []u8 = ""
-        var used = head.len
         match head.body {
             BodyKind.None => {},
-            BodyKind.Length(len) => {
-                if rest.len < len { return self.wait() }
-                body = rest.slice(0, len) ?? ""
-                used = head.len +% len
-            },
+            BodyKind.Length(len) => { body = rest.slice(0, len) ?? "" },
             BodyKind.Chunked => {
-                if not self.chunk.begun {
-                    self.collect.list.clear()
-                    self.chunk.begun = true
-                }
-                match parse_chunked(rest, &self.lim, &mut self.chunk, Collect, &mut self.collect) {
-                    Chunked.Incomplete => return self.wait(),
+                self.collect.list.clear()
+                match decode_chunked(rest, &self.lim, Collect, &mut self.collect) {
                     Chunked.Reject(status) => return self.reject(status),
-                    Chunked.Done(taken) => {
-                        used = head.len +% taken
-                        reset_chunk(&mut self.chunk)
-                        body = self.collect.list.as_slice()
-                    },
+                    Chunked.Done(_) => { body = self.collect.list.as_slice() },
                 }
             },
         }
@@ -192,59 +192,27 @@ pub const Session = struct {
         write_response(&mut self.out, res.status, res.kind, res.body.as_slice(), not keep)?
         self.served = self.served +% 1
         if not keep { self.closed = true }
-        self.consume(used)?
         Ok(true)
     }
 
-    // The buffer holds part of a request: fine while it is within the bound, a 413 once it is not.
-    fn wait(self: &mut Self) mem.AllocError!bool {
-        if self.inbuf.len() -% self.start > self.lim.buffered() {
-            return self.reject(STATUS_BODY_TOO_LARGE)
+    // The framer refused the input: a head or message over the bound is 413, a malformed one 400.
+    fn refuse(self: &mut Self, e: &pipe.Error) mem.AllocError!bool {
+        match *e {
+            pipe.Error.OutOfMemory => Err(mem.AllocError.OutOfMemory),
+            pipe.Error.Layer(f) => match f.why {
+                pipe.Reject.Malformed(_) => self.reject(STATUS_BAD_REQUEST),
+                _ => self.reject(STATUS_BODY_TOO_LARGE),
+            },
+            _ => self.reject(STATUS_BODY_TOO_LARGE),
         }
-        Ok(false)
     }
 
     // Queue the error response and close.
     fn reject(self: &mut Self, status: u16) mem.AllocError!bool {
         write_response(&mut self.out, status, ContentKind.Text, "", true)?
         self.closed = true
-        self.inbuf.clear()
-        self.start = 0
-        reset_chunk(&mut self.chunk)
         Ok(false)
     }
-
-    // Mark the first `n` unread bytes as consumed.  The buffer is emptied when nothing is left, and compacted (the
-    // unread tail copied to the front) only when the consumed part is at least as long as the tail, so the bytes copied
-    // over a connection are at most the bytes received.
-    fn consume(self: &mut Self, n: usize) mem.AllocError!void {
-        self.start = self.start +% n
-        let len = self.inbuf.len()
-        if self.start >= len {
-            self.inbuf.clear()
-            self.start = 0
-            return Ok()
-        }
-        let tail = len -% self.start
-        if self.start < tail { return Ok() }
-        let rest = self.inbuf.as_slice().slice(self.start, len) ?? ""
-        var keep = List(u8).init(self.alloc)
-        errdefer keep.deinit()
-        keep.extend_from_slice(rest)?
-        self.inbuf.clear()
-        self.inbuf.extend_from_slice(keep.as_slice())?
-        keep.deinit()
-        self.copied = self.copied +% tail
-        self.start = 0
-        Ok()
-    }
-}
-
-// Forget the chunked-body position (the work count carries on).
-fn reset_chunk(st: &mut ChunkState) void {
-    let work = st.work
-    *st = ChunkState.new()
-    st.work = work
 }
 
 /// The reason phrase of a status.

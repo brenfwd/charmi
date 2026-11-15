@@ -589,11 +589,12 @@ class SeedTests(unittest.TestCase):
 
 # The stack charmc's wasm entry point may need (P007's static bound, D-3230): the seed is linked with
 # tools/wasm_seed.py's larger `--main-stack`, so a regrowth fails here first and the seed keeps its margin.  The
-# bound was 584 MiB on 8e1586f2 and 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
-# in one component, each counted at its own max_depth).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
+# bound was 584 MiB on 8e1586f2, 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
+# in one component, each counted at its own max_depth) and 298 MiB after D-3294 (the checker's tree recursions share a
+# counted nesting limit of 1024 instead of declaring 4096 each).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
 # src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
 # recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending D-3230.
-STACK_BUDGET = "400M"
+STACK_BUDGET = "310M"
 
 
 class SeedStackTests(unittest.TestCase):

@@ -11,7 +11,8 @@
 // * `Queues`: one `OutQueue` per playing connection in a `Slab`, keyed by
 //   its `ConnId` (a stale key finds `None`), behind a `Mutex` the net
 //   thread lends its fibers, taken with `fiber.lock` and never held across
-//   a park.
+//   a park.  Each queue holds a handle to its connection's `Doorbell`, which
+//   it rings when it fills or is kicked (decisions D-2951).
 //
 // Everything crossing a thread is owned (`List(u8)`, `String`), allocated
 // from the process allocator (thread-safe), never a view of a fiber's
@@ -22,6 +23,7 @@ import mc.auth.session.Profile
 import mc.version
 import std.collections.List
 import std.collections.Slab
+import std.fiber.Inbox
 import std.str.String
 import std.sync.Shared
 
@@ -122,11 +124,38 @@ pub const OutQueue = pub destructure linear struct {
     /// The bytes the fiber took and has not written yet.
     pub writing: usize,
     pub kick: ?Reason,
+    /// The connection fiber's doorbell (None: nobody waits on the queue).
+    bell: ?Doorbell,
 
     pub const DISPOSABLE: bool = true
 
+    /// A queue nobody is woken for.
     pub fn new(alloc: mem.Allocator) OutQueue {
-        OutQueue { packets: List(Payload).init(alloc), bytes: 0, writing: 0, kick: None }
+        OutQueue {
+            packets: List(Payload).init(alloc),
+            bytes: 0,
+            writing: 0,
+            kick: None,
+            bell: None
+        }
+    }
+
+    /// A queue that rings `bell` when it fills or is kicked.
+    pub fn with_bell(alloc: mem.Allocator, bell: Doorbell) OutQueue {
+        OutQueue {
+            packets: List(Payload).init(alloc),
+            bytes: 0,
+            writing: 0,
+            kick: None,
+            bell: Some(bell)
+        }
+    }
+
+    /// Wakes the connection's fiber (a ring already pending is enough).
+    pub fn ring(self: &Self) void {
+        if &self.bell is Some(b) {
+            let _ = b.get().sender().try_send(RING)
+        }
     }
 
     /// Frees the queued payloads (a kicked connection's).
@@ -147,6 +176,7 @@ pub const OutQueue = pub destructure linear struct {
         if self.packets.try_push(bytes).or_dispose().is_ok() {
             self.bytes = self.bytes.saturating_add(n)
         }
+        self.ring()
         if self.bytes.saturating_add(self.writing) > QUEUE_LIMIT {
             self.kick = Some(Reason.TooSlow)
             self.clear()
@@ -159,6 +189,7 @@ pub const OutQueue = pub destructure linear struct {
     pub fn set_kick(self: &mut Self, reason: Reason) void {
         if self.kick.is_none() { self.kick = Some(reason) }
         self.clear()
+        self.ring()
     }
 
     /// The fiber copied the first `k` payloads out (under the lock, byte by
@@ -190,13 +221,33 @@ pub const OutQueue = pub destructure linear struct {
     pub fn written(self: &mut Self) void { self.writing = 0 }
 
     pub fn deinit(self: Self) void {
-        let OutQueue { packets, bytes: _, writing: _, kick: _ } = self
+        let OutQueue { packets, bytes: _, writing: _, kick: _, bell } = self
         packets.deinit()
+        if bell is Some(b) { b.deinit() }
     }
 }
 
 /// The output queues of the playing connections.
 pub const Queues = Slab(OutQueue)
+
+/// A playing connection's doorbell (decisions D-2951): an `Inbox` of rings
+/// shared by its fiber, which waits on it and on its socket at once
+/// (`fiber.select`), and by its queue, which rings it.  Room for one ring:
+/// a ring while one is pending tells the fiber nothing new.
+pub const Doorbell = Shared(Inbox(u8))
+
+/// What a doorbell carries.
+pub const RING: u8 = 1
+
+/// A new doorbell.
+pub fn doorbell(alloc: mem.Allocator) mem.AllocError!Doorbell {
+    Doorbell.new(alloc, Inbox(u8).init(alloc, 1)?)
+}
+
+/// Rings every queue's doorbell (the server stops: each fiber sees the flag).
+pub fn ring_all(qs: &Queues) void {
+    for (_, q) in qs.iter() { q.ring() }
+}
 
 /// A playing connection: its queue's key.
 pub const ConnId = Slab(OutQueue).Key
