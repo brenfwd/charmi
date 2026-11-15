@@ -41,6 +41,10 @@ def header(lines: list[str], start: int) -> str:
     return " ".join(out)
 
 
+# a collection parameter (`out: &mut List(u8)`) carries its allocator in a public `alloc` field
+COLLECTION_PARAM = re.compile(r"\b(\w+): &(?:mut )?(?:List|Deque)\(")
+
+
 def allocator_for(head: str) -> str | None:
     if ALLOC_PARAM.search(head):
         return "alloc"
@@ -49,6 +53,9 @@ def allocator_for(head: str) -> str | None:
             return expr
     if ENV_PARAM.search(head):
         return "env.allocator()"
+    m = COLLECTION_PARAM.search(head)
+    if m:
+        return f"{m.group(1)}.alloc"
     return None
 
 
