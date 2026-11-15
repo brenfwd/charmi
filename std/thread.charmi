@@ -256,6 +256,21 @@ pub fn spawn(comptime F: type, alloc: Allocator, comptime stack_size: usize, f: 
     }
 }
 
+/// As `spawn`, but a spawn that fails keeps `f` to run at `join()` on the
+/// joining thread instead of handing it back: one call instead of a
+/// `match` on the spawn and the join.
+@thread_spawn(thread, stack_size, f)
+pub fn spawn_or_defer(comptime F: type, alloc: Allocator, comptime stack_size: usize, f: F) Task(
+    JoinHandle(F.result),
+    F,
+) {
+    comptime if not F.send { @compile_error("thread.spawn_or_defer needs a Send closure") }
+    match spawn(F, alloc, stack_size, f) {
+        Ok(h) => Task(JoinHandle(F.result), F).Started(h),
+        Err((_, f)) => Task(JoinHandle(F.result), F).Deferred(f),
+    }
+}
+
 // The packet at `addr` -- an address, so the pointers made from it hold no
 // loan: the spawn functions return values that borrow nothing of their own,
 // and the caller's borrow checker gives the whole result every loan of the
@@ -343,6 +358,32 @@ pub fn JoinHandle(comptime R: type) type {
     }
 }
 
+/// A thread (or fiber) a `spawn_or_defer` started, or, when none could
+/// start, its closure kept unrun: `join()` returns the result either way,
+/// running the closure on the joining thread in the second case.  For work
+/// that may run on the caller when the system has no thread to spare; where
+/// a failed spawn must be seen, use `spawn` and match its `Err((e, f))`.
+/// Linear: it must be joined.
+pub fn Task(comptime H: type, comptime F: type) type {
+    return enum {
+        /// A running thread's handle.
+        Started(H),
+        /// The closure, kept to run at `join()`.
+        Deferred(F),
+
+        const Self = @This()
+
+        /// Waits for the thread and returns its result, or runs the kept
+        /// closure here and returns that.
+        pub fn join(self: Self) F.result {
+            match self {
+                Self.Started(h) => h.join(),
+                Self.Deferred(var f) => f(),
+            }
+        }
+    }
+}
+
 /// The number of threads that may run in parallel (online CPUs), at least 1.
 pub fn available_parallelism() usize {
     // SAFETY: sysconf has no preconditions.
@@ -399,6 +440,20 @@ pub const Scope = linear struct {
         }
     }
 
+    /// As `spawn`, but a spawn that fails keeps `f` to run at `join()` on
+    /// the joining thread (`thread.spawn_or_defer`).
+    @thread_spawn(scoped, stack_size, f)
+    pub fn spawn_or_defer(self: &Self, comptime F: type, comptime stack_size: usize, f: F) Task(
+        ScopedHandle(F.result),
+        F,
+    ) {
+        comptime if not F.send { @compile_error("Scope.spawn_or_defer needs a Send closure") }
+        match self.spawn(F, stack_size, f) {
+            Ok(h) => Task(ScopedHandle(F.result), F).Started(h),
+            Err((_, f)) => Task(ScopedHandle(F.result), F).Deferred(f),
+        }
+    }
+
     /// Ends the scope.  Every handle has been joined: each borrows the scope.
     pub fn close(self: Self) void {
         let Scope { alloc: _ } = self
@@ -444,4 +499,21 @@ test "spawn and join" {
     }
     testing.expect(available_parallelism() >= 1)?
     yield_now()
+}
+
+test "spawn_or_defer: a thread, a scoped thread and a deferred closure" {
+    let n: u32 = 20
+    testing.expect(spawn_or_defer(heap.page(), 64 * 1024, fn |n| () u32 { n +% 22 }).join() == 42)?
+    var m: u32 = 1
+    var s = Scope.init(heap.page())
+    let t = s.spawn_or_defer(64 * 1024, fn |&mut m| () u32 {
+        m = 2
+        m +% 40
+    })
+    let r = t.join()
+    s.close()
+    testing.expect(r == 42 and m == 2)?
+    // What a failed spawn keeps runs at `join()`, once.
+    let d = Task(JoinHandle(u32), fn() u32).Deferred(fn () u32 { 7 })
+    testing.expect(d.join() == 7)?
 }

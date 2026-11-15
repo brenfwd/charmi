@@ -62,6 +62,7 @@ import diagnostics.Text
 import diagnostics.oom
 import ids.TypeId
 import linearity
+import std.collections.Arena
 import std.collections.List
 import std.collections.Map
 import std.heap
@@ -310,14 +311,25 @@ pub const Opaque = struct {
 /// reference may point to memory the checker cannot trace (made from an
 /// integer or a raw pointer); `result` then holds every reference parameter.
 /// `known` false: no summary (the call keeps the type-based rule).
+/// `into`: row `j` holds the parameters whose loans may be stored, inside a
+/// value no type names their loans in (`holds_anchor`: a `JoinHandle`), in
+/// memory behind parameter `j`; a caller makes its argument `j`'s targets hold
+/// them whatever their types say (D-2853).  Parameters from LATER_PARAMS_ROW
+/// on share its row.
 pub const Summary = struct {
     pub mut known: bool,
     pub mut result: u64,
     pub mut stored: u64,
+    pub mut into: [STORE_TARGETS]u64,
     pub mut fabricates: bool,
     /// The parameters whose loans reached a value the checker does not follow
     /// (an integer address): a caller untracks their arguments too.
     pub mut laundered: u64,
+    /// The `&mut` parameters whose referents the body reaches through raw
+    /// pointers made from them (`mem.swap` reads and writes both): a value
+    /// behind one may move behind another, so a caller makes each such
+    /// argument's targets hold what the others' targets hold (D-2854).
+    pub mut moves: u64,
 }
 
 /// The summary of a function the summary pass has not reached.
@@ -325,8 +337,31 @@ pub const UNKNOWN_SUMMARY: Summary = Summary {
     known: false,
     result: 0,
     stored: 0,
+    into: NO_STORE_TARGETS,
     fabricates: false,
     laundered: 0,
+    moves: 0,
+}
+
+/// The rows of `Summary.into`: one per parameter below LATER_PARAMS_ROW, and
+/// one for every later parameter.
+pub const STORE_TARGETS: usize = 9
+pub const LATER_PARAMS_ROW: usize = 8
+
+/// `Summary.into` with no parameter stored behind another.
+pub const NO_STORE_TARGETS: [STORE_TARGETS]u64 = [0u64] ** STORE_TARGETS
+
+/// The parameters whose loans `sm` may store behind parameter `j` (not `j` itself).
+pub fn stored_into(sm: &Summary, j: usize) u64 {
+    match sm.into.get(store_row(j)) {
+        Some(row) => *row & ~param_bit(j),
+        None => 0,
+    }
+}
+
+/// The row of `Summary.into` for parameter `j`.
+pub fn store_row(j: usize) usize {
+    if j < LATER_PARAMS_ROW { j } else { LATER_PARAMS_ROW }
 }
 
 /// A function with more parameters than a mask has bits is not summarised.
@@ -375,9 +410,13 @@ pub const Fc = linear struct {
     /// checker cannot trace (`forges`; an EXTERNAL loan of no parameter, so
     /// it flows into SINK like a parameter's).  NONE outside summary mode.
     pub mut forged_loan: ?LoanId,
+    /// Summary mode: `Summary.into` as the dataflow found it so far.
+    pub mut into: [STORE_TARGETS]u64,
+    /// Summary mode: the parameters passed on to a callee's `Summary.moves`.
+    pub mut moves: u64,
     /// Loans summarised calls kept (`note_kept`).
     pub mut kept: List(Kept),
-    pub mut loans: List(Loan),
+    pub mut loans: Arena(Loan, LoanId),
     /// `(block, inst index)` -> loan id.
     pub mut loan_at: Map((cir.BlockId, u32), LoanId),
     pub mut local_ref: Map(u32, u32),
@@ -445,8 +484,10 @@ pub const Fc = linear struct {
             byte_ptrs: List(u32).init(alloc),
             ret_ptrs: List(u32).init(alloc),
             forged_loan: None,
+            into: NO_STORE_TARGETS,
+            moves: 0,
             kept: List(Kept).init(alloc),
-            loans: List(Loan).init(alloc),
+            loans: Arena(Loan, LoanId).init(alloc),
             loan_at: Map((cir.BlockId, u32), LoanId).init(alloc),
             local_ref: Map(u32, u32).init(alloc),
             deref_loans: List(u64).init(alloc),
@@ -499,6 +540,8 @@ pub const Fc = linear struct {
         self.byte_ptrs.clear()
         self.ret_ptrs.clear()
         self.forged_loan = None
+        self.into = NO_STORE_TARGETS
+        self.moves = 0
         self.kept.clear()
         self.loans.clear()
         self.loan_at.clear()
@@ -554,6 +597,8 @@ pub const Fc = linear struct {
             byte_ptrs,
             ret_ptrs,
             forged_loan: _,
+            into: _,
+            moves: _,
             kept,
             loans,
             loan_at,
@@ -634,7 +679,7 @@ pub const Fc = linear struct {
 }
 
 pub fn loan(k: &Fc, lid: LoanId) Abort!Loan {
-    Ok(*k.loans.get(lid.raw() as usize)?)
+    Ok(*k.loans.get(lid)?)
 }
 
 pub fn local_of(k: &Fc, c: &Cir, l: cir.LocalId) Abort!cir.Local {
@@ -668,7 +713,7 @@ pub fn loan_at(k: &Fc, b: cir.BlockId, i: u32) ?LoanId {
 }
 
 pub fn is_ext(k: &Fc, lid: LoanId) bool {
-    match k.loans.get(lid.raw() as usize) {
+    match k.loans.get(lid) {
         Some(l) => l.external(),
         None => false,
     }
@@ -782,7 +827,7 @@ fn collect_local_refs_in(
             let loc = ok[i]
             var drop = false
             for di in run_of(by_loc.as_slice(), deps_range(&dstart, loc)) {
-                let d = *(deps.get(di as usize) ?? return Err(Abort.Internal))
+                let d = *deps.get(di as usize)?
                 if d.src >= 0 and not shas(ok.as_slice(), d.src.truncate(u32)) {
                     drop = true
                     break
@@ -798,7 +843,7 @@ fn collect_local_refs_in(
     }
     for loc in ok.as_slice() {
         let di = *(run_of(by_loc.as_slice(), deps_range(&dstart, loc)).get(0) ?? continue)
-        let d = *(deps.get(di as usize) ?? return Err(Abort.Internal))
+        let d = *deps.get(di as usize)?
         let first = if d.src < 0 { -1 - d.src } else { d.src }
         if k.local_ref.insert(loc, first.truncate(u32)) is Err(_) {
             return Err(Abort.Internal)
@@ -833,7 +878,7 @@ fn group_deps(deps: []Dep, dstart: &mut List(u32), by_loc: &mut List(u32)) Abort
 /// grouped by key into `order` (appended), key `x`'s run
 /// `order[start[x] .. start[x + 1]]` (`start` gets `n + 1` offsets into `order`).
 fn group_by_key(keys: []u32, n: usize, start: &mut List(u32), order: &mut List(u32)) Abort!void {
-    let base = u32.try_from(order.len()) ?? return Err(Abort.Internal)
+    let base = u32.try_from(order.len())?
     var count = order.new_like()
     defer count.deinit()
     var x: usize = 0
@@ -850,7 +895,7 @@ fn group_by_key(keys: []u32, n: usize, start: &mut List(u32), order: &mut List(u
     var at = base
     x = 0
     while x <= n {
-        let c = count.get_mut(x) ?? return Err(Abort.Internal)
+        let c = count.get_mut(x)?
         oom(start.push(at))?
         let m = *c
         *c = at
@@ -861,7 +906,7 @@ fn group_by_key(keys: []u32, n: usize, start: &mut List(u32), order: &mut List(u
     var i: u32 = 0
     for key in keys {
         if (key as usize) < n {
-            let c = count.get_mut(key as usize) ?? return Err(Abort.Internal)
+            let c = count.get_mut(key as usize)?
             if order.get_mut(*c as usize) is Some(y) {
                 *y = i
             }
@@ -893,7 +938,7 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
     for pid in c.params(&k.f) {
         let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
         if types.contains_ref(ts, pty)? {
-            let lid = LoanId.try_from(k.loans.len())?
+            let lid = k.loans.next_id()?
             let p = Place { local: borrow.SINK_LOCAL, proj: cir.EMPTY }
             k.loans.push(Loan.new(lid, p, true, None, false, NONE, pid))?
             if k.ext_loan.insert(pid, lid) is Err(_) {
@@ -917,7 +962,7 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
                 if a.value is Rvalue.Ref(r) {
                     let two_phase = reserves(&a)
                     let origin = if two_phase { a.dest.local.raw() } else { NONE }
-                    let lid = LoanId.try_from(k.loans.len())?
+                    let lid = k.loans.next_id()?
                     k.loans.push(Loan.new(lid, r.place, r.mut_, a.span, two_phase, origin, NONE))?
                     let key = (bid, i)
                     if k.loan_at.insert(key, lid) is Err(_) {
@@ -1371,7 +1416,8 @@ pub fn check_program(
 }
 
 /// A function's escape summary as the language server shows it (D-1720): the
-/// summary and the mask of the parameters that can hold a reference.
+/// summary and the mask of the parameters that can hold a reference (or are
+/// stored behind another parameter, D-2853).
 pub const FnEscape = struct {
     pub mut fid: cir.FnId,
     pub mut sum: Summary,
@@ -1395,6 +1441,8 @@ fn escapes_of(c: &Cir, ts: &mut Types, sums: []Summary, out: &mut List(FnEscape)
             }
             i = i +% 1
         }
+        // A parameter stored behind another holds loans its type may not name (D-2853).
+        for row in sm.into { refs = refs | row }
         oom(out.push(FnEscape { fid: f, sum: sm, refs: refs }))?
     }
     Ok()

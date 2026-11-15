@@ -284,6 +284,16 @@ class DependencyTests(FeatureTest):
         pkg = self.optional_app(main)
         self.assertEqual(self.run_ok(pkg), "fast\napp\n")
 
+    def test_off_dependency_bodies_are_not_checked(self) -> None:
+        """An off dependency's function bodies are neither checked nor compiled (D-3295); turned on, they are."""
+        pkg = self.optional_app(APP_MAIN)
+        self.write("util/src/util.charmi", 'pub fn word() []u8 { "quiet" }\n\n'
+                   'pub fn broken() u32 {\n    let n: u32 = "not a number"\n    n\n}\n')
+        self.assertEqual(self.run_ok(pkg), "fast\napp\n")
+        r = self.charmi("check", "--features", "tls", cwd=pkg)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[T001]", r.stderr)
+
     def test_package_feature_on_the_command_line(self) -> None:
         """`--features util/loud` builds the optional dependency `util` with `loud` (Cargo's `dep/feat`)."""
         main = APP_MAIN.replace('comptime if build.feature("tls") { out.print("tls\\n")? }',

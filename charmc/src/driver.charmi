@@ -53,6 +53,7 @@ import remotecache
 import resolve
 import resolve.Resolve
 import sema.run
+import shards
 import stack
 import staticlink
 import std.collections.List
@@ -1295,7 +1296,10 @@ pub fn compile_file_stages(
         return Ok(res.ok)
     }
     if not sema_ok {
-        if not only_obligation_errors(ds, first_sema_item) { return Ok(false) }
+        if not only_obligation_errors(ds, first_sema_item) {
+            range_checks_after_errors(env, path, opts, res, ds)?
+            return Ok(false)
+        }
         match hprog_of(res) {
             Some(h) => if not h.lowerable { return Ok(false) },  // left to one of its P005s (D-119)
             None => {},
@@ -1309,25 +1313,10 @@ pub fn compile_file_stages(
     check_and_finish(env, path, opts, res, ds, sema_ok)
 }
 
-/// No-panic obligations sema reports while folding constants (D-044,
-/// D-114, D-119) and C003 (D-148): they do not stop lowering.
-const OBLIGATION_CODES: [_][]u8 = ["P001", "P002", "P003", "P004", "P005", "C003"]
-
-/// True iff every error reported since live diagnostic `first` is one of
-/// `OBLIGATION_CODES` (so sema's HIR is complete and well typed).
+/// True iff every error reported since live diagnostic `first` is a no-panic
+/// obligation (`diagnostics.OBLIGATION_CODES`).
 pub fn only_obligation_errors(ds: &Diagnostics, first: u32) bool {
-    var i = first
-    while i < ds.len() {
-        let d = ds.get(ds.item(i)) ?? return false
-        if d.severity is diagnostics.Severity.Error {
-            let code: []u8 = &d.code
-            var known = false
-            for c in &OBLIGATION_CODES { if c == code { known = true } }
-            if not known { return false }
-        }
-        i = i +% 1
-    }
-    true
+    ds.only_obligation_errors(first)
 }
 
 // The HIR program sema made (None before sema, or when it stopped).
@@ -1412,6 +1401,55 @@ fn reserved_error(ds: &mut Diagnostics, span: Span, name: Text, why: []u8) Abort
     let help = ds.since(mk2)
     let _ = ds.error_full("N002", msg, Some(span), label, &[], &[], Some(help))?
     Ok()
+}
+
+/// FF3: after sema errors that are all inside function bodies, lowers the
+/// other functions and runs the range checks on them, so a T-error does not
+/// hide the P-codes of the rest of the file.  The other checkers wait for a
+/// clean check (their summaries of a skipped callee would be guesses).
+pub fn range_checks_after_errors(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!void {
+    if not lowerable_after_errors(hprog_of(res)) { return Ok() }
+    let first = ds.len()
+    let ok = match run_stage(env, "lower", path, opts, res, ds) {
+        Ok(true) => match run_stage(env, "ranges", path, opts, res, ds) {
+            Ok(_) => true,
+            Err(Abort.TooManyErrors) => return Err(Abort.TooManyErrors),
+            Err(_) => false,
+        },
+        Err(Abort.TooManyErrors) => return Err(Abort.TooManyErrors),
+        _ => false,
+    }
+    keep_range_codes(ds, first, ok)
+    Ok()
+}
+
+/// Of the diagnostics since `first` of a lowering after errors, keeps the range checks' P-codes,
+/// or none when the lowering or the checks failed: they are extra findings, and a body that
+/// slipped past `HFunction.body_errors` (an erroneous constant it reads) must not add an I001.
+fn keep_range_codes(ds: &mut Diagnostics, first: u32, ok: bool) void {
+    var i = ds.len()
+    while i > first {
+        i -%= 1
+        let keep = match ds.get(ds.item(i)) {
+            Some(d) => ok and d.code[0] == 80,  // 'P'
+            None => false,
+        }
+        if not keep { ds.remove_at(i) }
+    }
+}
+
+/// True iff sema's program can be lowered without its erroneous bodies (FF3).
+pub fn lowerable_after_errors(h: ?hir.HProgram) bool {
+    match h {
+        Some(p) => p.lowerable and p.errors_in_bodies_only,
+        None => false,
+    }
 }
 
 fn hprog_of(res: &Result) ?hir.HProgram {
@@ -1536,9 +1574,28 @@ pub fn program_entry(res: &Result) ?cir.FnId {
     None
 }
 
+/// D003 for a stage that ran out of stack or of nesting (`Abort.StackExhausted`).
+pub fn report_too_deep(ds: &mut Diagnostics, stage: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("the program nests too deeply for charmc (stage `")?
+    ds.push(stage)?
+    ds.push("`)")?
+    let msg = ds.since(m)
+    let id = match ds.error("D003", msg, None, diagnostics.EMPTY) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok(),
+        Err(e) => return Err(e),
+    }
+    let n = ds.text(
+        "charmc checks 256 levels of nested source code, and code a macro expansion nests to 1024 levels of its checker (decisions D-3294); if this program is not that deeply nested, this is a bug in charmc",
+    )?
+    ds.add_note(id, n)?
+    Ok()
+}
+
 /// Runs one stage: false if it reported errors (or could not run).
-/// `TooManyErrors` and `StackExhausted` propagate; `StackExhausted` is D003
-/// at the CLI.  The dependency packages' diagnostics are marked after it.
+/// `TooManyErrors` propagates; `StackExhausted` is D003 (`report_too_deep`).
+/// The dependency packages' diagnostics are marked after it.
 pub fn run_stage(
     env: &Env,
     name: []u8,
@@ -1571,6 +1628,10 @@ pub fn run_stage(
             } else if ds.error_count() == before {
                 report_internal_error(ds, name, path, "CompileError without a diagnostic")?
             }
+            false
+        },
+        Err(Abort.StackExhausted) => {
+            report_too_deep(ds, name)?
             false
         },
         Err(e) => return Err(e),
@@ -3908,6 +3969,29 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         return Ok(false)
     }
     if opts.stop_after == 1 { return Ok(true) }
+    if sharding_wanted(env, opts, ti.static, res.ir.len()) {
+        // Copies: `emit_sharded` reports through `ds`, which holds the target's texts.
+        var cpu = List(u8).init(alloc)
+        defer cpu.deinit()
+        var features = List(u8).init(alloc)
+        defer features.deinit()
+        put(&mut cpu, ds.get_text(ti.llvm_cpu))?
+        put(&mut features, ds.get_text(ti.llvm_features))?
+        let sin = backend.EmitIn {
+            triple: tg,
+            cpu: cpu.as_slice(),
+            features: features.as_slice(),
+            level: target.OptLevel.O0,
+            debug: false,
+            want_ir: false,
+            ir_only: false,
+            no_passes: false,
+        }
+        match emit_sharded(env, opts, res, &sin, ds)? {
+            Some(ok) => return Ok(ok),
+            None => {},
+        }
+    }
     let lv: []u8 = match level { 0 => "0", 1 => "1", 2 => "2", 3 => "3", _ => "s" }
     let inp = backend.EmitIn {
         triple: tg,
@@ -3944,6 +4028,15 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         if key.len() > 0 { buildcache.store_obj(env, &opts.remote, key.as_slice(), &out) }
     }
     if keyed { ds.count(if hit { diagnostics.OBJ_HITS } else { diagnostics.OBJ_MISSES }) }
+    take_emitted(res, key, out)
+    if opts.emit_llvm_path is Some(lp) {
+        return write_object(env, res.ir_out.as_slice(), lp, ds)
+    }
+    Ok(true)
+}
+
+/// `stage_codegen`'s result: the object, its key, `--emit-llvm`'s text and the frame sizes.
+fn take_emitted(res: &mut Result, key: List(u8), out: backend.EmitOut) void {
     mem.replace(&mut res.obj_key, key).deinit()
     let backend.EmitOut { object, ir, frames, leftover, err_text } = out
     mem.replace(&mut res.object, object).deinit()
@@ -3952,10 +4045,261 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
     // TEMP(8w): LLVM's leftover stderr text is not printed yet.
     leftover.deinit()
     err_text.deinit()
-    if opts.emit_llvm_path is Some(lp) {
-        return write_object(env, res.ir_out.as_slice(), lp, ds)
+}
+
+/// IR text from which `-O0` code generation is split into shards (D-2880): below it one module is
+/// faster (each shard repeats the declarations it uses and costs an LLVM context).
+const SHARD_MIN_IR: usize = 16 * 1024 * 1024
+
+/// Whether this compile emits its object in shards (D-2880): `-O0` without `-g` for the Linux host,
+/// with the build cache in use, no `--emit-llvm` and no static build; `CHARMI_CODEGEN_SHARDS=0` never,
+/// `=1` whatever the size.
+fn sharding_wanted(env: &Env, opts: &Options, static_build: bool, ir_len: usize) bool {
+    let set = env.vars().get("CHARMI_CODEGEN_SHARDS") ?? ""
+    if set == "0" { return false }
+    if ir_len < SHARD_MIN_IR and set != "1" { return false }
+    let tg = opts.target ?? ""
+    opts.opt_level == 0 and
+        not opts.debug and
+        opts.use_cache and
+        not static_build and
+        opts.emit_llvm_path.is_none() and
+        opts.emit_llvm_raw_path.is_none() and
+        tg.len == 0 and
+        targets.os_of_triple(targets.host_triple_guess()) == targets.LINUX and
+        buildcache.active(env, "obj")
+}
+
+/// `res.ir` emitted as shards (D-2880): each shard an `obj` entry of its own, combined by
+/// `cc -r` into one object, which is itself the `obj` entry of the shards' keys (a `build`
+/// replay loads it as it loads a single module's).  None: the text did not split.
+fn emit_sharded(
+    env: &Env,
+    opts: &Options,
+    res: &mut Result,
+    inp: &backend.EmitIn,
+    ds: &mut Diagnostics,
+) Abort!?bool {
+    let ir = mem.replace(&mut res.ir, List(u8).init(ds.alloc()))
+    var sp = shards.Split.init(ds.alloc())
+    let r = emit_split(env, opts, res, ir.as_slice(), inp, &mut sp, ds)
+    sp.deinit()
+    mem.replace(&mut res.ir, ir).deinit()
+    r
+}
+
+fn emit_split(
+    env: &Env,
+    opts: &Options,
+    res: &mut Result,
+    ir: []u8,
+    inp: &backend.EmitIn,
+    sp: &mut shards.Split,
+    ds: &mut Diagnostics,
+) Abort!?bool {
+    let alloc = ds.alloc()
+    if not shards.split(sp, ir)? or sp.count() < 2 { return Ok(None) }
+    // Every shard's text (`texts`, ending at `ends`) and key (`keys`, one per line).
+    var texts = List(u8).init(alloc)
+    defer texts.deinit()
+    var ends = List(usize).init(alloc)
+    defer ends.deinit()
+    var keys = List(u8).init(alloc)
+    defer keys.deinit()
+    put(&mut keys, "charmc-shards\n")?
+    var one = List(u8).init(alloc)
+    defer one.deinit()
+    var k = List(u8).init(alloc)
+    defer k.deinit()
+    var i: u32 = 0
+    while i < sp.count() {
+        shards.text(sp, ir, i, &mut one)?
+        k.clear()
+        if not buildcache.obj_key(env, one.as_slice(), inp, &mut k)? { return Ok(None) }
+        put(&mut texts, one.as_slice())?
+        ends.push(texts.len())?
+        put(&mut keys, k.as_slice())?
+        put(&mut keys, "\n")?
+        i = i +% 1
     }
-    Ok(true)
+    one.deinit()
+    // The combined object's key: the shards' and the `cc -r` that combines them.
+    var tag = List(u8).init(alloc)
+    defer tag.deinit()
+    put(&mut tag, keys.as_slice())?
+    linker_words(env, &mut tag)?
+    var key = List(u8).init(alloc)
+    match buildcache.obj_key(env, tag.as_slice(), inp, &mut key) {
+        Ok(true) => {},
+        Ok(false) => {
+            key.deinit()
+            return Ok(None)
+        },
+        Err(e) => {
+            key.deinit()
+            return Err(e)
+        },
+    }
+    var out = backend.emit_out(alloc)
+    if buildcache.load_obj(env, &opts.remote, key.as_slice(), &mut out) {
+        ds.count(diagnostics.OBJ_HITS)
+        take_emitted(res, key, out)
+        return Ok(Some(true))
+    }
+    var tmp = List(u8).init(alloc)
+    defer tmp.deinit()
+    if not make_temp_dir(env, "charmc-shards-", &mut tmp) {
+        backend.emit_out_free(out)
+        key.deinit()
+        let r = d002(ds, "cannot create a temporary directory for ", "the code generation shards")
+        return Ok(Some(r?))
+    }
+    var made = List(u8).init(alloc)
+    defer made.deinit()
+    var object = List(u8).init(alloc)
+    var frames = stack.frames_init(alloc)
+    let parts = ShardTexts { texts: texts.as_slice(), ends: ends.as_slice(), keys: keys.as_slice() }
+    let ok = emit_shard_objects(
+        env,
+        opts,
+        parts,
+        inp,
+        tmp.as_slice(),
+        &mut made,
+        &mut object,
+        &mut frames,
+        ds,
+    )
+    csources.remove_made(env, tmp.as_slice(), made.as_slice())
+    match ok {
+        Ok(true) => {},
+        Ok(false) => {
+            backend.emit_out_free(out)
+            key.deinit()
+            object.deinit()
+            stack.frames_free(frames)
+            return Ok(Some(false))
+        },
+        Err(e) => {
+            backend.emit_out_free(out)
+            key.deinit()
+            object.deinit()
+            stack.frames_free(frames)
+            return Err(e)
+        },
+    }
+    backend.emit_out_set(&mut out, object, List(u8).init(alloc), frames)
+    buildcache.store_obj(env, &opts.remote, key.as_slice(), &out)
+    ds.count(diagnostics.OBJ_MISSES)
+    take_emitted(res, key, out)
+    Ok(Some(true))
+}
+
+/// The shards' texts (shard `i` ends at `ends[i]`) and their `obj` keys (a tag line, then one
+/// key per line).
+const ShardTexts = struct {
+    texts: []u8,
+    ends: []usize,
+    keys: []u8,
+}
+
+/// Each shard's object (from the cache, else from LLVM, then stored) written to `tmp` and
+/// combined by `cc -r` into `object`; the frame sizes merged into `frames`.  The files written are
+/// listed in `made` (NUL-terminated) for the caller to remove.
+fn emit_shard_objects(
+    env: &Env,
+    opts: &Options,
+    parts: ShardTexts,
+    inp: &backend.EmitIn,
+    tmp: []u8,
+    made: &mut List(u8),
+    object: &mut List(u8),
+    frames: &mut stack.Frames,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let ShardTexts { texts, ends, keys } = parts
+    let alloc = ds.alloc()
+    var words = List(u8).init(alloc)
+    defer words.deinit()
+    linker_words(env, &mut words)?
+    word(&mut words, "-r")?
+    word(&mut words, "-nostdlib")?
+    word(&mut words, "-o")?
+    var all = List(u8).init(alloc)
+    defer all.deinit()
+    put(&mut all, tmp)?
+    put(&mut all, "/all.o")?
+    word(&mut words, all.as_slice())?
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    var start: usize = 0
+    var kpos = mem.index_of(u8, keys, 10) ?? return Err(Abort.Internal)  // after the `charmc-shards` tag
+    var i: usize = 0
+    while i < ends.len {
+        let end = *(ends.get(i) ?? return Err(Abort.Internal))
+        let text = texts.slice(start, end) ?? return Err(Abort.Internal)
+        let krest = keys.slice(kpos +% 1, keys.len) ?? return Err(Abort.Internal)
+        let klen = mem.index_of(u8, krest, 10) ?? return Err(Abort.Internal)
+        let key = krest.slice(0, klen) ?? return Err(Abort.Internal)
+        kpos = kpos +% 1 +% klen
+        path.clear()
+        put(&mut path, tmp)?
+        put(&mut path, "/")?
+        push_dec(&mut path, i as u64)?
+        put(&mut path, ".o")?
+        put(made, path.as_slice())?
+        put(made, "\x00")?
+        var so = backend.emit_out(alloc)
+        let wrote = shard_object(env, opts, text, key, inp, &mut so, frames, path.as_slice(), ds)
+        backend.emit_out_free(so)
+        if not wrote? { return Ok(false) }
+        word(&mut words, path.as_slice())?
+        start = end
+        i = i +% 1
+    }
+    put(made, all.as_slice())?
+    put(made, "\x00")?
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    let st = run_tool(env, words.as_slice(), "linker", &mut text, ds)?
+    let code = st ?? return Ok(false)
+    if code != 0 {
+        let _ = link_failed(env, ds, code, words.as_slice(), text.as_slice(), None)?
+        return Ok(false)
+    }
+    if env.fs().read_into(all.as_slice(), object).is_ok() { return Ok(true) }
+    d002(ds, "cannot read the combined object of the code generation shards: ", all.as_slice())
+}
+
+/// One shard's object into `so` (the cache's, else LLVM's, then stored), its frame sizes into
+/// `frames`, the object written to `path`.
+fn shard_object(
+    env: &Env,
+    opts: &Options,
+    text: []u8,
+    key: []u8,
+    inp: &backend.EmitIn,
+    so: &mut backend.EmitOut,
+    frames: &mut stack.Frames,
+    path: []u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if buildcache.load_obj(env, &opts.remote, key, so) {
+        ds.count(diagnostics.SHARD_HITS)
+    } else {
+        if not backend.emit_object(ds.alloc(), text, *inp, so)? {
+            return d002(ds, "LLVM failure: ", so.err_text.as_slice())
+        }
+        buildcache.store_obj(env, &opts.remote, key, so)
+        ds.count(diagnostics.SHARD_MISSES)
+    }
+    var j: u32 = 0
+    while j < stack.frames_count(&so.frames) {
+        let (name, size) = stack.frames_entry(&so.frames, j)
+        stack.frames_add(frames, name, size)?
+        j = j +% 1
+    }
+    write_object(env, so.object.as_slice(), path, ds)
 }
 
 // `codegen.generate` of the checked program into `res.ir` (or through it into `spill`'s file).

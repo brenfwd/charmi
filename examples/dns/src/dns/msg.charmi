@@ -3,8 +3,8 @@
 // One protocol (`DNS`: big-endian, a 16-bit length prefix) and one message codec serve both transports: UDP carries
 // one message per datagram, TCP carries each message after a 2-byte big-endian length (RFC 1035 section 4.2.2; the
 // framer is std.pipe's `Framed(DNS, TCP_FRAME)`, see dns.tcp).  The header's flag word is a run of `@wire.bits`
-// fields; names are dns.name's custom codec (compression pointers on decode); on encode the `Compressor` here points
-// a name at its earlier occurrences.
+// fields; names are dns.name's custom codec, which reads compression pointers and, writing, points a name at its
+// earlier occurrences through the encoder's back-reference table (`Out.remember`).
 package dns
 
 import dns.name
@@ -82,75 +82,6 @@ pub const Record = struct {
     pub class: u16,
     pub ttl: u32,
     @wire.field(.Bytes, max = 65535, prefix = .U16) pub rdata: []u8,
-}
-
-// ---- encode: name compression -------------------------------------------------------------------------------
-
-const REMEMBER: usize = 16   // names remembered (the arrays below)
-
-/// The names a message holds so far, for compression: where each was written (`at`) and how many of its bytes were
-/// written literally (`lit`: the rest, if any, is a pointer), so every label start inside `lit` is a target.
-pub const Compressor = struct {
-    names: [16]Name,
-    at: [16]usize,
-    lit: [16]usize,
-    count: usize,
-
-    pub fn new() Compressor {
-        Compressor { names: [Name.root()] ** 16, at: [0usize] ** 16, lit: [0usize] ** 16, count: 0 }
-    }
-
-    /// The offset of an earlier occurrence of `n`'s labels from label `k` on, or None.
-    fn find(self: &Self, n: &Name, k: usize) ?usize {
-        let tail = n.wire.slice(k, n.len) ?? return None
-        for j in 0..self.count {
-            let other = self.names.get(j) ?? break
-            let lit = *(self.lit.get(j) ?? break)
-            let base = *(self.at.get(j) ?? break)
-            var s: usize = 0
-            while s < lit {
-                let rest = other.wire.slice(s, other.len) ?? break
-                if same(tail, rest) { return Some(base +% s) }
-                s = s +% 1 +% other.at(s) as usize
-            }
-        }
-        None
-    }
-
-    /// Write `n` at the end of `out`, ending in a pointer when a suffix was written before; remember it.
-    pub fn write(self: &mut Self, out: &mut Out, n: &Name) Error!void {
-        let start = out.len()
-        var k: usize = 0
-        var lit = n.len
-        var ptr: usize = 0
-        var pointed = false
-        while k +% 1 < n.len {
-            match self.find(n, k) {
-                Some(off) => {
-                    if off < 0x4000 {
-                        lit = k
-                        ptr = off
-                        pointed = true
-                        break
-                    }
-                },
-                None => {},
-            }
-            k = k +% 1 +% n.at(k) as usize
-        }
-        out.raw(n.wire.slice(0, lit) ?? "")?
-        if pointed {
-            out.fixed("name", u16, .Big, 0xc000 | ptr.truncate(u16))?
-        }
-        if self.count < REMEMBER and start < 0x4000 {
-            let slot = self.count
-            self.names[slot] = *n
-            self.at[slot] = start
-            self.lit[slot] = if pointed { lit } else { n.len -% 1 }
-            self.count = slot +% 1
-        }
-        Ok()
-    }
 }
 
 // Two suffixes of names in wire form are the same name (ASCII case aside).
@@ -326,18 +257,18 @@ fn write_response(
     answers: bool,
 ) Error!void {
     write_header(out, id, flags, 1, an)?
-    var c = Compressor.new()
-    c.write(out, &q.name)?
-    out.fixed("Question.qtype", u16, .Big, q.qtype)?
-    out.fixed("Question.qclass", u16, .Big, q.qclass)?
+    encode(DNS, Question, q, out)?
     if not answers { return Ok() }
     for rec in zone.recs.iter() {
         if not (rec.name.eq(&q.name) and (q.qtype == TYPE_ANY or q.qtype == rec.rtype)) { continue }
-        c.write(out, &rec.name)?
-        out.fixed("Record.rtype", u16, .Big, rec.rtype)?
-        out.fixed("Record.class", u16, .Big, CLASS_IN)?
-        out.fixed("Record.ttl", u32, .Big, rec.ttl)?
-        out.bytes("Record.rdata", DNS, .U16, 65535, rec.data.slice(0, rec.dlen) ?? "")?
+        let wire_rec = Record {
+            name: rec.name,
+            rtype: rec.rtype,
+            class: CLASS_IN,
+            ttl: rec.ttl,
+            rdata: rec.data.slice(0, rec.dlen) ?? ""
+        }
+        encode(DNS, Record, &wire_rec, out)?
     }
     Ok()
 }

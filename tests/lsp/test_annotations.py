@@ -5,7 +5,8 @@ indexed, and the formatter keeps a field's annotations on its line.  Unit 2:
 completion inside `@A(` offers `A`'s fields, and after `.` the variants of the
 field's enum type.  Dotted names (`@json.field(..)`, D-1760): each part is a
 reference (the module, then its struct type), and completion works inside
-`@json.field(` and after `@json.`."""
+`@json.field(` and after `@json.`.  Annotations on enum variants (D-3311): hover
+and completion as on a field."""
 
 from __future__ import annotations
 
@@ -32,6 +33,11 @@ pub const Status = struct {
     @json(name = KEY) pub enforces_secure_chat: bool,
     pub max_players: u32,
     @wire(.Varint, max = 5) pub protocol: u32,
+}
+
+pub const Mode = enum {
+    @json(name = "fast") Fast,
+    Slow,
 }
 
 pub fn main() i32 {
@@ -84,6 +90,14 @@ class AnnotationsTest(unittest.TestCase):
 
     def test_completion_of_annotation_fields(self):
         labels = self.completion_labels("@json(name = KEY)", len("@json("))
+        self.assertEqual(labels[:2], ["name", "skip"])
+
+    def test_hover_on_variant_annotation(self):
+        h = hover_text(self.c.request("textDocument/hover", self.at("@json(name = \"fast\")", 0, 2)))
+        self.assertIn("The JSON key of a field.", h)
+
+    def test_completion_in_variant_annotation(self):
+        labels = self.completion_labels("@json(name = \"fast\")", len("@json("))
         self.assertEqual(labels[:2], ["name", "skip"])
 
     def test_completion_of_positional_enum_argument(self):

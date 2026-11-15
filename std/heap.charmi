@@ -460,17 +460,34 @@ pub const Leaks = struct {
 /// `Gpa.deinit` with live allocations: a value, never an abort or a print.
 pub const GpaError = enum { Leaked(Leaks) }
 
-// Size classes 16 B .. 32 KiB (powers of two), carved from slabs of 64 KiB
-// (256 KiB from 8 KiB up; phase 7h raised the largest class from 2 KiB:
-// a mapping per block made 8 threads wait on the kernel, D-521); larger
-// blocks, or blocks aligned above 64, come from the backing.
-const CLASSES: usize = 12
-const LARGE: usize = 12
+// Size classes 16 B .. 256 KiB (powers of two), carved from slabs of 64 KiB
+// (256 KiB from 8 KiB up, 2 MiB from 64 KiB up; phase 7h raised the largest
+// class from 2 KiB, wave 21 from 32 KiB: a mapping per block made threads
+// wait on the kernel, D-521, D-2900); larger blocks, or blocks aligned above
+// 64, come from the backing.
+const CLASSES: usize = 15
+const LARGE: usize = 15
 const SLAB: usize = 65536
 const BIG_SLAB: usize = 262144
+const HUGE_SLAB: usize = 2097152
+// A slab's first HDR bytes: the slab list's links, its size, its live
+// blocks and its class.  An empty slab goes back to the backing unless it
+// is its heap's one kept empty slab of that class (D-2901).
+const SLAB_NEXT: usize = 0
+const SLAB_SIZE: usize = 8
+const SLAB_PREV: usize = 16
+const SLAB_LIVE: usize = 24
 // Every block has a 64-byte header just before it: magic, size, align,
-// class, prev, next (the live list, or the free list's link), base, total.
+// class, prev, next (the live list, or the free list: both doubly linked),
+// base (a small block's slab), total (a large block's mapping size).
 pub(package) const HDR: usize = 64
+const B_SIZE: usize = 8
+const B_ALIGN: usize = 16
+const B_CLASS: usize = 24  // the class, and the heap from bit 8
+const B_PREV: usize = 32
+const B_NEXT: usize = 40
+const B_BASE: usize = 48
+const B_TOTAL: usize = 56
 const MAGIC_LIVE: usize = 0x4c495645
 const MAGIC_FREE: usize = 0x46524545
 // A freed small block's bytes are overwritten with this (phase 7h, D-521):
@@ -485,15 +502,31 @@ const POISON: u8 = 0xdd
 // it came from (its header names it), whichever thread frees it.  A heap:
 //   +0 lock word (u32)  +8 live list  +16 slab list
 //   +24 live allocations  +32 total allocations  +40 free lists (CLASSES words)
-//   +144 live bytes  +152 peak live bytes
-// then the shared words (`G_AT`: the bad frees, an atomic counter, and the
-// large-mapping cache's lock word), then that cache (`CACHE_AT`: CACHED
-// pairs of base and total).  No counter is shared by every call: a word
-// all threads write is a cache line they all fight over (measured: most of
-// the time of 8 threads, D-521).
+//   +160 the classes with a kept empty slab (a bit each)  +168 peak slack (`Credit`)
+// then the shared words (`G_AT`), then the large-mapping cache (`CACHE_AT`:
+// CACHED pairs of base and total).  No word is written by every call: a
+// word all threads write is a cache line they all fight over (measured: most
+// of the time of 8 threads, D-521; the exact peak is kept by credit,
+// `Credit`, D-2904).
 const GPA_STRIPES: usize = 16
 const STRIPE_REC: usize = 192
+const H_LIVE_LIST: usize = 8
+const H_SLABS: usize = 16
+const H_LIVE: usize = 24
+const H_TOTAL: usize = 32
+const H_FREE: usize = 40
+const H_KEPT: usize = 160
+const H_SLACK: usize = 168
 const G_AT: usize = 16 * 192
+// The shared words: bad frees (atomic), the peak live bytes and its lock
+// word (`Credit`), the cache's lock word, the mappings taken from and given
+// back to the backing (atomic; slabs and large blocks, for tests, D-2900).
+const G_BAD: usize = G_AT
+const G_PEAK: usize = G_AT + 8
+const G_PEAK_LOCK: usize = G_AT + 16
+const G_CACHE_LOCK: usize = G_AT + 24
+const G_MAPS: usize = G_AT + 32
+const G_UNMAPS: usize = G_AT + 40
 const CACHE_AT: usize = 16 * 192 + 64
 const CACHED: usize = 32
 // A mapping of at most this many bytes is kept for reuse when freed.
@@ -511,6 +544,7 @@ unsafe fn set_raw(dst: *mut u8, v: u8, n: usize) void
 
 // The slab size of class `c`.
 fn slab_size(c: usize) usize {
+    if c >= 12 { return HUGE_SLAB }
     if c >= 9 { return BIG_SLAB }
     SLAB
 }
@@ -529,6 +563,11 @@ fn class_of(size: usize, align: usize) usize {
         c += 1
     }
     LARGE
+}
+
+// The bit of class `c` in a heap's kept-empty-slab word.
+fn class_bit(c: usize) usize {
+    1usize.shl_wrapping(c)
 }
 
 // The distance between two blocks of class `c` in a slab.
@@ -590,28 +629,180 @@ unsafe fn unlock_class(k: usize) void {
     unsafe { sys.unlock_word(@bit_cast(*mut u32, ptr_at(k))) }
 }
 
-// Adds `n` to the live bytes of the heap `k` (its lock held), and its peak.
-// SAFETY: `k` is a heap of a live Gpa state, locked by the caller.
-unsafe fn add_bytes(k: usize, n: usize) void {
-    // SAFETY: the caller's guarantee; the words are read atomically by
-    // `gpa_stats`, so they are written atomically too.
+// Peak accounting by credit (D-2904; the platform allocator's form, the
+// Gpa's is `spend` / `give` / `settle`).  A set of PEAK_STRIPES slack words
+// (one per Gpa heap or counter stripe: `first + i * step`), a peak word and
+// a lock word.  A stripe's slack is how many bytes may still be allocated
+// through it before the live total passes the recorded peak, so at every
+// moment `peak - live` is the sum of the slack words.  An allocation spends
+// its own stripe's slack (an atomic add on its own cache line); a free gives
+// the bytes back as slack of the freeing stripe.  Only an allocation its
+// stripe has too little slack for goes further: under the lock it takes the
+// other stripes' slack and raises the peak by what is still missing.  So the
+// peak is exact -- the largest live total of an order of the calls that
+// keeps each thread's order -- with no word every call writes: one shared
+// live counter cost 3 to 10 times the CPU time of 8 threads' small-block
+// churn, and the per-heap counters of D-521 gave only a lower bound.  A
+// slack word above ISIZE_MAX is a debt (a negative value).
+const PEAK_STRIPES: usize = 16
+const Credit = struct {
+    first: usize,
+    step: usize,
+    peak: usize,
+    lock: usize,
+}
+
+fn slack_at(cr: Credit, i: usize) usize {
+    cr.first +% (i & (PEAK_STRIPES -% 1)) *% cr.step
+}
+
+// Spends `n` bytes of the stripe `i`'s slack.
+// SAFETY: `cr` names words every thread accesses atomically.
+unsafe fn charge(cr: Credit, i: usize, n: usize) void {
+    let own = slack_at(cr, i)
+    // SAFETY: the caller's guarantee.
     unsafe {
-        let now = load(k +% 144) +% n
-        sys.atomic_store(usize, word(k +% 144), now, sys.RELAXED)
-        if now > load(k +% 152) { sys.atomic_store(usize, word(k +% 152), now, sys.RELAXED) }
+        let left = sys.atomic_add(usize, word(own), 0usize -% n, sys.RELAXED) -% n
+        if left <= ISIZE_MAX { return }
+        lock_class(cr.lock)
+        var j: usize = 0
+        while j < PEAK_STRIPES and sys.atomic_load(usize, word(own), sys.RELAXED) > ISIZE_MAX {
+            let other = slack_at(cr, j)
+            let v = sys.atomic_load(usize, word(other), sys.RELAXED)
+            if other != own and
+                v != 0 and
+                v <= ISIZE_MAX and
+                sys.atomic_cmpxchg(usize, word(other), v, 0, sys.RELAXED, sys.RELAXED) == v {
+                let _ = sys.atomic_add(usize, word(own), v, sys.RELAXED)
+            }
+            j += 1
+        }
+        // What no slack covers raises the peak (once: a debt is cleared
+        // by the one call whose exchange succeeds).
+        var debt = sys.atomic_load(usize, word(own), sys.RELAXED)
+        while debt > ISIZE_MAX {
+            if sys.atomic_cmpxchg(usize, word(own), debt, 0, sys.RELAXED, sys.RELAXED) == debt {
+                let _ = sys.atomic_add(usize, word(cr.peak), 0usize -% debt, sys.RELAXED)
+                break
+            }
+            debt = sys.atomic_load(usize, word(own), sys.RELAXED)
+        }
+        unlock_class(cr.lock)
     }
 }
 
-// SAFETY: as `add_bytes`.
-unsafe fn sub_bytes(k: usize, n: usize) void {
+// The Gpa's form of `charge` and `refund`: a heap's slack changes only
+// under its lock (which every call holds anyway), so the common path is a
+// plain store: two more atomic adds per allocation and free doubled the CPU
+// time of 8 threads' churn over the process Gpa (D-2904).  `spend` leaves a
+// debt for `settle`, which runs after the heap's lock is released.
+
+// Spends `n` bytes of the slack of the heap `k`; false when that left a debt.
+// SAFETY: `k` is a heap of a live Gpa state, locked by the caller.
+unsafe fn spend(k: usize, n: usize) bool {
+    // SAFETY: the caller's guarantee; `live_and_peak` reads the word atomically.
+    unsafe {
+        let left = load(k +% H_SLACK) -% n
+        sys.atomic_store(usize, word(k +% H_SLACK), left, sys.RELAXED)
+        left <= ISIZE_MAX
+    }
+}
+
+// Gives `n` bytes back as the slack of the heap `k`.
+// SAFETY: as `spend`.
+unsafe fn give(k: usize, n: usize) void {
     // SAFETY: the caller's guarantee.
-    unsafe { sys.atomic_store(usize, word(k +% 144), load(k +% 144) -% n, sys.RELAXED) }
+    unsafe { sys.atomic_store(usize, word(k +% H_SLACK), load(k +% H_SLACK) +% n, sys.RELAXED) }
+}
+
+// Clears the debt `spend` left in the heap `k`: under the peak's lock, takes
+// the other heaps' slack (each under its own lock) until the debt is
+// covered, and raises the peak by what is still missing.  The peak's lock
+// comes before any heap's (`gpa_lock_all` takes it first).
+// SAFETY: `k` is a heap of the live Gpa state `st`, not locked by the caller.
+unsafe fn settle(st: *mut GpaState, k: usize) void {
+    let s = state_at(st)
+    // SAFETY: the caller's guarantee; every slack word is changed under its
+    // heap's lock.
+    unsafe {
+        lock_class(s +% G_PEAK_LOCK)
+        // Read without k's lock: only a bound for the stealing; what is
+        // left is read again under the lock below (a surplus stays as k's slack).
+        let debt = 0usize -% sys.atomic_load(usize, word(k +% H_SLACK), sys.RELAXED)
+        var got: usize = 0
+        var j: usize = 0
+        while j < GPA_STRIPES and got < debt and debt <= ISIZE_MAX {
+            let other = s +% j *% STRIPE_REC
+            // A heap with no slack is skipped without its lock (its slack
+            // grows only by a free, which may come after this read anyway).
+            let seen = sys.atomic_load(usize, word(other +% H_SLACK), sys.RELAXED)
+            if other != k and seen != 0 and seen <= ISIZE_MAX {
+                lock_class(other)
+                let v = load(other +% H_SLACK)
+                if v != 0 and v <= ISIZE_MAX {
+                    sys.atomic_store(usize, word(other +% H_SLACK), 0, sys.RELAXED)
+                    got = got +% v
+                }
+                unlock_class(other)
+            }
+            j += 1
+        }
+        lock_class(k)
+        give(k, got)
+        let left = load(k +% H_SLACK)
+        if left > ISIZE_MAX {
+            sys.atomic_store(usize, word(k +% H_SLACK), 0, sys.RELAXED)
+            sys.atomic_store(usize, word(s +% G_PEAK), load(s +% G_PEAK) -% left, sys.RELAXED)
+        }
+        unlock_class(k)
+        unlock_class(s +% G_PEAK_LOCK)
+    }
+}
+
+// Gives `n` bytes back as the stripe `i`'s slack.
+// SAFETY: as `charge`.
+unsafe fn refund(cr: Credit, i: usize, n: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe { let _ = sys.atomic_add(usize, word(slack_at(cr, i)), n, sys.RELAXED) }
+}
+
+// The live bytes and the peak: exact when no call runs at the same time.
+// SAFETY: as `charge`.
+unsafe fn live_and_peak(cr: Credit) (usize, usize) {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let peak = sys.atomic_load(usize, word(cr.peak), sys.RELAXED)
+        var slack: usize = 0
+        var j: usize = 0
+        while j < PEAK_STRIPES {
+            slack = slack +% sys.atomic_load(usize, word(slack_at(cr, j)), sys.RELAXED)
+            j += 1
+        }
+        (peak -% slack, peak)
+    }
+}
+
+// The credit words of the Gpa state `st`.
+fn gpa_credit(st: *mut GpaState) Credit {
+    comptime if GPA_STRIPES != PEAK_STRIPES { @compile_error("a Gpa heap per credit stripe") }
+    comptime if H_FREE + CLASSES * 8 > H_KEPT or H_SLACK + 8 > STRIPE_REC {
+        @compile_error("the heap record's words overlap")
+    }
+    let s = state_at(st)
+    Credit { first: s +% H_SLACK, step: STRIPE_REC, peak: s +% G_PEAK, lock: s +% G_PEAK_LOCK }
+}
+
+// Adds 1 to the shared counter at `off` (G_BAD, G_MAPS, G_UNMAPS).
+// SAFETY: `st` is a live Gpa state and `off` one of its atomic counters.
+unsafe fn count(st: *mut GpaState, off: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe { let _ = sys.atomic_add(usize, word(state_at(st) +% off), 1, sys.RELAXED) }
 }
 
 // SAFETY: `st` is a live Gpa state.
 unsafe fn bad_free(st: *mut GpaState) void {
-    // SAFETY: the caller's guarantee; the counter is an atomic word.
-    unsafe { let _ = sys.atomic_add(usize, word(state_at(st) +% G_AT), 1, sys.RELAXED) }
+    // SAFETY: the caller's guarantee.
+    unsafe { count(st, G_BAD) }
 }
 
 // A cached mapping of at least `total` bytes (at most twice that), taken
@@ -656,30 +847,91 @@ unsafe fn cache_put(st: *mut GpaState, base: usize, total: usize) bool {
     }
 }
 
+// Pushes the block `b` on the doubly linked list whose head is the word `fl`
+// (a heap's live list or one of its free lists).
+// SAFETY: `fl` is a list of a locked heap, `b` a block header not on it.
+unsafe fn list_push(fl: usize, b: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let head = load(fl)
+        store(b +% B_PREV, 0)
+        store(b +% B_NEXT, head)
+        if head != 0 { store(head +% B_PREV, b) }
+        store(fl, b)
+    }
+}
+
+// Takes the block `b` off the list `fl` (as `list_push`).
+// SAFETY: `fl` is a list of a locked heap and `b` is on it.
+unsafe fn list_unlink(fl: usize, b: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let prev = load(b +% B_PREV)
+        let next = load(b +% B_NEXT)
+        if prev != 0 { store(prev +% B_NEXT, next) } else { store(fl, next) }
+        if next != 0 { store(next +% B_PREV, prev) }
+    }
+}
+
 // Carves a fresh slab into the free list `fl` of class `c` of the heap `k`;
 // false when the backing has no memory.  Apart from `gpa_alloc` to keep its
 // frame small (it is a layer, D-224 (f)).
-// SAFETY: `k` is a locked heap of a live Gpa state, `fl` its list of class `c`.
-unsafe fn refill(backing: Allocator, k: usize, fl: usize, c: usize) bool {
+// SAFETY: `k` is a locked heap of the live Gpa state `st`, `fl` its list of class `c`.
+unsafe fn refill(st: *mut GpaState, backing: Allocator, k: usize, fl: usize, c: usize) bool {
     let size = slab_size(c)
     let Ok(slab) = backing.bytes(size, HDR) else { return false }
     // SAFETY: the caller's guarantee; the slab is fresh: its first HDR
-    // bytes hold the slab list's link and the slab's size.
+    // bytes are the slab's own (SLAB_*).
     unsafe {
+        count(st, G_MAPS)
         let s = addr_of(slab)
-        store(s, load(k +% 16))
-        store(s +% 8, size)
-        store(k +% 16, s)
+        let head = load(k +% H_SLABS)
+        store(s +% SLAB_NEXT, head)
+        store(s +% SLAB_PREV, 0)
+        if head != 0 { store(head +% SLAB_PREV, s) }
+        store(s +% SLAB_SIZE, size)
+        store(s +% SLAB_LIVE, 0)
+        store(k +% H_SLABS, s)
         let step = stride(c)
         var b = s +% HDR
         while b +% step <= s +% size {
             store(b, MAGIC_FREE)
-            store(b +% 40, load(fl))
-            store(fl, b)
+            store(b +% B_BASE, s)
+            list_push(fl, b)
             b = b +% step
         }
     }
     true
+}
+
+// Gives the empty slab `s` of class `c` back to the backing: its blocks
+// leave the free list `fl`, the slab the heap `k`'s slab list (D-2901).
+// SAFETY: `k` is a locked heap of the live Gpa state `st`; `s` is its slab
+// of class `c`, every block of it free.
+unsafe fn release_slab(
+    st: *mut GpaState,
+    backing: Allocator,
+    k: usize,
+    fl: usize,
+    c: usize,
+    s: usize,
+) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let size = load(s +% SLAB_SIZE)
+        let step = stride(c)
+        var b = s +% HDR
+        while b +% step <= s +% size {
+            list_unlink(fl, b)
+            b = b +% step
+        }
+        let prev = load(s +% SLAB_PREV)
+        let next = load(s +% SLAB_NEXT)
+        if prev != 0 { store(prev +% SLAB_NEXT, next) } else { store(k +% H_SLABS, next) }
+        if next != 0 { store(next +% SLAB_PREV, prev) }
+        backing.free_bytes(ptr_at(s), size, HDR)
+        count(st, G_UNMAPS)
+    }
 }
 
 // The header of a fresh large block (from the cache or the backing), its
@@ -693,18 +945,19 @@ unsafe fn large_block(st: *mut GpaState, backing: Allocator, size: usize, align:
     // SAFETY: the caller's guarantee; the cache is used under its lock.
     unsafe {
         if room == HDR {
-            let cl = state_at(st) +% G_AT +% 24
+            let cl = state_at(st) +% G_CACHE_LOCK
             lock_class(cl)
             got = cache_take(st, total)
             unlock_class(cl)
         }
         if got.0 == 0 {
             let Ok(base) = backing.bytes(total, room) else { return 0 }
+            count(st, G_MAPS)
             got = (addr_of(base), total)
         }
         let hdr = got.0 +% (room -% HDR)
-        store(hdr +% 48, got.0)
-        store(hdr +% 56, got.1)
+        store(hdr +% B_BASE, got.0)
+        store(hdr +% B_TOTAL, got.1)
         hdr
     }
 }
@@ -727,15 +980,19 @@ pub(package) unsafe fn gpa_alloc(
     unsafe {
         lock_class(k)
         if c < CLASSES {
-            let fl = k +% 40 +% c *% 8
-            if load(fl) == 0 and not refill(backing, k, fl, c) {
+            let fl = k +% H_FREE +% c *% 8
+            if load(fl) == 0 and not refill(st, backing, k, fl, c) {
                 unlock_class(k)
                 return Err(OOM)
             }
             hdr = load(fl)
-            store(fl, load(hdr +% 40))
-            store(hdr +% 48, 0)
-            store(hdr +% 56, 0)
+            list_unlink(fl, hdr)
+            store(hdr +% B_TOTAL, 0)
+            let s = load(hdr +% B_BASE)
+            let used = load(s +% SLAB_LIVE)
+            // The heap's kept empty slab of the class is in use again.
+            if used == 0 { store(k +% H_KEPT, load(k +% H_KEPT) & ~class_bit(c)) }
+            store(s +% SLAB_LIVE, used +% 1)
         } else {
             hdr = large_block(st, backing, size, align)
             if hdr == 0 {
@@ -744,19 +1001,16 @@ pub(package) unsafe fn gpa_alloc(
             }
         }
         store(hdr, MAGIC_LIVE)
-        store(hdr +% 8, size)
-        store(hdr +% 16, align)
-        store(hdr +% 24, c | (h << 8))
+        store(hdr +% B_SIZE, size)
+        store(hdr +% B_ALIGN, align)
+        store(hdr +% B_CLASS, c | (h << 8))
         // Link into the heap's live list.
-        let head = load(k +% 8)
-        store(hdr +% 32, 0)
-        store(hdr +% 40, head)
-        if head != 0 { store(head +% 32, hdr) }
-        store(k +% 8, hdr)
-        store(k +% 24, load(k +% 24) +% 1)
-        store(k +% 32, load(k +% 32) +% 1)
-        add_bytes(k, size)
+        list_push(k +% H_LIVE_LIST, hdr)
+        store(k +% H_LIVE, load(k +% H_LIVE) +% 1)
+        store(k +% H_TOTAL, load(k +% H_TOTAL) +% 1)
+        let covered = spend(k, size)
         unlock_class(k)
+        if not covered { settle(st, k) }
         Ok(ptr_at(hdr +% HDR))
     }
 }
@@ -771,8 +1025,8 @@ unsafe fn live_header(st: *mut GpaState, p: *mut u8) usize {
     unsafe {
         if a < HDR or
             load(a -% HDR) != MAGIC_LIVE or
-            (load(a -% HDR +% 24) & 255) > LARGE or
-            (load(a -% HDR +% 24) >> 8) >= GPA_STRIPES {
+            (load(a -% HDR +% B_CLASS) & 255) > LARGE or
+            (load(a -% HDR +% B_CLASS) >> 8) >= GPA_STRIPES {
             bad_free(st)
             return 0
         }
@@ -788,7 +1042,7 @@ pub(package) unsafe fn gpa_block(p: *mut u8) ?(usize, usize) {
     // SAFETY: the caller's guarantee (see above).
     unsafe {
         if a < HDR or load(a -% HDR) != MAGIC_LIVE { return None }
-        Some((load((a -% HDR) +% 8), load((a -% HDR) +% 16)))
+        Some((load((a -% HDR) +% B_SIZE), load((a -% HDR) +% B_ALIGN)))
     }
 }
 
@@ -798,7 +1052,7 @@ pub(package) unsafe fn gpa_free(st: *mut GpaState, backing: Allocator, p: *mut u
     unsafe {
         let hdr = live_header(st, p)
         if hdr == 0 { return }
-        let w = load(hdr +% 24)
+        let w = load(hdr +% B_CLASS)
         let c = w & 255
         let k = state_at(st) +% (w >> 8) *% STRIPE_REC
         lock_class(k)
@@ -808,35 +1062,60 @@ pub(package) unsafe fn gpa_free(st: *mut GpaState, backing: Allocator, p: *mut u
             bad_free(st)
             return
         }
-        let size = load(hdr +% 8)
-        let prev = load(hdr +% 32)
-        let next = load(hdr +% 40)
-        if prev != 0 { store(prev +% 40, next) } else { store(k +% 8, next) }
-        if next != 0 { store(next +% 32, prev) }
-        store(k +% 24, load(k +% 24) -% 1)
+        let size = load(hdr +% B_SIZE)
+        list_unlink(k +% H_LIVE_LIST, hdr)
+        store(k +% H_LIVE, load(k +% H_LIVE) -% 1)
         store(hdr, MAGIC_FREE)
         if c < CLASSES {
-            set_raw(ptr_at(hdr +% HDR), POISON, class_size(c))
-            let fl = k +% 40 +% c *% 8
-            store(hdr +% 40, load(fl))
-            store(fl, hdr)
+            // Only the live bytes: the rest of the class's room is poison
+            // already (or fresh zeros; `gpa_resize` poisons a shrunk tail).
+            set_raw(ptr_at(hdr +% HDR), POISON, size)
+            free_small(st, backing, k, c, hdr)
         } else {
-            let align = load(hdr +% 16)
+            let align = load(hdr +% B_ALIGN)
             var room = align
             if room < HDR { room = HDR }
-            let base = load(hdr +% 48)
-            let total = load(hdr +% 56)
+            let base = load(hdr +% B_BASE)
+            let total = load(hdr +% B_TOTAL)
             var kept = false
             if room == HDR {
-                let cl = state_at(st) +% G_AT +% 24
+                let cl = state_at(st) +% G_CACHE_LOCK
                 lock_class(cl)
                 kept = cache_put(st, base, total)
                 unlock_class(cl)
             }
-            if not kept { backing.free_bytes(ptr_at(base), total, room) }
+            if not kept {
+                backing.free_bytes(ptr_at(base), total, room)
+                count(st, G_UNMAPS)
+            }
         }
-        sub_bytes(k, size)
+        give(k, size)
         unlock_class(k)
+    }
+}
+
+// Puts the freed block `hdr` of class `c` back on its heap's free list;
+// when that empties its slab, the slab is kept (the heap's first empty one
+// of the class) or given back (D-2901).  Apart from `gpa_free` to keep its
+// frame small.
+// SAFETY: `k` is the locked heap of the live Gpa state `st` that `hdr`
+// belongs to; `hdr` is a block of class `c` just taken off the live list.
+unsafe fn free_small(st: *mut GpaState, backing: Allocator, k: usize, c: usize, hdr: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let fl = k +% H_FREE +% c *% 8
+        list_push(fl, hdr)
+        let s = load(hdr +% B_BASE)
+        let used = load(s +% SLAB_LIVE) -% 1
+        store(s +% SLAB_LIVE, used)
+        if used != 0 { return }
+        let bit = class_bit(c)
+        let kept = load(k +% H_KEPT)
+        if kept & bit == 0 {
+            store(k +% H_KEPT, kept | bit)
+        } else {
+            release_slab(st, backing, k, fl, c, s)
+        }
     }
 }
 
@@ -852,41 +1131,65 @@ pub(package) unsafe fn gpa_resize(
     unsafe {
         let hdr = live_header(st, p)
         if hdr == 0 { return false }
-        let c = load(hdr +% 24) & 255
-        let k = state_at(st) +% (load(hdr +% 24) >> 8) *% STRIPE_REC
+        let c = load(hdr +% B_CLASS) & 255
+        let k = state_at(st) +% (load(hdr +% B_CLASS) >> 8) *% STRIPE_REC
         lock_class(k)
         if load(hdr) != MAGIC_LIVE {
             unlock_class(k)
             bad_free(st)
             return false
         }
-        let old = load(hdr +% 8)
+        let old = load(hdr +% B_SIZE)
         if c < CLASSES {
             if new_size > class_size(c) {
                 unlock_class(k)
                 return false
             }
+            // A shrunk tail is poisoned now (`gpa_free` poisons the live bytes).
+            if new_size < old { set_raw(ptr_at(hdr +% HDR +% new_size), POISON, old -% new_size) }
         } else {
-            let align = load(hdr +% 16)
+            let align = load(hdr +% B_ALIGN)
             var room = align
             if room < HDR { room = HDR }
             let total = new_size.checked_add(room) ?? 0
             if total == 0 or
-                not backing.resize_bytes(ptr_at(load(hdr +% 48)), load(hdr +% 56), total, room) {
+                not backing.resize_bytes(
+                    ptr_at(load(hdr +% B_BASE)),
+                    load(hdr +% B_TOTAL),
+                    total,
+                    room,
+                ) {
                 unlock_class(k)
                 return false
             }
-            store(hdr +% 56, total)
+            store(hdr +% B_TOTAL, total)
         }
-        store(hdr +% 8, new_size)
-        if new_size >= old { add_bytes(k, new_size -% old) } else { sub_bytes(k, old -% new_size) }
+        store(hdr +% B_SIZE, new_size)
+        var covered = true
+        if new_size >= old { covered = spend(k, new_size -% old) } else { give(k, old -% new_size) }
         unlock_class(k)
+        if not covered { settle(st, k) }
         true
     }
 }
 
+// The mappings the Gpa `st` has taken from its backing and given back
+// (slabs and large blocks; a cached mapping counts once): how tests count
+// the system calls behind a workload instead of timing it (D-2900).
+// SAFETY: `st` is a live Gpa state.
+pub(package) unsafe fn gpa_mappings(st: *mut GpaState) (usize, usize) {
+    // SAFETY: the caller's guarantee; atomic counters.
+    unsafe {
+        let s = state_at(st)
+        (
+            sys.atomic_load(usize, word(s +% G_MAPS), sys.RELAXED),
+            sys.atomic_load(usize, word(s +% G_UNMAPS), sys.RELAXED),
+        )
+    }
+}
+
 // SAFETY: `st` is a live Gpa state.  Exact when no call of the Gpa runs at
-// the same time.
+// the same time; the peak is exact with any number of threads (D-2904).
 pub(package) unsafe fn gpa_stats(st: *mut GpaState) GpaStats {
     // SAFETY: the caller's guarantee (see above); the counters are read
     // with atomic loads.
@@ -894,41 +1197,30 @@ pub(package) unsafe fn gpa_stats(st: *mut GpaState) GpaStats {
         let s = state_at(st)
         var live: usize = 0
         var total: usize = 0
-        var bytes: usize = 0
-        var peak: usize = 0
         var c: usize = 0
         while c < GPA_STRIPES {
             let k = s +% c *% STRIPE_REC
-            live = live +% sys.atomic_load(usize, word(k +% 24), sys.RELAXED)
-            total = total +% sys.atomic_load(usize, word(k +% 32), sys.RELAXED)
-            bytes = bytes +% sys.atomic_load(usize, word(k +% 144), sys.RELAXED)
-            let p = sys.atomic_load(usize, word(k +% 152), sys.RELAXED)
-            if p > peak { peak = p }
+            live = live +% sys.atomic_load(usize, word(k +% H_LIVE), sys.RELAXED)
+            total = total +% sys.atomic_load(usize, word(k +% H_TOTAL), sys.RELAXED)
             c += 1
         }
-        // One thread's blocks live in one heap, whose peak is exact; with
-        // several threads the true peak is at least the largest heap's
-        // and the current total (a lower bound, D-521).
-        if bytes <= ISIZE_MAX and bytes > peak { peak = bytes }
-        let g = s +% G_AT +% 8
-        if peak <= ISIZE_MAX {
-            let before = sys.atomic_max(usize, word(g), peak, sys.RELAXED)
-            if before > peak { peak = before }
-        }
+        let bytes = live_and_peak(gpa_credit(st))
         GpaStats {
             live_allocations: live,
-            live_bytes: bytes,
-            peak_bytes: peak,
+            live_bytes: bytes.0,
+            peak_bytes: bytes.1,
             total_allocations: total,
-            bad_frees: sys.atomic_load(usize, word(s +% G_AT), sys.RELAXED),
+            bad_frees: sys.atomic_load(usize, word(s +% G_BAD), sys.RELAXED),
         }
     }
 }
 
-// Takes every heap's lock, in order, then the cache's (C's
+// Takes the peak's lock, every heap's, in order, then the cache's (C's
 // `malloc_disable`, D-509).
 // SAFETY: `st` is a live Gpa state; `gpa_unlock_all` follows.
 pub(package) unsafe fn gpa_lock_all(st: *mut GpaState) void {
+    // SAFETY: the caller's guarantee.
+    unsafe { lock_class(state_at(st) +% G_PEAK_LOCK) }
     var c: usize = 0
     while c < GPA_STRIPES {
         // SAFETY: the caller's guarantee.
@@ -936,19 +1228,21 @@ pub(package) unsafe fn gpa_lock_all(st: *mut GpaState) void {
         c += 1
     }
     // SAFETY: as above.
-    unsafe { lock_class(state_at(st) +% G_AT +% 24) }
+    unsafe { lock_class(state_at(st) +% G_CACHE_LOCK) }
 }
 
 // SAFETY: `gpa_lock_all(st)` took the locks.
 pub(package) unsafe fn gpa_unlock_all(st: *mut GpaState) void {
     // SAFETY: the caller's guarantee.
-    unsafe { unlock_class(state_at(st) +% G_AT +% 24) }
+    unsafe { unlock_class(state_at(st) +% G_CACHE_LOCK) }
     var c: usize = 0
     while c < GPA_STRIPES {
         // SAFETY: the caller's guarantee.
         unsafe { unlock_class(state_at(st) +% c *% STRIPE_REC) }
         c += 1
     }
+    // SAFETY: as above.
+    unsafe { unlock_class(state_at(st) +% G_PEAK_LOCK) }
 }
 
 /// The general-purpose allocator over a backing allocator, with leak
@@ -996,23 +1290,23 @@ pub const Gpa = @satisfies(mem.RawAllocator) linear struct {
             var c: usize = 0
             while c < GPA_STRIPES {
                 let k = s +% c *% STRIPE_REC
-                var h = load(k +% 8)
+                var h = load(k +% H_LIVE_LIST)
                 while h != 0 {
-                    let next = load(h +% 40)
+                    let next = load(h +% B_NEXT)
                     leaks.allocations = leaks.allocations +% 1
-                    leaks.bytes = leaks.bytes +% load(h +% 8)
-                    if (load(h +% 24) & 255) == LARGE {
-                        let align = load(h +% 16)
+                    leaks.bytes = leaks.bytes +% load(h +% B_SIZE)
+                    if (load(h +% B_CLASS) & 255) == LARGE {
+                        let align = load(h +% B_ALIGN)
                         var room = align
                         if room < HDR { room = HDR }
-                        backing.free_bytes(ptr_at(load(h +% 48)), load(h +% 56), room)
+                        backing.free_bytes(ptr_at(load(h +% B_BASE)), load(h +% B_TOTAL), room)
                     }
                     h = next
                 }
-                var sl = load(k +% 16)
+                var sl = load(k +% H_SLABS)
                 while sl != 0 {
-                    let next = load(sl)
-                    backing.free_bytes(ptr_at(sl), load(sl +% 8), HDR)
+                    let next = load(sl +% SLAB_NEXT)
+                    backing.free_bytes(ptr_at(sl), load(sl +% SLAB_SIZE), HDR)
                     sl = next
                 }
                 c += 1
@@ -1102,6 +1396,8 @@ extern "c" {
     fn posix_memalign(out: *mut ?*mut u8, align: usize, size: usize) i32
     @stack_hint(4096)
     fn free(p: *mut u8)
+    @stack_hint(4096)
+    fn realloc(p: *mut u8, n: usize) ?*mut u8
 }
 
 // The process Gpa's state: at GPA_AT of the global, after the counters.
@@ -1131,32 +1427,32 @@ pub(package) fn llvm_init_words() (*mut u32, *mut u32) {
 }
 
 // The platform allocator's counters (D-520): STRIPES records of 64 bytes --
-// allocations, frees, bytes allocated, bytes freed, each only ever growing
-// (relaxed atomic adds), and the stripe's peak of allocated minus freed --
-// and the peak `process_stats` has reported.  A thread
-// adds to the stripe its thread-local word's address hashes to, so threads
-// rarely share a cache line; the sums are exact whenever no allocation
-// call is in flight.  After std.sys's parking lot (bytes 1024..9220).
+// allocations and frees, each only ever growing (relaxed atomic adds), and
+// the stripe's peak slack (`Credit`, D-2904) -- then the peak and its lock
+// word.  A thread adds to its own stripe (`thread_stripe`), so threads
+// rarely share a cache line; the sums are exact whenever no allocation call
+// is in flight.  After std.sys's parking lot (bytes 1024..9220).
 const COUNTERS_AT: usize = 10240
 const STRIPES: usize = 16
+const STRIPE_SLACK: usize = 16
 const PEAK_AT: usize = COUNTERS_AT + STRIPES * 64
+const PEAK_LOCK_AT: usize = PEAK_AT + 64
 
 fn stripe() usize {
     // SAFETY: the counters lie inside the 16 KiB global.
     unsafe { addr_of(process_state()) +% COUNTERS_AT +% thread_stripe() *% 64 }
 }
 
-// Raises the stripe's peak (+32) to its live bytes (allocated minus freed
-// through it) when they are higher; the stripe's own cache line only.
-// SAFETY: `s` is a counter stripe of the global.
-unsafe fn stripe_peak(s: usize) void {
-    // SAFETY: the caller's guarantee; every access is atomic.
-    unsafe {
-        let live = sys.atomic_load(usize, word(s +% 16), sys.RELAXED) -%
-            sys.atomic_load(usize, word(s +% 24), sys.RELAXED)
-        if live <= ISIZE_MAX and live > sys.atomic_load(usize, word(s +% 32), sys.RELAXED) {
-            sys.atomic_store(usize, word(s +% 32), live, sys.RELAXED)
-        }
+// The platform allocator's credit words.
+fn platform_credit() Credit {
+    comptime if STRIPES != PEAK_STRIPES { @compile_error("a counter stripe per credit stripe") }
+    // SAFETY: only the address is taken.
+    let g = unsafe { addr_of(process_state()) }
+    Credit {
+        first: g +% COUNTERS_AT +% STRIPE_SLACK,
+        step: 64,
+        peak: g +% PEAK_AT,
+        lock: g +% PEAK_LOCK_AT,
     }
 }
 
@@ -1185,8 +1481,7 @@ fn platform_alloc(size: usize, align: usize) AllocError!*mut u8 {
             // SAFETY: the stripe's words.
             unsafe {
                 bump_word(s, 1)
-                bump_word(s +% 16, size)
-                stripe_peak(s)
+                charge(platform_credit(), thread_stripe(), size)
             }
             Ok(q)
         },
@@ -1201,16 +1496,31 @@ unsafe fn platform_free(p: *mut u8, size: usize, align: usize) void {
     // plain `free` (C23: `free_sized` is for `malloc`'s blocks only).
     unsafe {
         bump_word(s +% 8, 1)
-        bump_word(s +% 24, size)
+        refund(platform_credit(), thread_stripe(), size)
         if align <= c_max_align() { c_free(p, size) } else { free(p) }
     }
 }
 
-// The platform's blocks never grow in place (RawAllocator has no moving
-// `realloc`); a block keeps its size, so a sized free names the size
-// `malloc` was given.
+// The platform's blocks never grow in place (`realloc` may move them, so
+// it is `platform_remap`); a block keeps its size, so a sized free names
+// the size `malloc` or `realloc` was given.
 fn platform_resize(old_size: usize, new_size: usize) bool {
     new_size == old_size and new_size > 0
+}
+
+// C's `realloc` for a block of `malloc` (one of `posix_memalign` cannot
+// keep its alignment through `realloc`: None, the caller copies).
+// SAFETY: `p` is a live block of `platform_alloc(old_size, align)`.
+unsafe fn platform_remap(p: *mut u8, old_size: usize, new_size: usize, align: usize) ?*mut u8 {
+    if align > c_max_align() or bad_request(new_size, align) { return None }
+    // SAFETY: the caller's guarantee: a block of `malloc`.
+    let q = unsafe { realloc(p, new_size) } ?? return None
+    // SAFETY: the counter words of the global.
+    unsafe {
+        refund(platform_credit(), thread_stripe(), old_size)
+        charge(platform_credit(), thread_stripe(), new_size)
+    }
+    Some(q)
 }
 
 fn platform_stats() GpaStats {
@@ -1219,36 +1529,18 @@ fn platform_stats() GpaStats {
         let base = addr_of(process_state()) +% COUNTERS_AT
         var allocs: usize = 0
         var frees: usize = 0
-        var bytes_in: usize = 0
-        var bytes_out: usize = 0
-        var top: usize = 0
         var i: usize = 0
         while i < STRIPES {
             let s = base +% i *% 64
             allocs = allocs +% sys.atomic_load(usize, word(s), sys.RELAXED)
             frees = frees +% sys.atomic_load(usize, word(s +% 8), sys.RELAXED)
-            bytes_in = bytes_in +% sys.atomic_load(usize, word(s +% 16), sys.RELAXED)
-            bytes_out = bytes_out +% sys.atomic_load(usize, word(s +% 24), sys.RELAXED)
-            let p = sys.atomic_load(usize, word(s +% 32), sys.RELAXED)
-            if p > top { top = p }
             i += 1
         }
-        let live = bytes_in -% bytes_out
-        var peak = live
-        if top > peak { peak = top }
-        if live <= ISIZE_MAX {
-            let before = sys.atomic_max(
-                usize,
-                word(addr_of(process_state()) +% PEAK_AT),
-                live,
-                sys.RELAXED,
-            )
-            if before > peak { peak = before }
-        }
+        let bytes = live_and_peak(platform_credit())
         GpaStats {
             live_allocations: allocs -% frees,
-            live_bytes: live,
-            peak_bytes: peak,
+            live_bytes: bytes.0,
+            peak_bytes: bytes.1,
             total_allocations: allocs,
             bad_frees: 0,
         }
@@ -1293,6 +1585,21 @@ const ProcessAllocator = @satisfies(mem.RawAllocator) struct {
         }
         platform_resize(old_size, new_size)
     }
+
+    // SAFETY: `p` is a live block of this allocator of `old_size` bytes and `align`; on Some it is not used again
+    pub unsafe fn remap_bytes(
+        self: &Self,
+        p: *mut u8,
+        old_size: usize,
+        new_size: usize,
+        align: usize,
+    ) ?*mut u8 {
+        // The process Gpa moves no block itself (its slabs and mappings
+        // are its own; `Allocator.realloc` copies).
+        if leak_checked() { return None }
+        // SAFETY: the caller's guarantee: `p` is a platform block.
+        unsafe { platform_remap(p, old_size, new_size, align) }
+    }
 }
 
 const PROCESS = ProcessAllocator { unused: 0 }
@@ -1307,9 +1614,8 @@ pub(package) fn process() Allocator {
 
 /// The process allocator's statistics (5f's `env.alloc_stats()`): exact
 /// counts whenever no allocation call runs at the same time.
-/// `peak_bytes` is exact for a program whose blocks are allocated and freed
-/// by one thread; with several, a lower bound (the largest thread's peak, or
-/// the live bytes now).  Without `--leak-check`, `bad_frees` is 0 (the
+/// `peak_bytes` is exact with any number of threads (the largest value the
+/// live bytes ever had, D-2904).  Without `--leak-check`, `bad_frees` is 0 (the
 /// platform allocator checks nothing).
 pub(package) fn process_stats() GpaStats {
     comptime if leak_checked() {
@@ -1529,7 +1835,7 @@ test "Box over a FixedBuffer hands a linear value back" {
 // Phase 7h (D-521): poison, the mapping cache, bad frees; true when all hold.
 fn gpa_checks(gpa: &Gpa) AllocError!bool {
     let p = gpa.alloc_bytes(32, 8)?
-    let big = gpa.alloc_bytes(100000, 8)?
+    let big = gpa.alloc_bytes(400000, 8)?
     var poisoned = false
     // SAFETY: `p` and `big` are live blocks; after the free `p` is read only
     // to check the poison (a slab block stays mapped) and freed again on
@@ -1539,17 +1845,17 @@ fn gpa_checks(gpa: &Gpa) AllocError!bool {
         gpa.free_bytes(p, 32, 8)
         poisoned = p.read() == POISON and p.add(31).read() == POISON
         gpa.free_bytes(p, 32, 8)
-        gpa.free_bytes(big, 100000, 8)
+        gpa.free_bytes(big, 400000, 8)
     }
-    let again = gpa.alloc_bytes(90000, 8)?
+    let again = gpa.alloc_bytes(300000, 8)?
     let s = gpa.stats()
     let ok = s.bad_frees == 1 and
         s.live_allocations == 1 and
-        s.live_bytes == 90000 and
-        s.peak_bytes == 100032 and
+        s.live_bytes == 300000 and
+        s.peak_bytes == 400032 and
         addr_of(again) == addr_of(big)
-    // SAFETY: `again` is a live block of 90000 bytes.
-    unsafe { gpa.free_bytes(again, 90000, 8) }
+    // SAFETY: `again` is a live block of 300000 bytes.
+    unsafe { gpa.free_bytes(again, 300000, 8) }
     Ok(poisoned and ok)
 }
 
@@ -1559,4 +1865,127 @@ test "gpa: freed blocks are poisoned, mappings reused, bad frees counted" {
     let d = gpa.deinit()
     testing.expect(d.is_ok())?
     testing.expect(r?)?
+}
+
+// Wave 21 (D-2900): blocks of 40,000 .. 200,000 bytes come from the classes
+// up to 256 KiB, so 1,000 of them allocated and freed in turn take a slab per
+// class (3), not a mapping each.  The mappings, not the time, are counted.
+fn large_class_churn(gpa: &Gpa) AllocError!usize {
+    var i: usize = 0
+    while i < 1000 {
+        let n = 40000 +% (i *% 7919) % 160000
+        let p = gpa.alloc_bytes(n, 8)?
+        // SAFETY: `p` is a live block of `n` bytes.
+        unsafe {
+            p.add(n -% 1).write(1)
+            gpa.free_bytes(p, n, 8)
+        }
+        i += 1
+    }
+    // SAFETY: the Gpa's own state.
+    Ok(unsafe { gpa_mappings(gpa.state) }.0)
+}
+
+test "gpa: blocks up to 256 KiB come from slabs: 3 mappings for 1,000 blocks" {
+    let gpa = Gpa.init(page())?
+    let maps = large_class_churn(&gpa)
+    testing.expect(gpa.deinit().is_ok())?
+    testing.expect(maps? == 3)?
+}
+
+// Wave 21 (D-2901): SMALL_BLOCKS 16-byte blocks fill 4 slabs of 511; freed,
+// 3 slabs go back and 1 is kept, so a block allocated and freed 100 times
+// then maps nothing.  The (maps, unmaps) after the frees and after the churn.
+const SMALL_BLOCKS: usize = 1600
+fn slab_return(gpa: &Gpa) AllocError!((usize, usize), (usize, usize)) {
+    let ptrs = page().alloc(usize, SMALL_BLOCKS)?
+    var i: usize = 0
+    var failed = false
+    while i < SMALL_BLOCKS {
+        match gpa.alloc_bytes(16, 8) {
+            // SAFETY: `ptrs` holds SMALL_BLOCKS words.
+            Ok(p) => unsafe { ptrs.add(i).write(addr_of(p)) },
+            Err(_) => {
+                failed = true
+                break
+            },
+        }
+        i += 1
+    }
+    var j: usize = 0
+    while j < i {
+        // SAFETY: the blocks just allocated, each freed once.
+        unsafe { gpa.free_bytes(ptr_at(ptrs.add(j).read()), 16, 8) }
+        j += 1
+    }
+    // SAFETY: the Gpa's own state; `ptrs` came from `page()` for SMALL_BLOCKS words.
+    let freed = unsafe { gpa_mappings(gpa.state) }
+    unsafe { page().free(usize, ptrs, SMALL_BLOCKS) }
+    if failed { return Err(OOM) }
+    var k: usize = 0
+    while k < 100 {
+        let p = gpa.alloc_bytes(16, 8)?
+        // SAFETY: `p` is a live block of 16 bytes.
+        unsafe { gpa.free_bytes(p, 16, 8) }
+        k += 1
+    }
+    // SAFETY: the Gpa's own state.
+    Ok((freed, unsafe { gpa_mappings(gpa.state) }))
+}
+
+test "gpa: empty slabs go back to the backing, one kept per class" {
+    let gpa = Gpa.init(page())?
+    let r = slab_return(&gpa)
+    testing.expect(gpa.deinit().is_ok())?
+    let (freed, churned) = r?
+    testing.expect(freed.0 == 4 and freed.1 == 3)?
+    testing.expect(churned.0 == 4 and churned.1 == 3)?
+}
+
+// Wave 21 (D-2902): a shrunk tail is poisoned at once, and a free poisons
+// only the live bytes.
+fn shrink_poison(gpa: &Gpa) AllocError!bool {
+    let p = gpa.alloc_bytes(64, 8)?
+    // SAFETY: `p` is a live block of 64 bytes (class 64), shrunk to 16:
+    // its tail stays inside the block, read only to check the poison.
+    unsafe {
+        set_raw(p, 7, 64)
+        let ok = gpa.resize_bytes(p, 64, 16, 8)
+        let tail = p.add(16).read() == POISON and p.add(63).read() == POISON
+        let head = p.read() == 7 and p.add(15).read() == 7
+        gpa.free_bytes(p, 16, 8)
+        Ok(ok and tail and head and p.read() == POISON)
+    }
+}
+
+test "gpa: a shrunk tail is poisoned" {
+    let gpa = Gpa.init(page())?
+    let r = shrink_poison(&gpa)
+    testing.expect(gpa.deinit().is_ok())?
+    testing.expect(r?)?
+}
+
+// Wave 21 (D-2903): the platform allocator moves a block with C's
+// `realloc` (`remap_bytes`), so `Allocator.realloc` makes no new allocation
+// and copies nothing itself; the process Gpa (`--leak-check`) copies.
+fn remap_check() AllocError!bool {
+    let a = process()
+    let p = a.alloc(u8, 100)?
+    // SAFETY: `p` holds 100 bytes; `q` (its successor) 1,000,000.
+    unsafe {
+        set_raw(p, 5, 100)
+        let before = process_stats()
+        let q = a.realloc(u8, p, 100, 1000000)?
+        let after = process_stats()
+        let kept = q.read() == 5 and q.add(99).read() == 5
+        let counted = after.live_bytes == before.live_bytes +% 999900
+        let fresh = after.total_allocations -% before.total_allocations
+        a.free(u8, q, 1000000)
+        if process_checked() { return Ok(kept and counted and fresh == 1) }
+        Ok(kept and counted and fresh == 0)
+    }
+}
+
+test "process allocator: realloc moves a block through C's realloc" {
+    testing.expect(remap_check()?)?
 }

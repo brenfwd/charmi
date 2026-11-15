@@ -3,7 +3,8 @@ D-1720), end to end over JSON-RPC: hover on a function (its declaration or a
 call) names, for each parameter that can hold a reference, whether a call
 borrows it for the call only or the function may keep or return it; a
 function whose parameters hold no reference and a generic get no such line.
-Boundary annotations (D-1721): a parameter declared `@noescape` / `@escapes`
+A parameter stored behind another inside a handle names that parameter
+(D-2853).  Boundary annotations (D-1721): a parameter declared `@noescape` / `@escapes`
 says so in the hover, hover on the attribute explains it, and completion after
 `@` before a parameter offers both."""
 
@@ -208,6 +209,49 @@ class EscapePromiseTest(unittest.TestCase):
             self.c.diagnostics_for(self.uri, 3)
         self.assertIn("escapes", labels)
         self.assertIn("noescape", labels)
+
+
+BEHIND_PROGRAM = """\
+import std.collections.Deque
+import std.fiber.JoinHandle
+import std.fiber.Scheduler
+
+fn put32(q: &mut Deque(JoinHandle(u32)), h: JoinHandle(u32)) void {
+    match q.try_push_back(h) { Ok(_) => {}, Err((_, h2)) => { let _ = h2.join() } }
+}
+
+fn spawn_into(s: &Scheduler, q: &mut Deque(JoinHandle(u32)), x: &mut u32) void {
+    match s.spawn(65536, fn |x| () u32 { *x }) {
+        Ok(h) => put32(q, h),
+        Err((_, f)) => { let _ = f },
+    }
+}
+
+pub fn main() void {}
+"""
+
+
+class EscapeBehindTest(unittest.TestCase):
+    """A parameter stored behind another inside a handle (D-2853): the hover
+    names the parameter whose memory receives it."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("escape_behind.charmi")
+        cls.diags = cls.c.open(cls.uri, BEHIND_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def test_stored_behind_names_the_target(self):
+        line, ch = find(BEHIND_PROGRAM, "fn spawn_into", 0, 3)
+        text = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+        # `x` reaches the fiber through a raw anchor, so it also counts as returned (untracked, D-1720).
+        self.assertIn("`x` may be returned and kept (stored behind `q`)", text)
+        self.assertIn("`q` may be returned and kept;", text)
 
 
 if __name__ == "__main__":
