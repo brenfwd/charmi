@@ -1,7 +1,8 @@
 # 17. Closures
 
 A closure is written `fn |captures| (params) Result { body }`. Captures are listed explicitly: by value
-(`x`), by reference (`&x`) or by mutable reference (`&mut x`). Without captures, leave out the `||`.
+(`x`), by value the closure may change (`var x`), by reference (`&x`) or by mutable reference (`&mut x`).
+Without captures, leave out the `||`.
 
 ```charmi
 import std.collections.List
@@ -25,6 +26,18 @@ fn update(x: &mut u32, comptime F: fn(&mut u32) _, f: F) F.result { f(x) }
 fn make_adder(n: i32) impl fn(i32) i32 {
     fn |n| (x) { x +% n }  // `x: i32` and the result from `impl fn(i32) i32`
 }
+
+// `|var c|`: the closure's own copy of `c`, which its calls change: a counter.
+fn make_counter() impl fn() u32 {
+    let c: u32 = 0
+    fn |var c| () {
+        c +%= 1
+        c
+    }
+}
+
+// Calling a closure with a `var` capture changes it, so a callee takes it as `&mut F` (or writes `var f = f`).
+fn call_twice(comptime F: fn() u32, f: &mut F) u32 { f() +% f() }
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -52,6 +65,11 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "over the limit: {}", over)?
     let add5 = make_adder(5)
     io.println(&mut out, "add5: {}", add5(2))?
+    var next = make_counter()  // a `var`: each call changes the closure's count
+    let first = next()
+    io.println(&mut out, "count: {} {}", first, next())?
+    var other = make_counter()
+    io.println(&mut out, "twice: {}", call_twice(&mut other))?
     var n: u32 = 7
     let doubled = update(&mut n, fn (x) {
         *x = *x *% 2
@@ -71,6 +89,8 @@ add_step: 11, calls: 2
 sorted first 9, found 9
 over the limit: 2
 add5: 7
+count: 1 2
+twice: 3
 first: 14, big: true
 ```
 
@@ -84,6 +104,12 @@ first: 14, big: true
   type, callable as `fn(i32) i32` (linear if it captured a linear value), and the closure leaves its types out.
   It is not a `fn` value: `let f: fn(i32) i32 = make_adder(5)` is an error; `let f = make_adder(5)` keeps its type.
   A returned closure cannot borrow the function's locals (`fn |&mut count|` is B004): capture values.
+- A `var` capture is the closure's own copy, which its body may change, and the change is kept from one call to the
+  next: `make_counter` above counts its calls.  The variable it was copied from is not changed (it may be a
+  `let`).  Calling it changes the closure, so it is a `var` (or passed as `&mut`); a linear `var` capture makes the
+  closure linear, as a by-value one does.
+- A closure returned with `impl fn() u32` that has a `var` capture must be bound with `var` by the caller; a callee
+  that calls such a closure takes it as `&mut F` (`call_twice` above) or rebinds it, `var f = f`.
 - A bound may leave the result to the closure, `comptime F: fn(&mut u32) _, f: F`: the closure's result is what
   its body gives (its tail, or its first `return`), and the callee names it `F.result`, so a helper returns whatever
   its closure returns.  A body that cannot give a type (`None`, `Ok(x)`, a `?`) writes the result:

@@ -228,9 +228,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 ### Closures and inference (phase 11x, 2026-11-11; D-1830, D-1831)
 
 - **`impl fn` follow-ups** (D-3030 reviews, 2026-11-15).  (1) A stateful returned closure (a counter factory) cannot
-  be written: a by-value capture is read-only (T005, whose help suggests `&mut`) and `&mut` of a local is B004 once
-  returned; a mutable by-value capture (`fn |var c| () { c += 1; c }`, the closure then called through a `var`) is
-  lane `closure-var-capture` (M: capture field mutability, call through `&mut self`, linearity).  (2) A fallible
+  be written: done, `fn |var c|` (decision closure-var-capture, lane closure-var-capture); its follow-ups: a capture
+  initializer `|var c = 0|` saving a counter factory's `let c` line (M, not S: decision closure-var-capture, follow-up; lane `closure-capture-init`), and a closure-bound parameter `f: F` whose
+  closure's call takes `&mut self` needing `var f = f` in the callee (Rust's `mut f`; S, a `var` parameter or an
+  implicit mutable copy).  (2) A fallible
   closure-returning function: `!impl fn(..) R` / `E!impl fn(..) R` is S001 today (the error union's payload would be the
   body's `Ok(..)` payload type); lane `closure-return-errunion` (S).  (3) `impl fn` written as a parameter type is
   S001 "expected `,` or `)`"; a parser note naming D-3030 / closure bounds would help (S, same lane).

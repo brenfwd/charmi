@@ -3,7 +3,7 @@ without a type shows the type the expected `fn` type gives it; signature help at
 type argument (`mem.swap(&mut a, &mut b)`) highlights the parameter the argument fills, not `comptime T: type`; the
 same for a closure bound `comptime F: fn(u32) bool` (D-2690), whose closure's parameters hover with the bound's types;
 a function returning `impl fn(u32) u32` (D-3030) hovers with that result; a bound `fn(u32) _` (D-3031) gives the
-closure's parameter its type and the call the closure's result."""
+closure's parameter its type and the call the closure's result; a `|var c|` capture hovers with its type."""
 
 from __future__ import annotations
 
@@ -32,6 +32,13 @@ fn make_adder(n: u32) impl fn(u32) u32 { fn |n| (k) { k +% n } }
 
 fn apply_any(comptime F: fn(u32) _, x: u32, f: F) F.result { f(x) }
 
+fn counter(c: u32) impl fn() u32 {
+    fn |var c| () {
+        c +%= 1
+        c
+    }
+}
+
 const Shape = interface { fn area(self: &Self) u32 }
 
 const Sq = struct {
@@ -48,6 +55,8 @@ pub fn main(env: Env) void {
     _ = big
     let add = make_adder(2)
     _ = add(1)
+    var tick = counter(3)
+    _ = tick()
     let half = apply_any(6, fn (h) { (h / 2) as u64 })
     _ = half
     var a: u32 = 1
@@ -131,6 +140,13 @@ class ClosureInferenceLspTest(unittest.TestCase):
         # D-3030: the signature shows `impl fn(..)` as written; the returned closure's parameter has its type
         self.assertIn("impl fn(u32) u32", self.hover("make_adder(2)", 1))
         self.assertIn("k: u32", self.hover("fn |n| (k)", len("fn |n| (")))
+
+    def test_var_capture(self):
+        # decision closure-var-capture: a `|var c|` capture hovers with its type in the list and in the body, and
+        # the returned closure's `var` binding has its type
+        self.assertIn("c: u32", self.hover("fn |var c|", len("fn |var ")))
+        self.assertIn("c: u32", self.hover("c +%= 1", 0))
+        self.assertIn("impl fn() u32", self.hover("counter(3)", 1))
 
     def test_constrained_type_argument_left_out(self):
         # `comptime S: Shape` is inferred from `s: &S` (lane infer-type-args): the first argument fills `s`

@@ -145,8 +145,13 @@ pub fn capture_field_name(ck: &mut Checker, h: ExprId) ?Text {
             bt = r.to
         }
     }
-    if ck.ts.closure_of(bt).is_some() { return Some(name) }
-    None
+    let ci = ck.ts.closure_of(bt) ?? return None
+    // A `|var c|` capture's field is the closure's to change (decision closure-var-capture).
+    let index = ck.ts.field_index(bt, ck.ds.get_text(name)) ?? return Some(name)
+    if ck.ts.closure_modes(ci).get(index as usize) is Some(m) and *m == types.CaptureMode.Var {
+        return None
+    }
+    Some(name)
 }
 
 /// `c(args)` / `c.call(args)` on a closure: a call of its call function
@@ -235,7 +240,7 @@ pub fn capture_expr(ck: &mut Checker, entry: u32, sp: Span) Abort!ExprId {
             base = mk_field(ck, ce.ty, sp, recv, ce.index, ce.name)?
         },
     }
-    if ce.mode == 0 { return Ok(base) }
+    if by_value(ce.mode) { return Ok(base) }
     let pointee = match ck.ts.kind(ce.ty) {
         Ty.Ref(r) => r.to,
         _ => return Err(Abort.Internal),
@@ -558,7 +563,7 @@ pub fn check_capture(
         }
         return expr.err_expr(ck, cap.span)
     }
-    if cap.mode == 0 {
+    if by_value(cap.mode) {
         let h = check_name_at(ck, bc, cap.name, cap.hygiene, name_span)?
         let ht = coerce.hty(ck, h)
         if core.is_err(ht) { return Ok(h) }
@@ -1057,11 +1062,15 @@ fn finish_closure(
         return expr.err_expr(ck, esp)
     }
     var kind = types.SelfKind.Ref
+    var changes_capture = false  // a `|var c|` capture: the call changes the closure (decision closure-var-capture)
+    for m in modes {
+        if m == CAP_VAR { changes_capture = true }
+    }
     if tys.len == 0 and failed.len == 0 {
         kind = types.SelfKind.NoSelf
     } else if types.is_linear(&mut ck.ts, st)? {
         kind = types.SelfKind.Value
-    } else if types.contains_mut_ref(&mut ck.ts, st)? {
+    } else if changes_capture or types.contains_mut_ref(&mut ck.ts, st)? {
         kind = types.SelfKind.Mut
     }
     var cmodes = List(types.CaptureMode).init(ck.alloc)
@@ -1072,6 +1081,8 @@ fn finish_closure(
                 types.CaptureMode.Ref
             } else if m == 2 {
                 types.CaptureMode.Mut
+            } else if m == CAP_VAR {
+                types.CaptureMode.Var
             } else {
                 types.CaptureMode.Move
             },
@@ -1900,8 +1911,10 @@ fn closure_body(
         var local: ?hir.LocalId = None
         var via_self = self_local
         if is_value {
-            let l = sema.expr.new_local(ck, cb, fname, fty, false, fsp)?
-            if cb.capture_locals.insert(l) is Err(_) {
+            // A linear closure's call owns its captures: a `|var c|` one is a mutable local (decision closure-var-capture).
+            let changeable = fmode == CAP_VAR
+            let l = sema.expr.new_local(ck, cb, fname, fty, changeable, fsp)?
+            if not changeable and cb.capture_locals.insert(l) is Err(_) {
                 return Err(Abort.Internal)
             }
             let pb = ck.hir.add_pat(fsp, fty, hir.HPatKind.Bind(hir.HPatBind { local: l }))?
@@ -2003,8 +2016,14 @@ pub const Entry = enum {
     Other,
 }
 
+/// `Capture.mode` of a `|var c|` capture: by value, and the closure may change its copy (decision closure-var-capture).
+pub const CAP_VAR: u32 = 3
+
+/// Whether a capture mode stores the value itself (`|c|`, `|var c|`), not a borrow.
+pub fn by_value(mode: u32) bool { mode == 0 or mode == CAP_VAR }
+
 /// TEMP(8e): an `ast.Capture`: name, hygiene, mode (0 move, 1 ref, 2
-/// mut) and span.
+/// mut, `CAP_VAR`) and span.
 pub const Capture = struct {
     pub name: Text,
     pub hygiene: u32,
@@ -2034,6 +2053,7 @@ pub fn capture_at(ck: &mut Checker, caps: Args, i: u32) Abort!Capture {
         ast.CaptureMode.Move => 0,
         ast.CaptureMode.Ref => 1,
         ast.CaptureMode.Mut => 2,
+        ast.CaptureMode.Var => CAP_VAR,
     }
     let name = sema.state.sym_text(ck, c.name)?
     Ok(Capture { name: name, hygiene: c.hygiene, mode: mode, span: sp, sym: c.name })
