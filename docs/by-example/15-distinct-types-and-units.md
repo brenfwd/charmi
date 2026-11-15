@@ -54,7 +54,13 @@ pub fn main(env: Env) !void {
     out.println("falls {:?} in {:?}", drop, fall)?
     let thrust = 2.5 in kN  // a literal in a unit; any SI prefix on any SI symbol
     let pulse = 250 in ms  // over i64: `ms` has whole milliseconds
-    out.println("{:?} is {:?}; {:?} is {:?}", thrust, thrust.to(f64 in N), pulse, pulse.to(i64 in µs))?
+    out.println(
+        "{:?} is {:?}; {:?} is {:?}",
+        thrust,
+        thrust.to(f64 in N),
+        pulse,
+        pulse.to(i64 in µs),
+    )?
     out.println("a foot is {:?}", (12.0 in inch).to(f64 in m))?  // `inch`: `in` is a keyword
     out.println("{:?} is {} m", 3.0 in nmi, (3.0 in nmi).to(Meters))?
     let t = Seconds.from(1.2346)
