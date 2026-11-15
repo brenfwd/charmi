@@ -5,8 +5,8 @@
 #
 #   tools/gen_std_llvm.sh [OUT.charmi]     (default std/llvm/c.charmi)
 #
-# Bound: the declarations of the llvm-c headers llvm_c.h includes but
-# BitReader.h (whose lazy parse heavy.charmi declares; D-2920) (plus
+# Bound: the declarations of the llvm-c headers llvm_c.h includes, except
+# BitReader.h, which is included for heavy.charmi's lazy parse (D-2920) and not bound (plus
 # Types.h, which they share) and the X86 and AArch64 initializers that
 # Target.h declares through llvm/Config/*.def.  Blocked: every other
 # target's initializers, the deprecated functions (marked
