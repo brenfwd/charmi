@@ -29,11 +29,11 @@ tokens are re-reads).
 | Instead of | Run |
 |---|---|
 | `git status`, `git log`, `git branch`, `date`, reading the whole checklist | `./x st; ./x todo <checklist> -k <lane>` (your first call; `-k` matches items and headings; a big checklist without `-k` prints counts per heading) |
-| `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME...` (definition + body), `./x sig NAME...` (signature and doc only; several names, then paths), `./x hover\|def FILE:LINE` (types, where a call goes), `./x uses NAME [paths]` (uses + enclosing decl) |
+| `grep -rn NAME charmc/ std/ tools/` | `./x sym NAME...` (definition + body), `./x sig NAME...` (signature and doc only; several names, then paths), `./x hover\|def FILE:LINE` (types, where a call goes), `./x uses NAME [paths]` (uses + enclosing decl), `./x find NAME... [paths]` (sig + uses in one) |
 | `cat FILE`, paging with `sed -n`, `head`, `tail`, `grep -A/-B/-C` | `./x at FILE:LINE` or `FILE:A-B` (a declaration, or up to 200 lines; several targets per call), `./x outline FILE [A-B] [-k PAT]`, `./x map DIR -k PAT`; never a `\| grep` / `\| head` filter on ./x output (use `-k` or paths) |
 | reading `docs/spec.md`, `docs/internals.md`, `docs/decisions.md` (2 MB) | `./x doc spec <heading>`, `./x d D-NNNN`, `./x d -k PAT` |
 | a build, test or command that can print more than ~40 lines | `./x q check`, `./x q dev`, `./x q test <mods>`, `./x q -- <cmd>` (builds and tests only; no `tail`/`grep` after it); `./x q --last -k PAT` |
-| `grep -n REGEX`, `git grep -n -E 'a\|b' -- dirs`, `git diff` of a whole lane | `./x grep REGEX [paths]` (hits with their declaration; a bad regex is retried as basic, then fixed), `./x changed [BASE] [paths] [--diff [-k PAT]]` (files, +/-, declarations; the diff by declaration), `./x at FILE@REV:LINE\|A-B` (a file as of a commit, instead of `git show \| head/sed`); `--rev REF` on `grep`, `outline`, `at`, `d` reads another branch |
+| `grep -n REGEX`, `git grep -n -E 'a\|b' -- dirs`, `git diff` of a whole lane, `git show REV:FILE` | `./x grep REGEX [paths] [--at]` (hits with their declaration; `--at`: the first 3 declarations too; `-e A -e B`: one block each), `./x changed [BASE] [paths] [--diff [-k PAT]]` (files, +/-, declarations; the diff by declaration), `./x at FILE@REV:LINE\|A-B` (a file as of a commit); `--rev REF` on `grep`, `outline`, `at`, `d` reads another branch |
 | a scratch file plus a hand-written `systemd-run ... charmc run` | `./x try [run\|check\|test] <<'EOF' ... EOF` (a probe goes on stdin; or FILE) |
 | one std module's `test` blocks (ci.sh's `std -O0` stage); a charmc file's in-file tests | `./x q test std.NAME [...]` or `std/NAME.charmi` (nested: `std.os.sigcap`); `./x q test charmc/src/NAME.charmi` (links LLVM; a hand-run `charmc test` cannot) |
 | `sed -i`, `python3 - <<EOF ... replace` (a miss is silent) | `./x sub FILE OLD NEW [OLD NEW ...]` (literal, checked, one line of output; `-a` for every occurrence; `<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin), the edit tool for a larger rewrite of a block, a script in `tools/codemods/` for many files |
@@ -41,6 +41,7 @@ tokens are re-reads).
 | reading a gate log | `./x why <lane>` |
 
 - **The first row is your first call**: half of a typical agent's tool output came before its first edit.
+- **One lookup call per task.**  Name everything you need from the checklist item, then ONE call: `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration needing 8+ lookups goes to a smallest-tier search agent that returns file:line conclusions.
 - **Never re-run a command to see another part of its output**; grep its log.
 - **Fewer turns.**  Batch independent commands and lookups into one call; chain dependent steps with `&&`.
 - **Small contexts.**  Stay under ~200k tokens of context: generations above that were 68% of all Claude Code

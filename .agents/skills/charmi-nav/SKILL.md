@@ -24,7 +24,8 @@ to read next.
 | What the names on a line are | `./x hover FILE:LINE[:WORD]` | type or signature of each local, field, call |
 | What a call on a line resolves to | `./x def FILE:LINE[:WORD]` | the same, plus where each is defined |
 | Who uses a name | `./x uses NAME... [paths...]` | each use with the declaration it is in |
-| A pattern, not a name (also `git grep -n -E 'a\|b' -- dirs`) | `./x grep [-i] [-F] [-w] [-l\|-c] [-m N] [-C N] REGEX [paths...]` (a pattern git rejects is retried as basic regex, then fixed string, with a note) | hits grouped by file with the declaration and its range (`[check_attrs 812-861]`; Markdown: the nearest heading), at most 60 (`-m N`: N, the rest as per-file counts) |
+| A pattern, not a name (also `git grep -n -E 'a\|b' -- dirs`) | `./x grep [-i] [-F] [-w] [-l\|-c] [-m N] [-C N] [--rev REF] [--at [N]] REGEX|-e RE [-e RE...] [paths...]` (a pattern git rejects is retried as basic regex, then fixed string, with a note) | hits grouped by file with the declaration and its range (`[check_attrs 812-861]`; Markdown: the nearest heading), at most 60 (`-m N`: N, the rest as per-file counts); `--at [N]`: then the first N (3) declarations hit, as `./x at` prints them; repeated `-e`: one block per pattern; no match: `closest names: ...` |
+| Everything about a few names at once | `./x find NAME... [paths...]` | per name: definition range + signature/doc (declaration text without a compiler) + uses grouped by declaration (max 20) |
 | What a lane changed (reviewers) | `./x changed [BASE]` | files since the merge base: +/-, declarations touched; `BASE paths --diff [-k PAT]`: the diff grouped by declaration, capped (replaces `git diff BASE -- files \| head`) |
 | One section of a doc | `./x doc spec "error sets"` | that section only (capped, rest named) |
 | A doc's table of contents | `./x doc internals` | headings with line ranges |
@@ -68,7 +69,11 @@ If `./x st` reports a `scratch/STATE.md`, read that first.
    then a range.
 4. **Do not re-read.** What you read earlier in the conversation is still in context; a file you just edited
    is as you wrote it.
-5. **Batch independent lookups in one tool call** (`./x sym a; ./x sym b; ./x d 1479`): each extra turn re-reads
+5. **One call per task** (measured: 48% of lane tool calls were read-only lookups, 31% the 2nd+ of a run).  Name
+   everything you need from the checklist item first, then one call:
+   `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration needing 8+ lookups goes to a
+   smallest-tier search agent that returns file:line conclusions.
+6. **Batch independent lookups in one tool call** (`./x sym a; ./x sym b; ./x d 1479`): each extra turn re-reads
    the whole conversation.
 
 ## Where things are

@@ -8,6 +8,7 @@ import unittest
 from tests.lsp.lsp_client import LspClient, find, uri_for
 
 PROGRAM = """\
+import std.collections.List
 import std.heap
 import std.pipe
 import std.wire.*
@@ -15,11 +16,24 @@ import std.wire.*
 const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
 const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
 
+// A user layer: not in the language server's table of std's layers, it declares its own `LEVEL`.
+pub const Sum = struct {
+    pub const LEVEL: pipe.Level = .Frames
+    pub const NAME: []u8 = "sum"
+
+    pub fn init() Sum { Sum {} }
+
+    pub fn encode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void { Ok() }
+
+    pub fn decode(self: &mut Self, frame: &mut List(u8)) pipe.Reject!void { Ok() }
+}
+
 const Link = pipe.Stack(
     struct {
         pub framing: pipe.Framed(MC, FRAME),
         pub crc: pipe.Crc32,
         pub compress: pipe.Zlib,
+        pub sum: Sum,
     },
 )
 
@@ -63,6 +77,9 @@ class PipeStackHoverTest(unittest.TestCase):
         self.assertIn("`crc`: frames layer `std.pipe.Crc32`", text)
         self.assertIn("`compress`: frames layer `std.pipe.Zlib`", text)
         self.assertIn("`framing`: framer layer `std.pipe.Framed(", text)
+
+    def test_user_layer_shows_its_level(self) -> None:
+        self.assertIn("`sum`: frames layer `Sum`", self.hover("Link ="))
 
     def test_other_types_have_no_layers(self) -> None:
         self.assertNotIn("stack layers", self.hover("Plain:"))
