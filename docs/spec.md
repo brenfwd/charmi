@@ -221,8 +221,13 @@ if flag is "-v" | "--verbose" { verbose = true }
   the empty slice.  Arms are tried in order, as for integer literals.
 - Strings cannot all be listed, so a `match` on a byte sequence needs a final `_` arm (T022, "add `_ => ..`"); a
   literal that an earlier arm already matches is T023.
-- Any other scrutinee type is T016.  `std.str.Str` and `String` are structs and are matched through their bytes:
-  `match s.bytes() { .. }`, `match s.as_bytes() { .. }`.
+- A `std.str.Str` and a `String` (or a reference to one) match by their bytes too, as the scrutinee and inside
+  another value (D-1823, D-3288): `match cmd { "GET" => .. }`, `match &opt { Some("x") => .., Some(s) => .., None =>
+  .. }` with `opt: ?String`, `pair is ("a", 1)` with `pair: (String, u32)`, `Cmd { name: "go", .. }`.  Inside another
+  value a literal tests `s.as_bytes()` (a *view pattern*: it borrows the `String` only while the test runs), so the
+  value is not moved and a later arm may still bind it, also `&mut`.  `==` on a tuple or option holding a `String`
+  against a literal one is T007; write the test as a pattern, `pair is ("a", 1)`.
+- Any other scrutinee type is T016.
 - Patterns work in comptime code like any other (`const P: u32 = prec("*")` with `prec` a `match` on its argument).
 
 ### Binding modes and `var` bindings
@@ -956,7 +961,7 @@ extern "c" {
 
 ### 7.4 Concurrency
 
-- A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type). A method named `send` or `sync` hides the property (3.2); `std.meta.send(T)` and `std.meta.sync(T)` read it for any `T`.
+- A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: every part is `Sync` and there is no interior mutability, or a std sync type; a linear std type is `Sync` only by its declaration, a user's linear type when its fields are). A method named `send` or `sync` hides the property (3.2); `std.meta.send(T)` and `std.meta.sync(T)` read it for any `T`.
 - `std.thread.spawn(alloc, stack_size, f: linear closure) (SpawnError, F)!JoinHandle(R)`: a failed spawn hands the linear closure back (4.7); `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.  `spawn_or_defer` (same arguments, also on `Scope`, `fiber` and `Scheduler`) cannot fail: its linear `thread.Task` runs the kept closure at `join()` when no thread could start.
 - `var s = std.thread.Scope.init(alloc)`, then `s.spawn(stack_size, f)` and `s.close()`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed, and each `ScopedHandle` (joined like a `JoinHandle`) keeps the closure's borrows alive until it is joined (decisions D-353).
 - `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `Shared(T)` (an immutable `T` behind counted linear handles: `clone()`, `get() &T`, `deinit()` per handle, the last destroys it; `Send` and `Sync` iff `T` is both; D-1791), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.

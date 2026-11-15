@@ -33,7 +33,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 | start of a task | `./x st; ./x todo <checklist> -k <lane>` |
 | a name | `./x find NAME...` (signature, doc, uses); `./x sym` (body), `./x sig`, `./x uses`; `./x hover\|def FILE:LINE` |
 | lines of a file | `./x at FILE:LINE` (its declaration) or `FILE:A-B`, several per call; `./x outline FILE`; `./x map DIR -k WORD` |
-| a pattern; a lane's changes | `./x grep REGEX [paths] [--at]`, `-e A -e B`; `./x changed [BASE]` |
+| a pattern; a lane's changes; a file at a revision | `./x grep REGEX [paths] [--at] [--rev REF]`, `-e A -e B`; `./x changed [BASE] [paths] [--diff [-k PAT]]` |
 | docs, decisions, lists | `./x doc NAME [heading]`, `--items`; `./x d D-NNNN`, `./x d -k PAT` |
 | build, test, long output | `./x q check\|dev\|test <mods>`, `./x q -- <cmd>`, `./x q --last`; `./x check FILE` (1 s, that file only) |
 | one file's test blocks | `./x q test std.NAME` or `charmc/src/NAME.charmi` |

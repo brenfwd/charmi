@@ -28,7 +28,8 @@ MARKER = re.compile(r"#\s*x-ok:\s*(\S.*)")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", re.DOTALL)
 LEADING_CD = re.compile(r"^\s*cd\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)")
 SED_OR_PERL = re.compile(
-    r"(?:^|[;&|(]|\s)(?P<tool>sed|perl)\s+(?P<args>(?:[^;&|\n]|\\[;&|])*)")
+    # a quoted script is one word even when it holds `;` (sed 's/a/b/; s/c/d/' FILE)
+    r"(?:^|[;&|(]|\s)(?P<tool>sed|perl)\s+(?P<args>(?:'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\[;&|]|[^;&|\n'\"])*)")
 IN_PLACE = {"sed": re.compile(r"(?:^|\s)(?:-[A-Za-z]*i[A-Za-z]*\b|--in-place)"),
             "perl": re.compile(r"(?:^|\s)-[A-Za-z0-9]*i[A-Za-z0-9.]*\b")}
 PYTHON_INLINE = re.compile(r"(?:^|[;&|(]|\s)(?:uv\s+run\s+)?python3?(?:\s+-[A-Za-z]+)*\s+-\s*<<-?\s*['\"]?(\w+)")

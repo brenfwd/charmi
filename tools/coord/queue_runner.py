@@ -27,6 +27,7 @@ import fcntl
 import json
 import os
 import subprocess
+import re
 import signal
 import sys
 import time
@@ -225,7 +226,11 @@ class Steps:
 
     def regen(self) -> tuple[bool, str]:
         """Goldens, VS Code snapshots and decision numbers of the merged tree, committed."""
-        return self.sh("sh", os.path.join(self.worktree, "tools", "coord", "regen.sh"), env={"L": self.log_dir})
+        ok, out = self.sh("sh", os.path.join(self.worktree, "tools", "coord", "regen.sh"), env={"L": self.log_dir})
+        steps = re.findall(r"^regen: (.+ \d+ s)$", out, re.MULTILINE)
+        if steps:
+            log("REGEN " + ", ".join(steps))
+        return ok, out
 
     def gate_and_push(self, tests: str) -> tuple[bool, str]:
         """The ordinary gate (smoke or full by the changed paths) and, when it is green, the push to master.  The

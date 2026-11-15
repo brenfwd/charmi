@@ -8,12 +8,10 @@ removes the entries it closes.
 
 - user 2026-11-01, returning a capturing closure from a function: a closure literal's type is anonymous and cannot be named (D-094; `{closure@file:L:C}`), so `fn make_adder(n: i32) ??? { fn |n| (x: i32) i32 { x +% n } }` has no writable return type; `@type_of` cannot name the literal from a signature, and only non-capturing closures coerce to `fn` types. Design one (record in docs/decisions.md), e.g. an opaque return type inferred from the body (Rust's `impl Fn`; it must keep the closure's kind: linear if it captured a linear value, affine with a `&mut` capture) or returning a `dyn` view / `linear dyn` Box of a call interface (5c). Repro: there is no way to write `make_adder` today; the workaround is a hand-written struct with a `call` method (D-094).
 
-- 5f (D-279 (f)), `BufWriter(W, N)` keeps about 5 x N bytes of stack at -O0 (by-value copies of its inline `[N]u8` in `init`, the local, `close`'s argument and destructure), so a 2 MiB buffer is P007 (10 MiB) at -O0 while -O2 keeps one copy: copy elision of by-value aggregates at -O0.  Repro: tests/backlog/5f_bufwriter_stack_copies.charmi (`charmc run`: P007 "may need 10493192 bytes").
 - 6i review #8 (minor), two fibers waiting on one descriptor through `fiber.wait_readable(S, &src)`: on Linux the second gets an `IoError` at once (epoll `EEXIST`), on macOS kqueue replaces the first registration so the first waiter is never woken; documented on the functions (D-400), but a uniform refusal (e.g. the scheduler tracking a waiter per descriptor, or `EV_ADD` checked against an existing registration) would remove the macOS hang. Repro: tests/backlog/6i_two_waiters_one_fd.charmi (prints `a 1 b 3` on Linux).
 - 6.1c (write-up, D-415), a fiber cannot wait on its socket and an `Inbox` (or two sources) at once, so every connection fiber in play wakes every 50 ms to drain its queue (the tick thread's packets wait up to 50 ms; an idle server of 50 players does 1,000 wakeups a second).  Repro: mc.net.server `play_loop` (`poll_packet`, then `drain`).
 - 6.1c (write-up, D-402, D-414; D-2910), 16 never-taken fallbacks remain of 47 (lane minecraft converted the ones range analysis proves to `xs[a..b]` / `xs[i]`, and derived the move deltas from `i16.try_from`): loop-carried bounds (`trim`'s `a <= b` after two `while` loops, a count `n <= props.len` after a filling loop, `nlen` from another function) and NBT node offsets the parser checked; each needs a range fact kept across a loop or stored in a struct.  Repro: `git grep -nE '\.get\([^)]*\) \?\? &|\.slice\([^)]*\) \?\? (""|[a-z_.]+\b)' -- examples/minecraft`.
 - 6.1c (decisions D-404, write-up proposal 5), a method named `send` (or `sync`, `name`, ...) hides the reflected property `T.send` (T015 in a `T.send` test of `Connection`; `InboxSender(T).send` has the same clash).  Repro: rename `Connection.send_packet` to `send` and build the "what may cross threads" test of mc.net.conn.
-- 7a (decisions D-429; for 7b audit), a dependency's `[build] link_args` are passed to the linker unrestricted: `-Wl,-Map=/abs/path` writes a file outside the project at link time and `-Wl,-z,execstack` makes the stack executable; 7b lists them (`charmc audit` shows each package's `link_args` under its group, decisions D-431, D-436) but does not restrict them.  Repro: tests/backlog/7a_dep_link_args/ (`charmc build` there; see its dep/charmi.toml).
 - 7d (decisions D-447..D-453; reworded by 7e, D-459), native Charmi AES and RSA (and TLS) would remove the dependency on OpenSSL (the gap of static builds is gone: libcrypto is built from source for LLVM-libc) and its 5 MB (a static `examples/40_crypto` is 5.9 MB, 4.8 MB stripped, a static hello 0.7 MB), and the host's libcrypto of dynamic builds.  Repro: `charmc build examples/40_crypto.charmi --static -O2` and `ls -l`.
 - 7f (D-505), RELRO is made read-only by the generated `main`, after LLVM-libc's start-up has run the `.init_array` callbacks; the self-relocation entry could protect it before them (it would need a raw `mprotect` as machine code, like its failure path).  Nothing in Charmi registers an init-array callback today.
 - 7f (D-501), the AArch64 static-PIE's ASLR has only been seen under qemu-user, which picks the load address itself; check it on a real AArch64 Linux kernel (`tests/run/static_pie_aslr.charmi addr`, twice).
@@ -22,9 +20,8 @@ removes the entries it closes.
 - 7f (D-503), a static-PIE that links libcrypto carries about 23,300 `RELATIVE` relocations (RELA: 24 bytes each, about 560 KB of the 6.5 MB executable); `-z pack-relative-relocs` (RELR, which the entry already applies) would shrink them to a few KB, but `zig cc` (the AArch64 linker) filters that flag out: decide once both linkers can take it.
 - 7d (D-456), LLVM-libc's `getaddrinfo` (tools/llvm-libc-patches 0013) has no DNS over TCP after a truncated answer, no EDNS0 and no RFC 6724 ordering, and ignores `AI_ADDRCONFIG`: a static build keeps the addresses that fit in 512 bytes, in the order found.  Repro: a name with more than 16 addresses, or a server that sets TC.
 - 7d (D-456), submit tools/llvm-libc-patches upstream (all unsubmitted): each needs LLVM-libc unit tests under `libc/test/src/`, and 0008 (`sinh`/`cosh`/`tanh`) correctly rounded results; drop each patch once a pinned release has it.
-- 7d (D-457), `errno` of a cross target comes from `zig cc`'s bundled headers when the C compiler has none (macOS and AArch64 glibc on a Linux host): a target zig does not know and the compiler has no sysroot for is D013.  Repro: `CC=/bin/false charmi0 build --target aarch64-apple-darwin x.charmi` with no zig on `PATH`.
+- 7d (D-457; D013 now carries help, D-3005), `errno` of a cross target comes from `zig cc`'s bundled headers when the C compiler has none (macOS and AArch64 glibc on a Linux host): a target zig does not know and the compiler has no sysroot for is D013.  Repro: `CC=/bin/false charmi0 build --target aarch64-apple-darwin x.charmi` with no zig on `PATH`.
 - 7e (D-459), libssl / TLS on LLVM-libc is not built (std has no TLS; `@link("ssl")` is D012 in static builds).  When `std.tls` arrives, add `libssl.a` to the OpenSSL entry (it needs the sockets BIOs `no-sock` removes, and probably `no-thread-pool`'s opposite).  Repro: `@link("ssl")` with `--static`.
-- 7e (D-459), a trimmed libcrypto (`no-deprecated no-dh no-dsa no-ec no-chacha ...`) would save 1.65 MB of the 4.8 MB stripped `examples/40_crypto` (3.17 MB) and all tests pass with it, but a user's own `@link("crypto")` calls into EC, DH, DSA or ChaCha would then be D012 in static builds only; decide when `std.crypto` grows (ECDSA, X25519) or a size budget exists.  Repro: `tools/openssl_build.py` with the extra options (see D-459).
 
 
 ### Compile speed (D-1870, D-1871, 2026-11-11; the outside review's #1 adoption issue, docs/review-2026-11-10.md)
@@ -42,11 +39,8 @@ allocation churn (libc about 8%, the kernel about 7-14%).  Measured, not done:
   free (1.36M of each in one self-check); D-1871 moved the hottest six to the caller's allocator.  The rest (lower's
   `Fl` and `Ctx` lists, `lower_call`, `lower_rvalue`, `Fl.finish`) need an allocator threaded through; std has no
   public malloc-backed allocator outside `env.allocator()`.
-- `lower.lower_for_checks` still builds the `HErrWiden` matches of the whole program for each comptime body it
-  lowers (D-1871 only stopped the scan of every expression); a per-`Hir` cache of the check-only matches would
-  drop the rest, if the new expression ids it saves change no output (needs the oracle).
 
-- **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  Next ideas:
+- **11m summary pass (D-1720 item 6): +11-15% user CPU on charmc's `check`, pass about 0.75 s** (lane 11m-perf, 2026-11-11, -O2 builds; was +20%).  Size L (perf-compiler, w21 CS9: 23,154 summary dataflows against 29,421 checks; the two passes run in different orders, so sharing needs per-function storage or a reordered check).  Next ideas:
   share the CFG, loans and liveness between a function's summary run and its check run (the setup is the same; about
   a third of what is left); fewer temporary lists per instruction in `transfer_holds` / `untrack_place`.
 
@@ -243,7 +237,8 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - **A closure bound's result taken from the closure** (D-2690 follow-up): `comptime F: fn(&mut T) R` needs `R` known
   before the closure is checked, so `fiber.with_lock` / `Mutex.with` (`F.result`) cannot take a bound and their
   closures keep writing `(t: &mut T) bool`.  A design: `comptime F: fn(&mut T) _`, the closure's written (or tail)
-  result standing for `_`.
+  result standing for `_`.  The same lets `sort_by_key(fn (e) { e.id })` leave out `K` (`comptime K: type, comptime F:
+  fn(&T) K`: `K` from the closure's result; D-3289, `K` is written today).
 
 ### std helpers left after 11r (2026-11-11; D-1770..D-1775)
 
@@ -258,9 +253,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (built-in methods do not see the expected type); only the enclosing `E!T`.  (2) N001 for a name in a closure's
   capture list `|n|` does not say captures name existing locals.  (3) N001 for `String` / `Str` has no "import
   std.str.String" help.  (4) `String.push_bytes([]u8)` / `Str.from_ascii` added (D-2820).
-- **LSP: a `let` bound to a desugared built-in call** (`let r = o.ok_or(.X)`) has no type in the index, so `r.`
-  completes nothing (a `let w = f()` does).  The index takes a `let`'s type from its init; the desugared block's
-  type is not recorded there.
 
 ### wasm32-wasi follow-ups (lane wasm, 2026-11-11; D-1940..D-1950)
 
@@ -336,8 +328,10 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   (`E!u32` -> `u32`) has no T001 help (only a `void` tail does); the fmt-width N001 help says "declare it before the
   call" also inside a closure, where it needs a capture too, and its span is the whole `fmt(..)` call, not `w$`;
   `io.println(out, ..)` with `out` not a reference names the macro's expansion in its T001; `u.eq("abc")` with
-  `u: Str` is T001 (`&Str` vs `&[3]u8`: a literal argument is not read as a `Str`).  DN10 (a warning for a local
-  shadowing an import alias; a module naming itself by its full path) was not started (time box).
+  `u: Str` is T001 (`&Str` vs `&[3]u8`: a literal argument is not read as a `Str`).
+- **By-value match of a linear option tested with a literal** (D-3288 review): `match o { Some("x") => .., Some(s) =>
+  s.deinit(), None => .. }` with `o: ?String` by value is L006 "linear temporary .. is discarded" at `"x"` (sound: that
+  arm drops the `String`, as `Some(_)` does); the help should say to match `&o` or bind the part.
 - **`out.println("x = {}", x)` with a format string** (D-1829 (3)): needs a method that is a macro (macro expansion
   resolves callees by name, before the receiver's type is known).  Today `io.println(&mut out, "x = {}", x)` or
   `out.println(fmt("x = {}", x))`.  (`String` as an `io.Writer`, so `io.print(&mut s, ..)` appends: done, D-3280.)
@@ -345,9 +339,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   inferred-set help; the help should say "end with the call without `?`, or `Ok()`" (hit three times).  `xs[i]` on a
   `List` is T007 with no help (name `xs.get(i)`).  `out.println(42)` is T065 (an untyped literal; `n` or `42 as
   i64` print); `out.println(&s)` with `s: Str` errs inside std (T001 on `[]u8`), a reference should be read through.
-- **`String` inside another value in a pattern or `==`** (D-1829 (1), (2); deferred again by D-2746: needs a view pattern
-  kind with its own lowering in `test_pattern`, M-L): `Some("x")` on a `?String` is T016,
-  `(owned_pair) == ("x", 1)` with a `(String, u32)` value is T007; bind the element and compare with `==`.
 - **Phase B migration** (11w items 9-10, needs a seed on phase A's master commit): std's 20 `Str.lit(` and 8
   `dyn io.Writer(`, examples' 52 `dyn io.Writer(` (25 files), the Minecraft server's 4 `Str.lit(` and `.bytes()`
   calls, tests/run print boilerplate (`write_to(dyn io.Writer(&mut o))` is now `write_to(&mut o)`, D-1829); then remove `Str.bytes()` with an N004 help naming `as_bytes()`;
@@ -560,5 +551,3 @@ package (and kept across requests), so references cost one package analysis, not
 widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on: the trace line shows the files
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
-
-* Overwriting a field does not drop the loan it held (`rd.src = &tmp; rd.src = &arr` keeps `tmp` borrowed) — imprecision, not unsound (sealedview review, D-3281).

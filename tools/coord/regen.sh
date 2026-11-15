@@ -30,22 +30,33 @@ if [ -d docs/decisions/unassigned ]; then
     python3 -I "$S/decisions.py" --root "$W" assign >/dev/null || exit 1
 fi
 
+# step_done NAME: one line with the step's seconds (the merge queue's batches spent 30 min here unexplained).
+step_start=$(date +%s)
+step_done() {
+    now=$(date +%s)
+    echo "regen: $1 $((now - step_start)) s" >&2
+    step_start=$now
+}
+
 if [ "$C" != "--spec-only" ]; then
     if [ ! -x "$C" ]; then
         # shellcheck disable=SC2086
         "$S/charmc-slot" $SCOPE timeout 2400 uv run python tests/charmc/wasm_build.py > "$L/regen-build.log" 2>&1 \
             || { echo "regen: building charmc failed ($L/regen-build.log)" >&2; tail -5 "$L/regen-build.log" >&2; exit 1; }
         C=$(python3 -I tests/compiler.py)
+        step_done build
     fi
     # shellcheck disable=SC2086
     $SCOPE timeout 1800 env CHARMC="$C" uv run python tests/charmc/golden.py --update > "$L/regen-golden.log" 2>&1 \
         || { echo "regen: golden.py --update failed" >&2; tail -5 "$L/regen-golden.log" >&2; exit 1; }
+    step_done goldens
 fi
 
 if command -v bun >/dev/null 2>&1; then
     [ -d editors/vscode/node_modules ] || (cd editors/vscode && bun install --frozen-lockfile > /dev/null 2>&1)
     (cd editors/vscode && timeout 300 bun test/extract-spec-examples.ts && timeout 600 bun run test:snap -- -u) \
         > "$L/regen-spec.log" 2>&1 || { echo "regen: vscode spec snapshots failed" >&2; tail -5 "$L/regen-spec.log" >&2; exit 1; }
+    step_done "vscode snapshots"
 fi
 
 if [ -n "$no_commit" ]; then

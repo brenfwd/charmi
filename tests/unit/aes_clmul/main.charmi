@@ -1,0 +1,187 @@
+// The AES and carry-less multiply instructions (std.arch.x86 `aesenc`, `aesenclast`, `clmul`; std.arch.aarch64
+// `aese`, `aesmc`, `pmull64`).  The compiler evaluates each at compile time with the instruction's meaning, so
+// FIPS-197 Appendix C.1 (AES-128) runs round by round at compile time for both instruction sets, on every host;
+// the same code then runs by instruction where the CPU has it.  tests/unit/test_aes_clmul.py compiles it against a copy of std that
+// declares the intrinsics (phase A of D-1953; std declares them from phase B).
+// expect-output:
+// aes x86 ct: true
+// aes arm ct: true
+// clmul ct: true true true true
+// aes hw: true
+// clmul hw: true
+import std.arch
+import std.io
+import std.str.fmt
+import std.target
+
+const V = Vector(16, u8)
+const KEY: [16]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+const PLAIN: [16]u8 = [
+    0x00,
+    0x11,
+    0x22,
+    0x33,
+    0x44,
+    0x55,
+    0x66,
+    0x77,
+    0x88,
+    0x99,
+    0xaa,
+    0xbb,
+    0xcc,
+    0xdd,
+    0xee,
+    0xff,
+]
+const CIPHER: [16]u8 = [
+    0x69,
+    0xc4,
+    0xe0,
+    0xd8,
+    0x6a,
+    0x7b,
+    0x04,
+    0x30,
+    0xd8,
+    0xcd,
+    0xb7,
+    0x80,
+    0x70,
+    0xb4,
+    0xc5,
+    0x5a,
+]
+const ROUNDS = 10
+const RCON: [10]u8 = [1, 2, 4, 8, 16, 32, 64, 128, 0x1b, 0x36]
+
+// SubBytes of one byte, by `aesenclast` on a vector of equal bytes (ShiftRows leaves it unchanged).
+@target_features("aes")
+fn sbox(x: u8) u8 {
+    let z = V.from_array([0u8] ** 16)
+    arch.x86.aesenclast(V.from_array([x] ** 16), z)[0]
+}
+
+// FIPS-197 section 5.2 key expansion (A.1 for AES-128): 11 round keys of 16 bytes, as 176 bytes.
+@target_features("aes")
+fn expand_key() [176]u8 {
+    var w: [176]u8 = [0u8] ** 176
+    var i: usize = 0
+    while i < 16 {
+        w[i] = KEY[i]
+        i += 1
+    }
+    while i < 176 {
+        var t: [4]u8 = [w[i - 4], w[i - 3], w[i - 2], w[i - 1]]
+        if i % 16 == 0 {
+            t = [sbox(t[1]) ^ RCON[i / 16 - 1], sbox(t[2]), sbox(t[3]), sbox(t[0])]
+        }
+        var k: usize = 0
+        while k < 4 {
+            w[(i + k) % 176] = w[(i - 16 + k) % 176] ^ t[k]
+            k += 1
+        }
+        i += 4
+    }
+    w
+}
+
+fn round_key(w: &[176]u8, r: usize) V {
+    var b: [16]u8 = [0u8] ** 16
+    var k: usize = 0
+    while k < 16 {
+        b[k] = w[(r *% 16 +% k) % 176]
+        k += 1
+    }
+    V.from_array(b)
+}
+
+@target_features("aes")
+fn encrypt_x86(w: &[176]u8) V {
+    var s = V.from_array(PLAIN) ^ round_key(w, 0)
+    var r: usize = 1
+    while r < ROUNDS {
+        s = arch.x86.aesenc(s, round_key(w, r))
+        r += 1
+    }
+    arch.x86.aesenclast(s, round_key(w, ROUNDS))
+}
+
+@target_features("aes")
+fn encrypt_arm(w: &[176]u8) V {
+    var s = V.from_array(PLAIN)
+    var r: usize = 0
+    while r < ROUNDS - 1 {
+        s = arch.aarch64.aesmc(arch.aarch64.aese(s, round_key(w, r)))
+        r += 1
+    }
+    arch.aarch64.aese(s, round_key(w, ROUNDS - 1)) ^ round_key(w, ROUNDS)
+}
+
+fn is_cipher(v: V) bool { (v == V.from_array(CIPHER)).all() }
+
+@target_features("pclmul")
+fn clmul_x86(a: u64, b: u64) Vector(2, u64) { arch.x86.clmul(a, b) }
+
+@target_features("aes")
+fn clmul_arm(a: u64, b: u64) Vector(2, u64) { arch.aarch64.pmull64(a, b) }
+
+fn lanes_are(v: Vector(2, u64), lo: u64, hi: u64) bool { v[0] == lo and v[1] == hi }
+
+pub fn main(env: Env) !void {
+    let out = env.stdout()
+    var o = out
+    let r = run(dyn io.Writer(&mut o))
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer) io.IoError!void {
+    // Compile time: the evaluator's instruction semantics on both instruction sets.
+    const W = unsafe { expand_key() }
+    const CT_X86 = unsafe { encrypt_x86(&W) }
+    const CT_ARM = unsafe { encrypt_arm(&W) }
+    const LAST = W[160] == 0x13 and W[161] == 0x11 and W[175] == 0xc5
+    fmt("aes x86 ct: {}\n", is_cipher(CT_X86) and LAST).write_to(w)?
+    fmt("aes arm ct: {}\n", is_cipher(CT_ARM)).write_to(w)?
+    const M = ~(0 as u64)
+    const C1 = unsafe { clmul_x86(0x87, 2) }
+    const C2 = unsafe { clmul_x86(M, M) }
+    const C3 = unsafe { clmul_arm(1 << 63, 1 << 63) }
+    const C4 = unsafe { clmul_arm(0x87, 2) }
+    fmt(
+        "clmul ct: {} {} {} {}\n",
+        lanes_are(C1, 0x10e, 0),
+        lanes_are(C2, 0x5555555555555555, 0x5555555555555555),
+        lanes_are(C3, 0, 1 << 62),
+        lanes_are(C4, 0x10e, 0),
+    ).write_to(w)?
+    // Run time: by instruction where the CPU has it.
+    var hw = true
+    var hc = true
+    match target.arch {
+        .X86_64 => {
+            if arch.cpu_has("aes") {
+                // SAFETY: the CPU reported AES
+                hw = is_cipher(unsafe { encrypt_x86(&W) })
+            }
+            if arch.cpu_has("pclmul") {
+                // SAFETY: the CPU reported PCLMULQDQ
+                let a = unsafe { clmul_x86(0x87, 2) }
+                let b = unsafe { clmul_x86(M, M) }
+                hc = lanes_are(a, 0x10e, 0) and lanes_are(b, 0x5555555555555555, 0x5555555555555555)
+            }
+        },
+        .Aarch64 => {
+            if arch.cpu_has("aes") {
+                // SAFETY: the CPU reported AES and PMULL
+                hw = is_cipher(unsafe { encrypt_arm(&W) })
+                let a = unsafe { clmul_arm(0x87, 2) }
+                hc = lanes_are(a, 0x10e, 0)
+            }
+        },
+        .Wasm32 => {},
+    }
+    fmt("aes hw: {}\n", hw).write_to(w)?
+    fmt("clmul hw: {}\n", hc).write_to(w)
+}

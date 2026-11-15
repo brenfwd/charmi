@@ -653,7 +653,10 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   not store a borrow of its closure's own by-value captures outside it
   (B003): they live on its stack.
 * `fiber.Inbox(T).init(alloc, cap)?` is a queue other threads send to:
-  `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`),
+  `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`)
+  that borrow the inbox: to keep one in a table that outlives the
+  receiving fiber, share the inbox instead (`sync.Shared(Inbox(T))`,
+  store a `clone()`; examples/minecraft's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
   fiber until a value arrives.  `fiber.select(S, &src, T, &mut rx)?` waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
@@ -1412,6 +1415,7 @@ lines.upgrade_to(Binary, &mut bin)?                // `bin` reads the rest, whol
 never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX`): `feed` past it is
 `Error.Buffered`.  No layer allocates per frame in steady state: the stack reuses one read-ahead, one frame buffer
 and one output buffer.  A protocol that accepts only small frames until a login lowers the cap while it runs:
+`io.limit_bodies(max)` refuses, from the head, a body the header declares over `max` (`Http`: its `Content-Length`; `Resume.body_max`).
 `io.limit_reads(2048)` (a value over the framer's `max` is clamped to it, so `FRAME.max` lifts the cap again); a longer frame
 is refused from its prefix with the framer's usual error, as examples/minecraft does for its handshake, status and
 login states.
