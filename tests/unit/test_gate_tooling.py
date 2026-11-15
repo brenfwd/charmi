@@ -413,6 +413,15 @@ class CiCacheTests(unittest.TestCase):
         self.assertLess(export_sdk, isolate)
 
 
+class PreflightFmtOutputTests(unittest.TestCase):
+    def test_skipped_files_are_left_out_and_errors_kept(self) -> None:
+        text = ("skipped tests/reject/a.charmi\nerror: tests/reject/b.charmi not formatted: it has syntax errors\n"
+                "skipped tests/reject/c.charmi\n2 of 9 files would be reformatted\n")
+        self.assertEqual(preflight.without_skipped_lines(text),
+                         "error: tests/reject/b.charmi not formatted: it has syntax errors\n"
+                         "2 of 9 files would be reformatted\n")
+
+
 class PreflightSkipTests(unittest.TestCase):
     """B6: a skipped check is reported, not hidden behind "preflight: ok"."""
 
