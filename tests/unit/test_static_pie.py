@@ -130,6 +130,46 @@ class PieLinkTests(unittest.TestCase):
                                                                     or a in ("-nostdlib", "-static-pie"))], [])
         self.assertNotIn("-lc", args)
 
+    def zig_link(self, wrapper: str | None, sub: str, link_args: list[str]) -> list[str]:
+        """The argv the fake program gets for a static-PIE link whose `$CC` is `[WRAPPER [FOO=1]] zig SUB`: the
+        fake is `zig` itself, or the wrapper (then `zig` need not exist)."""
+        zdir = os.path.join(self.d, "zigbin-" + str(wrapper) + sub.replace("+", "p"))
+        os.makedirs(zdir)
+        zig = os.path.join(zdir, "zig")
+        if wrapper is None:
+            make_fake_cc(zdir, "zig")
+            cc = zig
+        else:
+            cc = make_fake_cc(zdir, wrapper) + (" FOO=1" if wrapper == "env" else "") + " " + zig
+        r = self.build([a for w in link_args for a in ("--link-arg", w)],
+                       env={"CC": cc + " " + sub + " -target x86_64-linux-none"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.command()
+
+    def test_wrapped_zig_cc_and_zig_cxx_take_the_lld_path(self):
+        for wrapper in (None, "ccache", "env"):
+            for sub in ("cc", "c++"):
+                with self.subTest(wrapper=wrapper, sub=sub):
+                    args = self.zig_link(wrapper, sub, [])
+                    k = args.index("ld.lld")  # after the wrapper's own words: `[FOO=1] zig`
+                    self.assertEqual(args[:k], ([] if wrapper is None else ["FOO=1"] if wrapper == "env" else [])
+                                     + ([] if wrapper is None else [args[k - 1]]))
+                    self.assertEqual(args[k + 1:k + 4], ["-static", "-pie", "--no-dynamic-linker"])
+                    self.assertNotIn(sub, args)
+                    self.assertNotIn("-target", args)
+                    self.assertNotIn("-Wl,-z,pack-relative-relocs", args)
+
+    def test_zig_link_args_are_split_like_clang_does(self):
+        args = self.zig_link(None, "cc", ["-Wl,-z,relro", "-Wl,--opt=a,b", "-Xlinker", "-static", "-Xlinker",
+                                          "--gc-sections", "-pthread", "-Wl,,x,"])
+        # clang splits `-Wl,` on every comma (also inside `--opt=a,b`); `-Xlinker W` is `W` (even `-static`,
+        # which the driver-only list drops); empty pieces are dropped (D-3315)
+        main = [i for i, a in enumerate(args) if a.endswith("main.o")][0]
+        self.assertEqual(args[main + 1:main + 9],
+                         ["-z", "relro", "--opt=a", "b", "-static", "--gc-sections", "x", "-L" + os.path.join(
+                             self.libc, "lib")])
+        self.assertNotIn("-pthread", args)
+
     @slow
     def test_a_link_that_is_not_a_static_pie_is_d012(self):
         with open(self.image, "wb") as f:
@@ -366,3 +406,30 @@ class RealPieTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ZigDetectionMirrorTests(unittest.TestCase):
+    """tools/staticlink.py's `is_zig_cc` / `linker_args` (the mirror of charmc's, which
+    `PieLinkTests` drives through a fake `$CC`)."""
+
+    def test_is_zig_cc(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import staticlink
+        for cc, want in ((["zig", "cc"], True), (["zig", "c++", "-target", "x"], True), (["/u/zig", "cc"], True),
+                         (["ccache", "zig", "cc"], True), (["env", "A=1", "ccache", "/u/zig", "c++"], True),
+                         (["A=1", "zig", "cc"], True), (["zig", "build"], False), (["zig"], False),
+                         (["ccache", "clang"], False), (["clang"], False), ([], False), (["ccache"], False)):
+            self.assertEqual(staticlink.is_zig_cc(cc), want, cc)
+        self.assertTrue(staticlink.is_clang(["ccache", "clang-21"]))
+        self.assertTrue(staticlink.uses_triple_flag(["ccache", "clang"]))
+        self.assertFalse(staticlink.uses_triple_flag(["ccache", "zig", "cc"]))
+
+    def test_linker_args_split_like_clang(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import staticlink
+        self.assertEqual(staticlink.linker_args(["-Wl,-z,relro", "-Wl,--opt=a,b", "-Xlinker", "-static", "-pthread",
+                                                 "-Xlinker", "--x", "-Wl,,y,", "-Xlinker"]),
+                         ["-z", "relro", "--opt=a", "b", "-static", "--x", "y"])
+        cmd = staticlink.static_link_command(["ccache", "zig", "cc", "-target", "x"], "/l", "x86_64-linux", "x86_64",
+                                             "o.o", "out", [], [], stub_path="s.o")
+        self.assertEqual(cmd[:3], ["ccache", "zig", "ld.lld"])
