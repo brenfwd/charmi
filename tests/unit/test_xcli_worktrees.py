@@ -44,10 +44,20 @@ class WorktreesTest(unittest.TestCase):
         git(self.main, "commit", "-q", "-m", "init")
         git(self.main, "push", "-q", "-u", "origin", "master")
 
-    def add(self, rel: str, branch: str) -> str:
+    def add(self, rel: str, branch: str, fresh: bool = False) -> str:
+        """A worktree on a new branch; its mtimes are set old unless `fresh` (no sleeping: os.utime)."""
         path = os.path.join(self.base, rel)
         git(self.main, "worktree", "add", "-q", "-b", branch, path, "master")
+        if not fresh:
+            self.age(path)
         return path
+
+    def age(self, path: str, hours: float = 48) -> None:
+        git_dir = git(path, "rev-parse", "--absolute-git-dir")
+        stamp = os.stat(path).st_mtime - hours * 3600
+        for p in (path, os.path.join(path, ".git"), os.path.join(git_dir, "index")):
+            if os.path.exists(p):
+                os.utime(p, (stamp, stamp))
 
     def commit_in(self, path: str, name: str) -> None:
         write(os.path.join(path, name), name)
@@ -70,12 +80,14 @@ class WorktreesTest(unittest.TestCase):
         self.add("charmi-buildonly", "buildonly")
         write(os.path.join(self.base, "charmi-buildonly", "build", "o.bin"), "x")
         write(os.path.join(self.base, "charmi-buildonly", "scratch", "STATE.md"), "x")
+        self.age(os.path.join(self.base, "charmi-buildonly"))
         dirty = self.add("charmi-dirty", "dirty")
         write(os.path.join(dirty, "a.txt"), "changed\n")
         stray = self.add("charmi-stray", "stray")
         write(os.path.join(stray, "stray.txt"), "x")
         agent = os.path.join(self.main, ".claude", "worktrees", "agent-1")
         git(self.main, "worktree", "add", "-q", "-b", "agent-1", agent, "master")
+        self.age(agent)
         git(self.main, "worktree", "lock", agent)
         locked = self.add("charmi-locked", "locked")
         git(self.main, "worktree", "lock", locked)
@@ -102,7 +114,7 @@ class WorktreesTest(unittest.TestCase):
         self.assertEqual(by["charmi-unpushed"].pushed, "no")
         lines = worktrees.table(wts, self.base, now=by["charmi-pushed"].commit_time + 7200)
         pushed_row = next(ln for ln in lines if ln.startswith("charmi-pushed"))
-        self.assertEqual(pushed_row.split(), ["charmi-pushed", "pushed", "no", "0", "yes", "no", "2h"])
+        self.assertEqual(pushed_row.split(), ["charmi-pushed", "pushed", "no", "-", "0", "yes", "no", "2h"])
         self.assertRegex(lines[-1], r"^12 worktrees: \d+ merged clean, 2 dirty, 2 unmerged \(1 unpushed\), 2 locked$")
 
     def test_prune_removes_only_merged_clean(self) -> None:
@@ -146,6 +158,28 @@ class WorktreesTest(unittest.TestCase):
         self.assertRegex(out, r"skip +charmi-rebasing +rebase-merge in progress")
         self.assertTrue(self.exists("charmi-rebasing"))
         self.assertNotIn("gone", git(self.main, "worktree", "list"))
+
+    def test_fresh_worktree_kept_and_old_merged_pruned(self) -> None:
+        self.add("charmi-fresh", "fresh", fresh=True)
+        self.add("charmi-old", "old")
+        wts = worktrees.collect(self.main)
+        by = {os.path.basename(w.path): w for w in wts}
+        self.assertTrue(by["charmi-fresh"].fresh and not by["charmi-old"].fresh)
+        lines = worktrees.table(wts, self.base, now=by["charmi-fresh"].commit_time)
+        self.assertRegex(next(ln for ln in lines if ln.startswith("charmi-fresh")), r" yes +fresh ")
+        out = self.prune()
+        self.assertRegex(out, r"skip +charmi-fresh +fresh: no commits yet")
+        self.assertTrue(self.exists("charmi-fresh"))
+        self.assertFalse(self.exists("charmi-old"))
+        self.age(os.path.join(self.base, "charmi-fresh"))
+        self.assertRegex(self.prune(), r"removed +charmi-fresh")
+
+    def test_untracked_new_file_kept_even_when_old(self) -> None:
+        lane = self.add("charmi-newwork", "newwork")
+        write(os.path.join(lane, "feature.py"), "x")
+        self.age(lane)
+        self.assertRegex(self.prune(), r"skip +charmi-newwork +untracked outside build/ and scratch/: feature.py")
+        self.assertTrue(self.exists("charmi-newwork"))
 
     def test_dry_run_changes_nothing(self) -> None:
         self.build_states()
