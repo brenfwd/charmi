@@ -13,9 +13,9 @@
 //   and the payload is freed; a queue and the frames being written past
 //   4 MiB are kicked "too slow"); its `Kick`s; and `Shutdown` (the tick
 //   thread stops), which sets the stop flag and wakes the acceptor by
-//   connecting to the listener once.  Every other fiber sees the flag at
-//   its next park (reads wait at most 50 ms) and disconnects with "Server
-//   closed".
+//   connecting to the listener once, and rings every doorbell.  Every
+//   other fiber sees the flag at its next park (reads before play wait at
+//   most 50 ms) and disconnects with "Server closed".
 // * A connection fiber owns its `Connection` across every park and ends it
 //   with `disconnect` on every path: handshake, then status (the JSON from
 //   std.json's reflection, then Pong) or login (offline, or online with
@@ -25,9 +25,10 @@
 //   play: the fiber puts its queue in the slab, sends `Joined` to the tick
 //   thread, then decodes each play packet into an owned `PlayIn` sent with
 //   `fiber.send` (a full channel parks only this fiber) and, after each
-//   packet and each 50 ms read timeout, writes what its queue holds (6i
-//   cannot wait on a socket and an inbox at once, decisions D-415).  On
-//   leaving it removes its queue, then sends `Left`.
+//   packet and each ring of its doorbell (the router rings it when it fills
+//   or kicks the queue, and when the server stops), writes what its queue
+//   holds: it waits on its socket and the doorbell at once (`fiber.select`,
+//   decisions D-2951).  On leaving it removes its queue, then sends `Left`.
 package mc.net
 
 import mc.auth.offline
@@ -48,6 +49,7 @@ import mc.net.msg
 import mc.net.msg.ClientInfo
 import mc.net.msg.ConnId
 import mc.net.msg.Dig
+import mc.net.msg.Doorbell
 import mc.net.msg.KickTable
 import mc.net.msg.Move
 import mc.net.msg.Out
@@ -386,6 +388,8 @@ fn route(
     table.deinit()
     r.close()
     ctx.stop.store(true, .Release)
+    // Wake the playing fibers, parked in `select`.
+    fiber.with_lock(Queues, ctx.queues, fn (qs: &mut Queues) void { msg.ring_all(qs) })
     // Wake the acceptor, parked in `accept`.
     if fiber.connect(net_cap, wake) is Ok(c) {
         c.close()
@@ -1064,7 +1068,12 @@ fn play_state(
             nlen = nlen +% 1
         }
     }
-    let made = new_queue(ctx.queues, ctx.alloc)
+    let Ok(bell) = msg.doorbell(ctx.alloc) else {
+        profile.deinit()
+        return Err(mem.AllocError.OutOfMemory)
+    }
+    defer bell.deinit()
+    let made = new_queue(ctx.queues, ctx.alloc, &bell)
     let key = match made {
         Some(k) => k,
         None => {
@@ -1088,7 +1097,16 @@ fn play_state(
         kick: Some(KickSlot { table: ctx.kicks, id: key }),
     }
     var stash = List(u8).init(ctx.alloc)
-    let r = play_loop(c, ctx, key, &w, buf, &mut stash)
+    // the doorbell's one receiver (the first `receiver()` is never None)
+    let r = match bell.get().receiver() {
+        Some(rings) => {
+            var rx = rings
+            let r = play_loop(c, ctx, key, &w, &mut rx, buf, &mut stash)
+            rx.close()
+            r
+        },
+        None => Ok(Reason.Closed),
+    }
     stash.deinit()
     // The queue goes first: a later batch entry for `key` finds `None`.
     let kicked = drop_queue(ctx, key)
@@ -1120,35 +1138,36 @@ fn drop_queue(ctx: Ctx, key: ConnId) ?Reason {
     })
 }
 
-// A new, empty queue in `queues`; None when out of memory or out of slots.
-fn new_queue(queues: &Mutex(Queues), alloc: mem.Allocator) ?ConnId {
-    fiber.with_lock(Queues, queues, fn |alloc| (qs: &mut Queues) ?ConnId {
-        qs.try_insert(OutQueue.new(alloc)).or_dispose().ok()
+// A new, empty queue in `queues` that rings `bell`; None when out of
+// memory or out of slots.
+fn new_queue(queues: &Mutex(Queues), alloc: mem.Allocator, bell: &Doorbell) ?ConnId {
+    fiber.with_lock(Queues, queues, fn |alloc, bell| (qs: &mut Queues) ?ConnId {
+        qs.try_insert(OutQueue.with_bell(alloc, bell.clone())).or_dispose().ok()
     })
 }
 
-// Reads play packets (waiting at most 50 ms each time) and sends them to
-// the tick thread; after each, writes what the queue holds.
+// Reads play packets and sends them to the tick thread; after each, and
+// each ring of `bell`, writes what the queue holds.
 fn play_loop(
     c: &mut Connection,
     ctx: Ctx,
     key: ConnId,
     w: &Wait,
+    bell: &mut InboxReceiver(u8),
     buf: &mut List(u8),
     stash: &mut List(u8),
 ) ConnError!Reason {
+    // A queue made after the router's last `ring_all` gets no ring: the stop
+    // flag, stored before it, is seen here.
+    conn.check(w)?
     loop {
-        match c.poll_packet(w, buf)? {
-            Some(_) => match decode_play(buf.as_slice(), ctx.alloc)? {
-                Some(m) => {
-                    let packet = ToTick.Packet(key, m)
-                    if fiber.send(ToTick, &ctx.tick, packet).or_dispose().is_err() {
-                        return Ok(Reason.Closed)
-                    }
-                },
-                None => {},
-            },
-            None => {},
+        if c.packet_or_ring(w, bell, buf)? is Some(_) {
+            if decode_play(buf.as_slice(), ctx.alloc)? is Some(m) {
+                let packet = ToTick.Packet(key, m)
+                if fiber.send(ToTick, &ctx.tick, packet).or_dispose().is_err() {
+                    return Ok(Reason.Closed)
+                }
+            }
         }
         if drain(c, ctx, key, w, stash)? is Some(r) {
             return Ok(r)
@@ -1398,7 +1417,9 @@ fn queue_fiber(
     me: u32,
     keys: &Mutex([4]ConnId),
 ) (bool, usize) {
-    let key = new_queue(queues, alloc) ?? return (false, 0)
+    let Ok(bell) = msg.doorbell(alloc) else { return (false, 0) }
+    defer bell.deinit()
+    let key = new_queue(queues, alloc, &bell) ?? return (false, 0)
     fiber.with_lock([4]ConnId, keys, fn |me, key| (ks: &mut [4]ConnId) void {
         if me < 4 { ks[me as usize] = key }
     })

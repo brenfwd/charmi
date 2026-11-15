@@ -126,6 +126,8 @@ const WAIT_TIMER: u8 = 3
 const WAIT_JOIN: u8 = 4
 const WAIT_INBOX: u8 = 5
 const DONE: u8 = 6
+// Waiting in `select`: for its descriptor or its inbox, whichever is first.
+const WAIT_SELECT: u8 = 7
 
 // -- errors -----------------------------------------------------------------------------
 
@@ -167,6 +169,12 @@ const Fiber = struct {
     deadline: u64,
     // The next fiber in the inbox waiters, or the next cached stack.
     next: usize,
+    // The previous fiber in the inbox waiters, and whether it is in them
+    // (a `select` woken by its descriptor leaves them before it returns).
+    prev: usize,
+    listed: bool,
+    // A `select` was woken by its descriptor (not by an inbox).
+    woke_io: bool,
 }
 
 // What a `JoinHandle` reads: in the packet, which outlives the fiber's
@@ -320,6 +328,41 @@ unsafe fn enqueue(st: *mut State, f: *mut Fiber) void {
         let at = ((*st).head +% (*st).queued) % cap.max(1)
         store((*st).queue +% at *% 8, addr(@bit_cast(*mut u8, f)))
         (*st).queued = (*st).queued +% 1
+    }
+}
+
+// Adds `f` to the fibers an inbox wake-up enqueues (once).
+// SAFETY: `st` is live, `f` one of its fibers
+unsafe fn waiters_add(st: *mut State, f: *mut Fiber) void {
+    // SAFETY: the caller's guarantee; every listed record is a live fiber's.
+    unsafe {
+        if (*f).listed { return }
+        let first = (*st).inbox_waiters
+        (*f).prev = 0
+        (*f).next = first
+        if first != 0 { (*@bit_cast(*mut Fiber, first)).prev = addr(@bit_cast(*mut u8, f)) }
+        (*st).inbox_waiters = addr(@bit_cast(*mut u8, f))
+        (*f).listed = true
+    }
+}
+
+// Takes `f` out of the inbox waiters, if it is in them.
+// SAFETY: `st` is live, `f` one of its fibers
+unsafe fn waiters_remove(st: *mut State, f: *mut Fiber) void {
+    // SAFETY: the caller's guarantee; every listed record is a live fiber's.
+    unsafe {
+        if not (*f).listed { return }
+        let p = (*f).prev
+        let n = (*f).next
+        if p == 0 {
+            (*st).inbox_waiters = n
+        } else {
+            (*@bit_cast(*mut Fiber, p)).next = n
+        }
+        if n != 0 { (*@bit_cast(*mut Fiber, n)).prev = p }
+        (*f).prev = 0
+        (*f).next = 0
+        (*f).listed = false
     }
 }
 
@@ -618,6 +661,9 @@ unsafe fn spawn_in(comptime F: type, st: *mut State, alloc: Allocator, stack_siz
         (*fib).slot = NO_SLOT
         (*fib).deadline = 0
         (*fib).next = 0
+        (*fib).prev = 0
+        (*fib).listed = false
+        (*fib).woke_io = false
         (*st).live = (*st).live +% 1
         enqueue(st, fib)
         Ok(JoinHandle(F.result) {
@@ -736,12 +782,18 @@ unsafe fn drive(st: *mut State, until: usize) void {
                         let wf = @bit_cast(*mut Fiber, w)
                         w = (*wf).next
                         (*wf).next = 0
-                        if (*wf).wait == WAIT_INBOX { enqueue(st, wf) }
+                        (*wf).prev = 0
+                        (*wf).listed = false
+                        if (*wf).wait == WAIT_INBOX or (*wf).wait == WAIT_SELECT { enqueue(st, wf) }
                     }
                 } else {
                     let wf = @bit_cast(*mut Fiber, usize.try_from(ev.token) ?? 0)
                     if (*wf).wait == WAIT_IO {
                         timer_remove(st, wf)
+                        enqueue(st, wf)
+                    } else if (*wf).wait == WAIT_SELECT {
+                        (*wf).woke_io = true
+                        waiters_remove(st, wf)
                         enqueue(st, wf)
                     }
                 }
@@ -1453,8 +1505,7 @@ pub fn Inbox(comptime T: type) type {
                         },
                     }
                     (*f).wait = WAIT_INBOX
-                    (*f).next = (*st).inbox_waiters
-                    (*st).inbox_waiters = addr(@bit_cast(*mut u8, f))
+                    waiters_add(st, f)
                     park(st, f)
                     self.bind(0)
                 }
@@ -1566,6 +1617,101 @@ pub fn InboxSender(comptime T: type) type {
 
         /// Ends sending (as `Inbox.seal`).
         pub fn seal(self: &Self) void { self.inbox.seal() }
+    }
+}
+
+// -- select ------------------------------------------------------------------------------
+
+/// What `select` woke for.
+pub fn Selected(comptime T: type) type {
+    return enum {
+        /// The next value from the inbox.
+        Message(T),
+        /// The source is readable: a read now returns at once (data, or the
+        /// end of the stream).
+        Readable,
+        /// The inbox is sealed and empty.
+        Closed,
+    }
+}
+
+/// Waits until `rx`'s inbox has a value or `src` is readable, whichever
+/// comes first, parking the fiber on the scheduler's poller and the
+/// inbox's waker at once (Go's `select` on a channel and a read; decisions
+/// D-2950).  A waiting value wins: the inbox is looked at first, on entry
+/// and after each wake-up, so a busy socket never starves it (a value that
+/// arrives in the same wake-up as the data waits for the next call).
+/// `Message` takes the value out; `Readable` reads nothing (read the
+/// source next, e.g. `conn.read`); `Closed` once the inbox is sealed and empty.  One wait
+/// per descriptor, as `wait_readable`.  Off the fibers there is nothing to
+/// park on: it looks at both once and returns `Err(WouldBlock)` when
+/// neither is ready.  No timeout: a deadline is a message from a fiber
+/// that `sleep`s (tests/run/fiber_select.charmi shows a whole program).
+pub fn select(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    rx: &mut InboxReceiver(T),
+) IoError!Selected(T) {
+    let inbox = rx.inbox
+    if take_selected(T, inbox) is Some(got) {
+        return Ok(got)
+    }
+    let fd = Fd { fd: src.raw_fd() }
+    let Some((st, f)) = current_fiber() else {
+        wait_off_fiber(fd.fd, Interest.READABLE, None, Some(Duration.ZERO))?
+        return Ok(Selected(T).Readable)
+    }
+    // SAFETY: `f` is the running fiber of `st`, whose record is the token
+    // while it waits; the waker outlives the wait and is unbound before
+    // `select` returns.
+    unsafe {
+        let token = addr(@bit_cast(*mut u8, f)) as u64
+        (*st).poller.register(Fd, &fd, token, Interest.READABLE)?
+        inbox.bind(addr(@bit_cast(*mut u8, &mut (*st).waker as *mut event.Waker)))
+        let got = park_selected(T, inbox, st, f)
+        inbox.bind(0)
+        // The descriptor was registered here, so this cannot fail while it
+        // is open; a value already taken is not dropped for its error.
+        let _ = (*st).poller.deregister(Fd, &fd)
+        Ok(got)
+    }
+}
+
+// The inbox's next value, or `Closed` (None: it is empty and open).
+fn take_selected(comptime T: type, inbox: &Inbox(T)) ?Selected(T) {
+    match inbox.ch.take_now() {
+        Ok(x) => Some(Selected(T).Message(x)),
+        Err(RecvError.Empty) => None,
+        Err(_) => Some(Selected(T).Closed),
+    }
+}
+
+// Parks the fiber `f` until its inbox has a value (looked at again after
+// each wake-up: an inbox wake-up enqueues every inbox waiter) or its
+// registered descriptor is readable.
+// SAFETY: `f` is the running fiber of `st`, registered on its poller with
+// `f` as the token; `inbox` is bound to `st`'s waker
+unsafe fn park_selected(comptime T: type, inbox: &Inbox(T), st: *mut State, f: *mut Fiber) Selected(
+    T,
+) {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        loop {
+            // Looked at after the binding: a value sent since wakes the loop
+            if take_selected(T, inbox) is Some(got) {
+                return got
+            }
+            (*f).woke_io = false
+            (*f).wait = WAIT_SELECT
+            waiters_add(st, f)
+            park(st, f)
+            waiters_remove(st, f)
+            if (*f).woke_io {
+                (*f).woke_io = false
+                return Selected(T).Readable
+            }
+        }
     }
 }
 
