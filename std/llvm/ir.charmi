@@ -679,6 +679,31 @@ pub fn parse_ir(ctx: &Context, buf: MemoryBuffer) LlvmError!Module {
     }
 }
 
+/// Parses the bitcode in `buf` lazily (D-2920): the module's globals and declarations now, a
+/// function's body only once it is materialized (`Module.materialize_all`), so a body dropped
+/// before that (`elim-avail-extern` deletes an `available_externally` one) is never read.  The
+/// module owns `buf` (LLVM does not free it when the parse fails).  `ParseFailed`: LLVM's
+/// diagnostic went to the context's sink.
+pub fn parse_bitcode_lazy(ctx: &Context, buf: MemoryBuffer) LlvmError!Module {
+    let b = buf.release()
+    var out: ?*mut c.LLVMOpaqueModule = None
+    // SAFETY: the context and buffer are live; LLVM takes the buffer and writes the module.
+    let failed = unsafe {
+        heavy.LLVMGetBitcodeModuleInContext2(
+            ctx.raw(),
+            b,
+            &mut out as *mut ?*mut c.LLVMOpaqueModule,
+        )
+    }
+    let Some(m) = out else { return Err(LlvmError.ParseFailed) }
+    let module = Module { ctx: ctx, h: addr_of(c.LLVMOpaqueModule, m) }
+    if failed != 0 {
+        module.deinit()
+        return Err(LlvmError.ParseFailed)
+    }
+    Ok(module)
+}
+
 // -- Module ---------------------------------------------------------------------------
 
 /// An LLVM module: a linear view of its context.
@@ -800,6 +825,28 @@ pub const Module = linear struct {
         }
         buf.deinit()
         Ok(out)
+    }
+
+    /// Reads every function body a lazy parse (`parse_bitcode_lazy`) has not read yet; nothing
+    /// on a module parsed whole.  LLVM-C has no `materializeAll`: an empty legacy function pass
+    /// manager materializes each function it runs on (and ends the process if its bitcode is
+    /// bad, which bitcode LLVM wrote is not).
+    pub fn materialize_all(self: &Self) LlvmError!void {
+        // SAFETY: the module is live; the manager is made for it, runs no pass and is disposed.
+        let fpm = unsafe { c.LLVMCreateFunctionPassManagerForModule(self.raw()) }
+            ?? return Err(LlvmError.OutOfMemory)
+        // SAFETY: as above; each function is the module's, visited once.
+        unsafe {
+            let _ = c.LLVMInitializeFunctionPassManager(fpm)
+            var f = c.LLVMGetFirstFunction(self.raw())
+            while f is .Some(fv) {
+                let _ = heavy.LLVMRunFunctionPassManager(fpm, fv)
+                f = c.LLVMGetNextFunction(fv)
+            }
+            let _ = c.LLVMFinalizeFunctionPassManager(fpm)
+            c.LLVMDisposePassManager(fpm)
+        }
+        Ok()
     }
 
     /// A copy of the module in the same context (`LLVMCloneModule`).
