@@ -200,12 +200,34 @@ def openssl_built_against(openssl_dir: str) -> str:
     return m.group(1) if m is not None else ""
 
 
+def openssl_recipe(openssl_dir: str) -> str:
+    """The recipe hash the entry's ``VERSION`` names ("" when it does not)."""
+    try:
+        with open(os.path.join(openssl_dir, "VERSION"), encoding="utf-8") as f:
+            m = re.search(r", recipe ([0-9a-f]{12})\)", f.read())
+    except OSError:
+        return ""
+    return m.group(1) if m is not None else ""
+
+
+def own_openssl_recipe(arch: str, libc_recipe_hash: str) -> str:
+    """The recipe hash of the OpenSSL entry THIS tree's `tools/openssl_build.py`
+    builds against that libc ("" when it cannot be told: no clang).
+    The cache is shared by every worktree, and a worktree with another recipe
+    (other Configure options) must not link the entry another tree built."""
+    try:
+        import openssl_build
+        return openssl_build.recipe_hash(arch, libc_recipe_hash, openssl_build.clang_version_line(openssl_build.find_clang()))
+    except (Exception, SystemExit):
+        return ""
+
+
 def find_openssl(arch: str, libc_dir: str, explicit: str | None) -> tuple[str, str]:
     """The OpenSSL directory for ``arch`` and "", or "" and why none:
     ``explicit`` (``--openssl``, ``[build] openssl``), else ``$CHARMI_OPENSSL``,
     else the newest complete cache entry built against the recipe of the
-    LLVM-libc directory in use (a libc directory that names no recipe pairs
-    with any entry).  A named directory is used as is, whatever its libc."""
+    LLVM-libc directory in use and from this tree's own OpenSSL recipe (a libc directory that names no recipe pairs
+    with any entry built from this tree's recipe).  A named directory is used as is, whatever its libc."""
     if explicit is not None and explicit != "":
         why = check_openssl_dir(explicit)
         if why != "":
@@ -218,10 +240,11 @@ def find_openssl(arch: str, libc_dir: str, explicit: str | None) -> tuple[str, s
             return "", "`$" + OPENSSL_ENV + "`: " + why
         return env, ""
     want = libc_recipe(libc_dir) if libc_dir != "" else ""
+    own = own_openssl_recipe(arch, want)
     stale: list[str] = []
     for d in openssl_entries(arch):
         have = openssl_built_against(d)
-        if want == "" or have == want:
+        if (want == "" or have == want) and (own == "" or openssl_recipe(d) == own):
             return d, ""
         stale.append(os.path.basename(d))
     if len(stale) > 0:

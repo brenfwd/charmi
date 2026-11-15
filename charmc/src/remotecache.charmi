@@ -1099,11 +1099,15 @@ pub const Upload = pub destructure linear struct {
 pub fn flush_begin(env: &Env, s: &Settings, root: []u8) ?Upload {
     var jp = List(u8).init(env.allocator())
     defer jp.deinit()
+    if not write_on(env, s) { return None }
     if not pending_path(env, s, root, &mut jp) { return None }
     var journal = List(u8).init(env.allocator())
     defer journal.deinit()
-    if env.fs().read_into(jp.as_slice(), &mut journal).is_err() { return None }
-    let _ = env.fs().remove_file(jp.as_slice())
+    if env.fs().read_into(jp.as_slice(), &mut journal).is_ok() {
+        let _ = env.fs().remove_file(jp.as_slice())
+    }
+    adopt_orphans(env, root, &mut journal)
+    if journal.len() == 0 { return None }
     let u = live(env, s, root)
     if u.len == 0 { return None }
     // The jobs: `where` URLs and local paths, as ranges of two buffers.
@@ -1151,6 +1155,93 @@ pub fn flush_begin(env: &Env, s: &Settings, root: []u8) ?Upload {
             ends.deinit()
             None
         },
+    }
+}
+
+/// The process id that `name` carries after the first `skip` bytes (digits up
+/// to the next `-`), when it has one.
+fn pid_in(name: []u8, skip: usize) ?i32 {
+    if skip >= name.len { return None }
+    let (n, digits) = number_max(name.slice(skip, name.len) ?? "", 9)
+    if digits == 0 or byte(name, skip +% digits) != 45 { return None }
+    let pid = i32.try_from(n) ?? return None
+    if pid <= 0 { return None }
+    Some(pid)
+}
+
+/// Whether a file named `name` (the NUL-free name from `sys.list_dir`) was
+/// made by a process that no longer exists: `PID-NONCE` for a journal,
+/// `KEY.tmp-PID-RANDOM` for a half-written `file://` entry.  Names of any
+/// other shape, and this process's own, are not orphans.
+fn orphan_of(name: []u8, tmp: bool) bool {
+    var skip: usize = 0
+    if tmp {
+        let dot = mem.index_of(u8, name, 46) ?? return false
+        if not mem.starts_with(u8, name.slice(dot +% 1, name.len) ?? "", "tmp-") { return false }
+        skip = dot +% 5
+    }
+    let pid = pid_in(name, skip) ?? return false
+    pid != sys.pid() and not sys.pid_exists(pid)
+}
+
+/// Appends to `journal` the entries that commands that died before their
+/// `flush` queued (`<root>/remote-pending/PID-NONCE` of a process that is gone)
+/// and removes those files, so a crashed command's uploads are sent by the
+/// next writer (this command's remote, whichever the dead one used: entries
+/// are named by key and verified by their reader).  Another command that
+/// adopts the same file at once only sends the same bytes twice.
+fn adopt_orphans(env: &Env, root: []u8, journal: &mut List(u8)) void {
+    var dir = List(u8).init(env.allocator())
+    defer dir.deinit()
+    if not (put(&mut dir, root) and put(&mut dir, PENDING_DIR)) { return }
+    var names = List(u8).init(env.allocator())
+    defer names.deinit()
+    if sys.list_dir(dir.as_slice(), &mut names) != 0 { return }
+    let all = names.as_slice()
+    var at: usize = 0
+    while at < all.len {
+        var e = at
+        while e < all.len and byte(all, e) != 0 { e = e +% 1 }
+        let name = all.slice(at, e) ?? ""
+        at = e +% 1
+        if not orphan_of(name, false) { continue }
+        var full = List(u8).init(env.allocator())
+        defer full.deinit()
+        if not line(&mut full, &[dir.as_slice(), "/", name]) { continue }
+        var body = List(u8).init(env.allocator())
+        defer body.deinit()
+        if env.fs().read_into(full.as_slice(), &mut body).is_ok() {
+            let _ = env.fs().remove_file(full.as_slice())
+            let _ = journal.extend_from_slice(body.as_slice())
+        }
+    }
+}
+
+/// Removes the half-written entries (`KEY.tmp-PID-RANDOM`) of `file://` remote
+/// `base` that dead processes left below its `obj`, `build` and `check`.
+fn sweep_tmp(env: &Env, base: []u8) void {
+    let spaces: [3][]u8 = ["obj", "build", "check"]
+    for ns in spaces {
+        var dir = List(u8).init(env.allocator())
+        defer dir.deinit()
+        if not line(&mut dir, &[base, "/", ns]) { continue }
+        var names = List(u8).init(env.allocator())
+        defer names.deinit()
+        if sys.list_dir(dir.as_slice(), &mut names) != 0 { continue }
+        let all = names.as_slice()
+        var at: usize = 0
+        while at < all.len {
+            var e = at
+            while e < all.len and byte(all, e) != 0 { e = e +% 1 }
+            let name = all.slice(at, e) ?? ""
+            at = e +% 1
+            if not orphan_of(name, true) { continue }
+            var full = List(u8).init(env.allocator())
+            defer full.deinit()
+            if line(&mut full, &[dir.as_slice(), "/", name]) {
+                let _ = env.fs().remove_file(full.as_slice())
+            }
+        }
     }
 }
 
@@ -1213,6 +1304,7 @@ fn flush_files(
     ends: []usize,
     locals: [][]u8,
 ) void {
+    sweep_tmp(env, file_base(u))
     var k: usize = 0
     while k < locals.len {
         var data = List(u8).init(env.allocator())

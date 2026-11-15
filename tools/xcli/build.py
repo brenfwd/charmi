@@ -3,8 +3,10 @@ arguments to unittest, tests/run_tests.py or the quick tier."""
 
 from __future__ import annotations
 
+import ast
 import difflib
 import fnmatch
+import functools
 import glob
 import os
 import re
@@ -124,51 +126,13 @@ CORPUS_DIRS = ("run", "reject", "test")  # the trees tests/run_tests.py discover
 BARE_NAME = re.compile(r"^\w[\w.-]*$")
 
 
-def names_a_corpus_test(name: str) -> bool:
-    """Whether `name` is a bare word that is no test module but starts a corpus test's name (tests/run/NAME.charmi,
-    tests/reject/NAME*, tests/test/NAME*, ...)."""
-    return bool(BARE_NAME.match(name)) and not test_module_packages(name) and any(
-        glob.glob(os.path.join(ROOT, "tests", kind, glob.escape(name) + "*")) for kind in CORPUS_DIRS)
-
-
 def names_a_test_module(arg: str) -> bool:
     """Whether `arg` names a unittest module or file (`tests.x.y`, `tests/x/test_y.py`, `test_y`)."""
     return arg.startswith(("tests.", "test_")) or any(fnmatch.fnmatchcase(arg, p) for p in MODULE_FILE_PATTERNS)
 
 
-def corpus_filter_arguments(argv: list[str]) -> list[str]:
-    """`argv` with each bare corpus test name turned into `-k NAME` (run_tests.py takes only -k filters, repeatable)."""
-    out: list[str] = []
-    rest: list[str] = []
-    converted = False
-    args = iter(argv)
-    following_k = False
-    for arg in args:
-        if following_k and not arg.startswith("-") and not names_a_test_module(arg):
-            kept = ["-k", arg]  # `-k A B C` is `-k A -k B -k C`
-            rest += kept
-            out += kept
-            continue
-        elif arg == "-k":  # its value is a pattern, whatever it looks like
-            value = next(args, None)
-            kept = [arg] if value is None else [arg, value]
-            rest += kept
-            out += kept
-            following_k = value is not None
-            continue
-        elif names_a_corpus_test(arg):
-            out += ["-k", arg]
-            converted = True
-        else:
-            rest.append(arg)
-            out.append(arg)
-        following_k = False
-    return out
-
-
 def unittest_arguments(argv: list[str]) -> list[str] | None:
-    """The `python -m unittest` arguments when every argument names a unittest module, file or flag; else None
-    (a run_tests.py corpus filter).  A bare `test_foo` is resolved to its module (TestModuleError when it cannot be);
+    """The `python -m unittest` arguments when every argument names a unittest module, file or flag; else None.  A bare `test_foo` is resolved to its module (TestModuleError when it cannot be);
     each `-k` value is a Pattern."""
     out: list[str] = []
     want_value = False
@@ -193,11 +157,6 @@ def unittest_arguments(argv: list[str]) -> list[str] | None:
         else:
             return None
     return out
-
-
-def names_a_module(arguments: list[str]) -> bool:
-    """Whether a dotted `tests.*` module is among unittest `arguments` (a `-k` value is a pattern, not a module)."""
-    return any(a.startswith("tests.") and not isinstance(a, Pattern) for a in arguments)
 
 
 def shell_quote(text: str) -> str:
@@ -261,40 +220,149 @@ def llvm_link_words() -> list[str]:
 
 
 KIND_CHARMC, KIND_STD, KIND_UNITTEST, KIND_CORPUS = "charmc", "std", "unittest", "corpus"
+CORPUS_VALUE_FLAGS = ("-j", "--jobs", "--compiler", "--timeout", "--compile-timeout", "--variants", "--also-variants",
+                      "--cache-twice-remote")  # run_tests.py flags whose value is the next argument
+CORPUS_MANIFEST = "charmi.toml"  # a directory holding one is one package test (run_tests.py's discover)
+UNITTEST_NO_TESTS_RAN = 5  # unittest's exit status when nothing matched
+IN_FILE_TEST = re.compile(r'^\s*test\s+"', re.MULTILINE)
+
+
+@functools.cache
+def corpus_test_names() -> tuple[str, ...]:
+    """The names run_tests.py's `-k` matches: `run/x.charmi`, `reject/pkg/`, ... (every `.charmi` file outside a
+    package test, so a few helper modules too: a superset, which only makes the no-match check lenient)."""
+    names = []
+    tests_dir = os.path.join(ROOT, "tests")
+    for kind in CORPUS_DIRS:
+        base = os.path.join(tests_dir, kind)
+        for dirpath, dirnames, filenames in os.walk(base):
+            rel = os.path.relpath(dirpath, tests_dir).replace(os.sep, "/")
+            if dirpath != base and CORPUS_MANIFEST in filenames:
+                names.append(rel + "/")
+                dirnames[:] = []
+                continue
+            names += [f"{rel}/{fn}" for fn in filenames if fn.endswith(".charmi")]
+    return tuple(names)
+
+
+def matches_a_corpus_test(pattern: str) -> bool:
+    """Whether run_tests.py's `-k pattern` (a substring of the test's name) selects any corpus test."""
+    return any(pattern in name for name in corpus_test_names())
+
+
+def corpus_filter(arg: str) -> str:
+    """A bare corpus target as run_tests.py's `-k` value: `tests/run/x.charmi` is `run/x.charmi`."""
+    return arg.removeprefix("tests/")
+
+
+def unittest_module_file(arg: str) -> str | None:
+    """The tests/PKG/NAME.py file of a unittest group's module argument (None for a flag or an unknown name)."""
+    if arg.startswith("-"):
+        return None
+    try:
+        module = (unittest_arguments([arg]) or [""])[0]
+    except TestModuleError:
+        return None
+    path = os.path.join(ROOT, *module.split(".")) + ".py"
+    return path if module.startswith("tests.") and os.path.isfile(path) else None
+
+
+def unittest_test_ids(modules: list[str]) -> list[str]:
+    """`tests.unit.test_x.SomeTests.test_y` for each test method the named modules define statically (tests a module
+    generates at load time are missing: a pattern matching only those still goes to unittest, as no corpus test
+    matches it)."""
+    ids = []
+    for arg in modules:
+        path = unittest_module_file(arg)
+        if path is None:
+            continue
+        module = os.path.relpath(path, ROOT).removesuffix(".py").replace(os.sep, ".")
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), path)
+        for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+            ids += [f"{module}.{cls.name}.{fn.name}" for fn in cls.body
+                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test")]
+    return ids
+
+
+def unittest_pattern_matches(pattern: str, test_id: str) -> bool:
+    """unittest's `-k`: an fnmatch pattern, a bare word being `*word*`."""
+    return fnmatch.fnmatchcase(test_id, pattern if "*" in pattern else f"*{pattern}*")
+
+
+def target_kind(arg: str) -> str:
+    if is_charmc_module_tests([arg]):
+        return KIND_CHARMC
+    if std_module_name(arg):
+        return KIND_STD
+    if names_a_test_module(arg) or arg in UNITTEST_FLAGS:
+        return KIND_UNITTEST
+    return KIND_CORPUS  # a corpus name, path or run_tests.py flag
 
 
 def split_test_targets(argv: list[str]) -> dict[str, list[str]]:
     """`argv` grouped by the runner that takes each argument, in the order the kinds first appear: charmc in-file test
-    files, std modules, unittest modules (with unittest flags), corpus filters (bare names, run_tests.py flags).  A
-    `-k PATTERN` belongs to the unittest group when a module is named (unittest's name filter), else to the corpus
-    group."""
+    files (`charmc/src/x.charmi`), std modules (`std.NAME`), unittest modules and files (with unittest flags), corpus
+    filters for run_tests.py (bare names and paths become `-k NAME`; run_tests.py flags keep their values).  A
+    `-k PATTERN` goes to each runner with a test it selects: unittest when it matches a test of a named module,
+    the corpus when it matches a corpus test's name; when it matches neither, unittest if a module is named (the
+    tests a module generates at load time), else the corpus (where the no-match check reports it)."""
     groups: dict[str, list[str]] = {}
-    filters: list[str] = []
-    has_module = any(names_a_test_module(a) for a in argv)
+    patterns: list[str] = []
     following_k = False
     args = iter(argv)
     for arg in args:
         if arg == "-k":
             value = next(args, None)
-            filters += [arg] if value is None else [arg, value]
-            following_k = value is not None
+            if value is None:
+                raise TestModuleError("x test: -k needs a pattern")
+            patterns.append(value)
+            following_k = True
             continue
-        if following_k and not arg.startswith("-") and not names_a_test_module(arg) and not std_module_name(arg):
-            filters += ["-k", arg]  # `-k A B C` is `-k A -k B -k C`
+        kind = target_kind(arg)
+        if following_k and kind == KIND_CORPUS and not arg.startswith("-"):
+            patterns.append(arg)  # `-k A B C` is `-k A -k B -k C`
             continue
         following_k = False
-        if is_charmc_module_tests([arg]):
-            kind = KIND_CHARMC
-        elif std_module_name(arg):
-            kind = KIND_STD
-        elif names_a_test_module(arg) or arg in UNITTEST_FLAGS:
-            kind = KIND_UNITTEST
+        if kind == KIND_CORPUS and arg in CORPUS_VALUE_FLAGS:
+            groups.setdefault(kind, []).extend([arg, *(v for v in [next(args, None)] if v is not None)])
+        elif kind == KIND_CORPUS and not arg.startswith("-"):
+            groups.setdefault(kind, []).extend(["-k", corpus_filter(arg)])
         else:
-            kind = KIND_CORPUS  # a bare corpus name or a run_tests.py flag
-        groups.setdefault(kind, []).append(arg)
-    if filters:
-        groups.setdefault(KIND_UNITTEST if has_module else KIND_CORPUS, []).extend(filters)
+            groups.setdefault(kind, []).append(arg)
+    modules = groups.get(KIND_UNITTEST, [])
+    test_ids = unittest_test_ids(modules)
+    has_module = any(not a.startswith("-") for a in modules)
+    for pattern in patterns:
+        in_unittest = any(unittest_pattern_matches(pattern, i) for i in test_ids)
+        in_corpus = matches_a_corpus_test(pattern)
+        if in_unittest or (has_module and not in_corpus):
+            groups.setdefault(KIND_UNITTEST, []).extend(["-k", pattern])
+        if in_corpus or not (in_unittest or has_module):
+            groups.setdefault(KIND_CORPUS, []).extend(["-k", pattern])
     return groups
+
+
+def unmatched_targets(groups: dict[str, list[str]]) -> list[str]:
+    """The targets that select no test: corpus filters matching no corpus test's name, std modules and charmc files
+    without a `test` block (unittest's own no-match is its exit status 5, after it ran)."""
+    unmatched = []
+    corpus = iter(groups.get(KIND_CORPUS, []))
+    for flag in corpus:
+        value = next(corpus, None) if flag == "-k" or flag in CORPUS_VALUE_FLAGS else None
+        if flag == "-k" and value is not None and not matches_a_corpus_test(value):
+            unmatched.append(f"-k {value}")
+    for kind in (KIND_STD, KIND_CHARMC):
+        files = std_module_files(groups[kind]) if kind == KIND_STD and kind in groups else groups.get(kind, [])
+        for arg, path in zip(groups.get(kind, []), files):
+            try:
+                with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+                    has_tests = IN_FILE_TEST.search(f.read()) is not None
+            except OSError:
+                has_tests = True  # charmc reports the missing file
+            if not has_tests:
+                unmatched.append(arg)
+    return unmatched
 
 
 def test_group_plan(kind: str, argv: list[str]) -> tuple[str, list[str]]:
@@ -305,20 +373,35 @@ def test_group_plan(kind: str, argv: list[str]) -> tuple[str, list[str]]:
         files = std_module_files(argv)
         return "charmc test " + " ".join(files), [os.environ.get("CHARMC", "charmc"), "test", *files]
     if kind == KIND_UNITTEST:
-        arguments = unittest_arguments(argv) or []
+        arguments = unittest_arguments(argv)
+        if arguments is None:
+            bad = [a for a in argv if not a.startswith("-") and unittest_arguments([a]) is None]
+            raise TestModuleError(f"x test: not a unittest module: {' '.join(bad)} (tests.PKG.test_x, tests/PKG/test_x.py "
+                                  "or test_x)")
         return dry_run_line(arguments, argv, True), [*UV_TESTS, "-m", "unittest", *arguments]
-    routed = corpus_filter_arguments(argv)
-    return dry_run_line([], routed, False), [*UV_TESTS, "tests/run_tests.py", *routed]
+    return dry_run_line([], argv, False), [*UV_TESTS, "tests/run_tests.py", *argv]
 
 
-def run_test_groups(plans: list[tuple[str, list[str]]]) -> int:
-    """Run each group's command in turn (stdout and stderr shared); one summary line, nonzero when any group failed."""
+def group_result(kind: str, code: int) -> str:
+    if code == 0:
+        return f"{kind} passed"
+    if kind == KIND_UNITTEST and code == UNITTEST_NO_TESTS_RAN:
+        return f"{kind} FAILED (no test matched)"
+    return f"{kind} FAILED (exit {code})"
+
+
+def run_test_groups(plans: list[tuple[str, list[str]]], targets: dict[str, list[str]]) -> int:
+    """Run each group's command in turn (stdout and stderr shared); one summary line, nonzero when any group failed.
+    A unittest group that ran nothing (exit 5) also gets a line naming its targets."""
     results = []
     for kind, command in plans:
         if kind == KIND_CHARMC:
             command = [*command, *llvm_link_words()]
-        results.append((kind, subprocess.run(command, cwd=ROOT).returncode))
-    print("x test: " + ", ".join(f"{kind} {'passed' if code == 0 else f'FAILED (exit {code})'}" for kind, code in results))
+        code = subprocess.run(command, cwd=ROOT).returncode
+        if kind == KIND_UNITTEST and code == UNITTEST_NO_TESTS_RAN:
+            print("x test: no unittest test matched: " + " ".join(targets[kind]))
+        results.append((kind, code))
+    print("x test: " + ", ".join(group_result(kind, code) for kind, code in results))
     return max((code for _, code in results), default=0)
 
 
@@ -330,9 +413,13 @@ def cmd_test(argv: list[str]) -> int:
     try:
         groups = split_test_targets(argv)
         plans = [(kind, test_group_plan(kind, args)) for kind, args in groups.items()]
+        unmatched = unmatched_targets(groups)
     except TestModuleError as error:
         print(error, file=sys.stderr)
         return 2
+    if unmatched:
+        print("x test: FAILED: no test matched " + ", ".join(unmatched), file=sys.stderr)
+        return 1
     if os.environ.get("CHARMI_X_DRY_RUN"):
         for _, (line, _command) in plans:
             print(line)
@@ -340,10 +427,10 @@ def cmd_test(argv: list[str]) -> int:
     ensure_test_charmc()  # sets CHARMC, which the commands above read at run time
     commands = [(kind, [os.environ["CHARMC"], *command[1:]] if kind in (KIND_CHARMC, KIND_STD) else command)
                 for kind, (_line, command) in plans]
-    if len(commands) == 1:  # one runner: it takes over this process
+    if len(commands) == 1 and commands[0][0] != KIND_UNITTEST:  # one runner: it takes over this process
         kind, command = commands[0]
         return exec_or_report(command + (llvm_link_words() if kind == KIND_CHARMC else []))
-    return run_test_groups(commands)
+    return run_test_groups(commands, groups)  # (unittest's exit 5 is reported, so it is not exec'd)
 
 
 def check_files(argv: list[str]) -> list[str]:
@@ -384,6 +471,10 @@ def cmd_fmt(argv: list[str]) -> int:
         print(error, file=sys.stderr)
         return 2
     compiler = find_fast_charmc()
+    stale = stale_source(compiler, ROOT) if compiler.endswith(os.path.join("build", "dev", "charmc")) else None
+    if stale:
+        print(f"x fmt: warning: build/dev/charmc is older than charmc/src (e.g. {os.path.relpath(stale, ROOT)}); "
+              "if the formatter changed, `./x dev` first", file=sys.stderr)
     os.chdir(ROOT)
     return exec_or_report([compiler, "fmt", *flags, *paths])
 

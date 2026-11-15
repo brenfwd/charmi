@@ -220,22 +220,24 @@ def venv_tool(name: str) -> str:
     return found
 
 
+def find_clang() -> str:
+    env_cc = os.environ.get("CC", "").strip()
+    if env_cc != "" and "clang" in os.path.basename(env_cc.split()[0]):
+        return env_cc.split()[0]
+    found = shutil.which("clang")
+    if found is None:
+        die("clang not found (put it on the PATH, or set $CC to a clang)")
+    assert found is not None
+    return found
+
+
 def find_tools() -> Tools:
     perl = shutil.which("perl")
     if perl is None:
         die("perl not found: OpenSSL's Configure and its assembler generators are Perl 5 scripts (core modules "
             "only); install it with the system package manager (e.g. `apt install perl`)")
     assert perl is not None
-    cc = ""
-    env_cc = os.environ.get("CC", "").strip()
-    if env_cc != "" and "clang" in os.path.basename(env_cc.split()[0]):
-        cc = env_cc.split()[0]
-    if cc == "":
-        found = shutil.which("clang")
-        if found is None:
-            die("clang not found (put it on the PATH, or set $CC to a clang)")
-        assert found is not None
-        cc = found
+    cc = find_clang()
     ar = shutil.which("llvm-ar") or shutil.which("ar")
     ranlib = shutil.which("llvm-ranlib") or shutil.which("ranlib")
     if ar is None or ranlib is None:
