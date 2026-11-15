@@ -59,6 +59,9 @@ class UnitsSiTest(unittest.TestCase):
         self.assertIn("N", labels)
         text = PROGRAM.replace("let _ = a", "let b: f64 in kg*m/")
         self.assertIn("s", self.labels_at(text, "kg*m/", len("kg*m/")))
+        # `(f64 in m) / x`: the unit ended at its `)`.
+        text = PROGRAM.replace("let _ = a", "let c = (f64 in m).from(1.0) / ")
+        self.assertNotIn("kg", self.labels_at(text, "(1.0) / ", len("(1.0) / ")))
         # `for x in` is no unit.
         text = PROGRAM.replace("let _ = a", "for x in ")
         self.assertNotIn("kg", self.labels_at(text, "for x in ", len("for x in ")))
