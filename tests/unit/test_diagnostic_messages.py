@@ -585,7 +585,7 @@ class HelpTextTests(MessageTestCase):
 
     def test_t016_tuple_arity_help(self):
         d = self.diag("fn f() i32 {\n    let (a, b) = (1, 2, 3)\n    0\n}\n", "T016")
-        self.assertIn("ignore the rest with `_`", d.help)
+        self.assertIn("add a `_` for each element", d.help)
         d = self.diag("fn f() i32 {\n    let (a, b, c) = (1, 2)\n    0\n}\n", "T016")
         self.assertIn("remove 1 element from the pattern", d.help)
 
