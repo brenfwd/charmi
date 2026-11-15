@@ -87,6 +87,19 @@ class StdHelpersFeatureTest(unittest.TestCase):
         for m in ("is_ok", "map_err", "ok"):
             self.assertIn(m, labels)
 
+    def test_let_of_desugared_call_from_the_front(self):
+        # SH4 with staged analysis (D-2970): asked right after the edit, the completion is answered from the front
+        # (sema and the index, before lowering) and `r` still has its type.
+        text = PROGRAM.replace("    let v = r\n", "    let v = r\n    let q = r.\n")
+        self.c.change(self.uri, 50, [{"text": text}])
+        try:
+            line, ch = find(text, "let q = r.", 0, len("let q = r."))
+            r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+            self.assertIn("map_err", {i["label"] for i in r["items"]})
+        finally:
+            self.c.change(self.uri, 51, [{"text": PROGRAM}])
+            self.c.diagnostics_for(self.uri, 51)
+
     def test_hover_or_dispose(self):
         text = PROGRAM.replace("    let v = r\n", "    let v = r\n    let z = hp(1).or_dispose\n")
         self.c.change(self.uri, 40, [{"text": text}])
