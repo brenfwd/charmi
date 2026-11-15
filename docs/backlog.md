@@ -151,8 +151,6 @@ modes, `let S { .. } = ref`) is done: D-2740..D-2742.
   option should be too.  Repro: `const A: ?comptime_int = Some(5)` then `comptime if A is Some(5) { .. }`.
 - `.niche` without `= N` meaning "the base's MAX" (11l's ergonomics default spells `.niche = u32.MAX`; the shorthand
   needs an AST field plus macro, formatter and LSP plumbing; D-1713 (1)).
-- `d / d` of an `.additive` type (a dimensionless ratio) is T058 (`a.raw() / b.raw()`); units of measure collapse
-  it to the base automatically, so it waits for them.
 
 Motivation: safety-critical use (unit confusion, e.g. the Mars Climate Orbiter's lbf*s vs N*s).  Charmi has no
 general operator overloading, so units are a compiler-known type (like `Range(T, lo, hi)`) whose dimensions are
@@ -183,8 +181,9 @@ computed at compile time; zero run-time cost.  The user's answers to the open qu
   (`unit.base("..")`, `unit.derived(..)`) or a later package.
 - Both slices follow CLAUDE.md's "Language features must be ergonomic" gate (before/after on real code,
   common case first, readable diagnostics, comparison with F#/Boost.Units/mp-units/uom, an ergonomics reviewer).
-- Still to design: diagnostics that print `m/s^2`-style units (the main usability risk; Rust's `uom` is the
-  cautionary example), generic code over a comptime unit parameter, `sr` and Hz vs rad/s, formatter/LSP support.
+- Designed in lane units (D-3020..D-3025): slice 1 (units as products of `distinct(.additive)` types, `d / d` gives
+  the base, diagnostics print `Meters/Seconds^2`) landed there; slice 2 (lane units-2: `f64 in m`, conversions,
+  `std.units`, generic units, angles / sr / Hz) is scoped in D-3025.
 - 8zb (decisions D-1373), a local binding silently shadows an import alias of the same name (`import sema.variants as tv` and a pattern `TypeValue(tv) => tv.value` in one function): moving code between charmc modules had to rename locals (`hty`, `tv`, `stmts`) or qualify calls. Consider a warning when a local binding shadows an import alias that the same function also uses, and allowing a module to name itself by its full path (`sema.static_paths.x` inside sema/static_paths is N001 today). Repro: any module with `import a.b as x` and `let x = ...` followed by `x.f()`.
 
 ### Charmc gaps found by the M4 test port (2026-11-09; docs/checklists/phase8zc-m4-triage.md)

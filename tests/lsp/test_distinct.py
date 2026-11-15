@@ -1,6 +1,6 @@
 """The language server and `distinct` types (phase 11k, D-1700, D-1701): hover
-on the constant names the operator set (and, phase 11l, the niche), completion offers `distinct` and the
-options after `distinct(.`, and the program checks clean."""
+on the constant names the operator set (and, phase 11l, the niche) and a derived unit's factors (D-3022),
+completion offers `distinct` and the options after `distinct(.`, and the program checks clean."""
 
 from __future__ import annotations
 
@@ -13,12 +13,17 @@ PROGRAM = """\
 const NodeId = distinct u32
 const Meters = distinct(.additive) f64
 const EdgeId = distinct(.niche = u32.MAX) u32
+const Seconds = distinct(.additive) f64
+const Speed = Meters / Seconds
 
 fn twice(d: Meters) Meters { d * 2.0 }
+fn speed(d: Meters, t: Seconds) Speed { d / t }
 
 pub fn main() i32 {
     let n: NodeId = 3
     let d = twice(1.5)
+    let v = speed(d, 2.0)
+    let _ = v
     if n == 3 and d > 2.0 { return 0 }
     1
 }
@@ -59,6 +64,11 @@ class DistinctTest(unittest.TestCase):
         self.assertIn("distinct(.additive) f64", h)
         self.assertIn("scaling by the base", h)
         self.assertIn("let n: NodeId", self.hover("n == 3"))
+
+    def test_hover_on_a_derived_unit(self):
+        # Units of measure (D-3021, D-3022): the product prints as its factors.
+        self.assertIn("const Speed: type = Meters/Seconds", self.hover("Speed = Meters"))
+        self.assertIn("v: Meters/Seconds", self.hover("v = speed"))
 
     def test_hover_on_a_niche_type(self):
         h = self.hover("EdgeId = distinct")
