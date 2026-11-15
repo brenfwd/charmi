@@ -552,9 +552,9 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
 
 ## Units: units-3 ergonomics review leftovers (lane units-3, 2026-11-15; decision unit-rounding-conversions)
 
-- **A unit printed by its full path** (`std.units.Seconds` in a help where the user wrote `units.Seconds`): print the
-  path as written, with item 683's alias names (lane units-4, S).
+- Fixed in lane units-5: a unit printed by its full path (`std.units.Seconds`); diagnostics print the last name
+  unless it is ambiguous, and a derived unit by the alias of the module being checked (D-3111 units-5 amendment).
 - Fixed in lane units-4: `x.to_ceil(U)` added; `to_round(i64)` names the method called; the T058 help spells the
   second method with its `?`; `std.units` has `Nanos` / `Micros` / `Millis` over `i64` with a rounding test; the
   spec's units text is split into sub-headings, by-example 15 shows negative floor / round / ceil.  `T.unit` and
-  `{:?}` drop module paths; diagnostics still print them (open, S).
+  `{:?}` drop module paths (diagnostics too since lane units-5).
