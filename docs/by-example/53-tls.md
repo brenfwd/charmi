@@ -29,7 +29,7 @@ import crypto.tls
 fn fetch(env: &Env, host: []u8) !void {
     var conn = tls.dial(env.net(), host, 443)?  // resolve, connect, handshake, verify
     defer conn.close()
-    io.print(&mut conn, "HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", host)?
+    conn.print("HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", host)?
     var buf: [256]u8 = [0u8] ** 256
     let n = conn.read(&mut buf)?
     var line = buf.slice(0, n) ?? ""
