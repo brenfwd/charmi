@@ -186,7 +186,9 @@ case $mode in
 esac
 
 export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
-export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-12}
+# 8: the full tier at 8 jobs fits the main scope's MemoryMax=8G (ci.sh, D-1479); at 12 the kernel killed charmc
+# processes of 3.1 and 1.7 GB in two gates of 2026-11-15 (a check of charmc/src/main_wasm.charmi, an LSP test).
+export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-8}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
 mkdir -p "$CHARMI_CHAIN_LINKS"
