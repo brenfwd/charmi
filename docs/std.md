@@ -1125,6 +1125,13 @@ one).  A versioned field must be `?T`: outside its range it decodes as `None` an
 makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
 packet; a version table is slice 11y's translation layer).
 
+**State a codec keeps while encoding** (D-3301): `Ctx` carries the version only; the state of a codec that points back at
+what it already wrote lives in the `Out`.  `out.remember(key, at)` notes that the bytes `key` were written at offset
+`at`, `out.recall(key)` gives the earliest such offset or `None`; `clear` and `truncate` drop what they cut off.  DNS
+name compression (RFC 1035 4.1.4) is then the custom `Name.wire_encode`: it recalls the lower-cased label suffixes of
+the name, writes a pointer to the longest one found, and remembers the suffixes it wrote (examples/dns `name.charmi`;
+tests/run/wire_backref.charmi), so `encode(DNS, Record, ..)` compresses without a compressor value passed around.
+
 **Framing.**  `Framing { prefix, max_bytes, min, max }` says how a stream is cut into messages: a length prefix
 (`max_bytes`: a cap on a varint prefix, `Some(3)` for Minecraft, else `None`; `Some(0)` is no cap), then that many bytes, at least `min`
 and at most `max`.  `next_frame(proto, f, data, &mut r)` returns the next frame's body as a view, or `None` while
@@ -1159,12 +1166,13 @@ fixed header, the packet id in the body).
 
 **Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
-text parser, Content-Length and chunked bodies, keep-alive: what std.wire does not cover), `examples/websocket` (the
-frame header's bit fields and three length forms as one custom codec, masking, a protocol switch from HTTP),
+head parser and chunked-body decoder over messages cut by `pipe.Http`, keep-alive), `examples/websocket` (`pipe.Http`
+cuts the Upgrade request, `upgrade_to` hands the stream to a `pipe.WebSocket` stack, the frame header's bit fields and
+three length forms are one custom codec, masking),
 `examples/protobuf` (wire format runtime, code generator, and demo on std.wire: varint kinds, ZigZag, little-endian fixed widths, length-delimited fields, unknown-field preservation), and
 `examples/minecraft`.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
 
-**Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` shows what a `Framing` cannot cut (a length inside the header) and keeps its own buffer.
+**Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
 
 ## Stream pipelines: `std.pipe` (phase 11y)
 
@@ -1269,6 +1277,12 @@ const Rec  = pipe.Stack(struct { pub rec: pipe.Delimited("\0", 4096) })       //
 const Udp  = pipe.Stack(struct { pub dg: pipe.Datagrams(1200), pub codec: pipe.Codec(P) })
 ```
 
+`Http(max)` cuts HTTP/1.1 messages, request or response (RFC 9112): the header block through the blank line, then a
+`Content-Length` body or a `Transfer-Encoding: chunked` one through the last chunk and trailers; chunk sizes and the
+declared length are checked against `max` as they arrive, a lone LF or CR in the head, a bad length, `Transfer-Encoding`
+next to `Content-Length` or a coding other than `chunked` is `Malformed`, and each line of a chunked body is parsed once
+however the bytes arrive.  `WebSocket(max)` also refuses a header RFC 6455 forbids (a length not in its shortest form, a
+fragmented or long control frame) before the payload.  Parsing the cut message stays with the caller.
 `Lines(max)` and `Delimited(delim, max)` end a frame at the terminator (a `\r` before a `\n` is not part of a
 line), refuse a frame over `max` before it is buffered whole (`Error.Layer`, `TooLarge`), and refuse to write a body that
 contains the terminator (`Reject.Delimiter`: the reader would cut it in two).  `Datagrams(max)` is for a transport that
@@ -1291,8 +1305,10 @@ pub const Mqtt = struct {                              // MQTT: a type byte, a v
 
     // `data` is everything not yet cut; `limit` the frame size cap (FRAMING.max, or what limit_reads lowered it to);
     // `skip` how many bytes of `data` an earlier call already scanned without finding a frame (resume there: a slow
-    // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at).
-    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64) pipe.Reject!?pipe.Found {
+    // trickle must not rescan the front each time); `work` is a counter for tests (add the bytes you looked at); `resume` is two words
+    // the framer keeps for the frame it has not finished (`pipe.Http` remembers how far into a chunked body it parsed;
+    // zeroed when a frame is cut; ignore it when `skip` is enough).
+    pub fn scan(data: []u8, limit: usize, skip: usize, work: &mut u64, resume: &mut pipe.Resume) pipe.Reject!?pipe.Found {
         if data.len < 2 { return Ok(None) }                // None: not enough bytes yet
         var len: usize = 0
         // ... decode the varint at data[1..] into `len`, return Ok(None) if it is cut ...
