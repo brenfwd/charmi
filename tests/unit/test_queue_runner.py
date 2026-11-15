@@ -205,7 +205,7 @@ class QueueTest(unittest.TestCase):
         self.steps.fixes = (lambda: self.remove_from_batch("gate-bad"),)
         landed, bounced = self.run_queue()
         self.assertEqual(([e.lane for e in landed], bounced), (["a", "c"], []))
-        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate", "wait", "cheap", "gate"])
+        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate", "wait", "cheap", "regen", "gate"])
         self.assertTrue(self.on_master("a.txt"))
         self.assertFalse(self.on_master("gate-bad"))
         self.assertRegex(self.events(), r" RED a c at [0-9a-f]{9} .*fix 1 of 2: push commits on top of origin/queue")

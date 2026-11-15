@@ -334,6 +334,8 @@ def fix_forward(worktree: str, entries: list[Entry], steps: Steps, tests: str, o
         git(worktree, "reset", "-q", "--hard", f"origin/{QUEUE_LANE}")
         log(f"FIXED {lanes}: gating {git(worktree, 'rev-parse', '--short', 'HEAD').stdout.strip()}")
         ok, out = steps.cheap()
+        if ok:  # a fix that reverts a lane or changes a dumped file leaves the goldens stale (2026-11-15)
+            ok, out = steps.regen()
         if ok:
             ok, out = steps.gate_and_push(tests)
         if ok:
