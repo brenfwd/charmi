@@ -495,8 +495,7 @@ per comment with a `src/..` path, a module that does not parse is warned about a
   `build` keys of one compile).
 - **`cache verify` of `run` / `test` commands** (only `build` and `check` are recorded: a rebuild must not run the
   program) and of hits whose local entry was evicted (skipped today, not refetched).
-- **A `file://` remote keeps a `.tmp-*` file after a crash** (needs a sweep on upload); a crashed command's journal
-  in `<cache>/remote-pending/` is never read by another command (needs a pid-alive check).
+- (RC3, D-3100: the `.tmp-*` sweep and the dead-journal adoption landed.)
 ### `charmi watch` follow-ups (phase 12i unit 1, 2026-11-11; D-2067, D-2068)
 
 - **watch on macOS: the program of a cancelled `run`.**  watch.stop finds the child's descendants in Linux's
