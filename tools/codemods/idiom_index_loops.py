@@ -26,6 +26,7 @@ READ_ONLY_CALLS = ("len", "eql", "is_empty", "slice", "as_slice")
 AFTER_WRITE = re.compile(r"^(?:\.\w+)*\s*(?:=[^=]|[-+*|&^]%?=)")
 AFTER_CALL = re.compile(r"^(?:\.\w+)*\.(\w+)\(")
 STEP = re.compile(r"^\s*(\w+) (?:= \1 \+% 1|\+= 1)$")
+WORD_COUNT = re.compile(r"^\s*while (\w+) < (?:cheaders\.)?word_count\((.+)\) \{$")
 
 
 def writes(var: str, line: str) -> bool:
@@ -51,7 +52,7 @@ def match_loop(lines: list[str], w: int, var: str, is_usize: bool):
     ind = indent_of(lines[w])
     cond = re.match(rf"^\s*while {var} < ({PATH})\.len(?:\(\))? \{{$", lines[w])
     if not cond:
-        return None
+        return match_word_loop(lines, w, var, is_usize)
     xs = cond.group(1)
     end = w + 1
     while end < len(lines) and not (lines[end].startswith(" " * ind + "}") and indent_of(lines[end]) == ind):
@@ -75,6 +76,39 @@ def match_loop(lines: list[str], w: int, var: str, is_usize: bool):
             return None
         name = f"({var}, {name})"
     return end, xs, name, {w + 1, w + 1 + steps[0]}, None
+
+
+def match_word_loop(lines: list[str], w: int, var: str, is_usize: bool):
+    """Shape (w): `while k < word_count(X) { let w = word_at(X, k); ..; k += 1 }` over a NUL-terminated word list
+    becomes `for w in words(X)`; `k` has no other use and the root of X is not mentioned in the rest of the body."""
+    ind = indent_of(lines[w])
+    cond = WORD_COUNT.match(lines[w])
+    if not cond or cond.group(1) != var or not is_usize:
+        return None
+    xs = cond.group(2)
+    end = w + 1
+    while end < len(lines) and not (lines[end].startswith(" " * ind + "}") and indent_of(lines[end]) == ind):
+        end += 1
+    body = lines[w + 1 : end]
+    if end >= len(lines) or not body:
+        return None
+    elem = re.compile(rf"(?<![\w.])((?:cheaders\.)?)(?:word_at|each_word)\({re.escape(xs)}, {var}\)")
+    first = re.match(rf"^\s*let (\w+) = {elem.pattern}$", body[0])
+    steps = [k for k, ln in enumerate(body) if (m := STEP.match(ln)) and m.group(1) == var]
+    if len(steps) != 1 or steps[0] not in (0, 1, len(body) - 1):
+        return None
+    rest = [ln for k, ln in enumerate(body) if k != steps[0] and not (first and k == 0)]
+    root = re.match(r"\w+", xs).group(0)
+    name = first.group(1) if first else "word"
+    fresh = "" if first else rf"|\b{name}\b"  # a bare `word` must not collide with a name already in the body
+    if any(re.search(rf"\b{root}\b{fresh}", elem.sub("", ln)) for ln in rest):
+        return None
+    if any(re.search(rf"\b{var}\b", elem.sub("", ln)) for ln in rest) or not (first or any(elem.search(ln) for ln in rest)):
+        return None
+    prefix = elem.search("\n".join(body)).group(1)  # `cheaders.` when the file writes it
+    if first:
+        return end, f"{prefix}words({xs})", name, {w + 1, w + 1 + steps[0]}, None
+    return end, f"{prefix}words({xs})", name, {w + 1 + steps[0]}, (elem, name)
 
 
 def element_name(xs: str) -> str:
