@@ -146,6 +146,9 @@ pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Spa
     if unit_operation(ck, op, lt, rt) {
         return unit_operands(ck, op, l, r, lt, rt, d.base, op_span)
     }
+    if other_t == types.COMPTIME_INT and types.is_float(&ck.ts, d.base) {
+        return plain(l, r)  // T007 with its "write `1.0`" (ops.int_const_help)
+    }
     var l2 = l
     var r2 = r
     var scaled = false
@@ -154,7 +157,7 @@ pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Spa
     } else if other_t != dt {
         let scales = d.ops != DistinctOps.Compare and is_scaling(op, distinct_left)
         if not scales or other_t != d.base {
-            mix_error(ck, l, r, lt, rt, op_span)?
+            mix_error(ck, op, l, r, lt, rt, op_span)?
             return Ok(None)
         }
         if distinct_left {
@@ -198,7 +201,12 @@ fn unit_operation(ck: &mut Checker, op: Op, lt: TypeId, rt: TypeId) bool {
     if lu and ru { return true }
     if not ru or op != Op.Div or ck.ts.is_distinct(lt) { return false }
     let base = (ck.ts.distinct_of(rt) ?? return false).base
-    lt == base or is_constant(lt)
+    // A constant numerator of the base's kind: `1 / t` over an integer base,
+    // `1.0 / t` over a float base (`1 / t` over f64 is T007).
+    let int_base = types.is_integer(&ck.ts, base)
+    lt == base or
+        (lt == types.COMPTIME_INT and int_base) or
+        (lt == types.COMPTIME_FLOAT and not int_base)
 }
 
 // `l op r` of units: both operands converted to the base, the result type
@@ -215,16 +223,75 @@ fn unit_operands(
 ) Abort!?Operands {
     for t in [lt, rt] {
         if ck.ts.distinct_of(t) is Some(x) and x.base != base {
-            mix_error(ck, l, r, lt, rt, op_span)?
+            mix_error(ck, op, l, r, lt, rt, op_span)?
             return Ok(None)
         }
     }
-    let unit = ck.ts.unit_product(base, lt, rt, op == Op.Div)?
+    let unit = unit_of(ck, base, lt, rt, op == Op.Div, op_span)?
+    if core.is_err(unit) { return Ok(None) }
     let lsp = coerce.hspan(ck, l)
     let rsp = coerce.hspan(ck, r)
     let l2 = convert(ck, base, lsp, l)?
     let r2 = convert(ck, base, rsp, r)?
     Ok(Some(Operands { l: l2, r: r2, unit: Some(unit) }))
+}
+
+/// `a * b` (`div` false) or `a / b` of units over `base`
+/// (types.unit_product); T015 and the error type when a power of the
+/// result passes MAX_UNIT_POW.
+pub fn unit_of(
+    ck: &mut Checker,
+    base: TypeId,
+    a: TypeId,
+    b: TypeId,
+    div: bool,
+    sp: Span,
+) Abort!TypeId {
+    if ck.ts.unit_product(base, a, b, div)? is Some(t) { return Ok(t) }
+    say(ck, "a power of the unit `")?
+    say_ty(ck, a)?
+    say(ck, if div { "` / `" } else { "` * `" })?
+    say_ty(ck, b)?
+    say(ck, "` is out of range")?
+    let m = take(ck)?
+    let lb = label(ck, "unit exponent out of range")?
+    say(ck, "a factor of a unit has a power of at most ")?
+    say(ck, "2^20 (decisions D-3021)")?
+    let help = take(ck)?
+    error_at(ck, "T015", m, sp, lb, &[], &[], Some(help))?
+    Ok(core.ERR)
+}
+
+/// T001 when the compound assignment `x op= v` (`*=`, `/=`) gives `x` a
+/// new unit (`pos *= v`, D-3021); true when reported.
+pub fn compound_changes_unit(
+    ck: &mut Checker,
+    assign: Op,
+    op: Op,
+    tty: TypeId,
+    vt: TypeId,
+    sp: Span,
+) Abort!bool {
+    if vt == tty or core.is_err(vt) or not ck.ts.is_unit(tty) or not ck.ts.is_unit(vt) {
+        return Ok(false)
+    }
+    say(ck, "`")?
+    say(ck, ast.op_text(assign))?
+    say(ck, "` changes the unit: `")?
+    say_ty(ck, tty)?
+    say(ck, "` becomes `")?
+    say_ty(ck, vt)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let lb = label(ck, "the result has another unit")?
+    say(ck, "`x ")?
+    say(ck, ast.op_text(assign))?
+    say(ck, " k` keeps `x`'s unit only for a plain number `k`; for a new unit write `let y = x ")?
+    say(ck, ast.op_text(op))?
+    say(ck, " k` (decisions D-3021)")?
+    let help = take(ck)?
+    error_at(ck, "T001", m, sp, lb, &[], &[], Some(help))?
+    Ok(true)
 }
 
 /// The base value `h` (the result of a product of units) as a value of
@@ -237,6 +304,7 @@ pub fn as_unit(ck: &mut Checker, t: TypeId, sp: Span, h: ExprId) Abort!ExprId {
 // T057: `l op r` mixes a distinct type with its base or another type.
 fn mix_error(
     ck: &mut Checker,
+    op: Op,
     l: ExprId,
     r: ExprId,
     lt: TypeId,
@@ -256,31 +324,89 @@ fn mix_error(
         Label { span: coerce.hspan(ck, l), message: ll },
         Label { span: coerce.hspan(ck, r), message: rl },
     ]
-    let help = convert_help(ck, rt, lt)?
+    let help = convert_help(ck, rt, lt, Some(op))?
     error_at(ck, "T057", m, op_span, lb, &labels, &[], Some(help))
 }
 
-// How to turn a value of `src` into `target` (one of them distinct).
-fn convert_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!Text {
-    let sd = ck.ts.distinct_of(src)
-    let td = ck.ts.distinct_of(target)
-    say(ck, "convert explicitly: ")?
-    // A niche type is entered with `try_from` (`from` takes constants only, D-1712).
-    let enter: []u8 = match td {
-        Some(d) => if d.niche.is_some() { ".try_from(" } else { ".from(" },
-        None => ".from(",
+// Whether `t` is a declared unit (`Meters`), not a product of units.
+fn is_base_unit(ck: &Checker, t: TypeId) bool {
+    let fs = ck.ts.unit_factors(t)
+    fs.len == 1 and fs[0].unit == t and fs[0].pow == 1
+}
+
+// The help when `src` is used as `target` and both are units (`op`: the
+// operator that combined them; None for a value used as a `target`).
+fn unit_help(ck: &mut Checker, src: TypeId, target: TypeId, op: ?Op) Abort!Text {
+    let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
+    let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
+    if op is Some(o) {
+        say(ck, "`")?
+        say(ck, ast.op_text(o))?
+        say(ck, "` needs one unit on both sides; ")?
     }
-    if ck.ts.is_unit(src) and ck.ts.is_unit(target) and sd?.base == td?.base {
-        // Two units over one base: say by which unit they differ (D-3022).
-        let q = ck.ts.unit_product(td?.base, src, target, true)?
+    if sb != tb {
+        say(ck, "`")?
+        say_ty(ck, src)?
+        say(ck, "` is over `")?
+        say_ty(ck, sb)?
+        say(ck, "` and `")?
+        say_ty(ck, target)?
+        say(ck, "` over `")?
+        say_ty(ck, tb)?
+        say(ck, "`")?
+    } else if is_base_unit(ck, src) and is_base_unit(ck, target) {
+        say(ck, "`")?
+        say_ty(ck, src)?
+        say(ck, "` and `")?
+        say_ty(ck, target)?
+        say(ck, "` are different units: check the formula")?
+    } else if ck.ts.unit_product(tb, src, target, true)? is Some(q) {
+        // Say by which unit they differ (D-3022).
         say(ck, "`")?
         say_ty(ck, src)?
         say(ck, "` is `")?
         say_ty(ck, target)?
         say(ck, "` times `")?
         say_ty(ck, q)?
-        say(ck, "`: check the formula (decisions D-3022)")?
+        say(ck, "`: check the formula (a `*` meant as `/`, a missing factor?)")?
+    }
+    if sb != tb or (is_base_unit(ck, src) and is_base_unit(ck, target)) {
+        say(
+            ck,
+            "; units do not convert yet (`.to()` is planned, decisions D-3025): scale the base value by hand, `",
+        )?
+        say_ty(ck, target)?
+        say(ck, ".from(..)`")?
+    } else {
+        say(ck, " (decisions D-3022)")?
+    }
+    take(ck)
+}
+
+// How to turn a value of `src` into `target` (one of them distinct); `op`:
+// the operator that combined them.
+fn convert_help(ck: &mut Checker, src: TypeId, target: TypeId, op: ?Op) Abort!Text {
+    if ck.ts.is_unit(src) and ck.ts.is_unit(target) { return unit_help(ck, src, target, op) }
+    let sd = ck.ts.distinct_of(src)
+    let td = ck.ts.distinct_of(target)
+    if ck.ts.is_unit(target) and src == td?.base and op.is_none() {
+        // `a / b` of one unit (the units cancel), or a plain number.
+        say(ck, "`")?
+        say_ty(ck, src)?
+        say(ck, "` is a plain number (as is `a / b` of one unit): declare this `")?
+        say_ty(ck, src)?
+        say(ck, "`, or make it a `")?
+        say_ty(ck, target)?
+        say(ck, "` with `")?
+        say_ty(ck, target)?
+        say(ck, ".from(x)` (decisions D-3021)")?
         return take(ck)
+    }
+    say(ck, "convert explicitly: ")?
+    // A niche type is entered with `try_from` (`from` takes constants only, D-1712).
+    let enter: []u8 = match td {
+        Some(d) => if d.niche.is_some() { ".try_from(" } else { ".from(" },
+        None => ".from(",
     }
     match (sd, td) {
         (Some(_), Some(_)) => {
@@ -427,7 +553,7 @@ pub fn check_not_niche(ck: &mut Checker, t: TypeId, v: types.Bound, sp: Span) Ab
 /// The help of a T001 between a distinct type and another type.
 pub fn mismatch_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!?Text {
     if not (ck.ts.is_distinct(src) or ck.ts.is_distinct(target)) { return Ok(None) }
-    Ok(Some(convert_help(ck, src, target)?))
+    Ok(Some(convert_help(ck, src, target, None)?))
 }
 
 /// `NodeId.from(x)`: `x` of the base type (or a literal) as a `NodeId`.
@@ -540,6 +666,13 @@ fn member_error(
     say_set(ck, d)?
     let m = take(ck)?
     let lb = label(ck, "not a member of the distinct type")?
+    if what == "method" and ck.ts.is_unit(t) and methods.text_is(ck, name, "to") {
+        // A conversion between units is slice 2's (D-3025).
+        say(ck, "units do not convert yet (`.to()` is planned, decisions D-3025): ")?
+        say(ck, "meanwhile scale the base value, `Target.from(n.raw() * k)`")?
+        let help = take(ck)?
+        return error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))
+    }
     if what == "method" {
         say(ck, "call it on the base value: `n.raw().")?
         say_text(ck, name)?

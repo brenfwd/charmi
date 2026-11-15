@@ -52,8 +52,11 @@ distance 300.0 m, speed 5.0 m/s, ratio 1.0
 - A plain `distinct u32` has comparison and hashing only, so it works as a `Map` key.
 - `distinct(.additive) f64` also has `+`, `-` and scaling by the base type, and is a unit of measure: `*` and `/`
   of two units give the product (`Meters / Seconds`), which you can also write as a type. Units that cancel give
-  the base: `back / d` is a plain `f64`. A wrong formula names both units: "expected `Meters/Seconds^2`, found
-  `Meters/Seconds`".
+  the base: `back / d` is a plain `f64`. A wrong formula names both units and the factor between them: "expected
+  `Meters/Seconds^2`, found `Meters/Seconds`", help "`Meters/Seconds` is `Meters/Seconds^2` times `Seconds`: check
+  the formula". Messages print a product by its factors, in the order the units are declared, not by an alias
+  (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types: no new syntax
+  beyond `*` and `/` in a type, and no conversions between units yet.
 - `distinct(.all) i64` has every operator.
 - `UserId.from(x)` goes in, `id.raw()` goes out. A literal coerces directly.
 - `distinct(.niche = u32.MAX) u32` makes `?UserId` four bytes (spec section on typed ids). `UserId.MAX` is then the
