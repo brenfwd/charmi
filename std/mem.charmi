@@ -331,7 +331,8 @@ pub fn dispose(comptime T: type, x: T) void {
 /// `unsafe` (`Allocator.of`): its blocks are trusted.  `alloc_bytes` is
 /// safe to call: a bad alignment,
 /// a size above `isize.MAX` or an overflow is `OutOfMemory`.  The default
-/// `resize_bytes` cannot resize in place.
+/// `resize_bytes` cannot resize in place; the default `remap_bytes` cannot
+/// move a block (`Allocator.realloc` then allocates, copies and frees).
 pub const RawAllocator = interface {
     fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8
     // SAFETY: `p` is a live block of this allocator of the size given (RawAllocator's contract)
@@ -344,6 +345,21 @@ pub const RawAllocator = interface {
         align: usize,
     ) bool {
         false
+    }
+    /// The live block `p` of `old_size` bytes, moved to a block of
+    /// `new_size` bytes (the first `min(old_size, new_size)` bytes kept, `p`
+    /// freed), or None with `p` untouched.  C's `realloc` for an allocator
+    /// over `malloc`: the C library can grow a block where it lies, or move a
+    /// large one by remapping its pages instead of copying (D-2903).
+    // SAFETY: `p` is a live block of this allocator of `old_size` bytes and `align`; on Some it is not used again
+    unsafe fn remap_bytes(
+        self: &Self,
+        p: *mut u8,
+        old_size: usize,
+        new_size: usize,
+        align: usize,
+    ) ?*mut u8 {
+        None
     }
 }
 
@@ -457,8 +473,9 @@ pub const Allocator = @send(true) @sync(true) struct {
     }
 
     /// The block of `n` `T`s at `p` with room for `new_n`: resized in
-    /// place, or moved (`min(n, new_n)` elements copied) and the old block
-    /// freed.  On `Err` the old block is untouched.
+    /// place, moved by the allocator (`remap_bytes`), or moved here
+    /// (`min(n, new_n)` elements copied) and the old block freed.  On `Err`
+    /// the old block is untouched.
     // SAFETY: `p` came from this allocator for `n` `T`s and is not used again
     pub unsafe fn realloc(
         self: Allocator,
@@ -469,6 +486,18 @@ pub const Allocator = @send(true) @sync(true) struct {
     ) AllocError!*mut T {
         // SAFETY: the caller's guarantee (see `free`).
         if unsafe { self.resize(T, p, n, new_n) } { return Ok(p) }
+        let old = n.checked_mul(T.size) ?? 0
+        let new = new_n.checked_mul(T.size) ?? 0
+        if old > 0 and new > 0 {
+            // SAFETY: the caller's guarantee; on Some the block moved and
+            // `p` is dead (the caller does not use it again).
+            let moved = unsafe { self.raw.remap_bytes(@bit_cast(*mut u8, p), old, new, T.align) }
+            match moved {
+                // SAFETY: a block of `new` bytes aligned for `T`.
+                Some(q) => return Ok(unsafe { @bit_cast(*mut T, q) }),
+                None => {},
+            }
+        }
         let q = self.alloc(T, new_n)?
         var keep = n
         if new_n < keep { keep = new_n }

@@ -49,3 +49,10 @@ By hand, and the reasons behind each step: `./x doc bootstrap "Refreshing the se
 - `GATE REFUSED: charmc/ or std/ changed between the wasm seed's commit and the seed refresh`: something landed
   between; refresh from the newer master commit instead.
 - Cold builds: ~4 min with `wasmtime` on PATH, 11-13 min with the C interpreter (`./x doctor` says which).
+- `D005` while building the seed: something the wasm entry point (`charmc/src/main_wasm.charmi`) imports reaches a
+  std module WASI cannot back (2026-11-14: `watch` importing `std.fiber`). Native-only commands are handed to `cli`
+  from the native entry point, never imported by the wasm one (D-3220). A unit-tier check type-checks the seed
+  entry point for wasm32-wasi, so a gate catches this before the refresh does.
+- `P007` / a stack overflow in stage 0: charmc's static stack bound outgrew `--main-stack` in `tools/wasm_seed.py`
+  (2026-11-14: 584 MiB against 576 MiB; raised to 640 MiB). Raise the limit there, or shrink the frames that grew.
+- The refresh waits for master-ci GREEN on the commit it is cut from; a RED master is fixed first.

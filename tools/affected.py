@@ -33,6 +33,9 @@ EVERY_CI = CI_STAGES
 UNKNOWN = ALL
 
 RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
+    # Developer tooling that no CI stage runs: only its own unit tests can see a change to it.
+    (("tools/coord/queue_runner.py", "tools/coord/merge_queue.py", "tools/lint.py"), ("corpus",),
+     "developer tooling (the merge queue, ./x lint): its unit tests"),
     # The ./x package (x itself stays a machinery file below): only its unit tests read it, and they run in `corpus`.
     (("tools/xcli/*",), ("corpus",), "tests/unit/test_xcli_*.py (the unit tests run in the corpus stage)"),
     # The test machinery: everything.
@@ -108,11 +111,16 @@ def _irhash():
     return irhash
 
 
+# Developer tooling under tools/ that no CI stage runs and that has its own unit tests: the smoke gate (which
+# runs those tests) is enough.  The gate itself (ci.sh, gate.sh, affected.py, the build and CI scripts) stays full.
+DEV_TOOLING = ("tools/xcli/**", "tools/coord/queue_runner.py", "tools/coord/merge_queue.py", "tools/lint.py")
+
+
 def needs_full(paths: list[str]) -> list[str]:
-    """The paths that need the full gate (FULL_ONLY, irhash.TARGET_SENSITIVE)."""
+    """The paths that need the full gate (FULL_ONLY, irhash.TARGET_SENSITIVE), DEV_TOOLING excepted."""
     irhash = _irhash()
     globs = FULL_ONLY + tuple(irhash.TARGET_SENSITIVE)
-    return [p for p in paths if irhash.matches(p, globs)]
+    return [p for p in paths if irhash.matches(p, globs) and not irhash.matches(p, DEV_TOOLING)]
 
 
 def needs_cache_full(paths: list[str]) -> list[str]:

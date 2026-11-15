@@ -170,6 +170,10 @@ class EditHelperTests(PyTestCase):
         self.assertEqual(self.disk("a.txt"), "a\r\nB\r\nC\r\n")
         self.fails(f'replace_lines("{a}", 1, 1, "x", expect="nope")', "hold 'a'")
         self.fails(f'replace_lines("{a}", 2, 9, "x")', "outside the file's 3 lines")
+        # without a newline, expect is text the first replaced line contains (a stale-line guard)
+        self.fails(f'replace_lines("{a}", 1, 1, "y", expect="B")', "not the expected text")
+        self.assertEqual(self.run_py(f'replace_lines("{a}", 1, 2, "z", expect="a")')[0], 0)
+        self.assertEqual(self.disk("a.txt"), "z\r\nC\r\n")
 
     def test_sub_all(self):
         a, b, c = self.put("a.txt", "k k\n"), self.put("b.txt", "k\n"), self.put("c.txt", "z\n")
