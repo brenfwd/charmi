@@ -386,11 +386,9 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `qos` is in the outer fixed header); encode drops a `Some` whose flag is clear silently and `Missing` does not name
   the flag; `OutOfRange` could print the range (-8..7); `VarIntTooLong` does not say its cap; a `.Sub` `TooLong` from
   `prefix_from` has no unit; an uncaught `wire.Error` out of `main` prints only the variant (not `format`).
-- Decoding a `[]T` list (T not `u8`) is a compile error (decode never allocates): a lazily decoded view type
-  (`wire.Seq(T)`: validated at decode, items decoded again on iteration) or an allocator-taking `decode_alloc`; the
-  Minecraft codec needs neither (its non-byte lists are clientbound).
-- Annotations on enum variants (11f's `@from` path in parser.charmi `parse_member`): no std.wire form needs them since
-  dispatch enums carry `@packet` structs; wanted by std.json / std.cli variant renames.
+- Done: `wire.Seq(proto, T, max)` (D-2822) decodes a `[]T` without allocating; Minecraft's Known Packs use it, and no
+  `decode_alloc` is added (D-3314).  Annotations on enum variants (D-3311); std.json / std.cli variant renames use
+  them in phase B (after the next seed).
 - From the unit 4 ergonomics review (D-1767 "Reviews"; `max_bytes` on prefixes done, D-2780): `invalid(offset, value)` takes only a number (a reason
   string would put a reference in `Error`, D-1766: a static-string table index would do); custom codecs repeat
   `comptime proto: Protocol, .., cx: Ctx` even when `cx` is unused; `max_bytes` on `.Str` / `.Bytes` / `.List`
@@ -399,15 +397,17 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   * Done (lane fielddefaults-b, D-3265): `Protocol.unit` (default `.Bytes`); Minecraft sets `unit: .Utf16` once.
   * `dispatch_skipping(.., &E.SKIP)` (D-2780) removed `codec.dispatch`'s loop; the server's `read_login` still loops
     (it reads frames, not packets), and `skip = (..)` on the enum waits for the item below.
-  * T030 (charmc; owner: a charmc lane): an inferred error set that gets both `ProtoError` (which lifts
-    `@from Wire(wire.Error)`) and `wire.Error` reports "conflicting variants `Truncated`"; the example's tests use
-    helpers with one error type (world.charmi `sections_ok`, configuration.charmi `biomes_plains`).  Lifting through
-    `@from` should unify them.
+  * Done (D-3312): an inferred error set takes `wire.Error` through `ProtoError`'s `@from Wire(..)`; the one-error-type
+    test helpers are gone.
   * `Error.name()` exists (D-2780), but `types.wire_name` stays: it maps to the protocol's own names, which
     tests/minecraft/test_fuzz.py pins ("OutOfRange").
-  * A non-allocating decode of `[]T` (`wire.Seq(T)`): the server's Known Packs list is `.Rest` + `wire.read` per item.
-- `skip = (..)` on a dispatch enum (Minecraft's per-state skipped ids) needs list-valued annotation fields; today the
-  caller matches `Error.UnknownId(f)` and checks `f.value`.
+  * Done: Known Packs decode into `wire.Seq` (D-3314).
+- From the D-3310..D-3312 ergonomics review (owner: a comptime-meta lane): an unknown member of a reflection row
+  (`v.index`) is N003 without a help listing the row's members; branching on an annotation needs
+  `comptime { match v.annotation(A) { Some(a) => a.name ?? v.name, None => v.name } }` (a `comptime if .. is Some(a)`
+  that binds, or an option chain, would shorten the common renamer).
+- Done: list-valued annotation fields take a bare `[..]` (D-3310); `@wire.skip(..)` on the dispatch enum is std's
+  (lane std-wire-2), which writes the bare form after the next seed.
 
 - From the RESP2 review (lane 11q-c, D-2210; a text protocol with decimal lengths): every type needed a custom codec.  Wanted:
   `In.rest` advances (name or add a peek); a bounded `r.line(field, data, max, term)` and `r.decimal(..)` (RESP, HTTP, SMTP
@@ -443,8 +443,7 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
   `make_layer`'s C011 points into std, not at the user's field
   (same span need as the order error).
 - **`pipe.TapStderr`** (unit 6): a std sink for `Tap` that writes to stderr; std has no fd writer without an `Env`.
-- **The order error's span** (unit 6, or with std.wire's same need, D-1767): C011's primary span is std's
-  `check_levels`; the user's field needs `@compile_error_at` with a reflection-row span.
+- Done: **the order error's span** is the user's field (`@compile_error_at` on the row; D-3313).
 - **User framers, lines, MQTT** (unit 6, D-1844): a framer interface (`find_frame(buf)`), `Lines`, `Delimited`,
   and a fixed header before the length (MQTT's type byte) as a `Framing` option.
 - **Byte layers that cannot be copied** (unit 4): the prefix is read through a copy of the reading layers (D-1841);
