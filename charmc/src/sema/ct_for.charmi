@@ -598,10 +598,11 @@ pub fn mentions_local(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!b
     Ok(found)
 }
 
-/// In comptime code, a type constructor called with an argument that code
-/// computes (`Wrap(t)`, `var t: type`): `hir.HDynCall`, whose instance is
-/// chosen when the code runs (D-153); None when no argument names a local
-/// of that code (the instance is chosen now).
+/// In comptime code, a call of a `spawn_dyn.dyn_callable` function with a comptime argument that
+/// code computes (`Wrap(t)` for `var t: type`; `header(f.ty, ";")` in `for f in T.fields`):
+/// `hir.HDynCall`, whose instance is chosen when the call runs (D-153; decision
+/// comptime-lazy-instances); None when no comptime argument names a local of that code (the
+/// instance is chosen now) or the call does not give one argument per parameter.
 pub fn dyn_template_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -615,75 +616,105 @@ pub fn dyn_template_call(
         },
         None => return Err(Abort.Internal),
     }
-    var args = List(NodeId).init(ck.alloc)
-    defer args.deinit()
-    args.extend_from_slice(ck.ast.list(call.args))?
-    var mentions = false
-    for a in args.as_slice() {
-        if mentions_local(ck, bc, a)? { mentions = true }
-    }
-    if not mentions {
-        return Ok(None)
-    }
     let x = *ck.res.sym(sym)?
     let owner = match x.kind {
         SymKind.Fn(f) => f.owner,
         _ => return Err(Abort.Internal),
     }
-    var params = List(NodeId).init(ck.alloc)
-    errdefer params.deinit()
-    match ck.ast.get(x.decl) {
+    let decl = match ck.ast.get(x.decl) {
         Some(n) => match n.kind {
-            Kind.FnDecl(fd) => params.extend_from_slice(ck.ast.list(fd.params))?,
+            Kind.FnDecl(fd) => fd,
             _ => return Err(Abort.Internal),
         },
         None => return Err(Abort.Internal),
+    }
+    var args = List(NodeId).init(ck.alloc)
+    defer args.deinit()
+    args.extend_from_slice(ck.ast.list(call.args))?
+    var params = List(NodeId).init(ck.alloc)
+    defer params.deinit()
+    params.extend_from_slice(ck.ast.list(decl.params))?
+    if args.len() != params.len() {
+        return Ok(None)
+    }
+    var mentions = false
+    for (k, a) in args.as_slice().enumerate() {
+        if param_at(ck, *params.get(k)?)?.is_comptime and mentions_local(ck, bc, a)? {
+            mentions = true
+        }
+    }
+    if not mentions {
+        return Ok(None)
     }
     var hargs = List(ExprId).init(ck.alloc)
     defer hargs.deinit()
     var ptys = List(u32).init(ck.alloc)
     defer ptys.deinit()
+    var hruntime = List(ExprId).init(ck.alloc)
+    defer hruntime.deinit()
     var bad = false
-    var k: usize = 0
-    while k < params.len() {
-        let p = param_at(ck, *(params.get(k) ?? break))?
-        let a = *args.get(k)?
-        k = k +% 1
+    var linear_runtime = false
+    for (k, a) in args.as_slice().enumerate() {
+        let p = param_at(ck, *params.get(k)?)?
         let prev = state.enter(ck, x.module)
         // A constrained parameter is a type (`comptime T: Id`); the
         // interpreter's request checks satisfaction (phase 4g, D-199).
-        let (pty, _cons) = comptime_param_type(ck, p.ty, owner)?
+        let (pty, cons) = comptime_param_type(ck, p.ty, owner)?
         state.leave(ck, prev)
         let psp = span_of(ck, p.ty)
-        if core.is_err(pty) or not templates.check_comptime_param_type(ck, pty, psp)? {
+        let usable = if p.is_comptime {
+            templates.check_comptime_param_type(ck, pty, psp)?
+        } else {
+            cons.is_none()
+        }
+        if core.is_err(pty) or not usable {
             let _ = rc.expr_infer(ck, bc, a.i)?
             bad = true
             continue
         }
-        let h = if pty == types.TYPE {
+        let h = if p.is_comptime and pty == types.TYPE {
             type_arg(ck, bc, a, Some(p.name))?
         } else {
             rc.arg_to(ck, bc, a.i, pty)?
         }
         if core.is_err(hty(ck, h)) { bad = true }
-        hargs.push(h)?
-        ptys.push(pty.raw())?
+        if p.is_comptime {
+            hargs.push(h)?
+            ptys.push(pty.raw())?
+        } else {
+            if types.is_linear(&mut ck.ts, pty)? { linear_runtime = true }
+            hruntime.push(h)?
+        }
     }
-    params.deinit()
-    args.deinit()
-    if bad {
+    let ret = result_type(ck, decl.ret, x.module, owner)?
+    if bad or core.is_err(ret) {
         return Ok(Some(expr.err_expr(ck, espan)?))
+    }
+    if types.is_linear(&mut ck.ts, ret)? or linear_runtime {
+        // Comptime code makes no linear value (C001); the checkers see this call only as its
+        // arguments' uses, so a linear value through it stays an eager call (its C008).
+        return Ok(None)
     }
     let ar = ck.hir.expr_run(hargs.as_slice())?
     let pr = ck.hir.run(ptys.as_slice())?
-    hargs.deinit()
-    ptys.deinit()
-    let h = ck.hir.add_expr(types.TYPE, espan, HExprKind.DynCall(hir.HDynCall {
+    let rr = ck.hir.expr_run(hruntime.as_slice())?
+    let h = ck.hir.add_expr(ret, espan, HExprKind.DynCall(hir.HDynCall {
         template: hir.Opaque { kind: OPAQUE_FNSYMBOL, i: sym.raw() },
         args: ar,
         param_types: pr,
+        runtime: rr,
     }))?
     Ok(Some(h))
+}
+
+/// The result type `ret` of a function of `module` whose signature names none of its parameters
+/// (`void` when it has none).
+fn result_type(ck: &mut Checker, ret: ?NodeId, module: ?ids.ModId, owner: ?TypeId) Abort!TypeId {
+    let r = ret ?? return Ok(types.VOID)
+    let prev = state.enter(ck, module)
+    let (t, _cons) = comptime_param_type(ck, r, owner)?
+    state.leave(ck, prev)
+    Ok(t)
 }
 
 /// `hir.Opaque.kind` of a `FnSymbol` (`hir.OPAQUE_CLASSES`).

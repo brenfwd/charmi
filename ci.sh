@@ -393,6 +393,12 @@ uv run --group bindgen python -c "" || exit 2
 UV_CACHE_DIR=${UV_CACHE_DIR:-$(uv cache dir)}
 export UV_CACHE_DIR
 caller_xdg_cache=${XDG_CACHE_HOME-}
+# The WASI SDK is installed below the caller's cache (tools/wasi_sdk.py); found by $XDG_CACHE_HOME it vanished with the
+# override below, and the cross stage's wasm corpus skipped silently in every gate and master run (2026-11-15).
+if [ -z "${CHARMI_WASI_SDK:-}" ] && [ -x "${caller_xdg_cache:-$HOME/.cache}/charmc/wasi-sdk/bin/clang" ]; then
+    CHARMI_WASI_SDK=${caller_xdg_cache:-$HOME/.cache}/charmc/wasi-sdk
+    export CHARMI_WASI_SDK
+fi
 XDG_CACHE_HOME=$logs/cache
 export XDG_CACHE_HOME
 # zig (`zig cc`, the cross links of phase 6h) keeps the libc, compiler_rt
