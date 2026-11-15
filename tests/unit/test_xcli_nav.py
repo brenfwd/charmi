@@ -1101,5 +1101,14 @@ class KPatternTest(unittest.TestCase):
         self.assertTrue(common.k_pattern("a|B").search("b"))
 
 
+class UniquePathTest(unittest.TestCase):
+    def test_two_probes_in_the_same_second_get_different_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = xrun.unique_path(folder, "t061500", ".charmi")
+            second = xrun.unique_path(folder, "t061500", ".charmi")
+            self.assertEqual([os.path.basename(p) for p in (first, second)], ["t061500.charmi", "t061500-2.charmi"])
+            self.assertTrue(os.path.exists(first) and os.path.exists(second))
+
+
 if __name__ == "__main__":
     unittest.main()

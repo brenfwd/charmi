@@ -245,10 +245,11 @@ pub fn validate(env: &Env, s: &Settings, out: &mut List(u8)) bool {
     let u = url(env, s)
     let hf = flag_given(env, VAR_HEADERS)
     if hf.len > 0 and u.len > 0 and sys.stat_ids(hf, false).is_none() {
-        let _ = line(
-            out,
-            &["error: CHARMI_REMOTE_CACHE_HEADERS=`", hf, "` names no readable file\n"],
-        )
+        let _ = line(out, &[
+            "error: CHARMI_REMOTE_CACHE_HEADERS=`",
+            hf,
+            "` names no readable file\n",
+        ])
         let _ = put(
             out,
             "  = help: name a file of `Header: value` lines, one per line, or unset CHARMI_REMOTE_CACHE_HEADERS\n",
@@ -514,7 +515,7 @@ pub fn command_counts(env: &Env, s: &Settings, root: []u8) [5]u64 { counts(env, 
 // `<cache root>/remote-hits`: what `charmi cache verify` rebuilds.  Text,
 // one line each: `cmd TAB CWD TAB ARG TAB ARG...` starts a command (its
 // directory and its arguments, which verify runs again; empty for a command
-// that is not a `build` or `check`, or whose words hold a tab or newline),
+// that is not a `build`, `check`, `run` or `test`, or whose words hold a tab or newline),
 // `hit TAB NS TAB KEY` is an entry it fetched.  The file is thrown away
 // when it passes `HITS_MAX` bytes at the start of a command: it is a sample
 // of the recent hits, not a history.
@@ -523,18 +524,24 @@ pub fn command_counts(env: &Env, s: &Settings, root: []u8) [5]u64 { counts(env, 
 pub const HITS_FILE: []u8 = "/remote-hits"
 const HITS_MAX: u64 = 262144
 
-/// Whether `words` (a command's arguments) are rebuilt by verify.
-fn verifiable(env: &Env) bool {
+/// How many of the command's arguments (counting the command word) verify
+/// records for a rebuild; 0 for a command it cannot rebuild.  `build` and
+/// `check` are rebuilt as they are, `test` with `--no-run`, and `run` as a
+/// `build` of the words before its `--` (the program's own arguments are not
+/// the build's, and the program must not run again).  A word with a tab or a
+/// newline cannot be a log field.
+fn recorded_end(env: &Env) usize {
     let a = env.args()
-    let c = a.get(1) ?? return false
-    if c != "build" and c != "check" { return false }
-    var k: usize = 1
-    while k < a.len() {
-        let w = a.get(k) ?? return false
-        if mem.index_of(u8, w, 9).is_some() or mem.index_of(u8, w, 10).is_some() { return false }
-        k = k +% 1
+    let c = a.get(1) ?? return 0
+    if c != "build" and c != "check" and c != "run" and c != "test" { return 0 }
+    var end: usize = 1
+    while end < a.len() {
+        let w = a.get(end) ?? return 0
+        if c == "run" and w == "--" { break }
+        if mem.index_of(u8, w, 9).is_some() or mem.index_of(u8, w, 10).is_some() { return 0 }
+        end = end +% 1
     }
-    true
+    end
 }
 
 fn append_to(env: &Env, root: []u8, text: []u8, fresh: bool) void {
@@ -566,14 +573,15 @@ fn record_hit(env: &Env, root: []u8, ns: []u8, key: []u8, first: bool) void {
     defer text.deinit()
     if first {
         let _ = put(&mut text, "cmd\t")
-        if verifiable(env) {
+        let end = recorded_end(env)
+        if end > 1 {
             var cwd = List(u8).init(env.allocator())
             defer cwd.deinit()
             if sys.cwd_into(&mut cwd) {
                 let _ = put(&mut text, cwd.as_slice())
                 let a = env.args()
                 var k: usize = 1
-                while k < a.len() {
+                while k < end {
                     let _ = put(&mut text, "\t")
                     let _ = put(&mut text, a.get(k) ?? "")
                     k = k +% 1
@@ -602,17 +610,36 @@ fn unreachable(st: ?u8) bool {
 pub fn fetch(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8, out: &mut List(u8)) bool {
     let u = live(env, s, root)
     if u.len == 0 or key.len < 2 { return false }
-    var where = List(u8).init(env.allocator())
-    defer where.deinit()
-    if not entry_url(u, ns, key, &mut where) { return false }
     var why = List(u8).init(env.allocator())
     defer why.deinit()
-    let got = if mem.starts_with(u8, u, "file://") {
-        fetch_file(file_base(u), where.as_slice(), out, &mut why)
-    } else {
-        fetch_http(env, where.as_slice(), out, &mut why)
-    }
+    let got = read_entry(env, u, ns, key, out, &mut why)
     tally_read(env, s, root, u, ns, key, got, why.as_slice(), out)
+}
+
+/// The remote's entry `key` of `ns` as `CHARMI_REMOTE_CACHE` names it, for
+/// `cache verify` to compare with a rebuild: unchecked, and neither counted
+/// nor recorded as a hit (verify must not feed its own log).  False without
+/// a remote, on a miss, or a failure.
+pub fn peek(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) bool {
+    let u = url(env, &from_env())
+    if u.len == 0 or key.len < 2 { return false }
+    var why = List(u8).init(env.allocator())
+    defer why.deinit()
+    if read_entry(env, u, ns, key, out, &mut why) == Got.Hit { return true }
+    out.clear()
+    false
+}
+
+// One read of entry `key` of `ns` from remote `u`.
+fn read_entry(env: &Env, u: []u8, ns: []u8, key: []u8, out: &mut List(u8), why: &mut List(u8)) Got {
+    var where = List(u8).init(env.allocator())
+    defer where.deinit()
+    if not entry_url(u, ns, key, &mut where) { return Got.Miss }
+    if mem.starts_with(u8, u, "file://") {
+        fetch_file(file_base(u), where.as_slice(), out, why)
+    } else {
+        fetch_http(env, where.as_slice(), out, why)
+    }
 }
 
 // Counts what the remote said for a read of entry `key` of `ns` (the
@@ -1055,13 +1082,12 @@ pub fn upload(
 /// The name of the journal directory below the cache root.
 pub const PENDING_DIR: []u8 = "/remote-pending"
 
-// `<root>/remote-pending/<pid>-<nonce>`: this command's journal.
+// `<root>/remote-pending/<identity>@<pid>-<nonce>`: this command's journal.
 fn pending_path(env: &Env, s: &Settings, root: []u8, out: &mut List(u8)) bool {
-    let _ = env
     put(out, root) and
         put(out, PENDING_DIR) and
         put(out, "/") and
-        pyfmt.fmt_i64(out, sys.pid() as i64, 10, false, 0, false).is_ok() and
+        put_writer(env, out) and
         put(out, "-") and
         pyfmt.fmt_i64(out, i64.try_from(s.nonce) ?? 0, 10, false, 0, false).is_ok()
 }
@@ -1099,6 +1125,10 @@ pub fn flush_begin(env: &Env, s: &Settings, root: []u8) ?Upload {
     var jp = List(u8).init(env.allocator())
     defer jp.deinit()
     if not write_on(env, s) { return None }
+    // Journals are only touched when they can be sent: an unreachable remote
+    // leaves them for a later command.
+    let u = live(env, s, root)
+    if u.len == 0 { return None }
     if not pending_path(env, s, root, &mut jp) { return None }
     var journal = List(u8).init(env.allocator())
     defer journal.deinit()
@@ -1107,8 +1137,6 @@ pub fn flush_begin(env: &Env, s: &Settings, root: []u8) ?Upload {
     }
     adopt_orphans(env, root, &mut journal)
     if journal.len() == 0 { return None }
-    let u = live(env, s, root)
-    if u.len == 0 { return None }
     // The jobs: `where` URLs and local paths, as ranges of two buffers.
     var urls = List(u8).init(env.allocator())
     var ends = List(usize).init(env.allocator())
@@ -1169,26 +1197,82 @@ fn pid_in(name: []u8, skip: usize) ?i32 {
 }
 
 /// Whether a file named `name` (the NUL-free name from `sys.list_dir`) was
-/// made by a process that no longer exists: `PID-NONCE` for a journal,
-/// `KEY.tmp-PID-RANDOM` for a half-written `file://` entry.  Names of any
-/// other shape, and this process's own, are not orphans.
-fn orphan_of(name: []u8, tmp: bool) bool {
+/// made by a process that no longer exists: `WRITER-NONCE` for a journal,
+/// `KEY.tmp-WRITER-RANDOM` for a half-written `file://` entry, where WRITER is
+/// `IDENTITY@PID` (D-3102).  Only a name with this host's and PID namespace's
+/// identity can be judged by pid (a pid means nothing on another host or in
+/// another container sharing the cache); a name with another identity is
+/// never an orphan.  An old name without `@` is `PID-...` of this host.  Names
+/// of any other shape, and this process's own, are not orphans.
+fn orphan_of(env: &Env, name: []u8, tmp: bool) bool {
     var skip: usize = 0
     if tmp {
         let dot = mem.index_of(u8, name, 46) ?? return false
         if not mem.starts_with(u8, name.slice(dot +% 1, name.len) ?? "", "tmp-") { return false }
         skip = dot +% 5
     }
+    let rest = name.slice(skip, name.len) ?? return false
+    match mem.index_of(u8, rest, WRITER_SEP) {
+        Some(at) => {
+            var mine = List(u8).init(env.allocator())
+            defer mine.deinit()
+            if not put_identity(env, &mut mine) { return false }
+            if not mem.eql(u8, rest.slice(0, at) ?? "", mine.as_slice()) { return false }
+            skip = skip +% at +% 1
+        },
+        None => {},
+    }
     let pid = pid_in(name, skip) ?? return false
     pid != sys.pid() and not sys.pid_exists(pid)
 }
 
-/// Appends to `journal` the entries that commands that died before their
-/// `flush` queued (`<root>/remote-pending/PID-NONCE` of a process that is gone)
-/// and removes those files, so a crashed command's uploads are sent by the
-/// next writer (this command's remote, whichever the dead one used: entries
-/// are named by key and verified by their reader).  Another command that
-/// adopts the same file at once only sends the same bytes twice.
+/// Longest host name kept in an identity (a file name is at most 255 bytes).
+const HOST_MAX: usize = 64
+
+/// Separates a writer's identity from its pid in a file name.
+const WRITER_SEP: u8 = 64
+
+/// Appends the identity of this process's pid space: the host name (what
+/// `/proc/sys/kernel/hostname` says, as file-name-safe characters) and, where
+/// `/proc/self/ns/pid` exists, the digits of its `pid:[INODE]` link, which
+/// differ between containers of one host.
+fn put_identity(env: &Env, out: &mut List(u8)) bool {
+    var host = List(u8).init(env.allocator())
+    defer host.deinit()
+    let _ = env.fs().read_into("/proc/sys/kernel/hostname", &mut host)
+    let name = host.as_slice()
+    var ok = true
+    var i: usize = 0
+    while i < name.len and i < HOST_MAX and byte(name, i) != 10 {
+        let c = byte(name, i)
+        let plain = (c >= 48 and c <= 57) or
+            (c >= 65 and c <= 90) or
+            (c >= 97 and c <= 122) or
+            c == 46 or
+            c == 45
+        ok = ok and out.push(if plain { c } else { 95 }).is_ok()
+        i = i +% 1
+    }
+    if i == 0 { ok = ok and put(out, "host") }
+    var ns = List(u8).init(env.allocator())
+    defer ns.deinit()
+    if sys.readlink_into("/proc/self/ns/pid", &mut ns) {
+        ok = ok and put(out, "_")
+        for c in ns.as_slice() {
+            if c >= 48 and c <= 57 { ok = ok and out.push(c).is_ok() }
+        }
+    }
+    ok
+}
+
+/// Appends `IDENTITY@PID`, the part of a journal or tmp file's name that says
+/// who wrote it.
+fn put_writer(env: &Env, out: &mut List(u8)) bool {
+    put_identity(env, out) and
+        out.push(WRITER_SEP).is_ok() and
+        pyfmt.fmt_i64(out, sys.pid() as i64, 10, false, 0, false).is_ok()
+}
+
 fn adopt_orphans(env: &Env, root: []u8, journal: &mut List(u8)) void {
     var dir = List(u8).init(env.allocator())
     defer dir.deinit()
@@ -1203,7 +1287,7 @@ fn adopt_orphans(env: &Env, root: []u8, journal: &mut List(u8)) void {
         while e < all.len and byte(all, e) != 0 { e = e +% 1 }
         let name = all.slice(at, e) ?? ""
         at = e +% 1
-        if not orphan_of(name, false) { continue }
+        if not orphan_of(env, name, false) { continue }
         var full = List(u8).init(env.allocator())
         defer full.deinit()
         if not line(&mut full, &[dir.as_slice(), "/", name]) { continue }
@@ -1234,7 +1318,7 @@ fn sweep_tmp(env: &Env, base: []u8) void {
             while e < all.len and byte(all, e) != 0 { e = e +% 1 }
             let name = all.slice(at, e) ?? ""
             at = e +% 1
-            if not orphan_of(name, true) { continue }
+            if not orphan_of(env, name, true) { continue }
             var full = List(u8).init(env.allocator())
             defer full.deinit()
             if line(&mut full, &[dir.as_slice(), "/", name]) {
@@ -1426,7 +1510,7 @@ fn put_file(env: &Env, path: []u8, a: []u8, b: []u8, why: &mut List(u8)) bool {
         },
     }
     let named = line(&mut tmp, &[path, ".tmp-"]) and
-        pyfmt.fmt_i64(&mut tmp, sys.pid() as i64, 10, false, 0, false).is_ok() and
+        put_writer(env, &mut tmp) and
         put(&mut tmp, "-") and
         pyfmt.fmt_i64(&mut tmp, i64.try_from(r >> 1) ?? 0, 16, false, 0, false).is_ok()
     var ok = named and match File.create(env.fs(), tmp.as_slice()) {
@@ -1453,10 +1537,13 @@ pub fn bad_entry(env: &Env, s: &Settings, root: []u8, ns: []u8, key: []u8) void 
     defer msg.deinit()
     let _ = put(&mut msg, "warning: remote cache ")
     let _ = display(url(env, s), &mut msg)
-    let _ = line(
-        &mut msg,
-        &[": entry ", ns, "/", key, " does not match its key or content hash; ignored\n"],
-    )
+    let _ = line(&mut msg, &[
+        ": entry ",
+        ns,
+        "/",
+        key,
+        " does not match its key or content hash; ignored\n",
+    ])
     let _ = put(
         &mut msg,
         "  = help: the entry was altered or its writer is broken: delete it on the server (CI writes it again), or set CHARMI_NO_REMOTE_CACHE=1\n",

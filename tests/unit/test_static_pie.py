@@ -95,7 +95,7 @@ class PieLinkTests(unittest.TestCase):
         self.assertEqual(args[-4:-2], [os.path.join(lib, "libc.a"), os.path.join(lib, "libm.a")])
         self.assertNotIn("-pthread", args)
         self.assertNotIn("-Wl,-z,now", args)
-        self.assertFalse([a for a in args if "pack-relative-relocs" in a])
+        self.assertIn("-Wl,-z,pack-relative-relocs", args)  # RELR (D-3315)
 
     def test_no_pie_is_7d_command(self):
         for how in (["--no-pie"], ["--pie", "--no-pie"]):
@@ -109,7 +109,7 @@ class PieLinkTests(unittest.TestCase):
                              ["crt1.o", "crti.o", "main.o", "crtn.o"])
 
     @slow
-    def test_zig_cc_gets_static_pie_as_two_flags(self):
+    def test_zig_cc_is_replaced_by_zig_ld_lld_for_relr(self):
         zdir = os.path.join(self.d, "zigbin")
         os.makedirs(zdir)
         zig = make_fake_cc(zdir, "zig")
@@ -121,12 +121,55 @@ class PieLinkTests(unittest.TestCase):
                     env_extra={"CC": zig + " cc -target aarch64-linux-none", "FAKE_CC_LOG": self.log,
                                "FAKE_CC_COPY": self.image})
         self.assertEqual(r.returncode, 0, r.stderr)
+        # `zig cc` refuses `-z pack-relative-relocs`, so the link is `zig ld.lld` (D-3315)
         args = self.command()
-        self.assertEqual(args[:3], ["cc", "-target", "aarch64-linux-none"])
-        self.assertEqual(args[3:8], ["-static", "-pie", "-nostdlib", "-nostartfiles", "-Wl,-e,__charmi_rstart"])
-        self.assertNotIn("-static-pie", args)
-        self.assertFalse([a for a in args if a.startswith("--target")])
+        self.assertEqual(args[:11], ["ld.lld", "-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z",
+                                     "pack-relative-relocs", "-e", "__charmi_rstart", "-o"])
+        self.assertNotIn("cc", args)
+        self.assertEqual([a for a in args if a.startswith("-") and (a.startswith("-Wl,") or a.startswith("--target")
+                                                                    or a in ("-nostdlib", "-static-pie"))], [])
         self.assertNotIn("-lc", args)
+
+    def zig_link(self, wrapper: str | None, sub: str, link_args: list[str]) -> list[str]:
+        """The argv the fake program gets for a static-PIE link whose `$CC` is `[WRAPPER [FOO=1]] zig SUB`: the
+        fake is `zig` itself, or the wrapper (then `zig` need not exist)."""
+        zdir = os.path.join(self.d, "zigbin-" + str(wrapper) + sub.replace("+", "p"))
+        os.makedirs(zdir)
+        zig = os.path.join(zdir, "zig")
+        if wrapper is None:
+            make_fake_cc(zdir, "zig")
+            cc = zig
+        else:
+            cc = make_fake_cc(zdir, wrapper) + (" FOO=1" if wrapper == "env" else "") + " " + zig
+        r = self.build([a for w in link_args for a in ("--link-arg", w)],
+                       env={"CC": cc + " " + sub + " -target x86_64-linux-none"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.command()
+
+    def test_wrapped_zig_cc_and_zig_cxx_take_the_lld_path(self):
+        for wrapper in (None, "ccache", "env"):
+            for sub in ("cc", "c++"):
+                with self.subTest(wrapper=wrapper, sub=sub):
+                    args = self.zig_link(wrapper, sub, [])
+                    k = args.index("ld.lld")  # after the wrapper's own words: `[FOO=1] zig`
+                    self.assertEqual(args[:k], ([] if wrapper is None else ["FOO=1"] if wrapper == "env" else [])
+                                     + ([] if wrapper is None else [args[k - 1]]))
+                    self.assertEqual(os.path.basename(args[k - 1]) if wrapper else "zig", "zig")
+                    self.assertEqual(args[k + 1:k + 4], ["-static", "-pie", "--no-dynamic-linker"])
+                    self.assertNotIn(sub, args)
+                    self.assertNotIn("-target", args)
+                    self.assertNotIn("-Wl,-z,pack-relative-relocs", args)
+
+    def test_zig_link_args_are_split_like_clang_does(self):
+        args = self.zig_link(None, "cc", ["-Wl,-z,relro", "-Wl,--opt=a,b", "-Xlinker", "-static", "-Xlinker",
+                                          "--gc-sections", "-pthread", "-Wl,,x,"])
+        # clang splits `-Wl,` on every comma (also inside `--opt=a,b`); `-Xlinker W` is `W` (even `-static`,
+        # which the driver-only list drops); empty pieces are dropped (D-3315)
+        main = [i for i, a in enumerate(args) if a.endswith("main.o")][0]
+        self.assertEqual(args[main + 1:main + 9],
+                         ["-z", "relro", "--opt=a", "b", "-static", "--gc-sections", "x", "-L" + os.path.join(
+                             self.libc, "lib")])
+        self.assertNotIn("-pthread", args)
 
     @slow
     def test_a_link_that_is_not_a_static_pie_is_d012(self):
@@ -312,6 +355,21 @@ class RealPieTests(unittest.TestCase):
                 self.assertEqual(perms, "r--p", p.stdout)
 
 
+    def test_static_pie_packs_relative_relocations_as_relr(self):
+        """Both architectures link with DT_RELR and the entry applies it (T31, D-3315)."""
+        prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
+        for arch in ("x86_64", "aarch64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory(prefix="charmi-pie-relr-") as tmp:
+                self.libc_or_skip(arch)
+                pre, env = self.runner(arch)
+                exe = os.path.join(tmp, "p")
+                r = charmi0(["build", prog, "--target", TRIPLES[arch], "-o", exe], env_extra=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                dyn = run_with_timeout(["readelf", "-dW", exe]).stdout
+                self.assertRegex(dyn, r"\(RELR\)")
+                self.assertRegex(dyn, r"\(RELRSZ\)")
+                self.assertRegex(self.aslr_line(exe, pre), r"^[0-9a-f]+$")  # it runs: its pointers were relocated
+
     def test_ifunc_and_non_pic_inputs_are_refused(self):
         self.libc_or_skip("x86_64")
         cc = clang()
@@ -347,5 +405,33 @@ class RealPieTests(unittest.TestCase):
             self.assertEqual(p.returncode, 1)
 
 
+class ZigDetectionMirrorTests(unittest.TestCase):
+    """tools/staticlink.py's `is_zig_cc` / `linker_args` (the mirror of charmc's, which
+    `PieLinkTests` drives through a fake `$CC`)."""
+
+    def test_is_zig_cc(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import staticlink
+        for cc, want in ((["zig", "cc"], True), (["zig", "c++", "-target", "x"], True), (["/u/zig", "cc"], True),
+                         (["ccache", "zig", "cc"], True), (["env", "A=1", "ccache", "/u/zig", "c++"], True),
+                         (["A=1", "zig", "cc"], True), (["zig", "build"], False), (["zig"], False),
+                         (["ccache", "clang"], False), (["clang"], False), ([], False), (["ccache"], False)):
+            self.assertEqual(staticlink.is_zig_cc(cc), want, cc)
+        self.assertTrue(staticlink.is_clang(["ccache", "clang-21"]))
+        self.assertTrue(staticlink.uses_triple_flag(["ccache", "clang"]))
+        self.assertFalse(staticlink.uses_triple_flag(["ccache", "zig", "cc"]))
+
+    def test_linker_args_split_like_clang(self):
+        sys.path.insert(0, os.path.join(REPO, "tools"))
+        import staticlink
+        self.assertEqual(staticlink.linker_args(["-Wl,-z,relro", "-Wl,--opt=a,b", "-Xlinker", "-static", "-pthread",
+                                                 "-Xlinker", "--x", "-Wl,,y,", "-Xlinker"]),
+                         ["-z", "relro", "--opt=a", "b", "-static", "--x", "y"])
+        cmd = staticlink.static_link_command(["ccache", "zig", "cc", "-target", "x"], "/l", "x86_64-linux", "x86_64",
+                                             "o.o", "out", [], [], stub_path="s.o")
+        self.assertEqual(cmd[:3], ["ccache", "zig", "ld.lld"])
+
+
 if __name__ == "__main__":
     unittest.main()
+

@@ -31,7 +31,7 @@ reason.  Nothing here runs macOS code: that needs a Mac
   for the triple) are `_Static_assert`ed against the C headers of each
   triple (`zig cc -c`, compile only).
 * StdTests: `charmi0 test std --target aarch64-apple-darwin --no-run`
-  builds and links std's tests (against a stub libcrypto); the aarch64
+  builds and links std's tests (against stubs of the libraries std `@link`s); the aarch64
   Linux std tests run under qemu (only the OpenSSL ones fail, against the
   stub); no std file assumes a 4096-byte page.
 * InteractionTests: a handle leaked on one OS's path is L001 under that
@@ -144,32 +144,55 @@ def run_argv(triple: str, exe: str) -> list[str]:
     return [exe]
 
 
-def stub_crypto(tmp: str, triple: str) -> str:
-    """A directory with a stub `libcrypto` for ``triple`` (every function
-    of std/crypto/openssl.charmi, doing nothing): links only."""
-    names: list[str] = []
-    with open(os.path.join(REPO, "std", "crypto", "openssl.charmi"), encoding="utf-8") as f:
-        for line in f:
-            m = re.match(r"^\s+fn (\w+)\(", line)
-            if m:
-                names.append(m.group(1))
+# `@link` libraries every cross sysroot already provides (no stub needed).
+SYSTEM_LINK_LIBS = {"m", "c"}
+
+
+def std_link_libs() -> dict[str, list[str]]:
+    """Every library a std module names in `@link("lib") extern "c" { ... }`,
+    with the functions that block declares (OpenSSL's libcrypto and libssl
+    today; a module that adds one is stubbed without editing this test)."""
+    libs: dict[str, list[str]] = {}
+    for root, _, files in os.walk(os.path.join(REPO, "std")):
+        for name in sorted(files):
+            if not name.endswith(".charmi"):
+                continue
+            lib: str | None = None
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                for line in f:
+                    m = re.match(r'^@link\("([^"]+)"\)', line)
+                    if m:
+                        lib = m.group(1)
+                    elif lib is not None and line.startswith("}"):
+                        lib = None
+                    elif lib is not None and (m := re.match(r"^\s+fn (\w+)\(", line)):
+                        libs.setdefault(lib, []).append(m.group(1))
+    return {lib: fns for lib, fns in libs.items() if lib not in SYSTEM_LINK_LIBS}
+
+
+def stub_link_libs(tmp: str, triple: str) -> str:
+    """A directory with a stub of every non-system library std links
+    (`std_link_libs`: each function doing nothing) for ``triple``: links only."""
     d = os.path.join(tmp, "stub-" + triple)
     os.makedirs(d, exist_ok=True)
-    src = os.path.join(d, "crypto.c")
-    with open(src, "w", encoding="utf-8") as f:
-        for n in names:
-            f.write(f"void {n}(void) {{}}\n")
     z = zig()
     assert z is not None
-    if triple == "aarch64-apple-darwin":
-        subprocess.run([z, "cc", "-target", ZIG_TARGET[triple], "-shared", "-o", os.path.join(d, "libcrypto.dylib"),
-                        src], check=True, capture_output=True, timeout=300)
-    else:
-        obj = os.path.join(d, "crypto.o")
-        subprocess.run([z, "cc", "-target", ZIG_TARGET[triple], "-c", src, "-o", obj], check=True,
-                       capture_output=True, timeout=300)
-        subprocess.run([z, "ar", "rcs", os.path.join(d, "libcrypto.a"), obj], check=True, capture_output=True,
-                       timeout=300)
+    libs = std_link_libs()
+    assert "crypto" in libs and "ssl" in libs, f"std's @link libraries changed: {sorted(libs)}"
+    for lib, fns in libs.items():
+        src = os.path.join(d, lib + ".c")
+        with open(src, "w", encoding="utf-8") as f:
+            for n in fns:
+                f.write(f"void {n}(void) {{}}\n")
+        if triple == "aarch64-apple-darwin":
+            subprocess.run([z, "cc", "-target", ZIG_TARGET[triple], "-shared", "-o",
+                            os.path.join(d, f"lib{lib}.dylib"), src], check=True, capture_output=True, timeout=300)
+        else:
+            obj = os.path.join(d, lib + ".o")
+            subprocess.run([z, "cc", "-target", ZIG_TARGET[triple], "-c", src, "-o", obj], check=True,
+                           capture_output=True, timeout=300)
+            subprocess.run([z, "ar", "rcs", os.path.join(d, f"lib{lib}.a"), obj], check=True, capture_output=True,
+                           timeout=300)
     return d
 
 
@@ -829,7 +852,7 @@ class StdTests(unittest.TestCase):
             self.skipTest("zig is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-apple-darwin"
-            stub = stub_crypto(tmp, t)
+            stub = stub_link_libs(tmp, t)
             r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -841,7 +864,7 @@ class StdTests(unittest.TestCase):
             self.skipTest("zig is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-unknown-linux-gnu"
-            stub = stub_crypto(tmp, t)
+            stub = stub_link_libs(tmp, t)
             r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

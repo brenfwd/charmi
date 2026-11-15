@@ -11,6 +11,14 @@ fn max(comptime T: type, a: T, b: T) T {  // a type is an ordinary comptime para
     if a > b { a } else { b }
 }
 
+fn kind_name(comptime T: type) []u8 {  // pick by type: only the matching arm is checked
+    comptime match T {
+        f32 | f64 => "float",
+        bool => "flag",
+        _ => "integer",
+    }
+}
+
 fn largest(xs: []u32) u32 {
     var m: u32 = 0
     for x in xs { m = max(m, x) }  // `T` is inferred from `x: u32`
@@ -63,6 +71,7 @@ pub fn main(env: Env) !void {
         s.pop() ?? 0,
     )?
     io.println(&mut out, "fib(30) = {}", FIB_30)?
+    io.println(&mut out, "{} {} {}", kind_name(f64), kind_name(bool), kind_name(u8))?
     io.println(
         &mut out,
         "{} is {} bytes",
@@ -78,11 +87,13 @@ $ charmi run 16-generics-and-comptime.charmi
 9 2.5 11
 pushed true true false, popped 2
 fib(30) = 832040
+float flag integer
 Stack(u32, 2) is 16 bytes
 ```
 
 - `max(u8, 3, 9)` passes the type explicitly; `max(m, x)` infers it from a typed argument.
 - `comptime if` checks only the branch taken; `@compile_error` reports misuse at the caller.
+- `comptime match T { .. }` is the same choice written by type: arms name types (`f32 | f64`), `_` takes the rest.
 - Each distinct argument list (`Stack(u32, 2)`) is one instance, compiled and checked separately.
 - A module-level `const` is computed by the compiler. `fib(30)` costs nothing at run time.
 - Types answer questions: `T.size`, `T.name`, `T.kind_of`, `T.MAX` (see
