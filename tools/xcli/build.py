@@ -384,6 +384,10 @@ def cmd_fmt(argv: list[str]) -> int:
         print(error, file=sys.stderr)
         return 2
     compiler = find_fast_charmc()
+    stale = stale_source(compiler, ROOT) if compiler.endswith(os.path.join("build", "dev", "charmc")) else None
+    if stale:
+        print(f"x fmt: warning: build/dev/charmc is older than charmc/src (e.g. {os.path.relpath(stale, ROOT)}); "
+              "if the formatter changed, `./x dev` first", file=sys.stderr)
     os.chdir(ROOT)
     return exec_or_report([compiler, "fmt", *flags, *paths])
 

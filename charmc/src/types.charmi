@@ -232,6 +232,61 @@ pub const DistinctInfo = struct {
     /// `.niche = N` (D-1710): the base value that is never a valid value of
     /// the type, so `?T` stores `None` as it and needs no tag.
     pub niche: ?Bound,
+    /// The factors of its unit of measure (D-3021): `[(T, 1)]` for an
+    /// `.additive` type (a base unit), a product for a derived unit
+    /// (`Meters/Seconds^2`), empty otherwise.
+    pub factors: UnitRun,
+}
+
+/// One factor of a unit of measure (D-3021): a base unit (an `.additive`
+/// distinct type) to a nonzero power.
+pub const UnitPow = struct {
+    pub unit: TypeId,
+    pub pow: i32,
+}
+
+/// A run of `Types.unit_pows`: the factors of one unit, sorted by type id.
+pub const UnitRun = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+const NO_FACTORS = UnitRun { start: 0, len: 0 }
+
+/// The largest power of one factor of a unit (`Meters^MAX_UNIT_POW`); a
+/// product past it is reported (type consts can double a power each step).
+pub const MAX_UNIT_POW: i32 = 1 << 20
+
+// Multiplies the unit `acc` (sorted by type id) by `unit^pow`; false when a
+// power leaves `-MAX_UNIT_POW..=MAX_UNIT_POW`.  Every stored power is in that
+// range, so the sum of two cannot overflow i32.
+fn add_factor(acc: &mut List(UnitPow), unit: TypeId, pow: i32) Abort!bool {
+    var i: usize = 0
+    while i < acc.len() {
+        let f = acc.get_mut(i) ?? return Err(Abort.Internal)
+        if f.unit == unit {
+            f.pow = f.pow +% pow  // both within MAX_UNIT_POW: no wrap
+            if f.pow > MAX_UNIT_POW or f.pow < -MAX_UNIT_POW { return Ok(false) }
+            if f.pow == 0 { _ = acc.remove(i) }
+            return Ok(true)
+        }
+        if unit < f.unit { break }
+        i += 1
+    }
+    match acc.insert(i, UnitPow { unit: unit, pow: pow }) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn same_factors(a: []UnitPow, b: []UnitPow) bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if a[i].unit != b[i].unit or a[i].pow != b[i].pow { return false }
+        i += 1
+    }
+    true
 }
 
 /// What a type is: one variant per class of types.py.  The nominal
@@ -805,6 +860,10 @@ pub const Types = linear struct {
     pub ptr_bytes: i128,
     /// The `distinct` types (D-1700), by type id.
     distincts: Map(TypeId, DistinctInfo),
+    /// The factor runs of `DistinctInfo.factors` (D-3021).
+    unit_pows: List(UnitPow),
+    /// The derived units made by `unit_product`, searched to intern them.
+    derived_units: List(TypeId),
 
     /// An arena without the singletons: a placeholder that holds nothing
     /// (`sema.fnbody.run_comptime` lends the compile's arena out, D-1260).
@@ -832,6 +891,8 @@ pub const Types = linear struct {
             lifts: List(Lift).init(alloc),
             ptr_bytes: 8,
             distincts: Map(TypeId, DistinctInfo).init(alloc),
+            unit_pows: List(UnitPow).init(alloc),
+            derived_units: List(TypeId).init(alloc),
         }
     }
 
@@ -863,6 +924,8 @@ pub const Types = linear struct {
             lifts: List(Lift).init(alloc),
             ptr_bytes: 8,
             distincts: Map(TypeId, DistinctInfo).init(alloc),
+            unit_pows: List(UnitPow).init(alloc),
+            derived_units: List(TypeId).init(alloc),
         }
         errdefer ts.deinit()
         ts.add_singletons()?
@@ -893,6 +956,8 @@ pub const Types = linear struct {
             lifts,
             ptr_bytes: _,
             distincts,
+            unit_pows,
+            derived_units,
         } = self
         names.deinit()
         kinds.deinit()
@@ -914,6 +979,8 @@ pub const Types = linear struct {
         std_nominals.deinit()
         lifts.deinit()
         distincts.deinit()
+        unit_pows.deinit()
+        derived_units.deinit()
     }
 
     fn add_singletons(self: &mut Self) Abort!void {
@@ -1304,15 +1371,136 @@ pub const Types = linear struct {
     ) Abort!TypeId {
         let n = self.name(name)?
         let t = self.push_kind(self.kind(base))?
-        match self.distincts.insert(t, DistinctInfo {
+        var factors = NO_FACTORS
+        if ops == DistinctOps.Additive {
+            let one = [UnitPow { unit: t, pow: 1 }]
+            factors = self.push_factors(&one)?
+        }
+        self.insert_distinct(t, DistinctInfo {
             base: base,
             ops: ops,
             name: n,
-            niche: niche
-        }) {
-            Ok(_) => Ok(t),
+            niche: niche,
+            factors: factors,
+        })?
+        Ok(t)
+    }
+
+    fn insert_distinct(self: &mut Self, t: TypeId, d: DistinctInfo) Abort!void {
+        match self.distincts.insert(t, d) {
+            Ok(_) => Ok(),
             Err(_) => Err(Abort.Internal),
         }
+    }
+
+    fn push_factors(self: &mut Self, fs: []UnitPow) Abort!UnitRun {
+        let start = u32.try_from(self.unit_pows.len()) ?? return Err(Abort.Internal)
+        let len = u32.try_from(fs.len) ?? return Err(Abort.Internal)
+        for f in fs { oom(self.unit_pows.push(f))? }
+        Ok(UnitRun { start: start, len: len })
+    }
+
+    /// The factors of `t`'s unit of measure (D-3021): empty unless `t` is an
+    /// `.additive` distinct type or a unit derived from such types.
+    pub fn unit_factors(self: &Self, t: TypeId) []UnitPow {
+        let r = match self.distinct_of(t) {
+            Some(d) => d.factors,
+            None => return &[],
+        }
+        let a = r.start as usize
+        self.unit_pows.as_slice().slice(a, a +% (r.len as usize)) ?? &[]
+    }
+
+    /// True when `t` is a unit of measure: a base unit or a derived one.
+    pub fn is_unit(self: &Self, t: TypeId) bool { self.unit_factors(t).len > 0 }
+
+    /// The type of `a * b` (`invert_b` false) or `a / b` (true) where `a` and
+    /// `b` are units over `base` or `base` itself (D-3021): `base` when every
+    /// factor cancels (`Meters / Meters`), the base unit when one factor of
+    /// power 1 is left, else the derived unit with these factors, made once
+    /// and named by them (`Meters/Seconds^2`); `None` when a power passes
+    /// MAX_UNIT_POW.
+    pub fn unit_product(
+        self: &mut Self,
+        base: TypeId,
+        a: TypeId,
+        b: TypeId,
+        invert_b: bool,
+    ) Abort!?TypeId {
+        var acc = List(UnitPow).init(self.alloc)
+        defer acc.deinit()
+        for f in self.unit_factors(a) {
+            if not add_factor(&mut acc, f.unit, f.pow)? { return Ok(None) }
+        }
+        for f in self.unit_factors(b) {
+            // Stored powers are within MAX_UNIT_POW: the negation cannot overflow.
+            let p = if invert_b { 0 -% f.pow } else { f.pow }
+            if not add_factor(&mut acc, f.unit, p)? { return Ok(None) }
+        }
+        let fs = acc.as_slice()
+        if fs.len == 0 { return Ok(Some(base)) }
+        if fs.len == 1 and fs[0].pow == 1 { return Ok(Some(fs[0].unit)) }
+        for t in self.derived_units.as_slice() {
+            if self.distinct_of(t) is Some(d) and
+                d.base == base and
+                same_factors(self.unit_factors(t), fs) {
+                return Ok(Some(t))
+            }
+        }
+        var name = List(u8).init(self.alloc)
+        defer name.deinit()
+        self.write_unit(fs, &mut name)?
+        let n = self.name(name.as_slice())?
+        let t = self.push_kind(self.kind(base))?
+        let factors = self.push_factors(fs)?
+        self.insert_distinct(t, DistinctInfo {
+            base: base,
+            ops: DistinctOps.Additive,
+            name: n,
+            niche: None,
+            factors: factors,
+        })?
+        oom(self.derived_units.push(t))?
+        Ok(Some(t))
+    }
+
+    /// `fs` as a unit in the diagnostics' spelling (D-3022): `Meters/Seconds^2`,
+    /// `Kilograms*Meters/Seconds^2`, `Meters/(Kilograms*Seconds)`, `1/Seconds`.
+    fn write_unit(self: &Self, fs: []UnitPow, out: &mut List(u8)) Abort!void {
+        var ups: usize = 0
+        var downs: usize = 0
+        for f in fs {
+            if f.pow > 0 { ups +%= 1 } else { downs +%= 1 }
+        }
+        if ups == 0 { oom(out.push(49))? }  // "1/Seconds"
+        self.write_factors(fs, true, out)?
+        if downs == 0 { return Ok() }
+        oom(out.push(47))?  // `/`
+        if downs > 1 { oom(out.push(40))? }
+        self.write_factors(fs, false, out)?
+        if downs > 1 { oom(out.push(41))? }
+        Ok()
+    }
+
+    // The factors of `fs` with positive powers (`up`) or negative ones, as
+    // `A*B^2` (the exponent's magnitude).
+    fn write_factors(self: &Self, fs: []UnitPow, up: bool, out: &mut List(u8)) Abort!void {
+        var first = true
+        for f in fs {
+            if (f.pow > 0) != up { continue }
+            if not first { oom(out.push(42))? }  // `*`
+            first = false
+            let d = self.distinct_of(f.unit) ?? return Err(Abort.Internal)
+            oom(out.extend_from_slice(self.text(d.name)))?
+            let p = f.pow as i64
+            let mag: u64 = if p < 0 { (0 - p) as u64 } else { p as u64 }
+            if mag != 1 {
+                oom(out.push(94))?  // `^`
+                var buf: [20]u8 = [0u8] ** 20
+                oom(out.extend_from_slice(fmt_u64(&mut buf, mag)))?
+            }
+        }
+        Ok()
     }
 
     /// The record of `t` when it is a `distinct` type.
@@ -1403,6 +1591,14 @@ pub const Types = linear struct {
         let c = self.closures.get_mut(i as usize)?
         c.call = Some(call)
         c.has_error = has_error
+        Ok()
+    }
+
+    /// Sets closure type `t`'s result, once its body gave it (`fn(..) _` bounds, D-3031).
+    pub fn set_closure_ret(self: &mut Self, t: TypeId, ret: TypeId) Abort!void {
+        let i = self.struct_of(t)?.closure?
+        let c = self.closures.get_mut(i as usize)?
+        c.ret = ret
         Ok()
     }
 
