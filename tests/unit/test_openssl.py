@@ -69,7 +69,7 @@ printf '%s\\n' "$*" >> "$FAKE_LOG.make"
 mkdir -p include/openssl
 case "$*" in
 *build_generated*) printf '#define OPENSSL_VERSION_STR "3.5.9"\\n' > include/openssl/opensslv.h ;;
-*libcrypto.a*) cp "$FAKE_ARCHIVE" libcrypto.a ;;
+*libcrypto.a*) cp "$FAKE_ARCHIVE" libcrypto.a; cp "$FAKE_ARCHIVE" libssl.a ;;
 esac
 exit 0
 """
@@ -177,8 +177,8 @@ class ScriptTests(Fixture):
         self.assertEqual(env[1], "qcD")
         self.assertEqual(env[2], self.tools.cc)
         # `build_generated` before `libcrypto.a`, in two make runs, -j N (D-459)
-        self.assertEqual(self.lines(".make"), ["-j 3 build_generated", "-j 3 libcrypto.a"])
-        for f in ("lib/libcrypto.a", "include/openssl/aes.h", "include/openssl/opensslv.h",
+        self.assertEqual(self.lines(".make"), ["-j 3 build_generated", "-j 3 libcrypto.a libssl.a"])
+        for f in ("lib/libcrypto.a", "lib/libssl.a", "include/openssl/aes.h", "include/openssl/opensslv.h",
                   "include/openssl/configuration.h", "LICENSE.txt", "VERSION", "UNDEFINED", "COMPLETE"):
             self.assertTrue(os.path.isfile(os.path.join(entry, f)), f)
         self.assertFalse(os.path.exists(os.path.join(entry, "include", "openssl", "x509.h.in")))
@@ -407,11 +407,15 @@ class FindTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         os.environ.pop(staticlink.OPENSSL_ENV, None)
+        p = mock.patch.object(staticlink, "own_openssl_recipe", return_value="")
+        p.start()
+        self.addCleanup(p.stop)
 
     def entry(self, name: str, libc_recipe: str, complete: bool = True, files: bool = True) -> str:
         d = os.path.join(self.d, "cache", name)
         if files:
-            write(os.path.join(d, "lib", "libcrypto.a"), "!<arch>\n")
+            for archive in ob.ARCHIVES:
+                write(os.path.join(d, "lib", archive), "!<arch>\n")
             write(os.path.join(d, "include", "openssl", "opensslv.h"), "/* v */\n")
         else:
             os.makedirs(d)
@@ -432,6 +436,20 @@ class FindTests(unittest.TestCase):
         os.makedirs(bare)
         self.assertEqual(staticlink.libc_recipe(bare), "4638d31609ac")  # from the name, without a VERSION
         self.assertEqual(staticlink.libc_recipe(os.path.join(self.d, "somewhere")), "")
+
+    def test_skips_an_entry_another_tree_built_from_another_recipe(self):
+        mine = self.entry("openssl-3.5.9-x86_64-aaaaaaaaaaaa", "111111111111")
+        other = self.entry("openssl-3.5.9-x86_64-bbbbbbbbbbbb", "111111111111")
+        os.utime(os.path.join(other, "COMPLETE"), (2**31, 2**31))  # the newest, so it won without the check
+        for d, rhash in ((mine, "aaaaaaaaaaaa"), (other, "bbbbbbbbbbbb")):
+            write(os.path.join(d, "VERSION"),
+                  "OpenSSL 3.5.9 (x86_64, built against LLVM-libc 111111111111, recipe " + rhash + ")\n")
+        with mock.patch.object(staticlink, "own_openssl_recipe", return_value="aaaaaaaaaaaa"):
+            self.assertEqual(staticlink.find_openssl("x86_64", self.libc("111111111111"), None), (mine, ""))
+        with mock.patch.object(staticlink, "own_openssl_recipe", return_value="cccccccccccc"):
+            got, why = staticlink.find_openssl("x86_64", self.libc("111111111111"), None)
+        self.assertEqual(got, "")
+        self.assertIn("openssl-3.5.9-x86_64-bbbbbbbbbbbb", why)
 
     def test_picks_the_entry_built_against_the_libc_in_use(self):
         a = self.entry("openssl-3.5.9-x86_64-aaaaaaaaaaaa", "111111111111")
@@ -465,7 +483,8 @@ class FindTests(unittest.TestCase):
     def test_explicit_and_environment(self):
         a = self.entry("openssl-3.5.9-x86_64-aaaaaaaaaaaa", "111111111111")
         other = os.path.join(self.d, "mine")
-        write(os.path.join(other, "lib", "libcrypto.a"), "!<arch>\n")
+        for archive in ob.ARCHIVES:
+            write(os.path.join(other, "lib", archive), "!<arch>\n")
         write(os.path.join(other, "include", "openssl", "opensslv.h"), "\n")
         libc = self.libc("999999999999")
         self.assertEqual(staticlink.find_openssl("x86_64", libc, other), (other, ""))  # as named, whatever its libc
@@ -480,7 +499,8 @@ class FindTests(unittest.TestCase):
             self.assertEqual(got, "")
             self.assertIn("$" + staticlink.OPENSSL_ENV, why)
         d = os.path.join(self.d, "half")
-        write(os.path.join(d, "lib", "libcrypto.a"), "!<arch>\n")
+        for archive in ob.ARCHIVES:
+            write(os.path.join(d, "lib", archive), "!<arch>\n")
         self.assertIn("has no `include/openssl/opensslv.h`", staticlink.find_openssl("x86_64", libc, d)[1])
 
 
@@ -498,6 +518,8 @@ def fake_openssl(path: str) -> str:
     write(os.path.join(path, "include", "openssl", "opensslv.h"), "/* v */\n")
     os.makedirs(os.path.join(path, "lib"), exist_ok=True)
     with open(os.path.join(path, "lib", "libcrypto.a"), "wb") as f:
+        f.write(ar_archive([("ossl.o", obj)]))
+    with open(os.path.join(path, "lib", "libssl.a"), "wb") as f:  # required beside libcrypto (std.tls, T35)
         f.write(ar_archive([("ossl.o", obj)]))
     write(os.path.join(path, "VERSION"), "OpenSSL 3.5.9 (x86_64, built against LLVM-libc fake, recipe 0)\n")
     return path
@@ -577,15 +599,15 @@ class LinkTests(unittest.TestCase):
         return charmi0(["build", src, "--static", "--llvm-libc", self.libc, "-o", os.path.join(self.d, name + ".out")]
                        + (extra or []), env_extra=e)
 
-    def test_link_flags_crypto_is_linked_ssl_is_refused(self):
+    def test_link_flags_crypto_and_ssl_are_linked_dl_is_refused(self):
         flags, refused = staticlink.link_flags(["crypto", "m", "z"])
         self.assertEqual(flags, ["-lcrypto", "-lz"])
         self.assertEqual(refused, [])
         flags, refused = staticlink.link_flags(["ssl", "dl", "crypto"])
-        self.assertEqual(flags, ["-lcrypto"])
-        self.assertEqual([r[0] for r in refused], ["ssl", "dl"])
-        self.assertIn("libssl is not built", dict(refused)["ssl"])
+        self.assertEqual(flags, ["-lssl", "-lcrypto"])
+        self.assertEqual([r[0] for r in refused], ["dl"])
         self.assertNotIn("crypto", staticlink.LIBS_REFUSED)
+        self.assertNotIn("ssl", staticlink.LIBS_REFUSED)
 
     def test_command_with_and_without_openssl(self):
         base = staticlink.static_link_command(["clang"], "/libc", "x86_64-unknown-linux-llvm", "x86_64", "o.o", "out",
@@ -792,8 +814,8 @@ pub fn main() i32 {
         self.assertNotIn("-->", r.stderr)
 
     @slow
-    def test_ssl_and_dl_are_refused_with_their_reasons(self):
-        for lib, reason in (("ssl", "libssl is not built"), ("dl", "dynamic loader")):
+    def test_dl_is_refused_with_its_reason(self):
+        for lib, reason in (("dl", "dynamic loader"),):
             with self.subTest(lib=lib):
                 src = f"""@link("{lib}")
 extern "c" {{ fn puts(s: *u8) i32 }}
@@ -863,7 +885,7 @@ class RealOpensslTests(unittest.TestCase):
         for arch in ("x86_64", "aarch64"):
             with self.subTest(arch=arch):
                 libc, ossl = self.pair_or_skip(arch)
-                needs, missing = ob.archive_audit(os.path.join(ossl, "lib", "libcrypto.a"), libc, arch)
+                needs, missing = ob.archives_audit(os.path.join(ossl, "lib"), libc, arch)
                 self.assertEqual(missing, [])
                 self.assertEqual(needs, read_names(os.path.join(DATA, "openssl_undefined_" + arch + ".txt")))
                 self.assertEqual(needs, read_names(os.path.join(ossl, "UNDEFINED")))

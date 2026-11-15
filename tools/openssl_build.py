@@ -82,7 +82,7 @@ ARFLAGS = "qcD"
 # The Configure options in order (D-459); the architecture-dependent flags
 # (`--target`, `-isystem`, `--prefix`) follow, see ``configure_args``.
 OPTIONS = (
-    ("no-shared", "libcrypto.a only: static executables link no shared object"),
+    ("no-shared", "static archives only: static executables link no shared object"),
     ("no-dso", "no dlopen (static executables have no dynamic loader)"),
     ("no-engine", "no engines: they load shared objects"),
     ("no-async", "no async jobs (they need ucontext/makecontext, which LLVM-libc lacks)"),
@@ -90,7 +90,7 @@ OPTIONS = (
     ("no-docs", "no manual pages"),
     ("no-ui-console", "no terminal prompts (termios)"),
     ("no-apps", "no `openssl` command"),
-    ("no-sock", "no BIO sockets (std.net does the I/O)"),
+    ("no-sock", "no BIO sockets (std.net does the I/O; LLVM-libc lacks gethostbyname/getservbyname)"),
     ("no-afalgeng", "no AF_ALG kernel crypto engine"),
     ("no-comp", "no TLS compression"),
     ("no-zlib", "no zlib"),
@@ -102,11 +102,11 @@ OPTIONS = (
     ("no-fips", "no FIPS provider"),
     ("no-legacy", "no legacy provider"),
     ("no-stdio", "no FILE* based BIOs"),
-    ("no-posix-io", "no open/read/write based BIOs"),
     ("no-thread-pool", "no thread pool: only QUIC and Argon2 use it"),
     ("no-default-thread-pool", "as no-thread-pool"),
     ("--with-rand-seed=getrandom", "the only entropy source is the getrandom system call"),
     ("-fPIE", "position-independent code, for the static-PIE slice"),
+    ("-DRIO_POLL_METHOD=3", "libssl's SSL_poll without select/poll (RIO_POLL_METHOD_NONE): only QUIC polls, and LLVM-libc's <sys/select.h> has no fd_set"),
     ("-DNO_SYSLOG", "LLVM-libc has no syslog.h; BIO_s_log becomes a stub"),
     ('-DDEVRANDOM=\\"/dev/urandom\\"', "rand.h's device list given (unused with getrandom-only seeding), so it "
                                        "defines no DEVRANDOM_WAIT and rand_unix.c includes no <sys/shm.h>"),
@@ -115,7 +115,9 @@ INSTALL_PREFIX = "/nonexistent"
 # Two `make` runs in this order: with both targets on one command line `-j`
 # compiles `crypto/asn1/*.c` before `build_generated` has written the generated
 # headers (`openssl/conf.h`, ...) -- measured on the AArch64 build, D-459.
-MAKE_RUNS = (("build_generated",), ("libcrypto.a",))
+MAKE_RUNS = (("build_generated",), ("libcrypto.a", "libssl.a"))
+# The archives an entry holds: libssl for std.tls (T35), on top of libcrypto.
+ARCHIVES = ("libcrypto.a", "libssl.a")
 
 def log(text: str) -> None:
     sys.stderr.write("openssl_build: " + text + "\n")
@@ -220,22 +222,24 @@ def venv_tool(name: str) -> str:
     return found
 
 
+def find_clang() -> str:
+    env_cc = os.environ.get("CC", "").strip()
+    if env_cc != "" and "clang" in os.path.basename(env_cc.split()[0]):
+        return env_cc.split()[0]
+    found = shutil.which("clang")
+    if found is None:
+        die("clang not found (put it on the PATH, or set $CC to a clang)")
+    assert found is not None
+    return found
+
+
 def find_tools() -> Tools:
     perl = shutil.which("perl")
     if perl is None:
         die("perl not found: OpenSSL's Configure and its assembler generators are Perl 5 scripts (core modules "
             "only); install it with the system package manager (e.g. `apt install perl`)")
     assert perl is not None
-    cc = ""
-    env_cc = os.environ.get("CC", "").strip()
-    if env_cc != "" and "clang" in os.path.basename(env_cc.split()[0]):
-        cc = env_cc.split()[0]
-    if cc == "":
-        found = shutil.which("clang")
-        if found is None:
-            die("clang not found (put it on the PATH, or set $CC to a clang)")
-        assert found is not None
-        cc = found
+    cc = find_clang()
     ar = shutil.which("llvm-ar") or shutil.which("ar")
     ranlib = shutil.which("llvm-ranlib") or shutil.which("ranlib")
     if ar is None or ranlib is None:
@@ -321,16 +325,32 @@ def run(cmd: list[str], cwd: str, env: dict[str, str]) -> None:
         die("`" + os.path.basename(cmd[0]) + "` failed (exit status " + str(proc.returncode) + "): " + " ".join(cmd))
 
 
-def archive_audit(archive: str, libc_dir: str, arch: str) -> tuple[list[str], list[str]]:
+def archive_audit(archive: str, libc_dir: str, arch: str, beside: str = "") -> tuple[list[str], list[str]]:
     """(what the archive needs and does not define, sorted; the part of it
-    the libc directory does not define either)."""
+    the libc directory does not define either).  ``beside`` is an archive
+    linked with it (libssl's libcrypto) whose definitions count too."""
     defined, undefined = staticlink.file_symbols(archive)
+    if beside != "":
+        defined = defined | staticlink.file_symbols(beside)[0]
     needs = sorted(undefined - defined)
     lib = os.path.join(libc_dir, "lib")
     avail = staticlink.archive_index(os.path.join(lib, "libc.a")) | staticlink.archive_index(os.path.join(lib, "libm.a"))
     avail |= staticlink.archive_index(os.path.join(lib, staticlink.builtins_name(arch)))
     missing = [n for n in needs if n not in avail and n not in staticlink.LINKER_SYMBOLS]
     return needs, missing
+
+def archives_audit(lib_dir: str, libc_dir: str, arch: str) -> tuple[list[str], list[str]]:
+    """``archive_audit`` of every archive of ``ARCHIVES`` in ``lib_dir`` (libssl's
+    with libcrypto beside it), merged: what they need, and what of it the libc lacks."""
+    crypto = os.path.join(lib_dir, ARCHIVES[0])
+    needed: set[str] = set()
+    missing: set[str] = set()
+    for name in ARCHIVES:
+        archive = os.path.join(lib_dir, name)
+        needs, lacks = archive_audit(archive, libc_dir, arch, "" if archive == crypto else crypto)
+        needed |= set(needs)
+        missing |= set(lacks)
+    return sorted(needed), sorted(missing)
 
 
 def entrypoint_note(arch: str, name: str) -> str:
@@ -421,12 +441,12 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, to
     run([tools.perl, os.path.join(src, "Configure")] + args, obj_dir, env)
     for targets in MAKE_RUNS:
         run([tools.make, "-j", str(jobs)] + list(targets), obj_dir, env)
-    archive = os.path.join(obj_dir, "libcrypto.a")
-    if not os.path.isfile(archive):
-        die("the build produced no libcrypto.a")
-    needed, missing = archive_audit(archive, libc_dir, arch)
+    for name in ARCHIVES:
+        if not os.path.isfile(os.path.join(obj_dir, name)):
+            die("the build produced no " + name)
+    needed, missing = archives_audit(obj_dir, libc_dir, arch)
     if len(missing) > 0:
-        lines = ["libcrypto.a needs symbols that " + libc_dir + " does not define:"]
+        lines = ["libcrypto.a / libssl.a need symbols that " + libc_dir + " does not define:"]
         for n in missing:
             lines.append("  " + n + " -- " + entrypoint_note(arch, n))
         if any(n in missing for n in ("malloc", "calloc", "realloc", "free")):
@@ -439,7 +459,8 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, to
         die(why)
     lib = os.path.join(entry, "lib")
     os.makedirs(lib)
-    shutil.copy2(archive, os.path.join(lib, "libcrypto.a"))
+    for name in ARCHIVES:
+        shutil.copy2(os.path.join(obj_dir, name), os.path.join(lib, name))
     copy_headers(src, obj_dir, os.path.join(entry, "include", "openssl"))
     shutil.copy2(os.path.join(src, "LICENSE.txt"), os.path.join(entry, "LICENSE.txt"))
     with open(os.path.join(entry, "UNDEFINED"), "w", encoding="utf-8") as f:

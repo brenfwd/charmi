@@ -22,13 +22,13 @@ def read_table() -> tuple[list[tuple[str, int, str]], int, list[str], int]:
         text = f.read()
     head, _, tail = text.partition("pub const WARNING_CODES")
     # The lengths are inferred (`[_]T`): a declared number is still checked when one is written.
-    m = re.search(r"ERROR_CODES: \[(\d+|_)\]", head)
+    m = re.search(r"ERROR_CODES(?:: \[(\d+|_)\]| = StaticMap)", head)
     assert m is not None, "ERROR_CODES declaration not found"
     rows = [(r.group(1), int(r.group(2)), r.group(3)) for r in ROW.finditer(head)]
     w = re.match(r": \[(\d+|_)\]\[\]u8 = \[([^\]]*)\]", tail)
     assert w is not None, "WARNING_CODES declaration not found"
     warnings = re.findall(r'"([A-Z]\d{3})"', w.group(2))
-    declared = len(rows) if m.group(1) == "_" else int(m.group(1))
+    declared = len(rows) if m.group(1) in ("_", None) else int(m.group(1))
     declared_warnings = len(warnings) if w.group(1) == "_" else int(w.group(1))
     return rows, declared, warnings, declared_warnings
 

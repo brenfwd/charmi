@@ -63,6 +63,7 @@ import sema.vectors
 import sema.views
 import sema.visibility
 import std.collections.List
+import std.collections.StaticMap
 import std.mem
 import support.bigint.Int
 import types
@@ -250,7 +251,7 @@ pub fn check_method_call(
     let before_receiver = ck.ds.len()
     let errors_before = ck.ds.error_count()
     let recv = check_receiver(ck, bc, c.base)?
-    if method_macro_of(ck, bc, recv, c.name)? is Some(msym) {
+    if method_macro_of(ck, bc, e, recv, c.name)? is Some(msym) {
         if ck.ds.error_count() != errors_before {
             return give_up(ck, bc, c.args, c.span)  // the receiver's errors stand; the macro is not expanded
         }
@@ -266,15 +267,35 @@ pub fn check_method_call(
     method_call_on(ck, bc, e, expected, as_str)
 }
 
-/// The method macro `name` of the receiver `recv`'s type, through references (D-3060); None in comptime code,
-/// where a call is evaluated, not expanded.
-fn method_macro_of(ck: &mut Checker, bc: &BodyChecker, recv: ExprId, name: Text) Abort!?SymId {
+/// The method macro `name` of the receiver `recv`'s type, through references (D-3060), else of an interface the
+/// type satisfies when the type has no own `name` (D-3062); None in comptime code, where a call is evaluated, not
+/// expanded.  `e` is the call: an interface macro's receiver that is not a reference or a `dyn` is passed to it
+/// borrowed, as `(&mut x)`.
+fn method_macro_of(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    e: NodeId,
+    recv: ExprId,
+    name: Text,
+) Abort!?SymId {
     if expr.in_comptime(bc) { return Ok(None) }
     let rty = coerce.hty(ck, recv)
     if core.is_err(rty) or rty == types.NEVER { return Ok(None) }
     let cur = calls.auto_deref(ck, recv)?
     let st = coerce.hty(ck, cur)
-    Ok(macro_check.method_macro(ck, st, ck.ds.get_text(name)))
+    var nb = List(u8).init(ck.alloc)
+    defer nb.deinit()
+    nb.extend_from_slice(ck.ds.get_text(name))?
+    let own = macro_check.method_macro(ck, st, nb.as_slice())
+    if own.is_some() or ck.mac.iface_macros.len() == 0 { return Ok(own) }
+    if macro_check.assoc_lookup(ck, st, nb.as_slice()).is_some() { return Ok(None) }  // a type's own method wins
+    let k = macro_check.iface_method_macro(ck, st, nb.as_slice())? ?? return Ok(None)
+    let borrow = match ck.ts.kind(rty) {
+        Ty.Ref(_) | Ty.Dyn(_) => false,
+        _ => true,
+    }
+    ck.mac.borrowed_receivers.insert(e, borrow)?  // per check: generic instances share the node
+    Ok(Some(macro_check.iface_macro_sym(ck, k)?))
 }
 
 /// `x.m(..)` of the method macro `msym`, expanded and checked in place (D-3060).
@@ -2792,7 +2813,7 @@ pub fn default_method_help(
 
 /// Names other languages give a method, and the name std gives it (`m.put(k, v)` is `m.insert(k, v)`): N004's
 /// did-you-mean tries these before the spelling nearest to the name.
-const METHOD_SYNONYMS: [_]([]u8, []u8) = [
+const METHOD_SYNONYMS = StaticMap([]u8, []u8).init(&[
     ("put", "insert"),
     ("set", "insert"),
     ("add", "push"),
@@ -2806,7 +2827,7 @@ const METHOD_SYNONYMS: [_]([]u8, []u8) = [
     ("contains_key", "contains"),
     ("has", "contains"),
     ("pop_back", "pop"),
-]
+])
 
 /// N004's "did you mean `insert`?" for a method of `st` that another language's name or a misspelling `name`
 /// stands for (patterns unit 2 review).
@@ -2826,8 +2847,8 @@ fn did_you_mean_method(ck: &mut Checker, st: TypeId, name: Text) Abort!?Text {
     }
     let want = ck.ds.get_text(name)
     var near: ?[]u8 = None
-    for (other, ours) in METHOD_SYNONYMS {
-        if other == want and features.has_item(names.as_slice(), ours) { near = Some(ours) }
+    if METHOD_SYNONYMS.get(want) is Some(ours) and features.has_item(names.as_slice(), ours) {
+        near = Some(ours)
     }
     if near.is_none() { near = features.closest(ck.alloc, names.as_slice(), want)? }
     let c = match near {

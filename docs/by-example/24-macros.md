@@ -4,7 +4,6 @@ A macro is a comptime function that takes or returns code. `Tokens` is raw code,
 `.Type`, ..) is parsed code, and `quote { .. }` builds new code, with `$x` splicing values in.
 
 ```charmi
-import std.io
 import std.meta
 
 // A macro is a comptime function that takes or returns code (`Tokens`, `Ast(K)`).
@@ -45,17 +44,34 @@ const Acc = struct {
     }
 }
 
+// In an interface, a method macro works on every type that satisfies it (`Acc`
+// here), with the receiver borrowed, `(&mut acc)`: `dyn Adder($self)` takes it.
+const Adder = interface {
+    fn add(self: &mut Self, x: i32) void
+
+    fn add_twice(comptime self: Ast(.Expr), comptime x: ..Ast(.Expr)) Tokens {
+        quote { add_twice_to(dyn Adder($self), $( $x, )*) }
+    }
+}
+
+fn add_twice_to(a: dyn Adder, x: i32) void {
+    a.add(x)
+    a.add(x)
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
     let x: i32 = 7
-    io.println(&mut out, "square(x + 1) = {}", square({ x + 1 }))?
-    io.println(&mut out, "answer() = {}", answer())?
-    io.println(&mut out, "words: {}", count_words() { alpha beta gamma })?
-    io.println(&mut out, "sum: {}", sum_all(1, 2, x))?
+    out.println("square(x + 1) = {}", square({ x + 1 }))?
+    out.println("answer() = {}", answer())?
+    out.println("words: {}", count_words() { alpha beta gamma })?
+    out.println("sum: {}", sum_all(1, 2, x))?
     var acc = Acc { total: 0 }
     acc.add_all(1, 2, x)
-    io.println(&mut out, "acc: {}", acc.total)?
+    out.println("acc: {}", acc.total)?
+    acc.add_twice(5)
+    out.println("twice: {}", acc.total)?
     Ok()
 }
 ```
@@ -67,6 +83,7 @@ answer() = 42
 words: 3
 sum: 10
 acc: 10
+twice: 20
 ```
 
 - A call expands where it is written: as an expression, statements, items (`constant(..)` above defines a
@@ -74,6 +91,8 @@ acc: 10
 - A `{..}` argument is passed as code, unevaluated. `count_words() { .. }` passes a trailing block.
 - A macro in a type whose first parameter is `comptime self: Ast(.Expr)` is a method macro: `acc.add_all(..)`
   passes the receiver as code (`($self).add(..)` calls a method on it; decisions D-3060).
+- A method macro in an interface (`Adder.add_twice`) works on every type that satisfies it, a `dyn` and a
+  constrained `T` too; the receiver arrives borrowed, so `dyn Adder($self)` takes any of them (decisions D-3062).
 - Integers, booleans and strings are spliced through `meta.lit(v)`.
 - Emitted items get docs with `@doc($d)`, the attribute `///` is sugar for; a computed text goes through
   `let d = meta.lit(text)` first (decisions D-2610).

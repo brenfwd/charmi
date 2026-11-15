@@ -106,19 +106,29 @@ pub const Value = enum {
 pub const NULL_PTR: Value = Value.Ptr(VPtr { obj: None, path: ROOT, index: 0, single: true })
 
 /// A struct, tuple or array value: elements `start .. start + len` of
-/// `Values.cells`.
+/// `Values.cells`.  `shared`: a reader holds this aggregate too (copy on
+/// write, `Values.share`): it is never written again, and so are the
+/// aggregates and enums below it.
 pub const VAgg = struct {
     pub ty: TypeId,
     pub start: u32,
     pub len: u32,
+    pub shared: bool,
 }
 
 /// Variant `variant` of the enum `ty` with its payload (`Uninit`: a unit
-/// variant, charmi0's None).
+/// variant, charmi0's None).  `shared`: as `VAgg.shared`.
 pub const VEnum = struct {
     pub ty: TypeId,
     pub variant: i64,
     pub payload: Value,
+    pub shared: bool,
+}
+
+/// A value made writable (`Values.unshare_root`, `unshare_step`).
+pub const Unshared = struct {
+    pub value: Value,
+    pub copied: bool,
 }
 
 /// A `Vector(N, T)` value: lanes `start .. start + len` of `Values.cells`
@@ -171,6 +181,8 @@ pub const Values = linear struct {
     pub obj_owned: List(?AggId),
     /// Dead owned aggregates' cells, for reuse by one of the same length.
     pub free_blocks: List(VAgg),
+    /// `share`'s work list (kept to reuse its buffer).
+    pub share_work: List(Value),
 
     pub fn init(alloc: Allocator) Values {
         Values {
@@ -185,6 +197,7 @@ pub const Values = linear struct {
             last_copy: None,
             obj_owned: List(?AggId).init(alloc),
             free_blocks: List(VAgg).init(alloc),
+            share_work: List(Value).init(alloc),
         }
     }
 
@@ -201,6 +214,11 @@ pub const Values = linear struct {
         let Value.Agg(a) = v else { return }
         if self.last_copy != Some(a) { return }
         self.last_copy = None
+        self.adopt(o, a)
+    }
+
+    /// Object `o` owns aggregate `a`, its value's only holder.
+    fn adopt(self: &mut Self, o: ObjId, a: AggId) void {
         if self.agg_of(a).len < MIN_REUSE { return }
         while self.obj_owned.len() <= (o as usize) {
             if self.obj_owned.push(None) is Err(_) {
@@ -219,6 +237,10 @@ pub const Values = linear struct {
         *x = None
         if self.free_blocks.len() >= 64 { return }
         let g = self.agg_of(a)
+        // A reader still holds a shared aggregate: its cells stay.  This is
+        // the one guard of block reuse under copy on write (`adopt` and a
+        // stale `last_copy` may name an aggregate shared since).
+        if g.shared { return }
         let _ = self.free_blocks.push(g)
     }
 
@@ -255,9 +277,11 @@ pub const Values = linear struct {
             last_copy: _,
             obj_owned,
             free_blocks,
+            share_work,
         } = self
         obj_owned.deinit()
         free_blocks.deinit()
+        share_work.deinit()
         ints.deinit()
         cells.deinit()
         aggs.deinit()
@@ -273,7 +297,7 @@ pub const Values = linear struct {
         let start = u32.try_from(self.cells.len())?
         for v in elems { self.cells.push(v)? }
         let n = u32.try_from(elems.len)?
-        let id = self.aggs.push(VAgg { ty: ty, start: start, len: n })?
+        let id = self.aggs.push(VAgg { ty: ty, start: start, len: n, shared: false })?
         Ok(Value.Agg(id))
     }
 
@@ -288,7 +312,7 @@ pub const Values = linear struct {
                 }
                 k = k +% 1
             }
-            let id = self.aggs.push(VAgg { ty: ty, start: start, len: n })?
+            let id = self.aggs.push(VAgg { ty: ty, start: start, len: n, shared: false })?
             return Ok(Value.Agg(id))
         }
         let start = u32.try_from(self.cells.len())?
@@ -297,12 +321,17 @@ pub const Values = linear struct {
             self.cells.push(fill)?
             i = i +% 1
         }
-        let id = self.aggs.push(VAgg { ty: ty, start: start, len: n })?
+        let id = self.aggs.push(VAgg { ty: ty, start: start, len: n, shared: false })?
         Ok(Value.Agg(id))
     }
 
     pub fn enum_(self: &mut Self, ty: TypeId, variant: i64, payload: Value) Abort!Value {
-        let id = self.enums.push(VEnum { ty: ty, variant: variant, payload: payload })?
+        let id = self.enums.push(VEnum {
+            ty: ty,
+            variant: variant,
+            payload: payload,
+            shared: false
+        })?
         Ok(Value.Enum(id))
     }
 
@@ -316,7 +345,7 @@ pub const Values = linear struct {
 
     /// The record of aggregate `a`.
     pub fn agg_of(self: &Self, a: AggId) VAgg {
-        *(self.aggs.get(a) ?? return VAgg { ty: 0, start: 0, len: 0 })
+        *(self.aggs.get(a) ?? return VAgg { ty: 0, start: 0, len: 0, shared: false })
     }
 
     /// Element `i` of aggregate `a` (`Uninit` out of range).
@@ -339,13 +368,119 @@ pub const Values = linear struct {
 
     /// The record of enum value `e`.
     pub fn enum_of(self: &Self, e: EnumId) VEnum {
-        *(self.enums.get(e) ?? return VEnum { ty: 0, variant: 0, payload: Value.Uninit })
+        *(self.enums.get(e)
+            ?? return VEnum { ty: 0, variant: 0, payload: Value.Uninit, shared: false })
     }
 
     pub fn set_payload(self: &mut Self, e: EnumId, v: Value) void {
         if self.enums.get_mut(e) is Some(r) {
             r.payload = v
         }
+    }
+
+    /// `v` is an aggregate or enum a reader shares (copy on write, D-2980):
+    /// marks it and everything below it `shared`.  A mark is never cleared,
+    /// so the walk stops at a marked value and each value is walked once.
+    pub fn share(self: &mut Self, v: Value) Abort!void {
+        // `own` may no longer take the last copy: a reader holds it now.
+        self.last_copy = None
+        self.share_work.truncate(0)
+        self.share_work.push(v)?
+        while self.share_work.pop() is Some(x) {
+            match x {
+                Value.Agg(a) => {
+                    let r = self.aggs.get_mut(a) ?? continue
+                    if r.shared { continue }
+                    r.shared = true
+                    let g = *r
+                    var k: u32 = 0
+                    while k < g.len {
+                        let c = *(self.cells.get((g.start +% k) as usize) ?? break)
+                        if c is Value.Agg(_) or c is Value.Enum(_) {
+                            self.share_work.push(c)?
+                        }
+                        k = k +% 1
+                    }
+                },
+                Value.Enum(e) => {
+                    let r = self.enums.get_mut(e) ?? continue
+                    if r.shared { continue }
+                    r.shared = true
+                    let p = r.payload
+                    if p is Value.Agg(_) or p is Value.Enum(_) {
+                        self.share_work.push(p)?
+                    }
+                },
+                _ => {},
+            }
+        }
+        Ok()
+    }
+
+    /// `v` is a shared aggregate or enum.
+    pub fn is_shared(self: &Self, v: Value) bool {
+        match v {
+            Value.Agg(a) => self.agg_of(a).shared,
+            Value.Enum(e) => self.enum_of(e).shared,
+            _ => false,
+        }
+    }
+
+    /// A one-level copy of `v` when it is shared (None: it is not): its
+    /// elements (or payload) stay shared by both, so the copy may be written.
+    fn unshare(self: &mut Self, v: Value) Abort!?Value {
+        if not self.is_shared(v) { return Ok(None) }
+        let c = match v {
+            Value.Agg(a) => {
+                let g = self.agg_of(a)
+                let out = self.agg_fill(g.ty, g.len, Value.Uninit)?
+                let Value.Agg(c) = out else { return Err(Abort.Internal) }
+                var k: u32 = 0
+                while k < g.len {
+                    let x = self.elem(a, k as i64)
+                    self.set_elem(c, k as i64, x)
+                    k = k +% 1
+                }
+                out
+            },
+            Value.Enum(e) => {
+                let r = self.enum_of(e)
+                self.enum_(r.ty, r.variant, r.payload)?
+            },
+            _ => return Ok(None),
+        }
+        Ok(Some(c))
+    }
+
+    /// The value of object `o`, made writable (copied first when shared; the
+    /// copy is the object's own, `own`).  `copied`: a copy was made.
+    pub fn unshare_root(self: &mut Self, o: ObjId) Abort!Unshared {
+        let v = self.obj(o).value
+        let c = self.unshare(v)? ?? return Ok(Unshared { value: v, copied: false })
+        if self.obj_mut(o) is Some(x) {
+            x.value = c
+        }
+        if c is Value.Agg(a) {
+            self.adopt(o, a)
+        }
+        Ok(Unshared { value: c, copied: true })
+    }
+
+    /// Element `i` of aggregate `a` (the payload of enum `e` for
+    /// `PAYLOAD`), made writable as `unshare_root`'s.  `parent` is not shared.
+    pub fn unshare_step(self: &mut Self, parent: Value, i: i64) Abort!Unshared {
+        let v = match parent {
+            Value.Agg(a) => self.elem(a, i),
+            Value.Enum(e) => self.enum_of(e).payload,
+            _ => return Ok(Unshared { value: parent, copied: false }),
+        }
+        let c = self.unshare(v)? ?? return Ok(Unshared { value: v, copied: false })
+        match parent {
+            Value.Agg(a) => self.set_elem(a, i, c),
+            Value.Enum(e) => self.set_payload(e, c),
+            _ => {},
+        }
+        Ok(Unshared { value: c, copied: true })
     }
 
     /// A path of `steps`.
