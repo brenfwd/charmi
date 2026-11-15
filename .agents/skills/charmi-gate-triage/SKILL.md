@@ -25,6 +25,10 @@ A full gate log is 3,000-5,000 lines. Do not open it; ask what failed.
 master-ci: `cat ~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED <stages> [culprit <sha>]`; then
 `./x why ~/.cache/charmi-tmp/master-ci`. A red master is fixed or reverted at once.
 
+Integration train (`RED <stage> ...` or `CONFLICT <lane> <files>` in `./x queue list`): `./x why queue` shows the
+red stage's log (`~/.cache/charmi-tmp/queue/train-<stage>.out`, and the full gate's `g-*.log`). The fix goes on a
+branch from `origin/integ` and is pushed fast-forward to `origin/integ` (`charmi-coordinator`, "Landing").
+
 ## Reading the verdict
 
 | Output | Meaning | Do |
