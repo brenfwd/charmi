@@ -273,6 +273,8 @@ fn mix_columns(q: &mut Planes) void {
     q[5] = t[4] ^ rest[5]
     q[6] = t[5] ^ rest[6]
     q[7] = t[6] ^ rest[7]
+    wipe_planes(&mut t)
+    wipe_planes(&mut rest)
 }
 
 // SubBytes on every byte of `q`: the Boyar-Peralta circuit (J. Boyar and
@@ -449,12 +451,13 @@ pub(package) const Cfb8 = struct {
         y
     }
 
-    /// Transforms `input` into `out` (the caller checked the lengths match;
-    /// extra bytes of either are ignored).
+    /// Transforms `input` into `out` (the caller checked the lengths match).
+    /// Only the shorter length is processed: a byte with nowhere to go does
+    /// not advance the register.
     pub(package) fn update(self: &mut Self, input: []u8, out: []mut u8) void {
         for (i, x) in input.enumerate() {
-            let y = self.step(x)
-            if out.get_mut(i) is Some(o) { *o = y }
+            let o = out.get_mut(i) ?? return
+            *o = self.step(x)
         }
     }
 
@@ -561,6 +564,8 @@ pub(package) const Gcm = struct {
         var counter: u32 = 2
         var at: usize = 0
         while at < dst.len {
+            // Offsets stay below `left`, so no index overflows (32-bit usize).
+            let left = dst.len - at
             var q: Planes = [0u64] ** 8
             for lane in 0usize..LANES {
                 put_block(&mut q, lane, &counter_block(nonce, counter +% lane.truncate(u32)))
@@ -570,7 +575,9 @@ pub(package) const Gcm = struct {
                 var ks: [16]u8 = [0u8] ** 16
                 get_block(&q, lane, &mut ks)
                 for j in 0usize..16usize {
-                    let k = at + 16 * lane + j
+                    let off = 16 * lane + j
+                    if off >= left { break }
+                    let k = at +% off
                     let x = match src {
                         Some(s) => s.get(k),
                         None => dst.get(k),
@@ -584,21 +591,27 @@ pub(package) const Gcm = struct {
             }
             wipe_planes(&mut q)
             counter = counter +% LANES.truncate(u32)
-            at = at + 16 * LANES
+            at = at +% up_to(left, 16 * LANES)
         }
     }
 
     /// Wipes the round keys and H.
     pub(package) fn wipe(self: &mut Self) void {
         self.sched.wipe()
-        // SAFETY: `h` is 16 writable bytes, viewed as bytes only for this call.
-        let bytes = unsafe {
-            mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, &mut self.h as *mut [2]u64), 16)
-        }
-        ct.zero(bytes)
+        wipe_pair(&mut self.h)
     }
 }
 
+// Zeroes a GF(2^128) element with `ct.zero`.
+fn wipe_pair(p: &mut [2]u64) void {
+    // SAFETY: `p` is 16 writable bytes, viewed as bytes only for this call.
+    let bytes = unsafe { mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, p as *mut [2]u64), 16) }
+    ct.zero(bytes)
+}
+
+// SP 800-38D allows up to 2^64 - 1 bits of AAD; this caps it at the
+// plaintext limit, far beyond any message std frames, so the two length
+// fields of the final GHASH block never wrap.
 fn lengths_ok(aad: []u8, dst: []mut u8, src: ?[]u8) bool {
     if src is Some(s) and s.len != dst.len { return false }
     dst.len as u64 <= GCM_MAX and aad.len as u64 <= GCM_MAX
@@ -630,21 +643,26 @@ fn put_be64(b: &mut [16]u8, at: usize, x: u64) void {
 fn ghash(acc: &mut [2]u64, h: &[2]u64, data: []u8) void {
     var at: usize = 0
     while at < data.len {
+        let left = data.len - at
         var block: [16]u8 = [0u8] ** 16
         for j in 0usize..16usize {
-            if data.get(at + j) is Some(x) { block[j] = *x }
+            if j >= left { break }
+            if data.get(at +% j) is Some(x) { block[j] = *x }
         }
         ghash_block(acc, h, [be64(&block, 0), be64(&block, 8)])
         ct.zero(&mut block)
-        at = at + 16
+        at = at +% up_to(left, 16)
     }
 }
+
+// `n`, or `left` when fewer remain: a step that cannot pass the end.
+fn up_to(left: usize, n: usize) usize { if left < n { left } else { n } }
 
 // `acc = (acc ^ x) * h` in GF(2^128) with GCM's bit order (SP 800-38D
 // 6.3): bit 0 is the high bit of the first byte.  Masks, not branches: the
 // work does not depend on `acc`, `x` or `h`.
 fn ghash_block(acc: &mut [2]u64, h: &[2]u64, x: [2]u64) void {
-    let a = [acc[0] ^ x[0], acc[1] ^ x[1]]
+    var a = [acc[0] ^ x[0], acc[1] ^ x[1]]
     var z: [2]u64 = [0u64, 0u64]
     var v: [2]u64 = *h
     for half in 0usize..2usize {
@@ -659,6 +677,9 @@ fn ghash_block(acc: &mut [2]u64, h: &[2]u64, x: [2]u64) void {
         }
     }
     *acc = z
+    wipe_pair(&mut a)
+    wipe_pair(&mut z)
+    wipe_pair(&mut v)
 }
 
 // -- tests ----------------------------------------------------------------------
@@ -720,7 +741,7 @@ test "FIPS-197 C.1, C.2 and C.3: AES-128, AES-192 and AES-256" {
     testing.expect(Schedule.of(&counting_key(20)) is None)?
 }
 
-test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128) and F.3.11 (AES-256)" {
+test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128), F.3.9 (AES-192) and F.3.11 (AES-256)" {
     var key: [32]u8 = [0u8] ** 32
     unhex("2b7e151628aed2a6abf7158809cf4f3c", &mut key)
     let iv = counting_key(16)
@@ -736,6 +757,20 @@ test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128) and F.3.11 (AES-256)" {
     d.update_in_place(whole.slice_mut(0, 5) ?? return testing.expect(false))
     d.update_in_place(whole.slice_mut(5, 18) ?? return testing.expect(false))
     testing.expect(ct.eq(&ctv, &pt))?
+    // A short output buffer: only the bytes that fit move the register.
+    var short: [5]u8 = [0u8] ** 5
+    var s = Cfb8.init(key.slice(0, 16) ?? "", &iv, true) ?? return testing.expect(false)
+    s.update(&pt, &mut short)
+    let rest: []mut u8 = &mut ctv
+    s.update(pt.slice(5, 18) ?? "", rest.slice_mut(5, 18) ?? return testing.expect(false))
+    testing.expect(
+        hex_is(&short, "3b79424c9c") and
+            hex_is(ctv.slice(5, 18) ?? "", "0dd436bace9e0ed4586a4f32b9"),
+    )?
+    unhex("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b", &mut key)
+    var e192 = Cfb8.init(key.slice(0, 24) ?? "", &iv, true) ?? return testing.expect(false)
+    e192.update(&pt, &mut ctv)
+    testing.expect(hex_is(&ctv, "cda2521ef0a905ca44cd057cbf0d47a0678a"))?
     unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", &mut key)
     var e256 = Cfb8.init(&key, &iv, true) ?? return testing.expect(false)
     e256.update(&pt, &mut ctv)
@@ -749,11 +784,14 @@ test "CFB8: NIST SP 800-38A F.3.7, F.3.8 (AES-128) and F.3.11 (AES-256)" {
     testing.expect(ct.eq(&again, &ctv))?
     e.wipe()
     d.wipe()
+    s.wipe()
+    e192.wipe()
     e256.wipe()
 }
 
 // McGrew and Viega's GCM test case `key, nonce, aad, pt -> ct, tag`, then
-// open (also in place) and a flipped tag byte.
+// open (also in place), then a flipped bit in the tag, the ciphertext, the
+// AAD or the nonce, each refused with the output untouched.
 fn gcm_case(
     key: []u8,
     nonce: []u8,
@@ -775,7 +813,7 @@ fn gcm_case(
     let p_all: []mut u8 = &mut p
     let ps = p_all.slice_mut(0, len) ?? return testing.expect(false)
     unhex(pt, ps)
-    var g = Gcm.init(&k) ?? return testing.expect(false)
+    var g = Gcm.init(k.slice(0, key.len / 2) ?? "") ?? return testing.expect(false)
     let ad = a.slice(0, a_len) ?? ""
     var c: [64]u8 = [0u8] ** 64
     let c_all: []mut u8 = &mut c
@@ -792,12 +830,94 @@ fn gcm_case(
     let cs2 = c_again.slice_mut(0, len) ?? return testing.expect(false)
     testing.expect(g.open(&n, ad, cs2, None, &tag))?
     testing.expect(ct.eq(c.slice(0, len) ?? "", p.slice(0, len) ?? ""))?
-    tag[15] = tag[15] ^ 1
-    let p_again: []mut u8 = &mut p
-    let ps2 = p_again.slice_mut(0, len) ?? return testing.expect(false)
-    testing.expect(not g.open(&n, ad, ps2, None, &tag))?
+    let c_seal: []mut u8 = &mut c
+    let cs3 = c_seal.slice_mut(0, len) ?? return testing.expect(false)
+    testing.expect(g.seal(&n, ad, cs3, Some(p.slice(0, len) ?? ""), &mut tag))?
+    let sealed = c.slice(0, len) ?? ""
+    // The helper is not vacuous: the right tag opens.
+    testing.expect(not open_fails(&g, &n, ad, sealed, &tag))?
+    var bad_tag = tag
+    bad_tag[15] = bad_tag[15] ^ 1
+    testing.expect(open_fails(&g, &n, ad, sealed, &bad_tag))?
+    var bad_nonce = n
+    bad_nonce[11] = bad_nonce[11] ^ 0x80
+    testing.expect(open_fails(&g, &bad_nonce, ad, sealed, &tag))?
+    if len > 0 {
+        var bad_c = c
+        bad_c[len - 1] = bad_c[len - 1] ^ 1
+        testing.expect(open_fails(&g, &n, ad, bad_c.slice(0, len) ?? "", &tag))?
+    }
+    if a_len > 0 {
+        var bad_a = a
+        bad_a[0] = bad_a[0] ^ 1
+        testing.expect(open_fails(&g, &n, bad_a.slice(0, a_len) ?? "", sealed, &tag))?
+    }
     g.wipe()
     Ok()
+}
+
+// `open` refuses `ctext` and leaves its output (all 0xa5) untouched.
+fn open_fails(g: &Gcm, n: &[12]u8, ad: []u8, ctext: []u8, tag: &[16]u8) bool {
+    var out: [64]u8 = [0xa5u8] ** 64
+    let all: []mut u8 = &mut out
+    let dst = all.slice_mut(0, ctext.len) ?? return false
+    if g.open(n, ad, dst, Some(ctext), tag) { return false }
+    for i in 0usize..64usize {
+        if out[i] != 0xa5 { return false }
+    }
+    true
+}
+
+test "GCM: test cases 2, 3, 4 (AES-128) and 8, 10 (AES-192)" {
+    const ZERO_NONCE = "000000000000000000000000"
+    const NONCE = "cafebabefacedbaddecaf888"
+    const AAD = "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+    const PT =
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+    const K128 = "feffe9928665731c6d6a8f9467308308"
+    const K192 = "feffe9928665731c6d6a8f9467308308feffe9928665731c"
+    const ZERO_BLOCK = "00000000000000000000000000000000"
+    gcm_case(
+        ZERO_BLOCK,
+        ZERO_NONCE,
+        "",
+        ZERO_BLOCK,
+        "0388dace60b6a392f328c2b971b2fe78",
+        "ab6e47d42cec13bdf53a67b21257bddf",
+    )?
+    gcm_case(
+        K128,
+        NONCE,
+        "",
+        PT,
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985",
+        "4d5c2af327cd64a62cf35abd2ba6fab4",
+    )?
+    // 60-byte plaintext and 20-byte AAD: neither a whole number of blocks.
+    gcm_case(
+        K128,
+        NONCE,
+        AAD,
+        PT.slice(0, 120) ?? "",
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+        "5bc94fbc3221a5db94fae95ae7121a47",
+    )?
+    gcm_case(
+        "000000000000000000000000000000000000000000000000",
+        ZERO_NONCE,
+        "",
+        ZERO_BLOCK,
+        "98e7247c07f0fe411c267e4384b0f600",
+        "2ff58d80033927ab8ef4d4587514f0fb",
+    )?
+    gcm_case(
+        K192,
+        NONCE,
+        AAD,
+        PT.slice(0, 120) ?? "",
+        "3980ca0b3c00e841eb06fac4872a2757859e1ceaa6efd984628593b40ca1e19c7d773d00c144c525ac619d18c84a3f4718e2448b2fe324d9ccda2710",
+        "2519498e80f1478f37ba55bd6d27618c",
+    )?
 }
 
 test "GCM: test cases 13, 14 and 16 (AES-256)" {
@@ -849,6 +969,7 @@ test "CFB8 and GCM agree with the OpenSSL path at every length" {
     pattern(&mut msg, 0x99)
     var mine: [300]u8 = [0u8] ** 300
     var theirs: [300]u8 = [0u8] ** 300
+    var in_place: [300]u8 = [0u8] ** 300
     let all: []u8 = &msg
     let k16 = key.slice(0, 16) ?? ""
     var k16a: [16]u8 = [0u8] ** 16
@@ -872,9 +993,20 @@ test "CFB8 and GCM agree with the OpenSSL path at every length" {
         testing.expect(ct.eq(m, t))?
         var tag_m: [16]u8 = [0u8] ** 16
         var tag_t: [16]u8 = [0u8] ** 16
-        testing.expect(g.seal(&nonce, &aad, m, Some(src), &mut tag_m))?
-        o.seal(&nonce, &aad, src, t, &mut tag_t)?
+        // AAD lengths 0, 1, 15, 16, 17, ... with the message lengths.
+        let ad = aad.slice(0, len % 38) ?? ""
+        testing.expect(g.seal(&nonce, ad, m, Some(src), &mut tag_m))?
+        o.seal(&nonce, ad, src, t, &mut tag_t)?
         testing.expect(ct.eq(m, t) and ct.eq(&tag_m, &tag_t))?
+        // In place, over more than one four-block CTR step.
+        let i_all: []mut u8 = &mut in_place
+        let ip = i_all.slice_mut(0, len) ?? return testing.expect(false)
+        for (j, b) in src.enumerate() {
+            if ip.get_mut(j) is Some(o) { *o = b }
+        }
+        var tag_i: [16]u8 = [0u8] ** 16
+        testing.expect(g.seal(&nonce, ad, ip, None, &mut tag_i))?
+        testing.expect(ct.eq(ip, t) and ct.eq(&tag_i, &tag_t))?
     }
     g.wipe()
 }

@@ -24,6 +24,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
+from xcli.common import stale_source  # noqa: E402
 
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc")
 SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/lexer", "charmc/src/parser", "charmc/src/ast", "charmc/src/fmt")
@@ -77,8 +78,10 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
     except Exception:  # noqa: BLE001
         pass
 
+    # build/dev/charmc is this tree's only while no charmc/src file is newer: one built on another branch or an
+    # older tree formats with another formatter (comptime-meta was bounced twice for that, 2026-11-15).
     dev_cc = os.path.join(root, "build", "dev", "charmc")
-    if os.path.isfile(dev_cc) and os.access(dev_cc, os.X_OK):
+    if os.path.isfile(dev_cc) and os.access(dev_cc, os.X_OK) and not stale_source(dev_cc, root):
         return dev_cc, True
 
     home = os.path.expanduser("~")
@@ -182,11 +185,13 @@ def run_preflight(
         skipped.append("fmt (no cached compiler: build one with ./x dev)")
     if not skip_fmt and cc:
         syntax_changed = any(p.startswith(SYNTAX_SENSITIVE_PREFIXES) for p in changed)
-        # If parser/lexer/fmt changed and our cached compiler predates this tree, check only charmc + std
-        # (which must stay in the frozen seed language anyway under D-1953); ci.sh's fmt stage checks corpus after build.
-        trees = ("std", "charmc") if (syntax_changed and not cc_is_current) else FMT_TREES
-        existing_trees = [t for t in trees if os.path.exists(os.path.join(root, t))]
-        if existing_trees:
+        # If the parser, lexer or formatter changed and no compiler of this tree is built, an older formatter's
+        # verdict means nothing: say so instead of passing (the gate builds this tree and would bounce the lane).
+        existing_trees = [t for t in FMT_TREES if os.path.exists(os.path.join(root, t))]
+        if syntax_changed and not cc_is_current:
+            skipped.append("fmt (the parser or formatter changed and no compiler of this tree is built: "
+                           "`./x dev`, then `./x fmt` and `./x preflight`)")
+        elif existing_trees:
             r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root)
             if r.returncode != 0:
                 print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)

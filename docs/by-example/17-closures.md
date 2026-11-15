@@ -18,6 +18,14 @@ fn count_if(xs: []u32, comptime F: fn(&u32) bool, pred: F) usize {
     n
 }
 
+// `F: fn(&mut u32) _`: the bound leaves the result to the closure; the body names it `F.result`.
+fn update(x: &mut u32, comptime F: fn(&mut u32) _, f: F) F.result { f(x) }
+
+// `impl fn(i32) i32`: the result is the returned closure's own type, callable as `fn(i32) i32`.
+fn make_adder(n: i32) impl fn(i32) i32 {
+    fn |n| (x) { x +% n }  // `x: i32` and the result from `impl fn(i32) i32`
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -42,6 +50,15 @@ pub fn main(env: Env) !void {
     io.println(&mut out, "sorted first {}, found {}", *(xs.first() ?? &0), *(big ?? &0))?
     let over = count_if(xs.as_slice(), fn |limit| (x) { *x > limit })  // `x: &u32` from the bound
     io.println(&mut out, "over the limit: {}", over)?
+    let add5 = make_adder(5)
+    io.println(&mut out, "add5: {}", add5(2))?
+    var n: u32 = 7
+    let doubled = update(&mut n, fn (x) {
+        *x = *x *% 2
+        *x  // the result is `u32`, from the tail
+    })
+    let big = update(&mut n, fn |limit| (x) { *x > limit })  // ... here `bool`
+    io.println(&mut out, "first: {}, big: {}", doubled, big)?
     Ok()
 }
 ```
@@ -53,6 +70,8 @@ inline: 18
 add_step: 11, calls: 2
 sorted first 9, found 9
 over the limit: 2
+add5: 7
+first: 14, big: true
 ```
 
 - Where the expected type is known (a `fn(i32) i32` parameter), parameter and result types can be left out.
@@ -61,6 +80,14 @@ over the limit: 2
 - A closure with a `&mut` capture must be a `var`, because calling it changes it.
 - `sort_by` takes `fn (a, b) bool` that returns true when `a` comes first; `a` and `b` are references.
 - A closure without captures is an ordinary `fn` value and can be stored or returned.
+- A function returns a capturing closure with the result type `impl fn(i32) i32`: the caller gets the closure's own
+  type, callable as `fn(i32) i32` (linear if it captured a linear value), and the closure leaves its types out.
+  It is not a `fn` value: `let f: fn(i32) i32 = make_adder(5)` is an error; `let f = make_adder(5)` keeps its type.
+  A returned closure cannot borrow the function's locals (`fn |&mut count|` is B004): capture values.
+- A bound may leave the result to the closure, `comptime F: fn(&mut u32) _, f: F`: the closure's result is what
+  its body gives (its tail, or its first `return`), and the callee names it `F.result`, so a helper returns whatever
+  its closure returns.  A body that cannot give a type (`None`, `Ok(x)`, a `?`) writes the result:
+  `fn (x) ?u32 { .. }`.
 - `sort_by` takes a comparison, `find` and `position` take a predicate.
 
 Previous: [Generics and comptime](16-generics-and-comptime.md) | [Index](README.md) | Next: [Linear types and defer](18-linear-types-and-defer.md)

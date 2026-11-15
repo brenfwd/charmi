@@ -246,19 +246,18 @@ class ComptimeMessageTests(MessageTestCase):
 class UserSpanTests(MessageTestCase):
     """Errors in library code that the user's code caused are reported at the user's code (D-2621, D-2622)."""
 
-    def test_b004_of_a_std_member_is_reported_at_the_user_call(self):
-        # backlog ST2: `Shared(&T).new` is B004 inside std/sync.charmi.
+    def test_shared_of_a_reference_keeps_its_argument_borrowed(self):
+        # backlog ST2 was B004 inside std/sync.charmi for `Shared(&T).new` (a view from two parameters);
+        # since decisions view-many-params the handle borrows both arguments: writing `x` while it lives is
+        # B002 at the user's code, not in std.
         src = ("import std.sync.Shared\nimport std.heap\n\n"
                "pub fn main() void {\n    var x: i32 = 5\n"
-               "    match Shared(&i32).new(heap.page(), &x) {\n        Ok(s) => s.deinit(),\n        Err(_) => {},\n    }\n}\n")
-        ds = [d for d in self.check(src) if d.code == "B004"]
-        self.assertEqual(len(ds), 1, [d.message for d in ds])
-        d = ds[0]
-        self.assertTrue(d.span.path.endswith("t.charmi"), d.span)
-        self.assertEqual(d.span.line, 6)
-        self.assertEqual(d.label, "reported here, where the library was used")
-        self.assertTrue(any(s.span.path.endswith("std/sync.charmi") and s.message.startswith("in the standard library: ")
-                            for s in d.secondary), d.secondary)
+               "    match Shared(&i32).new(heap.page(), &x) {\n        Ok(s) => {\n            x = 6\n"
+               "            s.deinit()\n        },\n        Err(_) => {},\n    }\n}\n")
+        ds = self.check(src)
+        self.assertEqual([d.code for d in ds], ["B002"], [d.message for d in ds])
+        self.assertTrue(ds[0].span.path.endswith("t.charmi"), ds[0].span)
+        self.assertEqual(ds[0].span.line, 8)
 
     def test_recursion_a_dyn_conversion_closes_is_reported_once_at_it(self):
         # backlog T6: a ZlibWriter nested in a ZlibWriter through `dyn io.Writer` (checked, never run).
@@ -357,44 +356,6 @@ class CheckerMessageTests(MessageTestCase):
         src2 = ("fn g(r: &mut [2]i32) i32 {\n    let a = &mut r[0]\n    let v = r[0]\n    *a = 1\n    v\n}\n")
         d2 = self.only(src2, "B001")
         self.assertIn("`r[0]`", d2.message)
-
-    def test_b004_view_from_two_parameters(self):
-        src = ("const V = struct { a: &i32, b: &i32 }\n"
-               "fn f(x: &i32, y: &i32) V {\n    V { a: x, b: y }\n}\n")
-        d = self.only(src, "B004")
-        self.assertIn("more than one parameter", d.message)
-        self.assertIn("`x` and `y`", d.label)
-        self.assertEqual(d.span.line, 4)
-
-    def test_b004_view_rule_spans_every_return(self):
-        # Decisions D-099: the single-parameter rule holds over all `return`s.
-        src = ("const V = struct { r: &i32 }\n"
-               "fn early(a: &i32, b: &i32, c: bool) V {\n"
-               "    if c { return V { r: a } }\n"
-               "    V { r: b }\n"
-               "}\n")
-        d = self.only(src, "B004")
-        self.assertIn("more than one parameter", d.message)
-        self.assertEqual(d.span.line, 5)
-        self.assertIn("`b`", d.label)
-        self.assertNotIn("`a`", d.label)
-        self.assertEqual([lab.span.line for lab in d.secondary], [3])
-        self.assertIn("`a`", d.secondary[0].message)
-        self.assertIn("every `return`", d.notes[0])
-
-    def test_b004_closure_receiver_is_named_by_its_captures(self):
-        # Decisions D-099: never the hidden `self` of a closure's call.
-        src = ("const Pair = struct { a: &i32, b: &i32 }\n"
-               "pub fn main() i32 {\n"
-               "    let x = 1\n"
-               "    let y = 2\n"
-               "    let mk = fn |&x| (p: &i32) Pair { Pair { a: &x, b: p } }\n"
-               "    let pr = mk(&y)\n"
-               "    *pr.a +% *pr.b\n"
-               "}\n")
-        d = self.only(src, "B004")
-        self.assertIn("the closure's capture `x` and `p`", d.label)
-        self.assertNotIn("self", d.label)
 
     def test_places_auto_deref_through_several_references(self):
         # Decisions D-099: `rr.a[1]` for `rr: &mut &mut S`, as written.
