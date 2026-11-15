@@ -1923,3 +1923,27 @@ let shown = meta.tag_name(Shape, &shape)                           // "Circle"
 `fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`); a width `name$` is a
 run-time `usize` variable of the caller (`{:0w$x}`, `{:^w$}`), a non-`usize` one is C011 with the fix (D-1784,
 D-1785).
+
+## Everyday helpers (lane ergo-scan-2)
+
+Small conveniences for the cases every program meets (decision ergo-scan-2):
+
+| Module | Helper | Replaces |
+|---|---|---|
+| `collections` | `xs.contains(&x)`, `xs.first_mut()`, `xs.last_mut()`, `xs.reverse()` on `List` | a `find` closure; `get_mut(len - 1)`; a swap loop |
+| `collections` | `m.get_or(&k, default)` on `Map` (a copyable `V`) | `*(m.get(&k) ?? &0)` |
+| `str` | `s.rsplit_once(sep)`, `s.parse_f64()` on `Str` and `String`; `split`, `split_at`, `slice`, `char_indices`, `nth_char`, `is_ascii` on `String` | `str.parse_f64(s.as_bytes())`; `t.as_str().split(..)` |
+| `str` | `b.len()`, `b.is_empty()` on `StrBuf(N)` | `b.as_str().len()` |
+| `sync` | `ch.is_empty()` on `Channel(T)` | `ch.len() == 0` |
+| `fs` | `fs.exists(path)` | `fs.stat(path).is_ok()` |
+| `time` | `d.as_micros()`, `d.as_secs_f64()` on `Duration` | `d.as_nanos() / 1000`; splitting `secs` by hand |
+| `math` | `sqrt`, `floor`, `ceil`, `round`, `trunc` (from `math.float`); `wrapping_abs(T, x)`, `saturating_abs(T, x)`; `clamp_to(T, x, lo, hi)` with run-time bounds | `math.float.sqrt`; `math.abs(T, x) ?? ..` |
+| `json` | `json.parse_default(alloc, text)` | `json.parse(alloc, text, json.ParseOptions.default())` |
+
+```charmi
+let seen = counts.get_or(&word, 0)
+if names.contains(&name) { return }
+let secs = elapsed.as_secs_f64()
+let (dir, file) = path.rsplit_once("/") ?? (".", path)
+let level = math.clamp_to(i32, wanted, min_level, max_level)
+```
