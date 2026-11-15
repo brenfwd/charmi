@@ -87,7 +87,8 @@ static: https = 443, has ftp = false, css is text/css
   not keys.
 - Iterate with `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()`.
 - `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error.
-  `static_map(&[..])` takes `K` and `V` from the entries (a string literal is `[]u8`, an integer literal `i32`).
+  `static_map(&[..])` takes `K` and `V` from the entries: a string literal is `[]u8`, an integer literal `i32` unless
+  suffixed (`80u16`); `static_map([]u8, u16, &[("http", 80)])` names them.
   It takes keys by value (`PORTS.get("https")`), since its entries are static data.
 
 Previous: [Allocators, Box and Shared](20-allocators.md) | [Index](README.md) | Next: [Interfaces and dyn](22-interfaces-and-dyn.md)
