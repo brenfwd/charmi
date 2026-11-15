@@ -201,7 +201,9 @@ steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded b
 6. **After landing:** `git -C ~/source/charmi merge --ff-only origin/master`; `tools/coord/publish_o2.sh`; master-ci
    result in `~/.cache/charmi-tmp/master-ci/latest` (`<sha> GREEN|RED ...`); check `CLAUDE.md` is still under 24,000
    bytes.
-7. **Cleanup** (standing approval): run `./x clean-wave [lanes...]` (`tools/coord/clean_wave.py`) or delete merged lane
+7. **Cleanup** (standing approval): run `./x worktrees --prune [--dry-run] [--unmerged-pushed]` (merged clean worktrees and their
+   branches; `./x worktrees` lists them; never `git worktree remove` by hand), `./x clean-wave [lanes...]`
+   (`tools/coord/clean_wave.py`, remote branches and WIP refs) or delete merged lane
    and `wip/<lane>` branches only after checking them with `git cherry origin/master B` (no `+` lines) or the ancestor
    test. Record names and tips in `~/.local/share/charmi-coord/deleted-branches-<date>.txt` first; list names explicitly
    in `git push origin --delete`; `git update-ref -d refs/wip/<lane>-head` / `-tree`; remove the worktrees. **Keep
