@@ -281,7 +281,7 @@ fn fds(env: &Env) usize {
 }
 
 fn maps(env: &Env) usize {
-    match env.fs().read_file("/proc/self/maps", heap.page()) {
+    match env.fs().read_file(heap.page(), "/proc/self/maps") {
         Ok(b) => {
             var n: usize = 0
             for c in b.as_slice() {

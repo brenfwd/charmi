@@ -169,7 +169,7 @@ fn run(env: &Env) !void {
             let len = (u32_at(all, pos) ?? break) as usize
             let rec = all.slice(pos +% 4, pos +% 4 +% len) ?? break
             pos = pos +% 4 +% len
-            match json.parse(a, rec, o) {
+            match json.parse_with(a, rec, o) {
                 Ok(doc) => {
                     let c = canon(&doc)
                     doc.deinit()
@@ -198,7 +198,7 @@ fn perf(a: mem.Allocator, text: []u8, reps: u64) void {
     var n: u64 = 0
     var keep = List(u8).init(a)
     while n < reps {
-        match json.parse(a, text, json.ParseOptions.default()) {
+        match json.parse(a, text) {
             Ok(doc) => {
                 if n +% 1 == reps {
                     let c = canon(&doc)
@@ -216,7 +216,7 @@ fn perf(a: mem.Allocator, text: []u8, reps: u64) void {
 
 // One line: the case's name and how the parse of `text` ended.
 fn report(o: &mut io.Stdout, a: mem.Allocator, name: []u8, text: []u8, opts: json.ParseOptions) io.IoError!void {
-    match json.parse(a, text, opts) {
+    match json.parse_with(a, text, opts) {
         Ok(doc) => {
             let n = doc.node_count()
             doc.deinit()

@@ -58,7 +58,7 @@ fn run(env: &Env) AppError!void {
     out.println("{}", lw.bytes())?
 
     // Parse a document and read it by reference.
-    let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
+    let doc = json.parse(alloc, lw.bytes())?
     defer doc.deinit()
     let port = doc.root().get("port")?  // `None` becomes `AppError.Missing`
     out.println("port: {}", port.as_u64() ?? 0)?

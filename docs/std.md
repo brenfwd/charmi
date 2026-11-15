@@ -331,8 +331,8 @@ perfect hash); Charmi's is ordinary comptime code in std, any `Map` key type.
 `is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, compares
 header names and keywords with `eq_ignore_case(a, b)`, and reads a digit with
 `to_digit(c) ?u8`; bytes of 0x80 and above are in no class, so
-UTF-8 passes through.  `std.str.parse` has the `u32` code-point forms
-(`is_ascii_digit`, ..); trimming is `Str.trim` in `std.str`.
+UTF-8 passes through.  It is the only ASCII family (no `u32` forms in `std.str.parse`); trimming is
+`Str.trim` in `std.str`.
 
 ```charmi
 import std.ascii
@@ -884,7 +884,7 @@ in a read-only `pub alloc` field; every failure is a value.
 ```
 import std.json
 
-let doc = json.parse(alloc, text, json.ParseOptions.default())?   // ParseError!Document
+let doc = json.parse(alloc, text)?   // ParseError!Document
 errdefer doc.deinit()
 let name = doc.root().get("name") ?? return Err(error.NoName)      // ?JsonRef, borrows doc
 let n = (doc.root().get("count") ?? return Err(error.NoCount)).as_u64() ?? 0
@@ -930,7 +930,7 @@ doc.deinit()                                                       // after the 
   var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
   json.encode(&s, &mut w)?            // {"enforcesSecureChat":false}
   w.finish()?
-  let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
+  let doc = json.parse(alloc, lw.bytes())?
   let back = json.decode(Status, alloc, doc.root())   // a DecodeError!Status
   doc.deinit()
   lw.into_list().deinit()
@@ -1941,9 +1941,13 @@ Small conveniences for the cases every program meets (decision ergo-scan-2):
 | `str` | `b.len()`, `b.is_empty()` on `StrBuf(N)` | `b.as_str().len()` |
 | `sync` | `ch.is_empty()` on `Channel(T)` | `ch.len() == 0` |
 | `fs` | `fs.exists(path)` | `fs.stat(path).is_ok()` |
-| `time` | `d.as_micros()`, `d.as_secs_f64()` on `Duration` | `d.as_nanos() / 1000`; splitting `secs` by hand |
+| `time` | `d.as_secs()`, `d.as_millis()`, `d.as_micros()` (`u64`, saturating), `d.as_secs_f64()` on `Duration` | `d.secs()`; `d.as_millis().truncate(u64)`; splitting `secs` by hand |
+| `str` | `s.split_str(", ")`, `s.replace(alloc, a, b)`, `s.to_ascii_lower(alloc)`, `s.to_ascii_upper(alloc)` on `Str` (`String` forwarders take no allocator) | a `find` loop; a byte loop with `ascii.to_lower` |
+| `str` | `String.push_char` returns `CharError!void`; `push_bytes` and `from_utf8` return `TextError!..` | an inferred `!void` |
+| `fs` | `fs.read_file(alloc, path)` (allocator first), `fs.read_dir(path)` | `read_file(path, alloc)`; `Dir.open(fs, path)` |
+| `process` | `env.spawner().status(alloc, &cmd)` | `spawn` then `wait` |
 | `math` | `sqrt`, `floor`, `ceil`, `round`, `trunc` (from `math.float`); `wrapping_abs(T, x)`, `saturating_abs(T, x)`; `clamp_to(T, x, lo, hi)` with run-time bounds | `math.float.sqrt`; `math.abs(T, x) ?? ..` |
-| `json` | `json.parse_default(alloc, text)` | `json.parse(alloc, text, json.ParseOptions.default())` |
+| `json` | `json.parse(alloc, text)` (options: `json.parse_with(alloc, text, opts)`) | `json.parse(alloc, text, json.ParseOptions.default())` |
 
 ```charmi
 let seen = counts.get_or(&word, 0)
