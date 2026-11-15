@@ -92,8 +92,10 @@ blocking() {
 # queue_waiting: the merge queue (./x queue) has lanes pending.  Between two of its gates (a batch landed, or a red
 # batch is waiting for its fix) no gate.sh is running, and a run that took the slots then held every lane up for a
 # whole full tier (2026-11-14: 20+ minutes at load 90).  So a run also yields to a queue that is not empty, unless
-# the newest verdict is more than MASTER_CI_MAX_YIELD seconds old: master is never left unchecked for longer.
-MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-7200}
+# the newest verdict is more than MASTER_CI_MAX_YIELD seconds old.  Every batch the queue lands has passed a full
+# gate already, so the limit is long: at 2 hours the run took the slots twice in one evening for ~30 minutes each
+# while 7-17 lanes waited (2026-11-15).
+MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-21600}
 queue_waiting() {
     pending=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}/pending
     [ -n "$(ls "$pending" 2>/dev/null)" ] || return 1
