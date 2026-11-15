@@ -245,6 +245,17 @@ pub const DistinctInfo = struct {
 const UnitAlias = struct {
     unit: TypeId,
     name: Text,
+    kind: AliasKind,
+}
+
+// What a `UnitAlias` records (decision si-unit-symbols for the last two).
+const AliasKind = enum {
+    /// `const Force = Kg * M / S^2` (`name` qualified, D-3111).
+    Named,
+    /// `f64 in m/s` as written in a module (`name` is `main.f64 in m/s`).
+    Written,
+    /// The SI symbol `name` (`m`) of the base unit `unit` (`std.units.Meters`).
+    Symbol,
 }
 
 /// One factor of a unit of measure (D-3021): a base unit (an `.additive`
@@ -1714,8 +1725,30 @@ pub const Types = linear struct {
     pub fn name_unit(self: &mut Self, t: TypeId, name: []u8) Abort!void {
         if self.distinct_of(t).is_none() or self.is_base_unit(t) { return Ok() }
         let n = self.name(name)?
-        oom(self.unit_aliases.push(UnitAlias { unit: t, name: n }))?
+        oom(self.unit_aliases.push(UnitAlias { unit: t, name: n, kind: AliasKind.Named }))?
         oom(self.nominal_names.push(n))
+    }
+
+    /// `f64 in m/s` written in module M (`name` is `M.f64 in m/s`): diagnostics
+    /// about M print the unit `t` as written, a base unit too (decision
+    /// si-unit-symbols).  The first spelling of `t` in M is kept.
+    pub fn name_unit_written(self: &mut Self, t: TypeId, name: []u8) Abort!void {
+        if self.distinct_of(t).is_none() { return Ok() }
+        if self.written_in(t, module_of(name)).is_some() { return Ok() }
+        let n = self.name(name)?
+        oom(self.unit_aliases.push(UnitAlias { unit: t, name: n, kind: AliasKind.Written }))
+    }
+
+    // The spelling of the unit `t` written with SI symbols in module `view`.
+    fn written_in(self: &Self, t: TypeId, view: []u8) ?Text {
+        for a in self.unit_aliases.as_slice() {
+            if a.kind == AliasKind.Written and
+                a.unit == t and
+                module_of(self.text(a.name)) == view {
+                return Some(a.name)
+            }
+        }
+        None
     }
 
     // A unit with no factor but itself: `Seconds`, `Millis`.
@@ -1731,17 +1764,73 @@ pub const Types = linear struct {
     /// unambiguous (`short_name`).
     fn write_unit_in(self: &Self, t: TypeId, view: []u8, out: &mut List(u8)) Abort!void {
         let d = self.distinct_of(t) ?? return Err(Abort.Internal)
-        if self.is_base_unit(t) { return self.short_name(d.name, view, out) }
         let fs = self.unit_factors(t)
-        if self.alias_in(t, fs, view) is Some(a) { return self.short_name(a, view, out) }
-        self.write_unit_view(fs, Some(view), out)
+        let alias: ?Text = if self.is_base_unit(t) { None } else { self.alias_in(t, fs, view) }
+        // A `const` alias in `view` first, then `f64 in m/s` as written in `view`.
+        if alias is Some(a) and module_of(self.text(a)) == view {
+            return self.short_name(a, view, out)
+        }
+        if self.written_in(t, view) is Some(w) {
+            return oom(out.extend_from_slice(last_segment(self.text(w))))
+        }
+        // A module that writes SI symbols reads every unit they spell in them.
+        let own = [UnitPow { unit: t, pow: 1 }]
+        let factors = if fs.len == 0 { own[..] } else { fs }
+        if self.writes_si(view) and self.has_symbols(factors) {
+            self.write_number_name(d.base, out)?
+            oom(out.extend_from_slice(" in "))?
+            return self.write_unit_view(factors, Some(view), true, out)
+        }
+        if self.is_base_unit(t) { return self.short_name(d.name, view, out) }
+        if alias is Some(a) { return self.short_name(a, view, out) }
+        self.write_unit_view(fs, Some(view), false, out)
+    }
+
+    // `f64`, `i64`: the base of a unit, a built-in number type.
+    fn write_number_name(self: &Self, t: TypeId, out: &mut List(u8)) Abort!void {
+        match k(self, t) {
+            Ty.Int(i) => put(out, at(INT_NAMES.get(i as usize))),
+            Ty.Float(b) => put(out, if b == 32 { "f32" } else { "f64" }),
+            _ => Err(Abort.Internal),
+        }
+    }
+
+    /// `sym` (`m`) is the SI symbol of the base unit `t` (`std.units.Meters`):
+    /// a module that writes `f64 in ..` prints `t` with it.
+    pub fn note_unit_symbol(self: &mut Self, t: TypeId, sym: []u8) Abort!void {
+        if self.symbol_of(t).is_some() { return Ok() }
+        let n = self.name(sym)?
+        oom(self.unit_aliases.push(UnitAlias { unit: t, name: n, kind: AliasKind.Symbol }))
+    }
+
+    /// The SI symbol of the base unit `t`, once `f64 in ..` named it.
+    pub fn symbol_of(self: &Self, t: TypeId) ?Text {
+        for a in self.unit_aliases.as_slice() {
+            if a.kind == AliasKind.Symbol and a.unit == t { return Some(a.name) }
+        }
+        None
+    }
+
+    // Whether module `view` writes a unit with SI symbols.
+    fn writes_si(self: &Self, view: []u8) bool {
+        for a in self.unit_aliases.as_slice() {
+            if a.kind == AliasKind.Written and module_of(self.text(a.name)) == view { return true }
+        }
+        false
+    }
+
+    fn has_symbols(self: &Self, fs: []UnitPow) bool {
+        for f in fs {
+            if self.symbol_of(f.unit).is_none() { return false }
+        }
+        true
     }
 
     // The alias of the derived unit `t` (factors `fs`) that `write_unit_in` prints.
     fn alias_in(self: &Self, t: TypeId, fs: []UnitPow, view: []u8) ?Text {
         var beside_units: ?Text = None
         for a in self.unit_aliases.as_slice() {
-            if a.unit != t { continue }
+            if a.unit != t or a.kind != AliasKind.Named { continue }
             let m = module_of(self.text(a.name))
             if m == view { return Some(a.name) }
             if beside_units.is_none() and self.declares_factor(fs, m) {
@@ -1780,22 +1869,29 @@ pub const Types = linear struct {
     /// `fs` as a unit in the diagnostics' spelling (D-3022): `Meters/Seconds^2`,
     /// `Kilograms*Meters/Seconds^2`, `Meters/(Kilograms*Seconds)`, `1/Seconds`.
     fn write_unit(self: &Self, fs: []UnitPow, out: &mut List(u8)) Abort!void {
-        self.write_unit_view(fs, None, out)
+        self.write_unit_view(fs, None, false, out)
     }
 
-    // `write_unit`, each factor named as `short_name` gives it in `view`.
-    fn write_unit_view(self: &Self, fs: []UnitPow, view: ?[]u8, out: &mut List(u8)) Abort!void {
+    // `write_unit`, each factor named as `short_name` gives it in `view`, or by
+    // its SI symbol when `si` (`m/s^2`).
+    fn write_unit_view(
+        self: &Self,
+        fs: []UnitPow,
+        view: ?[]u8,
+        si: bool,
+        out: &mut List(u8),
+    ) Abort!void {
         var ups: usize = 0
         var downs: usize = 0
         for f in fs {
             if f.pow > 0 { ups +%= 1 } else { downs +%= 1 }
         }
         if ups == 0 { oom(out.push(49))? }  // "1/Seconds"
-        self.write_factors(fs, true, view, out)?
+        self.write_factors(fs, true, view, si, out)?
         if downs == 0 { return Ok() }
         oom(out.push(47))?  // `/`
         if downs > 1 { oom(out.push(40))? }
-        self.write_factors(fs, false, view, out)?
+        self.write_factors(fs, false, view, si, out)?
         if downs > 1 { oom(out.push(41))? }
         Ok()
     }
@@ -1807,6 +1903,7 @@ pub const Types = linear struct {
         fs: []UnitPow,
         up: bool,
         view: ?[]u8,
+        si: bool,
         out: &mut List(u8),
     ) Abort!void {
         var first = true
@@ -1815,9 +1912,14 @@ pub const Types = linear struct {
             if not first { oom(out.push(42))? }  // `*`
             first = false
             let d = self.distinct_of(f.unit) ?? return Err(Abort.Internal)
-            match view {
-                Some(v) => self.short_name(d.name, v, out)?,
-                None => oom(out.extend_from_slice(self.text(d.name)))?,
+            let sym = if si { self.symbol_of(f.unit) } else { None }
+            if sym is Some(x) {
+                oom(out.extend_from_slice(self.text(x)))?
+            } else {
+                match view {
+                    Some(v) => self.short_name(d.name, v, out)?,
+                    None => oom(out.extend_from_slice(self.text(d.name)))?,
+                }
             }
             let p = f.pow as i64
             let mag: u64 = if p < 0 { (0 - p) as u64 } else { p as u64 }
@@ -3387,6 +3489,16 @@ pub fn write_type_in(ts: &Types, t: TypeId, view: []u8, out: &mut List(u8)) Abor
     r
 }
 
+// The unit of a type spelled `f64 in m/s`: `m/s`.
+fn unit_after_in(q: []u8) ?[]u8 {
+    var i: usize = 0
+    while i < q.len {
+        if q.slice(i, i +% 4) is Some(w) and w == " in " { return q.slice(i +% 4, q.len) }
+        i +%= 1
+    }
+    None
+}
+
 // The module path of the qualified name `q`: `std.units` of
 // `std.units.Seconds`, "" for a name without one.
 fn module_of(q: []u8) []u8 {
@@ -3420,9 +3532,12 @@ pub fn write_unit_name(ts: &Types, t: TypeId, view: []u8, out: &mut List(u8)) Ab
     var full = List(u8).init(ts.alloc)
     defer full.deinit()
     write_type_in(ts, t, view, &mut full)?
+    // `f64 in m/s` (decision si-unit-symbols): the unit is `m/s`.
+    var written = full.as_slice()
+    if unit_after_in(written) is Some(unit) { return oom(out.extend_from_slice(unit)) }
     // Where the identifier being copied starts: a `.` after it drops it.
     var segment = out.len()
-    for c in full.as_slice() {
+    for c in written {
         if c == b'.' {
             out.truncate(segment)
             continue

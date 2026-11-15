@@ -46,6 +46,10 @@ pub fn main(env: Env) !void {
     out.println("lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
     let kmh = Kilometers.from(90.0) / Hours.from(1.0)  // Kilometers/Hours
     out.println("90 km/h is {} m/s", kmh.to(Meters / Seconds))?  // factor by factor: 1000 / 3600
+    let g: f64 in m/s^2 = 9.81  // SI symbols: std.units' units, nothing to declare
+    let fall: f64 in s = 2.0
+    let drop: f64 in m = g * fall * fall / 2.0
+    out.println("falls {:?} in {:?}", drop, fall)?
     let t = Seconds.from(1.2346)
     if t.to_round(Millis) is Some(ms) { out.println("{} s is {} ms", t, ms)? }  // ?Millis: NaN has none
     let early = Micros.from(-1500)
@@ -64,6 +68,7 @@ distance 300.0 m, speed 5.0 m/s, ratio 1.0
 debug 5.0 Speed, unit Speed
 lap speed 200.0 m/s
 90 km/h is 25.0 m/s
+falls 19.62 m in 2.0 s
 1.2346 s is 1235 ms
 -1500 Micros: floor -2, round -2, ceil -1
 ```
@@ -74,8 +79,14 @@ lap speed 200.0 m/s
   the base: `back / d` is a plain `f64`. A wrong formula names both units and the factor between them: "expected
   `Meters/Seconds^2`, found `Meters/Seconds`", help "`Meters/Seconds` is `Meters/Seconds^2` times `Seconds`: check
   the formula". Messages print a product by its factors, in the order the units are declared, not by an alias
-  (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types: no new syntax
-  beyond `*` and `/` in a type.
+  (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types (and `f64 in m/s`
+  below is F#'s spelling without declaring `m` and `s`).
+- `f64 in m/s^2` spells a unit with SI symbols: `m`, `s`, `kg`, `N`, `Hz`, `km`, `ms`, ... name the units of
+  `std.units`, with no declaration or import, and the symbols exist only after `in` (a variable `m` is
+  untouched). Before: `const Meters = distinct(.additive) f64`, `const Seconds = ...`, `const Accel = Meters /
+  (Seconds * Seconds)`, then `let g: Accel`; after: `let g: f64 in m/s^2`. It is the same type as
+  `std.units.Meters / (std.units.Seconds * std.units.Seconds)`, and this file's messages and `{:?}` print it as
+  written (`19.62 m`). `i64 in ms` is whole milliseconds; `f64 in kg*m/s^2` and `f64 in N` are one type.
 - `.scale = Seconds / 1000` declares a unit as a multiple of another, and `x.to(U)` converts: `lap.to(Seconds)`
   turns `i64` milliseconds into `f64` seconds, and `(km / h).to(Meters / Seconds)` converts factor by factor. A
   conversion that could lose something (a float unit into an integer one, `Micros` into `Millis`) does not compile;
