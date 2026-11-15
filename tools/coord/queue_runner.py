@@ -35,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 import merge_queue
 
-BATCH = {"smoke": 8, "full": 4, "seed": 1}  # lanes per batch, by the gate their changes need
+BATCH = {"smoke": 12, "full": 10, "seed": 1}  # lanes per batch, by the gate their changes need
 # A seed refresh is cut on one commit: it is gated alone, on the master it lands on, and after the other pending
 # lanes (so that the next seed carries them), unless it has waited SEED_MAX_WAIT seconds.
 SEED_PATHS = ("bootstrap/charmc.wasm.gz", "bootstrap/charmc.wasm.txt", "bootstrap/chain.txt")
