@@ -6,7 +6,9 @@ completion inside `@A(` offers `A`'s fields, and after `.` the variants of the
 field's enum type.  Dotted names (`@json.field(..)`, D-1760): each part is a
 reference (the module, then its struct type), and completion works inside
 `@json.field(` and after `@json.`.  Annotations on enum variants (D-3311): hover
-and completion as on a field."""
+and completion as on a field.  Annotation types (D-3016): hover on
+`@annotation` explains the marker, and completion after `@` offers the
+module's marked structs (not its other types)."""
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ PROGRAM = """\
 import std.meta.annotation
 
 /// The JSON key of a field.
+@annotation
 pub const json = struct { name: ?[]u8, skip: bool }
 
 const KEY: []u8 = "enforcesSecureChat"
@@ -26,6 +29,7 @@ const KEY: []u8 = "enforcesSecureChat"
 pub const Kind = enum { Varint, Fixed }
 
 /// How a field is encoded.
+@annotation
 pub const wire = struct { kind: Kind, max: ?u32 }
 
 @json(name = "status")
@@ -99,6 +103,18 @@ class AnnotationsTest(unittest.TestCase):
     def test_completion_in_variant_annotation(self):
         labels = self.completion_labels("@json(name = \"fast\")", len("@json("))
         self.assertEqual(labels[:2], ["name", "skip"])
+
+    def test_hover_on_annotation_marker(self):
+        h = hover_text(self.c.request("textDocument/hover", self.at("@annotation\npub const json", 0, 2)))
+        self.assertIn("marks a struct as an annotation type", h)
+
+    def test_completion_offers_annotation_types(self):
+        labels = self.completion_labels("@json(name = KEY)", 1)
+        self.assertIn("json", labels)
+        self.assertIn("wire", labels)
+        self.assertIn("annotation", labels)
+        self.assertNotIn("Status", labels)
+        self.assertNotIn("Mode", labels)
 
     def test_completion_of_positional_enum_argument(self):
         labels = self.completion_labels("@wire(.Varint", len("@wire(."))

@@ -9,7 +9,7 @@ import std.meta
 import std.meta.build.build_variant
 import std.str.fmt
 
-pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation is a plain struct
+@annotation pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation type is a marked struct
 
 const User = struct {
     @label(name = "user id") pub id: u32,
@@ -84,8 +84,9 @@ u16: 16 bits, max 65535; User has `admin`: true
 free
 ```
 
-- An annotation is a plain struct. `@label(name = "user id")` is checked like the literal
-  `label { name: "user id" }`; a left-out `?T` field is `None` and a `bool` is `false`.
+- An annotation type is a struct marked `@annotation`. `@label(name = "user id")` is checked like the literal
+  `label { name: "user id" }`; a left-out field takes its default (`?T` is `None`, `bool` is `false`). Writing or
+  reading an unmarked struct (`@User`, `f.annotation(User)`) is an error that asks you to mark it.
 - Read one with `f.annotation(label)` on a field row (`v.annotation(label)` on a variant row), or `annotation.of_field(T, "name", label)` from
   `std.meta.annotation`.
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
