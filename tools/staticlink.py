@@ -284,7 +284,8 @@ def is_zig_cc(cc: list[str]) -> bool:
     return len(cc) > 1 and os.path.basename(cc[0]) == "zig" and cc[1] == "cc"
 
 
-DRIVER_ONLY_FLAGS = ("-pthread", "-static", "-nostdlib", "-nostartfiles")
+DRIVER_ONLY_FLAGS = ("-pthread", "-static", "-static-pie", "-no-pie", "-rdynamic", "-nostdlib", "-nodefaultlibs",
+                     "-nostartfiles")
 
 
 def linker_args(args: list[str]) -> list[str]:
