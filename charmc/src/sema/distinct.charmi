@@ -340,13 +340,28 @@ fn is_base_unit(ck: &Checker, t: TypeId) bool {
 // The help when `src` is used as `target` and both are units (`op`: the
 // operator that combined them; None for a value used as a `target`).
 fn unit_help(ck: &mut Checker, src: TypeId, target: TypeId, op: ?Op) Abort!Text {
-    let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
-    let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
     if op is Some(o) {
         say(ck, "`")?
         say(ck, ast.op_text(o))?
         say(ck, "` needs one unit on both sides; ")?
     }
+    match ck.ts.unit_ratio(src, target)? {
+        types.UnitRatio.Same(r) => {
+            say_same_quantity(ck, src, target, r, op.is_some())?
+            return take(ck)
+        },
+        types.UnitRatio.TooLarge => {
+            say_too_large(ck, src, target)?
+            return take(ck)
+        },
+        types.UnitRatio.Unrelated => {},
+    }
+    if is_base_unit(ck, src) and is_base_unit(ck, target) {
+        say_unrelated(ck, src, target, true)?
+        return take(ck)
+    }
+    let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
+    let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
     if sb != tb {
         say(ck, "`")?
         say_ty(ck, src)?
@@ -357,12 +372,6 @@ fn unit_help(ck: &mut Checker, src: TypeId, target: TypeId, op: ?Op) Abort!Text 
         say(ck, "` over `")?
         say_ty(ck, tb)?
         say(ck, "`")?
-    } else if is_base_unit(ck, src) and is_base_unit(ck, target) {
-        say(ck, "`")?
-        say_ty(ck, src)?
-        say(ck, "` and `")?
-        say_ty(ck, target)?
-        say(ck, "` are different units: check the formula")?
     } else if ck.ts.unit_product(tb, src, target, true)? is Some(q) {
         // Say by which unit they differ (D-3022).
         say(ck, "`")?
@@ -373,21 +382,121 @@ fn unit_help(ck: &mut Checker, src: TypeId, target: TypeId, op: ?Op) Abort!Text 
         say_ty(ck, q)?
         say(ck, "`: check the formula (a `*` meant as `/`, a missing factor?)")?
     }
-    if ck.ts.unit_ratio(src, target)?.is_some() {
-        // One quantity in two scales (D-3110).
-        say(ck, "; convert it: `x.to(")?
-        say_ty(ck, target)?
-        say(ck, ")` (decisions D-3110)")?
-    } else if sb != tb or (is_base_unit(ck, src) and is_base_unit(ck, target)) {
-        say(ck, "; if one is a multiple of the other, declare it with `.scale = ")?
-        say_ty(ck, target)?
-        say(ck, " / k` and convert with `x.to(")?
-        say_ty(ck, target)?
-        say(ck, ")` (decisions D-3110)")?
-    } else {
-        say(ck, " (decisions D-3022)")?
-    }
+    say(ck, " (decisions D-3022)")?
     take(ck)
+}
+
+// The help for one quantity at two scales (D-3110): the `.to` that is
+// exact, on the `src` side or (`either_side`: the operands of an operator)
+// the `target` side, else the explicit lossy line.
+fn say_same_quantity(
+    ck: &mut Checker,
+    src: TypeId,
+    target: TypeId,
+    r: types.Ratio,
+    either_side: bool,
+) Abort!void {
+    say(ck, "same quantity at another scale: ")?
+    if to_is_exact(ck, src, target, r) {
+        if either_side { say_side(ck, src)? }
+        say_to(ck, target)?
+    } else if either_side and to_is_exact(ck, target, src, types.ratio_inv(r)) {
+        say_side(ck, target)?
+        say_to(ck, src)?
+    } else {
+        say(ck, "`")?
+        say_ty(ck, src)?
+        say(ck, "` to `")?
+        say_ty(ck, target)?
+        say(ck, "` ")?
+        say_loss(ck, src, target, r)?
+        say(ck, ", so say how: ")?
+        say_explicit(ck, src, target, r)?
+    }
+    say(ck, " (decisions D-3110)")
+}
+
+// "convert the `Millis` side: "
+fn say_side(ck: &mut Checker, t: TypeId) Abort!void {
+    say(ck, "convert the `")?
+    say_ty(ck, t)?
+    say(ck, "` side: ")
+}
+
+// "`x.to(Seconds)`"
+fn say_to(ck: &mut Checker, t: TypeId) Abort!void {
+    say(ck, "`x.to(")?
+    say_ty(ck, t)?
+    say(ck, ")`")
+}
+
+// `src` and `target` are scales of one quantity whose ratio passes
+// MAX_RATIO_PART (D-3110).
+fn say_too_large(ck: &mut Checker, src: TypeId, target: TypeId) Abort!void {
+    say(ck, "the scale between `")?
+    say_ty(ck, src)?
+    say(ck, "` and `")?
+    say_ty(ck, target)?
+    say(ck, "` is too large to convert (a part passes 2^100): declare the units nearer each other (decisions D-3110)")
+}
+
+// The unscaled unit the base unit `t` is a multiple of (`Micros` to
+// `Seconds`), or `t` itself.
+fn scale_root(ck: &Checker, t: TypeId) TypeId {
+    var cur = t
+    var steps: u32 = 0
+    while steps < 64 and ck.ts.unit_scale(cur) is Some(s) and is_base_unit(ck, s.of) {
+        cur = s.of
+        steps += 1
+    }
+    cur
+}
+
+// Two base units that measure different things (D-3110): with a scale the
+// compiler knows what each measures and says so; two unscaled units may
+// still be one quantity, so say how to declare the scale (and, `convert`,
+// how to convert then).
+fn say_unrelated(ck: &mut Checker, src: TypeId, target: TypeId, convert: bool) Abort!void {
+    let sr = scale_root(ck, src)
+    let tr = scale_root(ck, target)
+    if sr == src and tr == target {
+        say(ck, "`")?
+        say_ty(ck, src)?
+        say(ck, "` and `")?
+        say_ty(ck, target)?
+        say(ck, "` are different units: check which unit you meant; if one is a multiple of the other, declare it, `.scale = ")?
+        say_ty(ck, target)?
+        say(ck, " / 1000`")?
+        if convert {
+            say(ck, ", and convert with ")?
+            say_to(ck, target)?
+        }
+        return say(ck, " (decisions D-3110)")
+    }
+    // The scaled one first: "`Millis` is a multiple of `Seconds`, `Meters` is not".
+    let (a, ar, b, br) = if sr != src { (src, sr, target, tr) } else { (target, tr, src, sr) }
+    say_multiple(ck, a, ar)?
+    if br != b {
+        say(ck, " and `")?
+        say_ty(ck, b)?
+        say(ck, "` of `")?
+        say_ty(ck, br)?
+        say(ck, "`")?
+    } else {
+        say(ck, ", `")?
+        say_ty(ck, b)?
+        say(ck, "` is not")?
+    }
+    say(ck, ": check which unit you meant (decisions D-3110)")
+}
+
+// "`Millis` is a multiple of `Seconds`"
+fn say_multiple(ck: &mut Checker, t: TypeId, root: TypeId) Abort!void {
+    say(ck, "`")?
+    say_ty(ck, t)?
+    say(ck, "` is a multiple of `")?
+    say_ty(ck, root)?
+    say(ck, "`")
 }
 
 // How to turn a value of `src` into `target` (one of them distinct); `op`:
@@ -729,26 +838,34 @@ fn check_to(
         None => return to_not_unit(ck, target, asp),
     }
     let ratio = match ck.ts.unit_ratio(st, target)? {
-        Some(r) => r,
-        None => return to_other_quantity(ck, st, target, c.span),
+        types.UnitRatio.Same(r) => r,
+        types.UnitRatio.Unrelated => return to_other_quantity(ck, st, target, c.span),
+        types.UnitRatio.TooLarge => return to_too_large(ck, st, target, c.span),
     }
+    if not to_is_exact(ck, st, target, ratio) { return to_lossy(ck, st, target, ratio, c.span) }
     let sb = d.base
     let tb = td.base
     let v0 = coerce.use_value(ck, bc, cur)?
     var v = convert(ck, sb, c.span, v0)?
+    if sb != tb { v = ck.hir.add_expr(tb, c.span, HExprKind.Cast(hir.HCast { expr: v }))? }
     if types.is_float(&ck.ts, tb) {
-        if sb != tb { v = ck.hir.add_expr(tb, c.span, HExprKind.Cast(hir.HCast { expr: v }))? }
         v = scale_by(ck, bc, Op.Mul, v, tb, ratio.num, c.span)?
         v = scale_by(ck, bc, Op.Div, v, tb, ratio.den, c.span)?
         return as_unit(ck, target, c.span, v)
     }
-    if types.is_float(&ck.ts, sb) or ratio.den != 1 or not int_widens(ck, sb, tb) {
-        return to_lossy(ck, st, target, ratio, c.span)
-    }
-    if sb != tb { v = ck.hir.add_expr(tb, c.span, HExprKind.Cast(hir.HCast { expr: v }))? }
     // An integer up-scale is the base's `*`: proven not to overflow (D-113).
     v = scale_by(ck, bc, Op.Mul, v, tb, ratio.num, c.span)?
     as_unit(ck, target, c.span, v)
+}
+
+// True when `x.to(target)` from the unit `src` keeps every value exactly
+// (D-3110): into a float unit, or an integer up-scale into an integer base
+// that holds every value of `src`'s.
+fn to_is_exact(ck: &Checker, src: TypeId, target: TypeId, r: types.Ratio) bool {
+    let sb = match ck.ts.distinct_of(src) { Some(d) => d.base, None => return false }
+    let tb = match ck.ts.distinct_of(target) { Some(d) => d.base, None => return false }
+    if types.is_float(&ck.ts, tb) { return true }
+    not types.is_float(&ck.ts, sb) and r.den == 1 and int_widens(ck, sb, tb)
 }
 
 // `v op k` over the base `t` (a float or integer literal `k`), or `v` when
@@ -803,14 +920,28 @@ fn to_other_quantity(ck: &mut Checker, src: TypeId, target: TypeId, sp: Span) Ab
     say(ck, "`: they measure different things")?
     let m = take(ck)?
     let lb = label(ck, "no conversion")?
-    say(
-        ck,
-        "`.to` converts between scales of one quantity; declare one as a multiple of the other, `distinct(.additive, .scale = ",
-    )?
-    say_ty(ck, target)?
-    say(ck, " / 1000) ..` (decisions D-3110)")?
+    if is_base_unit(ck, src) and is_base_unit(ck, target) {
+        say_unrelated(ck, src, target, false)?
+    } else {
+        say(ck, "`.to` converts between scales of one quantity: check the formula (decisions D-3110)")?
+    }
     let help = take(ck)?
     error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))?
+    expr.err_expr(ck, sp)
+}
+
+// T015: `.to` between scales whose ratio passes MAX_RATIO_PART.
+fn to_too_large(ck: &mut Checker, src: TypeId, target: TypeId, sp: Span) Abort!ExprId {
+    say(ck, "`")?
+    say_ty(ck, src)?
+    say(ck, "` to `")?
+    say_ty(ck, target)?
+    say(ck, "`: scale too large")?
+    let m = take(ck)?
+    let lb = label(ck, "scale too large")?
+    say_too_large(ck, src, target)?
+    let help = take(ck)?
+    error_at(ck, "T015", m, sp, lb, &[], &[], Some(help))?
     expr.err_expr(ck, sp)
 }
 
@@ -823,36 +954,103 @@ fn to_lossy(
     ratio: types.Ratio,
     sp: Span,
 ) Abort!ExprId {
-    let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
-    let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
     say(ck, "`")?
     say_ty(ck, src)?
     say(ck, "` to `")?
     say_ty(ck, target)?
     say(ck, "` ")?
+    say_loss(ck, src, target, ratio)?
+    let m = take(ck)?
+    let lb = label(ck, "lossy conversion")?
+    say(ck, "say how on the base value: ")?
+    say_explicit(ck, src, target, ratio)?
+    say(ck, ", or convert to a float unit (decisions D-3110)")?
+    let help = take(ck)?
+    error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))?
+    expr.err_expr(ck, sp)
+}
+
+// Why `x.to(target)` is not exact: "would round: `Millis` is over `i64`",
+// "would drop a remainder", "may not fit: `i32` does not hold every `i64`".
+fn say_loss(ck: &mut Checker, src: TypeId, target: TypeId, r: types.Ratio) Abort!void {
+    let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
+    let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
     if types.is_float(&ck.ts, sb) {
         say(ck, "would round: `")?
         say_ty(ck, target)?
         say(ck, "` is over `")?
         say_ty(ck, tb)?
-        say(ck, "`")?
-    } else if ratio.den != 1 {
-        say(ck, "would drop a remainder")?
+        say(ck, "`")
+    } else if r.den != 1 {
+        say(ck, "would drop a remainder")
     } else {
         say(ck, "may not fit: `")?
         say_ty(ck, tb)?
         say(ck, "` does not hold every `")?
         say_ty(ck, sb)?
-        say(ck, "`")?
+        say(ck, "`")
     }
-    let m = take(ck)?
-    let lb = label(ck, "lossy conversion")?
-    say(ck, "convert to a float unit, or say how to round on the base value: `")?
+}
+
+// The working line for a lossy `x.to(target)` (D-3110), e.g.
+// `Millis.from(i64.try_from(float.round(x.raw() * 1000.0))?)` (with
+// `import std.math.float`), `Millis.from(x.raw() / 1000)`,
+// `Small.from(i32.try_from(x.raw())?)`.
+fn say_explicit(ck: &mut Checker, src: TypeId, target: TypeId, r: types.Ratio) Abort!void {
+    let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
+    let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
+    let float_src = types.is_float(&ck.ts, sb)
+    let fallible = float_src or sb != tb
+    say(ck, "`")?
     say_ty(ck, target)?
     say(ck, ".from(")?
-    say_ty(ck, tb)?
-    say(ck, ".try_from(..)?)` (decisions D-3110)")?
-    let help = take(ck)?
-    error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))?
-    expr.err_expr(ck, sp)
+    if fallible {
+        say_ty(ck, tb)?
+        say(ck, ".try_from(")?
+    }
+    if float_src {
+        let is_f32 = match ck.ts.kind(sb) { types.Ty.Float(bits) => bits == 32, _ => false }
+        say(ck, if is_f32 { "float.round_f32(x.raw()" } else { "float.round(x.raw()" })?
+        if r.num != 1 {
+            say(ck, " * ")?
+            say_u128(ck, r.num)?
+            say(ck, ".0")?
+        }
+        if r.den != 1 {
+            say(ck, " / ")?
+            say_u128(ck, r.den)?
+            say(ck, ".0")?
+        }
+        say(ck, ")")?
+    } else {
+        say(ck, "x.raw()")?
+        if r.num != 1 {
+            say(ck, ".checked_mul(")?
+            say_u128(ck, r.num)?
+            say(ck, ")?")?
+        }
+        if r.den != 1 {
+            say(ck, " / ")?
+            say_u128(ck, r.den)?
+        }
+    }
+    if fallible { say(ck, ")?")? }
+    say(ck, ")`")?
+    if float_src { say(ck, " (`float` is `std.math.float`)")? }
+    Ok()
+}
+
+// `n` in decimal (a ratio part: at most MAX_RATIO_PART, past u64).
+fn say_u128(ck: &mut Checker, n: u128) Abort!void {
+    let chunk: u128 = 10000000000000000000  // 10^19, the largest power of ten in a u64
+    let hi = n / chunk
+    let lo = n % chunk
+    if hi == 0 { return state.say_u64(ck, lo.truncate(u64)) }
+    state.say_u64(ck, hi.truncate(u64))?
+    var pad = chunk / 10
+    while pad > lo and pad > 1 {
+        say(ck, "0")?
+        pad = pad / 10
+    }
+    state.say_u64(ck, lo.truncate(u64))
 }
