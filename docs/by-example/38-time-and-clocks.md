@@ -15,20 +15,20 @@ pub fn main(env: Env) !void {
 
     // Durations are exact (seconds and nanoseconds), and their arithmetic is checked.
     let d = Duration.from_millis(1500)
-    io.println(&mut out, "{} s + {} ns", d.secs(), d.subsec_nanos())?
+    out.println("{} s + {} ns", d.secs(), d.subsec_nanos())?
     let sum = d.checked_add(Duration.from_secs(2)) ?? Duration.ZERO
-    io.println(&mut out, "sum: {} ms", sum.as_millis())?
+    out.println("sum: {} ms", sum.as_millis())?
     let one = Duration.from_secs(1)
     let two = Duration.from_secs(2)
-    io.println(&mut out, "checked 1s - 2s is None: {}", one.checked_sub(two).is_none())?
-    io.println(&mut out, "saturating 1s - 2s is zero: {}", one.saturating_sub(two).is_zero())?
+    out.println("checked 1s - 2s is None: {}", one.checked_sub(two).is_none())?
+    out.println("saturating 1s - 2s is zero: {}", one.saturating_sub(two).is_zero())?
 
     // The real clock is a capability, like `env.stdout()`: it reads the time, so a test cannot predict it.
     let real = env.clock()
     let t0 = real.now()
     let t1 = real.now()
-    io.println(&mut out, "monotonic: {}", t1.since(t0).is_some())?  // `since` is None if time ran backwards
-    io.println(&mut out, "wall clock is after 1970: {}", real.wall().since_epoch().is_some())?
+    out.println("monotonic: {}", t1.since(t0).is_some())?  // `since` is None if time ran backwards
+    out.println("wall clock is after 1970: {}", real.wall().since_epoch().is_some())?
 
     // A manual clock only moves when told to, so code that sleeps or measures is deterministic.
     let clock = time.manual_clock()
@@ -37,7 +37,7 @@ pub fn main(env: Env) !void {
     clock.sleep(Duration.from_millis(250))  // does not wait: it advances the clock by 250 ms
     clock.advance(Duration.from_secs(2))
     let since = clock.now().since(start) ?? Duration.ZERO
-    io.println(&mut out, "manual clock: {} ms later", since.as_millis())?
+    out.println("manual clock: {} ms later", since.as_millis())?
     Ok()
 }
 ```
