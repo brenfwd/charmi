@@ -12,6 +12,11 @@ from tests.lsp.test_features import hover_text
 PROGRAM = """\
 fn speed(d: f64 in m, t: f64 in s) f64 in m/s { d / t }
 
+@unit_symbol("nmi")
+const NauticalMiles = distinct(.additive) f64
+
+fn force(f: f64 in kN, x: f64 in nmi, t: i64 in µs) f64 in kN { f }
+
 pub fn main() i32 {
     let v = speed(3.0, 2.0)
     let a: f64 in m/s^2 = v / (f64 in s).from(1.0)
@@ -50,6 +55,27 @@ class UnitsSiTest(unittest.TestCase):
     def test_hover_prints_the_unit_as_written(self):
         self.assertIn("let v: f64 in m/s", self.hover("v = speed"))
         self.assertIn("let a: f64 in m/s^2", self.hover("a: f64"))
+
+    def test_hover_on_a_symbol(self):
+        m = self.hover("in m,", len("in "))
+        self.assertIn("m: std.units.Meters", m)
+        k = self.hover("in kN,", len("in "))
+        self.assertIn("kN: std.units.Newtons * 1000", k)
+        self.assertIn("SI prefix `k` on `N`", k)
+        u = self.hover("in µs", len("in "))
+        self.assertIn("µs: std.units.Microseconds", u)
+        n = self.hover("in nmi", len("in "))
+        self.assertIn("const NauticalMiles = distinct(.additive) f64", n)
+        self.assertIn('@unit_symbol("nmi")', n)
+
+    def test_unit_values(self):
+        text = PROGRAM.replace("let _ = a", "let _ = force(2.0 in kN, 1.0 in nmi, 3 in µs)")
+        self.c.change(self.uri, 4, [{"text": text}])
+        r = self.c.request("textDocument/hover", self.c.pos(self.uri, *find(text, "2.0 in kN", 0, len("2.0 in "))))
+        self.c.change(self.uri, 5, [{"text": PROGRAM}])
+        self.assertIn("kN: std.units.Newtons * 1000", hover_text(r))
+        text = PROGRAM.replace("let _ = a", "let _ = 3.0 in k")
+        self.assertIn("km", self.labels_at(text, "3.0 in k", len("3.0 in k")))
 
     def test_completion_of_symbols_after_in(self):
         text = PROGRAM.replace("let _ = a", "let b: f64 in k")
