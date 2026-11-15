@@ -154,6 +154,55 @@ fn left_out_type(
     Ok((t, inf.at))
 }
 
+/// The interface a left-out `comptime S: Iface` must satisfy (None for `comptime T: type` and a closure bound).
+fn left_out_constraint(ck: &mut Checker, site: BoundSite, ty: ast.NodeId) Abort!?TypeId {
+    if site.earlier_failed { return Ok(None) }
+    let prev = state.enter(ck, site.module)
+    let r = comptime_param_type_in(ck, ty, site.owner, Some(site.scope))
+    state.leave(ck, prev)
+    Ok(r?.1)
+}
+
+/// Checks that the type `t` bound to the comptime parameter `pname` satisfies its constraint `c` (C005 at `at`, phase 4g,
+/// spec 3.5, D-195).  None when it does not; else the constraint the binding carries: `c`, so the instance sees the
+/// interface's members (D-196), except for a generic parameter type, which has them already.
+fn constraint_bind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    c: TypeId,
+    pname: []u8,
+    at: Span,
+    inferred: bool,
+) Abort!??TypeId {
+    var wb = List(u8).init(ck.alloc)
+    errdefer wb.deinit()
+    if inferred {
+        // the label is "<wb> must satisfy `Iface`"
+        put(&mut wb, "`")?
+        put(&mut wb, pname)?
+        put(&mut wb, "` is inferred from this argument, `")?
+        types.write_type(&ck.ts, t, &mut wb)?
+        put(&mut wb, "`, and")?
+    } else {
+        put(&mut wb, "the argument of `")?
+        put(&mut wb, pname)?
+        put(&mut wb, "`")?
+    }
+    let proved = constrained.narrow_proves(ck, bc, t, c)?
+    let sat = proved or interfaces.require_satisfies(ck, t, c, at, wb.as_slice())?
+    wb.deinit()
+    if not sat { return Ok(None) }
+    Ok(
+        Some(
+            match ck.ts.kind(t) {
+                Ty.Param(_) => None,
+                _ => Some(c),
+            },
+        ),
+    )
+}
+
 /// `t` (a closure's or a function's type) is callable as the bound `fn(P1, .., Pn) R`: the same parameter types and
 /// result (D-2690).
 fn meets_bound(ck: &Checker, t: TypeId, bound: TypeId) bool {
@@ -1352,6 +1401,19 @@ fn call_in(
                     i = i +% 1
                     continue
                 }
+                // `comptime S: Source` left out (lane infer-type-args): the inferred type must satisfy `Source`.
+                let lcons = left_out_constraint(ck, bound, p.ty)?
+                var bcons: ?TypeId = None
+                if lcons is Some(c) {
+                    match constraint_bind(ck, bc, cty, c, pname, at, true)? {
+                        Some(b) => { bcons = b },
+                        None => {
+                            ok = false
+                            i = i +% 1
+                            continue
+                        },
+                    }
+                }
                 let name = state.sym_text(ck, p.name)?
                 let cv = state.ConstValue {
                     kind: state.CV_TYPE,
@@ -1362,7 +1424,7 @@ fn call_in(
                     name: name,
                     cv: cv,
                     span: at,
-                    constraint: None
+                    constraint: bcons
                 })?
                 define_last(ck, pscope, binds)?
                 add_texts(ck, tx, nb, pname, Value.Type(cty), types.TYPE)?
@@ -1508,26 +1570,13 @@ fn call_in(
                 continue
             }
             if cons is Some(c) {
-                // The argument must satisfy the constraint: C005 at
-                // it, and no instance (phase 4g, spec 3.5, D-195).
-                var wb = List(u8).init(ck.alloc)
-                errdefer wb.deinit()
-                put(&mut wb, "the argument of `")?
-                put(&mut wb, pname)?
-                put(&mut wb, "`")?
-                let proved = constrained.narrow_proves(ck, bc, t, c)?
-                let sat = proved or interfaces.require_satisfies(ck, t, c, asp, wb.as_slice())?
-                wb.deinit()
-                if not sat {
-                    ok = false
-                    i = i +% 1
-                    continue
-                }
-                // In the instance the type has the interface's
-                // members (D-196).
-                match ck.ts.kind(t) {
-                    Ty.Param(_) => {},
-                    _ => { bcons = Some(c) },
+                match constraint_bind(ck, bc, t, c, pname, asp, false)? {
+                    Some(b) => { bcons = b },
+                    None => {
+                        ok = false
+                        i = i +% 1
+                        continue
+                    },
                 }
             }
             if types.contains_param(&ck.ts, t)? { opaque = true }
