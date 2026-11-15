@@ -6,7 +6,8 @@ tracked changes or untracked files other than under build/ and scratch/.  `--pru
 (and `git branch -d`s their branches), unlocks and removes merged locked `.claude/worktrees/agent-*` worktrees, with
 `--unmerged-pushed` also removes unmerged worktrees whose branch is pushed (keeping the branch), then runs
 `git worktree prune`.  It never touches a dirty worktree, the main checkout, the kept worktrees, or a worktree some
-process has as its cwd, and it never deletes remote branches.
+process has as its cwd, and it never deletes remote branches.  A merged worktree whose directory, .git file or
+index changed within `--fresh-hours` (default 6) is *fresh*, a just-created lane with no commits yet, and is kept.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ KEEP_NAMES = ("charmi-queue", "charmi-masterci", "charmi-o2")  # queue runner, m
 IGNORED_UNTRACKED = ("build/", "scratch/")
 AGENT_WORKTREE_MARK = os.sep + os.path.join(".claude", "worktrees", "agent-")
 PROTECTED_BRANCHES = {"master", "main", "green"}
+FRESH_HOURS = 6  # a merged worktree touched this recently is a just-created lane, not a finished one
 UNITS = ((86400, "d"), (3600, "h"), (60, "m"))
 
 
@@ -44,6 +46,7 @@ class Worktree:
         self.commit_time = 0
         self.missing = False  # the directory is gone (git worktree prune clears the entry)
         self.in_progress = ""  # a rebase, bisect, cherry-pick or merge under way
+        self.fresh = False  # merged only because it has no commits yet, and touched recently
 
     @property
     def dirty(self) -> int:
@@ -78,7 +81,7 @@ def untracked_is_ignorable(path: str) -> bool:
 def dirty_state(wt_path: str, ignore_untracked: bool = True) -> tuple[int, list[str]]:
     """(count of tracked changes, untracked files that count as dirty).  Untracked build/ and scratch/ files are
     ignored when `ignore_untracked` (else every untracked file counts)."""
-    p = git(wt_path, "status", "--porcelain", "--untracked-files=all")
+    p = git(wt_path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all")
     if p.returncode != 0:
         return 1, []
     tracked, untracked = 0, []
@@ -109,8 +112,22 @@ def operation_in_progress(wt_path: str) -> str:
     return next((m for m in IN_PROGRESS_MARKERS if os.path.exists(os.path.join(git_dir, m))), "")
 
 
-def collect(root: str, target: str = "origin/master", remote: str = "origin") -> list[Worktree]:
+def activity_time(wt_path: str) -> float:
+    """Newest mtime of the worktree directory, its .git file and its index (0 when none can be read)."""
+    git_dir = git(wt_path, "rev-parse", "--absolute-git-dir").stdout.strip()
+    stamps = []
+    for path in (wt_path, os.path.join(wt_path, ".git"), os.path.join(git_dir, "index")):
+        try:
+            stamps.append(os.stat(path).st_mtime)
+        except OSError:
+            continue
+    return max(stamps, default=0.0)
+
+
+def collect(root: str, target: str = "origin/master", remote: str = "origin", now: float | None = None,
+            fresh_hours: float = FRESH_HOURS) -> list[Worktree]:
     """Every worktree of the repository at `root` (the main checkout first) with its state filled in."""
+    now = time.time() if now is None else now
     target_sha = rev(root, target)
     wts = parse_worktree_list(git(root, "worktree", "list", "--porcelain").stdout)
     for wt in wts:
@@ -119,6 +136,7 @@ def collect(root: str, target: str = "origin/master", remote: str = "origin") ->
         if not wt.missing:
             wt.tracked_dirty, wt.other_untracked = dirty_state(wt.path)
             wt.in_progress = operation_in_progress(wt.path)
+            wt.fresh = wt.merged and now - activity_time(wt.path) < fresh_hours * 3600
         if wt.branch:
             remote_sha = rev(root, f"refs/remotes/{remote}/{wt.branch}")
             wt.pushed = "yes" if remote_sha and remote_sha == wt.head else "no"
@@ -161,9 +179,10 @@ def yes_no(flag: bool) -> str:
 
 
 def table(wts: list[Worktree], base: str, now: float) -> list[str]:
-    rows = [("PATH", "BRANCH", "MERGED", "DIRTY", "PUSHED", "LOCKED", "AGE")]
+    rows = [("PATH", "BRANCH", "MERGED", "FRESH", "DIRTY", "PUSHED", "LOCKED", "AGE")]
     for wt in wts:
-        rows.append((display_path(wt.path, base), wt.branch or "(detached)", yes_no(wt.merged), str(wt.dirty),
+        rows.append((display_path(wt.path, base), wt.branch or "(detached)", yes_no(wt.merged), "fresh" if wt.fresh else "-",
+                     str(wt.dirty),
                      wt.pushed, yes_no(wt.locked), age(now, wt.commit_time)))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(w) for cell, w in zip(r, widths)).rstrip() for r in rows]
@@ -214,6 +233,8 @@ def prune_decision(wt: Worktree, unmerged_pushed: bool) -> tuple[str, str]:
     if wt.other_untracked:
         shown = ", ".join(wt.other_untracked[:3])
         return "skip", f"untracked outside build/ and scratch/: {shown}"
+    if wt.fresh:
+        return "skip", "fresh: no commits yet and touched recently (--fresh-hours)"
     if wt.locked and not (wt.is_agent and wt.merged):
         return "skip", "locked"
     if wt.merged:
@@ -269,10 +290,12 @@ def main(argv: list[str]) -> int:
                     help="with --prune: also remove unmerged worktrees whose branch is pushed (the branch is kept)")
     ap.add_argument("--keep", nargs="+", action="extend", default=[], metavar="PATH",
                     help="with --prune: a worktree path or directory name never to remove")
+    ap.add_argument("--fresh-hours", type=float, default=FRESH_HOURS,
+                    help="with --prune: keep a merged worktree touched within this many hours (default: %(default)s)")
     args = ap.parse_args(argv)
     root = args.root or DEFAULT_ROOT
     now = time.time()
-    wts = collect(root, args.target)
+    wts = collect(root, args.target, now=now, fresh_hours=args.fresh_hours)
     if not args.prune:
         print("\n".join(table(wts, os.path.expanduser("~/source"), now)))
         return 0
