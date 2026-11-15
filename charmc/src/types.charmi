@@ -33,6 +33,7 @@ import std.collections.Map
 import std.collections.Set
 import std.hash.fxhash.FxHasher
 import std.heap
+import std.math
 import std.mem
 import std.mem.Allocator
 import std.str.fmt_u64
@@ -252,6 +253,58 @@ pub const UnitRun = struct {
 }
 
 const NO_FACTORS = UnitRun { start: 0, len: 0 }
+
+/// A positive rational number `num / den` in lowest terms: the factor a
+/// value is multiplied by when it converts between two units (D-3110).
+pub const Ratio = struct {
+    pub num: u128,
+    pub den: u128,
+}
+
+/// `.scale = of * num / den` (D-3110): one of the declaring unit is
+/// `num / den` of the unit `of`.
+pub const UnitScale = struct {
+    pub of: TypeId,
+    pub ratio: Ratio,
+}
+
+/// The largest numerator or denominator of a conversion ratio (D-3110); a
+/// chain of scales past it is reported rather than overflowing.
+pub const MAX_RATIO_PART: u128 = 1 << 100
+
+/// The most scaled units one conversion passes through (D-3110).
+const MAX_SCALE_STEPS: u32 = 4096
+
+/// `x * y` in lowest terms, None when a part passes MAX_RATIO_PART.
+pub fn ratio_mul(x: Ratio, y: Ratio) ?Ratio {
+    let g1 = math.gcd(u128, x.num, y.den)
+    let g2 = math.gcd(u128, y.num, x.den)
+    let a = x.num.checked_div(g1) ?? return None
+    let b = y.num.checked_div(g2) ?? return None
+    let c = x.den.checked_div(g2) ?? return None
+    let d = y.den.checked_div(g1) ?? return None
+    let num = a.checked_mul(b) ?? return None
+    let den = c.checked_mul(d) ?? return None
+    if num > MAX_RATIO_PART or den > MAX_RATIO_PART { return None }
+    Some(Ratio { num: num, den: den })
+}
+
+/// `1 / x`.
+pub fn ratio_inv(x: Ratio) Ratio { Ratio { num: x.den, den: x.num } }
+
+/// `x ^ pow` (pow may be negative), None past MAX_RATIO_PART.
+fn ratio_pow(x: Ratio, pow: i32) ?Ratio {
+    let b = if pow < 0 { ratio_inv(x) } else { x }
+    var acc = Ratio { num: 1, den: 1 }
+    if b.num == 1 and b.den == 1 { return Some(acc) }
+    let n: i64 = if pow < 0 { 0 - (pow as i64) } else { pow as i64 }
+    var i: i64 = 0
+    while i < n {
+        acc = ratio_mul(acc, b) ?? return None
+        i += 1
+    }
+    Some(acc)
+}
 
 /// The largest power of one factor of a unit (`Meters^MAX_UNIT_POW`); a
 /// product past it is reported (type consts can double a power each step).
@@ -864,6 +917,8 @@ pub const Types = linear struct {
     unit_pows: List(UnitPow),
     /// The derived units made by `unit_product`, searched to intern them.
     derived_units: List(TypeId),
+    /// The `.scale` of a base unit (D-3110), by type id.
+    unit_scales: Map(TypeId, UnitScale),
 
     /// An arena without the singletons: a placeholder that holds nothing
     /// (`sema.fnbody.run_comptime` lends the compile's arena out, D-1260).
@@ -893,6 +948,7 @@ pub const Types = linear struct {
             distincts: Map(TypeId, DistinctInfo).init(alloc),
             unit_pows: List(UnitPow).init(alloc),
             derived_units: List(TypeId).init(alloc),
+            unit_scales: Map(TypeId, UnitScale).init(alloc),
         }
     }
 
@@ -926,6 +982,7 @@ pub const Types = linear struct {
             distincts: Map(TypeId, DistinctInfo).init(alloc),
             unit_pows: List(UnitPow).init(alloc),
             derived_units: List(TypeId).init(alloc),
+            unit_scales: Map(TypeId, UnitScale).init(alloc),
         }
         errdefer ts.deinit()
         ts.add_singletons()?
@@ -958,6 +1015,7 @@ pub const Types = linear struct {
             distincts,
             unit_pows,
             derived_units,
+            unit_scales,
         } = self
         names.deinit()
         kinds.deinit()
@@ -981,6 +1039,7 @@ pub const Types = linear struct {
         distincts.deinit()
         unit_pows.deinit()
         derived_units.deinit()
+        unit_scales.deinit()
     }
 
     fn add_singletons(self: &mut Self) Abort!void {
@@ -1413,6 +1472,71 @@ pub const Types = linear struct {
 
     /// True when `t` is a unit of measure: a base unit or a derived one.
     pub fn is_unit(self: &Self, t: TypeId) bool { self.unit_factors(t).len > 0 }
+
+    /// Records `.scale = of * ratio` of the base unit `t` (D-3110).
+    pub fn set_unit_scale(self: &mut Self, t: TypeId, s: UnitScale) Abort!void {
+        match self.unit_scales.insert(t, s) {
+            Ok(_) => Ok(),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// The `.scale` of the base unit `t`, if it declared one.
+    pub fn unit_scale(self: &Self, t: TypeId) ?UnitScale {
+        if self.unit_scales.len() == 0 { return None }
+        match self.unit_scales.get(&t) {
+            Some(s) => Some(*s),
+            None => None,
+        }
+    }
+
+    // The unit `t` reduced to unscaled base units, into `fs` (sorted by type
+    // id) times `ratio`: each scaled base unit is replaced by the unit it is
+    // a multiple of, so `Kilometers/Hours` is `Meters/Seconds` times
+    // 1000/3600 (D-3110).  False when a power or a ratio part passes its
+    // limit, or a chain of scales is longer than MAX_SCALE_STEPS.
+    fn unit_canon(self: &Self, t: TypeId, fs: &mut List(UnitPow), ratio: &mut Ratio) Abort!bool {
+        var work = List(UnitPow).init(self.alloc)
+        defer work.deinit()
+        for f in self.unit_factors(t) { oom(work.push(f))? }
+        var steps: u32 = 0
+        while work.pop() is Some(f) {
+            match self.unit_scale(f.unit) {
+                Some(s) => {
+                    if steps >= MAX_SCALE_STEPS { return Ok(false) }
+                    steps += 1
+                    let step = ratio_pow(s.ratio, f.pow) ?? return Ok(false)
+                    *ratio = ratio_mul(*ratio, step) ?? return Ok(false)
+                    for g in self.unit_factors(s.of) {
+                        let p = i32.try_from((g.pow as i64) * (f.pow as i64)) ?? return Ok(false)
+                        if p > MAX_UNIT_POW or p < -MAX_UNIT_POW { return Ok(false) }
+                        oom(work.push(UnitPow { unit: g.unit, pow: p }))?
+                    }
+                },
+                None => {
+                    if not add_factor(fs, f.unit, f.pow)? { return Ok(false) }
+                },
+            }
+        }
+        Ok(true)
+    }
+
+    /// The factor a value in unit `from` is multiplied by to be in unit `to`
+    /// (D-3110): `Millis` to `Seconds` is 1/1000; None when the two units
+    /// measure different things (their unscaled factors differ) or a ratio
+    /// part passes MAX_RATIO_PART.
+    pub fn unit_ratio(self: &Self, from: TypeId, to: TypeId) Abort!?Ratio {
+        var fa = List(UnitPow).init(self.alloc)
+        defer fa.deinit()
+        var fb = List(UnitPow).init(self.alloc)
+        defer fb.deinit()
+        var ra = Ratio { num: 1, den: 1 }
+        var rb = Ratio { num: 1, den: 1 }
+        if not self.unit_canon(from, &mut fa, &mut ra)? { return Ok(None) }
+        if not self.unit_canon(to, &mut fb, &mut rb)? { return Ok(None) }
+        if not same_factors(fa.as_slice(), fb.as_slice()) { return Ok(None) }
+        Ok(ratio_mul(ra, ratio_inv(rb)))
+    }
 
     /// The type of `a * b` (`invert_b` false) or `a / b` (true) where `a` and
     /// `b` are units over `base` or `base` itself (D-3021): `base` when every

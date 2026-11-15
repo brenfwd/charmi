@@ -19,11 +19,14 @@ import hir.HExprKind
 import ids.NodeId
 import ids.TypeId
 import sema.body.BodyChecker
+import sema.calls
+import sema.casts
 import sema.coerce
 import sema.coerce.ExprId
 import sema.core
 import sema.expr
 import sema.methods
+import sema.ops
 import sema.state
 import sema.state.Checker
 import sema.state.error_at
@@ -370,13 +373,17 @@ fn unit_help(ck: &mut Checker, src: TypeId, target: TypeId, op: ?Op) Abort!Text 
         say_ty(ck, q)?
         say(ck, "`: check the formula (a `*` meant as `/`, a missing factor?)")?
     }
-    if sb != tb or (is_base_unit(ck, src) and is_base_unit(ck, target)) {
-        say(
-            ck,
-            "; units do not convert yet (`.to()` is planned, decisions D-3025): scale the base value by hand, `",
-        )?
+    if ck.ts.unit_ratio(src, target)?.is_some() {
+        // One quantity in two scales (D-3110).
+        say(ck, "; convert it: `x.to(")?
         say_ty(ck, target)?
-        say(ck, ".from(..)`")?
+        say(ck, ")` (decisions D-3110)")?
+    } else if sb != tb or (is_base_unit(ck, src) and is_base_unit(ck, target)) {
+        say(ck, "; if one is a multiple of the other, declare it with `.scale = ")?
+        say_ty(ck, target)?
+        say(ck, " / k` and convert with `x.to(")?
+        say_ty(ck, target)?
+        say(ck, ")` (decisions D-3110)")?
     } else {
         say(ck, " (decisions D-3022)")?
     }
@@ -629,6 +636,9 @@ pub fn check_method_call(
 ) Abort!?ExprId {
     let d = ck.ts.distinct_of(st) ?? return Ok(None)
     let c = methods.mcall(ck, e)
+    if methods.text_is(ck, c.name, "to") and ck.ts.is_unit(st) {
+        return Ok(Some(check_to(ck, bc, c, cur, st, d)?))
+    }
     if not methods.text_is(ck, c.name, "raw") {
         if d.ops == DistinctOps.All { return Ok(None) }
         member_error(ck, st, d, c.name, c.name_span, "method")?
@@ -666,13 +676,6 @@ fn member_error(
     say_set(ck, d)?
     let m = take(ck)?
     let lb = label(ck, "not a member of the distinct type")?
-    if what == "method" and ck.ts.is_unit(t) and methods.text_is(ck, name, "to") {
-        // A conversion between units is slice 2's (D-3025).
-        say(ck, "units do not convert yet (`.to()` is planned, decisions D-3025): ")?
-        say(ck, "meanwhile scale the base value, `Target.from(n.raw() * k)`")?
-        let help = take(ck)?
-        return error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))
-    }
     if what == "method" {
         say(ck, "call it on the base value: `n.raw().")?
         say_text(ck, name)?
@@ -692,4 +695,164 @@ fn member_error(
     say(ck, "` (decisions D-1703)")?
     let help = take(ck)?
     error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))
+}
+
+/// `x.to(U)` (D-3110): `x` in the unit `U`, which measures the same thing in
+/// another scale or over another base (`Millis` over `i64` to `Seconds` over
+/// `f64`): the base value is converted to `U`'s base and multiplied by the
+/// ratio of the two scales.  A conversion that could lose a fraction (a
+/// float unit into an integer one, or an integer unit into a larger integer
+/// unit) is T058 with the explicit spelling in its help.
+fn check_to(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: methods.MCall,
+    cur: ExprId,
+    st: TypeId,
+    d: DistinctInfo,
+) Abort!ExprId {
+    if c.args.len != 1 {
+        say(ck, "`to` takes 1 argument, the unit to convert to")?
+        let m = take(ck)?
+        let lb = label(ck, "expected 1 argument")?
+        let help = label(ck, "write `x.to(Seconds)` (decisions D-3110)")?
+        error_at(ck, "T002", m, c.span, lb, &[], &[], Some(help))?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return expr.err_expr(ck, c.span)
+    }
+    let a0 = variants.arg(ck, c.args, 0)
+    let target = calls.eval_type(ck, bc, a0)?
+    if core.is_err(target) { return expr.err_expr(ck, c.span) }
+    let asp = variants.node_span(ck, a0)
+    let td = match ck.ts.distinct_of(target) {
+        Some(x) => if ck.ts.is_unit(target) { x } else { return to_not_unit(ck, target, asp) },
+        None => return to_not_unit(ck, target, asp),
+    }
+    let ratio = match ck.ts.unit_ratio(st, target)? {
+        Some(r) => r,
+        None => return to_other_quantity(ck, st, target, c.span),
+    }
+    let sb = d.base
+    let tb = td.base
+    let v0 = coerce.use_value(ck, bc, cur)?
+    var v = convert(ck, sb, c.span, v0)?
+    if types.is_float(&ck.ts, tb) {
+        if sb != tb { v = ck.hir.add_expr(tb, c.span, HExprKind.Cast(hir.HCast { expr: v }))? }
+        v = scale_by(ck, bc, Op.Mul, v, tb, ratio.num, c.span)?
+        v = scale_by(ck, bc, Op.Div, v, tb, ratio.den, c.span)?
+        return as_unit(ck, target, c.span, v)
+    }
+    if types.is_float(&ck.ts, sb) or ratio.den != 1 or not int_widens(ck, sb, tb) {
+        return to_lossy(ck, st, target, ratio, c.span)
+    }
+    if sb != tb { v = ck.hir.add_expr(tb, c.span, HExprKind.Cast(hir.HCast { expr: v }))? }
+    // An integer up-scale is the base's `*`: proven not to overflow (D-113).
+    v = scale_by(ck, bc, Op.Mul, v, tb, ratio.num, c.span)?
+    as_unit(ck, target, c.span, v)
+}
+
+// `v op k` over the base `t` (a float or integer literal `k`), or `v` when
+// `k` is 1.
+fn scale_by(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    op: Op,
+    v: ExprId,
+    t: TypeId,
+    k: u128,
+    sp: Span,
+) Abort!ExprId {
+    if k == 1 { return Ok(v) }
+    let ki = i128.try_from(k) ?? return Err(Abort.Internal)  // at most MAX_RATIO_PART
+    let lit = if types.is_float(&ck.ts, t) {
+        casts.mk_float(ck, t, sp, casts.i2f(ki))?
+    } else {
+        casts.mk_int(ck, t, sp, ki)?
+    }
+    ops.binary_op(ck, bc, op, v, lit, sp, sp, Some(t))
+}
+
+// True when every value of the integer type `s` is a value of `t`.
+fn int_widens(ck: &Checker, s: TypeId, t: TypeId) bool {
+    if s == t { return true }
+    let (sbits, ssigned) = types.int_info(&ck.ts, s) ?? return false
+    let (tbits, tsigned) = types.int_info(&ck.ts, t) ?? return false
+    if ssigned == tsigned { return tbits >= sbits }
+    tsigned and tbits > sbits
+}
+
+fn to_not_unit(ck: &mut Checker, t: TypeId, sp: Span) Abort!ExprId {
+    say(ck, "`to` converts to a unit of measure, found `")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let lb = label(ck, "not a unit")?
+    let help = label(
+        ck,
+        "for the base value write `x.raw()`; `x.to(U)` takes a unit, e.g. `x.to(Seconds)` (decisions D-3110)",
+    )?
+    error_at(ck, "T001", m, sp, lb, &[], &[], Some(help))?
+    expr.err_expr(ck, sp)
+}
+
+fn to_other_quantity(ck: &mut Checker, src: TypeId, target: TypeId, sp: Span) Abort!ExprId {
+    say(ck, "`")?
+    say_ty(ck, src)?
+    say(ck, "` does not convert to `")?
+    say_ty(ck, target)?
+    say(ck, "`: they measure different things")?
+    let m = take(ck)?
+    let lb = label(ck, "no conversion")?
+    say(
+        ck,
+        "`.to` converts between scales of one quantity; declare one as a multiple of the other, `distinct(.additive, .scale = ",
+    )?
+    say_ty(ck, target)?
+    say(ck, " / 1000) ..` (decisions D-3110)")?
+    let help = take(ck)?
+    error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))?
+    expr.err_expr(ck, sp)
+}
+
+// T058: a conversion `.to` refuses because it could lose a fraction or not
+// fit, with the explicit spelling.
+fn to_lossy(
+    ck: &mut Checker,
+    src: TypeId,
+    target: TypeId,
+    ratio: types.Ratio,
+    sp: Span,
+) Abort!ExprId {
+    let sb = (ck.ts.distinct_of(src) ?? return Err(Abort.Internal)).base
+    let tb = (ck.ts.distinct_of(target) ?? return Err(Abort.Internal)).base
+    say(ck, "`")?
+    say_ty(ck, src)?
+    say(ck, "` to `")?
+    say_ty(ck, target)?
+    say(ck, "` ")?
+    if types.is_float(&ck.ts, sb) {
+        say(ck, "would round: `")?
+        say_ty(ck, target)?
+        say(ck, "` is over `")?
+        say_ty(ck, tb)?
+        say(ck, "`")?
+    } else if ratio.den != 1 {
+        say(ck, "would drop a remainder")?
+    } else {
+        say(ck, "may not fit: `")?
+        say_ty(ck, tb)?
+        say(ck, "` does not hold every `")?
+        say_ty(ck, sb)?
+        say(ck, "`")?
+    }
+    let m = take(ck)?
+    let lb = label(ck, "lossy conversion")?
+    say(ck, "convert to a float unit, or say how to round on the base value: `")?
+    say_ty(ck, target)?
+    say(ck, ".from(")?
+    say_ty(ck, tb)?
+    say(ck, ".try_from(..)?)` (decisions D-3110)")?
+    let help = take(ck)?
+    error_at(ck, "T058", m, sp, lb, &[], &[], Some(help))?
+    expr.err_expr(ck, sp)
 }

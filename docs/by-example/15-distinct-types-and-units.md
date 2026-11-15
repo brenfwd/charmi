@@ -12,6 +12,7 @@ const Meters = distinct(.additive) f64  // adds `+`, `-` and scaling by f64
 const Seconds = distinct(.additive) f64
 
 const Speed = Meters / Seconds  // a unit of measure: the product of two units
+const Millis = distinct(.additive, .scale = Seconds / 1000) i64  // 1 Millis is Seconds / 1000
 
 fn speed(d: Meters, t: Seconds) Speed { d / t }
 
@@ -36,7 +37,9 @@ pub fn main(env: Env) !void {
     let d = total(&[Meters.from(100.0), Meters.from(50.0)]) * 2.0
     let v = speed(d, Seconds.from(60.0))
     let back: Meters = v * Seconds.from(60.0)  // Meters/Seconds * Seconds is Meters
-    io.println(&mut out, "distance {} m, speed {} m/s, ratio {}", d.raw(), v.raw(), back / d)?
+    io.println(&mut out, "distance {} m, speed {} m/s, ratio {}", d, v, back / d)?
+    let lap = Millis.from(1500)
+    io.println(&mut out, "lap speed {} m/s", speed(d, lap.to(Seconds)))?  // i64 milliseconds to f64 seconds
     // `speed(Seconds.from(1.0), d)` would not compile: the units are swapped.
     Ok()
 }
@@ -47,6 +50,7 @@ $ charmi run 15-distinct-types-and-units.charmi
 ids equal: false, raw 8
 user 7: ada
 distance 300.0 m, speed 5.0 m/s, ratio 1.0
+lap speed 200.0 m/s
 ```
 
 - A plain `distinct u32` has comparison and hashing only, so it works as a `Map` key.
@@ -56,7 +60,13 @@ distance 300.0 m, speed 5.0 m/s, ratio 1.0
   `Meters/Seconds^2`, found `Meters/Seconds`", help "`Meters/Seconds` is `Meters/Seconds^2` times `Seconds`: check
   the formula". Messages print a product by its factors, in the order the units are declared, not by an alias
   (`Speed` prints as `Meters/Seconds`). Like F#'s `float<m/s>`, but the units are ordinary types: no new syntax
-  beyond `*` and `/` in a type, and no conversions between units yet.
+  beyond `*` and `/` in a type.
+- `.scale = Seconds / 1000` declares a unit as a multiple of another, and `x.to(U)` converts: `lap.to(Seconds)`
+  turns `i64` milliseconds into `f64` seconds, and `(km / h).to(Meters / Seconds)` converts factor by factor. A
+  conversion that could lose something (a float unit into an integer one, `Micros` into `Millis`) does not compile;
+  its help shows the explicit rounding.
+- `{}` prints a unit value as its number (`d`, not `d.raw()`), like F#'s `printf`: write the unit in the format
+  text.
 - `distinct(.all) i64` has every operator.
 - `UserId.from(x)` goes in, `id.raw()` goes out. A literal coerces directly.
 - `distinct(.niche = u32.MAX) u32` makes `?UserId` four bytes (spec section on typed ids). `UserId.MAX` is then the

@@ -467,8 +467,105 @@ fn made_distinct(
     var name = List(u8).init(ck.alloc)
     defer name.deinit()
     oom(name.extend_from_slice(ck.ds.get_text(c.qual_name)))?
+    var scale: ?types.UnitScale = None
+    if dt.scale is Some(s) {
+        if ops != types.DistinctOps.Additive {
+            let msg = txt(ck, "only a unit of measure has a scale: `.scale` needs `.additive`")?
+            let help = txt(
+                ck,
+                "write `distinct(.additive, .scale = U / k) T`: a unit is an `.additive` type (decisions D-3021, D-3110)",
+            )?
+            distinct_error(ck, "T059", ck.ast.span(s), msg, "scale without `.additive`", help)?
+            return Ok(CONST_ERROR)
+        }
+        scale = Some(scale_value(ck, s, owner, env)? ?? return Ok(CONST_ERROR))
+    }
     let t = ck.ts.new_distinct(name.as_slice(), base, ops, niche)?
+    if scale is Some(sc) { ck.ts.set_unit_scale(t, sc)? }
     Ok(ConstValue { kind: CV_TYPE, ty: types.TYPE, value: CtVal.Type(t) })
+}
+
+// `.scale = U * k`, `k * U`, `U / k` or `U * k / j` (D-3110): the unit `U`
+// this one is a multiple of, and the ratio, from positive integer constants.
+fn scale_value(
+    ck: &mut Checker,
+    n: ast.NodeId,
+    owner: ?TypeId,
+    env: ?ScopeId,
+) Abort!?types.UnitScale {
+    // Peel the integer factors off, `U * k / j` from the outside in.
+    var cur = n
+    var ratio = types.Ratio { num: 1, den: 1 }
+    loop {
+        let e = type_eval.unparen(&ck.ast, cur)
+        let b = match ck.ast.get(e) {
+            Some(node) => match node.kind {
+                Kind.Binary(x) => x,
+                _ => break,
+            },
+            None => break,
+        }
+        if b.op != ast.Op.Mul and b.op != ast.Op.Div { break }
+        if not type_eval.is_type_like(ck, b.rhs, owner, env)? {
+            let k = scale_factor(ck, b.rhs, owner, env)? ?? return Ok(None)
+            let step = if b.op == ast.Op.Mul { k } else { types.ratio_inv(k) }
+            ratio = scaled(ck, ratio, step, n)? ?? return Ok(None)
+            cur = b.lhs
+        } else if b.op == ast.Op.Mul and not type_eval.is_type_like(ck, b.lhs, owner, env)? {
+            let k = scale_factor(ck, b.lhs, owner, env)? ?? return Ok(None)
+            ratio = scaled(ck, ratio, k, n)? ?? return Ok(None)
+            cur = b.rhs
+        } else {
+            break
+        }
+    }
+    let u = type_eval.eval_type_inner(ck, cur, owner, env)?
+    if core.is_err(u) { return Ok(None) }
+    if not ck.ts.is_unit(u) {
+        say(ck, "`.scale` names a unit of measure, found `")?
+        state.say_ty(ck, u)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        let help = txt(
+            ck,
+            "write the unit this one is a multiple of and the factor: `.scale = Seconds / 1000` (decisions D-3110)",
+        )?
+        distinct_error(ck, "T015", ck.ast.span(cur), msg, "not a unit", help)?
+        return Ok(None)
+    }
+    Ok(Some(types.UnitScale { of: u, ratio: ratio }))
+}
+
+// `r` times `k`, or T015 when a part of the ratio passes its limit.
+fn scaled(ck: &mut Checker, r: types.Ratio, k: types.Ratio, n: ast.NodeId) Abort!?types.Ratio {
+    match types.ratio_mul(r, k) {
+        Some(x) => Ok(Some(x)),
+        None => {
+            let msg = txt(ck, "this scale is too large: its ratio needs more than 100 bits")?
+            let help = txt(
+                ck,
+                "scale by a nearer unit: `.scale = Kilometers * 1000` (decisions D-3110)",
+            )?
+            distinct_error(ck, "T015", ck.ast.span(n), msg, "scale too large", help)?
+            Ok(None)
+        },
+    }
+}
+
+// The factor `k` of a scale: a positive integer known at compile time.
+fn scale_factor(ck: &mut Checker, n: ast.NodeId, owner: ?TypeId, env: ?ScopeId) Abort!?types.Ratio {
+    let r = type_eval.comptime_eval_int(ck, n, owner, env, "evaluating this scale", None)?
+        ?? return Ok(None)
+    if r.is_int and not r.neg and r.mag > 0 and r.mag <= types.MAX_RATIO_PART {
+        return Ok(Some(types.Ratio { num: r.mag, den: 1 }))
+    }
+    let msg = txt(ck, "the factor of a scale must be a positive integer known at compile time")?
+    let help = txt(
+        ck,
+        "write a fraction with integers: `.scale = Meters * 254 / 10000` for inches (decisions D-3110)",
+    )?
+    distinct_error(ck, "T015", ck.ast.span(n), msg, "expected a positive integer", help)?
+    Ok(None)
 }
 
 /// The `N` of `distinct(.niche = N) B` (D-1710): an integer known at compile
