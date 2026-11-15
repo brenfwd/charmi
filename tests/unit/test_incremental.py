@@ -463,6 +463,60 @@ class InvalidationTests(unittest.TestCase):
 have_cc = unittest.skipUnless(shutil.which("cc") is not None, "needs a C compiler (cc)")
 
 
+class AnnotationCacheTests(unittest.TestCase):
+    """D-3016: the `@annotation` mark of a type belongs to its defining module's cached items."""
+
+    TAG = "@annotation\npub const tag = struct { pub name: ?[]u8 }\n"
+    USE = textwrap.dedent("""\
+        import std.meta.annotation
+        import tag
+
+        const S = struct {
+            @tag.tag(name = "a") pub a: u32,
+        }
+
+        pub fn named() bool {
+            comptime for f in S.fields {
+                return comptime { match f.annotation(tag.tag) { Some(_) => true, None => false } }
+            }
+            false
+        }
+        """)
+    MAIN = "import use\n\npub fn main() i32 { if use.named() { %d } else { 1 } }\n"
+
+    def lab(self) -> Lab:
+        return Lab(self, {
+            "pkg/charmi.toml": FILES["pkg/charmi.toml"],
+            "pkg/src/tag.charmi": self.TAG,
+            "pkg/src/use.charmi": self.USE,
+            "pkg/src/main.charmi": self.MAIN % 0,
+        })
+
+    def test_use_is_accepted_when_the_defining_module_is_cached(self) -> None:
+        lab = self.lab()
+        cold = lab.build()
+        self.assertEqual((cold.rc, cold.program), (0, "0\n"), cold.err)
+        lab.write({"pkg/src/main.charmi": self.MAIN % 3})  # tag and use are unchanged: their entries are cached
+        warm, off = lab.same(self)
+        self.assertEqual((warm.rc, warm.program), (0, "3\n"), warm.err)
+        self.assertEqual(warm.key(), off.key())
+
+    def test_use_is_accepted_when_only_the_using_module_changes(self) -> None:
+        lab = self.lab()
+        lab.build()
+        lab.write({"pkg/src/use.charmi": self.USE + "\npub const EXTRA = 1\n"})  # the defining module stays cached
+        warm, _ = lab.same(self)
+        self.assertEqual((warm.rc, warm.program), (0, "0\n"), warm.err)
+
+    def test_removing_the_mark_is_rejected_from_the_cache(self) -> None:
+        lab = self.lab()
+        lab.build()
+        lab.write({"pkg/src/tag.charmi": self.TAG.replace("@annotation\n", "")})
+        warm, _ = lab.same(self)
+        self.assertEqual(warm.rc, 1)
+        self.assertIn("T062", warm.err)
+
+
 class ObjectTests(unittest.TestCase):
     def test_a_comment_edit_reuses_the_object(self) -> None:
         lab = Lab(self)
