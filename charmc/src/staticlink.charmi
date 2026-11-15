@@ -713,7 +713,8 @@ fn is_ws(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
 pub fn is_clang(cc: []u8) bool { cheaders.is_clang_like(cc) }
 
 pub fn uses_triple_flag(cc: []u8) bool {
-    cc.len > 0 and find(cheaders.basename(cheaders.word_at(cc, 0)), "clang")
+    let k = cheaders.compiler_index(cc)
+    k < cheaders.word_count(cc) and find(cheaders.basename(cheaders.word_at(cc, k)), "clang")
 }
 
 /// The `-l` flags of the `@link` libraries (NUL words) of a static build
@@ -745,8 +746,56 @@ fn add_joined(cmd: &mut List(u8), a: []u8, b: []u8) AllocError!void {
     cmd.push(0)
 }
 
+/// `cc` is `zig cc ...` / `zig c++ ...`, also behind `ccache` / `env` words: its driver
+/// refuses `-z pack-relative-relocs` (D-3315), so a static-PIE link goes to `zig ld.lld`
+/// directly.
+pub fn is_zig_cc(cc: []u8) bool { cheaders.is_zig_cc(cc) }
+
+/// The clang-driver words of `args` as the linker takes them, as clang does: `-Wl,A,B` is `A`
+/// `B` (every comma splits, `-Wl,--opt=a,b` too; empty pieces are dropped), `-Xlinker W` is `W`,
+/// the driver-only `-pthread` / `-static` / `-nostdlib` / `-nostartfiles` are dropped.
+fn add_linker_args(cmd: &mut List(u8), args: []u8) AllocError!void {
+    var k: usize = 0
+    while k < cheaders.word_count(args) {
+        let a = cheaders.word_at(args, k)
+        k = k +% 1
+        if a == "-Xlinker" {
+            if k < cheaders.word_count(args) { add_word(cmd, cheaders.word_at(args, k))? }
+            k = k +% 1
+            continue
+        }
+        if one_of(a, &DRIVER_ONLY_FLAGS) { continue }
+        if not mem.starts_with(u8, a, "-Wl,") {
+            add_word(cmd, a)?
+            continue
+        }
+        var from: usize = 4
+        var i: usize = 4
+        while i <= a.len {
+            if i == a.len or at(a, i) == 44 {
+                if i > from { add_word(cmd, sub(a, from, i))? }
+                from = i +% 1
+            }
+            i = i +% 1
+        }
+    }
+    Ok()
+}
+
+const DRIVER_ONLY_FLAGS: [_][]u8 = [
+    "-pthread",
+    "-static",
+    "-static-pie",
+    "-no-pie",
+    "-rdynamic",
+    "-nostdlib",
+    "-nodefaultlibs",
+    "-nostartfiles",
+]
+
 /// The command (NUL words into `cmd`) that links `obj_path` into the static
-/// executable `output` against `libc_dir`; with `stub_path` a static-PIE.
+/// executable `output` against `libc_dir`; with `stub_path` a static-PIE (with
+/// RELR, D-3315).
 pub fn static_link_command(
     cc: []u8,
     libc_dir: []u8,
@@ -764,13 +813,30 @@ pub fn static_link_command(
     defer lib.deinit()
     path_join(&mut lib, libc_dir, "lib")?
     let l = lib.as_slice()
-    cmd.extend_from_slice(cc)?
+    let lld = stub_path.len != 0 and is_zig_cc(cc)
+    if lld {
+        // the wrapper words stay (`ccache zig`), the `cc` / `c++` and the rest go
+        let zig = cheaders.compiler_index(cc)
+        var w: usize = 0
+        while w <= zig {
+            add_word(cmd, cheaders.word_at(cc, w))?
+            w = w +% 1
+        }
+        add_word(cmd, "ld.lld")?
+    } else {
+        cmd.extend_from_slice(cc)?
+    }
     if uses_triple_flag(cc) {
         cmd.extend_from_slice("--target=")?
         cmd.extend_from_slice(triple)?
         cmd.push(0)?
     }
-    if stub_path.len == 0 {
+    if lld {
+        for w in &LLD_PIE_FLAGS { add_word(cmd, w)? }
+        add_word(cmd, "-o")?
+        add_word(cmd, output)?
+        add_word(cmd, stub_path)?
+    } else if stub_path.len == 0 {
         for w in &STATIC_FLAGS { add_word(cmd, w)? }
         add_word(cmd, output)?
     } else {
@@ -783,6 +849,7 @@ pub fn static_link_command(
         add_word(cmd, "-nostdlib")?
         add_word(cmd, "-nostartfiles")?
         add_word(cmd, "-Wl,-e,__charmi_rstart")?
+        add_word(cmd, "-Wl,-z,pack-relative-relocs")?
         add_word(cmd, "-o")?
         add_word(cmd, output)?
         add_word(cmd, stub_path)?
@@ -790,7 +857,7 @@ pub fn static_link_command(
     add_joined(cmd, l, "crt1.o")?
     add_joined(cmd, l, "crti.o")?
     add_word(cmd, obj_path)?
-    cmd.extend_from_slice(link_args)?
+    if lld { add_linker_args(cmd, link_args)? } else { cmd.extend_from_slice(link_args)? }
     if openssl_dir.len != 0 {
         cmd.extend_from_slice("-L")?
         add_joined(cmd, openssl_dir, "lib")?
@@ -812,6 +879,18 @@ pub fn static_link_command(
     add_joined(cmd, l, "crtn.o")?
     Ok()
 }
+
+const LLD_PIE_FLAGS: [_][]u8 = [
+    "-static",
+    "-pie",
+    "--no-dynamic-linker",
+    "-z",
+    "text",
+    "-z",
+    "pack-relative-relocs",
+    "-e",
+    "__charmi_rstart",
+]
 
 const STATIC_FLAGS: [_][]u8 = ["-static", "-nostdlib", "-nostartfiles", "-o"]
 

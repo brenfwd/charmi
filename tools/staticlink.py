@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import re
+import itertools
 import shlex
 import struct
 
@@ -264,20 +265,29 @@ def rand_seed_problem(configuration_h: str, path: str) -> str:
     return ""
 
 
+WRAPPERS = ("env", "ccache", "sccache", "distcc", "icecc")
+
+
+def compiler_index(cc: list[str]) -> int:
+    """The index of the compiler word of ``cc``, after leading wrapper (``ccache``, ``env``) and
+    ``NAME=value`` words; ``len(cc)`` when there is none."""
+    k = 0
+    while k < len(cc) and ((not cc[k].startswith("-") and "=" in cc[k]) or os.path.basename(cc[k]) in WRAPPERS):
+        k += 1
+    return k
+
+
 def is_clang(cc: list[str]) -> bool:
-    """``cc`` drives clang: ``clang``, ``clang-21``, ``zig cc``."""
-    if len(cc) == 0:
-        return False
-    base = os.path.basename(cc[0])
-    if "clang" in base:
-        return True
-    return base == "zig" and len(cc) > 1 and cc[1] == "cc"
+    """``cc`` drives clang: ``clang``, ``clang-21``, ``zig cc``, also behind ``ccache``."""
+    k = compiler_index(cc)
+    return k < len(cc) and ("clang" in os.path.basename(cc[k]) or is_zig_cc(cc))
 
 
 def uses_triple_flag(cc: list[str]) -> bool:
     """``--target=`` is passed to clang proper; ``zig cc`` takes its own
     ``-target`` (from ``$CC``)."""
-    return len(cc) > 0 and "clang" in os.path.basename(cc[0])
+    k = compiler_index(cc)
+    return k < len(cc) and "clang" in os.path.basename(cc[k])
 
 
 def link_flags(libs: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
@@ -299,6 +309,38 @@ def link_flags(libs: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
 
 # The entry symbol of a static-PIE executable (codegen.RSTART_SYMBOL, D-501).
 RSTART_SYMBOL = "__charmi_rstart"
+
+
+def is_zig_cc(cc: list[str]) -> bool:
+    """``zig cc`` / ``zig c++`` (also behind ``ccache``): its driver refuses ``-z pack-relative-relocs``
+    (D-3315), so a static-PIE link goes to ``zig ld.lld`` directly."""
+    k = compiler_index(cc)
+    return k + 1 < len(cc) and os.path.basename(cc[k]) == "zig" and cc[k + 1] in ("cc", "c++")
+
+
+DRIVER_ONLY_FLAGS = ("-pthread", "-static", "-static-pie", "-no-pie", "-rdynamic", "-nostdlib", "-nodefaultlibs",
+                     "-nostartfiles")
+
+
+def linker_args(args: list[str]) -> list[str]:
+    """The clang-driver words ``args`` as the linker takes them, as clang does: ``-Wl,A,B`` is ``A`` ``B``
+    (every comma splits, ``-Wl,--opt=a,b`` too), ``-Xlinker W`` is ``W``."""
+    out: list[str] = []
+    it = iter(args)
+    for a in it:
+        if a == "-Xlinker":
+            out += list(itertools.islice(it, 1))
+            continue
+        if a in DRIVER_ONLY_FLAGS:
+            continue
+        if a.startswith("-Wl,"):
+            out += [w for w in a[4:].split(",") if w]
+        else:
+            out.append(a)
+    return out
+
+
+LLD_PIE_FLAGS = ["-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "pack-relative-relocs", "-e", RSTART_SYMBOL]
 
 
 def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, obj_path: str, output: str,
@@ -330,18 +372,22 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     ``-static`` alone gives a non-PIE ``ET_EXEC`` (clang ignores and warns
     about ``-no-pie`` beside it, measured with the real libc)."""
     lib = os.path.join(libc_dir, "lib")
-    cmd = list(cc)
+    lld = stub_path != "" and is_zig_cc(cc)
+    cmd = cc[:compiler_index(cc) + 1] + ["ld.lld"] if lld else list(cc)
     if uses_triple_flag(cc):
         cmd.append("--target=" + triple)
-    if stub_path == "":
+    if lld:
+        cmd += LLD_PIE_FLAGS + ["-o", output, stub_path]
+    elif stub_path == "":
         cmd += ["-static", "-nostdlib", "-nostartfiles", "-o", output]
     else:
         pie = ["-static-pie"] if uses_triple_flag(cc) else ["-static", "-pie"]
-        cmd += pie + ["-nostdlib", "-nostartfiles", "-Wl,-e," + RSTART_SYMBOL, "-o", output, stub_path]
+        cmd += pie + ["-nostdlib", "-nostartfiles", "-Wl,-e," + RSTART_SYMBOL,
+                      "-Wl,-z,pack-relative-relocs", "-o", output, stub_path]
     cmd.append(os.path.join(lib, "crt1.o"))
     cmd.append(os.path.join(lib, "crti.o"))
     cmd.append(obj_path)
-    for a in link_args:
+    for a in (linker_args(link_args) if lld else link_args):
         cmd.append(a)
     if openssl_dir != "":
         cmd.append("-L" + os.path.join(openssl_dir, "lib"))
