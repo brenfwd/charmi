@@ -511,12 +511,16 @@ class LinkPolicyTests(CSourcesTest):
         self.write("e/src/main.charmi", ERRNO_MAIN)
         self.write("e/charmi.toml", '[package]\nname = "e"\n')
         self.path = bare
-        self.cc = "/bin/false"
+        self.cc = os.path.join(bare, "cc-no-headers")
+        with open(self.cc, "w") as f:  # fails every compile, and a link the way ld reports the missing symbol
+            f.write("#!/bin/sh\necho \"ld: undefined symbol: charmi.errno.unresolved\" >&2\nexit 1\n")
+        os.chmod(self.cc, 0o755)
         r = self.charmi("build", "--target", "aarch64-apple-darwin", cwd=os.path.join(self.work, "e"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error[D013]: the C headers of target `aarch64-apple-darwin` cannot be found", r.stderr)
         self.assertIn("help: install `zig`", r.stderr)
         self.assertEqual(r.stderr.count("D013"), 1)
+        self.assertNotIn("D002", r.stderr)
 
 
 if __name__ == "__main__":
