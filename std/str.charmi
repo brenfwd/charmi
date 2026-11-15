@@ -17,6 +17,7 @@
 // Nothing here traps, and std/str has no `extern`: bytes are read through
 // `.get(i) ??` and `.slice(a, b) ??`.
 
+import std.ascii
 import std.collections
 import std.collections.List
 import std.heap
@@ -72,8 +73,11 @@ pub fn fmt(comptime f: []u8, comptime args: ..Ast(.Expr)) Tokens {
     }
 }
 
-/// A `push_char` of a value that is not a Unicode scalar.
-pub const CharError = enum { NotScalar(u32) }
+/// Why `String.push_char` failed: the value is not a Unicode scalar, or memory ran out.
+pub const CharError = enum { NotScalar(u32), @from(AllocError) OutOfMemory }
+
+/// Why `String.push_bytes` or `String.from_utf8` failed: the bytes are not UTF-8, or memory ran out.
+pub const TextError = enum { @from NotUtf8(Utf8Error), @from(AllocError) OutOfMemory }
 
 // -- Str ---------------------------------------------------------------------------
 
@@ -184,6 +188,45 @@ pub const Str = @satisfies(Format, collections.Hashable, collections.Ordered) st
     pub fn lines(self: Str) Lines { Lines { b: self.b, i: 0, done: false } }
     /// The pieces between occurrences of the scalar `sep`.
     pub fn split(self: Str, sep: u32) Split { Split { b: self.b, i: 0, sep: sep, done: false } }
+    /// The pieces between occurrences of the text `sep` (`"a, b".split_str(", ")`); an empty `sep` gives the
+    /// whole text as one piece.
+    pub fn split_str(self: Str, sep: Str) SplitStr {
+        SplitStr { b: self.b, sep: sep.b, i: 0, done: false }
+    }
+
+    /// A copy with every `from` replaced by `to`, over `alloc` (the text itself when `from` is empty).
+    pub fn replace(self: Str, alloc: Allocator, from: Str, to: Str) AllocError!String {
+        var out = String.init(alloc)
+        errdefer out.deinit()
+        var it = self.split_str(from)
+        var first = true
+        loop {
+            let piece = it.next() ?? break
+            if not first { out.push_str(to)? }
+            first = false
+            out.push_str(piece)?
+        }
+        Ok(out)
+    }
+
+    /// A copy over `alloc` with `A`..`Z` mapped to `a`..`z`; every other scalar is unchanged (ASCII only:
+    /// no Unicode case mapping).
+    pub fn to_ascii_lower(self: Str, alloc: Allocator) AllocError!String {
+        var out = String.init(alloc)
+        errdefer out.deinit()
+        out.bytes.reserve(self.b.len)?
+        for c in self.b { out.bytes.push(ascii.to_lower(c))? }
+        Ok(out)
+    }
+
+    /// A copy over `alloc` with `a`..`z` mapped to `A`..`Z`; every other scalar is unchanged (ASCII only).
+    pub fn to_ascii_upper(self: Str, alloc: Allocator) AllocError!String {
+        var out = String.init(alloc)
+        errdefer out.deinit()
+        out.bytes.reserve(self.b.len)?
+        for c in self.b { out.bytes.push(ascii.to_upper(c))? }
+        Ok(out)
+    }
 
     /// The byte offset of the first occurrence of `needle`.
     pub fn find(self: Str, needle: Str) ?usize { find_bytes(self.b, needle.b) }
@@ -343,8 +386,8 @@ fn is_white_space(c: u32) bool {
 pub fn trim(b: []u8) []u8 {
     var a: usize = 0
     var e = b.len
-    while a < e and parse.is_ascii_whitespace(byte_at(b, a) as u32) { a = a +% 1 }
-    while e > a and parse.is_ascii_whitespace(byte_at(b, e -% 1) as u32) { e = e -% 1 }
+    while a < e and ascii.is_space(byte_at(b, a)) { a = a +% 1 }
+    while e > a and ascii.is_space(byte_at(b, e -% 1)) { e = e -% 1 }
     b.slice(a, e) ?? b
 }
 
@@ -420,6 +463,27 @@ pub const Split = struct {
     }
 }
 
+/// The pieces of `Str.split_str`.
+pub const SplitStr = struct {
+    b: []u8,
+    sep: []u8,
+    i: usize,
+    done: bool,
+    /// The next piece.
+    pub fn next(self: &mut Self) ?Str {
+        if self.done { return None }
+        let rest = self.b.slice(self.i, self.b.len) ?? return None
+        if self.sep.len > 0 {
+            if find_bytes(rest, self.sep) is Some(at) {
+                self.i = self.i +% at +% self.sep.len
+                return Some(Str { b: rest.slice(0, at) ?? return None })
+            }
+        }
+        self.done = true
+        Some(Str { b: rest })
+    }
+}
+
 // -- String ------------------------------------------------------------------------
 
 /// A growable, heap-allocated UTF-8 string.
@@ -442,12 +506,9 @@ pub const String = @send(true) @sync(true) @satisfies(
     /// over an allocator starts this way: `X.init(alloc)` (D-1774).
     pub fn init(alloc: Allocator) String { String { alloc: alloc, bytes: List(u8).init(alloc) } }
 
-    /// The old name of `init`, kept for one release (D-1774).
-    pub fn new(alloc: Allocator) String { String.init(alloc) }
-
     /// An empty string on the allocator `self` was made with; allocates
-    /// nothing.  `s.new_like()` is `String.new(s.alloc)`.
-    pub fn new_like(self: &String) String { String.new(self.alloc) }
+    /// nothing.  `s.new_like()` is `String.init(s.alloc)`.
+    pub fn new_like(self: &String) String { String.init(self.alloc) }
 
     /// An empty string with room for `n` bytes.
     pub fn with_capacity(alloc: Allocator, n: usize) AllocError!String {
@@ -483,16 +544,12 @@ pub const String = @send(true) @sync(true) @satisfies(
     }
 
     /// A copy of `b` when it is UTF-8.
-    pub fn from_utf8(alloc: Allocator, b: []u8) !String {
+    pub fn from_utf8(alloc: Allocator, b: []u8) TextError!String {
         utf8.validate(b)?
         var out = String.init(alloc)
-        match out.bytes.extend_from_slice(b) {
-            Ok(_) => Ok(out),
-            Err(e) => {
-                out.deinit()
-                Err(e)
-            },
-        }
+        errdefer out.deinit()
+        out.bytes.extend_from_slice(b)?
+        Ok(out)
     }
 
     /// Takes over `b` (no copy) when it is UTF-8; else hands it back.
@@ -554,6 +611,20 @@ pub const String = @send(true) @sync(true) @satisfies(
     pub fn rsplit_once(self: &Self, sep: Str) ?(Str, Str) { self.as_str().rsplit_once(sep) }
     /// `as_str().split(sep)`.
     pub fn split(self: &Self, sep: u32) Split { self.as_str().split(sep) }
+    /// `as_str().split_str(sep)`.
+    pub fn split_str(self: &Self, sep: Str) SplitStr { self.as_str().split_str(sep) }
+    /// `as_str().replace(self.alloc, from, to)`.
+    pub fn replace(self: &Self, from: Str, to: Str) AllocError!String {
+        self.as_str().replace(self.alloc, from, to)
+    }
+    /// `as_str().to_ascii_lower(self.alloc)`.
+    pub fn to_ascii_lower(self: &Self) AllocError!String {
+        self.as_str().to_ascii_lower(self.alloc)
+    }
+    /// `as_str().to_ascii_upper(self.alloc)`.
+    pub fn to_ascii_upper(self: &Self) AllocError!String {
+        self.as_str().to_ascii_upper(self.alloc)
+    }
     /// `as_str().split_at(i)`.
     pub fn split_at(self: &Self, i: usize) ?(Str, Str) { self.as_str().split_at(i) }
     /// `as_str().slice(a, b)`.
@@ -600,7 +671,7 @@ pub const String = @send(true) @sync(true) @satisfies(
     pub fn push_str(self: &mut Self, s: Str) AllocError!void { self.bytes.extend_from_slice(s.b) }
 
     /// Appends `b` when it is UTF-8 (`Err(Utf8Error)` otherwise); on `Err` nothing changed.
-    pub fn push_bytes(self: &mut Self, b: []u8) !void {
+    pub fn push_bytes(self: &mut Self, b: []u8) TextError!void {
         utf8.validate(b)?
         self.bytes.extend_from_slice(b)?
         Ok()
@@ -623,7 +694,7 @@ pub const String = @send(true) @sync(true) @satisfies(
     pub fn flush(self: &mut Self) io.IoError!void { Ok() }
 
     /// Appends the scalar `c`.
-    pub fn push_char(self: &mut Self, c: u32) !void {
+    pub fn push_char(self: &mut Self, c: u32) CharError!void {
         var tmp: [4]u8 = [0u8] ** 4
         let e = utf8.encode(c, &mut tmp) ?? return Err(CharError.NotScalar(c))
         self.bytes.extend_from_slice(e)?
@@ -934,3 +1005,46 @@ test "strbuf" {
 
 // The byte at `i` (0 past the end).
 fn byte_at(b: []u8, i: usize) u8 { *(b.get(i) ?? return 0) }
+
+test "split_str, replace and ASCII case" (alloc: Allocator) {
+    var it = "a, b, , c".split_str(", ")
+    var n: usize = 0
+    var joined = String.init(alloc)
+    defer joined.deinit()
+    loop {
+        let piece = it.next() ?? break
+        n = n +% 1
+        joined.push_str(piece)?
+        joined.push_str("|")?
+    }
+    testing.expect(n == 4 and joined.as_str() == "a|b||c|")?
+    var whole = "abc".split_str("")
+    testing.expect((whole.next() ?? "") == "abc" and whole.next().is_none())?
+    var tail = "x--".split_str("--")
+    testing.expect(
+        (tail.next() ?? "?") == "x" and (tail.next() ?? "?") == "" and tail.next().is_none(),
+    )?
+    let r = "one two one".replace(alloc, "one", "1")?
+    defer r.deinit()
+    testing.expect(r.as_str() == "1 two 1")?
+    let same = r.replace("", "x")?
+    defer same.deinit()
+    testing.expect(same.as_str() == "1 two 1")?
+    let low = "Hello \u{c9}A".to_ascii_lower(alloc)?
+    defer low.deinit()
+    testing.expect(low.as_str() == "hello \u{c9}a")?
+    let up = low.to_ascii_upper()?
+    defer up.deinit()
+    testing.expect(up.as_str() == "HELLO \u{c9}A")?
+}
+
+test "push errors are explicit" (alloc: Allocator) {
+    var s = String.init(alloc)
+    defer s.deinit()
+    testing.expect(
+        match s.push_char(0xD800) { Err(CharError.NotScalar(0xD800)) => true, _ => false },
+    )?
+    testing.expect(match s.push_bytes(&[0xff]) { Err(TextError.NotUtf8(_)) => true, _ => false })?
+    let bad = String.from_utf8(alloc, &[0xc3])
+    testing.expect(match bad { Err(TextError.NotUtf8(_)) => true, _ => false })?
+}

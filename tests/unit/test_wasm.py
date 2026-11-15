@@ -272,7 +272,7 @@ pub fn main(env: Env) !void {
     out.print(env.vars().get("GREETING") ?? "none")?
     out.print("\\n")?
     env.fs().write_file("note.txt", "written by wasm\\n")?
-    let back = env.fs().read_file("note.txt", env.allocator())?
+    let back = env.fs().read_file(env.allocator(), "note.txt")?
     let r = out.print(back.as_slice())
     back.deinit()
     r?

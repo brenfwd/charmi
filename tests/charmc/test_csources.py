@@ -462,7 +462,7 @@ DEP_LIB = "pub fn f() i32 { 0 }\n"
 ERRNO_MAIN = """pub fn main(env: Env) !void {
     errdefer env.finish()
     let fs = env.fs()
-    match fs.read_file("/nonexistent", env.allocator()) {
+    match fs.read_file(env.allocator(), "/nonexistent") {
         Ok(l) => { l.deinit() },
         Err(_) => { env.stdout().print("err\\n")? },
     }
