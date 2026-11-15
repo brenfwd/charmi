@@ -355,19 +355,22 @@ class BuildTests(unittest.TestCase):
             self.assertIn("1 passed; 1 failed", out)
 
     def test_threads_reached_are_d005_at_the_call(self):
-        # D005 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK:
-        # `check` runs the call graph.
+        # D005 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK: the
+        # call graph runs before code generation.  `build` frees the syntax trees the module spans live in before
+        # the call graph (D-1964), which once made it miss every D005 and fail at link time instead.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(THREADS_REACHED)
-            r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
-            out = r.stdout + r.stderr
-            self.assertNotEqual(r.returncode, 0, out)
-            self.assertIn("D005", out)
-            self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
-            self.assertIn("t.charmi:3:20:", out)
-            self.assertEqual(out.count("D005"), 1, out)
+            for args in (["check"], ["build", "-o", os.path.join(tmp, "t.wasm")]):
+                with self.subTest(command=args[0]):
+                    r = charmc(args[:1] + [src, "--target", TRIPLE, "--error-format=short"] + args[1:], cwd=tmp)
+                    out = r.stdout + r.stderr
+                    self.assertNotEqual(r.returncode, 0, out)
+                    self.assertIn("D005", out)
+                    self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
+                    self.assertIn("t.charmi:3:20:", out)
+                    self.assertEqual(out.count("D005"), 1, out)
 
     def test_threads_address_taken_is_d005_where_taken(self):
         # A refused function reached only by its address (no call edge) is D005 where the address is taken.
