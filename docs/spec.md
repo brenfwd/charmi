@@ -756,6 +756,18 @@ Types are values of type `type`, and generics are functions with `comptime` para
 - `comptime { ... }` blocks and `const` initializers at module level are evaluated at compile time.
 - Any expression whose operands are all comptime-known **may** be folded; an expression in a position requiring a type or array length **must** be comptime.
 - `comptime if`, `comptime for` (`inline for` over a comptime slice, e.g. `T.fields`) unroll at compile time; only the taken branch is type-checked; an untaken branch is still name-resolved, so an unknown or inaccessible name in it is an error, while member access, which depends on types, and a name that a macro call earlier in its block may declare (macro calls are not expanded there) are not checked there.
+- `comptime match T { A => .., B | C => .., _ => .. }` picks an arm by type (decisions D-3011): `T` is a type, each arm names one or more types joined by `|` (any type expression: `[]u8`, `?u16`, `List(u8)`) or is `_`. The arms are tried in order, each meaning `comptime if T == A or T == B`, and only the first that holds (or `_`) is checked, exactly as a `comptime if` chain; an arm that needs a test other than equality goes under `_` (`_ => comptime if T.kind_of == .Struct { .. } else { .. }`). When no arm holds and there is no `_`, the match is `C014` at `T`, naming the type.
+
+  ```charmi
+  fn wire_size(comptime T: type) usize {
+      comptime match T {
+          bool | u8 | i8 => 1,
+          u16 | i16 => 2,
+          []u8 => @compile_error("a byte string has no fixed size"),
+          _ => T.size,
+      }
+  }
+  ```
 - Functions that return `type` are type constructors. Calling `List(u8)` twice yields the same type (memoization).
 - Comptime code may not perform I/O, call `extern` functions, or create linear values (`C001`). It may allocate using a comptime-only allocator; memory is discarded after compilation.
 - `@embed_file("path")` is the only way to bring file contents into a build. The compiler, not comptime code, reads the file, so C001 still holds; the call is a comptime-known constant of type `&[N]u8` (N = file size, raw bytes, no NUL) usable at runtime and in comptime code, e.g. to parse a data table. The path must be a string literal, resolved relative to the calling file's directory and confined to its package (7.6: the directory holding `charmi.toml`, so a `data/` directory beside `src/` works; for a dependency's file the dependency's own directory, the checkout for a git one; the input file's directory outside a package); a missing, unreadable or escaping path is `C004`. Embedded files are build inputs: the compiler records them for dependency tracking and the build cache (8.7), and only their bytes affect the output, so builds stay deterministic (8.6).
@@ -763,7 +775,7 @@ Types are values of type `type`, and generics are functions with `comptime` para
 - Comptime evaluation has a branch quota (default 1,000,000 backward branches per top-level evaluation) to guarantee termination; exceeding it is `C002`, raisable with `@set_eval_quota(n)`. Comptime calls nest at most 1,000 frames deep (`C002`), which bounds the recursion of a function only called at compile time (5.5).
 - `@compile_error(msg)` fails compilation when evaluated. It has type `never`: the branch it ends needs no value and no use of a linear value (decisions D-1753). When it is in the standard library, the error also labels the user's call that reached it ("the library was used here").
 - `@compile_warning(msg)` is warning `W003` with `msg` when evaluated (a taken `comptime if` branch of a checked function or instance); it has type `void` and changes nothing in the program. When it is in the standard library, the warning is reported at the user's call that reached it (the innermost call outside std in the chain of instances), with a label where it was evaluated (decisions D-1807).
-- **Comptime strings.** `std.meta.text.concat(a, b)` and `std.meta.text.fmt(f, args)` build a `[]u8` at compile time, for generated messages and names, without `@comptime_alloc` or `unsafe`; `std.meta.text.name(T)` is `T`'s reflected name. A call is evaluated at compile time wherever it is written (its arguments must be comptime values, C008 otherwise), and the result reaches run time as a constant string. `fmt`'s `args` is a tuple or one value; each `{}` shows the next value: a byte string as its bytes, an integer in decimal, a `bool`, a `type` by its name; `{{` / `}}` are braces. Another value, a count that does not match or a lone brace is `C012` at the call (decisions D-1751):
+- **Comptime strings.** `std.meta.text.concat(a, b)` and `std.meta.text.fmt(f, args)` build a `[]u8` at compile time, for generated messages and names, without `@comptime_alloc` or `unsafe`; `std.meta.text.name(T)` is `T`'s reflected name. A call is evaluated at compile time wherever it is written (its arguments must be comptime values, C008 otherwise), and the result reaches run time as a constant string. `fmt`'s `args` is a tuple or one value; each `{}` shows the next value: a byte string as its bytes, an integer in decimal, a `bool`, a `type` by its name, a unit enum variant as `.Red`; `{{` / `}}` are braces. `{:spec}` shapes the value with run-time `fmt`'s integer and text specs, `[[fill]<|>|^][+][0][width]` and `x` `X` `o` `b` (`text.fmt("reg_{:02x}", n)`; decisions D-3012). Another value, a count that does not match, a lone brace or another spec (a precision, `name$`) is `C012` at the call (decisions D-1751):
 
   ```charmi
   fn no_wire(comptime F: type, comptime path: []u8) []u8 {

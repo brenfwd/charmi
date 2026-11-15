@@ -4686,7 +4686,7 @@ fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
             return node(p, t.span, Kind.Name(ast.Name { ident: s, hygiene: 0 }))
         },
         "if" => return parse_if(p, start, false),
-        "match" => return parse_match(p),
+        "match" => return parse_match(p, None),
         "while" => {
             _ = advance(p)?
             let (cond, body) = parse_head_and_block(p, Head.While)?
@@ -5199,8 +5199,12 @@ fn parse_if_chain(
     }
 }
 
-fn parse_match(p: &mut Parser) PErr!ExprId {
-    let start = advance(p)?.span.start  // match
+/// `match e { .. }`; after `comptime` (its start in `comptime_start`), a type match whose arms are types
+/// (`ast.MATCH_TYPES`, D-3011).
+fn parse_match(p: &mut Parser, comptime_start: ?u32) PErr!ExprId {
+    let kw = advance(p)?.span.start  // match
+    let start = comptime_start ?? kw
+    let types = comptime_start is Some(_)
     let scrutinee = parse_head(p, Head.Match)?
     let head = p.entry_head
     let open_i = p.pos
@@ -5211,7 +5215,7 @@ fn parse_match(p: &mut Parser) PErr!ExprId {
     while not at(p, "}") and not at_eof(p) and not at_resync(p) {
         let pt = point(p)
         mark_entry(p)
-        match parse_arm(p) {
+        match parse_arm(p, types) {
             Ok(arm) => {
                 // charmi0 appends the arm before checking its separator.
                 push(p, arm.0)?
@@ -5227,17 +5231,48 @@ fn parse_match(p: &mut Parser) PErr!ExprId {
     _ = close_body(p, open_i, head)?
     let arms = finish(p, mark)?
     p.nl_sensitive = saved
-    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms, origin: 0 }))
+    let origin: u8 = if types { ast.MATCH_TYPES } else { 0 }
+    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms, origin: origin }))
 }
 
-fn parse_arm(p: &mut Parser) PErr!(NodeId, ExprId) {
+fn parse_arm(p: &mut Parser, types: bool) PErr!(NodeId, ExprId) {
     let arm_start = start_offset(p)
-    let pattern = parse_pattern(p)?
+    let pattern = if types { parse_type_arm(p)? } else { parse_pattern(p)? }
     _ = expect(p, "=>")?
     let body = parse_expr(p, 0, false)?
     let arm = node_from(p, arm_start, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))?
     Ok((arm, body))
 }
+
+/// A type match's arm head (D-3011): `_`, or types separated by `|`, each a `LitPat` holding the type expression.
+fn parse_type_arm(p: &mut Parser) PErr!NodeId {
+    let t = cur(p)
+    if is_ident(&t) and text(p, &t) == "_" {
+        _ = advance(p)?
+        return node(p, t.span, Kind.WildPat)
+    }
+    let start = start_offset(p)
+    let first = parse_arm_type(p)?
+    if not at(p, "|") { return Ok(first) }
+    let mark = begin(p)
+    push(p, first)?
+    while accept(p, "|")? {
+        let alt = parse_arm_type(p)?
+        push(p, alt)?
+    }
+    let alts = finish(p, mark)?
+    node_from(p, start, Kind.OrPat(ast.OrPat { alts: alts }))
+}
+
+/// One type of a type match's arm: an expression without struct literals that stops before `|`.
+fn parse_arm_type(p: &mut Parser) PErr!NodeId {
+    let start = start_offset(p)
+    let ty = parse_expr(p, TYPE_ARM_MIN_BP, true)?
+    node_from(p, start, Kind.LitPat(ast.LitPat { value: ty }))
+}
+
+/// Binds tighter than `|` (`binary_bp`): `u8 | u16` in a type arm is two alternatives.
+const TYPE_ARM_MIN_BP: u8 = 8
 
 fn arm_separator(p: &mut Parser, body: ExprId) PErr!void {
     if accept(p, ",")? { return Ok() }
@@ -5265,6 +5300,7 @@ fn parse_comptime(p: &mut Parser, no_struct: bool) PErr!ExprId {
     if at(p, "{") { return parse_block(p, false, true, Some(start)) }
     if at(p, "if") { return parse_if(p, start, true) }
     if at(p, "for") { return parse_for(p, start, true) }
+    if at(p, "match") { return parse_match(p, Some(start)) }
     // `comptime expr` is `comptime { expr }` (D-040).
     let e = parse_expr(p, 0, no_struct)?
     let ee = span_of(p, e).end
