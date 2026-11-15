@@ -23,7 +23,6 @@ removes the entries it closes.
 - 7d (D-456), submit tools/llvm-libc-patches upstream (all unsubmitted): each needs LLVM-libc unit tests under `libc/test/src/`, and 0008 (`sinh`/`cosh`/`tanh`) correctly rounded results; drop each patch once a pinned release has it.
 - 7d (D-457), `errno` of a cross target comes from `zig cc`'s bundled headers when the C compiler has none (macOS and AArch64 glibc on a Linux host): a target zig does not know and the compiler has no sysroot for is D013.  Repro: `CC=/bin/false charmi0 build --target aarch64-apple-darwin x.charmi` with no zig on `PATH`.
 - 7e (D-459), libssl / TLS on LLVM-libc is not built (std has no TLS; `@link("ssl")` is D012 in static builds).  When `std.tls` arrives, add `libssl.a` to the OpenSSL entry (it needs the sockets BIOs `no-sock` removes, and probably `no-thread-pool`'s opposite).  Repro: `@link("ssl")` with `--static`.
-- 7e (D-459), a trimmed libcrypto (`no-deprecated no-dh no-dsa no-ec no-chacha ...`) would save 1.65 MB of the 4.8 MB stripped `examples/40_crypto` (3.17 MB) and all tests pass with it, but a user's own `@link("crypto")` calls into EC, DH, DSA or ChaCha would then be D012 in static builds only; decide when `std.crypto` grows (ECDSA, X25519) or a size budget exists.  Repro: `tools/openssl_build.py` with the extra options (see D-459).
 
 
 ### Compile speed (D-1870, D-1871, 2026-11-11; the outside review's #1 adoption issue, docs/review-2026-11-10.md)
