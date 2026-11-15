@@ -132,7 +132,10 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
 * `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
   `WriteCloser`; `IoError` and `ErrorKind` (`e.kind().is(ErrorKind.NotFound)`
   works on every OS); `BufWriter(W, N)` (linear: `close` flushes),
-  `BufReader(R, N)` with `read_until`; `io.copy`, `io.read_to_end`.
+  `BufReader(R, N)` with `read_until` and `read_line` (blocking, so it
+also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
+false at the end with nothing appended: one `var line` before the loop,
+`line.clear()` in it, `if not r.read_line(&mut line)? { break }`); `io.copy`, `io.read_to_end`.
 * `std.fs`: `File` (linear; `close(self) IoError!void`; advisory whole-file
   locks `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, which
   `close` also releases), `OpenOptions`,
@@ -475,6 +478,15 @@ wrong; std itself uses neither.
   borrows nothing and may move in).  Its result holds no reference.  `stack_size` is a
   constant, and the closure's deepest call must fit it (P007, as for
   `main`).  `JoinHandle(R)` is linear: `h.join()` waits and gives the `R`.
+* `spawn_or_defer` (on `thread`, `Scope`, `fiber` and `Scheduler`, the same
+  arguments as `spawn`) never fails: it gives a linear `thread.Task(H, F)`
+  whose `join()` waits for the thread, or, when none could start, runs the
+  kept closure on the joining thread.  `let t = sc.spawn_or_defer(STACK,
+  fn |&cfg| () R { .. })` ... `let r = t.join()` replaces `match h { Ok(h)
+  => h.join(), Err((_, var f)) => f() }`.  `join()` is the whole API of a
+  `Task` (not a future).  Use `spawn` where a failed spawn must be seen, or
+  where the closure must not wait for `join()`: tasks that wait on each
+  other, or on a later spawn, would run one after the other, or block.
 * `thread.Scope.init(alloc)` makes a linear scope; `s.spawn(stack_size,
   closure)` starts a scoped thread whose closure may borrow from the
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
