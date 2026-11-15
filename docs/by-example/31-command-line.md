@@ -16,10 +16,8 @@ const Config = struct {
     @cli.arg("Log level", default = "info") pub level: Level,
     /// Print every request
     pub verbose: bool,
-    @cli.arg(
-        "Seconds before an idle connection closes",
-        value_name = "SECS",
-    ) pub idle_timeout: ?u32,
+    @cli.arg("Seconds before an idle connection closes", value_name = "SECS")
+    pub idle_timeout: ?u32,
 }
 
 pub fn main(env: Env) !void {
