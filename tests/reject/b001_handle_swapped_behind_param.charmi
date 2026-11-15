@@ -1,0 +1,96 @@
+// A callee that moves values between the referents of two `&mut` parameters
+// through raw pointers (`mem.swap`: `Summary.moves`) makes each argument's
+// targets hold what the other's held (decisions D-2854).  Before, the
+// summary tracked only the arguments' own loans, so a handle moved behind a
+// parameter by `mem.swap` left no `Summary.into` row and the caller wrote `x`
+// while the queued fiber could still write `*x` (formerly
+// tests/backlog/borrow_handle_swapped_behind_param; the sound neighbours are
+// tests/run/borrow_handle_swapped).
+// * `sp` queues the handle in a local deque, then swaps it behind `q`.
+// * `exchange` only passes its parameters on to `mem.swap`: its own summary
+//   moves them too, so the caller's `b` hands the handle to `a`.
+// * A swap in the caller's own body moves the handle into `a` as well.
+// expect-error: B001 at line 63
+// expect-message: B001 at line 63: `sp` may store its argument `x` behind its argument `q`
+// expect-error: B001 at line 73
+// expect-error: B001 at line 83
+import std.collections.Deque
+import std.fiber
+import std.fiber.JoinHandle
+import std.fiber.Scheduler
+import std.heap
+import std.mem
+
+fn put32(q: &mut Deque(JoinHandle(u32)), h: JoinHandle(u32)) void {
+    match q.try_push_back(h) { Ok(_) => {}, Err((_, h2)) => { let _ = h2.join() } }
+}
+fn drain32(q: Deque(JoinHandle(u32))) void {
+    let e = for h in q.drain() { let _ = h.join() }
+    e.free_empty()
+}
+fn bump(s: &Scheduler, x: &mut u32) ?JoinHandle(u32) {
+    match s.spawn(65536, fn |x| () u32 {
+        fiber.yield_now()
+        *x = *x +% 1
+        *x
+    }) {
+        Ok(h) => Some(h),
+        Err((_, f)) => {
+            let _ = f
+            None
+        },
+    }
+}
+fn queued(s: &Scheduler, x: &mut u32) Deque(JoinHandle(u32)) {
+    var d = Deque(JoinHandle(u32)).init(heap.page())
+    if bump(s, x) is Some(h) { put32(&mut d, h) }
+    d
+}
+fn sp(s: &Scheduler, q: &mut Deque(JoinHandle(u32)), x: &mut u32) void {
+    var tmp = Deque(JoinHandle(u32)).init(heap.page())
+    if bump(s, x) is Some(h) { put32(&mut tmp, h) }
+    mem.swap(q, &mut tmp)
+    drain32(tmp)
+}
+fn exchange(a: &mut Deque(JoinHandle(u32)), b: &mut Deque(JoinHandle(u32))) void {
+    mem.swap(a, b)
+}
+
+fn swapped_behind(s: &Scheduler) void {
+    var x: u32 = 1
+    var q = Deque(JoinHandle(u32)).init(heap.page())
+    sp(s, &mut q, &mut x)
+    x = 7  // <- B001
+    drain32(q)
+}
+
+fn swapped_by_wrapper(s: &Scheduler) void {
+    var x: u32 = 1
+    var a = Deque(JoinHandle(u32)).init(heap.page())
+    var b = queued(s, &mut x)
+    exchange(&mut a, &mut b)
+    drain32(b)
+    x = 7  // <- B001
+    drain32(a)
+}
+
+fn swapped_here(s: &Scheduler) void {
+    var x: u32 = 1
+    var a = Deque(JoinHandle(u32)).init(heap.page())
+    var b = queued(s, &mut x)
+    mem.swap(&mut a, &mut b)
+    drain32(b)
+    x = 7  // <- B001
+    drain32(a)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    swapped_behind(&s)
+    swapped_by_wrapper(&s)
+    swapped_here(&s)
+    s.close()
+    env.finish()
+    Ok()
+}

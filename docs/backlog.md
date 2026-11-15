@@ -308,11 +308,6 @@ Each is an `@unittest.expectedFailure` in tests/unit (grep `charmc gap`); fix th
 - Migration done in phase B (D-1793).  Left: the 222 charmc `heap.page()` uses with no allocator in reach (D-1793
   item 1); the 79 `List(u8).init(out.alloc)`-like sites could become `new_like()` where the receiver has the same
   type (cosmetic, no codemod yet).
-- Borrow (found by the borrow lane's review, 2026-11-14), a call that stores a loan of one `&mut` parameter into memory
-  behind another (`spawn_into(&s, &mut q, &mut x)` pushing a handle of a fiber that borrows `*x` into `q`) does not
-  make the caller's `q` hold the loan of `x`: `x = 7` while the fiber is queued is accepted (unsound).  Summaries say
-  only "kept", not "kept in argument j"; needs a per-parameter store target in `Summary`.  Repro:
-  tests/backlog/borrow_param_stored_into_param.charmi.
 - The Minecraft writer fiber can now clone each `Payload` under the queue lock (D-2850: a `Shared` clone keeps
   no loan on the guard); the server still copies bytes into its `stash` (unchanged code).
 

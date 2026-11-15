@@ -47,6 +47,7 @@ import borrow_fn.sadd_loan
 import borrow_fn.sdel
 import borrow_fn.shas
 import borrow_fn.shas_loan
+import borrow_fn.store_row
 import borrow_fn.summaries.NOTHING_ESCAPES
 import borrow_fn.summaries.extern_promise
 import cir
@@ -234,6 +235,83 @@ pub fn stores_outside(k: &Fc, c: &Cir, h: []u64, base: []LoanId) Abort!bool {
         if c.has_deref(l.place) and holds_external(k, h, holder(l.place.local)) { return Ok(true) }
     }
     Ok(false)
+}
+
+/// The mask bit of parameter `local`, or 0 for another local.
+fn param_mask_of_local(k: &Fc, c: &Cir, local: cir.LocalId) u64 {
+    var i: usize = 0
+    for pid in c.params(&k.f) {
+        if pid == local.raw() { return param_bit(i) }
+        i = i +% 1
+    }
+    0
+}
+
+/// The parameters whose pseudo-loans `local` holds.
+fn held_params(k: &Fc, c: &Cir, h: []u64, local: Holder) Abort!u64 {
+    var m: u64 = 0
+    var i = lower64(h, hkey(local, LoanId.from(0)))
+    while i < h.len {
+        let x = *(h.get(i) ?? break)
+        if hholder(x) != local { break }
+        m = m | mask_of(k, c, &[hloan(x)])?
+        i = i +% 1
+    }
+    Ok(m)
+}
+
+/// Summary mode: the parameters' pseudo-loans among `stored` were stored in
+/// the memory behind each parameter a target loan of `base` reaches -- the
+/// parameter's own pseudo-loan, or a place through a local that holds one
+/// (`Summary.into`, D-2853).
+pub fn note_stored_into(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    base: []LoanId,
+    stored: []LoanId,
+) Abort!void {
+    if not k.summarizing { return Ok() }
+    // A reborrow through a parameter (`bump(s, x)` lends `*x`) enters through it too.
+    var sources = mask_of(k, c, stored)?
+    for lid in stored {
+        let l = loan(k, lid)?
+        if not l.external() and c.has_deref(l.place) {
+            sources = sources | param_mask_of_local(k, c, l.place.local)
+        }
+    }
+    if sources == 0 { return Ok() }
+    let targets = target_params(k, c, ts, h, base)?
+    var j: usize = 0
+    while j < SUMMARY_PARAMS {
+        if targets & param_bit(j) != 0 {
+            let row = store_row(j)
+            if row < k.into.len { k.into[row] = k.into[row] | (sources & ~param_bit(j)) }
+        }
+        j = j +% 1
+    }
+    Ok()
+}
+
+/// The reference parameters whose memory a pointer holding the loans `base`
+/// writes into.
+pub fn target_params(k: &Fc, c: &Cir, ts: &mut Types, h: []u64, base: []LoanId) Abort!u64 {
+    var targets: u64 = 0
+    for lid in base {
+        let l = loan(k, lid)?
+        if l.external() {
+            targets = targets | mask_of(k, c, &[lid])?
+        } else if c.has_deref(l.place) {
+            // Through a parameter: its own memory, not what was stored in it.
+            let own = param_mask_of_local(k, c, l.place.local)
+            targets = targets |
+                (if own != 0 { own } else { held_params(k, c, h, holder(l.place.local))? })
+        }
+    }
+    // Memory behind a parameter is behind a reference: a value parameter's
+    // pseudo-loan stands for what it holds, not for memory it is stored in.
+    Ok(targets & reference_params_mask(k, c, ts, false)?)
 }
 
 /// Summary mode: the parameters' pseudo-loans among `loans` escape (SINK
@@ -621,6 +699,11 @@ fn ext_param_index(k: &Fc, c: &Cir, lid: LoanId) Abort!u32 {
     Ok(NONE)
 }
 
+/// `lid` is the pseudo-loan of a parameter in `mask`.
+pub fn is_param_loan(k: &Fc, c: &Cir, lid: LoanId, mask: u64) Abort!bool {
+    Ok(mask_of(k, c, &[lid])? & mask != 0)
+}
+
 fn mask_of(k: &Fc, c: &Cir, loans: []LoanId) Abort!u64 {
     var m: u64 = 0
     for lid in loans {
@@ -742,6 +825,50 @@ fn untraced_params_mask(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
     Ok(m)
 }
 
+/// The parameters of reference type (`&T`, `&mut T`; `mut_only`: `&mut T`).
+fn reference_params_mask(k: &Fc, c: &Cir, ts: &mut Types, mut_only: bool) Abort!u64 {
+    var m: u64 = 0
+    var i: usize = 0
+    for pid in c.params(&k.f) {
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
+        let fits = match ts.kind(pty) {
+            Ty.Ref(p) => p.mut_ or not mut_only,
+            _ => false,
+        }
+        if fits { m = m | param_bit(i) }
+        i = i +% 1
+    }
+    Ok(m)
+}
+
+/// `Summary.moves`: the `&mut` parameters `note_moving_cast` and calls
+/// passing them on to a callee's `Summary.moves` found (D-2854).
+fn moving_params(k: &Fc, c: &Cir, ts: &mut Types) Abort!u64 {
+    Ok(k.moves & reference_params_mask(k, c, ts, true)?)
+}
+
+/// Summary mode: `p as *mut T` of a `&mut T` parameter `p` (`mem.swap`,
+/// `mem.replace`): the body may move values in and out of the parameter's
+/// referent where the checker cannot follow them (`Summary.moves`, D-2854).
+pub fn note_moving_cast(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rvalue) Abort!void {
+    let x = match *rv {
+        Rvalue.Cast(x) => x,
+        _ => return Ok(),
+    }
+    let p = op_place(x.operand) ?? return Ok()
+    let from = ptype(k, c, ts, p)?
+    let whole = match (ts.kind(from), ts.kind(x.to_ty)) {
+        (Ty.Ref(r), Ty.RawPtr(q)) => r.mut_ and q.mut_ and r.to == q.pointee,
+        _ => false,
+    }
+    if not whole { return Ok() }
+    var hl = List(LoanId).init(k.alloc)
+    defer hl.deinit()
+    held(h, holder(p.local), &mut hl)?
+    k.moves = k.moves | mask_of(k, c, hl.as_slice())?
+    Ok()
+}
+
 /// The mask of every parameter that can hold a reference.
 fn ref_params_mask(k: &Fc, c: &Cir, ts: &mut Types) Abort!u64 {
     var m: u64 = 0
@@ -827,12 +954,15 @@ pub fn summarize_in(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) A
     if forged_stored { untracked = untracked | ref_params_mask(k, c, ts)? }
     // `@escapes` reserves the right to keep the argument (D-1721).
     let reserved = k.f.escapes
+    for row in k.into { stored = stored | row }
     Ok(Summary {
         known: true,
         result: result | untracked | untracked_ret | reserved,
         stored: stored | untracked | reserved,
+        into: k.into,
         fabricates: fabricates,
         laundered: laundered,
+        moves: moving_params(k, c, ts)?,
     })
 }
 
