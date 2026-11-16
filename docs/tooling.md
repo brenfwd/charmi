@@ -142,13 +142,14 @@ its code, an error for a forbidden match, a warning for a lint and an informatio
 
 * *Apply fmt rule `NAME`* (a rewrite rule, preferred): the match replaced by the rule's `rewrite`, as `charmc fmt`
   would write it (before formatting);
-* *Allow `NAME` here (// fmt-allow)*: `// fmt-allow: NAME` on a new line above the finding's line with its
-  indentation, or `NAME,` added to the `// fmt-allow:` comment already alone on that line.
+* *Allow `NAME` on this line (// fmt-allow)*: `// fmt-allow: NAME` on a new line above the finding's line with
+  its indentation, or `NAME,` added to the `// fmt-allow:` comment already alone on that line.
 
 The findings of a text are cached in the build cache (`$XDG_CACHE_HOME/charmi/fmt/`, `charmi cache stats` and
 `clean` count it; `CHARMI_NO_CACHE` turns it off), keyed by the text, the loaded rules (the plugins and
 `[fmt.rules]`) and the compiler, so reopening or reanalyzing a text does not match the rules again.  A mistake in
-`[fmt]` or a plugin is not reported in the editor (run `charmc fmt --check`); the rules that loaded still run.  The
+`[fmt]` or a plugin goes to the server's log (in VS Code, the *Charmi Language Server* output) as `charmc fmt`
+prints it; the rules that loaded still run.  The
 `fmtPlugins: false` initialization option turns the findings off; in VS Code, the setting
 `charmi.fmtPlugins.enable`.
 

@@ -134,8 +134,8 @@ class FmtPluginsLspTest(unittest.TestCase):
         c = self.server()
         self.open(c)
         acts = {a["title"]: a for a in self.actions(c, 5, 24)}
-        self.assertIn("Allow `println-method` here (// fmt-allow)", acts)
-        (edit,) = acts["Allow `unwrap` here (// fmt-allow)"]["edit"]["changes"][self.uri]
+        self.assertIn("Allow `println-method` on this line (// fmt-allow)", acts)
+        (edit,) = acts["Allow `unwrap` on this line (// fmt-allow)"]["edit"]["changes"][self.uri]
         allowed = apply(SRC, edit)
         self.assertIn("    // fmt-allow: unwrap\n    io.println(out, x.unwrap())\n", allowed)
         c.change(self.uri, 2, [{"text": allowed}])
@@ -143,8 +143,28 @@ class FmtPluginsLspTest(unittest.TestCase):
         self.assertEqual(codes, ["no-page-alloc", "println-method"])
         # A second allow on that line joins the comment.
         acts = {a["title"]: a for a in self.actions(c, 6, 6)}
-        (edit,) = acts["Allow `println-method` here (// fmt-allow)"]["edit"]["changes"][self.uri]
+        (edit,) = acts["Allow `println-method` on this line (// fmt-allow)"]["edit"]["changes"][self.uri]
         self.assertIn("    // fmt-allow: println-method, unwrap\n", apply(allowed, edit))
+
+    def test_allow_joins_an_empty_comment_and_keeps_crlf(self) -> None:
+        text = SRC.replace("    io.println", "    // fmt-allow:\n    io.println").replace("\n", "\r\n")
+        c = self.server()
+        self.open(c, text)
+        line = text.split("\r\n").index("    io.println(out, x.unwrap())")
+        acts = {a["title"]: a for a in self.actions(c, line, 24)}
+        (edit,) = acts["Allow `unwrap` on this line (// fmt-allow)"]["edit"]["changes"][self.uri]
+        self.assertEqual(edit["newText"], " unwrap")
+        acts = {a["title"]: a for a in self.actions(c, 4, 14)}
+        (edit,) = acts["Allow `no-page-alloc` on this line (// fmt-allow)"]["edit"]["changes"][self.uri]
+        self.assertEqual(edit["newText"], "    // fmt-allow: no-page-alloc\r\n")
+
+    def test_plugin_mistakes_are_logged_and_the_rest_runs(self) -> None:
+        self.manifest('[fmt]\nplugins = ["rules.charmi", "missing.charmi"]\n')
+        c = self.server()
+        self.assertEqual(summary(self.open(c)), FINDINGS)
+        logged = c.wait_notification("window/logMessage", lambda p: "fmt plugins of" in p.get("message", ""))
+        self.assertEqual(logged["type"], 2)
+        self.assertIn("missing.charmi", logged["message"])
 
     def test_findings_are_cached_by_text_and_rules(self) -> None:
         self.assertEqual(summary(self.open(self.server())), FINDINGS)

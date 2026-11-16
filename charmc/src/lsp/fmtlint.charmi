@@ -39,6 +39,7 @@ pub const SOURCE: []u8 = "charmi-fmt"
 const ALLOW: []u8 = "fmt-allow:"
 
 const TAB: u8 = 9
+const NEWLINE: u8 = 10
 const CR: u8 = 13
 const SPACE: u8 = 32
 
@@ -65,18 +66,32 @@ pub const Item = struct {
 pub const Lint = linear struct {
     pub items: List(Item),
     texts: List(u8),
+    /// The mistakes in `[fmt]` or a plugin, as `charmc fmt` prints them
+    /// (the server logs them; the rules that loaded still run).
+    pub problems: List(u8),
 
     pub fn init(alloc: mem.Allocator) Lint {
-        Lint { items: List(Item).init(alloc), texts: List(u8).init(alloc) }
+        Lint {
+            items: List(Item).init(alloc),
+            texts: List(u8).init(alloc),
+            problems: List(u8).init(alloc),
+        }
     }
 
     pub fn deinit(self: Self) void {
-        let Lint { items, texts } = self
+        let Lint { items, texts, problems } = self
         items.deinit()
         texts.deinit()
+        problems.deinit()
     }
 
     pub fn clear(self: &mut Self) void {
+        self.drop_findings()
+        self.problems.clear()
+    }
+
+    /// Forgets the findings (not the problems): they are of another text.
+    pub fn drop_findings(self: &mut Self) void {
         self.items.clear()
         self.texts.clear()
     }
@@ -95,7 +110,7 @@ pub const Lint = linear struct {
 /// The findings of the fmt plugins of the package around `path` in `text`
 /// into `out` (emptied first): none for an unsaved buffer, outside a
 /// package or without `[fmt] plugins`.  A mistake in `[fmt]` or in a plugin
-/// is `charmc fmt`'s to report; the rules that loaded still run.
+/// goes to `out.problems`; the rules that loaded still run.
 pub fn compute(env: &Env, path: []u8, text: []u8, out: &mut Lint) Abort!void {
     out.clear()
     if documents.is_unsaved_path(path) { return Ok() }
@@ -104,9 +119,13 @@ pub fn compute(env: &Env, path: []u8, text: []u8, out: &mut Lint) Abort!void {
     defer ds.deinit()
     var set = plugins.Set.init(alloc)
     defer set.deinit()
-    var err = List(u8).init(alloc)
-    defer err.deinit()
-    let _ = plugins.load_config_in(env, &mut ds, plugins.dirname(path), &mut set, &mut err)?
+    let _ = plugins.load_config_in(
+        env,
+        &mut ds,
+        plugins.dirname(path),
+        &mut set,
+        &mut out.problems,
+    )?
     if set.rules.len() == 0 { return Ok() }
     var key = List(u8).init(alloc)
     defer key.deinit()
@@ -116,7 +135,7 @@ pub fn compute(env: &Env, path: []u8, text: []u8, out: &mut Lint) Abort!void {
         defer payload.deinit()
         if buildcache.load_here(env, NS, key.as_slice(), &mut payload) {
             if decode(payload.as_slice(), out)? { return Ok() }
-            out.clear()
+            out.drop_findings()
         }
     }
     var fixes = List(u8).init(alloc)
@@ -280,7 +299,7 @@ fn put_diagnostic(l: &Lint, li: &LineIndex, text: []u8, it: &Item, out: &mut Lis
     }
     if it.fix is Some(f) {
         add(&mut msg, "\nrewrite: ")?
-        add(&mut msg, l.text(f))?
+        add_excerpt(&mut msg, l.text(f))?
     }
     add(out, ",\"message\":")?
     jsonrpc.put_str(out, msg.as_slice())?
@@ -324,7 +343,8 @@ pub fn put_actions(
     defer allowed.deinit()
     for it in l.items.iter() {
         let (s, e) = shown(li, it)
-        if s > hi or e < lo { continue }
+        let on_match = it.start <= hi and lo <= it.end
+        if not on_match { continue }
         let name = l.text(it.name)
         if it.fix is Some(f) {
             if not lead { add(out, ",")? }
@@ -348,6 +368,8 @@ pub fn put_actions(
                 out,
             )?
         }
+        // The allow, where the finding is shown.
+        if s > hi or e < lo { continue }
         let line = li.line_of(it.at)
         var seen = false
         for p in allowed.iter() {
@@ -362,7 +384,7 @@ pub fn put_actions(
         defer title.deinit()
         add(&mut title, "Allow `")?
         add(&mut title, name)?
-        add(&mut title, "` here (// fmt-allow)")?
+        add(&mut title, "` on this line (// fmt-allow)")?
         var insert = List(u8).init(out.alloc)
         defer insert.deinit()
         let at = allow_edit(li, text, line, name, &mut insert)?
@@ -415,9 +437,11 @@ fn allow_edit(li: &LineIndex, text: []u8, line: u32, name: []u8, out: &mut List(
             let after = rest.slice(2, rest.len) ?? ""
             let comment = after.slice(indent_len(after), after.len) ?? ""
             if mem.starts_with(u8, comment, ALLOW) {
+                let names = comment.slice(ALLOW.len, comment.len) ?? ""
                 add(out, " ")?
                 add(out, name)?
-                add(out, ",")?
+                // `// fmt-allow:` with no name yet takes no comma.
+                if indent_len(names) < names.len { add(out, ",")? }
                 let at = above.len -% comment.len +% ALLOW.len
                 return Ok(above_start +% (u32.try_from(at) ?? 0))
             }
@@ -429,10 +453,36 @@ fn allow_edit(li: &LineIndex, text: []u8, line: u32, name: []u8, out: &mut List(
     add(out, ALLOW)?
     add(out, " ")?
     add(out, name)?
-    // The line break the file uses before this line.
-    let crlf = start >= 2 and byte(text, (start -% 2) as usize) == CR
-    add(out, if crlf { "\r\n" } else { "\n" })?
+    add(out, line_break(text))?
     Ok(start)
+}
+
+// The line break the file uses: its first one's.
+fn line_break(text: []u8) []u8 {
+    var i: usize = 0
+    while i < text.len {
+        if byte(text, i) == NEWLINE {
+            return if i > 0 and byte(text, i -% 1) == CR { "\r\n" } else { "\n" }
+        }
+        if byte(text, i) == CR { return "\r" }
+        i = i +% 1
+    }
+    "\n"
+}
+
+/// The most of a rewrite a diagnostic's message shows (the quick fix has it all).
+const EXCERPT_MAX: usize = 120
+
+// `s`'s first line, at most EXCERPT_MAX bytes (cut at a character), with
+// `...` when that is not all of it.
+fn add_excerpt(out: &mut List(u8), s: []u8) Abort!void {
+    var n: usize = 0
+    while n < s.len and n < EXCERPT_MAX and byte(s, n) != NEWLINE { n = n +% 1 }
+    // Not inside a UTF-8 sequence: back to the start of its character.
+    while n > 0 and n < s.len and (byte(s, n) & 0xC0) == 0x80 { n = n -% 1 }
+    add(out, s.slice(0, n) ?? "")?
+    if n < s.len { add(out, "...")? }
+    Ok()
 }
 
 fn indent_len(s: []u8) usize {
