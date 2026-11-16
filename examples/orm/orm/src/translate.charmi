@@ -121,6 +121,12 @@ pub const St = struct {
     pub ngrouped: usize,
     pub has_aggregate: bool,
     pub has_group: bool,
+    /// The FROM entry the last column reference named (`column_ref`): a
+    /// self-join has two entries of one table, told apart by this.
+    pub ref_from: usize,
+    /// The clause being read when aggregates are not allowed in it (`WHERE`,
+    /// `ON`), else "".
+    pub no_aggregates: []u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -246,6 +252,8 @@ pub fn flatten(comptime schema: Schema, comptime q: Tokens) St {
             ngrouped: 0,
             has_aggregate: false,
             has_group: false,
+            ref_from: 0,
+            no_aggregates: "",
         }
         st = push_tokens(st, q)
         if st.n >= MAX_TOKENS {
@@ -266,7 +274,9 @@ fn push_tokens(comptime st0: St, comptime q: Tokens) St {
     comptime {
         var st = st0
         for t in q {
-            if st.n + 2 >= MAX_TOKENS { continue }
+            if st.n + 2 >= MAX_TOKENS {
+                @compile_error_at(q.span(), "the query is too long for this example (256 tokens)")
+            }
             match t {
                 .Token(tok) => {
                     let k = match tok.kind {
@@ -414,6 +424,7 @@ fn column_ref(comptime st0: St) (St, usize) {
                         text.concat("` in FROM", did_you_mean(t.text, aliases[0..st.nfrom])),
                     ),
                 )
+            st.ref_from = table
             (st, column_of(st, table, col))
         } else {
             column_by_name(st)
@@ -464,6 +475,7 @@ fn column_by_name(comptime st0: St) (St, usize) {
             }
             f += 1
         }
+        st.ref_from = where_
         match found {
             Some(c) => (st, c),
             None => {
@@ -520,33 +532,18 @@ fn column_of(comptime st: St, comptime f: usize, comptime col: Tok) usize {
     }
 }
 
-/// `"alias"."column"`.
+/// `"alias"."column"` of column `c` through FROM entry `st.ref_from` (the
+/// one `column_ref` resolved it in).
 fn column_sql(comptime st: St, comptime c: usize) []u8 {
-    comptime {
-        var f: usize = 0
-        var alias: []u8 = ""
-        while f < st.nfrom {
-            if st.from[f].table == st.schema.columns[c].table and alias.len == 0 {
-                alias = st.from[f].alias
-            }
-            f += 1
-        }
-        cat(quoted(alias), ".", quoted(st.schema.columns[c].name))
-    }
+    cat(quoted(st.from[st.ref_from].alias), ".", quoted(st.schema.columns[c].name))
 }
 
-/// The type of column `c` as FROM sees it: a LEFT JOIN's columns may be NULL.
+/// The type of column `c` as FROM entry `st.ref_from` sees it: a LEFT JOIN's
+/// columns may be NULL.
 fn column_ty(comptime st: St, comptime c: usize) Ty {
-    comptime {
-        let col = st.schema.columns[c]
-        var nullable = col.nullable
-        var f: usize = 0
-        while f < st.nfrom {
-            if st.from[f].table == col.table and st.from[f].nullable { nullable = true }
-            f += 1
-        }
-        Ty { kind: col.kind, nullable: nullable, column: Some(c), param: None }
-    }
+    let col = st.schema.columns[c]
+    let nullable = col.nullable or st.from[st.ref_from].nullable
+    Ty { kind: col.kind, nullable: nullable, column: Some(c), param: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -581,7 +578,9 @@ pub fn from_clause(comptime st0: St) St {
                 if not cross {
                     st = expect_word(st, "ON")
                     st = emit(st, " ON ")
+                    st.no_aggregates = "ON"
                     st = condition(st)
+                    st.no_aggregates = ""
                 }
             } else {
                 break
@@ -687,7 +686,7 @@ pub fn condition(comptime st0: St) St {
                 st.pos += 1
                 operand = Some(Ty { kind: Kind.Real, nullable: false, column: None, param: None })
             } else if t.k == Tk.Str {
-                st = emit(st, sql_string(t.text))
+                st = emit(st, sql_string(t))
                 st.pos += 1
                 operand = Some(Ty { kind: Kind.Text, nullable: false, column: None, param: None })
             } else if is_word(t, "NULL") {
@@ -746,6 +745,19 @@ pub fn condition(comptime st0: St) St {
                 last = None
                 continue
             } else if t.k == Tk.Word and st.toks[st.pos + 1].k == Tk.Open {
+                if is_aggregate(t) {
+                    if st.no_aggregates.len > 0 {
+                        @compile_error_at(
+                            t.span,
+                            cat(
+                                "an aggregate cannot be used in ",
+                                st.no_aggregates,
+                                "\n  help: filter groups after GROUP BY with `HAVING`",
+                            ),
+                        )
+                    }
+                    st.has_aggregate = true
+                }
                 let r = function_call(st)
                 st = r.0
                 operand = Some(r.1)
@@ -878,9 +890,22 @@ fn compare(
             )
         }
         if not compatible(lk, rk) {
+            let col = if l.column.is_some() { l } else { r }
             @compile_error_at(
                 at,
-                cat("cannot compare ", type_text(st, l), text.concat(" with ", type_text(st, r))),
+                cat(
+                    "cannot compare ",
+                    type_text(st, l),
+                    cat(
+                        " with ",
+                        type_text(st, r),
+                        cat(
+                            "\n  help: compare ",
+                            type_text(st, col),
+                            " with a value of that kind, or bind a Charmi value as a `$parameter`",
+                        ),
+                    ),
+                ),
             )
         }
         st
@@ -938,24 +963,32 @@ fn parameter(comptime st0: St) (St, Ty) {
     }
 }
 
-/// `"text"` (a Charmi string token) as an SQL literal `'text'`.
-fn sql_string(comptime lit: []u8) []u8 {
+/// `"text"` (a Charmi string token) as an SQL literal `'text'`: its bytes
+/// as written, `'` doubled.  SQL strings have no escapes, so a `\` escape is
+/// refused rather than guessed.
+fn sql_string(comptime lit: Tok) []u8 {
     comptime {
+        let s = lit.text
+        if s.len < 2 or s[0] != b'"' {
+            @compile_error_at(lit.span, "SQL text is a plain string literal here: `\"text\"`")
+        }
         var out: []u8 = "'"
+        var start: usize = 1
         var i: usize = 1
-        while i + 1 < lit.len {
-            let b = lit[i]
-            if b == b'\'' {
-                out = text.concat(out, "''")
-            } else if b == b'\\' and i + 2 < lit.len {
-                i += 1
-                out = text.concat(out, ascii_char(lit[i]))
-            } else {
-                out = text.concat(out, ascii_char(b))
+        while i + 1 < s.len {
+            if s[i] == b'\\' {
+                @compile_error_at(
+                    lit.span,
+                    "SQL text has no escapes\n  help: write the character itself, or bind the value as a `$parameter`",
+                )
+            }
+            if s[i] == b'\'' {
+                out = cat(out, s[start..i + 1], "'")
+                start = i + 1
             }
             i += 1
         }
-        text.concat(out, "'")
+        cat(out, s[start..s.len - 1], "'")
     }
 }
 
@@ -1089,8 +1122,10 @@ fn all_columns(comptime st0: St, comptime at: Span) St {
         var f: usize = 0
         while f < st.nfrom {
             let tb = st.schema.tables[st.from[f].table]
+            st.ref_from = f
             var c = tb.first
             while c < tb.first + tb.count {
+                st = check_star_name(st, f, st.schema.columns[c].name, at)
                 if not first { st = emit(st, ", ") }
                 first = false
                 st = emit(st, column_sql(st, c))
@@ -1182,6 +1217,37 @@ fn lower(comptime s: []u8) []u8 {
             out = text.concat(out, ascii_char(if b >= b'A' and b <= b'Z' { b + 32 } else { b }))
         }
         out
+    }
+}
+
+/// `SELECT *` over FROM entry `f`: a column name an earlier entry also has
+/// would be two result fields of one name; say which tables.
+fn check_star_name(comptime st: St, comptime f: usize, comptime name: []u8, comptime at: Span) St {
+    comptime {
+        var g: usize = 0
+        while g < f {
+            let tb = st.schema.tables[st.from[g].table]
+            var c = tb.first
+            while c < tb.first + tb.count {
+                if mem.eql(st.schema.columns[c].name, name) {
+                    @compile_error_at(
+                        at,
+                        cat(
+                            cat("`*` names `", name, "` twice: it is a column of both `"),
+                            cat(st.from[g].alias, "` and `", st.from[f].alias),
+                            cat(
+                                "`\n  help: list the columns instead, renaming one: `",
+                                cat(st.from[f].alias, ".", name),
+                                cat(" AS ", st.from[f].alias, cat("_", name, "`")),
+                            ),
+                        ),
+                    )
+                }
+                c += 1
+            }
+            g += 1
+        }
+        st
     }
 }
 
@@ -1391,7 +1457,9 @@ pub fn select(comptime st0: St) St {
         if is_word(st.toks[st.pos], "WHERE") {
             st.pos += 1
             st = emit(st, " WHERE ")
+            st.no_aggregates = "WHERE"
             st = condition(st)
+            st.no_aggregates = ""
         }
         if is_word(st.toks[st.pos], "GROUP") { st = group_by(st) }
         if is_word(st.toks[st.pos], "HAVING") {
@@ -1400,8 +1468,15 @@ pub fn select(comptime st0: St) St {
             st = condition(st)
         }
         if is_word(st.toks[st.pos], "ORDER") { st = order_by(st) }
-        if is_word(st.toks[st.pos], "LIMIT") { st = count_clause(st, "LIMIT") }
-        if is_word(st.toks[st.pos], "OFFSET") { st = count_clause(st, "OFFSET") }
+        let limited = is_word(st.toks[st.pos], "LIMIT")
+        if limited { st = count_clause(st, "LIMIT") }
+        if is_word(st.toks[st.pos], "OFFSET") {
+            if not limited {
+                // SQLite takes OFFSET only after a LIMIT; -1 is no limit.
+                st = emit(st, " LIMIT -1")
+            }
+            st = count_clause(st, "OFFSET")
+        }
         let end = st.toks[st.pos]
         if end.k != Tk.End {
             @compile_error_at(

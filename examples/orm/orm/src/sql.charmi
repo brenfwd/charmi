@@ -2,22 +2,26 @@
 // SQL checked against the schema at compile time (examples/orm/README.md).
 //
 //     const User = struct {
-//         @sql.primary_key id: i64,
-//         @sql.unique email: []u8,
-//         name: []u8,
-//         @sql.index age: i32,
-//         nickname: ?[]u8,
+//         @sql.primary_key pub id: i64,
+//         @sql.unique pub email: []u8,
+//         pub name: []u8,
+//         @sql.index pub age: i32,
+//         pub nickname: ?[]u8,
 //     }
-//     const Db = sql.Database(struct { users: User })
+//     const Db = sql.Database(struct { pub users: User })
 //
 //     var db = Db.open(alloc, ":memory:")?
+//     defer db.close()
 //     db.create_tables()?
-//     db.insert(&User { id: 1, email: "ada@example.com", name: "Ada", age: 36, nickname: None })?
-//     let rows = db.query { SELECT name, age FROM users WHERE age > $min ORDER BY age }?
-//     for r in rows.as_slice() { out.println("{} {}", r.name, r.age)? }   // `r.name` is a String
+//     let _ = db.insert(&User { id: 1, email: "ada@example.com", name: "Ada", age: 36, nickname: None })?
+//     let min: i32 = 30
+//     let rows = db.query() { SELECT name, age FROM users WHERE age > $min ORDER BY age }?
+//     defer rows.deinit()
+//     for r in rows.as_slice() { out.println("{} {}", &r.name, r.age)? }   // `r.name` is a String
 //
-// The schema is one struct whose fields are the tables (`users: User`); each
-// row struct's fields are the columns, `?T` nullable.  `query` is a method
+// (tests/unit/test_orm_example.py compiles and runs this example.)  The
+// schema is one struct whose `pub` fields are the tables (`users: User`); each
+// row struct's `pub` fields are the columns, `?T` nullable.  `query` is a method
 // macro: its SQL is parsed, checked and rendered at compile time
 // (translate.charmi) into a prepared statement with typed binds and a typed
 // row decoder; a wrong name or comparison is a compile error at the SQL
@@ -115,6 +119,7 @@ pub fn describe(comptime S: type) Schema {
                 )
             }
             s.tables[t] = tr.Table { name: tf.name, first: s.ncolumns, count: tf.ty.fields.len }
+            var primary: ?[]u8 = None
             s.ntables += 1
             for (c, f) in tf.ty.fields.enumerate() {
                 let kind = kind_of(f.ty)
@@ -134,6 +139,21 @@ pub fn describe(comptime S: type) Schema {
                     primary: annotation.of_field(tf.ty, f.name, primary_key).is_some(),
                     unique: annotation.of_field(tf.ty, f.name, unique).is_some(),
                     indexed: annotation.of_field(tf.ty, f.name, index).is_some(),
+                }
+                if s.columns[s.ncolumns].primary {
+                    if primary is Some(other) {
+                        @compile_error_at(
+                            f,
+                            text.concat(
+                                "a table has one primary key, and `",
+                                text.concat(
+                                    other,
+                                    "` is already it\n  help: a key of several columns is not supported yet; use `@sql.unique` here",
+                                ),
+                            ),
+                        )
+                    }
+                    primary = Some(f.name)
                 }
                 s.ncolumns += 1
             }
@@ -190,7 +210,8 @@ pub fn create_sql(comptime s: Schema) []u8 {
                 if not col.nullable { out = text.concat(out, " NOT NULL") }
                 if col.unique { out = text.concat(out, " UNIQUE") }
                 if col.indexed {
-                    let name = tr.quoted(text.concat(tb.name, text.concat("_", col.name)))
+                    // `.` cannot be in a field name, so no two indexes share one.
+                    let name = tr.quoted(text.concat(tb.name, text.concat(".", col.name)))
                     let on = text.concat(
                         tr.quoted(tb.name),
                         text.concat(" (", text.concat(tr.quoted(col.name), ");")),
@@ -286,7 +307,7 @@ pub fn read(comptime T: type, st: &Stmt, col: i32, alloc: Allocator) DbError!T {
     } else {
         if st.is_null(col) { return Err(DbError.Mismatch) }
         comptime if T == String {
-            match String.from_utf8(alloc, st.column_text(col)) {
+            match String.from_utf8(alloc, st.column_text(col)?) {
                 Ok(s) => Ok(s),
                 Err(.OutOfMemory) => Err(DbError.OutOfMemory),
                 Err(.NotUtf8(_)) => Err(DbError.Mismatch),
@@ -328,6 +349,7 @@ pub fn column_index(comptime T: type, comptime name: []u8) i32 {
 /// Inserts `row` into the table of rows `T`; its rowid.
 pub fn insert_row(comptime S: type, c: &mut Conn, comptime T: type, row: &T) DbError!i64 {
     var st = c.statement(comptime insert_sql(describe(S), table_of(S, T)))?
+    defer st.reset()
     var i: i32 = 1
     comptime for f in T.fields {
         bind(f.ty, &mut st, i, @field(*row, f.name))?
@@ -365,7 +387,7 @@ fn out_type(comptime s: Schema, comptime db: Tokens, comptime ty: tr.Ty) Tokens 
 }
 
 /// The type a parameter binds: the compared column's type, without `?`
-/// (NULL is `IS NULL`), or the value's own type for LIMIT and arithmetic.
+/// (NULL is `IS NULL`), else its SQL kind's type (`i64` for LIMIT).
 fn param_type(comptime s: Schema, comptime db: Tokens, comptime p: tr.Param) Tokens {
     match p.ty.column {
         Some(c) => {
@@ -374,14 +396,15 @@ fn param_type(comptime s: Schema, comptime db: Tokens, comptime p: tr.Param) Tok
             let path = db.concat(quote { .Param })
             quote { $path($t, $f) }
         },
-        None => {
-            let code = p.code
-            match p.ty.kind {
-                .Text => quote { []u8 },
-                .Bool => quote { bool },
-                .Real => quote { f64 },
-                _ => quote { @type_of($code) },
-            }
+        // Not tied to a column (LIMIT, OFFSET, `COUNT(*) > $n`, arithmetic):
+        // the SQL kind's widest Charmi type.  The generated `run` cannot name
+        // the caller's variable to take its type (the struct is outside the
+        // caller's scope), so an integer is `i64`: `$(n as i64)` converts.
+        None => match p.ty.kind {
+            .Text => quote { []u8 },
+            .Bool => quote { bool },
+            .Real => quote { f64 },
+            _ => quote { i64 },
         },
     }
 }
@@ -458,6 +481,7 @@ pub fn select_code(
 
                     pub fn run(c: &mut Conn, $params) DbError!List($Row) {
                         var st = c.statement($sql)?
+                        defer st.reset()
                         $binds
                         var rows = List($Row).init(c.alloc)
                         errdefer rows.deinit()
