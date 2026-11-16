@@ -414,6 +414,18 @@ interface LensLike {
 }
 
 /**
+ * The language server's `initializationOptions`: the target (`charmi.target`, when set) and `fmtPlugins: false` when
+ * `charmi.fmtPlugins.enable` is off (the server then publishes no `charmi-fmt` diagnostics, D-3350); undefined when both
+ * are the server's defaults.
+ */
+export function initializationOptions(target: string, fmtPlugins: boolean): Record<string, unknown> | undefined {
+  const opts: Record<string, unknown> = {};
+  if (target !== "") opts.target = target;
+  if (!fmtPlugins) opts.fmtPlugins = false;
+  return Object.keys(opts).length > 0 ? opts : undefined;
+}
+
+/**
  * Under the bundled server (WebAssembly, check only) the Run test / Run bench / audit lenses cannot run: there is no
  * native charmc to type into a terminal.  They stay visible, say "(needs a native charmi)", and their command explains
  * instead of failing in a terminal (D-2462).  Other lenses pass through unchanged.

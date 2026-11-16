@@ -19,6 +19,7 @@ import {
   describeLaunch,
   findCharmiCheckout,
   findCharmiRoot,
+  initializationOptions,
   launchProblem,
   checkoutCharmc,
   pickWorkspaceFolder,
@@ -316,5 +317,18 @@ describe("buildAuditCommand (phase 7b, decisions D-437)", () => {
     expect(buildAuditCommand("${userHome}/bin/charmc audit --deny-unsafe", "x.charmi", ctx)).toBe(
       "/home/u/bin/charmc audit --deny-unsafe x.charmi",
     );
+  });
+});
+
+describe("initializationOptions", () => {
+  test("nothing for the defaults", () => {
+    expect(initializationOptions("", true)).toBeUndefined();
+  });
+  test("the target", () => {
+    expect(initializationOptions("wasm32-wasi", true)).toEqual({ target: "wasm32-wasi" });
+  });
+  test("fmt plugin findings turned off (charmi.fmtPlugins.enable)", () => {
+    expect(initializationOptions("", false)).toEqual({ fmtPlugins: false });
+    expect(initializationOptions("aarch64-linux", false)).toEqual({ target: "aarch64-linux", fmtPlugins: false });
   });
 });

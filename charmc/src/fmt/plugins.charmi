@@ -10,6 +10,8 @@
 // * `run` matches every rule over one file's syntax tree (syntactically,
 //   seeing through the file's imports), prints the findings sorted by
 //   position and applies the rewrites, outermost first.
+// * `findings` is the same match as data (`Found`s with their rewrites),
+//   for `charmc check` (fmt.lint) and the language server (lsp.fmtlint).
 // * A rule with `where` or `fix` code: `start` builds and starts the program
 //   of the plugins that have such rules (fmt.runner), and `run` asks it about
 //   each match of those rules, sending the match's tree (`ask`).
@@ -30,6 +32,7 @@ import inputs
 import inputs.ReadResult
 import lexer.TokenArena
 import lexer.TriviaSink
+import parser
 import project
 import std.collections.List
 import std.heap
@@ -75,7 +78,7 @@ pub const Matcher = struct {
 pub const Level = enum { Allow, Lint, Forbid, Rewrite }
 
 /// A text of `Set.texts`.
-pub const Str = struct { start: u32, len: u32 }
+pub const Str = struct { pub start: u32, pub len: u32 }
 
 const NO_TEXT: Str = Str { start: 0, len: 0 }
 
@@ -115,6 +118,13 @@ pub const Set = linear struct {
     code_plugins: u32,
     /// Their program, once `start` started it.
     host: runner.Host,
+    /// The program crashed or did not answer (then it is stopped), and the
+    /// files after that whose matches of rules with code went unasked: their
+    /// number, the first one's path and those rules (`skipped_note`).
+    code_failed: bool,
+    skipped_files: u32,
+    first_skipped: List(u8),
+    skipped_rules: List(u32),
 
     pub fn init(alloc: mem.Allocator) Set {
         Set {
@@ -128,6 +138,10 @@ pub const Set = linear struct {
             code_greeting: List(u8).init(alloc),
             code_plugins: 0,
             host: runner.Host.none(),
+            code_failed: false,
+            skipped_files: 0,
+            first_skipped: List(u8).init(alloc),
+            skipped_rules: List(u32).init(alloc),
         }
     }
 
@@ -143,6 +157,10 @@ pub const Set = linear struct {
             code_greeting,
             code_plugins: _,
             host,
+            code_failed: _,
+            skipped_files: _,
+            first_skipped,
+            skipped_rules,
         } = self
         rules.deinit()
         matchers.deinit()
@@ -152,6 +170,48 @@ pub const Set = linear struct {
         code_parts.deinit()
         code_greeting.deinit()
         host.deinit()
+        first_skipped.deinit()
+        skipped_rules.deinit()
+    }
+
+    // Notes a match of rule `rule` in `path` that went unasked; `new_file`: the file's first.
+    fn note_skipped(self: &mut Self, path: []u8, rule: u32, new_file: bool) Abort!void {
+        if new_file {
+            if self.skipped_files == 0 { add(&mut self.first_skipped, path)? }
+            self.skipped_files = self.skipped_files +% 1
+        }
+        if names_rule(self.skipped_rules.as_slice(), rule) { return Ok() }
+        Ok(self.skipped_rules.push(rule)?)
+    }
+
+    /// After a run whose plugins' program failed: one note naming the rules
+    /// with code and the later files their matches were skipped in (none
+    /// when no match was skipped).  The failure itself set the exit status.
+    pub fn skipped_note(self: &Self, out: &mut List(u8)) Abort!void {
+        if self.skipped_files == 0 { return Ok() }
+        add(out, "note: the rules with code (")?
+        var listed = false
+        // In rule order, so that the note does not depend on the files' order.
+        var k: u32 = 0
+        for r in self.rules.iter() {
+            let rule = k
+            k = k +% 1
+            if not names_rule(self.skipped_rules.as_slice(), rule) { continue }
+            if listed { add(out, ", ")? }
+            add(out, "`")?
+            add(out, self.text(r.name))?
+            add(out, "`")?
+            listed = true
+        }
+        add(out, ") were skipped in ")?
+        add_u32(out, self.skipped_files)?
+        add(out, if self.skipped_files == 1 { " later file, `" } else { " later files, from `" })?
+        add(out, self.first_skipped.as_slice())?
+        add(
+            out,
+            "`, after the plugin's code failed\n  help: fix the failure reported above and run again\n",
+        )?
+        Ok()
     }
 
     /// Adds matcher `m` with `ops` as its operands; its index.
@@ -193,6 +253,50 @@ pub const Set = linear struct {
         }
         None
     }
+
+    /// The set as bytes, for a cache key: two sets with the same
+    /// fingerprint find the same findings in a text (the texts of the
+    /// plugins with code and their modules are part of it).
+    pub fn fingerprint(self: &Self, out: &mut List(u8)) Abort!void {
+        for r in self.rules.iter() {
+            let args = r.args ?? u32.MAX
+            let skip: u32 = if r.skip_tests { 1 } else { 0 }
+            let words = [r.m, r.level as u32, args, skip, r.code as u32, r.plugin, r.index]
+            add_words(out, &words)?
+            for s in [r.name, r.message, r.help, r.rewrite] { add_str_word(out, s)? }
+            add(out, ";")?
+        }
+        add(out, "|")?
+        for m in self.matchers.iter() {
+            let words = [m.on as u32, m.first, m.count]
+            add_words(out, &words)?
+            add_str_word(out, m.what)?
+            add_str_word(out, m.method)?
+        }
+        add(out, "|")?
+        add_words(out, self.operands.as_slice())?
+        add(out, "|")?
+        add(out, self.texts.as_slice())?
+        add(out, "|")?
+        add(out, self.code_parts.as_slice())?
+        add(out, "|")?
+        add(out, self.code_greeting.as_slice())
+    }
+}
+
+fn add_words(out: &mut List(u8), ws: []u32) Abort!void {
+    for w in ws {
+        add_u32(out, w)?
+        add(out, ",")?
+    }
+    Ok()
+}
+
+fn add_str_word(out: &mut List(u8), s: Str) Abort!void {
+    add_u32(out, s.start)?
+    add(out, ":")?
+    add_u32(out, s.len)?
+    add(out, ",")
 }
 
 /// What `run` found in one file.
@@ -201,6 +305,177 @@ pub const Outcome = struct {
     pub failed: bool,
     /// `out` holds the rewritten text.
     pub rewrote: bool,
+}
+
+/// What sema knows about one file, for type-aware matching (unit 3,
+/// decision fmt-plugins): the type of each expression and the function each
+/// call calls, by the expression's span.  `fmt.lint.collect` fills it from
+/// an analysis (`charmc check`, the language server); `charmc fmt` matches
+/// without it, from the types the file declares.
+pub const Facts = linear struct {
+    facts: List(Fact),
+    names: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Facts {
+        Facts { facts: List(Fact).init(alloc), names: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Facts { facts, names } = self
+        facts.deinit()
+        names.deinit()
+    }
+
+    /// Expression `start..end` has the type named `name` in full (`std.option.Option`).
+    pub fn add_type(self: &mut Self, start: u32, end: u32, name: []u8) Abort!void {
+        self.push(start, end, false, name)
+    }
+
+    /// Call `start..end` calls the function named `name` in full
+    /// (`std.heap.page`; a method: `std.option.Option.unwrap`).
+    pub fn add_callee(self: &mut Self, start: u32, end: u32, name: []u8) Abort!void {
+        self.push(start, end, true, name)
+    }
+
+    /// Sorts the facts by span: once, after the last `add_*`, before matching.
+    pub fn seal(self: &mut Self) Abort!void { Ok(self.facts.sort_by(fact_before)?) }
+
+    pub fn len(self: &Self) usize { self.facts.len() }
+
+    /// Every fact as words into `out` (like `Set.fingerprint`): what a cache
+    /// of findings made with these facts is keyed by.
+    pub fn fingerprint(self: &Self, out: &mut List(u8)) Abort!void {
+        for f in self.facts.iter() {
+            add_words(out, &[f.start, f.end, if f.callee { 1 } else { 0 }])?
+            add(out, self.name(f.name))?
+            out.push(0)?
+        }
+        Ok()
+    }
+
+    fn push(self: &mut Self, start: u32, end: u32, callee: bool, name: []u8) Abort!void {
+        let at = u32.try_from(self.names.len()) ?? return Err(Abort.Internal)
+        self.names.extend_from_slice(name)?
+        let n = Str { start: at, len: u32.try_from(name.len) ?? return Err(Abort.Internal) }
+        self.facts.push(Fact { start: start, end: end, callee: callee, name: n })?
+        Ok()
+    }
+
+    fn name(self: &Self, s: Str) []u8 {
+        self.names.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+    }
+
+    // The index of the first fact whose span is not before `start..end` (sealed facts).
+    fn first(self: &Self, start: u32, end: u32) usize {
+        var lo: usize = 0
+        var hi = self.facts.len()
+        while lo < hi {
+            let mid = lo +% (hi -% lo) / 2
+            let f = self.facts.get(mid) ?? return hi
+            if f.start < start or (f.start == start and f.end < end) {
+                lo = mid +% 1
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+}
+
+/// One fact of `Facts`: a type (`callee` false) or a called function.
+const Fact = struct { start: u32, end: u32, callee: bool, name: Str }
+
+fn fact_before(x: &Fact, y: &Fact) bool {
+    if x.start != y.start { return x.start < y.start }
+    x.end < y.end
+}
+
+/// How `fact_fits` compares a fact's name with the matcher's.
+const Fit = enum {
+    /// The callee's full path is the matcher's (`.Call`).
+    Callee,
+    /// The type is the matcher's (`type_is`: `Option` fits `std.option.Option`).
+    Type,
+    /// The callee is a method of the matcher's type (`.MethodOn`).
+    Owner,
+}
+
+// What `facts` say of span `start..end`: None when nothing of the kind
+// `fit` asks about, else whether one of the names there fits `want`.
+fn fact_fits(facts: &Facts, start: u32, end: u32, want: []u8, fit: Fit) ?bool {
+    let callee = fit != Fit.Type
+    var said = false
+    var i = facts.first(start, end)
+    while facts.facts.get(i) is Some(f) and f.start == start and f.end == end {
+        i = i +% 1
+        if f.callee != callee { continue }
+        said = true
+        let name = facts.name(f.name)
+        let fits = match fit {
+            Fit.Callee => name == want,
+            Fit.Type => type_is(name, want),
+            Fit.Owner => type_is(owner_of(name), want),
+        }
+        if fits { return Some(true) }
+    }
+    if said { Some(false) } else { None }
+}
+
+// The type a method's full path names (`std.option.Option` of
+// `std.option.Option.unwrap`; "" for a function of no type).
+fn owner_of(path: []u8) []u8 {
+    var i = path.len
+    while i > 0 and path[i -% 1] != DOT { i = i -% 1 }
+    if i == 0 { return "" }
+    path.slice(0, i -% 1) ?? ""
+}
+
+/// One finding of `findings`: rule `rule` (an index of `Set.rules`) matched
+/// the bytes `start..end` of the file.
+pub const Found = struct {
+    pub rule: u32,
+    /// The rule's level, `[fmt.rules]` applied (never `Allow`).
+    pub level: Level,
+    pub start: u32,
+    pub end: u32,
+    /// Where it is reported: a method call's name, else `start`; its line and
+    /// column from 1 (bytes).
+    pub at: u32,
+    pub line: u32,
+    pub col: u32,
+    /// A `Rewrite` whose template filled in: `Findings.rewrite_of` is its
+    /// replacement of `start..end`.  False for a `Rewrite` whose template uses
+    /// `$recv` or an argument this match lacks.
+    pub rewritten: bool,
+    replacement: Str,
+}
+
+/// The findings of one file (`findings`).
+pub const Findings = linear struct {
+    pub items: List(Found),
+    texts: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Findings {
+        Findings { items: List(Found).init(alloc), texts: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Findings { items, texts } = self
+        items.deinit()
+        texts.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.items.clear()
+        self.texts.clear()
+    }
+
+    /// The replacement text of a `rewritten` finding ("" otherwise).
+    pub fn rewrite_of(self: &Self, f: &Found) []u8 {
+        if not f.rewritten { return "" }
+        let s = f.replacement
+        self.texts.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+    }
 }
 
 // Bytes the scanners below look for.
@@ -1310,10 +1585,7 @@ pub fn load_file(
     var t = parse(alloc, path, src.as_slice())?
     defer t.deinit()
     if t.module.is_none() {
-        t.ds.render(false, err)?
-        add(err, "error: fmt plugin `")?
-        add(err, path)?
-        add(err, "` has syntax errors\n")?
+        syntax_errors(&mut t, path, err)?
         return Ok(false)
     }
     var imps = List(u8).init(alloc)
@@ -1366,6 +1638,18 @@ pub fn load_file(
         },
         None => return Err(Abort.Internal),
     }
+    // A `Rule { .. }` with a syntax error inside parses as a macro call, its errors kept for the macro: report them.
+    var broken = false
+    for e in elems {
+        if struct_errors(&t.a, e) is Some(errs) {
+            parser.report_saved(&t.a, &mut t.ds, errs)?
+            broken = true
+        }
+    }
+    if broken {
+        syntax_errors(&mut t, path, err)?
+        return Ok(false)
+    }
     var ok = true
     let first = set.rules.len()
     var k: u32 = 0
@@ -1375,6 +1659,28 @@ pub fn load_file(
     }
     if ok { add_code_plugin(env, set, first, path, src.as_slice(), imps.as_slice())? }
     Ok(ok)
+}
+
+// The syntax errors of plugin `path` (in `t.ds`) and the line that ends them, into `err`.
+fn syntax_errors(t: &mut Tree, path: []u8, err: &mut List(u8)) Abort!void {
+    t.ds.render(false, err)?
+    add(err, "error: fmt plugin `")?
+    add(err, path)?
+    add(err, "` has syntax errors\n")?
+    Ok()
+}
+
+// The syntax errors the parser kept for `P { .. }` at `id` when it could not read it as a struct literal and took it
+// as a macro call with a group (`RawGroup.struct_errors`, D-181).
+fn struct_errors(a: &Ast, id: NodeId) ?ast.Range {
+    let n = a.get(id) ?? return None
+    let Kind.Call(c) = n.kind else { return None }
+    if not c.trailing_group or c.args.len == 0 { return None }
+    let last = *(a.list(c.args).get((c.args.len -% 1) as usize) ?? return None)
+    match (a.get(last) ?? return None).kind {
+        Kind.RawGroup(g) => if g.struct_errors.len > 0 { Some(g.struct_errors) } else { None },
+        _ => None,
+    }
 }
 
 // When the rules from `first` on (one plugin's, all of them) have `where` or
@@ -1515,7 +1821,13 @@ fn code_value(a: &Ast, v: NodeId) ?bool {
 /// `where` and `fix` code, when a rule has some; false after messages in
 /// `err`.  Called once the plugins are loaded.
 pub fn start(env: &Env, set: &mut Set, err: &mut List(u8)) Abort!bool {
-    if set.code_plugins == 0 or set.host.running() { return Ok(true) }
+    if set.host.running() { return Ok(true) }
+    // Not built when `[fmt.rules]` turned every rule with code off (`allow`).
+    var needed = false
+    for r in set.rules.iter() {
+        if asks(r) != 0 { needed = true }
+    }
+    if not needed { return Ok(true) }
     var greeting = List(u8).init(set.texts.alloc)
     defer greeting.deinit()
     runner.put_u32(&mut greeting, syntax.WIRE_MAGIC)?
@@ -1580,7 +1892,8 @@ fn did_you_mean(set: &Set, name: []u8, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
-fn dirname(p: []u8) []u8 {
+/// The directory part of `p`, with its `/` (empty: none).
+pub fn dirname(p: []u8) []u8 {
     var i = p.len
     while i > 0 {
         i = i -% 1
@@ -1873,8 +2186,20 @@ fn load_dep(
 /// messages in `err`.  `[fmt] export` lists the plugins this package offers
 /// its dependents (`dep:NAME` in theirs); it is read by them, not here.
 pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut List(u8)) Abort!bool {
+    load_config_in(env, ds, ".", set, err)
+}
+
+/// `load_config` of the charmi.toml in `start_dir` or above (the language
+/// server: the directory of the file it lints).
+pub fn load_config_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    start_dir: []u8,
+    set: &mut Set,
+    err: &mut List(u8),
+) Abort!bool {
     let alloc = ds.alloc()
-    let mt = match project.find_manifest(env, ds, ".")? {
+    let mt = match project.find_manifest(env, ds, start_dir)? {
         Some(t) => t,
         None => return Ok(true),
     }
@@ -2228,7 +2553,13 @@ fn type_is(full: []u8, want: []u8) bool {
     (full.slice(i, full.len) ?? "") == want
 }
 
-fn has_type(t: &Tree, imps: []u8, e: NodeId, want: []u8) Abort!bool {
+// Whether expression `e` has type `want`: sema's type when `facts` know it,
+// else the type the file declares for it.
+fn has_type(t: &Tree, imps: []u8, facts: ?&Facts, e: NodeId, want: []u8) Abort!bool {
+    if facts is Some(f) {
+        let sp = span_of(&t.a, e)
+        if fact_fits(f, sp.start, sp.end, want, Fit.Type) is Some(yes) { return Ok(yes) }
+    }
     var ty = List(u8).init(t.lines.alloc)
     defer ty.deinit()
     Ok(declared_type(t, imps, e, 0, &mut ty)? and type_is(ty.as_slice(), want))
@@ -2423,9 +2754,9 @@ fn pattern_type(t: &Tree, imps: []u8, pat: NodeId, out: &mut List(u8)) Abort!boo
     }
 }
 
-fn match_on(t: &Tree, imps: []u8, m: &ast.Match, want: []u8) Abort!bool {
+fn match_on(t: &Tree, imps: []u8, facts: ?&Facts, m: &ast.Match, want: []u8) Abort!bool {
     if m.origin != 0 { return Ok(false) }
-    if has_type(t, imps, m.scrutinee, want)? { return Ok(true) }
+    if has_type(t, imps, facts, m.scrutinee, want)? { return Ok(true) }
     var ty = List(u8).init(t.lines.alloc)
     defer ty.deinit()
     for arm in t.a.list(m.arms) {
@@ -2480,7 +2811,7 @@ fn loop_is(a: &Ast, f: &ast.For, shape: []u8) bool {
 
 // Whether matcher `mi` of `set` matches node `id`.
 @recursive(max_depth = 64)
-fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
+fn matches(t: &Tree, imps: []u8, facts: ?&Facts, set: &Set, mi: u32, id: NodeId) Abort!bool {
     let m = set.matchers.get(mi as usize) ?? return Err(Abort.Internal)
     let what = set.text(m.what)
     let a = &t.a
@@ -2489,7 +2820,7 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
         On.All => {
             var k: u32 = 0
             while k < m.count {
-                if not matches(t, imps, set, set.operand(m, k), id)? { return Ok(false) }
+                if not matches(t, imps, facts, set, set.operand(m, k), id)? { return Ok(false) }
                 k = k +% 1
             }
             return Ok(true)
@@ -2497,12 +2828,12 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
         On.Any => {
             var k: u32 = 0
             while k < m.count {
-                if matches(t, imps, set, set.operand(m, k), id)? { return Ok(true) }
+                if matches(t, imps, facts, set, set.operand(m, k), id)? { return Ok(true) }
                 k = k +% 1
             }
             return Ok(false)
         },
-        On.Not => return Ok(not matches(t, imps, set, set.operand(m, 0), id)?),
+        On.Not => return Ok(not matches(t, imps, facts, set, set.operand(m, 0), id)?),
         On.Inside => {
             let inner = set.operand(m, 0)
             var up = parent(t, id)
@@ -2510,7 +2841,7 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
                 up = parent(t, j)
                 let o = a.get(j) ?? continue
                 if o.span.start == n.span.start and o.span.end == n.span.end { continue }
-                if matches(t, imps, set, inner, j)? { return Ok(true) }
+                if matches(t, imps, facts, set, inner, j)? { return Ok(true) }
             }
             return Ok(false)
         },
@@ -2520,6 +2851,12 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
     match n.kind {
         Kind.Call(c) => {
             if m.on == On.Call {
+                // sema's callee when the facts know it: an import, an alias
+                // or a re-export is seen through.
+                if facts is Some(f) and
+                    fact_fits(f, n.span.start, n.span.end, what, Fit.Callee) is Some(yes) {
+                    return Ok(yes)
+                }
                 var p = List(u8).init(t.lines.alloc)
                 defer p.deinit()
                 if not path_of(a, c.callee, &mut p)? { return Ok(false) }
@@ -2533,7 +2870,13 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
             if m.on != On.Method and m.on != On.MethodOn { return Ok(false) }
             let (name, recv) = method_of(t, imps, &c)? ?? return Ok(false)
             if m.on == On.Method { return Ok(a.name(name) == what) }
-            Ok(a.name(name) == set.text(m.method) and has_type(t, imps, recv, what)?)
+            if a.name(name) != set.text(m.method) { return Ok(false) }
+            // A method of the type (whatever the receiver), else a receiver of the type.
+            if facts is Some(f) and
+                fact_fits(f, n.span.start, n.span.end, what, Fit.Owner) is Some(true) {
+                return Ok(true)
+            }
+            has_type(t, imps, facts, recv, what)
         },
         Kind.ImportDecl(d) => {
             if m.on != On.Import { return Ok(false) }
@@ -2553,7 +2896,7 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
             if m.on != On.Field or a.name(f.name) != what { return Ok(false) }
             Ok(not is_module_path(t, imps, id)? and not is_callee(t, id))
         },
-        Kind.Match(x) => Ok(m.on == On.MatchOn and match_on(t, imps, &x, what)?),
+        Kind.Match(x) => Ok(m.on == On.MatchOn and match_on(t, imps, facts, &x, what)?),
         Kind.For(f) => Ok(m.on == On.For and loop_is(a, &f, what)),
         Kind.FnDecl(f) => Ok(
             (m.on == On.Fn and a.name(f.name) == what) or
@@ -2595,7 +2938,8 @@ fn args_fit(a: &Ast, r: &Rule, id: NodeId) bool {
 
 /// One match: `start`..`end` is the matched code (what a rewrite replaces);
 /// `at` is where it is reported and suppressed (a method call's name).
-const Finding = struct {
+// A rule's match in a tree.
+const Hit = struct {
     rule: u32,
     node: NodeId,
     start: u32,
@@ -2610,13 +2954,13 @@ const Finding = struct {
 }
 
 // Position order, the outermost first, then rule order.
-fn before(x: &Finding, y: &Finding) bool {
+fn before(x: &Hit, y: &Hit) bool {
     if x.start != y.start { return x.start < y.start }
     if x.end != y.end { return x.end > y.end }
     x.rule < y.rule
 }
 
-fn same(x: &Finding, y: &Finding) bool {
+fn same(x: &Hit, y: &Hit) bool {
     x.rule == y.rule and x.start == y.start and x.end == y.end
 }
 
@@ -2977,6 +3321,136 @@ fn report(
     notes.close(start)
 }
 
+// Most files have no suppression comment: they skip the search for one.
+fn has_allow(text: []u8) bool { index_of(text, 0, ALLOW).is_some() }
+
+// The matches of `set`'s rules in parsed file `t` (`text`), sorted by
+// position (`before`); a node the parser made twice is found twice (`same`).
+fn find_in(
+    t: &Tree,
+    imps: []u8,
+    facts: ?&Facts,
+    set: &Set,
+    text: []u8,
+    found: &mut List(Hit),
+) Abort!void {
+    let any_allow = has_allow(text)
+    var i: u32 = 0
+    while i < t.a.len() {
+        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i = i +% 1
+        let sp = t.a.span(id) ?? continue
+        var k: u32 = 0
+        for r in set.rules.iter() {
+            let rk = k
+            k = k +% 1
+            if r.level == Level.Allow or
+                not args_fit(&t.a, r, id) or
+                not matches(t, imps, facts, set, r.m, id)? {
+                continue
+            }
+            if r.skip_tests and in_test(t, sp.start) { continue }
+            let at = report_at(&t.a, set, r, id, sp.start)?
+            if any_allow and suppressed(t, text, set.text(r.name), at, id) { continue }
+            found.push(Hit {
+                rule: rk,
+                node: id,
+                start: sp.start,
+                end: sp.end,
+                at: at,
+                dropped: false,
+                fixed: false,
+                fix_start: 0,
+                fix_end: 0,
+            })?
+        }
+    }
+    Ok(found.sort_by(before)?)
+}
+
+/// The findings of `set`'s rules in file `path` (`text`) into `out`, for
+/// `charmc check` and the language server: in position order, without the
+/// rules `[fmt.rules]` turns off and the matches `// fmt-allow:` silences,
+/// each `Rewrite` with its replacement (nothing is printed or rewritten).
+/// With `facts` (`fmt.lint.collect`) `.Call`, `.MethodOn` and `.MatchOn` use
+/// sema's types and callees; without, the types the file declares.  Rules
+/// with `where`/`fix` code need `start` first; the failures of their code go
+/// to `problems` as `charmc fmt` prints them.  False when the file does not
+/// parse (nothing found).
+pub fn findings(
+    alloc: mem.Allocator,
+    set: &mut Set,
+    path: []u8,
+    text: []u8,
+    facts: ?&Facts,
+    out: &mut Findings,
+    problems: &mut List(u8),
+) Abort!bool {
+    var t = parse(alloc, path, text)?
+    defer t.deinit()
+    if t.module.is_none() { return Ok(false) }
+    if set.rules.len() == 0 { return Ok(true) }
+    var imps = List(u8).init(alloc)
+    defer imps.deinit()
+    imports_of(&t, &mut imps)?
+    var found = List(Hit).init(alloc)
+    defer found.deinit()
+    find_in(&t, imps.as_slice(), facts, set, text, &mut found)?
+    // `where` and `fix` code (`start` ran its program).
+    var fixes = List(u8).init(alloc)
+    defer fixes.deinit()
+    if set.code_plugins > 0 {
+        var notes = Notes.init(alloc)
+        defer notes.deinit()
+        let _ = ask_code(
+            set,
+            &t,
+            imps.as_slice(),
+            path,
+            text,
+            found.as_mut_slice(),
+            &mut fixes,
+            &mut notes,
+        )?
+        notes.flush(problems)?
+    }
+    var rep = List(u8).init(alloc)
+    defer rep.deinit()
+    var prev: ?Hit = None
+    for f in found.iter() {
+        if prev is Some(p) and same(&p, f) { continue }
+        prev = Some(*f)
+        if f.dropped { continue }
+        let r = set.rules.get(f.rule as usize) ?? continue
+        var x = Found {
+            rule: f.rule,
+            level: r.level,
+            start: f.start,
+            end: f.end,
+            at: f.at,
+            line: t.line(f.at),
+            col: t.col(f.at),
+            rewritten: false,
+            replacement: Str { start: 0, len: 0 },
+        }
+        rep.clear()
+        if f.fixed {
+            add(&mut rep, fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize) ?? "")?
+        }
+        if r.level == Level.Rewrite and
+            (f.fixed or render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)?.is_none()) {
+            x.rewritten = true
+            x.replacement = Str {
+                start: u32.try_from(out.texts.len()) ?? return Err(Abort.Internal),
+                len: u32.try_from(rep.len()) ?? return Err(Abort.Internal),
+            }
+            out.texts.extend_from_slice(rep.as_slice())?
+        }
+        out.items.push(x)?
+    }
+    Ok(true)
+}
+
 // -- `where` and `fix` code: the trees sent to the plugins' program ------------------------
 
 // A node inside another, for the trees sent: `(parent, start, node)`.
@@ -3101,19 +3575,56 @@ const Sent = struct {
 
 fn u32_of(n: usize) Abort!u32 { Ok(u32.try_from(n) ?? return Err(Abort.Internal)) }
 
-// The request about finding `f` of rule `r` (std.syntax "the wire"): what to run, the file, the match's code and its
-// tree in source order, each node with its kids right after it.
+fn names_rule(rules: []u32, rule: u32) bool {
+    for k in rules {
+        if k == rule { return true }
+    }
+    false
+}
+
+// What the plugins' program is asked about a match of `r`: its `where`, and its `fix` when it rewrites (`WIRE_WHERE`,
+// `WIRE_FIX`); 0 when nothing (no code, or `allow`ed: an `allow`ed rule matches nothing).
+fn asks(r: &Rule) u8 {
+    if r.level == Level.Allow { return 0 }
+    let fix = if r.level == Level.Rewrite { syntax.WIRE_FIX } else { 0 }
+    r.code & (syntax.WIRE_WHERE | fix)
+}
+
+// The node the tree sent about the match `id` starts at: the outermost function around it, else its top-level item
+// (`Node.parent` reaches up to it).
+fn sent_top(t: &Tree, id: NodeId) NodeId {
+    var cur = id
+    var outer_fn: ?NodeId = if is_fn(t, id) { Some(id) } else { None }
+    while parent(t, cur) is Some(up) {
+        // `up` is the module, which holds the top-level items.
+        if parent(t, up).is_none() { break }
+        cur = up
+        if is_fn(t, cur) { outer_fn = Some(cur) }
+    }
+    outer_fn ?? cur
+}
+
+fn is_fn(t: &Tree, id: NodeId) bool {
+    match t.a.get(id) {
+        Some(n) => n.kind is Kind.FnDecl(_),
+        None => false,
+    }
+}
+
+// The request about finding `f` of rule `r` (std.syntax "the wire"): what to run, the file, the code around the match
+// (`sent_top`) and its tree in source order, each node with its kids right after it and its parent.  False when the
+// walk from the top did not reach the match (nothing to ask about).
 fn request(
     t: &Tree,
     imps: []u8,
     path: []u8,
     text: []u8,
     pairs: []Pair,
-    f: &Finding,
+    f: &Hit,
     r: &Rule,
     ask: u8,
     out: &mut List(u8),
-) Abort!void {
+) Abort!bool {
     var order = List(Sent).init(out.alloc)
     defer order.deinit()
     var names = List(u8).init(out.alloc)
@@ -3122,14 +3633,18 @@ fn request(
     defer stack.deinit()
     var kids = List(u32).init(out.alloc)
     defer kids.deinit()
-    stack.push((f.node.i as u32, NO_NODE))?
-    while stack.pop() is Some(top) {
-        let (ni, up) = top
+    let top = sent_top(t, f.node)
+    let around = span_of(&t.a, top)
+    var match_slot: ?u32 = None
+    stack.push((top.i as u32, NO_NODE))?
+    while stack.pop() is Some(next) {
+        let (ni, up) = next
         let id = node_at(ni) ?? continue
         kids.clear()
         let ns = names.len()
         let (kind, first) = wire_node(t, imps, text, pairs, id, &mut names, &mut kids)?
         let slot = u32_of(order.len())?
+        if ni == f.node.i as u32 { match_slot = Some(slot) }
         order.push(Sent {
             node: ni,
             kind: kind,
@@ -3159,17 +3674,19 @@ fn request(
     runner.put_u32(out, r.index)?
     out.push(ask)?
     runner.put_bytes(out, path)?
-    runner.put_bytes(out, text.slice(f.start as usize, f.end as usize) ?? "")?
+    runner.put_bytes(out, text.slice(around.start as usize, around.end as usize) ?? "")?
     runner.put_bytes(out, names.as_slice())?
+    runner.put_u32(out, match_slot ?? return Ok(false))?
     runner.put_u32(out, u32_of(order.len())?)?
     for s in order.iter() {
         let sp = span_of(&t.a, node_at(s.node) ?? continue)
-        let start = sp.start.max(f.start).min(f.end)
-        let end = sp.end.max(start).min(f.end)
+        let start = sp.start.max(around.start).min(around.end)
+        let end = sp.end.max(start).min(around.end)
         out.push(syntax.wire_kind(s.kind))?
+        // `NO_NODE` is std.syntax's "no parent" too.
         for v in &[
-            start -% f.start,
-            end -% f.start,
+            start -% around.start,
+            end -% around.start,
             s.name_start,
             s.name_len,
             t.line(start),
@@ -3177,11 +3694,12 @@ fn request(
             s.kids,
             s.first_arg,
             s.size,
+            s.up,
         ] {
             runner.put_u32(out, v)?
         }
     }
-    Ok()
+    Ok(true)
 }
 
 // Asks the plugins' program about the findings whose rules have code: marks those its `where` refuses `dropped`,
@@ -3193,7 +3711,7 @@ fn ask_code(
     imps: []u8,
     path: []u8,
     text: []u8,
-    found: []mut Finding,
+    found: []mut Hit,
     fixes: &mut List(u8),
     notes: &mut Notes,
 ) Abort!bool {
@@ -3207,6 +3725,8 @@ fn ask_code(
     var why = List(u8).init(fixes.alloc)
     defer why.deinit()
     var failed = false
+    // This file is among the skipped ones (`Set.note_skipped`), or failed itself.
+    var counted = false
     var i: usize = 0
     while i < found.len {
         let fi = i
@@ -3226,18 +3746,24 @@ fn ask_code(
             }
         }
         let r = *(set.rules.get(f.rule as usize) ?? continue)
-        let fix = if r.level == Level.Rewrite { syntax.WIRE_FIX } else { 0 }
-        let ask = r.code & (syntax.WIRE_WHERE | fix)
+        let ask = asks(&r)
         if ask == 0 { continue }
         if not set.host.running() {
             if found.get_mut(fi) is Some(m) { m.dropped = true }
+            if set.code_failed {
+                set.note_skipped(path, f.rule, not counted)?
+                counted = true
+            }
             continue
         }
         if not paired {
             kid_pairs(t, &mut pairs)?
             paired = true
         }
-        request(t, imps, path, text, pairs.as_slice(), &f, &r, ask, &mut req)?
+        if not request(t, imps, path, text, pairs.as_slice(), &f, &r, ask, &mut req)? {
+            if found.get_mut(fi) is Some(m) { m.dropped = true }
+            continue
+        }
         why.clear()
         var asked = set.host.ask(req.as_slice(), &mut reply, &mut why)?
         let verdict = *(reply.get(0) ?? &255u8)
@@ -3257,6 +3783,8 @@ fn ask_code(
         if asked != runner.Asked.Answered {
             m.dropped = true
             failed = true
+            set.code_failed = true
+            counted = true
             let out = notes.open()
             position(out, t, path, f.at)?
             add(out, ": error[")?
@@ -3308,43 +3836,11 @@ pub fn run(
     var imps = List(u8).init(alloc)
     defer imps.deinit()
     imports_of(&t, &mut imps)?
-    // Most files have no suppression comment: skip the search for them.
-    let any_allow = index_of(text, 0, ALLOW).is_some()
-    var found = List(Finding).init(alloc)
+    var found = List(Hit).init(alloc)
     defer found.deinit()
+    find_in(&t, imps.as_slice(), None, set, text, &mut found)?
     var notes = Notes.init(alloc)
     defer notes.deinit()
-    var i: u32 = 0
-    while i < t.a.len() {
-        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
-        i = i +% 1
-        let sp = t.a.span(id) ?? continue
-        var k: u32 = 0
-        for r in set.rules.iter() {
-            let rk = k
-            k = k +% 1
-            if r.level == Level.Allow or
-                not args_fit(&t.a, r, id) or
-                not matches(&t, imps.as_slice(), set, r.m, id)? {
-                continue
-            }
-            if r.skip_tests and in_test(&t, sp.start) { continue }
-            let at = report_at(&t.a, set, r, id, sp.start)?
-            if any_allow and suppressed(&t, text, set.text(r.name), at, id) { continue }
-            found.push(Finding {
-                rule: rk,
-                node: id,
-                start: sp.start,
-                end: sp.end,
-                at: at,
-                dropped: false,
-                fixed: false,
-                fix_start: 0,
-                fix_end: 0,
-            })?
-        }
-    }
-    found.sort_by(before)?
     var fixes = List(u8).init(alloc)
     defer fixes.deinit()
     if set.code_plugins > 0 {
@@ -3367,13 +3863,7 @@ pub fn run(
     // The names of the rules whose rewrites were applied, for a failed parse.
     var applied = List(u8).init(alloc)
     defer applied.deinit()
-    var prev: ?Finding = None
     for f in found.iter() {
-        // A node the parser made twice (a retried parse) is one finding.
-        if prev is Some(p) {
-            if same(&p, f) { continue }
-        }
-        prev = Some(*f)
         if f.dropped { continue }
         let r = set.rules.get(f.rule as usize) ?? continue
         if r.level != Level.Rewrite {
@@ -3426,7 +3916,7 @@ pub fn run(
             add(&mut applied, "`")?
         }
     }
-    if any_allow and not set.only { unknown_allows(set, &t, text, path, &mut notes)? }
+    if has_allow(text) and not set.only { unknown_allows(set, &t, text, path, &mut notes)? }
     notes.flush(messages)?
     if res.rewrote {
         add(out, text.slice(last as usize, text.len) ?? "")?
@@ -3496,4 +3986,60 @@ test "a template fills in arguments and the receiver" {
             "import std.io\n\nfn f(o: Out) void {\n    o.println(1)\n    io.println(o)\n}\n",
     )?
     testing.expect(msgs.as_slice() == "a.charmi:4:5: note[println]: m\n  rewrite: o.println(1)\n")?
+}
+
+test "findings use sema's facts where they speak, the declared types elsewhere" {
+    let alloc = heap.page()
+    var set = Set.init(alloc)
+    defer set.deinit()
+    let on = Matcher {
+        on: On.MethodOn,
+        what: set.keep("Option")?,
+        method: set.keep("is_some")?,
+        first: 0,
+        count: 0
+    }
+    let r = Rule {
+        name: set.keep("opt")?,
+        m: set.add_matcher(on, &[])?,
+        level: Level.Lint,
+        message: set.keep("m")?,
+        help: NO_TEXT,
+        rewrite: NO_TEXT,
+        args: None,
+        skip_tests: false,
+        code: 0,
+        plugin: 0,
+        index: 0,
+    }
+    set.rules.push(r)?
+    // `make()`'s type is not written: only a fact says it; `x` is declared.
+    let src = "fn f(x: ?i32) void {\n    let a = make().is_some()\n    let b = x.is_some()\n}\n"
+    var problems = List(u8).init(alloc)
+    defer problems.deinit()
+    var none = Findings.init(alloc)
+    defer none.deinit()
+    testing.expect(findings(alloc, &mut set, "a.charmi", src, None, &mut none, &mut problems)?)?
+    testing.expect(none.items.len() == 1)?
+    var facts = Facts.init(alloc)
+    defer facts.deinit()
+    let call = index_of(src, 0, "make()") ?? 0
+    let start = u32.try_from(call) ?? 0
+    facts.add_type(start, start +% 6, "Option")?
+    facts.seal()?
+    var fs = Findings.init(alloc)
+    defer fs.deinit()
+    testing.expect(
+        findings(alloc, &mut set, "a.charmi", src, Some(&facts), &mut fs, &mut problems)?,
+    )?
+    testing.expect(fs.items.len() == 2)?
+    var at_make = false
+    if fs.items.get(0) is Some(x) and
+        x.line == 2 and
+        x.col == 20 and
+        x.level == Level.Lint and
+        not x.rewritten {
+        at_make = true
+    }
+    testing.expect(at_make)?
 }

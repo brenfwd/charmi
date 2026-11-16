@@ -49,9 +49,9 @@ The matchers (`on:`); a path is written in full, a type in full or by its last s
 
 | Matcher | Matches |
 |---|---|
-| `.Call("std.heap.page")` | a call of that function (`heap.page()` after `import std.heap`; not when a parameter or local named `heap` hides the import) |
+| `.Call("std.heap.page")` | a call of that function (`heap.page()` after `import std.heap`; not when a parameter or local named `heap` hides the import); under `charmc check`, sema's callee: a method too (`.Call("util.Thing.go")` matches `t.go()`) |
 | `.Method("unwrap")` | a method call by name on any receiver (not a module function) |
-| `.MethodOn("Option", "unwrap")` | a method call whose receiver the file declares of that type: a parameter or `let`/`var` with a type (`x: ?i32`, `l: List(u8)`), `let x = Some(..)` / `P { .. }`, `self.field` of the enclosing struct; a receiver whose type the file does not declare is not matched |
+| `.MethodOn("Option", "unwrap")` | a method call on a receiver of that type: under `charmc check` any receiver (sema's type); in `charmc fmt` one the file declares of that type: a parameter or `let`/`var` with a type (`x: ?i32`, `l: List(u8)`), `let x = Some(..)` / `P { .. }`, `self.field` of the enclosing struct |
 | `.Literal(.Str)` | a literal of the kind (`.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`) |
 | `.Import("std.process")` | an import of the module or of something in it |
 | `.StructLit("Point")` | a struct literal of the type |
@@ -76,7 +76,8 @@ source.  A `const`, a helper function or `++` is not followed (each is an error 
 text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmc check tools/fmt/rules.charmi`
 type-checks it, and the editor completes `Rule` and its fields.
 
-Matching works on one file at a time, without running the type checker: `.Call` sees through the file's imports
+`charmc fmt` matches one file at a time, without running the type checker (`charmc check` adds sema's types,
+below): `.Call` sees through the file's imports
 (`import std.heap as h` then `h.page()`, or `import std.heap.page` then `page()`) and its local bindings (a
 parameter `heap` makes `heap.page()` a method call), and a name that is not imported matches only when written in
 full.  `.Method` does not know types: it skips calls on an imported module but matches any receiver; use
@@ -91,8 +92,11 @@ inside its block, so `let x = x.unwrap()` and a block's own `x` do not confuse i
 When a matcher cannot say it, a rule adds code: `where` keeps only the matches it returns true for, and a
 `.Rewrite` rule's `fix` writes the replacement instead of a `rewrite` template.  Both take the match as a
 `std.syntax.Node`: its `kind`, its `text` as written, its `name` (a call's function, a method's or field's name), its
-`line` and `col`, and `arg(k)`, `arg_count()`, `recv()`, `kid(k)`, `kid_count()` and `any(f)` (`f` holds for it or
-for a node inside it).  A node that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
+`line` and `col`, and `arg(k)`, `arg_count()`, `recv()`, `kid(k)`, `kid_count()`, `any(f)` (`f` holds for it or
+for a node inside it), `parent()` and `inside(kind)` (a node of that kind holds it).  charmc sends the outermost
+function around the match, so `parent()` goes up to that function (or to the match's top-level item outside
+functions) and is `.Absent` above it; `kid` goes down.  A node
+that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
 
 ```
 // tools/fmt/rules.charmi
@@ -103,6 +107,7 @@ fn zero_size(n: &Node) bool { n.arg(0).text == "0" }
 
 pub const rules = [
     Rule { name: "reserve-zero", on: .Method("reserve"), where: zero_size, action: .Lint, message: "reserves nothing" },
+    Rule { name: "push-in-loop", on: .Method("push"), where: fn (n) { n.inside(.For) }, action: .Lint, message: "reserve before the loop" },
     Rule {
         name: "size-is-len",
         on: .Method("size"),
@@ -120,14 +125,17 @@ pub const rules = [
 The matchers still choose the candidates; the code runs only on their matches.  `where` and `fix` are a function
 of the plugin (with `fn (n: &Node) bool` / `fn (n: &Node, out: &mut Text) void`) or a closure; the rest of the rule
 stays constant data.  A plugin with code is built into a program (`charmc build`, cached under
-`~/.cache/charmi/fmt-plugin/` by the plugin's text, the `.charmi` files next to it (its own modules) and charmc's version, so only
-the first run after a change pays for the build), which charmc starts once per run and asks about each match over a
-pipe.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
+`~/.cache/charmi/fmt-plugin/` by the plugin's text, the `.charmi` files next to it (its own modules), the standard
+library's files and charmc's version, so only the first run after a change pays for the build), which charmc starts
+once per run and asks about each match over a pipe.  When every rule with code is `allow`ed in `[fmt.rules]`, nothing
+is built.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
 allocate, but it sees only the match: no file system is promised to it.  When the code crashes, or does not answer
 within 10 s (`CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS`, 0 for no limit), the finding is an error naming the rule and
 the match (`charmc fmt` exits 1), the program's own message is printed above it, and the rules with code are
-skipped for the rest of the run, in every file.  A `fix` replaces the match with what it writes, so a `fix` that
-writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin.
+skipped for the rest of the run, in every file; a note at the end names them and the later files they were skipped
+in.  A `fix` replaces the match with what it writes, so a `fix` that
+writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin;
+a syntax error inside a rule (a `;` in a closure) is reported where it is.
 
 ### Using plugins
 
@@ -150,6 +158,28 @@ overlap (`f(f(1))`), the outer one is applied and the inner one is reported "run
 `charmi.toml:7: error: ...`, and a misspelt rule name gets a "did you mean".  `[fmt.rules]` also takes clippy's
 `"warn"` (`"lint"`) and `"deny"` (`"forbid"`).  While writing a plugin, `charmc fmt --rule FILE --check` shows its
 findings alone, without the formatter's diffs.
+
+### In `charmc check`
+
+`charmc check` runs the package's `.Lint` and `.Forbid` rules too, once the code checks without errors, with the
+type checker's answers: `.MethodOn("Option", "is_some")` matches `util.maybe().is_some()` and `t.v.is_some()`
+where `t` is a struct of another module, `.MatchOn` reads the scrutinee's type, and `.Call` compares the function
+sema resolved (an import, an alias or a method call: `.Call("util.Thing.go")` matches `t.go()`).  A type is named
+as sema names it, in full (`util.Thing`) or by its last segment; `?T` is `Option`.  Findings are diagnostics:
+
+```
+warning[W009]: is_some on an option
+ --> src/main.charmi:4:26
+  |
+4 |     let a = util.maybe().is_some()
+  |                          ^^^^^^^^^
+  = note: fmt plugin rule `opt-some`; `// fmt-allow: opt-some` silences it here, `[fmt.rules] opt-some = "allow"` everywhere
+```
+
+a `.Lint` is warning W009, a `.Forbid` error D030 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
+fmt`.  `.Rewrite` rules are left to `charmc fmt`.  Every file of the package is checked (not the standard library
+or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
+slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
 
 ### Plugins from dependencies
 
@@ -175,6 +205,27 @@ on the line above anything holding it that starts a line (an item, a method, a s
 comma, so a reason may follow (`// fmt-allow: unwrap checked above`).  A string holding the text does not count.
 A name in `// fmt-allow:` that no plugin defines is a warning (`warning[fmt-allow]`), so a misspelling does not
 silently silence nothing; `--rule FILE` does not warn, since the package's other plugins are not loaded then.
+
+### In the editor
+
+The language server (`charmc lsp`) runs the package's plugins on each open file when it publishes the file's
+diagnostics: every lint, forbid and rewrite finding is a diagnostic with source `charmi-fmt` and the rule's name as
+its code, an error for a forbidden match, a warning for a lint and an information for a rewrite (after
+`[fmt.rules]`), shown from where `charmc fmt` reports it to the end of the match on that line.  Its quick fixes:
+
+* *Apply fmt rule `NAME`* (a rewrite rule, preferred): the match replaced by the rule's `rewrite`, as `charmc fmt`
+  would write it (before formatting);
+* *Allow `NAME` on this line (// fmt-allow)*: `// fmt-allow: NAME` on a new line above the finding's line with
+  its indentation, or `NAME,` added to the `// fmt-allow:` comment already alone on that line.
+
+The findings of a text are cached in the build cache (`$XDG_CACHE_HOME/charmi/fmt/`, `charmi cache stats` and
+`clean` count it; `CHARMI_NO_CACHE` turns it off), keyed by the text, the loaded rules (the plugins and
+`[fmt.rules]`) and the compiler, so reopening or reanalyzing a text does not match the rules again.  A mistake in
+`[fmt]` or a plugin goes to the server's log (in VS Code, the *Charmi Language Server* output) as `charmc fmt`
+prints it; the rules that loaded still run.  The program of rules with `where` / `fix` code is started once and
+kept while the plugins stay the same.  The
+`fmtPlugins: false` initialization option turns the findings off; in VS Code, the setting
+`charmi.fmtPlugins.enable`.
 
 ### One-shot rules
 
