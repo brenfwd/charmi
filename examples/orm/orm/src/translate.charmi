@@ -1,0 +1,1737 @@
+// orm.translate: the compile-time SQL front end of the `query` macro.
+//
+// It reads the tokens of `db.query { SELECT .. }`, checks every name and
+// comparison against the schema, and renders the statement once, in the
+// dialect's spelling, with numbered placeholders.  Nothing here runs in the
+// program: the macro splices the rendered SQL in as a string constant,
+// beside a typed binder and row decoder (sql.charmi), so there is no SQL
+// built or parsed at run time and no way to splice a value into the text.
+//
+// Every helper takes its state as a comptime value and returns the new one
+// (`fn clause(comptime st: St) St { comptime { .. } }`): comptime code
+// cannot pass a `&mut` (D-142), and a body that reports with
+// `@compile_error_at` must be comptime code.  Errors point at the SQL token
+// that is wrong, in the caller's file.
+//
+// Supported (slice 1): SELECT [DISTINCT] items FROM t [AS a] ([INNER|LEFT]
+// JOIN t [AS b] ON cond | , t)* [WHERE cond] [GROUP BY cols] [HAVING cond]
+// [ORDER BY expr [ASC|DESC], ..] [LIMIT n] [OFFSET n].  Items: `*`, a
+// column, COUNT/SUM/MIN/MAX/AVG of a column or `*`, each `AS name`.
+// Conditions: comparisons, AND/OR/NOT, IS [NOT] NULL, LIKE, arithmetic,
+// parentheses, literals, and `$name` / `$(expr)` parameters bound to typed
+// Charmi values.
+
+import std.mem
+import std.meta.text
+
+// ---------------------------------------------------------------------------
+// The schema, as the translator sees it
+
+/// The SQL type of a value.  `Any` is a value the translator does not type
+/// (a parenthesized expression), compatible with everything.
+pub const Kind = enum { Int, Real, Text, Bool, Null, Any }
+
+/// One column of the schema: `table` and `field` index the Charmi types
+/// (`S.fields[table].ty.fields[field]`), so generated code can name them.
+pub const Column = struct {
+    pub name: []u8,
+    pub kind: Kind,
+    pub nullable: bool,
+    pub table: usize,
+    pub field: usize,
+    pub primary: bool,
+    pub unique: bool,
+    pub indexed: bool,
+}
+
+pub const Table = struct { pub name: []u8, pub first: usize, pub count: usize }
+
+pub const MAX_TABLES: usize = 16
+pub const MAX_COLUMNS: usize = 256
+
+pub const Schema = struct {
+    pub tables: [MAX_TABLES]Table,
+    pub ntables: usize,
+    pub columns: [MAX_COLUMNS]Column,
+    pub ncolumns: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+
+/// A token of the query, flattened: a `( .. )` group becomes `Open`, its
+/// tokens, `Close`.
+pub const Tk = enum { Word, Int, Real, Str, Punct, Open, Close, End }
+
+pub const Tok = struct {
+    pub k: Tk,
+    pub text: []u8,
+    /// `text` in upper case, for keywords (SQL keywords ignore case).
+    pub up: []u8,
+    pub span: Span,
+    /// The group of an `Open`, so `$( expr )` can hand its code on.
+    pub tree: TokenTree,
+}
+
+/// The type of a value in a condition or a result column.  `column` is the
+/// schema column it is (exactly typed in Charmi), when it is one.
+pub const Ty = struct {
+    pub kind: Kind,
+    pub nullable: bool,
+    pub column: ?usize,
+    /// The parameter it is, until a comparison gives it a type.
+    pub param: ?usize,
+}
+
+const UNTYPED = Ty { kind: Kind.Any, nullable: false, column: None, param: None }
+
+/// A table in FROM: `alias` is how columns name it.
+pub const From = struct { pub table: usize, pub alias: []u8, pub nullable: bool }
+
+/// A result column: the field `name` of the row struct.
+pub const Out = struct { pub name: []u8, pub ty: Ty, pub span: Span, pub aggregate: bool }
+
+/// A `$name` / `$( expr )`: `code` is the caller's expression.
+pub const Param = struct { pub code: Tokens, pub ty: Ty, pub span: Span }
+
+pub const MAX_TOKENS: usize = 256
+pub const MAX_FROM: usize = 8
+pub const MAX_OUT: usize = 32
+pub const MAX_PARAMS: usize = 16
+
+/// The translator's state, threaded through the clause functions.
+pub const St = struct {
+    pub schema: Schema,
+    pub toks: [MAX_TOKENS]Tok,
+    pub n: usize,
+    pub pos: usize,
+    pub sql: []u8,
+    pub from: [MAX_FROM]From,
+    pub nfrom: usize,
+    pub out: [MAX_OUT]Out,
+    pub nout: usize,
+    pub params: [MAX_PARAMS]Param,
+    pub nparams: usize,
+    /// Columns written outside an aggregate in the select list, and those
+    /// GROUP BY names: a grouped query may only show grouped columns.
+    pub plain: [MAX_OUT]usize,
+    pub plain_at: [MAX_OUT]Span,
+    pub nplain: usize,
+    pub grouped: [MAX_OUT]usize,
+    pub ngrouped: usize,
+    pub has_aggregate: bool,
+    pub has_group: bool,
+    /// The FROM entry the last column reference named (`column_ref`): a
+    /// self-join has two entries of one table, told apart by this.
+    pub ref_from: usize,
+    /// The clause being read when aggregates are not allowed in it (`WHERE`,
+    /// `ON`), else "".
+    pub no_aggregates: []u8,
+}
+
+// ---------------------------------------------------------------------------
+// Small comptime helpers
+
+fn cat(comptime a: []u8, comptime b: []u8, comptime c: []u8) []u8 {
+    comptime { text.concat(a, text.concat(b, c)) }
+}
+
+/// `"name"`: an identifier quoted for the dialect (SQL's double quotes).
+pub fn quoted(comptime name: []u8) []u8 { cat("\"", name, "\"") }
+
+fn upper(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for b in s {
+            let c = if b >= b'a' and b <= b'z' { b - 32 } else { b }
+            out = text.concat(out, text.fmt("{}", ascii_char(c)))
+        }
+        out
+    }
+}
+
+fn ascii_char(comptime c: u8) []u8 {
+    comptime {
+        let table =
+            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        if c < 32 or c > 126 { "?" } else { table[(c - 32) as usize..(c - 31) as usize] }
+    }
+}
+
+/// The edit distance of `a` and `b` (for did-you-mean), capped at 3.
+fn distance(comptime a: []u8, comptime b: []u8) usize {
+    comptime {
+        let too_long = a.len > 24 or b.len > 24
+        var prev: [25]usize = [0usize] ** 25
+        var cur: [25]usize = [0usize] ** 25
+        var j: usize = 0
+        while j <= b.len and not too_long {
+            prev[j] = j
+            j += 1
+        }
+        var i: usize = 1
+        while i <= a.len and not too_long {
+            cur[0] = i
+            j = 1
+            while j <= b.len {
+                let same = upper_byte(a[i - 1]) == upper_byte(b[j - 1])
+                let sub = prev[j - 1] + (if same { 0usize } else { 1usize })
+                let del = prev[j] + 1
+                let ins = cur[j - 1] + 1
+                cur[j] = if sub <= del and sub <= ins {
+                    sub
+                } else if del <= ins {
+                    del
+                } else {
+                    ins
+                }
+                j += 1
+            }
+            prev = cur
+            i += 1
+        }
+        if too_long or prev[b.len] > 3 { 3 } else { prev[b.len] }
+    }
+}
+
+fn upper_byte(b: u8) u8 { if b >= b'a' and b <= b'z' { b - 32 } else { b } }
+
+/// `" (did you mean `x`?)"` for the closest of `names`, or "".
+fn did_you_mean(comptime wrong: []u8, comptime names: [][]u8) []u8 {
+    comptime {
+        var best: []u8 = ""
+        var best_d: usize = 3
+        for n in names {
+            let d = distance(wrong, n)
+            if d < best_d {
+                best = n
+                best_d = d
+            }
+        }
+        if best.len == 0 { "" } else { cat("\n  help: did you mean `", best, "`?") }
+    }
+}
+
+pub fn kind_name(comptime k: Kind) []u8 {
+    match k {
+        .Int => "an integer",
+        .Real => "a real number",
+        .Text => "text",
+        .Bool => "a boolean",
+        .Null => "NULL",
+        .Any => "a value",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading tokens
+
+/// The tokens of `q`, flattened (parentheses become `Open` / `Close`), with
+/// `End` last.  Braces and brackets are not SQL: an error at them.
+pub fn flatten(comptime schema: Schema, comptime q: Tokens) St {
+    comptime {
+        let first = q.get(0)
+            ?? @compile_error_at(q.span(), "an empty query: write `SELECT .. FROM ..`")
+        let none = Tok { k: Tk.End, text: "", up: "", span: q.span(), tree: first }
+        var st = St {
+            schema: schema,
+            toks: [none] ** MAX_TOKENS,
+            n: 0,
+            pos: 0,
+            sql: "",
+            from: [From { table: 0, alias: "", nullable: false }] ** MAX_FROM,
+            nfrom: 0,
+            out: [Out { name: "", ty: UNTYPED, span: q.span(), aggregate: false }] ** MAX_OUT,
+            nout: 0,
+            params: [Param { code: q, ty: UNTYPED, span: q.span() }] ** MAX_PARAMS,
+            nparams: 0,
+            plain: [0usize] ** MAX_OUT,
+            plain_at: [q.span()] ** MAX_OUT,
+            nplain: 0,
+            grouped: [0usize] ** MAX_OUT,
+            ngrouped: 0,
+            has_aggregate: false,
+            has_group: false,
+            ref_from: 0,
+            no_aggregates: "",
+        }
+        st = push_tokens(st, q)
+        if st.n >= MAX_TOKENS {
+            @compile_error_at(q.span(), "the query is too long for this example (256 tokens)")
+        }
+        st.toks[st.n] = Tok {
+            k: Tk.End,
+            text: "",
+            up: "",
+            span: st.toks[st.n - 1].span,
+            tree: first
+        }
+        st
+    }
+}
+
+fn push_tokens(comptime st0: St, comptime q: Tokens) St {
+    comptime {
+        var st = st0
+        for t in q {
+            if st.n + 2 >= MAX_TOKENS {
+                @compile_error_at(q.span(), "the query is too long for this example (256 tokens)")
+            }
+            match t {
+                .Token(tok) => {
+                    let k = match tok.kind {
+                        .Ident | .Keyword => Tk.Word,
+                        .Int => Tk.Int,
+                        .Float => Tk.Real,
+                        .Str => Tk.Str,
+                        .Char => @compile_error_at(
+                            tok.span,
+                            "SQL text is written in double quotes here: `\"text\"` (a Charmi string)",
+                        ),
+                        _ => Tk.Punct,
+                    }
+                    let up = if k == Tk.Word { upper(tok.text) } else { tok.text }
+                    st.toks[st.n] = Tok { k: k, text: tok.text, up: up, span: tok.span, tree: t }
+                    st.n += 1
+                },
+                .Group(g) => {
+                    if not (g.delim is .Paren) {
+                        @compile_error_at(g.span, "SQL groups use parentheses `( .. )`")
+                    }
+                    st.toks[st.n] = Tok { k: Tk.Open, text: "(", up: "(", span: g.span, tree: t }
+                    st.n += 1
+                    st = push_tokens(st, g.tokens)
+                    st.toks[st.n] = Tok { k: Tk.Close, text: ")", up: ")", span: g.span, tree: t }
+                    st.n += 1
+                },
+            }
+        }
+        st
+    }
+}
+
+/// Words that end an expression or a list.
+fn is_clause(comptime t: Tok) bool {
+    comptime {
+        var found = t.k == Tk.End or t.k == Tk.Close
+        if t.k == Tk.Word {
+            for w in CLAUSE_WORDS { if mem.eql(t.up, w) { found = true } }
+        }
+        found
+    }
+}
+
+const CLAUSE_WORDS = [
+    "FROM",
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "ON",
+    "CROSS",
+]
+
+fn is_word(comptime t: Tok, comptime w: []u8) bool {
+    comptime { t.k == Tk.Word and mem.eql(t.up, w) }
+}
+
+fn is_punct(comptime t: Tok, comptime p: []u8) bool {
+    comptime { t.k == Tk.Punct and mem.eql(t.text, p) }
+}
+
+fn describe_tok(comptime t: Tok) []u8 {
+    comptime { if t.k == Tk.End { "the end of the query" } else { cat("`", t.text, "`") } }
+}
+
+fn expect_word(comptime st0: St, comptime w: []u8) St {
+    comptime {
+        var st = st0
+        let t = st.toks[st.pos]
+        if not is_word(t, w) {
+            @compile_error_at(
+                t.span,
+                cat("expected `", w, text.concat("`, found ", describe_tok(t))),
+            )
+        }
+        st.pos += 1
+        st
+    }
+}
+
+fn emit(comptime st0: St, comptime s: []u8) St {
+    comptime {
+        var st = st0
+        st.sql = text.concat(st.sql, s)
+        st
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+fn find_table(comptime st: St, comptime t: Tok) usize {
+    comptime {
+        var i: usize = 0
+        var found: ?usize = None
+        var names: [MAX_TABLES][]u8 = [""] ** MAX_TABLES
+        while i < st.schema.ntables {
+            if same_name(st.schema.tables[i].name, t.text) { found = Some(i) }
+            names[i] = st.schema.tables[i].name
+            i += 1
+        }
+        found
+            ?? @compile_error_at(
+                t.span,
+                cat(
+                    "no table `",
+                    t.text,
+                    text.concat(
+                        "` in the schema",
+                        did_you_mean(t.text, names[0..st.schema.ntables]),
+                    ),
+                ),
+            )
+    }
+}
+
+/// The column a name or `alias.name` at `st.pos` refers to; moves past it.
+fn column_ref(comptime st0: St) (St, usize) {
+    comptime {
+        var st = st0
+        let t = st.toks[st.pos]
+        if is_punct(st.toks[st.pos + 1], ".") and st.toks[st.pos + 2].k == Tk.Word {
+            let col = st.toks[st.pos + 2]
+            st.pos += 3
+            var at: ?usize = None
+            var aliases: [MAX_FROM][]u8 = [""] ** MAX_FROM
+            var f: usize = 0
+            while f < st.nfrom {
+                if same_name(st.from[f].alias, t.text) { at = Some(f) }
+                aliases[f] = st.from[f].alias
+                f += 1
+            }
+            let table = at
+                ?? @compile_error_at(
+                    t.span,
+                    cat(
+                        "no table named `",
+                        t.text,
+                        text.concat("` in FROM", did_you_mean(t.text, aliases[0..st.nfrom])),
+                    ),
+                )
+            st.ref_from = table
+            (st, column_of(st, table, col))
+        } else {
+            column_by_name(st)
+        }
+    }
+}
+
+/// An unqualified column name at `st.pos`: it must be in exactly one table.
+fn column_by_name(comptime st0: St) (St, usize) {
+    comptime {
+        var st = st0
+        let t = st.toks[st.pos]
+        st.pos += 1
+        var found: ?usize = None
+        var where_: usize = 0
+        var f: usize = 0
+        while f < st.nfrom {
+            let tb = st.schema.tables[st.from[f].table]
+            var c = tb.first
+            while c < tb.first + tb.count {
+                if same_name(st.schema.columns[c].name, t.text) {
+                    if found.is_some() {
+                        @compile_error_at(
+                            t.span,
+                            cat(
+                                "`",
+                                t.text,
+                                cat(
+                                    "` is a column of both `",
+                                    st.from[where_].alias,
+                                    cat(
+                                        "` and `",
+                                        st.from[f].alias,
+                                        cat(
+                                            "`\n  help: write `",
+                                            st.from[where_].alias,
+                                            cat(".", t.text, "` or name the other table"),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                    found = Some(c)
+                    where_ = f
+                }
+                c += 1
+            }
+            f += 1
+        }
+        st.ref_from = where_
+        match found {
+            Some(c) => (st, c),
+            None => {
+                var names: [MAX_COLUMNS][]u8 = [""] ** MAX_COLUMNS
+                var k: usize = 0
+                f = 0
+                while f < st.nfrom {
+                    let tb = st.schema.tables[st.from[f].table]
+                    var c = tb.first
+                    while c < tb.first + tb.count {
+                        names[k] = st.schema.columns[c].name
+                        k += 1
+                        c += 1
+                    }
+                    f += 1
+                }
+                @compile_error_at(
+                    t.span,
+                    cat(
+                        "no column `",
+                        t.text,
+                        text.concat("` in the tables of FROM", did_you_mean(t.text, names[0..k])),
+                    ),
+                )
+            },
+        }
+    }
+}
+
+fn column_of(comptime st: St, comptime f: usize, comptime col: Tok) usize {
+    comptime {
+        let tb = st.schema.tables[st.from[f].table]
+        var names: [MAX_COLUMNS][]u8 = [""] ** MAX_COLUMNS
+        var found: ?usize = None
+        var c = tb.first
+        while c < tb.first + tb.count {
+            if same_name(st.schema.columns[c].name, col.text) { found = Some(c) }
+            names[c - tb.first] = st.schema.columns[c].name
+            c += 1
+        }
+        found
+            ?? @compile_error_at(
+                col.span,
+                cat(
+                    "table `",
+                    tb.name,
+                    cat(
+                        "` has no column `",
+                        col.text,
+                        text.concat("`", did_you_mean(col.text, names[0..tb.count])),
+                    ),
+                ),
+            )
+    }
+}
+
+/// `"alias"."column"` of column `c` through FROM entry `st.ref_from` (the
+/// one `column_ref` resolved it in).
+fn column_sql(comptime st: St, comptime c: usize) []u8 {
+    cat(quoted(st.from[st.ref_from].alias), ".", quoted(st.schema.columns[c].name))
+}
+
+/// The type of column `c` as FROM entry `st.ref_from` sees it: a LEFT JOIN's
+/// columns may be NULL.
+fn column_ty(comptime st: St, comptime c: usize) Ty {
+    let col = st.schema.columns[c]
+    let nullable = col.nullable or st.from[st.ref_from].nullable
+    Ty { kind: col.kind, nullable: nullable, column: Some(c), param: None }
+}
+
+// ---------------------------------------------------------------------------
+// FROM
+
+/// `FROM t [AS a] ([INNER|LEFT] JOIN t [AS b] ON cond | , t [AS c])*`.
+pub fn from_clause(comptime st0: St) St {
+    comptime {
+        var st = expect_word(st0, "FROM")
+        st = emit(st, " FROM ")
+        st = from_item(st, false)
+        loop {
+            let t = st.toks[st.pos]
+            if is_punct(t, ",") {
+                st.pos += 1
+                st = emit(st, ", ")
+                st = from_item(st, false)
+            } else if is_word(t, "JOIN") or
+                is_word(t, "INNER") or
+                is_word(t, "LEFT") or
+                is_word(t, "CROSS") {
+                let left = is_word(t, "LEFT")
+                let cross = is_word(t, "CROSS")
+                if not is_word(t, "JOIN") { st.pos += 1 }
+                if left and is_word(st.toks[st.pos], "OUTER") { st.pos += 1 }
+                st = expect_word(st, "JOIN")
+                st = emit(
+                    st,
+                    if left { " LEFT JOIN " } else if cross { " CROSS JOIN " } else { " JOIN " },
+                )
+                st = from_item(st, left)
+                if not cross {
+                    st = expect_word(st, "ON")
+                    st = emit(st, " ON ")
+                    st.no_aggregates = "ON"
+                    st = condition(st)
+                    st.no_aggregates = ""
+                }
+            } else {
+                break
+            }
+        }
+        st
+    }
+}
+
+fn from_item(comptime st0: St, comptime nullable: bool) St {
+    comptime {
+        var st = st0
+        let t = st.toks[st.pos]
+        if t.k != Tk.Word {
+            @compile_error_at(t.span, text.concat("expected a table name, found ", describe_tok(t)))
+        }
+        let table = find_table(st, t)
+        st.pos += 1
+        var alias = t.text
+        if is_word(st.toks[st.pos], "AS") { st.pos += 1 }
+        let a = st.toks[st.pos]
+        if a.k == Tk.Word and not is_clause(a) and not is_word(a, "WHERE") {
+            alias = a.text
+            st.pos += 1
+        }
+        var f: usize = 0
+        while f < st.nfrom {
+            if mem.eql(st.from[f].alias, alias) {
+                @compile_error_at(
+                    t.span,
+                    cat(
+                        "`",
+                        alias,
+                        "` is already a table of this query\n  help: give one of them another name: `AS other`",
+                    ),
+                )
+            }
+            f += 1
+        }
+        if st.nfrom >= MAX_FROM {
+            @compile_error_at(t.span, "too many tables in FROM for this example (8)")
+        }
+        st.from[st.nfrom] = From { table: table, alias: alias, nullable: nullable }
+        st.nfrom += 1
+        st = emit(st, quoted(st.schema.tables[table].name))
+        if not mem.eql(alias, t.text) { st = emit(st, text.concat(" AS ", quoted(alias))) }
+        st
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conditions
+
+/// A WHERE / ON / HAVING condition, up to the next clause word at its level.
+/// Each comparison's two sides must have compatible types; a parameter takes
+/// the type of what it is compared with.
+pub fn condition(comptime st0: St) St {
+    comptime {
+        var st = st0
+        var depth: usize = 0
+        var cmp: ?Tok = None        // a pending comparison operator,
+        var cmp_left: Ty = UNTYPED  // its left operand,
+        var cmp_at: ?Span = None    // and the first token of its right side
+        var arith = false           // a pending arithmetic operator
+        var arith_left: Ty = UNTYPED
+        var last: ?Ty = None        // the operand just read
+        var dangling: ?Tok = None   // an operator still waiting for its right side
+        let start = st.toks[st.pos]
+        if is_clause(start) {
+            @compile_error_at(
+                start.span,
+                text.concat("expected a condition, found ", describe_tok(start)),
+            )
+        }
+        loop {
+            let t = st.toks[st.pos]
+            let stops = t.k == Tk.End or t.k == Tk.Close or (depth == 0 and is_clause(t))
+            // The right side of a comparison ends here: check it, as one value.
+            if cmp.is_some() and last.is_some() and (stops or ends_value(t)) {
+                st = compare(st, cmp_left, last ?? UNTYPED, cmp ?? t, cmp_at ?? t.span)
+                cmp = None
+                cmp_at = None
+                last = Some(scalar(Kind.Bool))
+            }
+            if stops {
+                match dangling {
+                    Some(op) => { @compile_error_at(op.span, dangling_text(op)) },
+                    None => {},
+                }
+            }
+            if t.k == Tk.End or (depth == 0 and (is_clause(t) or t.k == Tk.Close)) { break }
+            var operand: ?Ty = None
+            var at = t.span
+            if t.k == Tk.Open {
+                depth += 1
+                st.pos += 1
+                st = emit(st, "(")
+                cmp = None
+                cmp_at = None
+                arith = false
+                last = None
+                dangling = None
+                continue
+            }
+            if t.k == Tk.Close {
+                depth -= 1
+                st.pos += 1
+                st = emit(st, ")")
+                operand = Some(UNTYPED)
+            } else if is_word(t, "AND") or is_word(t, "OR") {
+                match dangling {
+                    Some(op) => { @compile_error_at(op.span, dangling_text(op)) },
+                    None => {},
+                }
+                st = emit(st, cat(" ", t.up, " "))
+                st.pos += 1
+                arith = false
+                last = None
+                dangling = Some(t)
+                continue
+            } else if is_word(t, "NOT") {
+                st.pos += 1
+                if last.is_some() {
+                    // `x NOT LIKE ..`, `x NOT IN (..)`, `x NOT BETWEEN .. AND ..`
+                    let n = st.toks[st.pos]
+                    if not (is_word(n, "LIKE") or is_word(n, "IN") or is_word(n, "BETWEEN")) {
+                        @compile_error_at(
+                            n.span,
+                            text.concat(
+                                "expected LIKE, IN or BETWEEN after `NOT`, found ",
+                                describe_tok(n),
+                            ),
+                        )
+                    }
+                    st = emit(st, " NOT")
+                } else {
+                    st = emit(st, " NOT ")
+                    dangling = Some(t)
+                }
+                continue
+            } else if is_word(t, "IS") {
+                // `x IS [NOT] NULL`
+                if last.is_none() {
+                    @compile_error_at(t.span, "`IS` needs a value on its left")
+                }
+                st.pos += 1
+                st = emit(st, " IS ")
+                if is_word(st.toks[st.pos], "NOT") {
+                    st.pos += 1
+                    st = emit(st, "NOT ")
+                }
+                let n = st.toks[st.pos]
+                if not is_word(n, "NULL") {
+                    @compile_error_at(
+                        n.span,
+                        text.concat("expected `NULL` after `IS`, found ", describe_tok(n)),
+                    )
+                }
+                st.pos += 1
+                st = emit(st, "NULL")
+                last = Some(scalar(Kind.Bool))
+                continue
+            } else if is_word(t, "IN") or is_word(t, "BETWEEN") {
+                if last.is_none() {
+                    @compile_error_at(t.span, cat("`", t.up, "` needs a value on its left"))
+                }
+                st = if is_word(t, "IN") {
+                    in_list(st, last ?? UNTYPED)
+                } else {
+                    between(st, last ?? UNTYPED)
+                }
+                last = Some(scalar(Kind.Bool))
+                continue
+            } else if is_word(t, "EXISTS") {
+                @compile_error_at(
+                    t.span,
+                    "EXISTS and subqueries are not supported yet\n  help: join the table instead, or run a second query",
+                )
+            } else if is_word(t, "LIKE") or is_comparison(t) {
+                if last.is_none() {
+                    @compile_error_at(t.span, cat("`", t.up, "` needs a value on its left"))
+                }
+                st = comparison_sql(st, t).0
+                cmp_left = last ?? UNTYPED
+                cmp = Some(t)
+                last = None
+                dangling = Some(t)
+                continue
+            } else if is_arith(t) {
+                if last.is_none() and mem.eql(t.text, "-") {
+                    // A sign: the operator and operand before it stay pending.
+                    st.pos += 1
+                    st = emit(st, "-")
+                    continue
+                }
+                if last.is_none() {
+                    @compile_error_at(t.span, cat("`", t.text, "` needs a value on its left"))
+                }
+                st.pos += 1
+                st = emit(st, cat(" ", t.text, " "))
+                arith_left = last ?? UNTYPED
+                arith = true
+                last = None
+                dangling = Some(t)
+                continue
+            } else if t.k == Tk.Word and st.toks[st.pos + 1].k == Tk.Open {
+                if is_aggregate(t) {
+                    if st.no_aggregates.len > 0 {
+                        @compile_error_at(
+                            t.span,
+                            cat(
+                                "an aggregate cannot be used in ",
+                                st.no_aggregates,
+                                "\n  help: filter groups after GROUP BY with `HAVING`",
+                            ),
+                        )
+                    }
+                    st.has_aggregate = true
+                }
+                let r = function_call(st)
+                st = r.0
+                operand = Some(r.1)
+            } else {
+                let r = value(st)
+                st = r.0
+                operand = Some(r.1)
+            }
+            // An operand was read: combine it with pending arithmetic.
+            dangling = None
+            var ty = operand ?? UNTYPED
+            if arith {
+                let r = arith_result(st, arith_left, ty)
+                st = r.0
+                ty = r.1
+                arith = false
+            }
+            if cmp.is_some() and cmp_at.is_none() { cmp_at = Some(at) }
+            last = Some(ty)
+        }
+        if depth != 0 { @compile_error_at(st.toks[st.pos].span, "a `(` is not closed") }
+        st
+    }
+}
+
+/// An operator that ends the right side of a comparison.
+fn ends_value(comptime t: Tok) bool {
+    comptime {
+        is_comparison(t) or
+            is_word(t, "AND") or
+            is_word(t, "OR") or
+            is_word(t, "NOT") or
+            is_word(t, "IS") or
+            is_word(t, "LIKE") or
+            is_word(t, "IN") or
+            is_word(t, "BETWEEN")
+    }
+}
+
+fn dangling_text(comptime op: Tok) []u8 {
+    comptime {
+        if is_word(op, "AND") or is_word(op, "OR") or is_word(op, "NOT") {
+            cat("`", op.up, "` needs a condition after it")
+        } else {
+            cat("`", op.up, "` needs a value on its right")
+        }
+    }
+}
+
+fn scalar(comptime k: Kind) Ty {
+    comptime { Ty { kind: k, nullable: false, column: None, param: None } }
+}
+
+/// A literal, a `$parameter` or a column: one value of a condition.
+fn value(comptime st0: St) (St, Ty) {
+    comptime {
+        var st = st0
+        let t = st.toks[st.pos]
+        if is_punct(t, "-") {
+            st.pos += 1
+            st = emit(st, "-")
+            return value(st)
+        }
+        if is_punct(t, "$") {
+            return parameter(st)
+        }
+        if t.k == Tk.Int or t.k == Tk.Real {
+            st = emit(st, number_sql(t))
+            st.pos += 1
+            return (st, scalar(if t.k == Tk.Int { Kind.Int } else { Kind.Real }))
+        }
+        if t.k == Tk.Str {
+            st = emit(st, sql_string(t))
+            st.pos += 1
+            return (st, scalar(Kind.Text))
+        }
+        if is_word(t, "NULL") {
+            st = emit(st, "NULL")
+            st.pos += 1
+            return (st, Ty { kind: Kind.Null, nullable: true, column: None, param: None })
+        }
+        if is_word(t, "TRUE") or is_word(t, "FALSE") {
+            st = emit(st, t.up)
+            st.pos += 1
+            return (st, scalar(Kind.Bool))
+        }
+        if t.k == Tk.Word {
+            let r = column_ref(st)
+            st = emit(r.0, column_sql(r.0, r.1))
+            return (st, column_ty(st, r.1))
+        }
+        @compile_error_at(t.span, text.concat("unexpected ", describe_tok(t)))
+    }
+}
+
+/// A number token as SQL: Charmi's `_` separators and type suffix (`5i64`,
+/// `1_000`, `2.5f64`) are dropped.
+fn number_sql(comptime t: Tok) []u8 {
+    comptime {
+        let s = t.text
+        let hex = s.len > 1 and s[0] == b'0' and (s[1] == b'x' or s[1] == b'X')
+        var out: []u8 = ""
+        var i: usize = 0
+        while i < s.len {
+            let b = s[i]
+            let suffix = not hex and (b == b'i' or b == b'u' or b == b'f')
+            if suffix { break }
+            if b != b'_' { out = cat(out, ascii_char(b), "") }
+            i += 1
+        }
+        out
+    }
+}
+
+/// `IN (a, b, ..)`: each value must compare with the left operand.
+fn in_list(comptime st0: St, comptime left: Ty) St {
+    comptime {
+        var st = st0
+        let in_tok = st.toks[st.pos]
+        st.pos += 1
+        let open = st.toks[st.pos]
+        if open.k != Tk.Open {
+            @compile_error_at(
+                open.span,
+                text.concat("expected `(` after IN, found ", describe_tok(open)),
+            )
+        }
+        if is_word(st.toks[st.pos + 1], "SELECT") {
+            @compile_error_at(
+                st.toks[st.pos + 1].span,
+                "subqueries are not supported yet\n  help: list the values: `IN ($a, $b)`",
+            )
+        }
+        st.pos += 1
+        st = emit(st, " IN (")
+        loop {
+            let at = st.toks[st.pos]
+            let r = value(st)
+            st = compare(r.0, left, r.1, in_tok, at.span)
+            let n = st.toks[st.pos]
+            st.pos += 1
+            if is_punct(n, ",") {
+                st = emit(st, ", ")
+            } else if n.k == Tk.Close {
+                st = emit(st, ")")
+                break
+            } else {
+                @compile_error_at(
+                    n.span,
+                    text.concat("expected `,` or `)` in the IN list, found ", describe_tok(n)),
+                )
+            }
+        }
+        st
+    }
+}
+
+/// `BETWEEN lo AND hi`: both bounds must compare with the left operand.
+fn between(comptime st0: St, comptime left: Ty) St {
+    comptime {
+        var st = st0
+        let tok = st.toks[st.pos]
+        st.pos += 1
+        st = emit(st, " BETWEEN ")
+        let lo_at = st.toks[st.pos]
+        let lo = value(st)
+        st = compare(lo.0, left, lo.1, tok, lo_at.span)
+        st = expect_word(st, "AND")
+        st = emit(st, " AND ")
+        let hi_at = st.toks[st.pos]
+        let hi = value(st)
+        compare(hi.0, left, hi.1, tok, hi_at.span)
+    }
+}
+
+/// `l op r` for `+ - * / % ||`: gives a parameter the other side's type, and
+/// the result's type.
+fn arith_result(comptime st0: St, comptime l: Ty, comptime r: Ty) (St, Ty) {
+    comptime {
+        let st = type_params(st0, l, r)
+        let kind = if l.kind == Kind.Real or r.kind == Kind.Real {
+            Kind.Real
+        } else if l.kind == Kind.Any {
+            r.kind
+        } else {
+            l.kind
+        }
+        (st, Ty { kind: kind, nullable: l.nullable or r.nullable, column: None, param: None })
+    }
+}
+
+/// An untyped parameter on one side takes the other side's type.
+fn type_params(comptime st0: St, comptime l: Ty, comptime r: Ty) St {
+    comptime {
+        var st = st0
+        match l.param {
+            Some(p) => { if st.params[p].ty.kind == Kind.Any { st.params[p].ty = param_type(r) } },
+            None => {},
+        }
+        match r.param {
+            Some(p) => { if st.params[p].ty.kind == Kind.Any { st.params[p].ty = param_type(l) } },
+            None => {},
+        }
+        st
+    }
+}
+
+fn is_comparison(comptime t: Tok) bool {
+    comptime {
+        t.k == Tk.Punct and
+            (mem.eql(t.text, "=") or
+                mem.eql(t.text, "==") or
+                mem.eql(t.text, "!=") or
+                mem.eql(t.text, "<") or
+                mem.eql(t.text, "<=") or
+                mem.eql(t.text, ">") or
+                mem.eql(t.text, ">="))
+    }
+}
+
+fn is_arith(comptime t: Tok) bool {
+    comptime {
+        t.k == Tk.Punct and
+            (mem.eql(t.text, "+") or
+                mem.eql(t.text, "-") or
+                mem.eql(t.text, "*") or
+                mem.eql(t.text, "/") or
+                mem.eql(t.text, "%") or
+                mem.eql(t.text, "||"))
+    }
+}
+
+/// Renders a comparison operator (`==` is `=`, `<` `>` is `<>`); moves past it.
+fn comparison_sql(comptime st0: St, comptime t: Tok) (St, []u8) {
+    comptime {
+        var st = st0
+        st.pos += 1
+        var op = t.up
+        if mem.eql(t.text, "==") { op = "=" }
+        if mem.eql(t.text, "<") and is_punct(st.toks[st.pos], ">") {
+            st.pos += 1
+            op = "<>"
+        }
+        st = emit(st, cat(" ", op, " "))
+        (st, op)
+    }
+}
+
+fn type_text(comptime st: St, comptime ty: Ty) []u8 {
+    comptime {
+        match ty.column {
+            Some(c) => cat("`", st.schema.columns[c].name, cat("` (", kind_name(ty.kind), ")")),
+            None => kind_name(ty.kind),
+        }
+    }
+}
+
+/// Checks `l op r`: compatible kinds, no `= NULL`; gives an untyped
+/// parameter the other side's type.
+fn compare(
+    comptime st0: St,
+    comptime l: Ty,
+    comptime r: Ty,
+    comptime op: Tok,
+    comptime at: Span,
+) St {
+    comptime {
+        var st = st0
+        if l.kind == Kind.Null or r.kind == Kind.Null {
+            @compile_error_at(
+                op.span,
+                "a comparison with NULL is never true\n  help: write `IS NULL` or `IS NOT NULL`",
+            )
+        }
+        st = type_params(st, l, r)
+        let lk = if l.param.is_some() { r.kind } else { l.kind }
+        let rk = if r.param.is_some() { l.kind } else { r.kind }
+        if is_word(op, "LIKE") and
+            (lk != Kind.Text and lk != Kind.Any or rk != Kind.Text and rk != Kind.Any) {
+            @compile_error_at(
+                at,
+                cat(
+                    "LIKE matches text, not ",
+                    type_text(st, if lk != Kind.Text { l } else { r }),
+                    "",
+                ),
+            )
+        }
+        if not compatible(lk, rk) {
+            let col = if l.column.is_some() { l } else { r }
+            @compile_error_at(
+                at,
+                cat(
+                    "cannot compare ",
+                    type_text(st, l),
+                    cat(
+                        " with ",
+                        type_text(st, r),
+                        cat(
+                            "\n  help: compare ",
+                            type_text(st, col),
+                            " with a value of that kind, or bind a Charmi value as a `$parameter`",
+                        ),
+                    ),
+                ),
+            )
+        }
+        st
+    }
+}
+
+fn compatible(comptime a: Kind, comptime b: Kind) bool {
+    comptime {
+        let num_a = a == Kind.Int or a == Kind.Real
+        let num_b = b == Kind.Int or b == Kind.Real
+        let flag = (a == Kind.Bool and b == Kind.Int) or (a == Kind.Int and b == Kind.Bool)
+        a == Kind.Any or b == Kind.Any or (num_a and num_b) or flag or a == b
+    }
+}
+
+/// A parameter compared with `other` binds a value of `other`'s type: the
+/// column's own Charmi type (not optional: NULL is `IS NULL`).
+fn param_type(comptime other: Ty) Ty {
+    comptime { Ty { kind: other.kind, nullable: false, column: other.column, param: None } }
+}
+
+/// `$name` or `$( expr )`: a placeholder `?N` bound to the caller's value.
+fn parameter(comptime st0: St) (St, Ty) {
+    comptime {
+        var st = st0
+        let dollar = st.toks[st.pos]
+        let t = st.toks[st.pos + 1]
+        var code = quote {}
+        if t.k == Tk.Word {
+            code.push(t.tree)
+            st.pos += 2
+        } else if t.k == Tk.Open {
+            code = match t.tree { .Group(g) => g.tokens, .Token(_) => code }
+            st.pos += 2
+            var depth: usize = 1
+            while depth > 0 {
+                if st.toks[st.pos].k == Tk.Open { depth += 1 }
+                if st.toks[st.pos].k == Tk.Close { depth -= 1 }
+                st.pos += 1
+            }
+        } else {
+            @compile_error_at(
+                dollar.span,
+                "a parameter is `$name` or `$(expression)`: a Charmi value bound to the statement",
+            )
+        }
+        if st.nparams >= MAX_PARAMS {
+            @compile_error_at(dollar.span, "too many parameters for this example (16)")
+        }
+        let i = st.nparams
+        st.params[i] = Param { code: code, ty: UNTYPED, span: t.span }
+        st.nparams += 1
+        st = emit(st, text.fmt("?{}", i + 1))
+        (st, Ty { kind: Kind.Any, nullable: false, column: None, param: Some(i) })
+    }
+}
+
+/// `"text"` (a Charmi string token) as an SQL literal `'text'`: its bytes
+/// as written, `'` doubled.  SQL strings have no escapes, so a `\` escape is
+/// refused rather than guessed.
+fn sql_string(comptime lit: Tok) []u8 {
+    comptime {
+        let s = lit.text
+        if s.len < 2 or s[0] != b'"' {
+            @compile_error_at(lit.span, "SQL text is a plain string literal here: `\"text\"`")
+        }
+        var out: []u8 = "'"
+        var start: usize = 1
+        var i: usize = 1
+        while i + 1 < s.len {
+            if s[i] == b'\\' {
+                @compile_error_at(
+                    lit.span,
+                    "SQL text has no escapes\n  help: write the character itself, or bind the value as a `$parameter`",
+                )
+            }
+            if s[i] == b'\'' {
+                out = cat(out, s[start..i + 1], "'")
+                start = i + 1
+            }
+            i += 1
+        }
+        cat(out, s[start..s.len - 1], "'")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates and functions
+
+/// `COUNT(*)`, `COUNT(x)`, `SUM(x)`, `MIN(x)`, `MAX(x)`, `AVG(x)`, `LOWER(x)`,
+/// `UPPER(x)`, `LENGTH(x)` of a column; the result's type.
+fn function_call(comptime st0: St) (St, Ty) {
+    comptime {
+        var st = st0
+        let name = st.toks[st.pos]
+        let arg = st.toks[st.pos + 2]
+        st.pos += 2
+        var ty = UNTYPED
+        if is_punct(arg, "*") {
+            if not is_word(name, "COUNT") {
+                @compile_error_at(
+                    arg.span,
+                    cat("`*` is an argument of COUNT only, not of ", name.up, ""),
+                )
+            }
+            st.pos += 1
+            st = emit(st, "COUNT(*")
+            ty = Ty { kind: Kind.Int, nullable: false, column: None, param: None }
+        } else {
+            if arg.k != Tk.Word {
+                @compile_error_at(arg.span, cat("write a column inside ", name.up, "( .. ) here"))
+            }
+            let r = column_ref(st)
+            st = r.0
+            let col = column_ty(st, r.1)
+            if is_word(name, "COUNT") {
+                ty = Ty { kind: Kind.Int, nullable: false, column: None, param: None }
+            } else if is_word(name, "SUM") or is_word(name, "AVG") {
+                if col.kind != Kind.Int and col.kind != Kind.Real {
+                    @compile_error_at(
+                        arg.span,
+                        cat(
+                            name.up,
+                            " adds numbers, and ",
+                            text.concat(type_text(st, col), " is not one"),
+                        ),
+                    )
+                }
+                let k = if is_word(name, "AVG") { Kind.Real } else { col.kind }
+                ty = Ty { kind: k, nullable: true, column: None, param: None }
+            } else if is_word(name, "MIN") or is_word(name, "MAX") {
+                ty = Ty { kind: col.kind, nullable: true, column: col.column, param: None }
+            } else if is_word(name, "LOWER") or is_word(name, "UPPER") {
+                ty = Ty { kind: Kind.Text, nullable: col.nullable, column: None, param: None }
+            } else if is_word(name, "LENGTH") {
+                ty = Ty { kind: Kind.Int, nullable: col.nullable, column: None, param: None }
+            } else {
+                @compile_error_at(
+                    name.span,
+                    cat(
+                        "unknown function `",
+                        name.text,
+                        "`\n  help: this example knows COUNT, SUM, MIN, MAX, AVG, LOWER, UPPER and LENGTH",
+                    ),
+                )
+            }
+            st = emit(st, cat(name.up, "(", column_sql(st, r.1)))
+        }
+        let close = st.toks[st.pos]
+        if close.k != Tk.Close {
+            @compile_error_at(close.span, text.concat("expected `)`, found ", describe_tok(close)))
+        }
+        st.pos += 1
+        st = emit(st, ")")
+        (st, ty)
+    }
+}
+
+fn is_aggregate(comptime t: Tok) bool {
+    comptime {
+        is_word(t, "COUNT") or
+            is_word(t, "SUM") or
+            is_word(t, "MIN") or
+            is_word(t, "MAX") or
+            is_word(t, "AVG")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SELECT
+
+/// The select list, from `st.pos` up to FROM.
+pub fn select_list(comptime st0: St) St {
+    comptime {
+        var st = st0
+        loop {
+            let t = st.toks[st.pos]
+            if is_word(t, "FROM") or t.k == Tk.End {
+                @compile_error_at(
+                    t.span,
+                    text.concat("expected a result column, found ", describe_tok(t)),
+                )
+            }
+            if st.nout > 0 { st = emit(st, ", ") }
+            if is_punct(t, "*") {
+                st.pos += 1
+                st = all_columns(st, t.span)
+            } else {
+                st = select_item(st)
+            }
+            let n = st.toks[st.pos]
+            if is_punct(n, ",") {
+                st.pos += 1
+            } else if is_word(n, "FROM") {
+                break
+            } else {
+                @compile_error_at(
+                    n.span,
+                    text.concat(
+                        "expected `,` or `FROM` after a result column, found ",
+                        describe_tok(n),
+                    ),
+                )
+            }
+        }
+        st
+    }
+}
+
+fn all_columns(comptime st0: St, comptime at: Span) St {
+    comptime {
+        var st = st0
+        var first = true
+        var f: usize = 0
+        while f < st.nfrom {
+            let tb = st.schema.tables[st.from[f].table]
+            st.ref_from = f
+            var c = tb.first
+            while c < tb.first + tb.count {
+                st = check_star_name(st, f, st.schema.columns[c].name, at)
+                if not first { st = emit(st, ", ") }
+                first = false
+                st = emit(st, column_sql(st, c))
+                st = add_out(st, st.schema.columns[c].name, column_ty(st, c), at, false)
+                st = note_plain(st, c, at)
+                c += 1
+            }
+            f += 1
+        }
+        st
+    }
+}
+
+fn select_item(comptime st0: St) St {
+    comptime {
+        var st = st0
+        let t = st.toks[st.pos]
+        var name: []u8 = ""
+        var ty = UNTYPED
+        var aggregate = false
+        if t.k == Tk.Word and st.toks[st.pos + 1].k == Tk.Open {
+            aggregate = is_aggregate(t)
+            let arg = st.toks[st.pos + 2]
+            let r = function_call(st)
+            st = r.0
+            ty = r.1
+            name = call_name(st0)
+            // `function_call` left `ref_from` at its argument's FROM entry.
+            if not aggregate and not is_punct(arg, "*") {
+                st = note_plain(st, call_column(st0) ?? 0, arg.span)
+            }
+        } else if t.k == Tk.Word {
+            let r = column_ref(st)
+            st = r.0
+            st = emit(st, column_sql(st, r.1))
+            ty = column_ty(st, r.1)
+            name = st.schema.columns[r.1].name
+            st = note_plain(st, r.1, t.span)
+        } else {
+            @compile_error_at(
+                t.span,
+                text.concat("expected a column, `*` or an aggregate, found ", describe_tok(t)),
+            )
+        }
+        if aggregate { st.has_aggregate = true }
+        if is_word(st.toks[st.pos], "AS") {
+            let a = st.toks[st.pos + 1]
+            if a.k != Tk.Word {
+                @compile_error_at(
+                    a.span,
+                    text.concat("expected a name after `AS`, found ", describe_tok(a)),
+                )
+            }
+            name = a.text
+            st.pos += 2
+            st = emit(st, text.concat(" AS ", quoted(name)))
+        }
+        add_out(st, name, ty, t.span, aggregate)
+    }
+}
+
+/// The column the argument of the function call at `st.pos` names, when it
+/// names one (no error: the caller reports a bad column).
+fn call_column(comptime st: St) ?usize {
+    comptime {
+        let arg = st.toks[st.pos + 2]
+        let qualified = is_punct(st.toks[st.pos + 3], ".")
+        let name = if qualified { st.toks[st.pos + 4].text } else { arg.text }
+        var found: ?usize = None
+        var f: usize = 0
+        while f < st.nfrom and arg.k == Tk.Word {
+            let tb = st.schema.tables[st.from[f].table]
+            var c = tb.first
+            while c < tb.first + tb.count {
+                let here = not qualified or same_name(st.from[f].alias, arg.text)
+                if here and same_name(st.schema.columns[c].name, name) and found.is_none() {
+                    found = Some(c)
+                }
+                c += 1
+            }
+            f += 1
+        }
+        found
+    }
+}
+
+/// The result name of the call at `st.pos`: `max_age` for `MAX(u.age)`, `count`
+/// for `COUNT(*)`; `max_u_age` when another result already has `max_age`
+/// (`COUNT(a.id)` and `COUNT(b.id)` of a self-join).
+fn call_name(comptime st: St) []u8 {
+    comptime {
+        let f = st.toks[st.pos]
+        let arg = st.toks[st.pos + 2]
+        var name: []u8 = "count"
+        if not is_punct(arg, "*") {
+            let col = st.schema.columns[call_column(st) ?? 0].name
+            name = cat(lower(f.up), "_", col)
+            var taken = false
+            var i: usize = 0
+            while i < st.nout {
+                if mem.eql(st.out[i].name, name) { taken = true }
+                i += 1
+            }
+            if taken and is_punct(st.toks[st.pos + 3], ".") {
+                name = cat(lower(f.up), "_", cat(lower(arg.text), "_", col))
+            }
+        }
+        name
+    }
+}
+
+/// SQL names are case-insensitive: `Users.Name` is `users.name`.
+fn same_name(comptime a: []u8, comptime b: []u8) bool {
+    comptime { mem.eql(lower(a), lower(b)) }
+}
+
+fn lower(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for b in s {
+            out = text.concat(out, ascii_char(if b >= b'A' and b <= b'Z' { b + 32 } else { b }))
+        }
+        out
+    }
+}
+
+/// `SELECT *` over FROM entry `f`: a column name an earlier entry also has
+/// would be two result fields of one name; say which tables.
+fn check_star_name(comptime st: St, comptime f: usize, comptime name: []u8, comptime at: Span) St {
+    comptime {
+        var g: usize = 0
+        while g < f {
+            let tb = st.schema.tables[st.from[g].table]
+            var c = tb.first
+            while c < tb.first + tb.count {
+                if mem.eql(st.schema.columns[c].name, name) {
+                    @compile_error_at(
+                        at,
+                        cat(
+                            cat("`*` names `", name, "` twice: it is a column of both `"),
+                            cat(st.from[g].alias, "` and `", st.from[f].alias),
+                            cat(
+                                "`\n  help: list the columns instead, renaming one: `",
+                                cat(st.from[f].alias, ".", name),
+                                cat(" AS ", st.from[f].alias, cat("_", name, "`")),
+                            ),
+                        ),
+                    )
+                }
+                c += 1
+            }
+            g += 1
+        }
+        st
+    }
+}
+
+fn add_out(
+    comptime st0: St,
+    comptime name: []u8,
+    comptime ty: Ty,
+    comptime at: Span,
+    comptime aggregate: bool,
+) St {
+    comptime {
+        var st = st0
+        var i: usize = 0
+        while i < st.nout {
+            if mem.eql(st.out[i].name, name) {
+                @compile_error_at(
+                    at,
+                    cat(
+                        "two result columns are named `",
+                        name,
+                        "`\n  help: rename one with `AS other_name`",
+                    ),
+                )
+            }
+            i += 1
+        }
+        if st.nout >= MAX_OUT {
+            @compile_error_at(at, "too many result columns for this example (32)")
+        }
+        st.out[st.nout] = Out { name: name, ty: ty, span: at, aggregate: aggregate }
+        st.nout += 1
+        st
+    }
+}
+
+/// A column as one FROM entry reads it (`st.ref_from`): two entries of one
+/// table (a self-join) are told apart in GROUP BY checks.
+fn column_key(comptime st: St, comptime c: usize) usize {
+    comptime { st.ref_from * st.schema.ncolumns + c }
+}
+
+fn key_column(comptime st: St, comptime key: usize) usize {
+    comptime { key % st.schema.ncolumns }
+}
+
+fn note_plain(comptime st0: St, comptime c: usize, comptime at: Span) St {
+    comptime {
+        var st = st0
+        if st.nplain < MAX_OUT {
+            st.plain[st.nplain] = column_key(st, c)
+            st.plain_at[st.nplain] = at
+            st.nplain += 1
+        }
+        st
+    }
+}
+
+/// `GROUP BY col, ..`.
+pub fn group_by(comptime st0: St) St {
+    comptime {
+        var st = expect_word(st0, "GROUP")
+        st = expect_word(st, "BY")
+        st = emit(st, " GROUP BY ")
+        st.has_group = true
+        loop {
+            let r = column_ref(st)
+            st = r.0
+            st = emit(st, column_sql(st, r.1))
+            if st.ngrouped < MAX_OUT {
+                st.grouped[st.ngrouped] = column_key(st, r.1)
+                st.ngrouped += 1
+            }
+            if not is_punct(st.toks[st.pos], ",") { break }
+            st.pos += 1
+            st = emit(st, ", ")
+        }
+        st
+    }
+}
+
+/// With an aggregate or GROUP BY, every plain result column must be grouped.
+pub fn check_grouping(comptime st: St) void {
+    comptime {
+        var i: usize = 0
+        while i < st.nplain and (st.has_aggregate or st.has_group) {
+            var ok = false
+            var g: usize = 0
+            while g < st.ngrouped {
+                if st.grouped[g] == st.plain[i] { ok = true }
+                g += 1
+            }
+            if not ok {
+                let name = st.schema.columns[key_column(st, st.plain[i])].name
+                @compile_error_at(
+                    st.plain_at[i],
+                    cat(
+                        "`",
+                        name,
+                        cat(
+                            "` is neither grouped nor aggregated\n  help: add `GROUP BY ",
+                            name,
+                            "` or use it inside COUNT, SUM, MIN, MAX or AVG",
+                        ),
+                    ),
+                )
+            }
+            i += 1
+        }
+    }
+}
+
+/// `ORDER BY x [ASC|DESC], ..`: `x` is a column or a result column's name.
+pub fn order_by(comptime st0: St) St {
+    comptime {
+        var st = expect_word(st0, "ORDER")
+        st = expect_word(st, "BY")
+        st = emit(st, " ORDER BY ")
+        loop {
+            let t = st.toks[st.pos]
+            var named = false
+            var i: usize = 0
+            // A result name (an alias or an aggregate's) orders by that result.
+            while i < st.nout and not is_punct(st.toks[st.pos + 1], ".") {
+                if mem.eql(st.out[i].name, t.text) { named = true }
+                i += 1
+            }
+            if named {
+                st.pos += 1
+                st = emit(st, quoted(t.text))
+            } else {
+                let r = column_ref(st)
+                st = r.0
+                st = emit(st, column_sql(st, r.1))
+            }
+            let d = st.toks[st.pos]
+            if is_word(d, "ASC") or is_word(d, "DESC") {
+                st.pos += 1
+                st = emit(st, text.concat(" ", d.up))
+            }
+            if not is_punct(st.toks[st.pos], ",") { break }
+            st.pos += 1
+            st = emit(st, ", ")
+        }
+        st
+    }
+}
+
+/// `LIMIT n` / `OFFSET n`: an integer literal or an integer parameter.
+pub fn count_clause(comptime st0: St, comptime word: []u8) St {
+    comptime {
+        var st = expect_word(st0, word)
+        st = emit(st, cat(" ", word, " "))
+        let t = st.toks[st.pos]
+        if t.k == Tk.Int {
+            st.pos += 1
+            st = emit(st, number_sql(t))
+        } else if is_punct(t, "$") {
+            let r = parameter(st)
+            st = r.0
+            let p = r.1.param ?? 0
+            st.params[p].ty = Ty { kind: Kind.Int, nullable: false, column: None, param: None }
+        } else {
+            @compile_error_at(
+                t.span,
+                cat(word, " takes a number or a `$parameter`, not ", describe_tok(t)),
+            )
+        }
+        st
+    }
+}
+
+/// Every parameter has a type, from a comparison or LIMIT / OFFSET.
+pub fn check_params(comptime st: St) void {
+    comptime {
+        var i: usize = 0
+        while i < st.nparams {
+            if st.params[i].ty.kind == Kind.Any {
+                @compile_error_at(
+                    st.params[i].span,
+                    "this parameter's type is not known\n  help: compare it with a column: `col = $x`",
+                )
+            }
+            i += 1
+        }
+    }
+}
+
+/// The whole SELECT: `st` from `flatten`; returns the rendered state.
+pub fn select(comptime st0: St) St {
+    comptime {
+        var st = expect_word(st0, "SELECT")
+        var head: []u8 = "SELECT "
+        if is_word(st.toks[st.pos], "DISTINCT") {
+            st.pos += 1
+            head = "SELECT DISTINCT "
+        }
+        // FROM first, so the select list's names resolve.
+        let items = st.pos
+        var depth: usize = 0
+        var from = st.pos
+        while not (depth == 0 and is_word(st.toks[from], "FROM")) {
+            let k = st.toks[from].k
+            if k == Tk.End { @compile_error_at(st.toks[from].span, "expected `FROM` and a table") }
+            if k == Tk.Open { depth += 1 }
+            if k == Tk.Close { depth -= 1 }
+            from += 1
+        }
+        st.pos = from
+        st = from_clause(st)
+        let from_sql = st.sql
+        let rest = st.pos
+        st.sql = ""
+        st.pos = items
+        st = select_list(st)
+        let list_sql = st.sql
+        st.sql = ""
+        st.pos = rest
+        if is_word(st.toks[st.pos], "WHERE") {
+            st.pos += 1
+            st = emit(st, " WHERE ")
+            st.no_aggregates = "WHERE"
+            st = condition(st)
+            st.no_aggregates = ""
+        }
+        if is_word(st.toks[st.pos], "GROUP") { st = group_by(st) }
+        if is_word(st.toks[st.pos], "HAVING") {
+            st.pos += 1
+            st = emit(st, " HAVING ")
+            st = condition(st)
+        }
+        if is_word(st.toks[st.pos], "ORDER") { st = order_by(st) }
+        let limited = is_word(st.toks[st.pos], "LIMIT")
+        if limited { st = count_clause(st, "LIMIT") }
+        if is_word(st.toks[st.pos], "OFFSET") {
+            if not limited {
+                // SQLite takes OFFSET only after a LIMIT; -1 is no limit.
+                st = emit(st, " LIMIT -1")
+            }
+            st = count_clause(st, "OFFSET")
+        }
+        let end = st.toks[st.pos]
+        if end.k != Tk.End {
+            @compile_error_at(
+                end.span,
+                text.concat(
+                    "unexpected ",
+                    text.concat(describe_tok(end), " at the end of the query"),
+                ),
+            )
+        }
+        check_grouping(st)
+        check_params(st)
+        st.sql = cat(head, list_sql, text.concat(from_sql, st.sql))
+        st
+    }
+}

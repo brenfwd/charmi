@@ -2407,7 +2407,7 @@ fn link_with(
     ds: &mut Diagnostics,
     output: []u8,
     libs0: []u8,
-    largs: []u8,
+    largs0: []u8,
 ) Abort!bool {
     var libs = List(u8).init(ds.alloc())
     defer libs.deinit()
@@ -2416,10 +2416,16 @@ fn link_with(
     defer libc.deinit()
     var ossl = List(u8).init(ds.alloc())
     defer ossl.deinit()
+    var args = List(u8).init(ds.alloc())
+    defer args.deinit()
+    put(&mut args, largs0)?
     var ok = true
     if opts.static ?? false {
-        ok = static_checks(env, opts, res, &mut libs, largs, &mut libc, &mut ossl, ds)?
+        ok = static_checks(env, opts, res, &mut libs, &mut args, &mut libc, &mut ossl, ds)?
+    } else if targets_host(opts, ds)? {
+        ok = vendored_dirs(env, ds, libs.as_slice(), staticlink.HOST_TARGET, "", &mut args)?
     }
+    let largs = args.as_slice()
     let tg = opts.target ?? ""
     if ok and tg.len > 0 and targets.os_of_triple(tg) == targets.WASI {
         ok = wasi_link(env, res, output, libs.as_slice(), largs, ds)?
@@ -2449,7 +2455,7 @@ fn static_checks(
     opts: &Options,
     res: &mut Result,
     libs: &mut List(u8),
-    largs: []u8,
+    args: &mut List(u8),
     libc: &mut List(u8),
     ossl: &mut List(u8),
     ds: &mut Diagnostics,
@@ -2460,6 +2466,10 @@ fn static_checks(
     if libc.len() == 0 { return Ok(false) }
     let ti = target_of(opts, ds)? ?? return Ok(false)
     let arch = arch_text(ti.arch)
+    if not vendored_dirs(env, ds, libs.as_slice(), arch, libc.as_slice(), args)? {
+        return Ok(false)
+    }
+    let largs = args.as_slice()
     if unused_crypto(env, res.object.as_slice(), libc.as_slice(), arch, libs.as_slice(), largs)? {
         var rest = List(u8).init(ds.alloc())
         defer rest.deinit()
@@ -2993,6 +3003,123 @@ fn note_static_inputs(
     Ok()
 }
 
+// Whether a dynamic link of `opts` runs on the host (no `--target`, or one of the host's architecture and
+// OS): only then are the `host` entries of the vendored dependencies right.  A cross or WASI link has none.
+fn targets_host(opts: &Options, ds: &mut Diagnostics) Abort!bool {
+    if opts.target is None { return Ok(true) }
+    let ti = target_of(opts, ds)? ?? return Ok(false)
+    let h = targets.parse_triple(targets.host_triple_guess())
+    Ok(ti.arch == h.arch and ti.os == h.os)
+}
+
+// The cache entry directories of the vendored dependencies of the link `opts` makes, as words in `out`
+// (empty for a cross dynamic link): the build cache's key holds them, so a rebuilt archive misses.
+pub fn vendored_entry_dirs(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    libc: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    var target = List(u8).init(ds.alloc())
+    defer target.deinit()
+    if libc.len > 0 {
+        let ti = target_of(opts, ds)? ?? return Ok()
+        put(&mut target, arch_text(ti.arch))?
+    } else if targets_host(opts, ds)? {
+        put(&mut target, staticlink.HOST_TARGET)?
+    } else {
+        return Ok()
+    }
+    var dir = List(u8).init(ds.alloc())
+    defer dir.deinit()
+    for v in &staticlink.VENDORED {
+        dir.clear()
+        if staticlink.find_vendored(env, v, target.as_slice(), libc, &mut dir)? {
+            cheaders.add_word(out, dir.as_slice())?
+        }
+    }
+    Ok()
+}
+
+// `-L` of the cache entry of each vendored dependency the program links (the `@link` of
+// `std.sqlite3`, `std.awslc`; docs/internals.md "Vendored dependencies") into `args`.  `target` is
+// the architecture of a static link against the LLVM-libc `libc`, or `staticlink.HOST_TARGET` for a
+// dynamic one.  False after D012 when the entry is missing.
+fn vendored_dirs(
+    env: &Env,
+    ds: &mut Diagnostics,
+    libs: []u8,
+    target: []u8,
+    libc: []u8,
+    args: &mut List(u8),
+) Abort!bool {
+    let is_static = libc.len > 0
+    var dir = List(u8).init(ds.alloc())
+    defer dir.deinit()
+    for v in &staticlink.VENDORED {
+        if not cheaders.word_in(libs, v.lib) { continue }
+        // static_openssl finds aws-lc as the OpenSSL entry of a static link
+        if is_static and v.prefix == staticlink.AWSLC_PREFIX { continue }
+        if not is_static and not v.host { continue }
+        dir.clear()
+        if not staticlink.find_vendored(env, v, target, libc, &mut dir)? {
+            missing_vendored(env, ds, v.lib, v.builder, target)?
+            return Ok(false)
+        }
+        put(&mut dir, "/lib")?
+        word2(args, "-L", dir.as_slice())?
+    }
+    Ok(true)
+}
+
+// D012 for a missing vendored dependency: the one command that builds it.
+fn missing_vendored(
+    env: &Env,
+    ds: &mut Diagnostics,
+    lib: []u8,
+    builder: []u8,
+    target: []u8,
+) Abort!void {
+    let m = ds.mark()
+    ds.push("no vendored `lib")?
+    ds.push(lib)?
+    ds.push(".a` for `")?
+    ds.push(target)?
+    if target == staticlink.HOST_TARGET {
+        ds.push("` (")?
+        ds.push(targets.host_triple_guess())?
+    }
+    ds.push("`")?
+    let msg = ds.since(m)
+    let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+    var root = List(u8).init(ds.alloc())
+    defer root.deinit()
+    staticlink.cache_root(env, &mut root)?
+    let m2 = ds.mark()
+    build_command_help(ds, builder, target)?
+    ds.push(" (it fills ")?
+    ds.push(root.as_slice())?
+    ds.push(")")?
+    let h = ds.since(m2)
+    ds.set_help(id, h)
+    Ok()
+}
+
+// "build it once with `uv run python BUILDER --host`" (or `--arch TARGET`).
+fn build_command_help(ds: &mut Diagnostics, builder: []u8, target: []u8) Abort!void {
+    ds.push("build it once with `./x run -- uv run python ")?
+    ds.push(builder)?
+    if target == staticlink.HOST_TARGET {
+        ds.push(" --host`")?
+    } else {
+        ds.push(" --arch ")?
+        ds.push(target)?
+        ds.push("`")?
+    }
+    Ok()
+}
+
 // An optional directory of the options: the flag, else the manifest's.
 fn opt_dir(ds: &Diagnostics, given: ?[]u8, t: ?Text, out: &mut List(u8)) Abort!void {
     if given is Some(g) {
@@ -3103,7 +3230,7 @@ pub fn static_openssl(
     given.deinit()
     if not found or out.len() == 0 {
         let m = ds.mark()
-        ds.push("no OpenSSL for `")?
+        ds.push("no aws-lc libcrypto for `")?
         ds.push(tri.as_slice())?
         ds.push("`")?
         let msg = ds.since(m)
@@ -3118,13 +3245,10 @@ pub fn static_openssl(
         errdefer root.deinit()
         staticlink.cache_root(env, &mut root)?
         let m2 = ds.mark()
-        ds.push(
-            "build it once with `uv run python tools/openssl_build.py` (about a minute; it fills ",
-        )?
+        build_command_help(ds, staticlink.AWSLC_BUILDER, arch)?
+        ds.push(" (a few minutes; it fills ")?
         ds.push(root.as_slice())?
-        ds.push("), or name a directory with `--openssl DIR`, `[build] openssl` or `$")?
-        ds.push(staticlink.OPENSSL_ENV)?
-        ds.push("`")?
+        ds.push(")")?
         let h = ds.since(m2)
         ds.set_help(id, h)
         root.deinit()
@@ -3147,9 +3271,7 @@ pub fn static_openssl(
         let n = ds.text(why.as_slice())?
         ds.add_note(id, n)?
         let m2 = ds.mark()
-        ds.push("rebuild it with `uv run python tools/openssl_build.py --arch ")?
-        ds.push(arch)?
-        ds.push("`, or name the entry of this architecture")?
+        build_command_help(ds, staticlink.AWSLC_BUILDER, arch)?
         let h = ds.since(m2)
         ds.set_help(id, h)
         why.deinit()

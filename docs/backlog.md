@@ -522,6 +522,14 @@ widely used charmc name, e.g. `CompileError` in charmc/src, with `$/setTrace` on
 analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives the same path with a small package).
 - errlift2 ergonomics review (2026-11-14, D-2777/D-2778), open: `if c { Ok(1) } else { Err(E.A) }` without an expected type is still T018 (no deferred arms in `if`); a literal-only `Ok(2)` arm makes `E!i32`, and returning that `let` from an `E!u32` fn is T001 with no help naming the literal; T001 on a `&[1]u8` where `u32` is expected suggests single quotes (the char help should need a `u8`/char target); an unresolved `build_variant` (wrong import) cascades into a C008 on `v`; std.cli's `gen_commands` / `gen_unit_variant` move to `build_variant` in phase B.
 
+## Macro-made struct types: members not in scope (lane sql-comptime-example, 2026-11-16)
+
+- **A struct a `quote` writes cannot name its own members unqualified** (repro `tests/backlog/macro_struct_member_scope.charmi`):
+  in `const Q = comptime { struct { fn make() .. pub fn run() i32 { make().n } } }` spliced by a macro, `make` (and a
+  sibling `const Row` used as a value) is N001; `Self.make()` works.  The member lookup of a type made by an expansion
+  (`StructType.hygiene`, D-190) misses the type's own scope.  Not fixed in the lane: it is in sema's hygiene rules
+  (M, a language lane), and examples/orm works around it with `Self.`.
+
 ## Method macros: follow-ups (lane method-macros, 2026-11-15; D-3060, D-3061)
 
 - **Completion of interface method macros** (D-3062): `s.` on a value offers its own methods only; the LSP index
