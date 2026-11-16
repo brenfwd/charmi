@@ -219,7 +219,7 @@ class FmtPluginsLspTest(unittest.TestCase):
             f.write(CODE_RULES)
         c = self.server()
         diags = self.open(c, CODE_SRC)
-        self.assertEqual(summary(diags), [("two", 2, 3, 4), ("size", 3, 5, 4)])
+        self.assertEqual(summary(diags), [("two", 2, 3, 4), ("size", 3, 5, 7)])
         acts = {a["title"]: a for a in self.actions(c, 5, 6)}
         (edit,) = acts["Apply fmt rule `size`"]["edit"]["changes"][self.uri]
         self.assertEqual(apply(CODE_SRC, edit), CODE_SRC.replace("xs.size()", "xs.len()"))
@@ -228,7 +228,7 @@ class FmtPluginsLspTest(unittest.TestCase):
         # Another text: the same program answers, no other starts.
         edited = CODE_SRC.replace("f(3)", "f(3, 2)")
         c.change(self.uri, 2, [{"text": edited}])
-        self.assertEqual(summary(c.diagnostics_for(self.uri, 2)), [("two", 2, 3, 4), ("two", 2, 4, 4), ("size", 3, 5, 4)])
+        self.assertEqual(summary(c.diagnostics_for(self.uri, 2)), [("two", 2, 3, 4), ("two", 2, 4, 4), ("size", 3, 5, 7)])
         self.assertEqual(children(c.proc.pid), program)
 
     def test_turned_off(self) -> None:

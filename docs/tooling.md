@@ -192,7 +192,8 @@ The findings of a text are cached in the build cache (`$XDG_CACHE_HOME/charmi/fm
 `clean` count it; `CHARMI_NO_CACHE` turns it off), keyed by the text, the loaded rules (the plugins and
 `[fmt.rules]`) and the compiler, so reopening or reanalyzing a text does not match the rules again.  A mistake in
 `[fmt]` or a plugin goes to the server's log (in VS Code, the *Charmi Language Server* output) as `charmc fmt`
-prints it; the rules that loaded still run.  The
+prints it; the rules that loaded still run.  The program of rules with `where` / `fix` code is started once and
+kept while the plugins stay the same.  The
 `fmtPlugins: false` initialization option turns the findings off; in VS Code, the setting
 `charmi.fmtPlugins.enable`.
 
