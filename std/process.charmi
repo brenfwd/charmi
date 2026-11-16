@@ -196,7 +196,11 @@ pub const Spawner = pub(package) destructure linear struct {
     /// starts with SIGPIPE at its default action, and every pipe is made
     /// close-on-exec.  On WASI, which cannot start processes, it fails with
     /// ENOSYS (D-1945).
-    pub fn spawn(self: &Self, alloc: Allocator, cmd: &Command) !Child {
+    pub fn spawn(self: &Self, alloc: Allocator, cmd: &Command) !Child { self.start(alloc, cmd) }
+
+    // `spawn` with a nameable error type, for `status` and `output`: no memory for the argv / envp block is
+    // `Os(ENOMEM)`, as the OS reports it.
+    fn start(self: &Self, alloc: Allocator, cmd: &Command) IoError!Child {
         comptime if target.is_wasi() {
             Err(IoError.Os(sys.ENOSYS))
         } else {
@@ -206,28 +210,32 @@ pub const Spawner = pub(package) destructure linear struct {
 
     /// Runs `cmd` to its end and returns how it ended (`spawn` then `wait`); the child's pipes, if `cmd` asks
     /// for any, are closed unread.
-    pub fn status(self: &Self, alloc: Allocator, cmd: &Command) !ExitStatus {
-        let child = self.spawn(alloc, cmd)?
+    pub fn status(self: &Self, alloc: Allocator, cmd: &Command) IoError!ExitStatus {
+        let child = self.start(alloc, cmd)?
         let st = child.wait()?
         Ok(st)
     }
 
     /// Runs `cmd` to its end and captures what it writes: stdout and stderr are piped and read together (neither
     /// pipe fills while the other waits), and stdin is /dev/null unless `cmd` sets it.  A failing exit is not an
-    /// `Err`: look at `status`.  The `Output` owns two lists from `alloc`; `deinit` frees them.
+    /// `Err`: look at `status`.  The `Output` owns two lists from `alloc`; `deinit` frees them.  Errors are `IoError`s
+    /// (no memory is `Os(ENOMEM)`), so `@from Io(IoError)` lifts them as for std.fs.
     ///
     ///     let got = env.spawner().output(alloc, &Command.new(&["git", "rev-parse", "HEAD"]))?
     ///     defer got.deinit()
     ///     if got.status.success() { use(got.stdout.as_slice()) }
-    pub fn output(self: &Self, alloc: Allocator, cmd: &Command) !Output {
+    pub fn output(self: &Self, alloc: Allocator, cmd: &Command) IoError!Output {
         var piped = *cmd
         piped.stdout = Stdio.Pipe
         piped.stderr = Stdio.Pipe
         if piped.stdin is Stdio.Inherit { piped.stdin = Stdio.Null }
-        var child = self.spawn(alloc, &piped)?
+        var child = self.start(alloc, &piped)?
         var out = List(u8).init(alloc)
         var err = List(u8).init(alloc)
         let read = capture(&mut child, &mut out, &mut err)
+        if read.is_err() {
+            let _ = child.kill()  // a child that neither writes nor exits would keep `wait` waiting
+        }
         let waited = child.wait()
         let st = match waited {
             Ok(st) => st,
@@ -247,7 +255,7 @@ pub const Spawner = pub(package) destructure linear struct {
         }
     }
 
-    fn spawn_os(self: &Self, alloc: Allocator, cmd: &Command) !Child {
+    fn spawn_os(self: &Self, alloc: Allocator, cmd: &Command) IoError!Child {
         if cmd.argv.len == 0 { return Err(IoError.Os(sys.EINVAL)) }
         let nargs = cmd.argv.len
         var nenv: usize = 0
@@ -261,7 +269,7 @@ pub const Spawner = pub(package) destructure linear struct {
         let slots2 = slots.checked_add(2) ?? return Err(IoError.Os(sys.EINVAL))
         let bwords = bytes.checked_add(7) ?? return Err(IoError.Os(sys.EINVAL))
         let words = slots2.checked_add(bwords / 8) ?? return Err(IoError.Os(sys.EINVAL))
-        let block = alloc.alloc(usize, words)?
+        let block = alloc.alloc(usize, words).map_err(no_memory)?
         // SAFETY: reading a pointer's bits is defined.
         let base = unsafe { @bit_cast(usize, block) }
         let argv_at = base
@@ -674,6 +682,9 @@ fn wait_pid(pid: i32, flags: i32) IoError!ExitStatus {
     }
 }
 
+// An allocation failure as the OS would report it.
+fn no_memory(_: mem.AllocError) IoError { IoError.Os(sys.ENOMEM) }
+
 /// What `Spawner.output` captured: how the child ended and everything it wrote.  Linear: `deinit` frees the lists.
 pub const Output = linear struct {
     /// How the child ended; a failing exit is reported here, not as an `Err`.
@@ -691,7 +702,7 @@ pub const Output = linear struct {
 }
 
 // Reads the child's piped stdout and stderr to their ends; the pipes are closed on every path.
-fn capture(child: &mut Child, out: &mut List(u8), err: &mut List(u8)) !void {
+fn capture(child: &mut Child, out: &mut List(u8), err: &mut List(u8)) IoError!void {
     let o = child.take_stdout()
     let e = child.take_stderr()
     let ofd = match o { Some(p) => p.into_fd(), None => 0 - 1 }
@@ -710,7 +721,7 @@ const REVENTS_SHIFT: i32 = 16
 
 // Reads `ofd` into `out` and `efd` into `err` until both reach their end, polling both so that the child never blocks
 // on one full pipe while the other is read.  A negative fd is skipped.
-fn read_both(ofd: i32, efd: i32, out: &mut List(u8), err: &mut List(u8)) !void {
+fn read_both(ofd: i32, efd: i32, out: &mut List(u8), err: &mut List(u8)) IoError!void {
     comptime if target.is_wasi() {
         return Err(IoError.Os(sys.ENOSYS))  // no child exists on WASI (D-1945)
     }
@@ -736,11 +747,11 @@ fn read_both(ofd: i32, efd: i32, out: &mut List(u8), err: &mut List(u8)) !void {
 }
 
 // One `read` of `fd` appended to `to`; false at the end of the pipe.
-fn read_chunk(fd: i32, buf: &mut [8192]u8, to: &mut List(u8)) !bool {
+fn read_chunk(fd: i32, buf: &mut [8192]u8, to: &mut List(u8)) IoError!bool {
     let n = os.read_fd(fd, buf)?
     if n == 0 { return Ok(false) }
     let got: []u8 = buf
-    to.extend_from_slice(got.slice(0, n) ?? "")?
+    to.extend_from_slice(got.slice(0, n) ?? "").map_err(no_memory)?
     Ok(true)
 }
 
