@@ -32,10 +32,13 @@
 // primary and statements that start with SELECT to a replica; a deadline is `Conn.set_deadline`; tracing is a
 // `Conn` wrapper.  Code written against `D.Conn` runs unchanged on all of them.
 
+import std.heap
 import std.io
 import std.io.IoError
 import std.mem.AllocError
 import std.str.Format
+import std.str.fmt
+import std.testing
 
 /// Which constraint an `INSERT` or `UPDATE` violated.
 pub const Constraint = enum { Unique, PrimaryKey, NotNull, ForeignKey, Check, Other }
@@ -106,7 +109,7 @@ pub const Error = @satisfies(Format) enum {
 }
 
 /// One SQL value.  Text and blobs borrow from the statement row they were read from (valid until the
-/// next `step`); `Stmt.bind_value` binds one.
+/// next `step`); `db.bind_value` binds one.
 pub const Value = enum {
     Null,
     Int(i64),
@@ -162,16 +165,16 @@ pub const Stmt = interface {
     fn bind_null(self: &mut Self, i: i32) Error!void
     /// Ends this run, so the statement holds no lock while it waits for its next use.
     fn reset(self: &mut Self) void
+}
 
-    /// Binds a `Value`.
-    fn bind_value(self: &mut Self, i: i32, v: Value) Error!void {
-        match v {
-            Value.Null => self.bind_null(i),
-            Value.Int(x) => self.bind_int(i, x),
-            Value.Real(x) => self.bind_real(i, x),
-            Value.Text(x) => self.bind_text(i, x),
-            Value.Blob(x) => self.bind_blob(i, x),
-        }
+/// Binds the `Value` `v` to parameter `i` of any statement.
+pub fn bind_value(comptime S: Stmt, st: &mut S, i: i32, v: Value) Error!void {
+    match v {
+        Value.Null => st.bind_null(i),
+        Value.Int(x) => st.bind_int(i, x),
+        Value.Real(x) => st.bind_real(i, x),
+        Value.Text(x) => st.bind_text(i, x),
+        Value.Blob(x) => st.bind_blob(i, x),
     }
 }
 
@@ -198,12 +201,92 @@ pub const Tx = interface {
 /// one error that names it.
 pub fn check_driver(comptime D: type) void {
     comptime if not D.Conn.satisfies(Conn) {
-        @compile_error("a database driver's `Conn` must satisfy `std.db.Conn` (exec, changes, last_insert_id)")
+        @compile_error(
+            "a database driver's `Conn` must satisfy `std.db.Conn` (exec, changes, last_insert_id)",
+        )
     }
     comptime if not D.Stmt.satisfies(Stmt) {
-        @compile_error("a database driver's `Stmt` must satisfy `std.db.Stmt` (step, column_*, bind_*, reset)")
+        @compile_error(
+            "a database driver's `Stmt` must satisfy `std.db.Stmt` (step, column_*, bind_*, reset)",
+        )
     }
     comptime if not D.Tx.satisfies(Tx) {
         @compile_error("a database driver's `Tx` must satisfy `std.db.Tx` (commit, rollback)")
     }
+}
+
+test "SqlError keeps the code and the message, cut at MESSAGE_MAX" {
+    let e = SqlError.new(1, "no such table: t")
+    testing.expect(e.code == 1)?
+    testing.expect(e.message() == "no such table: t")?
+    var long: [200]u8 = [b'x'] ** 200
+    let cut = SqlError.new(2, &long)
+    testing.expect(cut.message().len == MESSAGE_MAX)?
+    testing.expect(SqlError.new(3, "").message().len == 0)?
+}
+
+test "Error formats as a sentence, Sql with the driver's message" {
+    let busy = fmt("{}", &Error.Busy).to_string(heap.page())?
+    defer busy.deinit()
+    testing.expect(busy.as_bytes() == "database is busy")?
+    let unique = fmt("{}", &Error.Constraint(Constraint.Unique)).to_string(heap.page())?
+    defer unique.deinit()
+    testing.expect(unique.as_bytes() == "unique constraint failed")?
+    let sql = fmt("{}", &Error.Sql(SqlError.new(1, "no such table: t"))).to_string(heap.page())?
+    defer sql.deinit()
+    testing.expect(sql.as_bytes() == "sql error code 1: no such table: t")?
+}
+
+// A driver made of in-memory pieces: what `check_driver` accepts.
+const FakeStmt = @satisfies(Stmt) struct {
+    row: i64,
+    pub fn step(self: &mut Self) Error!bool { Ok(self.row < 2) }
+    pub fn column_count(self: &Self) i32 { 1 }
+    pub fn is_null(self: &Self, col: i32) bool { false }
+    pub fn column_int(self: &Self, col: i32) i64 { self.row }
+    pub fn column_real(self: &Self, col: i32) f64 { 0.0 }
+    pub fn column_text(self: &Self, col: i32) Error![]u8 { Ok("") }
+    pub fn column_blob(self: &Self, col: i32) Error![]u8 { Ok("") }
+    pub fn bind_int(self: &mut Self, i: i32, v: i64) Error!void {
+        self.row = v
+        Ok()
+    }
+    pub fn bind_real(self: &mut Self, i: i32, v: f64) Error!void { Ok() }
+    pub fn bind_text(self: &mut Self, i: i32, v: []u8) Error!void { Ok() }
+    pub fn bind_blob(self: &mut Self, i: i32, v: []u8) Error!void { Ok() }
+    pub fn bind_null(self: &mut Self, i: i32) Error!void { Ok() }
+    pub fn reset(self: &mut Self) void { self.row = 0 }
+}
+
+const FakeConn = @satisfies(Conn) struct {
+    n: u64,
+    pub fn exec(self: &mut Self, sql: []u8) Error!void {
+        self.n +%= 1
+        Ok()
+    }
+    pub fn changes(self: &Self) u64 { self.n }
+    pub fn last_insert_id(self: &Self) i64 { 0 }
+}
+
+const FakeTx = @satisfies(Tx) struct {
+    pub fn commit(self: Self) Error!void { Ok() }
+    pub fn rollback(self: Self) void {}
+}
+
+const FakeDriver = struct {
+    pub const Conn = FakeConn
+    pub const Stmt = FakeStmt
+    pub const Tx = FakeTx
+}
+
+test "check_driver accepts a driver, bind_value dispatches on the Value" {
+    comptime check_driver(FakeDriver)
+    var st = FakeStmt { row: 0 }
+    bind_value(FakeStmt, &mut st, 1, Value.Int(1))?
+    testing.expect(st.column_int(0) == 1)?
+    bind_value(FakeStmt, &mut st, 1, Value.Null)?
+    testing.expect(st.step()?)?
+    var c = FakeConn { n: 0 }
+    c.exec("x")?
+    testing.expect(c.changes() == 1)?
 }

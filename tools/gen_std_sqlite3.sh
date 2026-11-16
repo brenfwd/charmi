@@ -5,13 +5,13 @@
 #   tools/gen_std_sqlite3.sh [OUT.charmi]     (default std/sqlite3.charmi)
 #
 # The module doc (tools/sqlite3_doc.txt) is put in front of bindgen's output.  `SQLITE_HDR=path/sqlite3.h` uses
-# another header (the default is the vendored copy examples/orm/orm/vendor/sqlite until the manifest has the entry).
+# another header.
 set -eu
 cd "$(dirname "$0")/.."
 out=${1:-std/sqlite3.charmi}
-hdr=${SQLITE_HDR:-examples/orm/orm/vendor/sqlite/sqlite3.h}
+hdr=${SQLITE_HDR:-$(uv run python tools/deps.py fetch sqlite)/sqlite3.h}
 tmp=$(mktemp -d)
 "${CHARMC:-$(uv run python tests/compiler.py)}" bindgen "$hdr" -o "$tmp/raw.charmi" \
-    --target x86_64-unknown-linux-gnu --allow '.*/sqlite3\.h' ${SQLITE_LINK:+--link "$SQLITE_LINK"} --pub
+    --target x86_64-unknown-linux-gnu --allow '.*/sqlite3\.h' --link sqlite3 --pub
 cat tools/sqlite3_doc.txt "$tmp/raw.charmi" > "$out"
 rm -rf "$tmp"
