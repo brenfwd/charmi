@@ -667,6 +667,9 @@ class HelpTextTests(MessageTestCase):
         self.assertTrue(d.help.endswith("`b` = argument 3; argument 4 has no parameter: remove it"), d.help)
         d = self.diag(pre + "mem.eql(c, c, c, c, c)\n}\n", "T002")
         self.assertTrue(d.help.endswith("`b` = argument 2; arguments 3 to 5 have no parameter: remove them"), d.help)
+        two = "fn two(comptime A: type, comptime B: type, a: A, b: B) bool { true }\nfn g() bool {\n    "
+        d = self.diag(two + "two(u8, u8, 1, 2, 3)\n}\n", "T002")
+        self.assertTrue(d.help.endswith("argument 5 has no parameter: remove it"), d.help)
 
     def test_t002_argument_count_help(self):
         d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1)\n}\n", "T002")
