@@ -808,7 +808,7 @@ Types are values of type `type`, and generics are functions with `comptime` para
       }
   }
   ```
-- **Comptime-only values and their methods.** A struct holding a comptime-only field (a `type`, `[]type`) is itself comptime-only (C008 for a run-time parameter of it, decisions D-137); its methods take `comptime self: Self` and are called with method syntax wherever the receiver is comptime-known (`seen.has(T)`, also in run-time code: the call is evaluated at compile time; decisions D-3014). `std.meta.TypeSet` is the set of visited types of a generator walking nested types: `TypeSet.EMPTY`, `has(T)`, `with(T)` (a new set; the receiver is unchanged), `len()`, `is_empty()`, and `types: []type` to iterate:
+- **Comptime-only values and their methods.** A struct holding a comptime-only field (a `type`, `[]type`) is itself comptime-only (decisions D-137; a function with a run-time parameter of it is comptime-only, below); its methods take `comptime self: Self` and are called with method syntax wherever the receiver is comptime-known (`seen.has(T)`, also in run-time code: the call is evaluated at compile time; decisions D-3014). `std.meta.TypeSet` is the set of visited types of a generator walking nested types: `TypeSet.EMPTY`, `has(T)`, `with(T)` (a new set; the receiver is unchanged), `len()`, `is_empty()`, and `types: []type` to iterate:
 
   ```charmi
   import std.meta.TypeSet
@@ -817,6 +817,28 @@ Types are values of type `type`, and generics are functions with `comptime` para
       comptime if seen.has(T) { "..." } else { fields(T, seen.with(T), 0) }
   }
   const SHAPE = shape(Tree, TypeSet.EMPTY)
+  ```
+- **Comptime code is ordinary code (gap 6 of the macro-ergo note).** A function with a run-time parameter of a comptime-only type (`p: &mut Parser` where `Parser` holds `Tokens`, `at: Span`, `self: &mut Self` of such a struct) is comptime-only, like one returning such a type: its body is comptime code (so `@compile_error_at` reports when a call of it runs), its calls run at compile time, and it is no function value (`T015`). A parameter of type `type`, `comptime_int` or `comptime_float` (also behind `&`, a slice or an array) is still `C008` "must be `comptime`" (it is a generic's parameter). Comptime code passes its locals to it by `&mut`, so a DSL translator threads its state through helpers and methods as run-time code does. A `comptime` parameter itself stays a frozen value (`comptime st: &mut St` is `T001`, whose help says to drop `comptime`). And a `return` in a `comptime` block in a function body returns from the function: the block is evaluated at compile time, and when a `return` ends the evaluation the block is `return <value>` at run time (an `Err(..)` value is an error exit, running `errdefer`s); `break` and `continue` still cannot leave the block, and a constant's initializer has no function to return from (`T024`):
+
+  ```charmi
+  fn fail(at: Span, msg: []u8) never { @compile_error_at(at, msg, "write `sum({ a, b, 3 })`") }
+
+  const Parser = struct {
+      toks: Tokens,
+      pos: usize,
+      fn term(self: &mut Self) Tokens {
+          let t = self.toks.get(self.pos)
+          self.pos +%= 1
+          match t {
+              Some(.Token(tok)) => {
+                  if tok.kind == .Ident or tok.kind == .Int { return quote { $tok } }
+                  fail(tok.span, "expected a name or a number")
+              },
+              Some(.Group(g)) => fail(g.span, "expected a name or a number"),
+              None => quote { 0 },
+          }
+      }
+  }
   ```
 - Functions that return `type` are type constructors. Calling `List(u8)` twice yields the same type (memoization).
 - Comptime code may not perform I/O, call `extern` functions, or create linear values (`C001`). It may allocate using a comptime-only allocator; memory is discarded after compilation.

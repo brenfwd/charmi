@@ -17,19 +17,26 @@ fn constant(comptime name: Tokens, comptime value: Ast(.Expr)) Tokens {
 }
 constant({ answer }, { 42 })
 
-// Inspect the tokens and compute something at compile time.  An input the macro
-// rejects is an error at the caller's token, with a help line.
+// A helper taking a comptime-only value (`TokenTree`, `Span`, a struct holding
+// `Tokens` by `&mut`) is ordinary-looking comptime code: it runs at compile
+// time, may `return` early, and an input it rejects is an error at the
+// caller's token, with a help line.
+fn is_word(t: TokenTree) bool {
+    match t {
+        .Token(tok) => return tok.kind is .Ident,
+        .Group(g) => @compile_error_at(
+            g.span,
+            "`count_words` counts words, not groups",
+            "remove the brackets",
+        ),
+    }
+}
+
+// Inspect the tokens and compute something at compile time.
 fn count_words(comptime body: Tokens) Tokens {
     var n: i32 = 0
     for t in body {
-        match t {
-            .Token(tok) => if tok.kind is .Ident { n += 1 },
-            .Group(g) => @compile_error_at(
-                g.span,
-                "`count_words` counts words, not groups",
-                "remove the brackets",
-            ),
-        }
+        if is_word(t) { n += 1 }
     }
     let l = meta.lit(n)  // integers, bools and strings are spliced through `meta.lit`
     quote { $l }
@@ -118,6 +125,9 @@ twice: 23
 - A `{..}` argument is passed as code, unevaluated. `count_words() { .. }` passes a trailing block; a method macro
   takes it without `()`: `acc.add_words { .. }` (a `{` on the same line after `x.m`; in an `if` / `while` head it
   is still the block).
+- A function with a parameter of a comptime-only type (`t: TokenTree`, `at: Span`, `p: &mut Parser` holding
+  `Tokens`) runs only at compile time, so a translator is ordinary code: helpers and methods that take state by
+  `&mut` and `return` early. A `return` in a `comptime` block returns from the function.
 - `@compile_error_at(span, msg, help)` rejects the input at the caller's token with a help line; from a library,
   the error shows that token and one note, not the chain of comptime calls.
 - In a type's own methods, its members are `Self.name` (an unqualified one is an error whose fix writes `Self.`).
