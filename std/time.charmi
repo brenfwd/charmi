@@ -298,7 +298,7 @@ pub fn retire_manual_clock(c: Clock) void { retire_clock(c) }
 /// full jitter, the n-th delay uniform in `[0, min(max, base * 2^n))`, so
 /// many clients that failed together do not retry together.  At most
 /// `attempts` delays, then `next` is None: give up and return the error.
-/// A plain value; the jitter comes from `seed` (`env.random().next_u64()`,
+/// A plain value; the jitter comes from `seed` (`env.random().next_u64()?`,
 /// or a constant in a test, which makes the delays repeatable).
 ///
 ///     var backoff = Backoff.init(Duration.from_millis(100), Duration.from_secs(5), 5, seed)
@@ -370,11 +370,11 @@ pub const TokenBucket = struct {
     last_ns: u64,
 
     /// Full: `burst` tokens now, one more each `1 / per_second` s (at least
-    /// one per second and a burst of one).
+    /// one per second, at most 10^9, and a burst of one).
     pub fn init(clock: &Clock, per_second: u64, burst: u64) TokenBucket {
         TokenBucket {
             burst: burst.max(1),
-            per_token_ns: NANOS_PER_SEC / per_second.max(1),
+            per_token_ns: (NANOS_PER_SEC / per_second.max(1)).max(1),
             tokens: burst.max(1),
             last_ns: clock.now().ns,
         }
@@ -383,7 +383,8 @@ pub const TokenBucket = struct {
     /// Takes one token if there is one.
     pub fn try_take(self: &mut Self, clock: &Clock) bool { self.try_take_n(clock, 1) }
 
-    /// Takes `n` tokens if there are that many (none otherwise).
+    /// Takes `n` tokens if there are that many (none otherwise: never for
+    /// `n` over the burst).
     pub fn try_take_n(self: &mut Self, clock: &Clock, n: u64) bool {
         self.refill(clock)
         if self.tokens < n { return false }
@@ -391,7 +392,8 @@ pub const TokenBucket = struct {
         true
     }
 
-    /// How long until one token is there (zero if one is).
+    /// How long until one token is there (zero if one is; for `n` tokens
+    /// wait about `n - available` times `1 / per_second` more).
     pub fn wait_time(self: &mut Self, clock: &Clock) Duration {
         self.refill(clock)
         if self.tokens > 0 { return Duration.ZERO }
@@ -406,8 +408,14 @@ pub const TokenBucket = struct {
     }
 
     // Adds the whole tokens earned since `last_ns`, keeping the remainder.
+    // A full bucket earns nothing: its time restarts now, so a take from it
+    // cannot be followed by credit for the time it sat full.
     fn refill(self: &mut Self, clock: &Clock) void {
         let now = clock.now().ns
+        if self.tokens >= self.burst {
+            self.last_ns = now
+            return
+        }
         let since = now.saturating_sub(self.last_ns)
         let per = self.per_token_ns.max(1)
         let fresh = since / per
@@ -543,4 +551,25 @@ test "TokenBucket: a burst, then the refill rate" {
     testing.expect(b.try_take(&clock))?
     clock.advance(Duration.from_secs(60))  // never past the burst
     testing.expect(b.available(&clock) == 3)?
+}
+
+test "TokenBucket: time spent full earns no credit" {
+    let clock = manual_clock()
+    defer retire_manual_clock(clock)
+    var b = TokenBucket.init(&clock, 10, 3)
+    clock.advance(Duration.from_millis(99))  // full the whole time
+    testing.expect(b.try_take_n(&clock, 3))?
+    clock.advance(Duration.from_millis(1))
+    testing.expect(not b.try_take(&clock))?  // 4 in 100 ms would exceed the burst of 3
+    clock.advance(Duration.from_millis(99))
+    testing.expect(b.try_take(&clock))?  // one token 100 ms after the bucket stopped being full
+    testing.expect(not b.try_take(&clock))?
+}
+
+test "TokenBucket: a rate over 10^9 per second is capped, not free" {
+    let clock = manual_clock()
+    defer retire_manual_clock(clock)
+    var b = TokenBucket.init(&clock, 5000000000, 1)
+    testing.expect(b.try_take(&clock) and not b.try_take(&clock))?
+    testing.expect(b.wait_time(&clock).eq(&Duration.from_nanos(1)))?
 }
