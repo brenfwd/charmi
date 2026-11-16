@@ -1,0 +1,218 @@
+// Known-answer tests of the raw std.awslc bindings: SHA-256, HMAC, HKDF, AES-GCM and
+// ChaCha20-Poly1305 (EVP AEAD), X25519, Ed25519 and RAND_bytes.
+import std.awslc
+import std.testing
+
+const Buf = [256]u8
+
+/// The program `charmc build` links (the tests/unit/test_awslc.py DT_NEEDED check): it calls into libcrypto.
+pub fn main() void {
+    var b: Buf = [0u8] ** 256
+    unsafe { awslc.RAND_bytes(@bit_cast(*mut u8, &mut b as *mut Buf), 16) }
+}
+
+fn hexval(c: u8) u8 {
+    if c >= 97 { c -% 87 } else { c -% 48 }
+}
+
+/// Writes the bytes the hex string `s` spells into `out`; returns how many.
+fn unhex(s: []u8, out: &mut Buf) usize {
+    var n: usize = 0
+    var hi: u8 = 0
+    var odd = false
+    for c in s {
+        let v = hexval(c)
+        if odd {
+            out[n % 256] = hi *% 16 +% v
+            n = n +% 1
+            odd = false
+        } else {
+            hi = v
+            odd = true
+        }
+    }
+    n
+}
+
+/// The lowercase hex digit of a nibble.
+fn digit(v: u8) u8 {
+    if v < 10 { 48 +% v } else { 87 +% v }
+}
+
+/// Whether the first `n` bytes of `b` spell `want` in lowercase hex.
+fn hex_is(b: &Buf, n: usize, want: []u8) bool {
+    if n > 256 or want.len != n *% 2 { return false }
+    var i: usize = 0
+    while i < n {
+        let byte = b[i % 256]
+        let hi = want.get(i *% 2) ?? return false
+        let lo = want.get(i *% 2 +% 1) ?? return false
+        if *hi != digit(byte >> 4) or *lo != digit(byte & 15) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+/// A writable pointer to `b` for a C call.
+fn wp(b: &mut Buf) *mut u8 {
+    unsafe { @bit_cast(*mut u8, b as *mut Buf) }
+}
+
+/// A readable pointer to `b` for a C call.
+fn rp(b: &Buf) *u8 {
+    unsafe { @bit_cast(*u8, b as *Buf) }
+}
+
+fn expect_hex(b: &Buf, n: usize, want: []u8) testing.TestError!void {
+    testing.expect_msg(hex_is(b, n, want), want)?
+    Ok()
+}
+
+test "SHA256 of abc" {
+    var out: Buf = [0u8] ** 256
+    let r = unsafe { awslc.SHA256("abc".ptr, 3, wp(&mut out)) }
+    testing.expect(r.is_some())?
+    expect_hex(&out, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+}
+
+test "HMAC-SHA256 (RFC 4231 case 2)" {
+    var out: Buf = [0u8] ** 256
+    var n: u32 = 0
+    let md = unsafe { awslc.EVP_sha256() } ?? return Err(testing.fail("no sha256"))
+    let r = unsafe {
+        awslc.HMAC(md, "Jefe".ptr, 4, "what do ya want for nothing?".ptr, 28, wp(&mut out), &mut n as *mut u32)
+    }
+    testing.expect(r.is_some() and n == 32)?
+    expect_hex(&out, 32, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")?
+}
+
+test "HKDF-SHA256 (RFC 5869 case 1)" {
+    var ikm: Buf = [0u8] ** 256
+    var salt: Buf = [0u8] ** 256
+    var info: Buf = [0u8] ** 256
+    let ikm_len = unhex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", &mut ikm)
+    let salt_len = unhex("000102030405060708090a0b0c", &mut salt)
+    let info_len = unhex("f0f1f2f3f4f5f6f7f8f9", &mut info)
+    var out: Buf = [0u8] ** 256
+    let md = unsafe { awslc.EVP_sha256() } ?? return Err(testing.fail("no sha256"))
+    let ok = unsafe {
+        awslc.HKDF(wp(&mut out), 42, md, rp(&ikm), ikm_len, rp(&salt), salt_len, rp(&info), info_len)
+    }
+    testing.expect_eq(1, ok)?
+    expect_hex(&out, 42, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")?
+}
+
+/// Seals `plain` (`plain_len` bytes) under `aead` and checks the first bytes of the ciphertext
+/// (hex `want`) and the tag (hex `tag_hex`, the last 16 bytes), then opens it, then opens a
+/// corrupted copy.
+fn aead_roundtrip(
+    aead: *awslc.EVP_AEAD,
+    key: &Buf,
+    key_len: usize,
+    nonce: &Buf,
+    nonce_len: usize,
+    aad: &Buf,
+    aad_len: usize,
+    plain: &Buf,
+    plain_len: usize,
+    want: []u8,
+    tag_hex: []u8,
+) testing.TestError!void {
+    let ctx = unsafe { awslc.EVP_AEAD_CTX_new(aead, rp(key), key_len, 0) } ??
+        return Err(testing.fail("no ctx"))
+    defer { unsafe { awslc.EVP_AEAD_CTX_free(ctx) } }
+    var ct: Buf = [0u8] ** 256
+    var n: usize = 0
+    let sealed = unsafe {
+        awslc.EVP_AEAD_CTX_seal(ctx, wp(&mut ct), &mut n as *mut usize, 256, rp(nonce), nonce_len, rp(plain), plain_len, rp(aad), aad_len)
+    }
+    testing.expect_eq(1, sealed)?
+    testing.expect_eq(plain_len +% 16, n)?
+    var head: Buf = [0u8] ** 256
+    let head_len = unhex(want, &mut head)
+    testing.expect_msg(ct.slice(0, head_len) == head.slice(0, head_len), "ciphertext prefix")?
+    var tag: Buf = [0u8] ** 256
+    let tag_len = unhex(tag_hex, &mut tag)
+    testing.expect_msg(ct.slice(n -% tag_len, n) == tag.slice(0, tag_len), "tag")?
+    var back: Buf = [0u8] ** 256
+    var m: usize = 0
+    let opened = unsafe {
+        awslc.EVP_AEAD_CTX_open(ctx, wp(&mut back), &mut m as *mut usize, 256, rp(nonce), nonce_len, rp(&ct), n, rp(aad), aad_len)
+    }
+    testing.expect_eq(1, opened)?
+    testing.expect_eq(plain_len, m)?
+    testing.expect_msg(back.slice(0, m) == plain.slice(0, m), "round trip")?
+    ct[0] = ct[0] ^ 1
+    let bad = unsafe {
+        awslc.EVP_AEAD_CTX_open(ctx, wp(&mut back), &mut m as *mut usize, 256, rp(nonce), nonce_len, rp(&ct), n, rp(aad), aad_len)
+    }
+    testing.expect_eq(0, bad)?
+    Ok()
+}
+
+test "AES-128-GCM (the all-zero test case)" {
+    var key: Buf = [0u8] ** 256
+    var nonce: Buf = [0u8] ** 256
+    var plain: Buf = [0u8] ** 256
+    let aad: Buf = [0u8] ** 256
+    let aead = unsafe { awslc.EVP_aead_aes_128_gcm() } ?? return Err(testing.fail("no aead"))
+    aead_roundtrip(aead, &key, 16, &nonce, 12, &aad, 0, &plain, 16, "0388dace60b6a392f328c2b971b2fe78",
+        "ab6e47d42cec13bdf53a67b21257bddf")?
+}
+
+test "ChaCha20-Poly1305 (RFC 8439 section 2.8.2)" {
+    var key: Buf = [0u8] ** 256
+    var nonce: Buf = [0u8] ** 256
+    var aad: Buf = [0u8] ** 256
+    var plain: Buf = [0u8] ** 256
+    let key_len = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", &mut key)
+    let nonce_len = unhex("070000004041424344454647", &mut nonce)
+    let aad_len = unhex("50515253c0c1c2c3c4c5c6c7", &mut aad)
+    let text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    var i: usize = 0
+    while i < text.len {
+        plain[i] = text[i]
+        i = i + 1
+    }
+    let aead = unsafe { awslc.EVP_aead_chacha20_poly1305() } ?? return Err(testing.fail("no aead"))
+    aead_roundtrip(aead, &key, key_len, &nonce, nonce_len, &aad, aad_len, &plain, text.len,
+        "d31a8d34648e60db7b86afbc53ef7ec2", "1ae10b594f09e26a7e902ecbd0600691")?
+}
+
+test "X25519 (RFC 7748 section 6.1)" {
+    var alice: Buf = [0u8] ** 256
+    var bob_pub: Buf = [0u8] ** 256
+    unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", &mut alice)
+    unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", &mut bob_pub)
+    var out: Buf = [0u8] ** 256
+    unsafe { awslc.X25519_public_from_private(wp(&mut out), rp(&alice)) }
+    expect_hex(&out, 32, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")?
+    let ok = unsafe { awslc.X25519(wp(&mut out), rp(&alice), rp(&bob_pub)) }
+    testing.expect_eq(1, ok)?
+    expect_hex(&out, 32, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")?
+}
+
+test "Ed25519 (RFC 8032 test 1)" {
+    var seed: Buf = [0u8] ** 256
+    unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", &mut seed)
+    var pk: Buf = [0u8] ** 256
+    var sk: Buf = [0u8] ** 256
+    unsafe { awslc.ED25519_keypair_from_seed(wp(&mut pk), wp(&mut sk), rp(&seed)) }
+    expect_hex(&pk, 32, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+    var sig: Buf = [0u8] ** 256
+    let signed = unsafe { awslc.ED25519_sign(wp(&mut sig), "".ptr, 0, rp(&sk)) }
+    testing.expect_eq(1, signed)?
+    expect_hex(&sig, 64, "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")?
+    let ok = unsafe { awslc.ED25519_verify("".ptr, 0, rp(&sig), rp(&pk)) }
+    testing.expect_eq(1, ok)?
+}
+
+test "RAND_bytes fills the buffer with fresh bytes" {
+    var a: Buf = [0u8] ** 256
+    var b: Buf = [0u8] ** 256
+    let zero: Buf = [0u8] ** 256
+    testing.expect_eq(1, unsafe { awslc.RAND_bytes(wp(&mut a), 32) })?
+    testing.expect_eq(1, unsafe { awslc.RAND_bytes(wp(&mut b), 32) })?
+    testing.expect(a.slice(0, 32) != b.slice(0, 32))?
+    testing.expect(a.slice(0, 32) != zero.slice(0, 32))?
+}
