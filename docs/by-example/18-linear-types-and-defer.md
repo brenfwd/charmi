@@ -21,15 +21,21 @@ const Conn = linear struct {
 
 const Fail = enum { Refused }
 
-fn talk(out: &mut io.Stdout, ok: bool) !void {
-    let a = Conn.open(1)
-    defer a.close(out)  // runs at every exit below: the end, `return`, and each `?`
-    let b = Conn.open(2)
-    errdefer b.close(out)  // runs only when an error leaves the function
-    a.send(out, "hello")?
+// Hands the connection to the caller on success; closes it on every other exit.
+fn dial(out: &mut io.Stdout, id: u32, ok: bool) !Conn {
+    let c = Conn.open(id)
+    defer c.close(out)  // skipped at `Ok(c)`: `c` is handed on there
+    c.send(out, "hello")?
     if not ok { return Err(Fail.Refused) }
+    Ok(c)
+}
+
+fn talk(out: &mut io.Stdout, ok: bool) !void {
+    let a = dial(out, 1, true)?
+    defer a.close(out)  // runs at every exit below: the end, `return`, and each `?`
+    let b = dial(out, 2, ok)?
+    defer b.close(out)
     b.send(out, "bye")?
-    b.close(out)  // consumed by hand on the success path
     Ok()
 }
 
@@ -47,11 +53,13 @@ pub fn main(env: Env) !void {
 ```console
 $ charmi run 18-linear-types-and-defer.charmi
 conn 1: send hello
+conn 2: send hello
 conn 2: send bye
 conn 2: closed
 conn 1: closed
 ---
 conn 1: send hello
+conn 2: send hello
 conn 2: closed
 conn 1: closed
 second call failed: true
@@ -60,9 +68,13 @@ second call failed: true
 - A method with `self: Self` consumes the value. Inside it, `let Conn { id } = self` takes the value apart, which
   consumes it. `_ = e` discards a result on purpose.
 - Defers run in reverse order: `b` is closed before `a`.
-- `defer x.close()` right after creating `x` runs at every exit of the block. When `x` is consumed before an exit
-  (here `b.close(out)` on the success path), that `defer` does not run there.
-- `errdefer` runs only when the function returns an error.
+- `defer x.close()` right after creating `x` runs at every exit of the block where `x` is still live. Where `x` was
+  handed on (`Ok(c)` in `dial`) or consumed by hand, it does not run, so one `defer` is right on every path: no
+  release on the success path, no double close.
+- Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L005`): release the
+  old value first. Consuming a value on one branch only is an error too (`L003`): the `defer` adds no hidden flag.
+- `errdefer` runs only when the function returns an error. Use it for work that must be undone only on failure
+  (rolling back a partial write), not for releasing.
 - `defer { .. }` with a block may mention only plain (non-linear) values, for logging and the like.
 - Collections, `String`, `File`, sockets and `Env` itself are linear. Plain values (numbers, slices, references)
   are free and need nothing.
