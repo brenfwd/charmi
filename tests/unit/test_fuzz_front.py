@@ -1,0 +1,66 @@
+"""The front-end fuzzer (tools/fuzz/front.py, docs/tooling.md): a seeded smoke campaign of 100 mutated inputs
+must pass every oracle (no crash, no internal error, no hang of `charmc check`, `fmt` idempotent and
+diagnostics-preserving, the language server alive), and the fuzzer's own parts are deterministic.
+
+    ./x test tests.unit.test_fuzz_front   (CHARMC=path overrides the compiler)
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
+from tests import compiler  # noqa: E402
+from tools.fuzz import front  # noqa: E402
+
+SEED = 20261116
+COUNT = 100
+
+
+class GeneratorTests(unittest.TestCase):
+    def test_inputs_are_a_function_of_seed_and_index(self):
+        corpus = front.load_corpus()
+        self.assertGreater(len(corpus), 100)
+        a = [front.generate(SEED, n, corpus) for n in range(20)]
+        b = [front.generate(SEED, n, corpus) for n in range(20)]
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, [front.generate(SEED + 1, n, corpus) for n in range(20)])
+
+    def test_tokens_round_trip(self):
+        for _path, text in front.load_corpus()[:50]:
+            self.assertEqual("".join(front.tokenize(text)), text)
+
+    def test_ddmin_finds_the_minimal_sublist(self):
+        items = [str(i) for i in range(40)]
+        self.assertEqual(front.ddmin(items, lambda xs: "7" in xs and "31" in xs), ["7", "31"])
+
+    def test_signature_ignores_numbers_and_names(self):
+        a = front.Finding("check", "internal", "error[I001]: bad span 12..40 for `foo` in /tmp/a/b.charmi")
+        b = front.Finding("check", "internal", "error[I001]: bad span 3..9 for `bar` in /x/y.charmi")
+        self.assertEqual(a.signature, b.signature)
+
+
+class SmokeCampaignTests(unittest.TestCase):
+    def test_seeded_campaign_has_no_findings(self):
+        binary = compiler.command()[0]
+        out = tempfile.mkdtemp(prefix="fuzz-front-")
+        try:
+            cc = front.Charmc(binary, os.path.join(out, "scratch"))
+            camp = front.Campaign(SEED, COUNT, os.path.join(out, "findings"), shrink=False)
+            found = camp.run(cc, front.load_corpus(), log=lambda *a, **k: None)
+            self.assertEqual({sig: info["index"] for sig, info in found.items()}, {},
+                             f"replay one with: uv run python tools/fuzz/front.py --seed {SEED} --print INDEX")
+            # The campaign reached every oracle: some inputs were formatted, some rejected.
+            self.assertGreater(camp.stats.get("formatted", 0), 0, camp.stats)
+            self.assertGreater(camp.stats.get("checked with errors", 0), 0, camp.stats)
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

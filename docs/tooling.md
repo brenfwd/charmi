@@ -246,3 +246,35 @@ the rules point at), ready to move to `tools/fmt/`.
 
 Exit status: 0 nothing to report beyond lints; 1 a forbidden match, a rewrite pending under `--check`, or a
 rewrite that failed; 2 a usage error or a mistake in a plugin or in `[fmt]`.
+
+## Fuzzing the front end
+
+`tools/fuzz/front.py` is a mutation fuzzer for charmc's lexer, parser, checker, formatter and language server.  It
+takes the Charmi files under `tests/run`, `docs/by-example` and `examples`, and mutates and recombines them: token
+deletion and duplication, lines spliced in from another file or swapped, literals and operators swapped, a token
+wrapped in thousands of parentheses, blocks or unary operators, unicode in strings, identifiers and comments, and
+truncation.  Each input runs against four oracles:
+
+| Oracle | Holds when |
+|---|---|
+| `check` | `charmc check` and `charmc fmt -` exit 0 or 1: no internal error (I001, exit 2), no signal, no timeout |
+| `idem` | on an input `fmt` accepts, `fmt(fmt(x)) == fmt(x)` |
+| `same` | `fmt`'s output still parses and checks with the same diagnostic codes as the input |
+| `lsp` | `charmc lsp --stdio` publishes diagnostics for the opened input and answers `textDocument/documentSymbol` |
+
+```
+./x q dev
+./x run -- uv run python -u tools/fuzz/front.py --seed 1 --count 2000      # a campaign; exit 1 on a finding
+uv run python tools/fuzz/front.py --seed 1 --print 40 > in.charmi          # input 40 of seed 1
+./x run -- uv run python tools/fuzz/front.py --replay in.charmi            # the oracles on one file
+```
+
+Input N of seed S is always the same text, so `--seed S --start N --count 1` replays one input of a campaign.
+Findings are deduplicated by signature (the oracle and the first failure line with numbers, names and paths
+taken out); the first input with a new signature is shrunk by delta debugging (lines, then tokens) to a minimal
+input with the same signature, and both go to `build/fuzz/front/<hash>/` (`input.charmi`, `min.charmi`,
+`info.json`).  It uses `build/dev/charmc` when built (`--charmc` or `$CHARMC` choose another).  Each charmc
+child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), in chunks of a few thousand.
+
+`tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
+`--seed 20261116 --print INDEX`.
