@@ -83,20 +83,26 @@ def dirty() -> bool:
     return r.stdout.strip() != ""
 
 
-def manifest_sha() -> str:
+def manifest_field(name: str) -> str:
+    """The value of the manifest's `NAME value` line, or "" when it has none."""
     with open(MANIFEST, encoding="utf-8") as f:
         for line in f:
-            if line.startswith("sha256 "):
+            if line.startswith(name + " "):
                 return line.split()[1]
-    sys.exit(f"wasm_seed: {MANIFEST} has no `sha256` line")
+    return ""
+
+
+def manifest_sha() -> str:
+    return manifest_field("sha256") or sys.exit(f"wasm_seed: {MANIFEST} has no `sha256` line")
 
 
 def manifest_tree() -> str:
-    with open(MANIFEST, encoding="utf-8") as f:
-        for line in f:
-            if line.startswith("tree "):
-                return line.split()[1]
-    return ""
+    return manifest_field("tree")
+
+
+def manifest_commit() -> str:
+    """The commit the seed was built from (editors/vscode/scripts/bundle_server.py names the bundle after it)."""
+    return manifest_field("commit")
 
 
 def restamp(commit_ref: str = "HEAD", root: str = ROOT, manifest_path: str = "") -> int:
