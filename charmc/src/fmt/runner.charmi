@@ -1,0 +1,603 @@
+// fmt.runner: the program that runs fmt plugins' `where` and `fix` code
+// (decision fmt-plugins, "the wire"; the plugin side is std.syntax `serve`).
+//
+// * `start` builds the plugins into one program (`charmc build` of a `main`
+//   calling `std.syntax.serve`), cached under `<cache>/fmt-plugin/<key>` by
+//   the plugins' texts, the local modules they import and charmc's identity,
+//   starts it with pipes and checks its greeting (the wire version and each
+//   rule's code).
+// * `Host.ask` sends one request (a match's tree) and reads the answer, with
+//   a time limit; a crash or a timeout stops the program and says why.
+
+import buildcache
+import diagnostics.Abort
+import std.collections.List
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
+import std.mem
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.process.pump
+import std.syntax
+import std.time.Duration
+import support.pyfmt
+import sys
+
+/// The build cache's namespace of plugin programs.
+pub const NS: []u8 = "fmt-plugin"
+
+/// The seconds a program may take to answer, unless `CHARMI_FMT_PLUGIN_TIMEOUT` says otherwise (0: no limit).
+const TIMEOUT_SECS: u64 = 10
+
+/// The token of the program's output in the poller.
+const TOKEN_OUT: u64 = 1
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn add_dec(out: &mut List(u8), n: u64) Abort!void {
+    Ok(pyfmt.fmt_i64(out, i64.try_from(n) ?? i64.MAX, 10, false, 0, false)?)
+}
+
+/// How a question went.
+pub const Asked = enum {
+    /// The answer is in `reply`.
+    Answered,
+    /// The program ended or answered nonsense; `why` says how it ended.
+    Crashed,
+    /// No answer within the time limit; the program was stopped.
+    TimedOut,
+}
+
+/// The running program, or none (no plugin has `where` or `fix`, or it
+/// stopped).
+pub const Host = linear struct {
+    child: ?process.Child,
+    stdin: ?process.ChildStdin,
+    stdout: ?process.ChildStdout,
+    poller: ?Poller,
+    timeout_secs: u64,
+
+    pub fn none() Host {
+        Host { child: None, stdin: None, stdout: None, poller: None, timeout_secs: TIMEOUT_SECS }
+    }
+
+    /// Whether a program answers questions.
+    pub fn running(self: &Self) bool { self.child.is_some() }
+
+    /// The time limit of an answer, in seconds.
+    pub fn timeout(self: &Self) u64 { self.timeout_secs }
+
+    /// Sends request `req` (without its length) and reads the answer into
+    /// `reply` (without its length).  Unless `Answered`, the program is
+    /// stopped and `why` says how it ended.
+    pub fn ask(self: &mut Self, req: []u8, reply: &mut List(u8), why: &mut List(u8)) Abort!Asked {
+        if not self.running() {
+            add(why, "it is not running")?
+            return Ok(Asked.Crashed)
+        }
+        var frame = List(u8).init(reply.alloc)
+        defer frame.deinit()
+        put_u32(&mut frame, u32.try_from(req.len) ?? 0)?
+        add(&mut frame, req)?
+        let sent = match &mut self.stdin {
+            Some(w) => w.write_all(frame.as_slice()).is_ok(),
+            None => false,
+        }
+        if not sent {
+            self.stop(false, why)?
+            return Ok(Asked.Crashed)
+        }
+        var len_buf = List(u8).init(reply.alloc)
+        defer len_buf.deinit()
+        match self.read_exact(4, &mut len_buf)? {
+            Asked.Answered => {},
+            other => {
+                self.stop(other == Asked.TimedOut, why)?
+                return Ok(other)
+            },
+        }
+        let len = le_u32(len_buf.as_slice())
+        reply.clear()
+        match self.read_exact(len as usize, reply)? {
+            Asked.Answered => Ok(Asked.Answered),
+            other => {
+                self.stop(other == Asked.TimedOut, why)?
+                Ok(other)
+            },
+        }
+    }
+
+    // Reads `n` bytes into `out`: `Crashed` at the end of the output, `TimedOut` after the time limit.
+    fn read_exact(self: &mut Self, n: usize, out: &mut List(u8)) Abort!Asked {
+        var buf: [8192]u8 = [0u8] ** 8192
+        var left = n
+        while left > 0 {
+            if not self.readable()? { return Ok(Asked.TimedOut) }
+            let want = if left < 8192 { left } else { 8192 }
+            let whole: []mut u8 = &mut buf
+            let part = whole.slice_mut(0, want) ?? return Err(Abort.Internal)
+            let got = match &mut self.stdout {
+                Some(r) => match r.read(part) {
+                    Ok(k) => k,
+                    Err(_) => 0,
+                },
+                None => 0,
+            }
+            if got == 0 { return Ok(Asked.Crashed) }
+            let view: []u8 = &buf
+            add(out, view.slice(0, got) ?? "")?
+            left = left -% got
+        }
+        Ok(Asked.Answered)
+    }
+
+    // Waits until the output can be read (or ended); false after the time limit.
+    fn readable(self: &mut Self) Abort!bool {
+        let wait: ?Duration = if self.timeout_secs == 0 {
+            None
+        } else {
+            Some(Duration.from_secs(self.timeout_secs))
+        }
+        var evs = Events(2).new()
+        match &mut self.poller {
+            Some(pl) => match pl.poll(2, &mut evs, wait) {
+                Ok(n) => Ok(n > 0),
+                Err(_) => Ok(true),
+            },
+            // No poller: a blocking read, without a limit.
+            None => Ok(true),
+        }
+    }
+
+    // Ends the program (killed when `kill`), and says how it ended into `why`.
+    pub fn stop(self: &mut Self, kill: bool, why: &mut List(u8)) Abort!void {
+        let child = mem.replace(?process.Child, &mut self.child, None)
+        self.close_pipes()
+        var c = match child {
+            Some(c) => c,
+            None => return Ok(),
+        }
+        if kill {
+            let _ = c.kill()
+        }
+        match c.wait() {
+            Ok(st) => describe(st, kill, why)?,
+            Err(_) => add(why, "it ended")?,
+        }
+        Ok()
+    }
+
+    fn close_pipes(self: &mut Self) void {
+        match mem.replace(?process.ChildStdin, &mut self.stdin, None) {
+            Some(w) => { let _ = w.close() },
+            None => {},
+        }
+        match mem.replace(?process.ChildStdout, &mut self.stdout, None) {
+            Some(r) => { let _ = r.close() },
+            None => {},
+        }
+        match mem.replace(?Poller, &mut self.poller, None) {
+            Some(p) => p.close(),
+            None => {},
+        }
+    }
+
+    /// Ends the program: its input ends, so `serve` returns.
+    pub fn deinit(self: Self) void {
+        let Host { child, stdin, stdout, poller, timeout_secs: _ } = self
+        match stdin { Some(w) => { let _ = w.close() }, None => {} }
+        match stdout { Some(r) => { let _ = r.close() }, None => {} }
+        match poller { Some(p) => p.close(), None => {} }
+        match child { Some(c) => { let _ = c.wait() }, None => {} }
+    }
+}
+
+// "it exited with status 3" / "it was killed by signal 11".
+fn describe(st: ExitStatus, killed: bool, why: &mut List(u8)) Abort!void {
+    if killed {
+        add(why, "it was stopped")?
+        return Ok()
+    }
+    match st {
+        ExitStatus.Exited(code) => {
+            add(why, "it exited with status ")?
+            add_dec(why, code as u64)?
+        },
+        ExitStatus.Signaled(sig) => {
+            add(why, "it was killed by signal ")?
+            add_dec(why, u64.try_from(sig) ?? 0)?
+        },
+    }
+    Ok()
+}
+
+/// `v` little-endian into `out`.
+pub fn put_u32(out: &mut List(u8), v: u32) Abort!void {
+    var k: u32 = 0
+    while k < 4 {
+        out.push(((v >> (8 *% k)) & 255).truncate(u8))?
+        k = k +% 1
+    }
+    Ok()
+}
+
+/// A `put_u32` value at the start of `s` (0 when it is shorter).
+pub fn le_u32(s: []u8) u32 {
+    var v: u32 = 0
+    var k: u32 = 0
+    while k < 4 {
+        v = v | ((*(s.get(k as usize) ?? &0u8) as u32) << (8 *% k))
+        k = k +% 1
+    }
+    v
+}
+
+/// `put_u32(len)` and the bytes.
+pub fn put_bytes(out: &mut List(u8), s: []u8) Abort!void {
+    put_u32(out, u32.try_from(s.len) ?? return Err(Abort.Internal))?
+    add(out, s)
+}
+
+/// What `start` builds: the plugins, each a path and its text, and the local
+/// modules they import (for the key).
+pub const Program = struct {
+    /// The plugins' paths, NUL after each.
+    pub paths: []u8,
+    /// The key's words: every plugin's text and its local imports' texts.
+    pub parts: []u8,
+    /// The greeting the program must give (`std.syntax` `greeting`).
+    pub greeting: []u8,
+}
+
+// The `index`th NUL-ended word of `words`.
+fn word(words: []u8, index: usize) ?[]u8 {
+    var start: usize = 0
+    var k: usize = 0
+    while mem.index_of(u8, words.slice(start, words.len) ?? "", 0) is Some(len) {
+        if k == index { return words.slice(start, start +% len) }
+        start = start +% len +% 1
+        k = k +% 1
+    }
+    None
+}
+
+fn dirname(p: []u8) []u8 {
+    var i = p.len
+    while i > 0 {
+        i = i -% 1
+        if *(p.get(i) ?? &0u8) == 47 { return if i == 0 { "/" } else { p.slice(0, i) ?? "." } }
+    }
+    "."
+}
+
+// `mkdir -p dir` (only the parts that are missing).
+fn make_dirs(env: &Env, dir: []u8) void {
+    var i: usize = 1
+    while i <= dir.len {
+        if i == dir.len or *(dir.get(i) ?? &0u8) == 47 {
+            let part = dir.slice(0, i) ?? return
+            if not env.fs().exists(part) { let _ = sys.mkdir_mode(part, 448) }
+        }
+        i = i +% 1
+    }
+}
+
+/// Builds (or finds in the cache) and starts the program of `prog`; the
+/// running `Host`, or `None` after an error in `err`.
+pub fn start(env: &Env, prog: &Program, err: &mut List(u8)) Abort!?Host {
+    let alloc = err.alloc
+    var cid = List(u8).init(alloc)
+    defer cid.deinit()
+    let known = buildcache.compiler_id(env, &mut cid)
+    if not known { add(&mut cid, "unknown")? }
+    var parts = List(u8).init(alloc)
+    defer parts.deinit()
+    buildcache.word_u64(&mut parts, syntax.WIRE_VERSION as u64)?
+    add(&mut parts, prog.parts)?
+    var key = List(u8).init(alloc)
+    defer key.deinit()
+    buildcache.key_of(NS, cid.as_slice(), parts.as_slice(), &mut key)?
+    var dir = List(u8).init(alloc)
+    defer dir.deinit()
+    buildcache.ns_dir(env, NS, &mut dir)?
+    add(&mut dir, "/")?
+    add(&mut dir, key.as_slice())?
+    var exe = List(u8).init(alloc)
+    defer exe.deinit()
+    add(&mut exe, dir.as_slice())?
+    add(&mut exe, "/plugin")?
+    var cached = known and buildcache.active(env, NS) and env.fs().exists(exe.as_slice())
+    loop {
+        if not cached and not build(env, prog, dir.as_slice(), exe.as_slice(), err)? {
+            return Ok(None)
+        }
+        var h = spawn(env, exe.as_slice(), err)? ?? return Ok(None)
+        var got = List(u8).init(alloc)
+        defer got.deinit()
+        var why = List(u8).init(alloc)
+        defer why.deinit()
+        let asked = match h.read_exact(prog.greeting.len, &mut got) {
+            Ok(a) => a,
+            Err(e) => {
+                h.deinit()
+                return Err(e)
+            },
+        }
+        if asked == Asked.Answered and got.as_slice() == prog.greeting { return Ok(Some(h)) }
+        let stopped = h.stop(asked == Asked.TimedOut, &mut why)
+        h.deinit()
+        stopped?
+        // A program from the cache built against another `std.syntax` (an edited checkout): build it again.
+        if cached {
+            cached = false
+            continue
+        }
+        add(err, "error: the program of the fmt plugin `")?
+        add(err, word(prog.paths, 0) ?? "")?
+        if asked != Asked.Answered {
+            add(err, "` did not start: ")?
+            add(err, why.as_slice())?
+            add(err, "\n")?
+        } else if le_u32(got.as_slice().slice(4, 8) ?? "") != syntax.WIRE_VERSION or
+            le_u32(got.as_slice()) != syntax.WIRE_MAGIC {
+            add(err, "` speaks version ")?
+            add_dec(err, le_u32(got.as_slice().slice(4, 8) ?? "") as u64)?
+            add(err, " of the `std.syntax` wire, and this charmc version ")?
+            add_dec(err, syntax.WIRE_VERSION as u64)?
+            add(
+                err,
+                "\n  help: the plugin was built with another standard library (`--stdlib`, `CHARMI_STDLIB`): use the one of this charmc\n",
+            )?
+        } else {
+            add(
+                err,
+                "` does not have the rules charmc read from its text\n  help: keep `rules` a list of `Rule { ... }` literals (decision fmt-plugins)\n",
+            )?
+        }
+        return Ok(None)
+    }
+}
+
+fn spawn(env: &Env, exe: []u8, err: &mut List(u8)) Abort!?Host {
+    let argv: [_][]u8 = [exe]
+    var c = Command.new(&argv)
+    c.stdin = Stdio.Pipe
+    c.stdout = Stdio.Pipe
+    var child = match env.spawner().spawn(env.allocator(), &c) {
+        Ok(ch) => ch,
+        Err(_) => {
+            add(err, "error: cannot start the fmt plugin program `")?
+            add(err, exe)?
+            add(err, "`\n")?
+            return Ok(None)
+        },
+    }
+    let stdin = child.take_stdin()
+    let stdout = child.take_stdout()
+    let poller: ?Poller = match Poller.init() {
+        Ok(p) => {
+            var pl = p
+            let fine = match &stdout {
+                Some(r) => pl.register(r, TOKEN_OUT, Interest.READABLE).is_ok(),
+                None => false,
+            }
+            if fine {
+                Some(pl)
+            } else {
+                pl.close()
+                None
+            }
+        },
+        Err(_) => None,
+    }
+    Ok(Some(Host {
+        child: Some(child),
+        stdin: stdin,
+        stdout: stdout,
+        poller: poller,
+        timeout_secs: timeout_of(env)
+    }))
+}
+
+// `CHARMI_FMT_PLUGIN_TIMEOUT` (whole seconds), else `TIMEOUT_SECS`.
+fn timeout_of(env: &Env) u64 {
+    let v = env.vars().get("CHARMI_FMT_PLUGIN_TIMEOUT") ?? return TIMEOUT_SECS
+    if v.len == 0 { return TIMEOUT_SECS }
+    var n: u64 = 0
+    for b in v {
+        if b < 48 or b > 57 { return TIMEOUT_SECS }
+        n = n *% 10 +% (b -% 48) as u64
+    }
+    n
+}
+
+// The module name of plugin `k` in the build directory.
+fn module_name(k: usize, out: &mut List(u8)) Abort!void {
+    add(out, "plugin_")?
+    add_dec(out, k as u64)
+}
+
+// Writes the plugins' copies and `main.charmi` into `dir` and runs `charmc build`; false after an error in `err`.
+fn build(env: &Env, prog: &Program, dir: []u8, exe: []u8, err: &mut List(u8)) Abort!bool {
+    let alloc = err.alloc
+    make_dirs(env, dir)
+    var main = List(u8).init(alloc)
+    defer main.deinit()
+    add(
+        &mut main,
+        "// The program of fmt plugins' `where` and `fix` code (charmc fmt; decision fmt-plugins).\nimport std.syntax\n",
+    )?
+    var list = List(u8).init(alloc)
+    defer list.deinit()
+    var argv_words = List(u8).init(alloc)
+    defer argv_words.deinit()
+    var path = List(u8).init(alloc)
+    defer path.deinit()
+    var k: usize = 0
+    while word(prog.paths, k) is Some(p) {
+        var name = List(u8).init(alloc)
+        defer name.deinit()
+        module_name(k, &mut name)?
+        var text = List(u8).init(alloc)
+        defer text.deinit()
+        if env.fs().read_into(p, &mut text).is_err() {
+            add(err, "error: cannot read the fmt plugin `")?
+            add(err, p)?
+            add(err, "`\n")?
+            return Ok(false)
+        }
+        path.clear()
+        add(&mut path, dir)?
+        add(&mut path, "/")?
+        add(&mut path, name.as_slice())?
+        add(&mut path, ".charmi")?
+        if env.fs().write_file(path.as_slice(), text.as_slice()).is_err() {
+            add(err, "error: cannot write `")?
+            add(err, path.as_slice())?
+            add(err, "`\n")?
+            return Ok(false)
+        }
+        add(&mut main, "import ")?
+        add(&mut main, name.as_slice())?
+        add(&mut main, "\n")?
+        if k > 0 { add(&mut list, ", ")? }
+        add(&mut list, "&")?
+        add(&mut list, name.as_slice())?
+        add(&mut list, ".rules")?
+        // The plugin's own directory, for the modules it imports.
+        add(&mut argv_words, "-I")?
+        argv_words.push(0)?
+        // Absolute: the build runs in `dir`.
+        if not mem.starts_with(u8, p, "/") {
+            if not sys.cwd_into(&mut argv_words) { return Err(Abort.Internal) }
+            add(&mut argv_words, "/")?
+        }
+        add(&mut argv_words, dirname(p))?
+        argv_words.push(0)?
+        k = k +% 1
+    }
+    add(
+        &mut main,
+        "\npub fn main(env: Env) !void {\n    defer env.finish()\n    let plugins: [_][]syntax.Rule = [",
+    )?
+    add(&mut main, list.as_slice())?
+    add(&mut main, "]\n    syntax.serve(&env, &plugins)\n}\n")?
+    path.clear()
+    add(&mut path, dir)?
+    add(&mut path, "/main.charmi")?
+    if env.fs().write_file(path.as_slice(), main.as_slice()).is_err() {
+        add(err, "error: cannot write `")?
+        add(err, path.as_slice())?
+        add(err, "`\n")?
+        return Ok(false)
+    }
+    var tmp = List(u8).init(alloc)
+    defer tmp.deinit()
+    add(&mut tmp, exe)?
+    add(&mut tmp, ".tmp")?
+    add_dec(&mut tmp, process.id() as u64)?
+    var self_exe = List(u8).init(alloc)
+    defer self_exe.deinit()
+    if not sys.exe_path_into(&mut self_exe) { return Err(Abort.Internal) }
+    // A rebuilt charmc: /proc/self/exe reads `PATH (deleted)`; the new file is at PATH.
+    if mem.ends_with(u8, self_exe.as_slice(), " (deleted)") {
+        self_exe.truncate(self_exe.len() -% 10)
+    }
+    var argv = List([]u8).init(alloc)
+    defer argv.deinit()
+    argv.push(self_exe.as_slice())?
+    argv.push("build")?
+    argv.push(path.as_slice())?
+    argv.push("-o")?
+    argv.push(tmp.as_slice())?
+    var j: usize = 0
+    while word(argv_words.as_slice(), j) is Some(w) {
+        argv.push(w)?
+        j = j +% 1
+    }
+    var c = Command.new(argv.as_slice())
+    c.cwd = Some(dir)
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Pipe
+    var child = match env.spawner().spawn(alloc, &c) {
+        Ok(ch) => ch,
+        Err(_) => {
+            add(err, "error: cannot run `charmc build` for the fmt plugins\n")?
+            return Ok(false)
+        },
+    }
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    var msgs = List(u8).init(alloc)
+    defer msgs.deinit()
+    match (child.take_stdout(), child.take_stderr()) {
+        (Some(o), Some(e)) => {
+            let _ = pump.pump(
+                env,
+                &mut child,
+                false,
+                o,
+                e,
+                0,
+                1048576,
+                pump.NO_WATCH,
+                &mut out,
+                &mut msgs,
+            )
+        },
+        (o, e) => {
+            match o { Some(x) => { let _ = x.close() }, None => {} }
+            match e { Some(x) => { let _ = x.close() }, None => {} }
+        },
+    }
+    let ok = match child.wait() {
+        Ok(st) => st.success(),
+        Err(_) => false,
+    }
+    if not ok {
+        add(err, "error: cannot build the program of the fmt plugin's `where` / `fix` code:\n")?
+        shown(prog, dir, msgs.as_slice(), err)?
+        add(err, "  help: `charmc check PLUGIN` type-checks the plugin\n")?
+        return Ok(false)
+    }
+    if env.fs().rename(tmp.as_slice(), exe).is_err() {
+        add(err, "error: cannot write `")?
+        add(err, exe)?
+        add(err, "`\n")?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+// `msgs` of the build, each plugin copy's path (`DIR/plugin_K.charmi`) shown as the plugin's own.
+fn shown(prog: &Program, dir: []u8, msgs: []u8, out: &mut List(u8)) Abort!void {
+    var copy = List(u8).init(out.alloc)
+    defer copy.deinit()
+    var i: usize = 0
+    while i < msgs.len {
+        var hit = false
+        var k: usize = 0
+        while word(prog.paths, k) is Some(p) {
+            copy.clear()
+            add(&mut copy, dir)?
+            add(&mut copy, "/")?
+            module_name(k, &mut copy)?
+            add(&mut copy, ".charmi")?
+            if mem.starts_with(u8, msgs.slice(i, msgs.len) ?? "", copy.as_slice()) {
+                add(out, p)?
+                i = i +% copy.len()
+                hit = true
+                break
+            }
+            k = k +% 1
+        }
+        if not hit {
+            out.push(*(msgs.get(i) ?? &0u8))?
+            i = i +% 1
+        }
+    }
+    Ok()
+}

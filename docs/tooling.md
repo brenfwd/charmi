@@ -70,7 +70,7 @@ match every node, and is an error.  Put a narrow matcher first in `.All`: the re
 matches.  A finding is reported at the method's name for `.Method`, `.MethodOn`, `.Field` (and an `.All` holding
 one, an `.Any` of only them), elsewhere at the code's start.
 
-The rules are read as constant data, not run: every field is a literal (a string, an integer, a bool, an enum
+Except for `where` and `fix` (below), the rules are read as constant data, not run: every field is a literal (a string, an integer, a bool, an enum
 shorthand) written in the `Rule { ... }` itself, so a plugin cannot do I/O and its result depends only on the
 source.  A `const`, a helper function or `++` is not followed (each is an error naming the field): repeat the
 text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmc check tools/fmt/rules.charmi`
@@ -85,6 +85,48 @@ full.  `.Method` does not know types: it skips calls on an imported module but m
 `.Method("unwrap")` (every receiver) and silence the exceptions.  A binding counts from the end of its `let`
 inside its block, so `let x = x.unwrap()` and a block's own `x` do not confuse it.  `.Literal` matches every literal of its kind, in tests too (add `skip_tests: true` or
 `.Not(&.InTest)`).
+
+### Code: `where` and `fix`
+
+When a matcher cannot say it, a rule adds code: `where` keeps only the matches it returns true for, and a
+`.Rewrite` rule's `fix` writes the replacement instead of a `rewrite` template.  Both take the match as a
+`std.syntax.Node`: its `kind`, its `text` as written, its `name` (a call's function, a method's or field's name), its
+`line` and `col`, and `arg(k)`, `arg_count()`, `recv()`, `kid(k)`, `kid_count()` and `any(f)` (`f` holds for it or
+for a node inside it).  A node that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
+
+```
+// tools/fmt/rules.charmi
+import std.syntax.Node
+import std.syntax.Rule
+
+fn zero_size(n: &Node) bool { n.arg(0).text == "0" }
+
+pub const rules = [
+    Rule { name: "reserve-zero", on: .Method("reserve"), where: zero_size, action: .Lint, message: "reserves nothing" },
+    Rule {
+        name: "size-is-len",
+        on: .Method("size"),
+        where: fn (n) { n.arg_count() == 0 },
+        action: .Rewrite,
+        message: "`size()` is `len()`",
+        fix: fn (n, out) {
+            out.add(n.recv().text)
+            out.add(".len()")
+        },
+    },
+]
+```
+
+The matchers still choose the candidates; the code runs only on their matches.  `where` and `fix` are a function
+of the plugin (with `fn (n: &Node) bool` / `fn (n: &Node, out: &mut Text) void`) or a closure; the rest of the rule
+stays constant data.  A plugin with code is built into a program (`charmc build`, cached under
+`~/.cache/charmi/fmt-plugin/` by the plugin's text, the plugin's own modules it imports and charmc's version, so only
+the first run after a change pays for the build), which charmc starts once per run and asks about each match over a
+pipe.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
+allocate, but it sees only the match: no file system is promised to it.  When the code crashes, or does not answer
+within 10 s (`CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS`, 0 for no limit), the finding is an error naming the rule and
+the match, the program's own message is printed above it, and the rules with code are skipped for the rest of the
+run.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin.
 
 ### Using plugins
 
