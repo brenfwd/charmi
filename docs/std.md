@@ -867,7 +867,15 @@ wasm32 always); ChaCha20-Poly1305 is constant time by construction.
 Planned reorganization (docs/decisions/unassigned/awslc-safe.md): one crypto over aws-lc.  Each family slice
 replaces its own placeholder line below with its paragraph.
 
-// family: hash (slice H)
+**Hashes** (`std.crypto.hash`, `std.crypto.legacy`; aws-lc's own SHA-2, SHA-3, SHAKE, BLAKE2b-256, SHA-1, MD5):
+`crypto.sha256(data)` is a `Digest(32)` in one line (`sha224/384/512/512_256`, `sha3_256/384/512`, `blake2b256`, and
+`crypto.digest(HashAlgo.Sha256, data)` for generic code).  Streaming: `var h = crypto.Sha256.init(); h.update(a);
+let d = h.finish()`; `finish` consumes the hasher (`copy()` first to keep a prefix) and a hasher is an `io.Writer`.
+SHA-3 and SHAKE hold an `EVP_MD_CTX` and are linear (`finish` / `finish_into(out)` / `deinit` consume them):
+`var x = crypto.Shake128.init(); x.update(m); x.finish_into(&mut out)`.  A `Digest` is public data: `eq` is constant
+time, `hex()` and `{}` give lowercase hex.  `crypto.legacy.Sha1` / `Md5` are for protocols that fix them (Minecraft's
+server hash, offline UUIDs); `Md5` and `Blake2b256` are refused in a FIPS build.
+
 
 // family: mac (slice M)
 
