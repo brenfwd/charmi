@@ -146,39 +146,40 @@ Board messages (keep this exact shape so the shepherd can parse them):
 
 The hooks above do not exist in Antigravity: the same rules are in CLAUDE.md and the lane brief, and the swarm's
 `monitor` and verifiers are what notices a lane ignoring them.
-## Landing: the merge queue (user, 2026-11-14; replaces waves and `integ<N>` branches)
+## Landing: the integration train (user, 2026-11-15; replaces the batch queue and waves)
 
-Measured that day: an 11-lane and a 15-lane wave took 76 and 84 minutes from merge start to landed, with 2 and 3
-full gates; 7 of 12 full gates failed, and every lane of a wave waited for the slowest one.  So lanes no longer
-wait for a wave:
+The user's words: merge everything naively into one branch without tests or gates, run preflight on it, then spot
+checks, then the full gate, fix the errors with a fixer agent, then merge into master and push.
 
 - **A lane that is DONE is queued at once:** `./x queue add <branch> --tests "<GATE_TESTS>"` (the lane does it; add
-  it yourself if it did not).  Tooling, docs and hook branches go the same way; nothing "rides the next wave".
-- **One runner lands batches of up to four**, oldest first, in its own worktree (`charmi-queue`): `--no-ff` merge
-  per lane, `./x preflight` (with the lint tests), regen, the ordinary gate (smoke or full by the changed paths),
-  push, fast-forward of the main checkout.  `./x queue add` starts it; it exits when idle.
-- **A red gate is fixed forward first.**  On `RED <lanes> at <sha> ... fix N of 2`, the merged batch is
-  `origin/queue`: give a short fixer agent the line and `./x why queue`; it works in a worktree of `origin/queue`,
-  commits the fix and pushes it on top (`git push origin HEAD:queue`, never a force push).  The runner waits until
-  no push has come for two minutes, gates again and lands the whole batch with the fix.  No push in 25 minutes, two fixes that did not
-  help, or `./x queue nofix` (nobody will fix it): the batch is taken apart.  A seed refresh (a lane that changes
-  `bootstrap/charmc.wasm.*` or `chain.txt`) is gated alone, after the other pending lanes.
-- **A lane that conflicts, breaks the cheap checks or survives no fix is BOUNCED alone** with the reason (found by
-  bisection); a lane built on it is bounced too; the rest land.  A bounced lane gets a short fixer agent with the
-  reason, then `./x queue add` again.
-- **You watch one file:** `./x wait --new ~/.local/share/charmi-coord/queue/log -k 'LANDED|BOUNCED|RED'` in the
-  background, re-armed after each event; `./x queue list` shows the runner, the pending lanes and the last events.
-  Log each LANDED/BOUNCED in `waves.txt` as before.
-- **Only the queue pushes master.**  Do not merge, gate or push an integration branch by hand, and do not land
-  anything "ungated at the user's request" unless the user asks again for that case.
+  it yourself if it did not).  Tooling, docs, hook and seed branches go the same way.
+- **One runner runs trains** in its own worktree (`charmi-queue`): it takes EVERY pending lane, merges them
+  (`--no-ff`, one merge commit per lane) onto origin/master as `origin/integ`, then on `origin/integ`: `./x
+  preflight`, regen (committed, pushed), spot checks (`./x test` with the union of the lanes' `--tests`), the full
+  gate, fast-forward push to master, fast-forward of the main checkout.  If master moved meanwhile it is merged into
+  integ and only the spot checks run again.  `./x queue add` starts the runner; it exits when idle.
+- **Nothing is bounced.**  A conflict only in generated files takes a side and is regenerated.  Any other conflict
+  logs `CONFLICT <lane> <files>`; a red stage logs `RED <stage> at <sha> ... (./x why queue)`.  The runner then
+  waits, with no deadline, for a new commit on `origin/integ` and starts again from preflight.  Lanes queued
+  meanwhile wait for the next train.
+- **On RED or CONFLICT, spawn ONE fixer agent (Opus) at once** with the log line and `./x why queue` (the failing
+  stage's tail; logs in `~/.cache/charmi-tmp/queue/`).  It works on a branch from `origin/integ` (`git worktree add
+  -b integ-fix ~/source/charmi-integ-fix origin/integ`), fixes (for a CONFLICT: `git merge origin/<lane>`, resolve),
+  runs the failing stage's check, and pushes fast-forward only: `git push origin HEAD:integ`, never a force push.
+  It may revert a lane's merge commit when a fix is out of reach, and says so in its report.  One push per fix: each
+  new commit restarts the train.
+- **You watch one file:** `./x wait --new ~/.local/share/charmi-coord/queue/log -k 'LANDED|RED|CONFLICT'` in the
+  background, re-armed after each event; `./x queue list` shows the runner, the train, the pending lanes and the
+  last events.  Log each LANDED in `waves.txt` as before.
+- **Only the train pushes master.**  Do not merge, gate or push to master by hand, and do not land anything
+  "ungated at the user's request" unless the user asks again for that case.
 - **After a landing:** master-ci still runs the full tier on every new master and bisects a RED to a lane's merge
-  commit; `./x wait --master-ci <sha>` tells you.  Seed refresh and phase B are unchanged (`charmi-seed`), except
-  that phase-B lanes are queued like any other once the seed has landed.
+  commit; `./x wait --master-ci <sha>` tells you.  A seed is still cut from a GREEN commit (`charmi-seed`).
 - **Keep lanes small and rebased:** a lane rebases (`./x rebase`) and runs `./x preflight` before it is queued;
-  the fewer cross-lane surprises reach the gate, the fewer bisections.
+  the fewer cross-lane surprises reach the train, the fewer fixer rounds.
 
 The "Wave lifecycle" below still describes planning, briefs, worktrees, cleanup and the seed; its integration
-steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded by the queue.
+steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded by the train.
 
 ## Wave lifecycle
 
@@ -195,7 +196,7 @@ steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded b
 5. **Integrate** (the shepherd, or in Claude Code the coordinator through a worker): `integ<N>` from origin/master; `git merge --no-ff` each lane (one merge commit per lane,
    so master-ci's bisect can name the lane); fix conflicts there; `./x regen` (`tools/coord/regen.sh`) for goldens and
    VS Code snapshots; tick the finished slices in the phase checklists and in `docs/spec.md` §11. Run the gate
-   (`tools/coord/gate.sh` + `tools/coord/gatepush.sh`, or `./x land full`, or `./x queue` for 1-4 lanes). It prints
+   (`tools/coord/gate.sh` + `tools/coord/gatepush.sh`, or `./x land full`; now: the integration train). It prints
    `VERIFY full=0 bootstrap=0 <s>` and then `PUSHED <sha>`. An integration branch catches up by merging master, never by
    rebasing.
 6. **After landing:** `git -C ~/source/charmi merge --ff-only origin/master`; `tools/coord/publish_o2.sh`; master-ci

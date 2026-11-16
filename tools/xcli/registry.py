@@ -57,8 +57,8 @@ COMMANDS = (
     Command("land", "land [auto|smoke|full]", "Gate and push to origin/master with optimistic rebase retry", COORD,
             "coord", aliases=("gatepush",)),
     Command("queue", "queue add LANE [--tests T] | list | run | rm",
-            "The merge queue: a done lane is added and lands in the next batch of up to 4 (bounced with the reason\n"
-            "if it conflicts or fails); `queue LANE...` gates one batch by hand", COORD, "coord"),
+            "The integration train: a done lane is added; the next train merges every pending lane into\n"
+            "origin/integ, gates it and lands it (a red train waits for a fixer's push to origin/integ)", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
     Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",

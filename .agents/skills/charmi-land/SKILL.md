@@ -23,10 +23,11 @@ description: >-
    by hand.  Ticks and decision text are done BEFORE the report, not promised in it.
 6. Commit (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
 7. `git push -u origin <branch>` (retry with backoff on network errors).
-8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"`.  The merge queue lands it in its next batch (up to
-   four lanes, one gate) or bounces it with the reason; you do not gate it yourself, wait for it, or merge
-   anything.  Never run `./ci.sh --quick` first, and never amend or edit a branch that is in the queue: push a
-   fix as a new commit and add it again after a bounce.  (In an Antigravity swarm: post
+8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"`.  The next integration train merges it with every
+   other queued lane into `origin/integ`, runs preflight, regen, the lanes' tests and the full gate, and lands the
+   train; a red train is fixed there by the coordinator's fixer, never bounced back to you.  You do not gate it
+   yourself, wait for it, or merge anything.  Never run `./ci.sh --quick` first, and never amend or edit a branch
+   that is in the queue: a follow-up is a new commit, queued again (it rides the next train).  (In an Antigravity swarm: post
    `DONE <branch> <sha> GATE_TESTS="..."`; the shepherd adds it.)
 9. Write `scratch/STATE.md` (below), stop your monitors, report once, end.  **Hand back only after your last
    background job has finished and you have read its result**: no "INCOMPLETE, job still running", and never the

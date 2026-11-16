@@ -1,6 +1,8 @@
-"""tools/coord/queue_runner.py (./x queue add | run | list): lanes land batch by batch; a lane that conflicts or
-breaks the cheap checks or the gate is bounced alone, a lane built on it goes with it, and the rest land.
-Real git repositories in a temporary directory; the checks and the gate are stand-ins that look at marker files."""
+"""tools/coord/queue_runner.py (./x queue add | run | list | rm): the integration train.  Every pending lane is
+merged naively onto master as origin/integ; preflight, regen, spot checks and the full gate run on it; a red stage or
+a real conflict waits for a fixer's push to origin/integ and starts again; a green train fast-forwards master.
+Real git repositories in a temporary directory; the stages are stand-ins that look at marker files, and the fixer
+is a function the fake wait runs."""
 
 import contextlib
 import importlib.util
@@ -21,6 +23,7 @@ spec.loader.exec_module(qr)
 
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com"}
+GOLDENS = "tests/charmc/goldens.txt"  # a generated file (merge_queue.AUTO_THEIRS_GLOBS)
 
 
 def git(cwd, *argv):
@@ -31,53 +34,61 @@ def git(cwd, *argv):
     return done.stdout.strip()
 
 
+class StillWaiting(Exception):
+    """The fake wait has no fixer left: the real runner would still be waiting."""
+
+
 class FakeSteps:
-    """The cheap check fails while a file named `lint-bad` is in the tree, the gate while `gate-bad` is; a green
-    gate pushes HEAD to master, as gatepush.sh does."""
+    """Preflight is red while a file `lint-bad` is in the tree, the spot checks while `spot-bad` is, the gate while
+    `gate-bad` is; regen rewrites the goldens and commits them.  `fixes` are what the fixers do, one per wait."""
 
     def __init__(self, worktree):
         self.worktree = worktree
         self.calls = []
+        self.fixes = []
+        self.spot_tests = None
 
     def has(self, name):
         return os.path.exists(os.path.join(self.worktree, name))
 
-    def cheap(self):
-        self.calls.append("cheap")
-        return (not self.has("lint-bad"), "lint: duplicate code W006")
+    def begin(self):
+        self.calls.append("begin")
+
+    def preflight(self):
+        self.calls.append("preflight")
+        return not self.has("lint-bad"), "lint: duplicate code W006"
 
     def regen(self):
         self.calls.append("regen")
+        path = os.path.join(self.worktree, GOLDENS)
+        if os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("regenerated\n")
+            if git(self.worktree, "status", "--porcelain"):
+                git(self.worktree, "commit", "-q", "-am", "regen")
         return True, ""
 
-    def gate_only(self, tests):
+    def spot(self, tests):
+        self.calls.append("spot")
+        self.spot_tests = tests
+        return not self.has("spot-bad"), "FAIL: test_spot"
+
+    def gate(self):
         self.calls.append("gate")
-        merges = git(self.worktree, "rev-list", "--count", "--merges", "origin/master..HEAD")
-        return (not self.has("gate-bad"), f"VERIFY full=1 bootstrap=0\nFAIL: test_x with {merges} lanes merged")
+        return not self.has("gate-bad"), "VERIFY full=1 bootstrap=0\nFAIL: test_x"
+
+    def wait_for_push(self, tip):
+        self.calls.append("wait")
+        if not self.fixes:
+            raise StillWaiting
+        self.fixes.pop(0)()
+        return git(self.worktree, "rev-parse", "origin/integ")
 
     def publish(self):
         self.calls.append("publish")
 
-    fixes = ()  # what the fixer does in each round: a function, or None for "nobody came"
 
-    def wait_for_fix(self, red):
-        self.calls.append("wait")
-        fix, self.fixes = (self.fixes[0] if self.fixes else None), self.fixes[1:]
-        if fix is None:
-            return False
-        fix()
-        git(self.worktree, "push", "-q", "-f", "origin", "HEAD:refs/heads/queue")
-        return True
-
-    def gate_and_push(self, tests):
-        ok, out = self.gate_only(tests)
-        self.tests = tests
-        if ok:
-            git(self.worktree, "push", "-q", "origin", "HEAD:master")
-        return ok, out
-
-
-class QueueTest(unittest.TestCase):
+class TrainTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -91,14 +102,16 @@ class QueueTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.commit("master", "base.txt", "base\n", branch_from=None)
+        self.commit("master", GOLDENS, "base goldens\n", branch_from=None)
         git(self.main, "push", "-q", "origin", "master")
         env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue"),
                                            "CHARMI_SOURCE_ROOT": self.top})
         env.start()
         self.addCleanup(env.stop)
-        root = mock.patch.object(qr, "ROOT", self.main)
-        root.start()
-        self.addCleanup(root.stop)
+        for name, value in (("ROOT", self.main), ("after_landing", lambda main: None)):
+            patch = mock.patch.object(qr, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.worktree = qr.ensure_worktree(self.main)
         self.steps = FakeSteps(self.worktree)
 
@@ -120,130 +133,181 @@ class QueueTest(unittest.TestCase):
             code = qr.main(["add", lane, "--no-start", *(["--tests", tests] if tests else [])])
         return code, out.getvalue()
 
-    def run_queue(self):
+    def run_queue(self, once=False):
+        args = type("Args", (), {"once": once, "idle": 0})()
         with contextlib.redirect_stdout(io.StringIO()):
-            return qr.run_batch(self.worktree, qr.pending()[:4], self.steps)
+            return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None)
+
+    def fixer(self, *removed, merge=None):
+        """A fixer: on a branch from origin/integ, merges `merge` (keeping its side) or removes files, and pushes
+        to origin/integ (fast-forward)."""
+        def fix():
+            work = os.path.join(self.top, "fixer")
+            if not os.path.isdir(work):
+                git(self.top, "clone", "-q", self.origin, work)
+            git(work, "fetch", "-q", "origin")
+            git(work, "checkout", "-q", "-B", "fix", "origin/integ")
+            if merge:
+                subprocess.run(["git", "merge", "-q", "--no-edit", "-X", "theirs", f"origin/{merge}"], cwd=work,
+                               capture_output=True, check=False)
+            for name in removed:
+                git(work, "rm", "-q", name)
+                git(work, "commit", "-q", "-m", f"fix: remove {name}")
+            git(work, "push", "-q", "origin", "HEAD:integ")
+        return fix
 
     def lanes(self, kind):
         return sorted(n.split("-", 1)[1][:-5] for n in os.listdir(qr.state(kind)))
 
-    def on_master(self, name):
+    def master_files(self):
         git(self.main, "fetch", "-q", "origin")
-        return name in git(self.main, "ls-tree", "--name-only", "origin/master").split()
+        return git(self.main, "ls-tree", "-r", "--name-only", "origin/master").split()
+
+    def master_text(self, name):
+        return git(self.main, "show", f"origin/master:{name}")
 
     def events(self):
         with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
             return f.read()
 
-    def test_a_batch_lands_with_one_merge_commit_per_lane_and_the_union_of_the_tests(self):
-        for lane in ("a", "b", "c"):
+    def test_every_pending_lane_is_merged_naively_and_lands_after_the_four_stages(self):
+        for lane in "abcde":
             self.commit(lane, f"{lane}.txt", lane)
         self.add("a", "tests.unit.test_a")
         self.add("b", "tests.unit.test_b -k x")
-        self.add("c", "tests.unit.test_a")
-        landed, bounced = self.run_queue()
-        self.assertEqual([e.lane for e in landed], ["a", "b", "c"])
-        self.assertEqual(bounced, [])
-        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate"])
-        self.assertEqual(self.steps.tests, "tests.unit.test_a tests.unit.test_b -k x")
-        self.assertTrue(all(self.on_master(f"{lane}.txt") for lane in "abc"))
-        self.assertEqual(git(self.main, "rev-list", "--count", "--merges", "origin/master"), "3")
-        self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
-        self.assertEqual(self.lanes("pending"), [])
-        self.assertIn(" BATCH a b c\n", self.events())
-        self.assertRegex(self.events(), r" LANDED a b c at [0-9a-f]{7,}")
+        self.add("c", "tests.unit.test_a -k x")
+        for lane in "de":
+            self.add(lane)
+        self.assertEqual(self.run_queue(once=True), 0)
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.steps.spot_tests, ["tests.unit.test_a", "tests.unit.test_b", "-k", "x"])
+        self.assertTrue(all(f"{lane}.txt" in self.master_files() for lane in "abcde"))
+        self.assertEqual(git(self.main, "rev-list", "--count", "--merges", "origin/master"), "5")
+        self.assertEqual(git(self.main, "rev-parse", "origin/master"), git(self.main, "rev-parse", "origin/integ"))
+        self.assertEqual((self.lanes("landed"), self.lanes("pending"), self.lanes("train")), (list("abcde"), [], []))
+        for line in (" TRAIN 5 lane(s): a b c d e\n", " PASS preflight at ", " PASS full gate at "):
+            self.assertIn(line, self.events())
+        self.assertRegex(self.events(), r" LANDED a b c d e at [0-9a-f]{7,}")
 
-    def test_a_lane_that_conflicts_is_bounced_and_the_others_land(self):
+    def test_a_conflict_only_in_generated_files_takes_a_side_and_is_regenerated(self):
+        self.commit("a", GOLDENS, "a's goldens\n")
+        self.commit("b", GOLDENS, "b's goldens\n")
+        self.add("a")
+        self.add("b")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
+        self.assertEqual(self.master_text(GOLDENS), "regenerated")
+        self.assertNotIn("CONFLICT", self.events())
+
+    def test_a_real_conflict_merges_the_others_and_waits_for_the_fixer(self):
         self.commit("a", "base.txt", "a's version\n")
         self.commit("b", "base.txt", "b's version\n")
         self.commit("c", "c.txt", "c")
         for lane in "abc":
             self.add(lane)
-        landed, bounced = self.run_queue()
-        self.assertEqual(([e.lane for e in landed], bounced), (["a", "c"], []))
-        self.assertIn(" DEFERRED b: conflicts with an earlier lane of the batch (base.txt)", self.events())
-        self.assertEqual(self.lanes("pending"), ["b"])  # it waits for the next batch; there it conflicts with master
-        landed, bounced = self.run_queue()
-        self.assertEqual((landed, [e.lane for e in bounced]), ([], ["b"]))
-        self.assertIn(" BOUNCED b: merge conflict with master: base.txt", self.events())
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertIn(" CONFLICT b base.txt (a fixer merges origin/b into origin/integ and pushes)", self.events())
+        self.assertEqual(self.steps.calls, ["begin", "wait"])  # no stage runs on a train that lacks a lane
+        self.assertNotIn("c.txt", self.master_files())
+        self.assertEqual(self.lanes("train"), ["a", "b", "c"])  # nothing is dropped
+        self.steps.calls, self.steps.fixes = [], [self.fixer(merge="b")]
+        self.run_queue(once=True)  # a new runner resumes the train on origin/integ and goes on waiting
+        self.assertIn(" RESUMED train a b c ", self.events())
+        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
+        self.assertEqual(self.master_text("base.txt"), "b's version")
 
-    def test_a_lane_that_breaks_the_cheap_checks_is_found_without_a_gate(self):
+    def test_a_red_stage_waits_for_a_push_and_starts_again_from_preflight(self):
         self.commit("a", "a.txt", "a")
-        self.commit("b", "lint-bad", "x")
-        self.commit("c", "c.txt", "c")
+        self.commit("b", "gate-bad", "x")
+        self.add("a")
+        self.add("b")
+        self.steps.fixes = [self.fixer("gate-bad")]
+        self.run_queue(once=True)
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "wait",
+                                            "preflight", "regen", "spot", "gate", "publish"])
+        self.assertRegex(self.events(), r" RED full gate at [0-9a-f]{7,} \(\./x why queue\): VERIFY full=1 bootstrap=0"
+                                        r" \| FAIL: test_x; a fixer pushes the fix to origin/integ")
+        self.assertIn(" PUSHED origin/integ ", self.events())
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
+        self.assertIn("a.txt", self.master_files())
+        self.assertNotIn("gate-bad", self.master_files())
+
+    def test_a_red_train_waits_with_no_deadline_and_lands_nothing(self):
+        self.commit("a", "lint-bad", "x")
+        self.add("a")
+        self.steps.fixes = [self.fixer("base.txt")]  # a push that does not fix it: red again, wait again
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "wait", "preflight", "wait"])
+        self.assertEqual(self.events().count(" RED preflight at "), 2)
+        self.assertEqual((self.lanes("train"), self.lanes("landed")), (["a"], []))
+        self.assertNotIn("lint-bad", self.master_files())
+
+    def test_lanes_added_during_a_red_train_go_in_the_next_train(self):
+        self.commit("a", "spot-bad", "x")
         self.commit("d", "d.txt", "d")
-        for lane in "abcd":
-            self.add(lane)
-        landed, bounced = self.run_queue()
-        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a", "c", "d"], ["b"]))
-        self.assertEqual(self.steps.calls.count("gate"), 1)
-        self.assertIn(" BOUNCED b: preflight failed (./x why queue): lint: duplicate code W006", self.events())
-        self.assertFalse(self.on_master("lint-bad"))
-
-    def test_a_lane_that_fails_the_gate_is_bisected_out(self):
-        self.commit("a", "a.txt", "a")
-        self.commit("b", "b.txt", "b")
-        self.commit("c", "gate-bad", "x")
-        for lane in "abc":
-            self.add(lane)
-        landed, bounced = self.run_queue()
-        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a", "b"], ["c"]))
-        self.assertIn(" BOUNCED c: gate failed", self.events())
-        self.assertIn(" NOFIX a b c: nothing was pushed", self.events())
-        self.assertFalse(self.on_master("gate-bad"))
-        self.assertTrue(self.on_master("b.txt"))
-
-    def remove_from_batch(self, name):
-        git(self.worktree, "rm", "-q", name)
-        git(self.worktree, "commit", "-q", "-m", f"fix: remove {name}")
-
-    def test_a_red_batch_that_is_fixed_on_the_queue_branch_lands_whole_with_the_fix(self):
-        self.commit("a", "a.txt", "a")
-        self.commit("c", "gate-bad", "x")
         self.add("a")
-        self.add("c")
-        self.steps.fixes = (lambda: self.remove_from_batch("gate-bad"),)
-        landed, bounced = self.run_queue()
-        self.assertEqual(([e.lane for e in landed], bounced), (["a", "c"], []))
-        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate", "wait", "cheap", "regen", "gate"])
-        self.assertTrue(self.on_master("a.txt"))
-        self.assertFalse(self.on_master("gate-bad"))
-        self.assertRegex(self.events(), r" RED a c at [0-9a-f]{9} .*fix 1 of 2: push commits on top of origin/queue")
-        self.assertIn(" FIXED a c: gating ", self.events())
 
-    def test_after_two_fixes_that_do_not_help_the_batch_is_taken_apart(self):
-        self.commit("a", "a.txt", "a")
-        self.commit("c", "gate-bad", "x")
-        self.add("a")
-        self.add("c")
-        self.steps.fixes = (lambda: self.remove_from_batch("a.txt"), lambda: self.remove_from_batch("base.txt"))
-        landed, bounced = self.run_queue()
-        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["a"], ["c"]))
-        self.assertEqual(self.steps.calls.count("wait"), 2)
-        self.assertTrue(self.on_master("a.txt"))  # the fixes that did not help are not landed
-        self.assertTrue(self.on_master("base.txt"))
+        def add_d_then_fix():
+            self.add("d")
+            self.fixer("spot-bad")()
+        self.steps.fixes = [add_d_then_fix]
+        self.run_queue()
+        self.assertIn(" TRAIN 1 lane(s): a\n", self.events())
+        self.assertIn(" TRAIN 1 lane(s): d\n", self.events())
+        first_landing = self.events().index(" LANDED a ")
+        self.assertLess(first_landing, self.events().index(" TRAIN 1 lane(s): d\n"))
+        self.assertEqual(self.lanes("landed"), ["a", "d"])
+        self.assertEqual(self.steps.calls.count("publish"), 2)
+        self.assertFalse(qr.runner_alive())
 
-    def test_a_seed_refresh_is_its_own_tier(self):
-        self.commit("s", "bootstrap/charmc.wasm.txt", "seed")
+    def test_when_master_moves_it_is_merged_in_and_only_the_spot_checks_run_again(self):
         self.commit("a", "a.txt", "a")
-        self.add("s")
-        self.add("a")
-        self.assertEqual([qr.gate_tier(self.worktree, e)[:4] for e in qr.pending()], ["seed", "full"])
+        self.add("a", "tests.unit.test_a")
+        gate = self.steps.gate
 
-    def test_a_lane_in_the_batch_being_gated_cannot_be_removed(self):
-        self.commit("a", "a.txt", "a")
-        self.add("a")
-        qr.set_gating(qr.pending())
-        out = io.StringIO()
-        with mock.patch.object(qr, "runner_alive", lambda: True), contextlib.redirect_stderr(out):
-            self.assertEqual(qr.main(["rm", "a"]), 1)
-        self.assertIn("in the batch being gated", out.getvalue())
-        entry = qr.pending()[0]
-        os.remove(entry.path)  # removed by hand anyway: the landing is still recorded
-        entry.move("landed", commit="abc")
+        def gate_then_master_moves():
+            self.commit("master", "m.txt", "m", branch_from=None)
+            git(self.main, "push", "-q", "origin", "master")
+            return gate()
+        self.steps.gate = gate_then_master_moves
+        self.run_queue(once=True)
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "spot", "publish"])
+        self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
+        self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
 
-    def test_gate_tests_that_match_nothing_are_dropped_with_a_note(self):
+    def test_add_checks_the_branch_and_a_lane_in_the_train_cannot_be_removed(self):
+        code, out = self.add("nowhere")
+        self.assertEqual(code, 2)
+        self.assertIn("push the branch first", out)
+        self.commit("a", "a.txt", "a")
+        self.assertEqual(self.add("a")[0], 0)
+        self.assertIn("already pending", self.add("origin/a")[1])
+        qr.pending()[0].move("train")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(qr.main(["rm", "a"]), 1)
+        self.assertIn("in the running train", err.getvalue())
+        self.commit("a", "a2.txt", "more", branch_from="a")
+        self.assertIn("goes in the next one", self.add("a")[1])
+        self.assertEqual(self.lanes("pending"), ["a"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(qr.main(["rm", "a"]), 0)
+        self.assertEqual(self.lanes("removed"), ["a"])
+
+    def test_a_lane_that_reached_master_another_way_is_cleared(self):
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        git(self.main, "push", "-q", "origin", "origin/a:master")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertEqual(self.steps.calls, [])
+        self.assertIn(" LANDED a (already on master)", self.events())
+
+    def test_tests_that_match_nothing_are_dropped_with_a_note(self):
         xcli = os.path.join(self.worktree, "tools", "xcli")
         os.makedirs(xcli)
         with open(os.path.join(xcli, "__init__.py"), "w", encoding="utf-8"):
@@ -255,109 +319,7 @@ class QueueTest(unittest.TestCase):
         class E:
             lane, tests = "a", "-k typo real std.none tests.unit.test_a typo"
         self.assertEqual(qr.matched_tests(self.worktree, E()), ["real", "tests.unit.test_a"])
-        self.assertIn(" NOTE a: GATE_TESTS target(s) matching no test, not run: -k typo, std.none", self.events())
-
-    def test_nofix_ends_the_wait_once(self):
-        self.assertFalse(qr.take_nofix())
-        with contextlib.redirect_stdout(io.StringIO()):
-            qr.main(["nofix"])
-        self.assertTrue(qr.take_nofix())
-        self.assertFalse(qr.take_nofix())
-        self.assertIn(" NOFIX requested", self.events())
-
-    def test_a_bounce_quotes_the_gate_of_the_lane_alone(self):
-        self.commit("a", "gate-bad", "x")
-        self.commit("b", "b.txt", "b")
-        self.commit("c", "c.txt", "c")
-        for lane in "abc":
-            self.add(lane)
-        with mock.patch.object(qr, "FIX_WAIT", 0):
-            landed, bounced = self.run_queue()
-        self.assertEqual(([e.lane for e in landed], [e.lane for e in bounced]), (["b", "c"], ["a"]))
-        self.assertIn(" BOUNCED a: gate failed (./x why queue): VERIFY full=1 bootstrap=0 | FAIL: test_x with 1 lanes merged",
-                      self.events())
-
-    def test_a_lane_built_on_a_bounced_lane_is_bounced_with_it(self):
-        self.commit("a", "gate-bad", "x")
-        self.commit("a2", "a2.txt", "on top of a", branch_from="a")
-        self.commit("c", "c.txt", "c")
-        for lane in ("a", "a2", "c"):
-            self.add(lane)
-        landed, bounced = self.run_queue()
-        self.assertEqual([e.lane for e in landed], ["c"])
-        self.assertEqual(sorted(e.lane for e in bounced), ["a", "a2"])
-        self.assertIn(" BOUNCED a2: built on a, which was bounced", self.events())
-
-    def test_a_single_failing_lane_is_bounced_without_bisecting(self):
-        self.commit("a", "gate-bad", "x")
-        self.add("a")
-        self.assertEqual([e.lane for e in self.run_queue()[1]], ["a"])
-        self.assertEqual(self.steps.calls, ["cheap", "regen", "gate"])
-        self.assertEqual(self.lanes("bounced"), ["a"])
-
-    def test_add_checks_the_branch(self):
-        code, out = self.add("nowhere")
-        self.assertEqual(code, 2)
-        self.assertIn("push the branch first", out)
-        self.commit("a", "a.txt", "a")
-        self.assertEqual(self.add("a")[0], 0)
-        self.assertIn("already pending", self.add("origin/a")[1])
-        self.run_queue()
-        self.assertIn("already on origin/master", self.add("a")[1])
-        self.assertEqual(self.lanes("pending"), [])
-
-    def test_a_lane_that_reached_master_another_way_is_cleared(self):
-        self.commit("a", "a.txt", "a")
-        self.add("a")
-        git(self.main, "push", "-q", "origin", "origin/a:master")
-        landed, bounced = self.run_queue()
-        self.assertEqual((landed, bounced), ([], []))
-        self.assertEqual(self.lanes("landed"), ["a"])
-        self.assertEqual(self.steps.calls, [])
-
-    def test_run_takes_batches_until_the_queue_is_empty_and_holds_the_lock(self):
-        for i in range(6):
-            self.commit(f"l{i}", f"l{i}.txt", "x")
-            self.add(f"l{i}")
-        args = type("Args", (), {"once": False, "idle": 0})()
-        full = {"l1", "l4"}  # two lanes need the full gate: all six go through it together
-        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(qr, "after_landing", lambda main: None):
-            code = qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None,
-                              tier_of=lambda e: "full" if e.lane in full else "smoke")
-        self.assertEqual(code, 0)
-        self.assertEqual(len(self.lanes("landed")), 6)
-        self.assertEqual(self.steps.calls.count("gate"), 1)
-        self.assertEqual(self.steps.calls.count("publish"), 1)
-        self.assertIn(" NEXT full gate: l0 l1 l2 l3 l4 l5\n", self.events())
-        self.assertFalse(qr.runner_alive())
-
-    def test_a_batch_is_the_oldest_lane_and_the_others_of_its_tier(self):
-        class E:
-            def __init__(self, lane):
-                self.lane = lane
-
-        tier_of = lambda e: "full" if e.lane.startswith("f") else "smoke"
-        pending = [E(n) for n in ("f1", "s1", "s2", "f2", "s3")]
-        tier, batch = qr.select_batch(pending, tier_of)
-        self.assertEqual((tier, [e.lane for e in batch]), ("full", ["f1", "s1", "s2", "f2", "s3"]))
-        tier, batch = qr.select_batch([e for e in pending if e.lane.startswith("s")], tier_of)
-        self.assertEqual((tier, [e.lane for e in batch]), ("smoke", ["s1", "s2", "s3"]))
-        seed_first = [E("seed"), E("s1"), E("f1")]
-        tier_seed = lambda e: "seed" if e.lane == "seed" else tier_of(e)
-        self.assertEqual([e.lane for e in qr.select_batch(seed_first, tier_seed, lambda e: 60)[1]], ["s1", "f1"])
-        self.assertEqual(qr.select_batch(seed_first[:1], tier_seed, lambda e: 60), ("seed", seed_first[:1]))
-        old = qr.select_batch(seed_first, tier_seed, lambda e: qr.SEED_MAX_WAIT)
-        self.assertEqual((old[0], [e.lane for e in old[1]]), ("seed", ["seed"]))
-        codegen, seed, other = E("codegen"), E("seed"), E("s1")
-        built_on = lambda a, b: (a.lane, b.lane) == ("codegen", "seed")
-        tier_cs = lambda e: {"seed": "seed", "codegen": "full"}.get(e.lane, "smoke")
-        batch = qr.select_batch([codegen, other, seed], tier_cs, lambda e: 60, built_on)
-        self.assertEqual((batch[0], [e.lane for e in batch[1]]), ("smoke", ["s1"]))  # codegen waits for its seed
-        batch = qr.select_batch([codegen, seed], tier_cs, lambda e: 60, built_on)
-        self.assertEqual((batch[0], [e.lane for e in batch[1]]), ("seed", ["codegen", "seed"]))
-        many = [E(f"s{i}") for i in range(qr.MAX_BATCH + 5)]
-        self.assertEqual(len(qr.select_batch(many, tier_of)[1]), qr.MAX_BATCH)
-        self.assertEqual(qr.select_batch([], tier_of), ("", []))
+        self.assertIn(" NOTE a: --tests target(s) matching no test, not run: -k typo, std.none", self.events())
 
 
 if __name__ == "__main__":
