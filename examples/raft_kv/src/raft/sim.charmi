@@ -23,7 +23,6 @@ import raft.node
 import raft.node.Config
 import raft.node.HardState
 import raft.node.Node
-import raft.rng.Rng
 import raft.wal
 import raft.wal.Disk
 import std.collections.List
@@ -31,6 +30,7 @@ import std.io.IoError
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.rand.Rng
 import std.wire
 import std.wire.Ctx
 import std.wire.Out
@@ -99,6 +99,7 @@ pub const Report = struct {
     pub completed: u64,
     pub pending: u64,
     pub retries: u64,
+    /// Terms in which a leader was seen.
     pub elections: u64,
     pub max_term: u64,
     pub crashes: u64,
@@ -151,7 +152,7 @@ pub const MemDisk = @satisfies(Disk) linear struct {
     /// Loses the unsynced tail, or keeps a torn piece of it.  Returns true when a torn piece was kept.
     pub fn crash(self: &mut Self, rng: &mut Rng) bool {
         let unsynced = self.data.len() -% self.synced
-        let keep = if unsynced > 1 and rng.chance(700) {
+        let keep = if unsynced > 1 and rng.chance(700, 1000) {
             1 +% (rng.below(unsynced as u64 -% 1) as usize)
         } else {
             0
@@ -261,7 +262,7 @@ pub const World = linear struct {
             alloc: alloc,
             setup: setup,
             cfg: setup.cfg,
-            rng: Rng.new(setup.seed),
+            rng: Rng.seeded(setup.seed),
             now: 0,
             hosts: List(Host).init(alloc),
             clients: List(Client).init(alloc),
@@ -291,7 +292,7 @@ pub const World = linear struct {
         }
         errdefer w.deinit()
         for i in 0..(setup.nodes as usize) {
-            let seed = w.rng.next()
+            let seed = w.rng.next_u64()
             let n = Node.init(alloc, i.truncate(u8), setup.nodes, w.cfg, seed)
             match w.hosts.try_push(Host {
                 node: n,
@@ -343,7 +344,6 @@ pub const World = linear struct {
         }
         self.report.ms = self.now
         for h in self.hosts.iter() {
-            self.report.elections = self.report.elections +% h.node.stats.elections
             self.report.compacted = self.report.compacted +% h.node.stats.compacted
             if h.node.term() > self.report.max_term { self.report.max_term = h.node.term() }
         }
@@ -462,13 +462,13 @@ pub const World = linear struct {
         let every = self.setup.faults.chaos_every
         if every == 0 or self.now == 0 or self.now % every != 0 { return Ok() }
         let victim = self.rng.below(self.setup.nodes as u64)
-        if self.rng.chance(500) {
+        if self.rng.chance(500, 1000) {
             if self.isolated == node.NONE {
                 self.isolated = victim.truncate(u8)
                 self.heal_at = self.now +% 200 +% self.rng.below(400)
                 self.report.partitions = self.report.partitions +% 1
             }
-        } else if self.rng.chance(500) {
+        } else if self.rng.chance(500, 1000) {
             self.crash(victim as usize)
         } else if self.hosts.get_mut(victim as usize) is Some(h) {
             h.disk.fail_sync = true  // it dies in its next save, leaving a torn record behind
@@ -488,7 +488,7 @@ pub const World = linear struct {
 
     // A restart: a new node whose state is only what its disk recovered.
     fn restart(self: &mut Self, i: usize) SimError!void {
-        let seed = self.rng.next()
+        let seed = self.rng.next_u64()
         let h = self.hosts.get_mut(i) ?? return Ok()
         let rec = wal.recover(self.alloc, h.disk.data.as_slice())?
         if rec.torn(h.disk.data.len()) { self.report.torn = self.report.torn +% 1 }
@@ -513,16 +513,20 @@ pub const World = linear struct {
             if not h.up { continue }
             let n = &h.node
             if n.is_leader() {
+                var known = false
                 for l in self.leaders.iter() {
-                    if l.term == n.term() and l.client != i as u64 {
-                        self.report.violation = Some(Unsafe.TwoLeaders)
-                        return
+                    if l.term == n.term() {
+                        if l.client != i as u64 {
+                            self.report.violation = Some(Unsafe.TwoLeaders)
+                            return
+                        }
+                        known = true
                     }
                 }
-                if self.leaders
-                    .push(Fact { term: n.term(), client: i as u64, seq: 0, seen_term: 0 })
-                    .is_err() {
-                    return
+                if not known {
+                    self.report.elections = self.report.elections +% 1  // a term that elected a leader
+                    let fact = Fact { term: n.term(), client: i as u64, seq: 0, seen_term: 0 }
+                    if self.leaders.push(fact).is_err() { return }
                 }
                 // Leader completeness: an entry committed in an earlier term is in its log (or its snapshot).  A
                 // deposed leader that has not heard of its successor may lack later commits, hence `seen_term`.
@@ -601,7 +605,11 @@ pub const World = linear struct {
         let value = number_blob(b'v', c.id *% 100000 +% c.seq)
         let op = if roll < 4 { Op.Get } else if roll < 8 { Op.Put } else { Op.Cas }
         // A compare-and-set expects the value the client last read or wrote half the time, else "absent".
-        let expect = if op == Op.Cas and self.rng.chance(500) { c.cmd.value } else { Blob.EMPTY }
+        let expect = if op == Op.Cas and self.rng.chance(500, 1000) {
+            c.cmd.value
+        } else {
+            Blob.EMPTY
+        }
         c.cmd = Cmd { op: op, client: c.id, seq: c.seq, key: key, value: value, expect: expect }
         c.busy = true
         c.call = self.calls.len()
@@ -683,8 +691,8 @@ fn post(
     to: u64,
     bytes: []u8,
 ) AllocError!void {
-    if rng.chance(faults.drop) { return Ok() }
-    let copies: u32 = if rng.chance(faults.duplicate) { 2 } else { 1 }
+    if rng.chance(faults.drop, 1000) { return Ok() }
+    let copies: u32 = if rng.chance(faults.duplicate, 1000) { 2 } else { 1 }
     let start = net.arena.len()
     net.arena.extend_from_slice(bytes)?
     for _ in 0..copies {
