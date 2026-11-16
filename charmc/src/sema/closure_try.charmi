@@ -1,0 +1,516 @@
+// sema.closure_try: a closure whose result is left to its body and whose body uses `?` infers an error union
+// `S!T` (decision closure-try-infer): `S` is the closure's own inferred error set (D-1832), `T` is set by its first
+// `return` or its tail like `fn(..) _` (D-3031).  `closures.finish_closure` creates the `Result(_, S)` hole;
+// `closures.result_value`, `control.check_return`, `trycoalesce.check_try` and `variants.make_variant` fill it here.
+
+import ast
+import ast.Sym
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import hir
+import ids
+import ids.NodeId
+import ids.TypeId
+import macros
+import resolve
+import sema.body.BodyChecker
+import sema.body.NameId
+import sema.body.ScopeId
+import sema.builtins
+import sema.calls
+import sema.coerce
+import sema.coerce.ExprId
+import sema.control
+import sema.core
+import sema.error_sets
+import sema.escape_attrs
+import sema.expr
+import sema.fnbody
+import sema.helpers
+import sema.impl_result
+import sema.layout_checks
+import sema.macro_body
+import sema.macro_check
+import sema.matching
+import sema.methods
+import sema.pat_support
+import sema.pattern
+import sema.state
+import sema.state.Checker
+import sema.state.error_at
+import sema.state.say
+import sema.state.say_text
+import sema.state.say_ty
+import sema.state.say_u64
+import sema.state.take
+import sema.stmts
+import sema.trycoalesce
+import sema.untaken
+import sema.variants
+import sema.variants.Args
+import sema.variants.LocalId
+import sema.variants.PatId
+import sema.variants.StmtId
+import sema.visibility
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+import sema.closures
+
+/// `body` contains a `?` (`ast.Kind.Try`) of its own (not inside a nested closure, function, type, `defer` / `errdefer`,
+/// `comptime` block or `quote`): an unbound result on this closure is then an error union (decision closure-try-infer).
+pub fn body_has_try(ck: &Checker, body: NodeId) Abort!bool {
+    var stack = List(ast.NodeId).init(ck.alloc)
+    defer stack.deinit()
+    stack.push(ast.NodeId { i: body })?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        let node = match ck.ast.get(cur) {
+            Some(n) => *n,
+            None => continue,
+        }
+        match node.kind {
+            ast.Kind.Try(_) => return Ok(true),
+            ast.Kind.Closure(_) |
+                ast.Kind.FnDecl(_) |
+                ast.Kind.TestDecl(_) |
+                ast.Kind.ConstDecl(_) |
+                ast.Kind.ConstStmt(_) |
+                ast.Kind.ComptimeItem(_) |
+                ast.Kind.StructType(_) |
+                ast.Kind.UnionType(_) |
+                ast.Kind.EnumType(_) |
+                ast.Kind.InterfaceType(_) |
+                ast.Kind.FnTypeExpr(_) |
+                ast.Kind.Defer(_) |
+                ast.Kind.ErrDefer(_) |
+                ast.Kind.Quote(_) => continue,
+            ast.Kind.Block(b) => if b.is_comptime { continue },
+            _ => {},
+        }
+        macros.ast_kids(&ck.ast, cur, &mut stack)?
+    }
+    Ok(false)
+}
+
+/// `ret` is the `Result(_, S)` of a closure whose body uses `?` and whose success type `T` has not been set yet
+/// (decision closure-try-infer).
+pub fn is_try_result_hole(ck: &Checker, ret: TypeId) bool {
+    if not types.is_result(&ck.ts, ret) { return false }
+    match ck.ts.enum_payload(ret, types.OK_VARIANT) {
+        Some(ok) => state.is_result_hole(ck, ok),
+        None => false,
+    }
+}
+
+/// `bc` is checking the body of a closure whose result was left to its body and inferred as an error union from `?`.
+pub fn is_try_infer_closure(bc: &BodyChecker) bool {
+    bc.v.result_body.is_some() and bc.v.closure_set.is_some()
+}
+
+pub fn fix_try_result(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ret: TypeId,
+    ok0: TypeId,
+    at: Span,
+) Abort!TypeId {
+    if sema.core.is_err(ok0) { return fail_try_result(ck, bc, ret) }
+    let ok = sema.expr.runtime_type(ck, bc, ok0, at, "a closure's result", true)?
+    if not error_sets.inferred_ok_type(ck, ok, at)? {
+        return fail_try_result(ck, bc, ret)
+    }
+    if not sema.layout_checks.check_type_size(ck, ok, Some(at))? {
+        return fail_try_result(ck, bc, ret)
+    }
+    types.retarget_result_ok(&mut ck.ts, ret, ok)?
+    let err = ck.ts.enum_payload(ret, types.ERR_VARIANT) ?? return Err(Abort.Internal)
+    if ck.syms.result_memo.get(&(ok, err)).is_none() {
+        if ck.syms.result_memo.insert((ok, err), ret).is_err() { return Err(Abort.Internal) }
+    }
+    if not sema.layout_checks.check_type_size(ck, ret, Some(at))? {
+        return fail_try_result(ck, bc, ret)
+    }
+    Ok(ret)
+}
+
+pub fn fail_try_result(ck: &mut Checker, bc: &mut BodyChecker, ret: TypeId) Abort!TypeId {
+    if is_try_result_hole(ck, ret) {
+        types.retarget_result_ok(&mut ck.ts, ret, types.VOID)?
+    }
+    if bc.v.hfn is Some(f) and ck.hir.func_mut(f) is Some(hf) { hf.ret = sema.core.ERR }
+    if bc.v.closure_struct is Some(st) { ck.ts.set_closure_ret(st, sema.core.ERR)? }
+    Ok(sema.core.ERR)
+}
+
+/// T018 when `?` in an unbound-result closure cannot infer the result type (e.g. `?` on an optional `?T`).
+pub fn report_try_result_hole(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    vt: TypeId,
+    q_span: Span,
+) Abort!void {
+    let ret = coerce.hfn_ret(ck, bc) ?? types.VOID
+    let has_err_src = match bc.v.closure_set {
+        Some(os) => match ck.ts.error_set_of(os) {
+            Some(info) => info.sources.len() > 0,
+            None => false,
+        },
+        None => false,
+    }
+    let ok_t = if types.is_option(&ck.ts, vt) {
+        trycoalesce.option_payload(ck, vt)?
+    } else if types.is_result(&ck.ts, vt) {
+        ck.ts.enum_payload(vt, types.OK_VARIANT) ?? types.VOID
+    } else {
+        types.VOID
+    }
+    if is_try_result_hole(ck, ret) {
+        let _ = fail_try_result(ck, bc, ret)?
+    } else if state.is_result_hole(ck, ret) {
+        let _ = closures.fix_result(ck, bc, sema.core.ERR, q_span)?
+    }
+    if has_err_src and types.is_option(&ck.ts, vt) {
+        say(ck, "`?` on `")?
+        say_ty(ck, vt)?
+        say(
+            ck,
+            "` needs a named error type with `@from(None)`; this closure's inferred error set takes only error enums",
+        )?
+        let msg = take(ck)?
+        let lbl = closures.label(ck, "`None` cannot be widened into an inferred error set")?
+        say(ck, "write the closure's result with an error enum that marks `@from(None)`: `")?
+        closures.say_current_closure_head(ck, bc)?
+        say(ck, " MyError!")?
+        say_ty(ck, ok_t)?
+        say(ck, " { .. }` (decisions D-1660, closure-try-infer)")?
+        let hp = take(ck)?
+        return state.error_tagged(ck, "T018", msg, q_span, lbl, hp, diagnostics.TAG_CLOSURE_TRY_RESULT)
+    }
+    say(
+        ck,
+        if bc.v.closure_bound_infer {
+            "`?` needs this closure's result type, which its bound leaves to the body"
+        } else {
+            "`?` needs this closure's result type, which is not known here"
+        },
+    )?
+    let msg = take(ck)?
+    let lbl = closures.label(ck, "the result type is not known here")?
+    if types.is_option(&ck.ts, vt) {
+        say(ck, "write the closure's result, and `?` returns `None` through it: `")?
+        closures.say_current_closure_head(ck, bc)?
+        say(ck, " ?")?
+        say_ty(ck, ok_t)?
+        say(ck, " { .. }` (or `")?
+        closures.say_current_closure_head(ck, bc)?
+        say(ck, " MyError!")?
+        say_ty(ck, ok_t)?
+        say(ck, " { .. }` with `@from(None)`) (decisions D-3031, closure-try-infer)")?
+    } else {
+        say(ck, "write the closure's result, and `?` returns the failure through it: `")?
+        closures.say_current_closure_head(ck, bc)?
+        say(ck, " !")?
+        say_ty(ck, ok_t)?
+        say(ck, " { .. }` (decisions D-3031, closure-try-infer)")?
+    }
+    let hp = take(ck)?
+    state.error_tagged(ck, "T018", msg, q_span, lbl, hp, diagnostics.TAG_CLOSURE_TRY_RESULT)
+}
+
+/// T018 when a `try_infer` closure body only returns `Err(..)` and never gives a success type.
+pub fn report_try_only_err(ck: &mut Checker, bc: &mut BodyChecker, at: Span) Abort!void {
+    say(ck, "cannot infer the success type of this closure's result: every path returns an error")?
+    let msg = take(ck)?
+    let lbl = closures.label(ck, "the success type is not known here")?
+    say(ck, "write the closure's result type: `")?
+    closures.say_current_closure_head(ck, bc)?
+    say(ck, " !void { .. }` (or `")?
+    closures.say_current_closure_head(ck, bc)?
+    say(ck, " !T { .. }` for the success type `T`) (decision closure-try-infer)")?
+    let hp = take(ck)?
+    state.error_tagged(ck, "T018", msg, at, lbl, hp, diagnostics.TAG_CLOSURE_TRY_RESULT)
+}
+
+/// `Ok(..)` in `variants.make_variant` when `et` is a `try_infer` closure's `Result(_, S)` whose `Ok` type is still `_`.
+pub fn make_try_ok_variant(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    et: TypeId,
+    a: Args,
+    sp: Span,
+) Abort!ExprId {
+    var h: ExprId = 0
+    if a.len == 0 {
+        let fixed = fix_try_result(ck, bc, et, types.VOID, sp)?
+        if sema.core.is_err(fixed) { return expr.err_expr(ck, sp) }
+        h = ck.hir.add_expr(types.VOID, sp, hir.HExprKind.VoidLit)?
+    } else if a.len == 1 {
+        let a0 = variants.arg(ck, a, 0)
+        let h0 = coerce.check_expr(ck, bc, a0, None)?
+        let now_p = types.variant_payload(&ck.ts, et, types.OK_VARIANT) ?? types.VOID
+        if not state.is_result_hole(ck, now_p) {
+            h = closures.to_fixed_result(ck, bc, h0, now_p)?
+        } else {
+            let h1 = coerce.use_value(ck, bc, h0)?
+            h = coerce.materialize(ck, bc, h1, None)?
+            let ht = coerce.hty(ck, h)
+            if ht == types.NEVER { return Ok(h) }
+            if sema.core.is_err(ht) {
+                bc.v.failed_result_span = Some(sp)
+                let _ = fail_try_result(ck, bc, et)?
+                return expr.err_expr(ck, sp)
+            }
+            let fixed = fix_try_result(ck, bc, et, ht, coerce.hspan(ck, h))?
+            if sema.core.is_err(fixed) { return expr.err_expr(ck, sp) }
+        }
+    } else {
+        var elems = List(ExprId).init(ck.alloc)
+        defer elems.deinit()
+        var tys = List(TypeId).init(ck.alloc)
+        defer tys.deinit()
+        var bad = false
+        var i: u32 = 0
+        while i < a.len {
+            let ai = variants.arg(ck, a, i)
+            let el = coerce.expr_infer(ck, bc, ai)?
+            let t = coerce.hty(ck, el)
+            if sema.core.is_err(t) { bad = true }
+            elems.push(el)?
+            tys.push(t)?
+            i = i + 1
+        }
+        if bad {
+            bc.v.failed_result_span = Some(sp)
+            let _ = fail_try_result(ck, bc, et)?
+            return expr.err_expr(ck, sp)
+        }
+        let tt = ck.ts.tuple(tys.as_slice())?
+        let fixed = fix_try_result(ck, bc, et, tt, sp)?
+        if sema.core.is_err(fixed) { return expr.err_expr(ck, sp) }
+        h = ck.hir.add_expr(tt, sp, hir.HExprKind.TupleLit(hir.HTupleLit {
+            elems: ck.hir.expr_run(elems.as_slice())?
+        }))?
+    }
+    if sema.core.is_err(coerce.hty(ck, h)) { return expr.err_expr(ck, sp) }
+    builtins.mk_make_enum(ck, et, sp, types.OK_VARIANT, Some(h))
+}
+
+/// Bare `return` (no value) in a `try_infer` closure (`control.check_return`).
+pub fn check_try_bare_return(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ret: TypeId,
+    value_on_next_line: bool,
+    e_span: Span,
+) Abort!ExprId {
+    if is_try_result_hole(ck, ret) {
+        let fixed = fix_try_result(ck, bc, ret, types.VOID, e_span)?
+        if sema.core.is_err(fixed) { return control.mk_return(ck, e_span, None, false) }
+        let v = ck.hir.add_expr(types.VOID, e_span, hir.HExprKind.VoidLit)?
+        let ok = builtins.mk_make_enum(ck, ret, e_span, types.OK_VARIANT, Some(v))?
+        return control.mk_return(ck, e_span, Some(ok), false)
+    }
+    let ok_t = ck.ts.enum_payload(ret, types.OK_VARIANT) ?? types.VOID
+    if ok_t == types.VOID or sema.core.is_err(ok_t) {
+        let v = ck.hir.add_expr(types.VOID, e_span, hir.HExprKind.VoidLit)?
+        let ok = builtins.mk_make_enum(ck, ret, e_span, types.OK_VARIANT, Some(v))?
+        return control.mk_return(ck, e_span, Some(ok), false)
+    }
+    var hp: ?Text = None
+    if value_on_next_line {
+        say(
+            ck,
+            "the value of `return` must start on the same line as `return`; the next line is a separate statement (decisions D-038)",
+        )?
+        hp = Some(take(ck)?)
+    } else {
+        say(ck, "write `return <value of type ")?
+        say_ty(ck, ok_t)?
+        say(ck, ">`")?
+        hp = Some(take(ck)?)
+    }
+    say(ck, "`return` without a value in a closure whose success type is `")?
+    say_ty(ck, ok_t)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    say(ck, "expected a value of type `")?
+    say_ty(ck, ok_t)?
+    say(ck, "`")?
+    let lbl = take(ck)?
+    error_at(ck, "T001", msg, e_span, lbl, &[], &[], hp)?
+    control.mk_return(ck, e_span, None, false)
+}
+
+/// The synthesized `Ok({})` tail of a `try_infer` closure body that ends without a tail value (`check_block`).
+pub fn try_void_tail(ck: &mut Checker, bc: &mut BodyChecker, end_span: Span) Abort!(?ExprId, TypeId) {
+    let ret = coerce.hfn_ret(ck, bc) ?? return Err(Abort.Internal)
+    if is_try_result_hole(ck, ret) {
+        let fixed = fix_try_result(ck, bc, ret, types.VOID, end_span)?
+        if sema.core.is_err(fixed) { return Ok((None, sema.core.ERR)) }
+        let v = ck.hir.add_expr(types.VOID, end_span, hir.HExprKind.VoidLit)?
+        let ok = builtins.mk_make_enum(ck, ret, end_span, types.OK_VARIANT, Some(v))?
+        return Ok((Some(ok), ret))
+    }
+    let ok_t = ck.ts.enum_payload(ret, types.OK_VARIANT) ?? types.VOID
+    if ok_t == types.VOID {
+        let v = ck.hir.add_expr(types.VOID, end_span, hir.HExprKind.VoidLit)?
+        let ok = builtins.mk_make_enum(ck, ret, end_span, types.OK_VARIANT, Some(v))?
+        return Ok((Some(ok), ret))
+    }
+    if sema.core.is_err(ok_t) { return Ok((None, ret)) }
+    say(ck, "mismatched types: expected `")?
+    say_ty(ck, ok_t)?
+    say(ck, "`, found `void`")?
+    let m = take(ck)?
+    say(ck, "block ends without a value of type `")?
+    say_ty(ck, ok_t)?
+    say(ck, "`")?
+    let l = take(ck)?
+    say(ck, "end the block with an expression of type `")?
+    say_ty(ck, ok_t)?
+    say(ck, "`, or `return` a value")?
+    let h = take(ck)?
+    error_at(ck, "T001", m, end_span, l, &[], &[], Some(h))?
+    Ok((Some(expr.err_expr(ck, end_span)?), ret))
+}
+
+/// `0`: not `Ok(..)` / `Err(..)`; `2`: `Ok(..)` (or an `if`/`match` with an `Ok(..)` branch); `3`: `Err(..)` only.
+@recursive(max_depth = 256)
+fn try_ctor_kind(ck: &mut Checker, bc: &mut BodyChecker, node: ast.NodeId) Abort!u32 {
+    let n = helpers.unparen(&ck.ast, node)
+    let kind = match ck.ast.get(n) {
+        Some(x) => x.kind,
+        None => return Ok(0),
+    }
+    match kind {
+        ast.Kind.Call(c) => {
+            let callee = helpers.unparen(&ck.ast, c.callee)
+            match variants.ctor_code(ck, bc, callee)? {
+                Some(code) => if code >= 2 { return Ok(code) },
+                None => {},
+            }
+            Ok(0)
+        },
+        ast.Kind.Block(b) => {
+            if b.is_comptime { return Ok(0) }
+            match b.tail {
+                Some(t) => try_ctor_kind(ck, bc, t),
+                None => Ok(0),
+            }
+        },
+        ast.Kind.If(i) => {
+            let tk = try_ctor_kind(ck, bc, i.then)?
+            let ek = match i.else_ {
+                Some(el) => try_ctor_kind(ck, bc, el)?,
+                None => 0,
+            }
+            if tk == 2 or ek == 2 { return Ok(2) }
+            if tk == 3 or ek == 3 { return Ok(3) }
+            Ok(0)
+        },
+        ast.Kind.Match(m) => {
+            var saw_err = false
+            let r = Args { start: m.arms.start, len: m.arms.len }
+            var ai: u32 = 0
+            while ai < r.len {
+                let arm = ast.NodeId { i: variants.arg(ck, r, ai) }
+                ai = ai + 1
+                let an = match ck.ast.get(arm) {
+                    Some(x) => x.kind,
+                    None => continue,
+                }
+                if an is ast.Kind.MatchArm(ma) {
+                    let ak = try_ctor_kind(ck, bc, ma.body)?
+                    if ak == 2 { return Ok(2) }
+                    if ak == 3 { saw_err = true }
+                }
+            }
+            if saw_err { return Ok(3) }
+            Ok(0)
+        },
+        _ => Ok(0),
+    }
+}
+
+/// `result_value` for a `try_infer` closure (`is_try_infer_closure(bc)`): `Ok(..)`, `Err(..)`, a whole `E!T` result,
+/// or a bare `T` value wrapped in `Ok(..)`.
+pub fn try_result_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    node: NodeId,
+    ret: TypeId,
+) Abort!ExprId {
+    let ctor_k = try_ctor_kind(ck, bc, ast.NodeId { i: node })?
+    if ctor_k == variants.DEFERRED_ERR {
+        bc.v.saw_err_exit = true
+        bc.v.err_exit_span = coerce.node_span(ck, node)
+        let h0 = coerce.check_expr(ck, bc, node, Some(ret))?
+        return closures.to_fixed_result(ck, bc, h0, ret)
+    }
+    if ctor_k == variants.DEFERRED_OK {
+        let h0 = coerce.check_expr(ck, bc, node, Some(ret))?
+        return closures.to_fixed_result(ck, bc, h0, ret)
+    }
+    let inner = helpers.unparen(&ck.ast, ast.NodeId { i: node })
+    if untaken.node_kind(ck, inner) is Some(ast.Kind.Call(_)) {
+        bc.v.pending_call = Some(inner.i)  // a recursive `!T` call at the tail/return (D-124)
+    }
+    if is_try_result_hole(ck, ret) {
+        let h0 = coerce.check_expr(ck, bc, node, None)?
+        if not is_try_result_hole(ck, ret) {
+            return finish_try_fixed_value(ck, bc, h0, ret)
+        }
+        let h1 = coerce.use_value(ck, bc, h0)?
+        let h = coerce.materialize(ck, bc, h1, None)?
+        let t = coerce.hty(ck, h)
+        let sp = coerce.hspan(ck, h)
+        if t == types.NEVER { return Ok(h) }
+        if sema.core.is_err(t) {
+            bc.v.failed_result_span = Some(coerce.node_span(ck, node))
+            let _ = fail_try_result(ck, bc, ret)?
+            return sema.expr.err_expr(ck, sp)
+        }
+        if t == ret { return Ok(h) }
+        if types.is_result(&ck.ts, t) {
+            let u = ck.ts.enum_payload(t, types.OK_VARIANT) ?? types.VOID
+            let fixed = fix_try_result(ck, bc, ret, u, sp)?
+            if sema.core.is_err(fixed) { return sema.expr.err_expr(ck, sp) }
+            return coerce.coerce(ck, bc, h, Some(ret))
+        }
+        let fixed = fix_try_result(ck, bc, ret, t, sp)?
+        if sema.core.is_err(fixed) { return sema.expr.err_expr(ck, sp) }
+        return builtins.mk_make_enum(ck, ret, sp, types.OK_VARIANT, Some(h))
+    }
+    let ok_t = ck.ts.enum_payload(ret, types.OK_VARIANT) ?? types.VOID
+    if sema.core.is_err(ok_t) {
+        let _ = coerce.check_expr(ck, bc, node, None)?
+        return sema.expr.err_expr(ck, coerce.node_span(ck, node))
+    }
+    let h0 = coerce.check_expr(ck, bc, node, Some(ok_t))?
+    finish_try_fixed_value(ck, bc, h0, ret)
+}
+
+fn finish_try_fixed_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h0: ExprId,
+    ret: TypeId,
+) Abort!ExprId {
+    let t0 = coerce.hty(ck, h0)
+    if t0 == types.NEVER or t0 == ret { return Ok(h0) }
+    let ok_t = ck.ts.enum_payload(ret, types.OK_VARIANT) ?? types.VOID
+    if types.is_result(&ck.ts, t0) and not types.is_result(&ck.ts, ok_t) {
+        return closures.to_fixed_result(ck, bc, h0, ret)
+    }
+    let h = closures.to_fixed_result(ck, bc, h0, ok_t)?
+    let sp = coerce.hspan(ck, h)
+    if sema.core.is_err(coerce.hty(ck, h)) { return sema.expr.err_expr(ck, sp) }
+    builtins.mk_make_enum(ck, ret, sp, types.OK_VARIANT, Some(h))
+}
