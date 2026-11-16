@@ -2949,7 +2949,7 @@ cli.usage_hint (the usage line and ``run `charmi help CMD` ``).  A package's bui
 `-q` or `--json`, and stderr a terminal (sys.is_terminal) or `-v`) or, with `--json`, the events of
 events.charmi (`diagnostic` from the `Diagnostics` accessors in the human renderer's order, `artifact`,
 `finished`) on stdout instead of rendering.  The caches are below `$XDG_CACHE_HOME/charmi` (buildcache.root_dir;
-deps.package_cache_dir is its `pkg/`).  scripts/bootstrap_chain.sh links `build/bin/charmi` and `build/bin/charmc`
+deps.package_cache_dir is its `pkg/`).  tests/charmc/wasm_build.py links `build/bin/charmi` and `build/bin/charmc`
 to HEAD's binary; driver.default_stdlib finds `std/` above the executable's real path.
 
 Profiles (D-2027): project.read_profiles reads the root manifest's `[profile.NAME]` tables into
@@ -4407,16 +4407,16 @@ For parallel `build`/`check`/`test` (`-j N|auto`, `CHARMI_JOBS`), `charmc/src/te
 
 ## Seed tag (phase 8za, D-1366..D-1370; charmi0 deleted, D-1477)
 
-* The tag `charmi0-seed-1` names the seed tree (`charmi0/`, `charmc/`, `std/`), the first link of the bootstrap chain
-  (bootstrap/chain.txt).  The freeze rules of 8za (`Seed-fix` / `Tooling-fix` commit trailers, `tools/check_frozen.py`)
+* The tag `charmi0-seed-1` names the seed tree (`charmi0/`, `charmc/`, `std/`), kept as history: the audit chain it
+  rooted is retired and the wasm seed is the only seed (D-3353).  The freeze rules of 8za (`Seed-fix` / `Tooling-fix` commit trailers, `tools/check_frozen.py`)
   ended with charmi0's deletion from HEAD; nothing checks them any more.
 * `// expect-compiler: charmc` (tests/run_tests.py): a case only charmc passes; `--lint` rejects the directive in std/
-  and charmc/ (they stay in the language the last chain link accepts) and any value other than `charmc`.  The `fmt`
+  and charmc/ (they stay in the language the wasm seed's commit accepts) and any value other than `charmc`.  The `fmt`
   stage leaves such files out.
 
 ## Bootstrap (phase 8z; D-1361, D-1363..D-1365; user guide: docs/bootstrap.md)
 
-* Stages. Stage 1 is the bootstrap chain's build of HEAD's charmc (`tests/charmc/build.py`, `build/chain/head/<hash>/charmc`, -O2 since D-1872). Stage 2
+* Stages. Stage 1 is HEAD's charmc built from the wasm seed (`tests/charmc/wasm_build.py`, `build/wasm-bin/<hash>/charmc`, -O2 since D-1872). Stage 2
   is charmc built by stage 1, stage 3 charmc built by stage 2, both by `scripts/bootstrap.sh` into
   `build/bootstrap/stage{2,3}` (`--out DIR` elsewhere), each with its pre-opt `charmc.ll` written by the same run
   (`--emit-llvm=`). The script exits 0 only when `cmp` finds stage 2 and stage 3 identical, both the executables
@@ -4685,7 +4685,7 @@ by a differential harness (`tests/charmc/harness.py`, the reference runs, the pa
 `port_map.txt`, `check_port.py`, `PORTED.md`, the reached-stages log, the fork server); all of it was deleted with
 charmi0 (D-1477).  What replaced it is `tests/charmc/golden.py`: one digest per `MODE CASE` in
 tests/charmc/goldens/dumps/CASE.txt (one small file per case, `MODE DIGEST` lines) for the dumps below, over the corpus and std, so a change in any dump shows as a digest that
-differs.  `tests/charmc/build.py` builds HEAD's charmc through the chain; `tests/compiler.py` names it.
+differs.  `tests/charmc/wasm_build.py` builds HEAD's charmc from the wasm seed; `tests/compiler.py` names it.
 
 * **Dumps** (`charmc check`; stdout, then the diagnostics as usual; several
   FILEs each after a `== PATH` line in argv's spelling, one FILE or package

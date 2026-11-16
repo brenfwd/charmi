@@ -235,13 +235,11 @@ if [ -n "$bootstrap" ]; then
     mkdir -p build
     # Stage 1 is HEAD's charmc from the wasm route (D-1951: the checked-in seed's
     # stage 1, cached host-wide, builds this tree; tests/charmc/wasm_build.py, the
-    # charmc the tests use): stage 2, HEAD built by HEAD, must equal it.  The
-    # Python-rooted chain (scripts/bootstrap_chain.sh) is the nightly audit
-    # (tools/master_ci.sh).
+    # charmc the tests use): stage 2, HEAD built by HEAD, must equal it.
     uv run python tests/charmc/wasm_build.py > build/wasm-head.log 2>&1
     brc=$?
     cat build/wasm-head.log
-    head_cc=$(sed -n 's/^\(wasm\|chain\): HEAD charmc //p' build/wasm-head.log | tail -1)
+    head_cc=$(sed -n 's/^wasm: HEAD charmc //p' build/wasm-head.log | tail -1)
     if [ "$brc" -eq 0 ] && [ -n "$head_cc" ]; then
         sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" $stage2_only "$@"
         brc=$?
@@ -412,21 +410,13 @@ if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
     export ZIG_GLOBAL_CACHE_DIR
 fi
 
-# The bootstrap chain's links (scripts/bootstrap_chain.sh) and the wasm route's
-# stage 1, links and HEAD builds (D-1951): the host's shared directories, which (like
+# The wasm route's stage 1 and HEAD builds (D-1951): the host's shared
+# directories (~/.cache/charmi-chain keeps its historical name), which (like
 # zig's cache) would otherwise be below this run's private XDG_CACHE_HOME and so
 # rebuilt by every run (D-1480).
-if [ -z "${CHARMI_CHAIN_LINKS:-}" ]; then
-    CHARMI_CHAIN_LINKS=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/links
-    export CHARMI_CHAIN_LINKS
-fi
 if [ -z "${CHARMI_WASM_STAGE1_CACHE:-}" ]; then
     CHARMI_WASM_STAGE1_CACHE=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-stage1
     export CHARMI_WASM_STAGE1_CACHE
-fi
-if [ -z "${CHARMI_WASM_LINKS:-}" ]; then
-    CHARMI_WASM_LINKS=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-links
-    export CHARMI_WASM_LINKS
 fi
 if [ -z "${CHARMI_WASM_HEAD:-}" ]; then
     CHARMI_WASM_HEAD=${caller_xdg_cache:-$HOME/.cache}/charmi-chain/wasm-head

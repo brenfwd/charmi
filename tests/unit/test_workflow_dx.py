@@ -60,14 +60,6 @@ class XWrapperTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(".local/bin", r.stdout)
 
-    def test_darwin_route_default(self) -> None:
-        from unittest import mock
-        from tests import compiler
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CHARMI_HEAD_ROUTE", None)
-            with mock.patch.object(sys, "platform", "darwin"):
-                self.assertEqual(compiler.route(), "wasm")
-
 
 class PreflightTests(unittest.TestCase):
     def setUp(self) -> None:  # lint runs real unittest subprocesses on the real tree: tested in test_xlint

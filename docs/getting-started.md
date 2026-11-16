@@ -40,9 +40,8 @@ nothing, because results are cached in `~/.cache/charmi-chain/`. The last comman
 charmi 0.1.0 (edition 2026; charmc 38f065994710)
 ```
 
-On macOS, run `uv run python tests/charmc/build.py` instead of `wasm_build.py`. It has the same prerequisites,
-takes longer the first time, and links the same `build/bin/charmi`. [bootstrap.md](bootstrap.md) explains both routes and how to check that the compiler
-reproduces itself.
+The same command works on macOS. [bootstrap.md](bootstrap.md) explains the wasm seed and how to check that the
+compiler reproduces itself.
 
 `charmi` finds the standard library through its own location (`std/` in the checkout). If you copy the binary
 somewhere else, point it at the library with `CHARMI_STDLIB=/path/to/charmi/std` or `--stdlib DIR`.

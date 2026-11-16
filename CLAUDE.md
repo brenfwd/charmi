@@ -80,8 +80,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   `timeout` that only stops a hung test is fine.  Never widen a `performance`-stage CPU budget because it failed
   under load.
 - **charmc/ and std/ stay in the language the wasm seed's commit accepts** (D-1953) until the seed is refreshed;
-  a feature they will use lands in two phases (`charmi-seed`).  The Python compiler charmi0 is gone (tag
-  `charmi0-seed-1`).
+  a feature they will use lands in two phases (`charmi-seed`).  The wasm seed is the only seed (D-3353): no
+  chain links, no `charmc-seed-N` tags.
 - **Language features and user-facing std APIs must be ergonomic**, not only correct: the gate is in
   `charmi-language-feature`.
 - **Checklists.**  Every delegated task names its `- [ ]` checklist (docs/checklists/*.md); items are ticked only

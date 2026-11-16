@@ -56,8 +56,7 @@ class MapTests(unittest.TestCase):
 
     def test_machinery_runs_everything(self) -> None:
         for p in ("ci.sh", "tools/affected.py", "tools/ci_static.sh", "tests/run_tests.py", "tests/jobserver.py",
-                  "scripts/bootstrap.sh", "bootstrap/chain.txt", "uv.lock", "tests/charmc/build.py",
-                  "tests/charmc/wasm_build.py", "bootstrap/charmc.wasm.txt"):
+                  "scripts/bootstrap.sh", "bootstrap/wasm.c", "uv.lock", "tests/charmc/wasm_build.py", "bootstrap/charmc.wasm.txt"):
             self.assertEqual(self.stages(p), list(affected.ALL), p)
 
     def test_xcli_package_runs_the_unit_stage_only(self) -> None:
@@ -123,7 +122,7 @@ class MapTests(unittest.TestCase):
     def test_gate_choice(self) -> None:
         self.assertEqual(affected.needs_full(["charmc/src/sema/expr.charmi", "std/fs.charmi", "tests/run/x.charmi",
                                               "docs/a.md", "examples/minecraft/src/main.charmi"]), [])
-        for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/chain.txt", "tests/run_tests.py",
+        for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/charmc.wasm.gz", "tests/run_tests.py",
                   "charmc/src/driver.charmi", "charmc/src/backend.charmi", "charmc/src/ct/eval.charmi"):
             self.assertEqual(affected.needs_full([p]), [p])
         # developer tooling with its own unit tests does not force the full gate; the gate's own scripts do

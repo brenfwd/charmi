@@ -11,7 +11,7 @@ The seed is charmc/src/main_wasm.charmi built for wasm32-wasi by HEAD's charmc
 (tools/wasi_sdk.py).  It has no LLVM: the LLVM calls left in the program
 (backend, debug info) become traps at the link (`--unresolved-symbols=ignore-all`),
 and the seed's one job, `--emit-llvm-raw=PATH --stop-after=irbuild`, reaches none
-of them.  The build is deterministic: the same tree, the same chain charmc and the
+of them.  The build is deterministic: the same tree, the same charmc and the
 same SDK give the same bytes, so `git checkout COMMIT && tools/wasm_seed.py --check`
 reproduces the checked-in seed bit for bit.  The manifest names the uncompressed
 module's sha256 (gzip's own bytes may differ between gzip versions).  stdlib only.
@@ -89,34 +89,6 @@ def manifest_sha() -> str:
             if line.startswith("sha256 "):
                 return line.split()[1]
     sys.exit(f"wasm_seed: {MANIFEST} has no `sha256` line")
-
-
-def manifest_commit() -> str:
-    with open(MANIFEST, encoding="utf-8") as f:
-        for line in f:
-            if line.startswith("commit "):
-                return line.split()[1]
-    return ""
-
-
-def git_ok(*args: str) -> bool:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True).returncode == 0
-
-
-def outgoing_needs_link(old: str) -> str:
-    """The chain's last tag when the outgoing seed's commit `old` comes after it, else "".
-
-    The audit chain (scripts/bootstrap_chain.sh) ends with the current seed's commit (D-1953); once the seed moves on,
-    the outgoing commit must stay in the chain as a tag, or the last tag may not build the new seed's commit."""
-    with open(os.path.join(ROOT, "bootstrap", "chain.txt"), encoding="utf-8") as f:
-        refs = [x.split()[0] for x in f if x.strip() and not x.lstrip().startswith("#")]
-    if not old or not refs or not git_ok("cat-file", "-e", old + "^{commit}"):
-        return ""
-    last = subprocess.run(["git", "rev-parse", "-q", "--verify", refs[-1] + "^{commit}"], cwd=ROOT,
-                          capture_output=True, text=True).stdout.strip()
-    if last and last != old and git_ok("merge-base", "--is-ancestor", last, old):
-        return refs[-1]
-    return ""
 
 
 def manifest_tree() -> str:
@@ -214,8 +186,6 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         commit = head_commit()
         tree = source_tree_hash()
-        old = manifest_commit()
-        last = outgoing_needs_link(old) if old != commit else ""
         with open(wasm, "rb") as f:
             data = f.read()
         # mtime 0 and no file name: the same module gives the same .gz with the same gzip.
@@ -236,10 +206,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"flags {' '.join(FLAGS)}\n")
         print(f"wasm_seed: wrote {os.path.relpath(SEED, ROOT)} ({os.path.getsize(SEED)} bytes; "
               f"{len(data)} uncompressed) and {os.path.relpath(MANIFEST, ROOT)} (tree {tree})")
-        if last:
-            print(f"wasm_seed: the outgoing seed's commit {old[:12]} comes after the chain's last link {last}: "
-                  "tag it as the next charmc-seed-N, push the tag and append it to bootstrap/chain.txt in the same "
-                  "commit as the seed (docs/bootstrap.md \"Refreshing the seed\")", file=sys.stderr)
     return 0
 
 

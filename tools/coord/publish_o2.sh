@@ -24,7 +24,6 @@ cd "$W" && git checkout -q --detach "$sha" && uv sync -q || exit 2
 
 charmi_scope
 
-export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
 # shellcheck disable=SC2086
 "$S/charmc-slot" $SCOPE timeout 2400 uv run python tests/charmc/wasm_build.py > "$W/o2-chain.log" 2>&1 \
     || { echo "publish_o2: wasm_build.py failed ($W/o2-chain.log)" >&2; exit 1; }

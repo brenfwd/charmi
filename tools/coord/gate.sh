@@ -62,14 +62,9 @@ if [ "$docs_only" != 1 ] && command -v flock >/dev/null 2>&1; then
 fi
 
 git fetch -q origin || exit 2
-seeds_on_master() {
-    for t in $(git diff "$(git merge-base HEAD origin/master)" HEAD -- bootstrap/chain.txt | sed -n 's/^+\([^+#[:space:]][^[:space:]]*\).*/\1/p'); do
-        git merge-base --is-ancestor "$(git rev-parse "$t^{commit}")" origin/master 2>/dev/null || return 1
-    done
-}
 rebased=0
 if [ "$(git merge-base HEAD origin/master)" != "$(git rev-parse origin/master)" ] \
-        && [ -z "$(git status --porcelain --untracked-files=no)" ] && seeds_on_master; then
+        && [ -z "$(git status --porcelain --untracked-files=no)" ]; then
     sh "$S/rebase_auto.sh" && rebased=1
 fi
 
@@ -124,29 +119,13 @@ if [ -z "$no_preflight" ] && [ -f tools/preflight.py ]; then
     fi
 fi
 
-# Seed checks (D-1480, D-1953, D-2486).
-if printf '%s\n' "$changed" | grep -qx bootstrap/chain.txt && [ -f scripts/seed_check.sh ]; then
-    for t in $(git diff "$base" "$head" -- bootstrap/chain.txt | sed -n 's/^+\([^+#[:space:]][^[:space:]]*\).*/\1/p'); do
-        tc=$(git rev-parse -q --verify "$t^{commit}")
-        if [ -n "$tc" ] && { git merge-base --is-ancestor "$tc" "$base" || { git merge-base --is-ancestor "$base" "$tc" \
-                && git merge-base --is-ancestor "$tc" "$head"; }; }; then
-            echo "gate: seed link $t is on master or in this change: checked by a gate"; continue
-        fi
-        sh scripts/seed_check.sh "$t"
-        [ $? -eq 1 ] && { echo "GATE REFUSED: the seed link $t is not a green commit (scripts/seed_check.sh)"; exit 3; }
-    done
-fi
-
+# The wasm seed refresh (D-1953; the wasm seed is the only seed, docs/bootstrap.md).
 if printf '%s\n' "$changed" | grep -qx bootstrap/charmc.wasm.gz; then
     mc=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^commit \([0-9a-f]*\).*/\1/p')
     mtree=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^tree \([0-9a-f]*\).*/\1/p')
     sc=$(git log -1 --format=%H "$base..$head" -- bootstrap/charmc.wasm.gz)
     if [ -z "$mc" ] || ! git merge-base --is-ancestor "$mc" "$head"; then
         echo "GATE REFUSED: the wasm seed's commit ${mc:-?} (bootstrap/charmc.wasm.txt) is not in this change's history"; exit 3
-    fi
-    if [ -f scripts/seed_check.sh ]; then
-        sh scripts/seed_check.sh "$mc" "$base" "$head"
-        [ $? -eq 1 ] && { echo "GATE REFUSED: the wasm seed's commit $mc is not a green commit (scripts/seed_check.sh)"; exit 3; }
     fi
     if ! git diff --quiet "$mc" "$sc^" -- charmc std; then
         echo "GATE REFUSED: charmc/ or std/ changed between the wasm seed's commit $mc and the seed refresh $sc:"
@@ -185,20 +164,18 @@ case $mode in
     *) echo "usage: gate.sh [full|smoke|co|rebase] [PREV] [--no-preflight]"; exit 2 ;;
 esac
 
-export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
 # 8: the full tier at 8 jobs fits the main scope's MemoryMax=8G (ci.sh, D-1479); at 12 the kernel killed charmc
 # processes of 3.1 and 1.7 GB in two gates of 2026-11-15 (a check of charmc/src/main_wasm.charmi, an LSP test).
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-8}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
-mkdir -p "$CHARMI_CHAIN_LINKS"
 t0=$(date +%s)
 
 charmi_scope
 
 # Build HEAD's charmc once so both main ci.sh and --bootstrap share the warm wasm-head cache entry.
 # shellcheck disable=SC2086
-"$S/charmc-slot" $SCOPE timeout 2400 uv run python $(if [ -f tests/charmc/wasm_build.py ]; then echo tests/charmc/wasm_build.py; else echo tests/charmc/build.py; fi) \
+"$S/charmc-slot" $SCOPE timeout 2400 uv run python tests/charmc/wasm_build.py \
     > "$L/g-build.log" 2>&1 || { tail -8 "$L/g-build.log"; echo "VERIFY $tag=1 bootstrap=1 (charmc build failed)"; exit 1; }
 
 C=--spec-only
