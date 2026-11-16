@@ -357,6 +357,21 @@ class TrainTest(unittest.TestCase):
         self.assertIn(" NOTE a: --tests target(s) matching no test, not run: -k typo, std.none", self.events())
 
 
+class AddTestsCheckTest(unittest.TestCase):
+    """`./x queue add --tests` takes test targets and `-k NAME`, not a command line."""
+
+    def test_a_command_line_is_refused_naming_its_words(self):
+        self.assertEqual(qr.bad_test_words("uv run python -m unittest tests.unit.test_cache_entry"),
+                         ["uv", "run", "python", "-m", "unittest"])
+        self.assertEqual(qr.bad_test_words("tests.unit.test_a std.json -k select tests/run/x.charmi"), [])
+        self.assertEqual(qr.bad_test_words("tests.unit.test_a -k"), ["-k (with no name)"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True})())
+        self.assertEqual(code, 2)
+        self.assertIn("not targets: ./x test", err.getvalue())
+
+
 class SpotRunsTest(unittest.TestCase):
     """Steps.spot runs `./x test` once per run of spot_tests, all of them, and is red when any run is red."""
 
