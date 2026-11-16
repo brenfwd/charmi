@@ -171,8 +171,8 @@ warning[W009]: is_some on an option
 
 a `.Lint` is warning W009, a `.Forbid` error D030 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
 fmt`.  `.Rewrite` rules are left to `charmc fmt`.  Every file of the package is checked (not the standard library
-or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote), the `charmc fmt`
-rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
+or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
+slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
 
 ### Plugins from dependencies
 
