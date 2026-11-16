@@ -564,3 +564,11 @@ analyzed and `partial result` past 32 (tests/lsp/test_references_bound.py drives
   spec's units text is split into sub-headings, by-example 15 shows negative floor / round / ceil.  `T.unit` and
   `{:?}` drop module paths (diagnostics too since lane units-5).
 - C008 "not known when this call is checked" could name the callee's disqualifying signature shape (`x: T`, result `T`, `!T`) instead of listing all of them; needs the callee at the argument check (ergonomics review of comptime-lazy-instances; size S).
+
+## Borrow kept by a `u8` field behind a scoped thread's handle (integ fixer, 2026-11-16)
+
+- **A `&C` captured by `thread.Scope.spawn` whose handle goes into a `List` outlives the list when `C` has a `u8`
+  field** (repro `tests/backlog/borrow_u8_field_scoped_handle.charmi`): `c.deinit()` is L008 and the function end
+  B003.  `u16`, `i8`, `u64` and enum fields check clean, so the borrow flow treats a `u8` part as byte storage that
+  may receive the handle.  `std.sync.Channel` (lane chan-kinds) works around it with enum `kind`/`readers` fields.
+  Size M, a borrow-checker lane.
