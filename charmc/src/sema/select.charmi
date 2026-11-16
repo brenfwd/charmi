@@ -22,7 +22,7 @@
 //                 match <arm 1>.send(v, &mut <select>) {
 //                     Ok(_) => break { body },
 //                     Err((.Closed, <back>)) => { v = <back>; break { closed body } },
-//                     Err((_, <back>)) => { v = <back> },    // the hand-back: `v` is owned again
+//                     Err((_, <back>)) => { v = <back> },    // the hand-back: `v` is owned again (not for a copy)
 //                 }
 //             }
 //             if <turn> == 2 {                           // no arm can go now
@@ -51,6 +51,7 @@ import sema.state
 import sema.state.Checker
 import sema.vectors
 import std.collections.List
+import types
 
 /// The hidden locals of the lowered loop: spelled with a space, so no user name can meet them.
 const SELECT = "select state"
@@ -462,7 +463,7 @@ fn lower(
         if a.op != ast.SEL_SEND { continue }
         let v = a.arg ?? return Err(Abort.Internal)
         let Kind.Name(n) = (ck.ast.get(v) ?? return Err(Abort.Internal)).kind else { continue }
-        if is_var(ck, bc, n) { continue }
+        if is_var(ck, bc, n) or sends_copy(ck, bc, a)? { continue }
         if has_shadow(shadows.as_slice(), n.ident) { continue }  // one value sent by two arms moves once
         var spelled = List(u8).init(ck.alloc)
         defer spelled.deinit()
@@ -523,7 +524,8 @@ fn lower(
         let attempt = if op.op == ast.SEL_RECV {
             recv_attempt(ck, op, closed, a, shadows.as_slice())?
         } else {
-            send_attempt(ck, op, closed, a, shadows.as_slice())?
+            let copied = sends_copy(ck, bc, op)?
+            send_attempt(ck, op, closed, a, shadows.as_slice(), copied)?
         }
         let hsp = head_span(ck, op)
         stmts.push(on_turn(ck, hsp, i, attempt)?)?
@@ -635,6 +637,18 @@ fn is_var(ck: &Checker, bc: &BodyChecker, n: ast.Name) bool {
 }
 
 /// Whether `name` already has its hidden variable.
+/// A send arm's variable of a copyable type: `send` copies it, so it is never moved and is not handed back.
+fn sends_copy(ck: &mut Checker, bc: &BodyChecker, a: Arm) Abort!bool {
+    let v = a.arg ?? return Err(Abort.Internal)
+    let Kind.Name(n) = (ck.ast.get(v) ?? return Err(Abort.Internal)).kind else { return Ok(false) }
+    let l = fnbody.local_named(ck, bc, ck.ast.name(n.ident), n.hygiene) ?? return Ok(false)
+    let ty = match ck.hir.local(l) {
+        Some(x) => x.ty,
+        None => return Ok(false),
+    }
+    types.is_copyable(&mut ck.ts, ty)
+}
+
 fn has_shadow(shadows: []Shadow, name: ast.Sym) bool {
     for s in shadows {
         if s.name.eq(name) { return true }
@@ -678,6 +692,7 @@ fn send_attempt(
     closed: Arm,
     arm_var: ast.Sym,
     shadows: []Shadow,
+    copied: bool,
 ) Abort!NodeId {
     let hsp = head_span(ck, op)
     let v = op.arg ?? return Err(Abort.Internal)
@@ -699,26 +714,37 @@ fn send_attempt(
     let wild = ck.ast.add(hsp, Kind.WildPat)?
     let ok_pat = enum_pat(ck, hsp, "Ok", Some(wild))?
     let ok_arm = arm(ck, hsp, ok_pat, exit_without(ck, op, ast.BREAK_SELECT, shadows, n.ident)?)?
-    let back = ck.ast.intern(BACK)?
+    // A copied value never left its variable: nothing comes back, and the variable keeps its range facts.
+    let back: ?ast.Sym = if copied { None } else { Some(ck.ast.intern(BACK)?) }
     let csp = head_span(ck, closed)
     let closed_v = dot_pat(ck, csp, "Closed")?
     let closed_pat = err_back(ck, csp, closed_v, back)?
-    let give_back = hand_back(ck, vsp, holder, back)?
+    var give_back = List(NodeId).init(ck.alloc)
+    defer give_back.deinit()
+    if back is Some(b) { give_back.push(hand_back(ck, vsp, holder, b)?)? }
     let closed_exit = exit(ck, closed, ast.BREAK_SELECT_CLOSED, shadows)?
-    let closed_body = block(ck, csp, &[give_back], Some(closed_exit))?
+    let closed_body = block(ck, csp, give_back.as_slice(), Some(closed_exit))?
     let closed_arm = arm(ck, csp, closed_pat, closed_body)?
     let wild2 = ck.ast.add(hsp, Kind.WildPat)?
     let full_pat = err_back(ck, hsp, wild2, back)?
-    let give_back2 = hand_back(ck, vsp, holder, back)?
-    let full_body = block(ck, hsp, &[give_back2], None)?
+    var give_back2 = List(NodeId).init(ck.alloc)
+    defer give_back2.deinit()
+    if back is Some(b) { give_back2.push(hand_back(ck, vsp, holder, b)?)? }
+    let full_body = block(ck, hsp, give_back2.as_slice(), None)?
     let full_arm = arm(ck, hsp, full_pat, full_body)?
     let arms = list(ck, &[ok_arm, closed_arm, full_arm])?
     ck.ast.add(hsp, Kind.Match(ast.Match { scrutinee: call, arms: arms, origin: 0 }))
 }
 
-/// `Err((p, <back>))`.
-fn err_back(ck: &mut Checker, sp: Span, p: NodeId, back: ast.Sym) Abort!NodeId {
-    let b = ck.ast.add(sp, Kind.BindPat(ast.BindPat { name: back, hygiene: 0, mutable: false }))?
+/// `Err((p, <back>))`, or `Err((p, _))` when nothing comes back.
+fn err_back(ck: &mut Checker, sp: Span, p: NodeId, back: ?ast.Sym) Abort!NodeId {
+    let b = match back {
+        Some(name) => {
+            let bind = ast.BindPat { name: name, hygiene: 0, mutable: false }
+            ck.ast.add(sp, Kind.BindPat(bind))?
+        },
+        None => ck.ast.add(sp, Kind.WildPat)?,
+    }
     let elems = list(ck, &[p, b])?
     let tup = ck.ast.add(sp, Kind.TuplePat(ast.TuplePat { elems: elems }))?
     enum_pat(ck, sp, "Err", Some(tup))
