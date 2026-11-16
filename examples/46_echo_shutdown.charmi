@@ -1,0 +1,113 @@
+// A fiber echo server that shuts down gracefully: the accept loop waits on
+// the listener and a stop inbox at once (`fiber.select`), stops accepting,
+// and joins every connection fiber before it returns.  A real server sends
+// the stop from `std.os.signal.listen(env.signals(), &stops, &[.Interrupt])`
+// (Ctrl-C); here a client fiber sends it after its echo.
+import std.collections.List
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Inbox
+import std.fiber.InboxReceiver
+import std.fiber.InboxSender
+import std.fiber.JoinHandle
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.io
+import std.mem.Allocator
+import std.net.SocketAddr
+import std.time.Duration
+
+const STACK: usize = 65536
+
+const Stop = enum { Now }
+
+// One connection: echo until the client closes, an error, or 2 s of silence.
+fn echo(c: Conn) usize {
+    var conn = c
+    defer conn.close()
+    conn.set_timeout(Some(Duration.from_secs(2)))  // a silent client cannot hold shutdown up
+    var buf: [1024]u8 = [0u8] ** 1024
+    var total: usize = 0
+    loop {
+        let n = conn.read(&mut buf).ok() ?? break  // an error or the timeout ends it
+        if n == 0 { break }
+        let part = buf.slice(0, n) ?? break
+        if conn.write_all(part) is Err(_) { break }
+        total = total +% n
+    }
+    total
+}
+
+// Accepts until a stop arrives, then joins the connections it started.
+fn accept_loop(l: &mut Listener, stops: &mut InboxReceiver(Stop), alloc: Allocator) usize {
+    var conns = List(JoinHandle(usize)).init(alloc)
+    loop {
+        match fiber.select(Listener, l, Stop, stops) {
+            Ok(.Readable) => {
+                let c = l.accept().ok() ?? continue
+                match fiber.spawn(STACK, fn |c| () usize { echo(c) }) {
+                    Ok(h) => { _ = conns.try_push(h).or_else_back(fn (h) { _ = h.join() }) },
+                    Err((_, f)) => { _ = f() },  // no fiber to spare: serve it here
+                }
+            },
+            _ => break,  // a stop, or the inbox closed
+        }
+    }
+    var echoed: usize = 0
+    let rest = for h in conns.drain() { echoed = echoed +% h.join() }
+    rest.free_empty()
+    echoed
+}
+
+// Whether `text` came back.
+fn client(env: &Env, addr: SocketAddr, text: []u8, stop: ?InboxSender(Stop)) bool {
+    var buf: [64]u8 = [0u8] ** 64
+    let c = fiber.connect_timeout(env.net(), addr, Duration.from_secs(2)).ok() ?? return false
+    var conn = c
+    defer conn.close()
+    if conn.write_all(text) is Err(_) { return false }
+    let whole: []mut u8 = &mut buf
+    let back = whole.slice_mut(0, text.len) ?? return false
+    if io.Reader.read_exact(&mut conn, back) is Err(_) { return false }
+    if stop is Some(tx) { _ = tx.try_send(Stop.Now) }
+    (buf.slice(0, text.len) ?? "") == text
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    var l = Listener.bind(env.net(), "127.0.0.1:0")?  // port 0: any free one
+    defer l.close()
+    let addr = l.local_addr()?
+    var stops = Inbox(Stop).init(env.allocator(), 4)?
+    defer stops.deinit()
+    let (tx, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    let server = sched.spawn_or_defer(STACK, fn |&mut l, &mut rx, env| () usize {
+        accept_loop(&mut l, &mut rx, env.allocator())
+    })
+    let a = sched.spawn_or_defer(STACK, fn |env, addr| () bool { client(env, addr, "hello", None) })
+    let first = a.join()
+    let b = sched.spawn_or_defer(STACK, fn |env, addr, tx| () bool {
+        client(env, addr, "bye", Some(tx))
+    })
+    let second = b.join()
+    let echoed = server.join()
+    w.print("first client echoed: {}\nsecond client echoed: {}\n", first, second)?
+    w.print("server stopped after echoing {} bytes\n", echoed)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
+
+// expect-output:
+// first client echoed: true
+// second client echoed: true
+// server stopped after echoing 8 bytes
