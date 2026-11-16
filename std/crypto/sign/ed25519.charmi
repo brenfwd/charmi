@@ -1,0 +1,153 @@
+// std.crypto.sign.ed25519: Ed25519 signatures (RFC 8032) over aws-lc (plan awslc-safe 1.6).
+//
+//     let kp = crypto.sign.Ed25519.generate(env)?
+//     defer kp.deinit()
+//     let sig = kp.sign(msg)
+//     kp.public().verify(msg, &sig)?          // Err(BadSignature); an unchecked Result is a compile error
+//
+// `Ed25519` is the linear key pair (wiped on `deinit`); the public key and the signature are plain data.
+
+import std.awslc as c
+import std.crypto.error.CryptoError
+import std.crypto.random
+import std.crypto.secret.Secret
+import std.testing
+
+/// An Ed25519 signature (64 bytes).
+pub const Ed25519Signature = [64]u8
+
+/// An Ed25519 public key (32 bytes, not secret).
+pub const Ed25519Public = struct {
+    bytes: [32]u8,
+
+    /// The key for 32 public bytes.
+    pub fn from_bytes(bytes: &[32]u8) Ed25519Public { Ed25519Public { bytes: *bytes } }
+
+    /// Whether `sig` is a valid signature of `msg` under this key (aws-lc rejects malleable encodings).
+    pub fn verify(self: &Ed25519Public, msg: []u8, sig: &Ed25519Signature) CryptoError!void {
+        let sig_bytes: []u8 = sig
+        let key: []u8 = &self.bytes
+        // SAFETY: `msg` is `msg.len` readable bytes; `sig_bytes` is 64 and `key` 32, as ED25519_verify reads.
+        let ok = unsafe { c.ED25519_verify(msg.ptr, msg.len, sig_bytes.ptr, key.ptr) }
+        if ok == 1 { Ok() } else { Err(CryptoError.BadSignature) }
+    }
+}
+
+/// An Ed25519 key pair: the 64-byte private key aws-lc uses (seed then public key), wiped on `deinit`.
+pub const Ed25519 = @send(true) linear struct {
+    private: Secret(64),
+    public_key: Ed25519Public,
+
+    /// A fresh key pair from `env`'s secure random source.
+    pub fn generate(env: &Env) CryptoError!Ed25519 { Ed25519.generate_with(env.random()) }
+
+    pub(package) fn generate_with(rng: &random.Random) CryptoError!Ed25519 {
+        let seed = match Secret(32).random(rng) {
+            Ok(s) => s,
+            Err(_) => return Err(CryptoError.Rng),
+        }
+        let kp = Ed25519.from_seed(&seed)
+        seed.deinit()
+        Ok(kp)
+    }
+
+    /// The key pair of the 32-byte `seed` (RFC 8032 5.1.5; the caller still owns and releases `seed`).
+    pub fn from_seed(seed: &Secret(32)) Ed25519 {
+        var pk: [32]u8 = [0u8] ** 32
+        var sk: [64]u8 = [0u8] ** 64
+        let pk_out: []mut u8 = &mut pk
+        let sk_out: []mut u8 = &mut sk
+        let seed_in: []u8 = seed.expose()
+        // SAFETY: 32- and 64-byte outputs and a 32-byte seed, the lengths ED25519_keypair_from_seed uses.
+        unsafe { c.ED25519_keypair_from_seed(pk_out.ptr, sk_out.ptr, seed_in.ptr) }
+        Ed25519 { private: Secret(64).take(&mut sk), public_key: Ed25519Public { bytes: pk } }
+    }
+
+    /// The signature of `msg` (deterministic, RFC 8032 5.1.6).
+    pub fn sign(self: &Ed25519, msg: []u8) Ed25519Signature {
+        var sig: Ed25519Signature = [0u8] ** 64
+        let out: []mut u8 = &mut sig
+        let key: []u8 = self.private.expose()
+        // SAFETY: `out` is 64 writable bytes, `key` the 64-byte private key, `msg` `msg.len` readable bytes.
+        let ok = unsafe { c.ED25519_sign(out.ptr, msg.ptr, msg.len, key.ptr) }
+        // aws-lc returns 1 always for a well-formed key; a 0 leaves the all-zero signature, which never verifies.
+        if ok != 1 { sig = [0u8] ** 64 }
+        sig
+    }
+
+    /// The public key (plain data).
+    pub fn public(self: &Ed25519) Ed25519Public { self.public_key }
+
+    /// Wipes the private key and releases the pair.
+    pub fn deinit(self: Ed25519) void {
+        let Ed25519 { private, public_key: _ } = self
+        private.deinit()
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+// RFC 8032 7.1 tests 1..3: (seed, public key, message, signature).
+test "RFC 8032 7.1 test 1: empty message" {
+    let seed = Secret(32).from(x"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    defer seed.deinit()
+    let kp = Ed25519.from_seed(&seed)
+    defer kp.deinit()
+    testing.expect_eq([]u8, x"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", &kp.public().bytes)?
+    let sig = kp.sign("")
+    testing.expect_eq(
+        []u8,
+        x"e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        &sig,
+    )?
+    kp.public().verify("", &sig)?
+}
+
+test "RFC 8032 7.1 test 2: one byte" {
+    let seed = Secret(32).from(x"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    defer seed.deinit()
+    let kp = Ed25519.from_seed(&seed)
+    defer kp.deinit()
+    testing.expect_eq([]u8, x"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", &kp.public().bytes)?
+    let sig = kp.sign(x"72")
+    testing.expect_eq(
+        []u8,
+        x"92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        &sig,
+    )?
+    kp.public().verify(x"72", &sig)?
+}
+
+test "RFC 8032 7.1 test 3: two bytes" {
+    let seed = Secret(32).from(x"c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    defer seed.deinit()
+    let kp = Ed25519.from_seed(&seed)
+    defer kp.deinit()
+    let sig = kp.sign(x"af82")
+    testing.expect_eq(
+        []u8,
+        x"6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+        &sig,
+    )?
+    kp.public().verify(x"af82", &sig)?
+}
+
+test "a wrong message or a flipped signature byte is BadSignature" {
+    let rng = random.make_random()
+    errdefer random.retire_random(rng)
+    let kp = Ed25519.generate_with(&rng)?
+    defer kp.deinit()
+    var sig = kp.sign("hello")
+    kp.public().verify("hello", &sig)?
+    let wrong = match kp.public().verify("hellp", &sig) {
+        Err(CryptoError.BadSignature) => true,
+        _ => false,
+    }
+    sig[10] = sig[10] ^ 1
+    let flipped = match kp.public().verify("hello", &sig) {
+        Err(CryptoError.BadSignature) => true,
+        _ => false,
+    }
+    testing.expect(wrong and flipped)?
+    random.retire_random(rng)
+}
