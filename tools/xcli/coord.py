@@ -21,7 +21,6 @@ class Script:
 
 SCRIPTS = {
     "doctor": Script([*PY, os.path.join(ROOT, "tools", "doctor.py")]),
-    "deps": Script([*PY, os.path.join(ROOT, "tools", "deps.py")]),
     "decision": Script([*PY, os.path.join(COORD, "decisions.py"), "--root", ROOT]),
     "rebase": Script([SH, os.path.join(COORD, "rebase_auto.sh")], chdir_root=True),
     "clean-wave": Script([*PY, os.path.join(COORD, "clean_wave.py"), "--root", ROOT]),

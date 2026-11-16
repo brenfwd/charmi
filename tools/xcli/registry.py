@@ -69,8 +69,6 @@ COMMANDS = (
             "coord", aliases=("decisions",)),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
-    Command("deps", "deps fetch [NAME] [--link DIR] | list", "Fetch vendored dependencies (third_party/deps.toml): sha256-checked, cached by checksum", COORD,
-            "coord"),
     Command("map", "map [DIR] [-k PAT]", "Files of DIR (default charmc/src): line counts and header summaries", NAV, "nav"),
     Command("outline", "outline FILE [A-B] [-k PAT] [--rev REF]",
             "Declarations (or Markdown headings) of a file with line ranges; A-B: only those in those lines", NAV,
