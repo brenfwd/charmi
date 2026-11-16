@@ -2153,6 +2153,17 @@ fn write_fields(
         } else if derives(P, f.name) {
             // A count or tag: from the field that depends on it, not from the struct.
             let n = derived_value(P, f.ty, comptime f.name, p)
+            comptime for g in P.fields {
+                comptime if tag_source(g.annotation(tagged_by)) == f.name {
+                    if holds_other(g.ty, &@field(*p, g.name)) and has_tag(g.ty, n) {
+                        return Err(invalid_because(
+                            out.mark(),
+                            n,
+                            "an `@wire.otherwise` tag that another variant has: store that variant instead",
+                        ).under(comptime field_path(path, f.name)))
+                    }
+                }
+            }
             let v = f.ty.try_from(n)
                 ?? return Err(
                     out_of_range(
@@ -2543,7 +2554,8 @@ fn flag_value_at(comptime T: type, x: &T, comptime tail: []u8) i64 {
 fn flag_value(comptime T: type, x: &T) i64 {
     comptime if T == bool {
         if *x { 1 } else { 0 }
-    } else if T.kind_of == TypeKind.Enum {
+    } else if T.kind_of == TypeKind.Enum or signed_int(T) {
+        // Sign-extended: a signed size, count or tag below zero stays below zero.
         *x as i64
     } else {
         to_bits(T, *x).bit_cast(i64)
@@ -2629,6 +2641,25 @@ fn current_tag(comptime E: type, x: &E, stored: i64) i64 {
         }
     }
     stored
+}
+
+// The union `x` holds its `@wire.otherwise` variant.
+fn holds_other(comptime E: type, x: &E) bool {
+    let t = @tag_of(x)
+    comptime for v in E.variants {
+        if t == v.tag { return comptime is_other(E, v.name) }
+    }
+    false
+}
+
+// Some variant of `E` other than `@wire.otherwise` has the tag `n`.
+fn has_tag(comptime E: type, n: i64) bool {
+    comptime for v in E.variants {
+        comptime if not is_other(E, v.name) {
+            if n == (comptime variant_tag(E, v.name) ?? 0) { return true }
+        }
+    }
+    false
 }
 
 // The `@wire.tag` of the variant `name` of `E`, or its payload's `@wire.packet` id.
@@ -3766,6 +3797,19 @@ fn link_problem(
             field_path(path, name),
         )
     }
+    comptime if annotation.of_field(P, name, present_if).is_some() or
+        versions(annotation.of_field(P, name, since), annotation.of_field(P, name, until)).given() {
+        return text.fmt(
+            "std.wire: `{}` is sized, counted or tagged by another field, so it is always present: drop its `@wire.present_if` / `@wire.since` / `@wire.until`",
+            field_path(path, name),
+        )
+    }
+    comptime if bit_slot(P, name).is_some() {
+        return text.fmt(
+            "std.wire: `{}` is a `@wire.bits` field, which cannot also be sized, counted or tagged: drop the `@wire.bits` or the link",
+            field_path(path, name),
+        )
+    }
     comptime if size_source(s, c).len > 0 {
         comptime if source_problem(P, name, size_source(s, c), path).len > 0 {
             return source_problem(P, name, size_source(s, c), path)
@@ -3787,6 +3831,12 @@ fn link_problem(
             return text.fmt(
                 "std.wire: `{}` is `@wire.tagged_by(\"{}\")`, but it is a `{}`: a tagged field is an enum whose variants carry `@wire.when(n)`",
                 (field_path(path, name), tag_source(t), T),
+            )
+        }
+        comptime if tag_clash(T, P, tag_source(t)).len > 0 {
+            return text.fmt(
+                "std.wire: `{}`: {}",
+                (field_path(path, name), tag_clash(T, P, tag_source(t))),
             )
         }
         comptime for v in T.variants {
@@ -3820,6 +3870,58 @@ fn link_problem(
     ""
 }
 
+// More than one size, count or tag of `P` reads from `src` (two fields, or one field both sized and tagged by it).
+fn shared_source(comptime P: type, comptime src: []u8) bool {
+    comptime for g in P.fields {
+        comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == src and
+            tag_source(g.annotation(tagged_by)) == src {
+            return true
+        }
+        comptime for h in P.fields {
+            comptime if g.name != h.name and
+                (size_source(g.annotation(sized_by), g.annotation(counted_by)) == src or
+                    tag_source(g.annotation(tagged_by)) == src) and
+                (size_source(h.annotation(sized_by), h.annotation(counted_by)) == src or
+                    tag_source(h.annotation(tagged_by)) == src) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// What is wrong with the `@wire.when` values of the tagged enum `E` read from `src` of `P`, or "".
+fn tag_clash(comptime E: type, comptime P: type, comptime src: []u8) []u8 {
+    comptime for v in E.variants {
+        comptime for w in E.variants {
+            comptime if v.name != w.name and is_other(E, v.name) and is_other(E, w.name) {
+                return "only one variant may be `@wire.otherwise`: it takes every tag no other variant has"
+            }
+        }
+    }
+    comptime for v in E.variants {
+        comptime if not is_other(E, v.name) and variant_tag(E, v.name).is_some() {
+            comptime if member_type(P, src).try_from(variant_tag(E, v.name) ?? 0).is_none() {
+                return text.fmt(
+                    "`{}.{}` is `@wire.when({})`, which does not fit `{}`, a `{}`: use a tag in its range, or widen the field",
+                    (short_name(E), v.name, variant_tag(E, v.name) ?? 0, src, member_type(P, src)),
+                )
+            }
+            comptime for w in E.variants {
+                comptime if w.name != v.name and
+                    not is_other(E, w.name) and
+                    variant_tag(E, w.name) == variant_tag(E, v.name) {
+                    return text.fmt(
+                        "`{}.{}` and `{}.{}` both have tag {}: each variant needs its own `@wire.when(n)`",
+                        (short_name(E), v.name, short_name(E), w.name, variant_tag(E, v.name) ?? 0),
+                    )
+                }
+            }
+        }
+    }
+    ""
+}
+
 // Why `src` cannot hold the size, count or tag of the field `name` of `P`, or "".
 fn source_problem(
     comptime P: type,
@@ -3843,6 +3945,12 @@ fn source_problem(
         return text.fmt(
             "std.wire: `{}` names `{}`, a `{}`; a size, count or tag is an integer field",
             (field_path(path, name), src, member_type(P, src)),
+        )
+    }
+    comptime if shared_source(P, src) {
+        return text.fmt(
+            "std.wire: more than one field is sized, counted or tagged by `{}`, which can hold only one value: give each its own earlier integer field",
+            field_path(path, src),
         )
     }
     comptime if bit_slot(P, src).is_some() {
@@ -4195,6 +4303,28 @@ const TestTagged = struct {
     pub kind: u8 = 0,
     pub len: u16 = 0,
     @tagged_by("kind") @sized_by("len", plus = 2) pub body: TestBody,
+}
+
+const TestSignedSized = struct {
+    pub len: i8 = 0,
+    @sized_by("len") pub body: []u8,
+}
+
+test "an otherwise variant whose stored tag is a known tag does not encode" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    let clash = TestTagged { kind: 1, body: TestBody.Unknown("z") }
+    testing.expect(encode(TEST_PROTO, TestTagged, &clash, &mut out) is Err(Error.Invalid(_)))?
+}
+
+test "a negative signed size is an error, not a huge size" {
+    testing.expect(
+        decode(TEST_PROTO, TestSignedSized, [0xffu8, 0x61u8, 0x62u8][0..]) is Err(
+            Error.TooShort(_)
+        ),
+    )?
+    let ok = decode(TEST_PROTO, TestSignedSized, "\x02ab")?
+    testing.expect_eq([]u8, "ab", ok.body)?
 }
 
 test "a tagged, sized body writes its tag and length and reads back" {
