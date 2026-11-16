@@ -10,7 +10,7 @@
 //  * against the real `charmc lsp` with the default settings (charmc found in
 //    the checkout's builds, D-1458), if one is built and
 //    CHARMI_VSCODE_SKIP_REAL_SERVER is unset.
-import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -64,6 +64,22 @@ beforeAll(() => {
   ext = require(BUNDLE);
 });
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+/**
+ * Makes `proj` the home directory with nothing on PATH, so no installed charmi (~/.local/bin) is found; returns the
+ * undo. os.homedir() is replaced too: Bun's does not follow a changed $HOME.
+ */
+function homeAt(proj: string): () => void {
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
+  process.env.PATH = "";
+  process.env.HOME = proj;
+  const homedir = spyOn(require("node:os") as typeof os, "homedir").mockReturnValue(proj); // the object dist/extension.js uses
+  return () => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+    homedir.mockRestore();
+  };
+}
 
 function resetState(settings: Record<string, unknown>, documents = state.documents): void {
   state.settings = settings;
@@ -203,10 +219,8 @@ describe("bundled client with a fake server", () => {
     fs.mkdirSync(proj, { recursive: true });
     fs.writeFileSync(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n");
     const folders = state.folders;
-    const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
     state.folders = [proj];
-    process.env.PATH = "";
-    process.env.HOME = proj;
+    const restoreHome = homeAt(proj);
     try {
       resetState({}, [fakeDocument(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n")]);
       await state.commands.get("charmi.restartServer")!();
@@ -217,8 +231,7 @@ describe("bundled client with a fake server", () => {
       expect(state.output.some((l) => l.includes("server process"))).toBe(false);
     } finally {
       state.folders = folders;
-      process.env.PATH = saved.PATH;
-      process.env.HOME = saved.HOME;
+      restoreHome();
     }
   });
 
@@ -231,10 +244,8 @@ describe("bundled client with a fake server", () => {
     const proj = path.join(tmp, "no-charmi-project");
     fs.mkdirSync(proj, { recursive: true });
     const folders = state.folders;
-    const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
     state.folders = [proj];
-    process.env.PATH = "";
-    process.env.HOME = proj;
+    const restoreHome = homeAt(proj);
     const exits = exitedLines();
     try {
       fs.rmSync(serverLog, { force: true });
@@ -275,8 +286,7 @@ describe("bundled client with a fake server", () => {
       await waitFor("the bundled servers' exits", () => exitedLines() >= exits + 2, 10000);
     } finally {
       state.folders = folders;
-      process.env.PATH = saved.PATH;
-      process.env.HOME = saved.HOME;
+      restoreHome();
       fs.rmSync(path.join(extDir, "dist"), { recursive: true, force: true });
     }
   }, 30000);
@@ -291,11 +301,16 @@ describe("bundled client with a fake server", () => {
   });
 });
 
-test("a server that exits during startup is reported once and not restarted", () => {
-  // In a child process: see startup-crash.ts for why.
-  const r = spawnSync(process.execPath, [path.join(import.meta.dir, "startup-crash.ts")], { encoding: "utf8", timeout: 30000 });
+/** Runs startup-crash.ts (a child process: see there for why) and returns its JSON result. */
+function startupCrash(env: Record<string, string> = {}): { errors: string[]; output: string[]; unexpected: string[] } {
+  const script = path.join(import.meta.dir, "startup-crash.ts");
+  const r = spawnSync(process.execPath, [script], { encoding: "utf8", timeout: 30000, env: { ...process.env, ...env } });
   expect(r.status).toBe(0);
-  const res = JSON.parse(r.stdout.trim().split("\n").pop()!);
+  return JSON.parse(r.stdout.trim().split("\n").pop()!);
+}
+
+test("a server that exits during startup is reported once and not restarted", () => {
+  const res = startupCrash();
   expect(res.unexpected).toEqual([]);
   expect(res.errors).toEqual(["Charmi Language Server client: couldn't create connection to server."]);
   const starts = res.output.filter((l: string) => l.includes("starting: /bin/sh"));
@@ -341,4 +356,11 @@ describe.if(realCharmc !== undefined)("bundled client with the real charmc langu
       process.env.PATH = savedPath;
     }
   }, 90000);
+});
+
+test("a server that closed its stdin: the failed writes (EPIPE) are not unhandled rejections", () => {
+  const res = startupCrash({ CLOSE_STDIN: "1" });
+  expect(res.unexpected).toEqual([]);
+  expect(res.output.filter((l) => l.includes("starting: /bin/sh")).length).toBe(1);
+  expect(res.output.some((l) => l.includes("failed to start: the server exited during startup"))).toBe(true);
 });

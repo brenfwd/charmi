@@ -15,6 +15,7 @@
 // the server itself (ServerOptions as a function) to own that process handle.
 import * as cp from "node:child_process";
 import * as os from "node:os";
+import { Writable } from "node:stream";
 import * as vscode from "vscode";
 import {
   CloseAction,
@@ -27,6 +28,7 @@ import {
   RevealOutputChannelOn,
   type ServerOptions,
   State,
+  type StreamInfo,
 } from "vscode-languageclient/node";
 import {
   type BundledMode,
@@ -232,8 +234,36 @@ function terminate(proc: cp.ChildProcess | undefined, delayMs = 0): void {
   else term();
 }
 
+/**
+ * The client's end of the server's stdin. A server that exits before or while the client writes (a crash during
+ * startup) makes the write fail with EPIPE; vscode-languageclient would leave that rejection unhandled, so a write
+ * after the server is gone is dropped here and logged once: the closed connection reports the exit.
+ */
+function serverStdin(proc: cp.ChildProcess): Writable {
+  const stdin = proc.stdin!;
+  let gone = false;
+  const lost = (err: Error) => {
+    if (!gone) log(`server stdin closed: ${errorText(err)}`);
+    gone = true;
+  };
+  stdin.on("error", lost);
+  return new Writable({
+    write(chunk, _encoding, done) {
+      if (gone || !isAlive(proc)) return done();
+      stdin.write(chunk, (err) => {
+        if (err) lost(err);
+        done();
+      });
+    },
+    final(done) {
+      if (!gone) stdin.end();
+      done();
+    },
+  });
+}
+
 /** ServerOptions function: spawn the server ourselves, so stopping can kill it. */
-function spawnServer(s: Session, launch: ServerLaunch): Promise<cp.ChildProcess> {
+function spawnServer(s: Session, launch: ServerLaunch): Promise<StreamInfo> {
   if (s.cancelled) return Promise.reject(new Error("the language server is being stopped"));
   return new Promise((resolve, reject) => {
     const proc = cp.spawn(launch.command, launch.args, { cwd: launch.cwd, env: launch.env, stdio: "pipe", windowsHide: true });
@@ -242,7 +272,8 @@ function spawnServer(s: Session, launch: ServerLaunch): Promise<cp.ChildProcess>
     proc.once("error", reject); // e.g. ENOENT: no "spawn" event follows
     proc.once("spawn", () => {
       proc.off("error", reject);
-      resolve(proc);
+      proc.stderr!.on("data", (data: Buffer | string) => output?.append(data.toString()));
+      resolve({ reader: proc.stdout!, writer: serverStdin(proc) });
     });
     proc.once("exit", (code, signal) => log(`server process ${proc.pid ?? "?"} exited (${signal ?? `code ${code}`})`));
   });
