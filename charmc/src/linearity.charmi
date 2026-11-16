@@ -956,6 +956,8 @@ const FoldedExit = struct {
 const DeferName = struct {
     local: cir.LocalId,
     range: Span,
+    /// The exit this copy of the `defer` runs at.
+    exit: Span,
 }
 
 /// The label of each folded exit on the first L001 (`lsp.actions` reads it).
@@ -1206,6 +1208,11 @@ fn defer_kw_span(r: Span) Span {
     kw
 }
 
+/// The secondary label at a `defer` keyword: its call runs at the scope's exits, not where the error is.
+fn defer_exits_label(ds: &mut Diagnostics, r: Span) Abort!Label {
+    Ok(Label { span: defer_kw_span(r), message: ds.text("this `defer` runs only at the exits")? })
+}
+
 /// The call of the `defer <call>` at `r` (`key.deinit()`), for a help; `None` when it spans lines.
 fn deferred_call_text(ds: &mut Diagnostics, r: Span) Abort!?Text {
     let all = span_text_of(ds, Some(r))?
@@ -1226,6 +1233,47 @@ fn defer_naming(k: &Checker, local: cir.LocalId) ?Span {
         if d.local == local { return Some(d.range) }
     }
     None
+}
+
+/// The `defer <call>` naming `local` that is pending at `at`: it comes before `at` in the source and one of its exits
+/// comes after it (not a later `defer`, nor one in a scope that ended before `at`).
+fn pending_defer_naming(k: &Checker, local: cir.LocalId, at: Span) ?Span {
+    for d in k.defer_names.as_slice() {
+        if d.local == local and
+            d.range.file == at.file and
+            d.range.end <= at.start and
+            d.exit.file == at.file and
+            d.exit.start >= at.end {
+            return Some(d.range)
+        }
+    }
+    None
+}
+
+/// Whether the source at `at` (where a value was consumed) is the deferred call `call` itself, `l.deinit()` written
+/// by hand next to `defer l.deinit()`: the `defer` already releases it, so the hand-written release is the mistake.
+fn is_deferred_call_at(ds: &mut Diagnostics, at: ?Span, call: ?Text) Abort!bool {
+    let sp = at ?? return Ok(false)
+    let want = call ?? return Ok(false)
+    var head = sp
+    head.end = sp.start +% want.len
+    let got = span_text_of(ds, Some(head))?
+    Ok(got.len == want.len and mem.eql(u8, ds.get_text(got), ds.get_text(want)))
+}
+
+/// Pushes the help for a hand-written release `call` of `tr`'s node `n` that a `defer` makes redundant.
+fn push_delete_hand_release(
+    k: &Checker,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    n: u32,
+    call: Text,
+) Abort!void {
+    ds.push("the `defer` already releases ")?
+    name_of(k, ds, tr, n)?
+    ds.push(" at every exit: delete the explicit `")?
+    ds.push_text(call)?
+    ds.push("` here (decisions D-1620)")
 }
 
 /// Builds the tracked locals and the `errdefer` / pipeline tables.
@@ -1298,7 +1346,7 @@ pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
                     for pl in c.place_list(e.places) {
                         // only a `defer` that hands the value on releases it; one that borrows it does not
                         if region_moves_local(c, f, region, after, pl.local) {
-                            k.defer_names.push(DeferName { local: pl.local, range: r })?
+                            k.defer_names.push(DeferName { local: pl.local, range: r, exit: x })?
                         }
                     }
                 }
@@ -1816,6 +1864,17 @@ fn check_available(
             help = Some(ds.since(m4))
         }
     }
+    if help.is_none() and row_bad == MOVED and k_eff == 0 and span is Some(at) {
+        // `defer x.deinit()` and a leftover `x.deinit()` by hand, then a use (lane defer-linear review).
+        if pending_defer_naming(k, tr.local.id, at) is Some(r) {
+            let call = deferred_call_text(ds, r)?
+            if is_deferred_call_at(ds, moved, call)? and call is Some(text) {
+                let m7 = ds.mark()
+                push_delete_hand_release(k, ds, &tr, k_eff, text)?
+                help = Some(ds.since(m7))
+            }
+        }
+    }
     if help.is_none() and row_bad == MOVED and disposable(ts, k.node(&tr, k_eff)?.ty) {
         let m5 = ds.mark()
         name_of(k, ds, &tr, k_eff)?
@@ -2238,6 +2297,16 @@ fn assign_place_in(
     live.deinit()
     r?
     if first_live is Some(n) and k.report {
+        // A `defer` naming the whole value releases it only at the exits (lane defer-linear): name its call.
+        let naming_defer: ?Span = if n == 0 and span is Some(at) {
+            pending_defer_naming(k, tr.local.id, at)
+        } else {
+            None
+        }
+        let deferred_call: ?Text = match naming_defer {
+            Some(r) => deferred_call_text(ds, r)?,
+            None => None,
+        }
         let m = ds.mark()
         ds.push("assignment overwrites ")?
         describe(k, ts, ds, tr, n)?
@@ -2245,10 +2314,21 @@ fn assign_place_in(
         let msg = ds.since(m)
         var x = ex(ds.text("old value would be dropped here")?)
         let m2 = ds.mark()
-        ds.push("consume ")?
-        name_of(k, ds, tr, n)?
-        ds.push(" before assigning a new value")?
+        if deferred_call is Some(call) {
+            ds.push("the `defer` releases ")?
+            name_of(k, ds, tr, n)?
+            ds.push(
+                " only at the exits, not before an assignment: release the old value first with `",
+            )?
+            ds.push_text(call)?
+            ds.push("` (decisions D-1620)")?
+        } else {
+            ds.push("consume ")?
+            name_of(k, ds, tr, n)?
+            ds.push(" before assigning a new value")?
+        }
         x.help = Some(ds.since(m2))
+        if naming_defer is Some(r) { x.extra = Some(defer_exits_label(ds, r)?) }
         error(k, c, ds, "L005", Some(*tr), span, msg, x)?
     }
     set_nodes(tr, sts, s, list.as_slice(), LIVE)
@@ -3497,9 +3577,11 @@ fn report_join(
     }
     let span = if b.merge_span.is_some() { b.merge_span } else { fallback_span(c, f, Some(&b)) }
     var extra: ?Label = None
+    var consumed_at: ?Span = None
     for e in incoming {
         if sts.st(e.slot, tr.first +% n) != LIVE and extra.is_none() {
             extra = consumed_label(k, ds, tr, sts, e.slot, n)?
+            consumed_at = sts.at(e.slot, tr.first +% n)
         }
     }
     let naming_defer: ?Span = if in_closure or n != 0 { None } else { defer_naming(k, tr.local.id) }
@@ -3508,11 +3590,15 @@ fn report_join(
         Some(r) => deferred_call_text(ds, r)?,
         None => None,
     }
+    let hand_release = is_deferred_call_at(ds, consumed_at, deferred_call)?
     let m = ds.mark()
     if in_closure {
         ds.push("call ")?
         name_of(k, ds, tr, n)?
         ds.push(" on every path, or on none of them (decisions D-092)")?
+    } else if hand_release and deferred_call is Some(call) {
+        // The one branch releases it by hand with the deferred call itself (lane defer-linear review).
+        push_delete_hand_release(k, ds, tr, n, call)?
     } else if deferred_call is Some(after_kw) {
         // A one-branch hand-off of a value a `defer` releases (11c review): the `defer` runs only at exits, so
         // the branch that keeps the value must release it itself.
@@ -3540,10 +3626,7 @@ fn report_join(
     x.always = true
     x.extra = extra
     if naming_defer is Some(r) and x.extra.is_none() {
-        x.extra = Some(Label {
-            span: defer_kw_span(r),
-            message: ds.text("this `defer` runs only at the exits")?
-        })
+        x.extra = Some(defer_exits_label(ds, r)?)
     }
     error(k, c, ds, "L003", Some(*tr), span, msg, x)
 }
