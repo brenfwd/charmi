@@ -974,7 +974,10 @@ class InteractionTests(unittest.TestCase):
 
 # Programs that are about one architecture on purpose.
 CROSS_SKIP = {"simd_abi.charmi": "keeps AVX2 closures made at compile time: x86-64 only (D-329)"}
-OPENSSL_IMPORT = re.compile(r"^import std\.crypto(\.aes|\.rsa|\.\*)?(\.\w+)?\s*$", re.M)
+# A program importing std.crypto (or any of its modules but these pure-Charmi ones) links aws-lc, which the cross
+# links have no build of for their targets (the aarch64 Linux static std tests use the LLVM-libc one).
+CRYPTO_IMPORT = re.compile(r"^import std\.crypto(?:\.(\w+))?", re.M)
+PURE_CRYPTO_MODULES = {"ct", "random", "secret"}
 
 
 def corpus_programs() -> list[str]:
@@ -991,13 +994,7 @@ def corpus_programs() -> list[str]:
             continue
         if len(exp.errors) > 0 or len(exp.bindgens) > 0:
             continue
-        uses_openssl = False
-        for m in OPENSSL_IMPORT.finditer(text):
-            if m.group(1) != "" and m.group(1) is not None and m.group(1) in (".aes", ".rsa", ".*"):
-                uses_openssl = True
-            elif m.group(1) is None and (m.group(2) is None or m.group(2) in (".aes", ".rsa")):
-                uses_openssl = True
-        if uses_openssl:
+        if any(m.group(1) not in PURE_CRYPTO_MODULES for m in CRYPTO_IMPORT.finditer(text)):
             continue
         out.append(path)
     return out
