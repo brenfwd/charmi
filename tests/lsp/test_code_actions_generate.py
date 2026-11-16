@@ -245,6 +245,22 @@ class GenerateTest(unittest.TestCase):
             "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})
         self.assertEqual(acts, [])
 
+    def test_member_used_unqualified_gets_self(self):
+        # A struct's member named without `Self.` (D-023): N001's help and the quick fix write `Self.make`
+        # (lane macro-ergo).
+        text = ("const Q = struct {\n    fn make() i32 { 7 }\n    pub fn run() i32 { make() }\n}\n\n"
+                "pub fn main() i32 { Q.run() }\n")
+        uri = uri_for("code_actions_member_self.charmi")
+        self.c.open(uri, text)
+        pos = offset_to_pos(text, text.index("make() }") + 1)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})
+        self.assertEqual([a["title"] for a in acts], ["Write `Self.make`"])
+        after = apply_edits(text, acts[0]["edit"]["changes"][uri])
+        self.assertIn("pub fn run() i32 { Self.make() }", after)
+        diags = self.c.open(uri_for("code_actions_member_self_after.charmi"), after)
+        self.assertEqual([d for d in diags if d.get("severity") == 1], [])
+
     def test_charmc_fix_imports(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "imp.charmi")
