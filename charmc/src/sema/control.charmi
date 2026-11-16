@@ -1553,7 +1553,11 @@ fn check_loop_in(
     let e_span = expr.node_span(ck, e)
     let node = mk_loop(ck, e_span, core.kw_span(e_span, 4))?
     var exp = expected
-    if exp is Some(x) and (core.is_void(x) or core.is_err(x) or core.is_never(x)) {
+    // A `select` statement keeps its `void`: each arm's value is discarded as a `match` arm's is.
+    let keeps_void = l.origin == ast.LOOP_SELECT and core.is_void(exp ?? err_type(ck))
+    if exp is Some(x) and
+        (core.is_void(x) or core.is_err(x) or core.is_never(x)) and
+        not keeps_void {
         exp = None
     }
     if as_while { exp = None }
@@ -1747,6 +1751,7 @@ fn infer_opt(ck: &mut Checker, bc: &mut BodyChecker, v: ?ast.NodeId) Abort!void 
 }
 
 pub fn check_break(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast.Break) Abort!HId {
+    if b.origin != ast.BREAK_PLAIN { return select_exit(ck, bc, e, b) }
     let e_span = expr.node_span(ck, e)
     let kw = core.kw_span(e_span, 5)
     if in_while_cond(ck, bc, "`break`", kw)? {
@@ -1859,6 +1864,76 @@ pub fn check_break(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast
     }
     set_loop_top(ck, bc, ctx)
     mk_break(ck, e_span, value, ctx.node)
+}
+
+/// A `select` arm's exit (`ast.BREAK_SELECT`): leaves the select's polling loop (the innermost loop: the parser of
+/// the select puts no loop between them) with the arm's body as its value.  The body is checked with the polling
+/// loop taken off the loop stack, so a `break` or `continue` in it leaves the loops the user wrote around the
+/// `select`.  A `closed()` arm whose body can fall through inside such a loop is W014.
+fn select_exit(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, b: ast.Break) Abort!HId {
+    let e_span = expr.node_span(ck, e)
+    let bv = b.value ?? return Err(Abort.Internal)
+    var ctx = pop_loop(ck, bc) ?? return Err(Abort.Internal)
+    let target = ctx.expected ?? ctx.break_ty
+    let checked = match target {
+        Some(t) => rc.expr_to(ck, bc, bv.i, t),
+        None => rc.expr_infer(ck, bc, bv.i),
+    }
+    let in_user_loop = loops_len(ck, bc) > 0
+    bc.loops.push(ctx)?
+    let value = checked?
+    let vt = trycoalesce.hty_of(ck, value)
+    if target.is_none() {
+        if not core.is_never(vt) and not core.is_err(vt) {
+            ctx.break_ty = Some(vt)
+        } else if core.is_err(vt) {
+            ctx.break_err = true
+        }
+    }
+    let diverges = stmts.always_diverges(ck, bc, value)?
+    if not diverges { ctx.has_break = true }
+    if b.origin == ast.BREAK_SELECT_CLOSED and
+        in_user_loop and
+        not diverges and
+        does_nothing(ck, bv) {
+        closed_arm_spins(ck, e_span)?
+    }
+    set_loop_top(ck, bc, ctx)
+    mk_break(ck, e_span, Some(value), ctx.node)
+}
+
+/// W014 at the `closed()` arm `sp` of a `select` in a loop, whose body can fall through to the next round.
+fn closed_arm_spins(ck: &mut Checker, sp: Span) Abort!void {
+    let head = ck.ds.file_text(sp.file).slice(sp.start as usize, sp.end as usize) ?? "closed()"
+    var copy = List(u8).init(ck.alloc)
+    defer copy.deinit()
+    copy.extend_from_slice(head)?
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "this `select` chooses `")?
+    state.say(ck, copy.as_slice())?
+    state.say(ck, "` again at once on every round")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let label = txt(ck, "the channel stays closed, and this arm does not leave the loop")?
+    let help = txt(
+        ck,
+        "leave the loop here (`=> break,` or `=> return ..`); to keep serving the other channels, take this one out of the `select`",
+    )?
+    calls.warn(ck, "W014", msg, sp, label, Some(help))
+}
+
+/// Whether the arm body `e` is empty (`{}`, past the shadowing `let`s a `select` puts in front of it): W014's case,
+/// a `closed()` arm that changes nothing, so the next round chooses it again.  A body with any effect (`stop =
+/// true` for a `while not stop`) may end the loop, and is not warned about.
+fn does_nothing(ck: &Checker, e: ast.NodeId) bool {
+    var cur = e
+    loop {
+        let n = ck.ast.get(cur) ?? return false
+        let Kind.Block(b) = n.kind else { return false }
+        match b.tail {
+            Some(t) => { cur = t },
+            None => return b.stmts.len == 0,
+        }
+    }
 }
 
 pub fn check_continue(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HId {
@@ -2447,6 +2522,7 @@ pub fn is_expr_node(ck: &mut Checker, n: ast.NodeId) bool {
             ast.Kind.Block(_) => true,
             ast.Kind.If(_) => true,
             ast.Kind.Match(_) => true,
+            ast.Kind.Select(_) => true,
             ast.Kind.While(_) => true,
             ast.Kind.Measure(_) => true,
             ast.Kind.For(_) => true,

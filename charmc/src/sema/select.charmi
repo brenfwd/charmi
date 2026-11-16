@@ -1,0 +1,792 @@
+// sema/select: the `select` statement (decision select-syntax-a, slice 4a of the channels design).  The arms are
+// checked for the rules of the design (T071 a channel's `closed()` arm, T072 a send arm sends a variable, T073
+// timers and `else`), then the `select` is checked as a polling loop this module builds from the arms' own nodes:
+//
+//     {
+//         var <round>: u32 = 0
+//         let <deadline> = d.select_deadline()           // `after(d)`; `at(t)` keeps `t`
+//         loop {                                         // LOOP_SELECT
+//             match rx.select_recv(&mut <round>) {       // the first channel waits between rounds
+//                 Ok(PAT) => break { body },             // BREAK_SELECT: `body` sees the loops around the select
+//                 Err(.Closed) => break { closed body }, // BREAK_SELECT_CLOSED
+//                 Err(_) => {},
+//             }
+//             match tx.try_send(v) {
+//                 Ok(_) => break { body },
+//                 Err((.Closed, <back>)) => { v = <back>; break { closed body } },
+//                 Err((_, <back>)) => { v = <back> },    // the hand-back: `v` is owned again
+//             }
+//             if <deadline>.select_due() { break { timer body } }
+//         }
+//     }
+//
+// The runtime is the interim polling one (`Receiver.select_recv`, `Sender.select_send` in std.sync): slice 3's
+// waiters (`Selectable`, `Waiter`) replace the loop's attempts without changing what is checked here.
+
+import ast
+import ast.Kind
+import ast.NodeId
+import ast.Range
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import hir.ExprId as HId
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.expr
+import sema.fnbody
+import sema.state
+import sema.state.Checker
+import sema.vectors
+import std.collections.List
+
+/// The hidden locals of the lowered loop: spelled with a space, so no user name can meet them.
+const ROUND = "select round"
+const DEADLINE = "select deadline"
+const BACK = "select back"
+
+/// One channel of a `select`: the arms on it, by their index in the `select`'s arm list.
+const Channel = struct {
+    /// The channel expression's text without blanks (`rx`, `self.inbox`): arms on the same text share a channel.
+    key: Text,
+    /// The `rx.recv()` / `tx.send(v)` arm.
+    op: ?u32,
+    /// The `ch.closed()` arm.
+    closed: ?u32,
+}
+
+/// An arm as checked here.
+const Arm = struct {
+    node: NodeId,
+    op: u8,
+    head: ?NodeId,
+    pattern: ?NodeId,
+    body: NodeId,
+    span: Span,
+    /// The channel expression (`rx` of `rx.recv()`), the send arm's value, the timer's argument.
+    chan: ?NodeId,
+    arg: ?NodeId,
+}
+
+/// A send arm's variable whose value comes back by shadowing (`let v`): `<hidden> = v` before the loop, and every
+/// other arm's body starts with `let v = <hidden>`.
+const Shadow = struct {
+    name: ast.Sym,
+    hidden: ast.Sym,
+    span: Span,
+}
+
+/// `select { arms }`: the rules, then the polling loop.
+pub fn check_select(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    s: ast.Select,
+    expected: ?TypeId,
+) Abort!HId {
+    let sp = expr.node_span(ck, e)
+    var arms = List(Arm).init(ck.alloc)
+    defer arms.deinit()
+    for id in ck.ast.list(s.arms) {
+        let n = ck.ast.get(id) ?? return Err(Abort.Internal)
+        let Kind.SelectArm(a) = n.kind else { return Err(Abort.Internal) }
+        arms.push(arm_of(ck, id, n.span, a))?
+    }
+    var chans = List(Channel).init(ck.alloc)
+    defer chans.deinit()
+    let ok = check_arms(ck, sp, arms.as_slice(), &mut chans)?
+    if not ok { return expr.err_expr(ck, sp) }
+    let lowered = lower(ck, bc, sp, arms.as_slice(), chans.as_slice())?
+    expr.check_expr(ck, bc, lowered, expected)
+}
+
+fn arm_of(ck: &Checker, id: NodeId, span: Span, a: ast.SelectArm) Arm {
+    var arm = Arm {
+        node: id,
+        op: a.op,
+        head: a.head,
+        pattern: a.pattern,
+        body: a.body,
+        span: span,
+        chan: None,
+        arg: None,
+    }
+    let h = a.head ?? return arm
+    let n = ck.ast.get(h) ?? return arm
+    let Kind.Call(c) = n.kind else { return arm }
+    let args = ck.ast.list(c.args)
+    if args.len > 0 { arm.arg = Some(args[0]) }
+    if (ck.ast.get(c.callee) ?? return arm).kind is Kind.Field(f) { arm.chan = Some(f.base) }
+    arm
+}
+
+fn is_channel_op(op: u8) bool { op == ast.SEL_RECV or op == ast.SEL_SEND or op == ast.SEL_CLOSED }
+
+fn is_timer(op: u8) bool { op == ast.SEL_AFTER or op == ast.SEL_AT }
+
+/// Arm `i` of `arms` (an index this module recorded).
+fn arm_at(arms: []Arm, i: ?u32) Abort!Arm {
+    let k = i ?? return Err(Abort.Internal)
+    match arms.get(k as usize) {
+        Some(a) => Ok(*a),
+        None => Err(Abort.Internal),
+    }
+}
+
+/// The source text of `n` without blanks: the key that pairs `rx.recv()` with `rx.closed()`.
+fn key_of(ck: &mut Checker, n: NodeId) Abort!Text {
+    let sp = expr.node_span(ck, n)
+    var key = List(u8).init(ck.alloc)
+    defer key.deinit()
+    for c in ck.ds.file_text(sp.file).slice(sp.start as usize, sp.end as usize) ?? "" {
+        if c != (' ' as u8) and c != 10 and c != 9 and c != 13 { key.push(c)? }
+    }
+    state.txt(ck, key.as_slice())
+}
+
+/// Says the diagnostics text `t` (copied first: the buffer `say` appends to may move the text it would read).
+fn say_text(ck: &mut Checker, t: Text) Abort!void {
+    var copy = List(u8).init(ck.alloc)
+    defer copy.deinit()
+    copy.extend_from_slice(ck.ds.get_text(t))?
+    state.say(ck, copy.as_slice())
+}
+
+/// T071, T072, T073; `chans` gets the channels in the order their first arm is written.  False when one was
+/// reported (the loop is not built then: its errors would repeat these).
+fn check_arms(ck: &mut Checker, sp: Span, arms: []Arm, chans: &mut List(Channel)) Abort!bool {
+    var ok = true
+    var timer: ?u32 = None
+    var else_: ?u32 = None
+    var i: u32 = 0
+    for a in arms {
+        if is_channel_op(a.op) {
+            let chan = a.chan ?? return Err(Abort.Internal)
+            let key = key_of(ck, chan)?
+            var found: ?usize = None
+            var k: usize = 0
+            while k < chans.len() {
+                if ck.ds.get_text(chans.get(k)?.key) == ck.ds.get_text(key) { found = Some(k) }
+                k += 1
+            }
+            let ci = match found {
+                Some(x) => x,
+                None => {
+                    chans.push(Channel { key: key, op: None, closed: None })?
+                    chans.len() -% 1
+                },
+            }
+            let ch = chans.get_mut(ci) ?? return Err(Abort.Internal)
+            let slot = if a.op == ast.SEL_CLOSED { ch.closed } else { ch.op }
+            if slot is Some(first) {
+                let first_arm = arm_at(arms, Some(first))?
+                second_arm(ck, a, first_arm)?
+                ok = false
+            } else if a.op == ast.SEL_CLOSED {
+                ch.closed = Some(i)
+            } else {
+                ch.op = Some(i)
+            }
+            if a.op == ast.SEL_SEND and not send_value_ok(ck, a)? { ok = false }
+        } else if is_timer(a.op) {
+            if timer is Some(t) {
+                rule_error(
+                    ck,
+                    a.span,
+                    "a `select` has at most one timer arm",
+                    "a second timer",
+                    "keep the earlier deadline: one `after(d)` or `at(t)` arm",
+                    Some(arm_at(arms, Some(t))?.span),
+                )?
+                ok = false
+            } else {
+                timer = Some(i)
+            }
+        } else {
+            if else_ is Some(_) {
+                rule_error(
+                    ck,
+                    a.span,
+                    "a `select` has at most one `else` arm",
+                    "a second `else`",
+                    "merge the two bodies into one `else` arm",
+                    None,
+                )?
+                ok = false
+            } else {
+                else_ = Some(i)
+            }
+        }
+        i +%= 1
+    }
+    if else_ is Some(ei) and timer is Some(ti) {
+        let other = arm_at(arms, Some(ti))?.span
+        rule_error(
+            ck,
+            arm_at(arms, Some(ei))?.span,
+            "`else` never waits, so the timer arm could never be chosen",
+            "`else` runs at once when nothing is ready",
+            "remove the timer arm, or remove `else` to wait until the timer fires",
+            Some(other),
+        )?
+        ok = false
+    }
+    if chans.len() == 0 {
+        rule_error(
+            ck,
+            sp,
+            "a `select` waits on at least one channel",
+            "no `recv`, `send` or `closed` arm",
+            "to wait for a time alone, use `clock.sleep(d)`; to run code now, drop the `select`",
+            None,
+        )?
+        ok = false
+    }
+    for ch in chans.as_slice() {
+        if not missing_closed(ck, arms, &ch)? { ok = false }
+    }
+    Ok(ok)
+}
+
+/// T071 for a channel with an operation but no `closed()` arm, or the reverse.
+fn missing_closed(ck: &mut Checker, arms: []Arm, ch: &Channel) Abort!bool {
+    match (ch.op, ch.closed) {
+        (Some(o), None) => {
+            let a = arm_at(arms, Some(o))?
+            let sending = a.op == ast.SEL_SEND
+            let mk = vectors.buf_mark(ck)
+            state.say(
+                ck,
+                if sending { "this `select` sends on `" } else { "this `select` receives from `" },
+            )?
+            say_text(ck, ch.key)?
+            state.say(ck, "` but has no `")?
+            say_text(ck, ch.key)?
+            state.say(ck, ".closed()` arm")?
+            let msg = vectors.buf_take_from(ck, mk)
+            let label = state.txt(ck, "no `closed()` arm for this channel")?
+            let mk2 = vectors.buf_mark(ck)
+            state.say(ck, "once `")?
+            say_text(ck, ch.key)?
+            if sending {
+                state.say(
+                    ck,
+                    "`'s receiver is closed this send arm can never be chosen; the value is still yours in a `closed()` arm",
+                )?
+            } else {
+                state.say(
+                    ck,
+                    "` is sealed and empty its receive arm can never be chosen: the end of the stream is a decision to write down",
+                )?
+            }
+            let note = vectors.buf_take_from(ck, mk2)
+            let mk3 = vectors.buf_mark(ck)
+            state.say(ck, "add `")?
+            say_text(ck, ch.key)?
+            state.say(ck, ".closed() => break,` (or a body that stops waiting on it)")?
+            let help = vectors.buf_take_from(ck, mk3)
+            let notes = [note]
+            expr.error(
+                ck,
+                "T071",
+                msg,
+                Some(head_span(ck, a)),
+                label,
+                &expr.NO_LABELS,
+                notes[..],
+                Some(help),
+            )?
+            Ok(false)
+        },
+        (None, Some(c)) => {
+            let a = arm_at(arms, Some(c))?
+            let mk = vectors.buf_mark(ck)
+            state.say(ck, "`")?
+            say_text(ck, ch.key)?
+            state.say(ck, ".closed()` has no receive or send arm on `")?
+            say_text(ck, ch.key)?
+            state.say(ck, "` in this `select`")?
+            let msg = vectors.buf_take_from(ck, mk)
+            let label = state.txt(ck, "nothing waits on this channel")?
+            let mk2 = vectors.buf_mark(ck)
+            state.say(ck, "a `closed()` arm ends a channel's operation: add `let v = ")?
+            say_text(ck, ch.key)?
+            state.say(ck, ".recv() => ..` (or a send arm), or remove this arm")?
+            let help = vectors.buf_take_from(ck, mk2)
+            expr.error(
+                ck,
+                "T071",
+                msg,
+                Some(head_span(ck, a)),
+                label,
+                &expr.NO_LABELS,
+                &expr.NO_NOTES,
+                Some(help),
+            )?
+            Ok(false)
+        },
+        _ => Ok(true),
+    }
+}
+
+/// T071: a second receive, send or `closed()` arm on one channel.
+fn second_arm(ck: &mut Checker, a: Arm, first: Arm) Abort!void {
+    let what = if a.op == ast.SEL_CLOSED {
+        "`closed()`"
+    } else if a.op == ast.SEL_SEND {
+        "send"
+    } else {
+        "receive"
+    }
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "a second ")?
+    state.say(ck, what)?
+    state.say(ck, " arm on the same channel")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let label = state.txt(ck, "the channel already has this arm")?
+    let help = state.txt(
+        ck,
+        "one arm per operation and channel: merge the bodies, matching on the value inside the arm",
+    )?
+    let first_label = state.txt(ck, "the first one")?
+    let labels = [diagnostics.Label { span: head_span(ck, first), message: first_label }]
+    expr.error(
+        ck,
+        "T071",
+        msg,
+        Some(head_span(ck, a)),
+        label,
+        labels[..],
+        &expr.NO_NOTES,
+        Some(help),
+    )
+}
+
+/// T072: a send arm sends a local variable (a name), so the value can be handed back to it.
+fn send_value_ok(ck: &mut Checker, a: Arm) Abort!bool {
+    let v = a.arg ?? return Err(Abort.Internal)
+    if (ck.ast.get(v) ?? return Err(Abort.Internal)).kind is Kind.Name(_) { return Ok(true) }
+    let msg = state.txt(
+        ck,
+        "a send arm sends a variable, so the value can come back when another arm is chosen",
+    )?
+    let label = state.txt(ck, "not a local variable")?
+    let help = state.txt(
+        ck,
+        "bind it first: `let v = make()` before the `select`, then `tx.send(v) => ..`",
+    )?
+    expr.error(
+        ck,
+        "T072",
+        msg,
+        Some(expr.node_span(ck, v)),
+        label,
+        &expr.NO_LABELS,
+        &expr.NO_NOTES,
+        Some(help),
+    )?
+    Ok(false)
+}
+
+/// T073 with `msg`, `label` at `sp`, `help`, and "here" at `other`.
+fn rule_error(
+    ck: &mut Checker,
+    sp: Span,
+    msg_: []u8,
+    label_: []u8,
+    help_: []u8,
+    other: ?Span,
+) Abort!void {
+    let msg = state.txt(ck, msg_)?
+    let label = state.txt(ck, label_)?
+    let help = state.txt(ck, help_)?
+    match other {
+        Some(o) => {
+            let here = state.txt(ck, "the other arm")?
+            let labels = [diagnostics.Label { span: o, message: here }]
+            expr.error(ck, "T073", msg, Some(sp), label, labels[..], &expr.NO_NOTES, Some(help))
+        },
+        None => expr.error(
+            ck,
+            "T073",
+            msg,
+            Some(sp),
+            label,
+            &expr.NO_LABELS,
+            &expr.NO_NOTES,
+            Some(help),
+        ),
+    }
+}
+
+/// The span of an arm's operation (`rx.closed()`), or the arm's for `else`.
+fn head_span(ck: &Checker, a: Arm) Span {
+    match a.head {
+        Some(h) => expr.node_span(ck, h),
+        None => a.span,
+    }
+}
+
+// -- the polling loop ----------------------------------------------------------------------------------------------
+
+/// The lowered `select` (see the module comment).
+fn lower(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    arms: []Arm,
+    chans: []Channel,
+) Abort!NodeId {
+    var shadows = List(Shadow).init(ck.alloc)
+    defer shadows.deinit()
+    var prelude = List(NodeId).init(ck.alloc)
+    defer prelude.deinit()
+    var stmts = List(NodeId).init(ck.alloc)
+    defer stmts.deinit()
+    let round = ck.ast.intern(ROUND)?
+    let u32_ty = name(ck, sp, "u32")?
+    let zero = int_lit(ck, sp, "0")?
+    prelude.push(ck.ast.add(sp, Kind.Var(ast.Var {
+            name: round,
+            name_span: sp,
+            ty: Some(u32_ty),
+            value: zero,
+            hygiene: 0
+        }))?)?
+    // A `let` variable sent by an arm comes back by shadowing (it cannot be assigned).
+    for a in arms {
+        if a.op != ast.SEL_SEND { continue }
+        let v = a.arg ?? return Err(Abort.Internal)
+        let Kind.Name(n) = (ck.ast.get(v) ?? return Err(Abort.Internal)).kind else { continue }
+        if is_var(ck, bc, n) { continue }
+        if has_shadow(shadows.as_slice(), n.ident) { continue }  // one value sent by two arms moves once
+        var spelled = List(u8).init(ck.alloc)
+        defer spelled.deinit()
+        spelled.extend_from_slice("select sent ")?
+        spelled.extend_from_slice(ck.ast.name(n.ident))?
+        let hidden = ck.ast.intern(spelled.as_slice())?
+        let vsp = expr.node_span(ck, v)
+        prelude.push(ck.ast.add(vsp, Kind.Var(ast.Var {
+                name: hidden,
+                name_span: vsp,
+                ty: None,
+                value: v,
+                hygiene: 0
+            }))?)?
+        shadows.push(Shadow { name: n.ident, hidden: hidden, span: vsp })?
+    }
+    var timer: ?Arm = None
+    var else_: ?Arm = None
+    for a in arms {
+        if is_timer(a.op) { timer = Some(a) }
+        if a.op == ast.SEL_ELSE { else_ = Some(a) }
+    }
+    if timer is Some(t) {
+        let arg = t.arg ?? return Err(Abort.Internal)
+        let tsp = head_span(ck, t)
+        let at = if t.op == ast.SEL_AFTER {
+            method_call(ck, tsp, arg, "select_deadline", &[])?
+        } else {
+            arg
+        }
+        let deadline = ck.ast.intern(DEADLINE)?
+        let pat = ck.ast.add(tsp, Kind.BindPat(ast.BindPat {
+            name: deadline,
+            hygiene: 0,
+            mutable: false
+        }))?
+        prelude.push(ck.ast.add(tsp, Kind.Let(ast.Let {
+                pattern: pat,
+                ty: None,
+                value: at,
+                else_: None,
+                else_bind: None,
+                lowered: None,
+            }))?)?
+    }
+    var first = true
+    for ch in chans {
+        let op = arm_at(arms, ch.op)?
+        let closed = arm_at(arms, ch.closed)?
+        let attempt = if op.op == ast.SEL_RECV {
+            recv_attempt(ck, sp, op, closed, first, shadows.as_slice())?
+        } else {
+            send_attempt(ck, bc, sp, op, closed, first, shadows.as_slice())?
+        }
+        stmts.push(stmt(ck, attempt)?)?
+        first = false
+    }
+    if else_ is Some(a) {
+        stmts.push(stmt(ck, exit(ck, a, ast.BREAK_SELECT, shadows.as_slice())?)?)?
+    }
+    if timer is Some(t) {
+        let tsp = head_span(ck, t)
+        let d = name(ck, tsp, DEADLINE)?
+        let due = method_call(ck, tsp, d, "select_due", &[])?
+        let brk = exit(ck, t, ast.BREAK_SELECT, shadows.as_slice())?
+        let then = block(ck, tsp, &[], Some(brk))?
+        let ifn = ck.ast.add(tsp, Kind.If(ast.If {
+            cond: due,
+            then: then,
+            else_: None,
+            is_comptime: false,
+            lowered: None
+        }))?
+        stmts.push(stmt(ck, ifn)?)?
+    }
+    let body = block(ck, sp, stmts.as_slice(), None)?
+    let lp = ck.ast.add(sp, Kind.Loop(ast.Loop { body: body, origin: ast.LOOP_SELECT }))?
+    block(ck, sp, prelude.as_slice(), Some(lp))
+}
+
+/// Whether the name `n` is a `var` local (a send arm's value then comes back by assignment).
+fn is_var(ck: &Checker, bc: &BodyChecker, n: ast.Name) bool {
+    let l = fnbody.local_named(ck, bc, ck.ast.name(n.ident), n.hygiene) ?? return false
+    match ck.hir.local(l) {
+        Some(x) => x.mutable,
+        None => false,
+    }
+}
+
+/// Whether `name` already has its hidden variable.
+fn has_shadow(shadows: []Shadow, name: ast.Sym) bool {
+    for s in shadows {
+        if s.name.eq(name) { return true }
+    }
+    false
+}
+
+/// `match ch.select_recv(&mut <round>) { Ok(PAT) => .., Err(.Closed) => .., Err(_) => {} }` (`try_recv()` after
+/// the first channel).
+fn recv_attempt(
+    ck: &mut Checker,
+    sp: Span,
+    op: Arm,
+    closed: Arm,
+    first: bool,
+    shadows: []Shadow,
+) Abort!NodeId {
+    let hsp = head_span(ck, op)
+    let chan = op.chan ?? return Err(Abort.Internal)
+    let call = if first {
+        let r = round_ref(ck, hsp)?
+        method_call(ck, hsp, chan, "select_recv", &[r])?
+    } else {
+        method_call(ck, hsp, chan, "try_recv", &[])?
+    }
+    let got = op.pattern ?? ck.ast.add(hsp, Kind.WildPat)?
+    let ok_pat = enum_pat(ck, hsp, "Ok", Some(got))?
+    let ok_arm = arm(ck, hsp, ok_pat, exit(ck, op, ast.BREAK_SELECT, shadows)?)?
+    let csp = head_span(ck, closed)
+    let closed_v = dot_pat(ck, csp, "Closed")?
+    let closed_pat = enum_pat(ck, csp, "Err", Some(closed_v))?
+    let closed_arm = arm(ck, csp, closed_pat, exit(ck, closed, ast.BREAK_SELECT_CLOSED, shadows)?)?
+    let wild = ck.ast.add(hsp, Kind.WildPat)?
+    let empty_pat = enum_pat(ck, hsp, "Err", Some(wild))?
+    let empty = block(ck, hsp, &[], None)?
+    let empty_arm = arm(ck, hsp, empty_pat, empty)?
+    let arms = list(ck, &[ok_arm, closed_arm, empty_arm])?
+    ck.ast.add(hsp, Kind.Match(ast.Match { scrutinee: call, arms: arms, origin: 0 }))
+}
+
+/// `match ch.select_send(v, &mut <round>) { Ok(_) => .., Err((.Closed, <back>)) => { v = <back>; .. },
+/// Err((_, <back>)) => { v = <back> } }` (`try_send(v)` after the first channel; a `let v` is sent and handed back
+/// through its hidden `var`).
+fn send_attempt(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    op: Arm,
+    closed: Arm,
+    first: bool,
+    shadows: []Shadow,
+) Abort!NodeId {
+    let hsp = head_span(ck, op)
+    let chan = op.chan ?? return Err(Abort.Internal)
+    let v = op.arg ?? return Err(Abort.Internal)
+    let Kind.Name(n) = (ck.ast.get(v) ?? return Err(Abort.Internal)).kind else {
+        return Err(Abort.Internal)
+    }
+    // The variable the value lives in between rounds: the user's `var`, or the hidden one of a `let`.
+    var holder = n.ident
+    var sent = v
+    for s in shadows {
+        if s.name.eq(n.ident) {
+            holder = s.hidden
+            sent = name_sym(ck, expr.node_span(ck, v), holder)?
+        }
+    }
+    let vsp = expr.node_span(ck, v)
+    let call = if first {
+        let r = round_ref(ck, hsp)?
+        method_call(ck, hsp, chan, "select_send", &[sent, r])?
+    } else {
+        method_call(ck, hsp, chan, "try_send", &[sent])?
+    }
+    let wild = ck.ast.add(hsp, Kind.WildPat)?
+    let ok_pat = enum_pat(ck, hsp, "Ok", Some(wild))?
+    let ok_arm = arm(ck, hsp, ok_pat, exit_without(ck, op, ast.BREAK_SELECT, shadows, n.ident)?)?
+    let back = ck.ast.intern(BACK)?
+    let csp = head_span(ck, closed)
+    let closed_v = dot_pat(ck, csp, "Closed")?
+    let closed_pat = err_back(ck, csp, closed_v, back)?
+    let give_back = hand_back(ck, vsp, holder, back)?
+    let closed_exit = exit(ck, closed, ast.BREAK_SELECT_CLOSED, shadows)?
+    let closed_body = block(ck, csp, &[give_back], Some(closed_exit))?
+    let closed_arm = arm(ck, csp, closed_pat, closed_body)?
+    let wild2 = ck.ast.add(hsp, Kind.WildPat)?
+    let full_pat = err_back(ck, hsp, wild2, back)?
+    let give_back2 = hand_back(ck, vsp, holder, back)?
+    let full_body = block(ck, hsp, &[give_back2], None)?
+    let full_arm = arm(ck, hsp, full_pat, full_body)?
+    let arms = list(ck, &[ok_arm, closed_arm, full_arm])?
+    ck.ast.add(hsp, Kind.Match(ast.Match { scrutinee: call, arms: arms, origin: 0 }))
+}
+
+/// `Err((p, <back>))`.
+fn err_back(ck: &mut Checker, sp: Span, p: NodeId, back: ast.Sym) Abort!NodeId {
+    let b = ck.ast.add(sp, Kind.BindPat(ast.BindPat { name: back, hygiene: 0, mutable: false }))?
+    let elems = list(ck, &[p, b])?
+    let tup = ck.ast.add(sp, Kind.TuplePat(ast.TuplePat { elems: elems }))?
+    enum_pat(ck, sp, "Err", Some(tup))
+}
+
+/// `holder = <back>;`
+fn hand_back(ck: &mut Checker, sp: Span, holder: ast.Sym, back: ast.Sym) Abort!NodeId {
+    let target = name_sym(ck, sp, holder)?
+    let value = name_sym(ck, sp, back)?
+    let op = ast.assign_op("=") ?? return Err(Abort.Internal)
+    ck.ast.add(sp, Kind.Assign(ast.Assign { target: target, op: op, value: value, op_span: None }))
+}
+
+/// The exit of arm `a`: `break { let v = <hidden> ..; body }` with origin `origin`, spanned at the arm's operation.
+fn exit(ck: &mut Checker, a: Arm, origin: u8, shadows: []Shadow) Abort!NodeId {
+    exit_without(ck, a, origin, shadows, ast.Sym { i: 0xFFFFFFFF })
+}
+
+/// As `exit`, without the shadow of `sent` (the variable this arm's send moved).
+fn exit_without(
+    ck: &mut Checker,
+    a: Arm,
+    origin: u8,
+    shadows: []Shadow,
+    sent: ast.Sym,
+) Abort!NodeId {
+    let sp = head_span(ck, a)
+    var value = a.body
+    var lets = List(NodeId).init(ck.alloc)
+    defer lets.deinit()
+    for s in shadows {
+        if s.name.eq(sent) { continue }
+        let pat = ck.ast.add(s.span, Kind.BindPat(ast.BindPat {
+            name: s.name,
+            hygiene: 0,
+            mutable: false
+        }))?
+        let v = name_sym(ck, s.span, s.hidden)?
+        lets.push(ck.ast.add(s.span, Kind.Let(ast.Let {
+                pattern: pat,
+                ty: None,
+                value: v,
+                else_: None,
+                else_bind: None,
+                lowered: None,
+            }))?)?
+    }
+    if lets.len() > 0 {
+        let bsp = expr.node_span(ck, a.body)
+        value = block(ck, bsp, lets.as_slice(), Some(a.body))?
+    }
+    ck.ast.add(sp, Kind.Break(ast.Break { value: Some(value), origin: origin }))
+}
+
+// -- node builders -------------------------------------------------------------------------------------------------
+
+fn name(ck: &mut Checker, sp: Span, s: []u8) Abort!NodeId {
+    let sym = ck.ast.intern(s)?
+    name_sym(ck, sp, sym)
+}
+
+fn name_sym(ck: &mut Checker, sp: Span, sym: ast.Sym) Abort!NodeId {
+    ck.ast.add(sp, Kind.Name(ast.Name { ident: sym, hygiene: 0 }))
+}
+
+fn int_lit(ck: &mut Checker, sp: Span, digits: []u8) Abort!NodeId {
+    let d = ck.ast.add_text(digits)?
+    ck.ast.add(sp, Kind.IntLit(ast.IntLit { value: ast.IntValue { digits: d }, suffix: None }))
+}
+
+/// `&mut <round>`.
+fn round_ref(ck: &mut Checker, sp: Span) Abort!NodeId {
+    let r = name(ck, sp, ROUND)?
+    ck.ast.add(sp, Kind.Unary(ast.Unary { op: ast.Op.RefMut, operand: r }))
+}
+
+/// `base.method(args)`.
+fn method_call(
+    ck: &mut Checker,
+    sp: Span,
+    base: NodeId,
+    method: []u8,
+    args: []NodeId,
+) Abort!NodeId {
+    let m = ck.ast.intern(method)?
+    let callee = ck.ast.add(sp, Kind.Field(ast.Field {
+        base: base,
+        name: m,
+        name_span: sp,
+        line_start: false
+    }))?
+    let r = list(ck, args)?
+    ck.ast.add(sp, Kind.Call(ast.Call {
+        callee: callee,
+        args: r,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))
+}
+
+/// `Ok(sub)` / `Err(sub)`.
+fn enum_pat(ck: &mut Checker, sp: Span, ctor: []u8, sub: ?NodeId) Abort!NodeId {
+    let path = name(ck, sp, ctor)?
+    ck.ast.add(sp, Kind.EnumPat(ast.EnumPat { path: path, sub: sub }))
+}
+
+/// `.Variant`.
+fn dot_pat(ck: &mut Checker, sp: Span, variant: []u8) Abort!NodeId {
+    let v = ck.ast.intern(variant)?
+    let path = ck.ast.add(sp, Kind.DotName(ast.DotName { ident: Some(v) }))?
+    ck.ast.add(sp, Kind.EnumPat(ast.EnumPat { path: path, sub: None }))
+}
+
+fn arm(ck: &mut Checker, sp: Span, pattern: NodeId, body: NodeId) Abort!NodeId {
+    ck.ast.add(sp, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))
+}
+
+fn stmt(ck: &mut Checker, e: NodeId) Abort!NodeId {
+    let sp = expr.node_span(ck, e)
+    ck.ast.add(sp, Kind.ExprStmt(ast.ExprStmt { expr: e }))
+}
+
+fn block(ck: &mut Checker, sp: Span, stmts: []NodeId, tail: ?NodeId) Abort!NodeId {
+    let r = list(ck, stmts)?
+    ck.ast.add(sp, Kind.Block(ast.Block {
+        stmts: r,
+        tail: tail,
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+fn list(ck: &mut Checker, ids: []NodeId) Abort!Range {
+    let mark = ck.ast.begin()
+    for id in ids { ck.ast.push_id(id)? }
+    ck.ast.finish(mark)
+}

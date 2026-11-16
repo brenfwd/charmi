@@ -4585,6 +4585,7 @@ fn is_block_like(p: &Parser, e: ExprId) bool {
         Kind.Block(_) => true,
         Kind.If(_) => true,
         Kind.Match(_) => true,
+        Kind.Select(_) => true,
         Kind.While(_) => true,
         Kind.For(_) => true,
         Kind.Loop(_) => true,
@@ -4902,6 +4903,7 @@ fn parse_primary(p: &mut Parser, no_struct: bool) PErr!ExprId {
                 }
                 return node_from(p, start, Kind.Measure(ast.Measure { body: body }))
             }
+            if not no_struct and select_follows(p, &t, &n1) { return parse_select(p) }
             _ = advance(p)?
             return name_node(p, &t)
         },
@@ -4976,11 +4978,11 @@ fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
             if has_is_conjunct(p, cond) {
                 // `while c and e is P { B }` is `loop { <c and e is P: B, else break> }` (D-1630).
                 let sp = span_from(p, start)
-                let brk = node(p, sp, Kind.Break(ast.Break { value: None }))?
+                let brk = node(p, sp, Kind.Break(ast.Break { value: None, origin: ast.BREAK_PLAIN }))?
                 let fail = mk_tail_block(p, brk)?
                 if lower_cond(p, cond, body, fail, sp)? is Some(inner) {
                     let lbody = mk_tail_block(p, inner)?
-                    lowered = Some(node(p, sp, Kind.Loop(ast.Loop { body: lbody }))?)
+                    lowered = Some(node(p, sp, Kind.Loop(ast.Loop { body: lbody, origin: ast.LOOP_PLAIN }))?)
                 }
             }
             return node_from(p, start, Kind.While(ast.While {
@@ -4993,12 +4995,12 @@ fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
         "loop" => {
             _ = advance(p)?
             let body = parse_block(p, false, false, None)?
-            return node_from(p, start, Kind.Loop(ast.Loop { body: body }))
+            return node_from(p, start, Kind.Loop(ast.Loop { body: body, origin: ast.LOOP_PLAIN }))
         },
         "break" => {
             _ = advance(p)?
             let value = parse_value_opt(p, no_struct)?
-            return node_from(p, start, Kind.Break(ast.Break { value: value }))
+            return node_from(p, start, Kind.Break(ast.Break { value: value, origin: ast.BREAK_PLAIN }))
         },
         "continue" => {
             _ = advance(p)?
@@ -5524,6 +5526,117 @@ fn parse_arm(p: &mut Parser, types: bool) PErr!(NodeId, ExprId) {
     let body = parse_expr(p, 0, false)?
     let arm = node_from(p, arm_start, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))?
     Ok((arm, body))
+}
+
+/// Whether `t` (followed by `n1`) starts a `select` statement: `select {` or `select biased {` (`select` is a
+/// contextual keyword, so `fiber.select(..)` and a function named `select` keep working; D select-syntax-a).
+fn select_follows(p: &Parser, t: &Token, n1: &Token) bool {
+    if not ident_is(p, t, "select") { return false }
+    if tok_is(p, n1, "{") { return true }
+    ident_is(p, n1, "biased") and tok_is(p, &peek(p, 2), "{")
+}
+
+/// `select { arms }` / `select biased { arms }`: arms separated as `match` arms are.
+fn parse_select(p: &mut Parser) PErr!ExprId {
+    let start = advance(p)?.span.start  // select
+    let biased = ident_is(p, &cur(p), "biased")
+    if biased { _ = advance(p)? }
+    let head = p.entry_head
+    let open_i = p.pos
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let mark = begin(p)
+    while not at(p, "}") and not at_eof(p) and not at_resync(p) {
+        let pt = point(p)
+        mark_entry(p)
+        match parse_select_arm(p) {
+            Ok(arm) => {
+                push(p, arm.0)?
+                var pt2 = pt
+                pt2.list = begin(p)
+                if arm_separator(p, arm.1) is Err(e) {
+                    caught(p, pt2, e, Mode.Arm)?
+                }
+            },
+            Err(e) => caught(p, pt, e, Mode.Arm)?,
+        }
+    }
+    _ = close_body(p, open_i, head)?
+    let arms = finish(p, mark)?
+    p.nl_sensitive = saved
+    node_from(p, start, Kind.Select(ast.Select { arms: arms, biased: biased }))
+}
+
+/// One `select` arm: `[let PAT =] OPERATION => body` or `else => body`.
+fn parse_select_arm(p: &mut Parser) PErr!(NodeId, ExprId) {
+    let arm_start = start_offset(p)
+    var pattern: ?NodeId = None
+    var head: ?ExprId = None
+    var op = ast.SEL_ELSE
+    if at(p, "else") {
+        _ = advance(p)?
+    } else {
+        let let_tok = cur(p)
+        if at(p, "let") {
+            _ = advance(p)?
+            pattern = Some(parse_pattern(p)?)
+            _ = expect(p, "=")?
+        }
+        let h = parse_expr(p, 0, true)?
+        head = Some(h)
+        op = select_op(p, h)
+        if op == ast.SEL_ELSE { select_arm_error(p, h)? }
+        if pattern.is_some() and op != ast.SEL_RECV {
+            clear(p)
+            m(p, "only a receive arm binds a value")?
+            lab(p, "this operation gives no value to bind")?
+            hlp(p, "remove `let .. =`, or receive with `let v = rx.recv() => ..`")?
+            report(p, "S012", let_tok.span)?
+        }
+    }
+    _ = expect(p, "=>")?
+    let body = parse_expr(p, 0, false)?
+    let arm = node_from(p, arm_start, Kind.SelectArm(ast.SelectArm {
+        op: op,
+        head: head,
+        pattern: pattern,
+        body: body
+    }))?
+    Ok((arm, body))
+}
+
+/// The `SelectArm.op` of the operation `h` (`SEL_ELSE` when it is none of the arm forms).
+fn select_op(p: &Parser, h: ExprId) u8 {
+    let Kind.Call(c) = kind_of(p, h) else { return ast.SEL_ELSE }
+    let nargs = c.args.len
+    match kind_of(p, c.callee) {
+        Kind.Field(f) => {
+            let name = p.ast.name(f.name)
+            if name == "recv" and nargs == 0 { return ast.SEL_RECV }
+            if name == "send" and nargs == 1 { return ast.SEL_SEND }
+            if name == "closed" and nargs == 0 { return ast.SEL_CLOSED }
+        },
+        Kind.Name(n) => {
+            let name = p.ast.name(n.ident)
+            if name == "after" and nargs == 1 { return ast.SEL_AFTER }
+            if name == "at" and nargs == 1 { return ast.SEL_AT }
+        },
+        _ => {},
+    }
+    ast.SEL_ELSE
+}
+
+/// S012: an arm whose operation is none of the forms a `select` waits on.
+fn select_arm_error(p: &mut Parser, h: ExprId) PErr!void {
+    clear(p)
+    m(p, "a `select` arm waits on a channel operation or a timer")?
+    lab(p, "not a `select` operation")?
+    hlp(
+        p,
+        "write `let v = rx.recv()`, `tx.send(v)`, `ch.closed()`, `after(duration)`, `at(instant)` or `else`; to test a condition, put a `match` or `if` in an arm's body",
+    )?
+    report(p, "S012", span_of(p, h))
 }
 
 /// A type match's arm head (D-3011): `_`, or types separated by `|`, each a `LitPat` holding the type expression.
