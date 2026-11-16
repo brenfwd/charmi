@@ -90,12 +90,14 @@ CHARMI_STATIC= timeout "$(scaled 3000)" uv run python -m unittest \
     tests.unit.test_static_pie.RealPieTests \
     tests.unit.test_c_malloc.RealCMallocTests \
     tests.unit.test_phase7h.StaticTests \
-    tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers \
+    tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers || status=1
+# The whole-std builds take turns with the std stages' (tools/std_lock.sh: about 4.6 GB each).
+CHARMI_STATIC= timeout "$(scaled 3000)" sh tools/std_lock.sh uv run python -m unittest \
     tests.unit.test_cross.StdTests.test_std_tests_run_on_aarch64_linux_static || status=1
 echo "static: charmc test std --static (x86-64, native)"
-timeout "$(scaled 3000)" "$cc" test std --static || status=1
+timeout "$(scaled 3000)" sh tools/std_lock.sh "$cc" test std --static || status=1
 echo "static: charmc test std --static --c-malloc=charmi (x86-64, native; std.heap.cmalloc serves C)"
-timeout "$(scaled 3000)" "$cc" test std --static --c-malloc=charmi || status=1
+timeout "$(scaled 3000)" sh tools/std_lock.sh "$cc" test std --static --c-malloc=charmi || status=1
 echo "static: examples/minecraft --static (server and bots; tests/minecraft)"
 CHARMI_MC_STATIC=1 timeout "$(scaled 3000)" uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py' || status=1
 CHARMI_MC_STATIC=1 timeout "$(scaled 3000)" uv run python -m unittest discover -s tests/minecraft -p test_load.py || status=1
