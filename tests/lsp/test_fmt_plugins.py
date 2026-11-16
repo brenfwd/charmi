@@ -69,10 +69,19 @@ pub const rules = [
 CODE_SRC = "fn f(a: i32, b: i32) i32 { a }\n\nfn g(xs: List(u8)) void {\n    f(1, 2)\n    f(3)\n    xs.size()\n}\n"
 
 
-def children(pid: int) -> list[int]:
-    """The processes `pid` started (Linux)."""
-    with open(f"/proc/{pid}/task/{pid}/children", encoding="ascii") as f:
-        return sorted(int(x) for x in f.read().split())
+def programs(cache: str) -> list[int]:
+    """The running processes whose command line names the build cache `cache`: the plugins' programs (Linux)."""
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if cache.encode() in f.read():
+                    out.append(int(pid))
+        except OSError:
+            continue
+    return sorted(out)
 
 
 def plugin_diags(diags: list) -> list:
@@ -223,13 +232,13 @@ class FmtPluginsLspTest(unittest.TestCase):
         acts = {a["title"]: a for a in self.actions(c, 5, 6)}
         (edit,) = acts["Apply fmt rule `size`"]["edit"]["changes"][self.uri]
         self.assertEqual(apply(CODE_SRC, edit), CODE_SRC.replace("xs.size()", "xs.len()"))
-        program = children(c.proc.pid)
+        program = programs(self.xdg)
         self.assertEqual(len(program), 1)
         # Another text: the same program answers, no other starts.
         edited = CODE_SRC.replace("f(3)", "f(3, 2)")
         c.change(self.uri, 2, [{"text": edited}])
         self.assertEqual(summary(c.diagnostics_for(self.uri, 2)), [("two", 2, 3, 4), ("two", 2, 4, 4), ("size", 3, 5, 7)])
-        self.assertEqual(children(c.proc.pid), program)
+        self.assertEqual(programs(self.xdg), program)
 
     def test_turned_off(self) -> None:
         diags = self.open(self.server({"fmtPlugins": False}))
