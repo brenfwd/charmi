@@ -1,0 +1,179 @@
+// `defer b.deinit()  xs.push(b)?` under allocation failure (lane push-handback,
+// decisions D-241 (e), D-3371): every plain store of the collections (`List.push`,
+// `Deque.push_back`, `PriorityQueue.push`, `Map.insert`, `Map.entry`, `Set.insert`,
+// `Arena.push`) takes the element on every path and disposes of it when it cannot
+// store it, so the `defer` never runs (W011) and nothing leaks or is freed twice:
+// the Gpa's live count is back to the base after each failed store.  The `try_`
+// forms hand the element back instead (tests/run/collections_failures), and
+// `.or_dispose()?` disposes of it.  W011's note says so.
+// expect-warning: W011 at line 72
+// expect-warning: W011 at line 81
+// expect-warning: W011 at line 90
+// expect-warning: W011 at line 100
+// expect-warning: W011 at line 109
+// expect-warning: W011 at line 118
+// expect-warning: W011 at line 128
+// expect-warning: W011 at line 137
+// expect-message: W011 at line 72: the callee owns `b` on its error path too: a std store such as `push` or `insert` disposes of it when it cannot store it, and a `try_` form hands it back in the error
+// expect-output:
+// list.push: OutOfMemory, live 0
+// list.try_push.or_dispose: OutOfMemory, live 0
+// deque.push_back: OutOfMemory, live 0
+// pq.push: OutOfMemory, live 0
+// map.insert: OutOfMemory, live 0
+// map.entry: OutOfMemory, live 0
+// set.insert: OutOfMemory, live 0
+// arena.push: OutOfMemory, live 0
+// gpa: ok
+
+import std.collections.*
+import std.heap
+import std.io
+import std.mem
+import std.str
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+const Box = mem.Box(u32)
+const String = str.String
+
+// An allocator over a Gpa that refuses its `fail_at`-th call (counting from 1;
+// 0 never fails).
+const Counts = struct { calls: u32, fail_at: u32 }
+const Failing = struct {
+    counts: *mut Counts,
+    inner: &heap.Gpa,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        let n = unsafe { (*self.counts).calls } +% 1
+        unsafe { (*self.counts).calls = n }
+        if n == unsafe { (*self.counts).fail_at } { return Err(AllocError.OutOfMemory) }
+        self.inner.alloc_bytes(size, align)
+    }
+
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        unsafe { self.inner.free_bytes(p, size, align) }
+    }
+}
+
+// Makes the next allocation (the container's first growth) fail.
+fn fail_next(c: &mut Counts) void { c.fail_at = c.calls +% 1 }
+
+fn box(c: &mut Counts, a: Allocator, v: u32) AllocError!Box {
+    let b = Box.new(a, v)?
+    fail_next(c)
+    Ok(b)
+}
+
+fn list_push(c: &mut Counts, a: Allocator) AllocError!void {
+    var xs = List(Box).init(a)
+    defer xs.deinit()
+    let b = box(c, a, 1)?
+    defer b.deinit()  // <- W011
+    xs.push(b)?
+    Ok()
+}
+
+fn list_try_push(c: &mut Counts, a: Allocator) AllocError!void {
+    var xs = List(Box).init(a)
+    defer xs.deinit()
+    let b = box(c, a, 6)?
+    defer b.deinit()  // <- W011
+    xs.try_push(b).or_dispose()?
+    Ok()
+}
+
+fn deque_push_back(c: &mut Counts, a: Allocator) AllocError!void {
+    var q = Deque(Box).init(a)
+    defer q.deinit()
+    let b = box(c, a, 2)?
+    defer b.deinit()  // <- W011
+    q.push_back(b)?
+    Ok()
+}
+
+fn pq_push(c: &mut Counts, a: Allocator) AllocError!void {
+    var q = PriorityQueue(String).init(a)
+    defer q.deinit()
+    let s = String.from(a, "pq")?
+    fail_next(c)
+    defer s.deinit()  // <- W011
+    q.push(s)?
+    Ok()
+}
+
+fn map_insert(c: &mut Counts, a: Allocator) AllocError!void {
+    var m = Map(u32, Box).init(a)
+    defer m.deinit()
+    let b = box(c, a, 3)?
+    defer b.deinit()  // <- W011
+    mem.dispose(m.insert(3, b)?)
+    Ok()
+}
+
+fn map_entry(c: &mut Counts, a: Allocator) AllocError!void {
+    var m = Map(u32, Box).init(a)
+    defer m.deinit()
+    let b = box(c, a, 4)?
+    defer b.deinit()  // <- W011
+    let _ = m.entry(4, b)?
+    Ok()
+}
+
+fn set_insert(c: &mut Counts, a: Allocator) AllocError!void {
+    var s = Set(String).init(a)
+    defer s.deinit()
+    let k = String.from(a, "set")?
+    fail_next(c)
+    defer k.deinit()  // <- W011
+    let _ = s.insert(k)?
+    Ok()
+}
+
+fn arena_push(c: &mut Counts, a: Allocator) AllocError!void {
+    var ar = Arena(Box, u32).init(a)
+    defer ar.deinit()
+    let b = box(c, a, 5)?
+    defer b.deinit()  // <- W011
+    let _ = ar.push(b)?
+    Ok()
+}
+
+fn err_name(r: AllocError!void) []u8 {
+    match r {
+        Ok(_) => "stored",
+        Err(AllocError.OutOfMemory) => "OutOfMemory",
+    }
+}
+
+fn report(w: dyn io.Writer, g: &heap.Gpa, base: usize, name: []u8, r: AllocError!void) void {
+    let _ = w.print("{}: {}, live {}\n", name, err_name(r), g.stats().live_allocations -% base)
+}
+
+fn run_all(w: dyn io.Writer) i32 {
+    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    var c = Counts { calls: 0, fail_at: 0 }
+    let f = Failing { counts: &mut c as *mut Counts, inner: &gpa }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    let base = gpa.stats().live_allocations
+    report(w, &gpa, base, "list.push", list_push(&mut c, a))
+    report(w, &gpa, base, "list.try_push.or_dispose", list_try_push(&mut c, a))
+    report(w, &gpa, base, "deque.push_back", deque_push_back(&mut c, a))
+    report(w, &gpa, base, "pq.push", pq_push(&mut c, a))
+    report(w, &gpa, base, "map.insert", map_insert(&mut c, a))
+    report(w, &gpa, base, "map.entry", map_entry(&mut c, a))
+    report(w, &gpa, base, "set.insert", set_insert(&mut c, a))
+    report(w, &gpa, base, "arena.push", arena_push(&mut c, a))
+    match gpa.deinit() {
+        Ok(_) => { let _ = w.print("gpa: ok\n") },
+        Err(_) => { let _ = w.print("gpa: leaked\n") },
+    }
+    0
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var stdout = env.stdout()
+    let _ = run_all(dyn io.Writer(&mut stdout))
+    Ok()
+}

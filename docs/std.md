@@ -272,7 +272,12 @@ hint comes from the enclosing function's declared `E!T`; in a `!T` function
 `ok_or_else(fn () RegError { .BadName })`.
 
 A `try_` method (`try_push`, `try_send`, `try_insert`) hands its argument back
-with the error, as `(E, T)!R` (spec 4.7).  When the caller only wants the value
+with the error, as `(E, T)!R` (spec 4.7).  The plain form (`push`, `insert`,
+`push_back`, `Map.entry`) takes the element on every path and disposes of it
+when it cannot store it, so `xs.push(b)?` neither leaks nor needs a `defer`
+for `b` (a `defer b.deinit()` before it never runs: `W011`).  A plain form
+over a linear `T` that is not disposable is a compile error naming the `try_`
+form.  When the caller only wants the value
 released, `or_dispose()` calls its `deinit()` and keeps the error
 (`E!R`); `or_else_back(fn (back) { .. })` releases it any other way.  `consume(f)`
 on a `?T` passes the payload to `f` by value (D-1776):

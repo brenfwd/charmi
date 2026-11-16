@@ -72,7 +72,8 @@ second call failed: true
   handed on (`Ok(c)` in `dial`) or consumed by hand, it does not run, so one `defer` is right on every path: no
   release on the success path, no double close. A leftover `x.close()` written by hand right before the exit is legal
   but dead (it only disarms the `defer`): warning `W010` says to delete it.  A `defer` whose value is handed off
-  before every exit never runs: warning `W011` labels each hand-off.
+  before every exit never runs: warning `W011` labels each hand-off.  That includes `defer b.deinit()` before
+  `xs.push(b)?`: `push` takes `b` on every path (it disposes of `b` when it cannot store it; `try_push` hands it back instead).
 - In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
   `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
 - Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L005`): release the
