@@ -73,5 +73,48 @@ class VendoredLinkTests(unittest.TestCase):
             self.assertRegex(r.stdout + r.stderr, r"uv run python tools/(sqlite|awslc)_build\.py --host")
 
 
+    def build_in_cache(self, cache: str, *flags: str) -> str:
+        """charmc build of the vendored program against a hand-made cache root; its output."""
+        with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as tmp:
+            cmd = compiler.command() + ["build", PROGRAM, "--stdlib", os.path.join(ROOT, "std"), *flags, "-o",
+                                        os.path.join(tmp, "x")]
+            env = dict(os.environ, CHARMI_LLVM_LIBC_CACHE=cache)
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT,
+                               cwd=ROOT, env=env)
+        return r.stdout + r.stderr
+
+    def entry(self, cache: str, name: str, *files: str) -> None:
+        for f in ("COMPLETE", *files):
+            os.makedirs(os.path.dirname(os.path.join(cache, name, f)), exist_ok=True)
+            open(os.path.join(cache, name, f), "w").close()
+
+    def awslc_entry(self, cache: str) -> None:
+        self.entry(cache, "awslc-1-host-system", "lib/libcrypto.a", "lib/libssl.a", "include/openssl/opensslv.h")
+
+    def test_an_entry_without_its_archive_is_not_accepted(self):
+        with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
+            self.awslc_entry(cache)
+            self.entry(cache, "sqlite-1-host-system")  # COMPLETE alone
+            self.assertIn("libsqlite3.a", self.build_in_cache(cache))
+
+    def test_an_entry_is_matched_by_its_target_field(self):
+        with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
+            # "-host-" occurs in the name, but the target field is "1"
+            self.awslc_entry(cache)
+            self.entry(cache, "sqlite-host-1-system", "lib/libsqlite3.a")
+            self.assertIn("vendored `libsqlite3.a`", self.build_in_cache(cache))
+
+    def test_a_cross_or_wasi_dynamic_link_does_not_look_for_the_host_entry(self):
+        with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
+            for target in ("wasm32-wasi",):
+                self.assertNotIn("vendored `libsqlite3.a`", self.build_in_cache(cache, "--target", target))
+
+    def test_the_message_names_the_host_triple_and_builder(self):
+        with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
+            out = self.build_in_cache(cache)
+            self.assertRegex(out, r"vendored `lib(sqlite3|crypto)\.a` for `host` \(\w+-")
+            self.assertRegex(out, r"tools/(sqlite|awslc)_build\.py --host")
+
+
 if __name__ == "__main__":
     unittest.main()

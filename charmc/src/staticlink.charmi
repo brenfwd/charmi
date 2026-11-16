@@ -429,6 +429,42 @@ pub fn cache_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void 
     entries(env, arch, "", out)
 }
 
+// The target field of an entry name `<label>-<version>-<target>-<recipe>`: the second to last
+// `-` field (the label and the version may hold dashes, the target and the recipe do not).
+fn entry_target(name: []u8) []u8 {
+    var end = name.len
+    var i = name.len
+    var dashes: usize = 0
+    while i > 0 {
+        i = i -% 1
+        if at(name, i) != 45 { continue }
+        dashes = dashes +% 1
+        if dashes == 1 { end = i }
+        if dashes == 2 { return sub(name, i +% 1, end) }
+    }
+    ""
+}
+
+// A vendored entry (sqlite-...) is usable only with its archive: a COMPLETE file alone is not enough.
+fn check_vendored_dir(env: &Env, path: []u8, prefix: []u8, why: &mut List(u8)) AllocError!void {
+    var p = why.new_like()
+    defer p.deinit()
+    for v in &VENDORED {
+        if v.prefix != prefix { continue }
+        p.extend_from_slice("lib/lib")?
+        p.extend_from_slice(v.lib)?
+        p.extend_from_slice(".a")?
+        var f = why.new_like()
+        defer f.deinit()
+        path_join(&mut f, path, p.as_slice())?
+        if not is_file(env, f.as_slice()) {
+            why_q(why, path, "` has no `", p.as_slice())?
+            why.extend_from_slice("`")?
+        }
+    }
+    Ok()
+}
+
 // The complete cache entries for `arch` whose names start with `prefix`, newest
 // first; an empty `prefix` means the LLVM-libc entries (no dependency's prefix).
 fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!void {
@@ -445,11 +481,6 @@ fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!v
     defer d.deinit()
     var why = out.new_like()
     defer why.deinit()
-    var dash = out.new_like()
-    defer dash.deinit()
-    dash.push(45)?
-    dash.extend_from_slice(arch)?
-    dash.push(45)?
     if listdir_sorted(env, root.as_slice(), &mut names)? {
         var i: usize = 0
         while i < names.len() {
@@ -462,7 +493,7 @@ fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!v
             let is_libc = prefix.len == 0
             if is_libc and is_dependency_entry(name) { continue }
             if not is_libc and not mem.starts_with(name, prefix) { continue }
-            if not find(name, dash.as_slice()) or not is_file(env, d.as_slice()) { continue }
+            if entry_target(name) != arch or not is_file(env, d.as_slice()) { continue }
             let t = mtime_ns(env, d.as_slice())
             d.truncate(n0)
             why.clear()
@@ -470,6 +501,8 @@ fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!v
                 check_dir(env, d.as_slice(), arch, &mut why)?
             } else if prefix == OPENSSL_PREFIX or prefix == AWSLC_PREFIX {
                 check_openssl_dir(env, d.as_slice(), &mut why)?
+            } else {
+                check_vendored_dir(env, d.as_slice(), prefix, &mut why)?
             }
             if why.len() != 0 { continue }
             let at_ = u32.try_from(cheaders.word_count(paths.as_slice())) ?? 0
@@ -625,12 +658,21 @@ pub fn find_vendored(
     for d in cheaders.words(ents.as_slice()) {
         have.clear()
         openssl_built_against(env, d, &mut have)?
-        if want.len() == 0 or have.as_slice() == want.as_slice() {
+        if built_for(libc_dir, want.as_slice(), have.as_slice()) {
             out.extend_from_slice(d)?
             return Ok(true)
         }
     }
     Ok(false)
+}
+
+// Whether an entry that records the LLVM-libc recipe `have` is for the LLVM-libc `libc_dir` of recipe `want`
+// (empty for a host entry's `libc_dir`, which matches any).  A static entry is built against one recipe.  A
+// hand-made `--llvm-libc` (or `-dev` build) that records none matches only an entry that records none either
+// (built against such a libc by the builder); an entry of a recorded recipe is for another libc, whose ABI
+// cannot be vouched for.
+fn built_for(libc_dir: []u8, want: []u8, have: []u8) bool {
+    libc_dir.len == 0 or have == want
 }
 
 pub fn openssl_built_against(env: &Env, dir: []u8, out: &mut List(u8)) AllocError!void {
@@ -690,7 +732,7 @@ pub fn find_openssl(
     for d in cheaders.words(ents.as_slice()) {
         have.clear()
         openssl_built_against(env, d, &mut have)?
-        if want.len() == 0 or have.as_slice() == want.as_slice() {
+        if built_for(libc_dir, want.as_slice(), have.as_slice()) {
             out.extend_from_slice(d)?
             found = true
             break
@@ -1822,6 +1864,13 @@ test "link flags drop libc's libraries and refuse dl" {
     link_flags(libs.as_slice(), &mut flags, &mut refused)?
     testing.expect(flags.as_slice() == "-lz\x00")?
     testing.expect(cheaders.word_at(refused.as_slice(), 0) == "dl")?
+}
+
+test "an entry's target is its second to last dash field" {
+    testing.expect(entry_target("sqlite-3.45.0-host-system") == "host")?
+    testing.expect(entry_target("llvm-libc-19-x86_64-0123456789ab") == "x86_64")?
+    testing.expect(entry_target("sqlite-host-1-system") == "1")?
+    testing.expect(entry_target("nodash") == "")?
 }
 
 test "symbol sets sort and dedupe" {
