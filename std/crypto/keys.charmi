@@ -1,0 +1,742 @@
+// std.crypto.keys: private and public keys of any kind, over aws-lc's EVP_PKEY (plan
+// awslc-safe 1.6, slice P).
+//
+//     let key = keys.PrivateKey.from_pem(text)?       // PKCS#8, RSA or EC PRIVATE KEY
+//     defer key.deinit()
+//     let sig = key.sign(alloc, msg)?                 // Ed25519, ECDSA-SHA256/384 or RSA-PSS-SHA256
+//     defer sig.deinit()
+//     key.public().verify(msg, sig.as_slice())?       // BadSignature, never a bool
+//
+// A key is a linear refcounted handle: `deinit` releases it (aws-lc wipes a private key),
+// `clone()` is `EVP_PKEY_up_ref`.  Keys never change after they are made, so a clone is
+// cheap and safe to share.  A private key is never printed (`fmt` is a compile error) and
+// `to_pkcs8_pem` returns a `KeyText` that wipes its bytes on `deinit`.
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.ct
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.crypto.kx.ecdh
+import std.crypto.pem
+import std.crypto.sign.ecdsa
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+
+/// What a key is.  Only these kinds load; any other key is `BadKey`.
+pub const KeyKind = enum { Rsa, EcP256, EcP384, Ed25519, X25519 }
+
+// The largest password read for an encrypted key (stack copy, wiped after use).
+const PASSWORD_MAX: usize = 255
+// RSA moduli outside this range are refused at load (aws-lc itself refuses below 512).
+const RSA_MIN_BITS: i32 = 1024
+const RSA_MAX_BITS: i32 = 16384
+
+/// What `PrivateKey.to_pkcs8_pem` returns: key text, wiped on `deinit`, never printed.
+pub const KeyText = linear struct {
+    bytes: List(u8),
+
+    /// Why `fmt` refuses to print this type (a compile error).
+    pub const NO_FORMAT: []u8 =
+        "`KeyText` cannot be formatted: it holds a private key (help: write `expose()` to the file or socket that needs it)"
+
+    /// The PEM text.  Do not copy it out: a copy is not wiped.
+    @audited("the only way to read a private key's text")
+    pub fn expose(self: &Self) []u8 { self.bytes.as_slice() }
+
+    /// Wipes the text and releases it.
+    pub fn deinit(self: Self) void {
+        let KeyText { bytes } = self
+        var b = bytes
+        ct.zero(b.as_mut_slice())
+        b.deinit()
+    }
+}
+
+// -- raw-pointer helpers (the only unsafe code besides the C calls) ---------------
+
+// The kind of a live key, or None for a kind std.crypto does not carry.
+fn kind_of(p: *mut c.EVP_PKEY) ?KeyKind {
+    // SAFETY: `p` is a live key; these calls only read it.
+    unsafe {
+        let id = c.EVP_PKEY_id(p)
+        if id == c.EVP_PKEY_RSA {
+            let bits = c.EVP_PKEY_bits(p)
+            if bits < RSA_MIN_BITS or bits > RSA_MAX_BITS { return None }
+            return Some(KeyKind.Rsa)
+        }
+        if id == c.EVP_PKEY_ED25519 { return Some(KeyKind.Ed25519) }
+        if id == c.EVP_PKEY_X25519 { return Some(KeyKind.X25519) }
+        if id == c.EVP_PKEY_EC {
+            let ec = c.EVP_PKEY_get0_EC_KEY(p) ?? return None
+            let group = c.EC_KEY_get0_group(ec) ?? return None
+            let nid = c.EC_GROUP_get_curve_name(group)
+            if nid == c.NID_X9_62_prime256v1 { return Some(KeyKind.EcP256) }
+            if nid == c.NID_secp384r1 { return Some(KeyKind.EcP384) }
+        }
+    }
+    None
+}
+
+// Frees `p` (once).
+fn release(p: *mut c.EVP_PKEY) void {
+    // SAFETY: the caller owns `p` and passes it here once.
+    unsafe { c.EVP_PKEY_free(p) }
+}
+
+// A parsed key of a supported kind, or BadKey (the key is freed).
+fn checked(p: ?*mut c.EVP_PKEY) CryptoError!*mut c.EVP_PKEY {
+    // Any parse failure (damaged text, wrong password, not a key) is BadEncoding.
+    let key = p ?? {
+        error.clear()
+        return Err(CryptoError.BadEncoding)
+    }
+    if kind_of(key) is None {
+        release(key)
+        return Err(CryptoError.BadKey)
+    }
+    Ok(key)
+}
+
+fn up_ref(p: *mut c.EVP_PKEY) *mut c.EVP_PKEY {
+    // SAFETY: `p` is live; the count goes up by one, released by the clone's deinit.
+    let _ = unsafe { c.EVP_PKEY_up_ref(p) }
+    p
+}
+
+// d2i over all of `der`: `private` picks PKCS#8 / traditional private key or SPKI.
+fn parse_der(der: []u8, private: bool) CryptoError!*mut c.EVP_PKEY {
+    let len = i64.try_from(der.len) ?? return Err(CryptoError.InvalidLength)
+    if len == 0 { return Err(CryptoError.BadEncoding) }
+    var at: ?*u8 = Some(der.ptr)
+    var slot: ?*mut c.EVP_PKEY = None
+    // SAFETY: `at` points at `len` readable bytes; aws-lc reads at most that many and
+    // advances `at`.
+    let parsed = unsafe {
+        if private {
+            c.d2i_AutoPrivateKey(&mut slot as *mut ?*mut c.EVP_PKEY, &mut at as *mut ?*u8, len)
+        } else {
+            c.d2i_PUBKEY(&mut slot as *mut ?*mut c.EVP_PKEY, &mut at as *mut ?*u8, len)
+        }
+    }
+    let key = checked(parsed)?
+    let end = at ?? {
+        release(key)
+        return Err(CryptoError.BadEncoding)
+    }
+    // SAFETY: both pointers are into `der` (or one past its end).
+    let used = unsafe { @bit_cast(usize, end) -% @bit_cast(usize, der.ptr) }
+    if used != der.len {
+        release(key)
+        return Err(CryptoError.BadEncoding)
+    }
+    Ok(key)
+}
+
+// A fresh key holding only the public half of `p` (SPKI round trip).
+fn public_half(p: *mut c.EVP_PKEY) CryptoError!*mut c.EVP_PKEY {
+    var buf: ?*mut u8 = None
+    // SAFETY: `p` is live; aws-lc allocates `n` bytes at `buf` and we free them below.
+    let n = unsafe { c.i2d_PUBKEY(p, &mut buf as *mut ?*mut u8) }
+    let len = usize.try_from(n) ?? return Err(error.take(CryptoError.BadKey))
+    let der_ptr = buf ?? return Err(error.take(CryptoError.BadKey))
+    // SAFETY: the `len` bytes at `der_ptr` were just written by aws-lc.
+    let der = unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, der_ptr), len) }
+    let r = parse_der(der, false)
+    // SAFETY: `der_ptr` came from i2d_PUBKEY and is freed once.
+    unsafe { c.OPENSSL_free(der_ptr) }
+    r
+}
+
+// -- signing and verifying --------------------------------------------------------
+
+// The digest a key's default scheme hashes with; None for Ed25519 (it hashes itself).
+fn digest_of(kind: KeyKind) ?*c.EVP_MD {
+    // SAFETY: the EVP_MD getters return static objects.
+    unsafe {
+        match kind {
+            KeyKind.EcP384 => c.EVP_sha384(),
+            KeyKind.Ed25519 => None,
+            _ => c.EVP_sha256(),
+        }
+    }
+}
+
+// Signs `msg` with `key`'s default scheme and appends the signature to `out`.
+fn sign_with(key: *mut c.EVP_PKEY, kind: KeyKind, msg: []u8, out: &mut List(u8)) CryptoError!void {
+    // SAFETY: a fresh context or NULL.
+    let ctx = unsafe { c.EVP_MD_CTX_new() } ?? return Err(error.take(CryptoError.Rng))
+    let r = sign_in(ctx, key, kind, msg, out)
+    // SAFETY: `ctx` is released once, on every path.
+    unsafe { c.EVP_MD_CTX_free(ctx) }
+    r
+}
+
+fn sign_in(
+    ctx: *mut c.EVP_MD_CTX,
+    key: *mut c.EVP_PKEY,
+    kind: KeyKind,
+    msg: []u8,
+    out: &mut List(u8),
+) CryptoError!void {
+    var pctx: ?*mut c.EVP_PKEY_CTX = None
+    let md = digest_of(kind)
+    // SAFETY: `ctx` and `key` are live; `md` is a static digest, or NULL for Ed25519; no engine.
+    let ok = unsafe { init_sign(ctx, &mut pctx, md, key) }
+    if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+    set_rsa_pss(pctx, kind)?
+    // SAFETY: `key` is live.
+    let size = unsafe { usize.try_from(c.EVP_PKEY_size(key)) } ?? return Err(CryptoError.BadKey)
+    let at = out.len()
+    match out.resize(at +% size, 0u8) {
+        Ok(_) => {},
+        Err(_) => return Err(pem.oom()),
+    }
+    var n = size
+    let buf = out.as_mut_slice().slice_mut(at, at +% size) ?? return Err(CryptoError.InvalidLength)
+    // SAFETY: `buf` is `size` writable bytes, the signature's maximum; `msg` is readable.
+    let done = unsafe { c.EVP_DigestSign(ctx, buf.ptr, &mut n as *mut usize, msg.ptr, msg.len) }
+    if done != 1 {
+        out.truncate(at)
+        return Err(error.take(CryptoError.BadKey))
+    }
+    out.truncate(at +% n)
+    Ok()
+}
+
+// DigestSignInit with `md` (None for Ed25519) and no engine.
+unsafe fn init_sign(
+    ctx: *mut c.EVP_MD_CTX,
+    pctx: &mut ?*mut c.EVP_PKEY_CTX,
+    md: ?*c.EVP_MD,
+    key: *mut c.EVP_PKEY,
+) i32 {
+    c.EVP_DigestSignInit(ctx, pctx as *mut ?*mut c.EVP_PKEY_CTX, null_md(md), null_engine(), key)
+}
+
+unsafe fn init_verify(
+    ctx: *mut c.EVP_MD_CTX,
+    pctx: &mut ?*mut c.EVP_PKEY_CTX,
+    md: ?*c.EVP_MD,
+    key: *mut c.EVP_PKEY,
+) i32 {
+    c.EVP_DigestVerifyInit(ctx, pctx as *mut ?*mut c.EVP_PKEY_CTX, null_md(md), null_engine(), key)
+}
+
+// aws-lc's `type` and `e` parameters are bound as non-optional pointers but accept NULL
+// (Ed25519 takes no digest; nothing uses an engine).
+unsafe fn null_md(md: ?*c.EVP_MD) *c.EVP_MD {
+    match md {
+        Some(p) => p,
+        None => @bit_cast(*c.EVP_MD, 0usize),
+    }
+}
+
+unsafe fn null_engine() *mut c.ENGINE { @bit_cast(*mut c.ENGINE, 0usize) }
+
+// RSA signs with PSS (salt = digest length); other kinds need nothing.
+fn set_rsa_pss(pctx: ?*mut c.EVP_PKEY_CTX, kind: KeyKind) CryptoError!void {
+    match kind {
+        KeyKind.Rsa => {
+            let p = pctx ?? return Err(CryptoError.BadKey)
+            // SAFETY: `p` is the context of a live sign/verify operation.
+            let ok = unsafe {
+                c.EVP_PKEY_CTX_set_rsa_padding(p, c.RSA_PKCS1_PSS_PADDING) == 1 and
+                    c.EVP_PKEY_CTX_set_rsa_pss_saltlen(p, c.RSA_PSS_SALTLEN_DIGEST) == 1
+            }
+            if not ok { return Err(error.take(CryptoError.BadKey)) }
+            Ok()
+        },
+        _ => Ok(),
+    }
+}
+
+fn verify_with(key: *mut c.EVP_PKEY, kind: KeyKind, msg: []u8, sig: []u8) CryptoError!void {
+    // SAFETY: a fresh context or NULL.
+    let ctx = unsafe { c.EVP_MD_CTX_new() } ?? return Err(error.take(CryptoError.Rng))
+    let r = verify_in(ctx, key, kind, msg, sig)
+    // SAFETY: `ctx` is released once, on every path.
+    unsafe { c.EVP_MD_CTX_free(ctx) }
+    r
+}
+
+fn verify_in(
+    ctx: *mut c.EVP_MD_CTX,
+    key: *mut c.EVP_PKEY,
+    kind: KeyKind,
+    msg: []u8,
+    sig: []u8,
+) CryptoError!void {
+    var pctx: ?*mut c.EVP_PKEY_CTX = None
+    // SAFETY: as in `sign_in`.
+    let ok = unsafe { init_verify(ctx, &mut pctx, digest_of(kind), key) }
+    if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+    set_rsa_pss(pctx, kind)?
+    // SAFETY: `sig` and `msg` are readable for their lengths.
+    let done = unsafe { c.EVP_DigestVerify(ctx, sig.ptr, sig.len, msg.ptr, msg.len) }
+    if done != 1 {
+        // A bad signature carries no detail, by design.
+        error.clear()
+        return Err(CryptoError.BadSignature)
+    }
+    Ok()
+}
+
+// -- PublicKey ---------------------------------------------------------------------
+
+/// A public key of any supported kind: immutable, refcounted, `clone()` is cheap.
+pub const PublicKey = linear struct {
+    p: *mut c.EVP_PKEY,
+
+    /// Wraps a key aws-lc just made (for the other std.crypto modules); the result owns it.
+    pub(package) fn wrap(p: *mut c.EVP_PKEY) Self { Self { p: p } }
+
+    /// The raw handle, borrowed (for the other std.crypto modules).
+    pub(package) fn raw(self: &Self) *mut c.EVP_PKEY { self.p }
+
+    /// Reads a DER SubjectPublicKeyInfo spanning all of `der`.
+    pub fn from_spki_der(der: []u8) CryptoError!PublicKey {
+        Ok(PublicKey { p: parse_der(der, false)? })
+    }
+
+    /// Reads a `-----BEGIN PUBLIC KEY-----` block (text around it is ignored).
+    pub fn from_spki_pem(text: []u8) CryptoError!PublicKey {
+        var slot: ?*mut c.EVP_PKEY = None
+        let bio = pem.bio_over(text)?
+        // SAFETY: `bio` is live; no password callback.
+        let parsed = unsafe {
+            c.PEM_read_bio_PUBKEY(bio, &mut slot as *mut ?*mut c.EVP_PKEY, None, no_password())
+        }
+        pem.bio_free(bio)
+        Ok(PublicKey { p: checked(parsed)? })
+    }
+
+    /// What kind of key this is.
+    pub fn kind(self: &Self) KeyKind { kind_of(self.p) ?? KeyKind.Rsa }
+
+    /// The size of the key in bits (RSA modulus, curve size).
+    pub fn bits(self: &Self) u32 {
+        // SAFETY: `self.p` is live.
+        let n = unsafe { c.EVP_PKEY_bits(self.p) }
+        u32.try_from(n) ?? 0
+    }
+
+    /// This key as an ECDSA public key, or `None` when it is not a key of that curve.
+    pub fn as_ecdsa_p256(self: &Self) ?ecdsa.EcdsaP256.Public {
+        ecdsa.EcdsaP256.Public.from_key(self)
+    }
+
+    /// See `as_ecdsa_p256`.
+    pub fn as_ecdsa_p384(self: &Self) ?ecdsa.EcdsaP384.Public {
+        ecdsa.EcdsaP384.Public.from_key(self)
+    }
+
+    /// A second handle on the same key (`EVP_PKEY_up_ref`).
+    pub fn clone(self: &Self) PublicKey { PublicKey { p: up_ref(self.p) } }
+
+    /// Whether both handles hold the same public key.
+    pub fn eq(self: &Self, other: &PublicKey) bool {
+        // SAFETY: both keys are live.
+        let r = unsafe { c.EVP_PKEY_cmp(self.p, other.p) }
+        error.clear()
+        r == 1
+    }
+
+    /// Checks `sig` over `msg` with the key's default scheme (Ed25519, ECDSA over SHA-256
+    /// or SHA-384 with a DER signature, RSA-PSS-SHA256).  `Err(BadSignature)` when it does
+    /// not verify; `BadKey` for an X25519 key (it cannot sign).
+    pub fn verify(self: &Self, msg: []u8, sig: []u8) CryptoError!void {
+        let k = self.kind()
+        if k == KeyKind.X25519 { return Err(CryptoError.BadKey) }
+        verify_with(self.p, k, msg, sig)
+    }
+
+    /// Appends the DER SubjectPublicKeyInfo to `out`.
+    pub fn to_spki_der(self: &Self, out: &mut List(u8)) CryptoError!void {
+        var buf: ?*mut u8 = None
+        // SAFETY: `self.p` is live; aws-lc allocates `n` bytes at `buf`, freed below.
+        let n = unsafe { c.i2d_PUBKEY(self.p, &mut buf as *mut ?*mut u8) }
+        let len = usize.try_from(n) ?? return Err(error.take(CryptoError.BadKey))
+        let ptr = buf ?? return Err(error.take(CryptoError.BadKey))
+        // SAFETY: the `len` bytes at `ptr` were just written by aws-lc.
+        let der = unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, ptr), len) }
+        let r = match out.extend_from_slice(der) {
+            Ok(_) => Ok(),
+            Err(_) => Err(pem.oom()),
+        }
+        // SAFETY: `ptr` came from i2d_PUBKEY and is freed once.
+        unsafe { c.OPENSSL_free(ptr) }
+        r
+    }
+
+    /// Appends the `-----BEGIN PUBLIC KEY-----` text to `out`.
+    pub fn to_spki_pem(self: &Self, out: &mut List(u8)) CryptoError!void {
+        let bio = pem.bio_new()?
+        // SAFETY: `bio` and the key are live.
+        let ok = unsafe { c.PEM_write_bio_PUBKEY(bio, self.p) }
+        var status: CryptoError!void = Ok()
+        if ok != 1 {
+            status = Err(error.take(CryptoError.BadKey))
+        } else {
+            status = pem.bio_take(bio, out)
+        }
+        pem.bio_free(bio)
+        status
+    }
+
+    /// Releases this handle.
+    pub fn deinit(self: Self) void {
+        let PublicKey { p } = self
+        release(p)
+    }
+}
+
+// -- PrivateKey --------------------------------------------------------------------
+
+/// A private key of any supported kind: immutable, refcounted, wiped by aws-lc when the
+/// last handle is released, never printed.
+pub const PrivateKey = linear struct {
+    p: *mut c.EVP_PKEY,
+
+    /// Why `fmt` refuses to print this type (a compile error).
+    pub const NO_FORMAT: []u8 =
+        "`PrivateKey` cannot be formatted: it is private key material (help: print `key.kind()` or the public key instead)"
+
+    /// Wraps a key aws-lc just made (for the other std.crypto modules); the result owns it.
+    pub(package) fn wrap(p: *mut c.EVP_PKEY) Self { Self { p: p } }
+
+    /// The raw handle, borrowed (for the other std.crypto modules).
+    pub(package) fn raw(self: &Self) *mut c.EVP_PKEY { self.p }
+
+    /// Reads an unencrypted PEM private key: `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY` or
+    /// `EC PRIVATE KEY`.  An encrypted key is `BadEncoding` here (use `from_pem_encrypted`).
+    pub fn from_pem(text: []u8) CryptoError!PrivateKey {
+        // An empty password is "none": aws-lc refuses to read an encrypted key without one.
+        var slot: ?*mut c.EVP_PKEY = None
+        let bio = pem.bio_over(text)?
+        // SAFETY: `bio` is live; with no callback and no password aws-lc fails on an
+        // encrypted key instead of prompting.
+        let parsed = unsafe {
+            c.PEM_read_bio_PrivateKey(bio, &mut slot as *mut ?*mut c.EVP_PKEY, None, no_password())
+        }
+        pem.bio_free(bio)
+        Ok(PrivateKey { p: checked(parsed)? })
+    }
+
+    /// Reads an encrypted PKCS#8 PEM key (`ENCRYPTED PRIVATE KEY`).  A wrong password is
+    /// `BadEncoding` (aws-lc cannot tell it from a damaged key).
+    pub fn from_pem_encrypted(text: []u8, password: []u8) CryptoError!PrivateKey {
+        if password.len == 0 or password.len > PASSWORD_MAX {
+            return Err(CryptoError.InvalidLength)
+        }
+        var pw: [PASSWORD_MAX + 1]u8 = [0u8] ** (PASSWORD_MAX + 1)
+        for i in 0..password.len { pw[i] = password[i] }
+        let r = read_with_password(text, &pw)
+        ct.zero(&mut pw)
+        Ok(PrivateKey { p: r? })
+    }
+
+    /// Reads a DER private key (PKCS#8, or PKCS#1 / SEC1) spanning all of `der`.
+    pub fn from_der(der: []u8) CryptoError!PrivateKey {
+        Ok(PrivateKey { p: parse_der(der, true)? })
+    }
+
+    /// What kind of key this is.
+    pub fn kind(self: &Self) KeyKind { kind_of(self.p) ?? KeyKind.Rsa }
+
+    /// This key as an ECDSA key pair, or `None` when it is not a key of that curve.
+    pub fn as_ecdsa_p256(self: &Self) ?ecdsa.EcdsaP256.KeyPair {
+        ecdsa.EcdsaP256.KeyPair.from_key(self)
+    }
+
+    /// See `as_ecdsa_p256`.
+    pub fn as_ecdsa_p384(self: &Self) ?ecdsa.EcdsaP384.KeyPair {
+        ecdsa.EcdsaP384.KeyPair.from_key(self)
+    }
+
+    /// This key as an ECDH secret, or `None` when it is not a key of that curve.
+    pub fn as_ecdh_p256(self: &Self) ?ecdh.EcdhP256.StaticSecret {
+        ecdh.EcdhP256.StaticSecret.from_key(self)
+    }
+
+    /// See `as_ecdh_p256`.
+    pub fn as_ecdh_p384(self: &Self) ?ecdh.EcdhP384.StaticSecret {
+        ecdh.EcdhP384.StaticSecret.from_key(self)
+    }
+
+    /// A second handle on the same key (`EVP_PKEY_up_ref`).
+    pub fn clone(self: &Self) PrivateKey { PrivateKey { p: up_ref(self.p) } }
+
+    /// The matching public key (a key of its own: it holds nothing private).
+    pub fn public(self: &Self) CryptoError!PublicKey {
+        Ok(PublicKey { p: public_half(self.p)? })
+    }
+
+    /// Signs `msg` with the key's default scheme, appending the signature to `out`:
+    /// Ed25519; ECDSA over SHA-256 (P-256) or SHA-384 (P-384) as a DER signature; RSA-PSS
+    /// over SHA-256.  `BadKey` for an X25519 key (it cannot sign).
+    pub fn sign(self: &Self, msg: []u8, out: &mut List(u8)) CryptoError!void {
+        let k = self.kind()
+        if k == KeyKind.X25519 { return Err(CryptoError.BadKey) }
+        sign_with(self.p, k, msg, out)
+    }
+
+    /// The unencrypted PKCS#8 PEM text (`-----BEGIN PRIVATE KEY-----`), wiped on `deinit`.
+    pub fn to_pkcs8_pem(self: &Self, alloc: Allocator) CryptoError!KeyText {
+        let bio = pem.bio_new()?
+        // SAFETY: `bio` and the key are live; NULL cipher means no encryption.
+        let ok = unsafe { write_pkcs8(bio, self.p, None, None) }
+        finish_text(alloc, bio, ok)
+    }
+
+    /// The PKCS#8 PEM text encrypted under `password` (PBES2, AES-256-CBC).
+    pub fn to_pkcs8_pem_encrypted(
+        self: &Self,
+        alloc: Allocator,
+        password: []u8,
+    ) CryptoError!KeyText {
+        if password.len == 0 or password.len > PASSWORD_MAX {
+            return Err(CryptoError.InvalidLength)
+        }
+        let bio = pem.bio_new()?
+        // SAFETY: `bio` and the key are live; `password` is readable for its length.
+        let cipher = unsafe { c.EVP_aes_256_cbc() }
+        let ok = unsafe { write_pkcs8(bio, self.p, cipher, Some(password)) }
+        finish_text(alloc, bio, ok)
+    }
+
+    /// Releases this handle (aws-lc wipes the key with the last one).
+    pub fn deinit(self: Self) void {
+        let PrivateKey { p } = self
+        release(p)
+    }
+}
+
+// aws-lc's "no password" `u` argument: NULL (the callback is NULL too).
+fn no_password() *mut u8 {
+    // SAFETY: a null `u` with a null callback makes aws-lc fail on an encrypted key.
+    unsafe { @bit_cast(*mut u8, 0usize) }
+}
+
+// Reads a PEM private key with the NUL-terminated password in `pw` (aws-lc's default
+// password callback copies it from the user-data pointer).
+fn read_with_password(text: []u8, pw: &[PASSWORD_MAX + 1]u8) CryptoError!*mut c.EVP_PKEY {
+    var slot: ?*mut c.EVP_PKEY = None
+    let bio = pem.bio_over(text)?
+    // SAFETY: `bio` is live; with no callback aws-lc's default callback copies the C string
+    // at `u`, which `pw` terminates.
+    let parsed = unsafe {
+        c.PEM_read_bio_PrivateKey(
+            bio,
+            &mut slot as *mut ?*mut c.EVP_PKEY,
+            None,
+            @bit_cast(*mut u8, pw as *[PASSWORD_MAX + 1]u8),
+        )
+    }
+    pem.bio_free(bio)
+    checked(parsed)
+}
+
+// PEM_write_bio_PKCS8PrivateKey with an optional cipher and password.
+unsafe fn write_pkcs8(
+    bio: *mut c.BIO,
+    key: *mut c.EVP_PKEY,
+    cipher: ?*c.EVP_CIPHER,
+    password: ?[]u8,
+) i32 {
+    match cipher {
+        Some(cp) => {
+            let pw = password ?? return 0
+            let len = i32.try_from(pw.len) ?? return 0
+            c.PEM_write_bio_PKCS8PrivateKey(
+                bio,
+                key,
+                cp,
+                @bit_cast(*i8, pw.ptr),
+                len,
+                None,
+                no_password(),
+            )
+        },
+        None => c.PEM_write_bio_PKCS8PrivateKey(
+            bio,
+            key,
+            @bit_cast(*c.EVP_CIPHER, 0usize),
+            @bit_cast(*i8, 0usize),
+            0,
+            None,
+            no_password(),
+        ),
+    }
+}
+
+// Moves what the BIO holds into a `KeyText` (and frees the BIO, wiping nothing: the BIO's
+// buffer is aws-lc's, cleansed by BIO_free for secrets).
+fn finish_text(alloc: Allocator, bio: *mut c.BIO, ok: i32) CryptoError!KeyText {
+    var bytes = List(u8).init(alloc)
+    var status: CryptoError!void = Ok()
+    if ok != 1 {
+        status = Err(error.take(CryptoError.BadKey))
+    } else {
+        status = pem.bio_take(bio, &mut bytes)
+    }
+    pem.bio_free(bio)
+    match status {
+        Ok(_) => Ok(KeyText { bytes: bytes }),
+        Err(e) => {
+            ct.zero(bytes.as_mut_slice())
+            bytes.deinit()
+            Err(e)
+        },
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+import std.crypto.testdata as td
+
+fn bad_encoding(r: CryptoError!PrivateKey) bool {
+    match r {
+        Ok(k) => {
+            k.deinit()
+            false
+        },
+        Err(CryptoError.BadEncoding) => true,
+        Err(_) => false,
+    }
+}
+
+fn bad_signature(r: CryptoError!void) bool {
+    match r {
+        Err(CryptoError.BadSignature) => true,
+        _ => false,
+    }
+}
+
+test "PKCS#8 private keys of every kind load, with their kind and size" {
+    let rsa = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer rsa.deinit()
+    let ec = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer ec.deinit()
+    let ed = PrivateKey.from_pem(td.ED25519_PKCS8)?
+    defer ed.deinit()
+    testing.expect(rsa.kind() == KeyKind.Rsa)?
+    testing.expect(ec.kind() == KeyKind.EcP256)?
+    testing.expect(ed.kind() == KeyKind.Ed25519)?
+    let rpub = rsa.public()?
+    defer rpub.deinit()
+    testing.expect(rpub.bits() == 2048)?
+}
+
+test "SPKI public keys load and equal the private key's public half" {
+    let rsa = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer rsa.deinit()
+    let ec = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer ec.deinit()
+    let ed = PrivateKey.from_pem(td.ED25519_PKCS8)?
+    defer ed.deinit()
+    let a = PublicKey.from_spki_pem(td.RSA_SPKI)?
+    defer a.deinit()
+    let b = PublicKey.from_spki_pem(td.EC_SPKI)?
+    defer b.deinit()
+    let d = PublicKey.from_spki_pem(td.ED25519_SPKI)?
+    defer d.deinit()
+    let ap = rsa.public()?
+    defer ap.deinit()
+    let bp = ec.public()?
+    defer bp.deinit()
+    let dp = ed.public()?
+    defer dp.deinit()
+    testing.expect(a.eq(&ap) and b.eq(&bp) and d.eq(&dp))?
+    testing.expect(not a.eq(&b))?
+    testing.expect(b.kind() == KeyKind.EcP256)?
+}
+
+test "an encrypted PKCS#8 key needs its password" {
+    let k = PrivateKey.from_pem_encrypted(td.EC_ENCRYPTED, td.PASSWORD)?
+    defer k.deinit()
+    let plain = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer plain.deinit()
+    let a = k.public()?
+    defer a.deinit()
+    let b = plain.public()?
+    defer b.deinit()
+    testing.expect(a.eq(&b))?
+    testing.expect(bad_encoding(PrivateKey.from_pem_encrypted(td.EC_ENCRYPTED, "wrong")))?
+    testing.expect(bad_encoding(PrivateKey.from_pem(td.EC_ENCRYPTED)))?
+}
+
+test "bad PEM and wrong kinds are BadEncoding or BadKey" {
+    testing.expect(bad_encoding(PrivateKey.from_pem("not pem")))?
+    testing.expect(bad_encoding(PrivateKey.from_pem(td.EC_SPKI)))?
+    testing.expect(bad_encoding(PrivateKey.from_der("junk")))?
+}
+
+test "sign then verify, for every key kind" (alloc: Allocator) {
+    let msg = "attack at dawn"
+    let texts = [td.RSA_PKCS8, td.EC_PKCS8, td.ED25519_PKCS8]
+    for t in texts {
+        let k = PrivateKey.from_pem(t)?
+        defer k.deinit()
+        let pk = k.public()?
+        defer pk.deinit()
+        var sig = List(u8).init(alloc)
+        defer sig.deinit()
+        k.sign(msg, &mut sig)?
+        pk.verify(msg, sig.as_slice())?
+        testing.expect(bad_signature(pk.verify("attack at dusk", sig.as_slice())))?
+    }
+}
+
+test "a signature from another key is BadSignature" (alloc: Allocator) {
+    let k = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer k.deinit()
+    let other = PrivateKey.from_pem(td.ED25519_PKCS8)?
+    defer other.deinit()
+    let pk = k.public()?
+    defer pk.deinit()
+    var sig = List(u8).init(alloc)
+    defer sig.deinit()
+    other.sign("m", &mut sig)?
+    testing.expect(bad_signature(pk.verify("m", sig.as_slice())))?
+}
+
+test "PKCS#8 PEM output round-trips, plain and encrypted" (alloc: Allocator) {
+    let k = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer k.deinit()
+    let plain = k.to_pkcs8_pem(alloc)?
+    defer plain.deinit()
+    let again = PrivateKey.from_pem(plain.expose())?
+    defer again.deinit()
+    let enc = k.to_pkcs8_pem_encrypted(alloc, "s3cret")?
+    defer enc.deinit()
+    let back = PrivateKey.from_pem_encrypted(enc.expose(), "s3cret")?
+    defer back.deinit()
+    let a = k.public()?
+    defer a.deinit()
+    let b = again.public()?
+    defer b.deinit()
+    let d = back.public()?
+    defer d.deinit()
+    testing.expect(a.eq(&b) and a.eq(&d))?
+}
+
+test "SPKI DER and PEM output round-trip; clone shares the key" (alloc: Allocator) {
+    let pk = PublicKey.from_spki_pem(td.EC_SPKI)?
+    defer pk.deinit()
+    var der = List(u8).init(alloc)
+    defer der.deinit()
+    pk.to_spki_der(&mut der)?
+    let a = PublicKey.from_spki_der(der.as_slice())?
+    defer a.deinit()
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    pk.to_spki_pem(&mut text)?
+    let b = PublicKey.from_spki_pem(text.as_slice())?
+    defer b.deinit()
+    let c2 = pk.clone()
+    defer c2.deinit()
+    testing.expect(pk.eq(&a) and pk.eq(&b) and pk.eq(&c2))?
+}

@@ -1,0 +1,234 @@
+// std.crypto.kx.ecdh: ECDH over P-256 / P-384 (plan awslc-safe 1.6, slice E).
+//
+//     const P256 = crypto.kx.ecdh.Ecdh(.P256)
+//     let mine = P256.EphemeralSecret.generate(env.random())?
+//     let sent = mine.public()                           // send `sent.to_sec1()` to the peer
+//     let key = mine.diffie_hellman(&peer)?              // consumes `mine`: one use
+//     // key: Secret(32), the raw x coordinate (feed it to HKDF)
+//
+// `EphemeralSecret.diffie_hellman` takes `self`, so a one-shot secret cannot be used twice
+// (a second use is a compile error).  `StaticSecret` is the long-term form.  A peer point
+// that is not on the curve is `BadKey`.  The result is a `Secret`: wiped, never printed.
+
+import std.awslc as c
+import std.crypto.ec_core as ec
+import std.crypto.error.CryptoError
+import std.crypto.keys
+import std.crypto.random
+import std.crypto.secret.Secret
+import std.testing
+
+const Curve = ec.Curve
+
+/// A long-term secret: linear (wiped on `deinit`), never printed.
+pub fn StaticSecretOf(comptime curve: Curve) type {
+    linear struct {
+        key: keys.PrivateKey,
+
+        /// Why `fmt` refuses to print this type (a compile error).
+        pub const NO_FORMAT: []u8 =
+            "`ecdh.StaticSecret` cannot be formatted: it is private key material (help: print `s.public().to_sec1()` instead)"
+
+        /// A fresh secret (the randomness is aws-lc's DRBG; `rng` is the authority to ask).
+        pub fn generate(rng: &random.Random) CryptoError!Self {
+            Ok(Self { key: keys.PrivateKey.wrap(ec.generate(ec.nid(curve))?) })
+        }
+
+        /// The secret whose scalar is `d` (`BadKey` for 0 or a value not below the order).
+        pub fn from(d: &Secret(ec.size(curve))) CryptoError!Self {
+            Ok(Self { key: keys.PrivateKey.wrap(ec.from_scalar(ec.nid(curve), d.expose())?) })
+        }
+
+        /// Shares `key` as an ECDH secret of this curve; `None` for any other kind.
+        pub fn from_key(key: &keys.PrivateKey) ?Self {
+            if key.kind() != ec.key_kind(curve) { return None }
+            Some(Self { key: key.clone() })
+        }
+
+        /// The public point to send to the peer.
+        pub fn public(self: &Self) ec.Point(curve) {
+            match ec.Point(curve).of_pkey(self.key.raw()) {
+                Ok(p) => p,
+                Err(_) => ec.Point(curve).zero(),
+            }
+        }
+
+        /// The shared secret with `peer` (the x coordinate).
+        pub fn diffie_hellman(self: &Self, peer: &ec.Point(curve)) CryptoError!Secret(
+            ec.size(curve),
+        ) {
+            var out: [ec.size(curve)]u8 = [0u8] ** ec.size(curve)
+            match ec.derive(self.key.raw(), peer.raw(), &mut out) {
+                Ok(_) => Ok(Secret(ec.size(curve)).take(&mut out)),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Wipes and releases the secret.
+        pub fn deinit(self: Self) void {
+            let Self { key } = self
+            key.deinit()
+        }
+    }
+}
+
+/// A one-shot secret: `diffie_hellman` consumes it.
+pub fn EphemeralSecretOf(comptime curve: Curve) type {
+    linear struct {
+        inner: StaticSecretOf(curve),
+
+        /// Why `fmt` refuses to print this type (a compile error).
+        pub const NO_FORMAT: []u8 =
+            "`ecdh.EphemeralSecret` cannot be formatted: it is private key material (help: print `s.public().to_sec1()` instead)"
+
+        /// A fresh one-shot secret.
+        pub fn generate(rng: &random.Random) CryptoError!Self {
+            Ok(Self { inner: StaticSecretOf(curve).generate(rng)? })
+        }
+
+        /// The public point to send to the peer.
+        pub fn public(self: &Self) ec.Point(curve) { self.inner.public() }
+
+        /// The shared secret with `peer`; the secret is wiped and gone afterwards.
+        pub fn diffie_hellman(self: Self, peer: &ec.Point(curve)) CryptoError!Secret(
+            ec.size(curve),
+        ) {
+            let Self { inner } = self
+            let r = inner.diffie_hellman(peer)
+            inner.deinit()
+            r
+        }
+
+        /// Wipes and releases an unused secret.
+        pub fn deinit(self: Self) void {
+            let Self { inner } = self
+            inner.deinit()
+        }
+    }
+}
+
+/// ECDH on `curve`: `StaticSecret`, `EphemeralSecret`, `Public`.
+pub fn Ecdh(comptime curve: Curve) type {
+    struct {
+        /// Bytes in a scalar, a coordinate and a shared secret.
+        pub const N: usize = ec.size(curve)
+
+        /// A public point (SEC1, checked on the curve), plain data.
+        pub const Public = ec.Point(curve)
+
+        pub const StaticSecret = StaticSecretOf(curve)
+
+        pub const EphemeralSecret = EphemeralSecretOf(curve)
+    }
+}
+
+/// ECDH over P-256 (32-byte shared secret).
+pub const EcdhP256 = Ecdh(Curve.P256)
+/// ECDH over P-384 (48-byte shared secret).
+pub const EcdhP384 = Ecdh(Curve.P384)
+
+// RFC 5903 section 8.1 (P-256) and 8.2 (P-384): initiator i, responder r, shared x of g^ir.
+const P256_I = "C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433"
+const P256_GIX = "DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180"
+const P256_GIY = "5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3"
+const P256_R = "C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53"
+const P256_GRX = "D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63"
+const P256_GRY = "56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB"
+const P256_GIRX = "D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE"
+const P384_I =
+    "099F3C7034D4A2C699884D73A375A67F7624EF7C6B3C0F160647B67414DCE655E35B538041E649EE3FAEF896783AB194"
+const P384_R =
+    "41CB0779B4BDB85D47846725FBEC3C9430FAB46CC8DC5060855CC9BDA0AA2942E0308312916B8ED2960E4BD55A7448FC"
+const P384_GIRX =
+    "11187331C279962D93D604243FD592CB9D0A926F422E47187521287E7156C5C4D603135569B9E9D09CF5D4A270F59746"
+
+// One RFC 5903 exchange: i and r give the stated public points and both sides derive girx.
+// An empty `gix` skips the public-point check.  0 when all of that holds, else which check failed (1 vectors, 2 public point, 3 and 4 shared).
+fn rfc5903(
+    comptime C: type,
+    comptime n: usize,
+    i: []u8,
+    gix: []u8,
+    giy: []u8,
+    r: []u8,
+    girx: []u8,
+) CryptoError!u8 {
+    var di: [n]u8 = [0u8] ** n
+    var dr: [n]u8 = [0u8] ** n
+    var want: [n]u8 = [0u8] ** n
+    var ix: [n]u8 = [0u8] ** n
+    var iy: [n]u8 = [0u8] ** n
+    if not (ec.hex_into(i, &mut di) and
+        ec.hex_into(r, &mut dr) and
+        ec.hex_into(girx, &mut want) and
+        (gix.len == 0 or ec.hex_into(gix, &mut ix)) and
+        (giy.len == 0 or ec.hex_into(giy, &mut iy))) {
+        return Ok(1)
+    }
+    let si = Secret(n).from(&di)
+    defer si.deinit()
+    let sr = Secret(n).from(&dr)
+    defer sr.deinit()
+    let a = C.StaticSecret.from(&si)?
+    defer a.deinit()
+    let b = C.StaticSecret.from(&sr)?
+    defer b.deinit()
+    let pa = a.public().to_sec1()
+    let right_point = gix.len == 0 or
+        pa[0] == 4 and pa[1..1 + n] == ix[0..n] and pa[1 + n..1 + 2 * n] == iy[0..n]
+    let ab = a.diffie_hellman(&b.public())?
+    defer ab.deinit()
+    let ba = b.diffie_hellman(&a.public())?
+    defer ba.deinit()
+    if not ab.eq_bytes(&want) { return Ok(3) }
+    if not ba.eq_bytes(&want) { return Ok(4) }
+    if not right_point { return Ok(2) }
+    Ok(0)
+}
+
+test "RFC 5903 8.1: P-256 ECDH" {
+    testing.expect_eq(u8, 0, rfc5903(EcdhP256, 32, P256_I, P256_GIX, P256_GIY, P256_R, P256_GIRX)?)?
+}
+
+test "RFC 5903 8.2: P-384 ECDH" {
+    testing.expect_eq(u8, 0, rfc5903(EcdhP384, 48, P384_I, "", "", P384_R, P384_GIRX)?)?
+}
+
+test "RFC 5903 8.1: the responder's public point matches" {
+    var dr: [32]u8 = [0u8] ** 32
+    var gx: [32]u8 = [0u8] ** 32
+    var gy: [32]u8 = [0u8] ** 32
+    testing.expect(
+        ec.hex_into(P256_R, &mut dr) and
+            ec.hex_into(P256_GRX, &mut gx) and
+            ec.hex_into(P256_GRY, &mut gy),
+    )?
+    let s = Secret(32).from(&dr)
+    defer s.deinit()
+    let b = EcdhP256.StaticSecret.from(&s)?
+    defer b.deinit()
+    let pt = b.public().to_sec1()
+    testing.expect(pt[1..33] == gx[0..32] and pt[33..65] == gy[0..32])?
+}
+
+test "an ephemeral exchange agrees, from a compressed peer point" {
+    let rng = random.make_random()
+    defer random.retire_random(rng)
+    let b = EcdhP384.StaticSecret.generate(&rng)?
+    defer b.deinit()
+    let comp = b.public().to_sec1_compressed()
+    let peer = EcdhP384.Public.from_sec1(&comp)?
+    let a = EcdhP384.EphemeralSecret.generate(&rng)?
+    let pa = a.public()
+    let k1 = a.diffie_hellman(&peer)?
+    defer k1.deinit()
+    let k2 = b.diffie_hellman(&pa)?
+    defer k2.deinit()
+    testing.expect(k1.eq(&k2))?
+}
+
+test "a peer point off the curve is BadKey" {
+    var junk: [65]u8 = [7u8] ** 65
+    junk[0] = 4
+    testing.expect(EcdhP256.Public.from_sec1(&junk) is Err(_))?
+}
