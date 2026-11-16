@@ -8,8 +8,10 @@ determinism.  The example plugin is tests/fmt_plugins/rules.charmi.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -125,7 +127,7 @@ fn g(x: ?i32) void {
                          f"{rules}:6:18: error: this field must be a string literal\n"
                          "  help: plugins are read as constant data: write the text itself (a `const` or `++` is not followed)\n"
                          f"{rules}:6:66: error: `Rule` has no field `colour`\n"
-                         "  help: its fields: name, on, action, message, help, rewrite, args, skip_tests\n")
+                         "  help: its fields: name, on, action, message, help, rewrite, args, skip_tests, where, fix\n")
 
     def test_rewrite_template_needs_its_arguments(self) -> None:
         rules = self.write("r.charmi", 'import std.syntax.Rule\n\npub const rules = [\n'
@@ -575,6 +577,128 @@ class ReviewTwoTests(Tmp):
         r = run(["--rule", "r.charmi", "--check", "a.charmi"], self.dir)
         self.assertEqual(r.returncode, 1, r.stderr[-500:])
         self.assertEqual(r.stderr.count("error[page]"), 1000)
+
+
+class CodeTests(Tmp):
+    """`where` and `fix` code (unit 3): the plugin is built into a program that charmc asks about each match over a
+    pipe (std.syntax `serve`, decision fmt-plugins "the wire").  One build cache for the class, so that the same
+    plugin text is built once."""
+
+    cache = ""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cache = tempfile.mkdtemp(prefix="charmc-fmt-code-")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.cache, ignore_errors=True)
+
+    def fmt(self, rules: str, src: str, write: bool = False, **env: str) -> subprocess.CompletedProcess:
+        self.write("r.charmi", rules)
+        self.write("a.charmi", src)
+        extra = {"XDG_CACHE_HOME": self.cache, **env}
+        return run(["--rule", "r.charmi", *([] if write else ["--check"]), "a.charmi"], self.dir, env_extra=extra)
+
+    def programs(self) -> list[str]:
+        d = os.path.join(self.cache, "charmi", "fmt-plugin")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    SRC = "fn f(a: i32, b: i32) i32 { a }\n\nfn g(xs: List(u8)) void {\n    f(1, 2)\n    f(3)\n    xs.size()\n}\n"
+
+    def test_where_keeps_the_matches_it_accepts(self) -> None:
+        rule = ('Rule { name: "two", on: .Call("f"), where: fn (n) { n.arg_count() == 2 and n.arg(1).text == "2" }, '
+                'action: .Lint, message: "two arguments" }')
+        r = self.fmt(plugin(rule), self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:4:5: warning[two]: two arguments\n"))
+
+    def test_fix_writes_the_replacement(self) -> None:
+        rule = ('Rule {\n        name: "size",\n        on: .Method("size"),\n        action: .Rewrite,\n'
+                '        message: "`len`",\n        fix: fn (n, out) {\n            out.add(n.recv().text)\n'
+                '            out.add(".len()")\n        },\n    }')
+        r = self.fmt(plugin(rule), self.SRC, write=True)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:6:8: note[size]: `len`\n  rewrite: xs.len()\n"))
+        self.assertEqual(read(os.path.join(self.dir, "a.charmi")), self.SRC.replace("xs.size()", "xs.len()"))
+
+    def test_a_named_function_and_a_module_of_the_plugin(self) -> None:
+        self.write("helpers.charmi", "import std.syntax.Node\n\npub fn small(n: &Node) bool { n.arg(0).text == \"3\" }\n")
+        rules = ('import helpers\nimport std.syntax.Rule\n\npub const rules = [\n'
+                 '    Rule { name: "small", on: .Call("f"), where: helpers.small, action: .Forbid, message: "m" },\n]\n')
+        r = self.fmt(rules, self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:5:5: error[small]: m\n"))
+        # The cache key holds the texts of the plugin's modules, also of one its module imports: a change is built
+        # again, not answered by the old program.
+        self.write("digits.charmi", "pub const SMALL: []u8 = \"1\"\n")
+        self.write("helpers.charmi", "import digits\nimport std.syntax.Node\n\npub fn small(n: &Node) bool { n.arg(0).text == digits.SMALL }\n")
+        r = self.fmt(rules, self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:4:5: error[small]: m\n"))
+        self.write("digits.charmi", "pub const SMALL: []u8 = \"3\"\n")
+        r = self.fmt(rules, self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:5:5: error[small]: m\n"))
+        self.write("helpers.charmi", "import std.syntax.Node\n\npub fn small(n: &Node) bool { n.arg(0).text == \"1\" }\n")
+        r = self.fmt(rules, self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:4:5: error[small]: m\n"))
+
+    def test_a_program_is_built_once_per_text(self) -> None:
+        rule = 'Rule { name: "any", on: .Call("f"), where: fn (n) { n.kind == .Call }, action: .Lint, message: "m" }'
+        before = set(self.programs())
+        self.fmt(plugin(rule), self.SRC)
+        built = set(self.programs()) - before
+        self.assertEqual(len(built), 1)
+        exe = os.path.join(self.cache, "charmi", "fmt-plugin", built.pop(), "plugin")
+        stamp = os.stat(exe).st_ino
+        r = self.fmt(plugin(rule), self.SRC)
+        self.assertEqual(r.stderr.count("warning[any]"), 2)
+        self.assertEqual(os.stat(exe).st_ino, stamp)  # reused, not rebuilt
+
+    def test_a_crash_names_the_rule_and_the_match(self) -> None:
+        rules = plugin('Rule { name: "boom", on: .Call("f"), where: fn (n) { process.exit(3) }, action: .Lint, '
+                       'message: "m" }').replace("import std.syntax.Rule\n", "import std.process\nimport std.syntax.Rule\n")
+        r = self.fmt(rules, self.SRC)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, "a.charmi:4:5: error[boom]: the plugin's code failed on this match: it exited with "
+                                   "status 3\n  help: its own message, if any, is above; the rules with code are "
+                                   "skipped for the rest of the run\n")
+
+    def test_a_program_that_does_not_answer_is_stopped(self) -> None:
+        spin = 'fn (n) { var i: u64 = 1\n while i > 0 { i = i | 1 }\n false }'
+        r = self.fmt(plugin(f'Rule {{ name: "spin", on: .Call("f"), where: {spin}, action: .Lint, message: "m" }}'),
+                     self.SRC, CHARMI_FMT_PLUGIN_TIMEOUT="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a.charmi:4:5: error[spin]: the plugin's code did not answer about this match within 1 s\n",
+                      r.stderr)
+        self.assertEqual(r.stderr.count("error[spin]"), 1)
+
+    def test_a_plugin_that_does_not_build_points_at_itself(self) -> None:
+        r = self.fmt(plugin('Rule { name: "bad", on: .Call("f"), where: fn (n) { n.nope }, action: .Lint, '
+                            'message: "m" }'), self.SRC)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("error: cannot build the program of the fmt plugin's `where` / `fix` code:\n", r.stderr)
+        self.assertIn("r.charmi:4:", r.stderr)
+        self.assertNotIn("plugin_0", r.stderr)
+
+    def test_the_tooling_example(self) -> None:
+        doc = read(os.path.join(ROOT, "docs", "tooling.md"))
+        section = doc[doc.index("### Code: `where` and `fix`"):]
+        example = section[section.index("```\n") + 4:]
+        example = example[:example.index("```\n")]
+        src = "fn g(xs: List(u8)) void {\n    xs.reserve(0)\n    xs.reserve(8)\n    xs.size()\n}\n"
+        r = self.fmt(example, src)
+        self.assertEqual(r.returncode, 1)  # the rewrite is pending under --check
+        self.assertEqual(r.stderr, "a.charmi:2:8: warning[reserve-zero]: reserves nothing\n"
+                                   "a.charmi:4:8: note[size-is-len]: `size()` is `len()`\n  rewrite: xs.len()\n"
+                                   "1 of 1 files would be rewritten\n")
+
+    def test_code_mistakes(self) -> None:
+        r = self.fmt(plugin('Rule { name: "a", on: .Call("f"), where: 3, action: .Lint, message: "m" }',
+                            'Rule { name: "b", on: .Call("f"), fix: fn (n, out) { out.add("x") }, action: .Lint, message: "m" }',
+                            'Rule { name: "c", on: .Call("f"), action: .Rewrite, rewrite: "x", fix: fn (n, out) { out.add("x") }, message: "m" }'),
+                     self.SRC)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("r.charmi:4:46: error: `where` must be a function or a closure\n"
+                      "  help: e.g. `where: fn (n) { n.arg_count() == 2 }` (`n` is a `std.syntax.Node`)\n", r.stderr)
+        self.assertIn("error: `fix` writes a replacement, and this rule does not rewrite\n", r.stderr)
+        self.assertIn("error: this rule has both `rewrite` and `fix`\n", r.stderr)
 
 
 if __name__ == "__main__":

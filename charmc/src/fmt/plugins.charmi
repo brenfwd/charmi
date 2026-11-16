@@ -10,6 +10,9 @@
 // * `run` matches every rule over one file's syntax tree (syntactically,
 //   seeing through the file's imports), prints the findings sorted by
 //   position and applies the rewrites, outermost first.
+// * A rule with `where` or `fix` code: `start` builds and starts the program
+//   of the plugins that have such rules (fmt.runner), and `run` asks it about
+//   each match of those rules, sending the match's tree (`ask`).
 
 import ast
 import ast.Ast
@@ -21,6 +24,7 @@ import diagnostics.Diagnostics
 import diagnostics.Span
 import features
 import fmt
+import fmt.runner
 import ids
 import inputs
 import inputs.ReadResult
@@ -30,6 +34,7 @@ import project
 import std.collections.List
 import std.heap
 import std.mem
+import std.syntax
 import std.testing
 import toml
 import toml.Doc
@@ -85,6 +90,12 @@ pub const Rule = struct {
     pub rewrite: Str,
     pub args: ?u32,
     pub skip_tests: bool,
+    /// The code it has: `syntax.WIRE_WHERE`, `syntax.WIRE_FIX` (0: none).
+    pub code: u8,
+    /// With `code`: its plugin's index among the plugins with code, and its
+    /// index in that plugin's `rules`.
+    pub plugin: u32,
+    pub index: u32,
 }
 
 /// The rules of a run.  `only` (`--rule FILE`): the rules run alone, the
@@ -95,6 +106,15 @@ pub const Set = linear struct {
     operands: List(u32),
     texts: List(u8),
     pub mut only: bool,
+    /// The plugins with `where` or `fix` code: their paths (NUL after
+    /// each), the words of their program's cache key, and the greeting it
+    /// must give after the magic and the version (fmt.runner `Program`).
+    code_paths: List(u8),
+    code_parts: List(u8),
+    code_greeting: List(u8),
+    code_plugins: u32,
+    /// Their program, once `start` started it.
+    host: runner.Host,
 
     pub fn init(alloc: mem.Allocator) Set {
         Set {
@@ -103,15 +123,35 @@ pub const Set = linear struct {
             operands: List(u32).init(alloc),
             texts: List(u8).init(alloc),
             only: false,
+            code_paths: List(u8).init(alloc),
+            code_parts: List(u8).init(alloc),
+            code_greeting: List(u8).init(alloc),
+            code_plugins: 0,
+            host: runner.Host.none(),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Set { rules, matchers, operands, texts, only: _ } = self
+        let Set {
+            rules,
+            matchers,
+            operands,
+            texts,
+            only: _,
+            code_paths,
+            code_parts,
+            code_greeting,
+            code_plugins: _,
+            host,
+        } = self
         rules.deinit()
         matchers.deinit()
         operands.deinit()
         texts.deinit()
+        code_paths.deinit()
+        code_parts.deinit()
+        code_greeting.deinit()
+        host.deinit()
     }
 
     /// Adds matcher `m` with `ops` as its operands; its index.
@@ -488,7 +528,7 @@ fn binds_of(a: &Ast, parents: []u32, out: &mut List(Bind)) Abort!void {
 // -- loading plugins ----------------------------------------------------------------
 
 /// The fields of `std.syntax.Rule`, for the message about an unknown one.
-const RULE_FIELDS: []u8 = "name, on, action, message, help, rewrite, args, skip_tests"
+const RULE_FIELDS: []u8 = "name, on, action, message, help, rewrite, args, skip_tests, where, fix"
 
 // `path:LINE:COL: error: msg` (a plugin's own mistake) into `err`.
 fn bad(err: &mut List(u8), t: &Tree, path: []u8, at: u32, msg: []u8, help: []u8) Abort!void {
@@ -877,6 +917,7 @@ fn read_rule(
     t: &Tree,
     path: []u8,
     id: NodeId,
+    index: u32,
     set: &mut Set,
     err: &mut List(u8),
 ) Abort!bool {
@@ -905,8 +946,12 @@ fn read_rule(
         rewrite: NO_TEXT,
         args: None,
         skip_tests: false,
+        code: 0,
+        plugin: 0,
+        index: index,
     }
     var ok = true
+    var fix_at: u32 = 0
     var has_on = false
     var has_action = false
     var on_at: u32 = 0
@@ -1033,6 +1078,34 @@ fn read_rule(
                     },
                 }
             }
+        } else if key == "where" or key == "fix" {
+            let bit = if key == "where" { syntax.WIRE_WHERE } else { syntax.WIRE_FIX }
+            match code_value(a, v) {
+                Some(true) => {
+                    r.code = r.code | bit
+                    if key == "fix" { fix_at = start_of(t, f) }
+                },
+                Some(false) => {},
+                None => {
+                    bad(
+                        err,
+                        t,
+                        path,
+                        at,
+                        if key == "where" {
+                            "`where` must be a function or a closure"
+                        } else {
+                            "`fix` must be a function or a closure"
+                        },
+                        if key == "where" {
+                            "e.g. `where: fn (n) { n.arg_count() == 2 }` (`n` is a `std.syntax.Node`)"
+                        } else {
+                            "e.g. `fix: fn (n, out) { out.add(n.recv().text) }` (`out` is a `std.syntax.Text`)"
+                        },
+                    )?
+                    ok = false
+                },
+            }
         } else if key == "skip_tests" {
             match a.get(v) {
                 Some(x) => match x.kind {
@@ -1091,14 +1164,37 @@ fn read_rule(
         )?
         ok = false
     }
-    if ok and r.level == Level.Rewrite and r.rewrite.len == 0 {
+    let has_fix = r.code & syntax.WIRE_FIX != 0
+    if ok and r.level == Level.Rewrite and r.rewrite.len == 0 and not has_fix {
         bad(
             err,
             t,
             path,
             n.span.start,
-            "a `.Rewrite` rule needs `rewrite`, its replacement",
+            "a `.Rewrite` rule needs `rewrite`, its replacement, or `fix`, code that writes it",
             "e.g. `rewrite: \"$1.println($2)\"` (`$0` the match, `$1`.. the arguments, `$recv` the receiver)",
+        )?
+        ok = false
+    }
+    if ok and has_fix and r.level != Level.Rewrite {
+        bad(
+            err,
+            t,
+            path,
+            fix_at,
+            "`fix` writes a replacement, and this rule does not rewrite",
+            "make its action `.Rewrite`, or use `where` to choose the matches it reports",
+        )?
+        ok = false
+    }
+    if ok and has_fix and r.rewrite.len > 0 {
+        bad(
+            err,
+            t,
+            path,
+            fix_at,
+            "this rule has both `rewrite` and `fix`",
+            "keep one: `rewrite` for a template, `fix` for code",
         )?
         ok = false
     }
@@ -1271,10 +1367,174 @@ pub fn load_file(
         None => return Err(Abort.Internal),
     }
     var ok = true
+    let first = set.rules.len()
+    var k: u32 = 0
     for e in elems {
-        if not read_rule(alloc, &t, path, e, set, err)? { ok = false }
+        if not read_rule(alloc, &t, path, e, k, set, err)? { ok = false }
+        k = k +% 1
     }
+    if ok { add_code_plugin(env, set, first, path, src.as_slice(), imps.as_slice())? }
     Ok(ok)
+}
+
+// When the rules from `first` on (one plugin's, all of them) have `where` or
+// `fix` code, records the plugin for its program (`start`): its path, its
+// text and its local imports' texts for the cache key, its rules' code.
+fn add_code_plugin(
+    env: &Env,
+    set: &mut Set,
+    first: usize,
+    path: []u8,
+    text: []u8,
+    imps: []u8,
+) Abort!void {
+    var any = false
+    for r in set.rules.as_slice().slice(first, set.rules.len()) ?? &[] {
+        if r.code != 0 { any = true }
+    }
+    if not any { return Ok() }
+    let plugin = set.code_plugins
+    set.code_plugins = plugin +% 1
+    var flags = List(u8).init(set.texts.alloc)
+    defer flags.deinit()
+    var j = first
+    while j < set.rules.len() {
+        if set.rules.get_mut(j) is Some(r) {
+            r.plugin = plugin
+            flags.push(r.code)?
+        }
+        j = j +% 1
+    }
+    runner.put_u32(&mut set.code_greeting, u32.try_from(flags.len()) ?? return Err(Abort.Internal))?
+    add(&mut set.code_greeting, flags.as_slice())?
+    add(&mut set.code_paths, path)?
+    set.code_paths.push(0)?
+    runner.put_bytes(&mut set.code_parts, path)?
+    runner.put_bytes(&mut set.code_parts, text)?
+    // The plugin's own modules (`import helpers` is `DIR/helpers.charmi`, which may import its neighbours): the texts
+    // of the `.charmi` files next to the plugin and of its imports in subdirectories are part of the key.
+    add_dir_texts(env, set, dirname(path))?
+    var start: usize = 0
+    var file = List(u8).init(set.texts.alloc)
+    defer file.deinit()
+    var body = List(u8).init(set.texts.alloc)
+    defer body.deinit()
+    while index_of(imps, start, "\n") is Some(nl) {
+        let line = imps.slice(start, nl) ?? ""
+        start = nl +% 1
+        let eq = index_of(line, 0, "=") ?? continue
+        let full = line.slice(eq +% 1, line.len) ?? ""
+        if first_seg(full) == "std" or index_of(full, 0, ".").is_none() { continue }
+        file.clear()
+        // `dirname` ends with its `/` (or is empty).
+        add(&mut file, dirname(path))?
+        for b in full {
+            file.push(if b == DOT { 47 } else { b })?
+        }
+        add(&mut file, ".charmi")?
+        body.clear()
+        if env.fs().read_into(file.as_slice(), &mut body).is_ok() {
+            runner.put_bytes(&mut set.code_parts, file.as_slice())?
+            runner.put_bytes(&mut set.code_parts, body.as_slice())?
+        }
+    }
+    Ok()
+}
+
+// The texts of the `.charmi` files directly in `dir` (`""` for the current one), by name, into the key's words.
+fn add_dir_texts(env: &Env, set: &mut Set, dir: []u8) Abort!void {
+    let alloc = set.texts.alloc
+    // The names, each followed by a NUL, and where each starts, kept sorted.
+    var names = List(u8).init(alloc)
+    defer names.deinit()
+    var starts = List(u32).init(alloc)
+    defer starts.deinit()
+    var d = match env.fs().read_dir(if dir.len == 0 { "." } else { dir }) {
+        Ok(d) => d,
+        Err(_) => return Ok(),
+    }
+    var r: Abort!void = Ok()
+    while d.next() is Ok(Some(e)) {
+        if not mem.ends_with(u8, e.name(), ".charmi") { continue }
+        r = insert_name(&mut names, &mut starts, e.name())
+        if r.is_err() { break }
+    }
+    let _ = d.close()
+    r?
+    var file = List(u8).init(alloc)
+    defer file.deinit()
+    var body = List(u8).init(alloc)
+    defer body.deinit()
+    for s in starts.iter() {
+        file.clear()
+        add(&mut file, dir)?
+        add(&mut file, name_at(names.as_slice(), *s))?
+        body.clear()
+        if env.fs().read_into(file.as_slice(), &mut body).is_ok() {
+            runner.put_bytes(&mut set.code_parts, file.as_slice())?
+            runner.put_bytes(&mut set.code_parts, body.as_slice())?
+        }
+    }
+    Ok()
+}
+
+// The NUL-ended name at `start` of `names`.
+fn name_at(names: []u8, start: u32) []u8 {
+    let rest = names.slice(start as usize, names.len) ?? ""
+    rest.slice(0, mem.index_of(u8, rest, 0) ?? rest.len) ?? ""
+}
+
+// Adds `name` to `names`, its start into `starts` at its place in byte order.
+fn insert_name(names: &mut List(u8), starts: &mut List(u32), name: []u8) Abort!void {
+    let at = u32.try_from(names.len()) ?? return Err(Abort.Internal)
+    add(names, name)?
+    names.push(0)?
+    var k = starts.len()
+    while k > 0 {
+        let s = *(starts.get(k -% 1) ?? &0u32)
+        if mem.compare(u8, name_at(names.as_slice(), s), name) != mem.Order.Greater { break }
+        k = k -% 1
+    }
+    if starts.insert(k, at).is_err() { return Err(Abort.Internal) }
+    Ok()
+}
+
+// A `where` / `fix` value: Some(true) for code (a function's name or a
+// closure), Some(false) for `None`, None for anything else.
+fn code_value(a: &Ast, v: NodeId) ?bool {
+    let n = a.get(v) ?? return None
+    match n.kind {
+        Kind.Closure(_) | Kind.Field(_) => Some(true),
+        Kind.Name(nm) => Some(a.name(nm.ident) != "None"),
+        Kind.DotName(_) => if tag_of(a, v) == Some("None") { Some(false) } else { None },
+        _ => None,
+    }
+}
+
+/// Builds (or finds in the cache) and starts the program of the plugins'
+/// `where` and `fix` code, when a rule has some; false after messages in
+/// `err`.  Called once the plugins are loaded.
+pub fn start(env: &Env, set: &mut Set, err: &mut List(u8)) Abort!bool {
+    if set.code_plugins == 0 or set.host.running() { return Ok(true) }
+    var greeting = List(u8).init(set.texts.alloc)
+    defer greeting.deinit()
+    runner.put_u32(&mut greeting, syntax.WIRE_MAGIC)?
+    runner.put_u32(&mut greeting, syntax.WIRE_VERSION)?
+    runner.put_u32(&mut greeting, set.code_plugins)?
+    add(&mut greeting, set.code_greeting.as_slice())?
+    let prog = runner.Program {
+        paths: set.code_paths.as_slice(),
+        parts: set.code_parts.as_slice(),
+        greeting: greeting.as_slice(),
+    }
+    match runner.start(env, &prog, err)? {
+        Some(h) => {
+            let old = mem.replace(runner.Host, &mut set.host, h)
+            old.deinit()
+            Ok(true)
+        },
+        None => Ok(false),
+    }
 }
 
 // Whether the imports (`imports_of`) bring in `std.syntax` or a name in it.
@@ -2341,6 +2601,12 @@ const Finding = struct {
     start: u32,
     end: u32,
     at: u32,
+    /// Its rule's `where` dropped it.
+    dropped: bool,
+    /// Its rule's `fix` wrote the replacement, `run`'s `fixes[fix_start..fix_end]`.
+    fixed: bool,
+    fix_start: u32,
+    fix_end: u32,
 }
 
 // Position order, the outermost first, then rule order.
@@ -2711,12 +2977,324 @@ fn report(
     notes.close(start)
 }
 
+// -- `where` and `fix` code: the trees sent to the plugins' program ------------------------
+
+// A node inside another, for the trees sent: `(parent, start, node)`.
+const Pair = struct { parent: u32, start: u32, node: u32 }
+
+fn pair_before(x: &Pair, y: &Pair) bool {
+    if x.parent != y.parent { return x.parent < y.parent }
+    if x.start != y.start { return x.start < y.start }
+    x.node < y.node
+}
+
+// Every node with its parent, sorted by parent then position (`kids_of`).
+fn kid_pairs(t: &Tree, out: &mut List(Pair)) Abort!void {
+    var i: u32 = 0
+    for p in t.parents.iter() {
+        if *p != NO_NODE {
+            if node_at(i) is Some(id) {
+                out.push(Pair { parent: *p, start: span_of(&t.a, id).start, node: i })?
+            }
+        }
+        i = i +% 1
+    }
+    out.sort_by(pair_before)?
+    Ok()
+}
+
+// The nodes directly inside `parent`, in source order, into `out`.
+fn kids_of(pairs: []Pair, parent: u32, out: &mut List(u32)) Abort!void {
+    var lo: usize = 0
+    var hi = pairs.len
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        if (pairs.get(mid) ?? return Ok()).parent < parent { lo = mid +% 1 } else { hi = mid }
+    }
+    while pairs.get(lo) is Some(pr) {
+        if pr.parent != parent { break }
+        out.push(pr.node)?
+        lo = lo +% 1
+    }
+    Ok()
+}
+
+// How node `id` is sent: its kind, its name (into `names`) and its kids (into
+// `kids`); the result's second half is where a call's arguments start among
+// the kids (0: not a call).
+fn wire_node(
+    t: &Tree,
+    imps: []u8,
+    text: []u8,
+    pairs: []Pair,
+    id: NodeId,
+    names: &mut List(u8),
+    kids: &mut List(u32),
+) Abort!(syntax.Kind, u32) {
+    let a = &t.a
+    let n = a.get(id) ?? return Ok((syntax.Kind.Other, 0))
+    if literal_kind(&n.kind) is Some(lk) {
+        add(names, lk)?
+        return Ok((syntax.Kind.Literal, 0))
+    }
+    let kind = match n.kind {
+        Kind.Call(c) => {
+            let k = match method_of(t, imps, &c)? {
+                Some(m) => {
+                    let (name, base) = m
+                    add(names, a.name(name))?
+                    kids.push(base.i as u32)?
+                    syntax.Kind.Method
+                },
+                None => {
+                    add(names, text_at(text, span_of(a, c.callee)))?
+                    kids.push(c.callee.i as u32)?
+                    syntax.Kind.Call
+                },
+            }
+            for arg in a.list(c.args) { kids.push(arg.i as u32)? }
+            return Ok((k, 1))
+        },
+        Kind.Field(f) => {
+            if is_module_path(t, imps, id)? {
+                add(names, text_at(text, n.span))?
+                return Ok((syntax.Kind.Name, 0))
+            }
+            add(names, a.name(f.name))?
+            kids.push(f.base.i as u32)?
+            return Ok((syntax.Kind.Field, 0))
+        },
+        Kind.Name(nm) => {
+            add(names, a.name(nm.ident))?
+            return Ok((syntax.Kind.Name, 0))
+        },
+        Kind.StructLit(s) => {
+            add(names, text_at(text, span_of(a, s.ty)))?
+            syntax.Kind.StructLit
+        },
+        Kind.FnDecl(d) => {
+            add(names, a.name(d.name))?
+            syntax.Kind.Fn
+        },
+        Kind.Match(_) => syntax.Kind.Match,
+        Kind.For(_) => syntax.Kind.For,
+        Kind.If(_) => syntax.Kind.If,
+        Kind.Block(_) => syntax.Kind.Block,
+        Kind.Unary(_) | Kind.Binary(_) | Kind.Try(_) | Kind.Cast(_) => syntax.Kind.Op,
+        _ => syntax.Kind.Other,
+    }
+    kids_of(pairs, id.i as u32, kids)?
+    Ok((kind, 0))
+}
+
+// One node of a tree being sent: `up` is its parent's slot, `size` its subtree's nodes.
+const Sent = struct {
+    node: u32,
+    kind: syntax.Kind,
+    name_start: u32,
+    name_len: u32,
+    kids: u32,
+    first_arg: u32,
+    size: u32,
+    up: u32,
+}
+
+fn u32_of(n: usize) Abort!u32 { Ok(u32.try_from(n) ?? return Err(Abort.Internal)) }
+
+// The request about finding `f` of rule `r` (std.syntax "the wire"): what to run, the file, the match's code and its
+// tree in source order, each node with its kids right after it.
+fn request(
+    t: &Tree,
+    imps: []u8,
+    path: []u8,
+    text: []u8,
+    pairs: []Pair,
+    f: &Finding,
+    r: &Rule,
+    ask: u8,
+    out: &mut List(u8),
+) Abort!void {
+    var order = List(Sent).init(out.alloc)
+    defer order.deinit()
+    var names = List(u8).init(out.alloc)
+    defer names.deinit()
+    var stack = List((u32, u32)).init(out.alloc)
+    defer stack.deinit()
+    var kids = List(u32).init(out.alloc)
+    defer kids.deinit()
+    stack.push((f.node.i as u32, NO_NODE))?
+    while stack.pop() is Some(top) {
+        let (ni, up) = top
+        let id = node_at(ni) ?? continue
+        kids.clear()
+        let ns = names.len()
+        let (kind, first) = wire_node(t, imps, text, pairs, id, &mut names, &mut kids)?
+        let slot = u32_of(order.len())?
+        order.push(Sent {
+            node: ni,
+            kind: kind,
+            name_start: u32_of(ns)?,
+            name_len: u32_of(names.len() -% ns)?,
+            kids: u32_of(kids.len())?,
+            first_arg: first,
+            size: 1,
+            up: up,
+        })?
+        // The first kid on top, so that it comes next.
+        var k = kids.len()
+        while k > 0 {
+            k = k -% 1
+            stack.push((*(kids.get(k) ?? continue), slot))?
+        }
+    }
+    var i = order.len()
+    while i > 0 {
+        i = i -% 1
+        let s = *(order.get(i) ?? continue)
+        if order.get_mut(s.up as usize) is Some(p) { p.size = p.size +% s.size }
+    }
+    out.clear()
+    out.push(syntax.WIRE_ASK)?
+    runner.put_u32(out, r.plugin)?
+    runner.put_u32(out, r.index)?
+    out.push(ask)?
+    runner.put_bytes(out, path)?
+    runner.put_bytes(out, text.slice(f.start as usize, f.end as usize) ?? "")?
+    runner.put_bytes(out, names.as_slice())?
+    runner.put_u32(out, u32_of(order.len())?)?
+    for s in order.iter() {
+        let sp = span_of(&t.a, node_at(s.node) ?? continue)
+        let start = sp.start.max(f.start).min(f.end)
+        let end = sp.end.max(start).min(f.end)
+        out.push(syntax.wire_kind(s.kind))?
+        for v in &[
+            start -% f.start,
+            end -% f.start,
+            s.name_start,
+            s.name_len,
+            t.line(start),
+            t.col(start),
+            s.kids,
+            s.first_arg,
+            s.size,
+        ] {
+            runner.put_u32(out, v)?
+        }
+    }
+    Ok()
+}
+
+// Asks the plugins' program about the findings whose rules have code: marks those its `where` refuses `dropped`,
+// keeps its `fix` replacements in `fixes`.  True after a message that the program crashed or did not answer: it is
+// stopped, and the findings of rules with code are dropped from then on.
+fn ask_code(
+    set: &mut Set,
+    t: &Tree,
+    imps: []u8,
+    path: []u8,
+    text: []u8,
+    found: []mut Finding,
+    fixes: &mut List(u8),
+    notes: &mut Notes,
+) Abort!bool {
+    var pairs = List(Pair).init(fixes.alloc)
+    defer pairs.deinit()
+    var paired = false
+    var req = List(u8).init(fixes.alloc)
+    defer req.deinit()
+    var reply = List(u8).init(fixes.alloc)
+    defer reply.deinit()
+    var why = List(u8).init(fixes.alloc)
+    defer why.deinit()
+    var failed = false
+    var i: usize = 0
+    while i < found.len {
+        let fi = i
+        i = i +% 1
+        let f = *(found.get(fi) ?? continue)
+        // A node the parser made twice is asked about once (`run` reports it once).
+        if fi > 0 {
+            let p = *(found.get(fi -% 1) ?? continue)
+            if same(&p, &f) {
+                if found.get_mut(fi) is Some(m) {
+                    m.dropped = p.dropped
+                    m.fixed = p.fixed
+                    m.fix_start = p.fix_start
+                    m.fix_end = p.fix_end
+                }
+                continue
+            }
+        }
+        let r = *(set.rules.get(f.rule as usize) ?? continue)
+        let fix = if r.level == Level.Rewrite { syntax.WIRE_FIX } else { 0 }
+        let ask = r.code & (syntax.WIRE_WHERE | fix)
+        if ask == 0 { continue }
+        if not set.host.running() {
+            if found.get_mut(fi) is Some(m) { m.dropped = true }
+            continue
+        }
+        if not paired {
+            kid_pairs(t, &mut pairs)?
+            paired = true
+        }
+        request(t, imps, path, text, pairs.as_slice(), &f, &r, ask, &mut req)?
+        why.clear()
+        var asked = set.host.ask(req.as_slice(), &mut reply, &mut why)?
+        let verdict = *(reply.get(0) ?? &255u8)
+        let body = reply.as_slice().slice(5, reply.len()) ?? ""
+        let fixed_ok = verdict == syntax.WIRE_FIXED and
+            runner.le_u32(reply.as_slice().slice(1, 5) ?? "") as usize == body.len
+        if asked == runner.Asked.Answered and
+            verdict != syntax.WIRE_NO and
+            verdict != syntax.WIRE_YES and
+            not fixed_ok {
+            set.host.stop(true, &mut why)?
+            why.clear()
+            add(&mut why, "it answered something that is not an answer")?
+            asked = runner.Asked.Crashed
+        }
+        let m = found.get_mut(fi) ?? continue
+        if asked != runner.Asked.Answered {
+            m.dropped = true
+            failed = true
+            let out = notes.open()
+            position(out, t, path, f.at)?
+            add(out, ": error[")?
+            add(out, set.text(r.name))?
+            if asked == runner.Asked.TimedOut {
+                add(out, "]: the plugin's code did not answer about this match within ")?
+                add_u32(out, u32.try_from(set.host.timeout()) ?? u32.MAX)?
+                add(
+                    out,
+                    " s\n  help: `CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS` changes the limit (0: none); the rules with code are skipped for the rest of the run\n",
+                )?
+            } else {
+                add(out, "]: the plugin's code failed on this match: ")?
+                add(out, why.as_slice())?
+                add(
+                    out,
+                    "\n  help: its own message, if any, is above; the rules with code are skipped for the rest of the run\n",
+                )?
+            }
+            notes.close(f.at)?
+        } else if verdict == syntax.WIRE_NO {
+            m.dropped = true
+        } else if verdict == syntax.WIRE_FIXED {
+            m.fixed = true
+            m.fix_start = u32_of(fixes.len())?
+            add(fixes, body)?
+            m.fix_end = u32_of(fixes.len())?
+        }
+    }
+    Ok(failed)
+}
+
 /// Runs `set`'s rules over `text` (the file `path`): the findings into
 /// `messages`, the rewritten text (when `rewrote`) into `out`.  A file that
 /// does not parse has no findings (the formatter reports it).
 pub fn run(
     alloc: mem.Allocator,
-    set: &Set,
+    set: &mut Set,
     path: []u8,
     text: []u8,
     out: &mut List(u8),
@@ -2753,10 +3331,36 @@ pub fn run(
             if r.skip_tests and in_test(&t, sp.start) { continue }
             let at = report_at(&t.a, set, r, id, sp.start)?
             if any_allow and suppressed(&t, text, set.text(r.name), at, id) { continue }
-            found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end, at: at })?
+            found.push(Finding {
+                rule: rk,
+                node: id,
+                start: sp.start,
+                end: sp.end,
+                at: at,
+                dropped: false,
+                fixed: false,
+                fix_start: 0,
+                fix_end: 0,
+            })?
         }
     }
     found.sort_by(before)?
+    var fixes = List(u8).init(alloc)
+    defer fixes.deinit()
+    if set.code_plugins > 0 {
+        if ask_code(
+            set,
+            &t,
+            imps.as_slice(),
+            path,
+            text,
+            found.as_mut_slice(),
+            &mut fixes,
+            &mut notes,
+        )? {
+            res.failed = true
+        }
+    }
     var last: u32 = 0
     var rep = List(u8).init(alloc)
     defer rep.deinit()
@@ -2770,6 +3374,7 @@ pub fn run(
             if same(&p, f) { continue }
         }
         prev = Some(*f)
+        if f.dropped { continue }
         let r = set.rules.get(f.rule as usize) ?? continue
         if r.level != Level.Rewrite {
             if r.level == Level.Forbid { res.failed = true }
@@ -2777,7 +3382,9 @@ pub fn run(
             continue
         }
         rep.clear()
-        if render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)? is Some(missing) {
+        if f.fixed {
+            add(&mut rep, fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize) ?? "")?
+        } else if render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)? is Some(missing) {
             var note = List(u8).init(alloc)
             defer note.deinit()
             add(&mut note, " (not rewritten: its `rewrite` uses `")?
@@ -2872,6 +3479,9 @@ test "a template fills in arguments and the receiver" {
         rewrite: set.keep("$1.println($2)")?,
         args: Some(2),
         skip_tests: false,
+        code: 0,
+        plugin: 0,
+        index: 0,
     }
     set.rules.push(r)?
     var out = List(u8).init(alloc)
@@ -2879,7 +3489,7 @@ test "a template fills in arguments and the receiver" {
     var msgs = List(u8).init(alloc)
     defer msgs.deinit()
     let src = "import std.io\n\nfn f(o: Out) void {\n    io.println(o, 1)\n    io.println(o)\n}\n"
-    let r = run(alloc, &set, "a.charmi", src, &mut out, &mut msgs)?
+    let r = run(alloc, &mut set, "a.charmi", src, &mut out, &mut msgs)?
     testing.expect(r.rewrote and not r.failed)?
     testing.expect(
         out.as_slice() ==
