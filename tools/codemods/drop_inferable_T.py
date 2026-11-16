@@ -114,9 +114,12 @@ def looks_like_type(text: str) -> bool:
 
 def is_literal(text: str) -> bool:
     """An argument the checker cannot take a type from: a number, array literal, `.Variant`, `null`, `Some(..)`/`None`,
-    or an expression on a constant of a primitive type (`u128.MAX - 1`: `cannot infer T from a literal`)."""
+    or an expression on a constant of a primitive type (`u128.MAX - 1`: `cannot infer T from a literal`), or a
+    SCREAMING_CASE constant, which may be an untyped literal (`clib.CLIB_TRI` from bindgen is `comptime_int`: T065)."""
     t = text.strip()
     if re.fullmatch(rf"(?:{'|'.join(sorted(PRIMS))})\.\w+\b.*", t) or re.match(r"(Some|Ok|Err)\(|None\b", t):
+        return True
+    if re.fullmatch(r"(?:\w+\.)*[A-Z][A-Z0-9_]*", t):
         return True
     return bool(re.match(r"-?\d|&?\[|\.\w|null\b", t)) and not re.match(r"&?\[[^\]]*\]\w", t)
 
