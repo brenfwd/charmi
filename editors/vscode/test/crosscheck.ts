@@ -29,9 +29,11 @@ interface LexToken {
   start: number;
   end: number;
   lines: number;
+  last_end: number;
   suffix: string | null;
   is_byte: boolean;
   is_raw: boolean;
+  is_hex: boolean;
   escaped: boolean;
   invalid: boolean;
 }
@@ -103,7 +105,8 @@ function acceptable(k: LexToken, t: TmToken): boolean {
     case "float":
       return lastIs(t, "constant.numeric.float.", "entity.name.type.numeric.");
     case "str":
-      return has(t, k.is_raw ? "string.quoted.other.raw." : "string.quoted.double.");
+      if (k.is_raw) return has(t, "string.quoted.other.raw.");
+      return has(t, k.is_hex ? "string.quoted.double.hex." : "string.quoted.double.");
     case "char":
       return has(t, k.is_byte ? "string.quoted.single.byte." : "string.quoted.single.char.");
     case "builtin":
@@ -136,11 +139,13 @@ async function checkFile(file: string, lex: LexResult): Promise<string[]> {
   const owner: Int32Array[] = lines.map((l) => new Int32Array(l.length).fill(-1));
   lex.tokens.forEach((k, idx) => {
     for (let c = k.start; c < k.end; c++) owner[k.line][c] = idx;
-    // continuation lines of a multiline raw string: from the `\\` to the end
+    // continuation lines of a multiline raw string (from the `\\` to the end)
+    // or hex byte string (to the closing `"` on its last line)
     for (let d = 1; d < k.lines; d++) {
       const ln = lines[k.line + d];
       const from = ln.search(/\S/);
-      for (let c = Math.max(from, 0); c < ln.length; c++) owner[k.line + d][c] = idx;
+      const to = d === k.lines - 1 ? Math.min(k.last_end, ln.length) : ln.length;
+      for (let c = Math.max(from, 0); c < to; c++) owner[k.line + d][c] = idx;
     }
   });
 
@@ -206,7 +211,7 @@ async function main(): Promise<number> {
   let failures = 0;
   for (const f of files) {
     const lex = lexed[f];
-    const lexErrors = lex.errors.filter((e) => /^S00[2-6]$/.test(e.code));
+    const lexErrors = lex.errors.filter((e) => /^S00[2-6]$|^S011$/.test(e.code));
     if (lexErrors.length > 0) {
       skipped++;
       continue;

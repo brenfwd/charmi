@@ -329,6 +329,12 @@ are kept too, the tokens unchanged.
 * `kind`: `"ident"`, `"int"`, `"float"`, `"str"`, `"char"`, `"kw"`,
   `"punct"`, `"builtin"` (`@name`), `"group"` (a raw brace group, phase
   4f), `"eof"`.
+* A hex byte string `x"de ad"` (`Lexer.lex_hex_string`, decision
+  hex-bytes-literal) is a `"str"` token whose value is the decoded bytes; its
+  text (which may span lines) starts with `x"`.  A group with a non-hex
+  character (`bad_hex_digit`) or an odd digit count (`odd_hex_group`) is
+  S011 with a help; with no closing `"` it is S002 and ends at its first
+  line.  The formatter prints a multi-line one with `Trivia.hex_string`.
 * Raw brace groups (phase 4f, decisions D-180, D-190): `lexer.GroupMarker`
   decides from the tokens so far whether a plain `{` is in a candidate
   argument position -- the first token after a call's `(` or after a `,`

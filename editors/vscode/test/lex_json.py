@@ -6,8 +6,9 @@ Usage (from the repository root)::
 
 For each file the output has ``tokens`` (kind, text, 0-based line, UTF-16
 start/end columns on that line -- VS Code's coordinates; a token spanning
-several lines, i.e. a multiline raw string, is clipped to its first line and
-reported with ``lines``), and ``errors`` (lexer diagnostic codes with
+several lines, i.e. a multiline raw string or hex byte string, is clipped to
+its first line and reported with ``lines`` and ``last_end``, its end column on
+its last line), and ``errors`` (lexer diagnostic codes with
 1-based lines).  The tokens are charmc's `check --emit-tokens` dump, errors
 its `--error-format=short` lines.  A raw brace group (``group`` token, phase
 4f, decisions D-180) is flattened into its braces and inner tokens, so the
@@ -62,8 +63,8 @@ def dump(path: str) -> dict:
         sm = SUFFIX.search(extra)
         words = extra.split()
         toks.append({"kind": kind, "text": tok_text, "line": line - 1, "start": start16, "end": end16,
-                     "lines": n_lines, "suffix": sm.group(1) if sm else None, "is_byte": "byte" in words,
-                     "is_raw": "raw" in words, "escaped": "escaped" in words, "invalid": "invalid" in words})
+                     "lines": n_lines, "last_end": utf16_len(tok_text.split("\n")[-1].rstrip("\r")), "suffix": sm.group(1) if sm else None, "is_byte": "byte" in words,
+                     "is_raw": "raw" in words, "is_hex": tok_text.startswith('x"'), "escaped": "escaped" in words, "invalid": "invalid" in words})
 
     for raw in p.stdout.split("\n"):
         m = GROUP.match(raw)
