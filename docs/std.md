@@ -853,16 +853,10 @@ See examples/39_compress.charmi.
 constant-time helpers, `Secret(N)` key material, AES-256-GCM and
 ChaCha20-Poly1305 for new protocols, and AES-128-CFB8 and RSA PKCS#1 v1.5
 for old protocols that require them (std.pipe's layers over them:
-"Encryption" in the std.pipe section).  RSA and TLS call OpenSSL 3, so
-they are not in std but in the package `crypto` (`packages/crypto`, decision crypto-pkg): a program lists it
-under `[dependencies]` (`crypto = { path = "../packages/crypto" }`), imports `crypto.rsa` / `crypto.tls`, and
-only then links `-lcrypto` (`-lssl` for TLS); `import std.crypto.rsa` is N001 with that help.  The ciphers are
-std's own and link nothing (D-3044, D-3045): AES runs on AES-NI and
-PCLMULQDQ (x86-64) or the ARMv8 AES and PMULL instructions where the CPU
-has them (`arch.cpu_has`, checked when a key is set up), else on a
-constant-time portable path (bit-sliced S-box, no secret-indexed table;
-wasm32 always); ChaCha20-Poly1305 is constant time by construction.
-`std.crypto.random` and `std.crypto.ct` link nothing either.
+"Encryption" in the std.pipe section).  Everything is aws-lc, the only crypto library: `std.awslc` is its raw binding,
+`std.crypto.*` the safe API, and charmc links the vendored `libcrypto.a` (`tools/awslc_build.py`) into any program that
+imports it, statically, on every target.  RSA is `std.crypto.sign.rsa` and `std.crypto.pke`, TLS is `std.crypto.tls`;
+there is no OpenSSL, no package `crypto` and no `--openssl` flag.
 
 Planned reorganization (docs/decisions/unassigned/awslc-safe.md): one crypto over aws-lc.  Each family slice
 replaces its own placeholder line below with its paragraph.
@@ -1930,9 +1924,7 @@ the host).  The differences a program can notice:
   with `EEXIST`, and reports a `Waker`'s wake-up once (`reset` has nothing to do).
 * Page sizes differ (4 KiB, up to 64 KiB, 16 KiB): thread stacks are rounded up
   to them.
-* OpenSSL (the package `crypto`'s `rsa` and `tls`) links `-lcrypto` everywhere; on a
-  Mac with Homebrew pass `--link-arg -L$(brew --prefix openssl@3)/lib` (or put it
-  in `[build] link_args`).
+* aws-lc (`std.crypto`) is vendored and linked statically on every target; no system libcrypto or `--link-arg` is needed.
 
 Per-OS code of your own is `match target.os` or `comptime if target.is_macos()`
 (std.target, `is_linux` / `is_macos` / `is_windows`, `is_static`, `macos_min`): only the
@@ -1960,9 +1952,8 @@ musl target and `--static` never means static glibc.  It is for x86-64 and
 AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.py`
 builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmc/llvm-libc`; about
 two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
-`$CHARMI_LLVM_LIBC` name another install.  `tools/openssl_build.py` builds the OpenSSL
-`libcrypto.a` that `std.crypto` links (below; `--openssl DIR`, `[build] openssl` or
-`$CHARMI_OPENSSL` name another).  `std.target.is_static()` is a compile-time
+`$CHARMI_LLVM_LIBC` name another install.  `tools/awslc_build.py` builds the aws-lc
+`libcrypto.a` that `std.crypto` links (below).  `std.target.is_static()` is a compile-time
 `bool` (`comptime if target.is_static()` folds).
 
 A static executable is a static-PIE (phase 7f, decisions D-501..D-506): position
@@ -2005,30 +1996,19 @@ limit is exact everywhere.  So files, pipes, sockets,
   `domain` list and `options ndots: timeout: attempts:`; no `nsswitch.conf`, mDNS or
   LDAP, no TCP fallback (a truncated answer keeps the addresses that fit), no RFC 6724
   sorting (the results come in the order found) and `AI_ADDRCONFIG` is ignored.
-* **OpenSSL is built from source for LLVM-libc** (D-459).  A distribution's `libcrypto.a` is
-  built for glibc, so `tools/openssl_build.py` compiles OpenSSL 3.5 LTS (pinned, sha256-checked)
-  against the LLVM-libc entry's headers and links the result into a program that uses
-  the package `crypto` (`crypto.rsa`, `crypto.tls`) or an `@link("crypto")` (the ciphers are native, D-3044); a program without them links no
-  OpenSSL (a static hello is 0.7 MB, a crypto program 5.9 MB, 4.8 MB stripped).  Only
-  `libcrypto` is built (no `libssl`: std has no TLS), with no engines, dynamic loading,
-  legacy provider, stdio or posix-io BIOs or config file, and `getrandom` as the
-  only entropy source; what LLVM-libc 22.1.2 lacked (`pthread_cond_*`, `getegid`, `usleep`)
-  LLVM-libc's main branch has (D-500), so OpenSSL is compiled against the entry's headers alone.  The entry
-  is `openssl-3.5.9-<arch>-<recipe>` in the LLVM-libc cache, tied to the libc recipe it was built
-  against.  The version is the entry's (the dynamic build uses the host's libcrypto, 3.2 or
-  later).  A missing entry is D012 "no OpenSSL for `<triple>`" with the build command; the build
-  needs `perl` (5, core modules), the `gnumake` wheel of the `libcbuild` group and, once, the
-  network for the 53 MB source tarball.
+* **aws-lc is built from source for LLVM-libc.**  A distribution's `libcrypto.a` is built for glibc, so
+  `tools/awslc_build.py` compiles aws-lc (pinned, sha256-checked) against the LLVM-libc entry's headers into
+  `awslc-<version>-<arch>-<recipe>` in the cache; charmc links it into a program that imports `std.awslc` or
+  `std.crypto` or has an `@link("crypto")`.  Only `libcrypto` is built.  A missing entry is D012 with the build command
+  (it needs cmake, ninja and, once, the network).
 * C code linked in (`--link-arg`) sees LLVM-libc, not glibc: its headers are `<install>/include`, and
   `fflush(NULL)` crashes there (flush the stream itself).
 * A C function the program declares that LLVM-libc lacks (`dlopen`, `gethostbyname`) is
   D012 at compile time, naming the declaration, not a linker error.  `@link("dl")` and
   `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
-  checked against the OpenSSL entry's `libcrypto.a`; objects given with `--link-arg` are
-  linked as they are and their undefined symbols are checked too.  A program that imports
-  `crypto.rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
-  entry; an `--openssl` directory of another architecture, or a damaged `libcrypto.a`, is a
-  D012 naming it (D-460).
+  checked against the aws-lc entry's `libcrypto.a`; objects given with `--link-arg` are
+  linked as they are and their undefined symbols are checked too.  An aws-lc directory of another architecture,
+  or a damaged `libcrypto.a`, is a D012 naming it (D-460).
 
 ### C's `malloc` in static builds (phase 7g, decisions D-507..D-513)
 

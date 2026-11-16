@@ -740,11 +740,10 @@ if __name__ == "__main__":
 
 
 STATIC_CRYPTO_FILES = {
-    "charmi.toml": '[package]\nname = "staticcrypto"\n\n[build]\nstatic = true\n\n[dependencies]\n'
-                   'crypto = { path = "' + os.path.join(ROOT, "packages", "crypto") + '" }\n',
+    "charmi.toml": '[package]\nname = "staticcrypto"\n\n[build]\nstatic = true\n',
     "src/main.charmi": """\
         import std.crypto.aead
-        import crypto.rsa.RsaPublicKey
+        import std.crypto.sign.rsa.RsaPublicKey
         import wrapper
 
         pub fn main() i32 { wrapper.f() }

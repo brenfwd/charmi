@@ -81,7 +81,6 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 47. [Line and datagram framing](47-line-framing.md) (`pipe.Lines`, `pipe.Delimited`, `pipe.Datagrams`)
 48. [Switching protocols](48-protocol-upgrade.md) (`upgrade_to`)
-53. [TLS](53-tls.md) (`tls.connect`, `tls.dial`, `Config.with_roots_pem`)
 
 ## Auditing and testing tools
 

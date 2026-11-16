@@ -22,12 +22,11 @@ The source is cached by tools/deps.py; the entries go where the LLVM-libc entrie
     awslc-<version>-<arch>-<recipe hash>/
         lib/libcrypto.a  lib/libssl.a  include/openssl/  LICENSE  UNDEFINED  VERSION  COMPLETE
 
-An entry has exactly the layout of an OpenSSL entry (tools/openssl_build.py); charmc
-links it for a program's `@link("crypto")` / `@link("ssl")` with no flag, statically
+charmc links an entry for a program's `@link("crypto")` / `@link("ssl")` with no flag, statically
 (docs/internals.md "Vendored dependencies").
 libssl is NOT built: aws-lc's ssl/ is C++ and LLVM-libc has no libc++ (a follow-up slice), so
 ``lib/libssl.a`` is an empty placeholder.  The recipe hash includes the LLVM-libc entry's recipe hash.  The undefined-symbol
-audit of openssl_build runs: every symbol the archives need must come from the libc
+audit of tools/cbuild.py runs: every symbol the archives need must come from the libc
 entry or the compiler-rt builtins.  Run it in CLAUDE.md's memory-capped scope
 (``./x run -- uv run python tools/awslc_build.py``).
 """

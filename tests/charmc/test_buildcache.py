@@ -1139,7 +1139,7 @@ def host_llvm_libc() -> str | None:
     if not os.path.isdir(root):
         return None
     found = [os.path.join(root, d) for d in sorted(os.listdir(root))
-             if "-x86_64-" in d and not d.startswith("openssl-") and os.path.isfile(os.path.join(root, d, "COMPLETE"))]
+             if "-x86_64-" in d and not d.startswith(("openssl-", "awslc-", "sqlite-")) and os.path.isfile(os.path.join(root, d, "COMPLETE"))]
     return found[-1] if found else None
 
 
@@ -1154,12 +1154,11 @@ class StaticBuildTests(CacheCase):
             self.skipTest("no x86-64 LLVM-libc on this host (`uv run python tools/llvm_libc_build.py`)")
         self.libc = os.path.join(self.tmp, "libc")
         shutil.copytree(libc, self.libc)
-        self.no_openssl = {"CHARMI_OPENSSL": os.path.join(self.tmp, "none")}
         self.prog = os.path.join(self.out, "prog")
         self.args = ["build", "src/main.charmi", "-o", self.prog, "--static", "--llvm-libc", self.libc]
 
     def static_build(self, args: list[str] | None = None) -> tuple[Result, str]:
-        return self.compile(args or self.args, (self.prog,), self.no_openssl)
+        return self.compile(args or self.args, (self.prog,))
 
     def test_static_build_is_stored_and_hits(self) -> None:
         r1, o1 = self.static_build()
@@ -1184,7 +1183,7 @@ class StaticBuildTests(CacheCase):
         # An empty archive in place of libm.a: valid, and nothing of this program is in it.
         with open(os.path.join(self.libc, "lib", "libm.a"), "wb") as f:
             f.write(b"!<arch>\n")
-        r = self.run_charmc(self.args + ["--explain-cache"], (self.prog,), self.no_openssl)
+        r = self.run_charmc(self.args + ["--explain-cache"], (self.prog,))
         lines = [ln for ln in r.stderr.decode().splitlines() if ln.startswith("cache: ")]
         self.assertEqual(r.status, 0, r.show())
         self.assertTrue(any("miss: the file `" in ln and ln.endswith("lib/libm.a` changed") for ln in lines),
