@@ -6,8 +6,8 @@
 // - it is not a parameter, has a slot and a `storage_live`;
 // - every instruction that names it runs where it is live on every path (after a `storage_live`, before a
 //   `storage_dead`), and no `storage_live` of it runs where it may still be live;
-// - its address does not leave the borrow checker's sight: no raw address of it, no reference to it cast to a raw
-//   pointer.  A reference that outlives the scope is a borrow error, so the other references end inside it.
+// - its address does not leave the borrow checker's sight: no raw address of it, and it is not borrowed in a function
+//   that casts to a raw pointer.  A reference that outlives the scope is a borrow error, so the other references end inside it.
 // When unsure the local keeps its slot for the whole function, as before.
 
 import cir
@@ -17,9 +17,12 @@ import cir.Rvalue
 import cir.Terminator
 import codegen.is_novalue
 import diagnostics.Abort
+import ids.TypeId
 import ranges.inst_uses_defs
 import ranges.operand_local
 import std.collections.List
+import types.Ty
+import types.Types
 
 const NONE: u32 = 0xFFFF_FFFF
 const WORD_BITS: u32 = 64
@@ -39,6 +42,7 @@ fn put(set: &mut List(u64), i: u32, on: bool) Abort!void {
 /// `marked[l]`: local `l` of `f` gets lifetime markers at its `storage_live` / `storage_dead` (over blocks `reach`).
 pub fn marked_locals(
     c: &Cir,
+    ts: &mut Types,
     f: &cir.Function,
     reach: []cir.BlockId,
     marked: &mut List(bool),
@@ -47,7 +51,7 @@ pub fn marked_locals(
     for _ in 0u32..f.locals.len { marked.push(false)? }
     var escaped = List(bool).init(marked.alloc)
     defer escaped.deinit()
-    escaping_locals(c, f, reach, &mut escaped)?
+    escaping_locals(c, ts, f, reach, &mut escaped)?
     // `slot[l]`: the bit of a candidate local, NONE for the others.
     var slot = List(u32).init(marked.alloc)
     defer slot.deinit()
@@ -78,50 +82,44 @@ pub fn marked_locals(
     Ok()
 }
 
-/// `escaped[l]`: a raw address of local `l` is taken, or a reference to it is cast (to a raw pointer).
+/// `escaped[l]`: a raw address of local `l` is taken, or `l` is borrowed in a function that casts anything to a raw
+/// pointer (a reference can reach that cast through copies, fields or `IndexRef`, so every borrowed local counts).
 fn escaping_locals(
     c: &Cir,
+    ts: &mut Types,
     f: &cir.Function,
     reach: []cir.BlockId,
     escaped: &mut List(bool),
 ) Abort!void {
     escaped.clear()
-    // `ref_of[t]`: the local whose storage the whole local `t` was last assigned a reference to, or NONE.
-    var ref_of = List(u32).init(escaped.alloc)
-    defer ref_of.deinit()
+    var borrowed = List(bool).init(escaped.alloc)
+    defer borrowed.deinit()
     for _ in 0u32..f.locals.len {
         escaped.push(false)?
-        ref_of.push(NONE)?
+        borrowed.push(false)?
     }
+    var casts_to_pointer = false
     for bid in reach {
         let bb = *c.block(f, bid)?
         for ins in c.inst_list(&bb) {
             let Inst.Assign(a) = ins else { continue }
             match a.value {
                 Rvalue.RawAddr(r) => { *escaped.get_mut(r.place.local as usize)? = true },
-                Rvalue.Ref(r) => if a.dest.proj.len == 0 and not c.has_deref(r.place) {
-                    *ref_of.get_mut(a.dest.local as usize)? = r.place.local as u32
-                },
+                Rvalue.Ref(r) => { *borrowed.get_mut(r.place.local as usize)? = true },
+                Rvalue.Cast(x) => if is_raw_pointer(ts, x.to_ty) { casts_to_pointer = true },
+                Rvalue.BitCast(x) => if is_raw_pointer(ts, x.to_ty) { casts_to_pointer = true },
                 _ => {},
             }
         }
     }
-    for bid in reach {
-        let bb = *c.block(f, bid)?
-        for ins in c.inst_list(&bb) {
-            let Inst.Assign(a) = ins else { continue }
-            let src = match a.value {
-                Rvalue.Cast(x) => operand_local(x.operand),
-                Rvalue.BitCast(x) => operand_local(x.operand),
-                _ => continue,
-            }
-            if src < 0 { continue }
-            let l = *ref_of.get(src as usize)?
-            if l != NONE { *escaped.get_mut(l as usize)? = true }
-        }
+    if not casts_to_pointer { return Ok() }
+    for l in 0usize..borrowed.len() {
+        if *borrowed.get(l)? { *escaped.get_mut(l)? = true }
     }
     Ok()
 }
+
+fn is_raw_pointer(ts: &Types, t: TypeId) bool { ts.kind(t) is Ty.RawPtr(_) }
 
 /// `bad[k]`: tracked local `k` (`slot[l] == k`) is named where it may be dead, or started where it may be live.
 /// Two forward analyses over the blocks: `must` (live on every path; meet: intersection) and `may` (live on some
