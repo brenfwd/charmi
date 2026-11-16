@@ -91,7 +91,8 @@ wait at amber: 3 s
 - `Map` and `Set` keys can be integers, `[]u8`, `Str`, payload-free enums, tuples and structs of keys. Floats are
   not keys.
 - Iterate with `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()`.
-- `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error.
+- `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error at
+  the second entry.
   `static_map(&[..])` takes `K` and `V` from the entries: a string literal is `[]u8`, an integer literal `i32` unless
   suffixed (`80u16`); `static_map([]u8, u16, &[("http", 80)])` names them. Once one entry names an enum key
   (`Light.Red`), the others write `.Amber`.
