@@ -173,10 +173,10 @@ false at the end with nothing appended: one `var line` before the loop,
 * `std.os.signal`: `Signal` (`Interrupt`, `Terminate`, `Hangup`; `number`,
   `exit_code`, `name`), `listen(env.signals(), ...)`, `Listener`
   (linear: `stop`), `ListenError` -- see "Signals" below.
-* `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
-  `SystemTime`, `UNIX_EPOCH`, `Clock`; `Backoff` (retry delays: exponential
-  with full jitter, capped, `next()` None after the last attempt) and `TokenBucket`
-  (a rate limit, `try_take(clock)`), both repeatable under `manual_clock()`.
+* `std.time`: `Duration` (checked or saturating arithmetic; `Duration.parse("1h30m")`, and `{}` writes
+  `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock`;
+  `Backoff` (retry delays: exponential with full jitter, capped, `next()` None after the last attempt) and
+  `TokenBucket` (a rate limit, `try_take(clock)`), both repeatable under `manual_clock()`.
 * `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
   `std.meta.ast` builds `Ast(.Expr)` nodes.  A macro documents what it emits
   with the attribute `///` is sugar for: `let d = meta.lit(text)`, then
@@ -1087,7 +1087,9 @@ doc.deinit()                                                       // after the 
   `Document`: `doc.deinit()` while one is used later is `L008`.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
-  `line_col(text)`).  `ParseOptions { max_depth: 128, max_nodes: 1 << 24 }`.  The parser is a loop (nesting costs
+  `line_col(text)`); `{}` prints `unexpected byte at byte 13`.  A `DecodeError` prints with `{}` too, and
+  `e.explain(&doc, w)` names where it is: `.members[1].age: a value is of the wrong JSON kind for the field's type
+  (found a string)` (`doc.write_path(id, w)` writes a node's path).  `ParseOptions { max_depth: 128, max_nodes: 1 << 24 }`.  The parser is a loop (nesting costs
   heap, not stack): 10,000 nested brackets with a larger `max_depth` is fine.
 * **Writing.** `json.Writer.init(dyn io.Writer(&mut out), json.Pretty { indent: 2 })` onto stdout, a `File`, a hasher,
   `StrBuf(N)` or `json.write.ListWriter`; `begin_object`, `key`, `end_object`, `begin_array`, `end_array`,

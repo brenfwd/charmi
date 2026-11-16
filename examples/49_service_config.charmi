@@ -1,0 +1,92 @@
+// A service's settings from flags, environment and a config file, then a
+// JSON report of them (ergo-scan-3b).
+//
+// One struct declares the options: `cli` layers flag > environment > config
+// file > default, checks every value against its type (a `Range`, an enum, a
+// `Duration` such as `1h30m`) and names the key of a bad one.  A config key
+// may be written `log_level` or `log-level`.  `json.encode` writes any struct;
+// `json.decode` reads one back, and `DecodeError.explain` says where a
+// document is wrong (`.workers: ...`).
+import std.cli
+import std.io
+import std.json
+import std.time.Duration
+
+pub const Level = enum { Debug, Info, Warn }
+
+@cli.arg("A service.", config = true)
+pub const Settings = struct {
+    @cli.arg("Port to listen on", default = "8080", env = "PORT") pub port: Range(u16, 1, 65536),
+    @cli.arg("Worker threads", default = "4") pub workers: Range(u32, 1, 257),
+    @cli.arg("Log level", default = "info") pub log_level: Level,
+    @cli.arg("Idle connections close after this", default = "5m") pub idle: Duration,
+}
+
+// What the report holds: plain fields, so it encodes and decodes as is.
+pub const Report = struct {
+    pub port: u16,
+    pub workers: u32,
+    pub idle_secs: u64,
+}
+
+const CONFIG: []u8 = "workers = 16\nlog_level = \"warn\"\nidle = \"1h30m\"\n"
+
+fn settings(words: [][]u8, env: [][]u8, config: []u8, w: dyn io.Writer) io.IoError!?Settings {
+    let argv = cli.ConfigArgv { words: words, env: env, config: config }
+    match cli.try_with_config(Settings, &argv) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) => {
+            e.write_to(w)?
+            Ok(None)
+        },
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+
+    let words: [3][]u8 = ["service", "--port", "9000"]
+    let vars: [1][]u8 = ["PORT=7000"]  // the flag wins over the environment
+    if settings(&words, &vars, CONFIG, dyn io.Writer(&mut out))? is Some(s) {
+        out.println(
+            "port {}, {} workers, warn: {}, idle {}",
+            s.port,
+            s.workers,
+            s.log_level == Level.Warn,
+            s.idle,
+        )?
+        let r = Report {
+            port: s.port as u16,
+            workers: s.workers as u32,
+            idle_secs: s.idle.as_secs()
+        }
+        let bytes = json.to_bytes(Report, env.allocator(), &r)?
+        defer bytes.deinit()
+        out.println("{}", bytes.as_slice())?
+    }
+
+    let plain: [1][]u8 = ["service"]
+    let none: [0][]u8 = []
+    _ = settings(&plain, &none, "workers = 0\n", dyn io.Writer(&mut out))?  // a bad value names its key
+
+    let doc = json.parse(
+        env.allocator(),
+        "{\"port\": 80, \"workers\": \"many\", \"idle_secs\": 1}",
+    )?
+    defer doc.deinit()
+    match json.decode(Report, env.allocator(), doc.root()) {
+        Ok(r) => out.println("decoded port {}", r.port)?,
+        Err(e) => {
+            e.explain(&doc, dyn io.Writer(&mut out))?
+            out.println("")?
+        },
+    }
+    Ok()
+}
+
+// expect-output:
+// port 9000, 16 workers, warn: true, idle 1h30m0s
+// {"port":9000,"workers":16,"idle_secs":5400}
+// error: `--workers 0`: must be 1..256 (from the config file, key `workers`)
+// .workers: a value is of the wrong JSON kind for the field's type (found a string)

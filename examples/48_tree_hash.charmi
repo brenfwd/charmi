@@ -1,0 +1,124 @@
+// Hash every `.txt` file under a directory tree, in parallel (ergo-scan-3b).
+//
+// The tree walk is a function marked `@recursive` (safe code may not recurse
+// without a bound, spec 5.5); each file is hashed on a scoped thread, which
+// may borrow `&Fs` because the filesystem capability is `Sync`.  The handles
+// are joined in order, so the output is deterministic.
+import std.collections.List
+import std.fs
+import std.fs.FileKind
+import std.fs.path
+import std.hash.sha256
+import std.io
+import std.mem.Allocator
+import std.str.String
+import std.thread
+
+const STACK: usize = 256 * 1024
+
+// Appends the paths of the `.txt` files under `dir` to `out`, skipping hidden entries.
+@recursive(max_depth = 64)
+fn walk(fs: &fs.Fs, alloc: Allocator, dir: []u8, out: &mut List(String)) !void {
+    var d = fs.read_dir(dir)?
+    defer d.close()
+    for try e in &mut d {
+        let name = e.name()
+        if name.len > 0 and name[0] == b'.' { continue }
+        let full = path.join(alloc, dir, name)?
+        if e.kind().is(FileKind.Dir) {
+            defer full.deinit()
+            walk(fs, alloc, full.as_bytes(), out)?
+        } else if (path.extension(name) ?? "") == "txt" {
+            out.push(full)?
+        } else {
+            full.deinit()
+        }
+    }
+    d.close()?
+    Ok()
+}
+
+// The SHA-256 of the file at `p`, or None when it cannot be read.
+fn hash_file(fs: &fs.Fs, alloc: Allocator, p: []u8) ?[32]u8 {
+    match fs.read_file(alloc, p) {
+        Ok(bytes) => {
+            let d = sha256.digest(bytes.as_slice())
+            bytes.deinit()
+            Some(d)
+        },
+        Err(_) => None,
+    }
+}
+
+fn make_tree(fs: &fs.Fs) !void {
+    fs.create_dir("tree_hash.d")?
+    fs.create_dir("tree_hash.d/a")?
+    fs.create_dir("tree_hash.d/.git")?
+    fs.write_file("tree_hash.d/a/one.txt", "one\n")?
+    fs.write_file("tree_hash.d/two.txt", "two\n")?
+    fs.write_file("tree_hash.d/skip.log", "not hashed\n")?
+    fs.write_file("tree_hash.d/.git/HEAD", "hidden\n")?
+    Ok()
+}
+
+fn remove_tree(fs: &fs.Fs) !void {
+    fs.remove_file("tree_hash.d/a/one.txt")?
+    fs.remove_file("tree_hash.d/two.txt")?
+    fs.remove_file("tree_hash.d/skip.log")?
+    fs.remove_file("tree_hash.d/.git/HEAD")?
+    fs.remove_dir("tree_hash.d/.git")?
+    fs.remove_dir("tree_hash.d/a")?
+    fs.remove_dir("tree_hash.d")?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let alloc = env.allocator()
+    let fs = env.fs()
+    make_tree(fs)?
+    var files = List(String).init(alloc)
+    defer files.deinit()
+    walk(fs, alloc, "tree_hash.d", &mut files)?
+    files.sort_by(fn (a: &String, b: &String) bool { a.as_bytes() < b.as_bytes() })?
+
+    // Start a thread per file (fine for a handful), then join them in order.
+    var hashes = List(?[32]u8).init(alloc)
+    defer hashes.deinit()
+    hashes.reserve(files.len())?  // so that collecting a result below cannot fail
+    var scope = thread.Scope.init(alloc)
+    var running = List(thread.ScopedHandle(?[32]u8)).init(alloc)
+    for f in files.as_slice() {
+        let p = f.as_bytes()
+        let job = fn |fs, alloc, p| () { hash_file(fs, alloc, p) }
+        match scope.spawn(STACK, job) {
+            Ok(h) => { _ = running.try_push(h).or_else_back(fn (h) { _ = h.join() }) },
+            Err((_, f)) => { _ = f() },  // could not start a thread
+        }
+    }
+    let rest = for h in running.drain() { _ = hashes.try_push(h.join()) }
+    rest.free_empty()
+    scope.close()
+
+    var i: usize = 0
+    while i < files.len() {
+        let f = files.get(i) ?? break
+        let h = hashes.get(i) ?? break
+        i +%= 1
+        match *h {
+            Some(d) => {
+                out.print("{}  ", f)?
+                for b in d.slice(0, 8) ?? "" { out.print("{:02x}", b)? }
+                out.println("")?
+            },
+            None => out.println("{}: unreadable", f)?,
+        }
+    }
+    remove_tree(fs)?
+    Ok()
+}
+
+// expect-output:
+// tree_hash.d/a/one.txt  2c8b08da5ce60398
+// tree_hash.d/two.txt  27dd8ed44a83ff94
