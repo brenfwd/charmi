@@ -28,6 +28,29 @@ pub const REQUIRED_FILES: [_][]u8 = ["lib/libc.a", "lib/crt1.o", "lib/crti.o", "
 pub const LIBC_ENV: []u8 = "CHARMI_LLVM_LIBC"
 pub const CACHE_ENV: []u8 = "CHARMI_LLVM_LIBC_CACHE"
 pub const OPENSSL_ENV: []u8 = "CHARMI_OPENSSL"
+pub const OPENSSL_PREFIX: []u8 = "openssl-"
+/// The cache entries of aws-lc (tools/awslc_build.py): `std.awslc`'s libcrypto, used as an OpenSSL entry.
+pub const AWSLC_PREFIX: []u8 = "awslc-"
+pub const AWSLC_BUILDER: []u8 = "tools/awslc_build.py"
+/// The target of an entry built for dynamic links against the host's C library.
+pub const HOST_TARGET: []u8 = "host"
+
+/// A vendored dependency (third_party/deps.toml) that a std module links with `@link(lib)`: its
+/// static archive is a cache entry `<prefix><version>-<target>-<recipe>/lib/lib<lib>.a` in
+/// `cache_root` (docs/internals.md "Vendored dependencies").  aws-lc is an OpenSSL entry instead.
+pub const Vendored = struct {
+    pub lib: []u8,
+    pub prefix: []u8,
+    pub builder: []u8,
+    /// whether `builder --host` makes an entry for dynamic links
+    pub host: bool,
+}
+
+pub const VENDORED: [_]Vendored = [
+    // A static link finds aws-lc as its OpenSSL entry (find_openssl); a dynamic one as this.
+    Vendored { lib: "crypto", prefix: AWSLC_PREFIX, builder: AWSLC_BUILDER, host: true },
+    Vendored { lib: "sqlite3", prefix: "sqlite-", builder: "tools/sqlite_build.py", host: true },
+]
 pub const OPENSSL_REQUIRED: [_][]u8 = [
     "lib/libcrypto.a",
     "lib/libssl.a",
@@ -403,10 +426,12 @@ fn newest_first(found: &mut List(Dated), names: &List(u8), out: &mut List(u8)) A
 
 /// The complete cache entries for `arch`, newest first, into `out`.
 pub fn cache_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
-    entries(env, arch, false, out)
+    entries(env, arch, "", out)
 }
 
-fn entries(env: &Env, arch: []u8, openssl: bool, out: &mut List(u8)) AllocError!void {
+// The complete cache entries for `arch` whose names start with `prefix`, newest
+// first; an empty `prefix` means the LLVM-libc entries (no dependency's prefix).
+fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!void {
     var root = out.new_like()
     defer root.deinit()
     cache_root(env, &mut root)?
@@ -434,16 +459,17 @@ fn entries(env: &Env, arch: []u8, openssl: bool, out: &mut List(u8)) AllocError!
             path_join(&mut d, root.as_slice(), name)?
             let n0 = d.len()
             d.extend_from_slice("/COMPLETE")?
-            let is_ssl = mem.starts_with(name, "openssl-")
-            if is_ssl != openssl { continue }
+            let is_libc = prefix.len == 0
+            if is_libc and is_dependency_entry(name) { continue }
+            if not is_libc and not mem.starts_with(name, prefix) { continue }
             if not find(name, dash.as_slice()) or not is_file(env, d.as_slice()) { continue }
             let t = mtime_ns(env, d.as_slice())
             d.truncate(n0)
             why.clear()
-            if openssl {
-                check_openssl_dir(env, d.as_slice(), &mut why)?
-            } else {
+            if is_libc {
                 check_dir(env, d.as_slice(), arch, &mut why)?
+            } else if prefix == OPENSSL_PREFIX or prefix == AWSLC_PREFIX {
+                check_openssl_dir(env, d.as_slice(), &mut why)?
             }
             if why.len() != 0 { continue }
             let at_ = u32.try_from(cheaders.word_count(paths.as_slice())) ?? 0
@@ -564,8 +590,47 @@ pub fn check_openssl_dir(env: &Env, path: []u8, why: &mut List(u8)) AllocError!v
     Ok()
 }
 
+/// The libcrypto entries for `arch`, newest first: aws-lc's (tools/awslc_build.py, the vendored
+/// crypto library of `std.awslc`), then OpenSSL's (tools/openssl_build.py).
 pub fn openssl_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
-    entries(env, arch, true, out)
+    entries(env, arch, AWSLC_PREFIX, out)?
+    entries(env, arch, OPENSSL_PREFIX, out)
+}
+
+fn is_dependency_entry(name: []u8) bool {
+    if mem.starts_with(name, OPENSSL_PREFIX) { return true }
+    for v in &VENDORED {
+        if mem.starts_with(name, v.prefix) { return true }
+    }
+    false
+}
+
+/// The newest complete cache entry of `v` for `target` (an architecture, or `HOST_TARGET`) into
+/// `out`, built against the LLVM-libc `libc_dir` (empty for a host entry); false when there is none.
+pub fn find_vendored(
+    env: &Env,
+    v: Vendored,
+    target: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!bool {
+    var ents = out.new_like()
+    defer ents.deinit()
+    entries(env, target, v.prefix, &mut ents)?
+    var want = out.new_like()
+    defer want.deinit()
+    if libc_dir.len != 0 { libc_recipe(env, libc_dir, &mut want)? }
+    var have = out.new_like()
+    defer have.deinit()
+    for d in cheaders.words(ents.as_slice()) {
+        have.clear()
+        openssl_built_against(env, d, &mut have)?
+        if want.len() == 0 or have.as_slice() == want.as_slice() {
+            out.extend_from_slice(d)?
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 pub fn openssl_built_against(env: &Env, dir: []u8, out: &mut List(u8)) AllocError!void {
@@ -575,7 +640,8 @@ pub fn openssl_built_against(env: &Env, dir: []u8, out: &mut List(u8)) AllocErro
     var text = out.new_like()
     defer text.deinit()
     if env.fs().read_into(p.as_slice(), &mut text).is_ok() and
-        hex12_after(text.as_slice(), "built against LLVM-libc ") is Some(h) {
+        (hex12_after(text.as_slice(), "built against LLVM-libc ") ??
+            hex12_after(text.as_slice(), "libc ")) is Some(h) {
         out.extend_from_slice(h)?
     }
     Ok()

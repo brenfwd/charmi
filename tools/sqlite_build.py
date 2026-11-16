@@ -40,7 +40,6 @@ import staticlink  # noqa: E402
 
 _PIN = deps.manifest()["sqlite"]
 SQLITE_VERSION = _PIN["version"]
-CACHE_ENV = "CHARMI_SQLITE_CACHE"
 HOST = "host"
 SHIM = os.path.join(HERE, "sqlite_shim.c")
 
@@ -70,7 +69,7 @@ def die(text: str) -> None:
 
 
 def cache_root(override: str = "") -> str:
-    return override or os.environ.get(CACHE_ENV, "") or os.path.join(ROOT, "build", "sqlite")
+    return override or staticlink.cache_root()
 
 
 def file_hash(path: str) -> str:

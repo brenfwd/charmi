@@ -2,7 +2,7 @@
 """Builds aws-lc's libcrypto.a and libssl.a from source against LLVM-libc: the
 only crypto library of Charmi's `std.awslc` (decision awslc-vendor).
 
-    uv run python tools/awslc_build.py [--arch x86_64|aarch64|all] [--jobs N]
+    uv run python tools/awslc_build.py [--arch x86_64|aarch64|all | --host] [--jobs N]
                                        [--cache DIR] [--libc DIR] [--keep-build]
 
 The compiler never runs this.  It needs the LLVM-libc entry of the
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -53,9 +54,11 @@ _PIN = deps.manifest()["aws-lc"]
 AWSLC_VERSION = _PIN["version"]
 TARBALL_URL = _PIN["url"]
 TARBALL_SHA256 = _PIN["sha256"]
-CACHE_ENV = "CHARMI_AWSLC_CACHE"
 TRIPLE = ob.TRIPLE
 PROCESSOR = {"x86_64": "x86_64", "aarch64": "aarch64"}
+# The target of an entry built with the system compiler and C library, for programs linked dynamically
+# (`charmc run`, `charmc test` without `--static`): charmc links `<cache>/awslc-*-host-*/lib`.
+HOST = "host"
 SOURCE_DATE_EPOCH = ob.SOURCE_DATE_EPOCH
 
 # cmake -D options in order (a recipe input).
@@ -83,7 +86,7 @@ def die(text: str) -> None:
 
 
 def cache_root(override: str = "") -> str:
-    return override or os.environ.get(CACHE_ENV, "") or os.path.join(ROOT, "build", "awslc")
+    return override or staticlink.cache_root()
 
 
 def tool(name: str) -> str:
@@ -104,7 +107,7 @@ def perl_available() -> bool:
 
 
 def recipe_text(arch: str, libc_recipe: str, clang_version: str) -> str:
-    text = AWSLC_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + " " + TRIPLE[arch] + "\n"
+    text = AWSLC_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + " " + TRIPLE.get(arch, HOST) + "\n"
     text += "\n".join(k + "=" + v for k, v in OPTIONS) + "\n"
     text += "SOURCE_DATE_EPOCH=" + SOURCE_DATE_EPOCH + "\n" + clang_version + "\nlibc " + libc_recipe + "\n"
     return text
@@ -125,23 +128,28 @@ def fetch_source() -> str:
 
 
 def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str) -> list[str]:
-    flags = ("--target=" + TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
-             + " -isystem" + os.path.join(libc_dir, "include"))
     args = ["-S", src, "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja]
     args += ["-D" + k + "=" + v for k, v in OPTIONS]
-    args += ["-DCMAKE_SYSTEM_PROCESSOR=" + PROCESSOR[arch], "-DCMAKE_C_FLAGS=" + flags,
-             "-DCMAKE_CXX_FLAGS=" + flags + " -nostdinc++"]
+    if arch == HOST:
+        args.append("-DCMAKE_SYSTEM_PROCESSOR=" + platform.machine())
+    else:
+        flags = ("--target=" + TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
+                 + " -isystem" + os.path.join(libc_dir, "include"))
+        args += ["-DCMAKE_SYSTEM_PROCESSOR=" + PROCESSOR[arch], "-DCMAKE_C_FLAGS=" + flags,
+                 "-DCMAKE_CXX_FLAGS=" + flags + " -nostdinc++",
+                 # the assembler too: aws-lc's .S files are per-architecture (s2n-bignum on aarch64)
+                 "-DCMAKE_ASM_FLAGS=--target=" + TRIPLE[arch]]
     if not perl_available():
         args.append("-DDISABLE_PERL=ON")
     return args
 
 
 def build(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str) -> str:
-    why = staticlink.check_dir(libc_dir, arch)
+    why = "" if arch == HOST else staticlink.check_dir(libc_dir, arch)
     if why != "":
         die("no usable LLVM-libc for " + arch + ": " + why)
     clang = ob.find_clang()
-    lrecipe = ob.libc_recipe(libc_dir)
+    lrecipe = "system" if arch == HOST else ob.libc_recipe(libc_dir)
     rhash = recipe_hash(arch, lrecipe, ob.clang_version_line(clang))
     entry = os.path.join(cache, entry_name(arch, rhash))
     os.makedirs(cache, exist_ok=True)
@@ -168,7 +176,8 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
     env = dict(os.environ)
     env.update(CC=clang, CXX=shutil.which("clang++") or clang + "++", SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH, LC_ALL="C")
     env["PATH"] = os.path.dirname(ninja) + os.pathsep + env.get("PATH", "")
-    ob.run([cmake] + cmake_args(arch, src, libc_dir, ob.clang_resource_dir(clang), ninja), build_dir, env)
+    resource_dir = "" if arch == HOST else ob.clang_resource_dir(clang)
+    ob.run([cmake] + cmake_args(arch, src, libc_dir, resource_dir, ninja), build_dir, env)
     ob.run([cmake, "--build", ".", "-j", str(jobs), "--target", "crypto"], build_dir, env)
     found = ""
     for dirpath, _, files in os.walk(build_dir):
@@ -176,7 +185,7 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
             found = os.path.join(dirpath, "libcrypto.a")
     if found == "":
         die("the build produced no libcrypto.a")
-    needed, missing = ob.archive_audit(found, libc_dir, arch)
+    needed, missing = ([], []) if arch == HOST else ob.archive_audit(found, libc_dir, arch)
     if missing:
         die("libcrypto.a / libssl.a need symbols the libc " + libc_dir + " does not define:\n  " + "\n  ".join(missing))
     lib = os.path.join(entry, "lib")
@@ -212,6 +221,8 @@ def main(argv: list[str]) -> int:
         if a == "--arch" and i + 1 < len(argv):
             arches = arches if argv[i + 1] == "all" else [argv[i + 1]]
             i += 1
+        elif a == "--host":
+            arches = [HOST]
         elif a == "--jobs" and i + 1 < len(argv):
             jobs = ob.parse_jobs(argv[i + 1])
             if jobs == 0:
@@ -231,7 +242,7 @@ def main(argv: list[str]) -> int:
             return 2
         i += 1
     for arch in arches:
-        if arch not in TRIPLE:
+        if arch != HOST and arch not in TRIPLE:
             sys.stderr.write("awslc_build: unknown architecture " + arch + "\n")
             return 2
     if libc != "" and len(arches) != 1:
@@ -240,7 +251,7 @@ def main(argv: list[str]) -> int:
     root = cache_root(cache)
     for arch in arches:
         libc_dir = libc
-        if libc_dir == "":
+        if libc_dir == "" and arch != HOST:
             libc_dir, why = staticlink.find_libc(arch, None)
             if libc_dir == "":
                 die("no LLVM-libc for " + arch + " (" + why + "); build it with "
