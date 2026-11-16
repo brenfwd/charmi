@@ -23,7 +23,7 @@ import std.testing
 pub fn area(w: u32, h: u32) u32 { w *% h }
 
 test "area" {
-    testing.expect_eq(u32, 12, area(3, 4))?
+    testing.expect_eq(12, area(3, 4))?
 }
 ```
 
@@ -48,7 +48,7 @@ pub fn vowels(s: Str) usize {
 }
 
 test "vowels" {
-    testing.expect_eq(usize, 5, vowels("education"))?
+    testing.expect_eq(5, vowels("education"))?
 }
 ```
 

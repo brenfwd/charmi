@@ -19,11 +19,11 @@ crypto = { path = "../../../packages/crypto" }
 
 `src/main.charmi`
 ```charmi
+import crypto.tls
 import std.io
 import std.mem
 import std.net.TcpListener
 import std.net.TcpStream
-import crypto.tls
 
 // An HTTPS request: `charmi run -- example.com`.
 fn fetch(env: &Env, host: []u8) !void {
@@ -33,7 +33,7 @@ fn fetch(env: &Env, host: []u8) !void {
     var buf: [256]u8 = [0u8] ** 256
     let n = conn.read(&mut buf)?
     var line = buf.slice(0, n) ?? ""
-    if mem.index_of(u8, line, b'\r') is Some(end) { line = line.slice(0, end) ?? line }
+    if mem.index_of(line, b'\r') is Some(end) { line = line.slice(0, end) ?? line }
     var out = env.stdout()
     out.println("{}", line)?
     Ok()

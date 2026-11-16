@@ -43,11 +43,11 @@ pub fn main(env: Env) !void {
 
     // `std.simd` has the common loops written already, and they work on any slice length.
     let text = "line one\nline two\nline three"
-    out.println("first newline at {}", simd.find(u8, text, b'\n') ?? 0)?
-    out.println("letter e appears {} times", simd.count(u8, text, b'e'))?
-    out.println("max byte: {}", simd.max(u8, text) ?? 0)?
+    out.println("first newline at {}", simd.find(text, b'\n') ?? 0)?
+    out.println("letter e appears {} times", simd.count(text, b'e'))?
+    out.println("max byte: {}", simd.max(text) ?? 0)?
     let weights: [3]f32 = [0.5, 0.25, 0.125]
-    out.println("float sum: {}", simd.sum(f32, &weights))?
+    out.println("float sum: {}", simd.sum(&weights))?
     Ok()
 }
 ```

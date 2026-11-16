@@ -52,7 +52,7 @@ pub fn longest(s: Str) Str {
 }
 
 test "count" {
-    testing.expect_eq(usize, 3, count("a bb ccc"))?
+    testing.expect_eq(3, count("a bb ccc"))?
 }
 
 test "longest takes the first of equals" {
