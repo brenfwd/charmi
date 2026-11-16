@@ -423,18 +423,41 @@ fn type_for_value_param(
             argmap.get(i) is Some(slot) and
             slot.is_some() {
             let a = (*slot) ?? break
-            if ck.ast.get(ct_for.unparen(ck, a)) is Some(n) and n.kind is Kind.Name(_) {
-                let mark = ck.ds.len()
-                let h = expr.check_expr(ck, bc, a, None)?
-                let is_type = hty(ck, h) == types.TYPE or
-                    reported_at(ck, mark, "C008", node_span(ck, a))
-                ck.ds.truncate_items(mark)
-                if is_type { return Ok(true) }
-            }
+            if names_a_type(ck, bc, a)? { return Ok(true) }
         }
         i = i +% 1
     }
     Ok(false)
+}
+
+/// The argument `a` is a name of a type (`i32`, `T`): checked with its diagnostics undone.
+fn names_a_type(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) Abort!bool {
+    let is_name = match ck.ast.get(ct_for.unparen(ck, a)) {
+        Some(n) => n.kind is Kind.Name(_),
+        None => false,
+    }
+    if not is_name { return Ok(false) }
+    let mark = ck.ds.len()
+    let h = expr.check_expr(ck, bc, a, None)?
+    let is_type = hty(ck, h) == types.TYPE or reported_at(ck, mark, "C008", node_span(ck, a))
+    ck.ds.truncate_items(mark)
+    Ok(is_type)
+}
+
+/// What a T002 call's first argument is, for the comptime-arguments help: written as a type (so the comptime arguments
+/// were written), a value (so they were left out), or not known.
+fn first_arg_kind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    args: []ast.NodeId,
+    type_given: bool,
+) Abort!ct_misc.FirstArg {
+    if type_given { return Ok(ct_misc.FirstArg.Type) }
+    let a = *(args.get(0) ?? return Ok(ct_misc.FirstArg.Unknown))
+    if untaken.is_type_expr_node(ck, ct_for.unparen(ck, a)) or names_a_type(ck, bc, a)? {
+        return Ok(ct_misc.FirstArg.Type)
+    }
+    Ok(ct_misc.FirstArg.Value)
 }
 
 /// An argument whose type comes from its context, so it gives no `T`: an unsuffixed literal, `null`, `None`, `.Variant`,
@@ -538,7 +561,7 @@ fn infer_type_arg(
         let got = match from_source(ck, sym, t, src)? {
             Some(g) => g,
             None => {
-                report_not_shape(ck, params, i, n_pre, q, t, at, src.applied.is_some())?
+                report_not_shape(ck, params, i, n_pre, q, t, at, src)?
                 failed = true
                 continue
             },
@@ -960,7 +983,7 @@ fn report_not_shape(
     q: ast.Param,
     t: TypeId,
     at: Span,
-    applied: bool,
+    src: ct_for.Source,
 ) Abort!void {
     let qn = state.sym_text(ck, q.name)?
     say(ck, "cannot infer `")?
@@ -978,9 +1001,18 @@ fn report_not_shape(
     say_ty(ck, t)?
     say(ck, "`")?
     let l = take(ck)?
-    say_pass_explicitly(ck, params, i, n_pre)?
-    say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
-    if applied {
+    if src.shape == ct_for.Shape.Slice and ck.ts.kind(t) is types.Ty.Array(_) {
+        // an array for `[]T`: a slice of it is the usual fix (`mem.eql(&a, &b)`)
+        say(ck, "an array is not a slice: pass `&")?
+        state.say_source(ck, at)?
+        say(ck, "`, or ")?
+        say_pass_explicitly(ck, params, i, n_pre)?
+        say(ck, " (decisions D-1833)")?
+    } else {
+        say_pass_explicitly(ck, params, i, n_pre)?
+        say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
+    }
+    if src.applied.is_some() {
         say(
             ck,
             "; `T` is read from a type the named type constructor made itself, not one it returns from another constructor",
@@ -1497,14 +1529,8 @@ fn call_in(
         let label = take(ck)?
         var hb = List(u8).init(ck.alloc)
         defer hb.deinit()
-        let wrote = ct_misc.comptime_args_help(
-            &ck.ast,
-            params.as_slice(),
-            pre.len,
-            given,
-            type_given,
-            &mut hb,
-        )?
+        let first = first_arg_kind(ck, bc, args.as_slice(), type_given)?
+        let wrote = ct_misc.comptime_args_help(&ck.ast, params.as_slice(), pre.len, given, first, &mut hb)?
         let has_defaults = defaults_from < np
         var help: ?Text = None
         if wrote or has_defaults {
