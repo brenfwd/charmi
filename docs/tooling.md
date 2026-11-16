@@ -120,13 +120,14 @@ pub const rules = [
 The matchers still choose the candidates; the code runs only on their matches.  `where` and `fix` are a function
 of the plugin (with `fn (n: &Node) bool` / `fn (n: &Node, out: &mut Text) void`) or a closure; the rest of the rule
 stays constant data.  A plugin with code is built into a program (`charmc build`, cached under
-`~/.cache/charmi/fmt-plugin/` by the plugin's text, the plugin's own modules it imports and charmc's version, so only
+`~/.cache/charmi/fmt-plugin/` by the plugin's text, the `.charmi` files next to it (its own modules) and charmc's version, so only
 the first run after a change pays for the build), which charmc starts once per run and asks about each match over a
 pipe.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
 allocate, but it sees only the match: no file system is promised to it.  When the code crashes, or does not answer
 within 10 s (`CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS`, 0 for no limit), the finding is an error naming the rule and
-the match, the program's own message is printed above it, and the rules with code are skipped for the rest of the
-run.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin.
+the match (`charmc fmt` exits 1), the program's own message is printed above it, and the rules with code are
+skipped for the rest of the run, in every file.  A `fix` replaces the match with what it writes, so a `fix` that
+writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin.
 
 ### Using plugins
 

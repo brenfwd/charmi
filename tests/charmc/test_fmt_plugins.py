@@ -626,7 +626,15 @@ class CodeTests(Tmp):
                  '    Rule { name: "small", on: .Call("f"), where: helpers.small, action: .Forbid, message: "m" },\n]\n')
         r = self.fmt(rules, self.SRC)
         self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:5:5: error[small]: m\n"))
-        # The cache key holds the module's text: a change is built again, not answered by the old program.
+        # The cache key holds the texts of the plugin's modules, also of one its module imports: a change is built
+        # again, not answered by the old program.
+        self.write("digits.charmi", "pub const SMALL: []u8 = \"1\"\n")
+        self.write("helpers.charmi", "import digits\nimport std.syntax.Node\n\npub fn small(n: &Node) bool { n.arg(0).text == digits.SMALL }\n")
+        r = self.fmt(rules, self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:4:5: error[small]: m\n"))
+        self.write("digits.charmi", "pub const SMALL: []u8 = \"3\"\n")
+        r = self.fmt(rules, self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:5:5: error[small]: m\n"))
         self.write("helpers.charmi", "import std.syntax.Node\n\npub fn small(n: &Node) bool { n.arg(0).text == \"1\" }\n")
         r = self.fmt(rules, self.SRC)
         self.assertEqual((r.returncode, r.stderr), (1, "a.charmi:4:5: error[small]: m\n"))

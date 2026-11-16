@@ -1411,7 +1411,9 @@ fn add_code_plugin(
     set.code_paths.push(0)?
     runner.put_bytes(&mut set.code_parts, path)?
     runner.put_bytes(&mut set.code_parts, text)?
-    // The plugin's own modules (`import helpers` is `DIR/helpers.charmi`): their texts are part of the key.
+    // The plugin's own modules (`import helpers` is `DIR/helpers.charmi`, which may import its neighbours): the texts
+    // of the `.charmi` files next to the plugin and of its imports in subdirectories are part of the key.
+    add_dir_texts(env, set, dirname(path))?
     var start: usize = 0
     var file = List(u8).init(set.texts.alloc)
     defer file.deinit()
@@ -1422,7 +1424,7 @@ fn add_code_plugin(
         start = nl +% 1
         let eq = index_of(line, 0, "=") ?? continue
         let full = line.slice(eq +% 1, line.len) ?? ""
-        if first_seg(full) == "std" { continue }
+        if first_seg(full) == "std" or index_of(full, 0, ".").is_none() { continue }
         file.clear()
         // `dirname` ends with its `/` (or is empty).
         add(&mut file, dirname(path))?
@@ -1436,6 +1438,64 @@ fn add_code_plugin(
             runner.put_bytes(&mut set.code_parts, body.as_slice())?
         }
     }
+    Ok()
+}
+
+// The texts of the `.charmi` files directly in `dir` (`""` for the current one), by name, into the key's words.
+fn add_dir_texts(env: &Env, set: &mut Set, dir: []u8) Abort!void {
+    let alloc = set.texts.alloc
+    // The names, each followed by a NUL, and where each starts, kept sorted.
+    var names = List(u8).init(alloc)
+    defer names.deinit()
+    var starts = List(u32).init(alloc)
+    defer starts.deinit()
+    var d = match env.fs().read_dir(if dir.len == 0 { "." } else { dir }) {
+        Ok(d) => d,
+        Err(_) => return Ok(),
+    }
+    var r: Abort!void = Ok()
+    while d.next() is Ok(Some(e)) {
+        if not mem.ends_with(u8, e.name(), ".charmi") { continue }
+        r = insert_name(&mut names, &mut starts, e.name())
+        if r.is_err() { break }
+    }
+    let _ = d.close()
+    r?
+    var file = List(u8).init(alloc)
+    defer file.deinit()
+    var body = List(u8).init(alloc)
+    defer body.deinit()
+    for s in starts.iter() {
+        file.clear()
+        add(&mut file, dir)?
+        add(&mut file, name_at(names.as_slice(), *s))?
+        body.clear()
+        if env.fs().read_into(file.as_slice(), &mut body).is_ok() {
+            runner.put_bytes(&mut set.code_parts, file.as_slice())?
+            runner.put_bytes(&mut set.code_parts, body.as_slice())?
+        }
+    }
+    Ok()
+}
+
+// The NUL-ended name at `start` of `names`.
+fn name_at(names: []u8, start: u32) []u8 {
+    let rest = names.slice(start as usize, names.len) ?? ""
+    rest.slice(0, mem.index_of(u8, rest, 0) ?? rest.len) ?? ""
+}
+
+// Adds `name` to `names`, its start into `starts` at its place in byte order.
+fn insert_name(names: &mut List(u8), starts: &mut List(u32), name: []u8) Abort!void {
+    let at = u32.try_from(names.len()) ?? return Err(Abort.Internal)
+    add(names, name)?
+    names.push(0)?
+    var k = starts.len()
+    while k > 0 {
+        let s = *(starts.get(k -% 1) ?? &0u32)
+        if mem.compare(u8, name_at(names.as_slice(), s), name) != mem.Order.Greater { break }
+        k = k -% 1
+    }
+    if starts.insert(k, at).is_err() { return Err(Abort.Internal) }
     Ok()
 }
 
@@ -2979,23 +3039,20 @@ fn wire_node(
     }
     let kind = match n.kind {
         Kind.Call(c) => {
-            match method_of(t, imps, &c)? {
+            let k = match method_of(t, imps, &c)? {
                 Some(m) => {
                     let (name, base) = m
                     add(names, a.name(name))?
                     kids.push(base.i as u32)?
+                    syntax.Kind.Method
                 },
                 None => {
                     add(names, text_at(text, span_of(a, c.callee)))?
                     kids.push(c.callee.i as u32)?
+                    syntax.Kind.Call
                 },
             }
             for arg in a.list(c.args) { kids.push(arg.i as u32)? }
-            let k = if kids.len() > 0 and method_of(t, imps, &c)?.is_some() {
-                syntax.Kind.Method
-            } else {
-                syntax.Kind.Call
-            }
             return Ok((k, 1))
         },
         Kind.Field(f) => {
@@ -3155,6 +3212,19 @@ fn ask_code(
         let fi = i
         i = i +% 1
         let f = *(found.get(fi) ?? continue)
+        // A node the parser made twice is asked about once (`run` reports it once).
+        if fi > 0 {
+            let p = *(found.get(fi -% 1) ?? continue)
+            if same(&p, &f) {
+                if found.get_mut(fi) is Some(m) {
+                    m.dropped = p.dropped
+                    m.fixed = p.fixed
+                    m.fix_start = p.fix_start
+                    m.fix_end = p.fix_end
+                }
+                continue
+            }
+        }
         let r = *(set.rules.get(f.rule as usize) ?? continue)
         let fix = if r.level == Level.Rewrite { syntax.WIRE_FIX } else { 0 }
         let ask = r.code & (syntax.WIRE_WHERE | fix)
