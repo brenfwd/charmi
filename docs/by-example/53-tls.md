@@ -53,9 +53,7 @@ pub fn main(env: Env) !void {
     defer cfg.deinit()
     match cfg.connect(TcpStream, tcp, "localhost") {  // the stream is consumed
         Ok(conn) => conn.close(),
-        Err(.CertVerify(why)) => out.println("certificate rejected: {}", why)?,
-        Err(.Handshake(_)) => out.println("handshake failed: not a TLS server")?,
-        Err(_) => out.println("connection failed")?,
+        Err(e) => out.println("{}", e)?,  // names the host and what to do about it
     }
     Ok()
 }
@@ -63,14 +61,14 @@ pub fn main(env: Env) !void {
 
 ```console
 $ charmi run
-certificate rejected: Any other aws-lc verification error (`X509_V_ERR_*`).
+`localhost` is not speaking TLS (it answered with plain text or another protocol); check the port, or use a plain connection if the service is not encrypted
 ```
 
 - `tls.connect(env, "host:port")` is the one-call client.  For a stream you connected yourself, make a
   `tls.ClientConfig` (`default(alloc)` trusts the system roots; `ClientConfig.builder(alloc)` adds `roots`, `identity`,
   `alpn`, `min_version`/`max_version`) and call `cfg.connect(TcpStream, tcp, name)`: it consumes the stream, and `close()`
   sends the TLS close_notify.  A config is linear (`deinit`) and cheap to `clone()`, so make one and reuse it.
-- Failures are `TlsError` values: `CertVerify(reason)` (an untrusted, expired or wrong-host chain), `Handshake(code)`,
+- Failures are `TlsError` values: `CertVerify(reason)` (an untrusted, expired or wrong-host chain), `Handshake(failure)` (not TLS, no shared version, cipher or ALPN, an alert), and `{}` prints each with the host and advice;
   `Rejected` (a `PeerVerifier` hook said no), `Io(e)`, `Crypto(e)` and `Closed`.  Match the ones you handle.
 - A server is `tls.ServerConfig` (`from_pem` or a builder with SNI identities and `client_auth`) and `cfg.accept(..)`;
   `tls.Session` is the same engine without I/O, and `tls.Conn` drives it from a `std.event.Poller`.
