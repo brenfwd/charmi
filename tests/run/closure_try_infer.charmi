@@ -1,0 +1,266 @@
+// A closure literal whose result type is unbound (`comptime F: type, f: F`, `let f = fn ..`, or `comptime F: fn(..) _`)
+// infers an error-union result from its body when the body uses `?` (decision closure-try-infer).
+// expect-output:
+// single: 11 / bad
+// union: 12 / empty / bad 99 / boom
+// mixed err before and after: zero / big 50 / ok 14
+// void no tail: 30
+// void branches: 12 0
+// from lift in set: 9 / proto-io
+// fitted fn with from: 9 / conn-io
+// nested: outer-ok 21 / inner-err
+// recursive explicit: 6 / stop
+// recursive inferred: 10 / stop
+// bound fixed: 12 / fixed-io
+import std.io
+
+const E1 = enum { Bad }
+const RecErr = enum { Bad, StackExhausted }
+const E2 = enum { Empty, BadDigit(u8) }
+const IoErr = enum { Closed }
+const ProtoErr = enum {
+    Reset,
+    @from Io(IoErr),
+}
+const ConnErr = enum {
+    @from Io(IoErr),
+    @from E1(E1),
+}
+
+fn call(comptime F: type, f: F) F.result {
+    var g = f
+    g()
+}
+
+fn apply(comptime F: fn(u32) _, x: u32, f: F) F.result { f(x) }
+
+fn apply_fixed(comptime F: fn(u32) ConnErr!u32, x: u32, f: F) ConnErr!u32 { f(x) }
+
+fn take_fn(f: fn(u32) ConnErr!u32, x: u32) ConnErr!u32 { f(x) }
+
+fn may1(x: u32) E1!u32 {
+    if x == 0 { return Err(E1.Bad) }
+    Ok(x +% 10)
+}
+
+fn may2(x: u32) E2!u32 {
+    if x == 1 { return Err(E2.Empty) }
+    if x == 2 { return Err(E2.BadDigit(99)) }
+    Ok(x +% 4)
+}
+
+fn io_step(x: u32) IoErr!u32 {
+    if x == 0 { return Err(IoErr.Closed) }
+    Ok(x +% 3)
+}
+
+fn proto_step(x: u32) ProtoErr!u32 {
+    if x == 9 { return Err(ProtoErr.Reset) }
+    Ok(x +% 5)
+}
+
+fn add_to(dst: &mut u32, x: u32) E1!void {
+    if x == 0 { return Err(E1.Bad) }
+    *dst = *dst +% x
+    Ok({})
+}
+
+@recursive(max_depth = 16)
+fn rec_explicit(n: u32) RecErr!u32 {
+    let f = fn (k: u32) {
+        if k == 0 { return Err(RecErr.Bad) }
+        if k <= 1 { return 1 as u32 }
+        let sub = rec_explicit(k -% 1)?
+        k *% sub
+    }
+    f(n)
+}
+
+@recursive(max_depth = 16)
+fn rec_inferred(n: u32) !u32 {
+    if n == 99 { return Err(E1.Bad) }
+    let f = fn (k: u32) {
+        let v = may1(k)? -% 10
+        if v <= 1 { return 1 as u32 }
+        let sub = rec_inferred(v -% 1)?
+        v +% sub
+    }
+    f(n)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+
+    // 1. Single error source, bare payload expression at tail.
+    let s1 = apply(1, fn (x) { may1(x)? })
+    let s2 = apply(0, fn (x) { may1(x)? })
+    let v1 = s1?
+    let m2 = match s2 {
+        Ok(_) => "ok",
+        Err(e) => match e { .Bad => "bad" },
+    }
+    out.println("single: {} / {}", v1, m2)?
+
+    // 2. Union of two error enums + error.Name.
+    let u = fn (x: u32) {
+        let a = may1(x)?
+        let b = may2(x)?
+        if x == 3 { return Err(error.Boom) }
+        a +% b -% 10
+    }
+    let u_ok = u(4)?
+    let u_e1 = match u(1) {
+        Ok(_) => "ok",
+        Err(e) => match e {
+            .Empty => "empty",
+            .Bad => "bad",
+            .BadDigit(_) => "digit",
+            .Boom => "boom",
+        },
+    }
+    var digit_code: u8 = 0
+    let u_e2 = match u(2) {
+        Ok(_) => "ok",
+        Err(e) => match e {
+            .BadDigit(c) => {
+                digit_code = c
+                "bad"
+            },
+            _ => "other",
+        },
+    }
+    let u_e3 = match u(3) {
+        Ok(_) => "ok",
+        Err(e) => match e {
+            .Boom => "boom",
+            _ => "other",
+        },
+    }
+    out.println("union: {} / {} / {} {} / {}", u_ok, u_e1, u_e2, digit_code, u_e3)?
+
+    // 3. Mixed `return Err(..)` (before and after `?`), early value `return`, and `Ok(..)` tail.
+    let mixed = fn (x: u32) {
+        if x == 0 { return Err(error.Zero) }
+        let y = may1(x)?
+        if y > 40 { return Err(E2.BadDigit(y.truncate(u8))) }
+        if y == 11 { return 14 as u32 }
+        Ok(y)
+    }
+    let mx0 = match mixed(0) {
+        Ok(_) => "ok",
+        Err(e) => match e { .Zero => "zero", _ => "other" },
+    }
+    var big_v: u8 = 0
+    let mx1 = match mixed(40) {
+        Ok(_) => "ok",
+        Err(e) => match e {
+            .BadDigit(b) => {
+                big_v = b
+                "big"
+            },
+            _ => "other",
+        },
+    }
+    let mx2 = mixed(1)?
+    out.println("mixed err before and after: {} / {} {} / ok {}", mx0, mx1, big_v, mx2)?
+
+    // 4. Body with no tail value (void payload), and bare `return`.
+    var sum: u32 = 0
+    call(fn |&mut sum| () {
+        add_to(&mut sum, 10)?
+        for k in [5_u32, 15] {
+            add_to(&mut sum, k)?
+        }
+    })?
+    out.println("void no tail: {}", sum)?
+
+    var sum2: u32 = 0
+    var run_void = fn |&mut sum2| (skip: bool) {
+        if skip { return }
+        add_to(&mut sum2, 12)?
+    }
+    run_void(false)?
+    let after_first = sum2
+    var sum3: u32 = 0
+    var run_skip = fn |&mut sum3| (skip: bool) {
+        if skip { return }
+        add_to(&mut sum3, 12)?
+    }
+    run_skip(true)?
+    out.println("void branches: {} {}", after_first, sum3)?
+
+    // 5. `@from` lift within the inferred error set (D-3312) and when coerced to `fn(..) E!T` (D-1832).
+    let lifted = fn (x: u32) {
+        let a = io_step(x)?
+        proto_step(a)?
+    }
+    let lf_ok = lifted(1)?
+    let lf_msg = match lifted(0) {
+        Ok(_) => "ok",
+        Err(e) => match e {
+            .Io(IoErr.Closed) => "proto-io",
+            .Reset => "reset",
+        },
+    }
+    out.println("from lift in set: {} / {}", lf_ok, lf_msg)?
+
+    let as_fn = fn (x: u32) {
+        let a = io_step(x)?
+        may1(a)? -% 7
+    }
+    let fn_ok = take_fn(as_fn, 3)?
+    let fn_err = match take_fn(as_fn, 0) {
+        Ok(_) => "ok",
+        Err(ConnErr.Io(IoErr.Closed)) => "conn-io",
+        Err(ConnErr.E1(_)) => "conn-e1",
+    }
+    out.println("fitted fn with from: {} / {}", fn_ok, fn_err)?
+
+    // 6. Nested closures: inner uses `?`, outer returns inner or calls inner with `?`.
+    let make_inner = call(fn () {
+        fn (x: u32) { may1(x)? +% 10 }
+    })
+    let outer = fn |make_inner| (x: u32) {
+        let v = make_inner(x)?
+        v
+    }
+    let no_err = outer(1)?
+    let ne_msg = match outer(0) {
+        Ok(_) => "ok",
+        Err(e) => match e { .Bad => "inner-err" },
+    }
+    out.println("nested: outer-ok {} / {}", no_err, ne_msg)?
+
+    // 7. Recursion through a named fn (explicit error type and inferred error set).
+    let re_ok = rec_explicit(3)?
+    let re_err = match rec_explicit(0) {
+        Ok(_) => "ok",
+        Err(RecErr.Bad) => "stop",
+        Err(RecErr.StackExhausted) => "stack",
+    }
+    out.println("recursive explicit: {} / {}", re_ok, re_err)?
+
+    let ri_ok = rec_inferred(4)?
+    let ri_err = match rec_inferred(0) {
+        Ok(_) => "ok",
+        Err(e) => match e {
+            .Bad => "stop",
+            .StackExhausted => "stack",
+        },
+    }
+    out.println("recursive inferred: {} / {}", ri_ok, ri_err)?
+
+    // 8. Bound fixes the result type: checked against the bound's `ConnErr!u32` as today.
+    let bf_ok = apply_fixed(4, fn (x) {
+        let a = io_step(x)?
+        Ok(may1(a)? -% 5)
+    })?
+    let bf_err = match apply_fixed(0, fn (x) { Ok(io_step(x)?) }) {
+        Ok(_) => "ok",
+        Err(ConnErr.Io(IoErr.Closed)) => "fixed-io",
+        Err(_) => "other",
+    }
+    out.println("bound fixed: {} / {}", bf_ok, bf_err)?
+    Ok()
+}
