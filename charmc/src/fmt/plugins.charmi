@@ -15,9 +15,11 @@ import ast
 import ast.Ast
 import ast.Kind
 import ast.NodeId
+import deps
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Span
+import features
 import fmt
 import ids
 import inputs
@@ -32,8 +34,37 @@ import std.testing
 import toml
 import toml.Doc
 
-/// What a rule matches (`std.syntax.Match`).
-pub const On = enum { Call, Method, Literal, Import }
+/// What a matcher matches (`std.syntax.Match`).
+pub const On = enum {
+    Call,
+    Method,
+    MethodOn,
+    Literal,
+    Import,
+    StructLit,
+    Field,
+    MatchOn,
+    For,
+    Attr,
+    Fn,
+    InTest,
+    All,
+    Any,
+    Not,
+    Inside,
+}
+
+/// One matcher; a combinator's operands are `count` entries of
+/// `Set.operands` from `first`, each an index of `Set.matchers`.
+pub const Matcher = struct {
+    pub on: On,
+    /// The path, name or type; for `Literal` and `For`, the kind (`Str`, `Range`).
+    pub what: Str,
+    /// `MethodOn`'s method name.
+    pub method: Str,
+    pub first: u32,
+    pub count: u32,
+}
 
 /// What a finding does: the rule's action after `[fmt.rules]`.
 pub const Level = enum { Allow, Lint, Forbid, Rewrite }
@@ -46,9 +77,8 @@ const NO_TEXT: Str = Str { start: 0, len: 0 }
 /// One rule; its texts are in `Set.texts`.
 pub const Rule = struct {
     pub name: Str,
-    pub on: On,
-    /// The path or method name; for `Literal`, the kind (`Str`).
-    pub what: Str,
+    /// Its matcher: an index of `Set.matchers`.
+    pub m: u32,
     pub level: Level,
     pub message: Str,
     pub help: Str,
@@ -61,17 +91,43 @@ pub const Rule = struct {
 /// text is not reformatted.
 pub const Set = linear struct {
     pub rules: List(Rule),
+    pub matchers: List(Matcher),
+    operands: List(u32),
     texts: List(u8),
     pub mut only: bool,
 
     pub fn init(alloc: mem.Allocator) Set {
-        Set { rules: List(Rule).init(alloc), texts: List(u8).init(alloc), only: false }
+        Set {
+            rules: List(Rule).init(alloc),
+            matchers: List(Matcher).init(alloc),
+            operands: List(u32).init(alloc),
+            texts: List(u8).init(alloc),
+            only: false,
+        }
     }
 
     pub fn deinit(self: Self) void {
-        let Set { rules, texts, only: _ } = self
+        let Set { rules, matchers, operands, texts, only: _ } = self
         rules.deinit()
+        matchers.deinit()
+        operands.deinit()
         texts.deinit()
+    }
+
+    /// Adds matcher `m` with `ops` as its operands; its index.
+    pub fn add_matcher(self: &mut Self, m: Matcher, ops: []u32) Abort!u32 {
+        var x = m
+        x.first = u32.try_from(self.operands.len()) ?? return Err(Abort.Internal)
+        x.count = u32.try_from(ops.len) ?? return Err(Abort.Internal)
+        self.operands.extend_from_slice(ops)?
+        let i = u32.try_from(self.matchers.len()) ?? return Err(Abort.Internal)
+        self.matchers.push(x)?
+        Ok(i)
+    }
+
+    /// Operand `k` of matcher `m` (an index of `matchers`).
+    pub fn operand(self: &Self, m: &Matcher, k: u32) u32 {
+        *(self.operands.get((m.first +% k) as usize) ?? &u32.MAX)
     }
 
     /// Whether `run` has anything to do.
@@ -174,19 +230,36 @@ const Tree = linear struct {
     tk: TokenArena,
     module: ?NodeId,
     lines: List(u32),
+    /// The spans of the file's `//` comments (not doc comments), in order.
+    comments: List(Span),
+    /// Each node's smallest enclosing node (`NO_NODE` for none), by node index.
+    parents: List(u32),
+    /// The names the file's functions bind, for `binding_of`.
+    binds: List(Bind),
+    /// The file's `const` declarations, for `Self`.
+    decls: List(Decl),
 
     fn deinit(self: Self) void {
-        let Tree { ds, a, tk, module: _, lines } = self
+        let Tree { ds, a, tk, module: _, lines, comments, parents, binds, decls } = self
         ds.deinit()
         a.deinit()
         tk.deinit()
         lines.deinit()
+        comments.deinit()
+        parents.deinit()
+        binds.deinit()
+        decls.deinit()
     }
 
+    // The line holding `offset`: the last line start at or before it (`lines[0]` is 0).
     fn line(self: &Self, offset: u32) u32 {
-        var k: usize = 0
-        while *(self.lines.get(k +% 1) ?? &u32.MAX) <= offset { k = k +% 1 }
-        (u32.try_from(k) ?? 0) +% 1
+        var lo: usize = 0
+        var hi = self.lines.len()
+        while hi -% lo > 1 {
+            let mid = lo +% (hi -% lo) / 2
+            if *(self.lines.get(mid) ?? &u32.MAX) <= offset { lo = mid } else { hi = mid }
+        }
+        (u32.try_from(lo) ?? 0) +% 1
     }
 
     fn col(self: &Self, offset: u32) u32 {
@@ -216,9 +289,13 @@ fn parse(alloc: mem.Allocator, path: []u8, text: []u8) Abort!Tree {
     var flat = List(u32).init(alloc)
     var lines = List(u32).init(alloc)
     let r = fmt.lex_and_parse(&mut ds, &mut a, &mut tk, path, text, &mut sink, &mut flat)
+    var comments = List(Span).init(alloc)
+    var lr: Abort!void = Ok()
+    for c in sink.comments.iter() {
+        if not c.is_doc and comments.push(c.span).is_err() { lr = Err(Abort.Internal) }
+    }
     sink.deinit()
     flat.deinit()
-    var lr: Abort!void = Ok()
     if lines.push(0).is_err() { lr = Err(Abort.Internal) }
     var i: usize = 0
     while i < text.len {
@@ -231,12 +308,181 @@ fn parse(alloc: mem.Allocator, path: []u8, text: []u8) Abort!Tree {
         Ok(p) => if ds.error_count() > 0 { None } else { p.module },
         Err(_) => None,
     }
-    let t = Tree { ds: ds, a: a, tk: tk, module: module, lines: lines }
+    var parents = List(u32).init(alloc)
+    var binds = List(Bind).init(alloc)
+    var decls = List(Decl).init(alloc)
+    if module.is_some() and index(&a, &mut parents, &mut binds, &mut decls).is_err() {
+        lr = Err(Abort.Internal)
+    }
+    let t = Tree {
+        ds: ds,
+        a: a,
+        tk: tk,
+        module: module,
+        lines: lines,
+        comments: comments,
+        parents: parents,
+        binds: binds,
+        decls: decls,
+    }
     if r.is_err() or lr.is_err() {
         t.deinit()
         return Err(Abort.Internal)
     }
     Ok(t)
+}
+
+// -- the index of a tree ----------------------------------------------------------------
+
+/// No node: the parent of a root.
+const NO_NODE: u32 = u32.MAX
+
+// A node's span and index, sorted into nesting order.
+const Placed = struct { start: u32, end: u32, i: u32 }
+
+// The outermost first: by start, then the longer span, then node order.
+fn encloses_first(x: &Placed, y: &Placed) bool {
+    if x.start != y.start { return x.start < y.start }
+    if x.end != y.end { return x.end > y.end }
+    x.i < y.i
+}
+
+/// A name a function binds: in force from offset `from` inside its scope,
+/// `scope_start..scope_end` (a block, an arm, a loop, a function).
+const Bind = struct { name: ast.Sym, from: u32, scope_start: u32, scope_end: u32, what: Binding }
+
+/// A `const` declaration: its name and span.
+const Decl = struct { name: ast.Sym, start: u32, end: u32 }
+
+// Fills a tree's `parents`, `binds` and `decls` (once per file, so that
+// matching walks up from a node instead of scanning the whole tree).
+fn index(
+    a: &Ast,
+    parents: &mut List(u32),
+    binds: &mut List(Bind),
+    decls: &mut List(Decl),
+) Abort!void {
+    parents_of(a, parents)?
+    binds_of(a, parents.as_slice(), binds)?
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node_at(i) ?? break
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        if n.kind is Kind.ConstDecl(c) {
+            decls.push(Decl { name: c.name, start: n.span.start, end: n.span.end })?
+        }
+    }
+    Ok()
+}
+
+// Each node's smallest enclosing node into `out`, from the nesting of the spans.
+fn parents_of(a: &Ast, out: &mut List(u32)) Abort!void {
+    var placed = List(Placed).init(out.alloc)
+    defer placed.deinit()
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node_at(i) ?? break
+        out.push(NO_NODE)?
+        if a.span(id) is Some(sp) { placed.push(Placed { start: sp.start, end: sp.end, i: i })? }
+        i = i +% 1
+    }
+    placed.sort_by(encloses_first)?
+    // The chain of nodes holding the current one, the innermost last.
+    var open = List(Placed).init(out.alloc)
+    defer open.deinit()
+    for p in placed.iter() {
+        var depth = open.len()
+        while depth > 0 and (open.get(depth -% 1) ?? p).end < p.end { depth = depth -% 1 }
+        open.truncate(depth)
+        if open.get(depth -% 1) is Some(top) {
+            if out.get_mut(p.i as usize) is Some(slot) { *slot = top.i }
+        }
+        open.push(*p)?
+    }
+    Ok()
+}
+
+// The parent of node `id` in `parents`.
+fn parent_in(parents: []u32, id: NodeId) ?NodeId {
+    let p = *(parents.get(id.i as usize) ?? return None)
+    if p == NO_NODE { None } else { node_at(p) }
+}
+
+fn parent(t: &Tree, id: NodeId) ?NodeId { parent_in(t.parents.as_slice(), id) }
+
+// Whether a binding inside a node of kind `k` ends with it.
+fn is_scope(k: &Kind) bool {
+    match *k {
+        Kind.Block(_) | Kind.MatchArm(_) | Kind.For(_) | Kind.While(_) | Kind.If(_) => true,
+        Kind.Closure(_) | Kind.FnDecl(_) | Kind.TestDecl(_) => true,
+        _ => false,
+    }
+}
+
+// The binding a declared type or an initializer gives.
+fn typed_or_value(ty: ?NodeId, value: NodeId) Binding {
+    if ty is Some(x) { Binding.Type(x) } else { Binding.Value(value) }
+}
+
+// The `let` whose pattern holds pattern node `id`: its pattern and its end.
+fn let_around(a: &Ast, parents: []u32, id: NodeId) ?(NodeId, u32) {
+    var up = parent_in(parents, id)
+    while up is Some(u) {
+        let un = a.get(u) ?? return None
+        if is_scope(&un.kind) { return None }
+        if un.kind is Kind.Let(l) { return Some((l.pattern, un.span.end)) }
+        up = parent_in(parents, u)
+    }
+    None
+}
+
+// The names bound by parameters, `let`, `var` and patterns into `out`.  A
+// `let`'s or `var`'s names are in force after its end, so the `x` of
+// `let x = x.unwrap()` is the earlier `x`.
+fn binds_of(a: &Ast, parents: []u32, out: &mut List(Bind)) Abort!void {
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node_at(i) ?? break
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let (name, from, what): (ast.Sym, u32, Binding) = match n.kind {
+            Kind.Param(p) => (p.name, p.name_span.start, Binding.Type(p.ty)),
+            Kind.Var(x) => (x.name, n.span.end, typed_or_value(x.ty, x.value)),
+            Kind.Let(l) => match (a.get(l.pattern) ?? continue).kind {
+                Kind.BindPat(bp) => (bp.name, n.span.end, typed_or_value(l.ty, l.value)),
+                _ => continue,
+            },
+            // A name in a `let` pattern is in force from the `let`'s end; the
+            // `let` itself records a pattern that is only a name.
+            Kind.BindPat(bp) => match let_around(a, parents, id) {
+                Some((pat, end)) => if pat.i == id.i {
+                    continue
+                } else {
+                    (bp.name, end, Binding.Unknown)
+                },
+                None => (bp.name, n.span.start, Binding.Unknown),
+            },
+            _ => continue,
+        }
+        // Its scope: the nearest block, arm, loop or function around it.
+        var up = parent_in(parents, id)
+        while up is Some(u) {
+            let un = a.get(u) ?? break
+            if is_scope(&un.kind) {
+                out.push(Bind {
+                    name: name,
+                    from: from,
+                    scope_start: un.span.start,
+                    scope_end: un.span.end,
+                    what: what
+                })?
+                break
+            }
+            up = parent_in(parents, u)
+        }
+    }
+    Ok()
 }
 
 // -- loading plugins ----------------------------------------------------------------
@@ -351,60 +597,85 @@ fn is_literal_kind(s: []u8) bool {
     false
 }
 
-// The `on:` field into `r`; false after a message.
-fn read_on(
+const LOOPS: [4][]u8 = ["Any", "Range", "Index", "Each"]
+
+fn is_loop_shape(s: []u8) bool {
+    for k in LOOPS { if k == s { return true } }
+    false
+}
+
+/// The matchers of `std.syntax.Match`, for "did you mean".
+const MATCHERS: []u8 =
+    "Call, Method, MethodOn, Literal, Import, StructLit, Field, MatchOn, For, Attr, Fn, InTest, All, Any, Not, Inside"
+
+const MATCHER_HELP: []u8 =
+    "write e.g. `.Call(\"std.heap.page\")`, `.Method(\"unwrap\")`, `.MethodOn(\"Option\", \"unwrap\")`, `.StructLit(\"Point\")`, `.For(.Index)`, `.InTest`, `.All(&[..])`, `.Not(&..)` (docs/tooling.md \"fmt plugins\")"
+
+// The matcher named `tag` that takes one string.
+fn string_matcher(tag: []u8) ?On {
+    if tag == "Call" { return Some(On.Call) }
+    if tag == "Method" { return Some(On.Method) }
+    if tag == "Import" { return Some(On.Import) }
+    if tag == "StructLit" { return Some(On.StructLit) }
+    if tag == "Field" { return Some(On.Field) }
+    if tag == "MatchOn" { return Some(On.MatchOn) }
+    if tag == "Attr" { return Some(On.Attr) }
+    if tag == "Fn" { return Some(On.Fn) }
+    None
+}
+
+// `&x` is `x`: combinators take their operands by reference.
+fn deref(a: &Ast, id: NodeId) NodeId {
+    match a.get(id) {
+        Some(n) => match n.kind {
+            Kind.Unary(u) => if u.op == ast.Op.Ref { u.operand } else { id },
+            _ => id,
+        },
+        None => id,
+    }
+}
+
+// `did you mean \`.X\`?  ` into `out` for the choice (of `choices`,
+// comma-separated) nearest `got`, if any is near.
+fn maybe_meant(alloc: mem.Allocator, choices: []u8, got: []u8, out: &mut List(u8)) Abort!void {
+    if features.closest(alloc, choices, got)? is Some(near) {
+        add(out, "did you mean `.")?
+        add(out, near)?
+        add(out, "`?  ")?
+    }
+    Ok()
+}
+
+// `unknown matcher \`.X\`` with the nearest matcher's name as help.
+fn unknown_matcher(
+    alloc: mem.Allocator,
     t: &Tree,
     path: []u8,
-    v: NodeId,
-    set: &mut Set,
-    r: &mut Rule,
+    at: u32,
+    tag: []u8,
     err: &mut List(u8),
-) Abort!bool {
-    let a = &t.a
-    let help =
-        "write `.Call(\"std.heap.page\")`, `.Method(\"unwrap\")`, `.Literal(.Str)` or `.Import(\"std.process\")`"
-    let (callee, arg) = match variant_call(a, v) {
-        Some(p) => p,
-        None => {
-            bad(err, t, path, start_of(t, v), "`on` must be a matcher", help)?
-            return Ok(false)
-        },
-    }
-    let tag = tag_of(a, callee) ?? ""
-    if tag == "Literal" {
-        let k = tag_of(a, arg) ?? ""
-        if not is_literal_kind(k) {
-            bad(
-                err,
-                t,
-                path,
-                start_of(t, arg),
-                "`.Literal` takes a literal kind",
-                "one of `.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`",
-            )?
-            return Ok(false)
-        }
-        r.on = On.Literal
-        r.what = set.keep(k)?
-        return Ok(true)
-    }
-    r.on = if tag == "Call" {
-        On.Call
-    } else if tag == "Method" {
-        On.Method
-    } else if tag == "Import" {
-        On.Import
-    } else {
-        bad(err, t, path, start_of(t, callee), "unknown matcher", help)?
-        return Ok(false)
-    }
-    match str_lit(a, arg) {
+) Abort!void {
+    var m = List(u8).init(alloc)
+    defer m.deinit()
+    add(&mut m, "unknown matcher `.")?
+    add(&mut m, tag)?
+    add(&mut m, "`")?
+    var h = List(u8).init(alloc)
+    defer h.deinit()
+    maybe_meant(alloc, MATCHERS, tag, &mut h)?
+    add(&mut h, MATCHER_HELP)?
+    bad(err, t, path, at, m.as_slice(), h.as_slice())
+}
+
+// A string argument of a matcher, kept; None after a message.
+fn read_name(t: &Tree, path: []u8, arg: NodeId, set: &mut Set, err: &mut List(u8)) Abort!?Str {
+    match str_lit(&t.a, arg) {
         Some(s) => {
             if s.len == 0 {
-                bad(err, t, path, start_of(t, arg), "a matcher's name is empty", help)?
-                return Ok(false)
+                bad(err, t, path, start_of(t, arg), "a matcher's name is empty", MATCHER_HELP)?
+                return Ok(None)
             }
-            r.what = set.keep(s)?
+            Ok(Some(set.keep(s)?))
         },
         None => {
             bad(
@@ -413,12 +684,191 @@ fn read_on(
                 path,
                 start_of(t, arg),
                 "a matcher's argument must be a string literal",
-                help,
+                MATCHER_HELP,
             )?
-            return Ok(false)
+            Ok(None)
         },
     }
-    Ok(true)
+}
+
+// The matcher written at `v` (an `on:` value or a combinator's operand) into
+// `set.matchers`: its index, or None after a message.
+@recursive(max_depth = 64)
+fn read_on(
+    alloc: mem.Allocator,
+    t: &Tree,
+    path: []u8,
+    v: NodeId,
+    set: &mut Set,
+    err: &mut List(u8),
+) Abort!?u32 {
+    let a = &t.a
+    let blank = Matcher { on: On.InTest, what: NO_TEXT, method: NO_TEXT, first: 0, count: 0 }
+    let n = a.get(v) ?? return Err(Abort.Internal)
+    let c = match n.kind {
+        Kind.Call(c) => c,
+        Kind.DotName(_) | Kind.Field(_) => {
+            let tag = tag_of(a, v) ?? ""
+            if tag == "InTest" { return Ok(Some(set.add_matcher(blank, &[])?)) }
+            if string_matcher(tag).is_some() or
+                tag == "MethodOn" or
+                tag == "Literal" or
+                tag == "For" or
+                tag == "All" or
+                tag == "Any" or
+                tag == "Not" or
+                tag == "Inside" {
+                bad(err, t, path, n.span.start, "this matcher takes an argument", MATCHER_HELP)?
+            } else {
+                unknown_matcher(alloc, t, path, n.span.start, tag, err)?
+            }
+            return Ok(None)
+        },
+        _ => {
+            bad(err, t, path, n.span.start, "`on` must be a matcher", MATCHER_HELP)?
+            return Ok(None)
+        },
+    }
+    let tag = tag_of(a, c.callee) ?? ""
+    let args = a.list(c.args)
+    let arg = *(args.get(0) ?? &v)
+    let want: usize = if tag == "MethodOn" { 2 } else if tag == "InTest" { 0 } else { 1 }
+    if args.len != want {
+        if string_matcher(tag).is_none() and
+            tag != "MethodOn" and
+            tag != "Literal" and
+            tag != "For" and
+            tag != "All" and
+            tag != "Any" and
+            tag != "Not" and
+            tag != "Inside" and
+            tag != "InTest" {
+            unknown_matcher(alloc, t, path, start_of(t, c.callee), tag, err)?
+        } else {
+            bad(
+                err,
+                t,
+                path,
+                n.span.start,
+                if want == 2 {
+                    "`.MethodOn` takes the receiver's type and the method's name, `.MethodOn(\"Option\", \"unwrap\")`"
+                } else if want == 0 {
+                    "`.InTest` takes no argument"
+                } else {
+                    "this matcher takes one argument"
+                },
+                MATCHER_HELP,
+            )?
+        }
+        return Ok(None)
+    }
+    var m = blank
+    if string_matcher(tag) is Some(on) {
+        m.on = on
+        m.what = read_name(t, path, arg, set, err)? ?? return Ok(None)
+        return Ok(Some(set.add_matcher(m, &[])?))
+    }
+    if tag == "MethodOn" {
+        m.on = On.MethodOn
+        let ty = read_name(t, path, arg, set, err)?
+        let name = read_name(t, path, *(args.get(1) ?? &v), set, err)?
+        m.what = ty ?? return Ok(None)
+        m.method = name ?? return Ok(None)
+        return Ok(Some(set.add_matcher(m, &[])?))
+    }
+    if tag == "Literal" or tag == "For" {
+        let k = tag_of(a, arg) ?? ""
+        let lit = tag == "Literal"
+        if (lit and not is_literal_kind(k)) or (not lit and not is_loop_shape(k)) {
+            var h = List(u8).init(alloc)
+            defer h.deinit()
+            maybe_meant(
+                alloc,
+                if lit { "Int, Float, Str, Char, Bool, Null" } else { "Any, Range, Index, Each" },
+                k,
+                &mut h,
+            )?
+            add(
+                &mut h,
+                if lit {
+                    "one of `.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`"
+                } else {
+                    "one of `.Any`, `.Range` (`for i in a..b`), `.Index` (`for i in 0..xs.len`), `.Each` (`for x in xs`)"
+                },
+            )?
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, arg),
+                if lit { "`.Literal` takes a literal kind" } else { "`.For` takes a loop shape" },
+                h.as_slice(),
+            )?
+            return Ok(None)
+        }
+        m.on = if lit { On.Literal } else { On.For }
+        m.what = set.keep(k)?
+        return Ok(Some(set.add_matcher(m, &[])?))
+    }
+    if tag == "All" or tag == "Any" {
+        let example = "e.g. `.All(&[.Method(\"unwrap\"), .Not(&.InTest)])`"
+        let list = deref(a, arg)
+        let elems = match a.get(list) {
+            Some(ln) => match ln.kind {
+                Kind.ArrayLit(l) => Some(a.list(l.elems)),
+                _ => None,
+            },
+            None => None,
+        }
+        let msg = match elems {
+            Some(es) => if es.len == 0 {
+                "`.All` and `.Any` need at least one matcher"
+            } else if list.i == arg.i {
+                "`.All` and `.Any` take a reference to the list, `&[..]`"
+            } else {
+                ""
+            },
+            None => "`.All` and `.Any` take a list of matchers, `&[..]`",
+        }
+        if msg.len > 0 {
+            bad(err, t, path, start_of(t, arg), msg, example)?
+            return Ok(None)
+        }
+        var ops = List(u32).init(alloc)
+        defer ops.deinit()
+        var ok = true
+        for e in elems ?? &[] {
+            match read_on(alloc, t, path, e, set, err)? {
+                Some(k) => ops.push(k)?,
+                None => { ok = false },
+            }
+        }
+        if not ok { return Ok(None) }
+        m.on = if tag == "All" { On.All } else { On.Any }
+        return Ok(Some(set.add_matcher(m, ops.as_slice())?))
+    }
+    if tag == "Not" or tag == "Inside" {
+        if deref(a, arg).i == arg.i {
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, arg),
+                if tag == "Not" {
+                    "`.Not` takes a reference to a matcher, `.Not(&..)`"
+                } else {
+                    "`.Inside` takes a reference to a matcher, `.Inside(&..)`"
+                },
+                "e.g. `.Not(&.InTest)`, `.Inside(&.Fn(\"main\"))`",
+            )?
+            return Ok(None)
+        }
+        let k = read_on(alloc, t, path, deref(a, arg), set, err)? ?? return Ok(None)
+        m.on = if tag == "Not" { On.Not } else { On.Inside }
+        return Ok(Some(set.add_matcher(m, &[k])?))
+    }
+    unknown_matcher(alloc, t, path, start_of(t, c.callee), tag, err)?
+    Ok(None)
 }
 
 // One `Rule { ... }` literal into `set`; false after a message.
@@ -448,8 +898,7 @@ fn read_rule(
     }
     var r = Rule {
         name: NO_TEXT,
-        on: On.Call,
-        what: NO_TEXT,
+        m: 0,
         level: Level.Lint,
         message: NO_TEXT,
         help: NO_TEXT,
@@ -460,6 +909,8 @@ fn read_rule(
     var ok = true
     var has_on = false
     var has_action = false
+    var on_at: u32 = 0
+    var args_at: u32 = 0
     var seen = List([]u8).init(alloc)
     defer seen.deinit()
     for f in fields {
@@ -524,7 +975,11 @@ fn read_rule(
             }
         } else if key == "on" {
             has_on = true
-            if not read_on(t, path, v, set, &mut r, err)? { ok = false }
+            on_at = at
+            match read_on(alloc, t, path, v, set, err)? {
+                Some(k) => { r.m = k },
+                None => { ok = false },
+            }
         } else if key == "action" {
             has_action = true
             let tag = tag_of(a, v) ?? ""
@@ -535,10 +990,22 @@ fn read_rule(
             } else if tag == "Rewrite" {
                 r.level = Level.Rewrite
             } else {
-                bad(err, t, path, at, "unknown action", "one of `.Lint`, `.Forbid`, `.Rewrite`")?
+                var h = List(u8).init(alloc)
+                defer h.deinit()
+                // clippy's and rustc's names for the levels
+                if tag == "Warn" or tag == "Warning" {
+                    add(&mut h, "did you mean `.Lint`?  ")?
+                } else if tag == "Deny" or tag == "Error" {
+                    add(&mut h, "did you mean `.Forbid`?  ")?
+                } else {
+                    maybe_meant(alloc, "Lint, Forbid, Rewrite", tag, &mut h)?
+                }
+                add(&mut h, "one of `.Lint` (a warning), `.Forbid` (an error), `.Rewrite`")?
+                bad(err, t, path, at, "unknown action", h.as_slice())?
                 ok = false
             }
         } else if key == "args" {
+            args_at = at
             let none = match tag_of(a, v) {
                 Some(s) => s == "None",
                 None => false,
@@ -599,6 +1066,28 @@ fn read_rule(
             n.span.start,
             "a rule needs `name`, `on`, `action` and `message`",
             "e.g. `Rule { name: \"no-unwrap\", on: .Method(\"unwrap\"), action: .Lint, message: \"`unwrap` panics\" }`",
+        )?
+        ok = false
+    }
+    if ok and not has_trait(set, r.m, Trait.Anchored)? {
+        bad(
+            err,
+            t,
+            path,
+            on_at,
+            "this matcher matches every node: `.Not`, `.Inside` and `.InTest` only narrow a matcher of the code",
+            "combine it with one in `.All`, e.g. `.All(&[.Method(\"unwrap\"), .Not(&.InTest)])`",
+        )?
+        ok = false
+    }
+    if ok and r.args.is_some() and not has_trait(set, r.m, Trait.CallsOnly)? {
+        bad(
+            err,
+            t,
+            path,
+            args_at,
+            "`args` counts a call's arguments, and this matcher matches more than calls",
+            "use `args` with `.Call`, `.Method` or `.MethodOn` (or an `.All` holding one)",
         )?
         ok = false
     }
@@ -676,12 +1165,17 @@ fn template_problem(s: []u8) ?([]u8, []u8) {
     None
 }
 
+/// Where charmi.toml names a plugin: the manifest, the line, the text written.
+pub const Origin = struct { manifest: []u8, line: u32, written: []u8 }
+
 /// Reads the plugin at `path` into `set`; false after messages in `err`.
+/// `origin`: where charmi.toml names it (None for `--rule FILE`).
 pub fn load_file(
     env: &Env,
     ds: &mut Diagnostics,
     set: &mut Set,
     path: []u8,
+    origin: ?Origin,
     err: &mut List(u8),
 ) Abort!bool {
     let alloc = ds.alloc()
@@ -690,11 +1184,30 @@ pub fn load_file(
     match inputs.read_text(env, ds, path)? {
         ReadResult.Text(x) => add(&mut src, ds.get_text(x))?,
         ReadResult.Error(e) => {
-            add(err, "error: cannot read fmt plugin `")?
-            add(err, path)?
-            add(err, "`: ")?
-            add(err, ds.get_text(e))?
-            add(err, "\n")?
+            match origin {
+                Some(o) => {
+                    toml_error(err, o.manifest, o.line)?
+                    add(err, "cannot read the fmt plugin `")?
+                    add(err, o.written)?
+                    add(err, "`\n  help: looked for `")?
+                    add(err, path)?
+                    add(
+                        err,
+                        if mem.starts_with(u8, o.written, "dep:") {
+                            "` in the dependency\n"
+                        } else {
+                            "`: paths in `[fmt] plugins` are relative to charmi.toml\n"
+                        },
+                    )?
+                },
+                None => {
+                    add(err, "error: cannot read the fmt plugin `")?
+                    add(err, path)?
+                    add(err, "`: ")?
+                    add(err, ds.get_text(e))?
+                    add(err, "\n")?
+                },
+            }
             return Ok(false)
         },
     }
@@ -791,6 +1304,22 @@ fn rule_names_help(set: &Set, err: &mut List(u8)) Abort!void {
     Ok()
 }
 
+// `  help: did you mean `NAME`?` for a rule name near `name`.
+fn did_you_mean(set: &Set, name: []u8, out: &mut List(u8)) Abort!void {
+    var names = List(u8).init(out.alloc)
+    defer names.deinit()
+    for r in set.rules.iter() {
+        if names.len() > 0 { add(&mut names, ",")? }
+        add(&mut names, set.text(r.name))?
+    }
+    if features.closest(out.alloc, names.as_slice(), name)? is Some(near) {
+        add(out, "  help: did you mean `")?
+        add(out, near)?
+        add(out, "`?\n")?
+    }
+    Ok()
+}
+
 fn dirname(p: []u8) []u8 {
     var i = p.len
     while i > 0 {
@@ -800,16 +1329,289 @@ fn dirname(p: []u8) []u8 {
     ""
 }
 
+// A `[fmt.rules]` level; `warn` and `deny` are clippy's names for `lint`
+// and `forbid`.
 fn level_named(s: []u8) ?Level {
     if s == "allow" { return Some(Level.Allow) }
-    if s == "lint" { return Some(Level.Lint) }
-    if s == "forbid" { return Some(Level.Forbid) }
+    if s == "lint" or s == "warn" { return Some(Level.Lint) }
+    if s == "forbid" or s == "deny" { return Some(Level.Forbid) }
     None
+}
+
+// The line of the array entry `"entry"` at or after line `from` of `src`;
+// `from` when it is not found.
+fn entry_line(src: []u8, from: u32, entry: []u8) u32 {
+    var line: u32 = 0
+    var start: usize = 0
+    while start < src.len {
+        let end = index_of(src, start, "\n") ?? src.len
+        let l = src.slice(start, end) ?? ""
+        start = end +% 1
+        line = line +% 1
+        if line < from { continue }
+        if index_of(l, 0, entry) is Some(k) {
+            let quoted = k > 0 and
+                *(l.get(k -% 1) ?? &0u8) == 34 and
+                *(l.get(k +% entry.len) ?? &0u8) == 34
+            if quoted { return line }
+        }
+    }
+    from
+}
+
+// The line (from 1) of `key` in table `table` of charmi.toml text `src`, or
+// of the table's header when `key` is not found there; 0 when neither is.
+fn key_line(src: []u8, table: []u8, key: []u8) u32 {
+    var line: u32 = 0
+    var header: u32 = 0
+    var in_table = table.len == 0
+    var start: usize = 0
+    while start < src.len {
+        let end = index_of(src, start, "\n") ?? src.len
+        let l = src.slice(start, end) ?? ""
+        start = end +% 1
+        line = line +% 1
+        var k: usize = 0
+        while k < l.len and (l[k] == SPACE or l[k] == TAB) { k = k +% 1 }
+        let tr = l.slice(k, l.len) ?? ""
+        if mem.starts_with(u8, tr, "[") {
+            let close = index_of(tr, 0, "]") ?? tr.len
+            var name = tr.slice(1, close) ?? ""
+            while mem.starts_with(u8, name, " ") { name = name.slice(1, name.len) ?? "" }
+            while mem.ends_with(u8, name, " ") { name = name.slice(0, name.len -% 1) ?? "" }
+            in_table = name == table
+            if in_table and header == 0 { header = line }
+            continue
+        }
+        if not in_table or key.len == 0 { continue }
+        let quoted = mem.starts_with(u8, tr, "\"")
+        let rest = tr.slice(if quoted { 1 } else { 0 }, tr.len) ?? ""
+        if not mem.starts_with(u8, rest, key) { continue }
+        var j = key.len
+        if quoted and *(rest.get(j) ?? &0u8) == 34 { j = j +% 1 }
+        let next = *(rest.get(j) ?? &0u8)
+        if next == SPACE or next == TAB or next == 61 { return line }
+    }
+    header
+}
+
+// Whether TOML value `v` is an array of strings.
+fn strings_only(doc: &Doc, v: toml.Node) bool {
+    if v.kind != toml.Kind.Array { return false }
+    var k = v.first
+    while doc.entry(k) is Some(ke) {
+        k = ke.next
+        if doc.node(ke.val).kind != toml.Kind.Str { return false }
+    }
+    true
+}
+
+// `MANIFEST:LINE: error: ` (no `:LINE` for 0) into `err`.
+fn toml_error(err: &mut List(u8), manifest: []u8, line: u32) Abort!void {
+    add(err, manifest)?
+    if line > 0 {
+        add(err, ":")?
+        add_u32(err, line)?
+    }
+    add(err, ": error: ")?
+    Ok()
+}
+
+// Whether `p` is a relative path that stays inside its directory (no `..`
+// segment, not absolute).
+fn stays_inside(p: []u8) bool {
+    if mem.starts_with(u8, p, "/") { return false }
+    var start: usize = 0
+    while start <= p.len {
+        let end = index_of(p, start, "/") ?? p.len
+        if (p.slice(start, end) ?? "") == ".." { return false }
+        start = end +% 1
+    }
+    true
+}
+
+// The directory of dependency `name` of the package whose manifest is
+// `mpath`, through the dependency resolver (path dependencies, the lockfile
+// and the package cache, without the network), into `out`; false after a
+// message in `err`.
+fn dep_dir(
+    env: &Env,
+    ds: &mut Diagnostics,
+    mpath: []u8,
+    line: u32,
+    name: []u8,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) Abort!bool {
+    let st = ds.text("")?
+    var sp = project.new_search_path(ds.alloc(), &mut ds.pool, st, st)?
+    defer sp.deinit()
+    var g = deps.Graph.init(ds.alloc())
+    defer g.deinit()
+    if project.read_manifest(env, ds, &mut sp, mpath, false)? is Some(mi) {
+        if not ds.has_errors() { deps.load_for_build(env, ds, &mut sp, mi, "", &mut g)? }
+    }
+    if ds.has_errors() or not g.ok {
+        ds.render(false, err)?
+        toml_error(err, mpath, line)?
+        add(err, "cannot resolve the dependencies for the fmt plugin `dep:")?
+        add(err, name)?
+        add(err, "`\n  help: `charmi fetch` fetches them\n")?
+        return Ok(false)
+    }
+    var known = List(u8).init(ds.alloc())
+    defer known.deinit()
+    for list in [g.root_deps.as_slice(), g.root_dev_deps.as_slice()] {
+        for k in list {
+            let pkg = sp.pkg_info(k) ?? continue
+            var hit = ds.get_text(pkg.name) == name
+            for al in pkg.aliases.iter() {
+                if ds.get_text(*al) == name { hit = true }
+            }
+            if hit {
+                add(out, ds.get_text(pkg.dir))?
+                return Ok(true)
+            }
+            if known.len() > 0 { add(&mut known, ", ")? }
+            add(&mut known, ds.get_text(pkg.name))?
+        }
+    }
+    toml_error(err, mpath, line)?
+    add(err, "the fmt plugin `dep:")?
+    add(err, name)?
+    add(err, "` names no dependency of this package\n  help: add `")?
+    add(err, name)?
+    add(err, "` to `[dependencies]`")?
+    if known.len() > 0 {
+        add(err, "; the dependencies: ")?
+        add(err, known.as_slice())?
+    }
+    add(err, "\n")?
+    Ok(false)
+}
+
+// `dir/p` into a new list (`p` when `dir` is empty).
+fn joined(alloc: mem.Allocator, dir: []u8, p: []u8) Abort!List(u8) {
+    var full = copy(alloc, dir)?
+    errdefer full.deinit()
+    if dir.len > 0 and not mem.ends_with(u8, dir, "/") { add(&mut full, "/")? }
+    add(&mut full, p)?
+    Ok(full)
+}
+
+// The plugins named `[fmt] export = [...]` in the charmi.toml of directory
+// `dir`, one per line, into `out`; false when it has none.
+fn exports_of(env: &Env, ds: &mut Diagnostics, dir: []u8, out: &mut List(u8)) Abort!bool {
+    let alloc = ds.alloc()
+    var mp = joined(alloc, dir, "charmi.toml")?
+    defer mp.deinit()
+    var src = List(u8).init(alloc)
+    defer src.deinit()
+    match inputs.read_text(env, ds, mp.as_slice())? {
+        ReadResult.Text(x) => add(&mut src, ds.get_text(x))?,
+        ReadResult.Error(_) => return Ok(false),
+    }
+    var doc = Doc.init(alloc)
+    defer doc.deinit()
+    let root = match toml.loads(&mut doc, &mut ds.pool, src.as_slice()) {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    }
+    let ft = toml.lookup(&doc, &ds.pool, root, "fmt") ?? return Ok(false)
+    let ex = toml.lookup(&doc, &ds.pool, ft, "export") ?? return Ok(false)
+    let arr = doc.node(ex)
+    if arr.kind != toml.Kind.Array { return Ok(false) }
+    var k = arr.first
+    while doc.entry(k) is Some(ke) {
+        k = ke.next
+        let x = doc.node(ke.val)
+        if x.kind != toml.Kind.Str { continue }
+        add(out, ds.get_text(x.text))?
+        add(out, "\n")?
+    }
+    Ok(out.len() > 0)
+}
+
+// The plugin `spec` of `[fmt] plugins` that starts with `dep:`:
+// `dep:NAME` (the plugins NAME's charmi.toml lists in `[fmt] export`) or
+// `dep:NAME/path.charmi` (that file of NAME).  False after messages.
+fn load_dep(
+    env: &Env,
+    ds: &mut Diagnostics,
+    set: &mut Set,
+    mpath: []u8,
+    line: u32,
+    spec: []u8,
+    err: &mut List(u8),
+) Abort!bool {
+    let alloc = ds.alloc()
+    let rest = spec.slice(4, spec.len) ?? ""
+    let slash = index_of(rest, 0, "/")
+    let name = rest.slice(0, slash ?? rest.len) ?? ""
+    let file = match slash {
+        Some(i) => rest.slice(i +% 1, rest.len) ?? "",
+        None => "",
+    }
+    if name.len == 0 or (slash.is_some() and file.len == 0) or not stays_inside(file) {
+        toml_error(err, mpath, line)?
+        add(err, "the fmt plugin `")?
+        add(err, spec)?
+        add(
+            err,
+            "` is not `dep:NAME` or `dep:NAME/path.charmi`\n  help: `dep:NAME` loads the plugins dependency NAME exports; `dep:NAME/path.charmi` one file inside it\n",
+        )?
+        return Ok(false)
+    }
+    var dir = List(u8).init(alloc)
+    defer dir.deinit()
+    if not dep_dir(env, ds, mpath, line, name, &mut dir, err)? { return Ok(false) }
+    let origin = Origin { manifest: mpath, line: line, written: spec }
+    if file.len > 0 {
+        var full = joined(alloc, dir.as_slice(), file)?
+        defer full.deinit()
+        return load_file(env, ds, set, full.as_slice(), Some(origin), err)
+    }
+    var exports = List(u8).init(alloc)
+    defer exports.deinit()
+    if not exports_of(env, ds, dir.as_slice(), &mut exports)? {
+        toml_error(err, mpath, line)?
+        add(err, "the dependency `")?
+        add(err, name)?
+        add(
+            err,
+            "` exports no fmt plugins\n  help: its charmi.toml lists them in `[fmt] export = [\"path.charmi\"]`; or name one file, `dep:",
+        )?
+        add(err, name)?
+        add(err, "/path.charmi`\n")?
+        return Ok(false)
+    }
+    var ok = true
+    var start: usize = 0
+    let es = exports.as_slice()
+    while index_of(es, start, "\n") is Some(nl) {
+        let p = es.slice(start, nl) ?? ""
+        start = nl +% 1
+        if not stays_inside(p) {
+            toml_error(err, mpath, line)?
+            add(err, "the dependency `")?
+            add(err, name)?
+            add(err, "` exports the fmt plugin `")?
+            add(err, p)?
+            add(err, "`, outside its package\n")?
+            ok = false
+            continue
+        }
+        var full = joined(alloc, dir.as_slice(), p)?
+        defer full.deinit()
+        if not load_file(env, ds, set, full.as_slice(), Some(origin), err)? { ok = false }
+    }
+    Ok(ok)
 }
 
 /// Reads `[fmt] plugins` and `[fmt.rules]` of the charmi.toml around the
 /// current directory into `set` (nothing outside a package); false after
-/// messages in `err`.
+/// messages in `err`.  `[fmt] export` lists the plugins this package offers
+/// its dependents (`dep:NAME` in theirs); it is read by them, not here.
 pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut List(u8)) Abort!bool {
     let alloc = ds.alloc()
     let mt = match project.find_manifest(env, ds, ".")? {
@@ -818,16 +1620,18 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
     }
     var mpath = copy(alloc, ds.get_text(mt))?
     defer mpath.deinit()
+    let mp = mpath.as_slice()
     var src = List(u8).init(alloc)
     defer src.deinit()
-    match inputs.read_text(env, ds, mpath.as_slice())? {
+    match inputs.read_text(env, ds, mp)? {
         ReadResult.Text(x) => add(&mut src, ds.get_text(x))?,
         // The manifest's own readers report it.
         ReadResult.Error(_) => return Ok(true),
     }
+    let text = src.as_slice()
     var doc = Doc.init(alloc)
     defer doc.deinit()
-    let root = match toml.loads(&mut doc, &mut ds.pool, src.as_slice()) {
+    let root = match toml.loads(&mut doc, &mut ds.pool, text) {
         Ok(r) => r,
         Err(_) => return Ok(true),
     }
@@ -841,29 +1645,47 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
     var levels = List(u8).init(alloc)
     defer levels.deinit()
     var ok = true
-    let dir = dirname(mpath.as_slice())
+    let dir = dirname(mp)
     let ft = doc.node(fmt_t)
     if not (ft.kind == toml.Kind.Table) {
-        add(err, "error: `fmt` in `")?
-        add(err, mpath.as_slice())?
-        add(err, "` must be a table (`[fmt]`)\n")?
+        toml_error(err, mp, key_line(text, "", "fmt"))?
+        add(err, "`fmt` must be a table (`[fmt]`)\n")?
         return Ok(false)
     }
+    let list_help = "  help: write `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`\n"
     var e = ft.first
     while doc.entry(e) is Some(en) {
         e = en.next
         let key = ds.get_text(en.key)
         let val = doc.node(en.val)
-        if key == "plugins" and val.kind == toml.Kind.Array {
+        let at = key_line(text, "fmt", key)
+        if key == "plugins" or key == "export" {
+            if not strings_only(&doc, val) {
+                toml_error(err, mp, at)?
+                add(err, "`fmt.")?
+                add(err, key)?
+                add(err, "` must be a list of strings\n")?
+                add(err, list_help)?
+                ok = false
+                continue
+            }
+            if key == "export" { continue }
             var k = val.first
             while doc.entry(k) is Some(ke) {
                 k = ke.next
-                let x = doc.node(ke.val)
-                if x.kind != toml.Kind.Str { continue }
-                add(&mut plugins, ds.get_text(x.text))?
+                add(&mut plugins, ds.get_text(doc.node(ke.val).text))?
                 add(&mut plugins, "\n")?
             }
-        } else if key == "rules" and val.kind == toml.Kind.Table {
+        } else if key == "rules" {
+            if val.kind != toml.Kind.Table {
+                toml_error(err, mp, at)?
+                add(
+                    err,
+                    "`fmt.rules` must be a table\n  help: write `[fmt.rules]` and under it `NAME = \"allow\" | \"lint\" | \"forbid\"`\n",
+                )?
+                ok = false
+                continue
+            }
             var k = val.first
             while doc.entry(k) is Some(ke) {
                 k = ke.next
@@ -874,37 +1696,38 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
                 add(&mut levels, "\n")?
             }
         } else {
-            add(err, "error: `fmt.")?
+            toml_error(err, mp, at)?
+            add(err, "`fmt.")?
             add(err, key)?
-            add(err, "` in `")?
-            add(err, mpath.as_slice())?
+            add(err, "` is not known\n")?
+            if features.closest(alloc, "plugins,rules,export", key)? is Some(near) {
+                add(err, "  help: did you mean `")?
+                add(err, near)?
+                add(err, "`?\n")?
+            }
             add(
                 err,
-                "` is not known\n  help: `[fmt]` has `plugins = [\"tools/fmt/rules.charmi\"]` and the table `[fmt.rules]` (`NAME = \"allow\" | \"lint\" | \"forbid\"`)\n",
+                "  help: `[fmt]` has `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`, `export = [..]` (the plugins dependents may use) and the table `[fmt.rules]` (`NAME = \"allow\" | \"lint\" | \"forbid\"`)\n",
             )?
             ok = false
         }
     }
+    let plugins_line = key_line(text, "fmt", "plugins")
     var start: usize = 0
     let ps = plugins.as_slice()
     while index_of(ps, start, "\n") is Some(nl) {
         let p = ps.slice(start, nl) ?? ""
         start = nl +% 1
+        let line = entry_line(text, plugins_line, p)
         if mem.starts_with(u8, p, "dep:") {
-            add(err, "error: the fmt plugin `")?
-            add(err, p)?
-            add(
-                err,
-                "` comes from a dependency, which charmc cannot load yet\n  help: copy the plugin into the package and name its path (dependency plugins: docs/checklists/w21-backlog-plan.md \"fmt-plugins\")\n",
-            )?
-            ok = false
+            if not load_dep(env, ds, set, mp, line, p, err)? { ok = false }
             continue
         }
         // A relative path is relative to charmi.toml's directory.
-        var full = copy(alloc, if mem.starts_with(u8, p, "/") { "" } else { dir })?
+        var full = joined(alloc, if mem.starts_with(u8, p, "/") { "" } else { dir }, p)?
         defer full.deinit()
-        add(&mut full, p)?
-        if not load_file(env, ds, set, full.as_slice(), err)? { ok = false }
+        let origin = Origin { manifest: mp, line: line, written: p }
+        if not load_file(env, ds, set, full.as_slice(), Some(origin), err)? { ok = false }
     }
     let plugins_ok = ok
     start = 0
@@ -915,10 +1738,13 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
         let eq = index_of(line, 0, "=") ?? continue
         let name = line.slice(0, eq) ?? ""
         let lv = line.slice(eq +% 1, line.len) ?? ""
+        var at = key_line(text, "fmt.rules", name)
+        if at == 0 { at = key_line(text, "fmt", "rules") }
         let level = match level_named(lv) {
             Some(l) => l,
             None => {
-                add(err, "error: `fmt.rules.")?
+                toml_error(err, mp, at)?
+                add(err, "`fmt.rules.")?
                 add(err, name)?
                 add(err, "` is ")?
                 if lv.len == 0 {
@@ -930,7 +1756,7 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
                 }
                 add(
                     err,
-                    "\n  help: write \"allow\" (off), \"lint\" (a warning) or \"forbid\" (an error)\n",
+                    "\n  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n",
                 )?
                 ok = false
                 continue
@@ -948,14 +1774,204 @@ pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut Lis
         }
         // After a plugin failed to load, its rules are unknown: say nothing.
         if not found and plugins_ok {
-            add(err, "error: `[fmt.rules]` names `")?
+            toml_error(err, mp, at)?
+            add(err, "`[fmt.rules]` names `")?
             add(err, name)?
             add(err, "`, which no fmt plugin defines\n")?
+            did_you_mean(set, name, err)?
             rule_names_help(set, err)?
             ok = false
         }
     }
     Ok(ok)
+}
+
+// -- what the file declares -----------------------------------------------------------
+
+fn span_of(a: &Ast, id: NodeId) Span {
+    a.span(id) ?? Span { file: 0, start: 0, end: 0, expansion: 0 }
+}
+
+fn node_at(i: u32) ?NodeId {
+    Some(NodeId { i: ids.NodeId.try_from(i) ?? return None })
+}
+
+// What the nearest binding of `name` before `at` in its function says of
+// its type: a type expression, or a value whose type it is (`let x = P { }`).
+const Binding = enum { Unknown, Type(NodeId), Value(NodeId) }
+
+// The binding of `name` in force at `at`: of the bindings whose scope holds
+// `at` and that are in force by then, the last; None when nothing binds `name`.
+fn binding_of(t: &Tree, name: []u8, at: u32) ?Binding {
+    var best: ?Binding = None
+    var best_from: u32 = 0
+    for b in t.binds.iter() {
+        if b.from > at or at < b.scope_start or at >= b.scope_end { continue }
+        if best.is_some() and b.from < best_from { continue }
+        if t.a.name(b.name) != name { continue }
+        best = Some(b.what)
+        best_from = b.from
+    }
+    best
+}
+
+// Whether `name` is a local value at `at` (a parameter or a binding of the
+// enclosing function), which hides an import of the same name.
+fn is_local(t: &Tree, name: []u8, at: u32) bool { binding_of(t, name, at).is_some() }
+
+// How many bindings and wrappers `declared_type` follows from one expression.
+const MAX_HOPS: u32 = 32
+
+// The type a `self.field` names: the `FieldDecl` of the type around `at`.
+fn field_type(t: &Tree, field: []u8, at: u32) ?NodeId {
+    let a = &t.a
+    var best: ?NodeId = None
+    var best_len: u32 = u32.MAX
+    var i: u32 = 0
+    while i < a.len() {
+        let id = node_at(i) ?? break
+        i = i +% 1
+        let n = a.get(id) ?? continue
+        let fields = match n.kind {
+            Kind.StructType(st) => st.fields,
+            _ => continue,
+        }
+        if n.span.start > at or at >= n.span.end or n.span.end -% n.span.start >= best_len {
+            continue
+        }
+        for fd in a.list(fields) {
+            if a.get(fd) is Some(fnode) {
+                if fnode.kind is Kind.FieldDecl(d) {
+                    if a.name(d.name) == field {
+                        best = Some(d.ty)
+                        best_len = n.span.end -% n.span.start
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+// The name of the innermost type declared around `at` (what `Self` is there).
+fn self_type(t: &Tree, at: u32) ?[]u8 {
+    var best: ?Decl = None
+    for d in t.decls.iter() {
+        if d.start > at or at >= d.end { continue }
+        if best is Some(b) {
+            if b.end -% b.start <= d.end -% d.start { continue }
+        }
+        best = Some(*d)
+    }
+    Some(t.a.name((best ?? return None).name))
+}
+
+// The full path of type expression `ty` into `out` (`?T` is `Option`, `&T`
+// is `T`, `List(u8)` is `std.collections.List` after its import); false for a
+// type without a path.
+@recursive(max_depth = 64)
+fn type_path(t: &Tree, imps: []u8, ty: NodeId, at: u32, out: &mut List(u8)) Abort!bool {
+    let n = t.a.get(ty) ?? return Ok(false)
+    match n.kind {
+        Kind.OptionalType(_) => {
+            add(out, "Option")?
+            Ok(true)
+        },
+        Kind.PtrType(p) => type_path(t, imps, p.pointee, at, out),
+        // `&T`, `&mut T` in a type are parsed as references
+        Kind.Unary(u) => if u.op == ast.Op.Ref or u.op == ast.Op.RefMut or u.op == ast.Op.Deref {
+            type_path(t, imps, u.operand, at, out)
+        } else {
+            Ok(false)
+        },
+        Kind.Paren(p) => type_path(t, imps, p.inner, at, out),
+        Kind.Call(c) => type_path(t, imps, c.callee, at, out),
+        _ => {
+            var p = List(u8).init(out.alloc)
+            defer p.deinit()
+            if not path_of(&t.a, ty, &mut p)? { return Ok(false) }
+            if p.as_slice() == "Self" {
+                add(out, self_type(t, at) ?? return Ok(false))?
+                return Ok(true)
+            }
+            expand(imps, p.as_slice(), out)?
+            Ok(true)
+        },
+    }
+}
+
+// The type of expression `e` as far as the file declares it, into `out`: a
+// local's or parameter's declared type, `self.field`'s, a struct literal's,
+// `Some(..)`'s; false when the file does not say, or after `MAX_HOPS` steps
+// (`let b = a`, `(a)`, `&a`).
+@recursive(max_depth = 64)
+fn declared_type(t: &Tree, imps: []u8, e: NodeId, hops: u32, out: &mut List(u8)) Abort!bool {
+    if hops >= MAX_HOPS { return Ok(false) }
+    let a = &t.a
+    let n = a.get(e) ?? return Ok(false)
+    let at = n.span.start
+    match n.kind {
+        Kind.Paren(p) => declared_type(t, imps, p.inner, hops +% 1, out),
+        Kind.Unary(u) => if u.op == ast.Op.Deref or u.op == ast.Op.Ref or u.op == ast.Op.RefMut {
+            declared_type(t, imps, u.operand, hops +% 1, out)
+        } else {
+            Ok(false)
+        },
+        Kind.StructLit(s) => type_path(t, imps, s.ty, at, out),
+        Kind.Call(c) => {
+            let callee = match a.get(c.callee) {
+                Some(cn) => match cn.kind {
+                    Kind.Name(nm) => a.name(nm.ident),
+                    _ => return Ok(false),
+                },
+                None => return Ok(false),
+            }
+            if is_local(t, callee, at) { return Ok(false) }
+            if callee == "Some" {
+                add(out, "Option")?
+                return Ok(true)
+            }
+            if callee == "Ok" or callee == "Err" {
+                add(out, "Result")?
+                return Ok(true)
+            }
+            Ok(false)
+        },
+        Kind.Field(f) => {
+            let is_self = match a.get(f.base) {
+                Some(b) => match b.kind {
+                    Kind.Name(nm) => a.name(nm.ident) == "self",
+                    _ => false,
+                },
+                None => false,
+            }
+            if not is_self { return Ok(false) }
+            let ty = field_type(t, a.name(f.name), at) ?? return Ok(false)
+            type_path(t, imps, ty, at, out)
+        },
+        Kind.Name(nm) => match binding_of(t, a.name(nm.ident), at) {
+            Some(Binding.Type(ty)) => type_path(t, imps, ty, at, out),
+            Some(Binding.Value(v)) => declared_type(t, imps, v, hops +% 1, out),
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+// Whether type path `full` is the type `want` names: the same path, or
+// `want`'s single segment is `full`'s last (`Option`, `List`).
+fn type_is(full: []u8, want: []u8) bool {
+    if full == want { return true }
+    if index_of(want, 0, ".").is_some() { return false }
+    var i = full.len
+    while i > 0 and full[i -% 1] != DOT { i = i -% 1 }
+    (full.slice(i, full.len) ?? "") == want
+}
+
+fn has_type(t: &Tree, imps: []u8, e: NodeId, want: []u8) Abort!bool {
+    var ty = List(u8).init(t.lines.alloc)
+    defer ty.deinit()
+    Ok(declared_type(t, imps, e, 0, &mut ty)? and type_is(ty.as_slice(), want))
 }
 
 // -- matching -------------------------------------------------------------------------
@@ -1044,46 +2060,248 @@ fn literal_kind(k: &Kind) ?[]u8 {
     }
 }
 
-// Whether rule `r` matches node `id`.
-fn matches(alloc: mem.Allocator, a: &Ast, imps: []u8, r: &Rule, what: []u8, id: NodeId) Abort!bool {
+// Whether path expression `id` (`heap.page`) starts at an imported module
+// that no local value hides.
+fn is_module_path(t: &Tree, imps: []u8, id: NodeId) Abort!bool {
+    var p = List(u8).init(t.lines.alloc)
+    defer p.deinit()
+    if not path_of(&t.a, id, &mut p)? { return Ok(false) }
+    let seg = first_seg(p.as_slice())
+    Ok(import_full(imps, seg).is_some() and not is_local(t, seg, span_of(&t.a, id).start))
+}
+
+// The method name of call `c` and its receiver, when it calls a method.
+fn method_of(t: &Tree, imps: []u8, c: &ast.Call) Abort!?(ast.Sym, NodeId) {
+    let f = match t.a.get(c.callee) {
+        Some(cn) => match cn.kind {
+            Kind.Field(f) => f,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    // `heap.page()` after `import std.heap` calls a function, not a method.
+    if is_module_path(t, imps, c.callee)? { return Ok(None) }
+    Ok(Some((f.name, f.base)))
+}
+
+// Whether node `id` is the callee of a call (`x.f` of `x.f()`): the first
+// node around it with a larger span is a call whose callee spans the same.
+fn is_callee(t: &Tree, id: NodeId) bool {
+    let a = &t.a
+    let sp = span_of(a, id)
+    var up = parent(t, id)
+    while up is Some(u) {
+        let un = a.get(u) ?? return false
+        if un.span.start == sp.start and un.span.end == sp.end {
+            up = parent(t, u)
+            continue
+        }
+        return match un.kind {
+            Kind.Call(c) => {
+                let cs = span_of(a, c.callee)
+                cs.start == sp.start and cs.end == sp.end
+            },
+            _ => false,
+        }
+    }
+    false
+}
+
+// The `@` attributes of a declaration node.
+fn attrs_of(a: &Ast, k: &Kind) []NodeId {
+    match ast.item_head(k) {
+        Some(h) => a.list(h.attrs),
+        None => match *k {
+            Kind.FieldDecl(d) => a.list(d.attrs),
+            Kind.Param(p) => a.list(p.attrs),
+            Kind.VariantDecl(v) => a.list(v.attrs),
+            _ => &[],
+        },
+    }
+}
+
+// The type a `match` arm's pattern names (`Shape` of `Shape.Circle(r)`,
+// `Option` of `Some(x)`) into `out`; false for a pattern that names none.
+fn pattern_type(t: &Tree, imps: []u8, pat: NodeId, out: &mut List(u8)) Abort!bool {
+    let a = &t.a
+    let n = a.get(pat) ?? return Ok(false)
+    let path = match n.kind {
+        Kind.EnumPat(e) => e.path,
+        Kind.Name(_) | Kind.Field(_) => pat,
+        Kind.BindPat(b) => {
+            // `None` in a pattern
+            if a.name(b.name) == "None" {
+                add(out, "Option")?
+                return Ok(true)
+            }
+            return Ok(false)
+        },
+        _ => return Ok(false),
+    }
+    var p = List(u8).init(out.alloc)
+    defer p.deinit()
+    if not path_of(a, path, &mut p)? { return Ok(false) }
+    let ps = p.as_slice()
+    match index_of(ps, 0, ".") {
+        Some(_) => {
+            var i = ps.len
+            while i > 0 and ps[i -% 1] != DOT { i = i -% 1 }
+            expand(imps, ps.slice(0, i -% 1) ?? "", out)?
+            Ok(true)
+        },
+        None => {
+            let ty = if ps == "Some" or ps == "None" {
+                "Option"
+            } else if ps == "Ok" or ps == "Err" {
+                "Result"
+            } else {
+                return Ok(false)
+            }
+            add(out, ty)?
+            Ok(true)
+        },
+    }
+}
+
+fn match_on(t: &Tree, imps: []u8, m: &ast.Match, want: []u8) Abort!bool {
+    if m.origin != 0 { return Ok(false) }
+    if has_type(t, imps, m.scrutinee, want)? { return Ok(true) }
+    var ty = List(u8).init(t.lines.alloc)
+    defer ty.deinit()
+    for arm in t.a.list(m.arms) {
+        let an = t.a.get(arm) ?? continue
+        let ma = match an.kind {
+            Kind.MatchArm(x) => x,
+            _ => continue,
+        }
+        ty.clear()
+        if pattern_type(t, imps, ma.pattern, &mut ty)? and type_is(ty.as_slice(), want) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Whether `id` is `xs.len` or `xs.len()`.
+fn is_len(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return false
+    let field = match n.kind {
+        Kind.Call(c) => if c.args.len == 0 { c.callee } else { return false },
+        _ => id,
+    }
+    match (a.get(field) ?? return false).kind {
+        Kind.Field(f) => a.name(f.name) == "len",
+        _ => false,
+    }
+}
+
+fn is_zero(a: &Ast, id: NodeId) bool {
+    match (a.get(id) ?? return false).kind {
+        Kind.IntLit(_) => int_lit(a, id) == Some(0),
+        _ => false,
+    }
+}
+
+fn loop_is(a: &Ast, f: &ast.For, shape: []u8) bool {
+    if shape == "Any" { return true }
+    let range = match a.get(f.iter) {
+        Some(n) => match n.kind {
+            Kind.Binary(b) => if b.op == ast.Op.DotDot { Some(b) } else { None },
+            _ => None,
+        },
+        None => None,
+    }
+    match range {
+        Some(b) => shape == "Range" or
+            (shape == "Index" and is_zero(a, b.lhs) and is_len(a, b.rhs)),
+        None => shape == "Each",
+    }
+}
+
+// Whether matcher `mi` of `set` matches node `id`.
+@recursive(max_depth = 64)
+fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
+    let m = set.matchers.get(mi as usize) ?? return Err(Abort.Internal)
+    let what = set.text(m.what)
+    let a = &t.a
     let n = a.get(id) ?? return Ok(false)
+    match m.on {
+        On.All => {
+            var k: u32 = 0
+            while k < m.count {
+                if not matches(t, imps, set, set.operand(m, k), id)? { return Ok(false) }
+                k = k +% 1
+            }
+            return Ok(true)
+        },
+        On.Any => {
+            var k: u32 = 0
+            while k < m.count {
+                if matches(t, imps, set, set.operand(m, k), id)? { return Ok(true) }
+                k = k +% 1
+            }
+            return Ok(false)
+        },
+        On.Not => return Ok(not matches(t, imps, set, set.operand(m, 0), id)?),
+        On.Inside => {
+            let inner = set.operand(m, 0)
+            var up = parent(t, id)
+            while up is Some(j) {
+                up = parent(t, j)
+                let o = a.get(j) ?? continue
+                if o.span.start == n.span.start and o.span.end == n.span.end { continue }
+                if matches(t, imps, set, inner, j)? { return Ok(true) }
+            }
+            return Ok(false)
+        },
+        On.InTest => return Ok(in_test(t, n.span.start)),
+        _ => {},
+    }
     match n.kind {
         Kind.Call(c) => {
-            if r.on != On.Call and r.on != On.Method { return Ok(false) }
-            if r.args is Some(k) {
-                if c.args.len != k { return Ok(false) }
-            }
-            var p = List(u8).init(alloc)
-            defer p.deinit()
-            let is_path = path_of(a, c.callee, &mut p)?
-            if r.on == On.Call {
-                if not is_path { return Ok(false) }
-                var full = List(u8).init(alloc)
+            if m.on == On.Call {
+                var p = List(u8).init(t.lines.alloc)
+                defer p.deinit()
+                if not path_of(a, c.callee, &mut p)? { return Ok(false) }
+                var full = List(u8).init(t.lines.alloc)
                 defer full.deinit()
                 expand(imps, p.as_slice(), &mut full)?
-                return Ok(full.as_slice() == what)
+                if full.as_slice() != what { return Ok(false) }
+                // `heap.page()` with a parameter `heap` is a method call.
+                return Ok(not is_local(t, first_seg(p.as_slice()), n.span.start))
             }
-            let f = match a.get(c.callee) {
-                Some(cn) => match cn.kind {
-                    Kind.Field(f) => f,
-                    _ => return Ok(false),
-                },
-                None => return Ok(false),
-            }
-            if a.name(f.name) != what { return Ok(false) }
-            // `heap.page()` after `import std.heap` is a function, not a method.
-            Ok(not (is_path and import_full(imps, first_seg(p.as_slice())).is_some()))
+            if m.on != On.Method and m.on != On.MethodOn { return Ok(false) }
+            let (name, recv) = method_of(t, imps, &c)? ?? return Ok(false)
+            if m.on == On.Method { return Ok(a.name(name) == what) }
+            Ok(a.name(name) == set.text(m.method) and has_type(t, imps, recv, what)?)
         },
         Kind.ImportDecl(d) => {
-            if r.on != On.Import { return Ok(false) }
-            var p = List(u8).init(alloc)
+            if m.on != On.Import { return Ok(false) }
+            var p = List(u8).init(t.lines.alloc)
             defer p.deinit()
             join_syms(a, a.sym_list(d.path), &mut p)?
             let ps = p.as_slice()
             Ok(ps == what or (mem.starts_with(u8, ps, what) and *(ps.get(what.len) ?? &0u8) == DOT))
         },
+        Kind.StructLit(s) => {
+            if m.on != On.StructLit { return Ok(false) }
+            var ty = List(u8).init(t.lines.alloc)
+            defer ty.deinit()
+            Ok(type_path(t, imps, s.ty, n.span.start, &mut ty)? and type_is(ty.as_slice(), what))
+        },
+        Kind.Field(f) => {
+            if m.on != On.Field or a.name(f.name) != what { return Ok(false) }
+            Ok(not is_module_path(t, imps, id)? and not is_callee(t, id))
+        },
+        Kind.Match(x) => Ok(m.on == On.MatchOn and match_on(t, imps, &x, what)?),
+        Kind.For(f) => Ok(m.on == On.For and loop_is(a, &f, what)),
+        Kind.FnDecl(f) => Ok(
+            (m.on == On.Fn and a.name(f.name) == what) or
+                (m.on == On.Attr and has_attr(a, &n.kind, what)),
+        ),
         _ => {
-            if r.on != On.Literal { return Ok(false) }
+            if m.on == On.Attr { return Ok(has_attr(a, &n.kind, what)) }
+            if m.on != On.Literal { return Ok(false) }
             Ok(
                 match literal_kind(&n.kind) {
                     Some(k) => k == what,
@@ -1091,6 +2309,27 @@ fn matches(alloc: mem.Allocator, a: &Ast, imps: []u8, r: &Rule, what: []u8, id: 
                 },
             )
         },
+    }
+}
+
+fn has_attr(a: &Ast, k: &Kind, name: []u8) bool {
+    for at in attrs_of(a, k) {
+        if a.get(at) is Some(an) {
+            if an.kind is Kind.Attribute(x) {
+                if a.name(x.name) == name { return true }
+            }
+        }
+    }
+    false
+}
+
+// Whether node `id` has the argument count rule `r` asks for (`args`: a
+// call with that many; anything else that is not a call).
+fn args_fit(a: &Ast, r: &Rule, id: NodeId) bool {
+    let k = r.args ?? return true
+    match (a.get(id) ?? return false).kind {
+        Kind.Call(c) => c.args.len == k,
+        _ => true,
     }
 }
 
@@ -1115,18 +2354,52 @@ fn same(x: &Finding, y: &Finding) bool {
     x.rule == y.rule and x.start == y.start and x.end == y.end
 }
 
+// A property of a matcher that combinators pass on: `.All` has it when an
+// operand has it, `.Any` when every operand has it.
+const Trait = enum {
+    /// It reports at a method's name: `.Method`, `.MethodOn`, `.Field`.
+    AtName,
+    /// It names the code it matches (`.Call`, `.Method`, ...), so it does not
+    /// match every node: `.Not`, `.Inside` and `.InTest` only narrow.
+    Anchored,
+    /// It matches only calls (what `args` counts).
+    CallsOnly,
+}
+
+// Whether matcher `mi` has `tr`.
+@recursive(max_depth = 64)
+fn has_trait(set: &Set, mi: u32, tr: Trait) Abort!bool {
+    let m = set.matchers.get(mi as usize) ?? return Ok(false)
+    let all = match m.on {
+        On.All => false,
+        On.Any => true,
+        On.Method | On.MethodOn => return Ok(true),
+        On.Field => return Ok(tr != Trait.CallsOnly),
+        On.Call => return Ok(tr != Trait.AtName),
+        On.Not | On.Inside | On.InTest => return Ok(false),
+        _ => return Ok(tr == Trait.Anchored),
+    }
+    var k: u32 = 0
+    while k < m.count {
+        if has_trait(set, set.operand(m, k), tr)? != all { return Ok(not all) }
+        k = k +% 1
+    }
+    Ok(all)
+}
+
 // Where a match of `r` at node `id` (spanning from `start`) is reported: a
 // method call at its name (`x.unwrap()` at `unwrap`), anything else at its start.
-fn report_at(a: &Ast, r: &Rule, id: NodeId, start: u32) u32 {
-    if r.on != On.Method { return start }
-    let n = a.get(id) ?? return start
-    let c = match n.kind {
-        Kind.Call(c) => c,
-        _ => return start,
+fn report_at(a: &Ast, set: &Set, r: &Rule, id: NodeId, start: u32) Abort!u32 {
+    if not has_trait(set, r.m, Trait.AtName)? { return Ok(start) }
+    let n = a.get(id) ?? return Ok(start)
+    let callee = match n.kind {
+        Kind.Call(c) => c.callee,
+        Kind.Field(_) => id,
+        _ => return Ok(start),
     }
-    match (a.get(c.callee) ?? return start).kind {
-        Kind.Field(f) => f.name_span.start,
-        _ => start,
+    match (a.get(callee) ?? return Ok(start)).kind {
+        Kind.Field(f) => Ok(f.name_span.start),
+        _ => Ok(start),
     }
 }
 
@@ -1141,49 +2414,59 @@ fn blank(s: []u8) bool {
 
 fn is_separator(b: u8) bool { b == SPACE or b == COMMA or b == TAB or b == NEWLINE or b == CR }
 
-// Line `line` (from 1) of `text`; "" past the end.
-fn line_text(t: &Tree, text: []u8, line: u32) []u8 {
-    if line == 0 { return "" }
-    let s = *(t.lines.get((line -% 1) as usize) ?? return "") as usize
-    let e = match t.lines.get(line as usize) {
-        Some(x) => *x as usize,
-        None => text.len,
-    }
-    text.slice(s, e) ?? ""
+// The `// fmt-allow:` comment `c` (a span of `Tree.comments`): the offset
+// of its names in `text` and the names; None for another comment.  Only real
+// comments count, so a `"// fmt-allow: x"` in a string silences nothing.
+fn allow_names(text: []u8, c: Span) ?(u32, []u8) {
+    let body = text_at(text, c)
+    if not mem.starts_with(u8, body, "//") { return None }
+    var k: usize = 2
+    while k < body.len and (body[k] == SPACE or body[k] == TAB) { k = k +% 1 }
+    if not mem.starts_with(u8, body.slice(k, body.len) ?? "", ALLOW) { return None }
+    let off = k +% ALLOW.len
+    Some((c.start +% (u32.try_from(off) ?? 0), body.slice(off, body.len) ?? ""))
 }
 
-// The `// fmt-allow:` comment on line text `l`: the offset of its names in
-// `l` and the names' text; None without one.  The `//` starts the line or
-// follows a blank (not a `"// fmt-allow"` in a string or in a comment's
-// quoted example); `own`: the comment must be alone on its line.
-fn allow_names(l: []u8, own: bool) ?(usize, []u8) {
-    var from: usize = 0
-    while index_of(l, from, "//") is Some(c) {
-        from = c +% 2
-        if c > 0 and not blank(l.slice(c -% 1, c) ?? "") { continue }
-        var k = c +% 2
-        while k < l.len and l[k] == SPACE { k = k +% 1 }
-        if not mem.starts_with(u8, l.slice(k, l.len) ?? "", ALLOW) { continue }
-        if own and not blank(l.slice(0, c) ?? "") { return None }
-        let off = k +% ALLOW.len
-        return Some((off, l.slice(off, l.len) ?? ""))
+// The `// fmt-allow:` comment on line `line`: as `allow_names`; `own`: the
+// comment must be alone on its line.
+fn allow_on(t: &Tree, text: []u8, line: u32, own: bool) ?(u32, []u8) {
+    if line == 0 { return None }
+    let ls = *(t.lines.get((line -% 1) as usize) ?? return None)
+    let le = match t.lines.get(line as usize) {
+        Some(x) => *x,
+        None => u32.MAX,
+    }
+    for c in t.comments.iter() {
+        if c.start < ls or c.start >= le { continue }
+        let found = allow_names(text, *c) ?? continue
+        if own and not blank(text.slice(ls as usize, c.start as usize) ?? "x") { return None }
+        return Some(found)
     }
     None
 }
 
-// The next name of a comma- or blank-separated list, from `*i`: its offset
-// and text; None at the end.
+// The next name of a `// fmt-allow: NAME, NAME reason` list, from `*i`: its
+// offset and text; None at the end.  The list ends at the first name not
+// followed by a comma, so a reason may follow it.
 fn next_name(names: []u8, i: &mut usize) ?(usize, []u8) {
+    if *i > names.len { return None }
     while *i < names.len and is_separator(names[*i]) { *i = *i +% 1 }
     let st = *i
     while *i < names.len and not is_separator(names[*i]) { *i = *i +% 1 }
     if *i == st { return None }
-    Some((st, names.slice(st, *i) ?? ""))
+    let name = names.slice(st, *i) ?? ""
+    while *i < names.len and (names[*i] == SPACE or names[*i] == TAB) { *i = *i +% 1 }
+    if *i < names.len and names[*i] == COMMA {
+        *i = *i +% 1
+    } else {
+        *i = names.len +% 1
+    }
+    Some((st, name))
 }
 
 // Whether line `line` holds `// fmt-allow:` naming `name`.
 fn allows_at(t: &Tree, text: []u8, line: u32, name: []u8, own: bool) bool {
-    let names = match allow_names(line_text(t, text, line), own) {
+    let names = match allow_on(t, text, line, own) {
         Some((_, ns)) => ns,
         None => return false,
     }
@@ -1200,23 +2483,20 @@ fn starts_line(t: &Tree, text: []u8, at: u32) bool {
     blank(text.slice(s as usize, at as usize) ?? "x")
 }
 
-// Whether a finding of `name` reported at `at` (in code from `start`) is
-// silenced: by a comment on its line, alone on the line above, or alone on
-// the line above a construct holding it that starts its line (an item, a
-// member, a statement).
-fn suppressed(t: &Tree, text: []u8, name: []u8, at: u32, start: u32) bool {
+// Whether a finding of `name` reported at `at` (at node `id`) is silenced:
+// by a comment on its line, alone on the line above, or alone on the line
+// above a construct holding it that starts its line (an item, a member, a
+// statement).
+fn suppressed(t: &Tree, text: []u8, name: []u8, at: u32, id: NodeId) bool {
     let line = t.line(at)
     if allows_at(t, text, line, name, false) or allows_at(t, text, line -% 1, name, true) {
         return true
     }
-    var i: u32 = 0
-    while i < t.a.len() {
-        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
-        i = i +% 1
-        let sp = t.a.span(id) ?? continue
-        if sp.start <= start and
-            start < sp.end and
-            starts_line(t, text, sp.start) and
+    var up: ?NodeId = Some(id)
+    while up is Some(u) {
+        up = parent(t, u)
+        let sp = t.a.span(u) ?? continue
+        if starts_line(t, text, sp.start) and
             allows_at(t, text, t.line(sp.start) -% 1, name, true) {
             return true
         }
@@ -1224,28 +2504,24 @@ fn suppressed(t: &Tree, text: []u8, name: []u8, at: u32, start: u32) bool {
     false
 }
 
-// A warning for each `// fmt-allow:` name that no rule has: a misspelt name
-// would silently silence nothing.
-fn unknown_allows(set: &Set, t: &Tree, text: []u8, path: []u8, out: &mut List(u8)) Abort!void {
-    var line: u32 = 1
-    while (line as usize) <= t.lines.len() {
-        let l = line_text(t, text, line)
-        if allow_names(l, false) is Some((off, names)) {
-            var i: usize = 0
-            while next_name(names, &mut i) is Some((st, n)) {
-                if set.find(n).is_some() { continue }
-                add(out, path)?
-                add(out, ":")?
-                add_u32(out, line)?
-                add(out, ":")?
-                add_u32(out, (u32.try_from(off +% st) ?? 0) +% 1)?
-                add(out, ": warning: `// fmt-allow:` names `")?
-                add(out, n)?
-                add(out, "`, which no fmt plugin defines\n")?
-                rule_names_help(set, out)?
-            }
+// A warning for each `// fmt-allow:` name that no rule has (a misspelt name
+// would silently silence nothing), into `notes`.
+fn unknown_allows(set: &Set, t: &Tree, text: []u8, path: []u8, notes: &mut Notes) Abort!void {
+    for c in t.comments.iter() {
+        let (off, names) = allow_names(text, *c) ?? continue
+        var i: usize = 0
+        while next_name(names, &mut i) is Some((st, n)) {
+            if set.find(n).is_some() { continue }
+            let at = off +% (u32.try_from(st) ?? 0)
+            let out = notes.open()
+            position(out, t, path, at)?
+            add(out, ": warning[fmt-allow]: `// fmt-allow:` names `")?
+            add(out, n)?
+            add(out, "`, which no fmt plugin defines\n")?
+            did_you_mean(set, n, out)?
+            rule_names_help(set, out)?
+            notes.close(at)?
         }
-        line = line +% 1
     }
     Ok()
 }
@@ -1282,11 +2558,15 @@ fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort
     var args: []NodeId = &[]
     var recv: ?NodeId = None
     if a.get(id) is Some(n) {
-        if n.kind is Kind.Call(c) {
-            args = a.list(c.args)
-            if a.get(c.callee) is Some(cn) {
-                if cn.kind is Kind.Field(f) { recv = Some(f.base) }
-            }
+        match n.kind {
+            Kind.Call(c) => {
+                args = a.list(c.args)
+                if a.get(c.callee) is Some(cn) {
+                    if cn.kind is Kind.Field(f) { recv = Some(f.base) }
+                }
+            },
+            Kind.Field(f) => { recv = Some(f.base) },
+            _ => {},
         }
     }
     var i: usize = 0
@@ -1334,8 +2614,67 @@ fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort
 
 // -- the run --------------------------------------------------------------------------
 
+// `path:LINE:COL` of offset `at` into `out`.
+fn position(out: &mut List(u8), t: &Tree, path: []u8, at: u32) Abort!void {
+    add(out, path)?
+    add(out, ":")?
+    add_u32(out, t.line(at))?
+    add(out, ":")?
+    add_u32(out, t.col(at))?
+    Ok()
+}
+
+/// The messages of a run, printed in position order (`at`, then the order
+/// they were made) whatever order they were found in.
+const Notes = linear struct {
+    text: List(u8),
+    marks: List(Note),
+
+    fn init(alloc: mem.Allocator) Notes {
+        Notes { text: List(u8).init(alloc), marks: List(Note).init(alloc) }
+    }
+
+    fn deinit(self: Self) void {
+        let Notes { text, marks } = self
+        text.deinit()
+        marks.deinit()
+    }
+
+    // The buffer the next message is written to; `close` ends it.
+    fn open(self: &mut Self) &mut List(u8) { &mut self.text }
+
+    // Ends the message written since the last `close`, reported at `at`.
+    fn close(self: &mut Self, at: u32) Abort!void {
+        let start = match self.marks.last() {
+            Some(m) => m.end,
+            None => 0,
+        }
+        let seq = u32.try_from(self.marks.len()) ?? return Err(Abort.Internal)
+        let end = u32.try_from(self.text.len()) ?? return Err(Abort.Internal)
+        self.marks.push(Note { at: at, seq: seq, start: start, end: end })?
+        Ok()
+    }
+
+    // The messages in position order into `out`.
+    fn flush(self: &mut Self, out: &mut List(u8)) Abort!void {
+        self.marks.sort_by(note_before)?
+        for m in self.marks.iter() {
+            add(out, self.text.as_slice().slice(m.start as usize, m.end as usize) ?? "")?
+        }
+        Ok()
+    }
+}
+
+/// One message of `Notes`: `start..end` of its text.
+const Note = struct { at: u32, seq: u32, start: u32, end: u32 }
+
+fn note_before(x: &Note, y: &Note) bool {
+    if x.at != y.at { return x.at < y.at }
+    x.seq < y.seq
+}
+
 fn report(
-    out: &mut List(u8),
+    notes: &mut Notes,
     set: &Set,
     t: &Tree,
     path: []u8,
@@ -1344,11 +2683,8 @@ fn report(
     replacement: ?[]u8,
     note: []u8,
 ) Abort!void {
-    add(out, path)?
-    add(out, ":")?
-    add_u32(out, t.line(start))?
-    add(out, ":")?
-    add_u32(out, t.col(start))?
+    let out = notes.open()
+    position(out, t, path, start)?
     add(
         out,
         match r.level {
@@ -1372,7 +2708,7 @@ fn report(
         add(out, s)?
         add(out, "\n")?
     }
-    Ok()
+    notes.close(start)
 }
 
 /// Runs `set`'s rules over `text` (the file `path`): the findings into
@@ -1398,6 +2734,8 @@ pub fn run(
     let any_allow = index_of(text, 0, ALLOW).is_some()
     var found = List(Finding).init(alloc)
     defer found.deinit()
+    var notes = Notes.init(alloc)
+    defer notes.deinit()
     var i: u32 = 0
     while i < t.a.len() {
         let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
@@ -1408,12 +2746,13 @@ pub fn run(
             let rk = k
             k = k +% 1
             if r.level == Level.Allow or
-                not matches(alloc, &t.a, imps.as_slice(), r, set.text(r.what), id)? {
+                not args_fit(&t.a, r, id) or
+                not matches(&t, imps.as_slice(), set, r.m, id)? {
                 continue
             }
             if r.skip_tests and in_test(&t, sp.start) { continue }
-            let at = report_at(&t.a, r, id, sp.start)
-            if any_allow and suppressed(&t, text, set.text(r.name), at, sp.start) { continue }
+            let at = report_at(&t.a, set, r, id, sp.start)?
+            if any_allow and suppressed(&t, text, set.text(r.name), at, id) { continue }
             found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end, at: at })?
         }
     }
@@ -1434,7 +2773,7 @@ pub fn run(
         let r = set.rules.get(f.rule as usize) ?? continue
         if r.level != Level.Rewrite {
             if r.level == Level.Forbid { res.failed = true }
-            report(messages, set, &t, path, r, f.at, None, "")?
+            report(&mut notes, set, &t, path, r, f.at, None, "")?
             continue
         }
         rep.clear()
@@ -1451,13 +2790,13 @@ pub fn run(
                     "`, and this call has fewer arguments)"
                 },
             )?
-            report(messages, set, &t, path, r, f.at, None, note.as_slice())?
+            report(&mut notes, set, &t, path, r, f.at, None, note.as_slice())?
             res.failed = true
             continue
         }
         if f.start < last {
             report(
-                messages,
+                &mut notes,
                 set,
                 &t,
                 path,
@@ -1468,7 +2807,7 @@ pub fn run(
             )?
             continue
         }
-        report(messages, set, &t, path, r, f.at, Some(rep.as_slice()), "")?
+        report(&mut notes, set, &t, path, r, f.at, Some(rep.as_slice()), "")?
         add(out, text.slice(last as usize, f.start as usize) ?? "")?
         add(out, rep.as_slice())?
         last = f.end
@@ -1480,7 +2819,8 @@ pub fn run(
             add(&mut applied, "`")?
         }
     }
-    if any_allow and not set.only { unknown_allows(set, &t, text, path, messages)? }
+    if any_allow and not set.only { unknown_allows(set, &t, text, path, &mut notes)? }
+    notes.flush(messages)?
     if res.rewrote {
         add(out, text.slice(last as usize, text.len) ?? "")?
         var check = parse(alloc, path, out.as_slice())?
@@ -1521,10 +2861,11 @@ test "a template fills in arguments and the receiver" {
     let alloc = heap.page()
     var set = Set.init(alloc)
     defer set.deinit()
+    let what = set.keep("std.io.println")?
+    let call = Matcher { on: On.Call, what: what, method: NO_TEXT, first: 0, count: 0 }
     let r = Rule {
         name: set.keep("println")?,
-        on: On.Call,
-        what: set.keep("std.io.println")?,
+        m: set.add_matcher(call, &[])?,
         level: Level.Rewrite,
         message: set.keep("m")?,
         help: NO_TEXT,

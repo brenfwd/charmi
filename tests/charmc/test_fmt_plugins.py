@@ -241,7 +241,7 @@ class ReviewRegressionTests(Tmp):
         self.assertIn("`--rule` needs a FILE, a fmt plugin (not the option `--check`)", r.stderr)
         r = run(["--rule", "nope.charmi", "--check", "a.charmi"], self.dir)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("error: cannot read fmt plugin `nope.charmi`", r.stderr)
+        self.assertIn("error: cannot read the fmt plugin `nope.charmi`", r.stderr)
         one = self.write("one.charmi", plugin(UNWRAP))
         two = self.write("two.charmi", plugin(UNWRAP))
         r = run(["--rule", one, "--rule", two, "--check", "a.charmi"], self.dir)
@@ -278,27 +278,29 @@ class ManifestTests(Tmp):
         pkg = self.package('[fmt]\nplugins = ["dep:other/rules.charmi"]\nsevere = true\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("`fmt.severe` in", r.stderr)
-        self.assertIn("comes from a dependency, which charmc cannot load yet", r.stderr)
+        self.assertIn("charmi.toml:6: error: `fmt.severe` is not known\n", r.stderr)
+        self.assertIn("charmi.toml:5: error: the fmt plugin `dep:other` names no dependency of this package\n"
+                      "  help: add `other` to `[dependencies]`\n", r.stderr)
 
     def test_unknown_rule_level(self) -> None:
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nnope = "lint"\nunwrap = "loud"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
-        self.assertEqual(r.stderr, "error: `[fmt.rules]` names `nope`, which no fmt plugin defines\n"
+        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `nope`, which no fmt plugin defines\n"
                                    "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
-                                   "error: `fmt.rules.unwrap` is \"loud\"\n"
-                                   "  help: write \"allow\" (off), \"lint\" (a warning) or \"forbid\" (an error)\n")
+                                   "charmi.toml:9: error: `fmt.rules.unwrap` is \"loud\"\n"
+                                   "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n")
 
     def test_every_unknown_name_is_reported_with_the_known_ones(self) -> None:
-        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrapp = "lint"\nnope = "warn"\nother = "lint"\n')
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrapp = "lint"\nnope = "loud"\nother = "lint"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         known = "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
-        self.assertEqual(r.stderr, "error: `[fmt.rules]` names `unwrapp`, which no fmt plugin defines\n" + known +
-                         "error: `fmt.rules.nope` is \"warn\"\n"
-                         "  help: write \"allow\" (off), \"lint\" (a warning) or \"forbid\" (an error)\n"
-                         "error: `[fmt.rules]` names `other`, which no fmt plugin defines\n" + known)
+        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `unwrapp`, which no fmt plugin defines\n"
+                         "  help: did you mean `unwrap`?\n" + known +
+                         "charmi.toml:9: error: `fmt.rules.nope` is \"loud\"\n"
+                         "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n"
+                         "charmi.toml:10: error: `[fmt.rules]` names `other`, which no fmt plugin defines\n" + known)
 
     def test_a_misspelt_allow_is_a_warning(self) -> None:
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nno-page-alloc = "allow"\n'
@@ -307,13 +309,272 @@ class ManifestTests(Tmp):
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 0)
         self.assertIn("src/main.charmi:4:7: warning[unwrap]", r.stderr)
-        self.assertIn("src/main.charmi:4:31: warning: `// fmt-allow:` names `unwrapp`, which no fmt plugin defines\n",
-                      r.stderr)
+        self.assertIn("src/main.charmi:4:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, which no fmt plugin defines\n"
+                      "  help: did you mean `unwrap`?\n", r.stderr)
 
     def test_without_fmt_nothing_changes(self) -> None:
         pkg = self.package("")
         r = run(["--check", "src"], pkg)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
+LIB_RULES = plugin('Rule { name: "lib-unwrap", on: .MethodOn("Option", "unwrap"), action: .Forbid, message: "no unwrap" }')
+
+
+class DependencyPluginTests(Tmp):
+    """`dep:NAME` and `dep:NAME/path` in `[fmt] plugins`: a dependency's rules (unit 2)."""
+
+    def workspace(self, plugins: str, export: str = '["fmt/rules.charmi"]') -> str:
+        self.write("lintlib/charmi.toml", f'[package]\nname = "lintlib"\n\n[fmt]\nexport = {export}\n')
+        self.write("lintlib/src/lintlib.charmi", "pub fn one() u32 { 1 }\n")
+        self.write("lintlib/fmt/rules.charmi", LIB_RULES)
+        self.write("app/charmi.toml", '[package]\nname = "app"\n\n[dependencies]\nlintlib = { path = "../lintlib" }\n\n'
+                   f'[fmt]\nplugins = [{plugins}]\n')
+        self.write("app/src/main.charmi", "pub fn main() void {}\n\nfn f(x: ?i32) i32 {\n    x.unwrap()\n}\n")
+        return os.path.join(self.dir, "app")
+
+    def test_exported_rules_of_a_dependency_run(self) -> None:
+        r = run(["--check", "src"], self.workspace('"dep:lintlib"'))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.stderr, "src/main.charmi:4:7: error[lib-unwrap]: no unwrap\n")
+
+    def test_a_file_of_a_dependency(self) -> None:
+        r = run(["--check", "src"], self.workspace('"dep:lintlib/fmt/rules.charmi"', export="[]"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[lib-unwrap]", r.stderr)
+
+    def test_dependency_mistakes(self) -> None:
+        r = run(["--check", "src"], self.workspace('"dep:nope"'))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("charmi.toml:8: error: the fmt plugin `dep:nope` names no dependency of this package\n"
+                      "  help: add `nope` to `[dependencies]`; the dependencies: lintlib\n", r.stderr)
+        r = run(["--check", "src"], self.workspace('"dep:lintlib"', export="[]"))
+        self.assertIn("error: the dependency `lintlib` exports no fmt plugins\n", r.stderr)
+        r = run(["--check", "src"], self.workspace('"dep:lintlib/../x.charmi"'))
+        self.assertIn("is not `dep:NAME` or `dep:NAME/path.charmi`", r.stderr)
+
+
+def lint_positions(case: Tmp, on: str, src: str) -> str:
+    """The `LINE:COL`s where a `.Lint` rule matching `on` reports in `src`."""
+    case.write("r.charmi", plugin(f'Rule {{ name: "x", on: {on}, action: .Lint, message: "m" }}'))
+    case.write("a.charmi", src)
+    r = run(["--rule", "r.charmi", "--check", "a.charmi"], case.dir)
+    case.assertEqual(r.returncode, 0, r.stderr)
+    return "".join(line.split(": warning")[0].removeprefix("a.charmi:") + " " for line in r.stderr.splitlines())
+
+
+class MatcherTests(Tmp):
+    """The unit-2 matchers and combinators."""
+
+    def lint(self, on: str, src: str) -> str:
+        return lint_positions(self, on, src)
+
+    def test_method_on_a_declared_type(self) -> None:
+        src = ("import std.collections.List\n\nconst Box = struct { pub v: ?i32 }\n\n"
+               "fn f(x: ?i32, l: List(u8), b: Box) void {\n    x.unwrap()\n    l.unwrap()\n"
+               "    let y: Option(u8) = None\n    y.unwrap()\n    let z = Some(1)\n    z.unwrap()\n"
+               "    var w = Box { v: None }\n    w.unwrap()\n    q.unwrap()\n}\n")
+        self.assertEqual(self.lint('.MethodOn("Option", "unwrap")', src), "6:7 9:7 11:7 ")
+        self.assertEqual(self.lint('.MethodOn("std.collections.List", "unwrap")', src), "7:7 ")
+        self.assertEqual(self.lint('.MethodOn("Box", "unwrap")', src), "13:7 ")
+
+    def test_a_local_hides_an_import(self) -> None:
+        src = "import std.heap\n\nfn f(heap: H) void {\n    heap.page()\n}\n\nfn g() void {\n    heap.page()\n}\n"
+        self.assertEqual(self.lint('.Call("std.heap.page")', src), "8:5 ")
+        self.assertEqual(self.lint('.Method("page")', src), "4:10 ")
+
+    def test_struct_literal_field_and_match(self) -> None:
+        src = ("const P = struct { pub x: i32 }\n\nconst S = enum { A, B }\n\n"
+               "fn f(p: P, s: S, o: ?i32) i32 {\n    let q = P { x: p.x }\n    let n = p.x()\n"
+               "    match s {\n        S.A => 1,\n        _ => 2,\n    }\n    match o {\n        Some(v) => v,\n        None => 0,\n    }\n}\n")
+        self.assertEqual(self.lint('.StructLit("P")', src), "6:13 ")
+        self.assertEqual(self.lint('.Field("x")', src), "6:22 ")
+        self.assertEqual(self.lint('.MatchOn("S")', src), "8:5 ")
+        self.assertEqual(self.lint('.MatchOn("Option")', src), "12:5 ")
+
+    def test_loop_shapes(self) -> None:
+        src = ("fn f(xs: []u8) void {\n    for i in 0..xs.len {}\n    for i in 0..10 {}\n    for x in xs {}\n}\n")
+        self.assertEqual(self.lint(".For(.Index)", src), "2:5 ")
+        self.assertEqual(self.lint(".For(.Range)", src), "2:5 3:5 ")
+        self.assertEqual(self.lint(".For(.Each)", src), "4:5 ")
+        self.assertEqual(self.lint(".For(.Any)", src), "2:5 3:5 4:5 ")
+
+    def test_attributes_functions_and_combinators(self) -> None:
+        src = ("@inline\nfn f(x: ?i32) i32 {\n    x.unwrap()\n}\n\npub fn main() void {\n    let a: ?i32 = None\n"
+               "    a.unwrap()\n}\n\ntest \"t\" {\n    let b: ?i32 = None\n    b.unwrap()\n}\n")
+        self.assertEqual(self.lint('.Attr("inline")', src), "1:1 ")
+        self.assertEqual(self.lint('.Fn("main")', src), "6:1 ")
+        self.assertEqual(self.lint('.All(&[.Method("unwrap"), .Inside(&.Fn("main"))])', src), "8:7 ")
+        self.assertEqual(self.lint('.All(&[.Method("unwrap"), .Not(&.InTest)])', src), "3:7 8:7 ")
+        self.assertEqual(self.lint('.All(&[.Method("unwrap"), .InTest])', src), "13:7 ")
+        self.assertEqual(self.lint('.Any(&[.Fn("main"), .Attr("inline")])', src), "1:1 6:1 ")
+
+    def test_matcher_mistakes(self) -> None:
+        self.write("r.charmi", plugin('Rule { name: "x", on: .Methd("unwrap"), action: .Lint, message: "m" }',
+                                      'Rule { name: "y", on: .MethodOn("unwrap"), action: .Lint, message: "m" }',
+                                      'Rule { name: "z", on: .All(&[]), action: .Lint, message: "m" }',
+                                      'Rule { name: "w", on: .For(.Loop), action: .Lint, message: "m" }'))
+        self.write("a.charmi", "fn f() void {}\n")
+        r = run(["--rule", "r.charmi", "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("r.charmi:4:27: error: unknown matcher `.Methd`\n  help: did you mean `.Method`?", r.stderr)
+        self.assertIn("r.charmi:5:27: error: `.MethodOn` takes the receiver's type and the method's name", r.stderr)
+        self.assertIn("r.charmi:6:32: error: `.All` and `.Any` need at least one matcher", r.stderr)
+        self.assertIn("r.charmi:7:32: error: `.For` takes a loop shape", r.stderr)
+
+
+class LeftoverTests(Tmp):
+    """Unit-1 review leftovers: `charmi.toml:LINE`, did-you-mean, `fmt-allow` by the lexer's comments."""
+
+    def test_an_allow_in_a_string_after_a_blank_silences_nothing(self) -> None:
+        self.write("r.charmi", plugin(UNWRAP))
+        self.write("a.charmi", 'fn f(x: ?i32) void {\n    g(" // fmt-allow: unwrap", x.unwrap())\n}\n')
+        r = run(["--rule", "r.charmi", "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.stderr, "a.charmi:2:34: warning[unwrap]: m\n")
+        self.write("a.charmi", 'fn f(x: ?i32) void {\n    g(x.unwrap())//fmt-allow: unwrap\n}\n')
+        r = run(["--rule", "r.charmi", "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.stderr, "")
+
+
+class ReviewTwoTests(Tmp):
+    """Findings of the unit-2 correctness and ergonomics reviews."""
+
+    def lint(self, on: str, src: str) -> str:
+        return lint_positions(self, on, src)
+
+    def mistakes(self, *rules: str) -> str:
+        self.write("r.charmi", plugin(*rules))
+        self.write("a.charmi", "fn f() void {}\n")
+        r = run(["--rule", "r.charmi", "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        return r.stderr
+
+    def test_shadowing_by_itself_resolves_to_the_earlier_binding(self) -> None:
+        src = ("fn f(x: ?i32, y: Box) i32 {\n    let x = x\n    var y = (y)\n    let z = &z\n"
+               "    x.unwrap()\n    y.unwrap()\n    z.unwrap()\n}\n")
+        self.assertEqual(self.lint('.MethodOn("Option", "unwrap")', src), "5:7 ")
+
+    def test_a_binding_ends_with_its_block(self) -> None:
+        src = ("fn f(x: Box, c: bool) void {\n    if c {\n        let x: ?i32 = None\n        x.unwrap()\n    }\n"
+               "    x.unwrap()\n    match c {\n        true => { let heap = 1 },\n        _ => {},\n    }\n"
+               "    heap.page()\n}\n")
+        self.assertEqual(self.lint('.MethodOn("Option", "unwrap")', src), "4:11 ")
+        self.assertEqual(self.lint('.Call("heap.page")', src), "11:5 ")
+
+    def test_self_is_the_innermost_type(self) -> None:
+        src = ("pub const A = struct {\n    pub const B = struct {\n        o: ?i32,\n\n"
+               "        fn f(self: &Self) void {\n            self.g()\n        }\n    }\n}\n")
+        self.assertEqual(self.lint('.MethodOn("A", "g")', src), "")
+        self.assertEqual(self.lint('.MethodOn("B", "g")', src), "6:18 ")
+
+    def test_a_reference_receiver(self) -> None:
+        src = "const C = struct { v: i32 }\n\nfn h(s: C, t: &C, u: &mut C) void {\n    s.g()\n    t.g()\n    u.g()\n}\n"
+        self.assertEqual(self.lint('.MethodOn("C", "g")', src), "4:7 5:7 6:7 ")
+
+    def test_an_index_loop_starts_at_zero(self) -> None:
+        src = "fn f(xs: []u8) void {\n    for i in 1..xs.len {}\n    for i in 0..xs.len() {}\n}\n"
+        self.assertEqual(self.lint(".For(.Index)", src), "3:5 ")
+
+    def test_report_position_does_not_depend_on_operand_order(self) -> None:
+        src = "fn f(x: ?i32) void {\n    x.unwrap()\n    x.expect()\n}\n"
+        self.assertEqual(self.lint('.All(&[.Not(&.InTest), .Method("unwrap")])', src), "2:7 ")
+        self.assertEqual(self.lint('.Any(&[.Method("unwrap"), .Method("expect")])', src), "2:7 3:7 ")
+
+    def test_a_field_rewrite_has_a_receiver(self) -> None:
+        self.write("r.charmi", plugin('Rule { name: "k", on: .Field("len"), action: .Rewrite, message: "m", rewrite: "$recv.size" }'))
+        p = self.write("a.charmi", "fn f(xs: []u8) usize {\n    xs.len\n}\n")
+        r = run(["--rule", "r.charmi", "a.charmi"], self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(p), "fn f(xs: []u8) usize {\n    xs.size\n}\n")
+
+    def test_matchers_that_match_every_node_are_refused(self) -> None:
+        err = self.mistakes('Rule { name: "a", on: .Not(&.InTest), action: .Lint, message: "m" }',
+                            'Rule { name: "b", on: .All(&[.InTest, .Inside(&.Fn("main"))]), action: .Lint, message: "m" }',
+                            'Rule { name: "c", on: .Any(&[.Method("x"), .InTest]), action: .Lint, message: "m" }')
+        self.assertEqual(err.count("error: this matcher matches every node"), 3, err)
+        self.assertIn("r.charmi:4:27: error: this matcher matches every node", err)
+
+    def test_combinators_take_references(self) -> None:
+        err = self.mistakes('Rule { name: "a", on: .All(&[.Method("x"), .Not(.InTest)]), action: .Lint, message: "m" }',
+                            'Rule { name: "b", on: .All(&[.Method("x"), .Inside(.Fn("main"))]), action: .Lint, message: "m" }',
+                            'Rule { name: "c", on: .All([.Method("x")]), action: .Lint, message: "m" }')
+        self.assertIn("error: `.Not` takes a reference to a matcher, `.Not(&..)`", err)
+        self.assertIn("error: `.Inside` takes a reference to a matcher, `.Inside(&..)`", err)
+        self.assertIn("r.charmi:6:32: error: `.All` and `.Any` take a reference to the list, `&[..]`", err)
+
+    def test_args_only_with_a_call_matcher(self) -> None:
+        err = self.mistakes('Rule { name: "a", on: .Field("len"), args: 1, action: .Lint, message: "m" }',
+                            'Rule { name: "b", on: .All(&[.Method("x"), .Not(&.InTest)]), args: 1, action: .Lint, message: "m" }')
+        self.assertIn("r.charmi:4:48: error: `args` counts a call's arguments", err)
+        self.assertNotIn("r.charmi:5:", err)
+
+    def test_did_you_mean_for_kinds_and_actions(self) -> None:
+        err = self.mistakes('Rule { name: "a", on: .For(.Indx), action: .Lint, message: "m" }',
+                            'Rule { name: "b", on: .Literal(.Strr), action: .Lint, message: "m" }',
+                            'Rule { name: "c", on: .Method("x"), action: .Warn, message: "m" }')
+        self.assertIn("help: did you mean `.Index`?", err)
+        self.assertIn("help: did you mean `.Str`?", err)
+        self.assertIn("help: did you mean `.Lint`?", err)
+
+    def test_allow_names_end_before_a_reason(self) -> None:
+        self.write("r.charmi", plugin(UNWRAP))
+        self.write("charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n')
+        self.write("src/main.charmi", "fn main() void {}\n\nfn f(x: ?i32) i32 {\n"
+                   "    x.unwrap()  // fmt-allow: unwrap the list is never empty\n"
+                   "    x.unwrap()  // fmt-allow: unwrapp, unwrap\n}\n")
+        r = run(["--check", "src"], self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "src/main.charmi:5:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, "
+                                   "which no fmt plugin defines\n  help: did you mean `unwrap`?\n"
+                                   "  help: the rules of the fmt plugins: unwrap\n")
+
+    def test_messages_are_in_position_order(self) -> None:
+        self.write("r.charmi", plugin(UNWRAP))
+        self.write("charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n')
+        self.write("src/main.charmi", "fn main() void {}\n\n// fmt-allow: nope\nfn f(x: ?i32) i32 {\n    x.unwrap()\n}\n")
+        r = run(["--check", "src"], self.dir)
+        lines = [l for l in r.stderr.splitlines() if not l.startswith("  ")]
+        self.assertEqual(lines, ["src/main.charmi:3:15: warning[fmt-allow]: `// fmt-allow:` names `nope`, which no fmt plugin defines",
+                                 "src/main.charmi:5:7: warning[unwrap]: m"])
+
+    def test_manifest_mistakes_name_their_line(self) -> None:
+        toml = '[package]\nname = "p"\n\n[fmt]\nplugins = [\n    "r.charmi",\n    "tools/missing.charmi",\n]\n'
+        self.write("r.charmi", plugin(UNWRAP))
+        self.write("charmi.toml", toml)
+        r = run(["--check"], self.dir)
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stderr.startswith("charmi.toml:7: error: cannot read the fmt plugin `tools/missing.charmi`\n"
+                                            "  help: looked for `"), r.stderr)
+        self.assertIn("paths in `[fmt] plugins` are relative to charmi.toml\n", r.stderr)
+        self.assertNotIn("Errno", r.stderr)
+        for bad, msg in [('plugins = "r.charmi"', "`fmt.plugins` must be a list of strings"),
+                         ('plugins = ["r.charmi", 3]', "`fmt.plugins` must be a list of strings"),
+                         ('export = "r.charmi"', "`fmt.export` must be a list of strings"),
+                         ('rules = 3', "`fmt.rules` must be a table")]:
+            self.write("charmi.toml", '[package]\nname = "p"\n\n[fmt]\n' + bad + "\n")
+            r = run(["--check"], self.dir)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("charmi.toml:5: error: " + msg + "\n", r.stderr)
+            self.assertNotIn("is not known", r.stderr)
+        self.write("charmi.toml", 'fmt = 3\n\n[package]\nname = "p"\n')
+        r = run(["--check"], self.dir)
+        self.assertIn("charmi.toml:1: error: `fmt` must be a table", r.stderr)
+
+    def test_warn_and_deny_are_levels(self) -> None:
+        self.write("r.charmi", plugin(UNWRAP))
+        self.write("charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n\n[fmt.rules]\nunwrap = "deny"\n')
+        self.write("src/main.charmi", "fn main() void {}\n\nfn f(x: ?i32) i32 {\n    x.unwrap()\n}\n")
+        r = run(["--check", "src"], self.dir)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[unwrap]", r.stderr)
+
+    def test_a_long_function(self) -> None:
+        body = "".join(f"    let a{i} = heap.page()\n    a{i}.unwrap()\n" for i in range(1000))
+        self.write("a.charmi", "import std.heap\n\nfn f() void {\n" + body + "}\n")
+        self.write("r.charmi", plugin(PAGE, UNWRAP, 'Rule { name: "q", on: .All(&[.MethodOn("Option", "x"), .Inside(&.Fn("f"))]), action: .Lint, message: "m" }'))
+        r = run(["--rule", "r.charmi", "--check", "a.charmi"], self.dir)
+        self.assertEqual(r.returncode, 1, r.stderr[-500:])
+        self.assertEqual(r.stderr.count("error[page]"), 1000)
 
 
 if __name__ == "__main__":
