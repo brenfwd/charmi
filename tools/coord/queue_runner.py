@@ -17,7 +17,7 @@ starts again from preflight.  The runner cannot spawn agents: the coordinator sp
 is merged into integ and only the spot checks run again before the push.
 
 State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, landed/, removed/ hold
-one JSON file per entry, `log` one line per event (`./x wait --new .../log -k 'LANDED|RED|CONFLICT'` wakes on the
+one JSON file per entry, `log` one line per event (`./x wait .../log -k 'LANDED|RED|CONFLICT' --since <last event's timestamp>` wakes on the
 next one), `lock` makes the runner single.  The runner works in its own worktree ($CHARMI_SOURCE_ROOT/charmi-queue),
 and its stage logs are in ~/.cache/charmi-tmp/queue (`./x why queue`).  `add` starts a runner when none is running;
 it exits after IDLE_SECONDS without work.  Standard library only.
