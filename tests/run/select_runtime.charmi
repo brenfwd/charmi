@@ -1,0 +1,302 @@
+// The select runtime (decision select-runtime): a waiting `select` lists a waiter on every arm's channel and
+// parks its thread or fiber, the first arm a waker chooses wins and the others are taken out again.  Fairness is
+// counted on a fiber with a manual clock (the random order is seeded from the channels' traffic and the clock, so the
+// counts are the same on every run); the stress cases run 1000 operations through threads and fibers on small and
+// rendezvous channels, with selects on both sides of a rendezvous, and check that no value or wake-up is lost.  A
+// timer arm runs on the clock the code waits by: an hour passes at once on a manual clock.
+
+import std.fiber
+import std.heap
+import std.io
+import std.sync
+import std.sync.Channel
+import std.thread
+import std.time
+import std.time.Duration
+
+const STACK: usize = 262144
+const N: u32 = 1000
+
+/// Selects `N` times from two channels that always have a value; how often the first arm won.
+fn first_arm_wins(biased: bool) !u32 {
+    var a = Channel(u32).init(heap.page(), N as usize)?
+    defer a.deinit()
+    var b = Channel(u32).init(heap.page(), N as usize)?
+    defer b.deinit()
+    let (ta, var ra) = a.split()
+    defer ra.close()
+    let (tb, var rb) = b.split()
+    defer rb.close()
+    for i in 0u32..N {
+        let _ = ta.send(i)
+        let _ = tb.send(i)
+    }
+    var first: u32 = 0
+    for _ in 0u32..N {
+        if biased {
+            select biased {
+                ra.recv() => { first +%= 1 },
+                ra.closed() => break,
+                rb.recv() => {},
+                rb.closed() => break,
+            }
+        } else {
+            select {
+                ra.recv() => { first +%= 1 },
+                ra.closed() => break,
+                rb.recv() => {},
+                rb.closed() => break,
+            }
+        }
+    }
+    Ok(first)
+}
+
+fn fairness(w: dyn io.Writer) !void {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let s = fiber.Scheduler.init(heap.page(), &clock)?
+    defer s.close()
+    let h = s.spawn_or_defer(STACK, fn () (u32, u32) {
+        (first_arm_wins(false).ok() ?? 0, first_arm_wins(true).ok() ?? 0)
+    })
+    let (fair, biased) = h.join()
+    w.print(
+        "fair: the first of two ready arms won between 40% and 60% of {}: {}\n",
+        N,
+        fair >= 400 and fair <= 600,
+    )?
+    w.print("biased: the first ready arm won {} of {}\n", biased, N)?
+    Ok()
+}
+
+/// Two producer threads (a one-slot channel, a rendezvous) and a select receiving from both.
+fn threads_receive(env: &Env, w: dyn io.Writer) !void {
+    var a = Channel(u32).init(env.allocator(), 1)?
+    defer a.deinit()
+    var b = Channel(u32).rendezvous(env.allocator())?
+    defer b.deinit()
+    let (ta, var ra) = a.split()
+    defer ra.close()
+    let (tb, var rb) = b.split()
+    defer rb.close()
+    var s = thread.Scope.init(env.allocator())
+    let pa = s.spawn_or_defer(STACK, fn |ta| () {
+        for _ in 0u32..N { let _ = ta.send(1) }
+        ta.seal()
+    })
+    let pb = s.spawn_or_defer(STACK, fn |tb| () {
+        for _ in 0u32..N { let _ = tb.send(2) }
+        tb.seal()
+    })
+    var sum: u32 = 0
+    loop {
+        select {
+            let v = ra.recv() => { sum +%= v },
+            ra.closed() => break,
+            let v = rb.recv() => { sum +%= v },
+            rb.closed() => break,
+        }
+    }
+    for v in &mut ra { sum +%= v }
+    for v in &mut rb { sum +%= v }
+    pa.join()
+    pb.join()
+    s.close()
+    w.print("threads, select receives: sum {} of {}\n", sum, 3 * N)?
+    Ok()
+}
+
+/// Sums what a receiver gets until its channel is sealed, then closes it.
+fn drain_sum(rx: sync.Receiver(u32)) u32 {
+    var r = rx
+    var got: u32 = 0
+    for v in &mut r { got +%= v }
+    r.close()
+    got
+}
+
+/// A select sending to two receiver threads (a one-slot channel, a rendezvous).
+fn threads_send(env: &Env, w: dyn io.Writer) !void {
+    var a = Channel(u32).init(env.allocator(), 1)?
+    defer a.deinit()
+    var b = Channel(u32).rendezvous(env.allocator())?
+    defer b.deinit()
+    let (ta, ra) = a.split()
+    let (tb, rb) = b.split()
+    var s = thread.Scope.init(env.allocator())
+    let ha = s.spawn_or_defer(STACK, fn |ra| () u32 { drain_sum(ra) })
+    let hb = s.spawn_or_defer(STACK, fn |rb| () u32 { drain_sum(rb) })
+    var sent: u32 = 0
+    while sent < N {
+        var v: u32 = 1
+        select {
+            ta.send(v) => { sent +%= 1 },
+            ta.closed() => break,
+            tb.send(v) => { sent +%= 1 },
+            tb.closed() => break,
+        }
+    }
+    ta.seal()
+    tb.seal()
+    let got = ha.join() +% hb.join()
+    s.close()
+    w.print("threads, select sends: {} sent, {} received\n", sent, got)?
+    Ok()
+}
+
+/// Selects on both sides of a rendezvous, each with an arm that never fires.
+fn rendezvous_both_sides(env: &Env, w: dyn io.Writer) !void {
+    var b = Channel(u32).rendezvous(env.allocator())?
+    defer b.deinit()
+    var c = Channel(u32).rendezvous(env.allocator())?
+    defer c.deinit()
+    var i = Channel(u32).rendezvous(env.allocator())?
+    defer i.deinit()
+    let (tb, rb) = b.split()
+    let (tc, var rc) = c.split()
+    defer rc.close()
+    let (ti, ri) = i.split()
+    var s = thread.Scope.init(env.allocator())
+    let h = s.spawn_or_defer(STACK, fn |rb, ri| () u32 {
+        var r = rb
+        var idle = ri
+        var got: u32 = 0
+        loop {
+            select {
+                let v = r.recv() => { got +%= v },
+                r.closed() => break,
+                idle.recv() => { got +%= 1000000 },
+                idle.closed() => break,
+            }
+        }
+        r.close()
+        idle.close()
+        got
+    })
+    var stray: u32 = 0
+    for _ in 0u32..N {
+        var v: u32 = 1
+        select {
+            tb.send(v) => {},
+            tb.closed() => break,
+            tc.send(v) => { stray +%= 1 },
+            tc.closed() => break,
+        }
+    }
+    tb.seal()
+    let got = h.join()
+    ti.seal()
+    s.close()
+    w.print(
+        "rendezvous, selects on both sides: received {} of {}, {} to the idle side\n",
+        got,
+        N,
+        stray,
+    )?
+    Ok()
+}
+
+/// A producer fiber, a producer thread and a consumer fiber that selects, on a manual clock (nothing sleeps).
+fn fibers(env: &Env, w: dyn io.Writer) !void {
+    var a = Channel(u32).init(env.allocator(), 1)?
+    defer a.deinit()
+    var b = Channel(u32).rendezvous(env.allocator())?
+    defer b.deinit()
+    let (ta, var ra) = a.split()
+    defer ra.close()
+    let (tb, var rb) = b.split()
+    defer rb.close()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let s = fiber.Scheduler.init(heap.page(), &clock)?
+    defer s.close()
+    var ts = thread.Scope.init(env.allocator())
+    let t = ts.spawn_or_defer(STACK, fn |tb| () {
+        for _ in 0u32..N { let _ = tb.send(2) }
+        tb.seal()
+    })
+    let p = s.spawn_or_defer(STACK, fn |ta| () {
+        for _ in 0u32..N { let _ = ta.send(1) }
+        ta.seal()
+    })
+    let c = s.spawn_or_defer(STACK, fn |&mut ra, &mut rb| () u32 {
+        var sum: u32 = 0
+        loop {
+            select {
+                let v = ra.recv() => { sum +%= v },
+                ra.closed() => break,
+                let v = rb.recv() => { sum +%= v },
+                rb.closed() => break,
+            }
+        }
+        for v in &mut ra { sum +%= v }
+        for v in &mut rb { sum +%= v }
+        sum
+    })
+    p.join()
+    let sum = c.join()
+    t.join()
+    ts.close()
+    w.print("fibers and a thread: sum {} of {}\n", sum, 3 * N)?
+    Ok()
+}
+
+/// A timer arm on a fiber's manual clock: the clock jumps to it.
+fn manual_timer(w: dyn io.Writer) !void {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let start = clock.now()
+    let s = fiber.Scheduler.init(heap.page(), &clock)?
+    defer s.close()
+    let h = s.spawn_or_defer(STACK, fn |&clock| () u32 {
+        let Ok(ch) = Channel(u32).init(heap.page(), 1) else { return 0 }
+        let (tx, var rx) = ch.split()
+        var fired: u32 = 0
+        select {
+            rx.recv() => {},
+            rx.closed() => {},
+            after(Duration.from_secs(3600)) => { fired +%= 1 },
+        }
+        let then = clock.now().checked_add(Duration.from_secs(60)) ?? clock.now()
+        select {
+            rx.recv() => {},
+            rx.closed() => {},
+            at(then) => { fired +%= 1 },
+        }
+        tx.seal()
+        rx.close()
+        ch.deinit()
+        fired
+    })
+    let fired = h.join()
+    let secs = (clock.now().since(start) ?? Duration.ZERO).as_secs()
+    w.print("manual clock: {} timers fired, at {} s\n", fired, secs)?
+    Ok()
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    fairness(w)?
+    threads_receive(env, w)?
+    threads_send(env, w)?
+    rendezvous_both_sides(env, w)?
+    fibers(env, w)?
+    manual_timer(w)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
+
+// expect-output:
+// fair: the first of two ready arms won between 40% and 60% of 1000: true
+// biased: the first ready arm won 1000 of 1000
+// threads, select receives: sum 3000 of 3000
+// threads, select sends: 1000 sent, 1000 received
+// rendezvous, selects on both sides: received 1000 of 1000, 0 to the idle side
+// fibers and a thread: sum 3000 of 3000
+// manual clock: 2 timers fired, at 3660 s
