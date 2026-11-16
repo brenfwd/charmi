@@ -4953,12 +4953,16 @@ fn wrapped(
     Ok(false)
 }
 
-// Why a std owner (`OWNS_POINTEE`, D-233) said no through its `@send` /
-// `@sync` override: the first part of the value one of its raw pointers owns
-// that is not `Send` or not `Sync`, appended as " (it holds `T`, which ..)".
-// `Shared(Payload)` then names `Payload`, not the override (D-1792).  The
-// pointee's own fields are walked, so a std cell around the value
-// (`SharedCell(T)`) is never the one named.
+// Why a std type said no through its `@send` / `@sync` override: the first
+// part it holds that is not `Send` or not `Sync` for a reason of its own,
+// appended as " (it holds `T`, which ..)".  The walk goes through its fields,
+// through the pointee of an owner's raw pointers (`OWNS_POINTEE`, D-233; a
+// std cell around the value, `SharedCell(T)`, is walked, never named), and
+// through every std owner or wrapper that also says no by its override, so
+// `Shared(Payload)` names `Payload` (D-1792) and a channel's `Tx(Rc(Node))`
+// names `Rc(Node)`, not the channel and queue in between (channels-select,
+// slice 2).  True once something was named.
+@recursive(max_depth = WALK_DEPTH)
 fn owned_problem(
     ts: &Types,
     t: TypeId,
@@ -4967,21 +4971,37 @@ fn owned_problem(
     depth: u32,
     strict: bool,
     out: &mut List(u8),
-) Abort!void {
-    let st = ts.struct_of(t) ?? return Ok()
-    if not st.owner { return Ok() }
+) Abort!bool {
+    if depth >= WALK_DEPTH { return Ok(false) }
+    let st = ts.struct_of(t) ?? return Ok(false)
     for f in st.fields.as_slice() {
-        let Ty.RawPtr(p) = k(ts, f.ty) else { continue }
-        match ts.struct_of(p.pointee) {
-            Some(cell) => for g in cell.fields.as_slice() {
-                if part_problem(ts, g.ty, seen, taint, depth, strict, out)? { return Ok() }
-            },
-            None => if part_problem(ts, p.pointee, seen, taint, depth, strict, out)? {
-                return Ok()
-            },
+        var part = f.ty
+        if k(ts, f.ty) is Ty.RawPtr(p) {
+            if not st.owner { continue }
+            part = p.pointee
+            if ts.struct_of(part) is Some(_) and ts.is_std(part) and not says_no(ts, part) {
+                // the cell around the value: walk it, do not name it
+                if owned_problem(ts, part, seen, taint, depth +% 1, strict, out)? {
+                    return Ok(true)
+                }
+                continue
+            }
         }
+        if says_no(ts, part) {
+            if owned_problem(ts, part, seen, taint, depth +% 1, strict, out)? { return Ok(true) }
+            continue
+        }
+        if part_problem(ts, part, seen, taint, depth, strict, out)? { return Ok(true) }
     }
-    Ok()
+    Ok(false)
+}
+
+// `t` is a struct whose `@send` or `@sync` override says no, or a std
+// owner (`OWNS_POINTEE`, as a collection's buffer): a wrapper the walk
+// looks through rather than names.
+fn says_no(ts: &Types, t: TypeId) bool {
+    let st = ts.struct_of(t) ?? return false
+    st.owner or st.send_attr is Attr.False or st.sync_attr is Attr.False
 }
 
 // " (it holds `T`, which ..)" when `part` is not `Send` or not `Sync`.
@@ -5039,7 +5059,7 @@ fn nominal_send_sync(
             put_quoted(ts, out, t)?
             put(out, ", which is not ")?
             put(out, query_word(q))?
-            owned_problem(ts, t, seen, taint, depth, strict, out)?
+            let _ = owned_problem(ts, t, seen, taint, depth, strict, out)?
             return Ok(true)
         },
         Attr.Pending => {

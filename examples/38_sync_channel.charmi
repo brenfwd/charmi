@@ -1,18 +1,20 @@
-// Channels and locks (spec 7.4's `std.sync`; phase 6d).  Three producer
-// threads read a shared setting through an `RwLock` (many readers at once)
-// and send their values into one bounded `Channel(u32)` of room for 2, so a
-// producer blocks until the receiver, on this thread, takes a value.  Each
-// producer bumps a `Mutex(u64)` count when it finishes.  Every guard is
-// linear, so it must be unlocked (`errdefer g.unlock()` where `?` could
-// leave early).  After the joins the
-// channel is sealed: the receiver then gets `Closed`.  The senders and the
-// receiver borrow the channel, so the threads run in a `thread.Scope`.
+// Channels and locks (spec 7.4's `std.sync`; phase 6d; channel kinds,
+// decisions channels-select slice 2).  Three producer threads read a shared
+// setting through an `RwLock` (many readers at once) and send their values
+// into one bounded channel of room for 2 (`sync.channel`), so a producer
+// waits until the receiver, on this thread, takes a value.  Each producer
+// owns a clone of the linear sender `Tx` and gives it up when it is done;
+// the last one to go seals the channel, which ends the receive loop -- no
+// count of the values to expect, and a forgotten sender is a compile error
+// (L001), not a hang.  Each producer bumps a `Mutex(u64)` count when it
+// finishes.  Every guard is linear, so it must be unlocked.
 
 import std.collections.List
 import std.io
 import std.str.fmt
-import std.sync.Channel
+import std.sync
 import std.sync.Mutex
+import std.sync.RecvError
 import std.sync.RwLock
 import std.thread
 
@@ -28,28 +30,19 @@ fn run(env: &Env, w: dyn io.Writer) !void {
     defer scale.deinit()
     let done = Mutex(u64).init(0)
     errdefer done.deinit()
-    var ch = Channel(u32).init(env.allocator(), 2)?
-    errdefer ch.deinit()
-    var rx = match ch.receiver() {
-        Some(r) => r,
-        None => return Err(error.NoReceiver),
-    }
-    errdefer rx.close()
+    let (tx, var rx) = sync.channel(u32, env.allocator(), 2)?
+    defer rx.deinit()
 
     var s = thread.Scope.init(env.allocator())
     var hs = List(thread.ScopedHandle(void)).init(env.allocator())
-    var t: u32 = 0
-    while t < 3 {
-        let tx = ch.sender()
-        match s.spawn(STACK, fn |tx, t, &scale, &done| () {
+    for t in 0u32..3 {
+        let mine = tx.clone()
+        match s.spawn(STACK, fn |mine, t, &scale, &done| () {
             let r = scale.read()
             let k = *r.get()
             r.unlock()
-            var i: u32 = 1
-            while i <= 4 {
-                let _ = tx.send((t *% 4 +% i) *% k)
-                i += 1
-            }
+            for i in 1u32..5 { let _ = mine.send((t *% 4 +% i) *% k) }
+            mine.deinit()
             var g = done.lock()
             let p = g.get_mut()
             *p = *p +% 1
@@ -61,32 +54,18 @@ fn run(env: &Env, w: dyn io.Writer) !void {
             },
             Err((_, f)) => f(),
         }
-        t += 1
     }
+    tx.deinit()  // the producers hold the only senders now
 
     var got: u32 = 0
     var sum: u64 = 0
-    while got < 12 {
-        match rx.recv() {
-            Ok(v) => {
-                got += 1
-                sum = sum +% (v as u64)
-            },
-            Err(_) => break,
-        }
+    for v in &mut rx {
+        got +%= 1
+        sum +%= v as u64
     }
     join_all(hs)
     s.close()
-    ch.seal()
-    let last: []u8 = match rx.recv() {
-        Ok(_) => "a value",
-        Err(e) => match e {
-            .Closed => "Closed",
-            _ => "another error",
-        },
-    }
-    rx.close()
-    ch.deinit()
+    let last = if rx.recv() is Err(RecvError.Closed) { "Closed" } else { "something else" }
     w.print("received {} values, sum {} (3 x (1 + .. + 12))\n", got, sum)?
     w.print("producers finished: {}\n", done.into_inner())?
     w.print("after the seal: {}\n", last)?

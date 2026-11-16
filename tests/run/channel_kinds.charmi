@@ -1,0 +1,186 @@
+// The channel kinds of std.sync on threads (decisions channels-select,
+// slice 2): the owned pair whose last `Tx` seals the channel, a rendezvous,
+// an unbounded channel, a worker pool of consumers, a oneshot reply, a
+// deadline, and a receiver that closes while senders remain.
+
+import std.io
+import std.mem.Allocator
+import std.sync
+import std.sync.RecvError
+import std.sync.SendError
+import std.thread
+import std.time.Duration
+
+const STACK: usize = 64 * 1024
+
+// A request carrying its reply: dropping a request cancels the reply, so
+// the asker hears `Closed` instead of waiting forever.
+const Ask = linear struct {
+    n: u64,
+    reply: sync.OneshotSender(u64),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Ask { n: _, reply } = self
+        reply.cancel()
+    }
+}
+
+fn owned_pair(env: &Env, w: dyn io.Writer) !void {
+    let (tx, var rx) = sync.channel(u32, env.allocator(), 2)?
+    defer rx.deinit()
+    var s = thread.Scope.init(env.allocator())
+    let more = tx.clone()
+    let a = s.spawn_or_defer(STACK, fn |tx| () {
+        for i in 1u32..11 { let _ = tx.send(i) }
+        tx.deinit()
+    })
+    let b = s.spawn_or_defer(STACK, fn |more| () {
+        for i in 11u32..21 { let _ = more.send(i) }
+        more.deinit()  // the last sender: the loop below ends
+    })
+    var sum: u32 = 0
+    for v in &mut rx { sum +%= v }
+    a.join()
+    b.join()
+    s.close()
+    w.print("owned pair: sum {}, ended by the last sender\n", sum)?
+    Ok()
+}
+
+fn rendezvous(env: &Env, w: dyn io.Writer) !void {
+    let (tx, var rx) = sync.rendezvous(u32, env.allocator())?
+    defer rx.deinit()
+    // No receiver is waiting, so there is no room at all.
+    let full = tx.try_send(9) is Err((SendError.Full, 9))
+    var s = thread.Scope.init(env.allocator())
+    let h = s.spawn_or_defer(STACK, fn |tx| () {
+        for i in 1u32..6 { let _ = tx.send(i) }
+        tx.deinit()
+    })
+    var sum: u32 = 0
+    for v in &mut rx { sum +%= v }
+    h.join()
+    s.close()
+    w.print("rendezvous: try_send alone is Full: {}; sum {}\n", full, sum)?
+    Ok()
+}
+
+fn unbounded(env: &Env, w: dyn io.Writer) !void {
+    let (tx, var rx) = sync.unbounded(u32, env.allocator())?
+    defer rx.deinit()
+    var sent: u32 = 0
+    for i in 0u32..1000 {
+        if tx.try_send(i) is Ok(_) { sent +%= 1 }
+    }
+    tx.deinit()
+    var got: u32 = 0
+    for _ in &mut rx { got +%= 1 }
+    w.print("unbounded: {} sent without waiting, {} received\n", sent, got)?
+    Ok()
+}
+
+fn pool(env: &Env, w: dyn io.Writer) !void {
+    let (tx, rx) = sync.channel(u64, env.allocator(), 8)?
+    let total = sync.Atomic(u64).init(0)
+    let count = sync.Atomic(u64).init(0)
+    var s = thread.Scope.init(env.allocator())
+    let jobs = rx.consumer()
+    let work = fn |jobs, &total, &count| () {
+        var c = jobs
+        for j in &mut c {
+            let _ = total.fetch_add(j, .Relaxed)
+            let _ = count.fetch_add(1, .Relaxed)
+        }
+    }
+    let a = s.spawn_or_defer(STACK, work)
+    let b = s.spawn_or_defer(STACK, work)
+    let c = s.spawn_or_defer(STACK, work)
+    for j in 1u64..101 { let _ = tx.send(j) }
+    tx.deinit()
+    a.join()
+    b.join()
+    c.join()
+    s.close()
+    rx.deinit()
+    w.print("pool: 3 workers took {} jobs, total {}\n", count.into_inner(), total.into_inner())?
+    Ok()
+}
+
+// Sends a request and waits for its reply.
+fn ask(asks: &sync.Tx(Ask), n: u64, alloc: Allocator) RecvError!u64 {
+    let Ok((reply, answer)) = sync.oneshot(u64, alloc) else { return Err(RecvError.Closed) }
+    if asks.send(Ask { n: n, reply: reply }) is Err((_, back)) {
+        back.deinit()  // its reply is cancelled: `answer` gets `Closed`
+    }
+    answer.recv()
+}
+
+fn oneshot(env: &Env, w: dyn io.Writer) !void {
+    let (asks_tx, asks) = sync.channel(Ask, env.allocator(), 4)?
+    var s = thread.Scope.init(env.allocator())
+    defer s.close()
+    let server = s.spawn_or_defer(STACK, fn |asks| () {
+        var r = asks
+        for a in &mut r {
+            let Ask { n, reply } = a
+            if n == 0 {
+                reply.cancel()
+            } else {
+                let _ = reply.send(n *% n)
+            }
+        }
+        r.deinit()
+    })
+    defer server.join()
+    defer asks_tx.deinit()  // runs first: the server's loop ends, then the join
+    let square = ask(&asks_tx, 7, env.allocator())?
+    let cancelled = ask(&asks_tx, 0, env.allocator()) is Err(RecvError.Closed)
+    w.print("oneshot: 7 squared is {}; a cancelled reply is Closed: {}\n", square, cancelled)?
+    Ok()
+}
+
+fn deadline_and_close(env: &Env, w: dyn io.Writer) !void {
+    let (tx, var rx) = sync.channel(u32, env.allocator(), 1)?
+    // A deadline that has passed: nothing waits.
+    let late = rx.recv_until(env.clock().now()) is Err(RecvError.Timeout)
+    let short = rx.recv_timeout(Duration.from_millis(1)) is Err(RecvError.Timeout)
+    let _ = tx.send(1)
+    let full = tx.send_until(2, env.clock().now()) is Err((SendError.Timeout, 2))
+    rx.deinit()  // the value left is destroyed; later sends hand theirs back
+    let back = tx.send(3) is Err((SendError.Closed, 3))
+    tx.deinit()
+    w.print(
+        "deadlines: {} {} {}; after the receiver closed, a send comes back: {}\n",
+        late,
+        short,
+        full,
+        back,
+    )?
+    Ok()
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    owned_pair(env, w)?
+    rendezvous(env, w)?
+    unbounded(env, w)?
+    pool(env, w)?
+    oneshot(env, w)?
+    deadline_and_close(env, w)
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
+
+// expect-output:
+// owned pair: sum 210, ended by the last sender
+// rendezvous: try_send alone is Full: true; sum 15
+// unbounded: 1000 sent without waiting, 1000 received
+// pool: 3 workers took 100 jobs, total 5050
+// oneshot: 7 squared is 49; a cancelled reply is Closed: true
+// deadlines: true true true; after the receiver closed, a send comes back: true
