@@ -34,7 +34,7 @@ accessors all take `&Self`, so their results live side by side:
 
 Each view borrows `env`, so `env.finish()` while one is still used is
 L008 -- also a container that stores `env.allocator()`.  `main` returning
-`Err(e)` prints `error: <variant>` on standard error and exits 1;
+`Err(e)` prints `error: ` and the error (as `{}` shows it, or the variant's `///` doc, else its name) on standard error and exits 1;
 `std.process.exit(code)` ends the process at once with another status.
 `charmc build --leak-check` (or `[build] leak_check = true` in
 charmi.toml) makes the program fail at exit when allocations are still
