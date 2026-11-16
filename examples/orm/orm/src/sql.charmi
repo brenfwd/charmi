@@ -8,7 +8,7 @@
 //         @sql.index pub age: i32,
 //         pub nickname: ?[]u8,
 //     }
-//     const Db = sql.Database(struct { pub users: User }, sqlite.Driver)   // import std.db.sqlite
+//     const Db = sql.Database(struct { pub users: User })
 //
 //     var db = Db.open(alloc, ":memory:")?
 //     defer db.close()
@@ -28,8 +28,8 @@
 // token.  `$name` / `$(expr)` bind Charmi values, never text, so there is no
 // injection to get wrong.
 
+import sqlite
 import std.collections.List
-import std.db as sdb
 import std.mem.Allocator
 import std.meta
 import std.meta.annotation
@@ -39,9 +39,10 @@ import translate as tr
 import translate.Kind
 import translate.Schema
 
-/// What a call reports (`std.db.Error`: Busy, Constraint(..), Mismatch, Sql(code and message), OutOfMemory).
-pub const DbError = sdb.Error
-pub const Constraint = sdb.Constraint
+pub const Conn = sqlite.Conn
+pub const Stmt = sqlite.Stmt
+pub const DbError = sqlite.DbError
+pub const Constraint = sqlite.Constraint
 
 /// The column is the table's primary key.
 @annotation
@@ -286,10 +287,10 @@ fn insert_sql(comptime s: Schema, comptime t: usize) []u8 {
 // Values in and out of statements
 
 /// Binds `v` to parameter `i` (from 1): integers, `bool`, `f64`, `[]u8`, `?` of one.
-pub fn bind(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: T) DbError!void {
+pub fn bind(comptime T: type, st: &mut Stmt, i: i32, v: T) DbError!void {
     comptime if is_option(T) {
         match v {
-            Some(x) => bind(St, T.variants[0].payload, st, i, x),
+            Some(x) => bind(T.variants[0].payload, st, i, x),
             None => st.bind_null(i),
         }
     } else if T == []u8 {
@@ -311,16 +312,10 @@ pub fn bind(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: T) 
 /// Reads column `col` (from 0) of the current row as a `T`: an `Owned`
 /// column type.  NULL into a non-`?` type, or an integer that does not fit,
 /// is `Mismatch`.
-pub fn read(
-    comptime St: sdb.Rows,
-    comptime T: type,
-    st: &St,
-    col: i32,
-    alloc: Allocator,
-) DbError!T {
+pub fn read(comptime T: type, st: &Stmt, col: i32, alloc: Allocator) DbError!T {
     comptime if is_option(T) {
         if st.is_null(col) { return Ok(None) }
-        Ok(Some(read(St, T.variants[0].payload, st, col, alloc)?))
+        Ok(Some(read(T.variants[0].payload, st, col, alloc)?))
     } else {
         if st.is_null(col) { return Err(DbError.Mismatch) }
         comptime if T == String {
@@ -364,18 +359,12 @@ pub fn column_index(comptime T: type, comptime name: []u8) i32 {
 }
 
 /// Inserts `row` into the table of rows `T`; its rowid.
-pub fn insert_row(
-    comptime S: type,
-    comptime D: type,
-    c: &mut D.Conn,
-    comptime T: type,
-    row: &T,
-) DbError!i64 {
+pub fn insert_row(comptime S: type, c: &mut Conn, comptime T: type, row: &T) DbError!i64 {
     var st = c.statement(comptime insert_sql(describe(S), table_of(S, T)))?
     defer st.reset()
     var i: i32 = 1
     comptime for f in T.fields {
-        bind(D.Stmt, f.ty, &mut st, i, @field(*row, f.name))?
+        bind(f.ty, &mut st, i, @field(*row, f.name))?
         i += 1
     }
     let _ = st.step()?
@@ -434,7 +423,7 @@ fn param_type(comptime s: Schema, comptime db: Tokens, comptime p: tr.Param) Tok
 
 /// The code of `conn.query { SELECT .. }`: a row struct, a function that
 /// prepares (once per connection), binds, steps and decodes, and its call.
-/// `conn` is code for the driver's `&mut Conn`; `db_type` names the database type.
+/// `conn` is code for `&mut Conn`; `db` names the database type.
 pub fn select_code(
     comptime s: Schema,
     comptime db_type: Tokens,
@@ -446,8 +435,6 @@ pub fn select_code(
     // type through a constant made before them.
     let Db = meta.gensym("Db")
     let db = quote { $Db }
-    let St = db.concat(quote { .Driver.Stmt })
-    let ConnTy = db.concat(quote { .Driver.Conn })
     let Row = meta.gensym("Row")
     let Query = meta.gensym("Query")
     var fields = quote {}
@@ -462,7 +449,7 @@ pub fn select_code(
         let col = meta.lit(i32.try_from(i) ?? 0)
         fields = fields.concat(quote { pub $name: $ty, })
         reads = reads.concat(quote {
-            let $value = read($St, $ty, st, $col, alloc)?
+            let $value = read($ty, st, $col, alloc)?
             errdefer release($ty, $value)
         })
         inits = inits.concat(quote { $name: $value, })
@@ -491,7 +478,7 @@ pub fn select_code(
         let n = meta.lit(i32.try_from(i + 1) ?? 0)
         let code = st.params[i].code
         params = params.concat(quote { $p: $ty, })
-        binds = binds.concat(quote { bind($St, $ty, &mut st, $n, $p)?  })
+        binds = binds.concat(quote { bind($ty, &mut st, $n, $p)?  })
         args = args.concat(quote { $code, })
         i += 1
     }
@@ -504,7 +491,7 @@ pub fn select_code(
                 struct {
                     const Self = @This()
 
-                    pub fn run(c: &mut $ConnTy, $params) DbError!List($Row) {
+                    pub fn run(c: &mut Conn, $params) DbError!List($Row) {
                         var st = c.statement($sql)?
                         defer st.reset()
                         $binds
@@ -516,7 +503,7 @@ pub fn select_code(
                         Ok(rows)
                     }
 
-                    fn decode(st: &$St, alloc: Allocator) DbError!$Row {
+                    fn decode(st: &Stmt, alloc: Allocator) DbError!$Row {
                         $reads
                         Ok($Row { $inits })
                     }
@@ -537,21 +524,18 @@ pub fn sql_text(comptime s: Schema, comptime q: Tokens) Tokens {
 // Databases and transactions
 
 /// A database of the tables `S` (a struct whose fields are the tables):
-/// a linear connection, closed by `close()`.  `D` is the driver (`std.db`: SQLite is `sqlite.Driver` of
-/// `std.db.sqlite`), chosen where the database type is made: `sql.Database(Schema, sqlite.Driver)`.
-pub fn Database(comptime S: type, comptime D: type) type {
-    comptime sdb.check_driver(D)
+/// a linear connection, closed by `close()`.
+pub fn Database(comptime S: type) type {
     linear struct {
-        conn: D.Conn,
+        conn: Conn,
 
         const Self = @This()
-        pub const Driver = D
         pub const SCHEMA: Schema = describe(S)
         pub const CREATE: []u8 = create_sql(describe(S))
 
-        /// Opens the database at `path` (SQLite: a file name, `":memory:"`: in memory).
+        /// Opens the SQLite database at `path` (`":memory:"`: in memory).
         pub fn open(alloc: Allocator, path: []u8) DbError!Self {
-            Ok(Self { conn: D.Conn.open(alloc, path)? })
+            Ok(Self { conn: Conn.open(alloc, path)? })
         }
 
         pub fn close(self: Self) void {
@@ -559,14 +543,14 @@ pub fn Database(comptime S: type, comptime D: type) type {
             conn.close()
         }
 
-        pub fn connection(self: &mut Self) &mut D.Conn { &mut self.conn }
+        pub fn connection(self: &mut Self) &mut Conn { &mut self.conn }
 
         /// Creates the tables and indexes that do not exist yet.
         pub fn create_tables(self: &mut Self) DbError!void { self.conn.exec(Self.CREATE) }
 
         /// Inserts `row` into its table (found by its type); the new rowid.
         pub fn insert(self: &mut Self, comptime T: type, row: &T) DbError!i64 {
-            insert_row(S, D, &mut self.conn, T, row)
+            insert_row(S, &mut self.conn, T, row)
         }
 
         /// `db.query { SELECT .. }`: the rows, typed, as a `List` of a struct
@@ -580,9 +564,9 @@ pub fn Database(comptime S: type, comptime D: type) type {
 
         /// Starts a transaction: a linear handle that must be committed or
         /// rolled back; the database is borrowed until then.
-        pub fn transaction(self: &mut Self) DbError!Transaction(S, D) {
-            let tx = self.conn.begin()?
-            Ok(Transaction(S, D) { conn: &mut self.conn, tx: tx })
+        pub fn transaction(self: &mut Self) DbError!Transaction(S) {
+            self.conn.exec("BEGIN\0")?
+            Ok(Transaction(S) { conn: &mut self.conn })
         }
 
         pub fn Out(comptime t: usize, comptime c: usize) type { Owned(Field(S, t, c)) }
@@ -593,18 +577,16 @@ pub fn Database(comptime S: type, comptime D: type) type {
 /// An open transaction on a `Database(S)`: `commit()` or `rollback()` ends it,
 /// and the compiler makes sure one of them does (it is linear).  On an early
 /// exit, `errdefer tx.rollback()` ends it.
-pub fn Transaction(comptime S: type, comptime D: type) type {
+pub fn Transaction(comptime S: type) type {
     linear struct {
-        conn: &mut D.Conn,
-        tx: D.Tx,
+        conn: &mut Conn,
 
         const Self = @This()
-        pub const Driver = D
 
-        pub fn connection(self: &mut Self) &mut D.Conn { &mut *self.conn }
+        pub fn connection(self: &mut Self) &mut Conn { &mut *self.conn }
 
         pub fn insert(self: &mut Self, comptime T: type, row: &T) DbError!i64 {
-            insert_row(S, D, self.conn, T, row)
+            insert_row(S, self.conn, T, row)
         }
 
         pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
@@ -614,14 +596,20 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
         /// Makes the transaction's changes permanent.  If that fails, the
         /// changes are rolled back and the error returned.
         pub fn commit(self: Self) DbError!void {
-            let Self { conn: _, tx } = self
-            tx.commit()
+            let Self { conn } = self
+            match conn.exec("COMMIT\0") {
+                Ok(_) => Ok(),
+                Err(e) => {
+                    let _ = conn.exec("ROLLBACK\0")
+                    Err(e)
+                },
+            }
         }
 
         /// Discards the transaction's changes.
         pub fn rollback(self: Self) void {
-            let Self { conn: _, tx } = self
-            tx.rollback()
+            let Self { conn } = self
+            let _ = conn.exec("ROLLBACK\0")
         }
 
         pub fn Out(comptime t: usize, comptime c: usize) type { Owned(Field(S, t, c)) }

@@ -34,11 +34,6 @@ class StdTestPolicyTests(unittest.TestCase):
             if rel == "awslc.charmi":
                 self.assertEqual(count, 0, rel)
                 continue
-            # std.sqlite3 (generated bindings) and std.db.sqlite link libsqlite3.a, which `charmc test std` never
-            # builds: their tests are the package tests/sqlite (tests/unit/test_sqlite.py).
-            if rel in ("sqlite3.charmi", os.path.join("db", "sqlite.charmi")):
-                self.assertEqual(count, 0, rel)
-                continue
             # std.heap.cexport only exports std.heap.cmalloc's functions under the
             # C names; its tests are cmalloc's and tests/unit/test_c_malloc.py
             # (phase 7g, D-510), since a test executable would export `malloc`.
