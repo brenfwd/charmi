@@ -70,9 +70,14 @@ second call failed: true
 - Defers run in reverse order: `b` is closed before `a`.
 - `defer x.close()` right after creating `x` runs at every exit of the block where `x` is still live. Where `x` was
   handed on (`Ok(c)` in `dial`) or consumed by hand, it does not run, so one `defer` is right on every path: no
-  release on the success path, no double close.
+  release on the success path, no double close. A leftover `x.close()` written by hand after the `defer` is legal but
+  dead (it only disarms the `defer`): delete it.
+- In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
+  `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
 - Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L005`): release the
-  old value first. Consuming a value on one branch only is an error too (`L003`): the `defer` adds no hidden flag.
+  old value first, `buf.deinit()` then `buf = List(u8).init(a)`; the `defer` then releases the new value. Consuming
+  a value on one branch only is an error too (`L003`): the `defer` adds no hidden flag, so hand it off on every
+  branch or on none (when the one branch only releases it by hand, delete that release: the `defer` does it).
 - `errdefer` runs only when the function returns an error. Use it for work that must be undone only on failure
   (rolling back a partial write), not for releasing.
 - `defer { .. }` with a block may mention only plain (non-linear) values, for logging and the like.
