@@ -1,0 +1,281 @@
+// std.wire linked fields (lane wire-next): `@wire.tagged_by` unions keyed by an earlier field, `@wire.sized_by`
+// lengths that are not next to their bytes (and count themselves), `@wire.counted_by` section counts, `.CStr`.
+// Postgres backend messages decode from captured bytes and re-encode to exactly those bytes with the type byte and
+// length derived; a startup message has no type byte and is keyed by its request code; a DNS OPT record (EDNS(0))
+// keeps unknown record types as bytes; DNS's header counts are derived from the sections.
+// expect-output:
+// R auth ok
+// T 2 fields: id int4(23) name text(25)
+// D 2 columns: 7 ada
+// C SELECT 1
+// 1 parse complete
+// Z idle
+// ? tag 0x4e, 6 bytes
+// re-encoded exactly: true
+// startup: protocol 3.0, 22 bytes of parameters
+// ssl request: 8 bytes
+// error: `Startup.req`: unknown tag 122 (at byte 8)
+// error: `Message.body`: length 3 is under min 4 (at byte 5)
+// error: `Message.body.Complete`: the input ends at byte 7 (1 more byte needed)
+// opt: udp 1232, 12 bytes of options; then type 99 kept as 3 bytes
+// dns: 36 bytes, qd=1 an=1 ns=0 ar=0
+import std.env.Env
+import std.io
+import std.wire
+import std.wire.*
+
+pub const PG = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .U32,
+    max_len: 1 << 20
+}
+
+pub const Column = struct {
+    @wire.field(.CStr, max = 63) pub name: []u8,
+    pub table: u32,
+    pub attr: i16,
+    pub type_oid: u32,
+    pub type_len: i16,
+    pub type_mod: i32,
+    pub format: i16,
+}
+
+pub const RowDescription = struct {
+    pub count: u16 = 0,
+    @wire.counted_by("count") pub columns: wire.Seq(PG, Column, 1600),
+}
+
+pub const Value = struct {
+    pub len: u32 = 0,
+    @wire.sized_by("len") pub bytes: []u8,
+}
+
+pub const DataRow = struct {
+    pub count: u16 = 0,
+    @wire.counted_by("count") pub values: wire.Seq(PG, Value, 1600),
+}
+
+pub const Backend = enum {
+    @wire.when(b'R' as i64) Auth(u32),
+    @wire.when(b'T' as i64) Rows(RowDescription),
+    @wire.when(b'D' as i64) Row(DataRow),
+    @wire.when(b'C' as i64) @wire.field(.CStr, max = 64) Complete([]u8),
+    @wire.when(b'1' as i64) ParseComplete,
+    @wire.when(b'Z' as i64) Ready(u8),
+    @wire.otherwise Unknown([]u8),
+}
+
+/// Every message after startup: a type byte, a length that counts itself, the body the type byte selects.
+pub const Message = struct {
+    pub kind: u8 = 0,
+    pub len: u32 = 0,
+    @wire.tagged_by("kind") @wire.sized_by("len", plus = 4) pub body: Backend,
+}
+
+pub const StartupRequest = enum {
+    @wire.when(196608) Start([]u8),
+    @wire.when(80877103) Ssl,
+}
+
+/// The first message: no type byte, a request code instead.
+pub const Startup = struct {
+    pub len: u32 = 0,
+    pub code: u32 = 0,
+    @wire.tagged_by("code") @wire.sized_by("len", plus = 8) pub req: StartupRequest,
+}
+
+pub const RData = enum {
+    @wire.when(1) A([4]u8),
+    @wire.when(41) Opt([]u8),
+    @wire.otherwise Unknown([]u8),
+}
+
+/// A resource record with a root owner name (as OPT has).
+pub const Rr = struct {
+    pub root: u8,
+    pub rtype: u16 = 0,
+    pub class: u16,
+    pub ttl: u32,
+    pub rdlength: u16 = 0,
+    @wire.tagged_by("rtype") @wire.sized_by("rdlength") pub rdata: RData,
+}
+
+pub const DNS = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .U16,
+    max_len: 65535
+}
+
+pub const Question = struct {
+    @wire.field(.CStr, max = 255) pub name: []u8,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+pub const DnsMessage = struct {
+    pub id: u16,
+    pub flags: u16,
+    pub qd: u16 = 0,
+    pub an: u16 = 0,
+    pub ns: u16 = 0,
+    pub ar: u16 = 0,
+    @wire.counted_by("qd") pub questions: []Question,
+    @wire.counted_by("an") pub answers: []Rr,
+    @wire.counted_by("ns") pub authority: []Rr,
+    @wire.counted_by("ar") pub additional: []Rr,
+}
+
+// The bytes of a hex dump ("52 00 0a", spaces ignored), in `buf`.
+fn hex(s: []u8, buf: &mut [256]u8) []u8 {
+    var n: usize = 0
+    var hi: ?u8 = None
+    for c in s {
+        let d = if c >= b'0' and c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' and c <= b'f' {
+            c - b'a' + 10
+        } else {
+            continue
+        }
+        match hi {
+            Some(h) => {
+                if n < buf.len { buf[n] = (h << 4) | d }
+                n = n +% 1
+                hi = None
+            },
+            None => { hi = Some(d) },
+        }
+    }
+    buf.slice(0, n) ?? ""
+}
+
+fn show(out: dyn io.Writer, m: &Message) !void {
+    match m.body {
+        Backend.Auth(code) => out.println("R auth {}", if code == 0 { "ok" } else { "other" })?,
+        Backend.Rows(rd) => {
+            out.print("T {} fields:", rd.columns.len())?
+            var it = rd.columns.iter()
+            while it.next() is Some(c) {
+                out.print(
+                    " {} {}({})",
+                    c.name,
+                    if c.type_oid == 23 { "int4" } else { "text" },
+                    c.type_oid,
+                )?
+            }
+            out.println("")?
+        },
+        Backend.Row(row) => {
+            out.print("D {} columns:", row.values.len())?
+            var it = row.values.iter()
+            while it.next() is Some(v) { out.print(" {}", v.bytes)? }
+            out.println("")?
+        },
+        Backend.Complete(command) => out.println("C {}", command)?,
+        Backend.ParseComplete => out.println("1 parse complete")?,
+        Backend.Ready(s) => out.println("Z {}", if s == b'I' { "idle" } else { "busy" })?,
+        Backend.Unknown(b) => out.println("? tag 0x{:02x}, {} bytes", m.kind, b.len)?,
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    // A captured reply to `SELECT 7, 'ada'` (an AuthenticationOk first, a NoticeResponse kept as bytes).
+    var reply_buf: [256]u8 = [0u8] ** 256
+    let reply = hex(
+        "52 00000008 00000000  54 00000032 0002 696400 00000000 0000 00000017 0004 ffffffff 0000 6e616d6500 00000000 0000 00000019 ffff ffffffff 0000  44 00000012 0002 00000001 37 00000003 616461  43 0000000d 53454c4543542031 00  31 00000004  5a 00000005 49  4e 0000000a 616263646566",
+        &mut reply_buf,
+    )
+    var r = In { pos: 0 }
+    var again = Out.init(env.allocator())
+    defer again.deinit()
+    while r.remaining(reply) > 0 {
+        let m = read(PG, Message, reply, &mut r)?
+        show(dyn io.Writer(&mut out), &m)?
+        encode(PG, Message, &m, &mut again)?
+    }
+    out.println("re-encoded exactly: {}", again.as_slice() == reply)?
+
+    var startup_buf: [256]u8 = [0u8] ** 256
+    let startup = hex(
+        "0000001e 00030000 7573657200 61646100 646174616261736500 646200 00",
+        &mut startup_buf,
+    )
+    match decode(PG, Startup, startup)?.req {
+        StartupRequest.Start(params) => out.println(
+            "startup: protocol 3.0, {} bytes of parameters",
+            params.len,
+        )?,
+        StartupRequest.Ssl => out.println("ssl")?,
+    }
+    var ssl = Out.init(env.allocator())
+    defer ssl.deinit()
+    encode(PG, Startup, &Startup { req: StartupRequest.Ssl }, &mut ssl)?
+    var ssl_buf: [256]u8 = [0u8] ** 256
+    if ssl.as_slice() == hex("00000008 04d2162f", &mut ssl_buf) {
+        out.println("ssl request: {} bytes", ssl.len())?
+    }
+
+    // Without `@wire.otherwise` an unknown tag is an error naming it; a length under its own 4 bytes and a body cut
+    // short are errors at their field.
+    var bad_buf: [256]u8 = [0u8] ** 256
+    match decode(PG, Startup, hex("00000008 0000007a", &mut bad_buf)) {
+        Ok(_) => out.println("unexpected")?,
+        Err(e) => out.println("error: {}", e)?,
+    }
+    for bad in ["43 00000003", "43 00000006 5345"] {
+        match decode(PG, Message, hex(bad, &mut bad_buf)) {
+            Ok(_) => out.println("unexpected")?,
+            Err(e) => out.println("error: {}", e)?,
+        }
+    }
+
+    // DNS: an OPT pseudo-record (EDNS(0), 1232-byte UDP payload, a cookie option) and an unknown type kept as bytes.
+    var opt_buf: [256]u8 = [0u8] ** 256
+    let opt = hex(
+        "00 0029 04d0 00000000 000c 000a 0008 0102030405060708  00 0063 0001 0000003c 0003 78797a",
+        &mut opt_buf,
+    )
+    var q = In { pos: 0 }
+    let a = read(DNS, Rr, opt, &mut q)?
+    let b = read(DNS, Rr, opt, &mut q)?
+    match a.rdata {
+        RData.Opt(o) => out.print("opt: udp {}, {} bytes of options; ", a.class, o.len)?,
+        _ => out.print("unexpected; ")?,
+    }
+    match b.rdata {
+        RData.Unknown(u) => out.println("then type {} kept as {} bytes", b.rtype, u.len)?,
+        _ => out.println("unexpected")?,
+    }
+
+    var dns = Out.init(env.allocator())
+    defer dns.deinit()
+    let qs = [Question { name: "\x03ada", qtype: 1, qclass: 1 }]
+    let ans = [Rr { root: 0, class: 1, ttl: 60, rdata: RData.A([10, 0, 0, 7]) }]
+    let none: [0]Rr = []
+    let msg = DnsMessage {
+        id: 7,
+        flags: 0x8400,
+        questions: &qs,
+        answers: &ans,
+        authority: &none,
+        additional: &none
+    }
+    encode(DNS, DnsMessage, &msg, &mut dns)?
+    let h = dns.as_slice()
+    out.println(
+        "dns: {} bytes, qd={} an={} ns={} ar={}",
+        h.len,
+        *(h.get(5) ?? &0),
+        *(h.get(7) ?? &0),
+        *(h.get(9) ?? &0),
+        *(h.get(11) ?? &0),
+    )?
+    Ok()
+}

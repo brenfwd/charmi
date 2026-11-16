@@ -33,6 +33,19 @@ pub const Flags = struct {
     @wire.bits(4) pub rcode: u8,
 }
 
+// A type byte and a length elsewhere in the header pick and bound the body; encode fills both in.
+pub const Body = enum {
+    @wire.when(1) Ping(u32),
+    @wire.when(2) @wire.field(.CStr, max = 32) Text([]u8),  // NUL-terminated
+    @wire.otherwise Unknown([]u8),  // any other type: its bytes, kept
+}
+
+pub const Packet = struct {
+    pub kind: u8 = 0,
+    pub len: u16 = 0,
+    @wire.tagged_by("kind") @wire.sized_by("len") pub body: Body,
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -56,6 +69,16 @@ pub fn main(env: Env) !void {
 
     let f = decode(MC, Flags, &[0x81u8, 0x83])?
     out.println("flags: qr={} opcode={} rcode={}", f.qr, f.opcode, f.rcode)?
+
+    buf.clear()
+    encode(MC, &Packet { body: Body.Text("hi") }, &mut buf)?  // `kind` and `len` are derived
+    out.print("packet:")?
+    for b in buf.as_slice() { out.print(" {:02x}", b)? }
+    out.println("")?
+    match decode(MC, Packet, buf.as_slice())?.body {
+        Body.Text(t) => out.println("text: {}", t)?,
+        _ => out.println("other")?,
+    }
     Ok()
 }
 ```
@@ -66,6 +89,8 @@ $ charmi run 33-binary-protocols.charmi
 decoded: 765 localhost:25565 secure=true
 error: `Handshake.host`: the input ends at byte 5 (7 more bytes needed)
 flags: qr=true opcode=0 rcode=3
+packet: 02 00 03 68 69 00
+text: hi
 ```
 
 - Decoding never allocates and never panics: strings are views of the input and every length is checked.
@@ -73,5 +98,8 @@ flags: qr=true opcode=0 rcode=3
 - `@packet(id)` on structs and an enum of them give `dispatch` by packet id. Also `@wire.field(.Varint)`,
   `.Bytes`, `.Rest`, `.List`, `.Sub`, `?T` with `@since(v)` or `@wire.present_if("flag")`, and custom codecs
   (docs/std.md).
+- A body picked and bounded by header fields elsewhere: `@wire.tagged_by("kind")` over an enum whose variants say
+  `@wire.when(n)` (one `@wire.otherwise` keeps unknown types), `@wire.sized_by("len", plus = N)`, and
+  `@wire.counted_by("n")` for a `Seq`; encode derives `kind`, `len` and `n`, so they cannot disagree with the body.
 
 Previous: [JSON](32-json.md) | [Index](README.md) | Next: [Stream pipelines](34-stream-pipelines.md)
