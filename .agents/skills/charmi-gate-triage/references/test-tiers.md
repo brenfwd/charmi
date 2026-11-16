@@ -9,8 +9,8 @@ stage 1, cached host-wide per seed in `~/.cache/charmi-chain/wasm-stage1`, build
 Stage 0 uses `wasmtime` when on `PATH` and falls back to `bootstrap/wasm.c`; the result is cached host-wide in
 `~/.cache/charmi-chain/wasm-head`) takes nothing when cached, ~2 min for a new tree, and ~4 min cold with `wasmtime`
 (~11-13 min with the C interpreter fallback), 2.7-3.0 GB per step; wrap direct builds in `tools/coord/charmc-slot`
-(`~/.local/bin/charmc-slot CMD`: at most 3 at once).  The Python-rooted chain (`tests/charmc/build.py`) and interpreted
-Stage 0 are audited daily by `tools/master_ci.sh`.  For compile errors while editing charmc, run `./x check` (~8-10 s,
+(`~/.local/bin/charmc-slot CMD`: at most 3 at once).  Interpreted Stage 0 (bootstrap/wasm.c) is
+audited daily by `tools/master_ci.sh` (`interp-audit`).  For compile errors while editing charmc, run `./x check` (~8-10 s,
 1.4 GB, no LLVM link, no slot).
 
 `./ci.sh` runs its stages and test shards in parallel (the cross and charmc stages first; the charmc test compile
@@ -31,7 +31,7 @@ says why; a path it does not know runs everything) and the others print `SKIP (n
 stages are narrowed by the IR-hash oracle (`tools/irhash.py`).  The full tier runs on every new origin/master
 (`charmi-master-ci.timer`, `tools/master_ci.sh`): `~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED
 <stages> [culprit <sha>]`, a green run moves the tag `green`, a red one bisects to `master-ci/culprit`, which is
-fixed or reverted at once.  Seeds and checkpoint tags only from green commits (`scripts/seed_check.sh`).  When a
+fixed or reverted at once.  Wasm seed refreshes and checkpoint tags only from green commits.  When a
 change's reach is unusual, run the full `./ci.sh` by hand before landing it.
 
 Remote stages (D-1481): `./ci.sh --remote=HOST:STAGE,...` (or `CHARMI_CI_REMOTE`; the full tier only) pushes HEAD

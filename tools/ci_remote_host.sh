@@ -5,7 +5,7 @@
 #   bash -s init               the bare repository ~/charmi-ci/repo.git (tools/ci_remote.sh pushes the commit there)
 #   bash -s run SHA STAGES SCALE
 #       checks the host (on AC power), takes ~/charmi-ci/run.lock (one run at a time: the performance stage wants a
-#       quiet machine), checks SHA out in the worktree ~/charmi-ci/wt (its build/chain/head cache and .venv persist
+#       quiet machine), checks SHA out in the worktree ~/charmi-ci/wt (its build/ caches and .venv persist
 #       between runs, as master-ci's worktree), and runs `./ci.sh --only=STAGES` there.  Prints `ci-remote: ran`
 #       before ci.sh and `ci-remote: exit N` after it; a line `ci-remote: REFUSED <why>` (and no `ran`) when the host
 #       cannot take the run, which makes the Linux side run the stages itself.
@@ -52,8 +52,7 @@ git checkout -q -f --detach "$sha" && git clean -q -fd || refuse "checkout of $s
 uv sync -q > /dev/null 2>&1 || refuse "uv sync failed"
 # Linux caps every build with systemd-run (CLAUDE.md); a host without it runs the builds unscoped.
 command -v systemd-run > /dev/null || export CHARMI_BOOTSTRAP_SCOPE=
-export CHARMI_CHAIN_LINKS=$HOME/.cache/charmi-chain/links CHARMI_TIMEOUT_SCALE=$scale
-mkdir -p "$CHARMI_CHAIN_LINKS"
+export CHARMI_TIMEOUT_SCALE=$scale
 echo "ci-remote: ran $sha on $(hostname -s) ($(uname -sm), $(sysctl -n hw.ncpu 2>/dev/null || nproc) CPUs," \
     "load $(uptime | sed 's/.*load averages*: //'))"
 t0=$(date +%s)

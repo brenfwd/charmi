@@ -41,7 +41,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # The test machinery: everything.
     (("ci.sh", "x", "Makefile", "tools/*", "scripts/*", "bootstrap/*", "pyproject.toml", "uv.lock",
       "tests/run_tests.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
-      "tests/charmc/build.py", "tests/charmc/wasm_build.py", "tests/gitrepo.py"),
+      "tests/charmc/wasm_build.py", "tests/gitrepo.py"),
      ALL, "the test machinery or the toolchain"),
     # Documentation nobody reads, except these (grep of tests/, editors/vscode/test, tools/ for "docs"):
     (("docs/bootstrap.md",), ("corpus",), "tests/unit/test_bootstrap.py reads its fenced commands"),
@@ -92,7 +92,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
 FULL_ONLY = (
     "ci.sh", "x", "Makefile", "tools/**", "scripts/**", "bootstrap/**", "pyproject.toml", "uv.lock",
     "tests/run_tests.py", "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
-    "tests/charmc/build.py", "tests/charmc/wasm_build.py",
+    "tests/charmc/wasm_build.py",
 )
 
 # Pre-merge gates run `--cache-smoke` (~32 representative cases + debug + remote leg) unless one of these

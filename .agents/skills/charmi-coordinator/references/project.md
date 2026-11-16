@@ -13,7 +13,7 @@ The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, ta
   `workspace`, `affected`, `remotecache`), `codes.charmi` (error-code table).
 - `std/` — standard library (io, collections, json, crypto, compress, pipe, testing, build ...).
 - `bootstrap/` — the trust root: `charmc.wasm.gz` seed + `charmc.wasm.txt` manifest (seed commit), `wasm.c`
-  interpreter, `chain.txt` (audit chain from `charmi0-seed-1`, the deleted Python compiler).
+  interpreter.  The only seed (D-3353); the old `charmi0-seed-1` / `charmc-seed-N` tags are history.
 - `tests/` — `run/`, `reject/`, `test/` corpus (`tests/run_tests.py`), `unit/`, `charmc/` (goldens in
   `tests/charmc/goldens/dumps/`), `lsp/`, `minecraft/`, `backlog/` (repros).
 - `examples/` — numbered teaching programs, plus larger ones: `minecraft/` (a server: the main real-code testbed for

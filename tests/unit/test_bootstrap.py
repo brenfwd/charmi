@@ -7,7 +7,6 @@ CHARMI_BOOTSTRAP_LINK= passes no LLVM link words."""
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import tempfile
 import unittest
@@ -235,7 +234,7 @@ class BootstrapDocTests(unittest.TestCase):
                 for w in words[1:]:
                     if w.startswith("-"):
                         self.assertIn(f"    {w.split('=')[0]})", script, f"{w} in docs/bootstrap.md")
-        self.assertGreaterEqual(seen, 2, "the clean-clone and seed commands")
+        self.assertGreaterEqual(seen, 1, "the clean-clone command")
         self.assertIn("./ci.sh --bootstrap", text)
 
     @unittest.skipUnless(os.environ.get("CHARMC_FULL") == "1", "./ci.sh --charmc-full only")
@@ -250,44 +249,6 @@ class BootstrapDocTests(unittest.TestCase):
         self.assertIn("bootstrap: PASS (stage 2 == stage 3", text)
 
 
-class BootstrapChainTests(unittest.TestCase):
-    """scripts/bootstrap_chain.sh (D-1374): the recorded chain and the usage."""
-
-    CHAIN = os.path.join(ROOT, "scripts", "bootstrap_chain.sh")
-
-    def test_chain_file_starts_at_the_python_seed(self) -> None:
-        with open(os.path.join(ROOT, "bootstrap", "chain.txt")) as f:
-            refs = [x.split()[0] for x in f if x.strip() and not x.lstrip().startswith("#")]
-        self.assertGreaterEqual(len(refs), 1)
-        self.assertEqual(refs[0], "charmi0-seed-1")
-        for r in refs[1:]:
-            self.assertRegex(r, r"^charmc-seed-[0-9]+$")
-
-    def test_the_wasm_seed_is_the_last_link(self) -> None:
-        # D-1953: a new construct refreshes the wasm seed instead of cutting a link, so the seed's commit comes at or
-        # after the chain's last tag; scripts/bootstrap_chain.sh then builds it as the last link and the wasm route
-        # builds no link after it.
-        with open(os.path.join(ROOT, "bootstrap", "chain.txt")) as f:
-            last = [x.split()[0] for x in f if x.strip() and not x.lstrip().startswith("#")][-1]
-        with open(os.path.join(ROOT, "bootstrap", "charmc.wasm.txt")) as f:
-            commit = re.search(r"(?m)^commit ([0-9a-f]{40})$", f.read()).group(1)
-        lsha = subprocess.run(["git", "rev-parse", "-q", "--verify", last + "^{commit}"], cwd=ROOT,
-                              capture_output=True, text=True).stdout.strip()
-        if not lsha or subprocess.run(["git", "cat-file", "-e", commit + "^{commit}"], cwd=ROOT,
-                                      capture_output=True).returncode != 0:
-            self.skipTest("no git history with the chain's last link or the seed's commit")
-        p = subprocess.run(["git", "merge-base", "--is-ancestor", lsha, commit], cwd=ROOT)
-        self.assertEqual(p.returncode, 0, f"the chain's last link {last} comes after the wasm seed's commit "
-                         f"{commit[:12]}: refresh the seed instead of cutting a link (docs/bootstrap.md)")
-
-    def test_usage(self) -> None:
-        p = subprocess.run(["sh", self.CHAIN, "--bogus"], capture_output=True, text=True, timeout=30)
-        self.assertEqual(p.returncode, 2)
-        self.assertIn("unknown option", p.stderr)
-        p = subprocess.run(["sh", self.CHAIN, "--level", "O3"], capture_output=True, text=True, timeout=30)
-        self.assertEqual(p.returncode, 2)
-
-
 class WasmRouteTests(unittest.TestCase):
     """The tests' charmc from the wasm route (D-1951): tests/compiler.py's choice and keys, and
     bootstrap/wasm_bootstrap.sh's `--stop-after` (nothing is built)."""
@@ -295,37 +256,34 @@ class WasmRouteTests(unittest.TestCase):
     WASM = os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh")
 
     def compiler(self, **env: str) -> str:
-        e = {k: v for k, v in os.environ.items() if k not in ("CHARMC", "CHARMI_HEAD_ROUTE", "CHARMI_WASM_HEAD")}
+        e = {k: v for k, v in os.environ.items() if k not in ("CHARMC", "CHARMI_WASM_HEAD")}
         e.update(env)
         p = subprocess.run(["python3", "-I", os.path.join(ROOT, "tests", "compiler.py")], env=e, capture_output=True,
                            text=True, timeout=60, check=True)
         return p.stdout.strip()
 
-    def test_the_wasm_route_is_the_default_and_shared_by_checkouts(self) -> None:
+    def test_the_wasm_route_is_shared_by_checkouts(self) -> None:
         # The tests run the checkout's link (build/wasm-bin/<key>/charmc, so that charmc finds this checkout's std);
         # the binary it links to is shared in $CHARMI_WASM_HEAD/<key>/charmc.
         with tempfile.TemporaryDirectory() as d:
-            b = self.compiler(CHARMI_HEAD_ROUTE="wasm", CHARMI_WASM_HEAD=d)
+            b = self.compiler(CHARMI_WASM_HEAD=d)
             key = os.path.basename(os.path.dirname(b))
             self.assertRegex(key, r"^[0-9a-f]{16}$")
             self.assertEqual(os.path.dirname(os.path.dirname(b)), os.path.join(ROOT, "build", "wasm-bin"))
-            e = {k: v for k, v in os.environ.items() if k != "CHARMI_HEAD_ROUTE"}
-            e["CHARMI_WASM_HEAD"] = d
+            e = dict(os.environ, CHARMI_WASM_HEAD=d)
             shared = subprocess.run(["python3", "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
                                      "from tests import compiler; print(compiler.wasm_binary())", ROOT],
                                     env=e, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
             self.assertEqual(shared, os.path.join(d, key, "charmc"))
-            self.assertEqual(self.compiler(CHARMI_WASM_HEAD=d), b)
 
-    def test_the_chain_route_and_charmc_override(self) -> None:
-        self.assertIn(os.path.join("build", "chain", "head"), self.compiler(CHARMI_HEAD_ROUTE="chain"))
+    def test_charmc_override(self) -> None:
         self.assertEqual(self.compiler(CHARMC="/x/charmc"), "/x/charmc")
 
-    def test_the_wasm_key_names_the_seed_not_the_chain(self) -> None:
+    def test_the_wasm_key_names_the_seed_and_the_level(self) -> None:
         import sys
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import chain_hash
-        self.assertNotEqual(chain_hash.wasm_head_hash(), chain_hash.chain_hash())
+        self.assertNotEqual(chain_hash.wasm_head_hash(), chain_hash.source_tree_hash())
         self.assertNotEqual(chain_hash.wasm_head_hash("O0"), chain_hash.wasm_head_hash("O2"))
 
     def test_stop_after_usage(self) -> None:

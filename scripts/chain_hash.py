@@ -1,14 +1,14 @@
-"""The cache key of HEAD's charmc in the bootstrap chain (decisions D-1374, D-2481).
+"""The cache key of HEAD's charmc built from the wasm seed (decisions D-1951, D-2481).
 
     python3 -I scripts/chain_hash.py [LEVEL|--tree]
 
 Prints 16 hex digits: sha256 over every source file of charmc/ and std/
 (path and contents, uncommitted changes included), the level (default
-HEAD_LEVEL) and bootstrap/chain.txt + tools/llvm_config.py (`wasm_head_hash`:
-the wasm seed's manifest too; `--tree` / `source_tree_hash`: charmc/ and std/
-sources alone).  scripts/bootstrap_chain.sh stores HEAD's charmc in
-build/chain/head/<this>/charmc; tests/charmc/wasm_build.py stores the wasm
-route's HEAD charmc in ~/.cache/charmi-chain/wasm-head/<wasm_head_hash>/charmc.
+HEAD_LEVEL), the wasm seed's manifest and tools/llvm_config.py
+(`wasm_head_hash`; `--tree` / `source_tree_hash`: charmc/ and std/ sources
+alone).  tests/charmc/wasm_build.py stores HEAD's charmc in
+~/.cache/charmi-chain/wasm-head/<wasm_head_hash>/charmc (the directory keeps
+its historical name).
 Standard library only.
 """
 
@@ -21,7 +21,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXTS = (".charmi", ".toml", ".txt", ".json")
-# The level of the HEAD charmc the chain builds by default, which the tests, the tools and the bootstrap's
+# The level of the HEAD charmc built by default, which the tests, the tools and the bootstrap's
 # comparison use (D-1872: -O2 runs the corpus, the language server and the self-check several times faster).
 HEAD_LEVEL = "O2"
 
@@ -85,22 +85,12 @@ def _tree_hash(level: str, root: str, *recipes: str) -> str:
     return h.hexdigest()[:16]
 
 
-def chain_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
-    return _tree_hash(
-        level,
-        root,
-        os.path.join("bootstrap", "chain.txt"),
-        os.path.join("tools", "llvm_config.py"),
-    )
-
-
 def wasm_head_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
     """The key of HEAD's charmc on the wasm route (tests/charmc/wasm_build.py, D-1951): the sources and level as
-    above, the chain, the seed's manifest, and tools/llvm_config.py (so linker flag updates get a fresh key)."""
+    above, the seed's manifest, and tools/llvm_config.py (so linker flag updates get a fresh key)."""
     return _tree_hash(
         level,
         root,
-        os.path.join("bootstrap", "chain.txt"),
         os.path.join("bootstrap", "charmc.wasm.txt"),
         os.path.join("tools", "llvm_config.py"),
     )
@@ -114,4 +104,4 @@ if __name__ == "__main__":
         else:
             print(source_tree_hash())
     else:
-        print(chain_hash(arg))
+        print(wasm_head_hash(arg))

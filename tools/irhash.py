@@ -49,7 +49,7 @@ TARGET_SENSITIVE = (
     "charmc/src/sema/signatures.charmi", "charmc/src/sema/intrinsics.charmi", "charmc/src/sema/reflect_body.charmi",
 )
 # Cross global salt excludes `std/**` (per-target `--emit-deps` closure hashes `std` per program instead, D-2484).
-SALT_GLOBS = TARGET_SENSITIVE + ("tools/**", "tests/*.py", "tests/unit/test_cross.py", "ci.sh", "bootstrap/chain.txt")
+SALT_GLOBS = TARGET_SENSITIVE + ("tools/**", "tests/*.py", "tests/unit/test_cross.py", "ci.sh")
 # Static stage runs `charmc test std --static`, so `std/**` stays in `STATIC_SALT_GLOBS`.
 STATIC_SALT_GLOBS = SALT_GLOBS + (
     "std/**", "tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_openssl.py",

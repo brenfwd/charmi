@@ -1,8 +1,7 @@
 """The compiler the test drivers run (decisions D-1374, D-1951): `$CHARMC` when ci.sh exported it, else HEAD's charmc
 as the wasm route builds it (`uv run python tests/charmc/wasm_build.py`: the checked-in wasm seed's stage 1, then
-HEAD; cached host-wide by the hash of charmc/, std/, the level and the seed's manifest), or, with
-CHARMI_HEAD_ROUTE=chain (the default on macOS), as the Python-rooted chain builds it (`uv run python
-tests/charmc/build.py`, the audit path)."""
+HEAD; cached host-wide by the hash of charmc/, std/, the level and the seed's manifest).  The wasm seed is the only
+seed (docs/bootstrap.md)."""
 
 from __future__ import annotations
 
@@ -16,21 +15,6 @@ def _chain_hash():  # scripts/chain_hash.py, which is not a package
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import chain_hash  # noqa: E402
     return chain_hash
-
-
-def route() -> str:
-    """`wasm` (the default on Linux and macOS; D-1951, D-2482) or `chain` (when `CHARMI_HEAD_ROUTE=chain`,
-    the Python-rooted audit path)."""
-    r = os.environ.get("CHARMI_HEAD_ROUTE", "")
-    if r in ("wasm", "chain"):
-        return r
-    return "wasm"
-
-
-def chain_binary() -> str:
-    """HEAD's charmc as scripts/bootstrap_chain.sh builds it (tests/charmc/build.py)."""
-    ch = _chain_hash()
-    return os.path.join(ROOT, "build", "chain", "head", ch.chain_hash(ch.HEAD_LEVEL), "charmc")
 
 
 def wasm_head_dir() -> str:
@@ -50,7 +34,7 @@ def wasm_binary() -> str:
 
 def build_command() -> str:
     """The command that builds charmc_binary()."""
-    return "uv run python tests/charmc/" + ("wasm_build.py" if route() == "wasm" else "build.py")
+    return "uv run python tests/charmc/wasm_build.py"
 
 
 def wasm_local_binary() -> str:
@@ -65,7 +49,7 @@ def charmc_binary() -> str:
     b = os.environ.get("CHARMC", "")
     if b:
         return b
-    return wasm_local_binary() if route() == "wasm" else chain_binary()
+    return wasm_local_binary()
 
 
 def command() -> list[str]:

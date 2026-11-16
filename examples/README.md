@@ -15,7 +15,7 @@ charmi build examples/13_views.charmi -O2 -g        # optimized, with DWARF debu
 charmi fmt --check examples                         # the canonical layout (docs/style.md)
 ```
 
-`charmi` (the same program as `charmc`, D-2018) is HEAD's compiler, built through the bootstrap chain by `scripts/bootstrap_chain.sh`, which also links `build/bin/charmi` to it: `export PATH=$PWD/build/bin:$PATH` once (docs/bootstrap.md; `examples/check.py` finds the binary by itself, or set `$CHARMC`).  The chain starts at the deleted Python seed, the tag `charmi0-seed-1`.
+`charmi` (the same program as `charmc`, D-2018) is HEAD's compiler, built from the wasm seed by `uv run python tests/charmc/wasm_build.py`, which also links `build/bin/charmi` to it: `export PATH=$PWD/build/bin:$PATH` once (docs/bootstrap.md; `examples/check.py` finds the binary by itself, or set `$CHARMC`).
 
 `check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With `zig` on PATH it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (IR and link only, against stub C libraries; phase 6h). `01_hello` and `44_fibers` are also built `--static` (LLVM-libc, phase 7d; checked to be static-PIE, phase 7f) and run when the cache `uv run python tools/llvm_libc_build.py` fills exists (`check.py` says so when it does not). An example with `test` blocks is also run with `charmi test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
 
