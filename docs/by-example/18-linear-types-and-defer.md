@@ -80,6 +80,10 @@ second call failed: true
   old value first, `buf.deinit()` then `buf = List(u8).init(a)`; the `defer` then releases the new value. Consuming
   a value on one branch only is an error too (`L003`): the `defer` adds no hidden flag, so hand it off on every
   branch or on none (when the one branch only releases it by hand, delete that release: the `defer` does it).
+- A linear iterator that has `close(self: Self)` (or else `deinit(self: Self)`), such as a channel's `Receiver`, is
+  consumed by `for v in rx { total += v }`: the loop closes it at every exit (its end, `break`, `return`, `?`), so
+  there is nothing to release after it.  Using `rx` after the loop is `L002`; to keep it, iterate `&mut rx` and close
+  it yourself.
 - `errdefer` runs only when the function returns an error. Use it for work that must be undone only on failure
   (rolling back a partial write), not for releasing.
 - `defer { .. }` with a block may mention only plain (non-linear) values, for logging and the like.

@@ -1014,6 +1014,35 @@ fn try_not_fallible(ck: &mut Checker, try_kw: Span, what: []u8) Abort!void {
     error(ck, "T001", msg, try_kw, label, help)
 }
 
+/// The method a `for` over the linear iterator `base` by value calls at every
+/// exit: `close(self: Self) void`, else `deinit(self: Self) void`; None when
+/// it has neither (decisions for-linear-consume).
+const Closer = enum {
+    Close,
+    Deinit,
+
+    fn method(self: Self) []u8 {
+        match self {
+            .Close => "close",
+            .Deinit => "deinit",
+        }
+    }
+}
+
+fn closer_method(ck: &mut Checker, base: TypeId) Abort!?Closer {
+    if is_closer(ck, base, "close")? { return Ok(Some(.Close)) }
+    if is_closer(ck, base, "deinit")? { return Ok(Some(.Deinit)) }
+    Ok(None)
+}
+
+fn is_closer(ck: &mut Checker, base: TypeId, name: []u8) Abort!bool {
+    let sym = assoc_fn(ck, base, name) ?? return Ok(false)
+    if not signatures.ensure_declared(ck, sym, None)? or not fn_has_hfn(ck, sym) {
+        return Ok(false)
+    }
+    Ok(fn_self_is_value(ck, sym) and fn_param_count(ck, sym) == 1 and fn_ret(ck, sym) == void_t(ck))
+}
+
 fn proto_help(ck: &mut Checker) Abort!Text {
     let mk = vectors.buf_mark(ck)
     state.say(
@@ -1108,16 +1137,33 @@ pub fn check_for_protocol(
         _ => false,
     }
     let is_ref = ref_pointee(ck, ty).is_some()
+    // A linear iterator by value is consumed by the loop, which calls its
+    // `close` (or `deinit`) at every exit (decisions for-linear-consume).
+    var closer: ?Closer = None
     if is_iter and not is_ref and vectors.is_linear(ck, ty) {
-        let mk = vectors.buf_mark(ck)
-        state.say(ck, "cannot iterate over the linear iterator `")?
-        state.say_ty(ck, ty)?
-        state.say(ck, "` by value")?
-        let msg = vectors.buf_take_from(ck, mk)
-        let label = txt(ck, "a linear iterator would be dropped by the loop")?
-        let help = txt(ck, "iterate `&mut it` and consume it afterwards (decisions D-244)")?
-        error(ck, "T001", msg, hsp, label, help)?
-        return Ok(Some(failed_for(ck, bc, e, f)?))
+        closer = closer_method(ck, base)?
+        if closer.is_none() {
+            let mk = vectors.buf_mark(ck)
+            state.say(ck, "cannot iterate over the linear iterator `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "` by value: ")?
+            if assoc_fn(ck, base, "close").is_some() or assoc_fn(ck, base, "deinit").is_some() {
+                state.say(
+                    ck,
+                    "its `close` / `deinit` does not take just `self: Self` and return `void`",
+                )?
+            } else {
+                state.say(ck, "it has no `close(self: Self) void` or `deinit(self: Self) void`")?
+            }
+            let msg = vectors.buf_take_from(ck, mk)
+            let label = txt(ck, "a linear iterator would be dropped by the loop")?
+            let help = txt(
+                ck,
+                "iterate `&mut it` and consume it after the loop, or give the type a `close(self: Self) void` so `for x in it` closes it at every exit (decisions for-linear-consume)",
+            )?
+            error(ck, "T001", msg, hsp, label, help)?
+            return Ok(Some(failed_for(ck, bc, e, f)?))
+        }
     }
     if is_ref and hir.is_place(&ck.hir, &ck.ts, h) {
         // A `&mut it` place is reborrowed for the loop, so it stays usable
@@ -1233,6 +1279,16 @@ pub fn check_for_protocol(
     arms.deinit()
     r?
     set_for_hidden(ck, node, hidden)
+    if closer is Some(name) {
+        // `defer hidden.close()` in the hidden scope: lowering runs it at
+        // every exit of the loop, as it runs a written `defer`.
+        let call = mk_ast_hidden_call(ck, FOR_HIDDEN, name.method(), hsp)?
+        let close_call = matching.check_expr(ck, bc, call, None)?
+        let vt = void_t(ck)
+        let close_block = trycoalesce.mk_block(ck, bc, vt, hsp, None, Some(close_call), hsp)?
+        let st = stmts.mk_defer(ck, hsp, close_block)?
+        set_for_close(ck, node, st)
+    }
     bc.v.scope = saved_scope
     Ok(Some(node))
 }
@@ -2282,6 +2338,7 @@ pub fn mk_for(
         var_ty: var_ty,
         hidden: None,
         step: None,
+        close: None,
     }
     ck.hir.add_expr(t, sp, hir.HExprKind.For(f))
 }
@@ -2298,6 +2355,13 @@ pub fn set_for_pattern(ck: &mut Checker, f: HId, pat: HPatId, index_pat: ?HPatId
 pub fn set_for_step(ck: &mut Checker, f: HId, step: HId) void {
     if ck.hir.expr_mut(f) is Some(x) and &mut x.kind is hir.HExprKind.For(n) {
         n.step = Some(step)
+    }
+}
+
+/// The `defer` that closes a consumed linear iterator (decisions for-linear-consume).
+pub fn set_for_close(ck: &mut Checker, f: HId, st: HStmtId) void {
+    if ck.hir.expr_mut(f) is Some(x) and &mut x.kind is hir.HExprKind.For(n) {
+        n.close = Some(st)
     }
 }
 
