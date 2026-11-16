@@ -25,7 +25,6 @@ done > "$tmp/awslc_all.h"
     --allow '.*/include/openssl/.*\.h' --link crypto --pub
 uv run python tools/awslc_noescape.py tools/awslc_noescape.txt "$tmp/raw.charmi"
 cat tools/awslc_doc.txt "$tmp/raw.charmi" > "$out"
-uv run python tools/awslc_stack_hints.py "$out"
-uv run python tools/awslc_noescape.py "$out"
+uv run python tools/awslc_stack_hints.py tools/awslc_stack_hints.txt "$out"
 "$charmc" fmt "$out"
 rm -rf "$tmp"
