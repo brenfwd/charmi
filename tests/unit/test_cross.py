@@ -975,7 +975,7 @@ class InteractionTests(unittest.TestCase):
 # Programs that are about one architecture on purpose.
 CROSS_SKIP = {"simd_abi.charmi": "keeps AVX2 closures made at compile time: x86-64 only (D-329)"}
 # A program importing std.crypto (or any of its modules but these pure-Charmi ones) links aws-lc, which the cross
-# links have no build of for their targets (the aarch64 Linux static std tests use the LLVM-libc one).
+# links have no build of for their targets until the lane awslc-m4a (the aarch64 Linux static std tests use the LLVM-libc one).
 CRYPTO_IMPORT = re.compile(r"^import std\.crypto(?:\.(\w+))?", re.M)
 PURE_CRYPTO_MODULES = {"ct", "random", "secret"}
 
