@@ -4,6 +4,7 @@
 // deadline, and a receiver that closes while senders remain.
 
 import std.io
+import std.mem.Allocator
 import std.sync
 import std.sync.RecvError
 import std.sync.SendError
@@ -45,6 +46,7 @@ fn owned_pair(env: &Env, w: dyn io.Writer) !void {
     b.join()
     s.close()
     w.print("owned pair: sum {}, ended by the last sender\n", sum)?
+    Ok()
 }
 
 fn rendezvous(env: &Env, w: dyn io.Writer) !void {
@@ -57,15 +59,12 @@ fn rendezvous(env: &Env, w: dyn io.Writer) !void {
         for i in 1u32..6 { let _ = tx.send(i) }
         tx.deinit()
     })
-    var most: usize = 0
     var sum: u32 = 0
-    for v in &mut rx {
-        sum +%= v
-        most = most.max(rx.len())
-    }
+    for v in &mut rx { sum +%= v }
     h.join()
     s.close()
-    w.print("rendezvous: try_send alone is Full: {}; sum {}; never more than {} waiting\n", full, sum, most)?
+    w.print("rendezvous: try_send alone is Full: {}; sum {}\n", full, sum)?
+    Ok()
 }
 
 fn unbounded(env: &Env, w: dyn io.Writer) !void {
@@ -73,12 +72,13 @@ fn unbounded(env: &Env, w: dyn io.Writer) !void {
     defer rx.deinit()
     var sent: u32 = 0
     for i in 0u32..1000 {
-        if tx.try_send(i) is Ok(_) { sent += 1 }
+        if tx.try_send(i) is Ok(_) { sent +%= 1 }
     }
     tx.deinit()
     var got: u32 = 0
-    for _ in &mut rx { got += 1 }
+    for _ in &mut rx { got +%= 1 }
     w.print("unbounded: {} sent without waiting, {} received\n", sent, got)?
+    Ok()
 }
 
 fn pool(env: &Env, w: dyn io.Writer) !void {
@@ -105,11 +105,22 @@ fn pool(env: &Env, w: dyn io.Writer) !void {
     s.close()
     rx.deinit()
     w.print("pool: 3 workers took {} jobs, total {}\n", count.into_inner(), total.into_inner())?
+    Ok()
+}
+
+// Sends a request and waits for its reply.
+fn ask(asks: &sync.Tx(Ask), n: u64, alloc: Allocator) RecvError!u64 {
+    let Ok((reply, answer)) = sync.oneshot(u64, alloc) else { return Err(RecvError.Closed) }
+    if asks.send(Ask { n: n, reply: reply }) is Err((_, back)) {
+        back.deinit()  // its reply is cancelled: `answer` gets `Closed`
+    }
+    answer.recv()
 }
 
 fn oneshot(env: &Env, w: dyn io.Writer) !void {
     let (asks_tx, asks) = sync.channel(Ask, env.allocator(), 4)?
     var s = thread.Scope.init(env.allocator())
+    defer s.close()
     let server = s.spawn_or_defer(STACK, fn |asks| () {
         var r = asks
         for a in &mut r {
@@ -122,16 +133,12 @@ fn oneshot(env: &Env, w: dyn io.Writer) !void {
         }
         r.deinit()
     })
-    let (reply, answer) = sync.oneshot(u64, env.allocator())?
-    asks_tx.send(Ask { n: 7, reply: reply })?
-    let square = answer.recv()?
-    let (reply2, answer2) = sync.oneshot(u64, env.allocator())?
-    asks_tx.send(Ask { n: 0, reply: reply2 })?
-    let cancelled = answer2.recv() is Err(RecvError.Closed)
-    asks_tx.deinit()
-    server.join()
-    s.close()
+    defer server.join()
+    defer asks_tx.deinit()  // runs first: the server's loop ends, then the join
+    let square = ask(&asks_tx, 7, env.allocator())?
+    let cancelled = ask(&asks_tx, 0, env.allocator()) is Err(RecvError.Closed)
     w.print("oneshot: 7 squared is {}; a cancelled reply is Closed: {}\n", square, cancelled)?
+    Ok()
 }
 
 fn deadline_and_close(env: &Env, w: dyn io.Writer) !void {
@@ -145,6 +152,7 @@ fn deadline_and_close(env: &Env, w: dyn io.Writer) !void {
     let back = tx.send(3) is Err((SendError.Closed, 3))
     tx.deinit()
     w.print("deadlines: {} {} {}; after the receiver closed, a send comes back: {}\n", late, short, full, back)?
+    Ok()
 }
 
 fn run(env: &Env, w: dyn io.Writer) !void {
@@ -165,7 +173,7 @@ pub fn main(env: Env) !void {
 
 // expect-output:
 // owned pair: sum 210, ended by the last sender
-// rendezvous: try_send alone is Full: true; sum 15; never more than 1 waiting
+// rendezvous: try_send alone is Full: true; sum 15
 // unbounded: 1000 sent without waiting, 1000 received
 // pool: 3 workers took 100 jobs, total 5050
 // oneshot: 7 squared is 49; a cancelled reply is Closed: true

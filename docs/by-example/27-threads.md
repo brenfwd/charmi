@@ -68,5 +68,24 @@ $ charmi run 27-threads.charmi
 - Data crossing threads must be `Send`/`Sync`; the compiler checks the captures.
 - `thread.spawn(alloc, stack_size, closure)` starts a thread that cannot borrow; it returns its result
   through `join`.
+- Channels pass values between threads and fibers alike. `sync.channel(T, alloc, cap)` gives a linear sender and
+  receiver; each sender is given up with `deinit()`, and the last one ends the receiver's `for` loop, so a
+  forgotten sender is a compile error, not a hang (`tests/run/channel_kinds.charmi` has every kind):
+
+  ```charmi
+  let (tx, var rx) = sync.channel(u32, alloc, 16)?   // also sync.rendezvous(T, alloc), sync.unbounded(T, alloc)
+  defer rx.deinit()
+  let mine = tx.clone()                              // one sender per producer
+  let h = scope.spawn_or_defer(STACK, fn |mine| () {
+      for i in 1u32..11 { let _ = mine.send(i) }     // a failed send hands the value back
+      mine.deinit()
+  })
+  tx.deinit()
+  for v in &mut rx { total += v }                    // ends when the last sender is gone
+  h.join()
+  ```
+
+  `rx.consumer()` shares one receiver among a pool of workers; `sync.oneshot(T, alloc)` is a reply sent exactly
+  once (its sender is linear); `recv_until(instant)` and `send_until(x, instant)` wait up to a deadline.
 
 Previous: [Benchmarks](26-benchmarks.md) | [Index](README.md) | Next: [Fibers](28-fibers.md)
