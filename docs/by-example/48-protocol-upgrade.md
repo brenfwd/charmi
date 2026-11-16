@@ -45,7 +45,7 @@ pub fn main(env: Env) !void {
     text.upgrade_to(Binary, &mut bin)?
     out.println("old stack holds {} bytes to send", text.output().len)?
 
-    while bin.next()? is Some(f) { out.println("binary frame: {}", f)? }
+    for try f in &mut bin { out.println("binary frame: {}", f)? }
     bin.write_frame("xy")?
     out.println("to send: {} bytes", bin.output().len)?  // `OK\r\n`, then the frame `\x02xy`
     Ok()
