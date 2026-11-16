@@ -411,11 +411,24 @@ def land(worktree: str, steps, tests: list[str]) -> tuple[str, str]:
         log(f"PASS spot checks at {short(worktree)} (on the new master)")
 
 
+def unmerged(worktree: str, train: list[Entry]) -> list[str]:
+    """The train's lanes whose branch is not in origin/integ: a fix that resolved some conflicts but not all, or that
+    rebuilt integ without a lane.  Landing then would record those lanes as landed without their work."""
+    return [e.lane for e in train if git(worktree, "merge-base", "--is-ancestor", e.ref, "HEAD").returncode != 0]
+
+
 def run_train(worktree: str, train: list[Entry], steps) -> None:
-    """Take the train on origin/integ through its stages, waiting for a fixer after each red one, until it lands."""
+    """Take the train on origin/integ through its stages, waiting for a fixer after each red one, until it lands.
+    Every pass first checks that integ holds every lane of the train: no stage runs, and nothing lands, without one."""
     started = time.time()
     tests = spot_tests(worktree, train)
     while True:
+        missing = unmerged(worktree, train)
+        if missing:
+            log(f"CONFLICT {' '.join(missing)}: not merged into origin/{INTEG} (a fixer merges "
+                f"{' '.join('origin/' + lane for lane in missing)} into origin/{INTEG} and pushes)")
+            await_fix(worktree, steps)
+            continue
         stage, out = run_stages(worktree, steps, tests)
         if not stage:
             stage, out = land(worktree, steps, tests)
