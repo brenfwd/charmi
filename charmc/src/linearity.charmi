@@ -958,6 +958,9 @@ const DeferName = struct {
     range: Span,
     /// The exit this copy of the `defer` runs at.
     exit: Span,
+    /// Whether the deferred call has a value (it is discarded): a hand-written copy of it may be a block's value,
+    /// so W010 leaves it alone.
+    valued: bool,
 }
 
 /// The label of each folded exit on the first L001 (`lsp.actions` reads it).
@@ -966,9 +969,21 @@ pub const FOLDED_EXIT_LABEL: []u8 = "also still live here"
 /// The primary label of an L001 moved to the earliest of the exits where the value is still live (D-2710).
 const FIRST_EXIT_LABEL: []u8 = "still live here, the first of its exits"
 
+/// One copy of an `errdefer` / `defer <call>` (`id`) and whether it runs.  The copies of one `defer` share `kw`.
 const ErrRun = struct {
     id: u32,
     runs: bool,
+    /// The `defer` keyword of a `defer <call>` copy (`None`: an `errdefer`, or a replayed check).
+    kw: ?Span,
+    /// Where the value of a disarmed copy was handed off (`None`: the copy runs, or it is an L012 mix).
+    handoff: ?Span,
+    /// The value handed off at `handoff`.
+    handed: Named,
+}
+
+/// A copy that runs, as a replayed check records it (no W011 data: a function with a warning is not cached).
+fn ran_copy(id: u32) ErrRun {
+    ErrRun { id: id, runs: true, kw: None, handoff: None, handed: Named { ti: 0, node: 0 } }
 }
 
 /// One function's check.  It holds no reference (charmc/CONVENTIONS.md):
@@ -997,6 +1012,8 @@ pub const Checker = linear struct {
     /// through the end of its call (the L004 help, D-1620).
     defer_ranges: List(Span),
     defer_names: List(DeferName),
+    /// The hand-written releases reported as W010 (their start).
+    dead_releases: List(Span),
     topic_spans: List(Span),
     /// The `comptime for` errors reported already (D-161).
     unrolled_seen: List(diagnostics.IterKey),
@@ -1020,6 +1037,7 @@ pub const Checker = linear struct {
             copy_every: List(bool).init(alloc),
             defer_ranges: List(Span).init(alloc),
             defer_names: List(DeferName).init(alloc),
+            dead_releases: List(Span).init(alloc),
             topic_spans: List(Span).init(alloc),
             unrolled_seen: List(diagnostics.IterKey).init(alloc),
         }
@@ -1044,6 +1062,7 @@ pub const Checker = linear struct {
             copy_every,
             defer_ranges,
             defer_names,
+            dead_releases,
             topic_spans,
             unrolled_seen,
         } = self
@@ -1059,6 +1078,7 @@ pub const Checker = linear struct {
         copy_every.deinit()
         defer_ranges.deinit()
         defer_names.deinit()
+        dead_releases.deinit()
         topic_spans.deinit()
         unrolled_seen.deinit()
     }
@@ -1276,7 +1296,17 @@ fn push_delete_hand_release(
     ds.push("` here (decisions D-1620)")
 }
 
-/// Builds the tracked locals and the `errdefer` / pipeline tables.
+/// Whether the blocks from `region` to `after` (a `defer`'s copy) discard the deferred call's value.
+fn region_discards(c: &Cir, f: &cir.Function, region: cir.BlockId, after: cir.BlockId) bool {
+    for m in cir.blocks_between(region, after) {
+        let rb = c.block(f, m) ?? continue
+        for x in c.inst_list(rb) {
+            if x is Inst.Discard(d) and d.errdefer_ { return true }
+        }
+    }
+    false
+}
+
 /// Whether the blocks from `region` to `after` (a `defer`'s copy) move `local` into a call or an assignment.
 fn region_moves_local(
     c: &Cir,
@@ -1308,6 +1338,7 @@ fn region_moves_local(
     false
 }
 
+/// Builds the tracked locals and the `errdefer` / pipeline tables.
 pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
     let f = c.func(k.fid)?
     for _ in cir.block_ids(f) {
@@ -1343,10 +1374,11 @@ pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
                         }
                     }
                     k.defer_ranges.push(r)?
+                    let valued = region_discards(c, f, region, after)
                     for pl in c.place_list(e.places) {
                         // only a `defer` that hands the value on releases it; one that borrows it does not
                         if region_moves_local(c, f, region, after, pl.local) {
-                            k.defer_names.push(DeferName { local: pl.local, range: r, exit: x })?
+                            k.defer_names.push(DeferName { local: pl.local, range: r, exit: x, valued: valued })?
                         }
                     }
                 }
@@ -2686,19 +2718,278 @@ fn errdefer_begin_in(
         }
     }
     if k.report {
+        var copy = ErrRun {
+            id: inst.id,
+            runs: runs,
+            kw: if inst.every_exit { inst.span } else { None },
+            handoff: None,
+            handed: Named { ti: 0, node: 0 },
+        }
+        if inst.every_exit and not runs and not conflict and not any_live and dead_names.get(0) is Some(d) {
+            copy.handoff = sts.at(s, k.tr(d.ti)?.first +% d.node)
+            copy.handed = *d
+            warn_dead_releases(k, ds, sts, s, inst, dead_names.as_slice())?
+        }
         var found = false
         var j: usize = 0
         while j < k.errdefer_runs.len() {
             if k.errdefer_runs.get_mut(j) is Some(e) and e.id == inst.id {
-                e.runs = runs
+                *e = copy
                 found = true
             }
             j = j +% 1
         }
-        if not found { k.errdefer_runs.push(ErrRun { id: inst.id, runs: runs })? }
+        if not found { k.errdefer_runs.push(copy)? }
     }
     if not runs { sts.set_skip(s, inst.id as i64) }
     Ok()
+}
+
+/// Whether `sp` was written by the user, not made by a macro (W010 and W011 leave macro-made code alone).
+fn written(sp: Span) bool { sp.expansion == diagnostics.NONE }
+
+/// W010 (decisions D-3363): at a disarmed copy of a `defer <call>`, a value it names was released by a hand-written
+/// copy of the same call, and nothing but other such releases and a plain tail (`Ok()`, `Ok(x)`, `x`, a `return` of
+/// one) comes between that release and this exit.  The `defer` would have released it here: the explicit call is
+/// dead.  A release followed by other code (a reassignment, a long-running section) is left alone.
+fn warn_dead_releases(
+    k: &mut Checker,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    inst: &cir.ErrDeferBegin,
+    dead: []Named,
+) Abort!void {
+    let kw = inst.span ?? return Ok()
+    let exit = inst.exit_span ?? return Ok()
+    if not written(kw) { return Ok() }
+    for d in dead {
+        let tr = k.tr(d.ti)?
+        if d.node != 0 { continue }
+        let mv = sts.at(s, tr.first) ?? continue
+        if not written(mv) or has_span(k.dead_releases.as_slice(), mv) { continue }
+        let dn = defer_of_copy(k, tr.local.id, kw) ?? continue
+        if dn.valued { continue }
+        let call = deferred_call_text(ds, dn.range)? ?? continue
+        if not is_deferred_call_at(ds, Some(mv), Some(call))? { continue }
+        if not only_exit_follows(k, ds, mv.start +% call.len, exit)? { continue }
+        k.dead_releases.push(mv)?
+        var at = mv
+        at.end = mv.start +% call.len
+        if ds.has_warning_at("W010", at) { continue }
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push_text(call)?
+        ds.push("` is dead: the `defer` releases ")?
+        name_of(k, ds, &tr, 0)?
+        ds.push(" at this exit anyway")?
+        let msg = ds.since(m)
+        let id = ds.open_warning("W010", msg, Some(at), ds.text("a hand-written copy of the deferred call")?)?
+        ds.add_secondary(id, defer_kw_span(dn.range), ds.text("this `defer` already releases it")?)?
+        let mh = ds.mark()
+        ds.push("the `defer` already releases ")?
+        name_of(k, ds, &tr, 0)?
+        ds.push(" at every exit: delete this call (decisions D-3363)")?
+        ds.set_help(id, ds.since(mh))
+        ds.close(id)?
+    }
+    Ok()
+}
+
+/// The `defer <call>` naming `local` whose copies share the keyword `kw`.
+fn defer_of_copy(k: &Checker, local: cir.LocalId, kw: Span) ?DeferName {
+    for d in k.defer_names.as_slice() {
+        if d.local == local and d.range.file == kw.file and d.range.start == kw.start { return Some(d) }
+    }
+    None
+}
+
+/// Whether, from byte `from` (the end of a hand-written release) to the exit `exit`, the source holds only blanks,
+/// comments, hand-written copies of deferred calls and a plain tail: nothing that runs between the release and the
+/// exit.  The exit is a `return` (its own text is part of the tail) or a block's `}`; at an error exit of a `?` the
+/// code after it runs on success, so the release is not dead.
+fn only_exit_follows(k: &Checker, ds: &mut Diagnostics, from: u32, exit: Span) Abort!bool {
+    let exit_t = span_text_of(ds, Some(exit))?
+    let exit_text = ds.get_text(exit_t)
+    var gap = exit
+    gap.start = from
+    if mem.starts_with(u8, exit_text, "return") {
+        gap.end = exit.end
+    } else if mem.starts_with(u8, exit_text, "}") {
+        gap.end = exit.start
+    } else {
+        return Ok(false)
+    }
+    if gap.end < gap.start { return Ok(false) }
+    var calls = List(Text).init(k.alloc)
+    defer calls.deinit()
+    deferred_calls(k, ds, &mut calls)?
+    let gap_text = span_text_of(ds, Some(gap))?
+    Ok(plain_tail(ds.get_text(gap_text), ds, calls.as_slice()))
+}
+
+/// The call of each `defer <call>` here, on one line.
+fn deferred_calls(k: &Checker, ds: &mut Diagnostics, out: &mut List(Text)) Abort!void {
+    for d in k.defer_names.as_slice() {
+        if deferred_call_text(ds, d.range)? is Some(t) { out.push(t)? }
+    }
+    Ok()
+}
+
+/// W010's tail: `src` is blanks, `;`, comments and the calls `calls`, then optionally `return`, then nothing, `()`,
+/// a name, or `Ok` / `Err` / `Some` of nothing or a name.
+fn plain_tail(src: []u8, ds: &Diagnostics, calls: []Text) bool {
+    var i = skip_blank(src, 0)
+    var more = true
+    while more {
+        more = false
+        for t in calls {
+            let want = ds.get_text(t)
+            if word_at(src, i, want) {
+                i = skip_blank(src, i +% want.len)
+                more = true
+            }
+        }
+    }
+    if word_at(src, i, "return") { i = skip_blank(src, i +% 6) }
+    let name_end = skip_name(src, i)
+    let head = src.slice(i, name_end) ?? return false
+    i = skip_blank(src, name_end)
+    if src.get(i) is Some(b) and *b == 40 {
+        // `(`: `()`, or a wrapper's payload
+        if head.len > 0 and not (mem.eql(u8, head, "Ok") or mem.eql(u8, head, "Err") or mem.eql(u8, head, "Some")) {
+            return false
+        }
+        i = skip_blank(src, skip_name(src, skip_blank(src, i +% 1)))
+        if src.get(i) is Some(c) and *c == 41 { i = skip_blank(src, i +% 1) } else { return false }
+    }
+    i >= src.len
+}
+
+/// Whether `src` holds `want` at `i`, not followed by a name byte.
+fn word_at(src: []u8, i: usize, want: []u8) bool {
+    let got = src.slice(i, i +% want.len) ?? return false
+    mem.eql(u8, got, want) and not is_name_byte(*(src.get(i +% want.len) ?? &0))
+}
+
+/// The first byte at or after `i` that is not a blank, `;` or part of a `//` comment.
+fn skip_blank(src: []u8, from: usize) usize {
+    var i = from
+    while src.get(i) is Some(b) {
+        if *b == 32 or *b == 9 or *b == 10 or *b == 13 or *b == 59 {
+            i = i +% 1
+        } else if *b == 47 and *(src.get(i +% 1) ?? &0) == 47 {
+            while src.get(i) is Some(c) and *c != 10 { i = i +% 1 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// The end of the name (letters, digits, `_`) starting at `i` (`i` when there is none).
+fn skip_name(src: []u8, from: usize) usize {
+    var i = from
+    while src.get(i) is Some(b) and is_name_byte(*b) { i = i +% 1 }
+    i
+}
+
+fn is_name_byte(b: u8) bool {
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
+/// W011 (decisions D-3363): every copy of a `defer <call>` was disarmed because its value was handed off before each
+/// exit, so the `defer` never runs.  Not when one of the hand-offs is a W010 release (deleting that is the fix).
+fn warn_dead_defers(k: &mut Checker, ds: &mut Diagnostics) Abort!void {
+    let runs = k.errdefer_runs.as_slice()
+    var i: usize = 0
+    while i < runs.len {
+        let e = runs[i]
+        i = i +% 1
+        let kw = e.kw ?? continue
+        if e.handoff.is_none() or not written(kw) or copy_of(runs[0..i -% 1], kw) or not all_handed_off(k, runs, kw) {
+            continue
+        }
+        let first = first_handoff(runs, kw) ?? continue
+        if ds.has_warning_at("W011", defer_kw_span(kw)) { continue }
+        let tr = k.tr(e.handed.ti)?
+        let m = ds.mark()
+        ds.push("this `defer` never runs: ")?
+        name_of(k, ds, &tr, e.handed.node)?
+        ds.push(" is handed off before every exit")?
+        let msg = ds.since(m)
+        let id = ds.open_warning("W011", msg, Some(defer_kw_span(kw)), ds.text("disarmed at every exit")?)?
+        var seen = List(Span).init(k.alloc)
+        let r = label_handoffs(ds, id, runs, kw, &mut seen)
+        seen.deinit()
+        r?
+        let mh = ds.mark()
+        name_of(k, ds, &tr, e.handed.node)?
+        ds.push(" is handed off")?
+        push_on_line(ds, first)?
+        ds.push(" before every exit, so the `defer` has nothing left to release: delete it (decisions D-3363)")?
+        ds.set_help(id, ds.since(mh))
+        ds.close(id)?
+    }
+    Ok()
+}
+
+/// A "handed off here" label at each distinct hand-off of the copies of the `defer` at `kw`.
+fn label_handoffs(ds: &mut Diagnostics, id: u32, runs: []ErrRun, kw: Span, seen: &mut List(Span)) Abort!void {
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) and o.handoff is Some(h) {
+            if has_span(seen.as_slice(), h) { continue }
+            seen.push(h)?
+            ds.add_secondary(id, h, ds.text("handed off here")?)?
+        }
+    }
+    Ok()
+}
+
+/// Whether one of `runs` is a copy of the `defer` at `kw`.
+fn copy_of(runs: []ErrRun, kw: Span) bool {
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) { return true }
+    }
+    false
+}
+
+/// The earliest hand-off (in the source) of the copies of the `defer` at `kw`.
+fn first_handoff(runs: []ErrRun, kw: Span) ?Span {
+    var best: ?Span = None
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) and o.handoff is Some(h) {
+            if best is Some(b) and b.start <= h.start { continue }
+            best = Some(h)
+        }
+    }
+    best
+}
+
+/// Whether every copy of the `defer` at `kw` is disarmed by a hand-off that is not a W010 release.
+fn all_handed_off(k: &Checker, runs: []ErrRun, kw: Span) bool {
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) {
+            if o.runs { return false }
+            let h = o.handoff ?? return false
+            if has_span(k.dead_releases.as_slice(), h) { return false }
+        }
+    }
+    true
+}
+
+fn has_span(xs: []Span, sp: Span) bool {
+    for x in xs {
+        if x.same(&sp) { return true }
+    }
+    false
+}
+
+/// " on line N" (the line of `sp`).
+fn push_on_line(ds: &mut Diagnostics, sp: Span) Abort!void {
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    ds.push(" on line ")?
+    ds.push_u64(line as u64)
 }
 
 fn push_names(k: &Checker, ds: &mut Diagnostics, xs: []Named) Abort!void {
@@ -3922,6 +4213,7 @@ fn check_with(
 ) Abort!void {
     setup(k, c, ts)?
     run(k, c, ts, ds)?
+    warn_dead_defers(k, ds)?
     finish_errdefers(c, k.fid, k.errdefer_runs.as_slice())?
     for e in k.errdefer_runs.as_slice() {
         if e.runs { ran.push(e.id)? }
@@ -4006,7 +4298,7 @@ fn check_or_replay(
 /// `finish_errdefers` with the markers `ran` lists as running (a replayed
 /// check: the markers not listed are disarmed, as `runs_of` reads them).
 fn replay_errdefers(c: &mut Cir, fid: cir.FnId, ran: []u32, runs: &mut List(ErrRun)) Abort!void {
-    for id in ran { runs.push(ErrRun { id: id, runs: true })? }
+    for id in ran { runs.push(ran_copy(id))? }
     finish_errdefers(c, fid, runs.as_slice())
 }
 
