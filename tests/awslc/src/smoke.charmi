@@ -1,14 +1,16 @@
 // Known-answer tests of the raw std.awslc bindings: SHA-256, HMAC, HKDF, AES-GCM and
-// ChaCha20-Poly1305 (EVP AEAD), X25519, Ed25519 and RAND_bytes.
+// ChaCha20-Poly1305 (EVP AEAD), X25519, Ed25519, RAND_bytes, and a TLS 1.3 handshake (libssl).
 import std.awslc
 import std.testing
 
 const Buf = [256]u8
 
-/// The program `charmc build` links (the tests/unit/test_awslc.py DT_NEEDED check): it calls into libcrypto.
-pub fn main() void {
+/// The program `charmc build` links (the tests/unit/test_awslc.py DT_NEEDED check): it calls into
+/// libcrypto and libssl (a TLS 1.3 handshake in memory); exit status 0 when it succeeds.
+pub fn main() i32 {
     var b: Buf = [0u8] ** 256
     unsafe { awslc.RAND_bytes(@bit_cast(*mut u8, &mut b as *mut Buf), 16) }
+    tls13_handshake()
 }
 
 fn hexval(c: u8) u8 {
@@ -215,4 +217,127 @@ test "RAND_bytes fills the buffer with fresh bytes" {
     testing.expect_eq(1, unsafe { awslc.RAND_bytes(wp(&mut b), 32) })?
     testing.expect(a.slice(0, 32) != b.slice(0, 32))?
     testing.expect(a.slice(0, 32) != zero.slice(0, 32))?
+}
+
+/// A NUL-terminated literal as a C `char *`.
+fn cstr(s: []u8) *i8 {
+    unsafe { @bit_cast(*i8, s.ptr) }
+}
+
+/// A self-signed P-256 certificate for `CN=localhost`, valid for an hour, signed by `key`.
+fn self_signed_cert(key: *mut awslc.EVP_PKEY) ?*mut awslc.X509 {
+    let cert = unsafe { awslc.X509_new() } ?? return null
+    let serial = unsafe { awslc.X509_get_serialNumber(cert) } ?? return null
+    let not_before = unsafe { awslc.X509_getm_notBefore(cert) } ?? return null
+    let not_after = unsafe { awslc.X509_getm_notAfter(cert) } ?? return null
+    let name = unsafe { awslc.X509_get_subject_name(cert as *awslc.X509) } ?? return null
+    let host = "localhost\x00"
+    var ok = unsafe { awslc.X509_set_version(cert, 2) } == 1
+    ok = ok and unsafe { awslc.ASN1_INTEGER_set(serial, 1) } == 1
+    ok = ok and unsafe { awslc.X509_gmtime_adj(not_before, -60) }.is_some()
+    ok = ok and unsafe { awslc.X509_gmtime_adj(not_after, 3600) }.is_some()
+    ok = ok and unsafe { awslc.X509_set_pubkey(cert, key) } == 1
+    ok = ok and unsafe {
+        awslc.X509_NAME_add_entry_by_txt(name, cstr("CN\x00"), awslc.MBSTRING_ASC, host.ptr, -1, -1, 0)
+    } == 1
+    ok = ok and unsafe { awslc.X509_set_issuer_name(cert, name) } == 1
+    let sha256 = unsafe { awslc.EVP_sha256() } ?? return null
+    ok = ok and unsafe { awslc.X509_sign(cert, key, sha256) } > 0
+    if not ok {
+        unsafe { awslc.X509_free(cert) }
+        return null
+    }
+    cert
+}
+
+/// A TLS 1.3-only context: the server's holds `cert` and `key`, the client's trusts `cert` and
+/// verifies the peer.
+fn tls13_context(cert: *mut awslc.X509, key: *mut awslc.EVP_PKEY, server: bool) ?*mut awslc.SSL_CTX {
+    let method = unsafe { awslc.TLS_method() } ?? return null
+    let ctx = unsafe { awslc.SSL_CTX_new(method) } ?? return null
+    var ok = unsafe { awslc.SSL_CTX_set_min_proto_version(ctx, awslc.TLS1_3_VERSION) } == 1
+    if server {
+        ok = ok and unsafe { awslc.SSL_CTX_use_certificate(ctx, cert) } == 1
+        ok = ok and unsafe { awslc.SSL_CTX_use_PrivateKey(ctx, key) } == 1
+    } else {
+        unsafe { awslc.SSL_CTX_set_verify(ctx, awslc.SSL_VERIFY_PEER, None) }
+        let store = unsafe { awslc.SSL_CTX_get_cert_store(ctx as *awslc.SSL_CTX) } ?? return null
+        ok = ok and unsafe { awslc.X509_STORE_add_cert(store, cert) } == 1
+    }
+    if not ok {
+        unsafe { awslc.SSL_CTX_free(ctx) }
+        return null
+    }
+    ctx
+}
+
+/// Steps both sides of the handshake until both finish; whether they did without an error other
+/// than "wants to read" (the other side has not written yet).
+fn drive_handshake(client: *mut awslc.SSL, server: *mut awslc.SSL) bool {
+    var round = 0
+    while round < 16 {
+        let c = unsafe { awslc.SSL_do_handshake(client) }
+        let s = unsafe { awslc.SSL_do_handshake(server) }
+        if c == 1 and s == 1 { return true }
+        if c != 1 and unsafe { awslc.SSL_get_error(client as *awslc.SSL, c) } != awslc.SSL_ERROR_WANT_READ { return false }
+        if s != 1 and unsafe { awslc.SSL_get_error(server as *awslc.SSL, s) } != awslc.SSL_ERROR_WANT_READ { return false }
+        round += 1
+    }
+    false
+}
+
+/// A client and a server over a memory BIO pair: the handshake, then "ping" from the client to the
+/// server.  0 when the connection is TLS 1.3, the client verified the server's certificate and the
+/// bytes arrived; otherwise the number of the step that failed.
+fn tls13_handshake() i32 {
+    let ec = unsafe { awslc.EC_KEY_new_by_curve_name(awslc.NID_X9_62_prime256v1) } ?? return 1
+    if unsafe { awslc.EC_KEY_generate_key(ec) } != 1 { return 2 }
+    let key = unsafe { awslc.EVP_PKEY_new() } ?? return 3
+    if unsafe { awslc.EVP_PKEY_assign_EC_KEY(key, ec) } != 1 { return 4 }
+    let cert = self_signed_cert(key) ?? return 5
+    let server_ctx = tls13_context(cert, key, true) ?? return 6
+    let client_ctx = tls13_context(cert, key, false) ?? return 7
+    let client = unsafe { awslc.SSL_new(client_ctx) } ?? return 8
+    let server = unsafe { awslc.SSL_new(server_ctx) } ?? return 9
+    var client_end: ?*mut awslc.BIO = null
+    var server_end: ?*mut awslc.BIO = null
+    if unsafe { awslc.BIO_new_bio_pair(&mut client_end as *mut ?*mut awslc.BIO, 0, &mut server_end as *mut ?*mut awslc.BIO, 0) } != 1 {
+        return 10
+    }
+    let cb = client_end ?? return 10
+    let sb = server_end ?? return 10
+    // Each SSL owns its end (one reference serves as both its read and its write BIO).
+    unsafe { awslc.SSL_set_bio(client, cb, cb) }
+    unsafe { awslc.SSL_set_bio(server, sb, sb) }
+    unsafe { awslc.SSL_set_connect_state(client) }
+    unsafe { awslc.SSL_set_accept_state(server) }
+    var step = 0
+    if not drive_handshake(client, server) {
+        step = 11
+    } else if unsafe { awslc.SSL_version(client as *awslc.SSL) } != awslc.TLS1_3_VERSION {
+        step = 12
+    } else if unsafe { awslc.SSL_get_verify_result(client as *awslc.SSL) } != awslc.X509_V_OK {
+        step = 13
+    } else {
+        let msg = "ping"
+        var got: Buf = [0u8] ** 256
+        if unsafe { awslc.SSL_write(client, msg.ptr, 4) } != 4 {
+            step = 14
+        } else if unsafe { awslc.SSL_read(server, wp(&mut got), 256) } != 4 or got.slice(0, 4) != msg.slice(0, 4) {
+            step = 15
+        }
+    }
+    unsafe {
+        awslc.SSL_free(client)
+        awslc.SSL_free(server)
+        awslc.SSL_CTX_free(client_ctx)
+        awslc.SSL_CTX_free(server_ctx)
+        awslc.X509_free(cert)
+        awslc.EVP_PKEY_free(key)
+    }
+    step
+}
+
+test "TLS 1.3 handshake between a client and a server over a memory BIO pair" {
+    testing.expect_eq(0, tls13_handshake())?
 }

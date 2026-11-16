@@ -3,9 +3,9 @@
 * Always run: the pin (version, sha256, URL), the recipe hash and the entry name.
 * With an aws-lc entry (``$CHARMI_AWSLC_ENTRY``, else the newest ``build/awslc/awslc-*-x86_64-*``
   with COMPLETE; skipped without one, ``./x run -- uv run python tools/awslc_build.py`` makes it)
-  and an LLVM-libc entry: the package tests/awslc (known-answer tests of the raw bindings) is
-  built ``--static`` against it and run, and its test binary has no DT_NEEDED entry, so no
-  dynamic libcrypto or libssl.
+  and an LLVM-libc entry: the package tests/awslc (known-answer tests of the raw bindings and a
+  TLS 1.3 handshake through libssl) is built ``--static`` against it and run; its binary, which
+  runs the handshake, has no DT_NEEDED entry and no INTERP, so no dynamic libcrypto or libssl.
 * std/awslc.charmi is current: tools/gen_std_awslc.sh into a temporary file equals it
   (``CHARMI_AWSLC_REGEN=1``, with the source tree of the build cache).
 """
@@ -69,6 +69,7 @@ class PinTests(unittest.TestCase):
     def test_the_options_are_static_libcrypto_without_go_or_tests(self):
         opts = dict(awslc_build.OPTIONS)
         self.assertEqual(opts["BUILD_SHARED_LIBS"], "OFF")
+        self.assertEqual(opts["BUILD_LIBSSL"], "ON")
         self.assertEqual(opts["BUILD_TESTING"], "OFF")
         self.assertEqual(opts["DISABLE_GO"], "ON")
 
@@ -76,7 +77,13 @@ class PinTests(unittest.TestCase):
         a = awslc_build.recipe_hash("x86_64", "aaaaaaaaaaaa", "clang 21")
         self.assertNotEqual(a, awslc_build.recipe_hash("x86_64", "bbbbbbbbbbbb", "clang 21"))
         self.assertNotEqual(a, awslc_build.recipe_hash("aarch64", "aaaaaaaaaaaa", "clang 21"))
+        self.assertIn(awslc_build.llvm_libc_build.LLVM_COMMIT, awslc_build.recipe_text("x86_64", "a", "clang 21"))
         self.assertTrue(awslc_build.entry_name("x86_64", a).startswith("awslc-" + awslc_build.AWSLC_VERSION + "-x86_64-"))
+
+    def test_libssl_needs_no_cxx_runtime(self):
+        self.assertIn("-fno-exceptions", awslc_build.CXX_ONLY_FLAGS)
+        self.assertIn("-fno-rtti", awslc_build.CXX_ONLY_FLAGS)
+        self.assertEqual(dict(awslc_build.LIBCXX_OPTIONS)["RUNTIMES_USE_LIBC"], "llvm-libc")
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only")
@@ -100,6 +107,8 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(tests.returncode, 0, tests.stdout + tests.stderr)
             self.assertIn("0 failed", tests.stdout)
             self.assertNotIn(" 0 passed", tests.stdout)
+            ran = run([exe])
+            self.assertEqual(ran.returncode, 0, "the TLS 1.3 handshake failed at step " + str(ran.returncode))
             dyn = run(["readelf", "-d", exe]).stdout
             self.assertNotIn("(NEEDED)", dyn)
             self.assertNotRegex(dyn, r"lib(crypto|ssl)")
