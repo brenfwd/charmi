@@ -318,6 +318,8 @@ too (`String.init(alloc)`; `String.new` is the old name, D-1774).
 * **`deinit` frees memory** and cannot fail.  **`close` ends an OS resource or a flushing stream**: `IoError!void`
   where the OS can report something the caller may act on (`File`, `Dir`, `BufWriter`, child pipes), `void` where
   it cannot (`Receiver`, sockets, `Scheduler`).  So `Receiver.close` is `void` on purpose.
+* **Disposing an optional linear handle:** a `?Poller` cannot be dropped outside std.event (its field is private), so
+  `Poller.close_opt(p: ?Poller)` closes the `Some` and accepts `None`, on every target.
 * **`write_all(&mut self, bytes)`** on every writer, as `write`; `io.Stdout` / `io.Stderr` take `&self` so that
   `let out = env.stdout()` works.
 * **`Map.get(&k) ?&V` lends; `StaticMap.get(k) ?V` copies**: a `StaticMap` holds comptime data, nothing to borrow.
