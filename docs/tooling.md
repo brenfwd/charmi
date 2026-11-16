@@ -41,8 +41,8 @@ A rule (`std.syntax.Rule`) is:
 | `on` | the matcher (`std.syntax.Match`, below) |
 | `action` | `.Lint` (a warning), `.Forbid` (an error: `charmc fmt` exits 1, with or without `--check`), `.Rewrite` (the match is replaced) |
 | `message`, `help` | what the finding says, and how to fix it (`help` is optional) |
-| `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver, `$$` a `$`; a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
-| `args` | optional: match a call only with this many arguments |
+| `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver (a field read's base for `.Field`), `$$` a `$`; a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
+| `args` | optional: match a call only with this many arguments (with `.Call`, `.Method`, `.MethodOn`, or an `.All` holding one) |
 | `skip_tests` | optional: match nothing inside `test` blocks |
 
 The matchers (`on:`); a path is written in full, a type in full or by its last segment (`"Option"`, `"List"`):
@@ -57,16 +57,18 @@ The matchers (`on:`); a path is written in full, a type in full or by its last s
 | `.StructLit("Point")` | a struct literal of the type |
 | `.Field("len")` | a field read by name (`p.len`; not a method call, not a module path) |
 | `.MatchOn("Shape")` | a `match` whose arms name the type's variants (`Shape.Circle`; `Some`/`None` for `Option`, `Ok`/`Err` for `Result`) or whose scrutinee is declared of the type |
-| `.For(.Index)` | a `for` loop: `.Index` (`for i in 0..xs.len`), `.Range` (`a..b`), `.Each` (`for x in xs`), `.Any` |
+| `.For(.Index)` | a `for` loop: `.Index` (`for i in 0..xs.len`, from 0), `.Range` (`a..b`), `.Each` (`for x in xs`), `.Any` |
 | `.Attr("inline")` | a declaration (function, constant, test, field, parameter, variant) with that `@` attribute |
 | `.Fn("main")` | a function declaration with the name |
-| `.InTest` | anything inside a `test` block |
+| `.InTest` | anything inside a `test` block (to narrow another matcher) |
 | `.All(&[..])`, `.Any(&[..])` | code every one / one of the matchers matches |
-| `.Not(&m)`, `.Inside(&m)` | code `m` does not match; code inside something `m` matches |
+| `.Not(&m)`, `.Inside(&m)` | code `m` does not match; code inside something `m` matches (to narrow another matcher) |
 
-For example `on: .All(&[.MethodOn("Option", "unwrap"), .Not(&.InTest), .Inside(&.Fn("main"))])`.  Put a
-narrow matcher first in `.All`: the rest are tried only where it matches.  A finding is reported at the method's
-name for `.Method`, `.MethodOn`, `.Field` (and an `.All` that starts with one), elsewhere at the code's start.
+For example `on: .All(&[.MethodOn("Option", "unwrap"), .Not(&.InTest), .Inside(&.Fn("main"))])`.  `.Not`,
+`.Inside` and `.InTest` only narrow: a rule whose matcher has no matcher of the code (`on: .Not(&.InTest)`) would
+match every node, and is an error.  Put a narrow matcher first in `.All`: the rest are tried only where it
+matches.  A finding is reported at the method's name for `.Method`, `.MethodOn`, `.Field` (and an `.All` holding
+one, an `.Any` of only them), elsewhere at the code's start.
 
 The rules are read as constant data, not run: every field is a literal (a string, an integer, a bool, an enum
 shorthand) written in the `Rule { ... }` itself, so a plugin cannot do I/O and its result depends only on the
@@ -78,8 +80,10 @@ Matching works on one file at a time, without running the type checker: `.Call` 
 (`import std.heap as h` then `h.page()`, or `import std.heap.page` then `page()`) and its local bindings (a
 parameter `heap` makes `heap.page()` a method call), and a name that is not imported matches only when written in
 full.  `.Method` does not know types: it skips calls on an imported module but matches any receiver; use
-`.MethodOn` to name the receiver's type, which counts only types the file declares (so it can miss, never match
-the wrong type).  `.Literal` matches every literal of its kind, in tests too (add `skip_tests: true` or
+`.MethodOn` to name the receiver's type, which counts only types the file declares, so it can miss: in
+`let a = make()` the type of `a` is not written, and `a.unwrap()` is not matched.  Where a miss matters, use
+`.Method("unwrap")` (every receiver) and silence the exceptions.  A binding counts from the end of its `let`
+inside its block, so `let x = x.unwrap()` and a block's own `x` do not confuse it.  `.Literal` matches every literal of its kind, in tests too (add `skip_tests: true` or
 `.Not(&.InTest)`).
 
 ### Using plugins
@@ -100,7 +104,9 @@ replacement for a rewrite), sorted by position; rewrites are applied and then fo
 A rewrite whose result does not parse is an error naming the rule and leaves the file alone.  When two rewrites
 overlap (`f(f(1))`), the outer one is applied and the inner one is reported "run again".  A file with
 `// fmt: ignore-file` is left to itself by the plugins too.  Mistakes in `[fmt]` name their line,
-`charmi.toml:7: error: ...`, and a misspelt rule name gets a "did you mean".
+`charmi.toml:7: error: ...`, and a misspelt rule name gets a "did you mean".  `[fmt.rules]` also takes clippy's
+`"warn"` (`"lint"`) and `"deny"` (`"forbid"`).  While writing a plugin, `charmc fmt --rule FILE --check` shows its
+findings alone, without the formatter's diffs.
 
 ### Plugins from dependencies
 
@@ -120,11 +126,12 @@ package).  NAME is a `[dependencies]` key (or package name), found the way `char
 dependency, or a git or registry dependency from `charmi.lock` and the package cache (`charmi fetch` first; no
 network).  `[fmt.rules]` overrides a dependency's rules like the package's own.
 
-Silence a finding with a `// fmt-allow: NAME` comment (several: `NAME, NAME`; a string holding the text does not
-count) at the end of its line, alone on the line
-above it, or alone on the line above anything holding it that starts a line (an item, a method, a statement).
-A name in `// fmt-allow:` that no plugin defines is a warning, so a misspelling does not silently silence
-nothing.
+Silence a finding with a `// fmt-allow: NAME` comment at the end of its line, alone on the line above it, or alone
+on the line above anything holding it that starts a line (an item, a method, a statement).  The comment is
+`// fmt-allow: NAME, NAME reason`: names separated by commas, and the list ends at the first name not followed by a
+comma, so a reason may follow (`// fmt-allow: unwrap checked above`).  A string holding the text does not count.
+A name in `// fmt-allow:` that no plugin defines is a warning (`warning[fmt-allow]`), so a misspelling does not
+silently silence nothing; `--rule FILE` does not warn, since the package's other plugins are not loaded then.
 
 ### One-shot rules
 
