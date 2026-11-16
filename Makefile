@@ -3,7 +3,8 @@
 #   make            build the compiler (wasm route; cached)
 #   make doctor     check required & optional tools, lld/wasmtime, memory slice, disk
 #   make vscode     build the VS Code extension (.vsix; needs bun + wasi-sdk)
-#   make install    link `charmi` and `charmc` into $(PREFIX)/bin
+#   make install    build the vendored libraries (LLVM-libc, aws-lc, SQLite) and link `charmi`/`charmc` into $(PREFIX)/bin
+#   make vendored   fetch and build the vendored libraries for this host (cached; `vendored-all`: every target)
 #   make hello      create and run a hello-world project in scratch/hello
 
 export PATH := $(HOME)/.local/bin:$(HOME)/.bun/bin:$(HOME)/.cargo/bin:$(PATH)
@@ -44,7 +45,7 @@ else
   BUILD_SCRIPT := tests/charmc/wasm_build.py
 endif
 
-.PHONY: all help doctor deps compiler wasi-sdk vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
+.PHONY: all help doctor deps vendored vendored-all compiler wasi-sdk vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
 
 all: compiler ## Build the compiler (run `make vscode` for the VS Code extension)
 
@@ -64,6 +65,18 @@ compiler: deps ## Bootstrap charmc from the checked-in seed (cached; ~4 min cold
 	./x run -- uv run python $(BUILD_SCRIPT)
 	@$(BIN)/charmi --version
 
+# The vendored C libraries charmc links (third_party/deps.toml; tools/vendored.py): LLVM-libc for static Linux
+# builds, aws-lc for std.awslc, SQLite for std.sqlite3.  Cached under ~/.cache/charmi/deps and ~/.cache/charmc;
+# a target already built is a no-op.  TARGETS: `host` (default), `all`, or a list such as
+# "x86_64-linux aarch64-linux wasm32-wasi".
+TARGETS ?= host
+
+vendored: deps ## Fetch and build LLVM-libc, aws-lc and SQLite (TARGETS=host|all|"x86_64-linux wasm32-wasi ..."; cached)
+	./x run -- uv run --group libcbuild python tools/vendored.py --targets "$(TARGETS)"
+
+vendored-all: ## The vendored libraries for every target this host can build (Linux: both Linux arches + wasm32)
+	@$(MAKE) --no-print-directory vendored TARGETS=all
+
 wasi-sdk: ## Install the WASI SDK the extension's bundled server links with (~190 MB, once)
 	@if [ -n "$$CHARMI_WASI_SDK" ] || [ -x $(HOME)/.cache/charmc/wasi-sdk/bin/clang ]; then \
 		echo "wasi-sdk: present"; else uv run python tools/wasi_sdk.py; fi
@@ -72,7 +85,7 @@ vscode: wasi-sdk ## Build the VS Code extension (.vsix); needs bun
 	@command -v bun >/dev/null || { echo "missing: bun (https://bun.sh)"; exit 1; }
 	cd $(VSCODE_DIR) && bun install && bun run package
 
-install: install-compiler ## Install charmi/charmc on PATH (run `make install-vscode` for the VS Code extension)
+install: vendored install-compiler ## Build the vendored libraries, install charmi/charmc on PATH (run `make install-vscode` for the VS Code extension)
 
 install-compiler: compiler ## Link charmi/charmc into $(PREFIX)/bin (std is found through the checkout)
 	@$(MAKE) --no-print-directory link-compiler

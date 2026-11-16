@@ -94,10 +94,20 @@ def compile_flags(target: str, libc_dir: str, resource_dir: str) -> list[str]:
              "-isystem" + os.path.join(libc_dir, "include")] + list(C_FLAGS))
 
 
-def build(target: str, cache: str, libc_dir: str) -> str:
+def recipe_of(target: str, libc_dir: str) -> tuple[str, str, str]:
+    """(the clang, the libc recipe, the recipe hash) of ``target``'s entry."""
     clang = ob.find_clang()
     lrecipe = "system" if target == HOST else ob.libc_recipe(libc_dir)
-    rhash = recipe_hash(target, lrecipe, ob.clang_version_line(clang))
+    return clang, lrecipe, recipe_hash(target, lrecipe, ob.clang_version_line(clang))
+
+
+def entry_path(target: str, cache: str, libc_dir: str) -> str:
+    """The entry ``build`` makes or reuses for ``target`` (tools/vendored.py checks it without building)."""
+    return os.path.join(cache, entry_name(target, recipe_of(target, libc_dir)[2]))
+
+
+def build(target: str, cache: str, libc_dir: str) -> str:
+    clang, lrecipe, rhash = recipe_of(target, libc_dir)
     entry = os.path.join(cache, entry_name(target, rhash))
     os.makedirs(cache, exist_ok=True)
     if os.path.isfile(os.path.join(entry, "COMPLETE")):

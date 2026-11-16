@@ -71,8 +71,6 @@ _PIN = deps.manifest()["aws-lc"]
 AWSLC_VERSION = _PIN["version"]
 TARBALL_URL = _PIN["url"]
 TARBALL_SHA256 = _PIN["sha256"]
-# The target of an entry built with the system compiler and C library, for programs linked dynamically.
-HOST = "host"
 TRIPLE = ob.TRIPLE
 PROCESSOR = {"x86_64": "x86_64", "aarch64": "aarch64"}
 # The target of an entry built with the system compiler and C library, for programs linked dynamically
@@ -250,13 +248,23 @@ def wasm32_sdk() -> str:
     return sdk
 
 
+def recipe_of(arch: str, libc_dir: str) -> tuple[str, str, str]:
+    """(the clang, the libc recipe, the recipe hash) of ``arch``'s entry."""
+    clang = os.path.join(wasm32_sdk(), "bin", "clang") if arch == WASM32 else ob.find_clang()
+    lrecipe = {HOST: "system", WASM32: wasi_sdk.TAG}.get(arch) or ob.libc_recipe(libc_dir)
+    return clang, lrecipe, recipe_hash(arch, lrecipe, ob.clang_version_line(clang))
+
+
+def entry_path(arch: str, cache: str, libc_dir: str) -> str:
+    """The entry ``build`` makes or reuses for ``arch`` (tools/vendored.py checks it without building)."""
+    return os.path.join(cache, entry_name(arch, recipe_of(arch, libc_dir)[2]))
+
+
 def build(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str) -> str:
     why = "" if arch in (HOST, WASM32) else staticlink.check_dir(libc_dir, arch)
     if why != "":
         die("no usable LLVM-libc for " + arch + ": " + why)
-    clang = os.path.join(wasm32_sdk(), "bin", "clang") if arch == WASM32 else ob.find_clang()
-    lrecipe = {HOST: "system", WASM32: wasi_sdk.TAG}.get(arch) or ob.libc_recipe(libc_dir)
-    rhash = recipe_hash(arch, lrecipe, ob.clang_version_line(clang))
+    clang, lrecipe, rhash = recipe_of(arch, libc_dir)
     entry = os.path.join(cache, entry_name(arch, rhash))
     os.makedirs(cache, exist_ok=True)
     if os.path.isfile(os.path.join(entry, "COMPLETE")):
