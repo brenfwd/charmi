@@ -217,6 +217,11 @@ if [ "$a" -ne 0 ] && [ "$tag" = full ]; then
             # shellcheck disable=SC2086
             $SCOPE timeout 1800 ./ci.sh --only=performance > "$L/g-perf1.log" 2>&1
         else
+            # A budget failure is checked on a quiet machine (CLAUDE.md): wait up to 10 min for the 1-min load to
+            # drop below 6, as master-ci does.  A retry at load 11 failed std.json parse (43 MB/s of 50) on load
+            # alone (8c22beb8d, 2026-11-16).
+            w=0; while [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 600 ]; do sleep 30; w=$((w+30)); done
+            echo "PERF RETRY 1 runs at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s"
             # shellcheck disable=SC2086
             ( flock 7; $SCOPE timeout 1200 uv run python tests/run_tests.py --perf ) 7>"$HOME/.cache/charmi-tmp/perf.lock" > "$L/g-perf1.log" 2>&1
         fi
