@@ -61,21 +61,6 @@ def parse_jobs(text: str) -> int:
     return int(text)
 
 
-def lock_entry(entry: str) -> int:
-    """Takes the exclusive lock ``<cache>/.<entry name>.lock`` (waiting for
-    another build of the same entry to finish) and returns its descriptor;
-    the lock ends with the process.  Two builds of one entry would share
-    ``<entry>.build``."""
-    path = os.path.join(os.path.dirname(entry), "." + os.path.basename(entry) + ".lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        log("waiting for another build of " + os.path.basename(entry) + " (" + path + ")")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
-
-
 # -- the recipe ----------------------------------------------------------------
 
 def libc_recipe(libc_dir: str) -> str:
