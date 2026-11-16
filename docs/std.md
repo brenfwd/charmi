@@ -898,6 +898,16 @@ pub import std.crypto.pem
 pub import std.crypto.x509
 
 // family: tls (slices T1, T2)
+pub import std.crypto.tls
+
+// TLS 1.3 by default (1.2 is `min_version(Version.Tls12)`), no 0-RTT, host name always checked.
+// The sans-io core: a Session over memory BIOs; configs are immutable and cheap to clone.
+let ccfg = tls.ClientConfig.default(alloc)?                       // system roots, SNI, host check
+let scfg = tls.ServerConfig.from_pem(alloc, cert_pem, key_pem)?   // a server in one line
+let mut client = ccfg.session("example.com")?                     // feed / take_output / read / write
+// Enterprise options are builder calls: .roots(r) .identity(id) .alpn(&["h2"]) .min_version(..)
+// .client_auth(ClientAuth.Require(roots)) .identity_for("host", id) .peer_verifier(hook)
+// Turning verification off is spelled out: ClientConfig.builder(alloc).insecure().skip_verify().build()?
 
 ```
 import std.crypto.aes
