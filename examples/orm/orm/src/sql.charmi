@@ -1,0 +1,517 @@
+// orm.sql: a typed database from plain Charmi structs, whose queries are
+// SQL checked against the schema at compile time (examples/orm/README.md).
+//
+//     const User = struct {
+//         @sql.primary_key id: i64,
+//         @sql.unique email: []u8,
+//         name: []u8,
+//         @sql.index age: i32,
+//         nickname: ?[]u8,
+//     }
+//     const Db = sql.Database(struct { users: User })
+//
+//     var db = Db.open(alloc, ":memory:")?
+//     db.create_tables()?
+//     db.insert(&User { id: 1, email: "ada@example.com", name: "Ada", age: 36, nickname: None })?
+//     let rows = db.query { SELECT name, age FROM users WHERE age > $min ORDER BY age }?
+//     for r in rows.as_slice() { out.println("{} {}", r.name, r.age)? }   // `r.name` is a String
+//
+// The schema is one struct whose fields are the tables (`users: User`); each
+// row struct's fields are the columns, `?T` nullable.  `query` is a method
+// macro: its SQL is parsed, checked and rendered at compile time
+// (translate.charmi) into a prepared statement with typed binds and a typed
+// row decoder; a wrong name or comparison is a compile error at the SQL
+// token.  `$name` / `$(expr)` bind Charmi values, never text, so there is no
+// injection to get wrong.
+
+import std.collections.List
+import std.mem.Allocator
+import std.meta
+import std.meta.annotation
+import std.meta.text
+import std.str.String
+import sqlite
+import translate as tr
+import translate.Kind
+import translate.Schema
+
+pub const Conn = sqlite.Conn
+pub const Stmt = sqlite.Stmt
+pub const DbError = sqlite.DbError
+pub const Constraint = sqlite.Constraint
+
+/// The column is the table's primary key.
+@annotation
+pub const primary_key = struct { pub name: ?[]u8 }
+
+/// No two rows have the same value in the column.
+@annotation
+pub const unique = struct { pub name: ?[]u8 }
+
+/// The column has an index (for lookups and ORDER BY).
+@annotation
+pub const index = struct { pub name: ?[]u8 }
+
+// ---------------------------------------------------------------------------
+// The schema, read from the structs
+
+fn is_option(comptime T: type) bool { T.kind_of == .Enum and T.name.len > 0 and T.name[0] == b'?' }
+
+/// `?T`'s `T`; `T` itself otherwise.
+pub fn Base(comptime T: type) type {
+    comptime if is_option(T) { T.variants[0].payload } else { T }
+}
+
+fn kind_of(comptime T: type) ?Kind {
+    comptime {
+        let B = Base(T)
+        if B.kind_of == .Int { Some(Kind.Int) } else if B == bool { Some(Kind.Bool) } else if B == f64 {
+            Some(Kind.Real)
+        } else if B == []u8 { Some(Kind.Text) } else { None }
+    }
+}
+
+/// The schema `S` (a struct of tables) as the translator sees it.
+pub fn describe(comptime S: type) Schema {
+    comptime {
+        var s = Schema {
+            tables: [tr.Table { name: "", first: 0, count: 0 }] ** tr.MAX_TABLES,
+            ntables: 0,
+            columns: [tr.Column {
+                name: "",
+                kind: Kind.Any,
+                nullable: false,
+                table: 0,
+                field: 0,
+                primary: false,
+                unique: false,
+                indexed: false,
+            }] ** tr.MAX_COLUMNS,
+            ncolumns: 0,
+        }
+        if S.private_fields > 0 {
+            @compile_error_at(S, "the database's tables must be `pub` fields: `struct { pub users: User }`")
+        }
+        for (t, tf) in S.fields.enumerate() {
+            if tf.ty.kind_of != .Struct { @compile_error_at(tf, "a table is a struct of columns") }
+            if tf.ty.private_fields > 0 {
+                @compile_error_at(tf.ty, "a table's columns must be `pub` fields, so the database can read and write them")
+            }
+            s.tables[t] = tr.Table { name: tf.name, first: s.ncolumns, count: tf.ty.fields.len }
+            s.ntables += 1
+            for (c, f) in tf.ty.fields.enumerate() {
+                let kind = kind_of(f.ty) ?? @compile_error_at(f, text.concat(
+                    "a column is an integer, `bool`, `f64` or `[]u8` (or `?` of one), not `",
+                    text.concat(text.name(f.ty), "`"),
+                ))
+                s.columns[s.ncolumns] = tr.Column {
+                    name: f.name,
+                    kind: kind,
+                    nullable: is_option(f.ty),
+                    table: t,
+                    field: c,
+                    primary: annotation.of_field(tf.ty, f.name, primary_key).is_some(),
+                    unique: annotation.of_field(tf.ty, f.name, unique).is_some(),
+                    indexed: annotation.of_field(tf.ty, f.name, index).is_some(),
+                }
+                s.ncolumns += 1
+            }
+        }
+        s
+    }
+}
+
+/// The Charmi type of a column: `S.fields[t].ty.fields[c].ty`.
+pub fn Field(comptime S: type, comptime t: usize, comptime c: usize) type { S.fields[t].ty.fields[c].ty }
+
+/// The type a query returns for a column: text is an owned `String`.
+pub fn Owned(comptime T: type) type {
+    comptime if is_option(T) { ?Owned(T.variants[0].payload) } else if T == []u8 { String } else { T }
+}
+
+fn sql_type(comptime k: Kind) []u8 {
+    match k {
+        .Int | .Bool => "INTEGER",
+        .Real => "REAL",
+        _ => "TEXT",
+    }
+}
+
+/// `CREATE TABLE` and `CREATE INDEX` for every table, NUL-terminated.
+pub fn create_sql(comptime s: Schema) []u8 {
+    comptime {
+        var out: []u8 = ""
+        var t: usize = 0
+        while t < s.ntables {
+            let tb = s.tables[t]
+            out = text.concat(out, text.concat("CREATE TABLE IF NOT EXISTS ", text.concat(tr.quoted(tb.name), " (")))
+            var indexes: []u8 = ""
+            var c = tb.first
+            while c < tb.first + tb.count {
+                let col = s.columns[c]
+                if c > tb.first { out = text.concat(out, ", ") }
+                out = text.concat(out, text.concat(tr.quoted(col.name), text.concat(" ", sql_type(col.kind))))
+                if col.primary { out = text.concat(out, " PRIMARY KEY") }
+                if not col.nullable { out = text.concat(out, " NOT NULL") }
+                if col.unique { out = text.concat(out, " UNIQUE") }
+                if col.indexed {
+                    let name = tr.quoted(text.concat(tb.name, text.concat("_", col.name)))
+                    let on = text.concat(tr.quoted(tb.name), text.concat(" (", text.concat(tr.quoted(col.name), ");")))
+                    indexes = text.concat(indexes, text.concat("CREATE INDEX IF NOT EXISTS ", text.concat(name,
+                        text.concat(" ON ", on))))
+                }
+                c += 1
+            }
+            out = text.concat(out, text.concat(");", indexes))
+            t += 1
+        }
+        text.concat(out, "\0")
+    }
+}
+
+/// The index of the table whose rows are `T`.
+fn table_of(comptime S: type, comptime T: type) usize {
+    comptime {
+        var found: ?usize = None
+        for (t, tf) in S.fields.enumerate() {
+            if tf.ty == T { found = Some(t) }
+        }
+        found ?? @compile_error_at(@caller_span(), text.concat(text.concat("`", text.name(T)),
+            "` is not a table of this database"))
+    }
+}
+
+/// `INSERT INTO "t" ("a", ..) VALUES (?1, ..)`, NUL-terminated.
+fn insert_sql(comptime s: Schema, comptime t: usize) []u8 {
+    comptime {
+        let tb = s.tables[t]
+        var names: []u8 = ""
+        var marks: []u8 = ""
+        var c = tb.first
+        while c < tb.first + tb.count {
+            let sep = if c > tb.first { ", " } else { "" }
+            names = text.concat(names, text.concat(sep, tr.quoted(s.columns[c].name)))
+            marks = text.concat(marks, text.concat(sep, text.fmt("?{}", c - tb.first + 1)))
+            c += 1
+        }
+        text.concat(text.concat("INSERT INTO ", tr.quoted(tb.name)), text.concat(text.concat(" (", names),
+            text.concat(") VALUES (", text.concat(marks, ")\0"))))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values in and out of statements
+
+/// Binds `v` to parameter `i` (from 1): integers, `bool`, `f64`, `[]u8`, `?` of one.
+pub fn bind(comptime T: type, st: &mut Stmt, i: i32, v: T) DbError!void {
+    comptime if is_option(T) {
+        match v {
+            Some(x) => bind(T.variants[0].payload, st, i, x),
+            None => st.bind_null(i),
+        }
+    } else if T == []u8 {
+        st.bind_text(i, v)
+    } else if T == bool {
+        st.bind_int(i, if v { 1 } else { 0 })
+    } else if T == f64 {
+        st.bind_real(i, v)
+    } else if T.kind_of == .Int {
+        st.bind_int(i, i64.try_from(v) ?? return Err(DbError.Mismatch))
+    } else {
+        @compile_error_at(@caller_span(), text.concat(text.concat("a `", text.name(T)), "` cannot be bound to SQL"))
+    }
+}
+
+/// Reads column `col` (from 0) of the current row as a `T`: an `Owned`
+/// column type.  NULL into a non-`?` type, or an integer that does not fit,
+/// is `Mismatch`.
+pub fn read(comptime T: type, st: &Stmt, col: i32, alloc: Allocator) DbError!T {
+    comptime if is_option(T) {
+        if st.is_null(col) { return Ok(None) }
+        Ok(Some(read(T.variants[0].payload, st, col, alloc)?))
+    } else {
+        if st.is_null(col) { return Err(DbError.Mismatch) }
+        comptime if T == String {
+            match String.from_utf8(alloc, st.column_text(col)) {
+                Ok(s) => Ok(s),
+                Err(.OutOfMemory) => Err(DbError.OutOfMemory),
+                Err(.NotUtf8(_)) => Err(DbError.Mismatch),
+            }
+        } else if T == bool {
+            Ok(st.column_int(col) != 0)
+        } else if T == f64 {
+            Ok(st.column_real(col))
+        } else {
+            Ok(T.try_from(st.column_int(col)) ?? return Err(DbError.Mismatch))
+        }
+    }
+}
+
+/// Releases a value `read` made: a `String` (also inside `?`); a free value
+/// needs nothing.
+pub fn release(comptime T: type, v: T) void {
+    comptime if is_option(T) {
+        match v {
+            Some(x) => release(T.variants[0].payload, x),
+            None => {},
+        }
+    } else if T == String {
+        v.deinit()
+    }
+}
+
+/// The position of the field `name` in `T`: the column it is read from.
+pub fn column_index(comptime T: type, comptime name: []u8) i32 {
+    comptime {
+        var found: i32 = 0
+        for (i, f) in T.fields.enumerate() {
+            if f.name == name { found = i32.try_from(i) ?? 0 }
+        }
+        found
+    }
+}
+
+/// Inserts `row` into the table of rows `T`; its rowid.
+pub fn insert_row(comptime S: type, c: &mut Conn, comptime T: type, row: &T) DbError!i64 {
+    var st = c.statement(comptime insert_sql(describe(S), table_of(S, T)))?
+    var i: i32 = 1
+    comptime for f in T.fields {
+        bind(f.ty, &mut st, i, @field(*row, f.name))?
+        i += 1
+    }
+    let _ = st.step()?
+    Ok(c.last_insert_id())
+}
+
+// ---------------------------------------------------------------------------
+// The query macro's code
+
+/// The tokens of a type for result column `o`: the column's own type when it
+/// is one, else the SQL kind's (`i64`, `f64`, `bool`, `String`).  `db` names
+/// the database type (`Self` inside it), whose `Owned(t, c)` is the type.
+fn out_type(comptime s: Schema, comptime db: Tokens, comptime ty: tr.Ty) Tokens {
+    let base = match ty.column {
+        Some(c) => {
+            let t = meta.lit(s.columns[c].table)
+            let f = meta.lit(s.columns[c].field)
+            let path = db.concat(quote { .Out })
+            quote { $path($t, $f) }
+        },
+        None => match ty.kind {
+            .Int => quote { i64 },
+            .Real => quote { f64 },
+            .Bool => quote { bool },
+            _ => quote { String },
+        },
+    }
+    // A column's own type is already `?` when the column is nullable; a LEFT
+    // JOIN or an aggregate makes the value nullable too.
+    let own_nullable = match ty.column { Some(c) => s.columns[c].nullable, None => false }
+    if ty.nullable and not own_nullable { quote { ?$base } } else { base }
+}
+
+/// The type a parameter binds: the compared column's type, without `?`
+/// (NULL is `IS NULL`), or the value's own type for LIMIT and arithmetic.
+fn param_type(comptime s: Schema, comptime db: Tokens, comptime p: tr.Param) Tokens {
+    match p.ty.column {
+        Some(c) => {
+            let t = meta.lit(s.columns[c].table)
+            let f = meta.lit(s.columns[c].field)
+            let path = db.concat(quote { .Param })
+            quote { $path($t, $f) }
+        },
+        None => {
+            let code = p.code
+            match p.ty.kind {
+                .Text => quote { []u8 },
+                .Bool => quote { bool },
+                .Real => quote { f64 },
+                _ => quote { @type_of($code) },
+            }
+        },
+    }
+}
+
+/// The code of `conn.query { SELECT .. }`: a row struct, a function that
+/// prepares (once per connection), binds, steps and decodes, and its call.
+/// `conn` is code for `&mut Conn`; `db` names the database type.
+pub fn select_code(comptime s: Schema, comptime db_type: Tokens, comptime conn: Tokens, comptime q: Tokens) Tokens {
+    let st = tr.select(tr.flatten(s, q))
+    // `Self` means the generated structs inside them: name the database
+    // type through a constant made before them.
+    let Db = meta.gensym("Db")
+    let db = quote { $Db }
+    let Row = meta.gensym("Row")
+    let Query = meta.gensym("Query")
+    var fields = quote {}
+    var reads = quote {}
+    var inits = quote {}
+    var owns_text = false
+    var i: usize = 0
+    while i < st.nout {
+        let name = meta.ident(st.out[i].name)
+        let ty = out_type(s, db, st.out[i].ty)
+        let value = meta.gensym("value")
+        let col = meta.lit(i32.try_from(i) ?? 0)
+        fields = fields.concat(quote { pub $name: $ty, })
+        reads = reads.concat(quote {
+            let $value = read($ty, st, $col, alloc)?
+            errdefer release($ty, $value)
+        })
+        inits = inits.concat(quote { $name: $value, })
+        if st.out[i].ty.kind == Kind.Text { owns_text = true }
+        i += 1
+    }
+    let row_struct = if owns_text {
+        quote {
+            linear struct {
+                $fields
+                const Self = @This()
+                pub const DISPOSABLE = true
+                pub fn deinit(self: Self) void { meta.release_fields_of(Self, self) }
+            }
+        }
+    } else {
+        quote { struct { $fields } }
+    }
+    var params = quote {}
+    var binds = quote {}
+    var args = quote {}
+    i = 0
+    while i < st.nparams {
+        let p = meta.ident(text.fmt("p{}", i + 1))
+        let ty = param_type(s, db, st.params[i])
+        let n = meta.lit(i32.try_from(i + 1) ?? 0)
+        let code = st.params[i].code
+        params = params.concat(quote { $p: $ty, })
+        binds = binds.concat(quote { bind($ty, &mut st, $n, $p)?  })
+        args = args.concat(quote { $code, })
+        i += 1
+    }
+    let sql = meta.lit(text.concat(st.sql, "\0"))
+    quote {
+        {
+            const $Db = $db_type
+            const $Row = comptime { $row_struct }
+            const $Query = comptime {
+                struct {
+                    const Self = @This()
+
+                    pub fn run(c: &mut Conn, $params) DbError!List($Row) {
+                        var st = c.statement($sql)?
+                        $binds
+                        var rows = List($Row).init(c.alloc)
+                        errdefer rows.deinit()
+                        while st.step()? {
+                            rows.push(Self.decode(&st, c.alloc)?)?
+                        }
+                        Ok(rows)
+                    }
+
+                    fn decode(st: &Stmt, alloc: Allocator) DbError!$Row {
+                        $reads
+                        Ok($Row { $inits })
+                    }
+                }
+            }
+            ($Query).run($conn, $args)
+        }
+    }
+}
+
+/// The SQL `q` renders to, as a string constant (what `query` prepares).
+pub fn sql_text(comptime s: Schema, comptime q: Tokens) Tokens {
+    let st = tr.select(tr.flatten(s, q))
+    meta.lit(st.sql)
+}
+
+// ---------------------------------------------------------------------------
+// Databases and transactions
+
+/// A database of the tables `S` (a struct whose fields are the tables):
+/// a linear connection, closed by `close()`.
+pub fn Database(comptime S: type) type {
+    linear struct {
+        conn: Conn,
+
+        const Self = @This()
+        pub const SCHEMA: Schema = describe(S)
+        pub const CREATE: []u8 = create_sql(describe(S))
+
+        /// Opens the SQLite database at `path` (`":memory:"`: in memory).
+        pub fn open(alloc: Allocator, path: []u8) DbError!Self { Ok(Self { conn: Conn.open(alloc, path)? }) }
+
+        pub fn close(self: Self) void {
+            let Self { conn } = self
+            conn.close()
+        }
+
+        pub fn connection(self: &mut Self) &mut Conn { &mut self.conn }
+
+        /// Creates the tables and indexes that do not exist yet.
+        pub fn create_tables(self: &mut Self) DbError!void { self.conn.exec(Self.CREATE) }
+
+        /// Inserts `row` into its table (found by its type); the new rowid.
+        pub fn insert(self: &mut Self, comptime T: type, row: &T) DbError!i64 { insert_row(S, &mut self.conn, T, row) }
+
+        /// `db.query { SELECT .. }`: the rows, typed, as a `List` of a struct
+        /// with one field per result column.
+        pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
+            select_code(describe(S), quote { Self }, quote { ($self).connection() }, q)
+        }
+
+        /// `Db.sql { SELECT .. }`: the SQL `query` would prepare.
+        pub fn sql(comptime q: Tokens) Tokens { sql_text(describe(S), q) }
+
+        /// Starts a transaction: a linear handle that must be committed or
+        /// rolled back; the database is borrowed until then.
+        pub fn transaction(self: &mut Self) DbError!Transaction(S) {
+            self.conn.exec("BEGIN\0")?
+            Ok(Transaction(S) { conn: &mut self.conn })
+        }
+
+        pub fn Out(comptime t: usize, comptime c: usize) type { Owned(Field(S, t, c)) }
+        pub fn Param(comptime t: usize, comptime c: usize) type { Base(Field(S, t, c)) }
+    }
+}
+
+/// An open transaction on a `Database(S)`: `commit()` or `rollback()` ends it,
+/// and the compiler makes sure one of them does (it is linear).  On an early
+/// exit, `errdefer tx.rollback()` ends it.
+pub fn Transaction(comptime S: type) type {
+    linear struct {
+        conn: &mut Conn,
+
+        const Self = @This()
+
+        pub fn connection(self: &mut Self) &mut Conn { &mut *self.conn }
+
+        pub fn insert(self: &mut Self, comptime T: type, row: &T) DbError!i64 { insert_row(S, self.conn, T, row) }
+
+        pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
+            select_code(describe(S), quote { Self }, quote { ($self).connection() }, q)
+        }
+
+        /// Makes the transaction's changes permanent.  If that fails, the
+        /// changes are rolled back and the error returned.
+        pub fn commit(self: Self) DbError!void {
+            let Self { conn } = self
+            match conn.exec("COMMIT\0") {
+                Ok(_) => Ok(),
+                Err(e) => {
+                    let _ = conn.exec("ROLLBACK\0")
+                    Err(e)
+                },
+            }
+        }
+
+        /// Discards the transaction's changes.
+        pub fn rollback(self: Self) void {
+            let Self { conn } = self
+            let _ = conn.exec("ROLLBACK\0")
+        }
+
+        pub fn Out(comptime t: usize, comptime c: usize) type { Owned(Field(S, t, c)) }
+        pub fn Param(comptime t: usize, comptime c: usize) type { Base(Field(S, t, c)) }
+    }
+}
