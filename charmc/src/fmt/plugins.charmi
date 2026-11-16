@@ -120,10 +120,11 @@ pub const Set = linear struct {
     host: runner.Host,
     /// The program crashed or did not answer (then it is stopped), and the
     /// files after that whose matches of rules with code went unasked: their
-    /// number and the first one's path (`skipped_note`).
+    /// number, the first one's path and those rules (`skipped_note`).
     code_failed: bool,
     skipped_files: u32,
     first_skipped: List(u8),
+    skipped_rules: List(u32),
 
     pub fn init(alloc: mem.Allocator) Set {
         Set {
@@ -140,6 +141,7 @@ pub const Set = linear struct {
             code_failed: false,
             skipped_files: 0,
             first_skipped: List(u8).init(alloc),
+            skipped_rules: List(u32).init(alloc),
         }
     }
 
@@ -158,6 +160,7 @@ pub const Set = linear struct {
             code_failed: _,
             skipped_files: _,
             first_skipped,
+            skipped_rules,
         } = self
         rules.deinit()
         matchers.deinit()
@@ -168,13 +171,17 @@ pub const Set = linear struct {
         code_greeting.deinit()
         host.deinit()
         first_skipped.deinit()
+        skipped_rules.deinit()
     }
 
-    // Counts `path` among the files whose matches of rules with code went unasked.
-    fn note_skipped(self: &mut Self, path: []u8) Abort!void {
-        if self.skipped_files == 0 { add(&mut self.first_skipped, path)? }
-        self.skipped_files = self.skipped_files +% 1
-        Ok()
+    // Notes a match of rule `rule` in `path` that went unasked; `new_file`: the file's first.
+    fn note_skipped(self: &mut Self, path: []u8, rule: u32, new_file: bool) Abort!void {
+        if new_file {
+            if self.skipped_files == 0 { add(&mut self.first_skipped, path)? }
+            self.skipped_files = self.skipped_files +% 1
+        }
+        if names_rule(self.skipped_rules.as_slice(), rule) { return Ok() }
+        Ok(self.skipped_rules.push(rule)?)
     }
 
     /// After a run whose plugins' program failed: one note naming the rules
@@ -184,8 +191,12 @@ pub const Set = linear struct {
         if self.skipped_files == 0 { return Ok() }
         add(out, "note: the rules with code (")?
         var listed = false
+        // In rule order, so that the note does not depend on the files' order.
+        var k: u32 = 0
         for r in self.rules.iter() {
-            if asks(r) == 0 { continue }
+            let rule = k
+            k = k +% 1
+            if not names_rule(self.skipped_rules.as_slice(), rule) { continue }
             if listed { add(out, ", ")? }
             add(out, "`")?
             add(out, self.text(r.name))?
@@ -3564,6 +3575,13 @@ const Sent = struct {
 
 fn u32_of(n: usize) Abort!u32 { Ok(u32.try_from(n) ?? return Err(Abort.Internal)) }
 
+fn names_rule(rules: []u32, rule: u32) bool {
+    for k in rules {
+        if k == rule { return true }
+    }
+    false
+}
+
 // What the plugins' program is asked about a match of `r`: its `where`, and its `fix` when it rewrites (`WIRE_WHERE`,
 // `WIRE_FIX`); 0 when nothing (no code, or `allow`ed: an `allow`ed rule matches nothing).
 fn asks(r: &Rule) u8 {
@@ -3576,20 +3594,26 @@ fn asks(r: &Rule) u8 {
 // (`Node.parent` reaches up to it).
 fn sent_top(t: &Tree, id: NodeId) NodeId {
     var cur = id
-    var outer_fn: ?NodeId = None
+    var outer_fn: ?NodeId = if is_fn(t, id) { Some(id) } else { None }
     while parent(t, cur) is Some(up) {
         // `up` is the module, which holds the top-level items.
         if parent(t, up).is_none() { break }
         cur = up
-        if t.a.get(cur) is Some(n) {
-            if n.kind is Kind.FnDecl(_) { outer_fn = Some(cur) }
-        }
+        if is_fn(t, cur) { outer_fn = Some(cur) }
     }
     outer_fn ?? cur
 }
 
+fn is_fn(t: &Tree, id: NodeId) bool {
+    match t.a.get(id) {
+        Some(n) => n.kind is Kind.FnDecl(_),
+        None => false,
+    }
+}
+
 // The request about finding `f` of rule `r` (std.syntax "the wire"): what to run, the file, the code around the match
-// (`sent_top`) and its tree in source order, each node with its kids right after it and its parent.
+// (`sent_top`) and its tree in source order, each node with its kids right after it and its parent.  False when the
+// walk from the top did not reach the match (nothing to ask about).
 fn request(
     t: &Tree,
     imps: []u8,
@@ -3600,7 +3624,7 @@ fn request(
     r: &Rule,
     ask: u8,
     out: &mut List(u8),
-) Abort!void {
+) Abort!bool {
     var order = List(Sent).init(out.alloc)
     defer order.deinit()
     var names = List(u8).init(out.alloc)
@@ -3611,7 +3635,7 @@ fn request(
     defer kids.deinit()
     let top = sent_top(t, f.node)
     let around = span_of(&t.a, top)
-    var match_slot: u32 = 0
+    var match_slot: ?u32 = None
     stack.push((top.i as u32, NO_NODE))?
     while stack.pop() is Some(next) {
         let (ni, up) = next
@@ -3620,7 +3644,7 @@ fn request(
         let ns = names.len()
         let (kind, first) = wire_node(t, imps, text, pairs, id, &mut names, &mut kids)?
         let slot = u32_of(order.len())?
-        if ni == f.node.i as u32 { match_slot = slot }
+        if ni == f.node.i as u32 { match_slot = Some(slot) }
         order.push(Sent {
             node: ni,
             kind: kind,
@@ -3652,7 +3676,7 @@ fn request(
     runner.put_bytes(out, path)?
     runner.put_bytes(out, text.slice(around.start as usize, around.end as usize) ?? "")?
     runner.put_bytes(out, names.as_slice())?
-    runner.put_u32(out, match_slot)?
+    runner.put_u32(out, match_slot ?? return Ok(false))?
     runner.put_u32(out, u32_of(order.len())?)?
     for s in order.iter() {
         let sp = span_of(&t.a, node_at(s.node) ?? continue)
@@ -3675,7 +3699,7 @@ fn request(
             runner.put_u32(out, v)?
         }
     }
-    Ok()
+    Ok(true)
 }
 
 // Asks the plugins' program about the findings whose rules have code: marks those its `where` refuses `dropped`,
@@ -3726,8 +3750,8 @@ fn ask_code(
         if ask == 0 { continue }
         if not set.host.running() {
             if found.get_mut(fi) is Some(m) { m.dropped = true }
-            if set.code_failed and not counted {
-                set.note_skipped(path)?
+            if set.code_failed {
+                set.note_skipped(path, f.rule, not counted)?
                 counted = true
             }
             continue
@@ -3736,7 +3760,10 @@ fn ask_code(
             kid_pairs(t, &mut pairs)?
             paired = true
         }
-        request(t, imps, path, text, pairs.as_slice(), &f, &r, ask, &mut req)?
+        if not request(t, imps, path, text, pairs.as_slice(), &f, &r, ask, &mut req)? {
+            if found.get_mut(fi) is Some(m) { m.dropped = true }
+            continue
+        }
         why.clear()
         var asked = set.host.ask(req.as_slice(), &mut reply, &mut why)?
         let verdict = *(reply.get(0) ?? &255u8)

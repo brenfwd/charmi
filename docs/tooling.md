@@ -93,8 +93,9 @@ When a matcher cannot say it, a rule adds code: `where` keeps only the matches i
 `.Rewrite` rule's `fix` writes the replacement instead of a `rewrite` template.  Both take the match as a
 `std.syntax.Node`: its `kind`, its `text` as written, its `name` (a call's function, a method's or field's name), its
 `line` and `col`, and `arg(k)`, `arg_count()`, `recv()`, `kid(k)`, `kid_count()`, `any(f)` (`f` holds for it or
-for a node inside it) and `parent()`.  charmc sends the function the match is in, so `parent()` goes up to that
-function (or to the match's top-level item outside functions) and is `.Absent` above it; `kid` goes down.  A node
+for a node inside it), `parent()` and `inside(kind)` (a node of that kind holds it).  charmc sends the outermost
+function around the match, so `parent()` goes up to that function (or to the match's top-level item outside
+functions) and is `.Absent` above it; `kid` goes down.  A node
 that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
 
 ```
@@ -104,15 +105,9 @@ import std.syntax.Rule
 
 fn zero_size(n: &Node) bool { n.arg(0).text == "0" }
 
-fn in_loop(n: &Node) bool {
-    var p = n.parent()
-    while p.kind != .Absent and p.kind != .For { p = p.parent() }
-    p.kind == .For
-}
-
 pub const rules = [
     Rule { name: "reserve-zero", on: .Method("reserve"), where: zero_size, action: .Lint, message: "reserves nothing" },
-    Rule { name: "push-in-loop", on: .Method("push"), where: in_loop, action: .Lint, message: "reserve before the loop" },
+    Rule { name: "push-in-loop", on: .Method("push"), where: fn (n) { n.inside(.For) }, action: .Lint, message: "reserve before the loop" },
     Rule {
         name: "size-is-len",
         on: .Method("size"),
