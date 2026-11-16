@@ -785,12 +785,6 @@ def corpus_programs() -> list[str]:
     return out
 
 
-# A program that calls aws-lc (std.crypto's backends) has no libcrypto to link on wasm32-wasi until the lane
-# awslc-m4a builds aws-lc for it: wasm-ld names the aws-lc functions it cannot find.
-AWSLC_UNDEFINED_RE = re.compile(r"wasm-ld: error: .*undefined symbol: (EVP_|RAND_|CRYPTO_|ERR_|SSL_|X509|PEM_|BN_|EC_|"
-                                r"ECDSA_|ED25519_|X25519|RSA_|HMAC|HKDF|PKCS|OPENSSL_|AES_|SHA|MD5)")
-
-
 def corpus_one(path: str) -> tuple[str, str]:
     with open(path, encoding="utf-8") as f:
         exp = parse_expectations(f.read())
@@ -801,8 +795,6 @@ def corpus_one(path: str) -> tuple[str, str]:
         if r.returncode != 0 or not os.path.exists(wasm):
             text = r.stdout + r.stderr
             if CORPUS_SKIP_RE.search(text) and "is not available on" in text:
-                return ("skip", text[-500:])
-            if AWSLC_UNDEFINED_RE.search(text):
                 return ("skip", text[-500:])
             return ("build", text[-3000:])
         try:
