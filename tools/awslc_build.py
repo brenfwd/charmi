@@ -63,6 +63,7 @@ sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (tools/deps.py: the pin lives in third_party/deps.toml)
 import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
+import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: lock, audit, clang)
 import staticlink  # noqa: E402
 import wasi_sdk  # noqa: E402
@@ -267,16 +268,13 @@ def build(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str) -> str:
     clang, lrecipe, rhash = recipe_of(arch, libc_dir)
     entry = os.path.join(cache, entry_name(arch, rhash))
     os.makedirs(cache, exist_ok=True)
-    if os.path.isfile(os.path.join(entry, "COMPLETE")):
+    if cache_entry.is_complete(entry):
         log(entry + " is complete")
         return entry
-    lock = ob.lock_entry(entry)
-    try:
-        if os.path.isfile(os.path.join(entry, "COMPLETE")):
+    with cache_entry.exclusive(entry):
+        if cache_entry.is_complete(entry):
             return entry
         return build_locked(arch, cache, jobs, keep, libc_dir, clang, lrecipe, rhash, entry)
-    finally:
-        os.close(lock)
 
 
 def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, clang: str, lrecipe: str,
@@ -284,8 +282,8 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
     src = fetch_source()
     build_dir = entry + ".build"
     shutil.rmtree(build_dir, ignore_errors=True)
-    shutil.rmtree(entry, ignore_errors=True)
     os.makedirs(build_dir)
+    final, entry = entry, cache_entry.stage_dir(entry)
     cmake, ninja = tool("cmake"), tool("ninja")
     env = dict(os.environ)
     env.update(CC=clang, CXX=shutil.which("clang++") or clang + "++", SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH, LC_ALL="C")
@@ -328,9 +326,10 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
         die("the install is incomplete: " + why)
     with open(os.path.join(entry, "COMPLETE"), "w", encoding="utf-8") as f:
         f.write("ok\n")
+    cache_entry.publish(entry, final)
     if not keep:
         shutil.rmtree(build_dir, ignore_errors=True)
-    return entry
+    return final
 
 
 def main(argv: list[str]) -> int:

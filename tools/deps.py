@@ -15,6 +15,7 @@ Stdlib only; ``./x deps`` runs it.
 
 from __future__ import annotations
 
+import cache_entry
 import hashlib
 import os
 import shutil
@@ -67,6 +68,34 @@ def unpack(archive: str, out: str) -> None:
             t.extractall(out, filter="data")
 
 
+def install(name: str, d: dict[str, str], entry: str) -> None:
+    """Downloads (checked) and unpacks dependency ``name`` into ``entry``; the tree is staged and renamed into
+    place, then the COMPLETE marker is written."""
+    tree, marker = os.path.join(entry, "tree"), os.path.join(entry, "COMPLETE")
+    os.makedirs(entry, exist_ok=True)
+    archive = os.path.join(entry, os.path.basename(d["url"]))
+    if not os.path.isfile(archive) or sha256_of(archive) != d["sha256"]:
+        sys.stderr.write(f"deps: downloading {d['url']}\n")
+        part = archive + ".part"
+        try:
+            urllib.request.urlretrieve(d["url"], part)
+        except OSError as exc:
+            if os.path.exists(part):
+                os.unlink(part)
+            die(f"cannot reach {d['url']}: {exc} (the host must be reachable once)")
+        if sha256_of(part) != d["sha256"]:
+            got = sha256_of(part)
+            os.unlink(part)
+            die(f"{name}: sha256 of {d['url']} is {got}, not {d['sha256']}; refusing to unpack")
+        os.replace(part, archive)
+    staged = cache_entry.stage_dir(tree)
+    unpack(archive, staged)
+    cache_entry.publish(staged, tree, replace=True)  # the marker is absent: any tree here is a leftover
+    with open(marker + ".part", "w", encoding="utf-8") as f:
+        f.write("ok\n")
+    os.replace(marker + ".part", marker)
+
+
 def fetch(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
     """The root of dependency ``name``'s unpacked tree (downloading and checking when needed)."""
     if name not in deps:
@@ -75,27 +104,9 @@ def fetch(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
     entry = os.path.join(cache_root(cache), f"{name}-{d['sha256'][:12]}")
     tree, marker = os.path.join(entry, "tree"), os.path.join(entry, "COMPLETE")
     if not os.path.isfile(marker):
-        os.makedirs(entry, exist_ok=True)
-        archive = os.path.join(entry, os.path.basename(d["url"]))
-        if not os.path.isfile(archive) or sha256_of(archive) != d["sha256"]:
-            sys.stderr.write(f"deps: downloading {d['url']}\n")
-            part = archive + ".part"
-            try:
-                urllib.request.urlretrieve(d["url"], part)
-            except OSError as exc:
-                if os.path.exists(part):
-                    os.unlink(part)
-                die(f"cannot reach {d['url']}: {exc} (the host must be reachable once)")
-            if sha256_of(part) != d["sha256"]:
-                got = sha256_of(part)
-                os.unlink(part)
-                die(f"{name}: sha256 of {d['url']} is {got}, not {d['sha256']}; refusing to unpack")
-            os.replace(part, archive)
-        shutil.rmtree(tree, ignore_errors=True)
-        os.makedirs(tree)
-        unpack(archive, tree)
-        with open(marker, "w", encoding="utf-8") as f:
-            f.write("ok\n")
+        with cache_entry.exclusive(entry):
+            if not os.path.isfile(marker):
+                install(name, d, entry)
     tops = os.listdir(tree)
     return os.path.join(tree, tops[0]) if len(tops) == 1 and os.path.isdir(os.path.join(tree, tops[0])) else tree
 
