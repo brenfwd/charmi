@@ -354,5 +354,48 @@ class TrainTest(unittest.TestCase):
         self.assertIn(" NOTE a: --tests target(s) matching no test, not run: -k typo, std.none", self.events())
 
 
+class PublishTest(unittest.TestCase):
+    """Steps.publish starts publish_o2.sh in the background (the next train does not wait for the -O2 build), from a
+    copy of tools/coord (it sources lib.sh beside it), and starts no second one while one runs."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = tmp.name
+        coord = os.path.join(self.top, "worktree", "tools", "coord")
+        os.makedirs(coord)
+        self.release, self.done = os.path.join(self.top, "release"), os.path.join(self.top, "done")
+        with open(os.path.join(coord, "lib.sh"), "w", encoding="utf-8") as f:
+            f.write("FROM_LIB=yes\n")
+        with open(os.path.join(coord, "publish_o2.sh"), "w", encoding="utf-8") as f:
+            f.write('S=$(cd -- "$(dirname -- "$0")" && pwd)\n. "$S/lib.sh"\n'
+                    f'while [ ! -e {self.release} ]; do sleep 0.05; done\n'
+                    f'echo "$FROM_LIB" > {self.done}\n')
+        for env in ({"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue")}, {"HOME": self.top}):
+            patch = mock.patch.dict(os.environ, env)
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.makedirs(os.path.join(self.top, "queue"))
+        self.steps = qr.Steps(os.path.join(self.top, "worktree"))
+
+    def wait_done(self):
+        with open(os.path.join(qr.queue_dir(), "publish.pid"), encoding="utf-8") as f:
+            pid = int(f.read())
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)  # it is this process's child: wait for its exit, not for a time
+
+    def test_publish_returns_while_the_build_runs_and_does_not_start_a_second(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.steps.publish()
+            self.assertFalse(os.path.exists(self.done))  # still blocked on `release`: publish did not wait
+            self.steps.publish()
+        with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
+            self.assertIn("NOTE publish_o2.sh still running from an earlier landing", f.read())
+        open(self.release, "w").close()
+        self.wait_done()
+        with open(self.done, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "yes\n")  # the copy found lib.sh beside it
+
+
 if __name__ == "__main__":
     unittest.main()
