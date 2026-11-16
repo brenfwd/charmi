@@ -314,6 +314,18 @@ class ManifestTests(Tmp):
         self.assertIn("src/main.charmi:4:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, which no fmt plugin defines\n"
                       "  help: did you mean `unwrap`?\n", r.stderr)
 
+    def test_allowed_code_rules_build_nothing(self) -> None:
+        # Gap 4: with every rule with code `allow`ed, the program is not built (this one would not compile).
+        self.write("pkg/charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n\n'
+                   '[fmt.rules]\nbad = "allow"\n')
+        self.write("pkg/r.charmi", plugin('Rule { name: "bad", on: .Call("f"), where: fn (n) { n.nope }, '
+                                          'action: .Lint, message: "m" }'))
+        self.write("pkg/src/main.charmi", "fn f() void {}\n\nfn main() void {\n    f()\n}\n")
+        cache = os.path.join(self.dir, "cache")
+        r = run(["--check", "src"], os.path.join(self.dir, "pkg"), env_extra={"XDG_CACHE_HOME": cache})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertFalse(os.path.isdir(os.path.join(cache, "charmi", "fmt-plugin")))
+
     def test_without_fmt_nothing_changes(self) -> None:
         pkg = self.package("")
         r = run(["--check", "src"], pkg)
@@ -579,6 +591,89 @@ class ReviewTwoTests(Tmp):
         self.assertEqual(r.stderr.count("error[page]"), 1000)
 
 
+def check(args: list[str], cwd: str) -> subprocess.CompletedProcess:
+    """`charmc check ARGS` in `cwd`."""
+    p = subprocess.run([charmc(), "check"] + args, cwd=cwd, capture_output=True, text=True,
+                       timeout=300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))
+    return p
+
+
+SEMA_RULES = plugin(
+    'Rule { name: "opt-unwrap", on: .MethodOn("Option", "is_some"), action: .Lint, message: "is_some on an option" }',
+    'Rule { name: "no-go", on: .Call("util.Thing.go"), action: .Forbid, message: "no go", help: "call stop" }',
+)
+
+UTIL = """pub const Thing = struct {
+    pub v: ?i32,
+
+    pub fn go(self: &Self) i32 { 1 }
+
+    pub fn is_some(self: &Self) bool { true }
+}
+
+pub fn maybe() ?i32 { Some(1) }
+
+pub fn thing() Thing { Thing { v: Some(3) } }
+"""
+
+# Receivers whose type the file does not write: a call's result, a field of a
+# struct of another module; a method of another type named `is_some`.
+MAIN = """import util
+
+pub fn main() void {
+    let a = util.maybe().is_some()
+    let t = util.thing()
+    let b = t.v.is_some()
+    let c = t.is_some()
+    let d = t.go()
+}
+"""
+
+
+class SemaTests(Tmp):
+    """Unit 3: matching over sema's types and callees (`charmc check`), decision fmt-plugins."""
+
+    def package(self, rules_toml: str = "") -> str:
+        self.write("pkg/charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["rules.charmi"]\n' + rules_toml)
+        self.write("pkg/rules.charmi", SEMA_RULES)
+        self.write("pkg/src/util.charmi", UTIL)
+        self.write("pkg/src/main.charmi", MAIN)
+        return os.path.join(self.dir, "pkg")
+
+    def test_check_matches_any_receiver_and_resolves_callees_across_modules(self) -> None:
+        r = check(["src/main.charmi"], self.package())
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.stderr.count("warning[W009]: is_some on an option"), 2, r.stderr)
+        self.assertIn("src/main.charmi:4:26", r.stderr)
+        self.assertIn("src/main.charmi:6:17", r.stderr)
+        self.assertNotIn("src/main.charmi:7:", r.stderr)  # `Thing.is_some` is not an option's
+        self.assertIn("error[D030]: no go", r.stderr)
+        self.assertIn("src/main.charmi:8:13", r.stderr)
+        self.assertIn("help: call stop", r.stderr)
+        self.assertIn("fmt plugin rule `no-go`", r.stderr)
+
+    def test_levels_and_allow_comments_apply(self) -> None:
+        pkg = self.package('\n[fmt.rules]\nno-go = "allow"\n')
+        self.write("pkg/src/main.charmi", MAIN.replace("let b = t.v.is_some()", "let b = t.v.is_some()  // fmt-allow: opt-unwrap"))
+        r = check(["src/main.charmi"], pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr.count("warning[W009]"), 1, r.stderr)
+        self.assertNotIn("D030", r.stderr)
+
+    def test_fmt_stays_syntactic(self) -> None:
+        # Without sema the receivers' types are unknown and `t.go()` is no call of `util.Thing.go`.
+        r = run(["--check", "src"], self.package())
+        self.assertNotIn("opt-unwrap", r.stderr)
+        self.assertNotIn("no-go", r.stderr)
+
+    def test_without_plugins_check_is_unchanged(self) -> None:
+        pkg = self.package()
+        self.write("pkg/charmi.toml", '[package]\nname = "p"\n')
+        r = check(["src/main.charmi"], pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("W009", r.stderr)
+
+
 class EditorParityTests(Tmp):
     """The language server shows what `charmc fmt --check` prints (D-3350 unit 3; tests/lsp/test_fmt_plugins.py)."""
 
@@ -707,12 +802,67 @@ class CodeTests(Tmp):
         section = doc[doc.index("### Code: `where` and `fix`"):]
         example = section[section.index("```\n") + 4:]
         example = example[:example.index("```\n")]
-        src = "fn g(xs: List(u8)) void {\n    xs.reserve(0)\n    xs.reserve(8)\n    xs.size()\n}\n"
+        src = ("fn g(xs: List(u8)) void {\n    xs.reserve(0)\n    xs.reserve(8)\n    xs.size()\n    xs.push(1)\n"
+               "    for x in xs {\n        if x > 0 { xs.push(x) }\n    }\n}\n")
         r = self.fmt(example, src)
         self.assertEqual(r.returncode, 1)  # the rewrite is pending under --check
         self.assertEqual(r.stderr, "a.charmi:2:8: warning[reserve-zero]: reserves nothing\n"
                                    "a.charmi:4:8: note[size-is-len]: `size()` is `len()`\n  rewrite: xs.len()\n"
+                                   "a.charmi:7:23: warning[push-in-loop]: reserve before the loop\n"
                                    "1 of 1 files would be rewritten\n")
+
+    def test_parent_goes_up_to_the_function(self) -> None:
+        # Gap 5: `parent()` walks from the match up to its function, then `.Absent`.
+        where = ('fn (n) {\n        var last = n.parent()\n        var p = last.parent()\n'
+                 '        while p.kind != .Absent {\n            last = p\n            p = p.parent()\n        }\n'
+                 '        last.kind == .Fn and last.name == "g" and n.arg(0).parent().text == n.text\n    }')
+        r = self.fmt(plugin(f'Rule {{ name: "up", on: .Call("f"), where: {where}, action: .Lint, message: "m" }}'),
+                     self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:4:5: warning[up]: m\na.charmi:5:5: warning[up]: m\n"))
+
+    def test_a_std_change_builds_the_program_again(self) -> None:
+        # Gap 1: std is part of the key, so an edited std does not reuse a program built against the old one.
+        std = os.path.join(self.dir, "std")
+        shutil.copytree(os.path.join(ROOT, "std"), std)
+        rule = plugin('Rule { name: "one", on: .Call("f"), where: fn (n) { n.arg_count() == 1 }, action: .Lint, '
+                      'message: "m" }')
+        before = set(self.programs())
+        r = self.fmt(rule, self.SRC, CHARMI_STDLIB=std)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:5:5: warning[one]: m\n"))
+        self.assertEqual(len(set(self.programs()) - before), 1)
+        self.fmt(rule, self.SRC, CHARMI_STDLIB=std)
+        self.assertEqual(len(set(self.programs()) - before), 1, "the same std reuses the program")
+        with open(os.path.join(std, "syntax.charmi"), "a", encoding="utf-8") as f:
+            f.write("\n// edited\n")
+        r = self.fmt(rule, self.SRC, CHARMI_STDLIB=std)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:5:5: warning[one]: m\n"))
+        self.assertEqual(len(set(self.programs()) - before), 2)
+
+    def test_a_syntax_error_in_a_rule_is_reported_where_it_is(self) -> None:
+        # Gap 2: a `;` inside a closure is the parser's error at its position, not a shape mistake.
+        r = self.fmt(plugin('Rule { name: "two", on: .Call("f"), where: fn (n) { let k = 2; n.arg_count() == k }, '
+                            'action: .Lint, message: "m" }'), self.SRC)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unexpected `;` (Charmi does not use semicolons)", r.stderr)
+        self.assertIn("r.charmi:4:66", r.stderr)
+        self.assertIn("error: fmt plugin `r.charmi` has syntax errors\n", r.stderr)
+        self.assertNotIn("literal", r.stderr)
+
+    def test_rules_skipped_after_a_crash_are_named(self) -> None:
+        # Gap 3: after the crash in a.charmi, b.charmi's matches are skipped with one note; the status stays 1.
+        rules = plugin('Rule { name: "boom", on: .Call("f"), where: fn (n) { process.exit(3) }, action: .Lint, '
+                       'message: "m" }').replace("import std.syntax.Rule\n", "import std.process\nimport std.syntax.Rule\n")
+        self.write("b.charmi", self.SRC)
+        self.write("c.charmi", "fn h() void {}\n")
+        self.write("r.charmi", rules)
+        self.write("a.charmi", self.SRC)
+        r = run(["--rule", "r.charmi", "--check", "a.charmi", "b.charmi", "c.charmi"], self.dir,
+                env_extra={"XDG_CACHE_HOME": self.cache})
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr.endswith(
+            "note: the rules with code (`boom`) were skipped in 1 later file, `b.charmi`, after the plugin's code "
+            "failed\n  help: fix the failure reported above and run again\n"), r.stderr)
+        self.assertEqual(r.stderr.count("error[boom]"), 1)
 
     def test_code_mistakes(self) -> None:
         r = self.fmt(plugin('Rule { name: "a", on: .Call("f"), where: 3, action: .Lint, message: "m" }',

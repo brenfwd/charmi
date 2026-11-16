@@ -7,15 +7,19 @@
 //
 // The findings of a text are cached in the build cache's `fmt` namespace
 // (`$XDG_CACHE_HOME/charmi/fmt/`), keyed by the text, the fingerprint of the
-// loaded rules (plugins and `[fmt.rules]`) and the compiler's identity, so an
-// analysis of a text seen before does not match the rules again.
+// loaded rules (plugins and `[fmt.rules]`), sema's facts about the text (the
+// analysis' types and callees, `fmt.lint.collect`, as `charmc check` matches
+// with them) and the compiler's identity, so an analysis of a text seen
+// before does not match the rules again.  A payload that does not read back
+// within its own texts and the document is a miss.
 
 import buildcache
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.oom
 import fmt.plugins
-import fmt.plugins.Finding
+import fmt.plugins.Facts
+import fmt.plugins.Found
 import fmt.plugins.Level
 import fmt.plugins.Str
 import lsp.documents
@@ -142,7 +146,14 @@ fn load(env: &Env, path: []u8, fp: &mut List(u8), problems: &mut List(u8)) Abort
 /// package or without `[fmt] plugins`.  A mistake in `[fmt]` or in a plugin,
 /// or a failure of its code, goes to `out.problems`; the rules that loaded
 /// still run.  Findings are cached only when there was no problem.
-pub fn compute(env: &Env, kept: &mut Plugins, path: []u8, text: []u8, out: &mut Lint) Abort!void {
+pub fn compute(
+    env: &Env,
+    kept: &mut Plugins,
+    path: []u8,
+    text: []u8,
+    facts: ?&Facts,
+    out: &mut Lint,
+) Abort!void {
     out.clear()
     if documents.is_unsaved_path(path) { return Ok() }
     let alloc = out.texts.alloc
@@ -164,22 +175,26 @@ pub fn compute(env: &Env, kept: &mut Plugins, path: []u8, text: []u8, out: &mut 
     let set = &mut kept.set
     var key = List(u8).init(alloc)
     defer key.deinit()
+    // The facts are part of the key: the same text matches otherwise once its imports' types change.
+    if facts is Some(fs) {
+        add(&mut fp, "\x00facts\x00")?
+        fs.fingerprint(&mut fp)?
+    }
     let cached = cache_key(env, fp.as_slice(), text, &mut key)?
     if cached {
         var payload = List(u8).init(alloc)
         defer payload.deinit()
         if buildcache.load_here(env, NS, key.as_slice(), &mut payload) {
-            if decode(payload.as_slice(), out)? { return Ok() }
+            if decode(payload.as_slice(), text.len, out)? { return Ok() }
             out.drop_findings()
         }
     }
     // Starts the program of the rules' code unless it runs (no-op without code).
     let _ = plugins.start(env, set, &mut out.problems)?
-    var fixes = List(u8).init(alloc)
-    defer fixes.deinit()
-    var found = plugins.findings(alloc, set, path, text, &mut fixes, &mut out.problems)?
+    var found = plugins.Findings.init(alloc)
     defer found.deinit()
-    for f in found.iter() { add_finding(set, f, fixes.as_slice(), out)? }
+    let _ = plugins.findings(alloc, set, path, text, facts, &mut found, &mut out.problems)?
+    for f in found.items.iter() { add_finding(set, f, &found, out)? }
     // Findings after a problem may lack those of the rules with code.
     if cached and out.problems.len() == 0 {
         var payload = List(u8).init(alloc)
@@ -190,14 +205,9 @@ pub fn compute(env: &Env, kept: &mut Plugins, path: []u8, text: []u8, out: &mut 
     Ok()
 }
 
-fn add_finding(set: &plugins.Set, f: &Finding, fixes: []u8, out: &mut Lint) Abort!void {
+fn add_finding(set: &plugins.Set, f: &Found, found: &plugins.Findings, out: &mut Lint) Abort!void {
     let r = set.rules.get(f.rule as usize) ?? return Ok()
-    let fix = match f.fix {
-        Some(s) => Some(
-            out.keep(fixes.slice(s.start as usize, (s.start +% s.len) as usize) ?? "")?,
-        ),
-        None => None,
-    }
+    let fix = if f.rewritten { Some(out.keep(found.rewrite_of(f))?) } else { None }
     let item = Item {
         level: r.level,
         name: out.keep(set.text(r.name))?,
@@ -266,8 +276,14 @@ fn level_of(n: u8) ?Level {
     None
 }
 
-// `encode`'s payload into `out`; false for one that does not read back.
-fn decode(data: []u8, out: &mut Lint) Abort!bool {
+// Whether `s` is a text of `texts` (`len` bytes).
+fn within(s: Str, len: usize) bool {
+    (s.start as usize) +% (s.len as usize) <= len and s.start as usize <= len
+}
+
+// `encode`'s payload into `out`, for a document of `text_len` bytes; false for one that does not read back, or whose
+// texts or offsets fall outside its texts or the document (a corrupt or stale entry: a miss).
+fn decode(data: []u8, text_len: usize, out: &mut Lint) Abort!bool {
     var rd = buildcache.Rd.init()
     let n = rd.r_u32(data)
     var k: u32 = 0
@@ -282,6 +298,7 @@ fn decode(data: []u8, out: &mut Lint) Abort!bool {
         let at = rd.r_u32(data)
         let has_fix = rd.r_bool(data)
         let fix = r_str(&mut rd, data)
+        if start > end or end as usize > text_len or at as usize > text_len { return Ok(false) }
         out.items.push(Item {
             level: level,
             name: name,
@@ -295,6 +312,15 @@ fn decode(data: []u8, out: &mut Lint) Abort!bool {
     }
     let texts = buildcache.at(data, rd.bytes(data))
     if not rd.done(data) { return Ok(false) }
+    for it in out.items.iter() {
+        let fix = it.fix ?? Str { start: 0, len: 0 }
+        if not (within(it.name, texts.len) and
+            within(it.message, texts.len) and
+            within(it.help, texts.len) and
+            within(fix, texts.len)) {
+            return Ok(false)
+        }
+    }
     out.texts.extend_from_slice(texts)?
     Ok(true)
 }

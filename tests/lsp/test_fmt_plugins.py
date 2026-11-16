@@ -8,6 +8,7 @@ findings cache in the build cache's `fmt` namespace; the `fmtPlugins: false` ini
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sys
@@ -239,6 +240,35 @@ class FmtPluginsLspTest(unittest.TestCase):
         c.change(self.uri, 2, [{"text": edited}])
         self.assertEqual(summary(c.diagnostics_for(self.uri, 2)), [("two", 2, 3, 4), ("two", 2, 4, 4), ("size", 3, 5, 7)])
         self.assertEqual(programs(self.xdg), program)
+
+    def test_a_corrupt_cache_entry_is_a_miss(self) -> None:
+        # Offsets past the document or the entry's texts are not read: the findings are matched again and stored.
+        self.assertEqual(summary(self.open(self.server())), FINDINGS)
+        (entry,) = self.entries()
+        with open(entry, "rb") as f:
+            data = f.read()
+        words = data.split(b"\0", 5)  # the header's four words, the body's sha256, the body
+        body = bytearray(words[5])
+        end_of_first = 4 + 1 + 3 * 8 + 4  # count, level, name/message/help, start
+        body[end_of_first:end_of_first + 4] = b"\xf0\xff\xff\xff"
+        digest = hashlib.sha256(bytes(body)).hexdigest().encode()
+        with open(entry, "wb") as f:
+            f.write(b"\0".join(words[:4] + [digest, bytes(body)]))
+        stored = os.stat(entry)
+        self.assertEqual(summary(self.open(self.server())), FINDINGS)
+        again = os.stat(entry)
+        self.assertNotEqual((again.st_ino, again.st_mtime_ns), (stored.st_ino, stored.st_mtime_ns))
+
+    def test_each_finding_is_shown_once_with_sema_types(self) -> None:
+        # The editor matches with sema's facts as `charmc check` does (a call's result is an option), and shows each
+        # finding once: `charmc check`'s W009/D030 are not published beside the server's own `charmi-fmt` ones.
+        with open(os.path.join(self.pkg, "rules.charmi"), "w", encoding="utf-8") as f:
+            f.write('import std.syntax.Rule\n\npub const rules = [\n    Rule { name: "opt", on: .MethodOn("Option", '
+                    '"is_some"), action: .Lint, message: "is_some on an option" },\n]\n')
+        src = "fn maybe() ?i32 { Some(1) }\n\npub fn main() void {\n    let a = maybe().is_some()\n}\n"
+        diags = self.open(self.server(), src)
+        self.assertEqual(summary(diags), [("opt", 2, 3, 20)])
+        self.assertEqual([d for d in diags if d.get("code") in ("W009", "D030")], [])
 
     def test_turned_off(self) -> None:
         diags = self.open(self.server({"fmtPlugins": False}))
