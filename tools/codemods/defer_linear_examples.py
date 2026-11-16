@@ -4,8 +4,9 @@
 A site is converted only when the errdefer's own call also appears as a bare statement at the errdefer's indent and
 nothing but other bare releases and a tail (`Ok(..)`, `{}`) follows it in the block: so no code ran after the release
 that now runs before it, and the call is a release (a rollback `errdefer` has no such tail twin and is left alone).
-Bare copies of the call on a deeper line directly followed by `return` / `break` / `continue` are early-exit releases
-and are deleted too (the `defer` runs there).  Re-runnable; the result must still type-check (`./x check FILE`).
+Bare copies of the call on a deeper line directly followed by `return` are early-exit releases and are deleted too
+(the `defer` runs there; not before `break` / `continue`, which stay in the block and would move the release).
+Re-runnable; the result must still type-check (`./x check FILE`).
 Usage: uv run python tools/codemods/defer_linear_examples.py FILE...  Prints one line per changed file."""
 import re
 import sys
@@ -13,7 +14,7 @@ import sys
 ERRDEFER = re.compile(r"^(\s*)errdefer ([A-Za-z_][\w.]*\.[a-z_]\w*\([^()]*\))$")
 RELEASE = re.compile(r"^\s*[A-Za-z_][\w.]*\.(deinit|close|finish|unlock|join|free_empty|disconnect|drop)\([^()]*\)$")
 TAIL = re.compile(r"^\s*(Ok\([^()]*\)|Ok\(\{\}\)|\{\})$")
-EXIT = re.compile(r"^\s*(return\b|break\b|continue\b)")
+EXIT = re.compile(r"^\s*return\b")
 
 
 def indent_of(line: str) -> int:
