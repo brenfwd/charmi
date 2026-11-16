@@ -140,9 +140,6 @@ class CommittedTests(unittest.TestCase):
                     self.fail(f"{h} is missing (zlib.h: install zlib1g-dev)")
                 text, err = gen(h, args)
                 self.assertIsNotNone(text, err)
-                if UPDATE:
-                    with open(os.path.join(ROOT, committed), "w", encoding="utf-8") as f:
-                        f.write(text)
                 self.assertEqual(read(os.path.join(ROOT, committed)), text, f"{committed} is out of date")
 
 
