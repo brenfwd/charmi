@@ -56,6 +56,8 @@ OPENSSL_FILE = "openssl.charmi"
 MACOS_FILE = os.path.join("sys", "macos.charmi")
 LLVM_DIR = "llvm" + os.sep
 LLVM_FILE = "llvm.charmi"
+# Bindings of vendored C libraries (tools/awslc_build.py, tools/sqlite_build.py): their archives define them.
+VENDORED_FILES = ("awslc.charmi", "sqlite3.charmi")
 
 # The header each function belongs to, for grouping the missing ones.
 HEADERS = {
@@ -182,6 +184,8 @@ def symbol_list(std: str) -> dict[str, list[str]]:
             openssl |= set(names)
         elif rel.startswith(LLVM_DIR) or rel == LLVM_FILE:
             llvm |= set(names)
+        elif rel in VENDORED_FILES:
+            continue
         elif rel == MACOS_FILE:
             macos_all |= set(names)
         else:

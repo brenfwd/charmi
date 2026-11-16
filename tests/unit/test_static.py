@@ -1000,7 +1000,9 @@ def real_libc(arch: str) -> str | None:
         return None
     for name in names:
         marker = os.path.join(root, name, "COMPLETE")
-        if not name.startswith("openssl-") and ("-" + arch + "-") in name and os.path.isfile(marker):
+        # the vendored entries (openssl-, awslc-, sqlite-) share the cache: only an LLVM-libc has libc.a
+        is_libc = os.path.isfile(os.path.join(root, name, "lib", "libc.a"))
+        if is_libc and ("-" + arch + "-") in name and os.path.isfile(marker):
             found.append((os.path.getmtime(marker), os.path.join(root, name)))
     return max(found)[1] if found else None
 

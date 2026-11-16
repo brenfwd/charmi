@@ -58,7 +58,9 @@ def _entry_versions():
             return ""
         for name in names:
             marker = os.path.join(root, name, "COMPLETE")
-            if name.startswith("openssl-") == openssl and "-x86_64-" in name and os.path.isfile(marker):
+            # the cache also holds awslc-/sqlite- entries: an LLVM-libc is the one with lib/libc.a
+            wanted = name.startswith("openssl-") if openssl else os.path.isfile(os.path.join(root, name, "lib", "libc.a"))
+            if wanted and "-x86_64-" in name and os.path.isfile(marker):
                 found.append((os.path.getmtime(marker), os.path.join(root, name)))
         return max(found)[1] if found else ""
 
