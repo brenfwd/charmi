@@ -217,6 +217,19 @@ def collect_checks() -> list[dict]:
     else:
         add("wasi-sdk", "opt", "not installed (run `make wasi-sdk` for wasm32-wasi / bundled LSP)")
 
+    # 4b. The vendored C libraries (LLVM-libc, aws-lc, SQLite) of the build host: `make vendored` builds them.
+    try:
+        import vendored  # noqa: E402
+        host = vendored.host_target()
+        entries = vendored.report([host], host)
+        for step, found, why in entries:
+            if not found:
+                add("vendored", "warn", f"{step.label}: {why}; run `make vendored`")
+        if all(found for _, found, _ in entries):
+            add("vendored", "ok", f"{len(entries)} entries for {host} (" + ", ".join(s.label for s, _, _ in entries) + ")")
+    except (Exception, SystemExit) as e:  # a builder that cannot even compute its entry (no clang, no zig)
+        add("vendored", "warn", f"cannot check the vendored libraries ({e}); run `make vendored`")
+
     # 5. Linux memory safety slice
     if sys.platform.startswith("linux"):
         in_slice = False
