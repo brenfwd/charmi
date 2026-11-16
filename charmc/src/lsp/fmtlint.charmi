@@ -107,29 +107,64 @@ pub const Lint = linear struct {
     }
 }
 
+/// The rules last loaded, kept by the server across analyses: while they
+/// stay the same, the program of their `where` / `fix` code (fmt.runner)
+/// keeps running instead of starting again for each analysis.
+pub const Plugins = linear struct {
+    set: plugins.Set,
+    /// `set`'s `Set.fingerprint`.
+    fingerprint: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Plugins {
+        Plugins { set: plugins.Set.init(alloc), fingerprint: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Plugins { set, fingerprint } = self
+        set.deinit()
+        fingerprint.deinit()
+    }
+}
+
+// The rules of the package around `path` and their fingerprint (into `fp`).
+fn load(env: &Env, path: []u8, fp: &mut List(u8), problems: &mut List(u8)) Abort!plugins.Set {
+    var ds = Diagnostics.init(fp.alloc)
+    defer ds.deinit()
+    var set = plugins.Set.init(fp.alloc)
+    errdefer set.deinit()
+    let _ = plugins.load_config_in(env, &mut ds, plugins.dirname(path), &mut set, problems)?
+    set.fingerprint(fp)?
+    Ok(set)
+}
+
 /// The findings of the fmt plugins of the package around `path` in `text`
 /// into `out` (emptied first): none for an unsaved buffer, outside a
-/// package or without `[fmt] plugins`.  A mistake in `[fmt]` or in a plugin
-/// goes to `out.problems`; the rules that loaded still run.
-pub fn compute(env: &Env, path: []u8, text: []u8, out: &mut Lint) Abort!void {
+/// package or without `[fmt] plugins`.  A mistake in `[fmt]` or in a plugin,
+/// or a failure of its code, goes to `out.problems`; the rules that loaded
+/// still run.  Findings are cached only when there was no problem.
+pub fn compute(env: &Env, kept: &mut Plugins, path: []u8, text: []u8, out: &mut Lint) Abort!void {
     out.clear()
     if documents.is_unsaved_path(path) { return Ok() }
     let alloc = out.texts.alloc
-    var ds = Diagnostics.init(alloc)
-    defer ds.deinit()
-    var set = plugins.Set.init(alloc)
-    defer set.deinit()
-    let _ = plugins.load_config_in(
-        env,
-        &mut ds,
-        plugins.dirname(path),
-        &mut set,
-        &mut out.problems,
-    )?
-    if set.rules.len() == 0 { return Ok() }
+    var fp = List(u8).init(alloc)
+    defer fp.deinit()
+    let fresh = load(env, path, &mut fp, &mut out.problems)?
+    if fresh.rules.len() == 0 {
+        fresh.deinit()
+        return Ok()
+    }
+    if fp.as_slice() == kept.fingerprint.as_slice() {
+        fresh.deinit()
+    } else {
+        let old = mem.replace(plugins.Set, &mut kept.set, fresh)
+        old.deinit()
+        kept.fingerprint.clear()
+        add(&mut kept.fingerprint, fp.as_slice())?
+    }
+    let set = &mut kept.set
     var key = List(u8).init(alloc)
     defer key.deinit()
-    let cached = cache_key(env, &set, text, &mut key)?
+    let cached = cache_key(env, fp.as_slice(), text, &mut key)?
     if cached {
         var payload = List(u8).init(alloc)
         defer payload.deinit()
@@ -138,12 +173,15 @@ pub fn compute(env: &Env, path: []u8, text: []u8, out: &mut Lint) Abort!void {
             out.drop_findings()
         }
     }
+    // Starts the program of the rules' code unless it runs (no-op without code).
+    let _ = plugins.start(env, set, &mut out.problems)?
     var fixes = List(u8).init(alloc)
     defer fixes.deinit()
-    var found = plugins.findings(alloc, &set, path, text, &mut fixes)?
+    var found = plugins.findings(alloc, set, path, text, &mut fixes, &mut out.problems)?
     defer found.deinit()
-    for f in found.iter() { add_finding(&set, f, fixes.as_slice(), out)? }
-    if cached {
+    for f in found.iter() { add_finding(set, f, fixes.as_slice(), out)? }
+    // Findings after a problem may lack those of the rules with code.
+    if cached and out.problems.len() == 0 {
         var payload = List(u8).init(alloc)
         defer payload.deinit()
         encode(out, &mut payload)?
@@ -173,17 +211,14 @@ fn add_finding(set: &plugins.Set, f: &Finding, fixes: []u8, out: &mut Lint) Abor
     Ok(out.items.push(item)?)
 }
 
-// The cache key of `text`'s findings under `set`; false when the cache is
-// off or the compiler cannot be told.
-fn cache_key(env: &Env, set: &plugins.Set, text: []u8, out: &mut List(u8)) Abort!bool {
+// The cache key of `text`'s findings under the rules of fingerprint `fp`;
+// false when the cache is off or the compiler cannot be told.
+fn cache_key(env: &Env, fp: []u8, text: []u8, out: &mut List(u8)) Abort!bool {
     if not buildcache.active(env, NS) { return Ok(false) }
     let alloc = out.alloc
     var compiler = List(u8).init(alloc)
     defer compiler.deinit()
     if not buildcache.compiler_id(env, &mut compiler) { return Ok(false) }
-    var fp = List(u8).init(alloc)
-    defer fp.deinit()
-    set.fingerprint(&mut fp)?
     var parts = List(u8).init(alloc)
     defer parts.deinit()
     var d = List(u8).init(alloc)
@@ -191,7 +226,7 @@ fn cache_key(env: &Env, set: &plugins.Set, text: []u8, out: &mut List(u8)) Abort
     oom(buildcache.digest(text, &mut d))?
     buildcache.push_word(&mut parts, d.as_slice())?
     d.clear()
-    oom(buildcache.digest(fp.as_slice(), &mut d))?
+    oom(buildcache.digest(fp, &mut d))?
     buildcache.push_word(&mut parts, d.as_slice())?
     buildcache.key_of(NS, compiler.as_slice(), parts.as_slice(), out)?
     Ok(true)

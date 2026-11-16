@@ -32,7 +32,25 @@
 //
 // A finding is silenced by `// fmt-allow: NAME` at the end of its line, or
 // alone on the line above it; above an item, for the whole item.
+//
+// A rule may also hold code: `where: fn (n) { .. }` keeps only the matches it
+// returns true for, and a `.Rewrite` rule's `fix: fn (n, out) { .. }` writes
+// the replacement.  charmc then builds the plugin into a program (cached by
+// its text and charmc's version) whose `main` calls `serve`, and asks it about
+// each match over a pipe, sending the match as a `Node` tree (`WIRE_VERSION`):
+//
+//     Rule {
+//         name: "page-in-loop",
+//         on: .Call("std.heap.page"),
+//         where: fn (n) { n.arg_count() == 0 },
+//         action: .Lint,
+//         message: "a page allocator per call",
+//     }
 
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
 import std.testing
 
 /// The kinds of literal `Match.Literal` matches.
@@ -121,6 +139,438 @@ pub const Rule = struct {
     pub args: ?u32 = None,
     /// Matches nothing inside `test` blocks.
     pub skip_tests: bool = false,
+    /// Code that keeps a match when it returns true: `where: fn (n) { n.arg_count() == 2 }`.
+    pub where: ?fn(&Node) bool = None,
+    /// For `.Rewrite`, instead of `rewrite`: code that writes the replacement,
+    /// `fix: fn (n, out) { out.add(n.recv().text) }`; what it writes replaces the match (nothing: the match is
+    /// deleted), so a match it cannot fix is left out with `where`.
+    pub fix: ?fn(&Node, &mut Text) void = None,
+}
+
+// -- the tree of a match, for `where` and `fix` ----------------------------------------
+
+/// The version of the tree charmc sends the program of a plugin's `where`
+/// and `fix` code; charmc rebuilds a program that answers with another one
+/// (decision fmt-plugins, "the wire").
+pub const WIRE_VERSION: u32 = 1
+
+/// The first word of the program's greeting: `fmtP`, little-endian.
+pub const WIRE_MAGIC: u32 = 0x50746d66
+
+/// What a `Node` is; `Node.name` says more for most kinds.
+pub const Kind = enum {
+    /// A function call, `heap.page()`: `name` is the function as written
+    /// (`heap.page`), the arguments are `arg(0)`..
+    Call,
+    /// A method call, `x.f(a)`: `name` is `f`, `recv()` is `x`.
+    Method,
+    /// A field read, `p.x`: `name` is `x`, `recv()` is `p`.
+    Field,
+    /// A name or a module path (`x`, `heap.page`): `name` is it.
+    Name,
+    /// A literal: `name` is its kind (`Int`, `Float`, `Str`, `Char`, `Bool`, `Null`).
+    Literal,
+    /// A struct literal, `Point { .. }`: `name` is the type as written.
+    StructLit,
+    /// A `match`.
+    Match,
+    /// A `for` loop.
+    For,
+    /// An `if`.
+    If,
+    /// A block, `{ .. }`.
+    Block,
+    /// A function declaration: `name` is its name.
+    Fn,
+    /// An operator applied (`a + b`, `-x`, `x?`, `x as T`).
+    Op,
+    /// Anything else (a statement, a type, a pattern, an item).
+    Other,
+    /// What `arg`, `recv` and `kid` give where there is no such node: its `text` is empty.
+    Absent,
+}
+
+/// The kinds in their wire order (a kind is sent as its index here).
+const KINDS: [_]Kind = [
+    Kind.Call,
+    Kind.Method,
+    Kind.Field,
+    Kind.Name,
+    Kind.Literal,
+    Kind.StructLit,
+    Kind.Match,
+    Kind.For,
+    Kind.If,
+    Kind.Block,
+    Kind.Fn,
+    Kind.Op,
+    Kind.Other,
+    Kind.Absent,
+]
+
+/// No node: `Node.at` of an absent one.
+const NONE: u32 = 0xffffffff
+
+// A node as sent: offsets into `Tree.text`, its name in `Tree.names`, `size`
+// nodes in its subtree (itself too), its kids right after it in source order.
+const Raw = struct {
+    kind: Kind,
+    start: u32,
+    end: u32,
+    name_start: u32,
+    name_len: u32,
+    line: u32,
+    col: u32,
+    kids: u32,
+    first_arg: u32,
+    size: u32,
+}
+
+/// A match and the code inside it, as charmc sent it.
+pub const Tree = struct {
+    /// The file the match is in.
+    pub path: []u8,
+    text: []u8,
+    names: []u8,
+    nodes: []Raw,
+
+    /// The match itself.
+    pub fn root(self: &Self) Node { self.node(0) }
+
+    fn node(self: &Self, i: u32) Node {
+        let r = match self.nodes.get(i as usize) {
+            Some(r) => r,
+            None => return Node {
+                kind: Kind.Absent,
+                text: "",
+                name: "",
+                line: 0,
+                col: 0,
+                tree: self,
+                at: NONE
+            },
+        }
+        Node {
+            kind: r.kind,
+            text: self.text.slice(r.start as usize, r.end as usize) ?? "",
+            name: self.names.slice(r.name_start as usize, (r.name_start +% r.name_len) as usize)
+                ?? "",
+            line: r.line,
+            col: r.col,
+            tree: self,
+            at: i,
+        }
+    }
+
+    fn raw(self: &Self, i: u32) ?&Raw { self.nodes.get(i as usize) }
+}
+
+/// A node of the matched code: `where` and `fix` get the match.
+pub const Node = struct {
+    pub kind: Kind,
+    /// The code as written.
+    pub text: []u8,
+    /// A call's function as written, a method's, a field's or a function's
+    /// name, a name or path, a struct literal's type, a literal's kind; else "".
+    pub name: []u8,
+    /// Its line and column in the file (from 1).
+    pub line: u32,
+    pub col: u32,
+    tree: &Tree,
+    at: u32,
+
+    /// How many nodes it holds directly (a call: its function and its arguments).
+    pub fn kid_count(self: &Self) u32 {
+        match self.tree.raw(self.at) {
+            Some(r) => r.kids,
+            None => 0,
+        }
+    }
+
+    /// The `k`th node it holds directly, in source order (`Absent` past the end).
+    pub fn kid(self: &Self, k: u32) Node {
+        let r = self.tree.raw(self.at) ?? return self.tree.node(NONE)
+        if k >= r.kids { return self.tree.node(NONE) }
+        var i = self.at +% 1
+        var j: u32 = 0
+        while j < k {
+            i = i +% (self.tree.raw(i) ?? return self.tree.node(NONE)).size
+            j = j +% 1
+        }
+        self.tree.node(i)
+    }
+
+    /// A call's or method call's number of arguments (0 for anything else).
+    pub fn arg_count(self: &Self) u32 {
+        match self.tree.raw(self.at) {
+            Some(r) => if r.first_arg == 0 { 0 } else { r.kids -% r.first_arg },
+            None => 0,
+        }
+    }
+
+    /// A call's argument `k`, from 0 (`Absent` when it has none such).
+    pub fn arg(self: &Self, k: u32) Node {
+        let r = self.tree.raw(self.at) ?? return self.tree.node(NONE)
+        if r.first_arg == 0 { return self.tree.node(NONE) }
+        self.kid(r.first_arg +% k)
+    }
+
+    /// A method call's or field read's receiver (`x` of `x.f()`), else `Absent`.
+    pub fn recv(self: &Self) Node {
+        if self.kind == Kind.Method or self.kind == Kind.Field {
+            self.kid(0)
+        } else {
+            self.tree.node(NONE)
+        }
+    }
+
+    /// Whether `f` holds for this node or one inside it.
+    pub fn any(self: &Self, comptime F: fn(&Node) bool, f: F) bool {
+        let r = self.tree.raw(self.at) ?? return false
+        var i = self.at
+        while i < self.at +% r.size {
+            let n = self.tree.node(i)
+            if f(&n) { return true }
+            i = i +% 1
+        }
+        false
+    }
+}
+
+/// Where a `fix` writes the replacement.
+pub const Text = linear struct {
+    buf: List(u8),
+    failed: bool,
+
+    /// Appends `s`.
+    pub fn add(self: &mut Self, s: []u8) void {
+        if self.buf.extend_from_slice(s).is_err() { self.failed = true }
+    }
+
+    /// The text so far.
+    pub fn as_slice(self: &Self) []u8 { self.buf.as_slice() }
+
+    fn deinit(self: Self) void {
+        let Text { buf, failed: _ } = self
+        buf.deinit()
+    }
+}
+
+/// Why `serve` stopped.
+pub const WireError = enum { OutOfMemory, BadRequest, Truncated }
+
+/// A rule's flags in the greeting, and what a request asks to run: its `where`, its `fix`.
+pub const WIRE_WHERE: u8 = 1
+pub const WIRE_FIX: u8 = 2
+
+/// The first byte of a request: ask about a match.
+pub const WIRE_ASK: u8 = 1
+
+/// The first byte of an answer: the match is dropped, kept, or kept with a replacement (then its bytes).
+pub const WIRE_NO: u8 = 0
+pub const WIRE_YES: u8 = 1
+pub const WIRE_FIXED: u8 = 2
+
+/// The byte that stands for `k` in a request.
+pub fn wire_kind(k: Kind) u8 {
+    var i: usize = 0
+    while i < KINDS.len {
+        if KINDS[i] == k { return i.truncate(u8) }
+        i = i +% 1
+    }
+    0
+}
+
+fn put_u32(out: &mut List(u8), v: u32) WireError!void {
+    var b: [4]u8 = [0u8] ** 4
+    b[0] = (v & 255).truncate(u8)
+    b[1] = ((v >> 8) & 255).truncate(u8)
+    b[2] = ((v >> 16) & 255).truncate(u8)
+    b[3] = (v >> 24).truncate(u8)
+    let s: []u8 = &b
+    if out.extend_from_slice(s).is_err() { return Err(WireError.OutOfMemory) }
+    Ok()
+}
+
+// A little-endian reader of one message.
+const Rd = struct {
+    data: []u8,
+    at: usize,
+    bad: bool,
+
+    fn u8(self: &mut Self) u8 {
+        match self.data.get(self.at) {
+            Some(b) => {
+                self.at = self.at +% 1
+                *b
+            },
+            None => {
+                self.bad = true
+                0
+            },
+        }
+    }
+
+    fn u32(self: &mut Self) u32 {
+        var v: u32 = 0
+        var k: u32 = 0
+        while k < 4 {
+            v = v | ((self.u8() as u32) << (8 *% k))
+            k = k +% 1
+        }
+        v
+    }
+
+    fn bytes(self: &mut Self) []u8 {
+        let n = self.u32() as usize
+        match self.data.slice(self.at, self.at +% n) {
+            Some(s) => {
+                self.at = self.at +% n
+                s
+            },
+            None => {
+                self.bad = true
+                ""
+            },
+        }
+    }
+}
+
+// The nodes of a request into `nodes`; false when it is malformed.
+fn read_nodes(rd: &mut Rd, nodes: &mut List(Raw)) bool {
+    let count = rd.u32()
+    var i: u32 = 0
+    while i < count and not rd.bad {
+        let kind = *(KINDS.get(rd.u8() as usize) ?? &Kind.Other)
+        let r = Raw {
+            kind: kind,
+            start: rd.u32(),
+            end: rd.u32(),
+            name_start: rd.u32(),
+            name_len: rd.u32(),
+            line: rd.u32(),
+            col: rd.u32(),
+            kids: rd.u32(),
+            first_arg: rd.u32(),
+            size: rd.u32(),
+        }
+        if nodes.push(r).is_err() { return false }
+        i = i +% 1
+    }
+    not rd.bad and count > 0
+}
+
+// Reads exactly `buf.len` bytes; false at the end of the input.
+fn read_exact(inp: &mut io.Stdin, buf: []mut u8) bool {
+    var got: usize = 0
+    while got < buf.len {
+        let part = buf.slice_mut(got, buf.len) ?? return false
+        let n = match inp.read(part) { Ok(n) => n, Err(_) => return false }
+        if n == 0 { return false }
+        got = got +% n
+    }
+    true
+}
+
+// The greeting: magic, version, then per plugin its rule count and each rule's flags.
+fn greeting(plugins: [][]Rule, out: &mut List(u8)) WireError!void {
+    put_u32(out, WIRE_MAGIC)?
+    put_u32(out, WIRE_VERSION)?
+    put_u32(out, u32.try_from(plugins.len) ?? 0)?
+    for rules in plugins {
+        put_u32(out, u32.try_from(rules.len) ?? 0)?
+        for r in rules {
+            var flags: u8 = 0
+            if r.where.is_some() { flags = flags | WIRE_WHERE }
+            if r.fix.is_some() { flags = flags | WIRE_FIX }
+            if out.push(flags).is_err() { return Err(WireError.OutOfMemory) }
+        }
+    }
+    Ok()
+}
+
+// The answer to one request (`data`, without its length) into `out`, after its length.
+fn answer(plugins: [][]Rule, data: []u8, nodes: &mut List(Raw), out: &mut List(u8)) WireError!void {
+    var rd = Rd { data: data, at: 0, bad: false }
+    let op = rd.u8()
+    let pi = rd.u32()
+    let ri = rd.u32()
+    let ask = rd.u8()
+    let path = rd.bytes()
+    let text = rd.bytes()
+    let names = rd.bytes()
+    nodes.clear()
+    let rule = match plugins.get(pi as usize) {
+        Some(rs) => rs.get(ri as usize),
+        None => None,
+    }
+    let r = match rule {
+        Some(r) => r,
+        None => return Err(WireError.BadRequest),
+    }
+    if op != WIRE_ASK or not read_nodes(&mut rd, nodes) { return Err(WireError.BadRequest) }
+    let tree = Tree { path: path, text: text, names: names, nodes: nodes.as_slice() }
+    let n = tree.root()
+    var verdict = WIRE_YES
+    if ask & WIRE_WHERE != 0 {
+        if r.where is Some(w) {
+            if not w(&n) { verdict = WIRE_NO }
+        }
+    }
+    var fixed = Text { buf: List(u8).init(out.alloc), failed: false }
+    if verdict == WIRE_YES and ask & WIRE_FIX != 0 {
+        if r.fix is Some(f) {
+            f(&n, &mut fixed)
+            verdict = WIRE_FIXED
+        }
+    }
+    let failed = fixed.failed
+    var body = List(u8).init(out.alloc)
+    var res: WireError!void = Ok()
+    if failed or body.push(verdict).is_err() {
+        res = Err(WireError.OutOfMemory)
+    } else if verdict == WIRE_FIXED {
+        res = put_u32(&mut body, u32.try_from(fixed.as_slice().len) ?? 0)
+        if res.is_ok() and body.extend_from_slice(fixed.as_slice()).is_err() {
+            res = Err(WireError.OutOfMemory)
+        }
+    }
+    fixed.deinit()
+    if res.is_ok() { res = put_u32(out, u32.try_from(body.len()) ?? 0) }
+    if res.is_ok() and out.extend_from_slice(body.as_slice()).is_err() {
+        res = Err(WireError.OutOfMemory)
+    }
+    body.deinit()
+    res
+}
+
+/// Answers charmc's questions about the `where` and `fix` code of the
+/// plugins' rules, on standard input and output, until the input ends.  The
+/// program charmc builds from a plugin is `main` calling this; a plugin does
+/// not call it itself.
+pub fn serve(env: &Env, plugins: [][]Rule) !void {
+    var out = List(u8).init(env.allocator())
+    defer out.deinit()
+    greeting(plugins, &mut out)?
+    let stdout = env.stdout()
+    stdout.write_all(out.as_slice())?
+    var inp = env.stdin()
+    var data = List(u8).init(env.allocator())
+    defer data.deinit()
+    var nodes = List(Raw).init(env.allocator())
+    defer nodes.deinit()
+    var len_buf: [4]u8 = [0u8] ** 4
+    while read_exact(&mut inp, &mut len_buf) {
+        var rd = Rd { data: &len_buf, at: 0, bad: false }
+        let n = rd.u32() as usize
+        data.clear()
+        data.resize(n, 0)?
+        if not read_exact(&mut inp, data.as_mut_slice()) { return Err(WireError.Truncated) }
+        out.clear()
+        answer(plugins, data.as_slice(), &mut nodes, &mut out)?
+        stdout.write_all(out.as_slice())?
+    }
+    Ok()
 }
 
 test "a rule takes the defaults it leaves out" {
@@ -165,4 +615,151 @@ test "matchers nest" {
         message: "iterate the items"
     }
     testing.expect(match l.on { Match.For(Loop.Index) => true, _ => false })?
+}
+
+// A request as charmc sends it, for `f(a, bb)`: a call, its function and two arguments.
+fn call_request(rule: u32, ask: u8, out: &mut List(u8)) WireError!void {
+    let node: [_][10]u32 = [
+        // kind, start, end, name start, name length, line, col, kids, first arg, size
+        [0, 0, 8, 0, 1, 3, 5, 3, 1, 4],
+        [3, 0, 1, 0, 1, 3, 5, 0, 0, 1],
+        [3, 2, 3, 1, 1, 3, 7, 0, 0, 1],
+        [3, 5, 7, 2, 2, 3, 10, 0, 0, 1],
+    ]
+    if out.push(WIRE_ASK).is_err() { return Err(WireError.OutOfMemory) }
+    put_u32(out, 0)?
+    put_u32(out, rule)?
+    if out.push(ask).is_err() { return Err(WireError.OutOfMemory) }
+    for s in &["a.charmi", "f(a, bb)", "fabb"] {
+        put_u32(out, u32.try_from(s.len) ?? 0)?
+        if out.extend_from_slice(s).is_err() { return Err(WireError.OutOfMemory) }
+    }
+    put_u32(out, 4)?
+    for n in &node {
+        if out.push(n[0].truncate(u8)).is_err() { return Err(WireError.OutOfMemory) }
+        var k: usize = 1
+        while k < 10 {
+            put_u32(out, n[k])?
+            k = k +% 1
+        }
+    }
+    Ok()
+}
+
+const TEST_RULES = [
+    Rule {
+        name: "two-args",
+        on: .Call("f"),
+        where: fn (n) {
+            n.arg_count() == 2 and n.arg(1).text == "bb" and n.recv().kind == Kind.Absent
+        },
+        action: .Lint,
+        message: "m",
+    },
+    Rule {
+        name: "flip",
+        on: .Call("f"),
+        action: .Rewrite,
+        message: "m",
+        fix: fn (n, out) {
+            out.add(n.arg(1).text)
+            out.add(".f(")
+            out.add(n.arg(0).text)
+            out.add(")")
+        },
+    },
+    Rule {
+        name: "has-zz",
+        on: .Call("f"),
+        where: fn (n) { n.any(fn (k) { k.text == "zz" }) },
+        action: .Lint,
+        message: "m",
+    },
+]
+
+// The answer `answer` gives for rule `rule` of `TEST_RULES` about `f(a, bb)`, without its length.
+fn test_answer(rule: u32, ask: u8, out: &mut List(u8)) WireError!void {
+    let plugins: [_][]Rule = [&TEST_RULES]
+    var req = List(u8).init(out.alloc)
+    defer req.deinit()
+    call_request(rule, ask, &mut req)?
+    var nodes = List(Raw).init(out.alloc)
+    defer nodes.deinit()
+    var all = List(u8).init(out.alloc)
+    defer all.deinit()
+    answer(&plugins, req.as_slice(), &mut nodes, &mut all)?
+    if out.extend_from_slice(all.as_slice().slice(4, all.len()) ?? "").is_err() {
+        return Err(WireError.OutOfMemory)
+    }
+    Ok()
+}
+
+test "where and fix answer about a tree sent over the wire" {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    test_answer(0, WIRE_WHERE, &mut out)?
+    testing.expect(out.as_slice() == &[WIRE_YES])?
+    out.clear()
+    test_answer(1, WIRE_FIX, &mut out)?
+    testing.expect(out.as_slice() == "\x02\x07\x00\x00\x00bb.f(a)")?
+    out.clear()
+    test_answer(2, WIRE_WHERE, &mut out)?
+    testing.expect(out.as_slice() == &[WIRE_NO])?
+}
+
+test "the greeting names the version and each rule's code" {
+    let plugins: [_][]Rule = [&TEST_RULES]
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    greeting(&plugins, &mut out)?
+    testing.expect(
+        out.as_slice() == "fmtP\x01\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x01\x02\x01",
+    )?
+}
+
+test "a node's kids, arguments and receiver" {
+    let raws: [_]Raw = [
+        Raw {
+            kind: Kind.Method,
+            start: 0,
+            end: 6,
+            name_start: 0,
+            name_len: 1,
+            line: 1,
+            col: 1,
+            kids: 2,
+            first_arg: 1,
+            size: 3
+        },
+        Raw {
+            kind: Kind.Name,
+            start: 0,
+            end: 1,
+            name_start: 1,
+            name_len: 1,
+            line: 1,
+            col: 1,
+            kids: 0,
+            first_arg: 0,
+            size: 1
+        },
+        Raw {
+            kind: Kind.Literal,
+            start: 4,
+            end: 5,
+            name_start: 2,
+            name_len: 3,
+            line: 1,
+            col: 5,
+            kids: 0,
+            first_arg: 0,
+            size: 1
+        },
+    ]
+    let t = Tree { path: "a.charmi", text: "x.f(1)", names: "fxInt", nodes: &raws }
+    let n = t.root()
+    testing.expect(n.kind == Kind.Method and n.name == "f" and n.kid_count() == 2)?
+    testing.expect(n.recv().text == "x" and n.recv().name == "x")?
+    testing.expect(n.arg_count() == 1 and n.arg(0).name == "Int" and n.arg(0).col == 5)?
+    testing.expect(n.arg(1).kind == Kind.Absent and n.kid(2).text == "")?
 }

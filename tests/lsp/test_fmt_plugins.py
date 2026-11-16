@@ -42,6 +42,39 @@ FINDINGS = [
 ]
 
 
+# Rules with `where` and `fix` code (D-3350 unit 3, lane fmt-plugins-3-fn): run by a program the server keeps.
+CODE_RULES = """import std.syntax.Rule
+
+pub const rules = [
+    Rule {
+        name: "two",
+        on: .Call("f"),
+        where: fn (n) { n.arg_count() == 2 },
+        action: .Lint,
+        message: "two arguments",
+    },
+    Rule {
+        name: "size",
+        on: .Method("size"),
+        action: .Rewrite,
+        message: "`len`",
+        fix: fn (n, out) {
+            out.add(n.recv().text)
+            out.add(".len()")
+        },
+    },
+]
+"""
+
+CODE_SRC = "fn f(a: i32, b: i32) i32 { a }\n\nfn g(xs: List(u8)) void {\n    f(1, 2)\n    f(3)\n    xs.size()\n}\n"
+
+
+def children(pid: int) -> list[int]:
+    """The processes `pid` started (Linux)."""
+    with open(f"/proc/{pid}/task/{pid}/children", encoding="ascii") as f:
+        return sorted(int(x) for x in f.read().split())
+
+
 def plugin_diags(diags: list) -> list:
     return [d for d in diags if d.get("source") == SOURCE]
 
@@ -180,6 +213,23 @@ class FmtPluginsLspTest(unittest.TestCase):
         self.manifest('[fmt]\nplugins = ["rules.charmi"]\n\n[fmt.rules]\nunwrap = "forbid"\n')
         self.assertEqual(summary(self.open(self.server()))[2], ("unwrap", 1, 5, 22))
         self.assertEqual(len(self.entries()), 2)
+
+    def test_code_rules_keep_their_program_running(self) -> None:
+        with open(os.path.join(self.pkg, "rules.charmi"), "w", encoding="utf-8") as f:
+            f.write(CODE_RULES)
+        c = self.server()
+        diags = self.open(c, CODE_SRC)
+        self.assertEqual(summary(diags), [("two", 2, 3, 4), ("size", 3, 5, 4)])
+        acts = {a["title"]: a for a in self.actions(c, 5, 6)}
+        (edit,) = acts["Apply fmt rule `size`"]["edit"]["changes"][self.uri]
+        self.assertEqual(apply(CODE_SRC, edit), CODE_SRC.replace("xs.size()", "xs.len()"))
+        program = children(c.proc.pid)
+        self.assertEqual(len(program), 1)
+        # Another text: the same program answers, no other starts.
+        edited = CODE_SRC.replace("f(3)", "f(3, 2)")
+        c.change(self.uri, 2, [{"text": edited}])
+        self.assertEqual(summary(c.diagnostics_for(self.uri, 2)), [("two", 2, 3, 4), ("two", 2, 4, 4), ("size", 3, 5, 4)])
+        self.assertEqual(children(c.proc.pid), program)
 
     def test_turned_off(self) -> None:
         diags = self.open(self.server({"fmtPlugins": False}))
