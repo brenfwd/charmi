@@ -103,7 +103,15 @@ def merge_lanes(root: str, base_ref: str, lanes: list[str]) -> tuple[bool, list[
         # Check if merge actually staged changes or if it was empty
         _git(root, "commit", "--no-edit", "-q", "-m", f"Merge {lane}", check=False)
         merged.append(lane)
-    return True, merged, skipped
+    # A skipped lane that a later lane already contains (it merged and reconciled it) is merged after all.
+    contained = [(lane, why) for lane, why in skipped if _is_merged(root, lane)]
+    merged += [lane for lane, _ in contained]
+    return True, merged, [entry for entry in skipped if entry not in contained]
+
+
+def _is_merged(root: str, lane: str) -> bool:
+    """Whether ``lane`` names a commit that HEAD already contains."""
+    return _git(root, "merge-base", "--is-ancestor", lane, "HEAD", check=False).returncode == 0
 
 
 def run_gate(root: str, base_ref: str, gate_cmd: str = "") -> tuple[bool, str]:

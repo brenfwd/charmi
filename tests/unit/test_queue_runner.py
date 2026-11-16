@@ -218,6 +218,20 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
+    def test_a_conflicting_lane_that_a_later_lane_merged_is_not_a_conflict(self):
+        self.commit("a", "base.txt", "a's version\n")
+        self.commit("b", "base.txt", "b's version\n")
+        git(self.main, "checkout", "-q", "-B", "c", "b")
+        git(self.main, "merge", "-q", "-X", "theirs", "--no-edit", "origin/a")  # c reconciles a and b
+        git(self.main, "push", "-q", "-f", "origin", "c")
+        git(self.main, "checkout", "-q", "master")
+        for lane in "abc":
+            self.add(lane)
+        self.assertEqual(self.run_queue(once=True), 0)
+        self.assertNotIn("CONFLICT", self.events())
+        self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
+        self.assertEqual(self.master_text("base.txt"), "a's version")
+
     def test_a_red_stage_waits_for_a_push_and_starts_again_from_preflight(self):
         self.commit("a", "a.txt", "a")
         self.commit("b", "gate-bad", "x")
