@@ -1,0 +1,192 @@
+// The `select` statement (decision select-syntax-a): receive arms with their `closed()` arm, `break` and
+// `continue` in an arm leaving the loop around the `select`, send arms that hand the value back when another arm
+// is chosen (a `var` by assignment, a `let` linear value by shadowing), `else`, `after` / `at` timers, `biased`
+// order, and `select` as an expression.  Single-threaded: every value is in a channel before the `select` runs, so
+// the arm chosen is fixed.
+
+import std.io
+import std.sync.Channel
+import std.time.Duration
+
+/// A linear job: a send arm must give it back when another arm wins.
+const Job = linear struct {
+    id: u32,
+
+    pub fn deinit(self: Self) void {
+        let Job { id: _ } = self
+    }
+}
+
+/// Ends a channel of jobs, disposing of the ones still in it.
+fn dispose(ch: Channel(Job)) void {
+    let rest = for j in ch.drain() { j.deinit() }
+    rest.free_empty()
+}
+
+fn sum_until_sealed(env: &Env) !u32 {
+    var ch = Channel(u32).init(env.allocator(), 4)?
+    defer ch.deinit()
+    let (tx, rx) = ch.split()
+    var r = rx
+    defer r.close()
+    for v in [1u32, 2, 3, 4] { tx.send(v)? }
+    tx.seal()
+    var sum: u32 = 0
+    var odd: u32 = 0
+    while true {
+        select {
+            let v = r.recv() => {
+                sum +%= v
+                if v % 2 == 0 { continue }
+                odd +%= 1
+            },
+            r.closed() => break,
+        }
+    }
+    Ok(sum *% 10 +% odd)
+}
+
+fn send_with_else(env: &Env, w: dyn io.Writer) !void {
+    var ch = Channel(u32).init(env.allocator(), 2)?
+    defer ch.deinit()
+    let (tx, rx) = ch.split()
+    var r = rx
+    defer r.close()
+    var job: u32 = 1
+    var full: u32 = 0
+    while job <= 5 {
+        select {
+            tx.send(job) => { job += 1 },
+            tx.closed() => break,
+            else => {
+                full +%= 1
+                _ = r.try_recv()
+            },
+        }
+    }
+    w.print("sent 5, full {} times\n", full)?
+    Ok({})
+}
+
+fn linear_back(env: &Env, w: dyn io.Writer) !void {
+    var ch = Channel(Job).init(env.allocator(), 1)?
+    defer dispose(ch)
+    let (tx, rx) = ch.split()
+    rx.close()
+    let j = Job { id: 7 }
+    select {
+        tx.send(j) => w.print("sent\n")?,
+        tx.closed() => {
+            let id = j.id
+            j.deinit()
+            w.print("closed: job {} came back\n", id)?
+        },
+    }
+    Ok({})
+}
+
+fn linear_var_loop(env: &Env, w: dyn io.Writer) !void {
+    var ch = Channel(Job).init(env.allocator(), 1)?
+    defer dispose(ch)
+    let (tx, rx) = ch.split()
+    var r = rx
+    defer r.close()
+    match tx.try_send(Job { id: 1 }) {
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+    var job = Job { id: 2 }
+    var waited: u32 = 0
+    loop {
+        select {
+            tx.send(job) => break,
+            tx.closed() => {
+                job.deinit()
+                break
+            },
+            else => {
+                waited +%= 1
+                if r.try_recv() is Ok(old) { old.deinit() }
+            },
+        }
+    }
+    let last = r.try_recv()
+    match last {
+        Ok(x) => {
+            let id = x.id
+            x.deinit()
+            w.print("job {} went through after {} wait\n", id, waited)?
+        },
+        Err(_) => w.print("nothing\n")?,
+    }
+    Ok({})
+}
+
+fn timers(env: &Env, w: dyn io.Writer) !void {
+    var ch = Channel(u32).init(env.allocator(), 1)?
+    defer ch.deinit()
+    let (_, rx) = ch.split()
+    var r = rx
+    defer r.close()
+    select {
+        let v = r.recv() => w.print("got {}\n", v)?,
+        r.closed() => w.print("closed\n")?,
+        after(Duration.from_millis(1)) => w.print("after: nothing came\n")?,
+    }
+    let now = env.clock().now()
+    select {
+        let v = r.recv() => w.print("got {}\n", v)?,
+        r.closed() => w.print("closed\n")?,
+        at(now) => w.print("at: the deadline has passed\n")?,
+    }
+    Ok({})
+}
+
+fn biased_and_value(env: &Env, w: dyn io.Writer) !void {
+    var a = Channel(u32).init(env.allocator(), 1)?
+    defer a.deinit()
+    var b = Channel(u32).init(env.allocator(), 1)?
+    defer b.deinit()
+    let (atx, arx) = a.split()
+    let (btx, brx) = b.split()
+    var ra = arx
+    defer ra.close()
+    var rb = brx
+    defer rb.close()
+    atx.send(10)?
+    btx.send(20)?
+    let first = select biased {
+        let v = rb.recv() => v,
+        rb.closed() => 0,
+        let v = ra.recv() => v,
+        ra.closed() => 0,
+    }
+    w.print("biased: {} first\n", first)?
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    w.print("sum*10+odd: {}\n", sum_until_sealed(env)?)?
+    send_with_else(env, w)?
+    linear_back(env, w)?
+    linear_var_loop(env, w)?
+    timers(env, w)?
+    biased_and_value(env, w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
+
+// expect-output:
+// sum*10+odd: 102
+// sent 5, full 3 times
+// closed: job 7 came back
+// job 2 went through after 1 wait
+// after: nothing came
+// at: the deadline has passed
+// biased: 20 first
