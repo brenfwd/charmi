@@ -877,11 +877,18 @@ time, `hex()` and `{}` give lowercase hex.  `crypto.legacy.Sha1` / `Md5` are for
 server hash, offline UUIDs); `Md5` and `Blake2b256` are refused in a FIPS build.
 
 
-// family: mac (slice M)
+`std.crypto.mac` (aws-lc HMAC): `crypto.hmac(.Sha256, key, msg)?` is a `Tag(32)`; check a received tag with
+`tag.verify(received)?` (constant time, `BadTag`; a `Tag` has no `==` and cannot be formatted, `declassify()` gives the
+bytes for the wire).  `mac.Hmac(.Sha256).init(key)?` streams with `update` and `finish`.  Tests: RFC 4231.
 
-// family: kdf (slice M)
+`std.crypto.kdf`: `crypto.hkdf(.Sha256, 32, &ikm, salt, "app v1")?` is a `Secret(32)` (the output length is a
+comptime argument, so an RFC 5869 limit breach is a compile error); `kdf.hkdf_extract` / `Prk.expand` split extract
+from expand.  `crypto.pbkdf2(.Sha256, pw, salt, 600000, 32)?` and `crypto.scrypt(pw, salt, 32)?` (ln=15, r=8, p=1, memory
+capped by `ScryptParams.max_mem`) derive keys.  Tests: RFC 5869 A.1-A.3, RFC 6070, RFC 7914 sections 11-12.
 
-// family: password (slice M)
+`std.crypto.password`: `password.hash(&rng, pw)?` is a PHC string (`$scrypt$ln=15,r=8,p=1$salt$hash`, `rec.as_str()` to
+store); `password.verify(stored, attempt)?` is `BadTag` for a wrong password and `BadEncoding` for a record it does not
+read; `password.needs_rehash(stored)` finds records below the current cost.  `hash_pbkdf2` writes the FIPS-approved form.
 
 // family: aead (slice A)
 
