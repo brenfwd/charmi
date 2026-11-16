@@ -651,19 +651,6 @@ def patched_entrypoints(arch: str) -> set[str]:
     return (have - removed) | added
 
 
-def openssl_names() -> set[str]:
-    out: set[str] = set()
-    with open(os.path.join(REPO, "packages", "crypto", "src", "openssl.charmi"), encoding="utf-8") as f:
-        for line in f:
-            m = re.match(r"^\s+fn (\w+)\(", line)
-            if m:
-                out.add(m.group(1))
-    return out
-
-
-OPENSSL = openssl_names()
-
-
 def setUpModule() -> None:
     if not sys.platform.startswith("linux"):
         raise unittest.SkipTest("static executables are Linux-only (decisions D-447)")
@@ -688,8 +675,7 @@ class ProbeTests(unittest.TestCase):
             self.assertNotIn(n, libc)  # D-458
         self.assertNotIn("thread_main", libc)  # std's own `extern "c" fn` definition
         self.assertNotIn("EVP_CipherInit_ex", libc)
-        self.assertIn("EVP_CipherInit_ex", self.lists["openssl"])
-        self.assertEqual(len(self.lists["openssl"]), len(OPENSSL))
+        self.assertIn("EVP_CipherInit_ex", self.lists["awslc"])
         self.assertIn("kqueue", self.lists["macos"])
         self.assertNotIn("kqueue", libc)
         self.assertNotIn("__errno_location", libc)  # errno comes from the headers (D-457)
