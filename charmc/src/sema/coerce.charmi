@@ -33,6 +33,7 @@ import sema.macro_body
 import sema.macro_util
 import sema.methods
 import sema.paths
+import sema.scopes.RangeVar
 import sema.state
 import sema.state.Checker
 import sema.state.buf_clear
@@ -1583,18 +1584,23 @@ pub fn check_borrow(
     mk_addr_of(ck, rt, esp, h, mut_)
 }
 
-/// An index or slice bound: a `usize` (a constant stays an `HIntLit`).
-pub fn index_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
+/// An index or slice bound of the value at `container`: a `usize` (a constant stays an `HIntLit`).
+pub fn index_operand(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    container: Span,
+) Abort!ExprId {
     match bc.v.index_log_mode {
-        IndexLog.Off => check_index_operand(ck, bc, e),
+        IndexLog.Off => check_index_operand(ck, bc, e, container),
         IndexLog.Record => {
-            let h = check_index_operand(ck, bc, e)?
+            let h = check_index_operand(ck, bc, e, container)?
             bc.index_log.push((e, h))?
             Ok(h)
         },
         IndexLog.Reuse => match logged_index(bc, e) {
             Some(h) => Ok(h),
-            None => check_index_operand(ck, bc, e),
+            None => check_index_operand(ck, bc, e, container),
         },
     }
 }
@@ -1611,7 +1617,12 @@ fn logged_index(bc: &BodyChecker, e: NodeId) ?ExprId {
     None
 }
 
-fn check_index_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
+fn check_index_operand(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    container: Span,
+) Abort!ExprId {
     let h = operand_value(ck, bc, e, Some(types.USIZE))?
     let ty = hty(ck, h)
     let sp = hspan(ck, h)
@@ -1628,8 +1639,8 @@ fn check_index_operand(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!
         let m = take(ck)?
         say(ck, "expected `usize`")?
         let l = take(ck)?
-        let hp = help_text(ck, "convert it with `as usize` (decisions D-020)")?
-        error_at(ck, "T001", m, sp, l, &[], &[], hp)?
+        let hp = index_help(ck, h, ty, container)?
+        error_at(ck, "T001", m, sp, l, &[], &[], Some(hp))?
         return expr.err_expr(ck, sp)
     }
     Ok(h)
@@ -2184,10 +2195,11 @@ pub fn is_inf(v: f64) bool { v > 1.7976931348623157e308 or v < -1.79769313486231
 /// one, `i + 1`), meets the integer type `target`: why the loop gave it its type, and the fix (decision ergo-infer).
 /// None for any other value.
 pub fn literal_range_help(ck: &mut Checker, h: ExprId, target: TypeId) Abort!?Text {
-    let (name, indexed) = literal_range_var(ck, h)? ?? return Ok(None)
+    let (name, v) = range_var(ck, h)? ?? return Ok(None)
+    if not v.literal { return Ok(None) }
     say(ck, "`")?
     state.say_text(ck, name)?
-    if indexed {
+    if v.indexed {
         say(
             ck,
             "` is a `usize` because the loop body indexes with it (its bounds are untyped literals); convert it: `",
@@ -2202,16 +2214,116 @@ pub fn literal_range_help(ck: &mut Checker, h: ExprId, target: TypeId) Abort!?Te
             "` is an `i32`, the default type of its untyped bounds; give a bound the type you need: `for ",
         )?
         state.say_text(ck, name)?
-        say(ck, " in 0")?
-        say_ty(ck, target)?
-        say(ck, "..n` (decisions D-003, ergo-infer)")?
+        say(ck, " in ")?
+        say_typed_range(ck, v, target)?
+        say(ck, "` (decisions D-003, ergo-infer)")?
     }
     Ok(Some(take(ck)?))
 }
 
-/// The name of the literal-range loop variable `h` reads, directly or as an operand of arithmetic (`i + 1`), and
-/// whether the loop body indexes with it (`Scopes.literal_range_vars`).
-fn literal_range_var(ck: &mut Checker, h: ExprId) Abort!?(Text, bool) {
+/// The loop's bounds `lo..hi` with one of them suffixed by `t` (`0usize..5`, `0..5usize`), or `0usize..hi` when
+/// neither is a plain literal (`0..N`, `A..B` of comptime constants).
+fn say_typed_range(ck: &mut Checker, v: RangeVar, t: TypeId) Abort!void {
+    let lo_plain = is_plain_literal(ck, v.lo)
+    let hi_plain = not lo_plain and is_plain_literal(ck, v.hi)
+    if lo_plain or not hi_plain {
+        if lo_plain { state.say_source(ck, v.lo)? } else { say(ck, "0")? }
+        say_ty(ck, t)?
+        say(ck, "..")?
+        state.say_source(ck, v.hi)?
+    } else {
+        state.say_source(ck, v.lo)?
+        say(ck, "..")?
+        state.say_source(ck, v.hi)?
+        say_ty(ck, t)?
+    }
+    Ok()
+}
+
+/// The source at `sp` is a decimal literal a type suffix can follow (`5`, `1_000`).
+fn is_plain_literal(ck: &mut Checker, sp: Span) bool {
+    let text = ck.ds.file_text(sp.file)
+    let src = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    if src.len == 0 { return false }
+    for c in src {
+        if not (c >= 48 and c <= 57) and c != 95 { return false }  // '0'..'9', '_'
+    }
+    true
+}
+
+/// The help on a T001 where the index `h` has the integer type `ty`, not `usize` (decision range-index-help): for a
+/// `for` loop variable, why it has its type and the loop that counts in `usize` over `container`, the indexed value;
+/// for another local, where to type it; else the conversion.
+fn index_help(ck: &mut Checker, h: ExprId, ty: TypeId, container: Span) Abort!Text {
+    if literal_range_help(ck, h, types.USIZE)? is Some(t) { return Ok(t) }  // `xs.get(i)` over `0..5`
+    let sp = hspan(ck, h)
+    if range_var(ck, h)? is Some((name, v)) {
+        say(ck, "`")?
+        state.say_text(ck, name)?
+        say(ck, "` is `")?
+        say_ty(ck, ty)?
+        say(ck, "` like its bounds `")?
+        state.say_source(ck, v.lo)?
+        say(ck, "..")?
+        state.say_source(ck, v.hi)?
+        say(ck, "`; count in `usize` (`for ")?
+        state.say_text(ck, name)?
+        say(ck, " in 0..")?
+        if source_text_long(ck, container) {
+            say(ck, "xs")?
+        } else {
+            state.say_source(ck, container)?
+        }
+        say(ck, ".len`, or a `usize` bound), or convert the index: `")?
+    } else if local_ref_name(ck, h) is Some(name) {
+        say(ck, "`")?
+        state.say_text(ck, name)?
+        say(ck, "` is `")?
+        say_ty(ck, ty)?
+        say(ck, "`; declare it a `usize` (`")?
+        state.say_text(ck, name)?
+        say(ck, ": usize`), or convert the index: `")?
+    } else {
+        say(ck, "convert it: `")?
+    }
+    say_as_usize(ck, sp)?
+    say(ck, "` (decisions D-020, range-index-help)")?
+    take(ck)
+}
+
+/// `e as usize` for the source at `sp`, parenthesized when it is more than one token (`(i + 1) as usize`).
+fn say_as_usize(ck: &mut Checker, sp: Span) Abort!void {
+    let text = ck.ds.file_text(sp.file)
+    let src = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    var spaced = false
+    for c in src {
+        if c == 32 { spaced = true }
+    }
+    if spaced { say(ck, "(")? }
+    state.say_source(ck, sp)?
+    if spaced { say(ck, ")")? }
+    say(ck, " as usize")
+}
+
+/// The name of the local `h` reads, if it is a plain local reference.
+fn local_ref_name(ck: &mut Checker, h: ExprId) ?Text {
+    var cur = h
+    loop {
+        let kind = match ck.hir.expr(cur) { Some(x) => x.kind, None => return None }
+        match kind {
+            HExprKind.LocalRef(r) => return match ck.hir.local(r.local) {
+                Some(l) => Some(l.name),
+                None => None,
+            },
+            HExprKind.Coerce(c) => { cur = c.expr },  // a `Range(i32, 1, 5)` local read as `i32`
+            _ => return None,
+        }
+    }
+}
+
+/// The `for` range loop variable `h` reads, directly or as an operand of arithmetic (`i + 1`), with its name
+/// (`Scopes.range_vars`).
+fn range_var(ck: &mut Checker, h: ExprId) Abort!?(Text, RangeVar) {
     var work = List(ExprId).init(ck.alloc)
     defer work.deinit()
     work.push(h)?
@@ -2223,8 +2335,8 @@ fn literal_range_var(ck: &mut Checker, h: ExprId) Abort!?(Text, bool) {
                     Some(l) => (l.name, l.span),
                     None => continue,
                 }
-                for v in ck.scopes.literal_range_vars.as_slice() {
-                    if contains(&v.binding, &at) { return Ok(Some((name, v.indexed))) }
+                for v in ck.scopes.range_vars.as_slice() {
+                    if contains(&v.binding, &at) { return Ok(Some((name, v))) }
                 }
             },
             HExprKind.Binary(b) => {
