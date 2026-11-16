@@ -589,6 +589,122 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertGreaterEqual(codes.count("C003"), 40, codes[:5])
 
 
+class HelpTextTests(MessageTestCase):
+    """The `help` of diagnostics that once had none (ergo-diag-2)."""
+
+    def diag(self, src: str, code: str) -> Diagnostic:
+        ds = [d for d in self.check(src) if d.code == code]
+        self.assertTrue(ds, code)
+        return ds[0]
+
+    def test_t016_tuple_arity_help(self):
+        d = self.diag("fn f() i32 {\n    let (a, b) = (1, 2, 3)\n    0\n}\n", "T016")
+        self.assertIn("add a `_` for each element", d.help)
+        d = self.diag("fn f() i32 {\n    let (a, b, c) = (1, 2)\n    0\n}\n", "T016")
+        self.assertIn("remove 1 element from the pattern", d.help)
+
+    def test_t012_bit_cast_size_help(self):
+        d = self.diag("fn f(x: u32) u64 { unsafe { @bit_cast(u64, x) } }\n", "T012")
+        self.assertIn("needs equal sizes", d.help)
+
+    def test_t012_lossy_enum_cast_help(self):
+        src = "const S = enum(u8) { A = 0, B = 200 }\nfn f() i8 { S.B as i8 }\n"
+        self.assertIn("wider integer type", self.diag(src, "T012").help)
+
+    def test_t005_invalid_assignment_target_help(self):
+        d = self.diag("fn f() void {\n    1 = 2\n}\n", "T005")
+        self.assertIn("a variable, a field or an index", d.help)
+
+    def test_p005_constant_index_help(self):
+        d = self.diag("fn f() i32 {\n    let xs = [1, 2, 3]\n    xs[3]\n}\n", "P005")
+        self.assertIn("valid indexes are 0..=2", d.help)
+
+    def test_t007_str_index_help(self):
+        src = "import std.str.Str\nfn f() void {\n    let s = Str.lit(\"abc\")\n    let _ = s[0]\n}\n"
+        self.assertIn("s.as_bytes()[i]", self.diag(src, "T007").help)
+
+    def test_return_and_block_value_help(self):
+        d = self.diag("fn f() i32 {\n    return\n}\n", "T001")
+        self.assertIn("write `return <value of type i32>`", d.help)
+        d = self.diag("fn f(c: bool) i32 {\n    let x: i32 = if c { 1 } else { }\n    x\n}\n", "T001")
+        self.assertIn("end the block with an expression of type `i32`", d.help)
+
+    def test_s005_unclosed_delimiter_help(self):
+        d = self.diag("fn f() void {\n    let x = 1\n", "S005")
+        self.assertIn("closing delimiter", d.help)
+
+    def test_t002_argument_count_help(self):
+        d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1)\n}\n", "T002")
+        self.assertIn("remove the last argument", d.help)
+
+    def test_t001_option_pattern_wording(self):
+        d = self.diag("fn f(n: u32) bool {\n    n is Some(_)\n}\n", "T001")
+        self.assertIn("only matches an optional", d.message)
+        self.assertIn("drop the pattern", d.help)
+
+    def test_n004_does_not_show_instance_counter(self):
+        src = (
+            "const Shape = interface { fn area(self: &Self) u32 }\n"
+            "fn Wrap(comptime T: type) type { return struct { inner: T } }\n"
+            "fn f(comptime T: Shape, x: &Wrap(T)) u32 { dyn Shape(x).area() }\n"
+            "fn g(comptime T: Shape, x: &Wrap(T)) u32 { x.area() }\n"
+        )
+        d = self.diag(src, "N004")
+        self.assertNotIn("#", d.message)
+
+    def test_borrow_conflict_help(self):
+        src = "fn f() void {\n    var x: u32 = 1\n    let r = &mut x\n    let q = &mut x\n    *r = 2\n    *q = 3\n}\n"
+        self.assertIn("end the earlier borrow", self.diag(src, "B001").help)
+        self.assertIn("`r`, which holds the borrow, is last used on line 5", self.diag(src, "B001").help)
+
+    def test_n001_did_you_mean_local_and_item(self):
+        src = "const LIMIT: u32 = 3\nfn f(count: u32) u32 {\n    let total = count + 1\n    totl + LIMT\n}\n"
+        ds = [d for d in self.check(src) if d.code == "N001"]
+        self.assertEqual(["did you mean `total`?", "did you mean `LIMIT`?"], [d.help for d in ds])
+
+    def test_n001_no_suggestion_for_a_distant_name(self):
+        d = self.diag("fn f(count: u32) u32 {\n    zzzzzz\n}\n", "N001")
+        self.assertEqual("", d.help)
+
+    def test_t002_label_on_the_extra_arguments(self):
+        d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1, 2)\n}\n", "T002")
+        self.assertEqual((2, 23), (d.span.line, d.span.col))
+        d = self.diag("fn g(a: u32) u32 { a }\nfn f() u32 {\n    g(1, 2)\n}\n", "T002")
+        self.assertEqual((3, 10), (d.span.line, d.span.col))
+        self.assertIn("remove the last argument", d.help)
+
+    def test_t002_builtin_method_help(self):
+        d = self.diag("fn f(p: *u8) void {\n    unsafe { let _ = p.add() }\n}\n", "T002")
+        self.assertIn("pass the missing argument", d.help)
+
+    def test_n004_local_shadowing_an_import_alias(self):
+        src = "import std.io\nconst Cfg = struct { a: u32 }\nfn f(io: Cfg) void {\n    io.println(\"x\")\n}\n"
+        d = self.diag(src, "N004")
+        self.assertIn("a local here, so it hides the imported module `io`", d.help)
+
+    def test_l002_part_assignment_help(self):
+        src = (
+            TICKET
+            + "fn dup(p: [257]Ticket) ([257]Ticket, [257]Ticket) {\n    var big = p\n    let a = big\n"
+            + "    big[0] = Ticket.new(9)\n    (a, big)\n}\n"
+        )
+        d = self.diag(src, "L002")
+        self.assertIn("was consumed on line 13", d.help)
+        self.assertIn("assign a whole new value", d.help)
+
+    def test_user_messages_hide_the_instance_counter(self):
+        src = (
+            "const Shape = interface { fn area(self: &Self) u32 }\n"
+            "fn Wrap(comptime T: type) type { return struct { inner: T } }\n"
+            "fn h(comptime T: Shape, x: Wrap(T)) u32 { x.zzz }\n"
+        )
+        self.assertNotIn("#", self.diag(src, "N003").message)
+
+    def test_l002_use_after_consume_help(self):
+        d = self.diag(TICKET + "fn twice() u32 {\n    let t = Ticket.new(7)\n    let a = t.redeem()\n    a +% t.redeem()\n}\n", "L002")
+        self.assertIn("was consumed on line 13", d.help)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -57,10 +57,14 @@ COMMANDS = (
     Command("land", "land [auto|smoke|full]", "Gate and push to origin/master with optimistic rebase retry", COORD,
             "coord", aliases=("gatepush",)),
     Command("queue", "queue add LANE [--tests T] | list | run | rm",
-            "The merge queue: a done lane is added and lands in the next batch of up to 4 (bounced with the reason\n"
-            "if it conflicts or fails); `queue LANE...` gates one batch by hand", COORD, "coord"),
+            "The integration train: a done lane is added; the next train merges every pending lane into\n"
+            "origin/integ, gates it and lands it (a red train waits for a fixer's push to origin/integ)", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
+    Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",
+            "Table of every worktree (branch, merged, dirty, pushed, locked, age); --prune removes merged clean ones\n"
+            "(+ `branch -d`) and stale agent-* ones, --unmerged-pushed also the pushed unmerged ones (branch kept)",
+            COORD, "coord"),
     Command("decision", "decision <new|assign>", "Manage conflict-free notes in docs/decisions/unassigned/", COORD,
             "coord", aliases=("decisions",)),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
@@ -88,6 +92,9 @@ COMMANDS = (
             "Open items of a checklist (11c, phase12a, a path); no argument: all with open items", NAV, "docs"),
     Command("st", "st", "One screen of lane state: branch, commits, dirty files, compiler, last gate", NAV, "run"),
     Command("try", "try [run|check|test] [FILE]", "Compile and run a small program (FILE or stdin), time-limited, output capped",
+            NAV, "run"),
+    Command("fmt-try", "fmt-try [--rewrite] [--rules FILE] PATHS...",
+            "Run an ad-hoc fmt plugin (rules on stdin) over PATHS: findings and the rewrite diff; --rewrite writes",
             NAV, "run"),
     Command("d", "d D-1479 [...] | -k PAT [--rev REF]", "Print decisions by number, or search decision titles; --rev: as of a branch", NAV, "docs"),
     Command("doc", "doc NAME [heading... | -k REGEX]", "One section of docs/NAME.md (spec, internals, std, ...); no heading lists them",

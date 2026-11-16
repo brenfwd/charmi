@@ -436,6 +436,50 @@ def cmd_try(args: argparse.Namespace) -> int:
     return done.returncode
 
 
+def cmd_fmt_try(args: argparse.Namespace) -> int:
+    """Run an ad-hoc fmt plugin (stdin, or --rules FILE) over PATHS: `charmc fmt --rule F --check` (writes with
+    --rewrite).  The rule source is kept under build/fmt-try/ so it can be moved into tools/fmt/ when it is right."""
+    top = git("rev-parse", "--show-toplevel") or ROOT
+    out_dir = os.path.join(top, "build", "fmt-try")
+    os.makedirs(out_dir, exist_ok=True)
+    if args.rules:
+        rules = os.path.abspath(args.rules)
+    else:
+        if sys.stdin.isatty():
+            sys.exit("x fmt-try: write the rules on stdin (`./x fmt-try PATHS <<'EOF' ... EOF`) or pass --rules FILE")
+        rules = unique_path(out_dir, f"r{time.strftime('%H%M%S', time.gmtime())}", ".charmi")
+        with open(rules, "w", encoding="utf-8") as f:
+            f.write(sys.stdin.read())
+    compiler, stale = pick_compiler(top)
+    if not compiler:
+        sys.exit("x fmt-try: no compiler built: run ./x dev (or ./x test once, which builds HEAD's)")
+    argv = [os.path.join(top, "x"), "run", "--", "timeout", str(args.t), compiler, "fmt", "--rule", rules,
+            *([] if args.rewrite else ["--check"]), *args.paths]
+    done = subprocess.run(argv, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                          check=False)
+    lines = (done.stderr + done.stdout).rstrip("\n").split("\n")
+    mode = "rewrite" if args.rewrite else "check"
+    print(f"exit={done.returncode} fmt-try {mode} {os.path.relpath(rules, top)}"
+          + (" (older than charmc/src: ./x dev for this tree's compiler)" if stale else ""))
+    for line in lines[:TRY_OUTPUT]:
+        print(line[:400])
+    if len(lines) > TRY_OUTPUT:
+        log = os.path.join(out_dir, os.path.basename(rules) + ".out")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        print(f"({len(lines) - TRY_OUTPUT} more lines in {os.path.relpath(log, top)})")
+    return done.returncode
+
+
+def add_fmt_try(sub) -> None:
+    ft = sub.add_parser("fmt-try")
+    ft.add_argument("--rewrite", action="store_true", help="apply the rewrites (default: show them as a diff)")
+    ft.add_argument("--rules", metavar="FILE", help="the plugin (default: read from stdin)")
+    ft.add_argument("-t", type=int, default=60, metavar="SECONDS")
+    ft.add_argument("paths", nargs="+", help="files or directories to run the rules over")
+    ft.set_defaults(run=cmd_fmt_try)
+
+
 def add_q(sub) -> None:
     q = sub.add_parser("q")
     q.add_argument("-t", type=int, default=None, metavar="SECONDS", help="stop a hung command")
@@ -477,7 +521,7 @@ def validate(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             args.mode, args.file = "run", args.mode
 
 
-ADDERS = {"q": add_q, "why": add_why, "st": add_st, "try": add_try}
+ADDERS = {"q": add_q, "why": add_why, "st": add_st, "try": add_try, "fmt-try": add_fmt_try}
 
 
 def main(cmd: str, argv: list[str]) -> int:

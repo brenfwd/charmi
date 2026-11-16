@@ -10,7 +10,9 @@ import std.heap
 import std.mem
 import std.meta
 import std.os
+import std.str.String
 import std.str.fmt
+import std.str.utf8
 import std.sys
 import std.testing
 
@@ -318,7 +320,9 @@ pub const Stdout = @satisfies(Writer) struct {
     /// Nothing to do: the stream is unbuffered.
     pub fn flush(self: &mut Self) IoError!void { Ok() }
 
-    /// Writes all of `buf` (callable on a `let`: spec 9.1's `out.print`).
+    /// Writes all of `buf`.  `&self` rather than the `&mut self` of every
+    /// other writer: a stream view owns no state, so `let out = env.stdout()`
+    /// works (spec 9.1's `out.print`).
     pub fn write_all(self: &Self, buf: []u8) IoError!void { os.write_all_fd(self.tok.fd, buf) }
 
     /// `out.print("x = {}", x)` formats like `fmt("x = {}", x)` (the format checked at compile time) and writes
@@ -387,6 +391,19 @@ pub fn text_call(comptime out: Ast(.Expr), comptime args: []Ast(.Expr)) Tokens {
     check_print_args(args)
     let value = value_code(args)
     quote { ($out).write_text($value) }
+}
+
+/// The expansion of `Env.print` / `println` / `eprint` / `eprintln`: `env.stdout()` or `env.stderr()`
+/// (`stream`), `write_text` or `write_line` (`write`) of what `print` writes, the result dropped.
+pub fn best_effort_call(
+    comptime env: Ast(.Expr),
+    comptime stream: Tokens,
+    comptime write: Tokens,
+    comptime args: []Ast(.Expr),
+) Tokens {
+    check_print_args(args)
+    let value = value_code(args)
+    quote { { let _ = ($env).$stream().$write($value) } }
 }
 
 /// The code of what `println` / `print` writes: the one value, or `fmt(args..)`.
@@ -653,7 +670,36 @@ pub fn BufReader(comptime R: Reader, comptime N: usize) type {
             out.truncate(end)
             Ok(true)
         }
+
+        /// `read_line` into a `String`: appends the next line to `out` without its `\n` (and a `\r`
+        /// before it); false at the end of the input.  A line that is not UTF-8 is read past and is
+        /// `Err(.NotUtf8)` with `out` unchanged, so the next call reads the next line; after a read error `out` is
+        /// unchanged too (the part of the line read so far is dropped).
+        ///
+        ///     var line = String.init(alloc)
+        ///     while r.read_line_string(&mut line)? { use(line.as_str()); line.clear() }
+        pub fn read_line_string(self: &mut Self, out: &mut String) !bool {
+            var bytes = mem.replace(String, out, String.init(out.alloc)).into_list()
+            let start = bytes.len()
+            let got = self.read_line(&mut bytes)
+            let checked = utf8.validate(bytes.as_slice().slice(start, bytes.len()) ?? "")
+            if got is Err(_) or checked is Err(_) { bytes.truncate(start) }
+            // The bytes before `start` were `out`'s (UTF-8), the rest was just validated.
+            match String.from_list(bytes) {
+                Ok(s) => mem.replace(String, out, s).deinit(),
+                Err((_, b)) => b.deinit(),
+            }
+            let more = got?
+            if checked is Err(_) { return Err(LineError.NotUtf8) }
+            Ok(more)
+        }
     }
+}
+
+/// `BufReader.read_line_string`'s error for a line that is not UTF-8, besides its read errors.
+pub const LineError = enum {
+    /// the line is not UTF-8
+    NotUtf8,
 }
 
 /// Copies `r` to `w` through `buf` until the end of `r`; returns the bytes
@@ -876,6 +922,19 @@ test "BufReader: read, read_until, read_to_end and copy" {
     }
     got.deinit()
     testing.expect(ok_lines and seen == 4)?
+    // `read_line_string`: a line that is not UTF-8 is an error, read past, `out` unchanged.
+    let raw: [6]u8 = [0xC3, 0xA9, b'\n', 0xFF, b'\n', b'z']  // "é", a stray 0xFF, "z"
+    var text = Bytes.of(&raw, 2)
+    var sr = BufReader(Bytes, 4).init(&mut text)
+    var line = String.init(heap.page())
+    let first = sr.read_line_string(&mut line)
+    let first_ok = first is Ok(true) and line.as_bytes() == "é"
+    line.clear()
+    let bad = sr.read_line_string(&mut line) is Err(.NotUtf8) and line.as_bytes() == ""
+    let last = sr.read_line_string(&mut line) is Ok(true) and line.as_bytes() == "z"
+    let end = sr.read_line_string(&mut line) is Ok(false)
+    line.deinit()
+    testing.expect(first_ok and bad and last and end)?
     var from = Bytes.of("hello", 2)
     var to = Sink.new(8, 0)
     var buf: [3]u8 = [0, 0, 0]

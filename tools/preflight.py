@@ -149,6 +149,12 @@ def changed_files(base: str, root: str = ROOT) -> list[str]:
     return sorted(paths)
 
 
+def without_skipped_lines(text: str) -> str:
+    """fmt --check's output without its `skipped FILE` lines (one per `// fmt: ignore-file` test, ~150): they buried
+    the real failure at the top of the queue's RED summary and `./x why` (2026-11-15)."""
+    return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("skipped "))
+
+
 def run_preflight(
     root: str = ROOT,
     base: str = "",
@@ -192,7 +198,9 @@ def run_preflight(
             skipped.append("fmt (the parser or formatter changed and no compiler of this tree is built: "
                            "`./x dev`, then `./x fmt` and `./x preflight`)")
         elif existing_trees:
-            r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root)
+            r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root, capture_output=True, text=True)
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(without_skipped_lines(r.stderr))
             if r.returncode != 0:
                 print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
                 return 1

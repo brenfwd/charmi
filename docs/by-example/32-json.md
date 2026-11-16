@@ -58,9 +58,9 @@ fn run(env: &Env) AppError!void {
     out.println("{}", lw.bytes())?
 
     // Parse a document and read it by reference.
-    let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
+    let doc = json.parse(alloc, lw.bytes())?
     defer doc.deinit()
-    let port = doc.root().get("port")?  // `None` becomes `AppError.Missing`
+    let port = doc.root().path("port")?  // `None` becomes `AppError.Missing`; "a.b[0]" walks nested values
     out.println("port: {}", port.as_u64() ?? 0)?
 
     // Decode it back into a struct.

@@ -30,7 +30,6 @@ import mc.net.server.Config
 import mc.world
 import mc.world.anvil
 import std.cli
-import std.collections.List
 import std.fiber.Inbox
 import std.fiber.InboxSender
 import std.io
@@ -53,18 +52,12 @@ const TICK_STACK: usize = 1048576
 // the status JSON far below 32,767 characters.
 const MAX_MOTD: usize = 1024
 
-// A command-line value `std.cli` cannot check by its type.
-fn usage(env: &Env, why: []u8) never {
-    let _ = env.stderr().println("error: {}\nFor more information, try `--help`.", why)
-    process.exit(2)
-}
-
 fn parse_args(env: &Env) Config {
     let cfg = cli.parse(Config, env)
     // The status response (a string of at most 32767 units) must fit with every
     // character escaped (6.1a review #3, D-410).
-    if cfg.motd.len > MAX_MOTD { usage(env, "`--motd` is longer than 1024 bytes") }
-    if cfg.world.len == 0 { usage(env, "`--world` is empty") }
+    if cfg.motd.len > MAX_MOTD { cli.fail(Config, env, "`--motd` is longer than 1024 bytes") }
+    if cfg.world.len == 0 { cli.fail(Config, env, "`--world` is empty") }
     cfg
 }
 
@@ -74,20 +67,16 @@ fn console(env: &Env, tx: InboxSender(ToNet), tick: Sender(ToTick)) void {
     var stdin = env.stdin()
     var input = io.BufReader(io.Stdin, 512).init(&mut stdin)
     loop {
-        var bytes = List(u8).init(env.allocator())
-        let Ok(true) = input.read_line(&mut bytes) else {
-            bytes.deinit()
-            break
+        var line = String.init(env.allocator())
+        let got = input.read_line_string(&mut line)
+        if got is Ok(true) and str.trim(line.as_bytes()) != "stop" {
+            let _ = tx.send(ToNet.Line(line)).or_dispose()
+            continue
         }
-        if str.trim(bytes.as_slice()) == "stop" {
-            bytes.deinit()
-            let _ = env.stdout().print("Stopping the server\n")
-            break
-        }
-        match String.from_list(bytes) {
-            Ok(line) => { let _ = tx.send(ToNet.Line(line)).or_dispose() },
-            Err((_, bytes)) => bytes.deinit(),     // not UTF-8: no command
-        }
+        line.deinit()
+        if got is Err(.NotUtf8) { continue }     // not UTF-8: no command
+        if got is Ok(true) { env.println("Stopping the server") }
+        break
     }
     send_stop(&tick)
 }
@@ -104,8 +93,7 @@ fn stop_on_signal(env: &Env, signals: &Inbox(Signal), tick: Sender(ToTick)) bool
     let got = rx.recv()
     rx.close()
     let Ok(sig) = got else { return false }
-    var out = env.stdout()
-    let _ = out.println("Stopping the server ({})", sig.name())
+    env.println("Stopping the server ({})", sig.name())
     // Never `send`: a full queue means a Stop is already waiting, and a
     // tick thread that has gone would block this one for good.
     let _ = tick.try_send(ToTick.Stop).or_dispose()
@@ -126,9 +114,8 @@ pub fn main(env: Env) !void {
     errdefer listening.stop()
     let listener = bind(&env, &cfg)?
     errdefer listener.close()          // disarmed once the net thread takes it
-    var out = env.stdout()
     if listener.local_addr() is Ok(a) {
-        let _ = out.println("listening on {}", a)
+        env.println("listening on {}", a)
     }
     var inbox = Inbox(ToNet).init(env.allocator(), msg.CHANNEL_CAP)?
     defer inbox.deinit()
@@ -136,25 +123,22 @@ pub fn main(env: Env) !void {
     // thread stopped) are dropped with their payloads.
     var ticks = Channel(ToTick).init(env.allocator(), msg.CHANNEL_CAP)?
     defer ticks.deinit()
-    let rx = inbox.receiver() ?? return Err(error.NoReceiver)
-    errdefer rx.close()
-    let trx = ticks.receiver() ?? return Err(error.NoReceiver)
+    let (tx, rx) = inbox.split()
+    let (ttx, trx) = ticks.split()
     let state = server.State.init()
     defer state.deinit()
-    let tx = inbox.sender()
-    let ttx = ticks.sender()
     var sc = thread.Scope.init(env.allocator())
     defer sc.close()
     // `spawn`, not `spawn_or_defer`: a console that could not start is not
     // run at the end (it would block in `read`).
-    let console_h = sc.spawn(CONSOLE_STACK, fn |&env, tx, ttx| () void {
+    let console_h = sc.spawn(CONSOLE_STACK, fn |&env, tx, ttx| () {
         console(&env, tx, ttx)
     })
-    let signal_t = sc.spawn_or_defer(SIGNAL_STACK, fn |&env, &signals, ttx| () bool {
+    let signal_t = sc.spawn_or_defer(SIGNAL_STACK, fn |&env, &signals, ttx| () {
         stop_on_signal(&env, &signals, ttx)
     })
     let start = server.Start { listener, state: &state, rx, tx, tick: ttx }
-    let net_t = sc.spawn_or_defer(NET_STACK, fn |&env, &cfg, start| () server.NetError!void {
+    let net_t = sc.spawn_or_defer(NET_STACK, fn |&env, &cfg, start| () {
         server.run(&env, &cfg, start)
     })
     let settings = tick.Settings {
@@ -163,10 +147,7 @@ pub fn main(env: Env) !void {
         max_players: cfg.max_players,
         autosave_ticks: cfg.autosave_ticks,
     }
-    let tick_t = sc.spawn_or_defer(TICK_STACK, fn |&env, &cfg, settings, trx, tx| () (
-        tick.Stats,
-        world.WorldStats,
-    ) {
+    let tick_t = sc.spawn_or_defer(TICK_STACK, fn |&env, &cfg, settings, trx, tx| () {
         let disk = anvil.Disk { fs: env.fs(), out: env.stdout() }
         tick.run(
             env.allocator(),
@@ -180,12 +161,7 @@ pub fn main(env: Env) !void {
         )
     })
     if net_t.join() is Err(err) {
-        let what: []u8 = match err {
-            server.NetError.Init => "the net thread could not start (or stopped on a fatal error)",
-            server.NetError.Accept(_) => "accepting connections failed",
-            server.NetError.OutOfMemory => "out of memory",
-        }
-        let _ = env.stderr().println("error: {}", what)
+        env.eprintln("error: {}", err)
         // The tick thread saves the world first (its stop path, with
         // nobody left to kick, decisions D-420); the console thread
         // may be blocked in `read`: not joined.
@@ -202,17 +178,18 @@ pub fn main(env: Env) !void {
     if signal_t.join() {
         // The console thread may be blocked in `read`: not joined, as on
         // the fatal path (decisions D-2643).
-        let _ = report(&mut out, stats, ws, counts)
+        let _ = report(&env, stats, ws, counts)
         process.exit(0)
     }
     if console_h is Ok(h) {
         h.join()
     }
-    report(&mut out, stats, ws, counts)
+    report(&env, stats, ws, counts)
 }
 
 // The counters, the connection counts last (tests read that line).
-fn report(out: &mut io.Stdout, stats: tick.Stats, ws: world.WorldStats, conns: (u64, u64)) !void {
+fn report(env: &Env, stats: tick.Stats, ws: world.WorldStats, conns: (u64, u64)) !void {
+    var out = env.stdout()
     out.println(
         "ticks: {} (overruns {}, batches handed back {}), players joined {}, broadcasts {}, chunks shared {}",
         stats.ticks,

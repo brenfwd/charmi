@@ -272,7 +272,7 @@ pub fn main(env: Env) !void {
     out.print(env.vars().get("GREETING") ?? "none")?
     out.print("\\n")?
     env.fs().write_file("note.txt", "written by wasm\\n")?
-    let back = env.fs().read_file("note.txt", env.allocator())?
+    let back = env.fs().read_file(env.allocator(), "note.txt")?
     let r = out.print(back.as_slice())
     back.deinit()
     r?
@@ -280,6 +280,15 @@ pub fn main(env: Env) !void {
     Ok()
 }
 """
+
+def seed_std_program(program, std_dir):
+    """PROGRAM for the std at STD_DIR (the seed's commit's): `Fs.read_file` took `(path, alloc)` before
+    ergo-std-b's `(alloc, path)`.  Drop this once the seed is refreshed past that change."""
+    with open(os.path.join(std_dir, "fs.charmi"), encoding="utf-8") as f:
+        if "read_file(self: &Self, path: []u8, alloc: Allocator)" not in f.read():
+            return program
+    return program.replace('read_file(env.allocator(), "note.txt")', 'read_file("note.txt", env.allocator())')
+
 
 THREADS = """\
 import std.thread
@@ -636,7 +645,7 @@ class SeedTests(unittest.TestCase):
             subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True, timeout=scaled(120))
             src = os.path.join(tmp, "hello.charmi")
             with open(src, "w", encoding="utf-8") as f:
-                f.write(HELLO)
+                f.write(seed_std_program(HELLO, os.path.join(tmp, "std")))
             args = ["build", src, "--stdlib", os.path.join(tmp, "std"), "--target", triple, "--stop-after=irbuild",
                     f"--emit-llvm-raw={tmp}/hello.ll", "-o", f"{tmp}/unused"]
             p = run_seed(seed, args, tmp, [REPO, tmp], 600)

@@ -29,6 +29,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released; `bad_frees` only under `--leak-check`) |
 | `env.c_alloc_stats()` | the same for the allocator `--c-malloc=charmi` gives C code (`malloc` from LLVM-libc and the C libraries of a static build); all zero in any other build |
 | `env.caps()` | a `Caps` struct holding every capability, for one helper argument |
+| `env.println(..)` / `print` / `eprintln` / `eprint` | a best-effort status line: formats as `out.println` does, `void`, a failed write dropped (no `let _ =`) |
 | `env.finish()` | consumes the `Env`; no I/O |
 
 Each view borrows `env`, so `env.finish()` while one is still used is
@@ -118,7 +119,7 @@ binds the `Str` view; inside another value, a `String` is compared with `==`).
 | equality | `==` | `==` | `==` |
 | trim | `str.trim(b)` (ASCII) | `trim()`, `trim_start()`, `trim_end()` | same |
 | prefix / suffix | `mem.starts_with` | `starts_with`, `ends_with`, `strip_prefix`, `strip_suffix` | same |
-| find | `mem.index_of` (one element) | `find`, `rfind`, `contains` | same |
+| find | `mem.index_of` (one element), `mem.index_of_slice` (a run) | `find`, `rfind`, `contains` | same |
 | split | — | `split_once("=")`, `split(u32)`, `lines()` | `split_once`, `lines()` |
 | parse | `str.parse_int(b, radix)` | `parse_int(radix)` | `parse_int(radix)` |
 
@@ -126,6 +127,27 @@ Printing: `env.stdout().println("{} = {}", k, v)?` and `print(..)` format like `
 compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `env.stdout().println(x)?` (also
 `Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
 `fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer` (D-1824, D-1829).
+
+A program's own status lines, where a failed write leaves nothing to do, use `env.println("listening on {}", a)`
+(also `print`, and `eprintln` / `eprint` for standard error): the same formatting, but `void`, so no `let _ =`.
+Output another program reads keeps `out.println(..)?` (decision ergo-audit-m).
+
+`{}` of an enum whose variants all have a `///` doc prints the variant's doc (its lines joined by a space): an
+error enum's messages are written once, next to the variants (Rust's thiserror `#[error("..")]`).
+`meta.tag_name(E, &e)` is the variant's name, `meta.tag_doc(E, &e)` its doc (`import std.meta`).  An
+undocumented variant is named by C011: ``variant `B` has no `///` doc``.
+
+```charmi
+/// What ended the net thread badly.
+pub const NetError = enum {
+    /// accepting connections failed
+    @from Accept(IoError),
+    /// out of memory
+    @from(mem.AllocError) OutOfMemory,
+}
+
+env.eprintln("error: {}", err)  // error: accepting connections failed
+```
 
 ## Modules
 
@@ -135,7 +157,8 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
   `BufReader(R, N)` with `read_until` and `read_line` (blocking, so it
 also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
 false at the end with nothing appended: one `var line` before the loop,
-`line.clear()` in it, `if not r.read_line(&mut line)? { break }`); `io.copy`, `io.read_to_end`.
+`line.clear()` in it, `if not r.read_line(&mut line)? { break }`), and `read_line_string(&mut s)` into a
+`String` (a line that is not UTF-8 is read past and is `Err(.NotUtf8)`, `s` unchanged); `io.copy`, `io.read_to_end`.
 * `std.fs`: `File` (linear; `close(self) IoError!void`; advisory whole-file
   locks `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, which
   `close` also releases), `OpenOptions`,
@@ -286,6 +309,31 @@ and `List(u8).push_be` / `push_le` to append.
 Every container over an allocator is made with `X.init(alloc)`, `String`
 too (`String.init(alloc)`; `String.new` is the old name, D-1774).
 
+### Conventions: collections and streams (lane ergo-std-b)
+
+* **An index out of range** is `None`, never a `bool`: `get`, `remove`, `swap_remove` answer `?T`; `swap` and
+  `String.truncate` answer `?void`; `List.insert`, which can also run out of memory, answers
+  `CollectionError!void` (`OutOfRange`).  An operation for which a large bound is no mistake clamps
+  (`truncate(n)` with `n >= len` does nothing).
+* **`deinit` frees memory** and cannot fail.  **`close` ends an OS resource or a flushing stream**: `IoError!void`
+  where the OS can report something the caller may act on (`File`, `Dir`, `BufWriter`, child pipes), `void` where
+  it cannot (`Receiver`, sockets, `Scheduler`).  So `Receiver.close` is `void` on purpose.
+* **`write_all(&mut self, bytes)`** on every writer, as `write`; `io.Stdout` / `io.Stderr` take `&self` so that
+  `let out = env.stdout()` works.
+* **`Map.get(&k) ?&V` lends; `StaticMap.get(k) ?V` copies**: a `StaticMap` holds comptime data, nothing to borrow.
+* **Verbs:** `push` adds at an end (`List`, `PriorityQueue`, `Arena`, `Deque.push_back`/`push_front`), `insert`
+  places by index or key (`List.insert(i, x)`, `Map.insert(k, v)` returns the displaced value, `Slab.insert(x)` the
+  new key).
+
+```charmi
+xs.swap(i, j) ?? return Err(.Range)                       // ?void
+xs.retain(fn (x: &u32) bool { *x > 2 })                   // keep what holds, dispose the rest
+all.append(&mut batch)?                                    // moves every element, `batch` stays usable
+let n = m.take(&id) ?? 0                                  // remove and keep only the value
+let list = groups.entry_with(id, fn () List(u32) { List(u32).init(a) })?   // built only when absent
+let both = a.common(b)?                                   // Set: `a.merged(b)` is the union, `common` the intersection, `without` the difference
+```
+
 ### Collections: `StaticMap(K, V)`, a table built at compile time (lane comptime-meta, D-3010)
 
 A read-only map whose entries are a literal: `init` runs at compile time,
@@ -328,10 +376,11 @@ perfect hash); Charmi's is ordinary comptime code in std, any `Map` key type.
 ### Strings and ASCII (phase 11r, D-1773)
 
 `std.ascii` classifies bytes: `is_digit`, `is_hex_digit`, `is_alpha`,
-`is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, and reads a digit with
+`is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_print`, maps case with `to_upper` / `to_lower`, compares
+header names and keywords with `eq_ignore_case(a, b)`, and reads a digit with
 `to_digit(c) ?u8`; bytes of 0x80 and above are in no class, so
-UTF-8 passes through.  `std.str.parse` has the `u32` code-point forms
-(`is_ascii_digit`, ..); trimming is `Str.trim` in `std.str`.
+UTF-8 passes through.  It is the only ASCII family (no `u32` forms in `std.str.parse`); trimming is
+`Str.trim` in `std.str`.
 
 ```charmi
 import std.ascii
@@ -569,7 +618,16 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   `sender()` gives copyable `Sender(T)`s (`send` blocks while full,
   `try_send`, `send_timeout`; a refused value comes back with its error),
   `receiver()` the one linear `Receiver(T)` (`recv`, `try_recv`,
-  `recv_timeout`, `close`).  `seal()` ends sending: the receiver gets the
+  `recv_timeout`, `close`); `let (tx, var rx) = ch.split()` takes both at
+  once (a second `split` gets a receiver closed from the start, never a
+  panic).  The usual start:
+
+  ```charmi
+  var ch = Channel(Job).init(alloc, 64)?
+  defer ch.deinit()
+  let (tx, var rx) = ch.split()
+  defer rx.close()
+  ```  `seal()` ends sending: the receiver gets the
   values left, then `Closed`.  Senders and the receiver borrow the
   channel, so in v1 the threads that share one run in a `thread.Scope` (or
   the channel lives in a `Box` that outlives them).
@@ -658,7 +716,7 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   receiving fiber, share the inbox instead (`sync.Shared(Inbox(T))`,
   store a `clone()`; examples/minecraft's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
-  fiber until a value arrives.  `fiber.select(S, &src, T, &mut rx)?` waits
+  fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
   `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
   timeout to poll (decisions D-2950).  From a fiber to a thread, send on a
@@ -883,7 +941,7 @@ in a read-only `pub alloc` field; every failure is a value.
 ```
 import std.json
 
-let doc = json.parse(alloc, text, json.ParseOptions.default())?   // ParseError!Document
+let doc = json.parse(alloc, text)?   // ParseError!Document
 errdefer doc.deinit()
 let name = doc.root().get("name") ?? return Err(error.NoName)      // ?JsonRef, borrows doc
 let n = (doc.root().get("count") ?? return Err(error.NoCount)).as_u64() ?? 0
@@ -892,7 +950,9 @@ doc.deinit()                                                       // after the 
 
 * **Reading.** `JsonRef`: `kind`, `as_bool`, `as_i64` / `as_u64` / `as_int(T)` (an integer literal only: `1.0` is
   `None`; a number keeps its text, so `u64.MAX` and 128-bit integers survive), `as_f64`, `as_number_text`, `as_str`,
-  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `items()`, `entries()`.  A `JsonRef` borrows its
+  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
+  `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
+  `items()`, `entries()`.  A `JsonRef` borrows its
   `Document`: `doc.deinit()` while one is used later is `L008`.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
@@ -929,7 +989,7 @@ doc.deinit()                                                       // after the 
   var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
   json.encode(&s, &mut w)?            // {"enforcesSecureChat":false}
   w.finish()?
-  let doc = json.parse(alloc, lw.bytes(), json.ParseOptions.default())?
+  let doc = json.parse(alloc, lw.bytes())?
   let back = json.decode(Status, alloc, doc.root())   // a DecodeError!Status
   doc.deinit()
   lw.into_list().deinit()
@@ -1600,9 +1660,13 @@ const Config = struct {
 pub fn main(env: Env) !void {
     defer env.finish()
     let cfg = cli.parse(Config, &env)   // `--help` prints the help and exits 0; an error exits 2
+    if cfg.root.len == 0 { cli.fail(Config, &env, "`--root` is empty") }
     ..
 }
 ```
+
+A value whose type cannot say what is valid is checked after `parse`; `cli.fail(T, &env, why)` rejects it the
+way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint on stderr, exit 2).
 
 * **Options.**  Each field is `--field-name` (`_` in the field is `-` on the command line; both are accepted).
   `bool` is a switch: `--verbose`, `--no-verbose`, `--verbose=false`.  Integers, `Range`s, `f32` / `f64`, `[]u8`,
@@ -1923,3 +1987,31 @@ let shown = meta.tag_name(Shape, &shape)                           // "Circle"
 `fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`); a width `name$` is a
 run-time `usize` variable of the caller (`{:0w$x}`, `{:^w$}`), a non-`usize` one is C011 with the fix (D-1784,
 D-1785).
+
+## Everyday helpers (lane ergo-scan-2)
+
+Small conveniences for the cases every program meets (decision ergo-scan-2):
+
+| Module | Helper | Replaces |
+|---|---|---|
+| `collections` | `xs.contains(&x)`, `xs.first_mut()`, `xs.last_mut()`, `xs.reverse()` on `List` | a `find` closure; `get_mut(len - 1)`; a swap loop |
+| `collections` | `m.get_or(&k, default)` on `Map` (a copyable `V`) | `*(m.get(&k) ?? &0)` |
+| `str` | `s.rsplit_once(sep)`, `s.parse_f64()` on `Str` and `String`; `split`, `split_at`, `slice`, `char_indices`, `nth_char`, `is_ascii` on `String` | `str.parse_f64(s.as_bytes())`; `t.as_str().split(..)` |
+| `str` | `b.len()`, `b.is_empty()` on `StrBuf(N)` | `b.as_str().len()` |
+| `sync` | `ch.is_empty()` on `Channel(T)` | `ch.len() == 0` |
+| `fs` | `fs.exists(path)` | `fs.stat(path).is_ok()` |
+| `time` | `d.as_secs()`, `d.as_millis()`, `d.as_micros()` (`u64`, saturating), `d.as_secs_f64()` on `Duration` | `d.secs()`; `d.as_millis().truncate(u64)`; splitting `secs` by hand |
+| `str` | `s.split_str(", ")`, `s.replace(alloc, a, b)`, `s.to_ascii_lower(alloc)`, `s.to_ascii_upper(alloc)` on `Str` (`String` forwarders take no allocator) | a `find` loop; a byte loop with `ascii.to_lower` |
+| `str` | `String.push_char` returns `CharError!void`; `push_bytes` and `from_utf8` return `TextError!..` | an inferred `!void` |
+| `fs` | `fs.read_file(alloc, path)` (allocator first), `fs.read_dir(path)` | `read_file(path, alloc)`; `Dir.open(fs, path)` |
+| `process` | `env.spawner().status(alloc, &cmd)` | `spawn` then `wait` |
+| `math` | `sqrt`, `floor`, `ceil`, `round`, `trunc` (from `math.float`); `wrapping_abs(T, x)`, `saturating_abs(T, x)`; `clamp_to(T, x, lo, hi)` with run-time bounds | `math.float.sqrt`; `math.abs(T, x) ?? ..` |
+| `json` | `json.parse(alloc, text)` (options: `json.parse_with(alloc, text, opts)`) | `json.parse(alloc, text, json.ParseOptions.default())` |
+
+```charmi
+let seen = counts.get_or(&word, 0)
+if names.contains(&name) { return }
+let secs = elapsed.as_secs_f64()
+let (dir, file) = path.rsplit_once("/") ?? (".", path)
+let level = math.clamp_to(i32, wanted, min_level, max_level)
+```

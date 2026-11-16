@@ -55,5 +55,7 @@ By hand, and the reasons behind each step: `./x doc bootstrap "Refreshing the se
   entry point for wasm32-wasi, so a gate catches this before the refresh does.
 - `P007` / a stack overflow in stage 0: charmc's static stack bound outgrew `--main-stack` in `tools/wasm_seed.py`
   (2026-11-14: 584 MiB against 576 MiB; raised to 640 MiB). Raise the limit there, or shrink the frames that grew.
-- The refresh waits for master-ci GREEN on the commit it is cut from; a RED master is fixed first.  master-ci yields
-  to a busy merge queue for up to 6 hours: `touch ~/.cache/charmi-tmp/master-ci/wanted` makes the next run go now.
+- The refresh is cut from a GREEN commit: it waits for master-ci GREEN on the commit it is cut from (a train's green
+  full gate is not enough: master-ci is the backstop); a RED master is fixed first.  master-ci yields to a busy
+  integration train for up to 6 hours: `touch ~/.cache/charmi-tmp/master-ci/wanted` makes the next run go now.  A
+  seed branch is queued like any lane and rides the next train.

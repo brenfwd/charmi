@@ -38,15 +38,18 @@ class LintTests(unittest.TestCase):
     def test_the_named_checks_are_the_requested_ones(self):
         targets = [c.target for c in lint.LINT_CHECKS]
         self.assertEqual(targets, ["tests.unit.test_codes", "tests.charmc.test_checkkey.FieldListTests",
-                                   "tests.unit.test_harness.CorpusLintTests", "tests.unit.test_cli_flags"])
+                                   "tests.unit.test_harness.CorpusLintTests", "tests.unit.test_cli_flags",
+                                   "tests.unit.test_by_example.ByExample.test_every_page_shows_its_program",
+                                   "tests.unit.test_std_tests", "tests.unit.test_std_str.StdStrSource"])
 
     def test_all_passing_is_exit_0_with_the_skip_count(self):
         rc, out, err = self.run_lint([completed(0, PASSING)] * len(lint.LINT_CHECKS))
         self.assertEqual((rc, err), (0, ""))
-        self.assertIn("lint: ok (4 checks, 8 test(s) skipped)", out)
+        self.assertIn("lint: ok (7 checks, 14 test(s) skipped)", out)
 
     def test_each_failing_check_is_one_line_naming_the_test_and_the_fix(self):
-        results = [completed(1, FAILING), completed(0, PASSING), completed(1, FAILING), completed(0, PASSING)]
+        results = [completed(1, FAILING), completed(0, PASSING), completed(1, FAILING)]
+        results += [completed(0, PASSING)] * (len(lint.LINT_CHECKS) - len(results))
         rc, out, err = self.run_lint(results)
         self.assertEqual(rc, 1)
         lines = err.splitlines()

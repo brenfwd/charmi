@@ -986,7 +986,7 @@ charmc/src/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for b
 (`s == "fn"`, D-1670; not `mem.eql(u8, s, "fn")`); on
 `Str` and `String` (one name each, D-1825): `trim`, `split_once("=")`, `starts_with("x")`, `strip_prefix`, `find`,
 `lines`, `chars`, `parse_int(10)`, `as_bytes()`; literals are `Str` arguments; `str.parse_int` / `parse_uint` on bytes;
-`std.str.parse.is_ascii_digit/alpha/whitespace`.
+`std.ascii.is_digit/is_alpha/is_space` on bytes.
 
 *Why:* fewer lines to review, and the edge cases (empty input, all-whitespace) are tested once, in std.
 

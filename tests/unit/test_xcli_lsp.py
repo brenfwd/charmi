@@ -13,6 +13,12 @@ from xcli import lsp as lspq  # noqa: E402
 from xcli import nav  # noqa: E402
 
 
+def is_digit_line():
+    """The line of `pub fn is_digit` in std/ascii.charmi (the file's other edits move it)."""
+    with open(os.path.join(ROOT, "std", "ascii.charmi"), encoding="utf-8") as f:
+        return next(n for n, line in enumerate(f, 1) if line.lstrip().startswith("pub fn is_digit("))
+
+
 def run(*argv):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -39,12 +45,13 @@ class TextTests(unittest.TestCase):
         self.assertEqual(lspq.utf16_col("\U0001f600x", 1), 3)
 
     def test_a_target_names_the_words_of_its_line(self):
-        target = lspq.Target("std/ascii.charmi:10")
+        line = is_digit_line()
+        target = lspq.Target(f"std/ascii.charmi:{line}")
         words = [w for w, _ in target.places]
         self.assertIn("is_digit", words)
         self.assertNotIn("pub", words)
         self.assertNotIn("fn", words)
-        one = lspq.Target("std/ascii.charmi:10:is_digit")
+        one = lspq.Target(f"std/ascii.charmi:{line}:is_digit")
         self.assertEqual(one.places, [("is_digit", 8)])
 
     def test_package_root_is_the_nearest_manifest(self):
@@ -170,7 +177,8 @@ class ServerTests(unittest.TestCase):
     def test_sig_prints_the_signature_and_the_range(self):
         code, out = run("sig", "is_digit", "std/ascii.charmi")
         self.assertEqual(code, 0)
-        self.assertIn("std/ascii.charmi:10-10", out)
+        line = is_digit_line()
+        self.assertIn(f"std/ascii.charmi:{line}-{line}", out)
         self.assertIn("pub fn is_digit(c: u8) bool", out)
 
     def check(self, *files):

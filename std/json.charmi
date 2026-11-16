@@ -316,6 +316,68 @@ pub const JsonRef = struct {
         }
     }
 
+    /// The value at a path of dot-separated object keys and `[N]` array
+    /// indices, e.g. `"version.name"`, `"a.b[0].c"`, `"[2]"`, `"a[0][1]"`.
+    /// An empty path is `self`.  `None` when a step is missing, is applied
+    /// to the wrong kind, or the path is malformed (empty key, unclosed
+    /// bracket, non-digit index).  Keys are matched as raw bytes: there is no
+    /// escape for a key that itself contains `.` or `[` (use `get`).
+    pub fn path(self: JsonRef, p: []u8) ?JsonRef {
+        var cur = self
+        var i: usize = 0
+        var need_step = false
+        while i < p.len {
+            let c = *(p.get(i) ?? return None)
+            if c == b'[' {
+                if need_step { return None }
+                need_step = false
+                i = i +% 1
+                var idx: usize = 0
+                var digits: usize = 0
+                loop {
+                    let d = *(p.get(i) ?? return None)
+                    if d == b']' { break }
+                    if not ascii.is_digit(d) { return None }
+                    idx = idx *% 10 +% (d -% b'0') as usize
+                    if idx > 0xffffffff { return None }
+                    digits = digits +% 1
+                    i = i +% 1
+                }
+                if digits == 0 { return None }
+                i = i +% 1
+                cur = cur.at(idx) ?? return None
+                match p.get(i) {
+                    None => {},
+                    Some(e) => {
+                        if *e == b'.' {
+                            i = i +% 1
+                            need_step = true
+                        } else if *e != b'[' {
+                            return None
+                        }
+                    },
+                }
+            } else {
+                need_step = false
+                var j = i
+                loop {
+                    let d = p.get(j) ?? break
+                    if *d == b'.' or *d == b'[' { break }
+                    j = j +% 1
+                }
+                if j == i { return None }
+                cur = cur.get(p.slice(i, j) ?? return None) ?? return None
+                i = j
+                if i < p.len and *(p.get(i) ?? return None) == b'.' {
+                    i = i +% 1
+                    need_step = true
+                }
+            }
+        }
+        if need_step { return None }
+        Some(cur)
+    }
+
     /// The elements of an array in order (empty for another kind).
     pub fn items(self: JsonRef) Items {
         let n = self.node()
@@ -730,8 +792,8 @@ const Parser = linear struct {
 
 /// Parses `text` (one JSON value, RFC 8259, UTF-8) in one pass with no
 /// recursion; every allocation comes from `alloc`.  See `ParseError` for the
-/// strict choices.
-pub fn parse(alloc: Allocator, text: []u8, opts: ParseOptions) ParseError!Document {
+/// strict choices.  `parse(alloc, text)` is this with the default options.
+pub fn parse_with(alloc: Allocator, text: []u8, opts: ParseOptions) ParseError!Document {
     var p = Parser {
         pos: 0,
         tok: 0,
@@ -797,12 +859,17 @@ pub fn to_bytes(comptime T: type, alloc: Allocator, x: &T) WriteError!List(u8) {
     }
 }
 
+/// Parses `text` with `ParseOptions.default()`: the usual form (`parse_with` takes options).
+pub fn parse(alloc: Allocator, text: []u8) ParseError!Document {
+    parse_with(alloc, text, ParseOptions.default())
+}
+
 /// Parses `text` and decodes it as a `T` in one call: the one-line form of
 /// `parse` + `decode` + `deinit`.  The value owns copies of everything it
 /// holds (from `alloc`); the parsed document is freed before this returns.
 /// `ParseError` or `DecodeError` on failure.
 pub fn decode_text(comptime T: type, alloc: Allocator, text: []u8) !T {
-    let doc = parse(alloc, text, ParseOptions.default())?
+    let doc = parse(alloc, text)?
     let r = decode(T, alloc, doc.root())
     doc.deinit()
     r
@@ -810,7 +877,7 @@ pub fn decode_text(comptime T: type, alloc: Allocator, text: []u8) !T {
 
 // The offset `text` fails at (usize.MAX for a success).
 fn fail_at(alloc: Allocator, text: []u8) usize {
-    match parse(alloc, text, ParseOptions.default()) {
+    match parse(alloc, text) {
         Ok(d) => {
             d.deinit()
             usize.MAX
@@ -850,15 +917,59 @@ fn read_ok(doc: &Document) bool {
     ok and n == 4
 }
 
-test "parse and read" (alloc: Allocator) {
+fn path_i64(r: JsonRef, p: []u8) ?i64 {
+    let v = r.path(p) ?? return None
+    v.as_i64()
+}
+
+fn path_ok(root: JsonRef) bool {
+    var ok = some_eq(i64, path_i64(root, "a.b[1].c"), 7)
+    ok = ok and some_eq(i64, path_i64(root, "m[1][0]"), 3)
+    ok = ok and some_eq(i64, path_i64(root, "a.n"), 5)
+    ok = ok and (root.path("") ?? return false).len() == 3
+    ok = ok and (root.path("m") ?? return false).len() == 2
+    // misses and kind mismatches
+    ok = ok and root.path("zzz").is_none()
+    ok = ok and root.path("a.zzz").is_none()
+    ok = ok and root.path("a.b[2]").is_none()
+    ok = ok and root.path("a[0]").is_none()
+    ok = ok and root.path("a.n.x").is_none()
+    ok = ok and root.path("m.x").is_none()
+    // malformed
+    ok = ok and root.path(".a").is_none()
+    ok = ok and root.path("a.").is_none()
+    ok = ok and root.path("a..n").is_none()
+    ok = ok and root.path("m[").is_none()
+    ok = ok and root.path("m[1").is_none()
+    ok = ok and root.path("m[]").is_none()
+    ok = ok and root.path("m[x]").is_none()
+    ok = ok and root.path("m[1]x").is_none()
+    ok = ok and root.path("m[1].").is_none()
+    ok = ok and root.path("m[1].[0]").is_none()
+    // a path may start at any node
+    let arr = root.path("m[0]") ?? return false
+    ok and some_eq(i64, path_i64(arr, "[1]"), 2) and arr.path("[2]").is_none()
+}
+
+test "path" (alloc: Allocator) {
     let doc = testing.expect_ok(
         Document,
         ParseError,
         parse(
             alloc,
-            " {\"a\": [1, -2.5e3, \"x\\u00e9\\n\"], \"b\": null, \"c\": true, \"a\": 0} ",
-            ParseOptions.default(),
+            "{\"a\": {\"b\": [{\"c\": 6}, {\"c\": 7}], \"n\": 5}, \"m\": [[1, 2], [3]], \"z\": 0}",
         ),
+    )?
+    let ok = path_ok(doc.root())
+    doc.deinit()
+    testing.expect(ok)?
+}
+
+test "parse and read" (alloc: Allocator) {
+    let doc = testing.expect_ok(
+        Document,
+        ParseError,
+        parse(alloc, " {\"a\": [1, -2.5e3, \"x\\u00e9\\n\"], \"b\": null, \"c\": true, \"a\": 0} "),
     )?
     let ok = read_ok(&doc)
     doc.deinit()
@@ -874,6 +985,13 @@ fn big_ok(doc: &Document) bool {
     ok and ((r.at(3) ?? return false).as_number_text() ?? "") == "1e400"
 }
 
+test "parse" (alloc: Allocator) {
+    let doc = testing.expect_ok(Document, ParseError, parse(alloc, "[1, 2]"))?
+    let n = doc.root().len()
+    doc.deinit()
+    testing.expect(n == 2)?
+}
+
 test "big numbers keep their text" (alloc: Allocator) {
     let doc = testing.expect_ok(
         Document,
@@ -881,7 +999,6 @@ test "big numbers keep their text" (alloc: Allocator) {
         parse(
             alloc,
             "[18446744073709551615, -9223372036854775808, 340282366920938463463374607431768211455, 1e400]",
-            ParseOptions.default(),
         ),
     )?
     let ok = big_ok(&doc)
@@ -923,11 +1040,7 @@ fn deep_fails_at(alloc: Allocator, n: usize) usize {
 }
 
 test "surrogate pairs and depth" (alloc: Allocator) {
-    let doc = testing.expect_ok(
-        Document,
-        ParseError,
-        parse(alloc, "\"\\ud83d\\ude00\"", ParseOptions.default()),
-    )?
+    let doc = testing.expect_ok(Document, ParseError, parse(alloc, "\"\\ud83d\\ude00\""))?
     let same = (doc.root().as_bytes() ?? "") == "\u{1F600}"
     doc.deinit()
     // 128 open brackets are accepted (then the input ends), the 129th is TooDeep
@@ -936,7 +1049,7 @@ test "surrogate pairs and depth" (alloc: Allocator) {
 
 test "line and column" (alloc: Allocator) {
     let text = "{\n  \"a\": tru\n}"
-    match parse(alloc, text, ParseOptions.default()) {
+    match parse(alloc, text) {
         Ok(d) => {
             d.deinit()
             Err(testing.fail("parsed"))
@@ -961,11 +1074,7 @@ bench "parse 200 KB of records" (alloc: Allocator) {
     }
     text.push(93)?
     measure {
-        let doc = testing.expect_ok(
-            Document,
-            ParseError,
-            parse(alloc, text.as_slice(), ParseOptions.default()),
-        )?
+        let doc = testing.expect_ok(Document, ParseError, parse(alloc, text.as_slice()))?
         doc.deinit()
     }
 }

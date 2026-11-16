@@ -840,7 +840,11 @@ pub fn check_block(
                 say_ty(ck, x)?
                 say(ck, "`")?
                 let l = take(ck)?
-                error_at(ck, "T001", m, bp.end_span, l, &[], &[], None)?
+                say(ck, "end the block with an expression of type `")?
+                say_ty(ck, x)?
+                say(ck, "`, or `return` a value")?
+                let h = take(ck)?
+                error_at(ck, "T001", m, bp.end_span, l, &[], &[], Some(h))?
                 ty = x
             }
         }
@@ -995,13 +999,16 @@ fn finish_closure(
     let bound = bc.v.closure_bound
     bc.v.closure_bound = None  // not the bound of a closure in this one's body
     // `fn(..) _` (D-3031): the result is left to the body, set by its first `return` or its tail (`fix_result`)
+    // No expected `fn` type (`comptime F: type, f: F`, `let f = fn () { .. }`): a left-out result is the body's too
+    // (decision ergo-infer), `void` when the body ends without a value
+    let unbound_result = want.is_none() and cl.ret.is_none()
     let infer_ret = match want {
         Some(f) => state.is_result_hole(ck, f.ret),
-        None => false,
+        None => unbound_result,
     }
     var ret = match want {
         Some(f) => f.ret,  // a left-out result is the expected one (D-1831)
-        None => types.VOID,
+        None => if unbound_result { state.result_hole(ck)? } else { types.VOID },
     }
     if infer_ret and cl.ret.is_some() { ret = types.VOID }  // the written one, below
     var own_set: ?TypeId = None  // the set a `!T` result infers (D-1832)
@@ -1207,9 +1214,18 @@ fn finish_closure(
             }
         }
     }
-    let final_ret = match ck.ts.closure_of(st) {
+    if unbound_result and block_parts(ck, cl.body.i).tail is Some(tn) {
+        note_result_left_out(ck, first_diag, coerce.node_span(ck, tn), None, None)?
+    }
+    var final_ret = match ck.ts.closure_of(st) {
         Some(c) => c.ret,
         None => sema.core.ERR,
+    }
+    if unbound_result and final_ret == types.NEVER {
+        // a body that never ends (`loop { .. }`, `panic(..)`) gives no result type: `void`, as before decision ergo-infer
+        final_ret = types.VOID
+        ck.ts.set_closure_ret(st, final_ret)?
+        if ck.hir.func_mut(cfn) is Some(hf) { hf.ret = final_ret }
     }
     if infer_ret and sema.core.is_err(final_ret) {
         ck.ts.set_closure_call(st, cfn as u32, true)?  // no cascade from a closure whose result failed
@@ -1262,8 +1278,8 @@ fn note_result_source(
     Ok()
 }
 
-/// The note on a T018 at the tail of a closure whose result is left to its body (`fn(..) _`, D-3031): the tail has no
-/// type of its own (`null`, `None`, `.Red`), so the closure's result must be written.
+/// The note on a T018 at the tail of a closure whose result is left to its body (`fn(..) _`, D-3031, or no expected
+/// `fn` type, decision ergo-infer): the tail has no type of its own (`null`, `None`, `.Red`), so the closure's result must be written.
 fn note_result_left_out(
     ck: &mut Checker,
     first: u32,
@@ -1271,21 +1287,31 @@ fn note_result_left_out(
     exp_fn: ?TypeId,
     bound: ?Text,
 ) Abort!void {
-    let from = exp_fn ?? return Ok()
-    match bound {
-        Some(name) => {
-            say(ck, "the bound `")?
-            say_text(ck, name)?
-            say(ck, ": ")?
+    match exp_fn {
+        Some(from) => {
+            match bound {
+                Some(name) => {
+                    say(ck, "the bound `")?
+                    say_text(ck, name)?
+                    say(ck, ": ")?
+                },
+                None => say(ck, "the expected type `")?,
+            }
+            say_ty(ck, from)?
+            say(ck, "` takes the closure's result type from its body")?
         },
-        None => say(ck, "the expected type `")?,
+        // no expected `fn` type (`comptime F: type, f: F`, decision ergo-infer)
+        None => say(
+            ck,
+            "with no expected `fn` type, the closure's left-out result type is its body's",
+        )?,
     }
-    say_ty(ck, from)?
-    say(
-        ck,
-        "` takes the closure's result type from its body; write it when the body cannot give it: ",
-    )?
-    say(ck, "`fn (x) ?u32 { .. }`, `fn (x) !u32 { .. }`")?
+    say(ck, "; write it when the body cannot give it: ")?
+    if exp_fn.is_some() {
+        say(ck, "`fn (x) ?u32 { .. }`, `fn (x) !u32 { .. }`")?
+    } else {
+        say(ck, "`fn () ?u32 { None }`, `fn |n| (x: u32) !u32 { .. }`")?
+    }
     let note = take(ck)?
     var i = first
     while i < ck.ds.len() {

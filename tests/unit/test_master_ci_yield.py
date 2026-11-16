@@ -1,5 +1,5 @@
-"""tools/master_ci.sh yields to a merge queue that has lanes pending (queue_waiting), but not for ever: once the
-newest verdict is older than MASTER_CI_MAX_YIELD it runs.  The function is taken out of the script and run alone;
+"""tools/master_ci.sh yields to an integration train that has lanes pending or under way (queue_waiting), but not
+for ever: once the newest verdict is older than MASTER_CI_MAX_YIELD it runs.  The function is taken out of the script and run alone;
 the verdict's age is set with utime, nothing waits."""
 
 import os
@@ -56,6 +56,14 @@ class QueueWaitingTest(unittest.TestCase):
         self.assertTrue(self.waiting())
         self.verdict(3 * 3600)  # the queue's own full gates have checked what landed meanwhile
         self.assertTrue(self.waiting())
+
+    def test_a_train_under_way_holds_the_run(self):
+        os.makedirs(os.path.join(self.queue, "train"))
+        self.verdict(600)
+        self.assertFalse(self.waiting())
+        with open(os.path.join(self.queue, "train", "0001-lane.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.assertTrue(self.waiting())  # a red train waiting for its fixer runs no gate.sh, but holds the slots
 
     def test_an_old_verdict_ends_the_yield(self):
         self.add_lane()
