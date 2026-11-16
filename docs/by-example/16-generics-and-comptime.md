@@ -62,20 +62,10 @@ pub fn main(env: Env) !void {
     out.println("{} {} {}", max(u8, 3, 9), max(f64, 2.5, -1.0), largest(&[4u32, 11, 7]))?
     var s = Stack(u32, 2).init(0)
     let pushed = [s.push(1), s.push(2), s.push(3)]
-    out.println(
-        "pushed {} {} {}, popped {}",
-        pushed[0],
-        pushed[1],
-        pushed[2],
-        s.pop() ?? 0,
-    )?
+    out.println("pushed {} {} {}, popped {}", pushed[0], pushed[1], pushed[2], s.pop() ?? 0)?
     out.println("fib(30) = {}", FIB_30)?
     out.println("{} {} {}", kind_name(f64), kind_name(bool), kind_name(u8))?
-    out.println(
-        "{} is {} bytes",
-        comptime { @type_of(s).name },
-        comptime { @type_of(s).size },
-    )?
+    out.println("{} is {} bytes", comptime { @type_of(s).name }, comptime { @type_of(s).size })?
     Ok()
 }
 ```

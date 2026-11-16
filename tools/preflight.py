@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I doe
 import lint  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
-FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc")
+FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
 SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/lexer", "charmc/src/parser", "charmc/src/ast", "charmc/src/fmt")
 
 

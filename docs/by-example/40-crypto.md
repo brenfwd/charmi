@@ -20,10 +20,10 @@ crypto = { path = "../../../packages/crypto" }
 
 `src/main.charmi`
 ```charmi
+import crypto.rsa
 import std.collections.List
 import std.crypto.aes
 import std.crypto.ct
-import crypto.rsa
 import std.crypto.secret
 import std.hash
 import std.io

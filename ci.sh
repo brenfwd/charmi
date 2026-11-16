@@ -451,7 +451,7 @@ scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 
 
 # fmt_check: `charmc fmt --check` over the formatted trees (phase 5.2,
 # D-311; charmc's formatter since D-1418, the charmc-only files included).
-FMT_TREES="std examples tests/run tests/reject tests/test tests/fmt charmc"
+FMT_TREES="std examples tests/run tests/reject tests/test tests/fmt charmc docs/by-example"
 fmt_check() {
     # charmc's formatter (D-1418): HEAD's charmc, the wasm route's ($CHARMC) or, in the
     # charmc-only tier, the charmc-build stage's once it has finished.
