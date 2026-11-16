@@ -864,6 +864,31 @@ constant-time portable path (bit-sliced S-box, no secret-indexed table;
 wasm32 always); ChaCha20-Poly1305 is constant time by construction.
 `std.crypto.random` and `std.crypto.ct` link nothing either.
 
+Planned reorganization (docs/decisions/unassigned/awslc-safe.md): one crypto over aws-lc.  Each family slice
+replaces its own placeholder line below with its paragraph.
+
+// family: hash (slice H)
+
+// family: mac (slice M)
+
+// family: kdf (slice M)
+
+// family: password (slice M)
+
+// family: aead (slice A)
+
+// family: unauthenticated (slice U)
+
+// family: kx (slices X, E)
+
+// family: sign (slices X, E, R)
+
+// family: keys (slice P)
+
+// family: x509 (slice P)
+
+// family: tls (slices T1, T2)
+
 ```
 import std.crypto.aes
 import std.crypto.ct
