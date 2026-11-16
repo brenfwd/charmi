@@ -56,6 +56,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 
 ## Rules for every agent
 
+- **Be very terse** in every reply and report, unless the user asks for an explanation.
+
 - **Never wait in the foreground.**  Start a long job with the Bash tool's run_in_background and end the turn (you
   are woken when it exits).  For something you did not start (a log line, a gate verdict, a process, master-ci):
   `./x wait FILE -k REGEX | --pid PID | --master-ci`, also in the background, or the Monitor tool; never a
