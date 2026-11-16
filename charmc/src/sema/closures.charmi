@@ -19,18 +19,23 @@ import hir
 import ids
 import ids.NodeId
 import ids.TypeId
+import macros
 import resolve
 import sema.body.BodyChecker
 import sema.body.NameId
 import sema.body.ScopeId
+import sema.builtins
 import sema.calls
+import sema.closure_try
 import sema.coerce
 import sema.coerce.ExprId
+import sema.control
 import sema.core
 import sema.error_sets
 import sema.escape_attrs
 import sema.expr
 import sema.fnbody
+import sema.helpers
 import sema.impl_result
 import sema.layout_checks
 import sema.macro_body
@@ -61,7 +66,7 @@ import std.mem
 import types
 import types.Ty
 
-fn label(ck: &mut Checker, s: []u8) Abort!Text {
+pub fn label(ck: &mut Checker, s: []u8) Abort!Text {
     say(ck, s)?
     take(ck)
 }
@@ -830,6 +835,10 @@ pub fn check_block(
     } else {
         if div or ct_stopped(ck, bc) {
             ty = types.NEVER
+        } else if bc.v.result_body == Some(blk) and bc.v.closure_set.is_some() {
+            let (t2, ty2) = closure_try.try_void_tail(ck, bc, bp.end_span)?
+            tail = t2
+            ty = ty2
         } else {
             if expected is Some(x) and x != types.VOID and not core.is_err(x) {
                 say(ck, "mismatched types: expected `")?
@@ -1011,7 +1020,19 @@ fn finish_closure(
         None => if unbound_result { state.result_hole(ck)? } else { types.VOID },
     }
     if infer_ret and cl.ret.is_some() { ret = types.VOID }  // the written one, below
-    var own_set: ?TypeId = None  // the set a `!T` result infers (D-1832)
+    var own_set: ?TypeId = None  // the set a `!T` result infers (D-1832), or an unbound result whose body uses `?`
+    let try_infer = infer_ret and
+        cl.ret.is_none() and
+        not not_inferred and
+        closure_try.body_has_try(ck, cl.body.i)?
+    if try_infer {
+        let hole = state.result_hole(ck)?
+        let s = error_sets.new_closure_set(ck, tname, esp)?
+        own_set = Some(s)
+        let own_result = types.make_result(&mut ck.ts, hole, s)?
+        ck.syms.enums.push(own_result)?
+        ret = own_result
+    }
     if cl.ret is Some(rn) {
         let rsp = sema.expr.node_span(ck, rn)
         match inferred_set_ok_node(ck, rn) {
@@ -1169,6 +1190,7 @@ fn finish_closure(
     if own_set is Some(os) { error_sets.begin_closure_set(ck, os)? }
     var cb = BodyChecker.init(ck.alloc, None, Some(cfn), bc.v.owner, nparams)
     cb.v.closure_set = own_set
+    cb.v.closure_bound_infer = infer_ret and exp_fn.is_some()
     if own_set.is_some() and want is Some(f) and types.is_result(&ck.ts, f.ret) {
         cb.v.closure_expected_error = result_arg(ck, f.ret, 1)
     }
@@ -1194,8 +1216,12 @@ fn finish_closure(
         pnodes.as_slice(),
         plocals.as_slice(),
     )
+    let failed_span = cb.v.failed_result_span
     let kept = pat_support.merge_closure_aliases(bc, &cb)
     cb.deinit()  // before `kept?`: the closure's checker is linear
+    if try_infer and closure_try.is_try_result_hole(ck, ret) {
+        types.retarget_result_ok(&mut ck.ts, ret, types.VOID)?
+    }
     kept?
     pnodes.deinit()
     plocals.deinit()
@@ -1205,17 +1231,35 @@ fn finish_closure(
     }
     r?
     if cl.ret.is_none() and want is Some(f) and not sema.core.is_err(f.ret) {
-        if block_parts(ck, cl.body.i).tail is Some(tn) {
-            let tsp = coerce.node_span(ck, tn)
-            if infer_ret {
-                note_result_left_out(ck, first_diag, tsp, exp_fn, bound)?
-            } else {
-                note_result_source(ck, first_diag, tsp, f.ret, exp_fn, bound)?
+        if infer_ret {
+            if result_left_out_at(ck, cl.body.i, failed_span) is Some(at) {
+                note_result_left_out(ck, ResultLeftOut {
+                    first_diag: first_diag,
+                    at: at,
+                    failed_return: failed_span,
+                    exp_fn: exp_fn,
+                    bound: bound,
+                    closure_span: esp,
+                    body: cl.body.i,
+                    try_infer: try_infer,
+                })?
             }
+        } else if block_parts(ck, cl.body.i).tail is Some(tn) {
+            let tsp = coerce.node_span(ck, tn)
+            note_result_source(ck, first_diag, tsp, f.ret, exp_fn, bound)?
         }
     }
-    if unbound_result and block_parts(ck, cl.body.i).tail is Some(tn) {
-        note_result_left_out(ck, first_diag, coerce.node_span(ck, tn), None, None)?
+    if unbound_result and result_left_out_at(ck, cl.body.i, failed_span) is Some(at) {
+        note_result_left_out(ck, ResultLeftOut {
+            first_diag: first_diag,
+            at: at,
+            failed_return: failed_span,
+            exp_fn: None,
+            bound: None,
+            closure_span: esp,
+            body: cl.body.i,
+            try_infer: try_infer,
+        })?
     }
     var final_ret = match ck.ts.closure_of(st) {
         Some(c) => c.ret,
@@ -1278,18 +1322,49 @@ fn note_result_source(
     Ok()
 }
 
-/// The note on a T018 at the tail of a closure whose result is left to its body (`fn(..) _`, D-3031, or no expected
-/// `fn` type, decision ergo-infer): the tail has no type of its own (`null`, `None`, `.Red`), so the closure's result must be written.
-fn note_result_left_out(
-    ck: &mut Checker,
-    first: u32,
-    tail: Span,
+/// Where a closure whose result is left to its body (`fn(..) _`, D-3031, or no expected `fn` type, decision
+/// ergo-infer) failed to give it, for `note_result_left_out`.
+const ResultLeftOut = struct {
+    /// The first diagnostic of the closure's body.
+    first_diag: u32,
+    /// The body's tail, else its first `return` value that failed.
+    at: Span,
+    /// The first `return` value that failed (`BodyVars.failed_result_span`).
+    failed_return: ?Span,
+    /// The expected `fn` type, and the bound it comes from (D-2732); `None` with no expected `fn` type.
     exp_fn: ?TypeId,
     bound: ?Text,
-) Abort!void {
-    match exp_fn {
+    /// The closure literal and its body block, whose header the help writes.
+    closure_span: Span,
+    body: NodeId,
+    /// The result is an error union because the body uses `?` (decision closure-try-infer).
+    try_infer: bool,
+}
+
+/// The tail of `body`, else the `return` value that failed to set the closure's result.
+fn result_left_out_at(ck: &mut Checker, body: NodeId, failed_return: ?Span) ?Span {
+    match block_parts(ck, body).tail {
+        Some(tn) => Some(coerce.node_span(ck, tn)),
+        None => failed_return,
+    }
+}
+
+/// `fn |..| (..) <result> { .. }`: the closure's own header with the result `result` written.
+fn say_closure_with_result(ck: &mut Checker, w: &ResultLeftOut, result: []u8) Abort!void {
+    say(ck, "`")?
+    say_closure_head(ck, w.closure_span, w.body)?
+    say(ck, " ")?
+    say(ck, result)?
+    say(ck, " { .. }`")
+}
+
+/// The note on a T018 at the tail (or first `return`) of a closure whose result is left to its body: the expression
+/// has no type of its own (`null`, `None`, `.Red`), so the closure's result must be written.  The T018s closure_try
+/// reported about the result itself (tagged `diagnostics.TAG_CLOSURE_TRY_RESULT`) carry their own help and get no note.
+fn note_result_left_out(ck: &mut Checker, w: ResultLeftOut) Abort!void {
+    match w.exp_fn {
         Some(from) => {
-            match bound {
+            match w.bound {
                 Some(name) => {
                     say(ck, "the bound `")?
                     say_text(ck, name)?
@@ -1307,30 +1382,82 @@ fn note_result_left_out(
         )?,
     }
     say(ck, "; write it when the body cannot give it: ")?
-    if exp_fn.is_some() {
-        say(ck, "`fn (x) ?u32 { .. }`, `fn (x) !u32 { .. }`")?
+    if w.try_infer {
+        say_closure_with_result(ck, &w, "!?T")?
     } else {
-        say(ck, "`fn () ?u32 { None }`, `fn |n| (x: u32) !u32 { .. }`")?
+        say_closure_with_result(ck, &w, "?T")?
+        say(ck, ", ")?
+        say_closure_with_result(ck, &w, "!T")?
     }
+    say(ck, ", for the type `T` it gives")?
     let note = take(ck)?
-    var i = first
+    var i = w.first_diag
     while i < ck.ds.len() {
         let id = ck.ds.item(i)
         i = i +% 1
         let d = ck.ds.get(id) ?? continue
         if &d.code != "T018" or d.severity != diagnostics.Severity.Error { continue }
-        if d.span.file == tail.file and d.span.start >= tail.start and d.span.end <= tail.end {
+        if d.tag == diagnostics.TAG_CLOSURE_TRY_RESULT { continue }
+        let in_return = match w.failed_return {
+            Some(fr) => span_within(d.span, fr),
+            None => false,
+        }
+        if span_within(d.span, w.at) or in_return {
             ck.ds.add_note(id, note)?
         }
     }
     Ok()
 }
 
-/// A closure whose result is left to its body (`fn(..) _`, D-3031) gets `t` as its result: the first `return`'s value
-/// or its tail's.  A comptime-only `t` is C008 (the call function runs at run time).
+fn span_within(inner: Span, outer: Span) bool {
+    inner.file == outer.file and inner.start >= outer.start and inner.end <= outer.end
+}
+
+fn is_ws(c: u8) bool {
+    c == b' ' or c == b'\t' or c == b'\n' or c == b'\r'
+}
+
+/// Writes the closure literal's header `fn |..| (..)` from `esp` up to `body`.
+pub fn say_closure_head(ck: &mut Checker, esp: Span, body: NodeId) Abort!void {
+    let bsp = coerce.node_span(ck, body)
+    if esp.file != bsp.file or bsp.start <= esp.start {
+        return say(ck, "fn (..)")
+    }
+    let src = ck.ds.file_text(esp.file).slice(esp.start as usize, bsp.start as usize) ?? ""
+    var end = src.len
+    while end > 0 and is_ws(src[end - 1]) { end = end - 1 }
+    let trimmed = src.slice(0, end) ?? ""
+    if trimmed.len == 0 { return say(ck, "fn (..)") }
+    var in_ws = false
+    for c in trimmed {
+        if is_ws(c) {
+            in_ws = true
+        } else {
+            if in_ws {
+                ck.buf.push(b' ')?
+                in_ws = false
+            }
+            ck.buf.push(c)?
+        }
+    }
+    Ok()
+}
+
+pub fn say_current_closure_head(ck: &mut Checker, bc: &BodyChecker) Abort!void {
+    let body = bc.v.result_body ?? return say(ck, "fn (..)")
+    let f = bc.v.hfn ?? return say(ck, "fn (..)")
+    let hf = ck.hir.func(f) ?? return say(ck, "fn (..)")
+    say_closure_head(ck, hf.span, body)
+}
+
 /// Converts `h0`, a value of a closure whose result `ret` an earlier `return` fixed, to `ret`; a mismatch names that
 /// `return` (`BodyVars.result_check`).
-fn to_fixed_result(ck: &mut Checker, bc: &mut BodyChecker, h0: ExprId, ret: TypeId) Abort!ExprId {
+pub fn to_fixed_result(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h0: ExprId,
+    ret: TypeId,
+) Abort!ExprId {
     let saved = bc.v.result_check
     bc.v.result_check = Some(coerce.hspan(ck, h0))
     let h1 = coerce.use_value_as(ck, bc, h0, Some(ret))?
@@ -1355,11 +1482,12 @@ pub fn result_value(
     node: NodeId,
     blk: ?NodeId,
 ) Abort!?ExprId {
-    if blk is Some(b) {
-        let body = bc.v.result_body ?? return Ok(None)
-        if body != b { return Ok(None) }  // a nested block's tail
-    }
+    let body = bc.v.result_body ?? return Ok(None)
+    if blk is Some(b) and body != b { return Ok(None) }  // a nested block's tail
     let ret = coerce.hfn_ret(ck, bc) ?? return Ok(None)
+    if bc.v.closure_set.is_some() {
+        return Ok(Some(closure_try.try_result_value(ck, bc, node, ret)?))
+    }
     if not state.is_result_hole(ck, ret) {
         if blk.is_none() { return Ok(None) }  // a later `return`: checked against the result as usual
         // the tail after a `return` fixed the result: checked against it like a later `return`
@@ -1372,9 +1500,11 @@ pub fn result_value(
         // a `return` inside `node` set the result (`if c { return 1 } else { 2 }`)
         return Ok(Some(to_fixed_result(ck, bc, h0, now)?))
     }
-    let h = coerce.materialize(ck, bc, h0, None)?
+    let h1 = coerce.use_value(ck, bc, h0)?
+    let h = coerce.materialize(ck, bc, h1, None)?
     let t = coerce.hty(ck, h)
     if t == types.NEVER { return Ok(Some(h)) }  // `return panic(..)`: nothing learnt
+    if sema.core.is_err(t) { bc.v.failed_result_span = Some(coerce.node_span(ck, node)) }
     let fixed = fix_result(ck, bc, t, coerce.hspan(ck, h))?
     if sema.core.is_err(fixed) { return Ok(Some(sema.expr.err_expr(ck, coerce.hspan(ck, h))?)) }
     Ok(Some(h))
@@ -1383,12 +1513,22 @@ pub fn result_value(
 /// The body of a closure whose result is left to it (`fn(..) _`, D-3031): checked with no expected type; its tail or
 /// its first `return` sets the result (`result_value`); a body with neither returns `void` (or `never`).
 fn inferred_body(ck: &mut Checker, cb: &mut BodyChecker, body: NodeId) Abort!ExprId {
+    let errors_before = ck.ds.error_count()
     cb.v.result_body = Some(body)
     let h = check_block(ck, cb, body, None, None, None)?
     let ret = coerce.hfn_ret(ck, cb) ?? return Err(Abort.Internal)
     if state.is_result_hole(ck, ret) {
         let t = fix_result(ck, cb, coerce.hty(ck, h), coerce.hspan(ck, h))?
         if t == types.VOID { ck.v.void_result_closure = Some(coerce.node_span(ck, body)) }
+    } else if closure_try.is_try_result_hole(ck, ret) {
+        if ck.ds.error_count() > errors_before {
+            let _ = closure_try.fail_try_result(ck, cb, ret)?
+        } else if cb.v.saw_err_exit {
+            closure_try.report_try_only_err(ck, cb, cb.v.err_exit_span)?
+            let _ = closure_try.fail_try_result(ck, cb, ret)?
+        } else {
+            let _ = closure_try.fix_try_result(ck, cb, ret, types.VOID, coerce.node_span(ck, body))?
+        }
     }
     Ok(h)
 }
@@ -1558,6 +1698,20 @@ pub fn fitted_fn(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort!
     let f = widening_thunk(ck, fit, target, sp)?
     error_sets.record_closure_thunk(ck, fit.call, target, f)?
     Ok(Some(f))
+}
+
+/// Every variant of the resolved closure error set `s` fits into `e` (by name and payload, or through one visible
+/// `@from` lift of `e`), so a `Result(T, s)` value widens into `Result(T, e)` (decision closure-try-infer).
+pub fn closure_set_fits(ck: &mut Checker, s: TypeId, e: TypeId, sp: Span) Abort!bool {
+    match ck.ts.error_set_of(s) {
+        Some(es) => if es.owner.is_some() or not es.resolved { return Ok(false) },
+        None => return Ok(false),
+    }
+    if ck.ts.enum_of(e).is_none() or types.is_error_set(&ck.ts, e) { return Ok(false) }
+    var missing = List(types.EnumVariant).init(ck.alloc)
+    defer missing.deinit()
+    missing_variants(ck, s, e, sp, &mut missing)?
+    Ok(missing.len() == 0)
 }
 
 /// The variants of set `s` that `e` lacks: neither `e`'s variant of that name and payload nor, through one `@from` of
@@ -1968,7 +2122,7 @@ fn closure_body(
             sema.expr.scope_define_h(ck, cb, root, p.name, p.hygiene, pl)?
         }
     }
-    var body = if state.is_result_hole(ck, ret) {
+    var body = if state.is_result_hole(ck, ret) or closure_try.is_try_result_hole(ck, ret) {
         inferred_body(ck, cb, cl.body.i)?
     } else {
         check_block(ck, cb, cl.body.i, Some(ret), None, None)?

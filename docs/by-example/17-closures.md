@@ -126,8 +126,9 @@ first: 14, big: true
   that calls such a closure takes it as `&mut F` (`call_twice` above) or rebinds it, `var f = f`.
 - A bound may leave the result to the closure, `comptime F: fn(&mut u32) _, f: F`: the closure's result is what
   its body gives (its tail, or its first `return`), and the callee names it `F.result`, so a helper returns whatever
-  its closure returns.  A body that cannot give a type (`None`, `Ok(x)`, a `?`) writes the result:
-  `fn (x) ?u32 { .. }`.
+  its closure returns.  A body that uses `?` on an error union gets an error-union result `S!T`, its own error set
+  `S` and the type `T` its tail gives (decision closure-try-infer).  A body that cannot give a type (`None`,
+  `Ok(x)`, a `?` on an optional) writes the result: `fn (x) ?u32 { .. }`.
 - `sort_by` takes a comparison, `find` and `position` take a predicate.
 
 Previous: [Generics and comptime](16-generics-and-comptime.md) | [Index](README.md) | Next: [Linear types and defer](18-linear-types-and-defer.md)

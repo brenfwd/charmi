@@ -49,6 +49,9 @@ const Sq = struct {
 
 fn area_of(comptime S: Shape, s: &S, scale: u32) u32 { s.area() *% scale }
 
+const StepErr = enum { Zero }
+fn step_check(x: u32) StepErr!u32 { if x == 0 { Err(StepErr.Zero) } else { Ok(x) } }
+
 pub fn main(env: Env) void {
     let ok = apply(fn (n, lim) { (n as i64) < *lim }, 1)
     let cap: u32 = 3
@@ -60,6 +63,10 @@ pub fn main(env: Env) void {
     _ = tick()
     let half = apply_any(6, fn (h) { (h / 2) as u64 })
     _ = half
+    let fallible = fn (z: u32) { step_check(z)? +% 1 }
+    let tried = apply_any(5, fn (w) { step_check(w)? +% 2 })
+    _ = fallible
+    _ = tried
     var a: u32 = 1
     var b: u32 = 2
     mem.swap(&mut a, &mut b)
@@ -136,6 +143,10 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertIn("half: u64", self.hover("let half", len("let ")))
         # the call hovers as its instance: the result is the closure's
         self.assertIn(") u64", self.hover("apply_any(6", 1))
+        # decision closure-try-infer: `?` in the body infers an error-union result, shown on the closure and the call
+        self.assertIn("{ Zero }!u32", self.hover("let fallible", len("let ")))
+        self.assertIn("{ Zero }!u32", self.hover("let tried", len("let ")))
+        self.assertIn("{ Zero }!u32", self.hover("apply_any(5", 1))
 
     def test_impl_fn_result(self):
         # D-3030: the signature shows `impl fn(..)` as written; the returned closure's parameter has its type
