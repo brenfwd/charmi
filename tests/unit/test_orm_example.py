@@ -11,16 +11,21 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import sqlite_build  # noqa: E402
+
 LIBRARY = os.path.join(ROOT, "examples", "orm", "orm")
 TIMEOUT = 300
 
 PRELUDE = """import orm.sql
+import std.db.sqlite
 
 const User = struct {
     @sql.primary_key pub id: i64,
@@ -35,7 +40,7 @@ const Post = struct {
     pub title: []u8,
 }
 
-const Db = sql.Database(struct { pub users: User, pub posts: Post })
+const Db = sql.Database(struct { pub users: User, pub posts: Post }, sqlite.Driver)
 
 fn run(db: &mut Db) sql.DbError!void {
     let min: i32 = 3
@@ -103,7 +108,9 @@ def package(d: str, main: str) -> None:
 
 
 def charmc(d: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(compiler.command() + list(args), cwd=d, capture_output=True, text=True, timeout=TIMEOUT)
+    """`charmc ARGS` in `d`, linking the static libsqlite3.a of tools/sqlite_build.py (std.sqlite3)."""
+    link = ["--link-arg=-L" + sqlite_build.host_lib_dir()]
+    return subprocess.run(compiler.command() + list(args) + link, cwd=d, capture_output=True, text=True, timeout=TIMEOUT)
 
 
 def check(query: str) -> subprocess.CompletedProcess:
@@ -119,7 +126,7 @@ def doc_example() -> str:
     lines = [m.group(1) for m in re.finditer(r"^//     (.*)$", header, re.M)]
     body = [line for line in lines if not line.startswith(("const ", "    ", "}"))]
     types = [line for line in lines if line not in body]
-    return ("import orm.sql\n\n" + "\n".join(types) + "\n\npub fn main(env: Env) !void {\n    defer env.finish()\n"
+    return ("import orm.sql\nimport std.db.sqlite\n\n" + "\n".join(types) + "\n\npub fn main(env: Env) !void {\n    defer env.finish()\n"
             "    var out = env.stdout()\n    let alloc = env.allocator()\n"
             + "".join("    " + line + "\n" for line in body) + "    Ok()\n}\n")
 
@@ -129,6 +136,7 @@ def doc_example() -> str:
 # OFFSET take `$n`, OFFSET without LIMIT runs, text literals keep `'` and
 # non-ASCII bytes, an aggregate in HAVING makes a grouped query.
 RUN_MAIN = r"""import orm.sql
+import std.db.sqlite
 
 const Emp = struct {
     @sql.primary_key pub id: i64,
@@ -137,7 +145,7 @@ const Emp = struct {
     pub level: i32,
 }
 
-const Db = sql.Database(struct { pub emps: Emp })
+const Db = sql.Database(struct { pub emps: Emp }, sqlite.Driver)
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -228,14 +236,14 @@ tx 3
 
 
 def sqlite_version() -> str:
-    """The version vendor/sqlite/VERSION names (`SQLite amalgamation 3.54.1 ..`)."""
-    with open(os.path.join(LIBRARY, "vendor", "sqlite", "VERSION"), encoding="utf-8") as f:
-        return re.match(r"SQLite amalgamation (\S+)", f.read()).group(1)
+    """The version third_party/deps.toml pins."""
+    return sqlite_build.SQLITE_VERSION
 
 
 # A fixed buffer too small for the connection's allocations: every size either runs or fails with an error
 # (the rows pushed before the failure are released by `List.push`, the row being pushed by the disposable Row).
 OOM_MAIN = r"""import orm.sql
+import std.db.sqlite
 import std.heap
 import std.mem.Allocator
 
@@ -244,7 +252,7 @@ const Emp = struct {
     pub name: []u8,
 }
 
-const Db = sql.Database(struct { pub emps: Emp })
+const Db = sql.Database(struct { pub emps: Emp }, sqlite.Driver)
 
 fn run_in(alloc: Allocator) sql.DbError!usize {
     var db = Db.open(alloc, ":memory:")?
@@ -283,8 +291,8 @@ pub fn main(env: Env) !void {
 class QueryErrorTests(unittest.TestCase):
     def test_two_primary_keys_are_an_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
-            package(d, "import orm.sql\n\nconst T = struct { @sql.primary_key pub a: i64, @sql.primary_key pub b: i64 }\n"
-                       "const Db = sql.Database(struct { pub ts: T })\n\n"
+            package(d, "import orm.sql\nimport std.db.sqlite\n\nconst T = struct { @sql.primary_key pub a: i64, @sql.primary_key pub b: i64 }\n"
+                       "const Db = sql.Database(struct { pub ts: T }, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -307,8 +315,8 @@ class QueryErrorTests(unittest.TestCase):
     def test_too_many_tables_is_an_error_at_the_field(self) -> None:
         tables = "".join(f"pub t{i}: T, " for i in range(17))
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
-            package(d, "import orm.sql\n\nconst T = struct { @sql.primary_key pub a: i64 }\n"
-                       f"const Db = sql.Database(struct {{ {tables}}})\n\n"
+            package(d, "import orm.sql\nimport std.db.sqlite\n\nconst T = struct { @sql.primary_key pub a: i64 }\n"
+                       f"const Db = sql.Database(struct {{ {tables}}}, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)

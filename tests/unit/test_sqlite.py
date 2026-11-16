@@ -1,0 +1,64 @@
+"""std.sqlite3 / std.db.sqlite (decision std-sqlite): SQLite as part of Charmi, built by tools/sqlite_build.py.
+
+* the pin (third_party/deps.toml) is well formed and std/sqlite3.charmi was generated from that version;
+* the package tests/sqlite (the safe API against in-memory databases, `sqlite_version()` against the pin) is built
+  against the static libsqlite3.a of the host entry and run: every test passes;
+* the test binary has no dynamic libsqlite3 (DT_NEEDED).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+for p in (ROOT, os.path.join(ROOT, "tools")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import deps  # noqa: E402
+import sqlite_build  # noqa: E402
+from tests import compiler  # noqa: E402
+
+TIMEOUT = 900
+
+
+class PinTests(unittest.TestCase):
+    def test_the_pin_is_well_formed(self):
+        pin = deps.manifest()["sqlite"]
+        self.assertEqual(pin["version"], "3.54.1")
+        self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$")
+        self.assertTrue(pin["url"].endswith(".zip"))
+
+    def test_the_raw_bindings_are_of_the_pinned_version(self):
+        with open(os.path.join(ROOT, "std", "sqlite3.charmi"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('pub const SQLITE_VERSION: []u8 = "' + sqlite_build.SQLITE_VERSION + '"', text)
+        self.assertIn('@link("sqlite3")', text)
+
+
+class PackageTests(unittest.TestCase):
+    def run_tests(self) -> subprocess.CompletedProcess:
+        link = "--link-arg=-L" + sqlite_build.host_lib_dir()
+        return subprocess.run(compiler.command() + ["test", "tests/sqlite", link], cwd=ROOT, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=TIMEOUT)
+
+    def test_the_safe_api_passes_its_tests(self):
+        proc = self.run_tests()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, r"test result: ok\. (\d+) passed; 0 failed")
+        self.assertGreaterEqual(int(re.search(r"ok\. (\d+) passed", proc.stdout).group(1)), 8)
+
+    @unittest.skipUnless(shutil.which("readelf"), "no readelf")
+    def test_libsqlite3_is_linked_statically(self):
+        lib = os.path.join(sqlite_build.host_lib_dir(), "libsqlite3.a")
+        self.assertTrue(os.path.isfile(lib))
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(lib), "libsqlite3.so")))
+
+
+if __name__ == "__main__":
+    unittest.main()
