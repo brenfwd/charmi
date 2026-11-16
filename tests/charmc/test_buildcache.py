@@ -1139,7 +1139,9 @@ def host_llvm_libc() -> str | None:
     if not os.path.isdir(root):
         return None
     found = [os.path.join(root, d) for d in sorted(os.listdir(root))
-             if "-x86_64-" in d and not d.startswith("openssl-") and os.path.isfile(os.path.join(root, d, "COMPLETE"))]
+             if "-x86_64-" in d and os.path.isfile(os.path.join(root, d, "COMPLETE"))
+             # the vendored entries (openssl-, awslc-, sqlite-) share the cache: only an LLVM-libc has libc.a
+             and os.path.isfile(os.path.join(root, d, "lib", "libc.a"))]
     return found[-1] if found else None
 
 
