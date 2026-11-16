@@ -211,6 +211,27 @@ comma, so a reason may follow (`// fmt-allow: unwrap checked above`).  A string 
 A name in `// fmt-allow:` that no plugin defines is a warning (`warning[fmt-allow]`), so a misspelling does not
 silently silence nothing; `--rule FILE` does not warn, since the package's other plugins are not loaded then.
 
+### In the editor
+
+The language server (`charmc lsp`) runs the package's plugins on each open file when it publishes the file's
+diagnostics: every lint, forbid and rewrite finding is a diagnostic with source `charmi-fmt` and the rule's name as
+its code, an error for a forbidden match, a warning for a lint and an information for a rewrite (after
+`[fmt.rules]`), shown from where `charmc fmt` reports it to the end of the match on that line.  Its quick fixes:
+
+* *Apply fmt rule `NAME`* (a rewrite rule, preferred): the match replaced by the rule's `rewrite`, as `charmc fmt`
+  would write it (before formatting);
+* *Allow `NAME` on this line (// fmt-allow)*: `// fmt-allow: NAME` on a new line above the finding's line with
+  its indentation, or `NAME,` added to the `// fmt-allow:` comment already alone on that line.
+
+The findings of a text are cached in the build cache (`$XDG_CACHE_HOME/charmi/fmt/`, `charmi cache stats` and
+`clean` count it; `CHARMI_NO_CACHE` turns it off), keyed by the text, the loaded rules (the plugins and
+`[fmt.rules]`) and the compiler, so reopening or reanalyzing a text does not match the rules again.  A mistake in
+`[fmt]` or a plugin goes to the server's log (in VS Code, the *Charmi Language Server* output) as `charmc fmt`
+prints it; the rules that loaded still run.  The program of rules with `where` / `fix` code is started once and
+kept while the plugins stay the same.  The
+`fmtPlugins: false` initialization option turns the findings off; in VS Code, the setting
+`charmi.fmtPlugins.enable`.
+
 ### One-shot rules
 
 `charmc fmt --rule FILE [--check] PATHS` runs only FILE's rules (not the charmi.toml plugins) and does not

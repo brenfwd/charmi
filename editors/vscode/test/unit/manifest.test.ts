@@ -23,6 +23,7 @@ describe("package.json", () => {
     const props = Object.keys(pkg.contributes.configuration.properties).sort();
     expect(props).toEqual([
       "charmi.audit.command",
+      "charmi.fmtPlugins.enable",
       "charmi.server.args",
       "charmi.server.bundled",
       "charmi.server.command",

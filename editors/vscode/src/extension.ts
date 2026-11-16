@@ -38,6 +38,7 @@ import {
   DEFAULT_BUNDLED_MODE,
   describeLaunch,
   findBundledServer,
+  initializationOptions,
   labelBundledLenses,
   launchProblem,
   NEEDS_NATIVE_COMMAND,
@@ -115,7 +116,7 @@ function setStatus(text: string, severity: vscode.LanguageStatusSeverity, detail
   status.busy = text.includes("starting");
 }
 
-function readSettings(): ServerSettings & { enable: boolean; bundled: BundledMode; target: string } {
+function readSettings(): ServerSettings & { enable: boolean; bundled: BundledMode; target: string; fmtPlugins: boolean } {
   const cfg = vscode.workspace.getConfiguration("charmi");
   return {
     enable: cfg.get<boolean>("server.enable", true),
@@ -125,6 +126,7 @@ function readSettings(): ServerSettings & { enable: boolean; bundled: BundledMod
     cwd: cfg.get<string>("server.cwd"),
     env: cfg.get<Record<string, string>>("server.env"),
     target: (cfg.get<string>("target") ?? "").trim(),
+    fmtPlugins: cfg.get<boolean>("fmtPlugins.enable", true),
   };
 }
 
@@ -274,7 +276,7 @@ async function startClient(): Promise<void> {
       { scheme: "file", language: "charmi" },
       { scheme: "untitled", language: "charmi" },
     ],
-    initializationOptions: settings.target !== "" ? { target: settings.target } : undefined,
+    initializationOptions: initializationOptions(settings.target, settings.fmtPlugins),
     synchronize: { fileEvents: watcher },
     outputChannel: output,
     traceOutputChannel: traceOutput,
@@ -473,8 +475,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       ),
     ),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("charmi.server") || e.affectsConfiguration("charmi.target")) {
-        log("charmi.server or charmi.target settings changed");
+      if (
+        e.affectsConfiguration("charmi.server") ||
+        e.affectsConfiguration("charmi.target") ||
+        e.affectsConfiguration("charmi.fmtPlugins")
+      ) {
+        log("charmi.server, charmi.target or charmi.fmtPlugins settings changed");
         void restartServer();
       }
     }),
