@@ -890,7 +890,17 @@ capped by `ScryptParams.max_mem`) derive keys.  Tests: RFC 5869 A.1-A.3, RFC 607
 store); `password.verify(stored, attempt)?` is `BadTag` for a wrong password and `BadEncoding` for a record it does not
 read; `password.needs_rehash(stored)` finds records below the current cost.  `hash_pbkdf2` writes the FIPS-approved form.
 
-// family: aead (slice A)
+**AEAD and boxes** (`std.crypto.aead`, `std.crypto.box`; over aws-lc).  `aead.Key(algo).generate(rng)` /
+`.from(&secret)` (algo: `Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`, `XChaCha20Poly1305`, `Aes256GcmSiv`) owns the cipher
+context (linear, `deinit` wipes; `Sync`).  `key.seal(nonce, aad, &mut list)` encrypts in place and appends the 16-byte
+tag; `key.open(nonce_bytes, aad, &mut list)` is `BadTag` for any wrong key, nonce, aad or altered byte (and empties the
+list).  A `Nonce(algo)` is linear and consumed by `seal`, so reusing one is a use-after-move error; they come from
+`var s = key.sealer(prefix)` (counter nonces; `s.seal(&key, aad, &mut buf)`, `NonceExhausted` at 2^64-1; the receiver's
+`key.opener(prefix)` follows the same sequence), from `Nonce(.XChaCha20Poly1305).random(rng)` (the only algorithm whose nonce is long enough
+for random choice; for the others it is a compile error), or from `Nonce.from_wire_unchecked`.  Use `.Aes256GcmSiv` when
+a nonce might repeat.  `seal_into` / `open_into` write to caller slices.  `crypto.box.seal(rng, &secret, msg, alloc)` /
+`crypto.box.open(&secret, blob, alloc)` is the one-call form: `version || nonce || ciphertext || tag` (XChaCha20-Poly1305, random
+nonce, version byte authenticated).  The tests run against the static aws-lc (`tests/unit/test_std_crypto_aead.py`).
 
 // family: unauthenticated (slice U)
 
