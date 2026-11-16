@@ -291,7 +291,8 @@ class MoveForwardTests(CodegenTestCase):
         self.assertIn("llvm.memcpy", body)
 
 
-# Two block-scoped arrays a stack slot could share, and one whose raw address is taken (codegen.lifetimes).
+# Two block-scoped arrays a stack slot could share; in `escaping`, a pointer cast keeps every borrowed local's slot
+# (codegen.lifetimes).
 SCOPED_LOCALS = """\
 fn fill(xs: &mut [512]u64, v: u64) u64 {
     for i in 0usize..512 { xs[i] = v }
@@ -308,16 +309,21 @@ fn scoped(n: u64) u64 {
         var second: [512]u64 = [0u64] ** 512
         t = t +% fill(&mut second, n)
     }
+    t
+}
+
+fn escaping(n: u64) u64 {
+    var t: u64 = 0
     if n > 3 {
         var raw: [512]u64 = [0u64] ** 512
         let p = &mut raw as *mut [512]u64
-        t = t +% fill(unsafe { &mut *p }, n)
+        t = fill(unsafe { &mut *p }, n)
     }
     t
 }
 
 pub fn main() i32 {
-    (scoped(5) -% 15).truncate(i32)
+    (scoped(5) +% escaping(5) -% 15).truncate(i32)
 }
 """
 
@@ -326,7 +332,7 @@ class LifetimeMarkerTests(CodegenTestCase):
     """`llvm.lifetime.start/end` for scoped locals (codegen.lifetimes): at -O1 and above with
     CHARMI_LIFETIME_MARKERS=1 (phase A, until the wasm seed makes them), never for a local whose address escapes."""
 
-    def scoped_ir(self, level: str, markers: bool) -> str:
+    def scoped_ir(self, level: str, markers: bool, fn: str = "scoped") -> str:
         src = os.path.join(self.tmp, "scoped.charmi")
         with open(src, "w", encoding="utf-8") as f:
             f.write(SCOPED_LOCALS)
@@ -338,7 +344,7 @@ class LifetimeMarkerTests(CodegenTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.run_exe(exe).returncode, 0)
         with open(ll, encoding="utf-8") as f:
-            m = re.search(r"^define internal i64 @charmi\.scoped\(.*?^}", f.read(), re.M | re.S)
+            m = re.search(r"^define internal i64 @charmi\." + fn + r"\(.*?^}", f.read(), re.M | re.S)
         self.assertIsNotNone(m)
         return m.group(0)
 
@@ -349,7 +355,7 @@ class LifetimeMarkerTests(CodegenTestCase):
         body = self.scoped_ir("O2", True)
         self.assertTrue(self.marked(body, "first"), body)
         self.assertTrue(self.marked(body, "second"), body)
-        self.assertFalse(self.marked(body, "raw"), body)
+        self.assertFalse(self.marked(self.scoped_ir("O2", True, "escaping"), "raw"))
 
     def test_off_without_the_variable_and_at_o0(self):
         self.assertNotIn("llvm.lifetime", self.scoped_ir("O2", False))
