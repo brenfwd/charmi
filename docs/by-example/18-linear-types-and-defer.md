@@ -70,8 +70,9 @@ second call failed: true
 - Defers run in reverse order: `b` is closed before `a`.
 - `defer x.close()` right after creating `x` runs at every exit of the block where `x` is still live. Where `x` was
   handed on (`Ok(c)` in `dial`) or consumed by hand, it does not run, so one `defer` is right on every path: no
-  release on the success path, no double close. A leftover `x.close()` written by hand after the `defer` is legal but
-  dead (it only disarms the `defer`): delete it.
+  release on the success path, no double close. A leftover `x.close()` written by hand right before the exit is legal
+  but dead (it only disarms the `defer`): warning `W010` says to delete it.  A `defer` whose value is handed off
+  before every exit never runs: warning `W011` labels each hand-off.
 - In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
   `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
 - Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L005`): release the
