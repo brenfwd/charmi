@@ -9,6 +9,7 @@
 # asm_base.h, boringssl_prefix_symbols*.h, span.h (C++), e_os2.h).  Not bound (bindgen's
 # skips, listed in the output as `// skipped`): function-like and non-constant macros,
 # the 60 `*_it` ASN.1 template globals, function types that are not pointers.
+# Parameters in tools/awslc_noescape.txt (a reviewed allowlist) get `@noescape`.
 set -eu
 cd "$(dirname "$0")/.."
 out=${1:-std/awslc.charmi}
@@ -22,6 +23,7 @@ done > "$tmp/awslc_all.h"
 "$charmc" bindgen "$tmp/awslc_all.h" -o "$tmp/raw.charmi" \
     --clang-arg "-I$src" --target x86_64-unknown-linux-gnu \
     --allow '.*/include/openssl/.*\.h' --link crypto --pub
+uv run python tools/awslc_noescape.py tools/awslc_noescape.txt "$tmp/raw.charmi"
 cat tools/awslc_doc.txt "$tmp/raw.charmi" > "$out"
 uv run python tools/awslc_noescape.py "$out"
 "$charmc" fmt "$out"

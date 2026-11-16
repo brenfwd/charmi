@@ -48,29 +48,6 @@ pub fn Digest(comptime N: usize) type {
     }
 }
 
-// Input reaches aws-lc through a stack buffer: std.awslc's externs carry no `@noescape` (bindgen
-// cannot know that a C function does not keep a pointer), so handing out `data.ptr` would make every
-// `update` and `io.Writer.write` keep its input.  One copy per 1 KiB is small beside the hash itself.
-const STAGE_LEN: usize = 1024
-
-const Stage = struct {
-    buf: [STAGE_LEN]u8,
-
-    // Copies the next piece of `data` from `at` into the buffer; returns its length.
-    fn fill(self: &mut Stage, data: []u8, at: usize) usize {
-        let left = data.len -% at
-        let n = if left < STAGE_LEN { left } else { STAGE_LEN }
-        for i in 0..n {
-            let b = data.get(at +% i) ?? return i
-            self.buf[i % STAGE_LEN] = *b
-        }
-        n
-    }
-
-    // The buffer, for a C call.
-    fn ptr(self: &mut Stage) *u8 { unsafe { @bit_cast(*u8, &mut self.buf as *mut [STAGE_LEN]u8) } }
-}
-
 // The aws-lc context of a low-level algorithm is kept as 8-byte-aligned words: the largest
 // alignment of any `*_CTX` here is 8, and the size is the C struct's (checked by std.awslc).
 fn ctx_words(comptime a: algo.HashAlgo) usize {
@@ -119,16 +96,10 @@ pub fn Hasher(comptime a: algo.HashAlgo) type {
         }
 
         /// Hashes `data` (any split of the input gives the same digest).
-        pub fn update(self: &mut Self, data: []u8) void {
+        pub fn update(self: &mut Self, @noescape data: []u8) void {
             let p = unsafe { @bit_cast(*mut u8, &mut self.state as *mut [ctx_words(a)]u64) }
-            var stage = Stage { buf: [0u8] ** STAGE_LEN }
-            var at: usize = 0
-            while at < data.len {
-                let n = stage.fill(data, at)
-                // SAFETY: `p` is the context `init` set up; `stage.ptr()` is valid for `n` bytes.
-                unsafe { update_ctx(a, p, stage.ptr(), n) }
-                at = at +% n
-            }
+            // SAFETY: `p` is the context `init` set up; `data.ptr` is valid for `data.len` bytes.
+            unsafe { update_ctx(a, p, data) }
         }
 
         /// The digest of everything hashed so far; consumes the hasher (`copy()` first to keep a prefix).
@@ -146,7 +117,7 @@ pub fn Hasher(comptime a: algo.HashAlgo) type {
         pub fn copy(self: &Self) Self { *self }
 
         /// `write` hashes `buf` and returns its length (an `io.Writer`).
-        pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        pub fn write(self: &mut Self, @noescape buf: []u8) io.IoError!usize {
             self.update(buf)
             Ok(buf.len)
         }
@@ -172,20 +143,28 @@ unsafe fn init_ctx(comptime a: algo.HashAlgo, p: *mut u8) void {
     }
 }
 
-unsafe fn update_ctx(comptime a: algo.HashAlgo, p: *mut u8, data: *u8, len: usize) void {
+unsafe fn update_ctx(comptime a: algo.HashAlgo, p: *mut u8, @noescape data: []u8) void {
     match a {
-        algo.HashAlgo.Sha1 => { c.SHA1_Update(@bit_cast(*mut c.SHA_CTX, p), data, len) },
-        algo.HashAlgo.Sha224 => { c.SHA224_Update(@bit_cast(*mut c.SHA256_CTX, p), data, len) },
-        algo.HashAlgo.Sha256 => { c.SHA256_Update(@bit_cast(*mut c.SHA256_CTX, p), data, len) },
-        algo.HashAlgo.Sha384 => { c.SHA384_Update(@bit_cast(*mut c.SHA512_CTX, p), data, len) },
-        algo.HashAlgo.Sha512 => { c.SHA512_Update(@bit_cast(*mut c.SHA512_CTX, p), data, len) },
+        algo.HashAlgo.Sha1 => { c.SHA1_Update(@bit_cast(*mut c.SHA_CTX, p), data.ptr, data.len) },
+        algo.HashAlgo.Sha224 => {
+            c.SHA224_Update(@bit_cast(*mut c.SHA256_CTX, p), data.ptr, data.len)
+        },
+        algo.HashAlgo.Sha256 => {
+            c.SHA256_Update(@bit_cast(*mut c.SHA256_CTX, p), data.ptr, data.len)
+        },
+        algo.HashAlgo.Sha384 => {
+            c.SHA384_Update(@bit_cast(*mut c.SHA512_CTX, p), data.ptr, data.len)
+        },
+        algo.HashAlgo.Sha512 => {
+            c.SHA512_Update(@bit_cast(*mut c.SHA512_CTX, p), data.ptr, data.len)
+        },
         algo.HashAlgo.Sha512_256 => {
-            c.SHA512_256_Update(@bit_cast(*mut c.SHA512_CTX, p), data, len)
+            c.SHA512_256_Update(@bit_cast(*mut c.SHA512_CTX, p), data.ptr, data.len)
         },
         algo.HashAlgo.Blake2b256 => {
-            c.BLAKE2B256_Update(@bit_cast(*mut c.BLAKE2B_CTX, p), data, len)
+            c.BLAKE2B256_Update(@bit_cast(*mut c.BLAKE2B_CTX, p), data.ptr, data.len)
         },
-        algo.HashAlgo.Md5 => { c.MD5_Update(@bit_cast(*mut c.MD5_CTX, p), data, len) },
+        algo.HashAlgo.Md5 => { c.MD5_Update(@bit_cast(*mut c.MD5_CTX, p), data.ptr, data.len) },
         _ => {},
     }
 }
@@ -223,16 +202,10 @@ fn evp_start(md: *c.EVP_MD) c.EVP_MD_CTX {
     ctx
 }
 
-fn evp_update(ctx: &mut c.EVP_MD_CTX, data: []u8) void {
+fn evp_update(ctx: &mut c.EVP_MD_CTX, @noescape data: []u8) void {
     let raw = ctx as *mut c.EVP_MD_CTX
-    var stage = Stage { buf: [0u8] ** STAGE_LEN }
-    var at: usize = 0
-    while at < data.len {
-        let n = stage.fill(data, at)
-        // SAFETY: `raw` is a context started by `evp_start`; `stage.ptr()` is valid for `n` bytes.
-        unsafe { c.EVP_DigestUpdate(raw, stage.ptr(), n) }
-        at = at +% n
-    }
+    // SAFETY: `raw` is a context started by `evp_start`; `data.ptr` is valid for `data.len` bytes.
+    unsafe { c.EVP_DigestUpdate(raw, data.ptr, data.len) }
 }
 
 fn evp_release(ctx: &mut c.EVP_MD_CTX) void {
@@ -256,7 +229,9 @@ pub fn Sha3(comptime a: algo.HashAlgo) type {
         pub fn init() Self { Self { ctx: evp_start(algo.md(a)) } }
 
         /// Hashes `data`.
-        pub fn update(self: &mut Self, data: []u8) void { evp_update(&mut self.ctx, data) }
+        pub fn update(self: &mut Self, @noescape data: []u8) void {
+            evp_update(&mut self.ctx, data)
+        }
 
         /// The digest of everything hashed so far; consumes (and releases) the hasher.
         pub fn finish(self: Self) Digest(algo.digest_len(a)) {
@@ -284,7 +259,7 @@ pub fn Sha3(comptime a: algo.HashAlgo) type {
         }
 
         /// `write` hashes `buf` and returns its length (an `io.Writer`).
-        pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        pub fn write(self: &mut Self, @noescape buf: []u8) io.IoError!usize {
             self.update(buf)
             Ok(buf.len)
         }
@@ -322,7 +297,9 @@ pub fn Shake(comptime bits: usize) type {
         }
 
         /// Absorbs `data`.
-        pub fn update(self: &mut Self, data: []u8) void { evp_update(&mut self.ctx, data) }
+        pub fn update(self: &mut Self, @noescape data: []u8) void {
+            evp_update(&mut self.ctx, data)
+        }
 
         /// Fills `out` with the output stream and consumes (and releases) the XOF.
         pub fn finish_into(self: Self, out: []mut u8) void {
@@ -343,7 +320,7 @@ pub fn Shake(comptime bits: usize) type {
         }
 
         /// `write` absorbs `buf` and returns its length.
-        pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        pub fn write(self: &mut Self, @noescape buf: []u8) io.IoError!usize {
             self.update(buf)
             Ok(buf.len)
         }
