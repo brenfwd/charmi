@@ -645,6 +645,17 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("const A: []u8 = x\"0a aff\"\n", "S011")
         self.assertIn("whitespace may separate bytes but not split one", d.help)
 
+    def test_s011_uppercase_hex_prefix(self):
+        # ergo-sweep: `X"..."` names the lowercase prefix instead of N001 for `X` (and a did-you-mean)
+        d = self.diag("fn f() void {\n    let b = X\"de ad\"\n}\n", "S011")
+        self.assertEqual(d.message, "a hex byte string starts with a lowercase `x`")
+        self.assertEqual(d.help, "write `x\"...\"`")
+
+    def test_s011_in_a_raw_group_keeps_its_help(self):
+        # ergo-sweep: an S011 kept on a token of a raw brace group is reported with its help when the group is code
+        d = self.diag("fn takes(x: []u8) usize { x.len }\nfn f() void {\n    let a = takes({ x\"zz\" })\n}\n", "S011")
+        self.assertIn("hex digits are `0-9 a-f A-F`", d.help)
+
     def test_t002_argument_count_help(self):
         d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1)\n}\n", "T002")
         self.assertIn("remove the last argument", d.help)
