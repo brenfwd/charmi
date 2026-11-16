@@ -28,9 +28,9 @@ pub fn main(env: Env) !void {
     defer rx.deinit()
     rx.feed("PING\r\nSET a")?
     rx.feed(" 1\nQUIT")?
-    while rx.next()? is Some(line) { out.println("line: {}", line)? }
+    for try line in &mut rx { out.println("line: {}", line)? }
     rx.feed("\r\n")?
-    while rx.next()? is Some(line) { out.println("line: {}", line)? }
+    for try line in &mut rx { out.println("line: {}", line)? }
 
     // Writing ends every frame with `\r\n`; a body holding the terminator is refused.
     var tx = Text.init(alloc)
@@ -48,14 +48,14 @@ pub fn main(env: Env) !void {
     var rec = Records.init(alloc)
     defer rec.deinit()
     rec.feed("one\0two\0\0")?
-    while rec.next()? is Some(r) { out.println("record of {} bytes: {}", r.len, r)? }
+    for try r in &mut rec { out.println("record of {} bytes: {}", r.len, r)? }
 
     // Datagrams: each `feed_datagram` is one frame and each written frame is one datagram out.
     var peer = Packets.init(alloc)
     defer peer.deinit()
     peer.feed_datagram("hello")?
     peer.feed_datagram("")?
-    while peer.next()? is Some(p) { out.println("datagram of {} bytes", p.len)? }
+    for try p in &mut peer { out.println("datagram of {} bytes", p.len)? }
     peer.write_frame("reply")?
     while peer.next_datagram() is Some(d) { out.println("send {}", d)? }
     Ok()
