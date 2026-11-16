@@ -2372,9 +2372,7 @@ fn link_stage(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics)
     }
     var tmp = List(u8).init(ds.alloc())
     defer tmp.deinit()
-    if not make_temp_dir(env, "charmc-c-", &mut tmp) {
-        let msg = ds.text("cannot create a temporary directory for compiling C sources")?
-        let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    if not temp_dir_or_d002(env, "charmc-c-", "compiling C sources", &mut tmp, ds)? {
         return Ok(false)
     }
     var made = List(u8).init(ds.alloc())
@@ -4268,12 +4266,8 @@ fn combine_parts(env: &Env, out: &mut backend.EmitOut, ds: &mut Diagnostics) Abo
     let alloc = ds.alloc()
     var tmp = List(u8).init(alloc)
     defer tmp.deinit()
-    if not make_temp_dir(env, "charmc-parts-", &mut tmp) {
-        return d002(
-            ds,
-            "cannot create a temporary directory for ",
-            "the code generation partitions",
-        )
+    if not temp_dir_or_d002(env, "charmc-parts-", "the code generation partitions", &mut tmp, ds)? {
+        return Ok(false)
     }
     var made = List(u8).init(alloc)
     defer made.deinit()
@@ -4403,11 +4397,13 @@ fn emit_split(
     }
     var tmp = List(u8).init(alloc)
     defer tmp.deinit()
-    if not make_temp_dir(env, "charmc-shards-", &mut tmp) {
-        backend.emit_out_free(out)
-        key.deinit()
-        let r = d002(ds, "cannot create a temporary directory for ", "the code generation shards")
-        return Ok(Some(r?))
+    match temp_dir_or_d002(env, "charmc-shards-", "the code generation shards", &mut tmp, ds) {
+        Ok(true) => {},
+        failed => {
+            backend.emit_out_free(out)
+            key.deinit()
+            return Ok(Some(failed?))
+        },
     }
     var made = List(u8).init(alloc)
     defer made.deinit()
@@ -4788,11 +4784,7 @@ fn wasi_link(
     }
     var tmp = List(u8).init(ds.alloc())
     defer tmp.deinit()
-    if not make_temp_dir(env, "charmc-", &mut tmp) {
-        tmp.deinit()
-        sdk.deinit()
-        let msg = ds.text("cannot create a temporary directory for linking")?
-        let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    if not temp_dir_or_d002(env, "charmc-", "linking", &mut tmp, ds)? {
         return Ok(false)
     }
     var obj = List(u8).init(ds.alloc())
@@ -4941,21 +4933,59 @@ pub fn command_note(ds: &mut Diagnostics, id: u32, cmd: []u8) Abort!void {
 /// A fresh temporary directory `$TMPDIR/charmc-PID-N` into `out`
 /// (TEMP(8x): not `mkdtemp`'s random names; std.fs has no make_temp_dir yet).
 pub fn make_temp_dir(env: &Env, prefix: []u8, out: &mut List(u8)) bool {
+    make_temp_dir_errno(env, prefix, out) == 0
+}
+
+/// `EEXIST`: another process took the name; the next number is tried.
+const EEXIST: i32 = 17
+
+/// `make_temp_dir`: 0, or the errno of the `mkdir` that failed (`out` holds the directory it tried;
+/// `ENOSPC` and `EDQUOT` stop the search at once, only `EEXIST` tries the next name).
+pub fn make_temp_dir_errno(env: &Env, prefix: []u8, out: &mut List(u8)) i32 {
     let base = env.vars().get("TMPDIR") ?? "/tmp"
     let b: []u8 = if base.len == 0 { "/tmp" } else { base }
     var n: u64 = 0
     while n < 1000 {
         out.clear()
-        if out.extend_from_slice(b).is_err() { return false }
-        if not mem.ends_with(u8, b, "/") and out.extend_from_slice("/").is_err() { return false }
-        if out.extend_from_slice(prefix).is_err() { return false }
-        if push_dec(out, process.id() as u64).is_err() { return false }
-        if out.extend_from_slice("_").is_err() { return false }
-        if push_dec(out, n).is_err() { return false }
-        if sys.mkdir_mode(out.as_slice(), 448) { return true }
+        if out.extend_from_slice(b).is_err() { return ENOMEM }
+        if not mem.ends_with(u8, b, "/") and out.extend_from_slice("/").is_err() { return ENOMEM }
+        if out.extend_from_slice(prefix).is_err() { return ENOMEM }
+        if push_dec(out, process.id() as u64).is_err() { return ENOMEM }
+        if out.extend_from_slice("_").is_err() { return ENOMEM }
+        if push_dec(out, n).is_err() { return ENOMEM }
+        if sys.mkdir_mode(out.as_slice(), 448) { return 0 }
+        let e = sys.errno()
+        if e != EEXIST { return e }
         n += 1
     }
-    false
+    EEXIST
+}
+
+const ENOMEM: i32 = 12
+
+/// `make_temp_dir`, else D002 ``cannot create a temporary directory for WHAT `DIR`: [Errno N] NAME``
+/// (a full or read-only `$TMPDIR` is a user error, never I001); false.
+pub fn temp_dir_or_d002(
+    env: &Env,
+    prefix: []u8,
+    what: []u8,
+    out: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let e = make_temp_dir_errno(env, prefix, out)
+    if e == 0 { return Ok(true) }
+    let m = ds.mark()
+    ds.push("cannot create a temporary directory for ")?
+    ds.push(what)?
+    ds.push(" `")?
+    ds.push(out.as_slice())?
+    ds.push("`: ")?
+    push_io_error(ds, IoError.Os(e))?
+    let msg = ds.since(m)
+    let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    let h = ds.text("name a writable directory with `$TMPDIR`, or free space in `/tmp`")?
+    ds.set_help(id, h)
+    Ok(false)
 }
 
 fn push_dec(out: &mut List(u8), n: u64) mem.AllocError!void {
@@ -5002,11 +5032,7 @@ pub fn link(
     put(&mut outp, output)?
     var tmp = List(u8).init(ds.alloc())
     defer tmp.deinit()
-    if not make_temp_dir(env, "charmc-", &mut tmp) {
-        tmp.deinit()
-        outp.deinit()
-        let msg = ds.text("cannot create a temporary directory for linking")?
-        let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    if not temp_dir_or_d002(env, "charmc-", "linking", &mut tmp, ds)? {
         return Ok(false)
     }
     var obj = List(u8).init(ds.alloc())

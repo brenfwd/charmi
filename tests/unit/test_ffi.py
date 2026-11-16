@@ -212,6 +212,28 @@ class LinkTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_unwritable_tmpdir_is_d002_never_i001(self):
+        # A `$TMPDIR` that cannot hold the link / run / test directory (full, read-only or gone: here missing)
+        # is D002 naming the directory and the OS error, never I001 (the gate saw I001 on a full /tmp).
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "p.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("pub fn main() i32 { 0 }\n\ntest \"t\" { }\n")
+            gone = os.path.join(tmp, "gone")
+            env = dict(os.environ, TMPDIR=gone)
+            for cmd in (["build", path, "-o", os.path.join(tmp, "a.out")], ["run", path], ["test", path]):
+                r = subprocess.run([*compiler.command(), *cmd], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env, timeout=300)
+                self.assertNotEqual(r.returncode, 0, cmd[0])
+                self.assertNotIn("I001", r.stderr, cmd[0])
+                self.assertIn("D002", r.stderr, cmd[0])
+                self.assertIn("cannot create a temporary directory", r.stderr, cmd[0])
+                self.assertIn(gone, r.stderr, cmd[0])
+                self.assertIn("[Errno 2]", r.stderr, cmd[0])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_build_id_link_arg_on_every_host(self):
         # charmc's own charmi.toml passes `-Wl,--build-id=none` (D-1363); ld64 has no build-id note and refuses
         # the flag, so a macOS link leaves it out.  The program links and runs on every host.
