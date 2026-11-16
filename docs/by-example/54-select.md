@@ -22,27 +22,30 @@ pub fn main(env: Env) !void {
     var total: u32 = 0
     var round: u32 = 0
     while round < 3 {
-        if round > 0 { tx.send(round * 10)? }  // a message arrives in rounds 1 and 2
+        if round > 0 { tx.send(round *% 10)? }  // a message arrives in rounds 1 and 2
         round += 1
         select {
-            let n = inbox.recv() => { total += n },
+            let n = inbox.recv() => { total +%= n },
             inbox.closed() => break,  // required: the end of the stream is a decision
-            after(Duration.from_millis(5)) => { ticks += 1 },  // nothing came in time
+            after(Duration.from_millis(5)) => { ticks +%= 1 },  // nothing came in time
         }
     }
-    io.println(&mut out, "ticks {}, total {}", ticks, total)
+    io.println(&mut out, "ticks {}, total {}", ticks, total)?
 
     tx.seal()
     let job: u32 = 7
     select {
-        tx.send(job) => io.println(&mut out, "sent"),
-        tx.closed() => io.println(&mut out, "sealed: job {} is still ours", job),
+        tx.send(job) => io.println(&mut out, "sent")?,
+        tx.closed() => io.println(&mut out, "sealed: job {} is still ours", job)?,
     }
+    Ok({})
 }
 ```
 
 ```console
 $ charmi run 54-select.charmi
+ticks 1, total 30
+sealed: job 7 is still ours
 ```
 
 - `let v = rx.recv() => ..` runs when a value arrives; `rx.closed() => ..` when the channel is sealed and empty.
@@ -57,6 +60,9 @@ $ charmi run 54-select.charmi
 - Among ready arms the choice is unspecified (random once the channels' waiters land, so no arm starves);
   `select biased { .. }` takes the first ready arm in written order, for priorities such as "shutdown before
   work".  `select` is an expression: `let x = select { .. }`.
-- A `closed()` arm inside a loop that does not leave it would be chosen again at once on every round (W014).
+- A `closed()` arm inside a loop with an empty body would be chosen again at once on every round (W014).
+- A channel is written as a variable or field (`rx`, `self.inbox`): it is read again on every round, and arms on
+  the same text are one channel.  `after` and `at` read the real monotonic clock in this release (a manual
+  test clock does not drive them yet).
 
 Previous: [TLS](53-tls.md) | [Index](README.md)
