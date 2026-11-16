@@ -118,5 +118,33 @@ class CtCodegenTests(unittest.TestCase):
         self.assertNotEqual(DATA_DEPENDENT.findall(code), [], code)
 
 
+WIDE_PROGRAM = """\
+import std.ct
+
+const Wide = distinct(.secret) u128
+
+@export("charmi_ct_wide_select_probe")
+pub fn wide_select_probe(m: Wide, a: Wide, b: Wide) Wide { ct.select(m, a, b) }
+
+pub fn main() i32 { 0 }
+"""
+
+
+class WideBarrierTests(unittest.TestCase):
+    def test_a_128_bit_barrier_builds_for_wasm32(self) -> None:
+        # wasm32 has no 128-bit register for the `asm` operand: the barrier passes two halves.
+        with tempfile.TemporaryDirectory(prefix="charmi-ct-") as tmp:
+            src = os.path.join(tmp, "wide.charmi")
+            with open(src, "w") as fh:
+                fh.write(WIDE_PROGRAM)
+            ll = os.path.join(tmp, "wide.ll")
+            r = subprocess.run([*compiler.command(), "build", src, "-O2", "--target", "wasm32-wasi",
+                                "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "w.o")],
+                               capture_output=True, text=True, timeout=600)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(ll) as fh:
+                self.assertIn('asm "", "=r,0"(i64', fh.read())
+
+
 if __name__ == "__main__":
     unittest.main()
