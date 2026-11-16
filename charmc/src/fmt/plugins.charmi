@@ -10,6 +10,8 @@
 // * `run` matches every rule over one file's syntax tree (syntactically,
 //   seeing through the file's imports), prints the findings sorted by
 //   position and applies the rewrites, outermost first.
+// * `findings` is the same match as data (`Finding`s with their rewrites),
+//   for the language server's diagnostics and quick fixes (lsp.fmtlint).
 
 import ast
 import ast.Ast
@@ -70,7 +72,7 @@ pub const Matcher = struct {
 pub const Level = enum { Allow, Lint, Forbid, Rewrite }
 
 /// A text of `Set.texts`.
-pub const Str = struct { start: u32, len: u32 }
+pub const Str = struct { pub start: u32, pub len: u32 }
 
 const NO_TEXT: Str = Str { start: 0, len: 0 }
 
@@ -153,6 +155,45 @@ pub const Set = linear struct {
         }
         None
     }
+
+    /// The set as bytes, for a cache key: two sets with the same
+    /// fingerprint find the same findings in a text.
+    pub fn fingerprint(self: &Self, out: &mut List(u8)) Abort!void {
+        for r in self.rules.iter() {
+            let args = r.args ?? u32.MAX
+            let skip: u32 = if r.skip_tests { 1 } else { 0 }
+            let words = [r.m, r.level as u32, args, skip]
+            add_words(out, &words)?
+            for s in [r.name, r.message, r.help, r.rewrite] { add_str_word(out, s)? }
+            add(out, ";")?
+        }
+        add(out, "|")?
+        for m in self.matchers.iter() {
+            let words = [m.on as u32, m.first, m.count]
+            add_words(out, &words)?
+            add_str_word(out, m.what)?
+            add_str_word(out, m.method)?
+        }
+        add(out, "|")?
+        add_words(out, self.operands.as_slice())?
+        add(out, "|")?
+        add(out, self.texts.as_slice())
+    }
+}
+
+fn add_words(out: &mut List(u8), ws: []u32) Abort!void {
+    for w in ws {
+        add_u32(out, w)?
+        add(out, ",")?
+    }
+    Ok()
+}
+
+fn add_str_word(out: &mut List(u8), s: Str) Abort!void {
+    add_u32(out, s.start)?
+    add(out, ":")?
+    add_u32(out, s.len)?
+    add(out, ",")
 }
 
 /// What `run` found in one file.
@@ -1320,7 +1361,8 @@ fn did_you_mean(set: &Set, name: []u8, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
-fn dirname(p: []u8) []u8 {
+/// The directory part of `p`, with its `/` (empty: none).
+pub fn dirname(p: []u8) []u8 {
     var i = p.len
     while i > 0 {
         i = i -% 1
@@ -1613,8 +1655,20 @@ fn load_dep(
 /// messages in `err`.  `[fmt] export` lists the plugins this package offers
 /// its dependents (`dep:NAME` in theirs); it is read by them, not here.
 pub fn load_config(env: &Env, ds: &mut Diagnostics, set: &mut Set, err: &mut List(u8)) Abort!bool {
+    load_config_in(env, ds, ".", set, err)
+}
+
+/// `load_config` of the charmi.toml in `start_dir` or above (the language
+/// server: the directory of the file it lints).
+pub fn load_config_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    start_dir: []u8,
+    set: &mut Set,
+    err: &mut List(u8),
+) Abort!bool {
     let alloc = ds.alloc()
-    let mt = match project.find_manifest(env, ds, ".")? {
+    let mt = match project.find_manifest(env, ds, start_dir)? {
         Some(t) => t,
         None => return Ok(true),
     }
@@ -2335,7 +2389,8 @@ fn args_fit(a: &Ast, r: &Rule, id: NodeId) bool {
 
 /// One match: `start`..`end` is the matched code (what a rewrite replaces);
 /// `at` is where it is reported and suppressed (a method call's name).
-const Finding = struct {
+// A rule's match in a tree.
+const Hit = struct {
     rule: u32,
     node: NodeId,
     start: u32,
@@ -2344,13 +2399,13 @@ const Finding = struct {
 }
 
 // Position order, the outermost first, then rule order.
-fn before(x: &Finding, y: &Finding) bool {
+fn before(x: &Hit, y: &Hit) bool {
     if x.start != y.start { return x.start < y.start }
     if x.end != y.end { return x.end > y.end }
     x.rule < y.rule
 }
 
-fn same(x: &Finding, y: &Finding) bool {
+fn same(x: &Hit, y: &Hit) bool {
     x.rule == y.rule and x.start == y.start and x.end == y.end
 }
 
@@ -2711,6 +2766,102 @@ fn report(
     notes.close(start)
 }
 
+// The matches of `set`'s rules in `t` (of `text`) that are not suppressed,
+// in position order, each once.
+fn hits(t: &Tree, text: []u8, set: &Set, imps: []u8, out: &mut List(Hit)) Abort!void {
+    // Most files have no suppression comment: skip the search for them.
+    let any_allow = index_of(text, 0, ALLOW).is_some()
+    var found = List(Hit).init(out.alloc)
+    defer found.deinit()
+    var i: u32 = 0
+    while i < t.a.len() {
+        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i = i +% 1
+        let sp = t.a.span(id) ?? continue
+        var k: u32 = 0
+        for r in set.rules.iter() {
+            let rk = k
+            k = k +% 1
+            if r.level == Level.Allow or
+                not args_fit(&t.a, r, id) or
+                not matches(t, imps, set, r.m, id)? {
+                continue
+            }
+            if r.skip_tests and in_test(t, sp.start) { continue }
+            let at = report_at(&t.a, set, r, id, sp.start)?
+            if any_allow and suppressed(t, text, set.text(r.name), at, id) { continue }
+            found.push(Hit { rule: rk, node: id, start: sp.start, end: sp.end, at: at })?
+        }
+    }
+    found.sort_by(before)?
+    var prev: ?Hit = None
+    for f in found.iter() {
+        // A node the parser made twice (a retried parse) is one finding.
+        if prev is Some(p) {
+            if same(&p, f) { continue }
+        }
+        prev = Some(*f)
+        out.push(*f)?
+    }
+    Ok()
+}
+
+/// One match of a rule (`findings`).
+pub const Finding = struct {
+    /// The rule: an index of `Set.rules`.
+    pub rule: u32,
+    /// The matched bytes `[start, end)`; `at`: where it is reported (a
+    /// method call: at its name).
+    pub start: u32,
+    pub end: u32,
+    pub at: u32,
+    /// A `Rewrite` rule's replacement of `[start, end)`, a text of the
+    /// `fixes` given to `findings`; None when the template does not fit
+    /// this match (`$recv` of a call without a receiver).
+    pub fix: ?Str,
+}
+
+/// The matches of `set`'s rules in `text` (the file `path`), as `run`
+/// reports them, in position order: the language server's diagnostics
+/// and quick fixes.  Each rewrite is rendered on its own (`run` skips one
+/// inside another).  A file that does not parse has none.
+pub fn findings(
+    alloc: mem.Allocator,
+    set: &Set,
+    path: []u8,
+    text: []u8,
+    fixes: &mut List(u8),
+) Abort!List(Finding) {
+    var out = List(Finding).init(alloc)
+    errdefer out.deinit()
+    if set.rules.len() == 0 { return Ok(out) }
+    var t = parse(alloc, path, text)?
+    defer t.deinit()
+    if t.module.is_none() { return Ok(out) }
+    var imps = List(u8).init(alloc)
+    defer imps.deinit()
+    imports_of(&t, &mut imps)?
+    var found = List(Hit).init(alloc)
+    defer found.deinit()
+    hits(&t, text, set, imps.as_slice(), &mut found)?
+    var rep = List(u8).init(alloc)
+    defer rep.deinit()
+    for h in found.iter() {
+        let r = set.rules.get(h.rule as usize) ?? continue
+        var fix: ?Str = None
+        if r.level == Level.Rewrite {
+            rep.clear()
+            if render(&t.a, text, set.text(r.rewrite), h.node, &mut rep)?.is_none() {
+                let start = u32.try_from(fixes.len()) ?? return Err(Abort.Internal)
+                fixes.extend_from_slice(rep.as_slice())?
+                fix = Some(Str { start: start, len: u32.try_from(rep.len()) ?? 0 })
+            }
+        }
+        out.push(Finding { rule: h.rule, start: h.start, end: h.end, at: h.at, fix: fix })?
+    }
+    Ok(out)
+}
+
 /// Runs `set`'s rules over `text` (the file `path`): the findings into
 /// `messages`, the rewritten text (when `rewrote`) into `out`.  A file that
 /// does not parse has no findings (the formatter reports it).
@@ -2730,46 +2881,18 @@ pub fn run(
     var imps = List(u8).init(alloc)
     defer imps.deinit()
     imports_of(&t, &mut imps)?
-    // Most files have no suppression comment: skip the search for them.
-    let any_allow = index_of(text, 0, ALLOW).is_some()
-    var found = List(Finding).init(alloc)
+    var found = List(Hit).init(alloc)
     defer found.deinit()
+    hits(&t, text, set, imps.as_slice(), &mut found)?
     var notes = Notes.init(alloc)
     defer notes.deinit()
-    var i: u32 = 0
-    while i < t.a.len() {
-        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
-        i = i +% 1
-        let sp = t.a.span(id) ?? continue
-        var k: u32 = 0
-        for r in set.rules.iter() {
-            let rk = k
-            k = k +% 1
-            if r.level == Level.Allow or
-                not args_fit(&t.a, r, id) or
-                not matches(&t, imps.as_slice(), set, r.m, id)? {
-                continue
-            }
-            if r.skip_tests and in_test(&t, sp.start) { continue }
-            let at = report_at(&t.a, set, r, id, sp.start)?
-            if any_allow and suppressed(&t, text, set.text(r.name), at, id) { continue }
-            found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end, at: at })?
-        }
-    }
-    found.sort_by(before)?
     var last: u32 = 0
     var rep = List(u8).init(alloc)
     defer rep.deinit()
     // The names of the rules whose rewrites were applied, for a failed parse.
     var applied = List(u8).init(alloc)
     defer applied.deinit()
-    var prev: ?Finding = None
     for f in found.iter() {
-        // A node the parser made twice (a retried parse) is one finding.
-        if prev is Some(p) {
-            if same(&p, f) { continue }
-        }
-        prev = Some(*f)
         let r = set.rules.get(f.rule as usize) ?? continue
         if r.level != Level.Rewrite {
             if r.level == Level.Forbid { res.failed = true }
@@ -2819,7 +2942,9 @@ pub fn run(
             add(&mut applied, "`")?
         }
     }
-    if any_allow and not set.only { unknown_allows(set, &t, text, path, &mut notes)? }
+    if index_of(text, 0, ALLOW).is_some() and not set.only {
+        unknown_allows(set, &t, text, path, &mut notes)?
+    }
     notes.flush(messages)?
     if res.rewrote {
         add(out, text.slice(last as usize, text.len) ?? "")?
