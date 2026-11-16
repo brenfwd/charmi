@@ -1,0 +1,123 @@
+// std.ct: constant-time primitives for timing-safe code (spec 3.1 "Secret
+// types"; decision tls-ct-check).
+//
+// `const Word = distinct(.secret) u64` is a type the compiler keeps
+// constant-time: no comparison, branch, pattern, index, secret shift amount,
+// variable division or way out but `x.declassify("why")` (T070).  These
+// generic helpers take such a type (or a plain unsigned integer) and are what
+// secret code writes instead of `==`, `<` and `if`: `eq_mask` and `lt_mask`
+// give a mask (all ones for true, zero for false), `select` and `swap` use
+// one, `mask` makes one from a bit, `rotl` / `rotr` rotate by a public
+// amount and `eq_all` compares two slices.  `T` is inferred from the
+// arguments: `ct.select(m, a, b)`, `ct.eq_mask(a, b)`.
+//
+// Secret arithmetic is modular, as limb code wants: `+%`, `-%`, `*%` (plain
+// `+` needs a range proof, spec 5.2).  A wide product takes a second secret
+// type: `const Wide = distinct(.secret) u128`, then `(a as Wide) *% (b as
+// Wide)`; `w as Word` keeps the low bits.
+//
+// Every mask passes `barrier`, an empty `asm` that holds the value in a
+// register (BoringSSL's `value_barrier_w`), so LLVM cannot prove a mask is 0
+// or all ones and turn a masked select back into a branch;
+// tests/unit/test_ct_codegen.py checks the -O2 IR of `select`.
+
+import std.testing
+
+// `x` unchanged, hidden from the optimizer; the identity at compile time.
+@intrinsic("math.value_barrier")
+fn value_barrier(comptime T: type, x: T) T
+
+/// `x`, about which the optimizer may assume nothing: code selected by a
+/// value that passed `barrier` stays branch-free.
+pub fn barrier(comptime T: type, x: T) T {
+    comptime assert_free(T)
+    value_barrier(T, x)
+}
+
+/// All ones when the low bit of `bit` is 1, zero when it is 0.
+pub fn mask(comptime T: type, bit: T) T {
+    comptime assert_free(T)
+    barrier(T, 0 -% (bit & 1))
+}
+
+/// All ones when `a == b`, zero otherwise, in constant time (unsigned `T`).
+pub fn eq_mask(comptime T: type, a: T, b: T) T {
+    comptime assert_free(T)
+    let x = a ^ b
+    // The top bit of `x | -x` is 1 exactly when `x` is not 0.
+    let nonzero = (x | (0 -% x)) >> (T.BITS - 1)
+    barrier(T, nonzero -% 1)
+}
+
+/// All ones when `a < b`, zero otherwise, in constant time (unsigned `T`;
+/// the borrow of `a - b`, as BearSSL computes it).
+pub fn lt_mask(comptime T: type, a: T, b: T) T {
+    comptime assert_free(T)
+    let borrow = (a ^ ((a ^ b) | ((a -% b) ^ b))) >> (T.BITS - 1)
+    barrier(T, 0 -% borrow)
+}
+
+/// `a` where `m` is all ones, `b` where it is zero, without a branch.
+pub fn select(comptime T: type, m: T, a: T, b: T) T {
+    comptime assert_free(T)
+    b ^ (barrier(T, m) & (a ^ b))
+}
+
+/// Swaps `*a` and `*b` when `m` is all ones and leaves them when it is
+/// zero, without a branch (a Montgomery ladder's conditional swap).
+pub fn swap(comptime T: type, m: T, a: &mut T, b: &mut T) void {
+    comptime assert_free(T)
+    let t = barrier(T, m) & (*a ^ *b)
+    *a = *a ^ t
+    *b = *b ^ t
+}
+
+/// `x` rotated left by the public `n` bits (`n` is taken mod the width).
+pub fn rotl(comptime T: type, x: T, n: u32) T {
+    comptime assert_free(T)
+    let k = n & (T.BITS - 1)
+    (x << k) | (x >> ((T.BITS -% k) & (T.BITS - 1)))
+}
+
+/// `x` rotated right by the public `n` bits (`n` is taken mod the width).
+pub fn rotr(comptime T: type, x: T, n: u32) T {
+    comptime assert_free(T)
+    let k = n & (T.BITS - 1)
+    (x >> k) | (x << ((T.BITS -% k) & (T.BITS - 1)))
+}
+
+/// All ones when `a` and `b` hold the same values, zero otherwise; the time
+/// depends only on the lengths, which are public (different lengths: zero).
+pub fn eq_all(comptime T: type, a: []T, b: []T) T {
+    comptime assert_free(T)
+    if a.len != b.len { return 0 }
+    var acc: T = 0
+    for (i, x) in a.enumerate() {
+        let y = b.get(i) ?? return 0
+        acc = acc | (x ^ *y)
+    }
+    eq_mask(T, acc, 0)
+}
+
+test "masks, select and swap on plain integers" {
+    testing.expect(eq_mask(u64, 7, 7) == u64.MAX and eq_mask(u64, 7, 8) == 0)?
+    testing.expect(lt_mask(u8, 3, 9) == 0xff and lt_mask(u8, 9, 3) == 0 and lt_mask(u8, 4, 4) == 0)?
+    testing.expect(lt_mask(u64, 0, u64.MAX) == u64.MAX and lt_mask(u64, u64.MAX, 0) == 0)?
+    testing.expect(select(u32, u32.MAX, 1, 2) == 1 and select(u32, 0, 1, 2) == 2)?
+    testing.expect(mask(u16, 1) == u16.MAX and mask(u16, 0) == 0)?
+    var a: u64 = 1
+    var b: u64 = 2
+    swap(u64, u64.MAX, &mut a, &mut b)
+    testing.expect(a == 2 and b == 1)?
+    swap(u64, 0, &mut a, &mut b)
+    testing.expect(a == 2 and b == 1)?
+    testing.expect(rotl(u32, 0x80000001, 1) == 3 and rotr(u32, 3, 1) == 0x80000001)?
+    testing.expect(rotl(u8, 0x81, 8) == 0x81)?
+    testing.expect(eq_all(u8, "abc", "abc") == 0xff and eq_all(u8, "abc", "abd") == 0)?
+    testing.expect(eq_all(u8, "ab", "abc") == 0)?
+}
+
+test "the helpers evaluate at compile time" {
+    const SAME = select(u8, eq_mask(u8, 5, 5), 1, 2)
+    testing.expect(SAME == 1)?
+}

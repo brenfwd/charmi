@@ -1,10 +1,13 @@
 # 15. Distinct types and units
 
 `distinct T` makes a new type with the same representation as `T`. It does not mix with `T` or with other
-distinct types, so ids and units cannot be swapped by mistake.
+distinct types, so ids and units cannot be swapped by mistake.  `distinct(.secret) T` is for timing-safe code: the
+compiler refuses every operation whose time or memory access would depend on the value, and `std.ct` has the
+constant-time replacements (spec 3.1, "Secret types").
 
 ```charmi
 import std.collections.Map
+import std.ct
 import std.io
 
 const UserId = distinct u32  // a new type: not interchangeable with u32
@@ -25,6 +28,21 @@ fn total(legs: []Meters) Meters {
     var s: Meters = 0.0
     for x in legs { s += x }
     s
+}
+
+// `.secret`: arithmetic and bitwise operators only.  `==`, `<`, `match`, `if`,
+// indexing, a secret shift amount, `/` by a variable and `as` out are compile
+// errors (T070); std.ct's masks replace them, and `declassify("why")` is the
+// one way out, with its reason, for review.
+const Byte = distinct(.secret) u8
+const Limb = distinct(.secret) u64
+const Wide = distinct(.secret) u128  // `as` between secret types widens, or keeps the low bits
+
+fn mul_wide(a: Limb, b: Limb) Wide { (a as Wide) *% (b as Wide) }  // modular arithmetic: `+%`, `*%`
+
+fn tag_ok(tag: []Byte, expected: []Byte) bool {
+    let same = ct.eq_all(tag, expected)  // all ones or zero, in constant time
+    (same & 1).declassify("the MAC check's result is public") == 1
 }
 
 pub fn main(env: Env) !void {
@@ -69,6 +87,10 @@ pub fn main(env: Env) !void {
     let (lo, near, hi) = (early.to_floor(Millis), early.to_round(Millis), early.to_ceil(Millis))
     out.println("{:?}: floor {}, round {}, ceil {}", early, lo, near, hi)?
     // `speed(Seconds.from(1.0), d)` would not compile: the units are swapped.
+    let tag: [3]Byte = [1, 2, 3]
+    out.println("tag ok: {}", tag_ok(&tag, &tag))?
+    let high = mul_wide(Limb.from(u64.MAX), 2) >> 64
+    out.println("high limb: {}", high.declassify("example output"))?
     Ok()
 }
 ```
@@ -87,6 +109,8 @@ a foot is 0.3048 m
 3.0 nmi is 5556.0 m
 1.2346 s is 1235 ms
 -1500 Micros: floor -2, round -2, ceil -1
+tag ok: true
+high limb: 1
 ```
 
 - A plain `distinct u32` has comparison and hashing only, so it works as a `Map` key.

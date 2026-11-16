@@ -121,12 +121,14 @@ fn say_set(ck: &mut Checker, d: DistinctInfo) Abort!void {
         DistinctOps.Compare => say(ck, "distinct ")?,
         DistinctOps.Additive => say(ck, "distinct(.additive) ")?,
         DistinctOps.All => say(ck, "distinct(.all) ")?,
+        DistinctOps.Secret => say(ck, "distinct(.secret) ")?,
     }
     say_ty(ck, d.base)?
     match d.ops {
         DistinctOps.Compare => say(ck, "` with comparison only"),
         DistinctOps.Additive => say(ck, "`: `+` and `-` of two values, `*` and `/` by the base"),
         DistinctOps.All => say(ck, "`"),
+        DistinctOps.Secret => say(ck, "`: arithmetic and bitwise operators only"),
     }
 }
 
@@ -196,6 +198,9 @@ pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Spa
     }
     let other_t = if distinct_left { rt } else { lt }
     if core.is_err(other_t) { return plain(l, r) }
+    if d.ops == DistinctOps.Secret or ck.ts.is_secret(other_t) {
+        return secret_operands(ck, op, l, r, lt, rt, op_span)
+    }
     if unit_operation(ck, op, lt, rt) {
         return unit_operands(ck, op, l, r, lt, rt, d.base, op_span)
     }
@@ -225,6 +230,7 @@ pub fn check_binary(ck: &mut Checker, op: Op, l: ExprId, r: ExprId, op_span: Spa
     if is_compare(op) { return plain(l2, r2) }
     let allowed = match d.ops {
         DistinctOps.All => true,
+        DistinctOps.Secret => true,  // secret_operands decided above
         DistinctOps.Additive => is_additive(op) or scaled,
         DistinctOps.Compare => false,
     }
@@ -725,6 +731,7 @@ pub fn check_unary(ck: &mut Checker, op: Op, t: TypeId, sp: Span) Abort!bool {
     let d = ck.ts.distinct_of(t) ?? return Ok(false)
     let ok = match d.ops {
         DistinctOps.All => true,
+        DistinctOps.Secret => true,  // `~x`, `-x`: no branch (decision tls-ct-check)
         DistinctOps.Additive => op == Op.Neg,
         DistinctOps.Compare => false,
     }
@@ -739,6 +746,14 @@ pub fn check_unary(ck: &mut Checker, op: Op, t: TypeId, sp: Span) Abort!bool {
 /// `NodeId.from(x)`, or from a literal where one is expected.
 pub fn check_cast_into(ck: &mut Checker, src: TypeId, target: TypeId, sp: Span) Abort!bool {
     if src == target { return Ok(false) }
+    if ck.ts.is_secret(src) {
+        // Between two secret types `as` widens or narrows like the base and
+        // stays secret (`a as Wide * b as Wide`); out of one it would let
+        // the value out (decision tls-ct-check).
+        if ck.ts.is_secret(target) { return Ok(false) }
+        secret_error(ck, SecretUse.Cast, src, sp)?
+        return Ok(true)
+    }
     if not ck.ts.is_distinct(target) { return Ok(false) }
     say(ck, "`as` cannot convert to the distinct type `")?
     say_ty(ck, target)?
@@ -787,9 +802,226 @@ pub fn check_not_niche(ck: &mut Checker, t: TypeId, v: types.Bound, sp: Span) Ab
     error_at(ck, "T059", m, sp, lb, &[], &[], Some(help))
 }
 
+// -- secret values (decision tls-ct-check) -------------------------------------
+//
+// A `distinct(.secret)` value is computed on only by operations whose time and
+// memory accesses do not depend on it: `+% -% *% & | ^ ~ -`, `+ - *` once
+// proven, shifts by a public amount, division by a constant, `as` into another
+// secret type.  Comparing, branching (a pattern), indexing, a secret shift
+// amount, a variable divisor and every way out but `declassify("why")` are
+// T070.  A public operand of an operator is classified (`s ^ 0xff`, `s + n`).
+
+/// What a T070 refuses.
+pub const SecretUse = enum {
+    Compare,
+    Divide,
+    ShiftAmount,
+    Range,
+    Index,
+    Cast,
+    Pattern,
+    Raw,
+    Method,
+    Reason,
+    BitCount,
+}
+
+/// The operands of `l op r` when either is secret; `None` after T070 / T057.
+fn secret_operands(
+    ck: &mut Checker,
+    op: Op,
+    l: ExprId,
+    r: ExprId,
+    lt: TypeId,
+    rt: TypeId,
+    op_span: Span,
+) Abort!?Operands {
+    let ls = ck.ts.is_secret(lt)
+    let rs = ck.ts.is_secret(rt)
+    let st = if ls { lt } else { rt }
+    if is_compare(op) {
+        secret_error(ck, SecretUse.Compare, st, op_span)?
+        return Ok(None)
+    }
+    match op {
+        Op.Shl | Op.Shr => {
+            if rs {
+                secret_error(ck, SecretUse.ShiftAmount, rt, op_span)?
+                return Ok(None)
+            }
+            return plain(l, r)  // the amount stays public
+        },
+        Op.Div | Op.Rem => if rs or not is_constant(rt) {
+            secret_error(ck, SecretUse.Divide, st, op_span)?
+            return Ok(None)
+        },
+        Op.DotDot => {
+            secret_error(ck, SecretUse.Range, st, op_span)?
+            return Ok(None)
+        },
+        _ => {},
+    }
+    if ls and rs {
+        if lt == rt { return plain(l, r) }
+        mix_error(ck, op, l, r, lt, rt, op_span)?
+        return Ok(None)
+    }
+    // One public operand: a constant, or a value of the secret's base.
+    let pt = if ls { rt } else { lt }
+    let base = (ck.ts.distinct_of(st) ?? return plain(l, r)).base
+    if not is_constant(pt) and pt != base {
+        mix_error(ck, op, l, r, lt, rt, op_span)?
+        return Ok(None)
+    }
+    if is_constant(pt) { return plain(l, r) }
+    if ls {
+        let rsp = coerce.hspan(ck, r)
+        return plain(l, convert(ck, st, rsp, r)?)
+    }
+    let lsp = coerce.hspan(ck, l)
+    plain(convert(ck, st, lsp, l)?, r)
+}
+
+/// `t` is a secret type or an array, slice, reference or tuple holding one.
+@recursive(max_depth = 4096)
+pub fn holds_secret(ck: &Checker, t: TypeId) Abort!bool {
+    if ck.ts.is_secret(t) { return Ok(true) }
+    match ck.ts.kind(t) {
+        types.Ty.Array(ar) => holds_secret(ck, ar.elem),
+        types.Ty.Slice(sl) => holds_secret(ck, sl.to),
+        types.Ty.Ref(r) => holds_secret(ck, r.to),
+        types.Ty.Vector(v) => holds_secret(ck, v.elem),
+        types.Ty.Tuple(e) => {
+            var i: u32 = 0
+            while i < e.len {
+                if holds_secret(ck, ck.ts.elem(e, i))? { return Ok(true) }
+                i = i +% 1
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+/// T070 when `t` is secret: `what` of it would reveal it.  True when reported.
+pub fn refuse_secret(ck: &mut Checker, t: TypeId, what: SecretUse, sp: Span) Abort!bool {
+    if not ck.ts.is_secret(t) { return Ok(false) }
+    secret_error(ck, what, t, sp)?
+    Ok(true)
+}
+
+/// `x.declassify("why")`, the one way out of a secret type: the base value.
+/// Other methods are T070 naming std.crypto.ct's helpers.
+fn secret_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: methods.MCall,
+    cur: ExprId,
+    st: TypeId,
+    d: DistinctInfo,
+) Abort!ExprId {
+    let is_declassify = methods.text_is(ck, c.name, "declassify")
+    if not is_declassify {
+        let what = if methods.text_is(ck, c.name, "raw") { SecretUse.Raw } else { SecretUse.Method }
+        secret_error(ck, what, st, c.name_span)?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return expr.err_expr(ck, c.span)
+    }
+    let reason_ok = c.args.len == 1 and {
+        let a0 = variants.arg(ck, c.args, 0)
+        methods.is_nonempty_str_literal(ck, a0)
+    }
+    if not reason_ok {
+        secret_error(ck, SecretUse.Reason, st, c.name_span)?
+        variants.infer_unused_args(ck, bc, c.args)?
+        return expr.err_expr(ck, c.span)
+    }
+    variants.infer_unused_args(ck, bc, c.args)?
+    let v = coerce.use_value(ck, bc, cur)?
+    convert(ck, d.base, c.span, v)
+}
+
+/// T070: `what` of the secret type `t` at `sp`, with the constant-time way.
+pub fn secret_error(ck: &mut Checker, what: SecretUse, t: TypeId, sp: Span) Abort!void {
+    let (msg, lb, help): ([]u8, []u8, []u8) = match what {
+        SecretUse.Compare => (
+            "cannot compare secret values: the comparison's result would steer a branch",
+            "comparison of a secret",
+            "`ct.eq_mask(a, b)` / `ct.lt_mask(a, b)` (std.ct) give a secret mask, all ones when true, in constant time: pick with `ct.select(mask, x, y)`; to branch on an answer that may be public, `ct.eq_mask(a, b).declassify(\"why\") != 0`",
+        ),
+        SecretUse.Divide => (
+            "cannot divide a secret by a variable: `/` and `%` take time that depends on the operands",
+            "variable-time division",
+            "divide by a constant (`x / 19`, compiled to a multiply and shift), or reduce with multiplies and masks (Barrett or Montgomery reduction)",
+        ),
+        SecretUse.ShiftAmount => (
+            "cannot shift by a secret amount: the amount would steer the code or its time",
+            "secret shift amount",
+            "shift by each public amount and keep the wanted result with `ct.select(mask, a, b)`",
+        ),
+        SecretUse.Range => (
+            "cannot make a range with a secret bound: a loop over it would run a secret number of times",
+            "secret bound",
+            "loop over the public maximum and mask the steps past the bound with `ct.select`",
+        ),
+        SecretUse.Index => (
+            "cannot index with a secret: the address read would reveal it through the cache",
+            "secret index",
+            "read every element and keep the wanted one (std.ct): `for (j, x) in table.enumerate() { acc = ct.select(ct.eq_mask(i, Word.from(j as u64)), x, acc) }`, with `Word` the index's secret type",
+        ),
+        SecretUse.Cast => (
+            "`as`, `try_from` and `round_from` cannot take a value out of a secret type",
+            "converts a secret to a public type",
+            "`x.declassify(\"why it may be public\")` gives the base value where a reviewer can find it; `as` between two secret types (`x as Wide`) keeps it secret",
+        ),
+        SecretUse.Pattern => (
+            "cannot match a secret against a pattern: `match` and `is` branch on the value",
+            "pattern on a secret",
+            "compute the result for each case and pick it with `ct.eq_mask` and `ct.select` (std.ct), or match `x.declassify(\"why\")` once the value may be public",
+        ),
+        SecretUse.Raw => (
+            "`raw` cannot take a value out of a secret type",
+            "converts a secret to a public type",
+            "`x.declassify(\"why it may be public\")` gives the base value where a reviewer can find it",
+        ),
+        SecretUse.Method => (
+            "a secret type has operators only, no methods",
+            "not a method of a secret type",
+            "the constant-time helpers are in `std.ct` (`select`, `eq_mask`, `lt_mask`, `swap`, `rotl`, `rotr`); `x.declassify(\"why\")` takes the value out",
+        ),
+        SecretUse.BitCount => (
+            "cannot count the bits of a secret: the count is a public `u32`, and `lzcnt` / `tzcnt` take variable time on some CPUs",
+            "bit count of a secret",
+            "count with shifts and masks on the secret type (a branch-free popcount), or count `x.declassify(\"why\")`",
+        ),
+        SecretUse.Reason => (
+            "`declassify` takes the reason as one non-empty string literal",
+            "a reason is required",
+            "say why the value may become public, for the reviewer who greps for `declassify`: `x.declassify(\"the MAC check's result is public\")`",
+        ),
+    }
+    say(ck, msg)?
+    say(ck, " (`")?
+    say_ty(ck, t)?
+    say(ck, "` is secret)")?
+    let m = take(ck)?
+    let l = label(ck, lb)?
+    say(ck, help)?
+    say(ck, " (decision tls-ct-check)")?
+    let h = take(ck)?
+    error_at(ck, "T070", m, sp, l, &[], &[], Some(h))
+}
+
 /// The help of a T001 between a distinct type and another type.
 pub fn mismatch_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!?Text {
     if not (ck.ts.is_distinct(src) or ck.ts.is_distinct(target)) { return Ok(None) }
+    if ck.ts.is_secret(src) and not ck.ts.is_secret(target) {
+        say(
+            ck,
+            "a secret is not a public value: `x.declassify(\"why it may be public\")` takes it out where a reviewer can find it (decision tls-ct-check)",
+        )?
+        return Ok(Some(take(ck)?))
+    }
     Ok(Some(convert_help(ck, src, target, None)?))
 }
 
@@ -875,6 +1107,7 @@ pub fn check_method_call(
             return Ok(Some(check_to_mode(ck, bc, c, cur, st, d, mode)?))
         }
     }
+    if d.ops == DistinctOps.Secret { return Ok(Some(secret_method(ck, bc, c, cur, st, d)?)) }
     if not methods.text_is(ck, c.name, "raw") {
         if d.ops == DistinctOps.All { return Ok(None) }
         member_error(ck, st, d, c.name, c.name_span, "method")?
