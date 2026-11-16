@@ -1,0 +1,104 @@
+// A replicated key-value store on Raft (README.md).  With no arguments it runs the deterministic simulation for a
+// few seeds and prints what each saw; `serve` and `client` run real nodes and a client over TCP (raft.tcp):
+//
+//     raft_kv serve PORTS ID WAL        node ID of the cluster on PORTS (7001,7002,7003), its log in the file WAL
+//     raft_kv client PORTS OP...        OP is `put K V`, `get K` or `cas K EXPECT NEW`, run in order
+import raft.lin.Verdict
+import raft.node.Config
+import raft.sim
+import raft.sim.Faults
+import raft.sim.Setup
+import raft.sim.World
+import raft.tcp
+import std.collections.List
+import std.env.Env
+import std.io
+import std.str.parse
+
+const USAGE = "usage: raft_kv [serve PORTS ID WAL | client PORTS OP...]"
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    var err = env.stderr()
+    let args = env.args()
+    match args.get(1) {
+        None => simulate(&env, dyn io.Writer(&mut out))?,
+        Some(cmd) => {
+            let ports = tcp.parse_ports(env.allocator(), args.get(2) ?? "")
+                ?? return usage(&mut err)
+            defer ports.deinit()
+            if cmd == "serve" {
+                let id = parse.parse(u8, args.get(3) ?? "", 10) ?? return usage(&mut err)
+                let wal = args.get(4) ?? return usage(&mut err)
+                let opts = tcp.ServeOpts { id: id, ports: ports.as_slice(), wal_path: wal }
+                tcp.serve(&env, opts, dyn io.Writer(&mut out))?
+            } else if cmd == "client" {
+                var ops = List([]u8).init(env.allocator())
+                defer ops.deinit()
+                for i in 3..args.len() { ops.push(args.get(i) ?? "")? }
+                tcp.client(&env, ports.as_slice(), ops.as_slice(), dyn io.Writer(&mut out))?
+            } else {
+                return usage(&mut err)
+            }
+        },
+    }
+    Ok()
+}
+
+fn usage(err: &mut io.Stderr) !void {
+    err.println("{}", USAGE)?
+    Err(tcp.TcpError.Usage)
+}
+
+fn simulate(env: &Env, out: dyn io.Writer) !void {
+    for seed in 1u64..4 {
+        let setup = Setup {
+            seed: seed,
+            nodes: 3,
+            clients: 3,
+            ops_per_client: 100,
+            keys: 3,
+            faults: Faults.ROUGH,
+            max_ms: 120000,
+            cfg: Config.DEFAULT,
+        }
+        var world = World.init(env.allocator(), setup)?
+        let r = world.run()
+        world.deinit()
+        let rep = r?
+        out.println(
+            "seed {}: {} ops done, {} pending, {} retries; {} leaders seen, last term {}; {} crashes ({} torn), {} partitions",
+            seed,
+            rep.completed,
+            rep.pending,
+            rep.retries,
+            rep.elections,
+            rep.max_term,
+            rep.crashes,
+            rep.torn,
+            rep.partitions,
+        )?
+        match rep.violation {
+            Some(v) => out.println("  SAFETY VIOLATION: {}", v.describe())?,
+            None => {},
+        }
+        match rep.verdict {
+            Verdict.Linearizable => out.println("  linearizable")?,
+            Verdict.Violation(k) => out.println("  NOT linearizable on key {}", k.as_slice())?,
+            Verdict.Unknown(k) => out.println(
+                "  linearizability unknown on key {} (search budget)",
+                k.as_slice(),
+            )?,
+        }
+    }
+    Ok()
+}
+
+// expect-output:
+// seed 1: 300 ops done, 0 pending, 146 retries; 7 leaders seen, last term 18; 8 crashes (2 torn), 5 partitions
+//   linearizable
+// seed 2: 300 ops done, 0 pending, 204 retries; 9 leaders seen, last term 29; 7 crashes (3 torn), 8 partitions
+//   linearizable
+// seed 3: 300 ops done, 0 pending, 215 retries; 13 leaders seen, last term 31; 6 crashes (3 torn), 10 partitions
+//   linearizable

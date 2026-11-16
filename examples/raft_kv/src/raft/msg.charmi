@@ -1,0 +1,154 @@
+// raft.msg: the RPCs between nodes and clients, as std.wire packets.  One protocol value states the encoding; the
+// codec, the dispatch on the packet id and every bounds check are derived from the structs.
+package raft
+
+import std.wire
+import std.wire.*
+
+/// Fixed integers little-endian, LEB128 varints for every counter, and no message over 64 KiB.
+pub const P = Protocol {
+    endian: .Little,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 65536
+}
+
+/// The most entries one `Append` carries.
+pub const MAX_BATCH: usize = 64
+
+/// The longest key or value.
+pub const BLOB_MAX: usize = 24
+
+/// A key or a value: at most `BLOB_MAX` bytes, stored inline so that log entries are plain values (no heap, no
+/// `deinit`).  On the wire it is a length-prefixed byte string.
+pub const Blob = struct {
+    len: u8,
+    bytes: [BLOB_MAX]u8,
+
+    pub const EMPTY: Blob = Blob { len: 0, bytes: [0u8] ** BLOB_MAX }
+
+    /// `s` as a blob, or None when it is longer than `BLOB_MAX`.
+    pub fn of(s: []u8) ?Blob {
+        if s.len > BLOB_MAX { return None }
+        var b = Blob.EMPTY
+        for i in 0..s.len { b.bytes[i] = s[i] }
+        b.len = s.len.truncate(u8)
+        Some(b)
+    }
+
+    pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+    pub fn as_slice(self: &Self) []u8 { self.bytes.slice(0, self.len as usize) ?? "" }
+
+    pub fn eq(self: &Self, other: &Blob) bool { self.as_slice() == other.as_slice() }
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Blob {
+        let s = r.bytes("Blob", data, proto, Prefix.U8, BLOB_MAX)?
+        Ok(Blob.of(s) ?? Blob.EMPTY)
+    }
+
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        out.bytes("Blob", proto, Prefix.U8, BLOB_MAX, self.as_slice())
+    }
+}
+
+/// What a client asks for.  `Noop` is the entry a new leader appends to commit its term.
+pub const Op = enum(u8) { Noop = 0, Get = 1, Put = 2, Cas = 3 }
+
+/// A replicated command.  `(client, seq)` identifies it: a retried command is applied once.
+pub const Cmd = struct {
+    pub op: Op,
+    @wire.field(.Varint) pub client: u64,
+    @wire.field(.Varint) pub seq: u64,
+    pub key: Blob,
+    pub value: Blob,
+    pub expect: Blob,  // `Cas`: the value the key must hold
+
+    pub const NOOP: Cmd = Cmd {
+        op: Op.Noop,
+        client: 0,
+        seq: 0,
+        key: Blob.EMPTY,
+        value: Blob.EMPTY,
+        expect: Blob.EMPTY,
+    }
+}
+
+/// One log entry.
+pub const Entry = struct {
+    @wire.field(.Varint) pub term: u64,
+    pub cmd: Cmd,
+}
+
+@wire.packet(1)
+pub const Vote = struct {
+    @wire.field(.Varint) pub term: u64,
+    pub from: u8,
+    @wire.field(.Varint) pub last_index: u64,
+    @wire.field(.Varint) pub last_term: u64,
+}
+
+@wire.packet(2)
+pub const VoteReply = struct {
+    @wire.field(.Varint) pub term: u64,
+    pub from: u8,
+    pub granted: bool,
+}
+
+/// `Append` as a node sends it: the entries are a slice of its log.
+@wire.packet(3)
+pub const AppendOut = struct {
+    @wire.field(.Varint) pub term: u64,
+    pub from: u8,
+    @wire.field(.Varint) pub prev_index: u64,
+    @wire.field(.Varint) pub prev_term: u64,
+    @wire.field(.Varint) pub commit: u64,
+    @wire.field(.List, max = MAX_BATCH) pub entries: []Entry,
+}
+
+/// `Append` as a node receives it: the entries are a checked view of the message bytes.
+@wire.packet(3)
+pub const Append = struct {
+    @wire.field(.Varint) pub term: u64,
+    pub from: u8,
+    @wire.field(.Varint) pub prev_index: u64,
+    @wire.field(.Varint) pub prev_term: u64,
+    @wire.field(.Varint) pub commit: u64,
+    pub entries: Seq(P, Entry, MAX_BATCH),
+}
+
+@wire.packet(4)
+pub const AppendReply = struct {
+    @wire.field(.Varint) pub term: u64,
+    pub from: u8,
+    pub ok: bool,
+    @wire.field(.Varint) pub match_index: u64,  // on a refusal: the follower's last index, a hint for `next`
+}
+
+@wire.packet(5)
+pub const Request = struct {
+    pub cmd: Cmd,
+}
+
+/// How a request ended.
+pub const Status = enum(u8) { Ok = 0, NotFound = 1, CasMismatch = 2, NotLeader = 3 }
+
+@wire.packet(6)
+pub const Reply = struct {
+    @wire.field(.Varint) pub client: u64,
+    @wire.field(.Varint) pub seq: u64,
+    pub status: Status,
+    pub value: Blob,  // `Get`: the value; `NotLeader`: empty
+    pub leader: ?u8,  // `NotLeader`: who the node believes leads
+}
+
+/// Every message, decoded by `wire.dispatch(P, Msg, bytes, Ctx.LATEST)`.
+pub const Msg = enum {
+    Vote(Vote),
+    VoteReply(VoteReply),
+    Append(Append),
+    AppendReply(AppendReply),
+    Request(Request),
+    Reply(Reply),
+}

@@ -1,0 +1,138 @@
+// raft.kv: the replicated state machine, a key-value map with get, put and compare-and-set, plus the session table
+// that makes a retried command take effect once (exactly-once over at-least-once delivery).
+package raft
+
+import raft.msg.Blob
+import raft.msg.Cmd
+import raft.msg.Op
+import raft.msg.Status
+import std.collections.List
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// What applying a command gives: the reply the client gets.
+pub const Outcome = struct {
+    pub status: Status,
+    pub value: Blob,
+}
+
+const Pair = struct {
+    key: Blob,
+    value: Blob,
+}
+
+// The last command a client had applied, and what it gave: a retry of it is answered from here.
+const Session = struct {
+    client: u64,
+    seq: u64,
+    outcome: Outcome,
+}
+
+pub const Kv = linear struct {
+    pairs: List(Pair),
+    sessions: List(Session),
+
+    pub fn init(alloc: Allocator) Kv {
+        Kv { pairs: List(Pair).init(alloc), sessions: List(Session).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Kv { pairs, sessions } = self
+        pairs.deinit()
+        sessions.deinit()
+    }
+
+    /// Forgets everything (a node that restarts rebuilds the state from its log).
+    pub fn clear(self: &mut Self) void {
+        self.pairs.clear()
+        self.sessions.clear()
+    }
+
+    pub fn len(self: &Self) usize { self.pairs.len() }
+
+    /// The value of `key`, if any.
+    pub fn get(self: &Self, key: &Blob) ?Blob {
+        for p in self.pairs.iter() {
+            if p.key.eq(key) { return Some(p.value) }
+        }
+        None
+    }
+
+    /// The outcome of `(client, seq)` if it is the client's last applied command.
+    pub fn cached(self: &Self, client: u64, seq: u64) ?Outcome {
+        for s in self.sessions.iter() {
+            if s.client == client and s.seq == seq { return Some(s.outcome) }
+        }
+        None
+    }
+
+    /// True when `(client, seq)` was applied already (it or a later command of the client).
+    fn seen(self: &Self, client: u64, seq: u64) bool {
+        for s in self.sessions.iter() {
+            if s.client == client { return seq <= s.seq }
+        }
+        false
+    }
+
+    /// Applies one committed command, once: a duplicate gives the cached outcome (or `Ok` for an older one, whose
+    /// client has moved on and will not read it).
+    pub fn apply(self: &mut Self, cmd: &Cmd) AllocError!Outcome {
+        if cmd.op == Op.Noop { return Ok(Outcome { status: Status.Ok, value: Blob.EMPTY }) }
+        if self.seen(cmd.client, cmd.seq) {
+            return Ok(
+                self.cached(cmd.client, cmd.seq)
+                    ?? Outcome { status: Status.Ok, value: Blob.EMPTY },
+            )
+        }
+        let outcome = self.execute(cmd)?
+        self.remember(cmd.client, cmd.seq, outcome)?
+        Ok(outcome)
+    }
+
+    fn execute(self: &mut Self, cmd: &Cmd) AllocError!Outcome {
+        let current = self.get(&cmd.key)
+        match cmd.op {
+            Op.Noop => Ok(Outcome { status: Status.Ok, value: Blob.EMPTY }),
+            Op.Get => match current {
+                Some(v) => Ok(Outcome { status: Status.Ok, value: v }),
+                None => Ok(Outcome { status: Status.NotFound, value: Blob.EMPTY }),
+            },
+            Op.Put => {
+                self.set(&cmd.key, &cmd.value)?
+                Ok(Outcome { status: Status.Ok, value: Blob.EMPTY })
+            },
+            Op.Cas => {
+                let holds = match current {
+                    Some(v) => v.eq(&cmd.expect),
+                    None => cmd.expect.is_empty(),  // an empty `expect` means "absent"
+                }
+                if not holds {
+                    return Ok(Outcome { status: Status.CasMismatch, value: current ?? Blob.EMPTY })
+                }
+                self.set(&cmd.key, &cmd.value)?
+                Ok(Outcome { status: Status.Ok, value: Blob.EMPTY })
+            },
+        }
+    }
+
+    fn set(self: &mut Self, key: &Blob, value: &Blob) AllocError!void {
+        for p in self.pairs.iter_mut() {
+            if p.key.eq(key) {
+                p.value = *value
+                return Ok()
+            }
+        }
+        self.pairs.push(Pair { key: *key, value: *value })
+    }
+
+    fn remember(self: &mut Self, client: u64, seq: u64, outcome: Outcome) AllocError!void {
+        for s in self.sessions.iter_mut() {
+            if s.client == client {
+                s.seq = seq
+                s.outcome = outcome
+                return Ok()
+            }
+        }
+        self.sessions.push(Session { client: client, seq: seq, outcome: outcome })
+    }
+}

@@ -1,0 +1,582 @@
+// raft.tcp: the same Raft core as real processes on 127.0.0.1.  A node is one thread around one `Poller`: inbound
+// connections (peers and clients) are non-blocking and read into per-connection buffers that std.wire cuts into
+// frames (a 4-byte length, then a raft.msg packet); outbound messages to a peer go over one cached connection with
+// a send deadline, and a failed send just drops the message (Raft retries).  Ticks come from the monotonic clock,
+// the write-ahead log is a file synced on every save, and SIGINT / SIGTERM stop the node between two turns.
+//
+// The client sends one request at a time with a per-request deadline, follows `NotLeader` redirects, backs off with
+// jitter, and keeps `(client, seq)` across retries so that a request the cluster applied but whose reply was lost
+// is not applied twice.
+package raft
+
+import raft.msg
+import raft.msg.Blob
+import raft.msg.Cmd
+import raft.msg.Msg
+import raft.msg.Op
+import raft.msg.P
+import raft.msg.Reply
+import raft.msg.Request
+import raft.msg.Status
+import raft.node
+import raft.node.Config
+import raft.node.Node
+import raft.node.Role
+import raft.sim.CLIENT_BASE
+import raft.wal
+import raft.wal.FileDisk
+import std.collections.List
+import std.collections.Slab
+import std.env.Env
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
+import std.fiber.Inbox
+import std.io
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.net.Ipv4Addr
+import std.net.Shutdown
+import std.net.SocketAddr
+import std.net.TcpListener
+import std.net.TcpStream
+import std.netcap.Net
+import std.os.signal
+import std.os.signal.Signal
+import std.rand.Rng
+import std.str.fmt
+import std.str.parse
+import std.time.Duration
+import std.time.Instant
+import std.wire
+import std.wire.Ctx
+import std.wire.Framing
+import std.wire.In
+import std.wire.Out
+
+/// A frame on a connection: a 4-byte little-endian length, then one message.
+pub const FRAME = Framing { prefix: .U32, max_bytes: None, min: 1, max: 65536 }
+
+/// The real clock's tick: an election timeout is 10 to 20 ticks, a heartbeat every 2.
+pub const TICK_MS: u64 = 20
+
+/// The most missed ticks a node fires at once after a stall.
+const MAX_CATCH_UP: u64 = 2
+
+/// How long a send to a peer may block before the message is given up.
+pub const SEND_DEADLINE_MS: u64 = 200
+
+pub const TcpError = enum {
+    @from Wire(wire.Error),
+    @from Wal(wal.WalError),
+    @from Io(IoError),
+    @from Alloc(mem.AllocError),
+    @from Listen(signal.ListenError),
+    Usage,
+    /// No node answered within the operation's deadline.
+    Unavailable,
+}
+
+fn local(port: u16) SocketAddr { SocketAddr.new_v4(Ipv4Addr.new(127, 0, 0, 1), port) }
+
+/// Ports from a comma-separated list (`7001,7002,7003`); None if one is not a port or there are too many.
+pub fn parse_ports(alloc: Allocator, s: []u8) ?List(u16) {
+    var ports = List(u16).init(alloc)
+    var start: usize = 0
+    for i in 0..(s.len +% 1) {
+        if i < s.len and s[i] != b',' { continue }
+        let part = s.slice(start, i) ?? ""
+        let p = parse.parse(u16, part, 10) ?? {
+            ports.deinit()
+            return None
+        }
+        if ports.push(p).is_err() or ports.len() > node.MAX_NODES {
+            ports.deinit()
+            return None
+        }
+        start = i +% 1
+    }
+    Some(ports)
+}
+
+// Appends `bytes` to `out` as one frame.
+fn frame(out: &mut Out, bytes: []u8) wire.Error!void {
+    let start = out.mark()
+    out.raw(bytes)?
+    wire.end_frame(P, FRAME, out, start)
+}
+
+// -- the node ------------------------------------------------------------------------------------------------------
+
+// The listener's token: no slab key is all ones.
+const LISTENER: u64 = u64.MAX
+
+const Key = Slab(Conn).Key
+
+fn token_of(k: Key) u64 { ((k.gen as u64) << 32) | (k.index as u64) }
+
+fn key_of(t: u64) Key {
+    Key { index: (t & 0xffffffff).truncate(u32), gen: (t >> 32).truncate(u32) }
+}
+
+// An inbound connection: what arrived and has not formed a whole frame yet, and the client it serves (0: a peer).
+const Conn = linear struct {
+    s: TcpStream,
+    buf: List(u8),
+    client: u64,
+
+    fn close(self: Self) void {
+        let Conn { s, buf, .. } = self
+        buf.deinit()
+        s.close()
+    }
+}
+
+// The cached outbound connection to one peer.
+const Link = linear struct {
+    port: u16,
+    conn: ?TcpStream,
+
+    // Sends one frame; on any failure the connection is dropped (reopened by the next send) and so is the message.
+    fn send(self: &mut Self, net: &Net, bytes: []u8) void {
+        var conn = match mem.take(TcpStream, &mut self.conn) {
+            Some(s) => s,
+            None => match TcpStream.connect(net, local(self.port)) {
+                Ok(s) => s,
+                Err(_) => return,
+            },
+        }
+        let _ = conn.set_nodelay(true)
+        let _ = conn.set_timeout(Some(Duration.from_millis(SEND_DEADLINE_MS)))
+        if conn.write_all(bytes).is_err() {
+            conn.close()
+            return
+        }
+        // Put it back for the next send (`self.conn` is None here, but a linear field is replaced, not assigned).
+        if mem.replace(?TcpStream, &mut self.conn, Some(conn)) is Some(old) { old.close() }
+    }
+
+    fn close(self: Self) void {
+        let Link { conn, .. } = self
+        if conn is Some(s) { s.close() }
+    }
+}
+
+const Server = linear struct {
+    node: Node,
+    disk: FileDisk,
+    listener: TcpListener,
+    poller: Poller,
+    conns: Slab(Conn),
+    links: List(Link),
+    scratch: Out,
+    framed: Out,
+
+    fn close(self: Self) void {
+        let Server { node, disk, listener, poller, conns, links, scratch, framed } = self
+        let empty = for (_, c) in conns.drain() { c.close() }
+        empty.free_empty()
+        let none = for l in links.drain() { l.close() }
+        none.free_empty()
+        poller.close()
+        listener.close()
+        disk.close()
+        node.deinit()
+        scratch.deinit()
+        framed.deinit()
+    }
+}
+
+/// What `serve` is told.
+pub const ServeOpts = struct {
+    pub id: u8,
+    pub ports: []u16,
+    pub wal_path: []u8,
+}
+
+/// Runs node `opts.id` until SIGINT or SIGTERM; prints a line when it becomes leader and when it stops.
+pub fn serve(env: &Env, opts: ServeOpts, w: dyn io.Writer) TcpError!void {
+    let alloc = env.allocator()
+    let n = opts.ports.len.truncate(u8)
+    let me = opts.id as usize
+    let port = *(opts.ports.get(me) ?? return Err(TcpError.Usage))
+
+    // Recover first: the node's term, vote and log are what its disk says.
+    var contents = List(u8).init(alloc)
+    defer contents.deinit()
+    var disk = FileDisk.open(env.fs(), opts.wal_path, &mut contents)?
+    errdefer disk.close()
+    let rec = wal.recover(alloc, contents.as_slice())?
+    defer rec.deinit()
+    if rec.torn(contents.len()) { disk.cut(rec.valid_len)? }
+    let seed = env.random().next_u64()?
+    var raft = Node.init(alloc, opts.id, n, Config.DEFAULT, seed)
+    errdefer raft.deinit()
+    raft.restore(rec.hard, rec.entries.as_slice())?
+    fmt(
+        "node {}: recovered term {}, {} entries\n",
+        opts.id,
+        rec.hard.term,
+        rec.entries.len(),
+    ).write_to(w)?
+
+    var listener = TcpListener.bind_addr(env.net(), local(port))?
+    errdefer listener.close()
+    listener.set_nonblocking(true)?
+    var poller = Poller.init()?
+    errdefer poller.close()
+    poller.register(&listener, LISTENER, Interest.READABLE)?
+    var links = List(Link).init(alloc)
+    for p in opts.ports {
+        // `Link` is linear, so a failed push hands it back to be closed (`push` would have to drop it).
+        match links.try_push(Link { port: p, conn: None }) {
+            Ok(_) => {},
+            Err((e, l)) => {
+                l.close()
+                let none = for l in links.drain() { l.close() }
+                none.free_empty()
+                return Err(e)
+            },
+        }
+    }
+    var server = Server {
+        node: raft,
+        disk: disk,
+        listener: listener,
+        poller: poller,
+        conns: Slab(Conn).init(alloc),
+        links: links,
+        scratch: Out.init(alloc),
+        framed: Out.init(alloc),
+    }
+    defer server.close()
+
+    var signals = Inbox(Signal).init(alloc, 4)?
+    defer signals.deinit()
+    let listening = signal.listen(env.signals(), &signals, &[Signal.Interrupt, Signal.Terminate])?
+    defer listening.stop()
+    var rx = signals.receiver() ?? return Err(TcpError.Usage)
+    defer rx.close()
+
+    let clock = env.clock()
+    let start = clock.now()
+    var ticks: u64 = 0
+    var was_leader = false
+    loop {
+        if rx.try_recv() is Ok(sig) {
+            fmt(
+                "node {}: {}, stopping (term {}, commit {})\n",
+                opts.id,
+                sig.name(),
+                server.node.term(),
+                server.node.commit_index(),
+            ).write_to(w)?
+            return Ok()
+        }
+        let elapsed = clock.now().saturating_since(start).as_millis()
+        // After a stall (a stopped process, a slow peer write) skip to the last two missed ticks: firing them all
+        // at once would start an election for no reason.
+        let due = elapsed / TICK_MS
+        if due > ticks +% MAX_CATCH_UP { ticks = due -% MAX_CATCH_UP }
+        while ticks < due {
+            ticks = ticks +% 1
+            server.node.tick()?
+            drive(env, &mut server)?
+        }
+        if server.node.is_leader() != was_leader {
+            was_leader = server.node.is_leader()
+            if was_leader {
+                fmt("node {}: leader of term {}\n", opts.id, server.node.term()).write_to(w)?
+            }
+        }
+        let next_tick = (ticks +% 1) *% TICK_MS
+        let wait = Duration.from_millis(next_tick.saturating_sub(elapsed))
+        var evs = Events(32).new()
+        let _ = server.poller.poll(32, &mut evs, Some(wait))?
+        for e in evs.iter() {
+            if e.token == LISTENER {
+                accept_all(alloc, &mut server)?
+            } else {
+                serve_conn(env, &mut server, e.token)?
+            }
+        }
+    }
+}
+
+fn accept_all(alloc: Allocator, server: &mut Server) TcpError!void {
+    loop {
+        match server.listener.accept() {
+            Ok(s) => {
+                var s = s
+                errdefer s.close()
+                s.set_nonblocking(true)?
+                let _ = s.set_nodelay(true)
+                let c = Conn { s: s, buf: List(u8).init(alloc), client: 0 }
+                let key = match server.conns.try_insert(c) {
+                    Ok(k) => k,
+                    Err((e, c)) => {
+                        c.close()
+                        return Err(e)
+                    },
+                }
+                let c = server.conns.get(key) ?? return Ok()
+                server.poller.register(&c.s, token_of(key), Interest.READABLE)?
+            },
+            Err(IoError.WouldBlock) => return Ok(),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// Reads what a connection has, steps the node with every whole frame, and drives it after each.
+fn serve_conn(env: &Env, server: &mut Server, token: u64) TcpError!void {
+    let key = key_of(token)
+    var chunk: [4096]u8 = [0u8] ** 4096
+    loop {
+        let c = server.conns.get_mut(key) ?? return Ok()
+        match c.s.read(&mut chunk) {
+            Ok(0) => {
+                drop_conn(server, key)
+                return Ok()
+            },
+            Ok(k) => c.buf.extend_from_slice(chunk.slice(0, k) ?? "")?,
+            Err(IoError.WouldBlock) => break,
+            Err(_) => {
+                drop_conn(server, key)
+                return Ok()
+            },
+        }
+    }
+    loop {
+        // One frame at a time: stepping the node may write to this connection's client.
+        let c = server.conns.get_mut(key) ?? return Ok()
+        var r = In { pos: 0 }
+        let body = match wire.next_frame(P, FRAME, c.buf.as_slice(), &mut r) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(),
+            Err(_) => {
+                // Not our protocol: drop the connection rather than guess.
+                drop_conn(server, key)
+                return Ok()
+            },
+        }
+        var claimed: u64 = 0
+        if wire.dispatch(P, Msg, body, Ctx.LATEST) is Ok(Msg.Request(q)) { claimed = q.cmd.client }
+        let stepped = server.node.step(body)
+        consume(&mut c.buf, r.pos)
+        if claimed != 0 { claim(server, key, claimed) }
+        match stepped {
+            Ok(_) => {},
+            Err(wire.Error.OutOfMemory) => return Err(TcpError.Wire(wire.Error.OutOfMemory)),
+            Err(_) => {
+                // A frame that is not a message: this peer or client is broken, the node is not.
+                drop_conn(server, key)
+                return Ok()
+            },
+        }
+        drive(env, server)?
+    }
+}
+
+fn drop_conn(server: &mut Server, key: Key) void {
+    let gone = server.conns.remove(key) ?? return
+    let _ = server.poller.deregister(TcpStream, &gone.s)
+    gone.close()
+}
+
+// Replies to `client` go to the connection `key` from now on: a retry may come on a new connection while the old
+// one is still open, and the old one's reader has given up.
+fn claim(server: &mut Server, key: Key, client: u64) void {
+    for (k, c) in server.conns.iter_mut() {
+        if c.client == client { c.client = 0 }
+        if k.index == key.index and k.gen == key.gen { c.client = client }
+    }
+}
+
+// Drops the first `n` bytes of `buf` (List has no `drain(0..n)` yet: friction log).
+fn consume(buf: &mut List(u8), n: usize) void {
+    let len = buf.len()
+    var i = n
+    while i < len {
+        let b = *(buf.get(i) ?? break)
+        if buf.get_mut(i -% n) is Some(slot) { *slot = b }
+        i = i +% 1
+    }
+    buf.truncate(len -% n)
+}
+
+// Persist, hand back, send: the order every driver keeps (raft.node).
+fn drive(env: &Env, server: &mut Server) TcpError!void {
+    let r = server.node.ready()
+    match wal.save(FileDisk, &mut server.disk, &mut server.scratch, &server.node, r) {
+        Ok(durable) => server.node.advance(durable)?,
+        Err((e, r)) => {
+            r.abandon()  // fail-stop: a node whose disk failed must not send what it could not make durable
+            return Err(e)
+        },
+    }
+    for s in server.node.outbox() {
+        let bytes = server.node.outbox_bytes().slice(s.start, s.start +% s.len) ?? continue
+        server.framed.clear()
+        frame(&mut server.framed, bytes)?
+        if s.to < node.MAX_NODES as u64 {
+            if server.links.get_mut(s.to as usize) is Some(l) {
+                l.send(env.net(), server.framed.as_slice())
+            }
+        } else {
+            // A reply: to the connection the client's request came on, if it is still open.
+            for (_, c) in server.conns.iter_mut() {
+                if c.client == s.to {
+                    // A client too slow to take a small reply would get half a frame: hang up on it instead.
+                    if c.s.write_all(server.framed.as_slice()).is_err() {
+                        c.client = 0
+                        let _ = c.s.shutdown(Shutdown.Both)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    server.node.clear_outbox()
+    Ok()
+}
+
+// -- the client ----------------------------------------------------------------------------------------------------
+
+/// How long one attempt waits for its reply.
+pub const REQUEST_DEADLINE_MS: u64 = 500
+
+/// How long the client keeps retrying one operation.
+pub const OPERATION_DEADLINE_MS: u64 = 15000
+
+/// Runs `ops` (`put K V`, `get K`, `cas K EXPECT NEW`) one after the other against the cluster on `ports`, printing
+/// each result.
+pub fn client(env: &Env, ports: []u16, ops: []([]u8), w: dyn io.Writer) TcpError!void {
+    let id = CLIENT_BASE +% (env.random().next_u64()? % 1000000000)
+    var rng = Rng.seeded(env.random().next_u64()?)
+    var seq: u64 = 0
+    var target: u8 = 0
+    var i: usize = 0
+    var buf = Out.init(env.allocator())
+    defer buf.deinit()
+    while i < ops.len {
+        let verb = ops[i]
+        let key = Blob.of(*(ops.get(i +% 1) ?? return Err(TcpError.Usage)))
+            ?? return Err(TcpError.Usage)
+        seq = seq +% 1
+        var cmd = Cmd {
+            op: Op.Get,
+            client: id,
+            seq: seq,
+            key: key,
+            value: Blob.EMPTY,
+            expect: Blob.EMPTY
+        }
+        if verb == "get" {
+            i = i +% 2
+        } else if verb == "put" {
+            cmd.op = Op.Put
+            cmd.value = Blob.of(*(ops.get(i +% 2) ?? return Err(TcpError.Usage)))
+                ?? return Err(TcpError.Usage)
+            i = i +% 3
+        } else if verb == "cas" {
+            cmd.op = Op.Cas
+            cmd.expect = Blob.of(*(ops.get(i +% 2) ?? return Err(TcpError.Usage)))
+                ?? return Err(TcpError.Usage)
+            cmd.value = Blob.of(*(ops.get(i +% 3) ?? return Err(TcpError.Usage)))
+                ?? return Err(TcpError.Usage)
+            i = i +% 4
+        } else {
+            return Err(TcpError.Usage)
+        }
+        let (reply, via) = request(env, ports, &cmd, &mut target, &mut rng, &mut buf)?
+        print_result(&cmd, &reply, via, w)?
+    }
+    Ok()
+}
+
+fn print_result(cmd: &Cmd, r: &Reply, via: u8, w: dyn io.Writer) TcpError!void {
+    let what = match cmd.op {
+        Op.Get => "get",
+        Op.Put => "put",
+        Op.Cas => "cas",
+        Op.Noop => "noop",
+    }
+    let outcome = match r.status {
+        Status.Ok => if cmd.op == Op.Get { r.value.as_slice() } else { "ok" },
+        Status.NotFound => "not found",
+        Status.CasMismatch => "mismatch",
+        Status.NotLeader => "no leader",
+    }
+    fmt("{} {}: {} (node {})\n", what, cmd.key.as_slice(), outcome, via).write_to(w)?
+    Ok()
+}
+
+// One operation until it gets an answer or its deadline passes: each attempt has its own deadline; a redirect goes
+// to the named leader at once; a failure tries the next node after a jittered, growing pause.
+fn request(
+    env: &Env,
+    ports: []u16,
+    cmd: &Cmd,
+    target: &mut u8,
+    rng: &mut Rng,
+    buf: &mut Out,
+) TcpError!(Reply, u8) {
+    let clock = env.clock()
+    let start = clock.now()
+    var attempt: u32 = 0
+    while clock.now().saturating_since(start).as_millis() < OPERATION_DEADLINE_MS {
+        attempt = attempt +% 1
+        let port = *(ports.get(*target as usize) ?? ports.get(0) ?? return Err(TcpError.Usage))
+        match attempt_once(env, port, cmd, buf) {
+            Some(r) => {
+                if r.status != Status.NotLeader { return Ok((r, *target)) }
+                *target = match r.leader {
+                    Some(l) => l,
+                    None => next_of(*target, ports.len),
+                }
+                // A named leader is tried at once, but only on the first redirect: two nodes with stale hints
+                // pointing at each other must not make the client spin.
+                if r.leader.is_some() and attempt == 1 { continue }
+            },
+            None => { *target = next_of(*target, ports.len) },
+        }
+        // Back off: 25 ms doubling to 400 ms, plus up to as much again at random.
+        let base: u64 = if attempt >= 5 { 400 } else { 25u64 << (attempt as u64) }
+        clock.sleep(Duration.from_millis(base +% rng.below(base)))
+    }
+    Err(TcpError.Unavailable)
+}
+
+fn next_of(t: u8, n: usize) u8 {
+    if n == 0 { return 0 }
+    ((t as usize +% 1) % n).truncate(u8)
+}
+
+// One attempt: connect, send the request, wait for its reply until the attempt's deadline.
+fn attempt_once(env: &Env, port: u16, cmd: &Cmd, buf: &mut Out) ?Reply {
+    var s = TcpStream.connect(env.net(), local(port)).ok()?
+    defer s.close()
+    s.set_timeout(Some(Duration.from_millis(REQUEST_DEADLINE_MS))).ok()?
+    buf.clear()
+    let start = buf.mark()
+    wire.encode_packet(P, Request, &Request { cmd: *cmd }, buf, Ctx.LATEST).ok()?
+    wire.end_frame(P, FRAME, buf, start).ok()?
+    s.write_all(buf.as_slice()).ok()?
+    var got = List(u8).init(env.allocator())
+    defer got.deinit()
+    var chunk: [1024]u8 = [0u8] ** 1024
+    loop {
+        let k = s.read(&mut chunk).ok()?
+        if k == 0 { return None }
+        got.extend_from_slice(chunk.slice(0, k) ?? "").ok()?
+        var r = In { pos: 0 }
+        while wire.next_frame(P, FRAME, got.as_slice(), &mut r).ok()? is Some(body) {
+            if wire.dispatch(P, Msg, body, Ctx.LATEST) is Ok(Msg.Reply(rep)) and
+                rep.seq == cmd.seq {
+                return Some(rep)
+            }
+        }
+    }
+}
