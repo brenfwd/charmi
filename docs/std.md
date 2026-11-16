@@ -404,6 +404,8 @@ Generic std functions whose `comptime T: type` a later parameter names as `T`, `
 from that argument (phase 11x, decisions D-1833): `mem.swap(&mut a, &mut b)`, `mem.replace(&mut self.buf, fresh)`,
 `mem.eql(a, b)` on two slices, `json.encode(&p, &mut w)`, `math.checked_pow(x, 3)`; writing `T` stays accepted
 (`mem.swap(u32, &mut a, &mut b)`).  A type constructor applied to `T` is a source too (`xs: &mut List(T)`): `sort.sort_ctx(&mut idx, ix, less)`.
+`mem.take(TcpStream, &mut self.conn)` moves the value out of an optional and leaves `None` (Rust's `Option::take`): how a
+linear value such as a cached `?TcpStream` leaves a field.
 
 Which interfaces a std type satisfies is declared on the type with
 `@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
@@ -510,12 +512,15 @@ They are plain data (no allocator, nothing to close) and evaluate at compile
 time.  SHA-1 and MD5 are for protocol compatibility only.
 
 `import std.rand` gives seeded pseudo-random numbers (lane ergo-scan-3c):
-`var rng = rand.Rng.seeded(42)`, then `rng.below(6)` (unbiased, `[0, 6)`),
-`rng.between(lo, hi)`, `rng.chance(1, 20)`, `rng.next_u64()`, and
-`rng.fork()` for an independent stream per actor.  It is a value, not a
-capability: a seed replays the same stream on every target and version, which
-is what simulations, fuzzers (std.testing's fuzz cases use it) and randomized
-tests need to reproduce a failure.  Secrets come from `env.random()`
+`var rng = rand.Rng.seeded(42)` (a `var`: drawing advances it), then
+`rng.below(6) +% 1` for a die (`below(n)` is unbiased, in `[0, n)`),
+`rng.between(lo, hi)` (half-open, `[lo, hi)`: a jittered timeout is
+`rng.between(150, 300)`), `rng.chance(1, 20)` (true one time in 20),
+`rng.next_f64()` (in `[0, 1)`), `rng.next_u64()`, and `rng.fork()` for an
+independent stream per actor.  It is a value, not a capability: a seed replays
+the same stream on every target and version, and a copy of an `Rng` replays
+its stream from there, which is what simulations, fuzzers (std.testing's fuzz
+cases use it) and randomized tests need to reproduce a failure.  Secrets come from `env.random()`
 (std.crypto.random), never from a seed.
 
 ## Vectors and SIMD (phase 5.3)
