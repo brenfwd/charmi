@@ -55,6 +55,7 @@ pub fn main(env: Env) !void {
             Err(_) => out.println("other")?,
         }
     }
+    xs.try_push(1)?  // hand-back `(AllocError, u8)`: `?` drops the free `u8`, as in `tx.send(v)?`
     let ports: [3][]u8 = ["8080", "http", "70000"]
     for p in ports {
         match port(p) {
@@ -87,7 +88,8 @@ http: not a number
   turns an `AllocError` into `Proto(ProtoError.OutOfMemory)` (D-2773).
 - A hand-back error `(E, T)` gives an argument back with the error (`try_push`, `tx.send`).  When `T` is
   free, `?` drops it and propagates `E` by the rules above: `tx.send(v)?` in a `!T` function or one whose enum
-  marks `@from(SendError)`.  A linear `T` must be taken back with `match` (`L006`).
+  marks `@from(SendError)`.  A linear `T` must be taken back (`L006`): `.or_dispose()?` calls its `deinit`,
+  `.or_else_back(f)?` hands it to `f`, or `match r { .., Err((e, back)) => .. }`.
 - Unmarked variants are converted by hand. `.map_err(ConnError.Proto)` works because a payload variant is a
   function from its payload to the enum.
 - In `!T`, each `error.Name` adds a variant. The set is named `port.Error`, and `match` on it is checked for
