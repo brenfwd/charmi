@@ -39,6 +39,12 @@ const ISIZE_MAX: usize = 9223372036854775807
 /// allocator (like `AllocError`), or a position past the end.
 pub const CollectionError = enum { OutOfMemory, OutOfRange }
 
+/// The answer of a binary search of a sorted slice: `Found(i)` when an
+/// element matches (any one of a run of equal ones), else `Insert(i)`, the
+/// index that keeps the slice sorted when the target goes there
+/// (`List.insert(i, x)`).
+pub const Search = enum { Found(usize), Insert(usize) }
+
 // -- comptime helpers ------------------------------------------------------------
 
 // False for a type that exists only at compile time (`type`,
@@ -1121,6 +1127,80 @@ pub fn List(comptime T: type) type {
             None
         }
 
+        /// Drops every element equal to the one before it (the equality
+        /// `Map` keys use), so a sorted list becomes a set; the first of
+        /// each run stays, the others are disposed.  `[1, 1, 2, 2, 1]`
+        /// becomes `[1, 2, 1]`.
+        pub fn dedup(self: &mut Self) void {
+            self.dedup_with(SameEq(T), &mut SameEq(T) {})
+        }
+
+        /// As `dedup`, with `same(kept, next)` saying whether `next` repeats
+        /// `kept`, the last element that stayed.
+        pub fn dedup_by(self: &mut Self, comptime F: fn(&T, &T) bool, same: F) void {
+            self.dedup_with(SameBy(T, F), &mut SameBy(T, F) { eq: same })
+        }
+
+        /// As `dedup`, comparing `key(x)` of neighbours:
+        /// `players.dedup_by_key(fn (p: &Player) u32 { p.team })`.
+        pub fn dedup_by_key(self: &mut Self, comptime F: fn(&T) _, key: F) void {
+            self.dedup_with(SameKey(T, F.result, F), &mut SameKey(T, F.result, F) { key })
+        }
+
+        // The run removal behind the `dedup`s: `same.same(kept, next)`.
+        fn dedup_with(self: &mut Self, comptime L: type, same: &mut L) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "dedup() would discard linear elements; pop() them or drain() the list",
+                )
+            }
+            if self.len < 2 { return }
+            let n = self.len
+            var w: usize = 1
+            for r in 1..n {
+                // SAFETY: `1 <= r < n <= len`: slot `r` holds an element,
+                // moved out here and written back at `w <= r` or disposed.
+                let x = unsafe { self.buf.at(r).read() }
+                // SAFETY: `w >= 1`, and slot `w - 1 < r` holds the last kept.
+                let kept = unsafe { &*self.buf.at(w -% 1) }
+                if same.same(kept, &x) {
+                    mem.dispose(T, x)
+                } else {
+                    // SAFETY: `w <= r`: slot `w` is empty (moved out above
+                    // or by an earlier round).
+                    unsafe { self.buf.at(w).write(x) }
+                    w = w +% 1  // w <= r < n
+                }
+            }
+            self.len = w
+        }
+
+        /// Searches this list, which must be sorted by `T`'s order (as
+        /// `sort`), for `x`: `Found(i)` for an equal element (any of a run),
+        /// else `Insert(i)`, where `x` goes to keep it sorted:
+        /// `match xs.binary_search(&x) { .Found(_) => {}, .Insert(i) => xs.insert(i, x)? }`.
+        pub fn binary_search(self: &Self, x: &T) Search {
+            search_sorted(T, self.as_slice(), x)
+        }
+
+        /// As `binary_search`, for a list sorted by `cmp`: `cmp(e)` says how
+        /// the element `e` compares to the target (`.Less`: `e` sorts before
+        /// it).
+        pub fn binary_search_by(self: &Self, comptime F: fn(&T) mem.Order, cmp: F) Search {
+            search_with(T, ByCmp(T, F), self.as_slice(), &mut ByCmp(T, F) { cmp })
+        }
+
+        /// As `binary_search`, for a list sorted by `key` (as
+        /// `sort_by_key`), looking for the key `k`.
+        pub fn binary_search_by_key(self: &Self, comptime F: fn(&T) _, key: F, k: &F.result) Search {
+            search_with(
+                T,
+                ByKeyTarget(T, F.result, F),
+                self.as_slice(),
+                &mut ByKeyTarget(T, F.result, F) { key, k },
+            )
+        }
+
         /// True when an element equals `x` (the equality `Map` keys use).
         pub fn contains(self: &Self, x: &T) bool {
             for i in 0..self.len {
@@ -1246,6 +1326,99 @@ fn list_helpers(xs: &mut List(u32)) !void {
     testing.expect(xs.len() == 5 and tail.is_empty() and *(xs.last() ?? &0) == 8)
 }
 
+test "list dedup and binary_search" {
+    var gpa = heap.Gpa.init(heap.page())?
+    var xs = List(u32).init(gpa.allocator())
+    let r = dedup_search_worker(&mut xs)
+    xs.deinit()
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+// `r` is `Found(i)` (when `found`) or `Insert(i)`.
+fn search_is(r: Search, found: bool, i: usize) bool {
+    match r {
+        .Found(at) => found and at == i,
+        .Insert(at) => not found and at == i,
+    }
+}
+
+fn dedup_search_worker(xs: &mut List(u32)) !void {
+    for v in [1, 1, 2, 2, 2, 1, 5] { xs.push(v as u32)? }
+    xs.dedup()
+    testing.expect(xs.len() == 4 and xs.as_slice()[2] == 1 and xs.as_slice()[3] == 5)?
+    xs.dedup()  // nothing repeats now
+    testing.expect(xs.len() == 4)?
+    xs.clear()
+    xs.dedup()  // empty
+    xs.push(7)?
+    xs.dedup()
+    testing.expect(xs.len() == 1)?
+    xs.clear()
+    for v in [10, 11, 20, 25, 30] { xs.push(v as u32)? }
+    xs.dedup_by_key(fn (x: &u32) u32 { *x / 10 })  // 10, 20, 30
+    testing.expect(xs.len() == 3 and xs.as_slice()[1] == 20)?
+    xs.dedup_by(fn (a: &u32, b: &u32) bool { true })  // everything repeats the first
+    testing.expect(xs.len() == 1 and xs.as_slice()[0] == 10)?
+    xs.clear()
+    for v in [2, 4, 4, 8, 16] { xs.push(v as u32)? }
+    testing.expect(search_is(xs.binary_search(&8), true, 3))?
+    testing.expect(search_is(xs.binary_search(&1), false, 0))?
+    testing.expect(search_is(xs.binary_search(&5), false, 3))?
+    testing.expect(search_is(xs.binary_search(&99), false, 5))?
+    match xs.binary_search(&4) {
+        .Found(i) => testing.expect(i == 1 or i == 2)?,
+        .Insert(_) => return Err(testing.fail("4 is present")),
+    }
+    let want: u32 = 16
+    let by_want = fn |want| (e: &u32) mem.Order {
+        if *e < want { .Less } else if *e > want { .Greater } else { .Equal }
+    }
+    testing.expect(search_is(xs.binary_search_by(by_want), true, 4))?
+    let by_half = fn (x: &u32) u32 { *x / 2 }
+    let k: u32 = 3
+    testing.expect(search_is(xs.binary_search_by_key(by_half, &k), false, 3))?
+    let k2: u32 = 4
+    testing.expect(search_is(xs.binary_search_by_key(by_half, &k2), true, 3))?
+    Ok()
+}
+
+test "list dedup disposes the dropped elements" {
+    var gpa = heap.Gpa.init(heap.page())?
+    var xs = List(List(u8)).init(gpa.allocator())
+    let r = dedup_owned_worker(&mut xs, gpa.allocator())
+    xs.deinit()
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn dedup_owned_worker(xs: &mut List(List(u8)), a: Allocator) !void {
+    let ns: [3]u8 = [1, 1, 2]
+    for n in ns {
+        var inner = List(u8).init(a)
+        match inner.push(n) {
+            Ok(_) => {},
+            Err(e) => {
+                inner.deinit()
+                return Err(e)
+            },
+        }
+        xs.push(inner)?
+    }
+    xs.dedup_by_key(fn (l: &List(u8)) usize { l.len() })
+    testing.expect(xs.len() == 1)
+}
+
 test "list push_be, push_le" {
     var gpa = heap.Gpa.init(heap.page())?
     var b = List(u8).init(gpa.allocator())
@@ -1345,6 +1518,102 @@ fn ByKey(comptime T: type, comptime K: type, comptime F: type) type {
             let ka = self.key(a)
             let kb = self.key(b)
             less_than(K, &ka, &kb)
+        }
+    }
+}
+
+// -- searching and dedup comparators ---------------------------------------------------
+
+/// Binary search of a slice sorted by `T`'s order (`orderable(T)`), as
+/// `List.binary_search`: `Found(i)` or `Insert(i)`.  Works on any sorted
+/// slice, such as a constant table.
+pub fn search_sorted(comptime T: type, s: []T, x: &T) Search {
+    comptime if not orderable(T) {
+        @compile_error(
+            "binary_search needs an ordered T: implement std.collections.Ordered, or use binary_search_by or binary_search_by_key",
+        )
+    } else {
+        search_with(T, ByTarget(T), s, &mut ByTarget(T) { x })
+    }
+}
+
+// The target of a search: `at(e)` is how the element `e` compares to it.
+fn ByTarget(comptime T: type) type {
+    return struct {
+        x: &T,
+
+        pub fn at(self: &mut Self, e: &T) mem.Order {
+            if less_than(T, e, self.x) { return .Less }
+            if less_than(T, self.x, e) { return .Greater }
+            mem.Order.Equal
+        }
+    }
+}
+
+// A comparison function as a target (`binary_search_by`).
+fn ByCmp(comptime T: type, comptime F: type) type {
+    return struct {
+        cmp: F,
+
+        pub fn at(self: &mut Self, e: &T) mem.Order { self.cmp(e) }
+    }
+}
+
+// A key as a target (`binary_search_by_key`).
+fn ByKeyTarget(comptime T: type, comptime K: type, comptime F: type) type {
+    return struct {
+        key: F,
+        k: &K,
+
+        pub fn at(self: &mut Self, e: &T) mem.Order {
+            let ke = self.key(e)
+            if less_than(K, &ke, self.k) { return .Less }
+            if less_than(K, self.k, &ke) { return .Greater }
+            mem.Order.Equal
+        }
+    }
+}
+
+// The bisection: the least index whose element is not `.Less`; `Found`
+// when that element is `.Equal`.
+fn search_with(comptime T: type, comptime L: type, s: []T, target: &mut L) Search {
+    var lo: usize = 0
+    var hi: usize = s.len
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2  // lo <= mid < hi
+        let e = s.get(mid) ?? return Search.Insert(lo)  // mid < s.len
+        match target.at(e) {
+            .Less => { lo = mid +% 1 },
+            .Equal => return Search.Found(mid),
+            .Greater => { hi = mid },
+        }
+    }
+    Search.Insert(lo)
+}
+
+// `dedup`'s comparators: `same(kept, next)` is true when `next` repeats `kept`.
+fn SameEq(comptime T: type) type {
+    return struct {
+        pub fn same(self: &mut Self, a: &T, b: &T) bool { keys_equal(T, a, b) }
+    }
+}
+
+fn SameBy(comptime T: type, comptime F: type) type {
+    return struct {
+        eq: F,
+
+        pub fn same(self: &mut Self, a: &T, b: &T) bool { self.eq(a, b) }
+    }
+}
+
+fn SameKey(comptime T: type, comptime K: type, comptime F: type) type {
+    return struct {
+        key: F,
+
+        pub fn same(self: &mut Self, a: &T, b: &T) bool {
+            let ka = self.key(a)
+            let kb = self.key(b)
+            keys_equal(K, &ka, &kb)
         }
     }
 }
