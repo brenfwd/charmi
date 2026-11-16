@@ -28,6 +28,25 @@ from tests import compiler
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # a target of another OS than the host's
 FOREIGN = "x86_64-linux-gnu" if sys.platform == "darwin" else "aarch64-apple-darwin"
+# test_large_function_checks_in_linear_memory: tracked linear locals, the linear fields of each (one node per
+# field and one for the local), and `if`s (two blocks each) they live across
+LARGE_FN_LOCALS = 500
+LARGE_FN_FIELDS = 20
+LARGE_FN_BRANCHES = 2500
+
+PEAK_RSS = ("import resource, subprocess, sys\n"
+            "r = subprocess.run(sys.argv[1:], capture_output=True, text=True)\n"
+            "print(r.returncode, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\n"
+            "sys.stderr.write(r.stdout[-2000:] + r.stderr[-2000:])\n")
+
+
+def peak_rss_kb(args: list[str]) -> tuple[int, int, str]:
+    """Runs the compiler with `args` in a fresh interpreter: its exit status, its peak RSS in KB (the child's
+    ru_maxrss, alone in that interpreter) and the tail of its output."""
+    proc = subprocess.run([sys.executable, "-I", "-c", PEAK_RSS] + compiler.command() + args,
+                          cwd=ROOT, capture_output=True, text=True, timeout=600)
+    rc, kb = proc.stdout.split()
+    return int(rc), int(kb), proc.stderr
 
 
 def run_cli(args: list[str], cwd: str | None = None, env_extra: dict[str, str] | None = None
@@ -333,16 +352,31 @@ class CliTests(unittest.TestCase):
         4.3 GB).  The peak is the child's ru_maxrss, a count, not a timing."""
         tests = "".join(f'test "t{i}" {{ testing.expect({i} >= 0)? }}\n' for i in range(1500))
         path = self.write("many.charmi", "import std.testing\n\n" + tests)
-        peak = ("import resource, subprocess, sys\n"
-                "r = subprocess.run(sys.argv[1:], capture_output=True, text=True)\n"
-                "print(r.returncode, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\n"
-                "sys.stderr.write(r.stdout[-2000:] + r.stderr[-2000:])\n")
-        proc = subprocess.run([sys.executable, "-I", "-c", peak] + compiler.command()
-                              + ["test", path, "--no-run", "--no-cache"],
-                              cwd=ROOT, capture_output=True, text=True, timeout=300)
-        rc, kb = proc.stdout.split()
-        self.assertEqual(rc, "0", proc.stderr)
-        self.assertLess(int(kb), 1024 * 1024, "peak RSS of `charmc test` on 1,500 tests, in KB")
+        rc, kb, out = peak_rss_kb(["test", path, "--no-run", "--no-cache"])
+        self.assertEqual(rc, 0, out)
+        self.assertLess(kb, 1024 * 1024, "peak RSS of `charmc test` on 1,500 tests, in KB")
+
+    def test_large_function_checks_in_linear_memory(self):
+        """The linearity checker's per-block states share copy-on-write chunks of nodes: one function with
+        500 tracked linear locals of 21 nodes each live across about 5,000 blocks took several GB in the
+        dense blocks x nodes table.  The peak is the child's ru_maxrss, a count, not a timing."""
+        fields = [f"a{j}" for j in range(LARGE_FN_FIELDS)]
+        lines = ["const R = linear struct {",
+                 "    pub fn done(self: Self) void { let R {} = self }",
+                 "}", "", "const P = linear struct {"]
+        lines += [f"    {f}: R," for f in fields]
+        lines += ["    pub fn done(self: Self) void {", f"        let P {{ {', '.join(fields)} }} = self"]
+        lines += [f"        {f}.done()" for f in fields]
+        lines += ["    }", "}", "", "fn tick() void {}", "", "fn f(c: bool) void {"]
+        make = "P { " + ", ".join(f"{f}: R {{}}" for f in fields) + " }"
+        lines += [f"    let r{i} = {make}" for i in range(LARGE_FN_LOCALS)]
+        lines += ["    if c { tick() }"] * LARGE_FN_BRANCHES
+        lines += [f"    r{i}.done()" for i in range(LARGE_FN_LOCALS)]
+        lines += ["}", "", "pub fn main(env: Env) !void {", "    defer env.finish()", "    f(true)", "    Ok()", "}"]
+        path = self.write("large_fn.charmi", "\n".join(lines) + "\n")
+        rc, kb, out = peak_rss_kb(["check", path, "--no-cache"])
+        self.assertEqual(rc, 0, out)
+        self.assertLess(kb, 1024 * 1024, "peak RSS of `charmc check` on one function of 5,000 blocks, in KB")
 
 
 if __name__ == "__main__":
