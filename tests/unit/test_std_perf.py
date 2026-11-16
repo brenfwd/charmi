@@ -306,7 +306,8 @@ class Compress(Tmp):
 
 CFB8 = """
 import std.collections.List
-import std.crypto.aes
+import std.crypto.secret.Secret
+import std.crypto.unauthenticated
 import std.heap
 extern "c" {
     fn printf(fmt: *u8, ...) i32
@@ -316,10 +317,11 @@ pub fn main() i32 {
     var buf = List(u8).init(heap.page())
     var ok = true
     for i in 0usize..16777216usize { ok = ok and buf.push(i.truncate(u8)).is_ok() }
-    let key: [16]u8 = [7u8] ** 16
-    var c = match aes.Aes128Cfb8.encryptor(&key, &key) {
+    let key = Secret(16).from(&([7u8] ** 16))
+    var c = match unauthenticated.Aes128Cfb8.encryptor(&key, key.expose()) {
         Ok(x) => x,
         Err(_) => {
+            key.deinit()
             buf.deinit()
             return 1
         },
@@ -328,6 +330,7 @@ pub fn main() i32 {
     let r = c.update_in_place(buf.as_mut_slice())
     let t1 = unsafe { clock() }
     c.deinit()
+    key.deinit()
     var x: u8 = 0
     match buf.as_slice().get(16777215) {
         Some(v) => { x = *v },
