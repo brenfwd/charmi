@@ -1,0 +1,579 @@
+// raft.node: the Raft consensus core (Ongaro and Ousterhout, 2014) as a deterministic state machine.  It does no I/O
+// and reads no clock: a driver feeds it messages (`step`) and logical ticks (`tick`), and after each call takes a
+// `Ready` -- what must be made durable before anything is sent -- persists it, hands it back with `advance`, and only
+// then sends the messages queued in `outbox`.  The same core runs in the simulation (raft.sim) and over TCP
+// (raft.tcp); the shape is etcd/raft's `Ready` / `Advance`, with the hand-back checked by the compiler: `Ready` is
+// linear, so a driver that drops one does not compile.
+package raft
+
+import raft.kv.Kv
+import raft.kv.Outcome
+import raft.msg
+import raft.msg.Append
+import raft.msg.AppendOut
+import raft.msg.AppendReply
+import raft.msg.Blob
+import raft.msg.Cmd
+import raft.msg.Entry
+import raft.msg.Msg
+import raft.msg.Op
+import raft.msg.P
+import raft.msg.Reply
+import raft.msg.Request
+import raft.msg.Status
+import raft.msg.Vote
+import raft.msg.VoteReply
+import raft.rng.Rng
+import std.collections.List
+import std.math
+import std.mem
+import std.mem.Allocator
+import std.wire
+import std.wire.Ctx
+import std.wire.Out
+
+/// The most nodes a cluster has.
+pub const MAX_NODES: usize = 5
+
+/// No node (no vote cast, no leader known).
+pub const NONE: u8 = 255
+
+pub const Role = enum { Follower, Candidate, Leader }
+
+/// Timing, in ticks of the driver's clock.  The election timeout of each term is drawn from
+/// `[election_ticks, 2 * election_ticks)` so that candidates rarely collide.
+pub const Config = struct {
+    pub election_ticks: u32,
+    pub heartbeat_ticks: u32,
+    /// Compact the in-memory log once this many applied entries are held by every node (0: never).
+    pub compact_after: u64,
+    /// A deliberate bug for testing the simulation's checks: a leader commits without a quorum.
+    pub bug_commit_alone: bool,
+
+    pub const DEFAULT: Config = Config {
+        election_ticks: 10,
+        heartbeat_ticks: 2,
+        compact_after: 64,
+        bug_commit_alone: false,
+    }
+}
+
+/// What Raft must keep across a crash besides the log: the current term and the vote cast in it.
+pub const HardState = struct {
+    pub term: u64,
+    pub vote: u8,
+}
+
+/// One queued message: `outbox_bytes()[start .. start + len]`, for node `to` (below `MAX_NODES`) or a client id.
+pub const Send = struct {
+    pub to: u64,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// What a driver must make durable before it sends the outbox: the hard state when it changed, and the log entries
+/// `first ..= last` (an empty range when `first > last`).  Entries at `first` and beyond replace any the disk holds.
+pub const Ready = linear struct {
+    pub hard: ?HardState,
+    pub first: u64,
+    pub last: u64,
+
+    /// Gives up a `Ready` that could not be made durable (the disk failed).  The node must then stop: its state is
+    /// ahead of its disk, so it may neither send nor be stepped again (fail-stop, as after a failed `fsync`).
+    pub fn abandon(self: Self) void {
+        let Ready { .. } = self
+    }
+}
+
+/// Counters for the report and the tests.
+pub const Stats = struct {
+    pub elections: u64,
+    pub terms_led: u64,
+    pub applied: u64,
+    pub compacted: u64,
+}
+
+pub const Node = linear struct {
+    alloc: Allocator,
+    pub id: u8,
+    n: u8,
+    cfg: Config,
+    term: u64,
+    vote: u8,
+    log: List(Entry),  // entry i is at log[i - snap_index - 1]
+    snap_index: u64,
+    snap_term: u64,
+    commit: u64,
+    applied: u64,
+    role: Role,
+    leader: u8,
+    votes: u32,  // a bit per node that voted for us in this term
+    next: [MAX_NODES]u64,
+    matched: [MAX_NODES]u64,
+    elapsed: u32,
+    timeout: u32,
+    rng: Rng,
+    out: Out,
+    sends: List(Send),
+    hard_dirty: bool,
+    unstable_from: u64,  // the lowest index changed since the last `advance`
+    pub kv: Kv,
+    pub stats: Stats,
+
+    pub fn init(alloc: Allocator, id: u8, n: u8, cfg: Config, seed: u64) Node {
+        var node = Node {
+            alloc: alloc,
+            id: id,
+            n: n,
+            cfg: cfg,
+            term: 0,
+            vote: NONE,
+            log: List(Entry).init(alloc),
+            snap_index: 0,
+            snap_term: 0,
+            commit: 0,
+            applied: 0,
+            role: Role.Follower,
+            leader: NONE,
+            votes: 0,
+            next: [1u64] ** MAX_NODES,
+            matched: [0u64] ** MAX_NODES,
+            elapsed: 0,
+            timeout: cfg.election_ticks,
+            rng: Rng.new(seed),
+            out: Out.init(alloc),
+            sends: List(Send).init(alloc),
+            hard_dirty: false,
+            unstable_from: 1,
+            kv: Kv.init(alloc),
+            stats: Stats { elections: 0, terms_led: 0, applied: 0, compacted: 0 },
+        }
+        node.reset_timer()
+        node
+    }
+
+    pub fn deinit(self: Self) void {
+        let Node { log, out, sends, kv, .. } = self
+        log.deinit()
+        out.deinit()
+        sends.deinit()
+        kv.deinit()
+    }
+
+    /// Restores what a write-ahead log recovered (before the first `step` or `tick`).
+    pub fn restore(self: &mut Self, hard: HardState, entries: []Entry) mem.AllocError!void {
+        self.term = hard.term
+        self.vote = hard.vote
+        self.log.clear()
+        for e in entries { self.log.push(e)? }
+        self.unstable_from = self.last_index() +% 1
+        Ok()
+    }
+
+    // -- reading the state ---------------------------------------------------------------------------------------
+
+    pub fn role(self: &Self) Role { self.role }
+    pub fn term(self: &Self) u64 { self.term }
+    pub fn commit_index(self: &Self) u64 { self.commit }
+    pub fn applied_index(self: &Self) u64 { self.applied }
+    pub fn snapshot_index(self: &Self) u64 { self.snap_index }
+    pub fn is_leader(self: &Self) bool { self.role == Role.Leader }
+
+    /// The leader this node knows of, if any.
+    pub fn leader(self: &Self) ?u8 { if self.leader == NONE { None } else { Some(self.leader) } }
+
+    pub fn last_index(self: &Self) u64 { self.snap_index +% (self.log.len() as u64) }
+
+    fn last_term(self: &Self) u64 { self.term_at(self.last_index()) ?? 0 }
+
+    /// The term of entry `i`; None when `i` is past the end or compacted away (index 0 has term 0).
+    pub fn term_at(self: &Self, i: u64) ?u64 {
+        if i == self.snap_index { return Some(self.snap_term) }
+        let e = self.entry(i) ?? return None
+        Some(e.term)
+    }
+
+    /// Entry `i`, if the in-memory log holds it.
+    pub fn entry(self: &Self, i: u64) ?&Entry {
+        if i <= self.snap_index { return None }
+        let k = usize.try_from(i -% self.snap_index -% 1) ?? return None
+        self.log.get(k)
+    }
+
+    // -- the outbox ----------------------------------------------------------------------------------------------
+
+    /// The messages queued since `clear_outbox`, each a slice of `outbox_bytes()`.
+    pub fn outbox(self: &Self) []Send { self.sends.as_slice() }
+
+    pub fn outbox_bytes(self: &Self) []u8 { self.out.as_slice() }
+
+    pub fn clear_outbox(self: &mut Self) void {
+        self.sends.clear()
+        self.out.clear()
+    }
+
+    fn send(self: &mut Self, comptime T: type, to: u64, m: &T) wire.Error!void {
+        enqueue(&mut self.out, &mut self.sends, T, to, m)
+    }
+
+    // -- Ready / advance -------------------------------------------------------------------------------------------
+
+    /// What must be durable before the outbox is sent.
+    pub fn ready(self: &mut Self) Ready {
+        let hard = if self.hard_dirty {
+            Some(HardState { term: self.term, vote: self.vote })
+        } else {
+            None
+        }
+        Ready { hard: hard, first: self.unstable_from, last: self.last_index() }
+    }
+
+    /// Takes back a `Ready` the driver made durable: the leader counts its own entries only now, commits what a
+    /// quorum holds, and applies committed entries (queuing the replies to clients).
+    pub fn advance(self: &mut Self, r: Ready) wire.Error!void {
+        let Ready { hard: _, first: _, last } = r
+        self.hard_dirty = false
+        if self.unstable_from <= last { self.unstable_from = last +% 1 }
+        if self.role == Role.Leader {
+            let me = self.id as usize
+            if me < MAX_NODES { self.matched[me] = last }
+            self.advance_commit()
+        }
+        self.apply_committed()?
+        self.maybe_compact()
+        Ok()
+    }
+
+    // -- time ------------------------------------------------------------------------------------------------------
+
+    /// One tick of the driver's clock: a leader sends heartbeats; anyone else starts an election when it heard
+    /// nothing from a leader for its election timeout.
+    pub fn tick(self: &mut Self) wire.Error!void {
+        self.elapsed = self.elapsed +% 1
+        if self.role == Role.Leader {
+            if self.elapsed >= self.cfg.heartbeat_ticks {
+                self.elapsed = 0
+                self.broadcast_append()?
+            }
+        } else if self.elapsed >= self.timeout {
+            self.campaign()?
+        }
+        Ok()
+    }
+
+    fn reset_timer(self: &mut Self) void {
+        self.elapsed = 0
+        let base = self.cfg.election_ticks
+        self.timeout = base +% (self.rng.below(base as u64).truncate(u32))
+    }
+
+    // -- roles -----------------------------------------------------------------------------------------------------
+
+    fn quorum(self: &Self) u32 { (self.n as u32) / 2 +% 1 }
+
+    fn commit_quorum(self: &Self) u32 { if self.cfg.bug_commit_alone { 1 } else { self.quorum() } }
+
+    fn set_term(self: &mut Self, term: u64) void {
+        if term != self.term {
+            self.term = term
+            self.vote = NONE
+            self.hard_dirty = true
+        }
+    }
+
+    fn become_follower(self: &mut Self, term: u64, leader: u8) void {
+        self.set_term(term)
+        self.role = Role.Follower
+        self.leader = leader
+        self.votes = 0
+        self.reset_timer()
+    }
+
+    fn campaign(self: &mut Self) wire.Error!void {
+        self.set_term(self.term +% 1)
+        self.role = Role.Candidate
+        self.leader = NONE
+        self.vote = self.id
+        self.hard_dirty = true
+        self.votes = (1u32) << (self.id as u32 & 31)
+        self.stats.elections = self.stats.elections +% 1
+        self.reset_timer()
+        if self.quorum() <= 1 { return self.become_leader() }
+        let v = Vote {
+            term: self.term,
+            from: self.id,
+            last_index: self.last_index(),
+            last_term: self.last_term()
+        }
+        for peer in 0..(self.n as usize) {
+            if peer != self.id as usize { self.send(Vote, peer as u64, &v)? }
+        }
+        Ok()
+    }
+
+    fn become_leader(self: &mut Self) wire.Error!void {
+        self.role = Role.Leader
+        self.leader = self.id
+        self.elapsed = 0
+        self.stats.terms_led = self.stats.terms_led +% 1
+        for peer in 0..MAX_NODES {
+            self.next[peer] = self.last_index() +% 1
+            self.matched[peer] = 0
+        }
+        // A leader commits entries of earlier terms only through one of its own (Raft section 5.4.2).
+        self.append_local(Cmd.NOOP)?
+        self.broadcast_append()
+    }
+
+    fn append_local(self: &mut Self, cmd: Cmd) wire.Error!void {
+        self.log.push(Entry { term: self.term, cmd: cmd })?
+        Ok()
+    }
+
+    // -- messages --------------------------------------------------------------------------------------------------
+
+    /// Handles one message as received (its bytes; the codec checks them).
+    pub fn step(self: &mut Self, bytes: []u8) wire.Error!void {
+        match wire.dispatch(P, Msg, bytes, Ctx.LATEST)? {
+            Msg.Vote(m) => self.on_vote(&m),
+            Msg.VoteReply(m) => self.on_vote_reply(&m),
+            Msg.Append(m) => self.on_append(&m),
+            Msg.AppendReply(m) => self.on_append_reply(&m),
+            Msg.Request(m) => self.on_request(&m.cmd),
+            Msg.Reply(_) => Ok(),  // for clients only
+        }
+    }
+
+    fn on_vote(self: &mut Self, m: &Vote) wire.Error!void {
+        if m.term > self.term { self.become_follower(m.term, NONE) }
+        let up_to_date = m.last_term > self.last_term() or
+            (m.last_term == self.last_term() and m.last_index >= self.last_index())
+        let free = self.vote == NONE or self.vote == m.from
+        let granted = m.term == self.term and free and up_to_date
+        if granted {
+            self.vote = m.from
+            self.hard_dirty = true
+            self.reset_timer()
+        }
+        self.send(
+            VoteReply,
+            m.from as u64,
+            &VoteReply { term: self.term, from: self.id, granted: granted },
+        )
+    }
+
+    fn on_vote_reply(self: &mut Self, m: &VoteReply) wire.Error!void {
+        if m.term > self.term {
+            self.become_follower(m.term, NONE)
+            return Ok()
+        }
+        if self.role != Role.Candidate or m.term != self.term or not m.granted { return Ok() }
+        self.votes = self.votes | ((1u32) << (m.from as u32 & 31))
+        if math.count_ones(u32, self.votes) >= self.quorum() { return self.become_leader() }
+        Ok()
+    }
+
+    fn on_append(self: &mut Self, m: &Append) wire.Error!void {
+        if m.term < self.term {
+            let r = AppendReply {
+                term: self.term,
+                from: self.id,
+                ok: false,
+                match_index: self.last_index()
+            }
+            return self.send(AppendReply, m.from as u64, &r)
+        }
+        self.become_follower(m.term, m.from)
+        let consistent = match self.term_at(m.prev_index) {
+            Some(t) => t == m.prev_term,
+            None => m.prev_index < self.snap_index,  // compacted entries are committed, so they match
+        }
+        if not consistent {
+            let hint = if m.prev_index > self.last_index() {
+                self.last_index()
+            } else {
+                m.prev_index -% 1
+            }
+            let r = AppendReply { term: self.term, from: self.id, ok: false, match_index: hint }
+            return self.send(AppendReply, m.from as u64, &r)
+        }
+        var index = m.prev_index
+        var it = m.entries.iter()
+        while it.next() is Some(e) {
+            index = index +% 1
+            if index <= self.snap_index { continue }
+            match self.term_at(index) {
+                Some(t) => {
+                    if t == e.term { continue }
+                    // A conflict: this entry and everything after it were never committed.
+                    self.truncate_from(index)
+                    self.log.push(e)?
+                },
+                None => self.log.push(e)?,
+            }
+        }
+        let last_new = index
+        if m.commit > self.commit {
+            self.commit = if m.commit < last_new { m.commit } else { last_new }
+        }
+        let r = AppendReply { term: self.term, from: self.id, ok: true, match_index: last_new }
+        self.send(AppendReply, m.from as u64, &r)
+    }
+
+    fn truncate_from(self: &mut Self, index: u64) void {
+        let keep = usize.try_from(index -% self.snap_index -% 1) ?? return
+        self.log.truncate(keep)
+        if index < self.unstable_from { self.unstable_from = index }
+    }
+
+    fn on_append_reply(self: &mut Self, m: &AppendReply) wire.Error!void {
+        if m.term > self.term {
+            self.become_follower(m.term, NONE)
+            return Ok()
+        }
+        if self.role != Role.Leader or m.term != self.term { return Ok() }
+        let peer = m.from as usize
+        if peer >= MAX_NODES { return Ok() }
+        if m.ok {
+            if m.match_index > self.matched[peer] { self.matched[peer] = m.match_index }
+            self.next[peer] = self.matched[peer] +% 1
+            self.advance_commit()
+            if self.next[peer] <= self.last_index() { self.send_append(peer)? }
+        } else {
+            let back = m.match_index +% 1
+            let next = if back < self.next[peer] { back } else { self.next[peer] -% 1 }
+            self.next[peer] = if next < 1 { 1 } else { next }
+            self.send_append(peer)?
+        }
+        Ok()
+    }
+
+    fn on_request(self: &mut Self, cmd: &Cmd) wire.Error!void {
+        if self.role != Role.Leader {
+            let hint = self.leader()
+            let r = Reply {
+                client: cmd.client,
+                seq: cmd.seq,
+                status: Status.NotLeader,
+                value: Blob.EMPTY,
+                leader: hint
+            }
+            return self.send(Reply, cmd.client, &r)
+        }
+        // A retry of the client's last applied command is answered without a second log entry.
+        if self.kv.cached(cmd.client, cmd.seq) is Some(o) { return self.reply(cmd, o) }
+        self.append_local(*cmd)?
+        self.broadcast_append()
+    }
+
+    fn reply(self: &mut Self, cmd: &Cmd, o: Outcome) wire.Error!void {
+        let r = Reply {
+            client: cmd.client,
+            seq: cmd.seq,
+            status: o.status,
+            value: o.value,
+            leader: Some(self.id)
+        }
+        self.send(Reply, cmd.client, &r)
+    }
+
+    // -- replication ---------------------------------------------------------------------------------------------
+
+    fn broadcast_append(self: &mut Self) wire.Error!void {
+        for peer in 0..(self.n as usize) {
+            if peer != self.id as usize { self.send_append(peer)? }
+        }
+        Ok()
+    }
+
+    fn send_append(self: &mut Self, peer: usize) wire.Error!void {
+        if peer >= MAX_NODES { return Ok() }
+        var next = self.next[peer]
+        if next <= self.snap_index { next = self.snap_index +% 1 }  // see `maybe_compact`: never below a peer's match
+        let prev = next -% 1
+        let first = usize.try_from(next -% self.snap_index -% 1) ?? 0
+        var stop = self.log.len()
+        if stop > first +% msg.MAX_BATCH { stop = first +% msg.MAX_BATCH }
+        let entries = self.log.as_slice().slice(first, stop) ?? &[]
+        let m = AppendOut {
+            term: self.term,
+            from: self.id,
+            prev_index: prev,
+            prev_term: self.term_at(prev) ?? 0,
+            commit: self.commit,
+            entries: entries,
+        }
+        enqueue(&mut self.out, &mut self.sends, AppendOut, peer as u64, &m)
+    }
+
+    fn advance_commit(self: &mut Self) void {
+        var n = self.last_index()
+        while n > self.commit {
+            if self.term_at(n) == Some(self.term) {
+                var count: u32 = 0
+                for peer in 0..MAX_NODES {
+                    if peer < self.n as usize and self.matched[peer] >= n { count = count +% 1 }
+                }
+                if count >= self.commit_quorum() {
+                    self.commit = n
+                    return
+                }
+            }
+            n = n -% 1
+        }
+    }
+
+    fn apply_committed(self: &mut Self) wire.Error!void {
+        while self.applied < self.commit {
+            let i = self.applied +% 1
+            let cmd = (self.entry(i) ?? return Ok()).cmd
+            let o = self.kv.apply(&cmd)?
+            self.applied = i
+            self.stats.applied = self.stats.applied +% 1
+            if self.role == Role.Leader and cmd.op != Op.Noop { self.reply(&cmd, o)? }
+        }
+        Ok()
+    }
+
+    // The compaction stub: a leader drops the applied prefix of its in-memory log once every node holds it, so no
+    // peer ever needs a snapshot it could not get (an InstallSnapshot RPC is the follow-up; docs/decisions note).
+    // The write-ahead log keeps everything, so a restarted node rebuilds its state by replaying.
+    fn maybe_compact(self: &mut Self) void {
+        if self.cfg.compact_after == 0 or self.role != Role.Leader { return }
+        var upto = self.applied
+        for peer in 0..MAX_NODES {
+            if peer < self.n as usize and self.matched[peer] < upto { upto = self.matched[peer] }
+        }
+        if upto < self.snap_index +% self.cfg.compact_after { return }
+        let term = self.term_at(upto) ?? return
+        let drop = usize.try_from(upto -% self.snap_index) ?? return
+        var kept = List(Entry).init(self.alloc)
+        for e in self.log.as_slice().slice(drop, self.log.len()) ?? &[] {
+            if kept.push(e).is_err() {
+                kept.deinit()
+                return
+            }
+        }
+        let old = mem.replace(List(Entry), &mut self.log, kept)
+        old.deinit()
+        self.snap_index = upto
+        self.snap_term = term
+        self.stats.compacted = self.stats.compacted +% (drop as u64)
+    }
+}
+
+// Encodes `m` at the end of `out` and records where it is.  A free function rather than a method: `send_append`
+// encodes a slice of the node's own log, which a `&mut self` method could not borrow at the same time.
+fn enqueue(
+    out: &mut Out,
+    sends: &mut List(Send),
+    comptime T: type,
+    to: u64,
+    m: &T,
+) wire.Error!void {
+    let start = out.mark()
+    wire.encode_packet(P, T, m, out, Ctx.LATEST)?
+    let len = out.mark() -% start
+    sends.push(Send { to: to, start: start, len: len })?
+    Ok()
+}

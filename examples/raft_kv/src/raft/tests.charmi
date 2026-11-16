@@ -1,0 +1,201 @@
+// Tests of the Raft key-value store: the codec, the write-ahead log, the linearizability checker, and the simulation
+// itself, run over many seeds -- including a planted bug, which the simulation must catch.  Nothing here reads a
+// clock or sleeps: the simulation's time is a counter.
+package raft
+
+import raft.lin
+import raft.lin.Call
+import raft.lin.PENDING
+import raft.lin.Verdict
+import raft.msg
+import raft.msg.*
+import raft.node.Config
+import raft.node.Node
+import raft.sim
+import raft.sim.Faults
+import raft.sim.MemDisk
+import raft.sim.Setup
+import raft.sim.World
+import raft.wal
+import std.mem
+import std.testing
+import std.wire
+import std.wire.Ctx
+import std.wire.Out
+
+fn blob(s: []u8) Blob { Blob.of(s) ?? Blob.EMPTY }
+
+fn put(key: []u8, value: []u8) Cmd {
+    Cmd { op: Op.Put, client: 7, seq: 1, key: blob(key), value: blob(value), expect: Blob.EMPTY }
+}
+
+test "an Append encoded from a log slice decodes as a checked view" (alloc: mem.Allocator) {
+    var out = Out.init(alloc)
+    defer out.deinit()
+    let entries = [Entry { term: 2, cmd: put("a", "1") }, Entry { term: 3, cmd: put("bb", "22") }]
+    let m = AppendOut {
+        term: 3,
+        from: 1,
+        prev_index: 4,
+        prev_term: 2,
+        commit: 4,
+        entries: &entries
+    }
+    wire.encode_packet(P, AppendOut, &m, &mut out, Ctx.LATEST)?
+    match wire.dispatch(P, Msg, out.as_slice(), Ctx.LATEST)? {
+        Msg.Append(a) => {
+            testing.expect(a.prev_index == 4 and a.entries.len() == 2)?
+            var it = a.entries.iter()
+            let first = it.next() ?? return Err(testing.fail("no entry"))
+            testing.expect(first.term == 2 and first.cmd.key.as_slice() == "a")?
+            let second = it.next() ?? return Err(testing.fail("one entry"))
+            testing.expect(second.cmd.value.as_slice() == "22")?
+        },
+        _ => return Err(testing.fail("not an Append")),
+    }
+    // A key longer than a Blob holds is a decode error, never a truncated key.
+    let cut = out.as_slice().slice(0, 9) ?? ""
+    testing.expect(wire.dispatch(P, Msg, cut, Ctx.LATEST).is_err())?
+}
+
+test "the write-ahead log replays entries and drops a torn tail" (alloc: mem.Allocator) {
+    var node = Node.init(alloc, 0, 1, Config.DEFAULT, 1)
+    defer node.deinit()
+    var disk = MemDisk.init(alloc)
+    defer disk.deinit()
+    var scratch = Out.init(alloc)
+    defer scratch.deinit()
+    // A one-node cluster elects itself at its first timeout and commits a no-op.
+    for _ in 0..30 { node.tick()? }
+    let r = node.ready()
+    match wal.save(MemDisk, &mut disk, &mut scratch, &node, &r) {
+        Ok(_) => node.advance(r)?,
+        Err(e) => {
+            r.abandon()
+            return Err(e)
+        },
+    }
+    testing.expect(node.is_leader() and node.commit_index() == 1)?
+    let good = disk.data.len()
+    // Half a record more, as a crash in the middle of a write leaves it.
+    disk.data.extend_from_slice(&[9u8, 0, 0, 0, 1, 2])?
+    let rec = wal.recover(alloc, disk.data.as_slice())?
+    defer rec.deinit()
+    testing.expect(rec.valid_len == good and rec.torn(disk.data.len()))?
+    testing.expect(rec.hard.term == node.term() and rec.hard.vote == 0 and rec.entries.len() == 1)?
+}
+
+test "a flipped bit fails the record's CRC" (alloc: mem.Allocator) {
+    var node = Node.init(alloc, 0, 1, Config.DEFAULT, 1)
+    defer node.deinit()
+    var disk = MemDisk.init(alloc)
+    defer disk.deinit()
+    var scratch = Out.init(alloc)
+    defer scratch.deinit()
+    for _ in 0..30 { node.tick()? }
+    let r = node.ready()
+    let saved = wal.save(MemDisk, &mut disk, &mut scratch, &node, &r)
+    node.advance(r)?
+    saved?
+    let last = disk.data.len() -% 1
+    if disk.data.get_mut(last) is Some(b) { *b = *b ^ 0x10 }
+    let rec = wal.recover(alloc, disk.data.as_slice())?
+    defer rec.deinit()
+    testing.expect(rec.entries.len() == 0 and rec.records == 1)?  // the hard state survives, the entry does not
+}
+
+fn call(
+    key: []u8,
+    op: Op,
+    value: []u8,
+    invoked: u64,
+    completed: u64,
+    status: Status,
+    result: []u8,
+) Call {
+    Call {
+        key: blob(key),
+        op: op,
+        value: blob(value),
+        expect: Blob.EMPTY,
+        invoked: invoked,
+        completed: completed,
+        status: status,
+        result: blob(result),
+    }
+}
+
+test "the checker accepts overlapping calls in some order and rejects a stale read" (
+    alloc: mem.Allocator,
+) {
+    // put(x=1) overlaps get(x)=1: fine.  Then put(x=2) completes before a get that still reads 1: stale.
+    let ok = [
+        call("x", Op.Put, "1", 0, 10, Status.Ok, ""),
+        call("x", Op.Get, "", 5, 6, Status.Ok, "1"),
+        call("x", Op.Put, "3", 20, PENDING, Status.Ok, ""),  // never answered: may or may not have happened
+    ]
+    testing.expect(lin.check(alloc, &ok, 10000)? is .Linearizable)?
+    let stale = [
+        call("x", Op.Put, "1", 0, 10, Status.Ok, ""),
+        call("x", Op.Put, "2", 11, 20, Status.Ok, ""),
+        call("x", Op.Get, "", 21, 30, Status.Ok, "1"),
+    ]
+    let v = lin.check(alloc, &stale, 10000)?
+    let .Violation(k) = v else { return Err(testing.fail("the stale read passed")) }
+    testing.expect(k.as_slice() == "x")?
+}
+
+fn setup(seed: u64, cfg: Config) Setup {
+    Setup {
+        seed: seed,
+        nodes: 3,
+        clients: 3,
+        ops_per_client: 40,
+        keys: 2,
+        faults: Faults.ROUGH,
+        max_ms: 60000,
+        cfg: cfg,
+    }
+}
+
+test "safety and linearizability hold for 20 seeds with drops, reordering, partitions and crashes" (
+    alloc: mem.Allocator,
+) {
+    for seed in 100u64..120 {
+        var world = World.init(alloc, setup(seed, Config.DEFAULT))?
+        let r = world.run()
+        world.deinit()
+        let rep = r?
+        testing.expect(rep.violation.is_none())?
+        testing.expect(rep.verdict is .Linearizable)?
+        testing.expect(rep.completed == 120)?
+    }
+}
+
+test "the simulation catches a leader that commits without a quorum" (alloc: mem.Allocator) {
+    var buggy = Config.DEFAULT
+    buggy.bug_commit_alone = true
+    var caught: u32 = 0
+    for seed in 100u64..120 {
+        var world = World.init(alloc, setup(seed, buggy))?
+        let r = world.run()
+        world.deinit()
+        let rep = r?
+        if rep.violation.is_some() or not (rep.verdict is .Linearizable) { caught = caught +% 1 }
+    }
+    testing.expect(caught > 0)?
+}
+
+test "a run is a function of its seed" (alloc: mem.Allocator) {
+    var a = World.init(alloc, setup(7, Config.DEFAULT))?
+    let ra = a.run()
+    a.deinit()
+    var b = World.init(alloc, setup(7, Config.DEFAULT))?
+    let rb = b.run()
+    b.deinit()
+    let x = ra?
+    let y = rb?
+    testing.expect(
+        x.retries == y.retries and x.max_term == y.max_term and x.delivered == y.delivered,
+    )?
+}

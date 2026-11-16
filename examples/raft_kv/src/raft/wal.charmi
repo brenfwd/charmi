@@ -1,0 +1,199 @@
+// raft.wal: the write-ahead log.  Each record is a frame -- a 4-byte little-endian length, the CRC-32 of the payload,
+// the payload -- whose payload is a std.wire packet: the hard state (term and vote) or one log entry with its index.
+// `save` appends what a `Ready` names and syncs once; `recover` replays the frames and stops at the first one that
+// is cut short or fails its CRC (a write torn by a crash), which it reports so that the caller can cut the tail.
+//
+// The log is written through `Disk`, so the same code runs on a file (`FileDisk`: `fsync` on every save) and on the
+// simulation's disk (raft.sim's `MemDisk`, which loses what was not synced when a node crashes).
+package raft
+
+import raft.msg.Entry
+import raft.msg.P
+import raft.node.HardState
+import raft.node.NONE
+import raft.node.Node
+import raft.node.Ready
+import std.collections.List
+import std.fs
+import std.hash.crc32
+import std.io.IoError
+import std.mem.AllocError
+import std.mem.Allocator
+import std.wire
+import std.wire.Ctx
+import std.wire.Endian
+import std.wire.In
+import std.wire.Out
+
+@wire.packet(1)
+pub const HardRec = struct {
+    @wire.field(.Varint) pub term: u64,
+    pub vote: u8,
+}
+
+@wire.packet(2)
+pub const EntryRec = struct {
+    @wire.field(.Varint) pub index: u64,
+    pub entry: Entry,
+}
+
+pub const Record = enum {
+    Hard(HardRec),
+    Entry(EntryRec),
+}
+
+/// The bytes before a record's payload: its length and its CRC-32.
+pub const HEADER: usize = 8
+
+pub const WalError = enum {
+    @from Wire(wire.Error),
+    @from Io(IoError),
+}
+
+/// Where the log's bytes go.
+pub const Disk = interface {
+    /// Appends `b` (it may stay in a cache until `sync`).
+    fn append(self: &mut Self, b: []u8) IoError!void
+    /// Returns once everything appended is durable.
+    fn sync(self: &mut Self) IoError!void
+}
+
+/// Makes `r` durable: the hard state if it changed, then the entries it names, then one sync.  `scratch` is reused
+/// between calls to build the frames.
+pub fn save(
+    comptime D: Disk,
+    disk: &mut D,
+    scratch: &mut Out,
+    node: &Node,
+    r: &Ready,
+) WalError!void {
+    scratch.clear()
+    if r.hard is Some(h) { frame(scratch, HardRec, &HardRec { term: h.term, vote: h.vote })? }
+    var i = r.first
+    while i <= r.last {
+        let e = node.entry(i) ?? break
+        frame(scratch, EntryRec, &EntryRec { index: i, entry: *e })?
+        i = i +% 1
+    }
+    if scratch.len() == 0 { return Ok() }
+    disk.append(scratch.as_slice())?
+    disk.sync()?
+    Ok()
+}
+
+// Appends one record: the header, then the packet; the header is filled in once the payload's size is known.
+fn frame(out: &mut Out, comptime T: type, rec: &T) wire.Error!void {
+    let start = out.mark()
+    out.fixed("len", u32, Endian.Little, 0)?
+    out.fixed("crc", u32, Endian.Little, 0)?
+    wire.encode_packet(P, T, rec, out, Ctx.LATEST)?
+    let payload_len = out.mark() -% start -% HEADER
+    let crc = crc32.crc32(out.as_slice().slice(start +% HEADER, out.mark()) ?? "")
+    let header = out.written_mut(start)
+    put_u32(header, 0, u32.try_from(payload_len) ?? u32.MAX)
+    put_u32(header, 4, crc)
+    Ok()
+}
+
+fn put_u32(b: []mut u8, at: usize, v: u32) void {
+    for k in 0usize..4 {
+        if b.get_mut(at +% k) is Some(slot) { *slot = (v >> ((k as u32) *% 8)).truncate(u8) }
+    }
+}
+
+fn get_u32(b: []u8, at: usize) ?u32 {
+    var v: u32 = 0
+    for k in 0usize..4 {
+        let byte = *(b.get(at +% k) ?? return None)
+        v = v | ((byte as u32) << ((k as u32) *% 8))
+    }
+    Some(v)
+}
+
+/// What `recover` found.
+pub const Recovered = linear struct {
+    pub hard: HardState,
+    pub entries: List(Entry),  // entries 1, 2, ...
+    /// The length of the valid prefix: a crash may have left a torn record after it.
+    pub valid_len: usize,
+    pub records: usize,
+
+    pub fn deinit(self: Self) void {
+        let Recovered { entries, .. } = self
+        entries.deinit()
+    }
+
+    /// True when bytes after the valid prefix were dropped.
+    pub fn torn(self: &Self, total: usize) bool { self.valid_len != total }
+}
+
+/// Replays the log in `data`.
+pub fn recover(alloc: Allocator, data: []u8) AllocError!Recovered {
+    var rec = Recovered {
+        hard: HardState { term: 0, vote: NONE },
+        entries: List(Entry).init(alloc),
+        valid_len: 0,
+        records: 0,
+    }
+    errdefer rec.deinit()
+    var pos: usize = 0
+    loop {
+        let len = get_u32(data, pos) ?? break
+        let crc = get_u32(data, pos +% 4) ?? break
+        let start = pos +% HEADER
+        let payload = data.slice(start, start +% (len as usize)) ?? break
+        if crc32.crc32(payload) != crc { break }
+        match wire.dispatch(P, Record, payload, Ctx.LATEST) {
+            Ok(Record.Hard(h)) => { rec.hard = HardState { term: h.term, vote: h.vote } },
+            Ok(Record.Entry(e)) => {
+                let have = rec.entries.len() as u64
+                if e.index == 0 or e.index > have +% 1 { break }  // a gap: not a log this code wrote
+                // An entry at an index the log has replaces it and everything after it.
+                rec.entries.truncate(usize.try_from(e.index -% 1) ?? break)
+                rec.entries.push(e.entry)?
+            },
+            Err(_) => break,
+        }
+        pos = start +% (len as usize)
+        rec.valid_len = pos
+        rec.records = rec.records +% 1
+    }
+    Ok(rec)
+}
+
+/// A log in a file: appends go to the end, `sync` is `fsync`.
+pub const FileDisk = linear struct {
+    file: fs.File,
+
+    /// Opens (or creates) the log at `path` and returns it with its current contents, cut to `valid_len` by the
+    /// caller through `cut` after `recover`.
+    pub fn open(fs_cap: &fs.Fs, path: []u8, contents: &mut List(u8)) IoError!FileDisk {
+        var opts = fs.OpenOptions.new()
+        opts.read = true
+        opts.write = true
+        opts.create = true
+        var file = fs.File.open_with(fs_cap, path, opts)?
+        errdefer file.close()
+        match file.read_to_end(contents) {
+            Ok(_) => {},
+            Err(_) => return Err(IoError.Short),  // an allocation failure: `read_to_end`'s error is not an IoError
+        }
+        Ok(FileDisk { file: file })
+    }
+
+    /// Drops a torn tail: the file keeps its first `len` bytes and appends continue there.
+    pub fn cut(self: &mut Self, len: usize) IoError!void {
+        self.file.set_len(len as u64)?
+        let _ = self.file.seek(fs.SeekFrom.Start(len as u64))?
+        self.file.sync()
+    }
+
+    pub fn append(self: &mut Self, b: []u8) IoError!void { self.file.write_all(b) }
+
+    pub fn sync(self: &mut Self) IoError!void { self.file.sync() }
+
+    pub fn close(self: Self) void {
+        let FileDisk { file } = self
+        let _ = file.close()
+    }
+}

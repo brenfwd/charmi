@@ -1,0 +1,725 @@
+// raft.sim: deterministic simulation (the FoundationDB / TigerBeetle style).  One seed drives everything: a fake
+// clock in milliseconds, a network that delays, reorders, duplicates and drops messages and cuts nodes off, disks
+// that lose what was not synced when a node crashes (and may keep a torn record), and clients that retry.  The
+// nodes are the real raft.node core and their messages the real std.wire bytes; only the world around them is
+// simulated.  While it runs the harness checks Raft's safety properties; at the end it checks that what the
+// clients saw is linearizable.  A failing seed replays exactly.
+package raft
+
+import raft.kv.Outcome
+import raft.lin
+import raft.lin.Call
+import raft.lin.PENDING
+import raft.lin.Verdict
+import raft.msg
+import raft.msg.Blob
+import raft.msg.Cmd
+import raft.msg.Msg
+import raft.msg.Op
+import raft.msg.P
+import raft.msg.Request
+import raft.msg.Status
+import raft.node
+import raft.node.Config
+import raft.node.HardState
+import raft.node.Node
+import raft.rng.Rng
+import raft.wal
+import raft.wal.Disk
+import std.collections.List
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.wire
+import std.wire.Ctx
+import std.wire.Out
+
+/// The first client id (node ids are below `node.MAX_NODES`).
+pub const CLIENT_BASE: u64 = 100
+
+/// How often every node ticks, in simulated milliseconds.
+pub const TICK_MS: u64 = 10
+
+/// What the network and the machines do wrong, in events per thousand.
+pub const Faults = struct {
+    pub drop: u64,
+    pub duplicate: u64,
+    pub min_delay: u64,
+    pub max_delay: u64,
+    /// Every this many ms (0: never), one node is cut off for a while, or one crashes.
+    pub chaos_every: u64,
+
+    pub const NONE: Faults = Faults {
+        drop: 0,
+        duplicate: 0,
+        min_delay: 1,
+        max_delay: 1,
+        chaos_every: 0
+    }
+    pub const ROUGH: Faults = Faults {
+        drop: 50,
+        duplicate: 20,
+        min_delay: 1,
+        max_delay: 25,
+        chaos_every: 700
+    }
+}
+
+pub const Setup = struct {
+    pub seed: u64,
+    pub nodes: u8,
+    pub clients: u8,
+    pub ops_per_client: u32,
+    pub keys: u8,
+    pub faults: Faults,
+    /// The simulation stops here even if clients are still busy.
+    pub max_ms: u64,
+    /// The nodes' configuration (`Config.DEFAULT`; a test may plant a bug).
+    pub cfg: Config,
+}
+
+/// A broken safety property.
+pub const Unsafe = enum {
+    TwoLeaders,
+    LeaderLacksCommitted,
+    CommittedChanged,
+
+    pub fn describe(self: &Self) []u8 {
+        match self {
+            .TwoLeaders => "two leaders in one term",
+            .LeaderLacksCommitted => "a new leader lacks a committed entry",
+            .CommittedChanged => "a committed entry changed",
+        }
+    }
+}
+
+/// What a run saw.
+pub const Report = struct {
+    pub completed: u64,
+    pub pending: u64,
+    pub retries: u64,
+    pub elections: u64,
+    pub max_term: u64,
+    pub crashes: u64,
+    pub torn: u64,
+    pub partitions: u64,
+    pub delivered: u64,
+    pub dropped: u64,
+    pub compacted: u64,
+    pub ms: u64,
+    /// The first safety violation, if any.
+    pub violation: ?Unsafe,
+    pub verdict: Verdict,
+}
+
+// -- the disk ------------------------------------------------------------------------------------------------------
+
+/// A disk in memory: what was appended since the last `sync` is lost in a crash (`crash` may keep a torn prefix of
+/// it, which recovery must notice by its CRC).
+pub const MemDisk = @satisfies(Disk) linear struct {
+    pub mut data: List(u8),  // the tests tear and flip bytes
+    synced: usize,
+    /// The next `sync` fails (the machine dies in the middle of a save).
+    fail_sync: bool,
+
+    pub fn init(alloc: Allocator) MemDisk {
+        MemDisk { data: List(u8).init(alloc), synced: 0, fail_sync: false }
+    }
+
+    pub fn deinit(self: Self) void {
+        let MemDisk { data, .. } = self
+        data.deinit()
+    }
+
+    pub fn append(self: &mut Self, b: []u8) IoError!void {
+        match self.data.extend_from_slice(b) {
+            Ok(_) => Ok(),
+            Err(_) => Err(IoError.Short),
+        }
+    }
+
+    pub fn sync(self: &mut Self) IoError!void {
+        if self.fail_sync {
+            self.fail_sync = false
+            return Err(IoError.Short)
+        }
+        self.synced = self.data.len()
+        Ok()
+    }
+
+    /// Loses the unsynced tail, or keeps a torn piece of it.  Returns true when a torn piece was kept.
+    pub fn crash(self: &mut Self, rng: &mut Rng) bool {
+        let unsynced = self.data.len() -% self.synced
+        let keep = if unsynced > 1 and rng.chance(700) {
+            1 +% (rng.below(unsynced as u64 -% 1) as usize)
+        } else {
+            0
+        }
+        self.data.truncate(self.synced +% keep)
+        self.synced = self.data.len()
+        keep > 0
+    }
+
+    /// Cuts what recovery found torn.
+    pub fn cut(self: &mut Self, len: usize) void {
+        self.data.truncate(len)
+        self.synced = self.data.len()
+    }
+}
+
+// -- the network ---------------------------------------------------------------------------------------------------
+
+// A message in flight: its bytes are `arena[start .. start + len]`.
+const Flight = struct {
+    at: u64,
+    order: u64,  // ties on `at` go in send order
+    to: u64,
+    from: u64,
+    start: usize,
+    len: usize,
+}
+
+const Net = linear struct {
+    arena: List(u8),
+    flights: List(Flight),
+    sent: u64,
+
+    fn deinit(self: Self) void {
+        let Net { arena, flights, .. } = self
+        arena.deinit()
+        flights.deinit()
+    }
+
+    // Drops the bytes of delivered messages once nothing is in flight.
+    fn reclaim(self: &mut Self) void {
+        if self.flights.len() == 0 { self.arena.clear() }
+    }
+}
+
+/// What stops a run: a message that does not decode, a log that cannot be written, or memory.
+pub const SimError = enum {
+    @from Wire(wire.Error),
+    @from Wal(wal.WalError),
+    @from Alloc(AllocError),
+}
+
+// -- the world -----------------------------------------------------------------------------------------------------
+
+const Host = linear struct {
+    node: Node,
+    disk: MemDisk,
+    up: bool,
+    restart_at: u64,
+
+    fn deinit(self: Self) void {
+        let Host { node, disk, .. } = self
+        node.deinit()
+        disk.deinit()
+    }
+}
+
+const Client = struct {
+    id: u64,
+    seq: u64,
+    target: u8,
+    busy: bool,
+    deadline: u64,
+    next_at: u64,
+    done: u32,
+    cmd: Cmd,
+    call: usize,  // its entry in the history
+}
+
+// What the harness knows was committed: index i's (term, client, seq) at [i - 1].
+const Fact = struct {
+    term: u64,
+    client: u64,
+    seq: u64,
+    seen_term: u64,  // the term of the node that first saw it committed: it was committed in this term or earlier
+}
+
+pub const World = linear struct {
+    alloc: Allocator,
+    setup: Setup,
+    cfg: Config,
+    rng: Rng,
+    now: u64,
+    hosts: List(Host),
+    clients: List(Client),
+    net: Net,
+    calls: List(Call),
+    committed: List(Fact),
+    leaders: List(Fact),  // (term, leader id as `client`)
+    isolated: u8,  // node.NONE: nobody
+    heal_at: u64,
+    scratch: Out,
+    report: Report,
+
+    pub fn init(alloc: Allocator, setup: Setup) AllocError!World {
+        var w = World {
+            alloc: alloc,
+            setup: setup,
+            cfg: setup.cfg,
+            rng: Rng.new(setup.seed),
+            now: 0,
+            hosts: List(Host).init(alloc),
+            clients: List(Client).init(alloc),
+            net: Net { arena: List(u8).init(alloc), flights: List(Flight).init(alloc), sent: 0 },
+            calls: List(Call).init(alloc),
+            committed: List(Fact).init(alloc),
+            leaders: List(Fact).init(alloc),
+            isolated: node.NONE,
+            heal_at: 0,
+            scratch: Out.init(alloc),
+            report: Report {
+                completed: 0,
+                pending: 0,
+                retries: 0,
+                elections: 0,
+                max_term: 0,
+                crashes: 0,
+                torn: 0,
+                partitions: 0,
+                delivered: 0,
+                dropped: 0,
+                compacted: 0,
+                ms: 0,
+                violation: None,
+                verdict: Verdict.Linearizable,
+            },
+        }
+        errdefer w.deinit()
+        for i in 0..(setup.nodes as usize) {
+            let seed = w.rng.next()
+            let n = Node.init(alloc, i.truncate(u8), setup.nodes, w.cfg, seed)
+            match w.hosts.try_push(Host {
+                node: n,
+                disk: MemDisk.init(alloc),
+                up: true,
+                restart_at: 0
+            }) {
+                Ok(_) => {},
+                Err((e, h)) => {
+                    h.deinit()
+                    return Err(e)
+                },
+            }
+        }
+        for c in 0..(setup.clients as u64) {
+            w.clients.push(Client {
+                id: CLIENT_BASE +% c,
+                seq: 0,
+                target: 0,
+                busy: false,
+                deadline: 0,
+                next_at: c,
+                done: 0,
+                cmd: Cmd.NOOP,
+                call: 0,
+            })?
+        }
+        Ok(w)
+    }
+
+    pub fn deinit(self: Self) void {
+        let World { hosts, clients, net, calls, committed, leaders, scratch, .. } = self
+        let empty = for h in hosts.drain() { h.deinit() }
+        empty.free_empty()
+        clients.deinit()
+        net.deinit()
+        calls.deinit()
+        committed.deinit()
+        leaders.deinit()
+        scratch.deinit()
+    }
+
+    /// Runs until every client finished its operations (and the cluster settled) or `max_ms`, then checks the
+    /// history.
+    pub fn run(self: &mut Self) SimError!Report {
+        while self.now < self.setup.max_ms and self.report.violation.is_none() {
+            if self.all_done() { break }
+            self.step_ms()?
+        }
+        self.report.ms = self.now
+        for h in self.hosts.iter() {
+            self.report.elections = self.report.elections +% h.node.stats.elections
+            self.report.compacted = self.report.compacted +% h.node.stats.compacted
+            if h.node.term() > self.report.max_term { self.report.max_term = h.node.term() }
+        }
+        for c in self.calls.iter() {
+            if c.completed == PENDING { self.report.pending = self.report.pending +% 1 }
+        }
+        if self.report.violation.is_none() {
+            self.report.verdict = lin.check(self.alloc, self.calls.as_slice(), 2000000)?
+        }
+        Ok(self.report)
+    }
+
+    // The node after `t`, round robin.
+    fn next_node(self: &Self, t: u8) u8 {
+        let n = self.setup.nodes as u64
+        if n == 0 { return 0 }
+        ((t as u64 +% 1) % n).truncate(u8)
+    }
+
+    fn all_done(self: &Self) bool {
+        for c in self.clients.iter() {
+            if c.busy or c.done < self.setup.ops_per_client { return false }
+        }
+        true
+    }
+
+    // One simulated millisecond: deliveries, then ticks, then chaos, then the clients.
+    fn step_ms(self: &mut Self) SimError!void {
+        self.deliver()?
+        if self.now % TICK_MS == 0 {
+            for i in 0..self.hosts.len() {
+                let h = self.hosts.get_mut(i) ?? continue
+                if not h.up { continue }
+                h.node.tick()?
+                self.drive(i)?
+            }
+            self.check_safety()
+        }
+        self.chaos()?
+        self.run_clients()?
+        self.now = self.now +% 1
+        Ok()
+    }
+
+    // Persist, hand back, send: the order every driver keeps (raft.node).
+    fn drive(self: &mut Self, i: usize) SimError!void {
+        let h = self.hosts.get_mut(i) ?? return Ok()
+        let r = h.node.ready()
+        match wal.save(MemDisk, &mut h.disk, &mut self.scratch, &h.node, &r) {
+            Ok(_) => h.node.advance(r)?,
+            Err(_) => {
+                // The disk failed mid-save: the node stops before sending anything that depends on it.
+                r.abandon()
+                h.node.clear_outbox()
+                self.crash(i)
+                return Ok()
+            },
+        }
+        for s in h.node.outbox() {
+            let bytes = h.node.outbox_bytes().slice(s.start, s.start +% s.len) ?? continue
+            post(&mut self.net, &mut self.rng, &self.setup.faults, self.now, i as u64, s.to, bytes)?
+        }
+        h.node.clear_outbox()
+        Ok()
+    }
+
+    fn deliver(self: &mut Self) SimError!void {
+        loop {
+            // The earliest due message (ties in send order); scanning is fine at this size.
+            var best: ?usize = None
+            var best_at: u64 = u64.MAX  // unannotated, `u64.MAX` would make an `i32` (friction log)
+            var best_order: u64 = u64.MAX
+            for k in 0..self.net.flights.len() {
+                let f = self.net.flights.get(k) ?? continue
+                if f.at <= self.now and
+                    (f.at < best_at or (f.at == best_at and f.order < best_order)) {
+                    best = Some(k)
+                    best_at = f.at
+                    best_order = f.order
+                }
+            }
+            let k = best ?? break
+            let f = self.net.flights.swap_remove(k) ?? break
+            if self.cut_off(f.from) or self.cut_off(f.to) {
+                self.report.dropped = self.report.dropped +% 1
+                continue
+            }
+            self.report.delivered = self.report.delivered +% 1
+            if f.to >= CLIENT_BASE {
+                self.client_receive(f)?
+                continue
+            }
+            let i = f.to as usize
+            let h = self.hosts.get_mut(i) ?? continue
+            if not h.up { continue }
+            let bytes = self.net.arena.as_slice().slice(f.start, f.start +% f.len) ?? continue
+            h.node.step(bytes)?
+            self.drive(i)?
+        }
+        self.net.reclaim()
+        Ok()
+    }
+
+    fn cut_off(self: &Self, who: u64) bool {
+        self.isolated != node.NONE and who == self.isolated as u64
+    }
+
+    // -- faults ------------------------------------------------------------------------------------------------------
+
+    fn chaos(self: &mut Self) SimError!void {
+        if self.isolated != node.NONE and self.now >= self.heal_at { self.isolated = node.NONE }
+        for i in 0..self.hosts.len() {
+            let h = self.hosts.get(i) ?? continue
+            if not h.up and self.now >= h.restart_at { self.restart(i)? }
+        }
+        let every = self.setup.faults.chaos_every
+        if every == 0 or self.now == 0 or self.now % every != 0 { return Ok() }
+        let victim = self.rng.below(self.setup.nodes as u64)
+        if self.rng.chance(500) {
+            if self.isolated == node.NONE {
+                self.isolated = victim.truncate(u8)
+                self.heal_at = self.now +% 200 +% self.rng.below(400)
+                self.report.partitions = self.report.partitions +% 1
+            }
+        } else if self.rng.chance(500) {
+            self.crash(victim as usize)
+        } else if self.hosts.get_mut(victim as usize) is Some(h) {
+            h.disk.fail_sync = true  // it dies in its next save, leaving a torn record behind
+        }
+        Ok()
+    }
+
+    fn crash(self: &mut Self, i: usize) void {
+        let down_for = 100 +% self.rng.below(300)
+        let h = self.hosts.get_mut(i) ?? return
+        if not h.up { return }
+        let _ = h.disk.crash(&mut self.rng)
+        h.up = false
+        h.restart_at = self.now +% down_for
+        self.report.crashes = self.report.crashes +% 1
+    }
+
+    // A restart: a new node whose state is only what its disk recovered.
+    fn restart(self: &mut Self, i: usize) SimError!void {
+        let seed = self.rng.next()
+        let h = self.hosts.get_mut(i) ?? return Ok()
+        let rec = wal.recover(self.alloc, h.disk.data.as_slice())?
+        if rec.torn(h.disk.data.len()) { self.report.torn = self.report.torn +% 1 }
+        h.disk.cut(rec.valid_len)
+        var fresh = Node.init(self.alloc, i.truncate(u8), self.setup.nodes, self.cfg, seed)
+        let restored = fresh.restore(rec.hard, rec.entries.as_slice())
+        rec.deinit()
+        let old = mem.replace(Node, &mut h.node, fresh)
+        old.deinit()
+        h.up = true
+        restored?
+        Ok()
+    }
+
+    // -- safety ------------------------------------------------------------------------------------------------------
+
+    // Election safety (one leader per term) and state machine safety (an index, once committed anywhere, holds the
+    // same entry on every node that has it; a new leader holds every committed entry).
+    fn check_safety(self: &mut Self) void {
+        for i in 0..self.hosts.len() {
+            let h = self.hosts.get(i) ?? continue
+            if not h.up { continue }
+            let n = &h.node
+            if n.is_leader() {
+                for l in self.leaders.iter() {
+                    if l.term == n.term() and l.client != i as u64 {
+                        self.report.violation = Some(Unsafe.TwoLeaders)
+                        return
+                    }
+                }
+                if self.leaders
+                    .push(Fact { term: n.term(), client: i as u64, seq: 0, seen_term: 0 })
+                    .is_err() {
+                    return
+                }
+                // Leader completeness: an entry committed in an earlier term is in its log (or its snapshot).  A
+                // deposed leader that has not heard of its successor may lack later commits, hence `seen_term`.
+                var idx: u64 = n.snapshot_index() +% 1
+                while idx <= self.committed.len() as u64 {
+                    let want = self.committed.get((idx -% 1) as usize) ?? break
+                    if want.seen_term < n.term() and n.term_at(idx) != Some(want.term) {
+                        self.report.violation = Some(Unsafe.LeaderLacksCommitted)
+                        return
+                    }
+                    idx = idx +% 1
+                }
+            }
+            var idx: u64 = n.snapshot_index() +% 1
+            while idx <= n.commit_index() {
+                let e = n.entry(idx) ?? break
+                let fact = Fact {
+                    term: e.term,
+                    client: e.cmd.client,
+                    seq: e.cmd.seq,
+                    seen_term: n.term()
+                }
+                match self.committed.get((idx -% 1) as usize) {
+                    Some(want) => {
+                        if want.term != fact.term or
+                            want.client != fact.client or
+                            want.seq != fact.seq {
+                            self.report.violation = Some(Unsafe.CommittedChanged)
+                            return
+                        }
+                    },
+                    None => {
+                        if self.committed.len() as u64 == idx -% 1 {
+                            if self.committed.push(fact).is_err() { return }
+                        }
+                    },
+                }
+                idx = idx +% 1
+            }
+        }
+        // Prune leader facts of old terms: only the last few matter for the check.
+        if self.leaders.len() > 64 {
+            let keep = self.leaders.len() -% 32
+            var fresh = List(Fact).init(self.alloc)
+            for l in self.leaders.as_slice().slice(keep, self.leaders.len()) ?? &[] {
+                if fresh.push(l).is_err() { break }
+            }
+            let old = mem.replace(List(Fact), &mut self.leaders, fresh)
+            old.deinit()
+        }
+    }
+
+    // -- clients -----------------------------------------------------------------------------------------------------
+
+    fn run_clients(self: &mut Self) SimError!void {
+        for k in 0..self.clients.len() {
+            let c = *(self.clients.get(k) ?? continue)
+            if c.busy and self.now >= c.deadline {
+                // No answer in time: maybe the node is down or cut off; try the next one with the same seq.
+                self.report.retries = self.report.retries +% 1
+                let target = self.next_node(c.target)
+                self.send_request(k, target)?
+            } else if not c.busy and c.done < self.setup.ops_per_client and self.now >= c.next_at {
+                self.start_op(k)?
+            }
+        }
+        Ok()
+    }
+
+    fn start_op(self: &mut Self, k: usize) SimError!void {
+        let key_no = self.rng.below(self.setup.keys as u64)
+        let roll = self.rng.below(10)
+        let c = self.clients.get_mut(k) ?? return Ok()
+        c.seq = c.seq +% 1
+        let key = number_blob(b'k', key_no)
+        let value = number_blob(b'v', c.id *% 100000 +% c.seq)
+        let op = if roll < 4 { Op.Get } else if roll < 8 { Op.Put } else { Op.Cas }
+        // A compare-and-set expects the value the client last read or wrote half the time, else "absent".
+        let expect = if op == Op.Cas and self.rng.chance(500) { c.cmd.value } else { Blob.EMPTY }
+        c.cmd = Cmd { op: op, client: c.id, seq: c.seq, key: key, value: value, expect: expect }
+        c.busy = true
+        c.call = self.calls.len()
+        let call = Call {
+            key: key,
+            op: op,
+            value: value,
+            expect: expect,
+            invoked: self.now,
+            completed: PENDING,
+            status: Status.Ok,
+            result: Blob.EMPTY,
+        }
+        let target = c.target
+        self.calls.push(call)?
+        self.send_request(k, target)
+    }
+
+    fn send_request(self: &mut Self, k: usize, target: u8) SimError!void {
+        let c = self.clients.get_mut(k) ?? return Ok()
+        c.target = target
+        c.deadline = self.now +% 150  // the per-request deadline
+        let cmd = c.cmd
+        let from = c.id
+        self.scratch.clear()
+        wire.encode_packet(P, Request, &Request { cmd: cmd }, &mut self.scratch, Ctx.LATEST)?
+        post(
+            &mut self.net,
+            &mut self.rng,
+            &self.setup.faults,
+            self.now,
+            from,
+            target as u64,
+            self.scratch.as_slice(),
+        )?
+        Ok()
+    }
+
+    fn client_receive(self: &mut Self, f: Flight) SimError!void {
+        let k = (f.to -% CLIENT_BASE) as usize
+        let bytes = self.net.arena.as_slice().slice(f.start, f.start +% f.len) ?? return Ok()
+        let reply = match wire.dispatch(P, Msg, bytes, Ctx.LATEST)? {
+            Msg.Reply(r) => r,
+            _ => return Ok(),
+        }
+        let seen = *(self.clients.get(k) ?? return Ok())
+        if not seen.busy or reply.seq != seen.seq { return Ok() }  // a late or duplicated answer to an older request
+        if reply.status == Status.NotLeader {
+            // Redirect: to the leader the node named, else the next node, at once.
+            let next = match reply.leader {
+                Some(l) => l,
+                None => self.next_node(seen.target),
+            }
+            self.report.retries = self.report.retries +% 1
+            return self.send_request(k, next)
+        }
+        let think = 1 +% self.rng.below(20)
+        let c = self.clients.get_mut(k) ?? return Ok()
+        c.busy = false
+        c.done = c.done +% 1
+        c.next_at = self.now +% think
+        if reply.status == Status.Ok and c.cmd.op == Op.Get { c.cmd.value = reply.value }
+        let call = self.calls.get_mut(c.call) ?? return Ok()
+        call.completed = self.now
+        call.status = reply.status
+        call.result = reply.value
+        self.report.completed = self.report.completed +% 1
+        Ok()
+    }
+}
+
+// Queues `bytes` from `from` to `to`: maybe dropped, maybe twice, after a random delay (which reorders).
+fn post(
+    net: &mut Net,
+    rng: &mut Rng,
+    faults: &Faults,
+    now: u64,
+    from: u64,
+    to: u64,
+    bytes: []u8,
+) AllocError!void {
+    if rng.chance(faults.drop) { return Ok() }
+    let copies: u32 = if rng.chance(faults.duplicate) { 2 } else { 1 }
+    let start = net.arena.len()
+    net.arena.extend_from_slice(bytes)?
+    for _ in 0..copies {
+        let spread = faults.max_delay -% faults.min_delay +% 1
+        let at = now +% faults.min_delay +% rng.below(spread)
+        net.sent = net.sent +% 1
+        net.flights.push(Flight {
+            at: at,
+            order: net.sent,
+            to: to,
+            from: from,
+            start: start,
+            len: bytes.len
+        })?
+    }
+    Ok()
+}
+
+// `prefix` followed by the decimal digits of `n`.
+fn number_blob(prefix: u8, n: u64) Blob {
+    var digits: [20]u8 = [0u8] ** 20
+    var at: usize = 20
+    var x = n
+    while at > 0 {
+        at -= 1
+        digits[at] = b'0' +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    var text: [21]u8 = [0u8] ** 21
+    text[0] = prefix
+    var len: usize = 1
+    for d in digits.slice(at, 20) ?? "" {
+        if len < 21 { text[len] = d }
+        len = len +% 1
+    }
+    Blob.of(text.slice(0, len) ?? "") ?? Blob.EMPTY
+}

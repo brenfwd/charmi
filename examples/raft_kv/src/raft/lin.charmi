@@ -1,0 +1,161 @@
+// raft.lin: a linearizability checker for a history of get / put / compare-and-set on independent keys (Wing and
+// Gong's search, with Lowe's observation that a key-value store is linearizable when each key's sub-history is).
+// An operation still pending at the end of the history may have taken effect or not: the search may place it
+// anywhere after its invocation, or leave it out.
+package raft
+
+import raft.msg.Blob
+import raft.msg.Op
+import raft.msg.Status
+import std.collections.List
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// Completion time of an operation that never completed.
+pub const PENDING: u64 = u64.MAX
+
+/// One client operation as the client saw it.
+pub const Call = struct {
+    pub key: Blob,
+    pub op: Op,
+    pub value: Blob,  // `Put`, `Cas`: the new value
+    pub expect: Blob,  // `Cas`
+    pub invoked: u64,
+    pub completed: u64,  // `PENDING` when no reply came
+    pub status: Status,
+    pub result: Blob,  // `Get`: what it read
+}
+
+pub const Verdict = enum {
+    Linearizable,
+    /// No order of the calls on this key explains what the clients saw.
+    Violation(Blob),
+    /// The search gave up after its step budget (not a proof either way).
+    Unknown(Blob),
+}
+
+// The register's value during the search.
+const Reg = struct {
+    present: bool,
+    value: Blob,
+}
+
+// One placed call and what the register held before it.
+const Frame = struct {
+    call: usize,
+    before: Reg,
+}
+
+/// Checks every key's calls; `budget` bounds the search steps per key.
+pub fn check(alloc: Allocator, calls: []Call, budget: u64) AllocError!Verdict {
+    var keys = List(Blob).init(alloc)
+    defer keys.deinit()
+    for c in calls {
+        var known = false
+        for k in keys.iter() {
+            if k.eq(&c.key) { known = true }
+        }
+        if not known { keys.push(c.key)? }
+    }
+    var mine = List(usize).init(alloc)
+    defer mine.deinit()
+    for k in keys.iter() {
+        mine.clear()
+        for i in 0..calls.len {
+            if calls[i].key.eq(k) { mine.push(i)? }
+        }
+        match check_key(alloc, calls, mine.as_slice(), budget)? {
+            Some(true) => {},
+            Some(false) => return Ok(Verdict.Violation(*k)),
+            None => return Ok(Verdict.Unknown(*k)),
+        }
+    }
+    Ok(Verdict.Linearizable)
+}
+
+// The search for one key: `ids` index `calls` in invocation order.  Some(true): an order exists.
+fn check_key(alloc: Allocator, calls: []Call, ids: []usize, budget: u64) AllocError!?bool {
+    var placed = List(bool).init(alloc)
+    defer placed.deinit()
+    for _ in ids { placed.push(false)? }
+    var stack = List(Frame).init(alloc)
+    defer stack.deinit()
+    var reg = Reg { present: false, value: Blob.EMPTY }
+    var from: usize = 0  // where the scan for the next call to place starts
+    var steps: u64 = 0
+    loop {
+        steps = steps +% 1
+        if steps > budget { return Ok(None) }
+        if all_completed_placed(calls, ids, placed.as_slice()) { return Ok(Some(true)) }
+        let horizon = earliest_unplaced_completion(calls, ids, placed.as_slice())
+        var chosen: ?usize = None
+        var k = from
+        while k < ids.len {
+            let open = not *(placed.get(k) ?? &true)
+            if open and calls.get(ids[k]) is Some(call) and call.invoked <= horizon {
+                if apply(call, &reg) is Some(after) {
+                    stack.push(Frame { call: k, before: reg })?
+                    reg = after
+                    chosen = Some(k)
+                    break
+                }
+            }
+            k = k +% 1
+        }
+        match chosen {
+            Some(c) => {
+                if placed.get_mut(c) is Some(p) { *p = true }
+                from = 0
+            },
+            None => {
+                // Nothing fits here: take back the last placement and try the next call in its place.
+                let f = stack.pop() ?? return Ok(Some(false))
+                reg = f.before
+                if placed.get_mut(f.call) is Some(p) { *p = false }
+                from = f.call +% 1
+            },
+        }
+    }
+}
+
+fn all_completed_placed(calls: []Call, ids: []usize, placed: []bool) bool {
+    for k in 0..ids.len {
+        let c = calls.get(ids[k]) ?? continue
+        if c.completed != PENDING and not *(placed.get(k) ?? &true) { return false }
+    }
+    true
+}
+
+// A call can go next only if it was invoked before every unplaced completed call returned.
+fn earliest_unplaced_completion(calls: []Call, ids: []usize, placed: []bool) u64 {
+    var t = PENDING
+    for k in 0..ids.len {
+        let c = calls.get(ids[k]) ?? continue
+        if not *(placed.get(k) ?? &true) and c.completed < t { t = c.completed }
+    }
+    t
+}
+
+// The register after `c`, or None when `c`'s observed result is impossible from `reg`.  A pending call's result was
+// never seen, so only its effect matters.
+fn apply(c: &Call, reg: &Reg) ?Reg {
+    let seen = c.completed != PENDING
+    match c.op {
+        Op.Noop => Some(*reg),
+        Op.Get => {
+            if not seen { return Some(*reg) }
+            let ok = if reg.present {
+                c.status == Status.Ok and c.result.eq(&reg.value)
+            } else {
+                c.status == Status.NotFound
+            }
+            if ok { Some(*reg) } else { None }
+        },
+        Op.Put => Some(Reg { present: true, value: c.value }),
+        Op.Cas => {
+            let holds = if reg.present { reg.value.eq(&c.expect) } else { c.expect.is_empty() }
+            if seen and holds != (c.status == Status.Ok) { return None }
+            if holds { Some(Reg { present: true, value: c.value }) } else { Some(*reg) }
+        },
+    }
+}
