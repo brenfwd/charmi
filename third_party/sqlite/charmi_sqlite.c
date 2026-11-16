@@ -21,7 +21,7 @@ static int charmi_utimes(const char *path, const struct timeval times[2]) {
 #endif
 #endif
 
-#include "../vendor/sqlite/sqlite3.c"
+#include "sqlite3.c"
 #ifdef utimes
 #undef utimes
 #endif
