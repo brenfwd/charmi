@@ -1,0 +1,84 @@
+// A line-based protocol over TCP: std.pipe's `Lines` framer cuts the stream
+// into lines (a partial line waits for its end, an overlong one is an error),
+// a small parser turns each into a command, and a `time.TokenBucket` limits
+// how fast one client may send them.  The bucket reads a manual clock here so
+// the output does not depend on the machine's speed; a server passes
+// `env.clock()`.
+import std.io
+import std.net.Shutdown
+import std.net.TcpListener
+import std.net.TcpStream
+import std.pipe
+import std.str.Str
+import std.time
+import std.time.Clock
+import std.time.Duration
+import std.time.TokenBucket
+
+const Link = pipe.Stack(struct { pub lines: pipe.Lines(256) })
+
+// "ADD a b", "ECHO text" or "QUIT".
+const Cmd = enum { Add(i64, i64), Echo(Str), Quit }
+
+fn parse(line: []u8) ?Cmd {
+    let s = Str.from_utf8(line).ok()?
+    let (verb, rest) = s.split_once(" ") ?? (s, "")
+    if verb == "QUIT" { return Some(.Quit) }
+    if verb == "ECHO" { return Some(.Echo(rest)) }
+    if verb == "ADD" {
+        let (a, b) = rest.split_once(" ")?
+        return Some(.Add(a.parse_int(10)?, b.parse_int(10)?))
+    }
+    None
+}
+
+// Answers each line until QUIT or the end of the stream.
+fn serve(env: &Env, clock: &Clock, s: &mut TcpStream) !void {
+    var link = Link.init(env.allocator())
+    defer link.deinit()
+    var limit = TokenBucket.init(clock, 2, 3)  // bursts of 3, then 2 per second
+    while link.read_frame(dyn io.Reader(s))? is Some(line) {
+        clock.advance(Duration.from_millis(100))  // each line arrives 0.1 s after the last
+        if not limit.try_take(clock) {
+            s.println("ERR slow down")?
+            continue
+        }
+        match parse(line) {
+            Some(.Add(a, b)) => s.println("= {}", a.checked_add(b) ?? 0)?,
+            Some(.Echo(text)) => s.println("{}", text)?,
+            Some(.Quit) => break,
+            None => s.println("ERR unknown command")?,
+        }
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    var l = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    defer l.close()
+    var c = TcpStream.connect(env.net(), l.local_addr()?)?
+    defer c.close()
+    // Everything is sent first, in pieces that split lines, to show framing.
+    c.write_all("ADD 2 4")?
+    c.write_all("0\nECHO hi there\r\nFROB\nADD 1 1\nECHO late\nQUIT\n")?
+    c.shutdown(Shutdown.Write)?  // no more lines: the stream ends after them
+    var s = l.accept()?
+    defer s.close()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    serve(&env, &clock, &mut s)?
+    s.shutdown(Shutdown.Write)?
+    var buf: [256]u8 = [0u8] ** 256
+    let n = c.read(&mut buf)?
+    out.print("{}", buf.slice(0, n) ?? "")?
+    Ok()
+}
+
+// expect-output:
+// = 42
+// hi there
+// ERR unknown command
+// ERR slow down
+// ERR slow down

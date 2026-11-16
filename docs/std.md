@@ -174,7 +174,9 @@ false at the end with nothing appended: one `var line` before the loop,
   `exit_code`, `name`), `listen(env.signals(), ...)`, `Listener`
   (linear: `stop`), `ListenError` -- see "Signals" below.
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
-  `SystemTime`, `UNIX_EPOCH`, `Clock`.
+  `SystemTime`, `UNIX_EPOCH`, `Clock`; `Backoff` (retry delays: exponential
+  with full jitter, capped, `next()` None after the last attempt) and `TokenBucket`
+  (a rate limit, `try_take(clock)`), both repeatable under `manual_clock()`.
 * `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
   `std.meta.ast` builds `Ast(.Expr)` nodes.  A macro documents what it emits
   with the attribute `///` is sugar for: `let d = meta.lit(text)`, then
@@ -708,8 +710,10 @@ async and no coloured functions; decisions D-391..D-400 give the details.
 * `fiber.Conn.from(stream)` makes a non-blocking `net.TcpStream` that parks
   instead of blocking: `read`, `write`, `write_all`, `flush` (an
   `io.Reader` / `io.Writer`), `set_timeout(Some(d))` (`WouldBlock` once it
-  passes), `shutdown`, `close`.  `fiber.Listener.from(listener)` and
-  `l.accept()?` give `Conn`s; `fiber.connect(env.net(), addr)?` connects.
+  passes), `shutdown`, `close`.  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
+  (or `fiber.Listener.from(listener)`) and `l.accept()?` give `Conn`s;
+  `fiber.connect(env.net(), addr)?` connects, and `fiber.connect_timeout(net, addr, d)?`
+  gives up after `d` (`WouldBlock`) instead of the kernel's minutes of SYN retries.
   `fiber.wait_readable(S, &src)` / `wait_writable` wait on any
   `event.Source` -- one waiting fiber per descriptor at a time.  With no
   scheduler on the thread a `Conn`'s timeout limits each `poll(2)` (no
