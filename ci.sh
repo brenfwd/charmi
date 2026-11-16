@@ -640,12 +640,16 @@ static_stage() {
 # and aarch64 macOS by `zig cc`, and the aarch64 Linux ones run under
 # qemu-user (each part skipped, saying so, when its tool is missing); and
 # every run program built for wasm32-wasi and run under a WASI runtime
-# (tests/unit/test_wasm.py, D-1947; skipped without the WASI SDK).
+# (tests/unit/test_wasm.py, D-1947; skipped without the WASI SDK).  Then, in
+# the same process (one at a time, so its 3 GB never adds to the corpus's),
+# SeedStackTests: P007's bound of the wasm seed's entry against STACK_BUDGET,
+# which regrew unseen while no stage ran it (D-3230).
 if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
     maybe_start cross "cross (aarch64 Linux + macOS, wasm32-wasi)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$half}" \
         ${irhash_master:+CHARMI_IRHASH_MASTER=$irhash_master CHARMI_IRHASH_KEYS=$irhash_keys} \
         ${CHARMI_IRHASH_PUBLISH:+CHARMI_IRHASH_RECORD=$logs/cross.record} \
-        uv run python -m unittest tests.unit.test_cross.CorpusTests tests.unit.test_wasm.WasmCorpusTests
+        uv run python -m unittest tests.unit.test_cross.CorpusTests tests.unit.test_wasm.WasmCorpusTests \
+        tests.unit.test_wasm.SeedStackTests
 fi
 # The charmc stages, at t=0 in every tier.  HEAD's charmc is built
 # above, so charmc-build only finds it in the cache; the charmc stage (charmc's

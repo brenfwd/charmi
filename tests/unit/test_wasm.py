@@ -725,7 +725,10 @@ class SeedTests(unittest.TestCase):
 # `comptime match` path put a 4 KiB piece, `check_match` -> `untaken.check_comptime_match` -> `no_type_arm` ->
 # `eval_type`, under `sema.matching.check_match`'s 4096) and is 302 MiB once `check_match`, `check_arm_body`,
 # `control.check_if_branches` and `control.check_else`, which recurse only under nesting-counted callers, declare 1024
-# (docs/decisions/unassigned/wasm-stack-nesting-callees.md).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
+# (docs/decisions/unassigned/wasm-stack-nesting-callees.md).  It regrew unseen to 335 MiB (no gate stage ran this
+# test; the cross stage does now) and is 261 MiB once the comptime chain's stand-in BodyChecker
+# (`body.new_stand_in`) and `fnbody.RunParts` are made and freed in heap blocks by helpers rather than as frame
+# locals (docs/decisions/unassigned/wasm-stack-comptime-chain.md).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
 # src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
 # recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending D-3230.
 STACK_BUDGET = "310M"

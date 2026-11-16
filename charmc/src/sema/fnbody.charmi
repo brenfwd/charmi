@@ -1151,27 +1151,56 @@ const RunParts = linear struct {
     ast: ast.Ast,
 }
 
+/// The parts, made in place: each field is written by a helper of its own, so
+/// no `RunParts` (5.6 KiB on wasm32) is built on the stack and moved, and the
+/// fields' temporaries share one slot in `run_comptime`'s frame, where this is
+/// inlined.
 fn new_run_parts(ck: &Checker, site: Span, label: Text, quota: i64, branches: i64) Abort!mem.Box(
     RunParts,
 ) {
-    var ev = ct.eval.Evaluator.init(ck.alloc, site, label)
+    let a = ck.alloc
+    let p = match a.create(RunParts) {
+        Ok(p) => p,
+        Err(_) => return Err(Abort.Internal),
+    }
+    // SAFETY: `p` is a fresh block for one `RunParts`; each field is written once.
+    unsafe {
+        init_evaluator_at(&mut (*p).ev as *mut ct.eval.Evaluator, a, site, label, quota, branches)
+        init_at(hir.Hir, &mut (*p).hir as *mut hir.Hir, a)
+        init_types_at(&mut (*p).ts as *mut types.Types, a)
+        init_at(diagnostics.Diagnostics, &mut (*p).ds as *mut diagnostics.Diagnostics, a)
+        init_at(macros.Code, &mut (*p).code as *mut macros.Code, a)
+        init_at(lexer.TokenArena, &mut (*p).tk as *mut lexer.TokenArena, a)
+        init_at(ast.Ast, &mut (*p).ast as *mut ast.Ast, a)
+        Ok(mem.Box(RunParts).from_raw(p, a))
+    }
+}
+
+/// Writes `T.init(alloc)` to the unwritten `dst`.
+// SAFETY: `dst` is a field of a fresh block, not yet written
+unsafe fn init_at(comptime T: type, dst: *mut T, alloc: mem.Allocator) void {
+    dst.write(T.init(alloc))
+}
+
+/// Writes empty type tables to the unwritten `dst`.
+// SAFETY: `dst` is a field of a fresh block, not yet written
+unsafe fn init_types_at(dst: *mut types.Types, alloc: mem.Allocator) void {
+    dst.write(types.Types.empty(alloc))
+}
+
+/// Writes an evaluator with the run's quota to the unwritten `dst`.
+// SAFETY: `dst` is a field of a fresh block, not yet written
+unsafe fn init_evaluator_at(
+    dst: *mut ct.eval.Evaluator,
+    alloc: mem.Allocator,
+    site: Span,
+    label: Text,
+    quota: i64,
+    branches: i64,
+) void {
+    var ev = ct.eval.Evaluator.init(alloc, site, label)
     ev.set_quota(quota, branches)
-    let parts = RunParts {
-        ev: ev,
-        hir: hir.Hir.init(ck.alloc),
-        ts: types.Types.empty(ck.alloc),
-        ds: diagnostics.Diagnostics.init(ck.alloc),
-        code: macros.Code.init(ck.alloc),
-        tk: lexer.TokenArena.init(ck.alloc),
-        ast: ast.Ast.init(ck.alloc),
-    }
-    match mem.Box(RunParts).try_new(ck.alloc, parts) {
-        Ok(b) => Ok(b),
-        Err((_, back)) => {
-            deinit_run_parts(back)
-            Err(Abort.Internal)
-        },
-    }
+    dst.write(ev)
 }
 
 /// Swaps the parts with the checker's (once to lend them, once to take
@@ -1189,18 +1218,27 @@ fn lend_run_parts(ck: &mut Checker, p: &mut RunParts) void {
     )
 }
 
-fn free_run_parts(b: mem.Box(RunParts)) void { deinit_run_parts(b.unbox()) }
-
-fn deinit_run_parts(p: RunParts) void {
-    let RunParts { ev, hir, ts, ds, code, tk, ast } = p
-    ev.deinit()
-    ast.deinit()
-    tk.deinit()
-    code.deinit()
-    ds.deinit()
-    ts.deinit()
-    hir.deinit()
+/// Destroys the parts in place, field by field (as `new_run_parts` made
+/// them), and frees the block.
+fn free_run_parts(b: mem.Box(RunParts)) void {
+    // SAFETY: the block holds a `RunParts`; each field is read once, then the
+    // block is freed through the allocator it came from.
+    unsafe {
+        let (p, a) = b.into_raw()
+        deinit_at(ct.eval.Evaluator, &mut (*p).ev as *mut ct.eval.Evaluator)
+        deinit_at(ast.Ast, &mut (*p).ast as *mut ast.Ast)
+        deinit_at(lexer.TokenArena, &mut (*p).tk as *mut lexer.TokenArena)
+        deinit_at(macros.Code, &mut (*p).code as *mut macros.Code)
+        deinit_at(diagnostics.Diagnostics, &mut (*p).ds as *mut diagnostics.Diagnostics)
+        deinit_at(types.Types, &mut (*p).ts as *mut types.Types)
+        deinit_at(hir.Hir, &mut (*p).hir as *mut hir.Hir)
+        a.destroy(RunParts, p)
+    }
 }
+
+/// Moves the value out of `p` and destroys it.
+// SAFETY: `p` holds a `T`, read once and not used after
+unsafe fn deinit_at(comptime T: type, p: *mut T) void { p.read().deinit() }
 
 /// `ev.run(h)` over the checker's arenas (lent to the evaluation), the
 /// checker as the host.
