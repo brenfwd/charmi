@@ -87,11 +87,13 @@ def _tree_hash(level: str, root: str, *recipes: str) -> str:
 
 def wasm_head_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
     """The key of HEAD's charmc on the wasm route (tests/charmc/wasm_build.py, D-1951): the sources and level as
-    above, the seed's manifest, and tools/llvm_config.py (so linker flag updates get a fresh key)."""
+    above, the seed's manifest, bootstrap/wasm_bootstrap.sh (how the head is built) and tools/llvm_config.py (so
+    linker flag updates get a fresh key)."""
     return _tree_hash(
         level,
         root,
         os.path.join("bootstrap", "charmc.wasm.txt"),
+        os.path.join("bootstrap", "wasm_bootstrap.sh"),
         os.path.join("tools", "llvm_config.py"),
     )
 

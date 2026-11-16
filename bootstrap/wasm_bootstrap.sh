@@ -279,14 +279,20 @@ nocache=CHARMI_NO_CACHE=1
 stages="head 2 3"
 [ "$stop" = head ] && stages=head
 [ -n "$same_as_seed" ] && [ "$stop" != head ] && stages="2 3" && say "head: this tree's charmc/ and std/ are the seed's commit's: stage 1 is HEAD's charmc"
+# The seed's commit splits -O2 code generation only when asked (`CHARMI_CODEGEN_SPLIT=auto`); this tree
+# splits by default at -O2 (D-3340).  The head build asks for it, so that the wasm route's HEAD charmc
+# is byte-identical to stage 2 (ci.sh --bootstrap).  A no-op once the seed's commit has D-3340's default.
+head_split=""
+[ "$level" = O2 ] && head_split=CHARMI_CODEGEN_SPLIT=auto
 for n in $stages; do
     dir=$out/stage$n
-    [ "$n" = head ] && dir=$out/head
+    split=""
+    [ "$n" = head ] && dir=$out/head && split=$head_split
     t0=$(now)
     # shellcheck disable=SC2086
     # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.  `--stop-after
     # head` (the tests' charmc) uses it.
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC $nocache \
+    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC $nocache $split \
         "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
         || die "$n failed"
     case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac

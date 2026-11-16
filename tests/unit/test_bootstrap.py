@@ -286,6 +286,45 @@ class WasmRouteTests(unittest.TestCase):
         self.assertNotEqual(chain_hash.wasm_head_hash(), chain_hash.source_tree_hash())
         self.assertNotEqual(chain_hash.wasm_head_hash("O0"), chain_hash.wasm_head_hash("O2"))
 
+    def head_env(self, level: str) -> str:
+        """The environment the head build gives the (fake, cached) stage-1 charmc at `level`."""
+        d = tempfile.mkdtemp()
+        e = dict(os.environ, CHARMI_WASM_STAGE1_CACHE=os.path.join(d, "cache"))
+        stage1 = subprocess.run(["sh", self.WASM, "--print-stage1", "--level", level], env=e, capture_output=True,
+                                text=True, timeout=60, check=True).stdout.strip()
+        os.makedirs(os.path.dirname(stage1))
+        seen = os.path.join(d, "env")
+        with open(stage1, "w") as f:
+            f.write('#!/bin/sh\nenv > "%s"\nprev=""\nfor a in "$@"; do [ "$prev" = -o ] && : > "$a"; prev=$a; done\n'
+                    % seen)
+        os.chmod(stage1, 0o755)
+        p = subprocess.run(["sh", self.WASM, "--level", level, "--stop-after", "head", "--out", os.path.join(d, "out")],
+                           env=e, capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(seen) as f:
+            return f.read()
+
+    def test_the_head_build_splits_as_head_does(self) -> None:
+        # The seed's commit splits -O2 code generation only when asked; this tree by default (D-3340).
+        # Unasked, the wasm route's HEAD charmc differed from stage 2 (ci.sh --bootstrap, integ train 2).
+        self.assertIn("CHARMI_CODEGEN_SPLIT=auto\n", self.head_env("O2"))
+        self.assertNotIn("CHARMI_CODEGEN_SPLIT", self.head_env("O0"))
+
+    def test_the_wasm_key_covers_the_head_build(self) -> None:
+        import sys
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import chain_hash
+        with tempfile.TemporaryDirectory() as d:
+            for rel in ("bootstrap/charmc.wasm.txt", "bootstrap/wasm_bootstrap.sh", "tools/llvm_config.py"):
+                os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
+                with open(os.path.join(ROOT, rel), "rb") as src, open(os.path.join(d, rel), "wb") as dst:
+                    dst.write(src.read())
+            subprocess.run(["git", "init", "-q", d], check=True)
+            before = chain_hash.wasm_head_hash(root=d)
+            with open(os.path.join(d, "bootstrap", "wasm_bootstrap.sh"), "a") as f:
+                f.write("# changed\n")
+            self.assertNotEqual(chain_hash.wasm_head_hash(root=d), before)
+
     def test_stop_after_usage(self) -> None:
         p = subprocess.run(["sh", self.WASM, "--stop-after", "2"], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 2)
