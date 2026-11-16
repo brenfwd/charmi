@@ -625,7 +625,9 @@ Override with `charmi.server.command` / `charmi.server.args` / `charmi.server.cw
 `charmi.server.env`, disable with `charmi.server.enable`, and trace the JSON-RPC
 traffic with `charmi.trace.server` (`off` / `messages` / `verbose`). *Charmi:
 Restart Language Server* restarts it (so does changing a `charmi.server.*`
-setting).
+setting).  `charmi.fmtPlugins.enable` (default on) shows the package's fmt plugin
+findings (source `charmi-fmt`, docs/tooling.md "fmt plugins"); off, the server is
+initialized with `fmtPlugins: false` and publishes none.
 
 Without a native charmi (the default command finds nothing), the extension runs
 its bundled server (decisions D-2110 .. D-2113, D-2460 .. D-2464): this charmc

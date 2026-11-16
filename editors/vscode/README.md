@@ -198,11 +198,12 @@ and no charmi found, you get a notification and nothing is launched.
 | `charmi.server.env` | `{}` | extra environment variables |
 | `charmi.trace.server` | `"off"` | `messages` / `verbose` log the JSON-RPC traffic to the *Charmi Language Server Trace* output |
 | `charmi.audit.command` | `"charmc audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
+| `charmi.fmtPlugins.enable` | `true` | show the findings of the package's fmt plugins (`[fmt] plugins` in charmi.toml) as diagnostics with quick fixes (docs/tooling.md "fmt plugins"); off: the server is started with `fmtPlugins: false` |
 | `charmi.test.command` | `"charmc test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
 
 `command`, `args`, `cwd` and `env` values may use `${workspaceFolder}`,
 `${workspaceFolderBasename}`, `${userHome}`, `${pathSeparator}` and
-`${env:NAME}`. Changing any `charmi.server.*` setting restarts the server.
+`${env:NAME}`. Changing any `charmi.server.*`, `charmi.target` or `charmi.fmtPlugins.*` setting restarts the server.
 
 Examples:
 

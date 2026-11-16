@@ -1,0 +1,527 @@
+// lsp.fmtlint: the findings of the project's fmt plugins (D-3350 unit 3;
+// docs/tooling.md "fmt plugins") in the language server: each lint, forbid
+// and rewrite finding is a diagnostic (source `charmi-fmt`, the rule's name
+// as its code, the severity of its action after `[fmt.rules]`), a rewrite
+// rule's replacement is a quick fix, and every finding has the quick fix
+// "Allow `NAME` here", which writes `// fmt-allow: NAME` on the line above.
+//
+// The findings of a text are cached in the build cache's `fmt` namespace
+// (`$XDG_CACHE_HOME/charmi/fmt/`), keyed by the text, the fingerprint of the
+// loaded rules (plugins and `[fmt.rules]`) and the compiler's identity, so an
+// analysis of a text seen before does not match the rules again.
+
+import buildcache
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.oom
+import fmt.plugins
+import fmt.plugins.Finding
+import fmt.plugins.Level
+import fmt.plugins.Str
+import lsp.documents
+import lsp.documents.LineIndex
+import lsp.jsonrpc
+import std.collections.List
+import std.env.Env
+import std.mem
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+/// The build cache namespace of the findings.
+pub const NS: []u8 = "fmt"
+
+/// The diagnostics' `source`.
+pub const SOURCE: []u8 = "charmi-fmt"
+
+/// The suppression comment's marker (fmt.plugins).
+const ALLOW: []u8 = "fmt-allow:"
+
+const TAB: u8 = 9
+const NEWLINE: u8 = 10
+const CR: u8 = 13
+const SPACE: u8 = 32
+
+// LSP `DiagnosticSeverity`.
+const SEVERITY_ERROR: u8 = 1
+const SEVERITY_WARNING: u8 = 2
+const SEVERITY_INFORMATION: u8 = 3
+
+/// One finding; its texts are in `Lint.texts`.
+pub const Item = struct {
+    pub level: Level,
+    pub name: Str,
+    pub message: Str,
+    pub help: Str,
+    /// The match `[start, end)` and where it is reported (`at`).
+    pub start: u32,
+    pub end: u32,
+    pub at: u32,
+    /// A rewrite's replacement of `[start, end)`.
+    pub fix: ?Str,
+}
+
+/// A document's findings.
+pub const Lint = linear struct {
+    pub items: List(Item),
+    texts: List(u8),
+    /// The mistakes in `[fmt]` or a plugin, as `charmc fmt` prints them
+    /// (the server logs them; the rules that loaded still run).
+    pub problems: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Lint {
+        Lint {
+            items: List(Item).init(alloc),
+            texts: List(u8).init(alloc),
+            problems: List(u8).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Lint { items, texts, problems } = self
+        items.deinit()
+        texts.deinit()
+        problems.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.drop_findings()
+        self.problems.clear()
+    }
+
+    /// Forgets the findings (not the problems): they are of another text.
+    pub fn drop_findings(self: &mut Self) void {
+        self.items.clear()
+        self.texts.clear()
+    }
+
+    pub fn text(self: &Self, s: Str) []u8 {
+        self.texts.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+    }
+
+    fn keep(self: &mut Self, s: []u8) Abort!Str {
+        let start = u32.try_from(self.texts.len()) ?? return Err(Abort.Internal)
+        self.texts.extend_from_slice(s)?
+        Ok(Str { start: start, len: u32.try_from(s.len) ?? 0 })
+    }
+}
+
+/// The rules last loaded, kept by the server across analyses: while they
+/// stay the same, the program of their `where` / `fix` code (fmt.runner)
+/// keeps running instead of starting again for each analysis.
+pub const Plugins = linear struct {
+    set: plugins.Set,
+    /// `set`'s `Set.fingerprint`.
+    fingerprint: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Plugins {
+        Plugins { set: plugins.Set.init(alloc), fingerprint: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Plugins { set, fingerprint } = self
+        set.deinit()
+        fingerprint.deinit()
+    }
+}
+
+// The rules of the package around `path` and their fingerprint (into `fp`).
+fn load(env: &Env, path: []u8, fp: &mut List(u8), problems: &mut List(u8)) Abort!plugins.Set {
+    var ds = Diagnostics.init(fp.alloc)
+    defer ds.deinit()
+    var set = plugins.Set.init(fp.alloc)
+    errdefer set.deinit()
+    let _ = plugins.load_config_in(env, &mut ds, plugins.dirname(path), &mut set, problems)?
+    set.fingerprint(fp)?
+    Ok(set)
+}
+
+/// The findings of the fmt plugins of the package around `path` in `text`
+/// into `out` (emptied first): none for an unsaved buffer, outside a
+/// package or without `[fmt] plugins`.  A mistake in `[fmt]` or in a plugin,
+/// or a failure of its code, goes to `out.problems`; the rules that loaded
+/// still run.  Findings are cached only when there was no problem.
+pub fn compute(env: &Env, kept: &mut Plugins, path: []u8, text: []u8, out: &mut Lint) Abort!void {
+    out.clear()
+    if documents.is_unsaved_path(path) { return Ok() }
+    let alloc = out.texts.alloc
+    var fp = List(u8).init(alloc)
+    defer fp.deinit()
+    let fresh = load(env, path, &mut fp, &mut out.problems)?
+    if fresh.rules.len() == 0 {
+        fresh.deinit()
+        return Ok()
+    }
+    if fp.as_slice() == kept.fingerprint.as_slice() {
+        fresh.deinit()
+    } else {
+        let old = mem.replace(plugins.Set, &mut kept.set, fresh)
+        old.deinit()
+        kept.fingerprint.clear()
+        add(&mut kept.fingerprint, fp.as_slice())?
+    }
+    let set = &mut kept.set
+    var key = List(u8).init(alloc)
+    defer key.deinit()
+    let cached = cache_key(env, fp.as_slice(), text, &mut key)?
+    if cached {
+        var payload = List(u8).init(alloc)
+        defer payload.deinit()
+        if buildcache.load_here(env, NS, key.as_slice(), &mut payload) {
+            if decode(payload.as_slice(), out)? { return Ok() }
+            out.drop_findings()
+        }
+    }
+    // Starts the program of the rules' code unless it runs (no-op without code).
+    let _ = plugins.start(env, set, &mut out.problems)?
+    var fixes = List(u8).init(alloc)
+    defer fixes.deinit()
+    var found = plugins.findings(alloc, set, path, text, &mut fixes, &mut out.problems)?
+    defer found.deinit()
+    for f in found.iter() { add_finding(set, f, fixes.as_slice(), out)? }
+    // Findings after a problem may lack those of the rules with code.
+    if cached and out.problems.len() == 0 {
+        var payload = List(u8).init(alloc)
+        defer payload.deinit()
+        encode(out, &mut payload)?
+        let _ = buildcache.store_here(env, NS, key.as_slice(), payload.as_slice())
+    }
+    Ok()
+}
+
+fn add_finding(set: &plugins.Set, f: &Finding, fixes: []u8, out: &mut Lint) Abort!void {
+    let r = set.rules.get(f.rule as usize) ?? return Ok()
+    let fix = match f.fix {
+        Some(s) => Some(
+            out.keep(fixes.slice(s.start as usize, (s.start +% s.len) as usize) ?? "")?,
+        ),
+        None => None,
+    }
+    let item = Item {
+        level: r.level,
+        name: out.keep(set.text(r.name))?,
+        message: out.keep(set.text(r.message))?,
+        help: out.keep(set.text(r.help))?,
+        start: f.start,
+        end: f.end,
+        at: f.at,
+        fix: fix,
+    }
+    Ok(out.items.push(item)?)
+}
+
+// The cache key of `text`'s findings under the rules of fingerprint `fp`;
+// false when the cache is off or the compiler cannot be told.
+fn cache_key(env: &Env, fp: []u8, text: []u8, out: &mut List(u8)) Abort!bool {
+    if not buildcache.active(env, NS) { return Ok(false) }
+    let alloc = out.alloc
+    var compiler = List(u8).init(alloc)
+    defer compiler.deinit()
+    if not buildcache.compiler_id(env, &mut compiler) { return Ok(false) }
+    var parts = List(u8).init(alloc)
+    defer parts.deinit()
+    var d = List(u8).init(alloc)
+    defer d.deinit()
+    oom(buildcache.digest(text, &mut d))?
+    buildcache.push_word(&mut parts, d.as_slice())?
+    d.clear()
+    oom(buildcache.digest(fp, &mut d))?
+    buildcache.push_word(&mut parts, d.as_slice())?
+    buildcache.key_of(NS, compiler.as_slice(), parts.as_slice(), out)?
+    Ok(true)
+}
+
+fn w_str(out: &mut List(u8), s: Str) Abort!void {
+    buildcache.w_u32(out, s.start)?
+    buildcache.w_u32(out, s.len)
+}
+
+fn r_str(rd: &mut buildcache.Rd, data: []u8) Str {
+    let start = rd.r_u32(data)
+    Str { start: start, len: rd.r_u32(data) }
+}
+
+// The cache payload: the item count, each item, then the texts.
+fn encode(l: &Lint, out: &mut List(u8)) Abort!void {
+    buildcache.w_u32(out, u32.try_from(l.items.len()) ?? 0)?
+    for it in l.items.iter() {
+        buildcache.w_u8(out, it.level as u8)?
+        w_str(out, it.name)?
+        w_str(out, it.message)?
+        w_str(out, it.help)?
+        buildcache.w_u32(out, it.start)?
+        buildcache.w_u32(out, it.end)?
+        buildcache.w_u32(out, it.at)?
+        buildcache.w_bool(out, it.fix.is_some())?
+        w_str(out, it.fix ?? Str { start: 0, len: 0 })?
+    }
+    buildcache.w_bytes(out, l.texts.as_slice())
+}
+
+fn level_of(n: u8) ?Level {
+    for l in [Level.Allow, Level.Lint, Level.Forbid, Level.Rewrite] {
+        if l as u8 == n { return Some(l) }
+    }
+    None
+}
+
+// `encode`'s payload into `out`; false for one that does not read back.
+fn decode(data: []u8, out: &mut Lint) Abort!bool {
+    var rd = buildcache.Rd.init()
+    let n = rd.r_u32(data)
+    var k: u32 = 0
+    while k < n and not rd.bad {
+        k = k +% 1
+        let level = level_of(rd.r_u8(data)) ?? return Ok(false)
+        let name = r_str(&mut rd, data)
+        let message = r_str(&mut rd, data)
+        let help = r_str(&mut rd, data)
+        let start = rd.r_u32(data)
+        let end = rd.r_u32(data)
+        let at = rd.r_u32(data)
+        let has_fix = rd.r_bool(data)
+        let fix = r_str(&mut rd, data)
+        out.items.push(Item {
+            level: level,
+            name: name,
+            message: message,
+            help: help,
+            start: start,
+            end: end,
+            at: at,
+            fix: if has_fix { Some(fix) } else { None },
+        })?
+    }
+    let texts = buildcache.at(data, rd.bytes(data))
+    if not rd.done(data) { return Ok(false) }
+    out.texts.extend_from_slice(texts)?
+    Ok(true)
+}
+
+fn severity(l: Level) u8 {
+    match l {
+        Level.Forbid => SEVERITY_ERROR,
+        Level.Rewrite => SEVERITY_INFORMATION,
+        _ => SEVERITY_WARNING,
+    }
+}
+
+// The range a finding is shown on: from where it is reported to the match's
+// end, cut at the end of that line (a matched loop or function is marked on
+// its first line, not as a whole).
+fn shown(li: &LineIndex, it: &Item) (u32, u32) {
+    let line_end = li.end_of(li.line_of(it.at))
+    (it.at, if it.end < line_end { it.end } else { line_end })
+}
+
+fn put_diagnostic(l: &Lint, li: &LineIndex, text: []u8, it: &Item, out: &mut List(u8)) Abort!void {
+    let (s, e) = shown(li, it)
+    add(out, "{\"range\":")?
+    documents.put_range(li, text, s, e, out)?
+    add(out, ",\"severity\":")?
+    documents.put_u64(out, severity(it.level) as u64)?
+    add(out, ",\"source\":")?
+    jsonrpc.put_str(out, SOURCE)?
+    add(out, ",\"code\":")?
+    jsonrpc.put_str(out, l.text(it.name))?
+    var msg = List(u8).init(out.alloc)
+    defer msg.deinit()
+    add(&mut msg, l.text(it.message))?
+    if it.help.len > 0 {
+        add(&mut msg, "\nhelp: ")?
+        add(&mut msg, l.text(it.help))?
+    }
+    if it.fix is Some(f) {
+        add(&mut msg, "\nrewrite: ")?
+        add_excerpt(&mut msg, l.text(f))?
+    }
+    add(out, ",\"message\":")?
+    jsonrpc.put_str(out, msg.as_slice())?
+    add(out, "}")
+}
+
+/// The findings as LSP diagnostics, each after a comma unless `first`
+/// (they continue a `diagnostics` array).
+pub fn put_diagnostics(
+    l: &Lint,
+    li: &LineIndex,
+    text: []u8,
+    first: bool,
+    out: &mut List(u8),
+) Abort!void {
+    var lead = first
+    for it in l.items.iter() {
+        if not lead { add(out, ",")? }
+        lead = false
+        put_diagnostic(l, li, text, it, out)?
+    }
+    Ok()
+}
+
+/// The quick fixes of the findings shown in `[lo, hi]`, each after a comma
+/// unless `first` (they continue a code action array): a rewrite's
+/// replacement, and one "Allow `NAME` here" per rule and line.
+pub fn put_actions(
+    l: &Lint,
+    uri: []u8,
+    li: &LineIndex,
+    text: []u8,
+    lo: u32,
+    hi: u32,
+    first: bool,
+    out: &mut List(u8),
+) Abort!void {
+    var lead = first
+    // The (line, rule name) pairs offered an allow already.
+    var allowed = List((u32, Str)).init(out.alloc)
+    defer allowed.deinit()
+    for it in l.items.iter() {
+        let (s, e) = shown(li, it)
+        let on_match = it.start <= hi and lo <= it.end
+        if not on_match { continue }
+        let name = l.text(it.name)
+        if it.fix is Some(f) {
+            if not lead { add(out, ",")? }
+            lead = false
+            var title = List(u8).init(out.alloc)
+            defer title.deinit()
+            add(&mut title, "Apply fmt rule `")?
+            add(&mut title, name)?
+            add(&mut title, "`")?
+            put_action(
+                l,
+                uri,
+                li,
+                text,
+                it,
+                title.as_slice(),
+                true,
+                it.start,
+                it.end,
+                l.text(f),
+                out,
+            )?
+        }
+        // The allow, where the finding is shown.
+        if s > hi or e < lo { continue }
+        let line = li.line_of(it.at)
+        var seen = false
+        for p in allowed.iter() {
+            let (ln, n) = *p
+            if ln == line and l.text(n) == name { seen = true }
+        }
+        if seen { continue }
+        allowed.push((line, it.name))?
+        if not lead { add(out, ",")? }
+        lead = false
+        var title = List(u8).init(out.alloc)
+        defer title.deinit()
+        add(&mut title, "Allow `")?
+        add(&mut title, name)?
+        add(&mut title, "` on this line (// fmt-allow)")?
+        var insert = List(u8).init(out.alloc)
+        defer insert.deinit()
+        let at = allow_edit(li, text, line, name, &mut insert)?
+        put_action(l, uri, li, text, it, title.as_slice(), false, at, at, insert.as_slice(), out)?
+    }
+    Ok()
+}
+
+// A quick fix of finding `it`: `new_text` in place of `[start, end)`.
+fn put_action(
+    l: &Lint,
+    uri: []u8,
+    li: &LineIndex,
+    text: []u8,
+    it: &Item,
+    title: []u8,
+    preferred: bool,
+    start: u32,
+    end: u32,
+    new_text: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "{\"title\":")?
+    jsonrpc.put_str(out, title)?
+    add(out, ",\"kind\":\"quickfix\",\"diagnostics\":[")?
+    put_diagnostic(l, li, text, it, out)?
+    add(out, "]")?
+    if preferred { add(out, ",\"isPreferred\":true")? }
+    add(out, ",\"edit\":{\"changes\":{")?
+    jsonrpc.put_str(out, uri)?
+    add(out, ":[{\"range\":")?
+    documents.put_range(li, text, start, end, out)?
+    add(out, ",\"newText\":")?
+    jsonrpc.put_str(out, new_text)?
+    add(out, "}]}}}")
+}
+
+// The edit that allows `name` on line `line` (from 0): the line above it
+// is `// fmt-allow: A, ..` alone, so `name` joins its list, or a new
+// comment line with the line's indentation goes above it.  The text to
+// insert into `out`; returns where it goes.
+fn allow_edit(li: &LineIndex, text: []u8, line: u32, name: []u8, out: &mut List(u8)) Abort!u32 {
+    let start = li.start_of(line)
+    if line > 0 {
+        let above_start = li.start_of(line -% 1)
+        let above = text.slice(above_start as usize, li.end_of(line -% 1) as usize) ?? ""
+        let lead = indent_len(above)
+        let rest = above.slice(lead, above.len) ?? ""
+        if mem.starts_with(u8, rest, "//") {
+            let after = rest.slice(2, rest.len) ?? ""
+            let comment = after.slice(indent_len(after), after.len) ?? ""
+            if mem.starts_with(u8, comment, ALLOW) {
+                let names = comment.slice(ALLOW.len, comment.len) ?? ""
+                add(out, " ")?
+                add(out, name)?
+                // `// fmt-allow:` with no name yet takes no comma.
+                if indent_len(names) < names.len { add(out, ",")? }
+                let at = above.len -% comment.len +% ALLOW.len
+                return Ok(above_start +% (u32.try_from(at) ?? 0))
+            }
+        }
+    }
+    let here = text.slice(start as usize, li.end_of(line) as usize) ?? ""
+    add(out, here.slice(0, indent_len(here)) ?? "")?
+    add(out, "// ")?
+    add(out, ALLOW)?
+    add(out, " ")?
+    add(out, name)?
+    add(out, line_break(text))?
+    Ok(start)
+}
+
+// The line break the file uses: its first one's.
+fn line_break(text: []u8) []u8 {
+    var i: usize = 0
+    while i < text.len {
+        if byte(text, i) == NEWLINE { return "\n" }
+        if byte(text, i) == CR {
+            return if byte(text, i +% 1) == NEWLINE { "\r\n" } else { "\r" }
+        }
+        i = i +% 1
+    }
+    "\n"
+}
+
+/// The most of a rewrite a diagnostic's message shows (the quick fix has it all).
+const EXCERPT_MAX: usize = 120
+
+// `s`'s first line, at most EXCERPT_MAX bytes (cut at a character), with
+// `...` when that is not all of it.
+fn add_excerpt(out: &mut List(u8), s: []u8) Abort!void {
+    var n: usize = 0
+    while n < s.len and n < EXCERPT_MAX and byte(s, n) != NEWLINE { n = n +% 1 }
+    // Not inside a UTF-8 sequence: back to the start of its character.
+    while n > 0 and n < s.len and (byte(s, n) & 0xC0) == 0x80 { n = n -% 1 }
+    add(out, s.slice(0, n) ?? "")?
+    if n < s.len { add(out, "...")? }
+    Ok()
+}
+
+fn indent_len(s: []u8) usize {
+    var i: usize = 0
+    while i < s.len and (byte(s, i) == SPACE or byte(s, i) == TAB) { i = i +% 1 }
+    i
+}

@@ -579,6 +579,31 @@ class ReviewTwoTests(Tmp):
         self.assertEqual(r.stderr.count("error[page]"), 1000)
 
 
+class EditorParityTests(Tmp):
+    """The language server shows what `charmc fmt --check` prints (D-3350 unit 3; tests/lsp/test_fmt_plugins.py)."""
+
+    package = ManifestTests.package
+
+    def test_the_server_reports_the_findings_charmc_fmt_prints(self) -> None:
+        sys.path.insert(0, os.path.join(ROOT, "tests", "lsp"))
+        from lsp_client import LspClient  # noqa: E402
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrap = "deny"\n')
+        r = run(["--check"], pkg)
+        printed = [ln.split(": ", 2)[:2] for ln in r.stderr.splitlines() if ln.startswith("src/main.charmi:")]
+        self.assertEqual(len(printed), 3, r.stderr)
+        path = os.path.join(pkg, "src", "main.charmi")
+        c = LspClient(env={"XDG_CACHE_HOME": os.path.join(self.dir, "xdg")}, cwd=pkg)
+        try:
+            c.initialize()
+            diags = [d for d in c.open("file://" + path, read(path)) if d.get("source") == "charmi-fmt"]
+        finally:
+            c.close()
+        kinds = {1: "error", 2: "warning", 3: "note"}
+        shown = [[f"src/main.charmi:{d['range']['start']['line'] + 1}:{d['range']['start']['character'] + 1}",
+                  f"{kinds[d['severity']]}[{d['code']}]"] for d in diags]
+        self.assertEqual(shown, printed)
+
+
 class CodeTests(Tmp):
     """`where` and `fix` code (unit 3): the plugin is built into a program that charmc asks about each match over a
     pipe (std.syntax `serve`, decision fmt-plugins "the wire").  One build cache for the class, so that the same

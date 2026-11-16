@@ -31,6 +31,8 @@ import lsp.analysis.Analysis
 import lsp.documents
 import lsp.documents.LineIndex
 import lsp.features
+import lsp.fmtlint
+import lsp.fmtlint.Lint
 import lsp.io
 import lsp.jsonrpc
 import lsp.refindex.RefCache
@@ -50,6 +52,8 @@ pub const SERVER_VERSION: []u8 = "0.1.0"
 const DEFAULT_DELAY_MS: u64 = 200
 const MAX_DELAY_MS: f64 = 60000.0
 const MAX_LOG_CHARS: usize = 20000
+/// `window/logMessage`'s `MessageType.Warning`.
+const LOG_WARNING: u8 = 2
 /// How many other package files one `textDocument/references` request
 /// analyzes at most (`maxReferenceFiles`; D-2581).
 pub const DEFAULT_MAX_REFERENCE_FILES: u64 = 32
@@ -170,6 +174,8 @@ pub const Doc = linear struct {
     pub deadline: u64,
     /// The last compiler failure logged (its stage names).
     pub last_failure: List(u8),
+    /// The fmt plugins' findings in `analyzed` (lsp.fmtlint).
+    pub lint: Lint,
 
     pub fn deinit(self: Self) void {
         let Doc {
@@ -185,6 +191,7 @@ pub const Doc = linear struct {
             has_deadline: _,
             deadline: _,
             last_failure,
+            lint,
         } = self
         uri.deinit()
         path.deinit()
@@ -193,6 +200,7 @@ pub const Doc = linear struct {
         match analysis { Some(a) => a.deinit(), None => {} }
         analyzed.deinit()
         last_failure.deinit()
+        lint.deinit()
     }
 }
 
@@ -269,6 +277,11 @@ pub const Server = linear struct {
     pub current_req: List(u8),
     /// `CHARMI_LSP_PAUSE_BEFORE` has paused an analysis (once per server, D-2973).
     pub paused: bool,
+    /// The fmt plugins' findings are published (the `fmtPlugins`
+    /// initialization option, default true; D-3350).
+    pub fmt_plugins: bool,
+    /// The fmt plugins last loaded, their code's program running (lsp.fmtlint).
+    pub fmt: fmtlint.Plugins,
 
     pub fn deinit(self: Self) void {
         let Server {
@@ -312,7 +325,10 @@ pub const Server = linear struct {
             refs,
             current_req,
             paused: _,
+            fmt_plugins: _,
+            fmt,
         } = self
+        fmt.deinit()
         current_req.deinit()
         refs.deinit()
         toolchain_noted.deinit()
@@ -1015,6 +1031,7 @@ fn on_initialize(srv: &mut Server, params: ?JsonRef, out: &mut List(u8)) Abort!v
     if int_of(get(opts, "maxReferenceFiles")) is Some(n) and n >= 0 {
         srv.max_reference_files = n as u64
     }
+    if get(opts, "fmtPlugins") is Some(v) { srv.fmt_plugins = v.as_bool() ?? true }
     srv.trace.clear()
     let tr = get(params, "trace")
     if truthy(tr) {
@@ -1188,6 +1205,7 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
         has_deadline: false,
         deadline: 0,
         last_failure: List(u8).init(srv.alloc),
+        lint: Lint.init(srv.alloc),
     }
     errdefer d.deinit()
     add(&mut d.uri, uri)?
@@ -1598,6 +1616,7 @@ fn advance(env: &Env, srv: &mut Server, i: usize, goal: Goal) Abort!Outcome {
     if front_stored { store_analysis(srv, i, an)? } else { an.deinit() }
     if finished {
         note_failures(srv, i)?
+        lint(env, srv, i)?
         publish(srv, i)?
         watch_embedded(srv, i)?
     } else {
@@ -1984,11 +2003,49 @@ fn store_analysis(srv: &mut Server, i: usize, an: Analysis) Abort!void {
         },
     }
     match mem.replace(?Analysis, &mut d.analysis, Some(an)) { Some(o) => o.deinit(), None => {} }
+    // The findings are of the old text until the analysis finishes (`lint`).
+    if d.analyzed.as_slice() != d.text.as_slice() {
+        d.lint.drop_findings()
+    }
     d.analyzed.clear()
     let t = d.text.as_slice()
     add(&mut d.analyzed, t)?
     d.fresh = true
     Ok()
+}
+
+// The fmt plugins' findings in document `i`'s analyzed text; their
+// `[fmt]` mistakes are logged when they change.
+fn lint(env: &Env, srv: &mut Server, i: usize) Abort!void {
+    let enabled = srv.fmt_plugins
+    var before = List(u8).init(srv.alloc)
+    defer before.deinit()
+    var message = List(u8).init(srv.alloc)
+    defer message.deinit()
+    {
+        let d = srv.docs.get_mut(i) ?? return Ok()
+        add(&mut before, d.lint.problems.as_slice())?
+        d.lint.clear()
+        if not enabled { return Ok() }
+        // An optional feature: its failure leaves the document without
+        // findings, never without its compiler diagnostics.
+        if fmtlint.compute(
+            env,
+            &mut srv.fmt,
+            d.path.as_slice(),
+            d.analyzed.as_slice(),
+            &mut d.lint,
+        ) is Err(_) {
+            d.lint.clear()
+        }
+        let now = d.lint.problems.as_slice()
+        if now.len == 0 or now == before.as_slice() { return Ok() }
+        add(&mut message, "fmt plugins of ")?
+        add(&mut message, d.path.as_slice())?
+        add(&mut message, " (run `charmc fmt --check` there):\n")?
+        add(&mut message, now)?
+    }
+    log(srv, message.as_slice(), LOG_WARNING)
 }
 
 // Logs the compiler failures of document `i`'s finished analysis when they
@@ -2030,8 +2087,11 @@ fn publish_params(srv: &Server, i: usize, p: &mut List(u8)) Abort!bool {
     let an = match &d.analysis { Some(a) => a, None => return Ok(false) }
     add(p, "{\"uri\":")?
     jsonrpc.put_str(p, d.uri.as_slice())?
-    add(p, ",\"diagnostics\":")?
-    analysis.put_diagnostics(an, d.path.as_slice(), &d.li, d.text.as_slice(), p)?
+    add(p, ",\"diagnostics\":[")?
+    let text = d.text.as_slice()
+    let none = analysis.put_diagnostic_items(an, d.path.as_slice(), &d.li, text, p)?
+    fmtlint.put_diagnostics(&d.lint, &d.li, text, none, p)?
+    add(p, "]")?
     if d.has_version {
         add(p, ",\"version\":")?
         jsonrpc.put_i64(p, d.version)?
@@ -2148,6 +2208,8 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
         refs: RefCache.init(alloc),
         current_req: List(u8).init(alloc),
         paused: false,
+        fmt_plugins: true,
+        fmt: fmtlint.Plugins.init(alloc),
     }
     let _ = srv.trace.extend_from_slice("off")
     srv.next_parent_check = srv.parent_poll_ms
