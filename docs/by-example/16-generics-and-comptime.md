@@ -89,7 +89,9 @@ float flag integer
 Stack(u32, 2) is 16 bytes
 ```
 
-- `max(u8, 3, 9)` passes the type explicitly; `max(m, x)` infers it from a typed argument.
+- `max(u8, 3, 9)` passes the type explicitly; `max(m, x)` infers it from a typed argument.  A leading `comptime T:
+  type` is left out whenever a later argument of type `T`, `&T` or `[]T` has a type of its own: `mem.eql(a, b)` and
+  `mem.index_of(xs, x)` need no `u8`; only literals (`max(3, 9)`) give no `T`, and the error says to pass it.
 - `comptime if` checks only the branch taken; `@compile_error` reports misuse at the caller.
 - `comptime match T { .. }` is the same choice written by type: arms name types (`f32 | f64`), `_` takes the rest.
 - A generator that walks nested types keeps the types it has visited in a `std.meta.TypeSet`, a comptime parameter

@@ -100,6 +100,16 @@ fn gives_left_out(ck: &Checker, params: []ast.NodeId, j: usize, inferred: []Infe
     Ok(false)
 }
 
+/// The call's first argument after the `n_pre` receiver ones (whichever parameter it was mapped to).
+fn first_given(argmap: []?ast.NodeId, n_pre: usize) ?ast.NodeId {
+    var i = n_pre
+    while i < argmap.len {
+        if *(argmap.get(i) ?? break) is Some(a) { return Some(a) }
+        i = i +% 1
+    }
+    None
+}
+
 fn inferred_at(xs: []Inferred, i: usize) ?Inferred {
     for x in xs {
         if x.param == i { return Some(x) }
@@ -309,6 +319,7 @@ fn infer_type_args(
     argmap: []?ast.NodeId,
     prechecked: &mut List(Prechecked),
     out: &mut List(Inferred),
+    type_given: &mut bool,
 ) Abort!bool {
     let pre_mark = prechecked.len()
     let diag_mark = ck.ds.len()
@@ -326,7 +337,7 @@ fn infer_type_args(
                 i = i +% 1
                 continue
             }
-            match infer_type_arg(ck, bc, sym, params, i, n_pre, argmap, prechecked)? {
+            match infer_type_arg(ck, bc, sym, params, i, n_pre, argmap, prechecked, type_given)? {
                 Some((t, at)) => out.push(Inferred { param: i, ty: t, at: at, closure: None })?,
                 None => {
                     // undo: the arguments are checked again, against their parameters, after the T002
@@ -412,18 +423,41 @@ fn type_for_value_param(
             argmap.get(i) is Some(slot) and
             slot.is_some() {
             let a = (*slot) ?? break
-            if ck.ast.get(ct_for.unparen(ck, a)) is Some(n) and n.kind is Kind.Name(_) {
-                let mark = ck.ds.len()
-                let h = expr.check_expr(ck, bc, a, None)?
-                let is_type = hty(ck, h) == types.TYPE or
-                    reported_at(ck, mark, "C008", node_span(ck, a))
-                ck.ds.truncate_items(mark)
-                if is_type { return Ok(true) }
-            }
+            if names_a_type(ck, bc, a)? { return Ok(true) }
         }
         i = i +% 1
     }
     Ok(false)
+}
+
+/// The argument `a` is a name of a type (`i32`, `T`): checked with its diagnostics undone.
+fn names_a_type(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) Abort!bool {
+    let is_name = match ck.ast.get(ct_for.unparen(ck, a)) {
+        Some(n) => n.kind is Kind.Name(_),
+        None => false,
+    }
+    if not is_name { return Ok(false) }
+    let mark = ck.ds.len()
+    let h = expr.check_expr(ck, bc, a, None)?
+    let is_type = hty(ck, h) == types.TYPE or reported_at(ck, mark, "C008", node_span(ck, a))
+    ck.ds.truncate_items(mark)
+    Ok(is_type)
+}
+
+/// What a T002 call's first argument is, for the comptime-arguments help: written as a type (so the comptime arguments
+/// were written), a value (so they were left out), or not known.
+fn first_arg_kind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    args: []ast.NodeId,
+    type_given: bool,
+) Abort!ct_misc.FirstArg {
+    if type_given { return Ok(ct_misc.FirstArg.Type) }
+    let a = *(args.get(0) ?? return Ok(ct_misc.FirstArg.Unknown))
+    if untaken.is_type_expr_node(ck, ct_for.unparen(ck, a)) or names_a_type(ck, bc, a)? {
+        return Ok(ct_misc.FirstArg.Type)
+    }
+    Ok(ct_misc.FirstArg.Value)
 }
 
 /// An argument whose type comes from its context, so it gives no `T`: an unsuffixed literal, `null`, `None`, `.Variant`,
@@ -462,6 +496,7 @@ fn infer_type_arg(
     n_pre: usize,
     argmap: []?ast.NodeId,
     prechecked: &mut List(Prechecked),
+    type_given: &mut bool,
 ) Abort!?(TypeId, Span) {
     var srcs = List(ct_for.Source).init(ck.alloc)
     errdefer srcs.deinit()
@@ -509,6 +544,8 @@ fn infer_type_arg(
         let at = node_span(ck, a)
         let t = hty(ck, h)
         if t == types.TYPE or reported_at(ck, mark, "C008", at) {
+            // the comptime argument was written and a later one is missing (`mem.eql(u8, a)`)
+            if first_given(argmap, n_pre) is Some(f) and f.eq(a) { *type_given = true }
             srcs.deinit()
             return Ok(None)  // a type where a value goes: a forgotten argument, T002
         }
@@ -524,7 +561,7 @@ fn infer_type_arg(
         let got = match from_source(ck, sym, t, src)? {
             Some(g) => g,
             None => {
-                report_not_shape(ck, params, i, n_pre, q, t, at, src.applied.is_some())?
+                report_not_shape(ck, params, i, n_pre, q, t, at, src)?
                 failed = true
                 continue
             },
@@ -946,7 +983,7 @@ fn report_not_shape(
     q: ast.Param,
     t: TypeId,
     at: Span,
-    applied: bool,
+    src: ct_for.Source,
 ) Abort!void {
     let qn = state.sym_text(ck, q.name)?
     say(ck, "cannot infer `")?
@@ -964,9 +1001,18 @@ fn report_not_shape(
     say_ty(ck, t)?
     say(ck, "`")?
     let l = take(ck)?
-    say_pass_explicitly(ck, params, i, n_pre)?
-    say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
-    if applied {
+    if src.shape == ct_for.Shape.Slice and ck.ts.kind(t) is types.Ty.Array(_) {
+        // an array for `[]T`: a slice of it is the usual fix (`mem.eql(&a, &b)`)
+        say(ck, "an array is not a slice: pass `&")?
+        state.say_source(ck, at)?
+        say(ck, "`, or ")?
+        say_pass_explicitly(ck, params, i, n_pre)?
+        say(ck, " (decisions D-1833)")?
+    } else {
+        say_pass_explicitly(ck, params, i, n_pre)?
+        say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
+    }
+    if src.applied.is_some() {
         say(
             ck,
             "; `T` is read from a type the named type constructor made itself, not one it returns from another constructor",
@@ -1034,14 +1080,51 @@ fn report_literal_only(
     state.error_full(ck, "T065", m, Some(at), l, &[], &[], Some(hp))
 }
 
-/// `42 as i64` (`1.5 as f64`): the literal `a` as written, given the type a number prints with by default.
+/// `42 as i64` (`1.5 as f64`): the literal `a` as written, given the type a number prints with by default.  In an
+/// array literal the first number is typed, which types the array: `&[1 as i64, 2, 3]`, not `&[1, 2, 3] as i64`.
 fn say_literal_typed(ck: &mut Checker, a: ast.NodeId) Abort!void {
-    state.say_source(ck, node_span(ck, a))?
-    let is_float = match ck.ast.get(ct_for.unparen(ck, a)) {
+    let whole = node_span(ck, a)
+    let number = first_number(ck, a)
+    let number_span = node_span(ck, number)
+    let head = Span {
+        file: whole.file,
+        start: whole.start,
+        end: number_span.end,
+        expansion: whole.expansion
+    }
+    let tail = Span {
+        file: whole.file,
+        start: number_span.end,
+        end: whole.end,
+        expansion: whole.expansion
+    }
+    state.say_source(ck, head)?
+    let is_float = match ck.ast.get(number) {
         Some(n) => n.kind is Kind.FloatLit(_),
         None => false,
     }
-    say(ck, if is_float { " as f64" } else { " as i64" })
+    say(ck, if is_float { " as f64" } else { " as i64" })?
+    if tail.start < tail.end { state.say_source(ck, tail)? }
+    Ok({})
+}
+
+/// The number literal a typing `as` goes on in the literal `a`: through parentheses, `&` / `-` and an array literal's
+/// first element (`&[1, 2]` gives `1`); `a` itself when there is none.
+fn first_number(ck: &Checker, a: ast.NodeId) ast.NodeId {
+    var at = ct_for.unparen(ck, a)
+    loop {
+        let n = ck.ast.get(at) ?? return a
+        let next = match n.kind {
+            Kind.IntLit(_) | Kind.FloatLit(_) => return at,
+            Kind.Unary(u) => match u.op {
+                ast.Op.Neg | ast.Op.Ref | ast.Op.RefMut => u.operand,
+                _ => return a,
+            },
+            Kind.ArrayLit(al) => *(ck.ast.list(al.elems).get(0) ?? return a),
+            _ => return a,
+        }
+        at = ct_for.unparen(ck, next)
+    }
 }
 
 /// `a` is written `&x` / `&mut x`.
@@ -1402,6 +1485,7 @@ fn call_in(
     // D-351, D-1833; then with trailing defaults left out too (D-3061): `genb(v)` for
     // `fn genb(comptime T: type, a: T, b: T = 3)`, the fewest first.
     var mapped = false
+    var type_given = false  // a source argument is a type: the call wrote its comptime arguments
     var dropped: usize = 0
     let droppable = ct_for.trailing_defaults_of(ck, d)
     while not mapped and dropped <= droppable {
@@ -1416,6 +1500,7 @@ fn call_in(
                 argmap.as_slice(),
                 prechecked,
                 &mut inferred,
+                &mut type_given,
             )?
         }
         dropped = dropped +% 1
@@ -1444,7 +1529,15 @@ fn call_in(
         let label = take(ck)?
         var hb = List(u8).init(ck.alloc)
         defer hb.deinit()
-        let wrote = ct_misc.comptime_args_help(&ck.ast, params.as_slice(), pre.len, given, &mut hb)?
+        let first = first_arg_kind(ck, bc, args.as_slice(), type_given)?
+        let wrote = ct_misc.comptime_args_help(
+            &ck.ast,
+            params.as_slice(),
+            pre.len,
+            given,
+            first,
+            &mut hb,
+        )?
         let has_defaults = defaults_from < np
         var help: ?Text = None
         if wrote or has_defaults {

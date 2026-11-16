@@ -104,6 +104,9 @@ ROWS: list[tuple[str, str, str]] = [
     ("closure-empty-captures", r"\bfn \|\|", "`fn ||` (phase 11x: `fn (..)` without captures)"),
     ("explicit-comptime-arg", r"\bmem\.(swap|replace)\(([A-Z]\w*(\([^)]*\))?|[iu](8|16|32|64|128|size)|bool|f32|f64), ",
      "`mem.swap(T, ..)` / `mem.replace(T, ..)` with the type written (phase 11x: inferred)"),
+    ("mem-slice-explicit-T",
+     r"\bmem\.(eql|compare|index_of|index_of_slice|starts_with|ends_with)\(([A-Z]\w*(\([^)]*\))?|[iu](8|16|32|64|128|size)|bool|f32|f64), ",
+     "`mem.eql(u8, a, b)` and the other slice helpers with `T` written (D-1833 infers it; comptime-type-infer phase B)"),
 ]
 
 NAMES = [r[0] for r in ROWS]
