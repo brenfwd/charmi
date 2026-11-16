@@ -9,7 +9,8 @@ import std.meta
 import std.meta.build.build_variant
 import std.str.fmt
 
-@annotation pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation type is a marked struct
+@annotation
+pub const label = struct { name: ?[]u8, hidden: bool }  // an annotation type is a marked struct
 
 const User = struct {
     @label(name = "user id") pub id: u32,
@@ -52,19 +53,16 @@ pub fn main(env: Env) !void {
     show(User, &u, &mut out)?
     out.print("Color:")?
     comptime for v in Color.variants {
-        const word = comptime { match v.annotation(label) { Some(l) => l.name ?? v.name, None => v.name } }
+        const word = comptime {
+            match v.annotation(label) { Some(l) => l.name ?? v.name, None => v.name }
+        }
         out.print(" {}", word)?
     }
     out.println("")?
     let c = Color.Green
-    out.println("{} is variant {}", meta.tag_name(Color, &c), c as u8)?
+    out.println("{} is variant {}", meta.tag_name(&c), c as u8)?
     if color_named("Blue") is Some(Color.Blue) { out.println("\"Blue\" names Color.Blue")? }
-    out.println(
-        "u16: {} bits, max {}; User has `admin`: {}",
-        u16.BITS,
-        u16.MAX,
-        User.has("admin"),
-    )?
+    out.println("u16: {} bits, max {}; User has `admin`: {}", u16.BITS, u16.MAX, User.has("admin"))?
     out.print("{}\n", comptime { if User.linear { "linear" } else { "free" } })?
     Ok()
 }

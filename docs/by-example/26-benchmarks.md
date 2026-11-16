@@ -15,7 +15,7 @@ fn sum(xs: []u64) u64 {
     t
 }
 
-test "sum" { testing.expect_eq(u64, 6, sum(&[1u64, 2, 3]))? }
+test "sum" { testing.expect_eq(6, sum(&[1u64, 2, 3]))? }
 
 bench "sum 1000" (alloc: Allocator) {
     var xs = List(u64).init(alloc)  // setup: runs once, not timed
