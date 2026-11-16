@@ -19,6 +19,10 @@ Usage (from the repo root):  uv run python examples/check.py
   examples/packages/*, and `charmc test` must pass in `runtime` and
   `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
   comptime macro schema compilation and interop with Google's protobuf.
+* examples/orm (its README.md) is two packages: `demo` is checked like
+  examples/packages/*; SQLite is the package's vendored amalgamation,
+  compiled by `[build] c_sources` and linked statically (no libsqlite3);
+  tests/unit/test_orm_example.py checks the query macro's compile errors.
 * NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
   examples/packages/*, and `charmc test` must pass in each.
 * APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
@@ -594,6 +598,7 @@ def check_all(workers, only=None):
         if os.path.isfile(os.path.join(pkgs, name, "charmi.toml")):
             jobs.append((os.path.join(pkgs, name), check_package))
     jobs.append((os.path.join(HERE, "protobuf", "demo"), check_package))
+    jobs.append((os.path.join(HERE, "orm", "demo"), check_package))
     for rel in PROTOBUF_TESTED:
         jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
     for rel in NETWORK_DEMOS:
