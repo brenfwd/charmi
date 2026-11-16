@@ -120,19 +120,19 @@ def static_libc_aarch64() -> bool:
     return staticlink.find_libc("aarch64", None)[0] != ""
 
 
-def static_openssl_aarch64() -> bool:
-    """...and the OpenSSL built against it (`tools/openssl_build.py`, D-459)."""
+def static_awslc_aarch64() -> bool:
+    """...and the aws-lc built against it (`tools/awslc_build.py`)."""
     import staticlink
     libc = staticlink.find_libc("aarch64", None)[0]
-    return libc != "" and staticlink.find_openssl("aarch64", libc, None)[0] != ""
+    return libc != "" and staticlink.find_awslc("aarch64", libc)[0] != ""
 
 
 def can_run_static_aarch64() -> bool:
     return can_run_aarch64() and static_libc_aarch64()
 
 
-def can_run_static_aarch64_openssl() -> bool:
-    return can_run_static_aarch64() and static_openssl_aarch64()
+def can_run_static_aarch64_awslc() -> bool:
+    return can_run_static_aarch64() and static_awslc_aarch64()
 
 
 def run_argv(triple: str, exe: str) -> list[str]:
@@ -874,10 +874,10 @@ class StdTests(unittest.TestCase):
 
     def test_std_tests_run_on_aarch64_linux_static(self):
         # LLVM-libc, no sysroot: the AArch64 std tests run under qemu, the
-        # OpenSSL-backed modules too (libcrypto built against LLVM-libc, D-459)
-        if zig() is None or not can_run_static_aarch64_openssl():
-            print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / OpenSSL cache is missing", file=sys.stderr)
-            self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / OpenSSL cache is missing")
+        # aws-lc-backed modules too (libcrypto built against LLVM-libc)
+        if zig() is None or not can_run_static_aarch64_awslc():
+            print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing", file=sys.stderr)
+            self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing")
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
             self.skipTest("`charmi0 test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
         t = "aarch64-unknown-linux-llvm"

@@ -408,6 +408,5 @@ test "rust mapping demo" (alloc: Allocator) {
 - [docs/spec.md](spec.md): the language specification, the source of truth.
 - [docs/std.md](std.md): the standard library, module by module.
 - [examples/](../examples/README.md): longer programs (an HTTP static site, a fiber echo server, compression,
-  crypto, a Minecraft server in `examples/minecraft`).  RSA and TLS (OpenSSL) are the package `crypto`
-  (`packages/crypto`): add it under `[dependencies]` and `import crypto.rsa` / `crypto.tls`; std itself links no
-  foreign library.
+  crypto, a Minecraft server in `examples/minecraft`).  Cryptography, RSA and TLS are `std.crypto` (aws-lc, built in): `import std.crypto.sign.rsa`,
+  `import std.crypto.tls`; nothing to install.

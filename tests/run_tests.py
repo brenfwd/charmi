@@ -2017,7 +2017,7 @@ UNKNOWN_WEIGHT = 1000.0
 # process repeats only the module's import and the class's setUpClass).
 SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants",
                  "test_cross", "test_phase5_1b", "test_phase5i", "test_simd", "test_satisfies", "test_features",
-                 "test_macros", "test_math_hash", "test_packages", "test_std_fmt", "test_std_crypto",
+                 "test_macros", "test_math_hash", "test_packages", "test_std_fmt",
                  "test_phase5h", "test_fiber", "test_incremental"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests", "SweepTests"}
 
