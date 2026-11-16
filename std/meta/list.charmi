@@ -1,0 +1,145 @@
+// std.meta.list: a growable list for compile-time code (lane macro-ergo-ct-list;
+// spec 6.1 "Comptime lists").  A macro or a `comptime` block that collects
+// columns, tokens or names writes
+//
+//     var cols = list.List([]u8).init()
+//     for f in T.fields { if not f.name.starts_with("_") { cols.push(f.name) } }
+//     cols.as_slice()          // a `[]T`, also usable at run time
+//
+// instead of a fixed `[MAX]T` array and a counter.  `List(T)` is a
+// comptime-only type (it holds a `type`), so it lives in compile-time code
+// only; its memory is the comptime allocator's (D-138), so it is free (no
+// `deinit`) and gone after compilation.  Its methods take `self: &mut Self`
+// of that comptime-only struct, which makes them comptime-only functions that
+// change the caller's variable (no `comptime self`).  `as_slice()` is the
+// value that outlives the evaluation: a `[]T` frozen into static data when it
+// reaches run time.
+//
+// It lives in its own module, which charmc does not import, until a bootstrap
+// seed knows the rule that lets its methods take the list by reference.
+
+import std.testing
+
+/// A growable list of `T` built by compile-time code: `init`, `push`,
+/// `extend`, `pop`, `get`, `set`, `len`, `as_slice`.
+pub fn List(comptime T: type) type {
+    struct {
+        // `cap` cells from `@comptime_alloc`, the first `len` written; None
+        // until the first push (so `init()` holds no pointer and is itself a
+        // value compile-time code can pass around).
+        cells: ?*mut T,
+        len: usize,
+        cap: usize,
+        // Makes the struct comptime-only (a run-time `let` of it is C008)
+        // without holding a `type`, which would memoize every function
+        // returning a list and freeze its result (D-146).
+        comptime_only: Tokens,
+
+        /// An empty list.
+        pub fn init() Self { Self { cells: None, len: 0, cap: 0, comptime_only: quote {} } }
+
+        /// The number of items.
+        pub fn len(self: &Self) usize { self.len }
+
+        /// Whether the list has no items.
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        /// Appends `x`, doubling the storage when it is full.
+        pub fn push(self: &mut Self, x: T) void {
+            comptime assert_free(T)  // comptime code makes no linear values (spec 6.1)
+            if self.len == self.cap { self.grow() }
+            if self.cells is Some(p) {
+                unsafe { *p.add(self.len) = x }  // SAFETY: `len < cap` after `grow`, a cell of the block
+            }
+            self.len += 1
+        }
+
+        /// Appends every item of `xs`.
+        pub fn extend(self: &mut Self, xs: []T) void {
+            for x in xs { self.push(x) }
+        }
+
+        /// Removes and returns the last item, or None when the list is empty.
+        pub fn pop(self: &mut Self) ?T {
+            if self.len == 0 { return None }
+            self.len -= 1
+            Some(self.at(self.len))
+        }
+
+        /// The item at `i`, or None past the end.
+        pub fn get(self: &Self, i: usize) ?T {
+            if i >= self.len { return None }
+            Some(self.at(i))
+        }
+
+        /// Replaces the item at `i`; false (and no change) past the end.
+        pub fn set(self: &mut Self, i: usize, x: T) bool {
+            comptime assert_free(T)
+            if i >= self.len { return false }
+            if self.cells is Some(p) {
+                unsafe { *p.add(i) = x }  // SAFETY: `i < len <= cap`, a written cell of the block
+            }
+            true
+        }
+
+        /// The items, in order: a `[]T` that stays valid after the list
+        /// changes (a later `push` that grows copies to a new block), and a
+        /// constant when it reaches run time.
+        pub fn as_slice(self: Self) []T {
+            match self.cells {
+                Some(p) => unsafe { @comptime_slice(p, self.len) },  // SAFETY: the first `len` cells are written
+                None => &[],
+            }
+        }
+
+        fn at(self: &Self, i: usize) T {
+            let Some(p) = self.cells else { @compile_error("std.meta.list: no item at this index") }
+            unsafe { *p.add(i) }  // SAFETY: callers check `i < len`
+        }
+
+        fn grow(self: &mut Self) {
+            let n: usize = if self.cap == 0 { 8 } else { self.cap * 2 }
+            let q = @comptime_alloc(T, n)
+            if self.cells is Some(old) {
+                var i: usize = 0
+                while i < self.len {
+                    unsafe { *q.add(i) = *old.add(i) }  // SAFETY: `i < len <= cap` cells of both blocks
+                    i += 1
+                }
+            }
+            self.cells = Some(q)
+            self.cap = n
+        }
+    }
+}
+
+const SQUARES: []u32 = comptime {
+    var l = List(u32).init()
+    var i: u32 = 0
+    while i < 100 {
+        l.push(i * i)
+        i += 1
+    }
+    l.as_slice()
+}
+
+const POPPED: (usize, u32, bool, u32) = comptime {
+    var l = List(u32).init()
+    l.extend(&[1, 2, 3])
+    let last = l.pop() ?? 0
+    let ok = l.set(0, 7)
+    let missing = l.set(9, 7)
+    (l.len(), last, ok and not missing, l.get(0) ?? 0)
+}
+
+test "push grows" {
+    testing.expect_eq(usize, 100, SQUARES.len)?
+    testing.expect_eq(u32, 9801, SQUARES[99])?
+}
+
+test "pop, set, get" {
+    testing.expect_eq(usize, 2, POPPED.0)?
+    testing.expect_eq(u32, 3, POPPED.1)?
+    testing.expect(POPPED.2)?
+    testing.expect_eq(u32, 7, POPPED.3)?
+}
