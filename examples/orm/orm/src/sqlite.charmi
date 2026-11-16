@@ -105,8 +105,9 @@ extern "c" {
 // ---------------------------------------------------------------------------
 // Connections and statements
 
-/// A prepared statement the connection caches, keyed by its SQL text.
-const Cached = struct { sql: []u8, stmt: usize }
+/// A prepared statement the connection caches, keyed by its SQL text (an owned
+/// copy: the caller's slice may not outlive the call).
+const Cached = struct { sql: String, stmt: usize }
 
 /// An open SQLite connection: a linear resource, closed by `close()`, which
 /// also finalizes every statement it cached.
@@ -143,11 +144,13 @@ pub const Conn = linear struct {
     /// Finalizes the cached statements and closes the connection.
     pub fn close(self: Self) void {
         let Self { db, cache, alloc: _ } = self
-        for c in cache.as_slice() {
+        let empty = for c in cache.drain() {
+            let Cached { sql, stmt } = c
+            sql.deinit()
             // SAFETY: each cached statement was prepared on `db` and is finalized once.
-            let _ = unsafe { sqlite3_finalize(c.stmt) }
+            let _ = unsafe { sqlite3_finalize(stmt) }
         }
-        cache.deinit()
+        empty.free_empty()
         // SAFETY: `db` is open, and nothing uses it after this.
         let _ = unsafe { sqlite3_close_v2(db) }
     }
@@ -157,32 +160,52 @@ pub const Conn = linear struct {
         error_of(unsafe { sqlite3_extended_errcode(self.db) })
     }
 
-    /// Runs `sql`, a NUL-terminated statement (or several) that returns no
-    /// rows: DDL and transaction control.
+    /// Runs `sql`, a statement (or several) that returns no rows: DDL and
+    /// transaction control.
     pub fn exec(self: &mut Self, sql: []u8) DbError!void {
-        // SAFETY: `sql` is a NUL-terminated literal the ORM generated.
-        let rc = unsafe { sqlite3_exec(self.db, sql.ptr, 0, 0, 0) }
+        // `sqlite3_exec` reads to a NUL, which a slice need not end in.
+        var z = String.init(self.alloc)
+        if z.push_bytes(sql) is Err(_) or z.push_bytes("\0") is Err(_) {
+            z.deinit()
+            return Err(DbError.OutOfMemory)
+        }
+        // SAFETY: `z` is NUL-terminated.
+        let rc = unsafe { sqlite3_exec(self.db, z.as_bytes().ptr, 0, 0, 0) }
+        z.deinit()
         if rc != SQLITE_OK { return Err(error_of(rc)) }
         Ok()
     }
 
-    /// The prepared statement of `sql` (a NUL-terminated literal), reset and
-    /// ready to bind: prepared on the first call, then taken from the cache.
+    /// The prepared statement of `sql`, reset and ready to bind: prepared on
+    /// the first call, then taken from the cache (by the text, which is copied).
     pub fn statement(self: &mut Self, sql: []u8) DbError!Stmt {
         for c in self.cache.as_slice() {
-            if c.sql.ptr == sql.ptr or mem.eql(c.sql, sql) {
+            if mem.eql(c.sql.as_bytes(), sql) {
                 // SAFETY: `c.stmt` is a live statement of this connection.
                 let _ = unsafe { sqlite3_reset(c.stmt) }
                 return Ok(Stmt { handle: c.stmt, db: self.db })
             }
         }
+        let n = match i32.try_from(sql.len) {
+            Some(n) => n,
+            None => return Err(DbError.OutOfMemory),
+        }
         var handle: usize = 0
-        // SAFETY: `sql` is NUL-terminated; -1 reads it up to the NUL.
-        let rc = unsafe { sqlite3_prepare_v2(self.db, sql.ptr, -1, &mut handle as *mut usize, 0) }
+        // SAFETY: SQLite reads at most `n` bytes of `sql`, and stops at a NUL inside them.
+        let rc = unsafe { sqlite3_prepare_v2(self.db, sql.ptr, n, &mut handle as *mut usize, 0) }
         if rc != SQLITE_OK { return Err(error_of(rc)) }
-        match self.cache.push(Cached { sql: sql, stmt: handle }) {
+        var key = String.init(self.alloc)
+        if key.push_bytes(sql) is Err(_) {
+            key.deinit()
+            // SAFETY: `handle` was just prepared and is not cached.
+            let _ = unsafe { sqlite3_finalize(handle) }
+            return Err(DbError.OutOfMemory)
+        }
+        match self.cache.try_push(Cached { sql: key, stmt: handle }) {
             Ok(_) => {},
-            Err(_) => {
+            Err((_, back)) => {
+                let Cached { sql: key, stmt: _ } = back
+                key.deinit()
                 // SAFETY: `handle` was just prepared and is not cached.
                 let _ = unsafe { sqlite3_finalize(handle) }
                 return Err(DbError.OutOfMemory)

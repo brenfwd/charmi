@@ -380,7 +380,7 @@ fn find_table(comptime st: St, comptime t: Tok) usize {
         var found: ?usize = None
         var names: [MAX_TABLES][]u8 = [""] ** MAX_TABLES
         while i < st.schema.ntables {
-            if mem.eql(st.schema.tables[i].name, t.text) { found = Some(i) }
+            if same_name(st.schema.tables[i].name, t.text) { found = Some(i) }
             names[i] = st.schema.tables[i].name
             i += 1
         }
@@ -411,7 +411,7 @@ fn column_ref(comptime st0: St) (St, usize) {
             var aliases: [MAX_FROM][]u8 = [""] ** MAX_FROM
             var f: usize = 0
             while f < st.nfrom {
-                if mem.eql(st.from[f].alias, t.text) { at = Some(f) }
+                if same_name(st.from[f].alias, t.text) { at = Some(f) }
                 aliases[f] = st.from[f].alias
                 f += 1
             }
@@ -445,7 +445,7 @@ fn column_by_name(comptime st0: St) (St, usize) {
             let tb = st.schema.tables[st.from[f].table]
             var c = tb.first
             while c < tb.first + tb.count {
-                if mem.eql(st.schema.columns[c].name, t.text) {
+                if same_name(st.schema.columns[c].name, t.text) {
                     if found.is_some() {
                         @compile_error_at(
                             t.span,
@@ -512,7 +512,7 @@ fn column_of(comptime st: St, comptime f: usize, comptime col: Tok) usize {
         var found: ?usize = None
         var c = tb.first
         while c < tb.first + tb.count {
-            if mem.eql(st.schema.columns[c].name, col.text) { found = Some(c) }
+            if same_name(st.schema.columns[c].name, col.text) { found = Some(c) }
             names[c - tb.first] = st.schema.columns[c].name
             c += 1
         }
@@ -641,10 +641,13 @@ pub fn condition(comptime st0: St) St {
     comptime {
         var st = st0
         var depth: usize = 0
-        var left: ?Ty = None        // the operand before a pending operator
-        var cmp: ?Tok = None        // a pending comparison operator
+        var cmp: ?Tok = None        // a pending comparison operator,
+        var cmp_left: Ty = UNTYPED  // its left operand,
+        var cmp_at: ?Span = None    // and the first token of its right side
         var arith = false           // a pending arithmetic operator
+        var arith_left: Ty = UNTYPED
         var last: ?Ty = None        // the operand just read
+        var dangling: ?Tok = None   // an operator still waiting for its right side
         let start = st.toks[st.pos]
         if is_clause(start) {
             @compile_error_at(
@@ -654,59 +657,75 @@ pub fn condition(comptime st0: St) St {
         }
         loop {
             let t = st.toks[st.pos]
-            if t.k == Tk.End or (depth == 0 and is_clause(t)) { break }
+            let stops = t.k == Tk.End or t.k == Tk.Close or (depth == 0 and is_clause(t))
+            // The right side of a comparison ends here: check it, as one value.
+            if cmp.is_some() and last.is_some() and (stops or ends_value(t)) {
+                st = compare(st, cmp_left, last ?? UNTYPED, cmp ?? t, cmp_at ?? t.span)
+                cmp = None
+                cmp_at = None
+                last = Some(scalar(Kind.Bool))
+            }
+            if stops {
+                match dangling {
+                    Some(op) => { @compile_error_at(op.span, dangling_text(op)) },
+                    None => {},
+                }
+            }
+            if t.k == Tk.End or (depth == 0 and (is_clause(t) or t.k == Tk.Close)) { break }
             var operand: ?Ty = None
             var at = t.span
             if t.k == Tk.Open {
                 depth += 1
                 st.pos += 1
                 st = emit(st, "(")
-                left = None
                 cmp = None
+                cmp_at = None
                 arith = false
                 last = None
+                dangling = None
                 continue
             }
             if t.k == Tk.Close {
-                if depth == 0 { break }
                 depth -= 1
                 st.pos += 1
                 st = emit(st, ")")
                 operand = Some(UNTYPED)
-            } else if is_punct(t, "$") {
-                let r = parameter(st)
-                st = r.0
-                operand = Some(r.1)
-            } else if t.k == Tk.Int {
-                st = emit(st, t.text)
-                st.pos += 1
-                operand = Some(Ty { kind: Kind.Int, nullable: false, column: None, param: None })
-            } else if t.k == Tk.Real {
-                st = emit(st, t.text)
-                st.pos += 1
-                operand = Some(Ty { kind: Kind.Real, nullable: false, column: None, param: None })
-            } else if t.k == Tk.Str {
-                st = emit(st, sql_string(t))
-                st.pos += 1
-                operand = Some(Ty { kind: Kind.Text, nullable: false, column: None, param: None })
-            } else if is_word(t, "NULL") {
-                st = emit(st, "NULL")
-                st.pos += 1
-                operand = Some(Ty { kind: Kind.Null, nullable: true, column: None, param: None })
-            } else if is_word(t, "TRUE") or is_word(t, "FALSE") {
-                st = emit(st, t.up)
-                st.pos += 1
-                operand = Some(Ty { kind: Kind.Bool, nullable: false, column: None, param: None })
-            } else if is_word(t, "AND") or is_word(t, "OR") or is_word(t, "NOT") {
+            } else if is_word(t, "AND") or is_word(t, "OR") {
+                match dangling {
+                    Some(op) => { @compile_error_at(op.span, dangling_text(op)) },
+                    None => {},
+                }
                 st = emit(st, cat(" ", t.up, " "))
                 st.pos += 1
-                left = None
-                cmp = None
                 arith = false
                 last = None
+                dangling = Some(t)
+                continue
+            } else if is_word(t, "NOT") {
+                st.pos += 1
+                if last.is_some() {
+                    // `x NOT LIKE ..`, `x NOT IN (..)`, `x NOT BETWEEN .. AND ..`
+                    let n = st.toks[st.pos]
+                    if not (is_word(n, "LIKE") or is_word(n, "IN") or is_word(n, "BETWEEN")) {
+                        @compile_error_at(
+                            n.span,
+                            text.concat(
+                                "expected LIKE, IN or BETWEEN after `NOT`, found ",
+                                describe_tok(n),
+                            ),
+                        )
+                    }
+                    st = emit(st, " NOT")
+                } else {
+                    st = emit(st, " NOT ")
+                    dangling = Some(t)
+                }
                 continue
             } else if is_word(t, "IS") {
                 // `x IS [NOT] NULL`
+                if last.is_none() {
+                    @compile_error_at(t.span, "`IS` needs a value on its left")
+                }
                 st.pos += 1
                 st = emit(st, " IS ")
                 if is_word(st.toks[st.pos], "NOT") {
@@ -722,27 +741,50 @@ pub fn condition(comptime st0: St) St {
                 }
                 st.pos += 1
                 st = emit(st, "NULL")
-                last = Some(Ty { kind: Kind.Bool, nullable: false, column: None, param: None })
+                last = Some(scalar(Kind.Bool))
                 continue
+            } else if is_word(t, "IN") or is_word(t, "BETWEEN") {
+                if last.is_none() {
+                    @compile_error_at(t.span, cat("`", t.up, "` needs a value on its left"))
+                }
+                st = if is_word(t, "IN") {
+                    in_list(st, last ?? UNTYPED)
+                } else {
+                    between(st, last ?? UNTYPED)
+                }
+                last = Some(scalar(Kind.Bool))
+                continue
+            } else if is_word(t, "EXISTS") {
+                @compile_error_at(
+                    t.span,
+                    "EXISTS and subqueries are not supported yet\n  help: join the table instead, or run a second query",
+                )
             } else if is_word(t, "LIKE") or is_comparison(t) {
-                let op = comparison_sql(st, t)
-                st = op.0
+                if last.is_none() {
+                    @compile_error_at(t.span, cat("`", t.up, "` needs a value on its left"))
+                }
+                st = comparison_sql(st, t).0
+                cmp_left = last ?? UNTYPED
+                cmp = Some(t)
+                last = None
+                dangling = Some(t)
+                continue
+            } else if is_arith(t) {
+                if last.is_none() and mem.eql(t.text, "-") {
+                    // A sign: the operator and operand before it stay pending.
+                    st.pos += 1
+                    st = emit(st, "-")
+                    continue
+                }
                 if last.is_none() {
                     @compile_error_at(t.span, cat("`", t.text, "` needs a value on its left"))
                 }
-                left = last
-                cmp = Some(t)
-                last = None
-                continue
-            } else if is_arith(t) {
                 st.pos += 1
                 st = emit(st, cat(" ", t.text, " "))
-                if last.is_none() and not mem.eql(t.text, "-") {
-                    @compile_error_at(t.span, cat("`", t.text, "` needs a value on its left"))
-                }
-                left = last
+                arith_left = last ?? UNTYPED
                 arith = true
                 last = None
+                dangling = Some(t)
                 continue
             } else if t.k == Tk.Word and st.toks[st.pos + 1].k == Tk.Open {
                 if is_aggregate(t) {
@@ -761,42 +803,206 @@ pub fn condition(comptime st0: St) St {
                 let r = function_call(st)
                 st = r.0
                 operand = Some(r.1)
-            } else if t.k == Tk.Word {
-                let r = column_ref(st)
-                st = r.0
-                st = emit(st, column_sql(st, r.1))
-                operand = Some(column_ty(st, r.1))
             } else {
-                @compile_error_at(t.span, text.concat("unexpected ", describe_tok(t)))
+                let r = value(st)
+                st = r.0
+                operand = Some(r.1)
             }
-            // An operand was read: combine it with a pending operator.
+            // An operand was read: combine it with pending arithmetic.
+            dangling = None
             var ty = operand ?? UNTYPED
             if arith {
-                let l = left ?? ty
-                ty = Ty {
-                    kind: if l.kind == Kind.Real or ty.kind == Kind.Real {
-                        Kind.Real
-                    } else if l.kind == Kind.Any {
-                        ty.kind
-                    } else {
-                        l.kind
-                    },
-                    nullable: l.nullable or ty.nullable,
-                    column: None,
-                    param: None,
-                }
+                let r = arith_result(st, arith_left, ty)
+                st = r.0
+                ty = r.1
                 arith = false
             }
-            match cmp {
-                Some(op) => {
-                    st = compare(st, left ?? UNTYPED, ty, op, at)
-                    cmp = None
-                    last = Some(Ty { kind: Kind.Bool, nullable: false, column: None, param: None })
-                },
-                None => { last = Some(ty) },
-            }
+            if cmp.is_some() and cmp_at.is_none() { cmp_at = Some(at) }
+            last = Some(ty)
         }
         if depth != 0 { @compile_error_at(st.toks[st.pos].span, "a `(` is not closed") }
+        st
+    }
+}
+
+/// An operator that ends the right side of a comparison.
+fn ends_value(comptime t: Tok) bool {
+    comptime {
+        is_comparison(t) or
+            is_word(t, "AND") or
+            is_word(t, "OR") or
+            is_word(t, "NOT") or
+            is_word(t, "IS") or
+            is_word(t, "LIKE") or
+            is_word(t, "IN") or
+            is_word(t, "BETWEEN")
+    }
+}
+
+fn dangling_text(comptime op: Tok) []u8 {
+    comptime {
+        if is_word(op, "AND") or is_word(op, "OR") or is_word(op, "NOT") {
+            cat("`", op.up, "` needs a condition after it")
+        } else {
+            cat("`", op.up, "` needs a value on its right")
+        }
+    }
+}
+
+fn scalar(comptime k: Kind) Ty {
+    comptime { Ty { kind: k, nullable: false, column: None, param: None } }
+}
+
+/// A literal, a `$parameter` or a column: one value of a condition.
+fn value(comptime st0: St) (St, Ty) {
+    comptime {
+        var st = st0
+        let t = st.toks[st.pos]
+        if is_punct(t, "-") {
+            st.pos += 1
+            st = emit(st, "-")
+            return value(st)
+        }
+        if is_punct(t, "$") {
+            return parameter(st)
+        }
+        if t.k == Tk.Int or t.k == Tk.Real {
+            st = emit(st, number_sql(t))
+            st.pos += 1
+            return (st, scalar(if t.k == Tk.Int { Kind.Int } else { Kind.Real }))
+        }
+        if t.k == Tk.Str {
+            st = emit(st, sql_string(t))
+            st.pos += 1
+            return (st, scalar(Kind.Text))
+        }
+        if is_word(t, "NULL") {
+            st = emit(st, "NULL")
+            st.pos += 1
+            return (st, Ty { kind: Kind.Null, nullable: true, column: None, param: None })
+        }
+        if is_word(t, "TRUE") or is_word(t, "FALSE") {
+            st = emit(st, t.up)
+            st.pos += 1
+            return (st, scalar(Kind.Bool))
+        }
+        if t.k == Tk.Word {
+            let r = column_ref(st)
+            st = emit(r.0, column_sql(r.0, r.1))
+            return (st, column_ty(st, r.1))
+        }
+        @compile_error_at(t.span, text.concat("unexpected ", describe_tok(t)))
+    }
+}
+
+/// A number token as SQL: Charmi's `_` separators and type suffix (`5i64`,
+/// `1_000`, `2.5f64`) are dropped.
+fn number_sql(comptime t: Tok) []u8 {
+    comptime {
+        let s = t.text
+        let hex = s.len > 1 and s[0] == b'0' and (s[1] == b'x' or s[1] == b'X')
+        var out: []u8 = ""
+        var i: usize = 0
+        while i < s.len {
+            let b = s[i]
+            let suffix = not hex and (b == b'i' or b == b'u' or b == b'f')
+            if suffix { break }
+            if b != b'_' { out = cat(out, ascii_char(b), "") }
+            i += 1
+        }
+        out
+    }
+}
+
+/// `IN (a, b, ..)`: each value must compare with the left operand.
+fn in_list(comptime st0: St, comptime left: Ty) St {
+    comptime {
+        var st = st0
+        let in_tok = st.toks[st.pos]
+        st.pos += 1
+        let open = st.toks[st.pos]
+        if open.k != Tk.Open {
+            @compile_error_at(
+                open.span,
+                text.concat("expected `(` after IN, found ", describe_tok(open)),
+            )
+        }
+        if is_word(st.toks[st.pos + 1], "SELECT") {
+            @compile_error_at(
+                st.toks[st.pos + 1].span,
+                "subqueries are not supported yet\n  help: list the values: `IN ($a, $b)`",
+            )
+        }
+        st.pos += 1
+        st = emit(st, " IN (")
+        loop {
+            let at = st.toks[st.pos]
+            let r = value(st)
+            st = compare(r.0, left, r.1, in_tok, at.span)
+            let n = st.toks[st.pos]
+            st.pos += 1
+            if is_punct(n, ",") {
+                st = emit(st, ", ")
+            } else if n.k == Tk.Close {
+                st = emit(st, ")")
+                break
+            } else {
+                @compile_error_at(
+                    n.span,
+                    text.concat("expected `,` or `)` in the IN list, found ", describe_tok(n)),
+                )
+            }
+        }
+        st
+    }
+}
+
+/// `BETWEEN lo AND hi`: both bounds must compare with the left operand.
+fn between(comptime st0: St, comptime left: Ty) St {
+    comptime {
+        var st = st0
+        let tok = st.toks[st.pos]
+        st.pos += 1
+        st = emit(st, " BETWEEN ")
+        let lo_at = st.toks[st.pos]
+        let lo = value(st)
+        st = compare(lo.0, left, lo.1, tok, lo_at.span)
+        st = expect_word(st, "AND")
+        st = emit(st, " AND ")
+        let hi_at = st.toks[st.pos]
+        let hi = value(st)
+        compare(hi.0, left, hi.1, tok, hi_at.span)
+    }
+}
+
+/// `l op r` for `+ - * / % ||`: gives a parameter the other side's type, and
+/// the result's type.
+fn arith_result(comptime st0: St, comptime l: Ty, comptime r: Ty) (St, Ty) {
+    comptime {
+        let st = type_params(st0, l, r)
+        let kind = if l.kind == Kind.Real or r.kind == Kind.Real {
+            Kind.Real
+        } else if l.kind == Kind.Any {
+            r.kind
+        } else {
+            l.kind
+        }
+        (st, Ty { kind: kind, nullable: l.nullable or r.nullable, column: None, param: None })
+    }
+}
+
+/// An untyped parameter on one side takes the other side's type.
+fn type_params(comptime st0: St, comptime l: Ty, comptime r: Ty) St {
+    comptime {
+        var st = st0
+        match l.param {
+            Some(p) => { if st.params[p].ty.kind == Kind.Any { st.params[p].ty = param_type(r) } },
+            None => {},
+        }
+        match r.param {
+            Some(p) => { if st.params[p].ty.kind == Kind.Any { st.params[p].ty = param_type(l) } },
+            None => {},
+        }
         st
     }
 }
@@ -868,14 +1074,7 @@ fn compare(
                 "a comparison with NULL is never true\n  help: write `IS NULL` or `IS NOT NULL`",
             )
         }
-        match l.param {
-            Some(p) => { if st.params[p].ty.kind == Kind.Any { st.params[p].ty = param_type(r) } },
-            None => {},
-        }
-        match r.param {
-            Some(p) => { if st.params[p].ty.kind == Kind.Any { st.params[p].ty = param_type(l) } },
-            None => {},
-        }
+        st = type_params(st, l, r)
         let lk = if l.param.is_some() { r.kind } else { l.kind }
         let rk = if r.param.is_some() { l.kind } else { r.kind }
         if is_word(op, "LIKE") and
@@ -1037,7 +1236,7 @@ fn function_call(comptime st0: St) (St, Ty) {
                 let k = if is_word(name, "AVG") { Kind.Real } else { col.kind }
                 ty = Ty { kind: k, nullable: true, column: None, param: None }
             } else if is_word(name, "MIN") or is_word(name, "MAX") {
-                ty = Ty { kind: col.kind, nullable: true, column: None, param: None }
+                ty = Ty { kind: col.kind, nullable: true, column: col.column, param: None }
             } else if is_word(name, "LOWER") or is_word(name, "UPPER") {
                 ty = Ty { kind: Kind.Text, nullable: col.nullable, column: None, param: None }
             } else if is_word(name, "LENGTH") {
@@ -1152,12 +1351,10 @@ fn select_item(comptime st0: St) St {
             let r = function_call(st)
             st = r.0
             ty = r.1
-            name = if is_punct(arg, "*") { "count" } else { cat(lower(t.up), "_", arg.text) }
-            if not aggregate {
-                match column_at(st0, st0.pos + 2) {
-                    Some(c) => { st = note_plain(st, c, arg.span) },
-                    None => {},
-                }
+            name = call_name(st0)
+            // `function_call` left `ref_from` at its argument's FROM entry.
+            if not aggregate and not is_punct(arg, "*") {
+                st = note_plain(st, call_column(st0) ?? 0, arg.span)
             }
         } else if t.k == Tk.Word {
             let r = column_ref(st)
@@ -1189,17 +1386,21 @@ fn select_item(comptime st0: St) St {
     }
 }
 
-/// The column the word at `pos` names, when it names one (no error).
-fn column_at(comptime st: St, comptime pos: usize) ?usize {
+/// The column the argument of the function call at `st.pos` names, when it
+/// names one (no error: the caller reports a bad column).
+fn call_column(comptime st: St) ?usize {
     comptime {
-        let t = st.toks[pos]
+        let arg = st.toks[st.pos + 2]
+        let qualified = is_punct(st.toks[st.pos + 3], ".")
+        let name = if qualified { st.toks[st.pos + 4].text } else { arg.text }
         var found: ?usize = None
         var f: usize = 0
-        while f < st.nfrom and t.k == Tk.Word {
+        while f < st.nfrom and arg.k == Tk.Word {
             let tb = st.schema.tables[st.from[f].table]
             var c = tb.first
             while c < tb.first + tb.count {
-                if mem.eql(st.schema.columns[c].name, t.text) and found.is_none() {
+                let here = not qualified or same_name(st.from[f].alias, arg.text)
+                if here and same_name(st.schema.columns[c].name, name) and found.is_none() {
                     found = Some(c)
                 }
                 c += 1
@@ -1208,6 +1409,36 @@ fn column_at(comptime st: St, comptime pos: usize) ?usize {
         }
         found
     }
+}
+
+/// The result name of the call at `st.pos`: `max_age` for `MAX(u.age)`, `count`
+/// for `COUNT(*)`; `max_u_age` when another result already has `max_age`
+/// (`COUNT(a.id)` and `COUNT(b.id)` of a self-join).
+fn call_name(comptime st: St) []u8 {
+    comptime {
+        let f = st.toks[st.pos]
+        let arg = st.toks[st.pos + 2]
+        var name: []u8 = "count"
+        if not is_punct(arg, "*") {
+            let col = st.schema.columns[call_column(st) ?? 0].name
+            name = cat(lower(f.up), "_", col)
+            var taken = false
+            var i: usize = 0
+            while i < st.nout {
+                if mem.eql(st.out[i].name, name) { taken = true }
+                i += 1
+            }
+            if taken and is_punct(st.toks[st.pos + 3], ".") {
+                name = cat(lower(f.up), "_", cat(lower(arg.text), "_", col))
+            }
+        }
+        name
+    }
+}
+
+/// SQL names are case-insensitive: `Users.Name` is `users.name`.
+fn same_name(comptime a: []u8, comptime b: []u8) bool {
+    comptime { mem.eql(lower(a), lower(b)) }
 }
 
 fn lower(comptime s: []u8) []u8 {
@@ -1283,11 +1514,21 @@ fn add_out(
     }
 }
 
+/// A column as one FROM entry reads it (`st.ref_from`): two entries of one
+/// table (a self-join) are told apart in GROUP BY checks.
+fn column_key(comptime st: St, comptime c: usize) usize {
+    comptime { st.ref_from * st.schema.ncolumns + c }
+}
+
+fn key_column(comptime st: St, comptime key: usize) usize {
+    comptime { key % st.schema.ncolumns }
+}
+
 fn note_plain(comptime st0: St, comptime c: usize, comptime at: Span) St {
     comptime {
         var st = st0
         if st.nplain < MAX_OUT {
-            st.plain[st.nplain] = c
+            st.plain[st.nplain] = column_key(st, c)
             st.plain_at[st.nplain] = at
             st.nplain += 1
         }
@@ -1307,7 +1548,7 @@ pub fn group_by(comptime st0: St) St {
             st = r.0
             st = emit(st, column_sql(st, r.1))
             if st.ngrouped < MAX_OUT {
-                st.grouped[st.ngrouped] = r.1
+                st.grouped[st.ngrouped] = column_key(st, r.1)
                 st.ngrouped += 1
             }
             if not is_punct(st.toks[st.pos], ",") { break }
@@ -1330,7 +1571,7 @@ pub fn check_grouping(comptime st: St) void {
                 g += 1
             }
             if not ok {
-                let name = st.schema.columns[st.plain[i]].name
+                let name = st.schema.columns[key_column(st, st.plain[i])].name
                 @compile_error_at(
                     st.plain_at[i],
                     cat(
@@ -1359,8 +1600,9 @@ pub fn order_by(comptime st0: St) St {
             let t = st.toks[st.pos]
             var named = false
             var i: usize = 0
-            while i < st.nout {
-                if mem.eql(st.out[i].name, t.text) and st.out[i].aggregate { named = true }
+            // A result name (an alias or an aggregate's) orders by that result.
+            while i < st.nout and not is_punct(st.toks[st.pos + 1], ".") {
+                if mem.eql(st.out[i].name, t.text) { named = true }
                 i += 1
             }
             if named {
@@ -1392,7 +1634,7 @@ pub fn count_clause(comptime st0: St, comptime word: []u8) St {
         let t = st.toks[st.pos]
         if t.k == Tk.Int {
             st.pos += 1
-            st = emit(st, t.text)
+            st = emit(st, number_sql(t))
         } else if is_punct(t, "$") {
             let r = parameter(st)
             st = r.0
