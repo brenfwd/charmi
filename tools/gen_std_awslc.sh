@@ -23,5 +23,6 @@ done > "$tmp/awslc_all.h"
     --clang-arg "-I$src" --target x86_64-unknown-linux-gnu \
     --allow '.*/include/openssl/.*\.h' --link crypto --pub
 cat tools/awslc_doc.txt "$tmp/raw.charmi" > "$out"
+uv run python tools/awslc_noescape.py "$out"
 "$charmc" fmt "$out"
 rm -rf "$tmp"
