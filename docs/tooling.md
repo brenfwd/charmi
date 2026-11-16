@@ -49,9 +49,9 @@ The matchers (`on:`); a path is written in full, a type in full or by its last s
 
 | Matcher | Matches |
 |---|---|
-| `.Call("std.heap.page")` | a call of that function (`heap.page()` after `import std.heap`; not when a parameter or local named `heap` hides the import) |
+| `.Call("std.heap.page")` | a call of that function (`heap.page()` after `import std.heap`; not when a parameter or local named `heap` hides the import); under `charmc check`, sema's callee: a method too (`.Call("util.Thing.go")` matches `t.go()`) |
 | `.Method("unwrap")` | a method call by name on any receiver (not a module function) |
-| `.MethodOn("Option", "unwrap")` | a method call whose receiver the file declares of that type: a parameter or `let`/`var` with a type (`x: ?i32`, `l: List(u8)`), `let x = Some(..)` / `P { .. }`, `self.field` of the enclosing struct; a receiver whose type the file does not declare is not matched |
+| `.MethodOn("Option", "unwrap")` | a method call on a receiver of that type: under `charmc check` any receiver (sema's type); in `charmc fmt` one the file declares of that type: a parameter or `let`/`var` with a type (`x: ?i32`, `l: List(u8)`), `let x = Some(..)` / `P { .. }`, `self.field` of the enclosing struct |
 | `.Literal(.Str)` | a literal of the kind (`.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`) |
 | `.Import("std.process")` | an import of the module or of something in it |
 | `.StructLit("Point")` | a struct literal of the type |
@@ -76,7 +76,8 @@ source.  A `const`, a helper function or `++` is not followed (each is an error 
 text.  A plugin is ordinary Charmi that imports `std.syntax.Rule`: `charmc check tools/fmt/rules.charmi`
 type-checks it, and the editor completes `Rule` and its fields.
 
-Matching works on one file at a time, without running the type checker: `.Call` sees through the file's imports
+`charmc fmt` matches one file at a time, without running the type checker (`charmc check` adds sema's types,
+below): `.Call` sees through the file's imports
 (`import std.heap as h` then `h.page()`, or `import std.heap.page` then `page()`) and its local bindings (a
 parameter `heap` makes `heap.page()` a method call), and a name that is not imported matches only when written in
 full.  `.Method` does not know types: it skips calls on an imported module but matches any receiver; use
@@ -162,6 +163,28 @@ overlap (`f(f(1))`), the outer one is applied and the inner one is reported "run
 `charmi.toml:7: error: ...`, and a misspelt rule name gets a "did you mean".  `[fmt.rules]` also takes clippy's
 `"warn"` (`"lint"`) and `"deny"` (`"forbid"`).  While writing a plugin, `charmc fmt --rule FILE --check` shows its
 findings alone, without the formatter's diffs.
+
+### In `charmc check`
+
+`charmc check` runs the package's `.Lint` and `.Forbid` rules too, once the code checks without errors, with the
+type checker's answers: `.MethodOn("Option", "is_some")` matches `util.maybe().is_some()` and `t.v.is_some()`
+where `t` is a struct of another module, `.MatchOn` reads the scrutinee's type, and `.Call` compares the function
+sema resolved (an import, an alias or a method call: `.Call("util.Thing.go")` matches `t.go()`).  A type is named
+as sema names it, in full (`util.Thing`) or by its last segment; `?T` is `Option`.  Findings are diagnostics:
+
+```
+warning[W009]: is_some on an option
+ --> src/main.charmi:4:26
+  |
+4 |     let a = util.maybe().is_some()
+  |                          ^^^^^^^^^
+  = note: fmt plugin rule `opt-some`; `// fmt-allow: opt-some` silences it here, `[fmt.rules] opt-some = "allow"` everywhere
+```
+
+a `.Lint` is warning W009, a `.Forbid` error D030 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
+fmt`.  `.Rewrite` rules are left to `charmc fmt`.  Every file of the package is checked (not the standard library
+or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
+slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
 
 ### Plugins from dependencies
 
