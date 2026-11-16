@@ -163,6 +163,166 @@ pub const Outcome = struct {
     pub rewrote: bool,
 }
 
+/// What sema knows about one file, for type-aware matching (unit 3,
+/// decision fmt-plugins): the type of each expression and the function each
+/// call calls, by the expression's span.  `fmt.lint.collect` fills it from
+/// an analysis (`charmc check`, the language server); `charmc fmt` matches
+/// without it, from the types the file declares.
+pub const Facts = linear struct {
+    facts: List(Fact),
+    names: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Facts {
+        Facts { facts: List(Fact).init(alloc), names: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Facts { facts, names } = self
+        facts.deinit()
+        names.deinit()
+    }
+
+    /// Expression `start..end` has the type named `name` in full (`std.option.Option`).
+    pub fn add_type(self: &mut Self, start: u32, end: u32, name: []u8) Abort!void {
+        self.push(start, end, false, name)
+    }
+
+    /// Call `start..end` calls the function named `name` in full
+    /// (`std.heap.page`; a method: `std.option.Option.unwrap`).
+    pub fn add_callee(self: &mut Self, start: u32, end: u32, name: []u8) Abort!void {
+        self.push(start, end, true, name)
+    }
+
+    /// Sorts the facts by span: once, after the last `add_*`, before matching.
+    pub fn seal(self: &mut Self) Abort!void { Ok(self.facts.sort_by(fact_before)?) }
+
+    pub fn len(self: &Self) usize { self.facts.len() }
+
+    fn push(self: &mut Self, start: u32, end: u32, callee: bool, name: []u8) Abort!void {
+        let at = u32.try_from(self.names.len()) ?? return Err(Abort.Internal)
+        self.names.extend_from_slice(name)?
+        let n = Str { start: at, len: u32.try_from(name.len) ?? return Err(Abort.Internal) }
+        self.facts.push(Fact { start: start, end: end, callee: callee, name: n })?
+        Ok()
+    }
+
+    fn name(self: &Self, s: Str) []u8 {
+        self.names.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+    }
+
+    // The index of the first fact whose span is not before `start..end` (sealed facts).
+    fn first(self: &Self, start: u32, end: u32) usize {
+        var lo: usize = 0
+        var hi = self.facts.len()
+        while lo < hi {
+            let mid = lo +% (hi -% lo) / 2
+            let f = self.facts.get(mid) ?? return hi
+            if f.start < start or (f.start == start and f.end < end) {
+                lo = mid +% 1
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+}
+
+/// One fact of `Facts`: a type (`callee` false) or a called function.
+const Fact = struct { start: u32, end: u32, callee: bool, name: Str }
+
+fn fact_before(x: &Fact, y: &Fact) bool {
+    if x.start != y.start { return x.start < y.start }
+    x.end < y.end
+}
+
+/// How `fact_fits` compares a fact's name with the matcher's.
+const Fit = enum {
+    /// The callee's full path is the matcher's (`.Call`).
+    Callee,
+    /// The type is the matcher's (`type_is`: `Option` fits `std.option.Option`).
+    Type,
+    /// The callee is a method of the matcher's type (`.MethodOn`).
+    Owner,
+}
+
+// What `facts` say of span `start..end`: None when nothing of the kind
+// `fit` asks about, else whether one of the names there fits `want`.
+fn fact_fits(facts: &Facts, start: u32, end: u32, want: []u8, fit: Fit) ?bool {
+    let callee = fit != Fit.Type
+    var said = false
+    var i = facts.first(start, end)
+    while facts.facts.get(i) is Some(f) and f.start == start and f.end == end {
+        i = i +% 1
+        if f.callee != callee { continue }
+        said = true
+        let name = facts.name(f.name)
+        let fits = match fit {
+            Fit.Callee => name == want,
+            Fit.Type => type_is(name, want),
+            Fit.Owner => type_is(owner_of(name), want),
+        }
+        if fits { return Some(true) }
+    }
+    if said { Some(false) } else { None }
+}
+
+// The type a method's full path names (`std.option.Option` of
+// `std.option.Option.unwrap`; "" for a function of no type).
+fn owner_of(path: []u8) []u8 {
+    var i = path.len
+    while i > 0 and path[i -% 1] != DOT { i = i -% 1 }
+    if i == 0 { return "" }
+    path.slice(0, i -% 1) ?? ""
+}
+
+/// One finding of `findings`: rule `rule` (an index of `Set.rules`) matched
+/// the bytes `start..end` of the file.
+pub const Found = struct {
+    pub rule: u32,
+    /// The rule's level, `[fmt.rules]` applied (never `Allow`).
+    pub level: Level,
+    pub start: u32,
+    pub end: u32,
+    /// Where it is reported: a method call's name, else `start`; its line and
+    /// column from 1 (bytes).
+    pub at: u32,
+    pub line: u32,
+    pub col: u32,
+    /// A `Rewrite` whose template filled in: `Findings.rewrite_of` is its
+    /// replacement of `start..end`.  False for a `Rewrite` whose template uses
+    /// `$recv` or an argument this match lacks.
+    pub rewritten: bool,
+    replacement: Str,
+}
+
+/// The findings of one file (`findings`).
+pub const Findings = linear struct {
+    pub items: List(Found),
+    texts: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Findings {
+        Findings { items: List(Found).init(alloc), texts: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Findings { items, texts } = self
+        items.deinit()
+        texts.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.items.clear()
+        self.texts.clear()
+    }
+
+    /// The replacement text of a `rewritten` finding ("" otherwise).
+    pub fn rewrite_of(self: &Self, f: &Found) []u8 {
+        if not f.rewritten { return "" }
+        let s = f.replacement
+        self.texts.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+    }
+}
+
 // Bytes the scanners below look for.
 const TAB: u8 = 9
 const NEWLINE: u8 = 10
@@ -1968,7 +2128,13 @@ fn type_is(full: []u8, want: []u8) bool {
     (full.slice(i, full.len) ?? "") == want
 }
 
-fn has_type(t: &Tree, imps: []u8, e: NodeId, want: []u8) Abort!bool {
+// Whether expression `e` has type `want`: sema's type when `facts` know it,
+// else the type the file declares for it.
+fn has_type(t: &Tree, imps: []u8, facts: ?&Facts, e: NodeId, want: []u8) Abort!bool {
+    if facts is Some(f) {
+        let sp = span_of(&t.a, e)
+        if fact_fits(f, sp.start, sp.end, want, Fit.Type) is Some(yes) { return Ok(yes) }
+    }
     var ty = List(u8).init(t.lines.alloc)
     defer ty.deinit()
     Ok(declared_type(t, imps, e, 0, &mut ty)? and type_is(ty.as_slice(), want))
@@ -2163,9 +2329,9 @@ fn pattern_type(t: &Tree, imps: []u8, pat: NodeId, out: &mut List(u8)) Abort!boo
     }
 }
 
-fn match_on(t: &Tree, imps: []u8, m: &ast.Match, want: []u8) Abort!bool {
+fn match_on(t: &Tree, imps: []u8, facts: ?&Facts, m: &ast.Match, want: []u8) Abort!bool {
     if m.origin != 0 { return Ok(false) }
-    if has_type(t, imps, m.scrutinee, want)? { return Ok(true) }
+    if has_type(t, imps, facts, m.scrutinee, want)? { return Ok(true) }
     var ty = List(u8).init(t.lines.alloc)
     defer ty.deinit()
     for arm in t.a.list(m.arms) {
@@ -2220,7 +2386,7 @@ fn loop_is(a: &Ast, f: &ast.For, shape: []u8) bool {
 
 // Whether matcher `mi` of `set` matches node `id`.
 @recursive(max_depth = 64)
-fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
+fn matches(t: &Tree, imps: []u8, facts: ?&Facts, set: &Set, mi: u32, id: NodeId) Abort!bool {
     let m = set.matchers.get(mi as usize) ?? return Err(Abort.Internal)
     let what = set.text(m.what)
     let a = &t.a
@@ -2229,7 +2395,7 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
         On.All => {
             var k: u32 = 0
             while k < m.count {
-                if not matches(t, imps, set, set.operand(m, k), id)? { return Ok(false) }
+                if not matches(t, imps, facts, set, set.operand(m, k), id)? { return Ok(false) }
                 k = k +% 1
             }
             return Ok(true)
@@ -2237,12 +2403,12 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
         On.Any => {
             var k: u32 = 0
             while k < m.count {
-                if matches(t, imps, set, set.operand(m, k), id)? { return Ok(true) }
+                if matches(t, imps, facts, set, set.operand(m, k), id)? { return Ok(true) }
                 k = k +% 1
             }
             return Ok(false)
         },
-        On.Not => return Ok(not matches(t, imps, set, set.operand(m, 0), id)?),
+        On.Not => return Ok(not matches(t, imps, facts, set, set.operand(m, 0), id)?),
         On.Inside => {
             let inner = set.operand(m, 0)
             var up = parent(t, id)
@@ -2250,7 +2416,7 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
                 up = parent(t, j)
                 let o = a.get(j) ?? continue
                 if o.span.start == n.span.start and o.span.end == n.span.end { continue }
-                if matches(t, imps, set, inner, j)? { return Ok(true) }
+                if matches(t, imps, facts, set, inner, j)? { return Ok(true) }
             }
             return Ok(false)
         },
@@ -2260,6 +2426,12 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
     match n.kind {
         Kind.Call(c) => {
             if m.on == On.Call {
+                // sema's callee when the facts know it: an import, an alias
+                // or a re-export is seen through.
+                if facts is Some(f) and
+                    fact_fits(f, n.span.start, n.span.end, what, Fit.Callee) is Some(yes) {
+                    return Ok(yes)
+                }
                 var p = List(u8).init(t.lines.alloc)
                 defer p.deinit()
                 if not path_of(a, c.callee, &mut p)? { return Ok(false) }
@@ -2273,7 +2445,13 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
             if m.on != On.Method and m.on != On.MethodOn { return Ok(false) }
             let (name, recv) = method_of(t, imps, &c)? ?? return Ok(false)
             if m.on == On.Method { return Ok(a.name(name) == what) }
-            Ok(a.name(name) == set.text(m.method) and has_type(t, imps, recv, what)?)
+            if a.name(name) != set.text(m.method) { return Ok(false) }
+            // A method of the type (whatever the receiver), else a receiver of the type.
+            if facts is Some(f) and
+                fact_fits(f, n.span.start, n.span.end, what, Fit.Owner) is Some(true) {
+                return Ok(true)
+            }
+            has_type(t, imps, facts, recv, what)
         },
         Kind.ImportDecl(d) => {
             if m.on != On.Import { return Ok(false) }
@@ -2293,7 +2471,7 @@ fn matches(t: &Tree, imps: []u8, set: &Set, mi: u32, id: NodeId) Abort!bool {
             if m.on != On.Field or a.name(f.name) != what { return Ok(false) }
             Ok(not is_module_path(t, imps, id)? and not is_callee(t, id))
         },
-        Kind.Match(x) => Ok(m.on == On.MatchOn and match_on(t, imps, &x, what)?),
+        Kind.Match(x) => Ok(m.on == On.MatchOn and match_on(t, imps, facts, &x, what)?),
         Kind.For(f) => Ok(m.on == On.For and loop_is(a, &f, what)),
         Kind.FnDecl(f) => Ok(
             (m.on == On.Fn and a.name(f.name) == what) or
@@ -2711,6 +2889,101 @@ fn report(
     notes.close(start)
 }
 
+// Most files have no suppression comment: they skip the search for one.
+fn has_allow(text: []u8) bool { index_of(text, 0, ALLOW).is_some() }
+
+// The matches of `set`'s rules in parsed file `t` (`text`), sorted by
+// position (`before`); a node the parser made twice is found twice (`same`).
+fn find_in(
+    t: &Tree,
+    imps: []u8,
+    facts: ?&Facts,
+    set: &Set,
+    text: []u8,
+    found: &mut List(Finding),
+) Abort!void {
+    let any_allow = has_allow(text)
+    var i: u32 = 0
+    while i < t.a.len() {
+        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i = i +% 1
+        let sp = t.a.span(id) ?? continue
+        var k: u32 = 0
+        for r in set.rules.iter() {
+            let rk = k
+            k = k +% 1
+            if r.level == Level.Allow or
+                not args_fit(&t.a, r, id) or
+                not matches(t, imps, facts, set, r.m, id)? {
+                continue
+            }
+            if r.skip_tests and in_test(t, sp.start) { continue }
+            let at = report_at(&t.a, set, r, id, sp.start)?
+            if any_allow and suppressed(t, text, set.text(r.name), at, id) { continue }
+            found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end, at: at })?
+        }
+    }
+    Ok(found.sort_by(before)?)
+}
+
+/// The findings of `set`'s rules in file `path` (`text`) into `out`, for
+/// `charmc check` and the language server: in position order, without the
+/// rules `[fmt.rules]` turns off and the matches `// fmt-allow:` silences,
+/// each `Rewrite` with its replacement (nothing is printed or rewritten).
+/// With `facts` (`fmt.lint.collect`) `.Call`, `.MethodOn` and `.MatchOn` use
+/// sema's types and callees; without, the types the file declares.  False
+/// when the file does not parse (nothing found).
+pub fn findings(
+    alloc: mem.Allocator,
+    set: &Set,
+    path: []u8,
+    text: []u8,
+    facts: ?&Facts,
+    out: &mut Findings,
+) Abort!bool {
+    var t = parse(alloc, path, text)?
+    defer t.deinit()
+    if t.module.is_none() { return Ok(false) }
+    if set.rules.len() == 0 { return Ok(true) }
+    var imps = List(u8).init(alloc)
+    defer imps.deinit()
+    imports_of(&t, &mut imps)?
+    var found = List(Finding).init(alloc)
+    defer found.deinit()
+    find_in(&t, imps.as_slice(), facts, set, text, &mut found)?
+    var rep = List(u8).init(alloc)
+    defer rep.deinit()
+    var prev: ?Finding = None
+    for f in found.iter() {
+        if prev is Some(p) and same(&p, f) { continue }
+        prev = Some(*f)
+        let r = set.rules.get(f.rule as usize) ?? continue
+        var x = Found {
+            rule: f.rule,
+            level: r.level,
+            start: f.start,
+            end: f.end,
+            at: f.at,
+            line: t.line(f.at),
+            col: t.col(f.at),
+            rewritten: false,
+            replacement: Str { start: 0, len: 0 },
+        }
+        rep.clear()
+        if r.level == Level.Rewrite and
+            render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)?.is_none() {
+            x.rewritten = true
+            x.replacement = Str {
+                start: u32.try_from(out.texts.len()) ?? return Err(Abort.Internal),
+                len: u32.try_from(rep.len()) ?? return Err(Abort.Internal),
+            }
+            out.texts.extend_from_slice(rep.as_slice())?
+        }
+        out.items.push(x)?
+    }
+    Ok(true)
+}
+
 /// Runs `set`'s rules over `text` (the file `path`): the findings into
 /// `messages`, the rewritten text (when `rewrote`) into `out`.  A file that
 /// does not parse has no findings (the formatter reports it).
@@ -2730,33 +3003,11 @@ pub fn run(
     var imps = List(u8).init(alloc)
     defer imps.deinit()
     imports_of(&t, &mut imps)?
-    // Most files have no suppression comment: skip the search for them.
-    let any_allow = index_of(text, 0, ALLOW).is_some()
     var found = List(Finding).init(alloc)
     defer found.deinit()
+    find_in(&t, imps.as_slice(), None, set, text, &mut found)?
     var notes = Notes.init(alloc)
     defer notes.deinit()
-    var i: u32 = 0
-    while i < t.a.len() {
-        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
-        i = i +% 1
-        let sp = t.a.span(id) ?? continue
-        var k: u32 = 0
-        for r in set.rules.iter() {
-            let rk = k
-            k = k +% 1
-            if r.level == Level.Allow or
-                not args_fit(&t.a, r, id) or
-                not matches(&t, imps.as_slice(), set, r.m, id)? {
-                continue
-            }
-            if r.skip_tests and in_test(&t, sp.start) { continue }
-            let at = report_at(&t.a, set, r, id, sp.start)?
-            if any_allow and suppressed(&t, text, set.text(r.name), at, id) { continue }
-            found.push(Finding { rule: rk, node: id, start: sp.start, end: sp.end, at: at })?
-        }
-    }
-    found.sort_by(before)?
     var last: u32 = 0
     var rep = List(u8).init(alloc)
     defer rep.deinit()
@@ -2819,7 +3070,7 @@ pub fn run(
             add(&mut applied, "`")?
         }
     }
-    if any_allow and not set.only { unknown_allows(set, &t, text, path, &mut notes)? }
+    if has_allow(text) and not set.only { unknown_allows(set, &t, text, path, &mut notes)? }
     notes.flush(messages)?
     if res.rewrote {
         add(out, text.slice(last as usize, text.len) ?? "")?
@@ -2886,4 +3137,48 @@ test "a template fills in arguments and the receiver" {
             "import std.io\n\nfn f(o: Out) void {\n    o.println(1)\n    io.println(o)\n}\n",
     )?
     testing.expect(msgs.as_slice() == "a.charmi:4:5: note[println]: m\n  rewrite: o.println(1)\n")?
+}
+
+test "findings use sema's facts where they speak, the declared types elsewhere" {
+    let alloc = heap.page()
+    var set = Set.init(alloc)
+    defer set.deinit()
+    let on = Matcher {
+        on: On.MethodOn,
+        what: set.keep("Option")?,
+        method: set.keep("is_some")?,
+        first: 0,
+        count: 0
+    }
+    let r = Rule {
+        name: set.keep("opt")?,
+        m: set.add_matcher(on, &[])?,
+        level: Level.Lint,
+        message: set.keep("m")?,
+        help: NO_TEXT,
+        rewrite: NO_TEXT,
+        args: None,
+        skip_tests: false,
+    }
+    set.rules.push(r)?
+    // `make()`'s type is not written: only a fact says it; `x` is declared.
+    let src = "fn f(x: ?i32) void {\n    let a = make().is_some()\n    let b = x.is_some()\n}\n"
+    var none = Findings.init(alloc)
+    defer none.deinit()
+    testing.expect(findings(alloc, &set, "a.charmi", src, None, &mut none)?)?
+    testing.expect(none.items.len() == 1)?
+    var facts = Facts.init(alloc)
+    defer facts.deinit()
+    let call = index_of(src, 0, "make()") ?? 0
+    let start = u32.try_from(call) ?? 0
+    facts.add_type(start, start +% 6, "Option")?
+    facts.seal()?
+    var fs = Findings.init(alloc)
+    defer fs.deinit()
+    testing.expect(findings(alloc, &set, "a.charmi", src, Some(&facts), &mut fs)?)?
+    testing.expect(fs.items.len() == 2)?
+    let first = fs.items.get(0) ?? return testing.fail("no finding")
+    testing.expect(
+        first.line == 2 and first.col == 20 and first.level == Level.Lint and not first.rewritten,
+    )?
 }
