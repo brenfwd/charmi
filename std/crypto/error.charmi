@@ -1,0 +1,142 @@
+// std.crypto.error: `CryptoError` and the aws-lc error queue mapping (plan
+// awslc-safe 1.1, slice C1).
+//
+// Rule: every wrapper that sees a 0/NULL return calls `take(fallback)` once,
+// on the same thread (the queue is thread-local), so the queue never leaks into
+// the next call.  AEAD open and verify never consult the queue: they return
+// `BadTag` / `BadSignature` directly and call `clear()`.
+
+import std.awslc as c
+import std.testing
+
+/// An aws-lc error code split into its parts (`lib` and `reason`), with the
+/// packed value kept for `format`.
+pub const ErrCode = struct {
+    lib: u32,
+    reason: u32,
+    packed: u32,
+}
+
+/// What a std.crypto operation fails with.  `BadTag` and `BadSignature` carry
+/// no detail, by design.
+pub const CryptoError = enum {
+    /// AEAD open / MAC verify failed.
+    BadTag,
+    /// A signature did not verify.
+    BadSignature,
+    /// A malformed or wrong-type key, a point not on the curve, a small-order X25519 result.
+    BadKey,
+    /// A PEM / DER / PKCS#8 / base64 parse error.
+    BadEncoding,
+    /// A caller buffer or input has the wrong length.
+    InvalidLength,
+    /// A `Sealer` used its last counter.
+    NonceExhausted,
+    /// Runtime refusal (reachable only through dyn algorithms; static calls are compile errors).
+    NotFipsApproved,
+    /// `RAND_bytes` failed.
+    Rng,
+    /// Anything else, by aws-lc's code.
+    Backend(ErrCode),
+}
+
+// aws-lc library numbers (include/openssl/err.h: ERR_LIB_*).
+pub const ERR_LIB_EC: u32 = 15
+pub const ERR_LIB_RSA: u32 = 4
+pub const ERR_LIB_PEM: u32 = 9
+pub const ERR_LIB_CIPHER: u32 = 30
+pub const ERR_LIB_ASN1: u32 = 12
+
+// Reasons (check against the vendored headers when std.awslc lands).
+pub const CIPHER_R_BAD_DECRYPT: u32 = 101
+pub const EC_R_POINT_IS_NOT_ON_CURVE: u32 = 107
+pub const RSA_R_BAD_SIGNATURE: u32 = 112
+
+/// `ERR_GET_LIB`: aws-lc packs `lib << 24 | reason` (reason in the low 12 bits).
+pub fn lib_of(packed: u32) u32 { (packed >> 24) & 0xff }
+/// `ERR_GET_REASON`.
+pub fn reason_of(packed: u32) u32 { packed & 0xfff }
+
+const ANY: u32 = 0xffffffff
+
+const Row = struct {
+    lib: u32,
+    reason: u32,
+    error: CryptoError,
+}
+
+const MAP: [_]Row = [
+    Row { lib: ERR_LIB_CIPHER, reason: CIPHER_R_BAD_DECRYPT, error: CryptoError.BadTag },
+    Row { lib: ERR_LIB_PEM, reason: ANY, error: CryptoError.BadEncoding },
+    Row { lib: ERR_LIB_ASN1, reason: ANY, error: CryptoError.BadEncoding },
+    Row { lib: ERR_LIB_EC, reason: EC_R_POINT_IS_NOT_ON_CURVE, error: CryptoError.BadKey },
+    Row { lib: ERR_LIB_RSA, reason: RSA_R_BAD_SIGNATURE, error: CryptoError.BadSignature },
+]
+
+/// The error a queued aws-lc `packed` code means; `fallback` when the table
+/// has no row and `packed` is 0, else `Backend`.
+pub fn map(packed: u32, fallback: CryptoError) CryptoError {
+    if packed == 0 { return fallback }
+    let lib = lib_of(packed)
+    let reason = reason_of(packed)
+    for row in MAP {
+        if row.lib == lib and (row.reason == ANY or row.reason == reason) {
+            return row.error
+        }
+    }
+    CryptoError.Backend(ErrCode { lib: lib, reason: reason, packed: packed })
+}
+
+/// Reads the oldest queued error once, maps it (`fallback` when the queue was
+/// empty), then clears the queue.  Call it on the thread that made the failed call.
+pub fn take(fallback: CryptoError) CryptoError {
+    // SAFETY: both calls take no arguments and only touch this thread's error queue.
+    let packed = unsafe { c.ERR_get_error() }
+    unsafe { c.ERR_clear_error() }
+    map(packed, fallback)
+}
+
+/// Empties this thread's error queue (AEAD open / verify failures).
+pub fn clear() void {
+    // SAFETY: touches only this thread's error queue.
+    unsafe { c.ERR_clear_error() }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+fn is_BadTag(e: CryptoError) bool { match e { CryptoError.BadTag => true, _ => false } }
+fn is_BadEncoding(e: CryptoError) bool { match e { CryptoError.BadEncoding => true, _ => false } }
+fn is_BadKey(e: CryptoError) bool { match e { CryptoError.BadKey => true, _ => false } }
+fn is_BadSignature(e: CryptoError) bool { match e { CryptoError.BadSignature => true, _ => false } }
+fn is_Rng(e: CryptoError) bool { match e { CryptoError.Rng => true, _ => false } }
+
+fn pack(lib: u32, reason: u32) u32 { (lib << 24) | reason }
+
+test "map: the table rows, the fallback and Backend" {
+    let bad_tag = map(pack(ERR_LIB_CIPHER, CIPHER_R_BAD_DECRYPT), CryptoError.Rng)
+    testing.expect(is_BadTag(bad_tag))?
+    let pem = map(pack(ERR_LIB_PEM, 77), CryptoError.Rng)
+    testing.expect(is_BadEncoding(pem))?
+    let point = map(pack(ERR_LIB_EC, EC_R_POINT_IS_NOT_ON_CURVE), CryptoError.Rng)
+    testing.expect(is_BadKey(point))?
+    let sig = map(pack(ERR_LIB_RSA, RSA_R_BAD_SIGNATURE), CryptoError.Rng)
+    testing.expect(is_BadSignature(sig))?
+    let none = map(0, CryptoError.Rng)
+    testing.expect(is_Rng(none))?
+    let other = map(pack(ERR_LIB_RSA, 5), CryptoError.Rng)
+    let is_backend = match other {
+        CryptoError.Backend(e) => e.lib == ERR_LIB_RSA and e.reason == 5,
+        _ => false,
+    }
+    testing.expect(is_backend)?
+}
+
+test "take on an empty queue is the fallback, and clear is idempotent" {
+    // TODO(awslc-vendor): the local stub links OpenSSL 3, which has no
+    // ERR_put_error; once std.awslc lands, force a queued error
+    // (ERR_put_error(ERR_LIB_CIPHER, 0, CIPHER_R_BAD_DECRYPT, ..) -> BadTag, then
+    // an empty queue) and a PEM parse error -> BadEncoding.
+    clear()
+    clear()
+    testing.expect(is_Rng(take(CryptoError.Rng)))?
+}
