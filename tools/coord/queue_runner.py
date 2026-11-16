@@ -234,11 +234,17 @@ class Steps:
             log("REGEN " + ", ".join(steps))
         return ok, out
 
-    def spot(self, tests: list[str]) -> tuple[bool, str]:
-        """The tests the lanes named (`./x queue add --tests`)."""
-        if not tests:
+    def spot(self, runs: list[list[str]]) -> tuple[bool, str]:
+        """The tests the lanes named (`./x queue add --tests`), one `./x test` per run of spot_tests; red when any is
+        red (the others still run, so one look shows every failure)."""
+        if not runs:
             return True, "no tests named"
-        return self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *tests, timeout=3600)
+        results = [self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run, timeout=3600) for run in runs]
+        out = "\n".join(f"$ ./x test {' '.join(run)}\n{text}" for run, (_, text) in zip(runs, results))
+        ok = all(passed for passed, _ in results)
+        with open(os.path.join(self.log_dir, "train-spot-checks.out"), "w", encoding="utf-8") as f:
+            f.write(out + ("" if ok else "\nGATE FAILED spot checks\n"))
+        return ok, out
 
     def gate(self) -> tuple[bool, str]:
         """The full gate, the same one a lane's `./x gate full` runs."""
@@ -336,17 +342,21 @@ def matched_tests(worktree: str, entry: Entry) -> list[str]:
     return kept
 
 
-def spot_tests(worktree: str, train: list[Entry]) -> list[str]:
-    """The union of the train's --tests, in order, each `-k NAME` pair kept together."""
-    groups: list[str] = []
+def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
+    """The `./x test` runs for the train's --tests: one run of every lane's plain targets together (their union, in
+    order), and one run per lane that names `-k` filters, of that lane's own targets and filters.  One run for all
+    would apply every lane's filters to every lane's modules: a corpus `-k select` of one lane selected none of
+    another's unittest modules, "no test matched" (cde23fc03, 2026-11-16)."""
+    plain: list[str] = []
+    filtered: list[list[str]] = []
     for e in train:
-        words, i = matched_tests(worktree, e), 0
-        while i < len(words):
-            group = " ".join(words[i:i + 2]) if words[i] == "-k" else words[i]
-            i += 2 if words[i] == "-k" else 1
-            if group not in groups:
-                groups.append(group)
-    return " ".join(groups).split()
+        words = matched_tests(worktree, e)
+        if "-k" in words:
+            if words not in filtered:
+                filtered.append(words)
+        else:
+            plain += [w for w in words if w not in plain]
+    return ([plain] if plain else []) + filtered
 
 
 def push_integ(worktree: str, force: bool = False) -> bool:

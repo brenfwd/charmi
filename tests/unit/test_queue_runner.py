@@ -185,7 +185,10 @@ class TrainTest(unittest.TestCase):
             self.add(lane)
         self.assertEqual(self.run_queue(once=True), 0)
         self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "publish"])
-        self.assertEqual(self.steps.spot_tests, ["tests.unit.test_a", "tests.unit.test_b", "-k", "x"])
+        # a's plain target runs whole; each lane's -k filters apply only to its own targets (one run for all applied
+        # b's `-k x` to a's test_a too).
+        self.assertEqual(self.steps.spot_tests, [["tests.unit.test_a"], ["tests.unit.test_b", "-k", "x"],
+                                                 ["tests.unit.test_a", "-k", "x"]])
         self.assertTrue(all(f"{lane}.txt" in self.master_files() for lane in "abcde"))
         self.assertEqual(git(self.main, "rev-list", "--count", "--merges", "origin/master"), "5")
         self.assertEqual(git(self.main, "rev-parse", "origin/master"), git(self.main, "rev-parse", "origin/integ"))
@@ -352,6 +355,26 @@ class TrainTest(unittest.TestCase):
             lane, tests = "a", "-k typo real std.none tests.unit.test_a typo"
         self.assertEqual(qr.matched_tests(self.worktree, E()), ["real", "tests.unit.test_a"])
         self.assertIn(" NOTE a: --tests target(s) matching no test, not run: -k typo, std.none", self.events())
+
+
+class SpotRunsTest(unittest.TestCase):
+    """Steps.spot runs `./x test` once per run of spot_tests, all of them, and is red when any run is red."""
+
+    def test_every_run_runs_and_one_red_run_makes_the_stage_red(self):
+        with tempfile.TemporaryDirectory() as top:
+            seen = os.path.join(top, "seen")
+            with open(os.path.join(top, "x"), "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\necho "$*" >> {seen}\ncase "$*" in *bad*) echo FAIL: bad; exit 1;; esac\n')
+            os.chmod(os.path.join(top, "x"), 0o755)
+            with mock.patch.dict(os.environ, {"HOME": top}):
+                steps = qr.Steps(top)
+                ok, out = steps.spot([["test", "tests.unit.test_bad"], ["test", "tests.unit.test_ok", "-k", "y"]])
+                self.assertTrue(steps.spot([["tests.unit.test_ok"]])[0])
+            with open(seen, encoding="utf-8") as f:
+                self.assertEqual(f.read().splitlines(), ["test test tests.unit.test_bad",
+                                                         "test test tests.unit.test_ok -k y", "test tests.unit.test_ok"])
+        self.assertFalse(ok)
+        self.assertIn("$ ./x test test tests.unit.test_ok -k y", out)
 
 
 class PublishTest(unittest.TestCase):
