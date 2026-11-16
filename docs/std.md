@@ -914,11 +914,8 @@ read; `password.needs_rehash(stored)` finds records below the current cost.  `ha
 // family: sign (slices X, E, R)
 
 // family: keys (slice P)
-pub import std.crypto.keys
-pub import std.crypto.pem
 
 // family: x509 (slice P)
-pub import std.crypto.x509
 
 // family: tls (slices T1, T2)
 
@@ -975,32 +972,6 @@ g.deinit()
   `Aes128Cfb8.encryptor_for(&key, &iv)` / `decryptor_for` take one.  A
   move is a bitwise copy, so the storage a `Secret` moved out of keeps its
   bytes until reused.
-* **Keys, PEM and X.509** (`std.crypto.keys`, `pem`, `x509`; awslc-safe slice P) read and
-  verify what a config file holds, over aws-lc.  `PrivateKey` / `PublicKey` are linear
-  refcounted handles of any kind (RSA, P-256, P-384, Ed25519, X25519: `kind()`), loaded
-  with `from_pem` (PKCS#8, `RSA` / `EC PRIVATE KEY`), `from_pem_encrypted(text, password)`,
-  `from_der` or `PublicKey.from_spki_pem`; `clone()` is a cheap `up_ref`, and a private key
-  is never printed (`fmt` is a compile error) and is wiped when its last handle is released.
-  `sign(msg, &mut out)` / `verify(msg, sig)` use the key's default scheme (Ed25519, ECDSA
-  over SHA-256/384, RSA-PSS-SHA256); a bad signature is `Err(BadSignature)`, never a `bool`.
-  `x509.Cert` reads subject, issuer, validity, SANs, `spiffe_id`, `matches_host` and the
-  SHA-256 fingerprint; `Roots` (`system`, `from_pem`, `from_pem_file`, `add`) verify a
-  `Chain` for a `Purpose` at a given POSIX time and return the verified path, or
-  `VerifyError.Cert(Expired | NotYetValid | UntrustedRoot | ..)`.  No native parser.
-
-```
-let key = crypto.keys.PrivateKey.from_pem(text)?
-defer key.deinit()
-var sig = List(u8).init(alloc)
-defer sig.deinit()
-key.sign(msg, &mut sig)?                       // default scheme for the key's kind
-let roots = crypto.x509.Roots.system()?        // or Roots.from_pem(ca_text)
-defer roots.deinit()
-let chain = crypto.x509.Chain.from_pem(alloc, leaf_pem)?   // leaf first
-defer chain.deinit()
-let path = roots.verify(alloc, &chain, .TlsServer, now)?    // VerifyError on failure
-path.deinit()
-```
 * **`ChaCha20Poly1305`** has `Aes256Gcm`'s interface (RFC 8439; fast
   without AES instructions); both also have `seal_in_place` /
   `open_in_place`.
