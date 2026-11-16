@@ -4,6 +4,8 @@
 times, `finish`, plus a one-shot function in each module. Hashers are plain data: no allocator, nothing to close.
 
 ```charmi
+import std.crypto
+import std.crypto.legacy
 import std.hash
 import std.io
 
@@ -11,33 +13,33 @@ pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
 
-    // One-shot: every hash module has a function that takes the bytes.
-    let digest = hash.sha256.digest("hello")
-    out.println("sha256: {}", hash.to_hex(32, &digest))?  // a digest is a `[32]u8`
+    // One-shot: SHA-2 lives in std.crypto (aws-lc, statically linked); `hex` prints the digest.
+    let digest = crypto.hash.sha256("hello")
+    out.println("sha256: {}", digest.hex())?
 
-    // Streaming: update as often as you like. `finish` borrows, so you can keep hashing.
-    var h = hash.Sha256.init()
+    // Streaming: update as often as you like. `finish` consumes the hasher.
+    var h = crypto.Sha256.init()
     h.update("hel")
     h.update("lo")
-    out.println("streamed equals one-shot: {}", h.finish() == digest)?
+    out.println("streamed equals one-shot: {}", h.finish().eq(&digest))?
 
     // Every hasher is an `io.Writer`: formatted output can go straight into it.
-    var w = hash.Sha256.init()
+    var w = crypto.Sha256.init()
     w.print("hel{}", "lo")?
-    out.println("as a writer: {}", w.finish() == digest)?
+    out.println("as a writer: {}", w.finish().eq(&digest))?
 
     out.println("crc32: {:x}", hash.crc32.crc32("hello"))?
-    let md5 = hash.md5.digest("hello")  // MD5 and SHA-1 are for old protocols only
-    out.println("md5: {}", hash.to_hex(16, &md5))?
+    let md5 = legacy.md5("hello")  // MD5 and SHA-1 are for old protocols only
+    out.println("md5: {}", md5.hex())?
 
     // Fast non-cryptographic hashes for tables. SipHash takes a key, so attackers cannot predict it.
     let key: [16]u8 = [7u8] ** 16
     out.println("siphash24: {:x}", hash.siphash.siphash24(&key, "hello"))?
     out.println("fxhash: {:x}", hash.fxhash.fxhash("hello"))?
 
-    // Hashes are plain data, so they also run at compile time.
-    const EMPTY = hash.sha256.digest("")
-    out.println("sha256 of nothing starts with {:x}", EMPTY[0])?
+    // The non-cryptographic hashes are plain data, so they also run at compile time.
+    const EMPTY = hash.crc32.crc32("hello")
+    out.println("crc32 at compile time: {:x}", EMPTY)?
     Ok()
 }
 ```
@@ -51,14 +53,14 @@ crc32: 3610a686
 md5: 5d41402abc4b2a76b9719d911017c592
 siphash24: 14573cb368637a4e
 fxhash: fb2dd66d230931c9
-sha256 of nothing starts with e3
+crc32 at compile time: 3610a686
 ```
 
-- `finish` does not consume the hasher, so a prefix's digest costs nothing and hashing can continue.
+- `finish` consumes a SHA hasher (copy it first to keep hashing); the `std.hash` hashers borrow it.
 - A hasher is an `io.Writer`, so it can be the target of `io.print` or a copy loop.
-- Use SHA-256 for integrity, [`std.crypto`](40-crypto.md) for secrets. SHA-1 and MD5 are broken and exist for old
-  protocols only. For hash tables, SipHash with a random key (`env.random().siphash_key()`) resists attackers and
+- Use SHA-256 for integrity, [`std.crypto`](40-crypto.md) for secrets. SHA-1 and MD5 (`std.crypto.legacy`) are broken
+  and exist for old protocols only; `std.hash` has no cryptographic hashes. For hash tables, SipHash with a random key (`env.random().siphash_key()`) resists attackers and
   FxHash is the fast choice when the keys are trusted.
-- `hash.to_hex(N, &digest)` prints any digest. The same functions run at compile time, as `const EMPTY` shows.
+- `digest.hex()` prints any digest. The `std.hash` functions run at compile time, as `const EMPTY` shows; aws-lc's do not.
 
 Previous: [Time and clocks](38-time-and-clocks.md) | [Index](README.md) | Next: [Cryptography](40-crypto.md)

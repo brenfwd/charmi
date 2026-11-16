@@ -53,7 +53,7 @@ if ROOT not in sys.path:
 from tests.procs import performance  # noqa: E402
 
 # MB/s floors (expected speed is several times higher).
-FLOORS = {"crc32": 150, "md5": 150, "sha1": 100, "sha256": 60, "sip24": 300, "fx": 500}
+FLOORS = {"crc32": 150, "sip24": 300, "fx": 500}
 
 THROUGHPUT = """
 import std.hash
@@ -70,25 +70,10 @@ pub fn main() i32 {
         buf[i] = (s >> 56).truncate(u8)
     }
     let key: [16]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    var h1 = hash.Sha256.init()
-    var t0 = unsafe { clock() }
-    for _ in 0u32..1024u32 { h1.update(&buf) }
-    var t1 = unsafe { clock() }
-    unsafe { printf("sha256 %lld\\n".ptr, t1 -% t0) }
-    var h2 = hash.Sha1.init()
-    t0 = unsafe { clock() }
-    for _ in 0u32..1024u32 { h2.update(&buf) }
-    t1 = unsafe { clock() }
-    unsafe { printf("sha1 %lld\\n".ptr, t1 -% t0) }
-    var h3 = hash.Md5.init()
-    t0 = unsafe { clock() }
-    for _ in 0u32..1024u32 { h3.update(&buf) }
-    t1 = unsafe { clock() }
-    unsafe { printf("md5 %lld\\n".ptr, t1 -% t0) }
     var h4 = hash.Crc32.init()
-    t0 = unsafe { clock() }
+    var t0 = unsafe { clock() }
     for _ in 0u32..1024u32 { h4.update(&buf) }
-    t1 = unsafe { clock() }
+    var t1 = unsafe { clock() }
     unsafe { printf("crc32 %lld\\n".ptr, t1 -% t0) }
     var h5 = hash.SipHash24.init_key(&key)
     t0 = unsafe { clock() }
@@ -100,7 +85,7 @@ pub fn main() i32 {
     for _ in 0u32..1024u32 { h6.update(&buf) }
     t1 = unsafe { clock() }
     unsafe { printf("fx %lld\\n".ptr, t1 -% t0) }
-    unsafe { printf("%llx %llx %x %llx\\n".ptr, h1.finish()[0] as u64, h2.finish()[0] as u64, h4.finish(), h5.finish() ^ h6.finish() ^ (h3.finish()[0] as u64)) }
+    unsafe { printf("%x %llx\\n".ptr, h4.finish(), h5.finish() ^ h6.finish()) }
     0
 }
 """
@@ -114,13 +99,14 @@ extern "c" {
 }
 pub fn main() i32 {
     let msg = math.to_le_bytes(u32, unsafe { clock() }.truncate(u32))
-    let d = hash.sha256.digest("abc")
-    let e = hash.sha1.digest("abc")
-    let f = hash.md5.digest("abc")
+    let d = hash.to_hex(4, &math.to_le_bytes(u32, hash.crc32.crc32("abc")))
+    let key: [16]u8 = [0u8] ** 16
+    let e = hash.siphash.siphash24(&key, "abc")
+    let f = hash.fxhash.fxhash("abc")
     let n = math.from_be_bytes(u32, msg)
     var k: u64 = 0
-    for i in 0usize..20usize { k = k +% (math.ilog2(u64, (d[i] as u64) +% 1) ?? 0) as u64 }
-    unsafe { printf("%u %u %u %u %llu\\n".ptr, d[0] as u32, e[0] as u32, f[0] as u32, n as u64 +% k) }
+    for i in 0usize..8usize { k = k +% (math.ilog2(u64, (d[i] as u64) +% 1) ?? 0) as u64 }
+    unsafe { printf("%u %llu %llu %llu\\n".ptr, d[0] as u32, e, f, n as u64 +% k) }
     0
 }
 """
@@ -176,7 +162,7 @@ class Throughput(Tmp):
         for _ in range(3):
             p = subprocess.run([exe], capture_output=True, text=True, timeout=300)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            for line in p.stdout.splitlines()[:6]:
+            for line in p.stdout.splitlines()[:len(FLOORS)]:
                 name, ticks = line.split()
                 secs = max(int(ticks), 1) / 1_000_000  # CLOCKS_PER_SEC on Linux
                 best[name] = min(best.get(name, float("inf")), secs)

@@ -15,7 +15,7 @@ cd examples/websocket && charmc test    # the RFC example key, every length form
 | a cut frame is not an error | `Conn.frame` | `Error.Truncated` means "read more"; any other error closes with 1002 (1009 for a frame over the 1 MiB cap, refused from its header alone) |
 | masking | `ws.frame.unmask_into` | XOR with `key[i % 4]` in the single pass that copies the payload out of the input buffer |
 | the protocol switch | `src/ws/conn.charmi` | one buffer: the HTTP demo's `parse_head` reads the Upgrade request off its front, the 101 response is queued, and the same buffer (with the frames that arrived in the same read) becomes the frame decoder's input |
-| `Sec-WebSocket-Accept` | `Conn.accept_for`, `src/ws/base64.charmi` | `std.hash.sha1` and a small base64 (std has none yet) |
+| `Sec-WebSocket-Accept` | `Conn.accept_for`, `src/ws/base64.charmi` | `std.crypto.legacy` and a small base64 (std has none yet) |
 | fragmentation, control frames between fragments, close handshake, UTF-8 | `Conn` | ping answered with pong, close answered with close, 1000-1011 / 3000-4999 status codes validated |
 | the run | `src/ws/server.charmi`, `src/main.charmi` | std.net on 127.0.0.1, one thread; every blocking call has its data already queued, so nothing waits for a time |
 
