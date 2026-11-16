@@ -225,7 +225,7 @@ pub const Stmt = @satisfies(db.Stmt) struct {
     }
 
     pub fn bind_text(self: &mut Self, i: i32, v: []u8) Error!void {
-        let n = i32.try_from(v.len) ?? return Err(Error.Mismatch)
+        let n = i32.try_from(v.len) ?? return Err(Error.Invalid)
         // SAFETY: SQLITE_TRANSIENT: SQLite copies the `n` bytes at `v.ptr` before returning.
         checked(self.h, unsafe {
             c.sqlite3_bind_text(stp(self.handle), i, cp(v.ptr), n, transient())
@@ -233,7 +233,7 @@ pub const Stmt = @satisfies(db.Stmt) struct {
     }
 
     pub fn bind_blob(self: &mut Self, i: i32, v: []u8) Error!void {
-        let n = i32.try_from(v.len) ?? return Err(Error.Mismatch)
+        let n = i32.try_from(v.len) ?? return Err(Error.Invalid)
         // SAFETY: SQLITE_TRANSIENT: SQLite copies the `n` bytes at `v.ptr` before returning.
         checked(self.h, unsafe { c.sqlite3_bind_blob(stp(self.handle), i, v.ptr, n, transient()) })
     }
@@ -323,6 +323,32 @@ pub const Stmt = @satisfies(db.Stmt) struct {
         }
     }
 
+    /// The column read as a `T`, in one call: `i64` and every other integer type (`Mismatch` when the value does
+    /// not fit), `f64`, `bool` (non-zero), `[]u8` (text, valid until the next `step`).  A NULL is `Mismatch`:
+    /// ask `get_opt` for a column that may be NULL.
+    pub fn get(self: &Self, comptime T: type, col: i32) Error!T {
+        if self.is_null(col) { return Err(Error.Mismatch) }
+        comptime if T == f64 {
+            Ok(self.column_real(col))
+        } else if T == bool {
+            Ok(self.column_int(col) != 0)
+        } else if T == []u8 {
+            self.column_text(col)
+        } else if T.kind_of == .Int {
+            Ok(T.try_from(self.column_int(col)) ?? return Err(Error.Mismatch))
+        } else {
+            @compile_error(
+                "`Stmt.get(T, col)` reads an integer type, f64, bool or []u8; use `column_value` for the rest",
+            )
+        }
+    }
+
+    /// Like `get`, with `None` for a NULL: `row.get_opt(i64, 2)?`.
+    pub fn get_opt(self: &Self, comptime T: type, col: i32) Error!?T {
+        if self.is_null(col) { return Ok(None) }
+        Ok(Some(self.get(T, col)?))
+    }
+
     /// The column as a `db.Value`.
     pub fn column_value(self: &Self, col: i32) Error!db.Value {
         // SAFETY: a live statement positioned on a row.
@@ -385,6 +411,28 @@ pub const Prepared = linear struct {
 /// A prepared statement the connection caches, keyed by its SQL text (an owned copy).
 const Cached = struct { sql: String, stmt: usize }
 
+/// The most statements `Conn.statement` keeps.
+pub const CACHE_MAX: usize = 256
+
+/// Finalizes the cached statement `e` and frees its key.
+fn drop_cached(e: Cached) void {
+    let Cached { sql, stmt } = e
+    sql.deinit()
+    // SAFETY: the statement was prepared on an open connection and is finalized once.
+    let _ = unsafe { c.sqlite3_finalize(stp(stmt)) }
+}
+
+/// Binds `params` to the parameters 1.. of `st`.
+fn bind_all(st: &mut Stmt, params: []db.Value) Error!void {
+    if (i32.try_from(params.len) ?? i32.MAX) != st.param_count() { return Err(Error.Invalid) }
+    var i: i32 = 1
+    for v in params {
+        db.bind_value(Stmt, st, i, v)?
+        i +%= 1
+    }
+    Ok()
+}
+
 /// An open SQLite connection: a linear resource, closed by `close()`, which also finalizes every statement it
 /// cached.
 pub const Conn = @satisfies(db.Conn) linear struct {
@@ -435,12 +483,7 @@ pub const Conn = @satisfies(db.Conn) linear struct {
     /// Finalizes the cached statements and closes the connection.
     pub fn close(self: Self) void {
         let Self { h, cache, alloc: _ } = self
-        let empty = for e in cache.drain() {
-            let Cached { sql, stmt } = e
-            sql.deinit()
-            // SAFETY: each cached statement was prepared on `h` and is finalized once.
-            let _ = unsafe { c.sqlite3_finalize(stp(stmt)) }
-        }
+        let empty = for e in cache.drain() { drop_cached(e) }
         empty.free_empty()
         // SAFETY: `h` is open, and nothing uses it after this.
         let _ = unsafe { c.sqlite3_close_v2(dbp(h)) }
@@ -472,8 +515,8 @@ pub const Conn = @satisfies(db.Conn) linear struct {
         }
     }
 
-    /// A new statement of `sql`, owned by the caller: `close` it before the connection.  Only the first
-    /// statement of `sql` is prepared (use `exec` for several).
+    /// A new statement of `sql`, owned by the caller: `close` it before the connection.  `sql` holds one
+    /// statement (`Error.Invalid` for a second one: use `exec` for several).
     pub fn prepare(self: &mut Self, sql: []u8) Error!Prepared {
         let handle = prepare_handle(self.h, sql)?
         Ok(Prepared { stmt: Stmt { handle: handle, h: self.h } })
@@ -490,6 +533,13 @@ pub const Conn = @satisfies(db.Conn) linear struct {
             }
         }
         let handle = prepare_handle(self.h, sql)?
+        // The cache holds `CACHE_MAX` statements: the oldest makes room (a hot statement is re-prepared once).
+        if self.cache.len() >= CACHE_MAX {
+            match self.cache.remove(0) {
+                Some(old) => drop_cached(old),
+                None => {},
+            }
+        }
         var key = String.init(self.alloc)
         if key.push_bytes(sql) is Err(_) {
             key.deinit()
@@ -508,6 +558,45 @@ pub const Conn = @satisfies(db.Conn) linear struct {
             },
         }
         Ok(Stmt { handle: handle, h: self.h })
+    }
+
+    /// Runs `sql` with `params` bound to its `?` placeholders in order, and returns the rows it changed: an
+    /// INSERT, UPDATE or DELETE in one call (the statement is cached).  A parameter count that does not match
+    /// the SQL is `Error.Invalid`.
+    ///
+    ///     conn.run("INSERT INTO users (name, age) VALUES (?, ?)", [db.Value.Text("Ada"), db.Value.Int(36)])?
+    pub fn run(self: &mut Self, sql: []u8, params: []db.Value) Error!u64 {
+        var st = self.statement(sql)?
+        defer st.reset()
+        bind_all(&mut st, params)?
+        while st.step()? {}
+        Ok(self.changes())
+    }
+
+    /// The first column of the first row of `sql` (bound like `run`) as a `T`, in one call:
+    /// `conn.scalar(i64, "SELECT COUNT(*) FROM users", [])?`.  No row is `Mismatch`.  Not for text (it would
+    /// outlive its row): read that from a statement.
+    pub fn scalar(self: &mut Self, comptime T: type, sql: []u8, params: []db.Value) Error!T {
+        comptime if T == []u8 {
+            @compile_error(
+                "`Conn.scalar` cannot return text (it lives only until the statement resets): read it from `conn.statement(sql)` and copy it",
+            )
+        }
+        var st = self.statement(sql)?
+        defer st.reset()
+        bind_all(&mut st, params)?
+        if not st.step()? { return Err(Error.Mismatch) }
+        st.get(T, 0)
+    }
+
+    /// Finalizes every cached statement (their `Stmt` handles are then dead); `statement` prepares afresh.
+    pub fn clear_cache(self: &mut Self) void {
+        while self.cache.len() > 0 {
+            match self.cache.pop() {
+                Some(e) => drop_cached(e),
+                None => {},
+            }
+        }
     }
 
     /// How many statements this connection has prepared and cached.
@@ -604,8 +693,9 @@ pub const Conn = @satisfies(db.Conn) linear struct {
 
 /// `sqlite3_prepare_v2` of `sql` on `h`: the statement's address.
 fn prepare_handle(h: usize, sql: []u8) Error!usize {
-    let n = i32.try_from(sql.len) ?? return Err(Error.OutOfMemory)
+    let n = i32.try_from(sql.len) ?? return Err(Error.Invalid)
     var st: ?*mut c.sqlite3_stmt = None
+    var tail: ?*i8 = None
     // SAFETY: SQLite reads at most `n` bytes of `sql`, and stops at a NUL inside them.
     let rc = unsafe {
         c.sqlite3_prepare_v2(
@@ -613,16 +703,50 @@ fn prepare_handle(h: usize, sql: []u8) Error!usize {
             cp(sql.ptr),
             n,
             &mut st as *mut ?*mut c.sqlite3_stmt,
-            null_of(*mut ?*i8),
+            &mut tail as *mut ?*i8,
         )
     }
     if rc != OK { return Err(last_error(h)) }
     match st {
-        Some(p) => Ok(addr_stmt(p)),
+        Some(p) => {
+            if has_more_sql(sql, tail) {
+                // SAFETY: `p` was just prepared and is not used again.
+                let _ = unsafe { c.sqlite3_finalize(p) }
+                return Err(Error.Invalid)
+            }
+            Ok(addr_stmt(p))
+        },
         None => Err(
             Error.Sql(db.SqlError.new(OK, "no statement (the SQL is empty or only a comment)")),
         ),
     }
+}
+
+/// True when `sql` has a statement after the one SQLite stopped at (`tail`): spaces, `;` and `--` comments
+/// after the first statement do not count.
+fn has_more_sql(sql: []u8, tail: ?*i8) bool {
+    let t = tail ?? return false
+    // SAFETY: `t` points into `sql` (or at its end): SQLite sets it so.
+    let start = unsafe { @bit_cast(usize, t) } -% unsafe { @bit_cast(usize, sql.ptr) }
+    let rest = sql.slice(start, sql.len) ?? return false
+    var dashes = 0
+    var in_comment = false
+    for b in rest {
+        if in_comment {
+            if b == b'\n' { in_comment = false }
+        } else if b == b'-' {
+            dashes +%= 1
+            if dashes == 2 {
+                in_comment = true
+                dashes = 0
+            }
+        } else if b == b' ' or b == b';' or b == b'\n' or b == b'\t' or b == b'\r' or b == 0 {
+            dashes = 0
+        } else {
+            return true
+        }
+    }
+    dashes != 0
 }
 
 fn blob_addr(p: *mut c.sqlite3_blob) usize {
@@ -668,11 +792,11 @@ pub const Tx = @satisfies(db.Tx) linear struct {
     /// A savepoint named `name` (an identifier, quoted for you) inside the transaction: `release` keeps its
     /// changes, `rollback_to` undoes them.  Savepoints nest.
     pub fn savepoint(self: &mut Self, name: []u8) Error!Savepoint {
-        if name.len == 0 or name.len > SAVEPOINT_NAME_MAX { return Err(Error.Mismatch) }
+        if name.len == 0 or name.len > SAVEPOINT_NAME_MAX { return Err(Error.Invalid) }
         var quoted = Sql { buf: [0u8] ** SQL_MAX, len: 0 }
         quoted.put(b'"')
         for b in name {
-            if b == b'"' or b == 0 { return Err(Error.Mismatch) }
+            if b == b'"' or b == 0 { return Err(Error.Invalid) }
             quoted.put(b)
         }
         quoted.put(b'"')
@@ -747,16 +871,16 @@ pub const Blob = linear struct {
 
     /// Reads `buf.len` bytes starting at `offset` into `buf`.
     pub fn read_at(self: &Self, offset: usize, buf: []mut u8) Error!void {
-        let n = i32.try_from(buf.len) ?? return Err(Error.Mismatch)
-        let off = i32.try_from(offset) ?? return Err(Error.Mismatch)
+        let n = i32.try_from(buf.len) ?? return Err(Error.Invalid)
+        let off = i32.try_from(offset) ?? return Err(Error.Invalid)
         // SAFETY: SQLite writes `n` bytes into `buf`.
         checked(self.h, unsafe { c.sqlite3_blob_read(blobp(self.handle), buf.ptr, n, off) })
     }
 
     /// Writes `data` at `offset` (the blob was opened `writable`; its size does not change).
     pub fn write_at(self: &mut Self, offset: usize, data: []u8) Error!void {
-        let n = i32.try_from(data.len) ?? return Err(Error.Mismatch)
-        let off = i32.try_from(offset) ?? return Err(Error.Mismatch)
+        let n = i32.try_from(data.len) ?? return Err(Error.Invalid)
+        let off = i32.try_from(offset) ?? return Err(Error.Invalid)
         // SAFETY: SQLite reads `n` bytes from `data`.
         checked(self.h, unsafe { c.sqlite3_blob_write(blobp(self.handle), data.ptr, n, off) })
     }

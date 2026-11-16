@@ -26,6 +26,69 @@ test "sqlite_version matches the manifest" {
     version(heap.page())?
 }
 
+fn ergonomic(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    conn.exec("CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)")?
+    let n = conn.run(
+        "INSERT INTO u (name, age) VALUES (?, ?)",
+        &[db.Value.Text("Ada"), db.Value.Int(36)],
+    )?
+    testing.expect(n == 1)?
+    conn.run("INSERT INTO u (name, age) VALUES (?, ?)", &[db.Value.Text("Bob"), db.Value.Null])?
+    testing.expect(conn.scalar(i64, "SELECT COUNT(*) FROM u", &[])? == 2)?
+    testing.expect(conn.scalar(u8, "SELECT age FROM u WHERE name = ?", &[db.Value.Text("Ada")])? == 36)?
+    // wrong parameter count, a second statement, an oversize or empty name: Invalid, not Mismatch
+    match conn.run("INSERT INTO u (name) VALUES (?)", &[]) {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("count mismatch must be Invalid")),
+    }
+    match conn.prepare("SELECT 1; SELECT 2") {
+        Err(db.Error.Invalid) => {},
+        Ok(p) => {
+            p.close()
+            return Err(testing.fail("a second statement must be Invalid"))
+        },
+        Err(_) => return Err(testing.fail("a second statement must be Invalid")),
+    }
+    conn.prepare("SELECT 1; -- done\n")?.close()
+    var q = conn.statement("SELECT name, age FROM u ORDER BY id")?
+    testing.expect(q.step()?)?
+    testing.expect(q.get([]u8, 0)? == "Ada")?
+    testing.expect(q.get_opt(i64, 1)? == Some(36))?
+    testing.expect(q.step()?)?
+    testing.expect(q.get_opt(i64, 1)? == None)?
+    match q.get(i64, 1) {
+        Err(db.Error.Mismatch) => {},
+        _ => return Err(testing.fail("NULL into i64 must be Mismatch")),
+    }
+    q.reset()
+    var tx = conn.begin()?
+    let sp = tx.savepoint("")
+    tx.rollback()
+    match sp {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("empty savepoint name must be Invalid")),
+    }
+    // the cache is capped, and can be cleared
+    var i: usize = 0
+    while i < sqlite.CACHE_MAX + 10 {
+        var sql = fmt("SELECT {}", i).to_string(alloc)?
+        let r = conn.statement(sql.as_bytes())
+        sql.deinit()
+        let _ = r?
+        i += 1
+    }
+    testing.expect(conn.prepared() == sqlite.CACHE_MAX)?
+    conn.clear_cache()
+    testing.expect(conn.prepared() == 0)?
+    Ok()
+}
+
+test "run, scalar, get, Invalid, the statement cache cap" {
+    ergonomic(heap.page())?
+}
+
 fn typed(alloc: Allocator) !void {
     var conn = open(alloc)?
     defer conn.close()
@@ -139,7 +202,7 @@ fn transactions(alloc: Allocator) !void {
     var tx3 = conn.begin()?
     errdefer tx3.rollback()
     match tx3.savepoint("bad\"name") {
-        Err(db.Error.Mismatch) => {},
+        Err(db.Error.Invalid) => {},
         _ => testing.expect(false)?,
     }
     tx3.rollback()
