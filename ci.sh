@@ -443,9 +443,6 @@ if [ -z "$quick" ] && [ "$jobs" -gt 1 ]; then
     CHARMI_JOBSERVER=$logs/jobs
     export CHARMI_JOBSERVER
 fi
-# The whole-std builds (std, std -O2 -g and the static stage's) take turns on this lock (tools/std_lock.sh).
-CHARMI_STD_LOCK=$logs/std.lock
-export CHARMI_STD_LOCK
 
 # scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
 scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
@@ -722,8 +719,8 @@ else
     # saying so, until tools/llvm_libc_build.py has filled the cache.  The unit
     # stage skips the tests that need it (CHARMI_STATIC=skip).
     maybe_start static "static (LLVM-libc)" static_stage
-    maybe_start std "std -O0" sh tools/std_lock.sh "$CHARMC" test std
-    maybe_start std_opt "std -O2 -g" sh tools/std_lock.sh "$CHARMC" test std -O2 -g
+    maybe_start std "std -O0" "$CHARMC" test std
+    maybe_start std_opt "std -O2 -g" "$CHARMC" test std -O2 -g
     maybe_start examples "examples" uv run python examples/check.py
     # Phase 6.1 (decisions D-409, D-422): examples/minecraft driven by its
     # independent Python client and fuzzer (tests/minecraft); the server is

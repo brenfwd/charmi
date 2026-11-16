@@ -638,28 +638,74 @@ fn build_nodes(
 
 // -- dataflow states -----------------------------------------------------------------
 
+/// Columns per `Chunk`.
+const CHUNK: u32 = 64
+
+/// `CHUNK` columns of one state: a status per column and a moved-at span
+/// per node column (a conflict column's span is unused).
+const Chunk = struct {
+    st: [64]u8,
+    at: [64]?Span,
+}
+
+fn blank_chunk() Chunk {
+    let none: ?Span = None
+    Chunk { st: [UNINIT] ** 64, at: [none] ** 64 }
+}
+
+/// Whether two moved-at spans are the same in every field (a write of the
+/// same span is skipped and copies no chunk).
+fn same_span(a: ?Span, b: ?Span) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.file == y.file and
+            x.start == y.start and
+            x.end == y.end and
+            x.expansion == y.expansion,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Every state of one function's check, in slots: per slot, a status and a
 /// moved-at span per node (all tracked locals' nodes in order), a conflict
 /// flag per tracked local, the `errdefer` copy being skipped (-1: none)
 /// and whether the slot holds a state (an out-state computed yet).
+///
+/// A slot's columns (its nodes, then a conflict flag per tracked local) are
+/// cut into chunks of `CHUNK` that slots share and copy on their first
+/// write (charmi0's copy-on-write rows, D-288, per chunk): a copy shares
+/// every chunk and a block's transfer copies the few chunks it changes, so
+/// memory grows with blocks x chunk ids plus the chunks that differ, not
+/// with blocks x nodes (the dense table took 4.6 GB on `charmc test std`).
 pub const States = linear struct {
     pub nodes: u32,
     pub tracked: u32,
-    pub status: List(u8),
-    pub moved_at: List(?Span),
-    pub conflict: List(bool),
-    pub skipping: List(i64),
-    pub has: List(bool),
+    /// Chunks per slot.
+    per: u32,
+    /// Slot `s`'s chunk ids: `rows[s * per ..][..per]`.
+    rows: List(u32),
+    chunks: List(Chunk),
+    /// How many rows name each chunk; a chunk at 0 is in `free`.
+    refs: List(u32),
+    free: List(u32),
+    skipping: List(i64),
+    has: List(bool),
+    /// A chunk copy could not allocate (the setters return nothing):
+    /// `check_alloc` reports it.
+    failed: bool,
 
     pub fn init(alloc: Allocator, slots: u32, nodes: u32, tracked: u32) Abort!States {
         var s = States {
             nodes: nodes,
             tracked: tracked,
-            status: List(u8).init(alloc),
-            moved_at: List(?Span).init(alloc),
-            conflict: List(bool).init(alloc),
+            per: 0,
+            rows: List(u32).init(alloc),
+            chunks: List(Chunk).init(alloc),
+            refs: List(u32).init(alloc),
+            free: List(u32).init(alloc),
             skipping: List(i64).init(alloc),
             has: List(bool).init(alloc),
+            failed: false,
         }
         match s.fill(slots) {
             Ok(_) => Ok(s),
@@ -670,85 +716,156 @@ pub const States = linear struct {
         }
     }
 
+    /// Every slot names one blank chunk per `CHUNK` columns.
     fn fill(self: &mut Self, slots: u32) Abort!void {
-        // One allocation per list (D-1871), not a doubling per push.
-        let per = self.nodes as usize
-        let total = (slots as usize).checked_mul(per)?
-        let ctotal = (slots as usize).checked_mul(self.tracked as usize)
+        let cols = (self.nodes as usize).checked_add(self.tracked as usize)
             ?? return Err(Abort.Internal)
-        self.status.reserve(total)?
-        self.moved_at.reserve(total)?
-        self.conflict.reserve(ctotal)?
+        self.per = u32.try_from((cols +% (CHUNK as usize) -% 1) / (CHUNK as usize))?
+        let total = (slots as usize).checked_mul(self.per as usize) ?? return Err(Abort.Internal)
+        self.chunks.push(blank_chunk())?
+        self.refs.push(u32.try_from(total)?)?
+        // One allocation per list (D-1871), not a doubling per push.
+        self.rows.reserve(total)?
         self.skipping.reserve(slots as usize)?
         self.has.reserve(slots as usize)?
-        var i: u32 = 0
-        while i < slots {
-            var k: u32 = 0
-            while k < self.nodes {
-                self.status.push(UNINIT)?
-                self.moved_at.push(None)?
-                k = k +% 1
-            }
-            k = 0
-            while k < self.tracked {
-                self.conflict.push(false)?
-                k = k +% 1
-            }
+        var i: usize = 0
+        while i < total {
+            self.rows.push(0)?
+            i = i +% 1
+        }
+        var k: u32 = 0
+        while k < slots {
             self.skipping.push(-1)?
             self.has.push(false)?
-            i = i +% 1
+            k = k +% 1
         }
         Ok()
     }
 
     pub fn deinit(self: Self) void {
-        let States { nodes: _, tracked: _, status, moved_at, conflict, skipping, has } = self
-        status.deinit()
-        moved_at.deinit()
-        conflict.deinit()
+        let States {
+            nodes: _,
+            tracked: _,
+            per: _,
+            rows,
+            chunks,
+            refs,
+            free,
+            skipping,
+            has,
+            failed: _,
+        } = self
+        rows.deinit()
+        chunks.deinit()
+        refs.deinit()
+        free.deinit()
         skipping.deinit()
         has.deinit()
     }
 
-    fn ni(self: &Self, slot: u32, node: u32) usize {
-        (slot as usize) *% (self.nodes as usize) +% (node as usize)
+    /// `Err` when a chunk copy could not allocate.
+    pub fn check_alloc(self: &Self) Abort!void {
+        if self.failed { return Err(Abort.Internal) }
+        Ok()
     }
 
-    fn ti(self: &Self, slot: u32, t: u32) usize {
-        (slot as usize) *% (self.tracked as usize) +% (t as usize)
+    /// The index in `rows` of slot `slot`'s chunk for column `col`.
+    fn row(self: &Self, slot: u32, col: u32) usize {
+        (slot as usize) *% (self.per as usize) +% ((col / CHUNK) as usize)
+    }
+
+    fn chunk(self: &Self, slot: u32, col: u32) ?&Chunk {
+        let id = *(self.rows.get(self.row(slot, col)) ?? return None)
+        self.chunks.get(id as usize)
+    }
+
+    fn col_st(self: &Self, slot: u32, col: u32) u8 {
+        let c = self.chunk(slot, col) ?? return MOVED
+        c.st[(col % CHUNK) as usize]
+    }
+
+    fn col_at(self: &Self, slot: u32, col: u32) ?Span {
+        let c = self.chunk(slot, col) ?? return None
+        c.at[(col % CHUNK) as usize]
+    }
+
+    /// A new chunk holding `c`, named by one row (`None`: out of memory).
+    fn add_chunk(self: &mut Self, c: Chunk) ?u32 {
+        if self.free.pop() is Some(id) {
+            if self.chunks.get_mut(id as usize) is Some(x) { *x = c }
+            if self.refs.get_mut(id as usize) is Some(x) { *x = 1 }
+            return Some(id)
+        }
+        let id = u32.try_from(self.chunks.len()) ?? {
+            self.failed = true
+            return None
+        }
+        if self.chunks.push(c) is Err(_) or self.refs.push(1) is Err(_) {
+            self.failed = true
+            return None
+        }
+        Some(id)
+    }
+
+    fn retain(self: &mut Self, id: u32) void {
+        if self.refs.get_mut(id as usize) is Some(x) { *x = *x +% 1 }
+    }
+
+    /// One row less names chunk `id`; unnamed, it is reused.
+    fn release(self: &mut Self, id: u32) void {
+        var left: u32 = 1
+        if self.refs.get_mut(id as usize) is Some(x) {
+            if *x > 0 { *x = *x - 1 }
+            left = *x
+        }
+        if left == 0 and self.free.push(id) is Err(_) { self.failed = true }
+    }
+
+    /// Slot `slot`'s chunk for column `col`, copied first when another
+    /// slot shares it.
+    fn own(self: &mut Self, slot: u32, col: u32) ?&mut Chunk {
+        let r = self.row(slot, col)
+        let id = *(self.rows.get(r) ?? return None)
+        if *(self.refs.get(id as usize) ?? return None) <= 1 {
+            return self.chunks.get_mut(id as usize)
+        }
+        let copy = *(self.chunks.get(id as usize) ?? return None)
+        let fresh = self.add_chunk(copy) ?? return None
+        self.release(id)
+        if self.rows.get_mut(r) is Some(x) { *x = fresh }
+        self.chunks.get_mut(fresh as usize)
+    }
+
+    fn put_st(self: &mut Self, slot: u32, col: u32, v: u8) void {
+        if self.col_st(slot, col) == v { return }
+        if self.own(slot, col) is Some(c) { c.st[(col % CHUNK) as usize] = v }
     }
 
     pub fn st(self: &Self, slot: u32, node: u32) u8 {
-        *(self.status.get(self.ni(slot, node)) ?? return MOVED)
+        if node >= self.nodes { return MOVED }
+        self.col_st(slot, node)
     }
 
     pub fn set_st(self: &mut Self, slot: u32, node: u32, v: u8) void {
-        let i = self.ni(slot, node)
-        if self.status.get_mut(i) is Some(x) {
-            *x = v
-        }
+        if node < self.nodes { self.put_st(slot, node, v) }
     }
 
     pub fn at(self: &Self, slot: u32, node: u32) ?Span {
-        *(self.moved_at.get(self.ni(slot, node)) ?? return None)
+        if node >= self.nodes { return None }
+        self.col_at(slot, node)
     }
 
     pub fn set_at(self: &mut Self, slot: u32, node: u32, v: ?Span) void {
-        let i = self.ni(slot, node)
-        if self.moved_at.get_mut(i) is Some(x) {
-            *x = v
-        }
+        if node >= self.nodes or same_span(self.col_at(slot, node), v) { return }
+        if self.own(slot, node) is Some(c) { c.at[(node % CHUNK) as usize] = v }
     }
 
     pub fn conf(self: &Self, slot: u32, t: u32) bool {
-        *(self.conflict.get(self.ti(slot, t)) ?? return false)
+        t < self.tracked and self.col_st(slot, self.nodes +% t) != 0
     }
 
     pub fn set_conf(self: &mut Self, slot: u32, t: u32, v: bool) void {
-        let i = self.ti(slot, t)
-        if self.conflict.get_mut(i) is Some(x) {
-            *x = v
-        }
+        if t < self.tracked { self.put_st(slot, self.nodes +% t, if v { 1 } else { 0 }) }
     }
 
     pub fn skip(self: &Self, slot: u32) i64 { *(self.skipping.get(slot as usize) ?? return -1) }
@@ -767,114 +884,41 @@ pub const States = linear struct {
         }
     }
 
-    // (Copy-on-write rows are not kept, see the module notes: every slot
-    // owns its rows, so `own` has nothing to do.)
-
-    /// Slot `to` becomes a copy of slot `from`.
+    /// Slot `to` becomes a copy of slot `from` (it shares `from`'s chunks).
     pub fn copy(self: &mut Self, from: u32, to: u32) void {
-        if self.rows_in(from) and self.rows_in(to) {
-            // Both slots exist: copy their rows through slices (D-1871).
-            let n = self.nodes as usize
-            let f0 = self.ni(from, 0)
-            let t0 = self.ni(to, 0)
-            let sv = self.status.as_mut_slice()
-            var j: usize = 0
-            while j < n {
-                let x = f0 +% j
-                let y = t0 +% j
-                if x < sv.len and y < sv.len { sv[y] = sv[x] }
-                j = j +% 1
+        let per = self.per as usize
+        var j: usize = 0
+        while j < per {
+            let r = (to as usize) *% per +% j
+            let a = *(self.rows.get((from as usize) *% per +% j) ?? break)
+            let b = *(self.rows.get(r) ?? break)
+            if a != b {
+                self.retain(a)
+                self.release(b)
+                if self.rows.get_mut(r) is Some(x) { *x = a }
             }
-            let mv = self.moved_at.as_mut_slice()
-            j = 0
-            while j < n {
-                let x = f0 +% j
-                let y = t0 +% j
-                if x < mv.len and y < mv.len { mv[y] = mv[x] }
-                j = j +% 1
-            }
-            let nt = self.tracked as usize
-            let fc = self.ti(from, 0)
-            let tc = self.ti(to, 0)
-            let cv = self.conflict.as_mut_slice()
-            j = 0
-            while j < nt {
-                let x = fc +% j
-                let y = tc +% j
-                if x < cv.len and y < cv.len { cv[y] = cv[x] }
-                j = j +% 1
-            }
-            let s = self.skip(from)
-            self.set_skip(to, s)
-            self.set_holds(to, true)
-            return
-        }
-        var k: u32 = 0
-        while k < self.nodes {
-            let v = self.st(from, k)
-            let a = self.at(from, k)
-            self.set_st(to, k, v)
-            self.set_at(to, k, a)
-            k = k +% 1
-        }
-        k = 0
-        while k < self.tracked {
-            let v = self.conf(from, k)
-            self.set_conf(to, k, v)
-            k = k +% 1
+            j = j +% 1
         }
         let s = self.skip(from)
         self.set_skip(to, s)
         self.set_holds(to, true)
     }
 
-    /// Whether slot `slot`'s rows are all inside the lists.
-    fn rows_in(self: &Self, slot: u32) bool {
-        let n = self.nodes as usize
-        let nt = self.tracked as usize
-        let s = slot as usize
-        let ok_n = match s.checked_add(1) {
-            Some(s1) => match s1.checked_mul(n) {
-                Some(end) => end <= self.status.len() and end <= self.moved_at.len(),
-                None => false,
-            },
-            None => false,
-        }
-        let ok_t = match (s +% 1).checked_mul(nt) {
-            Some(end) => end <= self.conflict.len(),
-            None => false,
-        }
-        ok_n and ok_t
-    }
-
     /// The lattice parts of the slots are equal (moved-at spans ignored).
     pub fn equals(self: &Self, a: u32, b: u32) bool {
-        if self.rows_in(a) and self.rows_in(b) {
-            let n = self.nodes as usize
-            let a0 = self.ni(a, 0)
-            let b0 = self.ni(b, 0)
-            let sv = self.status.as_slice()
-            let sa = sv.slice(a0, a0 +% n) ?? return false
-            let sb = sv.slice(b0, b0 +% n) ?? return false
-            if sa != sb { return false }
-            let nt = self.tracked as usize
-            let ac = self.ti(a, 0)
-            let bc = self.ti(b, 0)
-            let cv = self.conflict.as_slice()
-            let ca = cv.slice(ac, ac +% nt) ?? return false
-            let cb = cv.slice(bc, bc +% nt) ?? return false
-            if not mem.eql(ca, cb) { return false }
-            return self.skip(a) == self.skip(b)
-        }
-        var k: u32 = 0
-        while k < self.nodes {
-            if self.st(a, k) != self.st(b, k) { return false }
-            k = k +% 1
-        }
-        k = 0
-        while k < self.tracked {
-            if self.conf(a, k) != self.conf(b, k) { return false }
-            k = k +% 1
+        let per = self.per as usize
+        var j: usize = 0
+        while j < per {
+            let x = *(self.rows.get((a as usize) *% per +% j) ?? return false)
+            let y = *(self.rows.get((b as usize) *% per +% j) ?? return false)
+            if x != y {
+                let cx = self.chunks.get(x as usize) ?? return false
+                let cy = self.chunks.get(y as usize) ?? return false
+                if not mem.eql(cx.st.slice(0, 64) ?? &[], cy.st.slice(0, 64) ?? &[]) {
+                    return false
+                }
+            }
+            j = j +% 1
         }
         self.skip(a) == self.skip(b)
     }
@@ -4285,6 +4329,7 @@ fn run_states(
     initial_state(k, sts, slot(nb, S_INIT))
     k.report = false
     fixpoint(k, c, ts, ds, sts, g, nb)?
+    sts.check_alloc()?
     k.report = true
     let tmp = slot(nb, S_TMP)
     for b in g.order.as_slice() {
@@ -4292,6 +4337,7 @@ fn run_states(
         block_in(k, c, ts, ds, sts, g, nb, b, tmp)?
         transfer_block(k, c, ts, ds, sts, tmp, b)?
     }
+    sts.check_alloc()?
     note_folded_exits(k, ds)
 }
 
