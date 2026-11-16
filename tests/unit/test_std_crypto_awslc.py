@@ -19,7 +19,7 @@ import staticlink  # noqa: E402
 from tests import compiler  # noqa: E402
 from tests.unit.test_awslc import x86_entry  # noqa: E402
 
-FILES = ["std/crypto/mac.charmi", "std/crypto/kdf.charmi", "std/crypto/password.charmi", "std/crypto.charmi"]
+FILES = ["std/crypto/mac.charmi", "std/crypto/kdf.charmi", "std/crypto/password.charmi", "std/crypto/ec_core.charmi", "std/crypto/sign/ecdsa.charmi", "std/crypto/kx/ecdh.charmi", "std/crypto/keys.charmi", "std/crypto.charmi"]
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only")
