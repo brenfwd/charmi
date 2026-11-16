@@ -22,7 +22,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.fs()` | `&fs.Fs`: open files (`File.open(env.fs(), path)`), directories, `stat`, `read_to_string`, ... |
 | `env.clock()` | `&time.Clock`: `now()`, `wall()`, `sleep(d)`, `sleep_until(t)` |
 | `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom; phase 6f) |
-| `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)` |
+| `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)`, `status(alloc, &cmd)`, `output(alloc, &cmd)` |
 | `env.signals()` | `&signal.Signals`: `signal.listen(env.signals(), &inbox, &[Signal.Interrupt, ...])`, SIGINT / SIGTERM / SIGHUP as `Inbox` messages (std.os.signal) |
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
 | `env.allocator()` | the process allocator, a `mem.Allocator`: the platform's `malloc`, or std's correctness allocator (the process `Gpa`) under `--leak-check` |
@@ -462,7 +462,8 @@ allocator):
 | `println!("{}", x)` | `fmt("{}\n", x).write_to(dyn io.Writer(&mut out))?` with `var out = env.stdout()` |
 | `std::process::exit(3)` | `process.exit(3)` |
 | `std::env::args()` | `env.args()` |
-| `Command::new("sh").arg("-c").output()` | `env.spawner().spawn(a, &Command.new(&argv))?`, then `wait()` |
+| `Command::new("sh").arg("-c").output()` | `env.spawner().output(a, &Command.new(&argv))?` (`.status`, `.stdout`, `.stderr`; `deinit()`) |
+| `Command::new("sh").status()` | `env.spawner().status(a, &Command.new(&argv))?` |
 
 ## Embedded directories: `std.embed` (phase 9a)
 
@@ -2011,7 +2012,8 @@ Small conveniences for the cases every program meets (decision ergo-scan-2):
 | `str` | `s.split_str(", ")`, `s.replace(alloc, a, b)`, `s.to_ascii_lower(alloc)`, `s.to_ascii_upper(alloc)` on `Str` (`String` forwarders take no allocator) | a `find` loop; a byte loop with `ascii.to_lower` |
 | `str` | `String.push_char` returns `CharError!void`; `push_bytes` and `from_utf8` return `TextError!..` | an inferred `!void` |
 | `fs` | `fs.read_file(alloc, path)` (allocator first), `fs.read_dir(path)` | `read_file(path, alloc)`; `Dir.open(fs, path)` |
-| `process` | `env.spawner().status(alloc, &cmd)` | `spawn` then `wait` |
+| `process` | `env.spawner().status(alloc, &cmd)`; `env.spawner().output(alloc, &cmd)` (an `Output`: `status`, `stdout`, `stderr` lists, both pipes read together; decision for-try) | `spawn` then `wait`; piping, reading and closing each stream by hand |
+| `fs` | `for try e in &mut dir` over `fs.read_dir(path)` (any `next` returning `E!?X`; decision for-try) | `loop { match d.next()? { Some(e) => .., None => break } }` |
 | `math` | `sqrt`, `floor`, `ceil`, `round`, `trunc` (from `math.float`); `wrapping_abs(T, x)`, `saturating_abs(T, x)`; `clamp_to(T, x, lo, hi)` with run-time bounds | `math.float.sqrt`; `math.abs(T, x) ?? ..` |
 | `json` | `json.parse(alloc, text)` (options: `json.parse_with(alloc, text, opts)`) | `json.parse(alloc, text, json.ParseOptions.default())` |
 

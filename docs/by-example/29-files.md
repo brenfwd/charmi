@@ -1,7 +1,8 @@
 # 29. Files
 
 File access goes through `env.fs()`. `read_to_string`, `read_file` and `write_file` handle a whole file;
-`File` is a linear handle for anything else.
+`File` is a linear handle for anything else.  `fs.read_dir` lists a directory: its `next` can fail, so the loop
+is `for try e in &mut dir`, which passes an error on as `?` does.
 
 ```charmi
 import std.fs.File
@@ -30,6 +31,15 @@ pub fn main(env: Env) !void {
     out.println("read {} bytes, size {}", n, fs.stat("notes.txt")?.size())?
     for line in text.lines() { out.println("> {}", line)? }
 
+    fs.create_dir("notes.d")?
+    fs.write_file("notes.d/one.txt", "1")?
+    var dir = fs.read_dir("notes.d")?  // a `Dir` is linear too
+    defer dir.close()
+    for try e in &mut dir { out.println("entry: {}", e.name())? }  // `next` can fail: `try` passes its error on
+    dir.close()?
+    fs.remove_file("notes.d/one.txt")?
+    fs.remove_dir("notes.d")?
+
     match File.open(fs, "missing.txt") {
         Ok(g) => g.close()?,
         Err(e) => if e.kind().is(ErrorKind.NotFound) {
@@ -47,6 +57,7 @@ read 19 bytes, size 19
 > alpha
 > beta
 > gamma 3
+entry: one.txt
 missing.txt: not found
 ```
 

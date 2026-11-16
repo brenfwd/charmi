@@ -496,6 +496,12 @@ pub fn spliced_expr(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort
 }
 
 pub fn check_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, f: ast.For) Abort!HId {
+    if f.is_comptime and f.try_kw is Some(tk) {
+        let msg = txt(ck, "`comptime for` cannot use `try`")?
+        let label = txt(ck, "not allowed in `comptime for`")?
+        let help = txt(ck, "remove `try`: comptime iteration cannot propagate a runtime error")?
+        error(ck, "T001", msg, tk, label, help)?
+    }
     if f.is_comptime and not plain_select(ck, bc, f.iter)? {
         return untaken.check_comptime_for(ck, bc, e)  // phase 4c (D-156)
     }
@@ -508,6 +514,7 @@ pub fn check_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, f: ast.F
         },
     }
     if untaken.node_kind(ck, it) is Some(Kind.Binary(b)) and b.op is Op.DotDot {
+        if f.try_kw is Some(tk) { try_not_fallible(ck, tk, "a range")? }
         return check_for_range(ck, bc, e, f, it, b, kw)
     }
     check_for_each(ck, bc, e, f, it, kw)
@@ -912,6 +919,7 @@ pub fn check_for_each(
             return failed_for(ck, bc, e, f)
         },
     }
+    if f.try_kw is Some(tk) { try_not_fallible(ck, tk, "an array, slice or list")? }
     finish_for(ck, bc, e, f, kw, kind, Some(h), None, None, elem, mode, is_enumerate, None)
 }
 
@@ -952,6 +960,14 @@ pub fn for_protocol_kind(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abo
             return Ok(Some(proto(ProtoKind.Iter, payload, ret, base)))
         }
     }
+    if fn_self_is_mut(ck, asym) and nparams == 1 and types.is_result(&ck.ts, ret) {
+        // `fn next(self: &mut Self) E!?X`: iterated by `for try` (D-3348 follow-up);
+        // `ret` becomes the `?X` that `try` leaves.
+        if fallible_next_option(ck, bc, ret) is Some(opt) and
+            variant_payload_at(ck, opt, 0) is Some(payload) {
+            return Ok(Some(proto(ProtoKind.TryIter, payload, opt, base)))
+        }
+    }
     if fn_self_is_value(ck, asym) and
         not via_ref and
         nparams == 1 and
@@ -972,6 +988,29 @@ pub fn for_protocol_kind(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abo
         }
     }
     Ok(Some(proto(ProtoKind.Bad, err, ret, base)))
+}
+
+/// The `?X` of a `next` that returns `E!?X`, or None.
+fn fallible_next_option(ck: &mut Checker, bc: &mut BodyChecker, ret: TypeId) ?TypeId {
+    let oi = ck.ts.variant_index(ret, "Ok")?
+    let opt = variant_payload_at(ck, ret, oi)?
+    if types.is_option(&ck.ts, opt) and is_enum(ck, bc, opt) { Some(opt) } else { None }
+}
+
+/// T001 for `for try` over something whose iteration cannot fail; the loop is
+/// still checked as a plain `for`.
+fn try_not_fallible(ck: &mut Checker, try_kw: Span, what: []u8) Abort!void {
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "`for try` over ")?
+    state.say(ck, what)?
+    state.say(ck, ", which cannot fail")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let label = txt(ck, "nothing to propagate")?
+    let help = txt(
+        ck,
+        "remove `try`; `for try x in it` is for an iterator whose `next` returns `E!?X`",
+    )?
+    error(ck, "T001", msg, try_kw, label, help)
 }
 
 fn proto_help(ck: &mut Checker) Abort!Text {
@@ -1021,6 +1060,31 @@ pub fn check_for_protocol(
         error(ck, "T001", msg, hsp, label, help)?
         return Ok(Some(failed_for(ck, bc, e, f)?))
     }
+    let is_fallible = kind is ProtoKind.TryIter
+    if is_fallible and f.try_kw.is_none() {
+        let mk = vectors.buf_mark(ck)
+        state.say(ck, "cannot iterate over `")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "` without `try`: its `next` returns `")?
+        if assoc_fn(ck, base, "next") is Some(nx) { state.say_ty(ck, fn_ret(ck, nx))? }
+        state.say(ck, "`")?
+        let msg = vectors.buf_take_from(ck, mk)
+        let label = txt(ck, "`next` can fail")?
+        let help = txt(
+            ck,
+            "write `for try x in it` to propagate the error like `?`, or handle it in a `while it.next()? is Some(x)` loop",
+        )?
+        error(ck, "T001", msg, hsp, label, help)?
+        return Ok(Some(failed_for(ck, bc, e, f)?))
+    }
+    if not is_fallible and f.try_kw is Some(tk) {
+        let what = if kind is ProtoKind.Drain {
+            "a drain"
+        } else {
+            "an iterator whose `next` returns an option"
+        }
+        try_not_fallible(ck, tk, what)?
+    }
     if is_enumerate {
         let mk = vectors.buf_mark(ck)
         state.say(ck, "`enumerate()` on an iterator (`")?
@@ -1039,7 +1103,7 @@ pub fn check_for_protocol(
         return Ok(Some(failed_for(ck, bc, e, f)?))
     }
     let is_iter = match kind {
-        ProtoKind.Iter => true,
+        ProtoKind.Iter | ProtoKind.TryIter => true,
         _ => false,
     }
     let is_ref = ref_pointee(ck, ty).is_some()
@@ -1109,7 +1173,12 @@ pub fn check_for_protocol(
     push_scope(ck, bc)?
     let hidden = trycoalesce.new_local(ck, bc, FOR_HIDDEN, ty, true, hsp)?
     define_hidden(ck, bc, hidden)?
-    let call = mk_ast_hidden_next_call(ck, hsp)?
+    var call = mk_ast_hidden_next_call(ck, hsp)?
+    if is_fallible and f.try_kw is Some(tk) {
+        // `for try`: each step is `try it.next()`, so an `Err` returns from the
+        // function as `?` does (defers, errdefers and `@from` lifts included).
+        call = ck.ast.add(tk, ast.Kind.Unary(ast.Unary { op: Op.TryOp, operand: call }))?
+    }
     let scrut = matching.check_expr(ck, bc, call, None)?
     let h8_107 = trycoalesce.hty_of(ck, scrut)
     if core.is_err(h8_107) {
@@ -1972,7 +2041,7 @@ pub const ForShape = enum {
 }
 
 // TEMP(8l): `for_protocol_kind`'s kind string.
-pub const ProtoKind = enum { Iter, Drain, Bad }
+pub const ProtoKind = enum { Iter, TryIter, Drain, Bad }
 
 pub const Proto = struct {
     pub kind: ProtoKind,

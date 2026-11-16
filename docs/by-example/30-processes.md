@@ -1,7 +1,8 @@
 # 30. Arguments, environment and processes
 
 `env.args()` and `env.vars()` give the command line and the environment. `env.spawner()` starts child
-processes.
+processes: `spawn` gives a linear `Child` to wait for, and `output` runs a command to its end and captures its
+stdout and stderr.
 
 ```charmi
 import std.io
@@ -30,6 +31,11 @@ pub fn main(env: Env) !void {
         .Exited(code) => out.println("the child exited with {}", code)?,
         .Signaled(sig) => out.println("the child was killed by signal {}", sig)?,
     }
+    let script: [3][]u8 = ["/bin/sh", "-c", "echo captured; echo oops >&2"]
+    let got = env.spawner().output(env.allocator(), &process.Command.new(&script))?  // runs it, capturing both streams
+    defer got.deinit()
+    out.print("stdout: {}stderr: {}", got.stdout.as_slice(), got.stderr.as_slice())?
+    out.println("success: {}", got.status.success())?
     let d = Duration.from_millis(1500)
     out.println("1.5 s is {} ns", d.as_nanos())?
     Ok()
@@ -44,6 +50,9 @@ $ charmi run 30-processes.charmi -- one two
 level: info
 from the child
 the child exited with 3
+stdout: captured
+stderr: oops
+success: true
 1.5 s is 1500000000 ns
 ```
 
