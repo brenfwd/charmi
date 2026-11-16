@@ -342,8 +342,9 @@ describe.if(realCharmc !== undefined)("bundled client with the real charmc langu
     const text = "pub fn main() i32 {\n    undefined_name\n}\n";
     resetState({}, [fakeDocument(file, text)]);
     for (const d of context.subscriptions.splice(0)) d.dispose();
-    const savedPath = process.env.PATH;
-    process.env.PATH = ""; // the checkout's build, not one on PATH
+    const emptyHome = path.join(tmp, "empty-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const restoreHome = homeAt(emptyHome); // the checkout's build, not one on PATH or in ~/.local/bin
     try {
       await ext.activate(context);
       const key = fakeDocument(file, "").uri.toString();
@@ -353,7 +354,7 @@ describe.if(realCharmc !== undefined)("bundled client with the real charmc langu
       expect(state.output.some((l) => l.includes(`${realCharmc} lsp`))).toBe(true);
       await ext.deactivate();
     } finally {
-      process.env.PATH = savedPath;
+      restoreHome();
     }
   }, 90000);
 });
