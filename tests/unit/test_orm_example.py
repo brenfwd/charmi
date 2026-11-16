@@ -77,6 +77,19 @@ BAD = [
     ("SELECT * FROM users u JOIN posts p ON p.author = u.id", "*",
      "`*` names `id` twice: it is a column of both `u` and `p`\n"
      "  help: list the columns instead, renaming one: `p.id AS p_id`"),
+    ("SELECT name FROM users WHERE age >", ">", "`>` needs a value on its right"),
+    ("SELECT name FROM users WHERE age > 30 AND", "AND", "`AND` needs a condition after it"),
+    ("SELECT name FROM users WHERE IS NULL", "IS", "`IS` needs a value on its left"),
+    ("SELECT name FROM users WHERE name = age + 1", "age",
+     "cannot compare `name` (text) with an integer\n  help: compare `name` (text) with a value of that kind,"
+     " or bind a Charmi value as a `$parameter`"),
+    ("SELECT name FROM users WHERE age IN (1, \"x\")", "\"x\"",
+     "cannot compare `age` (an integer) with text\n  help: compare `age` (an integer) with a value of that kind,"
+     " or bind a Charmi value as a `$parameter`"),
+    ("SELECT name FROM users WHERE EXISTS (SELECT 1)", "EXISTS",
+     "EXISTS and subqueries are not supported yet\n  help: join the table instead, or run a second query"),
+    ("SELECT a.age, COUNT(*) AS n FROM users a JOIN users b ON a.id = b.id GROUP BY b.age", "a.age",
+     "`age` is neither grouped nor aggregated\n  help: add `GROUP BY age` or use it inside COUNT, SUM, MIN, MAX or AVG"),
 ]
 
 
@@ -121,6 +134,7 @@ const Emp = struct {
     @sql.primary_key pub id: i64,
     pub name: []u8,
     pub boss: ?i64,
+    pub level: i32,
 }
 
 const Db = sql.Database(struct { pub emps: Emp })
@@ -131,9 +145,9 @@ pub fn main(env: Env) !void {
     var db = Db.open(env.allocator(), ":memory:")?
     defer db.close()
     db.create_tables()?
-    let _ = db.insert(&Emp { id: 1, name: "Ada", boss: None })?
-    let _ = db.insert(&Emp { id: 2, name: "Bob", boss: Some(1) })?
-    let _ = db.insert(&Emp { id: 3, name: "caf\u{e9}'s", boss: Some(1) })?
+    let _ = db.insert(&Emp { id: 1, name: "Ada", boss: None, level: 3 })?
+    let _ = db.insert(&Emp { id: 2, name: "Bob", boss: Some(1), level: 1 })?
+    let _ = db.insert(&Emp { id: 3, name: "caf\u{e9}'s", boss: Some(1), level: 2 })?
     let pairs = db.query() { SELECT a.name, b.name AS boss_name FROM emps a LEFT JOIN emps b ON a.boss = b.id ORDER BY a.id }?
     defer pairs.deinit()
     for r in pairs.as_slice() {
@@ -153,6 +167,44 @@ pub fn main(env: Env) !void {
     let bosses = db.query() { SELECT boss, COUNT(*) AS n FROM emps GROUP BY boss HAVING COUNT(*) > $n }?
     defer bosses.deinit()
     for r in bosses.as_slice() { out.println("boss {} has {}", r.boss ?? 0, r.n)? }
+    // MIN/MAX keep the column's type; `a = b + $x` types `$x` and is checked; a sign after a comparison keeps its left side
+    let top = db.query() { SELECT MAX(level) FROM emps }?
+    defer top.deinit()
+    for r in top.as_slice() {
+        let max_level: i32 = r.max_level ?? 0
+        out.println("max {}", max_level)?
+    }
+    let d: i64 = 2
+    let sum = db.query() { SELECT name FROM emps WHERE level = id + $d AND level > -5 ORDER BY id }?
+    defer sum.deinit()
+    for r in sum.as_slice() { out.println("sum {}", &r.name)? }
+    // IN, BETWEEN, NOT LIKE, `_` and suffixes in numbers, case-insensitive names, an alias in ORDER BY
+    let sets = db.query() { SELECT name FROM emps WHERE id IN (1, $d) AND level BETWEEN 1 AND 2_0i32 AND name NOT LIKE "B%" }?
+    defer sets.deinit()
+    for r in sets.as_slice() { out.println("in {}", &r.name)? }
+    let loud = db.query() { SELECT NAME FROM EMPS E WHERE e.Level > 2 }?
+    defer loud.deinit()
+    for r in loud.as_slice() { out.println("loud {}", &r.name)? }
+    let last = db.query() { SELECT name AS who FROM emps ORDER BY who DESC LIMIT 1 }?
+    defer last.deinit()
+    for r in last.as_slice() { out.println("who {}", &r.who)? }
+    // two COUNTs over one column of a self-join get two names
+    let counts = db.query() { SELECT COUNT(a.id), COUNT(b.id) FROM emps a LEFT JOIN emps b ON a.boss = b.id }?
+    defer counts.deinit()
+    for r in counts.as_slice() { out.println("counts {} {}", r.count_id, r.count_b_id)? }
+    // a statement text that is not NUL-terminated
+    var st = db.connection().statement("SELECT sqlite_version()")?
+    defer st.reset()
+    if st.step()? { out.println("sqlite {}", st.column_text(0)?)? }
+    // a query inside a transaction
+    var tx = db.transaction()?
+    errdefer tx.rollback()
+    let inside = tx.query() { SELECT COUNT(*) AS n FROM emps }?
+    var n: i64 = 0
+    for r in inside.as_slice() { n = r.n }
+    inside.deinit()
+    out.println("tx {}", n)?
+    tx.commit()?
     Ok()
 }
 """
@@ -164,6 +216,67 @@ page Bob
 rest 3
 quoted 1
 boss 1 has 2
+max 3
+sum Ada
+in Ada
+loud Ada
+who café's
+counts 3 2
+sqlite {version}
+tx 3
+"""
+
+
+def sqlite_version() -> str:
+    """The version vendor/sqlite/VERSION names (`SQLite amalgamation 3.54.1 ..`)."""
+    with open(os.path.join(LIBRARY, "vendor", "sqlite", "VERSION"), encoding="utf-8") as f:
+        return re.match(r"SQLite amalgamation (\S+)", f.read()).group(1)
+
+
+# A fixed buffer too small for the connection's allocations: every size either runs or fails with an error
+# (the rows pushed before the failure are released by `List.push`, the row being pushed by the disposable Row).
+OOM_MAIN = r"""import orm.sql
+import std.heap
+import std.mem.Allocator
+
+const Emp = struct {
+    @sql.primary_key pub id: i64,
+    pub name: []u8,
+}
+
+const Db = sql.Database(struct { pub emps: Emp })
+
+fn run_in(alloc: Allocator) sql.DbError!usize {
+    var db = Db.open(alloc, ":memory:")?
+    defer db.close()
+    db.create_tables()?
+    let _ = db.insert(&Emp { id: 1, name: "Ada" })?
+    let _ = db.insert(&Emp { id: 2, name: "Bob" })?
+    let _ = db.insert(&Emp { id: 3, name: "Cy" })?
+    let rows = db.query() { SELECT name FROM emps }?
+    defer rows.deinit()
+    Ok(rows.len())
+}
+
+/// 0 when the buffer is too small for the work (any error), else the row count.
+fn attempt(buf: []mut u8) usize {
+    var fb = heap.FixedBuffer.init(buf)
+    match run_in(fb.allocator()) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    var small: [512]u8 = [0] ** 512
+    var big: [1048576]u8 = [0] ** 1048576
+    let a = attempt(&mut small)
+    let c = attempt(&mut big)
+    out.println("small {} big {}", a, c)?
+    Ok()
+}
 """
 
 
@@ -182,7 +295,24 @@ class QueryErrorTests(unittest.TestCase):
             package(d, RUN_MAIN)
             proc = charmc(d, "run")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(proc.stdout, RUN_OUT)
+        self.assertEqual(proc.stdout, RUN_OUT.replace("{version}", sqlite_version()))
+
+    def test_a_failing_allocator_leaves_no_row_behind(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
+            package(d, OOM_MAIN)
+            proc = charmc(d, "run")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "small 0 big 3\n")
+
+    def test_too_many_tables_is_an_error_at_the_field(self) -> None:
+        tables = "".join(f"pub t{i}: T, " for i in range(17))
+        with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
+            package(d, "import orm.sql\n\nconst T = struct { @sql.primary_key pub a: i64 }\n"
+                       f"const Db = sql.Database(struct {{ {tables}}})\n\n"
+                       "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
+            proc = charmc(d, "check", "src/main.charmi")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("error[C011]: too many tables for this example (at most 16)", proc.stderr)
 
     def test_the_doc_example_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:

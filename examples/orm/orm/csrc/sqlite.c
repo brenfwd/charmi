@@ -12,11 +12,16 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-static int utimes(const char *path, const struct timeval times[2]) {
+static int charmi_utimes(const char *path, const struct timeval times[2]) {
   (void)times;
   return utimensat(AT_FDCWD, path, 0, 0);
 }
+/* Not `static int utimes(..)`: a libc that declares `utimes` would conflict. */
+#define utimes charmi_utimes
 #endif
 #endif
 
 #include "../vendor/sqlite/sqlite3.c"
+#ifdef utimes
+#undef utimes
+#endif
