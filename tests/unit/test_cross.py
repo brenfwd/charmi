@@ -150,7 +150,7 @@ SYSTEM_LINK_LIBS = {"m", "c"}
 
 def std_link_libs() -> dict[str, list[str]]:
     """Every library a std module names in `@link("lib") extern "c" { ... }`,
-    with the functions that block declares (aws-lc's libcrypto and SQLite
+    with the functions that block declares (OpenSSL's libcrypto and libssl
     today; a module that adds one is stubbed without editing this test)."""
     libs: dict[str, list[str]] = {}
     for root, _, files in os.walk(os.path.join(REPO, "std")):
@@ -178,9 +178,9 @@ def stub_link_libs(tmp: str, triple: str) -> str:
     z = zig()
     assert z is not None
     libs = std_link_libs()
-    # std links aws-lc's libcrypto (std.awslc) and SQLite (std.sqlite3), both vendored, and no libssl: TLS stays in
-    # the package `crypto` (D-3043).  A module that adds a library is stubbed here without editing this test.
-    assert "ssl" not in libs, f"libssl is linked by std again: {sorted(libs)}"
+    # std links no foreign library since RSA and TLS moved to the package `crypto` (D-3043): a module that adds
+    # one is stubbed here without editing this test.
+    assert "crypto" not in libs and "ssl" not in libs, f"OpenSSL is linked by std again: {sorted(libs)}"
     for lib, fns in libs.items():
         src = os.path.join(d, lib + ".c")
         with open(src, "w", encoding="utf-8") as f:
