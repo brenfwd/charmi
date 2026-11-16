@@ -327,6 +327,23 @@ class CliTests(unittest.TestCase):
         good = run_cli(["test", path], env_extra={"CHARMI_FUZZ_SEED": "0x10", "CHARMI_FUZZ_CASES": "3"})
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
 
+    def test_many_tests_build_in_linear_memory(self):
+        """The generated runner is not linearity-checked: its blocks and tracked nodes both grow with the
+        test count, so the checker's dense state table was quadratic (1,500 tests: past 8 GB; std's 491:
+        4.3 GB).  The peak is the child's ru_maxrss, a count, not a timing."""
+        tests = "".join(f'test "t{i}" {{ testing.expect({i} >= 0)? }}\n' for i in range(1500))
+        path = self.write("many.charmi", "import std.testing\n\n" + tests)
+        peak = ("import resource, subprocess, sys\n"
+                "r = subprocess.run(sys.argv[1:], capture_output=True, text=True)\n"
+                "print(r.returncode, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\n"
+                "sys.stderr.write(r.stdout[-2000:] + r.stderr[-2000:])\n")
+        proc = subprocess.run([sys.executable, "-I", "-c", peak] + compiler.command()
+                              + ["test", path, "--no-run", "--no-cache"],
+                              cwd=ROOT, capture_output=True, text=True, timeout=300)
+        rc, kb = proc.stdout.split()
+        self.assertEqual(rc, "0", proc.stderr)
+        self.assertLess(int(kb), 1024 * 1024, "peak RSS of `charmc test` on 1,500 tests, in KB")
+
 
 if __name__ == "__main__":
     unittest.main()
