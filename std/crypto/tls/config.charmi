@@ -1,0 +1,767 @@
+// TLS configuration (plan awslc-safe 1.8, slice T1): `ClientConfig` and `ServerConfig` are
+// immutable, refcounted handles over an `SSL_CTX` (`clone()` is cheap, any thread may open
+// sessions from one); a builder sets the rest.  Defaults are the safe ones: TLS 1.3 only (1.2 is
+// `min_version(Version.Tls12)`), no 0-RTT ever, system roots, the host name always checked.
+//
+//     let cfg = ClientConfig.default(alloc)?                       // system roots, SNI, host check
+//     let mtls = ClientConfig.builder(alloc).roots(ca).identity(id).alpn(["h2"]).build()?
+//     let srv = ServerConfig.from_pem(alloc, cert_pem, key_pem)?   // a server in one line
+//     let srv = ServerConfig.builder(alloc).identity(id).client_auth(ClientAuth.Require(ca)).build()?
+//
+// Turning verification off is deliberately loud: `builder.insecure().skip_verify()`.
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.crypto.keys.PrivateKey
+import std.crypto.pem
+import std.crypto.tls.error.TlsError
+import std.crypto.tls.session.Session
+import std.crypto.tls.stream.Stream
+import std.crypto.tls.types
+import std.crypto.tls.types.Handle
+import std.crypto.tls.types.PeerVerifier
+import std.crypto.tls.types.Shared
+import std.crypto.tls.types.SniEntry
+import std.crypto.tls.types.Version
+import std.crypto.x509.Cert
+import std.crypto.x509.Chain
+import std.crypto.x509.Roots
+import std.mem
+import std.sys
+import std.testing
+
+const Allocator = mem.Allocator
+// OPENSSL_NPN_NEGOTIATED: SSL_select_next_proto found a shared protocol.
+const NPN_NEGOTIATED: i32 = 1
+
+/// A certificate chain (leaf first) with its private key.
+pub const Identity = linear struct {
+    chain: Chain,
+    key: PrivateKey,
+
+    /// Reads a chain and an unencrypted key from PEM text.
+    pub fn from_pem(alloc: Allocator, cert_pem: []u8, key_pem: []u8) CryptoError!Identity {
+        let chain = Chain.from_pem(alloc, cert_pem)?
+        match PrivateKey.from_pem(key_pem) {
+            Ok(key) => Ok(Identity { chain: chain, key: key }),
+            Err(e) => {
+                chain.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Pairs an existing chain and key.
+    pub fn new(chain: Chain, key: PrivateKey) Identity { Identity { chain: chain, key: key } }
+
+    pub fn deinit(self: Self) void {
+        let Identity { chain, key } = self
+        chain.deinit()
+        key.deinit()
+    }
+}
+
+/// Whether a server asks clients for a certificate.
+pub const ClientAuth = enum {
+    /// No client certificate is requested.
+    None,
+    /// One is requested and verified against these roots when sent (the peer may omit it).
+    Optional(Roots),
+    /// One is required and verified against these roots (mTLS).
+    Require(Roots),
+}
+
+// -- context helpers ------------------------------------------------------------
+
+// A context limited to `min..max`, with 0-RTT off.
+fn new_ctx(min: Version, max: Version) CryptoError!*mut c.SSL_CTX {
+    // SAFETY: a method table or NULL.
+    let method = unsafe { c.TLS_method() } ?? return Err(error.take(CryptoError.Rng))
+    // SAFETY: a fresh context or NULL.
+    let ctx = unsafe { c.SSL_CTX_new(method) } ?? return Err(error.take(CryptoError.Rng))
+    // SAFETY: `ctx` is live; versions are valid protocol numbers.
+    let a = unsafe { c.SSL_CTX_set_min_proto_version(ctx, version_code(min)) }
+    let b = unsafe { c.SSL_CTX_set_max_proto_version(ctx, version_code(max)) }
+    unsafe { c.SSL_CTX_set_early_data_enabled(ctx, 0) }
+    if a != 1 or b != 1 {
+        let e = error.take(CryptoError.InvalidLength)
+        free_ctx(ctx)
+        return Err(e)
+    }
+    Ok(ctx)
+}
+
+fn version_code(v: Version) u16 {
+    match v {
+        Version.Tls12 => 771,
+        Version.Tls13 => 772,
+    }
+}
+
+fn free_ctx(ctx: *mut c.SSL_CTX) void {
+    // SAFETY: the one reference is released once.
+    unsafe { c.SSL_CTX_free(ctx) }
+}
+
+// Installs `id` as the context's certificate, chain and key.
+fn use_identity(ctx: *mut c.SSL_CTX, chain: &Chain, key: &PrivateKey) CryptoError!void {
+    let leaf = chain.leaf() ?? return Err(CryptoError.BadEncoding)
+    // SAFETY: context, certificate and key are live; aws-lc takes its own references.
+    let a = unsafe { c.SSL_CTX_use_certificate(ctx, leaf.raw()) }
+    let b = unsafe { c.SSL_CTX_use_PrivateKey(ctx, key.raw()) }
+    leaf.deinit()
+    if a != 1 or b != 1 { return Err(error.take(CryptoError.BadKey)) }
+    var i: usize = 1
+    while i < chain.len() {
+        let cert = chain.get(i) ?? break
+        // SAFETY: `add_extra_chain_cert` consumes one reference: take one for it, then release ours.
+        let _ = unsafe { c.X509_up_ref(cert.raw()) }
+        let ok = unsafe { c.SSL_CTX_add_extra_chain_cert(ctx, cert.raw()) }
+        cert.deinit()
+        if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+        i = i +% 1
+    }
+    // SAFETY: `ctx` is live.
+    if unsafe { c.SSL_CTX_check_private_key(ctx as *c.SSL_CTX) } != 1 {
+        return Err(error.take(CryptoError.BadKey))
+    }
+    Ok()
+}
+
+// Makes the context verify peers (`mode`) against `roots`.
+fn use_roots(ctx: *mut c.SSL_CTX, roots: &Roots, mode: i32) CryptoError!void {
+    // SAFETY: `ctx` and the store are live; aws-lc takes its own reference.
+    let ok = unsafe { c.SSL_CTX_set1_verify_cert_store(ctx, roots.raw()) }
+    if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+    unsafe { c.SSL_CTX_set_verify(ctx, mode, None) }
+    Ok()
+}
+
+fn out_of_memory(_e: mem.AllocError) CryptoError { pem.oom() }
+
+// Appends the ALPN protocols `protos` to `out` in wire format (each length-prefixed); an empty
+// name or one over 255 bytes is `InvalidLength`.
+fn append_alpn(out: &mut List(u8), protos: [][]u8) CryptoError!void {
+    for p in protos {
+        let len = u8.try_from(p.len) ?? return Err(CryptoError.InvalidLength)
+        if len == 0 { return Err(CryptoError.InvalidLength) }
+        out.push(len).map_err(out_of_memory)?
+        out.extend_from_slice(p).map_err(out_of_memory)?
+    }
+    Ok()
+}
+
+// Handshakes `stream`; a failure closes it.
+fn shake(comptime T: type, stream: Stream(T)) TlsError!Stream(T) {
+    var s = stream
+    match s.handshake() {
+        Ok(_) => Ok(s),
+        Err(e) => {
+            s.close()
+            Err(e)
+        },
+    }
+}
+
+// -- client -----------------------------------------------------------------------
+
+/// A client configuration: opens `Session`s for any server name.
+pub const ClientConfig = linear struct {
+    ctx: *mut c.SSL_CTX,
+    shared: Handle,
+
+    /// System roots, TLS 1.3, SNI and the host name checked, no client certificate.
+    pub fn default(alloc: Allocator) CryptoError!ClientConfig {
+        ClientConfig.builder(alloc).build()
+    }
+
+    /// A builder for the rest.
+    pub fn builder(alloc: Allocator) ClientBuilder {
+        ClientBuilder {
+            alloc: alloc,
+            roots: None,
+            identity: None,
+            alpn: List(u8).init(alloc),
+            min: Version.Tls13,
+            max: Version.Tls13,
+            verify: true,
+            verifier: None,
+            failed: None,
+        }
+    }
+
+    /// A session that connects to `server_name` (a host name or an IP address): it is sent as SNI
+    /// and must match the server's certificate.
+    pub fn session(self: &Self, server_name: []u8) TlsError!Session {
+        Session.open(self.ctx, self.shared, false, server_name).map_err(TlsError.Crypto)
+    }
+
+    /// Runs a client handshake over `io` (a `net.TcpStream`) for `host` and returns the blocking
+    /// stream; on failure the transport is closed.
+    pub fn connect(self: &Self, comptime T: type, io: T, host: []u8) TlsError!Stream(T) {
+        let session = match self.session(host) {
+            Ok(s) => s,
+            Err(e) => {
+                io.close()
+                return Err(e)
+            },
+        }
+        shake(T, Stream(T).new(session, io))
+    }
+
+    /// Another handle on the same configuration.
+    pub fn clone(self: &Self) ClientConfig {
+        // SAFETY: the context is live; the new reference is released by the clone's deinit.
+        let _ = unsafe { c.SSL_CTX_up_ref(self.ctx) }
+        types.retain(self.shared)
+        ClientConfig { ctx: self.ctx, shared: self.shared }
+    }
+
+    pub fn deinit(self: Self) void {
+        let ClientConfig { ctx, shared } = self
+        free_ctx(ctx)
+        types.release(shared)
+    }
+}
+
+/// Builds a `ClientConfig`.  Every method consumes the builder and returns it.
+pub const ClientBuilder = linear struct {
+    alloc: Allocator,
+    roots: ?Roots,
+    identity: ?Identity,
+    alpn: List(u8),
+    min: Version,
+    max: Version,
+    verify: bool,
+    verifier: ?PeerVerifier,
+    failed: ?CryptoError,
+
+    /// Trust these roots instead of the system's.
+    pub fn roots(self: Self, r: Roots) ClientBuilder {
+        var b = self
+        if b.roots is Some(old) { old.deinit() }
+        b.roots = Some(r)
+        b
+    }
+
+    /// Present this certificate chain and key when the server asks (mTLS).
+    pub fn identity(self: Self, id: Identity) ClientBuilder {
+        var b = self
+        if b.identity is Some(old) { old.deinit() }
+        b.identity = Some(id)
+        b
+    }
+
+    /// Offer these application protocols (ALPN), most preferred first: `["h2", "http/1.1"]`.
+    pub fn alpn(self: Self, protos: [][]u8) ClientBuilder {
+        var b = self
+        b.alpn.clear()
+        match append_alpn(&mut b.alpn, protos) {
+            Ok(_) => {},
+            Err(e) => {
+                b.failed = Some(e)
+            },
+        }
+        b
+    }
+
+    /// The oldest version to accept (`Version.Tls12` is the opt-in).
+    pub fn min_version(self: Self, v: Version) ClientBuilder {
+        var b = self
+        b.min = v
+        b
+    }
+
+    /// The newest version to use.
+    pub fn max_version(self: Self, v: Version) ClientBuilder {
+        var b = self
+        b.max = v
+        b
+    }
+
+    /// A check on the verified server (a pinned fingerprint, a SPIFFE id) run after the handshake.
+    pub fn peer_verifier(self: Self, hook: PeerVerifier) ClientBuilder {
+        var b = self
+        b.verifier = Some(hook)
+        b
+    }
+
+    /// The doorway to turning verification off.  The name is the warning.
+    pub fn insecure(self: Self) Insecure { Insecure { builder: self } }
+
+    /// The configuration, or why it cannot be made.
+    pub fn build(self: Self) CryptoError!ClientConfig {
+        let ClientBuilder { alloc, roots, identity, alpn, min, max, verify, verifier, failed } =
+            self
+        build_client(alloc, roots, identity, alpn, min, max, verify, verifier, failed)
+    }
+}
+
+/// A `ClientBuilder` about to be made insecure: only `skip_verify` leaves it.
+pub const Insecure = linear struct {
+    builder: ClientBuilder,
+
+    /// Accept any server certificate (any host, any issuer, any date).  Anyone on the network path can
+    /// then impersonate the server and read everything: use it for tests against throwaway servers only.
+    pub fn skip_verify(self: Self) ClientBuilder {
+        let Insecure { builder } = self
+        var b = builder
+        b.verify = false
+        b
+    }
+}
+
+// Builds the configuration, consuming the builder's parts.
+fn build_client(
+    alloc: Allocator,
+    roots: ?Roots,
+    identity: ?Identity,
+    alpn: List(u8),
+    min: Version,
+    max: Version,
+    verify: bool,
+    verifier: ?PeerVerifier,
+    failed: ?CryptoError,
+) CryptoError!ClientConfig {
+    let ctx = client_context(&roots, &identity, &alpn, min, max, verify, failed)
+    if roots is Some(x) { x.deinit() }
+    if identity is Some(x) { x.deinit() }
+    alpn.deinit()
+    match ctx {
+        Ok(p) => client_with_state(p, alloc, verifier),
+        Err(e) => Err(e),
+    }
+}
+
+// The context for a client builder's settings.
+fn client_context(
+    roots: &?Roots,
+    identity: &?Identity,
+    alpn: &List(u8),
+    min: Version,
+    max: Version,
+    verify: bool,
+    failed: ?CryptoError,
+) CryptoError!*mut c.SSL_CTX {
+    if failed is Some(e) { return Err(e) }
+    let ctx = new_ctx(min, max)?
+    match client_setup(ctx, roots, identity, alpn, verify) {
+        Ok(_) => Ok(ctx),
+        Err(e) => {
+            free_ctx(ctx)
+            Err(e)
+        },
+    }
+}
+
+// Pairs `ctx` (consumed) with its shared state.
+fn client_with_state(
+    ctx: *mut c.SSL_CTX,
+    alloc: Allocator,
+    verifier: ?PeerVerifier,
+) CryptoError!ClientConfig {
+    let shared = match Shared.create(
+        alloc,
+        List(u8).init(alloc),
+        List(SniEntry).init(alloc),
+        verifier,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            free_ctx(ctx)
+            return Err(e)
+        },
+    }
+    Ok(ClientConfig { ctx: ctx, shared: shared })
+}
+
+fn client_setup(
+    ctx: *mut c.SSL_CTX,
+    roots: &?Roots,
+    identity: &?Identity,
+    alpn: &List(u8),
+    verify: bool,
+) CryptoError!void {
+    if verify {
+        match roots {
+            Some(r) => use_roots(ctx, r, c.SSL_VERIFY_PEER)?,
+            None => {
+                let sys_roots = Roots.system()?
+                let r = use_roots(ctx, &sys_roots, c.SSL_VERIFY_PEER)
+                sys_roots.deinit()
+                r?
+            },
+        }
+    } else {
+        // SAFETY: `ctx` is live.
+        unsafe { c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, None) }
+    }
+    if identity is Some(id) { use_identity(ctx, &id.chain, &id.key)? }
+    if alpn.len() > 0 {
+        // SAFETY: `ctx` is live; the list is `len` readable bytes, copied.
+        let r = unsafe { c.SSL_CTX_set_alpn_protos(ctx, alpn.as_slice().ptr, alpn.len()) }
+        if r != 0 { return Err(error.take(CryptoError.InvalidLength)) }
+    }
+    Ok()
+}
+
+// -- server -----------------------------------------------------------------------
+
+/// A server configuration: opens `Session`s for incoming connections.
+pub const ServerConfig = linear struct {
+    ctx: *mut c.SSL_CTX,
+    shared: Handle,
+
+    /// A server from a PEM certificate chain and an unencrypted PEM key: TLS 1.3, no client
+    /// certificate.
+    pub fn from_pem(alloc: Allocator, cert_pem: []u8, key_pem: []u8) CryptoError!ServerConfig {
+        let id = Identity.from_pem(alloc, cert_pem, key_pem)?
+        ServerConfig.builder(alloc).identity(id).build()
+    }
+
+    /// A builder for the rest.
+    pub fn builder(alloc: Allocator) ServerBuilder {
+        ServerBuilder {
+            alloc: alloc,
+            identity: None,
+            names: List(SniEntry).init(alloc),
+            auth: ClientAuth.None,
+            alpn: List(u8).init(alloc),
+            min: Version.Tls13,
+            max: Version.Tls13,
+            verifier: None,
+            failed: None,
+        }
+    }
+
+    /// A session for one accepted connection.
+    pub fn session(self: &Self) TlsError!Session {
+        Session.open(self.ctx, self.shared, true, "").map_err(TlsError.Crypto)
+    }
+
+    /// Runs a server handshake over the accepted `io` and returns the blocking stream; on failure
+    /// the transport is closed.
+    pub fn accept(self: &Self, comptime T: type, io: T) TlsError!Stream(T) {
+        let session = match self.session() {
+            Ok(s) => s,
+            Err(e) => {
+                io.close()
+                return Err(e)
+            },
+        }
+        shake(T, Stream(T).new(session, io))
+    }
+
+    /// Another handle on the same configuration.
+    pub fn clone(self: &Self) ServerConfig {
+        // SAFETY: the context is live; the new reference is released by the clone's deinit.
+        let _ = unsafe { c.SSL_CTX_up_ref(self.ctx) }
+        types.retain(self.shared)
+        ServerConfig { ctx: self.ctx, shared: self.shared }
+    }
+
+    pub fn deinit(self: Self) void {
+        let ServerConfig { ctx, shared } = self
+        free_ctx(ctx)
+        types.release(shared)
+    }
+}
+
+/// Builds a `ServerConfig`.  Every method consumes the builder and returns it.
+pub const ServerBuilder = linear struct {
+    alloc: Allocator,
+    identity: ?Identity,
+    names: List(SniEntry),
+    auth: ClientAuth,
+    alpn: List(u8),
+    min: Version,
+    max: Version,
+    verifier: ?PeerVerifier,
+    failed: ?CryptoError,
+
+    /// The certificate chain and key every client gets unless SNI picks another.
+    pub fn identity(self: Self, id: Identity) ServerBuilder {
+        var b = self
+        if b.identity is Some(old) { old.deinit() }
+        b.identity = Some(id)
+        b
+    }
+
+    /// The identity for clients that ask for `host` (exact name, any case); several hosts, one server.
+    pub fn identity_for(self: Self, host: []u8, id: Identity) ServerBuilder {
+        var b = self
+        let Identity { chain, key } = id
+        var name = List(u8).init(b.alloc)
+        let copied = name.extend_from_slice(host).map_err(out_of_memory)
+        match copied {
+            Ok(_) => {},
+            Err(e) => {
+                b.failed = Some(e)
+                name.deinit()
+                chain.deinit()
+                key.deinit()
+                return b
+            },
+        }
+        let entry = SniEntry { name: name, chain: chain, key: key }
+        match b.names.try_push(entry) {
+            Ok(_) => {},
+            Err(lost) => {
+                b.failed = Some(pem.oom())
+                let (_, back) = lost
+                back.deinit()
+            },
+        }
+        b
+    }
+
+    /// Whether and how clients present certificates (mTLS): `ClientAuth.Require(roots)`.
+    pub fn client_auth(self: Self, auth: ClientAuth) ServerBuilder {
+        var b = self
+        release_auth(b.auth)
+        b.auth = auth
+        b
+    }
+
+    /// The application protocols the server speaks (ALPN), most preferred first.  A client that
+    /// offers none of them is refused.
+    pub fn alpn(self: Self, protos: [][]u8) ServerBuilder {
+        var b = self
+        b.alpn.clear()
+        match append_alpn(&mut b.alpn, protos) {
+            Ok(_) => {},
+            Err(e) => {
+                b.failed = Some(e)
+            },
+        }
+        b
+    }
+
+    /// The oldest version to accept (`Version.Tls12` is the opt-in).
+    pub fn min_version(self: Self, v: Version) ServerBuilder {
+        var b = self
+        b.min = v
+        b
+    }
+
+    /// The newest version to use.
+    pub fn max_version(self: Self, v: Version) ServerBuilder {
+        var b = self
+        b.max = v
+        b
+    }
+
+    /// A check on the verified client (a SPIFFE id allow-list) run after the handshake, only for
+    /// clients that presented a certificate.
+    pub fn peer_verifier(self: Self, hook: PeerVerifier) ServerBuilder {
+        var b = self
+        b.verifier = Some(hook)
+        b
+    }
+
+    /// The configuration, or why it cannot be made.
+    pub fn build(self: Self) CryptoError!ServerConfig {
+        let ServerBuilder { alloc, identity, names, auth, alpn, min, max, verifier, failed } = self
+        let ctx = server_context(&identity, &names, &auth, min, max, failed)
+        if identity is Some(x) { x.deinit() }
+        release_auth(auth)
+        match ctx {
+            Ok(p) => server_with_state(p, alloc, alpn, names, verifier),
+            Err(e) => {
+                alpn.deinit()
+                names.deinit()
+                Err(e)
+            },
+        }
+    }
+}
+
+fn release_auth(auth: ClientAuth) void {
+    match auth {
+        ClientAuth.None => {},
+        ClientAuth.Optional(r) => r.deinit(),
+        ClientAuth.Require(r) => r.deinit(),
+    }
+}
+
+// The context for a server builder's settings.
+fn server_context(
+    identity: &?Identity,
+    names: &List(SniEntry),
+    auth: &ClientAuth,
+    min: Version,
+    max: Version,
+    failed: ?CryptoError,
+) CryptoError!*mut c.SSL_CTX {
+    if failed is Some(e) { return Err(e) }
+    let ctx = new_ctx(min, max)?
+    match server_setup(ctx, identity, names, auth) {
+        Ok(_) => Ok(ctx),
+        Err(e) => {
+            free_ctx(ctx)
+            Err(e)
+        },
+    }
+}
+
+fn server_setup(
+    ctx: *mut c.SSL_CTX,
+    identity: &?Identity,
+    names: &List(SniEntry),
+    auth: &ClientAuth,
+) CryptoError!void {
+    // The default identity: the one given, else the first named one.
+    match identity {
+        Some(id) => use_identity(ctx, &id.chain, &id.key)?,
+        None => {
+            let first = names.get(0) ?? return Err(CryptoError.BadKey)
+            use_identity(ctx, &first.chain, &first.key)?
+        },
+    }
+    match auth {
+        ClientAuth.None => {},
+        ClientAuth.Optional(r) => use_roots(ctx, r, c.SSL_VERIFY_PEER)?,
+        ClientAuth.Require(r) => use_roots(
+            ctx,
+            r,
+            c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+        )?,
+    }
+    Ok()
+}
+
+// Pairs `ctx` (consumed) with its shared state and wires the ALPN and SNI callbacks to it.
+fn server_with_state(
+    ctx: *mut c.SSL_CTX,
+    alloc: Allocator,
+    alpn: List(u8),
+    names: List(SniEntry),
+    verifier: ?PeerVerifier,
+) CryptoError!ServerConfig {
+    let wants_alpn = alpn.len() > 0
+    let wants_names = names.len() > 0
+    let shared = match Shared.create(alloc, alpn, names, verifier) {
+        Ok(s) => s,
+        Err(e) => {
+            free_ctx(ctx)
+            return Err(e)
+        },
+    }
+    // The callbacks read the state through this handle; every session holds a reference to it, so
+    // it outlives any handshake.
+    let arg = shared
+    if wants_alpn { unsafe { c.SSL_CTX_set_alpn_select_cb(ctx, select_alpn, arg) } }
+    if wants_names {
+        unsafe {
+            let _ = c.SSL_CTX_set_tlsext_servername_callback(ctx, select_identity)
+            let _ = c.SSL_CTX_set_tlsext_servername_arg(ctx, arg)
+        }
+    }
+    Ok(ServerConfig { ctx: ctx, shared: shared })
+}
+
+// aws-lc's ALPN callback (it prefers the first list it is given, so ours goes first): the first protocol of the server's list the client also offered; no
+// overlap is a fatal `no_application_protocol` alert.
+extern "c" fn select_alpn(
+    _ssl: ?*mut c.ssl_st,
+    out: ?*mut ?*u8,
+    out_len: ?*mut u8,
+    offered: ?*u8,
+    offered_len: u32,
+    arg: ?*mut u8,
+) i32 {
+    let fatal = c.SSL_TLSEXT_ERR_ALERT_FATAL
+    let a = arg ?? return fatal
+    let o = out ?? return fatal
+    let ol = out_len ?? return fatal
+    let theirs = offered ?? return fatal
+    // `arg` is the handle this callback was installed with; the session holds a reference.
+    let shared = types.shared_of(a)
+    let mine = shared.alpn.as_slice()
+    let mine_len = u32.try_from(mine.len) ?? return fatal
+    // SAFETY: both lists are readable for their lengths; the chosen bytes point into `offered`.
+    let r = unsafe {
+        c.SSL_select_next_proto(
+            @bit_cast(*mut ?*mut u8, o),
+            ol,
+            mine.ptr,
+            mine_len,
+            theirs,
+            offered_len,
+        )
+    }
+    if r == NPN_NEGOTIATED { c.SSL_TLSEXT_ERR_OK } else { fatal }
+}
+
+// aws-lc's SNI callback: switches the connection to the identity registered for the client's name
+// (no match keeps the default identity).
+extern "c" fn select_identity(ssl: ?*mut c.ssl_st, _alert: ?*mut i32, arg: ?*mut u8) i32 {
+    let ok = c.SSL_TLSEXT_ERR_OK
+    let s = ssl ?? return ok
+    let a = arg ?? return ok
+    let shared = types.shared_of(a)
+    // SAFETY: `s` is the live connection; the name is a NUL-terminated string it owns.
+    let name = unsafe { c.SSL_get_servername(@bit_cast(*c.SSL, s), c.TLSEXT_NAMETYPE_host_name) }
+    let p = name ?? return ok
+    let text = unsafe { @bit_cast(*u8, p) }
+    let len = unsafe { sys.strlen(text) }
+    // SAFETY: `len` readable bytes at `text`.
+    let wanted = unsafe { mem.from_raw_parts(u8, text, len) }
+    for e in shared.names.as_slice() {
+        if same_host(e.name.as_slice(), wanted) {
+            if switch_identity(s, &e.chain, &e.key) is Err(_) {
+                return c.SSL_TLSEXT_ERR_ALERT_FATAL
+            }
+            return ok
+        }
+    }
+    ok
+}
+
+// Host names compare ASCII-case-insensitively.
+fn same_host(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if lower(a[i]) != lower(b[i]) { return false }
+    }
+    true
+}
+
+fn lower(b: u8) u8 {
+    if b >= 65 and b <= 90 { b + 32 } else { b }
+}
+
+// Makes the connection present `chain` and `key`.
+fn switch_identity(ssl: *mut c.ssl_st, chain: &Chain, key: &PrivateKey) CryptoError!void {
+    let leaf = chain.leaf() ?? return Err(CryptoError.BadEncoding)
+    // SAFETY: connection, certificate and key are live; aws-lc takes its own references.
+    let a = unsafe { c.SSL_use_certificate(ssl, leaf.raw()) }
+    let b = unsafe { c.SSL_use_PrivateKey(ssl, key.raw()) }
+    leaf.deinit()
+    if a != 1 or b != 1 { return Err(error.take(CryptoError.BadKey)) }
+    // The default identity's intermediates must not follow the new leaf.
+    let empty = unsafe { c.OPENSSL_sk_new_null() } ?? return Err(error.take(CryptoError.Rng))
+    let cleared = unsafe { c.SSL_set1_chain(ssl, @bit_cast(*mut c.stack_st_X509, empty)) }
+    unsafe { c.OPENSSL_sk_free(empty) }
+    if cleared != 1 { return Err(error.take(CryptoError.BadKey)) }
+    var i: usize = 1
+    while i < chain.len() {
+        let cert = chain.get(i) ?? break
+        // SAFETY: `add1` takes its own reference.
+        let ok = unsafe { c.SSL_add1_chain_cert(ssl, cert.raw()) }
+        cert.deinit()
+        if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+        i = i +% 1
+    }
+    Ok()
+}
+
+test "ALPN protocols are length-prefixed and bounded" (alloc: Allocator) {
+    var wire = List(u8).init(alloc)
+    defer wire.deinit()
+    append_alpn(&mut wire, &["h2", "http/1.1"])?
+    testing.expect(wire.as_slice() == "\x02h2\x08http/1.1")?
+    testing.expect(append_alpn(&mut wire, &[""]) is Err(_))?
+}

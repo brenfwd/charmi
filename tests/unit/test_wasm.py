@@ -46,6 +46,7 @@ import targets
 from tests import compiler
 from tests.procs import corpus_slice, corpus_wide, scaled, workers
 from tests.run_tests import parse_expectations
+from tests.stdgraph import reaches
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRIPLE = "wasm32-wasi"
@@ -795,6 +796,9 @@ def corpus_one(path: str) -> tuple[str, str]:
         if r.returncode != 0 or not os.path.exists(wasm):
             text = r.stdout + r.stderr
             if CORPUS_SKIP_RE.search(text) and "is not available on" in text:
+                return ("skip", text[-500:])
+            if reaches(path, "awslc"):
+                # aws-lc has no wasm32-wasi build to link until the lane awslc-m4a
                 return ("skip", text[-500:])
             return ("build", text[-3000:])
         try:

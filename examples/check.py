@@ -228,11 +228,11 @@ def extern_names(path):
 
 def make_stubs(tmp):
     """Per cross target, a directory holding a do-nothing libcrypto and
-    libz (every function packages/crypto/src/openssl.charmi and
+    libz (every function std/awslc.charmi and
     examples/bindings/zlib.charmi declare): the cross builds link, the host
     still runs against the real libraries."""
     zig = shutil.which("zig")
-    libs = {"crypto": extern_names(os.path.join(ROOT, "packages", "crypto", "src", "openssl.charmi")),
+    libs = {"crypto": extern_names(os.path.join(ROOT, "std", "awslc.charmi")),
             "z": extern_names(os.path.join(HERE, "bindings", "zlib.charmi"))}
     for triple, _llvm, zt in CROSS:
         d = os.path.join(tmp, triple)
@@ -286,16 +286,12 @@ def check_cross(target_args, cwd):
 
 
 # The examples also built `--static` (LLVM-libc, phase 7d) when the cache
-# tools/llvm_libc_build.py fills exists; a program that links OpenSSL also needs the entry
-# tools/openssl_build.py fills (phase 7e); the only example that does is the package
-# examples/packages/crypto_rsa, which tests/unit/test_openssl.py builds statically.
+# tools/llvm_libc_build.py fills exists.
 STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi")
-STATIC_NEEDS_OPENSSL = ()
 
 
 def static_libc_note(name=""):
-    """None when LLVM-libc (and, for an example that uses std.crypto, OpenSSL)
-    is in the cache; else why the static builds are skipped."""
+    """None when LLVM-libc is in the cache; else why the static builds are skipped."""
     import platform
     if sys.platform != "linux":
         return "static builds are Linux-only (decisions D-447)"
@@ -303,20 +299,18 @@ def static_libc_note(name=""):
     root = os.environ.get("CHARMI_LLVM_LIBC_CACHE", "").strip() or os.path.join(
         os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
 
-    def entry(openssl):
+    def entry():
         try:
             names = sorted(os.listdir(root))
         except OSError:
             return ""
         for n in names:
-            if n.startswith("openssl-") == openssl and ("-" + arch + "-") in n and os.path.isfile(os.path.join(root, n, "COMPLETE")):
+            if not n.startswith(("openssl-", "awslc-", "sqlite-")) and ("-" + arch + "-") in n and os.path.isfile(os.path.join(root, n, "COMPLETE")):
                 return os.path.join(root, n)
         return ""
 
-    if os.environ.get("CHARMI_LLVM_LIBC", "").strip() == "" and entry(False) == "":
+    if os.environ.get("CHARMI_LLVM_LIBC", "").strip() == "" and entry() == "":
         return "no LLVM-libc in `" + root + "` (`uv run python tools/llvm_libc_build.py`)"
-    if name in STATIC_NEEDS_OPENSSL and os.environ.get("CHARMI_OPENSSL", "").strip() == "" and entry(True) == "":
-        return "no OpenSSL in `" + root + "` (`uv run python tools/openssl_build.py`)"
 
 
 def check_static(path):

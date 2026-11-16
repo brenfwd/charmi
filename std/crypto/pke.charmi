@@ -1,0 +1,291 @@
+// std.crypto.pke: RSA public-key encryption over aws-lc (plan awslc-safe 1.6, slice R).
+//
+//     pke.encrypt_oaep(&public, .Sha256, msg, label, &mut ct)?
+//     pke.decrypt_oaep(&private, .Sha256, ct.as_slice(), label, &mut plain)?
+//
+// OAEP is the mode to use: the digest is part of the call (a ciphertext made under one
+// digest or label does not open under another) and keys under 2048 bits are refused
+// (`BadKey`).  PKCS#1 v1.5 encryption is here only because some protocols still demand it
+// (Minecraft's login): the functions are named `legacy_pkcs1_*`, accept the 1024-bit keys
+// those protocols use, and are not FIPS approved.  Every decrypt failure is `BadTag` with no
+// detail (a padding oracle needs the reason; there is none).  The plaintext is secret
+// material: wipe it (`ct.zero`) when done.
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.algo
+import std.crypto.algo.HashAlgo
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.crypto.mac
+import std.crypto.pem
+import std.crypto.sign.rsa
+import std.crypto.sign.rsa.RsaPrivateKey
+import std.crypto.sign.rsa.RsaPublicKey
+import std.testing
+
+// Which direction and padding an operation runs.
+const Mode = enum { Encrypt, Decrypt }
+
+// OAEP parameters: the digest (also MGF1's) and the label.
+const Oaep = struct { md: *c.EVP_MD, label: []u8 }
+
+/// Encrypts `msg` (at most `bits/8 - 2*digest - 2` bytes) under OAEP with `label` (may be
+/// empty) and appends the ciphertext, `bits/8` bytes, to `out`.
+pub fn encrypt_oaep(
+    key: &RsaPublicKey,
+    comptime a: HashAlgo,
+    msg: []u8,
+    label: []u8,
+    out: &mut List(u8),
+) CryptoError!void {
+    if not algo.approved(a) { return Err(CryptoError.NotFipsApproved) }
+    if key.bits() < rsa.MIN_SIGN_BITS { return Err(CryptoError.BadKey) }
+    run(key.raw(), Mode.Encrypt, Some(Oaep { md: mac.md_of(a)?, label: label }), msg, out)
+}
+
+/// Decrypts an OAEP ciphertext made with the same digest and label and appends the plaintext
+/// to `out`.  `Err(BadTag)` for any failure.
+pub fn decrypt_oaep(
+    key: &RsaPrivateKey,
+    comptime a: HashAlgo,
+    ct: []u8,
+    label: []u8,
+    out: &mut List(u8),
+) CryptoError!void {
+    if not algo.approved(a) { return Err(CryptoError.NotFipsApproved) }
+    if key.bits() < rsa.MIN_SIGN_BITS { return Err(CryptoError.BadKey) }
+    run(key.raw(), Mode.Decrypt, Some(Oaep { md: mac.md_of(a)?, label: label }), ct, out)
+}
+
+/// RSAES-PKCS1-v1_5 encryption, for protocols that mandate it.  Not FIPS approved.
+pub fn legacy_pkcs1_encrypt(key: &RsaPublicKey, msg: []u8, out: &mut List(u8)) CryptoError!void {
+    run(key.raw(), Mode.Encrypt, None, msg, out)
+}
+
+/// RSAES-PKCS1-v1_5 decryption.  `Err(BadTag)` for any failure.
+pub fn legacy_pkcs1_decrypt(key: &RsaPrivateKey, ct: []u8, out: &mut List(u8)) CryptoError!void {
+    run(key.raw(), Mode.Decrypt, None, ct, out)
+}
+
+fn run(
+    key: *mut c.EVP_PKEY,
+    mode: Mode,
+    oaep: ?Oaep,
+    input: []u8,
+    out: &mut List(u8),
+) CryptoError!void {
+    // SAFETY: a fresh context or NULL; no engine.
+    let ctx = unsafe { c.EVP_PKEY_CTX_new(key, rsa.null_engine()) }
+        ?? return Err(error.take(CryptoError.Rng))
+    let r = run_in(ctx, key, mode, oaep, input, out)
+    // SAFETY: `ctx` is released once, on every path.
+    unsafe { c.EVP_PKEY_CTX_free(ctx) }
+    r
+}
+
+fn run_in(
+    ctx: *mut c.EVP_PKEY_CTX,
+    key: *mut c.EVP_PKEY,
+    mode: Mode,
+    oaep: ?Oaep,
+    input: []u8,
+    out: &mut List(u8),
+) CryptoError!void {
+    set_up(ctx, mode, oaep)?
+    // SAFETY: `key` is live.
+    let size = unsafe { usize.try_from(c.EVP_PKEY_size(key)) } ?? return Err(CryptoError.BadKey)
+    let at = out.len()
+    match out.resize(at +% size, 0u8) {
+        Ok(_) => {},
+        Err(_) => return Err(pem.oom()),
+    }
+    var n = size
+    let buf = out.as_mut_slice().slice_mut(at, at +% size) ?? return Err(CryptoError.InvalidLength)
+    // SAFETY: `buf` is `size` writable bytes, the largest result; `input` is readable.
+    let ok = unsafe {
+        match mode {
+            Mode.Encrypt => c.EVP_PKEY_encrypt(
+                ctx,
+                buf.ptr,
+                &mut n as *mut usize,
+                input.ptr,
+                input.len,
+            ),
+            Mode.Decrypt => c.EVP_PKEY_decrypt(
+                ctx,
+                buf.ptr,
+                &mut n as *mut usize,
+                input.ptr,
+                input.len,
+            ),
+        }
+    }
+    if ok != 1 {
+        out.truncate(at)
+        return Err(failure(mode))
+    }
+    out.truncate(at +% n)
+    Ok()
+}
+
+// A failed decrypt carries no detail; a failed encrypt is a bad input (too long a message).
+fn failure(mode: Mode) CryptoError {
+    match mode {
+        Mode.Decrypt => {
+            error.clear()
+            CryptoError.BadTag
+        },
+        Mode.Encrypt => {
+            error.clear()
+            CryptoError.InvalidLength
+        },
+    }
+}
+
+fn set_up(ctx: *mut c.EVP_PKEY_CTX, mode: Mode, oaep: ?Oaep) CryptoError!void {
+    // SAFETY: `ctx` is live and fresh.
+    let init = unsafe {
+        match mode {
+            Mode.Encrypt => c.EVP_PKEY_encrypt_init(ctx),
+            Mode.Decrypt => c.EVP_PKEY_decrypt_init(ctx),
+        }
+    }
+    if init != 1 { return Err(error.take(CryptoError.BadKey)) }
+    let o = match oaep {
+        Some(o) => o,
+        None => {
+            // SAFETY: `ctx` is live.
+            let ok = unsafe { c.EVP_PKEY_CTX_set_rsa_padding(ctx, c.RSA_PKCS1_PADDING) }
+            if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+            return Ok()
+        },
+    }
+    // SAFETY: `ctx` is live; the digest is static.
+    let ok = unsafe {
+        c.EVP_PKEY_CTX_set_rsa_padding(ctx, c.RSA_PKCS1_OAEP_PADDING) == 1 and
+            c.EVP_PKEY_CTX_set_rsa_oaep_md(ctx, o.md) == 1 and
+            c.EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, o.md) == 1
+    }
+    if not ok { return Err(error.take(CryptoError.BadKey)) }
+    set_label(ctx, o.label)
+}
+
+// `set0_rsa_oaep_label` takes ownership of an `OPENSSL_malloc`ed copy on success.
+fn set_label(ctx: *mut c.EVP_PKEY_CTX, label: []u8) CryptoError!void {
+    if label.len == 0 { return Ok() }
+    // SAFETY: a fresh allocation of `label.len` bytes, or NULL.
+    let copy = unsafe { c.OPENSSL_malloc(label.len) } ?? return Err(pem.oom())
+    var i: usize = 0
+    // SAFETY: `copy` has `label.len` writable bytes and `i` stays below that.
+    while i < label.len {
+        unsafe { *copy.add(i) = label[i] }
+        i = i +% 1
+    }
+    // SAFETY: on success the context owns `copy`; on failure it is ours to free.
+    let ok = unsafe { c.EVP_PKEY_CTX_set0_rsa_oaep_label(ctx, copy, label.len) }
+    if ok != 1 {
+        // SAFETY: not adopted, so still ours.
+        unsafe { c.OPENSSL_free(copy) }
+        return Err(error.take(CryptoError.BadKey))
+    }
+    Ok()
+}
+
+// -- tests ----------------------------------------------------------------------
+
+import std.crypto.keys.PrivateKey
+import std.crypto.keys.PublicKey
+import std.crypto.testdata as td
+import std.mem
+
+const Allocator = mem.Allocator
+
+// `openssl pkeyutl -encrypt -pubin -inkey rsa.spki.pem -pkeyopt rsa_padding_mode:oaep
+// -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 -pkeyopt rsa_oaep_label:6c626c`
+// over "secret" (label "lbl").
+const KAT_OAEP_SHA256: []u8 =
+    "33fadd83f8047d4cbd2fbbdb5f29cff2cbb6e1919c3878df61ec6bd75385f1b1ffe3c662778fc3e90a18a39eb7c7f1670d3a21b1bb7b8cbfba9b340e0034513bb9fec37ebddb6ff2f375226a7313a11641b33e3367ebffabe6778d5dc05080a891cfa015d0b0b255a11143f7749640225db17cdc152c820f68c81d382b4bcb68acd26bf6c4ee894a4b22b1c92f4a9aa0420e2e81f35e7e85a019e697fb61efaa098f083092ec3dbd0e00bcb37abeba3f98b9e42fc8bf77a0c7b7f4fef369f3660364fc6b48a42dbede10ef49c6d72ac9cf3d429092a2df7bb687452b9fc3d5781782f4ae1bc606280098c5cb0b9ac2c6d786a32b44cd9ed7c547db27154e88de"
+
+fn is_bad_tag(r: CryptoError!void) bool {
+    match r {
+        Err(CryptoError.BadTag) => true,
+        _ => false,
+    }
+}
+
+test "OAEP-SHA256 decrypts openssl's ciphertext, and only with its label and digest" (
+    alloc: Allocator,
+) {
+    let k = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer k.deinit()
+    let key = k.as_rsa() ?? return Err(CryptoError.BadKey)
+    defer key.deinit()
+    var ct = List(u8).init(alloc)
+    defer ct.deinit()
+    rsa.unhex(KAT_OAEP_SHA256, &mut ct)
+    var plain = List(u8).init(alloc)
+    defer plain.deinit()
+    decrypt_oaep(&key, HashAlgo.Sha256, ct.as_slice(), "lbl", &mut plain)?
+    testing.expect_eq([]u8, "secret", plain.as_slice())?
+    var junk = List(u8).init(alloc)
+    defer junk.deinit()
+    testing.expect(
+        is_bad_tag(decrypt_oaep(&key, HashAlgo.Sha256, ct.as_slice(), "other", &mut junk)),
+    )?
+    testing.expect(is_bad_tag(decrypt_oaep(&key, HashAlgo.Sha256, ct.as_slice(), "", &mut junk)))?
+    testing.expect(
+        is_bad_tag(decrypt_oaep(&key, HashAlgo.Sha384, ct.as_slice(), "lbl", &mut junk)),
+    )?
+    testing.expect(junk.len() == 0)?
+}
+
+test "OAEP round-trips, with and without a label; a long message is InvalidLength" (
+    alloc: Allocator,
+) {
+    let k = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer k.deinit()
+    let key = k.as_rsa() ?? return Err(CryptoError.BadKey)
+    defer key.deinit()
+    let pubk = key.public()
+    defer pubk.deinit()
+    var ct = List(u8).init(alloc)
+    defer ct.deinit()
+    encrypt_oaep(&pubk, HashAlgo.Sha512, "hello", "", &mut ct)?
+    testing.expect(ct.len() == 256)?
+    var plain = List(u8).init(alloc)
+    defer plain.deinit()
+    decrypt_oaep(&key, HashAlgo.Sha512, ct.as_slice(), "", &mut plain)?
+    testing.expect_eq([]u8, "hello", plain.as_slice())?
+    var big = List(u8).init(alloc)
+    defer big.deinit()
+    var long = List(u8).init(alloc)
+    defer long.deinit()
+    let _ = long.resize(191, 7u8)
+    let r = encrypt_oaep(&pubk, HashAlgo.Sha256, long.as_slice(), "", &mut big)
+    testing.expect(match r { Err(CryptoError.InvalidLength) => true, _ => false })?
+    let sha1 = encrypt_oaep(&pubk, HashAlgo.Sha1, "x", "", &mut big)
+    testing.expect(match sha1 { Err(CryptoError.NotFipsApproved) => true, _ => false })?
+}
+
+test "legacy PKCS#1 v1.5 encryption round-trips and rejects garbage" (alloc: Allocator) {
+    let k = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer k.deinit()
+    let key = k.as_rsa() ?? return Err(CryptoError.BadKey)
+    defer key.deinit()
+    let pubk = key.public()
+    defer pubk.deinit()
+    var ct = List(u8).init(alloc)
+    defer ct.deinit()
+    legacy_pkcs1_encrypt(&pubk, "shared secret", &mut ct)?
+    var plain = List(u8).init(alloc)
+    defer plain.deinit()
+    legacy_pkcs1_decrypt(&key, ct.as_slice(), &mut plain)?
+    testing.expect_eq([]u8, "shared secret", plain.as_slice())?
+    var junk = List(u8).init(alloc)
+    defer junk.deinit()
+    var bad = List(u8).init(alloc)
+    defer bad.deinit()
+    let _ = bad.resize(256, 1u8)
+    testing.expect(is_bad_tag(legacy_pkcs1_decrypt(&key, bad.as_slice(), &mut junk)))?
+}

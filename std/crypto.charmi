@@ -1,54 +1,161 @@
-// std.crypto: secure random, constant-time helpers, AES-128-CFB8,
-// AES-256-GCM, ChaCha20-Poly1305 and `Secret(N)` (spec 7.5; phase 6f, decisions
-// D-368..D-374).  RSA and TLS are in the package `crypto` (packages/crypto),
-// not in std (D-3043, crypto-pkg).
+// std.crypto: every primitive is aws-lc's (awslc-safe plan): hashes, MACs, KDFs, AEADs,
+// unauthenticated stream ciphers, key exchange, signatures, keys and certificates, secure
+// random, constant-time helpers and `Secret(N)`.  No algorithm is implemented in Charmi.
 //
 // * `std.crypto.random`: `Random`, the secure-random capability that
 //   `env.random()` lends (getrandom(2); no `@link`).
 // * `std.crypto.ct`: `eq`, `select_u8` and `zero` (a wipe the optimizer
 //   keeps), in constant time; pure safe Charmi.
-// * `std.crypto.aes`: `Aes128Cfb8` (legacy protocols only: no integrity),
-//   `Aes256Gcm` and `ChaCha20Poly1305` (the AEADs for new protocols);
-//   `CryptoError`.  Native: AES-NI / ARMv8 AES where the CPU has them, else
-//   constant-time Charmi (D-3044, D-3045).
+// * `std.crypto.aead`: `Key(algo)`, `Sealer`, `Opener` (the AEADs for new protocols);
+//   `std.crypto.unauthenticated`: `Aes128Cfb8`, `AesCtr` (legacy protocols only: no integrity);
+//   `std.crypto.error`: `CryptoError`.
 // * `std.crypto.secret`: `Secret(N)`, key material (linear, wiped on
 //   release, never printed, compared in constant time; D-1890).
 //
-// Nothing here links a foreign library.  RSA and TLS call OpenSSL 3, so they
-// live in the package `crypto`: add `crypto = { path = ".." }` to
-// `[dependencies]` and `import crypto.rsa` / `import crypto.tls`.  Ciphers
-// are linear handles released by `deinit`; failures are `CryptoError` values.
+// Ciphers and keys are linear handles released by `deinit`; failures are `CryptoError` values.
 
-pub import std.crypto.aes
+import std.collections.List
+pub import std.crypto.algo
 pub import std.crypto.ct
+import std.crypto.error
+pub import std.crypto.fips
+pub import std.crypto.hash
+pub import std.crypto.kx
+pub import std.crypto.legacy
 pub import std.crypto.random
 pub import std.crypto.secret
+pub import std.crypto.sign
+pub import std.crypto.tls
+import std.heap
 import std.testing
+
+// One placeholder line per family: each family slice (awslc-safe plan 1, section
+// "Facade conflict rule") replaces only its own line with its re-exports.
+
+// family: rsa encryption (slice R): `std.crypto.pke` (OAEP and legacy PKCS#1 v1.5; signatures are `sign.rsa`)
+pub import std.crypto.pke
+
+// family: hash (slice H)
+/// A finished hash value of `N` bytes (`std.crypto.hash.Digest`).
+pub fn Digest(comptime N: usize) type { hash.Digest(N) }
+pub const Sha224 = hash.Sha224
+pub const Sha256 = hash.Sha256
+pub const Sha384 = hash.Sha384
+pub const Sha512 = hash.Sha512
+pub const Sha512_256 = hash.Sha512_256
+pub const Sha3_256 = hash.Sha3_256
+pub const Sha3_384 = hash.Sha3_384
+pub const Sha3_512 = hash.Sha3_512
+pub const Shake128 = hash.Shake128
+pub const Shake256 = hash.Shake256
+pub const Blake2b256 = hash.Blake2b256
+pub const sha224 = hash.sha224
+pub const sha256 = hash.sha256
+pub const sha384 = hash.sha384
+pub const sha512 = hash.sha512
+pub const sha512_256 = hash.sha512_256
+pub const sha3_256 = hash.sha3_256
+pub const sha3_384 = hash.sha3_384
+pub const sha3_512 = hash.sha3_512
+pub const blake2b256 = hash.blake2b256
+/// The digest of `data` under the algorithm `a`, for generic code.
+pub fn digest(comptime a: algo.HashAlgo, data: []u8) hash.Digest(algo.digest_len(a)) {
+    hash.digest(a, data)
+}
+
+pub import std.crypto.mac
+
+/// The HMAC of `msg` under `key` in one call: `crypto.hmac(.Sha256, key, msg)?.verify(received)?`
+/// (`std.crypto.mac`; a tag has no `==`, check it with `verify`).
+pub fn hmac(comptime a: algo.HashAlgo, key: []u8, msg: []u8) error.CryptoError!mac.Tag(
+    algo.digest_len(a),
+) {
+    mac.hmac(a, key, msg)
+}
+
+pub import std.crypto.kdf
+
+/// `N` bytes of HKDF key material (RFC 5869): `crypto.hkdf(.Sha256, 32, &ikm, salt, "app v1")?`
+/// is a `Secret(32)` (`std.crypto.kdf`; `hkdf_extract` / `Prk.expand` split the two steps).
+pub fn hkdf(
+    comptime a: algo.HashAlgo,
+    comptime N: usize,
+    ikm: []u8,
+    salt: []u8,
+    info: []u8,
+) error.CryptoError!secret.Secret(N) {
+    kdf.hkdf(a, N, ikm, salt, info)
+}
+
+/// `N` bytes of PBKDF2-HMAC key material (RFC 8018) as a `Secret(N)`.
+pub fn pbkdf2(
+    comptime a: algo.HashAlgo,
+    password: []u8,
+    salt: []u8,
+    iterations: u32,
+    comptime N: usize,
+) error.CryptoError!secret.Secret(N) {
+    kdf.pbkdf2(a, password, salt, iterations, N)
+}
+
+/// `N` bytes of scrypt key material (RFC 7914) as a `Secret(N)`; `params` defaults to ln=15, r=8, p=1.
+pub fn scrypt(
+    password: []u8,
+    salt: []u8,
+    comptime N: usize,
+    params: kdf.ScryptParams = kdf.ScryptParams.DEFAULT,
+) error.CryptoError!secret.Secret(N) {
+    kdf.scrypt(password, salt, N, params)
+}
+
+pub import std.crypto.password
+
+test "the MAC and KDF one-liners take a bare algorithm name" {
+    let tag = hmac(.Sha256, "Jefe", "what do ya want for nothing?")?
+    let want: [4]u8 = [0x5bu8, 0xdc, 0xc1, 0x46]
+    testing.expect(tag.declassify()[0] == want[0] and tag.verify(&tag.declassify()) is Ok(_))?
+    let k = hkdf(.Sha256, 32, "ikm", "salt", "info")?
+    defer k.deinit()
+    let p = pbkdf2(.Sha1, "password", "salt", 1, 20)?
+    defer p.deinit()
+    testing.expect(k.expose().len == 32 and p.expose()[0] == 0x0c)?
+}
+
+pub import std.crypto.aead  // family: aead (slice A)
+
+pub import std.crypto.box  // family: box (slice A)
+
+// family: unauthenticated (slice U)
+pub import std.crypto.unauthenticated
+
+// family: keys (slice P)
+//
+// `std.crypto.keys` (`PrivateKey`, `PublicKey` of any kind: PEM / DER / PKCS#8 / SPKI, sign and
+// verify with the key's default scheme) and `std.crypto.pem` (PEM blocks).
+pub import std.crypto.keys
+pub import std.crypto.pem
+
+// family: x509 (slice P)
+//
+// `std.crypto.x509`: `Cert`, `Chain`, `Roots`, `Roots.verify`, SANs and SPIFFE ids.
+pub import std.crypto.x509
 
 /// The secure-random capability; see `std.crypto.random`.
 pub const Random = random.Random
-/// What AES and RSA operations fail with (the package `crypto`'s RSA too).
-pub const CryptoError = aes.CryptoError
-/// AES-128-CFB8 (legacy protocols only).
-pub const Aes128Cfb8 = aes.Aes128Cfb8
-/// AES-256-GCM, the AEAD.
-pub const Aes256Gcm = aes.Aes256Gcm
-/// ChaCha20-Poly1305 (RFC 8439), the AEAD without AES hardware.
-pub const ChaCha20Poly1305 = aes.ChaCha20Poly1305
+/// What std.crypto operations fail with; see `std.crypto.error`.
+pub const CryptoError = error.CryptoError
 /// `N` bytes of key material: linear, wiped on release, never printed,
 /// compared in constant time (`std.crypto.secret`).
 pub fn Secret(comptime N: usize) type { secret.Secret(N) }
 
 test "the re-exports name the modules' items" {
     let key: [32]u8 = [3u8] ** 32
-    var g = Aes256Gcm.init(&key)?
-    errdefer g.deinit()
+    let k = aead.Key(aead.Algo.Aes256Gcm).from_bytes(&key)?
+    defer k.deinit()
     let nonce: [12]u8 = [9u8] ** 12
-    var out: [5]u8 = [0u8] ** 5
-    var tag: [16]u8 = [0u8] ** 16
-    g.seal(&nonce, "hdr", "hello", &mut out, &mut tag)?
-    var back: [5]u8 = [0u8] ** 5
-    g.open(&nonce, "hdr", &out, &tag, &mut back)?
-    g.deinit()
-    testing.expect(ct.eq(&back, "hello"))?
+    var xs = List(u8).from_slice(heap.page(), "hello")?
+    defer xs.deinit()
+    k.seal(aead.Nonce(aead.Algo.Aes256Gcm).from_wire_unchecked(&nonce), "hdr", &mut xs)?
+    k.open(nonce, "hdr", &mut xs)?
+    testing.expect(ct.eq(xs.as_slice(), "hello"))?
 }

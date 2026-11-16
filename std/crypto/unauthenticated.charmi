@@ -1,0 +1,269 @@
+// std.crypto.unauthenticated: stream ciphers WITHOUT integrity (awslc-safe plan 1.5,
+// slice U): `Aes128Cfb8` (Minecraft's protocol) and `AesCtr(N)`.  The module name is the
+// warning: an attacker who can modify the ciphertext can flip chosen plaintext bits and
+// you will not notice.  For anything new use `std.crypto.aead`.  No ECB, no CBC.
+//
+// Every primitive is aws-lc's (`EVP_aes_128_cfb8`, `EVP_aes_{128,256}_ctr`).  Keys are
+// always a `Secret`, never raw bytes.
+//
+//     let key = crypto.Secret(16).take(&mut shared)
+//     var enc = unauthenticated.Aes128Cfb8.encryptor(&key, &iv)?
+//     defer enc.deinit()
+//     enc.update_in_place(&mut packet)?          // one line per packet
+//
+// Reusing a (key, iv) pair is as bad as it gets: CTR leaks the XOR of two plaintexts.  The
+// IV of an `AesCtr` is the first 128-bit big-endian counter block (it wraps at 2^128).
+
+import std.awslc as c
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.crypto.secret.Secret
+import std.testing
+
+// EVP_CipherUpdate takes an `int` length: longer inputs go in pieces this big.
+const PIECE: usize = 1 << 30
+const ENCRYPT: i32 = 1
+const DECRYPT: i32 = 0
+
+/// AES-128-CFB8 (8-bit feedback; every byte costs one AES block, which is slow but needs no
+/// framing).  NO INTEGRITY.
+pub const Aes128Cfb8 = @send(true) linear struct {
+    ctx: *mut c.EVP_CIPHER_CTX,
+
+    /// An encrypting cipher for `key` and the initial vector `iv` (never reuse an `iv` under
+    /// one key).
+    @audited("unauthenticated cipher (AES-128-CFB8 has no integrity check)")
+    pub fn encryptor(key: &Secret(16), iv: &[16]u8) CryptoError!Aes128Cfb8 {
+        Ok(Aes128Cfb8 {
+            ctx: open_ctx(unsafe { c.EVP_aes_128_cfb8() }, key.expose(), iv, ENCRYPT)?
+        })
+    }
+
+    /// A decrypting cipher for `key` and the initial vector `iv`.
+    @audited("unauthenticated cipher (AES-128-CFB8 has no integrity check)")
+    pub fn decryptor(key: &Secret(16), iv: &[16]u8) CryptoError!Aes128Cfb8 {
+        Ok(Aes128Cfb8 {
+            ctx: open_ctx(unsafe { c.EVP_aes_128_cfb8() }, key.expose(), iv, DECRYPT)?
+        })
+    }
+
+    /// Transforms `input` into `out`, which must have the same length (`Err(InvalidLength)`
+    /// otherwise, nothing written).  Bytes continue the stream across calls.
+    pub fn update(
+        self: &mut Self,
+        @noescape input: []u8,
+        @noescape out: []mut u8,
+    ) CryptoError!void {
+        crypt(self.ctx, input, out)
+    }
+
+    /// Transforms `buf` in place.
+    pub fn update_in_place(self: &mut Self, @noescape buf: []mut u8) CryptoError!void {
+        crypt_in_place(self.ctx, buf)
+    }
+
+    /// Frees the cipher; aws-lc wipes the key schedule.
+    pub fn deinit(self: Self) void {
+        let Aes128Cfb8 { ctx } = self
+        free_ctx(ctx)
+    }
+}
+
+/// AES-CTR with a `N`-byte key (16 or 32; any other `N` is a compile error).  Encrypting and
+/// decrypting are the same operation.  NO INTEGRITY.
+pub fn AesCtr(comptime N: usize) type {
+    comptime if N != 16 and N != 32 {
+        @compile_error("AesCtr takes a 16- or 32-byte key (AES-128 or AES-256)")
+    }
+    @send(true) linear struct {
+        ctx: *mut c.EVP_CIPHER_CTX,
+
+        /// A keystream for `key`, starting at the counter block `iv` (never reuse an `iv`
+        /// under one key).
+        @audited("unauthenticated cipher (AES-CTR has no integrity check)")
+        pub fn new(key: &Secret(N), iv: &[16]u8) CryptoError!Self {
+            let cipher = unsafe { if N == 16 { c.EVP_aes_128_ctr() } else { c.EVP_aes_256_ctr() } }
+            Ok(Self { ctx: open_ctx(cipher, key.expose(), iv, ENCRYPT)? })
+        }
+
+        /// XORs the keystream into `input`, writing `out` (the same length, else
+        /// `Err(InvalidLength)`).  The stream continues across calls.
+        pub fn apply(
+            self: &mut Self,
+            @noescape input: []u8,
+            @noescape out: []mut u8,
+        ) CryptoError!void {
+            crypt(self.ctx, input, out)
+        }
+
+        /// XORs the keystream into `buf` in place.
+        pub fn apply_in_place(self: &mut Self, @noescape buf: []mut u8) CryptoError!void {
+            crypt_in_place(self.ctx, buf)
+        }
+
+        /// Frees the cipher; aws-lc wipes the key schedule.
+        pub fn deinit(self: Self) void {
+            let Self { ctx } = self
+            free_ctx(ctx)
+        }
+    }
+}
+
+// What an EVP failure is when aws-lc queued nothing.
+fn backend_unknown() CryptoError {
+    error.unknown()
+}
+
+// A cipher context for `cipher` (cfb8 / ctr), `key` and `iv`, or the queued error.
+fn open_ctx(
+    cipher: ?*c.EVP_CIPHER,
+    key: []u8,
+    iv: &[16]u8,
+    enc: i32,
+) CryptoError!*mut c.EVP_CIPHER_CTX {
+    let ctx = unsafe { c.EVP_CIPHER_CTX_new() } ?? return Err(error.take(backend_unknown()))
+    let algo = cipher ?? {
+        free_ctx(ctx)
+        return Err(error.take(backend_unknown()))
+    }
+    // SAFETY: `key` is `N` readable bytes, which is the cipher's key length (16 or 32 as the
+    // caller's type fixes), `iv` is 16 readable bytes, the cipher's IV length.
+    let ok = unsafe {
+        c.EVP_CipherInit_ex(ctx, algo, @bit_cast(*mut c.ENGINE, 0usize), key.ptr, iv.ptr, enc)
+    }
+    if ok != 1 {
+        free_ctx(ctx)
+        return Err(error.take(backend_unknown()))
+    }
+    Ok(ctx)
+}
+
+fn free_ctx(ctx: *mut c.EVP_CIPHER_CTX) void {
+    // SAFETY: `ctx` came from EVP_CIPHER_CTX_new and is not used again; free cleanses it.
+    unsafe { c.EVP_CIPHER_CTX_free(ctx) }
+}
+
+fn crypt(
+    ctx: *mut c.EVP_CIPHER_CTX,
+    @noescape input: []u8,
+    @noescape out: []mut u8,
+) CryptoError!void {
+    if out.len != input.len { return Err(CryptoError.InvalidLength) }
+    var done: usize = 0
+    while done < input.len {
+        let n = (input.len - done).min(PIECE)
+        var written: i32 = 0
+        // SAFETY: input[done..done+n] is readable and out[done..done+n] writable (equal
+        // lengths checked above); stream modes write exactly n bytes, so `written` is n.
+        let ok = unsafe {
+            c.EVP_CipherUpdate(
+                ctx,
+                out.ptr.add(done),
+                &mut written as *mut i32,
+                input.ptr.add(done),
+                n.truncate(i32),
+            )
+        }
+        if ok != 1 { return Err(error.take(backend_unknown())) }
+        done = done + n
+    }
+    Ok()
+}
+
+// Same-buffer transform: EVP allows exactly overlapping input and output.
+fn crypt_in_place(ctx: *mut c.EVP_CIPHER_CTX, @noescape buf: []mut u8) CryptoError!void {
+    var done: usize = 0
+    while done < buf.len {
+        let n = (buf.len - done).min(PIECE)
+        var written: i32 = 0
+        // SAFETY: buf[done..done+n] is readable and writable; in == out exactly, which
+        // EVP_CipherUpdate permits for stream modes.
+        let ok = unsafe {
+            c.EVP_CipherUpdate(
+                ctx,
+                buf.ptr.add(done),
+                &mut written as *mut i32,
+                buf.ptr.add(done),
+                n.truncate(i32),
+            )
+        }
+        if ok != 1 { return Err(error.take(backend_unknown())) }
+        done = done + n
+    }
+    Ok()
+}
+
+fn sp800_38a_key128() Secret(16) { Secret(16).from(x"2b7e151628aed2a6abf7158809cf4f3c") }
+
+test "CFB8: NIST SP 800-38A F.3.7 and F.3.8, streamed in pieces" {
+    let key = sp800_38a_key128()
+    defer key.deinit()
+    let iv: [16]u8 = *x"000102030405060708090a0b0c0d0e0f"
+    let pt = x"6bc1bee22e409f96e93d7e117393172aae2d"
+    var e = Aes128Cfb8.encryptor(&key, &iv)?
+    errdefer e.deinit()
+    var head: [5]u8 = [0u8] ** 5
+    var tail: [13]u8 = [0u8] ** 13
+    e.update(pt.slice(0, 5) ?? pt, &mut head)?
+    e.update(pt.slice(5, 18) ?? pt, &mut tail)?
+    e.deinit()
+    testing.expect_eq([]u8, x"3b79424c9c", &head)?
+    testing.expect_eq([]u8, x"0dd436bace9e0ed4586a4f32b9", &tail)?
+    var d = Aes128Cfb8.decryptor(&key, &iv)?
+    errdefer d.deinit()
+    d.update_in_place(&mut head)?
+    d.update_in_place(&mut tail)?
+    d.deinit()
+    testing.expect_eq([]u8, x"6bc1bee22e", &head)?
+    testing.expect_eq([]u8, x"409f96e93d7e117393172aae2d", &tail)?
+}
+
+test "CFB8: a wrong output length is InvalidLength and writes nothing" {
+    let key = sp800_38a_key128()
+    defer key.deinit()
+    let iv: [16]u8 = [0u8] ** 16
+    var e = Aes128Cfb8.encryptor(&key, &iv)?
+    errdefer e.deinit()
+    var small: [2]u8 = [0u8] ** 2
+    let bad = e.update("abc", &mut small) is Err(CryptoError.InvalidLength)
+    e.deinit()
+    testing.expect(bad and small[0] == 0)?
+}
+
+test "CTR: NIST SP 800-38A F.5.1 (AES-128), decrypting is the same call" {
+    let key = sp800_38a_key128()
+    defer key.deinit()
+    let ctr: [16]u8 = *x"f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    let pt = x"6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+    var buf: [32]u8 = [0u8] ** 32
+    var e = AesCtr(16).new(&key, &ctr)?
+    errdefer e.deinit()
+    e.apply(pt, &mut buf)?
+    e.deinit()
+    testing.expect_eq(
+        []u8,
+        x"874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff",
+        &buf,
+    )?
+    var d = AesCtr(16).new(&key, &ctr)?
+    errdefer d.deinit()
+    d.apply_in_place(&mut buf)?
+    d.deinit()
+    testing.expect_eq([]u8, pt, &buf)?
+}
+
+test "CTR: NIST SP 800-38A F.5.5 (AES-256)" {
+    let key = Secret(32).from(x"603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+    defer key.deinit()
+    let ctr: [16]u8 = *x"f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    var buf: [32]u8 = *x"6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51"
+    var e = AesCtr(32).new(&key, &ctr)?
+    errdefer e.deinit()
+    e.apply_in_place(&mut buf)?
+    e.deinit()
+    testing.expect_eq(
+        []u8,
+        x"601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c5",
+        &buf,
+    )?
+}

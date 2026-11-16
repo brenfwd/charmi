@@ -12,12 +12,10 @@ and is made by ``tools/llvm_libc_build.py`` into the cache entry
 ``<cache>/<llvm-version>-<arch>-<recipe-hash>/``.  ``find_libc`` takes the
 newest complete entry of the architecture when no directory is named.
 
-An OpenSSL directory (phase 7e, D-459) holds ``lib/libcrypto.a`` and
-``include/openssl/`` and is made by ``tools/openssl_build.py`` into
-``<cache>/openssl-<version>-<arch>-<recipe-hash>/``; ``find_openssl`` takes the
-newest complete entry built against the recipe of the LLVM-libc directory in use.
-A program links it only when it needs ``crypto`` (``std.crypto.aes`` / ``rsa``
-or a user ``@link("crypto")``).
+An aws-lc entry holds ``lib/libcrypto.a`` and ``include/openssl/`` and is made by
+``tools/awslc_build.py`` into ``<cache>/awslc-<version>-<arch>-<recipe-hash>/``;
+``find_awslc`` takes the newest complete entry built against the recipe of the
+LLVM-libc directory in use.
 
 This module imports only the standard library, so ``tools/llvm_libc_probe.py``
 (run with ``python -I``) can read archives with the same code the compiler
@@ -38,12 +36,9 @@ import struct
 REQUIRED_FILES = ("lib/libc.a", "lib/crt1.o", "lib/crti.o", "lib/crtn.o")
 LIBC_ENV = "CHARMI_LLVM_LIBC"
 CACHE_ENV = "CHARMI_LLVM_LIBC_CACHE"
-# The OpenSSL directory (phase 7e, D-459; ``tools/openssl_build.py``): the
-# cache entry ``openssl-<version>-<arch>-<recipe>/`` holds ``lib/libcrypto.a``
-# and ``include/openssl/``; ``--openssl DIR`` / ``[build] openssl`` /
-# ``$CHARMI_OPENSSL`` name another.
-OPENSSL_ENV = "CHARMI_OPENSSL"
-OPENSSL_REQUIRED = ("lib/libcrypto.a", "lib/libssl.a", "include/openssl/opensslv.h")
+# The aws-lc entry (``tools/awslc_build.py``): ``awslc-<version>-<arch>-<recipe>/`` holds
+# ``lib/libcrypto.a`` and ``include/openssl/``.
+AWSLC_REQUIRED = ("lib/libcrypto.a", "lib/libssl.a", "include/openssl/crypto.h")
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a
@@ -112,7 +107,7 @@ def cache_entries(arch: str) -> list[str]:
     for name in names:
         d = os.path.join(root, name)
         marker = os.path.join(d, "COMPLETE")
-        if name.startswith("openssl-"):
+        if name.startswith(("openssl-", "awslc-", "sqlite-")):
             continue
         if ("-" + arch + "-") in name and os.path.isfile(marker) and check_dir(d, arch) == "":
             found.append((os.path.getmtime(marker), d))
@@ -141,7 +136,7 @@ def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
     return "", "no complete entry for `" + arch + "` in `" + cache_root() + "`"
 
 
-# -- the OpenSSL directory (phase 7e, D-459) ---------------------------------------
+# -- the aws-lc entry -------------------------------------------------------
 
 def libc_recipe(libc_dir: str) -> str:
     """The recipe hash of an LLVM-libc directory: the ``recipe HASH`` of its
@@ -160,19 +155,19 @@ def libc_recipe(libc_dir: str) -> str:
     return ""
 
 
-def check_openssl_dir(path: str) -> str:
-    """Why ``path`` is no OpenSSL directory ("" when it is): it needs
-    ``lib/libcrypto.a`` and ``include/openssl/``."""
+def check_awslc_dir(path: str) -> str:
+    """Why ``path`` is no aws-lc entry ("" when it is): it needs ``lib/libcrypto.a`` and
+    ``include/openssl/``."""
     if not os.path.isdir(path):
         return f"`{path}` is not a directory"
-    for rel in OPENSSL_REQUIRED:
+    for rel in AWSLC_REQUIRED:
         if not os.path.isfile(os.path.join(path, rel)):
             return f"`{path}` has no `{rel}`"
     return ""
 
 
-def openssl_entries(arch: str) -> list[str]:
-    """The complete OpenSSL cache entries for ``arch``, newest first."""
+def awslc_entries(arch: str) -> list[str]:
+    """The complete aws-lc cache entries for ``arch``, newest first."""
     root = cache_root()
     found: list[tuple[float, str]] = []
     try:
@@ -182,86 +177,40 @@ def openssl_entries(arch: str) -> list[str]:
     for name in names:
         d = os.path.join(root, name)
         marker = os.path.join(d, "COMPLETE")
-        if (name.startswith("openssl-") and ("-" + arch + "-") in name and os.path.isfile(marker)
-                and check_openssl_dir(d) == ""):
+        if (name.startswith("awslc-") and ("-" + arch + "-") in name and os.path.isfile(marker)
+                and check_awslc_dir(d) == ""):
             found.append((os.path.getmtime(marker), d))
     found.sort(reverse=True)
     return [d for _, d in found]
 
 
-def openssl_built_against(openssl_dir: str) -> str:
+def built_against(entry_dir: str) -> str:
     """The LLVM-libc recipe the entry's ``VERSION`` says it was built against
     ("" when it does not say)."""
     try:
-        with open(os.path.join(openssl_dir, "VERSION"), encoding="utf-8") as f:
+        with open(os.path.join(entry_dir, "VERSION"), encoding="utf-8") as f:
             m = re.search(r"built against LLVM-libc ([0-9a-f]{12})", f.read())
     except OSError:
         return ""
     return m.group(1) if m is not None else ""
 
 
-def openssl_recipe(openssl_dir: str) -> str:
-    """The recipe hash the entry's ``VERSION`` names ("" when it does not)."""
-    try:
-        with open(os.path.join(openssl_dir, "VERSION"), encoding="utf-8") as f:
-            m = re.search(r", recipe ([0-9a-f]{12})\)", f.read())
-    except OSError:
-        return ""
-    return m.group(1) if m is not None else ""
-
-
-def own_openssl_recipe(arch: str, libc_recipe_hash: str) -> str:
-    """The recipe hash of the OpenSSL entry THIS tree's `tools/openssl_build.py`
-    builds against that libc ("" when it cannot be told: no clang).
-    The cache is shared by every worktree, and a worktree with another recipe
-    (other Configure options) must not link the entry another tree built."""
-    try:
-        import openssl_build
-        return openssl_build.recipe_hash(arch, libc_recipe_hash, openssl_build.clang_version_line(openssl_build.find_clang()))
-    except (Exception, SystemExit):
-        return ""
-
-
-def find_openssl(arch: str, libc_dir: str, explicit: str | None) -> tuple[str, str]:
-    """The OpenSSL directory for ``arch`` and "", or "" and why none:
-    ``explicit`` (``--openssl``, ``[build] openssl``), else ``$CHARMI_OPENSSL``,
-    else the newest complete cache entry built against the recipe of the
-    LLVM-libc directory in use and from this tree's own OpenSSL recipe (a libc directory that names no recipe pairs
-    with any entry built from this tree's recipe).  A named directory is used as is, whatever its libc."""
-    if explicit is not None and explicit != "":
-        why = check_openssl_dir(explicit)
-        if why != "":
-            return "", why
-        return explicit, ""
-    env = os.environ.get(OPENSSL_ENV, "").strip()
-    if env != "":
-        why = check_openssl_dir(env)
-        if why != "":
-            return "", "`$" + OPENSSL_ENV + "`: " + why
-        return env, ""
+def find_awslc(arch: str, libc_dir: str) -> tuple[str, str]:
+    """The aws-lc entry for ``arch`` and "", or "" and why none: the newest complete cache entry
+    built against the recipe of the LLVM-libc directory in use (a libc directory that names no
+    recipe pairs with any entry)."""
     want = libc_recipe(libc_dir) if libc_dir != "" else ""
-    own = own_openssl_recipe(arch, want)
     stale: list[str] = []
-    for d in openssl_entries(arch):
-        have = openssl_built_against(d)
-        if (want == "" or have == want) and (own == "" or openssl_recipe(d) == own):
+    for d in awslc_entries(arch):
+        have = built_against(d)
+        if want == "" or have == want:
             return d, ""
         stale.append(os.path.basename(d))
     if len(stale) > 0:
-        return "", ("the OpenSSL entries in `" + cache_root() + "` (" + ", ".join(stale) + ") were built against "
+        return "", ("the aws-lc entries in `" + cache_root() + "` (" + ", ".join(stale) + ") were built against "
                     "another LLVM-libc than `" + libc_dir + "` (recipe " + want + ")")
-    return "", "no complete OpenSSL entry for `" + arch + "` in `" + cache_root() + "`"
+    return "", "no complete aws-lc entry for `" + arch + "` in `" + cache_root() + "`; build it with tools/awslc_build.py"
 
-
-def rand_seed_problem(configuration_h: str, path: str) -> str:
-    """"" when the text of an entry's ``include/openssl/configuration.h``
-    seeds the random number generator from ``getrandom`` only (item 5c),
-    else why not."""
-    seeds = sorted(set(re.findall(r"^\s*#\s*define\s+(OPENSSL_RAND_SEED_[A-Z0-9_]+)", configuration_h, re.M)))
-    if seeds != ["OPENSSL_RAND_SEED_GETRANDOM"]:
-        got = ", ".join(seeds) if len(seeds) > 0 else "no OPENSSL_RAND_SEED_*"
-        return "`" + path + "` defines " + got + ", expected only OPENSSL_RAND_SEED_GETRANDOM"
-    return ""
 
 
 WRAPPERS = ("env", "ccache", "sccache", "distcc", "icecc")
@@ -343,7 +292,7 @@ LLD_PIE_FLAGS = ["-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "
 
 
 def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, obj_path: str, output: str,
-                        link_args: list[str], libs: list[str], openssl_dir: str = "",
+                        link_args: list[str], libs: list[str], entry_dir: str = "",
                         stub_path: str = "") -> list[str]:
     """The command that links ``obj_path`` into the static executable
     ``output`` against ``libc_dir``.  With ``stub_path`` (the
@@ -358,11 +307,10 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     non-PIE ``ET_EXEC``:
 
         CC [--target=T] -static -nostdlib -nostartfiles
-           -o OUT crt1.o crti.o OBJ LINK_ARGS [-LSSL/lib] -LDIR/lib -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o
+           -o OUT crt1.o crti.o OBJ LINK_ARGS [-LENTRY/lib] -LDIR/lib -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o
 
-    ``-lcrypto`` (an `@link("crypto")`, which ``std.crypto.aes`` / ``rsa``
-    carry) comes with ``-LSSL/lib`` of the OpenSSL directory and stands
-    before libc.a, which it needs (phase 7e, D-459).
+    ``-lcrypto`` (an `@link("crypto")`, which ``std.awslc`` carries) comes with ``-LENTRY/lib`` of the
+    aws-lc entry and stands before libc.a, which it needs.
 
     No ``-pthread`` (threads are in libc.a), no ``-Wl,-z,now`` (no dynamic
     loader to bind lazily), no macOS flag (D-447, D-448).  libc.a and libm.a
@@ -388,8 +336,8 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     cmd.append(obj_path)
     for a in (linker_args(link_args) if lld else link_args):
         cmd.append(a)
-    if openssl_dir != "":
-        cmd.append("-L" + os.path.join(openssl_dir, "lib"))
+    if entry_dir != "":
+        cmd.append("-L" + os.path.join(entry_dir, "lib"))
     cmd.append("-L" + lib)
     flags, _ = link_flags(libs)
     for f in flags:
@@ -581,34 +529,7 @@ ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
 MACHINE_ARCH = {62: "x86_64", 183: "aarch64"}
 
 
-def check_openssl_archive(openssl_dir: str, arch: str) -> str:
-    """Why ``lib/libcrypto.a`` of ``openssl_dir`` cannot be linked for
-    ``arch`` ("" when it can): it must be an ``ar`` archive of ELF objects
-    that define symbols, all for ``arch``.  A damaged archive, or an entry
-    of another architecture, is reported as such, not as a missing function
-    (D-460)."""
-    path = os.path.join(openssl_dir, "lib", "libcrypto.a")
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError as exc:
-        return f"`{path}` cannot be read: {exc}"
-    members = ar_members(data)
-    objects = 0
-    for name, body in members:
-        if len(body) < 20 or body[:4] != b"\x7fELF":
-            continue
-        objects += 1
-        machine = struct.unpack_from("<H", body, 18)[0]
-        if machine != ELF_MACHINE.get(arch, -1):
-            other = MACHINE_ARCH.get(machine, "machine " + str(machine))
-            return f"`{path}` is built for {other}, not {arch} (its member `{name}`)"
-    if objects == 0 or len(archive_index(path)) == 0:
-        return f"`{path}` is not an archive with symbols (damaged or truncated)"
-    return ""
-
-
-def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str, openssl_dir: str = "") -> list[str]:
+def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str, entry_dir: str = "") -> list[str]:
     """The object and archive files a static link takes besides the
     program's object and libc: the plain file names among ``link_args`` and
     each ``-lNAME`` found as ``libNAME.a`` in the ``-L`` directories (and
@@ -620,8 +541,8 @@ def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str, openssl_d
             dirs.append(a[2:])
         elif not a.startswith("-") and os.path.isfile(a):
             files.append(a)
-    if openssl_dir != "":
-        dirs.append(os.path.join(openssl_dir, "lib"))
+    if entry_dir != "":
+        dirs.append(os.path.join(entry_dir, "lib"))
     dirs.append(os.path.join(libc_dir, "lib"))
     names: list[str] = []
     for a in link_args:
@@ -640,14 +561,14 @@ def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str, openssl_d
 
 
 def missing_symbols(object_code: bytes, libc_dir: str, arch: str, link_args: list[str], libs: list[str],
-                    openssl_dir: str = "") -> list[str]:
+                    entry_dir: str = "") -> list[str]:
     """The symbols the static link of ``object_code`` (and the objects and
     archives it takes besides) leaves undefined, sorted: what the object
     and the extra inputs need, minus what they, ``libc.a`` and the compiler
     runtime define.  A name the linker defines itself (``_GLOBAL_OFFSET_TABLE_``,
     ``__ehdr_start``, ..) is not reported."""
     defined, needs = elf_symbols(object_code)
-    for p in extra_inputs(link_args, libs, libc_dir, openssl_dir):
+    for p in extra_inputs(link_args, libs, libc_dir, entry_dir):
         d, u = file_symbols(p)
         defined |= d
         needs |= u
