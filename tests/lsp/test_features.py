@@ -2588,33 +2588,28 @@ class ThreadSyncFeatureTest(unittest.TestCase):
 
 
 CRYPTO_PROGRAM = """\
-import std.collections.List
 import std.crypto
-import std.crypto.aead
+import std.crypto.aes
 import std.crypto.ct
-import std.crypto.secret.Secret
-import std.crypto.unauthenticated
-import std.heap
 
-fn wrap(r: &crypto.Random, buf: []mut u8) !bool {
-    let key = Secret(16).from(&([1u8] ** 16))
-    defer key.deinit()
-    var c = unauthenticated.Aes128Cfb8.encryptor(&key, key.expose())?
+fn wrap(r: &crypto.Random, buf: []mut u8) aes.CryptoError!bool {
+    let key: [16]u8 = [1u8] ** 16
+    var c = aes.Aes128Cfb8.encryptor(&key, &key)?
     errdefer c.deinit()
     var out: [4]u8 = [0u8] ** 4
     c.update("abcd", &mut out)?
     c.deinit()
     let k32: [32]u8 = [2u8] ** 32
-    let g = aead.Key(aead.Algo.Aes256Gcm).from_bytes(&k32)?
+    var g = aes.Aes256Gcm.init(&k32)?
     errdefer g.deinit()
     let nonce: [12]u8 = [3u8] ** 12
-    var xs = List(u8).from_slice(heap.page(), &out)?
-    defer xs.deinit()
-    g.seal(aead.Nonce(aead.Algo.Aes256Gcm).from_wire_unchecked(&nonce), "", &mut xs)?
-    let opened = g.open(nonce, "", &mut xs)
+    var tag: [16]u8 = [0u8] ** 16
+    var back: [4]u8 = [0u8] ** 4
+    g.seal(&nonce, "", &out, buf, &mut tag)?
+    let opened = g.open(&nonce, "", buf, &tag, &mut back)
     g.deinit()
-    let _ = (r, buf)
-    Ok(opened.is_ok() and crypto.ct.eq(xs.as_slice(), &out))
+    let _ = r
+    Ok(opened.is_ok() and crypto.ct.eq(&back, &out))
 }
 
 pub fn main(env: Env) !void {
@@ -2631,7 +2626,7 @@ pub fn main(env: Env) !void {
 class CryptoFeatureTest(unittest.TestCase):
     """Phase 6f (decisions D-368..D-374): hover and completion for
     `env.random()`, `crypto.ct.eq`, `Aes128Cfb8.update` and
-    `aead.Key.open`; completion after `import std.crypto.`; the
+    `Aes256Gcm.open`; completion after `import std.crypto.`; the
     `crypto.secure_zero` intrinsic and std.crypto's package-private items
     are not offered to user code; opening a std/crypto file publishes
     nothing."""
@@ -2674,25 +2669,25 @@ class CryptoFeatureTest(unittest.TestCase):
         self.assertIn("fn eq(a: []u8, b: []u8) bool", h)
         self.assertIn("depends only on", h)
         h = self.hover("c.update(", 2)
-        self.assertIn("fn update(self: &mut std.crypto.unauthenticated.Aes128Cfb8,", h)
+        self.assertIn("fn update(self: &mut std.crypto.aes.Aes128Cfb8, input: []u8, out: []mut u8)", h)
         self.assertIn("InvalidLength", h)
         h = self.hover("g.open(", 2)
         self.assertIn("fn open(", h)
-        self.assertIn("any altered byte is `BadTag`", h)
+        self.assertIn("unauthenticated plaintext is never released", h)
 
     def test_completion(self):
         labels = self.complete("    let r = env.random()\n", "    let r = env.\n", "let r = env.", 10)
         self.assertIn("random", labels)
         self.assertIn("clock", labels)
         labels = self.complete("import std.crypto.ct\n", "import std.crypto.\n", "import std.crypto.", 20)
-        for m in ("aead", "ct", "random"):
+        for m in ("aes", "ct", "random"):
             self.assertIn(m, labels)
         labels = self.complete("    let _ = r\n", "    let _ = ct.\n", "let _ = ct.", 30)
         for name in ("eq", "select_u8", "zero"):
             self.assertIn(name, labels)
         self.assertNotIn("secure_zero", labels)
         labels = self.complete("    let _ = r\n", "    let _ = crypto.\n", "let _ = crypto.", 40)
-        for name in ("Random", "CryptoError", "ct", "aead", "unauthenticated"):
+        for name in ("Random", "Aes128Cfb8", "Aes256Gcm", "CryptoError", "ct", "aes"):
             self.assertIn(name, labels)
         labels = self.complete("import std.crypto.ct\n", "import std.crypto.ct\nimport std.crypto.random\n"
                                "const X = random.\n", "const X = random.", 50)
@@ -2701,7 +2696,7 @@ class CryptoFeatureTest(unittest.TestCase):
         self.assertNotIn("retire_random", labels)
 
     def test_opening_std_crypto_files(self):
-        for rel in ("std/crypto.charmi", "std/crypto/random.charmi", "std/crypto/ct.charmi", "std/crypto/aead.charmi",
+        for rel in ("std/crypto.charmi", "std/crypto/random.charmi", "std/crypto/ct.charmi", "std/crypto/aes.charmi",
                     "packages/crypto/src/rsa.charmi", "packages/crypto/src/openssl.charmi"):
             path = os.path.join(ROOT, rel)
             with open(path, encoding="utf-8") as f:

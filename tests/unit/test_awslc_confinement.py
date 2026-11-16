@@ -1,13 +1,13 @@
 """awslc-safe rule 6: only std/crypto/** imports the raw aws-lc bindings
-(`std.awslc`)."""
+(`std.awslc`, and until that lane lands its local stand-in `awslc_stub`)."""
 
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-RAW = re.compile(r"^\s*(?:pub\s+)?import\s+std\.awslc\b", re.M)
-PUB_REEXPORT = re.compile(r"^\s*pub\s+import\s+std\.awslc\b", re.M)
+RAW = re.compile(r"^\s*(?:pub\s+)?import\s+std\.(?:awslc|crypto\.awslc_stub)\b", re.M)
+PUB_REEXPORT = re.compile(r"^\s*pub\s+import\s+std\.(?:awslc|crypto\.awslc_stub)\b", re.M)
 
 
 class AwslcConfinementTests(unittest.TestCase):

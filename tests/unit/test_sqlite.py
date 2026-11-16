@@ -43,8 +43,8 @@ class PinTests(unittest.TestCase):
 
 class PackageTests(unittest.TestCase):
     def run_tests(self) -> subprocess.CompletedProcess:
-        sqlite_build.host_lib_dir()  # the host entry charmc links (built when missing: one clang call)
-        return subprocess.run(compiler.command() + ["test", "tests/sqlite"], cwd=ROOT, stdin=subprocess.DEVNULL,
+        link = "--link-arg=-L" + sqlite_build.host_lib_dir()
+        return subprocess.run(compiler.command() + ["test", "tests/sqlite", link], cwd=ROOT, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=TIMEOUT)
 
     def test_the_safe_api_passes_its_tests(self):

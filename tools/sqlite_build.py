@@ -5,8 +5,8 @@
     uv run python tools/sqlite_build.py [--arch x86_64|aarch64|all | --host] [--libc DIR] [--cache DIR]
 
 The compiler never runs this.  The source is the `sqlite` entry of third_party/deps.toml (tools/deps.py:
-downloaded once, sha256-checked).  One entry per target and recipe where the LLVM-libc entries are
-(``staticlink.cache_root()``; ``--cache`` names another)::
+downloaded once, sha256-checked).  One entry per target and recipe in ``<repo>/build/sqlite``
+(``$CHARMI_SQLITE_CACHE``, ``--cache``)::
 
     sqlite-<version>-<target>-<recipe hash>/
         lib/libsqlite3.a  include/sqlite3.h  VERSION  COMPLETE
@@ -16,8 +16,8 @@ downloaded once, sha256-checked).  One entry per target and recipe where the LLV
 * ``--host`` (the default when no ``--arch`` is given) builds with the system compiler and C library, for
   programs linked dynamically against the host's libc (`charmc run`, `charmc build`).
 
-A program that imports `std.sqlite3` or `std.db.sqlite` links ``-lsqlite3``: charmc adds the entry's ``lib``
-directory itself (docs/internals.md "Vendored dependencies").  The C flags are the ones the
+A program that imports `std.sqlite3` or `std.db.sqlite` links ``-lsqlite3``: name the entry's ``lib``
+directory with ``--link-arg=-LDIR`` (``CHARMI_SQLITE_LIBDIR`` for the tests).  The C flags are the ones the
 ORM example used: no extension loading, no localtime, foreign keys on by default, no shared cache.
 """
 
@@ -35,11 +35,12 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (the pin lives in third_party/deps.toml)
-import cbuild as ob  # noqa: E402  (the shared helpers: lock, clang, libc recipe)
+import openssl_build as ob  # noqa: E402  (the shared helpers: lock, clang, libc recipe)
 import staticlink  # noqa: E402
 
 _PIN = deps.manifest()["sqlite"]
 SQLITE_VERSION = _PIN["version"]
+CACHE_ENV = "CHARMI_SQLITE_CACHE"
 HOST = "host"
 SHIM = os.path.join(HERE, "sqlite_shim.c")
 
@@ -69,7 +70,7 @@ def die(text: str) -> None:
 
 
 def cache_root(override: str = "") -> str:
-    return override or staticlink.cache_root()
+    return override or os.environ.get(CACHE_ENV, "") or os.path.join(ROOT, "build", "sqlite")
 
 
 def file_hash(path: str) -> str:

@@ -144,6 +144,7 @@ pub fn compile_file_tests(
         o.static = st.static
         o.pie = st.pie
         o.llvm_libc_text = st.llvm_libc_text
+        o.openssl_text = st.openssl_text
         o.c_malloc = st.c_malloc
         if st.static_arch == targets.AARCH64 {
             o.target = Some("aarch64-unknown-linux-llvm")
@@ -826,6 +827,8 @@ pub const Options = struct {
     pub pie: ?bool,
     /// `--llvm-libc DIR` (None: `[build] llvm-libc`, the environment, the cache).
     pub llvm_libc: ?[]u8,
+    /// `--openssl DIR` (D-459).
+    pub openssl: ?[]u8,
     /// `--c-malloc` (Unset: `[build] c-malloc`, else Scudo; D-507).
     pub c_malloc: project.CMalloc,
     /// `--package-cache DIR` (D-424).
@@ -852,9 +855,10 @@ pub const Options = struct {
     /// Summarise every function's escapes (D-1720), for the language
     /// server's hover; a compile summarises only the ones a call uses.
     pub all_summaries: bool,
-    /// `[build] llvm-libc` of the manifest when no flag
+    /// `[build] llvm-libc` / `[build] openssl` of the manifest when no flag
     /// gave one (`settle_target`; texts of the compile's pool).
     pub llvm_libc_text: ?Text,
+    pub openssl_text: ?Text,
     /// `--features` (D-2044): the root package's features to turn on, `,`-
     /// or space-separated (every flag's text joined).
     pub features: []u8,
@@ -909,6 +913,7 @@ pub fn default_options() Options {
         static: None,
         pie: None,
         llvm_libc: None,
+        openssl: None,
         c_malloc: project.CMalloc.Unset,
         package_cache: None,
         locked: false,
@@ -921,6 +926,7 @@ pub fn default_options() Options {
         remote: remotecache.none(),
         all_summaries: false,
         llvm_libc_text: None,
+        openssl_text: None,
         features: "",
         no_default_features: false,
         all_features: false,
@@ -2342,7 +2348,7 @@ fn stage_stack(env: &Env, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
 }
 
 // The `link` stage: the `@link` libraries (and libm, D-329), the link
-// arguments; for a static build the libc and symbol checks first.
+// arguments; for a static build the libc, OpenSSL and symbol checks first.
 // The entries queued so far (`check`, `obj`) upload while it links
 // (D-2440); the `build` entry stored after it goes with the final flush.
 fn stage_link(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
@@ -2424,23 +2430,19 @@ fn link_with(
     ds: &mut Diagnostics,
     output: []u8,
     libs0: []u8,
-    largs0: []u8,
+    largs: []u8,
 ) Abort!bool {
     var libs = List(u8).init(ds.alloc())
     defer libs.deinit()
     put(&mut libs, libs0)?
     var libc = List(u8).init(ds.alloc())
     defer libc.deinit()
-    var args = List(u8).init(ds.alloc())
-    defer args.deinit()
-    put(&mut args, largs0)?
+    var ossl = List(u8).init(ds.alloc())
+    defer ossl.deinit()
     var ok = true
     if opts.static ?? false {
-        ok = static_checks(env, opts, res, &mut libs, &mut args, &mut libc, ds)?
-    } else if targets_host(opts, ds)? {
-        ok = vendored_dirs(env, ds, libs.as_slice(), staticlink.HOST_TARGET, "", &mut args)?
+        ok = static_checks(env, opts, res, &mut libs, largs, &mut libc, &mut ossl, ds)?
     }
-    let largs = args.as_slice()
     let tg = opts.target ?? ""
     if ok and tg.len > 0 and targets.os_of_triple(tg) == targets.WASI {
         ok = wasi_link(env, res, output, libs.as_slice(), largs, ds)?
@@ -2455,6 +2457,7 @@ fn link_with(
             opts.target,
             largs,
             libc.as_slice(),
+            ossl.as_slice(),
             opts.pie ?? true,
             opts.debug,
             ds,
@@ -2469,8 +2472,9 @@ fn static_checks(
     opts: &Options,
     res: &mut Result,
     libs: &mut List(u8),
-    args: &mut List(u8),
+    largs: []u8,
     libc: &mut List(u8),
+    ossl: &mut List(u8),
     ds: &mut Diagnostics,
 ) Abort!bool {
     if not refused_static_libs(libs.as_slice(), ds)? { return Ok(false) }
@@ -2479,12 +2483,27 @@ fn static_checks(
     if libc.len() == 0 { return Ok(false) }
     let ti = target_of(opts, ds)? ?? return Ok(false)
     let arch = arch_text(ti.arch)
-    if not vendored_dirs(env, ds, libs.as_slice(), arch, libc.as_slice(), args)? {
+    if unused_crypto(env, res.object.as_slice(), libc.as_slice(), arch, libs.as_slice(), largs)? {
+        var rest = List(u8).init(ds.alloc())
+        defer rest.deinit()
+        without_word(libs.as_slice(), "crypto", &mut rest)?
+        libs.clear()
+        put(libs, rest.as_slice())?
+    }
+    if not static_openssl(env, opts, libc.as_slice(), libs.as_slice(), largs, ossl, ds)? {
         return Ok(false)
     }
-    let largs = args.as_slice()
-    note_static_inputs(env, ds, libc.as_slice(), arch)?
-    if not check_static_symbols(env, res, arch, libc.as_slice(), libs.as_slice(), largs, ds)? {
+    note_static_inputs(env, ds, libc.as_slice(), arch, ossl.as_slice())?
+    if not check_static_symbols(
+        env,
+        res,
+        arch,
+        libc.as_slice(),
+        libs.as_slice(),
+        largs,
+        ossl.as_slice(),
+        ds,
+    )? {
         return Ok(false)
     }
     if uses_c_malloc(opts) and
@@ -2557,7 +2576,7 @@ fn target_layout(
     Ok(true)
 }
 
-// -- the target and static builds (driver.py: manifest_for .. check_static_symbols) ------
+// -- the target and static builds (driver.py: manifest_for .. libcrypto_names) ------
 
 /// What `settle_static` / `settle_target` read of the charmi.toml above
 /// the entry file (texts in the compile's pool).
@@ -2566,6 +2585,7 @@ pub const ManifestFacts = struct {
     pub static: project.Flag,
     pub pie: project.Flag,
     pub llvm_libc: ?Text,
+    pub openssl: ?Text,
     pub c_malloc: project.CMalloc,
     pub leak_check: project.LeakCheck,
 }
@@ -2575,6 +2595,7 @@ const NO_FACTS: ManifestFacts = ManifestFacts {
     static: project.Flag.Unset,
     pie: project.Flag.Unset,
     llvm_libc: None,
+    openssl: None,
     c_malloc: project.CMalloc.Unset,
     leak_check: project.LeakCheck.Unset,
 }
@@ -2634,6 +2655,10 @@ pub fn manifest_for_target(
                 facts.c_malloc = m.c_malloc
                 facts.leak_check = m.leak_check
                 facts.llvm_libc = match m.llvm_libc {
+                    Some(t) => Some(ds.text(quiet.get_text(t))?),
+                    None => None,
+                }
+                facts.openssl = match m.openssl {
                     Some(t) => Some(ds.text(quiet.get_text(t))?),
                     None => None,
                 }
@@ -2749,6 +2774,7 @@ pub const Settled = struct {
     pub static: ?bool,
     pub pie: ?bool,
     pub llvm_libc_text: ?Text,
+    pub openssl_text: ?Text,
     pub c_malloc: project.CMalloc,
     pub static_arch: u8,
 }
@@ -2818,11 +2844,15 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         static: opts.static,
         pie: opts.pie,
         llvm_libc_text: opts.llvm_libc_text,
+        openssl_text: opts.openssl_text,
         c_malloc: opts.c_malloc,
         static_arch: targets.NO_ARCH,
     }
     var facts = NO_FACTS
-    if opts.static.is_none() or opts.llvm_libc.is_none() or opts.pie.is_none() {
+    if opts.static.is_none() or
+        opts.llvm_libc.is_none() or
+        opts.openssl.is_none() or
+        opts.pie.is_none() {
         facts = manifest_for_target(
             env,
             path,
@@ -2837,6 +2867,7 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
     if opts.llvm_libc.is_none() and st.llvm_libc_text.is_none() {
         st.llvm_libc_text = facts.llvm_libc
     }
+    if opts.openssl.is_none() and st.openssl_text.is_none() { st.openssl_text = facts.openssl }
     let ti = match target_of(opts, ds)? { Some(t) => t, None => return Ok(Some(st)) }  // sema reports it
     let w = want ?? ti.static
     if not w and not ti.static {
@@ -2918,8 +2949,8 @@ pub fn static_libc(env: &Env, res: &mut Result, opts: &Options, ds: &mut Diagnos
     Ok(t)
 }
 
-/// The directory a static build of `opts` would link: the LLVM-libc in `libc`.
-/// False when there is
+/// The directories a static build of `opts` would link: the LLVM-libc in `libc`
+/// and the OpenSSL in `ossl` (empty when none is found).  False when there is
 /// no LLVM-libc (the compile reports it).  No diagnostics, nothing installed:
 /// the build cache keys a static build by these directories (D-2805).
 pub fn static_dirs(
@@ -2927,6 +2958,7 @@ pub fn static_dirs(
     opts: &Options,
     ds: &mut Diagnostics,
     libc: &mut List(u8),
+    ossl: &mut List(u8),
 ) Abort!bool {
     let ti = target_of(opts, ds)? ?? return Ok(false)
     let arch = arch_text(ti.arch)
@@ -2938,13 +2970,25 @@ pub fn static_dirs(
     if not staticlink.find_libc(env, arch, given.as_slice(), libc, &mut why)? or libc.len() == 0 {
         return Ok(false)
     }
+    given.clear()
+    why.clear()
+    opt_dir(ds, opts.openssl, opts.openssl_text, &mut given)?
+    if not staticlink.find_openssl(env, arch, libc.as_slice(), given.as_slice(), ossl, &mut why)? {
+        ossl.clear()
+    }
     Ok(true)
 }
 
 // Logs the archives and startup files of a static link as inputs of the
 // compile (`inputs.note_file`): a build-cache entry replays only while they
 // are the files it linked (D-2805).
-fn note_static_inputs(env: &Env, ds: &mut Diagnostics, libc: []u8, arch: []u8) Abort!void {
+fn note_static_inputs(
+    env: &Env,
+    ds: &mut Diagnostics,
+    libc: []u8,
+    arch: []u8,
+    ossl: []u8,
+) Abort!void {
     if not ds.logging() { return Ok() }
     var p = List(u8).init(ds.alloc())
     defer p.deinit()
@@ -2963,120 +3007,11 @@ fn note_static_inputs(env: &Env, ds: &mut Diagnostics, libc: []u8, arch: []u8) A
     p.clear()
     cheaders.path_join(&mut p, libc, "lib/libm.a")?
     inputs.note_file(env, ds, p.as_slice())?
-    Ok()
-}
-
-// Whether a dynamic link of `opts` runs on the host (no `--target`, or one of the host's architecture and
-// OS): only then are the `host` entries of the vendored dependencies right.  A cross or WASI link has none.
-fn targets_host(opts: &Options, ds: &mut Diagnostics) Abort!bool {
-    if opts.target is None { return Ok(true) }
-    let ti = target_of(opts, ds)? ?? return Ok(false)
-    let h = targets.parse_triple(targets.host_triple_guess())
-    Ok(ti.arch == h.arch and ti.os == h.os)
-}
-
-// The cache entry directories of the vendored dependencies of the link `opts` makes, as words in `out`
-// (empty for a cross dynamic link): the build cache's key holds them, so a rebuilt archive misses.
-pub fn vendored_entry_dirs(
-    env: &Env,
-    opts: &Options,
-    ds: &mut Diagnostics,
-    libc: []u8,
-    out: &mut List(u8),
-) Abort!void {
-    var target = List(u8).init(ds.alloc())
-    defer target.deinit()
-    if libc.len > 0 {
-        let ti = target_of(opts, ds)? ?? return Ok()
-        put(&mut target, arch_text(ti.arch))?
-    } else if targets_host(opts, ds)? {
-        put(&mut target, staticlink.HOST_TARGET)?
-    } else {
-        return Ok()
-    }
-    var dir = List(u8).init(ds.alloc())
-    defer dir.deinit()
-    for v in &staticlink.VENDORED {
-        dir.clear()
-        if staticlink.find_vendored(env, v, target.as_slice(), libc, &mut dir)? {
-            cheaders.add_word(out, dir.as_slice())?
-        }
-    }
-    Ok()
-}
-
-// `-L` of the cache entry of each vendored dependency the program links (the `@link` of
-// `std.sqlite3`, `std.awslc`; docs/internals.md "Vendored dependencies") into `args`.  `target` is
-// the architecture of a static link against the LLVM-libc `libc`, or `staticlink.HOST_TARGET` for a
-// dynamic one.  False after D012 when the entry is missing.
-fn vendored_dirs(
-    env: &Env,
-    ds: &mut Diagnostics,
-    libs: []u8,
-    target: []u8,
-    libc: []u8,
-    args: &mut List(u8),
-) Abort!bool {
-    let is_static = libc.len > 0
-    var dir = List(u8).init(ds.alloc())
-    defer dir.deinit()
-    for v in &staticlink.VENDORED {
-        if not cheaders.word_in(libs, v.lib) { continue }
-        if not is_static and not v.host { continue }
-        dir.clear()
-        if not staticlink.find_vendored(env, v, target, libc, &mut dir)? {
-            missing_vendored(env, ds, v.lib, v.builder, target)?
-            return Ok(false)
-        }
-        put(&mut dir, "/lib")?
-        word2(args, "-L", dir.as_slice())?
-    }
-    Ok(true)
-}
-
-// D012 for a missing vendored dependency: the one command that builds it.
-fn missing_vendored(
-    env: &Env,
-    ds: &mut Diagnostics,
-    lib: []u8,
-    builder: []u8,
-    target: []u8,
-) Abort!void {
-    let m = ds.mark()
-    ds.push("no vendored `lib")?
-    ds.push(lib)?
-    ds.push(".a` for `")?
-    ds.push(target)?
-    if target == staticlink.HOST_TARGET {
-        ds.push("` (")?
-        ds.push(targets.host_triple_guess())?
-    }
-    ds.push("`")?
-    let msg = ds.since(m)
-    let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
-    var root = List(u8).init(ds.alloc())
-    defer root.deinit()
-    staticlink.cache_root(env, &mut root)?
-    let m2 = ds.mark()
-    build_command_help(ds, builder, target)?
-    ds.push(" (it fills ")?
-    ds.push(root.as_slice())?
-    ds.push(")")?
-    let h = ds.since(m2)
-    ds.set_help(id, h)
-    Ok()
-}
-
-// "build it once with `uv run python BUILDER --host`" (or `--arch TARGET`).
-fn build_command_help(ds: &mut Diagnostics, builder: []u8, target: []u8) Abort!void {
-    ds.push("build it once with `./x run -- uv run python ")?
-    ds.push(builder)?
-    if target == staticlink.HOST_TARGET {
-        ds.push(" --host`")?
-    } else {
-        ds.push(" --arch ")?
-        ds.push(target)?
-        ds.push("`")?
+    if ossl.len == 0 { return Ok() }
+    for rel in &staticlink.OPENSSL_REQUIRED {
+        p.clear()
+        cheaders.path_join(&mut p, ossl, rel)?
+        inputs.note_file(env, ds, p.as_slice())?
     }
     Ok()
 }
@@ -3165,6 +3100,132 @@ fn find_static_libc(env: &Env, opts: &Options, ds: &mut Diagnostics) Abort!Text 
     Ok(t)
 }
 
+/// The OpenSSL directory of a static build into `out` (nothing when the
+/// program links no `crypto`); false after D012 (D-459).
+pub fn static_openssl(
+    env: &Env,
+    opts: &Options,
+    libc: []u8,
+    libs: []u8,
+    link_args: []u8,
+    out: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not wants_openssl(libs, link_args) { return Ok(true) }
+    let ti = target_of(opts, ds)? ?? return Ok(true)
+    let arch = arch_text(ti.arch)
+    var tri = List(u8).init(ds.alloc())
+    defer tri.deinit()
+    put(&mut tri, ds.get_text(ti.triple))?
+    var given = List(u8).init(ds.alloc())
+    errdefer given.deinit()
+    opt_dir(ds, opts.openssl, opts.openssl_text, &mut given)?
+    var why = List(u8).init(ds.alloc())
+    defer why.deinit()
+    let found = staticlink.find_openssl(env, arch, libc, given.as_slice(), out, &mut why)?
+    given.deinit()
+    if not found or out.len() == 0 {
+        let m = ds.mark()
+        ds.push("no OpenSSL for `")?
+        ds.push(tri.as_slice())?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(why.as_slice())?
+        ds.add_note(id, n)?
+        let n2 = ds.text(
+            "`std.crypto` and `std.tls` (and a `@link(\"crypto\")` or `@link(\"ssl\")`) link libcrypto.a and libssl.a, which are built against the LLVM-libc in use",
+        )?
+        ds.add_note(id, n2)?
+        var root = List(u8).init(ds.alloc())
+        errdefer root.deinit()
+        staticlink.cache_root(env, &mut root)?
+        let m2 = ds.mark()
+        ds.push(
+            "build it once with `uv run python tools/openssl_build.py` (about a minute; it fills ",
+        )?
+        ds.push(root.as_slice())?
+        ds.push("), or name a directory with `--openssl DIR`, `[build] openssl` or `$")?
+        ds.push(staticlink.OPENSSL_ENV)?
+        ds.push("`")?
+        let h = ds.since(m2)
+        ds.set_help(id, h)
+        root.deinit()
+        why.deinit()
+        tri.deinit()
+        out.clear()
+        return Ok(false)
+    }
+    why.clear()
+    staticlink.check_openssl_archive(env, out.as_slice(), arch, &mut why)?
+    if why.len() > 0 {
+        let m = ds.mark()
+        ds.push("the OpenSSL in `")?
+        ds.push(out.as_slice())?
+        ds.push("` cannot be used for `")?
+        ds.push(tri.as_slice())?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(why.as_slice())?
+        ds.add_note(id, n)?
+        let m2 = ds.mark()
+        ds.push("rebuild it with `uv run python tools/openssl_build.py --arch ")?
+        ds.push(arch)?
+        ds.push("`, or name the entry of this architecture")?
+        let h = ds.since(m2)
+        ds.set_help(id, h)
+        why.deinit()
+        tri.deinit()
+        out.clear()
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// True when the static link needs nothing from libcrypto although
+/// `crypto` is in the libraries: every symbol is LLVM-libc's (D-460).  A
+/// `-lcrypto` link argument is always linked.
+pub fn unused_crypto(
+    env: &Env,
+    object: []u8,
+    libc: []u8,
+    arch: []u8,
+    libs: []u8,
+    link_args: []u8,
+) Abort!bool {
+    // libssl needs libcrypto whatever the program's object calls.
+    if not cheaders.word_in(libs, "crypto") or
+        cheaders.word_in(link_args, "-lcrypto") or
+        uses_libssl(libs, link_args) {
+        return Ok(false)
+    }
+    var rest = List(u8).init(env.allocator())
+    defer rest.deinit()
+    without_word(libs, "crypto", &mut rest)?
+    var missing = List(u8).init(env.allocator())
+    defer missing.deinit()
+    staticlink.missing_symbols(
+        env,
+        object,
+        libc,
+        arch,
+        link_args,
+        rest.as_slice(),
+        "",
+        &mut missing,
+    )?
+    let none = missing.len() == 0
+    Ok(none)
+}
+
+/// True when the program links libcrypto or libssl (`std.crypto`, `std.tls`, `@link`, `-l`).
+fn wants_openssl(libs: []u8, link_args: []u8) bool {
+    cheaders.word_in(libs, "crypto") or
+        cheaders.word_in(link_args, "-lcrypto") or
+        uses_libssl(libs, link_args)
+}
+
 /// True when the program links libssl (`std.tls`, `@link("ssl")`, `-lssl`).
 fn uses_libssl(libs: []u8, link_args: []u8) bool {
     cheaders.word_in(libs, "ssl") or cheaders.word_in(link_args, "-lssl")
@@ -3216,12 +3277,13 @@ pub fn check_static_symbols(
     libc: []u8,
     libs: []u8,
     link_args: []u8,
+    openssl: []u8,
     ds: &mut Diagnostics,
 ) Abort!bool {
     let object = res.object.as_slice()
     var missing = List(u8).init(ds.alloc())
     defer missing.deinit()
-    staticlink.missing_symbols(env, object, libc, arch, link_args, libs, &mut missing)?
+    staticlink.missing_symbols(env, object, libc, arch, link_args, libs, openssl, &mut missing)?
     if missing.len() == 0 {
         return Ok(true)
     }
@@ -3231,6 +3293,9 @@ pub fn check_static_symbols(
     defer own_needs.deinit()
     staticlink.elf_symbols(object, &mut defined, &mut own_needs)?
     own_needs.finish()?
+    var crypto = staticlink.Syms.init(env.allocator())
+    defer crypto.deinit()
+    var crypto_read = false
     let ms = missing.as_slice()
     for name in cheaders.words(ms) {
         let needed = own_needs.contains(name)
@@ -3240,12 +3305,30 @@ pub fn check_static_symbols(
         if staticlink.replacement(name) is Some(h) {
             put(&mut help, h)?
         }
+        if help.len() == 0 and openssl.len == 0 and needed {
+            if not crypto_read {
+                libcrypto_names(env, arch, libc, &mut crypto)?
+                crypto_read = true
+            }
+            if crypto.contains(name) {
+                put(&mut help, "`")?
+                put(&mut help, name)?
+                put(
+                    &mut help,
+                    "` is a libcrypto function: put its `extern` in an `@link(\"crypto\")` block, or call `std.crypto`",
+                )?
+            }
+        }
         if help.len() == 0 and mem.starts_with(name, "__") {
             put(&mut help, "neither LLVM-libc nor compiler-rt's builtins define `")?
             put(&mut help, name)?
             put(&mut help, "`; build without `--static`")?
         } else if help.len() == 0 {
-            put(&mut help, "LLVM-libc does not define `")?
+            put(
+                &mut help,
+                if openssl.len > 0 { "LLVM-libc and libcrypto do" } else { "LLVM-libc does" },
+            )?
+            put(&mut help, " not define `")?
             put(&mut help, name)?
             put(&mut help, "`; call `std` instead, or build without `--static`")?
         }
@@ -3255,7 +3338,13 @@ pub fn check_static_symbols(
         ds.push("` is not available in static builds")?
         let msg = ds.since(m)
         let label = match span {
-            Some(_) => ds.text("not defined by LLVM-libc")?,
+            Some(_) => ds.text(
+                if openssl.len > 0 {
+                    "not defined by LLVM-libc or libcrypto"
+                } else {
+                    "not defined by LLVM-libc"
+                },
+            )?,
             None => diagnostics.EMPTY,
         }
         let id = ds.error("D012", msg, span, label)?
@@ -3324,6 +3413,30 @@ pub fn check_c_malloc_family(env: &Env, object: []u8, libc: []u8, ds: &mut Diagn
     )?
     ds.set_help(id, h)
     Ok(false)
+}
+
+/// What the OpenSSL entry for `libc` defines (nothing when there is none).
+pub fn libcrypto_names(env: &Env, arch: []u8, libc: []u8, out: &mut staticlink.Syms) Abort!void {
+    var ossl = List(u8).init(env.allocator())
+    defer ossl.deinit()
+    var why = List(u8).init(env.allocator())
+    errdefer why.deinit()
+    let found = staticlink.find_openssl(env, arch, libc, "", &mut ossl, &mut why)?
+    why.deinit()
+    if not found or ossl.len() == 0 {
+        ossl.clear()
+        var entries = List(u8).init(env.allocator())
+        defer entries.deinit()
+        staticlink.openssl_entries(env, arch, &mut entries)?
+        if cheaders.word_count(entries.as_slice()) == 0 {
+            return Ok()
+        }
+        put(&mut ossl, cheaders.word_at(entries.as_slice(), 0))?
+    }
+    put(&mut ossl, "/lib/libcrypto.a")?
+    staticlink.archive_index(env, ossl.as_slice(), out)?
+    out.finish()?
+    Ok()
 }
 
 /// `[build] link_args` (plus any `[targets."TRIPLE"].link_args`) of the program's
@@ -3428,6 +3541,7 @@ const WASI_REFUSED = StaticMap([]u8, []u8).init(&[
     ("std.net", "WASI preview 1 has no sockets to open"),
     ("std.event", "WASI preview 1 has no epoll or kqueue"),
     ("std.fiber", "std.fiber runs on std.event and std.net, which WASI preview 1 cannot back"),
+    ("crypto.rsa", "RSA (the package `crypto`) calls OpenSSL's libcrypto, which has no WASI build"),
 ])
 
 /// The position of module `path` in `WASI_REFUSED`, when it is refused.
@@ -4716,8 +4830,8 @@ fn wasi_link(
         words.push(0)?
         put(&mut words, link_args)?
         for lib in cheaders.words(libs) {
-            // wasi_link adds no vendored `-L` (aws-lc's wasm32 entry is not wired here yet): a program that
-            // only imports std.crypto must not ask wasm-ld for libcrypto.
+            // WASI has no libcrypto: a reached function of std.crypto.rsa is D005 already, and a program that
+            // only imports it (through the std.crypto facade, for the native ciphers) must not ask wasm-ld for it.
             if mem.eql(lib, "crypto") { continue }
             word2(&mut words, "-l", lib)?
         }
@@ -4913,6 +5027,7 @@ pub fn link(
     triple: ?[]u8,
     link_args: []u8,
     libc_dir: []u8,
+    openssl_dir: []u8,
     pie: bool,
     debug: bool,
     ds: &mut Diagnostics,
@@ -4955,6 +5070,7 @@ pub fn link(
         triple,
         link_args,
         libc_dir,
+        openssl_dir,
         pie,
         tmp.as_slice(),
         &mut stub,
@@ -5055,6 +5171,7 @@ fn link_in(
     triple: ?[]u8,
     link_args: []u8,
     libc_dir: []u8,
+    openssl_dir: []u8,
     pie: bool,
     tmpdir: []u8,
     stub: &mut List(u8),
@@ -5075,6 +5192,7 @@ fn link_in(
             ds,
             link_args,
             libc_dir,
+            openssl_dir,
             pie,
             tmpdir,
             stub,
@@ -5121,6 +5239,13 @@ fn link_in(
             word(&mut words, "-Wl,-reproducible")?
         }
     }
+    let crypto = cheaders.word_in(libs, "crypto")
+    if crypto and os == targets.MACOS {
+        var d = List(u8).init(ds.alloc())
+        defer d.deinit()
+        macos_openssl_libdir(env, link_args, &mut d)?
+        if d.len() > 0 { word2(&mut words, "-L", d.as_slice())? }
+    }
     for word in cheaders.words(libs) {
         word2(&mut words, "-l", word)?
     }
@@ -5136,7 +5261,14 @@ fn link_in(
     if code == 0 {
         return Ok(true)
     }
-    let _ = link_failed(env, ds, code, words.as_slice(), text.as_slice(), triple)?
+    let id = link_failed(env, ds, code, words.as_slice(), text.as_slice(), triple)?
+    let out = text.as_slice()
+    if crypto and (contains(out, "'crypto'") or contains(out, "-lcrypto")) {
+        let h = ds.text(
+            "install OpenSSL 3 (macOS: `brew install openssl@3`; Debian: `apt install libssl-dev`), or name its library directory with `$CHARMI_OPENSSL_LIBDIR` or `--link-arg=-LDIR`",
+        )?
+        ds.set_help(id, h)
+    }
     Ok(false)
 }
 
@@ -5303,6 +5435,74 @@ fn undefined_llvm(text: []u8) bool {
     false
 }
 
+const LIBCRYPTO_NAMES: [_][]u8 = ["libcrypto.dylib", "libcrypto.tbd", "libcrypto.a"]
+const MACOS_OPENSSL_PREFIXES: [_][]u8 = [
+    "/opt/homebrew/opt/openssl@3",
+    "/usr/local/opt/openssl@3",
+    "/opt/homebrew/opt/openssl",
+    "/usr/local/opt/openssl",
+    "/opt/local",
+]
+
+/// A libcrypto of `LIBCRYPTO_NAMES` is in directory `d`.
+pub fn has_libcrypto(env: &Env, d: []u8) Abort!bool {
+    var p = List(u8).init(env.allocator())
+    defer p.deinit()
+    for n in &LIBCRYPTO_NAMES {
+        p.clear()
+        put(&mut p, d)?
+        if not mem.ends_with(d, "/") and d.len > 0 { put(&mut p, "/")? }
+        put(&mut p, n)?
+        if is_file(env, p.as_slice()) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// The directory of libcrypto for a dynamic macOS link of a
+/// `@link("crypto")` program, or nothing (D-515): none when a `-L` of
+/// `link_args` already has it; else `$CHARMI_OPENSSL_LIBDIR`; else
+/// `pkg-config --variable=libdir libcrypto`; else the Homebrew and
+/// MacPorts prefixes.
+pub fn macos_openssl_libdir(env: &Env, link_args: []u8, out: &mut List(u8)) Abort!void {
+    for a in cheaders.words(link_args) {
+        if mem.starts_with(a, "-L") and has_libcrypto(env, a.slice(2, a.len) ?? "")? {
+            return Ok()
+        }
+    }
+    let explicit = strip(env.vars().get("CHARMI_OPENSSL_LIBDIR") ?? "")
+    if explicit.len > 0 { return put(out, explicit) }
+    var d = out.new_like()
+    defer d.deinit()
+    pkg_config_libdir(env, "libcrypto", &mut d)?
+    if d.len() > 0 and has_libcrypto(env, d.as_slice())? {
+        put(out, d.as_slice())?
+        return Ok()
+    }
+    let brew = strip(env.vars().get("HOMEBREW_PREFIX") ?? "")
+    if brew.len > 0 {
+        d.clear()
+        put(&mut d, brew)?
+        put(&mut d, if mem.ends_with(brew, "/") { "" } else { "/" })?
+        put(&mut d, "opt/openssl@3/lib")?
+        if has_libcrypto(env, d.as_slice())? {
+            put(out, d.as_slice())?
+            return Ok()
+        }
+    }
+    for p in &MACOS_OPENSSL_PREFIXES {
+        d.clear()
+        put(&mut d, p)?
+        put(&mut d, "/lib")?
+        if has_libcrypto(env, d.as_slice())? {
+            put(out, d.as_slice())?
+            return Ok()
+        }
+    }
+    Ok()
+}
+
 // `str.strip()` on ASCII whitespace.
 fn strip(s: []u8) []u8 {
     var a: usize = 0
@@ -5354,6 +5554,7 @@ fn static_link(
     ds: &mut Diagnostics,
     link_args: []u8,
     libc_dir: []u8,
+    openssl_dir: []u8,
     pie: bool,
     tmpdir: []u8,
     stub: &mut List(u8),
@@ -5408,6 +5609,7 @@ fn static_link(
         output,
         link_args,
         libs,
+        openssl_dir,
         stub.as_slice(),
         &mut cmd,
     )?

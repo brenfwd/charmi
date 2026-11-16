@@ -68,13 +68,15 @@
 # default run: with no cache in $CHARMI_LLVM_LIBC_CACHE (default
 # ~/.cache/charmc/llvm-libc) the stage prints why it skipped and passes;
 # CHARMI_STATIC_BUILD=1 builds it first, and CHARMI_CI=1 (CI mode) makes a
-# missing cache a failure by building it.  The stage also builds aws-lc: tools/awslc_build.py compiles libcrypto.a from the
-# pinned source against each LLVM-libc entry (cmake, ninja and, once, the network), so
+# missing cache a failure by building it.  Phase 7e (decisions D-459) adds OpenSSL
+# to the stage: tools/openssl_build.py compiles libcrypto.a from the pinned 3.5.9
+# tarball against each LLVM-libc entry (about 75 s per architecture at -j4, 150 MB;
+# perl, the `gnumake` wheel and, once, the network for the 53 MB tarball), so
 # `std.crypto` works in static builds; the stage runs every std.crypto program, the
 # exit/thread/fiber programs, `charmc test std --static` (crypto modules included)
 # and the Minecraft server and bots built `--static` (CHARMI_MC_STATIC=1).
-# CHARMI_STATIC_BUILD=1 / CHARMI_CI=1 build the aws-lc entries too (a missing
-# tool is then a failing stage).  The test_static.py and
+# CHARMI_STATIC_BUILD=1 / CHARMI_CI=1 build the OpenSSL entries too (a missing
+# tarball or perl is then a failing stage).  The test_static.py and
 # test_static_pie.py unit tests that need no libc (command lists, D012, readers,
 # the static-PIE entry's object; a fake libc) run in the unit stage; every static
 # executable is a static-PIE unless `--no-pie` (phase 7f, D-503).

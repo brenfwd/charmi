@@ -876,23 +876,21 @@ See examples/39_compress.charmi.
 constant-time helpers, `Secret(N)` key material, AES-256-GCM and
 ChaCha20-Poly1305 for new protocols, and AES-128-CFB8 and RSA PKCS#1 v1.5
 for old protocols that require them (std.pipe's layers over them:
-"Encryption" in the std.pipe section).  Everything is aws-lc, the only crypto library: `std.awslc` is its raw binding,
-`std.crypto.*` the safe API, and charmc links the vendored `libcrypto.a` (`tools/awslc_build.py`) into any program that
-imports it, statically, on every target.  RSA is `std.crypto.sign.rsa` and `std.crypto.pke`, TLS is `std.crypto.tls`;
-there is no OpenSSL, no package `crypto` and no `--openssl` flag.
+"Encryption" in the std.pipe section).  RSA and TLS call OpenSSL 3, so
+they are not in std but in the package `crypto` (`packages/crypto`, decision crypto-pkg): a program lists it
+under `[dependencies]` (`crypto = { path = "../packages/crypto" }`), imports `crypto.rsa` / `crypto.tls`, and
+only then links `-lcrypto` (`-lssl` for TLS); `import std.crypto.rsa` is N001 with that help.  The ciphers are
+std's own and link nothing (D-3044, D-3045): AES runs on AES-NI and
+PCLMULQDQ (x86-64) or the ARMv8 AES and PMULL instructions where the CPU
+has them (`arch.cpu_has`, checked when a key is set up), else on a
+constant-time portable path (bit-sliced S-box, no secret-indexed table;
+wasm32 always); ChaCha20-Poly1305 is constant time by construction.
+`std.crypto.random` and `std.crypto.ct` link nothing either.
 
 Planned reorganization (docs/decisions/unassigned/awslc-safe.md): one crypto over aws-lc.  Each family slice
 replaces its own placeholder line below with its paragraph.
 
-**Hashes** (`std.crypto.hash`, `std.crypto.legacy`; aws-lc's own SHA-2, SHA-3, SHAKE, BLAKE2b-256, SHA-1, MD5):
-`crypto.sha256(data)` is a `Digest(32)` in one line (`sha224/384/512/512_256`, `sha3_256/384/512`, `blake2b256`, and
-`crypto.digest(HashAlgo.Sha256, data)` for generic code).  Streaming: `var h = crypto.Sha256.init(); h.update(a);
-let d = h.finish()`; `finish` consumes the hasher (`copy()` first to keep a prefix) and a hasher is an `io.Writer`.
-SHA-3 and SHAKE hold an `EVP_MD_CTX` and are linear (`finish` / `finish_into(out)` / `deinit` consume them):
-`var x = crypto.Shake128.init(); x.update(m); x.finish_into(&mut out)`.  A `Digest` is public data: `eq` is constant
-time, `hex()` and `{}` give lowercase hex.  `crypto.legacy.Sha1` / `Md5` are for protocols that fix them (Minecraft's
-server hash, offline UUIDs); `Md5` and `Blake2b256` are refused in a FIPS build.
-
+// family: hash (slice H)
 
 `std.crypto.mac` (aws-lc HMAC): `crypto.hmac(.Sha256, key, msg)?` is a `Tag(32)`; check a received tag with
 `tag.verify(received)?` (constant time, `BadTag`; a `Tag` has no `==` and cannot be formatted, `declassify()` gives the
@@ -907,17 +905,7 @@ capped by `ScryptParams.max_mem`) derive keys.  Tests: RFC 5869 A.1-A.3, RFC 607
 store); `password.verify(stored, attempt)?` is `BadTag` for a wrong password and `BadEncoding` for a record it does not
 read; `password.needs_rehash(stored)` finds records below the current cost.  `hash_pbkdf2` writes the FIPS-approved form.
 
-**AEAD and boxes** (`std.crypto.aead`, `std.crypto.box`; over aws-lc).  `aead.Key(algo).generate(rng)` /
-`.from(&secret)` (algo: `Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`, `XChaCha20Poly1305`, `Aes256GcmSiv`) owns the cipher
-context (linear, `deinit` wipes; `Sync`).  `key.seal(nonce, aad, &mut list)` encrypts in place and appends the 16-byte
-tag; `key.open(nonce_bytes, aad, &mut list)` is `BadTag` for any wrong key, nonce, aad or altered byte (and empties the
-list).  A `Nonce(algo)` is linear and consumed by `seal`, so reusing one is a use-after-move error; they come from
-`var s = key.sealer(prefix)` (counter nonces; `s.seal(&key, aad, &mut buf)`, `NonceExhausted` at 2^64-1; the receiver's
-`key.opener(prefix)` follows the same sequence), from `Nonce(.XChaCha20Poly1305).random(rng)` (the only algorithm whose nonce is long enough
-for random choice; for the others it is a compile error), or from `Nonce.from_wire_unchecked`.  Use `.Aes256GcmSiv` when
-a nonce might repeat.  `seal_into` / `open_into` write to caller slices.  `crypto.box.seal(rng, &secret, msg, alloc)` /
-`crypto.box.open(&secret, blob, alloc)` is the one-call form: `version || nonce || ciphertext || tag` (XChaCha20-Poly1305, random
-nonce, version byte authenticated).  The tests run against the static aws-lc (`tests/unit/test_std_crypto_aead.py`).
+// family: aead (slice A)
 
 // family: unauthenticated (slice U)
 
@@ -933,19 +921,6 @@ pub import std.crypto.pem
 pub import std.crypto.x509
 
 // family: tls (slices T1, T2)
-pub import std.crypto.tls
-
-// TLS 1.3 by default (1.2 is `min_version(Version.Tls12)`), no 0-RTT, host name always checked.
-// The sans-io core: a Session over memory BIOs; configs are immutable and cheap to clone.
-let ccfg = tls.ClientConfig.default(alloc)?                       // system roots, SNI, host check
-let scfg = tls.ServerConfig.from_pem(alloc, cert_pem, key_pem)?   // a server in one line
-let mut client = ccfg.session("example.com")?                     // feed / take_output / read / write
-// Enterprise options are builder calls: .roots(r) .identity(id) .alpn(&["h2"]) .min_version(..)
-// .client_auth(ClientAuth.Require(roots)) .identity_for("host", id) .peer_verifier(hook)
-// One line to a server: let mut s = tls.connect(env, "example.com:443")?   // blocking, io.Reader/io.Writer
-// Poller loops: tls.Conn.new(alloc, session, tcp)?; conn.register(&mut poller, TOKEN)?; conn.on_ready(..)?
-// std.pipe: std.pipe.tls.Layer sits between the transport and a pipe.Stack (TLS records reframe bytes).
-// Turning verification off is spelled out: ClientConfig.builder(alloc).insecure().skip_verify().build()?
 
 ```
 import std.crypto.aes
@@ -1047,8 +1022,8 @@ e.deinit()
 ## Databases: `std.db` and `std.sqlite3` (lane std-sqlite)
 
 SQLite is part of Charmi, the way aws-lc is: a pinned, sha256-checked amalgamation (`third_party/deps.toml`),
-built by `tools/sqlite_build.py` into a static `libsqlite3.a` per target, which charmc links with no flag
-(docs/internals.md "Vendored dependencies"; there is never a dynamic libsqlite3).  Three layers:
+built by `tools/sqlite_build.py` into a static `libsqlite3.a` per target (a program links
+`--link-arg=-L<entry>/lib`; there is never a dynamic libsqlite3).  Three layers:
 
 * `std.sqlite3`: the raw, `unsafe` bindings of every `sqlite3.h` declaration (generated by `charmc bindgen`).
   Import it only to write a binding.
@@ -1949,7 +1924,9 @@ the host).  The differences a program can notice:
   with `EEXIST`, and reports a `Waker`'s wake-up once (`reset` has nothing to do).
 * Page sizes differ (4 KiB, up to 64 KiB, 16 KiB): thread stacks are rounded up
   to them.
-* aws-lc (`std.crypto`) is vendored and linked statically on every target; no system libcrypto or `--link-arg` is needed.
+* OpenSSL (the package `crypto`'s `rsa` and `tls`) links `-lcrypto` everywhere; on a
+  Mac with Homebrew pass `--link-arg -L$(brew --prefix openssl@3)/lib` (or put it
+  in `[build] link_args`).
 
 Per-OS code of your own is `match target.os` or `comptime if target.is_macos()`
 (std.target, `is_linux` / `is_macos` / `is_windows`, `is_static`, `macos_min`): only the
@@ -1977,8 +1954,9 @@ musl target and `--static` never means static glibc.  It is for x86-64 and
 AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.py`
 builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmc/llvm-libc`; about
 two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
-`$CHARMI_LLVM_LIBC` name another install.  `tools/awslc_build.py` builds the aws-lc
-`libcrypto.a` that `std.crypto` links (below).  `std.target.is_static()` is a compile-time
+`$CHARMI_LLVM_LIBC` name another install.  `tools/openssl_build.py` builds the OpenSSL
+`libcrypto.a` that `std.crypto` links (below; `--openssl DIR`, `[build] openssl` or
+`$CHARMI_OPENSSL` name another).  `std.target.is_static()` is a compile-time
 `bool` (`comptime if target.is_static()` folds).
 
 A static executable is a static-PIE (phase 7f, decisions D-501..D-506): position
@@ -2021,19 +1999,30 @@ limit is exact everywhere.  So files, pipes, sockets,
   `domain` list and `options ndots: timeout: attempts:`; no `nsswitch.conf`, mDNS or
   LDAP, no TCP fallback (a truncated answer keeps the addresses that fit), no RFC 6724
   sorting (the results come in the order found) and `AI_ADDRCONFIG` is ignored.
-* **aws-lc is built from source for LLVM-libc.**  A distribution's `libcrypto.a` is built for glibc, so
-  `tools/awslc_build.py` compiles aws-lc (pinned, sha256-checked) against the LLVM-libc entry's headers into
-  `awslc-<version>-<arch>-<recipe>` in the cache; charmc links it into a program that imports `std.awslc` or
-  `std.crypto` or has an `@link("crypto")`.  Only `libcrypto` is built.  A missing entry is D012 with the build command
-  (it needs cmake, ninja and, once, the network).
+* **OpenSSL is built from source for LLVM-libc** (D-459).  A distribution's `libcrypto.a` is
+  built for glibc, so `tools/openssl_build.py` compiles OpenSSL 3.5 LTS (pinned, sha256-checked)
+  against the LLVM-libc entry's headers and links the result into a program that uses
+  the package `crypto` (`crypto.rsa`, `crypto.tls`) or an `@link("crypto")` (the ciphers are native, D-3044); a program without them links no
+  OpenSSL (a static hello is 0.7 MB, `examples/packages/crypto_rsa` 5.9 MB, 4.8 MB stripped).  Only
+  `libcrypto` is built (no `libssl`: std has no TLS), with no engines, dynamic loading,
+  legacy provider, stdio or posix-io BIOs or config file, and `getrandom` as the
+  only entropy source; what LLVM-libc 22.1.2 lacked (`pthread_cond_*`, `getegid`, `usleep`)
+  LLVM-libc's main branch has (D-500), so OpenSSL is compiled against the entry's headers alone.  The entry
+  is `openssl-3.5.9-<arch>-<recipe>` in the LLVM-libc cache, tied to the libc recipe it was built
+  against.  The version is the entry's (the dynamic build uses the host's libcrypto, 3.2 or
+  later).  A missing entry is D012 "no OpenSSL for `<triple>`" with the build command; the build
+  needs `perl` (5, core modules), the `gnumake` wheel of the `libcbuild` group and, once, the
+  network for the 53 MB source tarball.
 * C code linked in (`--link-arg`) sees LLVM-libc, not glibc: its headers are `<install>/include`, and
   `fflush(NULL)` crashes there (flush the stream itself).
 * A C function the program declares that LLVM-libc lacks (`dlopen`, `gethostbyname`) is
   D012 at compile time, naming the declaration, not a linker error.  `@link("dl")` and
   `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
-  checked against the aws-lc entry's `libcrypto.a`; objects given with `--link-arg` are
-  linked as they are and their undefined symbols are checked too.  An aws-lc directory of another architecture,
-  or a damaged `libcrypto.a`, is a D012 naming it (D-460).
+  checked against the OpenSSL entry's `libcrypto.a`; objects given with `--link-arg` are
+  linked as they are and their undefined symbols are checked too.  A program that imports
+  `crypto.rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
+  entry; an `--openssl` directory of another architecture, or a damaged `libcrypto.a`, is a
+  D012 naming it (D-460).
 
 ### C's `malloc` in static builds (phase 7g, decisions D-507..D-513)
 
@@ -2100,7 +2089,7 @@ so a child of a multi-threaded process can call `malloc` before `exec` (D-2905).
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)
 still live at exit` when C blocks are live once `main` returned.  C libraries keep
 process-lifetime state on purpose: OpenSSL's tables are live at that point (7,353
-blocks, 485 KB in a crypto program), so `=all` is for programs whose C code frees
+blocks, 485 KB in examples/packages/crypto_rsa), so `=all` is for programs whose C code frees
 everything.
 
 A C input that defines `malloc` itself collides with the export: the link fails (D002,

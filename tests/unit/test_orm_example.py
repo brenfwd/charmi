@@ -108,9 +108,9 @@ def package(d: str, main: str) -> None:
 
 
 def charmc(d: str, *args: str) -> subprocess.CompletedProcess:
-    """`charmc ARGS` in `d`; charmc links the static libsqlite3.a of tools/sqlite_build.py (std.sqlite3)."""
-    sqlite_build.host_lib_dir()  # the host entry charmc links (built when missing: one clang call)
-    return subprocess.run(compiler.command() + list(args), cwd=d, capture_output=True, text=True, timeout=TIMEOUT)
+    """`charmc ARGS` in `d`, linking the static libsqlite3.a of tools/sqlite_build.py (std.sqlite3)."""
+    link = ["--link-arg=-L" + sqlite_build.host_lib_dir()]
+    return subprocess.run(compiler.command() + list(args) + link, cwd=d, capture_output=True, text=True, timeout=TIMEOUT)
 
 
 def check(query: str) -> subprocess.CompletedProcess:
