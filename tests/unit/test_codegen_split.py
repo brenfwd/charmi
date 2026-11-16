@@ -1,16 +1,17 @@
-"""Optimized code generation in partitions on several threads (D-2920): the
-module after the passes is split into ``CHARMI_CODEGEN_SPLIT`` partitions whose
-objects ``cc -r`` combines.  The executable must not depend on the number of
+"""Optimized code generation in partitions on several threads (D-2920, D-3340):
+the module after the passes is split into ``CHARMI_CODEGEN_SPLIT`` partitions
+(by default at -O2: as many as its size gives) whose objects ``cc -r`` combines.  The executable must not depend on the number of
 threads (``CHARMI_CODEGEN_THREADS``), and must behave as the one-module build."""
 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import platform
 import re
-import shutil
 import subprocess
+import types
 import unittest
 
 from tests.unit.test_incremental import Lab, Run
@@ -115,70 +116,148 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(split.count("codegen_parts"), 3)
         self.assertEqual(split.program, whole.program)
 
-    def test_the_split_is_asked_for(self) -> None:
-        # Off by default (slower on charmc, D-2920); `auto` does not split a module this small.
+    def test_a_small_module_is_one_module_by_default(self) -> None:
+        # The split is -O2's default (D-3340), as `auto`: a module this small is not split, and
+        # its pipeline halves on the one module give the bytes of the whole pipeline.
         lab = Lab(self, FILES)
+        whole, h0 = self.build(lab, "0", "4")
         for split in ("", "auto"):
-            r, _ = self.build(lab, split, "4")
+            r, h = self.build(lab, split, "4")
             self.assertEqual(r.count("codegen_parts"), 0, split)
             self.assertEqual(r.program, EXPECT)
+            self.assertEqual(h, h0, split)
+
+    def test_a_large_module_splits_by_default_at_o2_only(self) -> None:
+        lab = Lab(self, large_program(LARGE_FNS))
+        default, h = self.build(lab, "", "2")
+        self.assertGreaterEqual(default.count("codegen_parts"), 2)
+        self.assertEqual(default.program, large_expect(LARGE_FNS))
+        auto, ha = self.build(lab, "auto", "3")
+        self.assertEqual(ha, h)
+        whole, _ = self.build(lab, "0", "2")
+        self.assertEqual(whole.count("codegen_parts"), 0)
+        self.assertEqual(whole.program, default.program)
+        r = lab.build(["-O3"], cache=False, env={"CHARMI_CODEGEN_THREADS": "2"})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(r.count("codegen_parts"), 0)
+
+
+# Enough exported straight-line functions for `auto` to plan two partitions or more (one per
+# 50,000 instructions after the passes, backend.PART_INSTRUCTIONS).
+LARGE_FNS = 600
+LARGE_STEPS = 40
+
+
+def large_program(fns: int) -> dict[str, str]:
+    lines = ['extern "c" { fn printf(fmt: *u8, ...) i32 }', ""]
+    for i in range(fns):
+        lines.append('@export("split_big_%d")' % i)
+        lines.append("pub fn big%d(x: u32) u32 {" % i)
+        lines.append("    var s: u32 = x")
+        for k in range(LARGE_STEPS):
+            lines.append("    s = (s *%% %d +%% %d) ^ (s >> %d)" % (2 * k + 3, i + k, k % 7 + 1))
+        lines.append("    s")
+        lines.append("}")
+        lines.append("")
+    lines.append("pub fn main() i32 {")
+    lines.append("    var t: u32 = 0")
+    for i in range(fns):
+        lines.append("    t = t ^ big%d(t +%% %d)" % (i, i))
+    lines.append('    unsafe { printf("%u\\n".ptr, t) }')
+    lines.append("    0")
+    lines.append("}")
+    return {"pkg/charmi.toml": '[package]\nname = "big"\nversion = "0.1.0"\n',
+            "pkg/src/main.charmi": "\n".join(lines) + "\n"}
+
+
+def large_expect(fns: int) -> str:
+    mask = 0xFFFFFFFF
+    t = 0
+    for i in range(fns):
+        s = (t + i) & mask
+        for k in range(LARGE_STEPS):
+            s = ((s * (2 * k + 3) + i + k) & mask) ^ (s >> (k % 7 + 1))
+        t ^= s
+    return "0\n%d\n" % t
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def llvm_bindir() -> str | None:
-    """The bin directory of the llvm-config std.llvm links against (tools/llvm_config.py), or None without LLVM."""
-    try:
-        config = subprocess.run(["uv", "run", "python", "tools/llvm_config.py", "--config"], cwd=ROOT,
-                                capture_output=True, text=True, timeout=120, check=True).stdout.strip()
-        return subprocess.run([config, "--bindir"], capture_output=True, text=True, timeout=60,
-                              check=True).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
+def load_tool(name: str) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "tools", name + ".py"))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def pinned_version() -> str:
-    """The LLVM major.minor `passes.pinned_llvm` accepts, e.g. "22.1"."""
-    with open(os.path.join(ROOT, "std", "llvm", "passes.charmi"), encoding="utf-8") as f:
-        m = re.search(r"major == (\d+) and minor == (\d+)", f.read())
-    assert m, "passes.pinned_llvm's version test"
-    return m.group(1) + "." + m.group(2)
+gen = load_tool("gen_split_pipeline")
 
 
-def pinned_text(name: str) -> str:
-    with open(os.path.join(ROOT, "std", "llvm", "passes.charmi"), encoding="utf-8") as f:
-        m = re.search(r'^const ' + name + r': \[\]u8 =\s*"([^"]*)"$', f.read(), re.M)
-    assert m, name
-    return m.group(1)
+def passes_text() -> str:
+    with open(gen.PASSES, encoding="utf-8") as f:
+        return f.read()
 
 
 class PipelineHalvesTests(unittest.TestCase):
     """`passes.split_pipeline`'s pinned texts (codegen-split-3): the two halves, in order, are
-    `default<O2>` as the linked LLVM prints it for each target, with charmc's options."""
+    `default<O2>` as the linked LLVM prints it for each target, with charmc's options.  A pin
+    bump regenerates them with tools/gen_split_pipeline.py."""
+
+    def test_the_pinned_version_is_the_llvm_pin(self) -> None:
+        # A bump of tools/llvm_config.py's PIN fails here, with or without LLVM installed, until
+        # tools/gen_split_pipeline.py has run: -O2 would otherwise fall back to whole-module passes.
+        with open(os.path.join(ROOT, "tools", "llvm_config.py"), encoding="utf-8") as f:
+            m = re.search(r"^PIN = \((\d+), (\d+)\)$", f.read(), re.M)
+        assert m, "tools/llvm_config.py's PIN"
+        self.assertEqual(gen.pinned_version(passes_text()), (int(m.group(1)), int(m.group(2))),
+                         "run `uv run tools/gen_split_pipeline.py` after an LLVM pin bump")
 
     def test_the_halves_are_default_o2(self) -> None:
-        bindir = llvm_bindir()
-        if bindir is None:
+        try:
+            opt = gen.opt_path()
+        except (OSError, subprocess.SubprocessError):
             self.skipTest("no LLVM")
-        opt = os.path.join(bindir, "opt")
-        # An LLVM without `opt`, or a pin bump, fails here: the per-partition split must not
-        # silently fall back to whole-module passes (pinned_llvm() false) without a red test.
-        self.assertIsNotNone(shutil.which(opt), "the pinned pipeline texts are checked with " + opt)
-        version = subprocess.run([opt, "--version"], capture_output=True, text=True, timeout=60).stdout
-        pinned = pinned_version()
-        self.assertIn("version " + pinned + ".", version,
-                      "std/llvm/passes.charmi's pipeline texts are LLVM " + pinned
-                      + "'s: regenerate them with `opt -print-pipeline-passes` and bump pinned_llvm")
-        rest = pinned_text("O2_PER_PARTITION")
-        self.assertTrue(rest.startswith("recompute-globalsaa,"))
-        for triple, serial in (("x86_64-unknown-linux-gnu", "O2_SERIAL_X86_64"),
-                               ("aarch64-unknown-linux-gnu", "O2_SERIAL_AARCH64")):
-            printed = subprocess.run(
-                [opt, "-vectorize-slp=false", "-mtriple=" + triple, "-passes=default<O2>",
-                 "-print-pipeline-passes", "-disable-output", "-"],
-                input="", capture_output=True, text=True, timeout=120, check=True).stdout.strip()
-            self.assertEqual(pinned_text(serial) + "," + rest, printed, triple)
+        version = gen.opt_version(opt)
+        text = passes_text()
+        self.assertEqual(gen.pinned_version(text), version,
+                         "run `uv run tools/gen_split_pipeline.py` after an LLVM pin bump")
+        self.assertEqual(gen.rewrite(text, version, gen.halves(gen.printed_pipelines(opt))), text,
+                         "run `uv run tools/gen_split_pipeline.py`")
+        self.assertTrue(gen.pinned_text(text, gen.PER_PARTITION).startswith(gen.CUT))
+
+
+class PinBumpTests(unittest.TestCase):
+    """A pin bump is one command (tools/gen_split_pipeline.py): it rewrites the version and the
+    texts from what `opt` prints, and refuses a pipeline it cannot cut."""
+
+    def printed(self, extra: str) -> dict[str, str]:
+        rest = gen.CUT + "function(new-pass),globaldce"
+        return {triple: "a,b" + extra + "," + rest for triple, _ in gen.SERIAL}
+
+    def test_a_bump_rewrites_the_version_and_the_texts(self) -> None:
+        text = passes_text()
+        bumped = gen.rewrite(text, (23, 0), gen.halves(self.printed(",loop-new")))
+        self.assertEqual(gen.pinned_version(bumped), (23, 0))
+        for _, name in gen.SERIAL:
+            self.assertEqual(gen.pinned_text(bumped, name), "a,b,loop-new")
+        self.assertEqual(gen.pinned_text(bumped, gen.PER_PARTITION), gen.CUT + "function(new-pass),globaldce")
+        self.assertEqual(len(bumped.splitlines()), len(text.splitlines()))
+        # Back to the pinned texts: the rewrite is exact.
+        old = {name: gen.pinned_text(text, name) for name in [n for _, n in gen.SERIAL] + [gen.PER_PARTITION]}
+        self.assertEqual(gen.rewrite(bumped, gen.pinned_version(text), old), text)
+
+    def test_a_pipeline_without_the_cut_is_refused(self) -> None:
+        printed = {triple: "a,b,globaldce" for triple, _ in gen.SERIAL}
+        with self.assertRaisesRegex(ValueError, "recompute-globalsaa"):
+            gen.halves(printed)
+
+    def test_halves_that_differ_per_target_are_refused(self) -> None:
+        printed = self.printed("")
+        printed["aarch64-unknown-linux-gnu"] += ",extra"
+        with self.assertRaisesRegex(ValueError, "per-partition half differs"):
+            gen.halves(printed)
 
 
 if __name__ == "__main__":
