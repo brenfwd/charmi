@@ -35,6 +35,18 @@ fn count_words(comptime body: Tokens) Tokens {
     quote { $l }
 }
 
+// A `type` splices too: `$T` names exactly that type wherever the code lands,
+// even one the caller could not name (a slice type, a type local to the macro).
+fn as_type(comptime T: type, comptime e: Ast(.Expr)) Tokens {
+    quote {
+        {
+            let v: $T = $e
+            v
+        }
+    }
+}
+fn as_u8(comptime e: Ast(.Expr)) Tokens { as_type(u8, e) }
+
 // Repetition: `$( ... )*` repeats for each element.
 fn sum_all(comptime args: ..Ast(.Expr)) Tokens { quote { 0 $( +% $args )* } }
 
@@ -77,6 +89,7 @@ pub fn main(env: Env) !void {
     out.println("answer() = {}", answer())?
     out.println("words: {}", count_words() { alpha beta gamma })?
     out.println("sum: {}", sum_all(1, 2, x))?
+    out.println("as u8: {}", as_u8({ 200 }))?
     var acc = Acc { total: 0 }
     acc.add_all(1, 2, x)
     out.println("acc: {}", acc.total)?
@@ -94,6 +107,7 @@ square(x + 1) = 64
 answer() = 42
 words: 3
 sum: 10
+as u8: 200
 acc: 10
 words added: 13
 twice: 23
