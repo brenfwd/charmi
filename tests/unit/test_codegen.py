@@ -291,5 +291,70 @@ class MoveForwardTests(CodegenTestCase):
         self.assertIn("llvm.memcpy", body)
 
 
+# Two block-scoped arrays a stack slot could share, and one whose raw address is taken (codegen.lifetimes).
+SCOPED_LOCALS = """\
+fn fill(xs: &mut [512]u64, v: u64) u64 {
+    for i in 0usize..512 { xs[i] = v }
+    xs[511]
+}
+
+fn scoped(n: u64) u64 {
+    var t: u64 = 0
+    if n > 1 {
+        var first: [512]u64 = [0u64] ** 512
+        t = t +% fill(&mut first, n)
+    }
+    if n > 2 {
+        var second: [512]u64 = [0u64] ** 512
+        t = t +% fill(&mut second, n)
+    }
+    if n > 3 {
+        var raw: [512]u64 = [0u64] ** 512
+        let p = &mut raw as *mut [512]u64
+        t = t +% fill(unsafe { &mut *p }, n)
+    }
+    t
+}
+
+pub fn main() i32 {
+    (scoped(5) -% 15).truncate(i32)
+}
+"""
+
+
+class LifetimeMarkerTests(CodegenTestCase):
+    """`llvm.lifetime.start/end` for scoped locals (codegen.lifetimes): at -O1 and above with
+    CHARMI_LIFETIME_MARKERS=1 (phase A, until the wasm seed makes them), never for a local whose address escapes."""
+
+    def scoped_ir(self, level: str, markers: bool) -> str:
+        src = os.path.join(self.tmp, "scoped.charmi")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(SCOPED_LOCALS)
+        exe = os.path.join(self.tmp, "scoped" + level + str(markers))
+        ll = exe + ".ll"
+        env = {"CHARMI_LIFETIME_MARKERS": "1" if markers else "0", "CHARMI_NO_CACHE": "1"}
+        proc = run_cli(["build", src, "-" + level, "-o", exe, "--emit-llvm=" + ll, "--error-format=short"],
+                       extra_env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.run_exe(exe).returncode, 0)
+        with open(ll, encoding="utf-8") as f:
+            m = re.search(r"^define internal i64 @charmi\.scoped\(.*?^}", f.read(), re.M | re.S)
+        self.assertIsNotNone(m)
+        return m.group(0)
+
+    def marked(self, body: str, name: str) -> bool:
+        return re.search(r"lifetime\.(start|end)\.p0\((i64 -1, )?ptr %" + name + r"\.\d+\)", body) is not None
+
+    def test_o2_marks_scoped_locals_not_escaping_ones(self):
+        body = self.scoped_ir("O2", True)
+        self.assertTrue(self.marked(body, "first"), body)
+        self.assertTrue(self.marked(body, "second"), body)
+        self.assertFalse(self.marked(body, "raw"), body)
+
+    def test_off_without_the_variable_and_at_o0(self):
+        self.assertNotIn("llvm.lifetime", self.scoped_ir("O2", False))
+        self.assertNotIn("llvm.lifetime", self.scoped_ir("O0", True))
+
+
 if __name__ == "__main__":
     unittest.main()
