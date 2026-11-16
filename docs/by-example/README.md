@@ -55,6 +55,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 27. [Threads, Atomic and Mutex](27-threads.md)
 28. [Fibers](28-fibers.md)
+54. [Select](54-select.md) (`select`, `closed()` arms, send arms that hand back, `after` / `at`)
 
 ## The outside world
 

@@ -86,4 +86,4 @@ handshake failed: not a TLS server
   `io.Reader.read_exact(&mut conn, &mut buf)`.  `tcp.set_timeout(..)` before `connect` bounds the handshake too.
 - Not supported yet: a server side, client certificates, ALPN, half-close, the peer's certificate.
 
-Previous: [Workspaces](52-workspaces.md) | [Index](README.md)
+Previous: [Workspaces](52-workspaces.md) | [Index](README.md) | Next: [Select](54-select.md)
