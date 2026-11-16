@@ -637,9 +637,11 @@ class HelpTextTests(MessageTestCase):
         # decision hex-bytes-literal: a bad digit and an odd group each name the fix
         d = self.diag("const A: []u8 = x\"de ag\"\n", "S011")
         self.assertIn("invalid hex digit `g`", d.message)
-        self.assertIn("hex digits `0-9 a-f A-F`, two per byte", d.help)
+        self.assertIn("hex digits are `0-9 a-f A-F`, two per byte", d.help)
         d = self.diag("const A: []u8 = x\"0a f\"\n", "S011")
-        self.assertIn("write the byte with two digits: `0f`", d.help)
+        self.assertIn("add the missing one, or pad with a zero: `0f`", d.help)
+        d = self.diag("fn f() void {\n    let a = x\"de ad\n    let b = \"hello\"\n}\n", "S002")
+        self.assertIn("after its first line a hex byte string holds only hex digits", d.help)
         d = self.diag("const A: []u8 = x\"0a aff\"\n", "S011")
         self.assertIn("whitespace may separate bytes but not split one", d.help)
 

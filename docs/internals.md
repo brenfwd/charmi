@@ -333,8 +333,8 @@ are kept too, the tokens unchanged.
   hex-bytes-literal) is a `"str"` token whose value is the decoded bytes; its
   text (which may span lines) starts with `x"`.  A group with a non-hex
   character (`bad_hex_digit`) or an odd digit count (`odd_hex_group`) is
-  S011 with a help; with no closing `"` it is S002 and ends at its first
-  line.  The formatter prints a multi-line one with `Trivia.hex_string`.
+  S011 with a help; with no closing `"` (or a later line holding other
+  than hex digits and whitespace) it is S002 and ends at its first line.  The formatter prints a multi-line one with `Trivia.hex_string`.
 * Raw brace groups (phase 4f, decisions D-180, D-190): `lexer.GroupMarker`
   decides from the tokens so far whether a plain `{` is in a candidate
   argument position -- the first token after a call's `(` or after a `,`
