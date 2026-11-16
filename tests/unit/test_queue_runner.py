@@ -138,9 +138,9 @@ class TrainTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None)
 
-    def fixer(self, *removed, merge=None):
-        """A fixer: on a branch from origin/integ, merges `merge` (keeping its side) or removes files, and pushes
-        to origin/integ (fast-forward)."""
+    def fixer(self, *removed, merge=None, touch=None):
+        """A fixer: on a branch from origin/integ, merges `merge` (keeping its side), removes files or adds the file
+        `touch` (a fix of something else), and pushes to origin/integ (fast-forward)."""
         def fix():
             work = os.path.join(self.top, "fixer")
             if not os.path.isdir(work):
@@ -153,6 +153,11 @@ class TrainTest(unittest.TestCase):
             for name in removed:
                 git(work, "rm", "-q", name)
                 git(work, "commit", "-q", "-m", f"fix: remove {name}")
+            if touch:
+                with open(os.path.join(work, touch), "w", encoding="utf-8") as f:
+                    f.write("fixed\n")
+                git(work, "add", touch)
+                git(work, "commit", "-q", "-m", f"fix: {touch}")
             git(work, "push", "-q", "origin", "HEAD:integ")
         return fix
 
@@ -216,6 +221,19 @@ class TrainTest(unittest.TestCase):
         self.assertIn(" RESUMED train a b c ", self.events())
         self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "gate", "publish"])
         self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
+        self.assertEqual(self.master_text("base.txt"), "b's version")
+
+    def test_a_fix_that_leaves_a_lane_unmerged_waits_again_and_lands_nothing(self):
+        self.commit("a", "base.txt", "a's version\n")
+        self.commit("b", "base.txt", "b's version\n")
+        for lane in "ab":
+            self.add(lane)
+        # The first fix pushes something else and leaves b out; only the second merges b.
+        self.steps.fixes = [self.fixer(touch="other.txt"), self.fixer(merge="b")]
+        self.run_queue(once=True)
+        self.assertIn(" CONFLICT b: not merged into origin/integ (a fixer merges origin/b into origin/integ", self.events())
+        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
     def test_a_conflicting_lane_that_a_later_lane_merged_is_not_a_conflict(self):
