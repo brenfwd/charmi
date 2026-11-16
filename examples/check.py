@@ -20,8 +20,8 @@ Usage (from the repo root):  uv run python examples/check.py
   `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
   comptime macro schema compilation and interop with Google's protobuf.
 * examples/orm (its README.md) is two packages: `demo` is checked like
-  examples/packages/*; it loads SQLite at run time (`dlopen`), so it needs
-  `libsqlite3` on the host but no headers or link-time library;
+  examples/packages/*; SQLite is the package's vendored amalgamation,
+  compiled by `[build] c_sources` and linked statically (no libsqlite3);
   tests/unit/test_orm_example.py checks the query macro's compile errors.
 * NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
   examples/packages/*, and `charmc test` must pass in each.

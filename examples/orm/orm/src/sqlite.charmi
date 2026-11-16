@@ -1,12 +1,11 @@
 // orm.sqlite: the SQLite connector, the first implementation of the
 // connector seam (examples/orm/README.md "Connectors").
 //
-// The library is not linked: `Conn.open` loads it at run time with `dlopen`
-// and fills `Lib`, one `extern "c" fn` pointer per function, with `dlsym`
-// (as charmc's bindgen loads libclang, bindgen/clang.charmi).  So the
-// example builds on hosts and cross targets without SQLite's headers or a
-// `libsqlite3.so` development link; a host without the library gets
-// `DbError.Unavailable` from `open`.
+// SQLite is linked statically: the package compiles the vendored
+// amalgamation (vendor/sqlite/sqlite3.c, version and checksum in
+// vendor/sqlite/VERSION) through `[build] c_sources` in its charmi.toml, so
+// a program that uses the ORM has no run-time dependency on libsqlite3 and
+// builds with `--static` and for cross targets like any C source.
 //
 // What the generated code uses: `Conn.statement` (a prepared statement,
 // cached per SQL text, so per query call site), `Stmt.bind_*`, `Stmt.step`,
@@ -23,8 +22,6 @@ import std.str.String
 /// Why a database call failed: SQLite's result codes mapped to what a
 /// program handles differently (https://sqlite.org/rescode.html).
 pub const DbError = enum {
-    /// The SQLite library could not be loaded.
-    Unavailable,
     /// The database is locked by another connection (`SQLITE_BUSY`, `SQLITE_LOCKED`).
     Busy,
     /// A constraint failed: which one.
@@ -80,107 +77,29 @@ pub fn error_of(code: i32) DbError {
 }
 
 // ---------------------------------------------------------------------------
-// The library
+// The library (sqlite3.h; every handle is passed as a `usize`)
 
 extern "c" {
-    fn dlopen(path: *u8, flags: i32) ?*mut u8
-    fn dlsym(handle: *mut u8, name: *u8) ?*mut u8
-    fn strlen(s: *u8) usize
-}
-
-const RTLD_NOW: i32 = 2
-
-/// Where the library is looked for, in order (NUL-terminated).
-const LIBRARY_NAMES = [
-    "libsqlite3.so.0\0",
-    "libsqlite3.so\0",
-    "libsqlite3.dylib\0",
-    "/usr/lib/libsqlite3.dylib\0",
-]
-
-const F_open = extern "c" fn(*u8, *mut usize) i32
-const F_close = extern "c" fn(usize) i32
-const F_extended_result_codes = extern "c" fn(usize, i32) i32
-const F_extended_errcode = extern "c" fn(usize) i32
-const F_exec = extern "c" fn(usize, *u8, usize, usize, usize) i32
-const F_prepare = extern "c" fn(usize, *u8, i32, *mut usize, usize) i32
-const F_bind_int64 = extern "c" fn(usize, i32, i64) i32
-const F_bind_double = extern "c" fn(usize, i32, f64) i32
-const F_bind_text = extern "c" fn(usize, i32, *u8, i32, usize) i32
-const F_bind_null = extern "c" fn(usize, i32) i32
-const F_step = extern "c" fn(usize) i32
-const F_reset = extern "c" fn(usize) i32
-const F_finalize = extern "c" fn(usize) i32
-const F_column_type = extern "c" fn(usize, i32) i32
-const F_column_int64 = extern "c" fn(usize, i32) i64
-const F_column_double = extern "c" fn(usize, i32) f64
-const F_column_text = extern "c" fn(usize, i32) ?*u8
-const F_column_bytes = extern "c" fn(usize, i32) i32
-const F_changes = extern "c" fn(usize) i32
-const F_last_insert_rowid = extern "c" fn(usize) i64
-
-/// The SQLite functions the connector calls (`dlsym`ed by `load`).
-const Lib = struct {
-    open: F_open,
-    close: F_close,
-    extended_result_codes: F_extended_result_codes,
-    extended_errcode: F_extended_errcode,
-    exec: F_exec,
-    prepare: F_prepare,
-    bind_int64: F_bind_int64,
-    bind_double: F_bind_double,
-    bind_text: F_bind_text,
-    bind_null: F_bind_null,
-    step: F_step,
-    reset: F_reset,
-    finalize: F_finalize,
-    column_type: F_column_type,
-    column_int64: F_column_int64,
-    column_double: F_column_double,
-    column_text: F_column_text,
-    column_bytes: F_column_bytes,
-    changes: F_changes,
-    last_insert_rowid: F_last_insert_rowid,
-}
-
-fn sym(comptime F: type, h: *mut u8, name: []u8) ?F {
-    // SAFETY: `name` is a NUL-terminated literal.
-    let p = unsafe { dlsym(h, name.ptr) } ?? return None
-    // SAFETY: `name` is the SQLite function whose C signature (sqlite3.h) is `F`.
-    Some(unsafe { @bit_cast(F, p) })
-}
-
-fn load() ?Lib {
-    var handle: ?*mut u8 = None
-    for name in LIBRARY_NAMES {
-        if handle.is_none() {
-            // SAFETY: `name` is NUL-terminated.
-            handle = unsafe { dlopen(name.ptr, RTLD_NOW) }
-        }
-    }
-    let h = handle ?? return None
-    Some(Lib {
-        open: sym(F_open, h, "sqlite3_open\0")?,
-        close: sym(F_close, h, "sqlite3_close_v2\0")?,
-        extended_result_codes: sym(F_extended_result_codes, h, "sqlite3_extended_result_codes\0")?,
-        extended_errcode: sym(F_extended_errcode, h, "sqlite3_extended_errcode\0")?,
-        exec: sym(F_exec, h, "sqlite3_exec\0")?,
-        prepare: sym(F_prepare, h, "sqlite3_prepare_v2\0")?,
-        bind_int64: sym(F_bind_int64, h, "sqlite3_bind_int64\0")?,
-        bind_double: sym(F_bind_double, h, "sqlite3_bind_double\0")?,
-        bind_text: sym(F_bind_text, h, "sqlite3_bind_text\0")?,
-        bind_null: sym(F_bind_null, h, "sqlite3_bind_null\0")?,
-        step: sym(F_step, h, "sqlite3_step\0")?,
-        reset: sym(F_reset, h, "sqlite3_reset\0")?,
-        finalize: sym(F_finalize, h, "sqlite3_finalize\0")?,
-        column_type: sym(F_column_type, h, "sqlite3_column_type\0")?,
-        column_int64: sym(F_column_int64, h, "sqlite3_column_int64\0")?,
-        column_double: sym(F_column_double, h, "sqlite3_column_double\0")?,
-        column_text: sym(F_column_text, h, "sqlite3_column_text\0")?,
-        column_bytes: sym(F_column_bytes, h, "sqlite3_column_bytes\0")?,
-        changes: sym(F_changes, h, "sqlite3_changes\0")?,
-        last_insert_rowid: sym(F_last_insert_rowid, h, "sqlite3_last_insert_rowid\0")?,
-    })
+    fn sqlite3_open(path: *u8, db: *mut usize) i32
+    fn sqlite3_close_v2(db: usize) i32
+    fn sqlite3_extended_result_codes(db: usize, on: i32) i32
+    fn sqlite3_extended_errcode(db: usize) i32
+    fn sqlite3_exec(db: usize, sql: *u8, callback: usize, arg: usize, errmsg: usize) i32
+    fn sqlite3_prepare_v2(db: usize, sql: *u8, n: i32, stmt: *mut usize, tail: usize) i32
+    fn sqlite3_bind_int64(stmt: usize, i: i32, v: i64) i32
+    fn sqlite3_bind_double(stmt: usize, i: i32, v: f64) i32
+    fn sqlite3_bind_text(stmt: usize, i: i32, v: *u8, n: i32, destructor: usize) i32
+    fn sqlite3_bind_null(stmt: usize, i: i32) i32
+    fn sqlite3_step(stmt: usize) i32
+    fn sqlite3_reset(stmt: usize) i32
+    fn sqlite3_finalize(stmt: usize) i32
+    fn sqlite3_column_type(stmt: usize, col: i32) i32
+    fn sqlite3_column_int64(stmt: usize, col: i32) i64
+    fn sqlite3_column_double(stmt: usize, col: i32) f64
+    fn sqlite3_column_text(stmt: usize, col: i32) ?*u8
+    fn sqlite3_column_bytes(stmt: usize, col: i32) i32
+    fn sqlite3_changes(db: usize) i32
+    fn sqlite3_last_insert_rowid(db: usize) i64
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +111,6 @@ const Cached = struct { sql: []u8, stmt: usize }
 /// An open SQLite connection: a linear resource, closed by `close()`, which
 /// also finalizes every statement it cached.
 pub const Conn = linear struct {
-    lib: Lib,
     db: usize,
     cache: List(Cached),
     /// The allocator rows' strings are made on.
@@ -203,7 +121,6 @@ pub const Conn = linear struct {
     /// Opens (creating it if need be) the database at `path`; `":memory:"`
     /// is a private in-memory database.
     pub fn open(alloc: Allocator, path: []u8) DbError!Conn {
-        let lib = load() ?? return Err(DbError.Unavailable)
         var name = String.init(alloc)
         if name.push_bytes(path) is Err(_) or name.push_bytes("\0") is Err(_) {
             name.deinit()
@@ -211,40 +128,40 @@ pub const Conn = linear struct {
         }
         var db: usize = 0
         // SAFETY: `name` is NUL-terminated; SQLite writes the handle to `db`.
-        let rc = unsafe { (lib.open)(name.as_bytes().ptr, &mut db as *mut usize) }
+        let rc = unsafe { sqlite3_open(name.as_bytes().ptr, &mut db as *mut usize) }
         name.deinit()
         if rc != SQLITE_OK {
             // SAFETY: a failed open still returns a handle to close (or 0, a no-op).
-            let _ = unsafe { (lib.close)(db) }
+            let _ = unsafe { sqlite3_close_v2(db) }
             return Err(error_of(rc))
         }
         // SAFETY: `db` is open.
-        let _ = unsafe { (lib.extended_result_codes)(db, 1) }
-        Ok(Conn { lib: lib, db: db, cache: List(Cached).init(alloc), alloc: alloc })
+        let _ = unsafe { sqlite3_extended_result_codes(db, 1) }
+        Ok(Conn { db: db, cache: List(Cached).init(alloc), alloc: alloc })
     }
 
     /// Finalizes the cached statements and closes the connection.
     pub fn close(self: Self) void {
-        let Self { lib, db, cache, alloc: _ } = self
+        let Self { db, cache, alloc: _ } = self
         for c in cache.as_slice() {
             // SAFETY: each cached statement was prepared on `db` and is finalized once.
-            let _ = unsafe { (lib.finalize)(c.stmt) }
+            let _ = unsafe { sqlite3_finalize(c.stmt) }
         }
         cache.deinit()
         // SAFETY: `db` is open, and nothing uses it after this.
-        let _ = unsafe { (lib.close)(db) }
+        let _ = unsafe { sqlite3_close_v2(db) }
     }
 
     fn last_error(self: &Self) DbError {
         // SAFETY: `db` is open.
-        error_of(unsafe { (self.lib.extended_errcode)(self.db) })
+        error_of(unsafe { sqlite3_extended_errcode(self.db) })
     }
 
     /// Runs `sql`, a NUL-terminated statement (or several) that returns no
     /// rows: DDL and transaction control.
     pub fn exec(self: &mut Self, sql: []u8) DbError!void {
         // SAFETY: `sql` is a NUL-terminated literal the ORM generated.
-        let rc = unsafe { (self.lib.exec)(self.db, sql.ptr, 0, 0, 0) }
+        let rc = unsafe { sqlite3_exec(self.db, sql.ptr, 0, 0, 0) }
         if rc != SQLITE_OK { return Err(error_of(rc)) }
         Ok()
     }
@@ -255,23 +172,23 @@ pub const Conn = linear struct {
         for c in self.cache.as_slice() {
             if c.sql.ptr == sql.ptr or mem.eql(c.sql, sql) {
                 // SAFETY: `c.stmt` is a live statement of this connection.
-                let _ = unsafe { (self.lib.reset)(c.stmt) }
-                return Ok(Stmt { lib: self.lib, handle: c.stmt, db: self.db })
+                let _ = unsafe { sqlite3_reset(c.stmt) }
+                return Ok(Stmt { handle: c.stmt, db: self.db })
             }
         }
         var handle: usize = 0
         // SAFETY: `sql` is NUL-terminated; -1 reads it up to the NUL.
-        let rc = unsafe { (self.lib.prepare)(self.db, sql.ptr, -1, &mut handle as *mut usize, 0) }
+        let rc = unsafe { sqlite3_prepare_v2(self.db, sql.ptr, -1, &mut handle as *mut usize, 0) }
         if rc != SQLITE_OK { return Err(error_of(rc)) }
         match self.cache.push(Cached { sql: sql, stmt: handle }) {
             Ok(_) => {},
             Err(_) => {
                 // SAFETY: `handle` was just prepared and is not cached.
-                let _ = unsafe { (self.lib.finalize)(handle) }
+                let _ = unsafe { sqlite3_finalize(handle) }
                 return Err(DbError.OutOfMemory)
             },
         }
-        Ok(Stmt { lib: self.lib, handle: handle, db: self.db })
+        Ok(Stmt { handle: handle, db: self.db })
     }
 
     /// How many statements this connection has prepared (and cached).
@@ -280,21 +197,20 @@ pub const Conn = linear struct {
     /// The rows the last INSERT, UPDATE or DELETE changed.
     pub fn changes(self: &Self) u64 {
         // SAFETY: `db` is open.
-        let n = unsafe { (self.lib.changes)(self.db) }
+        let n = unsafe { sqlite3_changes(self.db) }
         u64.try_from(n) ?? 0
     }
 
     /// The rowid of the last row inserted.
     pub fn last_insert_id(self: &Self) i64 {
         // SAFETY: `db` is open.
-        unsafe { (self.lib.last_insert_rowid)(self.db) }
+        unsafe { sqlite3_last_insert_rowid(self.db) }
     }
 }
 
 /// A prepared statement borrowed from the connection's cache for one run.
 /// Parameters and columns count from 1 and 0, as in SQLite.
 pub const Stmt = struct {
-    lib: Lib,
     handle: usize,
     db: usize,
 
@@ -303,36 +219,36 @@ pub const Stmt = struct {
     fn checked(self: &Self, rc: i32) DbError!void {
         if rc != SQLITE_OK {
             // SAFETY: `db` is open.
-            return Err(error_of(unsafe { (self.lib.extended_errcode)(self.db) }))
+            return Err(error_of(unsafe { sqlite3_extended_errcode(self.db) }))
         }
         Ok()
     }
 
     pub fn bind_int(self: &mut Self, i: i32, v: i64) DbError!void {
         // SAFETY: a live statement of an open connection.
-        self.checked(unsafe { (self.lib.bind_int64)(self.handle, i, v) })
+        self.checked(unsafe { sqlite3_bind_int64(self.handle, i, v) })
     }
 
     pub fn bind_real(self: &mut Self, i: i32, v: f64) DbError!void {
         // SAFETY: a live statement of an open connection.
-        self.checked(unsafe { (self.lib.bind_double)(self.handle, i, v) })
+        self.checked(unsafe { sqlite3_bind_double(self.handle, i, v) })
     }
 
     pub fn bind_text(self: &mut Self, i: i32, v: []u8) DbError!void {
         let n = i32.try_from(v.len) ?? return Err(DbError.Mismatch)
         // SAFETY: SQLITE_TRANSIENT: SQLite copies the `n` bytes at `v.ptr` before returning.
-        self.checked(unsafe { (self.lib.bind_text)(self.handle, i, v.ptr, n, SQLITE_TRANSIENT) })
+        self.checked(unsafe { sqlite3_bind_text(self.handle, i, v.ptr, n, SQLITE_TRANSIENT) })
     }
 
     pub fn bind_null(self: &mut Self, i: i32) DbError!void {
         // SAFETY: a live statement of an open connection.
-        self.checked(unsafe { (self.lib.bind_null)(self.handle, i) })
+        self.checked(unsafe { sqlite3_bind_null(self.handle, i) })
     }
 
     /// Advances: true with a row to read, false when the statement is done.
     pub fn step(self: &mut Self) DbError!bool {
         // SAFETY: a live statement of an open connection.
-        let rc = unsafe { (self.lib.step)(self.handle) }
+        let rc = unsafe { sqlite3_step(self.handle) }
         if rc == SQLITE_ROW { return Ok(true) }
         if rc == SQLITE_DONE { return Ok(false) }
         Err(error_of(rc))
@@ -340,17 +256,17 @@ pub const Stmt = struct {
 
     pub fn is_null(self: &Self, col: i32) bool {
         // SAFETY: a live statement positioned on a row.
-        unsafe { (self.lib.column_type)(self.handle, col) } == SQLITE_NULL_TYPE
+        unsafe { sqlite3_column_type(self.handle, col) } == SQLITE_NULL_TYPE
     }
 
     pub fn column_int(self: &Self, col: i32) i64 {
         // SAFETY: a live statement positioned on a row.
-        unsafe { (self.lib.column_int64)(self.handle, col) }
+        unsafe { sqlite3_column_int64(self.handle, col) }
     }
 
     pub fn column_real(self: &Self, col: i32) f64 {
         // SAFETY: a live statement positioned on a row.
-        unsafe { (self.lib.column_double)(self.handle, col) }
+        unsafe { sqlite3_column_double(self.handle, col) }
     }
 
     /// The column's text, valid until the next `step`: callers copy it.
@@ -358,8 +274,8 @@ pub const Stmt = struct {
         // SAFETY: a live statement positioned on a row; the pointer and the
         // byte count stay valid until the next step, reset or finalize.
         unsafe {
-            let p = (self.lib.column_text)(self.handle, col) ?? return ""
-            let n = (self.lib.column_bytes)(self.handle, col)
+            let p = sqlite3_column_text(self.handle, col) ?? return ""
+            let n = sqlite3_column_bytes(self.handle, col)
             mem.from_raw_parts(u8, p, usize.try_from(n) ?? 0)
         }
     }

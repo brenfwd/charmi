@@ -44,8 +44,11 @@ an ambiguous column in a join, a column neither grouped nor aggregated, and a
 
 * `orm/`: the library.  `src/sql.charmi` (schema reading, `Database`,
   `Transaction`, the code the macro emits), `src/translate.charmi` (the
-  compile-time SQL parser and checker), `src/sqlite.charmi` (SQLite, loaded
-  at run time with `dlopen`: no headers or link-time library needed).
+  compile-time SQL parser and checker), `src/sqlite.charmi` (the SQLite calls).
+  SQLite itself is vendored (`vendor/sqlite`, version and checksums in its
+  `VERSION`) and compiled with the program by `[build] c_sources`: a program
+  has no run-time dependency on libsqlite3 and builds with `--static` and
+  `--target aarch64-linux` (not `wasm32-wasi`: C sources are D019 there).
 * `demo/`: a blog schema with joins, aggregates, a transaction and a
   constraint error; `examples/check.py` runs it.
 * `tests/unit/test_orm_example.py`: the compile errors, at their columns.
