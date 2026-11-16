@@ -139,6 +139,9 @@ cd "$W" || exit 1
 # OOM-killed charmc at 12 jobs (2026-11-15) and again at 8 (b2228a79b, 2026-11-16: a false RED in corpus and lsp).
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-6}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
+# ci.sh's work files go to disk, not the /tmp tmpfs (per-user quota; EDQUOT on 080eb0a0b): as in gate.sh.
+export TMPDIR=${CHARMI_CI_TMPDIR:-$HOME/.cache/charmi-tmp/ci}
+mkdir -p "$TMPDIR"
 # The CPU-budget performance stage runs on the idle Mac (D-1481, ./ci.sh --remote; here when the Mac does not answer):
 # on this host, at load 20-40, its budgets failed on load alone.  Every other stage stays on Linux: this run is the
 # full tier the gates' offloaded stages rely on.  CHARMI_CI_REMOTE= (empty) turns it off.
