@@ -142,6 +142,13 @@ class ByExample(unittest.TestCase):
             with self.subTest(page=name):
                 self.check_code(name, read(os.path.join(DIR, name + ".md")))
 
+    def test_programs_are_formatted(self):
+        """`charmi fmt` leaves every page's program as it is (README "adding a page"), so a reader who formats
+        the copied code sees no change; ci.sh and preflight check the tree too, this names the page."""
+        proc = subprocess.run(compiler.command() + ["fmt", "--check", DIR], capture_output=True, text=True,
+                              timeout=TIMEOUT, env=dict(os.environ, CHARMI_STDLIB=os.path.join(ROOT, "std")))
+        self.assertEqual(proc.returncode, 0, f"run `./x fmt docs/by-example` and --update the pages\n{proc.stdout}")
+
     def test_pages(self):
         names = programs()
         self.assertGreater(len(names), 0)
