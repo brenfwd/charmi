@@ -32,6 +32,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -256,12 +257,31 @@ class Steps:
                 return new
 
     def publish(self) -> None:
-        """After a landing: the -O2 compiler of the new master for the agents (not fatal when it fails)."""
+        """After a landing: build the -O2 compiler of the new master for the agents, in the background, so the next
+        train starts at once (in the foreground the -O2 build held 24 pending lanes for 10+ min after a landing,
+        2026-11-16).  A publish still running is left alone: the next landing's publishes the newer master.  Its
+        output goes to log_dir/train-publish.out; a failure is not fatal and nothing waits on it."""
         script = os.path.join(self.worktree, "tools", "coord", "publish_o2.sh")
-        if os.path.isfile(script):
-            ok, out = self.sh("publish", "sh", script, timeout=1800)
-            if not ok:
-                log(f"NOTE publish_o2.sh failed: {last_lines(out, 2)}")
+        if not os.path.isfile(script):
+            return
+        pid_file = os.path.join(queue_dir(), "publish.pid")
+        with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+            with open(pid_file, encoding="utf-8") as f:
+                os.kill(int(f.read().strip()), 0)
+            log("NOTE publish_o2.sh still running from an earlier landing; not started again")
+            return
+        # A copy of tools/coord (the script sources lib.sh and runs charmc-slot beside it): the next train resets
+        # the worktree under it, and sh reads a script as it runs.
+        tools = os.path.join(queue_dir(), "publish-tools")
+        shutil.rmtree(tools, ignore_errors=True)
+        shutil.copytree(os.path.dirname(script), tools)
+        copy = os.path.join(tools, "publish_o2.sh")
+        os.makedirs(self.log_dir, exist_ok=True)
+        with open(os.path.join(self.log_dir, "train-publish.out"), "w", encoding="utf-8") as out:
+            proc = subprocess.Popen(["sh", copy], cwd=self.worktree, stdin=subprocess.DEVNULL, stdout=out,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        with open(pid_file, "w", encoding="utf-8") as f:
+            f.write(f"{proc.pid}\n")
 
 
 def ensure_worktree(main: str) -> str:
