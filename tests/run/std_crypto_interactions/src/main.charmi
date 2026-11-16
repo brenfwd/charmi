@@ -1,4 +1,3 @@
-import crypto.rsa
 // std.crypto with earlier features (phase 6f, decisions D-368..D-374):
 // * linearity: ciphers and keys consumed exactly once on every path --
 //   block tail, `if` / `else`, `match` arm, after `open`'s `Err` --, under
@@ -12,7 +11,7 @@ import crypto.rsa
 //   `env.clock()`;
 // * comptime: `ct.eq` of two `const` arrays evaluates; a macro-made seal
 //   and an untaken `comptime if` naming `rsa`;
-// * modules: `import std.crypto.*` beside `import std.crypto.aes` and the
+// * modules: `import std.crypto.ct` beside `import std.crypto.aead` and the
 //   umbrella `std.crypto`;
 // * 5g's SHA-1 hex digest.
 // expect-output:
@@ -24,15 +23,20 @@ import crypto.rsa
 // encrypting writer: 31 bytes, decrypts back: true
 // random beside stdout and clock: 16 bytes
 // sha1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+import std.collections.List
 import std.crypto
-import std.crypto.aes
-import std.crypto.*
+import std.crypto.aead
+import std.crypto.ct
+import std.crypto.error.CryptoError
+import std.crypto.secret.Secret
+import std.crypto.sign.rsa
+import std.crypto.unauthenticated
 import std.hash
 import std.hash.sha1
+import std.heap
 import std.io
 import std.str.fmt
 
-const CryptoError = aes.CryptoError
 const IoError = io.IoError
 
 const A: [4]u8 = [1, 2, 3, 4]
@@ -44,9 +48,21 @@ const DIFF = ct.eq(&A, &C)
 const KEY: [16]u8 = [7u8] ** 16
 const IV: [16]u8 = [9u8] ** 16
 
+fn enc() CryptoError!unauthenticated.Aes128Cfb8 {
+    let k = Secret(16).from(&KEY)
+    defer k.deinit()
+    unauthenticated.Aes128Cfb8.encryptor(&k, &IV)
+}
+
+fn dec() CryptoError!unauthenticated.Aes128Cfb8 {
+    let k = Secret(16).from(&KEY)
+    defer k.deinit()
+    unauthenticated.Aes128Cfb8.decryptor(&k, &IV)
+}
+
 // By block tail: the cipher is consumed by the tail expression's call.
 fn by_tail(buf: []mut u8) CryptoError!usize {
-    var c = crypto.Aes128Cfb8.encryptor(&KEY, &IV)?
+    var c = enc()?
     errdefer c.deinit()
     c.update_in_place(buf)?
     {
@@ -56,7 +72,7 @@ fn by_tail(buf: []mut u8) CryptoError!usize {
 }
 
 fn by_if(buf: []mut u8, early: bool) CryptoError!usize {
-    var c = crypto.Aes128Cfb8.encryptor(&KEY, &IV)?
+    var c = enc()?
     errdefer c.deinit()
     if early {
         c.deinit()
@@ -69,7 +85,7 @@ fn by_if(buf: []mut u8, early: bool) CryptoError!usize {
 }
 
 fn by_match(buf: []mut u8) CryptoError!usize {
-    match crypto.Aes128Cfb8.encryptor(&KEY, &IV) {
+    match enc() {
         Ok(c) => {
             var c2 = c
             let r = c2.update_in_place(buf)
@@ -98,7 +114,7 @@ fn run_and_free(comptime T: InPlace, c: T, buf: []mut u8) CryptoError!void {
 // A writer that encrypts what it is given before passing it on.
 const EncryptingWriter = @satisfies(io.Writer) linear struct {
     inner: dyn io.Writer,
-    cipher: aes.Aes128Cfb8,
+    cipher: unauthenticated.Aes128Cfb8,
 
     fn write(self: &mut Self, buf: []u8) IoError!usize {
         var tmp: [64]u8 = [0u8] ** 64
@@ -142,35 +158,34 @@ const Sink = struct {
 fn sealed_len(comptime g: Ast(.Expr), comptime msg: Ast(.Expr), comptime n: Ast(.Expr)) Tokens {
     quote {
         let mnonce: [12]u8 = [1u8] ** 12
-        var mout: [64]u8 = [0u8] ** 64
-        let mos: []mut u8 = &mut mout
         let mmsg: []u8 = $msg
-        let mdst = mos.slice_mut(0, mmsg.len) ?? return Err(error.Slice)
-        var mtag: [16]u8 = [0u8] ** 16
-        ($g).seal(&mnonce, "", mmsg, mdst, &mut mtag)?
-        $n = mdst.len
+        var mxs = List(u8).from_slice(heap.page(), mmsg)?
+        $n = mxs.len()
+        let msealed = ($g).seal(aead.Nonce(aead.Algo.Aes256Gcm).from_wire_unchecked(&mnonce), "", &mut mxs)
+        mxs.deinit()
+        msealed?
     }
 }
 
 fn gcm_paths(w: dyn io.Writer) !void {
     let key: [32]u8 = [5u8] ** 32
     let nonce: [12]u8 = [6u8] ** 12
-    var g = crypto.Aes256Gcm.init(&key)?
+    let g = aead.Key(aead.Algo.Aes256Gcm).from_bytes(&key)?
     errdefer g.deinit()
-    var c: [8]u8 = [0u8] ** 8
-    var tag: [16]u8 = [0u8] ** 16
-    g.seal(&nonce, "aad", "message!", &mut c, &mut tag)?
-    tag[0] = tag[0] ^ 1
-    var out: [8]u8 = [0u8] ** 8
-    let r = g.open(&nonce, "aad", &c, &tag, &mut out)
+    var good = List(u8).from_slice(heap.page(), "message!")?
+    defer good.deinit()
+    g.seal(aead.Nonce(aead.Algo.Aes256Gcm).from_wire_unchecked(&nonce), "aad", &mut good)?
+    var bad = List(u8).from_slice(heap.page(), good.as_slice())?
+    defer bad.deinit()
+    if bad.as_mut_slice().get_mut(0) is Some(b) { *b = *b ^ 1 }
+    let r = g.open(nonce, "aad", &mut bad)
     var name: []u8 = "?"
     match r {
-        Err(CryptoError.AuthFailed) => { name = "AuthFailed" },
+        Err(CryptoError.BadTag) => { name = "AuthFailed" },
         _ => {},
     }
-    tag[0] = tag[0] ^ 1
-    g.open(&nonce, "aad", &c, &tag, &mut out)?
-    let reused: []u8 = if ct.eq(&out, "message!") { "ok" } else { "broken" }
+    g.open(nonce, "aad", &mut good)?
+    let reused: []u8 = if ct.eq(good.as_slice(), "message!") { "ok" } else { "broken" }
     w.print("open after a tampered tag: {}, cipher reused: {}\n", name, reused)?
     var n: usize = 0
     sealed_len({ g }, { "macro-made message...." }, { n })
@@ -186,7 +201,7 @@ pub fn main(env: Env) !void {
     w.print("comptime ct.eq: {} {}\n", SAME, DIFF)?
     comptime if false {
         // untaken: only name-resolved
-        let k = rsa.RsaPrivateKey.generate(env.random(), 1024)?
+        let k = rsa.RsaPrivateKey.generate(rsa.RsaBits.B2048)?
         k.deinit()
     }
     var b1: [3]u8 = [1u8] ** 3
@@ -199,20 +214,20 @@ pub fn main(env: Env) !void {
     gcm_paths(w)?
     // the generic instance decrypts what `by_tail` encrypted
     var b4: [3]u8 = b1
-    run_and_free(aes.Aes128Cfb8, crypto.Aes128Cfb8.decryptor(&KEY, &IV)?, &mut b4)?
+    run_and_free(unauthenticated.Aes128Cfb8, dec()?, &mut b4)?
     let ok: []u8 = if ct.eq(&b4, &[1u8, 1, 1]) and not ct.eq(&b1, &b4) { "ok" } else { "broken" }
     w.print("generic instance: {}\n", ok)?
 
     var sink = Sink { buf: [0u8] ** 256, len: 0 }
     var ew = EncryptingWriter {
         inner: dyn io.Writer(&mut sink),
-        cipher: aes.Aes128Cfb8.encryptor(&KEY, &IV)?
+        cipher: enc()?
     }
     let text = "a stream cipher behind a Writer"
     let wr = io.Writer.write_all(&mut ew, text)
     ew.finish()
     wr?
-    var dec = aes.Aes128Cfb8.decryptor(&KEY, &IV)?
+    var dec = dec()?
     errdefer dec.deinit()
     let got = sink.buf.slice(0, sink.len) ?? return Err(error.Slice)
     var plain: [64]u8 = [0u8] ** 64

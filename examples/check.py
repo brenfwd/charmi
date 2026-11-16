@@ -287,8 +287,7 @@ def check_cross(target_args, cwd):
 
 # The examples also built `--static` (LLVM-libc, phase 7d) when the cache
 # tools/llvm_libc_build.py fills exists; a program that links OpenSSL also needs the entry
-# tools/openssl_build.py fills (phase 7e); the only example that does is the package
-# examples/packages/crypto_rsa, which tests/unit/test_openssl.py builds statically.
+# tools/openssl_build.py fills (phase 7e); no example does any more.
 STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi")
 STATIC_NEEDS_OPENSSL = ()
 

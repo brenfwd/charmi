@@ -224,7 +224,7 @@ class RealCMallocTests(unittest.TestCase):
     PROGRAMS = ("examples/01_hello.charmi", "examples/29_env_io.charmi", "examples/37_threads.charmi",
                 "examples/44_fibers.charmi", "tests/run/net_resolve.charmi", "tests/run/process_spawn.charmi",
                 "tests/run/fs_dirs.charmi", "tests/run/thread_tss_churn.charmi")
-    CRYPTO = ("examples/packages/crypto_rsa", "tests/run/std_crypto_threads",
+    CRYPTO = ("tests/run/std_crypto_threads",
               "tests/run/std_crypto_thread_churn.charmi", "tests/run/std_crypto_exit_main.charmi",
               "tests/run/std_crypto_exit_process.charmi", "tests/run/std_crypto_connection.charmi",
               "tests/run/std_crypto_leak")

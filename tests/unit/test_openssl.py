@@ -765,7 +765,7 @@ pub fn main() i32 {
     @slow
     def test_an_unused_crypto_import_needs_no_openssl(self):
         # review finding (D-460): only a program whose object needs libcrypto links it
-        for name, text in (("aes", "import std.crypto.aes\npub fn main() i32 { 0 }\n"),
+        for name, text in (("aes", "import std.crypto.aead\npub fn main() i32 { 0 }\n"),
                            ("facade", "import std.crypto\nimport std.crypto.random\npub fn main() i32 { 0 }\n"),
                            ("block", '@link("crypto")\nextern "c" { fn OpenSSL_version_num() u64 }\n'
                                      'pub fn main() i32 { 0 }\n'),
@@ -776,7 +776,7 @@ pub fn main() i32 {
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertNotIn("-lcrypto", self.command())
         # a `-lcrypto` link argument still asks for the entry
-        r = self.build("import std.crypto.aes\npub fn main() i32 { 0 }\n", ["--link-arg", "-lcrypto"], name="arg")
+        r = self.build("import std.crypto.aead\npub fn main() i32 { 0 }\n", ["--link-arg", "-lcrypto"], name="arg")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[D012]: no OpenSSL", r.stderr)
 
@@ -1010,7 +1010,7 @@ class RealOpensslTests(unittest.TestCase):
             sums = []
             for k in range(2):
                 exe = os.path.join(tmp, f"c{k}")
-                r = charmi0(["build", "--static", "-o", exe, "--no-cache"], cwd=os.path.join(REPO, "examples", "packages", "crypto_rsa"),
+                r = charmi0(["build", "--static", "-o", exe, "--no-cache"], cwd=os.path.join(REPO, "tests", "run", "std_crypto_leak"),
                             env_extra={"PYTHONHASHSEED": str(k + 1)})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(exe, "rb") as f:
