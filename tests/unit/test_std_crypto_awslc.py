@@ -29,6 +29,9 @@ FILES = [
     "std/crypto/tls/types.charmi",
     "std/crypto/tls/config.charmi",
     "std/crypto/tls/session.charmi",
+    "std/crypto/tls/stream.charmi",
+    "std/crypto/tls/conn.charmi",
+    "std/pipe/tls.charmi",
 ]
 
 

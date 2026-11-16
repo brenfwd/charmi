@@ -907,6 +907,9 @@ let scfg = tls.ServerConfig.from_pem(alloc, cert_pem, key_pem)?   // a server in
 let mut client = ccfg.session("example.com")?                     // feed / take_output / read / write
 // Enterprise options are builder calls: .roots(r) .identity(id) .alpn(&["h2"]) .min_version(..)
 // .client_auth(ClientAuth.Require(roots)) .identity_for("host", id) .peer_verifier(hook)
+// One line to a server: let mut s = tls.connect(env, "example.com:443")?   // blocking, io.Reader/io.Writer
+// Poller loops: tls.Conn.new(alloc, session, tcp)?; conn.register(&mut poller, TOKEN)?; conn.on_ready(..)?
+// std.pipe: std.pipe.tls.Layer sits between the transport and a pipe.Stack (TLS records reframe bytes).
 // Turning verification off is spelled out: ClientConfig.builder(alloc).insecure().skip_verify().build()?
 
 ```

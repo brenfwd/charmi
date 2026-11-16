@@ -24,8 +24,30 @@ NAMES = [
 ]
 
 
+# Data pointers the callee only reads or fills during the call (so a safe wrapper may promise
+# `@noescape` for the slice it passes): extern name -> parameter names.
+NOESCAPE = {
+    "BIO_write": ["data"],
+    "BIO_read": ["data"],
+    "SSL_read": ["buf"],
+    "SSL_write": ["buf"],
+}
+
+
+def mark_noescape(text: str) -> str:
+    for name, params in NOESCAPE.items():
+        m = re.search(r"^(\s*)fn %s\(([^)]*)\)" % name, text, re.M)
+        if not m:
+            continue
+        args = m.group(2)
+        for param in params:
+            args = re.sub(r"(?<![@\w])%s:" % param, "@noescape %s:" % param, args, count=1) if "@noescape %s:" % param not in args else args
+        text = text[: m.start(2)] + args + text[m.end(2):]
+    return text
+
+
 def main(path: str) -> None:
-    text = open(path).read()
+    text = mark_noescape(open(path).read())
     for name in NAMES:
         pat = re.compile(r"^(\s*)(?<!@stack_hint\(%d\)\n)fn %s\(" % (HINT, name), re.M)
         def add(m, name=name):
