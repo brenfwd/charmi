@@ -510,13 +510,15 @@ work in a `const`; `float.sin` and the other transcendentals call libm and
 do not).  `x.bit_cast(u64)`, `i32.try_from(float.floor(x))` and
 `f32.round_from(n)` convert between numbers without `unsafe`.
 
-`import std.hash` gives SHA-256, SHA-1, MD5, CRC-32, SipHash and FxHash with
-one shape: `var h = hash.Sha256.init()`, `h.update(bytes)` any number of
-times, `h.finish()` (which does not consume `h`), or the one-shot
-`hash.sha256.digest(bytes)`.  Every hasher is also an `io.Writer`, so it can
-be the target of a copy loop, and `hash.to_hex(32, &digest)` prints a digest.
+`import std.hash` gives CRC-32, SipHash and FxHash with one shape:
+`var h = hash.Crc32.init()`, `h.update(bytes)` any number of times,
+`h.finish()` (which does not consume `h`), or the one-shot
+`hash.crc32.crc32(bytes)`.  Every hasher is also an `io.Writer`, so it can
+be the target of a copy loop, and `hash.to_hex(N, &digest)` prints a digest.
 They are plain data (no allocator, nothing to close) and evaluate at compile
-time.  SHA-1 and MD5 are for protocol compatibility only.
+time.  SHA-2, SHA-1 and MD5 live only in `std.crypto` (`std.crypto.hash`,
+`std.crypto.legacy`: aws-lc, statically linked); `std.hash` has no
+cryptographic hashes, and aws-lc's do not run at compile time.
 
 `import std.rand` gives seeded pseudo-random numbers (lane ergo-scan-3c):
 `var rng = rand.Rng.seeded(42)` (a `var`: drawing advances it), then
