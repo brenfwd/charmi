@@ -24,7 +24,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PRIMS = {"bool", "f32", "f64", "char", "usize", "isize", "void"} | {f"{p}{n}" for p in "iu" for n in (8, 16, 32, 64, 128)}
 IMPORT = re.compile(r"^\s*import\s+std\.([\w.]+?)(?:\s+as\s+(\w+))?\s*$", re.M)
-SKIP_DIRS = ("charmc/src/fmt/", "tests/reject/")
+SKIP_DIRS = ("charmc/src/fmt/", "tests/reject/", "tests/run/comptime_infer_")  # the phase A tests mix both spellings on purpose
 CHECK_ROUNDS = 6
 
 
