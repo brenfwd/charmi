@@ -1092,6 +1092,10 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `[]u8` | `.Str, max = N, unit = .Bytes / .Scalars / .Utf16, prefix = ..` | a length prefix, then valid UTF-8 of at most `N` units |
 | `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
 | `[]u8` | `.Rest` (last field only), `max = N` optional | every remaining byte of the message (at most `N`: `TooLong`) |
+| `[]u8` | `.CStr, max = N` | at most `N` bytes, then a NUL (C strings: Postgres, SOCKS); a NUL inside is `Invalid` on encode |
+| an enum with payloads, `@wire.tagged_by("kind")` | variants: `@wire.when(n)`, `@wire.otherwise` | the variant whose tag the earlier integer `kind` holds (below) |
+| any of the above with `@wire.sized_by("len", plus = N)` | as the type takes | exactly the earlier fixed-width `len` minus `N` bytes (a `[]u8`: all of them) |
+| `wire.Seq` (decode) / `[]T` (encode) with `@wire.counted_by("n")` | `.List, item = ..` optional | the earlier integer `n` items, no prefix |
 | a struct | none | its fields in order (paths `Outer.inner.x`) |
 | a struct | `.Sub, max = N, prefix = ..` | a length prefix (bytes), then the struct, which must fill exactly that length |
 | an enum without payloads | none, `.Fixed` / `.Be` / `.Le`, a varint kind | its discriminant (`e as i64`, `= N` values kept): fixed at the enum's size (1 byte for `enum` / `enum(u8)`, 2 for `enum(u16)`), or a varint (`i32`; `i64` for `enum(u32)` and wider); an unknown value is `BadEnum` |
@@ -1153,6 +1157,42 @@ pub const WsHead = struct {                 // WebSocket: FIN RSV(3) opcode(4) M
     @wire.present_if("mask") pub key: ?[4]u8,
 }
 ```
+
+**Linked fields: tags, sizes and counts that live elsewhere** (lane wire-next).  Real headers keep a body's type, size
+or count away from it: Postgres's type byte and self-counting length, DNS's `rtype` and `rdlength` around `class` and
+`ttl`, its four section counts in the header.  The dependent field names its source, an earlier integer field of the
+same struct; decode reads the source first and uses it, encode **derives** it (a tag from the variant, a count from the
+list, a size patched in once the field is written), so the struct's value never disagrees with its body.  Give the
+source a default (`= 0`) and a struct literal leaves it out:
+
+```
+pub const Backend = enum {                  // Postgres: the type byte picks the body
+    @wire.when(b'Z' as i64) Ready(u8),
+    @wire.when(b'C' as i64) @wire.field(.CStr, max = 64) Complete([]u8),
+    @wire.when(b'1' as i64) ParseComplete,   // no payload, no bytes
+    @wire.otherwise Unknown([]u8),              // every other tag, its bytes kept
+}
+pub const Message = struct {
+    pub kind: u8 = 0,
+    pub len: u32 = 0,                       // counts itself: plus = 4
+    @wire.tagged_by("kind") @wire.sized_by("len", plus = 4) pub body: Backend,
+}
+pub const Dns = struct {
+    pub id: u16, pub flags: Flags,
+    pub qd: u16 = 0, pub an: u16 = 0,
+    @wire.counted_by("qd") pub questions: wire.Seq(DNS, Question, 64),
+    @wire.counted_by("an") pub answers: wire.Seq(DNS, Record, 512),
+}
+```
+
+A variant's tag is `@wire.when(n)` or its payload struct's `@wire.packet(id)`; a payload takes its `@wire.field` from
+the variant, and a plain `[]u8` payload takes the rest of the field's bytes.  An unknown tag is `UnknownId` ("`Startup.req`:
+unknown tag 122 (at byte 8)") unless one `[]u8` variant is `@wire.otherwise`, which keeps it (encode writes the struct's
+tag for it).  A sized field must fill its size exactly (`TrailingBytes`); a size under `plus` is `TooShort`; a derived
+size or count that does not fit its source is `OutOfRange`.  Compile errors at the field, each with its fix: a source
+that is missing, later, not an integer, a bit field, or (for `sized_by`, patched in place) a varint; a variant without a
+tag; an `@wire.otherwise` that is not `[]u8`.  A `counted_by` count is still capped by the `Seq`'s `max` (`TooLong`).
+tests/run/wire_tagged.charmi decodes captured Postgres and DNS EDNS(0) bytes and re-encodes them byte-exact.
 
 **Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
 7-bit groups, least significant first: unsigned LEB128, and Minecraft's VarInt / VarLong, where a negative number

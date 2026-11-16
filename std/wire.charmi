@@ -140,6 +140,10 @@ pub const Kind = enum {
     /// A length-delimited sub-message (a struct field): the prefix gives its
     /// size in bytes (at most `max`), and it must fill exactly that size.
     Sub,
+    /// A NUL-terminated byte string (`[]u8`, no UTF-8 check): at most `max`
+    /// bytes before the NUL, which decode consumes and encode writes (C
+    /// strings: Postgres, SOCKS, TFTP).  A NUL inside is `Invalid` on encode.
+    CStr,
 }
 
 /// `@wire.field(kind, max = N, unit = .Utf16, prefix = .U16)`: the kind first,
@@ -195,6 +199,59 @@ pub const bits = struct {
 /// is `Unexpected`).
 @annotation
 pub const present_if = struct {
+    pub field: []u8,
+}
+
+/// `@wire.tagged_by("kind")` on a field whose type is an enum with payloads (a
+/// tagged union): the earlier integer field `kind` says which variant follows,
+/// as DNS's `rdata` follows its `rtype` and a Postgres message body its type
+/// byte.  Each variant names its tag with `@wire.when(n)` (or carries a
+/// `@wire.packet(id)` struct); a variant without a payload has no bytes, and
+/// one `[]u8` variant may be `@wire.otherwise`, which takes the bytes of every tag
+/// no other variant has (all of a `@wire.sized_by` field, else the rest of the
+/// message).  Decode picks the variant (`UnknownId`, naming the tag, when none
+/// matches); encode writes `kind` from the variant, so the struct's `kind` is
+/// read only for `@wire.otherwise`.
+@annotation
+pub const tagged_by = struct {
+    pub field: []u8,
+}
+
+/// `@wire.when(n)` on a variant of a `@wire.tagged_by` enum: the tag that
+/// selects it (`@wire.when(b'Q' as i64) Query(Query)`).
+@annotation
+pub const when = struct {
+    pub value: i64,
+}
+
+/// `@wire.otherwise` on a `[]u8` variant of a `@wire.tagged_by` enum: every tag
+/// no other variant has (an unknown DNS record type kept as bytes).  Encode
+/// writes the tag field's own value for it.
+@annotation
+pub const otherwise = struct {
+    /// Unused (an annotation has a public field to be written outside std.wire).
+    pub unknown: bool = true,
+}
+
+/// `@wire.sized_by("len", plus = 4)` on a field: the earlier fixed-width
+/// integer field `len` holds its size in bytes, plus `plus` (a length that
+/// also counts itself or a header: Postgres's message length counts its own 4
+/// bytes).  The field fills exactly that size (`TrailingBytes` otherwise); a
+/// plain `[]u8` takes all of it.  Encode writes `len` from the bytes written,
+/// so the struct's `len` is only what decode read.
+@annotation
+pub const sized_by = struct {
+    pub field: []u8,
+    pub plus: ?usize,
+}
+
+/// `@wire.counted_by("count")` on a `wire.Seq` (decode) or a `[]T` list
+/// (encode, `@wire.field(.List, ..)` optional for the item kind): the earlier
+/// integer field `count` holds the number of items, and no prefix precedes
+/// them (DNS's header counts its four sections).  Encode writes `count` from
+/// the list's length.
+@annotation
+pub const counted_by = struct {
     pub field: []u8,
 }
 
@@ -484,8 +541,9 @@ pub const Error = enum {
                 f.offset,
             ),
             Error.UnknownId(f) => w.print(
-                "`{}`: unknown packet id {} (at byte {})",
+                "`{}`: unknown {} {} (at byte {})",
                 f.field(),
+                if f.note_len > 0 { f.note() } else { "packet id" },
                 f.value,
                 f.offset,
             ),
@@ -1667,6 +1725,13 @@ pub fn Seq(comptime proto: Protocol, comptime T: type, comptime max: usize) type
 
         pub fn wire_decode(comptime p: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Self {
             let n = r.length("", data, proto, proto.prefix, max)?
+            Self.wire_decode_counted(r, data, cx, n)
+        }
+
+        /// The `n` items of a `@wire.counted_by` field (the count is an
+        /// earlier field, no prefix): `TooLong` over `max`.
+        pub fn wire_decode_counted(r: &mut In, data: []u8, cx: Ctx, n: usize) Error!Self {
+            if n > max { return Err(too_long(r.pos, n.bit_cast(i64), max as u64)) }
             let start = r.pos
             var k: usize = 0
             while k < n {
@@ -1681,6 +1746,9 @@ pub fn Seq(comptime proto: Protocol, comptime T: type, comptime max: usize) type
             out.length("", proto, proto.prefix, self.count, max)?
             out.raw(self.items)
         }
+
+        /// The items without their count (a `@wire.counted_by` field).
+        pub fn wire_encode_items(self: &Self, out: &mut Out) Error!void { out.raw(self.items) }
     }
 }
 
@@ -1973,6 +2041,10 @@ fn read_fields(
 ) Error!P {
     // For each `@wire.present_if` field (by its own index): whether its flag is set, once the flag is read.
     var flags: [P.fields.len]i64 = [0i64] ** P.fields.len
+    // For each `@wire.sized_by` / `@wire.counted_by` field its size or count, and for each `@wire.tagged_by` field
+    // its tag (by its own index), once the field holding it is read.
+    var lens: [P.fields.len]i64 = [0i64] ** P.fields.len
+    var tags: [P.fields.len]i64 = [0i64] ** P.fields.len
     Ok(build(P, fn (comptime f) {
         let v = comptime if bit_slot(P, f.name).is_some() {
             read_bits(
@@ -1988,6 +2060,21 @@ fn read_fields(
                 f.ty,
                 comptime f.annotation(field),
                 flags[comptime field_index(P, f.name) ?? 0] != 0,
+                data,
+                r,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else if is_linked(P, f.name) {
+            read_linked(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                comptime f.annotation(sized_by),
+                comptime f.annotation(tagged_by).is_some(),
+                comptime f.annotation(counted_by).is_some(),
+                lens[comptime field_index(P, f.name) ?? 0],
+                tags[comptime field_index(P, f.name) ?? 0],
                 data,
                 r,
                 cx,
@@ -2010,6 +2097,13 @@ fn read_fields(
             comptime if flag_root(g.annotation(present_if)) == f.name {
                 flags[comptime field_index(P, g.name)
                     ?? 0] = flag_value_at(f.ty, &v, comptime flag_tail(g.annotation(present_if)))
+            }
+            // Each field sized, counted or tagged by this one learns its size, count or tag.
+            comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == f.name {
+                lens[comptime field_index(P, g.name) ?? 0] = flag_value(f.ty, &v)
+            }
+            comptime if tag_source(g.annotation(tagged_by)) == f.name {
+                tags[comptime field_index(P, g.name) ?? 0] = flag_value(f.ty, &v)
             }
         }
         v
@@ -2041,8 +2135,83 @@ fn write_fields(
     cx: Ctx,
     comptime path: []u8,
 ) Error!void {
+    // Where each `@wire.sized_by` source was written, to patch once its field's size is known.
+    var marks: [P.fields.len]usize = [0usize] ** P.fields.len
     comptime for f in P.fields {
-        comptime if bit_slot(P, f.name).is_some() {
+        comptime if size_source_of(P, f.name).is_some() {
+            // A placeholder of the source's width now, the size once its field is written.
+            marks[comptime field_index(P, f.name) ?? 0] = out.mark()
+            write_field(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                &@field(*p, f.name),
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else if derives(P, f.name) {
+            // A count or tag: from the field that depends on it, not from the struct.
+            let n = derived_value(P, f.ty, comptime f.name, p)
+            comptime for g in P.fields {
+                comptime if tag_source(g.annotation(tagged_by)) == f.name {
+                    if holds_other(g.ty, &@field(*p, g.name)) and has_tag(g.ty, n) {
+                        return Err(invalid_because(
+                            out.mark(),
+                            n,
+                            "an `@wire.otherwise` tag that another variant has: store that variant instead",
+                        ).under(comptime field_path(path, f.name)))
+                    }
+                }
+            }
+            let v = f.ty.try_from(n)
+                ?? return Err(
+                    out_of_range(
+                        comptime field_path(path, f.name),
+                        out.mark(),
+                        n,
+                        width(f.ty),
+                        signed_int(f.ty),
+                    ),
+                )
+            write_field(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                &v,
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else if is_linked(P, f.name) {
+            let start = out.mark()
+            write_linked(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                comptime f.annotation(tagged_by).is_some(),
+                comptime f.annotation(counted_by).is_some(),
+                &@field(*p, f.name),
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+            comptime if f.annotation(sized_by).is_some() {
+                patch_size(
+                    proto,
+                    comptime member_type(P, size_source(f.annotation(sized_by), None)),
+                    comptime annotation.of_field(
+                        P,
+                        size_source(f.annotation(sized_by), None),
+                        field,
+                    ),
+                    out,
+                    marks[comptime field_index(P, size_source(f.annotation(sized_by), None)) ?? 0],
+                    out.mark() -% start +% (comptime size_plus(f.annotation(sized_by))),
+                    comptime field_path(path, size_source(f.annotation(sized_by), None)),
+                )?
+            }
+        } else if bit_slot(P, f.name).is_some() {
             write_bits(
                 f.ty,
                 comptime bit_slot(P, f.name) ?? NO_SLOT,
@@ -2385,7 +2554,8 @@ fn flag_value_at(comptime T: type, x: &T, comptime tail: []u8) i64 {
 fn flag_value(comptime T: type, x: &T) i64 {
     comptime if T == bool {
         if *x { 1 } else { 0 }
-    } else if T.kind_of == TypeKind.Enum {
+    } else if T.kind_of == TypeKind.Enum or signed_int(T) {
+        // Sign-extended: a signed size, count or tag below zero stays below zero.
         *x as i64
     } else {
         to_bits(T, *x).bit_cast(i64)
@@ -2394,6 +2564,345 @@ fn flag_value(comptime T: type, x: &T) i64 {
 
 // A `bool`, integer or plain enum: what a bit field and a flag can be.
 fn is_flag_type(comptime T: type) bool { T == bool or is_int(T) or is_plain_enum(T) }
+
+// -- linked fields: `@wire.sized_by`, `@wire.counted_by`, `@wire.tagged_by` -----
+
+// The field a `@wire.sized_by` or `@wire.counted_by` names ("" for neither).
+fn size_source(comptime s: ?sized_by, comptime c: ?counted_by) []u8 {
+    match s {
+        Some(x) => x.field,
+        None => match c { Some(y) => y.field, None => "" },
+    }
+}
+
+// The field a `@wire.tagged_by` names ("" without one).
+fn tag_source(comptime t: ?tagged_by) []u8 {
+    match t { Some(x) => x.field, None => "" }
+}
+
+// What a `@wire.sized_by` adds to the size (`plus`, default 0).
+fn size_plus(comptime s: ?sized_by) usize {
+    match s { Some(x) => x.plus ?? 0, None => 0 }
+}
+
+// The field of `P` named `name` is sized, counted or tagged by an earlier one.
+fn is_linked(comptime P: type, comptime name: []u8) bool {
+    annotation.of_field(P, name, sized_by).is_some() or
+        annotation.of_field(P, name, counted_by).is_some() or
+        annotation.of_field(P, name, tagged_by).is_some()
+}
+
+// The field of `P` that is `@wire.sized_by(name)`, if any.
+fn size_source_of(comptime P: type, comptime name: []u8) ?[]u8 {
+    comptime for g in P.fields {
+        if size_source(g.annotation(sized_by), None) == name { return Some(g.name) }
+    }
+    None
+}
+
+// The field `name` of `P` holds a count or a tag that encode derives from the field depending on it.
+fn derives(comptime P: type, comptime name: []u8) bool {
+    comptime for g in P.fields {
+        if size_source(None, g.annotation(counted_by)) == name { return true }
+        if tag_source(g.annotation(tagged_by)) == name { return true }
+    }
+    false
+}
+
+// The count or tag encode writes for the field `name` of `p`: the length of the list it counts, or the tag of
+// the union it tags (an `@wire.otherwise` variant keeps the field's own value).
+fn derived_value(comptime P: type, comptime T: type, comptime name: []u8, p: &P) i64 {
+    comptime for g in P.fields {
+        comptime if size_source(None, g.annotation(counted_by)) == name {
+            return list_len(g.ty, &@field(*p, g.name))
+        }
+        comptime if tag_source(g.annotation(tagged_by)) == name {
+            return current_tag(g.ty, &@field(*p, g.name), flag_value(T, &@field(*p, name)))
+        }
+    }
+    0
+}
+
+// The number of items of a `[]T` or a `wire.Seq`.
+fn list_len(comptime T: type, x: &T) i64 {
+    comptime if T.kind_of == TypeKind.Slice {
+        x.len.bit_cast(i64)
+    } else {
+        x.len().bit_cast(i64)
+    }
+}
+
+// The tag of the variant `x` holds; `stored` for an `@wire.otherwise` one.
+fn current_tag(comptime E: type, x: &E, stored: i64) i64 {
+    let t = @tag_of(x)
+    comptime for v in E.variants {
+        if t == v.tag {
+            return comptime if is_other(E, v.name) { stored } else { variant_tag(E, v.name) ?? 0 }
+        }
+    }
+    stored
+}
+
+// The union `x` holds its `@wire.otherwise` variant.
+fn holds_other(comptime E: type, x: &E) bool {
+    let t = @tag_of(x)
+    comptime for v in E.variants {
+        if t == v.tag { return comptime is_other(E, v.name) }
+    }
+    false
+}
+
+// Some variant of `E` other than `@wire.otherwise` has the tag `n`.
+fn has_tag(comptime E: type, n: i64) bool {
+    comptime for v in E.variants {
+        comptime if not is_other(E, v.name) {
+            if n == (comptime variant_tag(E, v.name) ?? 0) { return true }
+        }
+    }
+    false
+}
+
+// The `@wire.tag` of the variant `name` of `E`, or its payload's `@wire.packet` id.
+fn variant_tag(comptime E: type, comptime name: []u8) ?i64 {
+    match annotation.of_field(E, name, when) {
+        Some(t) => Some(t.value),
+        None => {
+            comptime for v in E.variants {
+                comptime if v.has_payload and is_packet(v.payload) {
+                    if v.name == name { return Some(packet_id(v.payload) as i64) }
+                }
+            }
+            None
+        },
+    }
+}
+
+// The variant `name` of `E` carries a `[]u8` with no `@wire.field`: the rest of its tagged field's bytes.
+fn is_plain_bytes(comptime E: type, comptime name: []u8, comptime T: type) bool {
+    T == []u8 and annotation.of_field(E, name, field).is_none()
+}
+
+// The variant `name` of `E` is `@wire.otherwise`.
+fn is_other(comptime E: type, comptime name: []u8) bool {
+    annotation.of_field(E, name, otherwise).is_some()
+}
+
+// A sized, counted or tagged field: its size (`len`, with `plus` taken off) bounds it, its count (`len`) says how
+// many items, its tag (`tg`) picks the variant.
+fn read_linked(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    comptime s: ?sized_by,
+    comptime tagged: bool,
+    comptime counted: bool,
+    len: i64,
+    tg: i64,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!T {
+    comptime if s.is_some() {
+        let at = r.pos
+        let plus = comptime size_plus(s)
+        let n = usize.try_from(len -% plus.bit_cast(i64))
+            ?? return Err(Error.TooShort(fault(path, at, len, plus as u64)))
+        let end = at +% n
+        if end > data.len {
+            return Err(Error.Truncated(fault(path, data.len, missing(end, data.len), 0)))
+        }
+        let part = data.slice(0, end) ?? return Err(Error.Truncated(fault(path, data.len, 0, 0)))
+        let v = read_unsized(proto, T, a, tagged, counted, len, tg, part, r, cx, path)?
+        if r.pos != end {
+            comptime if T.linear { v.deinit() } else { let _ = v }
+            return Err(Error.TrailingBytes(fault(path, r.pos, (end -% r.pos).bit_cast(i64), 0)))
+        }
+        Ok(v)
+    } else {
+        read_unsized(proto, T, a, tagged, counted, len, tg, data, r, cx, path)
+    }
+}
+
+// `read_linked` inside its size: a union by its tag, a counted list, the bytes of a sized `[]u8`, or the field.
+fn read_unsized(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    comptime tagged: bool,
+    comptime counted: bool,
+    count: i64,
+    tg: i64,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!T {
+    comptime if tagged {
+        read_tagged(proto, T, tg, data, r, cx, path)
+    } else if counted {
+        let n = usize.try_from(count) ?? return Err(Error.Negative(fault(path, r.pos, count, 0)))
+        match T.wire_decode_counted(r, data, cx, n) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e.under(path)),
+        }
+    } else if T == []u8 {
+        Ok(r.rest(data))
+    } else {
+        read_field(proto, T, a, data, r, cx, path)
+    }
+}
+
+// The variant of the union `E` whose tag is `tg`, its payload read from `r`.
+fn read_tagged(
+    comptime proto: Protocol,
+    comptime E: type,
+    tg: i64,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!E {
+    let at = r.pos
+    comptime for v in E.variants {
+        comptime if not is_other(E, v.name) {
+            if tg == (comptime variant_tag(E, v.name) ?? 0) {
+                comptime if v.has_payload and is_plain_bytes(E, v.name, v.payload) {
+                    return Ok(@field(E, v.name)(r.rest(data)))
+                } else if v.has_payload {
+                    let x = read_field(
+                        proto,
+                        v.payload,
+                        comptime annotation.of_field(E, v.name, field),
+                        data,
+                        r,
+                        cx,
+                        comptime field_path(path, v.name),
+                    )?
+                    return Ok(@field(E, v.name)(x))
+                } else {
+                    return Ok(@field(E, v.name))
+                }
+            }
+        }
+    }
+    comptime for v in E.variants {
+        comptime if is_other(E, v.name) { return Ok(@field(E, v.name)(r.rest(data))) }
+    }
+    Err(Error.UnknownId(unknown_tag(path, at, tg)))
+}
+
+// The `UnknownId` of a `@wire.tagged_by` field: "unknown tag 122".
+fn unknown_tag(comptime field: []u8, offset: usize, tg: i64) Fault {
+    Fault {
+        path: comptime path_bytes(field),
+        path_len: comptime path_len(field),
+        offset: offset,
+        value: tg,
+        max: 0,
+        measure: Measure.Plain,
+        note: comptime clipped(NOTE_MAX, "tag"),
+        note_len: 3
+    }
+}
+
+// A sized, counted or tagged field's bytes (its size, count or tag is written by its source).
+fn write_linked(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    comptime tagged: bool,
+    comptime counted: bool,
+    x: &T,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!void {
+    comptime if tagged {
+        write_tagged(proto, T, x, out, cx, path)
+    } else if counted {
+        comptime if T.kind_of == TypeKind.Slice {
+            for k in 0..x.len {
+                let item = x.get(k) ?? break
+                write_field(
+                    proto,
+                    T.child,
+                    comptime item_wire(a),
+                    item,
+                    out,
+                    cx,
+                    comptime item_path(path),
+                )?
+            }
+            Ok()
+        } else {
+            x.wire_encode_items(out)
+        }
+    } else if T == []u8 {
+        out.raw(*x)
+    } else {
+        write_field(proto, T, a, x, out, cx, path)
+    }
+}
+
+// The payload of the variant `x` holds (nothing for a unit variant, the bytes of an `@wire.otherwise` one).
+fn write_tagged(
+    comptime proto: Protocol,
+    comptime E: type,
+    x: &E,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!void {
+    let t = @tag_of(x)
+    comptime for v in E.variants {
+        comptime if v.has_payload {
+            if t == v.tag {
+                let y = @payload_of(x, v.tag) ?? return Ok()
+                return comptime if is_other(E, v.name) or is_plain_bytes(E, v.name, v.payload) {
+                    out.raw(*y)
+                } else {
+                    write_field(
+                        proto,
+                        v.payload,
+                        comptime annotation.of_field(E, v.name, field),
+                        y,
+                        out,
+                        cx,
+                        comptime field_path(path, v.name),
+                    )
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+// Writes `n` into the fixed-width integer of type `T` written at `at` (a `@wire.sized_by` source's placeholder).
+fn patch_size(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    out: &mut Out,
+    at: usize,
+    n: usize,
+    comptime path: []u8,
+) Error!void {
+    let v = T.try_from(n)
+        ?? return Err(out_of_range(path, at, n.bit_cast(i64), width(T), signed_int(T)))
+    let raw = to_bits(T, v)
+    let b = out.written_mut(at)
+    for k in 0..T.size {
+        let shift: u64 = comptime if endian_of(proto, kind(a)) == Endian.Big {
+            ((T.size -% 1 -% k) * 8) as u64
+        } else {
+            (k * 8) as u64
+        }
+        let slot = b.get_mut(k) ?? break
+        *slot = (raw >> shift).truncate(u8)
+    }
+    Ok()
+}
 
 fn read_field(
     comptime proto: Protocol,
@@ -2503,6 +3012,8 @@ fn read_field(
             comptime max_bytes(a),
             comptime limit(proto, a),
         )
+    } else if kind(a) == Kind.CStr {
+        r.line(path, data, comptime limit(proto, a), "\x00")
     } else if kind(a) == Kind.Rest {
         let at = r.pos
         let b = r.rest(data)
@@ -2622,6 +3133,25 @@ fn write_field(
             comptime limit(proto, a),
             *v,
         )
+    } else if kind(a) == Kind.CStr {
+        let s = *v
+        let m = comptime limit(proto, a)
+        if s.len > m {
+            return Err(
+                Error.TooLong(
+                    fault(path, out.mark(), s.len.bit_cast(i64), m as u64).counting(Measure.Bytes),
+                ),
+            )
+        }
+        for (k, c) in s.enumerate() {
+            if c == 0 {
+                return Err(
+                    invalid_because(out.mark() +% k, 0, "a NUL inside a C string").under(path),
+                )
+            }
+        }
+        out.raw(s)?
+        out.byte(0)
     } else if kind(a) == Kind.Rest {
         comptime if rest_max(a).is_some() {
             let m = comptime rest_max(a) ?? 0
@@ -2973,6 +3503,7 @@ fn kind_name(comptime k: Kind) []u8 {
         Kind.Rest => "Rest",
         Kind.List => "List",
         Kind.Sub => "Sub",
+        Kind.CStr => "CStr",
     }
 }
 
@@ -3049,6 +3580,31 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
                 comptime @compile_error_at(
                     f,
                     flag_problem(P, f.ty, f.name, flag_name(f.annotation(present_if)), path),
+                )
+            }
+        }
+        comptime if is_linked(P, f.name) {
+            comptime if link_problem(
+                P,
+                f.ty,
+                f.name,
+                f.annotation(sized_by),
+                f.annotation(counted_by),
+                f.annotation(tagged_by),
+                path,
+            ).len >
+                0 {
+                comptime @compile_error_at(
+                    f,
+                    link_problem(
+                        P,
+                        f.ty,
+                        f.name,
+                        f.annotation(sized_by),
+                        f.annotation(counted_by),
+                        f.annotation(tagged_by),
+                        path,
+                    ),
                 )
             }
         }
@@ -3225,6 +3781,187 @@ fn flag_problem(
     ""
 }
 
+// Why the sized, counted or tagged field `name` of `P` (a `T`) has no wire form, or "".
+fn link_problem(
+    comptime P: type,
+    comptime T: type,
+    comptime name: []u8,
+    comptime s: ?sized_by,
+    comptime c: ?counted_by,
+    comptime t: ?tagged_by,
+    comptime path: []u8,
+) []u8 {
+    comptime if s.is_some() and c.is_some() {
+        return text.fmt(
+            "std.wire: `{}` has `@wire.sized_by` and `@wire.counted_by`: give it one (a count for a list's items, a size for its bytes)",
+            field_path(path, name),
+        )
+    }
+    comptime if annotation.of_field(P, name, present_if).is_some() or
+        versions(annotation.of_field(P, name, since), annotation.of_field(P, name, until)).given() {
+        return text.fmt(
+            "std.wire: `{}` is sized, counted or tagged by another field, so it is always present: drop its `@wire.present_if` / `@wire.since` / `@wire.until`",
+            field_path(path, name),
+        )
+    }
+    comptime if bit_slot(P, name).is_some() {
+        return text.fmt(
+            "std.wire: `{}` is a `@wire.bits` field, which cannot also be sized, counted or tagged: drop the `@wire.bits` or the link",
+            field_path(path, name),
+        )
+    }
+    comptime if size_source(s, c).len > 0 {
+        comptime if source_problem(P, name, size_source(s, c), path).len > 0 {
+            return source_problem(P, name, size_source(s, c), path)
+        }
+    }
+    comptime if tag_source(t).len > 0 {
+        comptime if source_problem(P, name, tag_source(t), path).len > 0 {
+            return source_problem(P, name, tag_source(t), path)
+        }
+    }
+    comptime if s.is_some() and is_var(kind(annotation.of_field(P, size_source(s, c), field))) {
+        return text.fmt(
+            "std.wire: `{}` is `@wire.sized_by(\"{}\")`, but `{}` is a varint, whose width depends on the size it holds: make it fixed-width (drop its `@wire.field(.Varint)`), or give `{}` a length prefix (`@wire.field(.Sub)` / `.Bytes`) instead",
+            (field_path(path, name), size_source(s, c), size_source(s, c), field_path(path, name)),
+        )
+    }
+    comptime if t.is_some() {
+        comptime if T.kind_of != TypeKind.Enum {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.tagged_by(\"{}\")`, but it is a `{}`: a tagged field is an enum whose variants carry `@wire.when(n)`",
+                (field_path(path, name), tag_source(t), T),
+            )
+        }
+        comptime if tag_clash(T, P, tag_source(t)).len > 0 {
+            return text.fmt(
+                "std.wire: `{}`: {}",
+                (field_path(path, name), tag_clash(T, P, tag_source(t))),
+            )
+        }
+        comptime for v in T.variants {
+            comptime if is_other(T, v.name) {
+                comptime if not v.has_payload or v.payload != []u8 {
+                    return text.fmt(
+                        "std.wire: `{}.{}` is `@wire.otherwise`, so it holds the bytes of an unknown tag: give it a `[]u8` payload (`{}([]u8)`)",
+                        (short_name(T), v.name, v.name),
+                    )
+                }
+            } else if variant_tag(T, v.name).is_none() {
+                return text.fmt(
+                    "std.wire: `{}.{}` has no `@wire.when(n)`, so `{}` cannot select it: add one before the variant (or `@wire.otherwise` for the unknown tags)",
+                    (short_name(T), v.name, field_path(path, name)),
+                )
+            }
+        }
+    } else if c.is_some() {
+        comptime if T.kind_of != TypeKind.Slice and not T.has("wire_decode_counted") {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.counted_by(\"{}\")`, but it is a `{}`: a counted field is a `wire.Seq(PROTO, T, MAX)` or a `[]T`",
+                (field_path(path, name), size_source(s, c), T),
+            )
+        }
+    } else if T == []u8 and annotation.of_field(P, name, field).is_some() {
+        return text.fmt(
+            "std.wire: `{}` is `@wire.sized_by`, which gives its length: a `[]u8` there takes no `@wire.field`",
+            field_path(path, name),
+        )
+    }
+    ""
+}
+
+// More than one size, count or tag of `P` reads from `src` (two fields, or one field both sized and tagged by it).
+fn shared_source(comptime P: type, comptime src: []u8) bool {
+    comptime for g in P.fields {
+        comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == src and
+            tag_source(g.annotation(tagged_by)) == src {
+            return true
+        }
+        comptime for h in P.fields {
+            comptime if g.name != h.name and
+                (size_source(g.annotation(sized_by), g.annotation(counted_by)) == src or
+                    tag_source(g.annotation(tagged_by)) == src) and
+                (size_source(h.annotation(sized_by), h.annotation(counted_by)) == src or
+                    tag_source(h.annotation(tagged_by)) == src) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// What is wrong with the `@wire.when` values of the tagged enum `E` read from `src` of `P`, or "".
+fn tag_clash(comptime E: type, comptime P: type, comptime src: []u8) []u8 {
+    comptime for v in E.variants {
+        comptime for w in E.variants {
+            comptime if v.name != w.name and is_other(E, v.name) and is_other(E, w.name) {
+                return "only one variant may be `@wire.otherwise`: it takes every tag no other variant has"
+            }
+        }
+    }
+    comptime for v in E.variants {
+        comptime if not is_other(E, v.name) and variant_tag(E, v.name).is_some() {
+            comptime if member_type(P, src).try_from(variant_tag(E, v.name) ?? 0).is_none() {
+                return text.fmt(
+                    "`{}.{}` is `@wire.when({})`, which does not fit `{}`, a `{}`: use a tag in its range, or widen the field",
+                    (short_name(E), v.name, variant_tag(E, v.name) ?? 0, src, member_type(P, src)),
+                )
+            }
+            comptime for w in E.variants {
+                comptime if w.name != v.name and
+                    not is_other(E, w.name) and
+                    variant_tag(E, w.name) == variant_tag(E, v.name) {
+                    return text.fmt(
+                        "`{}.{}` and `{}.{}` both have tag {}: each variant needs its own `@wire.when(n)`",
+                        (short_name(E), v.name, short_name(E), w.name, variant_tag(E, v.name) ?? 0),
+                    )
+                }
+            }
+        }
+    }
+    ""
+}
+
+// Why `src` cannot hold the size, count or tag of the field `name` of `P`, or "".
+fn source_problem(
+    comptime P: type,
+    comptime name: []u8,
+    comptime src: []u8,
+    comptime path: []u8,
+) []u8 {
+    comptime if field_index(P, src).is_none() {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, but `{}` has no field `{}` (a size, count or tag is an earlier integer field of the same struct)",
+            (field_path(path, name), src, short_name(P), src),
+        )
+    }
+    comptime if (field_index(P, src) ?? 0) >= (field_index(P, name) ?? 0) {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, which is not an earlier field: decode reads the size, count or tag first",
+            (field_path(path, name), src),
+        )
+    }
+    comptime if not is_int(member_type(P, src)) {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, a `{}`; a size, count or tag is an integer field",
+            (field_path(path, name), src, member_type(P, src)),
+        )
+    }
+    comptime if shared_source(P, src) {
+        return text.fmt(
+            "std.wire: more than one field is sized, counted or tagged by `{}`, which can hold only one value: give each its own earlier integer field",
+            field_path(path, src),
+        )
+    }
+    comptime if bit_slot(P, src).is_some() {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, a `@wire.bits` field; a size, count or tag in a bit field is not supported yet: read it with a custom codec",
+            (field_path(path, name), src),
+        )
+    }
+    ""
+}
+
 // Why a linear message `P` cannot be decoded, or "": a linear message and
 // each of its linear fields need `deinit(self: Self) void`, which a decode
 // that fails after reading them calls (`build` releases the fields read so
@@ -3310,9 +4047,12 @@ fn field_problem(comptime T: type, comptime a: ?field, comptime path: []u8) []u8
                 path,
             )
         }
-        comptime if kind(a) != Kind.Str and kind(a) != Kind.Bytes and kind(a) != Kind.Rest {
+        comptime if kind(a) != Kind.Str and
+            kind(a) != Kind.Bytes and
+            kind(a) != Kind.Rest and
+            kind(a) != Kind.CStr {
             return text.fmt(
-                "std.wire: `{}` is a `[]u8`; `.{}` does not apply: use `.Str`, `.Bytes` or `.Rest`",
+                "std.wire: `{}` is a `[]u8`; `.{}` does not apply: use `.Str`, `.Bytes`, `.CStr` or `.Rest`",
                 (path, kind_name(kind(a))),
             )
         }
@@ -3372,7 +4112,16 @@ fn field_problem(comptime T: type, comptime a: ?field, comptime path: []u8) []u8
             path,
         )
     }
-    comptime if not has_len(a) and kind(a) != Kind.Rest and gives_len_params(a) {
+    comptime if kind(a) == Kind.CStr and gives_prefix(a) {
+        return text.fmt(
+            "std.wire: `{}`: `.CStr` has no prefix (a NUL ends it); `max` bounds it",
+            path,
+        )
+    }
+    comptime if not has_len(a) and
+        kind(a) != Kind.Rest and
+        kind(a) != Kind.CStr and
+        gives_len_params(a) {
         return text.fmt(
             "std.wire: `{}`: `max` and `prefix` go with `.Str`, `.Bytes`, `.List` and `.Sub` (`max` also with `.Rest`), not `.{}`",
             (path, kind_name(kind(a))),
@@ -3542,4 +4291,79 @@ test "a decimal length prefix is digits and CRLF (RESP's bulk length)" {
     defer zero.deinit()
     zero.decimal(0, "\r\n")?
     testing.expect_eq([]u8, "0\r\n", zero.as_slice())?
+}
+
+const TestBody = enum {
+    @when(1) Ping(u32),
+    @when(2) Done,
+    @otherwise Unknown([]u8),
+}
+
+const TestTagged = struct {
+    pub kind: u8 = 0,
+    pub len: u16 = 0,
+    @tagged_by("kind") @sized_by("len", plus = 2) pub body: TestBody,
+}
+
+const TestSignedSized = struct {
+    pub len: i8 = 0,
+    @sized_by("len") pub body: []u8,
+}
+
+test "an otherwise variant whose stored tag is a known tag does not encode" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    let clash = TestTagged { kind: 1, body: TestBody.Unknown("z") }
+    testing.expect(encode(TEST_PROTO, TestTagged, &clash, &mut out) is Err(Error.Invalid(_)))?
+}
+
+test "a negative signed size is an error, not a huge size" {
+    testing.expect(
+        decode(TEST_PROTO, TestSignedSized, [0xffu8, 0x61u8, 0x62u8][0..]) is Err(
+            Error.TooShort(_)
+        ),
+    )?
+    let ok = decode(TEST_PROTO, TestSignedSized, "\x02ab")?
+    testing.expect_eq([]u8, "ab", ok.body)?
+}
+
+test "a tagged, sized body writes its tag and length and reads back" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    encode(TEST_PROTO, TestTagged, &TestTagged { body: TestBody.Ping(7) }, &mut out)?
+    testing.expect_eq([]u8, "\x01\x00\x06\x00\x00\x00\x07", out.as_slice())?
+    let d = decode(TEST_PROTO, TestTagged, out.as_slice())?
+    testing.expect(d.body is TestBody.Ping(7))?
+    let u = decode(TEST_PROTO, TestTagged, "\x09\x00\x03z")?
+    testing.expect(u.body is TestBody.Unknown(_) and u.kind == 9)?
+    out.clear()
+    encode(TEST_PROTO, TestTagged, &u, &mut out)?
+    testing.expect_eq([]u8, "\x09\x00\x03z", out.as_slice())?
+    testing.expect(decode(TEST_PROTO, TestTagged, "\x01\x00\x01") is Err(Error.TooShort(_)))?
+}
+
+const TestCounted = struct {
+    pub n: u8 = 0,
+    @counted_by("n") pub xs: []u16,
+    @field(.CStr, max = 4) pub name: []u8,
+}
+
+test "a counted list writes its count, and a C string its NUL" {
+    var out = Out.init(heap.page())
+    defer out.deinit()
+    let xs = [1u16, 2]
+    encode(TEST_PROTO, TestCounted, &TestCounted { xs: &xs, name: "ab" }, &mut out)?
+    testing.expect_eq([]u8, "\x02\x00\x01\x00\x02ab\x00", out.as_slice())?
+    out.clear()
+    testing.expect(
+        encode(TEST_PROTO, TestCounted, &TestCounted { xs: &xs, name: "a\x00" }, &mut out) is Err(
+            Error.Invalid(_)
+        ),
+    )?
+    out.clear()
+    testing.expect(
+        encode(TEST_PROTO, TestCounted, &TestCounted { xs: &xs, name: "abcde" }, &mut out) is Err(
+            Error.TooLong(_)
+        ),
+    )?
 }

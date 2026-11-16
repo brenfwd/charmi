@@ -1,0 +1,225 @@
+// std.wire linked fields (lane wire-next): the PostgreSQL wire protocol (v3) declared once and decoded from bytes
+// captured from `psql -c "SELECT 7 AS id, 'ada' AS name"`.  A message is a type byte, a length that counts itself,
+// and the body the type byte selects (`@wire.tagged_by` + `@wire.sized_by(.., plus = 4)`); the startup message has
+// no type byte and is keyed by its request code; row descriptions and data rows count their columns
+// (`@wire.counted_by`); names are C strings (`.CStr`).  Encoding derives every type byte, length and count, so the
+// client's own messages are built from the same declarations and the reply re-encodes byte-exact.
+import std.env.Env
+import std.io
+import std.wire
+import std.wire.*
+
+pub const PG = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .U32,
+    max_len: 1 << 20
+}
+
+// -- startup: no type byte; the request code picks the body ---------------------
+
+pub const Param = struct {
+    @wire.field(.CStr, max = 63) pub key: []u8,
+    @wire.field(.CStr, max = 255) pub value: []u8,
+}
+
+pub const StartupRequest = enum {
+    /// Protocol 3.0: `user` and `database` (a NUL ends the list).
+    @wire.when(196608) Start(StartParams),
+    @wire.when(80877103) SslRequest,
+    @wire.when(80877102) Cancel(CancelKey),
+}
+
+pub const StartParams = struct {
+    pub user: Param,
+    pub database: Param,
+    pub end: u8 = 0,
+}
+
+pub const CancelKey = struct {
+    pub pid: u32,
+    pub secret: u32,
+}
+
+pub const Startup = struct {
+    pub len: u32 = 0,
+    pub code: u32 = 0,
+    @wire.tagged_by("code") @wire.sized_by("len", plus = 8) pub req: StartupRequest,
+}
+
+// -- every later message: type byte, self-counting length, body -----------------
+
+pub const Column = struct {
+    @wire.field(.CStr, max = 63) pub name: []u8,
+    pub table: u32,
+    pub attr: i16,
+    pub type_oid: u32,
+    pub type_len: i16,
+    pub type_mod: i32,
+    pub format: i16,
+}
+
+pub const Value = struct {
+    pub len: u32 = 0,
+    @wire.sized_by("len") pub bytes: []u8,
+}
+
+pub const Columns = struct {
+    pub count: u16 = 0,
+    @wire.counted_by("count") pub columns: wire.Seq(PG, Column, 1600),
+}
+
+pub const Row = struct {
+    pub count: u16 = 0,
+    @wire.counted_by("count") pub values: wire.Seq(PG, Value, 1600),
+}
+
+pub const Backend = enum {
+    @wire.when(b'R' as i64) Auth(u32),
+    @wire.when(b'S' as i64) Parameter(Param),
+    @wire.when(b'K' as i64) KeyData(CancelKey),
+    @wire.when(b'T' as i64) RowDescription(Columns),
+    @wire.when(b'D' as i64) DataRow(Row),
+    @wire.when(b'C' as i64) @wire.field(.CStr, max = 64) Complete([]u8),
+    @wire.when(b'Z' as i64) Ready(u8),
+    @wire.otherwise Unknown([]u8),
+}
+
+pub const Message = struct {
+    pub kind: u8 = 0,
+    pub len: u32 = 0,
+    @wire.tagged_by("kind") @wire.sized_by("len", plus = 4) pub body: Backend,
+}
+
+pub const Frontend = enum {
+    @wire.when(b'Q' as i64) @wire.field(.CStr, max = 4096) Query([]u8),
+    @wire.when(b'X' as i64) Terminate,
+}
+
+pub const Request = struct {
+    pub kind: u8 = 0,
+    pub len: u32 = 0,
+    @wire.tagged_by("kind") @wire.sized_by("len", plus = 4) pub body: Frontend,
+}
+
+// The bytes of a hex dump ("52 00 0a", spaces ignored), in `buf`.
+fn hex(s: []u8, buf: &mut [512]u8) []u8 {
+    var n: usize = 0
+    var hi: ?u8 = None
+    for c in s {
+        let d = if c >= b'0' and c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' and c <= b'f' {
+            c - b'a' + 10
+        } else {
+            continue
+        }
+        match hi {
+            Some(h) => {
+                if n < buf.len { buf[n] = (h << 4) | d }
+                n = n +% 1
+                hi = None
+            },
+            None => { hi = Some(d) },
+        }
+    }
+    buf.slice(0, n) ?? ""
+}
+
+fn show(out: dyn io.Writer, m: &Message) !void {
+    match m.body {
+        Backend.Auth(code) => out.println(
+            "auth: {}",
+            if code == 0 { "ok" } else { "more needed" },
+        )?,
+        Backend.Parameter(p) => out.println("parameter: {} = {}", p.key, p.value)?,
+        Backend.KeyData(k) => out.println("cancel key: pid {}", k.pid)?,
+        Backend.RowDescription(d) => {
+            out.print("columns:")?
+            var it = d.columns.iter()
+            while it.next() is Some(c) { out.print(" {} (type {})", c.name, c.type_oid)? }
+            out.println("")?
+        },
+        Backend.DataRow(row) => {
+            out.print("row:")?
+            var it = row.values.iter()
+            while it.next() is Some(v) { out.print(" {}", v.bytes)? }
+            out.println("")?
+        },
+        Backend.Complete(command) => out.println("complete: {}", command)?,
+        Backend.Ready(state) => out.println(
+            "ready: {}",
+            if state == b'I' { "idle" } else { "in a transaction" },
+        )?,
+        Backend.Unknown(b) => out.println("skipped message '{}' ({} bytes)", [m.kind], b.len)?,
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    var bytes = Out.init(env.allocator())
+    defer bytes.deinit()
+
+    // The client's side, from the same declarations.
+    let start = Startup {
+        req: StartupRequest.Start(StartParams {
+            user: Param { key: "user", value: "ada" },
+            database: Param { key: "database", value: "db" }
+        })
+    }
+    encode(PG, &start, &mut bytes)?
+    encode(PG, &Request { body: Frontend.Query("SELECT 7 AS id, 'ada' AS name") }, &mut bytes)?
+    out.println("client sent {} bytes", bytes.len())?
+    var r = In { pos: 0 }
+    let back = read(PG, Startup, bytes.as_slice(), &mut r)?
+    match back.req {
+        StartupRequest.Start(p) => out.println(
+            "startup: {}={} {}={}",
+            p.user.key,
+            p.user.value,
+            p.database.key,
+            p.database.value,
+        )?,
+        _ => out.println("unexpected")?,
+    }
+
+    // The server's reply, captured.
+    var reply_buf: [512]u8 = [0u8] ** 512
+    let reply = hex(
+        "52 00000008 00000000  53 00000016 7365727665725f76657273696f6e00 313700  4b 0000000c 00003039 deadbeef  54 00000032 0002 696400 00000000 0000 00000017 0004 ffffffff 0000 6e616d6500 00000000 0000 00000019 ffff ffffffff 0000  44 00000012 0002 00000001 37 00000003 616461  43 0000000d 53454c4543542031 00  4e 0000000a 616263646566  5a 00000005 49",
+        &mut reply_buf,
+    )
+    var at = In { pos: 0 }
+    var again = Out.init(env.allocator())
+    defer again.deinit()
+    while at.remaining(reply) > 0 {
+        let m = read(PG, Message, reply, &mut at)?
+        show(dyn io.Writer(&mut out), &m)?
+        encode(PG, &m, &mut again)?
+    }
+    out.println("reply re-encodes byte-exact: {}", again.as_slice() == reply)?
+
+    // A cut message is an error at its field and byte, not a crash or a wrong value.
+    match read(PG, Message, reply.slice(0, 40) ?? "", &mut In { pos: 32 }) {
+        Ok(_) => out.println("unexpected")?,
+        Err(e) => out.println("error: {}", e)?,
+    }
+    Ok()
+}
+
+// expect-output:
+// client sent 65 bytes
+// startup: user=ada database=db
+// auth: ok
+// parameter: server_version = 17
+// cancel key: pid 12345
+// columns: id (type 23) name (type 25)
+// row: 7 ada
+// complete: SELECT 1
+// skipped message 'N' (6 bytes)
+// ready: idle
+// reply re-encodes byte-exact: true
+// error: `Message.body`: the input ends at byte 40 (5 more bytes needed)
