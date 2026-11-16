@@ -66,7 +66,6 @@ import targets
 from tests import compiler, jobserver
 from tests.procs import corpus_slice, corpus_wide, each_result, scaled, workers
 from tests.run_tests import parse_expectations
-from tests.stdgraph import reaches
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRIPLES = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
@@ -164,7 +163,6 @@ def std_link_libs() -> dict[str, list[str]]:
                     m = re.match(r'^@link\("([^"]+)"\)', line)
                     if m:
                         lib = m.group(1)
-                        libs.setdefault(lib, [])  # an empty block (std.awslc's libssl) still needs its library
                     elif lib is not None and line.startswith("}"):
                         lib = None
                     elif lib is not None and (m := re.match(r"^\s+fn (\w+)\(", line)):
@@ -180,8 +178,9 @@ def stub_link_libs(tmp: str, triple: str) -> str:
     z = zig()
     assert z is not None
     libs = std_link_libs()
-    # std links aws-lc (libssl, libcrypto: std.awslc) and SQLite (std.sqlite3), both vendored; a module that adds a
-    # library is stubbed here without editing this test.
+    # std links aws-lc's libcrypto (std.awslc) and SQLite (std.sqlite3), both vendored, and no libssl: TLS stays in
+    # the package `crypto` (D-3043).  A module that adds a library is stubbed here without editing this test.
+    assert "ssl" not in libs, f"libssl is linked by std again: {sorted(libs)}"
     for lib, fns in libs.items():
         src = os.path.join(d, lib + ".c")
         with open(src, "w", encoding="utf-8") as f:
@@ -975,6 +974,10 @@ class InteractionTests(unittest.TestCase):
 
 # Programs that are about one architecture on purpose.
 CROSS_SKIP = {"simd_abi.charmi": "keeps AVX2 closures made at compile time: x86-64 only (D-329)"}
+# A program importing std.crypto (or any of its modules but these pure-Charmi ones) links aws-lc, which the cross
+# links have no build of for their targets until the lane awslc-m4a (the aarch64 Linux static std tests use the LLVM-libc one).
+CRYPTO_IMPORT = re.compile(r"^import std\.crypto(?:\.(\w+))?", re.M)
+PURE_CRYPTO_MODULES = {"ct", "random", "secret"}
 
 
 def corpus_programs() -> list[str]:
@@ -991,8 +994,8 @@ def corpus_programs() -> list[str]:
             continue
         if len(exp.errors) > 0 or len(exp.bindgens) > 0:
             continue
-        if reaches(path, "awslc"):
-            continue  # aws-lc has no build for the cross targets until the lane awslc-m4a
+        if any(m.group(1) not in PURE_CRYPTO_MODULES for m in CRYPTO_IMPORT.finditer(text)):
+            continue
         out.append(path)
     return out
 
