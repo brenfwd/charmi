@@ -22,7 +22,7 @@ db.create_tables()?
 db.insert(&User { id: 1, email: "ada@example.com", name: "Ada", age: 36, nickname: None })?
 
 let min_age: i32 = 30
-let rows = db.query() { SELECT name, age FROM users WHERE age > $min_age ORDER BY age }?
+let rows = db.query { SELECT name, age FROM users WHERE age > $min_age ORDER BY age }?
 defer rows.deinit()
 for r in rows.as_slice() { out.println("{} is {}", &r.name, r.age)? }   // r.age: i32
 ```
@@ -31,11 +31,11 @@ A wrong query does not compile, and the error points at the SQL token:
 
 ```
 error[C011]: no column `nme` in the tables of FROM
-  help: did you mean `name`?
   --> src/main.charmi:22:36
    |
-22 |     let rows = db.query() { SELECT nme FROM users }?
+22 |     let rows = db.query { SELECT nme FROM users }?
    |                                    ^^^ reported here by `@compile_error_at`
+   = help: did you mean `name`?
 ```
 
 Likewise an unknown table, `age > "old"`, `nickname = NULL` (use `IS NULL`),

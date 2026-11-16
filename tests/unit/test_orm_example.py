@@ -47,9 +47,9 @@ fn run(db: &mut Db) sql.DbError!void {
     let name: []u8 = "x"
     let wide: u64 = 3
 """
-# The query line is line 23 of src/main.charmi; `QUERY` is its text after `    let rows = db.query() { `.
+# The query line is line 23 of src/main.charmi; `QUERY` is its text after `    let rows = db.query { `.
 QUERY_LINE = PRELUDE.count("\n") + 1
-QUERY_PREFIX = "    let rows = db.query() { "
+QUERY_PREFIX = "    let rows = db.query { "
 
 # (the query, the column of the token the error is at, the message)
 BAD = [
@@ -156,48 +156,48 @@ pub fn main(env: Env) !void {
     let _ = db.insert(&Emp { id: 1, name: "Ada", boss: None, level: 3 })?
     let _ = db.insert(&Emp { id: 2, name: "Bob", boss: Some(1), level: 1 })?
     let _ = db.insert(&Emp { id: 3, name: "caf\u{e9}'s", boss: Some(1), level: 2 })?
-    let pairs = db.query() { SELECT a.name, b.name AS boss_name FROM emps a LEFT JOIN emps b ON a.boss = b.id ORDER BY a.id }?
+    let pairs = db.query { SELECT a.name, b.name AS boss_name FROM emps a LEFT JOIN emps b ON a.boss = b.id ORDER BY a.id }?
     defer pairs.deinit()
     for r in pairs.as_slice() {
         let boss = match &r.boss_name { Some(n) => n.as_bytes(), None => "-" }
         out.println("{} <- {}", &r.name, boss)?
     }
     let n: i64 = 1
-    let page = db.query() { SELECT name FROM emps ORDER BY id LIMIT $n OFFSET $n }?
+    let page = db.query { SELECT name FROM emps ORDER BY id LIMIT $n OFFSET $n }?
     defer page.deinit()
     for r in page.as_slice() { out.println("page {}", &r.name)? }
-    let rest = db.query() { SELECT id FROM emps ORDER BY id OFFSET 2 }?
+    let rest = db.query { SELECT id FROM emps ORDER BY id OFFSET 2 }?
     defer rest.deinit()
     for r in rest.as_slice() { out.println("rest {}", r.id)? }
-    let quoted = db.query() { SELECT id FROM emps WHERE name = "café's" }?
+    let quoted = db.query { SELECT id FROM emps WHERE name = "café's" }?
     defer quoted.deinit()
     out.println("quoted {}", quoted.len())?
-    let bosses = db.query() { SELECT boss, COUNT(*) AS n FROM emps GROUP BY boss HAVING COUNT(*) > $n }?
+    let bosses = db.query { SELECT boss, COUNT(*) AS n FROM emps GROUP BY boss HAVING COUNT(*) > $n }?
     defer bosses.deinit()
     for r in bosses.as_slice() { out.println("boss {} has {}", r.boss ?? 0, r.n)? }
     // MIN/MAX keep the column's type; `a = b + $x` types `$x` and is checked; a sign after a comparison keeps its left side
-    let top = db.query() { SELECT MAX(level) FROM emps }?
+    let top = db.query { SELECT MAX(level) FROM emps }?
     defer top.deinit()
     for r in top.as_slice() {
         let max_level: i32 = r.max_level ?? 0
         out.println("max {}", max_level)?
     }
     let d: i64 = 2
-    let sum = db.query() { SELECT name FROM emps WHERE level = id + $d AND level > -5 ORDER BY id }?
+    let sum = db.query { SELECT name FROM emps WHERE level = id + $d AND level > -5 ORDER BY id }?
     defer sum.deinit()
     for r in sum.as_slice() { out.println("sum {}", &r.name)? }
     // IN, BETWEEN, NOT LIKE, `_` and suffixes in numbers, case-insensitive names, an alias in ORDER BY
-    let sets = db.query() { SELECT name FROM emps WHERE id IN (1, $d) AND level BETWEEN 1 AND 2_0i32 AND name NOT LIKE "B%" }?
+    let sets = db.query { SELECT name FROM emps WHERE id IN (1, $d) AND level BETWEEN 1 AND 2_0i32 AND name NOT LIKE "B%" }?
     defer sets.deinit()
     for r in sets.as_slice() { out.println("in {}", &r.name)? }
-    let loud = db.query() { SELECT NAME FROM EMPS E WHERE e.Level > 2 }?
+    let loud = db.query { SELECT NAME FROM EMPS E WHERE e.Level > 2 }?
     defer loud.deinit()
     for r in loud.as_slice() { out.println("loud {}", &r.name)? }
-    let last = db.query() { SELECT name AS who FROM emps ORDER BY who DESC LIMIT 1 }?
+    let last = db.query { SELECT name AS who FROM emps ORDER BY who DESC LIMIT 1 }?
     defer last.deinit()
     for r in last.as_slice() { out.println("who {}", &r.who)? }
     // two COUNTs over one column of a self-join get two names
-    let counts = db.query() { SELECT COUNT(a.id), COUNT(b.id) FROM emps a LEFT JOIN emps b ON a.boss = b.id }?
+    let counts = db.query { SELECT COUNT(a.id), COUNT(b.id) FROM emps a LEFT JOIN emps b ON a.boss = b.id }?
     defer counts.deinit()
     for r in counts.as_slice() { out.println("counts {} {}", r.count_id, r.count_b_id)? }
     // a statement text that is not NUL-terminated
@@ -207,7 +207,7 @@ pub fn main(env: Env) !void {
     // a query inside a transaction
     var tx = db.transaction()?
     errdefer tx.rollback()
-    let inside = tx.query() { SELECT COUNT(*) AS n FROM emps }?
+    let inside = tx.query { SELECT COUNT(*) AS n FROM emps }?
     var n: i64 = 0
     for r in inside.as_slice() { n = r.n }
     inside.deinit()
@@ -261,7 +261,7 @@ fn run_in(alloc: Allocator) sql.DbError!usize {
     let _ = db.insert(&Emp { id: 1, name: "Ada" })?
     let _ = db.insert(&Emp { id: 2, name: "Bob" })?
     let _ = db.insert(&Emp { id: 3, name: "Cy" })?
-    let rows = db.query() { SELECT name FROM emps }?
+    let rows = db.query { SELECT name FROM emps }?
     defer rows.deinit()
     Ok(rows.len())
 }
@@ -349,7 +349,10 @@ class QueryErrorTests(unittest.TestCase):
             with self.subTest(query=query):
                 proc = check(query)
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                message, _, help_line = message.partition("\n  help: ")
                 self.assertIn("error[C011]: " + message + "\n", proc.stderr)
+                if help_line:
+                    self.assertIn("= help: " + help_line + "\n", proc.stderr)
                 col = len(QUERY_PREFIX) + query.index(token) + 1
                 self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 

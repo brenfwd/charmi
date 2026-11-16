@@ -17,13 +17,18 @@ fn constant(comptime name: Tokens, comptime value: Ast(.Expr)) Tokens {
 }
 constant({ answer }, { 42 })
 
-// Inspect the tokens and compute something at compile time.
+// Inspect the tokens and compute something at compile time.  An input the macro
+// rejects is an error at the caller's token, with a help line.
 fn count_words(comptime body: Tokens) Tokens {
     var n: i32 = 0
     for t in body {
         match t {
             .Token(tok) => if tok.kind is .Ident { n += 1 },
-            .Group(_) => {},
+            .Group(g) => @compile_error_at(
+                g.span,
+                "`count_words` counts words, not groups",
+                "remove the brackets",
+            ),
         }
     }
     let l = meta.lit(n)  // integers, bools and strings are spliced through `meta.lit`
@@ -41,6 +46,11 @@ const Acc = struct {
 
     pub fn add_all(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
         quote { ($self).add(0 $( +% $args )*) }
+    }
+
+    // `acc.add_words { .. }`: a method macro takes a brace argument without `()`.
+    pub fn add_words(comptime self: Ast(.Expr), comptime body: Tokens) Tokens {
+        quote { ($self).add(count_words() { $body }) }
     }
 }
 
@@ -70,6 +80,8 @@ pub fn main(env: Env) !void {
     var acc = Acc { total: 0 }
     acc.add_all(1, 2, x)
     out.println("acc: {}", acc.total)?
+    acc.add_words { one two three }
+    out.println("words added: {}", acc.total)?
     acc.add_twice(5)
     out.println("twice: {}", acc.total)?
     Ok()
@@ -83,12 +95,18 @@ answer() = 42
 words: 3
 sum: 10
 acc: 10
-twice: 20
+words added: 13
+twice: 23
 ```
 
 - A call expands where it is written: as an expression, statements, items (`constant(..)` above defines a
   function) or a type.
-- A `{..}` argument is passed as code, unevaluated. `count_words() { .. }` passes a trailing block.
+- A `{..}` argument is passed as code, unevaluated. `count_words() { .. }` passes a trailing block; a method macro
+  takes it without `()`: `acc.add_words { .. }` (a `{` on the same line after `x.m`; in an `if` / `while` head it
+  is still the block).
+- `@compile_error_at(span, msg, help)` rejects the input at the caller's token with a help line; from a library,
+  the error shows that token and one note, not the chain of comptime calls.
+- In a type's own methods, its members are `Self.name` (an unqualified one is an error whose fix writes `Self.`).
 - A macro in a type whose first parameter is `comptime self: Ast(.Expr)` is a method macro: `acc.add_all(..)`
   passes the receiver as code (`($self).add(..)` calls a method on it; decisions D-3060).
 - A method macro in an interface (`Adder.add_twice`) works on every type that satisfies it, a `dyn` and a
