@@ -132,6 +132,7 @@ pub fn check_try(
         return opaque_try(ck, bc, v, q_span, span)
     }
     var widen = false
+    var drop_back = false  // `?` on a free hand-back propagates its error alone
     var lift: ?types.Lift = None
     var ok_t: TypeId = 0
     var fail_t: ?TypeId = None
@@ -139,7 +140,13 @@ pub fn check_try(
     if types.is_result(&ck.ts, vt) {
         is_result = true
         ok_t = type_arg(ck, vt, 0)
-        let err_t = type_arg(ck, vt, 1)
+        var err_t = type_arg(ck, vt, 1)
+        if free_handback_head(ck, err_t)? is Some(h) and not returns_error(ck, ret, err_t) {
+            // A hand-back error `(E, T)` whose handed-back parts are free:
+            // `?` drops them and propagates `E` (decisions question-lift).
+            err_t = h
+            drop_back = true
+        }
         let own = rc.own_error_set(ck, bc)
         let own_other = match own {
             Some(o) => o != err_t,
@@ -147,6 +154,10 @@ pub fn check_try(
         }
         if own_other {
             if not macro_util.is_error_enum(&ck.ts, Some(err_t)) {
+                let is_try = source_is(ck, q_span, "try")
+                if handback_error(ck, err_t, vt, q_span, is_try)? {
+                    return expr.err_expr(ck, span)
+                }
                 let mk = vectors.buf_mark(ck)
                 state.say(ck, "`?` cannot propagate the error `")?
                 state.say_ty(ck, err_t)?
@@ -172,7 +183,7 @@ pub fn check_try(
             }
             widen = true
         } else if not core.is_err(ret) and
-            not (types.is_result(&ck.ts, ret) and type_arg(ck, ret, 1) == err_t) and
+            not returns_error(ck, ret, err_t) and
             not lifts_into(ck, ret, Some(err_t), &mut lift) {
             let is_try = source_is(ck, q_span, "try")
             if types.is_result(&ck.ts, ret) and handback_error(ck, err_t, vt, q_span, is_try)? {
@@ -281,6 +292,7 @@ pub fn check_try(
         fail_t,
         fail_k,
         widen,
+        drop_back,
         lift,
         vt,
         ret,
@@ -443,6 +455,40 @@ fn is_ident_byte(c: u8) bool {
     (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
 }
 
+/// The tuple element of a hand-back error `(E, T)` that is the error itself.
+const HANDBACK_ERROR: u32 = 0
+
+/// `ret` is `E!U` with the error type `err_t` itself.
+fn returns_error(ck: &mut Checker, ret: TypeId, err_t: TypeId) bool {
+    types.is_result(&ck.ts, ret) and type_arg(ck, ret, 1) == err_t
+}
+
+/// The first linear part a hand-back error `(E, T..)` gives back, if any.
+fn linear_back(ck: &mut Checker, err_t: TypeId) Abort!?TypeId {
+    let el = match ck.ts.kind(err_t) {
+        Ty.Tuple(el) => el,
+        _ => return Ok(None),
+    }
+    var i: u32 = HANDBACK_ERROR + 1
+    while i < el.len {
+        let t = ck.ts.elem(el, i)
+        if types.is_linear(&mut ck.ts, t)? { return Ok(Some(t)) }
+        i = i + 1
+    }
+    Ok(None)
+}
+
+/// `E` of a hand-back error `(E, T..)` whose handed-back parts are all free:
+/// `?` may drop them (decisions question-lift).  `None` for any other type.
+fn free_handback_head(ck: &mut Checker, err_t: TypeId) Abort!?TypeId {
+    let el = match ck.ts.kind(err_t) {
+        Ty.Tuple(el) => el,
+        _ => return Ok(None),
+    }
+    if el.len < 2 or linear_back(ck, err_t)?.is_some() { return Ok(None) }
+    Ok(Some(ck.ts.elem(el, HANDBACK_ERROR)))
+}
+
 /// L006 for `?` on a hand-back error `(E, T)!R` with a linear part in a
 /// function whose error type differs (D-1650): the error never lifts, and
 /// returning it would drop what it hands back.  True when reported.
@@ -453,21 +499,7 @@ fn handback_error(
     q_span: Span,
     is_try: bool,
 ) Abort!bool {
-    let el = match ck.ts.kind(err_t) {
-        Ty.Tuple(el) => el,
-        _ => return Ok(false),
-    }
-    var i: u32 = 1
-    var back: ?TypeId = None
-    while i < el.len {
-        let t = ck.ts.elem(el, i)
-        if types.is_linear(&mut ck.ts, t)? {
-            back = Some(t)
-            break
-        }
-        i = i + 1
-    }
-    let b = back ?? return Ok(false)
+    let b = linear_back(ck, err_t)? ?? return Ok(false)
     let mk = vectors.buf_mark(ck)
     state.say(ck, if is_try { "`try` would drop the `" } else { "`?` would drop the `" })?
     say_user_ty(ck, b)?
@@ -497,6 +529,7 @@ fn check_try_arms(
     fail_t: ?TypeId,
     fail_k: u32,
     widen: bool,
+    drop_back: bool,
     lift: ?types.Lift,
     vt: TypeId,
     ret: TypeId,
@@ -510,10 +543,17 @@ fn check_try_arms(
     var ret_val: HId = 0
     match fail_t {
         Some(ft) => {
-            let err_local = new_local(ck, bc, "$err", ft, false, q_span)?
-            let eb = mk_pat_bind(ck, q_span, ft, err_local)?
+            // The operand's error: `ft` itself, or a hand-back `(ft, T)`.
+            let whole_t = type_arg(ck, vt, 1)
+            let err_local = new_local(ck, bc, "$err", whole_t, false, q_span)?
+            let eb = mk_pat_bind(ck, q_span, whole_t, err_local)?
             fail_pat = mk_pat_variant(ck, q_span, vt, fail_k, Some(eb))?
-            var err_val = mk_local_ref(ck, ft, q_span, err_local)?
+            var err_val = mk_local_ref(ck, whole_t, q_span, err_local)?
+            if drop_back {
+                // `e.0`: the free handed-back parts are dropped.
+                let field0 = txt(ck, "0")?
+                err_val = methods.mk_field_k(ck, ft, q_span, err_val, HANDBACK_ERROR, field0)?
+            }
             if widen {
                 let own_set = rc.own_error_set(ck, bc)?
                 err_val = rc.widen_error(ck, bc, err_val, own_set)?

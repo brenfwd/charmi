@@ -85,6 +85,9 @@ http: not a number
   returned as is; no `Ok(read(n)?)` (D-2770).
 - `@from(ProtoError, AllocError) Proto(ProtoError)`, where `ProtoError` has `@from(AllocError) OutOfMemory`,
   turns an `AllocError` into `Proto(ProtoError.OutOfMemory)` (D-2773).
+- A hand-back error `(E, T)` gives an argument back with the error (`try_push`, `tx.send`).  When `T` is
+  free, `?` drops it and propagates `E` by the rules above: `tx.send(v)?` in a `!T` function or one whose enum
+  marks `@from(SendError)`.  A linear `T` must be taken back with `match` (`L006`).
 - Unmarked variants are converted by hand. `.map_err(ConnError.Proto)` works because a payload variant is a
   function from its payload to the enum.
 - In `!T`, each `error.Name` adds a variant. The set is named `port.Error`, and `match` on it is checked for

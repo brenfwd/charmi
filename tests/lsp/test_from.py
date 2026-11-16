@@ -1,7 +1,8 @@
 """The language server and phase 11f's `@from` (decisions D-1650): a program whose error enum lifts two error types
 reports no error; hover on a `?` whose error is lifted names the source and the variant ("lifts `IoError` into
 `ConnError.Io`"); hover on a `?` over an option whose `None` lifts (11g, D-1660) says "`None` becomes
-`ConnError.Closed`"; hover on a `?` without a lift explains the operator only; hover on `@from` explains the attribute;
+`ConnError.Closed`"; hover on a `?` over a free hand-back `(IoError, u32)` says it drops the handed-back value
+(decisions question-lift); hover on a `?` without a lift explains the operator only; hover on `@from` explains the attribute;
 completion after `@` in an enum body offers `from`."""
 
 from __future__ import annotations
@@ -29,13 +30,19 @@ fn grow(n: u32) AllocError!u32 { Ok(n) }
 
 fn same(n: u32) ConnError!u32 { Ok(n) }
 
+fn give(n: u32) (IoError, u32)!u32 {
+    if n == 0 { return Err((IoError.Closed, n)) }
+    Ok(n)
+}
+
 fn narrow(n: u64) ConnError!u32 { Ok(u32.try_from(n)?) }
 
 fn step(n: u32) ConnError!u32 {
     let a = read(n)?
     let b = grow(a)?
     let c = same(b)?
-    Ok(c)
+    let d = give(c)?
+    Ok(d)
 }
 
 pub fn main() void {
@@ -77,6 +84,12 @@ class FromFeatureTest(unittest.TestCase):
         self.assertIn("lifts `IoError` into `ConnError.Io`", h)
         h = self.hover("grow(a)?", len("grow(a)"))
         self.assertIn("lifts `AllocError` into `ConnError.OutOfMemory`", h)
+
+    def test_hover_on_a_free_hand_back_try(self):
+        # A free hand-back `(IoError, u32)` propagates `IoError` alone (decisions question-lift).
+        h = self.hover("give(c)?", len("give(c)"))
+        self.assertIn("drops the value the error hands back and propagates `IoError`", h)
+        self.assertIn("lifts `IoError` into `ConnError.Io`", h)
 
     def test_hover_on_an_option_try(self):
         h = self.hover("try_from(n)?", len("try_from(n)"))
