@@ -292,6 +292,136 @@ pub fn manual_clock() Clock { Clock { manual: true, ns: 0 } }
 /// Consumes a clock made by `manual_clock`.
 pub fn retire_manual_clock(c: Clock) void { retire_clock(c) }
 
+// -- retrying and rate limits (ergo-scan-3a) --------------------------------------
+
+/// The delays between retries of a failing call: exponential backoff with
+/// full jitter, the n-th delay uniform in `[0, min(max, base * 2^n))`, so
+/// many clients that failed together do not retry together.  At most
+/// `attempts` delays, then `next` is None: give up and return the error.
+/// A plain value; the jitter comes from `seed` (`env.random().next_u64()`,
+/// or a constant in a test, which makes the delays repeatable).
+///
+///     var backoff = Backoff.init(Duration.from_millis(100), Duration.from_secs(5), 5, seed)
+///     let reply = loop {
+///         match fetch() {
+///             Ok(r) => break r,
+///             Err(e) => env.clock().sleep(backoff.next() ?? return Err(e)),
+///         }
+///     }
+pub const Backoff = struct {
+    base: Duration,
+    max: Duration,
+    attempts: u32,
+    tried: u32,
+    state: u64,
+
+    /// Delays from `base`, doubling, capped at `max`, `attempts` of them.
+    pub fn init(base: Duration, max: Duration, attempts: u32, seed: u64) Backoff {
+        Backoff { base: base, max: max, attempts: attempts, tried: 0, state: seed }
+    }
+
+    /// 100 ms doubling up to 10 s, 6 retries: a client's usual policy.
+    pub fn default(seed: u64) Backoff {
+        Backoff.init(Duration.from_millis(100), Duration.from_secs(10), 6, seed)
+    }
+
+    /// The delay before the next retry, or None once `attempts` were given.
+    pub fn next(self: &mut Self) ?Duration {
+        if self.tried >= self.attempts { return None }
+        let ceiling = self.ceiling(self.tried).as_nanos()
+        self.tried +%= 1
+        if ceiling == 0 { return Some(Duration.ZERO) }
+        let r = splitmix(&mut self.state) as u128
+        Some(Duration.from_nanos((r % ceiling).truncate(u64)))
+    }
+
+    /// The upper bound of the `n`-th delay: `min(max, base * 2^n)`.
+    pub fn ceiling(self: &Self, n: u32) Duration {
+        let doubled = self.base.checked_mul(1u32 << n.min(31)) ?? self.max
+        if doubled.lt(&self.max) { doubled } else { self.max }
+    }
+
+    /// The retries given so far.
+    pub fn tried(self: &Self) u32 { self.tried }
+
+    /// Starts over, after a success.
+    pub fn reset(self: &mut Self) void { self.tried = 0 }
+}
+
+// splitmix64: the next of a well-mixed sequence from `state`.
+fn splitmix(state: &mut u64) u64 {
+    *state = *state +% 0x9e3779b97f4a7c15
+    var z = *state
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+/// A token bucket: up to `burst` calls at once, then `per_second` on
+/// average.  Read on a `Clock`, so a test drives it with `manual_clock()`.
+/// A plain value: one per client (in a `Map`) or under a `Mutex` to share.
+///
+///     var limit = TokenBucket.init(env.clock(), 10, 20)  // 10/s, bursts of 20
+///     if not limit.try_take(env.clock()) { return reply_429() }
+pub const TokenBucket = struct {
+    burst: u64,
+    per_token_ns: u64,
+    tokens: u64,
+    last_ns: u64,
+
+    /// Full: `burst` tokens now, one more each `1 / per_second` s (at least
+    /// one per second and a burst of one).
+    pub fn init(clock: &Clock, per_second: u64, burst: u64) TokenBucket {
+        TokenBucket {
+            burst: burst.max(1),
+            per_token_ns: NANOS_PER_SEC / per_second.max(1),
+            tokens: burst.max(1),
+            last_ns: clock.now().ns,
+        }
+    }
+
+    /// Takes one token if there is one.
+    pub fn try_take(self: &mut Self, clock: &Clock) bool { self.try_take_n(clock, 1) }
+
+    /// Takes `n` tokens if there are that many (none otherwise).
+    pub fn try_take_n(self: &mut Self, clock: &Clock, n: u64) bool {
+        self.refill(clock)
+        if self.tokens < n { return false }
+        self.tokens -%= n
+        true
+    }
+
+    /// How long until one token is there (zero if one is).
+    pub fn wait_time(self: &mut Self, clock: &Clock) Duration {
+        self.refill(clock)
+        if self.tokens > 0 { return Duration.ZERO }
+        let since = clock.now().ns.saturating_sub(self.last_ns)
+        Duration.from_nanos(self.per_token_ns.saturating_sub(since))
+    }
+
+    /// The tokens there now.
+    pub fn available(self: &mut Self, clock: &Clock) u64 {
+        self.refill(clock)
+        self.tokens
+    }
+
+    // Adds the whole tokens earned since `last_ns`, keeping the remainder.
+    fn refill(self: &mut Self, clock: &Clock) void {
+        let now = clock.now().ns
+        let since = now.saturating_sub(self.last_ns)
+        let per = self.per_token_ns.max(1)
+        let fresh = since / per
+        if fresh == 0 { return }
+        if self.tokens.saturating_add(fresh) >= self.burst {
+            self.tokens = self.burst
+            self.last_ns = now
+        } else {
+            self.tokens +%= fresh
+            self.last_ns = self.last_ns.saturating_add(fresh.saturating_mul(per))
+        }
+    }
+}
+
 // -- tests ----------------------------------------------------------------------
 
 test "Duration constructors and accessors" {
@@ -360,4 +490,57 @@ test "a manual clock moves only when told" {
 
 test "nanos_of clamps out-of-range fields" {
     testing.expect(nanos_of(5) == 5 and nanos_of(0 - 1) == 0 and nanos_of(1000000000) == 0)?
+}
+
+test "Backoff: jittered delays under a doubling ceiling, then None" {
+    var b = Backoff.init(Duration.from_millis(100), Duration.from_millis(500), 5, 42)
+    var n: u32 = 0
+    while b.next() is Some(d) {
+        testing.expect(d.lt(&b.ceiling(n)))?
+        n +%= 1
+    }
+    testing.expect(n == 5 and b.tried() == 5)?
+    testing.expect(b.ceiling(0).eq(&Duration.from_millis(100)))?
+    testing.expect(b.ceiling(2).eq(&Duration.from_millis(400)))?
+    testing.expect(b.ceiling(3).eq(&Duration.from_millis(500)))?
+    testing.expect(b.ceiling(200).eq(&Duration.from_millis(500)))?
+    b.reset()
+    testing.expect(b.next().is_some())?
+    // The same seed gives the same delays.
+    var x = Backoff.default(7)
+    var y = Backoff.default(7)
+    testing.expect(same(x.next(), y.next()) and same(x.next(), y.next()))?
+    // A zero base retries at once.
+    var z = Backoff.init(Duration.ZERO, Duration.ZERO, 1, 1)
+    testing.expect(same(z.next(), Some(Duration.ZERO)) and z.next().is_none())?
+}
+
+fn same(a: ?Duration, b: ?Duration) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.eq(&y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+test "TokenBucket: a burst, then the refill rate" {
+    let clock = manual_clock()
+    defer retire_manual_clock(clock)
+    var b = TokenBucket.init(&clock, 10, 3)
+    var ok: u32 = 0
+    var i: u32 = 0
+    while i < 10 {
+        if b.try_take(&clock) { ok +%= 1 }
+        i +%= 1
+    }
+    testing.expect(ok == 3)?
+    testing.expect(b.wait_time(&clock).eq(&Duration.from_millis(100)))?
+    clock.advance(Duration.from_millis(250))  // two tokens and half of one
+    testing.expect(b.available(&clock) == 2)?
+    testing.expect(b.try_take_n(&clock, 2) and not b.try_take(&clock))?
+    testing.expect(b.wait_time(&clock).eq(&Duration.from_millis(50)))?
+    clock.advance(Duration.from_millis(50))  // the half kept from before
+    testing.expect(b.try_take(&clock))?
+    clock.advance(Duration.from_secs(60))  // never past the burst
+    testing.expect(b.available(&clock) == 3)?
 }
