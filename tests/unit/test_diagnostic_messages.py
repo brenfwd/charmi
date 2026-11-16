@@ -656,6 +656,18 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("fn takes(x: []u8) usize { x.len }\nfn f() void {\n    let a = takes({ x\"zz\" })\n}\n", "S011")
         self.assertIn("hex digits are `0-9 a-f A-F`", d.help)
 
+    def test_t002_comptime_help_written_and_extra(self):
+        # ergo-sweep (D-3362 nits): a call that wrote every comptime parameter gets no all-or-none rule, and a call
+        # with too many arguments says which have no parameter
+        pre = "import std.mem\nfn f(c: []u8) bool {\n    "
+        d = self.diag(pre + "mem.eql(u8, c)\n}\n", "T002")
+        self.assertEqual(d.help, "arguments are matched to parameters in order, comptime parameters first: "
+                                 "`T` = argument 1, `a` = argument 2; no argument for `b`")
+        d = self.diag(pre + "mem.eql(u8, c, c, c)\n}\n", "T002")
+        self.assertTrue(d.help.endswith("`b` = argument 3; argument 4 has no parameter: remove it"), d.help)
+        d = self.diag(pre + "mem.eql(c, c, c, c, c)\n}\n", "T002")
+        self.assertTrue(d.help.endswith("`b` = argument 2; arguments 3 to 5 have no parameter: remove them"), d.help)
+
     def test_t002_argument_count_help(self):
         d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1)\n}\n", "T002")
         self.assertIn("remove the last argument", d.help)
