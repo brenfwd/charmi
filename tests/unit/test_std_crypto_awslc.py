@@ -35,6 +35,9 @@ FILES = [
     "std/crypto/tls/stream.charmi",
     "std/crypto/tls/conn.charmi",
     "std/pipe/tls.charmi",
+    "std/crypto/ec_core.charmi",
+    "std/crypto/sign/ecdsa.charmi",
+    "std/crypto/kx/ecdh.charmi",
 ]
 
 
