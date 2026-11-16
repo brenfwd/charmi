@@ -1,10 +1,9 @@
 """std.awslc (decision awslc-vendor): the vendored aws-lc, built by tools/awslc_build.py.
 
 * Always run: the pin (version, sha256, URL), the recipe hash and the entry name.
-* With an aws-lc entry (``$CHARMI_AWSLC_ENTRY``, else the newest ``build/awslc/awslc-*-x86_64-*``
-  with COMPLETE; skipped without one, ``./x run -- uv run python tools/awslc_build.py`` makes it)
-  and an LLVM-libc entry: the package tests/awslc (known-answer tests of the raw bindings) is
-  built ``--static`` against it and run, and its test binary has no DT_NEEDED entry, so no
+* The package tests/awslc (known-answer tests of the raw bindings) is built ``--static`` with no
+  other flag (charmc links the aws-lc entry of the LLVM-libc cache; a missing one fails with the
+  ``tools/awslc_build.py`` command) and run, and its test binary has no DT_NEEDED entry, so no
   dynamic libcrypto or libssl.
 * std/awslc.charmi is current: tools/gen_std_awslc.sh into a temporary file equals it
   (``CHARMI_AWSLC_REGEN=1``, with the source tree of the build cache).
@@ -12,7 +11,6 @@
 
 from __future__ import annotations
 
-import glob
 import os
 import subprocess
 import sys
@@ -26,18 +24,9 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
 
 import awslc_build  # noqa: E402
 import deps  # noqa: E402
-import staticlink  # noqa: E402
 from tests import compiler  # noqa: E402
 
 TIMEOUT = 900
-
-
-def x86_entry() -> str:
-    env = os.environ.get("CHARMI_AWSLC_ENTRY", "")
-    if env:
-        return env
-    found = sorted(glob.glob(os.path.join(awslc_build.cache_root(), "awslc-*-x86_64-*", "COMPLETE")), key=os.path.getmtime)
-    return os.path.dirname(found[-1]) if found else ""
 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -81,18 +70,10 @@ class PinTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only")
 class SmokeTests(unittest.TestCase):
-    def setUp(self):
-        self.entry = x86_entry()
-        if not self.entry:
-            self.skipTest("no aws-lc entry: ./x run -- uv run python tools/awslc_build.py --arch x86_64")
-        self.libc, why = staticlink.find_libc("x86_64", None)
-        if not self.libc:
-            self.skipTest("no LLVM-libc: " + why)
-
     def test_known_answers_and_no_dynamic_libcrypto(self):
         with tempfile.TemporaryDirectory(prefix="charmi-awslc-") as tmp:
             exe = os.path.join(tmp, "smoke")
-            args = ["--static", "--openssl", self.entry, "--llvm-libc", self.libc]
+            args = ["--static"]  # charmc finds the aws-lc and LLVM-libc entries itself
             pkg = os.path.join(ROOT, "tests", "awslc")
             built = run(compiler.command() + ["build"] + args + ["-o", exe], cwd=pkg)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)

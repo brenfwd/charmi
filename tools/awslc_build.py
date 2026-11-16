@@ -15,16 +15,16 @@ and Perl 5 when present (aws-lc then generates its assembler; without Perl the
 build uses ``DISABLE_PERL=ON`` and aws-lc's pregenerated assembly; Go is never
 used: ``DISABLE_GO=ON``).
 
-The source is cached by tools/deps.py; the build cache is ``<repo>/build/awslc``
-(``$CHARMI_AWSLC_CACHE``, ``--cache``), one entry per architecture and recipe::
+The source is cached by tools/deps.py; the entries go where the LLVM-libc entries are
+(``staticlink.cache_root()``; ``--cache`` names another), one per architecture (``host``:
+``--host``, the system compiler and C library) and recipe::
 
     awslc-<version>-<arch>-<recipe hash>/
         lib/libcrypto.a  lib/libssl.a  include/openssl/  LICENSE  UNDEFINED  VERSION  COMPLETE
 
-An entry has exactly the layout of an OpenSSL entry (tools/openssl_build.py), so
-``--openssl DIR`` / ``[build] openssl`` / ``$CHARMI_OPENSSL`` name it and a
-program's `@link("crypto")` / `@link("ssl")` links it statically.  It is never
-put in the shared LLVM-libc cache, where the OpenSSL lane would pick it by date.
+An entry has exactly the layout of an OpenSSL entry (tools/openssl_build.py); charmc
+links it for a program's `@link("crypto")` / `@link("ssl")` with no flag, statically
+(docs/internals.md "Vendored dependencies").
 libssl is NOT built: aws-lc's ssl/ is C++ and LLVM-libc has no libc++ (a follow-up slice), so
 ``lib/libssl.a`` is an empty placeholder.  The recipe hash includes the LLVM-libc entry's recipe hash.  The undefined-symbol
 audit of openssl_build runs: every symbol the archives need must come from the libc
