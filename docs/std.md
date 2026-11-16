@@ -323,11 +323,11 @@ too (`String.init(alloc)`; `String.new` is the old name, D-1774).
 * **`Map.get(&k) ?&V` lends; `StaticMap.get(k) ?V` copies**: a `StaticMap` holds comptime data, nothing to borrow.
 * **Verbs:** `push` adds at an end (`List`, `PriorityQueue`, `Arena`, `Deque.push_back`/`push_front`), `insert`
   places by index or key (`List.insert(i, x)`, `Map.insert(k, v)` returns the displaced value, `Slab.insert(x)` the
-  new key).  The verbs follow what happens, so they stay (decision: keep; D-3352 item 6, D-3353): a rename would
+  new key).  The verbs follow what happens, so they stay (decision: keep; D-3352 item 6, D-3361): a rename would
   break every caller for little gain.
 * **Sorted lists:** `dedup` (also `dedup_by`, `dedup_by_key`) drops each element equal to its predecessor, disposing
   it; `binary_search` (also `_by`, `_by_key`) answers `Found(i)` or `Insert(i)`, the index that keeps the list
-  sorted, so a sorted insert is one `match` (D-3353).  `collections.search_sorted(T, slice, &x)` is the same on any
+  sorted, so a sorted insert is one `match` (D-3361).  `collections.search_sorted(T, slice, &x)` is the same on any
   sorted slice.
 
 ```charmi
