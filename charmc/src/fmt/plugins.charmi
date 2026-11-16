@@ -30,6 +30,7 @@ import inputs
 import inputs.ReadResult
 import lexer.TokenArena
 import lexer.TriviaSink
+import parser
 import project
 import std.collections.List
 import std.heap
@@ -115,6 +116,12 @@ pub const Set = linear struct {
     code_plugins: u32,
     /// Their program, once `start` started it.
     host: runner.Host,
+    /// The program crashed or did not answer (then it is stopped), and the
+    /// files after that whose matches of rules with code went unasked: their
+    /// number and the first one's path (`skipped_note`).
+    code_failed: bool,
+    skipped_files: u32,
+    first_skipped: List(u8),
 
     pub fn init(alloc: mem.Allocator) Set {
         Set {
@@ -128,6 +135,9 @@ pub const Set = linear struct {
             code_greeting: List(u8).init(alloc),
             code_plugins: 0,
             host: runner.Host.none(),
+            code_failed: false,
+            skipped_files: 0,
+            first_skipped: List(u8).init(alloc),
         }
     }
 
@@ -143,6 +153,9 @@ pub const Set = linear struct {
             code_greeting,
             code_plugins: _,
             host,
+            code_failed: _,
+            skipped_files: _,
+            first_skipped,
         } = self
         rules.deinit()
         matchers.deinit()
@@ -152,6 +165,40 @@ pub const Set = linear struct {
         code_parts.deinit()
         code_greeting.deinit()
         host.deinit()
+        first_skipped.deinit()
+    }
+
+    // Counts `path` among the files whose matches of rules with code went unasked.
+    fn note_skipped(self: &mut Self, path: []u8) Abort!void {
+        if self.skipped_files == 0 { add(&mut self.first_skipped, path)? }
+        self.skipped_files = self.skipped_files +% 1
+        Ok()
+    }
+
+    /// After a run whose plugins' program failed: one note naming the rules
+    /// with code and the later files their matches were skipped in (none
+    /// when no match was skipped).  The failure itself set the exit status.
+    pub fn skipped_note(self: &Self, out: &mut List(u8)) Abort!void {
+        if self.skipped_files == 0 { return Ok() }
+        add(out, "note: the rules with code (")?
+        var listed = false
+        for r in self.rules.iter() {
+            if asks(r) == 0 { continue }
+            if listed { add(out, ", ")? }
+            add(out, "`")?
+            add(out, self.text(r.name))?
+            add(out, "`")?
+            listed = true
+        }
+        add(out, ") were skipped in ")?
+        add_u32(out, self.skipped_files)?
+        add(out, if self.skipped_files == 1 { " later file, `" } else { " later files, from `" })?
+        add(out, self.first_skipped.as_slice())?
+        add(
+            out,
+            "`, after the plugin's code failed\n  help: fix the failure reported above and run again\n",
+        )?
+        Ok()
     }
 
     /// Adds matcher `m` with `ops` as its operands; its index.
@@ -1310,10 +1357,7 @@ pub fn load_file(
     var t = parse(alloc, path, src.as_slice())?
     defer t.deinit()
     if t.module.is_none() {
-        t.ds.render(false, err)?
-        add(err, "error: fmt plugin `")?
-        add(err, path)?
-        add(err, "` has syntax errors\n")?
+        syntax_errors(&mut t, path, err)?
         return Ok(false)
     }
     var imps = List(u8).init(alloc)
@@ -1366,6 +1410,18 @@ pub fn load_file(
         },
         None => return Err(Abort.Internal),
     }
+    // A `Rule { .. }` with a syntax error inside parses as a macro call, its errors kept for the macro: report them.
+    var broken = false
+    for e in elems {
+        if struct_errors(&t.a, e) is Some(errs) {
+            parser.report_saved(&t.a, &mut t.ds, errs)?
+            broken = true
+        }
+    }
+    if broken {
+        syntax_errors(&mut t, path, err)?
+        return Ok(false)
+    }
     var ok = true
     let first = set.rules.len()
     var k: u32 = 0
@@ -1375,6 +1431,28 @@ pub fn load_file(
     }
     if ok { add_code_plugin(env, set, first, path, src.as_slice(), imps.as_slice())? }
     Ok(ok)
+}
+
+// The syntax errors of plugin `path` (in `t.ds`) and the line that ends them, into `err`.
+fn syntax_errors(t: &mut Tree, path: []u8, err: &mut List(u8)) Abort!void {
+    t.ds.render(false, err)?
+    add(err, "error: fmt plugin `")?
+    add(err, path)?
+    add(err, "` has syntax errors\n")?
+    Ok()
+}
+
+// The syntax errors the parser kept for `P { .. }` at `id` when it could not read it as a struct literal and took it
+// as a macro call with a group (`RawGroup.struct_errors`, D-181).
+fn struct_errors(a: &Ast, id: NodeId) ?ast.Range {
+    let n = a.get(id) ?? return None
+    let Kind.Call(c) = n.kind else { return None }
+    if not c.trailing_group or c.args.len == 0 { return None }
+    let last = *(a.list(c.args).get((c.args.len -% 1) as usize) ?? return None)
+    match (a.get(last) ?? return None).kind {
+        Kind.RawGroup(g) => if g.struct_errors.len > 0 { Some(g.struct_errors) } else { None },
+        _ => None,
+    }
 }
 
 // When the rules from `first` on (one plugin's, all of them) have `where` or
@@ -1515,7 +1593,13 @@ fn code_value(a: &Ast, v: NodeId) ?bool {
 /// `where` and `fix` code, when a rule has some; false after messages in
 /// `err`.  Called once the plugins are loaded.
 pub fn start(env: &Env, set: &mut Set, err: &mut List(u8)) Abort!bool {
-    if set.code_plugins == 0 or set.host.running() { return Ok(true) }
+    if set.host.running() { return Ok(true) }
+    // Not built when `[fmt.rules]` turned every rule with code off (`allow`).
+    var needed = false
+    for r in set.rules.iter() {
+        if asks(r) != 0 { needed = true }
+    }
+    if not needed { return Ok(true) }
     var greeting = List(u8).init(set.texts.alloc)
     defer greeting.deinit()
     runner.put_u32(&mut greeting, syntax.WIRE_MAGIC)?
@@ -3101,8 +3185,32 @@ const Sent = struct {
 
 fn u32_of(n: usize) Abort!u32 { Ok(u32.try_from(n) ?? return Err(Abort.Internal)) }
 
-// The request about finding `f` of rule `r` (std.syntax "the wire"): what to run, the file, the match's code and its
-// tree in source order, each node with its kids right after it.
+// What the plugins' program is asked about a match of `r`: its `where`, and its `fix` when it rewrites (`WIRE_WHERE`,
+// `WIRE_FIX`); 0 when nothing (no code, or `allow`ed: an `allow`ed rule matches nothing).
+fn asks(r: &Rule) u8 {
+    if r.level == Level.Allow { return 0 }
+    let fix = if r.level == Level.Rewrite { syntax.WIRE_FIX } else { 0 }
+    r.code & (syntax.WIRE_WHERE | fix)
+}
+
+// The node the tree sent about the match `id` starts at: the outermost function around it, else its top-level item
+// (`Node.parent` reaches up to it).
+fn sent_top(t: &Tree, id: NodeId) NodeId {
+    var cur = id
+    var outer_fn: ?NodeId = None
+    while parent(t, cur) is Some(up) {
+        // `up` is the module, which holds the top-level items.
+        if parent(t, up).is_none() { break }
+        cur = up
+        if t.a.get(cur) is Some(n) {
+            if n.kind is Kind.FnDecl(_) { outer_fn = Some(cur) }
+        }
+    }
+    outer_fn ?? cur
+}
+
+// The request about finding `f` of rule `r` (std.syntax "the wire"): what to run, the file, the code around the match
+// (`sent_top`) and its tree in source order, each node with its kids right after it and its parent.
 fn request(
     t: &Tree,
     imps: []u8,
@@ -3122,14 +3230,18 @@ fn request(
     defer stack.deinit()
     var kids = List(u32).init(out.alloc)
     defer kids.deinit()
-    stack.push((f.node.i as u32, NO_NODE))?
-    while stack.pop() is Some(top) {
-        let (ni, up) = top
+    let top = sent_top(t, f.node)
+    let around = span_of(&t.a, top)
+    var match_slot: u32 = 0
+    stack.push((top.i as u32, NO_NODE))?
+    while stack.pop() is Some(next) {
+        let (ni, up) = next
         let id = node_at(ni) ?? continue
         kids.clear()
         let ns = names.len()
         let (kind, first) = wire_node(t, imps, text, pairs, id, &mut names, &mut kids)?
         let slot = u32_of(order.len())?
+        if ni == f.node.i as u32 { match_slot = slot }
         order.push(Sent {
             node: ni,
             kind: kind,
@@ -3159,17 +3271,19 @@ fn request(
     runner.put_u32(out, r.index)?
     out.push(ask)?
     runner.put_bytes(out, path)?
-    runner.put_bytes(out, text.slice(f.start as usize, f.end as usize) ?? "")?
+    runner.put_bytes(out, text.slice(around.start as usize, around.end as usize) ?? "")?
     runner.put_bytes(out, names.as_slice())?
+    runner.put_u32(out, match_slot)?
     runner.put_u32(out, u32_of(order.len())?)?
     for s in order.iter() {
         let sp = span_of(&t.a, node_at(s.node) ?? continue)
-        let start = sp.start.max(f.start).min(f.end)
-        let end = sp.end.max(start).min(f.end)
+        let start = sp.start.max(around.start).min(around.end)
+        let end = sp.end.max(start).min(around.end)
         out.push(syntax.wire_kind(s.kind))?
+        // `NO_NODE` is std.syntax's "no parent" too.
         for v in &[
-            start -% f.start,
-            end -% f.start,
+            start -% around.start,
+            end -% around.start,
             s.name_start,
             s.name_len,
             t.line(start),
@@ -3177,6 +3291,7 @@ fn request(
             s.kids,
             s.first_arg,
             s.size,
+            s.up,
         ] {
             runner.put_u32(out, v)?
         }
@@ -3207,6 +3322,8 @@ fn ask_code(
     var why = List(u8).init(fixes.alloc)
     defer why.deinit()
     var failed = false
+    // This file is among the skipped ones (`Set.note_skipped`), or failed itself.
+    var counted = false
     var i: usize = 0
     while i < found.len {
         let fi = i
@@ -3226,11 +3343,14 @@ fn ask_code(
             }
         }
         let r = *(set.rules.get(f.rule as usize) ?? continue)
-        let fix = if r.level == Level.Rewrite { syntax.WIRE_FIX } else { 0 }
-        let ask = r.code & (syntax.WIRE_WHERE | fix)
+        let ask = asks(&r)
         if ask == 0 { continue }
         if not set.host.running() {
             if found.get_mut(fi) is Some(m) { m.dropped = true }
+            if set.code_failed and not counted {
+                set.note_skipped(path)?
+                counted = true
+            }
             continue
         }
         if not paired {
@@ -3257,6 +3377,8 @@ fn ask_code(
         if asked != runner.Asked.Answered {
             m.dropped = true
             failed = true
+            set.code_failed = true
+            counted = true
             let out = notes.open()
             position(out, t, path, f.at)?
             add(out, ": error[")?

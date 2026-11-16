@@ -91,8 +91,10 @@ inside its block, so `let x = x.unwrap()` and a block's own `x` do not confuse i
 When a matcher cannot say it, a rule adds code: `where` keeps only the matches it returns true for, and a
 `.Rewrite` rule's `fix` writes the replacement instead of a `rewrite` template.  Both take the match as a
 `std.syntax.Node`: its `kind`, its `text` as written, its `name` (a call's function, a method's or field's name), its
-`line` and `col`, and `arg(k)`, `arg_count()`, `recv()`, `kid(k)`, `kid_count()` and `any(f)` (`f` holds for it or
-for a node inside it).  A node that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
+`line` and `col`, and `arg(k)`, `arg_count()`, `recv()`, `kid(k)`, `kid_count()`, `any(f)` (`f` holds for it or
+for a node inside it) and `parent()`.  charmc sends the function the match is in, so `parent()` goes up to that
+function (or to the match's top-level item outside functions) and is `.Absent` above it; `kid` goes down.  A node
+that is not there (`arg(5)` of a call with two) is `.Absent`, with an empty `text`.
 
 ```
 // tools/fmt/rules.charmi
@@ -101,8 +103,15 @@ import std.syntax.Rule
 
 fn zero_size(n: &Node) bool { n.arg(0).text == "0" }
 
+fn in_loop(n: &Node) bool {
+    var p = n.parent()
+    while p.kind != .Absent and p.kind != .For { p = p.parent() }
+    p.kind == .For
+}
+
 pub const rules = [
     Rule { name: "reserve-zero", on: .Method("reserve"), where: zero_size, action: .Lint, message: "reserves nothing" },
+    Rule { name: "push-in-loop", on: .Method("push"), where: in_loop, action: .Lint, message: "reserve before the loop" },
     Rule {
         name: "size-is-len",
         on: .Method("size"),
@@ -120,14 +129,17 @@ pub const rules = [
 The matchers still choose the candidates; the code runs only on their matches.  `where` and `fix` are a function
 of the plugin (with `fn (n: &Node) bool` / `fn (n: &Node, out: &mut Text) void`) or a closure; the rest of the rule
 stays constant data.  A plugin with code is built into a program (`charmc build`, cached under
-`~/.cache/charmi/fmt-plugin/` by the plugin's text, the `.charmi` files next to it (its own modules) and charmc's version, so only
-the first run after a change pays for the build), which charmc starts once per run and asks about each match over a
-pipe.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
+`~/.cache/charmi/fmt-plugin/` by the plugin's text, the `.charmi` files next to it (its own modules), the standard
+library's files and charmc's version, so only the first run after a change pays for the build), which charmc starts
+once per run and asks about each match over a pipe.  When every rule with code is `allow`ed in `[fmt.rules]`, nothing
+is built.  The code may import std and the plugin's own modules (`import helpers` next to the plugin), loop and
 allocate, but it sees only the match: no file system is promised to it.  When the code crashes, or does not answer
 within 10 s (`CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS`, 0 for no limit), the finding is an error naming the rule and
 the match (`charmc fmt` exits 1), the program's own message is printed above it, and the rules with code are
-skipped for the rest of the run, in every file.  A `fix` replaces the match with what it writes, so a `fix` that
-writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin.
+skipped for the rest of the run, in every file; a note at the end names them and the later files they were skipped
+in.  A `fix` replaces the match with what it writes, so a `fix` that
+writes nothing deletes it: leave out the matches it cannot fix with `where`.  A plugin whose code does not compile is reported with the compiler's messages, pointing into the plugin;
+a syntax error inside a rule (a `;` in a closure) is reported where it is.
 
 ### Using plugins
 

@@ -314,6 +314,18 @@ class ManifestTests(Tmp):
         self.assertIn("src/main.charmi:4:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, which no fmt plugin defines\n"
                       "  help: did you mean `unwrap`?\n", r.stderr)
 
+    def test_allowed_code_rules_build_nothing(self) -> None:
+        # Gap 4: with every rule with code `allow`ed, the program is not built (this one would not compile).
+        self.write("pkg/charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n\n'
+                   '[fmt.rules]\nbad = "allow"\n')
+        self.write("pkg/r.charmi", plugin('Rule { name: "bad", on: .Call("f"), where: fn (n) { n.nope }, '
+                                          'action: .Lint, message: "m" }'))
+        self.write("pkg/src/main.charmi", "fn f() void {}\n\nfn main() void {\n    f()\n}\n")
+        cache = os.path.join(self.dir, "cache")
+        r = run(["--check", "src"], os.path.join(self.dir, "pkg"), env_extra={"XDG_CACHE_HOME": cache})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertFalse(os.path.isdir(os.path.join(cache, "charmi", "fmt-plugin")))
+
     def test_without_fmt_nothing_changes(self) -> None:
         pkg = self.package("")
         r = run(["--check", "src"], pkg)
@@ -682,12 +694,67 @@ class CodeTests(Tmp):
         section = doc[doc.index("### Code: `where` and `fix`"):]
         example = section[section.index("```\n") + 4:]
         example = example[:example.index("```\n")]
-        src = "fn g(xs: List(u8)) void {\n    xs.reserve(0)\n    xs.reserve(8)\n    xs.size()\n}\n"
+        src = ("fn g(xs: List(u8)) void {\n    xs.reserve(0)\n    xs.reserve(8)\n    xs.size()\n    xs.push(1)\n"
+               "    for x in xs {\n        if x > 0 { xs.push(x) }\n    }\n}\n")
         r = self.fmt(example, src)
         self.assertEqual(r.returncode, 1)  # the rewrite is pending under --check
         self.assertEqual(r.stderr, "a.charmi:2:8: warning[reserve-zero]: reserves nothing\n"
                                    "a.charmi:4:8: note[size-is-len]: `size()` is `len()`\n  rewrite: xs.len()\n"
+                                   "a.charmi:7:23: warning[push-in-loop]: reserve before the loop\n"
                                    "1 of 1 files would be rewritten\n")
+
+    def test_parent_goes_up_to_the_function(self) -> None:
+        # Gap 5: `parent()` walks from the match up to its function, then `.Absent`.
+        where = ('fn (n) {\n        var last = n.parent()\n        var p = last.parent()\n'
+                 '        while p.kind != .Absent {\n            last = p\n            p = p.parent()\n        }\n'
+                 '        last.kind == .Fn and last.name == "g" and n.arg(0).parent().text == n.text\n    }')
+        r = self.fmt(plugin(f'Rule {{ name: "up", on: .Call("f"), where: {where}, action: .Lint, message: "m" }}'),
+                     self.SRC)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:4:5: warning[up]: m\na.charmi:5:5: warning[up]: m\n"))
+
+    def test_a_std_change_builds_the_program_again(self) -> None:
+        # Gap 1: std is part of the key, so an edited std does not reuse a program built against the old one.
+        std = os.path.join(self.dir, "std")
+        shutil.copytree(os.path.join(ROOT, "std"), std)
+        rule = plugin('Rule { name: "one", on: .Call("f"), where: fn (n) { n.arg_count() == 1 }, action: .Lint, '
+                      'message: "m" }')
+        before = set(self.programs())
+        r = self.fmt(rule, self.SRC, CHARMI_STDLIB=std)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:5:5: warning[one]: m\n"))
+        self.assertEqual(len(set(self.programs()) - before), 1)
+        self.fmt(rule, self.SRC, CHARMI_STDLIB=std)
+        self.assertEqual(len(set(self.programs()) - before), 1, "the same std reuses the program")
+        with open(os.path.join(std, "syntax.charmi"), "a", encoding="utf-8") as f:
+            f.write("\n// edited\n")
+        r = self.fmt(rule, self.SRC, CHARMI_STDLIB=std)
+        self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:5:5: warning[one]: m\n"))
+        self.assertEqual(len(set(self.programs()) - before), 2)
+
+    def test_a_syntax_error_in_a_rule_is_reported_where_it_is(self) -> None:
+        # Gap 2: a `;` inside a closure is the parser's error at its position, not a shape mistake.
+        r = self.fmt(plugin('Rule { name: "two", on: .Call("f"), where: fn (n) { let k = 2; n.arg_count() == k }, '
+                            'action: .Lint, message: "m" }'), self.SRC)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unexpected `;` (Charmi does not use semicolons)", r.stderr)
+        self.assertIn("r.charmi:4:66", r.stderr)
+        self.assertIn("error: fmt plugin `r.charmi` has syntax errors\n", r.stderr)
+        self.assertNotIn("literal", r.stderr)
+
+    def test_rules_skipped_after_a_crash_are_named(self) -> None:
+        # Gap 3: after the crash in a.charmi, b.charmi's matches are skipped with one note; the status stays 1.
+        rules = plugin('Rule { name: "boom", on: .Call("f"), where: fn (n) { process.exit(3) }, action: .Lint, '
+                       'message: "m" }').replace("import std.syntax.Rule\n", "import std.process\nimport std.syntax.Rule\n")
+        self.write("b.charmi", self.SRC)
+        self.write("c.charmi", "fn h() void {}\n")
+        self.write("r.charmi", rules)
+        self.write("a.charmi", self.SRC)
+        r = run(["--rule", "r.charmi", "--check", "a.charmi", "b.charmi", "c.charmi"], self.dir,
+                env_extra={"XDG_CACHE_HOME": self.cache})
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr.endswith(
+            "note: the rules with code (`boom`) were skipped in 1 later file, `b.charmi`, after the plugin's code "
+            "failed\n  help: fix the failure reported above and run again\n"), r.stderr)
+        self.assertEqual(r.stderr.count("error[boom]"), 1)
 
     def test_code_mistakes(self) -> None:
         r = self.fmt(plugin('Rule { name: "a", on: .Call("f"), where: 3, action: .Lint, message: "m" }',
