@@ -282,6 +282,21 @@ pub fn main(env: Env) !void {
 }
 """
 
+# SHA-256 (FIPS 180-4 "abc", split across two updates) and SHA-512 of aws-lc; exit 42 when right.
+AWSLC_HASHES = """import std.crypto.hash
+
+pub fn main() i32 {
+    var h = hash.Sha256.init()
+    h.update("a")
+    h.update("bc")
+    let d = h.finish()
+    let want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    if d.hex() == want and hash.sha512("abc").as_bytes()[0] == 0xdd { return 42 }
+    return 1
+}
+"""
+
+
 def seed_std_program(program, std_dir):
     """PROGRAM for the std at STD_DIR (the seed's commit's): `Fs.read_file` took `(path, alloc)` before
     ergo-std-b's `(alloc, path)`.  Drop this once the seed is refreshed past that change."""
@@ -424,15 +439,35 @@ class BuildTests(unittest.TestCase):
             self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
             self.assertIn("t.charmi:3:20:", out)
 
-    def test_aead_checks_for_wasi(self):
-        # std.crypto.aead (aws-lc's EVP_AEAD) type-checks for WASI; building and running it needs an
-        # aws-lc wasm32-wasi build, which is the lane awslc-m4a's (corpus_one skips such programs too).
+    def test_awslc_hashes_link_and_run(self):
+        # awslc-safe M4a: std.crypto.hash is aws-lc's, linked from the wasm32 entry
+        # (`tools/awslc_build.py --arch wasm32`); charmc's own build cache hashes this way in the seed.
+        need_sdk(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "h.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(AWSLC_HASHES)
+            wasm = os.path.join(tmp, "h.wasm")
+            r = build(src, wasm)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = run_module(wasm, [], tmp)
+            self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+
+    def test_aead_links_and_runs(self):
+        # std.crypto.aead (aws-lc's EVP_AEAD) links from the wasm32 entry like std.crypto.hash.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "c.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(AEAD_CIPHERS)
             r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            if sdk() is None:
+                return  # check-only without the SDK
+            wasm = os.path.join(tmp, "c.wasm")
+            r = build(src, wasm)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = run_module(wasm, [], tmp)
+            self.assertEqual(p.stdout, "sealed and opened: true true\n", p.stdout + p.stderr)
 
     def test_threads_address_taken_is_d005_where_taken(self):
         # A refused function reached only by its address (no call edge) is D005 where the address is taken.
