@@ -1,0 +1,127 @@
+// std.rand: seeded pseudo-random numbers (lane ergo-scan-3c).  `Rng.seeded(seed)` is a value, not a capability:
+// the same seed gives the same stream on every target and every version, which is what a simulation, a fuzzer or
+// a randomized test needs to replay a failure.  For keys, nonces and anything an attacker must not predict, use
+// `env.random()` (std.crypto.random) instead.
+//
+//     var rng = rand.Rng.seeded(42)
+//     let roll = rng.below(6) +% 1          // 1 ..= 6, unbiased
+//     if rng.chance(1, 20) { drop_message() }
+//     let timeout = 150 +% rng.below(150)   // jitter
+//     var child = rng.fork()                 // an independent stream for another actor
+//
+// The generator is xoshiro256** (Blackman and Vigna, 2018) seeded through SplitMix64, the stream std.testing's
+// fuzzer has always used: a printed `CHARMI_FUZZ_SEED` stays valid.
+
+import std.testing
+
+/// One step of SplitMix64: advances `state` and returns the next output.  It spreads any seed (0 included) over
+/// the whole state of `Rng`, and is a fine generator of its own for one stream of seeds.
+pub fn splitmix64(state: &mut u64) u64 {
+    *state = *state +% 0x9E3779B97F4A7C15
+    var z = *state
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// A seeded generator: xoshiro256**.  Plain data: copying it copies the stream.
+pub const Rng = struct {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+
+    /// The generator whose stream is a function of `seed` alone.
+    pub fn seeded(seed: u64) Rng {
+        var x = seed
+        let a = splitmix64(&mut x)
+        let b = splitmix64(&mut x)
+        let c = splitmix64(&mut x)
+        let d = splitmix64(&mut x)
+        Rng { s0: a, s1: b, s2: c, s3: d }
+    }
+
+    /// The next 64 random bits.
+    pub fn next_u64(self: &mut Self) u64 {
+        let result = rotl(self.s1 *% 5, 7) *% 9
+        let t = self.s1 << 17
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ t
+        self.s3 = rotl(self.s3, 45)
+        result
+    }
+
+    /// A number in `[0, n)`, every value equally likely (Lemire's multiply-and-reject); 0 when `n` is 0.
+    pub fn below(self: &mut Self, n: u64) u64 {
+        if n == 0 { return 0 }
+        var m = (self.next_u64() as u128) *% (n as u128)
+        if m.truncate(u64) < n {
+            let threshold = (0 -% n) % n  // 2^64 mod n: the low products that would bias the result
+            while m.truncate(u64) < threshold { m = (self.next_u64() as u128) *% (n as u128) }
+        }
+        (m >> 64).truncate(u64)
+    }
+
+    /// A number in `[lo, hi)`; `lo` when the range is empty.
+    pub fn between(self: &mut Self, lo: u64, hi: u64) u64 {
+        if hi <= lo { return lo }
+        lo +% self.below(hi -% lo)
+    }
+
+    /// True with probability `num / den` (false when `den` is 0).
+    pub fn chance(self: &mut Self, num: u64, den: u64) bool { den != 0 and self.below(den) < num }
+
+    /// A generator whose stream does not overlap this one's next draws in any way a test could notice: for the
+    /// other actors of a simulation, each with its own.
+    pub fn fork(self: &mut Self) Rng { Rng.seeded(self.next_u64()) }
+}
+
+fn rotl(x: u64, comptime k: u32) u64 { (x << k) | (x >> (64 - k)) }
+
+// -- tests ----------------------------------------------------------------------------------------------------
+
+// The reference outputs of xoshiro256** seeded through SplitMix64 for seed 0 (std.testing's pinned stream).
+test "the stream of a seed is pinned" {
+    var r = Rng.seeded(0)
+    testing.expect_eq(u64, 11091344671253066420, r.next_u64())?
+    testing.expect_eq(u64, 13793997310169335082, r.next_u64())?
+    testing.expect_eq(u64, 1900383378846508768, r.next_u64())?
+}
+
+test "below stays below and reaches every value" {
+    var r = Rng.seeded(7)
+    var seen: [6]bool = [false] ** 6
+    for _ in 0..600 {
+        let k = r.below(6)
+        testing.expect(k < 6)?
+        if k < 6 { seen[k as usize] = true }
+    }
+    for s in seen { testing.expect(s)? }
+    testing.expect(r.below(0) == 0 and r.below(1) == 0)?
+    testing.expect(r.between(10, 12) >= 10 and r.between(5, 5) == 5)?
+}
+
+test "below is unbiased where a modulo would not be" {
+    // n = 3 * 2^62: `next % n` gives the low third twice as often as the rest.
+    var r = Rng.seeded(1)
+    let n: u64 = 13835058055282163712
+    let third: u64 = 4611686018427387904
+    var low: u32 = 0
+    for _ in 0..3000 {
+        if r.below(n) < third { low = low +% 1 }
+    }
+    testing.expect(low > 850 and low < 1150)?  // a third of 3000, far from the biased half
+}
+
+test "chance, fork and copies" {
+    var r = Rng.seeded(3)
+    testing.expect(not r.chance(0, 10) and r.chance(10, 10) and not r.chance(1, 0))?
+    var a = r.fork()
+    var b = r.fork()
+    testing.expect(a.next_u64() != b.next_u64())?
+    var copy = r
+    testing.expect(copy.next_u64() == r.next_u64())?  // a copy replays the stream
+}

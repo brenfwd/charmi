@@ -509,6 +509,15 @@ be the target of a copy loop, and `hash.to_hex(32, &digest)` prints a digest.
 They are plain data (no allocator, nothing to close) and evaluate at compile
 time.  SHA-1 and MD5 are for protocol compatibility only.
 
+`import std.rand` gives seeded pseudo-random numbers (lane ergo-scan-3c):
+`var rng = rand.Rng.seeded(42)`, then `rng.below(6)` (unbiased, `[0, 6)`),
+`rng.between(lo, hi)`, `rng.chance(1, 20)`, `rng.next_u64()`, and
+`rng.fork()` for an independent stream per actor.  It is a value, not a
+capability: a seed replays the same stream on every target and version, which
+is what simulations, fuzzers (std.testing's fuzz cases use it) and randomized
+tests need to reproduce a failure.  Secrets come from `env.random()`
+(std.crypto.random), never from a seed.
+
 ## Vectors and SIMD (phase 5.3)
 
 `Vector(N, T)` is built in (no import): `const V = Vector(8, u16)`,
