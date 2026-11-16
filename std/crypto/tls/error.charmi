@@ -4,22 +4,209 @@
 import std.crypto.error.CryptoError
 import std.crypto.error.ErrCode
 import std.crypto.x509.VerifyReason
+import std.io
+import std.str.Format
 import std.io.IoError
 import std.testing
 
-pub const TlsError = enum {
+// A host name is at most 255 bytes (RFC 1035).
+const HOST_NAME_MAX: usize = 255
+
+/// The name a client connected to, kept inline so a failure can say which server it was about.
+pub const Host = struct {
+    pub bytes: [HOST_NAME_MAX]u8,
+    pub len: usize,
+
+    /// A copy of `text` (cut at 255 bytes).
+    pub fn of(text: []u8) Host {
+        var h = Host { bytes: [0u8] ** HOST_NAME_MAX, len: 0 }
+        let t = if text.len > HOST_NAME_MAX { text.slice(0, HOST_NAME_MAX) ?? "" } else { text }
+        if t.len > HOST_NAME_MAX { return h }
+        for i in 0..t.len { h.bytes[i] = t[i] }
+        h.len = t.len
+        h
+    }
+
+    /// The name.
+    pub fn text(self: &Self) []u8 { self.bytes.slice(0, self.len) ?? "" }
+}
+
+/// What went wrong in the handshake, read from aws-lc's error queue.
+pub const HandshakeKind = enum {
+    /// The peer did not answer with TLS (an HTTP reply, or another protocol).
+    NotTls,
+    /// The peer and this side have no TLS version in common.
+    VersionMismatch,
+    /// The peer and this side have no cipher suite in common.
+    NoSharedCipher,
+    /// The peer supports none of the ALPN protocols offered (or none of ours).
+    AlpnMismatch,
+    /// The peer closed the connection before the handshake finished.
+    PeerClosed,
+    /// The peer did not send a certificate this side requires.
+    NoPeerCertificate,
+    /// The peer sent a TLS alert (the number is the alert description of RFC 8446 section 6).
+    PeerAlert(u32),
+    /// Any other aws-lc failure, by its code.
+    Other(ErrCode),
+}
+
+/// A handshake failure and the host it was about.
+pub const HandshakeFailure = @satisfies(Format) struct {
+    pub kind: HandshakeKind,
+    pub host: Host,
+
+    /// `Format`: what happened, which host, and what to do.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        let host = self.host.text()
+        match self.kind {
+            HandshakeKind.NotTls => {
+                w.write_all("`")?
+                w.write_all(host)?
+                w.write_all("` is not speaking TLS (it answered with plain text or another protocol); ")?
+                w.write_all("check the port, or use a plain connection if the service is not encrypted")
+            },
+            HandshakeKind.VersionMismatch => {
+                w.write_all("`")?
+                w.write_all(host)?
+                w.write_all("` and this client share no TLS version; ")?
+                w.write_all("to talk to an old server, allow TLS 1.2 with `min_version(Version.Tls12)` on the config")
+            },
+            HandshakeKind.NoSharedCipher => {
+                w.write_all("`")?
+                w.write_all(host)?
+                w.write_all("` and this client share no cipher suite; the server is configured for ciphers this build does not offer")
+            },
+            HandshakeKind.AlpnMismatch => {
+                w.write_all("`")?
+                w.write_all(host)?
+                w.write_all("` speaks none of the application protocols offered; ")?
+                w.write_all("check the ALPN list on both configs (for example `h2` and `http/1.1`)")
+            },
+            HandshakeKind.PeerClosed => {
+                w.write_all("`")?
+                w.write_all(host)?
+                w.write_all("` closed the connection during the handshake; it may not be a TLS port, or it refused this client")
+            },
+            HandshakeKind.NoPeerCertificate => {
+                w.write_all("`")?
+                w.write_all(host)?
+                w.write_all("` did not present a certificate; a TLS server must send one")
+            },
+            HandshakeKind.PeerAlert(n) => {
+                w.write_all("`")?
+                w.write_all(host)?
+                w.write_all("` ended the handshake with ")?
+                w.write_all(alert_text(n))
+            },
+            HandshakeKind.Other(_) => {
+                w.write_all("the TLS handshake with `")?
+                w.write_all(host)?
+                w.write_all("` failed in aws-lc (see the error code in the value)")
+            },
+        }
+    }
+}
+
+// What a TLS alert number means for the user (RFC 8446 section 6).
+fn alert_text(n: u32) []u8 {
+    if n == 40 { return "a handshake_failure alert: no common protocol, cipher or client certificate" }
+    if n == 42 or n == 44 { return "a bad or unsupported certificate alert: it did not accept the certificate this client sent" }
+    if n == 48 { return "an unknown_ca alert: it does not trust the client certificate's issuer" }
+    if n == 70 { return "a protocol_version alert: it does not accept the TLS version offered" }
+    if n == 112 { return "an unrecognized_name alert: it has no site for this host name" }
+    if n == 120 { return "a no_application_protocol alert: it speaks none of the ALPN protocols offered" }
+    "a TLS alert (see RFC 8446 section 6)"
+}
+
+/// A certificate failure and the host it was about.
+pub const CertFailure = @satisfies(Format) struct {
+    pub reason: VerifyReason,
+    pub host: Host,
+
+    /// `Format`: which host, what was wrong with its certificate, and what to do.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        let host = self.host.text()
+        w.write_all("certificate of `")?
+        w.write_all(host)?
+        w.write_all("` rejected: ")?
+        w.write_all(cert_problem(self.reason))?
+        w.write_all("; ")?
+        w.write_all(cert_advice(self.reason))
+    }
+}
+
+fn cert_problem(r: VerifyReason) []u8 {
+    match r {
+        VerifyReason.Expired => "it has expired",
+        VerifyReason.NotYetValid => "it is not valid yet",
+        VerifyReason.UntrustedRoot => "it is self-signed or issued by a CA that is not trusted",
+        VerifyReason.BadPurpose => "it is not meant for this use",
+        VerifyReason.HostMismatch => "it is issued for a different host name",
+        VerifyReason.BadSignature => "a signature in the chain does not verify",
+        VerifyReason.Revoked => "it was revoked by its issuer",
+        VerifyReason.ChainTooLong => "the chain is longer than its issuers allow",
+        VerifyReason.NotACa => "an issuer in the chain is not allowed to sign certificates",
+        VerifyReason.BadKeyUsage => "its key usage forbids this use",
+        VerifyReason.BadExtension => "it has a malformed or unsupported extension",
+        VerifyReason.NameConstraint => "it violates a name constraint of its issuer",
+        VerifyReason.CrlProblem => "its revocation list is missing, expired or invalid",
+        VerifyReason.BadDate => "a date in it cannot be read",
+        VerifyReason.Rejected => "it was rejected by the trust settings",
+        VerifyReason.WeakCrypto => "it uses a key or digest that is too weak",
+        VerifyReason.Internal => "the verifier failed (out of memory or misuse)",
+        VerifyReason.Other(_) => "aws-lc reported an unnamed verification error",
+    }
+}
+
+fn cert_advice(r: VerifyReason) []u8 {
+    match r {
+        VerifyReason.Expired => "renew the server's certificate, or check this machine's clock",
+        VerifyReason.NotYetValid => "check this machine's clock, or the certificate's start date",
+        VerifyReason.UntrustedRoot => "add the CA to the roots with `Roots.add_pem`, or check the hostname",
+        VerifyReason.BadPurpose => "issue a certificate with the server-authentication usage",
+        VerifyReason.HostMismatch => "connect with a name the certificate lists, or reissue it with this name in its SAN",
+        VerifyReason.BadSignature => "reissue the chain; a certificate was altered or signed by the wrong key",
+        VerifyReason.Revoked => "replace the certificate",
+        VerifyReason.ChainTooLong => "shorten the chain or raise the issuer's path length",
+        VerifyReason.NotACa => "mark the issuer as a CA (basicConstraints CA:TRUE) with the certSign key usage",
+        VerifyReason.BadKeyUsage => "reissue with the digitalSignature key usage",
+        VerifyReason.BadExtension => "reissue without the offending extension",
+        VerifyReason.NameConstraint => "reissue within the issuer's name constraints",
+        VerifyReason.CrlProblem => "provide a current CRL or stop requiring one",
+        VerifyReason.BadDate => "reissue with valid notBefore and notAfter dates",
+        VerifyReason.Rejected => "check the trust settings of the root",
+        VerifyReason.WeakCrypto => "reissue with RSA 2048 bits or more, or ECDSA P-256, and SHA-256 or better",
+        VerifyReason.Internal => "retry; if it repeats, report it",
+        VerifyReason.Other(_) => "see the `X509_V_ERR_*` number in the error value",
+    }
+}
+
+pub const TlsError = @satisfies(Format) enum {
     /// The connection is closed (the peer sent `close_notify`, or we did).
     Closed,
-    /// The handshake failed in aws-lc (an alert, a protocol violation, no shared version or ALPN).
-    Handshake(ErrCode),
+    /// The handshake failed: the peer is not TLS, no shared version, cipher or ALPN, an alert, the peer closed.
+    Handshake(HandshakeFailure),
     /// The peer's certificate chain did not verify (wrong host, untrusted root, expired, ...).
-    CertVerify(VerifyReason),
+    CertVerify(CertFailure),
     /// The `PeerVerifier` hook refused the peer after the chain verified.
     Rejected,
     /// The transport failed (the blocking and `Poller` layers).
     Io(IoError),
     /// aws-lc failed (allocation, a bad key or certificate in the configuration).
     Crypto(CryptoError),
+
+    /// `Format`: the failure in words, with the host and what to do.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        match *self {
+            TlsError.Closed => w.write_all("the connection is closed"),
+            TlsError.Handshake(f) => f.format(w),
+            TlsError.CertVerify(f) => f.format(w),
+            TlsError.Rejected => w.write_all("the peer verifier refused this peer"),
+            TlsError.Io(_) => w.write_all("the network connection failed"),
+            TlsError.Crypto(_) => w.write_all("aws-lc failed (a bad key or certificate in the configuration, or out of memory)"),
+        }
+    }
 }
 
 /// Lifts a `CryptoError` for the `?` operator in code that returns `TlsError`.

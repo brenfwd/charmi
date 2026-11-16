@@ -19,3 +19,6 @@ openssl req -new -key ec.pkcs8.pem -subj "/CN=web.example.org" -out leaf.csr
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:web.example.org,URI:spiffe://example.org/ns/web,IP:127.0.0.1\n' > leaf.ext
 openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key.pem -CAcreateserial -days 36500 -extfile leaf.ext -out leaf.pem 2>/dev/null
 rm -f leaf.csr leaf.ext ca.srl ca.key.pem other.key.pem
+# A self-signed certificate for the test key whose validity ended in January 2020 (TLS expiry errors).
+openssl req -x509 -new -key ec.pkcs8.pem -subj "/CN=web.example.org" -addext "subjectAltName=DNS:web.example.org" \
+  -not_before 20200101000000Z -not_after 20200102000000Z -out expired.pem
