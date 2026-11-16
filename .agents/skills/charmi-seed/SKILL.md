@@ -2,7 +2,7 @@
 name: charmi-seed
 description: >-
   Refresh the Charmi wasm seed (bootstrap/charmc.wasm.gz) and run phase A / phase B for a feature that charmc or std
-  will use: `./x seed-step`, merge rules, chain links. Use when preflight or a gate says stage 1 cannot compile
+  will use: `./x seed-step`, merge rules. Use when preflight or a gate says stage 1 cannot compile
   charmc/ or std/, when a `*-phaseb` branch is waiting on a seed, or when asked to refresh or cut a seed.
 ---
 
@@ -33,12 +33,10 @@ Run it in the background; it builds the compiler more than once. Then:
 - Merge `--no-ff`. **Never squash, never rebase the seed commit away from `A`:** the manifest's commit must stay in
   master's history (stage 0 takes its source with `git archive`).
 - A seed refresh needs the **full** gate (`./x gate full`).
-- If `tools/wasm_seed.py` says the outgoing seed's commit comes after the chain's last link, tag that commit as the
-  next `charmc-seed-N` (after `scripts/seed_check.sh` on it), push the tag, and append it to `bootstrap/chain.txt`
-  in the same commit. Do not cut links for any other reason.
+- The wasm seed is the only seed (D-3353): no chain links, no `charmc-seed-N` tags (the old ones are history).
 
 By hand, and the reasons behind each step: `./x doc bootstrap "Refreshing the seed"`. Decisions: `./x d 1951 1953
-2482`.
+2482 3353`.
 
 ## Pitfalls
 

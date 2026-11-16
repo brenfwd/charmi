@@ -339,7 +339,7 @@ class StatusAndJsonTests(CharmiTest):
         self.assertEqual((r.returncode, r.stdout), (0, os.path.join(self.home, ".cache", "charmi") + "\n"))
 
     def test_path_link_finds_std(self) -> None:
-        # build/bin/charmi is a symlink to HEAD's charmc (scripts/bootstrap_chain.sh): std is found through it.
+        # build/bin/charmi is a symlink to HEAD's charmc (tests/charmc/wasm_build.py): std is found through it.
         bin_dir = os.path.join(self.tmp, "bin")
         os.makedirs(bin_dir)
         os.symlink(os.path.realpath(_compiler.command()[0]), os.path.join(bin_dir, "charmi"))

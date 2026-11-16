@@ -7,8 +7,8 @@ bootstrap/wasm_bootstrap.sh --stop-after head: the checked-in seed's stage 1 (ca
 host's C facts and LLVM: about 10 minutes cold under bootstrap/wasm.c, nothing warm), which builds this tree's charmc
 at -O2.  The result is kept in tests/compiler.wasm_head_dir()/<scripts/chain_hash.py wasm_head_hash>/charmc, shared
 by every checkout on the host (`$CHARMI_WASM_HEAD` moves it), so a tree another checkout already built costs nothing.
-tests/compiler.py runs a hard link of it inside the checkout (build/wasm-bin), so that charmc finds the checkout's std; `$CHARMC` overrides it.  On the chain route (macOS, or
-CHARMI_HEAD_ROUTE=chain) this runs tests/charmc/build.py instead, the Python-rooted audit path.
+tests/compiler.py runs a hard link of it inside the checkout (build/wasm-bin), so that charmc finds the checkout's std;
+`$CHARMC` overrides it.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ def in_charmi_slice() -> bool:
 
 
 def scope() -> list[str]:
-    """Each build's memory-capped scope (CLAUDE.md), as scripts/bootstrap_chain.sh's: $CHARMI_BOOTSTRAP_SCOPE
+    """Each build's memory-capped scope (CLAUDE.md), as scripts/bootstrap.sh's: $CHARMI_BOOTSTRAP_SCOPE
     (empty: none); idempotent when already inside charmi.slice; none without systemd."""
     s = os.environ.get("CHARMI_BOOTSTRAP_SCOPE")
     if s is None:
@@ -119,8 +119,6 @@ def build(out: str) -> int:
 
 
 def main() -> int:
-    if compiler.route() == "chain":
-        return subprocess.run([sys.executable, os.path.join(ROOT, "tests", "charmc", "build.py")]).returncode
     t0 = time.monotonic()
     charmc = compiler.wasm_binary()
     out = os.path.dirname(charmc)

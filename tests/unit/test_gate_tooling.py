@@ -93,50 +93,6 @@ class DocsOnlyTests(unittest.TestCase):
                 self.assertNotIn("^docs/", f.read(), name)
 
 
-class SeedCheckTests(unittest.TestCase):
-    """scripts/seed_check.sh COMMIT BASE HEAD: a seed cut on a commit of the change passes even when master moved
-    on after the lane last merged it (the gate's BASE is origin/master at gate time); a commit already on BASE does
-    not count as the change's."""
-
-    def setUp(self) -> None:
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp)
-        self.repo = init_repo(tmp)
-        os.makedirs(os.path.join(self.repo, "scripts"))
-        shutil.copy(os.path.join(ROOT, "scripts", "seed_check.sh"), os.path.join(self.repo, "scripts"))
-        self.old_master = commit_file(self.repo, "a.txt", "1")
-        git(self.repo, "checkout", "-qb", "lane")
-        self.lane_commit = commit_file(self.repo, "charmc/x", "phase A")
-        self.seed = commit_file(self.repo, "bootstrap/charmc.wasm.gz", "seed")
-        git(self.repo, "checkout", "-q", "master")
-        self.new_master = commit_file(self.repo, "b.txt", "master moved on")
-        git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "lane")
-        self.head = git(self.repo, "rev-parse", "HEAD")
-
-    def check(self, commit: str, base: str) -> subprocess.CompletedProcess[str]:
-        return sh(f"sh scripts/seed_check.sh {commit} {base} {self.head}", cwd=self.repo)
-
-    def test_a_commit_of_the_change_passes_after_master_moved(self) -> None:
-        r = self.check(self.lane_commit, self.new_master)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("is a commit of the change", r.stdout)
-
-    def test_a_seed_that_misses_the_seed_master_landed_meanwhile_is_refused(self) -> None:
-        git(self.repo, "checkout", "-q", "--detach", self.new_master)
-        commit_file(self.repo, "bootstrap/charmc.wasm.txt", f"commit {self.new_master}\n")
-        base = git(self.repo, "rev-parse", "HEAD")
-        git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "lane")
-        r = sh(f"sh scripts/seed_check.sh {self.lane_commit} {base} {git(self.repo, 'rev-parse', 'HEAD')}",
-               cwd=self.repo)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("does not descend from the commit of", r.stderr)
-
-    def test_a_commit_on_base_is_not_the_changes(self) -> None:
-        r = self.check(self.old_master, self.new_master)
-        self.assertNotIn("is a commit of the change", r.stdout)
-        self.assertNotEqual(r.returncode, 0)
-
-
 class PerfRetryTests(unittest.TestCase):
     def test_failed_perf_retry_fails_the_gate(self) -> None:
         with open(os.path.join(COORD, "gate.sh"), encoding="utf-8") as f:

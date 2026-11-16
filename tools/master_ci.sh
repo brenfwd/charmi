@@ -9,7 +9,7 @@
 # results (~/.cache/charmi-ci/irhash/<sha>.json), which later --affected runs compare against.
 #
 # GREEN: the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
-# seeds (docs/bootstrap.md, scripts/seed_check.sh) are cut only from green commits.
+# wasm seed refreshes (docs/bootstrap.md) are cut only from green commits.
 # RED: the run bisects between `green` and the red commit, newest first along the first parents, running only the
 # failing stages (`./ci.sh --only=...`, `./ci.sh --bootstrap`), at most CHARMI_BISECT_STEPS (8) commits; the first
 # commit after the newest passing one is the culprit, written to ~/.cache/charmi-tmp/master-ci/culprit as
@@ -24,22 +24,19 @@
 # Output, in ~/.cache/charmi-tmp/master-ci:
 #     <sha>.out       the summary: both tiers' tables and results, the bisect, the last line as in `latest`
 #     <sha>.main.log  ./ci.sh's whole output; <sha>.bs.log ./ci.sh --bootstrap's; <sha>.build.log the wasm route's
-#                     HEAD build; <sha>.audit.log the chain audit (below); <sha>.vsix / <sha>.vsix.log the
+#                     HEAD build; <sha>.audit.log the interpreter audit (below); <sha>.vsix / <sha>.vsix.log the
 #                     bundled VS Code extension artifact (when GREEN);
 #                     <sha>.bisect-<sha2>.log each bisect step
 #     charmi-latest.vsix  the newest GREEN commit's prebuilt VS Code extension (bundled wasm server)
 #     latest          `<sha> GREEN|RED <failing stages> [culprit <sha>]` of the newest finished run
 #     culprit         `<sha> <lane-or-author> <stage> <first failing test>` of the newest red run's bisect
 #     running         `<sha> <start time>` while a run is in progress
-#     chain-audit.day the UTC day of the last chain audit
+#     interp-audit.day the UTC day of the last interpreter audit
 #
-# The chain audit (D-1951), once a day (the first run of each UTC day): the gates and the tests take HEAD's charmc
-# from the wasm route (tests/charmc/wasm_build.py); this run also builds it through the Python-rooted chain
-# (tests/charmc/build.py, charmi0-seed-1 then each link of bootstrap/chain.txt, then the wasm seed's commit when it
-# comes after them, D-1953) and fails as `chain-audit` unless the two are byte-identical.  It is not bisected: a
-# failure means the Python seed no longer reaches the wasm seed's commit through the links (a refresh that should
-# have tagged the outgoing seed's commit, docs/bootstrap.md "Refreshing the seed"), or the two routes' builds of
-# the seed's commit compile HEAD differently (docs/bootstrap.md "The chain").
+# The interpreter audit, once a day (the first run of each UTC day): day-to-day builds run the wasm seed with
+# `wasmtime` when it is installed (D-2482); this run also takes stage 0 through the zero-dependency C interpreter
+# (bootstrap/wasm.c) and fails as `interp-audit` when that does not work.  It is not bisected.  (The Python-rooted
+# audit chain it replaced was retired with the chain itself: the wasm seed is the only seed, docs/bootstrap.md.)
 #
 # The gate slots (gate.lock; gate-smoke.lock, which only smoke gates take besides gate.lock; a full gate holds both):
 # a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting and the merge queue
@@ -138,7 +135,6 @@ if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
 fi
 cd "$W" || exit 1
 
-export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
 # 8 like the gates (gate.sh): at 12 the 8G scope OOM-killed two charmc processes, a false RED (2026-11-15).
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-8}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
@@ -146,7 +142,6 @@ export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 # on this host, at load 20-40, its budgets failed on load alone.  Every other stage stays on Linux: this run is the
 # full tier the gates' offloaded stages rely on.  CHARMI_CI_REMOTE= (empty) turns it off.
 export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-machost:performance}
-mkdir -p "$CHARMI_CHAIN_LINKS"
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --"
 
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
@@ -157,27 +152,16 @@ checkout() {
     "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
 }
 
-# chain_audit SHA: once a UTC day, HEAD's charmc through the chain must equal the wasm route's (above).
-chain_audit() {
+# interp_audit SHA: once a UTC day, stage 0 through the C wasm interpreter (above).
+interp_audit() {
     day=$(date -u +%F)
-    [ "$(cat "$O/chain-audit.day" 2>/dev/null)" = "$day" ] && return 0
+    [ "$(cat "$O/interp-audit.day" 2>/dev/null)" = "$day" ] && return 0
     # shellcheck disable=SC2086
-    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/build.py > "$O/$1.audit.log" 2>&1 \
-        || { echo "chain-audit: FAIL: the chain did not build HEAD" >> "$O/$1.audit.log"; return 1; }
-    chain=$(CHARMI_HEAD_ROUTE=chain python3 -I tests/compiler.py)
-    wasm=$(CHARMI_HEAD_ROUTE=wasm python3 -I tests/compiler.py)
-    if ! cmp "$chain" "$wasm" >> "$O/$1.audit.log" 2>&1; then
-        echo "chain-audit: FAIL: the chain's HEAD charmc $chain differs from the wasm route's $wasm" >> "$O/$1.audit.log"
-        return 1
-    fi
-    # Audit the zero-dependency C Wasm interpreter (`bootstrap/wasm.c`, Stage 0) daily as well, since day-to-day builds
-    # use `wasmtime` when installed (`CHARMI_WASM_RUNTIME=auto`, D-2482).
-    # shellcheck disable=SC2086
-    $SCOPE timeout 1800 sh bootstrap/wasm_bootstrap.sh --runtime interp --stop-after 0 --out build/wasm-audit-s0 >> "$O/$1.audit.log" 2>&1 \
-        || { echo "chain-audit: FAIL: C wasm interpreter Stage 0 audit failed" >> "$O/$1.audit.log"; return 1; }
+    $SCOPE timeout 1800 sh bootstrap/wasm_bootstrap.sh --runtime interp --stop-after 0 --out build/wasm-audit-s0 > "$O/$1.audit.log" 2>&1 \
+        || { echo "interp-audit: FAIL: C wasm interpreter Stage 0 audit failed" >> "$O/$1.audit.log"; return 1; }
     rm -rf build/wasm-audit-s0
-    echo "chain-audit: PASS: the chain's HEAD charmc == the wasm route's ($wasm) and interp Stage 0 ok" >> "$O/$1.audit.log"
-    echo "$day" > "$O/chain-audit.day"
+    echo "interp-audit: PASS: interp Stage 0 ok" >> "$O/$1.audit.log"
+    echo "$day" > "$O/interp-audit.day"
 }
 
 # publish_vsix SHA: package the VS Code extension with the tree's bundled wasm server (D-2464).
@@ -249,7 +233,7 @@ else
         fi
     fi
     [ "$b" -eq 0 ] || fail="$fail bootstrap"
-    chain_audit "$sha" || fail="$fail chain-audit"
+    interp_audit "$sha" || fail="$fail interp-audit"
 fi
 release_slots
 fail=$(echo $fail)
@@ -270,13 +254,13 @@ else
     # The bisect: the commits after `green` on master's first-parent line, newest first.
     git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
     good=$(git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
-    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ chain-audit / /g; s/ ci\.sh([^ ]*) / /g' \
+    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ interp-audit / /g; s/ ci\.sh([^ ]*) / /g' \
         | xargs)
     case " $fail " in *" bootstrap "*) bs=1 ;; *) bs="" ;; esac
     if [ -z "$good" ]; then
         bisect_note="no green tag: no bisect"
     elif [ -z "$ci_stages" ] && [ -z "$bs" ]; then
-        bisect_note="${ci_note:-only the HEAD build or the chain audit failed}: no bisect"
+        bisect_note="${ci_note:-only the HEAD build or the interpreter audit failed}: no bisect"
     else
         [ -z "$ci_note" ] || bisect_note="$ci_note; the bisect covers the other failures only"
         take_slots bisect
@@ -320,7 +304,7 @@ fi
     sed -n '/^ci.sh stage/,$p' "$O/$sha.main.log" 2>/dev/null
     grep -E '^(bootstrap|stage[23]|bootstrap_corpus)' "$O/$sha.bs.log" 2>/dev/null | tail -8
     grep -E '^irhash|IR keys' "$O/$sha.main.log" 2>/dev/null | tail -2
-    grep '^chain-audit' "$O/$sha.audit.log" 2>/dev/null | tail -1
+    grep '^interp-audit' "$O/$sha.audit.log" 2>/dev/null | tail -1
     [ -z "$vsix_note" ] || echo "$vsix_note"
     [ -z "$culprit" ] || echo "culprit: $(cat "$O/culprit")"
     [ -z "$bisect_note" ] || echo "note: $bisect_note"
