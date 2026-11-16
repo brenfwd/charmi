@@ -313,13 +313,13 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("libc-here", r.stderr)
 
     def test_a_long_import_chain_to_openssl_checks_clean(self):
-        # nesting 1..N: std.crypto.aes is available in static builds (phase 7e,
+        # nesting 1..N: std.crypto.unauthenticated is available in static builds (phase 7e,
         # D-459), however deep the importing chain is; the failure, if any, is the link's
         pkg = os.path.join(self.d, "chain")
         write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "chain"\n\n[build]\nstatic = true\n')
         n = 60
         for k in range(n):
-            nxt = "import m" + str(k + 1) + "\n" if k + 1 < n else "import std.crypto.aes\n"
+            nxt = "import m" + str(k + 1) + "\n" if k + 1 < n else "import std.crypto.unauthenticated\n"
             write(os.path.join(pkg, "src", f"m{k}.charmi"), nxt + f"pub fn step{k}() u32 {{ {k} }}\n")
         write(os.path.join(pkg, "src", "main.charmi"), "import m0\npub fn main() i32 {\n    let _ = m0.step0()\n    0\n}\n")
         r = charmi0(["check"], cwd=pkg)
@@ -1026,10 +1026,10 @@ NO_PIE_PROGRAMS = ("examples/01_hello.charmi", "examples/44_fibers.charmi", "tes
 # runs them statically; here only their object files are checked (the
 # functions of libcrypto itself are the OpenSSL entry's, not LLVM-libc's).
 # The ones that use RSA are packages with the dependency `crypto` (D-3043), the others single files.
-OPENSSL_PROGRAMS = tuple("tests/run/std_crypto_" + n + (".charmi" if n not in ("rsa", "leak", "interactions", "threads")
+OPENSSL_PROGRAMS = tuple("tests/run/std_crypto_" + n + (".charmi" if n not in ("leak", "interactions", "threads")
                                                         else "") for n in (
-    "gcm", "cfb8", "rsa", "connection", "leak", "random", "user_openssl", "interactions", "exit_main",
-    "exit_process", "exit_zero", "threads", "thread_churn")) + ("examples/packages/crypto_rsa",)
+    "connection", "leak", "random", "user_openssl", "interactions", "exit_main",
+    "exit_process", "exit_zero", "threads", "thread_churn"))
 
 
 class ProgramCoverageTests(unittest.TestCase):

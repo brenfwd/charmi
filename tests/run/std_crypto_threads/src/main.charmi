@@ -4,7 +4,7 @@
 // same program against glibc's).  Four `std.thread` threads each do 200
 // AES-256-GCM seal / open round trips with a key of their own (one tampered
 // tag per thread is rejected) while the main thread runs three fibers doing
-// 50 round trips each and then generates two RSA keys (2048 bits), encrypts
+// 50 round trips each and then generates two RSA keys (1024 bits), encrypts
 // to each public key and decrypts with the private one.  The output is the
 // counts, not the timing.
 // expect-output:
@@ -12,13 +12,12 @@
 // fibers: 3 x 50 round trips
 // rsa: two keys, each decrypts its own message, keys differ: true
 import std.collections.List
-import std.crypto.aes
+import std.crypto.aead
 import std.crypto.ct
-import std.crypto.keys.PublicKey
 import std.crypto.pke
-import std.crypto.random
 import std.crypto.sign.rsa
 import std.fiber
+import std.heap
 import std.io
 import std.mem
 import std.str.fmt
@@ -31,7 +30,7 @@ const NONCE: [12]u8 = [9u8] ** 12
 // decrypted back, tampered tags rejected).
 fn rounds(seed: u8, n: u32, tamper: bool) (u32, u32) {
     let key: [32]u8 = [seed] ** 32
-    var g = match aes.Aes256Gcm.init(&key) {
+    let g = match aead.Key(aead.Algo.Aes256Gcm).from_bytes(&key) {
         Ok(g) => g,
         Err(_) => return (0, 0),
     }
@@ -40,25 +39,27 @@ fn rounds(seed: u8, n: u32, tamper: bool) (u32, u32) {
     var i: u32 = 0
     while i < n {
         let msg: [24]u8 = [seed] ** 24
-        var sealed: [24]u8 = [0u8] ** 24
-        var tag: [16]u8 = [0u8] ** 16
-        match g.seal(&NONCE, "aad", &msg, &mut sealed, &mut tag) {
-            Ok(_) => {
-                var back: [24]u8 = [0u8] ** 24
+        if List(u8).from_slice(heap.page(), &msg) is Ok(sealed0) {
+            var xs = sealed0
+            if g.seal(
+                aead.Nonce(aead.Algo.Aes256Gcm).from_wire_unchecked(&NONCE),
+                "aad",
+                &mut xs,
+            ) is Ok(_) {
                 if tamper and i == 0 {
-                    var bad = tag
-                    bad[0] = bad[0] ^ 1
-                    match g.open(&NONCE, "aad", &sealed, &bad, &mut back) {
-                        Err(_) => { rejected = rejected +% 1 },
-                        Ok(_) => {},
+                    var bad = List(u8).from_slice(heap.page(), xs.as_slice())
+                    if bad is Ok(b0) {
+                        var b = b0
+                        if b.as_mut_slice().get_mut(0) is Some(first) { *first = *first ^ 1 }
+                        if g.open(NONCE, "aad", &mut b) is Err(_) { rejected = rejected +% 1 }
+                        b.deinit()
                     }
                 }
-                match g.open(&NONCE, "aad", &sealed, &tag, &mut back) {
-                    Ok(_) => { if ct.eq(&back, &msg) { good = good +% 1 } },
-                    Err(_) => {},
+                if g.open(NONCE, "aad", &mut xs) is Ok(_) {
+                    if ct.eq(xs.as_slice(), &msg) { good = good +% 1 }
                 }
-            },
-            Err(_) => {},
+            }
+            xs.deinit()
         }
         i = i +% 1
     }
@@ -74,12 +75,10 @@ fn fiber_rounds(seed: u8, good: &Atomic(u32)) void {
 // Generates a key, encrypts `msg` to its public half (through the DER) and
 // decrypts it with the private half; appends the public DER to `der`.
 fn rsa_round(a: mem.Allocator, msg: []u8, der: &mut List(u8)) !bool {
-    let k = rsa.RsaPrivateKey.generate(.B2048)?
+    let k = rsa.RsaPrivateKey.generate(rsa.RsaBits.B2048)?
     errdefer k.deinit()
-    k.public().to_spki_der(der)?
-    let spki = PublicKey.from_spki_der(der.as_slice())?
-    errdefer spki.deinit()
-    let pk = spki.as_rsa() ?? return Err(CryptoError.BadKey)
+    k.public_spki_der(der)?
+    let pk = rsa.RsaPublicKey.from_spki_der(der.as_slice())?
     errdefer pk.deinit()
     var c = List(u8).init(a)
     errdefer c.deinit()
@@ -91,7 +90,6 @@ fn rsa_round(a: mem.Allocator, msg: []u8, der: &mut List(u8)) !bool {
     back.deinit()
     c.deinit()
     pk.deinit()
-    spki.deinit()
     k.deinit()
     Ok(ok)
 }

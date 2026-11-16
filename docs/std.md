@@ -2009,7 +2009,7 @@ limit is exact everywhere.  So files, pipes, sockets,
   built for glibc, so `tools/openssl_build.py` compiles OpenSSL 3.5 LTS (pinned, sha256-checked)
   against the LLVM-libc entry's headers and links the result into a program that uses
   the package `crypto` (`crypto.rsa`, `crypto.tls`) or an `@link("crypto")` (the ciphers are native, D-3044); a program without them links no
-  OpenSSL (a static hello is 0.7 MB, `examples/packages/crypto_rsa` 5.9 MB, 4.8 MB stripped).  Only
+  OpenSSL (a static hello is 0.7 MB, a crypto program 5.9 MB, 4.8 MB stripped).  Only
   `libcrypto` is built (no `libssl`: std has no TLS), with no engines, dynamic loading,
   legacy provider, stdio or posix-io BIOs or config file, and `getrandom` as the
   only entropy source; what LLVM-libc 22.1.2 lacked (`pthread_cond_*`, `getegid`, `usleep`)
@@ -2095,7 +2095,7 @@ so a child of a multi-threaded process can call `malloc` before `exec` (D-2905).
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)
 still live at exit` when C blocks are live once `main` returned.  C libraries keep
 process-lifetime state on purpose: OpenSSL's tables are live at that point (7,353
-blocks, 485 KB in examples/packages/crypto_rsa), so `=all` is for programs whose C code frees
+blocks, 485 KB in a crypto program), so `=all` is for programs whose C code frees
 everything.
 
 A C input that defines `malloc` itself collides with the export: the link fails (D002,

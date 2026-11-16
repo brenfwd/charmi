@@ -17,31 +17,15 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
 
 from tests import compiler  # noqa: E402
 
-FILES = [
-    "std/crypto/mac.charmi",
-    "std/crypto/kdf.charmi",
-    "std/crypto/password.charmi",
-    "std/crypto.charmi",
-    "std/crypto/sign/rsa.charmi",
-    "std/crypto/pke.charmi",
-    "std/crypto/keys.charmi",
-    "std/crypto/tls.charmi",
-    "std/crypto/tls/error.charmi",
-    "std/crypto/tls/types.charmi",
-    "std/crypto/tls/config.charmi",
-    "std/crypto/tls/session.charmi",
-    "std/crypto/tls/stream.charmi",
-    "std/crypto/tls/conn.charmi",
-    "std/pipe/tls.charmi",
-    "std/crypto/ec_core.charmi",
-    "std/crypto/sign/ecdsa.charmi",
-    "std/crypto/kx/ecdh.charmi",
 
-    "std/crypto/hash.charmi",
-    "std/crypto/legacy.charmi",
-    "std/crypto/error.charmi",
-    "std/crypto/algo.charmi",
-]
+FILES = ["std/crypto/mac.charmi", "std/crypto/kdf.charmi", "std/crypto/password.charmi", "std/crypto.charmi",
+         "std/crypto/hash.charmi", "std/crypto/legacy.charmi", "std/crypto/error.charmi", "std/crypto/algo.charmi",
+         "std/crypto/ec_core.charmi", "std/crypto/sign/ecdsa.charmi", "std/crypto/kx/ecdh.charmi",
+         "std/crypto/sign/rsa.charmi", "std/crypto/pke.charmi", "std/crypto/keys.charmi",
+         "std/crypto/aead.charmi", "std/crypto/box.charmi", "std/crypto/unauthenticated.charmi",
+         "std/crypto/tls.charmi", "std/crypto/tls/error.charmi", "std/crypto/tls/types.charmi",
+         "std/crypto/tls/config.charmi", "std/crypto/tls/session.charmi", "std/crypto/tls/stream.charmi",
+         "std/crypto/tls/conn.charmi", "std/pipe/tls.charmi"]
 
 
 class StdCryptoAwslcTests(unittest.TestCase):
