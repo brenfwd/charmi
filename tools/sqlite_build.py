@@ -35,7 +35,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (the pin lives in third_party/deps.toml)
-import openssl_build as ob  # noqa: E402  (the shared helpers: lock, clang, libc recipe)
+import cbuild as ob  # noqa: E402  (the shared helpers: lock, clang, libc recipe)
 import staticlink  # noqa: E402
 
 _PIN = deps.manifest()["sqlite"]

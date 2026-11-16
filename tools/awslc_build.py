@@ -47,7 +47,7 @@ sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (tools/deps.py: the pin lives in third_party/deps.toml)
 import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
-import openssl_build as ob  # noqa: E402  (the shared helpers: lock, audit, clang)
+import cbuild as ob  # noqa: E402  (the shared helpers: lock, audit, clang)
 import staticlink  # noqa: E402
 
 _PIN = deps.manifest()["aws-lc"]
@@ -239,7 +239,7 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
         f.write("".join(n + "\n" for n in needed))
     with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
         f.write("aws-lc " + AWSLC_VERSION + " (" + arch + ", libcrypto and libssl, built against LLVM-libc " + lrecipe + ", recipe " + rhash + ")\n")
-    why = staticlink.check_openssl_dir(entry)
+    why = staticlink.check_awslc_dir(entry)
     if why != "":
         die("the install is incomplete: " + why)
     with open(os.path.join(entry, "COMPLETE"), "w", encoding="utf-8") as f:

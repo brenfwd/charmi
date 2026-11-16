@@ -312,7 +312,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("libc-here", r.stderr)
 
-    def test_a_long_import_chain_to_openssl_checks_clean(self):
+    def test_a_long_import_chain_to_awslc_checks_clean(self):
         # nesting 1..N: std.crypto.unauthenticated is available in static builds (phase 7e,
         # D-459), however deep the importing chain is; the failure, if any, is the link's
         pkg = os.path.join(self.d, "chain")
@@ -651,9 +651,9 @@ def patched_entrypoints(arch: str) -> set[str]:
     return (have - removed) | added
 
 
-def openssl_names() -> set[str]:
+def awslc_names() -> set[str]:
     out: set[str] = set()
-    with open(os.path.join(REPO, "packages", "crypto", "src", "openssl.charmi"), encoding="utf-8") as f:
+    with open(os.path.join(REPO, "std", "awslc.charmi"), encoding="utf-8") as f:
         for line in f:
             m = re.match(r"^\s+fn (\w+)\(", line)
             if m:
@@ -661,7 +661,7 @@ def openssl_names() -> set[str]:
     return out
 
 
-OPENSSL = openssl_names()
+AWSLC = awslc_names()
 
 
 def setUpModule() -> None:
@@ -688,8 +688,8 @@ class ProbeTests(unittest.TestCase):
             self.assertNotIn(n, libc)  # D-458
         self.assertNotIn("thread_main", libc)  # std's own `extern "c" fn` definition
         self.assertNotIn("EVP_CipherInit_ex", libc)
-        self.assertIn("EVP_CipherInit_ex", self.lists["openssl"])
-        self.assertEqual(len(self.lists["openssl"]), len(OPENSSL))
+        self.assertIn("EVP_CipherInit_ex", self.lists["awslc"])
+        self.assertEqual(len(self.lists["awslc"]), len(AWSLC))
         self.assertIn("kqueue", self.lists["macos"])
         self.assertNotIn("kqueue", libc)
         self.assertNotIn("__errno_location", libc)  # errno comes from the headers (D-457)
@@ -1000,7 +1000,7 @@ def real_libc(arch: str) -> str | None:
         return None
     for name in names:
         marker = os.path.join(root, name, "COMPLETE")
-        if not name.startswith("openssl-") and ("-" + arch + "-") in name and os.path.isfile(marker):
+        if not name.startswith(("openssl-", "awslc-", "sqlite-")) and ("-" + arch + "-") in name and os.path.isfile(marker):
             found.append((os.path.getmtime(marker), os.path.join(root, name)))
     return max(found)[1] if found else None
 
@@ -1022,10 +1022,8 @@ REAL_PROGRAMS = (
 NO_PIE_PROGRAMS = ("examples/01_hello.charmi", "examples/44_fibers.charmi", "tests/run/deep_stack_pkg")
 
 
-# The programs that link libcrypto (phase 7e, D-459): `test_openssl.RealOpensslTests`
-# runs them statically; here only their object files are checked (the
-# functions of libcrypto itself are the OpenSSL entry's, not LLVM-libc's).
-# The ones that use RSA are packages with the dependency `crypto` (D-3043), the others single files.
+# The programs that link libcrypto (phase 7e, D-459): `test_vendored_link` and the aws-lc tests run them statically; here only their object files are checked (the
+# functions of libcrypto itself are the aws-lc entry's, not LLVM-libc's).
 OPENSSL_PROGRAMS = tuple("tests/run/std_crypto_" + n + (".charmi" if n not in ("leak", "interactions", "threads")
                                                         else "") for n in (
     "connection", "leak", "random", "user_openssl", "interactions", "exit_main",

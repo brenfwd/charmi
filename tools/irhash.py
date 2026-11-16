@@ -52,7 +52,7 @@ TARGET_SENSITIVE = (
 SALT_GLOBS = TARGET_SENSITIVE + ("tools/**", "tests/*.py", "tests/unit/test_cross.py", "ci.sh")
 # Static stage runs `charmc test std --static`, so `std/**` stays in `STATIC_SALT_GLOBS`.
 STATIC_SALT_GLOBS = SALT_GLOBS + (
-    "std/**", "tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_openssl.py",
+    "std/**", "tests/unit/test_static.py", "tests/unit/test_static_pie.py",
     "tests/unit/test_c_malloc.py", "tests/unit/test_phase7h.py", "tests/unit/__init__.py", "tests/minecraft/**",
     "docs/minecraft-protocol.md", "tests/c_malloc/**", "tests/heap7h/**", "tests/run/*/**",
 )
@@ -140,7 +140,7 @@ def parse_depfile(text: str, root: str = ROOT) -> list[str]:
 
 
 def tool_versions() -> list[str]:
-    """The toolchain outside the repository: zig, qemu-aarch64, the LLVM-libc and OpenSSL entries in use."""
+    """The toolchain outside the repository: zig, qemu-aarch64, the LLVM-libc and aws-lc entries in use."""
     out = []
     for argv in (["zig", "version"], ["qemu-aarch64", "--version"]):
         try:
@@ -153,8 +153,8 @@ def tool_versions() -> list[str]:
         import staticlink
         for arch in ("x86_64", "aarch64"):
             libc = staticlink.find_libc(arch, None)[0]
-            ssl = staticlink.find_openssl(arch, libc, None)[0] if libc else ""
-            out.append(f"llvm-libc {arch}: {os.path.basename(libc)}; openssl: {os.path.basename(ssl)}")
+            ssl = staticlink.find_awslc(arch, libc)[0] if libc else ""
+            out.append(f"llvm-libc {arch}: {os.path.basename(libc)}; aws-lc: {os.path.basename(ssl)}")
     except Exception as e:  # noqa: BLE001
         out.append(f"staticlink: {e!r}")
     return out
