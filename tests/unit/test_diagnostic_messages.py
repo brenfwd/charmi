@@ -633,6 +633,18 @@ class HelpTextTests(MessageTestCase):
         d = self.diag("fn f() void {\n    let x = 1\n", "S005")
         self.assertIn("closing delimiter", d.help)
 
+    def test_s011_hex_byte_string_help(self):
+        # decision hex-bytes-literal: a bad digit and an odd group each name the fix
+        d = self.diag("const A: []u8 = x\"de ag\"\n", "S011")
+        self.assertIn("invalid hex digit `g`", d.message)
+        self.assertIn("hex digits are `0-9 a-f A-F`, two per byte", d.help)
+        d = self.diag("const A: []u8 = x\"0a f\"\n", "S011")
+        self.assertIn("add the missing one, or pad with a zero: `0f`", d.help)
+        d = self.diag("fn f() void {\n    let a = x\"de ad\n    let b = \"hello\"\n}\n", "S002")
+        self.assertIn("after its first line a hex byte string holds only hex digits", d.help)
+        d = self.diag("const A: []u8 = x\"0a aff\"\n", "S011")
+        self.assertIn("whitespace may separate bytes but not split one", d.help)
+
     def test_t002_argument_count_help(self):
         d = self.diag("fn f(xs: []u8) void {\n    let _ = xs.get(0, 1)\n}\n", "T002")
         self.assertIn("remove the last argument", d.help)

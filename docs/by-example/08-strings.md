@@ -41,6 +41,8 @@ pub fn main(env: Env) !void {
     )?
     let num = Str.from_utf8("42")?.parse_int(10) ?? 0
     out.println("parsed {}", num)?
+    let magic = x"7f 45 4c 46"  // hex bytes: two digits per byte, spaces between
+    out.println("ELF magic: {} bytes, {}", magic.len, magic == "\x7fELF")?
     Ok()
 }
 ```
@@ -55,6 +57,7 @@ and 7 characters
 equal to "abcdéf!": true
 sorts before "b": true, "app" < "apple": true
 parsed 42
+ELF magic: 4 bytes, true
 ```
 
 - `[]u8` is raw bytes; `Str` is bytes known to be UTF-8. A literal becomes either where one is expected.
@@ -65,6 +68,8 @@ parsed 42
   inside an option, tuple or struct: `match &arg { Some("-v") => .., Some(other) => .., None => .. }`.
 - `Str` and `String` share their methods: `trim`, `split_once`, `starts_with`, `find`, `lines`, `chars`,
   `parse_int`.
+- `x"7f 45 4c 46"` writes bytes in hex, two digits per byte, with spaces or newlines between bytes: a string literal
+  for test fixtures and binary constants.
 - `String.from` allocates, so it can fail: `?` passes the `AllocError` on. `Str.from_utf8(bytes)?` checks bytes
   that came from outside.
 

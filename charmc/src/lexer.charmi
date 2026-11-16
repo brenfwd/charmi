@@ -402,6 +402,9 @@ pub fn is_ident_char(c: u8) bool { is_ident_start(c) or is_digit(c) }
 
 pub fn is_hex_digit(c: u8) bool { is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70) }
 
+/// Whitespace between the bytes of a hex byte string: space, tab, CR, LF.
+fn is_hex_space(c: u8) bool { c == 32 or c == 9 or c == 13 or c == 10 }
+
 pub fn is_base_digit(c: u8, base: u32) bool {
     if base == 2 { return c == 48 or c == 49 }
     if base == 8 { return c >= 48 and c <= 55 }
@@ -1243,6 +1246,9 @@ pub const Lexer = linear struct {
             if c == 98 and self.char_at(start +% 1) == 39 {
                 return self.lex_char(ds, tk, start, true)
             }
+            if c == 120 and self.char_at(start +% 1) == 34 {
+                return self.lex_hex_string(ds, tk)
+            }
             var j = start +% 1
             while j < self.n and is_ident_char(self.at(j)) { j += 1 }
             self.i = j
@@ -1678,6 +1684,162 @@ pub const Lexer = linear struct {
             tt.is_raw = true
         }
         Ok()
+    }
+
+    // A hex byte string `x"de ad be ef"` (decision hex-bytes-literal): pairs
+    // of hex digits, whitespace (newlines too) between bytes but never inside
+    // one.  Its value is the bytes, so it is a string literal like `"..."`.
+    fn lex_hex_string(self: &mut Self, ds: &mut Diagnostics, tk: &mut TokenArena) Abort!void {
+        let start = self.i
+        let open = start +% 2
+        // After its first line a literal holds only hex digits and
+        // whitespace: anything else there means its `"` is missing (and the
+        // next `"` opens another string).
+        var close = open
+        var later_line = false
+        var lost = false
+        while close < self.n and self.at(close) != 34 {
+            let ch = self.at(close)
+            if ch == 10 {
+                later_line = true
+            } else if later_line and not is_hex_space(ch) and not is_hex_digit(ch) {
+                lost = true
+                break
+            }
+            close += 1
+        }
+        if close >= self.n or lost {
+            // Unterminated: the literal ends with its first line, so the rest
+            // of the file still lexes.
+            var eol = open
+            while eol < self.n and self.at(eol) != 10 { eol += 1 }
+            self.i = eol
+            let m = ds.text("unterminated hex byte string")?
+            self.error_help(
+                ds,
+                "S002",
+                m,
+                start,
+                eol,
+                "hex byte string starts here",
+                "close it with `\"`; after its first line a hex byte string holds only hex digits and whitespace",
+            )?
+            let _ = self.push(ds, tk, Kind.Str, start, eol, Value.Bytes(EMPTY))?
+            return Ok()
+        }
+        self.buf.clear()
+        var i = open
+        while i < close {
+            if is_hex_space(self.at(i)) {
+                i += 1
+                continue
+            }
+            // One group: the bytes up to the next whitespace or the `"`.
+            var j = i
+            var bad = NONE
+            while j < close and not is_hex_space(self.at(j)) {
+                if bad == NONE and not is_hex_digit(self.at(j)) { bad = j }
+                j += 1
+            }
+            if bad != NONE {
+                self.bad_hex_digit(ds, bad)?
+            } else if (j -% i) & 1 == 1 {
+                self.odd_hex_group(ds, i, j)?
+            } else {
+                var k = i
+                while k < j {
+                    let b = hex_val(self.at(k)) *% 16 +% hex_val(self.at(k +% 1))
+                    push_byte(&mut self.buf, b.truncate(u8))?
+                    k += 2
+                }
+            }
+            i = j
+        }
+        self.i = close +% 1
+        let v = ds.text(self.buf.as_slice())?
+        let _ = self.push(ds, tk, Kind.Str, start, self.i, Value.Bytes(v))?
+        Ok()
+    }
+
+    // S011 at the non-hex character at `at`.
+    fn bad_hex_digit(self: &mut Self, ds: &mut Diagnostics, at: u32) Abort!void {
+        let end = self.next_char(at)
+        let m = ds.mark()
+        ds.push("invalid hex digit `")?
+        ds.push(self.bytes(at, end))?
+        ds.push("` in a hex byte string")?
+        let msg = ds.since(m)
+        self.error_help(
+            ds,
+            "S011",
+            msg,
+            at,
+            end,
+            "not a hex digit",
+            "hex digits are `0-9 a-f A-F`, two per byte, with whitespace between bytes; text goes in `\"...\"`",
+        )
+    }
+
+    // S011 at the group `a..b` of an odd number of hex digits.
+    fn odd_hex_group(self: &mut Self, ds: &mut Diagnostics, a: u32, b: u32) Abort!void {
+        let m = ds.mark()
+        ds.push("odd number of hex digits in `")?
+        ds.push(self.bytes(a, b))?
+        ds.push("`: a byte is two hex digits")?
+        let msg = ds.since(m)
+        if b -% a == 1 {
+            let hm = ds.mark()
+            ds.push("a byte is two digits: add the missing one, or pad with a zero: `0")?
+            ds.push(self.bytes(a, b))?
+            ds.push("`")?
+            let help = ds.since(hm)
+            return self.error_help_text(ds, "S011", msg, a, b, "one digit", help)
+        }
+        self.error_help(
+            ds,
+            "S011",
+            msg,
+            a,
+            b,
+            "odd number of digits",
+            "whitespace may separate bytes but not split one: `x\"0a ff\"`, not `x\"a ff\"` or `x\"0 aff\"`",
+        )
+    }
+
+    // `error_help_text` with the help line given as bytes.
+    fn error_help(
+        self: &mut Self,
+        ds: &mut Diagnostics,
+        code: []u8,
+        message: Text,
+        start: u32,
+        end: u32,
+        label: []u8,
+        help: []u8,
+    ) Abort!void {
+        let h = ds.text(help)?
+        self.error_help_text(ds, code, message, start, end, label, h)
+    }
+
+    // `error` with a help line; inside a raw group the error is kept on the
+    // token without its help (`LexError` has none).
+    fn error_help_text(
+        self: &mut Self,
+        ds: &mut Diagnostics,
+        code: []u8,
+        message: Text,
+        start: u32,
+        end: u32,
+        label: []u8,
+        help: Text,
+    ) Abort!void {
+        let l = ds.text(label)?
+        if self.gframes.len() > 0 or self.relexing {
+            return self.error(ds, code, message, start, end, l)
+        }
+        let id = ds.open_error(code, message, Some(self.span(start, end)), l)?
+        ds.set_help(id, help)
+        ds.close(id)
     }
 
     fn lex_char(
