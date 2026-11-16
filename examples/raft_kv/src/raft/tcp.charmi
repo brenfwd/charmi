@@ -37,6 +37,7 @@ import std.io.IoError
 import std.mem
 import std.mem.Allocator
 import std.net.Ipv4Addr
+import std.net.Shutdown
 import std.net.SocketAddr
 import std.net.TcpListener
 import std.net.TcpStream
@@ -59,6 +60,9 @@ pub const FRAME = Framing { prefix: .U32, max_bytes: None, min: 1, max: 65536 }
 
 /// The real clock's tick: an election timeout is 10 to 20 ticks, a heartbeat every 2.
 pub const TICK_MS: u64 = 20
+
+/// The most missed ticks a node fires at once after a stall.
+const MAX_CATCH_UP: u64 = 2
 
 /// How long a send to a peer may block before the message is given up.
 pub const SEND_DEADLINE_MS: u64 = 200
@@ -271,7 +275,11 @@ pub fn serve(env: &Env, opts: ServeOpts, w: dyn io.Writer) TcpError!void {
             return Ok()
         }
         let elapsed = clock.now().saturating_since(start).as_millis()
-        while ticks < elapsed / TICK_MS {
+        // After a stall (a stopped process, a slow peer write) skip to the last two missed ticks: firing them all
+        // at once would start an election for no reason.
+        let due = elapsed / TICK_MS
+        if due > ticks +% MAX_CATCH_UP { ticks = due -% MAX_CATCH_UP }
+        while ticks < due {
             ticks = ticks +% 1
             server.node.tick()?
             drive(env, &mut server)?
@@ -329,17 +337,13 @@ fn serve_conn(env: &Env, server: &mut Server, token: u64) TcpError!void {
         let c = server.conns.get_mut(key) ?? return Ok()
         match c.s.read(&mut chunk) {
             Ok(0) => {
-                let gone = server.conns.remove(key) ?? return Ok()
-                let _ = server.poller.deregister(TcpStream, &gone.s)
-                gone.close()
+                drop_conn(server, key)
                 return Ok()
             },
             Ok(k) => c.buf.extend_from_slice(chunk.slice(0, k) ?? "")?,
             Err(IoError.WouldBlock) => break,
             Err(_) => {
-                let gone = server.conns.remove(key) ?? return Ok()
-                let _ = server.poller.deregister(TcpStream, &gone.s)
-                gone.close()
+                drop_conn(server, key)
                 return Ok()
             },
         }
@@ -353,17 +357,40 @@ fn serve_conn(env: &Env, server: &mut Server, token: u64) TcpError!void {
             Ok(None) => return Ok(),
             Err(_) => {
                 // Not our protocol: drop the connection rather than guess.
-                let gone = server.conns.remove(key) ?? return Ok()
-                let _ = server.poller.deregister(TcpStream, &gone.s)
-                gone.close()
+                drop_conn(server, key)
                 return Ok()
             },
         }
-        if wire.dispatch(P, Msg, body, Ctx.LATEST) is Ok(Msg.Request(q)) { c.client = q.cmd.client }
+        var claimed: u64 = 0
+        if wire.dispatch(P, Msg, body, Ctx.LATEST) is Ok(Msg.Request(q)) { claimed = q.cmd.client }
         let stepped = server.node.step(body)
         consume(&mut c.buf, r.pos)
-        stepped?
+        if claimed != 0 { claim(server, key, claimed) }
+        match stepped {
+            Ok(_) => {},
+            Err(wire.Error.OutOfMemory) => return Err(TcpError.Wire(wire.Error.OutOfMemory)),
+            Err(_) => {
+                // A frame that is not a message: this peer or client is broken, the node is not.
+                drop_conn(server, key)
+                return Ok()
+            },
+        }
         drive(env, server)?
+    }
+}
+
+fn drop_conn(server: &mut Server, key: Key) void {
+    let gone = server.conns.remove(key) ?? return
+    let _ = server.poller.deregister(TcpStream, &gone.s)
+    gone.close()
+}
+
+// Replies to `client` go to the connection `key` from now on: a retry may come on a new connection while the old
+// one is still open, and the old one's reader has given up.
+fn claim(server: &mut Server, key: Key, client: u64) void {
+    for (k, c) in server.conns.iter_mut() {
+        if c.client == client { c.client = 0 }
+        if k.index == key.index and k.gen == key.gen { c.client = client }
     }
 }
 
@@ -401,7 +428,11 @@ fn drive(env: &Env, server: &mut Server) TcpError!void {
             // A reply: to the connection the client's request came on, if it is still open.
             for (_, c) in server.conns.iter_mut() {
                 if c.client == s.to {
-                    let _ = c.s.write_all(server.framed.as_slice())
+                    // A client too slow to take a small reply would get half a frame: hang up on it instead.
+                    if c.s.write_all(server.framed.as_slice()).is_err() {
+                        c.client = 0
+                        let _ = c.s.shutdown(Shutdown.Both)
+                    }
                     break
                 }
             }
@@ -505,7 +536,9 @@ fn request(
                     Some(l) => l,
                     None => next_of(*target, ports.len),
                 }
-                if r.leader.is_some() { continue }  // a known leader: no pause
+                // A named leader is tried at once, but only on the first redirect: two nodes with stale hints
+                // pointing at each other must not make the client spin.
+                if r.leader.is_some() and attempt == 1 { continue }
             },
             None => { *target = next_of(*target, ports.len) },
         }
