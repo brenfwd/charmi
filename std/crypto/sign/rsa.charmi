@@ -1,0 +1,449 @@
+// std.crypto.sign.rsa: RSA signatures over aws-lc (plan awslc-safe 1.6, slice R).
+//
+//     let key = PrivateKey.from_pem(text)?.as_rsa() ?? return Err(CryptoError.BadKey)
+//     defer key.deinit()
+//     key.sign(.PssSha256, msg, &mut sig)?          // the scheme is a comptime choice
+//     key.public().verify(.PssSha256, msg, sig.as_slice())?   // BadSignature, never a bool
+//
+// The scheme is part of the call, so a verifier cannot accept a signature made under a
+// scheme it did not name.  PSS uses a salt as long as the digest.  Signing refuses keys
+// under 2048 bits (`BadKey`); verifying accepts what aws-lc does (1024 and up), since old
+// signatures exist.  Encryption (OAEP, and the legacy PKCS#1 v1.5 mode) is `std.crypto.pke`.
+// Keys are refcounted `EVP_PKEY` handles: immutable, `clone()` is cheap, wiped when the last
+// one is released.
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.crypto.pem
+import std.testing
+
+/// The smallest key `sign` and `generate` allow.
+pub const MIN_SIGN_BITS: u32 = 2048
+
+/// A signature scheme: PKCS#1 v1.5 or PSS, each over one SHA-2 digest.
+pub const RsaSig = enum { Pkcs1Sha256, Pkcs1Sha384, Pkcs1Sha512, PssSha256, PssSha384, PssSha512 }
+
+/// The modulus sizes `generate` offers (nothing smaller is worth making).
+pub const RsaBits = enum { B2048, B3072, B4096 }
+
+fn bits_of(b: RsaBits) i32 {
+    match b {
+        RsaBits.B2048 => 2048,
+        RsaBits.B3072 => 3072,
+        RsaBits.B4096 => 4096,
+    }
+}
+
+fn is_pss(s: RsaSig) bool {
+    match s {
+        RsaSig.PssSha256 => true,
+        RsaSig.PssSha384 => true,
+        RsaSig.PssSha512 => true,
+        _ => false,
+    }
+}
+
+fn md_of(s: RsaSig) CryptoError!*c.EVP_MD {
+    // SAFETY: the EVP_<hash> accessors return static, immutable objects.
+    let p = unsafe {
+        match s {
+            RsaSig.Pkcs1Sha256 => c.EVP_sha256(),
+            RsaSig.PssSha256 => c.EVP_sha256(),
+            RsaSig.Pkcs1Sha384 => c.EVP_sha384(),
+            RsaSig.PssSha384 => c.EVP_sha384(),
+            RsaSig.Pkcs1Sha512 => c.EVP_sha512(),
+            RsaSig.PssSha512 => c.EVP_sha512(),
+        }
+    }
+    Ok(p ?? return Err(CryptoError.NotFipsApproved))
+}
+
+// A null `ENGINE *` (aws-lc has no engines; its signatures want a non-optional pointer).
+// SAFETY: callers pass the result only as an `ENGINE *`, which aws-lc accepts as NULL.
+pub(package) unsafe fn null_engine() *mut c.ENGINE { @bit_cast(*mut c.ENGINE, 0usize) }
+
+fn key_bits(p: *mut c.EVP_PKEY) u32 {
+    // SAFETY: `p` is a live key; this only reads it.
+    let n = unsafe { c.EVP_PKEY_bits(p) }
+    u32.try_from(n) ?? 0
+}
+
+fn up_ref(p: *mut c.EVP_PKEY) *mut c.EVP_PKEY {
+    // SAFETY: `p` is live; the count goes up by one, released by the clone's deinit.
+    let _ = unsafe { c.EVP_PKEY_up_ref(p) }
+    p
+}
+
+fn release(p: *mut c.EVP_PKEY) void {
+    // SAFETY: the caller owns `p` and passes it here once.
+    unsafe { c.EVP_PKEY_free(p) }
+}
+
+// PSS padding with a salt as long as the digest (PKCS#1 v1.5 is the default).
+fn set_padding(pctx: ?*mut c.EVP_PKEY_CTX, s: RsaSig) CryptoError!void {
+    if not is_pss(s) { return Ok() }
+    let p = pctx ?? return Err(CryptoError.BadKey)
+    // SAFETY: `p` is the context of a live sign/verify operation.
+    let ok = unsafe {
+        c.EVP_PKEY_CTX_set_rsa_padding(p, c.RSA_PKCS1_PSS_PADDING) == 1 and
+            c.EVP_PKEY_CTX_set_rsa_pss_saltlen(p, c.RSA_PSS_SALTLEN_DIGEST) == 1
+    }
+    if not ok { return Err(error.take(CryptoError.BadKey)) }
+    Ok()
+}
+
+fn sign_with(key: *mut c.EVP_PKEY, s: RsaSig, msg: []u8, out: &mut List(u8)) CryptoError!void {
+    if key_bits(key) < MIN_SIGN_BITS { return Err(CryptoError.BadKey) }
+    // SAFETY: a fresh context or NULL.
+    let ctx = unsafe { c.EVP_MD_CTX_new() } ?? return Err(error.take(CryptoError.Rng))
+    let r = sign_in(ctx, key, s, msg, out)
+    // SAFETY: `ctx` is released once, on every path.
+    unsafe { c.EVP_MD_CTX_free(ctx) }
+    r
+}
+
+fn sign_in(
+    ctx: *mut c.EVP_MD_CTX,
+    key: *mut c.EVP_PKEY,
+    s: RsaSig,
+    msg: []u8,
+    out: &mut List(u8),
+) CryptoError!void {
+    var pctx: ?*mut c.EVP_PKEY_CTX = None
+    // SAFETY: `ctx` and `key` are live; the digest is static; no engine; `pctx` is ours.
+    let ok = unsafe {
+        c.EVP_DigestSignInit(
+            ctx,
+            &mut pctx as *mut ?*mut c.EVP_PKEY_CTX,
+            md_of(s)?,
+            null_engine(),
+            key,
+        )
+    }
+    if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+    set_padding(pctx, s)?
+    // SAFETY: `key` is live.
+    let size = unsafe { usize.try_from(c.EVP_PKEY_size(key)) } ?? return Err(CryptoError.BadKey)
+    let at = out.len()
+    match out.resize(at +% size, 0u8) {
+        Ok(_) => {},
+        Err(_) => return Err(pem.oom()),
+    }
+    var n = size
+    let buf = out.as_mut_slice().slice_mut(at, at +% size) ?? return Err(CryptoError.InvalidLength)
+    // SAFETY: `buf` is `size` writable bytes, the signature's maximum; `msg` is readable.
+    let done = unsafe { c.EVP_DigestSign(ctx, buf.ptr, &mut n as *mut usize, msg.ptr, msg.len) }
+    if done != 1 {
+        out.truncate(at)
+        return Err(error.take(CryptoError.BadKey))
+    }
+    out.truncate(at +% n)
+    Ok()
+}
+
+fn verify_with(key: *mut c.EVP_PKEY, s: RsaSig, msg: []u8, sig: []u8) CryptoError!void {
+    // SAFETY: a fresh context or NULL.
+    let ctx = unsafe { c.EVP_MD_CTX_new() } ?? return Err(error.take(CryptoError.Rng))
+    let r = verify_in(ctx, key, s, msg, sig)
+    // SAFETY: `ctx` is released once, on every path.
+    unsafe { c.EVP_MD_CTX_free(ctx) }
+    r
+}
+
+fn verify_in(
+    ctx: *mut c.EVP_MD_CTX,
+    key: *mut c.EVP_PKEY,
+    s: RsaSig,
+    msg: []u8,
+    sig: []u8,
+) CryptoError!void {
+    var pctx: ?*mut c.EVP_PKEY_CTX = None
+    // SAFETY: as in `sign_in`.
+    let ok = unsafe {
+        c.EVP_DigestVerifyInit(
+            ctx,
+            &mut pctx as *mut ?*mut c.EVP_PKEY_CTX,
+            md_of(s)?,
+            null_engine(),
+            key,
+        )
+    }
+    if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+    set_padding(pctx, s)?
+    // SAFETY: `sig` and `msg` are readable for their lengths.
+    let done = unsafe { c.EVP_DigestVerify(ctx, sig.ptr, sig.len, msg.ptr, msg.len) }
+    if done != 1 {
+        // A bad signature carries no detail, by design.
+        error.clear()
+        return Err(CryptoError.BadSignature)
+    }
+    Ok()
+}
+
+/// An RSA public key (any size aws-lc accepts, 1024 to 16384 bits).
+pub const RsaPublicKey = @send(true) linear struct {
+    p: *mut c.EVP_PKEY,
+
+    /// Wraps an RSA key the caller owns a reference to (for `std.crypto.keys` and `pke`).
+    pub(package) fn wrap(p: *mut c.EVP_PKEY) Self { Self { p: p } }
+
+    /// The raw handle, borrowed (for `std.crypto.pke`).
+    pub(package) fn raw(self: &Self) *mut c.EVP_PKEY { self.p }
+
+    /// The modulus size in bits.
+    pub fn bits(self: &Self) u32 { key_bits(self.p) }
+
+    /// A second handle on the same key (`EVP_PKEY_up_ref`).
+    pub fn clone(self: &Self) RsaPublicKey { RsaPublicKey { p: up_ref(self.p) } }
+
+    /// An RSA public key from its SubjectPublicKeyInfo DER (`BadKey` for another kind of key).
+    pub fn from_spki_der(der: []u8) CryptoError!RsaPublicKey {
+        let k = PublicKey.from_spki_der(der)?
+        let r = k.as_rsa()
+        k.deinit()
+        match r {
+            Some(key) => Ok(key),
+            None => Err(CryptoError.BadKey),
+        }
+    }
+
+    /// Appends this key's SubjectPublicKeyInfo DER to `out`.
+    pub fn to_spki_der(self: &Self, out: &mut List(u8)) CryptoError!void {
+        let k = PublicKey.wrap(up_ref(self.p))
+        let r = k.to_spki_der(out)
+        k.deinit()
+        r
+    }
+
+    /// Checks `sig` over `msg` under `scheme`.  `Err(BadSignature)` when it does not verify.
+    pub fn verify(self: &Self, comptime scheme: RsaSig, msg: []u8, sig: []u8) CryptoError!void {
+        verify_with(self.p, scheme, msg, sig)
+    }
+
+    pub fn deinit(self: Self) void {
+        let RsaPublicKey { p } = self
+        release(p)
+    }
+}
+
+/// An RSA private key: never printed, wiped by aws-lc when the last handle goes.
+pub const RsaPrivateKey = @send(true) linear struct {
+    p: *mut c.EVP_PKEY,
+
+    /// Why `fmt` refuses to print this type (a compile error).
+    pub const NO_FORMAT: []u8 =
+        "`RsaPrivateKey` cannot be formatted: it is private key material (help: print `key.bits()` instead)"
+
+    /// Wraps an RSA key the caller owns a reference to (for `std.crypto.keys`).
+    pub(package) fn wrap(p: *mut c.EVP_PKEY) Self { Self { p: p } }
+
+    /// The raw handle, borrowed (for `std.crypto.pke`).
+    pub(package) fn raw(self: &Self) *mut c.EVP_PKEY { self.p }
+
+    /// Makes a new key with public exponent 65537.
+    pub fn generate(bits: RsaBits) CryptoError!RsaPrivateKey {
+        // SAFETY: a fresh context or NULL; no engine.
+        let ctx = unsafe { c.EVP_PKEY_CTX_new_id(c.EVP_PKEY_RSA, null_engine()) }
+            ?? return Err(error.take(CryptoError.Rng))
+        var out: ?*mut c.EVP_PKEY = None
+        // SAFETY: `ctx` is live and freed once below; `out` is ours.
+        let ok = unsafe {
+            c.EVP_PKEY_keygen_init(ctx) == 1 and
+                c.EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits_of(bits)) == 1 and
+                c.EVP_PKEY_keygen(ctx, &mut out as *mut ?*mut c.EVP_PKEY) == 1
+        }
+        // SAFETY: `ctx` is released once.
+        unsafe { c.EVP_PKEY_CTX_free(ctx) }
+        if not ok { return Err(error.take(CryptoError.Rng)) }
+        Ok(RsaPrivateKey { p: out ?? return Err(CryptoError.Rng) })
+    }
+
+    pub fn bits(self: &Self) u32 { key_bits(self.p) }
+
+    /// Appends the SubjectPublicKeyInfo DER of the public half to `out`.
+    pub fn public_spki_der(self: &Self, out: &mut List(u8)) CryptoError!void {
+        let p = self.public()
+        let r = p.to_spki_der(out)
+        p.deinit()
+        r
+    }
+
+    /// A second handle on the same key.
+    pub fn clone(self: &Self) RsaPrivateKey { RsaPrivateKey { p: up_ref(self.p) } }
+
+    /// The public half (shares the key; aws-lc keeps both halves in one object).
+    pub fn public(self: &Self) RsaPublicKey { RsaPublicKey { p: up_ref(self.p) } }
+
+    /// Appends the signature of `msg` under `scheme` to `out`.  `BadKey` under 2048 bits.
+    pub fn sign(
+        self: &Self,
+        comptime scheme: RsaSig,
+        msg: []u8,
+        out: &mut List(u8),
+    ) CryptoError!void {
+        sign_with(self.p, scheme, msg, out)
+    }
+
+    pub fn deinit(self: Self) void {
+        let RsaPrivateKey { p } = self
+        release(p)
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+import std.crypto.keys.PrivateKey
+import std.crypto.keys.PublicKey
+import std.crypto.testdata as td
+import std.mem
+
+const Allocator = mem.Allocator
+
+fn unhex_digit(b: u8) u8 {
+    if b >= 97 { return b -% 87 }
+    b -% 48
+}
+
+/// Decodes lowercase hex (test vectors).
+pub(package) fn unhex(text: []u8, out: &mut List(u8)) void {
+    var i: usize = 0
+    while i +% 1 < text.len {
+        let hi = *(text.get(i) ?? return)
+        let lo = *(text.get(i +% 1) ?? return)
+        let byte = [(unhex_digit(hi) << 4) | unhex_digit(lo)]
+        let _ = out.extend_from_slice(&byte)
+        i = i +% 2
+    }
+}
+
+fn same(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i = i +% 1
+    }
+    true
+}
+
+fn holds_rsa(o: ?RsaPrivateKey) bool {
+    match o {
+        Some(k) => {
+            k.deinit()
+            true
+        },
+        None => false,
+    }
+}
+
+fn holds_rsa_public(o: ?RsaPublicKey) bool {
+    match o {
+        Some(k) => {
+            k.deinit()
+            true
+        },
+        None => false,
+    }
+}
+
+fn bad_signature(r: CryptoError!void) bool {
+    match r {
+        Err(CryptoError.BadSignature) => true,
+        _ => false,
+    }
+}
+
+// `openssl dgst -sha256 -sign tests/data/crypto/rsa.pkcs8.pem` over "attack at dawn".
+const KAT_PKCS1_SHA256: []u8 =
+    "529092c5265166d79e3e42c264b6fc7a740d853a874587bf6bfb27d723bb68192a8c2f86ec75072d53de93f690aed31d5cd5bf09c758ce5a9fd35bd6bd5572fde179d6f99c76d37f4998927036ce53f6d5df8a686f7db7b0508b706400eff4081fb74245e385b089122ea9bed5a8dbc833f878a32493e5a896f0bcfa2c2ce5887ba4473d118abcef548db03da6cb4e762b4982377c8aa5cc6f55a886b0d925161650bdbd0838c50231829717036a583fe6d4671b2e8a1700d94560561c0c6ad3b724dd82dffc68dc6258c3cceb6229df0a7d5f166507c51d540d232458b393a8b3b2295a5253bc329a849296337df12192905053a190e04b6461590f6cdfc5b9"
+
+const KAT_PKCS1_SHA384: []u8 =
+    "4938d3d5e7b893a3572e1f8c5cb3d95fff1a44fbe879e4db15e3e0d584d898e78720941ed66201a0acaa3f49eb2626b4034b634081ad445f42865385c3818c72304abf3ef153aa4c353121e12de967feb4bebc918432cc27d8240007b3b462470d8b6c92db43570dabdcaa443c18b394589187741dddad897bb4f8895c16f86554bc95de374dac54c6955bfdc73309dd1fe1ae02d7e839b55a00ff231467121d7f5fbccc1ffe543231b8b9f103ade0f86ef59585f2c57302aa0c5a2747ebe50ef1fef008d7fc392c73928ffb906c2d2ba159520d73aa1d9a95a143faec953d6f65d73623260220c10b18671d75967c660d297c7445052b8ca48f441af0170aea"
+
+test "PKCS#1 v1.5 SHA-256 and SHA-384 signatures match openssl's, byte for byte" (
+    alloc: Allocator,
+) {
+    let k = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer k.deinit()
+    let rsa = k.as_rsa() ?? return Err(CryptoError.BadKey)
+    defer rsa.deinit()
+    var want = List(u8).init(alloc)
+    defer want.deinit()
+    var got = List(u8).init(alloc)
+    defer got.deinit()
+    unhex(KAT_PKCS1_SHA256, &mut want)
+    rsa.sign(RsaSig.Pkcs1Sha256, "attack at dawn", &mut got)?
+    testing.expect_eq([]u8, want.as_slice(), got.as_slice())?
+    want.truncate(0)
+    got.truncate(0)
+    unhex(KAT_PKCS1_SHA384, &mut want)
+    rsa.sign(RsaSig.Pkcs1Sha384, "attack at dawn", &mut got)?
+    testing.expect_eq([]u8, want.as_slice(), got.as_slice())?
+    let pubk = rsa.public()
+    defer pubk.deinit()
+    pubk.verify(RsaSig.Pkcs1Sha384, "attack at dawn", want.as_slice())?
+}
+
+test "every scheme signs and verifies; another scheme, message or key is BadSignature" (
+    alloc: Allocator,
+) {
+    let k = PrivateKey.from_pem(td.RSA_PKCS8)?
+    defer k.deinit()
+    let rsa = k.as_rsa() ?? return Err(CryptoError.BadKey)
+    defer rsa.deinit()
+    let pubk = rsa.public()
+    defer pubk.deinit()
+    var sig = List(u8).init(alloc)
+    defer sig.deinit()
+    rsa.sign(RsaSig.PssSha256, "m", &mut sig)?
+    pubk.verify(RsaSig.PssSha256, "m", sig.as_slice())?
+    testing.expect(bad_signature(pubk.verify(RsaSig.PssSha256, "n", sig.as_slice())))?
+    testing.expect(bad_signature(pubk.verify(RsaSig.Pkcs1Sha256, "m", sig.as_slice())))?
+    testing.expect(bad_signature(pubk.verify(RsaSig.PssSha384, "m", sig.as_slice())))?
+    var s2 = List(u8).init(alloc)
+    defer s2.deinit()
+    rsa.sign(RsaSig.PssSha256, "m", &mut s2)?
+    testing.expect(not same(sig.as_slice(), s2.as_slice()))?
+    pubk.verify(RsaSig.PssSha256, "m", s2.as_slice())?
+    var s3 = List(u8).init(alloc)
+    defer s3.deinit()
+    rsa.sign(RsaSig.PssSha384, "m", &mut s3)?
+    pubk.verify(RsaSig.PssSha384, "m", s3.as_slice())?
+    var s4 = List(u8).init(alloc)
+    defer s4.deinit()
+    rsa.sign(RsaSig.PssSha512, "m", &mut s4)?
+    pubk.verify(RsaSig.PssSha512, "m", s4.as_slice())?
+    var s5 = List(u8).init(alloc)
+    defer s5.deinit()
+    rsa.sign(RsaSig.Pkcs1Sha512, "m", &mut s5)?
+    pubk.verify(RsaSig.Pkcs1Sha512, "m", s5.as_slice())?
+    // A truncated signature is BadSignature too.
+    testing.expect(
+        bad_signature(pubk.verify(RsaSig.Pkcs1Sha512, "m", s5.as_slice().slice(0, 10) ?? "")),
+    )?
+}
+
+test "a generated key signs; conversions refuse other kinds" (alloc: Allocator) {
+    let g = RsaPrivateKey.generate(RsaBits.B2048)?
+    defer g.deinit()
+    testing.expect(g.bits() == 2048)?
+    var sig = List(u8).init(alloc)
+    defer sig.deinit()
+    g.sign(RsaSig.PssSha256, "hi", &mut sig)?
+    let gp = g.public()
+    defer gp.deinit()
+    gp.verify(RsaSig.PssSha256, "hi", sig.as_slice())?
+    let ec = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer ec.deinit()
+    testing.expect(not holds_rsa(ec.as_rsa()))?
+    let ecp = PublicKey.from_spki_pem(td.EC_SPKI)?
+    defer ecp.deinit()
+    testing.expect(not holds_rsa_public(ecp.as_rsa()))?
+    let rp = PublicKey.from_spki_pem(td.RSA_SPKI)?
+    defer rp.deinit()
+    let r = rp.as_rsa() ?? return Err(CryptoError.BadKey)
+    defer r.deinit()
+    testing.expect(r.bits() == 2048)?
+}

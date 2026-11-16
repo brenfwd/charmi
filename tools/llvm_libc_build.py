@@ -236,14 +236,18 @@ def git_tool() -> str:
 def fetch_source(cache: str) -> str:
     """The directory holding the source tree of ``LLVM_COMMIT`` (fetching it
     with git when needed: blobless, depth 1, only ``SRC_DIRS``)."""
-    src = os.path.join(cache, "src")
-    os.makedirs(src, exist_ok=True)
-    root = os.path.join(src, "x", SRC_PREFIX.rstrip("/"))
-    marker = os.path.join(src, "x", ".fetched-" + LLVM_COMMIT[:12])
+    return fetch_tree(os.path.join(cache, "src", "x"), SRC_DIRS, SRC_FILES)
+
+
+def fetch_tree(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) -> str:
+    """``out``/llvm-project: the directories ``dirs`` (and the files directly in their parents) of
+    ``LLVM_COMMIT``, fetched once with git (blobless, sparse, depth 1) and checked to hold ``files``.
+    tools/awslc_build.py fetches libc++'s headers with it."""
+    root = os.path.join(out, SRC_PREFIX.rstrip("/"))
+    marker = os.path.join(out, ".fetched-" + LLVM_COMMIT[:12])
     if os.path.isfile(marker):
         return root
     git = git_tool()
-    out = os.path.join(src, "x")
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(root)
     sys.stderr.write("llvm_libc_build: fetching llvm-project " + LLVM_COMMIT + " from " + LLVM_REPO + "\n")
@@ -255,13 +259,13 @@ def fetch_source(cache: str) -> str:
     g("remote", "add", "origin", LLVM_REPO)
     # cone mode: the directories, and the files directly in their parents
     # (LICENSE.TXT, llvm/CMakeLists.txt)
-    g("sparse-checkout", "set", "--cone", *SRC_DIRS)
+    g("sparse-checkout", "set", "--cone", *dirs)
     g("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", LLVM_COMMIT)
     g("checkout", "-q", "--detach", "FETCH_HEAD")
     got = g("rev-parse", "HEAD")
     if got != LLVM_COMMIT:
         sys.exit("llvm_libc_build: fetched " + got + ", not the pinned " + LLVM_COMMIT + "; refusing to build")
-    for f in SRC_FILES:
+    for f in files:
         if not os.path.isfile(os.path.join(root, f)):
             sys.exit("llvm_libc_build: the checkout has no " + f)
     shutil.rmtree(os.path.join(root, ".git"))

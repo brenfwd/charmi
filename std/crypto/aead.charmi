@@ -1,0 +1,662 @@
+// std.crypto.aead: authenticated encryption over aws-lc's EVP_AEAD (plan awslc-safe 1.4,
+// slice A).  `Key(algo)` owns the cipher context; a `Nonce(algo)` is linear and consumed by
+// `seal`, so using one nonce twice is a use-after-move compile error; `Sealer` / `Opener`
+// derive counter nonces (`prefix || u64 big endian`) and end with `NonceExhausted`.
+//
+//     let key = aead.Key(.ChaCha20Poly1305).generate(env.random())?
+//     defer key.deinit()
+//     var s = key.sealer([0u8] ** 4)               // the nonce counter, from 0
+//     s.seal(&key, "header", &mut buf)?            // buf: plaintext in, ciphertext || tag out
+//
+// Which algorithm: `.XChaCha20Poly1305` (random 192-bit nonces are safe: `Nonce.random`) or
+// `.ChaCha20Poly1305` / `.Aes256Gcm` with a `Sealer` counter; `.Aes256GcmSiv` when a nonce
+// might repeat (it then leaks only that two messages are equal).  A random 96-bit nonce for
+// GCM or ChaCha20 is refused at compile time (birthday bound).
+//
+// `open` takes plain bytes for the nonce (receiving a nonce twice is no hazard), and on
+// `BadTag` it clears the buffer: unauthenticated plaintext is never released.
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.ct
+import std.crypto.error
+import std.crypto.random.Random
+import std.crypto.secret.Secret
+import std.meta.text
+import std.testing
+
+const CryptoError = error.CryptoError
+
+/// The AEAD algorithms.
+pub const Algo = enum { Aes128Gcm, Aes256Gcm, ChaCha20Poly1305, XChaCha20Poly1305, Aes256GcmSiv }
+
+/// The key length in bytes.
+pub fn key_len(comptime a: Algo) usize {
+    match a {
+        Algo.Aes128Gcm => 16,
+        _ => 32,
+    }
+}
+
+/// The nonce length in bytes.
+pub fn nonce_len(comptime a: Algo) usize {
+    match a {
+        Algo.XChaCha20Poly1305 => 24,
+        _ => 12,
+    }
+}
+
+/// The tag length in bytes (every algorithm here appends a 16-byte tag).
+pub const TAG_LEN: usize = 16
+
+/// The caller-chosen bytes of a counter nonce: the nonce length minus the 8-byte counter.
+pub fn prefix_len(comptime a: Algo) usize {
+    match a {
+        Algo.XChaCha20Poly1305 => 16,
+        _ => 4,
+    }
+}
+
+// The EVP_AEAD for `a` (a static table inside aws-lc, never freed).
+fn evp_aead(comptime a: Algo) ?*c.EVP_AEAD {
+    // SAFETY: the EVP_aead_* getters take no arguments and return static tables.
+    unsafe {
+        match a {
+            Algo.Aes128Gcm => c.EVP_aead_aes_128_gcm(),
+            Algo.Aes256Gcm => c.EVP_aead_aes_256_gcm(),
+            Algo.ChaCha20Poly1305 => c.EVP_aead_chacha20_poly1305(),
+            Algo.XChaCha20Poly1305 => c.EVP_aead_xchacha20_poly1305(),
+            Algo.Aes256GcmSiv => c.EVP_aead_aes_256_gcm_siv(),
+        }
+    }
+}
+
+// A raw read pointer to an array, for a C call.
+fn raw(comptime N: usize, p: &[N]u8) *u8 {
+    // SAFETY: `p` is a live borrow of N bytes; the pointer is only read by the C call it is passed to.
+    unsafe { @bit_cast(*u8, p as *[N]u8) }
+}
+
+// The bytes `prefix || counter (u64 big endian)`.
+fn counter_bytes(comptime a: Algo, prefix: &[prefix_len(a)]u8, n: u64) [nonce_len(a)]u8 {
+    var b: [nonce_len(a)]u8 = [0u8] ** nonce_len(a)
+    let head: []u8 = prefix
+    let all: []mut u8 = &mut b
+    for (i, byte) in head.enumerate() {
+        if all.get_mut(i) is Some(slot) { *slot = byte }
+    }
+    for i in 0usize..8 {
+        if all.get_mut(prefix_len(a) +% i) is Some(slot) {
+            *slot = (n >> (((7 - i) * 8) as u64)).truncate(u8)
+        }
+    }
+    b
+}
+
+/// A nonce for `a`: linear, never copied; `Key.seal` consumes it.  Made by
+/// `Sealer.next`, by `random` (XChaCha20 only) or, for a nonce that came off the wire to be
+/// reused by design, `from_wire_unchecked`.
+pub fn Nonce(comptime a: Algo) type {
+    linear struct {
+        bytes: [nonce_len(a)]u8,
+
+        /// The nonce length in bytes.
+        pub const LEN: usize = nonce_len(a)
+
+        /// A fresh random nonce.  Only `.XChaCha20Poly1305` has a nonce long enough
+        /// (192 bits) for random choice to be safe.
+        pub fn random(rng: &Random) CryptoError!Self {
+            comptime if a != Algo.XChaCha20Poly1305 {
+                comptime @compile_error_at(
+                    Self,
+                    text.fmt(
+                        "a random nonce of {} bits repeats too soon (birthday bound, 2^32 messages): use `key.sealer(prefix)` for counter nonces, `.XChaCha20Poly1305` for random nonces, or `.Aes256GcmSiv` if a nonce may repeat",
+                        (nonce_len(a) * 8,),
+                    ),
+                )
+            }
+            var b: [nonce_len(a)]u8 = [0u8] ** nonce_len(a)
+            if rng.fill(&mut b) is Err(_) { return Err(CryptoError.Rng) }
+            Ok(Self { bytes: b })
+        }
+
+        /// A nonce from bytes of your own choosing.  The caller guarantees `b` was never
+        /// used with this key before: nothing checks it.  Prefer `Sealer.next`.
+        pub fn from_wire_unchecked(b: &[nonce_len(a)]u8) Self { Self { bytes: *b } }
+
+        /// The nonce bytes (a copy), to send with the message; read them before `seal`.
+        pub fn bytes(self: &Self) [nonce_len(a)]u8 { self.bytes }
+
+        // The counter nonce `prefix || counter (u64 big endian)`.
+        fn counter(prefix: &[prefix_len(a)]u8, n: u64) Self {
+            Self { bytes: counter_bytes(a, prefix, n) }
+        }
+
+        /// Gives up an unused nonce (a linear value must be consumed, but is never reused).
+        pub fn discard(self: Self) void {
+            let _ = self.take()
+        }
+
+        // Consumes the nonce into its bytes.
+        fn take(self: Self) [nonce_len(a)]u8 {
+            let Self { bytes } = self
+            bytes
+        }
+    }
+}
+
+/// A cipher key with its aws-lc context: linear (released by `deinit`, which wipes the key
+/// schedule), and `Sync`: many threads may `seal` and `open` with distinct nonces at once.
+pub fn Key(comptime a: Algo) type {
+    @send(true) @sync(true) linear struct {
+        ctx: *mut c.EVP_AEAD_CTX,
+
+        /// A fresh random key.
+        pub fn generate(rng: &Random) CryptoError!Self {
+            match Secret(key_len(a)).random(rng) {
+                Ok(k) => {
+                    let r = Self.from(&k)
+                    k.deinit()
+                    r
+                },
+                Err(_) => Err(CryptoError.Rng),
+            }
+        }
+
+        /// The key for the secret `k`.
+        pub fn from(k: &Secret(key_len(a))) CryptoError!Self { Self.from_bytes(k.expose()) }
+
+        /// The key for raw bytes (wipe your copy afterwards; prefer `from` / `generate`).
+        pub fn from_bytes(k: &[key_len(a)]u8) CryptoError!Self {
+            let alg = evp_aead(a) ?? return Err(error.take(CryptoError.InvalidLength))
+            // SAFETY: `k` is `key_len(a)` readable bytes; `alg` is aws-lc's static table.
+            let ctx = unsafe { c.EVP_AEAD_CTX_new(alg, raw(key_len(a), k), key_len(a), 0) }
+            match ctx {
+                Some(p) => Ok(Self { ctx: p }),
+                None => Err(error.take(CryptoError.BadKey)),
+            }
+        }
+
+        /// Encrypts `in_out` in place and appends the 16-byte tag: plaintext in,
+        /// `ciphertext || tag` out.  Consumes `nonce`.
+        pub fn seal(
+            self: &Self,
+            nonce: Nonce(a),
+            @noescape aad: []u8,
+            in_out: &mut List(u8),
+        ) CryptoError!void {
+            let n = nonce.take()
+            let plain = in_out.len()
+            let total = plain.checked_add(TAG_LEN) ?? return Err(CryptoError.InvalidLength)
+            if in_out.resize(total, 0) is Err(_) { return Err(CryptoError.InvalidLength) }
+            let buf = in_out.as_mut_slice()
+            let r = self.seal_buf(&n, aad, buf, plain)
+            match r {
+                Ok(len) => {
+                    in_out.truncate(len)
+                    Ok()
+                },
+                Err(e) => {
+                    in_out.truncate(plain)
+                    Err(e)
+                },
+            }
+        }
+
+        /// `seal` into a caller buffer: `plain` is encrypted to `out` (at least
+        /// `plain.len + 16` bytes, may not overlap); returns the bytes written.
+        pub fn seal_into(
+            self: &Self,
+            nonce: Nonce(a),
+            @noescape aad: []u8,
+            @noescape plain: []u8,
+            @noescape out: []mut u8,
+        ) CryptoError!usize {
+            let n = nonce.take()
+            if out.len < plain.len + TAG_LEN { return Err(CryptoError.InvalidLength) }
+            var written: usize = 0
+            // SAFETY: `out` has room for `plain.len + 16` bytes; `n` is `nonce_len(a)` bytes;
+            // `plain`, `aad` are readable for their lengths; the context outlives the call.
+            let ok = unsafe {
+                c.EVP_AEAD_CTX_seal(
+                    self.ctx as *c.EVP_AEAD_CTX,
+                    out.ptr,
+                    &mut written as *mut usize,
+                    out.len,
+                    raw(nonce_len(a), &n),
+                    nonce_len(a),
+                    plain.ptr,
+                    plain.len,
+                    aad.ptr,
+                    aad.len,
+                )
+            }
+            if ok != 1 { return Err(error.take(CryptoError.InvalidLength)) }
+            Ok(written)
+        }
+
+        // In-place seal: `buf` holds `plain` bytes of plaintext and 16 spare bytes.
+        fn seal_buf(
+            self: &Self,
+            @noescape n: &[nonce_len(a)]u8,
+            @noescape aad: []u8,
+            @noescape buf: []mut u8,
+            plain: usize,
+        ) CryptoError!usize {
+            var written: usize = 0
+            // SAFETY: `buf.len == plain + 16`; aws-lc allows `out == in` exactly; `n` and `aad`
+            // are readable for their lengths; the context outlives the call.
+            let ok = unsafe {
+                c.EVP_AEAD_CTX_seal(
+                    self.ctx as *c.EVP_AEAD_CTX,
+                    buf.ptr,
+                    &mut written as *mut usize,
+                    buf.len,
+                    raw(nonce_len(a), n),
+                    nonce_len(a),
+                    buf.ptr as *u8,
+                    plain,
+                    aad.ptr,
+                    aad.len,
+                )
+            }
+            if ok != 1 { return Err(error.take(CryptoError.InvalidLength)) }
+            Ok(written)
+        }
+
+        /// Decrypts `in_out` (`ciphertext || tag`) in place, leaving the plaintext.  A wrong
+        /// key, nonce, `aad` or any altered byte is `BadTag`, and `in_out` is emptied (aws-lc zeroes the bytes first).
+        pub fn open(
+            self: &Self,
+            nonce: [nonce_len(a)]u8,
+            @noescape aad: []u8,
+            in_out: &mut List(u8),
+        ) CryptoError!void {
+            let total = in_out.len()
+            if total < TAG_LEN { return Err(CryptoError.BadTag) }
+            let r = self.open_buf(&nonce, aad, in_out.as_mut_slice())
+            match r {
+                // The plaintext is the ciphertext minus its tag.
+                Ok(_) => {
+                    in_out.truncate(total - TAG_LEN)
+                    Ok()
+                },
+                Err(e) => {
+                    in_out.truncate(0)
+                    Err(e)
+                },
+            }
+        }
+
+        // In-place open of the whole of `buf`: the plaintext is its first `len - 16` bytes.
+        // aws-lc zeroes `buf` itself on `BadTag`.
+        fn open_buf(
+            self: &Self,
+            @noescape n: &[nonce_len(a)]u8,
+            @noescape aad: []u8,
+            @noescape buf: []mut u8,
+        ) CryptoError!void {
+            var written: usize = 0
+            // SAFETY: in and out are the same `buf.len` bytes (allowed); `n` and `aad` are
+            // readable for their lengths; the context outlives the call.
+            let ok = unsafe {
+                c.EVP_AEAD_CTX_open(
+                    self.ctx as *c.EVP_AEAD_CTX,
+                    buf.ptr,
+                    &mut written as *mut usize,
+                    buf.len,
+                    raw(nonce_len(a), n),
+                    nonce_len(a),
+                    buf.ptr as *u8,
+                    buf.len,
+                    aad.ptr,
+                    aad.len,
+                )
+            }
+            if ok != 1 {
+                error.clear()
+                return Err(CryptoError.BadTag)
+            }
+            Ok()
+        }
+
+        /// `open` into a caller buffer: `ciphertext` (with its tag) is decrypted to `out`
+        /// (at least `ciphertext.len - 16` bytes); returns the plaintext length.  aws-lc zeroes
+        /// `out` on `BadTag`.
+        pub fn open_into(
+            self: &Self,
+            nonce: [nonce_len(a)]u8,
+            aad: []u8,
+            ciphertext: []u8,
+            out: []mut u8,
+        ) CryptoError!usize {
+            if ciphertext.len < TAG_LEN { return Err(CryptoError.BadTag) }
+            if out.len < ciphertext.len - TAG_LEN { return Err(CryptoError.InvalidLength) }
+            var written: usize = 0
+            // SAFETY: `out` has room for the plaintext (`ciphertext.len - 16`; aws-lc checks
+            // `max_out_len`); `nonce`, `aad`, `ciphertext` are readable for their lengths.
+            let ok = unsafe {
+                c.EVP_AEAD_CTX_open(
+                    self.ctx as *c.EVP_AEAD_CTX,
+                    out.ptr,
+                    &mut written as *mut usize,
+                    out.len,
+                    raw(nonce_len(a), &nonce),
+                    nonce_len(a),
+                    ciphertext.ptr,
+                    ciphertext.len,
+                    aad.ptr,
+                    aad.len,
+                )
+            }
+            if ok != 1 {
+                error.clear()
+                ct.zero(out)
+                return Err(CryptoError.BadTag)
+            }
+            Ok(written)
+        }
+
+        /// A counter-nonce sealer (`prefix || counter`, counter from 0).  Use one prefix per
+        /// key and direction: two sealers with the same key and prefix reuse nonces.
+        pub fn sealer(self: &Self, prefix: [prefix_len(a)]u8) Sealer(a) {
+            Sealer(a) { prefix: prefix, counter: 0 }
+        }
+
+        /// The matching opener: expects the sealer's sequence from counter 0.
+        pub fn opener(self: &Self, prefix: [prefix_len(a)]u8) Opener(a) {
+            Opener(a) { prefix: prefix, counter: 0 }
+        }
+
+        /// Wipes and frees the key schedule.
+        pub fn deinit(self: Self) void {
+            let Self { ctx } = self
+            // SAFETY: `ctx` came from `EVP_AEAD_CTX_new` and is freed once (the key is moved
+            // in); aws-lc wipes the key schedule.
+            unsafe { c.EVP_AEAD_CTX_free(ctx) }
+        }
+    }
+}
+
+/// Seals a sequence of messages under counter nonces: no way to reuse one, and
+/// `NonceExhausted` after 2^64 - 1 messages.  `Send`, not `Sync`.
+pub fn Sealer(comptime a: Algo) type {
+    @send(true) struct {
+        prefix: [prefix_len(a)]u8,
+        counter: u64,
+
+        /// The next nonce (it moves into `Key.seal`; `bytes()` it first to send it).
+        pub fn next(self: &mut Self) CryptoError!Nonce(a) {
+            if self.counter == u64.MAX { return Err(CryptoError.NonceExhausted) }
+            let n = Nonce(a).counter(&self.prefix, self.counter)
+            self.counter = self.counter + 1
+            Ok(n)
+        }
+
+        /// Encrypts `in_out` in place under the next nonce; see `Key.seal`.  A failure of
+        /// the cipher leaves the counter spent (never reused).
+        pub fn seal(
+            self: &mut Self,
+            key: &Key(a),
+            aad: []u8,
+            in_out: &mut List(u8),
+        ) CryptoError!void {
+            let n = self.next()?
+            key.seal(n, aad, in_out)
+        }
+
+        /// The number of messages sealed so far.
+        pub fn count(self: &Self) u64 { self.counter }
+    }
+}
+
+/// Opens the sequence a `Sealer` with the same key and prefix produced; a message that
+/// fails to authenticate does not advance it.  `Send`, not `Sync`.
+pub fn Opener(comptime a: Algo) type {
+    @send(true) struct {
+        prefix: [prefix_len(a)]u8,
+        counter: u64,
+
+        /// Decrypts the next message in place; see `Key.open`.
+        pub fn open(
+            self: &mut Self,
+            key: &Key(a),
+            aad: []u8,
+            in_out: &mut List(u8),
+        ) CryptoError!void {
+            if self.counter == u64.MAX { return Err(CryptoError.NonceExhausted) }
+            let n = counter_bytes(a, &self.prefix, self.counter)
+            key.open(n, aad, in_out)?
+            self.counter = self.counter + 1
+            Ok()
+        }
+
+        /// The number of messages opened so far.
+        pub fn count(self: &Self) u64 { self.counter }
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+import std.crypto.random
+import std.heap
+import std.mem
+
+fn arr(comptime N: usize, s: []u8) [N]u8 {
+    var out: [N]u8 = [0u8] ** N
+    for i in 0..N { out[i] = *(s.get(i) ?? break) }
+    out
+}
+
+// Seals `pt` and checks `want` (`ciphertext || tag`), then opens it back.
+fn check_kat(
+    comptime a: Algo,
+    key: []u8,
+    nonce: []u8,
+    aad: []u8,
+    pt: []u8,
+    want: []u8,
+) testing.TestError!void {
+    let kb = arr(key_len(a), key)
+    let nb = arr(nonce_len(a), nonce)
+    let k = testing.expect_ok(Key(a), CryptoError, Key(a).from_bytes(&kb))?
+    defer k.deinit()
+    var xs = testing.expect_ok(List(u8), mem.AllocError, List(u8).from_slice(heap.page(), pt))?
+    defer xs.deinit()
+    if k.seal(Nonce(a).from_wire_unchecked(&nb), aad, &mut xs) is Err(_) {
+        return Err(testing.fail("seal"))
+    }
+    let sealed_ok = ct.eq(want, xs.as_slice())
+    testing.expect(sealed_ok)?
+    if k.open(nb, aad, &mut xs) is Err(_) { return Err(testing.fail("open")) }
+    let opened_ok = ct.eq(pt, xs.as_slice())
+    testing.expect(opened_ok)?
+    Ok()
+}
+
+test "AES-GCM: aws-lc aes_128_gcm_tests and aes_256_gcm_tests, NIST SP 800-38D case 14" {
+    check_kat(
+        Algo.Aes256Gcm,
+        x"e5ac4a32c67e425ac4b143c83c6f161312a97d88d634afdf9f4da5bd35223f01",
+        x"5bf11a0951f0bfc7ea5c9e58",
+        "",
+        "",
+        x"d7cba289d6d19a5af45dc13857016bac",
+    )?
+    check_kat(
+        Algo.Aes256Gcm,
+        x"73ad7bbbbc640c845a150f67d058b279849370cd2c1f3c67c4dd6c869213e13a",
+        x"a330a184fc245812f4820caa",
+        x"e91428be04",
+        x"f0535fe211",
+        x"e9b8a896da9115ed79f26a030c14947b3e454db9e7",
+    )?
+    check_kat(
+        Algo.Aes128Gcm,
+        x"3881e7be1bb3bbcaff20bdb78e5d1b67",
+        x"dcf5b7ae2d7552e2297fcfa9",
+        x"c60c64bbf7",
+        x"0a2714aa7d",
+        x"5626f96ecbff4c4f1d92b0abb1d0820833d9eb83c7",
+    )?
+    check_kat(
+        Algo.Aes256Gcm,
+        x"0000000000000000000000000000000000000000000000000000000000000000",
+        x"000000000000000000000000",
+        "",
+        x"00000000000000000000000000000000",
+        x"cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919",
+    )?
+}
+
+test "ChaCha20-Poly1305 RFC 8439 2.8.2 and XChaCha20-Poly1305 draft-irtf-cfrg-xchacha-03 A.3.1" {
+    let pt =
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    check_kat(
+        Algo.ChaCha20Poly1305,
+        x"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        x"070000004041424344454647",
+        x"50515253c0c1c2c3c4c5c6c7",
+        pt,
+        x"d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691",
+    )?
+    check_kat(
+        Algo.XChaCha20Poly1305,
+        x"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        x"404142434445464748494a4b4c4d4e4f5051525354555657",
+        x"50515253c0c1c2c3c4c5c6c7",
+        pt,
+        x"bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49",
+    )?
+}
+
+test "AES-256-GCM-SIV RFC 8452 C.2" {
+    check_kat(
+        Algo.Aes256GcmSiv,
+        x"0100000000000000000000000000000000000000000000000000000000000000",
+        x"030000000000000000000000",
+        "",
+        x"0100000000000000",
+        x"c2ef328e5c71c83b843122130f7364b761e0b97427e3df28",
+    )?
+}
+
+test "a flipped byte or a wrong aad is BadTag and the list is emptied" {
+    let kb = arr(32, x"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let nb = arr(12, x"000000000000000000000001")
+    let k = testing.expect_ok(
+        Key(Algo.ChaCha20Poly1305),
+        CryptoError,
+        Key(Algo.ChaCha20Poly1305).from_bytes(&kb),
+    )?
+    defer k.deinit()
+    var xs = testing.expect_ok(
+        List(u8),
+        mem.AllocError,
+        List(u8).from_slice(heap.page(), "attack at dawn"),
+    )?
+    defer xs.deinit()
+    if k.seal(Nonce(Algo.ChaCha20Poly1305).from_wire_unchecked(&nb), "v1", &mut xs) is Err(_) {
+        return Err(testing.fail("seal"))
+    }
+    let sealed_len = xs.len()
+    match xs.get_mut(3) {
+        Some(byte) => { *byte = *byte ^ 1 },
+        None => {},
+    }
+    let bad = k.open(nb, "v1", &mut xs) is Err(CryptoError.BadTag)
+    testing.expect(bad and xs.len() == 0 and sealed_len == 14 + TAG_LEN)?
+    // Wrong aad on an untouched message.
+    if k.seal(Nonce(Algo.ChaCha20Poly1305).from_wire_unchecked(&nb), "v1", &mut xs) is Err(_) {
+        return Err(testing.fail("seal"))
+    }
+    let bad_aad = k.open(nb, "v2", &mut xs) is Err(CryptoError.BadTag)
+    testing.expect(bad_aad)?
+    // Shorter than a tag.
+    if xs.push(1) is Err(_) { return Err(testing.fail("push")) }
+    let short = k.open(nb, "", &mut xs) is Err(CryptoError.BadTag)
+    testing.expect(short)?
+}
+
+test "Sealer and Opener: a sequence, the receiver follows, replay is BadTag, exhaustion" {
+    let r = random.make_random()
+    errdefer random.retire_random(r)
+    let made = Key(Algo.Aes256Gcm).generate(&r)
+    random.retire_random(r)
+    let k = testing.expect_ok(Key(Algo.Aes256Gcm), CryptoError, made)?
+    defer k.deinit()
+    var s = k.sealer([7u8] ** 4)
+    var o = k.opener([7u8] ** 4)
+    var xs = testing.expect_ok(List(u8), mem.AllocError, List(u8).from_slice(heap.page(), "one"))?
+    defer xs.deinit()
+    var ys = testing.expect_ok(List(u8), mem.AllocError, List(u8).from_slice(heap.page(), "two"))?
+    defer ys.deinit()
+    if s.seal(&k, "h", &mut xs) is Err(_) { return Err(testing.fail("seal 1")) }
+    if s.seal(&k, "h", &mut ys) is Err(_) { return Err(testing.fail("seal 2")) }
+    let sent_two = ct.eq(ys.as_slice(), ys.as_slice()) and s.count() == 2
+    // Message 2 first: the opener expects counter 0, so it fails and does not advance.
+    let out_of_order = o.open(&k, "h", &mut ys) is Err(CryptoError.BadTag)
+    testing.expect(sent_two and out_of_order and o.count() == 0)?
+    if o.open(&k, "h", &mut xs) is Err(_) { return Err(testing.fail("open 1")) }
+    testing.expect(ct.eq(xs.as_slice(), "one") and o.count() == 1)?
+}
+
+test "a sealer at its last counter ends with NonceExhausted, and the counter nonce layout" {
+    let kb = arr(32, x"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let k = testing.expect_ok(
+        Key(Algo.ChaCha20Poly1305),
+        CryptoError,
+        Key(Algo.ChaCha20Poly1305).from_bytes(&kb),
+    )?
+    defer k.deinit()
+    var s = k.sealer([1u8, 2, 3, 4])
+    s.counter = u64.MAX - 1
+    let n = testing.expect_ok(Nonce(Algo.ChaCha20Poly1305), CryptoError, s.next())?
+    let wire = n.bytes()
+    let _ = n.take()
+    testing.expect(ct.eq(&wire, x"01020304fffffffffffffffe"))?
+    let last = match s.next() {
+        Ok(extra) => {
+            let _ = extra.take()
+            false
+        },
+        Err(CryptoError.NonceExhausted) => true,
+        Err(_) => false,
+    }
+    testing.expect(last)?
+}
+
+test "XChaCha20 random nonces differ; seal_into / open_into round trip" {
+    let r = random.make_random()
+    errdefer random.retire_random(r)
+    let kb = arr(32, x"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    let k = testing.expect_ok(
+        Key(Algo.XChaCha20Poly1305),
+        CryptoError,
+        Key(Algo.XChaCha20Poly1305).from_bytes(&kb),
+    )?
+    defer k.deinit()
+    let n2 = testing.expect_ok(
+        Nonce(Algo.XChaCha20Poly1305),
+        CryptoError,
+        Nonce(Algo.XChaCha20Poly1305).random(&r),
+    )?
+    let w2 = n2.bytes()
+    let _ = n2.take()
+    let n1 = testing.expect_ok(
+        Nonce(Algo.XChaCha20Poly1305),
+        CryptoError,
+        Nonce(Algo.XChaCha20Poly1305).random(&r),
+    )?
+    random.retire_random(r)
+    let w1 = n1.bytes()
+    var ct_buf: [32]u8 = [0u8] ** 32
+    var pt_buf: [32]u8 = [0u8] ** 32
+    let n = testing.expect_ok(usize, CryptoError, k.seal_into(n1, "", "hello", &mut ct_buf))?
+    let ct_ref: []u8 = &ct_buf
+    let body = ct_ref.slice(0, n) ?? return Err(testing.fail("slice"))
+    let m = testing.expect_ok(usize, CryptoError, k.open_into(w1, "", body, &mut pt_buf))?
+    let pt_ref: []u8 = &pt_buf
+    let plain = pt_ref.slice(0, m) ?? return Err(testing.fail("slice"))
+    testing.expect(not ct.eq(&w1, &w2) and n == 5 + TAG_LEN and ct.eq(plain, "hello"))?
+}

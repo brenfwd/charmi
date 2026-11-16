@@ -313,13 +313,13 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("libc-here", r.stderr)
 
     def test_a_long_import_chain_to_openssl_checks_clean(self):
-        # nesting 1..N: std.crypto.aes is available in static builds (phase 7e,
+        # nesting 1..N: std.crypto.aead (aws-lc) is available in static builds (phase 7e,
         # D-459), however deep the importing chain is; the failure, if any, is the link's
         pkg = os.path.join(self.d, "chain")
         write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "chain"\n\n[build]\nstatic = true\n')
         n = 60
         for k in range(n):
-            nxt = "import m" + str(k + 1) + "\n" if k + 1 < n else "import std.crypto.aes\n"
+            nxt = "import m" + str(k + 1) + "\n" if k + 1 < n else "import std.crypto.aead\n"
             write(os.path.join(pkg, "src", f"m{k}.charmi"), nxt + f"pub fn step{k}() u32 {{ {k} }}\n")
         write(os.path.join(pkg, "src", "main.charmi"), "import m0\npub fn main() i32 {\n    let _ = m0.step0()\n    0\n}\n")
         r = charmi0(["check"], cwd=pkg)
@@ -651,19 +651,6 @@ def patched_entrypoints(arch: str) -> set[str]:
     return (have - removed) | added
 
 
-def openssl_names() -> set[str]:
-    out: set[str] = set()
-    with open(os.path.join(REPO, "packages", "crypto", "src", "openssl.charmi"), encoding="utf-8") as f:
-        for line in f:
-            m = re.match(r"^\s+fn (\w+)\(", line)
-            if m:
-                out.add(m.group(1))
-    return out
-
-
-OPENSSL = openssl_names()
-
-
 def setUpModule() -> None:
     if not sys.platform.startswith("linux"):
         raise unittest.SkipTest("static executables are Linux-only (decisions D-447)")
@@ -688,8 +675,7 @@ class ProbeTests(unittest.TestCase):
             self.assertNotIn(n, libc)  # D-458
         self.assertNotIn("thread_main", libc)  # std's own `extern "c" fn` definition
         self.assertNotIn("EVP_CipherInit_ex", libc)
-        self.assertIn("EVP_CipherInit_ex", self.lists["openssl"])
-        self.assertEqual(len(self.lists["openssl"]), len(OPENSSL))
+        self.assertIn("EVP_CipherInit_ex", self.lists["awslc"])
         self.assertIn("kqueue", self.lists["macos"])
         self.assertNotIn("kqueue", libc)
         self.assertNotIn("__errno_location", libc)  # errno comes from the headers (D-457)

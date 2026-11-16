@@ -1,0 +1,313 @@
+// std.crypto.pem: PEM blocks over aws-lc's PEM reader (plan awslc-safe 1.9, slice P).
+//
+//     let blocks = pem.parse(alloc, text)?        // every block of `text`, in order
+//     defer blocks.deinit()
+//     for i in 0..blocks.len() {
+//         if blocks.label(i) == "CERTIFICATE" { use(blocks.der(i)) }
+//     }
+//
+// Text outside the `-----BEGIN` / `-----END` lines is ignored.  Bad base64 or a missing
+// END line is `BadEncoding`.  `encode` writes one block back (64-column lines).
+//
+// This file also holds the memory-BIO helpers that keys.charmi and x509.charmi share.
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+
+// The longest label read: PEM labels are a few words; aws-lc's own limit is 255.
+const LABEL_MAX: usize = 255
+// An empty C string: the PEM header lines.
+const NO_HEADER = "\0"
+
+/// The error for a failed allocation (`CryptoError` has no out-of-memory case).
+pub(package) fn oom() CryptoError {
+    // packed code 1 = library 0, reason 1: a `Backend` no aws-lc table row names.
+    error.map(1, CryptoError.Rng)
+}
+
+/// An in-memory read-only BIO over `text` (alive as long as `text` is).
+/// Release it with `bio_free`.
+pub(package) fn bio_over(text: []u8) CryptoError!*mut c.BIO {
+    let len = isize.try_from(text.len) ?? return Err(CryptoError.InvalidLength)
+    if len == 0 { return Err(CryptoError.BadEncoding) }
+    // SAFETY: `text` is `len` readable bytes; the caller keeps them alive while the BIO is.
+    let bio = unsafe { c.BIO_new_mem_buf(text.ptr, len) }
+    match bio {
+        Some(b) => Ok(b),
+        None => Err(error.take(CryptoError.BadEncoding)),
+    }
+}
+
+/// An empty writable memory BIO (released with `bio_free`).
+pub(package) fn bio_new() CryptoError!*mut c.BIO {
+    // SAFETY: a fresh BIO or NULL.
+    let method = unsafe { c.BIO_s_mem() } ?? return Err(error.take(CryptoError.Rng))
+    let bio = unsafe { c.BIO_new(method) }
+    match bio {
+        Some(b) => Ok(b),
+        None => Err(error.take(CryptoError.Rng)),
+    }
+}
+
+/// Releases `bio` (once).
+pub(package) fn bio_free(bio: *mut c.BIO) void {
+    // SAFETY: `bio` came from `bio_over` / `bio_new` and is released once, here.
+    let _ = unsafe { c.BIO_free(bio) }
+}
+
+/// Appends everything written to the memory BIO `bio` to `out`.
+pub(package) fn bio_take(bio: *mut c.BIO, out: &mut List(u8)) CryptoError!void {
+    var data: ?*u8 = None
+    var len: usize = 0
+    // SAFETY: `bio` is a live memory BIO; the two out-parameters are ours.
+    let ok = unsafe { c.BIO_mem_contents(bio, &mut data as *mut ?*u8, &mut len as *mut usize) }
+    if ok != 1 { return Err(error.take(CryptoError.Rng)) }
+    if len == 0 { return Ok() }
+    let p = data ?? return Ok()
+    // SAFETY: the BIO owns `len` readable bytes at `p`, alive until `bio_free`.
+    let bytes = unsafe { mem.from_raw_parts(u8, p, len) }
+    match out.extend_from_slice(bytes) {
+        Ok(_) => Ok(),
+        Err(_) => Err(oom()),
+    }
+}
+
+/// Copies the C string at `p` (NUL-terminated, at most `LABEL_MAX` bytes) to `out`.
+fn copy_label(p: *i8, out: &mut List(u8)) CryptoError!void {
+    // SAFETY: a `*i8` and a `*u8` are the same address.
+    let bytes = unsafe { @bit_cast(*u8, p) }
+    var n: usize = 0
+    // SAFETY: aws-lc NUL-terminates the label it returned; the scan stops at the NUL.
+    while n < LABEL_MAX and unsafe { *bytes.add(n) } != 0 { n = n +% 1 }
+    // SAFETY: the `n` bytes before the NUL are readable.
+    let label = unsafe { mem.from_raw_parts(u8, bytes, n) }
+    match out.extend_from_slice(label) {
+        Ok(_) => Ok(),
+        Err(_) => Err(oom()),
+    }
+}
+
+// Where one block's label and DER sit in `Blocks.data`.
+const Span = struct {
+    label_at: usize,
+    label_len: usize,
+    der_at: usize,
+    der_len: usize,
+}
+
+/// Every block of one PEM text: labels and DER bytes, in order.
+pub const Blocks = struct {
+    data: List(u8),
+    spans: List(Span),
+
+    /// How many blocks the text held.
+    pub fn len(self: &Self) usize { self.spans.len() }
+
+    /// The label of block `i` (`CERTIFICATE`, `PRIVATE KEY`, ...); empty when out of range.
+    pub fn label(self: &Self, i: usize) []u8 {
+        let s = self.spans.get(i) ?? return ""
+        self.data.as_slice().slice(s.label_at, s.label_at +% s.label_len) ?? ""
+    }
+
+    /// The DER bytes of block `i`; empty when out of range.
+    pub fn der(self: &Self, i: usize) []u8 {
+        let s = self.spans.get(i) ?? return ""
+        self.data.as_slice().slice(s.der_at, s.der_at +% s.der_len) ?? ""
+    }
+
+    /// Releases the blocks.
+    pub fn deinit(self: Self) void {
+        let Blocks { data, spans } = self
+        data.deinit()
+        spans.deinit()
+    }
+}
+
+/// Parses every PEM block in `text`.  No block at all is `BadEncoding`.
+pub fn parse(alloc: Allocator, text: []u8) CryptoError!Blocks {
+    var data = List(u8).init(alloc)
+    var spans = List(Span).init(alloc)
+    let bio = match bio_over(text) {
+        Ok(b) => b,
+        Err(e) => {
+            data.deinit()
+            spans.deinit()
+            return Err(e)
+        },
+    }
+    let status = read_all(bio, &mut data, &mut spans)
+    bio_free(bio)
+    match status {
+        Ok(_) => {
+            if spans.len() == 0 {
+                data.deinit()
+                spans.deinit()
+                return Err(CryptoError.BadEncoding)
+            }
+            Ok(Blocks { data: data, spans: spans })
+        },
+        Err(e) => {
+            data.deinit()
+            spans.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Reads blocks until the end of `bio`; the end of input after at least the last block is
+// not an error (aws-lc reports it as PEM_R_NO_START_LINE).
+fn read_all(bio: *mut c.BIO, data: &mut List(u8), spans: &mut List(Span)) CryptoError!void {
+    error.clear()
+    while true {
+        var name: ?*mut i8 = None
+        var header: ?*mut i8 = None
+        var body: ?*mut u8 = None
+        var body_len: i64 = 0
+        // SAFETY: `bio` is live; the out-parameters are ours; on success aws-lc allocated the
+        // three results, which are released below.
+        let ok = unsafe {
+            c.PEM_read_bio(
+                bio,
+                &mut name as *mut ?*mut i8,
+                &mut header as *mut ?*mut i8,
+                &mut body as *mut ?*mut u8,
+                &mut body_len as *mut i64,
+            )
+        }
+        if ok != 1 {
+            let e = error.take(CryptoError.BadEncoding)
+            if spans.len() > 0 and at_end(e) { return Ok() }
+            return Err(CryptoError.BadEncoding)
+        }
+        let r = keep(name, body, body_len, data, spans)
+        free_c_string(name)
+        free_c_string(header)
+        // SAFETY: `body` was allocated by PEM_read_bio and is freed once.
+        unsafe {
+            if body is Some(p) { c.OPENSSL_free(p) }
+        }
+        r?
+    }
+    Ok()
+}
+
+fn free_c_string(s: ?*mut i8) void {
+    // SAFETY: a string PEM_read_bio allocated, freed once.
+    unsafe {
+        if s is Some(p) { c.OPENSSL_free(@bit_cast(*mut u8, p)) }
+    }
+}
+
+// PEM_R_NO_START_LINE: the reader ran out of input.
+fn at_end(e: CryptoError) bool {
+    match e { CryptoError.BadEncoding => true, _ => false }
+}
+
+fn keep(
+    name: ?*mut i8,
+    body: ?*mut u8,
+    body_len: i64,
+    data: &mut List(u8),
+    spans: &mut List(Span),
+) CryptoError!void {
+    let n = name ?? return Err(CryptoError.BadEncoding)
+    let b = body ?? return Err(CryptoError.BadEncoding)
+    let blen = usize.try_from(body_len) ?? return Err(CryptoError.BadEncoding)
+    let label_at = data.len()
+    // SAFETY: a `*mut i8` and a `*i8` are the same address.
+    copy_label(unsafe { @bit_cast(*i8, n) }, data)?
+    let label_len = data.len() -% label_at
+    let der_at = data.len()
+    // SAFETY: aws-lc returned `blen` readable bytes at `b`.
+    let der = unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, b), blen) }
+    match data.extend_from_slice(der) {
+        Ok(_) => {},
+        Err(_) => return Err(oom()),
+    }
+    match spans.push(Span {
+        label_at: label_at,
+        label_len: label_len,
+        der_at: der_at,
+        der_len: blen
+    }) {
+        Ok(_) => Ok(),
+        Err(_) => Err(oom()),
+    }
+}
+
+/// Appends `der` as one PEM block labelled `label` (`CERTIFICATE`, ...) to `out`.
+pub fn encode(label: []u8, der: []u8, out: &mut List(u8)) CryptoError!void {
+    if label.len == 0 or label.len > LABEL_MAX { return Err(CryptoError.InvalidLength) }
+    var name: [LABEL_MAX + 1]u8 = [0u8] ** (LABEL_MAX + 1)
+    for i in 0..label.len { name[i] = label[i] }
+    let len = i64.try_from(der.len) ?? return Err(CryptoError.InvalidLength)
+    let bio = bio_new()?
+    // SAFETY: `bio` is live; `name` is NUL-terminated; `der` is `len` readable bytes.
+    let ok = unsafe {
+        c.PEM_write_bio(
+            bio,
+            @bit_cast(*i8, &name as *[LABEL_MAX + 1]u8),
+            @bit_cast(*i8, NO_HEADER.ptr),
+            der.ptr,
+            len,
+        )
+    }
+    var status: CryptoError!void = Ok()
+    if ok <= 0 {
+        status = Err(error.take(CryptoError.BadEncoding))
+    } else {
+        status = bio_take(bio, out)
+    }
+    bio_free(bio)
+    status
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "parse reads every block and ignores the text around them" (alloc: Allocator) {
+    let text =
+        "junk\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\nmore junk\n-----BEGIN PUBLIC KEY-----\nBAUG\n-----END PUBLIC KEY-----\n"
+    let b = parse(alloc, text)?
+    defer b.deinit()
+    testing.expect(b.len() == 2)?
+    testing.expect(b.label(0) == "CERTIFICATE")?
+    testing.expect(b.der(0) == [1u8, 2u8, 3u8])?
+    testing.expect(b.label(1) == "PUBLIC KEY")?
+    testing.expect(b.der(1) == [4u8, 5u8, 6u8])?
+    testing.expect(b.label(2) == "")?
+}
+
+test "bad PEM is BadEncoding" (alloc: Allocator) {
+    let none = parse(alloc, "no pem here")
+    testing.expect(is_bad_encoding(none))?
+    let cut = parse(alloc, "-----BEGIN CERTIFICATE-----\nAQID\n")
+    testing.expect(is_bad_encoding(cut))?
+    let b64 = parse(alloc, "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n")
+    testing.expect(is_bad_encoding(b64))?
+}
+
+test "encode then parse round-trips" (alloc: Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let der = [9u8, 8u8, 7u8, 6u8, 5u8]
+    encode("TEST DATA", &der, &mut out)?
+    let b = parse(alloc, out.as_slice())?
+    defer b.deinit()
+    testing.expect(b.len() == 1 and b.label(0) == "TEST DATA" and b.der(0) == der)?
+}
+
+fn is_bad_encoding(r: CryptoError!Blocks) bool {
+    match r {
+        Ok(b) => {
+            b.deinit()
+            false
+        },
+        Err(e) => at_end(e),
+    }
+}

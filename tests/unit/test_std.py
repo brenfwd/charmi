@@ -82,13 +82,8 @@ class StdRulesTests(unittest.TestCase):
         want_audited = {
             ("std.crypto.ct", "eq"),
             ("std.crypto.secret", "expose"),
-            ("std.crypto.aes", "open"),
-            ("std.crypto.aes", "open_in_place"),
-            ("std.crypto.aes", "init"),
-            ("std.crypto.aes", "encryptor"),
-            ("std.crypto.aes", "decryptor"),
-            ("std.crypto.aes", "encryptor_for"),
-            ("std.crypto.aes", "decryptor_for"),
+            ("std.crypto.unauthenticated", "encryptor"),
+            ("std.crypto.unauthenticated", "decryptor"),
         }
         self.assertTrue(want_audited <= audited, f"missing @audited entries: {want_audited - audited}")
         self.assertGreaterEqual(doc["groups"][0]["audited"], len(want_audited))

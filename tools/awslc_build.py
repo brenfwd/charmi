@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Builds aws-lc's libcrypto.a and libssl.a from source against LLVM-libc: the
+only crypto library of Charmi's `std.awslc` (decision awslc-vendor).
+
+    uv run python tools/awslc_build.py [--arch x86_64|aarch64|wasm32|all | --host] [--jobs N]
+                                       [--cache DIR] [--libc DIR] [--keep-build]
+
+The compiler never runs this.  It needs the LLVM-libc entry of the
+architecture (``tools/llvm_libc_build.py``; ``--libc DIR`` names another), the
+network once (the pin of third_party/deps.toml, fetched and sha256-checked by
+tools/deps.py; no network and no cached archive is a stop, not a fallback),
+the system clang, cmake and ninja (the PyPI wheels of pyproject.toml's
+`libcbuild` group, so run it with `uv run`; a cmake / ninja on the PATH does too)
+and Perl 5 when present (aws-lc then generates its assembler; without Perl the
+build uses ``DISABLE_PERL=ON`` and aws-lc's pregenerated assembly; Go is never
+used: ``DISABLE_GO=ON``).
+
+The source is cached by tools/deps.py; the build cache is ``<repo>/build/awslc``
+(``$CHARMI_AWSLC_CACHE``, ``--cache``), one entry per architecture and recipe::
+
+    awslc-<version>-<arch>-<recipe hash>/
+        lib/libcrypto.a  lib/libssl.a  include/openssl/  LICENSE  UNDEFINED  VERSION  COMPLETE
+
+An entry has exactly the layout of an OpenSSL entry (tools/openssl_build.py), so
+``--openssl DIR`` / ``[build] openssl`` / ``$CHARMI_OPENSSL`` name it and a
+program's `@link("crypto")` / `@link("ssl")` links it statically.  It is never
+put in the shared LLVM-libc cache, where the OpenSSL lane would pick it by date.
+
+libssl is C++ (aws-lc's ssl/*.cc), but it uses only header-only parts of the C++
+standard library (<memory>, <algorithm>, <utility>, ...) and allocates through
+OPENSSL_malloc, so it builds with ``-fno-exceptions -fno-rtti`` against libc++'s
+HEADERS alone and links with no C++ runtime: no libc++.a, no libc++abi.a, no
+operator new.  The headers come from the pinned llvm-project commit of
+tools/llvm_libc_build.py (``LLVM_COMMIT``; a sparse fetch of libcxx/ into the
+LLVM-libc cache's ``src/libcxx-<commit>``), configured for LLVM-libc by the
+runtimes cmake (``LIBCXX_OPTIONS``) and installed into the build directory; the
+audit below proves the archive needs nothing C++ at link time.  The recipe hash
+includes the LLVM-libc entry's recipe hash and the libc++ commit and options.  The
+undefined-symbol audit of openssl_build runs over both archives: every symbol they
+need must come from libcrypto, the libc entry or the compiler-rt builtins.  Run it in CLAUDE.md's memory-capped scope
+(``./x run -- uv run python tools/awslc_build.py``).
+
+``--arch wasm32`` builds the wasm32-wasi entry (decision awslc-safe, slice M4a: charmc's wasm
+seed hashes with aws-lc) with the pinned wasi-sdk (tools/wasi_sdk.py) instead of LLVM-libc:
+its CMake toolchain file, wasi-libc, ``OPENSSL_NO_ASM`` and no threads (aws-lc's target.h
+selects ``OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED`` for WASI; the seed
+is single-threaded).  ``all`` is still x86_64 and aarch64.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+
+import deps  # noqa: E402  (tools/deps.py: the pin lives in third_party/deps.toml)
+import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
+import cbuild as ob  # noqa: E402  (the shared helpers: lock, audit, clang)
+import staticlink  # noqa: E402
+import wasi_sdk  # noqa: E402
+
+_PIN = deps.manifest()["aws-lc"]
+AWSLC_VERSION = _PIN["version"]
+TARBALL_URL = _PIN["url"]
+TARBALL_SHA256 = _PIN["sha256"]
+# The target of an entry built with the system compiler and C library, for programs linked dynamically.
+HOST = "host"
+TRIPLE = ob.TRIPLE
+PROCESSOR = {"x86_64": "x86_64", "aarch64": "aarch64"}
+# The target of an entry built with the system compiler and C library, for programs linked dynamically
+# (`charmc run`, `charmc test` without `--static`): charmc links `<cache>/awslc-*-host-*/lib`.
+HOST = "host"
+# The wasm32-wasi entry: built with the wasi-sdk (no LLVM-libc), linked by charmc's wasi link.
+WASM32 = "wasm32"
+WASM32_TRIPLE = "wasm32-wasip1"
+# wasi-libc's emulations aws-lc's portable C reaches for (signal.h, clock(), mman.h).
+WASM32_C_FLAGS = "-D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_MMAN"
+SOURCE_DATE_EPOCH = ob.SOURCE_DATE_EPOCH
+
+# cmake -D options in order (a recipe input).
+OPTIONS = (
+    ("CMAKE_BUILD_TYPE", "Release"),
+    ("BUILD_SHARED_LIBS", "OFF"),
+    ("BUILD_TESTING", "OFF"),
+    ("BUILD_TOOL", "OFF"),
+    ("BUILD_LIBSSL", "ON"),
+    ("DISABLE_GO", "ON"),
+    ("CMAKE_POSITION_INDEPENDENT_CODE", "ON"),
+    ("CMAKE_TRY_COMPILE_TARGET_TYPE", "STATIC_LIBRARY"),
+    ("CMAKE_SYSTEM_NAME", "Linux"),
+    ("CMAKE_C_COMPILER_WORKS", "ON"),
+    ("CMAKE_CXX_COMPILER_WORKS", "ON"),
+)
+# libssl's C++: no exceptions, no RTTI, so it needs no C++ runtime library.
+CXX_ONLY_FLAGS = "-fno-exceptions -fno-rtti"
+
+# The llvm-project directories the runtimes cmake reads to install libc++'s headers.
+LIBCXX_SRC_DIRS = ("libcxx", "runtimes", "cmake", "libc", "third-party", "llvm/cmake", "llvm/utils")
+LIBCXX_SRC_FILES = ("libcxx/include/__config_site.in", "LICENSE.TXT")
+# The runtimes cmake -D options of the header install (a recipe input): libc++ over LLVM-libc's
+# pthreads, everything that needs a compiled libc++ or a locale off, hardening off (no
+# __libcpp_verbose_abort calls).
+LIBCXX_OPTIONS = (
+    ("LLVM_ENABLE_RUNTIMES", "libcxx"),
+    ("RUNTIMES_USE_LIBC", "llvm-libc"),
+    ("LIBCXX_HAS_PTHREAD_API", "ON"),
+    ("LIBCXX_ENABLE_EXCEPTIONS", "OFF"),
+    ("LIBCXX_ENABLE_RTTI", "OFF"),
+    ("LIBCXX_ENABLE_LOCALIZATION", "OFF"),
+    ("LIBCXX_ENABLE_WIDE_CHARACTERS", "OFF"),
+    ("LIBCXX_ENABLE_FILESYSTEM", "OFF"),
+    ("LIBCXX_ENABLE_RANDOM_DEVICE", "OFF"),
+    ("LIBCXX_ENABLE_UNICODE", "OFF"),
+    ("LIBCXX_ENABLE_TIME_ZONE_DATABASE", "OFF"),
+    ("LIBCXX_ENABLE_SHARED", "OFF"),
+    ("LIBCXX_CXX_ABI", "none"),
+    ("LIBCXX_HARDENING_MODE", "none"),
+    ("LIBCXX_INCLUDE_TESTS", "OFF"),
+    ("LIBCXX_INCLUDE_BENCHMARKS", "OFF"),
+    ("LLVM_INCLUDE_TESTS", "OFF"),
+    ("CMAKE_C_COMPILER_WORKS", "ON"),
+    ("CMAKE_CXX_COMPILER_WORKS", "ON"),
+    ("CMAKE_TRY_COMPILE_TARGET_TYPE", "STATIC_LIBRARY"),
+)
+
+
+def log(text: str) -> None:
+    sys.stderr.write("awslc_build: " + text + "\n")
+
+
+def die(text: str) -> None:
+    sys.exit("awslc_build: " + text)
+
+
+def cache_root(override: str = "") -> str:
+    return override or staticlink.cache_root()
+
+
+def tool(name: str) -> str:
+    """``name`` from the environment `uv run` made (the wheel), else the PATH."""
+    here = os.path.join(os.path.dirname(sys.executable), name)
+    if os.path.isfile(here):
+        return here
+    found = shutil.which(name)
+    if found is None:
+        die(name + " not found; run it as `uv run python tools/awslc_build.py` (cmake and ninja are "
+            "wheels of the `libcbuild` dependency group)")
+    assert found is not None
+    return found
+
+
+def perl_available() -> bool:
+    return shutil.which("perl") is not None
+
+
+def recipe_text(arch: str, libc_recipe: str, clang_version: str) -> str:
+    triple = WASM32_TRIPLE if arch == WASM32 else TRIPLE.get(arch, HOST)
+    text = AWSLC_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + " " + triple + "\n"
+    text += "\n".join(k + "=" + v for k, v in OPTIONS) + "\n"
+    text += "SOURCE_DATE_EPOCH=" + SOURCE_DATE_EPOCH + "\n" + clang_version + "\nlibc " + libc_recipe + "\n"
+    text += "libc++ headers " + llvm_libc_build.LLVM_COMMIT + " " + CXX_ONLY_FLAGS + "\n"
+    text += "\n".join(k + "=" + v for k, v in LIBCXX_OPTIONS) + "\n"
+    return text
+
+
+def recipe_hash(arch: str, libc_recipe: str, clang_version: str) -> str:
+    return hashlib.sha256(recipe_text(arch, libc_recipe, clang_version).encode("utf-8")).hexdigest()[:12]
+
+
+def entry_name(arch: str, rhash: str) -> str:
+    return "awslc-" + AWSLC_VERSION + "-" + arch + "-" + rhash
+
+
+def fetch_source() -> str:
+    """The aws-lc source tree: the `aws-lc` entry of third_party/deps.toml (tools/deps.py), which
+    downloads and sha256-checks it once into the deps cache."""
+    return deps.fetch("aws-lc", deps.manifest())
+
+
+def fetch_libcxx_source() -> str:
+    """The llvm-project tree (``LLVM_COMMIT``) holding libcxx/, fetched once into the LLVM-libc cache."""
+    out = os.path.join(staticlink.cache_root(), "src", "libcxx-" + llvm_libc_build.LLVM_COMMIT[:12])
+    return llvm_libc_build.fetch_tree(out, LIBCXX_SRC_DIRS, LIBCXX_SRC_FILES)
+
+
+def c_flags(arch: str, libc_dir: str, resource_dir: str) -> str:
+    """The C flags: the target, clang's own headers, then LLVM-libc's; no system header."""
+    return ("--target=" + TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
+            + " -isystem" + os.path.join(libc_dir, "include"))
+
+
+def install_libcxx_headers(arch: str, build_dir: str, libc_dir: str, resource_dir: str, cmake: str, ninja: str,
+                           env: dict[str, str]) -> str:
+    """libc++'s headers configured for LLVM-libc (``LIBCXX_OPTIONS``), installed under ``build_dir``;
+    returns their include directory (``include/c++/v1``).  Nothing is compiled."""
+    obj = os.path.join(build_dir, "libcxx")
+    inst = os.path.join(obj, "install")
+    os.makedirs(obj)
+    args = ["-S", os.path.join(fetch_libcxx_source(), "runtimes"), "-B", ".", "-G", "Ninja",
+            "-DCMAKE_MAKE_PROGRAM=" + ninja, "-DCMAKE_INSTALL_PREFIX=" + inst,
+            "-DCMAKE_CXX_FLAGS=" + c_flags(arch, libc_dir, resource_dir)]
+    args += ["-D" + k + "=" + v for k, v in LIBCXX_OPTIONS]
+    ob.run([cmake] + args, obj, env)
+    ob.run([ninja, "install-cxx-headers"], obj, env)
+    include = os.path.join(inst, "include", "c++", "v1")
+    if not os.path.isfile(os.path.join(include, "__config_site")):
+        die("the libc++ header install has no __config_site")
+    return include
+
+
+def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str, cxx_include: str) -> list[str]:
+    args = ["-S", src, "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja]
+    if arch == WASM32:
+        # the wasi-sdk toolchain file names the system (WASI), the compiler and the sysroot
+        sdk = wasm32_sdk()
+        args += ["-D" + k + "=" + v for k, v in OPTIONS if k != "CMAKE_SYSTEM_NAME"]
+        return args + ["-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(sdk, "share", "cmake", "wasi-sdk-p1.cmake"),
+                       "-DWASI_SDK_PREFIX=" + sdk, "-DCMAKE_SYSTEM_PROCESSOR=wasm32", "-DOPENSSL_NO_ASM=1",
+                       "-DDISABLE_PERL=ON", "-DCMAKE_C_FLAGS=" + WASM32_C_FLAGS]
+    args += ["-D" + k + "=" + v for k, v in OPTIONS]
+    if not perl_available():
+        args.append("-DDISABLE_PERL=ON")
+    if arch == HOST:
+        return args + ["-DCMAKE_SYSTEM_PROCESSOR=" + platform.machine()]
+    flags = c_flags(arch, libc_dir, resource_dir)
+    # libc++'s headers come before the C headers they wrap (<cstdlib> include_next's <stdlib.h>).
+    cxx_flags = ("--target=" + TRIPLE[arch] + " -nostdinc -nostdinc++ -isystem" + cxx_include + " -isystem"
+                 + os.path.join(resource_dir, "include") + " -isystem" + os.path.join(libc_dir, "include")
+                 + " " + CXX_ONLY_FLAGS)
+    # the assembler gets the target too (aarch64 assembly on an x86-64 host); CMAKE_ASM_FLAGS is
+    # not derived from CMAKE_C_FLAGS
+    args += ["-DCMAKE_SYSTEM_PROCESSOR=" + PROCESSOR[arch], "-DCMAKE_C_FLAGS=" + flags,
+             "-DCMAKE_CXX_FLAGS=" + cxx_flags, "-DCMAKE_ASM_FLAGS=" + flags]
+    return args
+
+
+def wasm32_sdk() -> str:
+    """The installed pinned wasi-sdk (tools/wasi_sdk.py), or a stop naming the command that installs it."""
+    sdk = wasi_sdk.sdk_dir(wasi_sdk.cache_dir())
+    if not wasi_sdk.installed(sdk):
+        die("no wasi-sdk " + wasi_sdk.VERSION + " in " + sdk + "; install it with `uv run python tools/wasi_sdk.py`")
+    return sdk
+
+
+def build(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str) -> str:
+    why = "" if arch in (HOST, WASM32) else staticlink.check_dir(libc_dir, arch)
+    if why != "":
+        die("no usable LLVM-libc for " + arch + ": " + why)
+    clang = os.path.join(wasm32_sdk(), "bin", "clang") if arch == WASM32 else ob.find_clang()
+    lrecipe = {HOST: "system", WASM32: wasi_sdk.TAG}.get(arch) or ob.libc_recipe(libc_dir)
+    rhash = recipe_hash(arch, lrecipe, ob.clang_version_line(clang))
+    entry = os.path.join(cache, entry_name(arch, rhash))
+    os.makedirs(cache, exist_ok=True)
+    if os.path.isfile(os.path.join(entry, "COMPLETE")):
+        log(entry + " is complete")
+        return entry
+    lock = ob.lock_entry(entry)
+    try:
+        if os.path.isfile(os.path.join(entry, "COMPLETE")):
+            return entry
+        return build_locked(arch, cache, jobs, keep, libc_dir, clang, lrecipe, rhash, entry)
+    finally:
+        os.close(lock)
+
+
+def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, clang: str, lrecipe: str,
+                 rhash: str, entry: str) -> str:
+    src = fetch_source()
+    build_dir = entry + ".build"
+    shutil.rmtree(build_dir, ignore_errors=True)
+    shutil.rmtree(entry, ignore_errors=True)
+    os.makedirs(build_dir)
+    cmake, ninja = tool("cmake"), tool("ninja")
+    env = dict(os.environ)
+    env.update(CC=clang, CXX=shutil.which("clang++") or clang + "++", SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH, LC_ALL="C")
+    env["PATH"] = os.path.dirname(ninja) + os.pathsep + env.get("PATH", "")
+    resource_dir = "" if arch in (HOST, WASM32) else ob.clang_resource_dir(clang)
+    # libssl is C++ (BoringSSL's ssl/*.cc): the wasm32 entry has no libc++ for it, so it builds libcrypto
+    # only and ships an EMPTY libssl.a (the entry layout wants one); SSL_* calls do not link for WASI.
+    with_ssl = arch != WASM32
+    cxx_include = "" if arch in (HOST, WASM32) else install_libcxx_headers(arch, build_dir, libc_dir, resource_dir,
+                                                                           cmake, ninja, env)
+    awslc_dir = os.path.join(build_dir, "aws-lc")
+    os.makedirs(awslc_dir)
+    ob.run([cmake] + cmake_args(arch, src, libc_dir, resource_dir, ninja, cxx_include), awslc_dir, env)
+    ob.run([cmake, "--build", ".", "-j", str(jobs), "--target", "crypto"] + (["ssl"] if with_ssl else []),
+           awslc_dir, env)
+    lib = os.path.join(entry, "lib")
+    os.makedirs(lib)
+    for sub, name in (("crypto", "libcrypto.a"), ("ssl", "libssl.a")):
+        if sub == "ssl" and not with_ssl:
+            subprocess.run([ob.find_tools().ar, "rcD", os.path.join(lib, name)], check=True)
+            continue
+        built = os.path.join(awslc_dir, sub, name)
+        if not os.path.isfile(built):
+            die("the build produced no " + sub + "/" + name)
+        shutil.copy2(built, os.path.join(lib, name))
+    # libssl's needs that libcrypto does not define must all be libc (no C++ runtime symbol); wasi-libc is the
+    # wasi-sdk's own, not an LLVM-libc entry: wasm-ld reports what it lacks at link time.
+    needed, missing = ([], []) if arch in (HOST, WASM32) else ob.archives_audit(lib, libc_dir, arch)
+    if missing:
+        die("libcrypto.a / libssl.a need symbols the libc " + libc_dir + " does not define:\n  " + "\n  ".join(missing))
+    inc = os.path.join(entry, "include")
+    shutil.copytree(os.path.join(src, "include", "openssl"), os.path.join(inc, "openssl"))
+    shutil.copy2(os.path.join(src, "LICENSE"), os.path.join(entry, "LICENSE"))
+    with open(os.path.join(entry, "UNDEFINED"), "w", encoding="utf-8") as f:
+        f.write("".join(n + "\n" for n in needed))
+    with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
+        f.write("aws-lc " + AWSLC_VERSION + " (" + arch + ", libcrypto and libssl, built against LLVM-libc " + lrecipe + ", recipe " + rhash + ")\n")
+    why = staticlink.check_awslc_dir(entry)
+    if why != "":
+        die("the install is incomplete: " + why)
+    with open(os.path.join(entry, "COMPLETE"), "w", encoding="utf-8") as f:
+        f.write("ok\n")
+    if not keep:
+        shutil.rmtree(build_dir, ignore_errors=True)
+    return entry
+
+
+def main(argv: list[str]) -> int:
+    arches = ["x86_64", "aarch64"]
+    jobs = ob.parse_jobs(os.environ.get("CHARMI_CI_JOBS", "")) or os.cpu_count() or 4
+    keep, cache, libc = False, "", ""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--arch" and i + 1 < len(argv):
+            arches = arches if argv[i + 1] == "all" else [argv[i + 1]]
+            i += 1
+        elif a == "--jobs" and i + 1 < len(argv):
+            jobs = ob.parse_jobs(argv[i + 1])
+            if jobs == 0:
+                sys.stderr.write("awslc_build: --jobs needs a positive integer\n")
+                return 2
+            i += 1
+        elif a == "--cache" and i + 1 < len(argv):
+            cache = argv[i + 1]
+            i += 1
+        elif a == "--libc" and i + 1 < len(argv):
+            libc = argv[i + 1]
+            i += 1
+        elif a == "--host":
+            arches = [HOST]
+        elif a == "--keep-build":
+            keep = True
+        else:
+            sys.stderr.write(__doc__ or "")
+            return 2
+        i += 1
+    for arch in arches:
+        if arch not in (HOST, WASM32) and arch not in TRIPLE:
+            sys.stderr.write("awslc_build: unknown architecture " + arch + "\n")
+            return 2
+    if libc != "" and len(arches) != 1:
+        sys.stderr.write("awslc_build: --libc names one architecture's entry; add --arch\n")
+        return 2
+    root = cache_root(cache)
+    for arch in arches:
+        libc_dir = libc
+        if libc_dir == "" and arch not in (HOST, WASM32):
+            libc_dir, why = staticlink.find_libc(arch, None)
+            if libc_dir == "":
+                die("no LLVM-libc for " + arch + " (" + why + "); build it with "
+                    "`uv run python tools/llvm_libc_build.py --arch " + arch + "`")
+        sys.stdout.write(build(arch, root, jobs, keep, libc_dir) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

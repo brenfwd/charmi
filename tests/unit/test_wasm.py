@@ -46,6 +46,7 @@ import targets
 from tests import compiler
 from tests.procs import corpus_slice, corpus_wide, scaled, workers
 from tests.run_tests import parse_expectations
+from tests.stdgraph import reaches
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRIPLE = "wasm32-wasi"
@@ -281,6 +282,21 @@ pub fn main(env: Env) !void {
 }
 """
 
+# SHA-256 (FIPS 180-4 "abc", split across two updates) and SHA-512 of aws-lc; exit 42 when right.
+AWSLC_HASHES = """import std.crypto.hash
+
+pub fn main() i32 {
+    var h = hash.Sha256.init()
+    h.update("a")
+    h.update("bc")
+    let d = h.finish()
+    let want = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    if d.hex() == want and hash.sha512("abc").as_bytes()[0] == 0xdd { return 42 }
+    return 1
+}
+"""
+
+
 def seed_std_program(program, std_dir):
     """PROGRAM for the std at STD_DIR (the seed's commit's): `Fs.read_file` took `(path, alloc)` before
     ergo-std-b's `(alloc, path)`.  Drop this once the seed is refreshed past that change."""
@@ -297,43 +313,32 @@ pub fn main() void {}
 """
 
 # std.thread reached at run time: D005 at the call (D-3094).
-NATIVE_CIPHERS = """\
-import std.crypto
+AEAD_CIPHERS = """\
+import std.collections.List
+import std.crypto.aead
 import std.crypto.ct
+import std.crypto.error.CryptoError
 import std.io
+import std.mem
 
-fn round_trip(comptime A: type) crypto.CryptoError!bool {
-    let key: [32]u8 = [7u8] ** 32
-    let nonce: [12]u8 = [1u8] ** 12
-    var c = A.init(&key)?
-    defer c.deinit()
-    var sealed: [5]u8 = [0u8] ** 5
-    var tag: [16]u8 = [0u8] ** 16
-    c.seal(&nonce, "aad", "hello", &mut sealed, &mut tag)?
-    var back: [5]u8 = [0u8] ** 5
-    c.open(&nonce, "aad", &sealed, &tag, &mut back)?
-    Ok(ct.eq(&back, "hello"))
+fn round_trip(comptime A: aead.Algo, alloc: mem.Allocator) CryptoError!bool {
+    let kb: [aead.key_len(A)]u8 = [7u8] ** aead.key_len(A)
+    let nb: [aead.nonce_len(A)]u8 = [1u8] ** aead.nonce_len(A)
+    let key = aead.Key(A).from_bytes(&kb)?
+    defer key.deinit()
+    var buf = List(u8).init(alloc)
+    defer buf.deinit()
+    if buf.extend_from_slice("hello") is Err(_) { return Ok(false) }
+    key.seal(aead.Nonce(A).from_wire_unchecked(&nb), "aad", &mut buf)?
+    key.open(nb, "aad", &mut buf)?
+    Ok(ct.eq(buf.as_slice(), "hello"))
 }
 
 pub fn main(env: Env) !void {
     defer env.finish()
-    let gcm = round_trip(crypto.Aes256Gcm)?
-    let cha = round_trip(crypto.ChaCha20Poly1305)?
+    let gcm = round_trip(.Aes256Gcm, env.allocator())?
+    let cha = round_trip(.ChaCha20Poly1305, env.allocator())?
     io.println(&mut env.stdout(), "sealed and opened: {} {}", gcm, cha)
-}
-"""
-
-RSA_REACHED = """\
-import crypto.rsa
-
-pub fn main() i32 {
-    match rsa.RsaPublicKey.from_der("x") {
-        Ok(k) => {
-            k.deinit()
-            0
-        },
-        Err(_) => 1,
-    }
 }
 """
 
@@ -434,23 +439,28 @@ class BuildTests(unittest.TestCase):
             self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
             self.assertIn("t.charmi:3:20:", out)
 
-    def test_native_ciphers_build_and_rsa_is_d005(self):
-        # D-3044: AES-GCM, ChaCha20-Poly1305 and CFB8 are std's own, so they build for WASI even through the
-        # std.crypto facade; calling RSA (the package `crypto`) is D005.
+    def test_awslc_hashes_link_and_run(self):
+        # awslc-safe M4a: std.crypto.hash is aws-lc's, linked from the wasm32 entry
+        # (`tools/awslc_build.py --arch wasm32`); charmc's own build cache hashes this way in the seed.
+        need_sdk(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "h.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(AWSLC_HASHES)
+            wasm = os.path.join(tmp, "h.wasm")
+            r = build(src, wasm)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = run_module(wasm, [], tmp)
+            self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+
+    def test_aead_links_and_runs(self):
+        # std.crypto.aead (aws-lc's EVP_AEAD) links from the wasm32 entry like std.crypto.hash.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "c.charmi")
             with open(src, "w", encoding="utf-8") as f:
-                f.write(NATIVE_CIPHERS)
+                f.write(AEAD_CIPHERS)
             r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            pkg = os.path.join(tmp, "r")  # RSA is the package `crypto` (D-3043), a path dependency
-            os.makedirs(os.path.join(pkg, "src"))
-            with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
-                f.write('[package]\nname = "r"\n\n[dependencies]\ncrypto = { path = "' + os.path.join(REPO, "packages", "crypto") + '" }\n')
-            with open(os.path.join(pkg, "src", "main.charmi"), "w", encoding="utf-8") as f:
-                f.write(RSA_REACHED)
-            r = charmc(["check", "--target", TRIPLE, "--error-format=short"], cwd=pkg)
-            self.assertIn("`crypto.rsa` is not available on `wasm32-wasi`", r.stdout + r.stderr)
             if sdk() is None:
                 return  # check-only without the SDK
             wasm = os.path.join(tmp, "c.wasm")
@@ -795,6 +805,9 @@ def corpus_one(path: str) -> tuple[str, str]:
         if r.returncode != 0 or not os.path.exists(wasm):
             text = r.stdout + r.stderr
             if CORPUS_SKIP_RE.search(text) and "is not available on" in text:
+                return ("skip", text[-500:])
+            if reaches(path, "awslc"):
+                # aws-lc has no wasm32-wasi build to link until the lane awslc-m4a
                 return ("skip", text[-500:])
             return ("build", text[-3000:])
         try:

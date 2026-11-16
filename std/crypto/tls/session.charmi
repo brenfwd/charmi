@@ -1,0 +1,464 @@
+// std.crypto.tls.Session: the sans-io core of TLS (plan awslc-safe 1.8, slice T1).  A session
+// is one connection's state machine over two memory BIOs: the caller moves bytes between it and
+// any transport (`feed` ciphertext in, `take_output` ciphertext out), and reads and writes
+// plaintext.  Nothing here blocks or touches a socket, so it is tested without one, and the
+// blocking `Stream`, the `Poller` `Conn` and the `std.pipe` layer (slice T2) all sit on it.
+//
+//     var client = config.session("example.com")?          // ClientConfig
+//     defer client.deinit()
+//     pump(&mut client, &mut server)                        // feed / take_output both ways
+//     client.write("hello")?
+//
+// `Session` is linear and `Send`: `deinit` frees the connection state (it does not send
+// `close_notify`; call `close_notify` first for a clean close).
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.crypto.error.ErrCode
+import std.crypto.pem
+import std.crypto.tls.error.CertFailure
+import std.crypto.tls.error.HandshakeFailure
+import std.crypto.tls.error.HandshakeKind
+import std.crypto.tls.error.Host
+import std.crypto.tls.error.TlsError
+import std.crypto.tls.types
+import std.crypto.tls.types.Handle
+import std.crypto.tls.types.Peer
+import std.crypto.tls.types.Version
+import std.crypto.x509
+import std.crypto.x509.Cert
+import std.crypto.x509.Chain
+import std.event.Interest
+import std.mem
+import std.sys
+import std.testing
+
+const Allocator = mem.Allocator
+// A host name is at most 255 bytes (RFC 1035); the C copy adds the NUL.
+pub const HOST_MAX: usize = 255
+
+/// How far a call got.
+pub const Progress = enum {
+    /// It finished; the count is the plaintext bytes moved (0 for a handshake, and 0 from `read`
+    /// is the peer's clean `close_notify`).
+    Done(usize),
+    /// It needs more ciphertext: `feed` what the peer sent.
+    WantRead,
+    /// It has ciphertext to send first: `take_output`.
+    WantWrite,
+}
+
+pub const Session = linear struct {
+    ssl: *mut c.SSL,
+    // Owned by `ssl` (freed with it).
+    rbio: *mut c.BIO,
+    wbio: *mut c.BIO,
+    // The configuration's shared state (ALPN list, SNI identities, verifier hook).
+    shared: Handle,
+    // The handshake finished and the peer verifier accepted.
+    open: bool,
+    // The peer verifier refused; nothing more is allowed.
+    refused: bool,
+    // The name a client connects to (empty for a server), for error messages.
+    host: Host,
+
+    /// A session over `ctx` in the client (`server == false`) or server role.  `host` is the name a
+    /// client connects to: it is sent as SNI and checked against the certificate (an IP address is
+    /// checked against the certificate's IP SANs and sends no SNI).  Takes a reference to `shared`.
+    pub(package) fn open(
+        ctx: *mut c.SSL_CTX,
+        shared: Handle,
+        server: bool,
+        host: []u8,
+    ) CryptoError!Session {
+        if host.len > HOST_MAX { return Err(CryptoError.InvalidLength) }
+        // SAFETY: `ctx` is live; a fresh SSL or NULL.
+        let ssl = unsafe { c.SSL_new(ctx) } ?? return Err(error.take(CryptoError.Rng))
+        let rbio = match pem.bio_new() {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `ssl` is ours and holds no BIO yet.
+                unsafe { c.SSL_free(ssl) }
+                return Err(e)
+            },
+        }
+        let wbio = match pem.bio_new() {
+            Ok(b) => b,
+            Err(e) => {
+                pem.bio_free(rbio)
+                // SAFETY: as above.
+                unsafe { c.SSL_free(ssl) }
+                return Err(e)
+            },
+        }
+        // SAFETY: `ssl` takes ownership of both BIOs (distinct ends), freed with it.
+        unsafe { c.SSL_set_bio(ssl, rbio, wbio) }
+        types.retain(shared)
+        let s = Session {
+            ssl: ssl,
+            rbio: rbio,
+            wbio: wbio,
+            shared: shared,
+            open: false,
+            refused: false,
+            host: Host.of(host),
+        }
+        if server {
+            // SAFETY: `ssl` is live.
+            unsafe { c.SSL_set_accept_state(ssl) }
+            return Ok(s)
+        }
+        match s.name_server(host) {
+            Ok(_) => {
+                // SAFETY: `ssl` is live.
+                unsafe { c.SSL_set_connect_state(ssl) }
+                Ok(s)
+            },
+            Err(e) => {
+                s.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    // Sets the client's SNI name and the name the certificate must match.
+    fn name_server(self: &Self, host: []u8) CryptoError!void {
+        if host.len == 0 or host.len > HOST_MAX { return Err(CryptoError.InvalidLength) }
+        var cname: [HOST_MAX + 1]u8 = [0u8] ** (HOST_MAX + 1)
+        for i in 0..host.len { cname[i] = host[i] }
+        // SAFETY: `cname` is a live, NUL-terminated array; aws-lc only reads it.
+        let text = unsafe { @bit_cast(*i8, &cname as *[HOST_MAX + 1]u8) }
+        // SAFETY: `self.ssl` is live; the parameter block belongs to it; `cname` is NUL-terminated
+        // and `host.len` bytes long.
+        let param = unsafe { c.SSL_get0_param(self.ssl) } ?? return Err(error.take(CryptoError.Rng))
+        let is_ip = is_ip_literal(host)
+        let ok = if is_ip {
+            // SAFETY: `param` belongs to the live `self.ssl`; `text` is NUL-terminated.
+            unsafe { c.X509_VERIFY_PARAM_set1_ip_asc(param, text) }
+        } else {
+            // SAFETY: `param` belongs to the live `self.ssl`; `text` has `host.len` bytes.
+            unsafe { c.X509_VERIFY_PARAM_set1_host(param, text, host.len) }
+        }
+        if ok != 1 { return Err(error.take(CryptoError.InvalidLength)) }
+        if is_ip { return Ok() }
+        // SAFETY: `self.ssl` is live; the name is copied.
+        let sni = unsafe { c.SSL_set_tlsext_host_name(self.ssl, text) }
+        if sni != 1 { return Err(error.take(CryptoError.InvalidLength)) }
+        Ok()
+    }
+
+    /// Hands the session ciphertext the peer sent.
+    pub fn feed(self: &mut Self, @noescape ciphertext: []u8) TlsError!void {
+        if ciphertext.len == 0 { return Ok() }
+        let len = i32.try_from(ciphertext.len)
+            ?? return Err(TlsError.Crypto(CryptoError.InvalidLength))
+        let n = bio_write(self.rbio, ciphertext, len)
+        if n != len { return Err(TlsError.Crypto(error.take(CryptoError.Rng))) }
+        Ok()
+    }
+
+    /// Moves up to `buf.len` bytes of the ciphertext queued for the peer into `buf`; returns how many
+    /// (0 when nothing is queued).  Call until it returns 0 after every step.
+    pub fn take_output(self: &mut Self, @noescape buf: []mut u8) usize {
+        let len = i32.try_from(buf.len) ?? 2147483647
+        if len == 0 { return 0 }
+        let n = bio_read(self.wbio, buf, len)
+        if n <= 0 { return 0 }
+        n as usize
+    }
+
+    /// What the session needs next from the transport: readable when it waits for ciphertext,
+    /// writable when it has ciphertext queued.  Both can be set after a handshake step.
+    pub fn wants(self: &Self) Interest {
+        // SAFETY: `wbio` is live.
+        let pending = unsafe { c.BIO_ctrl_pending(self.wbio) }
+        if pending > 0 { return Interest.WRITABLE.add(Interest.READABLE) }
+        Interest.READABLE
+    }
+
+    /// Runs the handshake as far as the bytes fed allow; `Done(0)` when it finished.
+    pub fn handshake(self: &mut Self) TlsError!Progress {
+        if self.refused { return Err(TlsError.Rejected) }
+        if self.open { return Ok(Progress.Done(0)) }
+        // SAFETY: `ssl` is live.
+        let r = unsafe { c.SSL_do_handshake(self.ssl) }
+        if r == 1 {
+            self.finish_handshake()?
+            return Ok(Progress.Done(0))
+        }
+        self.classify(r)
+    }
+
+    /// Whether the handshake finished and the peer was accepted.
+    pub fn is_open(self: &Self) bool { self.open }
+
+    /// Reads decrypted bytes into `buf` (running the handshake first when it is not done).  `Done(0)`
+    /// is the peer's `close_notify`.
+    pub fn read(self: &mut Self, @noescape buf: []mut u8) TlsError!Progress {
+        match self.handshake()? {
+            Progress.Done(_) => {},
+            other => return Ok(other),
+        }
+        if buf.len == 0 { return Ok(Progress.Done(0)) }
+        let len = i32.try_from(buf.len) ?? 2147483647
+        // SAFETY: `ssl` is live; `buf` is at least `len` writable bytes.
+        let r = unsafe { c.SSL_read(self.ssl, buf.ptr, len) }
+        if r > 0 { return Ok(Progress.Done(r as usize)) }
+        self.classify(r)
+    }
+
+    /// Encrypts `plain` for the peer (running the handshake first); the ciphertext is in `take_output`.
+    /// Writes all of `plain` or nothing: `Done(plain.len)`.
+    pub fn write(self: &mut Self, @noescape plain: []u8) TlsError!Progress {
+        match self.handshake()? {
+            Progress.Done(_) => {},
+            other => return Ok(other),
+        }
+        if plain.len == 0 { return Ok(Progress.Done(0)) }
+        let len = i32.try_from(plain.len) ?? return Err(TlsError.Crypto(CryptoError.InvalidLength))
+        // SAFETY: `ssl` is live; `plain` is `len` readable bytes.
+        let r = unsafe { c.SSL_write(self.ssl, plain.ptr, len) }
+        if r > 0 { return Ok(Progress.Done(r as usize)) }
+        self.classify(r)
+    }
+
+    /// Queues the `close_notify` alert (send it with `take_output`).
+    pub fn close_notify(self: &mut Self) TlsError!void {
+        // SAFETY: `ssl` is live.
+        let r = unsafe { c.SSL_shutdown(self.ssl) }
+        if r < 0 { return Err(self.failure(c.SSL_ERROR_SSL)) }
+        Ok()
+    }
+
+    /// What the peer presented and negotiated; `None` before the handshake finished.
+    pub fn peer(self: &Self) CryptoError!?Peer {
+        if not self.open { return Ok(None) }
+        let p = self.build_peer()?
+        Ok(Some(p))
+    }
+
+    // The peer, whether or not the session is marked open yet (the verifier hook runs first).
+    fn build_peer(self: &Self) CryptoError!Peer {
+        let alloc = types.alloc_of(self.shared)
+        var chain = Chain.new(alloc)
+        // SAFETY: `ssl` is live; the stack belongs to it.
+        let stack = unsafe { c.SSL_get_peer_full_cert_chain(self.ssl) }
+        if stack is Some(sk) {
+            let r = fill_chain(sk, &mut chain)
+            if r is Err(e) {
+                chain.deinit()
+                return Err(e)
+            }
+        }
+        let alpn = self.selected_alpn(alloc) ?? {
+            chain.deinit()
+            return Err(pem.oom())
+        }
+        let sni = self.client_sni(alloc) ?? {
+            chain.deinit()
+            alpn.deinit()
+            return Err(pem.oom())
+        }
+        let id = match chain.leaf() {
+            Some(leaf) => spiffe_of(alloc, leaf),
+            None => None,
+        }
+        // SAFETY: `ssl` is live.
+        let version = if unsafe { c.SSL_version(self.ssl) } == c.TLS1_3_VERSION {
+            Version.Tls13
+        } else {
+            Version.Tls12
+        }
+        Ok(Peer { chain: chain, version: version, alpn: alpn, sni: sni, spiffe_id: id })
+    }
+
+    // The negotiated ALPN protocol as a list (empty when none); None when it cannot be allocated.
+    fn selected_alpn(self: &Self, alloc: Allocator) ?List(u8) {
+        var data: ?*u8 = None
+        var len: u32 = 0
+        // SAFETY: `ssl` is live; the out-parameters are ours; the bytes belong to the session.
+        unsafe { c.SSL_get0_alpn_selected(self.ssl, &mut data as *mut ?*u8, &mut len as *mut u32) }
+        var out = List(u8).init(alloc)
+        let p = data ?? return Some(out)
+        if len == 0 { return Some(out) }
+        // SAFETY: aws-lc reports `len` readable bytes at `p`, alive until the next call.
+        let bytes = unsafe { mem.from_raw_parts(u8, p, len as usize) }
+        match out.extend_from_slice(bytes) {
+            Ok(_) => Some(out),
+            Err(_) => {
+                out.deinit()
+                None
+            },
+        }
+    }
+
+    // The SNI name the client sent (server side; empty otherwise), None when it cannot be allocated.
+    fn client_sni(self: &Self, alloc: Allocator) ?List(u8) {
+        var out = List(u8).init(alloc)
+        // SAFETY: `ssl` is live; the NUL-terminated name belongs to it.
+        let name = unsafe { c.SSL_get_servername(self.ssl, c.TLSEXT_NAMETYPE_host_name) }
+        let p = name ?? return Some(out)
+        // SAFETY: `p` is a NUL-terminated string, so `strlen` stays inside it.
+        let text = unsafe { @bit_cast(*u8, p) }
+        let len = unsafe { sys.strlen(text) }
+        // SAFETY: `len` readable bytes at `p`.
+        let bytes = unsafe { mem.from_raw_parts(u8, text, len) }
+        match out.extend_from_slice(bytes) {
+            Ok(_) => Some(out),
+            Err(_) => {
+                out.deinit()
+                None
+            },
+        }
+    }
+
+    // After the handshake: the peer verifier, then the session opens.
+    fn finish_handshake(self: &mut Self) TlsError!void {
+        let hook = types.shared_of(self.shared).verifier
+        if hook is Some(verify) {
+            let seen = self.build_peer().map_err(TlsError.Crypto)?
+            let accepted = verify(&seen)
+            seen.deinit()
+            if not accepted {
+                self.refused = true
+                return Err(TlsError.Rejected)
+            }
+        }
+        self.open = true
+        Ok()
+    }
+
+    // Reads the outcome of a failed or unfinished SSL_* call (`ret <= 0`).
+    fn classify(self: &mut Self, ret: i32) TlsError!Progress {
+        // SAFETY: `ssl` is live; `ret` is what the call just returned.
+        let code = unsafe { c.SSL_get_error(self.ssl, ret) }
+        if code == c.SSL_ERROR_WANT_READ { return Ok(Progress.WantRead) }
+        if code == c.SSL_ERROR_WANT_WRITE { return Ok(Progress.WantWrite) }
+        if code == c.SSL_ERROR_ZERO_RETURN { return Ok(Progress.Done(0)) }
+        Err(self.failure(code))
+    }
+
+    // The error for an aws-lc failure: a verification reason when the chain was refused, else the
+    // queued error.  The thread's error queue is emptied.
+    fn failure(self: &Self, code: i32) TlsError {
+        if code == c.SSL_ERROR_ZERO_RETURN { return TlsError.Closed }
+        // SAFETY: `ssl` is live.
+        let verify = unsafe { c.SSL_get_verify_result(self.ssl) }
+        let packed = unsafe { c.ERR_get_error() }
+        unsafe { c.ERR_clear_error() }
+        let chain_refused = error.lib_of(packed) == c.ERR_LIB_SSL and
+            error.reason_of(packed) == c.SSL_R_CERTIFICATE_VERIFY_FAILED
+        if code == c.SSL_ERROR_SSL and chain_refused and verify != 0 {
+            let reason = x509.reason_of(i32.try_from(verify) ?? 2147483647)
+            return TlsError.CertVerify(CertFailure { reason: reason, host: self.host })
+        }
+        if packed == 0 { return TlsError.Closed }
+        if error.lib_of(packed) == c.ERR_LIB_SSL {
+            return TlsError.Handshake(HandshakeFailure {
+                kind: handshake_kind(packed),
+                host: self.host
+            })
+        }
+        match error.map(packed, CryptoError.Rng) {
+            CryptoError.Backend(code) => TlsError.Handshake(HandshakeFailure {
+                kind: HandshakeKind.Other(code),
+                host: self.host
+            }),
+            other => TlsError.Crypto(other),
+        }
+    }
+
+    /// Frees the connection state.
+    pub fn deinit(self: Self) void {
+        let Session { ssl, rbio: _, wbio: _, shared, open: _, refused: _, host: _ } = self
+        // SAFETY: frees the SSL and the BIOs it owns, once.
+        unsafe { c.SSL_free(ssl) }
+        types.release(shared)
+    }
+}
+
+// The alert descriptions aws-lc reports as reasons `ALERT_BASE + alert number`.
+const ALERT_BASE: u32 = 1000
+
+// What an `ERR_LIB_SSL` error means for the user.
+fn handshake_kind(packed: u32) HandshakeKind {
+    let r = error.reason_of(packed)
+    if r == c.SSL_R_WRONG_VERSION_NUMBER or
+        r == c.SSL_R_HTTP_REQUEST or
+        r == c.SSL_R_UNKNOWN_PROTOCOL {
+        return HandshakeKind.NotTls
+    }
+    if r == c.SSL_R_UNSUPPORTED_PROTOCOL or
+        r == c.SSL_R_WRONG_SSL_VERSION or
+        r == c.SSL_R_NO_PROTOCOLS_AVAILABLE {
+        return HandshakeKind.VersionMismatch
+    }
+    if r == c.SSL_R_NO_SHARED_CIPHER or r == c.SSL_R_NO_CIPHERS_AVAILABLE {
+        return HandshakeKind.NoSharedCipher
+    }
+    if r == c.SSL_R_NO_APPLICATION_PROTOCOL or r == c.SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL {
+        return HandshakeKind.AlpnMismatch
+    }
+    if r == c.SSL_R_UNEXPECTED_EOF_WHILE_READING { return HandshakeKind.PeerClosed }
+    if r == c.SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE { return HandshakeKind.NoPeerCertificate }
+    if r >= ALERT_BASE and r < ALERT_BASE + 256 { return HandshakeKind.PeerAlert(r - ALERT_BASE) }
+    HandshakeKind.Other(error.code_of(packed))
+}
+
+// Copies `data` (`len` bytes) into the memory BIO `bio`; what it returned.
+fn bio_write(bio: *mut c.BIO, @noescape data: []u8, len: i32) i32 {
+    // SAFETY: `bio` is a live memory BIO owned by a session; `data` is `len` readable bytes, copied.
+    unsafe { c.BIO_write(bio, data.ptr, len) }
+}
+
+// Moves up to `len` bytes out of the memory BIO `bio` into `buf`; what it returned.
+fn bio_read(bio: *mut c.BIO, @noescape buf: []mut u8, len: i32) i32 {
+    // SAFETY: `bio` is a live memory BIO owned by a session; `buf` is at least `len` writable bytes.
+    unsafe { c.BIO_read(bio, buf.ptr, len) }
+}
+
+// Whether `host` is an IPv4 or IPv6 literal (digits and dots only, or it has a colon).
+fn is_ip_literal(host: []u8) bool {
+    var digits_and_dots = true
+    for b in host {
+        if b == 58 { return true }
+        if not (b == 46 or (b >= 48 and b <= 57)) { digits_and_dots = false }
+    }
+    digits_and_dots
+}
+
+// Appends a reference to every certificate of the aws-lc stack `sk` to `chain`.
+fn fill_chain(sk: *mut c.stack_st_X509, chain: &mut Chain) CryptoError!void {
+    // SAFETY: `sk` is a live STACK_OF(X509), which is an OPENSSL_STACK.
+    let stack = unsafe { @bit_cast(*c.OPENSSL_STACK, sk) }
+    // SAFETY: `stack` is live.
+    let n = unsafe { c.OPENSSL_sk_num(stack) }
+    var i: usize = 0
+    while i < n {
+        // SAFETY: `i < n`; the element is a borrowed X509.
+        let p = unsafe { c.OPENSSL_sk_value(stack, i) } ?? return Err(CryptoError.BadKey)
+        let x = unsafe { @bit_cast(*mut c.X509, p) }
+        // SAFETY: `x` is live; the chain takes over the new reference.
+        let _ = unsafe { c.X509_up_ref(x) }
+        chain.adopt(x)?
+        i = i +% 1
+    }
+    Ok()
+}
+
+// The SPIFFE id of `leaf` (consumed), when it has a valid one.
+fn spiffe_of(alloc: Allocator, leaf: Cert) ?x509.SpiffeId {
+    let id = match leaf.spiffe_id(alloc) {
+        Ok(found) => found,
+        Err(_) => None,
+    }
+    leaf.deinit()
+    id
+}
+
+test "IP literals are told from host names" {
+    testing.expect(is_ip_literal("127.0.0.1") and is_ip_literal("::1"))?
+    testing.expect(not is_ip_literal("example.org") and not is_ip_literal("1.example.org"))?
+}

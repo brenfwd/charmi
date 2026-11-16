@@ -66,6 +66,7 @@ import targets
 from tests import compiler, jobserver
 from tests.procs import corpus_slice, corpus_wide, each_result, scaled, workers
 from tests.run_tests import parse_expectations
+from tests.stdgraph import reaches
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRIPLES = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
@@ -120,19 +121,19 @@ def static_libc_aarch64() -> bool:
     return staticlink.find_libc("aarch64", None)[0] != ""
 
 
-def static_openssl_aarch64() -> bool:
-    """...and the OpenSSL built against it (`tools/openssl_build.py`, D-459)."""
+def static_awslc_aarch64() -> bool:
+    """...and the aws-lc built against it (`tools/awslc_build.py`)."""
     import staticlink
     libc = staticlink.find_libc("aarch64", None)[0]
-    return libc != "" and staticlink.find_openssl("aarch64", libc, None)[0] != ""
+    return libc != "" and staticlink.find_awslc("aarch64", libc)[0] != ""
 
 
 def can_run_static_aarch64() -> bool:
     return can_run_aarch64() and static_libc_aarch64()
 
 
-def can_run_static_aarch64_openssl() -> bool:
-    return can_run_static_aarch64() and static_openssl_aarch64()
+def can_run_static_aarch64_awslc() -> bool:
+    return can_run_static_aarch64() and static_awslc_aarch64()
 
 
 def run_argv(triple: str, exe: str) -> list[str]:
@@ -150,7 +151,7 @@ SYSTEM_LINK_LIBS = {"m", "c"}
 
 def std_link_libs() -> dict[str, list[str]]:
     """Every library a std module names in `@link("lib") extern "c" { ... }`,
-    with the functions that block declares (OpenSSL's libcrypto and libssl
+    with the functions that block declares (aws-lc's libcrypto and SQLite
     today; a module that adds one is stubbed without editing this test)."""
     libs: dict[str, list[str]] = {}
     for root, _, files in os.walk(os.path.join(REPO, "std")):
@@ -163,6 +164,7 @@ def std_link_libs() -> dict[str, list[str]]:
                     m = re.match(r'^@link\("([^"]+)"\)', line)
                     if m:
                         lib = m.group(1)
+                        libs.setdefault(lib, [])  # an empty block (std.awslc's libssl) still needs its library
                     elif lib is not None and line.startswith("}"):
                         lib = None
                     elif lib is not None and (m := re.match(r"^\s+fn (\w+)\(", line)):
@@ -178,9 +180,8 @@ def stub_link_libs(tmp: str, triple: str) -> str:
     z = zig()
     assert z is not None
     libs = std_link_libs()
-    # std links no foreign library since RSA and TLS moved to the package `crypto` (D-3043): a module that adds
-    # one is stubbed here without editing this test.
-    assert "crypto" not in libs and "ssl" not in libs, f"OpenSSL is linked by std again: {sorted(libs)}"
+    # std links aws-lc (libssl, libcrypto: std.awslc) and SQLite (std.sqlite3), both vendored; a module that adds a
+    # library is stubbed here without editing this test.
     for lib, fns in libs.items():
         src = os.path.join(d, lib + ".c")
         with open(src, "w", encoding="utf-8") as f:
@@ -874,10 +875,10 @@ class StdTests(unittest.TestCase):
 
     def test_std_tests_run_on_aarch64_linux_static(self):
         # LLVM-libc, no sysroot: the AArch64 std tests run under qemu, the
-        # OpenSSL-backed modules too (libcrypto built against LLVM-libc, D-459)
-        if zig() is None or not can_run_static_aarch64_openssl():
-            print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / OpenSSL cache is missing", file=sys.stderr)
-            self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / OpenSSL cache is missing")
+        # aws-lc-backed modules too (libcrypto built against LLVM-libc)
+        if zig() is None or not can_run_static_aarch64_awslc():
+            print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing", file=sys.stderr)
+            self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing")
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
             self.skipTest("`charmi0 test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
         t = "aarch64-unknown-linux-llvm"
@@ -974,7 +975,6 @@ class InteractionTests(unittest.TestCase):
 
 # Programs that are about one architecture on purpose.
 CROSS_SKIP = {"simd_abi.charmi": "keeps AVX2 closures made at compile time: x86-64 only (D-329)"}
-OPENSSL_IMPORT = re.compile(r"^import std\.crypto(\.aes|\.rsa|\.\*)?(\.\w+)?\s*$", re.M)
 
 
 def corpus_programs() -> list[str]:
@@ -991,14 +991,8 @@ def corpus_programs() -> list[str]:
             continue
         if len(exp.errors) > 0 or len(exp.bindgens) > 0:
             continue
-        uses_openssl = False
-        for m in OPENSSL_IMPORT.finditer(text):
-            if m.group(1) != "" and m.group(1) is not None and m.group(1) in (".aes", ".rsa", ".*"):
-                uses_openssl = True
-            elif m.group(1) is None and (m.group(2) is None or m.group(2) in (".aes", ".rsa")):
-                uses_openssl = True
-        if uses_openssl:
-            continue
+        if reaches(path, "awslc"):
+            continue  # aws-lc has no build for the cross targets until the lane awslc-m4a
         out.append(path)
     return out
 

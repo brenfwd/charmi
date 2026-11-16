@@ -1,0 +1,258 @@
+// std.crypto.mac: HMAC over aws-lc (plan awslc-safe 1.3, slice M).
+//
+//     let tag = crypto.hmac(.Sha256, key, msg)?     // a `Tag(32)`
+//     tag.verify(received)?                         // constant time; `BadTag`
+//
+//     var h = crypto.mac.Hmac(.Sha256).init(key)?   // streaming
+//     h.update(a)
+//     h.update(b)
+//     let tag = h.finish()
+//
+// A `Tag` cannot be compared with `==` or printed: `verify` is the way to check one (a
+// forgotten check is a `CryptoError` you must handle, never a silent `bool`), and
+// `declassify` is the one way onto the wire.  The context is a linear value
+// (`HMAC_CTX` stored inline, cleaned up by `finish` or `deinit`).
+
+import std.awslc as c
+import std.crypto.algo
+import std.crypto.ct
+import std.crypto.error
+import std.mem
+import std.testing
+
+const HashAlgo = algo.HashAlgo
+const CryptoError = error.CryptoError
+
+/// The aws-lc `EVP_MD` of `a` (the table is `algo.md`; shared by `std.crypto.kdf`).
+pub(package) fn md_of(comptime a: HashAlgo) CryptoError!*c.EVP_MD {
+    Ok(algo.md(a))
+}
+
+// A null `ENGINE *` (aws-lc has no engines).
+fn no_engine() *mut c.ENGINE {
+    // SAFETY: aws-lc ignores the argument; it is never dereferenced.
+    unsafe { @bit_cast(*mut c.ENGINE, 0usize) }
+}
+
+/// An authentication tag of `N` bytes.  Check it with `verify`; there is no `==`.
+pub fn Tag(comptime N: usize) type {
+    struct {
+        bytes: [N]u8,
+
+        /// Why std.str's `fmt` refuses to print this type (a compile error).
+        pub const NO_FORMAT: []u8 =
+            "`mac.Tag` cannot be formatted: print `tag.declassify()` if the bytes really are meant to leave the program"
+        /// The tag length in bytes.
+        pub const LEN: usize = N
+
+        /// `Ok` when `other` is exactly this tag, compared in constant time; else `BadTag`.
+        // ct-check: declassify point (the result is a public verdict)
+        pub fn verify(self: &Self, other: []u8) CryptoError!void {
+            if ct.eq(&self.bytes, other) { Ok() } else { Err(CryptoError.BadTag) }
+        }
+
+        /// The tag bytes, to put on the wire.
+        // ct-check: declassify point (a MAC is public once sent)
+        pub fn declassify(self: &Self) [N]u8 { self.bytes }
+    }
+}
+
+/// A streaming HMAC under the hash `a`.
+pub fn Hmac(comptime a: HashAlgo) type {
+    linear struct {
+        ctx: c.HMAC_CTX,
+
+        /// The tag length in bytes.
+        pub const LEN: usize = algo.digest_len(a)
+
+        /// A context keyed with `key` (any length; keys longer than the hash block are hashed first).
+        pub fn init(key: []u8) CryptoError!Self {
+            // SAFETY: HMAC_CTX_init fully initializes `ctx` before anything reads it.
+            var ctx = unsafe { mem.uninit(c.HMAC_CTX) }
+            unsafe { c.HMAC_CTX_init(&mut ctx as *mut c.HMAC_CTX) }
+            // SAFETY: `key.ptr` is valid for `key.len` bytes; `md` is static; no ENGINE.
+            let ok = unsafe {
+                c.HMAC_Init_ex(
+                    &mut ctx as *mut c.HMAC_CTX,
+                    key.ptr,
+                    key.len,
+                    md_of(a)?,
+                    no_engine(),
+                )
+            }
+            if ok != 1 {
+                // SAFETY: `ctx` was initialised by HMAC_CTX_init and is cleaned up once, here.
+                unsafe { c.HMAC_CTX_cleanup(&mut ctx as *mut c.HMAC_CTX) }
+                return Err(error.take(CryptoError.InvalidLength))
+            }
+            Ok(Self { ctx: ctx })
+        }
+
+        /// Feeds `data` into the MAC.
+        pub fn update(self: &mut Self, data: []u8) void {
+            // SAFETY: `ctx` is initialized; `data.ptr` is valid for `data.len` bytes.
+            // HMAC_Update on an initialized context always returns 1.
+            let _ = unsafe { c.HMAC_Update(&mut self.ctx as *mut c.HMAC_CTX, data.ptr, data.len) }
+        }
+
+        /// The tag of everything fed so far; releases the context.
+        pub fn finish(self: Self) Tag(algo.digest_len(a)) {
+            var me = self
+            var out: [algo.digest_len(a)]u8 = [0u8] ** algo.digest_len(a)
+            var n: u32 = 0
+            // SAFETY: `out` has room for the digest (HMAC_Final writes `digest_len` bytes); `n` is a valid u32.
+            let _ = unsafe {
+                c.HMAC_Final(
+                    &mut me.ctx as *mut c.HMAC_CTX,
+                    @bit_cast(*mut u8, &mut out as *mut [algo.digest_len(a)]u8),
+                    &mut n as *mut u32,
+                )
+            }
+            // SAFETY: `me.ctx` is the initialised context, cleaned up once, here.
+            unsafe { c.HMAC_CTX_cleanup(&mut me.ctx as *mut c.HMAC_CTX) }
+            let Self { ctx: _ } = me
+            Tag(algo.digest_len(a)) { bytes: out }
+        }
+
+        /// Releases the context without a tag (an abandoned MAC).
+        pub fn deinit(self: Self) void {
+            var me = self
+            // SAFETY: `me.ctx` is the initialised context, cleaned up once, here.
+            unsafe { c.HMAC_CTX_cleanup(&mut me.ctx as *mut c.HMAC_CTX) }
+            let Self { ctx: _ } = me
+        }
+    }
+}
+
+/// The HMAC of `msg` under `key` in one call.
+pub fn hmac(comptime a: HashAlgo, key: []u8, msg: []u8) CryptoError!Tag(algo.digest_len(a)) {
+    var h = Hmac(a).init(key)?
+    h.update(msg)
+    Ok(h.finish())
+}
+
+// -- tests: RFC 4231 -------------------------------------------------------------------------
+
+const HEX = "0123456789abcdef"
+
+fn hex_of(tag: &[32]u8, out: &mut [64]u8) void {
+    for i in 0usize..32 {
+        out[i * 2] = HEX[(tag[i] >> 4) as usize]
+        out[i * 2 + 1] = HEX[(tag[i] & 15) as usize]
+    }
+}
+
+fn expect_sha256(key: []u8, msg: []u8, want: []u8) testing.TestError!void {
+    let tag = match hmac(HashAlgo.Sha256, key, msg) {
+        Ok(t) => t,
+        Err(_) => return Err(testing.fail("hmac failed")),
+    }
+    var hex: [64]u8 = [0u8] ** 64
+    let raw = tag.declassify()
+    hex_of(&raw, &mut hex)
+    testing.expect_eq([]u8, want, &hex)?
+    Ok()
+}
+
+test "RFC 4231 case 1: HMAC-SHA-256" {
+    let key: [20]u8 = [0x0bu8] ** 20
+    expect_sha256(
+        &key,
+        "Hi There",
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    )?
+}
+
+test "RFC 4231 case 2: key shorter than the block" {
+    expect_sha256(
+        "Jefe",
+        "what do ya want for nothing?",
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    )?
+}
+
+test "RFC 4231 case 3: 0xaa key, 0xdd data" {
+    let key: [20]u8 = [0xaau8] ** 20
+    let data: [50]u8 = [0xddu8] ** 50
+    expect_sha256(&key, &data, "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")?
+}
+
+test "RFC 4231 case 4: 25-byte key" {
+    let key: [25]u8 = [
+        0x01u8,
+        0x02,
+        0x03,
+        0x04,
+        0x05,
+        0x06,
+        0x07,
+        0x08,
+        0x09,
+        0x0a,
+        0x0b,
+        0x0c,
+        0x0d,
+        0x0e,
+        0x0f,
+        0x10,
+        0x11,
+        0x12,
+        0x13,
+        0x14,
+        0x15,
+        0x16,
+        0x17,
+        0x18,
+        0x19,
+    ]
+    let data: [50]u8 = [0xcdu8] ** 50
+    expect_sha256(&key, &data, "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")?
+}
+
+test "RFC 4231 case 6: key longer than the block" {
+    let key: [131]u8 = [0xaau8] ** 131
+    expect_sha256(
+        &key,
+        "Test Using Larger Than Block-Size Key - Hash Key First",
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+    )?
+}
+
+test "RFC 4231 case 7: long key and long data" {
+    let key: [131]u8 = [0xaau8] ** 131
+    expect_sha256(
+        &key,
+        "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.",
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+    )?
+}
+
+test "RFC 4231 case 2 under SHA-512 and SHA-384" {
+    let t512 = hmac(HashAlgo.Sha512, "Jefe", "what do ya want for nothing?")?
+    let b512 = t512.declassify()
+    testing.expect(b512[0] == 0x16 and b512[1] == 0x4b and b512[63] == 0x37)?
+    let t384 = hmac(HashAlgo.Sha384, "Jefe", "what do ya want for nothing?")?
+    let b384 = t384.declassify()
+    testing.expect(b384[0] == 0xaf and b384[1] == 0x45 and b384[47] == 0x49)?
+    Ok()
+}
+
+test "streaming equals one-shot, verify accepts the tag and refuses a flipped byte" {
+    let whole = hmac(HashAlgo.Sha256, "k", "hello world")?
+    var h = Hmac(HashAlgo.Sha256).init("k")?
+    h.update("hello ")
+    h.update("world")
+    let parts = h.finish()
+    var raw = whole.declassify()
+    testing.expect(parts.verify(&raw) is Ok(_))?
+    raw[5] = raw[5] ^ 1
+    testing.expect(parts.verify(&raw) is Err(CryptoError.BadTag))?
+    testing.expect(parts.verify("short") is Err(CryptoError.BadTag))?
+    Ok()
+}
+
+test "an abandoned MAC is released by deinit" {
+    var h = Hmac(HashAlgo.Sha256).init("k")?
+    h.update("x")
+    h.deinit()
+}

@@ -1,0 +1,1102 @@
+// std.crypto.x509: certificates, chains, trust roots and chain verification over aws-lc
+// (plan awslc-safe 1.9, slice P).  There is no native X.509 parser anywhere.
+//
+//     let roots = x509.Roots.from_pem(ca_pem)?          // or Roots.system()
+//     defer roots.deinit()
+//     let chain = x509.Chain.from_pem(alloc, leaf_pem)? // leaf first
+//     defer chain.deinit()
+//     let ok = roots.verify(alloc, &chain, x509.Purpose.TlsServer, now)?   // the verified path
+//     ok.deinit()
+//     let id = chain.leaf().spiffe_id(alloc)?           // spiffe://trust-domain/path
+//
+// `Cert` is a linear refcounted handle (`clone()` is `X509_up_ref`).  `Roots` and `Cert`
+// never change once built, so they can be shared.  `verify` is for non-TLS uses too (JWT
+// `x5c`, SPIFFE bundles); the time is a parameter (POSIX seconds), never read from a clock.
+
+import std.awslc as c
+import std.collections.List
+import std.crypto.error
+import std.crypto.error.CryptoError
+import std.crypto.keys.KeyKind
+import std.crypto.keys.PublicKey
+import std.crypto.pem
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+
+const CERTIFICATE = "CERTIFICATE"
+// A path handed to aws-lc as a C string.
+const PATH_MAX: usize = 4095
+
+// -- raw-pointer helpers ------------------------------------------------------------
+
+fn free_cert(x: *mut c.X509) void {
+    // SAFETY: the caller owns one reference to `x` and passes it here once.
+    unsafe { c.X509_free(x) }
+}
+
+fn up_ref_cert(x: *mut c.X509) *mut c.X509 {
+    // SAFETY: `x` is live; the new reference is released by the clone's deinit.
+    let _ = unsafe { c.X509_up_ref(x) }
+    x
+}
+
+fn parse_der(der: []u8) CryptoError!*mut c.X509 {
+    let len = i64.try_from(der.len) ?? return Err(CryptoError.InvalidLength)
+    if len == 0 { return Err(CryptoError.BadEncoding) }
+    var at: ?*u8 = Some(der.ptr)
+    var slot: ?*mut c.X509 = None
+    // SAFETY: `at` points at `len` readable bytes; aws-lc reads at most that many and
+    // advances `at`.
+    let parsed = unsafe { c.d2i_X509(&mut slot as *mut ?*mut c.X509, &mut at as *mut ?*u8, len) }
+    let x = parsed ?? return Err(error.take(CryptoError.BadEncoding))
+    let end = at ?? {
+        free_cert(x)
+        return Err(CryptoError.BadEncoding)
+    }
+    // SAFETY: both pointers are into `der` (or one past its end).
+    let used = unsafe { @bit_cast(usize, end) -% @bit_cast(usize, der.ptr) }
+    if used != der.len {
+        free_cert(x)
+        return Err(CryptoError.BadEncoding)
+    }
+    Ok(x)
+}
+
+// The first certificate of a PEM text.
+fn parse_pem_first(text: []u8) CryptoError!*mut c.X509 {
+    let bio = pem.bio_over(text)?
+    let r = read_one(bio)
+    pem.bio_free(bio)
+    r
+}
+
+// One certificate from `bio`; BadEncoding at the end of input or on damaged text.
+fn read_one(bio: *mut c.BIO) CryptoError!*mut c.X509 {
+    var slot: ?*mut c.X509 = None
+    // SAFETY: `bio` is live; no password callback.
+    let parsed = unsafe {
+        c.PEM_read_bio_X509(bio, &mut slot as *mut ?*mut c.X509, None, null_user())
+    }
+    match parsed {
+        Some(x) => Ok(x),
+        None => {
+            error.clear()
+            Err(CryptoError.BadEncoding)
+        },
+    }
+}
+
+fn null_user() *mut u8 {
+    // SAFETY: a null `u` with a null callback.
+    unsafe { @bit_cast(*mut u8, 0usize) }
+}
+
+// Appends the text aws-lc prints for `name` (RFC 2253) to `out`.
+fn name_text(name: *c.X509_NAME, out: &mut List(u8)) CryptoError!void {
+    let bio = pem.bio_new()?
+    // SAFETY: `bio` and `name` are live.
+    let ok = unsafe { c.X509_NAME_print_ex(bio, name, 0, c.XN_FLAG_RFC2253) }
+    var status: CryptoError!void = Ok()
+    if ok < 0 {
+        status = Err(error.take(CryptoError.BadEncoding))
+    } else {
+        status = pem.bio_take(bio, out)
+    }
+    pem.bio_free(bio)
+    status
+}
+
+// POSIX seconds of an ASN.1 time.
+fn posix_of(t: ?*c.ASN1_TIME) CryptoError!i64 {
+    let tp = t ?? return Err(CryptoError.BadEncoding)
+    var secs: i64 = 0
+    // SAFETY: `tp` is a live time owned by its certificate.
+    let ok = unsafe { c.ASN1_TIME_to_posix(tp, &mut secs as *mut i64) }
+    if ok != 1 { return Err(error.take(CryptoError.BadEncoding)) }
+    Ok(secs)
+}
+
+// -- subject alternative names ------------------------------------------------------
+
+/// What a subject alternative name names.
+pub const SanKind = enum { Dns, Uri, Email, Ip }
+
+// Where one name sits in `Sans.data`.
+const SanSpan = struct {
+    kind: SanKind,
+    at: usize,
+    len: usize,
+}
+
+/// The subject alternative names of a certificate, in order.  A `Dns`, `Uri` or `Email`
+/// value is text; an `Ip` value is the 4 or 16 address bytes.  Other name types are skipped.
+pub const Sans = struct {
+    data: List(u8),
+    spans: List(SanSpan),
+
+    /// How many names.
+    pub fn len(self: &Self) usize { self.spans.len() }
+
+    /// The kind of name `i` (`Dns` when out of range).
+    pub fn kind(self: &Self, i: usize) SanKind {
+        let s = self.spans.get(i) ?? return SanKind.Dns
+        s.kind
+    }
+
+    /// The value of name `i`; empty when out of range.
+    pub fn value(self: &Self, i: usize) []u8 {
+        let s = self.spans.get(i) ?? return ""
+        self.data.as_slice().slice(s.at, s.at +% s.len) ?? ""
+    }
+
+    /// Releases the names.
+    pub fn deinit(self: Self) void {
+        let Sans { data, spans } = self
+        data.deinit()
+        spans.deinit()
+    }
+}
+
+fn add_san(
+    kind: SanKind,
+    s: ?*c.ASN1_STRING,
+    data: &mut List(u8),
+    spans: &mut List(SanSpan),
+) CryptoError!void {
+    let str = s ?? return Ok()
+    // SAFETY: `str` is live; the data pointer and length describe its bytes.
+    let n = unsafe { usize.try_from(c.ASN1_STRING_length(str)) } ?? return Ok()
+    let p = unsafe { c.ASN1_STRING_get0_data(str) } ?? return Ok()
+    let at = data.len()
+    // SAFETY: the string owns `n` readable bytes at `p`.
+    let bytes = unsafe { mem.from_raw_parts(u8, p, n) }
+    match data.extend_from_slice(bytes) {
+        Ok(_) => {},
+        Err(_) => return Err(pem.oom()),
+    }
+    match spans.push(SanSpan { kind: kind, at: at, len: n }) {
+        Ok(_) => Ok(),
+        Err(_) => Err(pem.oom()),
+    }
+}
+
+// Reads the GENERAL_NAME `g` into the lists (skipping types std.crypto does not carry).
+fn add_general_name(
+    g: *c.GENERAL_NAME,
+    data: &mut List(u8),
+    spans: &mut List(SanSpan),
+) CryptoError!void {
+    // SAFETY: `g` is a live GENERAL_NAME; the union member read matches its `type_` tag.
+    unsafe {
+        if (*g).type_ == c.GEN_DNS {
+            return add_san(SanKind.Dns, @bit_cast(?*c.ASN1_STRING, (*g).d.dNSName), data, spans)
+        }
+        if (*g).type_ == c.GEN_URI {
+            return add_san(
+                SanKind.Uri,
+                @bit_cast(?*c.ASN1_STRING, (*g).d.uniformResourceIdentifier),
+                data,
+                spans,
+            )
+        }
+        if (*g).type_ == c.GEN_EMAIL {
+            return add_san(
+                SanKind.Email,
+                @bit_cast(?*c.ASN1_STRING, (*g).d.rfc822Name),
+                data,
+                spans,
+            )
+        }
+        if (*g).type_ == c.GEN_IPADD {
+            return add_san(SanKind.Ip, @bit_cast(?*c.ASN1_STRING, (*g).d.iPAddress), data, spans)
+        }
+    }
+    Ok()
+}
+
+fn read_sans(x: *mut c.X509, data: &mut List(u8), spans: &mut List(SanSpan)) CryptoError!void {
+    var critical: i32 = 0
+    var index: i32 = 0
+    // SAFETY: `x` is live; the out-parameters are ours.  The result is a GENERAL_NAMES stack
+    // we own and free below.
+    let raw = unsafe {
+        c.X509_get_ext_d2i(
+            x,
+            c.NID_subject_alt_name,
+            &mut critical as *mut i32,
+            &mut index as *mut i32,
+        )
+    }
+    let stack = raw ?? return Ok()
+    var status: CryptoError!void = Ok()
+    // SAFETY: `stack` is a live stack of GENERAL_NAME.
+    let n = unsafe { c.OPENSSL_sk_num(@bit_cast(*c.OPENSSL_STACK, stack)) }
+    var i: usize = 0
+    while i < n and is_ok(status) {
+        // SAFETY: `i < n`.
+        let item = unsafe { c.OPENSSL_sk_value(@bit_cast(*c.OPENSSL_STACK, stack), i) }
+        if item is Some(g) {
+            // SAFETY: the stack's elements are GENERAL_NAMEs.
+            status = add_general_name(unsafe { @bit_cast(*c.GENERAL_NAME, g) }, data, spans)
+        }
+        i = i +% 1
+    }
+    // SAFETY: `stack` came from X509_get_ext_d2i and is freed once, with its names.
+    unsafe { c.GENERAL_NAMES_free(@bit_cast(*mut c.GENERAL_NAMES, stack)) }
+    status
+}
+
+fn is_ok(r: CryptoError!void) bool {
+    match r {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// -- SPIFFE ids -------------------------------------------------------------------
+
+/// A SPIFFE id, `spiffe://trust-domain/path`, validated per the SPIFFE X509-SVID spec.
+pub const SpiffeId = struct {
+    uri: List(u8),
+    // Where the trust domain ends (the path, possibly empty, starts here).
+    domain_end: usize,
+
+    /// The whole URI.
+    pub fn text(self: &Self) []u8 { self.uri.as_slice() }
+
+    /// The trust domain (`example.org`).
+    pub fn trust_domain(self: &Self) []u8 {
+        self.uri.as_slice().slice(SCHEME.len, self.domain_end) ?? ""
+    }
+
+    /// The path, with its leading `/` (empty for a bare trust-domain id).
+    pub fn path(self: &Self) []u8 {
+        self.uri.as_slice().slice(self.domain_end, self.uri.len()) ?? ""
+    }
+
+    /// Releases the id.
+    pub fn deinit(self: Self) void {
+        let SpiffeId { uri, domain_end: _ } = self
+        uri.deinit()
+    }
+}
+
+const SCHEME = "spiffe://"
+
+fn is_lower_domain_char(byte: u8) bool {
+    let b = byte as u32
+    (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '.' or b == '-' or b == '_'
+}
+
+fn is_segment_char(byte: u8) bool {
+    let b = byte as u32
+    (b >= 'a' and b <= 'z') or
+        (b >= 'A' and b <= 'Z') or
+        (b >= '0' and b <= '9') or
+        b == '.' or
+        b == '-' or
+        b == '_'
+}
+
+// Where the trust domain of `uri` ends, or None when `uri` is not a valid SPIFFE id:
+// scheme `spiffe://`, a non-empty trust domain of [a-z0-9.-_], and a path of non-empty
+// `/segment`s over [A-Za-z0-9.-_] that are not `.` or `..`, with no trailing `/` (no port,
+// user info, query or fragment can pass these character sets).
+fn validate_spiffe(uri: []u8) ?usize {
+    if uri.len <= SCHEME.len or uri.len > 2048 { return None }
+    for i in 0..SCHEME.len {
+        if (uri[i] as u32) != (SCHEME[i] as u32) { return None }
+    }
+    var i = SCHEME.len
+    while i < uri.len and (uri[i] as u32) != '/' {
+        if not is_lower_domain_char(uri[i]) { return None }
+        i = i +% 1
+    }
+    if i == SCHEME.len { return None }
+    let domain_end = i
+    // The path: every segment starts with '/'.
+    while i < uri.len {
+        // uri[i] == '/'
+        var j = i +% 1
+        while j < uri.len and (uri[j] as u32) != '/' {
+            if not is_segment_char(uri[j]) { return None }
+            j = j +% 1
+        }
+        let seg = uri.slice(i +% 1, j) ?? return None
+        if seg.len == 0 or seg == "." or seg == ".." { return None }
+        i = j
+    }
+    Some(domain_end)
+}
+
+// -- Cert ------------------------------------------------------------------------
+
+/// A certificate: immutable, refcounted, `clone()` is cheap.
+pub const Cert = linear struct {
+    x: *mut c.X509,
+
+    /// Wraps a certificate aws-lc just made (for the other std.crypto modules).
+    pub(package) fn wrap(x: *mut c.X509) Self { Self { x: x } }
+
+    /// The raw handle, borrowed (for the other std.crypto modules).
+    pub(package) fn raw(self: &Self) *mut c.X509 { self.x }
+
+    /// Reads the first certificate of a PEM text (text around it is ignored).
+    pub fn from_pem(text: []u8) CryptoError!Cert {
+        Ok(Cert { x: parse_pem_first(text)? })
+    }
+
+    /// Reads a DER certificate spanning all of `der`.
+    pub fn from_der(der: []u8) CryptoError!Cert {
+        Ok(Cert { x: parse_der(der)? })
+    }
+
+    /// A second handle on the same certificate (`X509_up_ref`).
+    pub fn clone(self: &Self) Cert { Cert { x: up_ref_cert(self.x) } }
+
+    /// Appends the DER encoding to `out`.
+    pub fn to_der(self: &Self, out: &mut List(u8)) CryptoError!void {
+        var buf: ?*mut u8 = None
+        // SAFETY: `self.x` is live; aws-lc allocates `n` bytes at `buf`, freed below.
+        let n = unsafe { c.i2d_X509(self.x, &mut buf as *mut ?*mut u8) }
+        let len = usize.try_from(n) ?? return Err(error.take(CryptoError.BadEncoding))
+        let ptr = buf ?? return Err(error.take(CryptoError.BadEncoding))
+        // SAFETY: the `len` bytes at `ptr` were just written by aws-lc.
+        let der = unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, ptr), len) }
+        let r = match out.extend_from_slice(der) {
+            Ok(_) => Ok(),
+            Err(_) => Err(pem.oom()),
+        }
+        // SAFETY: `ptr` came from i2d_X509 and is freed once.
+        unsafe { c.OPENSSL_free(ptr) }
+        r
+    }
+
+    /// Appends the subject (RFC 2253: `CN=web.example.org`) to `out`.
+    pub fn subject(self: &Self, out: &mut List(u8)) CryptoError!void {
+        // SAFETY: `self.x` is live; the name belongs to it.
+        let n = unsafe { c.X509_get_subject_name(self.x) } ?? return Err(CryptoError.BadEncoding)
+        name_text(n, out)
+    }
+
+    /// Appends the issuer (RFC 2253) to `out`.
+    pub fn issuer(self: &Self, out: &mut List(u8)) CryptoError!void {
+        // SAFETY: `self.x` is live; the name belongs to it.
+        let n = unsafe { c.X509_get_issuer_name(self.x) } ?? return Err(CryptoError.BadEncoding)
+        name_text(n, out)
+    }
+
+    /// The start of validity, in POSIX seconds.
+    pub fn not_before(self: &Self) CryptoError!i64 {
+        // SAFETY: `self.x` is live.
+        posix_of(unsafe { c.X509_get0_notBefore(self.x) })
+    }
+
+    /// The end of validity, in POSIX seconds.
+    pub fn not_after(self: &Self) CryptoError!i64 {
+        // SAFETY: `self.x` is live.
+        posix_of(unsafe { c.X509_get0_notAfter(self.x) })
+    }
+
+    /// The subject alternative names (none is an empty `Sans`).
+    pub fn sans(self: &Self, alloc: Allocator) CryptoError!Sans {
+        var data = List(u8).init(alloc)
+        var spans = List(SanSpan).init(alloc)
+        match read_sans(self.x, &mut data, &mut spans) {
+            Ok(_) => Ok(Sans { data: data, spans: spans }),
+            Err(e) => {
+                data.deinit()
+                spans.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// The SPIFFE id in the URI SAN, when the certificate has exactly one URI SAN and it is
+    /// a valid `spiffe://` id; otherwise `None`.
+    pub fn spiffe_id(self: &Self, alloc: Allocator) CryptoError!?SpiffeId {
+        let names = self.sans(alloc)?
+        defer names.deinit()
+        var found: ?usize = None
+        for i in 0..names.len() {
+            if names.kind(i) == SanKind.Uri {
+                if found is Some(_) { return Ok(None) }
+                found = Some(i)
+            }
+        }
+        let i = found ?? return Ok(None)
+        let uri = names.value(i)
+        let end = validate_spiffe(uri) ?? return Ok(None)
+        var copy = List(u8).init(alloc)
+        match copy.extend_from_slice(uri) {
+            Ok(_) => Ok(Some(SpiffeId { uri: copy, domain_end: end })),
+            Err(_) => {
+                copy.deinit()
+                Err(pem.oom())
+            },
+        }
+    }
+
+    /// Whether the certificate is valid for the DNS name `host` (SAN `dNSName`s, wildcards
+    /// per RFC 6125; the CN is not consulted when a SAN exists).
+    pub fn matches_host(self: &Self, host: []u8) bool {
+        if host.len == 0 { return false }
+        // SAFETY: `self.x` is live; `host` is readable for its length; no peer name wanted.
+        let r = unsafe {
+            c.X509_check_host(
+                self.x,
+                @bit_cast(*i8, host.ptr),
+                host.len,
+                0,
+                @bit_cast(*mut ?*mut i8, null_user()),
+            )
+        }
+        error.clear()
+        r == 1
+    }
+
+    /// The certificate's public key.
+    pub fn public_key(self: &Self) CryptoError!PublicKey {
+        // SAFETY: `self.x` is live; the result is a new reference we own.
+        let p = unsafe { c.X509_get_pubkey(self.x) } ?? return Err(error.take(CryptoError.BadKey))
+        Ok(PublicKey.wrap(p))
+    }
+
+    /// The SHA-256 fingerprint of the DER encoding.
+    pub fn fingerprint_sha256(self: &Self) CryptoError![32]u8 {
+        var out: [32]u8 = [0u8] ** 32
+        var len: u32 = 0
+        // SAFETY: `self.x` is live; `out` is the 32 bytes a SHA-256 digest needs.
+        let ok = unsafe {
+            c.X509_digest(
+                self.x,
+                c.EVP_sha256() ?? return Err(CryptoError.BadKey),
+                @bit_cast(*mut u8, &mut out as *mut [32]u8),
+                &mut len as *mut u32,
+            )
+        }
+        if ok != 1 or len != 32u32 { return Err(error.take(CryptoError.BadKey)) }
+        Ok(out)
+    }
+
+    /// Releases this handle.
+    pub fn deinit(self: Self) void {
+        let Cert { x } = self
+        free_cert(x)
+    }
+}
+
+// -- Chain ------------------------------------------------------------------------
+
+/// A certificate chain, leaf first.
+pub const Chain = linear struct {
+    certs: List(*mut c.X509),
+
+    /// An empty chain.
+    pub fn new(alloc: Allocator) Chain { Chain { certs: List(*mut c.X509).init(alloc) } }
+
+    /// Every `CERTIFICATE` block of a PEM text, in order (leaf first).  None is `BadEncoding`.
+    pub fn from_pem(alloc: Allocator, text: []u8) CryptoError!Chain {
+        let blocks = pem.parse(alloc, text)?
+        defer blocks.deinit()
+        var chain = Chain.new(alloc)
+        for i in 0..blocks.len() {
+            if blocks.label(i) == CERTIFICATE {
+                let r = match parse_der(blocks.der(i)) {
+                    Ok(x) => chain.adopt(x),
+                    Err(e) => Err(e),
+                }
+                if r is Err(e) {
+                    chain.deinit()
+                    return Err(e)
+                }
+            }
+        }
+        if chain.len() == 0 {
+            chain.deinit()
+            return Err(CryptoError.BadEncoding)
+        }
+        Ok(chain)
+    }
+
+    /// Appends a reference to `cert` (the caller keeps its own).
+    pub fn push(self: &mut Self, cert: &Cert) CryptoError!void {
+        self.adopt(up_ref_cert(cert.raw()))
+    }
+
+    // Appends `x`, whose reference the chain takes over (freed if the list cannot grow).
+    pub(package) fn adopt(self: &mut Self, x: *mut c.X509) CryptoError!void {
+        match self.certs.push(x) {
+            Ok(_) => Ok(),
+            Err(_) => {
+                free_cert(x)
+                Err(pem.oom())
+            },
+        }
+    }
+
+    /// How many certificates.
+    pub fn len(self: &Self) usize { self.certs.len() }
+
+    /// A new handle on certificate `i` (0 is the leaf); `None` when out of range.
+    pub fn get(self: &Self, i: usize) ?Cert {
+        let x = self.certs.get(i) ?? return None
+        Some(Cert { x: up_ref_cert(*x) })
+    }
+
+    /// A new handle on the leaf; `None` for an empty chain.
+    pub fn leaf(self: &Self) ?Cert { self.get(0) }
+
+    /// Releases the chain and its certificates.
+    pub fn deinit(self: Self) void {
+        let Chain { certs } = self
+        for x in certs.as_slice() { free_cert(x) }
+        certs.deinit()
+    }
+}
+
+// -- verification -----------------------------------------------------------------
+
+/// What a chain is being verified for.
+pub const Purpose = enum { Any, TlsServer, TlsClient }
+
+/// Why a chain did not verify.
+pub const VerifyReason = enum {
+    /// A certificate's `not_after` is before the verification time.
+    Expired,
+    /// A certificate's `not_before` is after the verification time.
+    NotYetValid,
+    /// The chain does not end at a trusted root (unknown issuer, self-signed, untrusted).
+    UntrustedRoot,
+    /// The certificates may not be used for this purpose.
+    BadPurpose,
+    /// The certificate is not for the host name or IP address that was asked for.
+    HostMismatch,
+    /// A certificate or CRL in the chain has a wrong signature, or its issuer's key cannot be read.
+    BadSignature,
+    /// A certificate in the chain was revoked.
+    Revoked,
+    /// The chain is longer than the issuers allow (chain too long, path length exceeded).
+    ChainTooLong,
+    /// An issuer in the chain is not a CA, or its key usage forbids signing certificates.
+    NotACa,
+    /// A certificate's key usage does not allow what it was used for.
+    BadKeyUsage,
+    /// A certificate has an extension that is malformed, critical and unsupported, or a bad policy.
+    BadExtension,
+    /// A name constraint of an issuer was violated, or a constraint cannot be understood.
+    NameConstraint,
+    /// A revocation list (CRL) is missing, unreadable, expired or does not verify.
+    CrlProblem,
+    /// A date in a certificate cannot be read.
+    BadDate,
+    /// The certificate was rejected by the trust settings or by the application.
+    Rejected,
+    /// A key is too small, a digest too weak, or an EC key carries explicit parameters.
+    WeakCrypto,
+    /// A verifier failure that is not about the certificates (out of memory, store lookup, misuse).
+    Internal,
+    /// An `X509_V_ERR_*` code this list does not name.
+    Other(i32),
+}
+
+/// What `Roots.verify` fails with.
+pub const VerifyError = enum {
+    /// The chain is not valid.
+    Cert(VerifyReason),
+    /// aws-lc failed (allocation, malformed input).
+    Crypto(CryptoError),
+}
+
+pub(package) fn reason_of(code: i32) VerifyReason {
+    if code == c.X509_V_ERR_CERT_HAS_EXPIRED { return VerifyReason.Expired }
+    if code == c.X509_V_ERR_CERT_NOT_YET_VALID { return VerifyReason.NotYetValid }
+    if code == c.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT or
+        code == c.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY or
+        code == c.X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT or
+        code == c.X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN or
+        code == c.X509_V_ERR_CERT_UNTRUSTED {
+        return VerifyReason.UntrustedRoot
+    }
+    if code == c.X509_V_ERR_INVALID_PURPOSE { return VerifyReason.BadPurpose }
+    reason_of_rest(code)
+}
+
+// The reasons beyond the four the chain checks usually end in, one per group of `X509_V_ERR_*` codes.
+fn reason_of_rest(code: i32) VerifyReason {
+    if code == c.X509_V_ERR_HOSTNAME_MISMATCH or
+        code == c.X509_V_ERR_IP_ADDRESS_MISMATCH or
+        code == c.X509_V_ERR_EMAIL_MISMATCH {
+        return VerifyReason.HostMismatch
+    }
+    if code == c.X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE or
+        code == c.X509_V_ERR_UNABLE_TO_DECRYPT_CRL_SIGNATURE or
+        code == c.X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY or
+        code == c.X509_V_ERR_CERT_SIGNATURE_FAILURE or
+        code == c.X509_V_ERR_CRL_SIGNATURE_FAILURE or
+        code == c.X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE or
+        code == c.X509_V_ERR_SUBJECT_ISSUER_MISMATCH or
+        code == c.X509_V_ERR_AKID_SKID_MISMATCH or
+        code == c.X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH {
+        return VerifyReason.BadSignature
+    }
+    if code == c.X509_V_ERR_CERT_REVOKED { return VerifyReason.Revoked }
+    if code == c.X509_V_ERR_CERT_CHAIN_TOO_LONG or
+        code == c.X509_V_ERR_PATH_LENGTH_EXCEEDED or
+        code == c.X509_V_ERR_PROXY_PATH_LENGTH_EXCEEDED {
+        return VerifyReason.ChainTooLong
+    }
+    if code == c.X509_V_ERR_INVALID_CA or
+        code == c.X509_V_ERR_INVALID_NON_CA or
+        code == c.X509_V_ERR_KEYUSAGE_NO_CERTSIGN {
+        return VerifyReason.NotACa
+    }
+    if code == c.X509_V_ERR_KEYUSAGE_NO_DIGITAL_SIGNATURE { return VerifyReason.BadKeyUsage }
+    if code == c.X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION or
+        code == c.X509_V_ERR_PROXY_CERTIFICATES_NOT_ALLOWED or
+        code == c.X509_V_ERR_INVALID_EXTENSION or
+        code == c.X509_V_ERR_INVALID_POLICY_EXTENSION or
+        code == c.X509_V_ERR_NO_EXPLICIT_POLICY or
+        code == c.X509_V_ERR_UNSUPPORTED_EXTENSION_FEATURE {
+        return VerifyReason.BadExtension
+    }
+    if code == c.X509_V_ERR_UNNESTED_RESOURCE or
+        code == c.X509_V_ERR_PERMITTED_VIOLATION or
+        code == c.X509_V_ERR_EXCLUDED_VIOLATION or
+        code == c.X509_V_ERR_SUBTREE_MINMAX or
+        code == c.X509_V_ERR_UNSUPPORTED_CONSTRAINT_TYPE or
+        code == c.X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX or
+        code == c.X509_V_ERR_UNSUPPORTED_NAME_SYNTAX or
+        code == c.X509_V_ERR_NAME_CONSTRAINTS_WITHOUT_SANS {
+        return VerifyReason.NameConstraint
+    }
+    if code == c.X509_V_ERR_UNABLE_TO_GET_CRL or
+        code == c.X509_V_ERR_CRL_NOT_YET_VALID or
+        code == c.X509_V_ERR_CRL_HAS_EXPIRED or
+        code == c.X509_V_ERR_ERROR_IN_CRL_LAST_UPDATE_FIELD or
+        code == c.X509_V_ERR_ERROR_IN_CRL_NEXT_UPDATE_FIELD or
+        code == c.X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER or
+        code == c.X509_V_ERR_KEYUSAGE_NO_CRL_SIGN or
+        code == c.X509_V_ERR_UNHANDLED_CRITICAL_CRL_EXTENSION or
+        code == c.X509_V_ERR_DIFFERENT_CRL_SCOPE or
+        code == c.X509_V_ERR_CRL_PATH_VALIDATION_ERROR {
+        return VerifyReason.CrlProblem
+    }
+    if code == c.X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD or
+        code == c.X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD {
+        return VerifyReason.BadDate
+    }
+    if code == c.X509_V_ERR_CERT_REJECTED or code == c.X509_V_ERR_APPLICATION_VERIFICATION {
+        return VerifyReason.Rejected
+    }
+    if code == c.X509_V_ERR_EE_KEY_TOO_SMALL or
+        code == c.X509_V_ERR_CA_KEY_TOO_SMALL or
+        code == c.X509_V_ERR_CA_MD_TOO_WEAK or
+        code == c.X509_V_ERR_EC_KEY_EXPLICIT_PARAMS {
+        return VerifyReason.WeakCrypto
+    }
+    if code == c.X509_V_ERR_UNSPECIFIED or
+        code == c.X509_V_ERR_OUT_OF_MEM or
+        code == c.X509_V_ERR_INVALID_CALL or
+        code == c.X509_V_ERR_STORE_LOOKUP {
+        return VerifyReason.Internal
+    }
+    VerifyReason.Other(code)
+}
+
+fn purpose_code(p: Purpose) i32 {
+    match p {
+        Purpose.Any => c.X509_PURPOSE_ANY,
+        Purpose.TlsServer => c.X509_PURPOSE_SSL_SERVER,
+        Purpose.TlsClient => c.X509_PURPOSE_SSL_CLIENT,
+    }
+}
+
+/// A set of trusted root certificates.
+pub const Roots = linear struct {
+    store: *mut c.X509_STORE,
+
+    /// No roots (add some with `add`; verifying against none always fails).
+    pub fn empty() CryptoError!Roots {
+        // SAFETY: a fresh store or NULL.
+        let s = unsafe { c.X509_STORE_new() } ?? return Err(error.take(CryptoError.Rng))
+        Ok(Roots { store: s })
+    }
+
+    /// The system roots: aws-lc's default paths, with `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+    pub fn system() CryptoError!Roots {
+        let r = Roots.empty()?
+        // SAFETY: `r.store` is live.
+        let ok = unsafe { c.X509_STORE_set_default_paths(r.store) }
+        if ok != 1 {
+            let e = error.take(CryptoError.BadEncoding)
+            r.deinit()
+            return Err(e)
+        }
+        Ok(r)
+    }
+
+    /// Every certificate of a PEM text.  None, or damaged text, is `BadEncoding`.
+    pub fn from_pem(text: []u8) CryptoError!Roots {
+        let roots = Roots.empty()?
+        let bio = match pem.bio_over(text) {
+            Ok(b) => b,
+            Err(e) => {
+                roots.deinit()
+                return Err(e)
+            },
+        }
+        var added: usize = 0
+        var failure: ?CryptoError = None
+        while failure is None {
+            match read_one(bio) {
+                Ok(x) => {
+                    // SAFETY: store and certificate are live; the store takes its own reference.
+                    let ok = unsafe { c.X509_STORE_add_cert(roots.store, x) }
+                    free_cert(x)
+                    if ok == 1 {
+                        added = added +% 1
+                    } else {
+                        failure = Some(error.take(CryptoError.BadKey))
+                    }
+                },
+                Err(_) => break,
+            }
+        }
+        pem.bio_free(bio)
+        if failure is None and added == 0 { failure = Some(CryptoError.BadEncoding) }
+        match failure {
+            Some(e) => {
+                roots.deinit()
+                Err(e)
+            },
+            None => Ok(roots),
+        }
+    }
+
+    /// The certificates in the PEM file at `path` (read by aws-lc).
+    pub fn from_pem_file(path: []u8) CryptoError!Roots {
+        if path.len == 0 or path.len > PATH_MAX { return Err(CryptoError.InvalidLength) }
+        var cpath: [PATH_MAX + 1]u8 = [0u8] ** (PATH_MAX + 1)
+        for i in 0..path.len { cpath[i] = path[i] }
+        let r = Roots.empty()?
+        // SAFETY: `r.store` is live; `cpath` is NUL-terminated; no directory.
+        let ok = unsafe {
+            c.X509_STORE_load_locations(
+                r.store,
+                @bit_cast(*i8, &cpath as *[PATH_MAX + 1]u8),
+                @bit_cast(*i8, 0usize),
+            )
+        }
+        if ok != 1 {
+            let e = error.take(CryptoError.BadEncoding)
+            r.deinit()
+            return Err(e)
+        }
+        Ok(r)
+    }
+
+    /// The raw store, borrowed (for the TLS configuration).
+    pub(package) fn raw(self: &Self) *mut c.X509_STORE { self.store }
+
+    /// Trusts `cert`.
+    pub fn add(self: &mut Self, cert: &Cert) CryptoError!void {
+        // SAFETY: store and certificate are live; the store takes its own reference.
+        let ok = unsafe { c.X509_STORE_add_cert(self.store, cert.raw()) }
+        if ok != 1 { return Err(error.take(CryptoError.BadKey)) }
+        Ok()
+    }
+
+    /// Verifies `chain` (leaf first; the rest are untrusted intermediates) against these
+    /// roots for `purpose` at `at_time` (POSIX seconds), and returns the verified path,
+    /// leaf to root.
+    pub fn verify(
+        self: &Self,
+        alloc: Allocator,
+        chain: &Chain,
+        purpose: Purpose,
+        at_time: i64,
+    ) VerifyError!Chain {
+        let leaf = chain.certs.get(0) ?? return Err(VerifyError.Crypto(CryptoError.BadEncoding))
+        // SAFETY: a fresh context or NULL.
+        let ctx = unsafe { c.X509_STORE_CTX_new() }
+            ?? return Err(VerifyError.Crypto(error.take(CryptoError.Rng)))
+        // SAFETY: a fresh stack or NULL.
+        let sk = unsafe { c.OPENSSL_sk_new_null() } ?? {
+            free_ctx(ctx)
+            return Err(VerifyError.Crypto(error.take(CryptoError.Rng)))
+        }
+        let r = run_verify(alloc, self.store, ctx, sk, chain, *leaf, purpose, at_time)
+        // SAFETY: the stack holds borrowed pointers (the chain owns them): free only the stack.
+        unsafe { c.OPENSSL_sk_free(sk) }
+        free_ctx(ctx)
+        r
+    }
+
+    /// Releases the roots.
+    pub fn deinit(self: Self) void {
+        let Roots { store } = self
+        // SAFETY: the caller's one reference is released once.
+        unsafe { c.X509_STORE_free(store) }
+    }
+}
+
+fn free_ctx(ctx: *mut c.X509_STORE_CTX) void {
+    // SAFETY: released once, after the verification that used it.
+    unsafe { c.X509_STORE_CTX_free(ctx) }
+}
+
+fn run_verify(
+    alloc: Allocator,
+    store: *mut c.X509_STORE,
+    ctx: *mut c.X509_STORE_CTX,
+    sk: *mut c.OPENSSL_STACK,
+    chain: &Chain,
+    leaf: *mut c.X509,
+    purpose: Purpose,
+    at_time: i64,
+) VerifyError!Chain {
+    var i: usize = 1
+    while i < chain.certs.len() {
+        let x = chain.certs.get(i) ?? break
+        // SAFETY: `sk` is live; the pointer is borrowed from `chain`, which outlives `sk`.
+        let at = unsafe { c.OPENSSL_sk_push(sk, @bit_cast(*mut u8, *x)) }
+        if at == 0 { return Err(VerifyError.Crypto(pem.oom())) }
+        i = i +% 1
+    }
+    // SAFETY: the context, store, leaf and untrusted stack are live for this call.
+    let ok = unsafe {
+        c.X509_STORE_CTX_init(ctx, store, leaf, @bit_cast(*mut c.stack_st_X509, sk))
+    }
+    if ok != 1 { return Err(VerifyError.Crypto(error.take(CryptoError.Rng))) }
+    // SAFETY: `ctx` was initialised by X509_STORE_CTX_init above and is live.
+    unsafe {
+        let _ = c.X509_STORE_CTX_set_purpose(ctx, purpose_code(purpose))
+        c.X509_STORE_CTX_set_time(ctx, 0, at_time)
+    }
+    // SAFETY: `ctx` is initialised.
+    let verified = unsafe { c.X509_verify_cert(ctx) }
+    if verified != 1 {
+        // SAFETY: `ctx` is live.
+        let code = unsafe { c.X509_STORE_CTX_get_error(ctx) }
+        error.clear()
+        return Err(VerifyError.Cert(reason_of(code)))
+    }
+    path_of(alloc, ctx)
+}
+
+// The verified path of a successful `X509_verify_cert`, as a `Chain` of new references.
+fn path_of(alloc: Allocator, ctx: *mut c.X509_STORE_CTX) VerifyError!Chain {
+    // SAFETY: `ctx` verified successfully; the result is a stack of new references we own.
+    let stack = unsafe { c.X509_STORE_CTX_get1_chain(ctx) }
+        ?? return Err(VerifyError.Crypto(error.take(CryptoError.Rng)))
+    // SAFETY: a `stack_st_X509` is an `OPENSSL_STACK`.
+    let raw = unsafe { @bit_cast(*c.OPENSSL_STACK, stack) }
+    // SAFETY: `stack` is live.
+    let n = unsafe { c.OPENSSL_sk_num(raw) }
+    var out = Chain.new(alloc)
+    var i: usize = 0
+    var failed = false
+    while i < n {
+        // SAFETY: `i < n`.
+        let item = unsafe { c.OPENSSL_sk_value(raw, i) }
+        if item is Some(x) {
+            // SAFETY: the stack's elements are X509s.
+            let cert = unsafe { @bit_cast(*mut c.X509, x) }
+            match out.certs.push(cert) {
+                Ok(_) => {},
+                Err(_) => {
+                    free_cert(cert)
+                    failed = true
+                },
+            }
+        }
+        i = i +% 1
+    }
+    // SAFETY: each reference moved into `out` (or was freed); free only the stack.
+    unsafe { c.OPENSSL_sk_free(@bit_cast(*mut c.OPENSSL_STACK, stack)) }
+    if failed {
+        out.deinit()
+        return Err(VerifyError.Crypto(pem.oom()))
+    }
+    Ok(out)
+}
+
+// -- tests ----------------------------------------------------------------------
+
+import std.crypto.testdata as td
+
+// 2000-01-01, 2100-01-01 and 2200-01-01 (the test leaf is valid from 2026 to 2126).
+const Y2000: i64 = 946684800
+const Y2100: i64 = 4102444800
+const Y2200: i64 = 7258118400
+
+fn verify_reason(r: VerifyError!Chain) ?VerifyReason {
+    match r {
+        Ok(path) => {
+            path.deinit()
+            None
+        },
+        Err(VerifyError.Cert(why)) => Some(why),
+        Err(_) => None,
+    }
+}
+
+fn is_reason(r: VerifyError!Chain, want: VerifyReason) bool {
+    match verify_reason(r) {
+        Some(why) => same_reason(why, want),
+        None => false,
+    }
+}
+
+fn same_reason(a: VerifyReason, b: VerifyReason) bool {
+    match a {
+        VerifyReason.Expired => match b { VerifyReason.Expired => true, _ => false },
+        VerifyReason.NotYetValid => match b { VerifyReason.NotYetValid => true, _ => false },
+        VerifyReason.UntrustedRoot => match b { VerifyReason.UntrustedRoot => true, _ => false },
+        _ => false,
+    }
+}
+
+test "a certificate reads: subject, issuer, validity, key, fingerprint" (alloc: Allocator) {
+    let leaf = Cert.from_pem(td.LEAF)?
+    defer leaf.deinit()
+    var subject = List(u8).init(alloc)
+    defer subject.deinit()
+    leaf.subject(&mut subject)?
+    testing.expect(subject.as_slice() == "CN=web.example.org")?
+    var issuer = List(u8).init(alloc)
+    defer issuer.deinit()
+    leaf.issuer(&mut issuer)?
+    testing.expect(issuer.as_slice() == "CN=Test Root CA")?
+    testing.expect(leaf.not_before()? < Y2100 and leaf.not_after()? > Y2100)?
+    let key = leaf.public_key()?
+    defer key.deinit()
+    testing.expect(key.kind() == KeyKind.EcP256)?
+    let fp = leaf.fingerprint_sha256()?
+    var der = List(u8).init(alloc)
+    defer der.deinit()
+    leaf.to_der(&mut der)?
+    let again = Cert.from_der(der.as_slice())?
+    defer again.deinit()
+    testing.expect(again.fingerprint_sha256()? == fp)?
+}
+
+test "SANs: DNS, URI and IP; host matching; the SPIFFE id" (alloc: Allocator) {
+    let leaf = Cert.from_pem(td.LEAF)?
+    defer leaf.deinit()
+    let names = leaf.sans(alloc)?
+    defer names.deinit()
+    testing.expect(names.len() == 3)?
+    testing.expect(names.kind(0) == SanKind.Dns and names.value(0) == "web.example.org")?
+    testing.expect(
+        names.kind(1) == SanKind.Uri and names.value(1) == "spiffe://example.org/ns/web",
+    )?
+    testing.expect(names.kind(2) == SanKind.Ip and names.value(2) == [127u8, 0u8, 0u8, 1u8])?
+    testing.expect(leaf.matches_host("web.example.org"))?
+    testing.expect(not leaf.matches_host("evil.example.org"))?
+    let id = leaf.spiffe_id(alloc)? ?? return Err(testing.fail("no SPIFFE id"))
+    defer id.deinit()
+    testing.expect(id.trust_domain() == "example.org" and id.path() == "/ns/web")?
+    // The CA certificate has no URI SAN.
+    let ca = Cert.from_pem(td.CA)?
+    defer ca.deinit()
+    var absent = true
+    if ca.spiffe_id(alloc)? is Some(extra) {
+        absent = false
+        extra.deinit()
+    }
+    testing.expect(absent)?
+}
+
+test "SPIFFE id validation" {
+    testing.expect(validate_spiffe("spiffe://example.org") == Some(20))?
+    testing.expect(validate_spiffe("spiffe://example.org/a/b-c_d.e") is Some(_))?
+    testing.expect(validate_spiffe("https://example.org/a") is None)?
+    testing.expect(validate_spiffe("spiffe:///path") is None)?
+    testing.expect(validate_spiffe("spiffe://Example.org/a") is None)?
+    testing.expect(validate_spiffe("spiffe://example.org/a/") is None)?
+    testing.expect(validate_spiffe("spiffe://example.org//a") is None)?
+    testing.expect(validate_spiffe("spiffe://example.org/a/../b") is None)?
+    testing.expect(validate_spiffe("spiffe://example.org/a?x=1") is None)?
+    testing.expect(validate_spiffe("spiffe://user@example.org/a") is None)?
+    testing.expect(validate_spiffe("spiffe://example.org:80/a") is None)?
+}
+
+test "bad certificates are BadEncoding" {
+    testing.expect(is_bad_encoding(Cert.from_pem("nothing")))?
+    testing.expect(is_bad_encoding(Cert.from_der("junk")))?
+}
+
+fn is_bad_encoding(r: CryptoError!Cert) bool {
+    match r {
+        Ok(c0) => {
+            c0.deinit()
+            false
+        },
+        Err(CryptoError.BadEncoding) => true,
+        Err(_) => false,
+    }
+}
+
+test "chain verify: ok, expired, not yet valid, wrong root" (alloc: Allocator) {
+    let roots = Roots.from_pem(td.CA)?
+    defer roots.deinit()
+    let chain = Chain.from_pem(alloc, td.LEAF)?
+    defer chain.deinit()
+    testing.expect(chain.len() == 1)?
+    let path = match roots.verify(alloc, &chain, Purpose.TlsServer, Y2100) {
+        Ok(p) => p,
+        Err(_) => return Err(testing.fail("a valid chain did not verify")),
+    }
+    defer path.deinit()
+    testing.expect(path.len() == 2)?
+    testing.expect(
+        is_reason(roots.verify(alloc, &chain, Purpose.TlsServer, Y2200), VerifyReason.Expired),
+    )?
+    testing.expect(
+        is_reason(roots.verify(alloc, &chain, Purpose.TlsServer, Y2000), VerifyReason.NotYetValid),
+    )?
+    let other = Roots.from_pem(td.OTHER_CA)?
+    defer other.deinit()
+    testing.expect(
+        is_reason(
+            other.verify(alloc, &chain, Purpose.TlsServer, Y2100),
+            VerifyReason.UntrustedRoot,
+        ),
+    )?
+    let nothing = Roots.empty()?
+    defer nothing.deinit()
+    testing.expect(
+        is_reason(nothing.verify(alloc, &chain, Purpose.Any, Y2100), VerifyReason.UntrustedRoot),
+    )?
+}
+
+test "Roots.add and a chain with an intermediate-less bundle" (alloc: Allocator) {
+    var roots = Roots.empty()?
+    defer roots.deinit()
+    let ca = Cert.from_pem(td.CA)?
+    defer ca.deinit()
+    roots.add(&ca)?
+    let both = Chain.from_pem(alloc, td.LEAF)?
+    defer both.deinit()
+    let p = match roots.verify(alloc, &both, Purpose.Any, Y2100) {
+        Ok(p) => p,
+        Err(_) => return Err(testing.fail("verify failed")),
+    }
+    p.deinit()
+    testing.expect(is_bad_encoding_roots(Roots.from_pem("no certificates")))?
+}
+
+fn is_bad_encoding_roots(r: CryptoError!Roots) bool {
+    match r {
+        Ok(x) => {
+            x.deinit()
+            false
+        },
+        Err(CryptoError.BadEncoding) => true,
+        Err(_) => false,
+    }
+}

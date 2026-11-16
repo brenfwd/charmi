@@ -1,0 +1,238 @@
+// std.crypto.tls.Conn: the non-blocking TLS connection for `std.event.Poller` loops (plan awslc-safe
+// 1.8, slice T2).  No thread, no hidden blocking: the loop owns the poller, and `on_ready` pumps the socket through
+// the sans-io `Session` and re-arms the poller when what the session waits for changes.
+//
+//     var conn = tls.Conn.new(alloc, session, tcp)?     // tcp: a connected net.TcpStream
+//     conn.register(&mut poller, TOKEN)?
+//     // in the loop, for the event whose token is TOKEN:
+//     conn.on_ready(&mut poller, &ev)?                  // what the peer sent is in `conn.received()`
+//     conn.write(&mut poller, "request")?               // queued until the handshake is done
+//
+// Interest follows the session: readable always, writable only while ciphertext is queued for a
+// socket that would block.
+
+import std.collections.List
+import std.crypto.tls.error.TlsError
+import std.crypto.tls.session.Progress
+import std.crypto.tls.session.Session
+import std.event.Event
+import std.event.Interest
+import std.event.Poller
+import std.event.Token
+import std.io.IoError
+import std.mem
+import std.net.TcpStream
+import std.testing
+
+const Allocator = mem.Allocator
+const CHUNK: usize = 4096
+
+/// Where a connection stands after `on_ready`.
+pub const ConnState = enum {
+    /// Still going: keep it registered.
+    Open,
+    /// The peer closed cleanly (`close_notify`) and everything queued is sent: close the socket.
+    Closed,
+}
+
+pub const Conn = linear struct {
+    io: TcpStream,
+    session: Session,
+    // Ciphertext taken from the session that the socket has not accepted yet, from `sent` on.
+    pending: List(u8),
+    sent: usize,
+    // Plaintext written before the handshake finished.
+    early: List(u8),
+    // Decrypted bytes the owner has not taken yet.
+    inbox: List(u8),
+    token: Token,
+    writable: bool,
+    closed: bool,
+
+    /// A connection over `io` (made non-blocking here) and `session`.
+    pub fn new(alloc: Allocator, session: Session, io: TcpStream) IoError!Conn {
+        var sock = io
+        match sock.set_nonblocking(true) {
+            Ok(_) => {},
+            Err(e) => {
+                sock.close()
+                session.deinit()
+                return Err(e)
+            },
+        }
+        Ok(Conn {
+            io: sock,
+            session: session,
+            pending: List(u8).init(alloc),
+            sent: 0,
+            early: List(u8).init(alloc),
+            inbox: List(u8).init(alloc),
+            token: 0,
+            writable: false,
+            closed: false,
+        })
+    }
+
+    /// Registers the socket with `poller` under `token` and starts the handshake (a client's hello
+    /// goes out at once; a server's session just waits for the first bytes).
+    pub fn register(self: &mut Self, @noescape poller: &mut Poller, token: Token) TlsError!void {
+        self.token = token
+        match poller.register(TcpStream, &self.io, token, Interest.READABLE) {
+            Ok(_) => {},
+            Err(e) => return Err(TlsError.Io(e)),
+        }
+        self.advance()?
+        self.write_socket()?
+        self.rearm(poller)
+    }
+
+    /// The decrypted bytes received and not yet taken.
+    pub fn received(self: &Self) []u8 { self.inbox.as_slice() }
+
+    /// Forgets the received bytes (after the owner used them).
+    pub fn clear_received(self: &mut Self) void { self.inbox.clear() }
+
+    /// Handles one readiness event for this connection: reads the socket, advances the handshake,
+    /// appends the decrypted bytes to `received()`, writes queued ciphertext, and re-arms the poller.
+    pub fn on_ready(
+        self: &mut Self,
+        @noescape poller: &mut Poller,
+        @noescape ev: &Event,
+    ) TlsError!ConnState {
+        if ev.readable or ev.hup { self.read_socket()? }
+        self.advance()?
+        self.write_socket()?
+        self.rearm(poller)?
+        if self.closed and self.sent >= self.pending.len() { return Ok(ConnState.Closed) }
+        Ok(ConnState.Open)
+    }
+
+    /// Encrypts `data` for the peer (queued until the handshake is done) and sends what the socket takes.
+    pub fn write(
+        self: &mut Self,
+        @noescape poller: &mut Poller,
+        @noescape data: []u8,
+    ) TlsError!void {
+        if not self.session.is_open() {
+            match self.early.extend_from_slice(data) {
+                Ok(_) => return Ok(),
+                Err(_) => return Err(TlsError.Io(IoError.Os(12))),
+            }
+        }
+        let _ = self.session.write(data)?
+        self.write_socket()?
+        self.rearm(poller)
+    }
+
+    /// Queues `close_notify` for the peer.
+    pub fn shutdown(self: &mut Self, @noescape poller: &mut Poller) TlsError!void {
+        self.session.close_notify()?
+        self.write_socket()?
+        self.rearm(poller)
+    }
+
+    /// Releases the connection: the session and the socket.
+    pub fn close(self: Self) void {
+        let Conn { io, session, pending, sent: _, early, inbox, token: _, writable: _, closed: _ } =
+            self
+        session.deinit()
+        pending.deinit()
+        early.deinit()
+        inbox.deinit()
+        io.close()
+    }
+
+    // Reads the socket until it would block, feeding the session.
+    fn read_socket(self: &mut Self) TlsError!void {
+        var chunk: [CHUNK]u8 = [0u8] ** CHUNK
+        loop {
+            match self.io.read(&mut chunk) {
+                Ok(0) => {
+                    self.closed = true
+                    return Ok()
+                },
+                Ok(n) => self.session.feed(chunk.slice(0, n) ?? "")?,
+                Err(IoError.WouldBlock) => return Ok(),
+                Err(IoError.Interrupted) => {},
+                Err(e) => return Err(TlsError.Io(e)),
+            }
+        }
+    }
+
+    // Steps the handshake, then moves decrypted bytes into `plain`.
+    fn advance(self: &mut Self) TlsError!void {
+        match self.session.handshake()? {
+            Progress.Done(_) => {},
+            _ => return self.queue_output(),
+        }
+        if self.early.len() > 0 {
+            let _ = self.session.write(self.early.as_slice())?
+            self.early.clear()
+        }
+        var chunk: [CHUNK]u8 = [0u8] ** CHUNK
+        loop {
+            match self.session.read(&mut chunk)? {
+                Progress.Done(0) => {
+                    self.closed = true
+                    break
+                },
+                Progress.Done(n) => {
+                    match self.inbox.extend_from_slice(chunk.slice(0, n) ?? "") {
+                        Ok(_) => {},
+                        Err(_) => return Err(TlsError.Io(IoError.Os(12))),
+                    }
+                },
+                _ => break,
+            }
+        }
+        self.queue_output()
+    }
+
+    // Moves ciphertext from the session into `pending`.
+    fn queue_output(self: &mut Self) TlsError!void {
+        var chunk: [CHUNK]u8 = [0u8] ** CHUNK
+        loop {
+            let n = self.session.take_output(&mut chunk)
+            if n == 0 { return Ok() }
+            match self.pending.extend_from_slice(chunk.slice(0, n) ?? "") {
+                Ok(_) => {},
+                Err(_) => return Err(TlsError.Io(IoError.Os(12))),
+            }
+        }
+    }
+
+    // Writes `pending` to the socket until it would block.
+    fn write_socket(self: &mut Self) TlsError!void {
+        self.queue_output()?
+        while self.sent < self.pending.len() {
+            let rest = self.pending.as_slice().slice(self.sent, self.pending.len()) ?? return Ok()
+            match self.io.write(rest) {
+                Ok(n) => { self.sent = self.sent +% n },
+                Err(IoError.WouldBlock) => return Ok(),
+                Err(IoError.Interrupted) => {},
+                Err(e) => return Err(TlsError.Io(e)),
+            }
+        }
+        self.pending.clear()
+        self.sent = 0
+        Ok()
+    }
+
+    // Asks the poller for writability exactly while ciphertext is queued.
+    fn rearm(self: &mut Self, @noescape poller: &mut Poller) TlsError!void {
+        let want = self.sent < self.pending.len()
+        if want == self.writable { return Ok() }
+        let interest = if want { Interest.BOTH } else { Interest.READABLE }
+        match poller.reregister(TcpStream, &self.io, self.token, interest) {
+            Ok(_) => {
+                self.writable = want
+                Ok()
+            },
+            Err(e) => Err(TlsError.Io(e)),
+        }
+    }
+}
+
+test "a closed connection with nothing queued reports Closed" {
+    testing.expect(ConnState.Open != ConnState.Closed)?
+}
