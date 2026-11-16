@@ -15,19 +15,29 @@ and Perl 5 when present (aws-lc then generates its assembler; without Perl the
 build uses ``DISABLE_PERL=ON`` and aws-lc's pregenerated assembly; Go is never
 used: ``DISABLE_GO=ON``).
 
-The source is cached by tools/deps.py; the entries go where the LLVM-libc entries are
-(``staticlink.cache_root()``; ``--cache`` names another), one per architecture (``host``:
-``--host``, the system compiler and C library) and recipe::
+The source is cached by tools/deps.py; the build cache is ``<repo>/build/awslc``
+(``$CHARMI_AWSLC_CACHE``, ``--cache``), one entry per architecture and recipe::
 
     awslc-<version>-<arch>-<recipe hash>/
         lib/libcrypto.a  lib/libssl.a  include/openssl/  LICENSE  UNDEFINED  VERSION  COMPLETE
 
-charmc links an entry for a program's `@link("crypto")` / `@link("ssl")` with no flag, statically
-(docs/internals.md "Vendored dependencies").
-libssl is NOT built: aws-lc's ssl/ is C++ and LLVM-libc has no libc++ (a follow-up slice), so
-``lib/libssl.a`` is an empty placeholder.  The recipe hash includes the LLVM-libc entry's recipe hash.  The undefined-symbol
-audit of tools/cbuild.py runs: every symbol the archives need must come from the libc
-entry or the compiler-rt builtins.  Run it in CLAUDE.md's memory-capped scope
+An entry has exactly the layout of an OpenSSL entry (tools/openssl_build.py), so
+``--openssl DIR`` / ``[build] openssl`` / ``$CHARMI_OPENSSL`` name it and a
+program's `@link("crypto")` / `@link("ssl")` links it statically.  It is never
+put in the shared LLVM-libc cache, where the OpenSSL lane would pick it by date.
+
+libssl is C++ (aws-lc's ssl/*.cc), but it uses only header-only parts of the C++
+standard library (<memory>, <algorithm>, <utility>, ...) and allocates through
+OPENSSL_malloc, so it builds with ``-fno-exceptions -fno-rtti`` against libc++'s
+HEADERS alone and links with no C++ runtime: no libc++.a, no libc++abi.a, no
+operator new.  The headers come from the pinned llvm-project commit of
+tools/llvm_libc_build.py (``LLVM_COMMIT``; a sparse fetch of libcxx/ into the
+LLVM-libc cache's ``src/libcxx-<commit>``), configured for LLVM-libc by the
+runtimes cmake (``LIBCXX_OPTIONS``) and installed into the build directory; the
+audit below proves the archive needs nothing C++ at link time.  The recipe hash
+includes the LLVM-libc entry's recipe hash and the libc++ commit and options.  The
+undefined-symbol audit of openssl_build runs over both archives: every symbol they
+need must come from libcrypto, the libc entry or the compiler-rt builtins.  Run it in CLAUDE.md's memory-capped scope
 (``./x run -- uv run python tools/awslc_build.py``).
 """
 
@@ -53,11 +63,10 @@ _PIN = deps.manifest()["aws-lc"]
 AWSLC_VERSION = _PIN["version"]
 TARBALL_URL = _PIN["url"]
 TARBALL_SHA256 = _PIN["sha256"]
+# The target of an entry built with the system compiler and C library, for programs linked dynamically.
+HOST = "host"
 TRIPLE = ob.TRIPLE
 PROCESSOR = {"x86_64": "x86_64", "aarch64": "aarch64"}
-# The target of an entry built with the system compiler and C library, for programs linked dynamically
-# (`charmc run`, `charmc test` without `--static`): charmc links `<cache>/awslc-*-host-*/lib`.
-HOST = "host"
 SOURCE_DATE_EPOCH = ob.SOURCE_DATE_EPOCH
 
 # cmake -D options in order (a recipe input).
@@ -159,20 +168,53 @@ def fetch_source() -> str:
     return deps.fetch("aws-lc", deps.manifest())
 
 
-def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str) -> list[str]:
+def fetch_libcxx_source() -> str:
+    """The llvm-project tree (``LLVM_COMMIT``) holding libcxx/, fetched once into the LLVM-libc cache."""
+    out = os.path.join(staticlink.cache_root(), "src", "libcxx-" + llvm_libc_build.LLVM_COMMIT[:12])
+    return llvm_libc_build.fetch_tree(out, LIBCXX_SRC_DIRS, LIBCXX_SRC_FILES)
+
+
+def c_flags(arch: str, libc_dir: str, resource_dir: str) -> str:
+    """The C flags: the target, clang's own headers, then LLVM-libc's; no system header."""
+    return ("--target=" + TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
+            + " -isystem" + os.path.join(libc_dir, "include"))
+
+
+def install_libcxx_headers(arch: str, build_dir: str, libc_dir: str, resource_dir: str, cmake: str, ninja: str,
+                           env: dict[str, str]) -> str:
+    """libc++'s headers configured for LLVM-libc (``LIBCXX_OPTIONS``), installed under ``build_dir``;
+    returns their include directory (``include/c++/v1``).  Nothing is compiled."""
+    obj = os.path.join(build_dir, "libcxx")
+    inst = os.path.join(obj, "install")
+    os.makedirs(obj)
+    args = ["-S", os.path.join(fetch_libcxx_source(), "runtimes"), "-B", ".", "-G", "Ninja",
+            "-DCMAKE_MAKE_PROGRAM=" + ninja, "-DCMAKE_INSTALL_PREFIX=" + inst,
+            "-DCMAKE_CXX_FLAGS=" + c_flags(arch, libc_dir, resource_dir)]
+    args += ["-D" + k + "=" + v for k, v in LIBCXX_OPTIONS]
+    ob.run([cmake] + args, obj, env)
+    ob.run([ninja, "install-cxx-headers"], obj, env)
+    include = os.path.join(inst, "include", "c++", "v1")
+    if not os.path.isfile(os.path.join(include, "__config_site")):
+        die("the libc++ header install has no __config_site")
+    return include
+
+
+def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str, cxx_include: str) -> list[str]:
     args = ["-S", src, "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja]
     args += ["-D" + k + "=" + v for k, v in OPTIONS]
-    if arch == HOST:
-        args.append("-DCMAKE_SYSTEM_PROCESSOR=" + platform.machine())
-    else:
-        flags = ("--target=" + TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
-                 + " -isystem" + os.path.join(libc_dir, "include"))
-        args += ["-DCMAKE_SYSTEM_PROCESSOR=" + PROCESSOR[arch], "-DCMAKE_C_FLAGS=" + flags,
-                 "-DCMAKE_CXX_FLAGS=" + flags + " -nostdinc++",
-                 # the assembler too: aws-lc's .S files are per-architecture (s2n-bignum on aarch64)
-                 "-DCMAKE_ASM_FLAGS=--target=" + TRIPLE[arch]]
     if not perl_available():
         args.append("-DDISABLE_PERL=ON")
+    if arch == HOST:
+        return args + ["-DCMAKE_SYSTEM_PROCESSOR=" + platform.machine()]
+    flags = c_flags(arch, libc_dir, resource_dir)
+    # libc++'s headers come before the C headers they wrap (<cstdlib> include_next's <stdlib.h>).
+    cxx_flags = ("--target=" + TRIPLE[arch] + " -nostdinc -nostdinc++ -isystem" + cxx_include + " -isystem"
+                 + os.path.join(resource_dir, "include") + " -isystem" + os.path.join(libc_dir, "include")
+                 + " " + CXX_ONLY_FLAGS)
+    # the assembler gets the target too (aarch64 assembly on an x86-64 host); CMAKE_ASM_FLAGS is
+    # not derived from CMAKE_C_FLAGS
+    args += ["-DCMAKE_SYSTEM_PROCESSOR=" + PROCESSOR[arch], "-DCMAKE_C_FLAGS=" + flags,
+             "-DCMAKE_CXX_FLAGS=" + cxx_flags, "-DCMAKE_ASM_FLAGS=" + flags]
     return args
 
 
@@ -209,17 +251,11 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
     env.update(CC=clang, CXX=shutil.which("clang++") or clang + "++", SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH, LC_ALL="C")
     env["PATH"] = os.path.dirname(ninja) + os.pathsep + env.get("PATH", "")
     resource_dir = "" if arch == HOST else ob.clang_resource_dir(clang)
-    ob.run([cmake] + cmake_args(arch, src, libc_dir, resource_dir, ninja), build_dir, env)
-    ob.run([cmake, "--build", ".", "-j", str(jobs), "--target", "crypto"], build_dir, env)
-    found = ""
-    for dirpath, _, files in os.walk(build_dir):
-        if "libcrypto.a" in files:
-            found = os.path.join(dirpath, "libcrypto.a")
-    if found == "":
-        die("the build produced no libcrypto.a")
-    needed, missing = ([], []) if arch == HOST else ob.archive_audit(found, libc_dir, arch)
-    if missing:
-        die("libcrypto.a / libssl.a need symbols the libc " + libc_dir + " does not define:\n  " + "\n  ".join(missing))
+    cxx_include = "" if arch == HOST else install_libcxx_headers(arch, build_dir, libc_dir, resource_dir, cmake, ninja, env)
+    awslc_dir = os.path.join(build_dir, "aws-lc")
+    os.makedirs(awslc_dir)
+    ob.run([cmake] + cmake_args(arch, src, libc_dir, resource_dir, ninja, cxx_include), awslc_dir, env)
+    ob.run([cmake, "--build", ".", "-j", str(jobs), "--target", "crypto", "ssl"], awslc_dir, env)
     lib = os.path.join(entry, "lib")
     os.makedirs(lib)
     for sub, name in (("crypto", "libcrypto.a"), ("ssl", "libssl.a")):
@@ -228,7 +264,7 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
             die("the build produced no " + sub + "/" + name)
         shutil.copy2(built, os.path.join(lib, name))
     # libssl's needs that libcrypto does not define must all be libc (no C++ runtime symbol).
-    needed, missing = ob.archives_audit(lib, libc_dir, arch)
+    needed, missing = ([], []) if arch == HOST else ob.archives_audit(lib, libc_dir, arch)
     if missing:
         die("libcrypto.a / libssl.a need symbols the libc " + libc_dir + " does not define:\n  " + "\n  ".join(missing))
     inc = os.path.join(entry, "include")
@@ -258,8 +294,6 @@ def main(argv: list[str]) -> int:
         if a == "--arch" and i + 1 < len(argv):
             arches = arches if argv[i + 1] == "all" else [argv[i + 1]]
             i += 1
-        elif a == "--host":
-            arches = [HOST]
         elif a == "--jobs" and i + 1 < len(argv):
             jobs = ob.parse_jobs(argv[i + 1])
             if jobs == 0:
@@ -272,6 +306,8 @@ def main(argv: list[str]) -> int:
         elif a == "--libc" and i + 1 < len(argv):
             libc = argv[i + 1]
             i += 1
+        elif a == "--host":
+            arches = [HOST]
         elif a == "--keep-build":
             keep = True
         else:
