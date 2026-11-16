@@ -1,0 +1,154 @@
+// `for v in it` over a linear iterator by value (decisions
+// for-linear-consume, channels-select slice 1b): the loop consumes the
+// iterator and calls its `close` (or, without one, its `deinit`) at every
+// exit: the end of the loop, `break`, `return`, `?` and a `for try` error.
+// The iterators count their closes through a `&mut u32`.
+
+import std.io
+import std.sync.Channel
+
+/// Yields `left - 1` down to 0; `close` counts itself.
+const Countdown = linear struct {
+    left: u32,
+    closes: &mut u32,
+
+    pub fn next(self: &mut Self) ?u32 {
+        if self.left == 0 { return None }
+        self.left -= 1
+        Some(self.left)
+    }
+
+    pub fn close(self: Self) void {
+        let Countdown { left: _, closes } = self
+        *closes +%= 1
+    }
+}
+
+/// Released with `deinit` (no `close`).
+const Deinited = linear struct {
+    left: u32,
+    deinits: &mut u32,
+
+    pub fn next(self: &mut Self) ?u32 {
+        if self.left == 0 { return None }
+        self.left -= 1
+        Some(self.left)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Deinited { left: _, deinits } = self
+        *deinits +%= 1
+    }
+}
+
+const ReadError = enum { Broken }
+
+/// `next` fails on the element `fail_at`.
+const Flaky = linear struct {
+    left: u32,
+    fail_at: u32,
+    closes: &mut u32,
+
+    pub fn next(self: &mut Self) ReadError!?u32 {
+        if self.left == 0 { return Ok(None) }
+        self.left -= 1
+        if self.left == self.fail_at { return Err(.Broken) }
+        Ok(Some(self.left))
+    }
+
+    pub fn close(self: Self) void {
+        let Flaky { left: _, fail_at: _, closes } = self
+        *closes +%= 1
+    }
+}
+
+fn countdown(left: u32, closes: &mut u32) Countdown { Countdown { left: left, closes: closes } }
+
+fn sum_all(closes: &mut u32) u32 {
+    var s: u32 = 0
+    for v in countdown(4, closes) { s +%= v }
+    s
+}
+
+fn first_below(limit: u32, closes: &mut u32) ?u32 {
+    for v in countdown(10, closes) {
+        if v < limit { return Some(v) }
+    }
+    None
+}
+
+fn sum_until_none(stop: u32, closes: &mut u32) ?u32 {
+    var s: u32 = 0
+    for v in countdown(5, closes) {
+        let w: ?u32 = if v == stop { None } else { Some(v) }
+        s +%= w?
+    }
+    Some(s)
+}
+
+fn read_all(fail_at: u32, closes: &mut u32) ReadError!u32 {
+    var s: u32 = 0
+    for try v in (Flaky { left: 5, fail_at: fail_at, closes: closes }) { s +%= v }
+    Ok(s)
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    var closes: u32 = 0
+    let s = sum_all(&mut closes)
+    w.print("end: sum {}, closes {}\n", s, closes)?
+
+    closes = 0
+    var seen: u32 = 0
+    for v in countdown(10, &mut closes) {
+        if v % 2 == 0 { continue }
+        seen +%= 1
+        if v < 5 { break }
+    }
+    w.print("break: seen {}, closes {}\n", seen, closes)?
+
+    closes = 0
+    let f = first_below(7, &mut closes)
+    w.print("return: {}, closes {}\n", f ?? 0, closes)?
+
+    closes = 0
+    let q = sum_until_none(2, &mut closes)
+    let full = sum_until_none(9, &mut closes)
+    w.print("?: {} then {}, closes {}\n", q.is_none(), full ?? 0, closes)?
+
+    closes = 0
+    let bad = read_all(2, &mut closes)
+    let good = read_all(9, &mut closes)
+    w.print("for try: {} then {}, closes {}\n", bad.is_err(), good.ok() ?? 0, closes)?
+
+    var deinits: u32 = 0
+    for v in (Deinited { left: 3, deinits: &mut deinits }) { let _ = v }
+    w.print("deinit: {}\n", deinits)?
+
+    // A channel's receiver: the loop takes the values and then closes it.
+    var ch = Channel(u32).init(env.allocator(), 4)?
+    defer ch.deinit()
+    let (tx, rx) = ch.split()
+    let _ = tx.send(20)
+    let _ = tx.send(22)
+    tx.seal()
+    var total: u32 = 0
+    for v in rx { total +%= v }
+    w.print("channel: {}\n", total)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
+
+// expect-output:
+// end: sum 6, closes 1
+// break: seen 4, closes 1
+// return: 6, closes 1
+// ?: true then 10, closes 2
+// for try: true then 10, closes 2
+// deinit: 1
+// channel: 42
