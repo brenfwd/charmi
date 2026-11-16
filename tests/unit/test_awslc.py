@@ -95,6 +95,24 @@ class SmokeTests(unittest.TestCase):
             self.assertNotRegex(dyn, r"lib(crypto|ssl)")
             interp = run(["readelf", "-l", exe]).stdout
             self.assertNotIn("INTERP", interp)
+            self.assertIn("SSL_do_handshake", run(["nm", exe]).stdout)  # a TLS program links libssl
+
+    def test_a_hashing_program_does_not_link_libssl(self):
+        # std.crypto without std.awslc.ssl (std.crypto.tls): no `-lssl`, no libssl objects in the binary.
+        source = (
+            "import std.crypto.algo\nimport std.crypto.hash\n\n"
+            "pub fn main() i32 {\n    let d = hash.digest(algo.HashAlgo.Sha256, \"abc\")\n    if d.as_bytes()[0] == 0xba { 0 } else { 1 }\n}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="charmi-awslc-hash-") as tmp:
+            src, exe = os.path.join(tmp, "hashing.charmi"), os.path.join(tmp, "hashing")
+            with open(src, "w") as f:
+                f.write(source)
+            built = run(compiler.command() + ["build", "--static", src, "-o", exe], cwd=tmp)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(run([exe]).returncode, 0)
+            symbols = run(["nm", exe]).stdout
+            self.assertIn("SHA256_Init", symbols)
+            self.assertNotRegex(symbols, r"\sSSL_")  # not OPENSSL_*
 
 
 @unittest.skipUnless(os.environ.get("CHARMI_AWSLC_REGEN") == "1", "needs the downloaded aws-lc source tree")

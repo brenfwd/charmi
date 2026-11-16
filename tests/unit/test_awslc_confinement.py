@@ -20,7 +20,7 @@ class AwslcConfinementTests(unittest.TestCase):
             str(p.relative_to(ROOT))
             for p in self.sources()
             if RAW.search(p.read_text())
-            and not str(p.relative_to(ROOT)).startswith("std/crypto/")
+            and not str(p.relative_to(ROOT)).startswith(("std/crypto/", "std/awslc/"))  # std.awslc.ssl imports std.awslc
         ]
         self.assertEqual(outside, [])
 
