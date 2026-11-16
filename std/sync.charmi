@@ -22,6 +22,7 @@ import std.mem.Allocator
 import std.sys
 import std.testing
 import std.time.Duration
+import std.time.Instant
 
 // -- orderings and fences ---------------------------------------------------------
 
@@ -725,16 +726,233 @@ pub fn Shared(comptime T: type) type {
     }
 }
 
+// -- waiting: threads and fibers ------------------------------------------------------
+
+// No deadline: nanoseconds no clock reaches.
+const NEVER: u64 = 18446744073709551615
+// The deadline of `try_send` / `try_recv`: do not wait at all.
+const NOW: u64 = 0
+
+// The thread-local word std.fiber keeps its scheduler in (D-394): 0, or the
+// address of the scheduler's `Parker`.
+@intrinsic("fiber.tls_slot")
+fn tls_slot() *mut usize
+
+/// How a fiber scheduler parks and wakes its fibers.  std.fiber fills one
+/// in per scheduler and keeps its address in the thread's scheduler word,
+/// so a channel parks the fiber that waits on it (other fibers run) and
+/// blocks a thread that is not a fiber, without std.sync knowing std.fiber.
+pub(package) const Parker = struct {
+    /// The scheduler's state, passed back to each function.
+    pub sched: usize,
+    /// True while one of the scheduler's fibers runs (false on the loop's
+    /// own stack, which blocks like any thread).
+    pub on_fiber: fn(usize) bool,
+    /// Parks the running fiber until the scheduler is woken or `deadline`
+    /// (ns on its clock; `NEVER`: none) passes.
+    pub park: fn(usize, u64) void,
+    /// Wakes the scheduler, from any thread: its parked channel waiters
+    /// look again.
+    pub wake: fn(usize) void,
+    /// Now on the scheduler's clock, in nanoseconds.
+    pub now: fn(usize) u64,
+}
+
+// The parker of the fiber running on this thread (0 off the fibers).
+fn current_parker() usize {
+    // SAFETY: the word is this thread's own; a set word holds a live
+    // scheduler's `Parker` (std.fiber sets it at `Scheduler.init` and clears
+    // it in `close` before freeing the scheduler).
+    unsafe {
+        let a = tls_slot().read()
+        if a == 0 { return 0 }
+        let p = @bit_cast(*mut Parker, a)
+        let on_fiber = (*p).on_fiber
+        if on_fiber((*p).sched) { return a }
+    }
+    0
+}
+
+// The monotonic clock in nanoseconds.
+fn mono_ns() u64 {
+    let (s, ns) = sys.clock_now(sys.CLOCK_MONOTONIC)
+    let su = u64.try_from(s) ?? 0
+    su.saturating_mul(1000000000).saturating_add(u64.try_from(ns) ?? 0)
+}
+
+// Now on the clock the code running here waits by: its scheduler's for a
+// fiber (a test's manual clock included, D-2120), else the monotonic clock.
+fn clock_ns() u64 { Waiter.here().now() }
+
+// The deadline `d` from now on that clock.
+fn after(d: Duration) u64 {
+    let n = u64.try_from(d.as_nanos()) ?? NEVER
+    clock_ns().saturating_add(n).min(NEVER - 1)
+}
+
+// The deadline of `at` (an `Instant` of the clock the code waits by); at
+// least 1, so it never reads as `NOW`.
+fn deadline_at(at: Instant) u64 { at.nanos().max(1).min(NEVER - 1) }
+
+/// One thread or fiber waiting on a channel: a record on the waiting stack,
+/// linked into the channel's list of receivers or senders under the
+/// channel's lock.  A waker unlinks it and wakes it under that lock, and the
+/// waiter takes the lock again before its frame ends, so no record is woken
+/// after its stack is gone.  A waiter always tries its operation again
+/// after it wakes, before it looks at its deadline, so a wake-up is never
+/// lost to a timeout.
+///
+/// The hook for `select` (slice 3): one waiter is listed on every channel
+/// of the arms (`Channel.take_or_enlist`, `Channel.delist`), and a wake-up
+/// from any of them resumes it.
+pub(package) const Waiter = struct {
+    next: usize,
+    prev: usize,
+    listed: bool,
+    // A thread waiter's futex word: 0 while it waits, 1 once woken.
+    woken: u32,
+    // The scheduler's `Parker` of a fiber waiter (0: a thread).
+    parker: usize,
+
+    /// A waiter for the code running here: this fiber, or this thread.
+    pub fn here() Waiter {
+        Waiter { next: 0, prev: 0, listed: false, woken: 0, parker: current_parker() }
+    }
+
+    /// Now on the waiter's clock, in nanoseconds.
+    pub fn now(self: &Self) u64 {
+        if self.parker == 0 { return mono_ns() }
+        // SAFETY: a fiber waiter's scheduler lives while its fiber runs.
+        unsafe {
+            let p = @bit_cast(*mut Parker, self.parker)
+            let now = (*p).now
+            now((*p).sched)
+        }
+    }
+
+    fn word(self: &Self) *mut u32 {
+        // SAFETY: the futex word, used only atomically once listed.
+        unsafe { @bit_cast(*mut u32, &self.woken as *u32) }
+    }
+
+    // Wakes it; the caller holds the lock of the list it was taken from.
+    fn notify(self: &Self) void {
+        // SAFETY: the waiter is live (it takes that lock before it returns);
+        // its scheduler lives while its fiber is parked.
+        unsafe {
+            sys.atomic_store(u32, self.word(), 1, 2)
+            if self.parker == 0 {
+                sys.futex_wake(self.word(), 1)
+            } else {
+                let p = @bit_cast(*mut Parker, self.parker)
+                let wake = (*p).wake
+                wake((*p).sched)
+            }
+        }
+    }
+
+    // Waits until woken or `deadline` passes; it may return early (a fiber
+    // resumed for another channel), so the caller looks again.
+    fn block(self: &mut Self, deadline: u64) void {
+        if self.parker != 0 {
+            // SAFETY: as in `now`.
+            unsafe {
+                let p = @bit_cast(*mut Parker, self.parker)
+                let park = (*p).park
+                park((*p).sched, deadline)
+            }
+            return
+        }
+        loop {
+            // SAFETY: this waiter's own futex word.
+            if unsafe { sys.atomic_load(u32, self.word(), 1) } != 0 { return }
+            var wait: i64 = 0 - 1
+            if deadline != NEVER {
+                let now = mono_ns()
+                if now >= deadline { return }
+                wait = i64.try_from(deadline -% now) ?? i64.MAX
+            }
+            // SAFETY: as above; a stale wake-up only makes it look again.
+            let _ = unsafe { sys.futex_wait(self.word(), 0, wait) }
+        }
+    }
+}
+
+// A FIFO of waiters (addresses of `Waiter` records), changed only under its
+// channel's lock.
+const WaitList = struct {
+    head: usize,
+    tail: usize,
+
+    fn empty() WaitList { WaitList { head: 0, tail: 0 } }
+
+    fn is_empty(self: &Self) bool { self.head == 0 }
+
+    // Lists `w` at the back, waiting.
+    // SAFETY: under the list's lock; `w` lives until it is removed
+    unsafe fn push(self: &mut Self, w: *mut Waiter) void {
+        // SAFETY: the caller's guarantee; every listed record is live.
+        unsafe {
+            let a = @bit_cast(usize, w)
+            (*w).woken = 0
+            (*w).next = 0
+            (*w).prev = self.tail
+            if self.tail == 0 { self.head = a } else { (*@bit_cast(*mut Waiter, self.tail)).next = a }
+            self.tail = a
+            (*w).listed = true
+        }
+    }
+
+    // Takes `w` out, if it is listed.
+    // SAFETY: under the list's lock; `w` is live and listed here if at all
+    unsafe fn remove(self: &mut Self, w: *mut Waiter) void {
+        // SAFETY: the caller's guarantee; every listed record is live.
+        unsafe {
+            if not (*w).listed { return }
+            let p = (*w).prev
+            let n = (*w).next
+            if p == 0 { self.head = n } else { (*@bit_cast(*mut Waiter, p)).next = n }
+            if n == 0 { self.tail = p } else { (*@bit_cast(*mut Waiter, n)).prev = p }
+            (*w).next = 0
+            (*w).prev = 0
+            (*w).listed = false
+        }
+    }
+
+    // Wakes the first waiter.
+    // SAFETY: under the list's lock
+    unsafe fn wake_one(self: &mut Self) void {
+        if self.head == 0 { return }
+        // SAFETY: the caller's guarantee; a listed record is live.
+        unsafe {
+            let w = @bit_cast(*mut Waiter, self.head)
+            self.remove(w)
+            (*w).notify()
+        }
+    }
+
+    // Wakes every waiter.
+    // SAFETY: under the list's lock
+    unsafe fn wake_all(self: &mut Self) void {
+        // SAFETY: the caller's guarantee.
+        unsafe {
+            while self.head != 0 { self.wake_one() }
+        }
+    }
+}
+
 // -- Channel(T) -----------------------------------------------------------------------
 
 /// Why a send failed; the value comes back with it (4.7).
 pub const SendError = enum {
     /// The channel was sealed or its receiver closed.
     Closed,
-    /// The channel is full (`try_send`).
+    /// The channel is full (`try_send`; a rendezvous: no receiver waits).
     Full,
-    /// The time ran out (`send_timeout`).
+    /// The time ran out (`send_timeout`, `send_until`).
     Timeout,
+    /// An unbounded channel could not grow.
+    OutOfMemory,
 }
 
 /// Why a receive failed.
@@ -743,46 +961,55 @@ pub const RecvError = enum {
     Closed,
     /// The channel is empty now (`try_recv`).
     Empty,
-    /// The time ran out (`recv_timeout`).
+    /// The time ran out (`recv_timeout`, `recv_until`).
     Timeout,
 }
 
-// Nanoseconds of `d`, saturated to `i64.MAX`.
-fn nanos_of(d: Duration) i64 {
-    let n = d.as_nanos()
-    if n > 9223372036854775807 { return 9223372036854775807 }
-    n.truncate(i64)
-}
+// A channel's kind.
+const BOUNDED: u8 = 0
+const RENDEZVOUS: u8 = 1
+const UNBOUNDED: u8 = 2
 
-// The monotonic clock in nanoseconds.
-fn now_ns() i64 {
-    let (s, ns) = sys.clock_now(sys.CLOCK_MONOTONIC)
-    s.saturating_mul(1000000000).saturating_add(ns)
-}
+// Who receives from a channel.
+const NO_READER: u8 = 0
+const ONE_RECEIVER: u8 = 1
+const CONSUMERS: u8 = 2
 
-/// A bounded multi-producer, single-consumer queue of up to `cap` values.
-/// A linear owner storing its allocator in `pub alloc` (allocated once, at
-/// `init`).  `sender()` hands out free, copyable `Sender` views (any number,
-/// on any thread); `receiver()` the one linear `Receiver` (later calls give
-/// `None`).  A `Sender` and the `Receiver` borrow the channel, so threads
-/// sharing it run in a `thread.Scope` (or the channel is boxed).
-/// `seal()` (on a sender or the channel) ends sending: the receiver gets the
-/// values left, then `Closed`; `Receiver.close()` ends receiving: every send
-/// hands its value back with `Closed`.  `deinit()` disposes the values left
-/// (disposable `T`), else `drain()` hands them out.  `Send` / `Sync` iff `T`
-/// is `Send`.
+/// A queue of `T` between threads and fibers alike: a waiting fiber parks
+/// (the other fibers of its thread run) and a waiting thread blocks, and a
+/// send from either wakes either.  Three kinds:
+///
+///     var ch = Channel(Job).init(alloc, 64)?        // bounded: room for 64
+///     var ch = Channel(Job).rendezvous(alloc)?      // a send waits until a receiver takes it
+///     var ch = Channel(Job).unbounded(alloc)        // grows; a send that cannot grow hands back `OutOfMemory`
+///
+/// This is the borrowed form, for scoped and zero-allocation use: a linear
+/// owner storing its allocator in `pub alloc`, whose `sender()` views are
+/// free and copyable (any number, any thread), with either the one linear
+/// `receiver()` or any number of copyable `consumer()` views (mpmc: each
+/// value goes to one consumer).  Views borrow the channel, so threads
+/// sharing it run in a `thread.Scope`.  Most code wants the owned pair,
+/// `sync.channel(T, alloc, cap)`, whose last `Tx` seals the channel.
+///
+/// `seal()` (a sender or the channel) ends sending: receivers get the
+/// values left, then `Closed`.  `Receiver.close()` ends receiving: every
+/// pending and later send hands its value back with `Closed`.  `deinit()`
+/// disposes the values left (disposable `T`), else `drain()` hands them
+/// out.  `Send` / `Sync` iff `T` is `Send`.
 pub fn Channel(comptime T: type) type {
     return @send(T.send) @sync(T.send) linear struct {
         lock: u32,
-        // Bumped (under the lock) when a value arrives or sending ends, and
-        // when room appears or receiving ends: the futex words waiters
-        // sleep on.
-        items_seq: u32,
-        space_seq: u32,
         sealed: bool,
         closed: bool,
-        taken: bool,
+        readers: u8,
+        kind: u8,
         cap: usize,
+        // Values sent and taken so far: a rendezvous sender waits until
+        // its own is taken.
+        sent: u64,
+        taken: u64,
+        receivers: WaitList,
+        senders: WaitList,
         q: Deque(T),
         pub alloc: Allocator,
 
@@ -794,37 +1021,61 @@ pub fn Channel(comptime T: type) type {
         /// A channel of disposable values is disposable.
         pub const DISPOSABLE: bool = mem.disposable(T)
 
-        /// A channel of room for `cap` values (at least 1), allocated now.
+        /// A channel of room for `cap` values, allocated now.  A `cap` of 0
+        /// means 1 (a channel that holds nothing is `rendezvous`).
         pub fn init(alloc: Allocator, cap: usize) AllocError!Self {
-            var n = cap
-            if n == 0 { n = 1 }
-            let q = Deque(T).with_capacity(alloc, n)?
-            Ok(Self {
+            let n = cap.max(1)
+            Ok(Self.make(alloc, BOUNDED, n, Deque(T).with_capacity(alloc, n)?))
+        }
+
+        /// A channel that holds nothing: each send waits until a receiver
+        /// takes its value (Go's `make(chan T)`), so a fast producer runs
+        /// in step with its consumer.  `try_send` succeeds only while a
+        /// receiver is waiting.
+        pub fn rendezvous(alloc: Allocator) AllocError!Self {
+            Ok(Self.make(alloc, RENDEZVOUS, 1, Deque(T).with_capacity(alloc, 1)?))
+        }
+
+        /// A channel with no bound: a send never waits; it allocates as the
+        /// queue grows (nothing now), and hands its value back with
+        /// `OutOfMemory` when it cannot.
+        pub fn unbounded(alloc: Allocator) Self {
+            Self.make(alloc, UNBOUNDED, 18446744073709551615, Deque(T).init(alloc))
+        }
+
+        fn make(alloc: Allocator, kind: u8, cap: usize, q: Deque(T)) Self {
+            Self {
                 lock: 0,
-                items_seq: 0,
-                space_seq: 0,
                 sealed: false,
                 closed: false,
-                taken: false,
-                cap: n,
+                readers: NO_READER,
+                kind: kind,
+                cap: cap,
+                sent: 0,
+                taken: 0,
+                receivers: WaitList.empty(),
+                senders: WaitList.empty(),
                 q: q,
                 alloc: alloc
-            })
+            }
         }
 
         /// A sender (free and copyable).
         pub fn sender(self: &Self) Sender(T) { Sender(T) { ch: self } }
 
-        /// The receiver, the first time; `None` after.
+        /// The receiver, the first time; `None` after, and once consumers
+        /// were handed out.
         pub fn receiver(self: &Self) ?Receiver(T) {
-            self.enter()
-            // SAFETY: under the lock.
-            let st = unsafe { self.state() }
-            let first = not st.taken
-            st.taken = true
-            self.leave()
-            if first { return Some(Receiver(T) { ch: self, live: true }) }
+            if self.claim(ONE_RECEIVER) { return Some(Receiver(T) { ch: self, live: true }) }
             None
+        }
+
+        /// A consumer view (free and copyable): any number, on any thread,
+        /// each value going to exactly one of them (a worker pool).  After
+        /// `receiver()` it is closed (its `recv` says `Closed`).  Consumers
+        /// cannot close the channel; it ends with `seal()`.
+        pub fn consumer(self: &Self) Consumer(T) {
+            Consumer(T) { ch: self, live: self.claim(CONSUMERS) }
         }
 
         /// A sender and the receiver, the usual start: `let (tx, rx) = ch.split()`.  The receiver is
@@ -835,19 +1086,30 @@ pub fn Channel(comptime T: type) type {
             (self.sender(), rx)
         }
 
+        // Claims the receiving side for `who`: true the first time, and for
+        // every consumer while consumers hold it.
+        fn claim(self: &Self, who: u8) bool {
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            let ok = st.readers == NO_READER or (who == CONSUMERS and st.readers == CONSUMERS)
+            if ok { st.readers = who }
+            self.leave()
+            ok
+        }
+
         /// Ends sending: later sends hand their value back with `Closed`;
-        /// the receiver gets the values left, then `Closed`.
+        /// receivers get the values left, then `Closed`.
         pub fn seal(self: &Self) void {
             self.enter()
             // SAFETY: under the lock.
             unsafe {
                 let st = self.state()
                 st.sealed = true
-                st.items_seq = st.items_seq +% 1
+                st.receivers.wake_all()
+                st.senders.wake_all()
             }
             self.leave()
-            // SAFETY: the channel's own futex word.
-            unsafe { sys.futex_wake(self.word_items(), 2147483647) }
         }
 
         /// The number of values waiting now.
@@ -869,51 +1131,32 @@ pub fn Channel(comptime T: type) type {
                     "Channel(T).deinit() would discard linear values; drain() the channel",
                 )
             }
-            let Self {
-                lock: _,
-                items_seq: _,
-                space_seq: _,
-                sealed: _,
-                closed: _,
-                taken: _,
-                cap: _,
-                q,
-                alloc: _,
-            } = self
+            let q = self.into_queue()
             q.deinit()
         }
 
         /// The values left, front to back, as a `Deque(T)` drain.
         pub fn drain(self: Self) Deque(T).Drain {
-            let Self {
-                lock: _,
-                items_seq: _,
-                space_seq: _,
-                sealed: _,
-                closed: _,
-                taken: _,
-                cap: _,
-                q,
-                alloc: _,
-            } = self
+            let q = self.into_queue()
             q.drain()
         }
 
-        // std.fiber's `Inbox` (phase 6i, D-396): the channel's own send and
-        // receive, without a `Sender` / `Receiver` view.
-        pub(package) fn take_now(self: &Self) RecvError!T { Ok(self.take()?) }
-
-        pub(package) fn take_wait(self: &Self) RecvError!T { self.recv_until(0 - 1) }
-
-        pub(package) fn put_now(self: &Self, x: T) (SendError, T)!void {
-            match self.attempt(x) {
-                Ok(_) => Ok(),
-                Err((e, back, _)) => Err((e, back)),
-            }
-        }
-
-        pub(package) fn put_wait(self: &Self, x: T) (SendError, T)!void {
-            self.send_until(x, 0 - 1)
+        fn into_queue(self: Self) Deque(T) {
+            let Self {
+                lock: _,
+                sealed: _,
+                closed: _,
+                readers: _,
+                kind: _,
+                cap: _,
+                sent: _,
+                taken: _,
+                receivers: _,
+                senders: _,
+                q,
+                alloc: _,
+            } = self
+            q
         }
 
         // The mutable state; only under the lock.
@@ -929,16 +1172,6 @@ pub fn Channel(comptime T: type) type {
             unsafe { @bit_cast(*mut u32, &self.lock as *u32) }
         }
 
-        fn word_items(self: &Self) *mut u32 {
-            // SAFETY: a futex word, read atomically by the kernel.
-            unsafe { @bit_cast(*mut u32, &self.items_seq as *u32) }
-        }
-
-        fn word_space(self: &Self) *mut u32 {
-            // SAFETY: as for `word_items`.
-            unsafe { @bit_cast(*mut u32, &self.space_seq as *u32) }
-        }
-
         fn enter(self: &Self) void {
             // SAFETY: the channel's lock word.
             unsafe { sys.lock_word(self.word_lock()) }
@@ -949,111 +1182,221 @@ pub fn Channel(comptime T: type) type {
             unsafe { sys.unlock_word(self.word_lock()) }
         }
 
-        // One attempt to send `x`: Ok, or the value back with why it failed
-        // and the room sequence number to wait on when it was full.
-        fn attempt(self: &Self, x: T) (SendError, T, u32)!void {
+        // Room for one more value now (`now_only`: a rendezvous has room
+        // only while a receiver waits).
+        fn has_room(self: &Self, now_only: bool) bool {
+            if self.kind == UNBOUNDED { return true }
+            if self.kind == BOUNDED { return self.q.len() < self.cap }
+            self.q.is_empty() and (not now_only or not self.receivers.is_empty())
+        }
+
+        // Lists `w` among the senders (or receivers), leaves the lock,
+        // waits, and takes the lock again with `w` unlisted.
+        fn wait(self: &Self, as_sender: bool, w: &mut Waiter, deadline: u64) void {
+            let p = &mut *w as *mut Waiter
+            // SAFETY: under the lock; `w` outlives its listing (taken out
+            // below, under the lock, before this returns).
+            unsafe {
+                let st = self.state()
+                if as_sender { st.senders.push(p) } else { st.receivers.push(p) }
+            }
+            self.leave()
+            w.block(deadline)
             self.enter()
             // SAFETY: under the lock.
+            unsafe {
+                let st = self.state()
+                if as_sender { st.senders.remove(p) } else { st.receivers.remove(p) }
+            }
+        }
+
+        // Sends `x`, waiting for room until `deadline` (`NOW`: not at all,
+        // `NEVER`: no limit); a rendezvous also waits until it is taken.
+        pub(package) fn send_by(self: &Self, x: T, deadline: u64) (SendError, T)!void {
+            var w = Waiter.here()
+            var v = x
+            self.enter()
+            loop {
+                match self.put_locked(v, deadline == NOW) {
+                    Ok(_) => {
+                        // SAFETY: under the lock.
+                        let st = unsafe { self.state() }
+                        if st.kind != RENDEZVOUS or deadline == NOW {
+                            self.leave()
+                            return Ok()
+                        }
+                        return self.await_taken(st.sent, &mut w, deadline)
+                    },
+                    Err((e, back)) => {
+                        let full = e == SendError.Full
+                        if not full or deadline == NOW {
+                            self.leave()
+                            return Err((e, back))
+                        }
+                        if deadline != NEVER and w.now() >= deadline {
+                            self.leave()
+                            return Err((SendError.Timeout, back))
+                        }
+                        v = back
+                        self.wait(true, &mut w, deadline)
+                    },
+                }
+            }
+        }
+
+        // One send under the lock: `x` is queued (a receiver woken), or
+        // comes back with why not.
+        fn put_locked(self: &Self, x: T, now_only: bool) (SendError, T)!void {
+            // SAFETY: the caller holds the lock.
             let st = unsafe { self.state() }
-            if st.sealed or st.closed {
-                self.leave()
-                return Err((SendError.Closed, x, 0))
-            }
-            if st.q.len() >= st.cap {
-                let seq = st.space_seq
-                self.leave()
-                return Err((SendError.Full, x, seq))
-            }
-            if st.q.try_push_back(x) is Err((_, back)) {
-                // Impossible: `init` reserved `cap` values.
-                self.leave()
-                return Err((SendError.Full, back, 0))
-            }
-            st.items_seq = st.items_seq +% 1
-            self.leave()
-            // SAFETY: the channel's own futex word.
-            unsafe { sys.futex_wake(self.word_items(), 1) }
+            if st.sealed or st.closed { return Err((SendError.Closed, x)) }
+            if not st.has_room(now_only) { return Err((SendError.Full, x)) }
+            if st.q.try_push_back(x) is Err((_, back)) { return Err((SendError.OutOfMemory, back)) }
+            st.sent = st.sent +% 1
+            // SAFETY: under the lock.
+            unsafe { st.receivers.wake_one() }
             Ok()
         }
 
-        // Sends, waiting for room until `deadline` (nanoseconds of the
-        // monotonic clock; negative: no deadline).
-        fn send_until(self: &Self, x: T, deadline: i64) (SendError, T)!void {
-            var v = x
+        // A rendezvous sender whose value (number `ticket`) is in the
+        // channel: waits until a receiver takes it, else takes it back when
+        // the receiver closes or the deadline passes.  Called with the lock
+        // held; returns with it released.
+        fn await_taken(self: &Self, ticket: u64, w: &mut Waiter, deadline: u64) (SendError, T)!void {
             loop {
-                match self.attempt(v) {
-                    Ok(_) => return Ok(),
-                    Err((e, back, seq)) => {
-                        match e {
-                            .Full => {},
-                            _ => return Err((e, back)),
-                        }
-                        var wait: i64 = 0 - 1
-                        if deadline >= 0 {
-                            wait = deadline.saturating_sub(now_ns())
-                            if wait <= 0 { return Err((SendError.Timeout, back)) }
-                        }
-                        // SAFETY: the channel's own futex word.
-                        let _ = unsafe { sys.futex_wait(self.word_space(), seq, wait) }
-                        v = back
-                    },
+                // SAFETY: under the lock.
+                let st = unsafe { self.state() }
+                if st.taken >= ticket {
+                    self.leave()
+                    return Ok()
                 }
+                let late = deadline != NEVER and w.now() >= deadline
+                if st.closed or late {
+                    // Ours is the one value in flight, at the back.
+                    let Some(back) = st.q.pop_back() else {
+                        self.leave()
+                        return Ok()
+                    }
+                    st.sent = st.sent -% 1
+                    var why = SendError.Timeout
+                    if st.closed { why = SendError.Closed }
+                    // SAFETY: under the lock: the room is free again.
+                    unsafe { st.senders.wake_all() }
+                    self.leave()
+                    return Err((why, back))
+                }
+                self.wait(true, w, deadline)
             }
         }
 
-        // One attempt to receive: the value, or why not and the arrival
-        // sequence number to wait on.
-        fn take(self: &Self) (RecvError, u32)!T {
-            self.enter()
-            // SAFETY: under the lock.
+        // One value, or why not; under the lock.  Taking one wakes a sender
+        // (every sender of a rendezvous: the one whose value it was).
+        fn take_locked(self: &Self) RecvError!T {
+            // SAFETY: the caller holds the lock.
             let st = unsafe { self.state() }
             if st.q.pop_front() is Some(x) {
-                st.space_seq = st.space_seq +% 1
-                self.leave()
-                // SAFETY: the channel's own futex word.
-                unsafe { sys.futex_wake(self.word_space(), 1) }
+                st.taken = st.taken +% 1
+                // SAFETY: under the lock.
+                unsafe {
+                    if st.kind == RENDEZVOUS { st.senders.wake_all() } else { st.senders.wake_one() }
+                }
                 return Ok(x)
             }
-            let sealed = st.sealed
-            let seq = st.items_seq
-            self.leave()
-            if sealed { return Err((RecvError.Closed, seq)) }
-            Err((RecvError.Empty, seq))
+            if st.sealed { return Err(RecvError.Closed) }
+            Err(RecvError.Empty)
         }
 
-        fn recv_until(self: &Self, deadline: i64) RecvError!T {
+        // Receives, waiting until `deadline` (`NOW`: not at all, `NEVER`: no
+        // limit).
+        pub(package) fn recv_by(self: &Self, deadline: u64) RecvError!T {
+            var w = Waiter.here()
+            self.enter()
             loop {
-                match self.take() {
-                    Ok(x) => return Ok(x),
-                    Err((e, seq)) => {
-                        match e {
-                            .Empty => {},
-                            _ => return Err(e),
-                        }
-                        var wait: i64 = 0 - 1
-                        if deadline >= 0 {
-                            wait = deadline.saturating_sub(now_ns())
-                            if wait <= 0 { return Err(RecvError.Timeout) }
-                        }
-                        // SAFETY: the channel's own futex word.
-                        let _ = unsafe { sys.futex_wait(self.word_items(), seq, wait) }
+                match self.take_locked() {
+                    Ok(x) => {
+                        self.leave()
+                        return Ok(x)
+                    },
+                    Err(RecvError.Empty) => {},
+                    Err(e) => {
+                        self.leave()
+                        return Err(e)
                     },
                 }
+                if deadline == NOW {
+                    self.leave()
+                    return Err(RecvError.Empty)
+                }
+                if deadline != NEVER and w.now() >= deadline {
+                    self.leave()
+                    return Err(RecvError.Timeout)
+                }
+                self.wait(false, &mut w, deadline)
             }
         }
 
-        fn close_receiving(self: &Self) void {
+        /// The `select` hook (slice 3): a value now, or `w` listed among the
+        /// receivers (`Err(Empty)`) so the next send wakes it; `delist`
+        /// takes it out again after the wait.
+        pub(package) fn take_or_enlist(self: &Self, w: &mut Waiter) RecvError!T {
+            self.enter()
+            let r = self.take_locked()
+            if r is Err(RecvError.Empty) {
+                // SAFETY: under the lock; the caller delists `w` before it
+                // goes away.
+                unsafe { self.state().receivers.push(w as *mut Waiter) }
+            }
+            self.leave()
+            r
+        }
+
+        /// Takes `w` out of this channel's lists (after `take_or_enlist`).
+        pub(package) fn delist(self: &Self, w: &mut Waiter) void {
+            let p = w as *mut Waiter
+            self.enter()
+            // SAFETY: under the lock.
+            unsafe {
+                let st = self.state()
+                st.receivers.remove(p)
+                st.senders.remove(p)
+            }
+            self.leave()
+        }
+
+        // Ends receiving: pending and later sends hand their value back.
+        pub(package) fn close_receiving(self: &Self) void {
             self.enter()
             // SAFETY: under the lock.
             unsafe {
                 let st = self.state()
                 st.closed = true
-                st.space_seq = st.space_seq +% 1
+                st.senders.wake_all()
+                st.receivers.wake_all()
             }
             self.leave()
-            // SAFETY: the channel's own futex word.
-            unsafe { sys.futex_wake(self.word_space(), 2147483647) }
         }
+
+        // Ends receiving and takes the values left out (the channel keeps an
+        // empty queue that owns no storage).
+        fn close_and_take(self: &Self) Deque(T) {
+            self.close_receiving()
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            let fresh = Deque(T).init(st.alloc)
+            let left = mem.replace(Deque(T), &mut st.q, fresh)
+            self.leave()
+            left
+        }
+    }
+}
+
+// The receiving methods every receiving view shares, on its channel (None:
+// a closed view).
+fn recv_on(comptime T: type, ch: ?&Channel(T), deadline: u64) RecvError!T {
+    match ch {
+        Some(c) => c.recv_by(deadline),
+        None => Err(RecvError.Closed),
     }
 }
 
@@ -1064,21 +1407,23 @@ pub fn Sender(comptime T: type) type {
 
         const Self = @This()
 
-        /// Sends `x`, waiting while the channel is full; `x` comes back
-        /// with `Closed` once the channel is sealed or its receiver closed.
-        pub fn send(self: &Self, x: T) (SendError, T)!void { self.ch.send_until(x, 0 - 1) }
+        /// Sends `x`, waiting while the channel is full (a fiber parks, a
+        /// thread blocks); `x` comes back with `Closed` once the channel is
+        /// sealed or its receiver closed.
+        pub fn send(self: &Self, x: T) (SendError, T)!void { self.ch.send_by(x, NEVER) }
 
         /// Sends `x` if there is room now (`Full` otherwise).
-        pub fn try_send(self: &Self, x: T) (SendError, T)!void {
-            match self.ch.attempt(x) {
-                Ok(_) => Ok(),
-                Err((e, back, _)) => Err((e, back)),
-            }
-        }
+        pub fn try_send(self: &Self, x: T) (SendError, T)!void { self.ch.send_by(x, NOW) }
 
         /// Sends `x`, waiting at most `d` for room (`Timeout` then).
         pub fn send_timeout(self: &Self, x: T, d: Duration) (SendError, T)!void {
-            self.ch.send_until(x, now_ns().saturating_add(nanos_of(d)))
+            self.ch.send_by(x, after(d))
+        }
+
+        /// Sends `x`, waiting for room until `at` (`Timeout` then): one
+        /// deadline for a whole loop of sends.
+        pub fn send_until(self: &Self, x: T, at: Instant) (SendError, T)!void {
+            self.ch.send_by(x, deadline_at(at))
         }
 
         /// Ends sending (as `Channel.seal`).
@@ -1095,23 +1440,22 @@ pub fn Receiver(comptime T: type) type {
 
         const Self = @This()
 
-        /// The next value, waiting for one; `Closed` once the channel is
-        /// sealed and empty.
-        pub fn recv(self: &mut Self) RecvError!T {
-            if not self.live { return Err(RecvError.Closed) }
-            self.ch.recv_until(0 - 1)
-        }
+        /// The next value, waiting for one (a fiber parks, a thread
+        /// blocks); `Closed` once the channel is sealed and empty.
+        pub fn recv(self: &mut Self) RecvError!T { recv_on(T, self.source(), NEVER) }
 
         /// The next value if one is waiting (`Empty` otherwise).
-        pub fn try_recv(self: &mut Self) RecvError!T {
-            if not self.live { return Err(RecvError.Closed) }
-            Ok(self.ch.take()?)
-        }
+        pub fn try_recv(self: &mut Self) RecvError!T { recv_on(T, self.source(), NOW) }
 
         /// The next value, waiting at most `d` (`Timeout` then).
         pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T {
-            if not self.live { return Err(RecvError.Closed) }
-            self.ch.recv_until(now_ns().saturating_add(nanos_of(d)))
+            recv_on(T, self.source(), after(d))
+        }
+
+        /// The next value, waiting until `at` (`Timeout` then): a loop keeps
+        /// one deadline instead of recomputing what is left of it.
+        pub fn recv_until(self: &mut Self, at: Instant) RecvError!T {
+            recv_on(T, self.source(), deadline_at(at))
         }
 
         /// The next value for a `for` loop, waiting as `recv` does; `None`
@@ -1123,12 +1467,483 @@ pub fn Receiver(comptime T: type) type {
         /// Ends sending (as `Channel.seal`).
         pub fn seal(self: &Self) void { self.ch.seal() }
 
+        /// The channel, while this receiver is live (std.fiber's `select`).
+        pub(package) fn source(self: &Self) ?&Channel(T) {
+            if self.live { return Some(self.ch) }
+            None
+        }
+
         /// Ends receiving: every later send hands its value back.  `void`:
         /// nothing here can fail (the `IoError!void` closes are for OS
         /// resources, see `mem.Deinit`).
         pub fn close(self: Self) void {
             let Self { ch, live } = self
             if live { ch.close_receiving() }
+        }
+    }
+}
+
+/// A receiving view of a channel shared by a pool (`ch.consumer()`,
+/// `rx.consumer()`): free and copyable; each value goes to exactly one
+/// consumer.  `for job in c { .. }` ends once the channel is sealed and
+/// empty.
+pub fn Consumer(comptime T: type) type {
+    return struct {
+        ch: &Channel(T),
+        // False for the closed view of a channel whose receiver was taken.
+        live: bool,
+
+        const Self = @This()
+
+        /// The next value, waiting for one; `Closed` once the channel is
+        /// sealed and empty.
+        pub fn recv(self: &Self) RecvError!T { recv_on(T, self.source(), NEVER) }
+
+        /// The next value if one is waiting (`Empty` otherwise).
+        pub fn try_recv(self: &Self) RecvError!T { recv_on(T, self.source(), NOW) }
+
+        /// The next value, waiting at most `d` (`Timeout` then).
+        pub fn recv_timeout(self: &Self, d: Duration) RecvError!T { recv_on(T, self.source(), after(d)) }
+
+        /// The next value, waiting until `at` (`Timeout` then).
+        pub fn recv_until(self: &Self, at: Instant) RecvError!T {
+            recv_on(T, self.source(), deadline_at(at))
+        }
+
+        /// The next value for a `for` loop; `None` once the channel is
+        /// sealed and empty.
+        pub fn next(self: &mut Self) ?T { self.recv().ok() }
+
+        fn source(self: &Self) ?&Channel(T) {
+            if self.live { return Some(self.ch) }
+            None
+        }
+    }
+}
+
+// -- the owned pair: sync.channel(T, alloc, cap) -------------------------------------------
+
+// The block an owned pair's handles share: the live handles, the live
+// senders, then the channel.
+fn OwnedCell(comptime T: type) type {
+    return linear struct {
+        handles: Atomic(usize),
+        senders: Atomic(usize),
+        ch: Channel(T),
+    }
+}
+
+/// A channel of room for `cap` values as an owned pair, the usual start:
+///
+///     let (tx, rx) = sync.channel(Job, alloc, 64)?
+///     defer rx.deinit()
+///     defer tx.deinit()          // the last sender seals: `for j in &mut rx` ends
+///
+/// `Tx` and `Rx` are linear handles to one shared block (one allocation, as
+/// `Shared`), so a forgotten handle is a compile error (L001) rather than a
+/// receive loop that never ends.  `tx.clone()` makes one more sender;
+/// dropping the last one (`tx.deinit()`) seals the channel.  The block is
+/// freed by the last handle, sender or receiver.
+pub fn channel(comptime T: type, alloc: Allocator, cap: usize) AllocError!(Tx(T), Rx(T)) {
+    owned(T, alloc, Channel(T).init(alloc, cap)?)
+}
+
+/// `channel` with no buffer: each send waits until the receiver takes it.
+pub fn rendezvous(comptime T: type, alloc: Allocator) AllocError!(Tx(T), Rx(T)) {
+    owned(T, alloc, Channel(T).rendezvous(alloc)?)
+}
+
+/// `channel` with no bound: a send never waits (it hands its value back with
+/// `OutOfMemory` when the queue cannot grow).
+pub fn unbounded(comptime T: type, alloc: Allocator) AllocError!(Tx(T), Rx(T)) {
+    owned(T, alloc, Channel(T).unbounded(alloc))
+}
+
+// Boxes `ch` as an owned pair; on failure `ch`'s storage is freed (it holds
+// no value yet).
+fn owned(comptime T: type, alloc: Allocator, ch: Channel(T)) AllocError!(Tx(T), Rx(T)) {
+    match alloc.create(OwnedCell(T)) {
+        Ok(p) => {
+            // SAFETY: `p` is a fresh block for one cell.
+            unsafe {
+                p.write(OwnedCell(T) {
+                    handles: Atomic(usize).init(2),
+                    senders: Atomic(usize).init(1),
+                    ch: ch,
+                })
+            }
+            Ok((Tx(T) { cell: p, alloc: alloc }, Rx(T) { cell: p, alloc: alloc }))
+        },
+        Err(e) => {
+            free_empty(T, ch.into_queue())
+            Err(e)
+        },
+    }
+}
+
+// Frees `q`'s storage; `q` holds no value (an owned channel's receiver took
+// them out before it let go).
+fn free_empty(comptime T: type, q: Deque(T)) void {
+    const S = Deque(T).Step
+    match q.drain().next() {
+        S.Done(e) => e.free_empty(),
+        S.Item(x, rest) => {
+            // Never reached (the callers' invariant); a linear value must not
+            // be dropped, so it and the rest are leaked instead.
+            // SAFETY: leaking is always memory-safe.
+            unsafe {
+                mem.leak(T, x)
+                mem.leak(Deque(T).Drain, rest)
+            }
+        },
+    }
+}
+
+// Drops one handle of an owned pair; the last one frees the block.
+fn release_owned(comptime T: type, cell: *mut OwnedCell(T), alloc: Allocator) void {
+    // SAFETY: the block lives until the last handle's decrement; the last
+    // handle reads it once and frees it.
+    unsafe {
+        if (*cell).handles.fetch_sub(1, .Release) != 1 { return }
+        fence(.Acquire)
+        let ch = (&mut (*cell).ch as *mut Channel(T)).read()
+        alloc.destroy(OwnedCell(T), cell)
+        free_empty(T, ch.into_queue())
+    }
+}
+
+/// The sending handle of an owned channel (`sync.channel`): linear, so each
+/// one is given up (`deinit`), and the last one to go seals the channel.
+/// `clone()` makes another for another producer.
+pub fn Tx(comptime T: type) type {
+    return @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OwnedCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        fn ch(self: &Self) &Channel(T) {
+            // SAFETY: the block lives while any handle does.
+            unsafe { &(*self.cell).ch }
+        }
+
+        /// Sends `x`, waiting while the channel is full; `x` comes back with
+        /// `Closed` once the receiver let go.
+        pub fn send(self: &Self, x: T) (SendError, T)!void { self.ch().send_by(x, NEVER) }
+
+        /// Sends `x` if there is room now (`Full` otherwise).
+        pub fn try_send(self: &Self, x: T) (SendError, T)!void { self.ch().send_by(x, NOW) }
+
+        /// Sends `x`, waiting at most `d` for room (`Timeout` then).
+        pub fn send_timeout(self: &Self, x: T, d: Duration) (SendError, T)!void {
+            self.ch().send_by(x, after(d))
+        }
+
+        /// Sends `x`, waiting for room until `at` (`Timeout` then).
+        pub fn send_until(self: &Self, x: T, at: Instant) (SendError, T)!void {
+            self.ch().send_by(x, deadline_at(at))
+        }
+
+        /// One more sender (for another producer); the channel stays open
+        /// until every sender is given up.
+        pub fn clone(self: &Self) Self {
+            // SAFETY: the block lives while `self` does.
+            unsafe {
+                let _ = (*self.cell).handles.fetch_add(1, .Relaxed)
+                let _ = (*self.cell).senders.fetch_add(1, .Relaxed)
+            }
+            Self { cell: self.cell, alloc: self.alloc }
+        }
+
+        /// Seals the channel now, whatever other senders remain.
+        pub fn seal(self: &Self) void { self.ch().seal() }
+
+        /// Gives this sender up; the last one seals the channel (the
+        /// receiver gets the values left, then the end).
+        pub fn deinit(self: Self) void {
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until `release_owned`.
+            unsafe {
+                if (*cell).senders.fetch_sub(1, .AcqRel) == 1 { (*cell).ch.seal() }
+            }
+            release_owned(T, cell, alloc)
+        }
+    }
+}
+
+/// The receiving handle of an owned channel (`sync.channel`): linear, one per
+/// channel.  `for v in &mut rx { .. }` takes values until every `Tx` is gone
+/// and the channel is empty; `rx.consumer()` shares the receiving among a
+/// pool of workers.
+pub fn Rx(comptime T: type) type {
+    return @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OwnedCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        fn ch(self: &Self) &Channel(T) {
+            // SAFETY: the block lives while any handle does.
+            unsafe { &(*self.cell).ch }
+        }
+
+        /// The next value, waiting for one; `Closed` once every sender is
+        /// gone (or the channel sealed) and it is empty.
+        pub fn recv(self: &mut Self) RecvError!T { self.ch().recv_by(NEVER) }
+
+        /// The next value if one is waiting (`Empty` otherwise).
+        pub fn try_recv(self: &mut Self) RecvError!T { self.ch().recv_by(NOW) }
+
+        /// The next value, waiting at most `d` (`Timeout` then).
+        pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T { self.ch().recv_by(after(d)) }
+
+        /// The next value, waiting until `at` (`Timeout` then).
+        pub fn recv_until(self: &mut Self, at: Instant) RecvError!T {
+            self.ch().recv_by(deadline_at(at))
+        }
+
+        /// The next value for `for v in &mut rx`; `None` at the end.
+        pub fn next(self: &mut Self) ?T { self.recv().ok() }
+
+        /// A consumer view for a worker pool (free, copyable, borrowing this
+        /// receiver): each value goes to one worker.
+        pub fn consumer(self: &Self) Consumer(T) { Consumer(T) { ch: self.ch(), live: true } }
+
+        /// The number of values waiting now.
+        pub fn len(self: &Self) usize { self.ch().len() }
+
+        /// Gives the receiver up: later sends hand their value back with
+        /// `Closed`, and the values left are destroyed (`drain()` hands them
+        /// out instead).
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Rx(T).deinit() would discard linear values; drain() the receiver")
+            }
+            let left = self.release()
+            left.deinit()
+        }
+
+        /// Gives the receiver up and hands out the values left.
+        pub fn drain(self: Self) Deque(T).Drain {
+            let left = self.release()
+            left.drain()
+        }
+
+        fn release(self: Self) Deque(T) {
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until `release_owned`.
+            let left = unsafe { (*cell).ch.close_and_take() }
+            release_owned(T, cell, alloc)
+            left
+        }
+    }
+}
+
+// -- Oneshot ---------------------------------------------------------------------------
+
+// Where a oneshot is.
+const SHOT_WAITING: u8 = 0
+const SHOT_SENT: u8 = 1
+const SHOT_CANCELLED: u8 = 2
+const SHOT_TAKEN: u8 = 3
+const SHOT_CLOSED: u8 = 4
+
+// The block a oneshot's two handles share; every field under `lock`.
+fn OneshotCell(comptime T: type) type {
+    return linear struct {
+        lock: u32,
+        state: u8,
+        handles: u8,
+        value: ?T,
+        waiters: WaitList,
+    }
+}
+
+/// One reply, exactly once (`sync.oneshot`): `let (reply, answer) =
+/// sync.oneshot(Price, alloc)?`.  The sender is linear and `send(self, x)`
+/// consumes it, so a request whose reply is forgotten is a compile error
+/// (L001), not a caller waiting forever; `cancel()` is the explicit "no
+/// reply" (the receiver gets `Closed`).  The receiver's `recv(self)` waits
+/// and gives the reply, also consuming the handle:
+///
+///     let (reply, answer) = sync.oneshot(u64, alloc)?
+///     jobs.send(Ask { key: k, reply: reply })?
+///     let price = answer.recv()?
+pub fn oneshot(comptime T: type, alloc: Allocator) AllocError!(OneshotSender(T), OneshotReceiver(T)) {
+    let p = alloc.create(OneshotCell(T))?
+    // SAFETY: `p` is a fresh block for one cell.
+    unsafe {
+        p.write(OneshotCell(T) {
+            lock: 0,
+            state: SHOT_WAITING,
+            handles: 2,
+            value: None,
+            waiters: WaitList.empty(),
+        })
+    }
+    Ok((OneshotSender(T) { cell: p, alloc: alloc }, OneshotReceiver(T) { cell: p, alloc: alloc }))
+}
+
+// The lock word of a oneshot's block.
+fn shot_word(comptime T: type, c: *mut OneshotCell(T)) *mut u32 {
+    // SAFETY: the block lives while a handle does; the word is used atomically.
+    unsafe { &mut (*c).lock as *mut u32 }
+}
+
+// Drops one handle under the block's lock (which it releases); the last
+// one frees the block, whose value slot is empty by then.
+// SAFETY: the caller holds the lock and gives up its handle
+unsafe fn shot_release(comptime T: type, c: *mut OneshotCell(T), alloc: Allocator) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        (*c).handles = (*c).handles -% 1
+        let last = (*c).handles == 0
+        sys.unlock_word(shot_word(T, c))
+        if not last { return }
+        let OneshotCell { lock: _, state: _, handles: _, value, waiters: _ } = c.read()
+        alloc.destroy(OneshotCell(T), c)
+        if value is Some(x) { mem.leak(T, x) }
+    }
+}
+
+/// The sending end of a oneshot: linear, consumed by `send` or `cancel`.
+pub fn OneshotSender(comptime T: type) type {
+    return @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OneshotCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        /// Sends the one value; it comes back with `Closed` if the receiver
+        /// is gone.
+        pub fn send(self: Self, x: T) (SendError, T)!void {
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until this handle's release.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                if (*cell).state == SHOT_CLOSED {
+                    shot_release(T, cell, alloc)
+                    return Err((SendError.Closed, x))
+                }
+                (&mut (*cell).value as *mut ?T).write(Some(x))
+                (*cell).state = SHOT_SENT
+                (*cell).waiters.wake_all()
+                shot_release(T, cell, alloc)
+            }
+            Ok()
+        }
+
+        /// No reply: the receiver gets `Closed`.
+        pub fn cancel(self: Self) void {
+            let Self { cell, alloc } = self
+            // SAFETY: as in `send`.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                if (*cell).state == SHOT_WAITING { (*cell).state = SHOT_CANCELLED }
+                (*cell).waiters.wake_all()
+                shot_release(T, cell, alloc)
+            }
+        }
+    }
+}
+
+/// The receiving end of a oneshot: linear; `recv(self)` waits for the value
+/// and gives the handle up.
+pub fn OneshotReceiver(comptime T: type) type {
+    return @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OneshotCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        /// Waits for the value; `Closed` if the sender cancelled (or it was
+        /// taken already).  Gives the receiver up.
+        pub fn recv(self: Self) RecvError!T {
+            var me = self
+            let r = me.take_by(NEVER)
+            me.close_empty()
+            r
+        }
+
+        /// The value if it has come (`Empty` otherwise).
+        pub fn try_recv(self: &mut Self) RecvError!T { self.take_by(NOW) }
+
+        /// Waits at most `d` for the value (`Timeout` then).
+        pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T { self.take_by(after(d)) }
+
+        /// Waits until `at` for the value (`Timeout` then).
+        pub fn recv_until(self: &mut Self, at: Instant) RecvError!T { self.take_by(deadline_at(at)) }
+
+        /// Gives the receiver up; a value sent and not received is destroyed.
+        pub fn close(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "OneshotReceiver(T).close() would discard a linear value; recv() it",
+                )
+            }
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until this handle's release.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                let left = (&mut (*cell).value as *mut ?T).read()
+                (&mut (*cell).value as *mut ?T).write(None)
+                (*cell).state = SHOT_CLOSED
+                shot_release(T, cell, alloc)
+                if left is Some(x) { mem.dispose(x) }
+            }
+        }
+
+        // Gives the receiver up once its value was taken (or none will come).
+        fn close_empty(self: Self) void {
+            let Self { cell, alloc } = self
+            // SAFETY: as in `close`; the slot is empty, so nothing is lost.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                (*cell).state = SHOT_CLOSED
+                shot_release(T, cell, alloc)
+            }
+        }
+
+        fn take_by(self: &mut Self, deadline: u64) RecvError!T {
+            let c = self.cell
+            var w = Waiter.here()
+            let p = &mut w as *mut Waiter
+            // SAFETY: the block lives while this handle does; every field is
+            // read and written under its lock, and `w` is unlisted under it
+            // before this returns.
+            unsafe {
+                sys.lock_word(shot_word(T, c))
+                loop {
+                    let s = (*c).state
+                    if s == SHOT_SENT {
+                        let v = (&mut (*c).value as *mut ?T).read()
+                        (&mut (*c).value as *mut ?T).write(None)
+                        (*c).state = SHOT_TAKEN
+                        sys.unlock_word(shot_word(T, c))
+                        match v {
+                            Some(x) => return Ok(x),
+                            None => return Err(RecvError.Closed),
+                        }
+                    }
+                    if s != SHOT_WAITING {
+                        sys.unlock_word(shot_word(T, c))
+                        return Err(RecvError.Closed)
+                    }
+                    if deadline == NOW {
+                        sys.unlock_word(shot_word(T, c))
+                        return Err(RecvError.Empty)
+                    }
+                    if deadline != NEVER and w.now() >= deadline {
+                        sys.unlock_word(shot_word(T, c))
+                        return Err(RecvError.Timeout)
+                    }
+                    (*c).waiters.push(p)
+                    sys.unlock_word(shot_word(T, c))
+                    w.block(deadline)
+                    sys.lock_word(shot_word(T, c))
+                    (*c).waiters.remove(p)
+                }
+            }
         }
     }
 }
@@ -1245,6 +2060,7 @@ fn send_error(r: (SendError, u32)!void) u32 {
             .Closed => 0,
             .Full => 1,
             .Timeout => 2,
+            .OutOfMemory => 3,
         },
     }
 }
