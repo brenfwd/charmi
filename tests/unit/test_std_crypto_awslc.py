@@ -25,6 +25,10 @@ FILES = [
     "std/crypto/password.charmi",
     "std/crypto.charmi",
     "std/crypto/tls.charmi",
+    "std/crypto/tls/error.charmi",
+    "std/crypto/tls/types.charmi",
+    "std/crypto/tls/config.charmi",
+    "std/crypto/tls/session.charmi",
 ]
 
 
