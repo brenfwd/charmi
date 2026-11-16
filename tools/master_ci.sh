@@ -139,8 +139,9 @@ fi
 cd "$W" || exit 1
 
 export CHARMI_CHAIN_LINKS=${CHARMI_CHAIN_LINKS:-$HOME/.cache/charmi-chain/links}
-# 8 like the gates (gate.sh): at 12 the 8G scope OOM-killed two charmc processes, a false RED (2026-11-15).
-export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-8}
+# 6, below the gates' 8: master-ci runs every stage (the gates only the affected ones), and its 8G main scope
+# OOM-killed charmc at 12 jobs (2026-11-15) and again at 8 (b2228a79b, 2026-11-16: a false RED in corpus and lsp).
+export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-6}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 # The CPU-budget performance stage runs on the idle Mac (D-1481, ./ci.sh --remote; here when the Mac does not answer):
 # on this host, at load 20-40, its budgets failed on load alone.  Every other stage stays on Linux: this run is the
