@@ -27,6 +27,7 @@ MAX_SECONDS = 7200
 POLL_SECONDS = 1.0
 MASTER_CI = os.path.expanduser("~/.cache/charmi-tmp/master-ci/latest")
 IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x2, 0x4, 0x8, 0x80, 0x100, 0x200
+TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")  # the queue log's leading UTC stamp
 WATCH_MASK = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE
 
 
@@ -34,9 +35,10 @@ class FileCondition:
     """A file has a line matching `pattern` (no pattern: it exists and is not empty).  Only what was appended since
     the last look is read; a file that shrank or was replaced is read again from the start."""
 
-    def __init__(self, path: str, pattern: re.Pattern | None, only_new: bool = False):
+    def __init__(self, path: str, pattern: re.Pattern | None, only_new: bool = False, since: str | None = None):
         self.path = path
         self.pattern = pattern
+        self.since = since
         self.offset = 0
         self.identity: tuple[int, int] | None = None
         if only_new and pattern is not None:  # start after what the file holds now
@@ -51,6 +53,14 @@ class FileCondition:
 
     def directory(self) -> str:
         return os.path.dirname(os.path.abspath(self.path))
+
+    def wanted(self, line: str) -> bool:
+        """The line matches the pattern and, under `since`, starts with a timestamp strictly later than it."""
+        if self.since is not None:
+            stamp = TIMESTAMP.match(line)
+            if not stamp or stamp.group(0) <= self.since:
+                return False
+        return bool(self.pattern.search(line))
 
     def met(self) -> bool:
         try:
@@ -75,10 +85,10 @@ class FileCondition:
         self.partial = lines.pop()
         for line in lines:
             self.line_no += 1
-            if self.pattern.search(line):
+            if self.wanted(line):
                 self.found = f"{self.path}:{self.line_no}: {line[:300]}"
                 return True
-        if self.partial and self.pattern.search(self.partial):  # a last line with no newline yet
+        if self.partial and self.wanted(self.partial):  # a last line with no newline yet
             self.found = f"{self.path}:{self.line_no + 1}: {self.partial[:300]}"
             return True
         return False
@@ -203,7 +213,11 @@ def cmd_wait(args: argparse.Namespace) -> int:
             pattern = re.compile(args.k)
         except re.error:
             pattern = re.compile(re.escape(args.k))
-    conditions += [FileCondition(path, pattern, only_new=args.new) for path in args.files]
+    if args.since and not (args.k and args.files):
+        sys.exit("x wait: --since needs FILE and -k REGEX")
+    if args.since and not TIMESTAMP.fullmatch(args.since):
+        sys.exit("x wait: --since takes a UTC timestamp like 2026-11-16T06:18:05Z")
+    conditions += [FileCondition(path, pattern, only_new=args.new, since=args.since) for path in args.files]
     conditions += [PidCondition(pid) for pid in args.pid]
     if not conditions:
         sys.exit("usage: ./x wait FILE... [-k REGEX] | --pid PID... | --master-ci [SHA]   [-t SECONDS] [--all]")
@@ -237,6 +251,9 @@ def add_wait(sub) -> None:
                    help="wait for master-ci's verdict on SHA (default: origin/master); exit 0 GREEN, 1 RED")
     w.add_argument("--all", action="store_true", help="wait for every condition, not the first")
     w.add_argument("--new", action="store_true", help="with -k: only lines written from now on (an event log)")
+    w.add_argument("--since", metavar="TIMESTAMP",
+                   help="with -k: lines whose leading UTC timestamp (2026-11-16T06:18:05Z) is later than this, "
+                        "including lines already in the file; others are ignored.  Pass the last event's stamp: none is missed")
     w.add_argument("-t", type=int, default=DEFAULT_SECONDS, metavar="SECONDS",
                    help=f"give up after this long with exit 124 (default {DEFAULT_SECONDS}, at most {MAX_SECONDS})")
     w.set_defaults(run=cmd_wait)

@@ -168,8 +168,9 @@ checks, then the full gate, fix the errors with a fixer agent, then merge into m
   runs the failing stage's check, and pushes fast-forward only: `git push origin HEAD:integ`, never a force push.
   It may revert a lane's merge commit when a fix is out of reach, and says so in its report.  One push per fix: each
   new commit restarts the train.
-- **You watch one file:** `./x wait --new ~/.local/share/charmi-coord/queue/log -k 'LANDED|RED|CONFLICT'` in the
-  background, re-armed after each event; `./x queue list` shows the runner, the train, the pending lanes and the
+- **You watch one file:** `./x wait ~/.local/share/charmi-coord/queue/log -k 'LANDED|RED|CONFLICT' --since <timestamp of the
+  last event handled>` in the background, re-armed after each event with that event's timestamp (the line starts
+  with it, e.g. `2026-11-16T06:18:05Z`), so an event written while you were re-arming is never missed; `./x queue list` shows the runner, the train, the pending lanes and the
   last events.  Log each LANDED in `waves.txt` as before.
 - **Only the train pushes master.**  Do not merge, gate or push to master by hand, and do not land anything
   "ungated at the user's request" unless the user asks again for that case.

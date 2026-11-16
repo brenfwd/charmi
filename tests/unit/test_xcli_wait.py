@@ -65,6 +65,27 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(cond.found, f"{self.log}:4: VERIFY full=0 bootstrap=0 612 s")
         self.assertEqual(watcher.waits, 2)
 
+    def since(self, stamp):
+        return wait.FileCondition(self.log, re.compile("LANDED|CONFLICT"), since=stamp)
+
+    def test_since_matches_an_already_present_later_line(self):
+        self.append("2026-11-16T06:18:05Z LANDED a\n2026-11-16T06:18:11Z CONFLICT b x.py\n")
+        cond = self.since("2026-11-16T06:18:05Z")
+        self.assertTrue(cond.met())
+        self.assertEqual(cond.found, f"{self.log}:2: 2026-11-16T06:18:11Z CONFLICT b x.py")
+
+    def test_since_ignores_equal_earlier_and_unstamped_lines(self):
+        self.append("2026-11-16T06:18:05Z LANDED a\n2026-11-16T06:00:00Z LANDED old\nLANDED no stamp\n")
+        self.assertFalse(self.since("2026-11-16T06:18:05Z").met())
+
+    def test_since_matches_a_line_appended_later(self):
+        self.append("2026-11-16T06:18:05Z LANDED a\n")
+        cond = self.since("2026-11-16T06:18:05Z")
+        watcher = FakeWatcher([lambda: self.append("2026-11-16T06:18:11Z RED lint\n"),
+                               lambda: self.append("2026-11-16T06:19:00Z CONFLICT b\n")], self.clock)
+        self.assertEqual(wait.wait_for([cond], watcher, 3600, clock=self.clock), [cond])
+        self.assertIn("2026-11-16T06:19:00Z CONFLICT b", cond.found)
+
     def test_only_appended_text_is_read_and_a_split_line_is_joined(self):
         cond = wait.FileCondition(self.log, re.compile("exit=0"))
         self.append("a\nb\nex")
