@@ -1,0 +1,314 @@
+// sema.std_index: lazy index of std's public declarations for N001 import helps.
+
+import ast
+import ast.Ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import lexer
+import parser
+import project
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import sys
+
+/// One public declaration found in `std`.
+pub const StdDecl = struct {
+    pub name: Text,
+    pub module: Text,
+    pub depth: u8,
+    pub is_type: bool,
+    pub ambiguous: bool,
+}
+
+/// Index of `std`'s public type and function declarations, built on the first N001 miss.
+pub const StdIndex = linear struct {
+    pub built: bool,
+    pub mut entries: List(StdDecl),
+
+    pub fn init(alloc: Allocator) StdIndex {
+        StdIndex { built: false, entries: List(StdDecl).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let StdIndex { built: _, entries } = self
+        entries.deinit()
+    }
+
+    /// Returns the unique (or shallowest) `StdDecl` for `name`, if any.
+    pub fn lookup(self: &Self, ds: &Diagnostics, name: []u8) ?StdDecl {
+        for e in self.entries.as_slice() {
+            if ds.get_text(e.name) == name {
+                return Some(e)
+            }
+        }
+        None
+    }
+
+    /// Walks `std_dir` once and indexes every public declaration (excluding `std.sys.*`).
+    pub fn build(self: &mut Self, ds: &mut Diagnostics, std_dir: []u8) Abort!void {
+        if self.built { return Ok() }
+        self.built = true
+        if std_dir.len == 0 { return Ok() }
+
+        let alloc = self.entries.alloc
+        var dir_buf = List(u8).init(alloc)
+        defer dir_buf.deinit()
+        var dir_cuts = List(usize).init(alloc)
+        defer dir_cuts.deinit()
+        var pref_buf = List(u8).init(alloc)
+        defer pref_buf.deinit()
+        var pref_cuts = List(usize).init(alloc)
+        defer pref_cuts.deinit()
+        var depth_buf = List(u8).init(alloc)
+        defer depth_buf.deinit()
+
+        dir_buf.extend_from_slice(std_dir)?
+        dir_cuts.push(dir_buf.len())?
+        pref_buf.extend_from_slice("std")?
+        pref_cuts.push(pref_buf.len())?
+        depth_buf.push(1)?
+
+        var names_buf = List(u8).init(alloc)
+        defer names_buf.deinit()
+        var full = List(u8).init(alloc)
+        defer full.deinit()
+        var mpath = List(u8).init(alloc)
+        defer mpath.deinit()
+        var src_buf = List(u8).init(alloc)
+        defer src_buf.deinit()
+        var cur_dir_buf = List(u8).init(alloc)
+        defer cur_dir_buf.deinit()
+        var cur_pref_buf = List(u8).init(alloc)
+        defer cur_pref_buf.deinit()
+
+        var cur_dir_start: usize = 0
+        var cur_pref_start: usize = 0
+        var idx: usize = 0
+
+        while idx < dir_cuts.len() {
+            let dir_end = *(dir_cuts.as_slice().get(idx) ?? break)
+            let pref_end = *(pref_cuts.as_slice().get(idx) ?? break)
+            let depth = *(depth_buf.as_slice().get(idx) ?? break)
+            cur_dir_buf.clear()
+            cur_dir_buf.extend_from_slice(dir_buf.as_slice().slice(cur_dir_start, dir_end) ?? "")?
+            cur_pref_buf.clear()
+            cur_pref_buf.extend_from_slice(
+                pref_buf.as_slice().slice(cur_pref_start, pref_end) ?? "",
+            )?
+            cur_dir_start = dir_end
+            cur_pref_start = pref_end
+            idx = idx +% 1
+
+            let cur_dir = cur_dir_buf.as_slice()
+            let cur_pref = cur_pref_buf.as_slice()
+
+            names_buf.clear()
+            if sys.list_dir(cur_dir, &mut names_buf) != 0 { continue }
+
+            var off: usize = 0
+            while off < names_buf.len() {
+                var e = off
+                while e < names_buf.len() and names_buf.as_slice()[e] != 0 {
+                    e = e +% 1
+                }
+                let fname = names_buf.as_slice().slice(off, e) ?? ""
+                off = e +% 1
+                if fname.len == 0 or fname == "." or fname == ".." { continue }
+                if cur_pref == "std" and fname == "sys" { continue }
+
+                full.clear()
+                full.extend_from_slice(cur_dir)?
+                full.extend_from_slice("/")?
+                full.extend_from_slice(fname)?
+
+                if mem.ends_with(u8, fname, ".charmi") and not sys.is_dir(full.as_slice()) {
+                    let stem = fname.slice(0, fname.len -% 7) ?? ""
+                    if not project.is_identifier(stem) { continue }
+                    mpath.clear()
+                    mpath.extend_from_slice(cur_pref)?
+                    mpath.extend_from_slice(".")?
+                    mpath.extend_from_slice(stem)?
+                    index_file(
+                        self,
+                        ds,
+                        alloc,
+                        full.as_slice(),
+                        mpath.as_slice(),
+                        depth,
+                        &mut src_buf,
+                    )?
+                } else if project.is_identifier(fname) and sys.is_dir(full.as_slice()) {
+                    dir_buf.extend_from_slice(full.as_slice())?
+                    dir_cuts.push(dir_buf.len())?
+                    pref_buf.extend_from_slice(cur_pref)?
+                    pref_buf.extend_from_slice(".")?
+                    pref_buf.extend_from_slice(fname)?
+                    pref_cuts.push(pref_buf.len())?
+                    depth_buf.push(depth +% 1)?
+                }
+            }
+        }
+        Ok()
+    }
+}
+
+fn index_file(
+    idx: &mut StdIndex,
+    main_ds: &mut Diagnostics,
+    alloc: Allocator,
+    full_path: []u8,
+    mpath: []u8,
+    depth: u8,
+    src_buf: &mut List(u8),
+) Abort!void {
+    src_buf.clear()
+    match sys.read_regular(full_path, 4 * 1024 * 1024, src_buf) {
+        sys.ReadOutcome.Read => {},
+        _ => return Ok(),
+    }
+
+    var ds = Diagnostics.init(alloc)
+    defer ds.deinit()
+    var a = Ast.init(alloc)
+    defer a.deinit()
+    var tk = lexer.TokenArena.init(alloc)
+    defer tk.deinit()
+
+    let file = ds.add_file_bytes(full_path, src_buf.as_slice())?
+    let before = ds.error_count()
+    let toks = match lexer.lex(&mut ds, &mut tk, file) {
+        Ok(l) => l,
+        Err(_) => return Ok(),
+    }
+    let owned = mem.replace(&mut ds, Diagnostics.init(alloc))
+    let a0 = mem.replace(&mut a, Ast.init(alloc))
+    let t0 = mem.replace(&mut tk, lexer.TokenArena.init(alloc))
+    var p = parser.init(a0, owned, t0, file, toks, parser.MAX_NESTING)?
+    let r = parser.parse(&mut p, before)
+    let parser.Parts { ast: a2, ds: d2, tk: t2 } = p.done()
+    mem.replace(&mut ds, d2).deinit()
+    mem.replace(&mut a, a2).deinit()
+    mem.replace(&mut tk, t2).deinit()
+
+    let mod_id = match r {
+        Ok(m) => m,
+        Err(_) => return Ok(),
+    }
+    let mn = match a.get(mod_id) {
+        Some(n) => n,
+        None => return Ok(),
+    }
+    let items = match &mn.kind {
+        Kind.Module(md) => md.items,
+        _ => return Ok(),
+    }
+    for it in a.list(items) {
+        let nd = match a.get(it) {
+            Some(n) => n,
+            None => continue,
+        }
+        match &nd.kind {
+            Kind.FnDecl(f) => {
+                if f.head.is_pub {
+                    record_decl(idx, main_ds, a.name(f.name), mpath, depth, false)?
+                }
+            },
+            Kind.ConstDecl(c) => {
+                if c.head.is_pub {
+                    let is_ty = is_type_const(&a, c)
+                    record_decl(idx, main_ds, a.name(c.name), mpath, depth, is_ty)?
+                }
+            },
+            Kind.ExternBlock(eb) => {
+                if eb.head.is_pub {
+                    for fid in a.list(eb.fns) {
+                        let fnd = match a.get(fid) {
+                            Some(n) => n,
+                            None => continue,
+                        }
+                        if &fnd.kind is Kind.FnDecl(f) and f.head.is_pub {
+                            record_decl(idx, main_ds, a.name(f.name), mpath, depth, false)?
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+fn is_type_const(a: &Ast, c: &ast.ConstDecl) bool {
+    if c.ty is Some(tid) {
+        if a.get(tid) is Some(tn) and &tn.kind is Kind.Name(n) and a.name(n.ident) == "type" {
+            return true
+        }
+    }
+    if c.value is Some(vid) {
+        if a.get(vid) is Some(vn) {
+            match &vn.kind {
+                Kind.StructType(_) => return true,
+                Kind.EnumType(_) => return true,
+                Kind.UnionType(_) => return true,
+                Kind.InterfaceType(_) => return true,
+                Kind.DistinctType(_) => return true,
+                Kind.DynType(_) => return true,
+                Kind.PtrType(_) => return true,
+                Kind.ArrayType(_) => return true,
+                Kind.SliceType(_) => return true,
+                Kind.OptionalType(_) => return true,
+                Kind.UnitType(_) => return true,
+                Kind.ErrorUnionType(_) => return true,
+                Kind.FnTypeExpr(_) => return true,
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+fn record_decl(
+    idx: &mut StdIndex,
+    ds: &mut Diagnostics,
+    name: []u8,
+    mpath: []u8,
+    depth: u8,
+    is_type: bool,
+) Abort!void {
+    var i: usize = 0
+    while i < idx.entries.len() {
+        let cur = idx.entries.as_slice()[i]
+        if ds.get_text(cur.name) == name {
+            if depth < cur.depth {
+                let m_txt = ds.text(mpath)?
+                let mut_slice = idx.entries.as_mut_slice()
+                mut_slice[i] = StdDecl {
+                    name: cur.name,
+                    module: m_txt,
+                    depth: depth,
+                    is_type: is_type,
+                    ambiguous: false,
+                }
+            } else if depth == cur.depth and ds.get_text(cur.module) != mpath {
+                let mut_slice = idx.entries.as_mut_slice()
+                mut_slice[i].ambiguous = true
+            }
+            return Ok()
+        }
+        i = i +% 1
+    }
+    let n_txt = ds.text(name)?
+    let m_txt = ds.text(mpath)?
+    idx.entries.push(StdDecl {
+        name: n_txt,
+        module: m_txt,
+        depth: depth,
+        is_type: is_type,
+        ambiguous: false,
+    })?
+    Ok()
+}
