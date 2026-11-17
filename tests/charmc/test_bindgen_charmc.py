@@ -396,7 +396,7 @@ class RobustnessTests(Tmp):
         broke them (tests/charmc/goldens/bindgen/wide.h, golden made by
         charmi0 bindgen)."""
         h = os.path.join(CHARMC_GOLDENS, "wide.h")
-        text, err = gen(h, ["--target", "x86_64-linux-gnu"])
+        text, err = gen(h, ["--target", "x86_64-linux"])
         self.assertIsNotNone(text, err)
         path = os.path.join(CHARMC_GOLDENS, "wide.x86_64.charmi")
         if UPDATE:

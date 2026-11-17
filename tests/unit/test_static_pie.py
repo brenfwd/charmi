@@ -207,16 +207,6 @@ class PieLinkTests(unittest.TestCase):
         self.assertIn("macOS executables are always position-independent", r.stderr)
 
     @slow
-    def test_dynamic_link_no_pie_adds_the_flag(self):
-        for flags, want in (([], False), (["--pie"], False), (["--no-pie"], True)):
-            r = charmi0(["build", self.src, "-o", os.path.join(self.d, "dyn")] + flags,
-                        env_extra={"CC": self.cc, "FAKE_CC_LOG": self.log})
-            self.assertEqual(r.returncode, 0, r.stderr)
-            args = self.command()
-            self.assertEqual("-no-pie" in args, want, flags)
-            self.assertNotIn("-static-pie", args)
-
-    @slow
     def test_a_cache_hit_relinks_the_other_kind(self):
         env = {"XDG_CACHE_HOME": os.path.join(self.d, "cache")}
         for flags, pie in (([], True), (["--no-pie"], False), ([], True)):

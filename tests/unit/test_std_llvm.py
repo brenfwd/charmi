@@ -175,10 +175,9 @@ class StaticTests(unittest.TestCase):
             self.assertNotRegex(text, r"\bfn " + name + r"\(", name)
 
     def test_link_without_llvm_words_names_llvm_config(self) -> None:
-        # A std.llvm program linked without LLVM's libraries: D002 says how to link them (D-473; was ld's raw
-        # undefined references only, tests/backlog/8a_llvm_link_hint).
-        if shutil.which("cc") is None:
-            self.skipTest("no cc")
+        # A std.llvm program linked without LLVM's libraries: D012 (static builds check every symbol before the
+        # link) says how to link them (D-473; was ld's raw undefined references only,
+        # tests/backlog/8a_llvm_link_hint).
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "p.charmi")
             with open(src, "w", encoding="utf-8") as fh:
@@ -186,7 +185,7 @@ class StaticTests(unittest.TestCase):
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
             p = charmi0(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(p.returncode, 1, p.stderr)
-            self.assertIn("error[D002]: linking failed", p.stderr)
+            self.assertIn("error[D012]: `LLVMInitializeX86TargetInfo` is not available in static builds", p.stderr)
             self.assertIn("tools/llvm_config.py --link static", p.stderr)
 
     def test_skip_message_without_llvm(self) -> None:
