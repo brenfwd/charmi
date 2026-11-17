@@ -60,6 +60,16 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("/cxx/lib/libc++.a", words)
         self.assertIn("/libc/lib/libc.a", words)
 
+    def test_a_tree_missing_a_directory_is_fetched_again(self) -> None:
+        # the marker alone once hid that libunwind (lld MachO's headers) was never fetched
+        with tempfile.TemporaryDirectory() as out:
+            root = os.path.join(out, llvm_libc_build.SRC_PREFIX.rstrip("/"))
+            os.makedirs(os.path.join(root, "llvm"))
+            with open(os.path.join(out, ".fetched-" + llvm_libc_build.LLVM_COMMIT[:12]), "w") as f:
+                f.write(llvm_libc_build.LLVM_COMMIT + "\n")
+            self.assertTrue(llvm_libc_build.has_tree(out, ("llvm",)))
+            self.assertFalse(llvm_libc_build.has_tree(out, ("llvm", "libunwind")))
+
     def test_system_libs_resolve_to_llvm_libc_not_the_host(self) -> None:
         # -lm once found the host's libm-2.43.a (glibc: undefined _dl_x86_cpu_features)
         words = llvm_static_build.link_flags("/libc", "/lld", "/stubs").split()

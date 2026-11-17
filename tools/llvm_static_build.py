@@ -44,7 +44,8 @@ import staticlink  # noqa: E402
 
 PREFIX = "llvm-static-"
 LIBCXX_PROFILE = "llvm"
-SRC_DIRS = ("llvm", "clang", "lld", "cmake", "third-party", "libc")  # libc: LLVM Support shares its utilities
+SRC_DIRS = ("llvm", "clang", "lld", "cmake", "third-party", "libc", "libunwind")
+# libc: LLVM Support shares its utilities; libunwind: lld MachO includes <mach-o/compact_unwind_encoding.h> from it.
 SRC_FILES = ("llvm/CMakeLists.txt", "clang/CMakeLists.txt", "lld/CMakeLists.txt", "LICENSE.TXT")
 # The back ends charmc's std.llvm uses (tools/llvm_config.py COMPONENTS).
 TARGETS = "X86;AArch64;WebAssembly"
@@ -71,6 +72,7 @@ OPTIONS = (
     ("LLVM_ENABLE_BINDINGS", "OFF"),
     ("LLVM_ENABLE_OCAMLDOC", "OFF"),
     ("LLVM_BUILD_TOOLS", "OFF"),
+    ("LLVM_TOOL_LLVM_EXEGESIS_BUILD", "OFF"),  # its library is built even with the tools off; needs <signal.h> SIGKILL
     ("LLVM_BUILD_UTILS", "OFF"),
     ("LLVM_INCLUDE_TESTS", "OFF"),
     ("LLVM_INCLUDE_EXAMPLES", "OFF"),

@@ -251,13 +251,20 @@ def fetch_tree(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) -> str:
     ``LLVM_COMMIT``, fetched once with git (blobless, sparse, depth 1) and checked to hold ``files``.
     tools/awslc_build.py fetches libc++'s headers with it."""
     root = os.path.join(out, SRC_PREFIX.rstrip("/"))
-    marker = os.path.join(out, ".fetched-" + LLVM_COMMIT[:12])
-    if os.path.isfile(marker):
+    if has_tree(out, dirs):
         return root
     with cache_entry.exclusive(out):
-        if not os.path.isfile(marker):
+        if not has_tree(out, dirs):
             fetch_into_stage(out, dirs, files)
     return root
+
+
+def has_tree(out: str, dirs: tuple[str, ...]) -> bool:
+    """Whether ``out`` holds a finished fetch of ``LLVM_COMMIT`` with every one of ``dirs`` (a caller that adds a
+    directory refetches the tree)."""
+    root = os.path.join(out, SRC_PREFIX.rstrip("/"))
+    return (os.path.isfile(os.path.join(out, ".fetched-" + LLVM_COMMIT[:12]))
+            and all(os.path.isdir(os.path.join(root, d)) for d in dirs))
 
 
 def fetch_into_stage(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) -> None:
