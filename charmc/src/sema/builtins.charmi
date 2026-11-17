@@ -35,6 +35,7 @@ import sema.templates
 import sema.type_eval
 import std.collections.List
 import std.mem
+import std.str.num
 import types
 
 fn take(ck: &mut Checker) Text { vectors.buf_take_from(ck, 0) }
@@ -444,8 +445,142 @@ const BUILTIN_EMBED_DIR: u32 = 13
 const BUILTIN_COMPILE_WARNING: u32 = 14
 /// D-2620
 const BUILTIN_CALLER_SPAN: u32 = 15
+/// decision fn-type-reflection
+const BUILTIN_CALL: u32 = 16
 /// Not a builtin.
-const NOT_A_BUILTIN: u32 = 16
+const NOT_A_BUILTIN: u32 = 17
+
+const CALL_HELP: []u8 =
+    "write `@call(f, (a, b))`, or `@call(x, \"name\", (a, b))` for the method call `x.name(a, b)`: the tuple holds one value per parameter, `(a,)` for one and `{}` for none (decision fn-type-reflection)"
+
+/// `@call(f, args)`: `f` called with the elements of the tuple `args` as its
+/// arguments; `@call(x, name, args)`: the method call `x.name(..)` with them,
+/// `name` a comptime `[]u8` (decision fn-type-reflection).  It is checked as
+/// the block `{ let (@call.0, .., @call.N) = args; f(@call.0, .., @call.N) }`:
+/// `args` is evaluated once, before `f` (or `x`), its elements are moved into
+/// the call, and each is checked against its parameter as in a call written
+/// by hand.  The binding names cannot be written in source, so they never
+/// capture a name in `f`.
+fn check_call_builtin(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = expr.node_span(ck, e)
+    if (b.args.len != 2 and b.args.len != 3) or b.kwargs.len != 0 {
+        let m = casts.txt(
+            ck,
+            "`@call` takes a function and a tuple of its arguments, or a receiver, a method name and the tuple",
+        )?
+        let l = builtin_args_label(ck, b)?
+        let hp = casts.txt(ck, CALL_HELP)?
+        control.error(ck, "T002", m, sp, l, hp)?
+        return expr.err_expr(ck, sp)
+    }
+    let a0 = *ck.ast.list(b.args).get(0)?
+    var callee = a0
+    if b.args.len == 3 {
+        // `@call(x, name, args)`: the callee is the method path `x.name`, as `@field` builds it.
+        let a1 = *ck.ast.list(b.args).get(1)?
+        var data = List(u8).init(ck.alloc)
+        defer data.deinit()
+        if not comptime_bytes(ck, bc, a1.i, "evaluating this method name", &mut data)? {
+            return expr.err_expr(ck, sp)
+        }
+        let nm = ck.ast.intern(data.as_slice())?
+        let f = ast.Field {
+            base: a0,
+            name: nm,
+            name_span: expr.node_span(ck, a1),
+            line_start: false
+        }
+        callee = ck.ast.add(sp, Kind.Field(f))?
+    }
+    let args = *ck.ast.list(b.args).get((b.args.len -% 1) as usize)?
+    let asp = expr.node_span(ck, args)
+    let at = unevaluated_type(ck, bc, args)?
+    if is_err(at) { return expr.err_expr(ck, sp) }
+    let arity = match ck.ts.kind(at) {
+        types.Ty.Tuple(el) => el.len,
+        _ => {
+            if at == types.VOID {
+                0
+            }                          // `{}`: no arguments
+            else {
+                state.say(ck, "`@call` takes the arguments as a tuple, but this is `")?
+                state.say_ty(ck, at)?
+                state.say(ck, "`")?
+                let m = take(ck)
+                let l = casts.txt(ck, "not a tuple")?
+                let hp = casts.txt(ck, CALL_HELP)?
+                control.error(ck, "T001", m, asp, l, hp)?
+                return expr.err_expr(ck, sp)
+            }
+        },
+    }
+    var binds = List(ast.NodeId).init(ck.alloc)
+    defer binds.deinit()
+    var names = List(ast.NodeId).init(ck.alloc)
+    defer names.deinit()
+    var text = List(u8).init(ck.alloc)
+    defer text.deinit()
+    var k: u32 = 0
+    while k < arity {
+        text.clear()
+        text.extend_from_slice("@call.")?
+        var digits: [20]u8 = [0u8] ** 20
+        text.extend_from_slice(num.fmt_u64(&mut digits, k as u64))?
+        let sym = ck.ast.intern(text.as_slice())?
+        binds.push(
+            ck.ast.add(asp, Kind.BindPat(ast.BindPat { name: sym, hygiene: 0, mutable: false }))?,
+        )?
+        names.push(ck.ast.add(asp, Kind.Name(ast.Name { ident: sym, hygiene: 0 }))?)?
+        k = k +% 1
+    }
+    let pattern = if arity == 0 {
+        ck.ast.add(asp, Kind.WildPat)?
+    } else {
+        let elems = ast_list(ck, binds.as_slice())?
+        ck.ast.add(asp, Kind.TuplePat(ast.TuplePat { elems: elems }))?
+    }
+    let bind = ck.ast.add(asp, Kind.Let(ast.Let {
+        pattern: pattern,
+        ty: None,
+        value: args,
+        else_: None,
+        else_bind: None,
+        lowered: None,
+    }))?
+    let call_args = ast_list(ck, names.as_slice())?
+    let call = ck.ast.add(sp, Kind.Call(ast.Call {
+        callee: callee,
+        args: call_args,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))?
+    let stmts = ast_list(ck, &[bind])?
+    let block = ck.ast.add(sp, Kind.Block(ast.Block {
+        stmts: stmts,
+        tail: Some(call),
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))?
+    expr.check_expr(ck, bc, block, None)
+}
+
+/// An AST list of `ids`, for a synthesized node.
+fn ast_list(ck: &mut Checker, ids: []ast.NodeId) Abort!ast.Range {
+    let mark = ck.ast.begin()
+    for id in ids { ck.ast.push_id(id)? }
+    ck.ast.finish(mark)
+}
 
 /// Which builtin `name` is: an index of `type_eval.KNOWN_BUILTINS`, or
 /// NOT_A_BUILTIN.
@@ -483,6 +618,7 @@ pub fn check_builtin_call(
     if i == BUILTIN_EMBED_DIR { return embed_dir_check.check_embed_dir(ck, bc, e) }  // phase 9a (D-1900)
     if i == BUILTIN_COMPILE_WARNING { return check_compile_warning(ck, bc, e, b) }
     if i == BUILTIN_CALLER_SPAN { return check_caller_span(ck, bc, e, b) }
+    if i == BUILTIN_CALL { return check_call_builtin(ck, bc, e, b) }
     state.say(ck, "cannot find the builtin `@")?
     state.say_sym(ck, b.name)?
     state.say(ck, "`")?
