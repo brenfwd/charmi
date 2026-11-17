@@ -38,7 +38,7 @@ MODES = {
     "tokens": ["check", "--emit-tokens"],
     "ast": ["check", "--emit-ast"],
     "modules": ["check", "--dump-modules"],
-    "cir": ["check", "--dump-cir=lowered", "--target", "x86_64-unknown-linux-gnu"],
+    "cir": ["check", "--dump-cir=lowered", "--target", "x86_64-unknown-linux-llvm"],
 }
 TIMEOUT = 300 * max(1.0, run_tests.TIMEOUT_SCALE)
 

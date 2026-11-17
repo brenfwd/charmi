@@ -440,7 +440,7 @@ class InvalidationTests(unittest.TestCase):
         lab = Lab(self)
         lab.build()
         fake = lab.path("fake-cc.sh")
-        lab.write({"fake-cc.sh": '#!/bin/sh\nexec cc "$@"\n'})
+        lab.write({"fake-cc.sh": '#!/bin/sh\nexec clang "$@"\n'})  # a static build links with clang
         os.chmod(fake, 0o755)
         r = lab.build(env={"CC": fake})
         self.assertEqual(hits(r), (0, 1))

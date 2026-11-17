@@ -157,7 +157,7 @@ class SwitchTests(unittest.TestCase):
             src = os.path.join(d, "sw.charmi")
             with open(src, "w") as f:
                 f.write(SWITCHING)
-            for triple, size, section in (("aarch64-unknown-linux-gnu", 140, '".text"'),
+            for triple, size, section in (("aarch64-unknown-linux-llvm", 140, '".text"'),
                                           ("aarch64-apple-darwin", 140, '"__TEXT,__text,regular,pure_instructions"')):
                 with self.subTest(triple=triple):
                     ll = os.path.join(d, triple + ".ll")
@@ -169,7 +169,8 @@ class SwitchTests(unittest.TestCase):
                     self.assertRegex(ir, r'@"charmi:fiber_switch" = internal constant \[' + str(size)
                                      + r' x i8\] .*section ' + re.escape(section))
 
-    def test_bound_at_load(self):
+    def test_nothing_is_bound_lazily(self):
+        # a Linux executable is a static-PIE: no shared library, so no lazy binding and no PLT relocations
         readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
         if readelf is None:
             self.skipTest("no readelf")
@@ -181,7 +182,8 @@ class SwitchTests(unittest.TestCase):
             r = charmi0(["build", src, "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             dyn = subprocess.run([readelf, "-d", exe], capture_output=True, text=True).stdout
-            self.assertTrue("BIND_NOW" in dyn or re.search(r"FLAGS_1.*NOW", dyn), dyn)
+            self.assertNotIn("(NEEDED)", dyn)
+            self.assertNotIn("(JMPREL)", dyn)
 
 
 class StackTests(unittest.TestCase):
