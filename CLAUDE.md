@@ -56,6 +56,10 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 
 ## Rules for every agent
 
+- **Fully static, always.**  Every binary Charmi builds or ships (charmc included) links statically against
+  LLVM-libc, on every target, as Go does; macOS links only libSystem.  No dynamic linking: no `-l` of a system
+  shared library, no glibc, no `.so`.
+
 - **Be very terse** in every reply and report, unless the user asks for an explanation.  Think tersely too:
   reach conclusions fast, no run-on reasoning.
 
