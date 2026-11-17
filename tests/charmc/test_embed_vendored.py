@@ -39,7 +39,7 @@ def _available() -> bool:
 
 def _build(src: str, out: str, cache: str, pack: str, target: str) -> subprocess.CompletedProcess:
     env = dict(os.environ, CHARMI_LLVM_LIBC_CACHE=cache, CHARMI_VENDORED_PACK=pack)
-    for v in ("CHARMI_LLVM_LIBC", "CHARMI_HOST_GLIBC_LINK"):
+    for v in ("CHARMI_LLVM_LIBC",):
         env.pop(v, None)
     return subprocess.run(_compiler.command() + ["build", src, "--target", target, "-o", out], env=env,
                           capture_output=True, text=True, timeout=TIMEOUT, check=False)
