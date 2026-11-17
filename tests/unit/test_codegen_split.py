@@ -9,7 +9,6 @@ import hashlib
 import importlib.util
 import os
 import platform
-import re
 import subprocess
 import types
 import unittest
@@ -206,19 +205,18 @@ class PipelineHalvesTests(unittest.TestCase):
     bump regenerates them with tools/gen_split_pipeline.py."""
 
     def test_the_pinned_version_is_the_llvm_pin(self) -> None:
-        # A bump of tools/llvm_config.py's PIN fails here, with or without LLVM installed, until
-        # tools/gen_split_pipeline.py has run: -O2 would otherwise fall back to whole-module passes.
-        with open(os.path.join(ROOT, "tools", "llvm_config.py"), encoding="utf-8") as f:
-            m = re.search(r"^PIN = \((\d+), (\d+)\)$", f.read(), re.M)
-        assert m, "tools/llvm_config.py's PIN"
-        self.assertEqual(gen.pinned_version(passes_text()), (int(m.group(1)), int(m.group(2))),
+        # A bump of the LLVM charmc links (tools/llvm_libc_build.py's LLVM main pin: the static entry over
+        # LLVM-libc) fails here, with or without LLVM installed, until tools/gen_split_pipeline.py has run: -O2
+        # would otherwise fall back to whole-module passes.
+        major, minor = load_tool("llvm_libc_build").LLVM_VERSION.split(".")[:2]
+        self.assertEqual(gen.pinned_version(passes_text()), (int(major), int(minor)),
                          "run `uv run tools/gen_split_pipeline.py` after an LLVM pin bump")
 
     def test_the_halves_are_default_o2(self) -> None:
         try:
             opt = gen.opt_path()
-        except (OSError, subprocess.SubprocessError):
-            self.skipTest("no LLVM")
+        except (OSError, subprocess.SubprocessError, SystemExit):
+            self.skipTest("no LLVM `opt` (the static entry builds none; CHARMI_OPT names one)")
         version = gen.opt_version(opt)
         text = passes_text()
         self.assertEqual(gen.pinned_version(text), version,

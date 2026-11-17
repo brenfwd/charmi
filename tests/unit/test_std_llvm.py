@@ -172,7 +172,8 @@ class StaticTests(unittest.TestCase):
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
             p = charmi0(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(p.returncode, 1, p.stderr)
-            self.assertIn("error[D002]: linking failed", p.stderr)
+            # a static link refuses the undefined symbols before linking (D012); a host link fails (D002)
+            self.assertRegex(p.stderr, r"error\[D012\]: `LLVM\w+` is not available|error\[D002\]: linking failed")
             self.assertIn("tools/llvm_config.py --link static", p.stderr)
 
     def test_skip_message_without_llvm(self) -> None:
