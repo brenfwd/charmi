@@ -80,6 +80,7 @@ def file_hash(path: str) -> str:
 
 def recipe_hash(target: str, libc_recipe: str, clang_version: str) -> str:
     text = SQLITE_VERSION + "\n" + _PIN["sha256"] + "\n" + target + "\n" + "\n".join(C_FLAGS) + "\n"
+    text += " ".join(ob.size_flags(target != HOST or ob.host_is_elf())) + "\n"
     text += file_hash(SHIM) + "\n" + clang_version + "\nlibc " + libc_recipe + "\n"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
@@ -90,9 +91,9 @@ def entry_name(target: str, rhash: str) -> str:
 
 def compile_flags(target: str, libc_dir: str, resource_dir: str) -> list[str]:
     if target == HOST:
-        return list(C_FLAGS)
+        return list(C_FLAGS) + list(ob.size_flags(ob.host_is_elf()))
     return (["--target=" + ob.TRIPLE[target], "-nostdinc", "-isystem" + os.path.join(resource_dir, "include"),
-             "-isystem" + os.path.join(libc_dir, "include")] + list(C_FLAGS))
+             "-isystem" + os.path.join(libc_dir, "include")] + list(C_FLAGS) + list(ob.size_flags()))
 
 
 def recipe_of(target: str, libc_dir: str) -> tuple[str, str, str]:

@@ -288,7 +288,11 @@ def linker_args(args: list[str]) -> list[str]:
     return out
 
 
-LLD_PIE_FLAGS = ["-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "pack-relative-relocs", "-e", RSTART_SYMBOL]
+# Every static link drops the sections nothing reaches (the vendored archives and charmc's objects have one per
+# function and variable): the output's size.
+GC_SECTIONS = "--gc-sections"
+LLD_PIE_FLAGS = ["-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "pack-relative-relocs", "-e", RSTART_SYMBOL,
+                 GC_SECTIONS]
 
 
 def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, obj_path: str, output: str,
@@ -300,13 +304,13 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     static-PIE (phase 7f, D-503):
 
         CC [--target=T] -static-pie -nostdlib -nostartfiles -Wl,-e,__charmi_rstart
-           -o OUT STUB.o crt1.o crti.o OBJ LINK_ARGS ...
+           -Wl,--gc-sections -o OUT STUB.o crt1.o crti.o OBJ LINK_ARGS ...
 
     (``zig cc`` gets ``-static -pie``: it reads ``-static-pie`` as a static
     non-PIE link and then lacks ``_DYNAMIC``, measured); without, 7d's
     non-PIE ``ET_EXEC``:
 
-        CC [--target=T] -static -nostdlib -nostartfiles
+        CC [--target=T] -static -nostdlib -nostartfiles -Wl,--gc-sections
            -o OUT crt1.o crti.o OBJ LINK_ARGS [-LENTRY/lib] -LDIR/lib -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o
 
     ``-lcrypto`` (an `@link("crypto")`, which ``std.awslc`` carries) comes with ``-LENTRY/lib`` of the
@@ -326,11 +330,11 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     if lld:
         cmd += LLD_PIE_FLAGS + ["-o", output, stub_path]
     elif stub_path == "":
-        cmd += ["-static", "-nostdlib", "-nostartfiles", "-o", output]
+        cmd += ["-static", "-nostdlib", "-nostartfiles", "-Wl," + GC_SECTIONS, "-o", output]
     else:
         pie = ["-static-pie"] if uses_triple_flag(cc) else ["-static", "-pie"]
         cmd += pie + ["-nostdlib", "-nostartfiles", "-Wl,-e," + RSTART_SYMBOL,
-                      "-Wl,-z,pack-relative-relocs", "-o", output, stub_path]
+                      "-Wl,-z,pack-relative-relocs", "-Wl," + GC_SECTIONS, "-o", output, stub_path]
     cmd.append(os.path.join(lib, "crt1.o"))
     cmd.append(os.path.join(lib, "crti.o"))
     cmd.append(obj_path)

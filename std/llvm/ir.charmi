@@ -1138,6 +1138,22 @@ pub const Globals = struct {
 }
 
 /// A function or global variable of a module: a free view of it.
+/// Whether the constant `v` has a part of pointer type (an address, a null pointer too).
+unsafe fn holds_address(v: *mut c.LLVMOpaqueValue) bool {
+    if c.LLVMTypeOf(v) is .Some(t) {
+        if c.LLVMGetTypeKind(t) == c.LLVMPointerTypeKind { return true }
+    }
+    let n = c.LLVMGetNumOperands(v)
+    var i: i32 = 0
+    while i < n {
+        if c.LLVMGetOperand(v, i as u32) is .Some(o) {
+            if holds_address(o) { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
 pub const Global = struct {
     m: &Module,
     h: usize,
@@ -1184,6 +1200,49 @@ pub const Global = struct {
     pub fn is_declaration(self: Self) bool {
         // SAFETY: the global is live.
         unsafe { c.LLVMIsDeclaration(value_at(self.h)) != 0 }
+    }
+
+    /// Whether it has an explicit section (`section "..."`).
+    pub fn has_section(self: Self) bool {
+        // SAFETY: the global is live; LLVM's section name is NUL-terminated (empty for none).
+        unsafe {
+            match c.LLVMGetSection(value_at(self.h)) {
+                .Some(p) => *@bit_cast(*u8, p) != 0,
+                .None => false,
+            }
+        }
+    }
+
+    /// Places it in the section `name`.
+    pub fn set_section(self: Self, name: []u8) AllocError!void {
+        let s = c_string(self.m.ctx.alloc, name)?
+        // SAFETY: the global is live; LLVM copies the NUL-terminated name.
+        unsafe { c.LLVMSetSection(value_at(self.h), c_ptr(&s)) }
+        s.deinit()
+        Ok()
+    }
+
+    /// The prefix of the ELF section clang's `-ffunction-sections -fdata-sections` give a
+    /// definition of it (the name follows): `.text.` a function; `.tbss.` / `.tdata.` a
+    /// thread-local; `.bss.` / `.data.` other mutable data (zero or not); `.data.rel.ro.` a
+    /// constant holding an address (a position-independent image relocates it), else `.rodata.`.
+    pub fn elf_section_prefix(self: Self) []u8 {
+        if self.function { return ".text." }
+        let v = value_at(self.h)
+        // SAFETY: the global is a live variable; its initializer is read, not changed.
+        unsafe {
+            let init = c.LLVMGetInitializer(v)
+            let zero = match init {
+                .Some(i) => c.LLVMIsNull(i) != 0,
+                .None => true,
+            }
+            if c.LLVMIsThreadLocal(v) != 0 { return if zero { ".tbss." } else { ".tdata." } }
+            if c.LLVMIsGlobalConstant(v) == 0 { return if zero { ".bss." } else { ".data." } }
+            if init is .Some(i) {
+                if holds_address(i) { return ".data.rel.ro." }
+            }
+        }
+        ".rodata."
     }
 
     /// Whether it is a constant variable whose address is not significant anywhere

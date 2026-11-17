@@ -530,6 +530,8 @@ pub fn emit_parsed(
         },
     }
     msg.deinit()
+    let tt = if inp.triple.len > 0 { inp.triple } else { targets.host_triple_guess() }
+    if targets.os_of_triple(tt) == targets.LINUX { unique_sections(alloc, m)? }
     let per_partition = match halves {
         Some(h) => h.per_partition,
         None => "",
@@ -632,6 +634,30 @@ fn emit_partitions(
     for done in boxes.as_slice() { merged.take_boxed(done, out) }
     boxes.deinit()
     Ok(Some(merged.result()?))
+}
+
+/// ELF: each defined function and variable in a section of its own, as clang's `-ffunction-sections
+/// -fdata-sections` place them (`ir.Global.elf_section_prefix`), so the link's `--gc-sections` drops what
+/// the program never reaches.  An explicit section, an unnamed global and LLVM's own (`llvm.*`) keep theirs.
+fn unique_sections(alloc: Allocator, m: &ir.Module) Abort!void {
+    var name = List(u8).init(alloc)
+    defer name.deinit()
+    var fns = m.functions()
+    while fns.next() is Some(f) { unique_section(f, &mut name)? }
+    var vars = m.variables()
+    while vars.next() is Some(v) { unique_section(v, &mut name)? }
+    Ok()
+}
+
+fn unique_section(g: ir.Global, name: &mut List(u8)) Abort!void {
+    let n = g.name()
+    if g.is_declaration() or g.has_section() or n.len == 0 or mem.starts_with(n, "llvm.") {
+        return Ok()
+    }
+    name.clear()
+    put(name, g.elf_section_prefix())?
+    put(name, n)?
+    oom(g.set_section(name.as_slice()))
 }
 
 /// `RunAll`'s work: the job boxed at `addr` run, its result boxed (`box_done`).
@@ -1184,4 +1210,43 @@ test "backend: pointer_bits" {
     testing.expect(pointer_bits("e-m:e-p270:32:32-p271:32:32-i64:64-n8:16:32:64-S128") == 64)?
     testing.expect(pointer_bits("e-p:32:32-i64:64") == 32)?
     testing.expect(pointer_bits("E-p0:16:16") == 16)?
+}
+
+test "backend: unique_sections gives each definition clang's -ffunction-sections -fdata-sections section" {
+    let alloc = heap.page()
+    let text =
+        "@counter = global i64 1\n@zero = global i64 0\n@table = constant [2 x i32] [i32 1, i32 2]\n@ptrs = constant [1 x ptr] [ptr @zero]\n@tls = thread_local global i32 0\n@kept = global i32 3, section \"own\"\ndeclare void @ext()\ndefine void @f() {\n  ret void\n}\n"
+    init_llvm(false)
+    let Ok(ctx) = ir.Context.init(alloc) else { return testing.expect(false) }
+    let Ok(buf) = ir.MemoryBuffer.copy(text) else {
+        ctx.deinit()
+        return testing.expect(false)
+    }
+    var printed = List(u8).init(alloc)
+    defer printed.deinit()
+    var placed = false
+    if ir.parse_ir(&ctx, buf) is Ok(m) {
+        var mm = m
+        placed = unique_sections(alloc, &mm) is Ok(_)
+        if mm.print() is Ok(s) {
+            let _ = printed.extend_from_slice(s.as_bytes())
+            s.deinit()
+        }
+        mm.deinit()
+    }
+    ctx.deinit()
+    testing.expect(placed)?
+    let p = printed.as_slice()
+    for want in [
+        "@counter = global i64 1, section \".data.counter\"",
+        "@zero = global i64 0, section \".bss.zero\"",
+        "section \".rodata.table\"",
+        "section \".data.rel.ro.ptrs\"",
+        "section \".tbss.tls\"",
+        "section \"own\"",
+        "define void @f() section \".text.f\"",
+        "declare void @ext()\n",
+    ] {
+        testing.expect(mem.index_of_slice(u8, p, want).is_some())?
+    }
 }

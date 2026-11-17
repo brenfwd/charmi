@@ -162,6 +162,7 @@ def recipe_text(arch: str, libc_recipe: str, clang_version: str) -> str:
     text = AWSLC_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + " " + triple + "\n"
     text += "\n".join(k + "=" + v for k, v in OPTIONS) + "\n"
     text += "SOURCE_DATE_EPOCH=" + SOURCE_DATE_EPOCH + "\n" + clang_version + "\nlibc " + libc_recipe + "\n"
+    text += "size " + size_flags(arch) + "\n"
     text += "libc++ headers " + llvm_libc_build.LLVM_COMMIT + " " + CXX_ONLY_FLAGS + "\n"
     text += "\n".join(k + "=" + v for k, v in LIBCXX_OPTIONS) + "\n"
     return text
@@ -187,10 +188,16 @@ def fetch_libcxx_source() -> str:
     return llvm_libc_build.fetch_tree(out, LIBCXX_SRC_DIRS, LIBCXX_SRC_FILES)
 
 
+def size_flags(arch: str) -> str:
+    """cbuild's size flags of ``arch``'s archives (fat LTO objects only where they are ELF)."""
+    elf = arch not in (HOST, WASM32) or (arch == HOST and ob.host_is_elf())
+    return " ".join(ob.size_flags(elf))
+
+
 def c_flags(arch: str, libc_dir: str, resource_dir: str) -> str:
-    """The C flags: the target, clang's own headers, then LLVM-libc's; no system header."""
+    """The C flags: the target, clang's own headers, then LLVM-libc's; no system header; the size flags."""
     return ("--target=" + TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
-            + " -isystem" + os.path.join(libc_dir, "include"))
+            + " -isystem" + os.path.join(libc_dir, "include") + " " + size_flags(arch))
 
 
 def install_libcxx_headers(arch: str, build_dir: str, libc_dir: str, resource_dir: str, cmake: str, ninja: str,
@@ -228,12 +235,14 @@ def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str
         args += option_args(arch)
         return args + ["-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(sdk, "share", "cmake", "wasi-sdk-p1.cmake"),
                        "-DWASI_SDK_PREFIX=" + sdk, "-DCMAKE_SYSTEM_PROCESSOR=wasm32", "-DOPENSSL_NO_ASM=1",
-                       "-DDISABLE_PERL=ON", "-DCMAKE_C_FLAGS=" + WASM32_C_FLAGS]
+                       "-DDISABLE_PERL=ON", "-DCMAKE_C_FLAGS=" + WASM32_C_FLAGS + " " + size_flags(arch)]
     args += option_args(arch)
     if not perl_available():
         args.append("-DDISABLE_PERL=ON")
     if arch == HOST:
-        return args + ["-DCMAKE_SYSTEM_PROCESSOR=" + platform.machine()]
+        flags = size_flags(arch)
+        return args + ["-DCMAKE_SYSTEM_PROCESSOR=" + platform.machine(), "-DCMAKE_C_FLAGS=" + flags,
+                       "-DCMAKE_CXX_FLAGS=" + flags]
     flags = c_flags(arch, libc_dir, resource_dir)
     # libc++'s headers come before the C headers they wrap (<cstdlib> include_next's <stdlib.h>).
     cxx_flags = ("--target=" + TRIPLE[arch] + " -nostdinc -nostdinc++ -isystem" + cxx_include + " -isystem"

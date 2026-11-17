@@ -52,7 +52,7 @@ def cache_root(override: str = "") -> str:
 def recipe_hash(arch: str, libc_recipe: str, clang_version: str) -> str:
     pins = deps.manifest()
     text = "".join(pins[n]["version"] + " " + pins[n]["sha256"] + "\n" for n in LIBS)
-    text += arch + "\n" + "\n".join(C_FLAGS) + "\n" + clang_version + "\nlibc " + libc_recipe + "\n"
+    text += arch + "\n" + "\n".join(C_FLAGS + ob.size_flags()) + "\n" + clang_version + "\nlibc " + libc_recipe + "\n"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
@@ -104,7 +104,7 @@ def build(arch: str, cache: str, libc_dir: str) -> str:
         os.makedirs(build_dir)
         entry = cache_entry.stage_dir(final)
         flags = ["--target=" + ob.TRIPLE[arch], "-nostdinc", "-isystem" + os.path.join(ob.clang_resource_dir(clang), "include"),
-                 "-isystem" + os.path.join(libc_dir, "include")] + list(C_FLAGS)
+                 "-isystem" + os.path.join(libc_dir, "include")] + list(C_FLAGS + ob.size_flags())
         lib = os.path.join(entry, "lib")
         os.makedirs(lib)
         pins = deps.manifest()

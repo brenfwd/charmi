@@ -59,6 +59,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
+import cbuild as ob  # noqa: E402  (the archives' size flags)
 import deps  # noqa: E402  (third_party/deps.toml)
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
@@ -157,8 +158,10 @@ CMAKE_FLAGS = COMMON_FLAGS + LIBC_FLAGS + BUILTINS_FLAGS
 # without memory tagging: with MTE (qemu's default `max` CPU has it) scudo
 # tags its pointers and LLVM-libc's `closedir` aborts with "corrupted chunk
 # header" (measured 2026-11-03 with a C program; fine on a CPU without MTE).
-LIBC_CFLAGS = "-nostdlibinc -DSCUDO_DISABLE_TBI"
-BUILTINS_CFLAGS = "-nostdlibinc"
+# Both get cbuild's size flags; the builtins are not LTO objects: code generation makes their calls
+# (`__udivti3`) after LTO, so their bitcode would come too late.
+LIBC_CFLAGS = "-nostdlibinc -DSCUDO_DISABLE_TBI " + " ".join(ob.size_flags())
+BUILTINS_CFLAGS = "-nostdlibinc " + " ".join(ob.SECTION_FLAGS)
 
 def zig_lib_dir() -> tuple[str, str]:
     """(zig's lib directory, zig's version) from `zig env`."""
