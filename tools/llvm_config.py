@@ -271,6 +271,20 @@ def charmc_words(words: list[str], mode: str) -> list[str]:
     return flags + ["--link-arg=" + w for w in words]
 
 
+def darwin_clang_words(config: str) -> list[str]:
+    """macOS: the `libclang*.a` archives charmc's bindgen links (Homebrew's LLVM ships none, and ld64 has no
+    archive groups, so they are plain words)."""
+    libdir = run_config(config, ["--libdir"])
+    archives = sorted(glob.glob(os.path.join(libdir, CLANG_ARCHIVES)))
+    if not archives:
+        raise RuntimeError(
+            f"{libdir} has no {CLANG_ARCHIVES}: charmc's bindgen links libclang statically and Homebrew's LLVM has "
+            "none.  Build it from the pinned LLVM sources: `cmake -S llvm -B build -DLLVM_ENABLE_PROJECTS=clang "
+            "-DLIBCLANG_BUILD_STATIC=ON -DCMAKE_INSTALL_PREFIX=<prefix> && ninja -C build install-libclang`, then "
+            "point CHARMI_LLVM_CONFIG at <prefix>/bin/llvm-config (tools/llvm_static_build.py is Linux only)")
+    return archives
+
+
 def darwin_link_words(config: str, mode: str) -> list[str]:
     """The linker arguments on macOS (ld64): `--system-libs` are taken as
     they are (libm, libz and libxml2 are in the SDK as .tbd stubs, which
@@ -279,7 +293,8 @@ def darwin_link_words(config: str, mode: str) -> list[str]:
     words: list[str] = []
     shared = ["--link-shared"] if mode == "dynamic" else ["--link-static"]
     words += run_config(config, ["--ldflags"]).split()
-    words += run_config(config, shared + ["--libs"] + COMPONENTS).split()
+    words += darwin_clang_words(config)
+    words += run_config(config, shared + ["--libs"] + COMPONENTS + CLANG_COMPONENTS).split()
     if mode == "dynamic":
         words.append("-Wl,-rpath," + run_config(config, ["--libdir"]))
     # Homebrew's lib directory (libzstd): Apple silicon, then Intel

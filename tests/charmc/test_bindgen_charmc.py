@@ -108,7 +108,7 @@ class GoldenTests(unittest.TestCase):
         """Every golden passes `charmc check` for its own target."""
         for arch, triple in TARGETS:
             files = [os.path.join(GOLDEN_DIR, f"{n}.{arch}.charmi") for n in headers()]
-            p = run_cli(["check", "--target", triple] + files)
+            p = run_cli(["check", "--target", arch + "-linux"] + files)
             self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
 
 
