@@ -91,10 +91,15 @@ free
 - A library's annotation is named through its module: `@json.field(..)` (see [JSON](32-json.md)),
   `@cli.arg(..)` (see [Command-line arguments](31-command-line.md)).
 - `@field(x, "name")` reads a field by a comptime name.
-- `build(P, fn (comptime f) { .. })` builds a struct field by field, and `build_variant(v, ..)` (both in
-  `std.meta.build`) builds the variant of a `variants` row: the generic code needs no macro.
-- Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`, `owner`, `is_pub`, `annotation(A)`), `variants` (`name`,
-  `tag`, `payload`, `has_payload`, `owner`, `annotation(A)`), `decls`.
+- `build(P, fn (comptime f) { .. })` builds a struct field by field (or a tuple element by element), and
+  `build_variant(v, ..)` (both in `std.meta.build`) builds the variant of a `variants` row: the generic code needs
+  no macro.
+- `@call(f, args)` calls `f` with the elements of a tuple; several tuples pass theirs in order, so
+  `@call(impl, f.name, (auth,), args)` prepends `auth` to arguments of any number.
+- Reflection rows: `fields` (`name`, `ty`, `offset`, `doc`, `owner`, `is_pub`, `param_names`, `annotation(A)`),
+  `variants` (`name`, `tag`, `payload`, `has_payload`, `owner`, `annotation(A)`), `decls` (`name`, `is_fn`,
+  `is_method`, `ty`, `param_names`).  Parameter names live on the declaration, not the type: a field
+  `get: fn(key: []u8) u64` has `f.param_names == ["key"]`, while `f.ty.params` is the unnamed `([]u8,)`.
 - `fields` lists only the fields visible where it is written; `T.private_fields` counts the rest, so generic code
   that must see the whole value checks `T.private_fields == 0` (structs and tuples only: test `T.kind_of` first).
 - A method or constant named like a member wins: `Channel(u32).send` is the channel's method, not the `bool`
