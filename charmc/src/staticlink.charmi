@@ -23,6 +23,7 @@ import std.mem
 import std.mem.AllocError
 import std.testing
 import support.pyfmt
+import vendored_embed
 
 pub const REQUIRED_FILES: [_][]u8 = ["lib/libc.a", "lib/crt1.o", "lib/crti.o", "lib/crtn.o"]
 pub const LIBC_ENV: []u8 = "CHARMI_LLVM_LIBC"
@@ -33,7 +34,7 @@ pub const AWSLC_BUILDER: []u8 = "tools/awslc_build.py"
 /// aws-lc's second library, built with libcrypto (`std.awslc`'s `@link("ssl")`).
 pub const AWSLC_SSL: []u8 = "ssl"
 /// The target of an entry built for dynamic links against the host's C library.
-pub const HOST_TARGET: []u8 = "host"
+pub const HOST_TARGET: []u8 = vendored_embed.HOST_TARGET
 
 /// A vendored dependency (third_party/deps.toml) that a std module links with `@link(lib)`: its
 /// static archive is a cache entry `<prefix><version>-<target>-<recipe>/lib/lib<lib>.a` in
@@ -444,22 +445,6 @@ pub fn cache_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void 
     entries(env, arch, "", out)
 }
 
-// The target field of an entry name `<label>-<version>-<target>-<recipe>`: the second to last
-// `-` field (the label and the version may hold dashes, the target and the recipe do not).
-fn entry_target(name: []u8) []u8 {
-    var end = name.len
-    var i = name.len
-    var dashes: usize = 0
-    while i > 0 {
-        i = i -% 1
-        if at(name, i) != 45 { continue }
-        dashes = dashes +% 1
-        if dashes == 1 { end = i }
-        if dashes == 2 { return sub(name, i +% 1, end) }
-    }
-    ""
-}
-
 // A vendored entry (sqlite-...) is usable only with its archive: a COMPLETE file alone is not enough.
 fn check_vendored_dir(env: &Env, path: []u8, prefix: []u8, why: &mut List(u8)) AllocError!void {
     var p = why.new_like()
@@ -480,9 +465,28 @@ fn check_vendored_dir(env: &Env, path: []u8, prefix: []u8, why: &mut List(u8)) A
     Ok()
 }
 
-// The complete cache entries for `arch` whose names start with `prefix`, newest
-// first; an empty `prefix` means the LLVM-libc entries (no dependency's prefix).
+// The complete cache entries for `arch` whose names start with `prefix`, newest first; an empty `prefix` means
+// the LLVM-libc entries (no dependency's prefix).  With none in the cache, the ones a release charmc embeds are
+// extracted into it first (vendored_embed).
 fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!void {
+    let n0 = out.len()
+    cached_entries(env, arch, prefix, out)?
+    if out.len() == n0 and extract_embedded(env, arch, prefix)? {
+        cached_entries(env, arch, prefix, out)?
+    }
+    Ok()
+}
+
+// Extracts the embedded entries of `arch` and `prefix` the cache lacks; whether any was.
+fn extract_embedded(env: &Env, arch: []u8, prefix: []u8) AllocError!bool {
+    var root = List(u8).init(env.allocator())
+    defer root.deinit()
+    cache_root(env, &mut root)?
+    Ok(vendored_embed.extract(env, root.as_slice(), arch, prefix)? > 0)
+}
+
+// `entries` of the cache alone.
+fn cached_entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!void {
     var root = out.new_like()
     defer root.deinit()
     cache_root(env, &mut root)?
@@ -508,7 +512,9 @@ fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!v
             let is_libc = prefix.len == 0
             if is_libc and is_dependency_entry(name) { continue }
             if not is_libc and not mem.starts_with(name, prefix) { continue }
-            if entry_target(name) != arch or not is_file(env, d.as_slice()) { continue }
+            if vendored_embed.entry_target(name) != arch or not is_file(env, d.as_slice()) {
+                continue
+            }
             let t = mtime_ns(env, d.as_slice())
             d.truncate(n0)
             why.clear()
@@ -675,6 +681,19 @@ fn is_dependency_entry(name: []u8) bool {
 /// The newest complete cache entry of `v` for `target` (an architecture, or `HOST_TARGET`) into
 /// `out`, built against the LLVM-libc `libc_dir` (empty for a host entry); false when there is none.
 pub fn find_vendored(
+    env: &Env,
+    v: Vendored,
+    target: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!bool {
+    // The cache's entries may all be for another LLVM-libc: the embedded one for this one is extracted then.
+    if find_cached(env, v, target, libc_dir, out)? { return Ok(true) }
+    Ok(extract_embedded(env, target, v.prefix)? and find_cached(env, v, target, libc_dir, out)?)
+}
+
+// `find_vendored` in the cache's entries.
+fn find_cached(
     env: &Env,
     v: Vendored,
     target: []u8,
@@ -1790,13 +1809,6 @@ test "only libraries outside the C library and the vendored ones are system libr
     for lib in ["m", "pthread", "c", "crypto", "ssl", "sqlite3"] {
         testing.expect(not is_system_lib(lib))?
     }
-}
-
-test "an entry's target is its second to last dash field" {
-    testing.expect(entry_target("sqlite-3.45.0-host-system") == "host")?
-    testing.expect(entry_target("llvm-libc-19-x86_64-0123456789ab") == "x86_64")?
-    testing.expect(entry_target("sqlite-host-1-system") == "1")?
-    testing.expect(entry_target("nodash") == "")?
 }
 
 test "a PIC archive's __tls_get_addr needs no libc: the link relaxes it" {

@@ -4245,6 +4245,22 @@ does not build it on demand: aws-lc needs cmake, ninja, the network once and min
 not start unasked (the builders take the entry's lock, so concurrent builds are safe).  Cross builds work wherever
 the target's LLVM-libc entry exists: aarch64 is built and run under qemu by tests/unit/test_vendored_link.py.
 
+### Embedded vendored libraries (decision embed-vendored)
+
+A release charmc carries the cache entries above for every target (x86_64-linux, aarch64-linux, aarch64-macos,
+wasm32-wasi): `tools/embed_vendored.py pack OUT` packs the entries `make vendored-all` built (LLVM-libc, aws-lc, SQLite,
+libc++, zlib/zstd; not charmc's own LLVM, the wasi-sdk or the seed) into `OUT/<target>/<entry>.cvp.<NNN>`, one zlib
+stream per entry cut into 15 MiB chunks (`@embed_dir`'s 16 MiB file and 64 MiB call limits); `stage PACK...` copies
+packs into `charmc/embedded-vendored/<target>/`, which `charmc/src/vendored_embed.charmi` embeds with one `@embed_dir`
+each, and writes `MANIFEST.txt`, which keys the head build (scripts/chain_hash.py).  A dev build embeds the empty
+directories.  When `staticlink.entries` finds no complete entry of a kind for an architecture, or `find_vendored` none
+built against the LLVM-libc in use, the embedded ones are extracted into the cache as the builders write theirs
+(tools/cache_entry.py): under `<entry>.lock`, into `<entry>.stage-<pid>`, renamed into place; a cache hit reads
+nothing embedded.  Host entries are taken only from the host's own macOS pack.  `$CHARMI_VENDORED_PACK` names a pack
+directory read instead of the embedded one (tests/charmc/test_embed_vendored.py).  The stream is DEFLATE (std.compress)
+rather than zstd: std has no zstd decoder yet, and charmc links no C library for it.  The release workflow builds the
+packs in a `vendored` job per build OS and stages all of them in every native build job.
+
 
 ### std.llvm: the LLVM-C API for the self-hosted compiler (phase 8a, D-470..D-480)
 

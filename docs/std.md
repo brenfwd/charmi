@@ -2073,7 +2073,9 @@ AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.p
 builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmc/llvm-libc`; about
 two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
 `$CHARMI_LLVM_LIBC` name another install.  `tools/awslc_build.py` builds the aws-lc
-`libcrypto.a` that `std.crypto` links (below).  `std.target.is_static()` is a compile-time
+`libcrypto.a` that `std.crypto` links (below).  A release charmc embeds all of these for every target and extracts the
+ones a build needs into that cache on first use (decision embed-vendored), so it needs no
+builder, clang or network.  `std.target.is_static()` is a compile-time
 `bool` (`comptime if target.is_static()` folds).
 
 A static executable is a static-PIE (phase 7f, decisions D-501..D-506): position
