@@ -96,7 +96,7 @@ class BindingTests(unittest.TestCase):
 
     def test_every_bound_library_has_its_raw_module_and_a_vendored_row(self):
         with open(STATICLINK, encoding="utf-8") as f:
-            table = f.read()
+            table = " ".join(f.read().split())  # the formatter wraps long rows
         for lib in self.bound():
             with self.subTest(lib.name):
                 module = os.path.join(ROOT, "std", lib.std.replace(".", "/") + ".charmi")
