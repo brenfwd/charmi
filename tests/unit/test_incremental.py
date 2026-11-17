@@ -596,44 +596,37 @@ class CharmiTomlLinkTests(unittest.TestCase):
         self.assertEqual(second.program, "0\n3\n")
 
 
-FAKE_CC = """#!/bin/sh
-case "$1" in
-  -print-file-name=libfake.so) echo "{dir}/libfake.so"; exit 0 ;;
-esac
-exec cc "$@" -L{dir} -Wl,-rpath,{dir}
-"""
-
-
 class InteractionTests(unittest.TestCase):
     # ld64 does not reject an @export that a linked dylib also defines (N002 is a GNU ld duplicate-symbol finding).
     @unittest.skipIf(sys.platform == "darwin", "the fake library is a GNU ld duplicate-symbol scenario")
     @have_cc
-    def test_link_library_gains_a_symbol_so_an_export_becomes_n002(self) -> None:
+    def test_link_archive_gains_a_symbol_so_an_export_fails_the_link(self) -> None:
         lab = Lab(self)
         lib_dir = lab.path("lib")
         os.makedirs(lib_dir)
-        lab.write({"lib/fake.c": "int fake_f(void) { return 9; }\n",
-                   "fake-cc.sh": FAKE_CC.format(dir=lib_dir)})
-        os.chmod(lab.path("fake-cc.sh"), 0o755)
+        archive = os.path.join(lib_dir, "libfake.a")
 
         def make_lib(extra: str) -> None:
             lab.write({"lib/fake.c": "int fake_f(void) { return 9; }\n" + extra})
-            subprocess.run(["cc", "-shared", "-fPIC", "-o", os.path.join(lib_dir, "libfake.so"),
-                            os.path.join(lib_dir, "fake.c")], check=True)
+            subprocess.run(["cc", "-c", "-o", os.path.join(lib_dir, "fake.o"), os.path.join(lib_dir, "fake.c")], check=True)
+            if os.path.exists(archive):
+                os.remove(archive)
+            subprocess.run(["ar", "rcs", archive, os.path.join(lib_dir, "fake.o")], check=True)
 
         make_lib("")
-        lab.write({"pkg/src/main.charmi": '@link("fake")\nextern "c" { fn fake_f() i32\n fn printf(fmt: *u8, ...) i32 }\n'
+        lab.write({"pkg/charmi.toml": f'[package]\nname = "inc"\nversion = "0.1.0"\n[build]\nlink_args = ["{archive}"]\n',
+                   "pkg/src/main.charmi": 'extern "c" { fn fake_f() i32\n fn printf(fmt: *u8, ...) i32 }\n'
                                           '@export("brand_new_symbol")\npub fn exported(x: i32) i32 { x }\n'
                                           "pub fn main() i32 {\n    unsafe { printf(\"%d\\n\".ptr, fake_f()) }\n    0\n}\n"})
-        env = {"CC": lab.path("fake-cc.sh")}
+        env = None
         first, _ = lab.same(self, env=env)
         self.assertEqual((first.rc, first.program), (0, "0\n9\n"), first.err)
         self.assertEqual(hits(lab.build(env=env)), (1, 0))
         make_lib("int brand_new_symbol(void) { return 1; }\n")
         warm, _ = lab.same(self, env=env)
         self.assertEqual(warm.rc, 1)
-        self.assertIn("N002", warm.err)
-        self.assertEqual(hits(warm), (0, 1))
+        self.assertIn("D002", warm.err)  # the duplicate is the linker's now: archives are not scanned for N002
+        self.assertEqual(hits(warm), (1, 0))  # the compile is reused; only the link sees the new archive
         make_lib("")
         back, _ = lab.same(self, env=env)
         self.assertEqual(back.rc, 0)
