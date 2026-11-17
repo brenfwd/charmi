@@ -189,6 +189,13 @@ def need_stage(t: unittest.TestCase) -> None:
         t.skipTest("std.llvm's LLVM tests run with CHARMI_LLVM_STAGE=1 (ci.sh's `llvm` stage)")
 
 
+def skip_without_libclang(t: unittest.TestCase, p: subprocess.CompletedProcess) -> None:
+    """Skips `t` when charmc's bindgen could not load libclang: a fully static charmc cannot `dlopen` it, and
+    bindgen without libclang (`clang -Xclang -ast-dump=json`) is D-3396's step 5."""
+    if p.returncode != 0 and "libclang is not available" in p.stderr:
+        t.skipTest("a static charmc loads no libclang (bindgen without libclang: D-3396 step 5)")
+
+
 # The bindings are generated for x86_64-unknown-linux-gnu, against the host's glibc headers: only an x86-64
 # Linux host has them (on macOS `inttypes.h` is not found).
 @unittest.skipUnless(sys.platform.startswith("linux") and os.uname().machine == "x86_64",
@@ -203,6 +210,7 @@ class RegenTests(unittest.TestCase):
             out = os.path.join(tmp, "c.charmi")
             p = subprocess.run(["sh", os.path.join(ROOT, "tools", "gen_std_llvm.sh"), out], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
+            skip_without_libclang(self, p)
             self.assertEqual(p.returncode, 0, p.stderr)
             with open(out, encoding="utf-8") as fh:
                 theirs = fh.read()
@@ -225,6 +233,7 @@ class RegenTests(unittest.TestCase):
         self.assertEqual(inc.returncode, 0, inc.stderr)
         p = charmi0(["bindgen", os.path.join("std", "llvm", "llvm_c.h"), "--clang-arg", "-I" + inc.stdout.strip(),
                      "--target", "x86_64-unknown-linux-gnu", "--allow", "|".join(sorted(ours))])
+        skip_without_libclang(self, p)
         self.assertEqual(p.returncode, 0, p.stderr)
         theirs = extern_signatures(extern_blocks(p.stdout))
         for name, sig in ours.items():
