@@ -24,7 +24,6 @@ Stdlib only; ``./x deps`` runs it.
 
 from __future__ import annotations
 
-import cache_entry
 import hashlib
 import os
 import re
@@ -35,6 +34,9 @@ import tarfile
 import tomllib
 import urllib.request
 import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `./x deps` runs it with -I
+import cache_entry  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = os.path.join(ROOT, "third_party", "deps.toml")
