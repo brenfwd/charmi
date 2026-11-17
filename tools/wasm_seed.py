@@ -63,10 +63,11 @@ def source_tree_hash() -> str:
 
 
 def build(out: str, cc: str = "") -> None:
-    # CHARMI_NO_CACHE: the seed never depends on what charmc's build cache holds.
+    # CHARMI_NO_CACHE: the seed never depends on what charmc's build cache holds.  The build-tool caches (the WASI
+    # SDK, the vendored libraries in the LLVM-libc cache) stay the caller's, as tests/unit pins them.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "TMPDIR": tempfile.gettempdir(),
            "LC_ALL": "C", "TZ": "UTC", "CHARMI_NO_CACHE": "1"}
-    for k in ("CHARMI_WASI_SDK", "XDG_CACHE_HOME"):
+    for k in ("CHARMI_WASI_SDK", "CHARMI_LLVM_LIBC_CACHE", "XDG_CACHE_HOME"):
         if k in os.environ:
             env[k] = os.environ[k]
     r = subprocess.run([compiler(cc)] + FLAGS + ["-o", out], cwd=os.path.join(ROOT, "charmc"), env=env)

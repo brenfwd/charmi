@@ -42,6 +42,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+import staticlink
 import targets
 import wasm_seed
 from tests import compiler
@@ -578,7 +579,7 @@ def host_triple() -> str | None:
     import platform
     m = platform.machine()
     if sys.platform.startswith("linux"):
-        return {"x86_64": "x86_64-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}.get(m)
+        return {"x86_64": "x86_64-unknown-linux-llvm", "aarch64": "aarch64-unknown-linux-llvm"}.get(m)
     if sys.platform == "darwin" and m in ("arm64", "aarch64"):
         return "aarch64-apple-darwin"
     return None
@@ -659,7 +660,12 @@ class SeedTests(unittest.TestCase):
                 f.write(seed_std_program(HELLO, os.path.join(tmp, "std")))
             args = ["build", src, "--stdlib", os.path.join(tmp, "std"), "--target", triple, "--stop-after=irbuild",
                     f"--emit-llvm-raw={tmp}/hello.ll", "-o", f"{tmp}/unused"]
-            p = run_seed(seed, args, tmp, [REPO, tmp], 600)
+            # The seed looks for the target's LLVM-libc even to stop after irbuild, and under wasm it sees neither
+            # the host's cache (HOME is `tmp`) nor the repository's tools/ to build one: name the entry.
+            libc, why = staticlink.find_libc(triple.split("-")[0], None)
+            if libc == "":
+                self.skipTest("no LLVM-libc for the host (" + why + ")")
+            p = run_seed(seed, args, tmp, [REPO, libc, tmp], 600, {staticlink.LIBC_ENV: libc})
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             r = subprocess.run([clang, "-Wno-override-module", "-o", f"{tmp}/hello", f"{tmp}/hello.ll", "-pthread"],
                                capture_output=True, text=True, timeout=scaled(300))
@@ -688,7 +694,7 @@ class SeedTests(unittest.TestCase):
                 self.skipTest(f"no git history with the seed's commit {commit}")
             subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True, timeout=scaled(120))
             args = ["check", os.path.join(tmp, "charmc", "src", "main.charmi"), "--stdlib", os.path.join(tmp, "std"),
-                    "--target", host_triple() or "x86_64-unknown-linux-gnu"]
+                    "--target", host_triple() or "x86_64-unknown-linux-llvm"]
             p = run_seed(seed, args, os.path.join(tmp, "charmc"), [tmp], 900)
             self.assertEqual(p.returncode, 0, p.stdout[-3000:] + p.stderr[-3000:])
 
@@ -766,7 +772,9 @@ class SeedStackTests(unittest.TestCase):
         self.assertIn("stack report: `charmi:env_start` may need", r.stderr)
 
 
-def run_seed(seed: str, args: list[str], cwd: str, dirs: list[str], timeout: float) -> subprocess.CompletedProcess:
+def run_seed(seed: str, args: list[str], cwd: str, dirs: list[str], timeout: float,
+             env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Runs `seed` with `dirs` preopened; `env` adds variables (the runner passes the module none of the host's)."""
     argv = runner(dirs)
     if os.path.basename(argv[0]) == "wasmtime":
         # wasm calls run on the native stack under wasmtime (D-1950).
@@ -774,6 +782,8 @@ def run_seed(seed: str, args: list[str], cwd: str, dirs: list[str], timeout: flo
                 "-W", "max-memory-size=4294967296", "-W", "max-wasm-stack=268435456"] + argv[2:]
     if os.path.basename(argv[0]) in ("wasm", "sh"):
         argv += ["--env", "CHARMI_C_FACTS=" + c_facts(), "--env", "HOME=" + dirs[-1]]
+        for name, value in (env or {}).items():
+            argv += ["--env", name + "=" + value]
     return subprocess.run(argv + [seed] + args, capture_output=True, text=True, cwd=cwd, timeout=scaled(timeout))
 
 
