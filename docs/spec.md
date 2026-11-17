@@ -1021,8 +1021,8 @@ extern "c" {
     fn malloc(n: usize) ?*mut u8
 }
 
-@link("z")            // pass -lz to the linker
-@link("LLVM-18")
+@link("sqlite3")      // a vendored static library (third_party/deps.toml)
+@link("m")            // part of the C library: links nothing more
 ```
 
 - Calling convention is C. Charmi structs are passed to C only if marked `@repr(c)` (C layout; otherwise layout is unspecified and may be reordered).
@@ -1031,6 +1031,7 @@ extern "c" {
 - Charmi functions may be exported: `@export("charmi_entry") pub fn f(...)` with `extern "c"` signature.
 - Variadic C functions: `fn printf(fmt: *u8, ...) i32` callable only in `unsafe`.
 - The linker is invoked by the driver: system `cc` (clang preferred) with collected `@link` libraries and `--link-arg` flags.
+- **Static only** (docs/decisions/unassigned/dlopen.md): Charmi never links a shared library besides the platform's C library (glibc in a dynamic Linux build until static becomes the only Linux build; macOS: libSystem only).  `@link(lib)` names a part of the C library (`c`, `m`, `pthread`, `rt`, `util`: nothing more is linked) or a vendored dependency (`crypto`, `ssl`, `sqlite3`: its static archive); any other library in a dynamic build is `D012` ("would link the system's shared library"), help: build with `--static` and give its static archive (`--link-arg -LDIR`), or vendor it.  A static build takes `-lNAME` from archives only; `dl` (`dlopen`, `dlsym`) is `D012` everywhere: plugins are linked at build time or run as processes (std.rpc).
 - A `charmi bindgen header.h` tool (Roadmap phase 6) generates `extern` blocks from C headers via libclang.
 
 ### 7.3 Modules and packages

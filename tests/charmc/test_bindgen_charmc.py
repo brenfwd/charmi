@@ -5,8 +5,7 @@ charmi0's removal.
 * ``GoldenTests``: every tests/bindgen/NAME.h binds to exactly
   NAME.x86_64.charmi / NAME.aarch64.charmi, and each golden passes
   ``charmc check`` for its target.
-* ``CommittedTests``: examples/bindings/zlib.charmi and tests/run/bindgen_pkg
-  are what charmc bindgen generates.
+* ``CommittedTests``: tests/run/bindgen_pkg's bindings are what charmc bindgen generates.
 * ``CliTests``, ``RobustnessTests``, ``ReviewTests``: test_bindgen.py's
   option, error, scale and review cases, with the same assertions.
 
@@ -42,11 +41,6 @@ TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1
 
 # from: tests/unit/test_bindgen.py COMMITTED
 COMMITTED = (
-    ("/usr/include/zlib.h",
-     ["--target", "x86_64-linux-gnu", "--allow",
-      "crc32|adler32|zlibVersion|compress|uncompress|compressBound|Z_OK|Z_BUF_ERROR|Z_MEM_ERROR|ZLIB_VERSION",
-      "--link", "z", "--pub"],
-     "examples/bindings/zlib.charmi"),
     ("tests/run/bindgen_pkg/point.h", ["--target", "x86_64-linux-gnu", "--pub"],
      "tests/run/bindgen_pkg/vendor/src/geo/point.charmi"),
     ("tests/run/bindgen_pkg/rect.h", ["--target", "x86_64-linux-gnu"], "tests/run/bindgen_pkg/src/crect.charmi"),
