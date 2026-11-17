@@ -14,6 +14,7 @@ OUTSIDE = "0::/user.slice/user-1000.slice/session-1.scope\n"
 INSIDE = "0::/user.slice/user-1000.slice/charmi.slice/run-1.scope\n"
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the memory scope is systemd's: a no-op off Linux")
 class ScopeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
