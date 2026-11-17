@@ -65,7 +65,9 @@ class PinTests(unittest.TestCase):
 
     def test_every_manifest_entry_is_well_formed(self):
         for name, d in deps.manifest().items():
-            self.assertTrue(d["url"].startswith("https://"), name)
+            # A `fetch = "git"` table (the [llvm] pin) names a repo and commit instead of an archive url.
+            url = d["repo"] if d.get("fetch") == "git" else d["url"]
+            self.assertTrue(url.startswith("https://"), name)
 
     def test_the_pin_is_a_checked_release(self):
         self.assertRegex(awslc_build.AWSLC_VERSION, r"^\d+\.\d+\.\d+$")
