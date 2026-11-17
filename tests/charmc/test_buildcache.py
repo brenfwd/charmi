@@ -414,7 +414,8 @@ class MissTests(CacheCase):
 
     def test_cc_changed(self) -> None:
         log = os.path.join(self.tmp, "cc.log")
-        wrapper = os.path.join(self.tmp, "mycc")
+        os.mkdir(os.path.join(self.tmp, "wrap"))
+        wrapper = os.path.join(self.tmp, "wrap", "clang")  # a static link needs clang (staticlink.is_clang: the name)
         real = shutil.which("clang") or shutil.which("cc") or "cc"
         write(wrapper, f'#!/bin/sh\necho "$@" >> {log}\nexec {real} "$@"\n')
         os.chmod(wrapper, 0o755)
@@ -853,7 +854,11 @@ class RelocationTests(CacheCase):
         args, outs = self.build_args()
         r1, o1 = self.compile(args, outs)
         self.assertOutcome(o1, "miss", "first compile", r1)
-        env = {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "HOME": home}
+        # the LLVM-libc cache stays where it is (by default it is below HOME)
+        libc_cache = os.environ.get("CHARMI_LLVM_LIBC_CACHE") or os.path.join(
+            os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
+        env = {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "HOME": home,
+               "CHARMI_LLVM_LIBC_CACHE": libc_cache}
         r2, o2 = self.compile(args, outs, env)
         self.assertOutcome(o2, "hit", "another PATH and HOME", r2)
         self.assertSameResult(r1, r2, "another PATH and HOME")
