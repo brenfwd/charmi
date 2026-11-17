@@ -10,6 +10,9 @@
     tools/llvm_config.py --link cc       the same, plus the LLVM-libc start files and archives, for a clang
                                          driver link of a static program (wasm_bootstrap.sh stage 1)
     tools/llvm_config.py --link dynamic  the same against the shared libLLVM (macOS only)
+    tools/llvm_config.py --probe-cflags  Linux: clang's words before the sources of a fully static C program over
+                                         LLVM-libc (target, headers, start files): wasm_bootstrap.sh's C probes
+    tools/llvm_config.py --probe-libs    Linux: its words after the sources (libc++, LLVM-libc, builtins, crtn.o)
     tools/llvm_config.py --include       the include directory (for bindgen)
     tools/llvm_config.py --version       the version
     tools/llvm_config.py --config        the llvm-config path
@@ -224,6 +227,26 @@ def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
     return build.link_flags(libc_dir, build.find_lld()).split() + build.runtime_libs(arch, libc_dir, libcxx).split()
 
 
+def probe_words(head: bool) -> list[str]:
+    """A clang driver compile and link of a fully static C program over LLVM-libc, as the static entry's own
+    programs are built: before the sources (``head``: target, LLVM-libc's headers only, ``-static`` start files) or
+    after them (the libraries, ``crtn.o``)."""
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("the LLVM-libc probe words are Linux only")
+    staticlink = tools_import("staticlink")
+    build = tools_import("llvm_static_build")
+    arch = host_arch()
+    libc_dir, why = staticlink.find_libc(arch, None)
+    if libc_dir == "":
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+    libcxx = build.libcxx_entry_path(arch, build.cache_root(), libc_dir, False)
+    if not head:
+        return build.runtime_libs(arch, libc_dir, libcxx).split()
+    resource = build.ob.clang_resource_dir(build.ob.find_clang())
+    return (build.compile_flags(arch, libc_dir, libcxx, resource, False) + " "
+            + build.link_flags(libc_dir, build.find_lld())).split()
+
+
 def charmc_words(words: list[str], mode: str) -> list[str]:
     """charmc's flags for the linker arguments `words`: on Linux a `static` link is charmc's own `--static` link over
     LLVM-libc (the entry's archives need LLVM-libc, not the host libc)."""
@@ -258,7 +281,7 @@ def main(argv: list[str]) -> int:
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--check", "--include", "--version", "--config"):
+        if a in ("--check", "--include", "--version", "--config", "--probe-cflags", "--probe-libs"):
             mode = a
         elif a == "--link":
             if i + 1 >= len(argv) or argv[i + 1] not in LINK_MODES:
@@ -277,6 +300,13 @@ def main(argv: list[str]) -> int:
     if link not in LINK_MODES:
         print("llvm_config.py: CHARMI_LLVM_LINK must be `static`, `cc` or `dynamic`", file=sys.stderr)
         return 2
+    if mode in ("--probe-cflags", "--probe-libs"):
+        try:
+            print(" ".join(probe_words(mode == "--probe-cflags")))
+            return 0
+        except RuntimeError as exc:
+            print(f"llvm_config.py: {exc}", file=sys.stderr)
+            return 1
     config = find_config()
     if config is None:
         if mode == "--check":

@@ -108,13 +108,24 @@ got=$( (sha256sum "$seed" 2>/dev/null || shasum -a 256 "$seed") | cut -d' ' -f1)
 # -- the C facts the seed cannot ask a preprocessor for (driver.charmi given_c_facts)
 probe=$out/probe
 mkdir -p "$probe"
-errno_fn=$(printf '#include <errno.h>\ncharmi_errno errno\n' | $CC -E -P - 2>/dev/null \
+# On Linux charmc is fully static: the facts are LLVM-libc's, so the probes see its headers only and link over it.
+probe_cc=$CC
+probe_libs=""
+static_libc=""
+if [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1 \
+        && probe_head=$(python3 -I tools/llvm_config.py --probe-cflags 2> /dev/null) \
+        && probe_libs=$(python3 -I tools/llvm_config.py --probe-libs 2> /dev/null); then
+    probe_cc="${CLANG:-clang} $probe_head"
+    static_libc=1
+fi
+errno_fn=$(printf '#include <errno.h>\ncharmi_errno errno\n' | $probe_cc -E -P - 2>/dev/null \
     | sed -n 's/^charmi_errno[^A-Za-z_]*\([A-Za-z_][A-Za-z_0-9]*\).*/\1/p' | tail -1)
 [ -n "$errno_fn" ] || die "cannot find what <errno.h> makes of errno"
-# The rules of charmc's cheaders.charmi: glibc's name is the _np one; elsewhere
+# The rules of charmc's cheaders.charmi: glibc's name is the _np one; elsewhere (LLVM-libc, macOS)
 # the standard name when <spawn.h> declares it.
-spawn_h=$(printf '#define _GNU_SOURCE 1\n#include <spawn.h>\n' | $CC -E - 2>/dev/null)
-if [ "$(uname -s)" = Linux ] || ! printf '%s' "$spawn_h" | grep -q 'posix_spawn_file_actions_addchdir *('; then
+spawn_h=$(printf '#define _GNU_SOURCE 1\n#include <spawn.h>\n' | $probe_cc -E - 2>/dev/null)
+if { [ "$(uname -s)" = Linux ] && [ -z "$static_libc" ]; } \
+        || ! printf '%s' "$spawn_h" | grep -q 'posix_spawn_file_actions_addchdir *('; then
     chdir_fn=posix_spawn_file_actions_addchdir_np
 else
     chdir_fn=posix_spawn_file_actions_addchdir
@@ -138,10 +149,11 @@ int main(void) {
     return 0;
 }
 EOF
-$CC -o "$probe/layout" "$probe/layout.c" || die "cannot compile the struct stat probe"
+# shellcheck disable=SC2086
+$probe_cc -o "$probe/layout" "$probe/layout.c" $probe_libs || die "cannot compile the struct stat probe"
 layout=$("$probe/layout") || die "the struct stat probe failed"
 free_sized=0
-printf '#define _GNU_SOURCE 1\n#include <stdlib.h>\n' | $CC -E - 2>/dev/null | grep -q 'free_sized *(' && free_sized=1
+printf '#define _GNU_SOURCE 1\n#include <stdlib.h>\n' | $probe_cc -E - 2>/dev/null | grep -q 'free_sized *(' && free_sized=1
 facts="errno=$errno_fn spawn_chdir=$chdir_fn layout=$layout free_sized=$free_sized"
 say "C facts: $facts"
 

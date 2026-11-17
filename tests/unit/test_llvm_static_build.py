@@ -127,6 +127,22 @@ class EntryTests(unittest.TestCase):
         libdirs = {os.path.realpath(w[2:]) for w in words if w.startswith("-L")}
         self.assertIn(os.path.realpath(os.path.join(host_entry(), "lib")), libdirs)  # the entry is on no search path
 
+    def test_probe_words_build_a_static_c_program_over_llvm_libc(self) -> None:
+        # wasm_bootstrap.sh's C facts are LLVM-libc's: glibc's would name its own errno and addchdir_np
+        head, tail = llvm_config.probe_words(True), llvm_config.probe_words(False)
+        self.assertIn("-nostdinc", head)
+        with tempfile.TemporaryDirectory() as d:
+            src, exe = os.path.join(d, "p.c"), os.path.join(d, "p")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("#include <errno.h>\n#include <stdio.h>\nint main(void) { errno = 0; puts(\"ok\"); return 0; }\n")
+            cc = subprocess.run([cbuild.find_clang(), *head, src, "-o", exe, *tail], capture_output=True, text=True,
+                                timeout=TIMEOUT)
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+            self.assertEqual(subprocess.run([exe], capture_output=True, text=True, timeout=TIMEOUT).stdout, "ok\n")
+            static = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "check_static.py"), exe],
+                                    capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(static.returncode, 0, static.stdout + static.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
