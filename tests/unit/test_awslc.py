@@ -33,6 +33,24 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT, **kw)
 
 
+class CmakeSystemTests(unittest.TestCase):
+    """The host build is native: naming Linux there made aws-lc add -D_XOPEN_SOURCE=700 on macOS,
+    hiding CLOCK_UPTIME_RAW from jitterentropy (2026-11-17)."""
+
+    def system_names(self, arch: str) -> list[str]:
+        return [a for a in awslc_build.option_args(arch) if a.startswith("-DCMAKE_SYSTEM_NAME=")]
+
+    def test_host_and_wasm32_leave_the_system_to_cmake(self):
+        self.assertEqual(self.system_names(awslc_build.HOST), [])
+        self.assertEqual(self.system_names(awslc_build.WASM32), [])
+
+    def test_cross_builds_name_linux(self):
+        cross = [a for a in awslc_build.TRIPLE if a not in (awslc_build.HOST, awslc_build.WASM32)]
+        self.assertTrue(cross)
+        for arch in cross:
+            self.assertEqual(self.system_names(arch), ["-DCMAKE_SYSTEM_NAME=Linux"])
+
+
 class PinTests(unittest.TestCase):
     def test_a_wrong_checksum_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="charmi-deps-") as tmp:
