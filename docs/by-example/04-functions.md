@@ -45,7 +45,10 @@ scale: 50 15
 - `?(u32, u32)` is an optional tuple; `let (q, r) = ...` destructures it.
 - The pipeline `x |> f(_, y)` calls `f(x, y)`. The `_` marks where the value goes.
 - `by: i32 = 10` is a default: a call may leave out trailing parameters that have one. A default is a constant;
-  the call site passes it, so `scale` as a `fn(i32, i32) i32` value still takes both arguments.
+  the call site passes it, so `scale` as a `fn(i32, i32) i32` value still takes both arguments.  A `comptime`
+  parameter may have one too: `fn Service(comptime S: type, comptime Role: type = NoRoles) type`.
+- A `fn` type may name its parameters, `fn(x: i32, by: i32) i32`, as documentation: it is the same type as
+  `fn(i32, i32) i32`.
 - Named functions cannot be nested. Use a closure for a local function (see [Closures](17-closures.md)).
 
 Previous: [Control flow](03-control-flow.md) | [Index](README.md) | Next: [Structs and methods](05-structs.md)
