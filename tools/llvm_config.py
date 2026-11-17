@@ -32,6 +32,7 @@ CHARMI_LLVM_CONFIG)` and exits 0, unless `CHARMI_REQUIRE_LLVM=1`, when it
 exits 1; the other modes exit 1 with a message on stderr.
 """
 
+import glob
 import os
 import shutil
 import subprocess
@@ -52,6 +53,12 @@ COMPONENTS = [
     "aarch64codegen", "aarch64asmparser", "aarch64desc", "aarch64info",
     "webassemblycodegen", "webassemblydesc", "webassemblyinfo",
 ]
+
+# libclang (`charmc bindgen`, charmc/src/bindgen/clang.charmi) is linked statically: a static executable has no
+# `dlopen` (D-3396).  Its archives are the entry's `libclang*.a`, grouped (they reference each other), over every
+# LLVM component (clang's front end reaches far beyond std.llvm's).  The linker takes only the members referenced.
+CLANG_ARCHIVES = "libclang*.a"
+CLANG_COMPONENTS = ["all"]
 
 SKIP_MESSAGE = "llvm: skipped (no LLVM 22.1; set CHARMI_LLVM_CONFIG)"
 
@@ -202,8 +209,18 @@ def link_words(config: str, mode: str) -> list[str]:
         raise RuntimeError(f"{config} is not tools/llvm_static_build.py's entry: Linux links are static against "
                            "LLVM-libc (run `make vendored`)")
     words += run_config(config, ["--link-static", "--ldflags"]).split()  # -L<libdir>: the entry is not on any path
-    words += run_config(config, ["--link-static", "--libs"] + COMPONENTS).split()
+    words += clang_words(config)
+    words += run_config(config, ["--link-static", "--libs"] + COMPONENTS + CLANG_COMPONENTS).split()
     return words + llvm_libc_runtime_words(mode == "cc")
+
+
+def clang_words(config: str) -> list[str]:
+    """The static entry's clang archives, as one archive group: libclang's C API and the clang libraries it needs."""
+    libdir = run_config(config, ["--libdir"])
+    archives = sorted(glob.glob(os.path.join(libdir, CLANG_ARCHIVES)))
+    if not archives:
+        raise RuntimeError(f"{libdir} has no {CLANG_ARCHIVES}: rebuild the entry (tools/llvm_static_build.py)")
+    return ["-Wl,--start-group"] + archives + ["-Wl,--end-group"]
 
 
 def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
