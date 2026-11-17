@@ -1,0 +1,480 @@
+// std.pipe's crypto layers over std.crypto (aws-lc): `auth.Hash` (a transcript both ends agree on, FIPS 180-2's
+// "abc" in the module's own tests), `auth.Mac` (a tag per frame; tampered, replayed and reflected frames refused,
+// and every frame after them), `auth.Signed` with Ed25519 and ECDSA P-256 (a frame that does not verify never reaches
+// the layer above), `cipher.Handshake` (RFC 7748's keys: the derived key is HKDF-SHA-256 of RFC 7748's shared
+// secret over both hellos), and `cipher.Rekeyed` (rekeying after N frames, after N bytes and on demand, read
+// one byte at a time across every key boundary; the same body under counter 0 of two keys seals differently;
+// a reader whose bound the writer overruns refuses the frame).
+// expect-output:
+// hash: [hello] [world] | none
+// hash: both ends agree: true, and it is SHA-256 of the wire: true
+// mac: 74 bytes for two 3-byte frames (2 + 3 + 32 each)
+// mac: server got [one] [two] | none
+// mac: client got [ack] | none
+// mac tampered: | hmac-sha-256: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// mac after it: | hmac-sha-256: frame 1: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// mac replayed: [aaa] | hmac-sha-256: frame 1: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// mac reflected: | hmac-sha-256: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// ed25519: server got [signed] [sealed] | none
+// ed25519: client got [reply] | none
+// tampered: | ed25519: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// wrong key: | ed25519: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// ecdsa-p256: server got [signed] [sealed] | none
+// ecdsa-p256: client got [reply] | none
+// tampered: | ecdsa-p256: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// wrong key: | ecdsa-p256: frame 0: authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)
+// handshake: hellos are RFC 7748's public values: true
+// handshake: both keys are HKDF of RFC 7748's shared secret: true true
+// handshake over the stack: server got [secret] | none
+// short hello: size 5, expected 32
+// rekey every 3 frames and on demand, one byte at a time: [f0] [f1] [f2] [f3] [f4] [f5] [f6] [f7] [f8] | none
+// rekey: client got [back] | none
+// rekey: counter 0 of two keys seals differently: true
+// rekey every 10 bytes: [abcd] [efgh] [ijkl] [mnop] [qrst] | none
+// bound overrun: [a] [b] | chacha20-poly1305: frame 2: invalid value 0, expected 1
+import std.collections.List
+import std.crypto
+import std.crypto.hash
+import std.crypto.kdf
+import std.crypto.secret.Secret
+import std.crypto.sign
+import std.crypto.sign.ecdsa
+import std.env.Env
+import std.heap
+import std.io
+import std.pipe
+import std.pipe.auth
+import std.pipe.cipher
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 4096
+}
+const F = Framing { prefix: .U16, max_bytes: None, min: 1, max: 4096 }
+
+// A stack with a transcript hash below the framer and the layer `A` (off until switched on) above it.
+fn Link(comptime A: type) type {
+    pipe.Stack(
+        struct {
+            pub sum: auth.Hash(.Sha256),
+            pub framing: pipe.Framed(P, F),
+            pub layer: pipe.Switch(A),
+        },
+    )
+}
+
+const MacC = auth.Mac(.Sha256, .Client)
+const MacS = auth.Mac(.Sha256, .Server)
+const SealC = cipher.ChaCha20Poly1305(.Client)
+const SealS = cipher.ChaCha20Poly1305(.Server)
+const EVERY_3 = cipher.Rekey { frames: 3, bytes: 1 << 20 }
+const RekeyC = cipher.Rekeyed(.ChaCha20Poly1305, .Client, EVERY_3)
+const RekeyS = cipher.Rekeyed(.ChaCha20Poly1305, .Server, EVERY_3)
+
+// RFC 7748 6.1.
+const ALICE_SK = x"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+const ALICE_PK = x"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+const BOB_SK = x"5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+const BOB_PK = x"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+const SHARED = x"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut stdout))
+    env.finish()
+    r
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    transcript(w)?
+    macs(w)?
+    signed(sign.Ed25519, w)?
+    signed(ecdsa.EcdsaP256, w)?
+    handshake(env, w)?
+    rekeying(w)
+}
+
+fn key32(seed: u8) Secret(32) {
+    var k: [32]u8 = [seed] ** 32
+    Secret(32).take(&mut k)
+}
+
+// The key pair of `seed` under `S` (Ed25519 or ECDSA P-256).
+fn make_pair(comptime S: type, seed: u8) !auth.Signed(S, .Client).Pair {
+    let k = key32(seed)
+    comptime if S == sign.Ed25519 {
+        let kp = sign.Ed25519.from_seed(&k)
+        k.deinit()
+        Ok(kp)
+    } else {
+        let kp = S.KeyPair.from_secret(&k)
+        k.deinit()
+        Ok(kp?)
+    }
+}
+
+// Moves what `tx` wrote into `rx`.
+fn deliver(comptime T: type, comptime R: type, tx: &mut T, rx: &mut R) !void {
+    rx.feed(tx.output())?
+    tx.consume_all_output()
+    Ok()
+}
+
+// Every whole frame `rx` has, then what stopped it.
+fn drain(comptime S: type, rx: &mut S, w: dyn io.Writer) !void {
+    loop {
+        match rx.next() {
+            Ok(Some(f)) => w.print(" [{}]", f)?,
+            Ok(None) => return w.print(" | none\n"),
+            Err(e) => return w.print(" | {}\n", e),
+        }
+    }
+}
+
+// XORs byte `i` of `b` with `bits` (nothing past the end).
+fn flip(b: &mut List(u8), i: usize, bits: u8) void {
+    let s = b.as_mut_slice()
+    if i < s.len { s[i] = s[i] ^ bits }
+}
+
+// Feeds `bytes` to `rx` and prints what it reads, after `label`.
+fn read_bytes(comptime S: type, rx: &mut S, label: []u8, bytes: []u8, w: dyn io.Writer) !void {
+    rx.feed(bytes)?
+    w.print("{}:", label)?
+    drain(S, rx, w)
+}
+
+fn transcript(w: dyn io.Writer) !void {
+    var tx = Link(MacC).init(heap.page())
+    defer tx.deinit()
+    var rx = Link(MacS).init(heap.page())
+    defer rx.deinit()
+    tx.write_frame("hello")?
+    tx.write_frame("world")?
+    let wire = hash.sha256(tx.output())
+    deliver(Link(MacC), Link(MacS), &mut tx, &mut rx)?
+    w.print("hash:")?
+    drain(Link(MacS), &mut rx, w)?
+    w.print(
+        "hash: both ends agree: {}, and it is SHA-256 of the wire: {}\n",
+        rx.reading.sum.digest().eq(&tx.writing.sum.digest()),
+        rx.reading.sum.digest().eq(&wire),
+    )
+}
+
+// A client's MAC'd stream of `frames`, into `out`.
+fn tagged(frames: [][]u8, out: &mut List(u8)) !void {
+    var c = Link(MacC).init(heap.page())
+    defer c.deinit()
+    c.enable_key(MacC, key32(9))?
+    for f in frames { c.write_frame(f)? }
+    out.extend_from_slice(c.output())?
+    Ok()
+}
+
+fn mac_server() !Link(MacS) {
+    var s = Link(MacS).init(heap.page())
+    match s.enable_key(MacS, key32(9)) {
+        Ok(_) => Ok(s),
+        Err(e) => {
+            s.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn macs(w: dyn io.Writer) !void {
+    var c = Link(MacC).init(heap.page())
+    defer c.deinit()
+    var s = mac_server()?
+    defer s.deinit()
+    c.enable_key(MacC, key32(9))?
+    c.write_frame("one")?
+    c.write_frame("two")?
+    let sent = c.output().len
+    w.print("mac: {} bytes for two 3-byte frames (2 + 3 + 32 each)\n", sent)?
+    deliver(Link(MacC), Link(MacS), &mut c, &mut s)?
+    w.print("mac: server got")?
+    drain(Link(MacS), &mut s, w)?
+    s.write_frame("ack")?
+    deliver(Link(MacS), Link(MacC), &mut s, &mut c)?
+    w.print("mac: client got")?
+    drain(Link(MacC), &mut c, w)?
+
+    var bytes = List(u8).init(heap.page())
+    defer bytes.deinit()
+    tagged(&["aaa", "bbb"], &mut bytes)?
+    var bad = List(u8).init(heap.page())
+    defer bad.deinit()
+    bad.extend_from_slice(bytes.as_slice())?
+    flip(&mut bad, 2, 1)
+    var s1 = mac_server()?
+    defer s1.deinit()
+    read_bytes(Link(MacS), &mut s1, "mac tampered", bad.as_slice(), w)?
+    w.print("mac after it:")?
+    drain(Link(MacS), &mut s1, w)?
+
+    var once = List(u8).init(heap.page())
+    defer once.deinit()
+    tagged(&["aaa"], &mut once)?
+    bad.clear()
+    bad.extend_from_slice(once.as_slice())?
+    bad.extend_from_slice(once.as_slice())?
+    var s2 = mac_server()?
+    defer s2.deinit()
+    read_bytes(Link(MacS), &mut s2, "mac replayed", bad.as_slice(), w)?
+
+    // The client's own frames sent back to it.
+    var c2 = Link(MacC).init(heap.page())
+    defer c2.deinit()
+    c2.enable_key(MacC, key32(9))?
+    read_bytes(Link(MacC), &mut c2, "mac reflected", once.as_slice(), w)
+}
+
+fn signed(comptime S: type, w: dyn io.Writer) !void {
+    const SigC = auth.Signed(S, .Client)
+    const SigS = auth.Signed(S, .Server)
+    let mine = make_pair(S, 1)?
+    let theirs = match make_pair(S, 2) {
+        Ok(p) => p,
+        Err(e) => {
+            mine.deinit()
+            return Err(e)
+        },
+    }
+    let mine_pk = mine.public()
+    let theirs_pk = theirs.public()
+    var c = Link(SigC).init(heap.page())
+    defer c.deinit()
+    var s = Link(SigS).init(heap.page())
+    defer s.deinit()
+    let on_c = c.enable_each(SigC, SigC.verifying(theirs_pk), SigC.signing(mine))
+    let on_s = s.enable_each(SigS, SigS.verifying(mine_pk), SigS.signing(theirs))
+    on_c?
+    on_s?
+    c.write_frame("signed")?
+    c.write_frame("sealed")?
+    var bytes = List(u8).init(heap.page())
+    defer bytes.deinit()
+    bytes.extend_from_slice(c.output())?
+    deliver(Link(SigC), Link(SigS), &mut c, &mut s)?
+    w.print("{}: server got", SigC.NAME)?
+    drain(Link(SigS), &mut s, w)?
+    s.write_frame("reply")?
+    deliver(Link(SigS), Link(SigC), &mut s, &mut c)?
+    w.print("{}: client got", SigC.NAME)?
+    drain(Link(SigC), &mut c, w)?
+
+    // Reading-only stacks: both directions verify.
+    flip(&mut bytes, 3, 0x20)
+    var s1 = Link(SigS).init(heap.page())
+    defer s1.deinit()
+    s1.enable_each(SigS, SigS.verifying(mine_pk), SigS.verifying(mine_pk))?
+    read_bytes(Link(SigS), &mut s1, "tampered", bytes.as_slice(), w)?
+
+    // The right frames under the wrong public key.
+    flip(&mut bytes, 3, 0x20)
+    let other = make_pair(S, 3)?
+    let other_pk = other.public()
+    other.deinit()
+    var s2 = Link(SigS).init(heap.page())
+    defer s2.deinit()
+    s2.enable_each(SigS, SigS.verifying(other_pk), SigS.verifying(other_pk))?
+    read_bytes(Link(SigS), &mut s2, "wrong key", bytes.as_slice(), w)
+}
+
+// Switches `A` on in `link` with the key a handshake gave (a failed handshake is its error).
+fn keyed(comptime T: type, comptime A: type, link: &mut T, key: pipe.Reject!Secret(32)) !void {
+    match key {
+        Ok(k) => {
+            link.enable_key(A, k)?
+            Ok()
+        },
+        Err(e) => Err(e),
+    }
+}
+
+// Whether `key` is HKDF-SHA-256 of RFC 7748's shared secret over `info` (consumes it).
+fn is_rfc_key(key: pipe.Reject!Secret(32), info: []u8) bool {
+    match key {
+        Ok(k) => {
+            let same = match kdf.hkdf(.Sha256, 32, SHARED, "", info) {
+                Ok(want) => {
+                    let r = k.eq(&want)
+                    want.deinit()
+                    r
+                },
+                Err(_) => false,
+            }
+            k.deinit()
+            same
+        },
+        Err(_) => false,
+    }
+}
+
+fn handshake(env: &Env, w: dyn io.Writer) !void {
+    var info = List(u8).init(heap.page())
+    defer info.deinit()
+    info.extend_from_slice("charmi pipe handshake v1 ")?
+    info.extend_from_slice(ALICE_PK)?
+    info.extend_from_slice(BOB_PK)?
+    let a = Secret(32).from(ALICE_SK)
+    let b = Secret(32).from(BOB_SK)
+    let hc = cipher.Handshake(SealC).from_secret(&a)
+    let hs = cipher.Handshake(SealS).from_secret(&b)
+    a.deinit()
+    b.deinit()
+    let alice_pk: []u8 = ALICE_PK
+    let bob_pk: []u8 = BOB_PK
+    let hellos_match = &hc.hello() == alice_pk and &hs.hello() == bob_pk
+    let kc = hc.finish(BOB_PK)
+    let ks = hs.finish(ALICE_PK)
+    let client_ok = is_rfc_key(kc, info.as_slice())
+    let server_ok = is_rfc_key(ks, info.as_slice())
+    w.print("handshake: hellos are RFC 7748's public values: {}\n", hellos_match)?
+    w.print(
+        "handshake: both keys are HKDF of RFC 7748's shared secret: {} {}\n",
+        client_ok,
+        server_ok,
+    )?
+
+    // Hellos as frames, fresh secrets from the environment, then sealed frames.
+    var c = Link(SealC).init(heap.page())
+    defer c.deinit()
+    var s = Link(SealS).init(heap.page())
+    defer s.deinit()
+    let h1 = cipher.Handshake(SealC).start(env)?
+    let h2 = match cipher.Handshake(SealS).start(env) {
+        Ok(h) => h,
+        Err(e) => {
+            h1.deinit()
+            return Err(e)
+        },
+    }
+    let hello1 = h1.hello()
+    let hello2 = h2.hello()
+    let wrote1 = c.write_frame(&hello1)
+    let wrote2 = s.write_frame(&hello2)
+    let peer_of_1 = hello_of(Link(SealS), &mut s, Link(SealC), &mut c)
+    let peer_of_2 = hello_of(Link(SealC), &mut c, Link(SealS), &mut s)
+    let on1 = keyed(Link(SealC), SealC, &mut c, h1.finish(&peer_of_1))
+    let on2 = keyed(Link(SealS), SealS, &mut s, h2.finish(&peer_of_2))
+    wrote1?
+    wrote2?
+    on1?
+    on2?
+    c.write_frame("secret")?
+    deliver(Link(SealC), Link(SealS), &mut c, &mut s)?
+    w.print("handshake over the stack: server got")?
+    drain(Link(SealS), &mut s, w)?
+
+    let h3 = cipher.Handshake(SealC).start(env)?
+    match h3.finish("short") {
+        Ok(k) => {
+            k.deinit()
+            w.print("short hello: accepted\n")
+        },
+        Err(e) => w.print("short hello: {}\n", e),
+    }
+}
+
+// The hello `from` wrote, as `to` reads it (zeros when it does not arrive).
+fn hello_of(comptime F: type, from: &mut F, comptime T: type, to: &mut T) [cipher.HELLO_LEN]u8 {
+    var hello: [cipher.HELLO_LEN]u8 = [0u8] ** cipher.HELLO_LEN
+    if to.feed(from.output()) is Err(_) { return hello }
+    from.consume_all_output()
+    match to.next() {
+        Ok(Some(f)) => {
+            for i in 0..cipher.HELLO_LEN { hello[i] = *(f.get(i) ?? return hello) }
+        },
+        _ => {},
+    }
+    hello
+}
+
+fn rekeying(w: dyn io.Writer) !void {
+    var c = Link(RekeyC).init(heap.page())
+    defer c.deinit()
+    var s = Link(RekeyS).init(heap.page())
+    defer s.deinit()
+    c.enable_key(RekeyC, key32(4))?
+    s.enable_key(RekeyS, key32(4))?
+    for i in 0u8..5 {
+        let body = [102u8, 48u8 +% i]
+        c.write_frame(&body)?
+    }
+    c.rekey(RekeyC)?
+    for i in 5u8..9 {
+        let body = [102u8, 48u8 +% i]
+        c.write_frame(&body)?
+    }
+    let out = c.output()
+    w.print("rekey every 3 frames and on demand, one byte at a time:")?
+    for k in 0..out.len {
+        s.feed(out.slice(k, k +% 1) ?? "")?
+        loop {
+            match s.next()? {
+                Some(f) => w.print(" [{}]", f)?,
+                None => break,
+            }
+        }
+    }
+    w.print(" | none\n")?
+    c.consume_all_output()
+    s.write_frame("back")?
+    deliver(Link(RekeyS), Link(RekeyC), &mut s, &mut c)?
+    w.print("rekey: client got")?
+    drain(Link(RekeyC), &mut c, w)?
+
+    // Every frame under a new key: the same body at counter 0 seals differently.
+    const EACH = cipher.Rekeyed(.ChaCha20Poly1305, .Client, cipher.Rekey {
+        frames: 1,
+        bytes: 1 << 20
+    })
+    var e = Link(EACH).init(heap.page())
+    defer e.deinit()
+    e.enable_key(EACH, key32(4))?
+    e.write_frame("same")?
+    let n = e.output().len
+    e.write_frame("same")?
+    let both = e.output()
+    w.print(
+        "rekey: counter 0 of two keys seals differently: {}\n",
+        (both.slice(2, n) ?? "") != (both.slice(n +% 2, both.len) ?? ""),
+    )?
+
+    // A byte bound: 4-byte frames, a new key after 10 bytes.
+    const BYTES_C = cipher.Rekeyed(.Aes256Gcm, .Client, cipher.Rekey { frames: 1000, bytes: 10 })
+    const BYTES_S = cipher.Rekeyed(.Aes256Gcm, .Server, cipher.Rekey { frames: 1000, bytes: 10 })
+    var bc = Link(BYTES_C).init(heap.page())
+    defer bc.deinit()
+    var bs = Link(BYTES_S).init(heap.page())
+    defer bs.deinit()
+    bc.enable_key(BYTES_C, key32(5))?
+    bs.enable_key(BYTES_S, key32(5))?
+    for f in ["abcd", "efgh", "ijkl", "mnop", "qrst"] { bc.write_frame(f)? }
+    deliver(Link(BYTES_C), Link(BYTES_S), &mut bc, &mut bs)?
+    w.print("rekey every 10 bytes:")?
+    drain(Link(BYTES_S), &mut bs, w)?
+
+    // The writer keeps a key for 5 frames, the reader allows 3.
+    const LONG = cipher.Rekeyed(.ChaCha20Poly1305, .Client, cipher.Rekey {
+        frames: 5,
+        bytes: 1 << 20
+    })
+    var lc = Link(LONG).init(heap.page())
+    defer lc.deinit()
+    var ls = Link(RekeyS).init(heap.page())
+    defer ls.deinit()
+    lc.enable_key(LONG, key32(6))?
+    ls.enable_key(RekeyS, key32(6))?
+    for f in ["a", "b", "c", "d"] { lc.write_frame(f)? }
+    deliver(Link(LONG), Link(RekeyS), &mut lc, &mut ls)?
+    w.print("bound overrun:")?
+    drain(Link(RekeyS), &mut ls, w)
+}
