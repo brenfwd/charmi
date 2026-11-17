@@ -60,6 +60,17 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("/cxx/lib/libc++.a", words)
         self.assertIn("/libc/lib/libc.a", words)
 
+    def test_system_libs_resolve_to_llvm_libc_not_the_host(self) -> None:
+        # -lm once found the host's libm-2.43.a (glibc: undefined _dl_x86_cpu_features)
+        words = llvm_static_build.link_flags("/libc", "/lld", "/stubs").split()
+        self.assertLess(words.index("-L/libc/lib"), words.index("/libc/lib/crt1.o"))
+        self.assertIn("-L/stubs", words)
+        with tempfile.TemporaryDirectory() as tmp:
+            llvm_static_build.write_stub_system_libs(tmp)
+            for name in llvm_static_build.STUB_SYSTEM_LIBS:
+                with open(os.path.join(tmp, name), "rb") as f:
+                    self.assertEqual(f.read(), b"!<arch>\n")
+
     def test_check_entry_names_what_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             self.assertIn("libLLVMCore.a", llvm_static_build.check_entry(d))

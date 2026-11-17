@@ -170,12 +170,30 @@ def compile_flags(arch: str, libc_dir: str, libcxx: str, resource_dir: str, lto:
             + (" " + LTO_FLAG if lto else ""))
 
 
-def link_flags(libc_dir: str, lld: str) -> str:
+# The system libraries LLVM's cmake links by name (LLVM_SYSTEM_LIBS: -lpthread -lrt -ldl -lm).  LLVM-libc's libc.a
+# holds what they would; libm.a is the entry's own.  Without a directory holding them ahead of the linker's default
+# paths, lld takes the host's glibc archives (libm-2.43.a: undefined _dl_x86_cpu_features).
+STUB_SYSTEM_LIBS = ("libpthread.a", "librt.a", "libdl.a")
+EMPTY_ARCHIVE = b"!<arch>\n"
+
+
+def write_stub_system_libs(stub_dir: str) -> None:
+    """``stub_dir`` with an empty archive for each of ``STUB_SYSTEM_LIBS``."""
+    os.makedirs(stub_dir, exist_ok=True)
+    for name in STUB_SYSTEM_LIBS:
+        with open(os.path.join(stub_dir, name), "wb") as f:
+            f.write(EMPTY_ARCHIVE)
+
+
+def link_flags(libc_dir: str, lld: str, stub_dir: str = "") -> str:
     """The executable link flags before the objects: a ``-static -nostdlib`` link from the LLVM-libc entry's start
-    files (``runtime_libs`` ends it), so cmake's checks, the tablegens and llvm-config are fully static programs."""
+    files (``runtime_libs`` ends it), so cmake's checks, the tablegens and llvm-config are fully static programs.
+    ``-l`` names resolve in the entry's lib directory and ``stub_dir`` (``write_stub_system_libs``, LLVM's own
+    build), never the host's."""
     lib = os.path.join(libc_dir, "lib")
-    head = "-static -nostdlib --ld-path=" + lld + " " + os.path.join(lib, "crt1.o") + " " + os.path.join(lib, "crti.o")
-    return head
+    search = " -L" + lib + (" -L" + stub_dir if stub_dir else "")
+    return ("-static -nostdlib --ld-path=" + lld + search + " " + os.path.join(lib, "crt1.o") + " "
+            + os.path.join(lib, "crti.o"))
 
 
 def runtime_libs(arch: str, libc_dir: str, libcxx: str) -> str:
@@ -186,9 +204,10 @@ def runtime_libs(arch: str, libc_dir: str, libcxx: str) -> str:
     return "-Wl,--start-group " + " ".join(archives[:-1]) + " -Wl,--end-group " + archives[-1]
 
 
-def cmake_args(arch: str, src: str, inst: str, libc_dir: str, libcxx: str, clang: str, ninja: str, lto: bool) -> list[str]:
+def cmake_args(arch: str, src: str, inst: str, libc_dir: str, libcxx: str, clang: str, ninja: str, lto: bool,
+               stub_dir: str) -> list[str]:
     flags = compile_flags(arch, libc_dir, libcxx, ob.clang_resource_dir(clang), lto)
-    head = link_flags(libc_dir, find_lld())
+    head = link_flags(libc_dir, find_lld(), stub_dir)
     libs = runtime_libs(arch, libc_dir, libcxx)
     args = ["-S", os.path.join(src, "llvm"), "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja,
             "-DCMAKE_INSTALL_PREFIX=" + inst, "-DLLVM_HOST_TRIPLE=" + ob.TRIPLE[arch],
@@ -235,7 +254,9 @@ def build_locked(arch: str, jobs: int, keep: bool, libc_dir: str, libcxx: str, c
                SOURCE_DATE_EPOCH=ob.SOURCE_DATE_EPOCH, LC_ALL="C")
     env["PATH"] = os.path.dirname(ninja) + os.pathsep + env.get("PATH", "")
     inst = os.path.join(build_dir, "install")
-    args = cmake_args(arch, src, inst, libc_dir, libcxx, clang, ninja, lto)
+    stub_dir = os.path.join(build_dir, "system-libs")
+    write_stub_system_libs(stub_dir)
+    args = cmake_args(arch, src, inst, libc_dir, libcxx, clang, ninja, lto, stub_dir)
     ob.run([cmake] + args + ["-DLLVM_PARALLEL_COMPILE_JOBS=" + str(jobs)], build_dir, env)
     ob.run([ninja, "-j", str(jobs), "install", "llvm-config"], build_dir, env)
     shutil.copytree(os.path.join(inst, "lib"), os.path.join(entry, "lib"), symlinks=True,
