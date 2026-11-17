@@ -27,6 +27,19 @@ from tests import compiler  # noqa: E402
 TIMEOUT = 900
 
 
+class ArchiveTests(unittest.TestCase):
+    """macOS's ar has no ``D`` modifier (`make vendored` failed there, 2026-11-17)."""
+
+    def test_darwin_ar_zeroes_dates_through_the_environment(self):
+        cmd, env = sqlite_build.deterministic_ar("ar", "lib.a", "x.o", "darwin")
+        self.assertEqual(cmd, ["ar", "rcs", "lib.a", "x.o"])
+        self.assertEqual(env, {"ZERO_AR_DATE": "1"})
+
+    def test_gnu_ar_takes_the_d_modifier(self):
+        self.assertEqual(sqlite_build.deterministic_ar("ar", "lib.a", "x.o", "linux"),
+                         (["ar", "rcsD", "lib.a", "x.o"], {}))
+
+
 class PinTests(unittest.TestCase):
     def test_the_pin_is_well_formed(self):
         pin = deps.manifest()["sqlite"]

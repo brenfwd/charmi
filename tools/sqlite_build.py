@@ -119,6 +119,14 @@ def build(target: str, cache: str, libc_dir: str) -> str:
         return build_locked(target, libc_dir, clang, lrecipe, rhash, entry)
 
 
+def deterministic_ar(ar: str, archive: str, obj: str, platform: str) -> tuple[list[str], dict[str, str]]:
+    """The command (and extra environment) that archives ``obj`` with zero timestamps and ids: GNU and
+    LLVM ar take the ``D`` modifier; macOS's cctools ar has none and reads ``ZERO_AR_DATE`` instead."""
+    if platform == "darwin":
+        return [ar, "rcs", archive, obj], {"ZERO_AR_DATE": "1"}
+    return [ar, "rcsD", archive, obj], {}
+
+
 def build_locked(target: str, libc_dir: str, clang: str, lrecipe: str, rhash: str, entry: str) -> str:
     src = deps.fetch("sqlite", deps.manifest())
     build_dir = entry + ".build"
@@ -131,7 +139,8 @@ def build_locked(target: str, libc_dir: str, clang: str, lrecipe: str, rhash: st
     ob.run([clang, "-c", "-I" + src, "-o", obj] + flags + [SHIM], build_dir, env)
     lib = os.path.join(entry, "lib")
     os.makedirs(lib)
-    subprocess.run([ob.find_tools().ar, "rcsD", os.path.join(lib, "libsqlite3.a"), obj], check=True)
+    ar_cmd, ar_env = deterministic_ar(ob.find_tools().ar, os.path.join(lib, "libsqlite3.a"), obj, sys.platform)
+    subprocess.run(ar_cmd, env=dict(env, **ar_env), check=True)
     os.makedirs(os.path.join(entry, "include"))
     shutil.copy2(os.path.join(src, "sqlite3.h"), os.path.join(entry, "include", "sqlite3.h"))
     with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
