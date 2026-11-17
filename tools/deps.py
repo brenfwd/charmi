@@ -25,6 +25,7 @@ Stdlib only; ``./x deps`` runs it.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -90,13 +92,81 @@ def is_file(d: dict[str, str]) -> bool:
     return d.get("unpack", True) is False
 
 
+RELEASE_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)$")
+
+
+class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """An asset download redirects to object storage, which rejects a GitHub token."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            new.headers.pop("Authorization", None)
+        return new
+
+
+def open_url(req: urllib.request.Request):  # type: ignore[no-untyped-def]
+    """The response for ``req`` (tests replace this)."""
+    return urllib.request.build_opener(_DropAuthOnRedirect).open(req)
+
+
+def github_token() -> str:
+    """$GITHUB_TOKEN, else $GH_TOKEN, else `gh auth token`; empty when there is none."""
+    for var in ("GITHUB_TOKEN", "GH_TOKEN"):
+        if os.environ.get(var):
+            return os.environ[var]
+    try:
+        out = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def save(url: str, part: str, headers: dict[str, str]) -> None:
+    with open_url(urllib.request.Request(url, headers=headers)) as resp, open(part, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
+def download_github_asset(m: re.Match[str], token: str, part: str) -> None:
+    """A release asset of a private repository: the API lists the release's assets, then serves the asset."""
+    owner, repo, tag, asset = m.groups()
+    auth = {"Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"}
+    api = f"https://api.github.com/repos/{owner}/{repo}/releases"
+    listing = urllib.request.Request(f"{api}/tags/{tag}", headers={**auth, "Accept": "application/vnd.github+json"})
+    with open_url(listing) as r:
+        ids = [a["id"] for a in json.load(r)["assets"] if a["name"] == asset]
+    if not ids:
+        raise OSError(f"release {tag} of {owner}/{repo} has no asset {asset}")
+    save(f"{api}/assets/{ids[0]}", part, {**auth, "Accept": "application/octet-stream"})
+
+
+def download_url(url: str, part: str) -> None:
+    """The url's bytes into ``part``.  A github.com release asset is fetched through the API when GITHUB_TOKEN or
+    GH_TOKEN is set, or after a plain 401/403/404 (a private repository answers 404) with `gh auth token`."""
+    m = RELEASE_URL.match(url)
+    token = ""
+    if m and (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")):
+        token = github_token()
+    else:
+        try:
+            return save(url, part, {})
+        except urllib.error.HTTPError as exc:
+            if not m or exc.code not in (401, 403, 404):
+                raise
+            token = github_token()
+            if not token:
+                raise OSError(f"{exc} (private repository? set GITHUB_TOKEN or run `gh auth login`)") from exc
+    assert m
+    download_github_asset(m, token, part)
+
+
 def download(name: str, d: dict[str, str], part: str) -> None:
     """The url's bytes into ``part``, else the ``git`` fallback's; fatal when neither is reachable."""
     sys.stderr.write(f"deps: downloading {d['url']}\n")
     try:
-        urllib.request.urlretrieve(d["url"], part)
+        download_url(d["url"], part)
         return
-    except OSError as exc:
+    except (OSError, ValueError, KeyError) as exc:
         if os.path.exists(part):
             os.unlink(part)
         if not d.get("git"):

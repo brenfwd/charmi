@@ -9,11 +9,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
 
 import deps
 
@@ -96,6 +102,72 @@ class FetchTests(TmpCase):
         d = file_dep("/nonexistent/charmc.wasm.gz", deps.sha256_of(src))
         with open(deps.adopt(SEED, d, src, self.cache), "rb") as f:
             self.assertEqual(f.read(), b"built")
+
+
+class FakeResponse(io.BytesIO):
+    pass  # BytesIO is already a context manager
+
+
+class PrivateReleaseTests(TmpCase):
+    """A private repository's release asset answers 404 unauthenticated; the API serves it with a token."""
+
+    URL = "https://github.com/o/r/releases/download/seed-1/charmc.wasm.gz"
+    BODY = b"private seed"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.requests: list[tuple[str, dict[str, str]]] = []
+        self.token = "tok"
+        env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
+        for patcher in (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(deps, "open_url", self.fake_open),
+            mock.patch.object(deps, "github_token", lambda: os.environ.get("GITHUB_TOKEN") or self.token),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_open(self, req: urllib.request.Request) -> FakeResponse:
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.requests.append((req.full_url, headers))
+        if req.full_url == self.URL:
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"Not Found"))  # type: ignore[arg-type]
+        if req.full_url.endswith("/releases/tags/seed-1"):
+            return FakeResponse(json.dumps({"assets": [{"name": "x", "id": 1}, {"name": "charmc.wasm.gz", "id": 7}]}).encode())
+        if req.full_url.endswith("/releases/assets/7"):
+            return FakeResponse(self.BODY)
+        raise AssertionError(req.full_url)
+
+    def dep(self, sha: str) -> dict[str, str]:
+        return {"version": "1", "url": self.URL, "sha256": sha, "unpack": False}  # type: ignore[dict-item]
+
+    def test_404_then_authenticated_api_download(self) -> None:
+        got = deps.fetch(SEED, {SEED: self.dep(hashlib.sha256(self.BODY).hexdigest())}, self.cache)
+        with open(got, "rb") as f:
+            self.assertEqual(f.read(), self.BODY)
+        self.assertEqual(self.requests[0][0], self.URL)
+        self.assertNotIn("authorization", self.requests[0][1])
+        self.assertEqual(self.requests[-1][1]["authorization"], "Bearer tok")
+        self.assertEqual(self.requests[-1][1]["accept"], "application/octet-stream")
+
+    def test_env_token_skips_the_plain_fetch(self) -> None:
+        os.environ["GITHUB_TOKEN"] = "envtok"
+        deps.fetch(SEED, {SEED: self.dep(hashlib.sha256(self.BODY).hexdigest())}, self.cache)
+        self.assertNotEqual(self.requests[0][0], self.URL)
+        self.assertEqual(self.requests[0][1]["authorization"], "Bearer envtok")
+
+    def test_authenticated_hash_mismatch_is_rejected(self) -> None:
+        d = self.dep("0" * 64)
+        with self.assertRaises(SystemExit) as e:
+            deps.fetch(SEED, {SEED: d}, self.cache)
+        self.assertIn("sha256", str(e.exception))
+        self.assertFalse(os.path.exists(os.path.join(deps.entry_dir(SEED, d, self.cache), "COMPLETE")))
+
+    def test_no_token_is_fatal_with_a_hint(self) -> None:
+        self.token = ""
+        with self.assertRaises(SystemExit) as e:
+            deps.fetch(SEED, {SEED: self.dep("0" * 64)}, self.cache)
+        self.assertIn("gh auth login", str(e.exception))
 
 
 class BootstrapTests(TmpCase):
