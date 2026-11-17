@@ -59,4 +59,5 @@ def main(allow_path, raw_path):
     open(raw_path, "w").write("".join(out))
 
 
-main(*sys.argv[1:3])
+if __name__ == "__main__":
+    main(*sys.argv[1:3])

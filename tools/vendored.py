@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fetches and builds the vendored libraries charmc links: LLVM-libc, aws-lc, SQLite and libc++ (third_party/deps.toml), and
+"""Fetches and builds the vendored libraries charmc links: LLVM-libc, aws-lc, libc++ and every `build = "c-sources"`
+library of third_party/deps.toml (SQLite, BLAKE2, zlib, zstd: tools/cdep_build.py), and
 fetches the wasm seed the bootstrap starts from (the deps.toml `seed` entry, for the build host).
 
     uv run --group libcbuild python tools/vendored.py [--targets host|all|T,T...] [--check]
@@ -8,12 +9,12 @@ fetches the wasm seed the bootstrap starts from (the deps.toml `seed` entry, for
 host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/targets.py ``SUPPORTED``), spelled
 ``x86_64-linux``, ``aarch64-linux``, ``aarch64-macos``, ``wasm32-wasi``:
 
-* a Linux target: LLVM-libc (tools/llvm_libc_build.py), then aws-lc, SQLite and the C++ runtime (libc++,
-  libc++abi, libunwind: tools/libcxx_build.py) against it, for static links (every Linux build is static:
+* a Linux target: LLVM-libc (tools/llvm_libc_build.py), then aws-lc, the C++ runtime (libc++, libc++abi,
+  libunwind: tools/libcxx_build.py) and the `c-sources` libraries of `targets` "linux" against it, for static links (every Linux build is static:
   there are no Linux ``host`` entries);
-* ``aarch64-macos``: the ``host`` entries of aws-lc and SQLite, built on a Mac only (macOS has no static libc);
-* ``wasm32-wasi``: the pinned wasi-sdk (tools/wasi_sdk.py) and aws-lc for wasm32 (libcrypto and libssl; SQLite has
-  no wasm32 entry yet).
+* ``aarch64-macos``: the ``host`` entries of aws-lc and the "macos" `c-sources` libraries, built on a Mac only (macOS has no static libc);
+* ``wasm32-wasi``: the pinned wasi-sdk (tools/wasi_sdk.py) and aws-lc for wasm32 (libcrypto) and the "wasm32" `c-sources`
+  libraries (SQLite has no wasm32 entry yet).
 
 ``all`` is every target this host can build: Linux builds both Linux targets (LLVM-libc cross-builds) and wasm32; a
 Mac builds its own target and wasm32.  Every builder is cached and idempotent, so a built target costs a few
@@ -24,6 +25,7 @@ with this command.
 
 from __future__ import annotations
 
+import functools
 import os
 import subprocess
 import sys
@@ -33,17 +35,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import awslc_build  # noqa: E402
-import compress_build  # noqa: E402
+import cdep_build  # noqa: E402
 import deps  # noqa: E402
 import libcxx_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
-import sqlite_build  # noqa: E402
 import staticlink  # noqa: E402
 import targets  # noqa: E402
 import wasi_sdk  # noqa: E402
 
 TARGETS: tuple[str, ...] = tuple(arch + "-" + os_name for arch, os_name in targets.SUPPORTED)
 WASM_TARGET = "wasm32-wasi"
+WASM_OS = WASM_ARCH = "wasm32"  # a `c-sources` library's `targets` word and its entries' target
 HOST = "host"  # the builders' name for an entry built with the system compiler and C library
 
 
@@ -123,16 +125,16 @@ def libcxx_step(target: str, arch: str) -> Step:
                 lambda: built_against_libc(libcxx_build.entry_path, arch, root))
 
 
-def sqlite_step(target: str, arch: str) -> Step:
-    root = sqlite_build.cache_root()
-    return Step(target, "sqlite " + arch, "sqlite_build.py", ["--host"] if arch == HOST else ["--arch", arch],
-                lambda: built_against_libc(sqlite_build.entry_path, arch, root))
+def c_lib_step(target: str, lib: cdep_build.Lib, arch: str) -> Step:
+    """The entry of a `build = "c-sources"` library of third_party/deps.toml (tools/cdep_build.py)."""
+    root = cdep_build.cache_root()
+    return Step(target, lib.name + " " + arch, "cdep_build.py", [lib.name] + (["--host"] if arch == HOST else ["--arch", arch]),
+                lambda: built_against_libc(functools.partial(cdep_build.entry_path, lib.name), arch, root))
 
 
-def compress_step(target: str, arch: str) -> Step:
-    root = compress_build.cache_root()
-    return Step(target, "zlib+zstd " + arch, "compress_build.py", ["--arch", arch],
-                lambda: built_against_libc(compress_build.entry_path, arch, root))
+def c_lib_steps(target: str, os_name: str, arch: str) -> list[Step]:
+    """The `c-sources` libraries whose `targets` name ``os_name``, each built for ``arch``."""
+    return [c_lib_step(target, lib, arch) for lib in cdep_build.c_libs() if os_name in lib.targets]
 
 
 def wasi_sdk_step(target: str) -> Step:
@@ -152,16 +154,15 @@ def seed_step(target: str) -> Step:
 def steps_for(target: str, host: str) -> list[Step]:
     """The entries of ``target`` in build order (LLVM-libc before what links against it)."""
     if target == WASM_TARGET:
-        return [wasi_sdk_step(target), awslc_step(target, awslc_build.WASM32)]
+        return [wasi_sdk_step(target), awslc_step(target, awslc_build.WASM32)] + c_lib_steps(target, WASM_OS, WASM_ARCH)
     out: list[Step] = []
     arch = arch_of(target)
     if os_of(target) == "linux":
         out.append(Step(target, "llvm-libc " + arch, "llvm_libc_build.py", ["--arch", arch],
                         lambda: libc_entry(arch)))
-        out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch),
-                compress_step(target, arch)]
+        out += [awslc_step(target, arch), libcxx_step(target, arch)] + c_lib_steps(target, "linux", arch)
     elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
-        out += [awslc_step(target, HOST), sqlite_step(target, HOST)]
+        out += [awslc_step(target, HOST)] + c_lib_steps(target, "macos", HOST)
     if target == host:
         out.append(seed_step(target))
     return out

@@ -55,7 +55,7 @@ AWSLC_FILE = "awslc.charmi"
 MACOS_FILE = os.path.join("sys", "macos.charmi")
 LLVM_DIR = "llvm" + os.sep
 LLVM_FILE = "llvm.charmi"
-# Bindings of vendored C libraries (tools/awslc_build.py, tools/sqlite_build.py): their archives define them.
+# Bindings of vendored C libraries (tools/awslc_build.py, tools/cdep_build.py): their archives define them.
 VENDORED_FILES = ("awslc.charmi", "sqlite3.charmi")
 
 # The header each function belongs to, for grouping the missing ones.

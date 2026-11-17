@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helpers shared by the native-dependency builders (tools/awslc_build.py, tools/sqlite_build.py):
+"""Helpers shared by the native-dependency builders (tools/awslc_build.py, tools/cdep_build.py):
 the target triples, the system clang and its resource directory, the LLVM-libc recipe hash,
 the per-entry lock, the undefined-symbol audit against an LLVM-libc entry, and `--jobs` parsing.
 

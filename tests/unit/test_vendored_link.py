@@ -18,9 +18,11 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
+for p in (ROOT, os.path.join(ROOT, "tools")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
+import cdep_build  # noqa: E402
 from tests import compiler  # noqa: E402
 from tests.unit.test_static import real_libc  # noqa: E402
 
@@ -34,6 +36,14 @@ HASHING = (
     "pub fn main() i32 {\n    let d = hash.digest(algo.HashAlgo.Sha256, \"abc\")\n"
     "    if d.as_bytes()[0] == 0xba { 0 } else { 1 }\n}\n"
 )
+
+
+def c_lib_entries(root: str, arch: str) -> list[str]:
+    """The complete entries for `arch` of the `c-sources` libraries (tools/cdep_build.py) under `root`: std.crypto
+    links BLAKE2's beside aws-lc."""
+    prefixes = tuple(lib.name + "-" for lib in cdep_build.c_libs())
+    return [os.path.join(root, n) for n in sorted(os.listdir(root))
+            if n.startswith(prefixes) and f"-{arch}-" in n and os.path.isfile(os.path.join(root, n, "COMPLETE"))]
 
 
 def libc_with_awslc(arch: str) -> tuple[str | None, str | None]:
@@ -134,7 +144,7 @@ class VendoredLinkTests(unittest.TestCase):
         if libc is None or awslc is None:
             self.skipTest("no aws-lc entry built against an LLVM-libc for x86_64")
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
-            for entry in (libc, awslc):
+            for entry in [libc, awslc] + c_lib_entries(os.path.dirname(libc), "x86_64"):
                 os.symlink(entry, os.path.join(cache, os.path.basename(entry)))
             alone = os.path.join(cache, os.path.basename(libc)[:-12] + "0123456789ab")
             os.mkdir(alone)

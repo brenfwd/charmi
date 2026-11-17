@@ -19,7 +19,7 @@ from tests import compiler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import sqlite_build  # noqa: E402
+import cdep_build  # noqa: E402
 
 LIBRARY = os.path.join(ROOT, "examples", "orm", "orm")
 TIMEOUT = 300
@@ -108,8 +108,8 @@ def package(d: str, main: str) -> None:
 
 
 def charmc(d: str, *args: str) -> subprocess.CompletedProcess:
-    """`charmc ARGS` in `d`; charmc links the static libsqlite3.a of tools/sqlite_build.py (std.sqlite3)."""
-    sqlite_build.host_lib_dir()  # the host entry charmc links (built when missing: one clang call)
+    """`charmc ARGS` in `d`; charmc links the static libsqlite3.a of tools/cdep_build.py (std.sqlite3)."""
+    cdep_build.host_lib_dir("sqlite")  # the host entry charmc links (built when missing: one clang call)
     return subprocess.run(compiler.command() + list(args), cwd=d, capture_output=True, text=True, timeout=TIMEOUT)
 
 
@@ -237,7 +237,7 @@ tx 3
 
 def sqlite_version() -> str:
     """The version third_party/deps.toml pins."""
-    return sqlite_build.SQLITE_VERSION
+    return cdep_build.lib_of("sqlite").version
 
 
 # A fixed buffer too small for the connection's allocations: every size either runs or fails with an error

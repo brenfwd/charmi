@@ -1,4 +1,5 @@
-// std.crypto.hash: SHA-2, SHA-3, SHAKE and BLAKE2b-256 over aws-lc (plan awslc-safe 1.2, slice H).
+// std.crypto.hash: SHA-2, SHA-3, SHAKE and BLAKE2b-256 over aws-lc (plan awslc-safe 1.2, slice H), and
+// BLAKE2b / BLAKE2s of any length, keyed, salted and personalized, over the BLAKE2 reference C (std.blake2_raw).
 //
 //     let d = crypto.sha256("abc")                      // one line: a `Digest(32)`
 //     var h = crypto.Sha256.init()                      // streaming; any split gives the same digest
@@ -13,10 +14,17 @@
 // linear: `finish` / `finish_into` / `deinit` consume them.  A hasher is an `io.Writer`, so
 // `io.copy(&mut hasher, &mut file)` hashes a stream.  A `Digest` is public data: `eq` compares in
 // constant time (so a MAC tag compares safely) and `{}` prints hex.
+//
+//     let d = crypto.blake2b("abc")                     // BLAKE2b-512, RFC 7693
+//     let tag = crypto.blake2s_keyed(key, msg)?         // a MAC: InvalidLength for a key over 32 bytes
+//     let id = crypto.blake2b_personal("MyApp v1", data)? // domain separation (personal: up to 16 bytes)
+//     var h = crypto.Blake2b(32).init_with(key, salt, "MyApp v1")?   // any length 1..64, all parameters
 
 import std.awslc as c
+import std.blake2_raw as b2
 import std.crypto.algo
 import std.crypto.ct
+import std.crypto.error
 import std.crypto.fips
 import std.hash
 import std.io
@@ -352,6 +360,180 @@ pub const Shake256 = Shake(256)
 /// BLAKE2b with a 256-bit output (not FIPS approved; aws-lc has no other BLAKE2).
 pub const Blake2b256 = Hasher(algo.HashAlgo.Blake2b256)
 
+// -- BLAKE2b and BLAKE2s of any length (RFC 7693; the reference C, std.blake2_raw) ------------
+
+/// The two BLAKE2 variants: `B` (64-bit words: digests of 1..64 bytes, keys up to 64, salt and
+/// personalization up to 16) and `S` (32-bit words: 1..32, 32, 8), for 8- to 32-bit platforms.
+pub const Blake2Variant = enum { B, S }
+
+/// The longest digest (and key) of `v`, in bytes.
+fn blake2_max(comptime v: Blake2Variant) usize {
+    match v {
+        Blake2Variant.B => 64,
+        Blake2Variant.S => 32,
+    }
+}
+
+/// The longest salt (and personalization) of `v`: a quarter of the parameter block.
+fn blake2_tag_max(comptime v: Blake2Variant) usize { blake2_max(v) / 4 }
+
+// The state of the reference C of `v`, kept as 8-byte-aligned words (its alignment is 8 at most).
+fn blake2_words(comptime v: Blake2Variant) usize {
+    let bytes: usize = match v {
+        Blake2Variant.B => b2.blake2b_state.size,
+        Blake2Variant.S => b2.blake2s_state.size,
+    }
+    (bytes + 7) / 8
+}
+
+// The RFC 7693 parameter block (`blake2b_param` / `blake2s_param`, as long as the longest digest): the
+// digest and key lengths, fanout 1 and depth 1 (sequential mode), then zeros up to the salt (the second
+// half) and the personalization after it.
+const PARAM_DIGEST_LEN: usize = 0
+const PARAM_KEY_LEN: usize = 1
+const PARAM_FANOUT: usize = 2
+const PARAM_DEPTH: usize = 3
+
+/// The streaming BLAKE2 hasher of variant `v` with an `N`-byte digest; prefer `Blake2b(N)` and
+/// `Blake2s(N)`.  A plain value: `copy()` forks a prefix.  `init_with` takes a key (a MAC), a salt
+/// and a personalization (domain separation); a key, salt or personalization that is too long is
+/// `InvalidLength`, a digest length out of range a compile error.
+pub fn Blake2(comptime v: Blake2Variant, comptime N: usize) type {
+    comptime if N == 0 or N > blake2_max(v) {
+        @compile_error(
+            "a BLAKE2 digest is 1..64 bytes (`Blake2b(N)`) or 1..32 bytes (`Blake2s(N)`)",
+        )
+    }
+    @satisfies(io.Writer) struct {
+        state: [blake2_words(v)]u64,
+
+        /// The digest length in bytes.
+        pub const DIGEST_LEN: usize = N
+        /// The block length in bytes.
+        pub const BLOCK_LEN: usize = 2 * blake2_max(v)
+        /// The longest key in bytes.
+        pub const KEY_MAX: usize = blake2_max(v)
+        /// The longest salt, and the longest personalization, in bytes (shorter ones are zero-padded).
+        pub const TAG_MAX: usize = blake2_tag_max(v)
+
+        /// A fresh unkeyed hasher.
+        pub fn init() Self { Self.start("", "", "") }
+
+        /// A keyed hasher (BLAKE2's MAC); `InvalidLength` when `key` is longer than `KEY_MAX`.
+        pub fn keyed(key: []u8) error.CryptoError!Self { Self.init_with(key, "", "") }
+
+        /// A hasher with a key (may be empty), a salt and a personalization (each up to `TAG_MAX`
+        /// bytes, zero-padded); `InvalidLength` when one is too long.
+        pub fn init_with(key: []u8, salt: []u8, personal: []u8) error.CryptoError!Self {
+            if key.len > Self.KEY_MAX or salt.len > Self.TAG_MAX or personal.len > Self.TAG_MAX {
+                return Err(error.CryptoError.InvalidLength)
+            }
+            Ok(Self.start(key, salt, personal))
+        }
+
+        // The hasher of checked parameters: the parameter block, then the key as one zero-padded block.
+        fn start(key: []u8, salt: []u8, personal: []u8) Self {
+            comptime fips.require(fips.Feature.Blake2)
+            var param = [0u8] ** blake2_max(v)
+            param[PARAM_DIGEST_LEN] = u8.try_from(N) ?? 0
+            param[PARAM_KEY_LEN] = u8.try_from(key.len) ?? 0
+            param[PARAM_FANOUT] = 1
+            param[PARAM_DEPTH] = 1
+            put_at(&mut param, blake2_max(v) / 2, salt)
+            put_at(&mut param, blake2_max(v) / 2 + Self.TAG_MAX, personal)
+            var s = Self { state: [0u64] ** blake2_words(v) }
+            let p = &param as *[blake2_max(v)]u8
+            // SAFETY: `param` is the C parameter block (`blake2*_param` is packed, alignment 1, and as long
+            // as `param`); `s.state` is a live, 8-aligned state of the C struct's size, which the call initialises.
+            unsafe {
+                match v {
+                    Blake2Variant.B => {
+                        b2.blake2b_init_param(s.c_b(), @bit_cast(*b2.blake2b_param, p))
+                    },
+                    Blake2Variant.S => {
+                        b2.blake2s_init_param(s.c_s(), @bit_cast(*b2.blake2s_param, p))
+                    },
+                }
+            }
+            if key.len > 0 {
+                var block = [0u8] ** Self.BLOCK_LEN
+                put_at(&mut block, 0, key)
+                s.update(&block)
+                ct.zero(&mut block)
+            }
+            s
+        }
+
+        /// Hashes `data` (any split of the input gives the same digest).
+        pub fn update(self: &mut Self, @noescape data: []u8) void {
+            // SAFETY: `self.state` was initialised by `start`; `data.ptr` is valid for `data.len` bytes.
+            unsafe {
+                match v {
+                    Blake2Variant.B => { b2.blake2b_update(self.c_b(), data.ptr, data.len) },
+                    Blake2Variant.S => { b2.blake2s_update(self.c_s(), data.ptr, data.len) },
+                }
+            }
+        }
+
+        // The words of `state` as the reference C's `blake2b_state` / `blake2s_state`.
+        fn c_b(self: &mut Self) *mut b2.blake2b_state {
+            // SAFETY: `state` is a live, 8-aligned array of the C struct's size.
+            unsafe {
+                @bit_cast(*mut b2.blake2b_state, &mut self.state as *mut [blake2_words(v)]u64)
+            }
+        }
+
+        fn c_s(self: &mut Self) *mut b2.blake2s_state {
+            // SAFETY: `state` is a live, 8-aligned array of the C struct's size.
+            unsafe {
+                @bit_cast(*mut b2.blake2s_state, &mut self.state as *mut [blake2_words(v)]u64)
+            }
+        }
+
+        /// The digest of everything hashed so far; consumes the hasher (`copy()` first to keep a prefix).
+        pub fn finish(self: Self) Digest(N) {
+            var me = self
+            var out = Digest(N) { bytes: [0u8] ** N }
+            let o = &mut out.bytes as *mut [N]u8
+            // SAFETY: `me.state` is initialised; `out.bytes` has room for the `N` bytes the state was set up for.
+            unsafe {
+                match v {
+                    Blake2Variant.B => { b2.blake2b_final(me.c_b(), @bit_cast(*mut u8, o), N) },
+                    Blake2Variant.S => { b2.blake2s_final(me.c_s(), @bit_cast(*mut u8, o), N) },
+                }
+            }
+            out
+        }
+
+        /// A second hasher that continues from the same prefix.
+        pub fn copy(self: &Self) Self { *self }
+
+        /// `write` hashes `buf` and returns its length (an `io.Writer`).
+        pub fn write(self: &mut Self, @noescape buf: []u8) io.IoError!usize {
+            self.update(buf)
+            Ok(buf.len)
+        }
+
+        /// `flush` does nothing.
+        pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+    }
+}
+
+// `src` into `dst` from index `at` (the caller checked that it fits).
+fn put_at(dst: []mut u8, at: usize, src: []u8) void {
+    var i: usize = 0
+    while i < src.len {
+        let j = at +% i
+        if j < dst.len { dst[j] = src[i] }
+        i = i +% 1
+    }
+}
+
+/// BLAKE2b with an `N`-byte digest (1..64): `crypto.Blake2b(32).init()`.
+pub fn Blake2b(comptime N: usize) type { Blake2(Blake2Variant.B, N) }
+/// BLAKE2s with an `N`-byte digest (1..32): `crypto.Blake2s(16).keyed(key)?`.
+pub fn Blake2s(comptime N: usize) type { Blake2(Blake2Variant.S, N) }
+
 /// The digest of `data` under the one-shot hasher `H`.
 pub fn digest_of(comptime H: type, data: []u8) Digest(H.DIGEST_LEN) {
     var h = H.init()
@@ -389,6 +571,34 @@ pub fn sha3_256(data: []u8) Digest(32) { digest_of(Sha3_256, data) }
 pub fn sha3_384(data: []u8) Digest(48) { digest_of(Sha3_384, data) }
 pub fn sha3_512(data: []u8) Digest(64) { digest_of(Sha3_512, data) }
 pub fn blake2b256(data: []u8) Digest(32) { digest_of(Blake2b256, data) }
+/// BLAKE2b-512 of `data`.
+pub fn blake2b(data: []u8) Digest(64) { digest_of(Blake2b(64), data) }
+/// BLAKE2s-256 of `data`.
+pub fn blake2s(data: []u8) Digest(32) { digest_of(Blake2s(32), data) }
+/// Keyed BLAKE2b-512 (a MAC); `InvalidLength` for a key over 64 bytes.
+pub fn blake2b_keyed(key: []u8, data: []u8) error.CryptoError!Digest(64) {
+    blake2_with(Blake2b(64), key, "", data)
+}
+/// Keyed BLAKE2s-256 (a MAC); `InvalidLength` for a key over 32 bytes.
+pub fn blake2s_keyed(key: []u8, data: []u8) error.CryptoError!Digest(32) {
+    blake2_with(Blake2s(32), key, "", data)
+}
+/// BLAKE2b-512 personalized with `personal` (up to 16 bytes, for domain separation).
+pub fn blake2b_personal(personal: []u8, data: []u8) error.CryptoError!Digest(64) {
+    blake2_with(Blake2b(64), "", personal, data)
+}
+/// BLAKE2s-256 personalized with `personal` (up to 8 bytes, for domain separation).
+pub fn blake2s_personal(personal: []u8, data: []u8) error.CryptoError!Digest(32) {
+    blake2_with(Blake2s(32), "", personal, data)
+}
+
+fn blake2_with(comptime H: type, key: []u8, personal: []u8, data: []u8) error.CryptoError!Digest(
+    H.DIGEST_LEN,
+) {
+    var h = H.init_with(key, "", personal)?
+    h.update(data)
+    Ok(h.finish())
+}
 
 // -- known answers: FIPS 180-4, FIPS 202, RFC 1321 ---------------------------------
 
@@ -634,4 +844,115 @@ test "a hasher is an io.Writer: the Writer path equals the one-shot" {
 test "as_bytes reads the digest in place" {
     let d = sha256("abc")
     testing.expect(d.as_bytes()[31] == 0xad)?
+}
+
+// -- BLAKE2 known answers: RFC 7693 appendices, the BLAKE2 KAT files (keyed), Python's hashlib --------
+
+// The BLAKE2 KAT inputs and keys: the bytes 0, 1, 2, ..., n - 1.
+fn counting(comptime n: usize) [n]u8 {
+    var out = [0u8] ** n
+    var i: usize = 0
+    while i < n {
+        out[i] = u8.try_from(i % 256) ?? 0
+        i = i +% 1
+    }
+    out
+}
+
+test "blake2b and blake2s: RFC 7693 abc and the empty input" {
+    expect_hex(
+        64,
+        blake2b("abc"),
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+    )?
+    expect_hex(
+        64,
+        blake2b(""),
+        "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce",
+    )?
+    expect_hex(
+        32,
+        blake2s("abc"),
+        "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+    )?
+    expect_hex(32, blake2s(""), "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9")?
+}
+
+test "blake2b_keyed and blake2s_keyed: the BLAKE2 KAT files (key 00..3f / 00..1f)" {
+    let kb = counting(64)
+    let ks = counting(32)
+    let input = counting(255)
+    expect_hex(
+        64,
+        blake2b_keyed(&kb, "")?,
+        "10ebb67700b1868efb4417987acf4690ae9d972fb7a590c2f02871799aaa4786b5e996e8f0f4eb981fc214b005f42d2ff4233499391653df7aefcbc13fc51568",
+    )?
+    expect_hex(
+        64,
+        blake2b_keyed(&kb, "\x00")?,
+        "961f6dd1e4dd30f63901690c512e78e4b45e4742ed197c3c5e45c549fd25f2e4187b0bc9fe30492b16b0d0bc4ef9b0f34c7003fac09a5ef1532e69430234cebd",
+    )?
+    expect_hex(
+        64,
+        blake2b_keyed(&kb, &input)?,
+        "142709d62e28fcccd0af97fad0f8465b971e82201dc51070faa0372aa43e92484be1c1e73ba10906d5d1853db6a4106e0a7bf9800d373d6dee2d46d62ef2a461",
+    )?
+    expect_hex(
+        32,
+        blake2s_keyed(&ks, "")?,
+        "48a8997da407876b3d79c0d92325ad3b89cbb754d86ab71aee047ad345fd2c49",
+    )?
+    expect_hex(
+        32,
+        blake2s_keyed(&ks, &input)?,
+        "3fb735061abc519dfe979e54c1ee5bfad0a9d858b3315bad34bde999efd724dd",
+    )?
+}
+
+test "blake2 personalized, salted and shorter digests (Python's hashlib)" {
+    expect_hex(
+        64,
+        blake2b_personal("MyApp v1", "abc")?,
+        "1b16d0b9f2b51d3b94977b64469701469890687accfa04a0b967c6fabf63cd83a82bc7616277c327829d12bfc4a9a5e978d2c4113d382d82e57387651ec1cb0d",
+    )?
+    expect_hex(
+        32,
+        blake2s_personal("MyApp", "abc")?,
+        "b59e69f97f842f986e9d34218cd532ed06bd832acd872dc25e8fd3ff743345b6",
+    )?
+    var b = Blake2b(20).init_with("secret", "pepper", "app")?
+    b.update("abc")
+    expect_hex(20, b.finish(), "cb3dc1cf6c0350204cca6197235db267cf0f7a3b")?
+    var s = Blake2s(16).init_with("secret", "pep", "app")?
+    s.write("abc")?
+    expect_hex(16, s.finish(), "f8bd5eb35c3abcac8c4ff41f6e88be6a")?
+    // BLAKE2b with a 32-byte digest is aws-lc's BLAKE2b-256
+    testing.expect(digest_of(Blake2b(32), "abc").eq(&blake2b256("abc")))?
+}
+
+test "blake2: a key, salt or personalization too long is InvalidLength" {
+    let k65 = counting(65)
+    testing.expect(blake2b_keyed(&k65, "x").is_err())?
+    testing.expect(blake2s_keyed(&counting(33), "x").is_err())?
+    testing.expect(blake2b_personal("seventeen bytes!!", "x").is_err())?
+    testing.expect(blake2s_personal("nine byte", "x").is_err())?
+    testing.expect(Blake2s(32).init_with("", "nine byte", "").is_err())?
+    testing.expect(blake2b_keyed(&counting(64), "x").is_ok())?
+}
+
+test "blake2 streaming in uneven pieces equals the one-shot, and copy forks a prefix" {
+    let input = counting(255)
+    var h = Blake2b(64).keyed(&counting(64))?
+    h.update(input[0..0])
+    h.update(input[0..1])
+    h.update(input[1..128])
+    h.update(input[128..129])
+    h.update(input[129..255])
+    testing.expect(h.finish().eq(&blake2b_keyed(&counting(64), &input)?))?
+    var p = Blake2s(32).init()
+    p.update("ab")
+    var fork = p.copy()
+    p.update("c")
+    fork.update("d")
+    testing.expect(p.finish().eq(&blake2s("abc")) and fork.finish().eq(&blake2s("abd")))?
 }

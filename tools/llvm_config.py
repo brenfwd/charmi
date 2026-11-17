@@ -4,7 +4,7 @@
     tools/llvm_config.py                 version, include dir and link words
     tools/llvm_config.py --check         fails unless the LLVM found is the pinned major.minor
     tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default); on Linux a static link
-                                         against LLVM-libc (libstdc++.a, libgcc_eh.a, tools/compress_build.py)
+                                         against LLVM-libc (libstdc++.a, libgcc_eh.a, tools/cdep_build.py)
     tools/llvm_config.py --link glibc    static LLVM libraries, the system's C and C++ libraries (a host
                                          compiler's link: wasm_bootstrap.sh stage 1)
     tools/llvm_config.py --link dynamic  the same against the shared libLLVM
@@ -180,21 +180,22 @@ def gcc_archive(name: str) -> str:
 
 def llvm_libc_runtime_words() -> list[str]:
     """What LLVM's static libraries need beyond LLVM-libc in charmc's static Linux link (dlopen plan, slice 2):
-    libstdc++ and its unwinder as archives, and zlib and zstd built against LLVM-libc (tools/compress_build.py).
+    libstdc++ and its unwinder as archives, and zlib and zstd built against LLVM-libc (tools/cdep_build.py).
     libc's own libraries (rt, dl, m) are LLVM-libc's; libxml2 is not used by the components linked."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import compress_build
+    import cdep_build
     import staticlink
     arch = os.uname().machine.replace("arm64", "aarch64")
     libc_dir, why = staticlink.find_libc(arch, None)
     if libc_dir == "":
         raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
-    entry = compress_build.entry_path(arch, compress_build.cache_root(), libc_dir)
-    if not os.path.isfile(os.path.join(entry, "COMPLETE")):
-        raise RuntimeError(f"no zlib/zstd entry {entry}: run `make vendored`")
-    lib = os.path.join(entry, "lib")
-    return [gcc_archive("libstdc++.a"), gcc_archive("libgcc_eh.a"), os.path.join(lib, "libz.a"),
-            os.path.join(lib, "libzstd.a")]
+    words = [gcc_archive("libstdc++.a"), gcc_archive("libgcc_eh.a")]
+    for name, archive in (("zlib", "libz.a"), ("zstd", "libzstd.a")):
+        entry = cdep_build.entry_path(name, arch, cdep_build.cache_root(), libc_dir)
+        if not os.path.isfile(os.path.join(entry, "COMPLETE")):
+            raise RuntimeError(f"no {name} entry {entry}: run `make vendored`")
+        words.append(os.path.join(entry, "lib", archive))
+    return words
 
 
 def darwin_link_words(config: str, mode: str) -> list[str]:
