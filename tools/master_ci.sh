@@ -100,7 +100,7 @@ queue_waiting() {
     q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
     [ -n "$(ls "$q/pending" "$q/train" 2>/dev/null | grep -v -e '^$' -e ':$')" ] || return 1
     [ -f "$O/latest" ] || return 0
-    age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || echo 0) ))
+    age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || stat -f %m "$O/latest" 2>/dev/null || echo 0) ))  # GNU, then BSD stat
     [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]
 }
 # take_slots MODE: both gate slots, yielding as above.

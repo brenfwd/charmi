@@ -28,6 +28,7 @@ from tests import compiler
 
 from tests import gitrepo
 from tests.procs import performance
+from tools import targets
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PY = sys.executable
@@ -352,8 +353,8 @@ class InvalidationTests(unittest.TestCase):
                 self.assertEqual(hits(first), (0, 1), flags)
                 second, _ = lab.same(self, flags)
                 self.assertEqual(hits(second), (1, 0), flags)
-        # An explicit target equal to the default is a different command line, so a different key.
-        self.assertEqual(hits(lab.build(["--target", "x86_64-unknown-linux-gnu"])), (0, 1))
+        # An explicit target equal to the default (the host's) is a different command line, so a different key.
+        self.assertEqual(hits(lab.build(["--target", targets.host_triple_guess()])), (0, 1))
         # The original entry is still there.
         self.assertEqual(hits(lab.build()), (1, 0))
 
@@ -1271,6 +1272,7 @@ class SpeedTests(unittest.TestCase):
         self.assertLess(min(leaf), 0.75 * min(cold), (leaf, cold))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "codegen shards are for the Linux host only (D-2880)")
 class ShardTests(unittest.TestCase):
     """`-O0` code generation in shards, one `obj` entry per module (D-2880);
     ``CHARMI_CODEGEN_SHARDS=1`` shards this small package too."""

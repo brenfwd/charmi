@@ -243,6 +243,7 @@ class XTestArgsTests(unittest.TestCase):
                          "unittest tests.charmc.test_remote_cache -k 'fuzz_seed'")
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "charmi_scope is a no-op off Linux (no systemd)")
 class ScopeHelperTests(unittest.TestCase):
     """B5: one charmi_scope helper that falls back when systemd-run cannot start a scope."""
 

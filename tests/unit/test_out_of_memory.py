@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import resource
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -30,6 +31,7 @@ def limited(limit_mib: int):
     return apply
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the address-space cap (RLIMIT_AS) is Linux's; macOS refuses it")
 class OutOfMemoryTests(unittest.TestCase):
     def check(self, source: str, margin_mib: int) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory(prefix="charmc-oom-") as d:

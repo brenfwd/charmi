@@ -21,10 +21,24 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
         sys.path.insert(0, p)
 
 import deps  # noqa: E402
+import cbuild  # noqa: E402
 import sqlite_build  # noqa: E402
 from tests import compiler  # noqa: E402
 
 TIMEOUT = 900
+
+
+class ArchiveTests(unittest.TestCase):
+    """macOS's ar has no ``D`` modifier (`make vendored` failed there, 2026-11-17; tools/cbuild.py)."""
+
+    def test_darwin_ar_zeroes_dates_through_the_environment(self):
+        cmd, env = cbuild.deterministic_ar("ar", "lib.a", ["x.o"], "darwin")
+        self.assertEqual(cmd, ["ar", "rcs", "lib.a", "x.o"])
+        self.assertEqual(env, {"ZERO_AR_DATE": "1"})
+
+    def test_gnu_ar_takes_the_d_modifier(self):
+        self.assertEqual(cbuild.deterministic_ar("ar", "lib.a", ["x.o"], "linux"),
+                         (["ar", "rcsD", "lib.a", "x.o"], {}))
 
 
 class PinTests(unittest.TestCase):

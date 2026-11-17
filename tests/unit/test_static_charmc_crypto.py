@@ -9,6 +9,7 @@ import glob
 import os
 import re
 import subprocess
+import sys
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -27,7 +28,11 @@ def built_compilers() -> list[str]:
 
 
 def needed_libraries(exe: str) -> list[str]:
-    """The DT_NEEDED entries of `exe` (empty for a static executable)."""
+    """The shared libraries `exe` loads: its DT_NEEDED entries (empty for a static executable), or on
+    macOS its Mach-O load commands (`otool -L`: one indented path per line after the file's own)."""
+    if sys.platform == "darwin":
+        out = subprocess.run(["otool", "-L", exe], capture_output=True, text=True, timeout=60).stdout
+        return [os.path.basename(line.split()[0]) for line in out.splitlines()[1:] if line.strip()]
     out = subprocess.run(["readelf", "-d", "-W", exe], capture_output=True, text=True, timeout=60).stdout
     return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
 

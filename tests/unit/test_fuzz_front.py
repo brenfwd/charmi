@@ -22,6 +22,13 @@ SEED = 20261116
 COUNT = 100
 
 
+
+class ChildLimitTests(unittest.TestCase):
+    def test_a_child_starts_under_the_limits(self):
+        # macOS refused the RLIMIT_AS cap, so every child failed in preexec_fn (2026-11-17).
+        r = front.run([sys.executable, "-c", "print(7)"])
+        self.assertEqual((r.status, r.out), (0, "7\n"))
+
 class GeneratorTests(unittest.TestCase):
     def test_inputs_are_a_function_of_seed_and_index(self):
         corpus = front.load_corpus()
