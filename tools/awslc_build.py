@@ -53,7 +53,6 @@ import hashlib
 import os
 import platform
 import shutil
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -311,7 +310,9 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
     os.makedirs(lib)
     for sub, name in (("crypto", "libcrypto.a"), ("ssl", "libssl.a")):
         if sub == "ssl" and not with_ssl:
-            subprocess.run([ob.find_tools().ar, "rcD", os.path.join(lib, name)], check=True)
+            # an empty archive is its magic alone (macOS's ar will not write one with no members)
+            with open(os.path.join(lib, name), "wb") as f:
+                f.write(b"!<arch>\n")
             continue
         built = os.path.join(awslc_dir, sub, name)
         if not os.path.isfile(built):
