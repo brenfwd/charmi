@@ -43,9 +43,10 @@ RUNTIME_SRC_DIRS = ("libcxx", "libcxxabi", "libunwind", "runtimes", "cmake", "li
 RUNTIME_SRC_FILES = ("libcxx/include/__config_site.in", "libcxxabi/src/cxa_exception.cpp",
                      "libunwind/src/libunwind.cpp", "LICENSE.TXT")
 LTO_FLAG = "-flto=full"
-# The PIC objects' general-dynamic TLS accesses call it; a static link relaxes them to local-exec (lld, GNU ld), so no
-# libc defines it and none is needed.
-STATIC_LINK_RELAXED = ("__tls_get_addr",)
+# The archives only ever go into executables (static, no shared libraries), so their thread-locals use the
+# initial-exec model: the PIC default (general-dynamic) calls `__tls_get_addr`, which LLVM-libc does not define and
+# charmc's `--static` link check refuses (libc++abi's exception globals).
+TLS_MODEL_FLAG = "-ftls-model=initial-exec"
 # The runtimes cmake -D options in order (a recipe input): static only, over LLVM-libc and its pthreads,
 # libc++abi and libunwind from this build, compiler-rt instead of libgcc, no locale-dependent or
 # OS-database parts LLVM-libc does not provide.
@@ -112,7 +113,7 @@ def cache_root(override: str = "") -> str:
 def recipe_text(arch: str, libc_recipe: str, clang_version: str, lto: bool, profile: str = "") -> str:
     text = llvm_libc_build.LLVM_COMMIT + "\n" + arch + " " + ob.TRIPLE[arch] + "\n"
     text += "\n".join(k + "=" + v for k, v in options(profile)) + "\n"
-    text += clang_version + "\nlibc " + libc_recipe + "\n" + (LTO_FLAG + "\n" if lto else "")
+    text += TLS_MODEL_FLAG + "\n" + clang_version + "\nlibc " + libc_recipe + "\n" + (LTO_FLAG + "\n" if lto else "")
     return text
 
 
@@ -152,8 +153,10 @@ def fetch_source() -> str:
 
 
 def compile_flags(arch: str, libc_dir: str, resource_dir: str, lto: bool) -> str:
-    """The target, clang's own headers then LLVM-libc's (no system header), and ``-flto=full`` for ``lto``."""
-    return ("--target=" + ob.TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
+    """The target, the TLS model, clang's own headers then LLVM-libc's (no system header), and ``-flto=full`` for
+    ``lto``."""
+    return ("--target=" + ob.TRIPLE[arch] + " " + TLS_MODEL_FLAG
+            + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
             + " -isystem" + os.path.join(libc_dir, "include") + (" " + LTO_FLAG if lto else ""))
 
 
@@ -237,7 +240,7 @@ def audit(lib: str, libc_dir: str, arch: str) -> list[str]:
         defined |= d
         undefined |= u
     libs = os.path.join(libc_dir, "lib")
-    avail = set(staticlink.LINKER_SYMBOLS) | set(STATIC_LINK_RELAXED)
+    avail = set(staticlink.LINKER_SYMBOLS)
     for name in ("libc.a", "libm.a", staticlink.builtins_name(arch)):
         avail |= staticlink.archive_index(os.path.join(libs, name))
     return sorted(s for s in undefined - defined if s not in avail)

@@ -3,9 +3,10 @@
 
     tools/llvm_config.py                 version, include dir and link words
     tools/llvm_config.py --check         fails unless the LLVM found is the pinned major.minor
-    tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default); on Linux the LLVM, clang
-                                         and lld archives of tools/llvm_static_build.py's entry and libc++ over
-                                         LLVM-libc (tools/libcxx_build.py --profile llvm): a fully static charmc
+    tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default); on Linux `--static` and the
+                                         LLVM, clang and lld archives of tools/llvm_static_build.py's entry and
+                                         libc++ over LLVM-libc (tools/libcxx_build.py --profile llvm): a fully
+                                         static charmc
     tools/llvm_config.py --link cc       the same, plus the LLVM-libc start files and archives, for a clang
                                          driver link of a static program (wasm_bootstrap.sh stage 1)
     tools/llvm_config.py --link dynamic  the same against the shared libLLVM (macOS only)
@@ -74,6 +75,12 @@ def find_config() -> str | None:
     entry = static_entry()
     if entry != "":
         return os.path.join(entry, "bin", "llvm-config")
+    return release_config()
+
+
+def release_config() -> str | None:
+    """The release pin's llvm-config, or None: an LLVM with its tools (`ld.lld`, `opt`), which the static entry
+    does not build."""
     p = shutil.which("llvm-config-22")
     if p is not None:
         return p
@@ -213,6 +220,13 @@ def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
     return build.link_flags(libc_dir, build.find_lld()).split() + build.runtime_libs(arch, libc_dir, libcxx).split()
 
 
+def charmc_words(words: list[str], mode: str) -> list[str]:
+    """charmc's flags for the linker arguments `words`: on Linux a `static` link is charmc's own `--static` link over
+    LLVM-libc (the entry's archives need LLVM-libc, not the host libc)."""
+    flags = ["--static"] if mode == "static" and sys.platform.startswith("linux") else []
+    return flags + ["--link-arg=" + w for w in words]
+
+
 def darwin_link_words(config: str, mode: str) -> list[str]:
     """The linker arguments on macOS (ld64): `--system-libs` are taken as
     they are (libm, libz and libxml2 are in the SDK as .tbd stubs, which
@@ -288,14 +302,14 @@ def main(argv: list[str]) -> int:
             note = " (fallback, D-470)" if fallback_wanted() else ""
             print(f"llvm: LLVM {ver[0]}.{ver[1]}.{ver[2]} ({config}){note}")
             return 0
-        words = link_words(config, link)
+        words = charmc_words(link_words(config, link), link)
         if mode == "--link":
-            print(" ".join("--link-arg=" + w for w in words))
+            print(" ".join(words))
             return 0
         print(f"version {ver[0]}.{ver[1]}.{ver[2]}")
         print(f"config {config}")
         print(f"include {run_config(config, ['--includedir'])}")
-        print("link " + " ".join("--link-arg=" + w for w in words))
+        print("link " + " ".join(words))
         return 0
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"llvm_config.py: {exc}", file=sys.stderr)

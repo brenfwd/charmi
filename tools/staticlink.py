@@ -672,12 +672,13 @@ def c_malloc_missing(object_code: bytes, libc_dir: str) -> list[str]:
     return sorted(n for n in libc_malloc_family(libc_dir) if n not in defined)
 
 
-# Symbols the linker itself defines.
+# Symbols the linker itself defines, and `__tls_get_addr`: an executable's link relaxes the general-dynamic TLS
+# accesses of PIC objects (libc++abi's exception globals) to local-exec, so no libc needs it.
 LINKER_SYMBOLS = frozenset((
     "_GLOBAL_OFFSET_TABLE_", "__ehdr_start", "__bss_start", "_edata", "_end", "etext", "_etext", "edata", "end",
     "__init_array_start", "__init_array_end", "__preinit_array_start", "__preinit_array_end", "__fini_array_start",
     "__fini_array_end", "__executable_start", "__rela_iplt_start", "__rela_iplt_end", "__dso_handle",
-    "_DYNAMIC", "__global_pointer$", "_TLS_MODULE_BASE_",
+    "_DYNAMIC", "__global_pointer$", "_TLS_MODULE_BASE_", "__tls_get_addr",
 ))
 
 # What a missing function is replaced by, for the D012 help (decisions D-450).

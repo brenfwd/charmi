@@ -95,6 +95,13 @@ class RecipeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             llvm_config.link_words("/nonexistent/bin/llvm-config", "dynamic")
 
+    def test_a_static_link_is_charmcs_static_link(self) -> None:
+        # the entry's archives need LLVM-libc: a host-libc link of them fails on __llvm_libc_errno
+        words = llvm_config.charmc_words(["-L/e/lib", "-lLLVMCore"], "static")
+        tail = ["--link-arg=-L/e/lib", "--link-arg=-lLLVMCore"]
+        self.assertEqual(words, (["--static"] if sys.platform.startswith("linux") else []) + tail)
+        self.assertEqual(llvm_config.charmc_words(["-lLLVMCore"], "cc"), ["--link-arg=-lLLVMCore"])
+
 
 def host_entry() -> str:
     if not sys.platform.startswith("linux"):
@@ -117,6 +124,8 @@ class EntryTests(unittest.TestCase):
         self.assertTrue(any(w.endswith("libc++.a") for w in words))
         self.assertFalse(any("libstdc++" in w or w in ("-lstdc++", "-lc", "-lm") for w in words))
         self.assertTrue(llvm_config.is_static_entry(llvm_config.find_config() or ""))
+        libdirs = {os.path.realpath(w[2:]) for w in words if w.startswith("-L")}
+        self.assertIn(os.path.realpath(os.path.join(host_entry(), "lib")), libdirs)  # the entry is on no search path
 
 
 if __name__ == "__main__":

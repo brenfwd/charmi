@@ -157,10 +157,10 @@ def find_lld() -> str:
     if found:
         return found
     import llvm_config
-    config = llvm_config.find_config()
-    cand = os.path.join(os.path.dirname(config), "ld.lld") if config else ""
-    if cand and os.path.isfile(cand):
-        return cand
+    for config in (llvm_config.find_config(), llvm_config.release_config()):
+        cand = os.path.join(os.path.dirname(config), "ld.lld") if config else ""
+        if cand and os.path.isfile(cand):
+            return cand
     die("no ld.lld (install lld, or put it on the PATH)")
     return ""
 
