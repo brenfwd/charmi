@@ -10,7 +10,7 @@ charmi0's removal.
   option, error, scale and review cases, with the same assertions.
 
 The compiler is ``$CHARMC`` (a path), else the harness's build of charmc.
-They need libclang; with ``CHARMI_SKIP_BINDGEN=1`` they are skipped.
+charmc links libclang statically (D-3396); with ``CHARMI_SKIP_BINDGEN=1`` they are skipped.
 
     uv run python -m unittest tests.charmc.test_bindgen_charmc
 """
@@ -45,16 +45,6 @@ COMMITTED = (
      "tests/run/bindgen_pkg/vendor/src/geo/point.charmi"),
     ("tests/run/bindgen_pkg/rect.h", ["--target", "x86_64-linux-gnu"], "tests/run/bindgen_pkg/src/crect.charmi"),
 )
-
-# from: charmi0/bindgen/clang_env.py FIX_HINTS (charmc's D006 notes, word for word)
-FIX_HINTS = (
-    "set CHARMI_LIBCLANG=/path/to/libclang.so (macOS: libclang.dylib)",
-    "install the bindings with their bundled library: `uv sync --group bindgen` (PyPI libclang==18.1.1)",
-    "install a libclang that ctypes.util.find_library(\"clang\") finds (e.g. `apt install libclang-dev`)",
-    "install LLVM so that /usr/lib/llvm-N/lib/libclang-N.so.1 exists (e.g. `apt install libclang1-21`; macOS: "
-    "`xcode-select --install` or `brew install llvm`)",
-)
-
 
 def compiler() -> list[str]:
     c = os.environ.get("CHARMC", "")
@@ -118,7 +108,7 @@ class GoldenTests(unittest.TestCase):
         """Every golden passes `charmc check` for its own target."""
         for arch, triple in TARGETS:
             files = [os.path.join(GOLDEN_DIR, f"{n}.{arch}.charmi") for n in headers()]
-            p = run_cli(["check", "--target", triple] + files)
+            p = run_cli(["check", "--target", arch + "-linux"] + files)
             self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
 
 
@@ -265,16 +255,6 @@ class CliTests(Tmp):
         self.assertEqual(run_cli(["bindgen", "a.h", "--frob"]).returncode, 2)
         self.assertIn("--allow REGEX", run_cli(["bindgen", "--help"]).stdout)
         self.assertIn("bindgen HEADER", run_cli(["--help"]).stdout)
-
-    def test_missing_libclang_is_d006(self):
-        h = self.header("x.h", "int f(int);\n")
-        p = run_cli(["bindgen", h], env={"CHARMI_LIBCLANG": os.path.join(self.tmp, "libclang.so")})
-        self.assertEqual(p.returncode, 2)
-        self.assertIn("error[D006]", p.stderr)
-        self.assertIn("CHARMI_LIBCLANG=" + os.path.join(self.tmp, "libclang.so") + " is not a loadable libclang",
-                      p.stderr)
-        for hint in FIX_HINTS:
-            self.assertIn(hint, p.stderr)
 
     def test_system_headers_resolve(self):
         h = self.header("sys.h", "#include <stddef.h>\n#include <stdint.h>\nsize_t f(uint8_t x, int64_t y);\n")
