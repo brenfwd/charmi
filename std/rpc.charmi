@@ -6,9 +6,9 @@
 //     import std.rpc
 //
 //     pub const KvRole = enum { Reader, Writer }
-//     pub const Kv = rpc.ServiceWithRoles(struct {
-//         @rpc.requires("Reader") @rpc.idempotent pub get: fn([]u8) KvError![]u8,
-//         @rpc.requires("Writer") pub put: fn([]u8, []u8) KvError!u64,
+//     pub const Kv = rpc.Service(struct {
+//         @rpc.requires(.Reader) @rpc.idempotent pub get: fn(key: []u8) KvError![]u8,
+//         @rpc.requires(.Writer) pub put: fn(key: []u8, value: []u8) KvError!u64,
 //         @rpc.public pub ping: fn() u64,
 //     }, KvRole)
 //
@@ -17,7 +17,7 @@
 //     var server = rpc.serve(&env, Kv.bind(&mut store))?
 //     var kv = rpc.connect(&env, &mut server)?      // one client at a time while the server is in-process
 //     defer kv.deinit()
-//     let v = kv.call("get", ("k1",))?              // `kv.get("k1")` when comptime-generated methods land (R5)
+//     let v = kv.get("k1")?                         // a method per service method, checked like any call
 //
 // What R1 ships: the envelope (`Call`, `Reply`, `Fault`, `Cancel`: ordinary std.wire structs), the in-process
 // transport (every call is encoded to bytes and decoded, exactly as a network would), the interceptor (identity,
@@ -30,6 +30,7 @@ import std.env.Env
 import std.heap
 import std.mem
 import std.meta.annotation
+import std.meta.build.build
 import std.meta.build.build_variant
 import std.meta.text
 import std.testing
@@ -37,9 +38,6 @@ import std.wire
 
 /// The longest frame a server accepts or a client sends (`ServerOptions.max_frame` lowers it).
 pub const MAX_FRAME: usize = 1048576
-
-/// The most parameters a service method takes (not counting the handler's `self` and `auth`).
-pub const MAX_ARGS: usize = 4
 
 const PROTO = wire.Protocol {
     endian: .Big,
@@ -59,9 +57,10 @@ pub const idempotent = struct { pub on: bool = true }
 @annotation
 pub const public = struct { pub on: bool = true }
 
-/// `@rpc.requires("Writer")` on a method: only a peer holding that variant of the service's role enum.
+/// `@rpc.requires(.Writer)` on a method: only a peer holding that variant of the service's role enum.  An unknown
+/// variant is an error at the `.Name` token, listing the roles.
 @annotation
-pub const requires = struct { pub role: []u8 }
+pub const requires = struct { pub role: EnumLiteral }
 
 // -- the envelope --------------------------------------------------------------
 
@@ -185,18 +184,11 @@ fn has_role(comptime Role: type, peer: &Peer(Role), role: Role) bool {
 
 // -- the service ---------------------------------------------------------------
 
-/// A service whose callers are authenticated peers: every method is open to any peer holding an identity, and
-/// `@rpc.public` ones to anyone.  `@rpc.requires` is an error here (use `ServiceWithRoles`).
-pub fn Service(comptime S: type) type { service_of(S, PeerRole) }
-
-/// A service with a role enum (`KvRole`).  Every method must say who may call it, `@rpc.requires("Writer")` or
-/// `@rpc.public`; one that says neither is a compile error naming it.
-pub fn ServiceWithRoles(comptime S: type, comptime Role: type) type {
-    comptime if Role == PeerRole {
-        @compile_error(
-            "std.rpc: `PeerRole` is what `rpc.Service` already uses: write `rpc.Service(..)`, or name your own role enum",
-        )
-    }
+/// A service: a struct of function types.  Without `Role` its callers are authenticated peers (every method is open
+/// to any peer holding an identity, `@rpc.public` ones to anyone, and `@rpc.requires` is an error); with a role enum
+/// (`rpc.Service(S, KvRole)`) every method must say who may call it, `@rpc.requires(.Writer)` or `@rpc.public`: one
+/// that says neither is a compile error naming it.
+pub fn Service(comptime S: type, comptime Role: type = PeerRole) type {
     comptime if Role.kind_of != TypeKind.Enum {
         @compile_error(
             text.fmt(
@@ -205,10 +197,6 @@ pub fn ServiceWithRoles(comptime S: type, comptime Role: type) type {
             ),
         )
     }
-    service_of(S, Role)
-}
-
-fn service_of(comptime S: type, comptime Role: type) type {
     comptime check_service(S, Role)
     return struct {
         pub const Spec = S
@@ -222,13 +210,6 @@ fn service_of(comptime S: type, comptime Role: type) type {
             Bound(Self, I) { impl: impl }
         }
     }
-}
-
-fn comptime_has_role(comptime Role: type, comptime name: []u8) bool {
-    comptime for v in Role.variants {
-        comptime if v.name == name { return true }
-    }
-    false
 }
 
 fn role_list(comptime Role: type) []u8 { role_list_from(Role, 0) }
@@ -250,9 +231,14 @@ fn role_named(comptime Role: type, comptime name: []u8) Role {
     build_variant(Role.variants[0])
 }
 
-/// The role `@rpc.requires` names on a method row ("" without one).
-fn required_name(comptime f: Field) []u8 {
-    (f.annotation(requires) ?? requires { role: "" }).role
+/// The role `@rpc.requires` names on a method row, as a value of `Role` (an unknown variant is an error at the
+/// `.Name` token).
+fn required_role(comptime f: Field, comptime Role: type) Role {
+    comptime {
+        const req = f.annotation(requires) ?? requires { role: .Unannotated }
+        const role: Role = req.role
+        role
+    }
 }
 
 fn check_service(comptime S: type, comptime Role: type) void {
@@ -276,14 +262,6 @@ fn check_service(comptime S: type, comptime Role: type) void {
                 ),
             )
         }
-        comptime if f.ty.params.fields.len > MAX_ARGS {
-            @compile_error(
-                text.fmt(
-                    "std.rpc: method `{}` takes {} parameters: at most {} cross the wire (group them in a struct)",
-                    (f.name, f.ty.params.fields.len, MAX_ARGS),
-                ),
-            )
-        }
         const req = f.annotation(requires)
         const open = f.annotation(public)
         comptime if req.is_some() and open.is_some() {
@@ -298,24 +276,17 @@ fn check_service(comptime S: type, comptime Role: type) void {
             comptime if Role == PeerRole {
                 @compile_error(
                     text.fmt(
-                        "std.rpc: `{}` names a role, but the service declares none: write `rpc.ServiceWithRoles(.., MyRole)` or drop `@rpc.requires`",
+                        "std.rpc: `{}` names a role, but the service declares none: write `rpc.Service(.., MyRole)` or drop `@rpc.requires`",
                         f.name,
                     ),
                 )
             }
-            comptime if not comptime_has_role(Role, required_name(f)) {
-                @compile_error(
-                    text.fmt(
-                        "std.rpc: `{}` requires role `{}`, which `{}` does not have; its roles are {}",
-                        (f.name, required_name(f), Role, role_list(Role)),
-                    ),
-                )
-            }
+            const _checked = required_role(f, Role)
         }
         comptime if req.is_none() and open.is_none() and Role != PeerRole {
             @compile_error(
                 text.fmt(
-                    "std.rpc: `{}` has no access policy.  help: write `@rpc.requires(\"{}\")` (one of {}) or `@rpc.public` before it",
+                    "std.rpc: `{}` has no access policy.  help: write `@rpc.requires(.{})` (one of {}) or `@rpc.public` before it",
                     (f.name, Role.variants[0].name, role_list(Role)),
                 ),
             )
@@ -329,7 +300,7 @@ fn level_of(comptime S: type, comptime Role: type, comptime idx: usize) ?Role {
     const f = S.fields[idx]
     comptime if f.annotation(public).is_some() { return None }
     comptime if f.annotation(requires).is_some() {
-        return Some(role_named(Role, required_name(f)))
+        return Some(required_role(f, Role))
     }
     Some(role_named(Role, "Peer"))
 }
@@ -403,15 +374,24 @@ fn Failure(comptime R: type) type {
     comptime if is_result(R) { R.variants[1].payload } else { NoError }
 }
 
-fn param_list(comptime P: type) []u8 { param_list_from(P, 0) }
+/// A method's parameters as the handler is written: `key: []u8, n: u64` (types alone when the service gave no names).
+fn param_list(comptime f: Field) []u8 { param_list_from(f, 0) }
 
-fn param_list_from(comptime P: type, comptime i: usize) []u8 {
-    comptime if i >= P.fields.len {
+fn param_list_from(comptime f: Field, comptime i: usize) []u8 {
+    comptime if i >= f.ty.params.fields.len {
         ""
-    } else if i + 1 == P.fields.len {
-        text.fmt("{}", P.fields[i].ty)
+    } else if i + 1 == f.ty.params.fields.len {
+        param_text(f, i)
     } else {
-        text.fmt("{}, {}", (P.fields[i].ty, param_list_from(P, i + 1)))
+        text.fmt("{}, {}", (param_text(f, i), param_list_from(f, i + 1)))
+    }
+}
+
+fn param_text(comptime f: Field, comptime i: usize) []u8 {
+    comptime if f.param_names.len == f.ty.params.fields.len {
+        text.fmt("{}: {}", (f.param_names[i], f.ty.params.fields[i].ty))
+    } else {
+        text.fmt("{}", f.ty.params.fields[i].ty)
     }
 }
 
@@ -448,10 +428,7 @@ fn wanted_signature(
     } else {
         ""
     }
-    text.fmt(
-        "fn {}(self: &mut {}, {}{}) {}",
-        (f.name, I, auth, param_list(f.ty.params), f.ty.result),
-    )
+    text.fmt("fn {}(self: &mut {}, {}{}) {}", (f.name, I, auth, param_list(f), f.ty.result))
 }
 
 fn check_impl(comptime Svc: type, comptime I: type) void {
@@ -563,51 +540,17 @@ fn get_arg(comptime T: type, data: []u8, r: &mut wire.In) Error!T {
     Ok(a.v)
 }
 
-/// The parameter tuple of a method as the caller writes it: `{}` (void) for none.
-fn Packed(comptime P: type) type { comptime if P.fields.len == 0 { void } else { P } }
-
-fn put_args(comptime P: type, args: &Packed(P), out: &mut wire.Out) Error!void {
-    comptime if P.fields.len == 0 {
-        Ok()
-    } else {
-        comptime for e in P.fields {
-            put_arg(e.ty, &@field(*args, e.name), out)?
-        }
-        Ok()
+fn put_args(comptime P: type, args: &P, out: &mut wire.Out) Error!void {
+    comptime for e in P.fields {
+        put_arg(e.ty, &@field(*args, e.name), out)?
     }
+    Ok()
 }
 
-fn Elem(comptime P: type, comptime i: usize) type { P.fields[i].ty }
-
-fn arg_at(comptime P: type, comptime i: usize, data: []u8, r: &mut wire.In) Error!Elem(P, i) {
-    get_arg(P.fields[i].ty, data, r)
-}
-
-/// Reads the parameter tuple `P` (at most `MAX_ARGS` elements) from `data`, all of it.
-fn get_args(comptime P: type, data: []u8) Error!Packed(P) {
-    comptime if P.fields.len == 0 {
-        if data.len != 0 { Err(Error.Malformed) } else { Ok({}) }
-    } else {
-        get_tuple(P, data)
-    }
-}
-
-fn get_tuple(comptime P: type, data: []u8) Error!P {
+/// Reads the parameter tuple `P` from `data`, all of it.
+fn get_args(comptime P: type, data: []u8) Error!P {
     var r = wire.In { pos: 0 }
-    let args = comptime if P.fields.len == 1 {
-        (arg_at(P, 0, data, &mut r)?,)
-    } else if P.fields.len == 2 {
-        (arg_at(P, 0, data, &mut r)?, arg_at(P, 1, data, &mut r)?)
-    } else if P.fields.len == 3 {
-        (arg_at(P, 0, data, &mut r)?, arg_at(P, 1, data, &mut r)?, arg_at(P, 2, data, &mut r)?)
-    } else {
-        (
-            arg_at(P, 0, data, &mut r)?,
-            arg_at(P, 1, data, &mut r)?,
-            arg_at(P, 2, data, &mut r)?,
-            arg_at(P, 3, data, &mut r)?,
-        )
-    }
+    let args = build(P, fn (comptime e) { get_arg(e.ty, data, &mut r)? })
     if r.remaining(data) != 0 { return Err(Error.Malformed) }
     Ok(args)
 }
@@ -759,34 +702,13 @@ fn call_handler(
     comptime idx: usize,
     impl: &mut B.Impl,
     auth: Auth(B.Def.Roles, level_of(B.Def.Spec, B.Def.Roles, idx)),
-    args: Packed(ParamsOf(B, idx)),
+    args: ParamsOf(B, idx),
 ) ResultOf(B, idx) {
     const name = B.Def.Spec.fields[idx].name
-    const n = B.Def.Spec.fields[idx].ty.params.fields.len
     comptime if takes_auth(B.Def, B.Impl, idx) {
-        comptime if n == 0 {
-            @call(impl, name, (auth,))
-        } else if n == 1 {
-            @call(impl, name, (auth, args.0))
-        } else if n == 2 {
-            @call(impl, name, (auth, args.0, args.1))
-        } else if n == 3 {
-            @call(impl, name, (auth, args.0, args.1, args.2))
-        } else {
-            @call(impl, name, (auth, args.0, args.1, args.2, args.3))
-        }
+        @call(impl, name, (auth,), args)
     } else {
-        comptime if n == 0 {
-            @call(impl, name, {})
-        } else if n == 1 {
-            @call(impl, name, (args.0,))
-        } else if n == 2 {
-            @call(impl, name, (args.0, args.1))
-        } else if n == 3 {
-            @call(impl, name, (args.0, args.1, args.2))
-        } else {
-            @call(impl, name, (args.0, args.1, args.2, args.3))
-        }
+        @call(impl, name, args)
     }
 }
 
@@ -843,14 +765,10 @@ pub fn connect_in(
     })
 }
 
-/// The type `kv.call("name", args)` returns.
+/// The type `kv.name(..)` returns.
 pub fn Outcome(comptime B: type, comptime name: []u8) type {
     const R = B.Def.Spec.fields[index_of(B.Def.Spec, name)].ty.result
     CallError(B.Def.Roles, Failure(R))!Value(R)
-}
-
-fn ArgsOf(comptime B: type, comptime name: []u8) type {
-    Packed(B.Def.Spec.fields[index_of(B.Def.Spec, name)].ty.params)
 }
 
 pub fn Client(comptime B: type) type {
@@ -863,10 +781,13 @@ pub fn Client(comptime B: type) type {
         // The latest reply frame: what a call returns (a byte string, say) is a view of it until the next call.
         reply: wire.Out,
 
-        /// Calls method `name` with the parameter tuple: `kv.call("put", ("k1", "v"))?` (`{}` for none).  The
-        /// request is encoded, handled and decoded as over a network.  Byte strings in the result are views
-        /// of the reply frame, valid until the next call.
-        pub fn call(self: &mut Self, comptime name: []u8, args: ArgsOf(B, name)) Outcome(B, name) {
+        /// One method per service method: `kv.put("k1", "v")?` encodes the request, hands it to the server and
+        /// decodes the reply as over a network.  Byte strings in the result are views of the reply frame, valid
+        /// until the next call.  A typo, a wrong argument count or type is an error at the call, as for any method.
+        pub fn [name in B.Def.Spec](
+            self: &mut Self,
+            args: ..ParamsOf(B, index_of(B.Def.Spec, name)),
+        ) Outcome(B, name) {
             const idx = index_of(B.Def.Spec, name)
             let id = self.next_id
             self.next_id +%= 1
@@ -903,7 +824,7 @@ fn send(
     id: u64,
     method: u16,
     comptime P: type,
-    args: &Packed(P),
+    args: &P,
     out: &mut wire.Out,
 ) Error!void {
     var params = wire.Out.init(server.alloc)
@@ -1004,12 +925,12 @@ const TestRole = enum { Reader, Writer }
 const TestCallError = CallError(TestRole, TestError)
 const PlainCallError = CallError(PeerRole, NoError)
 
-const TestKv = ServiceWithRoles(
+const TestKv = Service(
     struct {
-        @requires("Reader") @idempotent pub get: fn([]u8) TestError![]u8,
-        @requires("Writer") pub put: fn([]u8, u64) TestError!u64,
+        @requires(.Reader) @idempotent pub get: fn([]u8) TestError![]u8,
+        @requires(.Writer) pub put: fn([]u8, u64) TestError!u64,
         @public pub ping: fn() u64,
-        @requires("Writer") pub add3: fn(u64, u64, u64) u64,
+        @requires(.Writer) pub add3: fn(u64, u64, u64) u64,
     },
     TestRole,
 )
@@ -1048,16 +969,16 @@ test "a kv round trip: results, the service's own errors, several parameters" {
     var server = serve_in(heap.page(), TestKv.bind(&mut store))?
     var kv = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Reader, TestRole.Writer]))?
     defer kv.deinit()
-    testing.expect_eq(5, kv.call("put", ("a", 5))?)?
-    testing.expect_eq(12, kv.call("put", ("b", 7))?)?
-    testing.expect_eq([]u8, "v1", kv.call("get", ("k1",))?)?
-    testing.expect_eq(6, kv.call("add3", (1, 2, 3))?)?
-    testing.expect_eq(7, kv.call("ping", {})?)?
-    match kv.call("get", ("zz",)) {
+    testing.expect_eq(5, kv.put("a", 5)?)?
+    testing.expect_eq(12, kv.put("b", 7)?)?
+    testing.expect_eq([]u8, "v1", kv.get("k1")?)?
+    testing.expect_eq(6, kv.add3(1, 2, 3)?)?
+    testing.expect_eq(7, kv.ping()?)?
+    match kv.get("zz") {
         Err(TestCallError.App(TestError.NotFound)) => {},
         _ => testing.expect(false)?,
     }
-    match kv.call("put", ("", 1)) {
+    match kv.put("", 1) {
         Err(TestCallError.App(TestError.Conflict)) => {},
         _ => testing.expect(false)?,
     }
@@ -1068,11 +989,11 @@ test "a peer without the role is PermissionDenied" {
     var server = serve_in(heap.page(), TestKv.bind(&mut store))?
     var reader = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Reader]))?
     defer reader.deinit()
-    match reader.call("put", ("a", 1)) {
+    match reader.put("a", 1) {
         Err(TestCallError.PermissionDenied(TestRole.Writer)) => {},
         _ => testing.expect(false)?,
     }
-    testing.expect_eq([]u8, "v1", reader.call("get", ("k1",))?)?
+    testing.expect_eq([]u8, "v1", reader.get("k1")?)?
 }
 
 test "an anonymous peer is Unauthenticated, except on public methods" {
@@ -1080,11 +1001,11 @@ test "an anonymous peer is Unauthenticated, except on public methods" {
     var server = serve_in(heap.page(), TestKv.bind(&mut store))?
     var anon = connect_in(heap.page(), &mut server, ClientOptions(TestRole) { anonymous: true })?
     defer anon.deinit()
-    match anon.call("get", ("k1",)) {
+    match anon.get("k1") {
         Err(TestCallError.Unauthenticated) => {},
         _ => testing.expect(false)?,
     }
-    testing.expect_eq(7, anon.call("ping", {})?)?
+    testing.expect_eq(7, anon.ping()?)?
 }
 
 test "rpc.Health answers any caller; a service without roles needs only an identity" {
@@ -1092,7 +1013,7 @@ test "rpc.Health answers any caller; a service without roles needs only an ident
     var server = serve_in(heap.page(), Health.bind(&mut state))?
     var probe = connect_in(heap.page(), &mut server)?
     defer probe.deinit()
-    testing.expect(probe.call("check", {})? == HealthStatus.Serving)?
+    testing.expect(probe.check()? == HealthStatus.Serving)?
 }
 
 const PlainService = Service(
@@ -1112,7 +1033,7 @@ test "without roles, an authenticated peer calls anything" {
     var server = serve_in(heap.page(), PlainService.bind(&mut p))?
     var peer = connect_in(heap.page(), &mut server)?
     defer peer.deinit()
-    testing.expect_eq(42, peer.call("double", (21,))?)?
+    testing.expect_eq(42, peer.double(21)?)?
 }
 
 test "without roles, an anonymous peer reaches only public methods" {
@@ -1120,8 +1041,8 @@ test "without roles, an anonymous peer reaches only public methods" {
     var server = serve_in(heap.page(), PlainService.bind(&mut p))?
     var anon = connect_in(heap.page(), &mut server, ClientOptions(PeerRole) { anonymous: true })?
     defer anon.deinit()
-    testing.expect_eq(1, anon.call("open", {})?)?
-    match anon.call("double", (1,)) {
+    testing.expect_eq(1, anon.open()?)?
+    match anon.double(1) {
         Err(PlainCallError.Unauthenticated) => {},
         _ => testing.expect(false)?,
     }
@@ -1147,7 +1068,7 @@ test "a frame over max_frame is refused" {
     var server = serve_in(heap.page(), TestKv.bind(&mut store), ServerOptions { max_frame: 16 })?
     var kv = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Writer]))?
     defer kv.deinit()
-    match kv.call("put", ("a-key-long-enough-to-pass-sixteen-bytes", 1)) {
+    match kv.put("a-key-long-enough-to-pass-sixteen-bytes", 1) {
         Err(TestCallError.Transport(Error.TooLarge)) => {},
         _ => testing.expect(false)?,
     }
