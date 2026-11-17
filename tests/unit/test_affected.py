@@ -122,7 +122,7 @@ class MapTests(unittest.TestCase):
     def test_gate_choice(self) -> None:
         self.assertEqual(affected.needs_full(["charmc/src/sema/expr.charmi", "std/fs.charmi", "tests/run/x.charmi",
                                               "docs/a.md", "examples/minecraft/src/main.charmi"]), [])
-        for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/charmc.wasm.gz", "tests/run_tests.py",
+        for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/charmc.wasm.txt", "tests/run_tests.py",
                   "charmc/src/driver.charmi", "charmc/src/backend.charmi", "charmc/src/ct/eval.charmi"):
             self.assertEqual(affected.needs_full([p]), [p])
         # developer tooling with its own unit tests does not force the full gate; the gate's own scripts do

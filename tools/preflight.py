@@ -205,9 +205,9 @@ def run_preflight(
                 print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
                 return 1
 
-    # 3. D-1953 frozen Wasm seed compatibility check when charmc/ or std/ changed without refreshing charmc.wasm.gz.
+    # 3. D-1953 frozen Wasm seed compatibility check when charmc/ or std/ changed without refreshing the seed.
     charmc_or_std_changed = any(p.startswith(("charmc/", "std/")) for p in changed)
-    seed_refreshed = "bootstrap/charmc.wasm.gz" in changed or "bootstrap/charmc.wasm.txt" in changed
+    seed_refreshed = "bootstrap/charmc.wasm.txt" in changed
     if not skip_seed and charmc_or_std_changed and not seed_refreshed:
         # Skip if exact wasm-head binary for this tree already exists in cache (already compiled by stage1!).
         exact_wasm_cached = exact_wasm_head_cached(root)

@@ -7,7 +7,10 @@
 ``fetch`` downloads each archive (once), checks its sha256 (a mismatch or an unreachable host
 is fatal: it fails closed and unpacks nothing), unpacks it into
 ``<cache>/<name>-<sha256[:12]>/`` (``$CHARMI_DEPS_CACHE``, else ``~/.cache/charmi/deps``) and
-prints the tree's root: the archive's single top-level directory, else the entry itself.  With one
+prints the tree's root: the archive's single top-level directory, else the entry itself.  An entry with
+``unpack = false`` (the wasm seed, ``seed``) is one file, kept as downloaded: ``fetch`` prints the file.  An
+optional ``git = "REV:PATH"`` is where the same bytes are when the url cannot be reached (a blob in this
+repository's history; checked against the same sha256).  With one
 NAME, ``--link DIR`` also makes DIR a symbolic link to that root, which is how a package's
 `[build] c_sources` / `c_include` (relative to its charmi.toml) reach a fetched tree.
 Stdlib only; ``./x deps`` runs it.
@@ -18,7 +21,9 @@ from __future__ import annotations
 import cache_entry
 import hashlib
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tomllib
@@ -59,6 +64,35 @@ def sha256_of(path: str) -> str:
     return h.hexdigest()
 
 
+def entry_dir(name: str, d: dict[str, str], cache: str = "") -> str:
+    """The cache entry of dependency ``name`` (complete once it holds a COMPLETE marker)."""
+    return os.path.join(cache_root(cache), f"{name}-{d['sha256'][:12]}")
+
+
+def is_file(d: dict[str, str]) -> bool:
+    """Whether the dependency is one file kept as downloaded (``unpack = false``), not an archive."""
+    return d.get("unpack", True) is False
+
+
+def download(name: str, d: dict[str, str], part: str) -> None:
+    """The url's bytes into ``part``, else the ``git`` fallback's; fatal when neither is reachable."""
+    sys.stderr.write(f"deps: downloading {d['url']}\n")
+    try:
+        urllib.request.urlretrieve(d["url"], part)
+        return
+    except OSError as exc:
+        if os.path.exists(part):
+            os.unlink(part)
+        if not d.get("git"):
+            die(f"cannot reach {d['url']}: {exc} (the host must be reachable once)")
+        sys.stderr.write(f"deps: cannot reach {d['url']} ({exc}); using git {d['git']}\n")
+    with open(part, "wb") as f:
+        if subprocess.run(["git", "-C", ROOT, "show", d["git"]], stdout=f).returncode != 0:
+            f.close()
+            os.unlink(part)
+            die(f"{name}: cannot reach {d['url']} and git has no {d['git']}")
+
+
 def unpack(archive: str, out: str) -> None:
     if archive.endswith(".zip"):
         with zipfile.ZipFile(archive) as z:
@@ -75,21 +109,18 @@ def install(name: str, d: dict[str, str], entry: str) -> None:
     os.makedirs(entry, exist_ok=True)
     archive = os.path.join(entry, os.path.basename(d["url"]))
     if not os.path.isfile(archive) or sha256_of(archive) != d["sha256"]:
-        sys.stderr.write(f"deps: downloading {d['url']}\n")
         part = archive + ".part"
-        try:
-            urllib.request.urlretrieve(d["url"], part)
-        except OSError as exc:
-            if os.path.exists(part):
-                os.unlink(part)
-            die(f"cannot reach {d['url']}: {exc} (the host must be reachable once)")
+        download(name, d, part)
         if sha256_of(part) != d["sha256"]:
             got = sha256_of(part)
             os.unlink(part)
             die(f"{name}: sha256 of {d['url']} is {got}, not {d['sha256']}; refusing to unpack")
         os.replace(part, archive)
     staged = cache_entry.stage_dir(tree)
-    unpack(archive, staged)
+    if is_file(d):
+        shutil.copyfile(archive, os.path.join(staged, os.path.basename(archive)))
+    else:
+        unpack(archive, staged)
     cache_entry.publish(staged, tree, replace=True)  # the marker is absent: any tree here is a leftover
     with open(marker + ".part", "w", encoding="utf-8") as f:
         f.write("ok\n")
@@ -97,18 +128,54 @@ def install(name: str, d: dict[str, str], entry: str) -> None:
 
 
 def fetch(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
-    """The root of dependency ``name``'s unpacked tree (downloading and checking when needed)."""
+    """The root of dependency ``name``'s unpacked tree, or its file (``unpack = false``), downloading and checking
+    when needed."""
     if name not in deps:
         die(f"no dependency `{name}` in {MANIFEST} (have: {', '.join(deps)})")
     d = deps[name]
-    entry = os.path.join(cache_root(cache), f"{name}-{d['sha256'][:12]}")
+    entry = entry_dir(name, d, cache)
     tree, marker = os.path.join(entry, "tree"), os.path.join(entry, "COMPLETE")
     if not os.path.isfile(marker):
         with cache_entry.exclusive(entry):
             if not os.path.isfile(marker):
                 install(name, d, entry)
+    if is_file(d):
+        return os.path.join(tree, os.path.basename(d["url"]))
     tops = os.listdir(tree)
     return os.path.join(tree, tops[0]) if len(tops) == 1 and os.path.isdir(os.path.join(tree, tops[0])) else tree
+
+
+def adopt(name: str, d: dict[str, str], path: str, cache: str = "") -> str:
+    """Installs the local file ``path`` as dependency ``name``'s (``unpack = false``) cache entry, as if downloaded
+    (``./x seed-step``: the seed just built, before its release asset is reachable); its sha256 must be
+    ``d``'s.  Returns the cached file."""
+    if sha256_of(path) != d["sha256"]:
+        die(f"{name}: sha256 of {path} is not {d['sha256']}")
+    entry = entry_dir(name, d, cache)
+    with cache_entry.exclusive(entry):
+        if not os.path.isfile(os.path.join(entry, "COMPLETE")):
+            os.makedirs(entry, exist_ok=True)
+            archive = os.path.join(entry, os.path.basename(d["url"]))
+            shutil.copyfile(path, archive + ".part")
+            os.replace(archive + ".part", archive)
+            install(name, d, entry)
+    return fetch(name, {name: d}, cache)
+
+
+def set_entry(text: str, name: str, fields: dict[str, str | None]) -> str:
+    """deps.toml ``text`` with ``[name]``'s string fields set (None removes the line); other lines unchanged."""
+    m = re.search(r"(?ms)^\[" + re.escape(name) + r"\]\n(.*?)(?=^\[|\Z)", text)
+    if m is None:
+        die(f"no [{name}] table")
+    body = m.group(1)
+    for key, value in fields.items():
+        line = re.compile(r"(?m)^" + re.escape(key) + r" = .*\n")
+        new = "" if value is None else f'{key} = "{value}"\n'
+        if line.search(body):
+            body = line.sub(lambda _m: new, body, count=1)
+        else:
+            body = new + body
+    return text[:m.start(1)] + body + text[m.end(1):]
 
 
 def link(root: str, dest: str) -> None:
