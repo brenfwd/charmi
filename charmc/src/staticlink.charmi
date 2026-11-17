@@ -849,7 +849,7 @@ fn add_linker_args(cmd: &mut List(u8), args: []u8) AllocError!void {
             k = k +% 1
             continue
         }
-        if one_of(a, &DRIVER_ONLY_FLAGS) { continue }
+        if one_of(a, &DRIVER_ONLY_FLAGS) or driver_only_prefixed(a) { continue }
         if not mem.starts_with(a, "-Wl,") {
             add_word(cmd, a)?
             continue
@@ -866,6 +866,17 @@ fn add_linker_args(cmd: &mut List(u8), args: []u8) AllocError!void {
     }
     Ok()
 }
+
+/// A clang driver flag that names the linker or a program directory (`tools/llvm_config.py`'s `-B<bindir>
+/// -fuse-ld=lld`): the in-process lld is the linker.  `-Bstatic` / `-Bsymbolic` are lld's own.
+fn driver_only_prefixed(a: []u8) bool {
+    for p in &DRIVER_ONLY_PREFIXES {
+        if mem.starts_with(a, p) { return true }
+    }
+    mem.starts_with(a, "-B") and a.len > 2 and (at(a, 2) == 47 or at(a, 2) == 46)  // `-B/dir`, `-B./dir`
+}
+
+const DRIVER_ONLY_PREFIXES: [_][]u8 = ["-fuse-ld=", "--ld-path=", "--target=", "-mmacosx-version-min="]
 
 const DRIVER_ONLY_FLAGS: [_][]u8 = [
     "-pthread",
@@ -939,6 +950,50 @@ pub fn static_link_command(
         add_word(cmd, output)?
         add_word(cmd, stub_path)?
     }
+    add_link_inputs(cmd, l, arch, obj_path, link_args, libs, lld)
+}
+
+/// The `ld.lld` words (NUL words into `cmd`, the first the program name) that link `obj_path` into the static
+/// executable `output` against `libc_dir`, for charmc's in-process lld (lld.charmi); with `stub_path` a static-PIE
+/// (with RELR, D-3315).  `lto_args` (NUL words) are added before the inputs (`--release`'s full LTO).
+pub fn lld_link_command(
+    libc_dir: []u8,
+    arch: []u8,
+    obj_path: []u8,
+    output: []u8,
+    link_args: []u8,
+    libs: []u8,
+    stub_path: []u8,
+    lto_args: []u8,
+    cmd: &mut List(u8),
+) AllocError!void {
+    var lib = cmd.new_like()
+    defer lib.deinit()
+    path_join(&mut lib, libc_dir, "lib")?
+    add_word(cmd, "ld.lld")?
+    if stub_path.len != 0 {
+        for w in &LLD_PIE_FLAGS { add_word(cmd, w)? }
+    } else {
+        for w in &LLD_STATIC_FLAGS { add_word(cmd, w)? }
+    }
+    cmd.extend_from_slice(lto_args)?
+    add_word(cmd, "-o")?
+    add_word(cmd, output)?
+    if stub_path.len != 0 { add_word(cmd, stub_path)? }
+    add_link_inputs(cmd, lib.as_slice(), arch, obj_path, link_args, libs, true)
+}
+
+/// A static link's inputs after the flags: LLVM-libc's start files around the program and `link_args` (as
+/// linker words when `lld`, as the driver's otherwise), the libraries of `libs`, LLVM-libc and the builtins.
+fn add_link_inputs(
+    cmd: &mut List(u8),
+    l: []u8,
+    arch: []u8,
+    obj_path: []u8,
+    link_args: []u8,
+    libs: []u8,
+    lld: bool,
+) AllocError!void {
     add_joined(cmd, l, "crt1.o")?
     add_joined(cmd, l, "crti.o")?
     add_word(cmd, obj_path)?
@@ -973,6 +1028,8 @@ const LLD_PIE_FLAGS: [_][]u8 = [
     "__charmi_rstart",
     GC_SECTIONS,
 ]
+
+const LLD_STATIC_FLAGS: [_][]u8 = ["-static", GC_SECTIONS]
 
 const STATIC_FLAGS: [_][]u8 = ["-static", "-nostdlib", "-nostartfiles", GC_SECTIONS_CC, "-o"]
 
@@ -1811,6 +1868,13 @@ test "link flags drop libc's libraries and refuse dl" {
     link_flags(libs.as_slice(), &mut flags, &mut refused)?
     testing.expect(flags.as_slice() == "-lz\x00")?
     testing.expect(cheaders.word_at(refused.as_slice(), 0) == "dl")?
+}
+
+test "the in-process lld drops the driver's linker choice and keeps lld's -B options" {
+    var cmd = List(u8).init(heap.page_allocator)
+    defer cmd.deinit()
+    add_linker_args(&mut cmd, "-B/opt/llvm/bin\x00-fuse-ld=lld\x00-Bstatic\x00-Wl,--start-group,x.a\x00-pthread\x00")?
+    testing.expect(cmd.as_slice() == "-Bstatic\x00--start-group\x00x.a\x00")?
 }
 
 test "only libraries outside the C library and the vendored ones are system libraries" {

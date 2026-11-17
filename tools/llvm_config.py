@@ -60,6 +60,14 @@ COMPONENTS = [
 CLANG_ARCHIVES = "libclang*.a"
 CLANG_COMPONENTS = ["all"]
 
+# lld in process (charmc/src/lld.charmi): the entry's lld archives behind a C shim (charmc/native/lld_shim.cpp),
+# compiled here against the entry's headers and libc++ over LLVM-libc, as the entry's own C++ is.
+LLD_ARCHIVES = ("liblldELF.a", "liblldMachO.a", "liblldWasm.a", "liblldCommon.a")
+LLD_SHIM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "charmc", "native",
+                        "lld_shim.cpp")
+LLD_SHIM_FLAGS = ["-x", "c++", "-std=c++17", "-O2", "-fno-exceptions", "-fno-rtti", "-ffunction-sections",
+                  "-fdata-sections", "-fPIE", "-c"]
+
 SKIP_MESSAGE = "llvm: skipped (no LLVM 22.1; set CHARMI_LLVM_CONFIG)"
 
 
@@ -211,6 +219,7 @@ def link_words(config: str, mode: str) -> list[str]:
         raise RuntimeError(f"{config} is not tools/llvm_static_build.py's entry: Linux links are static against "
                            "LLVM-libc (run `make vendored`)")
     words += run_config(config, ["--link-static", "--ldflags"]).split()  # -L<libdir>: the entry is not on any path
+    words.append(lld_shim_object(config))
     words += clang_words(config)
     words += run_config(config, ["--link-static", "--libs"] + COMPONENTS + CLANG_COMPONENTS).split()
     return words + llvm_libc_runtime_words(mode == "cc")
@@ -222,7 +231,45 @@ def clang_words(config: str) -> list[str]:
     archives = sorted(glob.glob(os.path.join(libdir, CLANG_ARCHIVES)))
     if not archives:
         raise RuntimeError(f"{libdir} has no {CLANG_ARCHIVES}: rebuild the entry (tools/llvm_static_build.py)")
-    return ["-Wl,--start-group"] + archives + ["-Wl,--end-group"]
+    return ["-Wl,--start-group"] + archives + lld_archives(libdir) + ["-Wl,--end-group"]
+
+
+def lld_archives(libdir: str) -> list[str]:
+    """The entry's lld archives (lld in process)."""
+    archives = [os.path.join(libdir, n) for n in LLD_ARCHIVES]
+    missing = [a for a in archives if not os.path.isfile(a)]
+    if missing:
+        raise RuntimeError(f"{libdir} has no {os.path.basename(missing[0])}: rebuild the entry "
+                           "(tools/llvm_static_build.py)")
+    return archives
+
+
+def lld_shim_object(config: str) -> str:
+    """charmc/native/lld_shim.cpp compiled for the entry of ``config`` (Linux), cached by its inputs."""
+    import hashlib
+    build = tools_import("llvm_static_build")
+    staticlink = tools_import("staticlink")
+    arch = host_arch()
+    libc_dir, why = staticlink.find_libc(arch, None)
+    if libc_dir == "":
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+    libcxx = build.libcxx_entry_path(arch, build.cache_root(), libc_dir, False)
+    clang = build.ob.find_clang()
+    include = run_config(config, ["--includedir"])
+    flags = (build.compile_flags(arch, libc_dir, libcxx, build.ob.clang_resource_dir(clang), False).split()
+             + ["-I" + include] + LLD_SHIM_FLAGS)
+    with open(LLD_SHIM, "rb") as f:
+        source = f.read()
+    key = hashlib.sha256(source + "\0".join([clang, config] + flags).encode()).hexdigest()[:12]
+    out = os.path.join(build.cache_root(), f"lld-shim-{arch}-{key}.o")
+    if os.path.isfile(out):
+        return out
+    tmp = f"{out}.{os.getpid()}.tmp"
+    r = subprocess.run([clang] + flags + [LLD_SHIM, "-o", tmp], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"cannot compile {LLD_SHIM}: {r.stderr.strip()}")
+    os.replace(tmp, out)
+    return out
 
 
 def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
