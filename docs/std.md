@@ -1520,6 +1520,45 @@ three length forms are one custom codec, masking),
 
 **Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
 
+## Remote calls: `std.rpc` (D-3397, slice R1)
+
+A service is declared once, as a struct of function types; the server's dispatcher, the typed client call, the wire envelope and the access policy are derived from it by comptime reflection (as `std.wire` derives codecs).  R1 ships the in-process transport (every call is still encoded to bytes and decoded: the codec, limits and policy are exercised exactly as a network would); the network transports, mTLS, deadlines and streams are the later slices of D-3397.
+
+```
+import std.rpc
+
+pub const KvError = enum { NotFound }
+pub const KvRole = enum { Reader, Writer }
+
+pub const Kv = rpc.ServiceWithRoles(struct {
+    @rpc.requires("Reader") @rpc.idempotent pub get: fn([]u8) KvError![]u8,
+    @rpc.requires("Writer") pub put: fn([]u8, u64) KvError!u64,
+    @rpc.public pub ping: fn() u64,
+}, KvRole)
+
+const Store = struct {
+    pub total: u64,
+    pub fn get(self: &Store, auth: rpc.Auth(KvRole, .Reader), key: []u8) KvError![]u8 { .. }
+    pub fn put(self: &mut Store, auth: rpc.Auth(KvRole, .Writer), key: []u8, n: u64) KvError!u64 { .. }
+    pub fn ping(self: &Store) u64 { 7 }
+}
+
+var server = rpc.serve(&env, Kv.bind(&mut store))?          // `bind` checks `Store` against `Kv` at compile time
+var kv = rpc.connect(&env, &mut server, opts)?              // `opts`: rpc.ClientOptions(KvRole), who the peer is
+defer kv.deinit()
+let total = kv.call("put", ("a", 5))?                       // `{}` for a method without parameters
+match kv.call("get", ("zz",)) { Err(KvCallError.App(KvError.NotFound)) => .., .. }
+```
+
+- **Declaring.**  Methods are `pub` fields (a field that is not `pub` is invisible to reflection; a service with none is a compile error saying so).  A `fn` type keeps no parameter names, so the handler's own names are the documentation.  `rpc.Service(S)` has no roles (an authenticated peer calls anything; `rpc.PeerRole` is the implicit role); `rpc.ServiceWithRoles(S, KvRole)` takes the role enum.  At most `rpc.MAX_ARGS` (4) parameters per method; more is a compile error asking for a struct.  Byte strings are `[]u8` on the wire (bounded by `MAX_FRAME`); other parameters and results use their `std.wire` form.
+- **Policy, secure by default.**  With roles, every method needs `@rpc.requires("Writer")` (the role's variant name: an unknown name lists the roles) or `@rpc.public`; a method with neither is a compile error naming it, with both spellings in the help.  `@rpc.requires` on a service without roles is an error too.  The interceptor runs, in this order, identity (an anonymous peer reaches only public methods: `Unauthenticated`), role (`PermissionDenied(role)`), then decodes the body, then calls the handler.
+- **`rpc.Auth(Role, level)` is the proof of the check.**  A handler of a `@rpc.requires` method takes it as its first parameter after `self` (the bind check says so when it is missing); the role is part of the type, and only the interceptor can make one, so a helper demanding `rpc.Auth(KvRole, .Writer)` cannot be called from a `.Reader` handler (`T001` naming both) and a handler cannot be reached on an unchecked path.  `auth.peer()` is the `rpc.Peer` (no public constructor: only a transport makes one).
+- **Errors.**  `kv.call(..)` returns `rpc.CallError(Role, E)!T`: `App(E)` is the service's own error enum (it crosses the wire as itself), `Transport(rpc.Error)` (too large, malformed, a wire error), `Unauthenticated`, `PermissionDenied(Role)`, `NoSuchMethod`.  Every variant lifts with `?` through `@from`; a method that returns no error enum has a `CallError` without `App`, so one function can `?` calls of different methods.
+- **Test identities.**  `rpc.local`'s in-process peer is `rpc.ClientOptions(KvRole) { identity: rpc.TestIdentity(KvRole) { name, roles }, anonymous: false }`; the default is an authenticated peer `local` with no role, which is enough for a service without roles.  `serve` accepts only the `Local` listener until P1 (`ServerOptions { listen, max_frame }`).
+- **Health.**  `rpc.Health` (`check() HealthStatus`, open to any caller) served from an `rpc.HealthState`; serve it beside your service.
+- **Envelope.**  `Call { id, method, body }`, `Reply { id, status: Ok | Err | Fault, body }`, `Fault { code, role }`, `Cancel { id }` are ordinary `std.wire` structs (`rpc.Call` etc.).
+- **Lifetimes.**  The in-process server borrows the store mutably, so one client talks to it at a time and the store is not readable while the server lives; a byte string in a call's result is a view of the client's reply frame, valid until the next call on that client (copy it to keep it).  `kv.call("name", ..)` takes the method name as a string, checked at compile time (a typo lists the methods); `kv.name(..)` comes with comptime-generated methods (slice R5).
+
 ## Stream pipelines: `std.pipe` (phase 11y)
 
 A connection is a stack of layers, lowest first: **byte layers** (a stream cipher) transform the byte stream,

@@ -1,0 +1,95 @@
+// std.rpc (D-3397, R1): a service declared once, served in-process and called with typed arguments; the service's
+// own errors come back as `App`, a peer without the role is `PermissionDenied`, an anonymous one `Unauthenticated`,
+// and `@rpc.public` methods answer anyone.
+// expect-output:
+// put: 5 12
+// get: v1
+// get: NotFound
+// ping: 7
+// reader put: denied, needs Writer
+// anonymous get: unauthenticated, ping 7
+import std.env.Env
+import std.rpc
+
+pub const KvError = enum { NotFound }
+pub const KvRole = enum { Reader, Writer }
+
+pub const Kv = rpc.ServiceWithRoles(
+    struct {
+        @rpc.requires("Reader") @rpc.idempotent pub get: fn([]u8) KvError![]u8,
+        @rpc.requires("Writer") pub put: fn([]u8, u64) KvError!u64,
+        @rpc.public pub ping: fn() u64,
+    },
+    KvRole,
+)
+
+const Store = struct {
+    pub total: u64,
+
+    pub fn get(self: &Store, auth: rpc.Auth(KvRole, .Reader), key: []u8) KvError![]u8 {
+        if key == "k1" { Ok("v1") } else { Err(KvError.NotFound) }
+    }
+
+    pub fn put(self: &mut Store, auth: rpc.Auth(KvRole, .Writer), key: []u8, n: u64) KvError!u64 {
+        self.total +%= n
+        Ok(self.total)
+    }
+
+    pub fn ping(self: &Store) u64 { 7 }
+}
+
+const KvCallError = rpc.CallError(KvRole, KvError)
+
+fn as_identity(roles: []KvRole) rpc.ClientOptions(KvRole) {
+    rpc.ClientOptions(KvRole) { identity: rpc.TestIdentity(KvRole) { name: "alice", roles: roles } }
+}
+
+fn writer(env: &Env, server: &mut rpc.Server(rpc.Bound(Kv, Store))) !void {
+    var kv = rpc.connect(env, server, as_identity(&[KvRole.Reader, KvRole.Writer]))?
+    defer kv.deinit()
+    let first = kv.call("put", ("a", 5))?
+    let second = kv.call("put", ("b", 7))?
+    env.println("put: {} {}", first, second)
+    env.println("get: {}", kv.call("get", ("k1",))?)
+    match kv.call("get", ("zz",)) {
+        Err(KvCallError.App(KvError.NotFound)) => env.println("get: NotFound"),
+        _ => env.println("get: unexpected"),
+    }
+    env.println("ping: {}", kv.call("ping", {})?)
+    Ok()
+}
+
+fn reader(env: &Env, server: &mut rpc.Server(rpc.Bound(Kv, Store))) !void {
+    var kv = rpc.connect(env, server, as_identity(&[KvRole.Reader]))?
+    defer kv.deinit()
+    match kv.call("put", ("a", 1)) {
+        Err(KvCallError.PermissionDenied(KvRole.Writer)) => env.println(
+            "reader put: denied, needs Writer",
+        ),
+        _ => env.println("reader put: unexpected"),
+    }
+    Ok()
+}
+
+fn anonymous(env: &Env, server: &mut rpc.Server(rpc.Bound(Kv, Store))) !void {
+    var kv = rpc.connect(env, server, rpc.ClientOptions(KvRole) { anonymous: true })?
+    defer kv.deinit()
+    match kv.call("get", ("k1",)) {
+        Err(KvCallError.Unauthenticated) => env.println(
+            "anonymous get: unauthenticated, ping {}",
+            kv.call("ping", {})?,
+        ),
+        _ => env.println("anonymous get: unexpected"),
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var store = Store { total: 0 }
+    var server = rpc.serve(&env, Kv.bind(&mut store))?
+    writer(&env, &mut server)?
+    reader(&env, &mut server)?
+    anonymous(&env, &mut server)?
+    Ok()
+}
