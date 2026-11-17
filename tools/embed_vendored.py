@@ -44,6 +44,11 @@ PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
 EMBEDDED_TOOLS = ("llvm_libc_build.py", "awslc_build.py", "sqlite_build.py", "libcxx_build.py", "compress_build.py")
 
 
+def read_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def entry_files(entry: str) -> list[str]:
     """The files of ``entry`` relative to it, ``/``-separated, sorted, ``COMPLETE`` last."""
     out: list[str] = []
@@ -168,7 +173,7 @@ def unpack(pack_dir: str, cache: str) -> int:
                 if cache_entry.is_complete(entry):
                     continue
                 st = cache_entry.stage_dir(entry)
-                data = b"".join(open(f, "rb").read() for f in files)
+                data = b"".join(read_bytes(f) for f in files)
                 for rel, body in decode(zlib.decompress(data)):
                     os.makedirs(os.path.dirname(os.path.join(st, rel)), exist_ok=True)
                     with open(os.path.join(st, rel), "wb") as fh:

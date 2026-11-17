@@ -52,7 +52,7 @@ class PackTests(unittest.TestCase):
             embed_vendored.unpack(FAKE_PACK, cache)
             entry = os.path.join(cache, FAKE_LIBC)
             self.assertTrue(os.path.isfile(os.path.join(entry, "COMPLETE")))
-            self.assertEqual(open(os.path.join(entry, "lib", "libc.a"), "rb").read(), b"!<arch>\n")
+            self.assertEqual(embed_vendored.read_bytes(os.path.join(entry, "lib", "libc.a")), b"!<arch>\n")
             files = embed_vendored.entry_files(entry)
             self.assertEqual(files[-1], "COMPLETE")
             out = os.path.join(d, "x86_64-linux")
