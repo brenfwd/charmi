@@ -25,7 +25,9 @@ esac
 if [ "$mode" = "--quick" ]; then
     exit 0
 fi
-words=$(uv run python tools/llvm_config.py --link static) || exit 1
+# std.llvm programs link against the host's glibc until LLVM is built against LLVM-libc (slice 3).
+export CHARMI_HOST_GLIBC_LINK=1
+words=$(uv run python tools/llvm_config.py --link glibc) || exit 1
 status=0
 CHARMI_LLVM_STAGE=1 uv run --group bindgen python -m unittest tests.unit.test_std_llvm || status=1
 (cd tests/llvm && "$cc" test $words) || status=1

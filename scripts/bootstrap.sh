@@ -140,8 +140,10 @@ echo "stage1: $stage1" >> "$report"
 if [ -n "${CHARMI_BOOTSTRAP_LINK+x}" ]; then
     link=$CHARMI_BOOTSTRAP_LINK
 else
-    link=$(uv run python tools/llvm_config.py --link static) || { echo "bootstrap: no LLVM to link" >&2; exit 2; }
+    link=$(uv run python tools/llvm_config.py --link glibc) || { echo "bootstrap: no LLVM to link" >&2; exit 2; }
 fi
+# charmc links dynamically against the host's glibc until its LLVM is built against LLVM-libc (slice 3).
+export CHARMI_HOST_GLIBC_LINK=1
 cc_path=${CC:-}
 if [ -z "$cc_path" ]; then
     if command -v clang > /dev/null 2>&1; then cc_path=clang; else cc_path=cc; fi
@@ -172,7 +174,7 @@ stage() {
     rm -rf "$d"
     mkdir -p "$d" || return 2
     # shellcheck disable=SC2086
-    (cd "$ROOT/charmc" && run "stage$n" "$limit" env -i PATH="$PATH" HOME="$HOME" TMPDIR="$tmp" CC="$cc_path" LC_ALL=C TZ=UTC CHARMI_NO_CACHE=1 \
+    (cd "$ROOT/charmc" && run "stage$n" "$limit" env -i PATH="$PATH" HOME="$HOME" TMPDIR="$tmp" CHARMI_HOST_GLIBC_LINK=1 CC="$cc_path" LC_ALL=C TZ=UTC CHARMI_NO_CACHE=1 \
         "$prev" build src/main.charmi "-$level" $debug $maps --emit-llvm="$d/charmc.ll" -o "$d/charmc" $link) \
         > "$d/build.log" 2>&1
     rc=$?

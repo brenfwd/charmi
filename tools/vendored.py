@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import awslc_build  # noqa: E402
+import compress_build  # noqa: E402
 import libcxx_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
 import sqlite_build  # noqa: E402
@@ -126,6 +127,12 @@ def sqlite_step(target: str, arch: str) -> Step:
                 lambda: built_against_libc(sqlite_build.entry_path, arch, root))
 
 
+def compress_step(target: str, arch: str) -> Step:
+    root = compress_build.cache_root()
+    return Step(target, "zlib+zstd " + arch, "compress_build.py", ["--arch", arch],
+                lambda: built_against_libc(compress_build.entry_path, arch, root))
+
+
 def wasi_sdk_step(target: str) -> Step:
     def where() -> tuple[str, str]:
         sdk = wasi_sdk.sdk_dir(wasi_sdk.cache_dir())
@@ -142,7 +149,8 @@ def steps_for(target: str, host: str) -> list[Step]:
     if os_of(target) == "linux":
         out.append(Step(target, "llvm-libc " + arch, "llvm_libc_build.py", ["--arch", arch],
                         lambda: libc_entry(arch)))
-        out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch)]
+        out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch),
+                compress_step(target, arch)]
     elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
         out += [awslc_step(target, HOST), sqlite_step(target, HOST)]
     return out
