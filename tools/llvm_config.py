@@ -163,15 +163,19 @@ def lld_flags(config: str) -> list[str]:
     available (D-2481); `CHARMI_USE_LLD=0` opts out and falls back to the system default linker."""
     if not sys.platform.startswith("linux") or os.environ.get("CHARMI_USE_LLD", "1") == "0":
         return []
-    bindir = os.path.dirname(os.path.abspath(config))
-    cand_beside = os.path.join(bindir, "ld.lld")
-    if os.path.isfile(cand_beside) and os.access(cand_beside, os.X_OK):
-        try:
-            r = subprocess.run([cand_beside, "--version"], capture_output=True, timeout=10)
-            if r.returncode == 0:
-                return ["-B" + bindir, "-fuse-ld=lld"]
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    # beside the LLVM, else beside the release pin's (the static entry builds no ld.lld)
+    for cand_config in (config, release_config()):
+        if cand_config is None:
+            continue
+        bindir = os.path.dirname(os.path.abspath(cand_config))
+        cand_beside = os.path.join(bindir, "ld.lld")
+        if os.path.isfile(cand_beside) and os.access(cand_beside, os.X_OK):
+            try:
+                r = subprocess.run([cand_beside, "--version"], capture_output=True, timeout=10)
+                if r.returncode == 0:
+                    return ["-B" + bindir, "-fuse-ld=lld"]
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     sys_lld = shutil.which("ld.lld")
     if sys_lld is not None:
         try:
