@@ -42,6 +42,7 @@ import inputs
 import lexer
 import lexer.TokenArena
 import linearity
+import lld
 import llvmir
 import lower
 import parser
@@ -781,6 +782,8 @@ pub const Options = struct {
     pub emit_llvm_path: ?[]u8,
     /// `--emit-obj PATH`.
     pub emit_obj_path: ?[]u8,
+    /// `--release`: full LTO when the link is in process (`lto_wanted`).
+    pub lto: bool,
     /// `--main-stack` in bytes (None: the manifest's, else 8 MiB).
     pub main_stack: ?u64,
     /// `--link-arg`s, in order (after `[build] link_args`).
@@ -888,6 +891,7 @@ pub fn default_options() Options {
         debug: false,
         emit_llvm_path: None,
         emit_obj_path: None,
+        lto: false,
         main_stack: None,
         link_args: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
         debug_prefix_maps: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
@@ -1090,6 +1094,9 @@ pub const Result = linear struct {
     pub ir: List(u8),
     /// The object code (`codegen`).
     pub object: List(u8),
+    /// `--release`'s full LTO: the module's bitcode, which the link uses instead of `object` (`codegen`), else
+    /// empty.
+    pub lto_bitcode: List(u8),
     /// `@link` libraries (bytes `a\0b\0`).
     pub libs: List(u8),
     /// False once a stage reported errors.
@@ -1224,6 +1231,7 @@ pub const Result = linear struct {
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
+            lto_bitcode: List(u8).init(alloc),
             libs: List(u8).init(alloc),
             ok: true,
         }
@@ -1233,6 +1241,7 @@ pub const Result = linear struct {
         let Result {
             ir,
             object,
+            lto_bitcode,
             libs,
             ast,
             tk,
@@ -1270,6 +1279,7 @@ pub const Result = linear struct {
         scope.deinit()
         ir.deinit()
         object.deinit()
+        lto_bitcode.deinit()
         libs.deinit()
     }
 }
@@ -2451,6 +2461,7 @@ fn link_with(
         ok = link(
             env,
             res.object.as_slice(),
+            res.lto_bitcode.as_slice(),
             output,
             libs.as_slice(),
             opts.target,
@@ -4073,6 +4084,7 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
             parts: 0,
             threads: 1,
             run_all: None,
+            bitcode: false,
         }
         match emit_sharded(env, opts, res, &sin, ds)? {
             Some(ok) => return Ok(ok),
@@ -4080,6 +4092,7 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         }
     }
     let lv: []u8 = match level { 0 => "0", 1 => "1", 2 => "2", 3 => "3", _ => "s" }
+    let lto = lto_wanted(env, opts, tg)
     let inp = backend.EmitIn {
         triple: tg,
         cpu: ds.get_text(ti.llvm_cpu),
@@ -4089,15 +4102,19 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         want_ir: opts.emit_llvm_path.is_some(),
         ir_only: false,
         no_passes: false,
-        parts: split_parts(env, opts),
+        parts: if lto { 0 } else { split_parts(env, opts) },
         threads: codegen_threads(env, opts),
         run_all: if opts.workers is Some(w) { Some(w.run_all) } else { None },
+        bitcode: lto,
     }
     // The `obj` namespace of the build cache (spec 8.7, D-2000): LLVM runs
     // only when this IR text and these flags have no entry.
     var key = List(u8).init(alloc)
     defer key.deinit()
-    let keyed = opts.use_cache and buildcache.obj_key(env, res.ir.as_slice(), &inp, &mut key)?
+    // An LTO build's bitcode is not cached: it would come back without it.
+    let keyed = opts.use_cache and
+        not lto and
+        buildcache.obj_key(env, res.ir.as_slice(), &inp, &mut key)?
     var out = backend.emit_out(alloc)
     var hit = false
     if keyed { hit = buildcache.load_obj(env, &opts.remote, key.as_slice(), &mut out) }
@@ -4135,9 +4152,10 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
 /// `stage_codegen`'s result: the object, its key, `--emit-llvm`'s text and the frame sizes.
 fn take_emitted(res: &mut Result, key: List(u8), out: backend.EmitOut) void {
     mem.replace(&mut res.obj_key, key).deinit()
-    let backend.EmitOut { object, ir, frames, leftover, err_text, part_ends } = out
+    let backend.EmitOut { object, ir, frames, leftover, err_text, part_ends, bitcode } = out
     part_ends.deinit()
     mem.replace(&mut res.object, object).deinit()
+    mem.replace(&mut res.lto_bitcode, bitcode).deinit()
     mem.replace(&mut res.ir_out, ir).deinit()
     stack.frames_free(mem.replace(&mut res.frames, frames))
     // TEMP(8w): LLVM's leftover stderr text is not printed yet.
@@ -4968,6 +4986,7 @@ fn push_dec(out: &mut List(u8), n: u64) mem.AllocError!void {
 pub fn link(
     env: &Env,
     object: []u8,
+    bitcode: []u8,
     output: []u8,
     libs: []u8,
     triple: ?[]u8,
@@ -5015,6 +5034,7 @@ pub fn link(
     let ok = link_in(
         env,
         object,
+        bitcode,
         obj.as_slice(),
         outp.as_slice(),
         libs,
@@ -5115,6 +5135,7 @@ fn put(l: &mut List(u8), s: []u8) Abort!void {
 fn link_in(
     env: &Env,
     object: []u8,
+    bitcode: []u8,
     obj_path: []u8,
     output: []u8,
     libs: []u8,
@@ -5135,6 +5156,7 @@ fn link_in(
             env,
             cc.as_slice(),
             obj_path,
+            bitcode,
             output,
             libs,
             triple,
@@ -5207,6 +5229,27 @@ fn link_in(
     }
     let _ = link_failed(env, ds, code, words.as_slice(), text.as_slice(), triple)?
     Ok(false)
+}
+
+/// The in-process lld's words (NUL words) for `--release`'s full LTO: the vendored archives' fat LTO objects
+/// give their bitcode.
+const LTO_LINK_ARGS: []u8 = "--fat-lto-objects\x00"
+
+/// `--release`'s full LTO (lld over the program's bitcode and the vendored libraries' fat LTO objects): a static
+/// Linux build that links in process and keeps no object of its own (`--emit-obj`).
+fn lto_wanted(env: &Env, opts: &Options, triple: []u8) bool {
+    let t = if triple.len > 0 { triple } else { targets.host_triple_guess() }
+    opts.lto and
+        (opts.static ?? false) and
+        opts.emit_obj_path.is_none() and
+        in_process_lld(env) and
+        targets.os_of_triple(t) == targets.LINUX
+}
+
+/// True when a static link runs charmc's own lld in process (lld.charmi): always in a native charmc, unless
+/// `CHARMI_LINKER=cc` asks for the C compiler driver's link (`$CC`, `zig cc` for a cross target).
+fn in_process_lld(env: &Env) bool {
+    lld.available() and strip(env.vars().get("CHARMI_LINKER") ?? "") != "cc"
 }
 
 // Runs `cmd` (NUL words), its stdout and stderr into `out`: the exit status
@@ -5415,6 +5458,7 @@ fn static_link(
     env: &Env,
     cc: []u8,
     obj_path: []u8,
+    bitcode: []u8,
     output: []u8,
     libs: []u8,
     triple: ?[]u8,
@@ -5436,7 +5480,8 @@ fn static_link(
         None => { let _ = targets.static_triple(targets.host_triple_guess(), &mut t)? },
     }
     let arch = arch_text(targets.arch_of_triple(t.as_slice()))
-    if not staticlink.is_clang(cc) {
+    let in_process = in_process_lld(env)
+    if not in_process and not staticlink.is_clang(cc) {
         var j = List(u8).init(ds.alloc())
         errdefer j.deinit()
         cheaders.shlex_join(&mut j, cc)?
@@ -5466,25 +5511,51 @@ fn static_link(
     }
     var cmd = List(u8).init(ds.alloc())
     defer cmd.deinit()
-    staticlink.static_link_command(
-        cc,
-        libc_dir,
-        t.as_slice(),
-        arch,
-        obj_path,
-        output,
-        link_args,
-        libs,
-        stub.as_slice(),
-        &mut cmd,
-    )?
     var text = List(u8).init(ds.alloc())
     defer text.deinit()
-    let code = match run_capture(env, cmd.as_slice(), &mut text, ds)? {
-        Some(c) => c,
-        None => {
-            return Ok(false)
-        },
+    var code: i64 = 0
+    if in_process {
+        // `--release`'s full LTO: the program's bitcode instead of its object, and the vendored archives' bitcode
+        // (fat LTO objects) instead of their machine code.
+        var bc_path = List(u8).init(ds.alloc())
+        defer bc_path.deinit()
+        if bitcode.len > 0 {
+            put(&mut bc_path, obj_path)?
+            put(&mut bc_path, ".bc")?
+            if not write_object(env, bitcode, bc_path.as_slice(), ds)? { return Ok(false) }
+        }
+        staticlink.lld_link_command(
+            libc_dir,
+            arch,
+            if bitcode.len > 0 { bc_path.as_slice() } else { obj_path },
+            output,
+            link_args,
+            libs,
+            stub.as_slice(),
+            if bitcode.len > 0 { LTO_LINK_ARGS } else { "" },
+            &mut cmd,
+        )?
+        code = lld.link(ds.alloc(), lld.ELF, cmd.as_slice(), &mut text)?
+        if bitcode.len > 0 { _ = env.fs().remove_file(bc_path.as_slice()) }
+    } else {
+        staticlink.static_link_command(
+            cc,
+            libc_dir,
+            t.as_slice(),
+            arch,
+            obj_path,
+            output,
+            link_args,
+            libs,
+            stub.as_slice(),
+            &mut cmd,
+        )?
+        code = match run_capture(env, cmd.as_slice(), &mut text, ds)? {
+            Some(c) => c,
+            None => {
+                return Ok(false)
+            },
+        }
     }
     if code != 0 {
         let tt: ?[]u8 = Some(t.as_slice())
@@ -5849,6 +5920,7 @@ pub fn result_reset_backend(res: &mut Result, marked: u32, alloc: mem.Allocator)
     res.ok = false
     res.ir.clear()
     res.object.clear()
+    res.lto_bitcode.clear()
     res.libs.clear()
     res.ir_out.clear()
     res.obj_key.clear()
@@ -5878,9 +5950,10 @@ pub fn result_load_object(
         backend.emit_out_free(out)
         return Ok(false)
     }
-    let backend.EmitOut { object, ir, frames, leftover, err_text, part_ends } = out
+    let backend.EmitOut { object, ir, frames, leftover, err_text, part_ends, bitcode } = out
     part_ends.deinit()
     mem.replace(&mut res.object, object).deinit()
+    mem.replace(&mut res.lto_bitcode, bitcode).deinit()
     mem.replace(&mut res.ir_out, ir).deinit()
     stack.frames_free(mem.replace(&mut res.frames, frames))
     leftover.deinit()
