@@ -1,0 +1,1181 @@
+// std.rpc: typed services over std.wire (slice R1 of D-3397; docs/std.md "Remote calls (std.rpc)").
+//
+// A service is a struct of function types, read by comptime reflection; the server's dispatcher, the typed client
+// call, the wire envelope and the access policy are all derived from it:
+//
+//     import std.rpc
+//
+//     pub const KvRole = enum { Reader, Writer }
+//     pub const Kv = rpc.ServiceWithRoles(struct {
+//         @rpc.requires("Reader") @rpc.idempotent pub get: fn([]u8) KvError![]u8,
+//         @rpc.requires("Writer") pub put: fn([]u8, []u8) KvError!u64,
+//         @rpc.public pub ping: fn() u64,
+//     }, KvRole)
+//
+//     // Store: `fn get(self: &Store, auth: rpc.Auth(KvRole, .Reader), key: []u8) KvError![]u8`, and so on
+//
+//     var server = rpc.serve(&env, Kv.bind(&mut store))?
+//     var kv = rpc.connect(&env, &mut server)?      // one client at a time while the server is in-process
+//     defer kv.deinit()
+//     let v = kv.call("get", ("k1",))?              // `kv.get("k1")` when comptime-generated methods land (R5)
+//
+// What R1 ships: the envelope (`Call`, `Reply`, `Fault`, `Cancel`: ordinary std.wire structs), the in-process
+// transport (every call is encoded to bytes and decoded, exactly as a network would), the interceptor (identity,
+// then policy, then decode, then the handler), `rpc.Auth` (the proof a handler holds that its role was checked),
+// `Unauthenticated` / `PermissionDenied`, and `rpc.Health`.  Network transports, security and deadlines are later
+// slices of D-3397 (P1, A1, R2); `serve` takes only the `Local` listener until then.
+
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.meta.annotation
+import std.meta.build.build_variant
+import std.meta.text
+import std.testing
+import std.wire
+
+/// The longest frame a server accepts or a client sends (`ServerOptions.max_frame` lowers it).
+pub const MAX_FRAME: usize = 1048576
+
+/// The most parameters a service method takes (not counting the handler's `self` and `auth`).
+pub const MAX_ARGS: usize = 4
+
+const PROTO = wire.Protocol {
+    endian: .Big,
+    varint: wire.VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: MAX_FRAME
+}
+
+// -- annotations ---------------------------------------------------------------
+
+/// `@rpc.idempotent` on a method: a retry cannot do harm (used by the retry slices).
+@annotation
+pub const idempotent = struct { pub on: bool = true }
+
+/// `@rpc.public` on a method: any caller, authenticated or not.
+@annotation
+pub const public = struct { pub on: bool = true }
+
+/// `@rpc.requires("Writer")` on a method: only a peer holding that variant of the service's role enum.
+@annotation
+pub const requires = struct { pub role: []u8 }
+
+// -- the envelope --------------------------------------------------------------
+
+/// A request: `id` pairs it with its reply, `method` is the index of the method in the service, `body` the
+/// encoded parameters.
+pub const Call = struct {
+    pub id: u64,
+    pub method: u16,
+    @wire.field(.Rest) pub body: []u8,
+}
+
+pub const Status = enum { Ok, Err, Fault }
+
+/// The answer to a `Call`: `Ok` and `Err` carry the encoded result or the service's error, `Fault` carries a
+/// `Fault` the server (not the handler) produced.
+pub const Reply = struct {
+    pub id: u64,
+    pub status: Status,
+    @wire.field(.Rest) pub body: []u8,
+}
+
+pub const FaultCode = enum { Unauthenticated, PermissionDenied, NoSuchMethod, Malformed }
+
+/// What the server answers when the call never reached the handler.  `role` is the index of the missing role
+/// (`PermissionDenied` only).
+pub const Fault = struct {
+    pub code: FaultCode,
+    pub role: u16,
+}
+
+/// Asks the server to cancel call `id` (honoured from slice R2: R1 answers every call before it reads the next).
+pub const Cancel = struct {
+    pub id: u64,
+}
+
+// -- errors --------------------------------------------------------------------
+
+pub const Error = enum {
+    /// A frame larger than `max_frame`.
+    TooLarge,
+    /// Bytes that are not a frame of this service (wrong method, trailing bytes, a reply that is not ours).
+    Malformed,
+    BadOptions,
+    Alloc,
+    @from Decode(wire.Error),
+}
+
+/// What a call returns on failure: the service's own error `E`, the server's refusal, or the transport's.
+/// `?` lifts each into the caller's enum through `@from`; `match` is exhaustive.
+pub fn CallError(comptime Role: type, comptime E: type) type {
+    comptime if E == NoError {
+        return enum {
+            @from Transport(Error),
+            Unauthenticated,
+            PermissionDenied(Role),
+            NoSuchMethod,
+        }
+    }
+    return enum {
+        @from App(E),
+        @from Transport(Error),
+        /// No credential, or an anonymous peer calling a method that is not `@rpc.public`.
+        Unauthenticated,
+        /// A verified peer without the role the method requires (the payload).
+        PermissionDenied(Role),
+        NoSuchMethod,
+    }
+}
+
+/// The error type of a method that returns no error.
+pub const NoError = enum { Never }
+
+// -- roles, peers, proof -------------------------------------------------------
+
+/// The roles of a service that declares none: an authenticated peer holds `Peer`.
+pub const PeerRole = enum { Peer }
+
+/// Who a test connection claims to be (`ClientOptions.identity`).
+pub fn TestIdentity(comptime Role: type) type {
+    return struct {
+        pub name: []u8,
+        pub roles: []Role,
+    }
+}
+
+/// A verified identity.  No public constructor: only a transport makes one, so a handler holding a `Peer`
+/// holds an identity std checked, never bytes it parsed itself.
+pub fn Peer(comptime Role: type) type {
+    return struct {
+        name: []u8,
+        roles: []Role,
+        authenticated: bool,
+
+        pub fn name(self: &Self) []u8 { self.name }
+        pub fn is_authenticated(self: &Self) bool { self.authenticated }
+    }
+}
+
+/// The proof that the interceptor checked a call's role: `Auth(KvRole, .Writer)` for a method that requires
+/// `Writer`, `Auth(KvRole, None)` for a `@rpc.public` one.  The role is part of the type, and the only code that
+/// makes an `Auth` is this module's interceptor after the check, so a helper asking for `Auth(KvRole, .Writer)`
+/// cannot be called from a `Reader` handler (T001 naming both).
+pub fn Auth(comptime Role: type, comptime level: ?Role) type {
+    return struct {
+        peer: Peer(Role),
+
+        pub fn peer(self: &Self) &Peer(Role) { &self.peer }
+        pub fn role(self: &Self) ?Role { level }
+    }
+}
+
+fn has_role(comptime Role: type, peer: &Peer(Role), role: Role) bool {
+    comptime if Role == PeerRole { return peer.authenticated }
+    var i: usize = 0
+    while i < peer.roles.len {
+        if *(peer.roles.get(i) ?? return false) == role { return true }
+        i += 1
+    }
+    false
+}
+
+// -- the service ---------------------------------------------------------------
+
+/// A service whose callers are authenticated peers: every method is open to any peer holding an identity, and
+/// `@rpc.public` ones to anyone.  `@rpc.requires` is an error here (use `ServiceWithRoles`).
+pub fn Service(comptime S: type) type { service_of(S, PeerRole) }
+
+/// A service with a role enum (`KvRole`).  Every method must say who may call it, `@rpc.requires("Writer")` or
+/// `@rpc.public`; one that says neither is a compile error naming it.
+pub fn ServiceWithRoles(comptime S: type, comptime Role: type) type {
+    comptime if Role == PeerRole {
+        @compile_error(
+            "std.rpc: `PeerRole` is what `rpc.Service` already uses: write `rpc.Service(..)`, or name your own role enum",
+        )
+    }
+    comptime if Role.kind_of != TypeKind.Enum {
+        @compile_error(
+            text.fmt(
+                "std.rpc: the roles of a service are an enum of plain variants, found `{}`",
+                Role,
+            ),
+        )
+    }
+    service_of(S, Role)
+}
+
+fn service_of(comptime S: type, comptime Role: type) type {
+    comptime check_service(S, Role)
+    return struct {
+        pub const Spec = S
+        pub const Roles = Role
+        pub const METHODS: usize = S.fields.len
+
+        /// Checks that `impl`'s type has a method per service method, with the same parameters (plus `auth`
+        /// where the method requires a role) and result, and serves it.
+        pub fn bind(comptime I: type, impl: &mut I) Bound(Self, I) {
+            comptime check_impl(Self, I)
+            Bound(Self, I) { impl: impl }
+        }
+    }
+}
+
+fn comptime_has_role(comptime Role: type, comptime name: []u8) bool {
+    comptime for v in Role.variants {
+        comptime if v.name == name { return true }
+    }
+    false
+}
+
+fn role_list(comptime Role: type) []u8 { role_list_from(Role, 0) }
+
+fn role_list_from(comptime Role: type, comptime i: usize) []u8 {
+    comptime if i >= Role.variants.len {
+        ""
+    } else if i + 1 == Role.variants.len {
+        text.fmt("`{}`", Role.variants[i].name)
+    } else {
+        text.fmt("`{}`, {}", (Role.variants[i].name, role_list_from(Role, i + 1)))
+    }
+}
+
+fn role_named(comptime Role: type, comptime name: []u8) Role {
+    comptime for v in Role.variants {
+        comptime if v.name == name { return build_variant(v) }
+    }
+    build_variant(Role.variants[0])
+}
+
+/// The role `@rpc.requires` names on a method row ("" without one).
+fn required_name(comptime f: Field) []u8 {
+    (f.annotation(requires) ?? requires { role: "" }).role
+}
+
+fn check_service(comptime S: type, comptime Role: type) void {
+    comptime if S.kind_of != TypeKind.Struct {
+        @compile_error(text.fmt("std.rpc: a service is a struct of function types, found `{}`", S))
+    }
+    comptime if S.fields.len == 0 {
+        @compile_error(
+            text.fmt(
+                "std.rpc: `{}` has no methods: write them `pub get: fn(..) R` (a field that is not `pub` is invisible to reflection)",
+                S,
+            ),
+        )
+    }
+    comptime for f in S.fields {
+        comptime if f.ty.kind_of != TypeKind.Fn {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: service method `{}` is a `{}`: a method is a `fn(..) R` type",
+                    (f.name, f.ty),
+                ),
+            )
+        }
+        comptime if f.ty.params.fields.len > MAX_ARGS {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: method `{}` takes {} parameters: at most {} cross the wire (group them in a struct)",
+                    (f.name, f.ty.params.fields.len, MAX_ARGS),
+                ),
+            )
+        }
+        const req = f.annotation(requires)
+        const open = f.annotation(public)
+        comptime if req.is_some() and open.is_some() {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: method `{}` is both `@rpc.requires` and `@rpc.public`: keep one",
+                    f.name,
+                ),
+            )
+        }
+        comptime if req.is_some() {
+            comptime if Role == PeerRole {
+                @compile_error(
+                    text.fmt(
+                        "std.rpc: `{}` names a role, but the service declares none: write `rpc.ServiceWithRoles(.., MyRole)` or drop `@rpc.requires`",
+                        f.name,
+                    ),
+                )
+            }
+            comptime if not comptime_has_role(Role, required_name(f)) {
+                @compile_error(
+                    text.fmt(
+                        "std.rpc: `{}` requires role `{}`, which `{}` does not have; its roles are {}",
+                        (f.name, required_name(f), Role, role_list(Role)),
+                    ),
+                )
+            }
+        }
+        comptime if req.is_none() and open.is_none() and Role != PeerRole {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: `{}` has no access policy.  help: write `@rpc.requires(\"{}\")` (one of {}) or `@rpc.public` before it",
+                    (f.name, Role.variants[0].name, role_list(Role)),
+                ),
+            )
+        }
+    }
+}
+
+/// The role method `idx` requires: `None` for `@rpc.public`, the `@rpc.requires` role, or `Peer` for a method of
+/// a service with no roles.
+fn level_of(comptime S: type, comptime Role: type, comptime idx: usize) ?Role {
+    const f = S.fields[idx]
+    comptime if f.annotation(public).is_some() { return None }
+    comptime if f.annotation(requires).is_some() {
+        return Some(role_named(Role, required_name(f)))
+    }
+    Some(role_named(Role, "Peer"))
+}
+
+fn level_role(comptime Role: type, comptime level: ?Role) Role {
+    level ?? build_variant(Role.variants[0])
+}
+
+fn index_of(comptime S: type, comptime name: []u8) usize {
+    comptime if not has_method(S, name) {
+        @compile_error(
+            text.fmt(
+                "std.rpc: the service has no method `{}`; its methods are {}",
+                (name, method_list(S)),
+            ),
+        )
+    }
+    field_pos(S, name)
+}
+
+/// The position of the field (or tuple element) `name` of `T`.
+fn field_pos(comptime T: type, comptime name: []u8) usize {
+    var i: usize = 0
+    comptime for f in T.fields {
+        comptime if f.name == name { return i }
+        i += 1
+    }
+    0
+}
+
+fn has_method(comptime S: type, comptime name: []u8) bool {
+    comptime for f in S.fields {
+        comptime if f.name == name { return true }
+    }
+    false
+}
+
+fn method_list(comptime S: type) []u8 { method_list_from(S, 0) }
+
+fn method_list_from(comptime S: type, comptime i: usize) []u8 {
+    comptime if i >= S.fields.len {
+        ""
+    } else if i + 1 == S.fields.len {
+        text.fmt("`{}`", S.fields[i].name)
+    } else {
+        text.fmt("`{}`, {}", (S.fields[i].name, method_list_from(S, i + 1)))
+    }
+}
+
+// -- the impl check ------------------------------------------------------------
+
+fn is_result(comptime R: type) bool {
+    comptime if R.kind_of == TypeKind.Enum { enum_is_result(R) } else { false }
+}
+
+fn enum_is_result(comptime R: type) bool {
+    comptime if R.variants.len == 2 {
+        R.variants[0].name == "Ok" and R.variants[1].name == "Err"
+    } else {
+        false
+    }
+}
+
+/// The success type of a method's result: `T` of `E!T`, or the result itself.
+fn Value(comptime R: type) type {
+    comptime if is_result(R) { R.variants[0].payload } else { R }
+}
+
+/// The service's error type of a method's result: `E` of `E!T`, or `NoError`.
+fn Failure(comptime R: type) type {
+    comptime if is_result(R) { R.variants[1].payload } else { NoError }
+}
+
+fn param_list(comptime P: type) []u8 { param_list_from(P, 0) }
+
+fn param_list_from(comptime P: type, comptime i: usize) []u8 {
+    comptime if i >= P.fields.len {
+        ""
+    } else if i + 1 == P.fields.len {
+        text.fmt("{}", P.fields[i].ty)
+    } else {
+        text.fmt("{}, {}", (P.fields[i].ty, param_list_from(P, i + 1)))
+    }
+}
+
+fn handler_decl_ty(comptime I: type, comptime name: []u8) type {
+    comptime for d in I.decls {
+        comptime if d.name == name { return d.ty }
+    }
+    void
+}
+
+fn has_decl(comptime I: type, comptime name: []u8) bool {
+    comptime for d in I.decls {
+        comptime if d.name == name { return true }
+    }
+    false
+}
+
+/// Whether the handler of method `idx` takes the `auth` proof (it is the one parameter between `self` and the
+/// wire parameters); the impl check made sure the count is one of the two.
+fn takes_auth(comptime Svc: type, comptime I: type, comptime idx: usize) bool {
+    const f = Svc.Spec.fields[idx]
+    handler_decl_ty(I, f.name).params.fields.len == f.ty.params.fields.len + 2
+}
+
+fn wanted_signature(
+    comptime Svc: type,
+    comptime I: type,
+    comptime idx: usize,
+    comptime with_auth: bool,
+) []u8 {
+    const f = Svc.Spec.fields[idx]
+    const auth = if with_auth {
+        text.fmt("auth: {}, ", Auth(Svc.Roles, level_of(Svc.Spec, Svc.Roles, idx)))
+    } else {
+        ""
+    }
+    text.fmt(
+        "fn {}(self: &mut {}, {}{}) {}",
+        (f.name, I, auth, param_list(f.ty.params), f.ty.result),
+    )
+}
+
+fn check_impl(comptime Svc: type, comptime I: type) void {
+    const S = Svc.Spec
+    comptime for f in S.fields {
+        const idx = index_of(S, f.name)
+        comptime if not has_decl(I, f.name) {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: `{}` has no method `{}`.  help: add `{}`",
+                    (
+                        I,
+                        f.name,
+                        wanted_signature(Svc, I, idx, comptime f.annotation(requires).is_some()),
+                    ),
+                ),
+            )
+        }
+        const ty = handler_decl_ty(I, f.name)
+        const n = f.ty.params.fields.len
+        const wants_auth = f.annotation(requires).is_some()
+        const has_auth = ty.params.fields.len == n + 2
+        comptime if wants_auth and not has_auth {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: `{}.{}` requires a role, so its handler takes the proof: `{}`",
+                    (I, f.name, wanted_signature(Svc, I, idx, true)),
+                ),
+            )
+        }
+        comptime if ty.params.fields.len != n + 1 and not has_auth {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: `{}.{}` has the wrong parameters.  wanted `{}`",
+                    (I, f.name, wanted_signature(Svc, I, idx, wants_auth)),
+                ),
+            )
+        }
+        const ok = handler_matches(Svc, I, idx, has_auth)
+        comptime if not ok {
+            @compile_error(
+                text.fmt(
+                    "std.rpc: `{}.{}` does not match the service.  wanted `{}`, found `{}`",
+                    (I, f.name, wanted_signature(Svc, I, idx, has_auth), ty),
+                ),
+            )
+        }
+    }
+}
+
+fn handler_matches(
+    comptime Svc: type,
+    comptime I: type,
+    comptime idx: usize,
+    comptime has_auth: bool,
+) bool {
+    const f = Svc.Spec.fields[idx]
+    const ty = handler_decl_ty(I, f.name)
+    const n = f.ty.params.fields.len
+    comptime if ty.result != f.ty.result { return false }
+    comptime if ty.params.fields[0].ty != (&mut I) and ty.params.fields[0].ty != (&I) {
+        return false
+    }
+    const skip: usize = if has_auth { 2 } else { 1 }
+    comptime if has_auth {
+        comptime if ty.params.fields[1].ty != Auth(Svc.Roles, level_of(Svc.Spec, Svc.Roles, idx)) {
+            return false
+        }
+    }
+    comptime for p in f.ty.params.fields {
+        comptime if ty.params.fields[skip + field_pos(f.ty.params, p.name)].ty != p.ty {
+            return false
+        }
+    }
+    true
+}
+
+/// A service bound to its implementation (`Kv.bind(&mut store)`).
+pub fn Bound(comptime Svc: type, comptime I: type) type {
+    return struct {
+        pub const Def = Svc
+        pub const Impl = I
+        impl: &mut I,
+    }
+}
+
+// -- argument codecs -----------------------------------------------------------
+
+/// One value on the wire: a byte string needs its length bound, everything else is its own wire form.
+fn Arg(comptime T: type) type {
+    comptime if T == []u8 {
+        return struct {
+            @wire.field(.Bytes, max = MAX_FRAME) pub v: []u8,
+        }
+    }
+    return struct {
+        pub v: T,
+    }
+}
+
+fn put_arg(comptime T: type, v: &T, out: &mut wire.Out) Error!void {
+    let a = Arg(T) { v: *v }
+    wire.encode(PROTO, Arg(T), &a, out)?
+    Ok()
+}
+
+fn get_arg(comptime T: type, data: []u8, r: &mut wire.In) Error!T {
+    let a = wire.read(PROTO, Arg(T), data, r)?
+    Ok(a.v)
+}
+
+/// The parameter tuple of a method as the caller writes it: `{}` (void) for none.
+fn Packed(comptime P: type) type { comptime if P.fields.len == 0 { void } else { P } }
+
+fn put_args(comptime P: type, args: &Packed(P), out: &mut wire.Out) Error!void {
+    comptime if P.fields.len == 0 {
+        Ok()
+    } else {
+        comptime for e in P.fields {
+            put_arg(e.ty, &@field(*args, e.name), out)?
+        }
+        Ok()
+    }
+}
+
+fn Elem(comptime P: type, comptime i: usize) type { P.fields[i].ty }
+
+fn arg_at(comptime P: type, comptime i: usize, data: []u8, r: &mut wire.In) Error!Elem(P, i) {
+    get_arg(P.fields[i].ty, data, r)
+}
+
+/// Reads the parameter tuple `P` (at most `MAX_ARGS` elements) from `data`, all of it.
+fn get_args(comptime P: type, data: []u8) Error!Packed(P) {
+    comptime if P.fields.len == 0 {
+        if data.len != 0 { Err(Error.Malformed) } else { Ok({}) }
+    } else {
+        get_tuple(P, data)
+    }
+}
+
+fn get_tuple(comptime P: type, data: []u8) Error!P {
+    var r = wire.In { pos: 0 }
+    let args = comptime if P.fields.len == 1 {
+        (arg_at(P, 0, data, &mut r)?,)
+    } else if P.fields.len == 2 {
+        (arg_at(P, 0, data, &mut r)?, arg_at(P, 1, data, &mut r)?)
+    } else if P.fields.len == 3 {
+        (arg_at(P, 0, data, &mut r)?, arg_at(P, 1, data, &mut r)?, arg_at(P, 2, data, &mut r)?)
+    } else {
+        (
+            arg_at(P, 0, data, &mut r)?,
+            arg_at(P, 1, data, &mut r)?,
+            arg_at(P, 2, data, &mut r)?,
+            arg_at(P, 3, data, &mut r)?,
+        )
+    }
+    if r.remaining(data) != 0 { return Err(Error.Malformed) }
+    Ok(args)
+}
+
+// -- options -------------------------------------------------------------------
+
+/// Where a server listens.  Only `Local` (in-process) exists until the network transports (D-3397, P1).
+pub const Listen = enum { Local }
+
+pub const ServerOptions = struct {
+    pub listen: Listen = Listen.Local,
+    /// The longest frame the server accepts or sends.
+    pub max_frame: usize = MAX_FRAME,
+}
+
+pub fn ClientOptions(comptime Role: type) type {
+    return struct {
+        /// Who the in-process peer is.  Default: an authenticated peer named `local` holding no role.
+        pub identity: TestIdentity(Role) = TestIdentity(Role) { name: "local", roles: &[] },
+        /// A peer with no identity at all: only `@rpc.public` methods answer it.
+        pub anonymous: bool = false,
+        pub max_frame: usize = MAX_FRAME,
+    }
+}
+
+// -- the server ----------------------------------------------------------------
+
+/// Serves `bound` (the in-process listener).  `rpc.serve(&env, Kv.bind(&mut store))?`.
+pub fn serve(
+    env: &Env,
+    comptime B: type,
+    bound: B,
+    opts: ServerOptions = ServerOptions {},
+) Error!Server(B) {
+    serve_in(env.allocator(), B, bound, opts)
+}
+
+/// `serve` with an explicit allocator (for code that has no `Env`, tests).
+pub fn serve_in(
+    alloc: mem.Allocator,
+    comptime B: type,
+    bound: B,
+    opts: ServerOptions = ServerOptions {},
+) Error!Server(B) {
+    comptime assert_free(B)
+    if opts.max_frame == 0 or opts.max_frame > MAX_FRAME { return Err(Error.BadOptions) }
+    Ok(Server(B) { bound: bound, alloc: alloc, max_frame: opts.max_frame, next_id: 1 })
+}
+
+pub fn Server(comptime B: type) type {
+    return struct {
+        pub const Binding = B
+        bound: B,
+        alloc: mem.Allocator,
+        max_frame: usize,
+        next_id: u64,
+
+        /// Handles one request frame from `peer`: appends the reply frame to `out`.  Everything a caller can get
+        /// wrong (an unknown method, a refused role, malformed bytes) is a `Fault` reply; only a frame that is
+        /// no `Call` at all, or too large, is an `Error`.
+        pub fn handle(
+            self: &mut Self,
+            peer: &Peer(B.Def.Roles),
+            frame: []u8,
+            out: &mut wire.Out,
+        ) Error!void {
+            if frame.len > self.max_frame { return Err(Error.TooLarge) }
+            let call = wire.decode(PROTO, Call, frame)?
+            var body = wire.Out.init(self.alloc)
+            defer body.deinit()
+            let status = dispatch(B, self.bound.impl, peer, &call, &mut body)?
+            let reply = Reply { id: call.id, status: status, body: body.as_slice() }
+            wire.encode(PROTO, Reply, &reply, out)?
+            if out.len() > self.max_frame { return Err(Error.TooLarge) }
+            Ok()
+        }
+    }
+}
+
+fn put_fault(code: FaultCode, role: u16, body: &mut wire.Out) Error!Status {
+    let f = Fault { code: code, role: role }
+    wire.encode(PROTO, Fault, &f, body)?
+    Ok(Status.Fault)
+}
+
+fn role_index(comptime Role: type, role: Role) u16 {
+    var i: u16 = 0
+    comptime for v in Role.variants {
+        if role == build_variant(v) { return i }
+        i += 1
+    }
+    0
+}
+
+/// The interceptor and the dispatcher: finds the method, checks the peer (identity, then role), reads the
+/// parameters, calls the handler with its proof, and writes the result.
+fn dispatch(
+    comptime B: type,
+    impl: &mut B.Impl,
+    peer: &Peer(B.Def.Roles),
+    call: &Call,
+    body: &mut wire.Out,
+) Error!Status {
+    const S = B.Def.Spec
+    var idx: u16 = 0
+    comptime for f in S.fields {
+        if call.method == idx {
+            return invoke(B, comptime index_of(S, f.name), impl, peer, call, body)
+        }
+        idx += 1
+    }
+    put_fault(FaultCode.NoSuchMethod, 0, body)
+}
+
+fn invoke(
+    comptime B: type,
+    comptime idx: usize,
+    impl: &mut B.Impl,
+    peer: &Peer(B.Def.Roles),
+    call: &Call,
+    body: &mut wire.Out,
+) Error!Status {
+    const Role = B.Def.Roles
+    const f = B.Def.Spec.fields[idx]
+    const level = level_of(B.Def.Spec, Role, idx)
+    // 1. identity: only a public method answers a peer that is not authenticated.
+    comptime if level.is_some() {
+        if not peer.authenticated { return put_fault(FaultCode.Unauthenticated, 0, body) }
+        // 2. policy: the method's role against the peer's.
+        const need = level_role(Role, level)
+        if not has_role(Role, peer, need) {
+            return put_fault(FaultCode.PermissionDenied, role_index(Role, need), body)
+        }
+    }
+    // 3. the parameters (a malformed body never reaches the handler).
+    let args = match get_args(f.ty.params, call.body) {
+        Ok(a) => a,
+        Err(_) => return put_fault(FaultCode.Malformed, 0, body),
+    }
+    // 4. the handler, with its proof.
+    let auth = Auth(Role, level) { peer: *peer }
+    let result = call_handler(B, idx, impl, auth, args)
+    write_result(f.ty.result, result, body)
+}
+
+/// Calls the handler of method `idx`: `impl.name(auth, a, b)` or, when it takes no proof, `impl.name(a, b)`.
+fn call_handler(
+    comptime B: type,
+    comptime idx: usize,
+    impl: &mut B.Impl,
+    auth: Auth(B.Def.Roles, level_of(B.Def.Spec, B.Def.Roles, idx)),
+    args: Packed(ParamsOf(B, idx)),
+) ResultOf(B, idx) {
+    const name = B.Def.Spec.fields[idx].name
+    const n = B.Def.Spec.fields[idx].ty.params.fields.len
+    comptime if takes_auth(B.Def, B.Impl, idx) {
+        comptime if n == 0 {
+            @call(impl, name, (auth,))
+        } else if n == 1 {
+            @call(impl, name, (auth, args.0))
+        } else if n == 2 {
+            @call(impl, name, (auth, args.0, args.1))
+        } else if n == 3 {
+            @call(impl, name, (auth, args.0, args.1, args.2))
+        } else {
+            @call(impl, name, (auth, args.0, args.1, args.2, args.3))
+        }
+    } else {
+        comptime if n == 0 {
+            @call(impl, name, {})
+        } else if n == 1 {
+            @call(impl, name, (args.0,))
+        } else if n == 2 {
+            @call(impl, name, (args.0, args.1))
+        } else if n == 3 {
+            @call(impl, name, (args.0, args.1, args.2))
+        } else {
+            @call(impl, name, (args.0, args.1, args.2, args.3))
+        }
+    }
+}
+
+fn write_result(comptime R: type, result: R, body: &mut wire.Out) Error!Status {
+    comptime if is_result(R) {
+        match result {
+            Ok(v) => {
+                comptime if Value(R) != void { put_arg(Value(R), &v, body)? }
+                Ok(Status.Ok)
+            },
+            Err(e) => {
+                put_arg(Failure(R), &e, body)?
+                Ok(Status.Err)
+            },
+        }
+    } else {
+        comptime if R != void { put_arg(R, &result, body)? }
+        Ok(Status.Ok)
+    }
+}
+
+// -- the client ----------------------------------------------------------------
+
+/// A client of an in-process server: `rpc.connect(&env, &mut server)?`.
+pub fn connect(
+    env: &Env,
+    comptime SV: type,
+    server: &mut SV,
+    opts: ClientOptions(SV.Binding.Def.Roles) = ClientOptions(SV.Binding.Def.Roles) {},
+) Error!Client(SV.Binding) {
+    connect_in(env.allocator(), SV, server, opts)
+}
+
+pub fn connect_in(
+    alloc: mem.Allocator,
+    comptime SV: type,
+    server: &mut SV,
+    opts: ClientOptions(SV.Binding.Def.Roles) = ClientOptions(SV.Binding.Def.Roles) {},
+) Error!Client(SV.Binding) {
+    const B = SV.Binding
+    const Role = B.Def.Roles
+    let peer = Peer(Role) {
+        name: opts.identity.name,
+        roles: opts.identity.roles,
+        authenticated: not opts.anonymous
+    }
+    Ok(Client(B) {
+        server: server,
+        alloc: alloc,
+        peer: peer,
+        max_frame: opts.max_frame,
+        next_id: 1,
+        reply: wire.Out.init(alloc)
+    })
+}
+
+/// The type `kv.call("name", args)` returns.
+pub fn Outcome(comptime B: type, comptime name: []u8) type {
+    const R = B.Def.Spec.fields[index_of(B.Def.Spec, name)].ty.result
+    CallError(B.Def.Roles, Failure(R))!Value(R)
+}
+
+fn ArgsOf(comptime B: type, comptime name: []u8) type {
+    Packed(B.Def.Spec.fields[index_of(B.Def.Spec, name)].ty.params)
+}
+
+pub fn Client(comptime B: type) type {
+    return struct {
+        server: &mut Server(B),
+        alloc: mem.Allocator,
+        peer: Peer(B.Def.Roles),
+        max_frame: usize,
+        next_id: u64,
+        // The latest reply frame: what a call returns (a byte string, say) is a view of it until the next call.
+        reply: wire.Out,
+
+        /// Calls method `name` with the parameter tuple: `kv.call("put", ("k1", "v"))?` (`{}` for none).  The
+        /// request is encoded, handled and decoded as over a network.  Byte strings in the result are views
+        /// of the reply frame, valid until the next call.
+        pub fn call(self: &mut Self, comptime name: []u8, args: ArgsOf(B, name)) Outcome(B, name) {
+            const idx = index_of(B.Def.Spec, name)
+            let id = self.next_id
+            self.next_id +%= 1
+            self.reply.clear()
+            send(
+                B,
+                self.server,
+                &self.peer,
+                self.max_frame,
+                id,
+                idx.truncate(u16),
+                ParamsOf(B, idx),
+                &args,
+                &mut self.reply,
+            )?
+            let reply = decode_reply(self.reply.as_slice(), id)?
+            read_outcome(B, name, &reply)
+        }
+
+        pub fn deinit(self: Self) void {
+            comptime assert_free(B)
+            let reply = self.reply
+            reply.deinit()
+        }
+    }
+}
+
+/// Encodes the request, hands it to the server, leaves the reply frame in `out`.
+fn send(
+    comptime B: type,
+    server: &mut Server(B),
+    peer: &Peer(B.Def.Roles),
+    max_frame: usize,
+    id: u64,
+    method: u16,
+    comptime P: type,
+    args: &Packed(P),
+    out: &mut wire.Out,
+) Error!void {
+    var params = wire.Out.init(server.alloc)
+    defer params.deinit()
+    put_args(P, args, &mut params)?
+    let request = Call { id: id, method: method, body: params.as_slice() }
+    var frame = wire.Out.init(server.alloc)
+    defer frame.deinit()
+    wire.encode(PROTO, Call, &request, &mut frame)?
+    if frame.len() > max_frame { return Err(Error.TooLarge) }
+    server.handle(peer, frame.as_slice(), out)
+}
+
+fn decode_reply(frame: []u8, id: u64) Error!Reply {
+    let reply = wire.decode(PROTO, Reply, frame)?
+    if reply.id != id { return Err(Error.Malformed) }
+    Ok(reply)
+}
+
+fn decode_fault(body: []u8) Error!Fault { Ok(wire.decode(PROTO, Fault, body)?) }
+
+fn MethodTy(comptime B: type, comptime idx: usize) type { B.Def.Spec.fields[idx].ty }
+
+fn ParamsOf(comptime B: type, comptime idx: usize) type { MethodTy(B, idx).params }
+
+fn ResultOf(comptime B: type, comptime idx: usize) type { MethodTy(B, idx).result }
+
+fn read_outcome(comptime B: type, comptime name: []u8, reply: &Reply) Outcome(B, name) {
+    const Role = B.Def.Roles
+    const R = ResultOf(B, index_of(B.Def.Spec, name))
+    const CE = CallError(Role, Failure(R))
+    var r = wire.In { pos: 0 }
+    match reply.status {
+        Status.Ok => {
+            comptime if Value(R) == void {
+                if reply.body.len != 0 { return Err(CE.Transport(Error.Malformed)) }
+                Ok()
+            } else {
+                let v = get_arg(Value(R), reply.body, &mut r)?
+                if r.remaining(reply.body) != 0 { return Err(CE.Transport(Error.Malformed)) }
+                Ok(v)
+            }
+        },
+        Status.Err => {
+            comptime if is_result(R) {
+                let e = get_arg(Failure(R), reply.body, &mut r)?
+                Err(CE.App(e))
+            } else {
+                Err(CE.Transport(Error.Malformed))
+            }
+        },
+        Status.Fault => {
+            let f = decode_fault(reply.body)?
+            match f.code {
+                FaultCode.Unauthenticated => Err(CE.Unauthenticated),
+                FaultCode.PermissionDenied => Err(
+                    CE.PermissionDenied(role_from_index(Role, f.role)),
+                ),
+                FaultCode.NoSuchMethod => Err(CE.NoSuchMethod),
+                FaultCode.Malformed => Err(CE.Transport(Error.Malformed)),
+            }
+        },
+    }
+}
+
+fn role_from_index(comptime Role: type, i: u16) Role {
+    var n: u16 = 0
+    comptime for v in Role.variants {
+        if n == i { return build_variant(v) }
+        n += 1
+    }
+    build_variant(Role.variants[0])
+}
+
+// -- health --------------------------------------------------------------------
+
+pub const HealthStatus = enum { Serving, NotServing }
+
+/// The standard health service: serve it beside yours (`rpc.serve(&env, rpc.Health.bind(&mut state))?`) and probe
+/// it with `check`.  Open to any caller.
+pub const Health = Service(
+    struct {
+        @public check: fn() HealthStatus,
+    },
+)
+
+/// The state `rpc.Health` reads: flip `status` to `NotServing` while draining.
+pub const HealthState = struct {
+    pub status: HealthStatus,
+
+    pub fn check(self: &HealthState) HealthStatus { self.status }
+}
+
+// -- tests ---------------------------------------------------------------------
+
+const TestError = enum { NotFound, Conflict }
+const TestRole = enum { Reader, Writer }
+const TestCallError = CallError(TestRole, TestError)
+const PlainCallError = CallError(PeerRole, NoError)
+
+const TestKv = ServiceWithRoles(
+    struct {
+        @requires("Reader") @idempotent pub get: fn([]u8) TestError![]u8,
+        @requires("Writer") pub put: fn([]u8, u64) TestError!u64,
+        @public pub ping: fn() u64,
+        @requires("Writer") pub add3: fn(u64, u64, u64) u64,
+    },
+    TestRole,
+)
+
+const TestStore = struct {
+    pub total: u64,
+
+    pub fn get(self: &TestStore, auth: Auth(TestRole, .Reader), key: []u8) TestError![]u8 {
+        if key == "k1" { Ok("v1") } else { Err(TestError.NotFound) }
+    }
+
+    pub fn put(
+        self: &mut TestStore,
+        auth: Auth(TestRole, .Writer),
+        key: []u8,
+        v: u64,
+    ) TestError!u64 {
+        if key == "" { return Err(TestError.Conflict) }
+        self.total +%= v
+        Ok(self.total)
+    }
+
+    pub fn ping(self: &TestStore) u64 { 7 }
+
+    pub fn add3(self: &mut TestStore, auth: Auth(TestRole, .Writer), a: u64, b: u64, c: u64) u64 {
+        a +% b +% c
+    }
+}
+
+fn as_peer(roles: []TestRole) ClientOptions(TestRole) {
+    ClientOptions(TestRole) { identity: TestIdentity(TestRole) { name: "alice", roles: roles } }
+}
+
+test "a kv round trip: results, the service's own errors, several parameters" {
+    var store = TestStore { total: 0 }
+    var server = serve_in(heap.page(), TestKv.bind(&mut store))?
+    var kv = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Reader, TestRole.Writer]))?
+    defer kv.deinit()
+    testing.expect_eq(5, kv.call("put", ("a", 5))?)?
+    testing.expect_eq(12, kv.call("put", ("b", 7))?)?
+    testing.expect_eq([]u8, "v1", kv.call("get", ("k1",))?)?
+    testing.expect_eq(6, kv.call("add3", (1, 2, 3))?)?
+    testing.expect_eq(7, kv.call("ping", {})?)?
+    match kv.call("get", ("zz",)) {
+        Err(TestCallError.App(TestError.NotFound)) => {},
+        _ => testing.expect(false)?,
+    }
+    match kv.call("put", ("", 1)) {
+        Err(TestCallError.App(TestError.Conflict)) => {},
+        _ => testing.expect(false)?,
+    }
+}
+
+test "a peer without the role is PermissionDenied" {
+    var store = TestStore { total: 0 }
+    var server = serve_in(heap.page(), TestKv.bind(&mut store))?
+    var reader = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Reader]))?
+    defer reader.deinit()
+    match reader.call("put", ("a", 1)) {
+        Err(TestCallError.PermissionDenied(TestRole.Writer)) => {},
+        _ => testing.expect(false)?,
+    }
+    testing.expect_eq([]u8, "v1", reader.call("get", ("k1",))?)?
+}
+
+test "an anonymous peer is Unauthenticated, except on public methods" {
+    var store = TestStore { total: 0 }
+    var server = serve_in(heap.page(), TestKv.bind(&mut store))?
+    var anon = connect_in(heap.page(), &mut server, ClientOptions(TestRole) { anonymous: true })?
+    defer anon.deinit()
+    match anon.call("get", ("k1",)) {
+        Err(TestCallError.Unauthenticated) => {},
+        _ => testing.expect(false)?,
+    }
+    testing.expect_eq(7, anon.call("ping", {})?)?
+}
+
+test "rpc.Health answers any caller; a service without roles needs only an identity" {
+    var state = HealthState { status: HealthStatus.Serving }
+    var server = serve_in(heap.page(), Health.bind(&mut state))?
+    var probe = connect_in(heap.page(), &mut server)?
+    defer probe.deinit()
+    testing.expect(probe.call("check", {})? == HealthStatus.Serving)?
+}
+
+const PlainService = Service(
+    struct {
+        pub double: fn(u64) u64,
+        @public pub open: fn() u64,
+    },
+)
+
+const Plain = struct {
+    pub fn double(self: &Plain, x: u64) u64 { x +% x }
+    pub fn open(self: &Plain) u64 { 1 }
+}
+
+test "without roles, an authenticated peer calls anything" {
+    var p = Plain {}
+    var server = serve_in(heap.page(), PlainService.bind(&mut p))?
+    var peer = connect_in(heap.page(), &mut server)?
+    defer peer.deinit()
+    testing.expect_eq(42, peer.call("double", (21,))?)?
+}
+
+test "without roles, an anonymous peer reaches only public methods" {
+    var p = Plain {}
+    var server = serve_in(heap.page(), PlainService.bind(&mut p))?
+    var anon = connect_in(heap.page(), &mut server, ClientOptions(PeerRole) { anonymous: true })?
+    defer anon.deinit()
+    testing.expect_eq(1, anon.call("open", {})?)?
+    match anon.call("double", (1,)) {
+        Err(PlainCallError.Unauthenticated) => {},
+        _ => testing.expect(false)?,
+    }
+}
+
+test "the envelope round-trips as plain std.wire structs" {
+    var out = wire.Out.init(heap.page())
+    defer out.deinit()
+    let call = Call { id: 9, method: 2, body: "xyz" }
+    wire.encode(PROTO, Call, &call, &mut out)?
+    let back = wire.decode(PROTO, Call, out.as_slice())?
+    testing.expect_eq(9, back.id)?
+    testing.expect_eq(2, back.method)?
+    testing.expect_eq([]u8, "xyz", back.body)?
+    var cancel = wire.Out.init(heap.page())
+    defer cancel.deinit()
+    wire.encode(PROTO, Cancel, &Cancel { id: 9 }, &mut cancel)?
+    testing.expect_eq(9, wire.decode(PROTO, Cancel, cancel.as_slice())?.id)?
+}
+
+test "a frame over max_frame is refused" {
+    var store = TestStore { total: 0 }
+    var server = serve_in(heap.page(), TestKv.bind(&mut store), ServerOptions { max_frame: 16 })?
+    var kv = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Writer]))?
+    defer kv.deinit()
+    match kv.call("put", ("a-key-long-enough-to-pass-sixteen-bytes", 1)) {
+        Err(TestCallError.Transport(Error.TooLarge)) => {},
+        _ => testing.expect(false)?,
+    }
+}
+
+test "a malformed body and an unknown method are Faults, not handler calls" {
+    var store = TestStore { total: 0 }
+    var server = serve_in(heap.page(), TestKv.bind(&mut store))?
+    // A hand-made frame for method 1 (`put`) whose body is not two parameters.
+    var raw = wire.Out.init(heap.page())
+    defer raw.deinit()
+    wire.encode(PROTO, Call, &Call { id: 1, method: 1, body: "\x01" }, &mut raw)?
+    var out = wire.Out.init(heap.page())
+    defer out.deinit()
+    let peer = Peer(TestRole) { name: "a", roles: &[TestRole.Writer], authenticated: true }
+    server.handle(&peer, raw.as_slice(), &mut out)?
+    let reply = wire.decode(PROTO, Reply, out.as_slice())?
+    testing.expect(reply.status == Status.Fault)?
+    testing.expect(decode_fault(reply.body)?.code == FaultCode.Malformed)?
+    // An unknown method.
+    var raw2 = wire.Out.init(heap.page())
+    defer raw2.deinit()
+    wire.encode(PROTO, Call, &Call { id: 2, method: 99, body: "" }, &mut raw2)?
+    var out2 = wire.Out.init(heap.page())
+    defer out2.deinit()
+    server.handle(&peer, raw2.as_slice(), &mut out2)?
+    testing.expect(
+        decode_fault(wire.decode(PROTO, Reply, out2.as_slice())?.body)?.code ==
+            FaultCode.NoSuchMethod,
+    )?
+}
