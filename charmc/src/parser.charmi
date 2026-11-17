@@ -3089,34 +3089,10 @@ fn parse_fn_decl(
     if in_extern {
         if extern_ret_follows(p) { ret = Some(parse_type(p)?) }
     } else {
-        if not at(p, "{") {
-            ret_impl = impl_result(p)?
-            p.ret_start = start_offset(p)
-            p.ret_impl_in = None
-            ret = Some(parse_type(p)?)
-            p.ret_start = NONE
-            if ret_impl.is_none() { ret_impl = p.ret_impl_in }
-        }
-        if not at(p, "{") and has_attr(p, attrs, "intrinsic") {
-            body = None  // `@intrinsic("...")`: the compiler implements it (std only, D-173)
-        } else if not at(p, "{") {
-            // Only an interface's method signatures (spec 3.5) and extern
-            // fns are declared without a body (phase 4g, D-191).
-            clear(p)
-            m(p, "`")?
-            mt(p, 0, &name_tok)?
-            m(p, "` has no body: expected `{`, found ")?
-            let c = cur(p)
-            describe(p, &c)?
-            lab(p, "no body")?
-            hlp(
-                p,
-                "every function needs a body; a signature without one is only allowed for an `interface` method or inside `extern \"c\" { ... }` (spec 3.5, 7.2)",
-            )?
-            return Err(fail(p, "S001", Some(name_tok.span)))
-        } else {
-            body = Some(parse_block(p, false, false, None)?)
-        }
+        let (r, ri, b) = parse_fn_tail(p, attrs, &name_tok)?
+        ret = r
+        ret_impl = ri
+        body = b
     }
     let name = intern_tok(p, &name_tok)?
     node_from(p, start, Kind.FnDecl(ast.FnDecl {
@@ -3135,7 +3111,162 @@ fn parse_fn_decl(
         macro_origin: 0,
         macro_keyword: None,
         hygiene: 0,
+        family: None,
     }))
+}
+
+/// `fn [name in S](self: &mut Self, args: ..P) R { .. }`: a method family (decision method-family), one method `x.f(a, b)` per
+/// field `f` of the struct type `S`, called with `name` the comptime string "f" and `args` the tuple `(a, b)`.
+/// Parsed as the method `ast.FAMILY_FN` with the parameters `self`, `comptime name: []u8` and `args: P`, and
+/// the constant `ast.FAMILY_FIELDS = S` beside it (both names no source can spell).
+fn parse_method_family(
+    p: &mut Parser,
+    start: u32,
+    is_pub: bool,
+    pub_package: bool,
+    attrs: Range,
+    doc: ?Text,
+    decls: &mut List(NodeId),
+) PErr!void {
+    _ = expect(p, "fn")?
+    _ = expect(p, "[")?
+    let var_tok = expect_ident(p, "method name, as in `fn [name in S](..)`")?
+    _ = expect(p, "in")?
+    let fields = parse_type(p)?
+    _ = expect_close(p, "]", "`]` after the struct type, as in `fn [name in S](..)`")?
+    let (written, variadic) = parse_params(p, ParamsOf.Function)?
+    if variadic { return Err(fail_expected(p, "`)`")) }
+    let fspan = p.ast.span(fields) ?? var_tok.span
+    let params = family_params(p, &var_tok, fspan, written)?
+    let (ret, ret_impl, body) = parse_fn_tail(p, attrs, &var_tok)?
+    let f = node_from(p, start, Kind.FnDecl(ast.FnDecl {
+        head: head(is_pub, attrs, doc),
+        name: intern(p, ast.FAMILY_FN)?,
+        name_span: var_tok.span,
+        params: params,
+        ret: ret,
+        ret_impl: ret_impl,
+        body: body,
+        is_unsafe: false,
+        is_extern: false,
+        is_variadic: false,
+        abi: None,
+        unsafe_span: None,
+        macro_origin: 0,
+        macro_keyword: None,
+        hygiene: 0,
+        family: Some(ast.MethodFamily { fields: fields, written: written }),
+    }))?
+    set_pub_package(p, f, pub_package)?
+    push_node(decls, f)?
+    let c = node(p, fspan, Kind.ConstDecl(ast.ConstDecl {
+        head: head(false, ast.NONE, None),
+        name: intern(p, ast.FAMILY_FIELDS)?,
+        name_span: fspan,
+        ty: None,
+        value: Some(fields),
+        hygiene: 0,
+    }))?
+    push_node(decls, c)
+}
+
+/// The family's parameters as a method takes them: `self`, then `comptime <var>: []u8`, then the `..P` tuple
+/// parameter without its `..`.
+fn family_params(p: &mut Parser, var_tok: &Token, fspan: Span, written: Range) PErr!Range {
+    let shape_help = "a method family takes `self` and one `..` parameter, the tuple of the call's arguments: `fn [name in S](self: &Self, args: ..Args(name)) R` (spec 3.2)"
+    let ids = p.ast.list(written)
+    var self_ok = false
+    var rest: ?ast.Param = None
+    var rest_span = var_tok.span
+    var self_node = NodeId { i: 0 }
+    if ids.len == 2 {
+        self_node = ids[0]
+        if param_at(p, ids[0]) is Some(s) { self_ok = p.ast.names.get(s.name) == "self" }
+        if param_at(p, ids[1]) is Some(r) {
+            if r.rest and not r.is_comptime { rest = Some(r) }
+            rest_span = p.ast.span(ids[1]) ?? var_tok.span
+        }
+    }
+    let args = rest ?? {
+        clear(p)
+        m(p, "a method family needs exactly the parameters `self` and `args: ..P`")?
+        lab(p, "for this family")?
+        hlp(p, shape_help)?
+        return Err(fail(p, "S001", Some(var_tok.span)))
+    }
+    if not self_ok {
+        clear(p)
+        m(p, "a method family's first parameter must be `self`")?
+        lab(p, "for this family")?
+        hlp(p, shape_help)?
+        return Err(fail(p, "S001", Some(var_tok.span)))
+    }
+    let u8_name = node(p, fspan, Kind.Name(ast.Name { ident: intern(p, "u8")?, hygiene: 0 }))?
+    let bytes = node(p, fspan, Kind.SliceType(ast.SliceType { elem: u8_name, mut_: false }))?
+    let name_param = node(p, var_tok.span, Kind.Param(ast.Param {
+        attrs: ast.NONE,
+        name: intern_tok(p, var_tok)?,
+        name_span: var_tok.span,
+        ty: bytes,
+        is_comptime: true,
+        hygiene: 0,
+        rest: false,
+        default: None,
+    }))?
+    var tuple_param = args
+    tuple_param.rest = false
+    let tuple_node = node(p, rest_span, Kind.Param(tuple_param))?
+    let mark = begin(p)
+    push(p, self_node)?
+    push(p, name_param)?
+    push(p, tuple_node)?
+    finish(p, mark)
+}
+
+fn param_at(p: &Parser, n: NodeId) ?ast.Param {
+    match p.ast.get(n) {
+        Some(x) => match x.kind {
+            Kind.Param(prm) => Some(prm),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// A function's result type and body, after its parameters (not an extern one's).
+fn parse_fn_tail(p: &mut Parser, attrs: Range, name_tok: &Token) PErr!(?ExprId, ?Span, ?ExprId) {
+    var ret: ?ExprId = None
+    var ret_impl: ?Span = None
+    var body: ?ExprId = None
+    if not at(p, "{") {
+        ret_impl = impl_result(p)?
+        p.ret_start = start_offset(p)
+        p.ret_impl_in = None
+        ret = Some(parse_type(p)?)
+        p.ret_start = NONE
+        if ret_impl.is_none() { ret_impl = p.ret_impl_in }
+    }
+    if not at(p, "{") and has_attr(p, attrs, "intrinsic") {
+        body = None  // `@intrinsic("...")`: the compiler implements it (std only, D-173)
+    } else if not at(p, "{") {
+        // Only an interface's method signatures (spec 3.5) and extern
+        // fns are declared without a body (phase 4g, D-191).
+        clear(p)
+        m(p, "`")?
+        mt(p, 0, name_tok)?
+        m(p, "` has no body: expected `{`, found ")?
+        let c = cur(p)
+        describe(p, &c)?
+        lab(p, "no body")?
+        hlp(
+            p,
+            "every function needs a body; a signature without one is only allowed for an `interface` method or inside `extern \"c\" { ... }` (spec 3.5, 7.2)",
+        )?
+        return Err(fail(p, "S001", Some(name_tok.span)))
+    } else {
+        body = Some(parse_block(p, false, false, None)?)
+    }
+    Ok((ret, ret_impl, body))
 }
 
 /// An extern fn has a return type iff a type starts on the same line.
@@ -6617,6 +6748,7 @@ fn parse_interface_fn(p: &mut Parser, start: u32, attrs: Range, doc: ?Text) PErr
         macro_origin: 0,
         macro_keyword: None,
         hygiene: 0,
+        family: None,
     }))
 }
 
@@ -6755,7 +6887,9 @@ fn parse_member(
         return Err(fail(p, "S008", None))  // D-210
     }
     let is_enum = member_is_enum(kind)
-    if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
+    if at(p, "fn") and tok_is(p, &n1, "[") and not is_enum {
+        parse_method_family(p, mstart, is_pub, pub_package, attrs, doc, decls)?
+    } else if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
         let f = parse_fn_decl(p, mstart, is_pub, attrs, doc, false, None)?
         set_pub_package(p, f, pub_package)?
         push_node(decls, f)?
