@@ -47,8 +47,9 @@ def llvm_config(args: list[str], env_extra: dict[str, str] | None = None) -> sub
                           capture_output=True, text=True, timeout=120, env=env)
 
 
-def charmi0(args: list[str], cwd: str | None = None, timeout: int = 900) -> subprocess.CompletedProcess:
-    env = dict(os.environ)
+def charmi0(args: list[str], cwd: str | None = None, timeout: int = 900,
+            unset: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if k not in unset}
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = ROOT if old == "" else ROOT + os.pathsep + old
     return subprocess.run(compiler.command() + args, cwd=cwd or ROOT, env=env,
@@ -183,7 +184,9 @@ class StaticTests(unittest.TestCase):
             with open(src, "w", encoding="utf-8") as fh:
                 fh.write("import std.heap\nimport std.llvm.ir\npub fn main() void {\n"
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
-            p = charmi0(["build", src, "-o", os.path.join(d, "p")])
+            # The `llvm` stage (tools/ci_llvm.sh) links std.llvm programs against the host's glibc; this
+            # test is about the static build's check, so it drops that switch.
+            p = charmi0(["build", src, "-o", os.path.join(d, "p")], unset=("CHARMI_HOST_GLIBC_LINK",))
             self.assertEqual(p.returncode, 1, p.stderr)
             self.assertIn("error[D012]: `LLVMInitializeX86TargetInfo` is not available in static builds", p.stderr)
             self.assertIn("tools/llvm_config.py --link static", p.stderr)
