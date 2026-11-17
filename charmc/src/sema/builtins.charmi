@@ -451,16 +451,18 @@ const BUILTIN_CALL: u32 = 16
 const NOT_A_BUILTIN: u32 = 17
 
 const CALL_HELP: []u8 =
-    "write `@call(f, (a, b))`, or `@call(x, \"name\", (a, b))` for the method call `x.name(a, b)`: the tuple holds one value per parameter, `(a,)` for one and `{}` for none (decision fn-type-reflection)"
+    "write `@call(f, (a, b))`, or `@call(x, \"name\", (a, b))` for the method call `x.name(a, b)`: the tuple holds one value per parameter, `(a,)` for one and `{}` for none; several tuples pass their elements in order, `@call(f, (auth,), args)` (decision fn-type-reflection)"
 
-/// `@call(f, args)`: `f` called with the elements of the tuple `args` as its
-/// arguments; `@call(x, name, args)`: the method call `x.name(..)` with them,
-/// `name` a comptime `[]u8` (decision fn-type-reflection).  It is checked as
-/// the block `{ let (@call.0, .., @call.N) = args; f(@call.0, .., @call.N) }`:
-/// `args` is evaluated once, before `f` (or `x`), its elements are moved into
-/// the call, and each is checked against its parameter as in a call written
-/// by hand.  The binding names cannot be written in source, so they never
-/// capture a name in `f`.
+/// `@call(f, args, ..)`: `f` called with the elements of the tuples `args, ..`
+/// in order as its arguments; `@call(x, name, args, ..)`: the method call
+/// `x.name(..)` with them, `name` a comptime `[]u8` (decision
+/// fn-type-reflection; several tuples, lane rpc-lang-2: `@call(impl, name,
+/// (auth,), args)` prepends `auth` to tuples of any length).  It is checked as
+/// the block `{ let (@call.0.0, ..) = args; ..; f(@call.0.0, .., @call.1.0, ..) }`:
+/// each tuple is evaluated once, in order, before `f` (or `x`), its elements
+/// are moved into the call, and each is checked against its parameter as in a
+/// call written by hand.  The binding names cannot be written in source, so
+/// they never capture a name in `f`.
 fn check_call_builtin(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -468,10 +470,10 @@ fn check_call_builtin(
     b: ast.BuiltinCall,
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
-    if (b.args.len != 2 and b.args.len != 3) or b.kwargs.len != 0 {
+    if b.args.len < 2 or b.kwargs.len != 0 {
         let m = casts.txt(
             ck,
-            "`@call` takes a function and a tuple of its arguments, or a receiver, a method name and the tuple",
+            "`@call` takes a function and tuples of its arguments, or a receiver, a method name and the tuples",
         )?
         let l = builtin_args_label(ck, b)?
         let hp = casts.txt(ck, CALL_HELP)?
@@ -479,10 +481,16 @@ fn check_call_builtin(
         return expr.err_expr(ck, sp)
     }
     let a0 = *ck.ast.list(b.args).get(0)?
+    let a1 = *ck.ast.list(b.args).get(1)?
     var callee = a0
-    if b.args.len == 3 {
+    var first_tuple: u32 = 1
+    var method_form = false
+    if b.args.len > 2 {
+        let t1 = unevaluated_type(ck, bc, a1)?
+        method_form = not tuple_like(ck, t1)
+    }
+    if method_form {
         // `@call(x, name, args)`: the callee is the method path `x.name`, as `@field` builds it.
-        let a1 = *ck.ast.list(b.args).get(1)?
         var data = List(u8).init(ck.alloc)
         defer data.deinit()
         if not comptime_bytes(ck, bc, a1.i, "evaluating this method name", &mut data)? {
@@ -496,40 +504,87 @@ fn check_call_builtin(
             line_start: false
         }
         callee = ck.ast.add(sp, Kind.Field(f))?
+        first_tuple = 2
     }
-    let args = *ck.ast.list(b.args).get((b.args.len -% 1) as usize)?
+    var lets = List(ast.NodeId).init(ck.alloc)
+    defer lets.deinit()
+    var names = List(ast.NodeId).init(ck.alloc)
+    defer names.deinit()
+    var j = first_tuple
+    while j < b.args.len {
+        let args = *ck.ast.list(b.args).get(j as usize)?
+        if not bind_call_tuple(ck, bc, args, j -% first_tuple, &mut lets, &mut names)? {
+            return expr.err_expr(ck, sp)
+        }
+        j = j +% 1
+    }
+    let call_args = ast_list(ck, names.as_slice())?
+    let call = ck.ast.add(sp, Kind.Call(ast.Call {
+        callee: callee,
+        args: call_args,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))?
+    let stmts = ast_list(ck, lets.as_slice())?
+    let block = ck.ast.add(sp, Kind.Block(ast.Block {
+        stmts: stmts,
+        tail: Some(call),
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))?
+    expr.check_expr(ck, bc, block, None)
+}
+
+/// A tuple type, or `void` (`{}`: no arguments).
+fn tuple_like(ck: &Checker, t: TypeId) bool {
+    t == types.VOID or ck.ts.kind(t) is types.Ty.Tuple(_)
+}
+
+/// `let (@call.<nth>.0, ..) = args` into `lets` and the bound names into
+/// `names`, for `@call`'s `nth` tuple; false when `args` is not a tuple (T001,
+/// reported).
+fn bind_call_tuple(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    args: ast.NodeId,
+    nth: u32,
+    lets: &mut List(ast.NodeId),
+    names: &mut List(ast.NodeId),
+) Abort!bool {
     let asp = expr.node_span(ck, args)
     let at = unevaluated_type(ck, bc, args)?
-    if is_err(at) { return expr.err_expr(ck, sp) }
+    if is_err(at) { return Ok(false) }
+    if not tuple_like(ck, at) {
+        state.say(ck, "`@call` takes the arguments as tuples, but this is `")?
+        state.say_ty(ck, at)?
+        state.say(ck, "`")?
+        let m = take(ck)
+        let l = casts.txt(ck, "not a tuple")?
+        let hp = casts.txt(ck, CALL_HELP)?
+        control.error(ck, "T001", m, asp, l, hp)?
+        return Ok(false)
+    }
     let arity = match ck.ts.kind(at) {
         types.Ty.Tuple(el) => el.len,
-        _ => {
-            if at == types.VOID {
-                0
-            }                          // `{}`: no arguments
-            else {
-                state.say(ck, "`@call` takes the arguments as a tuple, but this is `")?
-                state.say_ty(ck, at)?
-                state.say(ck, "`")?
-                let m = take(ck)
-                let l = casts.txt(ck, "not a tuple")?
-                let hp = casts.txt(ck, CALL_HELP)?
-                control.error(ck, "T001", m, asp, l, hp)?
-                return expr.err_expr(ck, sp)
-            }
-        },
+        _ => 0,
     }
     var binds = List(ast.NodeId).init(ck.alloc)
     defer binds.deinit()
-    var names = List(ast.NodeId).init(ck.alloc)
-    defer names.deinit()
     var text = List(u8).init(ck.alloc)
     defer text.deinit()
+    var digits: [20]u8 = [0u8] ** 20
     var k: u32 = 0
     while k < arity {
         text.clear()
         text.extend_from_slice("@call.")?
-        var digits: [20]u8 = [0u8] ** 20
+        text.extend_from_slice(num.fmt_u64(&mut digits, nth as u64))?
+        text.push(46)?
         text.extend_from_slice(num.fmt_u64(&mut digits, k as u64))?
         let sym = ck.ast.intern(text.as_slice())?
         binds.push(
@@ -544,35 +599,15 @@ fn check_call_builtin(
         let elems = ast_list(ck, binds.as_slice())?
         ck.ast.add(asp, Kind.TuplePat(ast.TuplePat { elems: elems }))?
     }
-    let bind = ck.ast.add(asp, Kind.Let(ast.Let {
-        pattern: pattern,
-        ty: None,
-        value: args,
-        else_: None,
-        else_bind: None,
-        lowered: None,
-    }))?
-    let call_args = ast_list(ck, names.as_slice())?
-    let call = ck.ast.add(sp, Kind.Call(ast.Call {
-        callee: callee,
-        args: call_args,
-        trailing_group: false,
-        paren_less: false,
-        expansion: 0,
-        code_frag: 0,
-        arg_slots: None,
-    }))?
-    let stmts = ast_list(ck, &[bind])?
-    let block = ck.ast.add(sp, Kind.Block(ast.Block {
-        stmts: stmts,
-        tail: Some(call),
-        end_span: sp,
-        is_unsafe: false,
-        is_comptime: false,
-        macro_origin: 0,
-        macro_keyword: None,
-    }))?
-    expr.check_expr(ck, bc, block, None)
+    lets.push(ck.ast.add(asp, Kind.Let(ast.Let {
+            pattern: pattern,
+            ty: None,
+            value: args,
+            else_: None,
+            else_bind: None,
+            lowered: None,
+        }))?)?
+    Ok(true)
 }
 
 /// An AST list of `ids`, for a synthesized node.
