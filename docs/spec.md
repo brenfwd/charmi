@@ -412,6 +412,20 @@ fn dispatch(comptime S: type, impl: &mut Kv, r: &mut Reader) Error!void {
 }
 ```
 
+**Method families** (decision method-family). A struct may declare one method family, `fn [name in S](self: &Self, args: ..P) R { .. }` (with any `self` form and visibility): for each field `f` of the struct type `S`, `x.f(a, b)` is a method of the struct. `S` is evaluated where the struct is created, so a generic struct's comptime parameters are in scope. The call is checked as the family's method called with the comptime string `name = "f"` and `args` the tuple `(a, b)` of type `P`, which usually depends on `name`; so each argument is checked against its element of `P` as in a call written by hand (`T001` at the argument), and the body is instantiated once per name. The struct's own members win over the family's; a name that is no field of `S` is `N004` at the method name, whose "did you mean" counts the family's names; a call with the wrong number of arguments is `T002` at the method name ("`put` takes 2 arguments but 1 was given") when `P` is a tuple type. The language server completes the family's names after `x.` and hovers one as the field of `S` that gives it, when `S` is a named struct (not a comptime parameter). A family takes exactly `self` and one `..` parameter (`S001` otherwise). This is how a client type generated from a service declaration (a struct of `fn` fields) has named, typed methods:
+
+```
+fn Client(comptime S: type) type {
+    return struct {
+        impl: &mut Kv,
+        pub fn [name in S](self: &mut Self, args: ..Params(S, name)) Result(S, name) {
+            @call(self.impl, name, args)
+        }
+    }
+}
+// Client(KvService) { impl: &mut kv }.get(3) is `@call(kv, "get", (3,))`, typed as KvService's `get: fn(u32) []u8`
+```
+
 ### 3.3 Closures
 
 `fn |captures| (params) Ret { body }`. Captures are listed explicitly: `x` (move), `var x` (move into a copy the closure may change), `&x` (borrow), `&mut x`. A closure without captures may leave out the empty list: `fn (params) Ret { body }` (a `{` on the same line after the parameter list and the optional result type makes `fn (` a closure, not a function type; in a `no_struct` context, such as a declaration's result type or an `if` head, `fn (` is always a type; D-1831).

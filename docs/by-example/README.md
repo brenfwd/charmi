@@ -45,6 +45,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 22. [Interfaces and dyn](22-interfaces-and-dyn.md)
 23. [Reflection and annotations](23-reflection-and-annotations.md)
 24. [Macros](24-macros.md)
+55. [Method families](55-method-families.md) (`fn [name in S]`, `args: ..P`, `@call`)
 
 ## Testing
 
