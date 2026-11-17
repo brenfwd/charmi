@@ -10,6 +10,7 @@ A missing LLVM-libc or vendored archive is charmc's D012 naming the build comman
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,36 @@ from tests.unit.test_static import real_libc  # noqa: E402
 PROGRAM = os.path.join(ROOT, "tests", "vendored", "main.charmi")
 TIMEOUT = 900
 RUN_TIMEOUT = 60
+
+
+HASHING = (
+    "import std.crypto.algo\nimport std.crypto.hash\n\n"
+    "pub fn main() i32 {\n    let d = hash.digest(algo.HashAlgo.Sha256, \"abc\")\n"
+    "    if d.as_bytes()[0] == 0xba { 0 } else { 1 }\n}\n"
+)
+
+
+def libc_with_awslc(arch: str) -> tuple[str | None, str | None]:
+    """A real LLVM-libc cache entry for `arch` and an aws-lc entry built against it, or Nones."""
+    libc = real_libc(arch)
+    if libc is None:
+        return None, None
+    root = os.path.dirname(libc)
+    recipes: dict[str, str] = {}
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if f"-{arch}-" in name and os.path.isfile(os.path.join(d, "lib", "libc.a")) and \
+                os.path.isfile(os.path.join(d, "COMPLETE")):
+            recipes[name[-12:]] = d
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if not name.startswith("awslc-") or f"-{arch}-" not in name or not os.path.isfile(os.path.join(d, "COMPLETE")):
+            continue
+        with open(os.path.join(d, "VERSION"), encoding="utf-8") as f:
+            m = re.search(r"built against LLVM-libc ([0-9a-f]{12})", f.read())
+        if m is not None and m.group(1) in recipes:
+            return recipes[m.group(1)], d
+    return None, None
 
 
 def run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -95,6 +126,36 @@ class VendoredLinkTests(unittest.TestCase):
             out = self.build_in_cache(cache)
             self.assertRegex(out, r"error\[D012\]: no vendored `lib(sqlite3|crypto)\.a` for `x86_64`")
             self.assertRegex(out, r"uv run python tools/(sqlite|awslc)_build\.py --arch x86_64")
+
+    def test_a_newer_libc_built_alone_does_not_hide_the_one_aws_lc_was_built_against(self):
+        # Another checkout's LLVM-libc recipe (a patch it adds) leaves a newer entry with no aws-lc beside it: charmc
+        # keeps the entry aws-lc was built against instead of failing with D012 (the static-only-3 train).
+        libc, awslc = libc_with_awslc("x86_64")
+        if libc is None or awslc is None:
+            self.skipTest("no aws-lc entry built against an LLVM-libc for x86_64")
+        with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
+            for entry in (libc, awslc):
+                os.symlink(entry, os.path.join(cache, os.path.basename(entry)))
+            alone = os.path.join(cache, os.path.basename(libc)[:-12] + "0123456789ab")
+            os.mkdir(alone)
+            for sub in ("lib", "include"):
+                os.symlink(os.path.join(libc, sub), os.path.join(alone, sub))
+            with open(os.path.join(alone, "VERSION"), "w", encoding="utf-8") as f:
+                f.write("LLVM-libc test (x86_64, full build, recipe 0123456789ab)\n")
+            marker = os.path.join(alone, "COMPLETE")
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("ok\n")
+            newer = os.path.getmtime(os.path.join(libc, "COMPLETE")) + 60
+            os.utime(marker, (newer, newer))
+            with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as tmp:
+                src, exe = os.path.join(tmp, "hashing.charmi"), os.path.join(tmp, "hashing")
+                with open(src, "w", encoding="utf-8") as f:
+                    f.write(HASHING)
+                env = dict(os.environ, CHARMI_LLVM_LIBC_CACHE=cache, CHARMI_LLVM_LIBC="")
+                r = subprocess.run(compiler.command() + ["build", "--static", src, "-o", exe], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=TIMEOUT, cwd=tmp, env=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(subprocess.run([exe], timeout=RUN_TIMEOUT).returncode, 0)
 
     def test_a_cross_or_wasi_dynamic_link_does_not_look_for_the_host_entry(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:

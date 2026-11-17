@@ -3192,7 +3192,9 @@ module's object, with the start-up only when the program has `main`; given alone
 ### Static executables (phase 7d, D-447..D-457)
 
 charmi0/staticlink.py (stdlib only) is the shared module: the LLVM-libc directory (`find_libc`: `--llvm-libc` /
-`[build] llvm-libc`, `$CHARMI_LLVM_LIBC`, else the newest complete entry of `cache_root()` for the architecture; the
+`[build] llvm-libc`, `$CHARMI_LLVM_LIBC`, else the newest complete entry of `cache_root()` for the architecture (charmc:
+the one the most vendored dependencies were built against, the newest on a tie, so a newer libc built alone does not
+hide aws-lc's; the builders take the newest); the
 layout is `lib/{libc.a,libm.a,crt1.o,crti.o,crtn.o,libclang_rt.builtins-<arch>.a}`, `include/`, `VERSION`,
 `COMPLETE`), `static_link_command`, `link_flags` (the `@link` libraries a static build maps to nothing or refuses),
 the ELF `.symtab` and `ar` readers (`elf_symbols`, `ar_members`, `archive_symbols`) and `missing_symbols`.
