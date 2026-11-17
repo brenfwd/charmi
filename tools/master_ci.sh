@@ -197,6 +197,11 @@ ci_note=""
 if ! checkout "$sha"; then
     fail="charmc-build"
 else
+    # The vendored libraries first (ci.sh does it too; here once, before its two concurrent runs).
+    # shellcheck disable=SC2086
+    for vt in host wasm32-wasi; do
+        $SCOPE timeout 7200 uv run --group libcbuild python tools/vendored.py --targets "$vt" >> "$O/$sha.vendored.log" 2>&1 || true
+    done
     # shellcheck disable=SC2086
     CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --bootstrap > "$O/$sha.bs.log" 2>&1 &
     bpid=$!

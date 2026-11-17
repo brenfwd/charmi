@@ -201,6 +201,13 @@ elif [ -n "$affected" ]; then
     sed -n '1,40p' "${TMPDIR:-/tmp}/charmi-affected.$$"
     rm -f "${TMPDIR:-/tmp}/charmi-affected.$$"
 fi
+# The vendored static libraries (LLVM-libc, aws-lc, SQLite, libc++, zlib/zstd) are built once, before any stage: after
+# a cache-key change a fresh host would otherwise fail most stages with D012.  Idempotent and locked
+# (tools/vendored.py, tools/cache_entry.py); the same command as `make vendored`.
+echo "ci.sh: vendored libraries (host + wasm32)"
+for vtargets in host wasm32-wasi; do
+    uv run --group libcbuild python tools/vendored.py --targets "$vtargets" || { echo "ci.sh: vendored libraries failed" >&2; exit 2; }
+done
 # want NAME: whether stage NAME runs (every stage, unless --affected left it out).
 want() {
     [ -z "$affected" ] && return 0
