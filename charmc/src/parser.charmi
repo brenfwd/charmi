@@ -5968,6 +5968,7 @@ fn parse_fn_type_in(p: &mut Parser, start: u32, is_extern_c: bool, in_head: bool
     var noescape: u64 = 0
     var escapes: u64 = 0
     var np: u32 = 0
+    var names = FnTypeNames.begin(p)
     while not at(p, ")") {
         if at(p, "...") {
             _ = advance(p)?
@@ -5982,6 +5983,17 @@ fn parse_fn_type_in(p: &mut Parser, start: u32, is_extern_c: bool, in_head: bool
             if es { escapes = escapes | bit }
         }
         np = np +% 1
+        // `fn(key: []u8) T`: a parameter name documents the type and is reflected (`F.params`), never part of
+        // its identity
+        let name_tok = cur(p)
+        let named = is_ident(&name_tok) and tok_is(p, &peek(p, 1), ":")
+        if named {
+            _ = advance(p)?
+            _ = advance(p)?
+            names.add(p, intern_tok(p, &name_tok)?, name_tok.span, np -% 1)?
+        } else if names.count > 0 {
+            return Err(FnTypeNames.unnamed(p, name_tok.span))
+        }
         let prm = parse_expr(p, 0, true)?
         push(p, prm)?
         if at(p, ":") { return Err(closure_read_as_fn_type(p, in_head)) }
@@ -5989,6 +6001,7 @@ fn parse_fn_type_in(p: &mut Parser, start: u32, is_extern_c: bool, in_head: bool
     }
     _ = expect_close(p, ")", "`,` or `)`")?
     let params = finish(p, mark)?
+    let param_names = names.finish(p)?
     p.nl_sensitive = saved
     var ret: ?ExprId = None
     let t = cur(p)
@@ -6002,7 +6015,75 @@ fn parse_fn_type_in(p: &mut Parser, start: u32, is_extern_c: bool, in_head: bool
         variadic: variadic,
         noescape: noescape,
         escapes: escapes,
+        names: param_names,
     }))
+}
+
+/// The parameter names of a `fn` type being parsed, on the parser's scratch stacks from `mark`: every
+/// parameter named, or none.
+const FnTypeNames = struct {
+    mark: usize,
+    count: u32,
+
+    fn begin(p: &Parser) FnTypeNames {
+        FnTypeNames { mark: p.scratch_syms.len(), count: 0 }
+    }
+
+    /// Records parameter `index`'s name: S001 at it when an earlier parameter has none or has the same name.
+    fn add(self: &mut Self, p: &mut Parser, name: Sym, span: Span, index: u32) PErr!void {
+        if self.count != index {
+            clear(p)
+            say_three(
+                p,
+                "name every parameter of a `fn` type, or none",
+                "named",
+                "the earlier parameters have no names: write `fn(a: A, b: B) R` or `fn(A, B) R`",
+            )?
+            return Err(fail(p, "S001", Some(span)))
+        }
+        var k = self.mark
+        while k < p.scratch_syms.len() {
+            if p.scratch_syms.get(k) is Some(s) and s.i == name.i {
+                let first = *(p.scratch_spans.get(k) ?? return Err(PErr.Internal))
+                clear(p)
+                m(p, "two parameters of this `fn` type have the same name")?
+                lab(p, "named again")?
+                add_bytes(&mut p.sb, "the first")?
+                hlp(p, "rename one: each name documents its parameter")?
+                emit(p, "S001", span, Some(first))?
+                return Err(PErr.Syntax)
+            }
+            k = k +% 1
+        }
+        if p.scratch_syms.push(name) is Err(_) or p.scratch_spans.push(span) is Err(_) {
+            return Err(PErr.Internal)
+        }
+        self.count = self.count +% 1
+        Ok()
+    }
+
+    /// S001 at an unnamed parameter after named ones.
+    fn unnamed(p: &mut Parser, span: Span) PErr {
+        clear(p)
+        let r = say_three(
+            p,
+            "name every parameter of a `fn` type, or none",
+            "no name",
+            "the earlier parameters are named: write this one `name: Type` too",
+        )
+        if r is Err(e) { return e }
+        fail(p, "S001", Some(span))
+    }
+
+    /// The names as an AST `Sym` list (empty when no parameter is named); pops the scratch stacks.
+    fn finish(self: &Self, p: &mut Parser) PErr!Range {
+        if self.count == 0 { return Ok(Range { start: 0, len: 0 }) }
+        let all = p.scratch_syms.as_slice()
+        let r = ab(Range, p.ast.add_syms(all.slice(self.mark, all.len) ?? &[]))?
+        p.scratch_syms.truncate(self.mark)
+        p.scratch_spans.truncate(self.mark)
+        Ok(r)
+    }
 }
 
 /// S001 at the `:` of `fn (x: i32` parsed as a `fn` type: a closure that `closure_body_follows` did not see, in a head,
