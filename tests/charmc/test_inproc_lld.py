@@ -33,7 +33,8 @@ def host_arch() -> str:
 
 
 def bare_env(empty_dir: str) -> dict[str, str]:
-    """The environment with nothing on PATH: no linker, no C compiler, no zig."""
+    """The environment with only `clang` on PATH (charmc reads the C headers' facts with it until the clang driver
+    is embedded): no `ld`, `ld.lld` or `zig`, so a link that is not in process fails."""
     env = {k: v for k, v in os.environ.items() if k not in ("CC", "CHARMI_LINKER")}
     env["PATH"] = empty_dir
     return env
@@ -50,6 +51,10 @@ class InProcessLldTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="inproc-lld-")
         self.empty = os.path.join(self.tmp, "empty-path")
         os.mkdir(self.empty)
+        clang = shutil.which("clang")
+        if clang is None:
+            self.skipTest("no clang for the C headers' facts")
+        os.symlink(os.path.realpath(clang), os.path.join(self.empty, "clang"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def build(self, program: str, flags: list[str]) -> str:
@@ -57,7 +62,7 @@ class InProcessLldTests(unittest.TestCase):
         src = os.path.join(HERE, "size", program + ".charmi")
         r = subprocess.run(self.charmc + ["build", src, "--static", "-o", out] + flags, capture_output=True,
                            text=True, timeout=TIMEOUT, check=False, env=bare_env(self.empty))
-        self.assertEqual(r.returncode, 0, f"charmc build {program} {flags} with nothing on PATH:\n{r.stderr[-3000:]}")
+        self.assertEqual(r.returncode, 0, f"charmc build {program} {flags} with no linker on PATH:\n{r.stderr[-3000:]}")
         self.assertEqual(check_static.problems(out), [], out)
         return out
 
