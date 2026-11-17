@@ -86,9 +86,10 @@ die() { say "$*"; exit 1; }
 now() { date +%s; }
 
 # -- the host --------------------------------------------------------------------
+# Linux: `-llvm`, the fully static LLVM-libc target (charmc refuses `-gnu`, a dynamic glibc executable).
 case "$(uname -s)-$(uname -m)" in
-Linux-x86_64) triple=x86_64-unknown-linux-gnu ;;
-Linux-aarch64|Linux-arm64) triple=aarch64-unknown-linux-gnu ;;
+Linux-x86_64) triple=x86_64-unknown-linux-llvm ;;
+Linux-aarch64|Linux-arm64) triple=aarch64-unknown-linux-llvm ;;
 Darwin-arm64|Darwin-aarch64) triple=aarch64-apple-darwin ;;
 *) die "no charmc target for $(uname -s) $(uname -m)" ;;
 esac
@@ -117,6 +118,16 @@ if [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1 \
         && probe_libs=$(python3 -I tools/llvm_config.py --probe-libs 2> /dev/null); then
     probe_cc="${CLANG:-clang} $probe_head"
     static_libc=1
+fi
+# Stage 0 builds for the static `-llvm` target, which names an LLVM-libc even when it only writes IR: the seed
+# gets it as $CHARMI_LLVM_LIBC in a preopened directory (WASI sees no other path, and cannot build one).
+stage0_libc=""
+vendored_link=""
+if [ -n "$static_libc" ]; then
+    libc_dir=$(python3 -I tools/llvm_config.py --libc-dir) || die "no LLVM-libc for stage 0 (make vendored)"
+    stage0_libc="--dir $libc_dir --env CHARMI_LLVM_LIBC=$libc_dir"
+    # charmc's std.crypto is aws-lc: charmc's driver adds its archives to a link, stage 1's clang link names them.
+    vendored_link=$(python3 -I tools/llvm_config.py --vendored-libs) || die "no aws-lc for stage 1 (make vendored)"
 fi
 errno_fn=$(printf '#include <errno.h>\ncharmi_errno errno\n' | $probe_cc -E -P - 2>/dev/null \
     | sed -n 's/^charmi_errno[^A-Za-z_]*\([A-Za-z_][A-Za-z_0-9]*\).*/\1/p' | tail -1)
@@ -228,7 +239,7 @@ link_os="-pthread -lm"  # the host's C library: only where Linux's LLVM-libc arc
 
 # -- the stage-1 cache: a function of the seed, the host and LLVM -----------------
 # KEYVER names the recipe below (bump it when stage 0's or stage 1's commands change).
-KEYVER=2
+KEYVER=3
 sha() { (sha256sum 2> /dev/null || shasum -a 256) | cut -d' ' -f1; }
 cache=""
 if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ "$stop" != 0 ]; then
@@ -254,7 +265,7 @@ interp)
     interp=$out/wasm
     $CC -std=c99 -O2 -o "$interp" bootstrap/wasm.c || die "cannot build bootstrap/wasm.c"
     # shellcheck disable=SC2086
-    (cd "$src/charmc" && "$interp" --dir "$ROOT" --dir "$out" --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C \
+    (cd "$src/charmc" && "$interp" --dir "$ROOT" --dir "$out" $stage0_libc --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C \
         "$seed" $args) || die "stage 0 failed (the seed under bootstrap/wasm.c)"
     ;;
 wasmtime)
@@ -263,7 +274,7 @@ wasmtime)
     # wasmtime runs wasm calls on the native stack: raise its limit and
     # wasmtime's own (deep recursion in the compiler, D-1950).
     (ulimit -s unlimited 2> /dev/null; cd "$src/charmc" && wasmtime run -W max-memory-size=4294967296 \
-        -W max-wasm-stack=${CHARMI_WASM_STACK:-1073741824} --dir "$ROOT" --dir "$out" \
+        -W max-wasm-stack=${CHARMI_WASM_STACK:-1073741824} --dir "$ROOT" --dir "$out" $stage0_libc \
         --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C "$seed" $args) \
         || die "stage 0 failed (the seed under wasmtime)"
     ;;
@@ -280,7 +291,7 @@ t0=$(now)
 $CLANG -c -O1 -Wno-override-module -Wno-frame-larger-than -o "$out/stage1/charmc.o" "$out/stage0/charmc.ll" \
     || die "clang cannot compile the seed's IR"
 # shellcheck disable=SC2086
-$CLANG -o "$out/stage1/charmc" "$out/stage1/charmc.o" $link_os $llvm_link \
+$CLANG -o "$out/stage1/charmc" "$out/stage1/charmc.o" $vendored_link $link_os $llvm_link \
     || die "the link of stage 1 failed"
 say "stage 1 (clang): $(( $(now) - t0 )) s"
 if [ -n "$cache" ]; then

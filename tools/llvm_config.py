@@ -13,6 +13,9 @@
     tools/llvm_config.py --probe-cflags  Linux: clang's words before the sources of a fully static C program over
                                          LLVM-libc (target, headers, start files): wasm_bootstrap.sh's C probes
     tools/llvm_config.py --probe-libs    Linux: its words after the sources (libc++, LLVM-libc, builtins, crtn.o)
+    tools/llvm_config.py --libc-dir      Linux: the LLVM-libc directory charmc picks (wasm_bootstrap.sh's stage 0)
+    tools/llvm_config.py --libc-dir      Linux: the LLVM-libc directory charmc picks (wasm_bootstrap.sh's stage 0)
+    tools/llvm_config.py --vendored-libs Linux: the aws-lc archives charmc's own code links (stage 1's link)
     tools/llvm_config.py --include       the include directory (for bindgen)
     tools/llvm_config.py --version       the version
     tools/llvm_config.py --config        the llvm-config path
@@ -244,6 +247,20 @@ def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
     return build.link_flags(libc_dir, build.find_lld()).split() + build.runtime_libs(arch, libc_dir, libcxx).split()
 
 
+def vendored_archives() -> list[str]:
+    """The aws-lc archives charmc's own code links (std.crypto, std.awslc), built against the LLVM-libc charmc picks:
+    what charmc's driver adds to its links, for wasm_bootstrap.sh's clang link of stage 1."""
+    staticlink = tools_import("staticlink")
+    arch = host_arch()
+    libc_dir, why = staticlink.find_libc(arch, None)
+    if libc_dir == "":
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+    awslc, why = staticlink.find_awslc(arch, libc_dir)
+    if awslc == "":
+        raise RuntimeError(why + ": run `make vendored`")
+    return [os.path.join(awslc, "lib", "libssl.a"), os.path.join(awslc, "lib", "libcrypto.a")]
+
+
 def probe_words(head: bool) -> list[str]:
     """A clang driver compile and link of a fully static C program over LLVM-libc, as the static entry's own
     programs are built: before the sources (``head``: target, LLVM-libc's headers only, ``-static`` start files) or
@@ -313,7 +330,8 @@ def main(argv: list[str]) -> int:
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--check", "--include", "--version", "--config", "--probe-cflags", "--probe-libs"):
+        if a in ("--check", "--include", "--version", "--config", "--probe-cflags", "--probe-libs", "--libc-dir",
+                 "--vendored-libs"):
             mode = a
         elif a == "--link":
             if i + 1 >= len(argv) or argv[i + 1] not in LINK_MODES:
@@ -332,6 +350,20 @@ def main(argv: list[str]) -> int:
     if link not in LINK_MODES:
         print("llvm_config.py: CHARMI_LLVM_LINK must be `static`, `cc` or `dynamic`", file=sys.stderr)
         return 2
+    if mode == "--vendored-libs":
+        try:
+            print(" ".join(vendored_archives()))
+            return 0
+        except RuntimeError as exc:
+            print(f"llvm_config.py: {exc}", file=sys.stderr)
+            return 1
+    if mode == "--libc-dir":
+        libc_dir, why = tools_import("staticlink").find_libc(host_arch(), None)
+        if libc_dir == "":
+            print(f"llvm_config.py: no LLVM-libc for {host_arch()} ({why}): run `make vendored`", file=sys.stderr)
+            return 1
+        print(libc_dir)
+        return 0
     if mode in ("--probe-cflags", "--probe-libs"):
         try:
             print(" ".join(probe_words(mode == "--probe-cflags")))
