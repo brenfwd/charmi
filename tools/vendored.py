@@ -36,6 +36,7 @@ import awslc_build  # noqa: E402
 import compress_build  # noqa: E402
 import deps  # noqa: E402
 import libcxx_build  # noqa: E402
+import llvm_static_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
 import sqlite_build  # noqa: E402
 import staticlink  # noqa: E402
@@ -123,6 +124,22 @@ def libcxx_step(target: str, arch: str) -> Step:
                 lambda: built_against_libc(libcxx_build.entry_path, arch, root))
 
 
+def charmc_llvm_steps(target: str, arch: str) -> list[Step]:
+    """The host's static charmc toolchain: libc++ with localization, then LLVM, clang and lld over it
+    (tools/llvm_static_build.py; an hour on 4 jobs when cold)."""
+    root = llvm_static_build.cache_root()
+
+    lto = llvm_static_build.lto_wanted()  # CHARMI_LLVM_LTO=1: the release's full-LTO entries
+
+    def libcxx_entry(arch: str, cache: str, libc_dir: str) -> str:
+        return llvm_static_build.libcxx_entry_path(arch, cache, libc_dir, lto)
+    lto_args = ["--lto"] if lto else []
+    return [Step(target, "libc++ (llvm) " + arch, "libcxx_build.py", ["--arch", arch, "--profile", "llvm"] + lto_args,
+                 lambda: built_against_libc(libcxx_entry, arch, root)),
+            Step(target, "llvm+clang+lld " + arch, "llvm_static_build.py", ["--arch", arch] + lto_args,
+                 lambda: built_against_libc(llvm_static_build.entry_path, arch, root))]
+
+
 def sqlite_step(target: str, arch: str) -> Step:
     root = sqlite_build.cache_root()
     return Step(target, "sqlite " + arch, "sqlite_build.py", ["--host"] if arch == HOST else ["--arch", arch],
@@ -160,6 +177,8 @@ def steps_for(target: str, host: str) -> list[Step]:
                         lambda: libc_entry(arch)))
         out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch),
                 compress_step(target, arch)]
+        if target == host:  # charmc's own LLVM: its tablegens run on the build host
+            out += charmc_llvm_steps(target, arch)
     elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
         out += [awslc_step(target, HOST), sqlite_step(target, HOST)]
     if target == host:

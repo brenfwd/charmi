@@ -58,10 +58,25 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("RUNTIMES_USE_LIBC=llvm-libc", text)
         self.assertIn(cbuild.TRIPLE["aarch64"], text)
 
+    def test_thread_locals_need_no_tls_get_addr(self) -> None:
+        # general-dynamic TLS (the PIC default) calls __tls_get_addr, which charmc's --static link refuses
+        flags = libcxx_build.compile_flags("x86_64", "/libc", "/res", False).split()
+        self.assertIn("-ftls-model=initial-exec", flags)
+        self.assertIn("-ftls-model=initial-exec", libcxx_build.recipe_text("x86_64", "r", "clang 22", False))
+
     def test_static_only(self) -> None:
         opts = dict(libcxx_build.OPTIONS)
         for k in ("LIBUNWIND_ENABLE_SHARED", "LIBCXXABI_ENABLE_SHARED", "LIBCXX_ENABLE_SHARED"):
             self.assertEqual(opts[k], "OFF")
+
+    def test_the_llvm_profile_is_its_own_entry_with_localization(self) -> None:
+        plain = libcxx_build.recipe_hash("x86_64", "r", "clang 22", False)
+        llvm = libcxx_build.recipe_hash("x86_64", "r", "clang 22", False, "llvm")
+        self.assertNotEqual(plain, llvm)
+        self.assertIn("-llvm-", libcxx_build.entry_name("x86_64", llvm, False, "llvm"))
+        self.assertEqual(dict(libcxx_build.options("llvm"))["LIBCXX_ENABLE_LOCALIZATION"], "ON")
+        self.assertEqual(dict(libcxx_build.options(""))["LIBCXX_ENABLE_LOCALIZATION"], "OFF")
+        self.assertEqual(dict(libcxx_build.options("llvm"))["LIBCXX_ENABLE_WIDE_CHARACTERS"], "ON")
 
     def test_check_entry_names_what_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as d:

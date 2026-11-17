@@ -164,10 +164,11 @@ def collect_checks() -> list[dict]:
     else:
         add("c-compiler", "fail", "missing `clang` or `cc`", required=True)
 
-    # 2. LLVM 22.1 + lld
+    # 2. LLVM (on Linux tools/llvm_static_build.py's entry) + lld
     cfg = llvm_config.find_config()
     if cfg is None:
-        add("llvm-22", "fail", "missing LLVM 22.1 (set CHARMI_LLVM_CONFIG or install llvm-22)", required=True)
+        add("llvm-22", "fail", "missing LLVM (run `make vendored` on Linux; elsewhere install llvm@22 or set "
+            "CHARMI_LLVM_CONFIG)", required=True)
     else:
         rc, link_line = _run_line([sys.executable, "-I", os.path.join(TOOLS_DIR, "llvm_config.py"), "--link", "static"])
         if rc == 0:
@@ -179,7 +180,7 @@ def collect_checks() -> list[dict]:
         if lld:
             add("lld", "ok", f"active ({' '.join(lld)})")
         elif sys.platform.startswith("linux"):
-            add("lld", "warn", "ld.lld not found alongside llvm-config; falling back to slower system ld")
+            add("lld", "warn", "ld.lld not found on the PATH; falling back to slower system ld")
         else:
             add("lld", "ok", f"platform linker ({sys.platform})")
 

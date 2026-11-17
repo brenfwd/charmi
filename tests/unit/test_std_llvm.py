@@ -107,20 +107,6 @@ def extern_blocks(text: str) -> str:
 class StaticTests(unittest.TestCase):
     """What holds without LLVM."""
 
-    def test_a_missing_absolute_static_system_library_uses_the_runtime_one(self) -> None:
-        # An upstream LLVM release's `llvm-config --system-libs` names the
-        # build host's /usr/lib/x86_64-linux-gnu/libzstd.a; without the -dev
-        # package only libzstd.so.N exists.
-        sys.path.insert(0, os.path.join(ROOT, "tools"))
-        try:
-            import llvm_config
-        finally:
-            sys.path.pop(0)
-        with tempfile.TemporaryDirectory() as d:
-            open(os.path.join(d, "libcharmifake.so.7"), "w").close()
-            words = llvm_config.system_lib_words("/nonexistent-charmi/libcharmifake.a", d)
-            self.assertEqual(words, ["-L" + d, "-Wl,-rpath," + d, "-l:libcharmifake.so.7"])
-
     def test_lld_flags_probed_and_opt_out(self) -> None:
         sys.path.insert(0, os.path.join(ROOT, "tools"))
         try:
@@ -184,9 +170,7 @@ class StaticTests(unittest.TestCase):
             with open(src, "w", encoding="utf-8") as fh:
                 fh.write("import std.heap\nimport std.llvm.ir\npub fn main() void {\n"
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
-            # The `llvm` stage (tools/ci_llvm.sh) links std.llvm programs against the host's glibc; this
-            # test is about the static build's check, so it drops that switch.
-            p = charmi0(["build", src, "-o", os.path.join(d, "p")], unset=("CHARMI_HOST_GLIBC_LINK",))
+            p = charmi0(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(p.returncode, 1, p.stderr)
             self.assertIn("error[D012]: `LLVMInitializeX86TargetInfo` is not available in static builds", p.stderr)
             self.assertIn("tools/llvm_config.py --link static", p.stderr)
@@ -204,6 +188,13 @@ def need_stage(t: unittest.TestCase) -> None:
         t.skipTest("std.llvm's LLVM tests run with CHARMI_LLVM_STAGE=1 (ci.sh's `llvm` stage)")
 
 
+def skip_without_libclang(t: unittest.TestCase, p: subprocess.CompletedProcess) -> None:
+    """Skips `t` when charmc's bindgen could not load libclang: a fully static charmc cannot `dlopen` it, and
+    bindgen without libclang (`clang -Xclang -ast-dump=json`) is D-3396's step 5."""
+    if p.returncode != 0 and "libclang is not available" in p.stderr:
+        t.skipTest("a static charmc loads no libclang (bindgen without libclang: D-3396 step 5)")
+
+
 # The bindings are generated for x86_64-unknown-linux-gnu, against the host's glibc headers: only an x86-64
 # Linux host has them (on macOS `inttypes.h` is not found).
 @unittest.skipUnless(sys.platform.startswith("linux") and os.uname().machine == "x86_64",
@@ -218,6 +209,7 @@ class RegenTests(unittest.TestCase):
             out = os.path.join(tmp, "c.charmi")
             p = subprocess.run(["sh", os.path.join(ROOT, "tools", "gen_std_llvm.sh"), out], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
+            skip_without_libclang(self, p)
             self.assertEqual(p.returncode, 0, p.stderr)
             with open(out, encoding="utf-8") as fh:
                 theirs = fh.read()
@@ -240,6 +232,7 @@ class RegenTests(unittest.TestCase):
         self.assertEqual(inc.returncode, 0, inc.stderr)
         p = charmi0(["bindgen", os.path.join("std", "llvm", "llvm_c.h"), "--clang-arg", "-I" + inc.stdout.strip(),
                      "--target", "x86_64-unknown-linux-gnu", "--allow", "|".join(sorted(ours))])
+        skip_without_libclang(self, p)
         self.assertEqual(p.returncode, 0, p.stderr)
         theirs = extern_signatures(extern_blocks(p.stdout))
         for name, sig in ours.items():

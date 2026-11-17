@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Builds LLVM, clang and lld as static libraries against LLVM-libc and libc++: what a fully static charmc links
+(decision dlopen, slice 3; CLAUDE.md "Fully static").
+
+    uv run python tools/llvm_static_build.py [--arch x86_64|aarch64] [--jobs N] [--cache DIR] [--lto] [--keep-build]
+
+It follows https://libc.llvm.org/complete_runtimes_build.html with the pieces the other vendored entries already
+build, all from the pinned llvm-project main commit (third_party/deps.toml ``[llvm]``, tools/llvm_libc_build.py
+``LLVM_COMMIT``; the llvm-tip-of-tree policy):
+
+- kernel headers: the LLVM-libc entry's ``include/{linux,asm,asm-generic}`` (tools/llvm_libc_build.py installs them);
+- the runtimes: the LLVM-libc entry, and libc++ / libc++abi / libunwind over it with localization on
+  (tools/libcxx_build.py ``--profile llvm``, upstream's Generic-llvm-libc.cmake choices);
+- stage 2: ``llvm`` with ``clang;lld`` (``OPTIONS``: no PIC, libc++, static, ``TARGETS`` only), compiled by the system
+  clang against those headers only and linked ``-static -nostdlib`` against those archives (its tablegens and
+  llvm-config run on the build host, so the toolchain is proven before anything is installed).
+
+The cache entry (beside the LLVM-libc entries, as aws-lc's) is::
+
+    llvm-static-<commit12>-<arch>[-lto]-<recipe hash>/
+        bin/llvm-config  lib/libLLVM*.a lib/libclang*.a lib/liblld*.a  include/  LICENSE  VERSION  COMPLETE
+
+``--lto`` (or ``CHARMI_LLVM_LTO=1``) compiles every archive (and libc++) as full-LTO bitcode (``-flto=full``) for the release's LTO link of
+charmc.  tools/llvm_config.py's ``--link static`` takes ``bin/llvm-config`` from the entry
+(``CHARMI_LLVM_STATIC=DIR`` names one).  Run it in CLAUDE.md's memory-capped scope with modest jobs
+(``CHARMI_CI_JOBS=4 ./x run -- uv run python tools/llvm_static_build.py``): a cold build is about an hour on 4 jobs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
+import cbuild as ob  # noqa: E402  (clang, libc recipe, jobs)
+import libcxx_build  # noqa: E402  (the C++ runtime entry)
+import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
+import staticlink  # noqa: E402
+
+PREFIX = "llvm-static-"
+LIBCXX_PROFILE = "llvm"
+SRC_DIRS = ("llvm", "clang", "lld", "cmake", "third-party", "libc", "libunwind")
+# libc: LLVM Support shares its utilities; libunwind: lld MachO includes <mach-o/compact_unwind_encoding.h> from it.
+SRC_FILES = ("llvm/CMakeLists.txt", "clang/CMakeLists.txt", "lld/CMakeLists.txt", "LICENSE.TXT")
+# The back ends charmc's std.llvm uses (tools/llvm_config.py COMPONENTS).
+TARGETS = "X86;AArch64;WebAssembly"
+LTO_FLAG = libcxx_build.LTO_FLAG
+# The archives an entry must hold (check_entry); the rest are what the cmake installs.
+REQUIRED = ("lib/libLLVMCore.a", "lib/libLLVMX86CodeGen.a", "lib/libclangDriver.a", "lib/liblldELF.a",
+            "bin/llvm-config", "include/llvm-c/Core.h")
+# The stage-2 cmake -D options in order (a recipe input).  Tools are off: charmc links the libraries.
+OPTIONS = (
+    ("CMAKE_BUILD_TYPE", "Release"),
+    ("LLVM_ENABLE_PROJECTS", "clang;lld"),
+    ("LLVM_TARGETS_TO_BUILD", TARGETS),
+    ("LLVM_ENABLE_PIC", "OFF"),
+    ("LLVM_ENABLE_LIBCXX", "ON"),
+    ("LLVM_BUILD_STATIC", "ON"),
+    ("LLVM_ENABLE_ASSERTIONS", "OFF"),
+    ("LLVM_ENABLE_THREADS", "ON"),
+    ("LLVM_ENABLE_ZLIB", "OFF"),
+    ("LLVM_ENABLE_ZSTD", "OFF"),
+    ("LLVM_ENABLE_LIBXML2", "OFF"),
+    ("LLVM_ENABLE_LIBEDIT", "OFF"),
+    ("LLVM_ENABLE_LIBPFM", "OFF"),
+    ("LLVM_ENABLE_Z3_SOLVER", "OFF"),
+    ("LLVM_ENABLE_BINDINGS", "OFF"),
+    ("LLVM_ENABLE_OCAMLDOC", "OFF"),
+    ("LLVM_BUILD_TOOLS", "OFF"),
+    ("LLVM_TOOL_LLVM_EXEGESIS_BUILD", "OFF"),  # its library is built even with the tools off; needs <signal.h> SIGKILL
+    ("LLVM_BUILD_UTILS", "OFF"),
+    ("LLVM_INCLUDE_TESTS", "OFF"),
+    ("LLVM_INCLUDE_EXAMPLES", "OFF"),
+    ("LLVM_INCLUDE_BENCHMARKS", "OFF"),
+    ("LLVM_INCLUDE_DOCS", "OFF"),
+    ("CLANG_BUILD_TOOLS", "OFF"),
+    ("CLANG_ENABLE_STATIC_ANALYZER", "OFF"),
+    ("CLANG_ENABLE_CIR", "OFF"),  # on by default at main, and it would pull in MLIR
+    ("CLANG_INCLUDE_TESTS", "OFF"),
+    ("CLANG_INCLUDE_DOCS", "OFF"),
+    ("LLD_BUILD_TOOLS", "OFF"),
+    ("LLVM_PARALLEL_LINK_JOBS", "1"),
+)
+
+
+def lto_wanted() -> bool:
+    """``CHARMI_LLVM_LTO=1``: the release's full-LTO entry (tools/vendored.py builds it, tools/llvm_config.py links
+    it)."""
+    return os.environ.get("CHARMI_LLVM_LTO", "") == "1"
+
+
+def log(text: str) -> None:
+    sys.stderr.write("llvm_static_build: " + text + "\n")
+
+
+def die(text: str) -> None:
+    sys.exit("llvm_static_build: " + text)
+
+
+def cache_root(override: str = "") -> str:
+    return override or staticlink.cache_root()
+
+
+def host_arch() -> str:
+    return os.uname().machine.replace("arm64", "aarch64")
+
+
+def recipe_text(arch: str, libc_recipe: str, libcxx_entry: str, clang_version: str, lto: bool) -> str:
+    text = llvm_libc_build.LLVM_COMMIT + "\n" + arch + " " + ob.TRIPLE[arch] + "\n"
+    text += "\n".join(k + "=" + v for k, v in OPTIONS) + "\n"
+    text += clang_version + "\nlibc " + libc_recipe + "\nlibcxx " + os.path.basename(libcxx_entry) + "\n"
+    return text + (LTO_FLAG + "\n" if lto else "")
+
+
+def recipe_hash(arch: str, libc_recipe: str, libcxx_entry: str, clang_version: str, lto: bool) -> str:
+    text = recipe_text(arch, libc_recipe, libcxx_entry, clang_version, lto)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def entry_name(arch: str, rhash: str, lto: bool = False) -> str:
+    return PREFIX + llvm_libc_build.LLVM_COMMIT[:12] + "-" + arch + ("-lto" if lto else "") + "-" + rhash
+
+
+def libcxx_entry_path(arch: str, cache: str, libc_dir: str, lto: bool) -> str:
+    return libcxx_build.entry_path(arch, cache, libc_dir, lto, LIBCXX_PROFILE)
+
+
+def entry_path(arch: str, cache: str, libc_dir: str, lto: bool | None = None) -> str:
+    """The entry ``build`` makes or reuses (tools/vendored.py and tools/llvm_config.py check it without building);
+    ``lto`` defaults to ``lto_wanted()``."""
+    lto = lto_wanted() if lto is None else lto
+    clang = ob.find_clang()
+    libcxx = libcxx_entry_path(arch, cache, libc_dir, lto)
+    rhash = recipe_hash(arch, ob.libc_recipe(libc_dir), libcxx, ob.clang_version_line(clang), lto)
+    return os.path.join(cache, entry_name(arch, rhash, lto))
+
+
+def check_entry(path: str) -> str:
+    """Why ``path`` is no complete entry ("" when it is)."""
+    for rel in REQUIRED:
+        if not os.path.isfile(os.path.join(path, rel)):
+            return "no " + rel + " in " + path
+    return ""
+
+
+def find_lld() -> str:
+    """An ``ld.lld`` for the stage-2 links (beside the system clang, on PATH, or tools/llvm_config.py's LLVM)."""
+    beside = os.path.join(os.path.dirname(os.path.realpath(ob.find_clang())), "ld.lld")
+    if os.path.isfile(beside):
+        return beside
+    found = shutil.which("ld.lld")
+    if found:
+        return found
+    import llvm_config
+    for config in (llvm_config.find_config(), llvm_config.release_config()):
+        cand = os.path.join(os.path.dirname(config), "ld.lld") if config else ""
+        if cand and os.path.isfile(cand):
+            return cand
+    die("no ld.lld (install lld, or put it on the PATH)")
+    return ""
+
+
+def compile_flags(arch: str, libc_dir: str, libcxx: str, resource_dir: str, lto: bool) -> str:
+    """libc++'s headers, clang's, then LLVM-libc's (with the kernel headers): no system header."""
+    return ("--target=" + ob.TRIPLE[arch] + " -nostdinc -isystem" + os.path.join(libcxx, "include", "c++", "v1")
+            + " -isystem" + os.path.join(resource_dir, "include") + " -isystem" + os.path.join(libc_dir, "include")
+            + (" " + LTO_FLAG if lto else ""))
+
+
+# The system libraries LLVM's cmake links by name (LLVM_SYSTEM_LIBS: -lpthread -lrt -ldl -lm).  LLVM-libc's libc.a
+# holds what they would; libm.a is the entry's own.  Without a directory holding them ahead of the linker's default
+# paths, lld takes the host's glibc archives (libm-2.43.a: undefined _dl_x86_cpu_features).
+STUB_SYSTEM_LIBS = ("libpthread.a", "librt.a", "libdl.a")
+EMPTY_ARCHIVE = b"!<arch>\n"
+
+
+def write_stub_system_libs(stub_dir: str) -> None:
+    """``stub_dir`` with an empty archive for each of ``STUB_SYSTEM_LIBS``."""
+    os.makedirs(stub_dir, exist_ok=True)
+    for name in STUB_SYSTEM_LIBS:
+        with open(os.path.join(stub_dir, name), "wb") as f:
+            f.write(EMPTY_ARCHIVE)
+
+
+def link_flags(libc_dir: str, lld: str, stub_dir: str = "") -> str:
+    """The executable link flags before the objects: a ``-static -nostdlib`` link from the LLVM-libc entry's start
+    files (``runtime_libs`` ends it), so cmake's checks, the tablegens and llvm-config are fully static programs.
+    ``-l`` names resolve in the entry's lib directory and ``stub_dir`` (``write_stub_system_libs``, LLVM's own
+    build), never the host's."""
+    lib = os.path.join(libc_dir, "lib")
+    search = " -L" + lib + (" -L" + stub_dir if stub_dir else "")
+    return ("-static -nostdlib --ld-path=" + lld + search + " " + os.path.join(lib, "crt1.o") + " "
+            + os.path.join(lib, "crti.o"))
+
+
+def runtime_libs(arch: str, libc_dir: str, libcxx: str) -> str:
+    """What every link ends with: libc++, LLVM-libc and the builtins as one group, then ``crtn.o``."""
+    lib = os.path.join(libc_dir, "lib")
+    archives = [os.path.join(libcxx, "lib", n) for n in libcxx_build.LIBRARIES]
+    archives += [os.path.join(lib, n) for n in ("libc.a", "libm.a", staticlink.builtins_name(arch), "crtn.o")]
+    return "-Wl,--start-group " + " ".join(archives[:-1]) + " -Wl,--end-group " + archives[-1]
+
+
+def cmake_args(arch: str, src: str, inst: str, libc_dir: str, libcxx: str, clang: str, ninja: str, lto: bool,
+               stub_dir: str) -> list[str]:
+    flags = compile_flags(arch, libc_dir, libcxx, ob.clang_resource_dir(clang), lto)
+    head = link_flags(libc_dir, find_lld(), stub_dir)
+    libs = runtime_libs(arch, libc_dir, libcxx)
+    args = ["-S", os.path.join(src, "llvm"), "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja,
+            "-DCMAKE_INSTALL_PREFIX=" + inst, "-DLLVM_HOST_TRIPLE=" + ob.TRIPLE[arch],
+            "-DLLVM_DEFAULT_TARGET_TRIPLE=" + ob.TRIPLE[arch],
+            "-DCMAKE_C_FLAGS=" + flags, "-DCMAKE_CXX_FLAGS=" + flags, "-DCMAKE_ASM_FLAGS=" + flags,
+            "-DCMAKE_EXE_LINKER_FLAGS=" + head, "-DCMAKE_C_STANDARD_LIBRARIES=" + libs,
+            "-DCMAKE_CXX_STANDARD_LIBRARIES=" + libs,
+            # cmake's checks link with them too (its try_compile passes only the linker flags otherwise)
+            "-DCMAKE_TRY_COMPILE_PLATFORM_VARIABLES=CMAKE_C_STANDARD_LIBRARIES;CMAKE_CXX_STANDARD_LIBRARIES"]
+    if lto:
+        tools = ob.find_tools()
+        args += ["-DCMAKE_AR=" + tools.ar, "-DCMAKE_RANLIB=" + tools.ranlib]
+    return args + ["-D" + k + "=" + v for k, v in OPTIONS]
+
+
+def build(arch: str, cache: str, jobs: int, keep: bool, lto: bool) -> str:
+    if arch != host_arch():
+        die("builds for the host only (its tablegens run here); this host is " + host_arch())
+    libc_dir, why = staticlink.find_libc(arch, None)
+    if libc_dir == "":
+        die("no LLVM-libc for " + arch + " (" + why + "); run `make vendored`")
+    libcxx = libcxx_build.build(arch, cache, jobs, False, libc_dir, lto, LIBCXX_PROFILE)
+    clang = ob.find_clang()
+    lrecipe = ob.libc_recipe(libc_dir)
+    rhash = recipe_hash(arch, lrecipe, libcxx, ob.clang_version_line(clang), lto)
+    entry = os.path.join(cache, entry_name(arch, rhash, lto))
+    if cache_entry.is_complete(entry):
+        return entry
+    with cache_entry.exclusive(entry):
+        if cache_entry.is_complete(entry):
+            return entry
+        return build_locked(arch, jobs, keep, libc_dir, libcxx, clang, lrecipe, rhash, entry, lto)
+
+
+def build_locked(arch: str, jobs: int, keep: bool, libc_dir: str, libcxx: str, clang: str, lrecipe: str,
+                 rhash: str, entry: str, lto: bool) -> str:
+    src = llvm_libc_build.fetch_tree(os.path.join(staticlink.cache_root(), "src",
+                                                  "llvm-" + llvm_libc_build.LLVM_COMMIT[:12]), SRC_DIRS, SRC_FILES)
+    build_dir = entry + ".build"
+    os.makedirs(build_dir, exist_ok=True)  # kept across a failed run: ninja resumes
+    final, entry = entry, cache_entry.stage_dir(entry)
+    cmake, ninja = ob.venv_tool("cmake"), ob.venv_tool("ninja")
+    env = dict(os.environ, CC=clang, CXX=shutil.which("clang++") or clang + "++",
+               SOURCE_DATE_EPOCH=ob.SOURCE_DATE_EPOCH, LC_ALL="C")
+    env["PATH"] = os.path.dirname(ninja) + os.pathsep + env.get("PATH", "")
+    inst = os.path.join(build_dir, "install")
+    stub_dir = os.path.join(build_dir, "system-libs")
+    write_stub_system_libs(stub_dir)
+    args = cmake_args(arch, src, inst, libc_dir, libcxx, clang, ninja, lto, stub_dir)
+    ob.run([cmake] + args + ["-DLLVM_PARALLEL_COMPILE_JOBS=" + str(jobs)], build_dir, env)
+    ob.run([ninja, "-j", str(jobs), "install", "llvm-config"], build_dir, env)
+    shutil.copytree(os.path.join(inst, "lib"), os.path.join(entry, "lib"), symlinks=True,
+                    ignore=shutil.ignore_patterns("cmake"))
+    shutil.copytree(os.path.join(inst, "include"), os.path.join(entry, "include"))
+    os.makedirs(os.path.join(entry, "bin"))
+    shutil.copy2(os.path.join(build_dir, "bin", "llvm-config"), os.path.join(entry, "bin", "llvm-config"))
+    shutil.copy2(os.path.join(src, "LICENSE.TXT"), os.path.join(entry, "LICENSE"))
+    with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
+        f.write("llvm+clang+lld " + llvm_libc_build.LLVM_LABEL + " (" + arch + (", full LTO" if lto else "")
+                + ", static against LLVM-libc " + lrecipe + " and " + os.path.basename(libcxx)
+                + ", recipe " + rhash + ")\n")
+    why = check_entry(entry)
+    if why != "":
+        die("the install is incomplete: " + why)
+    with open(os.path.join(entry, "COMPLETE"), "w", encoding="utf-8") as f:
+        f.write("ok\n")
+    cache_entry.publish(entry, final)
+    if not keep:
+        shutil.rmtree(build_dir, ignore_errors=True)
+    return final
+
+
+def main(argv: list[str]) -> int:
+    arch = host_arch()
+    jobs = ob.parse_jobs(os.environ.get("CHARMI_CI_JOBS", "")) or 4
+    keep, lto, cache = False, lto_wanted(), ""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--arch", "--jobs", "--cache") and i + 1 < len(argv):
+            v = argv[i + 1]
+            i += 1
+            if a == "--arch":
+                arch = v
+            elif a == "--jobs":
+                jobs = ob.parse_jobs(v)
+                if jobs == 0:
+                    sys.stderr.write("llvm_static_build: --jobs needs a positive integer\n")
+                    return 2
+            else:
+                cache = v
+        elif a == "--lto":
+            lto = True
+        elif a == "--keep-build":
+            keep = True
+        else:
+            sys.stderr.write(__doc__ or "")
+            return 2
+        i += 1
+    if arch not in ob.TRIPLE:
+        sys.stderr.write("llvm_static_build: unknown architecture " + arch + "\n")
+        return 2
+    sys.stdout.write(build(arch, cache_root(cache), jobs, keep, lto) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

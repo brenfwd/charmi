@@ -3,21 +3,29 @@
 
     tools/llvm_config.py                 version, include dir and link words
     tools/llvm_config.py --check         fails unless the LLVM found is the pinned major.minor
-    tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default); on Linux a static link
-                                         against LLVM-libc (libstdc++.a, libgcc_eh.a, tools/compress_build.py)
-    tools/llvm_config.py --link glibc    static LLVM libraries, the system's C and C++ libraries (a host
-                                         compiler's link: wasm_bootstrap.sh stage 1)
-    tools/llvm_config.py --link dynamic  the same against the shared libLLVM
+    tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default); on Linux `--static` and the
+                                         LLVM, clang and lld archives of tools/llvm_static_build.py's entry and
+                                         libc++ over LLVM-libc (tools/libcxx_build.py --profile llvm): a fully
+                                         static charmc
+    tools/llvm_config.py --link cc       the same, plus the LLVM-libc start files and archives, for a clang
+                                         driver link of a static program (wasm_bootstrap.sh stage 1)
+    tools/llvm_config.py --link dynamic  the same against the shared libLLVM (macOS only)
+    tools/llvm_config.py --probe-cflags  Linux: clang's words before the sources of a fully static C program over
+                                         LLVM-libc (target, headers, start files): wasm_bootstrap.sh's C probes
+    tools/llvm_config.py --probe-libs    Linux: its words after the sources (libc++, LLVM-libc, builtins, crtn.o)
     tools/llvm_config.py --include       the include directory (for bindgen)
     tools/llvm_config.py --version       the version
     tools/llvm_config.py --config        the llvm-config path
 
 Where LLVM comes from, in order: `CHARMI_LLVM_CONFIG=PATH` (an llvm-config;
-a path that does not exist means "no LLVM"), `llvm-config-22` on PATH
+a path that does not exist means "no LLVM"), on Linux the static entry of
+tools/llvm_static_build.py (`CHARMI_LLVM_STATIC=DIR` names one; LLVM main,
+the pin of tools/llvm_libc_build.py), `llvm-config-22` on PATH
 (Ubuntu's `llvm-22-dev`), then `~/.local/opt/llvm-22/bin/llvm-config`.  With
 `CHARMI_LLVM_FALLBACK=21` the host's LLVM 21 (`llvm-config-21`,
 /usr/lib/llvm-21) is used instead; it is a build-only fallback
-(D-470).  `CHARMI_LLVM_LINK=dynamic` makes `--link dynamic` the default.
+(D-470).  `CHARMI_LLVM_LINK=dynamic` makes `--link dynamic` the default (macOS).
+`CHARMI_LLVM_LTO=1` takes the full-LTO entries (the release link, through lld).
 
 When no LLVM is found, `--check` prints `llvm: skipped (no LLVM 22.1; set
 CHARMI_LLVM_CONFIG)` and exits 0, unless `CHARMI_REQUIRE_LLVM=1`, when it
@@ -30,7 +38,7 @@ import subprocess
 import sys
 
 PIN = (22, 1)
-LINK_MODES = ("static", "glibc", "dynamic")
+LINK_MODES = ("static", "cc", "dynamic")
 FALLBACK = (21, 1)
 
 # The LLVM components std.llvm needs (checklist item 4): IR, the IR
@@ -67,6 +75,15 @@ def find_config() -> str | None:
         if os.path.isfile(env) and os.access(env, os.X_OK):
             return env
         return None
+    entry = static_entry()
+    if entry != "":
+        return os.path.join(entry, "bin", "llvm-config")
+    return release_config()
+
+
+def release_config() -> str | None:
+    """The release pin's llvm-config, or None: an LLVM with its tools (`ld.lld`, `opt`), which the static entry
+    does not build."""
     p = shutil.which("llvm-config-22")
     if p is not None:
         return p
@@ -79,6 +96,45 @@ def find_config() -> str | None:
             if os.path.isfile(brew) and os.access(brew, os.X_OK):
                 return brew
     return None
+
+
+def tools_import(name: str):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    return __import__(name)
+
+
+def host_arch() -> str:
+    return os.uname().machine.replace("arm64", "aarch64")
+
+
+def static_entry() -> str:
+    """The complete tools/llvm_static_build.py entry for the host on Linux ("" when there is none)."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    build = tools_import("llvm_static_build")
+    named = os.environ.get("CHARMI_LLVM_STATIC", "")
+    if named != "":
+        return named if build.check_entry(named) == "" else ""
+    libc_dir, _ = tools_import("staticlink").find_libc(host_arch(), None)
+    if libc_dir == "":
+        return ""
+    entry = build.entry_path(host_arch(), build.cache_root(), libc_dir)
+    return entry if build.check_entry(entry) == "" else ""
+
+
+def is_static_entry(config: str) -> bool:
+    return os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(config)), "COMPLETE")) and \
+        os.path.basename(os.path.dirname(os.path.dirname(config))).startswith("llvm-static-")
+
+
+def pinned_version(config: str) -> tuple[int, int]:
+    """The major.minor `--check` wants: the static entry's LLVM main, else the release pin (or the fallback)."""
+    if fallback_wanted():
+        return FALLBACK
+    if is_static_entry(config):
+        major, minor = tools_import("llvm_libc_build").LLVM_VERSION.split(".")[:2]
+        return (int(major), int(minor))
+    return PIN
 
 
 def run_config(config: str, args: list[str]) -> str:
@@ -110,15 +166,19 @@ def lld_flags(config: str) -> list[str]:
     available (D-2481); `CHARMI_USE_LLD=0` opts out and falls back to the system default linker."""
     if not sys.platform.startswith("linux") or os.environ.get("CHARMI_USE_LLD", "1") == "0":
         return []
-    bindir = os.path.dirname(os.path.abspath(config))
-    cand_beside = os.path.join(bindir, "ld.lld")
-    if os.path.isfile(cand_beside) and os.access(cand_beside, os.X_OK):
-        try:
-            r = subprocess.run([cand_beside, "--version"], capture_output=True, timeout=10)
-            if r.returncode == 0:
-                return ["-B" + bindir, "-fuse-ld=lld"]
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    # beside the LLVM, else beside the release pin's (the static entry builds no ld.lld)
+    for cand_config in (config, release_config()):
+        if cand_config is None:
+            continue
+        bindir = os.path.dirname(os.path.abspath(cand_config))
+        cand_beside = os.path.join(bindir, "ld.lld")
+        if os.path.isfile(cand_beside) and os.access(cand_beside, os.X_OK):
+            try:
+                r = subprocess.run([cand_beside, "--version"], capture_output=True, timeout=10)
+                if r.returncode == 0:
+                    return ["-B" + bindir, "-fuse-ld=lld"]
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     sys_lld = shutil.which("ld.lld")
     if sys_lld is not None:
         try:
@@ -137,64 +197,61 @@ def link_words(config: str, mode: str) -> list[str]:
         return darwin_link_words(config, mode)
     words += lld_flags(config)
     if mode == "dynamic":
-        words += run_config(config, ["--link-shared", "--ldflags"]).split()
-        words += run_config(config, ["--link-shared", "--libs"] + COMPONENTS).split()
-        # An unpacked LLVM (not in the system's directories): the loader
-        # must find libLLVM, and libLLVM's own dependencies that sit beside
-        # it (libz3.so.N): libLLVM has its own RUNPATH, so the program's
-        # rpath does not serve them; they are linked in directly, found as
-        # `--link static` finds them (D-480).
-        libdir = run_config(config, ["--libdir"])
-        if libdir not in DEFAULT_LIB_DIRS:
-            words.append("-Wl,-rpath," + libdir)
-        for w in run_config(config, ["--link-static", "--system-libs"]).split():
-            found = system_lib_words(w, libdir)
-            if len(found) > 0 and found[0].startswith("-L"):
-                words += ["-Wl,--push-state,--no-as-needed"] + found + ["-Wl,--pop-state"]
-        words += run_config(config, ["--link-shared", "--system-libs"]).split()
-        return words
-    words += run_config(config, ["--ldflags"]).split()
+        raise RuntimeError("`--link dynamic` is macOS only: Linux links are static (CLAUDE.md, Fully static)")
+    if not is_static_entry(config):
+        raise RuntimeError(f"{config} is not tools/llvm_static_build.py's entry: Linux links are static against "
+                           "LLVM-libc (run `make vendored`)")
+    words += run_config(config, ["--link-static", "--ldflags"]).split()  # -L<libdir>: the entry is not on any path
     words += run_config(config, ["--link-static", "--libs"] + COMPONENTS).split()
-    if mode == "static":
-        return words + llvm_libc_runtime_words()
-    words.append("-Wl,--as-needed")
-    libdir = run_config(config, ["--libdir"])
-    for w in run_config(config, ["--link-static", "--system-libs"]).split():
-        words += system_lib_words(w, libdir)
-    words.append("-lstdc++")
-    return words
+    return words + llvm_libc_runtime_words(mode == "cc")
 
 
-def gcc_archive(name: str) -> str:
-    """The path of GCC's static archive ``name`` (libstdc++.a, libgcc_eh.a): upstream LLVM's libraries are built
-    against libstdc++."""
-    for cc in ("gcc", "cc", "clang"):
-        if shutil.which(cc) is None:
-            continue
-        r = subprocess.run([cc, "-print-file-name=" + name], capture_output=True, text=True, timeout=30)
-        path = r.stdout.strip()
-        if r.returncode == 0 and os.path.isabs(path) and os.path.isfile(path):
-            return path
-    raise RuntimeError(f"no {name} (install the GCC C++ runtime, e.g. `libstdc++-dev`)")
-
-
-def llvm_libc_runtime_words() -> list[str]:
-    """What LLVM's static libraries need beyond LLVM-libc in charmc's static Linux link (dlopen plan, slice 2):
-    libstdc++ and its unwinder as archives, and zlib and zstd built against LLVM-libc (tools/compress_build.py).
-    libc's own libraries (rt, dl, m) are LLVM-libc's; libxml2 is not used by the components linked."""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import compress_build
-    import staticlink
-    arch = os.uname().machine.replace("arm64", "aarch64")
+def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
+    """What the entry's archives need beyond themselves: libc++, libc++abi and libunwind over LLVM-libc
+    (tools/libcxx_build.py --profile llvm).  For a clang driver link (``driver_link``), also LLVM-libc's start
+    files, archives and builtins (charmc adds them to its own links)."""
+    staticlink = tools_import("staticlink")
+    build = tools_import("llvm_static_build")
+    arch = host_arch()
     libc_dir, why = staticlink.find_libc(arch, None)
     if libc_dir == "":
         raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
-    entry = compress_build.entry_path(arch, compress_build.cache_root(), libc_dir)
-    if not os.path.isfile(os.path.join(entry, "COMPLETE")):
-        raise RuntimeError(f"no zlib/zstd entry {entry}: run `make vendored`")
-    lib = os.path.join(entry, "lib")
-    return [gcc_archive("libstdc++.a"), gcc_archive("libgcc_eh.a"), os.path.join(lib, "libz.a"),
-            os.path.join(lib, "libzstd.a")]
+    libcxx = build.libcxx_entry_path(arch, build.cache_root(), libc_dir, build.lto_wanted())
+    if not os.path.isfile(os.path.join(libcxx, "COMPLETE")):
+        raise RuntimeError(f"no libc++ entry {libcxx}: run `make vendored`")
+    archives = [os.path.join(libcxx, "lib", n) for n in tools_import("libcxx_build").LIBRARIES]
+    if build.lto_wanted():  # bitcode archives: lld does the full-LTO link
+        archives = ["-fuse-ld=lld", "-Wl,--lto-O3"] + archives
+    if not driver_link:
+        return archives
+    return build.link_flags(libc_dir, build.find_lld()).split() + build.runtime_libs(arch, libc_dir, libcxx).split()
+
+
+def probe_words(head: bool) -> list[str]:
+    """A clang driver compile and link of a fully static C program over LLVM-libc, as the static entry's own
+    programs are built: before the sources (``head``: target, LLVM-libc's headers only, ``-static`` start files) or
+    after them (the libraries, ``crtn.o``)."""
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("the LLVM-libc probe words are Linux only")
+    staticlink = tools_import("staticlink")
+    build = tools_import("llvm_static_build")
+    arch = host_arch()
+    libc_dir, why = staticlink.find_libc(arch, None)
+    if libc_dir == "":
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+    libcxx = build.libcxx_entry_path(arch, build.cache_root(), libc_dir, False)
+    if not head:
+        return build.runtime_libs(arch, libc_dir, libcxx).split()
+    resource = build.ob.clang_resource_dir(build.ob.find_clang())
+    return (build.compile_flags(arch, libc_dir, libcxx, resource, False) + " "
+            + build.link_flags(libc_dir, build.find_lld())).split()
+
+
+def charmc_words(words: list[str], mode: str) -> list[str]:
+    """charmc's flags for the linker arguments `words`: on Linux a `static` link is charmc's own `--static` link over
+    LLVM-libc (the entry's archives need LLVM-libc, not the host libc)."""
+    flags = ["--static"] if mode == "static" and sys.platform.startswith("linux") else []
+    return flags + ["--link-arg=" + w for w in words]
 
 
 def darwin_link_words(config: str, mode: str) -> list[str]:
@@ -218,75 +275,17 @@ def darwin_link_words(config: str, mode: str) -> list[str]:
     return words
 
 
-# The directories the linker and loader search by default.
-DEFAULT_LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
-                    "/lib/aarch64-linux-gnu", "/usr/lib", "/lib")
-
-
-def lib_dirs(libdir: str) -> list[str]:
-    """Where a system library of `--system-libs` is looked for."""
-    dirs = [libdir]
-    for multi in ("x86_64-linux-gnu", "aarch64-linux-gnu"):
-        dirs.append(os.path.normpath(os.path.join(libdir, "..", "..", multi)))
-        dirs.append("/usr/lib/" + multi)
-        dirs.append("/lib/" + multi)
-    dirs += ["/usr/lib", "/usr/local/lib", "/lib"]
-    return dirs
-
-
-def system_lib_words(word: str, libdir: str) -> list[str]:
-    """`word` of `llvm-config --system-libs`, made linkable without the
-    `-dev` packages (D-470): a `-lNAME` whose `libNAME.so` / `libNAME.a` is
-    missing but whose `libNAME.so.N` exists becomes `-l:libNAME.so.N`; an
-    absolute `/dir/libNAME.so` or `/dir/libNAME.a` that is missing is looked for the same way
-    (with `-L` for a directory outside the default ones), and dropped,
-    with a note on stderr, when it is nowhere (the link then fails only if
-    a symbol of it is used)."""
-    name = ""
-    if word.startswith("-l") and not word.startswith("-l:"):
-        name = word[2:]
-    elif word.startswith("/") and not os.path.exists(word):
-        base = os.path.basename(word)
-        if base.startswith("lib") and ".so" in base:
-            name = base[3:base.index(".so")]
-        elif base.startswith("lib") and base.endswith(".a"):
-            # upstream release builds name the static archive of the host
-            # they were built on (`/usr/lib/x86_64-linux-gnu/libzstd.a`)
-            name = base[3:-2]
-    if name == "":
-        return [word]
-    dirs = lib_dirs(libdir)
-    if word.startswith("-l"):
-        for d in dirs:
-            if os.path.exists(os.path.join(d, "lib" + name + ".so")) or \
-                    os.path.exists(os.path.join(d, "lib" + name + ".a")):
-                return [word]
-    for d in dirs:
-        if not os.path.isdir(d):
-            continue
-        found = sorted(f for f in os.listdir(d) if f.startswith("lib" + name + ".so."))
-        if len(found) > 0:
-            out = []
-            if d not in DEFAULT_LIB_DIRS:
-                out.append("-L" + d)
-                out.append("-Wl,-rpath," + d)
-            out.append("-l:" + found[0])
-            return out
-    print(f"llvm_config.py: note: `{word}` of --system-libs is not installed; left out", file=sys.stderr)
-    return []
-
-
 def main(argv: list[str]) -> int:
     mode = ""
     link = os.environ.get("CHARMI_LLVM_LINK", "static") or "static"
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--check", "--include", "--version", "--config"):
+        if a in ("--check", "--include", "--version", "--config", "--probe-cflags", "--probe-libs"):
             mode = a
         elif a == "--link":
             if i + 1 >= len(argv) or argv[i + 1] not in LINK_MODES:
-                print("llvm_config.py: --link takes `static`, `glibc` or `dynamic`", file=sys.stderr)
+                print("llvm_config.py: --link takes `static`, `cc` or `dynamic`", file=sys.stderr)
                 return 2
             mode = "--link"
             link = argv[i + 1]
@@ -299,8 +298,15 @@ def main(argv: list[str]) -> int:
             return 2
         i += 1
     if link not in LINK_MODES:
-        print("llvm_config.py: CHARMI_LLVM_LINK must be `static`, `glibc` or `dynamic`", file=sys.stderr)
+        print("llvm_config.py: CHARMI_LLVM_LINK must be `static`, `cc` or `dynamic`", file=sys.stderr)
         return 2
+    if mode in ("--probe-cflags", "--probe-libs"):
+        try:
+            print(" ".join(probe_words(mode == "--probe-cflags")))
+            return 0
+        except RuntimeError as exc:
+            print(f"llvm_config.py: {exc}", file=sys.stderr)
+            return 1
     config = find_config()
     if config is None:
         if mode == "--check":
@@ -323,21 +329,21 @@ def main(argv: list[str]) -> int:
             print(run_config(config, ["--includedir"]))
             return 0
         if mode == "--check":
-            want = FALLBACK if fallback_wanted() else PIN
+            want = pinned_version(config)
             if (ver[0], ver[1]) != want:
                 print(f"llvm: {config} is LLVM {ver[0]}.{ver[1]}.{ver[2]}, not {want[0]}.{want[1]}", file=sys.stderr)
                 return 1
             note = " (fallback, D-470)" if fallback_wanted() else ""
             print(f"llvm: LLVM {ver[0]}.{ver[1]}.{ver[2]} ({config}){note}")
             return 0
-        words = link_words(config, link)
+        words = charmc_words(link_words(config, link), link)
         if mode == "--link":
-            print(" ".join("--link-arg=" + w for w in words))
+            print(" ".join(words))
             return 0
         print(f"version {ver[0]}.{ver[1]}.{ver[2]}")
         print(f"config {config}")
         print(f"include {run_config(config, ['--includedir'])}")
-        print("link " + " ".join("--link-arg=" + w for w in words))
+        print("link " + " ".join(words))
         return 0
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"llvm_config.py: {exc}", file=sys.stderr)
