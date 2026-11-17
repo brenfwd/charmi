@@ -18,7 +18,7 @@
     tools/llvm_config.py --config        the llvm-config path
 
 Where LLVM comes from, in order: `CHARMI_LLVM_CONFIG=PATH` (an llvm-config;
-a path that does not exist means "no LLVM"), on Linux the static entry of
+a path that does not exist means "no LLVM"), on Linux and macOS the static entry of
 tools/llvm_static_build.py (`CHARMI_LLVM_STATIC=DIR` names one; LLVM main,
 the pin of tools/llvm_libc_build.py), `llvm-config-22` on PATH
 (Ubuntu's `llvm-22-dev`), then `~/.local/opt/llvm-22/bin/llvm-config`.  With
@@ -115,16 +115,18 @@ def host_arch() -> str:
 
 
 def static_entry() -> str:
-    """The complete tools/llvm_static_build.py entry for the host on Linux ("" when there is none)."""
-    if not sys.platform.startswith("linux"):
+    """The complete tools/llvm_static_build.py entry for the host on Linux or macOS ("" when there is none)."""
+    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
         return ""
     build = tools_import("llvm_static_build")
     named = os.environ.get("CHARMI_LLVM_STATIC", "")
     if named != "":
         return named if build.check_entry(named) == "" else ""
-    libc_dir, _ = tools_import("staticlink").find_libc(host_arch(), None)
-    if libc_dir == "":
-        return ""
+    libc_dir = ""  # macOS: libSystem
+    if sys.platform != "darwin":
+        libc_dir, _ = tools_import("staticlink").find_libc(host_arch(), None)
+        if libc_dir == "":
+            return ""
     entry = build.entry_path(host_arch(), build.cache_root(), libc_dir)
     return entry if build.check_entry(entry) == "" else ""
 
@@ -271,6 +273,13 @@ def charmc_words(words: list[str], mode: str) -> list[str]:
     return flags + ["--link-arg=" + w for w in words]
 
 
+def darwin_static_runtime_words(libdir: str) -> list[str]:
+    """The macOS static entry's C++ runtime, by path: `-lc++` would take the SDK's libc++.1.dylib, and charmc may
+    link only libSystem (tools/check_static.py)."""
+    names = tools_import("llvm_static_build").DARWIN_RUNTIME_LIBS
+    return ["-nostdlib++"] + [os.path.join(libdir, n) for n in names]
+
+
 def darwin_clang_words(config: str) -> list[str]:
     """macOS: the `libclang*.a` archives charmc's bindgen links (Homebrew's LLVM ships none, and ld64 has no
     archive groups, so they are plain words)."""
@@ -281,7 +290,8 @@ def darwin_clang_words(config: str) -> list[str]:
             f"{libdir} has no {CLANG_ARCHIVES}: charmc's bindgen links libclang statically and Homebrew's LLVM has "
             "none.  Build it from the pinned LLVM sources: `cmake -S llvm -B build -DLLVM_ENABLE_PROJECTS=clang "
             "-DLIBCLANG_BUILD_STATIC=ON -DCMAKE_INSTALL_PREFIX=<prefix> && ninja -C build install-libclang`, then "
-            "point CHARMI_LLVM_CONFIG at <prefix>/bin/llvm-config (tools/llvm_static_build.py is Linux only)")
+            "point CHARMI_LLVM_CONFIG at <prefix>/bin/llvm-config, or run `make vendored` "
+            "(tools/llvm_static_build.py's entry)")
     return archives
 
 
@@ -295,6 +305,8 @@ def darwin_link_words(config: str, mode: str) -> list[str]:
     words += run_config(config, ["--ldflags"]).split()
     words += darwin_clang_words(config)
     words += run_config(config, shared + ["--libs"] + COMPONENTS + CLANG_COMPONENTS).split()
+    if is_static_entry(config):  # tools/llvm_static_build.py's: no zlib, zstd or libxml2; its own static libc++
+        return words + darwin_static_runtime_words(run_config(config, ["--libdir"]))
     if mode == "dynamic":
         words.append("-Wl,-rpath," + run_config(config, ["--libdir"]))
     # Homebrew's lib directory (libzstd): Apple silicon, then Intel

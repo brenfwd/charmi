@@ -140,6 +140,17 @@ def charmc_llvm_steps(target: str, arch: str) -> list[Step]:
                  lambda: built_against_libc(llvm_static_build.entry_path, arch, root))]
 
 
+def darwin_llvm_step(target: str, arch: str) -> Step:
+    """macOS: charmc's LLVM, clang and lld with their own static libc++ over libSystem (tools/llvm_static_build.py)."""
+    root = llvm_static_build.cache_root()
+
+    def entry(_arch: str, cache: str, _libc_dir: str) -> str:
+        return llvm_static_build.entry_path(arch, cache, "")
+    lto_args = ["--lto"] if llvm_static_build.lto_wanted() else []
+    return Step(target, "llvm+clang+lld " + arch, "llvm_static_build.py", ["--arch", arch] + lto_args,
+                lambda: built_against_libc(entry, HOST, root))
+
+
 def sqlite_step(target: str, arch: str) -> Step:
     root = sqlite_build.cache_root()
     return Step(target, "sqlite " + arch, "sqlite_build.py", ["--host"] if arch == HOST else ["--arch", arch],
@@ -180,7 +191,7 @@ def steps_for(target: str, host: str) -> list[Step]:
         if target == host:  # charmc's own LLVM: its tablegens run on the build host
             out += charmc_llvm_steps(target, arch)
     elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
-        out += [awslc_step(target, HOST), sqlite_step(target, HOST)]
+        out += [awslc_step(target, HOST), sqlite_step(target, HOST), darwin_llvm_step(target, arch)]
     if target == host:
         out.append(seed_step(target))
     return out

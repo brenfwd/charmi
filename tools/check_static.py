@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 
-LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
+LIBSYSTEM = "/usr/lib/libSystem"  # libSystem.B.dylib (and any other libSystem* stub)
 ELF_MAGIC = b"\x7fELF"
 NEEDED = re.compile(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]")
 INTERP = re.compile(r"\[Requesting program interpreter: ([^\]]+)\]")
@@ -29,7 +29,7 @@ def elf_problems(readelf_out: str) -> list[str]:
 def macho_problems(otool_out: str) -> list[str]:
     """The dylibs other than libSystem in ``otool -L`` output (its first line names the file)."""
     libs = [line.strip().split(" (")[0] for line in otool_out.splitlines()[1:] if line.strip()]
-    return [f"links {lib}" for lib in libs if lib != LIBSYSTEM]
+    return [f"links {lib}" for lib in libs if not lib.startswith(LIBSYSTEM)]
 
 
 def problems(path: str) -> list[str]:
