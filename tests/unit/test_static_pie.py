@@ -65,7 +65,8 @@ class PieLinkTests(unittest.TestCase):
         self.image = os.path.join(self.d, "image")
         with open(self.image, "wb") as f:
             f.write(fake_elf())
-        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "FAKE_CC_COPY": self.image}
+        # the `$CC` link's command (charmc links in process unless `CHARMI_LINKER=cc`)
+        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "FAKE_CC_COPY": self.image, "CHARMI_LINKER": "cc"}
         self.libc = make_fake_libc(os.path.join(self.d, "libc"), "x86_64")
         self.src = write(os.path.join(self.d, "p.charmi"), USES_STD)
 
@@ -127,7 +128,7 @@ class PieLinkTests(unittest.TestCase):
         r = charmi0(["build", self.src, "--target", "aarch64-unknown-linux-llvm", "--llvm-libc", libc,
                      "-o", os.path.join(self.d, "out")],
                     env_extra={"CC": zig + " cc -target aarch64-linux-none", "FAKE_CC_LOG": self.log,
-                               "FAKE_CC_COPY": self.image})
+                               "FAKE_CC_COPY": self.image, "CHARMI_LINKER": "cc"})
         self.assertEqual(r.returncode, 0, r.stderr)
         # `zig cc` refuses `-z pack-relative-relocs`, so the link is `zig ld.lld` (D-3315)
         args = self.command()
@@ -398,7 +399,7 @@ class RealPieTests(unittest.TestCase):
             r = charmi0(["build", src, "--static", "--link-arg", nopic, "-o", os.path.join(tmp, "y")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[D002]: linking failed", r.stderr)
-            self.assertIn("recompile with -fPIE", r.stderr)
+            self.assertIn("recompile with -fPI", r.stderr)  # lld 24 (in process) says -fPIC, the host lld -fPIE
             self.assertIn("this input is not position-independent", r.stderr)
             r = charmi0(["build", src, "--static", "--no-pie", "--link-arg", nopic, "-o", os.path.join(tmp, "z")])
             self.assertEqual(r.returncode, 0, r.stderr)
