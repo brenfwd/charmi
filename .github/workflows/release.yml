@@ -1,0 +1,210 @@
+# Release builds of charmc/charmi for every target charmc supports (tools/targets.py SUPPORTED, tools/vendored.py
+# TARGETS).  Manual trigger only.  Each job runs `make vendored` (LLVM-libc, aws-lc, SQLite; cached) and builds the
+# release compiler for its target, smoke-tests it and uploads a tar.gz with its sha256; `publish: true` also creates a
+# draft GitHub Release from them.
+#
+#   x86_64-linux   native, ubuntu-24.04        (vendored: LLVM-libc, aws-lc, SQLite; static and host entries)
+#   aarch64-linux  native, ubuntu-24.04-arm    (the same; charmc links LLVM's aarch64 libraries, so no cross build)
+#   aarch64-macos  native, macos-15            (vendored: the host entries of aws-lc and SQLite)
+#   wasm32-wasi    cross from ubuntu-24.04     (vendored: wasi-sdk, aws-lc for wasm32; charmc.wasm = the seed build,
+#                                               tools/wasm_seed.py: the front end, no LLVM backend)
+#
+# Toolchain pins: LLVM 22.1 (tools/llvm_config.py PIN; the upstream release tarball, which carries the static
+# libraries and lld), zig 0.14.1 (LLVM-libc's kernel headers and linker, tools/llvm_libc_build.py), wasi-sdk 34
+# (tools/wasi_sdk.py, installed by `make vendored`), wasmtime for the seed (stage 0) and the wasm smoke test.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (default: the commit the run was started on)"
+        required: false
+        default: ""
+      targets:
+        description: "Targets to build, space- or comma-separated (default: all): x86_64-linux aarch64-linux aarch64-macos wasm32-wasi"
+        required: false
+        default: ""
+      publish:
+        description: "Create a draft GitHub Release from the artifacts"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: "22.1.0"
+  ZIG_VERSION: "0.14.1"
+  WASMTIME_VERSION: "v50.0.1"
+  CHARMI_CI_JOBS: "4"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: plan
+        env:
+          WANTED: ${{ inputs.targets }}
+        shell: python3 {0}
+        run: |
+          import json, os
+          # Every target charmc supports and the runner that builds it (kept equal to tools/vendored.py TARGETS by
+          # tests/unit/test_vendored.py).
+          ALL = {
+              # `vendored`: the `make vendored TARGETS=` of the job (`host`: the runner's own target).
+              "x86_64-linux":  {"runner": "ubuntu-24.04",     "llvm": "Linux-X64",   "kind": "native", "vendored": "host"},
+              "aarch64-linux": {"runner": "ubuntu-24.04-arm", "llvm": "Linux-ARM64", "kind": "native", "vendored": "host"},
+              "aarch64-macos": {"runner": "macos-15",         "llvm": "macOS-ARM64", "kind": "native", "vendored": "host"},
+              "wasm32-wasi":   {"runner": "ubuntu-24.04",     "llvm": "Linux-X64",   "kind": "wasm",   "vendored": "wasm32-wasi"},
+          }
+          wanted = os.environ["WANTED"].replace(",", " ").split() or list(ALL)
+          unknown = [t for t in wanted if t not in ALL]
+          if unknown:
+              raise SystemExit(f"unknown target(s) {unknown}; known: {list(ALL)}")
+          include = [dict(target=t, **ALL[t]) for t in wanted]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": include}) + "\n")
+
+  build:
+    needs: plan
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      TARGET: ${{ matrix.target }}
+      PKG: charmi-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - uses: astral-sh/setup-uv@v6
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: ${{ env.WASMTIME_VERSION }}
+
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/llvm-22
+          key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.llvm }}
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }}
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          asset="LLVM-${LLVM_VERSION}-${{ matrix.llvm }}.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$asset"
+          mkdir -p ~/.local/opt/llvm-22
+          tar -xJf "$RUNNER_TEMP/$asset" -C ~/.local/opt/llvm-22 --strip-components=1
+
+      - name: Point the build at LLVM
+        run: |
+          echo "CHARMI_LLVM_CONFIG=$HOME/.local/opt/llvm-22/bin/llvm-config" >> "$GITHUB_ENV"
+          "$HOME/.local/opt/llvm-22/bin/llvm-config" --version
+
+      - name: Cache the vendored libraries and the bootstrap
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/charmi/deps
+            ~/.cache/charmc
+            ~/.cache/charmi-chain
+          key: vendored-${{ matrix.target }}-${{ runner.arch }}-${{ hashFiles('third_party/deps.toml', 'tools/vendored.py', 'tools/llvm_libc_build.py', 'tools/llvm-libc-patches/**', 'tools/awslc_build.py', 'tools/sqlite_build.py', 'tools/sqlite_shim.c', 'tools/wasi_sdk.py', 'bootstrap/charmc.wasm.txt') }}
+          restore-keys: |
+            vendored-${{ matrix.target }}-${{ runner.arch }}-
+
+      - name: make vendored
+        run: |
+          make vendored TARGETS="${{ matrix.vendored }}"
+          uv run --group libcbuild python tools/vendored.py --check --targets "${{ matrix.vendored }}"
+
+      - name: Build the release compiler
+        run: make compiler
+
+      - name: Build charmc.wasm (wasm32-wasi)
+        if: matrix.kind == 'wasm'
+        run: uv run python tools/wasm_seed.py
+
+      - name: Package
+        run: |
+          mkdir -p "dist/$PKG"
+          if [ "$TARGET" = wasm32-wasi ]; then
+            gunzip -c bootstrap/charmc.wasm.gz > "dist/$PKG/charmc.wasm"
+          else
+            mkdir -p "dist/$PKG/bin"
+            cp -L build/bin/charmc "dist/$PKG/bin/charmc"
+            ln -s charmc "dist/$PKG/bin/charmi"
+          fi
+          cp -R std "dist/$PKG/std"
+          cp README.md "dist/$PKG/"
+          for f in LICENSE* COPYING*; do if [ -e "$f" ]; then cp "$f" "dist/$PKG/"; fi; done
+          echo "${{ needs.plan.outputs.sha }}" > "dist/$PKG/COMMIT"
+          tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
+          cd dist && { shasum -a 256 "$PKG.tar.gz" 2>/dev/null || sha256sum "$PKG.tar.gz"; } > "$PKG.tar.gz.sha256"
+          cat "$PKG.tar.gz.sha256"
+
+      - name: Smoke test (native)
+        if: matrix.kind == 'native'
+        run: |
+          root="$RUNNER_TEMP/smoke"
+          mkdir -p "$root" && tar -xzf "dist/$PKG.tar.gz" -C "$root"
+          bin="$root/$PKG/bin"
+          "$bin/charmc" --version
+          "$bin/charmi" --version
+          cd "$root" && "$bin/charmi" new hello && cd hello && "$bin/charmi" run
+
+      - name: Smoke test (wasm32)
+        if: matrix.kind == 'wasm'
+        run: |
+          wasm="dist/$PKG/charmc.wasm"
+          head -c 8 "$wasm" | od -An -tx1 | tr -d ' \n' | grep -qx 0061736d01000000
+          wasmtime compile "$wasm" -o "$RUNNER_TEMP/charmc.cwasm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG }}
+          path: |
+            dist/${{ env.PKG }}.tar.gz
+            dist/${{ env.PKG }}.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [plan, build]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          tag="charmi-${SHA:0:12}"
+          (cd dist && cat ./*.sha256 > SHA256SUMS)
+          gh release create "$tag" dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --draft --target "$SHA" \
+            --title "Charmi ${SHA:0:12}" --notes "Release build of $SHA (manual run ${GITHUB_RUN_ID})."

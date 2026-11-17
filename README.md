@@ -89,7 +89,7 @@ More: [Charmi by Example](docs/by-example/README.md) (from hello world to fibers
 ```sh
 ./x doctor       # check LLVM 22, lld/wasmtime accelerators, optional tools, and disk space
 make             # bootstrap the compiler from the checked-in WebAssembly seed (cached)
-make install     # put `charmi` and `charmc` on your PATH (~/.local/bin)
+make install     # build the vendored libraries, put `charmi` and `charmc` on your PATH (~/.local/bin)
 make hello       # create and run a hello-world project
 ```
 
@@ -104,6 +104,7 @@ and `./x help` lists the developer workflow commands.
 | Python 3.12 + [uv](https://docs.astral.sh/uv/) | `uv sync` is run for you                                                                              |
 | LLVM 22.1 with its static libraries            | found through `CHARMI_LLVM_CONFIG`, `llvm-config-22`, `~/.local/opt/llvm-22`, or Homebrew's `llvm@22` |
 | A C compiler                                   | `$CC`, `clang` or `cc`                                                                                |
+| [zig](https://ziglang.org) 0.14 (Linux)        | LLVM-libc's kernel headers and linker (`make vendored`); cmake and ninja come from `uv`              |
 | [Bun](https://bun.sh) + `code` on PATH         | only for the VS Code extension                                                                        |
 | ~8 GB of free memory                           | each build step peaks near 3 GB                                                                       |
 
@@ -137,6 +138,16 @@ To use the slower chain route that audits the build from the original Python com
 make install-compiler        # links ~/.local/bin/charmi and charmc into this checkout
 make install PREFIX=/usr/local   # or anywhere else
 ```
+
+`make install` first runs `make vendored`: it fetches the pinned sources of `third_party/deps.toml` (sha256-checked)
+and builds the C libraries charmc links for this host: LLVM-libc (static Linux executables), aws-lc (`std.awslc`)
+and SQLite (`std.sqlite3`).  They are cached under `~/.cache/charmi/deps` and `~/.cache/charmc`, so a second run is a
+no-op; the first takes a few minutes and needs the network once.  `make vendored-all` builds them for every target
+this host can build (on Linux: x86_64-linux, aarch64-linux and wasm32-wasi; on a Mac: aarch64-macos and
+wasm32-wasi), and `make vendored TARGETS="aarch64-linux wasm32-wasi"` for the ones named.  `./x doctor` lists what
+is missing.
+
+Release builds for every target are made by the manual GitHub Actions workflow `release` (`.github/workflows/release.yml`).
 
 The links point into the checkout, so `charmi` finds `std/` next to itself. If you copy the binary somewhere
 else, set `CHARMI_STDLIB=/path/to/charmi/std`.
