@@ -108,13 +108,24 @@ got=$( (sha256sum "$seed" 2>/dev/null || shasum -a 256 "$seed") | cut -d' ' -f1)
 # -- the C facts the seed cannot ask a preprocessor for (driver.charmi given_c_facts)
 probe=$out/probe
 mkdir -p "$probe"
-errno_fn=$(printf '#include <errno.h>\ncharmi_errno errno\n' | $CC -E -P - 2>/dev/null \
+# On Linux charmc is fully static: the facts are LLVM-libc's, so the probes see its headers only and link over it.
+probe_cc=$CC
+probe_libs=""
+static_libc=""
+if [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1 \
+        && probe_head=$(python3 -I tools/llvm_config.py --probe-cflags 2> /dev/null) \
+        && probe_libs=$(python3 -I tools/llvm_config.py --probe-libs 2> /dev/null); then
+    probe_cc="${CLANG:-clang} $probe_head"
+    static_libc=1
+fi
+errno_fn=$(printf '#include <errno.h>\ncharmi_errno errno\n' | $probe_cc -E -P - 2>/dev/null \
     | sed -n 's/^charmi_errno[^A-Za-z_]*\([A-Za-z_][A-Za-z_0-9]*\).*/\1/p' | tail -1)
 [ -n "$errno_fn" ] || die "cannot find what <errno.h> makes of errno"
-# The rules of charmc's cheaders.charmi: glibc's name is the _np one; elsewhere
+# The rules of charmc's cheaders.charmi: glibc's name is the _np one; elsewhere (LLVM-libc, macOS)
 # the standard name when <spawn.h> declares it.
-spawn_h=$(printf '#define _GNU_SOURCE 1\n#include <spawn.h>\n' | $CC -E - 2>/dev/null)
-if [ "$(uname -s)" = Linux ] || ! printf '%s' "$spawn_h" | grep -q 'posix_spawn_file_actions_addchdir *('; then
+spawn_h=$(printf '#define _GNU_SOURCE 1\n#include <spawn.h>\n' | $probe_cc -E - 2>/dev/null)
+if { [ "$(uname -s)" = Linux ] && [ -z "$static_libc" ]; } \
+        || ! printf '%s' "$spawn_h" | grep -q 'posix_spawn_file_actions_addchdir *('; then
     chdir_fn=posix_spawn_file_actions_addchdir_np
 else
     chdir_fn=posix_spawn_file_actions_addchdir
@@ -138,10 +149,11 @@ int main(void) {
     return 0;
 }
 EOF
-$CC -o "$probe/layout" "$probe/layout.c" || die "cannot compile the struct stat probe"
+# shellcheck disable=SC2086
+$probe_cc -o "$probe/layout" "$probe/layout.c" $probe_libs || die "cannot compile the struct stat probe"
 layout=$("$probe/layout") || die "the struct stat probe failed"
 free_sized=0
-printf '#define _GNU_SOURCE 1\n#include <stdlib.h>\n' | $CC -E - 2>/dev/null | grep -q 'free_sized *(' && free_sized=1
+printf '#define _GNU_SOURCE 1\n#include <stdlib.h>\n' | $probe_cc -E - 2>/dev/null | grep -q 'free_sized *(' && free_sized=1
 facts="errno=$errno_fn spawn_chdir=$chdir_fn layout=$layout free_sized=$free_sized"
 say "C facts: $facts"
 
@@ -176,13 +188,17 @@ if [ -z "$from_tree" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/n
 fi
 
 # -- the LLVM of stage 1 -----------------------------------------------------------
+# On Linux, tools/llvm_static_build.py's entry (LLVM main over LLVM-libc): charmc is fully static.
+if [ -z "${LLVM_CONFIG:-}" ] && [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1; then
+    LLVM_CONFIG=$(python3 -I tools/llvm_config.py --config 2> /dev/null) || LLVM_CONFIG=""
+fi
 if [ -z "${LLVM_CONFIG:-}" ]; then
     for c in llvm-config-22 llvm-config "$HOME/.local/opt/llvm-22/bin/llvm-config" \
              /opt/homebrew/opt/llvm@22/bin/llvm-config /usr/local/opt/llvm@22/bin/llvm-config; do
         if command -v "$c" > /dev/null 2>&1 && "$c" --version | grep -q '^22\.'; then LLVM_CONFIG=$c; break; fi
     done
 fi
-[ -n "${LLVM_CONFIG:-}" ] || die "no llvm-config of LLVM 22 (set LLVM_CONFIG)"
+[ -n "${LLVM_CONFIG:-}" ] || die "no llvm-config (run \`make vendored\`, or set LLVM_CONFIG)"
 if [ "$(uname -s)" = Darwin ] && [ -z "${SDKROOT:-}" ] && command -v xcrun > /dev/null 2>&1; then
     sdk=$(xcrun --show-sdk-path 2> /dev/null || true)
     [ -n "$sdk" ] && SDKROOT=$sdk && export SDKROOT
@@ -197,20 +213,22 @@ components="core irreader target passes analysis bitwriter support x86codegen x8
 if [ -n "${CHARMI_LLVM_LINK_ARGS:-}" ]; then
     llvm_link=$CHARMI_LLVM_LINK_ARGS
 elif command -v python3 > /dev/null 2>&1; then
-    # charmc's own words (the `--link-arg=` prefix taken off for clang): the host's C library, also for the
-    # later stages (CHARMI_HOST_GLIBC_LINK below) until charmc's LLVM is built against LLVM-libc (slice 3).
-    llvm_link=$(CHARMI_LLVM_CONFIG=$LLVM_CONFIG python3 -I tools/llvm_config.py --link glibc | sed 's/--link-arg=//g') \
+    # charmc's own words (the `--link-arg=` prefix taken off for clang): stage 1 is a clang driver link of a fully
+    # static program (`--link cc`: LLVM-libc's start files and archives too); the later stages take `--link static`.
+    llvm_link=$(CHARMI_LLVM_CONFIG=$LLVM_CONFIG python3 -I tools/llvm_config.py --link cc | sed 's/--link-arg=//g') \
+        || die "tools/llvm_config.py failed"
+    later_link=$(CHARMI_LLVM_CONFIG=$LLVM_CONFIG python3 -I tools/llvm_config.py --link static) \
         || die "tools/llvm_config.py failed"
 else
     # shellcheck disable=SC2086
     llvm_link="$($LLVM_CONFIG --ldflags) $($LLVM_CONFIG --link-static --libs $components) $($LLVM_CONFIG --link-static --system-libs) -lstdc++"
 fi
-link_os=""
+link_os="-pthread -lm"  # the host's C library: only where Linux's LLVM-libc archives (in $llvm_link) are not used
 [ "$(uname -s)" = Linux ] && link_os="-Wl,-z,now -Wl,--build-id=none"
 
 # -- the stage-1 cache: a function of the seed, the host and LLVM -----------------
 # KEYVER names the recipe below (bump it when stage 0's or stage 1's commands change).
-KEYVER=1
+KEYVER=2
 sha() { (sha256sum 2> /dev/null || shasum -a 256) | cut -d' ' -f1; }
 cache=""
 if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ "$stop" != 0 ]; then
@@ -262,7 +280,7 @@ t0=$(now)
 $CLANG -c -O1 -Wno-override-module -Wno-frame-larger-than -o "$out/stage1/charmc.o" "$out/stage0/charmc.ll" \
     || die "clang cannot compile the seed's IR"
 # shellcheck disable=SC2086
-$CLANG -o "$out/stage1/charmc" "$out/stage1/charmc.o" -pthread $link_os $llvm_link -lm \
+$CLANG -o "$out/stage1/charmc" "$out/stage1/charmc.o" $link_os $llvm_link \
     || die "the link of stage 1 failed"
 say "stage 1 (clang): $(( $(now) - t0 )) s"
 if [ -n "$cache" ]; then
@@ -276,8 +294,10 @@ if [ "$stop" = 1 ]; then
     exit 0
 fi
 
-link_args=""
-for w in $llvm_link; do link_args="$link_args --link-arg=$w"; done
+link_args=${later_link:-}
+if [ -z "$link_args" ]; then
+    for w in $llvm_link; do link_args="$link_args --link-arg=$w"; done
+fi
 prev=$out/stage1/charmc
 
 # -- head, stages 2 and 3: stage 1 builds HEAD, which builds itself twice ---------
@@ -299,7 +319,7 @@ for n in $stages; do
     # shellcheck disable=SC2086
     # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.  `--stop-after
     # head` (the tests' charmc) uses it.
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC CHARMI_HOST_GLIBC_LINK=1 $nocache $split \
+    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC $nocache $split \
         "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
         || die "$n failed"
     case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac

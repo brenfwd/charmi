@@ -31,11 +31,8 @@ if [ ! -x "$prev" ]; then
 fi
 
 mkdir -p "$W/build/dev"
-# glibc: charmc's own link is dynamic against the host's glibc until its LLVM is built against LLVM-libc
-# (dlopen plan, slice 3; CHARMI_HOST_GLIBC_LINK).  CHARMI_DEV_LINK=static tries the static LLVM-libc link.
-link_mode=${CHARMI_DEV_LINK:-glibc}
-[ "$link_mode" = glibc ] && export CHARMI_HOST_GLIBC_LINK=1
-link=$(cd "$W" && python3 -I tools/llvm_config.py --link "$link_mode") || exit 2
+# charmc is fully static: tools/llvm_static_build.py's LLVM over LLVM-libc.
+link=$(cd "$W" && python3 -I tools/llvm_config.py --link static) || exit 2
 cp -f "$prev" "$W/build/dev/charmc.prev"
 
 charmi_scope

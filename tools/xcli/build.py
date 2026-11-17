@@ -225,10 +225,8 @@ def std_module_files(argv: list[str]) -> list[str]:
 
 def llvm_link_words() -> list[str]:
     """The `--link-arg=` words charmc's own tests link LLVM with (std.llvm; tools/ci_charmc.sh passes the same):
-    dynamic against the host's glibc (CHARMI_HOST_GLIBC_LINK, set here) until charmc's LLVM is built against
-    LLVM-libc (dlopen plan, slice 3)."""
-    os.environ["CHARMI_HOST_GLIBC_LINK"] = "1"
-    out = subprocess.run(["uv", "run", "python", os.path.join(ROOT, "tools", "llvm_config.py"), "--link", "glibc"],
+    tools/llvm_static_build.py's static entry over LLVM-libc."""
+    out = subprocess.run(["uv", "run", "python", os.path.join(ROOT, "tools", "llvm_config.py"), "--link", "static"],
                          capture_output=True, text=True, check=True, cwd=ROOT)
     return out.stdout.split()
 

@@ -34,6 +34,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = os.path.join(ROOT, "third_party", "deps.toml")
 CACHE_ENV = "CHARMI_DEPS_CACHE"
 KEYS = ("version", "url", "sha256")
+GIT_KEYS = ("version", "commit", "date", "repo")  # a `fetch = "git"` table: the builders fetch it themselves
+
+
+def is_git(d: dict[str, str]) -> bool:
+    return d.get("fetch") == "git"
 
 
 def die(text: str) -> None:
@@ -44,10 +49,13 @@ def manifest(path: str = MANIFEST) -> dict[str, dict[str, str]]:
     with open(path, "rb") as f:
         deps = tomllib.load(f)
     for name, d in deps.items():
-        for k in KEYS:
+        for k in GIT_KEYS if is_git(d) else KEYS:
             if not isinstance(d.get(k), str) or d[k] == "":
                 die(f"{path}: [{name}] needs `{k}`")
-        if len(d["sha256"]) != 64:
+        if is_git(d):
+            if len(d["commit"]) != 40:
+                die(f"{path}: [{name}] commit is not 40 hex digits")
+        elif len(d["sha256"]) != 64:
             die(f"{path}: [{name}] sha256 is not 64 hex digits")
     return deps
 
@@ -133,6 +141,8 @@ def fetch(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
     if name not in deps:
         die(f"no dependency `{name}` in {MANIFEST} (have: {', '.join(deps)})")
     d = deps[name]
+    if is_git(d):
+        die(f"`{name}` is a git pin ({d['commit'][:12]}): its builders fetch it")
     entry = entry_dir(name, d, cache)
     tree, marker = os.path.join(entry, "tree"), os.path.join(entry, "COMPLETE")
     if not os.path.isfile(marker):
@@ -194,7 +204,8 @@ def main(argv: list[str]) -> int:
     deps = manifest()
     if argv[0] == "list":
         for name, d in deps.items():
-            sys.stdout.write(f"{name} {d['version']} {d['sha256'][:12]} {d.get('build', '')}\n")
+            pin = d["commit"] if is_git(d) else d["sha256"]
+            sys.stdout.write(f"{name} {d['version']} {pin[:12]} {d.get('build', 'git') if is_git(d) else d.get('build', '')}\n")
         return 0
     names, dest, cache, i = [], "", "", 1
     while i < len(argv):
@@ -212,7 +223,7 @@ def main(argv: list[str]) -> int:
         i += 1
     if dest and len(names) != 1:
         die("--link needs exactly one NAME")
-    for name in names or list(deps):
+    for name in names or [n for n, d in deps.items() if not is_git(d)]:
         root = fetch(name, deps, cache)
         if dest:
             link(root, dest)
