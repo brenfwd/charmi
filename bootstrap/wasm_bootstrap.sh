@@ -123,11 +123,14 @@ fi
 # gets it as $CHARMI_LLVM_LIBC in a preopened directory (WASI sees no other path, and cannot build one).
 stage0_libc=""
 vendored_link=""
+vendored_dirs=""
 if [ -n "$static_libc" ]; then
     libc_dir=$(python3 -I tools/llvm_config.py --libc-dir) || die "no LLVM-libc for stage 0 (make vendored)"
     stage0_libc="--dir $libc_dir --env CHARMI_LLVM_LIBC=$libc_dir"
     # charmc's std.crypto is aws-lc: charmc's driver adds its archives to a link, stage 1's clang link names them.
     vendored_link=$(python3 -I tools/llvm_config.py --vendored-libs) || die "no aws-lc for stage 1 (make vendored)"
+    # A vendored dependency newer than the seed (BLAKE2): stage 1 passes HEAD's `@link("blake2")` as a bare `-l`.
+    vendored_dirs=$(python3 -I tools/llvm_config.py --vendored-dirs) || die "tools/llvm_config.py --vendored-dirs failed"
 fi
 errno_fn=$(printf '#include <errno.h>\ncharmi_errno errno\n' | $probe_cc -E -P - 2>/dev/null \
     | sed -n 's/^charmi_errno[^A-Za-z_]*\([A-Za-z_][A-Za-z_0-9]*\).*/\1/p' | tail -1)
@@ -309,6 +312,7 @@ link_args=${later_link:-}
 if [ -z "$link_args" ]; then
     for w in $llvm_link; do link_args="$link_args --link-arg=$w"; done
 fi
+for w in $vendored_dirs; do link_args="$link_args --link-arg=$w"; done
 prev=$out/stage1/charmc
 
 # -- head, stages 2 and 3: stage 1 builds HEAD, which builds itself twice ---------

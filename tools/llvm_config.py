@@ -14,8 +14,9 @@
                                          LLVM-libc (target, headers, start files): wasm_bootstrap.sh's C probes
     tools/llvm_config.py --probe-libs    Linux: its words after the sources (libc++, LLVM-libc, builtins, crtn.o)
     tools/llvm_config.py --libc-dir      Linux: the LLVM-libc directory charmc picks (wasm_bootstrap.sh's stage 0)
-    tools/llvm_config.py --libc-dir      Linux: the LLVM-libc directory charmc picks (wasm_bootstrap.sh's stage 0)
     tools/llvm_config.py --vendored-libs Linux: the aws-lc archives charmc's own code links (stage 1's link)
+    tools/llvm_config.py --vendored-dirs Linux: `-L` words for the other vendored entries (BLAKE2, SQLite), so a
+                                         charmc that predates one (the seed's stage 1) finds its `@link` archive
     tools/llvm_config.py --include       the include directory (for bindgen)
     tools/llvm_config.py --version       the version
     tools/llvm_config.py --config        the llvm-config path
@@ -310,6 +311,23 @@ def vendored_archives() -> list[str]:
     return [os.path.join(awslc, "lib", "libssl.a"), os.path.join(awslc, "lib", "libcrypto.a")]
 
 
+def vendored_dirs() -> list[str]:
+    """`-L` words for each vendored entry but aws-lc built against the LLVM-libc charmc picks: a charmc whose
+    ``staticlink.VENDORED`` predates an entry (the seed's stage 1) passes its `@link` as a bare `-l`, which these
+    resolve.  An entry not built is left out (a program that links it fails at `-l`)."""
+    staticlink = tools_import("staticlink")
+    arch = host_arch()
+    libc_dir, why = staticlink.find_libc(arch, None)
+    if libc_dir == "":
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+    words: list[str] = []
+    for v in staticlink.VENDORED[1:]:
+        entry = staticlink.find_vendored(v, arch, libc_dir)
+        if entry != "":
+            words.append("-L" + os.path.join(entry, "lib"))
+    return words
+
+
 def probe_words(head: bool) -> list[str]:
     """A clang driver compile and link of a fully static C program over LLVM-libc, as the static entry's own
     programs are built: before the sources (``head``: target, LLVM-libc's headers only, ``-static`` start files) or
@@ -390,7 +408,7 @@ def main(argv: list[str]) -> int:
     while i < len(argv):
         a = argv[i]
         if a in ("--check", "--include", "--version", "--config", "--probe-cflags", "--probe-libs", "--libc-dir",
-                 "--vendored-libs"):
+                 "--vendored-libs", "--vendored-dirs"):
             mode = a
         elif a == "--link":
             if i + 1 >= len(argv) or argv[i + 1] not in LINK_MODES:
@@ -409,9 +427,9 @@ def main(argv: list[str]) -> int:
     if link not in LINK_MODES:
         print("llvm_config.py: CHARMI_LLVM_LINK must be `static`, `cc` or `dynamic`", file=sys.stderr)
         return 2
-    if mode == "--vendored-libs":
+    if mode in ("--vendored-libs", "--vendored-dirs"):
         try:
-            print(" ".join(vendored_archives()))
+            print(" ".join(vendored_archives() if mode == "--vendored-libs" else vendored_dirs()))
             return 0
         except RuntimeError as exc:
             print(f"llvm_config.py: {exc}", file=sys.stderr)

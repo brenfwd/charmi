@@ -50,7 +50,7 @@ class Vendored(NamedTuple):
     prefix: str
 
 
-VENDORED = (Vendored("crypto", "awslc-"), Vendored("sqlite3", "sqlite-"))
+VENDORED = (Vendored("crypto", "awslc-"), Vendored("sqlite3", "sqlite-"), Vendored("blake2", "blake2-"))
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a
