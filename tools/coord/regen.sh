@@ -40,6 +40,13 @@ step_done() {
 
 if [ "$C" != "--spec-only" ]; then
     if [ ! -x "$C" ]; then
+        # The host's vendored entries first (LLVM-libc, aws-lc, libc++, charmc's static LLVM): a recipe change leaves
+        # none for llvm_config.py, and stage 0 fails "not tools/llvm_static_build.py's entry" (train 2026-11-17).
+        # Idempotent and locked (tools/cache_entry.py); the same command as ci.sh and `make vendored`.
+        # shellcheck disable=SC2086
+        $SCOPE uv run --group libcbuild python tools/vendored.py --targets host > "$L/regen-vendored.log" 2>&1 \
+            || { echo "regen: vendored libraries failed ($L/regen-vendored.log)" >&2; tail -5 "$L/regen-vendored.log" >&2; exit 1; }
+        step_done vendored
         # shellcheck disable=SC2086
         "$S/charmc-slot" $SCOPE timeout 2400 uv run python tests/charmc/wasm_build.py > "$L/regen-build.log" 2>&1 \
             || { echo "regen: building charmc failed ($L/regen-build.log)" >&2; tail -5 "$L/regen-build.log" >&2; exit 1; }
