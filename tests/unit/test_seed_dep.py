@@ -1,0 +1,123 @@
+"""The wasm seed as a fetched dependency (third_party/deps.toml `seed`, tools/deps.py, docs/bootstrap.md).
+
+* ManifestTests: the `seed` entry names a release asset and a sha256; `set_entry` bumps it in place.
+* FetchTests: a single-file (`unpack = false`) dependency is fetched, sha256-checked and kept as downloaded; a
+  mismatch is fatal and leaves no complete entry; an unreachable url falls back to the `git` blob; `adopt`
+  installs a local file only when its sha256 is the pin's.
+* BootstrapTests: bootstrap/wasm_bootstrap.sh reads the seed from the deps cache ($CHARMI_DEPS_CACHE).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import deps
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SEED = "seed"
+
+
+def file_dep(path: str, sha: str) -> dict[str, str]:
+    return {"version": "1", "url": "file://" + path, "sha256": sha, "unpack": False}  # type: ignore[dict-item]
+
+
+class TmpCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="charmi-seed-dep-")
+        self.cache = os.path.join(self.tmp, "cache")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+
+class ManifestTests(unittest.TestCase):
+    def test_seed_entry_is_a_release_asset_with_a_hash(self) -> None:
+        d = deps.manifest()[SEED]
+        self.assertRegex(d["url"], r"^https://github\.com/[^/]+/[^/]+/releases/download/seed-[0-9a-f]+/charmc\.wasm\.gz$")
+        self.assertRegex(d["sha256"], r"^[0-9a-f]{64}$")
+        self.assertIs(d["unpack"], False)
+
+    def test_set_entry_changes_only_the_named_table(self) -> None:
+        text = '[a]\nurl = "x"\nsha256 = "1"\n\n[seed]\nurl = "old"  # c\nsha256 = "2"\ngit = "r:p"\n'
+        got = deps.set_entry(text, SEED, {"url": "new", "git": None, "version": "v"})
+        self.assertEqual(got, '[a]\nurl = "x"\nsha256 = "1"\n\n[seed]\nversion = "v"\nurl = "new"\nsha256 = "2"\n')
+
+
+class FetchTests(TmpCase):
+    def test_file_dependency_is_checked_and_kept_whole(self) -> None:
+        src = self.write("charmc.wasm.gz", b"seed bytes")
+        got = deps.fetch(SEED, {SEED: file_dep(src, deps.sha256_of(src))}, self.cache)
+        self.assertEqual(os.path.basename(got), "charmc.wasm.gz")
+        with open(got, "rb") as f:
+            self.assertEqual(f.read(), b"seed bytes")
+
+    def test_hash_mismatch_is_fatal(self) -> None:
+        src = self.write("charmc.wasm.gz", b"tampered")
+        d = file_dep(src, "0" * 64)
+        with self.assertRaises(SystemExit) as e:
+            deps.fetch(SEED, {SEED: d}, self.cache)
+        self.assertIn("sha256", str(e.exception))
+        self.assertFalse(os.path.exists(os.path.join(deps.entry_dir(SEED, d, self.cache), "COMPLETE")))
+
+    def test_unreachable_url_falls_back_to_git(self) -> None:
+        repo = os.path.join(self.tmp, "repo")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", repo]
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        blob = os.path.join(repo, "s.gz")
+        with open(blob, "wb") as f:
+            f.write(b"from git")
+        subprocess.run([*git, "add", "s.gz"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "s"], check=True)
+        d = file_dep(os.path.join(self.tmp, "missing.gz"), deps.sha256_of(blob))
+        d["git"] = "HEAD:s.gz"
+        saved, deps.ROOT = deps.ROOT, repo
+        self.addCleanup(setattr, deps, "ROOT", saved)
+        with open(deps.fetch(SEED, {SEED: d}, self.cache), "rb") as f:
+            self.assertEqual(f.read(), b"from git")
+
+    def test_adopt_needs_the_pinned_hash(self) -> None:
+        src = self.write("charmc.wasm.gz", b"built")
+        with self.assertRaises(SystemExit):
+            deps.adopt(SEED, file_dep("/nonexistent/charmc.wasm.gz", "1" * 64), src, self.cache)
+        d = file_dep("/nonexistent/charmc.wasm.gz", deps.sha256_of(src))
+        with open(deps.adopt(SEED, d, src, self.cache), "rb") as f:
+            self.assertEqual(f.read(), b"built")
+
+
+class BootstrapTests(TmpCase):
+    def bootstrap(self, cache: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ, CHARMI_DEPS_CACHE=cache)
+        env.pop("CHARMI_SEED_GZ", None)
+        return subprocess.run(["sh", "bootstrap/wasm_bootstrap.sh", "--print-stage1", "--out", os.path.join(self.tmp, "out")],
+                              cwd=REPO, env=env, capture_output=True, text=True, timeout=300)
+
+    def test_bootstrap_reads_the_seed_from_the_deps_cache(self) -> None:
+        d = deps.manifest()[SEED]
+        # A complete cache entry whose file is not gzip: the bootstrap must read exactly that file.
+        bad = os.path.join(deps.entry_dir(SEED, d, self.cache), "tree", "charmc.wasm.gz")
+        os.makedirs(os.path.dirname(bad))
+        with open(bad, "wb") as f:
+            f.write(b"not gzip")
+        with open(os.path.join(os.path.dirname(os.path.dirname(bad)), "COMPLETE"), "w") as f:
+            f.write("ok\n")
+        r = self.bootstrap(self.cache)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot decompress " + bad, r.stderr)
+        # The real seed in that entry: the bootstrap gets past the seed's sha256 check.
+        shutil.copyfile(deps.fetch(SEED, deps.manifest()), bad)
+        r = self.bootstrap(self.cache)
+        self.assertNotIn("sha256", r.stderr)
+        self.assertNotIn("cannot decompress", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

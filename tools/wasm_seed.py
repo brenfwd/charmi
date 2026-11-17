@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Builds the wasm seed, bootstrap/charmc.wasm.gz, and its manifest
-bootstrap/charmc.wasm.txt (docs/bootstrap.md "The wasm seed"; decisions D-1949).
+"""Builds the wasm seed, bootstrap/charmc.wasm.gz (a build output, not in git), and its manifest
+bootstrap/charmc.wasm.txt (docs/bootstrap.md "The wasm seed"; decisions D-1949).  The seed the bootstrap
+uses is a release asset, the `seed` entry of third_party/deps.toml (``fetched_seed()``; `./x seed-step`
+uploads a new one and bumps the entry).
 
     uv run python tools/wasm_seed.py           # build from this tree; write both files
     uv run python tools/wasm_seed.py --check   # build; compare with the manifest's sha256
@@ -36,6 +38,14 @@ MANIFEST = os.path.join(ROOT, "bootstrap", "charmc.wasm.txt")
 FLAGS = ["build", "src/main_wasm.charmi", "--target", "wasm32-wasi", "-O2", "--main-stack", "448M",
          "--stdlib", "../std", "--link-arg=-Wl,--unresolved-symbols=ignore-all"]
 SDK_VERSION = "34.0"
+SEED_DEP = "seed"  # its entry in third_party/deps.toml
+
+
+def fetched_seed() -> str:
+    """The pinned seed's charmc.wasm.gz in the deps cache (downloaded and sha256-checked once)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import deps
+    return deps.fetch(SEED_DEP, deps.manifest())
 
 
 def compiler(override: str = "") -> str:

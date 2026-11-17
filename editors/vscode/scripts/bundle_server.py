@@ -2,7 +2,7 @@
 """Builds the extension's bundled language server, dist/server/ (decisions D-1960, D-1961):
 
     uv run python editors/vscode/scripts/bundle_server.py              # charmc.wasm from this tree
-    uv run python editors/vscode/scripts/bundle_server.py --from-seed  # unpack bootstrap/charmc.wasm.gz instead
+    uv run python editors/vscode/scripts/bundle_server.py --from-seed  # unpack the wasm seed (deps cache) instead
 
 dist/server/charmc.wasm is charmc for wasm32-wasi, built exactly as the wasm seed is (tools/wasm_seed.py: the same
 entry point, flags and pinned WASI SDK, by this tree's charmc: tests/compiler.py or $CHARMC), so the .vsix tracks the
@@ -35,14 +35,14 @@ def changed_since(commit: str) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--from-seed", action="store_true", help="unpack bootstrap/charmc.wasm.gz instead of building")
+    ap.add_argument("--from-seed", action="store_true", help="unpack the wasm seed (./x deps fetch seed) instead of building")
     ap.add_argument("--out", default=OUT, help="output directory (default editors/vscode/dist/server)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     wasm = os.path.join(a.out, "charmc.wasm")
     if a.from_seed:
         commit = wasm_seed.manifest_commit()
-        with gzip.open(wasm_seed.SEED, "rb") as src, open(wasm + ".tmp", "wb") as dst:
+        with gzip.open(wasm_seed.fetched_seed(), "rb") as src, open(wasm + ".tmp", "wb") as dst:
             shutil.copyfileobj(src, dst)
         os.replace(wasm + ".tmp", wasm)
         if wasm_seed.sha256(wasm) != wasm_seed.manifest_sha():
