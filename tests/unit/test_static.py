@@ -450,6 +450,21 @@ pub fn main() i32 {
         self.assertIn("-Wl,--gc-sections", args)
 
     @slow
+    def test_dynamic_link_refuses_a_system_shared_library(self):
+        # Charmi links statically (docs/decisions/unassigned/dlopen.md): a dynamic build's
+        # `@link` of a library outside libc and the vendored ones is D012 before the link runs.
+        src = write(os.path.join(self.d, "z.charmi"), """@link("m")
+@link("z")
+extern "c" { fn zlibVersion() *u8 }
+pub fn main() i32 { 0 }
+""")
+        r = charmi0(["build", src, "-o", os.path.join(self.d, "dyn")], env_extra=self.env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D012]: `@link(\"z\")` would link the system's shared library `libz`", r.stderr)
+        self.assertNotIn("`@link(\"m\")`", r.stderr)
+        self.assertIn("--static", r.stderr)
+
+    @slow
     def test_dl_library_is_refused(self):
         for lib in ("dl",):
             src = write(os.path.join(self.d, lib + ".charmi"), f"""@link("{lib}")

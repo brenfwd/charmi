@@ -229,15 +229,14 @@ def extern_names(path):
 def make_stubs(tmp):
     """Per cross target, a directory holding a do-nothing libcrypto, an
     empty libssl (std.awslc's `@link("ssl")`; its functions are in libcrypto's stub),
-    libsqlite3 and libz (every function std/awslc.charmi, std/sqlite3.charmi
-    and examples/bindings/zlib.charmi declare): the cross builds link, the
+    and libsqlite3 (every function std/awslc.charmi and std/sqlite3.charmi
+    declare): the cross builds link, the
     host still runs against the real libraries.  charmc links the vendored
     aws-lc and SQLite archives only for host and static (LLVM-libc) links; a
     dynamic glibc cross link of them is lane awslc-m4a's."""
     zig = shutil.which("zig")
     libs = {"crypto": extern_names(os.path.join(ROOT, "std", "awslc.charmi")),
             "sqlite3": extern_names(os.path.join(ROOT, "std", "sqlite3.charmi")),
-            "z": extern_names(os.path.join(HERE, "bindings", "zlib.charmi")),
             "ssl": []}
     for triple, _llvm, zt in CROSS:
         d = os.path.join(tmp, triple)
