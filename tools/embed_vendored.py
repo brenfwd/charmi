@@ -37,6 +37,8 @@ CHUNK = 15 * 1024 * 1024  # under charmc's embed.EMBED_LIMIT (16 MiB a file)
 DIR_LIMIT = 64 * 1024 * 1024  # embed_dir_check.DIR_LIMIT
 COMPLETE = "COMPLETE"
 STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-vendored")
+LICENSES_DIR = os.path.join(ROOT, "charmc", "embedded-licenses")  # `charmc --licenses` (charmc/src/licenses.charmi)
+LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt")
 KEEP = ".keep"
 # The targets charmc embeds, one `@embed_dir` each (charmc/src/vendored_embed.charmi PACKS).
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
@@ -137,12 +139,29 @@ def clear() -> None:
     manifest = os.path.join(STAGE_DIR, "MANIFEST.txt")
     if os.path.exists(manifest):
         os.remove(manifest)
+    clear_licenses()
+
+
+def stage_licenses() -> None:
+    """LICENSE, NOTICE and the generated THIRD_PARTY_LICENSES.txt into charmc/embedded-licenses."""
+    import third_party_licenses
+    os.makedirs(LICENSES_DIR, exist_ok=True)
+    for f in LICENSE_FILES[:2]:
+        shutil.copyfile(os.path.join(ROOT, f), os.path.join(LICENSES_DIR, f))
+    third_party_licenses.main(["", os.path.join(LICENSES_DIR, LICENSE_FILES[2])])
+
+
+def clear_licenses() -> None:
+    for f in LICENSE_FILES:
+        if os.path.exists(os.path.join(LICENSES_DIR, f)):
+            os.remove(os.path.join(LICENSES_DIR, f))
 
 
 def stage(packs: list[str]) -> int:
     """Copies the packs into charmc/embedded-vendored and writes MANIFEST.txt, the hashes of what is embedded
     (scripts/chain_hash.py keys the release build on it)."""
     clear()
+    stage_licenses()
     lines = []
     for p in packs:
         for target in sorted(os.listdir(p)):
