@@ -71,7 +71,7 @@ compiler: deps ## Bootstrap charmc from the checked-in seed (cached; ~4 min cold
 # "x86_64-linux aarch64-linux wasm32-wasi".
 TARGETS ?= host
 
-vendored: deps ## Fetch and build LLVM-libc, aws-lc, SQLite and libc++ (TARGETS=host|all|"x86_64-linux wasm32-wasi ..."; cached)
+vendored: deps ## Fetch and build LLVM-libc, aws-lc, SQLite, libc++ and (host) charmc's static LLVM (TARGETS=host|all|"x86_64-linux wasm32-wasi ..."; cached)
 	./x run -- uv run --group libcbuild python tools/vendored.py --targets "$(TARGETS)"
 
 vendored-all: ## The vendored libraries for every target this host can build (Linux: both Linux arches + wasm32)

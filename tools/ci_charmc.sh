@@ -52,9 +52,8 @@ check)
     # beside the other stages, D-1479; tests/jobserver.py does nothing without the job server)
     # (the 900 s hang timeout scaled by CHARMI_TIMEOUT_SCALE, D-1478: beside the other stages on a busy host it
     # took 883 s, measured 2026-11-11)
-    # (dynamic against glibc until charmc's LLVM is built against LLVM-libc: CHARMI_HOST_GLIBC_LINK, slice 3)
-    step env CHARMI_HOST_GLIBC_LINK=1 python3 -I tests/jobserver.py 2 timeout "$(scaled 900)" "$charmc" test \
-        --leak-check charmc $(uv run python tools/llvm_config.py --link glibc)
+    step python3 -I tests/jobserver.py 2 timeout "$(scaled 900)" "$charmc" test \
+        --leak-check charmc $(uv run python tools/llvm_config.py --link static)
     # The corpus and the examples: in the full tier the parallel `corpus` and `examples` stages already ran them
     # with this charmc (CHARMI_CHARMC_FULL_TIER=1), so only the charmc-only tier runs them here.
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python tests/run_tests.py

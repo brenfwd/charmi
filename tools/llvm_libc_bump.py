@@ -12,8 +12,8 @@ LLVM-libc is built from LLVM's main branch, pinned to one commit
 3. rebases tools/llvm-libc-patches onto it with ``git am --3way`` (the old
    pinned commit is fetched too, so the merges have their base),
 4. and, when every patch applied, exports the series back into
-   tools/llvm-libc-patches, rewrites ``LLVM_COMMIT``, ``LLVM_COMMIT_DATE`` and
-   ``LLVM_VERSION`` in tools/llvm_libc_build.py and regenerates
+   tools/llvm-libc-patches, rewrites third_party/deps.toml's ``[llvm]`` pin (commit, date,
+   version) and regenerates
    tests/data/llvm_libc_entrypoints/ from the new commit.
 
     uv run python tools/llvm_libc_bump.py --check-malloc LIBC_DIR
@@ -45,10 +45,10 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, ROOT)
 
+import deps  # noqa: E402  (third_party/deps.toml: the [llvm] pin)
 import llvm_libc_build as b  # noqa: E402
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
-BUILD_SCRIPT = os.path.join(HERE, "llvm_libc_build.py")
 ENTRYPOINT_DATA = os.path.join(ROOT, "tests", "data", "llvm_libc_entrypoints")
 
 
@@ -98,12 +98,10 @@ def export(work: str, base: str) -> None:
     git(work, "format-patch", "-q", "--zero-commit", "--no-signature", "--no-numbered",
         base + "..HEAD", "-o", b.PATCH_DIR)
     date = git(work, "log", "-1", "--format=%cs", base).stdout.strip()
-    with open(BUILD_SCRIPT, encoding="utf-8") as f:
+    with open(deps.MANIFEST, encoding="utf-8") as f:
         text = f.read()
-    text = re.sub(r'^LLVM_COMMIT = "[0-9a-f]+"', 'LLVM_COMMIT = "' + base + '"', text, count=1, flags=re.M)
-    text = re.sub(r'^LLVM_COMMIT_DATE = "[^"]*"', 'LLVM_COMMIT_DATE = "' + date + '"', text, count=1, flags=re.M)
-    text = re.sub(r'^LLVM_VERSION = "[^"]*"', 'LLVM_VERSION = "' + version_of(work) + '"', text, count=1, flags=re.M)
-    with open(BUILD_SCRIPT, "w", encoding="utf-8") as f:
+    text = deps.set_entry(text, "llvm", {"commit": base, "date": date, "version": version_of(work)})
+    with open(deps.MANIFEST, "w", encoding="utf-8") as f:
         f.write(text)
     for arch in ("x86_64", "aarch64"):
         rel = "libc/config/linux/" + arch + "/entrypoints.txt"

@@ -1,0 +1,102 @@
+"""tools/llvm_static_build.py: LLVM, clang and lld as static archives over LLVM-libc and libc++ (charmc's own LLVM:
+charmc is fully static), and tools/llvm_config.py's use of the entry.  The recipe tests run everywhere; the entry
+tests run when `make vendored` built it."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+import cbuild  # noqa: E402
+import deps  # noqa: E402
+import llvm_config  # noqa: E402
+import llvm_libc_build  # noqa: E402
+import llvm_static_build  # noqa: E402
+
+TIMEOUT = 120
+
+
+class RecipeTests(unittest.TestCase):
+    def test_lto_is_a_separate_entry(self) -> None:
+        plain = llvm_static_build.recipe_hash("x86_64", "r", "libcxx-a", "clang 22", False)
+        lto = llvm_static_build.recipe_hash("x86_64", "r", "libcxx-a", "clang 22", True)
+        self.assertNotEqual(plain, lto)
+        self.assertIn("-lto-", llvm_static_build.entry_name("x86_64", lto, True))
+        self.assertNotIn("-lto", llvm_static_build.entry_name("x86_64", plain, False))
+
+    def test_recipe_names_its_inputs(self) -> None:
+        text = llvm_static_build.recipe_text("x86_64", "libc-recipe", "/c/libcxx-x", "clang 22", False)
+        for want in ("libc libc-recipe", "libcxx libcxx-x", llvm_libc_build.LLVM_COMMIT, cbuild.TRIPLE["x86_64"]):
+            self.assertIn(want, text)
+
+    def test_static_no_pic_libcxx(self) -> None:
+        opts = dict(llvm_static_build.OPTIONS)
+        self.assertEqual(opts["LLVM_ENABLE_PIC"], "OFF")
+        self.assertEqual(opts["LLVM_ENABLE_LIBCXX"], "ON")
+        self.assertEqual(opts["LLVM_ENABLE_PROJECTS"], "clang;lld")
+        for target in ("X86", "AArch64", "WebAssembly"):
+            self.assertIn(target, opts["LLVM_TARGETS_TO_BUILD"])
+
+    def test_the_commit_is_pinned_in_deps_toml(self) -> None:
+        pin = deps.manifest()["llvm"]
+        self.assertTrue(deps.is_git(pin))
+        self.assertEqual(llvm_libc_build.LLVM_COMMIT, pin["commit"])
+        self.assertNotIn("llvm", [n for n, d in deps.manifest().items() if not deps.is_git(d)])
+
+    def test_the_lto_entry_is_chosen_by_the_environment(self) -> None:
+        with unittest.mock.patch.dict(os.environ, {"CHARMI_LLVM_LTO": "1"}):
+            self.assertTrue(llvm_static_build.lto_wanted())
+        with unittest.mock.patch.dict(os.environ, {"CHARMI_LLVM_LTO": ""}):
+            self.assertFalse(llvm_static_build.lto_wanted())
+
+    def test_runtime_libs_end_with_crtn(self) -> None:
+        words = llvm_static_build.runtime_libs("x86_64", "/libc", "/cxx").split()
+        self.assertEqual(words[-1], "/libc/lib/crtn.o")
+        self.assertIn("/cxx/lib/libc++.a", words)
+        self.assertIn("/libc/lib/libc.a", words)
+
+    def test_check_entry_names_what_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIn("libLLVMCore.a", llvm_static_build.check_entry(d))
+            for rel in llvm_static_build.REQUIRED:
+                os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+                open(os.path.join(d, rel), "w").close()
+            self.assertEqual(llvm_static_build.check_entry(d), "")
+
+    def test_linux_has_no_dynamic_link(self) -> None:
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux only")
+        with self.assertRaises(RuntimeError):
+            llvm_config.link_words("/nonexistent/bin/llvm-config", "dynamic")
+
+
+def host_entry() -> str:
+    if not sys.platform.startswith("linux"):
+        return ""
+    return llvm_config.static_entry()
+
+
+@unittest.skipUnless(host_entry(), "no tools/llvm_static_build.py entry (make vendored)")
+class EntryTests(unittest.TestCase):
+    def test_llvm_config_is_a_static_program_that_runs(self) -> None:
+        config = os.path.join(host_entry(), "bin", "llvm-config")
+        static = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "check_static.py"), config],
+                                capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(static.returncode, 0, static.stdout + static.stderr)
+        out = subprocess.run([config, "--version"], capture_output=True, text=True, timeout=TIMEOUT, check=True)
+        self.assertTrue(out.stdout.startswith(llvm_libc_build.LLVM_VERSION.split("git")[0]))
+
+    def test_link_words_name_libcxx_not_libstdcxx(self) -> None:
+        words = llvm_config.link_words(llvm_config.find_config() or "", "static")
+        self.assertTrue(any(w.endswith("libc++.a") for w in words))
+        self.assertFalse(any("libstdc++" in w or w in ("-lstdc++", "-lc", "-lm") for w in words))
+        self.assertTrue(llvm_config.is_static_entry(llvm_config.find_config() or ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

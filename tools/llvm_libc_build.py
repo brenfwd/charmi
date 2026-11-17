@@ -59,6 +59,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
+import deps  # noqa: E402  (third_party/deps.toml)
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 # The pinned llvm-project commit: LLVM-libc is built from LLVM's main branch
@@ -66,11 +67,13 @@ import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 # source is fetched with git by this commit id (a blobless, sparse, depth-1
 # fetch of the directories below), and the checkout is verified against it.
 # `tools/llvm_libc_bump.py` moves the pin.
-LLVM_COMMIT = "c42928e0fdd9b36631a40bdd85132056a5955feb"
-LLVM_COMMIT_DATE = "2026-11-06"
-LLVM_VERSION = "24.0.0git"  # LLVM_VERSION_* of the commit's cmake/Modules/LLVMVersion.cmake
+# The pin is third_party/deps.toml's [llvm] table.
+LLVM_PIN = deps.manifest()["llvm"]
+LLVM_COMMIT = LLVM_PIN["commit"]
+LLVM_COMMIT_DATE = LLVM_PIN["date"]
+LLVM_VERSION = LLVM_PIN["version"]  # LLVM_VERSION_* of the commit's cmake/Modules/LLVMVersion.cmake
 LLVM_LABEL = LLVM_VERSION + "-" + LLVM_COMMIT[:12]
-LLVM_REPO = "https://github.com/llvm/llvm-project.git"
+LLVM_REPO = LLVM_PIN["repo"]
 SRC_PREFIX = "llvm-project/"
 # The parts of the source tree the runtimes build reads.
 SRC_DIRS = ("libc", "compiler-rt", "runtimes", "cmake", "third-party", "llvm/cmake", "llvm/utils", "llvm/include",

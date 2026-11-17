@@ -3,7 +3,7 @@
 static charmc (LLVM, clang and lld are C++; decision dlopen, step 3) and of any C++ a static program links.
 
     uv run python tools/libcxx_build.py [--arch x86_64|aarch64|all] [--jobs N] [--cache DIR] [--libc DIR]
-                                        [--lto] [--keep-build]
+                                        [--lto] [--profile llvm] [--keep-build]
 
 The sources are the runtimes of the pinned llvm-project commit of tools/llvm_libc_build.py (``LLVM_COMMIT``;
 a sparse fetch of ``RUNTIME_SRC_DIRS`` into the LLVM-libc cache's ``src/runtimes-<commit>``), built by the
@@ -80,6 +80,18 @@ OPTIONS = (
     ("LIBUNWIND_INCLUDE_TESTS", "OFF"),
     ("LLVM_INCLUDE_TESTS", "OFF"),
 )
+# Option overrides by profile (a recipe input): "llvm" is the C++ runtime LLVM, clang and lld are built against
+# (tools/llvm_static_build.py): they use <sstream> and <locale>, as upstream's libcxx/cmake/caches/Generic-llvm-libc.cmake
+# leaves them.  Wide characters stay off: LLVM-libc has no swprintf, and LLVM uses wide strings only on Windows.
+PROFILES: dict[str, dict[str, str]] = {
+    "": {},
+    "llvm": {"LIBCXX_ENABLE_LOCALIZATION": "ON", "LIBCXX_ENABLE_UNICODE": "ON"},
+}
+
+
+def options(profile: str) -> list[tuple[str, str]]:
+    over = PROFILES[profile]
+    return [(k, over.get(k, v)) for k, v in OPTIONS]
 
 
 def log(text: str) -> None:
@@ -94,31 +106,33 @@ def cache_root(override: str = "") -> str:
     return override or staticlink.cache_root()
 
 
-def recipe_text(arch: str, libc_recipe: str, clang_version: str, lto: bool) -> str:
+def recipe_text(arch: str, libc_recipe: str, clang_version: str, lto: bool, profile: str = "") -> str:
     text = llvm_libc_build.LLVM_COMMIT + "\n" + arch + " " + ob.TRIPLE[arch] + "\n"
-    text += "\n".join(k + "=" + v for k, v in OPTIONS) + "\n"
+    text += "\n".join(k + "=" + v for k, v in options(profile)) + "\n"
     text += clang_version + "\nlibc " + libc_recipe + "\n" + (LTO_FLAG + "\n" if lto else "")
     return text
 
 
-def recipe_hash(arch: str, libc_recipe: str, clang_version: str, lto: bool) -> str:
-    return hashlib.sha256(recipe_text(arch, libc_recipe, clang_version, lto).encode("utf-8")).hexdigest()[:12]
+def recipe_hash(arch: str, libc_recipe: str, clang_version: str, lto: bool, profile: str = "") -> str:
+    text = recipe_text(arch, libc_recipe, clang_version, lto, profile)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
-def entry_name(arch: str, rhash: str, lto: bool = False) -> str:
-    return PREFIX + llvm_libc_build.LLVM_COMMIT[:12] + "-" + arch + ("-lto" if lto else "") + "-" + rhash
+def entry_name(arch: str, rhash: str, lto: bool = False, profile: str = "") -> str:
+    return (PREFIX + llvm_libc_build.LLVM_COMMIT[:12] + "-" + arch + ("-" + profile if profile else "")
+            + ("-lto" if lto else "") + "-" + rhash)
 
 
-def recipe_of(arch: str, libc_dir: str, lto: bool) -> tuple[str, str, str]:
+def recipe_of(arch: str, libc_dir: str, lto: bool, profile: str = "") -> tuple[str, str, str]:
     """(the clang, the libc recipe, the recipe hash) of ``arch``'s entry."""
     clang = ob.find_clang()
     lrecipe = ob.libc_recipe(libc_dir)
-    return clang, lrecipe, recipe_hash(arch, lrecipe, ob.clang_version_line(clang), lto)
+    return clang, lrecipe, recipe_hash(arch, lrecipe, ob.clang_version_line(clang), lto, profile)
 
 
-def entry_path(arch: str, cache: str, libc_dir: str, lto: bool = False) -> str:
+def entry_path(arch: str, cache: str, libc_dir: str, lto: bool = False, profile: str = "") -> str:
     """The entry ``build`` makes or reuses for ``arch`` (tools/vendored.py checks it without building)."""
-    return os.path.join(cache, entry_name(arch, recipe_of(arch, libc_dir, lto)[2], lto))
+    return os.path.join(cache, entry_name(arch, recipe_of(arch, libc_dir, lto, profile)[2], lto, profile))
 
 
 def check_entry(path: str) -> str:
@@ -140,7 +154,8 @@ def compile_flags(arch: str, libc_dir: str, resource_dir: str, lto: bool) -> str
             + " -isystem" + os.path.join(libc_dir, "include") + (" " + LTO_FLAG if lto else ""))
 
 
-def cmake_args(arch: str, src: str, inst: str, libc_dir: str, resource_dir: str, ninja: str, lto: bool) -> list[str]:
+def cmake_args(arch: str, src: str, inst: str, libc_dir: str, resource_dir: str, ninja: str, lto: bool,
+               profile: str = "") -> list[str]:
     flags = compile_flags(arch, libc_dir, resource_dir, lto)
     args = ["-S", os.path.join(src, "runtimes"), "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja,
             "-DCMAKE_INSTALL_PREFIX=" + inst, "-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=" + arch,
@@ -150,26 +165,26 @@ def cmake_args(arch: str, src: str, inst: str, libc_dir: str, resource_dir: str,
     if lto:
         tools = ob.find_tools()
         args += ["-DCMAKE_AR=" + tools.ar, "-DCMAKE_RANLIB=" + tools.ranlib]
-    return args + ["-D" + k + "=" + v for k, v in OPTIONS]
+    return args + ["-D" + k + "=" + v for k, v in options(profile)]
 
 
-def build(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, lto: bool) -> str:
+def build(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, lto: bool, profile: str = "") -> str:
     why = staticlink.check_dir(libc_dir, arch)
     if why != "":
         die("no usable LLVM-libc for " + arch + ": " + why)
-    clang, lrecipe, rhash = recipe_of(arch, libc_dir, lto)
-    entry = os.path.join(cache, entry_name(arch, rhash, lto))
+    clang, lrecipe, rhash = recipe_of(arch, libc_dir, lto, profile)
+    entry = os.path.join(cache, entry_name(arch, rhash, lto, profile))
     os.makedirs(cache, exist_ok=True)
     if cache_entry.is_complete(entry):
         return entry
     with cache_entry.exclusive(entry):
         if cache_entry.is_complete(entry):
             return entry
-        return build_locked(arch, jobs, keep, libc_dir, clang, lrecipe, rhash, entry, lto)
+        return build_locked(arch, jobs, keep, libc_dir, clang, lrecipe, rhash, entry, lto, profile)
 
 
 def build_locked(arch: str, jobs: int, keep: bool, libc_dir: str, clang: str, lrecipe: str, rhash: str,
-                 entry: str, lto: bool) -> str:
+                 entry: str, lto: bool, profile: str) -> str:
     src = fetch_source()
     build_dir = entry + ".build"
     shutil.rmtree(build_dir, ignore_errors=True)
@@ -180,7 +195,8 @@ def build_locked(arch: str, jobs: int, keep: bool, libc_dir: str, clang: str, lr
                SOURCE_DATE_EPOCH=ob.SOURCE_DATE_EPOCH, LC_ALL="C")
     env["PATH"] = os.path.dirname(ninja) + os.pathsep + env.get("PATH", "")
     inst = os.path.join(build_dir, "install")
-    ob.run([cmake] + cmake_args(arch, src, inst, libc_dir, ob.clang_resource_dir(clang), ninja, lto), build_dir, env)
+    ob.run([cmake] + cmake_args(arch, src, inst, libc_dir, ob.clang_resource_dir(clang), ninja, lto, profile),
+           build_dir, env)
     ob.run([ninja, "-j", str(jobs), "install-unwind", "install-cxxabi", "install-cxx"], build_dir, env)
     lib = os.path.join(entry, "lib")
     os.makedirs(lib)
@@ -197,7 +213,7 @@ def build_locked(arch: str, jobs: int, keep: bool, libc_dir: str, clang: str, lr
     shutil.copy2(os.path.join(src, "LICENSE.TXT"), os.path.join(entry, "LICENSE"))
     with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
         f.write("libc++/libc++abi/libunwind " + llvm_libc_build.LLVM_COMMIT[:12] + " (" + arch
-                + (", full LTO" if lto else "") + ", built against LLVM-libc " + lrecipe + ", recipe " + rhash + ")\n")
+                + (", profile " + profile if profile else "") + (", full LTO" if lto else "") + ", built against LLVM-libc " + lrecipe + ", recipe " + rhash + ")\n")
     why = check_entry(entry)
     if why != "":
         die("the install is incomplete: " + why)
@@ -227,11 +243,11 @@ def audit(lib: str, libc_dir: str, arch: str) -> list[str]:
 def main(argv: list[str]) -> int:
     arches = ["x86_64", "aarch64"]
     jobs = ob.parse_jobs(os.environ.get("CHARMI_CI_JOBS", "")) or os.cpu_count() or 4
-    keep, lto, cache, libc = False, False, "", ""
+    keep, lto, cache, libc, profile = False, False, "", "", ""
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--arch", "--jobs", "--cache", "--libc") and i + 1 < len(argv):
+        if a in ("--arch", "--jobs", "--cache", "--libc", "--profile") and i + 1 < len(argv):
             v = argv[i + 1]
             i += 1
             if a == "--arch":
@@ -243,6 +259,11 @@ def main(argv: list[str]) -> int:
                     return 2
             elif a == "--cache":
                 cache = v
+            elif a == "--profile":
+                if v not in PROFILES:
+                    sys.stderr.write("libcxx_build: unknown profile " + v + "\n")
+                    return 2
+                profile = v
             else:
                 libc = v
         elif a == "--lto":
@@ -267,7 +288,7 @@ def main(argv: list[str]) -> int:
             if libc_dir == "":
                 die("no LLVM-libc for " + arch + " (" + why + "); build it with "
                     "`uv run python tools/llvm_libc_build.py --arch " + arch + "`")
-        sys.stdout.write(build(arch, cache_root(cache), jobs, keep, libc_dir, lto) + "\n")
+        sys.stdout.write(build(arch, cache_root(cache), jobs, keep, libc_dir, lto, profile) + "\n")
     return 0
 
 
