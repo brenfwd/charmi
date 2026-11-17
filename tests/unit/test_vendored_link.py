@@ -38,12 +38,11 @@ HASHING = (
 )
 
 
-def c_lib_entries(root: str, arch: str) -> list[str]:
-    """The complete entries for `arch` of the `c-sources` libraries (tools/cdep_build.py) under `root`: std.crypto
-    links BLAKE2's beside aws-lc."""
-    prefixes = tuple(lib.name + "-" for lib in cdep_build.c_libs())
-    return [os.path.join(root, n) for n in sorted(os.listdir(root))
-            if n.startswith(prefixes) and f"-{arch}-" in n and os.path.isfile(os.path.join(root, n, "COMPLETE"))]
+def c_lib_entries(libc: str, arch: str) -> list[str]:
+    """The complete entries for `arch` of the `c-sources` libraries (tools/cdep_build.py), built against `libc` (the
+    LLVM-libc aws-lc was built against; a no-op when cached): std.crypto links BLAKE2's beside aws-lc."""
+    root = os.path.dirname(libc)
+    return [cdep_build.build(lib.name, arch, root, libc) for lib in cdep_build.c_libs()]
 
 
 def libc_with_awslc(arch: str) -> tuple[str | None, str | None]:
@@ -144,7 +143,7 @@ class VendoredLinkTests(unittest.TestCase):
         if libc is None or awslc is None:
             self.skipTest("no aws-lc entry built against an LLVM-libc for x86_64")
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
-            for entry in [libc, awslc] + c_lib_entries(os.path.dirname(libc), "x86_64"):
+            for entry in [libc, awslc] + c_lib_entries(libc, "x86_64"):
                 os.symlink(entry, os.path.join(cache, os.path.basename(entry)))
             alone = os.path.join(cache, os.path.basename(libc)[:-12] + "0123456789ab")
             os.mkdir(alone)
