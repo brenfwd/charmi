@@ -26,11 +26,7 @@ sys.path.insert(0, HERE)
 
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
-# OpenSSL 3.5 is the LTS line (supported to 2030-04-08); packages/crypto/src/openssl.charmi
-# binds the OpenSSL 3 ABI, so 3.6 and 4.x are not tried (D-459).
-
-# `Configure`'s target per architecture, and the triple the objects are
-# compiled for (the `-llvm` environment of D-447).
+# The triple the objects of each architecture are compiled for (the `-llvm` environment of D-447).
 TRIPLE = {"x86_64": "x86_64-unknown-linux-llvm", "aarch64": "aarch64-unknown-linux-llvm"}
 
 # `SOURCE_DATE_EPOCH` makes `buildinf.h`'s date, and so the archive, the same
@@ -39,19 +35,12 @@ SOURCE_DATE_EPOCH = "1700000000"
 # The archives an entry holds (aws-lc: libssl is an empty placeholder, see tools/awslc_build.py).
 ARCHIVES = ("libcrypto.a", "libssl.a")
 
-# The Configure options in order (D-459); the architecture-dependent flags
-# (`--target`, `-isystem`, `--prefix`) follow, see ``configure_args``.
-# Two `make` runs in this order: with both targets on one command line `-j`
-# compiles `crypto/asn1/*.c` before `build_generated` has written the generated
-# headers (`openssl/conf.h`, ...) -- measured on the AArch64 build, D-459.
-# The archives an entry holds: libssl for std.tls (T35), on top of libcrypto.
-
 def log(text: str) -> None:
-    sys.stderr.write("openssl_build: " + text + "\n")
+    sys.stderr.write("cbuild: " + text + "\n")
 
 
 def die(text: str) -> None:
-    sys.exit("openssl_build: " + text)
+    sys.exit("cbuild: " + text)
 
 
 def parse_jobs(text: str) -> int:
@@ -69,38 +58,26 @@ def libc_recipe(libc_dir: str) -> str:
     return staticlink.libc_recipe(libc_dir)
 
 
-
-
-
-
-
-
-
-
-
-
 # -- tools ---------------------------------------------------------------------
 
 class Tools:
     """The programs the build runs (paths); tests substitute fakes."""
 
-    def __init__(self, make: str, perl: str, cc: str, ar: str, ranlib: str) -> None:
-        self.make = make
-        self.perl = perl
+    def __init__(self, cc: str, ar: str, ranlib: str) -> None:
         self.cc = cc
         self.ar = ar
         self.ranlib = ranlib
 
 
 def venv_tool(name: str) -> str:
-    """``make`` from the environment `uv run` made (the wheel), else the PATH."""
+    """``name`` from the environment `uv run` made (the wheel), else the PATH."""
     here = os.path.join(os.path.dirname(sys.executable), name)
     if os.path.isfile(here):
         return here
     found = shutil.which(name)
     if found is None:
-        die(name + " not found; run it as `uv run python tools/openssl_build.py` (GNU make is the `gnumake` "
-            "wheel of the `libcbuild` dependency group)")
+        die(name + " not found; run the builder with `uv run --group libcbuild` (cmake and ninja are the wheels "
+            "of that dependency group)")
     assert found is not None
     return found
 
@@ -117,18 +94,12 @@ def find_clang() -> str:
 
 
 def find_tools() -> Tools:
-    perl = shutil.which("perl")
-    if perl is None:
-        die("perl not found: OpenSSL's Configure and its assembler generators are Perl 5 scripts (core modules "
-            "only); install it with the system package manager (e.g. `apt install perl`)")
-    assert perl is not None
-    cc = find_clang()
     ar = shutil.which("llvm-ar") or shutil.which("ar")
     ranlib = shutil.which("llvm-ranlib") or shutil.which("ranlib")
     if ar is None or ranlib is None:
         die("neither llvm-ar nor ar (with ranlib) found")
     assert ar is not None and ranlib is not None
-    return Tools(venv_tool("make"), perl, cc, ar, ranlib)
+    return Tools(find_clang(), ar, ranlib)
 
 
 def clang_version_line(clang: str) -> str:
@@ -151,9 +122,6 @@ def clang_resource_dir(clang: str) -> str:
 
 
 # -- the source ------------------------------------------------------------------
-
-
-
 
 
 # -- the build -------------------------------------------------------------------

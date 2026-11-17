@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetches and builds the vendored libraries charmc links: LLVM-libc, aws-lc and SQLite (third_party/deps.toml), and
+"""Fetches and builds the vendored libraries charmc links: LLVM-libc, aws-lc, SQLite and libc++ (third_party/deps.toml), and
 fetches the wasm seed the bootstrap starts from (the deps.toml `seed` entry, for the build host).
 
     uv run --group libcbuild python tools/vendored.py [--targets host|all|T,T...] [--check]
@@ -8,7 +8,8 @@ fetches the wasm seed the bootstrap starts from (the deps.toml `seed` entry, for
 host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/targets.py ``SUPPORTED``), spelled
 ``x86_64-linux``, ``aarch64-linux``, ``aarch64-macos``, ``wasm32-wasi``:
 
-* a Linux target: LLVM-libc (tools/llvm_libc_build.py), then aws-lc and SQLite against it, for static links (Charmi's
+* a Linux target: LLVM-libc (tools/llvm_libc_build.py), then aws-lc, SQLite and the C++ runtime (libc++,
+  libc++abi, libunwind: tools/libcxx_build.py) against it, for static links (Charmi's
   default on Linux); on a Linux host of that architecture also the dynamic ``host`` entries of aws-lc and SQLite;
 * ``aarch64-macos``: the ``host`` entries of aws-lc and SQLite, built on a Mac only (macOS has no static libc);
 * ``wasm32-wasi``: the pinned wasi-sdk (tools/wasi_sdk.py) and aws-lc for wasm32 (libcrypto and libssl; SQLite has
@@ -33,6 +34,7 @@ sys.path.insert(0, HERE)
 
 import awslc_build  # noqa: E402
 import deps  # noqa: E402
+import libcxx_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
 import sqlite_build  # noqa: E402
 import staticlink  # noqa: E402
@@ -114,6 +116,12 @@ def awslc_step(target: str, arch: str) -> Step:
                 lambda: built_against_libc(awslc_build.entry_path, arch, root))
 
 
+def libcxx_step(target: str, arch: str) -> Step:
+    root = libcxx_build.cache_root()
+    return Step(target, "libc++ " + arch, "libcxx_build.py", ["--arch", arch],
+                lambda: built_against_libc(libcxx_build.entry_path, arch, root))
+
+
 def sqlite_step(target: str, arch: str) -> Step:
     root = sqlite_build.cache_root()
     return Step(target, "sqlite " + arch, "sqlite_build.py", ["--host"] if arch == HOST else ["--arch", arch],
@@ -143,7 +151,7 @@ def steps_for(target: str, host: str) -> list[Step]:
     if os_of(target) == "linux":
         out.append(Step(target, "llvm-libc " + arch, "llvm_libc_build.py", ["--arch", arch],
                         lambda: libc_entry(arch)))
-        out += [awslc_step(target, arch), sqlite_step(target, arch)]
+        out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch)]
     if target == host:
         out += [awslc_step(target, HOST), sqlite_step(target, HOST), seed_step(target)]
     return out

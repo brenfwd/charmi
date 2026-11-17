@@ -1693,7 +1693,7 @@ Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that da
 - [x] Static executables via LLVM-libc: `--static` / `[build] static`, the only static libc (no musl target, never static glibc); std replaces the C functions LLVM-libc lacks (slice 7d: docs/checklists/phase7d-static-llvm-libc.md, decisions D-447..D-455).
 - [x] Static-PIE (ASLR) by default for static executables: `--pie` / `--no-pie`, `[build] pie`; a self-relocation entry before LLVM-libc's `_start`, RELRO made read-only at start-up (slice 7f: docs/checklists/phase7f-static-pie.md, decisions D-501..D-506).
 - [x] Charmi allocator for C libraries (`--c-malloc`): `--c-malloc=scudo|charmi`, `[build] c-malloc`, default Scudo; `--leak-check=all`, `env.c_alloc_stats()` (slice 7g: docs/checklists/phase7g-c-allocator.md, decisions D-507..D-513).
-- [x] aws-lc on LLVM-libc: `std.crypto` (AES, RSA, random, constant-time comparison) works in `--static` builds; `tools/awslc_build.py` builds aws-lc 3.5 LTS's `libcrypto.a` from source against the LLVM-libc entry, `--openssl DIR` / `[build] openssl` name another install (slice 7e: docs/checklists/phase7e-openssl-llvm-libc.md, decision D-459).
+- [x] aws-lc on LLVM-libc: `std.crypto` (AES, RSA, random, constant-time comparison) works in `--static` builds; `tools/awslc_build.py` builds aws-lc's `libcrypto.a` and `libssl.a` from source against the LLVM-libc entry; aws-lc is the only crypto and TLS library (slice 7e: docs/checklists/phase7e-openssl-llvm-libc.md, decision D-459).
 
 ### Phase 8: Self-hosting
 

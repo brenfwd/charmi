@@ -21,10 +21,8 @@ The source is cached by tools/deps.py; the build cache is ``<repo>/build/awslc``
     awslc-<version>-<arch>-<recipe hash>/
         lib/libcrypto.a  lib/libssl.a  include/openssl/  LICENSE  UNDEFINED  VERSION  COMPLETE
 
-An entry has exactly the layout of an OpenSSL entry (tools/openssl_build.py), so
-``--openssl DIR`` / ``[build] openssl`` / ``$CHARMI_OPENSSL`` name it and a
-program's `@link("crypto")` / `@link("ssl")` links it statically.  It is never
-put in the shared LLVM-libc cache, where the OpenSSL lane would pick it by date.
+A program's `@link("crypto")` / `@link("ssl")` (std.awslc) links the entry of its target statically
+(staticlink ``VENDORED``); aws-lc is the only crypto and TLS library (no OpenSSL).
 
 libssl is C++ (aws-lc's ssl/*.cc), but it uses only header-only parts of the C++
 standard library (<memory>, <algorithm>, <utility>, ...) and allocates through
