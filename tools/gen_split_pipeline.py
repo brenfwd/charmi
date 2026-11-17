@@ -4,6 +4,9 @@
     uv run tools/gen_split_pipeline.py           rewrite passes.charmi from the linked LLVM's `opt`
     uv run tools/gen_split_pipeline.py --check   exit 1 (with the reason) unless it is up to date
 
+`CHARMI_OPT` names the `opt` to use when the linked LLVM has none beside its llvm-config (the static entry
+builds no tools: `ninja -C <entry>.build opt` builds one at the same commit).
+
 LLVM names no half of `default<O2>`, so `passes.split_pipeline` keeps the texts `opt
 -passes='default<O2>' -print-pipeline-passes` prints for x86-64 and AArch64, cut before
 `recompute-globalsaa`, and `pinned_llvm` the major.minor they come from.  An LLVM pin bump
@@ -27,6 +30,7 @@ CUT = "recompute-globalsaa,"
 SERIAL = (("x86_64-unknown-linux-gnu", "O2_SERIAL_X86_64"), ("aarch64-unknown-linux-gnu", "O2_SERIAL_AARCH64"))
 PER_PARTITION = "O2_PER_PARTITION"
 VERSION_RE = re.compile(r"major == (\d+) and minor == (\d+)")
+COMMENT_VERSION_RE = re.compile(r"as LLVM \d+\.\d+ prints them")
 
 
 def constant_re(name: str) -> re.Pattern[str]:
@@ -70,6 +74,7 @@ def rewrite(text: str, version: tuple[int, int], texts: dict[str, str]) -> str:
     """passes.charmi's `text` with `pinned_llvm` at `version` and the constants set to `texts`."""
     pinned_version(text)
     text = VERSION_RE.sub("major == %d and minor == %d" % version, text, count=1)
+    text = COMMENT_VERSION_RE.sub("as LLVM %d.%d prints them" % version, text, count=1)
     for name, value in texts.items():
         pinned_text(text, name)
         text = constant_re(name).sub(lambda m: m.group(1) + value + m.group(3), text, count=1)
@@ -77,6 +82,9 @@ def rewrite(text: str, version: tuple[int, int], texts: dict[str, str]) -> str:
 
 
 def opt_path() -> str:
+    named = os.environ.get("CHARMI_OPT", "")
+    if named != "":
+        return named
     config = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "llvm_config.py"), "--config"],
                             capture_output=True, text=True, timeout=120, check=True).stdout.strip()
     bindir = subprocess.run([config, "--bindir"], capture_output=True, text=True, timeout=60,

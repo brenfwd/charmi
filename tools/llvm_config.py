@@ -187,6 +187,7 @@ def link_words(config: str, mode: str) -> list[str]:
     if not is_static_entry(config):
         raise RuntimeError(f"{config} is not tools/llvm_static_build.py's entry: Linux links are static against "
                            "LLVM-libc (run `make vendored`)")
+    words += run_config(config, ["--link-static", "--ldflags"]).split()  # -L<libdir>: the entry is not on any path
     words += run_config(config, ["--link-static", "--libs"] + COMPONENTS).split()
     return words + llvm_libc_runtime_words(mode == "cc")
 
