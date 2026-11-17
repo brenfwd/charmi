@@ -96,6 +96,13 @@ class PieLinkTests(unittest.TestCase):
         self.assertNotIn("-pthread", args)
         self.assertNotIn("-Wl,-z,now", args)
         self.assertIn("-Wl,-z,pack-relative-relocs", args)  # RELR (D-3315)
+        self.assertIn("-Wl,--gc-sections", args)  # output size (decision output-size)
+        self.assertIn("-Wl,--strip-debug", args)  # no `-g`: the vendored archives' debug information goes
+
+    def test_debug_build_keeps_debug_information(self):
+        r = self.build(["-g"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("-Wl,--strip-debug", self.command())
 
     def test_no_pie_is_7d_command(self):
         for how in (["--no-pie"], ["--pie", "--no-pie"]):
@@ -103,6 +110,7 @@ class PieLinkTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             args = self.command()
             self.assertEqual(args[1:4], ["-static", "-nostdlib", "-nostartfiles"])
+            self.assertIn("-Wl,--gc-sections", args)
             self.assertNotIn("-static-pie", args)
             self.assertFalse([a for a in args if a.startswith("-Wl,-e,")])
             self.assertEqual([os.path.basename(a) for a in args if a.endswith(".o")],
@@ -124,7 +132,7 @@ class PieLinkTests(unittest.TestCase):
         # `zig cc` refuses `-z pack-relative-relocs`, so the link is `zig ld.lld` (D-3315)
         args = self.command()
         self.assertEqual(args[:11], ["ld.lld", "-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z",
-                                     "pack-relative-relocs", "-e", "__charmi_rstart", "-o"])
+                                     "pack-relative-relocs", "-e", "__charmi_rstart", "--gc-sections"])
         self.assertNotIn("cc", args)
         self.assertEqual([a for a in args if a.startswith("-") and (a.startswith("-Wl,") or a.startswith("--target")
                                                                     or a in ("-nostdlib", "-static-pie"))], [])
@@ -159,6 +167,8 @@ class PieLinkTests(unittest.TestCase):
                     self.assertNotIn(sub, args)
                     self.assertNotIn("-target", args)
                     self.assertNotIn("-Wl,-z,pack-relative-relocs", args)
+                    self.assertIn("--gc-sections", args)
+                    self.assertIn("--strip-debug", args)
 
     def test_zig_link_args_are_split_like_clang_does(self):
         args = self.zig_link(None, "cc", ["-Wl,-z,relro", "-Wl,--opt=a,b", "-Xlinker", "-static", "-Xlinker",
@@ -166,9 +176,10 @@ class PieLinkTests(unittest.TestCase):
         # clang splits `-Wl,` on every comma (also inside `--opt=a,b`); `-Xlinker W` is `W` (even `-static`,
         # which the driver-only list drops); empty pieces are dropped (D-3315)
         main = [i for i, a in enumerate(args) if a.endswith("main.o")][0]
-        self.assertEqual(args[main + 1:main + 9],
-                         ["-z", "relro", "--opt=a", "b", "-static", "--gc-sections", "x", "-L" + os.path.join(
-                             self.libc, "lib")])
+        # (then the driver's own `--strip-debug`: no `-g`)
+        self.assertEqual(args[main + 1:main + 10],
+                         ["-z", "relro", "--opt=a", "b", "-static", "--gc-sections", "x", "--strip-debug",
+                          "-L" + os.path.join(self.libc, "lib")])
         self.assertNotIn("-pthread", args)
 
     @slow

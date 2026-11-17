@@ -32,6 +32,24 @@ TRIPLE = {"x86_64": "x86_64-unknown-linux-llvm", "aarch64": "aarch64-unknown-lin
 # `SOURCE_DATE_EPOCH` makes `buildinf.h`'s date, and so the archive, the same
 # on every build.
 SOURCE_DATE_EPOCH = "1700000000"
+
+# Output size, in every vendored archive (a recipe input of each builder): one section per function and per
+# variable, so a link's `--gc-sections` (macOS: `-dead_strip`) drops what the program never reaches.
+SECTION_FLAGS = ("-ffunction-sections", "-fdata-sections")
+# ELF archives are also fat LTO objects: a normal link uses their machine code, `--release` their bitcode
+# (lld's `--fat-lto-objects`), full LTO across the program and the library.  Clang has fat LTO objects only
+# for ELF (not Mach-O, not wasm).
+FAT_LTO_FLAGS = ("-flto=full", "-ffat-lto-objects")
+
+
+def size_flags(elf: bool = True) -> tuple[str, ...]:
+    """The size flags of an archive: ``SECTION_FLAGS``, and ``FAT_LTO_FLAGS`` for an ``elf`` target."""
+    return SECTION_FLAGS + (FAT_LTO_FLAGS if elf else ())
+
+
+def host_is_elf() -> bool:
+    """Whether the system compiler's objects (a `host` entry) are ELF."""
+    return sys.platform.startswith("linux")
 # The archives an entry holds (aws-lc: libssl is an empty placeholder, see tools/awslc_build.py).
 ARCHIVES = ("libcrypto.a", "libssl.a")
 

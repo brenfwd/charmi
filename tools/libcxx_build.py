@@ -113,7 +113,7 @@ def cache_root(override: str = "") -> str:
 def recipe_text(arch: str, libc_recipe: str, clang_version: str, lto: bool, profile: str = "") -> str:
     text = llvm_libc_build.LLVM_COMMIT + "\n" + arch + " " + ob.TRIPLE[arch] + "\n"
     text += "\n".join(k + "=" + v for k, v in options(profile)) + "\n"
-    text += TLS_MODEL_FLAG + "\n" + clang_version + "\nlibc " + libc_recipe + "\n" + (LTO_FLAG + "\n" if lto else "")
+    text += TLS_MODEL_FLAG + "\n" + clang_version + "\nlibc " + libc_recipe + "\n" + " ".join(size_flags(lto)) + "\n"
     return text
 
 
@@ -154,10 +154,15 @@ def fetch_source() -> str:
 
 def compile_flags(arch: str, libc_dir: str, resource_dir: str, lto: bool) -> str:
     """The target, the TLS model, clang's own headers then LLVM-libc's (no system header), and ``-flto=full`` for
-    ``lto``."""
+    ``lto``; the size flags."""
     return ("--target=" + ob.TRIPLE[arch] + " " + TLS_MODEL_FLAG
             + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
-            + " -isystem" + os.path.join(libc_dir, "include") + (" " + LTO_FLAG if lto else ""))
+            + " -isystem" + os.path.join(libc_dir, "include") + " " + " ".join(size_flags(lto)))
+
+
+def size_flags(lto: bool) -> tuple[str, ...]:
+    """cbuild's size flags; the `-lto` entry is bitcode only (``LTO_FLAG``), the other fat LTO objects."""
+    return ob.SECTION_FLAGS + (LTO_FLAG,) if lto else ob.size_flags()
 
 
 def cmake_args(arch: str, src: str, inst: str, libc_dir: str, resource_dir: str, ninja: str, lto: bool,

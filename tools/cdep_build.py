@@ -125,8 +125,14 @@ def file_hash(path: str) -> str:
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def size_words(target: str) -> tuple[str, ...]:
+    """The size flags (tools/cbuild.py) of ``target``'s archive: fat LTO only for ELF objects."""
+    return ob.size_flags(ob.host_is_elf() if target == HOST else target != WASM32)
+
+
 def recipe_hash(lib: Lib, target: str, libc_recipe: str, clang_version: str) -> str:
     text = lib.version + "\n" + lib.pin["sha256"] + "\n" + target + "\n" + "\n".join(lib.flags()) + "\n"
+    text += " ".join(size_words(target)) + "\n"
     text += "\n".join(lib.sources + lib.include + lib.headers) + "\n"
     text += "".join(p + " " + file_hash(os.path.join(ROOT, p)) + "\n" for p in lib.local_sources)
     text += clang_version + "\nlibc " + libc_recipe + "\n"
@@ -202,7 +208,7 @@ def build_locked(lib: Lib, target: str, libc_dir: str, clang: str, lrecipe: str,
     os.makedirs(build_dir)
     entry = cache_entry.stage_dir(final)
     env = dict(os.environ, SOURCE_DATE_EPOCH=ob.SOURCE_DATE_EPOCH, LC_ALL="C")
-    flags = target_flags(target, clang, libc_dir) + ["-I" + os.path.join(src, d) for d in lib.include] + lib.flags()
+    flags = target_flags(target, clang, libc_dir) + ["-I" + os.path.join(src, d) for d in lib.include] + lib.flags() + list(size_words(target))
     objs = []
     for c in source_files(lib, src):
         obj = os.path.join(build_dir, str(len(objs)) + "-" + os.path.basename(c) + ".o")
