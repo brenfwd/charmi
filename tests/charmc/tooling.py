@@ -129,7 +129,7 @@ def bindgen_suite(cmd: list[str]) -> list[str]:
                 golden = os.path.join(d, f"{name}.{arch}.charmi")
                 if not os.path.isfile(golden):
                     continue
-                got = run_under_test(cmd, ["bindgen", os.path.join(d, n), "--target", f"{arch}-linux-gnu"],
+                got = run_under_test(cmd, ["bindgen", os.path.join(d, n), "--target", f"{arch}-linux"],
                                              ROOT, TIMEOUT)
                 what = f"bindgen {name} {arch}"
                 if got.status != 0:

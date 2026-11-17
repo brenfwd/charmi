@@ -57,12 +57,15 @@ class ProcessAllocatorTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
-    def imports(self, exe: str) -> set[str]:
-        if sys.platform == "darwin":  # Mach-O: `nm -u`, C names with a leading `_`
+    def uses_c_malloc(self, exe: str) -> bool:
+        """The process allocator is the C library's malloc, not std's Gpa.  Mach-O
+        imports `_malloc` (`nm -u`); a static Linux executable defines malloc
+        either way, so there the sign is that Gpa's allocation path is absent."""
+        if sys.platform == "darwin":
             out = subprocess.run(["nm", "-u", exe], capture_output=True, text=True).stdout
-            return {ln.strip()[1:] for ln in out.splitlines() if ln.strip().startswith("_")}
-        out = subprocess.run(["nm", "-D", "--undefined-only", exe], capture_output=True, text=True).stdout
-        return {ln.split()[-1].split("@")[0] for ln in out.splitlines() if ln.strip()}
+            return "_malloc" in {ln.strip() for ln in out.splitlines()}
+        out = subprocess.run(["nm", exe], capture_output=True, text=True).stdout
+        return "std.heap.gpa_alloc" not in out
 
     @unittest.skipUnless(shutil.which("nm"), "no nm")
     def test_stress_both_modes(self):
@@ -71,7 +74,7 @@ class ProcessAllocatorTests(unittest.TestCase):
                 exe = self.build(STRESS, flags)
                 p = run_with_timeout([exe], 120)
                 self.assertEqual((p.returncode, p.stdout, p.stderr), (0, STRESS_OUT, ""))
-                self.assertEqual("malloc" in self.imports(exe), flags == [])
+                self.assertEqual(self.uses_c_malloc(exe), flags == [])
 
     def test_leak_exact_when_checked_silent_otherwise(self):
         src = os.path.join(self.tmp.name, "leaks.charmi")

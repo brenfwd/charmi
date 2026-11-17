@@ -258,10 +258,11 @@ class LinkTests(unittest.TestCase):
                 f.write('@link("m")\n@link("pthread")\n@link("m")\nextern "c" { fn cos(x: f64) f64 }\n'
                         "pub fn main() void { let c = unsafe { cos(0.0) } }\n")
             out = os.path.join(tmp, "p")
-            fake = os.path.join(tmp, "fake-cc.sh")
+            os.mkdir(os.path.join(tmp, "fake"))
+            fake = os.path.join(tmp, "fake", "clang")  # a static link needs clang (staticlink.is_clang reads the name)
             log = os.path.join(tmp, "cmd.txt")
             with open(fake, "w", encoding="utf-8") as f:
-                f.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + log + "\nexec cc \"$@\"\n")
+                f.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + log + "\nexec clang \"$@\"\n")
             os.chmod(fake, 0o755)
             env = dict(os.environ)
             env["PYTHONPATH"] = ROOT
@@ -273,15 +274,15 @@ class LinkTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(log, encoding="utf-8") as f:
                 args = f.read().split("\n")
-            obj = [k for k, a in enumerate(args) if a.endswith(".o")]
-            self.assertEqual(len(obj), 1)
+            # the program's objects, not LLVM-libc's crt files around them
+            obj = [k for k, a in enumerate(args) if a.endswith(".o") and not os.path.basename(a).startswith("crt")]
+            self.assertTrue(obj)
             now = args.index(first)
             needed = args.index(second)
             libs = [a for a in args if a.startswith("-l")]
-            self.assertEqual(libs, ["-lm", "-lpthread"])
-            self.assertLess(obj[0], now)
+            self.assertEqual(libs, [])  # static: libm and libpthread are LLVM-libc's libc.a
+            self.assertLess(obj[-1], now)
             self.assertLess(now, needed)
-            self.assertLess(needed, args.index("-lm"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

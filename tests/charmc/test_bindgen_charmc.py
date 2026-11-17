@@ -34,7 +34,7 @@ from tests import compiler as _compiler  # noqa: E402
 
 GOLDEN_DIR = os.path.join(ROOT, "tests", "bindgen")
 CHARMC_GOLDENS = os.path.join(HERE, "goldens", "bindgen")
-TARGETS = (("x86_64", "x86_64-linux-gnu"), ("aarch64", "aarch64-linux-gnu"))
+TARGETS = (("x86_64", "x86_64-linux"), ("aarch64", "aarch64-linux"))
 SKIP = os.environ.get("CHARMI_SKIP_BINDGEN", "") == "1"
 UPDATE = os.environ.get("CHARMI_UPDATE_GOLDENS", "") == "1"
 TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # a hang guard, scaled (D-1478)

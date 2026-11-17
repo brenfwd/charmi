@@ -560,6 +560,13 @@ def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str, entry_dir
     return files
 
 
+def is_wrapped_real(name: str, link_args: list[str]) -> bool:
+    """``__real_NAME`` when the link wraps NAME (``-Wl,--wrap=NAME``, D-337):
+    the linker resolves it to NAME itself."""
+    real = name.removeprefix("__real_")
+    return real != name and any(a.endswith("--wrap=" + real) for a in link_args)
+
+
 def missing_symbols(object_code: bytes, libc_dir: str, arch: str, link_args: list[str], libs: list[str],
                     entry_dir: str = "") -> list[str]:
     """The symbols the static link of ``object_code`` (and the objects and
@@ -577,7 +584,7 @@ def missing_symbols(object_code: bytes, libc_dir: str, arch: str, link_args: lis
     avail |= archive_index(os.path.join(lib, builtins_name(arch)))
     out: list[str] = []
     for n in sorted(needs):
-        if n in defined or n in avail or n in LINKER_SYMBOLS:
+        if n in defined or n in avail or n in LINKER_SYMBOLS or is_wrapped_real(n, link_args):
             continue
         out.append(n)
     return out
