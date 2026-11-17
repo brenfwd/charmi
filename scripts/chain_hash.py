@@ -95,6 +95,8 @@ def wasm_head_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
         os.path.join("bootstrap", "charmc.wasm.txt"),
         os.path.join("bootstrap", "wasm_bootstrap.sh"),
         os.path.join("tools", "llvm_config.py"),
+        # the vendored libraries a release build embeds (tools/embed_vendored.py stage; absent in dev builds)
+        os.path.join("charmc", "embedded-vendored", "MANIFEST.txt"),
     )
 
 

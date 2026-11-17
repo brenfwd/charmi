@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Packs the vendored cache entries a release charmc carries (decision embed-vendored; docs/internals.md "Embedded vendored
+libraries"), and stages them where charmc's `@embed_dir` reads them.
+
+    uv run --group libcbuild python tools/embed_vendored.py pack OUT [--targets all|host|T,T...]
+    uv run python tools/embed_vendored.py stage PACK [PACK...]     # into charmc/embedded-vendored/ (release builds)
+    uv run python tools/embed_vendored.py clear                    # back to the empty directories of a dev build
+    uv run python tools/embed_vendored.py unpack PACK CACHE        # what charmc does, for tests and inspection
+
+A pack is a directory `<target>/` per target (``x86_64-linux``, ``aarch64-linux``, ``aarch64-macos``,
+``wasm32-wasi``), holding each cache entry (``make vendored-all``: LLVM-libc with compiler-rt's builtins, aws-lc,
+SQLite, libc++/libc++abi/libunwind, zlib/zstd) as ``<entry>.cvp.<NNN>``: one zlib stream cut into chunks under
+`@embed_dir`'s 16 MiB file limit.  The stream is ``CVP1\\n``, then per file (sorted, ``COMPLETE`` last) a u32le
+path length, the ``/``-separated path, a u64le size and the bytes.  Each target directory stays under `@embed_dir`'s
+64 MiB.  ``pack`` on a Mac writes ``aarch64-macos``; the release workflow merges each host's pack into one by
+``stage``-ing them together.  Dev builds embed the empty directories (``.keep`` only).
+
+charmc reads a pack directory from ``$CHARMI_VENDORED_PACK`` instead of its embedded one (tests).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import struct
+import sys
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+
+MAGIC = b"CVP1\n"
+SUFFIX = ".cvp."
+CHUNK = 15 * 1024 * 1024  # under charmc's embed.EMBED_LIMIT (16 MiB a file)
+DIR_LIMIT = 64 * 1024 * 1024  # embed_dir_check.DIR_LIMIT
+COMPLETE = "COMPLETE"
+STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-vendored")
+KEEP = ".keep"
+# The targets charmc embeds, one `@embed_dir` each (charmc/src/vendored_embed.charmi PACKS).
+PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
+# The builders whose entries a program's link reads; charmc's own LLVM, the wasi-sdk and the seed are not embedded.
+EMBEDDED_TOOLS = ("llvm_libc_build.py", "awslc_build.py", "sqlite_build.py", "libcxx_build.py", "compress_build.py")
+
+
+def entry_files(entry: str) -> list[str]:
+    """The files of ``entry`` relative to it, ``/``-separated, sorted, ``COMPLETE`` last."""
+    out: list[str] = []
+    for d, dirs, files in os.walk(entry, followlinks=True):
+        dirs.sort()
+        for f in files:
+            out.append(os.path.relpath(os.path.join(d, f), entry).replace(os.sep, "/"))
+    out.sort(key=lambda p: (p == COMPLETE, p))
+    return out
+
+
+def encode(entry: str) -> bytes:
+    """The uncompressed stream of ``entry``."""
+    parts = [MAGIC]
+    for rel in entry_files(entry):
+        with open(os.path.join(entry, rel), "rb") as f:
+            data = f.read()
+        name = rel.encode()
+        parts += [struct.pack("<I", len(name)), name, struct.pack("<Q", len(data)), data]
+    return b"".join(parts)
+
+
+def decode(stream: bytes) -> list[tuple[str, bytes]]:
+    """The files of an uncompressed stream; ValueError when it is not one."""
+    if not stream.startswith(MAGIC):
+        raise ValueError("not a vendored pack stream")
+    out, i = [], len(MAGIC)
+    while i < len(stream):
+        (n,) = struct.unpack_from("<I", stream, i)
+        name = stream[i + 4:i + 4 + n].decode()
+        (size,) = struct.unpack_from("<Q", stream, i + 4 + n)
+        start = i + 12 + n
+        if start + size > len(stream):
+            raise ValueError("truncated vendored pack stream")
+        out.append((name, stream[start:start + size]))
+        i = start + size
+    return out
+
+
+def write_entry(entry: str, target_dir: str) -> int:
+    """Writes ``entry`` as chunks into ``target_dir``; the compressed size."""
+    data = zlib.compress(encode(entry), 9)
+    name = os.path.basename(os.path.normpath(entry))
+    for k in range(0, max(1, (len(data) + CHUNK - 1) // CHUNK)):
+        with open(os.path.join(target_dir, f"{name}{SUFFIX}{k:03d}"), "wb") as f:
+            f.write(data[k * CHUNK:(k + 1) * CHUNK])
+    return len(data)
+
+
+def target_entries(target: str, host: str) -> list[str]:
+    """The cache entries of ``target`` that a release embeds; SystemExit names a missing one."""
+    import vendored
+    out: list[str] = []
+    for step in vendored.steps_for(target, host):
+        if step.tool not in EMBEDDED_TOOLS or "llvm" in step.args:  # `libc++ (llvm)` is charmc's own
+            continue
+        found, why = step.where()
+        if not found:
+            raise SystemExit(f"embed_vendored: {target}: {step.label} is missing ({why}); run `make vendored-all`")
+        out.append(found)
+    return out
+
+
+def pack(out: str, spec: str) -> int:
+    import vendored
+    host = vendored.host_target()
+    for target in vendored.resolve(spec, host):
+        tdir = os.path.join(out, target)
+        os.makedirs(tdir, exist_ok=True)
+        total = 0
+        for entry in target_entries(target, host):
+            n = write_entry(entry, tdir)
+            total += n
+            print(f"embed_vendored: {target}: {os.path.basename(entry)} {n / 1048576:.1f} MiB")
+        if total > DIR_LIMIT:
+            raise SystemExit(f"embed_vendored: {target} packs to {total} bytes, over @embed_dir's {DIR_LIMIT}")
+    return 0
+
+
+def clear() -> None:
+    for target in PACK_TARGETS:
+        d = os.path.join(STAGE_DIR, target)
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        open(os.path.join(d, KEEP), "w").close()
+    manifest = os.path.join(STAGE_DIR, "MANIFEST.txt")
+    if os.path.exists(manifest):
+        os.remove(manifest)
+
+
+def stage(packs: list[str]) -> int:
+    """Copies the packs into charmc/embedded-vendored and writes MANIFEST.txt, the hashes of what is embedded
+    (scripts/chain_hash.py keys the release build on it)."""
+    clear()
+    lines = []
+    for p in packs:
+        for target in sorted(os.listdir(p)):
+            if target not in PACK_TARGETS:
+                raise SystemExit(f"embed_vendored: {p}/{target}: not a target charmc embeds ({', '.join(PACK_TARGETS)})")
+            for f in sorted(os.listdir(os.path.join(p, target))):
+                src = os.path.join(p, target, f)
+                shutil.copyfile(src, os.path.join(STAGE_DIR, target, f))
+                with open(src, "rb") as fh:
+                    lines.append(f"{target}/{f} {hashlib.sha256(fh.read()).hexdigest()}\n")
+    with open(os.path.join(STAGE_DIR, "MANIFEST.txt"), "w", encoding="utf-8") as f:
+        f.writelines(sorted(lines))
+    print(f"embed_vendored: staged {len(lines)} chunks into {os.path.relpath(STAGE_DIR, ROOT)}")
+    return 0
+
+
+def unpack(pack_dir: str, cache: str) -> int:
+    """Extracts every entry of a pack into ``cache`` (the cache_entry protocol)."""
+    import cache_entry
+    for target in sorted(os.listdir(pack_dir)):
+        chunks: dict[str, list[str]] = {}
+        for f in sorted(os.listdir(os.path.join(pack_dir, target))):
+            if SUFFIX in f:
+                chunks.setdefault(f[:f.index(SUFFIX)], []).append(os.path.join(pack_dir, target, f))
+        for name, files in chunks.items():
+            entry = os.path.join(cache, name)
+            with cache_entry.exclusive(entry):
+                if cache_entry.is_complete(entry):
+                    continue
+                st = cache_entry.stage_dir(entry)
+                data = b"".join(open(f, "rb").read() for f in files)
+                for rel, body in decode(zlib.decompress(data)):
+                    os.makedirs(os.path.dirname(os.path.join(st, rel)), exist_ok=True)
+                    with open(os.path.join(st, rel), "wb") as fh:
+                        fh.write(body)
+                cache_entry.publish(st, entry)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["pack"] and len(argv) in (2, 4) and (len(argv) == 2 or argv[2] == "--targets"):
+        return pack(argv[1], argv[3] if len(argv) == 4 else "all")
+    if argv[:1] == ["stage"] and len(argv) >= 2:
+        return stage(argv[1:])
+    if argv == ["clear"]:
+        clear()
+        return 0
+    if argv[:1] == ["unpack"] and len(argv) == 3:
+        return unpack(argv[1], argv[2])
+    sys.stderr.write(__doc__ or "")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

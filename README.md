@@ -150,6 +150,10 @@ wasm32-wasi), and `make vendored TARGETS="aarch64-linux wasm32-wasi"` for the on
 is missing.
 
 Release builds for every target are made by the manual GitHub Actions workflow `release` (`.github/workflows/release.yml`).
+A release charmc is self-contained, like Go's toolchain: it embeds the vendored libraries of every target (LLVM-libc
+with compiler-rt's builtins, aws-lc, SQLite, libc++, zlib/zstd) and extracts the ones a build needs into
+`~/.cache/charmc` on first use, so building static programs or cross-compiling (`--target aarch64-linux`) needs no
+`make vendored`, no clang and no network.  `wasm32-wasi` still links through the wasi-sdk.  Dev builds embed nothing.
 
 The links point into the checkout, so `charmi` finds `std/` next to itself. If you copy the binary somewhere
 else, set `CHARMI_STDLIB=/path/to/charmi/std`.

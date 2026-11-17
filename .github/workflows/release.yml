@@ -12,6 +12,12 @@
 #   wasm32-wasi    cross from ubuntu-24.04     (vendored: wasi-sdk, aws-lc for wasm32; charmc.wasm = the seed build,
 #                                               tools/wasm_seed.py: the front end, no LLVM backend)
 #
+# Every native charmc embeds the vendored libraries of every target (decision embed-vendored, tools/embed_vendored.py): the `vendored`
+# job builds them per build OS (Linux: x86_64-linux, aarch64-linux and wasm32-wasi; macOS: aarch64-macos) and hands
+# each pack over as an artifact; each build job stages all of them before `make compiler`, so a user needs no `make
+# vendored`, clang or network to build static programs or cross-compile.  The smoke test cross-compiles hello for each
+# target the host links with HOME and the cache empty.
+#
 # Toolchain pins: LLVM 22.1 (the upstream release tarball: clang and lld build everything;
 # charmc's static LLVM libraries are third_party/deps.toml's [llvm] main commit on every OS), zig 0.14.1 (LLVM-libc's kernel headers and linker, tools/llvm_libc_build.py), wasi-sdk 34
 # (tools/wasi_sdk.py, installed by `make vendored`), wasmtime for the seed (stage 0) and the wasm smoke test.
@@ -77,8 +83,65 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("matrix=" + json.dumps({"include": include}) + "\n")
 
-  build:
+  vendored:
     needs: plan
+    name: vendored ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, runner: ubuntu-24.04, llvm: Linux-X64, targets: "x86_64-linux aarch64-linux wasm32-wasi" }
+          - { os: macos, runner: macos-15, llvm: macOS-ARM64, targets: "aarch64-macos" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+      - uses: astral-sh/setup-uv@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/llvm-22
+          key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.llvm }}
+      - name: Install LLVM ${{ env.LLVM_VERSION }}
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          asset="LLVM-${LLVM_VERSION}-${{ matrix.llvm }}.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$asset"
+          mkdir -p ~/.local/opt/llvm-22
+          tar -xJf "$RUNNER_TEMP/$asset" -C ~/.local/opt/llvm-22 --strip-components=1
+      - name: Point the build at LLVM
+        run: |
+          echo "$HOME/.local/opt/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "CC=$HOME/.local/opt/llvm-22/bin/clang" >> "$GITHUB_ENV"
+      - name: Cache the vendored libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/charmi/deps
+            ~/.cache/charmc
+          key: embed-${{ matrix.os }}-${{ hashFiles('third_party/deps.toml', 'tools/vendored.py', 'tools/llvm_libc_build.py', 'tools/llvm-libc-patches/**', 'tools/awslc_build.py', 'tools/libcxx_build.py', 'tools/compress_build.py', 'tools/cbuild.py', 'tools/sqlite_build.py', 'tools/sqlite_shim.c', 'tools/wasi_sdk.py') }}
+          restore-keys: |
+            embed-${{ matrix.os }}-
+      - name: Build and pack the vendored libraries
+        run: |
+          targets="$(echo ${{ matrix.targets }} | tr ' ' ,)"
+          make vendored TARGETS="$targets"
+          uv run --group libcbuild python tools/embed_vendored.py pack "$RUNNER_TEMP/pack" --targets "$targets"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vendored-pack-${{ matrix.os }}
+          path: ${{ runner.temp }}/pack
+          if-no-files-found: error
+
+  build:
+    needs: [plan, vendored]
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
@@ -147,6 +210,17 @@ jobs:
           make vendored TARGETS="${{ matrix.vendored }}"
           uv run --group libcbuild python tools/vendored.py --check --targets "${{ matrix.vendored }}"
 
+      - uses: actions/download-artifact@v4
+        if: matrix.kind == 'native'
+        with:
+          pattern: vendored-pack-*
+          path: ${{ runner.temp }}/packs
+          merge-multiple: true
+
+      - name: Stage the embedded vendored libraries (every target)
+        if: matrix.kind == 'native'
+        run: uv run python tools/embed_vendored.py stage "$RUNNER_TEMP/packs"
+
       - name: Build the release compiler
         run: make compiler
 
@@ -185,6 +259,24 @@ jobs:
           "$bin/charmc" --version
           "$bin/charmi" --version
           cd "$root" && "$bin/charmi" new hello && cd hello && "$bin/charmi" run
+
+      - name: Smoke test (embedded vendored libraries, empty HOME and cache)
+        if: matrix.kind == 'native'
+        run: |
+          bin="$RUNNER_TEMP/smoke/$PKG/bin"
+          home="$(mktemp -d)"
+          printf 'import std.sqlite3\npub fn main() i32 { 0 }\n' > "$home/hello.charmi"
+          # wasm32-wasi still links through the wasi-sdk (its clang): not part of this check.
+          if [ "$RUNNER_OS" = macOS ]; then targets="aarch64-macos"; else targets="x86_64-linux aarch64-linux"; fi
+          for t in $targets; do
+            env -i PATH=/usr/bin:/bin HOME="$home" "$bin/charmi" build "$home/hello.charmi" --target "$t" -o "$home/hello-$t"
+            file "$home/hello-$t"
+          done
+          ls "$home/.cache/charmc/llvm-libc"
+          if [ "$RUNNER_OS" != macOS ]; then
+            CHARMC="$bin/charmc" CHARMI_TEST_VENDORED_PACK="$RUNNER_TEMP/packs" \
+              uv run python -m unittest tests.charmc.test_embed_vendored
+          fi
 
       - name: Smoke test (wasm32)
         if: matrix.kind == 'wasm'
