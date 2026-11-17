@@ -31,6 +31,9 @@ import sema.iface_build
 import sema.interfaces
 import sema.linear_dyn
 import sema.signatures
+import sema.consts
+import sema.core
+import sema.expr
 import sema.state
 import sema.state.Checker
 import sema.state.FnSema8s
@@ -236,6 +239,102 @@ pub fn precheck_binds(
             })?
         }
     }
+    Ok()
+}
+
+/// Checks each comptime parameter default of `sym` once, at its declaration,
+/// so a default no call uses is checked too (as `consts.check_param_defaults`
+/// does for run-time ones).  A default that names a parameter
+/// (`B: type = Box(A)`), or whose parameter's type does, is checked where a
+/// call uses it: only then is `A` known.
+pub fn check_comptime_defaults(ck: &mut Checker, sym: SymId) Abort!void {
+    let d = fn_decl(ck, sym) ?? return Ok()
+    var params = List(Text).init(ck.alloc)
+    defer params.deinit()
+    var j: u32 = 0
+    while j < d.params.len {
+        if param_node(ck, d, j) is Some(q) { params.push(state.sym_tname(ck, q.name)?)? }
+        j = j +% 1
+    }
+    var i: u32 = 0
+    while i < d.params.len {
+        let p = param_node(ck, d, i) ?? break
+        if p.is_comptime { check_comptime_default(ck, sym, i, p.ty, params.as_slice())? }
+        i = i +% 1
+    }
+    Ok()
+}
+
+/// `check_comptime_defaults` for parameter `i`, declared with type `ty`.
+fn check_comptime_default(
+    ck: &mut Checker,
+    sym: SymId,
+    i: u32,
+    ty: ast.NodeId,
+    params: []Text,
+) Abort!void {
+    let Some(dn) = consts.param_default_node(ck, sym, i) else { return Ok() }
+    let node = ast.NodeId { i: dn }
+    if mentions_name(ck, node, params) or mentions_name(ck, ty, params) { return Ok() }
+    let prev = state.enter(ck, sym_module(ck, sym))
+    let env = state.fn_sema(ck, sym).env
+    let pr = type_eval.comptime_param_type(ck, ty, sym_owner(ck, sym), env)
+    let r = match pr {
+        Ok(pt) => default_against(ck, sym, i, node, pt.ty, env),
+        Err(e) => Err(e),
+    }
+    state.leave(ck, prev)
+    r
+}
+
+/// T001 at the default of the `type` parameter `i` of `sym` that is a value.
+fn not_a_type_default(ck: &mut Checker, sym: SymId, i: u32, node: ast.NodeId) Abort!void {
+    let pname = consts.param_decl(ck, sym, i)?.name
+    state.say(ck, "the default of the comptime parameter `")?
+    state.say_sym(ck, pname)?
+    state.say(ck, "` must be a type, but this is a value")?
+    let msg = state.take(ck)?
+    let label = state.txt(ck, "a value, not a type")?
+    state.say(ck, "write a type after `=` (`comptime ")?
+    state.say_sym(ck, pname)?
+    state.say(ck, ": type = u32`), or declare the parameter with the value's type")?
+    let help = state.take(ck)?
+    state.error_full(
+        ck,
+        "T001",
+        msg,
+        Some(expr.node_span(ck, node)),
+        label,
+        &expr.NO_LABELS,
+        &expr.NO_NOTES,
+        Some(help),
+    )?
+    consts.mark_default_failed(ck, sym, i)
+}
+
+/// Evaluates the default `node` of parameter `i` as a `pty`.
+fn default_against(
+    ck: &mut Checker,
+    sym: SymId,
+    i: u32,
+    node: ast.NodeId,
+    pty: TypeId,
+    env: ?ScopeId,
+) Abort!void {
+    if core.is_err(pty) { return Ok() }
+    if pty == types.TYPE {
+        let is_path = match ck.ast.get(node) {
+            Some(n) => n.kind is Kind.Name(_) or n.kind is Kind.Field(_),
+            None => false,
+        }
+        if not is_path and not type_eval.is_type_like(ck, node, sym_owner(ck, sym), env)? {
+            return not_a_type_default(ck, sym, i, node)
+        }
+        let t = type_eval.eval_type(ck, node, sym_owner(ck, sym), env)?
+        if core.is_err(t) { consts.mark_default_failed(ck, sym, i)? }
+        return Ok()
+    }
+    _ = consts.param_default(ck, sym, i, pty, expr.node_span(ck, node))?
     Ok()
 }
 
