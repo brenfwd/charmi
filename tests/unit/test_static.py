@@ -1090,5 +1090,62 @@ class RealLibcTests(unittest.TestCase):
             self.assertEqual(sums[0], sums[1])
 
 
+class FindLibcTests(unittest.TestCase):
+    """`staticlink.find_libc` picks the cache entry charmc's `most_vendored` picks: the LLVM-libc
+    the most vendored dependencies were built against, the newest on a tie."""
+
+    OLD, NEW = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+
+    def setUp(self):
+        import staticlink
+        from unittest import mock
+        self.staticlink = staticlink
+        self.tmp = tempfile.TemporaryDirectory(prefix="charmi-static-find-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        env = mock.patch.dict(os.environ, {staticlink.CACHE_ENV: self.root})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(staticlink.LIBC_ENV, None)
+        self.mtime = 1_000_000
+
+    def entry(self, name: str, files: tuple[str, ...], version: str) -> str:
+        d = os.path.join(self.root, name)
+        for rel in files:
+            write(os.path.join(d, rel), "")
+        os.makedirs(os.path.join(d, "include"), exist_ok=True)
+        write(os.path.join(d, "VERSION"), version + "\n")
+        marker = write(os.path.join(d, "COMPLETE"), "")
+        self.mtime += 10
+        os.utime(marker, (self.mtime, self.mtime))
+        return d
+
+    def libc(self, recipe: str) -> str:
+        sl = self.staticlink
+        return self.entry("24.0.0-x86_64-" + recipe, sl.REQUIRED_FILES + ("lib/" + sl.builtins_name("x86_64"),),
+                          "recipe " + recipe)
+
+    def vendored(self, prefix: str, files: tuple[str, ...], recipe: str) -> str:
+        return self.entry(prefix + "1.0-x86_64-" + recipe[::-1], files, "built against LLVM-libc " + recipe)
+
+    def test_newer_libc_built_alone_does_not_hide_the_vendored_one(self):
+        old = self.libc(self.OLD)
+        self.vendored("awslc-", self.staticlink.AWSLC_REQUIRED, self.OLD)
+        self.vendored("sqlite-", ("lib/libsqlite3.a",), self.OLD)
+        self.libc(self.NEW)
+        self.assertEqual(self.staticlink.find_libc("x86_64", None), (old, ""))
+
+    def test_newest_on_a_tie(self):
+        self.libc(self.OLD)
+        new = self.libc(self.NEW)
+        self.assertEqual(self.staticlink.find_libc("x86_64", None), (new, ""))
+
+    def test_an_entry_without_its_archive_does_not_count(self):
+        self.libc(self.OLD)
+        self.entry("sqlite-1.0-x86_64-cccccccccccc", (), "built against LLVM-libc " + self.OLD)
+        new = self.libc(self.NEW)
+        self.assertEqual(self.staticlink.find_libc("x86_64", None), (new, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,8 @@ directory ("LLVM-libc install") holds::
 
 and is made by ``tools/llvm_libc_build.py`` into the cache entry
 ``<cache>/<llvm-version>-<arch>-<recipe-hash>/``.  ``find_libc`` takes the
-newest complete entry of the architecture when no directory is named.
+complete entry of the architecture the most vendored dependencies were built
+against (the newest on a tie) when no directory is named.
 
 An aws-lc entry holds ``lib/libcrypto.a`` and ``include/openssl/`` and is made by
 ``tools/awslc_build.py`` into ``<cache>/awslc-<version>-<arch>-<recipe-hash>/``;
@@ -31,6 +32,7 @@ import re
 import itertools
 import shlex
 import struct
+from typing import NamedTuple
 
 # The files a libc directory must hold (relative paths).
 REQUIRED_FILES = ("lib/libc.a", "lib/crt1.o", "lib/crti.o", "lib/crtn.o")
@@ -39,6 +41,16 @@ CACHE_ENV = "CHARMI_LLVM_LIBC_CACHE"
 # The aws-lc entry (``tools/awslc_build.py``): ``awslc-<version>-<arch>-<recipe>/`` holds
 # ``lib/libcrypto.a`` and ``include/openssl/``.
 AWSLC_REQUIRED = ("lib/libcrypto.a", "lib/libssl.a", "include/openssl/crypto.h")
+
+
+class Vendored(NamedTuple):
+    """A vendored static library and the cache-entry prefix its builder uses (charmc's
+    ``staticlink.VENDORED``)."""
+    lib: str
+    prefix: str
+
+
+VENDORED = (Vendored("crypto", "awslc-"), Vendored("sqlite3", "sqlite-"))
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a
@@ -118,7 +130,7 @@ def cache_entries(arch: str) -> list[str]:
 def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
     """The LLVM-libc directory for ``arch`` and "", or "" and why none:
     ``explicit`` (``--llvm-libc``, ``[build] llvm-libc``), else
-    ``$CHARMI_LLVM_LIBC``, else the newest cache entry."""
+    ``$CHARMI_LLVM_LIBC``, else the cache entry ``most_vendored`` picks."""
     if explicit is not None and explicit != "":
         why = check_dir(explicit, arch)
         if why != "":
@@ -132,8 +144,21 @@ def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
         return env, ""
     got = cache_entries(arch)
     if len(got) > 0:
-        return got[0], ""
+        return most_vendored(arch, got), ""
     return "", "no complete entry for `" + arch + "` in `" + cache_root() + "`"
+
+
+def most_vendored(arch: str, libcs: list[str]) -> str:
+    """Of the LLVM-libc entries ``libcs`` (newest first), the one the most ``VENDORED``
+    dependencies were built against, the newest on a tie: a newer LLVM-libc built alone
+    (another checkout's recipe) does not hide the one aws-lc and SQLite were built against.
+    The same rule as charmc's ``staticlink.most_vendored``."""
+    best, best_count = libcs[0], 0
+    for libc in libcs:
+        count = sum(1 for v in VENDORED if find_vendored(v, arch, libc) != "")
+        if count > best_count:
+            best, best_count = libc, count
+    return best
 
 
 # -- the aws-lc entry -------------------------------------------------------
@@ -166,8 +191,22 @@ def check_awslc_dir(path: str) -> str:
     return ""
 
 
-def awslc_entries(arch: str) -> list[str]:
-    """The complete aws-lc cache entries for ``arch``, newest first."""
+def entry_target(name: str) -> str:
+    """The target of a cache entry name ``<...>-<target>-<recipe>`` (charmc's ``entry_target``)."""
+    parts = name.rsplit("-", 2)
+    return parts[1] if len(parts) == 3 else ""
+
+
+def check_vendored_dir(path: str, v: Vendored) -> str:
+    """Why ``path`` is no usable entry of ``v`` ("" when it is): a COMPLETE file alone is not enough."""
+    if v.prefix == "awslc-":
+        return check_awslc_dir(path)
+    rel = "lib/lib" + v.lib + ".a"
+    return "" if os.path.isfile(os.path.join(path, rel)) else f"`{path}` has no `{rel}`"
+
+
+def vendored_entries(arch: str, v: Vendored) -> list[str]:
+    """The complete cache entries of ``v`` for ``arch``, newest first."""
     root = cache_root()
     found: list[tuple[float, str]] = []
     try:
@@ -177,11 +216,16 @@ def awslc_entries(arch: str) -> list[str]:
     for name in names:
         d = os.path.join(root, name)
         marker = os.path.join(d, "COMPLETE")
-        if (name.startswith("awslc-") and ("-" + arch + "-") in name and os.path.isfile(marker)
-                and check_awslc_dir(d) == ""):
+        if (name.startswith(v.prefix) and entry_target(name) == arch and os.path.isfile(marker)
+                and check_vendored_dir(d, v) == ""):
             found.append((os.path.getmtime(marker), d))
     found.sort(reverse=True)
     return [d for _, d in found]
+
+
+def awslc_entries(arch: str) -> list[str]:
+    """The complete aws-lc cache entries for ``arch``, newest first."""
+    return vendored_entries(arch, VENDORED[0])
 
 
 def built_against(entry_dir: str) -> str:
@@ -193,6 +237,16 @@ def built_against(entry_dir: str) -> str:
     except OSError:
         return ""
     return m.group(1) if m is not None else ""
+
+
+def find_vendored(v: Vendored, arch: str, libc_dir: str) -> str:
+    """The newest complete entry of ``v`` for ``arch`` built against the LLVM-libc ``libc_dir``
+    (any entry when ``libc_dir`` is "" or names no recipe); "" when there is none."""
+    want = libc_recipe(libc_dir) if libc_dir != "" else ""
+    for d in vendored_entries(arch, v):
+        if want == "" or built_against(d) == want:
+            return d
+    return ""
 
 
 def find_awslc(arch: str, libc_dir: str) -> tuple[str, str]:

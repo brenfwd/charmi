@@ -174,7 +174,7 @@ def adopt(name: str, d: dict[str, str], path: str, cache: str = "") -> str:
 
 def set_entry(text: str, name: str, fields: dict[str, str | None]) -> str:
     """deps.toml ``text`` with ``[name]``'s string fields set (None removes the line); other lines unchanged."""
-    m = re.search(r"(?ms)^\[" + re.escape(name) + r"\]\n(.*?)(?=^\[|\Z)", text)
+    m = re.search(r"(?ms)^\[" + re.escape(name) + r"\][^\n]*\n(.*?)(?=^\[|\Z)", text)
     if m is None:
         die(f"no [{name}] table")
     body = m.group(1)

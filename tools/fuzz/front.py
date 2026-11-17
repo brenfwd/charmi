@@ -213,10 +213,13 @@ def generate(seed: int, n: int, corpus: list[tuple[str, str]]) -> tuple[str, str
 # --- running charmc ------------------------------------------------------------------------------------------------
 
 def _limit_child() -> None:
-    # macOS refuses an RLIMIT_AS below its reserved address space (EINVAL): there the child runs
+    # RLIMIT_DATA, not RLIMIT_AS: a static charmc's allocator (LLVM-libc's Scudo) reserves about
+    # 180 GiB of address space up front and aborts with "internal map failure" when an address-space
+    # cap refuses it; the data limit counts only the writable private memory a child really uses.
+    # macOS refuses such a limit below its reserved address space (EINVAL): there the child runs
     # uncapped (the fuzzer runs inside charmi.slice's cap on Linux, where this limit applies).
     if sys.platform.startswith("linux"):
-        resource.setrlimit(resource.RLIMIT_AS, (CHILD_MEMORY, CHILD_MEMORY))
+        resource.setrlimit(resource.RLIMIT_DATA, (CHILD_MEMORY, CHILD_MEMORY))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 

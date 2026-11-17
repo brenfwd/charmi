@@ -1,6 +1,7 @@
 """Running out of memory is D031 (exit status 3), never I001 (an internal compiler error).
 
-The child compiler runs under a small RLIMIT_AS: the pipeline thread's 8 GiB stack reservation (charmc/src/main.charmi,
+The child compiler runs under a small RLIMIT_DATA (not RLIMIT_AS: a static charmc's Scudo allocator reserves
+about 180 GiB of address space up front and aborts when an address-space cap refuses it): the pipeline thread's 8 GiB stack reservation (charmc/src/main.charmi,
 PIPELINE_STACK) must still fit, so the limits are measured from that reservation.  A limit below it fails to start the
 compiler thread; a limit a little above it leaves too little for a compile of a large source (and if the baseline differs, the thread fails to start: still D031).  Either way the output
 is D031 and never I001.  No timing is asserted; each child has a timeout that only stops a hang.
@@ -27,11 +28,11 @@ LINES = 300_000  # a source of about 9 MB: far more heap than the margins below 
 def limited(limit_mib: int):
     def apply() -> None:
         limit = limit_mib * MIB
-        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
     return apply
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "the address-space cap (RLIMIT_AS) is Linux's; macOS refuses it")
+@unittest.skipUnless(sys.platform.startswith("linux"), "the data cap (RLIMIT_DATA) is enforced on Linux only")
 class OutOfMemoryTests(unittest.TestCase):
     def check(self, source: str, margin_mib: int) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory(prefix="charmc-oom-") as d:

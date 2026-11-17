@@ -50,6 +50,11 @@ class ManifestTests(unittest.TestCase):
         got = deps.set_entry(text, SEED, {"url": "new", "git": None, "version": "v"})
         self.assertEqual(got, '[a]\nurl = "x"\nsha256 = "1"\n\n[seed]\nversion = "v"\nurl = "new"\nsha256 = "2"\n')
 
+    def test_set_entry_finds_a_table_whose_header_has_a_comment(self) -> None:
+        # `./x seed-step` stopped with "no [seed] table" on deps.toml's `[seed]   # the wasm seed ...` (2026-11-17).
+        got = deps.set_entry('[seed]   # c\nurl = "old"\n', SEED, {"url": "new"})
+        self.assertEqual(got, '[seed]   # c\nurl = "new"\n')
+
 
 class FetchTests(TmpCase):
     def test_file_dependency_is_checked_and_kept_whole(self) -> None:

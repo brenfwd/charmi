@@ -29,6 +29,14 @@ class ChildLimitTests(unittest.TestCase):
         r = front.run([sys.executable, "-c", "print(7)"])
         self.assertEqual((r.status, r.out), (0, "7\n"))
 
+    def test_a_child_may_reserve_address_space(self):
+        # A static charmc's Scudo reserves ~180 GiB (PROT_NONE) up front; under the old RLIMIT_AS cap it
+        # aborted with "internal map failure" (signal 6) on every input (2026-11-17).
+        reserve = ("import mmap; m = mmap.mmap(-1, 180 << 30, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=0);"
+                   " print(7)")
+        r = front.run([sys.executable, "-c", reserve])
+        self.assertEqual((r.status, r.out), (0, "7\n"), r.err)
+
 class GeneratorTests(unittest.TestCase):
     def test_inputs_are_a_function_of_seed_and_index(self):
         corpus = front.load_corpus()
