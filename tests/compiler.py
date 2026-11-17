@@ -60,6 +60,16 @@ def command() -> list[str]:
     return [b]
 
 
+def pin_tool_caches() -> None:
+    """Name the caller's build-tool caches in the environment before a test points `XDG_CACHE_HOME` elsewhere: the
+    LLVM-libc of static builds (`CHARMI_LLVM_LIBC_CACHE`, phase 7d) and the WASI SDK (`CHARMI_WASI_SDK`, D-1943) are
+    build tools, not compile caches, so they stay `$XDG_CACHE_HOME/charmc/...` of the caller, as ci.sh does."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache")
+    for var, sub in (("CHARMI_LLVM_LIBC_CACHE", "llvm-libc"), ("CHARMI_WASI_SDK", "wasi-sdk")):
+        if os.environ.get(var, "") == "":
+            os.environ[var] = os.path.join(xdg, "charmc", sub)
+
+
 def identity() -> str:
     """What a build cache keyed on the compiler should include."""
     return charmc_binary()

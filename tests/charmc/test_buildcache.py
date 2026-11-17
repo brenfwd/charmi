@@ -45,6 +45,9 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 from tests import compiler as _compiler  # noqa: E402
 
+# The probe and the tests give charmc a private XDG_CACHE_HOME: the LLVM-libc cache stays the caller's.
+_compiler.pin_tool_caches()
+
 TIMEOUT = 300.0
 # The namespaces whose entries the tests look at (12a implements these two).
 NAMESPACES = ("obj", "build", "gen")
@@ -854,11 +857,8 @@ class RelocationTests(CacheCase):
         args, outs = self.build_args()
         r1, o1 = self.compile(args, outs)
         self.assertOutcome(o1, "miss", "first compile", r1)
-        # the LLVM-libc cache stays where it is (by default it is below HOME)
-        libc_cache = os.environ.get("CHARMI_LLVM_LIBC_CACHE") or os.path.join(
-            os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
-        env = {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "HOME": home,
-               "CHARMI_LLVM_LIBC_CACHE": libc_cache}
+        # the LLVM-libc cache stays where it is (pin_tool_caches named it before HOME changed)
+        env = {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "HOME": home}
         r2, o2 = self.compile(args, outs, env)
         self.assertOutcome(o2, "hit", "another PATH and HOME", r2)
         self.assertSameResult(r1, r2, "another PATH and HOME")
@@ -1139,8 +1139,7 @@ def host_llvm_libc() -> str | None:
     given = os.environ.get("CHARMI_LLVM_LIBC", "")
     if given:
         return given if os.path.isfile(os.path.join(given, "lib", "libc.a")) else None
-    root = os.environ.get("CHARMI_LLVM_LIBC_CACHE") or os.path.join(
-        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
+    root = os.environ["CHARMI_LLVM_LIBC_CACHE"]
     if not os.path.isdir(root):
         return None
     found = [os.path.join(root, d) for d in sorted(os.listdir(root))

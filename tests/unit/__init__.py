@@ -19,13 +19,9 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tools"))
 
 if os.environ.get("CHARMI_UNIT_CACHE_DIR", "") == "":
-    if os.environ.get("CHARMI_LLVM_LIBC_CACHE", "") == "":
-        _xdg = os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache")
-        os.environ["CHARMI_LLVM_LIBC_CACHE"] = os.path.join(_xdg, "charmc", "llvm-libc")
-    if os.environ.get("CHARMI_WASI_SDK", "") == "":
-        # The WASI SDK (tools/wasi_sdk.py, D-1943) is a build tool too.
-        _xdg = os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache")
-        os.environ["CHARMI_WASI_SDK"] = os.path.join(_xdg, "charmc", "wasi-sdk")
+    from tests import compiler as _compiler
+
+    _compiler.pin_tool_caches()
     _cache = tempfile.mkdtemp(prefix="charmi-unit-cache-")
     os.environ["CHARMI_UNIT_CACHE_DIR"] = _cache
     os.environ["XDG_CACHE_HOME"] = _cache
