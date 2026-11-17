@@ -69,14 +69,14 @@ from tests.run_tests import parse_expectations
 from tests.stdgraph import reaches
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TRIPLES = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
+TRIPLES = ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm", "aarch64-apple-darwin")
 # zig's names of each triple: the C headers / libc to compile and link with.
-ZIG_TARGET = {"x86_64-unknown-linux-gnu": "x86_64-linux-gnu", "aarch64-unknown-linux-gnu": "aarch64-linux-gnu.2.35",
-              "aarch64-unknown-linux-llvm": "aarch64-linux-none", "aarch64-apple-darwin": "aarch64-macos"}
-ZIG_HEADERS = {"x86_64-unknown-linux-gnu": "x86_64-linux-gnu", "aarch64-unknown-linux-gnu": "aarch64-linux-gnu",
+ZIG_TARGET = {"x86_64-unknown-linux-llvm": "x86_64-linux-none", "aarch64-unknown-linux-llvm": "aarch64-linux-none",
+              "aarch64-apple-darwin": "aarch64-macos"}
+ZIG_HEADERS = {"x86_64-unknown-linux-llvm": "x86_64-linux-gnu", "aarch64-unknown-linux-llvm": "aarch64-linux-gnu",
                "aarch64-apple-darwin": "aarch64-macos"}
-OS_OF = {"x86_64-unknown-linux-gnu": "linux", "aarch64-unknown-linux-gnu": "linux", "aarch64-apple-darwin": "macos"}
-HOST = "x86_64-unknown-linux-gnu"
+OS_OF = {"x86_64-unknown-linux-llvm": "linux", "aarch64-unknown-linux-llvm": "linux", "aarch64-apple-darwin": "macos"}
+HOST = "x86_64-unknown-linux-llvm"
 
 
 def host_is_x86_linux() -> bool:
@@ -100,10 +100,8 @@ def zig() -> str | None:
 
 
 def zig_cc(triple: str) -> str:
-    """The `$CC` that links for ``triple``: the aarch64 Linux `-gnu` link has
-    no glibc sysroot to run against here (D-386), so it is link-only; the
-    `-llvm` triple is the static build (LLVM-libc, which needs only clang's
-    driver and lld, here zig's)."""
+    """The `$CC` that links for ``triple``: a Linux triple is the static build
+    (LLVM-libc, which needs only clang's driver and lld, here zig's)."""
     z = zig()
     assert z is not None
     return z + " cc -target " + ZIG_TARGET[triple]
@@ -323,11 +321,11 @@ class TripleTests(unittest.TestCase):
             with open(src, "w", encoding="utf-8") as f:
                 f.write("import std.heap\npub fn main() void { let _ = heap.page() }\n")
             ll = os.path.join(tmp, "p.ll")
-            for form in (["--target", " x86_64-unknown-linux-gnu "], ["--target=x86_64-unknown-linux-gnu\t"]):
+            for form in (["--target", " x86_64-unknown-linux-llvm "], ["--target=x86_64-unknown-linux-llvm\t"]):
                 r = charmi0(["build", src] + form + ["--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
-                    self.assertIn('target triple = "x86_64-unknown-linux-gnu"\n', f.read())
+                    self.assertIn('target triple = "x86_64-unknown-linux-llvm"\n', f.read())
 
     def test_garbage_without_std_is_a_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,7 +341,7 @@ class TripleTests(unittest.TestCase):
                 self.assertRegex(r.stderr, r"error\[D0(02|05|28)\]")
 
     def test_test_target_flags(self):
-        foreign = "x86_64-linux-gnu" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host
+        foreign = "x86_64-linux" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host
         r = charmi0(["test", os.path.join(REPO, "std", "target.charmi"), "--target", foreign])
         self.assertEqual(r.returncode, 2)
         self.assertIn("needs `--no-run`", r.stderr)
@@ -374,8 +372,8 @@ class IrTests(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_triple_and_layout(self):
-        want = {"x86_64-unknown-linux-gnu": "x86_64-unknown-linux-gnu",
-                "aarch64-unknown-linux-gnu": "aarch64-unknown-linux-gnu",
+        want = {"x86_64-unknown-linux-llvm": "x86_64-unknown-linux-llvm",
+                "aarch64-unknown-linux-llvm": "aarch64-unknown-linux-llvm",
                 "aarch64-apple-darwin": "arm64-apple-macosx11.0.0"}
         for t in TRIPLES:
             text = self.ir[t]
@@ -399,8 +397,8 @@ class IrTests(unittest.TestCase):
                 self.assertTrue({"fstat", "nanosleep", "fcntl", "mmap", "pthread_attr_setstack"} <= calls, calls)
                 flags = (1 | 512 | 1024, 16777216)  # O_WRONLY | O_CREAT | O_TRUNC, O_CLOEXEC
             else:
-                self.assertIn("__errno_location", calls)
-                for name in ("__error", "statx", "nanosleep", "syscall", "pthread_getattr_np",
+                self.assertIn("__llvm_libc_errno", calls)  # static: LLVM-libc's errno (D-457)
+                for name in ("__error", "__errno_location", "statx", "nanosleep", "syscall", "pthread_getattr_np",
                              "pthread_get_stackaddr_np"):
                     self.assertNotIn(name, calls, t)
                 # POSIX stat / fstat and the start-up's own stack (D-458)
@@ -429,7 +427,7 @@ class IrTests(unittest.TestCase):
             for name in others + never:
                 self.assertNotIn(name, data, f"{t} object names {name!r}")
         self.assertEqual(self.obj["aarch64-apple-darwin"][:4], b"\xcf\xfa\xed\xfe")  # Mach-O 64
-        self.assertEqual(self.obj["aarch64-unknown-linux-gnu"][:4], b"\x7fELF")
+        self.assertEqual(self.obj["aarch64-unknown-linux-llvm"][:4], b"\x7fELF")
 
     def test_large_hfa_slot(self):
         # An AArch64 HFA of four f64 (32 bytes) crosses in d0..d3 through a
@@ -443,7 +441,7 @@ class IrTests(unittest.TestCase):
             src = os.path.join(tmp, "hfa.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(prog)
-            for t in ("aarch64-unknown-linux-gnu", "aarch64-apple-darwin"):
+            for t in ("aarch64-unknown-linux-llvm", "aarch64-apple-darwin"):
                 ll = os.path.join(tmp, t + ".ll")
                 r = charmi0(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -515,7 +513,7 @@ class IrTests(unittest.TestCase):
         csrc = ("typedef struct P2 { float x, y; } P2;\n"
                 "double g(double, double, double, double, double, double, double, double, float, P2);\n"
                 "double caller(void) { P2 p = {10, 11}; return g(1,2,3,4,5,6,7,8,9,p); }\n")
-        want_decl = {"aarch64-unknown-linux-gnu": "float, [2 x float] alignstack(8))",
+        want_decl = {"aarch64-unknown-linux-llvm": "float, [2 x float] alignstack(8))",
                      "aarch64-apple-darwin": "float, [2 x float])"}
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "hfa_stack.charmi")
@@ -866,7 +864,7 @@ class StdTests(unittest.TestCase):
             print("skip: zig is not installed", file=sys.stderr)
             self.skipTest("zig is not installed")
         with tempfile.TemporaryDirectory() as tmp:
-            t = "aarch64-unknown-linux-gnu"
+            t = "aarch64-unknown-linux-llvm"
             stub = stub_link_libs(tmp, t)
             r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=scaled(1200))
@@ -946,13 +944,13 @@ class InteractionTests(unittest.TestCase):
 
     def test_branch_leak_per_target(self):
         path = os.path.join(REPO, "tests", "reject", "target_os_branch_leak.charmi")
-        self.assertEqual(self.errors(path, "x86_64-unknown-linux-gnu"), [("L001", 23)])
-        self.assertEqual(self.errors(path, "aarch64-unknown-linux-gnu"), [("L001", 23)])
+        self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L001", 23)])
+        self.assertEqual(self.errors(path, "aarch64-unknown-linux-llvm"), [("L001", 23)])
         self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [("L001", 34)])
 
     def test_example_leak_only_on_linux(self):
         path = os.path.join(REPO, "examples", "rejected", "target_branch_leak.charmi")
-        self.assertEqual(self.errors(path, "x86_64-unknown-linux-gnu"), [("L001", 19)])
+        self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L001", 19)])
         self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [])
 
     def test_borrows_through_dyn_are_the_same(self):
@@ -1086,13 +1084,11 @@ class CorpusTests(unittest.TestCase):
         run_arm = can_run_static_aarch64()
         if not run_arm:
             print("skip: qemu-aarch64 or the AArch64 LLVM-libc cache is missing: the aarch64 Linux programs are "
-                  "linked (-gnu, by zig), not run", file=sys.stderr)
+                  "linked, not run", file=sys.stderr)
         items: list[tuple[str, str, str, bool]] = []
         for path in corpus_programs():
-            items.append((path, "aarch64-unknown-linux-gnu", zig_cc("aarch64-unknown-linux-gnu"), False))
-            if run_arm:
-                # static (LLVM-libc), run under qemu: the same output as the dynamic x86-64 run
-                items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), True))
+            # static (LLVM-libc); run under qemu when it can: the same output as the x86-64 run
+            items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), run_arm))
             items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False))
         self.assertGreater(len(items), 400)
         items = oracle_filter(items)

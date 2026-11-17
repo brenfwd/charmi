@@ -9,8 +9,8 @@ host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/t
 ``x86_64-linux``, ``aarch64-linux``, ``aarch64-macos``, ``wasm32-wasi``:
 
 * a Linux target: LLVM-libc (tools/llvm_libc_build.py), then aws-lc, SQLite and the C++ runtime (libc++,
-  libc++abi, libunwind: tools/libcxx_build.py) against it, for static links (Charmi's
-  default on Linux); on a Linux host of that architecture also the dynamic ``host`` entries of aws-lc and SQLite;
+  libc++abi, libunwind: tools/libcxx_build.py) against it, for static links (every Linux build is static:
+  there are no Linux ``host`` entries);
 * ``aarch64-macos``: the ``host`` entries of aws-lc and SQLite, built on a Mac only (macOS has no static libc);
 * ``wasm32-wasi``: the pinned wasi-sdk (tools/wasi_sdk.py) and aws-lc for wasm32 (libcrypto and libssl; SQLite has
   no wasm32 entry yet).
@@ -33,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import awslc_build  # noqa: E402
+import compress_build  # noqa: E402
 import deps  # noqa: E402
 import libcxx_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
@@ -128,6 +129,12 @@ def sqlite_step(target: str, arch: str) -> Step:
                 lambda: built_against_libc(sqlite_build.entry_path, arch, root))
 
 
+def compress_step(target: str, arch: str) -> Step:
+    root = compress_build.cache_root()
+    return Step(target, "zlib+zstd " + arch, "compress_build.py", ["--arch", arch],
+                lambda: built_against_libc(compress_build.entry_path, arch, root))
+
+
 def wasi_sdk_step(target: str) -> Step:
     def where() -> tuple[str, str]:
         sdk = wasi_sdk.sdk_dir(wasi_sdk.cache_dir())
@@ -151,9 +158,12 @@ def steps_for(target: str, host: str) -> list[Step]:
     if os_of(target) == "linux":
         out.append(Step(target, "llvm-libc " + arch, "llvm_libc_build.py", ["--arch", arch],
                         lambda: libc_entry(arch)))
-        out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch)]
+        out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch),
+                compress_step(target, arch)]
+    elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
+        out += [awslc_step(target, HOST), sqlite_step(target, HOST)]
     if target == host:
-        out += [awslc_step(target, HOST), sqlite_step(target, HOST), seed_step(target)]
+        out.append(seed_step(target))
     return out
 
 

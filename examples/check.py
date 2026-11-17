@@ -206,10 +206,10 @@ def expected_errors(text):
     return {("", code, line) for code, line in exp.errors} | set(exp.other_errors), exp.problems
 
 
-# The cross targets (phase 6h): the LLVM triple each `--emit-llvm` names,
-# zig's target, and the executable's first bytes and machine.
+# The cross targets (phase 6h) linked by `zig cc` against stub libraries: the LLVM triple each
+# `--emit-llvm` names and zig's target.  Only macOS: a Linux cross build is static (LLVM-libc and
+# the vendored entries of its architecture, below), never a glibc link.
 CROSS = [
-    ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-gnu.2.35"),
     ("aarch64-apple-darwin", "arm64-apple-macosx11.0.0", "aarch64-macos"),
 ]
 # Stub C libraries (directory per target), made once by `make_stubs`.
@@ -228,12 +228,9 @@ def extern_names(path):
 
 def make_stubs(tmp):
     """Per cross target, a directory holding a do-nothing libcrypto, an
-    empty libssl (`std.crypto` re-exports `std.crypto.tls`, so every program that imports it asks for
-    `-lssl`; no example calls it), libsqlite3 (every function std/awslc.charmi and std/sqlite3.charmi
-    declare): the cross builds link, the
-    host still runs against the real libraries.  charmc links the vendored
-    aws-lc and SQLite archives only for host and static (LLVM-libc) links; a
-    dynamic glibc cross link of them is lane awslc-m4a's."""
+    empty libssl (std.awslc's `@link("ssl")`; its functions are in libcrypto's stub),
+    and libsqlite3 (every function std/awslc.charmi and std/sqlite3.charmi
+    declare): the macOS cross builds link on Linux, where the macOS entries cannot be built."""
     zig = shutil.which("zig")
     libs = {"crypto": extern_names(os.path.join(ROOT, "std", "awslc.charmi")),
             "sqlite3": extern_names(os.path.join(ROOT, "std", "sqlite3.charmi")),
@@ -247,15 +244,8 @@ def make_stubs(tmp):
             with open(src, "w", encoding="utf-8") as f:
                 for n in names:
                     f.write(f"void {n}(void) {{}}\n")
-            if "macos" in zt_name:
-                subprocess.run([zig, "cc", "-target", zt_name, "-shared", "-o", os.path.join(d, f"lib{lib}.dylib"),
-                                src], check=True, capture_output=True, timeout=TIMEOUT)
-            else:
-                obj = os.path.join(d, lib + ".o")
-                subprocess.run([zig, "cc", "-target", zt_name, "-c", src, "-o", obj], check=True,
-                               capture_output=True, timeout=TIMEOUT)
-                subprocess.run([zig, "ar", "rcs", os.path.join(d, f"lib{lib}.a"), obj], check=True,
-                               capture_output=True, timeout=TIMEOUT)
+            subprocess.run([zig, "cc", "-target", zt_name, "-shared", "-o", os.path.join(d, f"lib{lib}.dylib"),
+                            src], check=True, capture_output=True, timeout=TIMEOUT)
         STUBS[triple] = d
 
 
@@ -280,12 +270,8 @@ def check_cross(target_args, cwd):
                 return f"[--target {triple}] the IR does not name `{llvm_triple}`"
             with open(exe, "rb") as f:
                 head = f.read(20)
-            if "darwin" in triple:
-                ok = head[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(head[4:8], "little") == 0x0100000C
-            else:
-                ok = head[:4] == b"\x7fELF" and int.from_bytes(head[18:20], "little") == 0xB7
-            if not ok:
-                return f"[--target {triple}] the executable is not an aarch64 {'Mach-O' if 'darwin' in triple else 'ELF'}"
+            if not (head[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(head[4:8], "little") == 0x0100000C):
+                return f"[--target {triple}] the executable is not an aarch64 Mach-O"
     return None
 
 

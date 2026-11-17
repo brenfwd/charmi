@@ -1997,12 +1997,11 @@ Per-OS code of your own is `match target.os` or `comptime if target.is_macos()`
 (std.target, `is_linux` / `is_macos` / `is_windows`, `is_static`, `macos_min`): only the
 branch the target takes is compiled and checked, so a resource leaked on one
 OS's path is an error when building for that OS.  To build for a Mac from
-Linux, link through `zig cc`:
+Linux, link through `zig cc`; a Linux target is always static (LLVM-libc), so it needs no sysroot:
 
 ```
 CC="zig cc -target aarch64-macos" charmc build app.charmi --target aarch64-apple-darwin
-CC="zig cc -target aarch64-linux-gnu.2.35" charmc build app.charmi --target aarch64-unknown-linux-gnu
-charmc build app.charmi --static --target aarch64-unknown-linux-gnu   # static (LLVM-libc), below
+charmc build app.charmi --target aarch64-linux   # static (LLVM-libc), below
 charmc test std --target aarch64-apple-darwin --no-run   # build std's tests for macOS, run nothing
 ```
 

@@ -120,7 +120,7 @@ class StdCompileTests(unittest.TestCase):
 
     def test_same_constants_on_aarch64(self):
         ll = []
-        for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+        for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
             out = os.path.join(self.tmp.name, triple + ".ll")
             r = charmi0(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
                          os.path.join(self.tmp.name, triple)])

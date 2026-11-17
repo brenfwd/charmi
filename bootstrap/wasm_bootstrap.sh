@@ -197,8 +197,9 @@ components="core irreader target passes analysis bitwriter support x86codegen x8
 if [ -n "${CHARMI_LLVM_LINK_ARGS:-}" ]; then
     llvm_link=$CHARMI_LLVM_LINK_ARGS
 elif command -v python3 > /dev/null 2>&1; then
-    # charmc's own words (the `--link-arg=` prefix taken off for clang).
-    llvm_link=$(CHARMI_LLVM_CONFIG=$LLVM_CONFIG python3 -I tools/llvm_config.py --link static | sed 's/--link-arg=//g') \
+    # charmc's own words (the `--link-arg=` prefix taken off for clang): the host's C library, also for the
+    # later stages (CHARMI_HOST_GLIBC_LINK below) until charmc's LLVM is built against LLVM-libc (slice 3).
+    llvm_link=$(CHARMI_LLVM_CONFIG=$LLVM_CONFIG python3 -I tools/llvm_config.py --link glibc | sed 's/--link-arg=//g') \
         || die "tools/llvm_config.py failed"
 else
     # shellcheck disable=SC2086
@@ -298,7 +299,7 @@ for n in $stages; do
     # shellcheck disable=SC2086
     # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.  `--stop-after
     # head` (the tests' charmc) uses it.
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC $nocache $split \
+    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC CHARMI_HOST_GLIBC_LINK=1 $nocache $split \
         "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
         || die "$n failed"
     case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac

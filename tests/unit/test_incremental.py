@@ -439,8 +439,8 @@ class InvalidationTests(unittest.TestCase):
     def test_environment_cc_is_part_of_the_key(self) -> None:
         lab = Lab(self)
         lab.build()
-        fake = lab.path("fake-cc.sh")
-        lab.write({"fake-cc.sh": '#!/bin/sh\nexec cc "$@"\n'})
+        fake = lab.path("fake/clang")  # a static link needs clang (staticlink.is_clang reads the name)
+        lab.write({"fake/clang": '#!/bin/sh\nexec clang "$@"\n'})
         os.chmod(fake, 0o755)
         r = lab.build(env={"CC": fake})
         self.assertEqual(hits(r), (0, 1))

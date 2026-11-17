@@ -189,7 +189,7 @@ class SmokeTests(CodegenTestCase):
     def test_cross_target_emits_foreign_ir(self):
         ll = os.path.join(self.tmp, "cross.ll")
         out = os.path.join(self.tmp, "cross")
-        proc = run_cli(["build", "tests/run/hello.charmi", "--target=aarch64-unknown-linux-gnu",
+        proc = run_cli(["build", "tests/run/hello.charmi", "--target=aarch64-unknown-linux-llvm",
                         "-o", out, "--emit-llvm=" + ll, "--error-format=short"])
         # Linking needs an aarch64 sysroot, which the host may lack: either it
         # links, or it fails cleanly with D002.
@@ -197,7 +197,7 @@ class SmokeTests(CodegenTestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("error[D002]", proc.stderr)
         with open(ll, encoding="utf-8") as f:
-            self.assertIn('target triple = "aarch64-unknown-linux-gnu"', f.read())
+            self.assertIn('target triple = "aarch64-unknown-linux-llvm"', f.read())
 
 
 class MemoryTests(CodegenTestCase):

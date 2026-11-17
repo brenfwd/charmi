@@ -3,7 +3,10 @@
 
     tools/llvm_config.py                 version, include dir and link words
     tools/llvm_config.py --check         fails unless the LLVM found is the pinned major.minor
-    tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default)
+    tools/llvm_config.py --link static   the `--link-arg=` words for charmc (default); on Linux a static link
+                                         against LLVM-libc (libstdc++.a, libgcc_eh.a, tools/compress_build.py)
+    tools/llvm_config.py --link glibc    static LLVM libraries, the system's C and C++ libraries (a host
+                                         compiler's link: wasm_bootstrap.sh stage 1)
     tools/llvm_config.py --link dynamic  the same against the shared libLLVM
     tools/llvm_config.py --include       the include directory (for bindgen)
     tools/llvm_config.py --version       the version
@@ -27,6 +30,7 @@ import subprocess
 import sys
 
 PIN = (22, 1)
+LINK_MODES = ("static", "glibc", "dynamic")
 FALLBACK = (21, 1)
 
 # The LLVM components std.llvm needs (checklist item 4): IR, the IR
@@ -151,12 +155,46 @@ def link_words(config: str, mode: str) -> list[str]:
         return words
     words += run_config(config, ["--ldflags"]).split()
     words += run_config(config, ["--link-static", "--libs"] + COMPONENTS).split()
+    if mode == "static":
+        return words + llvm_libc_runtime_words()
     words.append("-Wl,--as-needed")
     libdir = run_config(config, ["--libdir"])
     for w in run_config(config, ["--link-static", "--system-libs"]).split():
         words += system_lib_words(w, libdir)
     words.append("-lstdc++")
     return words
+
+
+def gcc_archive(name: str) -> str:
+    """The path of GCC's static archive ``name`` (libstdc++.a, libgcc_eh.a): upstream LLVM's libraries are built
+    against libstdc++."""
+    for cc in ("gcc", "cc", "clang"):
+        if shutil.which(cc) is None:
+            continue
+        r = subprocess.run([cc, "-print-file-name=" + name], capture_output=True, text=True, timeout=30)
+        path = r.stdout.strip()
+        if r.returncode == 0 and os.path.isabs(path) and os.path.isfile(path):
+            return path
+    raise RuntimeError(f"no {name} (install the GCC C++ runtime, e.g. `libstdc++-dev`)")
+
+
+def llvm_libc_runtime_words() -> list[str]:
+    """What LLVM's static libraries need beyond LLVM-libc in charmc's static Linux link (dlopen plan, slice 2):
+    libstdc++ and its unwinder as archives, and zlib and zstd built against LLVM-libc (tools/compress_build.py).
+    libc's own libraries (rt, dl, m) are LLVM-libc's; libxml2 is not used by the components linked."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import compress_build
+    import staticlink
+    arch = os.uname().machine.replace("arm64", "aarch64")
+    libc_dir, why = staticlink.find_libc(arch, None)
+    if libc_dir == "":
+        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
+    entry = compress_build.entry_path(arch, compress_build.cache_root(), libc_dir)
+    if not os.path.isfile(os.path.join(entry, "COMPLETE")):
+        raise RuntimeError(f"no zlib/zstd entry {entry}: run `make vendored`")
+    lib = os.path.join(entry, "lib")
+    return [gcc_archive("libstdc++.a"), gcc_archive("libgcc_eh.a"), os.path.join(lib, "libz.a"),
+            os.path.join(lib, "libzstd.a")]
 
 
 def darwin_link_words(config: str, mode: str) -> list[str]:
@@ -247,8 +285,8 @@ def main(argv: list[str]) -> int:
         if a in ("--check", "--include", "--version", "--config"):
             mode = a
         elif a == "--link":
-            if i + 1 >= len(argv) or argv[i + 1] not in ("static", "dynamic"):
-                print("llvm_config.py: --link takes `static` or `dynamic`", file=sys.stderr)
+            if i + 1 >= len(argv) or argv[i + 1] not in LINK_MODES:
+                print("llvm_config.py: --link takes `static`, `glibc` or `dynamic`", file=sys.stderr)
                 return 2
             mode = "--link"
             link = argv[i + 1]
@@ -260,8 +298,8 @@ def main(argv: list[str]) -> int:
             print(f"llvm_config.py: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    if link not in ("static", "dynamic"):
-        print("llvm_config.py: CHARMI_LLVM_LINK must be `static` or `dynamic`", file=sys.stderr)
+    if link not in LINK_MODES:
+        print("llvm_config.py: CHARMI_LLVM_LINK must be `static`, `glibc` or `dynamic`", file=sys.stderr)
         return 2
     config = find_config()
     if config is None:

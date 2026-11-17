@@ -453,7 +453,7 @@ class TargetTests(unittest.TestCase):
         # Linux targets; `struct stat`'s layout is each target's C headers'
         # (sys.c_layout, D-458: glibc's st_mode at 24 on x86-64, 16 on aarch64).
         found = []
-        for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+        for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
             out = os.path.join(self.tmp.name, triple + ".ll")
             r = charmi0(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
                          os.path.join(self.tmp.name, triple)])

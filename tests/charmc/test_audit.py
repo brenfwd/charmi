@@ -1,4 +1,4 @@
-"""Tests for `charmi audit` on [build] c_sources, system_libs, and generate (phase 12h)."""
+"""Tests for `charmi audit` on [build] c_sources and generate (phase 12h)."""
 
 from __future__ import annotations
 
@@ -36,7 +36,6 @@ class AuditBuildTests(unittest.TestCase):
             '[package]\nname = "dep"\nversion = "0.1.0"\n'
             '[build]\n'
             'c_sources = ["c/*.c"]\n'
-            'system_libs = ["sqlite3"]\n'
             '[[build.generate]]\n'
             'name = "depgen"\n'
             'module = "gen.make"\n'
@@ -105,14 +104,13 @@ class AuditBuildTests(unittest.TestCase):
             timeout=120,
         )
 
-    def test_audit_lists_c_sources_system_libs_and_generators(self) -> None:
+    def test_audit_lists_c_sources_and_generators(self) -> None:
         app = self.make_pkg()
         r = self.run_audit(cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("c source src/*.c", r.stdout)
         self.assertIn("generator tables (module tools.tables)", r.stdout)
         self.assertIn("c source c/*.c", r.stdout)
-        self.assertIn("system lib sqlite3", r.stdout)
         self.assertIn("generator depgen (module gen.make)", r.stdout)
 
     def test_audit_json_reports_native_and_generators_for_root_and_deps(self) -> None:
@@ -124,7 +122,6 @@ class AuditBuildTests(unittest.TestCase):
         kinds_names = {(e["kind"], e["name"]) for e in ffi}
         self.assertIn(("c_source", "src/*.c"), kinds_names)
         self.assertIn(("c_source", "c/*.c"), kinds_names)
-        self.assertIn(("system_lib", "sqlite3"), kinds_names)
         self.assertIn(("generator", "tables"), kinds_names)
         self.assertIn(("generator", "depgen"), kinds_names)
 

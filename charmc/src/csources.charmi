@@ -1,20 +1,18 @@
-// csources: C sources and system libraries of `[build]` (phase 12h, D-2058..).
+// csources: C sources of `[build]` (phase 12h, D-2058..).
 //
 // `[build] c_sources = ["src/*.c"]` names C files (paths and `*` / `**` globs
 // relative to charmi.toml) that the link's C compiler (`$CC`, else clang, else
 // cc: the compiler the program is linked with) compiles to objects and links
 // into the program; `c_include` adds `-I` directories, `c_flags` a short
-// checked list of flags; `system_libs = ["sqlite3"]` runs `pkg-config --cflags
-// --libs NAME` for each name (its `-I` / `-D` go to the C compiler, the rest to
-// the link).
+// checked list of flags.
 //
 // The manifest's keys travel with the other link arguments as marker words
 // (first byte 1, `manifest_words`), so a `build` hit that replays the link
-// arguments replays them too; `resolve` turns the markers into object paths and
-// libraries at every link, so nothing is stale: the glob, the files and
-// `pkg-config` are asked again each time.  What is cached is the work: one
+// arguments replays them too; `resolve` turns the markers into object paths at
+// every link, so nothing is stale: the glob and the files are read again each
+// time.  What is cached is the work: one
 // object per C file in the build cache's `obj` namespace, keyed by the file's
-// path and hash, the flags (the `pkg-config` answer included), the target, the
+// path and hash, the flags, the target, the
 // optimization level and the C compiler; the entry also lists the headers the
 // compiler read (`-MMD`) with their hashes, so a header edit is a miss and a
 // compile with an unchanged set of files a hit.
@@ -44,8 +42,6 @@ const W_PKG: []u8 = "\x01pkg="
 const W_SRC: []u8 = "\x01src="
 const W_INC: []u8 = "\x01inc="
 const W_FLAG: []u8 = "\x01flag="
-const W_LIB: []u8 = "\x01lib="
-const W_FALL: []u8 = "\x01fall="
 
 fn put(out: &mut List(u8), s: []u8) Abort!void {
     oom(out.extend_from_slice(s))
@@ -69,15 +65,15 @@ fn push_slice(out: &mut List([]u8), s: []u8) Abort!void {
 
 // -- the manifest's words ------------------------------------------------------------------------
 
-/// The marker words of manifest `m`'s `c_sources`, `c_include`, `c_flags` and
-/// `system_libs` into `out` (nothing for a manifest without `c_sources` and
-/// `system_libs`, so the common case's link arguments do not change).
+/// The marker words of manifest `m`'s `c_sources`, `c_include` and `c_flags`
+/// into `out` (nothing for a manifest without `c_sources`, so the common
+/// case's link arguments do not change).
 pub fn manifest_words(ds: &Diagnostics, m: &project.Manifest, out: &mut List(u8)) Abort!void {
     manifest_words_for(ds, m, None, out)
 }
 
 /// Same as `manifest_words`, merging `[targets."TRIPLE"]` overrides for `c_flags`
-/// and `system_libs` when `triple` matches a target entry in `m`.
+/// when `triple` matches a target entry in `m`.
 pub fn manifest_words_for(
     ds: &Diagnostics,
     m: &project.Manifest,
@@ -88,8 +84,7 @@ pub fn manifest_words_for(
         Some(tg) => project.target_spec(ds, m, tg),
         None => None,
     }
-    let has_ts_libs = match ts { Some(s) => s.system_libs.len() > 0, None => false }
-    if m.c_sources.len() == 0 and m.system_libs.len() == 0 and not has_ts_libs { return Ok() }
+    if m.c_sources.len() == 0 { return Ok() }
     var abs = List(u8).init(ds.alloc())
     defer abs.deinit()
     let dir = ds.get_text(m.dir)
@@ -98,16 +93,8 @@ pub fn manifest_words_for(
     for t in m.c_sources.as_slice() { word2(out, W_SRC, ds.get_text(t))? }
     for t in m.c_include.as_slice() { word2(out, W_INC, ds.get_text(t))? }
     for t in m.c_flags.as_slice() { word2(out, W_FLAG, ds.get_text(t))? }
-    for t in m.system_libs.as_slice() { word2(out, W_LIB, ds.get_text(t))? }
-    for fb in m.system_lib_links.as_slice() {
-        put(out, W_FALL)?
-        put(out, ds.get_text(fb.name))?
-        put(out, "=")?
-        word(out, ds.get_text(fb.link))?
-    }
     if ts is Some(s) {
         for t in s.c_flags.as_slice() { word2(out, W_FLAG, ds.get_text(t))? }
-        for t in s.system_libs.as_slice() { word2(out, W_LIB, ds.get_text(t))? }
     }
     Ok()
 }
@@ -124,8 +111,8 @@ pub fn has_native(words: []u8) bool {
 }
 
 /// Replaces the marker words of `words` in `out` by what they stand for: the
-/// objects of the C files (compiled into `tmp`, or taken from the cache) and
-/// the libraries `pkg-config` names; other words pass through.  Every file
+/// objects of the C files (compiled into `tmp`, or taken from the cache);
+/// other words pass through.  Every file
 /// made in `tmp` is appended (NUL words) to `made` for `remove_made`.  False
 /// after a diagnostic (D019).
 pub fn resolve(
@@ -187,9 +174,8 @@ fn value_of(w: []u8, key: []u8) ?[]u8 {
     if mem.starts_with(w, key) { w.slice(key.len, w.len) } else { None }
 }
 
-// One package's marker words (`dir=` first): its system libraries, then its
-// C files: objects appended to `out` as link words, the libraries' link flags
-// too.
+// One package's marker words (`dir=` first): its C files' objects appended to
+// `out` as link words.
 fn build_group(
     env: &Env,
     opts: &Options,
@@ -208,15 +194,6 @@ fn build_group(
     }
     var cflags = List(u8).init(ds.alloc())
     defer cflags.deinit()
-    // The libraries' words follow the objects on the link line.
-    var libwords = List(u8).init(ds.alloc())
-    defer libwords.deinit()
-    for w in group {
-        if value_of(w, W_LIB) is Some(lib) {
-            if not syslibs_ok(opts, ds)? { return Ok(false) }
-            if not pkg_config(env, ds, lib, group, &mut cflags, &mut libwords)? { return Ok(false) }
-        }
-    }
     var files = List(u8).init(ds.alloc())
     defer files.deinit()
     for w in group {
@@ -227,7 +204,6 @@ fn build_group(
         }
     }
     if files.len() == 0 {
-        put(out, libwords.as_slice())?
         return Ok(true)
     }
     for w in group {
@@ -262,27 +238,7 @@ fn build_group(
             return Ok(false)
         }
     }
-    put(out, libwords.as_slice())?
     Ok(true)
-}
-
-// `system_libs` asks the host's pkg-config, whose paths are the host's: not
-// for a cross target (D-2060) or static LLVM-libc links.
-fn syslibs_ok(opts: &Options, ds: &mut Diagnostics) Abort!bool {
-    if opts.static ?? false {
-        let msg = ds.text(
-            "`[build] system_libs` is not supported for `--static` links yet: pkg-config resolves dynamic libraries",
-        )?
-        let _ = report(ds, msg, "omit `--static`, or name static archives in `link_args`")?
-        return Ok(false)
-    }
-    let tg = opts.target ?? ""
-    if tg.len == 0 or mem.eql(tg, targets.host_triple_guess()) { return Ok(true) }
-    let msg = ds.text(
-        "`[build] system_libs` is not supported with `--target` yet: pkg-config would answer for the host",
-    )?
-    let _ = report(ds, msg, "name the target's libraries in `link_args`")?
-    Ok(false)
 }
 
 // Whether `path` (an existing file or directory) really lies below `dir`
@@ -528,145 +484,6 @@ pub fn expand(
     let msg = ds.since(m)
     let _ = report_code(ds, code, msg, "check the path (relative to charmi.toml)")?
     Ok(false)
-}
-
-// -- system libraries ----------------------------------------------------------------------------
-
-// A library name pkg-config takes: letters, digits and `._+-`, not starting
-// with `-` (so it is never an option).
-fn lib_name_ok(n: []u8) bool {
-    if n.len == 0 or n[0] == 45 { return false }
-    for b in n {
-        let ok = (b >= 48 and b <= 57) or
-            (b >= 65 and b <= 90) or
-            (b >= 97 and b <= 122) or
-            b == 46 or
-            b == 95 or
-            b == 43 or
-            b == 45
-        if not ok { return false }
-    }
-    true
-}
-
-/// Appends `-l<link>` for each `[build.system_libs.<lib>] link` fallback in `group`; true when at least one was given.
-fn add_fallback_links(lib: []u8, group: [][]u8, link: &mut List(u8)) Abort!bool {
-    var any = false
-    for w in group {
-        if value_of(w, W_FALL) is Some(rest) {
-            if mem.starts_with(rest, lib) and
-                rest.len > lib.len and
-                *(rest.get(lib.len) ?? &0) == b'=' {
-                let l = rest.slice(lib.len + 1, rest.len) ?? ""
-                if l.len > 0 {
-                    word2(link, "-l", l)?
-                    any = true
-                }
-            }
-        }
-    }
-    Ok(any)
-}
-
-// `pkg-config --cflags --libs NAME`: its `-I`, `-D` and `-isystem` words
-// into `cflags` (for the C compiler), the others into `link` (for the
-// link).  When pkg-config or the `.pc` file is missing and `[build.system_libs.NAME] link`
-// is given, falls back to `-l...` (D-2312); else D019.
-fn pkg_config(
-    env: &Env,
-    ds: &mut Diagnostics,
-    lib: []u8,
-    group: [][]u8,
-    cflags: &mut List(u8),
-    link: &mut List(u8),
-) Abort!bool {
-    if not lib_name_ok(lib) {
-        let m = ds.mark()
-        ds.push("`")?
-        ds.push(lib)?
-        ds.push("` in `[build] system_libs` is not a pkg-config package name")?
-        let msg = ds.since(m)
-        let _ = report(
-            ds,
-            msg,
-            "write the name of a `.pc` file (letters, digits and `._+-`, no version), e.g. `system_libs = [\"sqlite3\"]`; `pkg-config --list-all` lists them",
-        )?
-        return Ok(false)
-    }
-    if not driver.which(env, "pkg-config") {
-        if add_fallback_links(lib, group, link)? { return Ok(true) }
-        let m = ds.mark()
-        ds.push("system library `")?
-        ds.push(lib)?
-        ds.push("` cannot be looked up: `pkg-config` is not installed")?
-        let msg = ds.since(m)
-        let _ = report(
-            ds,
-            msg,
-            "install it (apt: pkg-config, brew: pkgconf), or give `[build.system_libs.NAME] link = [\"NAME\"]` (or `[build] link_args`)",
-        )?
-        return Ok(false)
-    }
-    var cmd = List(u8).init(ds.alloc())
-    defer cmd.deinit()
-    word(&mut cmd, "pkg-config")?
-    word(&mut cmd, "--cflags")?
-    word(&mut cmd, "--libs")?
-    word(&mut cmd, lib)?
-    var text = List(u8).init(ds.alloc())
-    defer text.deinit()
-    var errs = List(u8).init(ds.alloc())
-    defer errs.deinit()
-    let st = driver.run_tool_split(
-        env,
-        cmd.as_slice(),
-        "pkg-config",
-        &mut text,
-        Some(&mut errs),
-        ds,
-    )?
-        ?? return Ok(false)
-    if st != 0 {
-        if add_fallback_links(lib, group, link)? { return Ok(true) }
-        let m = ds.mark()
-        ds.push("system library `")?
-        ds.push(lib)?
-        ds.push("` not found")?
-        let msg = ds.since(m)
-        let id = report(
-            ds,
-            msg,
-            "install its development package (for example apt: libsqlite3-dev) or point PKG_CONFIG_PATH at the directory of its `.pc` file; without pkg-config, give `[build.system_libs.NAME] link = [\"NAME\"]` or `link_args = [\"-lNAME\"]`",
-        )?
-        let t = ds.text(errs.as_slice())?
-        if errs.len() > 0 { ds.add_note(id, t)? }
-        return Ok(false)
-    }
-    let s = text.as_slice()
-    var i: usize = 0
-    var pending: bool = false
-    while i < s.len {
-        while i < s.len and s[i] <= 32 { i += 1 }
-        var j = i
-        while j < s.len and s[j] > 32 { j += 1 }
-        let tok = s.slice(i, j) ?? ""
-        i = j
-        if tok.len == 0 { continue }
-        if pending {
-            word(cflags, tok)?
-            pending = false
-        } else if tok is "-I" | "-isystem" {
-            word(cflags, tok)?
-            pending = true
-        } else if mem.starts_with(tok, "-I") or
-            mem.starts_with(tok, "-D") or
-            mem.starts_with(tok, "-isystem") {
-            word(cflags, tok)?
-        } else {
-            word(link, tok)?
-        }
-    }
-    Ok(true)
 }
 
 // -- one C file ----------------------------------------------------------------------------------
