@@ -35,6 +35,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (the pin lives in third_party/deps.toml)
+import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: lock, clang, libc recipe)
 import staticlink  # noqa: E402
 
@@ -110,23 +111,20 @@ def build(target: str, cache: str, libc_dir: str) -> str:
     clang, lrecipe, rhash = recipe_of(target, libc_dir)
     entry = os.path.join(cache, entry_name(target, rhash))
     os.makedirs(cache, exist_ok=True)
-    if os.path.isfile(os.path.join(entry, "COMPLETE")):
+    if cache_entry.is_complete(entry):
         return entry
-    lock = ob.lock_entry(entry)
-    try:
-        if os.path.isfile(os.path.join(entry, "COMPLETE")):
+    with cache_entry.exclusive(entry):
+        if cache_entry.is_complete(entry):
             return entry
         return build_locked(target, libc_dir, clang, lrecipe, rhash, entry)
-    finally:
-        os.close(lock)
 
 
 def build_locked(target: str, libc_dir: str, clang: str, lrecipe: str, rhash: str, entry: str) -> str:
     src = deps.fetch("sqlite", deps.manifest())
     build_dir = entry + ".build"
     shutil.rmtree(build_dir, ignore_errors=True)
-    shutil.rmtree(entry, ignore_errors=True)
     os.makedirs(build_dir)
+    final, entry = entry, cache_entry.stage_dir(entry)
     obj = os.path.join(build_dir, "sqlite3.o")
     flags = compile_flags(target, libc_dir, "" if target == HOST else ob.clang_resource_dir(clang))
     env = dict(os.environ, SOURCE_DATE_EPOCH=ob.SOURCE_DATE_EPOCH, LC_ALL="C")
@@ -140,8 +138,9 @@ def build_locked(target: str, libc_dir: str, clang: str, lrecipe: str, rhash: st
         f.write("SQLite " + SQLITE_VERSION + " (" + target + ", libc " + lrecipe + ", recipe " + rhash + ")\n")
     with open(os.path.join(entry, "COMPLETE"), "w", encoding="utf-8") as f:
         f.write("ok\n")
+    cache_entry.publish(entry, final)
     shutil.rmtree(build_dir, ignore_errors=True)
-    return entry
+    return final
 
 
 def host_lib_dir() -> str:

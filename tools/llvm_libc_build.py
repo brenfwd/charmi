@@ -58,6 +58,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 # The pinned llvm-project commit: LLVM-libc is built from LLVM's main branch
@@ -247,8 +248,18 @@ def fetch_tree(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) -> str:
     marker = os.path.join(out, ".fetched-" + LLVM_COMMIT[:12])
     if os.path.isfile(marker):
         return root
+    with cache_entry.exclusive(out):
+        if not os.path.isfile(marker):
+            fetch_into_stage(out, dirs, files)
+    return root
+
+
+def fetch_into_stage(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) -> None:
+    """Fetches ``fetch_tree``'s checkout into a staging directory and renames it to ``out`` (the marker is absent,
+    so whatever is at ``out`` is a leftover)."""
     git = git_tool()
-    shutil.rmtree(out, ignore_errors=True)
+    final, out = out, cache_entry.stage_dir(out)
+    root = os.path.join(out, SRC_PREFIX.rstrip("/"))
     os.makedirs(root)
     sys.stderr.write("llvm_libc_build: fetching llvm-project " + LLVM_COMMIT + " from " + LLVM_REPO + "\n")
 
@@ -269,9 +280,9 @@ def fetch_tree(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) -> str:
         if not os.path.isfile(os.path.join(root, f)):
             sys.exit("llvm_libc_build: the checkout has no " + f)
     shutil.rmtree(os.path.join(root, ".git"))
-    with open(marker, "w", encoding="utf-8") as f:
+    with open(os.path.join(out, ".fetched-" + LLVM_COMMIT[:12]), "w", encoding="utf-8") as f:
         f.write(LLVM_COMMIT + "\n")
-    return root
+    cache_entry.publish(out, final, replace=True)
 
 
 def patched_paths(patch: str) -> list[str]:
@@ -312,12 +323,15 @@ def patched_source(cache: str) -> str:
     marker = os.path.join(out, ".patched")
     if os.path.isfile(marker):
         return root
-    shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(out)
-    shutil.copytree(pristine, root, symlinks=True)
-    apply_patches(root)
-    with open(marker, "w", encoding="utf-8") as f:
-        f.write("\n".join(os.path.basename(p) for p in patch_files()) + "\n")
+    with cache_entry.exclusive(out):
+        if not os.path.isfile(marker):
+            stage = cache_entry.stage_dir(out)
+            staged_root = os.path.join(stage, SRC_PREFIX.rstrip("/"))
+            shutil.copytree(pristine, staged_root, symlinks=True)
+            apply_patches(staged_root)
+            with open(os.path.join(stage, ".patched"), "w", encoding="utf-8") as f:
+                f.write("\n".join(os.path.basename(p) for p in patch_files()) + "\n")
+            cache_entry.publish(stage, out, replace=True)
     return root
 
 
@@ -370,22 +384,32 @@ def build(arch: str, cache: str, jobs: int, keep: bool, source: str | None = Non
     if source is not None:
         # A developer's tree (`--source`): an incremental build into the
         # entry `<version>-<arch>-dev`, its build directory kept.
-        entry = os.path.join(cache, LLVM_LABEL + "-" + arch + "-dev")
-        src = source
-        build_dir = entry + ".build"
-        shutil.rmtree(entry, ignore_errors=True)
-        os.makedirs(build_dir, exist_ok=True)
-        keep = True
+        final = os.path.join(cache, LLVM_LABEL + "-" + arch + "-dev")
     else:
-        entry = os.path.join(cache, entry_name(arch))
-        if os.path.isfile(os.path.join(entry, "COMPLETE")) and staticlink.check_dir(entry, arch) == "":
-            sys.stderr.write("llvm_libc_build: " + entry + " is complete\n")
-            return entry
-        src = patched_source(cache)
-        build_dir = entry + ".build"
+        final = os.path.join(cache, entry_name(arch))
+        if is_complete_entry(final, arch):
+            sys.stderr.write("llvm_libc_build: " + final + " is complete\n")
+            return final
+    with cache_entry.exclusive(final):
+        if source is None and is_complete_entry(final, arch):
+            return final
+        return build_locked(arch, cache, jobs, keep, source, final)
+
+
+def is_complete_entry(entry: str, arch: str) -> bool:
+    return cache_entry.is_complete(entry) and staticlink.check_dir(entry, arch) == ""
+
+
+def build_locked(arch: str, cache: str, jobs: int, keep: bool, source: str | None, final: str) -> str:
+    src = source if source is not None else patched_source(cache)
+    build_dir = final + ".build"
+    if source is None:
         shutil.rmtree(build_dir, ignore_errors=True)
-        shutil.rmtree(entry, ignore_errors=True)
         os.makedirs(build_dir)
+    else:
+        os.makedirs(build_dir, exist_ok=True)  # an incremental build in a developer's tree keeps it
+        keep = True
+    entry = cache_entry.stage_dir(final)
     triple = TRIPLE[arch]
     kernel = os.path.join(build_dir, "kernel-headers")
     shutil.rmtree(kernel, ignore_errors=True)
@@ -439,9 +463,10 @@ def build(arch: str, cache: str, jobs: int, keep: bool, source: str | None = Non
         sys.exit("llvm_libc_build: the install is incomplete: " + why)
     with open(os.path.join(entry, "COMPLETE"), "w", encoding="utf-8") as f:
         f.write("ok\n")
+    cache_entry.publish(entry, final, replace=True)  # a leftover that fails check_dir is not kept
     if not keep:
         shutil.rmtree(build_dir, ignore_errors=True)
-    return entry
+    return final
 
 
 def main(argv: list[str]) -> int:
