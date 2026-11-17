@@ -396,6 +396,22 @@ fn named(comptime E: type, word: []u8) ?E {
 ```
 
 
+**Function types and calls from a tuple** (decision fn-type-reflection). For a closure or `fn` type `F`, `F.params: type` is its parameter types as a tuple type (`fn(u32, []u8) bool` gives `(u32, []u8)`, `fn() R` gives `()`; a `fn` type keeps no parameter names), beside `F.result`; on any other type it is `N004`. A `T.decls` row `d` has `d.name`, `d.is_fn`, `d.is_method` and `d.ty: type`, a function's `fn` type (a method's first parameter is its `self`: `fn(&Kv, u32) []u8`), `void` for a constant and for a function with no run-time type (generic, comptime-only, an intrinsic). `@call(f, args)` calls `f` with the elements of the tuple `args` as its arguments, and `@call(x, name, args)` is the method call `x.name(..)` with them, `name` a comptime `[]u8` (usually `f.name` or `d.name` of a `comptime for`); `{}` passes no argument. `args` is evaluated once, before the callee; its elements are moved into the call (a linear element is consumed by it) and each is checked against its parameter as in a call written by hand, so a count or type mismatch is the same `T002` / `T001`. An `args` that is not a tuple is `T001`, and a wrong number of `@call` arguments `T002`, each with a help that shows both forms. Together they let comptime code walk a struct of `fn` fields (a service declaration) and call an implementation's methods with decoded arguments:
+
+```
+const KvService = struct { get: fn(u32) []u8, put: fn(u32, u32) u32 }
+
+fn dispatch(comptime S: type, impl: &mut Kv, r: &mut Reader) Error!void {
+    comptime for f in S.fields {
+        if r.method() == f.name {
+            let args = r.read(f.ty.params)?     // `(u32,)` for `get`
+            return r.reply(@call(impl, f.name, args))
+        }
+    }
+    Err(Error.NoSuchMethod)
+}
+```
+
 ### 3.3 Closures
 
 `fn |captures| (params) Ret { body }`. Captures are listed explicitly: `x` (move), `var x` (move into a copy the closure may change), `&x` (borrow), `&mut x`. A closure without captures may leave out the empty list: `fn (params) Ret { body }` (a `{` on the same line after the parameter list and the optional result type makes `fn (` a closure, not a function type; in a `no_struct` context, such as a declaration's result type or an `if` head, `fn (` is always a type; D-1831).
