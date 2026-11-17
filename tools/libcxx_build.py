@@ -82,10 +82,11 @@ OPTIONS = (
 )
 # Option overrides by profile (a recipe input): "llvm" is the C++ runtime LLVM, clang and lld are built against
 # (tools/llvm_static_build.py): they use <sstream> and <locale>, as upstream's libcxx/cmake/caches/Generic-llvm-libc.cmake
-# leaves them.  Wide characters stay off: LLVM-libc has no swprintf, and LLVM uses wide strings only on Windows.
+# leaves them, wide characters included (llvm/Support/ConvertUTF.h uses std::wstring on every OS; swprintf is one of
+# LLVM-libc's experimental entrypoints, which tools/llvm_libc_build.py enables).
 PROFILES: dict[str, dict[str, str]] = {
     "": {},
-    "llvm": {"LIBCXX_ENABLE_LOCALIZATION": "ON", "LIBCXX_ENABLE_UNICODE": "ON"},
+    "llvm": {"LIBCXX_ENABLE_LOCALIZATION": "ON", "LIBCXX_ENABLE_UNICODE": "ON", "LIBCXX_ENABLE_WIDE_CHARACTERS": "ON"},
 }
 
 

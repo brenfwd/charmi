@@ -115,6 +115,9 @@ COMMON_FLAGS = (
 LIBC_FLAGS = (
     "-DLLVM_ENABLE_RUNTIMES=libc;compiler-rt",
     "-DLLVM_LIBC_FULL_BUILD=ON",
+    # swprintf (libc++ with wide characters, which LLVM's ConvertUTF.h needs), regex, getaddrinfo: upstream's
+    # libcxx/cmake/caches/Generic-llvm-libc.cmake turns these on too.
+    "-DLLVM_LIBC_ENABLE_EXPERIMENTAL_ENTRYPOINTS=ON",
     "-DLIBC_INCLUDE_BENCHMARKS=OFF",
     "-DLLVM_LIBC_INCLUDE_SCUDO=ON",
     "-DRUNTIMES_USE_LIBC=llvm-libc",  # scudo (and the runtimes) against the in-tree libc headers

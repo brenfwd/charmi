@@ -1,7 +1,7 @@
 #!/bin/sh
 # Regenerates std/llvm/c.charmi, std.llvm's raw LLVM-C bindings, with
 # `charmc bindgen` (phase 8a, decisions D-471) from std/llvm/llvm_c.h and
-# the headers of the pinned LLVM (tools/llvm_config.py: 22.1).
+# the headers of the pinned LLVM (third_party/deps.toml [llvm]: 24 main).
 #
 #   tools/gen_std_llvm.sh [OUT.charmi]     (default std/llvm/c.charmi)
 #

@@ -70,7 +70,7 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("-llvm-", libcxx_build.entry_name("x86_64", llvm, False, "llvm"))
         self.assertEqual(dict(libcxx_build.options("llvm"))["LIBCXX_ENABLE_LOCALIZATION"], "ON")
         self.assertEqual(dict(libcxx_build.options(""))["LIBCXX_ENABLE_LOCALIZATION"], "OFF")
-        self.assertEqual(dict(libcxx_build.options("llvm"))["LIBCXX_ENABLE_WIDE_CHARACTERS"], "OFF")
+        self.assertEqual(dict(libcxx_build.options("llvm"))["LIBCXX_ENABLE_WIDE_CHARACTERS"], "ON")
 
     def test_check_entry_names_what_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as d:
