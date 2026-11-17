@@ -349,7 +349,7 @@ class LinkTests(unittest.TestCase):
         self.d = self.tmp.name
         self.cc = make_fake_cc(self.d)
         self.log = os.path.join(self.d, "cc.log")
-        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log}
+        self.env = {"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI_LINKER": "cc"}  # the `$CC` link's command (charmc links in process unless `CHARMI_LINKER=cc`)
 
     def build(self, arch: str, src: str, extra: list[str] | None = None, libc_extra: tuple[str, ...] = (),
               skip: tuple[str, ...] = (), env: dict[str, str] | None = None):
@@ -495,7 +495,7 @@ class SymbolTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = self.tmp.name
         self.cc = make_fake_cc(self.d)
-        self.env = {"CC": self.cc, "FAKE_CC_LOG": os.path.join(self.d, "cc.log")}
+        self.env = {"CC": self.cc, "FAKE_CC_LOG": os.path.join(self.d, "cc.log"), "CHARMI_LINKER": "cc"}  # the `$CC` link's command (charmc links in process unless `CHARMI_LINKER=cc`)
 
 
     @slow

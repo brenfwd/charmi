@@ -691,7 +691,7 @@ class ProfileTests(CharmiTest):
         self.assertTrue(os.path.exists(os.path.join(pkg, "target", "fast", "hello")))
         r = self.charmi("build", "-v", "--profile", "faster", cwd=pkg)  # -O3: its own entry
         self.assertIn("Compiling hello", r.stderr)
-        r = self.charmi("build", "-v", "-O3", cwd=pkg)  # dev at -O3 is faster's settings in another directory
+        r = self.charmi("build", "-v", "--release", "-O3", cwd=pkg)  # faster's settings (LTO too) in another directory
         self.assertNotIn("Compiling", r.stderr)
 
     def test_profile_typos(self) -> None:

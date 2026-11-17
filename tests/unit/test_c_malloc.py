@@ -193,7 +193,7 @@ class LinkTests(unittest.TestCase):
 
     def link(self, libc: str, extra: list[str]):
         r = charmi0(["build", self.src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "out")] + extra,
-                    env_extra={"CC": self.cc, "FAKE_CC_LOG": self.log})
+                    env_extra={"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI_LINKER": "cc"})
         cmd: list[str] = []
         if os.path.exists(self.log):
             with open(self.log, encoding="utf-8") as f:

@@ -267,6 +267,7 @@ class LinkTests(unittest.TestCase):
             env = dict(os.environ)
             env["PYTHONPATH"] = ROOT
             env["CC"] = fake
+            env["CHARMI_LINKER"] = "cc"  # the `$CC` link (charmc links in process otherwise)
             first, second = LINK_FLAGS
             r = subprocess.run([*compiler.command(), "build", path, "-o", out, "--link-arg", first,
                                 "--link-arg=" + second], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
