@@ -44,7 +44,7 @@
 # only to full gates (it goes ahead of waiting smoke gates; one run at a time, run.lock).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
-# Environment: CHARMI_CI_REMOTE (default machost:performance), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
+# Environment: CHARMI_CI_REMOTE (default empty: every stage runs here), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
 # CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
@@ -142,10 +142,9 @@ export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 # ci.sh's work files go to disk, not the /tmp tmpfs (per-user quota; EDQUOT on 080eb0a0b): as in gate.sh.
 export TMPDIR=${CHARMI_CI_TMPDIR:-$HOME/.cache/charmi-tmp/ci}
 mkdir -p "$TMPDIR"
-# The CPU-budget performance stage runs on the idle Mac (D-1481, ./ci.sh --remote; here when the Mac does not answer):
-# on this host, at load 20-40, its budgets failed on load alone.  Every other stage stays on Linux: this run is the
-# full tier the gates' offloaded stages rely on.  CHARMI_CI_REMOTE= (empty) turns it off.
-export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-machost:performance}
+# Every stage runs here by default (no Mac offload); CHARMI_CI_REMOTE=HOST:STAGE,... opts back in.
+# The performance stage waits for load < 6 below instead.
+export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --"
 
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
