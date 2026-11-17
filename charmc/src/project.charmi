@@ -321,13 +321,6 @@ pub fn dep_ref(d: DepSpec) (RefKind, Text) {
     (RefKind.NoRef, diagnostics.EMPTY)
 }
 
-/// One `[build.system_libs.<name>]` fallback entry (phase 12h, D-2312): `link = ["sqlite3"]` used when
-/// `pkg-config` is not installed or has no `.pc` file for `name`.
-pub const SysLibFallback = struct {
-    pub name: Text,
-    pub link: Text,
-}
-
 /// One `[[build.generate]]` entry (D-2266): `name` the generator's name (a directory name below `target/gen/`),
 /// `module` the module whose `generate` runs, `inputs` the globs of the files it may read, `limit_steps` the
 /// comptime evaluator's quota for it.
@@ -348,7 +341,6 @@ pub const GEN_DEFAULT_STEPS: u64 = 100000000
 pub const TargetSpec = linear struct {
     pub name: Text,
     pub c_flags: List(Text),
-    pub system_libs: List(Text),
     pub link_args: List(Text),
     pub static: Flag,
     pub runner: ?Text,
@@ -359,13 +351,11 @@ pub const TargetSpec = linear struct {
         let TargetSpec {
             name: _,
             c_flags,
-            system_libs,
             link_args,
             static: _,
             runner: _,
         } = self
         c_flags.deinit()
-        system_libs.deinit()
         link_args.deinit()
     }
 }
@@ -393,13 +383,11 @@ pub const Manifest = linear struct {
     /// only the workspace root's is used.
     pub cache_remote: ?Text,
     pub link_args: List(Text),
-    /// `[build] c_sources` (globs), `c_include`, `c_flags`, `system_libs`
-    /// (phase 12h, D-2058): C compiled and linked, libraries by name.
+    /// `[build] c_sources` (globs), `c_include`, `c_flags` (phase 12h, D-2058):
+    /// C compiled and linked.
     pub c_sources: List(Text),
     pub c_include: List(Text),
     pub c_flags: List(Text),
-    pub system_libs: List(Text),
-    pub system_lib_links: List(SysLibFallback),
     /// `[[build.generate]]` (phase 12h unit 2, D-2266): the generators, in manifest order.
     pub generators: List(Generator),
     /// The globs of every generator's `inputs`, one after the other (`Generator.first_input`, `n_inputs`).
@@ -466,8 +454,6 @@ pub const Manifest = linear struct {
             c_sources: List(Text).init(alloc),
             c_include: List(Text).init(alloc),
             c_flags: List(Text).init(alloc),
-            system_libs: List(Text).init(alloc),
-            system_lib_links: List(SysLibFallback).init(alloc),
             generators: List(Generator).init(alloc),
             generator_inputs: List(Text).init(alloc),
             dependencies: List(DepSpec).init(alloc),
@@ -520,8 +506,6 @@ pub const Manifest = linear struct {
             c_sources,
             c_include,
             c_flags,
-            system_libs,
-            system_lib_links,
             generators,
             generator_inputs,
             dependencies,
@@ -553,8 +537,6 @@ pub const Manifest = linear struct {
         c_sources.deinit()
         c_include.deinit()
         c_flags.deinit()
-        system_libs.deinit()
-        system_lib_links.deinit()
         generators.deinit()
         generator_inputs.deinit()
         dependencies.deinit()
@@ -3185,7 +3167,6 @@ fn read_targets_table(
         var spec = TargetSpec {
             name: name,
             c_flags: List(Text).init(ds.alloc()),
-            system_libs: List(Text).init(ds.alloc()),
             link_args: List(Text).init(ds.alloc()),
             static: Flag.Unset,
             runner: None,
@@ -3205,7 +3186,8 @@ fn read_targets_table(
             if kt == "c_flags" {
                 read_target_list(ds, doc, cx, tn, key, ke.val, true, false, &mut spec.c_flags)?
             } else if kt == "system_libs" {
-                read_target_list(ds, doc, cx, tn, key, ke.val, false, false, &mut spec.system_libs)?
+                removed_system_libs(ds, at)?
+                ok_spec = false
             } else if kt == "link_args" {
                 read_target_list(ds, doc, cx, tn, key, ke.val, false, true, &mut spec.link_args)?
             } else if kt == "static" {
@@ -3248,7 +3230,7 @@ fn read_targets_table(
                     m1,
                     at,
                     "unknown target key",
-                    "supported `[targets.\"TRIPLE\"]` keys: `c_flags`, `system_libs`, `link_args`, `static`, `runner`",
+                    "supported `[targets.\"TRIPLE\"]` keys: `c_flags`, `link_args`, `static`, `runner`",
                 )?
                 ok_spec = false
             }
@@ -3340,6 +3322,8 @@ fn read_build_table(
                 }
                 a = ae.next
             }
+        } else if k == "system_libs" {
+            removed_system_libs(ds, key_span(ds, cx.file, "build", "system_libs"))?
         } else if c_key_index(k) is Some(ci) {
             read_c_key(ds, sp, idx, doc, cx, key, ci, en.val)?
         } else if k == "generate" {
@@ -3705,105 +3689,25 @@ fn gen_name_ok(t: []u8) bool {
     true
 }
 
-const C_KEYS: [_][]u8 = ["c_sources", "c_include", "c_flags", "system_libs"]
+const C_KEYS: [_][]u8 = ["c_sources", "c_include", "c_flags"]
 
 const C_KEY_HELPS: [_][]u8 = [
     "write e.g. `c_sources = [\"src/*.c\"]` (paths and `*` globs relative to charmi.toml)",
     "write e.g. `c_include = [\"include\"]` (directories relative to charmi.toml)",
     "write e.g. `c_flags = [\"-DFAST=1\", \"-std=c11\"]`",
-    "write e.g. `system_libs = [\"sqlite3\"]`: names pkg-config knows, or `[build.system_libs.sqlite3] link = [\"sqlite3\"]`",
 ]
 
-fn read_syslib_table(
-    ds: &mut Diagnostics,
-    sp: &mut SearchPath,
-    idx: u32,
-    doc: &Doc,
-    cx: Ctx,
-    key: Text,
-    n: u32,
-) Abort!void {
-    let x = doc.node(n)
-    let s = key_span(ds, cx.file, "build", "system_libs")
-    let help =
-        "write `system_libs = [\"sqlite3\"]`, and optionally `[build.system_libs.sqlite3] link = [\"sqlite3\"]` for systems without pkg-config"
-    var e = x.first
-    while e != NONE_ID {
-        let en = doc.entry(e) ?? break
-        e = en.next
-        let lname = en.key
-        let t = doc.node(en.val)
-        if not kind_is(t.kind, Kind.Table) {
-            let m1 = key_msg(
-                ds,
-                cx,
-                "build.system_libs",
-                lname,
-                "` must be a table with `link = [\"...\"]`",
-            )?
-            err(ds, m1, s, "not a table", help)?
-            continue
-        }
-        var te = t.first
-        while te != NONE_ID {
-            let ten = doc.entry(te) ?? break
-            te = ten.next
-            let tk = ds.get_text(ten.key)
-            if tk != "link" {
-                let m1 = key_msg(
-                    ds,
-                    cx,
-                    "build.system_libs",
-                    ten.key,
-                    "` is not a key of `[build.system_libs.<name>]`",
-                )?
-                err(ds, m1, s, "unknown key", "only `link = [\"NAME\"]` is accepted here")?
-                continue
-            }
-            let tv = doc.node(ten.val)
-            var ok = kind_is(tv.kind, Kind.Array)
-            var links = List(Text).init(ds.alloc())
-            defer links.deinit()
-            if ok {
-                var a = tv.first
-                while a != NONE_ID {
-                    let ae = doc.entry(a) ?? break
-                    a = ae.next
-                    match str_of(doc, ae.val) {
-                        Some(st) => {
-                            let sb = ds.get_text(st)
-                            if sb.len == 0 or sb[0] == b'-' { ok = false } else { links.push(st)? }
-                        },
-                        None => { ok = false },
-                    }
-                }
-                if links.len() == 0 { ok = false }
-            }
-            if not ok {
-                let m1 = key_msg(
-                    ds,
-                    cx,
-                    "build.system_libs",
-                    ten.key,
-                    "` must be a non-empty list of library names (without `-l`)",
-                )?
-                err(ds, m1, s, "not a list of library names", help)?
-                continue
-            }
-            if manifest_mut(sp, idx) is Some(m) {
-                var has = false
-                for ex in m.system_libs.as_slice() {
-                    if ds.text_eq(ex, lname) { has = true }
-                }
-                if not has { m.system_libs.push(lname)? }
-                for lk in links.as_slice() {
-                    m.system_lib_links.push(SysLibFallback { name: lname, link: lk })?
-                }
-            }
-        }
-    }
-    let _ = key
-    Ok()
+/// D004 at `at` (the `system_libs` key) for the removed `[build] system_libs` feature, in `[build]`,
+/// `[build.system_libs.NAME]` or `[targets."T"]`: Charmi links statically.
+fn removed_system_libs(ds: &mut Diagnostics, at: ?Span) Abort!void {
+    let msg = ds.text("`[build] system_libs` was removed: Charmi links statically")?
+    err(
+        ds,
+        msg,
+        at,
+        "removed key",
+        "vendor the library (third_party/deps.toml, as std.sqlite3 is) or link its static archive with `link_args = [\"path/libNAME.a\"]`",
+    )
 }
 
 fn c_key_index(k: []u8) ?usize {
@@ -3813,7 +3717,7 @@ fn c_key_index(k: []u8) ?usize {
     None
 }
 
-// `[build] c_sources | c_include | c_flags | system_libs` (D-2058), key `ci`
+// `[build] c_sources | c_include | c_flags` (D-2058), key `ci`
 // of `C_KEYS`: a list of non-empty strings, each flag of `c_flags` one
 // `c_flag_ok` accepts, into the manifest's list of that name; D004 with a
 // help otherwise.
@@ -3831,9 +3735,6 @@ fn read_c_key(
     defer items.deinit()
     var ok = true
     let x = doc.node(n)
-    if ci == 3 and kind_is(x.kind, Kind.Table) {
-        return read_syslib_table(ds, sp, idx, doc, cx, key, n)
-    }
     if kind_is(x.kind, Kind.Array) {
         var e = x.first
         while e != NONE_ID {
@@ -3867,7 +3768,7 @@ fn read_c_key(
                 "name include directories in `c_include`, e.g. `c_include = [\"include\"]` (relative to charmi.toml)"
             } else if mem.starts_with(ds.get_text(t), "-l") or
                 mem.starts_with(ds.get_text(t), "-L") {
-                "libraries go in `system_libs = [\"NAME\"]` (found with pkg-config) or `link_args = [\"-lNAME\"]`"
+                "libraries go in `link_args = [\"-lNAME\"]` (or a static archive, `link_args = [\"path/libNAME.a\"]`)"
             } else {
                 "`c_flags` takes `-DNAME[=VALUE]`, `-UNAME`, `-std=`, `-O`, `-g`, `-W` and a short list of `-f` flags (`-fPIC`, `-fwrapv`, `-fvisibility=hidden`, ...)"
             }
@@ -3880,10 +3781,8 @@ fn read_c_key(
             &mut m.c_sources
         } else if ci == 1 {
             &mut m.c_include
-        } else if ci == 2 {
-            &mut m.c_flags
         } else {
-            &mut m.system_libs
+            &mut m.c_flags
         }
         for t in items.as_slice() { dest.push(t)? }
     }

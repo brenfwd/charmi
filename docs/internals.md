@@ -3410,7 +3410,7 @@ Phase 12j (`targetcmd.charmi`, `project.charmi`, `csources.charmi`, `testrun.cha
 `charmi target list|add|remove` queries and manages cached LLVM-libc / OpenSSL (`tools/llvm_libc_build.py`,
 `tools/openssl_build.py`) and WASI SDK (`tools/wasi_sdk.py`) installs; cross builds auto-install missing
 runtimes in `driver.find_static_libc` / `driver.wasi_link` unless `CHARMI_NO_AUTO_TARGET=1` (`D028`).
-`project.Manifest.targets` holds `[targets."TRIPLE"]` (`c_flags`, `system_libs`, `link_args`, `static`, `runner`),
+`project.Manifest.targets` holds `[targets."TRIPLE"]` (`c_flags`, `link_args`, `static`, `runner`),
 merged by `driver.settle_target`, `driver.package_link_args_for`, `csources.manifest_words_for`, and `cli.charmi` /
 `testrun.charmi` (wrapping test/fuzz/bench/run processes via `runner` or `qemu-<arch>`).
 `charmi fuzz` runs N worker processes (`-j N`) with deterministic per-worker seeds, Ctrl-C stopping via
@@ -4777,9 +4777,9 @@ differs.  `tests/charmc/wasm_build.py` builds HEAD's charmc from the wasm seed; 
 
 ## C sources and system libraries (phase 12h unit 1, D-2058..D-2065)
 
-`project.read_c_key` reads `[build] c_sources | c_include | c_flags | system_libs` into `Manifest` (`c_flag_ok` is the
+`project.read_c_key` reads `[build] c_sources | c_include | c_flags` into `Manifest` (`system_libs` was removed for static linking: `project.removed_system_libs` reports D004) (`c_flag_ok` is the
 checked flag list).  `csources.manifest_words` appends marker words (first byte 1) to a package's link arguments
-(`driver.package_link_args_of`), only when the package has `c_sources` or `system_libs`; the `build` entry stores and
+(`driver.package_link_args_of`), only when the package has `c_sources`; the `build` entry stores and
 replays them like any link argument.  `driver.stage_link` sees `csources.has_native`, makes a temp directory and calls
 `csources.resolve`, which per package runs `pkg-config` (its `-I`/`-D` into the C flags, the rest into the link
 words), expands the globs (`inside` refuses `..` and absolute paths), and per file `compile_one`: the key (`obj`

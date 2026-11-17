@@ -1,8 +1,7 @@
-"""C sources and system libraries of ``[build]`` (phase 12h, D-2058..): ``c_sources``,
-``c_include``, ``c_flags`` and ``system_libs`` from the outside, the object cache (one entry per C
-file, keyed by the file, its headers, the flags and the ``pkg-config`` answer) and the errors (exact
-text).  A fake ``pkg-config`` on PATH stands in for the real one, so no system library and no
-network is needed.  A package without these keys builds as before (test_charmi_cmd covers it).
+"""C sources of ``[build]`` (phase 12h, D-2058..): ``c_sources``,
+``c_include`` and ``c_flags`` from the outside, the object cache (one entry per C
+file, keyed by the file, its headers and the flags) and the errors (exact text); ``system_libs``
+was removed (Charmi links statically) and is a D004 error.  A package without these keys builds as before (test_charmi_cmd covers it).
 
     uv run python -m unittest tests.charmc.test_csources   (CHARMC=path overrides the binary)
 """
@@ -11,7 +10,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import unittest
@@ -117,13 +115,6 @@ class CSourcesTest(CharmiTest):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 
-    def fake_pkg_config(self, body: str) -> None:
-        path = os.path.join(self.bin, "pkg-config")
-        with open(path, "w") as f:
-            f.write("#!/bin/sh\n" + body + "\n")
-        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
-
-
 class BuildTests(CSourcesTest):
     def test_c_source_is_compiled_and_linked(self) -> None:
         pkg = self.app()
@@ -165,18 +156,6 @@ class BuildTests(CSourcesTest):
         self.write("app/charmi.toml", TOML.replace('"src/*.c"', '"src/**/*.c"'))
         self.assertEqual(self.run_ok(pkg), "42\n")
 
-    def test_system_lib_flags_reach_the_compile_and_the_key(self) -> None:
-        self.fake_pkg_config('echo "-DEXTRA_FROM_PC=1 -lm"')
-        pkg = self.app(TOML.replace('c_flags = ["-DBASE=40"]', 'c_flags = ["-DBASE=40"]\nsystem_libs = ["fake"]'))
-        self.write("app/src/add.c", "#include \"add.h\"\nint add_c(int a, int b) { return a + b + EXTRA_FROM_PC - 1; }\n")
-        self.assertEqual(self.run_ok(pkg), "42\n")
-        self.compiles()
-        # The library's answer changes (an upgrade): the object is rebuilt.
-        self.fake_pkg_config('echo "-DEXTRA_FROM_PC=2 -lm"')
-        self.assertEqual(self.run_ok(pkg), "bad\n")
-        self.assertEqual(self.compiles(), 1)
-
-
 class RobustnessTests(CSourcesTest):
     def test_plain_link_words_after_the_markers(self) -> None:
         pkg = self.app()
@@ -187,13 +166,6 @@ class RobustnessTests(CSourcesTest):
         pkg = self.app(TOML.replace('["src/*.c"]', '["src/*.c", "src/add.c"]'))
         self.assertEqual(self.run_ok(pkg), "42\n")
         self.assertEqual(self.compiles(), 1)
-
-    def test_system_libs_alone_still_link(self) -> None:
-        self.fake_pkg_config('echo "-lm"')
-        toml = '[package]\nname = "app"\n\n[build]\nsystem_libs = ["fake"]\n'
-        pkg = self.app(toml)
-        self.write("app/src/main.charmi", MAIN.replace("unsafe { add_c(40, 2) }", "42").replace('extern "c" {\n    fn add_c(a: i32, b: i32) i32\n}\n', ""))
-        self.assertEqual(self.run_ok(pkg), "42\n")
 
     def test_symlink_out_of_the_package(self) -> None:
         pkg = self.app()
@@ -241,20 +213,6 @@ class ToolTests(CSourcesTest):
         with open(self.args_log) as f:
             self.assertIn(" -Os ", f.read())
 
-    def test_pkg_config_warnings_on_stderr_are_not_flags(self) -> None:
-        self.fake_pkg_config('echo "warning: noisy .pc" >&2; echo "-lm"')
-        toml = '[package]\nname = "app"\n\n[build]\nsystem_libs = ["fake"]\n'
-        pkg = self.app(toml)
-        self.write("app/src/main.charmi", MAIN.replace("unsafe { add_c(40, 2) }", "42").replace('extern "c" {\n    fn add_c(a: i32, b: i32) i32\n}\n', ""))
-        self.assertEqual(self.run_ok(pkg), "42\n")
-
-    def test_pkg_config_failure_shows_its_stderr(self) -> None:
-        self.fake_pkg_config('echo "Package nope was not found in the pkg-config search path" >&2; exit 1')
-        pkg = self.app(TOML + 'system_libs = ["nope"]\n')
-        r = self.charmi("build", cwd=pkg)
-        self.assertIn("Package nope was not found in the pkg-config search path", r.stderr)
-
-
 class ErrorTests(CSourcesTest):
     def test_glob_matching_nothing(self) -> None:
         pkg = self.app(TOML.replace("src/*.c", "src/*.cc"))
@@ -276,7 +234,7 @@ class ErrorTests(CSourcesTest):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error[D004]", r.stderr)
         self.assertIn("`-lfoo` in `[build] c_flags` is not an accepted C flag", r.stderr)
-        self.assertIn("libraries go in `system_libs", r.stderr)
+        self.assertIn("libraries go in `link_args", r.stderr)
         pkg = self.app(TOML.replace('"-DBASE=40"', '"-I/usr/include"'))
         r = self.charmi("build", cwd=pkg)
         self.assertIn("name include directories in `c_include`", r.stderr)
@@ -288,6 +246,20 @@ class ErrorTests(CSourcesTest):
         self.assertIn("`build.c_sources` in `", r.stderr)
         self.assertIn("must be a list of non-empty strings", r.stderr)
         self.assertIn('write e.g. `c_sources = ["src/*.c"]`', r.stderr)
+
+    def test_system_libs_was_removed(self) -> None:
+        for toml in (
+            TOML + 'system_libs = ["z"]\n',
+            TOML + '[build.system_libs.z]\nlink = ["z"]\n',
+            TOML + '[targets."x86_64-linux"]\nsystem_libs = ["z"]\n',
+        ):
+            r = self.charmi("build", cwd=self.app(toml))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("error[D004]: `[build] system_libs` was removed: Charmi links statically", r.stderr)
+            self.assertIn(
+                'help: vendor the library (third_party/deps.toml, as std.sqlite3 is) or link its static archive with `link_args = ["path/libNAME.a"]`',
+                r.stderr,
+            )
 
     def test_c_compile_error(self) -> None:
         pkg = self.app()
@@ -302,10 +274,10 @@ class ErrorTests(CSourcesTest):
         r = self.charmi("build", "--target", "wasm32-wasi", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(
-            "error[D019]: `[build] c_sources` and `system_libs` are not supported for wasm32-wasi links yet",
+            "error[D019]: `[build] c_sources` is not supported for wasm32-wasi links yet",
             r.stderr,
         )
-        self.assertIn("= help: link dynamically or statically for the host or a native `--target` (decisions D-2059)", r.stderr)
+        self.assertIn("= help: link dynamically or statically for the host or a native `--target`", r.stderr)
 
     def _find_llvm_libc(self, arch: str) -> str | None:
         base = os.path.expanduser("~/.cache/charmc/llvm-libc")
@@ -316,76 +288,6 @@ class ErrorTests(CSourcesTest):
             if arch in entry and not entry.startswith("openssl") and os.path.isdir(os.path.join(p, "lib")):
                 return p
         return None
-
-    def test_system_libs_refused_for_static(self) -> None:
-        x64_libc = self._find_llvm_libc("x86_64")
-        if not x64_libc:
-            self.skipTest("no host x86_64 llvm-libc cached")
-        pkg = self.app(TOML + 'system_libs = ["sqlite3"]\n')
-        r = self.charmi("build", "--static", "--llvm-libc", x64_libc, cwd=pkg)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn(
-            "error[D019]: `[build] system_libs` is not supported for `--static` links yet",
-            r.stderr,
-        )
-
-    def test_system_lib_fallback_without_pkg_config(self) -> None:
-        libdir = os.path.join(self.work, "libs")
-        self.write("libs/myalt.c", "int alt_val(void) { return 42; }\n")
-        lib_c = os.path.join(libdir, "myalt.c")
-        lib_so = os.path.join(libdir, "libmyalt.so")
-        cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or "cc"
-        subprocess.run([cc, "-shared", "-fPIC", lib_c, "-o", lib_so], check=True)
-        # Ensure `pkg-config` is absent even if installed globally.
-        pc_path = os.path.join(self.bin, "pkg-config")
-        if os.path.exists(pc_path):
-            os.remove(pc_path)
-        toml = (
-            '[package]\nname = "app"\nversion = "0.1.0"\n'
-            '[build]\n'
-            f'link_args = ["-L{libdir}", "-Wl,-rpath,{libdir}"]\n'
-            '[build.system_libs.mylib]\n'
-            'link = ["myalt"]\n'
-        )
-        pkg = self.app(toml)
-        self.write(
-            "app/src/main.charmi",
-            'extern "c" {\n'
-            '    fn alt_val() i32\n'
-            '}\n'
-            'pub fn main(env: Env) !void {\n'
-            '    errdefer env.finish()\n'
-            '    var out = env.stdout()\n'
-            '    if unsafe { alt_val() } == 42 { out.print("42\\n")? }\n'
-            '    env.finish()\n'
-            '    Ok()\n'
-            '}\n',
-        )
-        env = dict(os.environ)
-        env["HOME"] = self.home
-        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
-        env["CC"] = self.cc
-        env["GIT_CONFIG_GLOBAL"] = os.devnull
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        if shutil.which("pkg-config"):
-            safe_bin = os.path.join(self.work, "safe-bin")
-            os.makedirs(safe_bin, exist_ok=True)
-            for tool in ("clang", "cc", "ld", "ar", "llvm-ar"):
-                p = shutil.which(tool)
-                if p and not os.path.exists(os.path.join(safe_bin, tool)):
-                    os.symlink(p, os.path.join(safe_bin, tool))
-            env["PATH"] = safe_bin
-        r = subprocess.run(
-            [*_compiler.command(), "run"],
-            cwd=pkg,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, "42\n")
 
     def test_c_sources_static_and_aarch64_qemu(self) -> None:
         pkg = self.app()
@@ -427,30 +329,6 @@ class ErrorTests(CSourcesTest):
             q = subprocess.run(["qemu-aarch64", exe], capture_output=True, text=True, timeout=30)
             self.assertEqual(q.returncode, 0, q.stderr)
             self.assertEqual(q.stdout, "42\n")
-
-    def test_system_lib_not_found(self) -> None:
-        self.fake_pkg_config('echo "Package nope was not found" >&2; exit 1')
-        pkg = self.app(TOML + 'system_libs = ["nope"]\n')
-        r = self.charmi("build", cwd=pkg)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D019]: system library `nope` not found", r.stderr)
-        self.assertIn("help: install its development package", r.stderr)
-        self.assertIn("PKG_CONFIG_PATH", r.stderr)
-
-    def test_system_lib_name_is_never_an_option(self) -> None:
-        pkg = self.app(TOML + 'system_libs = ["--version"]\n')
-        r = self.charmi("build", cwd=pkg)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("`--version` in `[build] system_libs` is not a pkg-config package name", r.stderr)
-
-    @unittest.skipIf(shutil.which("pkg-config"), "a real pkg-config is installed")
-    def test_no_pkg_config(self) -> None:
-        pkg = self.app(TOML + 'system_libs = ["sqlite3"]\n')
-        r = self.charmi("build", cwd=pkg)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("system library `sqlite3` cannot be looked up: `pkg-config` is not installed", r.stderr)
-        self.assertIn("help: install it (apt: pkg-config, brew: pkgconf)", r.stderr)
-
 
 DEP_MAIN = """import lib.m
 
