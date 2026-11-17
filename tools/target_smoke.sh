@@ -8,9 +8,8 @@
 # someone runs this script on a Mac (aarch64, macOS 11 or later) and records
 # the result in docs/decisions.md (D-386).  On Linux it repeats what ./ci.sh
 # already runs.  Needs uv and a C compiler (`cc` / clang; on macOS the Xcode
-# command-line tools), plus OpenSSL 3 for the std.crypto programs (macOS:
-# `brew install openssl@3`; charmc finds Homebrew's keg-only library itself,
-# decisions D-515, else set CHARMI_OPENSSL_LIBDIR).  bindgen tests need
+# command-line tools) and the vendored libraries (`make vendored`: aws-lc for
+# the std.crypto programs).  bindgen tests need
 # libclang (macOS: the command-line tools' libclang.dylib is found, D-516).
 #
 # CHARMI_SMOKE_STATIC=1 (Linux only, phase 7d, decisions D-453) adds a fourth

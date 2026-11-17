@@ -3,7 +3,7 @@
 #   make            build the compiler (wasm route; cached)
 #   make doctor     check required & optional tools, lld/wasmtime, memory slice, disk
 #   make vscode     build the VS Code extension (.vsix; needs bun + wasi-sdk)
-#   make install    build the vendored libraries (LLVM-libc, aws-lc, SQLite) and link `charmi`/`charmc` into $(PREFIX)/bin
+#   make install    build the vendored libraries (LLVM-libc, aws-lc, SQLite, libc++) and link `charmi`/`charmc` into $(PREFIX)/bin
 #   make vendored   fetch and build the vendored libraries for this host (cached; `vendored-all`: every target)
 #   make hello      create and run a hello-world project in scratch/hello
 
@@ -66,12 +66,12 @@ compiler: deps ## Bootstrap charmc from the checked-in seed (cached; ~4 min cold
 	@$(BIN)/charmi --version
 
 # The vendored C libraries charmc links (third_party/deps.toml; tools/vendored.py): LLVM-libc for static Linux
-# builds, aws-lc for std.awslc, SQLite for std.sqlite3.  Cached under ~/.cache/charmi/deps and ~/.cache/charmc;
+# builds, aws-lc for std.awslc, SQLite for std.sqlite3, libc++/libc++abi/libunwind for C++ (a static charmc).  Cached under ~/.cache/charmi/deps and ~/.cache/charmc;
 # a target already built is a no-op.  TARGETS: `host` (default), `all`, or a list such as
 # "x86_64-linux aarch64-linux wasm32-wasi".
 TARGETS ?= host
 
-vendored: deps ## Fetch and build LLVM-libc, aws-lc and SQLite (TARGETS=host|all|"x86_64-linux wasm32-wasi ..."; cached)
+vendored: deps ## Fetch and build LLVM-libc, aws-lc, SQLite and libc++ (TARGETS=host|all|"x86_64-linux wasm32-wasi ..."; cached)
 	./x run -- uv run --group libcbuild python tools/vendored.py --targets "$(TARGETS)"
 
 vendored-all: ## The vendored libraries for every target this host can build (Linux: both Linux arches + wasm32)
