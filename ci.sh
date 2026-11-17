@@ -567,7 +567,7 @@ remote_stage() {
 
 # Fail-fast preflight (tools/preflight.py, D-2481): tracked scratch/* files,
 # fmt --check with an already-cached compiler, and $STAGE1 check when charmc/ or
-# std/ changed without refreshing bootstrap/charmc.wasm.gz -- before spending
+# std/ changed without refreshing the wasm seed -- before spending
 # minutes on wasm_build.py or parallel stages.
 if [ -z "$no_preflight" ] && [ -z "$only" ]; then
     if ! python3 -I tools/preflight.py ${affected_base:+--base "$affected_base"}; then

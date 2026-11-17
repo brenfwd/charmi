@@ -39,14 +39,17 @@ PEAK_RSS = ("import resource, subprocess, sys\n"
             "print(r.returncode, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\n"
             "sys.stderr.write(r.stdout[-2000:] + r.stderr[-2000:])\n")
 
+# ru_maxrss is in KB on Linux and in bytes on macOS (getrusage(2)).
+RU_MAXRSS_PER_KB = 1024 if sys.platform == "darwin" else 1
+
 
 def peak_rss_kb(args: list[str]) -> tuple[int, int, str]:
     """Runs the compiler with `args` in a fresh interpreter: its exit status, its peak RSS in KB (the child's
     ru_maxrss, alone in that interpreter) and the tail of its output."""
     proc = subprocess.run([sys.executable, "-I", "-c", PEAK_RSS] + compiler.command() + args,
                           cwd=ROOT, capture_output=True, text=True, timeout=600)
-    rc, kb = proc.stdout.split()
-    return int(rc), int(kb), proc.stderr
+    rc, peak = proc.stdout.split()
+    return int(rc), int(peak) // RU_MAXRSS_PER_KB, proc.stderr
 
 
 def run_cli(args: list[str], cwd: str | None = None, env_extra: dict[str, str] | None = None

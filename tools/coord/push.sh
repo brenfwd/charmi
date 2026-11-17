@@ -34,8 +34,8 @@ for try in 1 2 3 4; do
     now=$(git rev-parse origin/master)
     mb=$(git merge-base HEAD origin/master)
     if [ "$mb" != "$now" ]; then
-        if git diff --name-only "$mb" "$now" | grep -qx bootstrap/charmc.wasm.gz && git diff --name-only "$mb" HEAD | grep -qx bootstrap/charmc.wasm.gz; then
-            echo "NOT PUSHING: both master and this branch refreshed bootstrap/charmc.wasm.gz: ./x rebase, ./x seed-step, re-gate"; exit 1
+        if git diff --name-only "$mb" "$now" | grep -qx bootstrap/charmc.wasm.txt && git diff --name-only "$mb" HEAD | grep -qx bootstrap/charmc.wasm.txt; then
+            echo "NOT PUSHING: both master and this branch refreshed bootstrap/charmc.wasm.txt: ./x rebase, ./x seed-step, re-gate"; exit 1
         fi
         other=$(ci_paths "$mb" "$now")
         r=$(sh "$S/rebase_auto.sh" 2>&1) || { echo "NOT PUSHING: master moved during the gate and rebase has a real conflict: $r"; exit 1; }

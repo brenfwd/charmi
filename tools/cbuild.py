@@ -174,3 +174,10 @@ def entrypoint_note(arch: str, name: str) -> str:
     return "LLVM-libc has no entrypoint for it"
 
 
+def deterministic_ar(ar: str, archive: str, members: list[str], platform: str = sys.platform
+                     ) -> tuple[list[str], dict[str, str]]:
+    """The command (and extra environment) that writes ``archive`` from ``members`` with zero timestamps and
+    ids: GNU and LLVM ar take the ``D`` modifier; macOS's cctools ar has none and reads ``ZERO_AR_DATE``."""
+    if platform == "darwin":
+        return [ar, "rcs", archive] + members, {"ZERO_AR_DATE": "1"}
+    return [ar, "rcsD", archive] + members, {}

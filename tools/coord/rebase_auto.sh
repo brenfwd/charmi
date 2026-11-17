@@ -135,7 +135,7 @@ fi
 if git diff --name-only "$target_sha" HEAD | grep -qx bootstrap/charmc.wasm.txt && [ -f tools/wasm_seed.py ]; then
     mc=$(sed -n 's/^commit \([0-9a-f]*\).*/\1/p' bootstrap/charmc.wasm.txt)
     if [ -n "$mc" ] && ! git merge-base --is-ancestor "$mc" HEAD 2>/dev/null; then
-        sc=$(git log -1 --format=%H "$target_sha..HEAD" -- bootstrap/charmc.wasm.gz)
+        sc=$(git log -1 --format=%H "$target_sha..HEAD" -- bootstrap/charmc.wasm.txt)
         if [ -n "$sc" ] && [ "$sc" = "$(git rev-parse HEAD)" ] && python3 -I tools/wasm_seed.py --restamp HEAD^ >/dev/null 2>&1; then
             git add bootstrap/charmc.wasm.txt
             git commit --amend -q --no-edit

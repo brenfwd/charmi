@@ -120,10 +120,10 @@ if [ -z "$no_preflight" ] && [ -f tools/preflight.py ]; then
 fi
 
 # The wasm seed refresh (D-1953; the wasm seed is the only seed, docs/bootstrap.md).
-if printf '%s\n' "$changed" | grep -qx bootstrap/charmc.wasm.gz; then
+if printf '%s\n' "$changed" | grep -qx bootstrap/charmc.wasm.txt; then
     mc=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^commit \([0-9a-f]*\).*/\1/p')
     mtree=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^tree \([0-9a-f]*\).*/\1/p')
-    sc=$(git log -1 --format=%H "$base..$head" -- bootstrap/charmc.wasm.gz)
+    sc=$(git log -1 --format=%H "$base..$head" -- bootstrap/charmc.wasm.txt)
     if [ -z "$mc" ] || ! git merge-base --is-ancestor "$mc" "$head"; then
         echo "GATE REFUSED: the wasm seed's commit ${mc:-?} (bootstrap/charmc.wasm.txt) is not in this change's history"; exit 3
     fi

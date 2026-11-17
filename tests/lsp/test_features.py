@@ -2316,7 +2316,7 @@ class StrFmtFeatureTest(unittest.TestCase):
 
 class BindgenFeatureTest(unittest.TestCase):
     """Phase 6b (decisions D-340): modules `charmc bindgen` generated --
-    the committed zlib bindings of examples/ and a golden with structs,
+    the zlib bindings fixture of tests/bindgen/ and a golden with structs,
     unions and their `comptime` layout assertions -- open with no
     diagnostics, and hover over generated declarations shows their doc
     comment and signature (and the C layout for a struct)."""
@@ -2324,7 +2324,7 @@ class BindgenFeatureTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        with open(os.path.join(root, "examples", "bindings", "zlib.charmi"), encoding="utf-8") as f:
+        with open(os.path.join(root, "tests", "bindgen", "zlib.x86_64.charmi"), encoding="utf-8") as f:
             cls.zlib = f.read()
         with open(os.path.join(root, "tests", "bindgen", "structs.x86_64.charmi"), encoding="utf-8") as f:
             cls.structs = f.read()

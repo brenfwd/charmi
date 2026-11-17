@@ -88,7 +88,7 @@ More: [Charmi by Example](docs/by-example/README.md) (from hello world to fibers
 
 ```sh
 ./x doctor       # check LLVM 22, lld/wasmtime accelerators, optional tools, and disk space
-make             # bootstrap the compiler from the checked-in WebAssembly seed (cached)
+make             # bootstrap the compiler from the WebAssembly seed (downloaded once; cached)
 make install     # build the vendored libraries, put `charmi` and `charmc` on your PATH (~/.local/bin)
 make hello       # create and run a hello-world project
 ```
@@ -119,8 +119,10 @@ make compiler
 # same as: uv sync && uv run python tests/charmc/wasm_build.py
 ```
 
-The repository includes a WebAssembly build of an earlier charmc (the seed, `bootstrap/charmc.wasm`). The
-build runs the seed to compile a native stage 1, then uses stage 1 to compile the current tree, and links the
+The build starts from a WebAssembly build of an earlier charmc (the seed). It is not in git: each seed is a
+GitHub release asset pinned by url and sha256 in `third_party/deps.toml` (`[seed]`), downloaded and checked once
+into `~/.cache/charmi/deps/` (`./x deps fetch seed`; `make vendored` fetches it too; `$CHARMI_SEED_GZ` names an
+offline copy). The build runs the seed to compile a native stage 1, then uses stage 1 to compile the current tree, and links the
 result to `build/bin/charmi` and `build/bin/charmc`.
 
 | Run                                   | Time                                         |

@@ -120,8 +120,32 @@ def in_train() -> list[Entry]:
     return entries("train")
 
 
+# Words of a command line, not test targets: `--tests "uv run python -m unittest tests.unit.x"` became
+# `./x test ... run -m ...`, a usage error that turned a train red (4d9e1d700, 2026-11-16).
+COMMAND_WORDS = {"uv", "run", "python", "python3", "-m", "unittest", "./x", "x", "test", "q", "charmc"}
+
+
+def bad_test_words(tests: str) -> list[str]:
+    """The words of a --tests value that are not `./x test` targets: an option other than `-k NAME`, or a word of
+    a command line.  A target that matches no test is not checked here (the merged tree does not exist yet):
+    matched_tests drops it, with a NOTE, when the train runs."""
+    bad, words = [], iter(tests.split())
+    for word in words:
+        if word == "-k":
+            if next(words, None) is None:
+                bad.append("-k (with no name)")
+        elif word.startswith("-") or word in COMMAND_WORDS:
+            bad.append(word)
+    return bad
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     lane = args.lane.removeprefix("origin/")
+    bad = bad_test_words(args.tests or "")
+    if bad:
+        print(f"queue: --tests names what `./x test` takes (modules like tests.unit.test_x or std.name, files, "
+              f"`-k NAME`), not a command; not targets: {' '.join(bad)}", file=sys.stderr)
+        return 2
     top = ROOT
     git(top, "fetch", "-q", "origin", lane)
     tip = rev(top, f"origin/{lane}")

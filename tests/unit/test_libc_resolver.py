@@ -20,9 +20,13 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+
+# The resolver is LLVM-libc's Linux code (raw syscalls): its harness builds only for Linux.
+LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"), "LLVM-libc's resolver is Linux code")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PATCH = os.path.join(ROOT, "tools", "llvm-libc-patches", "0007-libc-Implement-getaddrinfo-and-freeaddrinfo-for-Linu.patch")
@@ -192,6 +196,7 @@ BEHAVIOURS = {
 }
 
 
+@LINUX_ONLY
 class FakeServerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -248,6 +253,7 @@ class FakeServerTests(unittest.TestCase):
         self.assertEqual((rc, addresses), ("NONAME", []))
 
 
+@LINUX_ONLY
 class UnitTests(unittest.TestCase):
     def test_wire_format_ordering_and_addrconfig(self):
         with tempfile.TemporaryDirectory(prefix="libc-resolver-") as d:

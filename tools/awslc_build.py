@@ -51,7 +51,6 @@ import hashlib
 import os
 import platform
 import shutil
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -213,16 +212,24 @@ def install_libcxx_headers(arch: str, build_dir: str, libc_dir: str, resource_di
     return include
 
 
+def option_args(arch: str) -> list[str]:
+    """``OPTIONS`` as -D arguments.  A cross build names the system (Linux; a static library needs no
+    try-compile); the host and wasm32 builds leave it to cmake (wasm32: the toolchain file; the host: its
+    own system, so macOS keeps its Darwin headers -- naming Linux there adds -D_XOPEN_SOURCE=700)."""
+    native = arch in (HOST, WASM32)
+    return ["-D" + k + "=" + v for k, v in OPTIONS if not (native and k == "CMAKE_SYSTEM_NAME")]
+
+
 def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str, cxx_include: str) -> list[str]:
     args = ["-S", src, "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja]
     if arch == WASM32:
         # the wasi-sdk toolchain file names the system (WASI), the compiler and the sysroot
         sdk = wasm32_sdk()
-        args += ["-D" + k + "=" + v for k, v in OPTIONS if k != "CMAKE_SYSTEM_NAME"]
+        args += option_args(arch)
         return args + ["-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(sdk, "share", "cmake", "wasi-sdk-p1.cmake"),
                        "-DWASI_SDK_PREFIX=" + sdk, "-DCMAKE_SYSTEM_PROCESSOR=wasm32", "-DOPENSSL_NO_ASM=1",
                        "-DDISABLE_PERL=ON", "-DCMAKE_C_FLAGS=" + WASM32_C_FLAGS]
-    args += ["-D" + k + "=" + v for k, v in OPTIONS]
+    args += option_args(arch)
     if not perl_available():
         args.append("-DDISABLE_PERL=ON")
     if arch == HOST:
@@ -301,7 +308,9 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
     os.makedirs(lib)
     for sub, name in (("crypto", "libcrypto.a"), ("ssl", "libssl.a")):
         if sub == "ssl" and not with_ssl:
-            subprocess.run([ob.find_tools().ar, "rcD", os.path.join(lib, name)], check=True)
+            # an empty archive is its magic alone (macOS's ar will not write one with no members)
+            with open(os.path.join(lib, name), "wb") as f:
+                f.write(b"!<arch>\n")
             continue
         built = os.path.join(awslc_dir, sub, name)
         if not os.path.isfile(built):

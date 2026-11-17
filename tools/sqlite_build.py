@@ -131,7 +131,8 @@ def build_locked(target: str, libc_dir: str, clang: str, lrecipe: str, rhash: st
     ob.run([clang, "-c", "-I" + src, "-o", obj] + flags + [SHIM], build_dir, env)
     lib = os.path.join(entry, "lib")
     os.makedirs(lib)
-    subprocess.run([ob.find_tools().ar, "rcsD", os.path.join(lib, "libsqlite3.a"), obj], check=True)
+    ar_cmd, ar_env = ob.deterministic_ar(ob.find_tools().ar, os.path.join(lib, "libsqlite3.a"), [obj])
+    subprocess.run(ar_cmd, env=dict(env, **ar_env), check=True)
     os.makedirs(os.path.join(entry, "include"))
     shutil.copy2(os.path.join(src, "sqlite3.h"), os.path.join(entry, "include", "sqlite3.h"))
     with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:

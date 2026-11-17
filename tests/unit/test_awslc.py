@@ -33,6 +33,24 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT, **kw)
 
 
+class CmakeSystemTests(unittest.TestCase):
+    """The host build is native: naming Linux there made aws-lc add -D_XOPEN_SOURCE=700 on macOS,
+    hiding CLOCK_UPTIME_RAW from jitterentropy (2026-11-17)."""
+
+    def system_names(self, arch: str) -> list[str]:
+        return [a for a in awslc_build.option_args(arch) if a.startswith("-DCMAKE_SYSTEM_NAME=")]
+
+    def test_host_and_wasm32_leave_the_system_to_cmake(self):
+        self.assertEqual(self.system_names(awslc_build.HOST), [])
+        self.assertEqual(self.system_names(awslc_build.WASM32), [])
+
+    def test_cross_builds_name_linux(self):
+        cross = [a for a in awslc_build.TRIPLE if a not in (awslc_build.HOST, awslc_build.WASM32)]
+        self.assertTrue(cross)
+        for arch in cross:
+            self.assertEqual(self.system_names(arch), ["-DCMAKE_SYSTEM_NAME=Linux"])
+
+
 class PinTests(unittest.TestCase):
     def test_a_wrong_checksum_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="charmi-deps-") as tmp:
@@ -95,6 +113,24 @@ class SmokeTests(unittest.TestCase):
             self.assertNotRegex(dyn, r"lib(crypto|ssl)")
             interp = run(["readelf", "-l", exe]).stdout
             self.assertNotIn("INTERP", interp)
+            self.assertIn("SSL_do_handshake", run(["nm", exe]).stdout)  # a TLS program links libssl
+
+    def test_a_hashing_program_does_not_link_libssl(self):
+        # std.crypto without std.awslc.ssl (std.crypto.tls): no `-lssl`, no libssl objects in the binary.
+        source = (
+            "import std.crypto.algo\nimport std.crypto.hash\n\n"
+            "pub fn main() i32 {\n    let d = hash.digest(algo.HashAlgo.Sha256, \"abc\")\n    if d.as_bytes()[0] == 0xba { 0 } else { 1 }\n}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="charmi-awslc-hash-") as tmp:
+            src, exe = os.path.join(tmp, "hashing.charmi"), os.path.join(tmp, "hashing")
+            with open(src, "w") as f:
+                f.write(source)
+            built = run(compiler.command() + ["build", "--static", src, "-o", exe], cwd=tmp)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(run([exe]).returncode, 0)
+            symbols = run(["nm", exe]).stdout
+            self.assertIn("SHA256_Init", symbols)
+            self.assertNotRegex(symbols, r"\sSSL_")  # not OPENSSL_*
 
 
 @unittest.skipUnless(os.environ.get("CHARMI_AWSLC_REGEN") == "1", "needs the downloaded aws-lc source tree")

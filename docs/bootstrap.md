@@ -104,7 +104,7 @@ lacks), refresh the seed ("Refreshing the seed" below).  The feature lands in tw
 `std/` with the seed's stage 1, so a missing refresh is found on the commit that needs it.
 ## The wasm seed
 
-The only seed (D-3353): a checked-in WebAssembly build of charmc and a small C interpreter, so the path from source
+The only seed (D-3353): a WebAssembly build of charmc and a small C interpreter, so the path from source
 to HEAD's charmc needs nothing but a C compiler, clang and LLVM (decisions D-1948..D-1950, D-1952).
 
 ```
@@ -117,9 +117,18 @@ llvm-config) and LLVM 22's static libraries (`$LLVM_CONFIG`).  Run it in a memor
 takes about 3 GB.  The seed's linear memory must stay inside wasm32's 4 GiB: a seed of charmc after D-1964 compiles
 itself in 2,831 MiB of it (576 MiB of stack), one of 1c6d0a11..ab1036a1 in up to 3,627 MiB (before D-1964 the
 seed could not be refreshed past 1c6d0a11).  `CHARMI_MEM_STATS=1` (`--env` for the interpreter) shows the
-allocator's peak per stage.  The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
+allocator's peak per stage.
 
-1. `gzip -dc bootstrap/charmc.wasm.gz` and check its sha256 against `bootstrap/charmc.wasm.txt`.
+The seed is not in git: each one is the asset `charmc.wasm.gz` of a GitHub release `seed-<short sha>`, pinned (url
+and sha256) by the `seed` entry of `third_party/deps.toml` like aws-lc.  `./x deps fetch seed` (and `make vendored`,
+and the bootstrap itself) downloads it once, checks the sha256 and keeps it in the deps cache
+(`~/.cache/charmi/deps/seed-<sha256[:12]>/`, `$CHARMI_DEPS_CACHE`); a mismatch is fatal.  `$CHARMI_SEED_GZ` names
+another file instead (an offline copy, a seed just built).  `bootstrap/charmc.wasm.txt`, the manifest, stays in git.
+The seeds before the first release asset are still in history as `bootstrap/charmc.wasm.gz`.
+
+The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
+
+1. Fetch the seed (above), `gzip -dc` it and check its sha256 against `bootstrap/charmc.wasm.txt`.
 2. Measure the host's C facts the seed cannot ask a preprocessor for (`errno`, the `addchdir` file action,
    `struct stat`, `free_sized`) with `$CC`, and pass them as `$CHARMI_C_FACTS`.
 3. Stage 0: build `bootstrap/wasm.c` (one C99 file, the interpreter) with `$CC`; the seed, under it (or wasmtime),
@@ -174,8 +183,10 @@ git checkout -b seed-A A
 cc=$(uv run python tests/compiler.py)     # HEAD's charmc: the manifest is part of its key, so name it first
 uv run python tools/wasm_seed.py          # in the memory cap and charmc-slot (CLAUDE.md); writes the .gz and the manifest
 CHARMC=$cc uv run python tools/wasm_seed.py --check     # a second cold build: bit for bit
-sh bootstrap/wasm_bootstrap.sh --stop-after 0 --no-cache  # the new seed gets through stage 0 under bootstrap/wasm.c
-git add bootstrap/charmc.wasm.gz bootstrap/charmc.wasm.txt && git commit -m "wasm seed: refresh from <A>"
+CHARMI_SEED_GZ=bootstrap/charmc.wasm.gz sh bootstrap/wasm_bootstrap.sh --stop-after 0 --no-cache  # stage 0 under wasm.c
+gh release create seed-<A short> bootstrap/charmc.wasm.gz --target <A>   # the asset deps.toml will name
+# third_party/deps.toml [seed]: version, url (.../download/seed-<A short>/charmc.wasm.gz), sha256 of the .gz
+git add bootstrap/charmc.wasm.txt third_party/deps.toml && git commit -m "wasm seed: refresh from <A>"
 ```
 
 Merge the branch `--no-ff` (never squash, never rebase the seed commit away from `A`).  Cut it only from a green

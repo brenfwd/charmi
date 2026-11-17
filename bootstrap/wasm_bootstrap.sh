@@ -3,7 +3,8 @@
 # compiler, sh, clang and LLVM 22's static libraries (docs/bootstrap.md "The
 # wasm seed", decisions D-1949, D-1950):
 #
-#   seed:    gzip -dc bootstrap/charmc.wasm.gz (charmc for wasm32-wasi, no LLVM)
+#   seed:    charmc for wasm32-wasi, no LLVM: the `seed` entry of third_party/deps.toml
+#            (a release asset, fetched and sha256-checked into the deps cache), or $CHARMI_SEED_GZ
 #   stage 0: the seed, run by bootstrap/wasm.c (or wasmtime), compiles its own
 #            source (charmc/ and std/ at the manifest's commit, from git) to
 #            LLVM IR for the host                         -> OUT/stage0/charmc.ll
@@ -94,7 +95,12 @@ esac
 
 # -- the seed --------------------------------------------------------------------
 seed=$out/charmc.wasm
-gzip -dc bootstrap/charmc.wasm.gz > "$seed" || die "cannot decompress bootstrap/charmc.wasm.gz"
+seed_gz=${CHARMI_SEED_GZ:-}
+if [ -z "$seed_gz" ]; then
+    command -v python3 > /dev/null 2>&1 || die "fetching the seed needs python3 (or set CHARMI_SEED_GZ to a charmc.wasm.gz)"
+    seed_gz=$(python3 tools/deps.py fetch seed) || die "cannot fetch the wasm seed (./x deps fetch seed)"
+fi
+gzip -dc "$seed_gz" > "$seed" || die "cannot decompress $seed_gz"
 want=$(sed -n 's/^sha256 //p' bootstrap/charmc.wasm.txt)
 got=$( (sha256sum "$seed" 2>/dev/null || shasum -a 256 "$seed") | cut -d' ' -f1)
 [ "$got" = "$want" ] || die "the seed's sha256 is $got, bootstrap/charmc.wasm.txt says $want"

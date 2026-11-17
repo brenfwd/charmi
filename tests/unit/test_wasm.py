@@ -17,7 +17,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
   boundary as `size_t` (saturated); the module needs nothing but WASI.
 * InterpTests: bootstrap/wasm.c builds warning-free and runs a small Charmi
   program like wasmtime does (D-1948).
-* SeedTests: bootstrap/charmc.wasm.gz matches its manifest; the seed builds a
+* SeedTests: the wasm seed (third_party/deps.toml `seed`) matches its manifest; the seed builds a
   program for the host and checks its own commit's charmc (D-1952);
   `tools/wasm_seed.py --check` reproduces it while charmc/ and std/ are the
   seed's commit's; HEAD's seed entry point type-checks for wasm32-wasi (D-3220).
@@ -43,6 +43,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 import targets
+import wasm_seed
 from tests import compiler
 from tests.procs import corpus_slice, corpus_wide, scaled, workers
 from tests.run_tests import parse_expectations
@@ -563,10 +564,10 @@ pub fn main(env: Env) !void {
 
 
 def seed_wasm(dst: str) -> str:
-    """bootstrap/charmc.wasm.gz uncompressed into `dst`; its sha256."""
+    """The wasm seed (third_party/deps.toml `seed`, from the deps cache) uncompressed into `dst`; its sha256."""
     import gzip
     import hashlib
-    with gzip.open(os.path.join(REPO, "bootstrap", "charmc.wasm.gz"), "rb") as f:
+    with gzip.open(wasm_seed.fetched_seed(), "rb") as f:
         data = f.read()
     with open(dst, "wb") as f:
         f.write(data)

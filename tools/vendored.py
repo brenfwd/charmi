@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fetches and builds the vendored libraries charmc links: LLVM-libc, aws-lc, SQLite and libc++ (third_party/deps.toml).
+"""Fetches and builds the vendored libraries charmc links: LLVM-libc, aws-lc, SQLite and libc++ (third_party/deps.toml), and
+fetches the wasm seed the bootstrap starts from (the deps.toml `seed` entry, for the build host).
 
     uv run --group libcbuild python tools/vendored.py [--targets host|all|T,T...] [--check]
 
@@ -33,6 +34,7 @@ sys.path.insert(0, HERE)
 
 import awslc_build  # noqa: E402
 import compress_build  # noqa: E402
+import deps  # noqa: E402
 import libcxx_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
 import sqlite_build  # noqa: E402
@@ -140,6 +142,13 @@ def wasi_sdk_step(target: str) -> Step:
     return Step(target, "wasi-sdk " + wasi_sdk.VERSION, "wasi_sdk.py", [], where)
 
 
+def seed_step(target: str) -> Step:
+    def where() -> tuple[str, str]:
+        name = "seed"
+        return complete(deps.entry_dir(name, deps.manifest()[name]))
+    return Step(target, "wasm seed", "deps.py", ["fetch", "seed"], where)
+
+
 def steps_for(target: str, host: str) -> list[Step]:
     """The entries of ``target`` in build order (LLVM-libc before what links against it)."""
     if target == WASM_TARGET:
@@ -153,6 +162,8 @@ def steps_for(target: str, host: str) -> list[Step]:
                 compress_step(target, arch)]
     elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
         out += [awslc_step(target, HOST), sqlite_step(target, HOST)]
+    if target == host:
+        out.append(seed_step(target))
     return out
 
 
