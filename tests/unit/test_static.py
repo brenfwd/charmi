@@ -1131,7 +1131,15 @@ class FindLibcTests(unittest.TestCase):
     def test_newer_libc_built_alone_does_not_hide_the_vendored_one(self):
         old = self.libc(self.OLD)
         self.vendored("awslc-", self.staticlink.AWSLC_REQUIRED, self.OLD)
-        self.vendored("sqlite-", ("lib/libsqlite3.a",), self.OLD)
+        self.entry("sqlite-1.0-x86_64-cccccccccccc", ("lib/libsqlite3.a",),
+                   f"sqlite 1.0 (x86_64, libc {self.OLD}, recipe cccccccccccc)")
+        self.libc(self.NEW)
+        self.assertEqual(self.staticlink.find_libc("x86_64", None), (old, ""))
+
+    def test_sqlite_names_its_libc_as_libc_hash(self):
+        old = self.libc(self.OLD)
+        self.entry("sqlite-1.0-x86_64-cccccccccccc", ("lib/libsqlite3.a",),
+                   f"sqlite 1.0 (x86_64, libc {self.OLD}, recipe cccccccccccc)")
         self.libc(self.NEW)
         self.assertEqual(self.staticlink.find_libc("x86_64", None), (old, ""))
 
@@ -1139,6 +1147,13 @@ class FindLibcTests(unittest.TestCase):
         self.libc(self.OLD)
         new = self.libc(self.NEW)
         self.assertEqual(self.staticlink.find_libc("x86_64", None), (new, ""))
+
+    def test_a_libc_naming_no_recipe_pairs_with_no_vendored_entry(self):
+        old = self.libc(self.OLD)
+        self.vendored("awslc-", self.staticlink.AWSLC_REQUIRED, self.OLD)
+        sl = self.staticlink
+        self.entry("24.0.0-x86_64-dev", sl.REQUIRED_FILES + ("lib/" + sl.builtins_name("x86_64"),), "hand-made")
+        self.assertEqual(self.staticlink.find_libc("x86_64", None), (old, ""))
 
     def test_an_entry_without_its_archive_does_not_count(self):
         self.libc(self.OLD)

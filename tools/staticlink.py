@@ -229,22 +229,25 @@ def awslc_entries(arch: str) -> list[str]:
 
 
 def built_against(entry_dir: str) -> str:
-    """The LLVM-libc recipe the entry's ``VERSION`` says it was built against
-    ("" when it does not say)."""
+    """The LLVM-libc recipe the entry's ``VERSION`` says it was built against: ``built against LLVM-libc HASH``
+    (aws-lc), else ``libc HASH`` (SQLite and the other vendored entries); "" when it does not say.  The same
+    rule as charmc's ``staticlink.built_against``."""
     try:
         with open(os.path.join(entry_dir, "VERSION"), encoding="utf-8") as f:
-            m = re.search(r"built against LLVM-libc ([0-9a-f]{12})", f.read())
+            text = f.read()
     except OSError:
         return ""
+    m = re.search(r"built against LLVM-libc ([0-9a-f]{12})", text) or re.search(r"libc ([0-9a-f]{12})", text)
     return m.group(1) if m is not None else ""
 
 
 def find_vendored(v: Vendored, arch: str, libc_dir: str) -> str:
     """The newest complete entry of ``v`` for ``arch`` built against the LLVM-libc ``libc_dir``
-    (any entry when ``libc_dir`` is "" or names no recipe); "" when there is none."""
+    (any entry when ``libc_dir`` is ""; none when it names no recipe, as charmc's ``built_for``); "" when there
+    is none."""
     want = libc_recipe(libc_dir) if libc_dir != "" else ""
     for d in vendored_entries(arch, v):
-        if want == "" or built_against(d) == want:
+        if libc_dir == "" or built_against(d) == want:
             return d
     return ""
 
