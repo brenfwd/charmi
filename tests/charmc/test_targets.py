@@ -123,13 +123,20 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIn("did you mean `aarch64-linux`?", r.stderr)
         self.assertIn("known aliases: aarch64-linux, x86_64-linux, aarch64-macos, wasm32-wasi", r.stderr)
 
-    @unittest.skipUnless(_x86_linux(), "needs an x86-64 Linux host")
-    def test_no_static_cross_linux_is_a_note(self):
-        r = _run(["check", self.src, "--target", "aarch64-unknown-linux-gnu", "--no-static"])
+    def test_dynamic_linux_is_d005(self):
+        # Linux executables are always static (LLVM-libc): no `--no-static`, no glibc (`-gnu`) target
+        for extra, help_text in ((["--target", "aarch64-linux", "--no-static"], "Linux builds are always static"),
+                                 (["--target", "aarch64-unknown-linux-gnu"], "drop `-gnu`")):
+            with self.subTest(extra=extra):
+                r = _run(["check", self.src] + extra)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("error[D005]", r.stderr)
+                self.assertIn("asks for a dynamic Linux executable", r.stderr)
+                self.assertIn(help_text, r.stderr)
+
+    def test_linux_target_is_static_by_default(self):
+        r = _run(["check", self.src, "--target", "aarch64-linux"])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(
-            "cross compiling for Linux with `--no-static` needs a sysroot on the host for dynamic linking", r.stderr
-        )
 
 
 def _clean_cache_env(cache_dir: str) -> dict[str, str]:

@@ -8,8 +8,8 @@ host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/t
 ``x86_64-linux``, ``aarch64-linux``, ``aarch64-macos``, ``wasm32-wasi``:
 
 * a Linux target: LLVM-libc (tools/llvm_libc_build.py), then aws-lc, SQLite and the C++ runtime (libc++,
-  libc++abi, libunwind: tools/libcxx_build.py) against it, for static links (Charmi's
-  default on Linux); on a Linux host of that architecture also the dynamic ``host`` entries of aws-lc and SQLite;
+  libc++abi, libunwind: tools/libcxx_build.py) against it, for static links (every Linux build is static:
+  there are no Linux ``host`` entries);
 * ``aarch64-macos``: the ``host`` entries of aws-lc and SQLite, built on a Mac only (macOS has no static libc);
 * ``wasm32-wasi``: the pinned wasi-sdk (tools/wasi_sdk.py) and aws-lc for wasm32 (libcrypto and libssl; SQLite has
   no wasm32 entry yet).
@@ -143,7 +143,7 @@ def steps_for(target: str, host: str) -> list[Step]:
         out.append(Step(target, "llvm-libc " + arch, "llvm_libc_build.py", ["--arch", arch],
                         lambda: libc_entry(arch)))
         out += [awslc_step(target, arch), sqlite_step(target, arch), libcxx_step(target, arch)]
-    if target == host:
+    elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
         out += [awslc_step(target, HOST), sqlite_step(target, HOST)]
     return out
 

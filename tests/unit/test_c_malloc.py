@@ -125,8 +125,8 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("error[D004]: `build.leak_check`", r.stderr)
 
     def test_charmi_in_a_dynamic_build_is_d014(self):
-        for extra in (["--c-malloc=charmi"], ["--no-static", "--c-malloc=charmi"],
-                      ["--target", "aarch64-apple-darwin", "--c-malloc=charmi"]):
+        # Linux builds are always static, so only macOS is a dynamic build
+        for extra in (["--target", "aarch64-apple-darwin", "--c-malloc=charmi"],):
             with self.subTest(extra=extra):
                 _, r = self.obj(extra)
                 self.assertEqual(r.returncode, 1, r.stderr)

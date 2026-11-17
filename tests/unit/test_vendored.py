@@ -64,8 +64,7 @@ class TargetTests(unittest.TestCase):
 
     def test_entries_in_build_order(self) -> None:
         self.assertEqual(self.labels("x86_64-linux", "x86_64-linux"),
-                         ["llvm-libc x86_64", "aws-lc x86_64", "sqlite x86_64", "libc++ x86_64", "aws-lc host",
-                          "sqlite host"])
+                         ["llvm-libc x86_64", "aws-lc x86_64", "sqlite x86_64", "libc++ x86_64"])
         self.assertEqual(self.labels("aarch64-linux", "x86_64-linux"),  # cross: no host entries
                          ["llvm-libc aarch64", "aws-lc aarch64", "sqlite aarch64", "libc++ aarch64"])
         self.assertEqual(self.labels("aarch64-macos", "aarch64-macos"), ["aws-lc host", "sqlite host"])

@@ -301,11 +301,10 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(ll, encoding="utf-8") as f:
             self.assertIn('target triple = "x86_64-unknown-linux-llvm"\n', f.read())
-        # the flag wins
+        # Linux is always static: `--no-static` is D005
         r = charmi0(["build", "--no-static", "--emit-obj", os.path.join(pkg, "p.o"), "--emit-llvm=" + ll], cwd=pkg)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        with open(ll, encoding="utf-8") as f:
-            self.assertIn('target triple = "x86_64-unknown-linux-gnu"\n', f.read())
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[D005]", r.stderr)
         # the directory is relative to charmi.toml
         r = charmi0(["build", "-o", os.path.join(pkg, "p")], cwd=pkg,
                     env_extra={"XDG_CACHE_HOME": os.path.join(self.d, "c"), "CHARMI_LLVM_LIBC_CACHE": ""})

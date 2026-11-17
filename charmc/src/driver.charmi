@@ -2816,6 +2816,18 @@ pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
 /// `--no-static`, else `[build] static`, else whether `--target` names the
 /// `-llvm` environment; a static build's target becomes the static triple.
 /// D012 (None) for a target without static executables.
+/// D005: a dynamic Linux link (`what`) was asked for; Charmi links Linux executables statically.
+fn dynamic_linux_refused(ds: &mut Diagnostics, what: []u8, help: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push(what)?
+    ds.push(" asks for a dynamic Linux executable: Charmi links statically against LLVM-libc")?
+    let msg = ds.since(m)
+    let id = ds.error("D005", msg, None, diagnostics.EMPTY)?
+    let h = ds.text(help)?
+    ds.set_help(id, h)
+    Ok()
+}
+
 pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics) Abort!?Settled {
     var st = Settled {
         static: opts.static,
@@ -2841,38 +2853,27 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         st.llvm_libc_text = facts.llvm_libc
     }
     let ti = match target_of(opts, ds)? { Some(t) => t, None => return Ok(Some(st)) }  // sema reports it
-    let w = want ?? ti.static
-    if not w and not ti.static {
-        if opts.static is Some(is_st) and not is_st {
-            var tri2 = List(u8).init(ds.alloc())
-            defer tri2.deinit()
-            put(&mut tri2, ds.get_text(ti.triple))?
-            let t2 = targets.parse_triple(tri2.as_slice())
-            let host2 = targets.parse_triple(targets.host_triple_guess())
-            if t2.os == targets.LINUX and (t2.arch != host2.arch or host2.os != targets.LINUX) {
-                let m = ds.mark()
-                ds.push(
-                    "cross compiling for Linux with `--no-static` needs a sysroot on the host for dynamic linking",
-                )?
-                let msg = ds.since(m)
-                let h = ds.text(
-                    "build with `--static` to link LLVM-libc without host sysroot libraries",
-                )?
-                let _ = ds.note(msg, None, Some(h))?
-            }
-        }
-        return Ok(Some(st))
-    }
     var tri = List(u8).init(ds.alloc())
     defer tri.deinit()
     put(&mut tri, ds.get_text(ti.triple))?
     let t = targets.parse_triple(tri.as_slice())
     let has_static = t.arch != targets.NO_ARCH and t.os == targets.LINUX
-    if ti.static and has_static {
+    if has_static {
+        // Linux executables are always static (docs/decisions/unassigned/dlopen.md): no dynamic link.
+        if want is Some(w) and not w {
+            dynamic_linux_refused(ds, "`--no-static` / `[build] static = false`", "drop it: Linux builds are always static")?
+            return Ok(None)
+        }
+        if targets.is_glibc_triple(opts.target ?? "") {
+            dynamic_linux_refused(ds, "a `-gnu` target", "drop `-gnu` (e.g. `--target x86_64-linux`)")?
+            return Ok(None)
+        }
         st.static = Some(true)
+        if not ti.static { st.static_arch = t.arch }
         return Ok(Some(st))
     }
-    if not has_static {
+    if not (want ?? ti.static) { return Ok(Some(st)) }
+    {
         let os_name: []u8 = if t.os == targets.MACOS {
             "macos"
         } else if t.os == targets.WINDOWS {
@@ -2885,7 +2886,6 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         ds.push(tri.as_slice())?
         ds.push("`")?
         let msg = ds.since(m)
-        tri.deinit()
         let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
         let m2 = ds.mark()
         ds.push("`--static` links LLVM-libc, which exists for x86-64 and AArch64 Linux; ")?
@@ -2895,10 +2895,6 @@ pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         ds.add_note(id, n)?
         return Ok(None)
     }
-    tri.deinit()
-    st.static = Some(true)
-    st.static_arch = t.arch
-    Ok(Some(st))
 }
 
 /// A static build with `--c-malloc=charmi` (D-510): the program defines
@@ -5127,7 +5123,8 @@ fn link_in(
     if tg.len > 0 and contains(basename(cheaders.word_at(cc.as_slice(), 0)), "clang") {
         word2(&mut words, "--target=", tg)?
     }
-    let os = targets.os_of_triple(if tg.len > 0 { tg } else { targets.host_triple_guess() })
+    // The dynamic link is macOS's (libSystem only): every Linux build is static (settle_target), so it
+    // took the `static_link` above.
     if tg.len > 0 and targets.os_of_triple(tg) == targets.MACOS {
         // Every darwin build targets macOS 11 (D-383).
         word2(&mut words, "-mmacosx-version-min=", targets.MACOS_MIN)?
@@ -5138,12 +5135,7 @@ fn link_in(
     word(&mut words, "-o")?
     word(&mut words, output)?
     word(&mut words, "-pthread")?  // the start-up runs `main` on a thread (D-132)
-    // Every symbol is bound at load on Linux (D-393).
-    if os != targets.MACOS {
-        word(&mut words, "-Wl,-z,now")?
-        if not pie { word(&mut words, "-no-pie")? }  // the toolchain's default is PIE (D-503)
-        put(&mut words, link_args)?
-    } else {
+    {
         // ld64 refuses `-Wl,--build-id=...` (charmc's own charmi.toml, D-1363); Mach-O has no build-id note
         // and its LC_UUID is already a hash of the output.
         for w in cheaders.words(link_args) {
@@ -5651,17 +5643,13 @@ pub fn cross_zig_cc(tg: []u8) []u8 {
     let t = targets.parse_triple(tg)
     let host = targets.parse_triple(targets.host_triple_guess())
     if t.arch == host.arch and t.os == host.os { return "" }
-    let static = targets.triple_env(tg, t) == targets.STATIC_ENV
+    // a Linux target is always static (LLVM-libc, no glibc)
     if t.os == targets.MACOS and t.arch == targets.AARCH64 {
         return "zig cc -target aarch64-macos"
-    } else if t.os == targets.LINUX and t.arch == targets.AARCH64 and static {
-        return "zig cc -target aarch64-linux-none"
     } else if t.os == targets.LINUX and t.arch == targets.AARCH64 {
-        return "zig cc -target aarch64-linux-gnu.2.35"
-    } else if t.os == targets.LINUX and t.arch == targets.X86_64 and static {
-        return "zig cc -target x86_64-linux-none"
+        return "zig cc -target aarch64-linux-none"
     } else if t.os == targets.LINUX and t.arch == targets.X86_64 {
-        return "zig cc -target x86_64-linux-gnu"
+        return "zig cc -target x86_64-linux-none"
     }
     ""
 }
@@ -5673,19 +5661,12 @@ pub fn cross_link_hint(cc_set: bool, triple: ?[]u8, out: &mut List(u8)) Abort!vo
     let host = targets.parse_triple(targets.host_triple_guess())
     if t.arch == host.arch and t.os == host.os { return Ok() }
     let zig = cross_zig_cc(tg)
-    var more: []u8 = ""
-    if t.os == targets.LINUX and
-        t.arch == targets.AARCH64 and
-        not (targets.triple_env(tg, t) == targets.STATIC_ENV) {
-        more = " (or build static with `--static`, which links LLVM-libc)"
-    }
     if zig.len == 0 { return Ok() }
     put(out, "a cross build links with the C compiler in `$CC`; for `")?
     put(out, tg)?
     put(out, "` set, for example, `CC=\"")?
     put(out, zig)?
-    put(out, "\"`")?
-    put(out, more)
+    put(out, "\"`")
 }
 
 fn drain(r: &mut process.ChildStdout, out: &mut List(u8)) {
