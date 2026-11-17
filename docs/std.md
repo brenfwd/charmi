@@ -1837,6 +1837,60 @@ A byte layer's `decode_in_place` / `encode_in_place` return `pipe.Reject!void` (
 byte layer also gives `peek_in_place(buf)` (decode without advancing: the framer reads a prefix through it), and every
 keyed layer gives `KEY` (its key type), `reading(&key)` / `writing(&key)` and `deinit`.
 
+**Key exchange and rekeying** (`std.pipe.cipher`, over std.crypto's X25519 and HKDF).  `cipher.Handshake(T)` keys
+the AEAD layer `T`: each side sends its `hello()` (32 bytes) as a frame, and `finish(peer_hello)` gives the key,
+HKDF-SHA-256 of the X25519 shared secret over both hellos (client first, by `T`'s role).  `finish` consumes the
+handshake (its secret is wiped; a second use is a use-after-move error); a hello that is not 32 bytes is `Mismatch`, a
+small-order point `AuthFailed`.  The exchange is not authenticated by itself: sign the hellos (`auth.Signed`) or check
+the peer's key out of band.
+
+```
+var hs = cipher.Handshake(Seal).start(&env)?
+link.write_frame(&hs.hello())?
+// .. `peer`: the peer's hello, the next frame read ..
+link.enable_key(Seal, hs.finish(peer)?)?
+```
+
+`cipher.Rekeyed(algo, role, cipher.Rekey { frames: N, bytes: M })` is AEAD records that retire their key after `N`
+frames or `M` body bytes, or on demand with `link.rekey(Seal)?` (from the next frame written).  The last frame under a
+key says so in a flag byte inside the sealed record (the rekey message, authenticated); both ends then ratchet that
+direction's key (`HKDF-SHA-256(key, "charmi pipe rekey " || direction)`), wipe the old one and restart the counter.
+Nonce reuse is impossible by construction: a key seals at most `N` frames (`N` below 2^64 - 1, so the counter never
+wraps), the ratchet is one-way, and a reader refuses a frame past a bound that does not end its key (`invalid value 0,
+expected 1`).  Both bounds are required: a zero bound is a compile error.  `link.rekey(T)` of a layer without `rekey`
+is a compile error too.
+
+```
+const Seal = cipher.Rekeyed(.ChaCha20Poly1305, .Client, cipher.Rekey { frames: 1 << 20, bytes: 1 << 30 })
+pub seal: pipe.Switch(Seal),
+link.enable_key(Seal, key)?
+link.rekey(Seal)?                       // now: the next frame is the last under this key
+```
+
+**Integrity** (`import std.pipe.auth`, over std.crypto).  `auth.Hash(algo)` is a byte layer that hashes what passes
+it, one hasher per direction: `link.reading.sum.digest()` is the digest of every byte read so far (below the framer:
+the transport's bytes, so both ends agree on the transcript).  `auth.Mac(algo, role)` puts an HMAC tag after each
+frame (`TAG_LEN` bytes); `auth.Signed(S, role)` puts a signature (`SIG_LEN` bytes; `S` is `sign.Ed25519`,
+`sign.ecdsa.EcdsaP256` or `EcdsaP384`).  Both cover the frame's direction and counter, as the AEADs' nonces do, so a
+frame altered, replayed, reordered, dropped or reflected back to its sender is `Reject.AuthFailed`, never reaches the
+layer above, and every later frame is refused too; a verified frame `n` proves frames `0..n` arrived whole and in
+order.  Tags are compared in constant time.  `Mac` is keyed like the AEADs (`enable_key`, a `Secret(32)`); `Signed`
+signs with your key pair and verifies with the peer's public key, so it goes on with `enable_each`.  Outside a
+`pipe.Switch` either is a compile error naming the fix.
+
+```
+const Sig = auth.Signed(sign.Ed25519, .Client)
+const Io = pipe.Stack(struct {
+    pub sum: auth.Hash(.Sha256),
+    pub framing: pipe.Framed(P, F),
+    pub mac: pipe.Switch(auth.Mac(.Sha256, .Client)),
+    pub sig: pipe.Switch(Sig),
+})
+link.enable_key(auth.Mac(.Sha256, .Client), key)?                  // key: crypto.Secret(32)
+link.enable_each(Sig, Sig.verifying(server_public), Sig.signing(my_pair))?
+let transcript = link.reading.sum.digest()
+```
+
 ## Command lines: `std.cli` (phase 11u, D-1800..D-1812)
 
 A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports

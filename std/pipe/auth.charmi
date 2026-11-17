@@ -1,0 +1,395 @@
+// std.pipe.auth: std.pipe's integrity layers over std.crypto (aws-lc): a running
+// hash, a MAC per frame and a signature per frame.  A module of its own,
+// imported next to std.pipe and std.pipe.cipher (whose `Role` it shares).
+//
+//     import std.pipe
+//     import std.pipe.auth
+//
+//     const Io = pipe.Stack(struct {
+//         pub sum: auth.Hash(.Sha256),                          // byte level: a digest of the stream
+//         pub framing: pipe.Framed(P, F),
+//         pub mac: pipe.Switch(auth.Mac(.Sha256, .Client)),     // frame level: a tag per frame
+//         pub sig: pipe.Switch(auth.Signed(sign.Ed25519, .Client)),
+//     })
+//     link.enable_key(auth.Mac(.Sha256, .Client), key)?        // key: crypto.Secret(32), wiped
+//     link.enable_each(Sig, Sig.verifying(peer), Sig.signing(mine))?
+//     let d = link.reading.sum.digest()                      // the bytes read so far
+//
+// A MAC or a signature covers the frame and its place in its direction (the
+// direction's prefix and the frame's counter, as std.pipe.cipher's nonces), so a
+// frame altered, replayed, reordered, dropped or reflected back to its sender is
+// `Reject.AuthFailed`, and so is every frame after it: a frame that fails never
+// reaches the layer above, and the stream cannot recover.  Tags are compared in
+// constant time (`mac.Tag.verify`).  Neither layer hides the frame: put
+// std.pipe.cipher's AEAD layers there for secrecy.
+
+import std.collections.List
+import std.crypto.algo
+import std.crypto.algo.HashAlgo
+import std.crypto.hash
+import std.crypto.mac
+import std.crypto.secret.Secret
+import std.crypto.sign.ed25519
+import std.heap
+import std.pipe.Floor
+import std.pipe.Level
+import std.pipe.Reject
+import std.pipe.cipher
+import std.pipe.cipher.Role
+import std.testing
+
+// -- a running hash ----------------------------------------------------------------
+
+/// A running hash of the bytes that pass through it, as a byte layer (no change to
+/// the bytes).  Each direction has its own: `link.reading.<field>.digest()` is the
+/// digest of every byte read so far, `link.writing.<field>.digest()` of every byte
+/// written.  Below the framer it hashes the transport's bytes (prefixes
+/// included), so both ends of a stream agree on its transcript.
+///
+///     pub sum: auth.Hash(.Sha256),
+///     let seen = link.reading.sum.digest()           // hash.Digest(32)
+pub fn Hash(comptime a: HashAlgo) type {
+    struct {
+        pub const LEVEL: Level = Level.Bytes
+        pub const NAME: []u8 = hash_name(a)
+        /// The digest length in bytes.
+        pub const DIGEST_LEN: usize = algo.digest_len(a)
+        h: hash.Hasher(a),
+
+        /// A hash of nothing yet.
+        pub fn init() Self { Self { h: hash.Hasher(a).init() } }
+
+        pub fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+            self.h.update(buf)
+            Ok()
+        }
+
+        pub fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
+            self.h.update(buf)
+            Ok()
+        }
+
+        /// The digest of every byte so far (the layer goes on hashing).
+        pub fn digest(self: &Self) hash.Digest(algo.digest_len(a)) { self.h.copy().finish() }
+    }
+}
+
+fn hash_name(comptime a: HashAlgo) []u8 {
+    comptime if a == HashAlgo.Sha256 {
+        "sha-256"
+    } else if a == HashAlgo.Sha384 {
+        "sha-384"
+    } else if a == HashAlgo.Sha512 {
+        "sha-512"
+    } else {
+        "hash"
+    }
+}
+
+fn mac_name(comptime a: HashAlgo) []u8 {
+    comptime if a == HashAlgo.Sha256 {
+        "hmac-sha-256"
+    } else if a == HashAlgo.Sha384 {
+        "hmac-sha-384"
+    } else if a == HashAlgo.Sha512 {
+        "hmac-sha-512"
+    } else {
+        "hmac"
+    }
+}
+
+// -- shared by the MAC and signature layers ---------------------------------------
+
+// The frame position a direction is at, and whether a frame has failed.
+const Sequence = struct {
+    // The direction's prefix (std.pipe.cipher's) and the next frame's counter.
+    prefix: u32,
+    next: u64,
+    failed: bool,
+
+    fn at(prefix: u32) Sequence { Sequence { prefix: prefix, next: 0, failed: false } }
+
+    // The next frame's 12 bytes; the counter is used once, also when the frame fails.
+    fn take(self: &mut Self) Reject![cipher.SEQUENCE_LEN]u8 {
+        if self.next == cipher.NONCE_END { return Err(Reject.NonceExhausted) }
+        let s = cipher.sequence(self.prefix, self.next)
+        self.next = self.next +% 1
+        Ok(s)
+    }
+
+    // Wipes `frame` and returns `why`: this frame and every one after it are refused.
+    fn refuse(self: &mut Self, frame: &mut List(u8), why: Reject) Reject {
+        self.failed = true
+        frame.truncate(0)
+        why
+    }
+
+    // Before a frame is opened: refused when an earlier one failed or it is
+    // shorter than its trailer.  Returns the body's length.
+    fn check(self: &mut Self, frame: &mut List(u8), trailer: usize) Reject!usize {
+        if self.failed { return Err(self.refuse(frame, Reject.AuthFailed)) }
+        let n = frame.len()
+        if n < trailer {
+            return Err(self.refuse(frame, Reject.TooSmall(Floor {
+                value: n as u64,
+                min: trailer as u64
+            })))
+        }
+        Ok(n -% trailer)
+    }
+}
+
+// Copies the last `N` bytes of `frame` (after `body_len`).
+fn trailer_of(comptime N: usize, frame: &List(u8), body_len: usize) [N]u8 {
+    var out: [N]u8 = [0u8] ** N
+    let tail = frame.as_slice().slice(body_len, frame.len()) ?? ""
+    for i in 0..N {
+        out[i] = *(tail.get(i) ?? return out)
+    }
+    out
+}
+
+// -- a MAC per frame -----------------------------------------------------------------
+
+/// HMAC under the hash `a` on each frame, as a frame layer for the side `role`:
+/// a frame is `[body][tag]` (`TAG_LEN` bytes, the hash's length), the tag over
+/// the direction, the frame's counter and the body.  On read the tag is checked
+/// in constant time; a mismatch is `Reject.AuthFailed` and the frame never
+/// reaches the next layer.  Keyed: it lives in a `pipe.Switch` and goes on with
+/// `stack.enable_key`, which takes the key (a `crypto.Secret(32)`) and wipes it.
+///
+///     pub mac: pipe.Switch(auth.Mac(.Sha256, .Client)),
+///     link.enable_key(auth.Mac(.Sha256, .Client), key)?
+pub fn Mac(comptime a: HashAlgo, comptime role: Role) type {
+    @send(true) linear struct {
+        pub const LEVEL: Level = Level.Frames
+        pub const NAME: []u8 = mac_name(a)
+        pub const KEY: type = Secret(32)
+        pub const NO_INIT: []u8 =
+            "`auth.Mac(algo, role)` needs a key: put it in a `pipe.Switch(auth.Mac(algo, role))` and switch it on with `stack.enable_key(auth.Mac(algo, role), secret)`"
+        /// The tag each frame carries, in bytes.
+        pub const TAG_LEN: usize = algo.digest_len(a)
+        key: Secret(32),
+        seq: Sequence,
+
+        /// The checking (reading) layer for `key`.
+        pub fn reading(key: &Secret(32)) Reject!Self {
+            Ok(Self { key: key.duplicate(), seq: Sequence.at(cipher.direction(role, false)) })
+        }
+
+        /// The tagging (writing) layer for `key`.
+        pub fn writing(key: &Secret(32)) Reject!Self {
+            Ok(Self { key: key.duplicate(), seq: Sequence.at(cipher.direction(role, true)) })
+        }
+
+        // The tag of `body` as frame `at` of this direction.
+        fn tag_of(self: &Self, at: &[cipher.SEQUENCE_LEN]u8, body: []u8) Reject!mac.Tag(
+            algo.digest_len(a),
+        ) {
+            match mac.Hmac(a).init(self.key.expose()) {
+                Ok(h) => {
+                    var h = h
+                    h.update(at)
+                    h.update(body)
+                    Ok(h.finish())
+                },
+                Err(e) => Err(cipher.crypto_reject(e)),
+            }
+        }
+
+        /// Checks and cuts off the tag.
+        pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let body_len = self.seq.check(frame, Self.TAG_LEN)?
+            let at = self.seq.take()?
+            let want = self.tag_of(&at, frame.as_slice().slice(0, body_len) ?? "")?
+            let got = trailer_of(Self.TAG_LEN, frame, body_len)
+            match want.verify(&got) {
+                Ok(_) => {
+                    frame.truncate(body_len)
+                    Ok()
+                },
+                Err(_) => Err(self.seq.refuse(frame, Reject.AuthFailed)),
+            }
+        }
+
+        /// Appends the tag.
+        pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let at = self.seq.take()?
+            let tag = self.tag_of(&at, frame.as_slice())?.declassify()
+            frame.extend_from_slice(&tag)?
+            Ok()
+        }
+
+        /// Wipes the key.
+        pub fn deinit(self: Self) void {
+            let Self { key, seq: _ } = self
+            key.deinit()
+        }
+    }
+}
+
+// -- a signature per frame -------------------------------------------------------
+
+/// A signature on each frame under `S` (`sign.Ed25519`, `sign.ecdsa.EcdsaP256` or
+/// `sign.ecdsa.EcdsaP384`), as a frame layer for the side `role`: a frame is
+/// `[body][signature]` (`SIG_LEN` bytes; ECDSA's fixed `r || s`), signed over the
+/// direction, the frame's counter and the body.  The writing side signs with
+/// its own key pair, the reading side verifies with the peer's public key; a
+/// frame that does not verify is `Reject.AuthFailed` and never reaches the next
+/// layer.  Since each signature covers the counter, a verified frame `n` also
+/// proves frames `0..n` arrived whole and in order.
+///
+///     const Sig = auth.Signed(sign.Ed25519, .Client)
+///     pub sig: pipe.Switch(Sig),
+///     link.enable_each(Sig, Sig.verifying(server_public), Sig.signing(my_pair))?
+pub fn Signed(comptime S: type, comptime role: Role) type {
+    comptime check_signer(S)
+    @send(true) linear struct {
+        pub const LEVEL: Level = Level.Frames
+        pub const NAME: []u8 = signer_name(S)
+        pub const NO_INIT: []u8 =
+            "`auth.Signed(S, role)` needs keys: put it in a `pipe.Switch(auth.Signed(S, role))` and switch it on with `stack.enable_each(T, T.verifying(peer_public), T.signing(my_pair))`"
+        /// The key pair the writing side signs with (linear: wiped on release).
+        pub const Pair: type = pair_of(S)
+        /// The peer's public key the reading side verifies with.
+        pub const Public: type = public_of(S)
+        /// The signature each frame carries, in bytes.
+        pub const SIG_LEN: usize = sig_len(S)
+        // The writing side's pair, or the reading side's peer key.
+        pair: ?pair_of(S),
+        peer: ?public_of(S),
+        seq: Sequence,
+
+        /// The writing layer: signs each frame with `pair` (taken).
+        pub fn signing(pair: pair_of(S)) Self {
+            Self { pair: Some(pair), peer: None, seq: Sequence.at(cipher.direction(role, true)) }
+        }
+
+        /// The reading layer: each frame must verify under the peer's `peer` key.
+        pub fn verifying(peer: public_of(S)) Self {
+            Self { pair: None, peer: Some(peer), seq: Sequence.at(cipher.direction(role, false)) }
+        }
+
+        /// Verifies and cuts off the signature.
+        pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let body_len = self.seq.check(frame, sig_len(S))?
+            let at = self.seq.take()?
+            let sig = trailer_of(sig_len(S), frame, body_len)
+            // The signed message is the body then its sequence bytes, in place.
+            frame.truncate(body_len)
+            frame.extend_from_slice(&at)?
+            let ok = match &self.peer {
+                Some(pk) => verify_with(S, pk, frame.as_slice(), &sig),
+                // A signing layer reading: a stack given its layers the wrong way round.
+                None => false,
+            }
+            if not ok { return Err(self.seq.refuse(frame, Reject.AuthFailed)) }
+            frame.truncate(body_len)
+            Ok()
+        }
+
+        /// Appends the signature.
+        pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let at = self.seq.take()?
+            let body_len = frame.len()
+            frame.extend_from_slice(&at)?
+            let sig = match &self.pair {
+                Some(kp) => sign_with(S, kp, frame.as_slice())?,
+                // A verifying layer writing: a stack given its layers the wrong way round.
+                None => return Err(Reject.AuthFailed),
+            }
+            frame.truncate(body_len)
+            frame.extend_from_slice(&sig)?
+            Ok()
+        }
+
+        /// Wipes the key pair.
+        pub fn deinit(self: Self) void {
+            let Self { pair, peer: _, seq: _ } = self
+            match pair {
+                Some(kp) => kp.deinit(),
+                None => {},
+            }
+        }
+    }
+}
+
+fn is_ed25519(comptime S: type) bool { comptime S == ed25519.Ed25519 }
+
+fn check_signer(comptime S: type) void {
+    comptime if not is_ed25519(S) and not (S.has("KeyPair") and S.has("Signature") and S.has("N")) {
+        @compile_error(
+            "`auth.Signed(S, role)` signs with `sign.Ed25519`, `sign.ecdsa.EcdsaP256` or `sign.ecdsa.EcdsaP384`",
+        )
+    }
+}
+
+fn signer_name(comptime S: type) []u8 {
+    comptime if is_ed25519(S) { "ed25519" } else if S.N == 32 { "ecdsa-p256" } else { "ecdsa-p384" }
+}
+
+fn pair_of(comptime S: type) type {
+    comptime if is_ed25519(S) { ed25519.Ed25519 } else { S.KeyPair }
+}
+
+fn public_of(comptime S: type) type {
+    comptime if is_ed25519(S) { ed25519.Ed25519Public } else { S.Public }
+}
+
+fn sig_len(comptime S: type) usize {
+    comptime if is_ed25519(S) { 64 } else { S.N * 2 }
+}
+
+fn sign_with(comptime S: type, kp: &pair_of(S), msg: []u8) Reject![sig_len(S)]u8 {
+    comptime if is_ed25519(S) {
+        Ok(kp.sign(msg))
+    } else {
+        match kp.sign(msg) {
+            Ok(s) => Ok(s.to_fixed()),
+            Err(e) => Err(cipher.crypto_reject(e)),
+        }
+    }
+}
+
+// ct-check: declassify point (the verdict on a public signature is public)
+fn verify_with(comptime S: type, pk: &public_of(S), msg: []u8, sig: &[sig_len(S)]u8) bool {
+    comptime if is_ed25519(S) {
+        pk.verify(msg, sig) is Ok(_)
+    } else {
+        match S.Signature.from_fixed(sig) {
+            Ok(s) => pk.verify(msg, &s) is Ok(_),
+            Err(_) => false,
+        }
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "a Hash layer's digest is the hash of its bytes (FIPS 180-2 \"abc\")" {
+    var h = Hash(.Sha256).init()
+    var buf: [3]u8 = [97u8, 98u8, 99u8]
+    h.decode_in_place(&mut buf)?
+    testing.expect((buf.slice(0, 3) ?? "") == "abc")?
+    let d = h.digest()
+    testing.expect(
+        (d.hex().slice(0, 64) ?? "") ==
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )?
+}
+
+test "a Mac tag is HMAC over the direction, the counter and the body" {
+    let key = Secret(32).from(&([7u8] ** 32))
+    defer key.deinit()
+    var w = Mac(.Sha256, .Client).writing(&key)?
+    defer w.deinit()
+    var frame = List(u8).init(heap.page())
+    defer frame.deinit()
+    frame.extend_from_slice("hi")?
+    w.encode(&mut frame)?
+    var msg = List(u8).init(heap.page())
+    defer msg.deinit()
+    msg.extend_from_slice(&cipher.sequence(cipher.direction(.Client, true), 0))?
+    msg.extend_from_slice("hi")?
+    let want = mac.hmac(.Sha256, key.expose(), msg.as_slice())?
+    want.verify(frame.as_slice().slice(2, 34) ?? "")?
+}

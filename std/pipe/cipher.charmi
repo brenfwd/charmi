@@ -28,10 +28,14 @@ import std.collections.List
 import std.crypto.aead
 import std.crypto.ct
 import std.crypto.error.CryptoError
+import std.crypto.kdf
+import std.crypto.kx.x25519
 import std.crypto.secret.Secret
 import std.crypto.unauthenticated
 import std.heap
+import std.mem
 import std.pipe
+import std.pipe.Expect
 import std.pipe.Floor
 import std.pipe.Level
 import std.pipe.Reject
@@ -59,10 +63,12 @@ pub const NONCE_END: u64 = 0xffffffffffffffff
 const CLIENT_TO_SERVER: u32 = 0x633e7320
 const SERVER_TO_CLIENT: u32 = 0x733e6320
 
-fn crypto_reject(e: CryptoError) Reject {
+// A std.crypto error as the layer's `Reject` (std.pipe.auth's layers too).
+pub(package) fn crypto_reject(e: CryptoError) Reject {
     match e {
         CryptoError.BadTag => Reject.AuthFailed,
         CryptoError.BadSignature => Reject.AuthFailed,
+        CryptoError.BadKey => Reject.AuthFailed,
         CryptoError.NonceExhausted => Reject.NonceExhausted,
         CryptoError.Backend(_) => Reject.Cipher(0),
         _ => Reject.Cipher(0),
@@ -194,6 +200,28 @@ fn prefix(comptime role: Role, sealing: bool) u32 {
     if client_seals { CLIENT_TO_SERVER } else { SERVER_TO_CLIENT }
 }
 
+/// Bytes in a `sequence`: a direction's 4-byte prefix and an 8-byte counter.
+pub const SEQUENCE_LEN: usize = 12
+
+// The 12 bytes naming frame `counter` of a direction (prefix `p`): the AEAD nonce,
+// and what std.pipe.auth's MAC and signature layers bind each frame to (so a frame
+// replayed, reordered or reflected back to its sender fails).
+pub(package) fn sequence(p: u32, counter: u64) [SEQUENCE_LEN]u8 {
+    var out: [SEQUENCE_LEN]u8 = [0u8] ** SEQUENCE_LEN
+    let head = prefix_bytes(p)
+    for i in 0..4 {
+        out[i] = head[i]
+    }
+    for i in 0..8 {
+        let shift = ((7 -% i) *% 8) as u64
+        out[4 +% i] = (counter >> shift).truncate(u8)
+    }
+    out
+}
+
+// The direction prefix of the side `role`, sealing or opening (std.pipe.auth).
+pub(package) fn direction(comptime role: Role, sealing: bool) u32 { prefix(role, sealing) }
+
 /// The AEAD record layer of `algo` for the side `role` (`Aes256Gcm(role)`,
 /// `ChaCha20Poly1305(role)`).
 pub fn Records(comptime algo: aead.Algo, comptime role: Role) type {
@@ -202,6 +230,8 @@ pub fn Records(comptime algo: aead.Algo, comptime role: Role) type {
         pub const NAME: []u8 = algo_name(algo)
         pub const KEY: type = Secret(32)
         pub const NO_INIT: []u8 = text_no_init(algo)
+        /// The side this layer seals for (`cipher.Handshake` orders the hellos by it).
+        pub const ROLE: Role = role
         key: aead.Key(algo),
         // The direction's nonce prefix and the next counter.
         prefix: u32,
@@ -265,15 +295,7 @@ pub fn Records(comptime algo: aead.Algo, comptime role: Role) type {
         // big-endian.  A counter is used once, also when the frame then fails.
         fn take_nonce(self: &mut Self) Reject![12]u8 {
             if self.next == NONCE_END { return Err(Reject.NonceExhausted) }
-            var nonce: [12]u8 = [0u8] ** 12
-            let head = prefix_bytes(self.prefix)
-            for i in 0..4 {
-                nonce[i] = head[i]
-            }
-            for i in 0..8 {
-                let shift = ((7 -% i) *% 8) as u64
-                nonce[4 +% i] = (self.next >> shift).truncate(u8)
-            }
+            let nonce = sequence(self.prefix, self.next)
             self.next = self.next +% 1
             Ok(nonce)
         }
@@ -291,6 +313,278 @@ fn text_no_init(comptime algo: aead.Algo) []u8 {
         "`cipher.Aes256Gcm(role)` needs a key: put it in a `pipe.Switch(cipher.Aes256Gcm(role))` and switch it on with `stack.enable_key(cipher.Aes256Gcm(role), secret)`"
     } else {
         "`cipher.ChaCha20Poly1305(role)` needs a key: put it in a `pipe.Switch(cipher.ChaCha20Poly1305(role))` and switch it on with `stack.enable_key(cipher.ChaCha20Poly1305(role), secret)`"
+    }
+}
+
+// -- rekeying ---------------------------------------------------------------------
+
+/// When a `Rekeyed` layer moves to its next key: after `frames` frames or `bytes`
+/// body bytes under one key, whichever comes first.  Both are required (a
+/// compile error when 0): a key's use is always bounded.
+pub const Rekey = struct {
+    pub frames: u64,
+    pub bytes: u64,
+}
+
+// What a rekeyed frame's last plaintext byte says.
+const MORE: u8 = 0
+const LAST_UNDER_KEY: u8 = 1
+
+/// AEAD records (`algo`, for the side `role`) that move to a new key on their
+/// own: after `every.frames` frames or `every.bytes` body bytes under one key,
+/// or on demand (`stack.rekey(T)`, from the next frame written).  The last
+/// frame under a key says so (a flag byte inside the sealed record, so it is
+/// authenticated): the rekey message.  Both ends then ratchet that
+/// direction's key, `next = HKDF-SHA-256(key, "charmi pipe rekey" || direction)`,
+/// wipe the old one, and restart the nonce counter.  A nonce is never reused by
+/// construction: a key seals at most `every.frames` frames (counters
+/// `0..every.frames`, never wrapping), keys never repeat (the ratchet is one-way),
+/// and a reader refuses a frame past a bound that does not end its key.
+///
+///     const Seal = cipher.Rekeyed(.ChaCha20Poly1305, .Client, cipher.Rekey { frames: 1 << 20, bytes: 1 << 30 })
+///     pub seal: pipe.Switch(Seal),
+///     link.enable_key(Seal, key)?
+///     link.rekey(Seal)?                   // now, from the next frame
+pub fn Rekeyed(comptime algo: aead.Algo, comptime role: Role, comptime every: Rekey) type {
+    comptime if every.frames == 0 or every.bytes == 0 {
+        @compile_error(
+            "`cipher.Rekeyed` needs both bounds: `cipher.Rekey { frames: N, bytes: M }` with N and M above 0 (a key that is never retired is `cipher.ChaCha20Poly1305(role)`)",
+        )
+    } else if every.frames >= NONCE_END {
+        @compile_error(
+            "`cipher.Rekey.frames` must be below `cipher.NONCE_END`: a key seals at most 2^64 - 2 frames",
+        )
+    }
+    @send(true) linear struct {
+        pub const LEVEL: Level = Level.Frames
+        pub const NAME: []u8 = algo_name(algo)
+        pub const KEY: type = Secret(32)
+        pub const NO_INIT: []u8 =
+            "`cipher.Rekeyed(algo, role, every)` needs a key: put it in a `pipe.Switch(..)` and switch it on with `stack.enable_key(T, secret)`"
+        pub const ROLE: Role = role
+        /// The bounds this layer rekeys at.
+        pub const EVERY: Rekey = every
+        // This direction's current key (the ratchet's state), and the records it seals.
+        chain: Secret(32),
+        seal: Records(algo, role),
+        sealing: bool,
+        // Frames and body bytes under the current key.
+        frames: u64,
+        bytes: u64,
+        // `rekey` was asked for: the next frame written is the last under its key.
+        pending: bool,
+
+        /// The opening (reading) layer for `key`.
+        pub fn reading(key: &Secret(32)) Reject!Self { Self.start(key, false) }
+
+        /// The sealing (writing) layer for `key`.
+        pub fn writing(key: &Secret(32)) Reject!Self { Self.start(key, true) }
+
+        fn start(key: &Secret(32), sealing: bool) Reject!Self {
+            let seal = Records(algo, role).make(key, prefix(role, sealing))?
+            Ok(Self {
+                chain: key.duplicate(),
+                seal: seal,
+                sealing: sealing,
+                frames: 0,
+                bytes: 0,
+                pending: false,
+            })
+        }
+
+        /// The next frame written is the last under the current key (the
+        /// reader learns it from that frame).
+        pub fn rekey(self: &mut Self) void { self.pending = true }
+
+        // Whether a frame of `n` body bytes is the last its key may seal.
+        fn due(self: &Self, n: usize) bool {
+            self.frames +% 1 >= every.frames or capped_sum(self.bytes, n) >= every.bytes
+        }
+
+        /// Seals the frame, the flag byte after the body.
+        pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let n = frame.len()
+            let last = self.pending or self.due(n)
+            frame.push(if last { LAST_UNDER_KEY } else { MORE })?
+            self.seal.encode(frame)?
+            self.count(n)
+            if last { self.ratchet() } else { Ok() }
+        }
+
+        /// Opens the frame and follows its flag.  A flag other than 0 or 1, or
+        /// a frame past a bound that does not end its key, is refused, and so is
+        /// every later frame.
+        pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            self.seal.decode(frame)?
+            let n = frame.len()
+            if n == 0 {
+                return Err(self.refuse(frame, Reject.TooSmall(Floor { value: 0, min: 1 })))
+            }
+            let body = n -% 1
+            let flag = *(frame.as_slice().get(body) ?? return Err(Reject.AuthFailed))
+            let must_end = self.due(body)
+            if flag > LAST_UNDER_KEY or (must_end and flag != LAST_UNDER_KEY) {
+                return Err(self.refuse(frame, Reject.invalid(flag as u64, LAST_UNDER_KEY as u64)))
+            }
+            frame.truncate(body)
+            self.count(body)
+            if flag == LAST_UNDER_KEY { self.ratchet() } else { Ok() }
+        }
+
+        fn count(self: &mut Self, n: usize) void {
+            self.frames = self.frames +% 1
+            self.bytes = capped_sum(self.bytes, n)
+        }
+
+        fn refuse(self: &mut Self, frame: &mut List(u8), why: Reject) Reject {
+            self.seal.failed = true
+            frame.truncate(0)
+            why
+        }
+
+        // Moves to the next key: the old one is wiped, the counters restart.
+        fn ratchet(self: &mut Self) Reject!void {
+            let p = prefix(role, self.sealing)
+            let next = next_key(&self.chain, p)?
+            let seal = match Records(algo, role).make(&next, p) {
+                Ok(s) => s,
+                Err(e) => {
+                    next.deinit()
+                    return Err(e)
+                },
+            }
+            mem.replace(Records(algo, role), &mut self.seal, seal).deinit()
+            mem.replace(Secret(32), &mut self.chain, next).deinit()
+            self.frames = 0
+            self.bytes = 0
+            self.pending = false
+            Ok()
+        }
+
+        /// Wipes the keys.
+        pub fn deinit(self: Self) void {
+            let Self { chain, seal, sealing: _, frames: _, bytes: _, pending: _ } = self
+            chain.deinit()
+            seal.deinit()
+        }
+    }
+}
+
+// `a + b`, or the largest u64 when that overflows (a byte count that never wraps).
+fn capped_sum(a: u64, b: usize) u64 { a.checked_add(b as u64) ?? NONCE_END }
+
+// The key after `key` in the direction `p`: HKDF-SHA-256 with "charmi pipe rekey"
+// and the direction's prefix as `info` (the two directions' chains differ).
+fn next_key(key: &Secret(32), p: u32) Reject!Secret(32) {
+    let head = prefix_bytes(p)
+    var info: [REKEY_LABEL.len + 4]u8 = [0u8] ** (REKEY_LABEL.len + 4)
+    for i in 0..REKEY_LABEL.len { info[i] = REKEY_LABEL[i] }
+    for i in 0..4 { info[REKEY_LABEL.len + i] = head[i] }
+    match kdf.hkdf(.Sha256, 32, key.expose(), "", &info) {
+        Ok(k) => Ok(k),
+        Err(e) => Err(crypto_reject(e)),
+    }
+}
+
+const REKEY_LABEL: []u8 = "charmi pipe rekey "
+
+// -- key exchange -------------------------------------------------------------------
+
+/// The bytes of a handshake hello: an X25519 public value.
+pub const HELLO_LEN: usize = 32
+
+const HANDSHAKE_LABEL: []u8 = "charmi pipe handshake v1 "
+
+// The hello in `bytes`, None unless it is exactly `HELLO_LEN` bytes.
+fn hello_from(bytes: []u8) ?[HELLO_LEN]u8 {
+    if bytes.len != HELLO_LEN { return None }
+    var out: [HELLO_LEN]u8 = [0u8] ** HELLO_LEN
+    for i in 0..HELLO_LEN { out[i] = *(bytes.get(i) ?? return None) }
+    Some(out)
+}
+
+/// An X25519 key exchange that keys the AEAD layer `T` (`ChaCha20Poly1305(role)`,
+/// `Aes256Gcm(role)` or a `Rekeyed`): each side sends its `hello()` as a frame,
+/// and `finish(peer_hello)` gives the key, `HKDF-SHA-256(shared, info = label ||
+/// client hello || server hello)`, for `stack.enable_key(T, ..)`.  Single use:
+/// `finish` consumes the handshake and wipes its secret.  Not authenticated by
+/// itself (a man in the middle can run one with each side): sign the hellos
+/// (`auth.Signed`) or check the peer's key out of band.
+///
+///     var hs = cipher.Handshake(Seal).start(&env)?
+///     link.write_frame(&hs.hello())?
+///     // .. the peer's hello arrives as frame `peer` ..
+///     link.enable_key(Seal, hs.finish(peer)?)?
+pub fn Handshake(comptime T: type) type {
+    comptime if not T.has("ROLE") or not T.has("KEY") {
+        @compile_error(
+            "`cipher.Handshake(T)` keys an AEAD layer: `T` is `cipher.ChaCha20Poly1305(role)`, `cipher.Aes256Gcm(role)` or `cipher.Rekeyed(..)`",
+        )
+    }
+    @send(true) linear struct {
+        mine: x25519.StaticSecret,
+
+        /// A handshake with a fresh secret from `env`'s secure random source.
+        pub fn start(env: &Env) Reject!Self {
+            match x25519.StaticSecret.generate(env) {
+                Ok(k) => Ok(Self { mine: k }),
+                Err(e) => Err(crypto_reject(e)),
+            }
+        }
+
+        /// A handshake with the secret `key` (known-answer tests; the caller
+        /// still owns `key`).
+        pub fn from_secret(key: &Secret(32)) Self { Self { mine: x25519.StaticSecret.from(key) } }
+
+        /// The hello to send the peer.
+        pub fn hello(self: &Self) [HELLO_LEN]u8 { self.mine.public() }
+
+        /// The layer's key from the peer's hello (`Mismatch` when it is not
+        /// `HELLO_LEN` bytes, `AuthFailed` for a small-order point).
+        pub fn finish(self: Self, peer_hello: []u8) Reject!Secret(32) {
+            let Self { mine } = self
+            let mine_hello = mine.public()
+            let peer = match hello_from(peer_hello) {
+                Some(p) => p,
+                None => {
+                    mine.deinit()
+                    return Err(Reject.Mismatch(Expect {
+                        value: peer_hello.len as u64,
+                        expected: HELLO_LEN as u64
+                    }))
+                },
+            }
+            let shared = mine.x25519(&peer)
+            mine.deinit()
+            let shared = match shared {
+                Ok(s) => s,
+                Err(e) => return Err(crypto_reject(e)),
+            }
+            let client_first = T.ROLE == Role.Client
+            var info: [HANDSHAKE_LABEL.len + 2 * HELLO_LEN]u8 = [0u8] **
+                (HANDSHAKE_LABEL.len + 2 * HELLO_LEN)
+            for i in 0..HANDSHAKE_LABEL.len { info[i] = HANDSHAKE_LABEL[i] }
+            for i in 0..HELLO_LEN {
+                info[HANDSHAKE_LABEL.len + i] = if client_first { mine_hello[i] } else { peer[i] }
+                info[HANDSHAKE_LABEL.len + HELLO_LEN + i] = if client_first {
+                    peer[i]
+                } else {
+                    mine_hello[i]
+                }
+            }
+            let key = kdf.hkdf(.Sha256, 32, shared.expose(), "", &info)
+            shared.deinit()
+            match key {
+                Ok(k) => Ok(k),
+                Err(e) => Err(crypto_reject(e)),
+            }
+        }
+
+        /// Wipes the secret without an exchange.
+        pub fn deinit(self: Self) void {
+            let Self { mine } = self
+            mine.deinit()
+        }
     }
 }
 
