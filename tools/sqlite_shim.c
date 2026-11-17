@@ -1,6 +1,6 @@
-/* The one C file of libsqlite3.a (tools/sqlite_build.py): the pinned SQLite
+/* The one C file of libsqlite3.a (tools/cdep_build.py): the pinned SQLite
  * amalgamation, unmodified, with the few lines a target's libc needs first.
- * Compile options are `C_FLAGS` in sqlite_build.py.  No system
+ * Compile options are `defines` of [sqlite] in third_party/deps.toml.  No system
  * header is included before the amalgamation on other targets: it sets the
  * feature macros (`_GNU_SOURCE`, `_FILE_OFFSET_BITS`) glibc reads once.
  */
@@ -21,7 +21,7 @@ static int charmi_utimes(const char *path, const struct timeval times[2]) {
 #endif
 #endif
 
-#include "sqlite3.c"  /* found through -I<the fetched amalgamation> (tools/sqlite_build.py) */
+#include "sqlite3.c"  /* found through -I<the fetched amalgamation> (tools/cdep_build.py) */
 #ifdef utimes
 #undef utimes
 #endif

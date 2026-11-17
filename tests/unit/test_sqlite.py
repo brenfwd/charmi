@@ -1,4 +1,4 @@
-"""std.sqlite3 / std.db.sqlite (decision std-sqlite): SQLite as part of Charmi, built by tools/sqlite_build.py.
+"""std.sqlite3 / std.db.sqlite (decision std-sqlite): SQLite as part of Charmi, built by tools/cdep_build.py.
 
 * the pin (third_party/deps.toml) is well formed and std/sqlite3.charmi was generated from that version;
 * the package tests/sqlite (the safe API against in-memory databases, `sqlite_version()` against the pin) is built
@@ -22,7 +22,7 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
 
 import deps  # noqa: E402
 import cbuild  # noqa: E402
-import sqlite_build  # noqa: E402
+import cdep_build  # noqa: E402
 from tests import compiler  # noqa: E402
 
 TIMEOUT = 900
@@ -51,13 +51,13 @@ class PinTests(unittest.TestCase):
     def test_the_raw_bindings_are_of_the_pinned_version(self):
         with open(os.path.join(ROOT, "std", "sqlite3.charmi"), encoding="utf-8") as f:
             text = f.read()
-        self.assertIn('pub const SQLITE_VERSION: []u8 = "' + sqlite_build.SQLITE_VERSION + '"', text)
+        self.assertIn('pub const SQLITE_VERSION: []u8 = "' + cdep_build.lib_of("sqlite").version + '"', text)
         self.assertIn('@link("sqlite3")', text)
 
 
 class PackageTests(unittest.TestCase):
     def run_tests(self) -> subprocess.CompletedProcess:
-        sqlite_build.host_lib_dir()  # the host entry charmc links (built when missing: one clang call)
+        cdep_build.host_lib_dir("sqlite")  # the host entry charmc links (built when missing: one clang call)
         return subprocess.run(compiler.command() + ["test", "tests/sqlite"], cwd=ROOT, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=TIMEOUT)
 
@@ -69,7 +69,7 @@ class PackageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("readelf"), "no readelf")
     def test_libsqlite3_is_linked_statically(self):
-        lib = os.path.join(sqlite_build.host_lib_dir(), "libsqlite3.a")
+        lib = os.path.join(cdep_build.host_lib_dir("sqlite"), "libsqlite3.a")
         self.assertTrue(os.path.isfile(lib))
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(lib), "libsqlite3.so")))
 

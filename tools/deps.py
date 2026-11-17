@@ -3,6 +3,12 @@
 
     python3 tools/deps.py fetch [NAME...] [--link DIR] [--cache DIR]
     python3 tools/deps.py list
+    python3 tools/deps.py add NAME URL [--license SPDX] [--version V]
+    python3 tools/deps.py bind NAME [OUT.charmi]
+
+``add`` downloads URL once, hashes it, caches it as NAME's tree and appends ``[NAME]`` (a ``build = "c-sources"``
+entry, ``version`` from the url unless given) to third_party/deps.toml; ``bind`` writes NAME's raw std bindings
+(tools/cdep_build.py; docs/internals.md "Adding a static library: 3 steps").
 
 ``fetch`` downloads each archive (once), checks its sha256 (a mismatch or an unreachable host
 is fatal: it fails closed and unpacks nothing), unpacks it into
@@ -188,6 +194,49 @@ def set_entry(text: str, name: str, fields: dict[str, str | None]) -> str:
     return text[:m.start(1)] + body + text[m.end(1):]
 
 
+def version_of(url: str) -> str:
+    """The release in an archive's url: ``v1.2.3``, ``zlib-1.3.1.tar.gz`` and ``20190724.tar.gz`` give the digits."""
+    base = re.sub(r"\.(tar\.[a-z0-9]+|tgz|zip)$", "", os.path.basename(url))
+    m = re.search(r"(\d+(?:\.\d+)*)$", base)
+    return m.group(1) if m else ""
+
+
+def new_entry(name: str, url: str, sha: str, version: str, license_id: str) -> str:
+    """The deps.toml table of a new `c-sources` dependency, with the keys a person fills in commented out."""
+    return (f'[{name}]\nversion = "{version}"\nurl = "{url}"\nsha256 = "{sha}"\nlicense = "{license_id}"\n'
+            f'build = "c-sources"   # tools/cdep_build.py\n'
+            f'sources = []   # C files (globs) in the unpacked tree\n'
+            f'# include = ["."]   headers = []   defines = []   targets = ["linux", "macos", "wasm32"]\n'
+            f'# std = "{name}_raw"   confine = ["std/{name}/"]\n')
+
+
+def add(name: str, url: str, version: str, license_id: str, path: str = MANIFEST) -> str:
+    """Pins ``url`` as dependency ``name``: downloads it once, appends its table (before ``[seed]``, which stays
+    last) and caches its tree.  Returns the tree's root."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if re.search(r"(?m)^\[" + re.escape(name) + r"\]", text):
+        die(f"[{name}] is already in {path}")
+    version = version or version_of(url)
+    if version == "" or "-" in version:
+        die(f"no version in {url} (one without `-`, which separates an entry's fields): pass --version")
+    os.makedirs(cache_root(), exist_ok=True)
+    part = os.path.join(cache_root(), f".{name}-add-{os.getpid()}")
+    download(name, {"url": url}, part)
+    try:
+        sha = sha256_of(part)
+        table = new_entry(name, url, sha, version, license_id)
+        at = text.find("\n[seed]")
+        text = text + "\n" + table if at < 0 else text[:at + 1] + table + "\n" + text[at + 1:]
+        d = {"version": version, "url": url, "sha256": sha}
+        root = adopt(name, d, part)
+    finally:
+        os.unlink(part)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return root
+
+
 def link(root: str, dest: str) -> None:
     if os.path.islink(dest):
         os.unlink(dest)
@@ -198,9 +247,14 @@ def link(root: str, dest: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in ("fetch", "list"):
+    if not argv or argv[0] not in ("fetch", "list", "add", "bind"):
         sys.stderr.write(__doc__ or "")
         return 2
+    if argv[0] == "bind":
+        import cdep_build  # it imports this module
+        return cdep_build.main(argv)
+    if argv[0] == "add":
+        return main_add(argv[1:])
     deps = manifest()
     if argv[0] == "list":
         for name, d in deps.items():
@@ -228,6 +282,32 @@ def main(argv: list[str]) -> int:
         if dest:
             link(root, dest)
         sys.stdout.write(root + "\n")
+    return 0
+
+
+def main_add(argv: list[str]) -> int:
+    opts = {"--license": "", "--version": ""}
+    words: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] in opts and i + 1 < len(argv):
+            opts[argv[i]] = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("-"):
+            sys.stderr.write(__doc__ or "")
+            return 2
+        else:
+            words.append(argv[i])
+            i += 1
+    if len(words) != 2:
+        sys.stderr.write(__doc__ or "")
+        return 2
+    name, url = words
+    if not opts["--license"]:
+        die("add needs --license SPDX (the dependency's license, e.g. MIT, CC0-1.0)")
+    root = add(name, url, opts["--version"], opts["--license"])
+    sys.stdout.write(f"deps: [{name}] added to {MANIFEST}; its tree is {root}\n"
+                     f"deps: next: fill in `sources`, then `./x run -- uv run python tools/cdep_build.py {name} --arch all`\n")
     return 0
 
 

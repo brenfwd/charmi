@@ -4236,11 +4236,11 @@ binary, which runs the handshake).
 the dependency's cache entry for the current target, statically, on every target.  The entries live where the
 LLVM-libc entries do, `<cache>` = `$CHARMI_LLVM_LIBC_CACHE`, else `$XDG_CACHE_HOME/charmc/llvm-libc`, else
 `~/.cache/charmc/llvm-libc` (staticlink `cache_root`), and are found the same way: the newest complete entry
-`<prefix>-<version>-<target>-<recipe>` (`staticlink.VENDORED`: `awslc-`, `sqlite-`).  `<target>` is the architecture
+`<prefix>-<version>-<target>-<recipe>` (`staticlink.VENDORED`: `awslc-`, `sqlite-`, `blake2-`).  `<target>` is the architecture
 of a `--static` link, whose entry must be built against the LLVM-libc in use (its `VERSION` names that recipe), or
 `host` for a dynamic link on the host (`charmc run`, `charmc test`).  charmc adds `-L<entry>/lib` ahead of the system
 directories, so `-lsqlite3` / `-lcrypto` take the static archive and the binary has no `NEEDED` entry for it.  A missing entry is D012 with the one command that builds
-it, e.g. `./x run -- uv run python tools/sqlite_build.py --arch aarch64` or `tools/awslc_build.py --host`.  charmc
+it, e.g. `./x run -- uv run python tools/cdep_build.py sqlite --arch aarch64` or `tools/awslc_build.py --host`.  charmc
 does not build it on demand: aws-lc needs cmake, ninja, the network once and minutes of CPU, which a compile must
 not start unasked (the builders take the entry's lock, so concurrent builds are safe).  Cross builds work wherever
 the target's LLVM-libc entry exists: aarch64 is built and run under qemu by tests/unit/test_vendored_link.py.
@@ -4260,6 +4260,28 @@ nothing embedded.  Host entries are taken only from the host's own macOS pack.  
 directory read instead of the embedded one (tests/charmc/test_embed_vendored.py).  The stream is DEFLATE (std.compress)
 rather than zstd: std has no zstd decoder yet, and charmc links no C library for it.  The release workflow builds the
 packs in a `vendored` job per build OS and stages all of them in every native build job.
+
+#### Adding a static library: 3 steps
+
+A C library built from plain sources (no configure step) needs no script of its own: `tools/cdep_build.py` builds
+any `build = "c-sources"` entry of `third_party/deps.toml` against LLVM-libc for each Linux architecture, with the
+system C library for `host`, and with the wasi-sdk for `wasm32`.  SQLite, BLAKE2, zlib and zstd are built this
+way; aws-lc (cmake) and libc++ keep their builders.
+
+1. **Pin it.**  `./x deps add NAME URL --license SPDX` downloads the release archive once, hashes it and appends
+   `[NAME]` (`version` from the url, `url`, `sha256`, `license`, `build = "c-sources"`) to `third_party/deps.toml`.
+   Fill in `sources` (globs in the unpacked tree), `include`, `headers`, `defines`, `targets` (`linux`, `macos`,
+   `wasm32`), `std` (the raw module's name) and `confine` (the only directories that may import it); the keys are
+   documented at the top of tools/cdep_build.py.  `./x run -- uv run python tools/cdep_build.py NAME --arch all`
+   builds every entry; `make vendored` and `./x doctor` now build and list it too.
+2. **Bind it.**  Write the module doc `tools/<std>_doc.txt` (unsafe, which safe module to use instead), then
+   `./x deps bind NAME` writes `std/<std>.charmi` with `charmc bindgen` over `headers` (`@link("<lib>")`).
+   tests/unit/test_vendored_libs.py checks every entry: the bindings exist and link their archive, and only the
+   `confine` directories import them.
+3. **Register and wrap it.**  Add one row to `VENDORED` in charmc/src/staticlink.charmi (`lib`, `prefix: "NAME-"`,
+   `builder: "tools/cdep_build.py NAME"`), so charmc finds the entry, adds its `lib` directory to the link and
+   names the build command in its D012; then write the safe API over the raw module (std.crypto.hash over
+   `std.blake2_raw`) with known-answer tests.
 
 
 ### std.llvm: the LLVM-C API for the self-hosted compiler (phase 8a, D-470..D-480)
