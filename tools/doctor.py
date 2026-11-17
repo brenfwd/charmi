@@ -164,16 +164,19 @@ def collect_checks() -> list[dict]:
     else:
         add("c-compiler", "fail", "missing `clang` or `cc`", required=True)
 
-    # 2. LLVM (on Linux tools/llvm_static_build.py's entry) + lld
+    # 2. LLVM (on Linux and macOS tools/llvm_static_build.py's entry) + lld
     cfg = llvm_config.find_config()
     if cfg is None:
-        add("llvm-22", "fail", "missing LLVM (run `make vendored` on Linux; elsewhere install llvm@22 or set "
+        add("llvm-22", "fail", "missing LLVM (run `make vendored`: tools/llvm_static_build.py's entry; or set "
             "CHARMI_LLVM_CONFIG)", required=True)
     else:
         rc, link_line = _run_line([sys.executable, "-I", os.path.join(TOOLS_DIR, "llvm_config.py"), "--link", "static"])
         if rc == 0:
             ver_str = llvm_config.run_config(cfg, ["--version"])
             add("llvm-22", "ok", f"{ver_str} ({cfg})", required=True)
+            if not llvm_config.is_static_entry(cfg):
+                add("llvm-static", "warn", f"{cfg} is not tools/llvm_static_build.py's entry: a charmc linked "
+                    "against it is not fully static (run `make vendored`)")
         else:
             add("llvm-22", "fail", f"{cfg}: static link flags failed ({link_line})", required=True)
         lld = llvm_config.lld_flags(cfg)

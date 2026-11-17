@@ -103,6 +103,75 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(llvm_config.charmc_words(["-lLLVMCore"], "cc"), ["--link-arg=-lLLVMCore"])
 
 
+class DarwinRecipeTests(unittest.TestCase):
+    """The macOS path's cmake arguments and entry, built on any host (no real build)."""
+
+    def args(self, lto: bool = False) -> list[str]:
+        with unittest.mock.patch.object(cbuild, "find_tools", return_value=cbuild.Tools("/cc", "/ar", "/ranlib")):
+            return llvm_static_build.darwin_cmake_args("aarch64", "/src", "/inst", "/rt", "/ninja", lto)
+
+    def defines(self, args: list[str]) -> dict[str, str]:
+        return dict(a[2:].split("=", 1) for a in args if a.startswith("-D"))
+
+    def test_options_are_linuxs_with_macos_overrides(self) -> None:
+        mac = dict(llvm_static_build.options(llvm_static_build.DARWIN))
+        linux = dict(llvm_static_build.options(llvm_static_build.LINUX))
+        self.assertEqual(linux, dict(llvm_static_build.OPTIONS))
+        self.assertEqual(mac["LLVM_ENABLE_PIC"], "ON")
+        self.assertEqual(mac["LLVM_BUILD_STATIC"], "OFF")
+        self.assertEqual(mac["LIBCLANG_BUILD_STATIC"], "ON")
+        self.assertEqual(mac["LLVM_TARGETS_TO_BUILD"], linux["LLVM_TARGETS_TO_BUILD"])
+        for off in ("LLVM_ENABLE_ZLIB", "LLVM_ENABLE_ZSTD", "LLVM_ENABLE_LIBXML2"):
+            self.assertEqual(mac[off], "OFF")
+
+    def test_stage2_links_the_entrys_libcxx_not_the_sdks(self) -> None:
+        d = self.defines(self.args())
+        self.assertEqual(d["CMAKE_OSX_ARCHITECTURES"], "arm64")
+        self.assertEqual(d["CMAKE_OSX_DEPLOYMENT_TARGET"], llvm_static_build.targets.MACOS_MIN)
+        self.assertIn("-nostdinc++ -isystem/rt/include/c++/v1", d["CMAKE_CXX_FLAGS"])
+        self.assertEqual(d["CMAKE_CXX_STANDARD_LIBRARIES"].split(),
+                         ["-nostdlib++", "/rt/lib/libc++.a", "/rt/lib/libc++abi.a"])
+        self.assertNotIn("CMAKE_EXE_LINKER_FLAGS", d)  # no -static, no LLVM-libc start files
+        self.assertNotIn("LLVM_HOST_TRIPLE", d)
+        self.assertNotIn("-flto", " ".join(self.args()))
+
+    def test_lto_compiles_bitcode_and_archives_it(self) -> None:
+        d = self.defines(self.args(lto=True))
+        self.assertIn("-flto=full", d["CMAKE_C_FLAGS"])
+        self.assertIn("-flto=full", d["CMAKE_CXX_FLAGS"])
+        self.assertEqual((d["CMAKE_AR"], d["CMAKE_RANLIB"]), ("/ar", "/ranlib"))
+
+    def test_stage1_is_a_static_libcxx_runtimes_build(self) -> None:
+        args = llvm_static_build.darwin_runtime_args("aarch64", "/src", "/rt", "/ninja", False)
+        self.assertEqual(args[args.index("-S") + 1], "/src/runtimes")
+        d = self.defines(args)
+        self.assertEqual(d["LLVM_ENABLE_RUNTIMES"], "libcxxabi;libcxx")
+        for off in ("LIBCXX_ENABLE_SHARED", "LIBCXXABI_ENABLE_SHARED"):
+            self.assertEqual(d[off], "OFF")
+        self.assertEqual(d["CMAKE_INSTALL_PREFIX"], "/rt")
+
+    def test_the_macos_entry_is_its_own(self) -> None:
+        mac = llvm_static_build.recipe_hash("aarch64", "", "", "clang 22", False, llvm_static_build.DARWIN)
+        linux = llvm_static_build.recipe_hash("aarch64", "", "", "clang 22", False)
+        self.assertNotEqual(mac, linux)
+        name = llvm_static_build.entry_name("aarch64", mac, True, llvm_static_build.DARWIN)
+        self.assertTrue(name.startswith(llvm_static_build.PREFIX))  # tools/llvm_config.py is_static_entry
+        self.assertIn("-aarch64-macos-lto-", name)
+        self.assertIn("arm64-apple-macosx", llvm_static_build.recipe_text("aarch64", "", "", "c", False, "darwin"))
+
+    def test_the_macos_entry_holds_its_runtime_and_libclang(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            for rel in llvm_static_build.REQUIRED:
+                os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+                open(os.path.join(d, rel), "w").close()
+            self.assertEqual(llvm_static_build.check_entry(d, llvm_static_build.LINUX), "")
+            self.assertIn("libc++.a", llvm_static_build.check_entry(d, llvm_static_build.DARWIN))
+
+    def test_charmc_links_the_entrys_libcxx_by_path(self) -> None:
+        self.assertEqual(llvm_config.darwin_static_runtime_words("/e/lib"),
+                         ["-nostdlib++", "/e/lib/libc++.a", "/e/lib/libc++abi.a"])
+
+
 def host_entry() -> str:
     if not sys.platform.startswith("linux"):
         return ""
