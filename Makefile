@@ -16,32 +16,9 @@ VSIX       := $(VSCODE_DIR)/charmi-0.1.0.vsix
 BIN        := $(CURDIR)/build/bin
 LINKED     := charmi charmc
 
-# Find LLVM 22 when CHARMI_LLVM_CONFIG is not set: tools/llvm_config.py's pick (tools/llvm_static_build.py's
-# entry first: charmc links its clang and lld archives, which no packaged LLVM ships), else llvm-config-22 or
-# llvm-config on PATH (if it is 22.x), ~/.local/opt/llvm-22, then Homebrew's llvm@22.
-ifeq ($(origin CHARMI_LLVM_CONFIG), undefined)
-  LLVM_CONFIG_FOUND := $(shell python3 -I tools/llvm_config.py --config 2>/dev/null)
-  ifeq ($(LLVM_CONFIG_FOUND),)
-    LLVM_CONFIG_FOUND := $(shell command -v llvm-config-22 2>/dev/null)
-  endif
-  ifeq ($(LLVM_CONFIG_FOUND),)
-    ifneq ($(filter 22.%,$(shell llvm-config --version 2>/dev/null)),)
-      LLVM_CONFIG_FOUND := $(shell command -v llvm-config)
-    endif
-  endif
-  ifeq ($(LLVM_CONFIG_FOUND),)
-    LLVM_CONFIG_FOUND := $(wildcard $(HOME)/.local/opt/llvm-22/bin/llvm-config)
-  endif
-  ifeq ($(LLVM_CONFIG_FOUND),)
-    LLVM_CONFIG_FOUND := $(wildcard /opt/homebrew/opt/llvm@22/bin/llvm-config)
-  endif
-  ifeq ($(LLVM_CONFIG_FOUND),)
-    LLVM_CONFIG_FOUND := $(wildcard /usr/local/opt/llvm@22/bin/llvm-config)
-  endif
-  ifneq ($(LLVM_CONFIG_FOUND),)
-    export CHARMI_LLVM_CONFIG := $(LLVM_CONFIG_FOUND)
-  endif
-endif
+# LLVM 22: CHARMI_LLVM_CONFIG when set, else tools/llvm_config.py's pick when a build step runs (not here, at parse
+# time: `make vendored` may build tools/llvm_static_build.py's entry first, and charmc links its clang and lld archives,
+# which no packaged LLVM ships), then llvm-config-22, llvm-config 22.x, ~/.local/opt/llvm-22, Homebrew's llvm@22.
 
 ifeq ($(strip $(ROUTE)),chain)
   BUILD_SCRIPT := tests/charmc/build.py
