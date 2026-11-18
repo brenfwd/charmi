@@ -62,8 +62,10 @@ wasi-sdk: ## Install the WASI SDK the extension's bundled server links with (~19
 	@if [ -n "$$CHARMI_WASI_SDK" ] || [ -x $(HOME)/.cache/charmc/wasi-sdk/bin/clang ]; then \
 		echo "wasi-sdk: present"; else uv run python tools/wasi_sdk.py; fi
 
-vscode: wasi-sdk ## Build the VS Code extension (.vsix); needs bun
+vscode: ## Build the VS Code extension (.vsix); needs bun
 	@command -v bun >/dev/null || { echo "missing: bun (https://bun.sh)"; exit 1; }
+	@# the bundled server is a wasm32-wasi charmi: the wasi-sdk and the wasm32 vendored entries (aws-lc, BLAKE2, ...)
+	@$(MAKE) --no-print-directory vendored TARGETS=wasm32-wasi
 	cd $(VSCODE_DIR) && bun install && bun run package
 
 install: vendored install-compiler ## Build the vendored libraries, install charmi/charmc on PATH (run `make install-vscode` for the VS Code extension)
