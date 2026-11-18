@@ -315,6 +315,30 @@ class TrainTest(unittest.TestCase):
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
 
+    def test_a_resumed_train_whose_gate_merges_a_moved_master_lands(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("a", "gate-bad", "x", branch_from="a")
+        self.add("a")
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)  # red gate; the runner stops while it waits
+        self.commit("master", "m.txt", "m", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.fixer("gate-bad")()  # pushed while no runner ran: the next one resumes and gates it
+        gate = self.steps.gate
+
+        def gate_merging_master():  # gate.sh merges a moved origin/master into HEAD before it gates
+            git(self.worktree, "fetch", "-q", "origin")
+            git(self.worktree, "merge", "-q", "--no-edit", "origin/master")
+            return gate()
+        self.steps.calls, self.steps.gate = [], gate_merging_master
+        self.run_queue(once=True)
+        self.assertIn(" RESUMED train a ", self.events())
+        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.events().count(" PUSHED origin/integ "), 0)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
+        self.assertNotIn("gate-bad", self.master_files())
+
     def test_add_checks_the_branch_and_a_lane_in_the_train_cannot_be_removed(self):
         code, out = self.add("nowhere")
         self.assertEqual(code, 2)

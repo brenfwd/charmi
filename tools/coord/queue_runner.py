@@ -527,8 +527,12 @@ def run_stages(worktree: str, steps, tests: list[str]) -> tuple[str, str]:
         ok, out = run()
         if not ok:
             return name, out
-        if name == "regen" and rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
-            return "push", f"pushing the regenerated files to origin/{INTEG} failed: someone pushed meanwhile"
+        # A green stage that committed is published, so that landing sees integ at the head it gated: regen commits
+        # the generated files, and the full gate merges a moved origin/master into HEAD (gate.sh, rebase_auto.sh).
+        # Unpublished, that merge made land() take integ for moved by a fixer and start the train again, forever
+        # (2026-11-18, 5 green gates of bugs-b after a master push).  A failed push means a fixer did push.
+        if rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
+            return "push", f"pushing the {name} commit to origin/{INTEG} failed: someone pushed meanwhile"
         log(f"PASS {name} at {short(worktree)}")
     return "", ""
 
