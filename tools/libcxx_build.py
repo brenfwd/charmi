@@ -112,10 +112,21 @@ def cache_root(override: str = "") -> str:
     return override or staticlink.cache_root()
 
 
+# LLVM-libc's entrypoints for these architectures have no `dladdr`, which libunwind's findFunctionName uses by default
+# (a static program has no dynamic symbols to find anyway).
+NO_DLADDR_ARCHES = ("aarch64",)
+
+
+def arch_flags(arch: str) -> list[str]:
+    """The compile flags ``arch`` adds to every runtime (none on x86_64: its recipe is unchanged)."""
+    return ["-D_LIBUNWIND_USE_DLADDR=0"] if arch in NO_DLADDR_ARCHES else []
+
+
 def recipe_text(arch: str, libc_recipe: str, clang_version: str, lto: bool, profile: str = "") -> str:
     text = llvm_libc_build.LLVM_COMMIT + "\n" + arch + " " + ob.TRIPLE[arch] + "\n"
     text += "\n".join(k + "=" + v for k, v in options(profile)) + "\n"
     text += TLS_MODEL_FLAG + "\n" + clang_version + "\nlibc " + libc_recipe + "\n" + " ".join(size_flags(lto)) + "\n"
+    text += "".join(f + "\n" for f in arch_flags(arch))
     return text + llvm_libc_build.recipe_patches(ENTRY)
 
 
@@ -175,7 +186,7 @@ def size_flags(lto: bool) -> tuple[str, ...]:
 
 def cmake_args(arch: str, src: str, inst: str, libc_dir: str, resource_dir: str, ninja: str, lto: bool,
                profile: str = "") -> list[str]:
-    flags = compile_flags(arch, libc_dir, resource_dir, lto)
+    flags = " ".join([compile_flags(arch, libc_dir, resource_dir, lto)] + arch_flags(arch))
     args = ["-S", os.path.join(src, "runtimes"), "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja,
             "-DCMAKE_INSTALL_PREFIX=" + inst, "-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=" + arch,
             "-DCMAKE_C_COMPILER_TARGET=" + ob.TRIPLE[arch], "-DCMAKE_CXX_COMPILER_TARGET=" + ob.TRIPLE[arch],
