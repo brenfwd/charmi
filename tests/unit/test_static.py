@@ -891,6 +891,11 @@ class PatchSeriesTests(unittest.TestCase):
             for path in b.patched_paths(p):
                 self.assertTrue(path.startswith("libc/"), path)
 
+    def test_both_architectures_list_what_libunwind_calls(self):
+        # libunwind (tools/libcxx_build.py) calls dladdr on every Unix; upstream lists it for x86_64 only (0009).
+        for arch in ENTRYPOINTS:
+            self.assertIn("dladdr", patched_entrypoints(arch), arch)
+
     def test_recipe_hash_covers_the_patches(self):
         if shutil.which("zig") is None:
             self.skipTest("no zig (the recipe hash names its version)")
