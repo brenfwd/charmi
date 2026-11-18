@@ -338,7 +338,8 @@ for n in $stages; do
     # shellcheck disable=SC2086
     # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.  `--stop-after
     # head` (the tests' charmc) uses it.
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC $nocache $split \
+    # SDKROOT (macOS, set above): an upstream clang finds no SDK without it.
+    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ${SDKROOT:+SDKROOT=$SDKROOT} LC_ALL=C TZ=UTC $nocache $split \
         "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
         || die "$n failed"
     case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac
