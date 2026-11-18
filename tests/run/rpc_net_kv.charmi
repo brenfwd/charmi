@@ -1,0 +1,204 @@
+// std.rpc (D-3397, P1): the kv service over real byte streams -- a unix socket and TCP loopback -- with
+// `insecure_plaintext()` (the peer is `Anonymous`, so the methods are `@rpc.public`); a frame over the server's
+// `max_frame` is refused from its length prefix; plaintext on a non-loopback address and a network address with no
+// security are errors before any socket exists.  Everything synchronizes on connections and replies: no sleeps.
+// expect-output:
+// unix put: 5 12
+// unix get: v1
+// unix get: NotFound
+// tcp put: 5 12
+// tcp get: v1
+// oversized: client saw Closed
+// oversized: server saw TooLarge
+// refused: PlaintextNotLoopback
+// refused: NeedSecurity
+// refused: BadAddress
+import std.env.Env
+import std.io
+import std.net
+import std.rpc
+import std.str.StrBuf
+import std.thread
+
+pub const KvError = enum { NotFound }
+
+pub const Kv = rpc.Service(
+    struct {
+        @rpc.public pub get: fn(key: []u8) KvError![]u8,
+        @rpc.public pub put: fn(key: []u8, n: u64) KvError!u64,
+    },
+)
+
+const Store = struct {
+    pub total: u64,
+
+    pub fn get(self: &Store, key: []u8) KvError![]u8 {
+        if key == "k1" { Ok("v1") } else { Err(KvError.NotFound) }
+    }
+
+    pub fn put(self: &mut Store, key: []u8, n: u64) KvError!u64 {
+        self.total +%= n
+        Ok(self.total)
+    }
+}
+
+const KvCallError = rpc.CallError(rpc.PeerRole, KvError)
+
+const STACK: usize = 1024 * 1024
+const UNIX_ADDRESS: []u8 = "unix:/tmp/charmi-rpc-net-kv.sock"
+const SERVED: u8 = 0
+const TOO_LARGE: u8 = 1
+const OTHER: u8 = 2
+
+fn outcome(r: rpc.Error!void) u8 {
+    match r {
+        Ok(_) => SERVED,
+        Err(rpc.Error.TooLarge) => TOO_LARGE,
+        Err(_) => OTHER,
+    }
+}
+
+fn plaintext(address: []u8) rpc.ServerOptions {
+    rpc.ServerOptions { listen: address, security: Some(rpc.insecure_plaintext()) }
+}
+
+fn plain_client() rpc.ClientOptions(rpc.PeerRole) {
+    rpc.ClientOptions(rpc.PeerRole) { security: Some(rpc.insecure_plaintext()) }
+}
+
+const Scenario = enum { RoundTrip, RoundTripNotFound, Oversized }
+
+// What the client does on one connection: dial, call, close.
+fn client_side(env: &Env, label: []u8, dial_to: []u8, what: Scenario) !void {
+    var client = rpc.dial(env, Kv, dial_to, plain_client())?
+    let done = run_scenario(env, label, &mut client, what)
+    client.deinit()
+    done
+}
+
+fn run_scenario(env: &Env, label: []u8, client: &mut rpc.NetClient(Kv), what: Scenario) !void {
+    match what {
+        Scenario.Oversized => oversized_call(env, client)?,
+        _ => calls(env, label, client, what == Scenario.RoundTripNotFound)?,
+    }
+    Ok()
+}
+
+fn calls(env: &Env, label: []u8, client: &mut rpc.NetClient(Kv), notfound: bool) !void {
+    let first = client.put("a", 5)?
+    let second = client.put("b", 7)?
+    env.println("{} put: {} {}", label, first, second)
+    env.println("{} get: {}", label, client.get("k1")?)
+    if notfound {
+        match client.get("zz") {
+            Err(KvCallError.App(KvError.NotFound)) => env.println("{} get: NotFound", label),
+            _ => env.println("{} get: unexpected", label),
+        }
+    }
+    Ok()
+}
+
+// A key over the server's `max_frame`: the server closes the connection, the client sees `Closed`.
+fn oversized_call(env: &Env, client: &mut rpc.NetClient(Kv)) !void {
+    match client.get("a-key-long-enough-to-pass-the-servers-thirty-two-byte-limit") {
+        Err(KvCallError.Transport(rpc.Error.Closed)) => env.println("oversized: client saw Closed"),
+        _ => env.println("oversized: client saw something else"),
+    }
+    Ok()
+}
+
+// Serves one connection on a scoped thread and runs the client side on this one.  The listener exists before the
+// client dials (the kernel queues the connection), so nothing waits on timing.  Returns how the server's
+// connection ended.
+fn with_server(env: &Env, opts: rpc.ServerOptions, label: []u8, dial_to: []u8, what: Scenario) !u8 {
+    var store = Store { total: 0 }
+    var lis = rpc.listen(env, opts)?
+    defer lis.close()
+    var server = rpc.serve(env, Kv.bind(&mut store), opts)?
+    var scope = thread.Scope.init(env.allocator())
+    var code = OTHER
+    var failed = false
+    match scope.spawn(STACK, fn |&mut server, &mut lis| () u8 {
+        outcome(server.accept_one(&mut lis))
+    }) {
+        Ok(h) => {
+            failed = client_side(env, label, dial_to, what) is Err(_)
+            code = h.join()
+        },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+        },
+    }
+    scope.close()
+    if failed { env.println("{} client failed", label) }
+    Ok(code)
+}
+
+fn round_trip(env: &Env, label: []u8, address: []u8, what: Scenario) !void {
+    let code = with_server(env, plaintext(address), label, address, what)?
+    if code != SERVED { env.println("{} server ended with {}", label, code) }
+    Ok()
+}
+
+fn oversized(env: &Env) !void {
+    let opts = rpc.ServerOptions {
+        listen: UNIX_ADDRESS,
+        security: Some(rpc.insecure_plaintext()),
+        max_frame: 32,
+    }
+    let code = with_server(env, opts, "oversized", UNIX_ADDRESS, Scenario.Oversized)?
+    env.println(
+        "oversized: server {}",
+        if code == TOO_LARGE { "saw TooLarge" } else { "saw something else" },
+    )
+    Ok()
+}
+
+fn refusals(env: &Env) void {
+    match rpc.listen(env, plaintext("0.0.0.0:0")) {
+        Err(rpc.Error.PlaintextNotLoopback) => env.println("refused: PlaintextNotLoopback"),
+        Err(_) => env.println("refused: other"),
+        Ok(l) => {
+            l.close()
+            env.println("not refused")
+        },
+    }
+    match rpc.listen(env, rpc.ServerOptions { listen: "127.0.0.1:0" }) {
+        Err(rpc.Error.NeedSecurity) => env.println("refused: NeedSecurity"),
+        Err(_) => env.println("refused: other"),
+        Ok(l) => {
+            l.close()
+            env.println("not refused")
+        },
+    }
+    match rpc.listen(env, plaintext("kv.example.com:7000")) {
+        Err(rpc.Error.BadAddress) => env.println("refused: BadAddress"),
+        Err(_) => env.println("refused: other"),
+        Ok(l) => {
+            l.close()
+            env.println("not refused")
+        },
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    run(&env)
+}
+
+fn run(env: &Env) !void {
+    round_trip(env, "unix", UNIX_ADDRESS, Scenario.RoundTripNotFound)?
+    // TCP: port 0, so the port is read back from a listener that is closed again (SO_REUSEADDR: the next bind of
+    // that port succeeds).
+    var probe = rpc.listen(env, plaintext("127.0.0.1:0"))?
+    let local = probe.local_addr()
+    probe.close()
+    let port = (local ?? return Ok()).port()
+    var addr = StrBuf(32).new()
+    let _ = addr.print("127.0.0.1:{}", port)
+    round_trip(env, "tcp", addr.as_str().as_bytes(), Scenario.RoundTrip)?
+    oversized(env)?
+    refusals(env)
+    Ok()
+}

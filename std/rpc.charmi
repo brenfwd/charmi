@@ -28,11 +28,15 @@
 import std.collections.List
 import std.env.Env
 import std.heap
+import std.io
 import std.mem
 import std.meta.annotation
 import std.meta.build.build
 import std.meta.build.build_variant
 import std.meta.text
+import std.net
+import std.netcap
+import std.pipe
 import std.testing
 import std.wire
 
@@ -106,6 +110,17 @@ pub const Error = enum {
     BadOptions,
     Alloc,
     @from Decode(wire.Error),
+    /// A `listen:` or dial address that is none of `"local"`, `"host:port"` (an IP literal) or `"unix:/path"`.
+    BadAddress,
+    /// A network transport without a `security:` (D-3397 invariant 1: no unsealed frames by default).  Help:
+    /// `security: rpc.insecure_plaintext()` on loopback or a unix socket; mTLS comes with slice A1.
+    NeedSecurity,
+    /// `insecure_plaintext` on an address that is not loopback or a unix socket.
+    PlaintextNotLoopback,
+    /// The peer closed the connection (before a reply, or inside a frame).
+    Closed,
+    /// The operating system's socket failed.
+    @from Io(io.IoError),
 }
 
 /// What a call returns on failure: the service's own error `E`, the server's refusal, or the transport's.
@@ -557,13 +572,97 @@ fn get_args(comptime P: type, data: []u8) Error!P {
 
 // -- options -------------------------------------------------------------------
 
-/// Where a server listens.  Only `Local` (in-process) exists until the network transports (D-3397, P1).
-pub const Listen = enum { Local }
+/// Where a server listens or a client dials, from the text of `listen:`: `"local"` (in-process), `"127.0.0.1:7000"`
+/// or `"[::1]:7000"` (TCP, an IP literal), `"unix:/run/kv.sock"` (a unix socket).
+pub const Endpoint = enum {
+    Local,
+    Tcp(net.SocketAddr),
+    Unix([]u8),
+
+    pub fn parse(text: []u8) Error!Endpoint {
+        if text == "local" { return Ok(Endpoint.Local) }
+        if mem.starts_with(text, UNIX_PREFIX) {
+            let path = text.slice(UNIX_PREFIX.len, text.len) ?? return Err(Error.BadAddress)
+            if path.len == 0 or path.len > net.UNIX_PATH_MAX { return Err(Error.BadAddress) }
+            return Ok(Endpoint.Unix(path))
+        }
+        let addr = net.SocketAddr.parse(text) ?? return Err(Error.BadAddress)
+        Ok(Endpoint.Tcp(addr))
+    }
+
+    /// True when no byte leaves the machine: in-process, a unix socket, or a loopback address.
+    pub fn is_local_only(self: &Self) bool {
+        match *self {
+            Endpoint.Local => true,
+            Endpoint.Unix(_) => true,
+            Endpoint.Tcp(a) => a.is_loopback(),
+        }
+    }
+
+    pub fn is_network(self: &Self) bool {
+        match *self {
+            Endpoint.Local => false,
+            _ => true,
+        }
+    }
+}
+
+const UNIX_PREFIX: []u8 = "unix:"
+
+/// How a connection is protected: the handshake and the sealed pipe stack of D-3397 section 1.3.  Slice P1 has
+/// `insecure_plaintext()`; mTLS (A1) and Noise (N1) are the sealing ones.
+pub const Security = struct {
+    pub name: []u8,
+    /// Every frame is encrypted and authenticated (invariant 1: a network transport needs a `seals` security
+    /// unless it is explicitly plaintext on loopback or a unix socket).
+    pub seals: bool,
+    /// Refused on any address that is not loopback or a unix socket.
+    pub local_only: bool,
+}
+
+/// No encryption, no authentication: the peer is `Anonymous` (only `@rpc.public` methods answer it).  Loopback and
+/// unix sockets only: on another address `serve` and `dial` fail with `PlaintextNotLoopback`.
+pub fn insecure_plaintext() Security {
+    Security { name: "insecure-plaintext", seals: false, local_only: true }
+}
+
+/// What the connection may use before its peer is authenticated (invariant 9).
+pub const PreAuth = struct {
+    /// The longest frame read while a handshake is running (the handshake messages: Noise 65535, TLS records).
+    pub frame: usize = 65535,
+}
+
+pub const Limits = struct {
+    pub pre_auth: PreAuth = PreAuth {},
+}
+
+/// The longest frame a connection reads now: `max_frame` once the peer is authenticated (or there is no handshake),
+/// at most `limits.pre_auth.frame` while the handshake runs.
+pub fn read_limit(handshaking: bool, max_frame: usize, limits: &Limits) usize {
+    if handshaking and limits.pre_auth.frame < max_frame {
+        limits.pre_auth.frame
+    } else {
+        max_frame
+    }
+}
+
+/// Checks `security` against the address: a network transport needs one, and a plaintext one stays on loopback or a
+/// unix socket.  In-process (`Local`) carries no bytes: anything goes.
+pub fn check_security(endpoint: &Endpoint, security: &?Security) Error!void {
+    if not endpoint.is_network() { return Ok() }
+    let s = *security ?? return Err(Error.NeedSecurity)
+    if s.local_only and not endpoint.is_local_only() { return Err(Error.PlaintextNotLoopback) }
+    Ok()
+}
 
 pub const ServerOptions = struct {
-    pub listen: Listen = Listen.Local,
+    /// `"local"` (in-process), `"127.0.0.1:7000"`, `"[::1]:0"` or `"unix:/path"`.
+    pub listen: []u8 = "local",
+    /// How connections are protected; required on a network address.
+    pub security: ?Security = None,
     /// The longest frame the server accepts or sends.
     pub max_frame: usize = MAX_FRAME,
+    pub limits: Limits = Limits {},
 }
 
 pub fn ClientOptions(comptime Role: type) type {
@@ -573,7 +672,179 @@ pub fn ClientOptions(comptime Role: type) type {
         /// A peer with no identity at all: only `@rpc.public` methods answer it.
         pub anonymous: bool = false,
         pub max_frame: usize = MAX_FRAME,
+        /// How a dialed connection is protected (a network address needs one, as for the server).
+        pub security: ?Security = None,
     }
+}
+
+// -- transports: byte streams under a pipe stack ---------------------------------
+
+/// Frames on the wire: a 4-byte big-endian length, then the encoded envelope.
+const FRAME = wire.Framing { prefix: .U32, max_bytes: None, min: 1, max: MAX_FRAME }
+
+/// The connection's pipe stack: the framing layer.  A `Security` that seals (A1, N1) adds its layer below it.
+const FrameStack = pipe.Stack(struct { pub framing: pipe.Framed(PROTO, FRAME) })
+
+/// A connected byte stream, whichever transport made it.
+const Stream = @satisfies(io.Reader, io.Writer) linear enum {
+    Tcp(net.TcpStream),
+    Unix(net.UnixStream),
+
+    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
+        match self {
+            Stream.Tcp(s) => s.read(buf),
+            Stream.Unix(s) => s.read(buf),
+        }
+    }
+
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        match self {
+            Stream.Tcp(s) => s.write(buf),
+            Stream.Unix(s) => s.write(buf),
+        }
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+
+    pub fn close(self: Self) void {
+        match self {
+            Stream.Tcp(s) => s.close(),
+            Stream.Unix(s) => s.close(),
+        }
+    }
+}
+
+/// What a framing failure means to a caller: a refused frame is `TooLarge`, a stream cut inside one `Closed`.
+fn frame_error(e: pipe.Error) Error {
+    match e {
+        pipe.Error.Io(io_err) => Error.Io(io_err),
+        pipe.Error.OutOfMemory => Error.Alloc,
+        pipe.Error.StreamEnd(_) => Error.Closed,
+        _ => Error.TooLarge,
+    }
+}
+
+/// One connection: its byte stream and the stack that frames it.
+const Conn = linear struct {
+    stream: Stream,
+    stack: FrameStack,
+
+    fn open(alloc: mem.Allocator, stream: Stream, max_frame: usize) Conn {
+        var stack = FrameStack.init(alloc)
+        stack.limit_reads(max_frame)
+        Conn { stream: stream, stack: stack }
+    }
+
+    /// The next frame (a view, valid until the next call), or None when the peer closed between frames.
+    fn read_frame(self: &mut Self) Error!?[]u8 {
+        match self.stack.read_frame(dyn io.Reader(&mut self.stream)) {
+            Ok(frame) => Ok(frame),
+            Err(e) => Err(frame_error(e)),
+        }
+    }
+
+    fn write_frame(self: &mut Self, body: []u8) Error!void {
+        if body.len > MAX_FRAME { return Err(Error.TooLarge) }
+        match self.stack.write_frame(body) {
+            Ok(_) => {},
+            Err(e) => return Err(frame_error(e)),
+        }
+        match self.stack.send_to(dyn io.Writer(&mut self.stream)) {
+            Ok(_) => Ok(),
+            Err(e) => Err(frame_error(e)),
+        }
+    }
+
+    fn close(self: Self) void {
+        let Conn { stream, stack } = self
+        stack.deinit()
+        stream.close()
+    }
+}
+
+/// A listening socket (`rpc.listen`): TCP or unix.  `close` it (a unix socket's file is removed).
+pub const Listener = linear enum {
+    Tcp(net.TcpListener, Security),
+    Unix(net.UnixListener, Security),
+
+    /// The TCP address the listener is bound to (its port when `listen:` said 0); None for a unix socket.
+    pub fn local_addr(self: &Self) ?net.SocketAddr {
+        match self {
+            Listener.Tcp(l, _) => l.local_addr().ok(),
+            Listener.Unix(_, _) => None,
+        }
+    }
+
+    pub fn close(self: Self) void {
+        match self {
+            Listener.Tcp(l, _) => l.close(),
+            Listener.Unix(l, _) => l.close(),
+        }
+    }
+
+    fn accept(self: &mut Self, alloc: mem.Allocator, max_frame: usize) Error!Conn {
+        match self {
+            Listener.Tcp(l, _) => Ok(Conn.open(alloc, Stream.Tcp(l.accept()?), max_frame)),
+            Listener.Unix(l, _) => Ok(Conn.open(alloc, Stream.Unix(l.accept()?), max_frame)),
+        }
+    }
+}
+
+/// Listens on `opts.listen` (a network address): `"127.0.0.1:0"` (the OS picks the port, see `local_addr`) or
+/// `"unix:/path"`.  Refuses a network address with no `security` (`NeedSecurity`) and plaintext off loopback
+/// (`PlaintextNotLoopback`) before any socket exists.
+pub fn listen(env: &Env, opts: ServerOptions = ServerOptions {}) Error!Listener {
+    listen_with(env.net(), opts)
+}
+
+/// `listen` with an explicit `Net` capability (tests without an `Env`).
+pub fn listen_with(capability: &net.Net, opts: ServerOptions) Error!Listener {
+    let endpoint = Endpoint.parse(opts.listen)?
+    check_security(&endpoint, &opts.security)?
+    let security = opts.security ?? return Err(Error.BadOptions)
+    match endpoint {
+        Endpoint.Local => Err(Error.BadOptions),
+        Endpoint.Tcp(addr) => Ok(
+            Listener.Tcp(net.TcpListener.bind_addr(capability, addr)?, security),
+        ),
+        Endpoint.Unix(path) => Ok(
+            Listener.Unix(net.UnixListener.bind(capability, path)?, security),
+        ),
+    }
+}
+
+/// Dials a network server (`"127.0.0.1:7000"`, `"unix:/path"`): `rpc.dial(env, Kv, "unix:/run/kv.sock", opts)?`.
+pub fn dial(
+    env: &Env,
+    comptime Svc: type,
+    address: []u8,
+    opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
+) Error!NetClient(Svc) {
+    dial_with(env.net(), env.allocator(), Svc, address, opts)
+}
+
+/// `dial` with an explicit `Net` capability and allocator.
+pub fn dial_with(
+    capability: &net.Net,
+    alloc: mem.Allocator,
+    comptime Svc: type,
+    address: []u8,
+    opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
+) Error!NetClient(Svc) {
+    let endpoint = Endpoint.parse(address)?
+    check_security(&endpoint, &opts.security)?
+    let stream = match endpoint {
+        Endpoint.Local => return Err(Error.BadOptions),
+        Endpoint.Tcp(addr) => Stream.Tcp(net.TcpStream.connect(capability, addr)?),
+        Endpoint.Unix(path) => Stream.Unix(net.UnixStream.connect(capability, path)?),
+    }
+    Ok(NetClient(Svc) {
+        conn: Conn.open(alloc, stream, opts.max_frame),
+        alloc: alloc,
+        max_frame: opts.max_frame,
+        next_id: 1,
+        reply: wire.Out.init(alloc)
+    })
 }
 
 // -- the server ----------------------------------------------------------------
@@ -597,6 +868,9 @@ pub fn serve_in(
 ) Error!Server(B) {
     comptime assert_free(B)
     if opts.max_frame == 0 or opts.max_frame > MAX_FRAME { return Err(Error.BadOptions) }
+    if opts.limits.pre_auth.frame == 0 { return Err(Error.BadOptions) }
+    let endpoint = Endpoint.parse(opts.listen)?
+    check_security(&endpoint, &opts.security)?
     Ok(Server(B) { bound: bound, alloc: alloc, max_frame: opts.max_frame, next_id: 1 })
 }
 
@@ -626,6 +900,41 @@ pub fn Server(comptime B: type) type {
             wire.encode(PROTO, Reply, &reply, out)?
             if out.len() > self.max_frame { return Err(Error.TooLarge) }
             Ok()
+        }
+
+        /// Accepts one connection on `listener` and answers its calls until the peer closes it; a failure of that
+        /// connection (an oversized frame, a reset) is the result.  `rpc.listen` made the listener.
+        pub fn accept_one(self: &mut Self, listener: &mut Listener) Error!void {
+            var conn = listener.accept(self.alloc, self.max_frame)?
+            let result = self.serve_conn(&mut conn)
+            conn.close()
+            result
+        }
+
+        /// Serves connections one after another until accepting fails.  A connection that misbehaves is dropped;
+        /// the server goes on.
+        pub fn run(self: &mut Self, listener: &mut Listener) Error!void {
+            loop {
+                var conn = listener.accept(self.alloc, self.max_frame)?
+                let _ = self.serve_conn(&mut conn)
+                conn.close()
+            }
+        }
+
+        // The calls of one connection, in order.  The peer is `Anonymous`: plaintext carries no identity.
+        fn serve_conn(self: &mut Self, conn: &mut Conn) Error!void {
+            let peer = Peer(B.Def.Roles) { name: "anonymous", roles: &[], authenticated: false }
+            var out = wire.Out.init(self.alloc)
+            defer out.deinit()
+            loop {
+                let frame = match conn.read_frame()? {
+                    Some(f) => f,
+                    None => return Ok(),
+                }
+                out.clear()
+                self.handle(&peer, frame, &mut out)?
+                conn.write_frame(out.as_slice())?
+            }
         }
     }
 }
@@ -815,6 +1124,74 @@ pub fn Client(comptime B: type) type {
     }
 }
 
+/// A client of a network server (`rpc.dial`): the same method per service method as `Client`, over a connection.
+/// `deinit` closes it.
+pub fn NetClient(comptime Svc: type) type {
+    const B = Remote(Svc)
+    return linear struct {
+        conn: Conn,
+        alloc: mem.Allocator,
+        max_frame: usize,
+        next_id: u64,
+        // The latest reply frame: what a call returns is a view of it until the next call.
+        reply: wire.Out,
+
+        pub fn [name in Svc.Spec](
+            self: &mut Self,
+            args: ..ParamsOf(B, index_of(Svc.Spec, name)),
+        ) Outcome(B, name) {
+            const idx = index_of(Svc.Spec, name)
+            let id = self.next_id
+            self.next_id +%= 1
+            self.reply.clear()
+            send_net(
+                self.alloc,
+                &mut self.conn,
+                self.max_frame,
+                id,
+                idx.truncate(u16),
+                ParamsOf(B, idx),
+                &args,
+                &mut self.reply,
+            )?
+            let reply = decode_reply(self.reply.as_slice(), id)?
+            read_outcome(B, name, &reply)
+        }
+
+        pub fn deinit(self: Self) void {
+            let Self { conn, alloc: _, max_frame: _, next_id: _, reply } = self
+            conn.close()
+            reply.deinit()
+        }
+    }
+}
+
+/// The binding of a service with no local implementation: what a client of a remote server holds.
+fn Remote(comptime Svc: type) type {
+    return struct {
+        pub const Def = Svc
+    }
+}
+
+/// Encodes the request frame of a call.
+fn encode_call(
+    alloc: mem.Allocator,
+    max_frame: usize,
+    id: u64,
+    method: u16,
+    comptime P: type,
+    args: &P,
+    frame: &mut wire.Out,
+) Error!void {
+    var params = wire.Out.init(alloc)
+    defer params.deinit()
+    put_args(P, args, &mut params)?
+    let request = Call { id: id, method: method, body: params.as_slice() }
+    wire.encode(PROTO, Call, &request, frame)?
+    if frame.len() > max_frame { return Err(Error.TooLarge) }
+    Ok()
+}
+
 /// Encodes the request, hands it to the server, leaves the reply frame in `out`.
 fn send(
     comptime B: type,
@@ -827,15 +1204,31 @@ fn send(
     args: &P,
     out: &mut wire.Out,
 ) Error!void {
-    var params = wire.Out.init(server.alloc)
-    defer params.deinit()
-    put_args(P, args, &mut params)?
-    let request = Call { id: id, method: method, body: params.as_slice() }
     var frame = wire.Out.init(server.alloc)
     defer frame.deinit()
-    wire.encode(PROTO, Call, &request, &mut frame)?
-    if frame.len() > max_frame { return Err(Error.TooLarge) }
+    encode_call(server.alloc, max_frame, id, method, P, args, &mut frame)?
     server.handle(peer, frame.as_slice(), out)
+}
+
+/// Encodes the request, sends it over `conn`, leaves the reply frame in `out`.  A peer that closes before replying
+/// is `Closed`.
+fn send_net(
+    alloc: mem.Allocator,
+    conn: &mut Conn,
+    max_frame: usize,
+    id: u64,
+    method: u16,
+    comptime P: type,
+    args: &P,
+    out: &mut wire.Out,
+) Error!void {
+    var frame = wire.Out.init(alloc)
+    defer frame.deinit()
+    encode_call(alloc, max_frame, id, method, P, args, &mut frame)?
+    conn.write_frame(frame.as_slice())?
+    let reply = conn.read_frame()? ?? return Err(Error.Closed)
+    out.raw(reply)?
+    Ok()
 }
 
 fn decode_reply(frame: []u8, id: u64) Error!Reply {
@@ -1099,4 +1492,60 @@ test "a malformed body and an unknown method are Faults, not handler calls" {
         decode_fault(wire.decode(PROTO, Reply, out2.as_slice())?.body)?.code ==
             FaultCode.NoSuchMethod,
     )?
+}
+
+test "listen addresses parse: local, TCP, unix; anything else is BadAddress" {
+    testing.expect(Endpoint.parse("local")? is Endpoint.Local)?
+    testing.expect(Endpoint.parse("127.0.0.1:7000")? is Endpoint.Tcp(_))?
+    testing.expect(Endpoint.parse("[::1]:0")? is Endpoint.Tcp(_))?
+    match Endpoint.parse("unix:/run/kv.sock")? {
+        Endpoint.Unix(path) => testing.expect_eq([]u8, "/run/kv.sock", path)?,
+        _ => testing.expect(false)?,
+    }
+    testing.expect(Endpoint.parse("kv.lan:7000") is Err(Error.BadAddress))?
+    testing.expect(Endpoint.parse("unix:") is Err(Error.BadAddress))?
+    testing.expect(Endpoint.parse("") is Err(Error.BadAddress))?
+}
+
+test "only loopback, unix sockets and in-process are local" {
+    testing.expect(Endpoint.parse("127.0.0.1:1")?.is_local_only())?
+    testing.expect(Endpoint.parse("[::1]:1")?.is_local_only())?
+    testing.expect(Endpoint.parse("unix:/x")?.is_local_only())?
+    testing.expect(not Endpoint.parse("0.0.0.0:1")?.is_local_only())?
+    testing.expect(not Endpoint.parse("10.1.2.3:1")?.is_local_only())?
+}
+
+test "a network address needs a security, and plaintext stays on loopback (invariant 1)" {
+    let plain: ?Security = Some(insecure_plaintext())
+    let none: ?Security = None
+    let lo = Endpoint.parse("127.0.0.1:7000")?
+    let wide = Endpoint.parse("0.0.0.0:7000")?
+    let sock = Endpoint.parse("unix:/run/kv.sock")?
+    check_security(&lo, &plain)?
+    check_security(&sock, &plain)?
+    check_security(&Endpoint.Local, &none)?
+    testing.expect(check_security(&lo, &none) is Err(Error.NeedSecurity))?
+    testing.expect(check_security(&sock, &none) is Err(Error.NeedSecurity))?
+    testing.expect(check_security(&wide, &plain) is Err(Error.PlaintextNotLoopback))?
+    let sealing: ?Security = Some(Security { name: "test-seal", seals: true, local_only: false })
+    check_security(&wide, &sealing)?
+}
+
+test "serve refuses an unsafe listen option before any socket" {
+    var store = TestStore { total: 0 }
+    let open = ServerOptions { listen: "0.0.0.0:7000", security: Some(insecure_plaintext()) }
+    testing.expect(
+        serve_in(heap.page(), TestKv.bind(&mut store), open) is Err(Error.PlaintextNotLoopback),
+    )?
+    let bare = ServerOptions { listen: "127.0.0.1:7000" }
+    testing.expect(serve_in(heap.page(), TestKv.bind(&mut store), bare) is Err(Error.NeedSecurity))?
+    let junk = ServerOptions { listen: "kv.lan" }
+    testing.expect(serve_in(heap.page(), TestKv.bind(&mut store), junk) is Err(Error.BadAddress))?
+}
+
+test "the pre-auth frame bound applies only while a handshake runs" {
+    let limits = Limits { pre_auth: PreAuth { frame: 1000 } }
+    testing.expect_eq(1000, read_limit(true, 4096, &limits))?
+    testing.expect_eq(4096, read_limit(false, 4096, &limits))?
+    testing.expect_eq(512, read_limit(true, 512, &limits))?
 }
