@@ -90,7 +90,7 @@ class RaftKvProcesses(unittest.TestCase):
         cls.tmp.cleanup()
 
     def client(self, ports: str, *ops: str) -> list[str]:
-        proc = subprocess.run([self.exe, "client", ports, *ops], capture_output=True, text=True,
+        proc = subprocess.run([self.exe, "client", ports, " ".join(ops)], capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=CLIENT_TIMEOUT)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc.stdout.splitlines()
