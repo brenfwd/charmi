@@ -176,6 +176,30 @@ class TrainTest(unittest.TestCase):
         with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
             return f.read()
 
+    def test_a_lanes_tests_edited_mid_train_are_the_ones_the_next_spot_checks_run(self):
+        self.commit("a", "spot-bad", "x")
+        self.add("a", "tests.unit.test_a")
+        runs = []
+        fix = self.fixer("spot-bad")
+
+        def edit_then_fix():
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(qr.main(["edit", "a", "--tests", "tests.unit.test_b"]), 0)
+            fix()
+
+        self.steps.fixes = [edit_then_fix]
+        real_spot = self.steps.spot
+        self.steps.spot = lambda tests: (runs.append(tests), real_spot(tests))[1]
+        self.assertEqual(self.run_queue(once=True), 0)
+        self.assertEqual(runs, [[["tests.unit.test_a"]], [["tests.unit.test_b"]]])
+
+    def test_a_subcommand_word_is_not_a_lane_name(self):
+        for word in qr.SUBCOMMANDS:
+            code, out = self.add(word)
+            self.assertEqual(code, 2, word)
+            self.assertIn("subcommand", out)
+
+
     def test_every_pending_lane_is_merged_naively_and_lands_after_the_four_stages(self):
         for lane in "abcde":
             self.commit(lane, f"{lane}.txt", lane)
@@ -510,3 +534,28 @@ class PublishTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DispatcherTest(unittest.TestCase):
+    """./x queue goes through merge_queue.main: every queue_runner subcommand reaches it, and a subcommand word is
+    never taken for a lane to merge."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("merge_queue", os.path.join(COORD, "merge_queue.py"))
+        self.mq = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mq)
+
+    def test_every_queue_runner_subcommand_is_routed(self):
+        self.assertEqual(set(self.mq.QUEUE_COMMANDS), set(qr.SUBCOMMANDS))
+        for word in ("restart", "status", "edit"):
+            fake = mock.Mock()
+            fake.main.return_value = 7
+            with mock.patch.dict(sys.modules, {"queue_runner": fake}):
+                self.assertEqual(self.mq.main([word, "x"]), 7)
+            fake.main.assert_called_once_with([word, "x"])
+
+    def test_a_lane_named_like_a_subcommand_is_refused(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.mq.main(["somelane", "restart"]), 2)
+        self.assertIn("subcommand", err.getvalue())

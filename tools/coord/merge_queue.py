@@ -158,15 +158,19 @@ def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = 
     return lanes[lo - 1]
 
 
-QUEUE_COMMANDS = ("add", "run", "list", "rm")
+QUEUE_COMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status")
 
 
 def main(argv: list[str]) -> int:
     rest = [a for i, a in enumerate(argv) if not (a == "--root" or (i and argv[i - 1] == "--root"))]
-    if rest and rest[0] in QUEUE_COMMANDS:  # the continuous queue: ./x queue add | run | list | rm
+    if rest and rest[0] in QUEUE_COMMANDS:  # the continuous queue: ./x queue add | run | list | rm | edit | restart | status
         sys.path.insert(0, COORD_DIR)
         import queue_runner
         return queue_runner.main(rest)
+    words = [a for a in rest if a in QUEUE_COMMANDS]
+    if words:  # `queue lane restart` must not be a lane called restart
+        print(f"queue: `{words[0]}` is a ./x queue subcommand, not a lane name (`./x queue {words[0]} ...`)", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default="", help="worktree root (must be clean)")
     ap.add_argument("--target", default="origin/master", help="target base ref (default: origin/master)")
