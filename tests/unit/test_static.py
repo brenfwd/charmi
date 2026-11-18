@@ -892,9 +892,11 @@ class PatchSeriesTests(unittest.TestCase):
                 self.assertTrue(path.startswith("libc/"), path)
 
     def test_both_architectures_list_what_libunwind_calls(self):
-        # libunwind (tools/libcxx_build.py) calls dladdr on every Unix; upstream lists it for x86_64 only (0009).
+        # libunwind (tools/libcxx_build.py) calls dladdr on every Unix and libc++ with localization (the `llvm`
+        # profile) the locale functions; upstream lists them for x86_64 only (0009).
         for arch in ENTRYPOINTS:
-            self.assertIn("dladdr", patched_entrypoints(arch), arch)
+            for name in ("dladdr", "newlocale", "uselocale", "strtod_l", "mbrtowc", "wcscoll", "strftime_l"):
+                self.assertIn(name, patched_entrypoints(arch), arch)
 
     def test_recipe_hash_covers_the_patches(self):
         if shutil.which("zig") is None:
