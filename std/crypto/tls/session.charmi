@@ -40,6 +40,12 @@ const Allocator = mem.Allocator
 // A host name is at most 255 bytes (RFC 1035); the C copy adds the NUL.
 pub const HOST_MAX: usize = 255
 
+// The memory BIO the peer's ciphertext is fed into, or the one the session's own is taken from.
+const BioEnd = enum {
+    Read,
+    Write,
+}
+
 /// How far a call got.
 pub const Progress = enum {
     /// It finished; the count is the plaintext bytes moved (0 for a handshake, and 0 from `read`
@@ -52,10 +58,9 @@ pub const Progress = enum {
 }
 
 pub const Session = linear struct {
+    // Owns the memory BIOs the ciphertext goes through (`ssl_bio`: read through `ssl`, so a call
+    // that passes one on borrows the session only for the call).
     ssl: *mut c.SSL,
-    // Owned by `ssl` (freed with it).
-    rbio: *mut c.BIO,
-    wbio: *mut c.BIO,
     // The configuration's shared state (ALPN list, SNI identities, verifier hook).
     shared: Handle,
     // The handshake finished and the peer verifier accepted.
@@ -99,8 +104,6 @@ pub const Session = linear struct {
         types.retain(shared)
         let s = Session {
             ssl: ssl,
-            rbio: rbio,
-            wbio: wbio,
             shared: shared,
             open: false,
             refused: false,
@@ -156,7 +159,8 @@ pub const Session = linear struct {
         if ciphertext.len == 0 { return Ok() }
         let len = i32.try_from(ciphertext.len)
             ?? return Err(TlsError.Crypto(CryptoError.InvalidLength))
-        let n = bio_write(self.rbio, ciphertext, len)
+        let rbio = self.ssl_bio(BioEnd.Read) ?? return Err(TlsError.Closed)
+        let n = bio_write(rbio, ciphertext, len)
         if n != len { return Err(TlsError.Crypto(error.take(CryptoError.Rng))) }
         Ok()
     }
@@ -166,7 +170,8 @@ pub const Session = linear struct {
     pub fn take_output(self: &mut Self, @noescape buf: []mut u8) usize {
         let len = i32.try_from(buf.len) ?? 2147483647
         if len == 0 { return 0 }
-        let n = bio_read(self.wbio, buf, len)
+        let wbio = self.ssl_bio(BioEnd.Write) ?? return 0
+        let n = bio_read(wbio, buf, len)
         if n <= 0 { return 0 }
         n as usize
     }
@@ -174,8 +179,9 @@ pub const Session = linear struct {
     /// What the session needs next from the transport: readable when it waits for ciphertext,
     /// writable when it has ciphertext queued.  Both can be set after a handshake step.
     pub fn wants(self: &Self) Interest {
+        let wbio = self.ssl_bio(BioEnd.Write) ?? return Interest.READABLE
         // SAFETY: `wbio` is live.
-        let pending = unsafe { c.BIO_ctrl_pending(self.wbio) }
+        let pending = unsafe { c.BIO_ctrl_pending(wbio) }
         if pending > 0 { return Interest.WRITABLE.add(Interest.READABLE) }
         Interest.READABLE
     }
@@ -235,15 +241,17 @@ pub const Session = linear struct {
     }
 
     /// What the peer presented and negotiated; `None` before the handshake finished.
-    pub fn peer(self: &Self) CryptoError!?Peer {
+    pub fn peer(self: &Self) CryptoError!?Peer { self.peer_in(types.alloc_of(self.shared)) }
+
+    /// `peer`, its lists allocated with `alloc`: the result borrows nothing of the session.
+    pub fn peer_in(@noescape self: &Self, alloc: Allocator) CryptoError!?Peer {
         if not self.open { return Ok(None) }
-        let p = self.build_peer()?
+        let p = self.build_peer(alloc)?
         Ok(Some(p))
     }
 
     // The peer, whether or not the session is marked open yet (the verifier hook runs first).
-    fn build_peer(self: &Self) CryptoError!Peer {
-        let alloc = types.alloc_of(self.shared)
+    fn build_peer(@noescape self: &Self, alloc: Allocator) CryptoError!Peer {
         var chain = Chain.new(alloc)
         // SAFETY: `ssl` is live; the stack belongs to it.
         let stack = unsafe { cs.SSL_get_peer_full_cert_chain(self.ssl) }
@@ -320,7 +328,7 @@ pub const Session = linear struct {
     fn finish_handshake(self: &mut Self) TlsError!void {
         let hook = types.shared_of(self.shared).verifier
         if hook is Some(verify) {
-            let seen = self.build_peer().map_err(TlsError.Crypto)?
+            let seen = self.build_peer(types.alloc_of(self.shared)).map_err(TlsError.Crypto)?
             let accepted = verify(&seen)
             seen.deinit()
             if not accepted {
@@ -372,9 +380,18 @@ pub const Session = linear struct {
         }
     }
 
+    // One of the memory BIOs `open` gave `ssl` (None only if aws-lc lost it).
+    fn ssl_bio(@noescape self: &Self, end: BioEnd) ?*mut c.BIO {
+        // SAFETY: `ssl` is live; the BIOs belong to it.
+        match end {
+            BioEnd.Read => unsafe { cs.SSL_get_rbio(self.ssl) },
+            BioEnd.Write => unsafe { cs.SSL_get_wbio(self.ssl) },
+        }
+    }
+
     /// Frees the connection state.
     pub fn deinit(self: Self) void {
-        let Session { ssl, rbio: _, wbio: _, shared, open: _, refused: _, host: _ } = self
+        let Session { ssl, shared, open: _, refused: _, host: _ } = self
         // SAFETY: frees the SSL and the BIOs it owns, once.
         unsafe { cs.SSL_free(ssl) }
         types.release(shared)

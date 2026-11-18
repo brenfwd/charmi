@@ -1,0 +1,359 @@
+// std.rpc (D-3397, A1): the kv service over mTLS on TCP loopback with the per-user dev CA (kept in a scratch
+// directory here, not the user's config): a round trip whose peer is authenticated by its client certificate; a
+// client whose certificate another CA signed, and one whose certificate has expired, are refused (Unauthenticated
+// on both sides); the dev CA is created once and reused, its key owner-only; the dev CA off loopback is NeedPeers.
+// Everything synchronizes on connections and replies: no sleeps.
+// expect-output:
+// mtls put: 5 12
+// mtls get: v1
+// wrong CA: client Unauthenticated
+// wrong CA: server Unauthenticated
+// expired: client Unauthenticated
+// expired: server Unauthenticated
+// dev CA: reused, key 600
+// refused: NeedPeers
+import std.collections.List
+import std.crypto.keys.PrivateKey
+import std.crypto.sign.ecdsa.EcdsaP256
+import std.crypto.x509
+import std.env.Env
+import std.fs.File
+import std.rpc
+import std.rpc.dev_ca
+import std.rpc.dev_ca.DevCa
+import std.str.StrBuf
+import std.thread
+
+pub const KvError = enum { NotFound }
+
+// No `@rpc.public`: every method needs an authenticated peer.
+pub const Kv = rpc.Service(
+    struct {
+        pub get: fn(key: []u8) KvError![]u8,
+        pub put: fn(key: []u8, n: u64) KvError!u64,
+    },
+)
+
+const Store = struct {
+    pub total: u64,
+
+    pub fn get(self: &Store, key: []u8) KvError![]u8 {
+        if key == "k1" { Ok("v1") } else { Err(KvError.NotFound) }
+    }
+
+    pub fn put(self: &mut Store, key: []u8, n: u64) KvError!u64 {
+        self.total +%= n
+        Ok(self.total)
+    }
+}
+
+const KvCallError = rpc.CallError(rpc.PeerRole, KvError)
+
+const STACK: usize = 1024 * 1024
+const HOUR: i64 = 3600
+const DAY: i64 = 86400
+// Owner read and write: 0o600.
+const OWNER_ONLY: u32 = 384
+
+const SERVED: u8 = 0
+const UNAUTHENTICATED: u8 = 1
+const OTHER: u8 = 2
+
+fn outcome(r: rpc.Error!void) u8 {
+    match r {
+        Ok(_) => SERVED,
+        Err(rpc.Error.Unauthenticated) => UNAUTHENTICATED,
+        Err(_) => OTHER,
+    }
+}
+
+fn word(code: u8) []u8 {
+    if code == SERVED {
+        "served"
+    } else if code == UNAUTHENTICATED {
+        "Unauthenticated"
+    } else {
+        "other"
+    }
+}
+
+// The scratch directories: the dev CA's, and the refused clients' files.
+const Dirs = struct {
+    root: StrBuf(64),
+    ca: StrBuf(96),
+    fresh: StrBuf(96),
+    files: StrBuf(96),
+}
+
+fn dirs(env: &Env) !Dirs {
+    let tag = env.random().next_u64()?
+    var d = Dirs {
+        root: StrBuf(64).new(),
+        ca: StrBuf(96).new(),
+        fresh: StrBuf(96).new(),
+        files: StrBuf(96).new()
+    }
+    let _ = d.root.print("/tmp/charmi-rpc-mtls-{}", tag)
+    let _ = d.ca.print("{}/ca", d.root.as_str())
+    let _ = d.fresh.print("{}/fresh", d.root.as_str())
+    let _ = d.files.print("{}/files", d.root.as_str())
+    env.fs().create_dir(d.root.as_str().as_bytes())?
+    env.fs().create_dir(d.files.as_str().as_bytes())?
+    Ok(d)
+}
+
+fn dev(dir: []u8) rpc.Security { rpc.mtls(rpc.Mtls { dev_ca_dir: Some(dir) }) }
+
+// A client presenting `cert_file`/`key_file` and trusting the dev CA in `ca_dir`.
+fn with_files(ca_dir: []u8, cert_file: []u8, key_file: []u8, roots_file: []u8) rpc.Security {
+    rpc.mtls(rpc.Mtls {
+        cert_file: Some(cert_file),
+        key_file: Some(key_file),
+        roots_file: Some(roots_file)
+    })
+}
+
+// Serves one connection on a scoped thread while `client` runs on this one; the listener exists before the
+// client dials, so nothing waits on timing.  Returns how the server's connection ended.
+fn with_server(env: &Env, ca_dir: []u8, client_security: rpc.Security, label: []u8) !u8 {
+    var store = Store { total: 0 }
+    let opts = rpc.ServerOptions { listen: "127.0.0.1:0", security: Some(dev(ca_dir)) }
+    var lis = rpc.listen(env, opts)?
+    defer lis.close()
+    let port = (lis.local_addr() ?? return Ok(OTHER)).port()
+    var addr = StrBuf(32).new()
+    let _ = addr.print("127.0.0.1:{}", port)
+    var server = rpc.serve(env, Kv.bind(&mut store), opts)?
+    var scope = thread.Scope.init(env.allocator())
+    var code = OTHER
+    match scope.spawn(STACK, fn |&mut server, &mut lis| () u8 {
+        outcome(server.accept_one(&mut lis))
+    }) {
+        Ok(h) => {
+            round_trip_client(env, addr.as_str().as_bytes(), client_security, label)
+            code = h.join()
+        },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+        },
+    }
+    scope.close()
+    Ok(code)
+}
+
+// The client side: dial, call, close; a refusal is printed under `label`.
+fn round_trip_client(env: &Env, address: []u8, security: rpc.Security, label: []u8) void {
+    let opts = rpc.ClientOptions(rpc.PeerRole) { security: Some(security) }
+    var client = match rpc.dial(env, Kv, address, opts) {
+        Ok(c) => c,
+        Err(rpc.Error.Unauthenticated) => {
+            env.println("{}: client Unauthenticated", label)
+            return
+        },
+        Err(_) => {
+            env.println("{}: dial failed", label)
+            return
+        },
+    }
+    match client.put("a", 5) {
+        Ok(first) => {
+            let second = client.put("b", 7).ok() ?? 0
+            env.println("mtls put: {} {}", first, second)
+            match client.get("k1") {
+                Ok(v) => env.println("mtls get: {}", v),
+                Err(_) => env.println("mtls get failed"),
+            }
+        },
+        Err(KvCallError.Unauthenticated) => env.println("{}: client Unauthenticated", label),
+        Err(_) => env.println("{}: client saw another error", label),
+    }
+    client.deinit()
+}
+
+fn write_text(env: &Env, path: []u8, text: []u8) !void {
+    var f = File.create(env.fs(), path)?
+    let written = f.write_all(text)
+    f.close()?
+    written
+}
+
+// Issues a client leaf signed by `signer` (whose key is `signer_key`), valid `not_before..not_after`, and writes it
+// and its key as PEM files.
+fn write_client(
+    env: &Env,
+    signer: &x509.Cert,
+    signer_key: &PrivateKey,
+    not_before: i64,
+    not_after: i64,
+    cert_path: []u8,
+    key_path: []u8,
+) !void {
+    let alloc = env.allocator()
+    let key = EcdsaP256.KeyPair.generate(env.random())?.into_key()
+    defer key.deinit()
+    let public = key.public()?
+    defer public.deinit()
+    var spec = x509.CertSpec {
+        common_name: "client",
+        role: x509.CertRole.TlsClient,
+        not_before: not_before,
+        not_after: not_after
+    }
+    let leaf = signer.issue(alloc, &spec, &public, signer_key)?
+    defer leaf.deinit()
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    leaf.to_pem(&mut text)?
+    write_text(env, cert_path, text.as_slice())?
+    let key_text = key.to_pkcs8_pem(alloc)?
+    defer key_text.deinit()
+    write_text(env, key_path, key_text.expose())
+}
+
+fn refused_run(
+    env: &Env,
+    label: []u8,
+    ca_dir: []u8,
+    cert_path: []u8,
+    key_path: []u8,
+    roots: []u8,
+) !void {
+    let code = with_server(env, ca_dir, with_files(ca_dir, cert_path, key_path, roots), label)?
+    env.println("{}: server {}", label, word(code))
+    Ok()
+}
+
+fn run(env: &Env, d: &Dirs) !void {
+    let ca_dir = d.ca.as_str().as_bytes()
+    let now = dev_ca.now_secs(env)
+    // 1. The round trip: both sides use the dev CA.
+    let code = with_server(env, ca_dir, dev(ca_dir), "mtls")?
+    if code != SERVED { env.println("mtls: server {}", word(code)) }
+
+    // The dev CA's own files, for the refused clients' trust roots and the expired leaf's signer.
+    var roots = StrBuf(128).new()
+    let _ = roots.print("{}/dev-ca.pem", d.ca.as_str())
+    var ca_key_path = StrBuf(128).new()
+    let _ = ca_key_path.print("{}/dev-ca.key", d.ca.as_str())
+    var cert_path = StrBuf(128).new()
+    let _ = cert_path.print("{}/client.pem", d.files.as_str())
+    var key_path = StrBuf(128).new()
+    let _ = key_path.print("{}/client.key", d.files.as_str())
+
+    // 2. A client certificate from another CA (it still trusts the server's).
+    let other_key = EcdsaP256.KeyPair.generate(env.random())?.into_key()
+    defer other_key.deinit()
+    let other_spec = x509.CertSpec {
+        common_name: "other CA",
+        role: x509.CertRole.Ca,
+        not_before: now -% HOUR,
+        not_after: now +% DAY
+    }
+    let other = x509.Cert.self_signed(env.allocator(), &other_spec, &other_key)?
+    defer other.deinit()
+    write_client(
+        env,
+        &other,
+        &other_key,
+        now -% HOUR,
+        now +% DAY,
+        cert_path.as_str().as_bytes(),
+        key_path.as_str().as_bytes(),
+    )?
+    refused_run(
+        env,
+        "wrong CA",
+        ca_dir,
+        cert_path.as_str().as_bytes(),
+        key_path.as_str().as_bytes(),
+        roots.as_str().as_bytes(),
+    )?
+
+    // 3. A client certificate from the dev CA that expired yesterday.
+    let ca_key_text = env.fs().read_file(env.allocator(), ca_key_path.as_str().as_bytes())?
+    defer ca_key_text.deinit()
+    let ca_key = PrivateKey.from_pem(ca_key_text.as_slice())?
+    defer ca_key.deinit()
+    let ca_text = env.fs().read_file(env.allocator(), roots.as_str().as_bytes())?
+    defer ca_text.deinit()
+    let ca_cert = x509.Cert.from_pem(ca_text.as_slice())?
+    defer ca_cert.deinit()
+    write_client(
+        env,
+        &ca_cert,
+        &ca_key,
+        now -% 2 * DAY,
+        now -% DAY,
+        cert_path.as_str().as_bytes(),
+        key_path.as_str().as_bytes(),
+    )?
+    refused_run(
+        env,
+        "expired",
+        ca_dir,
+        cert_path.as_str().as_bytes(),
+        key_path.as_str().as_bytes(),
+        roots.as_str().as_bytes(),
+    )?
+
+    // 4. The dev CA is created once, then reused; its key is owner-only.
+    let fresh = d.fresh.as_str().as_bytes()
+    let first = DevCa.open_in(env.fs(), env.allocator(), fresh, now)?
+    defer first.deinit()
+    let second = DevCa.open_in(env.fs(), env.allocator(), fresh, now +% HOUR)?
+    defer second.deinit()
+    let a = first.cert()
+    defer a.deinit()
+    let b = second.cert()
+    defer b.deinit()
+    let same = a.fingerprint_sha256()? == b.fingerprint_sha256()?
+    var fresh_key = StrBuf(128).new()
+    let _ = fresh_key.print("{}/dev-ca.key", d.fresh.as_str())
+    let mode = env.fs().stat(fresh_key.as_str().as_bytes())?.mode()
+    env.println(
+        "dev CA: {}, key {}",
+        if same { "reused" } else { "made twice" },
+        if mode == OWNER_ONLY { "600" } else { "not 600" },
+    )
+
+    // 5. The dev CA on an address other machines reach.
+    match rpc.listen(env, rpc.ServerOptions { listen: "0.0.0.0:0", security: Some(dev(ca_dir)) }) {
+        Err(rpc.Error.NeedPeers) => env.println("refused: NeedPeers"),
+        Err(_) => env.println("refused: other"),
+        Ok(l) => {
+            l.close()
+            env.println("not refused")
+        },
+    }
+    Ok()
+}
+
+// Removes the scratch tree (files first, then directories).
+fn clean(env: &Env, d: &Dirs) void {
+    let names = [
+        "ca/dev-ca.key",
+        "ca/dev-ca.pem",
+        "fresh/dev-ca.key",
+        "fresh/dev-ca.pem",
+        "files/client.pem",
+        "files/client.key",
+    ]
+    for name in names {
+        var p = StrBuf(160).new()
+        let _ = p.print("{}/{}", d.root.as_str(), name)
+        let _ = env.fs().remove_file(p.as_str().as_bytes())
+    }
+    let _ = env.fs().remove_dir(d.ca.as_str().as_bytes())
+    let _ = env.fs().remove_dir(d.fresh.as_str().as_bytes())
+    let _ = env.fs().remove_dir(d.files.as_str().as_bytes())
+    let _ = env.fs().remove_dir(d.root.as_str().as_bytes())
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let d = dirs(&env)?
+    let r = run(&env, &d)
+    clean(&env, &d)
+    r
+}

@@ -25,8 +25,21 @@
 // `Unauthenticated` / `PermissionDenied`, and `rpc.Health`.  Network transports, security and deadlines are later
 // slices of D-3397 (P1, A1, R2); `serve` takes only the `Local` listener until then.
 
+import std.build as build_info
 import std.collections.List
+import std.crypto.error.CryptoError
+import std.crypto.hash
+import std.crypto.tls
+import std.crypto.tls.ClientAuth
+import std.crypto.tls.ClientConfig
+import std.crypto.tls.Identity
+import std.crypto.tls.ServerConfig
+import std.crypto.tls.TlsError
+import std.crypto.tls.error.HandshakeKind
+import std.crypto.x509
+import std.crypto.x509.Roots
 import std.env.Env
+import std.fs.Fs
 import std.heap
 import std.io
 import std.mem
@@ -37,6 +50,9 @@ import std.meta.text
 import std.net
 import std.netcap
 import std.pipe
+import std.rpc.dev_ca
+import std.rpc.dev_ca.DevCa
+import std.rpc.dev_ca.DevCaError
 import std.testing
 import std.wire
 
@@ -121,6 +137,17 @@ pub const Error = enum {
     Closed,
     /// The operating system's socket failed.
     @from Io(io.IoError),
+    /// The peer's certificate was refused (wrong CA, expired, none), or the peer refused ours.
+    Unauthenticated,
+    /// The TLS handshake failed for another reason (not TLS, no shared version or ALPN protocol).
+    Handshake,
+    /// The per-user dev CA on an address other machines reach: name who may connect.  Help: `security:
+    /// rpc.mtls(.{ cert_file, key_file, roots_file })` with your own CA, or `rpc.dev_ca` export to a second machine.
+    NeedPeers,
+    /// The dev CA could not be opened or created, or is refused in a release build.
+    @from DevCa(DevCaError),
+    /// A certificate, key or roots file could not be read or parsed.
+    @from Crypto(CryptoError),
 }
 
 /// What a call returns on failure: the service's own error `E`, the server's refusal, or the transport's.
@@ -161,16 +188,34 @@ pub fn TestIdentity(comptime Role: type) type {
     }
 }
 
+/// The SHA-256 digest of a certificate's SubjectPublicKeyInfo: the identity of an mTLS peer, stable across
+/// reissued certificates for the same key.
+pub const SpkiDigest = [32]u8
+
+/// How a peer was authenticated.
+pub const PeerHow = enum {
+    /// A client certificate verified by mTLS; the digest of its public key.
+    MutualTls(SpkiDigest),
+    /// An in-process test identity (`rpc.local`, `ClientOptions.identity`).
+    Local,
+    /// No identity (plaintext, or `ClientOptions.anonymous`).
+    Anonymous,
+}
+
 /// A verified identity.  No public constructor: only a transport makes one, so a handler holding a `Peer`
 /// holds an identity std checked, never bytes it parsed itself.
 pub fn Peer(comptime Role: type) type {
     return struct {
+        /// The SPIFFE id of an mTLS peer whose leaf has one (`spiffe://dev.local/user/1000`), else `spki:<hex>`;
+        /// a test identity's name; `anonymous`.
         name: []u8,
         roles: []Role,
         authenticated: bool,
+        how: PeerHow,
 
         pub fn name(self: &Self) []u8 { self.name }
         pub fn is_authenticated(self: &Self) bool { self.authenticated }
+        pub fn how(self: &Self) PeerHow { self.how }
     }
 }
 
@@ -609,8 +654,8 @@ pub const Endpoint = enum {
 
 const UNIX_PREFIX: []u8 = "unix:"
 
-/// How a connection is protected: the handshake and the sealed pipe stack of D-3397 section 1.3.  Slice P1 has
-/// `insecure_plaintext()`; mTLS (A1) and Noise (N1) are the sealing ones.
+/// How a connection is protected: the handshake and the sealed pipe stack of D-3397 section 1.3: `rpc.mtls(..)`
+/// (the default on a network address), `insecure_plaintext()`; Noise (N1) comes later.
 pub const Security = struct {
     pub name: []u8,
     /// Every frame is encrypted and authenticated (invariant 1: a network transport needs a `seals` security
@@ -618,6 +663,8 @@ pub const Security = struct {
     pub seals: bool,
     /// Refused on any address that is not loopback or a unix socket.
     pub local_only: bool,
+    /// The mTLS settings of `rpc.mtls`.
+    pub mtls: ?Mtls = None,
 }
 
 /// No encryption, no authentication: the peer is `Anonymous` (only `@rpc.public` methods answer it).  Loopback and
@@ -626,10 +673,51 @@ pub fn insecure_plaintext() Security {
     Security { name: "insecure-plaintext", seals: false, local_only: true }
 }
 
+/// The ALPN protocol both sides require.
+pub const ALPN: []u8 = "charmi-rpc/1"
+
+/// What `rpc.mtls` authenticates with.  With no files, the per-user dev CA (`std.rpc.dev_ca`) issues a 24 h server
+/// leaf (`localhost`, `127.0.0.1`, `::1`) and a client leaf (`spiffe://dev.local/user/<uid>`), and each side trusts
+/// only that CA: the hobby rung, loopback only (`NeedPeers` elsewhere), refused in a release build unless
+/// `allow_dev_ca_in_release`.  With files (all three): this side's PEM chain and key, and the PEM CA certificates
+/// that sign the other side.
+pub const Mtls = struct {
+    pub cert_file: ?[]u8 = None,
+    pub key_file: ?[]u8 = None,
+    pub roots_file: ?[]u8 = None,
+    /// Where the dev CA lives (default `$XDG_CONFIG_HOME/charmi/rpc`, else `$HOME/.config/charmi/rpc`).
+    pub dev_ca_dir: ?[]u8 = None,
+    pub allow_dev_ca_in_release: bool = false,
+
+    /// True when the dev CA authenticates (no files given).
+    pub fn uses_dev_ca(self: &Self) bool {
+        self.cert_file is None and self.key_file is None and self.roots_file is None
+    }
+}
+
+/// Mutual TLS on aws-lc: TLS 1.3 only, no 0-RTT, ALPN `charmi-rpc/1` both ways, a client certificate required and
+/// verified; the server's `Peer` is `MutualTls(spki digest)` named by the leaf's SPIFFE id.  `rpc.mtls(.{})` is the
+/// dev CA; `rpc.mtls(.{ cert_file: .., key_file: .., roots_file: .. })` your own PKI.
+pub fn mtls(settings: Mtls = Mtls {}) Security {
+    Security { name: "mtls", seals: true, local_only: false, mtls: Some(settings) }
+}
+
+/// The security a connection uses: the one given, else mTLS with the dev CA (invariant 1: never plaintext by
+/// default).
+pub fn effective_security(security: &?Security) Security {
+    match *security {
+        Some(s) => s,
+        None => mtls(),
+    }
+}
+
 /// What the connection may use before its peer is authenticated (invariant 9).
 pub const PreAuth = struct {
     /// The longest frame read while a handshake is running (the handshake messages: Noise 65535, TLS records).
     pub frame: usize = 65535,
+    /// The most bytes a peer may send before its handshake finishes (a TLS handshake with a certificate chain is
+    /// a few KiB); more fails the connection.
+    pub handshake: usize = 65536,
 }
 
 pub const Limits = struct {
@@ -650,8 +738,12 @@ pub fn read_limit(handshaking: bool, max_frame: usize, limits: &Limits) usize {
 /// unix socket.  In-process (`Local`) carries no bytes: anything goes.
 pub fn check_security(endpoint: &Endpoint, security: &?Security) Error!void {
     if not endpoint.is_network() { return Ok() }
-    let s = *security ?? return Err(Error.NeedSecurity)
+    let s = effective_security(security)
     if s.local_only and not endpoint.is_local_only() { return Err(Error.PlaintextNotLoopback) }
+    if not s.seals and not s.local_only { return Err(Error.NeedSecurity) }
+    if s.mtls is Some(m) and m.uses_dev_ca() and not endpoint.is_local_only() {
+        return Err(Error.NeedPeers)
+    }
     Ok()
 }
 
@@ -714,9 +806,119 @@ const Stream = @satisfies(io.Reader, io.Writer) linear enum {
     }
 }
 
+/// A raw stream with a read budget: the bytes a peer may send before its handshake finishes
+/// (`limits.pre_auth.handshake`).  `None` once the handshake is done.
+const Budgeted = @satisfies(io.Reader, io.Writer) linear struct {
+    inner: Stream,
+    budget: ?usize,
+
+    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
+        let n = self.inner.read(buf)?
+        if self.budget is Some(left) {
+            if n > left { return Err(io.IoError.Os(PRE_AUTH_EXCEEDED)) }
+            self.budget = Some(left - n)
+        }
+        Ok(n)
+    }
+
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize { self.inner.write(buf) }
+
+    pub fn write_all(self: &mut Self, buf: []u8) io.IoError!void {
+        var done: usize = 0
+        while done < buf.len {
+            let n = self.inner.write(buf.slice(done, buf.len) ?? return Ok())?
+            if n == 0 { return Err(io.IoError.Short) }
+            done = done +% n
+        }
+        Ok()
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+
+    pub fn close(self: Self) void {
+        let Budgeted { inner, budget: _ } = self
+        inner.close()
+    }
+}
+
+const TlsStream = tls.stream.Stream(Budgeted)
+
+// The errno a TLS read reports when the peer refused our certificate (an alert about it), so the framing layer's
+// `IoError` still says "unauthenticated": EACCES.
+const PEER_REFUSED: i32 = 13
+// The errno a handshake reports past `limits.pre_auth.handshake`: EMSGSIZE.
+const PRE_AUTH_EXCEEDED: i32 = 90
+// TLS alerts about a certificate (RFC 8446 section 6.2): bad_certificate .. unknown_ca, access_denied,
+// certificate_required.
+const CERT_ALERT_FIRST: u32 = 42
+const CERT_ALERT_LAST: u32 = 49
+const ALERT_CERTIFICATE_REQUIRED: u32 = 116
+
+// True when a TLS failure is about a certificate: ours refused by the peer, or the peer's refused here.
+fn is_cert_refusal(e: &TlsError) bool {
+    match *e {
+        TlsError.CertVerify(_) => true,
+        TlsError.Rejected => true,
+        TlsError.Handshake(f) => match f.kind {
+            HandshakeKind.NoPeerCertificate => true,
+            HandshakeKind.PeerAlert(n) => (n >= CERT_ALERT_FIRST and n <= CERT_ALERT_LAST) or
+                n == ALERT_CERTIFICATE_REQUIRED,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn tls_error(e: &TlsError) Error {
+    if is_cert_refusal(e) { return Error.Unauthenticated }
+    match *e {
+        TlsError.Io(io.IoError.Os(PRE_AUTH_EXCEEDED)) => Error.TooLarge,
+        TlsError.Io(inner) => Error.Io(inner),
+        TlsError.Closed => Error.Closed,
+        _ => Error.Handshake,
+    }
+}
+
+/// The byte stream frames travel on: plaintext, or TLS over the raw stream.
+const Wire = @satisfies(io.Reader, io.Writer) linear enum {
+    Plain(Stream),
+    Tls(TlsStream),
+
+    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
+        match self {
+            Wire.Plain(s) => s.read(buf),
+            Wire.Tls(s) => match s.recv(buf) {
+                Ok(n) => Ok(n),
+                Err(e) => if is_cert_refusal(&e) {
+                    Err(io.IoError.Os(PEER_REFUSED))
+                } else {
+                    Err(tls.stream.io_error_of(e))
+                },
+            },
+        }
+    }
+
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        match self {
+            Wire.Plain(s) => s.write(buf),
+            Wire.Tls(s) => s.write(buf),
+        }
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+
+    pub fn close(self: Self) void {
+        match self {
+            Wire.Plain(s) => s.close(),
+            Wire.Tls(s) => s.close(),
+        }
+    }
+}
+
 /// What a framing failure means to a caller: a refused frame is `TooLarge`, a stream cut inside one `Closed`.
 fn frame_error(e: pipe.Error) Error {
     match e {
+        pipe.Error.Io(io.IoError.Os(PEER_REFUSED)) => Error.Unauthenticated,
         pipe.Error.Io(io_err) => Error.Io(io_err),
         pipe.Error.OutOfMemory => Error.Alloc,
         pipe.Error.StreamEnd(_) => Error.Closed,
@@ -726,10 +928,10 @@ fn frame_error(e: pipe.Error) Error {
 
 /// One connection: its byte stream and the stack that frames it.
 const Conn = linear struct {
-    stream: Stream,
+    stream: Wire,
     stack: FrameStack,
 
-    fn open(alloc: mem.Allocator, stream: Stream, max_frame: usize) Conn {
+    fn open(alloc: mem.Allocator, stream: Wire, max_frame: usize) Conn {
         var stack = FrameStack.init(alloc)
         stack.limit_reads(max_frame)
         Conn { stream: stream, stack: stack }
@@ -762,68 +964,339 @@ const Conn = linear struct {
     }
 }
 
-/// A listening socket (`rpc.listen`): TCP or unix.  `close` it (a unix socket's file is removed).
-pub const Listener = linear enum {
-    Tcp(net.TcpListener, Security),
-    Unix(net.UnixListener, Security),
+// A listening socket: TCP or unix.
+const Socket = linear enum {
+    Tcp(net.TcpListener),
+    Unix(net.UnixListener),
+
+    fn accept(self: &mut Self) Error!Stream {
+        match self {
+            Socket.Tcp(l) => Ok(Stream.Tcp(l.accept()?)),
+            Socket.Unix(l) => Ok(Stream.Unix(l.accept()?)),
+        }
+    }
+
+    fn close(self: Self) void {
+        match self {
+            Socket.Tcp(l) => l.close(),
+            Socket.Unix(l) => l.close(),
+        }
+    }
+}
+
+/// An accepted connection and who is on the other end (the name a `Peer` borrows).
+const Accepted = linear struct {
+    conn: Conn,
+    name: List(u8),
+    how: PeerHow,
+}
+
+/// A listening socket (`rpc.listen`): TCP or unix, with the TLS configuration of `rpc.mtls`.  `close` it (a unix
+/// socket's file is removed).
+pub const Listener = linear struct {
+    socket: Socket,
+    tls: ?ServerConfig,
+    handshake_budget: usize,
 
     /// The TCP address the listener is bound to (its port when `listen:` said 0); None for a unix socket.
     pub fn local_addr(self: &Self) ?net.SocketAddr {
-        match self {
-            Listener.Tcp(l, _) => l.local_addr().ok(),
-            Listener.Unix(_, _) => None,
+        match &self.socket {
+            Socket.Tcp(l) => l.local_addr().ok(),
+            Socket.Unix(_) => None,
         }
     }
 
     pub fn close(self: Self) void {
-        match self {
-            Listener.Tcp(l, _) => l.close(),
-            Listener.Unix(l, _) => l.close(),
-        }
+        let Listener { socket, tls: config, handshake_budget: _ } = self
+        socket.close()
+        if config is Some(c) { c.deinit() }
     }
 
-    fn accept(self: &mut Self, alloc: mem.Allocator, max_frame: usize) Error!Conn {
-        match self {
-            Listener.Tcp(l, _) => Ok(Conn.open(alloc, Stream.Tcp(l.accept()?), max_frame)),
-            Listener.Unix(l, _) => Ok(Conn.open(alloc, Stream.Unix(l.accept()?), max_frame)),
+    // Runs the handshake on a freshly accepted stream; plaintext has none and an anonymous peer.
+    fn secure(self: &Self, alloc: mem.Allocator, raw: Stream, max_frame: usize) Error!Accepted {
+        let config = match &self.tls {
+            Some(c) => c,
+            None => return Ok(Accepted {
+                conn: Conn.open(alloc, Wire.Plain(raw), max_frame),
+                name: List(u8).init(alloc),
+                how: PeerHow.Anonymous,
+            }),
+        }
+        let session = match config.session() {
+            Ok(s) => s,
+            Err(e) => {
+                raw.close()
+                return Err(tls_error(&e))
+            },
+        }
+        var s = TlsStream.new(session, Budgeted { inner: raw, budget: Some(self.handshake_budget) })
+        match s.handshake() {
+            Ok(_) => {},
+            Err(e) => {
+                s.close()
+                return Err(tls_error(&e))
+            },
+        }
+        s.transport().budget = None
+        var name = List(u8).init(alloc)
+        match peer_identity(alloc, &s, &mut name) {
+            Ok(digest) => Ok(Accepted {
+                conn: Conn.open(alloc, Wire.Tls(s), max_frame),
+                name: name,
+                how: PeerHow.MutualTls(digest),
+            }),
+            Err(e) => {
+                name.deinit()
+                s.close()
+                Err(e)
+            },
         }
     }
+}
+
+// The identity of a verified mTLS client: the SPKI digest of its leaf, and its name (the SPIFFE id, else
+// `spki:<hex>`) appended to `name`.  A leaf with more than one SPIFFE URI SAN is refused (invariant 13).
+fn peer_identity(
+    alloc: mem.Allocator,
+    @noescape s: &TlsStream,
+    name: &mut List(u8),
+) Error!SpkiDigest {
+    let peer = s.peer_in(alloc)? ?? return Err(Error.Unauthenticated)
+    let r = identity_of(alloc, &peer, name)
+    peer.deinit()
+    r
+}
+
+fn identity_of(
+    alloc: mem.Allocator,
+    @noescape peer: &tls.Peer,
+    name: &mut List(u8),
+) Error!SpkiDigest {
+    let leaf = peer.chain.leaf() ?? return Err(Error.Unauthenticated)
+    let r = leaf_identity(alloc, &leaf, name)
+    leaf.deinit()
+    r
+}
+
+fn leaf_identity(
+    alloc: mem.Allocator,
+    @noescape leaf: &x509.Cert,
+    name: &mut List(u8),
+) Error!SpkiDigest {
+    let sans = leaf.sans(alloc)?
+    var spiffe: usize = 0
+    var at: usize = 0
+    for i in 0..sans.len() {
+        if sans.kind(i) == x509.SanKind.Uri and mem.starts_with(sans.value(i), "spiffe://") {
+            spiffe = spiffe +% 1
+            at = i
+        }
+    }
+    if spiffe > 1 {
+        sans.deinit()
+        return Err(Error.Unauthenticated)
+    }
+    var der = List(u8).init(alloc)
+    defer der.deinit()
+    let key = match leaf.public_key() {
+        Ok(k) => k,
+        Err(e) => {
+            sans.deinit()
+            return Err(Error.Crypto(e))
+        },
+    }
+    let encoded = key.to_spki_der(&mut der)
+    key.deinit()
+    let digest = hash.sha256(der.as_slice())
+    let named = if spiffe == 1 {
+        name.extend_from_slice(sans.value(at))
+    } else {
+        push_spki_name(name, &digest)
+    }
+    sans.deinit()
+    encoded?
+    match named {
+        Ok(_) => Ok(*digest.as_bytes()),
+        Err(_) => Err(Error.Alloc),
+    }
+}
+
+fn push_spki_name(name: &mut List(u8), digest: &hash.Digest(32)) mem.AllocError!void {
+    name.extend_from_slice("spki:")?
+    let h = digest.hex()
+    name.extend_from_slice(&h)
 }
 
 /// Listens on `opts.listen` (a network address): `"127.0.0.1:0"` (the OS picks the port, see `local_addr`) or
-/// `"unix:/path"`.  Refuses a network address with no `security` (`NeedSecurity`) and plaintext off loopback
-/// (`PlaintextNotLoopback`) before any socket exists.
+/// `"unix:/path"`.  The security is `opts.security`, else mTLS with the per-user dev CA.  Refuses plaintext off
+/// loopback (`PlaintextNotLoopback`) and the dev CA off loopback (`NeedPeers`) before any socket exists.
 pub fn listen(env: &Env, opts: ServerOptions = ServerOptions {}) Error!Listener {
-    listen_with(env.net(), opts)
+    let endpoint = Endpoint.parse(opts.listen)?
+    check_security(&endpoint, &opts.security)?
+    let security = effective_security(&opts.security)
+    let config = match security.mtls {
+        Some(m) => Some(server_tls(env, &m)?),
+        None => None,
+    }
+    bind_listener(env.net(), &endpoint, config, opts.limits.pre_auth.handshake)
 }
 
-/// `listen` with an explicit `Net` capability (tests without an `Env`).
+/// `listen` with an explicit `Net` capability (tests without an `Env`): plaintext only, since mTLS reads its
+/// certificates through the `Env` (`BadOptions` otherwise).
 pub fn listen_with(capability: &net.Net, opts: ServerOptions) Error!Listener {
     let endpoint = Endpoint.parse(opts.listen)?
     check_security(&endpoint, &opts.security)?
-    let security = opts.security ?? return Err(Error.BadOptions)
-    match endpoint {
-        Endpoint.Local => Err(Error.BadOptions),
-        Endpoint.Tcp(addr) => Ok(
-            Listener.Tcp(net.TcpListener.bind_addr(capability, addr)?, security),
-        ),
-        Endpoint.Unix(path) => Ok(
-            Listener.Unix(net.UnixListener.bind(capability, path)?, security),
-        ),
+    if effective_security(&opts.security).mtls is Some(_) { return Err(Error.BadOptions) }
+    bind_listener(capability, &endpoint, None, opts.limits.pre_auth.handshake)
+}
+
+fn bind_listener(
+    capability: &net.Net,
+    endpoint: &Endpoint,
+    config: ?ServerConfig,
+    handshake_budget: usize,
+) Error!Listener {
+    let socket = match *endpoint {
+        Endpoint.Tcp(addr) => net.TcpListener.bind_addr(capability, addr).map(Socket.Tcp),
+        Endpoint.Unix(path) => net.UnixListener.bind(capability, path).map(Socket.Unix),
+        Endpoint.Local => Err(io.IoError.Os(0)),
+    }
+    match socket {
+        Ok(sock) => Ok(Listener { socket: sock, tls: config, handshake_budget: handshake_budget }),
+        Err(e) => {
+            if config is Some(c) { c.deinit() }
+            if endpoint.is_network() { Err(Error.Io(e)) } else { Err(Error.BadOptions) }
+        },
     }
 }
 
-/// Dials a network server (`"127.0.0.1:7000"`, `"unix:/path"`): `rpc.dial(env, Kv, "unix:/run/kv.sock", opts)?`.
+// The dev CA `m` names, refused in a release build unless it allows it.
+fn open_dev_ca(env: &Env, m: &Mtls) Error!DevCa {
+    let opts = dev_ca.DevCaOptions { allow_in_release: m.allow_dev_ca_in_release }
+    match m.dev_ca_dir {
+        Some(dir) => {
+            dev_ca.check_profile(build_info.profile(), opts)?
+            Ok(DevCa.open_in(env.fs(), env.allocator(), dir, dev_ca.now_secs(env))?)
+        },
+        None => Ok(DevCa.open(env, opts)?),
+    }
+}
+
+// This side's identity and the roots that sign the other side: issued by the dev CA, or read from `m`'s files.
+fn credentials(env: &Env, m: &Mtls, server: bool) Error!(Identity, Roots) {
+    let alloc = env.allocator()
+    if m.uses_dev_ca() {
+        let ca = open_dev_ca(env, m)?
+        let now = dev_ca.now_secs(env)
+        let id = if server {
+            ca.server_identity(alloc, now)
+        } else {
+            ca.client_identity(alloc, now)
+        }
+        let roots = ca.roots()
+        ca.deinit()
+        return match id {
+            Ok(i) => pair(i, roots),
+            Err(e) => {
+                if roots is Ok(r) { r.deinit() }
+                Err(Error.DevCa(e))
+            },
+        }
+    }
+    let cert_file = m.cert_file ?? return Err(Error.BadOptions)
+    let key_file = m.key_file ?? return Err(Error.BadOptions)
+    let roots_file = m.roots_file ?? return Err(Error.BadOptions)
+    var cert = dev_ca.read_text(env.fs(), alloc, cert_file)?
+    var key = match dev_ca.read_text(env.fs(), alloc, key_file) {
+        Ok(k) => k,
+        Err(e) => {
+            cert.deinit()
+            return Err(Error.DevCa(e))
+        },
+    }
+    let id = Identity.from_pem(alloc, cert.as_slice(), key.as_slice())
+    dev_ca.wipe(&mut key)
+    key.deinit()
+    cert.deinit()
+    pair(id?, Roots.from_pem_file(roots_file))
+}
+
+fn pair(id: Identity, roots: CryptoError!Roots) Error!(Identity, Roots) {
+    match roots {
+        Ok(r) => Ok((id, r)),
+        Err(e) => {
+            id.deinit()
+            Err(Error.Crypto(e))
+        },
+    }
+}
+
+fn server_tls(env: &Env, m: &Mtls) Error!ServerConfig {
+    let (id, roots) = credentials(env, m, true)?
+    let protos: [1][]u8 = [ALPN]
+    Ok(
+        ServerConfig
+            .builder(env.allocator())
+            .identity(id)
+            .client_auth(ClientAuth.Require(roots))
+            .alpn(&protos)
+            .build()?,
+    )
+}
+
+fn client_tls(env: &Env, m: &Mtls) Error!ClientConfig {
+    let (id, roots) = credentials(env, m, false)?
+    let protos: [1][]u8 = [ALPN]
+    Ok(ClientConfig.builder(env.allocator()).roots(roots).identity(id).alpn(&protos).build()?)
+}
+
+/// The host a client checks the server's certificate against: the address without its port (`[::1]:7000` is
+/// `::1`); a unix socket's server is `localhost`.
+fn host_of(endpoint: &Endpoint, address: []u8) []u8 {
+    match *endpoint {
+        Endpoint.Tcp(_) => {
+            var end = address.len
+            while end > 0 {
+                end -= 1
+                if address[end] == b':' { break }
+            }
+            let host = address.slice(0, end) ?? return address
+            if mem.starts_with(host, "[") and mem.ends_with(host, "]") {
+                return host.slice(1, host.len -% 1) ?? host
+            }
+            host
+        },
+        _ => "localhost",
+    }
+}
+
+/// Dials a network server (`"127.0.0.1:7000"`, `"unix:/path"`): `rpc.dial(env, Kv, "127.0.0.1:7000")?`.  The
+/// security is `opts.security`, else mTLS with the per-user dev CA, as for the server.
 pub fn dial(
     env: &Env,
     comptime Svc: type,
     address: []u8,
     opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
 ) Error!NetClient(Svc) {
-    dial_with(env.net(), env.allocator(), Svc, address, opts)
+    let endpoint = Endpoint.parse(address)?
+    check_security(&endpoint, &opts.security)?
+    let config = match effective_security(&opts.security).mtls {
+        Some(m) => Some(client_tls(env, &m)?),
+        None => None,
+    }
+    connect_secured(
+        env.net(),
+        env.allocator(),
+        Svc,
+        &endpoint,
+        host_of(&endpoint, address),
+        config,
+        opts.max_frame,
+    )
 }
 
-/// `dial` with an explicit `Net` capability and allocator.
+/// `dial` with an explicit `Net` capability and allocator: plaintext only (`BadOptions` for mTLS, which reads its
+/// certificates through the `Env`).
 pub fn dial_with(
     capability: &net.Net,
     alloc: mem.Allocator,
@@ -833,18 +1306,71 @@ pub fn dial_with(
 ) Error!NetClient(Svc) {
     let endpoint = Endpoint.parse(address)?
     check_security(&endpoint, &opts.security)?
-    let stream = match endpoint {
-        Endpoint.Local => return Err(Error.BadOptions),
-        Endpoint.Tcp(addr) => Stream.Tcp(net.TcpStream.connect(capability, addr)?),
-        Endpoint.Unix(path) => Stream.Unix(net.UnixStream.connect(capability, path)?),
+    if effective_security(&opts.security).mtls is Some(_) { return Err(Error.BadOptions) }
+    connect_secured(capability, alloc, Svc, &endpoint, "", None, opts.max_frame)
+}
+
+fn connect_secured(
+    capability: &net.Net,
+    alloc: mem.Allocator,
+    comptime Svc: type,
+    endpoint: &Endpoint,
+    host: []u8,
+    config: ?ClientConfig,
+    max_frame: usize,
+) Error!NetClient(Svc) {
+    let connected = match *endpoint {
+        Endpoint.Tcp(addr) => net.TcpStream.connect(capability, addr).map(Stream.Tcp),
+        Endpoint.Unix(path) => net.UnixStream.connect(capability, path).map(Stream.Unix),
+        Endpoint.Local => Err(io.IoError.Os(0)),
+    }
+    let raw = match connected {
+        Ok(r) => r,
+        Err(e) => {
+            if config is Some(c) { c.deinit() }
+            if endpoint.is_network() {
+                return Err(Error.Io(e))
+            } else {
+                return Err(Error.BadOptions)
+            }
+        },
+    }
+    let stream = match config {
+        None => Wire.Plain(raw),
+        Some(c) => {
+            let secured = client_handshake(&c, raw, host)
+            c.deinit()
+            Wire.Tls(secured?)
+        },
     }
     Ok(NetClient(Svc) {
-        conn: Conn.open(alloc, stream, opts.max_frame),
+        conn: Conn.open(alloc, stream, max_frame),
         alloc: alloc,
-        max_frame: opts.max_frame,
+        max_frame: max_frame,
         next_id: 1,
         reply: wire.Out.init(alloc)
     })
+}
+
+fn client_handshake(config: &ClientConfig, raw: Stream, host: []u8) Error!TlsStream {
+    let session = match config.session(host) {
+        Ok(s) => s,
+        Err(e) => {
+            raw.close()
+            return Err(tls_error(&e))
+        },
+    }
+    var s = TlsStream.new(session, Budgeted { inner: raw, budget: Some(PreAuth {}.handshake) })
+    match s.handshake() {
+        Ok(_) => {
+            s.transport().budget = None
+            Ok(s)
+        },
+        Err(e) => {
+            s.close()
+            Err(tls_error(&e))
+        },
+    }
 }
 
 // -- the server ----------------------------------------------------------------
@@ -905,25 +1431,44 @@ pub fn Server(comptime B: type) type {
         /// Accepts one connection on `listener` and answers its calls until the peer closes it; a failure of that
         /// connection (an oversized frame, a reset) is the result.  `rpc.listen` made the listener.
         pub fn accept_one(self: &mut Self, listener: &mut Listener) Error!void {
-            var conn = listener.accept(self.alloc, self.max_frame)?
-            let result = self.serve_conn(&mut conn)
-            conn.close()
-            result
+            let raw = listener.socket.accept()?
+            self.serve_accepted(listener.secure(self.alloc, raw, self.max_frame)?)
         }
 
         /// Serves connections one after another until accepting fails.  A connection that misbehaves is dropped;
         /// the server goes on.
         pub fn run(self: &mut Self, listener: &mut Listener) Error!void {
             loop {
-                var conn = listener.accept(self.alloc, self.max_frame)?
-                let _ = self.serve_conn(&mut conn)
-                conn.close()
+                let raw = listener.socket.accept()?
+                // A failed handshake (an unknown client certificate) drops that connection only.
+                match listener.secure(self.alloc, raw, self.max_frame) {
+                    Ok(accepted) => { let _ = self.serve_accepted(accepted) },
+                    Err(_) => {},
+                }
             }
         }
 
-        // The calls of one connection, in order.  The peer is `Anonymous`: plaintext carries no identity.
-        fn serve_conn(self: &mut Self, conn: &mut Conn) Error!void {
-            let peer = Peer(B.Def.Roles) { name: "anonymous", roles: &[], authenticated: false }
+        fn serve_accepted(self: &mut Self, accepted: Accepted) Error!void {
+            let Accepted { conn, name, how } = accepted
+            var c = conn
+            let authenticated = match how {
+                PeerHow.Anonymous => false,
+                _ => true,
+            }
+            let peer = Peer(B.Def.Roles) {
+                name: if authenticated { name.as_slice() } else { "anonymous" },
+                roles: &[],
+                authenticated: authenticated,
+                how: how,
+            }
+            let result = self.serve_conn(&peer, &mut c)
+            c.close()
+            name.deinit()
+            result
+        }
+
+        // The calls of one connection, in order, from `peer`.
+        fn serve_conn(self: &mut Self, peer: &Peer(B.Def.Roles), conn: &mut Conn) Error!void {
             var out = wire.Out.init(self.alloc)
             defer out.deinit()
             loop {
@@ -932,7 +1477,7 @@ pub fn Server(comptime B: type) type {
                     None => return Ok(),
                 }
                 out.clear()
-                self.handle(&peer, frame, &mut out)?
+                self.handle(peer, frame, &mut out)?
                 conn.write_frame(out.as_slice())?
             }
         }
@@ -1062,7 +1607,8 @@ pub fn connect_in(
     let peer = Peer(Role) {
         name: opts.identity.name,
         roles: opts.identity.roles,
-        authenticated: not opts.anonymous
+        authenticated: not opts.anonymous,
+        how: if opts.anonymous { PeerHow.Anonymous } else { PeerHow.Local },
     }
     Ok(Client(B) {
         server: server,
@@ -1144,7 +1690,8 @@ pub fn NetClient(comptime Svc: type) type {
             let id = self.next_id
             self.next_id +%= 1
             self.reply.clear()
-            send_net(
+            const CE = CallError(B.Def.Roles, Failure(ResultOf(B, idx)))
+            match send_net(
                 self.alloc,
                 &mut self.conn,
                 self.max_frame,
@@ -1153,7 +1700,12 @@ pub fn NetClient(comptime Svc: type) type {
                 ParamsOf(B, idx),
                 &args,
                 &mut self.reply,
-            )?
+            ) {
+                Ok(_) => {},
+                // The server refused this client's certificate: its alert arrives with the first reply.
+                Err(Error.Unauthenticated) => return Err(CE.Unauthenticated),
+                Err(e) => return Err(CE.Transport(e)),
+            }
             let reply = decode_reply(self.reply.as_slice(), id)?
             read_outcome(B, name, &reply)
         }
@@ -1476,7 +2028,12 @@ test "a malformed body and an unknown method are Faults, not handler calls" {
     wire.encode(PROTO, Call, &Call { id: 1, method: 1, body: "\x01" }, &mut raw)?
     var out = wire.Out.init(heap.page())
     defer out.deinit()
-    let peer = Peer(TestRole) { name: "a", roles: &[TestRole.Writer], authenticated: true }
+    let peer = Peer(TestRole) {
+        name: "a",
+        roles: &[TestRole.Writer],
+        authenticated: true,
+        how: PeerHow.Local
+    }
     server.handle(&peer, raw.as_slice(), &mut out)?
     let reply = wire.decode(PROTO, Reply, out.as_slice())?
     testing.expect(reply.status == Status.Fault)?
@@ -1515,7 +2072,7 @@ test "only loopback, unix sockets and in-process are local" {
     testing.expect(not Endpoint.parse("10.1.2.3:1")?.is_local_only())?
 }
 
-test "a network address needs a security, and plaintext stays on loopback (invariant 1)" {
+test "a network address is sealed by default (dev-CA mTLS on loopback, NeedPeers beyond), and plaintext stays on loopback (invariant 1)" {
     let plain: ?Security = Some(insecure_plaintext())
     let none: ?Security = None
     let lo = Endpoint.parse("127.0.0.1:7000")?
@@ -1524,9 +2081,19 @@ test "a network address needs a security, and plaintext stays on loopback (invar
     check_security(&lo, &plain)?
     check_security(&sock, &plain)?
     check_security(&Endpoint.Local, &none)?
-    testing.expect(check_security(&lo, &none) is Err(Error.NeedSecurity))?
-    testing.expect(check_security(&sock, &none) is Err(Error.NeedSecurity))?
+    check_security(&lo, &none)?
+    check_security(&sock, &none)?
+    testing.expect(effective_security(&none).seals)?
+    testing.expect(check_security(&wide, &none) is Err(Error.NeedPeers))?
+    let pki: ?Security = Some(mtls(Mtls {
+        cert_file: Some("c"),
+        key_file: Some("k"),
+        roots_file: Some("r")
+    }))
+    check_security(&wide, &pki)?
     testing.expect(check_security(&wide, &plain) is Err(Error.PlaintextNotLoopback))?
+    let unsealed: ?Security = Some(Security { name: "test-open", seals: false, local_only: false })
+    testing.expect(check_security(&lo, &unsealed) is Err(Error.NeedSecurity))?
     let sealing: ?Security = Some(Security { name: "test-seal", seals: true, local_only: false })
     check_security(&wide, &sealing)?
 }
@@ -1537,10 +2104,31 @@ test "serve refuses an unsafe listen option before any socket" {
     testing.expect(
         serve_in(heap.page(), TestKv.bind(&mut store), open) is Err(Error.PlaintextNotLoopback),
     )?
-    let bare = ServerOptions { listen: "127.0.0.1:7000" }
-    testing.expect(serve_in(heap.page(), TestKv.bind(&mut store), bare) is Err(Error.NeedSecurity))?
+    let wide = ServerOptions { listen: "0.0.0.0:7000" }
+    testing.expect(serve_in(heap.page(), TestKv.bind(&mut store), wide) is Err(Error.NeedPeers))?
     let junk = ServerOptions { listen: "kv.lan" }
     testing.expect(serve_in(heap.page(), TestKv.bind(&mut store), junk) is Err(Error.BadAddress))?
+}
+
+test "TLS failures about a certificate read as Unauthenticated" {
+    let alert = TlsError.Handshake(tls.error.HandshakeFailure {
+        kind: HandshakeKind.PeerAlert(48),
+        host: tls.error.Host.of("localhost"),
+    })
+    testing.expect(is_cert_refusal(&alert))?
+    testing.expect(tls_error(&alert) is Error.Unauthenticated)?
+    let version = TlsError.Handshake(tls.error.HandshakeFailure {
+        kind: HandshakeKind.VersionMismatch,
+        host: tls.error.Host.of("localhost"),
+    })
+    testing.expect(tls_error(&version) is Error.Handshake)?
+    testing.expect(tls_error(&TlsError.Io(io.IoError.Os(PRE_AUTH_EXCEEDED))) is Error.TooLarge)?
+}
+
+test "the host a client checks: the address without its port" {
+    testing.expect(host_of(&Endpoint.parse("127.0.0.1:7000")?, "127.0.0.1:7000") == "127.0.0.1")?
+    testing.expect(host_of(&Endpoint.parse("[::1]:7000")?, "[::1]:7000") == "::1")?
+    testing.expect(host_of(&Endpoint.parse("unix:/x")?, "unix:/x") == "localhost")?
 }
 
 test "the pre-auth frame bound applies only while a handshake runs" {

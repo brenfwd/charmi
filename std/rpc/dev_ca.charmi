@@ -1,0 +1,626 @@
+// std.rpc.dev_ca: the per-user development CA behind std.rpc's hobby rung (D-3397 section 1.4).
+//
+//     let ca = dev_ca.DevCa.open(&env)?             // created once, then reused
+//     defer ca.deinit()
+//     let server = ca.server_identity(alloc, now)?  // 24 h leaf: localhost, 127.0.0.1, ::1
+//     let client = ca.client_identity(alloc, now)?  // 24 h leaf: spiffe://dev.local/user/<uid>
+//     let roots = ca.roots()?                       // trusts exactly this CA
+//
+// The CA is a P-256 key and a self-signed certificate at `$XDG_CONFIG_HOME/charmi/rpc/dev-ca.{key,pem}` (else
+// `$HOME/.config/charmi/rpc/`).  The directory is made 0700 and the key 0600; each file is written to a fresh
+// `O_CREAT|O_EXCL` temporary, fsync'ed and published with `link(2)`, which never replaces a file, so two processes
+// creating the CA at once agree on one key.  A directory or key that others can read is `IdentityKeyInsecure`:
+// only the user who owns the CA's key can issue certificates it accepts (D-3384's same-key rule, for certs).
+// `open` refuses a release build (`DevCaInRelease`) unless `allow_in_release` says otherwise: the dev CA is for
+// development, and a release server names its own identity and roots.
+
+import std.build
+import std.collections.List
+import std.crypto.ec_core
+import std.crypto.error.CryptoError
+import std.crypto.keys.PrivateKey
+import std.crypto.keys.PublicKey
+import std.crypto.tls.config.Identity
+import std.crypto.x509
+import std.crypto.x509.Cert
+import std.crypto.x509.CertRole
+import std.crypto.x509.CertSpec
+import std.crypto.x509.Chain
+import std.crypto.x509.Roots
+import std.env.Env
+import std.fs.File
+import std.fs.Fs
+import std.fs.OpenOptions
+import std.io
+import std.io.ErrorKind
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.os
+import std.str.Format
+import std.testing
+
+const Allocator = mem.Allocator
+
+/// The trust domain of every dev certificate's SPIFFE id.
+pub const TRUST_DOMAIN: []u8 = "dev.local"
+/// How long an issued leaf lives; reissue before `not_after` (`DevCa.needs_reissue`).
+pub const LEAF_LIFETIME_SECS: i64 = 86400
+/// How long the CA certificate lives.  An expired one is re-signed with the same key.
+pub const CA_LIFETIME_SECS: i64 = 10 * 365 * 86400
+/// How far back a leaf's `not_before` starts, for clocks that disagree a little.
+const CLOCK_SKEW_SECS: i64 = 300
+/// A leaf is reissued once less than this much of its lifetime is left.
+const REISSUE_MARGIN_SECS: i64 = LEAF_LIFETIME_SECS / 2
+
+const KEY_FILE = "dev-ca.key"
+const CERT_FILE = "dev-ca.pem"
+// Owner-only modes: rwx------ for the directory, rw------- for the key, rw-r--r-- for the certificate.
+const PRIVATE_DIR_MODE: u32 = 448
+const PRIVATE_FILE_MODE: u32 = 384
+const PUBLIC_FILE_MODE: u32 = 420
+// Any permission bit for the group or others.
+const GROUP_OTHER_BITS: u32 = 63
+// The random suffix of a temporary file name, in bytes (printed as hex).
+const TEMP_SUFFIX_BYTES: usize = 8
+
+/// Why the dev CA could not be opened, created or used.
+pub const DevCaError = @satisfies(Format) enum {
+    /// Neither `XDG_CONFIG_HOME` nor `HOME` is set, so there is nowhere to keep the CA.
+    NoIdentityHome,
+    /// The CA's directory or key can be read by other users.
+    IdentityKeyInsecure,
+    /// The dev CA in a release build, without `DevCaOptions.allow_in_release`.
+    DevCaInRelease,
+    @from(IoError) Io(IoError),
+    @from(CryptoError) Crypto(CryptoError),
+    @from(AllocError) OutOfMemory,
+
+    /// `Format`: what happened and what to do.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        match *self {
+            DevCaError.NoIdentityHome => w.write_all(
+                "no place for the std.rpc dev CA: neither XDG_CONFIG_HOME nor HOME is set (help: set one, or pass `identity:` and `peers:` to rpc.serve)",
+            ),
+            DevCaError.IdentityKeyInsecure => w.write_all(
+                "the std.rpc dev CA's directory or key is readable by other users (help: `chmod 700 ~/.config/charmi/rpc && chmod 600 ~/.config/charmi/rpc/dev-ca.key`)",
+            ),
+            DevCaError.DevCaInRelease => w.write_all(
+                "the std.rpc dev CA is for development and is refused in a release build (help: pass `identity:` and `security: rpc.mtls(.{ roots: .. })`, or `DevCaOptions { allow_in_release: true }` to accept it)",
+            ),
+            DevCaError.Io(_) => w.write_all(
+                "the std.rpc dev CA: reading or writing its files failed (the value holds the I/O error)",
+            ),
+            DevCaError.Crypto(_) => w.write_all(
+                "the std.rpc dev CA: aws-lc failed (the value holds the crypto error)",
+            ),
+            DevCaError.OutOfMemory => w.write_all("the std.rpc dev CA: out of memory"),
+        }
+    }
+}
+
+/// How `DevCa.open` finds and accepts the CA.
+pub const DevCaOptions = struct {
+    /// Accept the dev CA in a release build.  A release server should name its own identity and roots instead.
+    pub allow_in_release: bool = false,
+}
+
+/// The per-user development CA: its certificate and key, and the user its leaves name.
+pub const DevCa = linear struct {
+    cert: Cert,
+    key: PrivateKey,
+    uid: u32,
+
+    /// Opens this user's dev CA, creating it on first use.  Refused in a release build unless `opts` allows it.
+    pub fn open(env: &Env, opts: DevCaOptions = DevCaOptions {}) DevCaError!DevCa {
+        check_profile(build.profile(), opts)?
+        let alloc = env.allocator()
+        var dir = config_dir(alloc, env.vars().get("XDG_CONFIG_HOME"), env.vars().get("HOME"))?
+        defer dir.deinit()
+        let now = now_secs(env)
+        DevCa.open_in(env.fs(), alloc, dir.as_slice(), now)
+    }
+
+    /// Opens (or creates) the dev CA kept in the directory `dir`, made 0700 if missing (its parent must exist,
+    /// or be creatable one level up).  `now` is POSIX seconds.  For tools and tests; servers use `open`.
+    pub fn open_in(fs: &Fs, alloc: Allocator, dir: []u8, now: i64) DevCaError!DevCa {
+        ensure_private_dir(fs, dir)?
+        var key_path = join(alloc, dir, KEY_FILE)?
+        defer key_path.deinit()
+        var cert_path = join(alloc, dir, CERT_FILE)?
+        defer cert_path.deinit()
+        let key = load_or_create_key(fs, alloc, dir, key_path.as_slice())?
+        match load_or_create_cert(fs, alloc, dir, cert_path.as_slice(), &key, now) {
+            Ok(cert) => Ok(DevCa { cert: cert, key: key, uid: os.current_uid() }),
+            Err(e) => {
+                key.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// The CA certificate (a new handle).
+    pub fn cert(self: &Self) Cert { self.cert.clone() }
+
+    /// Roots that trust exactly this CA.
+    pub fn roots(self: &Self) CryptoError!Roots {
+        var r = Roots.empty()?
+        match r.add(&self.cert) {
+            Ok(_) => Ok(r),
+            Err(e) => {
+                r.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// This user's SPIFFE id, `spiffe://dev.local/user/<uid>`, appended to `out`.
+    pub fn spiffe_id(self: &Self, out: &mut List(u8)) AllocError!void {
+        out.extend_from_slice("spiffe://")?
+        out.extend_from_slice(TRUST_DOMAIN)?
+        out.extend_from_slice("/user/")?
+        push_decimal(out, self.uid)
+    }
+
+    /// A fresh server leaf (key and certificate) for loopback: `localhost`, `127.0.0.1`, `::1`, valid from
+    /// a little before `now` for `LEAF_LIFETIME_SECS`.
+    pub fn server_identity(@noescape self: &Self, alloc: Allocator, now: i64) DevCaError!Identity {
+        var spec = leaf_spec("localhost", CertRole.TlsServer, now)
+        spec.dns = &["localhost"]
+        spec.ips = &["127.0.0.1", "::1"]
+        self.issue_identity(alloc, &spec)
+    }
+
+    /// A fresh client leaf naming this user by SPIFFE id, valid from a little before `now` for
+    /// `LEAF_LIFETIME_SECS`.
+    pub fn client_identity(@noescape self: &Self, alloc: Allocator, now: i64) DevCaError!Identity {
+        self.client_identity_valid(alloc, now -% CLOCK_SKEW_SECS, now +% LEAF_LIFETIME_SECS)
+    }
+
+    /// A client leaf with an explicit validity window (POSIX seconds): an expired one, for tests.
+    pub fn client_identity_valid(
+        @noescape self: &Self,
+        alloc: Allocator,
+        not_before: i64,
+        not_after: i64,
+    ) DevCaError!Identity {
+        var id = List(u8).init(alloc)
+        defer id.deinit()
+        self.spiffe_id(&mut id)?
+        let uris: [1][]u8 = [id.as_slice()]
+        var spec = CertSpec {
+            common_name: "charmi dev client",
+            role: CertRole.TlsClient,
+            not_before: not_before,
+            not_after: not_after,
+        }
+        spec.uris = &uris
+        self.issue_identity(alloc, &spec)
+    }
+
+    /// Whether a leaf issued for `not_after` should be replaced at `now` (half its lifetime left, or less).
+    pub fn needs_reissue(not_after: i64, now: i64) bool { now >= not_after -% REISSUE_MARGIN_SECS }
+
+    /// Writes the CA certificate (never the key) to `path`, which must not exist: the small-team bridge to a
+    /// second machine of the same user, whose server or client then trusts it.
+    pub fn export(self: &Self, fs: &Fs, alloc: Allocator, path: []u8) DevCaError!void {
+        var text = List(u8).init(alloc)
+        defer text.deinit()
+        self.cert.to_pem(&mut text)?
+        var f = File.open_with(fs, path, new_file_options(PUBLIC_FILE_MODE))?
+        let written = f.write_all(text.as_slice())
+        let closed = f.close()
+        written?
+        closed?
+        Ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let DevCa { cert, key, uid } = self
+        cert.deinit()
+        key.deinit()
+    }
+
+    fn issue_identity(
+        @noescape self: &Self,
+        alloc: Allocator,
+        @noescape spec: &CertSpec,
+    ) DevCaError!Identity {
+        let leaf_key = new_p256_key()?
+        let public = match leaf_key.public() {
+            Ok(p) => p,
+            Err(e) => {
+                leaf_key.deinit()
+                return Err(DevCaError.Crypto(e))
+            },
+        }
+        let issued = self.cert.issue(alloc, spec, &public, &self.key)
+        public.deinit()
+        let leaf = match issued {
+            Ok(c) => c,
+            Err(e) => {
+                leaf_key.deinit()
+                return Err(DevCaError.Crypto(e))
+            },
+        }
+        match Chain.of(alloc, leaf) {
+            Ok(chain) => Ok(Identity.new(chain, leaf_key)),
+            Err(e) => {
+                leaf_key.deinit()
+                Err(DevCaError.Crypto(e))
+            },
+        }
+    }
+}
+
+// A fresh P-256 key from aws-lc's DRBG.
+fn new_p256_key() CryptoError!PrivateKey {
+    Ok(PrivateKey.wrap(ec_core.generate(ec_core.nid(ec_core.Curve.P256))?))
+}
+
+fn leaf_spec(cn: []u8, role: CertRole, now: i64) CertSpec {
+    CertSpec {
+        common_name: cn,
+        role: role,
+        not_before: now -% CLOCK_SKEW_SECS,
+        not_after: now +% LEAF_LIFETIME_SECS
+    }
+}
+
+/// `Ok` unless the dev CA would be used in a release build that did not opt in.
+pub fn check_profile(profile: build.Profile, opts: DevCaOptions) DevCaError!void {
+    if profile != build.Profile.Debug and not opts.allow_in_release {
+        return Err(DevCaError.DevCaInRelease)
+    }
+    Ok()
+}
+
+/// Where the CA lives: `$XDG_CONFIG_HOME/charmi/rpc`, else `$HOME/.config/charmi/rpc`.  An empty variable
+/// counts as unset (the XDG rule).
+pub fn config_dir(alloc: Allocator, xdg_config_home: ?[]u8, home: ?[]u8) DevCaError!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    if xdg_config_home is Some(x) and x.len > 0 {
+        out.extend_from_slice(x)?
+    } else if home is Some(h) and h.len > 0 {
+        out.extend_from_slice(h)?
+        out.extend_from_slice("/.config")?
+    } else {
+        return Err(DevCaError.NoIdentityHome)
+    }
+    out.extend_from_slice("/charmi/rpc")?
+    Ok(out)
+}
+
+/// Now, in POSIX seconds, on the wall clock (0 before 1970).
+pub fn now_secs(env: &Env) i64 {
+    let d = env.clock().wall().since_epoch() ?? return 0
+    i64.try_from(d.as_secs()) ?? 0
+}
+
+fn join(alloc: Allocator, dir: []u8, name: []u8) AllocError!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    out.extend_from_slice(dir)?
+    out.extend_from_slice("/")?
+    out.extend_from_slice(name)?
+    Ok(out)
+}
+
+fn push_decimal(out: &mut List(u8), v: u32) AllocError!void {
+    // Least significant digit first, then pushed in reverse; u32 has at most 10 digits.
+    var digits: [10]u8 = [0u8] ** 10
+    var n: usize = 0
+    var rest = v
+    while n < 10 {
+        digits[n] = b'0' +% (rest % 10).truncate(u8)
+        n = n + 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    while n > 0 {
+        n = n - 1
+        out.push(*(digits.get(n) ?? return Ok()))?
+    }
+    Ok()
+}
+
+fn new_file_options(mode: u32) OpenOptions {
+    var o = OpenOptions.new()
+    o.write = true
+    o.create_new = true
+    o.mode = mode
+    o
+}
+
+fn is_kind(e: IoError, k: ErrorKind) bool { e.kind() == k }
+
+// Makes `dir` (and its parent, one level) owner-only when missing; refuses one others can read.
+fn ensure_private_dir(fs: &Fs, dir: []u8) DevCaError!void {
+    match fs.stat(dir) {
+        Ok(m) => return check_private(m.mode()),
+        Err(e) => if not is_kind(e, ErrorKind.NotFound) { return Err(DevCaError.Io(e)) },
+    }
+    if parent_of(dir) is Some(parent) {
+        match os.mkdir_mode(parent, PRIVATE_DIR_MODE) {
+            Ok(_) => {},
+            Err(e) => if not is_kind(e, ErrorKind.AlreadyExists) and
+                not is_kind(e, ErrorKind.NotFound) {
+                return Err(DevCaError.Io(e))
+            },
+        }
+    }
+    match os.mkdir_mode(dir, PRIVATE_DIR_MODE) {
+        Ok(_) => {},
+        Err(e) => if not is_kind(e, ErrorKind.AlreadyExists) { return Err(DevCaError.Io(e)) },
+    }
+    check_private(fs.stat(dir)?.mode())
+}
+
+fn parent_of(dir: []u8) ?[]u8 {
+    var i = dir.len
+    while i > 1 {
+        i -= 1
+        if dir[i] == b'/' { return dir.slice(0, i) }
+    }
+    None
+}
+
+fn check_private(mode: u32) DevCaError!void {
+    if mode & GROUP_OTHER_BITS != 0 { return Err(DevCaError.IdentityKeyInsecure) }
+    Ok()
+}
+
+fn read_small(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!?List(u8) {
+    var f = match File.open(fs, path) {
+        Ok(f) => f,
+        Err(e) => {
+            if is_kind(e, ErrorKind.NotFound) { return Ok(None) }
+            return Err(DevCaError.Io(e))
+        },
+    }
+    var out = List(u8).init(alloc)
+    var buf: [4096]u8 = [0u8] ** 4096
+    let r = read_into(&mut f, &mut buf, &mut out)
+    let closed = f.close()
+    match r {
+        Ok(_) => {},
+        Err(e) => {
+            out.deinit()
+            return Err(e)
+        },
+    }
+    match closed {
+        Ok(_) => Ok(Some(out)),
+        Err(e) => {
+            out.deinit()
+            Err(DevCaError.Io(e))
+        },
+    }
+}
+
+/// The bytes of the file `path` (a certificate or key; `Io(NotFound)` when missing).
+pub fn read_text(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!List(u8) {
+    match read_small(fs, alloc, path)? {
+        Some(t) => Ok(t),
+        None => Err(DevCaError.Io(IoError.Os(NOT_FOUND))),
+    }
+}
+
+// ENOENT.
+const NOT_FOUND: i32 = 2
+
+fn read_into(f: &mut File, buf: &mut [4096]u8, out: &mut List(u8)) DevCaError!void {
+    loop {
+        let n = f.read(buf)?
+        if n == 0 { return Ok() }
+        out.extend_from_slice(buf.slice(0, n) ?? return Ok())?
+    }
+}
+
+// Writes `data` to a fresh temporary in `dir` (mode `mode`), fsyncs it, and publishes it as `path` with link(2).
+// `Ok(false)` when `path` already exists (another process won); the temporary is removed either way.
+fn publish_new(
+    fs: &Fs,
+    alloc: Allocator,
+    dir: []u8,
+    path: []u8,
+    data: []u8,
+    mode: u32,
+) DevCaError!bool {
+    var tmp = List(u8).init(alloc)
+    defer tmp.deinit()
+    tmp.extend_from_slice(path)?
+    tmp.extend_from_slice(".tmp-")?
+    var suffix: [TEMP_SUFFIX_BYTES]u8 = [0u8] ** TEMP_SUFFIX_BYTES
+    os.getrandom_into(&mut suffix)?
+    for b in suffix { push_hex(&mut tmp, b)? }
+    var f = File.open_with(fs, tmp.as_slice(), new_file_options(mode))?
+    let written = write_synced(&mut f, data)
+    let closed = f.close()
+    var r: DevCaError!bool = Ok(true)
+    match written {
+        Ok(_) => match closed {
+            Ok(_) => match os.link_path(tmp.as_slice(), path) {
+                Ok(_) => {},
+                Err(e) => if is_kind(e, ErrorKind.AlreadyExists) {
+                    r = Ok(false)
+                } else {
+                    r = Err(DevCaError.Io(e))
+                },
+            },
+            Err(e) => { r = Err(DevCaError.Io(e)) },
+        },
+        Err(e) => { r = Err(DevCaError.Io(e)) },
+    }
+    let _ = fs.remove_file(tmp.as_slice())
+    r
+}
+
+fn write_synced(f: &mut File, data: []u8) IoError!void {
+    f.write_all(data)?
+    f.sync()
+}
+
+fn push_hex(out: &mut List(u8), b: u8) AllocError!void {
+    let digits = "0123456789abcdef"
+    out.push(digits[(b >> 4) as usize])?
+    out.push(digits[(b & 15) as usize])
+}
+
+// The CA key: read (refusing one others can read) or generated and published.
+fn load_or_create_key(fs: &Fs, alloc: Allocator, dir: []u8, path: []u8) DevCaError!PrivateKey {
+    if read_key(fs, alloc, path)? is Some(k) { return Ok(k) }
+    let key = new_p256_key()?
+    let text = match key.to_pkcs8_pem(alloc) {
+        Ok(t) => t,
+        Err(e) => {
+            key.deinit()
+            return Err(DevCaError.Crypto(e))
+        },
+    }
+    let published = publish_new(fs, alloc, dir, path, text.expose(), PRIVATE_FILE_MODE)
+    text.deinit()
+    match published {
+        Ok(true) => Ok(key),
+        Ok(false) => {
+            // Another process created the CA first: use its key.
+            key.deinit()
+            Ok(read_key(fs, alloc, path)? ?? return Err(DevCaError.Io(IoError.Short)))
+        },
+        Err(e) => {
+            key.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn read_key(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!?PrivateKey {
+    let meta = match fs.stat(path) {
+        Ok(m) => m,
+        Err(e) => {
+            if is_kind(e, ErrorKind.NotFound) { return Ok(None) }
+            return Err(DevCaError.Io(e))
+        },
+    }
+    check_private(meta.mode())?
+    var text = read_small(fs, alloc, path)? ?? return Ok(None)
+    let key = PrivateKey.from_pem(text.as_slice())
+    wipe(&mut text)
+    text.deinit()
+    Ok(Some(key?))
+}
+
+/// Zeroes `text` (key material read from a file) before it is freed.
+pub fn wipe(text: &mut List(u8)) void {
+    for i in 0..text.len() { text.as_mut_slice()[i] = 0 }
+}
+
+// The CA certificate: read when it matches `key` and is valid at `now`, else (re-)signed with `key` and written.
+fn load_or_create_cert(
+    fs: &Fs,
+    alloc: Allocator,
+    dir: []u8,
+    path: []u8,
+    key: &PrivateKey,
+    now: i64,
+) DevCaError!Cert {
+    if read_cert(fs, alloc, path)? is Some(cert) {
+        match cert_fits(&cert, key, now) {
+            Ok(true) => return Ok(cert),
+            Ok(false) => {},
+            Err(e) => {
+                cert.deinit()
+                return Err(e)
+            },
+        }
+        cert.deinit()
+        // A CA certificate for another key, or expired: re-signed below with the key on disk.
+        let _ = fs.remove_file(path)
+    }
+    let spec = CertSpec {
+        common_name: "charmi std.rpc dev CA",
+        role: CertRole.Ca,
+        not_before: now -% CLOCK_SKEW_SECS,
+        not_after: now +% CA_LIFETIME_SECS,
+    }
+    let cert = Cert.self_signed(alloc, &spec, key)?
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    match cert.to_pem(&mut text) {
+        Ok(_) => {},
+        Err(e) => {
+            cert.deinit()
+            return Err(DevCaError.Crypto(e))
+        },
+    }
+    match publish_new(fs, alloc, dir, path, text.as_slice(), PUBLIC_FILE_MODE) {
+        Ok(_) => Ok(cert),
+        Err(e) => {
+            cert.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn read_cert(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!?Cert {
+    var text = read_small(fs, alloc, path)? ?? return Ok(None)
+    let cert = Cert.from_pem(text.as_slice())
+    text.deinit()
+    Ok(Some(cert?))
+}
+
+// The certificate is for `key` and valid at `now`.
+fn cert_fits(cert: &Cert, key: &PrivateKey, now: i64) DevCaError!bool {
+    let a = cert.public_key()?
+    let b = match key.public() {
+        Ok(p) => p,
+        Err(e) => {
+            a.deinit()
+            return Err(DevCaError.Crypto(e))
+        },
+    }
+    let same = a.eq(&b)
+    a.deinit()
+    b.deinit()
+    Ok(same and cert.not_before()? <= now and now < cert.not_after()?)
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "the config directory: XDG_CONFIG_HOME, else HOME/.config, else NoIdentityHome" (
+    alloc: Allocator,
+) {
+    var a = config_dir(alloc, Some("/x/cfg"), Some("/home/u"))?
+    defer a.deinit()
+    testing.expect(a.as_slice() == "/x/cfg/charmi/rpc")?
+    var b = config_dir(alloc, Some(""), Some("/home/u"))?
+    defer b.deinit()
+    testing.expect(b.as_slice() == "/home/u/.config/charmi/rpc")?
+    testing.expect(is_no_home(config_dir(alloc, None, None)))?
+}
+
+fn is_no_home(r: DevCaError!List(u8)) bool {
+    match r {
+        Ok(l) => {
+            l.deinit()
+            false
+        },
+        Err(DevCaError.NoIdentityHome) => true,
+        Err(_) => false,
+    }
+}
+
+test "a release build refuses the dev CA unless it opts in" {
+    testing.expect(check_profile(build.Profile.Debug, DevCaOptions {}).is_ok())?
+    testing.expect(not check_profile(build.Profile.Release, DevCaOptions {}).is_ok())?
+    testing.expect(not check_profile(build.Profile.Size, DevCaOptions {}).is_ok())?
+    testing.expect(
+        check_profile(build.Profile.Release, DevCaOptions { allow_in_release: true }).is_ok(),
+    )?
+}
+
+test "leaves are reissued once half their lifetime is gone" {
+    testing.expect(not DevCa.needs_reissue(1000 + LEAF_LIFETIME_SECS, 1000))?
+    testing.expect(DevCa.needs_reissue(1000 + LEAF_LIFETIME_SECS, 1000 + REISSUE_MARGIN_SECS))?
+}
