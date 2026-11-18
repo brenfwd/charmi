@@ -57,6 +57,9 @@ def upload(root: str, head_sha: str, short_sha: str) -> bool:
     if subprocess.run(["gh", "release", "view", tag], cwd=root, capture_output=True).returncode == 0:
         cmd = ["gh", "release", "upload", tag, gz, "--clobber"]
     else:
+        # The release targets the seed commit, so GitHub must have it: push it to the release's branch first.
+        if _run(["git", "push", "-q", "origin", f"{head_sha}:refs/heads/{tag}"], cwd=root).returncode != 0:
+            return False
         cmd = ["gh", "release", "create", tag, gz, "--target", head_sha, "--title", f"wasm seed {short_sha}",
                "--notes", f"charmc for wasm32-wasi built from {head_sha} (bootstrap/charmc.wasm.txt; docs/bootstrap.md)."]
     try:
