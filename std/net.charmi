@@ -1046,17 +1046,7 @@ pub const TcpStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source) 
 
     /// Shuts down reading, writing or both (the peer reads the end of the
     /// stream after `Write`).
-    pub fn shutdown(self: &mut Self, how: Shutdown) IoError!void {
-        let h = match how {
-            Shutdown.Read => sys.SHUT_RD,
-            Shutdown.Write => sys.SHUT_WR,
-            Shutdown.Both => sys.SHUT_RDWR,
-        }
-        // SAFETY: `shutdown` takes no pointers.
-        let r = unsafe { sys.shutdown(self.fd, h) }
-        if r < 0 { return Err(os.last_err()) }
-        Ok()
-    }
+    pub fn shutdown(self: &mut Self, how: Shutdown) IoError!void { shutdown_fd(self.fd, how) }
 
     /// Turns Nagle's algorithm off (`TCP_NODELAY`) or on.
     pub fn set_nodelay(self: &mut Self, on: bool) IoError!void {
@@ -1107,6 +1097,158 @@ pub const TcpStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source) 
     /// Closes the stream (spec 9.5's `s.close()`).
     pub fn close(self: Self) void {
         let TcpStream { fd } = self
+        close_raw(fd)
+    }
+}
+
+// -- Unix domain stream sockets ---------------------------------------------------
+
+/// The longest socket path std accepts (`sun_path` is 104 bytes on macOS, 108 on Linux, with the NUL).
+pub const UNIX_PATH_MAX: usize = 103
+
+// `struct sockaddr_un`: the head (family, and on macOS the length) and the path.
+const SockaddrUn = @repr(c) struct {
+    head: u16,
+    path: [108]u8,
+}
+
+fn empty_unix() SockaddrUn { SockaddrUn { head: 0, path: [0u8] ** 108 } }
+
+// The address of `path` as a C socket address, and its length.
+fn unix_addr(path: []u8) IoError!(SockaddrUn, u32) {
+    if path.len == 0 or path.len > UNIX_PATH_MAX { return Err(IoError.Os(sys.EINVAL)) }
+    var st = empty_unix()
+    var i: usize = 0
+    while i < path.len {
+        st.path[i] = path[i]
+        i += 1
+    }
+    let len = (2 + path.len + 1).truncate(u32)
+    st.head = sys.sockaddr_head(sys.AF_UNIX, len)
+    Ok((st, len))
+}
+
+fn shutdown_fd(fd: i32, how: Shutdown) IoError!void {
+    let h = match how {
+        Shutdown.Read => sys.SHUT_RD,
+        Shutdown.Write => sys.SHUT_WR,
+        Shutdown.Both => sys.SHUT_RDWR,
+    }
+    // SAFETY: `shutdown` takes no pointers.
+    let r = unsafe { sys.shutdown(fd, h) }
+    if r < 0 { return Err(os.last_err()) }
+    Ok()
+}
+
+/// A listening Unix domain socket: a linear handle that owns its descriptor and unlinks its path on `close`.
+pub const UnixListener = @sync(true) linear struct {  // `&self` methods are thread-safe syscalls on `fd`
+    fd: i32,
+    // The bound path, NUL-terminated.
+    path: [108]u8,
+
+    /// Listens on the socket file `path` (at most `UNIX_PATH_MAX` bytes).  An existing file is
+    /// `Err(AddrInUse)`: remove a stale socket first.
+    pub fn bind(net: &Net, path: []u8) IoError!UnixListener {
+        let (st, len) = unix_addr(path)?
+        let fd = open_socket(sys.AF_UNIX, sys.SOCK_STREAM, false)?
+        // SAFETY: `st` holds `len` bytes of a socket address.
+        let r = unsafe { sys.bind(fd, @bit_cast(*u8, &st as *SockaddrUn), len) }
+        if r < 0 {
+            let e = os.last_err()
+            close_raw(fd)
+            return Err(e)
+        }
+        // SAFETY: `listen` takes no pointers.
+        let l = unsafe { sys.listen(fd, 128) }
+        if l < 0 {
+            let e = os.last_err()
+            close_raw(fd)
+            return Err(e)
+        }
+        Ok(UnixListener { fd: fd, path: st.path })
+    }
+
+    /// Waits for and accepts a connection (blocking mode).
+    pub fn accept(self: &mut Self) IoError!UnixStream {
+        loop {
+            var st = empty_unix()
+            var len: u32 = 110
+            // SAFETY: `st` is a writable 110-byte buffer and `len` its size.
+            let fd = unsafe {
+                sys.accept_fd(
+                    self.fd,
+                    @bit_cast(*mut u8, &mut st as *mut SockaddrUn),
+                    &mut len as *mut u32,
+                )
+            }
+            if fd < 0 {
+                let e = sys.errno()
+                if e == sys.EINTR { continue }
+                return Err(os.err(e))
+            }
+            return Ok(UnixStream { fd: fd })
+        }
+    }
+
+    /// The descriptor (it stays owned by the handle).
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+
+    /// Closes the listener and removes its socket file.
+    pub fn close(self: Self) void {
+        let UnixListener { fd, path } = self
+        close_raw(fd)
+        // SAFETY: `path` is NUL-terminated (at most 103 bytes in 108).
+        let _ = unsafe { sys.unlink(@bit_cast(*u8, &path as *[108]u8)) }
+    }
+}
+
+/// A connected Unix domain socket: a linear handle that owns its descriptor and satisfies `io.Reader`,
+/// `io.Writer` and `io.Stream`.
+pub const UnixStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source) @sync(
+    true,
+) linear struct {  // `&self` methods are thread-safe syscalls on `fd`
+    fd: i32,
+
+    /// Connects to the socket file `path`, waiting until the connection is made.
+    pub fn connect(net: &Net, path: []u8) IoError!UnixStream {
+        let (st, len) = unix_addr(path)?
+        let fd = open_socket(sys.AF_UNIX, sys.SOCK_STREAM, false)?
+        // SAFETY: `st` holds `len` bytes of a socket address.
+        let r = unsafe { sys.connect(fd, @bit_cast(*u8, &st as *SockaddrUn), len) }
+        if r < 0 {
+            let e = os.last_err()
+            close_raw(fd)
+            return Err(e)
+        }
+        Ok(UnixStream { fd: fd })
+    }
+
+    /// Reads at most `buf.len` bytes; `Ok(0)` is the end of the stream.
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize { recv_fd(self.fd, buf) }
+
+    /// Writes at least one byte of a non-empty `buf`.
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize { send_fd(self.fd, buf) }
+
+    /// Writes all of `buf` (blocking mode).
+    pub fn write_all(self: &mut Self, buf: []u8) IoError!void { write_all_fd(self.fd, buf) }
+
+    /// Nothing to do: a stream is unbuffered.
+    pub fn flush(self: &mut Self) IoError!void { Ok() }
+
+    /// Shuts down reading, writing or both.
+    pub fn shutdown(self: &mut Self, how: Shutdown) IoError!void { shutdown_fd(self.fd, how) }
+
+    /// Non-blocking mode on or off.
+    pub fn set_nonblocking(self: &mut Self, on: bool) IoError!void {
+        set_nonblocking_fd(self.fd, on)
+    }
+
+    /// The descriptor (it stays owned by the handle).
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+
+    /// Closes the stream.
+    pub fn close(self: Self) void {
+        let UnixStream { fd } = self
         close_raw(fd)
     }
 }
@@ -1565,4 +1707,37 @@ test "long and odd inputs do not parse" {
     let colons: [1000]u8 = [b':'] ** 1000
     testing.expect(Ipv6Addr.parse(&colons).is_none())?
     testing.expect(SocketAddr.parse("[").is_none() and SocketAddr.parse("").is_none())?
+}
+
+test "loopback Unix stream" {
+    let n = netcap.make_net()
+    errdefer netcap.retire_net(n)
+    var l = UnixListener.bind(&n, "/tmp/charmi-net-unix-test.sock")?
+    errdefer l.close()
+    var c = UnixStream.connect(&n, "/tmp/charmi-net-unix-test.sock")?
+    errdefer c.close()
+    var s = l.accept()?
+    errdefer s.close()
+    c.write_all("ping")?
+    var buf: [8]u8 = [0u8] ** 8
+    let k = s.read(&mut buf)?
+    s.close()
+    c.close()
+    l.close()
+    netcap.retire_net(n)
+    testing.expect(k == 4 and buf[0] == b'p')?
+}
+
+test "a Unix socket path must fit sun_path" {
+    let n = netcap.make_net()
+    let long = "/tmp/0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let bad = match UnixListener.bind(&n, long) {
+        Ok(l) => {
+            l.close()
+            false
+        },
+        Err(e) => e.kind().is(ErrorKind.InvalidInput),
+    }
+    netcap.retire_net(n)
+    testing.expect(bad)?
 }
