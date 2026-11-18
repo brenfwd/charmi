@@ -2006,7 +2006,8 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   }
   ```
   `tool serve --help` prints `Serve`'s help; an error prints the usage line of the command it is in.  Global
-  options go before the command word (`tool -v serve`); after it they are an error that says so.
+  options go before the command word (`tool -v serve`); after it they are an error that says so.  A command is
+  required: `?Command` is C011 at the field (add an `Idle` variant for "no command"; backlog 40).
 * **Library option groups, without globals.**  A library exports a struct of its options (`pub const LogFlags =
   struct { .. }`); a program composes it with `@cli.arg(flatten = true, prefix = "log") pub log: log.LogFlags` and passes
   `cfg.log` to the library.  Its options are `--log-level`, .. (without `prefix`, `--level`), listed under the group's
