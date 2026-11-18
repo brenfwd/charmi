@@ -64,7 +64,7 @@ class PinTests(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.join(tmp, "cache", "x-" + "0" * 12)), [])
 
     def test_every_manifest_entry_is_well_formed(self):
-        for name, d in deps.manifest().items():
+        for name, d in deps.primary(deps.manifest()).items():
             # A `fetch = "git"` table (the [llvm] pin) names a repo and commit instead of an archive url.
             url = d["repo"] if d.get("fetch") == "git" else d["url"]
             self.assertTrue(url.startswith("https://"), name)

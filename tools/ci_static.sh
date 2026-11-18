@@ -2,7 +2,7 @@
 # ci.sh's `static` stage (phase 7d, decisions D-453; phase 7e, D-459): static
 # executables against LLVM-libc, and std.crypto against aws-lc built from source
 # for it.  The LLVM-libc build (tools/llvm_libc_build.py with the
-# patch series tools/llvm-libc-patches, D-456; about 100 s and 5.9 GB
+# patch series third_party/patches/llvm-libc, D-456; about 100 s and 5.9 GB
 # peak for both architectures) and the aws-lc build (tools/awslc_build.py,
 # libcrypto.a for both architectures; needs cmake and ninja) fill the cache; both are NOT part of the default run.  With
 # the caches this stage runs tests/unit/test_static.py's RealLibcTests (hello,

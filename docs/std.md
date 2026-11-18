@@ -2138,7 +2138,7 @@ code paths.  std calls the C and POSIX interfaces first -- POSIX `stat` / `fstat
 makes a descriptor close-on-exec atomically (`pipe2`, `accept4`, `SOCK_CLOEXEC`) or is
 the event loop's backend (epoll, `eventfd`); it makes no raw system call (decisions
 D-458).  The LLVM-libc that `tools/llvm_libc_build.py` builds is a pinned commit of LLVM's
-main branch (decisions D-500) with the patch series `tools/llvm-libc-patches/` (D-456, D-458;
+main branch (decisions D-500) with the patch series `third_party/patches/llvm-libc/` (D-456, D-458;
 its README gives each patch's standard and upstream readiness), which adds what main still
 lacks: `stat` on x86-64 (a configuration fix), `clock_nanosleep`, `posix_spawnp` with
 `posix_spawnattr_*` and POSIX.1-2024's `posix_spawn_file_actions_addchdir` (a failed

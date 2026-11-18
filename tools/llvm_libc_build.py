@@ -23,9 +23,9 @@ tree (D-455):
         -DLLVM_ENABLE_RUNTIMES=compiler-rt ...  (the builtins, against the libc's headers)
 
 with no host C library header in either, from the pristine tree with the patch
-series tools/llvm-libc-patches/*.patch applied (``git apply``, in name order, a
-copy at ``<cache>/src/x-patched-<hash>/``; the patches are in the recipe hash;
-D-456), and installs the result into the cache entry ``<cache>/<llvm-label>-<arch>-<recipe-hash>/``
+series of third_party/deps.toml ``[llvm-libc]`` ``patches`` (third_party/patches/llvm-libc/*.patch) applied
+(tools/dep_patches.py: ``git apply``, in name order, a copy at ``<cache>/src/x-patched-<hash>/``; the patches
+are in the recipe hash; D-456), and installs the result into the cache entry ``<cache>/<llvm-label>-<arch>-<recipe-hash>/``
 (the label is ``<LLVM version>-<commit prefix>``, e.g. ``24.0.0git-c42928e0fdd9``)::
 
     lib/libc.a  lib/libm.a  lib/crt1.o crti.o crtn.o
@@ -39,7 +39,8 @@ scope.  Build time, peak memory and the coverage of each architecture are
 recorded in docs/decisions.md (D-455: about 100 s for both at -j16, 5.9 GB; D-456 with the patches: 204 s +
 97 s at -j6 on a busy host, plus 150 s to extract and patch once); ``tools/llvm_libc_probe.py --archive ENTRY``
 prints the coverage.  ``--source DIR`` builds a developer's patched tree incrementally into
-``<cache>/<label>-<arch>-dev`` (tools/llvm-libc-patches/README.md).  ``tools/llvm_libc_bump.py``
+``<cache>/<label>-<arch>-dev`` (third_party/patches/llvm-libc/README.md; ``./x deps patch llvm-libc`` opens the
+patched tree).  It is the hook of the ``[llvm-libc]`` entry: ``./x deps build llvm-libc --arch A`` runs it.  ``tools/llvm_libc_bump.py``
 moves the pinned commit (D-500).
 """
 
@@ -48,7 +49,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +59,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
+import dep_patches  # noqa: E402  (the entries' `patches`)
 import cbuild as ob  # noqa: E402  (the archives' size flags)
 import deps  # noqa: E402  (third_party/deps.toml)
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
@@ -81,9 +82,9 @@ SRC_DIRS = ("libc", "compiler-rt", "runtimes", "cmake", "third-party", "llvm/cma
             "llvm/lib/Testing")
 SRC_FILES = ("llvm/CMakeLists.txt", "LICENSE.TXT")
 
-# The patches that fill LLVM-libc's gaps (D-456; tools/llvm-libc-patches/
-# README.md), applied in name order to the fetched tree.
-PATCH_DIR = os.path.join(HERE, "llvm-libc-patches")
+# The deps.toml entry this script builds; its `patches` fill LLVM-libc's gaps (D-456;
+# third_party/patches/llvm-libc/README.md), applied in name order to the fetched tree.
+ENTRY = "llvm-libc"
 
 TRIPLE = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
 
@@ -182,24 +183,42 @@ def kernel_headers(arch: str, dest: str) -> None:
     shutil.copytree(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"), dirs_exist_ok=True)
 
 
+def entry_patches(entry: str) -> list[str]:
+    """The ``patches`` of deps.toml entry ``entry`` (``llvm-libc``, ``libcxx``, ``llvm-static``), in order."""
+    return dep_patches.files(deps.manifest()[entry])
+
+
 def patch_files() -> list[str]:
-    """The patch series (``tools/llvm-libc-patches/NNNN-*.patch``), in the
-    order they are applied (D-456)."""
-    try:
-        names = sorted(n for n in os.listdir(PATCH_DIR) if n.endswith(".patch"))
-    except OSError:
-        return []
-    return [os.path.join(PATCH_DIR, n) for n in names]
+    """LLVM-libc's patch series (third_party/patches/llvm-libc/NNNN-*.patch), in the order they are applied
+    (D-456)."""
+    return entry_patches(ENTRY)
+
+
+def patch_dir() -> str:
+    """Where ``tools/llvm_libc_bump.py`` writes the rebased series."""
+    return dep_patches.dirs_of(deps.manifest()[ENTRY])[0]
 
 
 def patches_hash() -> str:
-    """The hash of the patch series: each file's name and contents."""
-    h = hashlib.sha256()
-    for path in patch_files():
-        h.update(os.path.basename(path).encode("utf-8") + b"\n")
-        with open(path, "rb") as f:
-            h.update(hashlib.sha256(f.read()).hexdigest().encode("ascii") + b"\n")
-    return h.hexdigest()[:12]
+    """The hash of the patch series: each file's name and contents (the same before and after the move to
+    deps.toml, so the cache entries keep their names)."""
+    return dep_patches.digest(patch_files())
+
+
+def recipe_patches(entry: str) -> str:
+    """The recipe line of ``entry``'s patches: none when it has none, so its cache key stays what it was."""
+    patches = entry_patches(entry)
+    return "patches: " + dep_patches.digest(patches) + "\n" if patches else ""
+
+
+def patched_tree(entry: str, pristine: str) -> str:
+    """``pristine`` (a ``fetch_tree`` root) with ``entry``'s patches applied, a copy beside it
+    (``<dir>-patched-<hash>/``); ``pristine`` itself when the entry has none."""
+    patches = entry_patches(entry)
+    if not patches:
+        return pristine
+    out = os.path.dirname(pristine) + "-patched-" + dep_patches.digest(patches)
+    return dep_patches.patched_tree(pristine, out, patches, "llvm-project " + LLVM_LABEL)
 
 
 def recipe_hash(arch: str) -> str:
@@ -241,6 +260,11 @@ def git_tool() -> str:
     if git is None:
         sys.exit("llvm_libc_build: git not found (it fetches the pinned llvm-project commit and applies the patches)")
     return git
+
+
+def pristine_source() -> str:
+    """The unpatched tree (the deps.toml hook API: `./x deps patch llvm-libc`)."""
+    return fetch_source(staticlink.cache_root())
 
 
 def fetch_source(cache: str) -> str:
@@ -301,54 +325,16 @@ def fetch_into_stage(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) ->
     cache_entry.publish(out, final, replace=True)
 
 
-def patched_paths(patch: str) -> list[str]:
-    """The files a git-format patch changes or creates (``diff --git a/X b/X``)."""
-    out: list[str] = []
-    with open(patch, encoding="utf-8") as f:
-        for line in f:
-            m = re.match(r"^diff --git a/(\S+) b/(\S+)$", line.rstrip("\n"))
-            if m is not None and m.group(2) not in out:
-                out.append(m.group(2))
-    return out
-
-
 def apply_patches(root: str) -> None:
-    """Applies the patch series to the source tree at ``root`` in order
-    (``git apply``, which works outside a repository); refuses to go on when
-    one does not apply cleanly."""
-    git = git_tool()
-    for patch in patch_files():
-        name = os.path.basename(patch)
-        r = subprocess.run([git, "apply", "--check", "-p1", patch], cwd=root, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit("llvm_libc_build: " + name + " does not apply to llvm-project " + LLVM_LABEL + ":\n"
-                     + r.stderr + "refusing to build")
-        subprocess.run([git, "apply", "-p1", patch], cwd=root, check=True)
-        sys.stderr.write("llvm_libc_build: applied " + name + "\n")
+    """Applies the patch series to the source tree at ``root`` in order; stops at one that does not apply."""
+    dep_patches.apply(root, patch_files(), "llvm-project " + LLVM_LABEL)
 
 
 def patched_source(cache: str) -> str:
     """The pristine source tree with the patch series applied: a copy at
     ``<cache>/src/x-patched-<patches hash>/`` (the pristine tree stays as
     extracted, for other recipes)."""
-    pristine = fetch_source(cache)
-    if len(patch_files()) == 0:
-        return pristine
-    out = os.path.join(cache, "src", "x-patched-" + patches_hash())
-    root = os.path.join(out, SRC_PREFIX.rstrip("/"))
-    marker = os.path.join(out, ".patched")
-    if os.path.isfile(marker):
-        return root
-    with cache_entry.exclusive(out):
-        if not os.path.isfile(marker):
-            stage = cache_entry.stage_dir(out)
-            staged_root = os.path.join(stage, SRC_PREFIX.rstrip("/"))
-            shutil.copytree(pristine, staged_root, symlinks=True)
-            apply_patches(staged_root)
-            with open(os.path.join(stage, ".patched"), "w", encoding="utf-8") as f:
-                f.write("\n".join(os.path.basename(p) for p in patch_files()) + "\n")
-            cache_entry.publish(stage, out, replace=True)
-    return root
+    return patched_tree(ENTRY, fetch_source(cache))
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None) -> None:

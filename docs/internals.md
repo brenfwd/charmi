@@ -3269,7 +3269,7 @@ bytes do not either (D-460); `<cache>/.<entry>.lock` (`flock`) makes a second bu
 tarball; its `RealOpensslTests` need the built entries.
 
 `std.target.is_static()` is the typed intrinsic `target.is_static` (`sema.TYPED_INTRINSICS`, an `HBoolLit`).  std has no
-static-only C paths: the LLVM-libc cache entry is built with tools/llvm-libc-patches (D-456), so the start-up, std.sys
+static-only C paths: the LLVM-libc cache entry is built with third_party/patches/llvm-libc (D-456), so the start-up, std.sys
 and std.net call the same functions as a glibc build.  A static object is compiled with the `static` relocation model
 (`create_target_machine`, D-454): local-exec thread-locals, no `__tls_get_addr`.
 tools/llvm_libc_probe.py `--program OBJ --entrypoints tests/data/llvm_libc_entrypoints/<arch>.txt` is the per-program
@@ -4282,6 +4282,27 @@ way; aws-lc (cmake) and libc++ keep their builders.
    `builder: "tools/cdep_build.py NAME"`), so charmc finds the entry, adds its `lib` directory to the link and
    names the build command in its D012; then write the safe API over the raw module (std.crypto.hash over
    `std.blake2_raw`) with known-answer tests.
+
+#### Patching a vendored library
+
+Any `third_party/deps.toml` entry may carry `patches = "third_party/patches/<name>/"` (or a list of directories):
+git-format patches, `NNNN-topic.patch`, applied in order (each directory's files by name, the directories in list
+order) with `git apply` to a copy of the pristine fetched tree before the build (tools/dep_patches.py).  Every
+patch's name and contents are part of the entry's recipe hash, so a changed patch makes a new cache entry; an entry
+with no patches keeps the key it had.  A patch that does not apply stops the build, naming the patch and the
+upstream version (`0003-x.patch does not apply to llvm 24.0.0git (c42928e0fdd9)`); rebase it as below.
+
+1. `./x deps patch NAME` makes `build/deps-patch/NAME/`, a git checkout of the pristine tree (commit `upstream`)
+   with one commit per patch, and prints it.  An open checkout is kept, edits and all.
+2. Edit there and commit, one commit per patch (`git rebase -i upstream` to reorder, squash or reword).
+3. `./x deps patch NAME --save` writes the commits after `upstream` back as the patch files (`git format-patch
+   --zero-commit --no-signature --no-numbered`, replacing the old `*.patch`; other files such as a README stay)
+   and adds `patches = "third_party/patches/NAME/"` to an entry that had none.  The next build applies them.
+
+LLVM-libc, libc++ and charmc's static LLVM (`[llvm-libc]`, `[libcxx]`, `[llvm-static]`) are regular entries built
+from the `[llvm]` tree (`source = "llvm"`) by a hook script (`build = "cmake-runtimes"`, `hook = "tools/*_build.py"`;
+`./x deps build NAME --arch A` runs it); the hook's `pristine_source()` is the tree `deps patch` opens.
+LLVM-libc's series is `third_party/patches/llvm-libc/` (its README: what each patch adds, upstream status).
 
 
 ### std.llvm: the LLVM-C API for the self-hosted compiler (phase 8a, D-470..D-480)

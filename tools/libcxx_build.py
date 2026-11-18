@@ -33,6 +33,8 @@ sys.path.insert(0, HERE)
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: clang, libc recipe, audit, jobs)
 import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
+
+ENTRY = "libcxx"   # its third_party/deps.toml entry
 import staticlink  # noqa: E402
 
 PREFIX = "libcxx-"
@@ -114,7 +116,7 @@ def recipe_text(arch: str, libc_recipe: str, clang_version: str, lto: bool, prof
     text = llvm_libc_build.LLVM_COMMIT + "\n" + arch + " " + ob.TRIPLE[arch] + "\n"
     text += "\n".join(k + "=" + v for k, v in options(profile)) + "\n"
     text += TLS_MODEL_FLAG + "\n" + clang_version + "\nlibc " + libc_recipe + "\n" + " ".join(size_flags(lto)) + "\n"
-    return text
+    return text + llvm_libc_build.recipe_patches(ENTRY)
 
 
 def recipe_hash(arch: str, libc_recipe: str, clang_version: str, lto: bool, profile: str = "") -> str:
@@ -147,9 +149,15 @@ def check_entry(path: str) -> str:
     return ""
 
 
-def fetch_source() -> str:
+def pristine_source() -> str:
+    """The unpatched runtimes tree (the deps.toml hook API: `./x deps patch libcxx`)."""
     out = os.path.join(staticlink.cache_root(), "src", "runtimes-" + llvm_libc_build.LLVM_COMMIT[:12])
     return llvm_libc_build.fetch_tree(out, RUNTIME_SRC_DIRS, RUNTIME_SRC_FILES)
+
+
+def fetch_source() -> str:
+    """The runtimes tree with deps.toml ``[libcxx]``'s ``patches`` applied."""
+    return llvm_libc_build.patched_tree(ENTRY, pristine_source())
 
 
 def compile_flags(arch: str, libc_dir: str, resource_dir: str, lto: bool) -> str:
