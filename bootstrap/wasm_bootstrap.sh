@@ -127,6 +127,9 @@ vendored_dirs=""
 if [ -n "$static_libc" ]; then
     libc_dir=$(python3 -I tools/llvm_config.py --libc-dir) || die "no LLVM-libc for stage 0 (make vendored)"
     stage0_libc="--dir $libc_dir --env CHARMI_LLVM_LIBC=$libc_dir"
+fi
+# macOS: the vendored `host` entries (libSystem), as tools/vendored.py builds them.
+if [ -n "$static_libc" ] || { [ "$(uname -s)" = Darwin ] && command -v python3 > /dev/null 2>&1; }; then
     # charmc's std.crypto is aws-lc: charmc's driver adds its archives to a link, stage 1's clang link names them.
     vendored_link=$(python3 -I tools/llvm_config.py --vendored-libs) || die "no aws-lc for stage 1 (make vendored)"
     # A vendored dependency newer than the seed (BLAKE2): stage 1 passes HEAD's `@link("blake2")` as a bare `-l`.

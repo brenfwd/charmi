@@ -16,10 +16,14 @@ VSIX       := $(VSCODE_DIR)/charmi-0.1.0.vsix
 BIN        := $(CURDIR)/build/bin
 LINKED     := charmi charmc
 
-# Find LLVM 22 when CHARMI_LLVM_CONFIG is not set: llvm-config-22 or llvm-config on PATH (if it is 22.x),
-# ~/.local/opt/llvm-22, then Homebrew's llvm@22.
+# Find LLVM 22 when CHARMI_LLVM_CONFIG is not set: tools/llvm_config.py's pick (tools/llvm_static_build.py's
+# entry first: charmc links its clang and lld archives, which no packaged LLVM ships), else llvm-config-22 or
+# llvm-config on PATH (if it is 22.x), ~/.local/opt/llvm-22, then Homebrew's llvm@22.
 ifeq ($(origin CHARMI_LLVM_CONFIG), undefined)
-  LLVM_CONFIG_FOUND := $(shell command -v llvm-config-22 2>/dev/null)
+  LLVM_CONFIG_FOUND := $(shell python3 -I tools/llvm_config.py --config 2>/dev/null)
+  ifeq ($(LLVM_CONFIG_FOUND),)
+    LLVM_CONFIG_FOUND := $(shell command -v llvm-config-22 2>/dev/null)
+  endif
   ifeq ($(LLVM_CONFIG_FOUND),)
     ifneq ($(filter 22.%,$(shell llvm-config --version 2>/dev/null)),)
       LLVM_CONFIG_FOUND := $(shell command -v llvm-config)
