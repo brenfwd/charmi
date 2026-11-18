@@ -1,4 +1,4 @@
-"""LLVM-libc's `getaddrinfo` resolver (tools/llvm-libc-patches/0007-*.patch; D-3006, D-3007).
+"""LLVM-libc's `getaddrinfo` resolver (third_party/patches/llvm-libc/0007-*.patch; D-3006, D-3007).
 
 The resolver's source is the patch's new file `libc/src/netdb/linux/getaddrinfo.cpp`.  These tests
 extract it, build it against the host C library with stand-ins for the few LLVM-libc internals it
@@ -29,7 +29,7 @@ import unittest
 LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"), "LLVM-libc's resolver is Linux code")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PATCH = os.path.join(ROOT, "tools", "llvm-libc-patches", "0007-libc-Implement-getaddrinfo-and-freeaddrinfo-for-Linu.patch")
+PATCH = os.path.join(ROOT, "third_party", "patches", "llvm-libc", "0007-libc-Implement-getaddrinfo-and-freeaddrinfo-for-Linu.patch")
 HARNESS = os.path.join(ROOT, "tests", "libc_resolver")
 NEW_FILES = ("libc/src/netdb/linux/getaddrinfo.cpp", "libc/src/netdb/addrinfo_node.h")
 
