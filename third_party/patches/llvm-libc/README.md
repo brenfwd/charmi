@@ -1,6 +1,7 @@
 # LLVM-libc patches
 
-`tools/llvm_libc_build.py` applies these patches, in name order, to the pinned
+`tools/llvm_libc_build.py` (the hook of `third_party/deps.toml` `[llvm-libc]`, whose `patches` names this
+directory) applies these patches, in name order, to the pinned
 llvm-project **main** commit (`LLVM_COMMIT`; decisions D-456, D-458, D-500) before building
 LLVM-libc for `charmc build --static`.  They add C and POSIX functions that std and the
 generated start-up call and LLVM-libc on main still lacks, so a static build calls the C
@@ -39,22 +40,20 @@ discussion first.
 | 0006 | POSIX.1-2024 | ready for PR | `posix_spawn_file_actions_addchdir` and `posix_spawn_file_actions_addfchdir` (the standard names; glibc, musl and macOS have them as `_np` functions, which this patch does not add); `addchdir` copies the path, as the standard requires. |
 | 0007 | POSIX | needs an upstream RFC first (resolver design: `/etc/hosts`, `resolv.conf`, DNS, no NSS) | `getaddrinfo` and `freeaddrinfo` for Linux in place of main's stubs (main has `<netdb.h>`, `struct addrinfo`, the `AI_*`/`EAI_*` macros and `gai_strerror`), and the netdb header and entrypoints moved out of the experimental lists.  Numeric addresses (the `inet_aton` forms; IPv6 with a numeric scope), `/etc/hosts`, `localhost` names without a hosts file (RFC 6761), then DNS over UDP to the `/etc/resolv.conf` nameservers (A and AAAA together; `search`, `domain`, `options ndots: timeout: attempts:`); services numeric or from `/etc/services`.  DNS queries carry an EDNS0 OPT record (repeated without it for a server that rejects it) and a truncated answer is taken again over TCP; the results are in RFC 6724 destination order (rules 1, 2, 5, 6, 8, 9, 10) and `AI_ADDRCONFIG` drops the non-loopback addresses of a family with no route (D-3007).  Not done: NSS, DNSSEC. |
 | 0008 | C (`<math.h>`) | needs LLVM-libc's correctly rounded bar (the patch is fdlibm's, < 1 ulp) and unit tests | `erf`: fdlibm's double-precision algorithm (`s_erf.c`; Sun's notice kept in the source).  LLVM's ConstantFolding calls `erf`, so tools/llvm_static_build.py's LLVM needs it; main declares `erf` (`src/math/erf.h`) but implements only `erff`/`erff16`. |
+| 0009 | C and POSIX (a config fix) | ready for PR | AArch64 lists what x86_64 lists of `dladdr`, `<locale.h>`, the `*_l` functions, `strftime`/`localtime`, the multibyte conversions and `<wchar.h>` (generic implementations): libunwind calls `dladdr` on every Unix and libc++ with localization (tools/libcxx_build.py's `llvm` profile, charmc's LLVM) needs the rest, so neither built over LLVM-libc on aarch64-linux. |
+| 0010 | POSIX (a config fix) | ready for PR | AArch64 lists `<nl_types.h>` and `catopen`, `catclose`, `catgets`, as x86_64 does: libc++ with localization includes `<nl_types.h>` (`<__locale_dir/messages.h>`). |
+| 0011 | POSIX (a config fix) | ready for PR | AArch64 lists `utimes` (`<sys/time.h>`; generic, over `utimensat`), as x86_64 does: libc++'s filesystem calls `::utimes`. |
 
 ## Working on the patches
 
-The series is the history of a git checkout of the pinned commit.  `tools/llvm_libc_bump.py
---commit <the pinned LLVM_COMMIT> --work WORK` is not needed for that (it refuses the commit
-already pinned); make the checkout by hand:
+The series is the history of a git checkout of the pinned commit (docs/internals.md "Patching a vendored library"):
 
-    git -C WORK init -q && cd WORK && git remote add origin https://github.com/llvm/llvm-project.git
-    git sparse-checkout set --cone libc compiler-rt runtimes cmake third-party llvm/cmake llvm/utils llvm/include llvm/lib/Testing
-    git fetch --depth 1 --filter=blob:none origin <LLVM_COMMIT> && git checkout -q FETCH_HEAD
-    git am --keep-non-patch <repo>/tools/llvm-libc-patches/*.patch
-    # edit, commit (or `git commit --fixup` + `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash`), then
-    uv run --group libcbuild python <repo>/tools/llvm_libc_build.py --arch x86_64 --source WORK
+    ./x deps patch llvm-libc          # build/deps-patch/llvm-libc: the pinned tree, one commit per patch
+    # edit, commit (or `git commit --fixup` + `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash upstream`), then
+    ./x run -- uv run --group libcbuild python tools/llvm_libc_build.py --arch x86_64 --source build/deps-patch/llvm-libc
     # (an incremental build into <cache>/<label>-x86_64-dev), and when done:
-    git format-patch --zero-commit --no-signature --no-numbered <LLVM_COMMIT>..HEAD -o <repo>/tools/llvm-libc-patches
+    ./x deps patch llvm-libc --save   # rewrites this directory's NNNN-*.patch from the commits
 
-then delete the `-dev` entries and rebuild with the series (`--arch all`).  To move to a newer
-main: `uv run python tools/llvm_libc_bump.py` (D-500), then build both architectures and run
-the full ./ci.sh before committing.
+then delete the `-dev` entries and rebuild with the series (`./x deps build llvm-libc --arch all`).  To move to a
+newer main: `uv run python tools/llvm_libc_bump.py` (D-500), then build both architectures and run the full ./ci.sh
+before committing.

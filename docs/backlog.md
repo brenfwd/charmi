@@ -11,6 +11,7 @@ Autocompleted, Lean output) plus compile speed.
 - **`?comptime_int`** (S, Sonnet; D-2840): `==` is T007 and `x is Some(5)` is T001 (`sema/pattern.charmi` `int_pattern` has no `ComptimeInt` arm).  Repro: `const A: ?comptime_int = Some(5)`; `comptime if A is Some(5) { .. }`.
 - **P005 after `and`** (S, Sonnet): `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P005 (the second length's equality with `xs.len` is dropped at the `and` join; the slice form is proven).
 - **Shadowed import alias** (S, Sonnet; 8zb, D-1373): a local silently shadows `import a.b as x` that the same function uses; warn, and let a module name itself by full path (N001 today).
+- **Two-phase borrows** (M, Opus): reading a Copy field of a base passed `&mut` in the same call is B001 (`f(x.s, x.s.n)`, `x.s: &mut S`; 4 sites in codegen.charmi); a method receiver is accepted.
 
 ## Prioritized list
 
@@ -63,5 +64,13 @@ Platform and tooling
 34. **macOS, unverified without a Mac** (S, Sonnet, needs `ssh machost`): rerun tools/target_smoke.sh and record under D-386 (case-exact lookup, libclang.dylib vs bindings 18.1.1, SDK zlib.h, 29_env_io cross probe); find how a macOS header reached the `aarch64-linux-gnu.2.35` spawn probe (rerun with `CHARMI_NO_CACHE=1`, print `cheaders.preprocessor_commands`; D-517); `charmc bindgen /usr/include/X.h` mapping to the SDK; a `// run-hosts:` filter in tests/unit/test_cross.py in place of CROSS_SKIP; AArch64 static-PIE ASLR on a real kernel (D-501; `tests/run/static_pie_aslr.charmi addr` twice); `charmi watch` on macOS: `proc_listchildpids` in `sys.child_pids` (a cancelled `run`'s program keeps running) and native FSEvents / kqueue notifications (measure first).
 35. **`charmi watch`** (S, Sonnet): path dependencies and workspace members are not watched; `--ignore GLOB` and nested .gitignore; which file changed + run counter (needs per-file hashes).
 36. **Remote build cache / workspaces** (L, Opus; D-3101): prefetch of a `--variants` build's `obj` entries (codegen split from emission across variants) and other members' `build` keys; one compile of a shared path dependency across members (per-module cache entries, 12b); `build --variants` stays `obj`-only until measured (D-2804).
-37. **`getaddrinfo` on LLVM-libc** (M, Opus; D-456): no DNS over TCP after TC, no EDNS0, no RFC 6724 ordering, ignores `AI_ADDRCONFIG` (repro: a name with more than 16 addresses); upstream tools/llvm-libc-patches (each needs `libc/test/src/` tests; 0008 correctly rounded `sinh` / `cosh` / `tanh`); drop each patch once a pinned release has it.
+37. **`getaddrinfo` on LLVM-libc** (M, Opus; D-456): no DNS over TCP after TC, no EDNS0, no RFC 6724 ordering, ignores `AI_ADDRCONFIG` (repro: a name with more than 16 addresses); upstream third_party/patches/llvm-libc (each needs `libc/test/src/` tests; 0008 correctly rounded `sinh` / `cosh` / `tanh`); drop each patch once a pinned release has it.
 38. **Charmc gaps**: audit items in docs/checklists/phase8zc-m4-triage.md (`@unittest.expectedFailure` markers, grep `charmc gap`); comptime `read` deep copies (8zb item 7 audit).
+
+
+## Future work (not scheduled)
+
+- **`charmi.llvm` official package** (L, Opus): raw LLVM C API bindings + safe IR builder, ORC JIT, `clang.compile_c`, `lld.link`; outside core std, static, embedded in release charmc.  Design and slices: docs/decisions/unassigned/charmi-llvm-package.md.
+39. **`std.cli` rest positionals** (M, Opus; found converting examples/raft_kv, `client PORTS OP...`): a trailing positional that takes every remaining word (`[][]u8`-like, no allocation: a view of argv for `OsArgv` and `Argv`) with help, usage (`OP...`), completions and `--` handling; today a variable-length operand list is a quoted single string.
+40. **`std.cli` optional subcommand** (M, Opus; same lane): `@cli.arg(subcommand) cmd: ?Command` so "no command" is a value (examples/raft_kv: no words runs the simulation); needs `commands`, help, usage, completions, man and config to treat `?E`.  Today it is C011 at the field (this lane; N004 follow-ups from std.cli instances trail it, so no reject test: fix with this item) and a program adds an explicit `Idle` variant.
+41. **`std.cli` repeated options** (M, Opus; D-1806, D-1809): `List(T)` / linear field for `--tag a --tag b`, and bundled short switches (`-abc`).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The integration train: `./x queue add | run | list | rm` (the user's process, 2026-11-15).
+"""The integration train: `./x queue add | edit | run | list | rm | restart | status` (the user's process, 2026-11-15).
 
 A lane that is done is added with `./x queue add LANE --tests "..."`.  The runner takes EVERY pending lane at once
 and merges them naively onto origin/master (`--no-ff`, one merge commit per lane, so master-ci's bisect can name a
@@ -19,8 +19,9 @@ is merged into integ and only the spot checks run again before the push.
 State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, landed/, removed/ hold
 one JSON file per entry, `log` one line per event (`./x wait .../log -k 'LANDED|RED|CONFLICT' --since <last event's timestamp>` wakes on the
 next one), `lock` makes the runner single.  The runner works in its own worktree ($CHARMI_SOURCE_ROOT/charmi-queue),
-and its stage logs are in ~/.cache/charmi-tmp/queue (`./x why queue`).  `add` starts a runner when none is running;
-it exits after IDLE_SECONDS without work.  Standard library only.
+and its stage logs are in ~/.cache/charmi-tmp/queue (`./x why queue`).  `add` installs and starts the user service
+charmi-queue.service (Restart=on-failure, no idle exit; `./x queue restart | status`); `edit LANE --tests` changes a
+queued lane's tests, re-read at each use.  A bare `run` exits after IDLE_SECONDS without work.  Standard library only.
 """
 
 from __future__ import annotations
@@ -88,8 +89,19 @@ class Entry:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         self.lane: str = data["lane"]
-        self.tests: str = data.get("tests", "")
+        self.cached_tests: str = data.get("tests", "")
         self.ref = f"origin/{self.lane}"
+
+    @property
+    def tests(self) -> str:
+        """The lane's --tests, re-read from its file at every use so `./x queue edit` takes effect in a running
+        train; the value read at load time when the file is gone."""
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                self.cached_tests = json.load(f).get("tests", "")
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+        return self.cached_tests
 
     def move(self, kind: str, **extra) -> None:
         target = os.path.join(state(kind), os.path.basename(self.path))
@@ -97,7 +109,7 @@ class Entry:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
         except FileNotFoundError:  # its file went away while it was in the train; record it all the same
-            data = {"lane": self.lane, "tests": self.tests}
+            data = {"lane": self.lane, "tests": self.cached_tests}
         data.update(extra, **({"finished": now()} if kind != "train" else {}))
         with open(target, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1)
@@ -164,9 +176,29 @@ def cmd_add(args: argparse.Namespace) -> int:
     with open(os.path.join(state("pending"), name), "w", encoding="utf-8") as f:
         json.dump({"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip}, f, indent=1)
     log(f"ADDED {lane} tip={tip[:8]}" + (f' TESTS="{args.tests}"' if args.tests else ""))
-    if not args.no_start and not runner_alive():
-        start_runner()
+    if not args.no_start:
+        ensure_service()
     return 0
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    """Replace the tests of a pending or training lane; the runner re-reads them at its next use."""
+    lane = args.lane.removeprefix("origin/")
+    bad = bad_test_words(args.tests)
+    if bad:
+        print(f"queue: --tests names what `./x test` takes, not a command; not targets: {' '.join(bad)}", file=sys.stderr)
+        return 2
+    for e in pending() + in_train():
+        if e.lane == lane:
+            with open(e.path, encoding="utf-8") as f:
+                data = json.load(f)
+            data["tests"] = args.tests
+            with open(e.path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1)
+            log(f"EDITED {lane} TESTS=\"{args.tests}\"")
+            return 0
+    print(f"queue: {args.lane} is neither pending nor in the train", file=sys.stderr)
+    return 1
 
 
 def cmd_rm(args: argparse.Namespace) -> int:
@@ -186,7 +218,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     train, waiting = in_train(), pending()
-    print(f"runner: {'running' if runner_alive() else 'not running (./x queue run, in the background)'}; "
+    print(f"runner: {'running' if runner_alive() else 'not running (./x queue add or restart starts the service)'}; "
           f"train {len(train)}: {' '.join(e.lane for e in train) or '-'}; "
           f"pending {len(waiting)}: {' '.join(e.lane for e in waiting) or '-'}")
     path = os.path.join(queue_dir(), "log")
@@ -209,11 +241,76 @@ def runner_alive() -> bool:
     return False
 
 
-def start_runner() -> None:
-    out = open(os.path.join(queue_dir(), "runner.log"), "a", encoding="utf-8")  # noqa: SIM115 (the child keeps it)
-    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "run"], stdout=out, stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True, cwd=ROOT)
-    print(f"queue: runner started (its output: {out.name}; events: {os.path.join(queue_dir(), 'log')})")
+SERVICE = "charmi-queue.service"
+
+
+def unit_text(main: str) -> str:
+    """The user unit that keeps the runner alive: charmi.slice, restarted on failure, never idle-exiting."""
+    runner = os.path.join(main, "tools", "coord", "queue_runner.py")
+    return f"""[Unit]
+Description=Charmi integration train runner (./x queue)
+
+[Service]
+Type=simple
+WorkingDirectory={main}
+ExecStart=/usr/bin/env python3 -I {runner} run --forever
+Slice=charmi.slice
+MemoryMax=8G
+MemorySwapMax=2G
+OOMPolicy=continue
+CPUWeight=1000
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def main_checkout() -> str:
+    common = git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    return os.path.dirname(common) if common.endswith("/.git") else ROOT
+
+
+def unit_path() -> str:
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd", "user", SERVICE)
+
+
+def systemctl(*argv: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *argv], capture_output=True, text=True, check=False)
+
+
+def install_unit() -> bool:
+    """Write the unit when it is missing or stale; returns whether it changed."""
+    text, path = unit_text(main_checkout()), unit_path()
+    with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
+        if f.read() == text:
+            return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    systemctl("daemon-reload")
+    return True
+
+
+def ensure_service() -> None:
+    install_unit()
+    done = systemctl("start", SERVICE)
+    if done.returncode != 0:
+        print(f"queue: could not start {SERVICE}: {done.stderr.strip()}", file=sys.stderr)
+        return
+    print(f"queue: {SERVICE} running (systemctl --user status {SERVICE}; events: {os.path.join(queue_dir(), 'log')})")
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    install_unit()
+    return systemctl("restart", SERVICE).returncode
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    done = systemctl("status", "--no-pager", "-n", "5", SERVICE)
+    print(done.stdout.strip() or done.stderr.strip())
+    return 0
 
 
 class Steps:
@@ -430,8 +527,12 @@ def run_stages(worktree: str, steps, tests: list[str]) -> tuple[str, str]:
         ok, out = run()
         if not ok:
             return name, out
-        if name == "regen" and rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
-            return "push", f"pushing the regenerated files to origin/{INTEG} failed: someone pushed meanwhile"
+        # A green stage that committed is published, so that landing sees integ at the head it gated: regen commits
+        # the generated files, and the full gate merges a moved origin/master into HEAD (gate.sh, rebase_auto.sh).
+        # Unpublished, that merge made land() take integ for moved by a fixer and start the train again, forever
+        # (2026-11-18, 5 green gates of bugs-b after a master push).  A failed push means a fixer did push.
+        if rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
+            return "push", f"pushing the {name} commit to origin/{INTEG} failed: someone pushed meanwhile"
         log(f"PASS {name} at {short(worktree)}")
     return "", ""
 
@@ -555,8 +656,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
     # ignored signal ignored, as specified) failed in every gate (2026-11-15).
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, signal.SIG_DFL)
-    main = git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-    main = os.path.dirname(main) if main.endswith("/.git") else ROOT
+    main = main_checkout()
     worktree = ensure_worktree(main)
     steps = steps or Steps(worktree)
     log(f"RUNNER started pid={os.getpid()} worktree={worktree}")
@@ -572,9 +672,9 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
             if args.once:
                 break
             continue
-        if args.once or time.time() - idle_since >= args.idle:
+        if args.once or (not args.forever and time.time() - idle_since >= args.idle):
             break
-        (wait or wait_for_work)(min(60.0, args.idle))
+        (wait or wait_for_work)(min(60.0, args.idle) if args.idle else 60.0)
     log("RUNNER idle, exiting")
     return 0
 
@@ -592,15 +692,22 @@ def wait_for_work(seconds: float) -> None:
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="./x queue", description="The integration train (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    a = sub.add_parser("add", help="a pushed lane branch is ready; starts the runner when none is running")
+    a = sub.add_parser("add", help="a pushed lane branch is ready; ensures charmi-queue.service runs")
     a.add_argument("lane")
     a.add_argument("--tests", default="", help='the lane\'s spot checks for ./x test, e.g. "tests.unit.test_x -k name"')
     a.add_argument("--no-start", action="store_true", help="do not start a runner")
     a.set_defaults(run=cmd_add)
-    r = sub.add_parser("run", help="run trains of all pending lanes until idle (start it in the background)")
+    r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")
     r.add_argument("--idle", type=int, default=IDLE_SECONDS, help="exit after this many seconds without work")
+    r.add_argument("--forever", action="store_true", help="never exit idle (the service)")
     r.set_defaults(run=cmd_run)
+    ed = sub.add_parser("edit", help="replace the --tests of a pending or running lane (the runner re-reads them)")
+    ed.add_argument("lane")
+    ed.add_argument("--tests", required=True)
+    ed.set_defaults(run=cmd_edit)
+    sub.add_parser("restart", help="install the unit if needed and restart charmi-queue.service").set_defaults(run=cmd_restart)
+    sub.add_parser("status", help="systemctl --user status of charmi-queue.service").set_defaults(run=cmd_status)
     ls = sub.add_parser("list", help="the runner's state, the train, the pending lanes and the last events")
     ls.add_argument("-n", type=int, default=12)
     ls.set_defaults(run=cmd_list)

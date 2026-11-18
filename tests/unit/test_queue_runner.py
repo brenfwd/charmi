@@ -7,6 +7,7 @@ is a function the fake wait runs."""
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
@@ -134,7 +135,7 @@ class TrainTest(unittest.TestCase):
         return code, out.getvalue()
 
     def run_queue(self, once=False):
-        args = type("Args", (), {"once": once, "idle": 0})()
+        args = type("Args", (), {"once": once, "idle": 0, "forever": False})()
         with contextlib.redirect_stdout(io.StringIO()):
             return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None)
 
@@ -314,6 +315,30 @@ class TrainTest(unittest.TestCase):
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
 
+    def test_a_resumed_train_whose_gate_merges_a_moved_master_lands(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("a", "gate-bad", "x", branch_from="a")
+        self.add("a")
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)  # red gate; the runner stops while it waits
+        self.commit("master", "m.txt", "m", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.fixer("gate-bad")()  # pushed while no runner ran: the next one resumes and gates it
+        gate = self.steps.gate
+
+        def gate_merging_master():  # gate.sh merges a moved origin/master into HEAD before it gates
+            git(self.worktree, "fetch", "-q", "origin")
+            git(self.worktree, "merge", "-q", "--no-edit", "origin/master")
+            return gate()
+        self.steps.calls, self.steps.gate = [], gate_merging_master
+        self.run_queue(once=True)
+        self.assertIn(" RESUMED train a ", self.events())
+        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.events().count(" PUSHED origin/integ "), 0)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
+        self.assertNotIn("gate-bad", self.master_files())
+
     def test_add_checks_the_branch_and_a_lane_in_the_train_cannot_be_removed(self):
         code, out = self.add("nowhere")
         self.assertEqual(code, 2)
@@ -370,6 +395,54 @@ class AddTestsCheckTest(unittest.TestCase):
             code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True})())
         self.assertEqual(code, 2)
         self.assertIn("not targets: ./x test", err.getvalue())
+
+
+class EditAndServiceTest(unittest.TestCase):
+    """`./x queue edit` is seen by an Entry already loaded; the unit file is generated, never started here."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(tmp.name, "queue")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def queued(self, kind: str, tests: str):
+        path = os.path.join(qr.state(kind), "001-lane.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"lane": "lane", "tests": tests}, f)
+        return qr.Entry(path)
+
+    def test_a_loaded_entry_re_reads_its_tests(self):
+        for kind in ("pending", "train"):
+            entry = self.queued(kind, "std.a")
+            self.assertEqual(entry.tests, "std.a")
+            code = qr.cmd_edit(type("Args", (), {"lane": "origin/lane", "tests": "std.b -k x"})())
+            self.assertEqual(code, 0)
+            self.assertEqual(entry.tests, "std.b -k x")
+            os.remove(entry.path)
+            self.assertEqual(entry.tests, "std.b -k x")  # file gone: the last value read
+
+    def test_edit_refuses_a_command_and_an_unknown_lane(self):
+        self.queued("pending", "std.a")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(qr.cmd_edit(type("Args", (), {"lane": "lane", "tests": "uv run x"})()), 2)
+            self.assertEqual(qr.cmd_edit(type("Args", (), {"lane": "nope", "tests": "std.a"})()), 1)
+
+    def test_the_unit_runs_the_runner_in_the_slice_without_an_idle_exit(self):
+        text = qr.unit_text("/src/charmi")
+        for line in ("WorkingDirectory=/src/charmi", "Slice=charmi.slice", "MemoryMax=8G", "Restart=on-failure",
+                     "ExecStart=/usr/bin/env python3 -I /src/charmi/tools/coord/queue_runner.py run --forever"):
+            self.assertIn(line, text.splitlines())
+
+    def test_install_unit_writes_the_file_once(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": home}), \
+                mock.patch.object(qr, "systemctl") as ctl, mock.patch.object(qr, "main_checkout", return_value="/m"):
+            self.assertTrue(qr.install_unit())
+            self.assertFalse(qr.install_unit())
+            with open(os.path.join(home, "systemd", "user", qr.SERVICE), encoding="utf-8") as f:
+                self.assertEqual(f.read(), qr.unit_text("/m"))
+            ctl.assert_called_once_with("daemon-reload")
 
 
 class SpotRunsTest(unittest.TestCase):

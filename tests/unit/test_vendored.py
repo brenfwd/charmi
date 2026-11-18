@@ -90,3 +90,29 @@ class WorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PinnedLibcTests(unittest.TestCase):
+    """The Linux entries are built and found against the pinned LLVM-libc (vendored.libc_entry), not the cache's
+    most vendored one: a restored CI cache holds the previous recipe's LLVM-libc with its libraries, and libc++ for
+    aarch64 then built against a libc without the 0009 patch's dladdr."""
+
+    def setUp(self) -> None:
+        self.saved = vendored.libc_entry, vendored.staticlink.find_libc
+        vendored.libc_entry = lambda arch: ("/cache/pinned-" + arch, "")
+        vendored.staticlink.find_libc = lambda arch, explicit: ("/cache/stale-" + arch, "")
+
+    def tearDown(self) -> None:
+        vendored.libc_entry, vendored.staticlink.find_libc = self.saved
+
+    def test_the_builders_get_the_pinned_libc(self) -> None:
+        step = vendored.libcxx_step("aarch64-linux", "aarch64")
+        self.assertEqual(vendored.builder_env(step)[vendored.staticlink.LIBC_ENV], "/cache/pinned-aarch64")
+        wasm = vendored.awslc_step("wasm32-wasi", "wasm32")
+        self.assertEqual(vendored.builder_env(wasm).get(vendored.staticlink.LIBC_ENV),
+                         os.environ.get(vendored.staticlink.LIBC_ENV))
+
+    def test_an_entry_is_looked_up_against_the_pinned_libc(self) -> None:
+        seen: list[str] = []
+        vendored.built_against_libc(lambda arch, cache, libc_dir: seen.append(libc_dir) or "/nowhere", "x86_64", "/c")
+        self.assertEqual(seen, ["/cache/pinned-x86_64"])

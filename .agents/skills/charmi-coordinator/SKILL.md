@@ -157,7 +157,7 @@ checks, then the full gate, fix the errors with a fixer agent, then merge into m
   (`--no-ff`, one merge commit per lane) onto origin/master as `origin/integ`, then on `origin/integ`: `./x
   preflight`, regen (committed, pushed), spot checks (`./x test` with the union of the lanes' `--tests`), the full
   gate, fast-forward push to master, fast-forward of the main checkout.  If master moved meanwhile it is merged into
-  integ and only the spot checks run again.  `./x queue add` starts the runner; it exits when idle.
+  integ and only the spot checks run again.  `./x queue add` installs/starts the user service `charmi-queue.service` (charmi.slice, Restart=on-failure, no idle exit); `./x queue status|restart` use systemctl --user (restart after the runner code changes; kill no stray runner by hand).  `./x queue edit LANE --tests "..."` fixes a queued lane's tests; the runner re-reads them live.
 - **Nothing is bounced.**  A conflict only in generated files takes a side and is regenerated.  Any other conflict
   logs `CONFLICT <lane> <files>`; a red stage logs `RED <stage> at <sha> ... (./x why queue)`.  The runner then
   waits, with no deadline, for a new commit on `origin/integ` and starts again from preflight.  Lanes queued

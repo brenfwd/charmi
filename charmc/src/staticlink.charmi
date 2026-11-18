@@ -300,6 +300,17 @@ fn le(d: []u8, off: u64, n: u64) u64 {
     v
 }
 
+/// `n` bytes of `d` at `off`, big-endian (an `ar` symbol table's numbers).
+fn be(d: []u8, off: u64, n: u64) u64 {
+    var v: u64 = 0
+    var k: u64 = 0
+    while k < n {
+        v = (v *% 256) | byte_at(d, off +% k)
+        k = k +% 1
+    }
+    v
+}
+
 fn u16_at(d: []u8, off: u64) u64 { le(d, off, 2) }
 
 fn u32_at(d: []u8, off: u64) u64 { le(d, off, 4) }
@@ -1221,9 +1232,52 @@ pub fn archive_symbols(data: []u8, defined: &mut Syms, undefined: &mut Syms) All
     var ms = ArMembers.init()
     defer ms.deinit()
     ar_members(data, &mut ms)?
-    for m in ms.items.as_slice() { elf_symbols(slice64(data, m.start, m.end), defined, undefined)? }
+    var has_bitcode = false
+    for m in ms.items.as_slice() {
+        let body = slice64(data, m.start, m.end)
+        if mem.starts_with(body, "\x7fELF") {
+            elf_symbols(body, defined, undefined)?
+        } else {
+            has_bitcode = true
+        }
+    }
+    // An LTO archive's members are bitcode, which has no ELF symbol table: its definitions are read from the
+    // archive's own index (its undefined symbols stay unknown).
+    if has_bitcode { armap_symbols(data, defined)? }
     Ok()
 }
+
+/// The names the GNU symbol table of archive `data` lists (`/`, 32-bit
+/// big-endian count and offsets, or `/SYM64/`, 64-bit), added to `defined`.
+/// llvm-ar indexes a bitcode member's definitions there too.
+fn armap_symbols(data: []u8, defined: &mut Syms) AllocError!void {
+    if not mem.starts_with(data, "!<arch>\n") { return Ok() }
+    let body_start: u64 = 8 +% AR_HEADER_SIZE
+    if body_start > dlen(data) { return Ok() }
+    let hdr = slice64(data, 8, body_start)
+    let width: u64 = match cheaders.strip(sub(hdr, 0, 16)) {
+        "/" => 4,
+        "/SYM64/" => 8,
+        _ => return Ok(),
+    }
+    let size = parse_uint(sub(hdr, 48, 58)) ?? return Ok()
+    let end = body_start +% size
+    if end > dlen(data) or size < width { return Ok() }
+    let count = be(data, body_start, width)
+    if count > size / width { return Ok() }
+    var pos = body_start +% width +% count *% width
+    var n: u64 = 0
+    while n < count and pos < end {
+        let e = find_nul(data, pos, end) ?? break
+        defined.add(slice64(data, pos, e))?
+        pos = e +% 1
+        n = n +% 1
+    }
+    Ok()
+}
+
+/// The size of an `ar` member header (name, date, ids, mode, size, magic).
+const AR_HEADER_SIZE: u64 = 60
 
 /// (defined, undefined) of an object or archive file (nothing when it
 /// cannot be read).
@@ -1922,6 +1976,57 @@ test "symbol sets sort and dedupe" {
     s.add("b")?
     s.finish()?
     testing.expect(s.len() == 2 and s.contains("a") and s.contains("b") and not s.contains("c"))?
+}
+
+/// An `ar` member header: `name` padded to 16 bytes, zero date/ids/mode, and `size`.
+fn put_ar_header(out: &mut List(u8), name: []u8, size: usize) AllocError!void {
+    out.extend_from_slice(name)?
+    var k = name.len
+    while k < 48 {
+        out.push(if k >= 16 and k < 28 { 48 } else { 32 })?
+        k = k +% 1
+    }
+    var digits = List(u8).init(heap.page())
+    defer digits.deinit()
+    var v = size
+    while true {
+        digits.push(48 +% (v % 10).truncate(u8))?
+        v = v / 10
+        if v == 0 { break }
+    }
+    var d = digits.len()
+    while d > 0 {
+        d = d -% 1
+        out.push(at(digits.as_slice(), d))?
+    }
+    k = digits.len()
+    while k < 10 {
+        out.push(32)?
+        k = k +% 1
+    }
+    out.extend_from_slice("`\n")?
+    Ok()
+}
+
+test "an LTO archive's definitions come from its symbol table" {
+    // `/` lists one symbol, LLVMContextCreate, defined in a bitcode member (no ELF symbols to read)
+    var a = List(u8).init(heap.page())
+    defer a.deinit()
+    a.extend_from_slice("!<arch>\n")?
+    let table = "\x00\x00\x00\x01\x00\x00\x00\x5aLLVMContextCreate\x00"
+    put_ar_header(&mut a, "/", table.len)?
+    a.extend_from_slice(table)?
+    if a.len() % 2 == 1 { a.push(10)? }
+    let bitcode = "BC\x00\x00\x35\x14\x00\x00"  // not ELF
+    put_ar_header(&mut a, "Core.cpp.o/", bitcode.len)?
+    a.extend_from_slice(bitcode)?
+    var defined = Syms.init(heap.page())
+    defer defined.deinit()
+    var undefined = Syms.init(heap.page())
+    defer undefined.deinit()
+    archive_symbols(a.as_slice(), &mut defined, &mut undefined)?
+    defined.finish()?
+    testing.expect(defined.len() == 1 and defined.contains("LLVMContextCreate"))?
 }
 
 /// Stores `v` little-endian in `width` bytes of `d` at `at`.

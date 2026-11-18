@@ -1,6 +1,6 @@
 """The language server and std.cli (phase 11u, D-1807): hover on a field shows its `///` doc text and, for a field
 with `@cli.arg(..)`, its command-line spelling (`-p`, `--port`, the env name; `<root>` for a positional); a field without
-`@cli.arg` shows no spelling.  Completion inside `@cli.arg(` offers `arg`'s fields (11q-2's annotation completion)."""
+`@cli.arg` shows no spelling; a list shows `<ops>...` or "repeatable", a `count` field "counted".  Completion inside `@cli.arg(` offers `arg`'s fields (11q-2's annotation completion)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ const Config = struct {
     @cli.arg(long = "dry-run") pub dry: bool,
     @cli.arg("Output", positional) pub out_file: []u8,
     pub plain_field: bool,
+    @cli.arg("Operations", positional) pub ops: [][]u8,
+    @cli.arg("Tag") pub tag: [][]u8,
+    @cli.arg("More output", count, short = 'v') pub verbose: u8,
 }
 
 pub fn main() i32 {
@@ -61,6 +64,11 @@ class CliTest(unittest.TestCase):
         # a bare name among the arguments is a `bool` field set to true (D-3074)
         self.assertIn("command line (`std.cli`): `<out-file>`", self.hover("out_file: []u8"))
 
+    def test_lists_and_counts(self):
+        self.assertIn("command line (`std.cli`): `<ops>...`", self.hover("ops: [][]u8"))
+        self.assertIn("`--tag`, repeatable (each value collected)", self.hover("tag: [][]u8"))
+        self.assertIn("`-v`, `--verbose`, counted (`-vv` is 2)", self.hover("verbose: u8"))
+
     def test_no_annotation(self):
         self.assertNotIn("command line", self.hover("plain_field: bool"))
 
@@ -69,7 +77,7 @@ class CliTest(unittest.TestCase):
         r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
         items = r["items"] if isinstance(r, dict) else r
         labels = [i["label"] for i in items]
-        for f in ("short", "env", "default", "positional", "flatten", "subcommand"):
+        for f in ("short", "env", "default", "positional", "flatten", "subcommand", "count"):
             self.assertIn(f, labels)
 
 

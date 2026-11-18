@@ -78,7 +78,7 @@ def texts(name: str, d: dict[str, str], manifest: dict[str, dict[str, str]], cac
 
 def generate(manifest: dict[str, dict[str, str]], cache: str = "") -> str:
     parts = ["Charmi bundles the third-party software below.  Charmi itself is Apache-2.0 WITH LLVM-exception (LICENSE).\n"]
-    for name, d in manifest.items():
+    for name, d in deps.primary(manifest).items():  # a `source = ...` entry is its source's code
         parts.append(f"{RULE}\n{name} {d['version']}\nSPDX: {d['license']}\n{RULE}\n")
         for rel, text in texts(name, d, manifest, cache):
             parts.append(f"--- {rel} ---\n{text}\n")

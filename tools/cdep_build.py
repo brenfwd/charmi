@@ -6,6 +6,9 @@ target, with no per-library script (docs/internals.md "Adding a static library: 
     uv run python tools/cdep_build.py bind NAME [OUT.charmi]
     uv run python tools/cdep_build.py list
 
+An entry with ``build = "cmake-runtimes"`` (LLVM-libc, libc++, the static LLVM: ``source = "llvm"``) is built by
+its ``hook`` script, which ``NAME [ARGS...]`` runs with ARGS (``--arch``, ``--jobs``, ...).
+
 The compiler never runs this.  The entry's table says what to compile (paths relative to the fetched tree):
 
     lib       the archive, `lib<lib>.a` (default: NAME); a std module links it with `@link("<lib>")`
@@ -14,6 +17,7 @@ The compiler never runs this.  The entry's table says what to compile (paths rel
     defines   -D words; `cflags`: other compile flags (`-O2 -fPIC` always come first)
     targets   which of `linux`, `macos`, `wasm32` it builds for (default: all three)
     std       the raw bindings module `std.<std>` (`bind`); `confine`: the only paths that may import it
+    patches   patch directories applied to the fetched tree first (tools/dep_patches.py; part of the recipe hash)
     noescape  `"FUNCTION PARAM..."` lines (FUNCTION may use `*`): pointer parameters the C never keeps past the
               call, marked `@noescape` in the bindings so a borrowed slice's `.ptr` may be passed (reviewed)
 
@@ -52,8 +56,10 @@ import cbuild as ob  # noqa: E402  (the shared helpers: clang, ar, libc recipe)
 import staticlink  # noqa: E402
 import wasi_sdk  # noqa: E402
 import awslc_noescape  # noqa: E402  (marks the `noescape` parameters)
+import dep_patches  # noqa: E402  (`patches`)
 
 BUILD_KIND = "c-sources"
+HOOK_KIND = "cmake-runtimes"   # a derived entry's `hook` script builds it
 HOST = "host"
 WASM32 = "wasm32"
 WASM32_TRIPLE = "wasm32-wasip1"
@@ -136,6 +142,9 @@ def recipe_hash(lib: Lib, target: str, libc_recipe: str, clang_version: str) -> 
     text += "\n".join(lib.sources + lib.include + lib.headers) + "\n"
     text += "".join(p + " " + file_hash(os.path.join(ROOT, p)) + "\n" for p in lib.local_sources)
     text += clang_version + "\nlibc " + libc_recipe + "\n"
+    patches = dep_patches.files(lib.pin)
+    if patches:  # only then, so an entry without patches keeps its key
+        text += "patches: " + dep_patches.digest(patches) + "\n"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
@@ -202,7 +211,7 @@ def build(name: str, target: str, cache: str, libc_dir: str) -> str:
 
 
 def build_locked(lib: Lib, target: str, libc_dir: str, clang: str, lrecipe: str, rhash: str, final: str) -> str:
-    src = deps.fetch(lib.name, deps.manifest())
+    src = deps.patched(lib.name, deps.manifest())
     build_dir = final + ".build"
     shutil.rmtree(build_dir, ignore_errors=True)
     os.makedirs(build_dir)
@@ -270,7 +279,7 @@ def bind(name: str, out: str = "") -> str:
     if not lib.std or not lib.headers:
         die(f"[{name}] needs `std` and `headers` to bind")
     out = out or os.path.join(ROOT, "std", lib.std.replace(".", "/") + ".charmi")
-    src = deps.fetch(name, deps.manifest())
+    src = deps.patched(name, deps.manifest())
     doc = os.path.join(HERE, lib.std.replace(".", "_") + "_doc.txt")
     with tempfile.TemporaryDirectory(prefix="charmi-bind-") as tmp:
         raw = os.path.join(tmp, "raw.charmi")
@@ -287,6 +296,12 @@ def bind(name: str, out: str = "") -> str:
     with open(out, "w", encoding="utf-8") as f:
         f.write(text)
     return out
+
+
+def run_hook(name: str, args: list[str]) -> int:
+    """Builds a `cmake-runtimes` entry: its hook script with ``args``."""
+    pin = deps.manifest()[name]
+    return subprocess.run([sys.executable, os.path.join(ROOT, pin["hook"]), *args]).returncode
 
 
 def targets_of(lib: Lib, spec: str) -> list[str]:
@@ -308,6 +323,9 @@ def main(argv: list[str]) -> int:
     if not argv or argv[0].startswith("-"):
         sys.stderr.write(__doc__ or "")
         return 2
+    pins = deps.manifest()
+    if pins.get(argv[0], {}).get("build") == HOOK_KIND:
+        return run_hook(argv[0], argv[1:])
     lib = lib_of(argv[0])
     opts = {"--arch": HOST, "--cache": "", "--libc": ""}
     i = 1
