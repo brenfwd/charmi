@@ -1970,13 +1970,42 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   `bool` is a switch: `--verbose`, `--no-verbose`, `--verbose=false`.  Integers, `Range`s, `f32` / `f64`, `[]u8`,
   `time.Duration` (`90s`, `5m`, `1h30m`, `250ms`: numbers with units d, h, m, s, ms, us or µs, ns, summed) and
   payload-free enums take a value: `--port 80`, `--port=80`, `-p 80`, `-p80`; an enum by its variant name in kebab
-  case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins.
+  case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins, except
+  for lists and counts (below).  Short switches bundle: `-vx` is `-v -x`, and the last letter may take a value
+  (`-vp 80`, `-vp80`); an unknown letter says which (`error: unknown option `-q` in `-vq``).
+* **Lists** (backlog 39, 41): a field `[]T` of any value type above (`[]u8` itself is text, one value) collects every
+  value, in order, and is empty when none is given.  As an option it may be repeated (`--tag a --tag b`, `-t a -t
+  b`); with `env` or `default` and no flag it holds that one value.  As a positional it takes the rest of the
+  positional words (operands), and must be the last positional:
+
+  ```charmi
+  @cli.arg("Run client operations in order")
+  const Client = struct {
+      @cli.arg("Cluster ports", positional) pub ports: []u8,
+      @cli.arg("Operations: `put K V`, `get K`", positional) pub ops: [][]u8,   // client 7001,7002 put a 1 get a
+      @cli.arg("Extra header", short = 'H') pub header: [][]u8,               // -H a -H b
+      @cli.arg("Retry delays") pub retry: []time.Duration,                     // --retry 1s --retry 5s
+  }
+  ```
+  The help shows `[ops]...` in the usage, `<ops>...` under Arguments and `--header <HEADER>...  [repeatable]`;
+  zsh completion marks a list option repeatable (`'*--header'`) and completes operands as files.  Options may come
+  between operands (`client 7001 put a -v 1`); after `--` every word is an operand (`client 7001 -- get -1`).  A second
+  positional list, a positional after one, or a positional list beside a subcommand is C011 at the field, saying
+  which.  The slice is allocated on the process allocator and lives as long as the program (its words are views
+  of argv, as above).
+* **Counts**: `@cli.arg(count)` on an integer field counts a repeated switch: `-vvv`, `-v -v -v` and `--verbose
+  --verbose --verbose` are all 3; 0 when not given.  `count` on a field that is not an integer is C011, pointing at a
+  list `[]T` to collect values instead.
+
+  ```charmi
+  @cli.arg("More output (repeat for more)", count, short = 'v') pub verbose: u8,   // -vv: 2
+  ```
 * **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.  An enum option whose variants have `///` docs lists them under the text, one `- debug: Verbose output`
   row per variant (D-3073); without variant docs the help ends `[possible values: debug, info]`.
 * **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
   `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C011 at the field, D-3071), `value_name = "N"` (the help's
   `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same, D-3074), `flatten = true` with an optional `prefix = "log"` (a
-  library's option group, below), `subcommand = true` (below).  `@cli.arg("..")` on the struct type is the program's (or
+  library's option group, below), `subcommand = true` (below), `count` (above).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
 * **Where a value comes from**: the command line, then `env`, then `default`, then `None` for a `?T` and `false` for
   a `bool`; a field with none of these is required (`error: `<root>` is required`).
@@ -1996,7 +2025,20 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   ```
   `tool serve --help` prints `Serve`'s help; an error prints the usage line of the command it is in.  Global
   options go before the command word (`tool -v serve`); after it they are an error that says so.  A command is
-  required: `?Command` is C011 at the field (add an `Idle` variant for "no command"; backlog 40).
+  required unless the field is optional: `@cli.arg(subcommand) pub cmd: ?Command` is `None` when no command word is
+  given (backlog 40), and the usage shows `[COMMAND]`:
+
+  ```charmi
+  const Opts = struct {
+      @cli.arg(subcommand) pub cmd: ?Command,
+  }
+
+  match cli.parse(Opts, &env).cmd {
+      None => simulate(),          // `raft_kv` alone
+      Some(.Serve(s)) => serve(s),
+      Some(.Client(c)) => client(c),
+  }
+  ```
 * **Library option groups, without globals.**  A library exports a struct of its options (`pub const LogFlags =
   struct { .. }`); a program composes it with `@cli.arg(flatten = true, prefix = "log") pub log: log.LogFlags` and passes
   `cfg.log` to the library.  Its options are `--log-level`, .. (without `prefix`, `--level`), listed under the group's
@@ -2015,10 +2057,10 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   `no_x`, whose `--no-x` is the switch's, one group flattened twice without a `prefix`) and one short form twice are
   C011 at compile time, naming the option.  `--help` and `-h` are
   the built-in help: a field named `help` or with `short = 'h'` is C011 too.  A field type `cli.parse` cannot read
-  (a struct that is not flattened, a slice of numbers, ..) is C011 naming `Struct.field: Type` and the supported types.
+  (a struct that is not flattened, `?[]T`, ..) is C011 naming `Struct.field: Type` and the supported types.
 * **Errors** are values: `cli.try_parse(T, &argv)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
   name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!T`.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
-  `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`), `e.write_to(w)` prints one line in the
+  `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`, `PrintConfig`, `Ambiguous`, `OutOfMemory`), `e.write_to(w)` prints one line in the
   user's terms, `e.exit_code()` is 0 for `Help`, else 2:
 
   ```charmi
@@ -2046,7 +2088,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   starting with `-` is an option (a negative positional number needs `--` first; an option's value may be `-5`);
   `bool` values are `true`/`false`/`1`/`0`/`yes`/`no`; an empty value is an error except for text.
 * Values borrow the argument words: a `[]u8` field is a view of argv (alive for the whole program) or of the
-  `Argv` given to `try_parse`.  Nothing is allocated.
+  `Argv` given to `try_parse`.  Only a list's slice is allocated (above).
 * **Sizes, paths and your own value types** (D-1811): `cli.ByteSize` reads `512`, `64k`, `2MiB`, `10MB` (a letter or
   `KiB` spelling is a power of 1024, `kB` / `MB` with a `B` and no `i` a power of 1000, case is ignored; `.bytes` is a
   `u64`), `cli.Path` any non-empty text (`.text`).  A struct or enum with `pub fn cli_parse(text: []u8) ?Self` is a
@@ -2066,8 +2108,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
 * **`parse_all`** (D-1812): `@cli.arg("..", all = true)` on a struct makes each field of a group type an option group
   without `@cli.arg(flatten = true)`; `cli.parse_all(App, &env)` is `parse` for it.  The groups are listed as fields: Charmi
   has no whole-program reflection to find every library's `Flags`, and a list in `App` is explicit.
-* Not yet (D-1806): `List(T)` for repeated options (D-1809: a linear field in `meta.build`), bundled short switches
-  (`-abc`).
+* A list option in `--print-config` is `tag = [a, b]  (flag)`, a count `verbose = 2  (flag)`.
 
 ## Portability (phase 6h)
 
