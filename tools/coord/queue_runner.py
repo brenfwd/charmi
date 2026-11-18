@@ -152,6 +152,9 @@ def bad_test_words(tests: str) -> list[str]:
 
 
 def cmd_add(args: argparse.Namespace) -> int:
+    if args.lane in SUBCOMMANDS:
+        print(f"queue: `{args.lane}` is a ./x queue subcommand, not a lane name", file=sys.stderr)
+        return 2
     lane = args.lane.removeprefix("origin/")
     bad = bad_test_words(args.tests or "")
     if bad:
@@ -518,10 +521,10 @@ def await_fix(worktree: str, steps) -> None:
     log(f"PUSHED origin/{INTEG} {tip[:9]} -> {new[:9]}: the train starts again from preflight")
 
 
-def run_stages(worktree: str, steps, tests: list[str]) -> tuple[str, str]:
+def run_stages(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
     """preflight, regen, spot checks, full gate on HEAD (= origin/integ); ("", "") when all are green, else the
-    first red stage and its output."""
-    stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(tests)),
+    first red stage and its output.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts)."""
+    stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
               ("full gate", steps.gate))
     for name, run in stages:
         ok, out = run()
@@ -537,7 +540,7 @@ def run_stages(worktree: str, steps, tests: list[str]) -> tuple[str, str]:
     return "", ""
 
 
-def land(worktree: str, steps, tests: list[str]) -> tuple[str, str]:
+def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
     """Fast-forward master to the green train; ("", "") when it landed.  If master moved, origin/master is merged
     into integ (generated-file conflicts resolved and regenerated) and only the spot checks run again."""
     while True:
@@ -560,7 +563,7 @@ def land(worktree: str, steps, tests: list[str]) -> tuple[str, str]:
                 return "regen", out
         if not push_integ(worktree):
             continue  # someone pushed to integ meanwhile: the next look sees it
-        ok, out = steps.spot(tests)
+        ok, out = steps.spot(spot_tests(worktree, train))
         if not ok:
             return "spot checks", out
         log(f"PASS spot checks at {short(worktree)} (on the new master)")
@@ -576,7 +579,6 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     """Take the train on origin/integ through its stages, waiting for a fixer after each red one, until it lands.
     Every pass first checks that integ holds every lane of the train: no stage runs, and nothing lands, without one."""
     started = time.time()
-    tests = spot_tests(worktree, train)
     while True:
         missing = unmerged(worktree, train)
         if missing:
@@ -584,9 +586,9 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 f"{' '.join('origin/' + lane for lane in missing)} into origin/{INTEG} and pushes)")
             await_fix(worktree, steps)
             continue
-        stage, out = run_stages(worktree, steps, tests)
+        stage, out = run_stages(worktree, steps, train)
         if not stage:
-            stage, out = land(worktree, steps, tests)
+            stage, out = land(worktree, steps, train)
             if not stage:
                 break
         if stage == "moved":
@@ -687,6 +689,9 @@ def wait_for_work(seconds: float) -> None:
         Watcher([state("pending")], []).wait(seconds)
     except ImportError:
         time.sleep(min(seconds, 5.0))
+
+
+SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status")
 
 
 def main(argv: list[str]) -> int:

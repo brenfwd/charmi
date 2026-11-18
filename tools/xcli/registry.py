@@ -56,7 +56,7 @@ COMMANDS = (
     Command("gate", "gate [smoke|full|co]", "Run pre-merge gate (two 8G scopes: affected CI + bootstrap)", COORD, "coord"),
     Command("land", "land [auto|smoke|full]", "Gate and push to origin/master with optimistic rebase retry", COORD,
             "coord", aliases=("gatepush",)),
-    Command("queue", "queue add LANE [--tests T] | list | run | rm",
+    Command("queue", "queue add LANE [--tests T] | list | run | rm | edit LANE --tests T | restart | status",
             "The integration train: a done lane is added; the next train merges every pending lane into\n"
             "origin/integ, gates it and lands it (a red train waits for a fixer's push to origin/integ)", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
