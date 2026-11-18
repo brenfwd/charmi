@@ -205,8 +205,9 @@ if [ -z "$from_tree" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/n
 fi
 
 # -- the LLVM of stage 1 -----------------------------------------------------------
-# On Linux, tools/llvm_static_build.py's entry (LLVM main over LLVM-libc): charmc is fully static.
-if [ -z "${LLVM_CONFIG:-}" ] && [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1; then
+# tools/llvm_static_build.py's entry (LLVM main; on Linux over LLVM-libc, on macOS over libSystem): charmc is
+# fully static, its clang and lld archives in.
+if [ -z "${LLVM_CONFIG:-}" ] && command -v python3 > /dev/null 2>&1; then
     LLVM_CONFIG=$(python3 -I tools/llvm_config.py --config 2> /dev/null) || LLVM_CONFIG=""
 fi
 if [ -z "${LLVM_CONFIG:-}" ]; then
