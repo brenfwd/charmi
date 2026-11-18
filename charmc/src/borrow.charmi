@@ -683,52 +683,76 @@ pub fn types_overlap(ts: &mut Types, pointees: &List(TypeId), memory: &List(Type
     Ok(false)
 }
 
-fn reaches_with(ts: &mut Types, ty: TypeId, raw: bool, open_only: bool) Abort!bool {
+/// The pointers `reaches` looks for.
+const Reach = enum {
+    /// A `&mut`, a `mut` slice or a `mut` view; raw pointers do not count.
+    MutRef,
+    /// A raw pointer.
+    Raw,
+    /// A raw pointer, but not one to a sealed std struct (D-400).
+    OpenRaw,
+}
+
+/// `pointee` is the binding of a C incomplete type: a field-less `@repr(c)`
+/// struct.  Charmi code reaches nothing through a raw pointer to one (an
+/// `*mut c.X509`, a TLS session handle), so such a pointer never points into
+/// Charmi memory.
+pub fn is_foreign_handle(ts: &Types, pointee: TypeId) bool {
+    match ts.struct_of(pointee) {
+        Some(s) => s.repr_c and s.fields.len() == 0,
+        None => false,
+    }
+}
+
+fn reaches_with(ts: &mut Types, ty: TypeId, mode: Reach) Abort!bool {
     var visiting = Set(u64).init(ts.alloc)
-    let r = reaches(ts, ty, raw, &mut visiting, open_only)
+    let r = reaches(ts, ty, mode, &mut visiting)
     visiting.deinit()
     r
 }
 
 /// A value of type `ty` holds a `&mut`, inline or behind its references.
-pub fn reaches_mut_ref(ts: &mut Types, ty: TypeId) Abort!bool { reaches_with(ts, ty, false, false) }
+pub fn reaches_mut_ref(ts: &mut Types, ty: TypeId) Abort!bool { reaches_with(ts, ty, Reach.MutRef) }
 
 /// A value of type `ty` holds a raw pointer, inline or behind its
-/// references (D-099).
-pub fn reaches_raw_ptr(ts: &mut Types, ty: TypeId) Abort!bool { reaches_with(ts, ty, true, false) }
+/// references (D-099); a foreign object's handle (`is_foreign_handle`) does
+/// not count.
+pub fn reaches_raw_ptr(ts: &mut Types, ty: TypeId) Abort!bool { reaches_with(ts, ty, Reach.Raw) }
 
 /// `reaches_raw_ptr`, not counting raw pointers to sealed std structs
 /// (D-400).
-pub fn reaches_open_raw(ts: &mut Types, ty: TypeId) Abort!bool { reaches_with(ts, ty, true, true) }
+pub fn reaches_open_raw(ts: &mut Types, ty: TypeId) Abort!bool {
+    reaches_with(ts, ty, Reach.OpenRaw)
+}
 
 @recursive(max_depth = WALK_DEPTH)
-fn reaches(
-    ts: &mut Types,
-    ty: TypeId,
-    raw: bool,
-    visiting: &mut Set(u64),
-    open_only: bool,
-) Abort!bool {
+fn reaches(ts: &mut Types, ty: TypeId, mode: Reach, visiting: &mut Set(u64)) Abort!bool {
+    let raw = not (mode is Reach.MutRef)
     match ts.kind(ty) {
+        // A foreign object's handle points into no Charmi memory: it holds no
+        // more than an integer would.
         Ty.RawPtr(p) => {
-            if open_only and is_struct(ts, p.pointee) and struct_sealed(ts, p.pointee) {
-                return Ok(false)
+            if is_foreign_handle(ts, p.pointee) { return Ok(false) }
+            let sealed = is_struct(ts, p.pointee) and struct_sealed(ts, p.pointee)
+            match mode {
+                Reach.MutRef => Ok(false),
+                Reach.Raw => Ok(true),
+                Reach.OpenRaw => Ok(not sealed),
             }
-            Ok(raw)
         },
         Ty.LinearDyn(d) => {
             let et = ts.erased(d.iface)?
-            reaches(ts, et, raw, visiting, open_only)
+            reaches(ts, et, mode, visiting)
         },
         Ty.Ref(p) => {
             if p.mut_ and not raw { return Ok(true) }
-            reaches(ts, p.to, raw, visiting, open_only)
+            reaches(ts, p.to, mode, visiting)
         },
         Ty.Dyn(d) => {
             if d.mut_ and not raw { return Ok(true) }
             if sealed_view(ts, ty) { return Ok(false) }
             let et = ts.erased(d.to)?
-            reaches(ts, et, raw, visiting, open_only)
+            reaches(ts, et, mode, visiting)
         },
         Ty.Erased(iface) => {
             if not mark(visiting, iface as u64)? { return Ok(false) }
@@ -736,14 +760,14 @@ fn reaches(
             var i: u32 = 0
             while i < n {
                 let x = view_type(ts, iface, i)
-                if reaches(ts, x, raw, visiting, open_only)? { return Ok(true) }
+                if reaches(ts, x, mode, visiting)? { return Ok(true) }
                 i = i +% 1
             }
             Ok(false)
         },
         Ty.Slice(p) => {
             if p.mut_ and not raw { return Ok(true) }
-            reaches(ts, p.to, raw, visiting, open_only)
+            reaches(ts, p.to, mode, visiting)
         },
         Ty.Struct(_) => {
             if not mark(visiting, ty as u64)? { return Ok(false) }
@@ -751,7 +775,7 @@ fn reaches(
             var i: u32 = 0
             while i < n {
                 let f = owned_field(ts, ty, ts.field_ty(ty, i))
-                if reaches(ts, f, raw, visiting, open_only)? { return Ok(true) }
+                if reaches(ts, f, mode, visiting)? { return Ok(true) }
                 i = i +% 1
             }
             Ok(false)
@@ -761,7 +785,7 @@ fn reaches(
             let n = ts.enum_variant_count(ty)
             var i: u32 = 0
             while i < n {
-                if ts.enum_payload(ty, i) is Some(p) and reaches(ts, p, raw, visiting, open_only)? {
+                if ts.enum_payload(ty, i) is Some(p) and reaches(ts, p, mode, visiting)? {
                     return Ok(true)
                 }
                 i = i +% 1
@@ -772,12 +796,12 @@ fn reaches(
             var i: u32 = 0
             while i < e.len {
                 let x = ts.elem(e, i)
-                if reaches(ts, x, raw, visiting, open_only)? { return Ok(true) }
+                if reaches(ts, x, mode, visiting)? { return Ok(true) }
                 i = i +% 1
             }
             Ok(false)
         },
-        Ty.Array(a) => reaches(ts, a.elem, raw, visiting, open_only),
+        Ty.Array(a) => reaches(ts, a.elem, mode, visiting),
         _ => Ok(false),
     }
 }
