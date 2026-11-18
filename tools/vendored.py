@@ -114,6 +114,12 @@ def built_against_libc(entry_path: Callable[[str, str, str], str], arch: str, ca
         return "", str(e)
 
 
+def runtimes_step(target: str, label: str, entry: str, args: list[str], where: Callable[[], tuple[str, str]]) -> Step:
+    """A `build = "cmake-runtimes"` entry of third_party/deps.toml (LLVM-libc, libc++, llvm-static), built through
+    `deps.py build ENTRY` (its hook script)."""
+    return Step(target, label, "deps.py", ["build", entry] + args, where)
+
+
 def awslc_step(target: str, arch: str) -> Step:
     root = awslc_build.cache_root()
     return Step(target, "aws-lc " + arch, "awslc_build.py", ["--host"] if arch == HOST else ["--arch", arch],
@@ -122,8 +128,8 @@ def awslc_step(target: str, arch: str) -> Step:
 
 def libcxx_step(target: str, arch: str) -> Step:
     root = libcxx_build.cache_root()
-    return Step(target, "libc++ " + arch, "libcxx_build.py", ["--arch", arch],
-                lambda: built_against_libc(libcxx_build.entry_path, arch, root))
+    return runtimes_step(target, "libc++ " + arch, "libcxx", ["--arch", arch],
+                         lambda: built_against_libc(libcxx_build.entry_path, arch, root))
 
 
 def charmc_llvm_steps(target: str, arch: str) -> list[Step]:
@@ -136,10 +142,10 @@ def charmc_llvm_steps(target: str, arch: str) -> list[Step]:
     def libcxx_entry(arch: str, cache: str, libc_dir: str) -> str:
         return llvm_static_build.libcxx_entry_path(arch, cache, libc_dir, lto)
     lto_args = ["--lto"] if lto else []
-    return [Step(target, "libc++ (llvm) " + arch, "libcxx_build.py", ["--arch", arch, "--profile", "llvm"] + lto_args,
-                 lambda: built_against_libc(libcxx_entry, arch, root)),
-            Step(target, "llvm+clang+lld " + arch, "llvm_static_build.py", ["--arch", arch] + lto_args,
-                 lambda: built_against_libc(llvm_static_build.entry_path, arch, root))]
+    return [runtimes_step(target, "libc++ (llvm) " + arch, "libcxx", ["--arch", arch, "--profile", "llvm"] + lto_args,
+                          lambda: built_against_libc(libcxx_entry, arch, root)),
+            runtimes_step(target, "llvm+clang+lld " + arch, llvm_static_build.ENTRY, ["--arch", arch] + lto_args,
+                          lambda: built_against_libc(llvm_static_build.entry_path, arch, root))]
 
 
 def darwin_llvm_step(target: str, arch: str) -> Step:
@@ -149,8 +155,8 @@ def darwin_llvm_step(target: str, arch: str) -> Step:
     def entry(_arch: str, cache: str, _libc_dir: str) -> str:
         return llvm_static_build.entry_path(arch, cache, "")
     lto_args = ["--lto"] if llvm_static_build.lto_wanted() else []
-    return Step(target, "llvm+clang+lld " + arch, "llvm_static_build.py", ["--arch", arch] + lto_args,
-                lambda: built_against_libc(entry, HOST, root))
+    return runtimes_step(target, "llvm+clang+lld " + arch, llvm_static_build.ENTRY, ["--arch", arch] + lto_args,
+                         lambda: built_against_libc(entry, HOST, root))
 
 
 def c_lib_step(target: str, lib: cdep_build.Lib, arch: str) -> Step:
@@ -186,8 +192,7 @@ def steps_for(target: str, host: str) -> list[Step]:
     out: list[Step] = []
     arch = arch_of(target)
     if os_of(target) == "linux":
-        out.append(Step(target, "llvm-libc " + arch, "llvm_libc_build.py", ["--arch", arch],
-                        lambda: libc_entry(arch)))
+        out.append(runtimes_step(target, "llvm-libc " + arch, "llvm-libc", ["--arch", arch], lambda: libc_entry(arch)))
         out += [awslc_step(target, arch), libcxx_step(target, arch)] + c_lib_steps(target, "linux", arch)
         if target == host:  # charmc's own LLVM: its tablegens run on the build host
             out += charmc_llvm_steps(target, arch)

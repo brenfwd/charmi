@@ -600,13 +600,13 @@ ENTRYPOINTS = {
 
 def patched_entrypoints(arch: str) -> set[str]:
     """The entrypoint names of the pinned LLVM-libc for ``arch`` after
-    tools/llvm-libc-patches (the upstream list plus the `+` lines, minus the
+    third_party/patches/llvm-libc (the upstream list plus the `+` lines, minus the
     `-` lines, of the hunks that change that architecture's list)."""
     have = entrypoints_of(ENTRYPOINTS[arch])
     target = "libc/config/linux/" + arch + "/entrypoints.txt"
     added: set[str] = set()
     removed: set[str] = set()
-    pdir = os.path.join(REPO, "tools", "llvm-libc-patches")
+    pdir = os.path.join(REPO, "third_party", "patches", "llvm-libc")
     for name in sorted(os.listdir(pdir)):
         if not name.endswith(".patch"):
             continue
@@ -872,11 +872,11 @@ def llvm_libc_build():
 
 
 class PatchSeriesTests(unittest.TestCase):
-    """tools/llvm-libc-patches (decisions D-456): the series applies in
-    order to the pinned source, a patch that does not apply stops the
-    build, and the recipe hash covers every patch's name and contents."""
+    """third_party/patches/llvm-libc (decisions D-456): the series of deps.toml [llvm-libc] is numbered, git-format
+    and LLVM-libc only, and is in the recipe hash (the generic rules: tests/unit/test_dep_patches.py)."""
 
     def test_series_is_numbered_and_git_format(self):
+        import dep_patches
         b = llvm_libc_build()
         names = [os.path.basename(p) for p in b.patch_files()]
         self.assertGreaterEqual(len(names), 7)
@@ -888,7 +888,7 @@ class PatchSeriesTests(unittest.TestCase):
             self.assertTrue(text.startswith("From 0000000000000000000000000000000000000000 "), p)
             self.assertIn("\nSubject: [PATCH] [libc]", text, p)
             self.assertNotIn("charmi", text.lower(), p)  # nothing Charmi-specific
-            for path in b.patched_paths(p):
+            for path in dep_patches.changed_paths(p):
                 self.assertTrue(path.startswith("libc/"), path)
 
     def test_both_architectures_list_what_libunwind_calls(self):
@@ -903,49 +903,13 @@ class PatchSeriesTests(unittest.TestCase):
             self.skipTest("no zig (the recipe hash names its version)")
         b = llvm_libc_build()
         before = b.recipe_hash("x86_64")
-        with tempfile.TemporaryDirectory(prefix="charmi-patches-") as tmp:
-            for p in b.patch_files():
-                shutil.copy(p, tmp)
-            old = b.PATCH_DIR
-            b.PATCH_DIR = tmp
-            try:
-                self.assertEqual(b.recipe_hash("x86_64"), before)
-                last = sorted(os.listdir(tmp))[-1]
-                with open(os.path.join(tmp, last), "a", encoding="utf-8") as f:
-                    f.write(" \n")
-                changed = b.recipe_hash("x86_64")
-                self.assertNotEqual(changed, before)
-                os.rename(os.path.join(tmp, last), os.path.join(tmp, "9999-" + last[5:]))
-                self.assertNotEqual(b.recipe_hash("x86_64"), changed)
-            finally:
-                b.PATCH_DIR = old
-
-    def test_a_patch_that_does_not_apply_stops_the_build(self):
-        if shutil.which("git") is None:
-            self.skipTest("no git")
-        b = llvm_libc_build()
-        with tempfile.TemporaryDirectory(prefix="charmi-patches-") as tmp:
-            pdir = os.path.join(tmp, "patches")
-            os.makedirs(pdir)
-            write(os.path.join(pdir, "0001-bad.patch"), """diff --git a/libc/x.txt b/libc/x.txt
---- a/libc/x.txt
-+++ b/libc/x.txt
-@@ -1 +1 @@
--not what is there
-+new
-""")
-            root = os.path.join(tmp, "src")
-            os.makedirs(os.path.join(root, "libc"))
-            write(os.path.join(root, "libc", "x.txt"), "something else\n")
-            old = b.PATCH_DIR
-            b.PATCH_DIR = pdir
-            try:
-                with self.assertRaises(SystemExit) as cm:
-                    b.apply_patches(root)
-            finally:
-                b.PATCH_DIR = old
-            self.assertIn("0001-bad.patch does not apply", str(cm.exception))
-            self.assertIn("refusing to build", str(cm.exception))
+        old = b.patch_files
+        try:
+            b.patch_files = lambda: old()[:-1]
+            self.assertNotEqual(b.recipe_hash("x86_64"), before)
+        finally:
+            b.patch_files = old
+        self.assertEqual(b.recipe_hash("x86_64"), before)
 
 
 def real_libc(arch: str) -> str | None:

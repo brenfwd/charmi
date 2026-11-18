@@ -9,10 +9,10 @@ LLVM-libc is built from LLVM's main branch, pinned to one commit
 1. resolves ``--commit`` (default ``main``: the branch's current head),
 2. makes a sparse, blobless git checkout of it in ``--work`` (default
    ``<cache>/bump/llvm-project``; blobs are fetched as git needs them),
-3. rebases tools/llvm-libc-patches onto it with ``git am --3way`` (the old
+3. rebases third_party/patches/llvm-libc onto it with ``git am --3way`` (the old
    pinned commit is fetched too, so the merges have their base),
 4. and, when every patch applied, exports the series back into
-   tools/llvm-libc-patches, rewrites third_party/deps.toml's ``[llvm]`` pin (commit, date,
+   third_party/patches/llvm-libc, rewrites third_party/deps.toml's ``[llvm]`` pin (commit, date,
    version) and regenerates
    tests/data/llvm_libc_entrypoints/ from the new commit.
 
@@ -29,7 +29,7 @@ When a patch does not apply, it stops in the work tree: resolve it there
 (``git am --continue``; a patch the new commit makes unnecessary is ``git am
 --skip``), then run again with ``--export`` to do step 4 from the work tree's
 history.  Afterwards build both architectures and run the full ./ci.sh before
-committing (tools/llvm-libc-patches/README.md).
+committing (third_party/patches/llvm-libc/README.md).
 """
 
 from __future__ import annotations
@@ -96,7 +96,7 @@ def export(work: str, base: str) -> None:
     for p in b.patch_files():
         os.unlink(p)
     git(work, "format-patch", "-q", "--zero-commit", "--no-signature", "--no-numbered",
-        base + "..HEAD", "-o", b.PATCH_DIR)
+        base + "..HEAD", "-o", b.patch_dir())
     date = git(work, "log", "-1", "--format=%cs", base).stdout.strip()
     with open(deps.MANIFEST, encoding="utf-8") as f:
         text = f.read()

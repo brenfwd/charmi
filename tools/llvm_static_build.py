@@ -54,6 +54,7 @@ import staticlink  # noqa: E402
 import targets  # noqa: E402  (MACOS_MIN)
 
 PREFIX = "llvm-static-"
+ENTRY = "llvm-static"   # its third_party/deps.toml entry
 LIBCXX_PROFILE = "llvm"
 SRC_DIRS = ("llvm", "clang", "lld", "cmake", "third-party", "libc", "libunwind")
 # libc: LLVM Support shares its utilities; libunwind: lld MachO includes <mach-o/compact_unwind_encoding.h> from it.
@@ -100,9 +101,10 @@ OPTIONS = (
 
 LINUX, DARWIN = "linux", "darwin"
 # macOS: every Mach-O object is position-independent, ld64 links no `-static` executable, libclang's archive is built
-# only on request once PIC is on, and the shared libraries PIC would add (libLTO, libRemarks) are not wanted.
+# only on request once PIC is on, and the shared libraries PIC would add (libLTO, libRemarks) are not wanted.  LZMA is
+# off: CMake would find Homebrew's xz and the entry would need `-llzma` (a dylib) in every charmc link.
 DARWIN_OVERRIDES = {"LLVM_ENABLE_PIC": "ON", "LLVM_BUILD_STATIC": "OFF", "LIBCLANG_BUILD_STATIC": "ON",
-                    "LLVM_TOOL_LTO_BUILD": "OFF", "LLVM_TOOL_REMARKS_SHLIB_BUILD": "OFF"}
+                    "LLVM_TOOL_LTO_BUILD": "OFF", "LLVM_TOOL_REMARKS_SHLIB_BUILD": "OFF", "LLVM_ENABLE_LZMA": "OFF"}
 DARWIN_SRC_DIRS = SRC_DIRS + ("libcxx", "libcxxabi", "runtimes")
 DARWIN_SRC_FILES = SRC_FILES + ("libcxx/include/__config_site.in", "libcxxabi/src/cxa_exception.cpp")
 # The macOS C++ runtime the entry carries (stage 1): static only, libSystem's unwinder.
@@ -167,6 +169,21 @@ def host_arch() -> str:
     return os.uname().machine.replace("arm64", "aarch64")
 
 
+def fetch_source(src_dirs: tuple[str, ...] = SRC_DIRS, src_files: tuple[str, ...] = SRC_FILES) -> str:
+    """The unpatched tree of ``src_dirs`` (Linux's, or ``DARWIN_SRC_DIRS``)."""
+    return llvm_libc_build.fetch_tree(os.path.join(staticlink.cache_root(), "src", "llvm-" + llvm_libc_build.LLVM_COMMIT[:12]
+                                                   + ("-macos" if src_dirs == DARWIN_SRC_DIRS else "")),
+                                      src_dirs, src_files)
+
+
+def pristine_source() -> str:
+    """The unpatched tree this host builds from (the deps.toml hook API: `./x deps patch llvm-static`): on macOS with
+    the C++ runtime's sources."""
+    if host_os() == DARWIN:
+        return fetch_source(DARWIN_SRC_DIRS, DARWIN_SRC_FILES)
+    return fetch_source()
+
+
 def recipe_text(arch: str, libc_recipe: str, libcxx_entry: str, clang_version: str, lto: bool,
                 os_name: str = LINUX) -> str:
     """On macOS ``libc_recipe`` and ``libcxx_entry`` are "": libSystem, and the entry's own runtime."""
@@ -174,9 +191,9 @@ def recipe_text(arch: str, libc_recipe: str, libcxx_entry: str, clang_version: s
     text += "\n".join(k + "=" + v for k, v in options(os_name)) + "\n"
     if os_name == DARWIN:
         text += clang_version + "\nlibSystem\nruntimes " + ";".join(k + "=" + v for k, v in DARWIN_RUNTIME_OPTIONS)
-        return text + "\n" + (LTO_FLAG + "\n" if lto else "")
+        return text + "\n" + (LTO_FLAG + "\n" if lto else "") + llvm_libc_build.recipe_patches(ENTRY)
     text += clang_version + "\nlibc " + libc_recipe + "\nlibcxx " + os.path.basename(libcxx_entry) + "\n"
-    return text + (LTO_FLAG + "\n" if lto else "")
+    return text + (LTO_FLAG + "\n" if lto else "") + llvm_libc_build.recipe_patches(ENTRY)
 
 
 def recipe_hash(arch: str, libc_recipe: str, libcxx_entry: str, clang_version: str, lto: bool,
@@ -351,10 +368,7 @@ class Stage:
     staging directory, tools and environment."""
 
     def __init__(self, entry: str, clang: str, src_dirs: tuple[str, ...], src_files: tuple[str, ...]) -> None:
-        self.src = llvm_libc_build.fetch_tree(os.path.join(staticlink.cache_root(), "src", "llvm-"
-                                                           + llvm_libc_build.LLVM_COMMIT[:12]
-                                                           + ("-macos" if src_dirs == DARWIN_SRC_DIRS else "")),
-                                              src_dirs, src_files)
+        self.src = llvm_libc_build.patched_tree(ENTRY, fetch_source(src_dirs, src_files))
         self.build_dir = entry + ".build"
         os.makedirs(self.build_dir, exist_ok=True)
         self.final, self.entry = entry, cache_entry.stage_dir(entry)

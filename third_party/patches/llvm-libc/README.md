@@ -1,6 +1,7 @@
 # LLVM-libc patches
 
-`tools/llvm_libc_build.py` applies these patches, in name order, to the pinned
+`tools/llvm_libc_build.py` (the hook of `third_party/deps.toml` `[llvm-libc]`, whose `patches` names this
+directory) applies these patches, in name order, to the pinned
 llvm-project **main** commit (`LLVM_COMMIT`; decisions D-456, D-458, D-500) before building
 LLVM-libc for `charmc build --static`.  They add C and POSIX functions that std and the
 generated start-up call and LLVM-libc on main still lacks, so a static build calls the C
@@ -43,19 +44,14 @@ discussion first.
 
 ## Working on the patches
 
-The series is the history of a git checkout of the pinned commit.  `tools/llvm_libc_bump.py
---commit <the pinned LLVM_COMMIT> --work WORK` is not needed for that (it refuses the commit
-already pinned); make the checkout by hand:
+The series is the history of a git checkout of the pinned commit (docs/internals.md "Patching a vendored library"):
 
-    git -C WORK init -q && cd WORK && git remote add origin https://github.com/llvm/llvm-project.git
-    git sparse-checkout set --cone libc compiler-rt runtimes cmake third-party llvm/cmake llvm/utils llvm/include llvm/lib/Testing
-    git fetch --depth 1 --filter=blob:none origin <LLVM_COMMIT> && git checkout -q FETCH_HEAD
-    git am --keep-non-patch <repo>/tools/llvm-libc-patches/*.patch
-    # edit, commit (or `git commit --fixup` + `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash`), then
-    uv run --group libcbuild python <repo>/tools/llvm_libc_build.py --arch x86_64 --source WORK
+    ./x deps patch llvm-libc          # build/deps-patch/llvm-libc: the pinned tree, one commit per patch
+    # edit, commit (or `git commit --fixup` + `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash upstream`), then
+    ./x run -- uv run --group libcbuild python tools/llvm_libc_build.py --arch x86_64 --source build/deps-patch/llvm-libc
     # (an incremental build into <cache>/<label>-x86_64-dev), and when done:
-    git format-patch --zero-commit --no-signature --no-numbered <LLVM_COMMIT>..HEAD -o <repo>/tools/llvm-libc-patches
+    ./x deps patch llvm-libc --save   # rewrites this directory's NNNN-*.patch from the commits
 
-then delete the `-dev` entries and rebuild with the series (`--arch all`).  To move to a newer
-main: `uv run python tools/llvm_libc_bump.py` (D-500), then build both architectures and run
-the full ./ci.sh before committing.
+then delete the `-dev` entries and rebuild with the series (`./x deps build llvm-libc --arch all`).  To move to a
+newer main: `uv run python tools/llvm_libc_bump.py` (D-500), then build both architectures and run the full ./ci.sh
+before committing.

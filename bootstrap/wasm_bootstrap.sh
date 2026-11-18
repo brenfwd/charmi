@@ -127,6 +127,9 @@ vendored_dirs=""
 if [ -n "$static_libc" ]; then
     libc_dir=$(python3 -I tools/llvm_config.py --libc-dir) || die "no LLVM-libc for stage 0 (make vendored)"
     stage0_libc="--dir $libc_dir --env CHARMI_LLVM_LIBC=$libc_dir"
+fi
+# macOS: the vendored `host` entries (libSystem), as tools/vendored.py builds them.
+if [ -n "$static_libc" ] || { [ "$(uname -s)" = Darwin ] && command -v python3 > /dev/null 2>&1; }; then
     # charmc's std.crypto is aws-lc: charmc's driver adds its archives to a link, stage 1's clang link names them.
     vendored_link=$(python3 -I tools/llvm_config.py --vendored-libs) || die "no aws-lc for stage 1 (make vendored)"
     # A vendored dependency newer than the seed (BLAKE2): stage 1 passes HEAD's `@link("blake2")` as a bare `-l`.
@@ -202,8 +205,9 @@ if [ -z "$from_tree" ] && [ -z "$(git status --porcelain -- charmc std 2> /dev/n
 fi
 
 # -- the LLVM of stage 1 -----------------------------------------------------------
-# On Linux, tools/llvm_static_build.py's entry (LLVM main over LLVM-libc): charmc is fully static.
-if [ -z "${LLVM_CONFIG:-}" ] && [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1; then
+# tools/llvm_static_build.py's entry (LLVM main; on Linux over LLVM-libc, on macOS over libSystem): charmc is
+# fully static, its clang and lld archives in.
+if [ -z "${LLVM_CONFIG:-}" ] && command -v python3 > /dev/null 2>&1; then
     LLVM_CONFIG=$(python3 -I tools/llvm_config.py --config 2> /dev/null) || LLVM_CONFIG=""
 fi
 if [ -z "${LLVM_CONFIG:-}" ]; then
@@ -334,7 +338,8 @@ for n in $stages; do
     # shellcheck disable=SC2086
     # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.  `--stop-after
     # head` (the tests' charmc) uses it.
-    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LC_ALL=C TZ=UTC $nocache $split \
+    # SDKROOT (macOS, set above): an upstream clang finds no SDK without it.
+    (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ${SDKROOT:+SDKROOT=$SDKROOT} LC_ALL=C TZ=UTC $nocache $split \
         "$prev" build src/main.charmi -$level --stdlib "$ROOT/std" -o "$dir/charmc" $link_args) \
         || die "$n failed"
     case "$n" in head) say "head: $(( $(now) - t0 )) s" ;; *) say "stage $n: $(( $(now) - t0 )) s" ;; esac

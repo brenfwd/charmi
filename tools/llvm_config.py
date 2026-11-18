@@ -14,8 +14,8 @@
                                          LLVM-libc (target, headers, start files): wasm_bootstrap.sh's C probes
     tools/llvm_config.py --probe-libs    Linux: its words after the sources (libc++, LLVM-libc, builtins, crtn.o)
     tools/llvm_config.py --libc-dir      Linux: the LLVM-libc directory charmc picks (wasm_bootstrap.sh's stage 0)
-    tools/llvm_config.py --vendored-libs Linux: the aws-lc archives charmc's own code links (stage 1's link)
-    tools/llvm_config.py --vendored-dirs Linux: `-L` words for the other vendored entries (BLAKE2, SQLite), so a
+    tools/llvm_config.py --vendored-libs the aws-lc archives charmc's own code links (stage 1's link)
+    tools/llvm_config.py --vendored-dirs `-L` words for the other vendored entries (BLAKE2, SQLite), so a
                                          charmc that predates one (the seed's stage 1) finds its `@link` archive
     tools/llvm_config.py --include       the include directory (for bindgen)
     tools/llvm_config.py --version       the version
@@ -249,29 +249,40 @@ def lld_archives(libdir: str) -> list[str]:
 
 
 def lld_shim_object(config: str) -> str:
-    """charmc/native/lld_shim.cpp compiled for the entry of ``config`` (Linux), cached by its inputs."""
-    import hashlib
+    """charmc/native/lld_shim.cpp compiled for the entry of ``config``, cached by its inputs: on Linux against
+    libc++ over LLVM-libc, on macOS against the entry's own libc++ headers (its archives' C++ runtime)."""
     build = tools_import("llvm_static_build")
-    staticlink = tools_import("staticlink")
-    arch = host_arch()
-    libc_dir, why = staticlink.find_libc(arch, None)
-    if libc_dir == "":
-        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
-    libcxx = build.libcxx_entry_path(arch, build.cache_root(), libc_dir, False)
-    clang = build.ob.find_clang()
     include = run_config(config, ["--includedir"])
-    flags = (build.compile_flags(arch, libc_dir, libcxx, build.ob.clang_resource_dir(clang), False).split()
-             + ["-I" + include] + LLD_SHIM_FLAGS)
-    with open(LLD_SHIM, "rb") as f:
+    if sys.platform == "darwin":
+        clang = build.ob.find_clang()
+        flags = (["-mmacosx-version-min=" + tools_import("targets").MACOS_MIN, "-nostdinc++",
+                  "-isystem", os.path.join(include, "c++", "v1")])
+    else:
+        staticlink = tools_import("staticlink")
+        libc_dir, why = staticlink.find_libc(host_arch(), None)
+        if libc_dir == "":
+            raise RuntimeError(f"no LLVM-libc for {host_arch()} ({why}): run `make vendored`")
+        libcxx = build.libcxx_entry_path(host_arch(), build.cache_root(), libc_dir, False)
+        clang = build.ob.find_clang()
+        flags = build.compile_flags(host_arch(), libc_dir, libcxx, build.ob.clang_resource_dir(clang), False).split()
+    return compile_cached(clang, flags + ["-I" + include] + LLD_SHIM_FLAGS, LLD_SHIM, config,
+                          os.path.join(build.cache_root(), "lld-shim-" + host_arch()))
+
+
+def compile_cached(clang: str, flags: list[str], source_path: str, salt: str, out_prefix: str) -> str:
+    """``source_path`` compiled by ``clang`` with ``flags`` to ``<out_prefix>-<key>.o``, the key a hash of the
+    source, the compiler, ``salt`` and the flags; an object already there is reused."""
+    import hashlib
+    with open(source_path, "rb") as f:
         source = f.read()
-    key = hashlib.sha256(source + "\0".join([clang, config] + flags).encode()).hexdigest()[:12]
-    out = os.path.join(build.cache_root(), f"lld-shim-{arch}-{key}.o")
+    key = hashlib.sha256(source + "\0".join([clang, salt] + flags).encode()).hexdigest()[:12]
+    out = f"{out_prefix}-{key}.o"
     if os.path.isfile(out):
         return out
     tmp = f"{out}.{os.getpid()}.tmp"
-    r = subprocess.run([clang] + flags + [LLD_SHIM, "-o", tmp], capture_output=True, text=True)
+    r = subprocess.run([clang] + flags + [source_path, "-o", tmp], capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError(f"cannot compile {LLD_SHIM}: {r.stderr.strip()}")
+        raise RuntimeError(f"cannot compile {source_path}: {r.stderr.strip()}")
     os.replace(tmp, out)
     return out
 
@@ -297,35 +308,49 @@ def llvm_libc_runtime_words(driver_link: bool) -> list[str]:
     return build.link_flags(libc_dir, build.find_lld()).split() + build.runtime_libs(arch, libc_dir, libcxx).split()
 
 
-def vendored_archives() -> list[str]:
-    """The aws-lc archives charmc's own code links (std.crypto, std.awslc), built against the LLVM-libc charmc picks:
-    what charmc's driver adds to its links, for wasm_bootstrap.sh's clang link of stage 1."""
-    staticlink = tools_import("staticlink")
-    arch = host_arch()
-    libc_dir, why = staticlink.find_libc(arch, None)
+def vendored_libc() -> str:
+    """The LLVM-libc directory the vendored entries were built against: on macOS "" (libSystem: the `host`
+    entries)."""
+    if sys.platform == "darwin":
+        return ""
+    libc_dir, why = tools_import("staticlink").find_libc(host_arch(), None)
     if libc_dir == "":
-        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
-    awslc, why = staticlink.find_awslc(arch, libc_dir)
+        raise RuntimeError(f"no LLVM-libc for {host_arch()} ({why}): run `make vendored`")
+    return libc_dir
+
+
+def vendored_entry(v, libc_dir: str) -> str:
+    """The entry of the vendored dependency ``v`` (staticlink.VENDORED) charmc links: on Linux the one built
+    against ``libc_dir``, on macOS the `host` one tools/vendored.py builds; "" when it is not built."""
+    staticlink = tools_import("staticlink")
+    if sys.platform != "darwin":
+        return staticlink.find_vendored(v, host_arch(), libc_dir)
+    awslc = tools_import("awslc_build")
+    if v.prefix == staticlink.VENDORED[0].prefix:
+        entry = awslc.entry_path(awslc.HOST, awslc.cache_root(), "")
+    else:  # a `c-sources` entry of third_party/deps.toml, named as its cache prefix
+        cdep = tools_import("cdep_build")
+        entry = cdep.entry_path(v.prefix.rstrip("-"), awslc.HOST, cdep.cache_root(), "")
+    return entry if staticlink.check_vendored_dir(entry, v) == "" else ""
+
+
+def vendored_archives() -> list[str]:
+    """The aws-lc archives charmc's own code links (std.crypto, std.awslc), built against the LLVM-libc charmc picks
+    (macOS: libSystem): what charmc's driver adds to its links, for wasm_bootstrap.sh's clang link of stage 1."""
+    staticlink = tools_import("staticlink")
+    awslc = vendored_entry(staticlink.VENDORED[0], vendored_libc())
     if awslc == "":
-        raise RuntimeError(why + ": run `make vendored`")
+        raise RuntimeError(f"no aws-lc entry for {host_arch()} in {staticlink.cache_root()}: run `make vendored`")
     return [os.path.join(awslc, "lib", "libssl.a"), os.path.join(awslc, "lib", "libcrypto.a")]
 
 
 def vendored_dirs() -> list[str]:
-    """`-L` words for each vendored entry but aws-lc built against the LLVM-libc charmc picks: a charmc whose
-    ``staticlink.VENDORED`` predates an entry (the seed's stage 1) passes its `@link` as a bare `-l`, which these
-    resolve.  An entry not built is left out (a program that links it fails at `-l`)."""
-    staticlink = tools_import("staticlink")
-    arch = host_arch()
-    libc_dir, why = staticlink.find_libc(arch, None)
-    if libc_dir == "":
-        raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
-    words: list[str] = []
-    for v in staticlink.VENDORED[1:]:
-        entry = staticlink.find_vendored(v, arch, libc_dir)
-        if entry != "":
-            words.append("-L" + os.path.join(entry, "lib"))
-    return words
+    """`-L` words for each vendored entry but aws-lc built against the LLVM-libc charmc picks (macOS: libSystem):
+    a charmc whose ``staticlink.VENDORED`` predates an entry (the seed's stage 1) passes its `@link` as a bare `-l`,
+    which these resolve.  An entry not built is left out (a program that links it fails at `-l`)."""
+    libc_dir = vendored_libc()
+    entries = [vendored_entry(v, libc_dir) for v in tools_import("staticlink").VENDORED[1:]]
+    return ["-L" + os.path.join(e, "lib") for e in entries if e != ""]
 
 
 def probe_words(head: bool) -> list[str]:
@@ -385,7 +410,7 @@ def darwin_link_words(config: str, mode: str) -> list[str]:
     words: list[str] = []
     shared = ["--link-shared"] if mode == "dynamic" else ["--link-static"]
     words += run_config(config, ["--ldflags"]).split()
-    words += darwin_clang_words(config)
+    words += [lld_shim_object(config)] + darwin_clang_words(config) + lld_archives(run_config(config, ["--libdir"]))
     words += run_config(config, shared + ["--libs"] + COMPONENTS + CLANG_COMPONENTS).split()
     if is_static_entry(config):  # tools/llvm_static_build.py's: no zlib, zstd or libxml2; its own static libc++
         return words + darwin_static_runtime_words(run_config(config, ["--libdir"]))
