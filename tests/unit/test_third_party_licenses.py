@@ -16,7 +16,7 @@ import third_party_licenses as tpl  # noqa: E402
 class ThirdPartyLicenses(unittest.TestCase):
     def test_every_entry_has_a_license_and_its_text(self) -> None:
         manifest = deps.manifest()
-        for name, d in manifest.items():
+        for name, d in deps.primary(manifest).items():
             with self.subTest(dep=name):
                 found = tpl.texts(name, d, manifest)
                 self.assertTrue(all(text.strip() for _, text in found))
@@ -32,7 +32,7 @@ class ThirdPartyLicenses(unittest.TestCase):
     def test_generated_file_names_every_dependency(self) -> None:
         manifest = deps.manifest()
         text = tpl.generate(manifest)
-        for name, d in manifest.items():
+        for name, d in deps.primary(manifest).items():
             self.assertIn(f"{name} {d['version']}\nSPDX: {d['license']}", text)
         self.assertIn("Linux-syscall-note", text)
 

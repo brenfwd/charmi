@@ -1,4 +1,4 @@
-// Tests of the resolver in tools/llvm-libc-patches/0007-*.patch built against the host C
+// Tests of the resolver in third_party/patches/llvm-libc/0007-*.patch built against the host C
 // library (tests/unit/test_libc_resolver.py extracts getaddrinfo.cpp from the patch and
 // includes it here, so the anonymous-namespace functions are reachable).
 //

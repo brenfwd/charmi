@@ -5,6 +5,8 @@
     python3 tools/deps.py list
     python3 tools/deps.py add NAME URL [--license SPDX] [--version V]
     python3 tools/deps.py bind NAME [OUT.charmi]
+    python3 tools/deps.py build NAME [--arch A] ...
+    python3 tools/deps.py patch NAME [--save]
 
 ``add`` downloads URL once, hashes it, caches it as NAME's tree and appends ``[NAME]`` (a ``build = "c-sources"``
 entry, ``version`` from the url unless given) to third_party/deps.toml; ``bind`` writes NAME's raw std bindings
@@ -19,6 +21,14 @@ optional ``git = "REV:PATH"`` is where the same bytes are when the url cannot be
 repository's history; checked against the same sha256).  With one
 NAME, ``--link DIR`` also makes DIR a symbolic link to that root, which is how a package's
 `[build] c_sources` / `c_include` (relative to its charmi.toml) reach a fetched tree.
+An entry with ``source = "OTHER"`` (LLVM-libc, libc++, charmc's static LLVM: ``source = "llvm"``) is built from
+OTHER's tree by its ``hook`` (``build = "cmake-runtimes"``): the hook script builds it (``build NAME`` runs it with
+the remaining arguments) and its ``pristine_source()`` gives the unpatched tree.
+
+``patches`` (any entry; tools/dep_patches.py) lists patch directories applied in order to the fetched tree before
+the build; ``patch NAME`` opens a git checkout of the patched tree (build/deps-patch/NAME) to edit, one commit per
+patch, and ``patch NAME --save`` writes the commits back as the patch files (docs/internals.md "Patching a vendored
+library").
 Stdlib only; ``./x deps`` runs it.
 """
 
@@ -39,30 +49,47 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `./x deps` runs it with -I
 import cache_entry  # noqa: E402
+import dep_patches  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = os.path.join(ROOT, "third_party", "deps.toml")
 CACHE_ENV = "CHARMI_DEPS_CACHE"
 KEYS = ("version", "url", "sha256")
 GIT_KEYS = ("version", "commit", "date", "repo")  # a `fetch = "git"` table: the builders fetch it themselves
+DERIVED_KEYS = ("source", "build", "hook")  # a table built from another entry's tree by a hook script
 
 
 def is_git(d: dict[str, str]) -> bool:
     return d.get("fetch") == "git"
 
 
+def is_derived(d: dict[str, str]) -> bool:
+    """Whether the entry is built from another entry's tree (``source``), with no tree or license of its own."""
+    return "source" in d
+
+
+def primary(deps: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    """The entries with a tree and a license of their own (not ``source = ...``)."""
+    return {n: d for n, d in deps.items() if not is_derived(d)}
+
+
 def die(text: str) -> None:
     sys.exit("deps: " + text)
 
 
-def manifest(path: str = MANIFEST) -> dict[str, dict[str, str]]:
+def manifest(path: str = "") -> dict[str, dict[str, str]]:
+    path = path or MANIFEST   # read at the call: tests point MANIFEST at a scratch file
     with open(path, "rb") as f:
         deps = tomllib.load(f)
     for name, d in deps.items():
-        for k in GIT_KEYS if is_git(d) else KEYS:
+        for k in DERIVED_KEYS if is_derived(d) else GIT_KEYS if is_git(d) else KEYS:
             if not isinstance(d.get(k), str) or d[k] == "":
                 die(f"{path}: [{name}] needs `{k}`")
-        if is_git(d):
+        if is_derived(d):
+            if d["source"] not in deps or is_derived(deps[d["source"]]):
+                die(f"{path}: [{name}] source `{d['source']}` is not an entry with a tree of its own")
+            d["version"] = deps[d["source"]]["version"]
+        elif is_git(d):
             if len(d["commit"]) != 40:
                 die(f"{path}: [{name}] commit is not 40 hex digits")
         elif len(d["sha256"]) != 64:
@@ -221,6 +248,8 @@ def fetch(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
     d = deps[name]
     if is_git(d):
         die(f"`{name}` is a git pin ({d['commit'][:12]}): its builders fetch it")
+    if is_derived(d):
+        die(f"`{name}` is built from [{d['source']}]'s tree by {d['hook']}: `./x deps build {name}`")
     entry = entry_dir(name, d, cache)
     tree, marker = os.path.join(entry, "tree"), os.path.join(entry, "COMPLETE")
     if not os.path.isfile(marker):
@@ -231,6 +260,73 @@ def fetch(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
         return os.path.join(tree, os.path.basename(d["url"]))
     tops = os.listdir(tree)
     return os.path.join(tree, tops[0]) if len(tops) == 1 and os.path.isdir(os.path.join(tree, tops[0])) else tree
+
+
+def load_hook(d: dict[str, str]):  # type: ignore[no-untyped-def]
+    """The module of a derived entry's ``hook`` script."""
+    import importlib.util
+    path = os.path.join(ROOT, d["hook"])
+    spec = importlib.util.spec_from_file_location(os.path.splitext(os.path.basename(path))[0], path)
+    if spec is None or spec.loader is None:
+        die(f"cannot load the hook {d['hook']}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def upstream(name: str, deps: dict[str, dict[str, str]]) -> str:
+    """What ``name``'s patches apply to, for messages: the tree's entry, version and commit."""
+    d = deps[name]
+    src = d.get("source", name)
+    pin = deps[src]
+    return f"{src} {pin['version']}" + (f" ({pin['commit'][:12]})" if is_git(pin) else "")
+
+
+def pristine(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
+    """The unpatched tree ``name`` is built from: its fetched archive, or its hook's ``pristine_source()``."""
+    if name not in deps:
+        die(f"no dependency `{name}` in {MANIFEST} (have: {', '.join(deps)})")
+    d = deps[name]
+    if not is_derived(d):
+        return fetch(name, deps, cache)
+    hook = load_hook(d)
+    if not hasattr(hook, "pristine_source"):
+        die(f"[{name}]'s hook {d['hook']} has no pristine_source()")
+    return str(hook.pristine_source())
+
+
+def patched(name: str, deps: dict[str, dict[str, str]], cache: str = "") -> str:
+    """The tree of an archive entry with its ``patches`` applied (the fetched tree when it has none): a copy at
+    ``<cache>/<name>-<sha256[:12]>-patched-<patches digest>/``."""
+    tree = fetch(name, deps, cache)
+    patches = dep_patches.files(deps[name])
+    if not patches:
+        return tree
+    out = entry_dir(name, deps[name], cache) + "-patched-" + dep_patches.digest(patches)
+    return dep_patches.patched_tree(tree, out, patches, upstream(name, deps))
+
+
+def main_patch(argv: list[str]) -> int:
+    if len(argv) not in (1, 2) or (len(argv) == 2 and argv[1] != "--save"):
+        sys.stderr.write(__doc__ or "")
+        return 2
+    deps, name = manifest(), argv[0]
+    if name not in deps:
+        die(f"no dependency `{name}` in {MANIFEST} (have: {', '.join(deps)})")
+    if len(argv) == 2:
+        out, written = dep_patches.save_work(name, deps[name])
+        rel = os.path.relpath(out, ROOT) + "/"
+        if dep_patches.KEY not in deps[name]:
+            with open(MANIFEST, encoding="utf-8") as f:
+                text = f.read()
+            with open(MANIFEST, "w", encoding="utf-8") as f:
+                f.write(set_entry(text, name, {dep_patches.KEY: rel}))
+        sys.stdout.write(f"deps: wrote {len(written)} patches of [{name}] to {rel}; its next build applies them\n")
+        return 0
+    work = dep_patches.open_work(name, pristine(name, deps), dep_patches.files(deps[name]), upstream(name, deps))
+    sys.stdout.write(work + "\n")
+    sys.stderr.write(f"deps: edit and commit there (one commit per patch), then `./x deps patch {name} --save`\n")
+    return 0
 
 
 def adopt(name: str, d: dict[str, str], path: str, cache: str = "") -> str:
@@ -319,19 +415,21 @@ def link(root: str, dest: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in ("fetch", "list", "add", "bind"):
+    if not argv or argv[0] not in ("fetch", "list", "add", "bind", "build", "patch"):
         sys.stderr.write(__doc__ or "")
         return 2
-    if argv[0] == "bind":
+    if argv[0] in ("bind", "build"):
         import cdep_build  # it imports this module
-        return cdep_build.main(argv)
+        return cdep_build.main(argv if argv[0] == "bind" else argv[1:])
+    if argv[0] == "patch":
+        return main_patch(argv[1:])
     if argv[0] == "add":
         return main_add(argv[1:])
     deps = manifest()
     if argv[0] == "list":
         for name, d in deps.items():
-            pin = d["commit"] if is_git(d) else d["sha256"]
-            sys.stdout.write(f"{name} {d['version']} {pin[:12]} {d.get('build', 'git') if is_git(d) else d.get('build', '')}\n")
+            pin = "from:" + d["source"] if is_derived(d) else d["commit"][:12] if is_git(d) else d["sha256"][:12]
+            sys.stdout.write(f"{name} {d['version']} {pin} {d.get('build', 'git' if is_git(d) else '')}\n")
         return 0
     names, dest, cache, i = [], "", "", 1
     while i < len(argv):
@@ -349,7 +447,7 @@ def main(argv: list[str]) -> int:
         i += 1
     if dest and len(names) != 1:
         die("--link needs exactly one NAME")
-    for name in names or [n for n, d in deps.items() if not is_git(d)]:
+    for name in names or [n for n, d in primary(deps).items() if not is_git(d)]:
         root = fetch(name, deps, cache)
         if dest:
             link(root, dest)
