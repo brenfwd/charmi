@@ -262,7 +262,7 @@ def lld_shim_object(config: str) -> str:
         libc_dir, why = staticlink.find_libc(host_arch(), None)
         if libc_dir == "":
             raise RuntimeError(f"no LLVM-libc for {host_arch()} ({why}): run `make vendored`")
-        libcxx = build.libcxx_entry_path(host_arch(), build.cache_root(), libc_dir, False)
+        libcxx = host_libcxx(build, libc_dir)
         clang = build.ob.find_clang()
         flags = build.compile_flags(host_arch(), libc_dir, libcxx, build.ob.clang_resource_dir(clang), False).split()
     return compile_cached(clang, flags + ["-I" + include] + LLD_SHIM_FLAGS, LLD_SHIM, config,
@@ -353,6 +353,12 @@ def vendored_dirs() -> list[str]:
     return ["-L" + os.path.join(e, "lib") for e in entries if e != ""]
 
 
+def host_libcxx(build, libc_dir: str) -> str:
+    """The host's libc++ entry that `make vendored` built (the LTO one under CHARMI_LLVM_LTO=1, which is the only one
+    it builds then): its headers serve a native compile and lld links its bitcode archives into a native program."""
+    return build.libcxx_entry_path(host_arch(), build.cache_root(), libc_dir, build.lto_wanted())
+
+
 def probe_words(head: bool) -> list[str]:
     """A clang driver compile and link of a fully static C program over LLVM-libc, as the static entry's own
     programs are built: before the sources (``head``: target, LLVM-libc's headers only, ``-static`` start files) or
@@ -365,7 +371,7 @@ def probe_words(head: bool) -> list[str]:
     libc_dir, why = staticlink.find_libc(arch, None)
     if libc_dir == "":
         raise RuntimeError(f"no LLVM-libc for {arch} ({why}): run `make vendored`")
-    libcxx = build.libcxx_entry_path(arch, build.cache_root(), libc_dir, False)
+    libcxx = host_libcxx(build, libc_dir)
     if not head:
         return build.runtime_libs(arch, libc_dir, libcxx).split()
     resource = build.ob.clang_resource_dir(build.ob.find_clang())
