@@ -177,7 +177,10 @@ def fetch_source(src_dirs: tuple[str, ...] = SRC_DIRS, src_files: tuple[str, ...
 
 
 def pristine_source() -> str:
-    """The unpatched Linux tree (the deps.toml hook API: `./x deps patch llvm-static`)."""
+    """The unpatched tree this host builds from (the deps.toml hook API: `./x deps patch llvm-static`): on macOS with
+    the C++ runtime's sources."""
+    if host_os() == DARWIN:
+        return fetch_source(DARWIN_SRC_DIRS, DARWIN_SRC_FILES)
     return fetch_source()
 
 
