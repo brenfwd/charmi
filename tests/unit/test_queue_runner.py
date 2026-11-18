@@ -7,6 +7,7 @@ is a function the fake wait runs."""
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
@@ -134,7 +135,7 @@ class TrainTest(unittest.TestCase):
         return code, out.getvalue()
 
     def run_queue(self, once=False):
-        args = type("Args", (), {"once": once, "idle": 0})()
+        args = type("Args", (), {"once": once, "idle": 0, "forever": False})()
         with contextlib.redirect_stdout(io.StringIO()):
             return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None)
 
@@ -370,6 +371,54 @@ class AddTestsCheckTest(unittest.TestCase):
             code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True})())
         self.assertEqual(code, 2)
         self.assertIn("not targets: ./x test", err.getvalue())
+
+
+class EditAndServiceTest(unittest.TestCase):
+    """`./x queue edit` is seen by an Entry already loaded; the unit file is generated, never started here."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(tmp.name, "queue")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def queued(self, kind: str, tests: str):
+        path = os.path.join(qr.state(kind), "001-lane.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"lane": "lane", "tests": tests}, f)
+        return qr.Entry(path)
+
+    def test_a_loaded_entry_re_reads_its_tests(self):
+        for kind in ("pending", "train"):
+            entry = self.queued(kind, "std.a")
+            self.assertEqual(entry.tests, "std.a")
+            code = qr.cmd_edit(type("Args", (), {"lane": "origin/lane", "tests": "std.b -k x"})())
+            self.assertEqual(code, 0)
+            self.assertEqual(entry.tests, "std.b -k x")
+            os.remove(entry.path)
+            self.assertEqual(entry.tests, "std.b -k x")  # file gone: the last value read
+
+    def test_edit_refuses_a_command_and_an_unknown_lane(self):
+        self.queued("pending", "std.a")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(qr.cmd_edit(type("Args", (), {"lane": "lane", "tests": "uv run x"})()), 2)
+            self.assertEqual(qr.cmd_edit(type("Args", (), {"lane": "nope", "tests": "std.a"})()), 1)
+
+    def test_the_unit_runs_the_runner_in_the_slice_without_an_idle_exit(self):
+        text = qr.unit_text("/src/charmi")
+        for line in ("WorkingDirectory=/src/charmi", "Slice=charmi.slice", "MemoryMax=8G", "Restart=on-failure",
+                     "ExecStart=/usr/bin/env python3 -I /src/charmi/tools/coord/queue_runner.py run --forever"):
+            self.assertIn(line, text.splitlines())
+
+    def test_install_unit_writes_the_file_once(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": home}), \
+                mock.patch.object(qr, "systemctl") as ctl, mock.patch.object(qr, "main_checkout", return_value="/m"):
+            self.assertTrue(qr.install_unit())
+            self.assertFalse(qr.install_unit())
+            with open(os.path.join(home, "systemd", "user", qr.SERVICE), encoding="utf-8") as f:
+                self.assertEqual(f.read(), qr.unit_text("/m"))
+            ctl.assert_called_once_with("daemon-reload")
 
 
 class SpotRunsTest(unittest.TestCase):
