@@ -100,7 +100,21 @@ def venv_tool(name: str) -> str:
     return found
 
 
+def default_sdkroot() -> None:
+    """macOS: ``$SDKROOT`` from ``xcrun`` when unset.  Apple's clang finds the SDK itself; an upstream clang (the
+    release job's LLVM tarball) finds no <stdio.h> without it.  Set in this process, so every compile it runs sees it."""
+    if sys.platform != "darwin" or os.environ.get("SDKROOT", "") != "":
+        return
+    try:
+        sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return
+    if sdk != "":
+        os.environ["SDKROOT"] = sdk
+
+
 def find_clang() -> str:
+    default_sdkroot()
     env_cc = os.environ.get("CC", "").strip()
     if env_cc != "" and "clang" in os.path.basename(env_cc.split()[0]):
         return env_cc.split()[0]
