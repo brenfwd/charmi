@@ -102,6 +102,27 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(words, (["--static"] if sys.platform.startswith("linux") else []) + tail)
         self.assertEqual(llvm_config.charmc_words(["-lLLVMCore"], "cc"), ["--link-arg=-lLLVMCore"])
 
+    def test_probes_use_the_libcxx_make_vendored_built(self) -> None:
+        # Under CHARMI_LLVM_LTO=1 (the release) `make vendored` builds only the LTO libc++; the bootstrap's struct
+        # stat probe and the lld shim named the non-LTO one and failed (release.yml, x86_64-linux).
+        seen = []
+
+        class Build:
+            @staticmethod
+            def cache_root() -> str:
+                return "/cache"
+
+            @staticmethod
+            def lto_wanted() -> bool:
+                return True
+
+            @staticmethod
+            def libcxx_entry_path(arch: str, cache: str, libc_dir: str, lto: bool) -> str:
+                seen.append(lto)
+                return "/entry"
+        self.assertEqual(llvm_config.host_libcxx(Build, "/libc"), "/entry")
+        self.assertEqual(seen, [True])
+
 
 class DarwinRecipeTests(unittest.TestCase):
     """The macOS path's cmake arguments and entry, built on any host (no real build)."""

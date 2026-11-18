@@ -99,11 +99,11 @@ def libc_entry(arch: str) -> tuple[str, str]:
 
 
 def built_against_libc(entry_path: Callable[[str, str, str], str], arch: str, cache: str) -> tuple[str, str]:
-    """The entry of a library built against ``arch``'s LLVM-libc (the newest one, as the builders pick it), or
-    against the system's (``host``) or the wasi-sdk's (``wasm32``)."""
+    """The entry of a library built against ``arch``'s pinned LLVM-libc (``libc_entry``, which ``run_tool`` hands
+    the builders), or against the system's (``host``) or the wasi-sdk's (``wasm32``)."""
     libc_dir = ""
     if arch not in (HOST, awslc_build.WASM32):
-        libc_dir, _ = staticlink.find_libc(arch, None)
+        libc_dir, _ = libc_entry(arch)
         if libc_dir == "":
             return "", "needs LLVM-libc first"
     if arch == awslc_build.WASM32 and not wasi_sdk.installed(wasi_sdk.sdk_dir(wasi_sdk.cache_dir())):
@@ -229,10 +229,22 @@ def report(targets_: list[str], host: str) -> list[tuple[Step, str, str]]:
     return out
 
 
+def builder_env(step: Step) -> dict[str, str]:
+    """The environment of ``step``'s builder: a Linux entry is built against the pinned LLVM-libc.  Without it the
+    builders take the cache's most vendored one (staticlink.find_libc), which after a recipe change (a new patch) is
+    the stale entry a restored CI cache still holds."""
+    env = dict(os.environ)
+    if os_of(step.target) == "linux" and "--arch" in step.args:
+        entry, _ = libc_entry(step.args[step.args.index("--arch") + 1])
+        if entry:
+            env[staticlink.LIBC_ENV] = entry
+    return env
+
+
 def run_tool(step: Step) -> int:
     cmd = [sys.executable, os.path.join(HERE, step.tool)] + step.args
     print("vendored: " + step.target + ": building " + step.label + " (" + " ".join(cmd[1:]) + ")", flush=True)
-    return subprocess.run(cmd, check=False).returncode
+    return subprocess.run(cmd, check=False, env=builder_env(step)).returncode
 
 
 def fetch_sources() -> int:
