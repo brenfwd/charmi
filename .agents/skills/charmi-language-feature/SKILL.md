@@ -9,7 +9,17 @@ description: >-
 
 # A language feature is done when it is pleasant to use
 
-Correct is not enough (user, 2026-11-07). The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
+Correct is not enough (user, 2026-11-07). The bar is **MAGICAL** (user, 2026-11-16; std.wire is the reference):
+
+- **M**inimal ceremony: the common case is one line.
+- **A**ccurate errors: at the user's token, with the fix as `help`.
+- **G**enerated boilerplate: comptime writes it, not the user.
+- **I**nescapable safety: misuse does not compile.
+- **C**omposable: hobby to Google scale through the same API (progressive disclosure, seams).
+- **A**utocompleted: the language server knows every generated name and signature.
+- **L**ean output: pay only for what is used (binary size, no unused libraries).
+
+The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
 
 1. **Before/after on real code.** The feature applied to existing code (`examples/minecraft`, `std`, `tests/run`,
    `charmc`) beside what it replaces; the "after" is clearly shorter or clearer. If it is not, change the design,
