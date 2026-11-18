@@ -100,9 +100,10 @@ OPTIONS = (
 
 LINUX, DARWIN = "linux", "darwin"
 # macOS: every Mach-O object is position-independent, ld64 links no `-static` executable, libclang's archive is built
-# only on request once PIC is on, and the shared libraries PIC would add (libLTO, libRemarks) are not wanted.
+# only on request once PIC is on, and the shared libraries PIC would add (libLTO, libRemarks) are not wanted.  LZMA is
+# off: CMake would find Homebrew's xz and the entry would need `-llzma` (a dylib) in every charmc link.
 DARWIN_OVERRIDES = {"LLVM_ENABLE_PIC": "ON", "LLVM_BUILD_STATIC": "OFF", "LIBCLANG_BUILD_STATIC": "ON",
-                    "LLVM_TOOL_LTO_BUILD": "OFF", "LLVM_TOOL_REMARKS_SHLIB_BUILD": "OFF"}
+                    "LLVM_TOOL_LTO_BUILD": "OFF", "LLVM_TOOL_REMARKS_SHLIB_BUILD": "OFF", "LLVM_ENABLE_LZMA": "OFF"}
 DARWIN_SRC_DIRS = SRC_DIRS + ("libcxx", "libcxxabi", "runtimes")
 DARWIN_SRC_FILES = SRC_FILES + ("libcxx/include/__config_site.in", "libcxxabi/src/cxa_exception.cpp")
 # The macOS C++ runtime the entry carries (stage 1): static only, libSystem's unwinder.
