@@ -18,6 +18,7 @@ import std.collections.List
 import std.crypto.error
 import std.crypto.error.CryptoError
 import std.crypto.keys.KeyKind
+import std.crypto.keys.PrivateKey
 import std.crypto.keys.PublicKey
 import std.crypto.pem
 import std.mem
@@ -481,10 +482,270 @@ pub const Cert = linear struct {
         Ok(out)
     }
 
+    /// A self-signed certificate for `key` (a root: `role: .Ca`):
+    /// `Cert.self_signed(alloc, &x509.CertSpec { common_name: "dev CA", role: .Ca, not_before: t, not_after: t + DAY }, &key)?`.
+    pub fn self_signed(alloc: Allocator, spec: &CertSpec, key: &PrivateKey) CryptoError!Cert {
+        let public = key.public()?
+        let r = new_cert(alloc, spec, &public, None, key)
+        public.deinit()
+        r
+    }
+
+    /// A certificate for `subject` issued by this CA certificate, signed with `issuer_key` (this certificate's
+    /// private key): `ca.issue(alloc, &spec, &leaf_key.public()?, &ca_key)?`.
+    pub fn issue(
+        self: &Self,
+        alloc: Allocator,
+        spec: &CertSpec,
+        subject: &PublicKey,
+        issuer_key: &PrivateKey,
+    ) CryptoError!Cert {
+        new_cert(alloc, spec, subject, Some(self.x), issuer_key)
+    }
+
+    /// Appends the PEM text (`-----BEGIN CERTIFICATE-----`).
+    pub fn to_pem(self: &Self, out: &mut List(u8)) CryptoError!void {
+        let bio = pem.bio_new()?
+        // SAFETY: `bio` and `self.x` are live.
+        let ok = unsafe { c.PEM_write_bio_X509(bio, self.x) }
+        var r: CryptoError!void = Ok()
+        if ok != 1 { r = Err(x509_failure()) } else { r = pem.bio_take(bio, out) }
+        pem.bio_free(bio)
+        r
+    }
+
     /// Releases this handle.
     pub fn deinit(self: Self) void {
         let Cert { x } = self
         free_cert(x)
+    }
+}
+
+// -- issuing certificates -----------------------------------------------------------
+
+/// What a certificate made by `Cert.self_signed` / `Cert.issue` is for.
+pub const CertRole = enum {
+    /// A certificate authority: `CA:TRUE`, signs certificates (path length 0).
+    Ca,
+    /// A TLS server leaf (`serverAuth`).
+    TlsServer,
+    /// A TLS client leaf (`clientAuth`).
+    TlsClient,
+}
+
+/// What `Cert.self_signed` and `Cert.issue` put in a certificate.  Times are POSIX seconds: std.crypto
+/// never reads a clock, so a test issues an already-expired certificate by passing past times.
+pub const CertSpec = struct {
+    pub common_name: []u8,
+    pub role: CertRole,
+    pub not_before: i64,
+    pub not_after: i64,
+    /// DNS subject alternative names (`localhost`).
+    pub dns: [][]u8 = &[],
+    /// IP subject alternative names, as text (`127.0.0.1`, `::1`).
+    pub ips: [][]u8 = &[],
+    /// URI subject alternative names (a SPIFFE id: `spiffe://dev.local/user/1000`).
+    pub uris: [][]u8 = &[],
+}
+
+// X.509 v3 is version number 2.
+const X509_V3: i64 = 2
+// The serial is 63 random bits (positive, below 2^63, never 0).
+const SERIAL_BYTES: usize = 8
+
+fn x509_failure() CryptoError { error.take(CryptoError.BadKey) }
+
+fn is_bad_san(name: []u8) bool {
+    name.len == 0 or mem.index_of(name, b',').is_some() or mem.index_of(name, 0).is_some()
+}
+
+// The `subjectAltName` value aws-lc's config syntax reads: `DNS:a,IP:b,URI:c`.
+fn san_text(spec: &CertSpec, out: &mut List(u8)) CryptoError!void {
+    for name in spec.dns { add_san_text("DNS:", name, out)? }
+    for name in spec.ips { add_san_text("IP:", name, out)? }
+    for name in spec.uris { add_san_text("URI:", name, out)? }
+    Ok()
+}
+
+fn add_san_text(prefix: []u8, name: []u8, out: &mut List(u8)) CryptoError!void {
+    if is_bad_san(name) { return Err(CryptoError.BadEncoding) }
+    if out.len() > 0 { push_text(out, ",")? }
+    push_text(out, prefix)?
+    push_text(out, name)
+}
+
+fn push_text(out: &mut List(u8), text: []u8) CryptoError!void {
+    match out.extend_from_slice(text) {
+        Ok(_) => Ok(),
+        Err(_) => Err(pem.oom()),
+    }
+}
+
+fn set_serial(x: *mut c.X509) CryptoError!void {
+    var bytes: [SERIAL_BYTES]u8 = [0u8] ** SERIAL_BYTES
+    // SAFETY: `bytes` is SERIAL_BYTES writable bytes.
+    let ok = unsafe {
+        c.RAND_bytes(@bit_cast(*mut u8, &mut bytes as *mut [SERIAL_BYTES]u8), SERIAL_BYTES)
+    }
+    if ok != 1 { return Err(error.take(CryptoError.Rng)) }
+    var v: u64 = 0
+    for b in bytes { v = (v << 8) | (b as u64) }
+    // SAFETY: `x` is live; the serial is owned by `x`.
+    let serial = unsafe { c.X509_get_serialNumber(x) } ?? return Err(x509_failure())
+    if unsafe { c.ASN1_INTEGER_set_uint64(serial, (v >> 1) | 1) } != 1 {
+        return Err(x509_failure())
+    }
+    Ok()
+}
+
+fn set_validity(x: *mut c.X509, spec: &CertSpec) CryptoError!void {
+    if spec.not_after <= spec.not_before { return Err(CryptoError.InvalidLength) }
+    // SAFETY: `x` is live; both times are owned by `x`.
+    unsafe {
+        let from = c.X509_getm_notBefore(x) ?? return Err(x509_failure())
+        let _ = c.ASN1_TIME_set_posix(from, spec.not_before) ?? return Err(x509_failure())
+        let to = c.X509_getm_notAfter(x) ?? return Err(x509_failure())
+        let _ = c.ASN1_TIME_set_posix(to, spec.not_after) ?? return Err(x509_failure())
+    }
+    Ok()
+}
+
+fn set_common_name(x: *mut c.X509, cn: []u8) CryptoError!void {
+    if cn.len == 0 { return Err(CryptoError.InvalidLength) }
+    let len = isize.try_from(cn.len) ?? return Err(CryptoError.InvalidLength)
+    // SAFETY: `x` is live; the name belongs to `x`; "CN\0" is NUL-terminated; `cn` is `len` bytes.
+    unsafe {
+        let name = c.X509_get_subject_name(x) ?? return Err(x509_failure())
+        let field = @bit_cast(*i8, "CN\0".ptr)
+        if c.X509_NAME_add_entry_by_txt(name, field, c.MBSTRING_UTF8, cn.ptr, len, 0 - 1, 0) != 1 {
+            return Err(x509_failure())
+        }
+    }
+    Ok()
+}
+
+// Adds the extension `name` (NUL-terminated) with the config-syntax `value` (NUL-terminated).
+fn add_extension(x: *mut c.X509, ctx: &c.X509V3_CTX, name: []u8, value: []u8) CryptoError!void {
+    // SAFETY: the context and `x` are live; both strings end in NUL; `ext` is freed once.
+    unsafe {
+        let ext = c.X509V3_EXT_nconf(
+            @bit_cast(*c.CONF, 0usize),
+            ctx as *c.X509V3_CTX,
+            @bit_cast(*i8, name.ptr),
+            @bit_cast(*i8, value.ptr),
+        )
+            ?? return Err(error.take(CryptoError.BadEncoding))
+        let ok = c.X509_add_ext(x, ext, 0 - 1)
+        c.X509_EXTENSION_free(ext)
+        if ok != 1 { return Err(x509_failure()) }
+    }
+    Ok()
+}
+
+fn add_extensions(
+    alloc: Allocator,
+    x: *mut c.X509,
+    issuer: *mut c.X509,
+    spec: &CertSpec,
+) CryptoError!void {
+    var ctx = c.X509V3_CTX {
+        flags: 0,
+        issuer_cert: None,
+        subject_cert: None,
+        subject_req: None,
+        crl: None,
+        db: None,
+    }
+    // SAFETY: `ctx` is ours; the certificates are live for the extension calls below.
+    unsafe {
+        c.X509V3_set_ctx(
+            &mut ctx as *mut c.X509V3_CTX,
+            issuer,
+            x,
+            @bit_cast(*c.X509_REQ, 0usize),
+            @bit_cast(*c.X509_CRL, 0usize),
+            0,
+        )
+    }
+    match spec.role {
+        CertRole.Ca => {
+            add_extension(x, &ctx, "basicConstraints\0", "critical,CA:TRUE,pathlen:0\0")?
+            add_extension(x, &ctx, "keyUsage\0", "critical,keyCertSign,cRLSign\0")?
+        },
+        CertRole.TlsServer => {
+            add_extension(x, &ctx, "basicConstraints\0", "critical,CA:FALSE\0")?
+            add_extension(x, &ctx, "keyUsage\0", "critical,digitalSignature\0")?
+            add_extension(x, &ctx, "extendedKeyUsage\0", "serverAuth\0")?
+        },
+        CertRole.TlsClient => {
+            add_extension(x, &ctx, "basicConstraints\0", "critical,CA:FALSE\0")?
+            add_extension(x, &ctx, "keyUsage\0", "critical,digitalSignature\0")?
+            add_extension(x, &ctx, "extendedKeyUsage\0", "clientAuth\0")?
+        },
+    }
+    add_extension(x, &ctx, "subjectKeyIdentifier\0", "hash\0")?
+    if issuer != x { add_extension(x, &ctx, "authorityKeyIdentifier\0", "keyid:always\0")? }
+    var sans = List(u8).init(alloc)
+    defer sans.deinit()
+    san_text(spec, &mut sans)?
+    if sans.len() == 0 { return Ok() }
+    push_text(&mut sans, "\0")?
+    add_extension(x, &ctx, "subjectAltName\0", sans.as_slice())
+}
+
+fn sign_cert(x: *mut c.X509, signer: &PrivateKey) CryptoError!void {
+    // Ed25519 signs the whole certificate with no separate digest.
+    // SAFETY: a static digest table, or NULL for Ed25519; `x` and the key are live.
+    unsafe {
+        let md = if signer.kind() == KeyKind.Ed25519 {
+            @bit_cast(*c.EVP_MD, 0usize)
+        } else {
+            c.EVP_sha256() ?? return Err(x509_failure())
+        }
+        if c.X509_sign(x, signer.raw(), md) <= 0 { return Err(x509_failure()) }
+    }
+    Ok()
+}
+
+fn fill_cert(
+    alloc: Allocator,
+    x: *mut c.X509,
+    spec: &CertSpec,
+    subject: &PublicKey,
+    issuer: *mut c.X509,
+    signer: &PrivateKey,
+) CryptoError!void {
+    // SAFETY: `x` is live.
+    if unsafe { c.X509_set_version(x, X509_V3) } != 1 { return Err(x509_failure()) }
+    set_serial(x)?
+    set_validity(x, spec)?
+    set_common_name(x, spec.common_name)?
+    // SAFETY: both certificates are live; aws-lc copies the issuer's name and takes a key reference.
+    unsafe {
+        let issuer_name = c.X509_get_subject_name(issuer) ?? return Err(x509_failure())
+        if c.X509_set_issuer_name(x, issuer_name) != 1 { return Err(x509_failure()) }
+        if c.X509_set_pubkey(x, subject.raw()) != 1 { return Err(x509_failure()) }
+    }
+    add_extensions(alloc, x, issuer, spec)?
+    sign_cert(x, signer)
+}
+
+// A new certificate for `subject`, issued by `issuer` (None: self-signed) and signed with `signer`.
+fn new_cert(
+    alloc: Allocator,
+    spec: &CertSpec,
+    subject: &PublicKey,
+    issuer: ?*mut c.X509,
+    signer: &PrivateKey,
+) CryptoError!Cert {
+    // SAFETY: a fresh certificate or NULL.
+    let x = unsafe { c.X509_new() } ?? return Err(error.take(CryptoError.Rng))
+    match fill_cert(alloc, x, spec, subject, issuer ?? x, signer) {
+        Ok(_) => Ok(Cert { x: x }),
+        Err(e) => {
+            free_cert(x)
+            Err(e)
+        },
     }
 }
 
@@ -1097,6 +1358,87 @@ fn is_bad_encoding_roots(r: CryptoError!Roots) bool {
             false
         },
         Err(CryptoError.BadEncoding) => true,
+        Err(_) => false,
+    }
+}
+
+// 2026-01-01T00:00:00Z and one day, for issued test certificates.
+const T2026: i64 = 1767225600
+const DAY: i64 = 86400
+
+fn test_spec(cn: []u8, role: CertRole, not_before: i64, not_after: i64) CertSpec {
+    CertSpec { common_name: cn, role: role, not_before: not_before, not_after: not_after }
+}
+
+test "issued certificates: a CA, a leaf with SANs, verified; a past validity reads as expired" (
+    alloc: Allocator,
+) {
+    let key = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer key.deinit()
+    let ca = Cert.self_signed(
+        alloc,
+        &test_spec("Dev CA", CertRole.Ca, T2026, T2026 + 365 * DAY),
+        &key,
+    )?
+    defer ca.deinit()
+    var leaf_spec = test_spec("localhost", CertRole.TlsServer, T2026, T2026 + DAY)
+    leaf_spec.dns = &["localhost"]
+    leaf_spec.ips = &["127.0.0.1", "::1"]
+    leaf_spec.uris = &["spiffe://dev.local/user/1000"]
+    let public = key.public()?
+    defer public.deinit()
+    let leaf = ca.issue(alloc, &leaf_spec, &public, &key)?
+    defer leaf.deinit()
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    leaf.to_pem(&mut text)?
+    let names = leaf.sans(alloc)?
+    defer names.deinit()
+    testing.expect(names.len() == 4 and names.value(0) == "localhost")?
+    testing.expect(names.kind(1) == SanKind.Ip and names.value(1) == [127u8, 0u8, 0u8, 1u8])?
+    testing.expect(leaf.matches_host("localhost"))?
+    let id = leaf.spiffe_id(alloc)? ?? return Err(testing.fail("no SPIFFE id"))
+    defer id.deinit()
+    testing.expect(id.trust_domain() == "dev.local")?
+    var roots = Roots.empty()?
+    defer roots.deinit()
+    roots.add(&ca)?
+    var chain = Chain.from_pem(alloc, text.as_slice())?
+    defer chain.deinit()
+    let path = match roots.verify(alloc, &chain, Purpose.TlsServer, T2026 + 60) {
+        Ok(p) => p,
+        Err(_) => return Err(testing.fail("an issued leaf did not verify")),
+    }
+    path.deinit()
+    testing.expect(
+        is_reason(
+            roots.verify(alloc, &chain, Purpose.TlsServer, T2026 + 2 * DAY),
+            VerifyReason.Expired,
+        ),
+    )?
+    // A server certificate is no client certificate.
+    testing.expect(
+        verify_reason(roots.verify(alloc, &chain, Purpose.TlsClient, T2026 + 60)) is Some(_),
+    )?
+}
+
+test "an issued SAN with a comma, or an empty validity, is refused" (alloc: Allocator) {
+    let key = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer key.deinit()
+    var spec = test_spec("x", CertRole.TlsClient, T2026, T2026 + DAY)
+    spec.dns = &["a,DNS:evil"]
+    testing.expect(is_bad_encoding(Cert.self_signed(alloc, &spec, &key)))?
+    let backwards = test_spec("x", CertRole.TlsClient, T2026, T2026)
+    testing.expect(is_invalid_length(Cert.self_signed(alloc, &backwards, &key)))?
+}
+
+fn is_invalid_length(r: CryptoError!Cert) bool {
+    match r {
+        Ok(c0) => {
+            c0.deinit()
+            false
+        },
+        Err(CryptoError.InvalidLength) => true,
         Err(_) => false,
     }
 }
