@@ -9,10 +9,7 @@ Autocompleted, Lean output) plus compile speed.
 
 - **Macro-made struct cannot name its own members unqualified** (M, Opus; repro tests/backlog/macro_struct_member_scope.charmi): in a `quote`d `struct { fn make() .. pub fn run() i32 { make().n } }` `make` is N001, `Self.make()` works.  `StructType.hygiene` (D-190) misses the type's own scope; examples/orm works around it.
 - **Two fibers on one fd** (S, Sonnet; tests/backlog/6i_two_waiters_one_fd.charmi, D-400): Linux gives the second `IoError`, macOS kqueue replaces the first registration so the first waiter hangs; refuse uniformly (waiter per descriptor in the scheduler).
-- **`?comptime_int`** (S, Sonnet; D-2840): `==` is T007 and `x is Some(5)` is T001 (`sema/pattern.charmi` `int_pattern` has no `ComptimeInt` arm).  Repro: `const A: ?comptime_int = Some(5)`; `comptime if A is Some(5) { .. }`.
 - **Two-phase borrows** (M, Opus): reading a Copy field of a base passed `&mut` in the same call is B001 (`f(x.s, x.s.n)`, `x.s: &mut S`; 4 sites in codegen.charmi); a method receiver is accepted.
-- **P005 after `and`** (S, Sonnet): `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P005 (the second length's equality with `xs.len` is dropped at the `and` join; the slice form is proven).
-- **Shadowed import alias** (S, Sonnet; 8zb, D-1373): a local silently shadows `import a.b as x` that the same function uses; warn, and let a module name itself by full path (N001 today).
 
 ## Prioritized list
 
