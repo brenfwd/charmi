@@ -66,3 +66,8 @@ Platform and tooling
 36. **Remote build cache / workspaces** (L, Opus; D-3101): prefetch of a `--variants` build's `obj` entries (codegen split from emission across variants) and other members' `build` keys; one compile of a shared path dependency across members (per-module cache entries, 12b); `build --variants` stays `obj`-only until measured (D-2804).
 37. **`getaddrinfo` on LLVM-libc** (M, Opus; D-456): no DNS over TCP after TC, no EDNS0, no RFC 6724 ordering, ignores `AI_ADDRCONFIG` (repro: a name with more than 16 addresses); upstream third_party/patches/llvm-libc (each needs `libc/test/src/` tests; 0008 correctly rounded `sinh` / `cosh` / `tanh`); drop each patch once a pinned release has it.
 38. **Charmc gaps**: audit items in docs/checklists/phase8zc-m4-triage.md (`@unittest.expectedFailure` markers, grep `charmc gap`); comptime `read` deep copies (8zb item 7 audit).
+
+
+## Future work (not scheduled)
+
+- **`charmi.llvm` official package** (L, Opus): raw LLVM C API bindings + safe IR builder, ORC JIT, `clang.compile_c`, `lld.link`; outside core std, static, embedded in release charmc.  Design and slices: docs/decisions/unassigned/charmi-llvm-package.md.
