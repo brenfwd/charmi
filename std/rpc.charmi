@@ -188,6 +188,35 @@ pub fn TestIdentity(comptime Role: type) type {
     }
 }
 
+/// Roles for the peer named `peer` (its SPIFFE id, as `Peer.name` gives it), or for every authenticated peer when
+/// `peer` is `ANY_PEER`.  The certificate says who a network peer is; the grants given to `Server.run` /
+/// `accept_one` say what that peer may do (a peer matching none holds no role).  The first grant naming the peer
+/// wins, else the first for `ANY_PEER`.
+///
+///     server.run(&mut lis, &[rpc.Grant(KvRole) { peer: rpc.ANY_PEER, roles: &[KvRole.Reader, KvRole.Writer] }])?
+pub fn Grant(comptime Role: type) type {
+    return struct {
+        pub peer: []u8,
+        pub roles: []Role,
+    }
+}
+
+/// `Grant.peer` for every authenticated peer.
+pub const ANY_PEER = "*"
+
+fn roles_of(comptime Role: type, grants: []Grant(Role), name: []u8) []Role {
+    var any: []Role = &[]
+    var found_any = false
+    for g in grants {
+        if g.peer == name { return g.roles }
+        if not found_any and g.peer == ANY_PEER {
+            any = g.roles
+            found_any = true
+        }
+    }
+    any
+}
+
 /// The SHA-256 digest of a certificate's SubjectPublicKeyInfo: the identity of an mTLS peer, stable across
 /// reissued certificates for the same key.
 pub const SpkiDigest = [32]u8
@@ -1440,25 +1469,37 @@ pub fn Server(comptime B: type) type {
 
         /// Accepts one connection on `listener` and answers its calls until the peer closes it; a failure of that
         /// connection (an oversized frame, a reset) is the result.  `rpc.listen` made the listener.
-        pub fn accept_one(self: &mut Self, listener: &mut Listener) Error!void {
+        pub fn accept_one(
+            self: &mut Self,
+            listener: &mut Listener,
+            grants: []Grant(B.Def.Roles) = &[],
+        ) Error!void {
             let raw = listener.socket.accept()?
-            self.serve_accepted(listener.secure(self.alloc, raw, self.max_frame)?)
+            self.serve_accepted(listener.secure(self.alloc, raw, self.max_frame)?, grants)
         }
 
         /// Serves connections one after another until accepting fails.  A connection that misbehaves is dropped;
         /// the server goes on.
-        pub fn run(self: &mut Self, listener: &mut Listener) Error!void {
+        pub fn run(
+            self: &mut Self,
+            listener: &mut Listener,
+            grants: []Grant(B.Def.Roles) = &[],
+        ) Error!void {
             loop {
                 let raw = listener.socket.accept()?
                 // A failed handshake (an unknown client certificate) drops that connection only.
                 match listener.secure(self.alloc, raw, self.max_frame) {
-                    Ok(accepted) => { let _ = self.serve_accepted(accepted) },
+                    Ok(accepted) => { let _ = self.serve_accepted(accepted, grants) },
                     Err(_) => {},
                 }
             }
         }
 
-        fn serve_accepted(self: &mut Self, accepted: Accepted) Error!void {
+        fn serve_accepted(
+            self: &mut Self,
+            accepted: Accepted,
+            grants: []Grant(B.Def.Roles),
+        ) Error!void {
             let Accepted { conn, name, how } = accepted
             var c = conn
             let authenticated = match how {
@@ -1467,7 +1508,11 @@ pub fn Server(comptime B: type) type {
             }
             let peer = Peer(B.Def.Roles) {
                 name: if authenticated { name.as_slice() } else { "anonymous" },
-                roles: &[],
+                roles: if authenticated {
+                    roles_of(B.Def.Roles, grants, name.as_slice())
+                } else {
+                    &[]
+                },
                 authenticated: authenticated,
                 how: how,
             }
@@ -1899,6 +1944,17 @@ const TestStore = struct {
 
 fn as_peer(roles: []TestRole) ClientOptions(TestRole) {
     ClientOptions(TestRole) { identity: TestIdentity(TestRole) { name: "alice", roles: roles } }
+}
+
+test "grants: the peer's own grant, else ANY_PEER's, else no role" {
+    let table = [
+        Grant(TestRole) { peer: "spiffe://x/ci", roles: &[TestRole.Reader] },
+        Grant(TestRole) { peer: ANY_PEER, roles: &[TestRole.Reader, TestRole.Writer] },
+    ]
+    testing.expect_eq(usize, 1, roles_of(TestRole, &table, "spiffe://x/ci").len)?
+    testing.expect_eq(usize, 2, roles_of(TestRole, &table, "spiffe://x/alice").len)?
+    testing.expect_eq(usize, 0, roles_of(TestRole, &[], "spiffe://x/alice").len)?
+    Ok()
 }
 
 test "a kv round trip: results, the service's own errors, several parameters" {

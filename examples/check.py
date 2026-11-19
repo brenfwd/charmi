@@ -304,6 +304,19 @@ def static_libc_note(name=""):
         return "no LLVM-libc in `" + root + "` (`uv run python tools/llvm_libc_build.py`)"
 
 
+def static_problem(exe):
+    """Why the `--static` executable `exe` is not a static-PIE, or None (also when readelf is missing)."""
+    if shutil.which("readelf") is None:
+        return None
+    hdr = subprocess.run(["readelf", "-l", exe], capture_output=True, text=True).stdout
+    if "INTERP" in hdr:
+        return "[--static] the executable has a program interpreter"
+    head = subprocess.run(["readelf", "-h", exe], capture_output=True, text=True).stdout
+    if "DYN (Position-Independent" not in head:
+        return "[--static] the executable is not a static-PIE (phase 7f, D-503)"
+    return None
+
+
 def check_static(path):
     """`--static` build of ``path`` (one of STATIC_EXAMPLES): a real static
     executable that prints what the dynamic one does; None, or what went wrong."""
@@ -320,13 +333,9 @@ def check_static(path):
         comp = compile(["build", path, "--static", "-o", exe], ROOT, TIMEOUT, tmp)
         if comp.returncode != 0:
             return f"[--static] exit status {comp.returncode}\n{comp.stdout}{comp.stderr}"
-        if shutil.which("readelf") is not None:
-            hdr = subprocess.run(["readelf", "-l", exe], capture_output=True, text=True).stdout
-            if "INTERP" in hdr:
-                return "[--static] the executable has a program interpreter"
-            head = subprocess.run(["readelf", "-h", exe], capture_output=True, text=True).stdout
-            if "DYN (Position-Independent" not in head:
-                return "[--static] the executable is not a static-PIE (phase 7f, D-503)"
+        problem = static_problem(exe)
+        if problem is not None:
+            return problem
         proc = run_like_charmc_run(comp, exe, ROOT)
         if proc.returncode != 0:
             return f"[--static] exit status {proc.returncode}\n{proc.stderr}"
@@ -450,6 +459,30 @@ def check_application(app):
         test = compile(["test"], pkg_dir, TIMEOUT, tmp)
         if test.returncode != 0 or "test result: ok." not in test.stdout:
             return f"[test] exit status {test.returncode}\n{test.stdout}{test.stderr}"
+    return None
+
+
+# examples/notes: the notes service and its client (README.md), two programs over the `api` package.  Each is built
+# with `--leak-check` and, where LLVM-libc is cached, `--static`; `charmc test` runs the store's tests.  Running them
+# against each other (mTLS over loopback) is tests/unit/test_notes_example.py.
+NOTES_PROGRAMS = ["notes/notesd", "notes/notes"]
+
+
+def check_notes_program(pkg_dir):
+    """`pkg_dir` builds with `--leak-check` and, when LLVM-libc is cached, `--static` into a static-PIE."""
+    why = static_libc_note()
+    with tempfile.TemporaryDirectory(prefix="charmi-example-notes-") as tmp:
+        for flags in ([], ["--static"]):
+            if flags and why is not None:
+                print(f"note: {os.path.basename(pkg_dir)} not built --static: {why}", flush=True)
+                continue
+            exe = os.path.join(tmp, os.path.basename(pkg_dir) + "".join(flags))
+            comp = compile(["build", "--leak-check", "-o", exe] + flags, pkg_dir, TIMEOUT, tmp)
+            if comp.returncode != 0:
+                return f"[build {' '.join(flags)}] exit status {comp.returncode}\n{comp.stdout}{comp.stderr}"
+            problem = static_problem(exe) if flags else None
+            if problem is not None:
+                return problem
     return None
 
 
@@ -590,6 +623,9 @@ def check_all(workers, only=None):
     for rel in NETWORK_DEMOS:
         jobs.append((os.path.join(HERE, rel), check_package))
         jobs.append(((rel + " [charmc test]", rel), check_tests_pass))
+    for rel in NOTES_PROGRAMS:
+        jobs.append((os.path.join(HERE, rel), check_notes_program))
+    jobs.append((("notes/notesd [charmc test]", "notes/notesd"), check_tests_pass))
     for app in APPLICATIONS:
         jobs.append((app, check_application))
     if only is not None:

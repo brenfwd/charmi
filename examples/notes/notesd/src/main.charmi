@@ -1,0 +1,74 @@
+// notesd: the notes service (README.md).  Notes live in a SQLite file; clients are authenticated by mTLS with the
+// per-user dev CA (`rpc.listen`'s default), and the roles they hold come from `--reader` / the default grant.
+import notes_api.proto
+import std.cli
+import std.collections.List
+import std.env.Env
+import std.mem.Allocator
+import std.rpc
+import store.Store
+
+@cli.arg("The notes service: notes in SQLite, served over mTLS (the dev CA).", config = true)
+const Options = struct {
+    @cli.arg(
+        "Address to listen on: 127.0.0.1:PORT, or unix:/path",
+        default = "127.0.0.1:7878",
+        env = "NOTESD_LISTEN",
+    )
+    pub listen: []u8,
+    @cli.arg("SQLite database file", default = "notes.db", env = "NOTESD_DB") pub db: []u8,
+    @cli.arg(
+        "A peer (SPIFFE id) that may only read; every other peer reads and writes",
+        value_name = "PEER",
+    )
+    pub reader: [][]u8,
+    @cli.arg("Stop after serving N connections (tests, scripts); by default serve until killed")
+    pub connections: ?u32,
+}
+
+const Grant = rpc.Grant(proto.Role)
+const READ_ONLY = [proto.Role.Reader]
+const READ_WRITE = [proto.Role.Reader, proto.Role.Writer]
+
+// The read-only peers, then everyone else with both roles.
+fn grants(alloc: Allocator, readers: [][]u8) !List(Grant) {
+    var list = List(Grant).init(alloc)
+    errdefer list.deinit()
+    for peer in readers { list.push(Grant { peer: peer, roles: &READ_ONLY })? }
+    list.push(Grant { peer: rpc.ANY_PEER, roles: &READ_WRITE })?
+    Ok(list)
+}
+
+fn serve(env: &Env, opts: &Options, store: &mut Store) !void {
+    let listen = rpc.ServerOptions { listen: opts.listen }
+    var lis = rpc.listen(env, listen)?
+    defer lis.close()
+    var server = rpc.serve(env, proto.Notes.bind(store), listen)?
+    let table = grants(env.allocator(), opts.reader)?
+    defer table.deinit()
+    match lis.local_addr() {
+        Some(addr) => env.println("listening on {}", addr),
+        None => env.println("listening on {}", opts.listen),
+    }
+    match opts.connections {
+        Some(n) => {
+            var served: u32 = 0
+            while served < n {
+                server.accept_one(&mut lis, table.as_slice())?
+                served += 1
+            }
+            env.println("served {} connections", served)
+        },
+        None => server.run(&mut lis, table.as_slice())?,
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let opts = cli.parse(Options, &env)
+    var store = Store.open(env.allocator(), opts.db)?
+    let result = serve(&env, &opts, &mut store)
+    store.close()
+    result
+}
