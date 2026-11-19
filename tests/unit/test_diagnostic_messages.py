@@ -576,6 +576,25 @@ class GenericMessageFixTests(MessageTestCase):
         self.assertIn("found `E(u8).struct#2`", msgs[0])
         self.assertIn("found `F(u8)`", msgs[1])  # its result expression: named after the call
 
+    def test_t001_nominal_names_for_anon_derived_consts_and_tail_ctors(self):
+        src = (
+            "fn Service(comptime S: type) type { return struct { pub const Spec = S } }\n"
+            "fn Client(comptime Svc: type) type {\n"
+            "    const H = struct { tag: u8 }\n"
+            "    struct { tag: u8, h: H }\n"
+            "}\n"
+            "pub const Kv = Service(struct { pub a: u32 })\n"
+            "pub const Clock = Service(struct { pub b: u64 })\n"
+            "fn read(kv: &mut Client(Kv)) void {}\n"
+            "fn f(clock: &mut Client(Clock)) void {\n"
+            "    read(clock)\n"
+            "}\n"
+        )
+        d = self.only(src, "T001")
+        self.assertIn("expected `&mut Client(Kv)`, found `&mut Client(Clock)`", d.message)
+        self.assertNotIn("{struct@", d.message)
+        self.assertNotIn(".struct#", d.message)
+
     def test_c003_comes_before_instance_errors(self):
         src = TICKET
         for i in range(60):
