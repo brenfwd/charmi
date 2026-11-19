@@ -1,0 +1,661 @@
+// std.rpc.observe: distributed TraceContext, Observer seam, RPC metrics & rate-limited error logs
+// (D-3397 slice O1, D-3384).
+//
+//     import std.rpc
+//     import std.rpc.observe
+//
+// `TraceContext` is a fixed-size `std.wire` struct carried in every `rpc.Call` envelope and
+// propagated automatically through `CallCtx` / ambient call scope across outbound calls with zero
+// handler code.  `Observer` is the pluggable seam (`on_start` / `on_end`) for custom exporters,
+// `MetricsObserver` bridges any `std.metrics.Registry`, and `ErrorLogger` provides the hobby
+// default rate-limited structured error line.
+
+import std.crypto.random
+import std.heap
+import std.io
+import std.log
+import std.mem
+import std.metrics
+import std.str
+import std.str.num
+import std.sys
+import std.testing
+import std.time
+
+@intrinsic("heap.process_state")
+fn process_state() *mut u8
+
+// 8-byte atomic counter for fallback trace/span ID generation inside the free 0..992 prefix of
+// `heap.process_state()` (scope.charmi uses 0..964; signal/fuzz start at 992).
+const TRACE_COUNTER_AT: usize = 968
+
+fn next_id_word() u64 {
+    // SAFETY: byte 968 is 8-aligned inside the 16 KiB `heap.process_state()` global and reserved
+    // exclusively for `std.rpc.observe` trace/span IDs.
+    let raw = unsafe {
+        sys.atomic_add(
+            u64,
+            @bit_cast(*mut u64, process_state().add(TRACE_COUNTER_AT)),
+            1,
+            sys.RELAXED,
+        )
+    } +%
+        1
+    // SplitMix64 mixing so sequential IDs are well-distributed and never zero.
+    var z = raw *% 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    if z == 0 { 1 } else { z }
+}
+
+fn splitmix(seed: u64) u64 {
+    var z = seed +% 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    if z == 0 { 1 } else { z }
+}
+
+fn write_u64_be(dst: []mut u8, offset: usize, v: u64) void {
+    var i: usize = 0
+    while i < 8 {
+        let shift: u64 = (7 - i) as u64 * 8
+        if dst.get_mut(offset +% i) is Some(slot) { *slot = ((v >> shift) & 0xff).truncate(u8) }
+        i += 1
+    }
+}
+
+/// W3C Trace Context metadata carried in every `rpc.Call` wire envelope and `CallCtx`.
+/// All-zero `trace_id` means no trace context is present (`TraceContext.EMPTY`).
+pub const TraceContext = struct {
+    /// 128-bit W3C trace id (16 bytes; all-zero means empty).
+    pub trace_id: [16]u8 = [0u8] ** 16,
+    /// 64-bit W3C span id (8 bytes).
+    pub span_id: [8]u8 = [0u8] ** 8,
+    /// 64-bit parent span id (8 bytes; all-zero for a root span).
+    pub parent_span_id: [8]u8 = [0u8] ** 8,
+    /// W3C trace flags (bit 0 = sampled).
+    pub flags: u8 = 0,
+
+    pub const EMPTY: TraceContext = TraceContext {
+        trace_id: [0u8] ** 16,
+        span_id: [0u8] ** 8,
+        parent_span_id: [0u8] ** 8,
+        flags: 0,
+    }
+
+    /// True when no trace id is set.
+    pub fn is_empty(self: &Self) bool { self.trace_id == [0u8] ** 16 }
+
+    /// True when the W3C sampled flag (bit 0) is set.
+    pub fn is_sampled(self: &Self) bool { (self.flags & 1) != 0 }
+
+    /// Generates a new root trace using the OS cryptographic random source.
+    pub fn new_root(rng: &random.Random) io.IoError!TraceContext {
+        var tid: [16]u8 = [0u8] ** 16
+        var sid: [8]u8 = [0u8] ** 8
+        rng.fill(&mut tid)?
+        rng.fill(&mut sid)?
+        if tid == [0u8] ** 16 { tid[15] = 1 }
+        if sid == [0u8] ** 8 { sid[7] = 1 }
+        Ok(TraceContext {
+            trace_id: tid,
+            span_id: sid,
+            parent_span_id: [0u8] ** 8,
+            flags: 1,
+        })
+    }
+
+    /// Generates a new non-zero root trace without requiring a `Random` capability (used when an
+    /// outbound call starts outside any existing trace).
+    pub fn generate_root() TraceContext {
+        var tid: [16]u8 = [0u8] ** 16
+        var sid: [8]u8 = [0u8] ** 8
+        write_u64_be(&mut tid, 0, next_id_word())
+        write_u64_be(&mut tid, 8, next_id_word())
+        write_u64_be(&mut sid, 0, next_id_word())
+        TraceContext {
+            trace_id: tid,
+            span_id: sid,
+            parent_span_id: [0u8] ** 8,
+            flags: 1,
+        }
+    }
+
+    /// Deterministic root trace from `seed` (for repeatable tests).
+    pub fn from_seed(seed: u64) TraceContext {
+        let a = splitmix(seed)
+        let b = splitmix(a)
+        let c = splitmix(b)
+        var tid: [16]u8 = [0u8] ** 16
+        var sid: [8]u8 = [0u8] ** 8
+        write_u64_be(&mut tid, 0, a)
+        write_u64_be(&mut tid, 8, b)
+        write_u64_be(&mut sid, 0, c)
+        TraceContext {
+            trace_id: tid,
+            span_id: sid,
+            parent_span_id: [0u8] ** 8,
+            flags: 1,
+        }
+    }
+
+    /// Derives a child span in the same trace (`parent_span_id = self.span_id`, fresh `span_id`).
+    /// If `self` is empty, generates a fresh root trace.
+    pub fn child(self: &Self) TraceContext {
+        if self.is_empty() { return TraceContext.generate_root() }
+        var sid: [8]u8 = [0u8] ** 8
+        write_u64_be(&mut sid, 0, next_id_word())
+        if sid == self.span_id { sid[7] ^= 1 }
+        TraceContext {
+            trace_id: self.trace_id,
+            span_id: sid,
+            parent_span_id: self.span_id,
+            flags: self.flags,
+        }
+    }
+
+    /// Derives a child span with an explicit `span_id` (for deterministic tests).
+    pub fn child_with(self: &Self, span_id: [8]u8) TraceContext {
+        TraceContext {
+            trace_id: self.trace_id,
+            span_id: span_id,
+            parent_span_id: self.span_id,
+            flags: self.flags,
+        }
+    }
+
+    /// Formats `trace_id` as 32 lowercase hex ASCII bytes into `buf`.
+    pub fn trace_id_hex(self: &Self, buf: &mut [32]u8) []u8 {
+        encode_hex(&self.trace_id, buf)
+        let view: []u8 = buf
+        view
+    }
+
+    /// Formats `span_id` as 16 lowercase hex ASCII bytes into `buf`.
+    pub fn span_id_hex(self: &Self, buf: &mut [16]u8) []u8 {
+        encode_hex(&self.span_id, buf)
+        let view: []u8 = buf
+        view
+    }
+
+    /// Formats `parent_span_id` as 16 lowercase hex ASCII bytes into `buf`.
+    pub fn parent_span_id_hex(self: &Self, buf: &mut [16]u8) []u8 {
+        encode_hex(&self.parent_span_id, buf)
+        let view: []u8 = buf
+        view
+    }
+
+    /// Formats W3C `traceparent`: `"00-<32hex trace_id>-<16hex span_id>-<2hex flags>"` (55 bytes).
+    pub fn to_traceparent(self: &Self, buf: &mut [55]u8) []u8 {
+        buf[0] = 48  // '0'
+        buf[1] = 48  // '0'
+        buf[2] = 45  // '-'
+        var i: usize = 0
+        while i < 16 {
+            let b = self.trace_id[i]
+            buf[3 + i * 2] = hex_digit(b >> 4)
+            buf[4 + i * 2] = hex_digit(b & 15)
+            i += 1
+        }
+        buf[35] = 45  // '-'
+        i = 0
+        while i < 8 {
+            let b = self.span_id[i]
+            buf[36 + i * 2] = hex_digit(b >> 4)
+            buf[37 + i * 2] = hex_digit(b & 15)
+            i += 1
+        }
+        buf[52] = 45  // '-'
+        buf[53] = hex_digit(self.flags >> 4)
+        buf[54] = hex_digit(self.flags & 15)
+        let view: []u8 = buf
+        view
+    }
+
+    /// Parses a W3C `traceparent` header (`"00-<32hex>-<16hex>-<2hex>"`).  Returns `None` on
+    /// malformed syntax or all-zero trace_id / span_id.
+    pub fn parse_traceparent(text: []u8) ?TraceContext {
+        if text.len != 55 { return None }
+        if *(text.get(0) ?? &0u8) != 48 or *(text.get(1) ?? &0u8) != 48 { return None }
+        if *(text.get(2) ?? &0u8) != 45 or
+            *(text.get(35) ?? &0u8) != 45 or
+            *(text.get(52) ?? &0u8) != 45 {
+            return None
+        }
+        var tid: [16]u8 = [0u8] ** 16
+        var i: usize = 0
+        while i < 16 {
+            let hi = from_hex(*(text.get(3 + i * 2) ?? &0u8))?
+            let lo = from_hex(*(text.get(4 + i * 2) ?? &0u8))?
+            tid[i] = (hi << 4) | lo
+            i += 1
+        }
+        if tid == [0u8] ** 16 { return None }
+        var sid: [8]u8 = [0u8] ** 8
+        i = 0
+        while i < 8 {
+            let hi = from_hex(*(text.get(36 + i * 2) ?? &0u8))?
+            let lo = from_hex(*(text.get(37 + i * 2) ?? &0u8))?
+            sid[i] = (hi << 4) | lo
+            i += 1
+        }
+        if sid == [0u8] ** 8 { return None }
+        let fhi = from_hex(*(text.get(53) ?? &0u8))?
+        let flo = from_hex(*(text.get(54) ?? &0u8))?
+        Some(TraceContext {
+            trace_id: tid,
+            span_id: sid,
+            parent_span_id: [0u8] ** 8,
+            flags: (fhi << 4) | flo,
+        })
+    }
+
+    /// `std.str.Format`: writes the W3C `traceparent` representation.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        var buf: [55]u8 = [0u8] ** 55
+        w.write_all(self.to_traceparent(&mut buf))
+    }
+}
+
+fn hex_digit(nibble: u8) u8 {
+    let n = nibble & 15
+    if n < 10 { 48 +% n } else { 87 +% n }
+}
+
+fn from_hex(b: u8) ?u8 {
+    if b >= 48 and b <= 57 {
+        Some(b - 48)
+    } else if b >= 97 and b <= 102 {
+        Some(b - 87)
+    } else if b >= 65 and b <= 70 {
+        Some(b - 55)
+    } else {
+        None
+    }
+}
+
+fn encode_hex(src: []u8, dst: []mut u8) void {
+    var i: usize = 0
+    while i < src.len {
+        let b = *(src.get(i) ?? &0u8)
+        if dst.get_mut(i * 2) is Some(slot) { *slot = hex_digit(b >> 4) }
+        if dst.get_mut(i * 2 + 1) is Some(slot) { *slot = hex_digit(b & 15) }
+        i += 1
+    }
+}
+
+// -- Observer seam -------------------------------------------------------------
+
+/// Which side of the RPC emitted the event.
+pub const Side = enum {
+    Server,
+    Client,
+
+    pub fn as_str(self: Self) []u8 {
+        match self {
+            Side.Server => "server",
+            Side.Client => "client",
+        }
+    }
+}
+
+/// Normalized outcome of an RPC call for observability (metrics, logs, traces).
+pub const CallStatus = enum {
+    Ok,
+    AppError,
+    Unauthenticated,
+    PermissionDenied,
+    NoSuchMethod,
+    Malformed,
+    DeadlineExceeded,
+    Cancelled,
+    TransportError,
+
+    pub const COUNT: usize = 9
+
+    pub fn as_str(self: Self) []u8 {
+        match self {
+            CallStatus.Ok => "ok",
+            CallStatus.AppError => "app_error",
+            CallStatus.Unauthenticated => "unauthenticated",
+            CallStatus.PermissionDenied => "permission_denied",
+            CallStatus.NoSuchMethod => "no_such_method",
+            CallStatus.Malformed => "malformed",
+            CallStatus.DeadlineExceeded => "deadline_exceeded",
+            CallStatus.Cancelled => "cancelled",
+            CallStatus.TransportError => "transport_error",
+        }
+    }
+
+    pub fn index(self: Self) usize {
+        match self {
+            CallStatus.Ok => 0,
+            CallStatus.AppError => 1,
+            CallStatus.Unauthenticated => 2,
+            CallStatus.PermissionDenied => 3,
+            CallStatus.NoSuchMethod => 4,
+            CallStatus.Malformed => 5,
+            CallStatus.DeadlineExceeded => 6,
+            CallStatus.Cancelled => 7,
+            CallStatus.TransportError => 8,
+        }
+    }
+
+    pub fn from_index(i: usize) CallStatus {
+        if i == 0 {
+            CallStatus.Ok
+        } else if i == 1 {
+            CallStatus.AppError
+        } else if i == 2 {
+            CallStatus.Unauthenticated
+        } else if i == 3 {
+            CallStatus.PermissionDenied
+        } else if i == 4 {
+            CallStatus.NoSuchMethod
+        } else if i == 5 {
+            CallStatus.Malformed
+        } else if i == 6 {
+            CallStatus.DeadlineExceeded
+        } else if i == 7 {
+            CallStatus.Cancelled
+        } else {
+            CallStatus.TransportError
+        }
+    }
+
+    pub fn is_error(self: Self) bool { self != CallStatus.Ok }
+
+    /// True for server/RPC-level failures (auth, permission, deadline, cancel, protocol, transport),
+    /// excluding normal domain `AppError` replies from handlers.
+    pub fn is_fault(self: Self) bool {
+        self != CallStatus.Ok and self != CallStatus.AppError
+    }
+}
+
+/// Event delivered to `Observer.on_start` when a call begins.
+pub const CallStart = struct {
+    pub side: Side,
+    pub id: u64,
+    pub method: []u8,
+    pub peer: []u8,
+    pub trace: TraceContext,
+    pub request_bytes: usize,
+}
+
+/// Event delivered to `Observer.on_end` when a call finishes.
+pub const CallEnd = struct {
+    pub side: Side,
+    pub id: u64,
+    pub method: []u8,
+    pub peer: []u8,
+    pub trace: TraceContext,
+    pub status: CallStatus,
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+    pub duration: time.Duration,
+}
+
+/// Pluggable observability seam for `std.rpc` servers and clients (D-3397 slice O1).
+pub const Observer = interface {
+    fn on_start(self: &mut Self, @noescape event: &CallStart) void
+    fn on_end(self: &mut Self, @noescape event: &CallEnd) void
+}
+
+/// Type-erased, `Send`-safe handle to an `Observer` (created by `observer(&mut obs)`), so a
+/// `Server` holding an observer remains `Send` across `thread.Scope.spawn`.
+pub const ObserverSink = @send(true) struct {
+    data: usize,
+    start_fn: fn(usize, &CallStart) void,
+    end_fn: fn(usize, &CallEnd) void,
+
+    pub fn from(comptime T: type, target: &mut T) ObserverSink {
+        comptime if not T.send {
+            @compile_error(
+                "std.rpc.observe: Observer target must be Send (help: remove non-Send fields or wrap shared state in sync.Mutex)",
+            )
+        }
+        ObserverSink {
+            // SAFETY: `target` outlives the `Server`/`Client` configured with this sink; `T.send`
+            // was checked above.
+            data: unsafe { @bit_cast(usize, target as *mut T) },
+            start_fn: fn (p: usize, ev: &CallStart) void {
+                // SAFETY: `p` came from `target: &mut T` in `ObserverSink.from`.
+                let t = unsafe { &mut *@bit_cast(*mut T, p) }
+                t.on_start(ev)
+            },
+            end_fn: fn (p: usize, ev: &CallEnd) void {
+                // SAFETY: `p` came from `target: &mut T` in `ObserverSink.from`.
+                let t = unsafe { &mut *@bit_cast(*mut T, p) }
+                t.on_end(ev)
+            },
+        }
+    }
+
+    pub fn on_start(self: &Self, @noescape event: &CallStart) void {
+        (self.start_fn)(self.data, event)
+    }
+
+    pub fn on_end(self: &Self, @noescape event: &CallEnd) void {
+        (self.end_fn)(self.data, event)
+    }
+}
+
+/// Wraps any `Send` `Observer` value (`rpc.observer(&mut my_obs)`) for `ServerOptions.observer` or
+/// `ClientOptions.observer`.
+pub fn observer(comptime T: type, target: &mut T) ObserverSink { ObserverSink.from(T, target) }
+
+/// Type-erased, `Send`-safe sink for `ServerOptions.error_log` (created by `error_sink(&mut w)`).
+pub const ErrorSink = @satisfies(io.Writer) @send(true) struct {
+    data: usize,
+    write_fn: fn(usize, []u8) io.IoError!usize,
+    flush_fn: fn(usize) io.IoError!void,
+
+    pub fn from(comptime W: type, target: &mut W) ErrorSink {
+        comptime if not W.send {
+            @compile_error("std.rpc.observe: error_log writer must be Send")
+        }
+        ErrorSink {
+            // SAFETY: `target` outlives the `Server` configured with this sink; `W.send` checked.
+            data: unsafe { @bit_cast(usize, target as *mut W) },
+            write_fn: fn (p: usize, buf: []u8) io.IoError!usize {
+                let w = unsafe { &mut *@bit_cast(*mut W, p) }
+                w.write(buf)
+            },
+            flush_fn: fn (p: usize) io.IoError!void {
+                let w = unsafe { &mut *@bit_cast(*mut W, p) }
+                w.flush()
+            },
+        }
+    }
+
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize { (self.write_fn)(self.data, buf) }
+
+    pub fn flush(self: &mut Self) io.IoError!void { (self.flush_fn)(self.data) }
+}
+
+/// Wraps any `Send` `io.Writer` (`rpc.error_sink(&mut buf)`) for `ServerOptions.error_log`.
+pub fn error_sink(comptime W: type, target: &mut W) ErrorSink { ErrorSink.from(W, target) }
+
+/// Zero-state writer to OS stderr (fd 2), used by the hobby default rate-limited error line when
+/// `ServerOptions.error_log` is `None`.
+pub const StderrFd = @satisfies(io.Writer) struct {
+    unused: u8 = 0,
+
+    pub fn new() StderrFd { StderrFd { unused: 0 } }
+
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        if buf.len == 0 { return Ok(0) }
+        // SAFETY: `buf.ptr` is readable for `buf.len` bytes; fd 2 is stderr.
+        let r = unsafe { sys.write(2, buf.ptr, buf.len) }
+        if r < 0 { return Err(io.IoError.Os(0)) }
+        Ok(r as usize)
+    }
+
+    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
+}
+
+/// An `Observer` that records RPC counters, in-flight gauges, byte counters, and latency
+/// histograms into a `std.metrics.Registry`.
+pub const MetricsObserver = @satisfies(Observer) struct {
+    registry: &metrics.Registry,
+
+    pub fn new(registry: &metrics.Registry) MetricsObserver {
+        MetricsObserver { registry: registry }
+    }
+
+    pub fn on_start(self: &mut Self, @noescape event: &CallStart) void {
+        let lbls: [2]metrics.Label = [
+            metrics.Label { name: "side", value: event.side.as_str() },
+            metrics.Label { name: "method", value: event.method },
+        ]
+        let _ = self.registry.add_gauge("rpc_calls_in_flight", "In-flight RPC calls", 1, &lbls)
+    }
+
+    pub fn on_end(self: &mut Self, @noescape event: &CallEnd) void {
+        let side_s = event.side.as_str()
+        let base_lbls: [2]metrics.Label = [
+            metrics.Label { name: "side", value: side_s },
+            metrics.Label { name: "method", value: event.method },
+        ]
+        let status_lbls: [3]metrics.Label = [
+            metrics.Label { name: "side", value: side_s },
+            metrics.Label { name: "method", value: event.method },
+            metrics.Label { name: "status", value: event.status.as_str() },
+        ]
+        let _ = self.registry.add_gauge(
+            "rpc_calls_in_flight",
+            "In-flight RPC calls",
+            -1,
+            &base_lbls,
+        )
+        let _ = self.registry.inc_counter("rpc_calls_total", "Total RPC calls", &status_lbls, 1)
+        let _ = self.registry.observe_duration(
+            "rpc_call_duration_seconds",
+            "RPC call duration in seconds",
+            event.duration,
+            &base_lbls,
+        )
+        let _ = self.registry.inc_counter(
+            "rpc_request_bytes_total",
+            "Total RPC request bytes",
+            &base_lbls,
+            event.request_bytes as u64,
+        )
+        let _ = self.registry.inc_counter(
+            "rpc_response_bytes_total",
+            "Total RPC response bytes",
+            &base_lbls,
+            event.response_bytes as u64,
+        )
+    }
+}
+
+/// Writes one structured error line for a failed RPC call (`CallEnd`), with trace/span IDs and
+/// optional `suppressed` count when rate-limited.
+pub fn write_error_line(
+    w: dyn io.Writer,
+    clock: ?&time.Clock,
+    @noescape event: &CallEnd,
+    suppressed: u64,
+) void {
+    var tbuf: [32]u8 = [0u8] ** 32
+    var sbuf: [16]u8 = [0u8] ** 16
+    let tid = event.trace.trace_id_hex(&mut tbuf)
+    let sid = event.trace.span_id_hex(&mut sbuf)
+    let opts = log.Options {
+        min_level: log.Level.Error,
+        format: log.Format.Logfmt,
+        redact_sensitive_keys: true,
+        clock: clock,
+    }
+    if suppressed > 0 {
+        let fields: [7]log.Field = [
+            log.Field.str("method", event.method),
+            log.Field.str("peer", event.peer),
+            log.Field.str("status", event.status.as_str()),
+            log.Field.str("trace_id", tid),
+            log.Field.str("span_id", sid),
+            log.Field.uint("duration_ms", event.duration.as_millis()),
+            log.Field.uint("suppressed", suppressed),
+        ]
+        let _ = log.write_record(w, &opts, log.Level.Error, "rpc call failed", &fields)
+    } else {
+        let fields: [6]log.Field = [
+            log.Field.str("method", event.method),
+            log.Field.str("peer", event.peer),
+            log.Field.str("status", event.status.as_str()),
+            log.Field.str("trace_id", tid),
+            log.Field.str("span_id", sid),
+            log.Field.uint("duration_ms", event.duration.as_millis()),
+        ]
+        let _ = log.write_record(w, &opts, log.Level.Error, "rpc call failed", &fields)
+    }
+}
+
+// -- tests ---------------------------------------------------------------------
+
+test "TraceContext formats and parses W3C traceparent and derives child spans" {
+    let root = TraceContext.from_seed(42)
+    testing.expect(not root.is_empty() and root.is_sampled())?
+    var tp: [55]u8 = [0u8] ** 55
+    let text = root.to_traceparent(&mut tp)
+    let parsed = TraceContext.parse_traceparent(text) ?? return Err(testing.fail("parse failed"))
+    testing.expect(parsed.trace_id == root.trace_id)?
+    testing.expect(parsed.span_id == root.span_id)?
+    testing.expect_eq(root.flags, parsed.flags)?
+    let child = root.child()
+    testing.expect(child.trace_id == root.trace_id)?
+    testing.expect(child.parent_span_id == root.span_id)?
+    testing.expect(child.span_id != root.span_id)?
+    testing.expect(TraceContext.parse_traceparent("bad") is None)?
+    testing.expect(
+        TraceContext.parse_traceparent(
+            "00-00000000000000000000000000000000-0000000000000001-01",
+        ) is None,
+    )?
+}
+
+test "MetricsObserver records calls, in-flight gauge, duration and bytes" {
+    var reg = metrics.Registry.init(heap.page())
+    defer reg.deinit()
+    var obs = MetricsObserver.new(&reg)
+    let tr = TraceContext.from_seed(7)
+    let start = CallStart {
+        side: Side.Server,
+        id: 1,
+        method: "get",
+        peer: "alice",
+        trace: tr,
+        request_bytes: 24,
+    }
+    obs.on_start(&start)
+    let base: [2]metrics.Label = [
+        metrics.Label { name: "side", value: "server" },
+        metrics.Label { name: "method", value: "get" },
+    ]
+    testing.expect_eq(1, reg.gauge_value("rpc_calls_in_flight", &base))?
+    let end = CallEnd {
+        side: Side.Server,
+        id: 1,
+        method: "get",
+        peer: "alice",
+        trace: tr,
+        status: CallStatus.Ok,
+        request_bytes: 24,
+        response_bytes: 40,
+        duration: time.Duration.from_millis(15),
+    }
+    obs.on_end(&end)
+    testing.expect_eq(0, reg.gauge_value("rpc_calls_in_flight", &base))?
+    let ok_lbls: [3]metrics.Label = [
+        metrics.Label { name: "side", value: "server" },
+        metrics.Label { name: "method", value: "get" },
+        metrics.Label { name: "status", value: "ok" },
+    ]
+    testing.expect_eq(1, reg.counter_value("rpc_calls_total", &ok_lbls))?
+    testing.expect_eq(24, reg.counter_value("rpc_request_bytes_total", &base))?
+    testing.expect_eq(40, reg.counter_value("rpc_response_bytes_total", &base))?
+    testing.expect_eq(1, reg.histogram_count("rpc_call_duration_seconds", &base))?
+}

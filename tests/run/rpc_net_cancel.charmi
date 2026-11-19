@@ -1,0 +1,167 @@
+// std.rpc (D-3397, R2 gap 1a): cancelling a client Scope mid-call over a network transport sends
+// `Cancel { id }` on the wire; the server's connection watcher cancels the handler's child scope,
+// the handler observes `auth.ctx().is_cancelled()` and exits, the client gets `Cancelled`, and
+// subsequent calls on the same connection stay in sync.  Tested over both unix plaintext and TCP mTLS.
+// expect-output:
+// unix mid-call cancel: Cancelled
+// unix handler saw cancel: true
+// unix follow-up ping: 42
+// mtls mid-call cancel: Cancelled
+// mtls handler saw cancel: true
+// mtls follow-up ping: 42
+import std.env.Env
+import std.rpc
+import std.str
+import std.sync.Atomic
+import std.thread
+import std.time
+import std.time.Clock
+
+pub const Work = rpc.Service(
+    struct {
+        @rpc.public pub wait: fn() u64,
+        @rpc.public pub ping: fn() u64,
+    },
+)
+
+const Worker = struct {
+    entered: &Atomic(u64),
+    saw_cancel: &Atomic(u64),
+
+    pub fn wait(self: &mut Worker, auth: rpc.Auth(rpc.PeerRole, None)) u64 {
+        self.entered.store(1, .Release)
+        while not auth.ctx().is_done() { thread.yield_now() }
+        if auth.ctx().is_cancelled() { self.saw_cancel.store(1, .Release) }
+        0
+    }
+
+    pub fn ping(self: &Worker) u64 { 42 }
+}
+
+const STACK: usize = 1024 * 1024
+const WorkError = rpc.CallError(rpc.PeerRole, rpc.NoError)
+
+fn deinit_opt_str(s: ?str.String) void {
+    if s is Some(v) { v.deinit() }
+}
+
+fn run_case(
+    env: &Env,
+    clock: &Clock,
+    label: []u8,
+    listen_addr: []u8,
+    server_sec: rpc.Security,
+    client_sec: rpc.Security,
+) !void {
+    var entered = Atomic(u64).init(0)
+    defer entered.deinit()
+    var saw_cancel = Atomic(u64).init(0)
+    defer saw_cancel.deinit()
+    var worker = Worker { entered: &entered, saw_cancel: &saw_cancel }
+    let sopts = rpc.ServerOptions {
+        listen: listen_addr,
+        security: Some(server_sec),
+        clock: Some(clock),
+        log_errors: false,
+    }
+    var lis = rpc.listen(env, sopts)?
+    defer lis.close()
+    let dial_addr = match lis.local_addr() {
+        Some(a) => {
+            var buf = str.String.init(env.allocator())
+            let _ = str.fmt("{}", a).append_to(&mut buf)
+            Some(buf)
+        },
+        None => None,
+    }
+    defer deinit_opt_str(dial_addr)
+    let addr = match &dial_addr {
+        Some(s) => s.as_bytes(),
+        None => listen_addr,
+    }
+    var server = rpc.serve(env, Work.bind(&mut worker), sopts)?
+    var tasks = thread.Scope.init(env.allocator())
+    let srv_handle = tasks.spawn(STACK, fn |&mut server, &mut lis| () bool {
+        server.accept_one(&mut lis) is Ok(_)
+    })
+    let copts = rpc.ClientOptions(rpc.PeerRole) {
+        security: Some(client_sec),
+        clock: Some(clock),
+        timeout: Some(time.Duration.from_secs(60)),
+    }
+    match rpc.dial(env, Work, addr, copts) {
+        Ok(client) => {
+            var kv = client
+            var outer = rpc.Scope.timeout(clock, time.Duration.from_secs(60))
+            defer outer.deinit()
+            var child = outer.child(None)
+            defer child.deinit()
+            kv.set_scope(child.ctx())
+            // Wait on an event (`entered == 1`), never wall-clock sleep, then cancel `outer`.
+            let cancel_handle = tasks.spawn(STACK, fn |&entered, &outer| () bool {
+                while entered.load(.Acquire) == 0 { thread.yield_now() }
+                outer.cancel()
+                true
+            })
+            match kv.wait() {
+                Err(WorkError.Cancelled) => env.println("{} mid-call cancel: Cancelled", label),
+                _ => env.println("{} mid-call cancel: unexpected", label),
+            }
+            match cancel_handle {
+                Ok(ch) => { let _ = ch.join() },
+                Err((_, f)) => {
+                    var g = f
+                    let _ = g()
+                },
+            }
+            while saw_cancel.load(.Acquire) == 0 { thread.yield_now() }
+            env.println("{} handler saw cancel: {}", label, saw_cancel.load(.Acquire) == 1)
+            kv.clear_scope()
+            let pong = match kv.ping() {
+                Ok(v) => v,
+                Err(_) => 0,
+            }
+            env.println("{} follow-up ping: {}", label, pong)
+            kv.deinit()
+        },
+        Err(_) => env.println("{} dial failed", label),
+    }
+    match srv_handle {
+        Ok(sh) => { let _ = sh.join() },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+        },
+    }
+    tasks.close()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let sock = "unix:/tmp/charmi-rpc-net-cancel.sock"
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-net-cancel.sock")
+    let r1 = run_case(
+        &env,
+        &clock,
+        "unix",
+        sock,
+        rpc.insecure_plaintext(),
+        rpc.insecure_plaintext(),
+    )
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-net-cancel.sock")
+    r1?
+
+    let ca_dir = "/tmp/charmi-rpc-net-cancel-ca"
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-net-cancel-ca/dev-ca.key")
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-net-cancel-ca/dev-ca.pem")
+    let _ = env.fs().remove_dir(ca_dir)
+    let m = rpc.mtls(rpc.Mtls { dev_ca_dir: Some(ca_dir) })
+    let r2 = run_case(&env, &clock, "mtls", "127.0.0.1:0", m, m)
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-net-cancel-ca/dev-ca.key")
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-net-cancel-ca/dev-ca.pem")
+    let _ = env.fs().remove_dir(ca_dir)
+    r2
+}

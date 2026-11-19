@@ -1,0 +1,670 @@
+// std.rpc.scope: move-safe refcounted deadlines, cancellation and trace propagation (D-3397 R2 + O1).
+//
+//     var root = rpc.Scope.timeout(env.clock(), Duration.from_secs(2))
+//     defer root.deinit()
+//     var step = root.child(Some(Duration.from_millis(300)))
+//     defer step.deinit()
+//     kv.set_scope(step.ctx())
+//     let v = kv.get("k1")?
+//     step.cancel()
+//
+// Each `Scope` owns a heap-allocated, atomically refcounted `ScopeNode`, so moving a `Scope`
+// (returning it from a function, placing it in a struct, moving it to another thread) never
+// invalidates its `CallCtx` handles or child scopes.  `Scope` and `CallCtx` are linear (`deinit`
+// releases the reference and frees the node when the last handle drops); `auth.ctx()` and
+// `scope.ctx()` borrow `&CallCtx` so handler code needs no `deinit`.
+//
+// While a server handler executes, `scope.enter(call_scope.ctx())` installs the call's scope as
+// the thread's ambient context, so outbound `rpc.Client` calls inside the handler inherit its
+// `TraceContext`, deadline and cancel state automatically even with zero handler code.
+
+import std.heap
+import std.rpc.observe.TraceContext
+import std.sys
+import std.testing
+import std.time
+import std.time.Clock
+import std.time.Duration
+
+/// Why a scope is done.
+pub const ScopeError = enum { DeadlineExceeded, Cancelled }
+
+/// No deadline of its own.
+const NO_DEADLINE: u64 = 18446744073709551615
+
+// Heap-allocated, atomically refcounted scope state.  Lives at a stable heap address for its
+// entire lifetime, so moving `Scope` or `CallCtx` never dangles.
+const ScopeNode = @sync(true) struct {
+    refs: usize,
+    // 0: None, else `*Clock` (the caller's `Clock` outlives scopes created on it).
+    clock_addr: usize,
+    // Owned (+1 ref) parent node, released when this node's refcount reaches 0.
+    parent: ?*mut ScopeNode,
+    // Absolute on `clock`, in nanoseconds; NO_DEADLINE for none.
+    deadline_ns: u64,
+    // 1 once cancelled; read and written atomically so any thread may cancel.
+    cancelled: u64,
+    // Distributed trace context carried through this scope.
+    trace: TraceContext,
+}
+
+fn alloc_node(
+    clock: ?&Clock,
+    parent: ?*mut ScopeNode,
+    deadline_ns: u64,
+    trace: TraceContext,
+) *mut ScopeNode {
+    let clk: usize = match clock {
+        // SAFETY: only the clock's address is stored; read back while the scope lives.
+        Some(c) => unsafe { @bit_cast(usize, c as *Clock) },
+        None => 0,
+    }
+    let alloc = heap.process()
+    let ptr = match alloc.create(ScopeNode) {
+        Ok(p) => p,
+        Err(_) => {
+            // OOM on a ~72-byte scope node: unrecoverable.
+            sys.exit_now(1)
+        },
+    }
+    // SAFETY: `ptr` is a freshly allocated `ScopeNode` block.
+    unsafe {
+        ptr.write(ScopeNode {
+            refs: 1,
+            clock_addr: clk,
+            parent: parent,
+            deadline_ns: deadline_ns,
+            cancelled: 0,
+            trace: trace,
+        })
+    }
+    ptr
+}
+
+// SAFETY: `p` is a live `ScopeNode` with refcount >= 1.
+unsafe fn retain_node(p: *mut ScopeNode) void {
+    // SAFETY: `refs` is this node's own atomic refcount word.
+    unsafe { let _ = sys.atomic_add(usize, &mut (*p).refs as *mut usize, 1, sys.RELAXED) }
+}
+
+// SAFETY: `p` is a live `ScopeNode` and the caller owns one reference to it.
+unsafe fn release_node(p: *mut ScopeNode) void {
+    var cur: ?*mut ScopeNode = Some(p)
+    while cur is Some(node) {
+        // SAFETY: `refs` is this node's atomic refcount; Release publishes prior accesses and
+        // the Acquire fence on the last handle orders all threads before freeing.
+        let prev = unsafe {
+            sys.atomic_add(usize, &mut (*node).refs as *mut usize, 0 -% 1, sys.RELEASE)
+        }
+        if prev != 1 { return }
+        unsafe { sys.atomic_fence(sys.ACQUIRE) }
+        // SAFETY: refcount reached 0; this thread is the sole owner of `node`.
+        let next = unsafe { (*node).parent }
+        unsafe { heap.process().destroy(ScopeNode, node) }
+        cur = next
+    }
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_clock(p: *mut ScopeNode) ?&Clock {
+    let addr = unsafe { (*p).clock_addr }
+    if addr == 0 {
+        None
+    } else {
+        // SAFETY: non-zero `clock_addr` came from a live `&Clock` in `alloc_node`.
+        Some(unsafe { &*@bit_cast(*Clock, addr) })
+    }
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_cancel(p: *mut ScopeNode) void {
+    unsafe { sys.atomic_store(u64, &mut (*p).cancelled as *mut u64, 1, sys.RELEASE) }
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_flagged(p: *mut ScopeNode) bool {
+    unsafe { sys.atomic_load(u64, &mut (*p).cancelled as *mut u64, sys.ACQUIRE) == 1 }
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_is_cancelled(p: *mut ScopeNode) bool {
+    var at: ?*mut ScopeNode = Some(p)
+    while at is Some(n) {
+        if unsafe { node_flagged(n) } { return true }
+        at = unsafe { (*n).parent }
+    }
+    false
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_remaining_ns(p: *mut ScopeNode) ?u64 {
+    var left: ?u64 = None
+    var at: ?*mut ScopeNode = Some(p)
+    while at is Some(n) {
+        let dl = unsafe { (*n).deadline_ns }
+        if dl != NO_DEADLINE {
+            if unsafe { node_clock(n) } is Some(c) {
+                let now = c.now().nanos()
+                let mine = if dl > now { dl -% now } else { 0 }
+                left = Some(
+                    match left {
+                        Some(prev) => prev.min(mine),
+                        None => mine,
+                    },
+                )
+            }
+        }
+        at = unsafe { (*n).parent }
+    }
+    left
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_trace(p: *mut ScopeNode) TraceContext {
+    var at: ?*mut ScopeNode = Some(p)
+    while at is Some(n) {
+        let t = unsafe { (*n).trace }
+        if not t.is_empty() { return t }
+        at = unsafe { (*n).parent }
+    }
+    TraceContext.EMPTY
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_check(p: *mut ScopeNode) ScopeError!void {
+    if unsafe { node_is_cancelled(p) } { return Err(ScopeError.Cancelled) }
+    if unsafe { node_remaining_ns(p) } == Some(0) { return Err(ScopeError.DeadlineExceeded) }
+    Ok()
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_sleep(p: *mut ScopeNode, d: Duration) ScopeError!void {
+    unsafe { node_check(p) }?
+    if unsafe { node_clock(p) } is Some(c) {
+        var nap = d
+        if unsafe { node_remaining_ns(p) } is Some(left_ns) {
+            let left = Duration.from_nanos(left_ns)
+            if left.lt(&d) { nap = left }
+        }
+        c.sleep(nap)
+    }
+    unsafe { node_check(p) }
+}
+
+/// An owned, refcounted handle to a call's scope (`Scope.ctx()` borrows `&CallCtx`, `clone()`
+/// shares ownership across clients or threads, `deinit()` drops this reference).  Cannot be forged
+/// because its field is private.
+pub const CallCtx = @send(true) @sync(true) linear struct {
+    // Heap address of the atomically refcounted `ScopeNode` (stored as `usize` so the borrow
+    // checker does not treat reads of the handle as escaping `&self`).
+    node_addr: usize,
+
+    fn ptr(@noescape self: &Self) *mut ScopeNode {
+        // SAFETY: `self.node_addr` came from `alloc_node` and stays live while `self` does.
+        unsafe { @bit_cast(*mut ScopeNode, self.node_addr) }
+    }
+
+    /// Another handle to the same scope (increments the atomic refcount).
+    pub fn clone(@noescape self: &Self) CallCtx {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { retain_node(self.ptr()) }
+        CallCtx { node_addr: self.node_addr }
+    }
+
+    /// Releases this handle; the underlying scope state is freed when the last handle drops.
+    pub fn deinit(self: Self) void {
+        let CallCtx { node_addr } = self
+        // SAFETY: `self` owned one reference to this `ScopeNode`.
+        unsafe { release_node(@bit_cast(*mut ScopeNode, node_addr)) }
+    }
+
+    /// The time left before the deadline: None for no deadline, zero once it passed.
+    pub fn remaining(@noescape self: &Self) ?Duration {
+        match self.remaining_ns() {
+            Some(ns) => Some(Duration.from_nanos(ns)),
+            None => None,
+        }
+    }
+
+    pub(package) fn remaining_ns(@noescape self: &Self) ?u64 {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { node_remaining_ns(self.ptr()) }
+    }
+
+    pub fn is_cancelled(@noescape self: &Self) bool {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { node_is_cancelled(self.ptr()) }
+    }
+
+    pub fn is_expired(@noescape self: &Self) bool { self.remaining_ns() == Some(0) }
+
+    /// Cancelled or expired: a long handler checks this between steps and stops early.
+    pub fn is_done(@noescape self: &Self) bool { self.is_cancelled() or self.is_expired() }
+
+    /// `Err` naming why the scope is done (cancel wins), else Ok.
+    pub fn check(@noescape self: &Self) ScopeError!void {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { node_check(self.ptr()) }
+    }
+
+    /// Waits `d` or until the deadline, then `check`s (see `Scope.sleep`).
+    pub fn sleep(@noescape self: &Self, d: Duration) ScopeError!void {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { node_sleep(self.ptr(), d) }
+    }
+
+    /// Cancels the scope (and everything inside it).  Callable from any thread.
+    pub fn cancel(@noescape self: &Self) void {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { node_cancel(self.ptr()) }
+    }
+
+    /// The distributed trace context carried by this scope (or its nearest traced ancestor), or
+    /// `TraceContext.EMPTY` if none is set.
+    pub fn trace(@noescape self: &Self) TraceContext {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { node_trace(self.ptr()) }
+    }
+
+    /// True if this scope (or an ancestor) carries a non-empty `TraceContext`.
+    pub fn has_trace(@noescape self: &Self) bool { not self.trace().is_empty() }
+
+    pub(package) fn clock(self: &Self) ?&Clock {
+        // SAFETY: `self` keeps the node alive.
+        unsafe { node_clock(self.ptr()) }
+    }
+}
+
+/// Package-private non-owning view slot stored inside `rpc.Auth`, valid for the duration of a
+/// single handler invocation while `Server.answer_in_scope` keeps the `Scope` alive.
+pub(package) const BorrowedSlot = struct {
+    node_addr: usize,
+
+    pub(package) fn from(@noescape ctx: &CallCtx) BorrowedSlot {
+        BorrowedSlot { node_addr: ctx.node_addr }
+    }
+
+    pub(package) fn as_ctx(self: &Self) &CallCtx {
+        comptime if BorrowedSlot.size != CallCtx.size or BorrowedSlot.align != CallCtx.align {
+            @compile_error("BorrowedSlot and CallCtx must share single-word layout")
+        }
+        // SAFETY: both structs are single-field `usize`; `self` borrows `Auth`, whose underlying
+        // `Scope` is alive for the entire handler call.
+        unsafe { &*@bit_cast(*CallCtx, self as *BorrowedSlot) }
+    }
+}
+
+/// A move-safe, refcounted deadline/cancellation/trace scope.  `defer scope.deinit()` releases its
+/// handle; any child scopes or `CallCtx` clones keep the underlying state alive safely.
+pub const Scope = @send(true) @sync(true) linear struct {
+    inner: CallCtx,
+
+    /// A scope without a deadline (cancel only).
+    pub fn new(clock: ?&Clock) Scope {
+        let p = alloc_node(clock, None, NO_DEADLINE, TraceContext.EMPTY)
+        Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
+    }
+
+    /// A scope whose deadline is `d` from now on `clock`.
+    pub fn timeout(clock: &Clock, d: Duration) Scope {
+        let dl = absolute(clock, saturate(d.as_nanos()))
+        let p = alloc_node(Some(clock), None, dl, TraceContext.EMPTY)
+        Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
+    }
+
+    /// Attaches a `TraceContext` to this scope (builder style: `Scope.new(None).with_trace(tc)`).
+    pub fn with_trace(self: Self, trace: TraceContext) Scope {
+        // SAFETY: `self.inner` keeps the node alive; builder sets trace before sharing.
+        unsafe { (*self.inner.ptr()).trace = trace }
+        self
+    }
+
+    /// A scope inside this one: done when this is, and by `timeout` from now if that comes first.
+    /// Inherits `self`'s clock and `TraceContext`.  Retains a refcount to `self`'s state, so moving
+    /// or `deinit`ing `self` never invalidates the child.
+    pub fn child(self: &Self, timeout: ?Duration) Scope {
+        let clk = self.inner.clock()
+        let dl = match (clk, timeout) {
+            (Some(c), Some(d)) => absolute(c, saturate(d.as_nanos())),
+            _ => NO_DEADLINE,
+        }
+        let parent_ptr = self.inner.ptr()
+        // SAFETY: `self` keeps `parent_ptr` alive; child owns +1 refcount on parent.
+        unsafe { retain_node(parent_ptr) }
+        let p = alloc_node(clk, Some(parent_ptr), dl, TraceContext.EMPTY)
+        Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
+    }
+
+    /// Borrows this scope's `CallCtx` handle (`client.set_scope(scope.ctx())`).
+    pub fn ctx(self: &Self) &CallCtx { &self.inner }
+
+    /// Clones an owned `CallCtx` handle (e.g. to pass to another thread).
+    pub fn clone_ctx(self: &Self) CallCtx { self.inner.clone() }
+
+    /// The scope of a request that arrived with `remaining_ns` left (0: none) and `trace`, inside
+    /// optional in-process `parent`.
+    pub(package) fn from_remaining(
+        clock: ?&Clock,
+        remaining_ns: u64,
+        @noescape parent: ?&CallCtx,
+        trace: TraceContext,
+    ) Scope {
+        let pnode: ?*mut ScopeNode = match parent {
+            Some(p) => {
+                let pp = p.ptr()
+                // SAFETY: `p` keeps `pp` alive; this scope owns +1 refcount on it.
+                unsafe { retain_node(pp) }
+                Some(pp)
+            },
+            None => None,
+        }
+        let dl = match clock {
+            Some(c) => if remaining_ns == 0 { NO_DEADLINE } else { absolute(c, remaining_ns) },
+            None => NO_DEADLINE,
+        }
+        let p = alloc_node(clock, pnode, dl, trace)
+        Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
+    }
+
+    /// Cancels this scope and every scope inside it.  Callable from any thread.
+    pub fn cancel(@noescape self: &Self) void { self.inner.cancel() }
+
+    pub fn is_cancelled(@noescape self: &Self) bool { self.inner.is_cancelled() }
+
+    pub fn remaining(@noescape self: &Self) ?Duration { self.inner.remaining() }
+
+    pub(package) fn remaining_ns(@noescape self: &Self) ?u64 { self.inner.remaining_ns() }
+
+    pub fn is_expired(@noescape self: &Self) bool { self.inner.is_expired() }
+
+    pub fn is_done(@noescape self: &Self) bool { self.inner.is_done() }
+
+    pub fn sleep(@noescape self: &Self, d: Duration) ScopeError!void { self.inner.sleep(d) }
+
+    pub fn check(@noescape self: &Self) ScopeError!void { self.inner.check() }
+
+    pub fn trace(@noescape self: &Self) TraceContext { self.inner.trace() }
+
+    pub fn has_trace(@noescape self: &Self) bool { self.inner.has_trace() }
+
+    /// Releases this scope handle.
+    pub fn deinit(self: Self) void {
+        let Scope { inner } = self
+        inner.deinit()
+    }
+}
+
+fn saturate(ns: u128) u64 { u64.try_from(ns) ?? NO_DEADLINE - 1 }
+
+// `ns` from now on `clock`, saturating below NO_DEADLINE; at least 1 so that "0 left" stays "expired".
+fn absolute(clock: &Clock, ns: u64) u64 {
+    let now = clock.now().nanos()
+    (now.checked_add(ns) ?? NO_DEADLINE).min(NO_DEADLINE - 1)
+}
+
+// -- per-thread ambient call context (zero-handler-code propagation) -----------
+
+@intrinsic("heap.process_state")
+fn process_state() *mut u8
+
+@intrinsic("sys.errno_location")
+fn errno_location() *mut i32
+
+// Fixed table of 32 `(tid: usize, seq: usize, node: usize)` entries (24 bytes each = 768 bytes)
+// at bytes 0..768 of `heap.process_state()`, with a monotonic sequence counter at byte 952 and a
+// lock word at byte 960.  Each live entry owns a +1 refcount on its `ScopeNode`, so dropping the
+// originating `Scope` while a `ScopeGuard` is active, or dropping nested `ScopeGuard`s out of
+// order, is memory-safe and leak-free.  Bytes 968..976 belong to `std.rpc.observe`; 992+ to
+// `std.sys`/`std.testing`/`std.llvm`/`std.heap`.
+const AMBIENT_SLOTS: usize = 32
+const AMBIENT_STRIDE: usize = 24
+const AMBIENT_SEQ_AT: usize = 952
+const AMBIENT_LOCK_AT: usize = 960
+const NO_SLOT: usize = 18446744073709551615
+
+fn current_tid() usize {
+    // SAFETY: `errno_location()` returns a unique per-thread TLS pointer.
+    unsafe { @bit_cast(usize, errno_location()) }
+}
+
+fn ambient_lock() *mut u32 {
+    // SAFETY: byte 960 is 4-aligned inside the 16 KiB `heap.process_state()` global.
+    unsafe { @bit_cast(*mut u32, process_state().add(AMBIENT_LOCK_AT)) }
+}
+
+fn ambient_seq_ptr() *mut usize {
+    // SAFETY: byte 952 is 8-aligned inside `heap.process_state()`.
+    unsafe { @bit_cast(*mut usize, process_state().add(AMBIENT_SEQ_AT)) }
+}
+
+fn ambient_tid_ptr(slot: usize) *mut usize {
+    // SAFETY: `slot < AMBIENT_SLOTS`, 32 * 24 = 768 < 952, 8-aligned.
+    unsafe { @bit_cast(*mut usize, process_state().add(slot *% AMBIENT_STRIDE)) }
+}
+
+fn ambient_seq_slot_ptr(slot: usize) *mut usize {
+    // SAFETY: `slot < AMBIENT_SLOTS`, 8-aligned.
+    unsafe { @bit_cast(*mut usize, process_state().add(slot *% AMBIENT_STRIDE +% 8)) }
+}
+
+fn ambient_val_ptr(slot: usize) *mut usize {
+    // SAFETY: `slot < AMBIENT_SLOTS`, 8-aligned.
+    unsafe { @bit_cast(*mut usize, process_state().add(slot *% AMBIENT_STRIDE +% 16)) }
+}
+
+// Installs an owned (+1 refcount) `node_addr` for `tid` into a free slot.  Returns the slot index,
+// or `NO_SLOT` (releasing `node_addr`) if all 32 slots are occupied.
+fn install_ambient(tid: usize, node_addr: usize) usize {
+    let lock = ambient_lock()
+    unsafe { sys.lock_word(lock) }
+    var i: usize = 0
+    while i < AMBIENT_SLOTS {
+        // SAFETY: lock held; slot in bounds.
+        if unsafe { ambient_tid_ptr(i).read() } == 0 {
+            let next_seq = unsafe { ambient_seq_ptr().read() } +% 1
+            unsafe {
+                ambient_seq_ptr().write(next_seq)
+                ambient_tid_ptr(i).write(tid)
+                ambient_seq_slot_ptr(i).write(next_seq)
+                ambient_val_ptr(i).write(node_addr)
+            }
+            unsafe { sys.unlock_word(lock) }
+            return i
+        }
+        i += 1
+    }
+    unsafe { sys.unlock_word(lock) }
+    // Table full: release the caller's transferred +1 refcount so nothing leaks.
+    if node_addr != 0 {
+        // SAFETY: `node_addr` came from `retain_node` in `enter`.
+        unsafe { release_node(@bit_cast(*mut ScopeNode, node_addr)) }
+    }
+    NO_SLOT
+}
+
+// Clears `slot` and releases the `ScopeNode` reference it owned.
+fn remove_ambient(slot: usize) void {
+    if slot >= AMBIENT_SLOTS { return }
+    let lock = ambient_lock()
+    unsafe { sys.lock_word(lock) }
+    // SAFETY: lock held; `slot < AMBIENT_SLOTS`.
+    let node_addr = unsafe { ambient_val_ptr(slot).read() }
+    unsafe {
+        ambient_tid_ptr(slot).write(0)
+        ambient_seq_slot_ptr(slot).write(0)
+        ambient_val_ptr(slot).write(0)
+    }
+    unsafe { sys.unlock_word(lock) }
+    if node_addr != 0 {
+        // SAFETY: the slot owned one +1 refcount on `node_addr`.
+        unsafe { release_node(@bit_cast(*mut ScopeNode, node_addr)) }
+    }
+}
+
+/// Restores the calling thread's ambient call context when dropped (owns a +1 refcount on the
+/// installed `ScopeNode`, thread-pinned via `@send(false)`, safe even if the `Scope` is dropped
+/// early or nested guards are dropped out of order).
+pub const ScopeGuard = @send(false) linear struct {
+    slot: usize,
+
+    pub fn deinit(self: Self) void {
+        let ScopeGuard { slot } = self
+        remove_ambient(slot)
+    }
+}
+
+/// Installs `ctx` as this thread's ambient call context until the returned `ScopeGuard` is
+/// `deinit`ed.  Retains a +1 reference to `ctx`'s `ScopeNode`, so dropping the originating `Scope`
+/// before `ScopeGuard.deinit()` is safe.
+pub fn enter(@noescape ctx: &CallCtx) ScopeGuard {
+    let tid = current_tid()
+    // SAFETY: `ctx` keeps the node alive; transfer +1 refcount to the ambient table slot.
+    unsafe { retain_node(ctx.ptr()) }
+    let slot = install_ambient(tid, ctx.node_addr)
+    ScopeGuard { slot: slot }
+}
+
+/// Clones the calling thread's active ambient `CallCtx` (the most recently entered live guard on
+/// this thread), if inside an entered scope or RPC handler.
+pub fn current() ?CallCtx {
+    let tid = current_tid()
+    let lock = ambient_lock()
+    unsafe { sys.lock_word(lock) }
+    var best_seq: usize = 0
+    var best_node: usize = 0
+    var i: usize = 0
+    while i < AMBIENT_SLOTS {
+        // SAFETY: lock held; slot in bounds.
+        if unsafe { ambient_tid_ptr(i).read() } == tid {
+            let s = unsafe { ambient_seq_slot_ptr(i).read() }
+            if best_node == 0 or s > best_seq {
+                best_seq = s
+                best_node = unsafe { ambient_val_ptr(i).read() }
+            }
+        }
+        i += 1
+    }
+    if best_node != 0 {
+        // SAFETY: the table slot owns a live +1 refcount while we hold `ambient_lock()`;
+        // retain another +1 refcount for the returned `CallCtx` before releasing the lock.
+        let p = unsafe { @bit_cast(*mut ScopeNode, best_node) }
+        unsafe { retain_node(p) }
+        unsafe { sys.unlock_word(lock) }
+        return Some(CallCtx { node_addr: best_node })
+    }
+    unsafe { sys.unlock_word(lock) }
+    None
+}
+
+/// Reads the calling thread's active ambient `TraceContext`, if any (no `deinit` needed).
+pub fn current_trace() ?TraceContext {
+    if current() is Some(c) {
+        let t = c.trace()
+        c.deinit()
+        if not t.is_empty() { return Some(t) }
+    }
+    None
+}
+
+// -- tests ---------------------------------------------------------------------
+
+test "a scope expires on its clock; a child never outlives its parent" {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let parent = Scope.timeout(&clock, Duration.from_millis(100))
+    defer parent.deinit()
+    let child = parent.child(Some(Duration.from_millis(500)))
+    defer child.deinit()
+    testing.expect_eq(100, (child.remaining() ?? Duration.ZERO).as_millis())?
+    clock.advance(Duration.from_millis(60))
+    testing.expect_eq(40, (child.remaining() ?? Duration.ZERO).as_millis())?
+    testing.expect(child.check() is Ok(_))?
+    clock.advance(Duration.from_millis(40))
+    testing.expect(child.check() is Err(ScopeError.DeadlineExceeded))?
+    testing.expect(parent.is_expired() and child.is_done())?
+}
+
+test "cancel reaches the children, not the parent; a scope without a deadline has no remaining time" {
+    let parent = Scope.new(None)
+    defer parent.deinit()
+    let child = parent.child(None)
+    defer child.deinit()
+    testing.expect(child.remaining().is_none() and not child.is_done())?
+    child.cancel()
+    testing.expect(child.check() is Err(ScopeError.Cancelled) and not parent.is_cancelled())?
+    parent.cancel()
+    testing.expect(parent.is_cancelled())?
+}
+
+test "sleep waits for the deadline at most, and a done scope does not sleep" {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let scope = Scope.timeout(&clock, Duration.from_millis(50))
+    defer scope.deinit()
+    testing.expect(scope.sleep(Duration.from_millis(20)) is Ok(_))?
+    testing.expect(scope.sleep(Duration.from_millis(100)) is Err(ScopeError.DeadlineExceeded))?
+    testing.expect((scope.remaining() ?? Duration.MAX).is_zero())?
+}
+
+fn make_moved_scope(clock: &Clock) Scope {
+    Scope.timeout(clock, Duration.from_millis(250)).with_trace(TraceContext.from_seed(99))
+}
+
+test "moving or dropping a parent Scope never invalidates CallCtx or child scopes" {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let s1 = make_moved_scope(&clock)
+    let ctx_before_move = s1.clone_ctx()
+    defer ctx_before_move.deinit()
+    let child = s1.child(Some(Duration.from_millis(100)))
+    defer child.deinit()
+    // Move `s1` into `s2` and drop `s2` while `ctx_before_move` and `child` still live.
+    let s2 = s1
+    s2.deinit()
+    testing.expect_eq(250, (ctx_before_move.remaining() ?? Duration.ZERO).as_millis())?
+    testing.expect_eq(100, (child.remaining() ?? Duration.ZERO).as_millis())?
+    testing.expect(child.trace().trace_id == ctx_before_move.trace().trace_id)?
+    ctx_before_move.cancel()
+    testing.expect(child.is_cancelled())?
+}
+
+test "ambient scope enter/current nests and restores cleanly" {
+    testing.expect(current_trace() is None)?
+    let outer = Scope.new(None).with_trace(TraceContext.from_seed(1))
+    defer outer.deinit()
+    let inner = outer.child(None).with_trace(TraceContext.from_seed(2))
+    defer inner.deinit()
+    {
+        let g1 = enter(outer.ctx())
+        defer g1.deinit()
+        testing.expect((current_trace() ?? TraceContext.EMPTY).trace_id == outer.trace().trace_id)?
+        {
+            let g2 = enter(inner.ctx())
+            defer g2.deinit()
+            testing.expect(
+                (current_trace() ?? TraceContext.EMPTY).trace_id == inner.trace().trace_id,
+            )?
+        }
+        testing.expect((current_trace() ?? TraceContext.EMPTY).trace_id == outer.trace().trace_id)?
+    }
+    testing.expect(current_trace() is None)?
+}
+
+test "ScopeGuard owns a refcount across Scope.deinit, out-of-order drops, and is !Send" {
+    comptime if ScopeGuard.send { @compile_error("ScopeGuard must not be Send") }
+    let t1 = TraceContext.from_seed(11)
+    let t2 = TraceContext.from_seed(22)
+    let s1 = Scope.new(None).with_trace(t1)
+    let g1 = enter(s1.ctx())
+    s1.deinit()
+    let ok1 = (current_trace() ?? TraceContext.EMPTY).trace_id == t1.trace_id
+    let s2 = Scope.new(None).with_trace(t2)
+    let g2 = enter(s2.ctx())
+    s2.deinit()
+    // Drop outer guard before inner guard.
+    g1.deinit()
+    let ok2 = (current_trace() ?? TraceContext.EMPTY).trace_id == t2.trace_id
+    g2.deinit()
+    let ok3 = current_trace() is None
+    testing.expect(ok1 and ok2 and ok3)?
+}

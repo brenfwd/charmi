@@ -1,0 +1,168 @@
+// std.rpc (D-3397, R2 gaps 1b + 1c):
+//  - `Scope` owns a heap-allocated, refcounted node, so moving a `Scope` across stack frames or
+//    `deinit`ing a `Scope` after `client.set_scope(scope.ctx())` / `scope.child(...)` never
+//    dangles.
+//  - `serve_in` and `dial_with` accept an injected `&time.Clock` for deterministic non-wall-clock
+//    deadline tests without an `Env`.
+// expect-output:
+// moved scope left: 300 ms
+// after parent deinit + 100 ms: 200 ms
+// after expiry: DeadlineExceeded
+// guard survives scope deinit: true
+// guard out-of-order drop clean: true
+// dial_with injected clock left: 450 ms
+// dial_with after 200 ms: 250 ms
+import std.env.Env
+import std.heap
+import std.rpc
+import std.rpc.scope
+import std.thread
+import std.time
+import std.time.Clock
+import std.time.Duration
+
+pub const Probe = rpc.Service(
+    struct {
+        @rpc.public pub left_ms: fn() u64,
+    },
+)
+
+const ProbeImpl = struct {
+    unused: u8 = 0,
+
+    pub fn left_ms(self: &ProbeImpl, auth: rpc.Auth(rpc.PeerRole, None)) u64 {
+        match auth.ctx().remaining() {
+            Some(d) => d.as_millis(),
+            None => 999999,
+        }
+    }
+}
+
+const ProbeErr = rpc.CallError(rpc.PeerRole, rpc.NoError)
+
+// Returns `Scope` by value (moving it across stack frames) and builds a child before returning.
+fn make_moved_child(clock: &Clock) rpc.Scope {
+    let parent = rpc.Scope.timeout(clock, Duration.from_millis(300))
+    let child = parent.child(Some(Duration.from_millis(500)))
+    // Drop `parent` while `child` still references its heap node!
+    parent.deinit()
+    child
+}
+
+const SOCK: []u8 = "unix:/tmp/charmi-rpc-scope-move.sock"
+const STACK: usize = 1024 * 1024
+
+fn run(env: &Env, clock: &Clock) !void {
+    // 1. Move-safe Scope + CallCtx surviving parent move & deinit, using `serve_in` with injected clock.
+    var p = ProbeImpl {}
+    var server = rpc.serve_in(heap.page(), Probe.bind(&mut p), rpc.ServerOptions {
+        clock: Some(clock),
+        log_errors: false
+    })?
+    // `rpc.local` inherits `server.clock` automatically!
+    var client = rpc.local(&mut server)
+    defer client.deinit()
+    {
+        let moved = make_moved_child(clock)
+        client.set_scope(moved.ctx())
+        // Move `moved` again and destroy it BEFORE making RPC calls!
+        let moved2 = moved
+        moved2.deinit()
+    }
+    env.println("moved scope left: {} ms", client.left_ms()?)
+    clock.advance(Duration.from_millis(100))
+    env.println("after parent deinit + 100 ms: {} ms", client.left_ms()?)
+    clock.advance(Duration.from_millis(200))
+    match client.left_ms() {
+        Err(ProbeErr.DeadlineExceeded) => env.println("after expiry: DeadlineExceeded"),
+        _ => env.println("after expiry: unexpected"),
+    }
+
+    // 1b. ScopeGuard retains +1 refcount: dropping Scope while ScopeGuard is active, and
+    // dropping nested ScopeGuards out of order, stay memory-safe and leak-free.
+    {
+        let tc1 = rpc.TraceContext.from_seed(701)
+        let tc2 = rpc.TraceContext.from_seed(702)
+        let s1 = rpc.Scope.new(None).with_trace(tc1)
+        let g1 = scope.enter(s1.ctx())
+        // Drop `s1` while `g1` is still active!
+        s1.deinit()
+        let cur1 = scope.current()
+        let ok1 = match &cur1 {
+            Some(c) => c.trace().trace_id == tc1.trace_id,
+            None => false,
+        }
+        if cur1 is Some(c) { c.deinit() }
+        env.println("guard survives scope deinit: {}", ok1)
+
+        // Nested guard dropped out of order: `g1` dropped before `g2`.
+        let s2 = rpc.Scope.new(None).with_trace(tc2)
+        let g2 = scope.enter(s2.ctx())
+        s2.deinit()
+        g1.deinit()
+        let mid_ok = (rpc.current_trace() ?? rpc.TraceContext.EMPTY).trace_id == tc2.trace_id
+        g2.deinit()
+        let end_ok = rpc.current_trace() is None
+        env.println("guard out-of-order drop clean: {}", mid_ok and end_ok)
+    }
+
+    // 2. `serve_in` + `dial_with` with injected clock over unix socket.
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-scope-move.sock")
+    let sopts = rpc.ServerOptions {
+        listen: SOCK,
+        security: Some(rpc.insecure_plaintext()),
+        clock: Some(clock),
+        log_errors: false,
+    }
+    var lis = rpc.listen_with(env.net(), sopts)?
+    defer lis.close()
+    var p2 = ProbeImpl {}
+    var net_srv = rpc.serve_in(heap.page(), Probe.bind(&mut p2), sopts)?
+    var tasks = thread.Scope.init(env.allocator())
+    let h = tasks.spawn(STACK, fn |&mut net_srv, &mut lis| () bool {
+        net_srv.accept_one(&mut lis) is Ok(_)
+    })
+    match rpc.dial_with(env.net(), heap.page(), Probe, SOCK, rpc.ClientOptions(rpc.PeerRole) {
+        security: Some(rpc.insecure_plaintext()),
+        clock: Some(clock),
+        timeout: Some(Duration.from_millis(450)),
+    }) {
+        Ok(client) => {
+            var net_cli = client
+            var s = rpc.Scope.timeout(clock, Duration.from_millis(450))
+            defer s.deinit()
+            net_cli.set_scope(s.ctx())
+            let a = match net_cli.left_ms() {
+                Ok(v) => v,
+                Err(_) => 0,
+            }
+            env.println("dial_with injected clock left: {} ms", a)
+            clock.advance(Duration.from_millis(200))
+            let b = match net_cli.left_ms() {
+                Ok(v) => v,
+                Err(_) => 0,
+            }
+            env.println("dial_with after 200 ms: {} ms", b)
+            net_cli.deinit()
+        },
+        Err(_) => env.println("dial_with failed"),
+    }
+    match h {
+        Ok(jh) => { let _ = jh.join() },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+        },
+    }
+    tasks.close()
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-scope-move.sock")
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let clock = time.manual_clock()
+    let r = run(&env, &clock)
+    time.retire_manual_clock(clock)
+    r
+}

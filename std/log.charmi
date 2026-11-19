@@ -1,0 +1,577 @@
+// std.log: structured key/value logging where secrets cannot leak (D-3397 slice O1, D-3384).
+//
+//     import std.log
+//
+//     var logger = log.Logger.new(dyn io.Writer(&mut env.stderr()))
+//     logger.info_fields("rpc call", &[log.kv("method", "get"), log.kv("status", "ok")])
+//     // Or pass any struct of typed fields directly:
+//     logger.info("rpc call", CallFields { method: "get", latency_ms: 12, ok: true })
+//
+// Secret safety (D-3384 invariant 10):
+//   - Any type declaring `NO_FORMAT` (such as `crypto.Secret(N)`, `PrivateKey`, `SecretBytes`,
+//     `rpc.Bearer`, or a struct containing one) is rejected at compile time if passed to `log.kv`
+//     or `Logger.info_struct`/`emit_struct`.
+//   - Pass `log.redact(&secret)` or `log.redacted()` to explicitly log `[REDACTED]` without ever
+//     reading the secret's bytes.
+//   - By default (`Options.redact_sensitive_keys = true`), plain string fields whose key names a
+//     credential (`authorization`, `password`, `secret`, `token`, `api_key`, `bearer`, `cookie`,
+//     `private_key`) are also redacted as `[REDACTED]`.
+
+import std.ascii
+import std.crypto.secret.Secret
+import std.heap
+import std.io
+import std.math.float as mfloat
+import std.meta.text
+import std.str
+import std.str.num
+import std.testing
+import std.time
+
+/// Severity level for a structured log record.
+pub const Level = enum {
+    Debug,
+    Info,
+    Warn,
+    Error,
+
+    pub fn as_str(self: Self) []u8 {
+        match self {
+            Level.Debug => "debug",
+            Level.Info => "info",
+            Level.Warn => "warn",
+            Level.Error => "error",
+        }
+    }
+
+    pub fn rank(self: Self) u8 {
+        match self {
+            Level.Debug => 0,
+            Level.Info => 1,
+            Level.Warn => 2,
+            Level.Error => 3,
+        }
+    }
+}
+
+/// Output wire encoding of a structured log line.
+pub const Format = enum {
+    /// `level=info msg="rpc call" method=get status=ok`
+    Logfmt,
+    /// `{"level":"info","msg":"rpc call","method":"get","status":"ok"}`
+    Json,
+}
+
+/// Marker value that renders as `[REDACTED]`.
+pub const Redacted = struct {}
+
+/// An explicit `[REDACTED]` value.
+pub fn redacted() Redacted { Redacted {} }
+
+/// Redacts any value — including `Secret(N)` / `SecretBytes` / `NO_FORMAT` types — without reading
+/// its bytes.  Renders as `[REDACTED]`.
+pub fn redact(comptime T: type, _value: &T) Redacted { Redacted {} }
+
+/// A typed value in a structured log field.
+pub const Value = enum {
+    Str([]u8),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Bool(bool),
+    Redacted,
+}
+
+/// One structured `key=value` field on a log record.
+pub const Field = struct {
+    pub key: []u8,
+    pub value: Value,
+
+    pub fn str(key: []u8, v: []u8) Field { Field { key: key, value: Value.Str(v) } }
+    pub fn int(key: []u8, v: i64) Field { Field { key: key, value: Value.Int(v) } }
+    pub fn uint(key: []u8, v: u64) Field { Field { key: key, value: Value.Uint(v) } }
+    pub fn float(key: []u8, v: f64) Field { Field { key: key, value: Value.Float(v) } }
+    pub fn bool(key: []u8, v: bool) Field { Field { key: key, value: Value.Bool(v) } }
+    pub fn redacted(key: []u8) Field { Field { key: key, value: Value.Redacted } }
+}
+
+/// True when `T` (unwrapping references and enum payloads) is a secret type (`NO_FORMAT`, e.g.
+/// `Secret(N)`, `SecretBytes`, `PrivateKey`, `distinct(.secret)`), or a struct carrying one.
+pub fn is_secret_type(comptime T: type) bool {
+    comptime if T.kind_of == .Ref {
+        is_secret_type(T.child)
+    } else if T.kind_of == .Struct {
+        if T.has("NO_FORMAT") {
+            true
+        } else {
+            struct_has_secret(T, 0)
+        }
+    } else if T.kind_of == .Enum {
+        if T.has("NO_FORMAT") {
+            true
+        } else {
+            enum_has_secret(T, 0)
+        }
+    } else if T.kind_of == .Int {
+        T.has("NO_FORMAT")
+    } else {
+        false
+    }
+}
+
+fn enum_has_secret(comptime T: type, comptime i: usize) bool {
+    comptime if i >= T.variants.len {
+        false
+    } else if T.variants[i].has_payload and is_secret_type(T.variants[i].payload) {
+        true
+    } else {
+        enum_has_secret(T, i + 1)
+    }
+}
+
+fn struct_has_secret(comptime T: type, comptime i: usize) bool {
+    comptime if i >= T.fields.len {
+        false
+    } else if is_secret_type(T.fields[i].ty) {
+        true
+    } else {
+        struct_has_secret(T, i + 1)
+    }
+}
+
+fn secret_reason(comptime T: type) []u8 {
+    comptime if T.kind_of == .Ref {
+        secret_reason(T.child)
+    } else if T.has("NO_FORMAT") {
+        T.NO_FORMAT
+    } else {
+        text.fmt("`{}` contains secret key material and cannot be logged", T)
+    }
+}
+
+/// Constructs a typed `Field` from `value`, refusing any secret (`NO_FORMAT`) type at compile time.
+pub fn kv(comptime T: type, key: []u8, value: T) Field {
+    comptime if is_secret_type(T) {
+        @compile_error(
+            text.fmt(
+                "std.log: cannot log secret type `{}`: {} (help: pass `log.redact(&val)` or `log.redacted()` to emit `[REDACTED]`)",
+                (T, secret_reason(T)),
+            ),
+        )
+    } else if T == Redacted {
+        Field.redacted(key)
+    } else if T == []u8 {
+        Field.str(key, value)
+    } else if T == &[]u8 {
+        Field.str(key, *value)
+    } else if T == str.Str {
+        Field.str(key, value.as_bytes())
+    } else if T == &str.String {
+        Field.str(key, value.as_bytes())
+    } else if T == bool {
+        Field.bool(key, value)
+    } else if T == f64 {
+        Field.float(key, value)
+    } else if T == f32 {
+        Field.float(key, value as f64)
+    } else if T == u64 {
+        Field.uint(key, value)
+    } else if T == usize or T == u32 or T == u16 or T == u8 {
+        Field.uint(key, value as u64)
+    } else if T == i64 {
+        Field.int(key, value)
+    } else if T == isize or T == i32 or T == i16 or T == i8 {
+        Field.int(key, value as i64)
+    } else if T.kind_of == .Ref {
+        kv(T.child, key, *value)
+    } else {
+        @compile_error(
+            text.fmt(
+                "std.log: unsupported field type `{}` (help: pass []u8, int, f64, bool, or log.redacted())",
+                T,
+            ),
+        )
+    }
+}
+
+/// True when `key` names a common credential/secret field (case-insensitive), used for
+/// defense-in-depth scrubbing of plain string values.
+pub fn is_sensitive_key(key: []u8) bool {
+    eq_ascii_ci(key, "authorization") or
+        eq_ascii_ci(key, "password") or
+        eq_ascii_ci(key, "passwd") or
+        eq_ascii_ci(key, "secret") or
+        eq_ascii_ci(key, "token") or
+        eq_ascii_ci(key, "api_key") or
+        eq_ascii_ci(key, "apikey") or
+        eq_ascii_ci(key, "x-api-key") or
+        eq_ascii_ci(key, "bearer") or
+        eq_ascii_ci(key, "private_key") or
+        eq_ascii_ci(key, "cookie") or
+        eq_ascii_ci(key, "set-cookie")
+}
+
+fn eq_ascii_ci(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        let ca = ascii.to_lower(*(a.get(i) ?? &0u8))
+        let cb = ascii.to_lower(*(b.get(i) ?? &0u8))
+        if ca != cb { return false }
+        i += 1
+    }
+    true
+}
+
+/// Configuration for `Logger`.
+pub const Options = struct {
+    pub min_level: Level = Level.Info,
+    pub format: Format = Format.Logfmt,
+    /// When true (default), plain string fields whose key matches `is_sensitive_key` are rendered
+    /// as `[REDACTED]`.
+    pub redact_sensitive_keys: bool = true,
+    /// Optional clock for monotonic `ts_ms` timestamping (deterministic with `time.manual_clock()`).
+    pub clock: ?&time.Clock = None,
+}
+
+/// Structured key/value logger writing to any `io.Writer`.
+pub const Logger = struct {
+    writer: dyn io.Writer,
+    opts: Options,
+
+    pub fn new(writer: dyn io.Writer, opts: Options = Options {}) Logger {
+        Logger { writer: writer, opts: opts }
+    }
+
+    pub fn log_fields(self: &mut Self, level: Level, msg: []u8, fields: []Field) void {
+        if level.rank() < self.opts.min_level.rank() { return }
+        let _ = write_record(self.writer, &self.opts, level, msg, fields)
+    }
+
+    pub fn debug_fields(self: &mut Self, msg: []u8, fields: []Field) void {
+        self.log_fields(Level.Debug, msg, fields)
+    }
+
+    pub fn info_fields(self: &mut Self, msg: []u8, fields: []Field) void {
+        self.log_fields(Level.Info, msg, fields)
+    }
+
+    pub fn warn_fields(self: &mut Self, msg: []u8, fields: []Field) void {
+        self.log_fields(Level.Warn, msg, fields)
+    }
+
+    pub fn error_fields(self: &mut Self, msg: []u8, fields: []Field) void {
+        self.log_fields(Level.Error, msg, fields)
+    }
+
+    /// Logs `msg` with the `pub` fields of struct `fields` (`logger.emit(.Info, "rpc", MyFields { ... })`).
+    /// Any secret (`NO_FORMAT`) field is rejected at compile time.
+    pub fn emit(self: &mut Self, level: Level, msg: []u8, comptime S: type, fields: S) void {
+        comptime if S.kind_of != .Struct {
+            @compile_error(text.fmt("std.log: `emit` expects a struct of fields, found `{}`", S))
+        }
+        comptime if S.private_fields > 0 {
+            @compile_error(
+                text.fmt(
+                    "std.log: `{}` has private fields that cannot be reflected (help: mark its fields `pub`, or pass `[]log.Field` to `info_fields`/`error_fields`)",
+                    S,
+                ),
+            )
+        }
+        const N: usize = S.fields.len
+        var buf: [N]Field = [Field.redacted("")] ** N
+        comptime for f in S.fields {
+            const idx = comptime field_index(S, f.name)
+            buf[idx] = kv(f.ty, f.name, @field(fields, f.name))
+        }
+        self.log_fields(level, msg, &buf)
+    }
+
+    pub fn debug(self: &mut Self, msg: []u8, comptime S: type, fields: S) void {
+        self.emit(Level.Debug, msg, S, fields)
+    }
+
+    pub fn info(self: &mut Self, msg: []u8, comptime S: type, fields: S) void {
+        self.emit(Level.Info, msg, S, fields)
+    }
+
+    pub fn warn(self: &mut Self, msg: []u8, comptime S: type, fields: S) void {
+        self.emit(Level.Warn, msg, S, fields)
+    }
+
+    pub fn err(self: &mut Self, msg: []u8, comptime S: type, fields: S) void {
+        self.emit(Level.Error, msg, S, fields)
+    }
+}
+
+fn field_index(comptime S: type, comptime name: []u8) usize {
+    comptime {
+        var i: usize = 0
+        for f in S.fields {
+            if f.name == name { return i }
+            i += 1
+        }
+        0
+    }
+}
+
+/// Token-bucket rate limiter for log lines, driven by an injected `&time.Clock` and tracking how
+/// many lines were suppressed between emitted records.
+pub const RateLimiter = struct {
+    bucket: time.TokenBucket,
+    suppressed_count: u64,
+
+    pub fn init(clock: &time.Clock, per_second: u64, burst: u64) RateLimiter {
+        let rate = if per_second == 0 { 1 } else { per_second }
+        let b = if burst == 0 { 1 } else { burst }
+        RateLimiter {
+            bucket: time.TokenBucket.init(clock, rate, b),
+            suppressed_count: 0,
+        }
+    }
+
+    /// Returns `Some(suppressed_since_last)` when the record should be emitted (resetting the
+    /// suppressed counter), or `None` when suppressed (incrementing it).
+    pub fn allow(self: &mut Self, clock: &time.Clock) ?u64 {
+        if self.bucket.try_take(clock) {
+            let dropped = self.suppressed_count
+            self.suppressed_count = 0
+            Some(dropped)
+        } else {
+            self.suppressed_count +%= 1
+            None
+        }
+    }
+
+    pub fn suppressed(self: &Self) u64 { self.suppressed_count }
+}
+
+/// Writes one structured log record directly to `w`.
+pub fn write_record(
+    w: dyn io.Writer,
+    opts: &Options,
+    level: Level,
+    @noescape msg: []u8,
+    @noescape fields: []Field,
+) io.IoError!void {
+    match opts.format {
+        Format.Logfmt => write_logfmt(w, opts, level, msg, fields),
+        Format.Json => write_json(w, opts, level, msg, fields),
+    }
+}
+
+fn write_logfmt(
+    w: dyn io.Writer,
+    opts: &Options,
+    level: Level,
+    @noescape msg: []u8,
+    @noescape fields: []Field,
+) io.IoError!void {
+    w.write_all("level=")?
+    w.write_all(level.as_str())?
+    if opts.clock is Some(c) {
+        w.write_all(" ts_ms=")?
+        var tbuf: [20]u8 = [0u8] ** 20
+        w.write_all(num.fmt_u64(&mut tbuf, c.now().nanos() / 1000000))?
+    }
+    w.write_all(" msg=")?
+    write_logfmt_str(w, msg)?
+    var i: usize = 0
+    while i < fields.len {
+        if fields.get(i) is Some(f) {
+            w.write_all(" ")?
+            w.write_all(f.key)?
+            w.write_all("=")?
+            write_logfmt_value(w, opts.redact_sensitive_keys and is_sensitive_key(f.key), &f.value)?
+        }
+        i += 1
+    }
+    w.write_all("\n")
+}
+
+fn write_logfmt_value(w: dyn io.Writer, force_redact: bool, @noescape v: &Value) io.IoError!void {
+    if force_redact { return w.write_all("[REDACTED]") }
+    match *v {
+        Value.Str(s) => write_logfmt_str(w, s),
+        Value.Int(n) => {
+            var buf: [num.INT_BUF]u8 = [0u8] ** num.INT_BUF
+            w.write_all(num.fmt_int(i64, &mut buf, n, 10, false))
+        },
+        Value.Uint(n) => {
+            var buf: [20]u8 = [0u8] ** 20
+            w.write_all(num.fmt_u64(&mut buf, n))
+        },
+        Value.Float(x) => {
+            if mfloat.is_nan(x) {
+                w.write_all("NaN")
+            } else if mfloat.is_inf(x) {
+                if x < 0.0 { w.write_all("-Inf") } else { w.write_all("+Inf") }
+            } else {
+                var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+                w.write_all(num.fmt_f64(&mut buf, x))
+            }
+        },
+        Value.Bool(b) => if b { w.write_all("true") } else { w.write_all("false") },
+        Value.Redacted => w.write_all("[REDACTED]"),
+    }
+}
+
+fn needs_quoting(s: []u8) bool {
+    if s.len == 0 { return true }
+    var i: usize = 0
+    while i < s.len {
+        let b = *(s.get(i) ?? &0u8)
+        if b <= 32 or b == 34 or b == 61 or b == 92 or b >= 127 { return true }
+        i += 1
+    }
+    false
+}
+
+fn write_logfmt_str(w: dyn io.Writer, @noescape s: []u8) io.IoError!void {
+    if not needs_quoting(s) { return w.write_all(s) }
+    write_json_str(w, s)
+}
+
+fn write_json(
+    w: dyn io.Writer,
+    opts: &Options,
+    level: Level,
+    @noescape msg: []u8,
+    @noescape fields: []Field,
+) io.IoError!void {
+    w.write_all("{\"level\":\"")?
+    w.write_all(level.as_str())?
+    w.write_all("\"")?
+    if opts.clock is Some(c) {
+        w.write_all(",\"ts_ms\":")?
+        var tbuf: [20]u8 = [0u8] ** 20
+        w.write_all(num.fmt_u64(&mut tbuf, c.now().nanos() / 1000000))?
+    }
+    w.write_all(",\"msg\":")?
+    write_json_str(w, msg)?
+    var i: usize = 0
+    while i < fields.len {
+        if fields.get(i) is Some(f) {
+            w.write_all(",")?
+            write_json_str(w, f.key)?
+            w.write_all(":")?
+            write_json_value(w, opts.redact_sensitive_keys and is_sensitive_key(f.key), &f.value)?
+        }
+        i += 1
+    }
+    w.write_all("}\n")
+}
+
+fn write_json_value(w: dyn io.Writer, force_redact: bool, @noescape v: &Value) io.IoError!void {
+    if force_redact { return w.write_all("\"[REDACTED]\"") }
+    match *v {
+        Value.Str(s) => write_json_str(w, s),
+        Value.Int(n) => {
+            var buf: [num.INT_BUF]u8 = [0u8] ** num.INT_BUF
+            w.write_all(num.fmt_int(i64, &mut buf, n, 10, false))
+        },
+        Value.Uint(n) => {
+            var buf: [20]u8 = [0u8] ** 20
+            w.write_all(num.fmt_u64(&mut buf, n))
+        },
+        Value.Float(x) => {
+            if mfloat.is_nan(x) or mfloat.is_inf(x) {
+                w.write_all("null")
+            } else {
+                var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+                w.write_all(num.fmt_f64(&mut buf, x))
+            }
+        },
+        Value.Bool(b) => if b { w.write_all("true") } else { w.write_all("false") },
+        Value.Redacted => w.write_all("\"[REDACTED]\""),
+    }
+}
+
+fn write_json_str(w: dyn io.Writer, @noescape s: []u8) io.IoError!void {
+    w.write_all("\"")?
+    var i: usize = 0
+    while i < s.len {
+        let b = *(s.get(i) ?? &0u8)
+        if b == 34 {
+            w.write_all("\\\"")?
+        } else if b == 92 {
+            w.write_all("\\\\")?
+        } else if b == 10 {
+            w.write_all("\\n")?
+        } else if b == 13 {
+            w.write_all("\\r")?
+        } else if b == 9 {
+            w.write_all("\\t")?
+        } else if b < 32 {
+            w.write_all("\\u00")?
+            const HEX = "0123456789abcdef"
+            w.write_u8(*(HEX.get((b >> 4) as usize) ?? &48u8))?
+            w.write_u8(*(HEX.get((b & 15) as usize) ?? &48u8))?
+        } else {
+            w.write_u8(b)?
+        }
+        i += 1
+    }
+    w.write_all("\"")
+}
+
+// -- tests ---------------------------------------------------------------------
+
+test "Logger writes structured logfmt and JSON and redacts secrets" {
+    var out = str.String.init(heap.page())
+    defer out.deinit()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    clock.advance(time.Duration.from_millis(42))
+    var logger = Logger.new(dyn io.Writer(&mut out), Options {
+        min_level: Level.Info,
+        format: Format.Logfmt,
+        clock: Some(&clock)
+    })
+    let key = Secret(4).from(&[1, 2, 3, 4])
+    defer key.deinit()
+    logger.debug_fields("ignored", &[])
+    let flds: [4]Field = [
+        kv([]u8, "method", "put"),
+        kv(u64, "bytes", 64),
+        kv(Redacted, "key", redact(Secret(4), &key)),
+        kv([]u8, "authorization", "Bearer super-secret-token"),
+    ]
+    logger.info_fields("rpc done", &flds)
+    testing.expect_eq(
+        []u8,
+        "level=info ts_ms=42 msg=\"rpc done\" method=put bytes=64 key=[REDACTED] authorization=[REDACTED]\n",
+        out.as_bytes(),
+    )?
+    var jout = str.String.init(heap.page())
+    defer jout.deinit()
+    var jlog = Logger.new(dyn io.Writer(&mut jout), Options {
+        min_level: Level.Info,
+        format: Format.Json
+    })
+    const ErrFields = struct { pub method: []u8, pub code: i64, pub secret: []u8 }
+    jlog.err("failed", ErrFields, ErrFields {
+        method: "get",
+        code: -1,
+        secret: "raw-pw",
+    })
+    testing.expect_eq(
+        []u8,
+        "{\"level\":\"error\",\"msg\":\"failed\",\"method\":\"get\",\"code\":-1,\"secret\":\"[REDACTED]\"}\n",
+        jout.as_bytes(),
+    )?
+}
+
+test "RateLimiter suppresses bursts and reports dropped count on injected clock" {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    var rl = RateLimiter.init(&clock, 2, 2)
+    testing.expect(rl.allow(&clock) == Some(0))?
+    testing.expect(rl.allow(&clock) == Some(0))?
+    testing.expect(rl.allow(&clock) is None)?
+    testing.expect(rl.allow(&clock) is None)?
+    testing.expect_eq(2, rl.suppressed())?
+    clock.advance(time.Duration.from_millis(500))
+    testing.expect(rl.allow(&clock) == Some(2))?
+    testing.expect_eq(0, rl.suppressed())?
+}
