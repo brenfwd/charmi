@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brenden Forward <44183550+brenfwd@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 17:33:28 -0800
+Subject: [PATCH] [MachO][FatLTO] Support -ffat-lto-objects on Mach-O targets
+
+---
+ clang/lib/Driver/ToolChains/Clang.cpp        |  3 ++-
+ clang/lib/Driver/ToolChains/Darwin.cpp       |  5 +++++
+ clang/test/Driver/fat-lto-objects.c          |  1 +
+ llvm/lib/Object/MachOObjectFile.cpp          |  3 ++-
+ llvm/lib/Transforms/IPO/EmbedBitcodePass.cpp | 12 ++++++++----
+ llvm/test/Other/fatlto-macho.ll              | 13 +++++++++++++
+ 6 files changed, 31 insertions(+), 6 deletions(-)
+ create mode 100644 llvm/test/Other/fatlto-macho.ll
+
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index df8c9ccb..d5040062 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -8585,7 +8585,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
+                                options::OPT_fno_fat_lto_objects)) {
+     if (IsUsingLTO && A->getOption().matches(options::OPT_ffat_lto_objects)) {
+       assert(LTOMode == LTOK_Full || LTOMode == LTOK_Thin);
+-      if (!Triple.isOSBinFormatELF() && !Triple.isOSBinFormatCOFF()) {
++      if (!Triple.isOSBinFormatELF() && !Triple.isOSBinFormatCOFF() &&
++          !Triple.isOSBinFormatMachO()) {
+         D.Diag(diag::err_drv_unsupported_opt_for_target)
+             << A->getAsString(Args) << TC.getTripleString();
+       }
+diff --git a/clang/lib/Driver/ToolChains/Darwin.cpp b/clang/lib/Driver/ToolChains/Darwin.cpp
+index baefa8c8..47ef7dae 100644
+--- a/clang/lib/Driver/ToolChains/Darwin.cpp
++++ b/clang/lib/Driver/ToolChains/Darwin.cpp
+@@ -306,6 +306,11 @@ void darwin::Linker::AddLinkArgs(Compilation &C, const ArgList &Args,
+     }
+   }
+ 
++  if (LinkerIsLLD && getToolChain().isUsingLTO(Args) &&
++      Args.hasFlag(options::OPT_ffat_lto_objects,
++                   options::OPT_fno_fat_lto_objects, false))
++    CmdArgs.push_back("--fat-lto-objects");
++
+   // Use -lto_library option to specify the libLTO.dylib path. Try to find
+   // it in clang installed libraries. ld64 will only look at this argument
+   // when it actually uses LTO, so libLTO.dylib only needs to exist at link
+diff --git a/clang/test/Driver/fat-lto-objects.c b/clang/test/Driver/fat-lto-objects.c
+index 84dd945e..42821e77 100644
+--- a/clang/test/Driver/fat-lto-objects.c
++++ b/clang/test/Driver/fat-lto-objects.c
+@@ -1,5 +1,6 @@
+ // RUN: %clang --target=x86_64-unknown-linux-gnu -flto -ffat-lto-objects -### %s -c 2>&1 | FileCheck %s -check-prefix=CHECK-CC
+ // RUN: %clang --target=i386-pc-win32 -flto -ffat-lto-objects -### %s -c 2>&1 | FileCheck %s -check-prefix=CHECK-CC
++// RUN: %clang --target=arm64-apple-darwin -flto -ffat-lto-objects -### %s -c 2>&1 | FileCheck %s -check-prefix=CHECK-CC
+ // CHECK-CC: -cc1
+ // CHECK-CC-SAME: -emit-obj
+ // CHECK-CC-SAME: -ffat-lto-objects
+diff --git a/llvm/lib/Object/MachOObjectFile.cpp b/llvm/lib/Object/MachOObjectFile.cpp
+index 6ed05951..d3cfc359 100644
+--- a/llvm/lib/Object/MachOObjectFile.cpp
++++ b/llvm/lib/Object/MachOObjectFile.cpp
+@@ -2229,7 +2229,8 @@ bool MachOObjectFile::isSectionVirtual(DataRefImpl Sec) const {
+ bool MachOObjectFile::isSectionBitcode(DataRefImpl Sec) const {
+   StringRef SegmentName = getSectionFinalSegmentName(Sec);
+   if (Expected<StringRef> NameOrErr = getSectionName(Sec))
+-    return (SegmentName == "__LLVM" && *NameOrErr == "__bitcode");
++    return (SegmentName == "__LLVM" &&
++            (*NameOrErr == "__bitcode" || *NameOrErr == "__lto"));
+   return false;
+ }
+ 
+diff --git a/llvm/lib/Transforms/IPO/EmbedBitcodePass.cpp b/llvm/lib/Transforms/IPO/EmbedBitcodePass.cpp
+index f9f46138..bff934ab 100644
+--- a/llvm/lib/Transforms/IPO/EmbedBitcodePass.cpp
++++ b/llvm/lib/Transforms/IPO/EmbedBitcodePass.cpp
+@@ -27,9 +27,11 @@ PreservedAnalyses EmbedBitcodePass::run(Module &M, ModuleAnalysisManager &AM) {
+     reportFatalUsageError("Can only embed the module once");
+ 
+   Triple T(M.getTargetTriple());
+-  if (T.getObjectFormat() != Triple::ELF && T.getObjectFormat() != Triple::COFF)
+-    reportFatalUsageError("EmbedBitcode pass currently only supports COFF and "
+-                          "ELF object formats");
++  if (T.getObjectFormat() != Triple::ELF &&
++      T.getObjectFormat() != Triple::COFF &&
++      T.getObjectFormat() != Triple::MachO)
++    reportFatalUsageError("EmbedBitcode pass currently only supports COFF, "
++                          "ELF, and MachO object formats");
+ 
+   std::string Data;
+   raw_string_ostream OS(Data);
+@@ -39,7 +41,9 @@ PreservedAnalyses EmbedBitcodePass::run(Module &M, ModuleAnalysisManager &AM) {
+     BitcodeWriterPass(OS, /*ShouldPreserveUseListOrder=*/false, EmitLTOSummary)
+         .run(M, AM);
+ 
+-  embedBufferInModule(M, MemoryBufferRef(Data, "ModuleData"), ".llvm.lto");
++  StringRef SectionName =
++      T.getObjectFormat() == Triple::MachO ? "__LLVM,__lto" : ".llvm.lto";
++  embedBufferInModule(M, MemoryBufferRef(Data, "ModuleData"), SectionName);
+ 
+   return PreservedAnalyses::none();
+ }
+diff --git a/llvm/test/Other/fatlto-macho.ll b/llvm/test/Other/fatlto-macho.ll
+new file mode 100644
+index 00000000..c4144035
+--- /dev/null
++++ b/llvm/test/Other/fatlto-macho.ll
+@@ -0,0 +1,13 @@
++; RUN: opt -S -passes='fatlto-pre-link<O2>' < %s | FileCheck %s
++
++target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
++target triple = "arm64-apple-macosx11.0.0"
++
++; CHECK: @llvm.embedded.object = private constant [{{[0-9]+}} x i8] {{.*}}, section "__LLVM,__lto", align 1
++; CHECK: !llvm.embedded.objects = !{!0}
++; CHECK: !0 = !{ptr @llvm.embedded.object, !"__LLVM,__lto"}
++
++define i32 @foo(i32 %x) {
++  %y = add i32 %x, 1
++  ret i32 %y
++}

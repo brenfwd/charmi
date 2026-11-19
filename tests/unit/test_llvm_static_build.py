@@ -87,7 +87,7 @@ class RecipeTests(unittest.TestCase):
             for rel in llvm_static_build.REQUIRED:
                 os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
                 open(os.path.join(d, rel), "w").close()
-            self.assertEqual(llvm_static_build.check_entry(d), "")
+            self.assertEqual(llvm_static_build.check_entry(d, llvm_static_build.LINUX), "")
 
     def test_linux_has_no_dynamic_link(self) -> None:
         if not sys.platform.startswith("linux"):

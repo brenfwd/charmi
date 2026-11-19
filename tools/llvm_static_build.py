@@ -124,7 +124,8 @@ DARWIN_RUNTIME_OPTIONS = (
     ("LLVM_INCLUDE_TESTS", "OFF"),
 )
 DARWIN_REQUIRED = REQUIRED + tuple("lib/" + n for n in DARWIN_RUNTIME_LIBS) + ("lib/libclang.a",
-                                                                                "include/c++/v1/__config_site")
+                                                                                "include/c++/v1/__config_site",
+                                                                                "bin/clang", "bin/lld")
 
 
 def host_os() -> str:
@@ -190,7 +191,7 @@ def recipe_text(arch: str, libc_recipe: str, libcxx_entry: str, clang_version: s
     text = llvm_libc_build.LLVM_COMMIT + "\n" + arch + " " + triple(arch, os_name) + "\n"
     text += "\n".join(k + "=" + v for k, v in options(os_name)) + "\n"
     if os_name == DARWIN:
-        text += clang_version + "\nlibSystem\nruntimes " + ";".join(k + "=" + v for k, v in DARWIN_RUNTIME_OPTIONS)
+        text += clang_version + "\nlibSystem\nbins clang lld\nruntimes " + ";".join(k + "=" + v for k, v in DARWIN_RUNTIME_OPTIONS)
         return text + "\n" + (LTO_FLAG + "\n" if lto else "") + llvm_libc_build.recipe_patches(ENTRY)
     text += clang_version + "\nlibc " + libc_recipe + "\nlibcxx " + os.path.basename(libcxx_entry) + "\n"
     return text + (LTO_FLAG + "\n" if lto else "") + llvm_libc_build.recipe_patches(ENTRY)
@@ -384,18 +385,24 @@ class Stage:
         ob.run([self.cmake] + args, where, self.env)
         ob.run([self.ninja, "-j", str(jobs)] + ninja_targets, where, self.env)
 
-    def build_llvm(self, args: list[str], jobs: int) -> None:
-        self.configure_and_build("", args + ["-DLLVM_PARALLEL_COMPILE_JOBS=" + str(jobs)], ["install", "llvm-config"],
-                                 jobs)
+    def build_llvm(self, args: list[str], jobs: int, extra_targets: list[str] | None = None) -> None:
+        self.configure_and_build("", args + ["-DLLVM_PARALLEL_COMPILE_JOBS=" + str(jobs)],
+                                 ["install", "llvm-config"] + (extra_targets or []), jobs)
 
-    def publish(self, version: str, keep: bool, os_name: str) -> str:
+    def publish(self, version: str, keep: bool, os_name: str, extra_bins: tuple[str, ...] = ()) -> str:
         """Copy the install into the entry, write LICENSE, VERSION and COMPLETE, and publish it."""
         entry = self.entry
         shutil.copytree(os.path.join(self.inst, "lib"), os.path.join(entry, "lib"), symlinks=True, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("cmake", "*.dylib"))
         shutil.copytree(os.path.join(self.inst, "include"), os.path.join(entry, "include"), dirs_exist_ok=True)
-        os.makedirs(os.path.join(entry, "bin"))
+        os.makedirs(os.path.join(entry, "bin"), exist_ok=True)
         shutil.copy2(os.path.join(self.build_dir, "bin", "llvm-config"), os.path.join(entry, "bin", "llvm-config"))
+        for name in extra_bins:
+            shutil.copy2(os.path.join(self.build_dir, "bin", name), os.path.join(entry, "bin", name))
+        if "clang" in extra_bins:
+            os.symlink("clang", os.path.join(entry, "bin", "clang++"))
+        if "lld" in extra_bins:
+            os.symlink("lld", os.path.join(entry, "bin", "ld64.lld"))
         shutil.copy2(os.path.join(self.src, "LICENSE.TXT"), os.path.join(entry, "LICENSE"))
         with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
             f.write(version + "\n")
@@ -439,13 +446,14 @@ def build_darwin(arch: str, cache: str, jobs: int, keep: bool, lto: bool) -> str
         runtime = os.path.join(st.build_dir, "runtime-install")
         st.configure_and_build("runtimes", darwin_runtime_args(arch, st.src, runtime, st.ninja, lto),
                                ["install-cxxabi", "install-cxx"], jobs)
-        st.build_llvm(darwin_cmake_args(arch, st.src, st.inst, runtime, st.ninja, lto), jobs)
+        st.build_llvm(darwin_cmake_args(arch, st.src, st.inst, runtime, st.ninja, lto), jobs,
+                      extra_targets=["clang", "lld"])
         os.makedirs(os.path.join(st.entry, "lib"))
         for name in DARWIN_RUNTIME_LIBS:
             shutil.copy2(os.path.join(runtime, "lib", name), os.path.join(st.entry, "lib", name))
         shutil.copytree(os.path.join(runtime, "include"), os.path.join(st.entry, "include"))
         against = "libSystem and its own libc++ (macOS " + targets.MACOS_MIN + ")"
-        return st.publish(version_line(arch, lto, against, rhash), keep, DARWIN)
+        return st.publish(version_line(arch, lto, against, rhash), keep, DARWIN, extra_bins=("clang", "lld"))
 
 
 def main(argv: list[str]) -> int:
