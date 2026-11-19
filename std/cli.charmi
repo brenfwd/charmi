@@ -47,15 +47,17 @@
 //
 // Values borrow the argument words (`[]u8` fields are views of argv or of
 // the `Argv` given to `try_parse`); only a list's slice (and the `--config`
-// file's text) is allocated, on the page allocator, and lives as long as the
-// process: the process allocator's leak check (`--leak-check`) does not count it.
+// file's text) is allocated.  `parse` and `try_parse` return a `Parsed(T)`,
+// linear, whose `deinit` frees it: `defer opts.deinit()`, then `opts.value`.
 
 import std.collections.List
 import std.env.Env
 import std.heap
+import std.heap.Arena
 import std.io
 import std.io.IoError
 import std.mem
+import std.mem.Allocator
 import std.meta
 import std.meta.annotation
 import std.meta.build.build
@@ -386,7 +388,8 @@ fn config_get(config: []u8, key: []u8) ?[]u8 {
 ///         @cli.arg("Port", short = 'p', default = "80") pub port: u16,
 ///     }
 ///     let app = cli.parse_all(App, &env)       // --log-level, --net-timeout, -p ..
-pub fn parse_all(comptime T: type, env: &Env) T {
+///     defer app.deinit()
+pub fn parse_all(comptime T: type, env: &Env) Parsed(T) {
     comptime if not type_spec(T).all {
         comptime @compile_error_at(
             @caller_span(),
@@ -399,57 +402,209 @@ pub fn parse_all(comptime T: type, env: &Env) T {
     parse(T, env)
 }
 
+/// What `parse` and `try_parse` return: the options `T` and the memory they
+/// hold (a list's slice, the `--config` file's text).  Linear: `deinit`
+/// frees it, so a server that parses again and again does not leak, and the
+/// process allocator's leak check counts it.  Read the options as `.value`.
+/// Options that hold no list and read no `--config` file need no memory: `parse(..).into_plain()`
+/// is the value alone, as one line.
+///
+///     let opts = cli.parse(Options, &env)
+///     defer opts.deinit()
+///     env.println("{} ports", opts.value.ports.len)
+///
+///     let flags = cli.parse(Flags, &env).into_plain()   // no list, no `--config`
+pub fn Parsed(comptime T: type) type {
+    return linear struct {
+        pub value: T,
+        // on the heap so the allocator the lists were taken from keeps its
+        // address while the `Parsed` moves
+        arena: *mut Arena,
+        backing: Allocator,
+
+        const Self = @This()
+
+        /// Frees the memory of `value`'s lists and of the `--config` text.
+        pub fn deinit(self: Self) void {
+            comptime if T.linear {
+                @compile_error("`cli.Parsed(T)`: `T` must not be linear")
+            } else {
+                let Self { value: _, arena, backing } = self
+                close(arena, backing)
+            }
+        }
+
+        /// The options alone, the memory freed: only for a `T` that owns
+        /// none (no list, no `--config`: its `[]u8` fields view the
+        /// command line), else a compile error at the call.
+        pub fn into_plain(self: Self) T {
+            comptime if holds_arena(T) {
+                comptime @compile_error_at(
+                    T,
+                    text.fmt(
+                        "`into_plain` would free memory `{}` still views (a list, or the `--config` text): keep the result and `defer opts.deinit()`, reading `opts.value`",
+                        T,
+                    ),
+                )
+            } else {
+                let Self { value, arena, backing } = self
+                close(arena, backing)
+                value
+            }
+        }
+    }
+}
+
+// `T`, a group or a subcommand of it reads values the arena holds: a list's
+// slice, or the text of the `--config` file.
+fn holds_arena(comptime T: type) bool {
+    comptime if T.kind_of == .Enum { variants_hold_arena(T) } else { fields_hold_arena(T) }
+}
+
+fn variants_hold_arena(comptime E: type) bool {
+    comptime {
+        var found = false
+        for v in E.variants {
+            if v.has_payload and holds_arena(v.payload) { found = true }
+        }
+        found
+    }
+}
+
+fn fields_hold_arena(comptime T: type) bool {
+    comptime {
+        var found = configured(T)
+        for f in T.fields {
+            if is_list(f.ty) { found = true }
+            if spec(T, f.name).flatten and holds_arena(f.ty) { found = true }
+            if spec(T, f.name).subcommand and holds_arena(value_type(f.ty)) { found = true }
+        }
+        found
+    }
+}
+
+// A source of words and the allocator a list's slice is taken from: what
+// `run` reads.  Lives in the arena of the `Parsed` it helps make.
+fn Held(comptime S: type) type {
+    return struct {
+        inner: S,
+        alloc: Allocator,
+
+        fn count(self: &Self) usize { self.inner.count() }
+
+        fn at(self: &Self, i: usize) []u8 { self.inner.at(i) }
+
+        fn var_of(self: &Self, name: []u8) ?[]u8 { self.inner.var_of(name) }
+
+        fn config_value(self: &Self, key: []u8) ?[]u8 { self.inner.config_value(key) }
+    }
+}
+
+fn out_of_memory() Error {
+    Error { kind: Kind.OutOfMemory, name: "", text: "", why: "", hint: None }
+}
+
+// An empty arena over `backing`, on the heap: its allocator keeps its
+// address while the `Parsed` that owns it moves.
+fn open(backing: Allocator) Error!*mut Arena {
+    let arena = match Arena.init(backing) {
+        Ok(a) => a,
+        Err(_) => return Err(out_of_memory()),
+    }
+    match backing.create(Arena) {
+        Ok(p) => {
+            // SAFETY: `p` is a fresh block for one `Arena`.
+            unsafe { p.write(arena) }
+            Ok(p)
+        },
+        Err(_) => {
+            arena.deinit()
+            Err(out_of_memory())
+        },
+    }
+}
+
+// Frees the arena `open` made over `backing`, and all it holds.
+fn close(arena: *mut Arena, backing: Allocator) void {
+    // SAFETY: `arena` came from `open(backing)` and is not used again.
+    unsafe {
+        let a = arena.read()
+        backing.destroy(Arena, arena)
+        a.deinit()
+    }
+}
+
+// The allocator of the arena `open` made.
+fn arena_alloc(arena: *mut Arena) Allocator {
+    // SAFETY: the arena lives until `close`; the allocator is not used after it.
+    unsafe { (&*arena).allocator() }
+}
+
+// `inner` and `arena`'s allocator as the source `run` reads, in the arena.
+// A list's values are stored through a pointer (`fill_list`), so the borrow
+// checker ties the parsed value to the source itself, not only to the words
+// it views: the source must outlive the call, and it lives as long as the arena.
+fn hold(comptime S: type, arena: *mut Arena, inner: S) Error!&Held(S) {
+    let alloc = arena_alloc(arena)
+    let p = match alloc.create(Held(S)) {
+        Ok(p) => p,
+        Err(_) => return Err(out_of_memory()),
+    }
+    // SAFETY: `p` is a fresh block for one `Held(S)`, written once here and
+    // freed with the arena, which the `Parsed` holding the value keeps.
+    unsafe {
+        p.write(Held(S) { inner: inner, alloc: alloc })
+        Ok(&*p)
+    }
+}
+
 /// `T` from the process's command line: a struct of options or an enum of
 /// subcommands.  `--help` prints the help and exits 0; an error prints
-/// itself and the usage line on stderr and exits 2.
-pub fn parse(comptime T: type, env: &Env) T {
-    let config = comptime if configured(T) { read_config(T, env) } else { "" }
-    let src = os_source(env, config)
-    match run(T, OsArgv, src) {
-        Ok(v) => v,
+/// itself and the usage line on stderr and exits 2.  The result owns its
+/// memory: `defer opts.deinit()`.
+///
+///     let opts = cli.parse(Options, &env)
+///     defer opts.deinit()
+pub fn parse(comptime T: type, env: &Env) Parsed(T) {
+    let backing = env.allocator()
+    let arena = match open(backing) {
+        Ok(a) => a,
+        Err(_) => die(env),
+    }
+    let config = comptime if configured(T) { read_config(T, env, arena_alloc(arena)) } else { "" }
+    let inner = OsArgv { args: env.args(), vars: env.vars(), config: config }
+    let src = match hold(OsArgv, arena, inner) {
+        Ok(s) => s,
+        Err(_) => die(env),
+    }
+    match run(T, Held(OsArgv), src) {
+        Ok(v) => Parsed(T) { value: v, arena: arena, backing: backing },
         Err(e) => {
             if e.kind == Kind.Help {
                 var out = env.stdout()
-                let _ = help_of(T, OsArgv, src, 1, "", true, dyn io.Writer(&mut out))
+                let _ = help_of(T, Held(OsArgv), src, 1, "", true, dyn io.Writer(&mut out))
                 process.exit(0)
             }
             if e.kind == Kind.PrintConfig {
                 var out = env.stdout()
-                let _ = write_config_of(T, OsArgv, src, dyn io.Writer(&mut out))
+                let _ = write_config_of(T, Held(OsArgv), src, dyn io.Writer(&mut out))
                 process.exit(0)
             }
             var err = env.stderr()
             let w = dyn io.Writer(&mut err)
             let _ = e.write_to(w)
-            let _ = help_of(T, OsArgv, src, 1, "", false, w)
+            let _ = help_of(T, Held(OsArgv), src, 1, "", false, w)
             let _ = w.print("For more information, try `--help`.\n")
             process.exit(2)
         },
     }
 }
 
-// The process's command line as a source that lives as long as the process.
-// A list's values are stored through a pointer (`fill_list`), so the borrow
-// checker ties the parsed value to the source itself, not only to the words
-// it views: the source must outlive `parse`.  It is on the page allocator,
-// as a list's slice is, so the leak check does not count it.
-fn os_source(env: &Env, config: []u8) &OsArgv {
-    let p = match heap.page().create(OsArgv) {
-        Ok(p) => p,
-        Err(_) => {
-            var err = env.stderr()
-            let _ = fmt("error: out of memory reading the command line\n").write_to(
-                dyn io.Writer(&mut err),
-            )
-            process.exit(2)
-        },
-    }
-    // SAFETY: `p` is a fresh block for one `OsArgv`, written once here and
-    // never freed.
-    unsafe {
-        *p = OsArgv { args: env.args(), vars: env.vars(), config: config }
-        &*p
-    }
+// The command line's memory could not be had: status 2.
+fn die(env: &Env) never {
+    var err = env.stderr()
+    let _ = fmt("error: out of memory reading the command line\n").write_to(dyn io.Writer(&mut err))
+    process.exit(2)
 }
 
 /// Rejects a value `parse` read but cannot check by its type, as `parse`
@@ -458,7 +613,8 @@ fn os_source(env: &Env, config: []u8) &OsArgv {
 /// format it first (`fmt(..).to_string(alloc)`, then `.as_bytes()`).
 ///
 ///     let cfg = cli.parse(Config, &env)
-///     if cfg.world.len == 0 { cli.fail(Config, &env, "`--world` is empty") }
+///     defer cfg.deinit()
+///     if cfg.value.world.len == 0 { cli.fail(Config, &env, "`--world` is empty") }
 pub fn fail(comptime T: type, env: &Env, why: []u8) never {
     let src = OsArgv { args: env.args(), vars: env.vars(), config: "" }
     var err = env.stderr()
@@ -471,9 +627,9 @@ pub fn fail(comptime T: type, env: &Env, why: []u8) never {
 
 // The text of the file `--config FILE` names (the last one), or "" when
 // there is none; an unreadable file ends the program with status 2.  The
-// text is never freed: the parsed value may hold views of it, as it does of
-// argv.
-fn read_config(comptime T: type, env: &Env) []u8 {
+// text is taken from `alloc` (the arena of the `Parsed`), which frees it: the
+// parsed value may hold views of it, as it does of argv.
+fn read_config(comptime T: type, env: &Env, alloc: Allocator) []u8 {
     let src = OsArgv { args: env.args(), vars: env.vars(), config: "" }
     var cur = Cursor.over(1, src.count())
     var path: ?[]u8 = None
@@ -492,13 +648,13 @@ fn read_config(comptime T: type, env: &Env) []u8 {
         }
     }
     let p = path ?? return ""
-    match env.fs().read_file(heap.page(), p) {
+    match env.fs().read_file(alloc, p) {
         Ok(list) => {
             let view = list.as_slice()
             let (ptr, len) = (view.ptr, view.len)
-            // SAFETY: nothing frees the text: the list is leaked, so the block
-            // lives as long as the process and the views the parsed value
-            // holds stay valid.
+            // SAFETY: `alloc` is an arena, which frees the text with the
+            // `Parsed`: the list is leaked, so the block lives as long as the
+            // views the parsed value holds.
             unsafe {
                 mem.leak(List(u8), list)
                 mem.from_raw_parts(u8, ptr, len)
@@ -620,16 +776,35 @@ fn eq_at(w: []u8) usize {
 }
 
 /// `T` from `argv` (`argv.words[0]` is the program's name), or the error;
-/// `Kind.Help` for `--help`.
-pub fn try_parse(comptime T: type, argv: &Argv) Error!T {
-    run(T, Argv, argv)
+/// `Kind.Help` for `--help`.  A list's slice is taken from `alloc` and freed
+/// by `deinit` of the result.
+pub fn try_parse(comptime T: type, argv: &Argv, alloc: Allocator) Error!Parsed(T) {
+    parse_from(T, *argv, alloc)
 }
 
 /// `try_parse` with the text of a TOML config file between the environment
 /// and the defaults (flag > env > config > default; D-1811).  The words may
 /// hold `--config FILE`: the caller has read FILE (`parse` does).
-pub fn try_with_config(comptime T: type, argv: &ConfigArgv) Error!T {
-    run(T, ConfigArgv, argv)
+pub fn try_with_config(comptime T: type, argv: &ConfigArgv, alloc: Allocator) Error!Parsed(T) {
+    parse_from(T, *argv, alloc)
+}
+
+fn parse_from(comptime T: type, comptime S: type, inner: S, alloc: Allocator) Error!Parsed(T) {
+    let arena = open(alloc)?
+    let src = match hold(S, arena, inner) {
+        Ok(s) => s,
+        Err(e) => {
+            close(arena, alloc)
+            return Err(e)
+        },
+    }
+    match run(T, Held(S), src) {
+        Ok(v) => Ok(Parsed(T) { value: v, arena: arena, backing: alloc }),
+        Err(e) => {
+            close(arena, alloc)
+            Err(e)
+        },
+    }
 }
 
 /// What `--print-config` prints for `argv` and `config`: one line per
@@ -2199,8 +2374,7 @@ fn selects(item: &Item, positional: bool, id: u64, n: &mut u64) bool {
 // The list `F` (`[]V`): every value of its option (`id`), or for a
 // positional list every positional word from number `id` on; else the one
 // value of `env`, the config file's `key` or `default`; else empty.  The
-// slice is allocated on the page allocator and never freed, as the words it
-// holds views of live as long as the process; the leak check does not count it.
+// slice is allocated from the source's allocator (the arena of the `Parsed`).
 fn list_value(
     comptime F: type,
     comptime name: []u8,
@@ -2222,7 +2396,7 @@ fn list_value(
     }
     // room for the one value of `env`, the config file or `default`
     let room = if n == 0 { 1 } else { n }
-    let alloc = heap.page()
+    let alloc = src.alloc
     let p = match alloc.alloc(value_type(F), room) {
         Ok(p) => p,
         Err(_) => return Err(Error {
@@ -3450,13 +3624,21 @@ const TestOptions = struct {
     pub name: ?[]u8,
 }
 
+fn check_options(o: &TestOptions) testing.TestError!void {
+    testing.expect_eq(8080, o.port)?
+    testing.expect(o.verbose)?
+    testing.expect_eq([]u8, "bob", o.name ?? "")?
+    Ok()
+}
+
 test "try_parse reads values in both forms, switches and optional fields" {
     let argv = Argv { words: &["prog", "--port", "8080", "--verbose", "--name=bob"], env: &[] }
-    match try_parse(TestOptions, &argv) {
-        Ok(o) => {
-            testing.expect_eq(8080, o.port)?
-            testing.expect(o.verbose)?
-            testing.expect_eq([]u8, "bob", o.name ?? "")?
+    match try_parse(TestOptions, &argv, heap.page()) {
+        Ok(p) => {
+            let o = &p.value
+            let r = check_options(o)
+            p.deinit()
+            r?
         },
         Err(_) => testing.expect(false)?,
     }
@@ -3464,22 +3646,31 @@ test "try_parse reads values in both forms, switches and optional fields" {
 
 test "try_parse names an unknown option, a bad value and a missing one" {
     let unknown = Argv { words: &["prog", "--port", "1", "--prot", "2"], env: &[] }
-    match try_parse(TestOptions, &unknown) {
+    match try_parse(TestOptions, &unknown, heap.page()) {
         Err(e) => testing.expect(e.kind == Kind.Unknown)?,
-        Ok(_) => testing.expect(false)?,
+        Ok(p) => {
+            p.deinit()
+            testing.expect(false)?
+        },
     }
     let bad = Argv { words: &["prog", "--port", "70000"], env: &[] }
-    match try_parse(TestOptions, &bad) {
+    match try_parse(TestOptions, &bad, heap.page()) {
         Err(e) => {
             testing.expect(e.kind == Kind.BadValue)?
             testing.expect_eq([]u8, "70000", e.text)?
         },
-        Ok(_) => testing.expect(false)?,
+        Ok(p) => {
+            p.deinit()
+            testing.expect(false)?
+        },
     }
     let none = Argv { words: &["prog"], env: &[] }
-    match try_parse(TestOptions, &none) {
+    match try_parse(TestOptions, &none, heap.page()) {
         Err(e) => testing.expect(e.kind == Kind.Required)?,
-        Ok(_) => testing.expect(false)?,
+        Ok(p) => {
+            p.deinit()
+            testing.expect(false)?
+        },
     }
 }
 
@@ -3494,25 +3685,36 @@ test "a variant renamed with @arg(long = ..) is the word, in parsing and in the 
 
 test "a variant renamed with @arg(long = ..) parses by its word" {
     let fast = Argv { words: &["prog", "go-fast", "--port", "1"], env: &[] }
-    match try_parse(TestCommand, &fast) {
-        Ok(c) => testing.expect(c is TestCommand.Fast(_))?,
+    match try_parse(TestCommand, &fast, heap.page()) {
+        Ok(p) => {
+            let is_fast = p.value is TestCommand.Fast(_)
+            p.deinit()
+            testing.expect(is_fast)?
+        },
         Err(_) => testing.expect(false)?,
     }
 }
 
 test "a variant renamed with @arg(long = ..) is not also known by its name" {
     let slow = Argv { words: &["prog", "slow", "--port", "1"], env: &[] }
-    match try_parse(TestCommand, &slow) {
-        Ok(c) => testing.expect(c is TestCommand.Slow(_))?,
+    match try_parse(TestCommand, &slow, heap.page()) {
+        Ok(p) => {
+            let is_slow = p.value is TestCommand.Slow(_)
+            p.deinit()
+            testing.expect(is_slow)?
+        },
         Err(_) => testing.expect(false)?,
     }
     let old = Argv { words: &["prog", "fast", "--port", "1"], env: &[] }
-    match try_parse(TestCommand, &old) {
+    match try_parse(TestCommand, &old, heap.page()) {
         Err(e) => {
             testing.expect(e.kind == Kind.UnknownCommand)?
             testing.expect_eq([]u8, "go-fast, slow", e.why)?
         },
-        Ok(_) => testing.expect(false)?,
+        Ok(p) => {
+            p.deinit()
+            testing.expect(false)?
+        },
     }
 }
 
@@ -3561,10 +3763,20 @@ test "a config file may spell a dashed key with underscores (log_level for log-l
     let words: [1][]u8 = ["prog"]
     let env: [0][]u8 = []
     let argv = ConfigArgv { words: &words, env: &env, config: "log_level = 7\nport = 9\n" }
-    let c = testing.expect_ok(UnderscoreConfig, Error, try_with_config(UnderscoreConfig, &argv))?
-    testing.expect_eq(7, c.log_level)?
-    testing.expect_eq(9, c.port)?
+    let c = testing.expect_ok(
+        Parsed(UnderscoreConfig),
+        Error,
+        try_with_config(UnderscoreConfig, &argv, heap.page()),
+    )?
+    defer c.deinit()
+    testing.expect_eq(7, c.value.log_level)?
+    testing.expect_eq(9, c.value.port)?
     let dashed = ConfigArgv { words: &words, env: &env, config: "log-level = 5\n" }
-    let d = testing.expect_ok(UnderscoreConfig, Error, try_with_config(UnderscoreConfig, &dashed))?
-    testing.expect_eq(5, d.log_level)?
+    let d = testing.expect_ok(
+        Parsed(UnderscoreConfig),
+        Error,
+        try_with_config(UnderscoreConfig, &dashed, heap.page()),
+    )?
+    defer d.deinit()
+    testing.expect_eq(5, d.value.log_level)?
 }

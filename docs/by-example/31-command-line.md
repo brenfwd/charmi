@@ -22,7 +22,7 @@ const Config = struct {
 
 pub fn main(env: Env) !void {
     defer env.finish()
-    let cfg = cli.parse(Config, &env)  // `--help` prints help and exits 0; a bad option exits 2
+    let cfg = cli.parse(Config, &env).into_plain()  // `--help` prints help and exits 0; a bad option exits 2
     // A check the type cannot make: rejected as `parse` rejects a bad option.
     if cfg.root.len == 0 { cli.fail(Config, &env, "the directory is empty") }
     var out = env.stdout()
@@ -62,8 +62,9 @@ Options:
   -h, --help                  Print help
 ```
 
-- Subcommands are an enum of structs: `match cli.parse(Command, &env) { .Serve(s) => .., .Status => .. }`.
-- In tests, `cli.try_parse(T, &cli.Argv { words: &["prog", "--port", "1"], env: &[] })` returns an error value
+- Subcommands are an enum of structs: `match cli.parse(Command, &env).into_plain() { .Serve(s) => .., .Status => .. }`.
+- `parse` returns a `cli.Parsed(T)`: options that hold a list or read `--config` keep memory, so write `let opts = cli.parse(T, &env)`, `defer opts.deinit()` and read `opts.value`; `into_plain()` is for options that own none.
+- In tests, `cli.try_parse(T, &cli.Argv { words: &["prog", "--port", "1"], env: &[] }, alloc)` returns an error value
   instead of exiting.
 
 Previous: [Arguments, environment and processes](30-processes.md) | [Index](README.md) | Next: [JSON](32-json.md)
