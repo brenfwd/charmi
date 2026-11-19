@@ -43,6 +43,7 @@ discussion first.
 | 0009 | C and POSIX (a config fix) | ready for PR | AArch64 lists what x86_64 lists of `dladdr`, `<locale.h>`, the `*_l` functions, `strftime`/`localtime`, the multibyte conversions and `<wchar.h>` (generic implementations): libunwind calls `dladdr` on every Unix and libc++ with localization (tools/libcxx_build.py's `llvm` profile, charmc's LLVM) needs the rest, so neither built over LLVM-libc on aarch64-linux. |
 | 0010 | POSIX (a config fix) | ready for PR | AArch64 lists `<nl_types.h>` and `catopen`, `catclose`, `catgets`, as x86_64 does: libc++ with localization includes `<nl_types.h>` (`<__locale_dir/messages.h>`). |
 | 0011 | POSIX (a config fix) | ready for PR | AArch64 lists `utimes` (`<sys/time.h>`; generic, over `utimensat`), as x86_64 does: libc++'s filesystem calls `::utimes`. |
+| 0012 | POSIX 2024 (Darwin overlay) | local only | The macOS overlay defines `posix_spawn_file_actions_addchdir` / `addfchdir`, forwarding to libSystem's `_np` forms (macOS 10.15+; libSystem has the POSIX names only from macOS 26), so charmc names only the POSIX functions on every target. |
 
 ## Working on the patches
 

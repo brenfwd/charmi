@@ -85,6 +85,35 @@ class MacOSInProcessLinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.check_exe(self.build(d, "h"))
 
+    def test_posix_addchdir_comes_from_the_overlay(self) -> None:
+        # charmc names only the POSIX `posix_spawn_file_actions_addchdir`; libSystem exports it only from macOS 26,
+        # so the LLVM-libc overlay defines it (forwarding to libSystem's `_np` form, macOS 10.15+).
+        with tempfile.TemporaryDirectory() as d:
+            src, exe = os.path.join(d, "c.charmi"), os.path.join(d, "c")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("import std.io\n"
+                        "extern \"c\" {\n"
+                        "    fn posix_spawn_file_actions_init(fa: *mut u8) i32\n"
+                        "    fn posix_spawn_file_actions_addchdir(fa: *mut u8, path: *u8) i32\n"
+                        "}\n"
+                        "pub fn main(env: Env) !void {\n"
+                        "    defer env.finish()\n"
+                        "    var fa: [64]u8 = [0u8] ** 64\n"
+                        "    let a = unsafe { posix_spawn_file_actions_init(&mut fa[0] as *mut u8) }\n"
+                        "    let b = unsafe { posix_spawn_file_actions_addchdir(&mut fa[0] as *mut u8, \"/tmp\\0\".ptr) }\n"
+                        "    io.println(&mut env.stdout(), \"{} {}\", a, b)\n"
+                        "}\n")
+            env = dict(os.environ, PATH="/bin", SDKROOT=sdk())
+            r = subprocess.run([CHARMC, "build", src, "-o", exe], capture_output=True, text=True, env=env,
+                               timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual((run.returncode, run.stdout), (0, "0 0\n"))
+            undefined = subprocess.run(["nm", "-u", exe], capture_output=True, text=True, check=True,
+                                       timeout=TIMEOUT).stdout.split()
+            self.assertIn("_posix_spawn_file_actions_addchdir_np", undefined)
+            self.assertNotIn("_posix_spawn_file_actions_addchdir", undefined)
+
     def test_release_is_full_lto(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             exe = self.build(d, "hr", "--release")
