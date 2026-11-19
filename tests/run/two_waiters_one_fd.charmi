@@ -1,0 +1,392 @@
+// Two fibers waiting on one descriptor (D-400): a second concurrent waiter for
+// the same direction fails at once with AlreadyExists on every OS without
+// disturbing the first waiter; concurrent read and write waiters on one socket
+// (duplex) both work independently.
+// expect-output:
+// two_readable: first ok, second AlreadyExists, reuse ok
+// two_writable: first ok, second AlreadyExists
+// select_conflict: wait_readable AlreadyExists, select AlreadyExists, first Message(42)
+// duplex: writer woke first, reader woke after peer write
+// duplex_rev: reader woke first, writer woke after peer drain
+// rehash_while_parked: duplicate refused after growth, first ok
+import std.collections.List
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Inbox
+import std.fiber.JoinHandle
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.fiber.Selected
+import std.io
+import std.io.ErrorKind
+import std.io.IoError
+import std.net
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+import std.sync
+import std.sync.Atomic
+
+fn is_already_exists(r: IoError!void) bool {
+    match r {
+        Err(e) => e.kind().is(ErrorKind.AlreadyExists),
+        Ok(_) => false,
+    }
+}
+
+fn is_select_already_exists(r: IoError!Selected(u32)) bool {
+    match r {
+        Err(e) => e.kind().is(ErrorKind.AlreadyExists),
+        Ok(_) => false,
+    }
+}
+
+fn fill_send_buffer(s: &mut TcpStream) IoError!usize {
+    let chunk: [4096]u8 = [b'x'] ** 4096
+    var total: usize = 0
+    var rounds: usize = 0
+    while rounds < 8192 {
+        rounds += 1
+        match s.write_some(&chunk) {
+            Ok(k) => {
+                total = total +% k
+            },
+            Err(IoError.WouldBlock) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn drain_conn(c: &mut Conn, want: usize) IoError!usize {
+    var buf: [4096]u8 = [0u8] ** 4096
+    var got: usize = 0
+    while got < want {
+        let k = c.read(&mut buf)?
+        if k == 0 { break }
+        got = got +% k
+    }
+    Ok(got)
+}
+
+fn make_pair(n: &net.Net) IoError!(TcpStream, Conn) {
+    var l = TcpListener.bind(n, "127.0.0.1:0")?
+    errdefer l.close()
+    let addr = l.local_addr()?
+    var client = TcpStream.connect(n, addr)?
+    errdefer client.close()
+    let raw_server = l.accept()?
+    errdefer raw_server.close()
+    l.close()
+    client.set_nonblocking(true)?
+    let server = match Conn.from(raw_server) {
+        Ok(c) => c,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    Ok((client, server))
+}
+
+fn test_two_readable(s: &Scheduler, n: &net.Net, w: dyn io.Writer) !void {
+    let tl = TcpListener.bind(n, "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    errdefer l.close()
+    let addr = l.local_addr()?
+
+    let a = s.spawn_or_defer(65536, fn |&l| () bool {
+        fiber.wait_readable(Listener, &l) is Ok(_)
+    })
+    let b = s.spawn_or_defer(65536, fn |&l, n, addr| () bool {
+        let refused = is_already_exists(fiber.wait_readable(Listener, &l))
+        match fiber.connect(n, addr) {
+            Ok(c) => {
+                c.close()
+                refused
+            },
+            Err(_) => false,
+        }
+    })
+    let ra = a.join()
+    let rb = b.join()
+    match l.accept() { Ok(c) => c.close(), Err(_) => {} }
+
+    // After the first waiter returns, a new waiter on the same descriptor succeeds.
+    let d = s.spawn_or_defer(65536, fn |&l| () bool {
+        fiber.wait_readable(Listener, &l) is Ok(_)
+    })
+    let e = s.spawn_or_defer(65536, fn |n, addr| () bool {
+        match fiber.connect(n, addr) {
+            Ok(c) => {
+                c.close()
+                true
+            },
+            Err(_) => false,
+        }
+    })
+    let rd = d.join()
+    let re = e.join()
+    match l.accept() { Ok(c) => c.close(), Err(_) => {} }
+    l.close()
+    if ra and rb and rd and re {
+        w.print("two_readable: first ok, second AlreadyExists, reuse ok\n")?
+    } else {
+        w.print("two_readable FAIL: ra {} rb {} rd {} re {}\n", ra, rb, rd, re)?
+    }
+    Ok({})
+}
+
+fn test_two_writable(s: &Scheduler, n: &net.Net, w: dyn io.Writer) !void {
+    let (var client, var server) = make_pair(n)?
+    errdefer client.close()
+    errdefer server.close()
+    let filled = fill_send_buffer(&mut client)?
+    let a = s.spawn_or_defer(65536, fn |&client| () bool {
+        fiber.wait_writable(TcpStream, &client) is Ok(_)
+    })
+    let b = s.spawn_or_defer(65536, fn |&client, &mut server, filled| () bool {
+        let refused = is_already_exists(fiber.wait_writable(TcpStream, &client))
+        let drained = match drain_conn(&mut server, filled) {
+            Ok(got) => got == filled,
+            Err(_) => false,
+        }
+        refused and drained
+    })
+    let ra = a.join()
+    let rb = b.join()
+    server.close()
+    client.close()
+    if ra and rb {
+        w.print("two_writable: first ok, second AlreadyExists\n")?
+    } else {
+        w.print("two_writable FAIL: ra {} rb {}\n", ra, rb)?
+    }
+    Ok({})
+}
+
+fn test_select_conflict(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    let tl = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    errdefer l.close()
+    var box1 = Inbox(u32).init(env.allocator(), 1)?
+    defer box1.deinit()
+    var box2 = Inbox(u32).init(env.allocator(), 1)?
+    defer box2.deinit()
+    var rx = box1.receiver() ?? return Err(error.NoReceiver)
+    defer rx.close()
+    let tx = box1.sender()
+    var rx2 = box2.receiver() ?? return Err(error.NoReceiver)
+    defer rx2.close()
+
+    let a = s.spawn_or_defer(65536, fn |&l, &mut rx| () u32 {
+        match fiber.select(Listener, &l, u32, &mut rx) {
+            Ok(.Message(v)) => v,
+            _ => 0,
+        }
+    })
+    let b = s.spawn_or_defer(65536, fn |&l, tx, &mut rx2| () bool {
+        let r1 = is_already_exists(fiber.wait_readable(Listener, &l))
+        let r2 = is_select_already_exists(fiber.select(Listener, &l, u32, &mut rx2))
+        let sent = tx.send(42) is Ok(_)
+        r1 and r2 and sent
+    })
+    let va = a.join()
+    let rb = b.join()
+    l.close()
+    if rb and va == 42 {
+        w.print(
+            "select_conflict: wait_readable AlreadyExists, select AlreadyExists, first Message(42)\n",
+        )?
+    } else {
+        w.print("select_conflict FAIL: rb {} va {}\n", rb, va)?
+    }
+    Ok({})
+}
+
+fn test_duplex(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    let (var client, var server) = make_pair(env.net())?
+    errdefer client.close()
+    errdefer server.close()
+    let filled = fill_send_buffer(&mut client)?
+    let step = Atomic(u32).init(0)
+    defer step.deinit()
+    let (woke_tx, var woke_rx) = sync.channel(u32, env.allocator(), 1)?
+    defer woke_rx.deinit()
+
+    let reader = s.spawn_or_defer(65536, fn |&client, &step| () bool {
+        if fiber.wait_readable(TcpStream, &client) is Err(_) { return false }
+        step.load(.Relaxed) == 1
+    })
+    let writer = s.spawn_or_defer(65536, fn |&client, &step, woke_tx| () bool {
+        let ok = fiber.wait_writable(TcpStream, &client) is Ok(_)
+        step.store(1, .Relaxed)
+        let _ = woke_tx.send(1)
+        woke_tx.deinit()
+        ok
+    })
+    let peer = s.spawn_or_defer(65536, fn |&mut server, filled, &mut woke_rx| () bool {
+        let drained = match drain_conn(&mut server, filled) {
+            Ok(got) => got == filled,
+            Err(_) => false,
+        }
+        // Wait until writer woke and unregistered before making client readable.
+        let writer_done = woke_rx.recv() is Ok(_)
+        let wrote = server.write_all("hi") is Ok(_)
+        drained and writer_done and wrote
+    })
+    let rr = reader.join()
+    let rw = writer.join()
+    let rp = peer.join()
+    server.close()
+    client.close()
+    if rr and rw and rp {
+        w.print("duplex: writer woke first, reader woke after peer write\n")?
+    } else {
+        w.print("duplex FAIL: rr {} rw {} rp {}\n", rr, rw, rp)?
+    }
+    Ok({})
+}
+
+fn test_duplex_rev(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    let (var client, var server) = make_pair(env.net())?
+    errdefer client.close()
+    errdefer server.close()
+    let filled = fill_send_buffer(&mut client)?
+    let step = Atomic(u32).init(0)
+    defer step.deinit()
+    let (woke_tx, var woke_rx) = sync.channel(u32, env.allocator(), 1)?
+    defer woke_rx.deinit()
+
+    let reader = s.spawn_or_defer(65536, fn |&client, &step, woke_tx| () bool {
+        let ok = fiber.wait_readable(TcpStream, &client) is Ok(_)
+        step.store(1, .Relaxed)
+        let _ = woke_tx.send(1)
+        woke_tx.deinit()
+        ok
+    })
+    let writer = s.spawn_or_defer(65536, fn |&client, &step| () bool {
+        if fiber.wait_writable(TcpStream, &client) is Err(_) { return false }
+        step.load(.Relaxed) == 1
+    })
+    let peer = s.spawn_or_defer(65536, fn |&mut server, filled, &mut woke_rx| () bool {
+        let wrote = server.write_all("yo") is Ok(_)
+        // Wait until reader woke and unregistered (keeping writer registered) before draining.
+        let reader_done = woke_rx.recv() is Ok(_)
+        let drained = match drain_conn(&mut server, filled) {
+            Ok(got) => got == filled,
+            Err(_) => false,
+        }
+        wrote and reader_done and drained
+    })
+    let rr = reader.join()
+    let rw = writer.join()
+    let rp = peer.join()
+    server.close()
+    client.close()
+    if rr and rw and rp {
+        w.print("duplex_rev: reader woke first, writer woke after peer drain\n")?
+    } else {
+        w.print("duplex_rev FAIL: rr {} rw {} rp {}\n", rr, rw, rp)?
+    }
+    Ok({})
+}
+
+fn yield_one() u32 {
+    fiber.yield_now()
+    1
+}
+
+fn test_rehash_while_parked(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    let tl = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    errdefer l.close()
+    let addr = l.local_addr()?
+    let n = env.net()
+    let alloc = env.allocator()
+
+    let waiter = s.spawn_or_defer(65536, fn |&l| () bool {
+        fiber.wait_readable(Listener, &l) is Ok(_)
+    })
+    // Spawn enough concurrent fibers to force `reserve` to grow `cap` (16 -> 32)
+    // and rehash `io_waiters` while `waiter` is parked on `l`.
+    let grower = s.spawn_or_defer(65536, fn |s, alloc, &l, n, addr| () bool {
+        var handles = List(JoinHandle(u32)).init(alloc)
+        var i: u32 = 0
+        while i < 20 {
+            match s.spawn(32768, fn () u32 { yield_one() }) {
+                Ok(h) => match handles.try_push(h) {
+                    Ok(_) => {},
+                    Err((_, back)) => {
+                        let _ = back.join()
+                    },
+                },
+                Err((_, f)) => {
+                    let _ = f()
+                },
+            }
+            i += 1
+        }
+        var sum: u32 = 0
+        let empty = for h in handles.drain() {
+            sum +%= h.join()
+        }
+        empty.free_empty()
+        let refused = is_already_exists(fiber.wait_readable(Listener, &l))
+        match fiber.connect(n, addr) {
+            Ok(c) => {
+                c.close()
+                sum == 20 and refused
+            },
+            Err(_) => false,
+        }
+    })
+    let rw = waiter.join()
+    let rg = grower.join()
+    match l.accept() { Ok(c) => c.close(), Err(_) => {} }
+    l.close()
+    if rw and rg {
+        w.print("rehash_while_parked: duplicate refused after growth, first ok\n")?
+    } else {
+        w.print("rehash_while_parked FAIL: rw {} rg {}\n", rw, rg)?
+    }
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    test_two_readable(&s, env.net(), w)?
+    test_two_writable(&s, env.net(), w)?
+    test_select_conflict(env, &s, w)?
+    test_duplex(env, &s, w)?
+    test_duplex_rev(env, &s, w)?
+    test_rehash_while_parked(env, &s, w)?
+    s.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
