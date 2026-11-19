@@ -13,8 +13,6 @@ Autocompleted, Lean output) plus compile speed.
 - **Shadowed import alias** (S, Sonnet; 8zb, D-1373): a local silently shadows `import a.b as x` that the same function uses; warn, and let a module name itself by full path (N001 today).
 - **Two-phase borrows** (M, Opus): reading a Copy field of a base passed `&mut` in the same call is B001 (`f(x.s, x.s.n)`, `x.s: &mut S`; 4 sites in codegen.charmi); a method receiver is accepted.
 
-- **Formatter: nested struct literal with a generic head** (S, Sonnet; tests/backlog/fmt_nested_struct_lit_generic_head.charmi, found writing examples/notes): `Opts { identity: Ident(y) { .. } }` that must break is `I001 formatter bug: output not equivalent (StructLit.raw: the literal's tokens differ)`; the file is left unformatted.
-
 ## Prioritized list
 
 Compile speed (the outside review's #1 adoption issue, docs/review-2026-11-10.md)
