@@ -1,0 +1,170 @@
+// The notes in SQLite, and the rpc handlers over them (`Store` is what `proto.Notes.bind` takes).
+import notes_api.proto
+import std.db
+import std.db.sqlite
+import std.heap
+import std.mem.Allocator
+import std.rpc
+import std.str.String
+import std.testing
+
+const SCHEMA =
+    "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL, tag TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)"
+const INSERT = "INSERT INTO notes (text, tag) VALUES (?, ?)"
+const NEXT =
+    "SELECT id, text, tag, done FROM notes WHERE id > ?1 AND (?2 = '' OR tag = ?2) ORDER BY id LIMIT 1"
+const BY_ID = "SELECT id, text, tag, done FROM notes WHERE id = ?1"
+const MARK_DONE = "UPDATE notes SET done = 1 WHERE id = ?"
+const DELETE = "DELETE FROM notes WHERE id = ?"
+
+// Columns of NEXT and BY_ID, and the placeholders of NEXT.
+const ID_COL: i32 = 0
+const TEXT_COL: i32 = 1
+const TAG_COL: i32 = 2
+const DONE_COL: i32 = 3
+const AFTER_PARAM: i32 = 1
+const TAG_PARAM: i32 = 2
+
+const NoteError = proto.NoteError
+const Reader = rpc.Auth(proto.Role, .Reader)
+const Writer = rpc.Auth(proto.Role, .Writer)
+
+// A database failure is `Storage` to the caller.
+fn stored(comptime T: type, r: sqlite.Error!T) NoteError!T {
+    match r {
+        Ok(v) => Ok(v),
+        Err(_) => Err(NoteError.Storage),
+    }
+}
+
+// `dst` := `src`: a result's text must outlive the statement that read it, so the store keeps a copy.
+fn keep(dst: &mut String, @noescape src: []u8) NoteError!void {
+    dst.clear()
+    match dst.push_bytes(src) {
+        Ok(_) => Ok(),
+        Err(_) => Err(NoteError.Storage),
+    }
+}
+
+/// The database, and the copies of the last row's strings; they are valid until the next call (the rpc server
+/// encodes the reply before it reads the next frame).
+pub const Store = linear struct {
+    conn: sqlite.Conn,
+    // The last row read: `current` is a view of these.
+    id: u64,
+    done: bool,
+    text: String,
+    tag: String,
+
+    /// Opens (creating it if need be) the database file `path`; ":memory:" is a private in-memory database.
+    pub fn open(alloc: Allocator, path: []u8) NoteError!Store {
+        var conn = stored(sqlite.Conn, sqlite.Conn.open(alloc, path))?
+        match conn.exec(SCHEMA) {
+            Ok(_) => Ok(Store {
+                conn: conn,
+                id: 0,
+                done: false,
+                text: String.init(alloc),
+                tag: String.init(alloc)
+            }),
+            Err(_) => {
+                conn.close()
+                Err(NoteError.Storage)
+            },
+        }
+    }
+
+    pub fn close(self: Self) void {
+        let Store { conn, id: _, done: _, text, tag } = self
+        text.deinit()
+        tag.deinit()
+        conn.close()
+    }
+
+    pub fn add(self: &mut Self, auth: Writer, text: []u8, tag: []u8) NoteError!u64 {
+        // The arguments are views of the request frame: they are copied before they reach the database.
+        keep(&mut self.text, text)?
+        keep(&mut self.tag, tag)?
+        let values = &[db.Value.Text(self.text.as_bytes()), db.Value.Text(self.tag.as_bytes())]
+        let _ = stored(u64, self.conn.run(INSERT, values))?
+        Ok(self.conn.last_insert_id().truncate(u64))
+    }
+
+    pub fn list(self: &mut Self, auth: Reader, tag: []u8, after: u64) NoteError!?proto.Note {
+        var st = stored(sqlite.Stmt, self.conn.statement(NEXT))?
+        defer st.reset()
+        stored(void, st.bind_int(AFTER_PARAM, after.truncate(i64)))?
+        keep(&mut self.tag, tag)?
+        stored(void, st.bind_text(TAG_PARAM, self.tag.as_bytes()))?
+        if self.load_row(&mut st)? { Ok(Some(self.current())) } else { Ok(None) }
+    }
+
+    pub fn get(self: &mut Self, auth: Reader, id: u64) NoteError!proto.Note {
+        var st = stored(sqlite.Stmt, self.conn.statement(BY_ID))?
+        defer st.reset()
+        stored(void, st.bind_int(1, id.truncate(i64)))?
+        if self.load_row(&mut st)? { Ok(self.current()) } else { Err(NoteError.NotFound) }
+    }
+
+    pub fn done(self: &mut Self, auth: Writer, id: u64) NoteError!void {
+        self.change(MARK_DONE, id)
+    }
+
+    pub fn delete(self: &mut Self, auth: Writer, id: u64) NoteError!void {
+        self.change(DELETE, id)
+    }
+
+    // Runs `sql` (one `?`: the id); no row changed is NotFound.
+    fn change(self: &mut Self, sql: []u8, id: u64) NoteError!void {
+        let changed = stored(u64, self.conn.run(sql, &[db.Value.Int(id.truncate(i64))]))?
+        if changed == 0 { Err(NoteError.NotFound) } else { Ok() }
+    }
+
+    // Reads the statement's first row into this store (false: no row).
+    fn load_row(self: &mut Self, st: &mut sqlite.Stmt) NoteError!bool {
+        if not stored(bool, st.step())? { return Ok(false) }
+        keep(&mut self.text, stored([]u8, st.column_text(TEXT_COL))?)?
+        keep(&mut self.tag, stored([]u8, st.column_text(TAG_COL))?)?
+        self.id = stored(i64, st.get(i64, ID_COL))?.truncate(u64)
+        self.done = stored(i64, st.get(i64, DONE_COL))? != 0
+        Ok(true)
+    }
+
+    // The last row read, its strings views of this store's copies.
+    fn current(self: &Self) proto.Note {
+        proto.Note {
+            id: self.id,
+            text: self.text.as_bytes(),
+            tag: self.tag.as_bytes(),
+            done: self.done
+        }
+    }
+}
+
+test "add, list by tag, get, done and delete" {
+    var store = Store.open(heap.page(), ":memory:")?
+    defer store.close()
+    var server = rpc.serve_in(heap.page(), proto.Notes.bind(&mut store))?
+    let both = rpc.TestIdentity(proto.Role) {
+        name: "t",
+        roles: &[proto.Role.Reader, proto.Role.Writer]
+    }
+    var kv = rpc.local(&mut server, rpc.ClientOptions(proto.Role) { identity: both })
+    defer kv.deinit()
+    testing.expect(kv.add("milk", "home")? == 1)?
+    testing.expect(kv.add("report", "work")? == 2)?
+    testing.expect(kv.add("eggs", "home")? == 3)?
+    let first = kv.list("home", 0)? ?? return Err(testing.fail("no home note"))
+    testing.expect(first.id == 1 and first.text == "milk")?
+    let first_id = first.id
+    let second = kv.list("home", first_id)? ?? return Err(testing.fail("no second home note"))
+    testing.expect(second.id == 3 and second.tag == "home")?
+    let second_id = second.id
+    testing.expect(kv.list("home", second_id)?.is_none())?
+    testing.expect_eq(u64, 2, (kv.list("", 1)? ?? return Err(testing.fail("no note"))).id)?
+    kv.done(2)?
+    testing.expect(kv.get(2)?.done)?
+    kv.delete(1)?
+    testing.expect_eq(u64, 2, (kv.list("", 0)? ?? return Err(testing.fail("no note"))).id)?
+    Ok()
+}

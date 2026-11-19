@@ -1,0 +1,138 @@
+// notes: the command-line client of notesd (README.md): one `rpc.Client(Notes)`, a subcommand per method.
+//
+//     notes add buy milk --tag home      notes ls --tag home      notes done 1      notes rm 1
+import notes_api.proto
+import std.cli
+import std.env.Env
+import std.process
+import std.rpc
+import std.str.String
+
+@cli.arg("Notes on a notesd server (mTLS, the per-user dev CA).")
+const Options = struct {
+    @cli.arg("notesd address", short = 's', default = "127.0.0.1:7878", env = "NOTES_SERVER")
+    pub server: []u8,
+    @cli.arg(subcommand = true) pub cmd: Command,
+}
+
+const Command = enum { Add(Add), Ls(Ls), Show(Show), Done(Done), Rm(Rm) }
+
+@cli.arg("Add a note")
+const Add = struct {
+    @cli.arg("The note's words", positional, value_name = "TEXT") pub text: [][]u8,
+    @cli.arg("Tag the note", short = 't') pub tag: ?[]u8,
+}
+
+@cli.arg("List notes, oldest first")
+const Ls = struct {
+    @cli.arg("Only notes with this tag", short = 't') pub tag: ?[]u8,
+}
+
+@cli.arg("Show one note")
+const Show = struct {
+    @cli.arg("The note's id", positional) pub id: u64,
+}
+
+@cli.arg("Mark a note done")
+const Done = struct {
+    @cli.arg("The note's id", positional) pub id: u64,
+}
+
+@cli.arg("Delete a note")
+const Rm = struct {
+    @cli.arg("The note's id", positional) pub id: u64,
+}
+
+const NotesError = rpc.CallError(proto.Role, proto.NoteError)
+
+fn show(env: &Env, n: &proto.Note) void {
+    let mark = if n.done { "x" } else { " " }
+    if n.tag.len == 0 {
+        env.println("{} [{}] {}", n.id, mark, n.text)
+    } else {
+        env.println("{} [{}] {} #{}", n.id, mark, n.text, n.tag)
+    }
+}
+
+// `words` joined by spaces: the text of an `add`.
+fn join(words: [][]u8, into: &mut String) !void {
+    for word in words {
+        if into.as_bytes().len > 0 { into.push_bytes(" ")? }
+        into.push_bytes(word)?
+    }
+    Ok()
+}
+
+fn run(env: &Env, notes: &mut rpc.Client(proto.Notes), cmd: &Command, text: []u8) NotesError!void {
+    match cmd {
+        Command.Add(a) => {
+            let id = notes.add(text, a.tag ?? "")?
+            env.println("added {}", id)
+        },
+        Command.Ls(l) => {
+            var after: u64 = 0
+            while notes.list(l.tag ?? "", after)? is Some(n) {
+                show(env, &n)
+                after = n.id
+            }
+        },
+        Command.Show(s) => {
+            let n = notes.get(s.id)?
+            show(env, &n)
+        },
+        Command.Done(d) => notes.done(d.id)?,
+        Command.Rm(r) => notes.delete(r.id)?,
+    }
+    Ok()
+}
+
+// The exit status: 0, or 1 after a message on stderr.
+fn exec(env: &Env) u8 {
+    let opts = cli.parse(Options, env)
+    var text = String.init(env.allocator())
+    defer text.deinit()
+    match opts.cmd {
+        Command.Add(a) => {
+            if join(a.text, &mut text) is Err(_) {
+                env.eprintln("notes: out of memory")
+                return 1
+            }
+        },
+        _ => {},
+    }
+    var notes = match rpc.dial(env, proto.Notes, opts.server) {
+        Ok(c) => c,
+        Err(_) => {
+            env.eprintln(
+                "notes: cannot connect to {} (is notesd running? is the dev CA the same?)",
+                opts.server,
+            )
+            return 1
+        },
+    }
+    let result = run(env, &mut notes, &opts.cmd, text.as_bytes())
+    notes.deinit()
+    match result {
+        Ok(_) => 0,
+        Err(NotesError.App(proto.NoteError.NotFound)) => failed(env, "no such note"),
+        Err(NotesError.App(proto.NoteError.Storage)) => failed(env, "the server's database failed"),
+        Err(NotesError.PermissionDenied(_)) => failed(
+            env,
+            "this client may not do that (read-only)",
+        ),
+        Err(NotesError.Unauthenticated) => failed(env, "the server does not know this client"),
+        Err(_) => failed(env, "the call failed"),
+    }
+}
+
+fn failed(env: &Env, why: []u8) u8 {
+    env.eprintln("notes: {}", why)
+    1
+}
+
+pub fn main(env: Env) !void {
+    let code = exec(&env)
+    env.finish()
+    if code != 0 { process.exit(code) }
+    Ok()
+}
