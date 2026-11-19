@@ -27,31 +27,21 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import toolchain_index  # noqa: E402
 from tests import compiler  # noqa: E402
+from xcli import scope as xcli_scope  # noqa: E402
 
 TIMEOUT = int(3600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled (D-1478)
 # How many HEAD builds the host keeps (each about 130 MB); the newest used ones stay.
 KEEP = 16
-SCOPE = "systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --"
-
-
-def in_charmi_slice() -> bool:
-    try:
-        with open("/proc/self/cgroup", encoding="utf-8") as f:
-            return "/charmi.slice/" in f.read()
-    except OSError:
-        return False
 
 
 def scope() -> list[str]:
     """Each build's memory-capped scope (CLAUDE.md), as scripts/bootstrap.sh's: $CHARMI_BOOTSTRAP_SCOPE
-    (empty: none); idempotent when already inside charmi.slice; none without systemd."""
+    (empty: none), else xcli.scope.scope_prefix() (honors CHARMI_X_NO_SLICE=1, idempotent inside charmi.slice,
+    and probes systemd-run --user so headless/CI hosts without a user bus fall back cleanly)."""
     s = os.environ.get("CHARMI_BOOTSTRAP_SCOPE")
-    if s is None:
-        if in_charmi_slice() or not shutil.which("systemd-run"):
-            s = ""
-        else:
-            s = SCOPE
-    return shlex.split(s)
+    if s is not None:
+        return shlex.split(s)
+    return xcli_scope.scope_prefix()
 
 
 def link_bin(charmc: str) -> None:

@@ -45,8 +45,10 @@ def inside_slice() -> bool:
 
 def scope_prefix(nested: bool = False) -> list[str]:
     """The command prefix that runs a command inside charmi.slice, or [] when none is wanted or possible: off Linux,
-    without systemd-run, when already inside the slice (unless `nested`), and, with a warning, when systemd-run cannot
-    start a scope (no user bus: ssh without a session, containers, cron)."""
+    when CHARMI_X_NO_SLICE=1, without systemd-run, when already inside the slice (unless `nested`), and, with a
+    warning, when systemd-run cannot start a scope (no user bus: ssh without a session, containers, cron)."""
+    if os.environ.get("CHARMI_X_NO_SLICE") == "1":
+        return []
     if not sys.platform.startswith("linux") or not shutil.which("systemd-run"):
         return []
     # a raised cap needs its own scope: the one we are in has the default
@@ -63,8 +65,6 @@ def scope_prefix(nested: bool = False) -> list[str]:
 
 def enter(cmd: str, args: list[str]) -> None:
     """Re-exec `./x CMD ARGS` inside the slice; returns (and the caller goes on) when no wrapper is wanted."""
-    if os.environ.get("CHARMI_X_NO_SLICE") == "1":
-        return
     prefix = scope_prefix()
     if prefix:
         os.execvp(prefix[0], [*prefix, os.path.join(ROOT, "x"), cmd, *args])
