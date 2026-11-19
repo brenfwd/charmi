@@ -1544,8 +1544,8 @@ const Store = struct {
 }
 
 var server = rpc.serve(&env, Kv.bind(&mut store))?          // `bind` checks `Store` against `Kv` at compile time
-var kv = rpc.connect(&env, &mut server, opts)?              // `opts`: rpc.ClientOptions(KvRole), who the peer is
-defer kv.deinit()
+var kv = rpc.local(&mut server)                             // in-process; or rpc.local(&mut server, opts): who the peer is
+defer kv.deinit()                                           // `kv` is an `rpc.Client(Kv)`, as `rpc.dial` returns
 let total = kv.put("a", 5)?                                 // one method per service method
 match kv.get("zz") { Err(KvCallError.App(KvError.NotFound)) => .., .. }
 ```
@@ -1562,8 +1562,9 @@ match kv.get("zz") { Err(KvCallError.App(KvError.NotFound)) => .., .. }
   var server = rpc.serve(env, Kv.bind(&mut store), opts)?
   server.run(&mut lis)?                               // or `accept_one(&mut lis)`: one connection to its end
   var kv = rpc.dial(env, Kv, "unix:/run/kv.sock", rpc.ClientOptions(KvRole) { security: Some(rpc.insecure_plaintext()) })?
-  defer kv.deinit()                                   // `rpc.NetClient(Kv)`: the same `kv.get(..)` methods
+  defer kv.deinit()                                   // the same `rpc.Client(Kv)` as `rpc.local` gives
   ```
+  **One client type.**  `rpc.Client(Svc)` is keyed by the service; the transport is chosen where it is made (`rpc.local(&mut server)` in-process, `rpc.dial(env, Kv, address)?` over a connection), so a function taking `kv: &mut rpc.Client(Kv)` runs unchanged against both, and a test against `rpc.local` covers what the network client sends.  It is linear: `deinit` closes the connection, if any.
   `lis.local_addr()` gives the TCP address (the port of `"127.0.0.1:0"`).  A bad connection (an oversized frame, a reset) ends that connection only: `accept_one` returns its error, `run` drops it and accepts the next.  Connections are served one at a time (the handlers borrow the store mutably); concurrency comes with the stream slices.
 - **The hobby rung: mTLS with a generated dev CA (A1).**  On a network address the default `security:` is `rpc.mtls()`: TLS 1.3 only (aws-lc), no 0-RTT, ALPN `charmi-rpc/1` both ways, a client certificate required and verified.  With no files it uses the **per-user dev CA**: on first use std makes a P-256 CA at `$XDG_CONFIG_HOME/charmi/rpc/dev-ca.{key,pem}` (else `$HOME/.config/...`; directory 0700, key 0600, written to an `O_EXCL` temporary, fsync'ed and published with `link(2)`, so two processes agree on one key) and reuses it; each `listen`/`dial` issues a 24 h leaf from it (server: `localhost`, `127.0.0.1`, `::1`; client: `spiffe://dev.local/user/<uid>`), and each side trusts only that CA, so only the same user's programs connect.  Zero configuration:
   ```

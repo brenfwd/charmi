@@ -29,7 +29,7 @@ const Store = struct {
 }
 
 fn run(env: &Env, server: &mut rpc.Server(rpc.Bound(Kv, Store))) !void {
-    var kv = rpc.connect(env, server)?
+    var kv = rpc.local(server)
     let _ = kv.get("k1")
     Ok()
 }

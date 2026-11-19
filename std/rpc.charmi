@@ -15,8 +15,8 @@
 //     // Store: `fn get(self: &Store, auth: rpc.Auth(KvRole, .Reader), key: []u8) KvError![]u8`, and so on
 //
 //     var server = rpc.serve(&env, Kv.bind(&mut store))?
-//     var kv = rpc.connect(&env, &mut server)?      // one client at a time while the server is in-process
-//     defer kv.deinit()
+//     var kv = rpc.local(&mut server)               // in-process; `rpc.dial(env, Kv, address)?` over a network
+//     defer kv.deinit()                             // either way an `rpc.Client(Kv)`
 //     let v = kv.get("k1")?                         // a method per service method, checked like any call
 //
 // What R1 ships: the envelope (`Call`, `Reply`, `Fault`, `Cancel`: ordinary std.wire structs), the in-process
@@ -1277,7 +1277,7 @@ pub fn dial(
     comptime Svc: type,
     address: []u8,
     opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
-) Error!NetClient(Svc) {
+) Error!Client(Svc) {
     let endpoint = Endpoint.parse(address)?
     check_security(&endpoint, &opts.security)?
     let config = match effective_security(&opts.security).mtls {
@@ -1303,7 +1303,7 @@ pub fn dial_with(
     comptime Svc: type,
     address: []u8,
     opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
-) Error!NetClient(Svc) {
+) Error!Client(Svc) {
     let endpoint = Endpoint.parse(address)?
     check_security(&endpoint, &opts.security)?
     if effective_security(&opts.security).mtls is Some(_) { return Err(Error.BadOptions) }
@@ -1318,7 +1318,7 @@ fn connect_secured(
     host: []u8,
     config: ?ClientConfig,
     max_frame: usize,
-) Error!NetClient(Svc) {
+) Error!Client(Svc) {
     let connected = match *endpoint {
         Endpoint.Tcp(addr) => net.TcpStream.connect(capability, addr).map(Stream.Tcp),
         Endpoint.Unix(path) => net.UnixStream.connect(capability, path).map(Stream.Unix),
@@ -1343,13 +1343,7 @@ fn connect_secured(
             Wire.Tls(secured?)
         },
     }
-    Ok(NetClient(Svc) {
-        conn: Conn.open(alloc, stream, max_frame),
-        alloc: alloc,
-        max_frame: max_frame,
-        next_id: 1,
-        reply: wire.Out.init(alloc)
-    })
+    Ok(Client(Svc).over(alloc, Link(Svc.Roles).Net(Conn.open(alloc, stream, max_frame)), max_frame))
 }
 
 fn client_handshake(config: &ClientConfig, raw: Stream, host: []u8) Error!TlsStream {
@@ -1401,7 +1395,7 @@ pub fn serve_in(
 }
 
 pub fn Server(comptime B: type) type {
-    return struct {
+    return @satisfies(Handler(B.Def.Roles)) struct {
         pub const Binding = B
         bound: B,
         alloc: mem.Allocator,
@@ -1426,6 +1420,22 @@ pub fn Server(comptime B: type) type {
             wire.encode(PROTO, Reply, &reply, out)?
             if out.len() > self.max_frame { return Err(Error.TooLarge) }
             Ok()
+        }
+
+        /// `handle` into a new reply frame: what an in-process client (`rpc.local`) calls.
+        pub fn answer(
+            self: &mut Self,
+            @noescape peer: &Peer(B.Def.Roles),
+            @noescape frame: []u8,
+        ) Error!wire.Out {
+            var out = wire.Out.init(self.alloc)
+            match self.handle(peer, frame, &mut out) {
+                Ok(_) => Ok(out),
+                Err(e) => {
+                    out.deinit()
+                    Err(e)
+                },
+            }
         }
 
         /// Accepts one connection on `listener` and answers its calls until the peer closes it; a failure of that
@@ -1586,38 +1596,57 @@ fn write_result(comptime R: type, result: R, body: &mut wire.Out) Error!Status {
 
 // -- the client ----------------------------------------------------------------
 
-/// A client of an in-process server: `rpc.connect(&env, &mut server)?`.
-pub fn connect(
-    env: &Env,
-    comptime SV: type,
-    server: &mut SV,
-    opts: ClientOptions(SV.Binding.Def.Roles) = ClientOptions(SV.Binding.Def.Roles) {},
-) Error!Client(SV.Binding) {
-    connect_in(env.allocator(), SV, server, opts)
+/// What a local client calls: an in-process server whose peers hold `Role`s (every `Server(B)` is one).  The reply
+/// is a new frame rather than an `&mut` buffer, so the call through `dyn` keeps none of the client's memory.
+fn Handler(comptime Role: type) type {
+    return interface {
+        fn answer(
+            self: &mut Self,
+            @noescape peer: &Peer(Role),
+            @noescape frame: []u8,
+        ) Error!wire.Out
+    }
 }
 
-pub fn connect_in(
-    alloc: mem.Allocator,
+/// What a client's calls travel on: an in-process server (and who this client is to it), or a connection.
+fn Link(comptime Role: type) type {
+    return linear enum {
+        Local(LocalServer(Role)),
+        Net(Conn),
+    }
+}
+
+/// An in-process server and who the client is to it.
+fn LocalServer(comptime Role: type) type {
+    const H = Handler(Role)
+    return struct {
+        server: dyn H,
+        peer: Peer(Role),
+    }
+}
+
+/// A client of an in-process server: `var kv = rpc.local(&mut server)`.  Calls are encoded and decoded as over a
+/// network, so a test against `rpc.local` exercises what `rpc.dial` will send.  `opts.identity` (default: an
+/// authenticated peer named `local` holding no role) or `opts.anonymous` is who this client is to the server.
+pub fn local(
     comptime SV: type,
     server: &mut SV,
     opts: ClientOptions(SV.Binding.Def.Roles) = ClientOptions(SV.Binding.Def.Roles) {},
-) Error!Client(SV.Binding) {
-    const B = SV.Binding
-    const Role = B.Def.Roles
+) Client(SV.Binding.Def) {
+    const Role = SV.Binding.Def.Roles
+    const H = Handler(Role)
     let peer = Peer(Role) {
         name: opts.identity.name,
         roles: opts.identity.roles,
         authenticated: not opts.anonymous,
         how: if opts.anonymous { PeerHow.Anonymous } else { PeerHow.Local },
     }
-    Ok(Client(B) {
-        server: server,
-        alloc: alloc,
-        peer: peer,
-        max_frame: opts.max_frame,
-        next_id: 1,
-        reply: wire.Out.init(alloc)
-    })
+    let alloc = server.alloc
+    Client(SV.Binding.Def).over(
+        alloc,
+        Link(Role).Local(LocalServer(Role) { server: dyn H(server), peer: peer }),
+        opts.max_frame,
+    )
 }
 
 /// The type `kv.name(..)` returns.
@@ -1626,62 +1655,33 @@ pub fn Outcome(comptime B: type, comptime name: []u8) type {
     CallError(B.Def.Roles, Failure(R))!Value(R)
 }
 
-pub fn Client(comptime B: type) type {
-    return struct {
-        server: &mut Server(B),
+/// A client of the service `Svc`, whatever carries its calls: `rpc.local(&mut server)` (in-process) or
+/// `rpc.dial(env, Kv, "127.0.0.1:7000")?` (a connection).  One method per service method, the same on both:
+/// `kv.put("k1", 5)?`.  `deinit` closes the connection, if any.
+pub fn Client(comptime Svc: type) type {
+    const B = Remote(Svc)
+    const L = Link(Svc.Roles)
+    return linear struct {
+        link: L,
         alloc: mem.Allocator,
-        peer: Peer(B.Def.Roles),
         max_frame: usize,
         next_id: u64,
         // The latest reply frame: what a call returns (a byte string, say) is a view of it until the next call.
         reply: wire.Out,
 
-        /// One method per service method: `kv.put("k1", "v")?` encodes the request, hands it to the server and
-        /// decodes the reply as over a network.  Byte strings in the result are views of the reply frame, valid
-        /// until the next call.  A typo, a wrong argument count or type is an error at the call, as for any method.
-        pub fn [name in B.Def.Spec](
-            self: &mut Self,
-            args: ..ParamsOf(B, index_of(B.Def.Spec, name)),
-        ) Outcome(B, name) {
-            const idx = index_of(B.Def.Spec, name)
-            let id = self.next_id
-            self.next_id +%= 1
-            self.reply.clear()
-            send(
-                B,
-                self.server,
-                &self.peer,
-                self.max_frame,
-                id,
-                idx.truncate(u16),
-                ParamsOf(B, idx),
-                &args,
-                &mut self.reply,
-            )?
-            let reply = decode_reply(self.reply.as_slice(), id)?
-            read_outcome(B, name, &reply)
+        fn over(alloc: mem.Allocator, link: L, max_frame: usize) Self {
+            Self {
+                link: link,
+                alloc: alloc,
+                max_frame: max_frame,
+                next_id: 1,
+                reply: wire.Out.init(alloc)
+            }
         }
 
-        pub fn deinit(self: Self) void {
-            comptime assert_free(B)
-            let reply = self.reply
-            reply.deinit()
-        }
-    }
-}
-
-/// A client of a network server (`rpc.dial`): the same method per service method as `Client`, over a connection.
-/// `deinit` closes it.
-pub fn NetClient(comptime Svc: type) type {
-    const B = Remote(Svc)
-    return linear struct {
-        conn: Conn,
-        alloc: mem.Allocator,
-        max_frame: usize,
-        next_id: u64,
-        // The latest reply frame: what a call returns is a view of it until the next call.
-        reply: wire.Out,
-
+        /// One method per service method: `kv.put("k1", 5)?` encodes the request, sends it and decodes the
+        /// reply.  Byte strings in the result are views of the reply frame, valid until the next call.  A typo, a
+        /// wrong argument count or type is an error at the call, as for any method.
         pub fn [name in Svc.Spec](
             self: &mut Self,
             args: ..ParamsOf(B, index_of(Svc.Spec, name)),
@@ -1689,18 +1689,8 @@ pub fn NetClient(comptime Svc: type) type {
             const idx = index_of(Svc.Spec, name)
             let id = self.next_id
             self.next_id +%= 1
-            self.reply.clear()
-            const CE = CallError(B.Def.Roles, Failure(ResultOf(B, idx)))
-            match send_net(
-                self.alloc,
-                &mut self.conn,
-                self.max_frame,
-                id,
-                idx.truncate(u16),
-                ParamsOf(B, idx),
-                &args,
-                &mut self.reply,
-            ) {
+            const CE = CallError(Svc.Roles, Failure(ResultOf(B, idx)))
+            match self.exchange(id, idx.truncate(u16), ParamsOf(B, idx), &args) {
                 Ok(_) => {},
                 // The server refused this client's certificate: its alert arrives with the first reply.
                 Err(Error.Unauthenticated) => return Err(CE.Unauthenticated),
@@ -1710,11 +1700,52 @@ pub fn NetClient(comptime Svc: type) type {
             read_outcome(B, name, &reply)
         }
 
+        /// Encodes the request, sends it over the link, leaves the reply frame in `self.reply`.  A peer that
+        /// closes before replying is `Closed`.
+        fn exchange(self: &mut Self, id: u64, method: u16, comptime P: type, args: &P) Error!void {
+            var frame = wire.Out.init(self.alloc)
+            defer frame.deinit()
+            encode_call(self.alloc, self.max_frame, id, method, P, args, &mut frame)?
+            let reply = send(Svc.Roles, self.alloc, &mut self.link, frame.as_slice())?
+            let previous = mem.replace(wire.Out, &mut self.reply, reply)
+            previous.deinit()
+            Ok()
+        }
+
         pub fn deinit(self: Self) void {
-            let Self { conn, alloc: _, max_frame: _, next_id: _, reply } = self
-            conn.close()
+            let Self { link, alloc: _, max_frame: _, next_id: _, reply } = self
+            match link {
+                L.Local(_) => {},
+                L.Net(conn) => conn.close(),
+            }
             reply.deinit()
         }
+    }
+}
+
+/// Sends one request frame over `link`, returns the reply frame.  A peer that closes before replying is
+/// `Closed`.
+fn send(
+    comptime Role: type,
+    alloc: mem.Allocator,
+    link: &mut Link(Role),
+    frame: []u8,
+) Error!wire.Out {
+    const L = Link(Role)
+    match link {
+        L.Local(l) => l.server.answer(&l.peer, frame),
+        L.Net(conn) => {
+            conn.write_frame(frame)?
+            let reply = conn.read_frame()? ?? return Err(Error.Closed)
+            var out = wire.Out.init(alloc)
+            match out.raw(reply) {
+                Ok(_) => Ok(out),
+                Err(e) => {
+                    out.deinit()
+                    Err(Error.Decode(e))
+                },
+            }
+        },
     }
 }
 
@@ -1741,45 +1772,6 @@ fn encode_call(
     let request = Call { id: id, method: method, body: params.as_slice() }
     wire.encode(PROTO, Call, &request, frame)?
     if frame.len() > max_frame { return Err(Error.TooLarge) }
-    Ok()
-}
-
-/// Encodes the request, hands it to the server, leaves the reply frame in `out`.
-fn send(
-    comptime B: type,
-    server: &mut Server(B),
-    peer: &Peer(B.Def.Roles),
-    max_frame: usize,
-    id: u64,
-    method: u16,
-    comptime P: type,
-    args: &P,
-    out: &mut wire.Out,
-) Error!void {
-    var frame = wire.Out.init(server.alloc)
-    defer frame.deinit()
-    encode_call(server.alloc, max_frame, id, method, P, args, &mut frame)?
-    server.handle(peer, frame.as_slice(), out)
-}
-
-/// Encodes the request, sends it over `conn`, leaves the reply frame in `out`.  A peer that closes before replying
-/// is `Closed`.
-fn send_net(
-    alloc: mem.Allocator,
-    conn: &mut Conn,
-    max_frame: usize,
-    id: u64,
-    method: u16,
-    comptime P: type,
-    args: &P,
-    out: &mut wire.Out,
-) Error!void {
-    var frame = wire.Out.init(alloc)
-    defer frame.deinit()
-    encode_call(alloc, max_frame, id, method, P, args, &mut frame)?
-    conn.write_frame(frame.as_slice())?
-    let reply = conn.read_frame()? ?? return Err(Error.Closed)
-    out.raw(reply)?
     Ok()
 }
 
@@ -1912,7 +1904,7 @@ fn as_peer(roles: []TestRole) ClientOptions(TestRole) {
 test "a kv round trip: results, the service's own errors, several parameters" {
     var store = TestStore { total: 0 }
     var server = serve_in(heap.page(), TestKv.bind(&mut store))?
-    var kv = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Reader, TestRole.Writer]))?
+    var kv = local(&mut server, as_peer(&[TestRole.Reader, TestRole.Writer]))
     defer kv.deinit()
     testing.expect_eq(5, kv.put("a", 5)?)?
     testing.expect_eq(12, kv.put("b", 7)?)?
@@ -1932,7 +1924,7 @@ test "a kv round trip: results, the service's own errors, several parameters" {
 test "a peer without the role is PermissionDenied" {
     var store = TestStore { total: 0 }
     var server = serve_in(heap.page(), TestKv.bind(&mut store))?
-    var reader = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Reader]))?
+    var reader = local(&mut server, as_peer(&[TestRole.Reader]))
     defer reader.deinit()
     match reader.put("a", 1) {
         Err(TestCallError.PermissionDenied(TestRole.Writer)) => {},
@@ -1944,7 +1936,7 @@ test "a peer without the role is PermissionDenied" {
 test "an anonymous peer is Unauthenticated, except on public methods" {
     var store = TestStore { total: 0 }
     var server = serve_in(heap.page(), TestKv.bind(&mut store))?
-    var anon = connect_in(heap.page(), &mut server, ClientOptions(TestRole) { anonymous: true })?
+    var anon = local(&mut server, ClientOptions(TestRole) { anonymous: true })
     defer anon.deinit()
     match anon.get("k1") {
         Err(TestCallError.Unauthenticated) => {},
@@ -1956,7 +1948,7 @@ test "an anonymous peer is Unauthenticated, except on public methods" {
 test "rpc.Health answers any caller; a service without roles needs only an identity" {
     var state = HealthState { status: HealthStatus.Serving }
     var server = serve_in(heap.page(), Health.bind(&mut state))?
-    var probe = connect_in(heap.page(), &mut server)?
+    var probe = local(&mut server)
     defer probe.deinit()
     testing.expect(probe.check()? == HealthStatus.Serving)?
 }
@@ -1976,7 +1968,7 @@ const Plain = struct {
 test "without roles, an authenticated peer calls anything" {
     var p = Plain {}
     var server = serve_in(heap.page(), PlainService.bind(&mut p))?
-    var peer = connect_in(heap.page(), &mut server)?
+    var peer = local(&mut server)
     defer peer.deinit()
     testing.expect_eq(42, peer.double(21)?)?
 }
@@ -1984,7 +1976,7 @@ test "without roles, an authenticated peer calls anything" {
 test "without roles, an anonymous peer reaches only public methods" {
     var p = Plain {}
     var server = serve_in(heap.page(), PlainService.bind(&mut p))?
-    var anon = connect_in(heap.page(), &mut server, ClientOptions(PeerRole) { anonymous: true })?
+    var anon = local(&mut server, ClientOptions(PeerRole) { anonymous: true })
     defer anon.deinit()
     testing.expect_eq(1, anon.open()?)?
     match anon.double(1) {
@@ -2011,7 +2003,7 @@ test "the envelope round-trips as plain std.wire structs" {
 test "a frame over max_frame is refused" {
     var store = TestStore { total: 0 }
     var server = serve_in(heap.page(), TestKv.bind(&mut store), ServerOptions { max_frame: 16 })?
-    var kv = connect_in(heap.page(), &mut server, as_peer(&[TestRole.Writer]))?
+    var kv = local(&mut server, as_peer(&[TestRole.Writer]))
     defer kv.deinit()
     match kv.put("a-key-long-enough-to-pass-sixteen-bytes", 1) {
         Err(TestCallError.Transport(Error.TooLarge)) => {},
