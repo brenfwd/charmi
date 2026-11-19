@@ -1,0 +1,193 @@
+// std.rpc (D-3397, O1): automatic `TraceContext` propagation across calls with ZERO handler code
+// (no `auth` parameter, no `set_scope` call): tested for both `rpc.local` (ambient `scope.enter`)
+// and a 3-hop network chain (client -> frontend -> backend over `rpc.dial`).
+// expect-output:
+// local same trace_id: true
+// local child of root: true
+// local current_trace matches auth.trace: true
+// net same trace_id: true
+// net frontend child of root: true
+// net backend child of frontend: true
+// traceparent roundtrip: true
+import std.env.Env
+import std.rpc
+import std.rpc.scope
+import std.thread
+import std.time
+
+pub const Backend = rpc.Service(
+    struct {
+        @rpc.public pub inspect: fn() u64,
+    },
+)
+
+const BackendImpl = struct {
+    seen_trace: rpc.TraceContext,
+    current_matches: bool,
+
+    pub fn inspect(self: &mut BackendImpl, auth: rpc.Auth(rpc.PeerRole, None)) u64 {
+        self.seen_trace = auth.trace()
+        let cur = rpc.current_trace() ?? rpc.TraceContext.EMPTY
+        self.current_matches = cur.trace_id == self.seen_trace.trace_id and
+            cur.span_id == self.seen_trace.span_id
+        1
+    }
+}
+
+pub const Frontend = rpc.Service(
+    struct {
+        @rpc.public pub forward: fn() u64,
+    },
+)
+
+// NOTE: `forward` takes NO `auth` parameter and writes ZERO trace/scope code!
+// Ambient call context propagates `TraceContext` (deriving a child span) automatically.
+const FrontendImpl = struct {
+    back: rpc.Client(Backend),
+    seen_trace: rpc.TraceContext,
+
+    pub fn forward(self: &mut FrontendImpl) u64 {
+        self.seen_trace = rpc.current_trace() ?? rpc.TraceContext.EMPTY
+        match self.back.inspect() {
+            Ok(v) => v,
+            Err(_) => 0,
+        }
+    }
+}
+
+fn close_front(f: FrontendImpl) void {
+    let FrontendImpl { back, seen_trace: _ } = f
+    back.deinit()
+}
+
+fn run_local(env: &Env, root: rpc.TraceContext) !void {
+    var back_impl = BackendImpl { seen_trace: rpc.TraceContext.EMPTY, current_matches: false }
+    var back_srv = rpc.serve(env, Backend.bind(&mut back_impl))?
+    {
+        var back_cli = rpc.local(&mut back_srv)
+        defer back_cli.deinit()
+        var root_scope = rpc.Scope.new(None).with_trace(root)
+        defer root_scope.deinit()
+        // Install ambient scope: client call has NO `set_scope` call and still propagates trace!
+        let guard = scope.enter(root_scope.ctx())
+        defer guard.deinit()
+        let _ = back_cli.inspect()?
+    }
+    let bt = back_impl.seen_trace
+    env.println("local same trace_id: {}", bt.trace_id == root.trace_id)
+    env.println(
+        "local child of root: {}",
+        bt.parent_span_id == root.span_id and bt.span_id != root.span_id,
+    )
+    env.println("local current_trace matches auth.trace: {}", back_impl.current_matches)
+    Ok()
+}
+
+const BACK_SOCK: []u8 = "unix:/tmp/charmi-rpc-trace-back.sock"
+const FRONT_SOCK: []u8 = "unix:/tmp/charmi-rpc-trace-front.sock"
+const STACK: usize = 1024 * 1024
+
+fn run_net(env: &Env, root: rpc.TraceContext) !void {
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-trace-back.sock")
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-trace-front.sock")
+    let bopts = rpc.ServerOptions {
+        listen: BACK_SOCK,
+        security: Some(rpc.insecure_plaintext()),
+        log_errors: false,
+    }
+    let fopts = rpc.ServerOptions {
+        listen: FRONT_SOCK,
+        security: Some(rpc.insecure_plaintext()),
+        log_errors: false,
+    }
+    var blis = rpc.listen(env, bopts)?
+    defer blis.close()
+    var flis = rpc.listen(env, fopts)?
+    defer flis.close()
+    var back_impl = BackendImpl { seen_trace: rpc.TraceContext.EMPTY, current_matches: false }
+    var back_srv = rpc.serve(env, Backend.bind(&mut back_impl), bopts)?
+    var tasks = thread.Scope.init(env.allocator())
+    let bh = tasks.spawn(STACK, fn |&mut back_srv, &mut blis| () bool {
+        back_srv.accept_one(&mut blis) is Ok(_)
+    })
+    var ft = rpc.TraceContext.EMPTY
+    match rpc.dial(env, Backend, BACK_SOCK, rpc.ClientOptions(rpc.PeerRole) {
+        security: Some(rpc.insecure_plaintext())
+    }) {
+        Ok(back_cli) => {
+            var front_impl = FrontendImpl { back: back_cli, seen_trace: rpc.TraceContext.EMPTY }
+            if rpc.serve(env, Frontend.bind(&mut front_impl), fopts) is Ok(fsrv) {
+                var front_srv = fsrv
+                let ch = tasks.spawn(STACK, fn |env, root| () bool {
+                    let up = match rpc.dial(env, Frontend, FRONT_SOCK, rpc.ClientOptions(
+                        rpc.PeerRole,
+                    ) {
+                        security: Some(rpc.insecure_plaintext()),
+                    }) {
+                        Ok(c) => c,
+                        Err(_) => return false,
+                    }
+                    var c = up
+                    let s = rpc.Scope.new(None).with_trace(root)
+                    c.set_scope(s.ctx())
+                    let ok = c.forward() is Ok(1)
+                    s.deinit()
+                    c.deinit()
+                    ok
+                })
+                let _ = front_srv.accept_one(&mut flis)
+                match ch {
+                    Ok(h) => { let _ = h.join() },
+                    Err((_, f)) => {
+                        var g = f
+                        let _ = g()
+                    },
+                }
+            }
+            ft = front_impl.seen_trace
+            close_front(front_impl)
+        },
+        Err(_) => {},
+    }
+    match bh {
+        Ok(h) => { let _ = h.join() },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+        },
+    }
+    tasks.close()
+    let bt = back_impl.seen_trace
+    env.println(
+        "net same trace_id: {}",
+        ft.trace_id == root.trace_id and bt.trace_id == root.trace_id,
+    )
+    env.println(
+        "net frontend child of root: {}",
+        ft.parent_span_id == root.span_id and ft.span_id != root.span_id,
+    )
+    env.println(
+        "net backend child of frontend: {}",
+        bt.parent_span_id == ft.span_id and bt.span_id != ft.span_id,
+    )
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-trace-back.sock")
+    let _ = env.fs().remove_file("/tmp/charmi-rpc-trace-front.sock")
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let root = rpc.TraceContext.from_seed(12345)
+    run_local(&env, root)?
+    run_net(&env, root)?
+    var tp: [55]u8 = [0u8] ** 55
+    let text = root.to_traceparent(&mut tp)
+    let back = rpc.TraceContext.parse_traceparent(text) ?? rpc.TraceContext.EMPTY
+    env.println(
+        "traceparent roundtrip: {}",
+        back.trace_id == root.trace_id and
+            back.span_id == root.span_id and
+            back.flags == root.flags,
+    )
+    Ok()
+}

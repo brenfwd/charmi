@@ -1,0 +1,163 @@
+// std.rpc (D-3397, O1): Observer seam (server + client), built-in zero-config server Prometheus
+// metrics, MetricsObserver, and default rate-limited structured error lines — all driven by an
+// injected manual clock (zero wall-clock assertions).
+// expect-output:
+// observer starts=6 ends=6 client_ends=6
+// ok duration_ms=25 trace_nonempty=true
+// server calls ok=1 denied=5
+// err suppressed before refill=3
+// err log has trace_id=true has suppressed=3: true
+// prom has calls_total=true has duration_count=true has req_bytes=true
+// registry observer ok=1
+import std.env.Env
+import std.mem
+import std.metrics
+import std.rpc
+import std.str
+import std.time
+import std.time.Clock
+import std.time.Duration
+
+pub const ApiRole = enum { Admin }
+pub const ApiErr = enum { Boom }
+
+pub const Api = rpc.Service(
+    struct {
+        @rpc.public pub work: fn(ms: u64) ApiErr!u64,
+        @rpc.requires(.Admin) pub admin_only: fn() ApiErr!u64,
+    },
+    ApiRole,
+)
+
+const ApiImpl = struct {
+    clock: &Clock,
+
+    pub fn work(self: &ApiImpl, ms: u64) ApiErr!u64 {
+        self.clock.advance(Duration.from_millis(ms))
+        Ok(ms)
+    }
+
+    pub fn admin_only(self: &ApiImpl, _auth: rpc.Auth(ApiRole, .Admin)) ApiErr!u64 { Ok(1) }
+}
+
+const Spy = @satisfies(rpc.Observer) struct {
+    starts: u64,
+    ends: u64,
+    client_ends: u64,
+    ok_duration_ms: u64,
+    saw_trace: bool,
+
+    pub fn on_start(self: &mut Self, @noescape ev: &rpc.CallStart) void {
+        if ev.side == rpc.Side.Server { self.starts +%= 1 }
+    }
+
+    pub fn on_end(self: &mut Self, @noescape ev: &rpc.CallEnd) void {
+        if ev.side == rpc.Side.Server {
+            self.ends +%= 1
+            if ev.status == rpc.CallStatus.Ok {
+                self.ok_duration_ms = ev.duration.as_millis()
+                self.saw_trace = not ev.trace.is_empty()
+            }
+        } else {
+            self.client_ends +%= 1
+        }
+    }
+}
+
+fn run(env: &Env, clock: &Clock) !void {
+    var api = ApiImpl { clock: clock }
+    var spy = Spy { starts: 0, ends: 0, client_ends: 0, ok_duration_ms: 0, saw_trace: false }
+    var err_buf = str.String.init(env.allocator())
+    defer err_buf.deinit()
+    var server = rpc.serve(env, Api.bind(&mut api), rpc.ServerOptions {
+        clock: Some(clock),
+        observer: Some(rpc.observer(Spy, &mut spy)),
+        log_errors: true,
+        error_log: Some(rpc.error_sink(str.String, &mut err_buf)),
+        error_rate_per_sec: 1,
+        error_rate_burst: 1,
+    })?
+    var reg = metrics.Registry.init(env.allocator())
+    defer reg.deinit()
+    var mobs = rpc.MetricsObserver.new(&reg)
+    var cli = rpc.local(&mut server, rpc.ClientOptions(ApiRole) {
+        clock: Some(clock),
+        observer: Some(rpc.observer(Spy, &mut spy)),
+    })
+
+    // 1. Successful call advancing manual clock by 25 ms.
+    let _ = match cli.work(25) {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+
+    // 2. 4 PermissionDenied calls at the same instant: burst=1 emits 1st, suppresses 3.
+    let _ = cli.admin_only()
+    let _ = cli.admin_only()
+    let _ = cli.admin_only()
+    let _ = cli.admin_only()
+    cli.deinit()
+    let sup_before = server.error_suppressed_count()
+
+    // 3. Advance clock by 1 s -> refill allows 5th failing call, reporting `suppressed=3`.
+    clock.advance(Duration.from_secs(1))
+    var cli1b = rpc.local(&mut server, rpc.ClientOptions(ApiRole) {
+        clock: Some(clock),
+        observer: Some(rpc.observer(Spy, &mut spy)),
+    })
+    let _ = cli1b.admin_only()
+    cli1b.deinit()
+
+    env.println("observer starts={} ends={} client_ends={}", spy.starts, spy.ends, spy.client_ends)
+    env.println("ok duration_ms={} trace_nonempty={}", spy.ok_duration_ms, spy.saw_trace)
+    env.println(
+        "server calls ok={} denied={}",
+        server.call_count(0, rpc.CallStatus.Ok),
+        server.call_count(1, rpc.CallStatus.PermissionDenied),
+    )
+    env.println("err suppressed before refill={}", sup_before)
+    let eb = err_buf.as_bytes()
+    env.println(
+        "err log has trace_id={} has suppressed=3: {}",
+        mem.index_of_slice(eb, "trace_id=").is_some(),
+        mem.index_of_slice(eb, "suppressed=3").is_some(),
+    )
+
+    // 4. Built-in zero-config Prometheus text exposition on `Server`.
+    let prom = server.prometheus_text(env.allocator())?
+    defer prom.deinit()
+    let pb = prom.as_bytes()
+    env.println(
+        "prom has calls_total={} has duration_count={} has req_bytes={}",
+        mem
+            .index_of_slice(pb, "rpc_server_calls_total{method=\"work\",status=\"ok\"} 1\n")
+            .is_some(),
+        mem
+            .index_of_slice(pb, "rpc_server_call_duration_seconds_count{method=\"work\"} 1\n")
+            .is_some(),
+        mem.index_of_slice(pb, "rpc_server_request_bytes_total{method=\"work\"}").is_some(),
+    )
+
+    // 5. MetricsObserver plugged into a second client.
+    var cli2 = rpc.local(&mut server, rpc.ClientOptions(ApiRole) {
+        clock: Some(clock),
+        observer: Some(rpc.observer(rpc.MetricsObserver, &mut mobs)),
+    })
+    defer cli2.deinit()
+    let _ = cli2.work(10)?
+    let lbls: [3]metrics.Label = [
+        metrics.Label { name: "side", value: "client" },
+        metrics.Label { name: "method", value: "work" },
+        metrics.Label { name: "status", value: "ok" },
+    ]
+    env.println("registry observer ok={}", reg.counter_value("rpc_calls_total", &lbls))
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let clock = time.manual_clock()
+    let r = run(&env, &clock)
+    time.retire_manual_clock(clock)
+    r
+}

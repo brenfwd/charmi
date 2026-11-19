@@ -1,0 +1,1196 @@
+// std.metrics: counters, gauges, histograms and Prometheus text exposition (D-3397 slice O1).
+//
+//     import std.metrics
+//
+//     var reg = metrics.Registry.init(env.allocator())
+//     defer reg.deinit()
+//     reg.inc_counter("http_requests_total", "Total HTTP requests", &[
+//         metrics.Label { name: "method", value: "GET" },
+//     ])?
+//     reg.observe_duration("http_duration_seconds", "Request duration", &[], d)?
+//     let text = reg.to_prometheus(env.allocator())?
+//     defer text.deinit()
+//
+// Standalone `Counter`, `Gauge` and `Histogram` are thread-safe (`@sync(true)`) for direct use;
+// `Registry` groups labelled series by metric family and writes valid Prometheus 0.0.4 text.
+
+import std.collections.List
+import std.heap
+import std.io
+import std.math.float as mfloat
+import std.mem
+import std.mem.AllocError
+import std.str
+import std.str.num
+import std.sync.Mutex
+import std.sys
+import std.testing
+import std.time
+
+/// Log-linear latency bucket upper bounds in seconds (1 ms .. 10 s), used by default for RPC and
+/// latency histograms.
+pub const DEFAULT_LATENCY_BUCKETS: [12]f64 = [
+    0.001,
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+    2.5,
+    5.0,
+    10.0,
+]
+
+/// Metric kind for Prometheus `# TYPE` headers.
+pub const MetricKind = enum {
+    Counter,
+    Gauge,
+    Histogram,
+
+    pub fn as_str(self: Self) []u8 {
+        match self {
+            MetricKind.Counter => "counter",
+            MetricKind.Gauge => "gauge",
+            MetricKind.Histogram => "histogram",
+        }
+    }
+}
+
+/// One Prometheus label pair (`name="value"`).
+pub const Label = struct {
+    pub name: []u8,
+    pub value: []u8,
+}
+
+/// A monotonic, thread-safe unsigned counter (plain value, no `deinit` needed).
+pub const Counter = @sync(true) struct {
+    value: u64,
+
+    pub fn new() Counter { Counter { value: 0 } }
+
+    pub fn inc(self: &Self) void { self.add(1) }
+
+    pub fn add(self: &Self, n: u64) void {
+        // SAFETY: `value` is this counter's own `u64`, accessed only atomically.
+        unsafe {
+            let _ = sys.atomic_add(u64, @bit_cast(*mut u64, &self.value as *u64), n, sys.RELAXED)
+        }
+    }
+
+    pub fn get(self: &Self) u64 {
+        // SAFETY: as in `add`.
+        unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.value as *u64), sys.ACQUIRE) }
+    }
+}
+
+/// A thread-safe signed gauge that can go up or down (plain value, no `deinit` needed).
+pub const Gauge = @sync(true) struct {
+    value: u64,
+
+    pub fn new(initial: i64 = 0) Gauge { Gauge { value: initial.bit_cast(u64) } }
+
+    pub fn set(self: &Self, v: i64) void {
+        // SAFETY: `value` is this gauge's own `u64`, accessed only atomically.
+        unsafe {
+            sys.atomic_store(
+                u64,
+                @bit_cast(*mut u64, &self.value as *u64),
+                v.bit_cast(u64),
+                sys.RELEASE,
+            )
+        }
+    }
+
+    pub fn inc(self: &Self) void { self.add(1) }
+
+    pub fn dec(self: &Self) void { self.sub(1) }
+
+    pub fn add(self: &Self, delta: i64) void {
+        // SAFETY: two's-complement wrapping atomic add on `u64` matches `i64 +% delta`.
+        unsafe {
+            let _ = sys.atomic_add(
+                u64,
+                @bit_cast(*mut u64, &self.value as *u64),
+                delta.bit_cast(u64),
+                sys.RELAXED,
+            )
+        }
+    }
+
+    pub fn sub(self: &Self, delta: i64) void { self.add(0 -% delta) }
+
+    pub fn get(self: &Self) i64 {
+        // SAFETY: as in `set`.
+        unsafe {
+            sys
+                .atomic_load(u64, @bit_cast(*mut u64, &self.value as *u64), sys.ACQUIRE)
+                .bit_cast(i64)
+        }
+    }
+}
+
+const HistInner = struct {
+    bounds: List(f64),
+    // Cumulative count for each bucket (`value <= bounds[i]`).
+    counts: List(u64),
+    total: u64,
+    sum: f64,
+
+    pub fn deinit(self: Self) void {
+        let HistInner { bounds, counts, total: _, sum: _ } = self
+        bounds.deinit()
+        counts.deinit()
+    }
+}
+
+/// A thread-safe histogram with fixed upper bounds (cumulative Prometheus buckets + sum + count).
+pub const Histogram = @sync(true) linear struct {
+    inner: Mutex(HistInner),
+
+    /// A latency histogram with `DEFAULT_LATENCY_BUCKETS` (seconds).
+    pub fn default_latency(alloc: mem.Allocator) AllocError!Histogram {
+        Histogram.with_bounds(alloc, &DEFAULT_LATENCY_BUCKETS)
+    }
+
+    /// A histogram with the given ascending upper bounds.
+    pub fn with_bounds(alloc: mem.Allocator, bounds: []f64) AllocError!Histogram {
+        var b = List(f64).init(alloc)
+        var c = List(u64).init(alloc)
+        var i: usize = 0
+        while i < bounds.len {
+            let v = *(bounds.get(i) ?? &0.0)
+            match b.push(v) {
+                Ok(_) => {},
+                Err(e) => {
+                    b.deinit()
+                    c.deinit()
+                    return Err(e)
+                },
+            }
+            match c.push(0) {
+                Ok(_) => {},
+                Err(e) => {
+                    b.deinit()
+                    c.deinit()
+                    return Err(e)
+                },
+            }
+            i += 1
+        }
+        Ok(Histogram {
+            inner: Mutex(HistInner).init(HistInner { bounds: b, counts: c, total: 0, sum: 0.0 }),
+        })
+    }
+
+    /// Records one observation.
+    pub fn observe(self: &Self, value: f64) void {
+        var g = self.inner.lock()
+        let st = g.get_mut()
+        st.total +%= 1
+        st.sum = st.sum + value
+        var i: usize = 0
+        let n = st.bounds.len()
+        while i < n {
+            let bound = *(st.bounds.get(i) ?? &0.0)
+            if value <= bound {
+                if st.counts.get_mut(i) is Some(slot) { *slot +%= 1 }
+            }
+            i += 1
+        }
+        g.unlock()
+    }
+
+    /// Records a duration in seconds.
+    pub fn observe_duration(self: &Self, d: time.Duration) void { self.observe(d.as_secs_f64()) }
+
+    pub fn count(self: &Self) u64 {
+        let g = self.inner.lock()
+        let v = g.get().total
+        g.unlock()
+        v
+    }
+
+    pub fn sum(self: &Self) f64 {
+        let g = self.inner.lock()
+        let v = g.get().sum
+        g.unlock()
+        v
+    }
+
+    /// Cumulative count for bucket `index` (0 if out of range).
+    pub fn bucket_count(self: &Self, index: usize) u64 {
+        let g = self.inner.lock()
+        let v = *(g.get().counts.get(index) ?? &0)
+        g.unlock()
+        v
+    }
+
+    pub fn len_buckets(self: &Self) usize {
+        let g = self.inner.lock()
+        let v = g.get().bounds.len()
+        g.unlock()
+        v
+    }
+
+    pub fn deinit(self: Self) void {
+        let Histogram { inner } = self
+        let st = inner.into_inner()
+        st.deinit()
+    }
+}
+
+// -- registry ------------------------------------------------------------------
+
+const OwnedLabel = linear struct {
+    name: List(u8),
+    value: List(u8),
+
+    pub const DISPOSABLE: bool = true
+
+    fn from(alloc: mem.Allocator, l: &Label) AllocError!OwnedLabel {
+        var n = List(u8).init(alloc)
+        if n.extend_from_slice(l.name) is Err(e) {
+            n.deinit()
+            return Err(e)
+        }
+        var v = List(u8).init(alloc)
+        if v.extend_from_slice(l.value) is Err(e) {
+            n.deinit()
+            v.deinit()
+            return Err(e)
+        }
+        Ok(OwnedLabel { name: n, value: v })
+    }
+
+    fn as_label(self: &Self) Label {
+        Label { name: self.name.as_slice(), value: self.value.as_slice() }
+    }
+
+    pub fn deinit(self: Self) void {
+        let OwnedLabel { name, value } = self
+        name.deinit()
+        value.deinit()
+    }
+}
+
+const SeriesData = linear enum {
+    Counter(u64),
+    Gauge(i64),
+    Histogram(HistInner),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            SeriesData.Counter(_) => {},
+            SeriesData.Gauge(_) => {},
+            SeriesData.Histogram(h) => h.deinit(),
+        }
+    }
+}
+
+const Series = linear struct {
+    labels: List(OwnedLabel),
+    data: SeriesData,
+
+    pub const DISPOSABLE: bool = true
+
+    fn matches(self: &Self, labels: []Label) bool {
+        if self.labels.len() != labels.len { return false }
+        var i: usize = 0
+        while i < labels.len {
+            let a = self.labels.get(i) ?? return false
+            let b = labels.get(i) ?? return false
+            if a.name.as_slice() != b.name or a.value.as_slice() != b.value { return false }
+            i += 1
+        }
+        true
+    }
+
+    pub fn deinit(self: Self) void {
+        let Series { labels, data } = self
+        labels.deinit()
+        data.deinit()
+    }
+}
+
+const Family = linear struct {
+    name: List(u8),
+    help: List(u8),
+    kind: MetricKind,
+    series: List(Series),
+
+    pub const DISPOSABLE: bool = true
+
+    fn init(alloc: mem.Allocator, name: []u8, help: []u8, kind: MetricKind) AllocError!Family {
+        var n = List(u8).init(alloc)
+        if n.extend_from_slice(name) is Err(e) {
+            n.deinit()
+            return Err(e)
+        }
+        var h = List(u8).init(alloc)
+        if h.extend_from_slice(help) is Err(e) {
+            n.deinit()
+            h.deinit()
+            return Err(e)
+        }
+        Ok(Family { name: n, help: h, kind: kind, series: List(Series).init(alloc) })
+    }
+
+    fn find_series(self: &Self, @noescape labels: []Label) ?usize {
+        var i: usize = 0
+        let n = self.series.len()
+        while i < n {
+            if self.series.get(i) is Some(s) {
+                if s.matches(labels) { return Some(i) }
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub fn deinit(self: Self) void {
+        let Family { name, help, kind: _, series } = self
+        name.deinit()
+        help.deinit()
+        series.deinit()
+    }
+}
+
+const RegistryInner = linear struct {
+    alloc: mem.Allocator,
+    families: List(Family),
+
+    fn find_family(self: &Self, name: []u8) ?usize {
+        var i: usize = 0
+        let n = self.families.len()
+        while i < n {
+            if self.families.get(i) is Some(f) {
+                if f.name.as_slice() == name { return Some(i) }
+            }
+            i += 1
+        }
+        None
+    }
+
+    fn ensure_family(
+        self: &mut Self,
+        @noescape name: []u8,
+        @noescape help: []u8,
+        kind: MetricKind,
+    ) AllocError!usize {
+        if self.find_family(name) is Some(idx) { return Ok(idx) }
+        let fam = Family.init(self.alloc, name, help, kind)?
+        let idx = self.families.len()
+        match self.families.push(fam) {
+            Ok(_) => Ok(idx),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn clone_labels(self: &Self, @noescape labels: []Label) AllocError!List(OwnedLabel) {
+        var out = List(OwnedLabel).init(self.alloc)
+        var i: usize = 0
+        while i < labels.len {
+            let l = labels.get(i) ?? break
+            let owned = match OwnedLabel.from(self.alloc, l) {
+                Ok(o) => o,
+                Err(e) => {
+                    while out.pop() is Some(x) { x.deinit() }
+                    out.deinit()
+                    return Err(e)
+                },
+            }
+            match out.push(owned) {
+                Ok(_) => {},
+                Err(e) => {
+                    while out.pop() is Some(x) { x.deinit() }
+                    out.deinit()
+                    return Err(e)
+                },
+            }
+            i += 1
+        }
+        Ok(out)
+    }
+
+    fn deinit(self: Self) void {
+        let RegistryInner { alloc: _, families } = self
+        var fs = families
+        while fs.pop() is Some(f) { f.deinit() }
+        fs.deinit()
+    }
+}
+
+fn inc_counter_locked(
+    st: &mut RegistryInner,
+    @noescape name: []u8,
+    @noescape help: []u8,
+    @noescape labels: []Label,
+    delta: u64,
+) AllocError!void {
+    let fi = st.ensure_family(name, help, MetricKind.Counter)?
+    let existing = match st.families.get(fi) {
+        Some(f) => f.find_series(labels),
+        None => None,
+    }
+    match existing {
+        Some(si) => {
+            if st.families.get_mut(fi) is Some(f) {
+                if f.series.get_mut(si) is Some(s) {
+                    match &mut s.data {
+                        SeriesData.Counter(cur) => { *cur +%= delta },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        None => {
+            let ls = st.clone_labels(labels)?
+            let series = Series { labels: ls, data: SeriesData.Counter(delta) }
+            if st.families.get_mut(fi) is Some(f) {
+                f.series.push(series)?
+            } else {
+                series.deinit()
+            }
+        },
+    }
+    Ok()
+}
+
+fn set_gauge_locked(
+    st: &mut RegistryInner,
+    @noescape name: []u8,
+    @noescape help: []u8,
+    value: i64,
+    @noescape labels: []Label,
+) AllocError!void {
+    let fi = st.ensure_family(name, help, MetricKind.Gauge)?
+    let existing = match st.families.get(fi) {
+        Some(f) => f.find_series(labels),
+        None => None,
+    }
+    match existing {
+        Some(si) => {
+            if st.families.get_mut(fi) is Some(f) {
+                if f.series.get_mut(si) is Some(s) {
+                    match &mut s.data {
+                        SeriesData.Gauge(cur) => { *cur = value },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        None => {
+            let ls = st.clone_labels(labels)?
+            let series = Series { labels: ls, data: SeriesData.Gauge(value) }
+            if st.families.get_mut(fi) is Some(f) {
+                f.series.push(series)?
+            } else {
+                series.deinit()
+            }
+        },
+    }
+    Ok()
+}
+
+fn add_gauge_locked(
+    st: &mut RegistryInner,
+    @noescape name: []u8,
+    @noescape help: []u8,
+    delta: i64,
+    @noescape labels: []Label,
+) AllocError!void {
+    let fi = st.ensure_family(name, help, MetricKind.Gauge)?
+    let existing = match st.families.get(fi) {
+        Some(f) => f.find_series(labels),
+        None => None,
+    }
+    match existing {
+        Some(si) => {
+            if st.families.get_mut(fi) is Some(f) {
+                if f.series.get_mut(si) is Some(s) {
+                    match &mut s.data {
+                        SeriesData.Gauge(cur) => { *cur +%= delta },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        None => {
+            let ls = st.clone_labels(labels)?
+            let series = Series { labels: ls, data: SeriesData.Gauge(delta) }
+            if st.families.get_mut(fi) is Some(f) {
+                f.series.push(series)?
+            } else {
+                series.deinit()
+            }
+        },
+    }
+    Ok()
+}
+
+fn observe_hist_locked(
+    st: &mut RegistryInner,
+    @noescape name: []u8,
+    @noescape help: []u8,
+    value: f64,
+    @noescape labels: []Label,
+    @noescape bounds: []f64,
+) AllocError!void {
+    let fi = st.ensure_family(name, help, MetricKind.Histogram)?
+    let existing = match st.families.get(fi) {
+        Some(f) => f.find_series(labels),
+        None => None,
+    }
+    let si = match existing {
+        Some(idx) => idx,
+        None => {
+            let ls = st.clone_labels(labels)?
+            let hi = match new_hist_inner(st.alloc, bounds) {
+                Ok(h) => h,
+                Err(e) => {
+                    ls.deinit()
+                    return Err(e)
+                },
+            }
+            let series = Series { labels: ls, data: SeriesData.Histogram(hi) }
+            match st.families.get_mut(fi) {
+                Some(f) => {
+                    let k = f.series.len()
+                    f.series.push(series)?
+                    k
+                },
+                None => {
+                    series.deinit()
+                    return Ok()
+                },
+            }
+        },
+    }
+    if st.families.get_mut(fi) is Some(f) {
+        if f.series.get_mut(si) is Some(s) {
+            match &mut s.data {
+                SeriesData.Histogram(h) => {
+                    h.total +%= 1
+                    h.sum = h.sum + value
+                    var i: usize = 0
+                    let n = h.bounds.len()
+                    while i < n {
+                        let bound = *(h.bounds.get(i) ?? &0.0)
+                        if value <= bound {
+                            if h.counts.get_mut(i) is Some(slot) { *slot +%= 1 }
+                        }
+                        i += 1
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    Ok()
+}
+
+fn new_hist_inner(alloc: mem.Allocator, @noescape bounds: []f64) AllocError!HistInner {
+    var b = List(f64).init(alloc)
+    var c = List(u64).init(alloc)
+    var i: usize = 0
+    while i < bounds.len {
+        let v = *(bounds.get(i) ?? &0.0)
+        if b.push(v) is Err(e) {
+            b.deinit()
+            c.deinit()
+            return Err(e)
+        }
+        if c.push(0) is Err(e) {
+            b.deinit()
+            c.deinit()
+            return Err(e)
+        }
+        i += 1
+    }
+    Ok(HistInner { bounds: b, counts: c, total: 0, sum: 0.0 })
+}
+
+/// Thread-safe metric registry that exports Prometheus text exposition format (0.0.4).
+pub const Registry = @sync(true) linear struct {
+    inner: Mutex(RegistryInner),
+
+    pub fn init(alloc: mem.Allocator) Registry {
+        Registry {
+            inner: Mutex(RegistryInner).init(RegistryInner {
+                alloc: alloc,
+                families: List(Family).init(alloc)
+            },),
+        }
+    }
+
+    /// Increments counter `name` with `labels` by `delta` (creating the family/series on first use).
+    pub fn inc_counter(
+        self: &Self,
+        name: []u8,
+        help: []u8,
+        labels: []Label = &[],
+        delta: u64 = 1,
+    ) AllocError!void {
+        var g = self.inner.lock()
+        let r = inc_counter_locked(g.get_mut(), name, help, labels, delta)
+        g.unlock()
+        r
+    }
+
+    /// Sets gauge `name` with `labels` to `value`.
+    pub fn set_gauge(
+        self: &Self,
+        name: []u8,
+        help: []u8,
+        value: i64,
+        labels: []Label = &[],
+    ) AllocError!void {
+        var g = self.inner.lock()
+        let r = set_gauge_locked(g.get_mut(), name, help, value, labels)
+        g.unlock()
+        r
+    }
+
+    /// Adds `delta` (positive or negative) to gauge `name` with `labels`.
+    pub fn add_gauge(
+        self: &Self,
+        name: []u8,
+        help: []u8,
+        delta: i64,
+        labels: []Label = &[],
+    ) AllocError!void {
+        var g = self.inner.lock()
+        let r = add_gauge_locked(g.get_mut(), name, help, delta, labels)
+        g.unlock()
+        r
+    }
+
+    /// Records `value` in histogram `name` with `labels`.
+    pub fn observe_histogram(
+        self: &Self,
+        name: []u8,
+        help: []u8,
+        value: f64,
+        labels: []Label = &[],
+        bounds: []f64 = &DEFAULT_LATENCY_BUCKETS,
+    ) AllocError!void {
+        var g = self.inner.lock()
+        let r = observe_hist_locked(g.get_mut(), name, help, value, labels, bounds)
+        g.unlock()
+        r
+    }
+
+    /// Records a `Duration` in seconds in histogram `name`.
+    pub fn observe_duration(
+        self: &Self,
+        name: []u8,
+        help: []u8,
+        d: time.Duration,
+        labels: []Label = &[],
+        bounds: []f64 = &DEFAULT_LATENCY_BUCKETS,
+    ) AllocError!void {
+        self.observe_histogram(name, help, d.as_secs_f64(), labels, bounds)
+    }
+
+    /// Current counter value for `(name, labels)`, or 0 if not present.
+    pub fn counter_value(self: &Self, name: []u8, labels: []Label = &[]) u64 {
+        let g = self.inner.lock()
+        let st = g.get()
+        var out: u64 = 0
+        if st.find_family(name) is Some(fi) {
+            if st.families.get(fi) is Some(f) {
+                var i: usize = 0
+                while i < f.series.len() {
+                    if f.series.get(i) is Some(s) {
+                        if s.matches(labels) {
+                            match &s.data {
+                                SeriesData.Counter(v) => { out = *v },
+                                _ => {},
+                            }
+                            break
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        g.unlock()
+        out
+    }
+
+    /// Current gauge value for `(name, labels)`, or 0 if not present.
+    pub fn gauge_value(self: &Self, name: []u8, labels: []Label = &[]) i64 {
+        let g = self.inner.lock()
+        let st = g.get()
+        var out: i64 = 0
+        if st.find_family(name) is Some(fi) {
+            if st.families.get(fi) is Some(f) {
+                var i: usize = 0
+                while i < f.series.len() {
+                    if f.series.get(i) is Some(s) {
+                        if s.matches(labels) {
+                            match &s.data {
+                                SeriesData.Gauge(v) => { out = *v },
+                                _ => {},
+                            }
+                            break
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        g.unlock()
+        out
+    }
+
+    /// Total observation count of histogram `(name, labels)`, or 0 if not present.
+    pub fn histogram_count(self: &Self, name: []u8, labels: []Label = &[]) u64 {
+        let g = self.inner.lock()
+        let st = g.get()
+        var out: u64 = 0
+        if st.find_family(name) is Some(fi) {
+            if st.families.get(fi) is Some(f) {
+                var i: usize = 0
+                while i < f.series.len() {
+                    if f.series.get(i) is Some(s) {
+                        if s.matches(labels) {
+                            match &s.data {
+                                SeriesData.Histogram(h) => { out = h.total },
+                                _ => {},
+                            }
+                            break
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        g.unlock()
+        out
+    }
+
+    /// Sum of observations of histogram `(name, labels)`, or 0.0 if not present.
+    pub fn histogram_sum(self: &Self, name: []u8, labels: []Label = &[]) f64 {
+        let g = self.inner.lock()
+        let st = g.get()
+        var out: f64 = 0.0
+        if st.find_family(name) is Some(fi) {
+            if st.families.get(fi) is Some(f) {
+                var i: usize = 0
+                while i < f.series.len() {
+                    if f.series.get(i) is Some(s) {
+                        if s.matches(labels) {
+                            match &s.data {
+                                SeriesData.Histogram(h) => { out = h.sum },
+                                _ => {},
+                            }
+                            break
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        g.unlock()
+        out
+    }
+
+    /// Writes every registered family in Prometheus text exposition format (0.0.4).
+    pub fn write_prometheus(self: &Self, w: dyn io.Writer) io.IoError!void {
+        let g = self.inner.lock()
+        let st = g.get()
+        var fi: usize = 0
+        while fi < st.families.len() {
+            if st.families.get(fi) is Some(f) {
+                if write_family(w, f) is Err(e) {
+                    g.unlock()
+                    return Err(e)
+                }
+            }
+            fi += 1
+        }
+        g.unlock()
+        Ok()
+    }
+
+    /// Renders Prometheus text exposition format into a `String`.
+    pub fn to_prometheus(self: &Self, alloc: mem.Allocator) AllocError!str.String {
+        var out = str.String.init(alloc)
+        if self.write_prometheus(dyn io.Writer(&mut out)) is Err(_) {
+            out.deinit()
+            return Err(AllocError.OutOfMemory)
+        }
+        Ok(out)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Registry { inner } = self
+        let st = inner.into_inner()
+        st.deinit()
+    }
+}
+
+// -- Prometheus text exposition helpers (0.0.4) --------------------------------
+
+fn write_family(w: dyn io.Writer, f: &Family) io.IoError!void {
+    let name = f.name.as_slice()
+    write_header(w, name, f.help.as_slice(), f.kind)?
+    var si: usize = 0
+    while si < f.series.len() {
+        if f.series.get(si) is Some(s) {
+            match &s.data {
+                SeriesData.Counter(v) => {
+                    w.write_all(name)?
+                    write_owned_labels(w, &s.labels, None)?
+                    w.write_all(" ")?
+                    write_u64(w, *v)?
+                    w.write_all("\n")?
+                },
+                SeriesData.Gauge(v) => {
+                    w.write_all(name)?
+                    write_owned_labels(w, &s.labels, None)?
+                    w.write_all(" ")?
+                    write_i64(w, *v)?
+                    w.write_all("\n")?
+                },
+                SeriesData.Histogram(h) => {
+                    var bi: usize = 0
+                    while bi < h.bounds.len() {
+                        let bound = *(h.bounds.get(bi) ?? &0.0)
+                        let cnt = *(h.counts.get(bi) ?? &0)
+                        var fbuf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+                        let le = fmt_prom_f64(&mut fbuf, bound)
+                        w.write_all(name)?
+                        w.write_all("_bucket")?
+                        write_owned_labels(w, &s.labels, Some(Label { name: "le", value: le }))?
+                        w.write_all(" ")?
+                        write_u64(w, cnt)?
+                        w.write_all("\n")?
+                        bi += 1
+                    }
+                    w.write_all(name)?
+                    w.write_all("_bucket")?
+                    write_owned_labels(w, &s.labels, Some(Label { name: "le", value: "+Inf" }))?
+                    w.write_all(" ")?
+                    write_u64(w, h.total)?
+                    w.write_all("\n")?
+                    w.write_all(name)?
+                    w.write_all("_sum")?
+                    write_owned_labels(w, &s.labels, None)?
+                    w.write_all(" ")?
+                    write_f64(w, h.sum)?
+                    w.write_all("\n")?
+                    w.write_all(name)?
+                    w.write_all("_count")?
+                    write_owned_labels(w, &s.labels, None)?
+                    w.write_all(" ")?
+                    write_u64(w, h.total)?
+                    w.write_all("\n")?
+                },
+            }
+        }
+        si += 1
+    }
+    Ok()
+}
+
+/// Writes `# HELP <name> <escaped_help>\n# TYPE <name> <kind>\n`.
+pub fn write_header(w: dyn io.Writer, name: []u8, help: []u8, kind: MetricKind) io.IoError!void {
+    if help.len > 0 {
+        w.write_all("# HELP ")?
+        w.write_all(name)?
+        w.write_all(" ")?
+        write_escaped_help(w, help)?
+        w.write_all("\n")?
+    }
+    w.write_all("# TYPE ")?
+    w.write_all(name)?
+    w.write_all(" ")?
+    w.write_all(kind.as_str())?
+    w.write_all("\n")
+}
+
+/// Writes a Prometheus counter sample line: `<name>{labels} <value>\n`.
+pub fn write_counter_sample(
+    w: dyn io.Writer,
+    name: []u8,
+    labels: []Label,
+    value: u64,
+) io.IoError!void {
+    w.write_all(name)?
+    write_labels_with_extra(w, labels, None)?
+    w.write_all(" ")?
+    write_u64(w, value)?
+    w.write_all("\n")
+}
+
+/// Writes a Prometheus gauge sample line: `<name>{labels} <value>\n`.
+pub fn write_gauge_sample(
+    w: dyn io.Writer,
+    name: []u8,
+    labels: []Label,
+    value: i64,
+) io.IoError!void {
+    w.write_all(name)?
+    write_labels_with_extra(w, labels, None)?
+    w.write_all(" ")?
+    write_i64(w, value)?
+    w.write_all("\n")
+}
+
+/// Writes Prometheus histogram lines (`_bucket` for each bound + `+Inf`, `_sum`, `_count`).
+pub fn write_histogram_samples(
+    w: dyn io.Writer,
+    name: []u8,
+    labels: []Label,
+    bounds: []f64,
+    bucket_counts: []u64,
+    count: u64,
+    sum: f64,
+) io.IoError!void {
+    var i: usize = 0
+    while i < bounds.len {
+        let bound = *(bounds.get(i) ?? &0.0)
+        let cnt = *(bucket_counts.get(i) ?? &0)
+        var fbuf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+        let le = fmt_prom_f64(&mut fbuf, bound)
+        w.write_all(name)?
+        w.write_all("_bucket")?
+        write_labels_with_extra(w, labels, Some(Label { name: "le", value: le }))?
+        w.write_all(" ")?
+        write_u64(w, cnt)?
+        w.write_all("\n")?
+        i += 1
+    }
+    w.write_all(name)?
+    w.write_all("_bucket")?
+    write_labels_with_extra(w, labels, Some(Label { name: "le", value: "+Inf" }))?
+    w.write_all(" ")?
+    write_u64(w, count)?
+    w.write_all("\n")?
+    w.write_all(name)?
+    w.write_all("_sum")?
+    write_labels_with_extra(w, labels, None)?
+    w.write_all(" ")?
+    write_f64(w, sum)?
+    w.write_all("\n")?
+    w.write_all(name)?
+    w.write_all("_count")?
+    write_labels_with_extra(w, labels, None)?
+    w.write_all(" ")?
+    write_u64(w, count)?
+    w.write_all("\n")
+}
+
+/// Writes `{k1="v1",k2="v2"}` when non-empty.
+pub fn write_labels(w: dyn io.Writer, labels: []Label) io.IoError!void {
+    write_labels_with_extra(w, labels, None)
+}
+
+fn write_labels_with_extra(w: dyn io.Writer, labels: []Label, extra: ?Label) io.IoError!void {
+    if labels.len == 0 and extra is None { return Ok() }
+    w.write_all("{")?
+    var first = true
+    var i: usize = 0
+    while i < labels.len {
+        if labels.get(i) is Some(l) {
+            if not first { w.write_all(",")? }
+            first = false
+            w.write_all(l.name)?
+            w.write_all("=\"")?
+            write_escaped_label(w, l.value)?
+            w.write_all("\"")?
+        }
+        i += 1
+    }
+    if extra is Some(ex) {
+        if not first { w.write_all(",")? }
+        w.write_all(ex.name)?
+        w.write_all("=\"")?
+        write_escaped_label(w, ex.value)?
+        w.write_all("\"")?
+    }
+    w.write_all("}")
+}
+
+fn write_owned_labels(w: dyn io.Writer, labels: &List(OwnedLabel), extra: ?Label) io.IoError!void {
+    if labels.len() == 0 and extra is None { return Ok() }
+    w.write_all("{")?
+    var first = true
+    var i: usize = 0
+    while i < labels.len() {
+        if labels.get(i) is Some(ol) {
+            let l = ol.as_label()
+            if not first { w.write_all(",")? }
+            first = false
+            w.write_all(l.name)?
+            w.write_all("=\"")?
+            write_escaped_label(w, l.value)?
+            w.write_all("\"")?
+        }
+        i += 1
+    }
+    if extra is Some(ex) {
+        if not first { w.write_all(",")? }
+        w.write_all(ex.name)?
+        w.write_all("=\"")?
+        write_escaped_label(w, ex.value)?
+        w.write_all("\"")?
+    }
+    w.write_all("}")
+}
+
+/// Escapes `\`, `"`, and `\n` per Prometheus label value rules.
+pub fn write_escaped_label(w: dyn io.Writer, value: []u8) io.IoError!void {
+    var i: usize = 0
+    while i < value.len {
+        let b = *(value.get(i) ?? &0u8)
+        if b == 92 {
+            w.write_all("\\\\")?
+        } else if b == 34 {
+            w.write_all("\\\"")?
+        } else if b == 10 {
+            w.write_all("\\n")?
+        } else {
+            w.write_u8(b)?
+        }
+        i += 1
+    }
+    Ok()
+}
+
+fn write_escaped_help(w: dyn io.Writer, help: []u8) io.IoError!void {
+    var i: usize = 0
+    while i < help.len {
+        let b = *(help.get(i) ?? &0u8)
+        if b == 92 {
+            w.write_all("\\\\")?
+        } else if b == 10 {
+            w.write_all("\\n")?
+        } else {
+            w.write_u8(b)?
+        }
+        i += 1
+    }
+    Ok()
+}
+
+fn write_u64(w: dyn io.Writer, v: u64) io.IoError!void {
+    var buf: [20]u8 = [0u8] ** 20
+    w.write_all(num.fmt_u64(&mut buf, v))
+}
+
+fn write_i64(w: dyn io.Writer, v: i64) io.IoError!void {
+    var buf: [num.INT_BUF]u8 = [0u8] ** num.INT_BUF
+    w.write_all(num.fmt_int(i64, &mut buf, v, 10, false))
+}
+
+fn fmt_prom_f64(buf: &mut [num.F64_BUF]u8, v: f64) []u8 {
+    if mfloat.is_nan(v) { return "NaN" }
+    if mfloat.is_inf(v) {
+        if v < 0.0 { return "-Inf" } else { return "+Inf" }
+    }
+    num.fmt_f64(buf, v)
+}
+
+fn write_f64(w: dyn io.Writer, v: f64) io.IoError!void {
+    var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+    w.write_all(fmt_prom_f64(&mut buf, v))
+}
+
+// -- tests ---------------------------------------------------------------------
+
+test "Counter, Gauge and Histogram record values accurately" {
+    let c = Counter.new()
+    c.inc()
+    c.add(4)
+    testing.expect_eq(5, c.get())?
+    let g = Gauge.new(10)
+    g.inc()
+    g.sub(3)
+    testing.expect_eq(8, g.get())?
+    g.set(-2)
+    testing.expect_eq(-2, g.get())?
+    var h = Histogram.with_bounds(heap.page(), &[0.1, 0.5, 1.0])?
+    defer h.deinit()
+    h.observe(0.05)
+    h.observe(0.4)
+    h.observe(2.0)
+    testing.expect_eq(3, h.count())?
+    testing.expect_eq(1, h.bucket_count(0))?
+    testing.expect_eq(2, h.bucket_count(1))?
+    testing.expect_eq(2, h.bucket_count(2))?
+}
+
+test "Registry renders Prometheus text format with escaped labels and cumulative histogram buckets" {
+    var reg = Registry.init(heap.page())
+    defer reg.deinit()
+    let lbls: [2]Label = [
+        Label { name: "method", value: "get" },
+        Label { name: "note", value: "a\"b\\c\nd" },
+    ]
+    reg.inc_counter("rpc_calls_total", "Total calls", &lbls, 3)?
+    reg.inc_counter("rpc_calls_total", "Total calls", &lbls, 2)?
+    reg.set_gauge("rpc_in_flight", "Calls in flight", 4, &[Label { name: "method", value: "get" }])?
+    reg.add_gauge("rpc_in_flight", "Calls in flight", -1, &[
+        Label { name: "method", value: "get" }
+    ])?
+    reg.observe_histogram(
+        "rpc_latency_seconds",
+        "Latency",
+        0.02,
+        &[Label { name: "method", value: "get" }],
+        &[0.01, 0.05, 0.1],
+    )?
+    reg.observe_histogram(
+        "rpc_latency_seconds",
+        "Latency",
+        0.5,
+        &[Label { name: "method", value: "get" }],
+        &[0.01, 0.05, 0.1],
+    )?
+    testing.expect_eq(5, reg.counter_value("rpc_calls_total", &lbls))?
+    testing.expect_eq(3, reg.gauge_value("rpc_in_flight", &[
+        Label { name: "method", value: "get" }
+    ]))?
+    testing.expect_eq(2, reg.histogram_count("rpc_latency_seconds", &[
+        Label { name: "method", value: "get" }
+    ]))?
+    let text = reg.to_prometheus(heap.page())?
+    defer text.deinit()
+    let s = text.as_bytes()
+    testing.expect(mem.index_of_slice(s, "# HELP rpc_calls_total Total calls\n").is_some())?
+    testing.expect(mem.index_of_slice(s, "# TYPE rpc_calls_total counter\n").is_some())?
+    testing.expect(
+        mem
+            .index_of_slice(s, "rpc_calls_total{method=\"get\",note=\"a\\\"b\\\\c\\nd\"} 5\n")
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(s, "# TYPE rpc_in_flight gauge\n").is_some())?
+    testing.expect(mem.index_of_slice(s, "rpc_in_flight{method=\"get\"} 3\n").is_some())?
+    testing.expect(mem.index_of_slice(s, "# TYPE rpc_latency_seconds histogram\n").is_some())?
+    testing.expect(
+        mem
+            .index_of_slice(s, "rpc_latency_seconds_bucket{method=\"get\",le=\"0.01\"} 0\n")
+            .is_some(),
+    )?
+    testing.expect(
+        mem
+            .index_of_slice(s, "rpc_latency_seconds_bucket{method=\"get\",le=\"0.05\"} 1\n")
+            .is_some(),
+    )?
+    testing.expect(
+        mem
+            .index_of_slice(s, "rpc_latency_seconds_bucket{method=\"get\",le=\"+Inf\"} 2\n")
+            .is_some(),
+    )?
+    testing.expect(
+        mem.index_of_slice(s, "rpc_latency_seconds_count{method=\"get\"} 2\n").is_some(),
+    )?
+}
