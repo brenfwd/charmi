@@ -817,8 +817,8 @@ def corpus_one(path: str) -> tuple[str, str]:
             text = r.stdout + r.stderr
             if CORPUS_SKIP_RE.search(text) and "is not available on" in text:
                 return ("skip", text[-500:])
-            if reaches(path, "awslc"):
-                # aws-lc has no wasm32-wasi build to link until the lane awslc-m4a
+            if reaches(path, "awslc") or reaches(path, "sqlite3"):
+                # aws-lc / sqlite3 have no wasm32-wasi archive linked here
                 return ("skip", text[-500:])
             return ("build", text[-3000:])
         try:

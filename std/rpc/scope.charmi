@@ -97,6 +97,7 @@ unsafe fn release_node(p: *mut ScopeNode) void {
             sys.atomic_add(usize, &mut (*node).refs as *mut usize, 0 -% 1, sys.RELEASE)
         }
         if prev != 1 { return }
+        // SAFETY: synchronize-with all prior RELEASE decrements before reading `parent` and freeing `node`.
         unsafe { sys.atomic_fence(sys.ACQUIRE) }
         // SAFETY: refcount reached 0; this thread is the sole owner of `node`.
         let next = unsafe { (*node).parent }
@@ -130,6 +131,7 @@ unsafe fn node_flagged(p: *mut ScopeNode) bool {
 unsafe fn node_is_cancelled(p: *mut ScopeNode) bool {
     var at: ?*mut ScopeNode = Some(p)
     while at is Some(n) {
+        // SAFETY: `p` and every ancestor linked via `parent` are live (`child` holds +1 refcount on parent).
         if unsafe { node_flagged(n) } { return true }
         at = unsafe { (*n).parent }
     }
@@ -141,6 +143,7 @@ unsafe fn node_remaining_ns(p: *mut ScopeNode) ?u64 {
     var left: ?u64 = None
     var at: ?*mut ScopeNode = Some(p)
     while at is Some(n) {
+        // SAFETY: `n` is a live `ScopeNode` on the refcounted ancestor chain; `deadline_ns` and `clock_addr` are immutable.
         let dl = unsafe { (*n).deadline_ns }
         if dl != NO_DEADLINE {
             if unsafe { node_clock(n) } is Some(c) {
@@ -154,6 +157,7 @@ unsafe fn node_remaining_ns(p: *mut ScopeNode) ?u64 {
                 )
             }
         }
+        // SAFETY: `n` is a live `ScopeNode`; `parent` is immutable after `alloc_node`.
         at = unsafe { (*n).parent }
     }
     left
@@ -163,6 +167,7 @@ unsafe fn node_remaining_ns(p: *mut ScopeNode) ?u64 {
 unsafe fn node_trace(p: *mut ScopeNode) TraceContext {
     var at: ?*mut ScopeNode = Some(p)
     while at is Some(n) {
+        // SAFETY: `n` is a live `ScopeNode` on the refcounted ancestor chain.
         let t = unsafe { (*n).trace }
         if not t.is_empty() { return t }
         at = unsafe { (*n).parent }
@@ -182,12 +187,14 @@ unsafe fn node_sleep(p: *mut ScopeNode, d: Duration) ScopeError!void {
     unsafe { node_check(p) }?
     if unsafe { node_clock(p) } is Some(c) {
         var nap = d
+        // SAFETY: `p` remains a live `ScopeNode` throughout `node_sleep`.
         if unsafe { node_remaining_ns(p) } is Some(left_ns) {
             let left = Duration.from_nanos(left_ns)
             if left.lt(&d) { nap = left }
         }
         c.sleep(nap)
     }
+    // SAFETY: `p` remains a live `ScopeNode` after `c.sleep` returns.
     unsafe { node_check(p) }
 }
 
@@ -302,6 +309,7 @@ pub const Scope = @send(true) @sync(true) linear struct {
     /// A scope without a deadline (cancel only).
     pub fn new(clock: ?&Clock) Scope {
         let p = alloc_node(clock, None, NO_DEADLINE, TraceContext.EMPTY)
+        // SAFETY: `p` is a freshly allocated `ScopeNode` with refcount 1 owned by the returned `Scope`.
         Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
     }
 
@@ -309,6 +317,7 @@ pub const Scope = @send(true) @sync(true) linear struct {
     pub fn timeout(clock: &Clock, d: Duration) Scope {
         let dl = absolute(clock, saturate(d.as_nanos()))
         let p = alloc_node(Some(clock), None, dl, TraceContext.EMPTY)
+        // SAFETY: `p` is a freshly allocated `ScopeNode` with refcount 1 owned by the returned `Scope`.
         Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
     }
 
@@ -363,6 +372,7 @@ pub const Scope = @send(true) @sync(true) linear struct {
             None => NO_DEADLINE,
         }
         let p = alloc_node(clock, pnode, dl, trace)
+        // SAFETY: `p` is a freshly allocated `ScopeNode` with refcount 1 owned by the returned `Scope`.
         Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
     }
 
@@ -456,6 +466,7 @@ fn ambient_val_ptr(slot: usize) *mut usize {
 // or `NO_SLOT` (releasing `node_addr`) if all 32 slots are occupied.
 fn install_ambient(tid: usize, node_addr: usize) usize {
     let lock = ambient_lock()
+    // SAFETY: `lock` is the 4-byte-aligned process-state lock word for the ambient table.
     unsafe { sys.lock_word(lock) }
     var i: usize = 0
     while i < AMBIENT_SLOTS {
@@ -468,11 +479,13 @@ fn install_ambient(tid: usize, node_addr: usize) usize {
                 ambient_seq_slot_ptr(i).write(next_seq)
                 ambient_val_ptr(i).write(node_addr)
             }
+            // SAFETY: this thread acquired `lock` above.
             unsafe { sys.unlock_word(lock) }
             return i
         }
         i += 1
     }
+    // SAFETY: this thread acquired `lock` above.
     unsafe { sys.unlock_word(lock) }
     // Table full: release the caller's transferred +1 refcount so nothing leaks.
     if node_addr != 0 {
@@ -486,6 +499,7 @@ fn install_ambient(tid: usize, node_addr: usize) usize {
 fn remove_ambient(slot: usize) void {
     if slot >= AMBIENT_SLOTS { return }
     let lock = ambient_lock()
+    // SAFETY: `lock` is the 4-byte-aligned process-state lock word for the ambient table.
     unsafe { sys.lock_word(lock) }
     // SAFETY: lock held; `slot < AMBIENT_SLOTS`.
     let node_addr = unsafe { ambient_val_ptr(slot).read() }
@@ -494,6 +508,7 @@ fn remove_ambient(slot: usize) void {
         ambient_seq_slot_ptr(slot).write(0)
         ambient_val_ptr(slot).write(0)
     }
+    // SAFETY: this thread acquired `lock` above.
     unsafe { sys.unlock_word(lock) }
     if node_addr != 0 {
         // SAFETY: the slot owned one +1 refcount on `node_addr`.
@@ -529,6 +544,7 @@ pub fn enter(@noescape ctx: &CallCtx) ScopeGuard {
 pub fn current() ?CallCtx {
     let tid = current_tid()
     let lock = ambient_lock()
+    // SAFETY: `lock` is the 4-byte-aligned process-state lock word for the ambient table.
     unsafe { sys.lock_word(lock) }
     var best_seq: usize = 0
     var best_node: usize = 0
@@ -539,6 +555,7 @@ pub fn current() ?CallCtx {
             let s = unsafe { ambient_seq_slot_ptr(i).read() }
             if best_node == 0 or s > best_seq {
                 best_seq = s
+                // SAFETY: lock held; `i < AMBIENT_SLOTS`.
                 best_node = unsafe { ambient_val_ptr(i).read() }
             }
         }
@@ -549,9 +566,11 @@ pub fn current() ?CallCtx {
         // retain another +1 refcount for the returned `CallCtx` before releasing the lock.
         let p = unsafe { @bit_cast(*mut ScopeNode, best_node) }
         unsafe { retain_node(p) }
+        // SAFETY: this thread acquired `lock` above.
         unsafe { sys.unlock_word(lock) }
         return Some(CallCtx { node_addr: best_node })
     }
+    // SAFETY: this thread acquired `lock` above.
     unsafe { sys.unlock_word(lock) }
     None
 }

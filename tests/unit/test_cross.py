@@ -1011,14 +1011,15 @@ def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
     return b.returncode, b.stdout + b.stderr
 
 
-def cross_one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
+def cross_one(item: tuple[str, str, str, bool] | tuple[str, str, str, bool, list[str]]) -> tuple[str, str]:
     """Build ``path`` for ``triple`` with ``cc`` (``cross_build``) and, when
     ``run``, run it and compare its output and exit status: ("ok" |
     "build" | "run", detail)."""
-    path, triple, cc, run = item
+    path, triple, cc, run = item[0], item[1], item[2], item[3]
+    extra = item[4] if len(item) > 4 else []
     t0 = time.monotonic()
     try:
-        return cross_one_timed(path, triple, cc, run)
+        return cross_one_timed(path, triple, cc, run, extra)
     finally:
         out = os.environ.get("CHARMI_SHARD_TIMES", "")
         if out != "":
@@ -1026,12 +1027,14 @@ def cross_one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
                 f.write(f"{time.monotonic() - t0:.1f}\tcross {os.path.basename(path)} {triple}\n")
 
 
-def cross_one_timed(path: str, triple: str, cc: str, run: bool) -> tuple[str, str]:
+def cross_one_timed(
+    path: str, triple: str, cc: str, run: bool, extra_args: list[str] | None = None,
+) -> tuple[str, str]:
     with open(path, encoding="utf-8") as f:
         exp = parse_expectations(f.read())
     tmp = tempfile.mkdtemp(prefix="charmi-cross-")
     try:
-        args: list[str] = []
+        args: list[str] = list(extra_args or [])
         inc: list[str] = []
         if triple.endswith("-llvm"):
             # a static build's C sources see LLVM-libc's headers (the `-none`
@@ -1085,21 +1088,24 @@ class CorpusTests(unittest.TestCase):
         if not run_arm:
             print("skip: qemu-aarch64 or the AArch64 LLVM-libc cache is missing: the aarch64 Linux programs are "
                   "linked, not run", file=sys.stderr)
-        items: list[tuple[str, str, str, bool]] = []
-        for path in corpus_programs():
-            # static (LLVM-libc); run under qemu when it can: the same output as the x86-64 run
-            items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), run_arm))
-            items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False))
-        self.assertGreater(len(items), 400)
-        items = oracle_filter(items)
-        record = os.environ.get("CHARMI_IRHASH_RECORD", "")  # a master run's results (tools/irhash.py publish)
-        for item, get in cross_results(items):
-            with self.subTest(program=os.path.relpath(item[0], REPO), triple=item[1]):
-                status, detail = get()
-                if record != "":
-                    with open(record, "a", encoding="utf-8") as f:
-                        f.write(f"{os.path.relpath(item[0], REPO)}\t{item[1]}\t{status}\n")
-                self.assertEqual(status, "ok", detail)
+        with tempfile.TemporaryDirectory(prefix="charmi-cross-stubs-") as stub_dir:
+            mac_stubs = stub_link_libs(stub_dir, "aarch64-apple-darwin")
+            items: list[tuple[str, str, str, bool, list[str]]] = []
+            for path in corpus_programs():
+                # static (LLVM-libc); run under qemu when it can: the same output as the x86-64 run
+                items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), run_arm, []))
+                mac_args = ["--link-arg=-L" + mac_stubs] if reaches(path, "sqlite3") else []
+                items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False, mac_args))
+            self.assertGreater(len(items), 400)
+            items = oracle_filter(items)
+            record = os.environ.get("CHARMI_IRHASH_RECORD", "")  # a master run's results (tools/irhash.py publish)
+            for item, get in cross_results(items):
+                with self.subTest(program=os.path.relpath(item[0], REPO), triple=item[1]):
+                    status, detail = get()
+                    if record != "":
+                        with open(record, "a", encoding="utf-8") as f:
+                            f.write(f"{os.path.relpath(item[0], REPO)}\t{item[1]}\t{status}\n")
+                    self.assertEqual(status, "ok", detail)
 
 
 def oracle_filter(items: list[tuple[str, str, str, bool]]) -> list[tuple[str, str, str, bool]]:
