@@ -1,0 +1,176 @@
+// std.db and std.db.sqlite accept `@noescape` borrowed slices and `db.Value` arguments without B005
+// (regression for examples/notes friction).
+// expect-output:
+// run: 1
+// scalar: 1
+// stmt: ada 3
+// prep: ada 3
+// generic: ada
+// blob: xyz!
+// err: code 7: borrowed msg
+import std.db
+import std.db.sqlite
+import std.env.Env
+import std.mem.Allocator
+
+fn open_and_setup(
+    alloc: Allocator,
+    @noescape target: []u8,
+    @noescape ddl: []u8,
+) db.Error!sqlite.Conn {
+    var conn = sqlite.Conn.open(alloc, target)?
+    match conn.exec(ddl) {
+        Ok(_) => Ok(conn),
+        Err(e) => {
+            conn.close()
+            Err(e)
+        },
+    }
+}
+
+fn insert_via_run(
+    conn: &mut sqlite.Conn,
+    @noescape sql: []u8,
+    @noescape name: []u8,
+    @noescape raw: []u8,
+) db.Error!u64 {
+    let values = &[db.Value.Text(name), db.Value.Blob(raw)]
+    conn.run(sql, values)
+}
+
+fn count_via_scalar(
+    conn: &mut sqlite.Conn,
+    @noescape sql: []u8,
+    @noescape name: []u8,
+) db.Error!i64 {
+    conn.scalar(i64, sql, &[db.Value.Text(name)])
+}
+
+fn query_via_stmt(
+    conn: &mut sqlite.Conn,
+    @noescape sql: []u8,
+    @noescape name: []u8,
+    @noescape raw: []u8,
+    env: &Env,
+) db.Error!void {
+    var st = conn.statement(sql)?
+    defer st.reset()
+    st.bind_text(1, name)?
+    st.bind_blob(2, raw)?
+    if st.step()? {
+        let got_name = st.column_text(0)?
+        let got_blob = st.column_blob(1)?
+        env.println("stmt: {} {}", got_name, got_blob.len)
+    }
+    Ok()
+}
+
+fn query_via_prepared(
+    conn: &mut sqlite.Conn,
+    @noescape sql: []u8,
+    @noescape name: []u8,
+    @noescape raw: []u8,
+    env: &Env,
+) db.Error!void {
+    var prep = conn.prepare(sql)?
+    defer prep.close()
+    prep.bind_text(1, name)?
+    prep.bind_blob(2, raw)?
+    if prep.step()? {
+        let got_name = prep.stmt().column_text(0)?
+        let got_blob = prep.stmt().column_blob(1)?
+        env.println("prep: {} {}", got_name, got_blob.len)
+    }
+    Ok()
+}
+
+fn bind_generic(
+    comptime C: db.Conn,
+    comptime S: db.Stmt,
+    conn: &mut C,
+    st: &mut S,
+    @noescape ddl: []u8,
+    @noescape name: []u8,
+    env: &Env,
+) db.Error!void {
+    conn.exec(ddl)?
+    db.bind_value(S, st, 1, db.Value.Text(name))?
+    if st.step()? {
+        env.println("generic: {}", st.column_text(0)?)
+    }
+    Ok()
+}
+
+fn savepoint_and_blob(
+    conn: &mut sqlite.Conn,
+    @noescape sp_name: []u8,
+    @noescape table: []u8,
+    @noescape col: []u8,
+    rowid: i64,
+    @noescape patch: []u8,
+    @noescape out: []mut u8,
+) db.Error!void {
+    var tx = conn.begin()?
+    errdefer tx.rollback()
+    let sp = tx.savepoint(sp_name)?
+    sp.release()?
+    tx.commit()?
+    var blob = conn.open_blob(table, col, rowid, true)?
+    let w = blob.write_at(0, patch)
+    let r = blob.read_at(0, out)
+    let c = blob.close()
+    w?
+    r?
+    c?
+    Ok()
+}
+
+fn format_err(@noescape msg: []u8, env: &Env) void {
+    let e = db.SqlError.new(7, msg)
+    env.println("err: {}", &e)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var conn = open_and_setup(
+        env.allocator(),
+        ":memory:",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, data BLOB NOT NULL)",
+    )?
+    defer conn.close()
+    let changed = insert_via_run(
+        &mut conn,
+        "INSERT INTO items (name, data) VALUES (?, ?)",
+        "ada",
+        "abc",
+    )?
+    env.println("run: {}", changed)
+    let n = count_via_scalar(&mut conn, "SELECT COUNT(*) FROM items WHERE name = ?", "ada")?
+    env.println("scalar: {}", n)
+    query_via_stmt(
+        &mut conn,
+        "SELECT name, data FROM items WHERE name = ? AND data = ?",
+        "ada",
+        "abc",
+        &env,
+    )?
+    query_via_prepared(
+        &mut conn,
+        "SELECT name, data FROM items WHERE name = ? AND data = ?",
+        "ada",
+        "abc",
+        &env,
+    )?
+    var st = conn.statement("SELECT name FROM items WHERE name = ?")?
+    defer st.reset()
+    bind_generic(sqlite.Conn, sqlite.Stmt, &mut conn, &mut st, "SELECT 1", "ada", &env)?
+    let _ = conn.run("INSERT INTO items (name, data) VALUES (?, ?)", &[
+        db.Value.Text("b"),
+        db.Value.Blob("0000"),
+    ])?
+    var buf: [4]u8 = [0u8] ** 4
+    savepoint_and_blob(&mut conn, "sp1", "items", "data", 2, "xyz!", &mut buf)?
+    env.println("blob: {}", &buf)
+    format_err("borrowed msg", &env)
+    Ok()
+}
