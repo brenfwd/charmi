@@ -240,6 +240,14 @@ const CacheEntry = struct {
     count: usize,
 }
 
+// Active I/O waiters for one descriptor in the scheduler's open-addressed
+// table (empty when `reader == 0 and writer == 0`).
+const IoEntry = struct {
+    reader: usize,
+    writer: usize,
+    fd: i32,
+}
+
 // What a `Scheduler` and a `JoinHandle` point to, as far as the borrow
 // checker can see (D-394): memory holding a reference to a `Pin` -- so the
 // handle carries the loans of the calls that made it -- and nothing a
@@ -274,6 +282,10 @@ const State = linear struct {
     queued: usize,
     timers: usize,
     ntimers: usize,
+    // Open-addressed table of active I/O waiters (`cap * 2` `IoEntry` slots,
+    // allocated alongside `queue` and `timers` in `reserve` so parks never
+    // allocate).
+    io_waiters: usize,
     cap: usize,
     // The fibers parked on a channel: a wake-up of the waker enqueues them
     // all, and each looks at its channel again.
@@ -533,17 +545,208 @@ unsafe fn timer_remove(st: *mut State, f: *mut Fiber) void {
     }
 }
 
-// Makes room for one more fiber in the run queue and the timer heap.
+// -- I/O waiter table -----------------------------------------------------------------
+
+fn io_hash(fd: i32, mask: usize) usize {
+    ((usize.try_from(fd) ?? 0) *% 2654435761) & mask
+}
+
+fn io_interest(has_read: bool, has_write: bool) Interest {
+    if has_read and has_write {
+        Interest.READABLE.add(Interest.WRITABLE)
+    } else if has_read {
+        Interest.READABLE
+    } else {
+        Interest.WRITABLE
+    }
+}
+
+// SAFETY: `table` is an `IoEntry` array with `i < hcap`
+unsafe fn io_slot(table: usize, i: usize) *mut IoEntry {
+    // SAFETY: the caller's guarantee.
+    unsafe { @bit_cast(*mut IoEntry, table +% i *% IoEntry.size) }
+}
+
+// SAFETY: `table` has `mask + 1` slots (power of 2) with at least one empty slot
+unsafe fn io_insert_rehash(table: usize, mask: usize, entry: IoEntry) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        var i = io_hash(entry.fd, mask)
+        loop {
+            let e = io_slot(table, i)
+            if (*e).reader == 0 and (*e).writer == 0 {
+                (*e).reader = entry.reader
+                (*e).writer = entry.writer
+                (*e).fd = entry.fd
+                return
+            }
+            i = (i +% 1) & mask
+        }
+    }
+}
+
+// SAFETY: `table` has `mask + 1` slots (power of 2) with at least one empty slot
+unsafe fn io_table_find(table: usize, mask: usize, fd: i32) (usize, bool) {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        var i = io_hash(fd, mask)
+        loop {
+            let e = io_slot(table, i)
+            if (*e).reader == 0 and (*e).writer == 0 { return (i, false) }
+            if (*e).fd == fd { return (i, true) }
+            i = (i +% 1) & mask
+        }
+    }
+}
+
+// Removes `slot` from an open-addressed table using Knuth Algorithm R
+// backward-shift deletion so no tombstones accumulate.
+// SAFETY: `table` has `mask + 1` slots (power of 2) with at least one empty slot
+unsafe fn io_table_remove(table: usize, mask: usize, slot: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        var hole = slot
+        var cur = (hole +% 1) & mask
+        loop {
+            let e = io_slot(table, cur)
+            if (*e).reader == 0 and (*e).writer == 0 {
+                let h = io_slot(table, hole)
+                (*h).reader = 0
+                (*h).writer = 0
+                (*h).fd = 0 - 1
+                return
+            }
+            let ideal = io_hash((*e).fd, mask)
+            if ((hole -% ideal) & mask) < ((cur -% ideal) & mask) {
+                let h = io_slot(table, hole)
+                (*h).reader = (*e).reader
+                (*h).writer = (*e).writer
+                (*h).fd = (*e).fd
+                hole = cur
+            }
+            cur = (cur +% 1) & mask
+        }
+    }
+}
+
+// Registers `f` to wait for `interest` on `fd`.  At most one fiber may wait per
+// direction (readable / writable) on a descriptor at a time; a second waiter for
+// an occupied direction fails at once with `EEXIST` (`AlreadyExists`) on every
+// OS without disturbing the first waiter.
+// SAFETY: `st` is live and `f` is its running fiber
+unsafe fn io_register(st: *mut State, fd: i32, interest: Interest, f: *mut Fiber) IoError!void {
+    let ufd = u64.try_from(fd) ?? return Err(IoError.Os(sys.EBADF))
+    let want_r = interest.is_readable()
+    let want_w = interest.is_writable()
+    if not want_r and not want_w { return Ok() }
+    // SAFETY: the caller's guarantee; `cap >= live >= 1`, so `io_waiters` has
+    // `cap * 2` slots (power of 2) and load factor <= 0.5.
+    unsafe {
+        let cap = (*st).cap
+        if cap == 0 { return Err(IoError.Os(sys.ENOMEM)) }
+        let mask = cap *% 2 -% 1
+        let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
+        let e = io_slot((*st).io_waiters, slot)
+        let src = Fd { fd: fd }
+        let token = ufd +% 1
+        let f_addr = addr(@bit_cast(*mut u8, f))
+        if found {
+            if (want_r and (*e).reader != 0) or (want_w and (*e).writer != 0) {
+                return Err(IoError.Os(sys.EEXIST))
+            }
+            let new_r = if want_r { f_addr } else { (*e).reader }
+            let new_w = if want_w { f_addr } else { (*e).writer }
+            (*st).poller.reregister(&src, token, io_interest(new_r != 0, new_w != 0))?
+            (*e).reader = new_r
+            (*e).writer = new_w
+            return Ok()
+        }
+        (*st).poller.register(&src, token, interest)?
+        (*e).fd = fd
+        (*e).reader = if want_r { f_addr } else { 0 }
+        (*e).writer = if want_w { f_addr } else { 0 }
+        Ok()
+    }
+}
+
+// Removes `f`'s registration for `interest` on `fd`, deregistering `fd` from
+// the poller when no direction remains or reregistering the remaining direction.
+// SAFETY: `st` is live and `f` is its running fiber
+unsafe fn io_unregister(st: *mut State, fd: i32, interest: Interest, f: *mut Fiber) IoError!void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let cap = (*st).cap
+        if cap == 0 { return Ok() }
+        let mask = cap *% 2 -% 1
+        let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
+        if not found { return Ok() }
+        let e = io_slot((*st).io_waiters, slot)
+        let f_addr = addr(@bit_cast(*mut u8, f))
+        if interest.is_readable() and (*e).reader == f_addr { (*e).reader = 0 }
+        if interest.is_writable() and (*e).writer == f_addr { (*e).writer = 0 }
+        let has_r = (*e).reader != 0
+        let has_w = (*e).writer != 0
+        let src = Fd { fd: fd }
+        if not has_r and not has_w {
+            io_table_remove((*st).io_waiters, mask, slot)
+            return (*st).poller.deregister(&src)
+        }
+        let ufd = u64.try_from(fd) ?? return Err(IoError.Os(sys.EBADF))
+        (*st).poller.reregister(&src, ufd +% 1, io_interest(has_r, has_w))
+    }
+}
+
+// SAFETY: `st` is live and `f_addr` is 0 or a live fiber of `st`
+unsafe fn wake_io_fiber(st: *mut State, f_addr: usize) void {
+    if f_addr == 0 { return }
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let wf = @bit_cast(*mut Fiber, f_addr)
+        if (*wf).wait == WAIT_IO {
+            timer_remove(st, wf)
+            enqueue(st, wf)
+        } else if (*wf).wait == WAIT_SELECT {
+            (*wf).woke_io = true
+            waiters_remove(st, wf)
+            enqueue(st, wf)
+        }
+    }
+}
+
+// Wakes the reader and/or writer waiting on `ev`'s descriptor.
+// SAFETY: `st` is live
+unsafe fn io_wake(st: *mut State, ev: event.Event) void {
+    if ev.token == WAKE_TOKEN { return }
+    let Some(fd) = i32.try_from(ev.token -% 1) else { return }
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let cap = (*st).cap
+        if cap == 0 { return }
+        let mask = cap *% 2 -% 1
+        let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
+        if not found { return }
+        let e = io_slot((*st).io_waiters, slot)
+        let reader = (*e).reader
+        let writer = (*e).writer
+        let wake_read = ev.readable or ev.error or (ev.hup and not ev.writable)
+        let wake_write = ev.writable or ev.error or (ev.hup and not ev.readable)
+        if wake_read { wake_io_fiber(st, reader) }
+        if wake_write { wake_io_fiber(st, writer) }
+    }
+}
+
+// Makes room for one more fiber in the run queue, timer heap, and I/O waiter table.
 // SAFETY: `st` is live and the loop is not between a dequeue and a resume
 unsafe fn reserve(st: *mut State) AllocError!void {
-    // SAFETY: the caller's guarantee; the old arrays are copied in queue
-    // order and freed through the allocator they came from.
+    // SAFETY: the caller's guarantee; the old arrays are copied in order and
+    // freed through the allocator they came from.
     unsafe {
         let need = (*st).live.checked_add(1) ?? return Err(AllocError.OutOfMemory)
         let cap = (*st).cap
         if need <= cap { return Ok() }
         var ncap = cap.saturating_mul(2)
         if ncap < 16 { ncap = 16 }
+        let nhcap = ncap.checked_mul(2) ?? return Err(AllocError.OutOfMemory)
         let alloc = (*st).alloc
         let q = alloc.alloc(usize, ncap)?
         let t = match alloc.alloc(usize, ncap) {
@@ -553,8 +756,17 @@ unsafe fn reserve(st: *mut State) AllocError!void {
                 return Err(e)
             },
         }
+        let io = match alloc.alloc(IoEntry, nhcap) {
+            Ok(io) => io,
+            Err(e) => {
+                alloc.free(usize, q, ncap)
+                alloc.free(usize, t, ncap)
+                return Err(e)
+            },
+        }
         let qa = addr(@bit_cast(*mut u8, q))
         let ta = addr(@bit_cast(*mut u8, t))
+        let ioa = addr(@bit_cast(*mut u8, io))
         var i: usize = 0
         while i < (*st).queued {
             store(qa +% i *% 8, load((*st).queue +% (((*st).head +% i) % cap.max(1)) *% 8))
@@ -565,12 +777,32 @@ unsafe fn reserve(st: *mut State) AllocError!void {
             store(ta +% i *% 8, load((*st).timers +% i *% 8))
             i = i +% 1
         }
+        i = 0
+        while i < nhcap {
+            let e = io_slot(ioa, i)
+            (*e).reader = 0
+            (*e).writer = 0
+            (*e).fd = 0 - 1
+            i = i +% 1
+        }
         if cap > 0 {
+            let old_hcap = cap *% 2
+            let nmask = nhcap -% 1
+            i = 0
+            while i < old_hcap {
+                let old_e = io_slot((*st).io_waiters, i)
+                if (*old_e).reader != 0 or (*old_e).writer != 0 {
+                    io_insert_rehash(ioa, nmask, *old_e)
+                }
+                i = i +% 1
+            }
             alloc.free(usize, @bit_cast(*mut usize, (*st).queue), cap)
             alloc.free(usize, @bit_cast(*mut usize, (*st).timers), cap)
+            alloc.free(IoEntry, @bit_cast(*mut IoEntry, (*st).io_waiters), old_hcap)
         }
         (*st).queue = qa
         (*st).timers = ta
+        (*st).io_waiters = ioa
         (*st).head = 0
         (*st).cap = ncap
         Ok()
@@ -799,9 +1031,9 @@ unsafe fn resume(st: *mut State, f: usize) void {
 // SAFETY: `st` is this thread's live scheduler and no fiber is current
 unsafe fn drive(st: *mut State, until: usize) void {
     var evs = event.Events(64).new()
-    // SAFETY: the caller's guarantee; every token is a fiber record waiting
-    // for I/O (or the waker's), and each one is registered only while its
-    // fiber waits.
+    // SAFETY: the caller's guarantee; every non-zero token is `(fd as u64) + 1`,
+    // looked up in `(*st).io_waiters` whose entries hold live fibers only while
+    // they wait.
     unsafe {
         loop {
             if until != 0 and (*@bit_cast(*mut Header, until)).done { return }
@@ -851,15 +1083,7 @@ unsafe fn drive(st: *mut State, until: usize) void {
                         }
                     }
                 } else {
-                    let wf = @bit_cast(*mut Fiber, usize.try_from(ev.token) ?? 0)
-                    if (*wf).wait == WAIT_IO {
-                        timer_remove(st, wf)
-                        enqueue(st, wf)
-                    } else if (*wf).wait == WAIT_SELECT {
-                        (*wf).woke_io = true
-                        waiters_remove(st, wf)
-                        enqueue(st, wf)
-                    }
+                    io_wake(st, ev)
                 }
             }
             if manual and not got_event and (*st).queued == 0 and (*st).ntimers > 0 {
@@ -933,6 +1157,7 @@ pub const Scheduler = linear struct {
                 queued: 0,
                 timers: 0,
                 ntimers: 0,
+                io_waiters: 0,
                 cap: 0,
                 inbox_waiters: 0,
                 parker: sync.Parker {
@@ -1024,6 +1249,7 @@ pub const Scheduler = linear struct {
             if cap > 0 {
                 alloc.free(usize, @bit_cast(*mut usize, (*state).queue), cap)
                 alloc.free(usize, @bit_cast(*mut usize, (*state).timers), cap)
+                alloc.free(IoEntry, @bit_cast(*mut IoEntry, (*state).io_waiters), cap *% 2)
             }
             tls_slot().write(0)
             let s = state.read()
@@ -1041,6 +1267,7 @@ pub const Scheduler = linear struct {
                 queued: _,
                 timers: _,
                 ntimers: _,
+                io_waiters: _,
                 cap: _,
                 inbox_waiters: _,
                 parker: _,
@@ -1247,12 +1474,10 @@ fn wait_on_fiber(
     interest: Interest,
     deadline: ?u64,
 ) IoError!void {
-    let src = Fd { fd: fd }
-    // SAFETY: `f` is the running fiber of `st`, whose record is the token
-    // while it waits; its timer slot was reserved at its spawn.
+    // SAFETY: `f` is the running fiber of `st`; its timer slot and I/O waiter
+    // table room were reserved at its spawn.
     unsafe {
-        let token = addr(@bit_cast(*mut u8, f)) as u64
-        (*st).poller.register(&src, token, interest)?
+        io_register(st, fd, interest, f)?
         (*f).timed_out = false
         (*f).wait = WAIT_IO
         if deadline is Some(at) {
@@ -1261,7 +1486,7 @@ fn wait_on_fiber(
         }
         park(st, f)
         timer_remove(st, f)
-        let r = (*st).poller.deregister(&src)
+        let r = io_unregister(st, fd, interest, f)
         if (*f).timed_out {
             (*f).timed_out = false
             return Err(IoError.WouldBlock)
@@ -1315,13 +1540,11 @@ fn wait_off_fiber(fd: i32, interest: Interest, deadline: ?u64, limit: ?Duration)
 }
 
 /// Waits until `src` is readable: on a fiber it parks on the scheduler's
-/// poller (registered with the fiber as its token for this wait only);
-/// off the fibers it blocks in `poll(2)`.  One wait per descriptor at a
-/// time: a second fiber waiting on the same descriptor while the first
-/// waits gets an `IoError` at once on Linux (epoll's `EEXIST`); on macOS
-/// kqueue replaces the first registration, so the first waiter is not
-/// woken -- give each descriptor one waiting fiber (a `Conn` or `Listener`
-/// is linear, so its own methods never wait twice; D-396).
+/// poller; off the fibers it blocks in `poll(2)`.  At most one fiber may wait
+/// for readability on a descriptor at a time: a second concurrent read wait
+/// fails at once with `Err(IoError.Os(EEXIST))` (`ErrorKind.AlreadyExists`)
+/// on every OS without disturbing the first waiter.  A concurrent write wait
+/// (`wait_writable`) on the same descriptor is allowed.
 pub fn wait_readable(comptime S: Source, src: &S) IoError!void {
     wait_fd(src.raw_fd(), Interest.READABLE, None, None)
 }
@@ -1333,7 +1556,9 @@ pub fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) IoError!v
     wait_fd(src.raw_fd(), Interest.READABLE, deadline_of(Some(t)), limit_of(Some(t)))
 }
 
-/// Waits until `src` is writable (as `wait_readable`).
+/// Waits until `src` is writable (as `wait_readable`: at most one concurrent
+/// write waiter per descriptor, `AlreadyExists` for a second; a concurrent
+/// read wait on the same descriptor is allowed).
 pub fn wait_writable(comptime S: Source, src: &S) IoError!void {
     wait_fd(src.raw_fd(), Interest.WRITABLE, None, None)
 }
@@ -1586,7 +1811,7 @@ pub fn Selected(comptime T: type) type {
 /// value that arrives in the same wake-up as the data waits for the next
 /// call).  `Message` takes the value out; `Readable` reads nothing (read
 /// the source next, e.g. `conn.read`); `Closed` once the channel is sealed
-/// and empty.  One wait per descriptor, as `wait_readable`.  Off the fibers
+/// and empty.  One read wait per descriptor, as `wait_readable`.  Off the fibers
 /// there is nothing to park on: it looks at both once and returns
 /// `Err(WouldBlock)` when neither is ready.  No timeout: a deadline is a
 /// message from a fiber that `sleep`s (tests/run/fiber_select.charmi shows
@@ -1610,18 +1835,17 @@ pub fn select(
         wait_off_fiber(fd.fd, Interest.READABLE, None, Some(Duration.ZERO))?
         return Ok(Selected(T).Readable)
     }
-    // SAFETY: `f` is the running fiber of `st`, whose record is the token
-    // while it waits; `w` is delisted before `select` returns.
+    // SAFETY: `f` is the running fiber of `st`; `w` is delisted before
+    // `select` returns.
     unsafe {
-        let token = addr(@bit_cast(*mut u8, f)) as u64
-        if (*st).poller.register(&fd, token, Interest.READABLE) is Err(e) {
+        if io_register(st, fd.fd, Interest.READABLE, f) is Err(e) {
             ch.delist(&mut w)
             return Err(e)
         }
         let got = park_selected(T, ch, &mut w, st, f)
         // The descriptor was registered here, so this cannot fail while it
         // is open; a value already taken is not dropped for its error.
-        let _ = (*st).poller.deregister(&fd)
+        let _ = io_unregister(st, fd.fd, Interest.READABLE, f)
         Ok(got)
     }
 }
@@ -1962,4 +2186,58 @@ test "a thread's send wakes a fiber parked on the channel" {
     let r = cross_trace(&clock)
     time.retire_clock(clock)
     testing.expect_eq(5050, r?)?
+}
+
+test "io waiter table handles collisions, backward-shift delete, and rehash" {
+    let empty = IoEntry { reader: 0, writer: 0, fd: 0 - 1 }
+    var small: [8]IoEntry = [empty] ** 8
+    var big: [16]IoEntry = [empty] ** 16
+    // Insert 4 fds (50% load) that collide or wrap around in an 8-slot table.
+    let fds: [4]i32 = [3, 11, 19, 27]
+    // SAFETY: `small` has 8 slots (mask 7) and `big` has 16 slots (mask 15);
+    // at most 4 entries are live, so at least half the slots are always empty.
+    unsafe {
+        let sa = addr(@bit_cast(*mut u8, &mut small as *mut [8]IoEntry))
+        let ba = addr(@bit_cast(*mut u8, &mut big as *mut [16]IoEntry))
+        var i: usize = 0
+        while i < 4 {
+            let fd = fds[i]
+            io_insert_rehash(sa, 7, IoEntry {
+                reader: (i +% 1) *% 16,
+                writer: (i +% 1) *% 32,
+                fd: fd
+            })
+            i = i +% 1
+        }
+        // Delete the middle entries and verify the remaining entries stay reachable.
+        let (s1, f1) = io_table_find(sa, 7, 11)
+        testing.expect(f1)?
+        io_table_remove(sa, 7, s1)
+        let (_, f1_gone) = io_table_find(sa, 7, 11)
+        testing.expect(not f1_gone)?
+        let (s0, f0) = io_table_find(sa, 7, 3)
+        let (s2, f2) = io_table_find(sa, 7, 19)
+        let (s3, f3) = io_table_find(sa, 7, 27)
+        testing.expect(f0 and f2 and f3)?
+        testing.expect_eq(16usize, (*io_slot(sa, s0)).reader)?
+        testing.expect_eq(48usize, (*io_slot(sa, s2)).reader)?
+        testing.expect_eq(64usize, (*io_slot(sa, s3)).reader)?
+        // Rehash into the larger table and verify all surviving entries survive.
+        i = 0
+        while i < 8 {
+            let e = io_slot(sa, i)
+            if (*e).reader != 0 or (*e).writer != 0 {
+                io_insert_rehash(ba, 15, *e)
+            }
+            i = i +% 1
+        }
+        let (b0, bf0) = io_table_find(ba, 15, 3)
+        let (_, bf1) = io_table_find(ba, 15, 11)
+        let (b2, bf2) = io_table_find(ba, 15, 19)
+        let (b3, bf3) = io_table_find(ba, 15, 27)
+        testing.expect(bf0 and not bf1 and bf2 and bf3)?
+        testing.expect_eq(32usize, (*io_slot(ba, b0)).writer)?
+        testing.expect_eq(96usize, (*io_slot(ba, b2)).writer)?
+        testing.expect_eq(128usize, (*io_slot(ba, b3)).writer)?
+    }
 }
