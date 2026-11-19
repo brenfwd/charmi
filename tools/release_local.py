@@ -32,14 +32,16 @@ import shutil
 import subprocess
 import sys
 import urllib.request
-
-import yaml
+from collections.abc import Mapping
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW = ".github/workflows/release.yml"
 EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 CONTEXT_PATH = re.compile(r"[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+|\b(?:true|false)\b")
 DEFAULT_SHELL = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+# Host cgroup harness knobs under CHARMI_* that are not build settings and must survive env scrubbing (e.g. a caller
+# already running release_local.py inside its own memory-capped systemd scope).
+PASSTHROUGH_ENV = frozenset({"CHARMI_X_NO_SLICE"})
 
 
 def arch() -> str:
@@ -248,6 +250,16 @@ class Runner:
 
     # ---- jobs -----------------------------------------------------------------------------------------------------
 
+    def base_env(self, environ: Mapping[str, str], sha: str) -> dict[str, str]:
+        """The scrubbed runner environment: drops this machine's build settings (CC, CHARMI_*, GitHub files) while
+        keeping host cgroup harness knobs in PASSTHROUGH_ENV."""
+        base = {k: v for k, v in environ.items()
+                if (k in PASSTHROUGH_ENV or not k.startswith(("GITHUB_", "CHARMI_", "RUNNER_")))
+                and k not in ("GH_TOKEN", "CC", "CXX", "CFLAGS", "LDFLAGS")}
+        base.update(HOME=self.home, RUNNER_TEMP=self.temp, RUNNER_OS=runner_os(), RUNNER_ARCH=arch(), CI="true",
+                    GITHUB_ACTIONS="true", GITHUB_WORKSPACE=self.checkout, GITHUB_SHA=sha)
+        return base
+
     def run_job(self, wf: dict, job_id: str, matrix: dict, needs: dict, first: int, last: int) -> dict[str, str]:
         job = wf["jobs"][job_id]
         ctx = {"inputs": self.inputs, "matrix": matrix, "needs": needs, "steps": {},
@@ -256,12 +268,7 @@ class Runner:
         for kind in ("env", "path", "output"):
             if first == 0 and os.path.exists(self.env_file(job_id, kind)):
                 os.remove(self.env_file(job_id, kind))
-        # A runner starts with none of this machine's build settings (CC, CHARMI_*, the GitHub files).
-        base = {k: v for k, v in os.environ.items()
-                if not k.startswith(("GITHUB_", "CHARMI_", "RUNNER_"))
-                and k not in ("GH_TOKEN", "CC", "CXX", "CFLAGS", "LDFLAGS")}
-        base.update(HOME=self.home, RUNNER_TEMP=self.temp, RUNNER_OS=runner_os(), RUNNER_ARCH=arch(), CI="true",
-                    GITHUB_ACTIONS="true", GITHUB_WORKSPACE=self.checkout, GITHUB_SHA=ctx["github"]["sha"])
+        base = self.base_env(os.environ, ctx["github"]["sha"])
         static_env: dict[str, str] = {}
         for scope in (wf.get("env") or {}, job.get("env") or {}):
             ctx["env"] = dict(static_env)
@@ -317,6 +324,7 @@ def main(argv: list[str]) -> int:
     runner = Runner(args.work, os.path.abspath(args.repo), args.ref,
                     {"ref": "", "targets": args.targets, "publish": False})
     runner.do_checkout(clean=args.first == 0)
+    import yaml
     wf = yaml.safe_load(open(os.path.join(runner.checkout, WORKFLOW), encoding="utf-8"))
     plan = runner.run_job(wf, "plan", {}, {}, 0, 10**6)
     needs = {"plan": {"outputs": plan}}
