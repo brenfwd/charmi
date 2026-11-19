@@ -13,7 +13,7 @@ SQLite, libc++/libc++abi/libunwind, zlib/zstd) as ``<entry>.cvp.<NNN>``: one zli
 `@embed_dir`'s 16 MiB file limit.  The stream is ``CVP1\\n``, then per file (sorted, ``COMPLETE`` last) a u32le
 path length, the ``/``-separated path, a u64le size and the bytes.  Each target directory stays under `@embed_dir`'s
 64 MiB.  ``pack`` on a Mac writes ``aarch64-macos``; the release workflow merges each host's pack into one by
-``stage``-ing them together.  Dev builds embed the empty directories (``.keep`` only).
+``stage``-ing them together.  ``stage`` also packs ``std/`` into ``charmc/embedded-std/`` (charmc extracts it on first use).  Dev builds embed the empty directories (``.keep`` only).
 
 charmc reads a pack directory from ``$CHARMI_VENDORED_PACK`` instead of its embedded one (tests).
 """
@@ -40,6 +40,9 @@ STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-vendored")
 LICENSES_DIR = os.path.join(ROOT, "charmc", "embedded-licenses")  # `charmc --licenses` (charmc/src/licenses.charmi)
 LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt")
 KEEP = ".keep"
+STD_SRC = os.path.join(ROOT, "std")
+STD_STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-std")  # `std.cvp.000`: charmc extracts it (vendored_embed.std_dir)
+STD_ENTRY = "std"
 # The targets charmc embeds, one `@embed_dir` each (charmc/src/vendored_embed.charmi PACKS).
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
 # The builders whose entries a program's link reads; charmc's own LLVM, the wasi-sdk and the seed are not embedded.
@@ -130,7 +133,21 @@ def pack(out: str, spec: str) -> int:
     return 0
 
 
+def pack_std(out: str, src: str = STD_SRC) -> None:
+    """The standard library tree ``src`` as the one entry ``std.cvp.NNN`` in ``out`` (``COMPLETE`` last)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        entry = os.path.join(tmp, STD_ENTRY)
+        shutil.copytree(src, entry, ignore=shutil.ignore_patterns("__pycache__", ".*"))
+        open(os.path.join(entry, COMPLETE), "w").close()
+        os.makedirs(out, exist_ok=True)
+        write_entry(entry, out)
+
+
 def clear() -> None:
+    shutil.rmtree(STD_STAGE_DIR, ignore_errors=True)
+    os.makedirs(STD_STAGE_DIR)
+    open(os.path.join(STD_STAGE_DIR, KEEP), "w").close()
     for target in PACK_TARGETS:
         d = os.path.join(STAGE_DIR, target)
         shutil.rmtree(d, ignore_errors=True)
@@ -162,6 +179,7 @@ def stage(packs: list[str]) -> int:
     (scripts/chain_hash.py keys the release build on it)."""
     clear()
     stage_licenses()
+    pack_std(STD_STAGE_DIR)
     lines = []
     for p in packs:
         for target in sorted(os.listdir(p)):
@@ -172,6 +190,8 @@ def stage(packs: list[str]) -> int:
                 shutil.copyfile(src, os.path.join(STAGE_DIR, target, f))
                 with open(src, "rb") as fh:
                     lines.append(f"{target}/{f} {hashlib.sha256(fh.read()).hexdigest()}\n")
+    with open(os.path.join(STD_STAGE_DIR, STD_ENTRY + SUFFIX + "000"), "rb") as fh:
+        lines.append(f"std/{STD_ENTRY}{SUFFIX}000 {hashlib.sha256(fh.read()).hexdigest()}\n")
     with open(os.path.join(STAGE_DIR, "MANIFEST.txt"), "w", encoding="utf-8") as f:
         f.writelines(sorted(lines))
     print(f"embed_vendored: staged {len(lines)} chunks into {os.path.relpath(STAGE_DIR, ROOT)}")

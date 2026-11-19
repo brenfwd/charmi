@@ -104,6 +104,41 @@ class ExtractTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(entry, "include", "stdio.h")))
 
 
+@unittest.skipUnless(_available(), "no charmc binary")
+@unittest.skipUnless(sys.platform.startswith("linux"), "copies the binary away from the repository's std")
+class EmbeddedStdTests(unittest.TestCase):
+    """A charmc with an embedded std (CHARMI_STD_PACK, the pack a release embeds) compiles with no std directory."""
+
+    def test_extracts_once_then_compiles_hello(self) -> None:
+        _compiler.pin_tool_caches()
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "bin", "charmc")
+            os.makedirs(os.path.dirname(exe))
+            shutil.copy(_compiler.command()[0], exe)
+            work = os.path.join(d, "work")
+            os.makedirs(work)
+            pack = os.path.join(d, "stdpack")
+            embed_vendored.pack_std(pack)
+            src = os.path.join(work, "hello.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(HELLO)
+            cache = os.path.join(d, "cache", "charmi")
+            env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), CHARMI_STD_PACK=pack)
+            env.pop("CHARMI_STDLIB", None)
+            args = [exe, "build", src, "-o", os.path.join(work, "hello")]
+            p = subprocess.run(args, env=env, cwd=work, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            std = [n for n in os.listdir(cache) if n.startswith("std-") and not n.endswith(".lock")]
+            self.assertEqual(len(std), 1, std)
+            complete = os.path.join(cache, std[0], "COMPLETE")
+            self.assertTrue(os.path.isfile(os.path.join(cache, std[0], "env.charmi")))
+            stamp = os.stat(complete).st_mtime_ns
+            p = subprocess.run(args, env=env, cwd=work, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(os.stat(complete).st_mtime_ns, stamp)  # a second run does not extract again
+            self.assertFalse([n for n in os.listdir(cache) if ".stage-" in n])
+
+
 def _real_pack(out: str) -> bool:
     """A pack of this host's aarch64-linux entries (`make vendored-all`); false when they are not built."""
     try:
