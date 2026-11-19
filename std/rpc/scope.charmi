@@ -1,0 +1,221 @@
+// std.rpc.scope: deadlines and cancellation for calls (D-3397 slice R2).
+//
+//     var root = rpc.Scope.timeout(env.clock(), Duration.from_secs(2))   // a deadline 2 s from now
+//     var step = root.child(Some(Duration.from_millis(300)))             // never later than `root`'s
+//     kv.set_scope(&step)
+//     let v = kv.get("k1")?                                              // Err(DeadlineExceeded) / Err(Cancelled)
+//     step.cancel()                                                      // any thread; the handler sees it
+//
+// A scope is a deadline (read on a `Clock`, so a test drives it with `time.manual_clock()`), a cancel flag, and
+// the parent it narrows: a child is done when it is cancelled or past its deadline or when its parent is.  A
+// handler gets one per call from `auth.ctx()`: its deadline is what the caller had left, its cancel flag is the
+// caller's (in-process) and a call it makes with `set_scope(auth.ctx())` carries both on.
+
+import std.sys
+import std.testing
+import std.time
+import std.time.Clock
+import std.time.Duration
+
+/// Why a scope is done.
+pub const ScopeError = enum { DeadlineExceeded, Cancelled }
+
+/// No deadline of its own.
+const NO_DEADLINE: u64 = 18446744073709551615
+
+pub const Scope = @sync(true) struct {
+    // None: the scope never expires by itself (it can still be cancelled).
+    clock: ?&Clock,
+    parent: ?CallCtx,
+    // Absolute on `clock`, in nanoseconds; NO_DEADLINE for none.
+    deadline_ns: u64,
+    // 1 once cancelled; read and written atomically (like `Clock`'s manual reading), so any thread may cancel.
+    cancelled: u64,
+
+    /// A scope without a deadline (cancel only).
+    pub fn new(clock: ?&Clock) Scope { Scope.make(clock, None, NO_DEADLINE) }
+
+    /// A scope whose deadline is `d` from now on `clock`.
+    pub fn timeout(clock: &Clock, d: Duration) Scope {
+        Scope.make(Some(clock), None, absolute(clock, saturate(d.as_nanos())))
+    }
+
+    /// A scope inside this one: done when this is, and by `timeout` from now if that comes first.
+    pub fn child(self: &Self, timeout: ?Duration) Scope {
+        match (self.clock, timeout) {
+            (Some(c), Some(d)) => Scope.make(Some(c), Some(self.ctx()), absolute(c, saturate(d.as_nanos()))),
+            _ => Scope.make(self.clock, Some(self.ctx()), NO_DEADLINE),
+        }
+    }
+
+    /// A handle for passing the scope on: `client.set_scope(scope.ctx())`.  Valid while the scope is.
+    pub fn ctx(self: &Self) CallCtx {
+        // SAFETY: the address is only turned back into a reference by `CallCtx.get`, whose contract is that the
+        // scope is still alive.
+        unsafe { CallCtx { addr: @bit_cast(usize, self as *Scope) } }
+    }
+
+    /// The scope of a request that arrived with `remaining_ns` left (0: none), inside `parent`.
+    pub(package) fn from_remaining(clock: ?&Clock, remaining_ns: u64, parent: ?CallCtx) Scope {
+        match clock {
+            Some(c) => {
+                if remaining_ns == 0 { return Scope.make(clock, parent, NO_DEADLINE) }
+                Scope.make(clock, parent, absolute(c, remaining_ns))
+            },
+            None => Scope.make(None, parent, NO_DEADLINE),
+        }
+    }
+
+    fn make(clock: ?&Clock, parent: ?CallCtx, deadline_ns: u64) Scope {
+        Scope { clock: clock, parent: parent, deadline_ns: deadline_ns, cancelled: 0 }
+    }
+
+    /// Cancels this scope and every scope inside it.  Callable from any thread.
+    pub fn cancel(self: &Self) void {
+        // SAFETY: `cancelled` is this scope's own `u64`, which every thread reaches only through atomic operations.
+        unsafe { sys.atomic_store(u64, @bit_cast(*mut u64, &self.cancelled as *u64), 1, 2) }
+    }
+
+    fn flagged(self: &Self) bool {
+        // SAFETY: as in `cancel`.
+        unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.cancelled as *u64), 1) == 1 }
+    }
+
+    /// True once this scope or an enclosing one was cancelled.
+    pub fn is_cancelled(self: &Self) bool {
+        var at: ?&Scope = Some(self)
+        while at is Some(s) {
+            if s.flagged() { return true }
+            at = match s.parent {
+                Some(p) => Some(p.get()),
+                None => None,
+            }
+        }
+        false
+    }
+
+    /// The time left before the deadline: None for no deadline, zero once it passed.  The earliest of this scope's
+    /// and its parents'.
+    pub fn remaining(self: &Self) ?Duration {
+        let ns = self.remaining_ns() ?? return None
+        Some(Duration.from_nanos(ns))
+    }
+
+    /// `remaining` in nanoseconds.
+    pub(package) fn remaining_ns(self: &Self) ?u64 {
+        var left: ?u64 = None
+        var at: ?&Scope = Some(self)
+        while at is Some(s) {
+            if s.deadline_ns != NO_DEADLINE {
+                if s.clock is Some(c) {
+                    let now = c.now().nanos()
+                    let mine = if s.deadline_ns > now { s.deadline_ns - now } else { 0 }
+                    left = Some(match left { Some(l) => l.min(mine), None => mine })
+                }
+            }
+            at = match s.parent {
+                Some(p) => Some(p.get()),
+                None => None,
+            }
+        }
+        left
+    }
+
+    /// True once the deadline of this scope or an enclosing one has passed.
+    pub fn is_expired(self: &Self) bool { self.remaining_ns() == Some(0) }
+
+    /// Cancelled or expired.
+    pub fn is_done(self: &Self) bool { self.is_cancelled() or self.is_expired() }
+
+    /// Waits `d` on the scope's clock, or until its deadline if that comes first, then `check`s: a handler that
+    /// has nothing to wait on sleeps with this, so the deadline ends the wait.  A cancel is noticed when the wait
+    /// ends (a real clock's sleep is not woken early).  With no clock there is nothing to wait on.
+    pub fn sleep(self: &Self, d: Duration) ScopeError!void {
+        self.check()?
+        if self.clock is Some(c) {
+            var nap = d
+            if self.remaining() is Some(left) {
+                if left.lt(&d) { nap = left }
+            }
+            c.sleep(nap)
+        }
+        self.check()
+    }
+
+    /// `Err` naming why the scope is done (cancel wins), else Ok.
+    pub fn check(self: &Self) ScopeError!void {
+        if self.is_cancelled() { return Err(ScopeError.Cancelled) }
+        if self.is_expired() { return Err(ScopeError.DeadlineExceeded) }
+        Ok()
+    }
+}
+
+fn saturate(ns: u128) u64 { u64.try_from(ns) ?? NO_DEADLINE - 1 }
+
+// `ns` from now on `clock`, saturating below NO_DEADLINE; at least 1 so that "0 left" stays "expired".
+fn absolute(clock: &Clock, ns: u64) u64 {
+    let now = clock.now().nanos()
+    (now.checked_add(ns) ?? NO_DEADLINE).min(NO_DEADLINE - 1)
+}
+
+/// A scope as a handler or a client holds it: a handle, copied freely, that reads and cancels the scope it came from
+/// (`Scope.ctx()`, `auth.ctx()`).  A handler's is valid for the duration of its call: do not keep it beyond.
+pub const CallCtx = struct {
+    // The scope's address: a handle holds no borrow, so a client or a handler's impl may keep one.
+    addr: usize,
+
+    // SAFETY: a `CallCtx` is made from a live scope (`Scope.ctx`) and, by contract, used while that scope lives.
+    pub(package) fn get(self: Self) &Scope { unsafe { &*@bit_cast(*Scope, self.addr) } }
+
+    /// The time left before the deadline: None for no deadline, zero once it passed.
+    pub fn remaining(self: &Self) ?Duration { self.get().remaining() }
+
+    pub fn is_cancelled(self: &Self) bool { self.get().is_cancelled() }
+
+    pub fn is_expired(self: &Self) bool { self.get().is_expired() }
+
+    /// Cancelled or expired: a long handler checks this between steps and stops early.
+    pub fn is_done(self: &Self) bool { self.get().is_done() }
+
+    pub fn check(self: &Self) ScopeError!void { self.get().check() }
+
+    /// Waits `d` or until the deadline, then `check`s (see `Scope.sleep`).
+    pub fn sleep(self: &Self, d: Duration) ScopeError!void { self.get().sleep(d) }
+
+    /// Cancels the scope (and everything inside it).
+    pub fn cancel(self: &Self) void { self.get().cancel() }
+}
+
+
+test "a scope expires on its clock; a child never outlives its parent" {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let parent = Scope.timeout(&clock, Duration.from_millis(100))
+    let child = parent.child(Some(Duration.from_millis(500)))
+    testing.expect_eq(100, (child.remaining() ?? Duration.ZERO).as_millis())?
+    clock.advance(Duration.from_millis(60))
+    testing.expect_eq(40, (child.remaining() ?? Duration.ZERO).as_millis())?
+    testing.expect(child.check() is Ok(_))?
+    clock.advance(Duration.from_millis(40))
+    testing.expect(child.check() is Err(ScopeError.DeadlineExceeded))?
+    testing.expect(parent.is_expired() and child.is_done())?
+}
+
+test "cancel reaches the children, not the parent; a scope without a deadline has no remaining time" {
+    let parent = Scope.new(None)
+    let child = parent.child(None)
+    testing.expect(child.remaining().is_none() and not child.is_done())?
+    child.cancel()
+    testing.expect(child.check() is Err(ScopeError.Cancelled) and not parent.is_cancelled())?
+    parent.cancel()
+    testing.expect(parent.is_cancelled())?
+}
+
+test "sleep waits for the deadline at most, and a done scope does not sleep" {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let scope = Scope.timeout(&clock, Duration.from_millis(50))
+    testing.expect(scope.sleep(Duration.from_millis(20)) is Ok(_))?
+    testing.expect(scope.sleep(Duration.from_millis(100)) is Err(ScopeError.DeadlineExceeded))?
+    testing.expect((scope.remaining() ?? Duration.MAX).is_zero())?
+}

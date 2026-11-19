@@ -1,0 +1,289 @@
+// std.rpc (D-3397, R2): deadlines.  A call carries what its scope has left; the handler sees it in `auth.ctx()`, the
+// client gets `DeadlineExceeded` when the handler overruns it and `Cancelled` when its scope is cancelled, and a
+// scope that is already done never reaches the handler.  In-process and over a unix socket, on a manual clock
+// (`time.manual_clock()`: `ctx.sleep` advances it), so nothing waits and no duration is measured.  A call a
+// handler makes with `set_scope(auth.ctx())` carries the same deadline and cancel on.
+// expect-output:
+// local default: left 30000 ms
+// local scope: left 500 ms
+// local after 200 ms: left 300 ms
+// local slow 100: saw 300 ms left
+// local slow 400: DeadlineExceeded
+// local expired scope: DeadlineExceeded
+// local child: left 100 ms
+// local parent cancelled: Cancelled
+// local handler calls: 6
+// unix default: left 5000 ms
+// unix slow 10000 in 2000: DeadlineExceeded
+// unix cancelled before send: Cancelled
+// unix new scope: left 2000 ms
+// relay: downstream saw 120 ms left
+// relay cancelled call: Cancelled
+// relay: downstream call saw Cancelled: true
+import std.env.Env
+import std.rpc
+import std.thread
+import std.time
+import std.time.Clock
+import std.time.Duration
+
+pub const Work = rpc.Service(
+    struct {
+        @rpc.public pub left: fn() u64,
+        @rpc.public pub slow: fn(ms: u64) u64,
+        @rpc.public pub count: fn() u64,
+    },
+)
+
+const NO_DEADLINE_MS: u64 = 999999999
+
+const Worker = struct {
+    calls: u64,
+
+    pub fn left(self: &mut Worker, auth: rpc.Auth(rpc.PeerRole, None)) u64 {
+        self.calls +%= 1
+        left_ms(auth.ctx())
+    }
+
+    // Reports what the caller had left, then works for `ms` on the scope's clock (cut short by its deadline).
+    pub fn slow(self: &mut Worker, auth: rpc.Auth(rpc.PeerRole, None), ms: u64) u64 {
+        self.calls +%= 1
+        let seen = left_ms(auth.ctx())
+        let _ = auth.ctx().sleep(millis(ms))
+        seen
+    }
+
+    pub fn count(self: &Worker) u64 { self.calls }
+}
+
+fn left_ms(ctx: rpc.CallCtx) u64 {
+    match ctx.remaining() {
+        Some(d) => d.as_millis(),
+        None => NO_DEADLINE_MS,
+    }
+}
+
+const WorkError = rpc.CallError(rpc.PeerRole, rpc.NoError)
+
+fn say(env: &Env, what: []u8, r: WorkError!u64) void {
+    match r {
+        Ok(v) => env.println("{}: {}", what, v),
+        Err(WorkError.DeadlineExceeded) => env.println("{}: DeadlineExceeded", what),
+        Err(WorkError.Cancelled) => env.println("{}: Cancelled", what),
+        Err(_) => env.println("{}: other failure", what),
+    }
+}
+
+fn millis(n: u64) Duration { Duration.from_millis(n) }
+
+fn local(env: &Env, clock: &Clock) !void {
+    var worker = Worker { calls: 0 }
+    var server = rpc.serve(env, Work.bind(&mut worker), rpc.ServerOptions { clock: Some(clock) })?
+    var kv = rpc.connect(env, &mut server, rpc.ClientOptions(rpc.PeerRole) { clock: Some(clock) })?
+    defer kv.deinit()
+    env.println("local default: left {} ms", kv.left()?)
+    var scope = rpc.Scope.timeout(clock, millis(500))
+    kv.set_scope(scope.ctx())
+    env.println("local scope: left {} ms", kv.left()?)
+    clock.advance(millis(200))
+    env.println("local after 200 ms: left {} ms", kv.left()?)
+    env.println("local slow 100: saw {} ms left", kv.slow(100)?)
+    say(env, "local slow 400", kv.slow(400))
+    clock.advance(millis(1))
+    say(env, "local expired scope", kv.left())
+    var outer = rpc.Scope.timeout(clock, millis(1000))
+    var child = outer.child(Some(millis(100)))
+    kv.set_scope(child.ctx())
+    env.println("local child: left {} ms", kv.left()?)
+    outer.cancel()
+    say(env, "local parent cancelled", kv.left())
+    kv.clear_scope()
+    env.println("local handler calls: {}", kv.count()?)
+    Ok()
+}
+
+const STACK: usize = 1024 * 1024
+
+fn plaintext(address: []u8, clock: &Clock) rpc.ServerOptions {
+    rpc.ServerOptions { listen: address, security: Some(rpc.insecure_plaintext()), clock: Some(clock) }
+}
+
+fn client_options(clock: &Clock) rpc.ClientOptions(rpc.PeerRole) {
+    rpc.ClientOptions(rpc.PeerRole) {
+        security: Some(rpc.insecure_plaintext()),
+        clock: Some(clock),
+        timeout: Some(Duration.from_secs(5)),
+    }
+}
+
+fn client_side(env: &Env, clock: &Clock, address: []u8) !void {
+    var kv = rpc.dial(env, Work, address, client_options(clock))?
+    defer kv.deinit()
+    env.println("unix default: left {} ms", kv.left()?)
+    var slow = rpc.Scope.timeout(clock, millis(2000))
+    kv.set_scope(slow.ctx())
+    say(env, "unix slow 10000 in 2000", kv.slow(10000))
+    var gone = rpc.Scope.new(Some(clock))
+    gone.cancel()
+    kv.set_scope(gone.ctx())
+    say(env, "unix cancelled before send", kv.left())
+    var fresh = rpc.Scope.timeout(clock, millis(2000))
+    kv.set_scope(fresh.ctx())
+    env.println("unix new scope: left {} ms", kv.left()?)
+    kv.clear_scope()
+    Ok()
+}
+
+pub const Relay = rpc.Service(
+    struct {
+        @rpc.public pub through: fn() u64,
+        @rpc.public pub cancel_then_call: fn() u64,
+        @rpc.public pub saw_cancel: fn() u64,
+    },
+)
+
+// Calls a downstream worker over a connection it owns, inside its own call's scope.
+const Forwarder = struct {
+    down: rpc.NetClient(Work),
+    // 1 once a downstream call failed `Cancelled` because the relay's own call was cancelled.
+    cancelled_downstream: u64,
+
+    pub fn through(self: &mut Forwarder, auth: rpc.Auth(rpc.PeerRole, None)) u64 {
+        self.down.set_scope(auth.ctx())
+        let seen = match self.down.left() {
+            Ok(v) => v,
+            Err(_) => 0,
+        }
+        self.down.clear_scope()
+        seen
+    }
+
+    // Cancels its own call, then calls downstream: the cancel travels on, so the downstream call fails Cancelled.
+    pub fn cancel_then_call(self: &mut Forwarder, auth: rpc.Auth(rpc.PeerRole, None)) u64 {
+        auth.ctx().cancel()
+        self.down.set_scope(auth.ctx())
+        if self.down.left() is Err(WorkError.Cancelled) { self.cancelled_downstream = 1 }
+        self.down.clear_scope()
+        0
+    }
+
+    pub fn saw_cancel(self: &Forwarder) u64 { self.cancelled_downstream }
+}
+
+fn relay_calls(env: &Env, up: &mut rpc.NetClient(Relay)) !void {
+    env.println("relay: downstream saw {} ms left", up.through()?)
+    // The relay's call was cancelled (by its own handler): the client sees it, and so did the downstream call.
+    say(env, "relay cancelled call", up.cancel_then_call())
+    up.clear_scope()
+    env.println("relay: downstream call saw Cancelled: {}", up.saw_cancel()? == 1)
+    Ok()
+}
+
+const DIRECT_SOCKET: []u8 = "unix:/tmp/charmi-rpc-deadline.sock"
+
+// Serves one connection to a worker on a scoped thread and runs the direct client on this one.  The listener exists
+// before the client dials, so nothing waits on timing.
+fn direct(env: &Env, clock: &Clock) !void {
+    var worker = Worker { calls: 0 }
+    var lis = rpc.listen(env, plaintext(DIRECT_SOCKET, clock))?
+    defer lis.close()
+    var server = rpc.serve(env, Work.bind(&mut worker), plaintext(DIRECT_SOCKET, clock))?
+    var tasks = thread.Scope.init(env.allocator())
+    var failed = false
+    match tasks.spawn(STACK, fn |&mut server, &mut lis| () bool {
+        server.accept_one(&mut lis) is Ok(_)
+    }) {
+        Ok(h) => {
+            failed = client_side(env, clock, DIRECT_SOCKET) is Err(_)
+            if not h.join() { env.println("unix: server connection failed") }
+        },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+        },
+    }
+    tasks.close()
+    if failed { env.println("unix: client failed") }
+    Ok()
+}
+
+const WORKER_SOCKET: []u8 = "unix:/tmp/charmi-rpc-deadline-worker.sock"
+const RELAY_SOCKET: []u8 = "unix:/tmp/charmi-rpc-deadline-relay.sock"
+
+fn close_forwarder(forwarder: Forwarder) void {
+    let Forwarder { down, cancelled_downstream: _ } = forwarder
+    down.deinit()
+}
+
+// The client of the relay: calls it under a 120 ms scope.
+fn relay_client(env: &Env, clock: &Clock) !void {
+    var up = rpc.dial(env, Relay, RELAY_SOCKET, client_options(clock))?
+    var scope = rpc.Scope.timeout(clock, millis(120))
+    up.set_scope(scope.ctx())
+    let done = relay_calls(env, &mut up)
+    up.deinit()
+    done
+}
+
+// A relay server over a socket, whose handlers call a worker server over another one, both on scoped threads.
+fn relay(env: &Env, clock: &Clock) !void {
+    var worker = Worker { calls: 0 }
+    var worker_lis = rpc.listen(env, plaintext(WORKER_SOCKET, clock))?
+    defer worker_lis.close()
+    var worker_server = rpc.serve(env, Work.bind(&mut worker), plaintext(WORKER_SOCKET, clock))?
+    var relay_lis = rpc.listen(env, plaintext(RELAY_SOCKET, clock))?
+    defer relay_lis.close()
+    let down = rpc.dial(env, Work, WORKER_SOCKET, client_options(clock))?
+    var forwarder = Forwarder { down: down, cancelled_downstream: 0 }
+    var relay_server = match rpc.serve(env, Relay.bind(&mut forwarder), plaintext(RELAY_SOCKET, clock)) {
+        Ok(server) => server,
+        Err(e) => {
+            close_forwarder(forwarder)
+            return Err(e)
+        },
+    }
+    var tasks = thread.Scope.init(env.allocator())
+    var failed = false
+    match tasks.spawn(STACK, fn |&mut worker_server, &mut worker_lis| () bool {
+        worker_server.accept_one(&mut worker_lis) is Ok(_)
+    }) {
+        Ok(worker_done) => {
+            // The relay serves on this thread (its connection to the worker is not `Send`); its client is the task.
+            match tasks.spawn(STACK, fn |env, clock| () bool { relay_client(env, clock) is Ok(_) }) {
+                Ok(client_done) => {
+                    failed = relay_server.accept_one(&mut relay_lis) is Err(_)
+                    if not client_done.join() { env.println("relay: client failed") }
+                },
+                Err((_, f)) => {
+                    var g = f
+                    let _ = g()
+                },
+            }
+            // The relay is done with its downstream connection: closing it ends the worker's.
+            close_forwarder(forwarder)
+            if not worker_done.join() { env.println("relay: worker connection failed") }
+        },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+            close_forwarder(forwarder)
+        },
+    }
+    tasks.close()
+    if failed { env.println("relay: relay connection failed") }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let clock = time.manual_clock()
+    let done = run(&env, &clock)
+    time.retire_manual_clock(clock)
+    done
+}
+
+fn run(env: &Env, clock: &Clock) !void {
+    local(env, clock)?
+    direct(env, clock)?
+    relay(env, clock)
+}

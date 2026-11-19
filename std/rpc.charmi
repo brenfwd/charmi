@@ -22,8 +22,8 @@
 // What R1 ships: the envelope (`Call`, `Reply`, `Fault`, `Cancel`: ordinary std.wire structs), the in-process
 // transport (every call is encoded to bytes and decoded, exactly as a network would), the interceptor (identity,
 // then policy, then decode, then the handler), `rpc.Auth` (the proof a handler holds that its role was checked),
-// `Unauthenticated` / `PermissionDenied`, and `rpc.Health`.  Network transports, security and deadlines are later
-// slices of D-3397 (P1, A1, R2); `serve` takes only the `Local` listener until then.
+// `Unauthenticated` / `PermissionDenied`, and `rpc.Health`.  Network transports (P1), security (A1) and deadlines and cancellation (R2, std/rpc/scope.charmi) came with later
+// slices of D-3397.
 
 import std.build as build_info
 import std.collections.List
@@ -53,6 +53,9 @@ import std.pipe
 import std.rpc.dev_ca
 import std.rpc.dev_ca.DevCa
 import std.rpc.dev_ca.DevCaError
+import std.rpc.scope
+import std.rpc.scope.ScopeError
+import std.time
 import std.testing
 import std.wire
 
@@ -84,11 +87,14 @@ pub const requires = struct { pub role: EnumLiteral }
 
 // -- the envelope --------------------------------------------------------------
 
-/// A request: `id` pairs it with its reply, `method` is the index of the method in the service, `body` the
-/// encoded parameters.
+/// A request: `id` pairs it with its reply, `method` is the index of the method in the service, `deadline_ns` the
+/// caller's remaining time, `body` the encoded parameters.
 pub const Call = struct {
     pub id: u64,
     pub method: u16,
+    /// What the caller's deadline has left when the call is sent, in nanoseconds (0: no deadline).  Relative, so
+    /// the two machines' clocks never need to agree.
+    pub deadline_ns: u64,
     @wire.field(.Rest) pub body: []u8,
 }
 
@@ -102,7 +108,7 @@ pub const Reply = struct {
     @wire.field(.Rest) pub body: []u8,
 }
 
-pub const FaultCode = enum { Unauthenticated, PermissionDenied, NoSuchMethod, Malformed }
+pub const FaultCode = enum { Unauthenticated, PermissionDenied, NoSuchMethod, Malformed, DeadlineExceeded, Cancelled }
 
 /// What the server answers when the call never reached the handler.  `role` is the index of the missing role
 /// (`PermissionDenied` only).
@@ -111,7 +117,9 @@ pub const Fault = struct {
     pub role: u16,
 }
 
-/// Asks the server to cancel call `id` (honoured from slice R2: R1 answers every call before it reads the next).
+/// Asks the server to cancel call `id`.  Reserved: a cancelled `Scope` reaches an in-process handler directly (its
+/// scope is a child of the caller's); over a connection it needs the multiplexed reader of the stream slices, since
+/// a server reads the next frame only after it has answered the current call.
 pub const Cancel = struct {
     pub id: u64,
 }
@@ -159,6 +167,10 @@ pub fn CallError(comptime Role: type, comptime E: type) type {
             Unauthenticated,
             PermissionDenied(Role),
             NoSuchMethod,
+            /// The call's deadline passed (before it was sent, or while the handler ran).
+            DeadlineExceeded,
+            /// The call's scope was cancelled.
+            Cancelled,
         }
     }
     return enum {
@@ -169,6 +181,10 @@ pub fn CallError(comptime Role: type, comptime E: type) type {
         /// A verified peer without the role the method requires (the payload).
         PermissionDenied(Role),
         NoSuchMethod,
+        /// The call's deadline passed (before it was sent, or while the handler ran).
+        DeadlineExceeded,
+        /// The call's scope was cancelled.
+        Cancelled,
     }
 }
 
@@ -179,6 +195,10 @@ pub const NoError = enum { Never }
 
 /// The roles of a service that declares none: an authenticated peer holds `Peer`.
 pub const PeerRole = enum { Peer }
+
+/// A deadline and cancel flag for calls: `rpc.Scope.timeout(env.clock(), Duration.from_secs(2))`.
+pub const Scope = scope.Scope
+pub const CallCtx = scope.CallCtx
 
 /// Who a test connection claims to be (`ClientOptions.identity`).
 pub fn TestIdentity(comptime Role: type) type {
@@ -226,8 +246,12 @@ pub fn Peer(comptime Role: type) type {
 pub fn Auth(comptime Role: type, comptime level: ?Role) type {
     return struct {
         peer: Peer(Role),
+        scope: CallCtx,
 
         pub fn peer(self: &Self) &Peer(Role) { &self.peer }
+        /// This call's scope: `remaining`/`is_cancelled`/`is_done`/`check`.  Pass it to a downstream
+        /// client (`set_scope(auth.ctx())`) and the call carries the same deadline and cancel on.
+        pub fn ctx(self: &Self) CallCtx { self.scope }
         pub fn role(self: &Self) ?Role { level }
     }
 }
@@ -755,6 +779,9 @@ pub const ServerOptions = struct {
     /// The longest frame the server accepts or sends.
     pub max_frame: usize = MAX_FRAME,
     pub limits: Limits = Limits {},
+    /// The clock deadlines are read on (`serve` defaults to `env.clock()`; a test passes `time.manual_clock()`).
+    /// None: the server enforces no deadlines.
+    pub clock: ?&time.Clock = None,
 }
 
 pub fn ClientOptions(comptime Role: type) type {
@@ -766,6 +793,11 @@ pub fn ClientOptions(comptime Role: type) type {
         pub max_frame: usize = MAX_FRAME,
         /// How a dialed connection is protected (a network address needs one, as for the server).
         pub security: ?Security = None,
+        /// The clock deadlines are read on (`connect`/`dial` default to `env.clock()`; a test passes
+        /// `time.manual_clock()`).  None: no deadlines.
+        pub clock: ?&time.Clock = None,
+        /// A call's deadline when no scope is set (`set_scope`): 30 s.  None: no deadline.
+        pub timeout: ?time.Duration = Some(time.Duration.from_secs(30)),
     }
 }
 
@@ -1276,8 +1308,10 @@ pub fn dial(
     env: &Env,
     comptime Svc: type,
     address: []u8,
-    opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
+    options: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
 ) Error!NetClient(Svc) {
+    var opts = options
+    if opts.clock is None { opts.clock = Some(env.clock()) }
     let endpoint = Endpoint.parse(address)?
     check_security(&endpoint, &opts.security)?
     let config = match effective_security(&opts.security).mtls {
@@ -1292,6 +1326,7 @@ pub fn dial(
         host_of(&endpoint, address),
         config,
         opts.max_frame,
+        defaults_of(Svc.Roles, &opts),
     )
 }
 
@@ -1307,7 +1342,7 @@ pub fn dial_with(
     let endpoint = Endpoint.parse(address)?
     check_security(&endpoint, &opts.security)?
     if effective_security(&opts.security).mtls is Some(_) { return Err(Error.BadOptions) }
-    connect_secured(capability, alloc, Svc, &endpoint, "", None, opts.max_frame)
+    connect_secured(capability, alloc, Svc, &endpoint, "", None, opts.max_frame, defaults_of(Svc.Roles, &opts))
 }
 
 fn connect_secured(
@@ -1318,6 +1353,7 @@ fn connect_secured(
     host: []u8,
     config: ?ClientConfig,
     max_frame: usize,
+    defaults: CallDefaults,
 ) Error!NetClient(Svc) {
     let connected = match *endpoint {
         Endpoint.Tcp(addr) => net.TcpStream.connect(capability, addr).map(Stream.Tcp),
@@ -1348,7 +1384,9 @@ fn connect_secured(
         alloc: alloc,
         max_frame: max_frame,
         next_id: 1,
-        reply: wire.Out.init(alloc)
+        reply: wire.Out.init(alloc),
+        defaults: defaults,
+        scope: None,
     })
 }
 
@@ -1382,7 +1420,9 @@ pub fn serve(
     bound: B,
     opts: ServerOptions = ServerOptions {},
 ) Error!Server(B) {
-    serve_in(env.allocator(), B, bound, opts)
+    var o = opts
+    if o.clock is None { o.clock = Some(env.clock()) }
+    serve_in(env.allocator(), B, bound, o)
 }
 
 /// `serve` with an explicit allocator (for code that has no `Env`, tests).
@@ -1397,7 +1437,7 @@ pub fn serve_in(
     if opts.limits.pre_auth.frame == 0 { return Err(Error.BadOptions) }
     let endpoint = Endpoint.parse(opts.listen)?
     check_security(&endpoint, &opts.security)?
-    Ok(Server(B) { bound: bound, alloc: alloc, max_frame: opts.max_frame, next_id: 1 })
+    Ok(Server(B) { bound: bound, alloc: alloc, max_frame: opts.max_frame, next_id: 1, clock: opts.clock })
 }
 
 pub fn Server(comptime B: type) type {
@@ -1407,6 +1447,8 @@ pub fn Server(comptime B: type) type {
         alloc: mem.Allocator,
         max_frame: usize,
         next_id: u64,
+        // Deadlines are read on it; None: none are enforced.
+        clock: ?&time.Clock,
 
         /// Handles one request frame from `peer`: appends the reply frame to `out`.  Everything a caller can get
         /// wrong (an unknown method, a refused role, malformed bytes) is a `Fault` reply; only a frame that is
@@ -1417,12 +1459,34 @@ pub fn Server(comptime B: type) type {
             frame: []u8,
             out: &mut wire.Out,
         ) Error!void {
+            self.handle_in(peer, None, frame, out)
+        }
+
+        /// `handle` for a caller in this process: the call's scope is a child of `caller`, so cancelling it
+        /// reaches the handler.
+        pub fn handle_in(
+            self: &mut Self,
+            peer: &Peer(B.Def.Roles),
+            caller: ?CallCtx,
+            frame: []u8,
+            out: &mut wire.Out,
+        ) Error!void {
             if frame.len > self.max_frame { return Err(Error.TooLarge) }
             let call = wire.decode(PROTO, Call, frame)?
             var body = wire.Out.init(self.alloc)
             defer body.deinit()
-            let status = dispatch(B, self.bound.impl, peer, &call, &mut body)?
-            let reply = Reply { id: call.id, status: status, body: body.as_slice() }
+            let call_scope = Scope.from_remaining(self.clock, call.deadline_ns, caller)
+            let status = run_scoped(B, self.bound.impl, peer, call_scope.ctx(), &call, &mut body)?
+            // A call that finished past its deadline (or was cancelled meanwhile) answers with that fault, not its result.
+            var late = wire.Out.init(self.alloc)
+            defer late.deinit()
+            let reply = match call_scope.check() {
+                Ok(_) => Reply { id: call.id, status: status, body: body.as_slice() },
+                Err(e) => {
+                    put_fault(fault_of(e), 0, &mut late)?
+                    Reply { id: call.id, status: Status.Fault, body: late.as_slice() }
+                },
+            }
             wire.encode(PROTO, Reply, &reply, out)?
             if out.len() > self.max_frame { return Err(Error.TooLarge) }
             Ok()
@@ -1484,6 +1548,28 @@ pub fn Server(comptime B: type) type {
     }
 }
 
+/// `dispatch` inside the call's scope: a call that is already done never reaches its handler.
+fn run_scoped(
+    comptime B: type,
+    impl: &mut B.Impl,
+    peer: &Peer(B.Def.Roles),
+    call_scope: CallCtx,
+    call: &Call,
+    body: &mut wire.Out,
+) Error!Status {
+    match call_scope.check() {
+        Err(e) => put_fault(fault_of(e), 0, body),
+        Ok(_) => dispatch(B, impl, peer, call_scope, call, body),
+    }
+}
+
+fn fault_of(e: ScopeError) FaultCode {
+    match e {
+        ScopeError.DeadlineExceeded => FaultCode.DeadlineExceeded,
+        ScopeError.Cancelled => FaultCode.Cancelled,
+    }
+}
+
 fn put_fault(code: FaultCode, role: u16, body: &mut wire.Out) Error!Status {
     let f = Fault { code: code, role: role }
     wire.encode(PROTO, Fault, &f, body)?
@@ -1505,6 +1591,7 @@ fn dispatch(
     comptime B: type,
     impl: &mut B.Impl,
     peer: &Peer(B.Def.Roles),
+    call_scope: CallCtx,
     call: &Call,
     body: &mut wire.Out,
 ) Error!Status {
@@ -1512,7 +1599,7 @@ fn dispatch(
     var idx: u16 = 0
     comptime for f in S.fields {
         if call.method == idx {
-            return invoke(B, comptime index_of(S, f.name), impl, peer, call, body)
+            return invoke(B, comptime index_of(S, f.name), impl, peer, call_scope, call, body)
         }
         idx += 1
     }
@@ -1524,6 +1611,7 @@ fn invoke(
     comptime idx: usize,
     impl: &mut B.Impl,
     peer: &Peer(B.Def.Roles),
+    call_scope: CallCtx,
     call: &Call,
     body: &mut wire.Out,
 ) Error!Status {
@@ -1545,7 +1633,7 @@ fn invoke(
         Err(_) => return put_fault(FaultCode.Malformed, 0, body),
     }
     // 4. the handler, with its proof.
-    let auth = Auth(Role, level) { peer: *peer }
+    let auth = Auth(Role, level) { peer: *peer, scope: call_scope }
     let result = call_handler(B, idx, impl, auth, args)
     write_result(f.ty.result, result, body)
 }
@@ -1593,7 +1681,9 @@ pub fn connect(
     server: &mut SV,
     opts: ClientOptions(SV.Binding.Def.Roles) = ClientOptions(SV.Binding.Def.Roles) {},
 ) Error!Client(SV.Binding) {
-    connect_in(env.allocator(), SV, server, opts)
+    var o = opts
+    if o.clock is None { o.clock = Some(env.clock()) }
+    connect_in(env.allocator(), SV, server, o)
 }
 
 pub fn connect_in(
@@ -1616,8 +1706,44 @@ pub fn connect_in(
         peer: peer,
         max_frame: opts.max_frame,
         next_id: 1,
-        reply: wire.Out.init(alloc)
+        reply: wire.Out.init(alloc),
+        defaults: defaults_of(Role, &opts),
+        scope: None,
     })
+}
+
+/// What a client does about deadlines when no scope says otherwise.
+const CallDefaults = struct {
+    clock: ?&time.Clock,
+    timeout: ?time.Duration,
+}
+
+fn defaults_of(comptime Role: type, opts: &ClientOptions(Role)) CallDefaults {
+    CallDefaults { clock: opts.clock, timeout: opts.timeout }
+}
+
+/// The `deadline_ns` a call carries: what its scope has left, else the client's default timeout (0: none).  A
+/// scope that is already done fails the call before anything is sent.
+fn call_deadline(defaults: &CallDefaults, caller: ?CallCtx) ScopeError!u64 {
+    var left: ?u64 = None
+    if caller is Some(s) {
+        s.check()?
+        left = s.get().remaining_ns()
+    }
+    if left is None and defaults.clock is Some(_) {
+        if defaults.timeout is Some(d) { left = Some(u64.try_from(d.as_nanos()) ?? u64.MAX) }
+    }
+    match left {
+        Some(ns) => Ok(ns.max(1)),
+        None => Ok(0),
+    }
+}
+
+fn scope_failure(comptime CE: type, e: ScopeError) CE {
+    match e {
+        ScopeError.DeadlineExceeded => CE.DeadlineExceeded,
+        ScopeError.Cancelled => CE.Cancelled,
+    }
 }
 
 /// The type `kv.name(..)` returns.
@@ -1635,6 +1761,15 @@ pub fn Client(comptime B: type) type {
         next_id: u64,
         // The latest reply frame: what a call returns (a byte string, say) is a view of it until the next call.
         reply: wire.Out,
+        defaults: CallDefaults,
+        scope: ?CallCtx,
+
+        /// Calls from now on run inside `s`: they carry its remaining time and fail `Cancelled` /
+        /// `DeadlineExceeded` once it is done.  `s` must outlive them.
+        pub fn set_scope(self: &mut Self, s: CallCtx) void { self.scope = Some(s) }
+
+        /// Back to the default timeout.
+        pub fn clear_scope(self: &mut Self) void { self.scope = None }
 
         /// One method per service method: `kv.put("k1", "v")?` encodes the request, hands it to the server and
         /// decodes the reply as over a network.  Byte strings in the result are views of the reply frame, valid
@@ -1644,6 +1779,11 @@ pub fn Client(comptime B: type) type {
             args: ..ParamsOf(B, index_of(B.Def.Spec, name)),
         ) Outcome(B, name) {
             const idx = index_of(B.Def.Spec, name)
+            const CE = CallError(B.Def.Roles, Failure(ResultOf(B, idx)))
+            let deadline_ns = match call_deadline(&self.defaults, self.scope) {
+                Ok(d) => d,
+                Err(e) => return Err(scope_failure(CE, e)),
+            }
             let id = self.next_id
             self.next_id +%= 1
             self.reply.clear()
@@ -1651,9 +1791,11 @@ pub fn Client(comptime B: type) type {
                 B,
                 self.server,
                 &self.peer,
+                self.scope,
                 self.max_frame,
                 id,
                 idx.truncate(u16),
+                deadline_ns,
                 ParamsOf(B, idx),
                 &args,
                 &mut self.reply,
@@ -1681,22 +1823,34 @@ pub fn NetClient(comptime Svc: type) type {
         next_id: u64,
         // The latest reply frame: what a call returns is a view of it until the next call.
         reply: wire.Out,
+        defaults: CallDefaults,
+        scope: ?CallCtx,
+
+        /// Calls from now on run inside `s` (see `Client.set_scope`); its remaining time travels in the call.
+        pub fn set_scope(self: &mut Self, s: CallCtx) void { self.scope = Some(s) }
+
+        pub fn clear_scope(self: &mut Self) void { self.scope = None }
 
         pub fn [name in Svc.Spec](
             self: &mut Self,
             args: ..ParamsOf(B, index_of(Svc.Spec, name)),
         ) Outcome(B, name) {
             const idx = index_of(Svc.Spec, name)
+            const CE = CallError(B.Def.Roles, Failure(ResultOf(B, idx)))
+            let deadline_ns = match call_deadline(&self.defaults, self.scope) {
+                Ok(d) => d,
+                Err(e) => return Err(scope_failure(CE, e)),
+            }
             let id = self.next_id
             self.next_id +%= 1
             self.reply.clear()
-            const CE = CallError(B.Def.Roles, Failure(ResultOf(B, idx)))
             match send_net(
                 self.alloc,
                 &mut self.conn,
                 self.max_frame,
                 id,
                 idx.truncate(u16),
+                deadline_ns,
                 ParamsOf(B, idx),
                 &args,
                 &mut self.reply,
@@ -1711,7 +1865,7 @@ pub fn NetClient(comptime Svc: type) type {
         }
 
         pub fn deinit(self: Self) void {
-            let Self { conn, alloc: _, max_frame: _, next_id: _, reply } = self
+            let Self { conn, alloc: _, max_frame: _, next_id: _, reply, defaults: _, scope: _ } = self
             conn.close()
             reply.deinit()
         }
@@ -1731,6 +1885,7 @@ fn encode_call(
     max_frame: usize,
     id: u64,
     method: u16,
+    deadline_ns: u64,
     comptime P: type,
     args: &P,
     frame: &mut wire.Out,
@@ -1738,7 +1893,7 @@ fn encode_call(
     var params = wire.Out.init(alloc)
     defer params.deinit()
     put_args(P, args, &mut params)?
-    let request = Call { id: id, method: method, body: params.as_slice() }
+    let request = Call { id: id, method: method, deadline_ns: deadline_ns, body: params.as_slice() }
     wire.encode(PROTO, Call, &request, frame)?
     if frame.len() > max_frame { return Err(Error.TooLarge) }
     Ok()
@@ -1749,17 +1904,19 @@ fn send(
     comptime B: type,
     server: &mut Server(B),
     peer: &Peer(B.Def.Roles),
+    caller: ?CallCtx,
     max_frame: usize,
     id: u64,
     method: u16,
+    deadline_ns: u64,
     comptime P: type,
     args: &P,
     out: &mut wire.Out,
 ) Error!void {
     var frame = wire.Out.init(server.alloc)
     defer frame.deinit()
-    encode_call(server.alloc, max_frame, id, method, P, args, &mut frame)?
-    server.handle(peer, frame.as_slice(), out)
+    encode_call(server.alloc, max_frame, id, method, deadline_ns, P, args, &mut frame)?
+    server.handle_in(peer, caller, frame.as_slice(), out)
 }
 
 /// Encodes the request, sends it over `conn`, leaves the reply frame in `out`.  A peer that closes before replying
@@ -1770,13 +1927,14 @@ fn send_net(
     max_frame: usize,
     id: u64,
     method: u16,
+    deadline_ns: u64,
     comptime P: type,
     args: &P,
     out: &mut wire.Out,
 ) Error!void {
     var frame = wire.Out.init(alloc)
     defer frame.deinit()
-    encode_call(alloc, max_frame, id, method, P, args, &mut frame)?
+    encode_call(alloc, max_frame, id, method, deadline_ns, P, args, &mut frame)?
     conn.write_frame(frame.as_slice())?
     let reply = conn.read_frame()? ?? return Err(Error.Closed)
     out.raw(reply)?
@@ -1830,6 +1988,8 @@ fn read_outcome(comptime B: type, comptime name: []u8, reply: &Reply) Outcome(B,
                 ),
                 FaultCode.NoSuchMethod => Err(CE.NoSuchMethod),
                 FaultCode.Malformed => Err(CE.Transport(Error.Malformed)),
+                FaultCode.DeadlineExceeded => Err(CE.DeadlineExceeded),
+                FaultCode.Cancelled => Err(CE.Cancelled),
             }
         },
     }
@@ -1996,7 +2156,7 @@ test "without roles, an anonymous peer reaches only public methods" {
 test "the envelope round-trips as plain std.wire structs" {
     var out = wire.Out.init(heap.page())
     defer out.deinit()
-    let call = Call { id: 9, method: 2, body: "xyz" }
+    let call = Call { id: 9, method: 2, deadline_ns: 0, body: "xyz" }
     wire.encode(PROTO, Call, &call, &mut out)?
     let back = wire.decode(PROTO, Call, out.as_slice())?
     testing.expect_eq(9, back.id)?
@@ -2025,7 +2185,7 @@ test "a malformed body and an unknown method are Faults, not handler calls" {
     // A hand-made frame for method 1 (`put`) whose body is not two parameters.
     var raw = wire.Out.init(heap.page())
     defer raw.deinit()
-    wire.encode(PROTO, Call, &Call { id: 1, method: 1, body: "\x01" }, &mut raw)?
+    wire.encode(PROTO, Call, &Call { id: 1, method: 1, deadline_ns: 0, body: "\x01" }, &mut raw)?
     var out = wire.Out.init(heap.page())
     defer out.deinit()
     let peer = Peer(TestRole) {
@@ -2041,7 +2201,7 @@ test "a malformed body and an unknown method are Faults, not handler calls" {
     // An unknown method.
     var raw2 = wire.Out.init(heap.page())
     defer raw2.deinit()
-    wire.encode(PROTO, Call, &Call { id: 2, method: 99, body: "" }, &mut raw2)?
+    wire.encode(PROTO, Call, &Call { id: 2, method: 99, deadline_ns: 0, body: "" }, &mut raw2)?
     var out2 = wire.Out.init(heap.page())
     defer out2.deinit()
     server.handle(&peer, raw2.as_slice(), &mut out2)?
