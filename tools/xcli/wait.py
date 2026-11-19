@@ -128,6 +128,14 @@ class PidCondition:
     def describe(self) -> str:
         return f"pid {self.pid} (still running)"
 
+    def close(self) -> None:
+        if self.fd >= 0:
+            fd, self.fd = self.fd, -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
 
 class Watcher:
     """Wakes when something happens in the watched directories or to the watched processes.  `polling` is True
@@ -141,6 +149,23 @@ class Watcher:
             self.inotify = self.open_inotify(directories)
             if self.inotify < 0:
                 self.polling = True
+
+    def close(self) -> None:
+        if self.inotify >= 0:
+            fd, self.inotify = self.inotify, -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> Watcher:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
 
     @staticmethod
     def open_inotify(directories: list[str]) -> int:
@@ -222,11 +247,17 @@ def cmd_wait(args: argparse.Namespace) -> int:
     if not conditions:
         sys.exit("usage: ./x wait FILE... [-k REGEX] | --pid PID... | --master-ci [SHA]   [-t SECONDS] [--all]")
     files = [c for c in conditions if isinstance(c, FileCondition)]
+    pids = [c for c in conditions if isinstance(c, PidCondition)]
     missing = any(not os.path.isdir(c.directory()) for c in files)
-    watcher = Watcher([c.directory() for c in files if os.path.isdir(c.directory())],
-                      [c.fd for c in conditions if isinstance(c, PidCondition)], need_poll=missing)
     started = time.monotonic()
-    met = wait_for(conditions, watcher, seconds, need_all=args.all)
+    try:
+        with Watcher([c.directory() for c in files if os.path.isdir(c.directory())],
+                     [c.fd for c in pids], need_poll=missing) as watcher:
+            met = wait_for(conditions, watcher, seconds, need_all=args.all)
+            polling = watcher.polling
+    finally:
+        for c in pids:
+            c.close()
     waited = int(time.monotonic() - started)
     if not met:
         print(f"x wait: nothing matched after {waited} s (limit {seconds} s); NOT a result:")
@@ -235,7 +266,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         return 124
     for c in met:
         print(c.found)
-    print(f"(after {waited} s{', checking once a second' if watcher.polling else ''})")
+    print(f"(after {waited} s{', checking once a second' if polling else ''})")
     if verdict_of:
         line = conditions[0].found
         return 0 if " GREEN" in line else 1

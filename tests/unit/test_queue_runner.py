@@ -559,3 +559,19 @@ class DispatcherTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.mq.main(["somelane", "restart"]), 2)
         self.assertIn("subcommand", err.getvalue())
+
+
+class WaitForWorkTest(unittest.TestCase):
+    """wait_for_work must close its inotify watcher after every sleep (no fd leak in --forever)."""
+
+    def test_wait_for_work_does_not_leak_fds(self):
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("no /proc/self/fd here")
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": tmp}):
+                qr.wait_for_work(0.0)  # warm imports and pending dir
+                before = len(os.listdir("/proc/self/fd"))
+                for _ in range(10):
+                    qr.wait_for_work(0.0)
+                after = len(os.listdir("/proc/self/fd"))
+        self.assertEqual(after, before)

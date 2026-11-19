@@ -36,8 +36,10 @@ const state: MockState = {
 };
 mock.module("vscode", () => createVscodeMock(state));
 
-/** Synchronizes on the mock's events and on the fake server's log directory, not on a clock. */
-const waitFor = (_what: string, cond: () => boolean, _ms?: number): Promise<void> => waitUntil(state, cond, tmp);
+/** Synchronizes on the mock's events (no fs.watch needed for `state`-only conditions). */
+const waitFor = (_what: string, cond: () => boolean, _ms?: number): Promise<void> => waitUntil(state, cond);
+/** Synchronizes on both mock events and writes to the fake server's log directory. */
+const waitForLog = (_what: string, cond: () => boolean, _ms?: number): Promise<void> => waitUntil(state, cond, tmp);
 
 // A server's "exit" event can reach the client after the connection close it
 // reacts to (the stdout pipe's EOF and the child's reaping are separate
@@ -161,7 +163,7 @@ describe("bundled client with a fake server", () => {
 
   test("charmi.restartServer stops the old server and starts a new one", async () => {
     await state.commands.get("charmi.restartServer")!();
-    await waitFor("second initialize", () => count("initialize") === 2);
+    await waitForLog("second initialize", () => count("initialize") === 2);
     expect(count("shutdown")).toBe(1);
     expect(count("exit")).toBe(1);
     expect(methods().indexOf("exit")).toBeLessThan(methods().lastIndexOf("initialize"));
@@ -170,19 +172,19 @@ describe("bundled client with a fake server", () => {
 
   test("changing charmi.server.* restarts the server", async () => {
     state.configChanged.fire({ affectsConfiguration: (s: string) => s === "charmi.server" || s === "charmi" });
-    await waitFor("third initialize", () => count("initialize") === 3);
+    await waitForLog("third initialize", () => count("initialize") === 3);
     // An unrelated setting restarts nothing: fire it, then a relevant change as the sentinel; the
     // restarts are processed in order, so exactly one more initialize shows the first did nothing.
     state.configChanged.fire({ affectsConfiguration: (s: string) => s === "editor" });
     state.configChanged.fire({ affectsConfiguration: (s: string) => s === "charmi.server" });
-    await waitFor("fourth initialize", () => count("initialize") === 4);
+    await waitForLog("fourth initialize", () => count("initialize") === 4);
     expect(count("initialize")).toBe(4);
   });
 
   test("deactivate shuts the server down", async () => {
     await ext.deactivate();
     expect(count("shutdown")).toBe(4);
-    await waitFor("exit", () => count("exit") === 4, 5000);
+    await waitForLog("exit", () => count("exit") === 4, 5000);
     await waitFor("the four servers' exits", () => exitedLines() === 4, 5000);
   });
 
@@ -280,7 +282,7 @@ describe("bundled client with a fake server", () => {
       expect(state.infos!.length).toBe(2);
       // the notice is shown once per installation (no extra info after restart)
       await state.commands.get("charmi.restartServer")!();
-      await waitFor("the restarted bundled server", () => count("initialize") >= 2);
+      await waitForLog("the restarted bundled server", () => count("initialize") >= 2);
       expect(state.infos!.length).toBe(2);
       await ext.deactivate();
       await waitFor("the bundled servers' exits", () => exitedLines() >= exits + 2, 10000);

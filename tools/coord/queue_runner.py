@@ -684,9 +684,12 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
 def wait_for_work(seconds: float) -> None:
     """Sleep until a pending entry appears (inotify through ./x wait's watcher), or `seconds`."""
     try:
-        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        tools_dir = os.path.join(ROOT, "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
         from xcli.wait import Watcher
-        Watcher([state("pending")], []).wait(seconds)
+        with Watcher([state("pending")], []) as watcher:
+            watcher.wait(seconds)
     except ImportError:
         time.sleep(min(seconds, 5.0))
 

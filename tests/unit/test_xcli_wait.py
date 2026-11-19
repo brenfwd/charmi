@@ -160,29 +160,51 @@ class WaitTest(unittest.TestCase):
         self.assertNotIn("f6bcd24b GREEN", out)
 
     def test_the_real_watcher_wakes_on_a_write_without_polling(self):
-        watcher = wait.Watcher([self.dir], [])
-        if watcher.polling:
-            self.skipTest("no inotify here")
-        armed = threading.Event()
-        waits = []
-        real_wait = watcher.wait
+        with wait.Watcher([self.dir], []) as watcher:
+            if watcher.polling:
+                self.skipTest("no inotify here")
+            armed = threading.Event()
+            waits = []
+            real_wait = watcher.wait
 
-        def counted(seconds):
-            waits.append(seconds)
-            armed.set()
-            real_wait(seconds)
+            def counted(seconds):
+                waits.append(seconds)
+                armed.set()
+                real_wait(seconds)
 
-        watcher.wait = counted
-        cond = wait.FileCondition(self.log, re.compile("^done"))
-        result = []
-        thread = threading.Thread(target=lambda: result.extend(wait.wait_for([cond], watcher, 60)))
-        thread.start()
-        self.assertTrue(armed.wait(30))  # the waiter is inside (or about to enter) its first wait
-        self.append("done ok\n")
-        thread.join(30)  # stops a hung test; the assertion is on the wake-ups, not on time
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(result, [cond])
-        self.assertLessEqual(len(waits), 3)
+            watcher.wait = counted
+            cond = wait.FileCondition(self.log, re.compile("^done"))
+            result = []
+            thread = threading.Thread(target=lambda: result.extend(wait.wait_for([cond], watcher, 60)))
+            thread.start()
+            self.assertTrue(armed.wait(30))  # the waiter is inside (or about to enter) its first wait
+            self.append("done ok\n")
+            thread.join(30)  # stops a hung test; the assertion is on the wake-ups, not on time
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result, [cond])
+            self.assertLessEqual(len(waits), 3)
+
+    def test_watcher_closes_inotify_fd_on_exit(self):
+        r, w = os.pipe()
+        os.close(w)
+        with mock.patch.object(wait.Watcher, "open_inotify", return_value=r):
+            with wait.Watcher([self.dir], []) as watcher:
+                self.assertEqual(watcher.inotify, r)
+                os.fstat(r)  # valid while open
+        self.assertEqual(watcher.inotify, -1)
+        with self.assertRaises(OSError):
+            os.fstat(r)  # closed on context exit (no leak across repeated waits)
+
+    def test_pid_condition_close_releases_pidfd(self):
+        cond = wait.PidCondition(os.getpid())
+        fd = cond.fd
+        if fd < 0:
+            self.skipTest("no pidfd_open here")
+        os.fstat(fd)
+        cond.close()
+        self.assertEqual(cond.fd, -1)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
 
 
 if __name__ == "__main__":

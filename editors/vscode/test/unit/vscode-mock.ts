@@ -253,24 +253,109 @@ function notify(state: object): void {
   for (const wake of [...(wakers.get(state) ?? [])]) wake();
 }
 
+interface DirWatch {
+  listeners: Set<() => void>;
+  watcher?: fs.FSWatcher;
+  fallback?: ReturnType<typeof setInterval>;
+}
+
+const dirWatches = new Map<string, DirWatch>();
+
+/** Number of active directory watches held by `waitUntil` (used by tests to assert no watcher leaks). */
+export function activeWatchCount(): number {
+  return dirWatches.size;
+}
+
+function isWatchLimitError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === "EMFILE" || code === "ENOSPC";
+}
+
+function startWatchFallback(entry: DirWatch): void {
+  if (entry.fallback !== undefined) return;
+  entry.fallback = setInterval(() => {
+    for (const cb of [...entry.listeners]) cb();
+  }, 25);
+  entry.fallback.unref?.();
+}
+
+function watchDirectory(dir: string, listener: () => void): () => void {
+  let entry = dirWatches.get(dir);
+  if (entry === undefined) {
+    entry = { listeners: new Set() };
+    const fire = () => {
+      for (const cb of [...entry!.listeners]) cb();
+    };
+    try {
+      const watcher = fs.watch(dir, fire);
+      watcher.on("error", (err) => {
+        watcher.close();
+        if (entry!.watcher === watcher) entry!.watcher = undefined;
+        if (isWatchLimitError(err) && entry!.listeners.size > 0) startWatchFallback(entry!);
+      });
+      entry.watcher = watcher;
+    } catch (err) {
+      if (!isWatchLimitError(err)) throw err;
+      // Host inotify instances/watches exhausted: fall back until the wait completes.
+      startWatchFallback(entry);
+    }
+    dirWatches.set(dir, entry);
+  }
+  entry.listeners.add(listener);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    entry!.listeners.delete(listener);
+    if (entry!.listeners.size === 0) {
+      entry!.watcher?.close();
+      if (entry!.fallback !== undefined) clearInterval(entry!.fallback);
+      dirWatches.delete(dir);
+    }
+  };
+}
+
 /**
  * Resolves once `cond()` holds, re-checked after every change the mock makes to `state` (output, messages,
  * diagnostics, providers, status) and, when `watchDir` is given, after every change in that directory (a fake server's
- * log).  No polling and no clock: a condition that never holds ends with the test runner's own timeout.
+ * log).  Shares one watcher per directory, disposes it when all waits finish or reject, and falls back if the host's
+ * inotify limit is exhausted (`EMFILE`/`ENOSPC`).
  */
 export function waitUntil(state: object, cond: () => boolean, watchDir?: string): Promise<void> {
   if (cond()) return Promise.resolve();
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const set = wakers.get(state) ?? new Set<() => void>();
     wakers.set(state, set);
-    const watcher = watchDir === undefined ? undefined : fs.watch(watchDir, () => wake());
-    const wake = (): void => {
-      if (!cond()) return;
+    let done = false;
+    let unwatch: (() => void) | undefined;
+    const cleanup = (): void => {
+      done = true;
       set.delete(wake);
-      watcher?.close();
+      unwatch?.();
+      unwatch = undefined;
+    };
+    const wake = (): void => {
+      if (done) return;
+      let ok = false;
+      try {
+        ok = cond();
+      } catch (err) {
+        cleanup();
+        reject(err);
+        return;
+      }
+      if (!ok) return;
+      cleanup();
       resolve();
     };
     set.add(wake);
+    try {
+      unwatch = watchDir === undefined ? undefined : watchDirectory(watchDir, wake);
+    } catch (err) {
+      cleanup();
+      reject(err);
+      return;
+    }
     wake(); // a change between the first check and the watcher's start
   });
 }
