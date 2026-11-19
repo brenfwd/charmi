@@ -1960,7 +1960,7 @@ let transcript = link.reading.sum.digest()
 ## Command lines: `std.cli` (phase 11u, D-1800..D-1812)
 
 A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports
-errors in the user's terms.  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
+errors in the user's terms.  It returns a `cli.Parsed(T)`: linear, `deinit` frees what the options hold (a list's slice, the `--config` text), the value is `.value`; options that hold none are `cli.parse(T, &env).into_plain()` (a compile error otherwise).  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
 and type cannot say:
 
 ```charmi
@@ -1979,7 +1979,7 @@ const Config = struct {
 
 pub fn main(env: Env) !void {
     defer env.finish()
-    let cfg = cli.parse(Config, &env)   // `--help` prints the help and exits 0; an error exits 2
+    let cfg = cli.parse(Config, &env).into_plain()   // `--help` prints the help and exits 0; an error exits 2
     if cfg.root.len == 0 { cli.fail(Config, &env, "`--root` is empty") }
     ..
 }
@@ -2039,7 +2039,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   @cli.arg("Convert a file") const Convert = struct { @cli.arg("Input", positional) pub input: []u8 }
   const Command = enum { Serve(Serve), Convert(Convert), Status }
 
-  match cli.parse(Command, &env) {
+  match cli.parse(Command, &env).into_plain() {
       .Serve(s) => serve(s.port),
       .Convert(c) => convert(c.input),
       .Status => status(),
@@ -2055,7 +2055,9 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
       @cli.arg(subcommand) pub cmd: ?Command,
   }
 
-  match cli.parse(Opts, &env).cmd {
+  let parsed = cli.parse(Opts, &env)   // `Client` has a list: `parsed` owns it
+  defer parsed.deinit()
+  match parsed.value.cmd {
       None => simulate(),          // `raft_kv` alone
       Some(.Serve(s)) => serve(s),
       Some(.Client(c)) => client(c),
@@ -2080,8 +2082,8 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   C011 at compile time, naming the option.  `--help` and `-h` are
   the built-in help: a field named `help` or with `short = 'h'` is C011 too.  A field type `cli.parse` cannot read
   (a struct that is not flattened, `?[]T`, ..) is C011 naming `Struct.field: Type` and the supported types.
-* **Errors** are values: `cli.try_parse(T, &argv)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
-  name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!T`.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
+* **Errors** are values: `cli.try_parse(T, &argv, alloc)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
+  name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!cli.Parsed(T)`.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
   `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`, `PrintConfig`, `Ambiguous`, `OutOfMemory`), `e.write_to(w)` prints one line in the
   user's terms, `e.exit_code()` is 0 for `Help`, else 2:
 
@@ -2089,8 +2091,8 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   import std.cli.Argv
 
   let argv = Argv { words: &["srv", "--port", "70000", "site"], env: &[] }
-  match cli.try_parse(Config, &argv) {
-      Ok(cfg) => run(cfg),
+  match cli.try_parse(Config, &argv, env.allocator()) {
+      Ok(cfg) => { defer cfg.deinit(); run(&cfg.value) },
       Err(e) => e.write_to(dyn io.Writer(&mut out))?,   // `Kind.Help`: call `cli.write_help` instead
   }
   ```
@@ -2121,7 +2123,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   option as written without its dashes (`port`, `log-file` for `--log-file`); `[table]` headers and dotted keys work
   through `std.toml` (`toml.get(text, "log.level")`), which reads scalars only (bare words, numbers, quoted strings
   without escape translation; no arrays or inline tables).  `--print-config` prints `port = 9000  (env PORT)`,
-  `level = debug  (config)`, `name = unset  (not set)` and exits 0.  Without `parse`: `cli.try_with_config(T, &argv)`
+  `level = debug  (config)`, `name = unset  (not set)` and exits 0.  Without `parse`: `cli.try_with_config(T, &argv, alloc)`
   with `argv: cli.ConfigArgv` (`words`, `env`, `config` text) and `cli.write_config(T, &argv, w)`.  `--config` and `--print-config` belong to the program's struct and go before a subcommand's word (after it: an
   error saying so); `--print-config` lists the program's options, not the chosen subcommand's, marks a value that does
   not read with `[invalid: ..]`, and a subcommand's option reads the same flat key as a

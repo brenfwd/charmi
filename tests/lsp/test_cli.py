@@ -12,6 +12,7 @@ from tests.lsp.test_features import hover_text
 PROGRAM = """\
 import std.cli
 import std.cli.Argv
+import std.heap
 
 const Config = struct {
     /// Port to listen on.
@@ -27,7 +28,12 @@ const Config = struct {
 
 pub fn main() i32 {
     let argv = Argv { words: &["x", "r"], env: &[] }
-    if cli.try_parse(Config, &argv).is_ok() { 0 } else { 1 }
+    if cli.try_parse(Config, &argv, heap.page()) is Ok(parsed) {
+        parsed.deinit()
+        0
+    } else {
+        1
+    }
 }
 """
 
