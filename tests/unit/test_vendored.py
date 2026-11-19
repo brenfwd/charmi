@@ -70,7 +70,8 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(self.labels("aarch64-linux", "x86_64-linux"),  # cross: no host entries
                          ["llvm-libc aarch64", "aws-lc aarch64", "libc++ aarch64"] + [n + " aarch64" for n in c_libs])
         self.assertEqual(self.labels("aarch64-macos", "aarch64-macos"),
-                         ["aws-lc host", "sqlite host", "blake2 host", "llvm+clang+lld aarch64", "wasm seed"])
+                         ["llvm+clang+lld aarch64", "llvm-libc overlay aarch64-macos",
+                          "aws-lc host", "sqlite host", "blake2 host", "wasm seed"])
         self.assertEqual(self.labels("wasm32-wasi", "x86_64-linux"), ["wasi-sdk 34.0", "aws-lc wasm32", "blake2 wasm32"])
 
 
