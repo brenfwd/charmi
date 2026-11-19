@@ -116,6 +116,26 @@ fn addr_stmt(p: *mut c.sqlite3_stmt) usize {
 
 extern "c" {
     fn strlen(s: *u8) usize
+    // SQLite copies bound text/blob before returning when passed `transient()` (`SQLITE_TRANSIENT`);
+    // these private declarations are called only with `transient()` in this module, leaving the raw
+    // `std.sqlite3` bindings conservative for callers that pass `SQLITE_STATIC`.
+    fn sqlite3_bind_text(
+        stmt: *mut c.sqlite3_stmt,
+        idx: i32,
+        @noescape text: *i8,
+        n: i32,
+        dtor: Destructor,
+    ) i32
+    fn sqlite3_bind_blob(
+        stmt: *mut c.sqlite3_stmt,
+        idx: i32,
+        @noescape data: *u8,
+        n: i32,
+        dtor: Destructor,
+    ) i32
+    // SQLite reads or writes `n` bytes during the call and never retains the buffer pointer.
+    fn sqlite3_blob_read(blob: *mut c.sqlite3_blob, @noescape dst: *mut u8, n: i32, offset: i32) i32
+    fn sqlite3_blob_write(blob: *mut c.sqlite3_blob, @noescape src: *u8, n: i32, offset: i32) i32
 }
 
 /// A null pointer of type `P`, for the out-parameters SQLite documents as optional.
@@ -183,7 +203,7 @@ fn checked(h: usize, rc: i32) Error!void {
 }
 
 /// `sql` plus a NUL, in an allocation of `alloc`.
-fn nul_terminated(alloc: Allocator, sql: []u8) Error!String {
+fn nul_terminated(alloc: Allocator, @noescape sql: []u8) Error!String {
     var z = String.init(alloc)
     if z.push_bytes(sql) is Err(_) or z.push_bytes("\0") is Err(_) {
         z.deinit()
@@ -224,18 +244,18 @@ pub const Stmt = @satisfies(db.Stmt) struct {
         checked(self.h, unsafe { c.sqlite3_bind_double(stp(self.handle), i, v) })
     }
 
-    pub fn bind_text(self: &mut Self, i: i32, v: []u8) Error!void {
+    pub fn bind_text(self: &mut Self, i: i32, @noescape v: []u8) Error!void {
         let n = i32.try_from(v.len) ?? return Err(Error.Invalid)
         // SAFETY: SQLITE_TRANSIENT: SQLite copies the `n` bytes at `v.ptr` before returning.
         checked(self.h, unsafe {
-            c.sqlite3_bind_text(stp(self.handle), i, cp(v.ptr), n, transient())
+            sqlite3_bind_text(stp(self.handle), i, @bit_cast(*i8, v.ptr), n, transient())
         })
     }
 
-    pub fn bind_blob(self: &mut Self, i: i32, v: []u8) Error!void {
+    pub fn bind_blob(self: &mut Self, i: i32, @noescape v: []u8) Error!void {
         let n = i32.try_from(v.len) ?? return Err(Error.Invalid)
         // SAFETY: SQLITE_TRANSIENT: SQLite copies the `n` bytes at `v.ptr` before returning.
-        checked(self.h, unsafe { c.sqlite3_bind_blob(stp(self.handle), i, v.ptr, n, transient()) })
+        checked(self.h, unsafe { sqlite3_bind_blob(stp(self.handle), i, v.ptr, n, transient()) })
     }
 
     pub fn bind_null(self: &mut Self, i: i32) Error!void {
@@ -390,8 +410,12 @@ pub const Prepared = linear struct {
 
     pub fn bind_int(self: &mut Self, i: i32, v: i64) Error!void { self.stmt.bind_int(i, v) }
     pub fn bind_real(self: &mut Self, i: i32, v: f64) Error!void { self.stmt.bind_real(i, v) }
-    pub fn bind_text(self: &mut Self, i: i32, v: []u8) Error!void { self.stmt.bind_text(i, v) }
-    pub fn bind_blob(self: &mut Self, i: i32, v: []u8) Error!void { self.stmt.bind_blob(i, v) }
+    pub fn bind_text(self: &mut Self, i: i32, @noescape v: []u8) Error!void {
+        self.stmt.bind_text(i, v)
+    }
+    pub fn bind_blob(self: &mut Self, i: i32, @noescape v: []u8) Error!void {
+        self.stmt.bind_blob(i, v)
+    }
     pub fn bind_null(self: &mut Self, i: i32) Error!void { self.stmt.bind_null(i) }
     pub fn step(self: &mut Self) Error!bool { self.stmt.step() }
     pub fn rows(self: &mut Self) RowIter { self.stmt.rows() }
@@ -423,7 +447,7 @@ fn drop_cached(e: Cached) void {
 }
 
 /// Binds `params` to the parameters 1.. of `st`.
-fn bind_all(st: &mut Stmt, params: []db.Value) Error!void {
+fn bind_all(st: &mut Stmt, @noescape params: []db.Value) Error!void {
     if (i32.try_from(params.len) ?? i32.MAX) != st.param_count() { return Err(Error.Invalid) }
     var i: i32 = 1
     for v in params {
@@ -445,12 +469,12 @@ pub const Conn = @satisfies(db.Conn) linear struct {
 
     /// Opens (creating it if need be) the database at `target`: a file name, `":memory:"` (private, in
     /// memory) or `""` (a private temporary file).
-    pub fn open(alloc: Allocator, target: []u8) Error!Conn {
+    pub fn open(alloc: Allocator, @noescape target: []u8) Error!Conn {
         Conn.open_with(alloc, target, OpenFlags.DEFAULT)
     }
 
     /// Opens `target` with `OpenFlags` (`OpenFlags.URI` makes it a `file:` URI).
-    pub fn open_with(alloc: Allocator, target: []u8, flags: i32) Error!Conn {
+    pub fn open_with(alloc: Allocator, @noescape target: []u8, flags: i32) Error!Conn {
         var name = nul_terminated(alloc, target)?
         var p: ?*mut c.sqlite3 = None
         // SAFETY: `name` is NUL-terminated; SQLite writes the handle to `p`; no VFS name.
@@ -490,7 +514,7 @@ pub const Conn = @satisfies(db.Conn) linear struct {
     }
 
     /// Runs `sql`, a statement (or several) that returns no rows: DDL and transaction control.
-    pub fn exec(self: &mut Self, sql: []u8) Error!void {
+    pub fn exec(self: &mut Self, @noescape sql: []u8) Error!void {
         // `sqlite3_exec` reads to a NUL, which a slice need not end in.
         var z = nul_terminated(self.alloc, sql)?
         let r = run_z(self.h, z.as_bytes())
@@ -517,14 +541,20 @@ pub const Conn = @satisfies(db.Conn) linear struct {
 
     /// A new statement of `sql`, owned by the caller: `close` it before the connection.  `sql` holds one
     /// statement (`Error.Invalid` for a second one: use `exec` for several).
-    pub fn prepare(self: &mut Self, sql: []u8) Error!Prepared {
-        let handle = prepare_handle(self.h, sql)?
-        Ok(Prepared { stmt: Stmt { handle: handle, h: self.h } })
+    pub fn prepare(self: &mut Self, @noescape sql: []u8) Error!Prepared {
+        var copy = String.init(self.alloc)
+        if copy.push_bytes(sql) is Err(_) {
+            copy.deinit()
+            return Err(Error.OutOfMemory)
+        }
+        let handle = prepare_handle(self.h, copy.as_bytes())
+        copy.deinit()
+        Ok(Prepared { stmt: Stmt { handle: handle?, h: self.h } })
     }
 
     /// The prepared statement of `sql`, reset and ready to bind: prepared on the first call, then taken from the
     /// cache (by the text, which is copied).  The connection finalizes it at `close`; do not close it.
-    pub fn statement(self: &mut Self, sql: []u8) Error!Stmt {
+    pub fn statement(self: &mut Self, @noescape sql: []u8) Error!Stmt {
         for e in self.cache.as_slice() {
             if mem.eql(e.sql.as_bytes(), sql) {
                 // SAFETY: `e.stmt` is a live statement of this connection.
@@ -532,20 +562,24 @@ pub const Conn = @satisfies(db.Conn) linear struct {
                 return Ok(Stmt { handle: e.stmt, h: self.h })
             }
         }
-        let handle = prepare_handle(self.h, sql)?
+        var key = String.init(self.alloc)
+        if key.push_bytes(sql) is Err(_) {
+            key.deinit()
+            return Err(Error.OutOfMemory)
+        }
+        let handle = match prepare_handle(self.h, key.as_bytes()) {
+            Ok(h) => h,
+            Err(e) => {
+                key.deinit()
+                return Err(e)
+            },
+        }
         // The cache holds `CACHE_MAX` statements: the oldest makes room (a hot statement is re-prepared once).
         if self.cache.len() >= CACHE_MAX {
             match self.cache.remove(0) {
                 Some(old) => drop_cached(old),
                 None => {},
             }
-        }
-        var key = String.init(self.alloc)
-        if key.push_bytes(sql) is Err(_) {
-            key.deinit()
-            // SAFETY: `handle` was just prepared and is not cached.
-            let _ = unsafe { c.sqlite3_finalize(stp(handle)) }
-            return Err(Error.OutOfMemory)
         }
         match self.cache.try_push(Cached { sql: key, stmt: handle }) {
             Ok(_) => {},
@@ -565,7 +599,7 @@ pub const Conn = @satisfies(db.Conn) linear struct {
     /// the SQL is `Error.Invalid`.
     ///
     ///     conn.run("INSERT INTO users (name, age) VALUES (?, ?)", [db.Value.Text("Ada"), db.Value.Int(36)])?
-    pub fn run(self: &mut Self, sql: []u8, params: []db.Value) Error!u64 {
+    pub fn run(self: &mut Self, @noescape sql: []u8, @noescape params: []db.Value) Error!u64 {
         var st = self.statement(sql)?
         defer st.reset()
         bind_all(&mut st, params)?
@@ -576,7 +610,12 @@ pub const Conn = @satisfies(db.Conn) linear struct {
     /// The first column of the first row of `sql` (bound like `run`) as a `T`, in one call:
     /// `conn.scalar(i64, "SELECT COUNT(*) FROM users", [])?`.  No row is `Mismatch`.  Not for text (it would
     /// outlive its row): read that from a statement.
-    pub fn scalar(self: &mut Self, comptime T: type, sql: []u8, params: []db.Value) Error!T {
+    pub fn scalar(
+        self: &mut Self,
+        comptime T: type,
+        @noescape sql: []u8,
+        @noescape params: []db.Value,
+    ) Error!T {
         comptime if T == []u8 {
             @compile_error(
                 "`Conn.scalar` cannot return text (it lives only until the statement resets): read it from `conn.statement(sql)` and copy it",
@@ -654,8 +693,8 @@ pub const Conn = @satisfies(db.Conn) linear struct {
     /// Opens the blob in `column` of row `rowid` of `table` (database `main`) for incremental I/O.
     pub fn open_blob(
         self: &mut Self,
-        table: []u8,
-        column: []u8,
+        @noescape table: []u8,
+        @noescape column: []u8,
         rowid: i64,
         writable: bool,
     ) Error!Blob {
@@ -791,7 +830,7 @@ pub const Tx = @satisfies(db.Tx) linear struct {
 
     /// A savepoint named `name` (an identifier, quoted for you) inside the transaction: `release` keeps its
     /// changes, `rollback_to` undoes them.  Savepoints nest.
-    pub fn savepoint(self: &mut Self, name: []u8) Error!Savepoint {
+    pub fn savepoint(self: &mut Self, @noescape name: []u8) Error!Savepoint {
         if name.len == 0 or name.len > SAVEPOINT_NAME_MAX { return Err(Error.Invalid) }
         var quoted = Sql { buf: [0u8] ** SQL_MAX, len: 0 }
         quoted.put(b'"')
@@ -870,19 +909,19 @@ pub const Blob = linear struct {
     }
 
     /// Reads `buf.len` bytes starting at `offset` into `buf`.
-    pub fn read_at(self: &Self, offset: usize, buf: []mut u8) Error!void {
+    pub fn read_at(self: &Self, offset: usize, @noescape buf: []mut u8) Error!void {
         let n = i32.try_from(buf.len) ?? return Err(Error.Invalid)
         let off = i32.try_from(offset) ?? return Err(Error.Invalid)
         // SAFETY: SQLite writes `n` bytes into `buf`.
-        checked(self.h, unsafe { c.sqlite3_blob_read(blobp(self.handle), buf.ptr, n, off) })
+        checked(self.h, unsafe { sqlite3_blob_read(blobp(self.handle), buf.ptr, n, off) })
     }
 
     /// Writes `data` at `offset` (the blob was opened `writable`; its size does not change).
-    pub fn write_at(self: &mut Self, offset: usize, data: []u8) Error!void {
+    pub fn write_at(self: &mut Self, offset: usize, @noescape data: []u8) Error!void {
         let n = i32.try_from(data.len) ?? return Err(Error.Invalid)
         let off = i32.try_from(offset) ?? return Err(Error.Invalid)
         // SAFETY: SQLite reads `n` bytes from `data`.
-        checked(self.h, unsafe { c.sqlite3_blob_write(blobp(self.handle), data.ptr, n, off) })
+        checked(self.h, unsafe { sqlite3_blob_write(blobp(self.handle), data.ptr, n, off) })
     }
 
     /// Closes the blob (a write error that surfaces only here is returned).

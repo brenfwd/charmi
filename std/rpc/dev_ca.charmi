@@ -29,8 +29,10 @@ import std.crypto.x509.Chain
 import std.crypto.x509.Roots
 import std.env.Env
 import std.fs.File
+import std.fs.FileKind
 import std.fs.Fs
 import std.fs.OpenOptions
+import std.heap
 import std.io
 import std.io.ErrorKind
 import std.io.IoError
@@ -38,6 +40,8 @@ import std.mem
 import std.mem.AllocError
 import std.os
 import std.str.Format
+import std.str.fmt
+import std.sys
 import std.testing
 
 const Allocator = mem.Allocator
@@ -64,36 +68,263 @@ const GROUP_OTHER_BITS: u32 = 63
 // The random suffix of a temporary file name, in bytes (printed as hex).
 const TEMP_SUFFIX_BYTES: usize = 8
 
+/// The longest path kept inline in `FsError` or `InsecurePath` (longer paths keep their trailing bytes).
+pub const PATH_MAX: usize = 160
+
+// Fixed-size inline path buffer so error payloads are plain copyable data (no allocation, no free).
+const PathBuf = struct {
+    len: usize,
+    truncated: bool,
+    buf: [PATH_MAX]u8,
+
+    fn from_slice(@noescape path: []u8) PathBuf {
+        var out = PathBuf { len: 0, truncated: false, buf: [0u8] ** PATH_MAX }
+        let tail = if path.len > PATH_MAX {
+            out.truncated = true
+            path.slice(path.len -% PATH_MAX, path.len) ?? path
+        } else {
+            path
+        }
+        for i in 0..tail.len {
+            if i >= PATH_MAX { break }
+            out.buf[i] = tail[i]
+            out.len = i + 1
+        }
+        out
+    }
+
+    fn as_slice(self: &Self) []u8 { self.buf.slice(0, self.len) ?? "" }
+
+    fn write_to(self: &Self, w: dyn io.Writer) IoError!void {
+        if self.truncated { w.write_all("...")? }
+        w.write_all(self.as_slice())
+    }
+}
+
+/// Which filesystem step failed while opening, creating or exporting the dev CA.
+pub const FsOp = enum {
+    /// Checking a directory or file's metadata (`stat`).
+    Stat,
+    /// Creating the CA directory or a missing parent directory (`mkdir`).
+    CreateDir,
+    /// Opening or reading a CA file.
+    Read,
+    /// Opening, writing or syncing a CA file.
+    Write,
+    /// Linking a newly created CA file into place.
+    Publish,
+}
+
+fn fs_op_text(op: FsOp) []u8 {
+    match op {
+        FsOp.Stat => "inspect",
+        FsOp.CreateDir => "create directory",
+        FsOp.Read => "read",
+        FsOp.Write => "write",
+        FsOp.Publish => "publish",
+    }
+}
+
+/// A filesystem failure on a specific dev CA path, carrying the operation, path and OS error.
+pub const FsError = @satisfies(Format) struct {
+    /// Which operation failed.
+    pub op: FsOp,
+    /// The underlying I/O error.
+    pub io: IoError,
+    raw_path: PathBuf,
+
+    /// Builds a path-qualified filesystem error (truncating paths longer than `PATH_MAX` from the front).
+    pub fn new(op: FsOp, @noescape path: []u8, io: IoError) FsError {
+        FsError { op: op, io: io, raw_path: PathBuf.from_slice(path) }
+    }
+
+    /// The path that failed (borrowed from this error; the trailing `PATH_MAX` bytes if truncated).
+    pub fn path(self: &Self) []u8 { self.raw_path.as_slice() }
+
+    /// The portable `ErrorKind` of `self.io`.
+    pub fn kind(self: &Self) ErrorKind { self.io.kind() }
+
+    /// `Format`: `cannot create directory "/path": permission denied (errno 13)`.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.write_all("cannot ")?
+        w.write_all(fs_op_text(self.op))?
+        w.write_all(" \"")?
+        self.raw_path.write_to(w)?
+        w.write_all("\": ")?
+        format_io_error(self.io, w)
+    }
+}
+
+/// A dev CA directory or key file whose permissions let other users access it.
+pub const InsecurePath = @satisfies(Format) struct {
+    /// The POSIX permission bits (`0o7777` at most).
+    pub mode: u32,
+    /// True for the CA directory (must be 0700), false for the key file (must be 0600).
+    pub is_dir: bool,
+    raw_path: PathBuf,
+
+    /// Builds an insecure-permissions payload naming `path` and `mode`.
+    pub fn new(@noescape path: []u8, mode: u32, is_dir: bool) InsecurePath {
+        InsecurePath { mode: mode, is_dir: is_dir, raw_path: PathBuf.from_slice(path) }
+    }
+
+    /// The insecure path (borrowed from this error).
+    pub fn path(self: &Self) []u8 { self.raw_path.as_slice() }
+
+    /// `Format`: names the path, octal mode, and exact `chmod` fix.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.write_all(if self.is_dir { "directory \"" } else { "key \"" })?
+        self.raw_path.write_to(w)?
+        w.write_all("\" has mode ")?
+        write_octal_mode(w, self.mode)?
+        w.write_all(
+            if self.is_dir {
+                " and is accessible by other users (help: `chmod 700 "
+            } else {
+                " and is readable by other users (help: `chmod 600 "
+            },
+        )?
+        self.raw_path.write_to(w)?
+        w.write_all("`)")
+    }
+}
+
+fn fs_err(op: FsOp, @noescape path: []u8, io: IoError) DevCaError {
+    DevCaError.Fs(FsError.new(op, path, io))
+}
+
+fn write_octal_mode(w: dyn io.Writer, mode: u32) IoError!void {
+    let m = mode & 4095
+    var buf: [4]u8 = [
+        b'0' +% ((m >> 9) & 7).truncate(u8),
+        b'0' +% ((m >> 6) & 7).truncate(u8),
+        b'0' +% ((m >> 3) & 7).truncate(u8),
+        b'0' +% (m & 7).truncate(u8),
+    ]
+    w.write_all(&buf)
+}
+
+fn error_kind_text(k: ErrorKind) []u8 {
+    match k {
+        ErrorKind.NotFound => "not found",
+        ErrorKind.PermissionDenied => "permission denied",
+        ErrorKind.AlreadyExists => "already exists",
+        ErrorKind.IsDirectory => "is a directory",
+        ErrorKind.NotDirectory => "not a directory",
+        ErrorKind.DirectoryNotEmpty => "directory not empty",
+        ErrorKind.NameTooLong => "name too long",
+        ErrorKind.InvalidInput => "invalid input",
+        ErrorKind.NoSpace => "no space left on device",
+        ErrorKind.TooManyOpenFiles => "too many open files",
+        ErrorKind.ReadOnlyFilesystem => "read-only filesystem",
+        ErrorKind.Busy => "resource busy",
+        ErrorKind.CrossDevice => "cross-device link",
+        ErrorKind.OutOfMemory => "out of memory",
+        ErrorKind.BrokenPipe => "broken pipe",
+        ErrorKind.WouldBlock => "would block",
+        ErrorKind.EndOfStream => "end of stream",
+        ErrorKind.Short => "short read or write",
+        ErrorKind.Interrupted => "interrupted",
+        ErrorKind.ConnectionRefused => "connection refused",
+        ErrorKind.ConnectionReset => "connection reset",
+        ErrorKind.AddrInUse => "address in use",
+        ErrorKind.AddrNotAvailable => "address not available",
+        ErrorKind.NotConnected => "not connected",
+        ErrorKind.TimedOut => "timed out",
+        ErrorKind.Other => "I/O error",
+    }
+}
+
+fn format_io_error(e: IoError, w: dyn io.Writer) IoError!void {
+    match e {
+        IoError.Os(code) => w.print("{} (errno {})", error_kind_text(e.kind()), code),
+        _ => w.write_all(error_kind_text(e.kind())),
+    }
+}
+
+fn format_crypto_error(e: CryptoError, w: dyn io.Writer) IoError!void {
+    match e {
+        CryptoError.BadTag => w.write_all("authentication tag mismatch"),
+        CryptoError.BadSignature => w.write_all("signature verification failed"),
+        CryptoError.BadKey => w.write_all("invalid or malformed key"),
+        CryptoError.BadEncoding => w.write_all("malformed PEM or DER encoding"),
+        CryptoError.InvalidLength => w.write_all("invalid length"),
+        CryptoError.NonceExhausted => w.write_all("nonce exhausted"),
+        CryptoError.NotFipsApproved => w.write_all("algorithm not FIPS-approved"),
+        CryptoError.Rng => w.write_all("OS random generator failed"),
+        CryptoError.Backend(_) => w.write_all("aws-lc backend error"),
+    }
+}
+
 /// Why the dev CA could not be opened, created or used.
 pub const DevCaError = @satisfies(Format) enum {
     /// Neither `XDG_CONFIG_HOME` nor `HOME` is set, so there is nowhere to keep the CA.
     NoIdentityHome,
-    /// The CA's directory or key can be read by other users.
-    IdentityKeyInsecure,
+    /// The CA's directory or key can be read by other users (names the path and octal mode).
+    IdentityKeyInsecure(InsecurePath),
     /// The dev CA in a release build, without `DevCaOptions.allow_in_release`.
     DevCaInRelease,
+    /// A filesystem operation on a CA path failed (names the operation, path, and OS error).
+    Fs(FsError),
+    /// An I/O error without a specific path (e.g. OS entropy).
     @from(IoError) Io(IoError),
     @from(CryptoError) Crypto(CryptoError),
     @from(AllocError) OutOfMemory,
 
-    /// `Format`: what happened and what to do.
+    /// The underlying `IoError`, for both `Fs` and `Io` failures.
+    pub fn io_error(self: &Self) ?IoError {
+        match *self {
+            DevCaError.Fs(f) => Some(f.io),
+            DevCaError.Io(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The portable `ErrorKind`, for both `Fs` and `Io` failures.
+    pub fn io_kind(self: &Self) ?ErrorKind {
+        match self.io_error() {
+            Some(e) => Some(e.kind()),
+            None => None,
+        }
+    }
+
+    /// `Format`: what happened (operation, path, error kind/errno, mode) and what to do.
     pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
         match *self {
             DevCaError.NoIdentityHome => w.write_all(
                 "no place for the std.rpc dev CA: neither XDG_CONFIG_HOME nor HOME is set (help: set one, or pass `identity:` and `peers:` to rpc.serve)",
             ),
-            DevCaError.IdentityKeyInsecure => w.write_all(
-                "the std.rpc dev CA's directory or key is readable by other users (help: `chmod 700 ~/.config/charmi/rpc && chmod 600 ~/.config/charmi/rpc/dev-ca.key`)",
-            ),
+            DevCaError.IdentityKeyInsecure(info) => {
+                w.write_all("the std.rpc dev CA ")?
+                info.format(w)
+            },
             DevCaError.DevCaInRelease => w.write_all(
                 "the std.rpc dev CA is for development and is refused in a release build (help: pass `identity:` and `security: rpc.mtls(.{ roots: .. })`, or `DevCaOptions { allow_in_release: true }` to accept it)",
             ),
-            DevCaError.Io(_) => w.write_all(
-                "the std.rpc dev CA: reading or writing its files failed (the value holds the I/O error)",
-            ),
-            DevCaError.Crypto(_) => w.write_all(
-                "the std.rpc dev CA: aws-lc failed (the value holds the crypto error)",
-            ),
+            DevCaError.Fs(f) => {
+                w.write_all("the std.rpc dev CA: ")?
+                f.format(w)?
+                match f.kind() {
+                    ErrorKind.PermissionDenied => w.write_all(
+                        " (help: set XDG_CONFIG_HOME to a writable directory, or pass `identity:` and `security:`)",
+                    ),
+                    ErrorKind.ReadOnlyFilesystem => w.write_all(
+                        " (help: set XDG_CONFIG_HOME to a writable directory, or pass `identity:` and `security:`)",
+                    ),
+                    ErrorKind.NotDirectory => w.write_all(
+                        " (help: remove or rename the non-directory path, or set XDG_CONFIG_HOME to another directory)",
+                    ),
+                    _ => Ok(),
+                }
+            },
+            DevCaError.Io(e) => {
+                w.write_all("the std.rpc dev CA: I/O failed: ")?
+                format_io_error(e, w)
+            },
+            DevCaError.Crypto(e) => {
+                w.write_all("the std.rpc dev CA: crypto failed: ")?
+                format_crypto_error(e, w)
+            },
             DevCaError.OutOfMemory => w.write_all("the std.rpc dev CA: out of memory"),
         }
     }
@@ -121,9 +352,9 @@ pub const DevCa = linear struct {
         DevCa.open_in(env.fs(), alloc, dir.as_slice(), now)
     }
 
-    /// Opens (or creates) the dev CA kept in the directory `dir`, made 0700 if missing (its parent must exist,
-    /// or be creatable one level up).  `now` is POSIX seconds.  For tools and tests; servers use `open`.
-    pub fn open_in(fs: &Fs, alloc: Allocator, dir: []u8, now: i64) DevCaError!DevCa {
+    /// Opens (or creates) the dev CA kept in the directory `dir`, creating any missing parent directories and
+    /// making `dir` 0700.  `now` is POSIX seconds.  For tools and tests; servers use `open`.
+    pub fn open_in(fs: &Fs, alloc: Allocator, @noescape dir: []u8, now: i64) DevCaError!DevCa {
         ensure_private_dir(fs, dir)?
         var key_path = join(alloc, dir, KEY_FILE)?
         defer key_path.deinit()
@@ -203,16 +434,24 @@ pub const DevCa = linear struct {
 
     /// Writes the CA certificate (never the key) to `path`, which must not exist: the small-team bridge to a
     /// second machine of the same user, whose server or client then trusts it.
-    pub fn export(self: &Self, fs: &Fs, alloc: Allocator, path: []u8) DevCaError!void {
+    pub fn export(self: &Self, fs: &Fs, alloc: Allocator, @noescape path: []u8) DevCaError!void {
         var text = List(u8).init(alloc)
         defer text.deinit()
         self.cert.to_pem(&mut text)?
-        var f = File.open_with(fs, path, new_file_options(PUBLIC_FILE_MODE))?
+        var f = match File.open_with(fs, path, new_file_options(PUBLIC_FILE_MODE)) {
+            Ok(f) => f,
+            Err(e) => return Err(fs_err(FsOp.Write, path, e)),
+        }
         let written = f.write_all(text.as_slice())
         let closed = f.close()
-        written?
-        closed?
-        Ok()
+        match written {
+            Ok(_) => {},
+            Err(e) => return Err(fs_err(FsOp.Write, path, e)),
+        }
+        match closed {
+            Ok(_) => Ok(),
+            Err(e) => Err(fs_err(FsOp.Write, path, e)),
+        }
     }
 
     pub fn deinit(self: Self) void {
@@ -275,20 +514,34 @@ pub fn check_profile(profile: build.Profile, opts: DevCaOptions) DevCaError!void
     Ok()
 }
 
+fn trim_trailing_slashes(path: []u8) []u8 {
+    var end = path.len
+    while end > 1 and path[end -% 1] == b'/' { end -%= 1 }
+    path.slice(0, end) ?? path
+}
+
+fn append_subpath(out: &mut List(u8), base: []u8, sub: []u8) AllocError!void {
+    let clean = trim_trailing_slashes(base)
+    if clean.len == 1 and clean[0] == b'/' {
+        out.extend_from_slice(sub)
+    } else {
+        out.extend_from_slice(clean)?
+        out.extend_from_slice(sub)
+    }
+}
+
 /// Where the CA lives: `$XDG_CONFIG_HOME/charmi/rpc`, else `$HOME/.config/charmi/rpc`.  An empty variable
 /// counts as unset (the XDG rule).
 pub fn config_dir(alloc: Allocator, xdg_config_home: ?[]u8, home: ?[]u8) DevCaError!List(u8) {
     var out = List(u8).init(alloc)
     errdefer out.deinit()
     if xdg_config_home is Some(x) and x.len > 0 {
-        out.extend_from_slice(x)?
+        append_subpath(&mut out, x, "/charmi/rpc")?
     } else if home is Some(h) and h.len > 0 {
-        out.extend_from_slice(h)?
-        out.extend_from_slice("/.config")?
+        append_subpath(&mut out, h, "/.config/charmi/rpc")?
     } else {
         return Err(DevCaError.NoIdentityHome)
     }
-    out.extend_from_slice("/charmi/rpc")?
     Ok(out)
 }
 
@@ -335,53 +588,80 @@ fn new_file_options(mode: u32) OpenOptions {
 
 fn is_kind(e: IoError, k: ErrorKind) bool { e.kind() == k }
 
-// Makes `dir` (and its parent, one level) owner-only when missing; refuses one others can read.
-fn ensure_private_dir(fs: &Fs, dir: []u8) DevCaError!void {
-    match fs.stat(dir) {
-        Ok(m) => return check_private(m.mode()),
-        Err(e) => if not is_kind(e, ErrorKind.NotFound) { return Err(DevCaError.Io(e)) },
+// Creates `dir` and any missing parent directories (`mkdir -p`, mode 0700 on newly created directories).
+// Existing ancestor directories are left untouched; the leaf `dir` must be a directory and owner-only.
+fn ensure_private_dir(fs: &Fs, @noescape dir: []u8) DevCaError!void {
+    let clean = trim_trailing_slashes(dir)
+    match fs.stat(clean) {
+        Ok(m) => return check_private_dir(clean, m.kind(), m.mode()),
+        Err(e) => if not is_kind(e, ErrorKind.NotFound) { return Err(fs_err(FsOp.Stat, clean, e)) },
     }
-    if parent_of(dir) is Some(parent) {
-        match os.mkdir_mode(parent, PRIVATE_DIR_MODE) {
-            Ok(_) => {},
-            Err(e) => if not is_kind(e, ErrorKind.AlreadyExists) and
-                not is_kind(e, ErrorKind.NotFound) {
-                return Err(DevCaError.Io(e))
-            },
+    var i: usize = 1
+    while i < clean.len {
+        if clean[i] == b'/' and clean[i -% 1] != b'/' {
+            let prefix = clean.slice(0, i) ?? clean
+            ensure_ancestor_dir(fs, prefix)?
         }
+        i +%= 1
     }
+    mkdir_private(clean)?
+    let meta = match fs.stat(clean) {
+        Ok(m) => m,
+        Err(e) => return Err(fs_err(FsOp.Stat, clean, e)),
+    }
+    check_private_dir(clean, meta.kind(), meta.mode())
+}
+
+fn ensure_ancestor_dir(fs: &Fs, @noescape dir: []u8) DevCaError!void {
+    match fs.stat(dir) {
+        Ok(m) => {
+            if m.kind() != FileKind.Dir {
+                return Err(fs_err(FsOp.CreateDir, dir, IoError.Os(sys.ENOTDIR)))
+            }
+            Ok()
+        },
+        Err(e) => {
+            if not is_kind(e, ErrorKind.NotFound) { return Err(fs_err(FsOp.Stat, dir, e)) }
+            mkdir_private(dir)
+        },
+    }
+}
+
+fn mkdir_private(@noescape dir: []u8) DevCaError!void {
     match os.mkdir_mode(dir, PRIVATE_DIR_MODE) {
-        Ok(_) => {},
-        Err(e) => if not is_kind(e, ErrorKind.AlreadyExists) { return Err(DevCaError.Io(e)) },
+        Ok(_) => Ok(),
+        Err(e) => {
+            if is_kind(e, ErrorKind.AlreadyExists) { return Ok() }
+            Err(fs_err(FsOp.CreateDir, dir, e))
+        },
     }
-    check_private(fs.stat(dir)?.mode())
 }
 
-fn parent_of(dir: []u8) ?[]u8 {
-    var i = dir.len
-    while i > 1 {
-        i -= 1
-        if dir[i] == b'/' { return dir.slice(0, i) }
+fn check_private_dir(@noescape dir: []u8, kind: FileKind, mode: u32) DevCaError!void {
+    if kind != FileKind.Dir {
+        return Err(fs_err(FsOp.CreateDir, dir, IoError.Os(sys.ENOTDIR)))
     }
-    None
+    check_private(dir, mode, true)
 }
 
-fn check_private(mode: u32) DevCaError!void {
-    if mode & GROUP_OTHER_BITS != 0 { return Err(DevCaError.IdentityKeyInsecure) }
+fn check_private(@noescape path: []u8, mode: u32, is_dir: bool) DevCaError!void {
+    if mode & GROUP_OTHER_BITS != 0 {
+        return Err(DevCaError.IdentityKeyInsecure(InsecurePath.new(path, mode, is_dir)))
+    }
     Ok()
 }
 
-fn read_small(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!?List(u8) {
+fn read_small(fs: &Fs, alloc: Allocator, @noescape path: []u8) DevCaError!?List(u8) {
     var f = match File.open(fs, path) {
         Ok(f) => f,
         Err(e) => {
             if is_kind(e, ErrorKind.NotFound) { return Ok(None) }
-            return Err(DevCaError.Io(e))
+            return Err(fs_err(FsOp.Read, path, e))
         },
     }
     var out = List(u8).init(alloc)
     var buf: [4096]u8 = [0u8] ** 4096
-    let r = read_into(&mut f, &mut buf, &mut out)
+    let r = read_into(&mut f, path, &mut buf, &mut out)
     let closed = f.close()
     match r {
         Ok(_) => {},
@@ -394,25 +674,30 @@ fn read_small(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!?List(u8) {
         Ok(_) => Ok(Some(out)),
         Err(e) => {
             out.deinit()
-            Err(DevCaError.Io(e))
+            Err(fs_err(FsOp.Read, path, e))
         },
     }
 }
 
-/// The bytes of the file `path` (a certificate or key; `Io(NotFound)` when missing).
-pub fn read_text(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!List(u8) {
+/// The bytes of the file `path` (a certificate or key; `Fs` with `NotFound` when missing).
+pub fn read_text(fs: &Fs, alloc: Allocator, @noescape path: []u8) DevCaError!List(u8) {
     match read_small(fs, alloc, path)? {
         Some(t) => Ok(t),
-        None => Err(DevCaError.Io(IoError.Os(NOT_FOUND))),
+        None => Err(fs_err(FsOp.Read, path, IoError.Os(sys.ENOENT))),
     }
 }
 
-// ENOENT.
-const NOT_FOUND: i32 = 2
-
-fn read_into(f: &mut File, buf: &mut [4096]u8, out: &mut List(u8)) DevCaError!void {
+fn read_into(
+    f: &mut File,
+    @noescape path: []u8,
+    buf: &mut [4096]u8,
+    out: &mut List(u8),
+) DevCaError!void {
     loop {
-        let n = f.read(buf)?
+        let n = match f.read(buf) {
+            Ok(n) => n,
+            Err(e) => return Err(fs_err(FsOp.Read, path, e)),
+        }
         if n == 0 { return Ok() }
         out.extend_from_slice(buf.slice(0, n) ?? return Ok())?
     }
@@ -423,9 +708,9 @@ fn read_into(f: &mut File, buf: &mut [4096]u8, out: &mut List(u8)) DevCaError!vo
 fn publish_new(
     fs: &Fs,
     alloc: Allocator,
-    dir: []u8,
-    path: []u8,
-    data: []u8,
+    @noescape dir: []u8,
+    @noescape path: []u8,
+    @noescape data: []u8,
     mode: u32,
 ) DevCaError!bool {
     var tmp = List(u8).init(alloc)
@@ -435,7 +720,10 @@ fn publish_new(
     var suffix: [TEMP_SUFFIX_BYTES]u8 = [0u8] ** TEMP_SUFFIX_BYTES
     os.getrandom_into(&mut suffix)?
     for b in suffix { push_hex(&mut tmp, b)? }
-    var f = File.open_with(fs, tmp.as_slice(), new_file_options(mode))?
+    var f = match File.open_with(fs, tmp.as_slice(), new_file_options(mode)) {
+        Ok(f) => f,
+        Err(e) => return Err(fs_err(FsOp.Write, tmp.as_slice(), e)),
+    }
     let written = write_synced(&mut f, data)
     let closed = f.close()
     var r: DevCaError!bool = Ok(true)
@@ -446,12 +734,12 @@ fn publish_new(
                 Err(e) => if is_kind(e, ErrorKind.AlreadyExists) {
                     r = Ok(false)
                 } else {
-                    r = Err(DevCaError.Io(e))
+                    r = Err(fs_err(FsOp.Publish, path, e))
                 },
             },
-            Err(e) => { r = Err(DevCaError.Io(e)) },
+            Err(e) => { r = Err(fs_err(FsOp.Write, tmp.as_slice(), e)) },
         },
-        Err(e) => { r = Err(DevCaError.Io(e)) },
+        Err(e) => { r = Err(fs_err(FsOp.Write, tmp.as_slice(), e)) },
     }
     let _ = fs.remove_file(tmp.as_slice())
     r
@@ -486,7 +774,7 @@ fn load_or_create_key(fs: &Fs, alloc: Allocator, dir: []u8, path: []u8) DevCaErr
         Ok(false) => {
             // Another process created the CA first: use its key.
             key.deinit()
-            Ok(read_key(fs, alloc, path)? ?? return Err(DevCaError.Io(IoError.Short)))
+            Ok(read_key(fs, alloc, path)? ?? return Err(fs_err(FsOp.Read, path, IoError.Short)))
         },
         Err(e) => {
             key.deinit()
@@ -495,15 +783,15 @@ fn load_or_create_key(fs: &Fs, alloc: Allocator, dir: []u8, path: []u8) DevCaErr
     }
 }
 
-fn read_key(fs: &Fs, alloc: Allocator, path: []u8) DevCaError!?PrivateKey {
+fn read_key(fs: &Fs, alloc: Allocator, @noescape path: []u8) DevCaError!?PrivateKey {
     let meta = match fs.stat(path) {
         Ok(m) => m,
         Err(e) => {
             if is_kind(e, ErrorKind.NotFound) { return Ok(None) }
-            return Err(DevCaError.Io(e))
+            return Err(fs_err(FsOp.Stat, path, e))
         },
     }
-    check_private(meta.mode())?
+    check_private(path, meta.mode(), false)?
     var text = read_small(fs, alloc, path)? ?? return Ok(None)
     let key = PrivateKey.from_pem(text.as_slice())
     wipe(&mut text)
@@ -594,9 +882,15 @@ test "the config directory: XDG_CONFIG_HOME, else HOME/.config, else NoIdentityH
     var a = config_dir(alloc, Some("/x/cfg"), Some("/home/u"))?
     defer a.deinit()
     testing.expect(a.as_slice() == "/x/cfg/charmi/rpc")?
+    var a2 = config_dir(alloc, Some("/x/cfg/"), Some("/home/u"))?
+    defer a2.deinit()
+    testing.expect(a2.as_slice() == "/x/cfg/charmi/rpc")?
     var b = config_dir(alloc, Some(""), Some("/home/u"))?
     defer b.deinit()
     testing.expect(b.as_slice() == "/home/u/.config/charmi/rpc")?
+    var b2 = config_dir(alloc, None, Some("/home/u/"))?
+    defer b2.deinit()
+    testing.expect(b2.as_slice() == "/home/u/.config/charmi/rpc")?
     testing.expect(is_no_home(config_dir(alloc, None, None)))?
 }
 
@@ -623,4 +917,41 @@ test "a release build refuses the dev CA unless it opts in" {
 test "leaves are reissued once half their lifetime is gone" {
     testing.expect(not DevCa.needs_reissue(1000 + LEAF_LIFETIME_SECS, 1000))?
     testing.expect(DevCa.needs_reissue(1000 + LEAF_LIFETIME_SECS, 1000 + REISSUE_MARGIN_SECS))?
+}
+
+test "DevCaError formats operation, path, error kind/errno, mode and crypto reason" {
+    let alloc = heap.page()
+    let fs_e = DevCaError.Fs(FsError.new(FsOp.CreateDir, "/tmp/ro/charmi", IoError.Os(sys.EACCES)))
+    testing.expect(fs_e.io_kind() == Some(ErrorKind.PermissionDenied))?
+    let fs_s = fmt("{}", &fs_e).to_string(alloc)?
+    defer fs_s.deinit()
+    testing.expect(fs_s.as_str().contains("create directory"))?
+    testing.expect(fs_s.as_str().contains("/tmp/ro/charmi"))?
+    testing.expect(fs_s.as_str().contains("permission denied"))?
+    testing.expect(fs_s.as_str().contains("XDG_CONFIG_HOME"))?
+
+    let dir_e = DevCaError.IdentityKeyInsecure(InsecurePath.new("/tmp/x/rpc", 493, true))
+    let dir_s = fmt("{}", &dir_e).to_string(alloc)?
+    defer dir_s.deinit()
+    testing.expect(dir_s.as_str().contains("0755"))?
+    testing.expect(dir_s.as_str().contains("chmod 700 /tmp/x/rpc"))?
+
+    let key_e = DevCaError.IdentityKeyInsecure(
+        InsecurePath.new("/tmp/x/rpc/dev-ca.key", 420, false),
+    )
+    let key_s = fmt("{}", &key_e).to_string(alloc)?
+    defer key_s.deinit()
+    testing.expect(key_s.as_str().contains("0644"))?
+    testing.expect(key_s.as_str().contains("chmod 600 /tmp/x/rpc/dev-ca.key"))?
+
+    let io_e = DevCaError.Io(IoError.Os(sys.ENOENT))
+    testing.expect(io_e.io_kind() == Some(ErrorKind.NotFound))?
+    let io_s = fmt("{}", &io_e).to_string(alloc)?
+    defer io_s.deinit()
+    testing.expect(io_s.as_str().contains("not found"))?
+
+    let cr_e = DevCaError.Crypto(CryptoError.BadEncoding)
+    let cr_s = fmt("{}", &cr_e).to_string(alloc)?
+    defer cr_s.deinit()
+    testing.expect(cr_s.as_str().contains("malformed PEM or DER encoding"))?
 }
