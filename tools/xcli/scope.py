@@ -10,8 +10,23 @@ import sys
 
 from xcli.common import ROOT
 
-# OOMPolicy=continue: a process over the cap is killed alone; by default systemd then stops the whole scope.
-SLICE_PROPS = ["-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G", "-p", "OOMPolicy=continue", "-p", "CPUWeight=1000"]
+DEFAULT_MEMORY_MAX = "8G"
+# `CHARMI_MEMORY_MAX` raises the cap for one command, only for full-LTO links of charmc or clang (about 9-12 GB;
+# the user approved it on 2026-11-19): `CHARMI_MEMORY_MAX=14G ./x ...`.  Higher values are refused.
+MEMORY_MAX_CHOICES = ("8G", "10G", "12G", "14G")
+
+
+def memory_max() -> str:
+    want = os.environ.get("CHARMI_MEMORY_MAX", "").strip() or DEFAULT_MEMORY_MAX
+    if want not in MEMORY_MAX_CHOICES:
+        sys.exit(f"x: CHARMI_MEMORY_MAX={want} is not one of {', '.join(MEMORY_MAX_CHOICES)}")
+    return want
+
+
+def slice_props() -> list[str]:
+    # OOMPolicy=continue: a process over the cap is killed alone; by default systemd then stops the whole scope.
+    return ["-p", "MemoryMax=" + memory_max(), "-p", "MemorySwapMax=2G", "-p", "OOMPolicy=continue",
+            "-p", "CPUWeight=1000"]
 SYSTEMD_RUN = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice"]
 ALREADY_INSIDE = "/charmi.slice/"
 
@@ -34,13 +49,14 @@ def scope_prefix(nested: bool = False) -> list[str]:
     start a scope (no user bus: ssh without a session, containers, cron)."""
     if not sys.platform.startswith("linux") or not shutil.which("systemd-run"):
         return []
-    if not nested and inside_slice():
+    # a raised cap needs its own scope: the one we are in has the default
+    if not nested and inside_slice() and memory_max() == DEFAULT_MEMORY_MAX:
         return []
-    prefix = [*SYSTEMD_RUN, *SLICE_PROPS, "--"]
+    prefix = [*SYSTEMD_RUN, *slice_props(), "--"]
     probe = subprocess.run(prefix + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     if probe.returncode == 0:
         return prefix
-    print("warning: systemd-run cannot start a user scope (no user bus?); running WITHOUT the 8G memory cap",
+    print("warning: systemd-run cannot start a user scope (no user bus?); running WITHOUT the " + memory_max() + " memory cap",
           file=sys.stderr)
     return []
 

@@ -247,7 +247,8 @@ class XTestArgsTests(unittest.TestCase):
 class ScopeHelperTests(unittest.TestCase):
     """B5: one charmi_scope helper that falls back when systemd-run cannot start a scope."""
 
-    def scope(self, shim: str | None, cgroup_text: str = "0::/user.slice/x\n", arg: str = "") -> subprocess.CompletedProcess[str]:
+    def scope(self, shim: str | None, cgroup_text: str = "0::/user.slice/x\n", arg: str = "",
+              mem: str = "") -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as d:
             bindir = os.path.join(d, "bin")
             os.makedirs(bindir)
@@ -263,6 +264,8 @@ class ScopeHelperTests(unittest.TestCase):
             with open(cgroup, "w", encoding="utf-8") as f:
                 f.write(cgroup_text)
             env = {"CHARMI_CGROUP_FILE": cgroup, "PATH": bindir if shim is None else bindir + ":/usr/bin:/bin"}
+            if mem:
+                env["CHARMI_MEMORY_MAX"] = mem
             return sh(f'. "{LIB_SH}"; charmi_scope {arg}; echo "[$SCOPE]"', env=env)
 
     def test_missing_user_bus_falls_back_with_a_warning(self) -> None:
@@ -275,6 +278,13 @@ class ScopeHelperTests(unittest.TestCase):
         self.assertTrue(p.stdout.startswith("[systemd-run --user --scope -q --slice=charmi.slice"), p.stdout)
         self.assertIn("MemoryMax=8G", p.stdout)
         self.assertEqual(p.stderr, "")
+
+    def test_a_raised_cap_for_lto_links_gets_its_own_scope(self) -> None:
+        in_slice = "0::/user.slice/charmi.slice/run-1.scope\n"
+        p = self.scope("#!/bin/sh\nexit 0\n", in_slice, mem="14G")
+        self.assertIn("MemoryMax=14G", p.stdout)
+        refused = self.scope("#!/bin/sh\nexit 0\n", mem="64G")
+        self.assertIn("not one of", refused.stderr)
 
     def test_already_in_the_slice_needs_no_scope_unless_nested(self) -> None:
         in_slice = "0::/user.slice/charmi.slice/run-1.scope\n"
