@@ -40,6 +40,7 @@ import deps  # noqa: E402
 import libcxx_build  # noqa: E402
 import llvm_static_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
+import llvm_libc_overlay_build  # noqa: E402
 import staticlink  # noqa: E402
 import targets  # noqa: E402
 import wasi_sdk  # noqa: E402
@@ -159,6 +160,18 @@ def darwin_llvm_step(target: str, arch: str) -> Step:
                          lambda: built_against_libc(entry, HOST, root))
 
 
+def darwin_libc_overlay_step(target: str) -> Step:
+    """macOS: LLVM-libc overlay (libllvmlibc.a) linked ahead of libSystem (tools/llvm_libc_overlay_build.py)."""
+    root = llvm_libc_overlay_build.cache_root()
+
+    def where() -> tuple[str, str]:
+        found = llvm_libc_overlay_build.find_overlay(root)
+        if found:
+            return found, ""
+        return "", "not built (" + llvm_libc_overlay_build.entry_path(root, lto=True) + ")"
+    return runtimes_step(target, "llvm-libc overlay aarch64-macos", llvm_libc_overlay_build.ENTRY, ["--lto"], where)
+
+
 def c_lib_step(target: str, lib: cdep_build.Lib, arch: str) -> Step:
     """The entry of a `build = "c-sources"` library of third_party/deps.toml (tools/cdep_build.py)."""
     root = cdep_build.cache_root()
@@ -197,7 +210,8 @@ def steps_for(target: str, host: str) -> list[Step]:
         if target == host:  # charmc's own LLVM: its tablegens run on the build host
             out += charmc_llvm_steps(target, arch)
     elif target == host:  # macOS: its programs link libSystem dynamically, the libraries statically
-        out += [awslc_step(target, HOST)] + c_lib_steps(target, "macos", HOST) + [darwin_llvm_step(target, arch)]
+        out += ([darwin_llvm_step(target, arch), darwin_libc_overlay_step(target), awslc_step(target, HOST)]
+                + c_lib_steps(target, "macos", HOST))
     if target == host:
         out.append(seed_step(target))
     return out

@@ -3732,6 +3732,19 @@ pub fn c_facts_of(
     // the bootstrap measures them with the host's cc and passes them in.
     let given = env.vars().get("CHARMI_C_FACTS") ?? ""
     if given.len > 0 { return given_c_facts(given, errno_name, spawn_chdir) }
+    if targets.os_of_triple(triple) == targets.MACOS and
+        targets.arch_of_triple(triple) == targets.AARCH64 {
+        // libSystem's facts are its stable ABI (targets.MACOS_AARCH64_C_LAYOUT): no C preprocessor runs, so
+        // charmc builds for macOS with no clang or SDK headers.  `addchdir` is the POSIX name, which the LLVM-libc
+        // overlay defines (libSystem has it only from macOS 26; macos_lld_link requires the overlay).
+        errno_name.clear()
+        errno_name.extend_from_slice("__error")?
+        spawn_chdir.clear()
+        spawn_chdir.extend_from_slice(cheaders.SPAWN_CHDIR)?
+        facts.layout_ok = true
+        facts.layout = targets.MACOS_AARCH64_C_LAYOUT
+        return Ok(facts)
+    }
     var words = List([]u8).init(errno_name.alloc)
     errdefer words.deinit()
     linker_command(env, &mut words)?
@@ -5056,6 +5069,116 @@ pub fn link(
 // debug map names (`-oso_prefix`: relative to the temporary directory):
 // `dsymutil` copies it into OUTPUT.dSYM before the object is removed.  Only
 // on a macOS host linking for macOS, with dsymutil on PATH (Xcode's tools).
+fn macos_sdk_root(env: &Env, out: &mut List(u8), ds: &mut Diagnostics) Abort!void {
+    let sr = strip(env.vars().get("SDKROOT") ?? "")
+    if sr.len > 0 {
+        put(out, sr)?
+        return Ok()
+    }
+    var cmd = List(u8).init(ds.alloc())
+    defer cmd.deinit()
+    word(&mut cmd, "xcrun")?
+    word(&mut cmd, "--sdk")?
+    word(&mut cmd, "macosx")?
+    word(&mut cmd, "--show-sdk-path")?
+    var text = List(u8).init(ds.alloc())
+    defer text.deinit()
+    let st = run_capture(env, cmd.as_slice(), &mut text, ds)?
+    if st is Some(c) and c == 0 {
+        let s = strip(text.as_slice())
+        if s.len > 0 {
+            put(out, s)?
+            return Ok()
+        }
+    }
+    put(out, "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")?
+    Ok()
+}
+
+fn macos_sdk_version(env: &Env, sdk_root: []u8, out: &mut List(u8)) mem.AllocError!void {
+    var p = List(u8).init(out.alloc)
+    defer p.deinit()
+    p.extend_from_slice(sdk_root)?
+    p.extend_from_slice("/SDKSettings.json")?
+    var buf = List(u8).init(out.alloc)
+    defer buf.deinit()
+    if env.fs().read_into(p.as_slice(), &mut buf).is_err() {
+        out.extend_from_slice(targets.MACOS_MIN)?
+        return Ok()
+    }
+    let data = buf.as_slice()
+    // SDKSettings.json's top-level `"Version":"27.2"` (the SDK version lld records in LC_BUILD_VERSION).
+    let needle: []u8 = "\"Version\":\""
+    if mem.index_of_slice(u8, data, needle) is Some(at_) {
+        let rest = cheaders.sub(data, at_ +% needle.len, data.len)
+        let end = mem.index_of(u8, rest, 34) ?? 0
+        if end > 0 {
+            out.extend_from_slice(cheaders.sub(rest, 0, end))?
+            return Ok()
+        }
+    }
+    out.extend_from_slice(targets.MACOS_MIN)?
+    Ok()
+}
+
+fn macos_lld_link(
+    env: &Env,
+    full_triple: []u8,
+    obj_path: []u8,
+    bitcode: []u8,
+    output: []u8,
+    libs: []u8,
+    link_args: []u8,
+    tmpdir: []u8,
+    triple: ?[]u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    var sdk_root = List(u8).init(ds.alloc())
+    defer sdk_root.deinit()
+    macos_sdk_root(env, &mut sdk_root, ds)?
+    var sdk_ver = List(u8).init(ds.alloc())
+    defer sdk_ver.deinit()
+    macos_sdk_version(env, sdk_root.as_slice(), &mut sdk_ver)?
+    var overlay = List(u8).init(ds.alloc())
+    defer overlay.deinit()
+    // Required: it defines the POSIX names libSystem lacks before macOS 26 (posix_spawn_file_actions_addchdir).
+    if not staticlink.find_macos_libc_overlay(env, &mut overlay)? {
+        missing_vendored(env, ds, "llvmlibc", "tools/llvm_libc_overlay_build.py --lto", "aarch64-macos")?
+        return Ok(false)
+    }
+    var bc_path = List(u8).init(ds.alloc())
+    defer bc_path.deinit()
+    if bitcode.len > 0 {
+        put(&mut bc_path, obj_path)?
+        put(&mut bc_path, ".bc")?
+        if not write_object(env, bitcode, bc_path.as_slice(), ds)? { return Ok(false) }
+    }
+    var cmd = List(u8).init(ds.alloc())
+    defer cmd.deinit()
+    let arch = targets.arch_text(targets.arch_of_triple(full_triple))
+    staticlink.macos_lld_link_command(
+        arch,
+        targets.MACOS_MIN,
+        sdk_root.as_slice(),
+        sdk_ver.as_slice(),
+        tmpdir,
+        if bitcode.len > 0 { bc_path.as_slice() } else { obj_path },
+        output,
+        link_args,
+        libs,
+        overlay.as_slice(),
+        if bitcode.len > 0 { LTO_LINK_ARGS } else { "" },
+        &mut cmd,
+    )?
+    var text = List(u8).init(ds.alloc())
+    defer text.deinit()
+    let code = lld.link(ds.alloc(), lld.MACHO, cmd.as_slice(), &mut text)?
+    if bitcode.len > 0 { _ = env.fs().remove_file(bc_path.as_slice()) }
+    if code == 0 { return Ok(true) }
+    let _ = link_failed(env, ds, code, cmd.as_slice(), text.as_slice(), triple)?
+    Ok(false)
+}
+
 fn macos_dsym(
     env: &Env,
     triple: ?[]u8,
@@ -5174,7 +5297,23 @@ fn link_in(
         word2(&mut words, "--target=", tg)?
     }
     // The dynamic link is macOS's (libSystem only): every Linux build is static (settle_target).
-    let os = targets.os_of_triple(if tg.len > 0 { tg } else { targets.host_triple_guess() })
+    let full_t = if tg.len > 0 { tg } else { targets.host_triple_guess() }
+    let os = targets.os_of_triple(full_t)
+    if os == targets.MACOS and in_process_lld(env) {
+        cc.deinit()
+        return macos_lld_link(
+            env,
+            full_t,
+            obj_path,
+            bitcode,
+            output,
+            libs,
+            link_args,
+            tmpdir,
+            triple,
+            ds,
+        )
+    }
     if tg.len > 0 and os == targets.MACOS {
         // Every darwin build targets macOS 11 (D-383).
         word2(&mut words, "-mmacosx-version-min=", targets.MACOS_MIN)?
@@ -5209,6 +5348,14 @@ fn link_in(
             word(&mut words, "-Wl,-reproducible")?
         }
     }
+    if os == targets.MACOS {
+        // Ahead of `-lm` (which on macOS is a symlink to libSystem.tbd) and implicit `-lSystem`.
+        var overlay = List(u8).init(ds.alloc())
+        defer overlay.deinit()
+        if staticlink.find_macos_libc_overlay(env, &mut overlay)? {
+            word(&mut words, overlay.as_slice())?
+        }
+    }
     for word in cheaders.words(libs) {
         word2(&mut words, "-l", word)?
     }
@@ -5236,11 +5383,11 @@ const LTO_LINK_ARGS: []u8 = "--fat-lto-objects\x00"
 /// Linux build that links in process and keeps no object of its own (`--emit-obj`).
 fn lto_wanted(env: &Env, opts: &Options, triple: []u8) bool {
     let t = if triple.len > 0 { triple } else { targets.host_triple_guess() }
+    let os = targets.os_of_triple(t)
     opts.lto and
-        (opts.static ?? false) and
         opts.emit_obj_path.is_none() and
         in_process_lld(env) and
-        targets.os_of_triple(t) == targets.LINUX
+        ((os == targets.LINUX and (opts.static ?? false)) or os == targets.MACOS)
 }
 
 /// True when a static link runs charmc's own lld in process (lld.charmi): always in a native charmc, unless
