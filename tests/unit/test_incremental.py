@@ -823,6 +823,40 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(later.program, "0\n147 7 104 11 42\n")
         self.assertIn("N013", later.err)
 
+    def test_unrelated_vendored_entry_does_not_invalidate_build_cache(self) -> None:
+        # Adding or updating an unused vendored library (sqlite, aws-lc, ...) in the shared
+        # LLVM-libc cache must not invalidate build cache entries of programs that do not link it.
+        if platform.system() != "Linux":
+            self.skipTest("Linux static LLVM-libc cache test")
+        from tools import staticlink
+        arch = targets.host_triple_guess().split("-")[0]
+        libc_dir, why = staticlink.find_libc(arch, None)
+        if not libc_dir:
+            self.skipTest(f"no host LLVM-libc: {why}")
+        recipe = staticlink.libc_recipe(libc_dir)
+        lab = Lab(self)
+        tool_cache = lab.path("llvm-libc")
+        os.makedirs(tool_cache)
+        os.symlink(libc_dir, os.path.join(tool_cache, os.path.basename(libc_dir)))
+        env = {"CHARMI_LLVM_LIBC_CACHE": tool_cache}
+        cold = lab.build(env=env)
+        self.assertEqual((cold.rc, cold.program), (0, "0\n" + EXPECT), cold.err)
+        self.assertEqual(hits(cold), (0, 1))
+        self.assertEqual(hits(lab.build(env=env)), (1, 0))
+        # A brand-new complete sqlite entry appears in the shared tool cache (as when another
+        # build or test unpacks an embedded vendored library in parallel).
+        sqlite_dir = os.path.join(tool_cache, f"sqlite-3.99.0-{arch}-ffffffffffff")
+        os.makedirs(os.path.join(sqlite_dir, "lib"))
+        with open(os.path.join(sqlite_dir, "lib", "libsqlite3.a"), "wb") as fh:
+            fh.write(b"!<arch>\n")
+        with open(os.path.join(sqlite_dir, "VERSION"), "w", encoding="utf-8") as fh:
+            fh.write(f"sqlite 3.99.0 ({arch}, libc {recipe}, recipe ffffffffffff)\n")
+        with open(os.path.join(sqlite_dir, "COMPLETE"), "w", encoding="utf-8") as fh:
+            fh.write("ok\n")
+        again = lab.build(env=env)
+        self.assertEqual((again.rc, again.program), (0, "0\n" + EXPECT), again.err)
+        self.assertEqual(hits(again), (1, 0))
+
 
 class StoreTests(unittest.TestCase):
     def entries(self, lab: Lab, ns: str) -> list[str]:
