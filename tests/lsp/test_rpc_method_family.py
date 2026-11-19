@@ -73,6 +73,12 @@ class RpcMethodFamilyLspTest(unittest.TestCase):
         self.assertIn(SIGNATURE, text)
         self.assertIn("Reads one key.", text)
 
+    def test_hover_on_server_shows_nominal_service_name(self) -> None:
+        line, ch = find(PROGRAM, "server: &mut rpc.Server", 0, 1)
+        text = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+        self.assertIn("std.rpc.Server(std.rpc.Bound(Kv, Store))", text)
+        self.assertNotIn("{struct@", text)
+
 
 if __name__ == "__main__":
     unittest.main()
