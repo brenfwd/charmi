@@ -15,10 +15,11 @@ charmi_scope() {
     if [ "${1:-}" != nested ] && [ "$_charmi_mem" = 8G ] && grep -q '/charmi\.slice/' "${CHARMI_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null; then
         return 0
     fi
-    # CHARMI_CPU_WEIGHT: the merge queue's gate asks for 10000, so lane builds do not slow the one gate everyone waits on.
+    # CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT: lane work defaults to 100 (tools/xcli/scope.py LANE_WEIGHT); the train's
+    # runner asks for 10000, so lane builds do not slow the one gate everyone waits on.
     # OOMPolicy=continue: a process over the cap is killed alone (its test fails with 137); by default systemd then
     # stops the whole scope, and a gate ended as "VERIFY full=143" with no failing test (2026-11-15).
-    _charmi_props="-p MemoryMax=$_charmi_mem -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=${CHARMI_CPU_WEIGHT:-1000}"
+    _charmi_props="-p MemoryMax=$_charmi_mem -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=${CHARMI_CPU_WEIGHT:-100} -p IOWeight=${CHARMI_IO_WEIGHT:-100}"
     # shellcheck disable=SC2086
     if systemd-run --user --scope -q --slice=charmi.slice $_charmi_props -- true >/dev/null 2>&1; then
         SCOPE="systemd-run --user --scope -q --slice=charmi.slice $_charmi_props --"

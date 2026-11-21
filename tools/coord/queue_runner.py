@@ -48,7 +48,11 @@ IDLE_SECONDS = 1800
 QUEUE_LANE = "queue"  # the runner's worktree (charmi-queue) and gate log directory (./x why queue)
 INTEG = "integ"  # the train's branch on origin
 PUSH_POLL = 30  # seconds between looks at origin/integ while a red train waits for its fixer
-GATE_CPU_WEIGHT = "10000"  # cgroup v2 maximum; lane scopes have 1000
+# cgroup v2 weights (1..10000): the runner's service and the scopes its stages make get the maximum, lane scopes
+# (tools/xcli/scope.py, lib.sh) 100 and master-ci 100, so the one gate everyone waits on is not starved by lane work.
+GATE_CPU_WEIGHT = "10000"
+GATE_IO_WEIGHT = "10000"
+GATED_KEEP = 40  # gated-tree records kept for master-ci
 GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
 
 
@@ -261,7 +265,8 @@ Slice=charmi.slice
 MemoryMax=8G
 MemorySwapMax=2G
 OOMPolicy=continue
-CPUWeight=1000
+CPUWeight={GATE_CPU_WEIGHT}
+IOWeight={GATE_IO_WEIGHT}
 Restart=on-failure
 RestartSec=30
 
@@ -325,6 +330,7 @@ class Steps:
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{QUEUE_LANE}")
         # Every lane waits on this one gate: its scopes get ten times a lane build's share of the CPUs (lib.sh).
         os.environ.setdefault("CHARMI_CPU_WEIGHT", GATE_CPU_WEIGHT)
+        os.environ.setdefault("CHARMI_IO_WEIGHT", GATE_IO_WEIGHT)
 
     def sh(self, stage: str, *argv: str, env: dict | None = None, timeout: int = 7200) -> tuple[bool, str]:
         """Run one stage; its output goes to log_dir/train-STAGE.out, with a `GATE FAILED` line when it is red."""
@@ -521,6 +527,30 @@ def await_fix(worktree: str, steps) -> None:
     log(f"PUSHED origin/{INTEG} {tip[:9]} -> {new[:9]}: the train starts again from preflight")
 
 
+def gated_dir() -> str:
+    return os.path.join(queue_dir(), "gated")
+
+
+def record_gated(worktree: str, gate_output: str) -> None:
+    """Record that HEAD's tree passed the full gate, for master-ci (tools/master_ci.sh record_if_gated): a master
+    with this tree is GREEN by this gate and is not run again.  The file `gated/<tree>` holds the gated commit, then
+    the gate's summary (its logs go with the next train).  Only the newest GATED_KEEP records are kept."""
+    tree = git(worktree, "rev-parse", "HEAD^{tree}").stdout.strip()
+    if not tree:
+        return
+    os.makedirs(gated_dir(), exist_ok=True)
+    summary = [line for line in gate_output.splitlines()
+               if re.match(r"(BASE|HEAD|PATCHES|VERIFY|bootstrap|ci\.sh stage|  \S.* (PASS|FAIL|SKIP))", line)]
+    path = os.path.join(gated_dir(), tree)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(f"{rev(worktree, 'HEAD')} gate {now()} (./x why {QUEUE_LANE})\n" + "".join(f"{line}\n" for line in summary[-40:]))
+    os.replace(path + ".tmp", path)
+    records = sorted(glob.glob(os.path.join(gated_dir(), "*")), key=os.path.getmtime, reverse=True)
+    for old in records[GATED_KEEP:]:
+        with contextlib.suppress(OSError):
+            os.remove(old)
+
+
 def run_stages(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
     """preflight, regen, spot checks, full gate on HEAD (= origin/integ); ("", "") when all are green, else the
     first red stage and its output.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts)."""
@@ -536,6 +566,8 @@ def run_stages(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
         # (2026-11-18, 5 green gates of bugs-b after a master push).  A failed push means a fixer did push.
         if rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
             return "push", f"pushing the {name} commit to origin/{INTEG} failed: someone pushed meanwhile"
+        if name == "full gate":
+            record_gated(worktree, out)
         log(f"PASS {name} at {short(worktree)}")
     return "", ""
 

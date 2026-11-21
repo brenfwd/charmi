@@ -14,7 +14,7 @@ Everything that compiles or runs Charmi code goes through `./x` (`./x help` list
 a probe) is run as `./x run -- <command>`, or wrapped by hand:
 
 ```
-systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 -- <command>
+systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=100 -p IOWeight=100 -- <command>
 ```
 
 - Why: one OOM kill inside the session's scope ends every agent.  Lower `CHARMI_CI_JOBS` rather than raising a cap.

@@ -1,6 +1,7 @@
 """tools/xcli/scope.py: the idempotent charmi.slice entry (a fake /proc/self/cgroup and a fake systemd-run)."""
 
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -111,6 +112,29 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(wasm_build.scope(), [])
         written = "".join(c.args[0] for c in err.write.call_args_list)
         self.assertIn("WITHOUT the 8G memory cap", written)
+
+    def test_lane_scopes_get_a_low_weight_and_the_train_asks_for_more(self):
+        self.fake_systemd_run(0)
+        with self.env(OUTSIDE, CHARMI_CPU_WEIGHT="", CHARMI_IO_WEIGHT=""):
+            prefix = scope.scope_prefix()
+        self.assertIn("CPUWeight=" + scope.LANE_WEIGHT, prefix)
+        self.assertIn("IOWeight=" + scope.LANE_WEIGHT, prefix)
+        with self.env(OUTSIDE, CHARMI_CPU_WEIGHT="10000", CHARMI_IO_WEIGHT="10000"):  # the queue runner's stages
+            prefix = scope.scope_prefix(nested=True)
+        self.assertIn("CPUWeight=10000", prefix)
+        self.assertIn("IOWeight=10000", prefix)
+        with self.env(OUTSIDE, CHARMI_CPU_WEIGHT="0"), self.assertRaises(SystemExit):
+            scope.slice_props()
+
+    def test_the_shell_scope_has_the_same_weights(self):
+        self.fake_systemd_run(0)
+        lib = os.path.join(ROOT, "tools", "coord", "lib.sh")
+        for env, want in (({}, "CPUWeight=100 -p IOWeight=100"),
+                          ({"CHARMI_CPU_WEIGHT": "10000", "CHARMI_IO_WEIGHT": "10000"}, "CPUWeight=10000 -p IOWeight=10000")):
+            with self.env(OUTSIDE, **{"CHARMI_CPU_WEIGHT": "", "CHARMI_IO_WEIGHT": "", **env}):
+                done = subprocess.run(["/bin/sh", "-c", f'PATH="$PATH:/usr/bin:/bin"; . "{lib}"; charmi_scope; echo "$SCOPE"'],
+                                      capture_output=True, text=True, check=True, timeout=60)
+            self.assertIn(want, done.stdout)
 
     def test_wasm_build_explicit_bootstrap_scope_wins(self):
         self.fake_systemd_run(0)
