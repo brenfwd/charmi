@@ -22,6 +22,7 @@ import cir.Cir
 import codegen
 import codegen.rstart.self_relocation_ir
 import codegen.startup.wasi_stack_size
+import codegen.valgrind
 import csources
 import csyms
 import ct.value
@@ -834,6 +835,10 @@ pub const Options = struct {
     pub llvm_libc: ?[]u8,
     /// `--c-malloc` (Unset: `[build] c-malloc`, else Scudo; D-507).
     pub c_malloc: project.CMalloc,
+    /// `--sanitize=address` (decision sanitizers): AddressSanitizer instruments the code; linking needs its runtime.
+    pub sanitize_address: bool,
+    /// `--valgrind` (decision sanitizers): the link wraps the C allocator with Valgrind client requests (codegen.valgrind).
+    pub valgrind: bool,
     /// `--package-cache DIR` (D-424).
     pub package_cache: ?[]u8,
     /// `--locked` (`build`/`check`/`test`/`run`): require an up-to-date `charmi.lock`.
@@ -917,6 +922,8 @@ pub fn default_options() Options {
         pie: None,
         llvm_libc: None,
         c_malloc: project.CMalloc.Unset,
+        sanitize_address: false,
+        valgrind: false,
         package_cache: None,
         locked: false,
         search_paths: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
@@ -2445,6 +2452,10 @@ fn link_with(
     var args = List(u8).init(ds.alloc())
     defer args.deinit()
     put(&mut args, largs0)?
+    if opts.sanitize_address {
+        asan_link_refused(ds)?
+        return Ok(false)
+    }
     var ok = true
     if opts.static ?? false {
         ok = static_checks(env, opts, res, &mut libs, &mut args, &mut libc, ds)?
@@ -2454,6 +2465,9 @@ fn link_with(
             ok = vendored_dirs(env, ds, libs.as_slice(), staticlink.HOST_TARGET, "", &mut args)?
         }
     }
+    var vg_dir = List(u8).init(ds.alloc())
+    defer vg_dir.deinit()
+    if ok and opts.valgrind { ok = add_valgrind_wrappers(env, opts, &mut args, &mut vg_dir, ds)? }
     let largs = args.as_slice()
     let tg = opts.target ?? ""
     if ok and tg.len > 0 and targets.os_of_triple(tg) == targets.WASI {
@@ -2475,7 +2489,76 @@ fn link_with(
             ds,
         )?
     }
+    if vg_dir.len() > 0 { remove_valgrind_wrappers(env, vg_dir.as_slice()) }
     Ok(ok)
+}
+
+/// D014: `--sanitize=address` instruments the code (`--emit-obj FILE` writes the instrumented object) but cannot link yet (decision sanitizers).
+fn asan_link_refused(ds: &mut Diagnostics) Abort!void {
+    let msg = ds.text(
+        "`--sanitize=address` cannot link yet: AddressSanitizer's runtime is not built for Charmi's static executables",
+    )?
+    let id = ds.error("D014", msg, None, diagnostics.EMPTY)?
+    let n = ds.text(
+        "every Charmi executable links statically against LLVM-libc (no `libasan.so`, no `LD_PRELOAD`); compiler-rt's ASan runtime does not build against LLVM-libc yet",
+    )?
+    ds.add_note(id, n)?
+    let h = ds.text(
+        "for heap checking now, build with `--valgrind` and run the program under `valgrind`",
+    )?
+    ds.set_help(id, h)
+    Ok()
+}
+
+const VALGRIND_OBJECT: []u8 = "/valgrind.o"
+
+/// `--valgrind` (decision sanitizers): codegen.valgrind's object, in a temporary directory (`dir`), and `-Wl,--wrap=NAME` for
+/// each C allocator function it wraps, added to the link's `args`.
+fn add_valgrind_wrappers(
+    env: &Env,
+    opts: &Options,
+    args: &mut List(u8),
+    dir: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not temp_dir_or_d002(env, "charmc-valgrind-", "the Valgrind wrappers", dir, ds)? {
+        return Ok(false)
+    }
+    var path = List(u8).init(ds.alloc())
+    defer path.deinit()
+    put(&mut path, dir.as_slice())?
+    put(&mut path, VALGRIND_OBJECT)?
+    var ir = List(u8).init(ds.alloc())
+    defer ir.deinit()
+    valgrind.valgrind_ir(opts.target ?? targets.host_triple_guess(), &mut ir)?
+    if not write_ir_object(
+        env,
+        ir.as_slice(),
+        opts.target ?? targets.host_triple_guess(),
+        path.as_slice(),
+        ds,
+    )? {
+        return Ok(false)
+    }
+    word(args, path.as_slice())?
+    var w = List(u8).init(ds.alloc())
+    defer w.deinit()
+    for name in valgrind.WRAPPED {
+        w.clear()
+        put(&mut w, "-Wl,--wrap=")?
+        put(&mut w, name)?
+        word(args, w.as_slice())?
+    }
+    Ok(true)
+}
+
+fn remove_valgrind_wrappers(env: &Env, dir: []u8) void {
+    var path = List(u8).init(env.allocator())
+    defer path.deinit()
+    if put(&mut path, dir) is Ok(_) and put(&mut path, VALGRIND_OBJECT) is Ok(_) {
+        _ = env.fs().remove_file(path.as_slice())
+    }
+    _ = env.fs().remove_dir(dir)
 }
 
 // The checks of a static link before it runs (driver.do_stage's link arm).
@@ -2772,6 +2855,36 @@ pub const Settled = struct {
 /// else `[build] c-malloc`, else Scudo); Charmi in a dynamic build is
 /// D014, and so is `--leak-check=all` without it (D-512).  None after an
 /// error.
+/// D014 `msg` with `help`.
+fn d014_with_help(ds: &mut Diagnostics, msg: []u8, help: []u8) Abort!void {
+    let m = ds.text(msg)?
+    let id = ds.error("D014", m, None, diagnostics.EMPTY)?
+    let h = ds.text(help)?
+    ds.set_help(id, h)
+    Ok()
+}
+
+/// `--valgrind` (decision sanitizers) wraps C's own allocator, for a target Valgrind runs on; false after D014 otherwise.
+fn valgrind_settles(opts: &Options, charmi_malloc: bool, ds: &mut Diagnostics) Abort!bool {
+    if not valgrind.supported(opts.target ?? targets.host_triple_guess()) {
+        d014_with_help(
+            ds,
+            "`--valgrind` needs a Linux x86_64 or aarch64 target (Valgrind runs on no other Charmi target)",
+            "drop `--valgrind`, or build for `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`",
+        )?
+        return Ok(false)
+    }
+    if charmi_malloc {
+        d014_with_help(
+            ds,
+            "`--valgrind` wraps C's own allocator, which `--c-malloc=charmi` replaces",
+            "drop `--c-malloc=charmi` (or `[build] c-malloc = \"charmi\"`) for the Valgrind build",
+        )?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
 pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics) Abort!?Settled {
     var st = settle_target(env, path, opts, ds)? ?? return Ok(None)
     var facts = NO_FACTS
@@ -2795,6 +2908,7 @@ pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         ds.set_help(id, h)
         return Ok(None)
     }
+    if opts.valgrind and not valgrind_settles(opts, charmi, ds)? { return Ok(None) }
     var leak = opts.leak_check
     if unset_leak { leak = facts.leak_check }
     let all = match leak { project.LeakCheck.All => true, _ => false }
@@ -4078,6 +4192,7 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
             threads: 1,
             run_all: None,
             bitcode: false,
+            sanitize_address: false,
         }
         match emit_sharded(env, opts, res, &sin, ds)? {
             Some(ok) => return Ok(ok),
@@ -4095,10 +4210,11 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         want_ir: opts.emit_llvm_path.is_some(),
         ir_only: false,
         no_passes: false,
-        parts: if lto { 0 } else { split_parts(env, opts) },
+        parts: if lto or opts.sanitize_address { 0 } else { split_parts(env, opts) },
         threads: codegen_threads(env, opts),
         run_all: if opts.workers is Some(w) { Some(w.run_all) } else { None },
         bitcode: lto,
+        sanitize_address: opts.sanitize_address,
     }
     // The `obj` namespace of the build cache (spec 8.7, D-2000): LLVM runs
     // only when this IR text and these flags have no entry.
@@ -4166,6 +4282,7 @@ fn sharding_wanted(env: &Env, opts: &Options, ir_len: usize) bool {
     if ir_len < SHARD_MIN_IR and set != "1" { return false }
     opts.opt_level == 0 and
         not opts.debug and
+        not opts.sanitize_address and
         opts.use_cache and
         opts.emit_llvm_path.is_none() and
         opts.emit_llvm_raw_path.is_none() and
@@ -5774,11 +5891,15 @@ fn static_link(
 // The self-relocation entry's object for `triple` written to `path`.
 fn write_rstart(env: &Env, triple: []u8, path: []u8, ds: &mut Diagnostics) Abort!bool {
     var ir = List(u8).init(ds.alloc())
-    errdefer ir.deinit()
+    defer ir.deinit()
     self_relocation_ir(triple, &mut ir)?
+    write_ir_object(env, ir.as_slice(), triple, path, ds)
+}
+
+// The object of the hand-written module `ir` (no passes, `backend.self_relocation_object`) written to `path`.
+fn write_ir_object(env: &Env, ir: []u8, triple: []u8, path: []u8, ds: &mut Diagnostics) Abort!bool {
     var out = backend.emit_out(ds.alloc())
-    let r = backend.self_relocation_object(ds.alloc(), ir.as_slice(), triple, &mut out)
-    ir.deinit()
+    let r = backend.self_relocation_object(ds.alloc(), ir, triple, &mut out)
     let ok = match r {
         Ok(b) => b,
         Err(e) => {

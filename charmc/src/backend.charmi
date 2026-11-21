@@ -105,7 +105,9 @@ pub fn optimize(
 /// `default<O2>`'s two halves (`passes.split_pipeline`) when code generation may split
 /// (`EmitIn.parts`, with threads): the partitions then run the second half each.
 fn split_halves(tm: &target.TargetMachine, inp: EmitIn) ?passes.Halves {
-    if inp.parts == 0 or inp.run_all is None or inp.no_passes { return None }
+    if inp.parts == 0 or inp.run_all is None or inp.no_passes or inp.sanitize_address {
+        return None
+    }
     let Ok(t) = tm.triple() else { return None }
     let arch = targets.arch_of_triple(t.as_bytes())
     t.deinit()
@@ -228,6 +230,22 @@ pub const EmitIn = struct {
     /// `--release`'s full LTO: the optimized module's bitcode into `EmitOut.bitcode` too (in-process lld links it
     /// with the vendored libraries' bitcode; `object` stays for charmc's own symbol checks).
     pub bitcode: bool,
+    /// `--sanitize=address`: every function body is instrumented by AddressSanitizer (one
+    /// module, no partitions; the link adds the runtime).
+    pub sanitize_address: bool,
+}
+
+/// The attribute and the pass of AddressSanitizer (clang's `-fsanitize=address`): the pass
+/// instruments the functions with the attribute and runs after the optimization pipeline.
+const ASAN_ATTRIBUTE: []u8 = "sanitize_address"
+const ASAN_PASS: []u8 = "asan"
+
+/// Marks every function body of `m` for AddressSanitizer.
+fn mark_for_asan(m: &ir.Module) void {
+    var fns = m.functions()
+    while fns.next() is Some(f) {
+        if not f.is_declaration() { let _ = f.add_function_attribute(ASAN_ATTRIBUTE) }
+    }
 }
 
 /// Runs code generation's workers (D-2920): `work` of each of `boxes`, in place, on threads
@@ -377,6 +395,7 @@ pub fn self_relocation_object(
         threads: 1,
         run_all: None,
         bitcode: false,
+        sanitize_address: false,
     }
     emit_object(alloc, ir_text, inp, out)
 }
@@ -519,6 +538,7 @@ pub fn emit_parsed(
     }
     // A split build runs the module optimization half of the pipeline per partition.
     let halves = split_halves(tm, inp)
+    if inp.sanitize_address { mark_for_asan(m) }
     let passes_r: LlvmError!void = if inp.no_passes {
         Ok()
     } else {
@@ -528,6 +548,9 @@ pub fn emit_parsed(
         }
     }
     if passes_r is Err(e) { return passes_failed(e, msg, out) }
+    if inp.sanitize_address and run_half(m, tm, inp.level, ASAN_PASS, &mut msg) is Err(e) {
+        return passes_failed(e, msg, out)
+    }
     match m.verify(&mut msg) {
         Ok(_) => {},
         Err(LlvmError.OutOfMemory) => {
@@ -1182,6 +1205,7 @@ test "backend: emit_object makes an object and reports frame sizes" {
         threads: 1,
         run_all: None,
         bitcode: false,
+        sanitize_address: false,
     }
     let ok = emit_object(alloc, text, inp, &mut out)
     let good = match ok {
@@ -1214,6 +1238,7 @@ test "backend: a parse failure is D002's text" {
         threads: 1,
         run_all: None,
         bitcode: false,
+        sanitize_address: false,
     }
     let ok = emit_object(alloc, "define void @f( {", inp, &mut out)
     let refused = match ok {
