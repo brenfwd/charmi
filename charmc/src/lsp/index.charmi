@@ -380,7 +380,7 @@ pub const Index = linear struct {
     pub builtins: List(BuiltinRec),
     /// The branches of `comptime if`s, as `key_of` spans.
     ct_branches: List(u64),
-    /// Member accesses whose receiver type needs sema's (`build` retries them).
+    /// Member accesses whose receiver type needs sema's (`build` retries them); `LATE_CALL` marks a callee.
     late: List(u32),
     pub topics: List(TopicRef),
     /// The evaluated values of constant defs (`mark_consts`, D-1468).
@@ -393,6 +393,8 @@ pub const Index = linear struct {
     pub tools: List(ToolRec),
     /// The innermost pipeline whose right-hand side the walk is in.
     pipe: u32,
+    /// The callee of the call being walked (`x.len` in `x.len()`; NONE: none).
+    callee: u32,
     /// External defs (other files).
     exts: List(u32),
     /// The document's source file and its module (ModId; NONE: none).
@@ -433,6 +435,7 @@ pub const Index = linear struct {
             errdefers: List(ErrDeferRec).init(alloc),
             fors: List(ForRec).init(alloc),
             pipe: NONE,
+            callee: NONE,
             exts: List(u32).init(alloc),
             file: NONE,
             module: None,
@@ -760,7 +763,8 @@ fn register(ix: &mut Index, d: u32, owner: u32, top: bool) Abort!void {
     if d == NONE { return Ok() }
     let nm = ix.name(d)
     if owner != NONE {
-        if member_lookup(ix, owner, nm, 0) == NONE {
+        // A field and a method may share a name (`List`'s `len` and `len()`): both are members.
+        if find_member(ix, owner, nm, side_of(ix, d)) == NONE {
             ix.members.push(owner)?
             ix.members.push(d)?
         }
@@ -775,9 +779,33 @@ fn lookup_in(ix: &Index, ids: []u32, nm: []u8) u32 {
     NONE
 }
 
-/// Member `nm` of type def `t` (NONE if none).
+/// The bit of a `late` entry whose member access is a callee.
+const LATE_CALL: u32 = 0x8000_0000
+
+/// Which members `find_member` matches: any, data (fields, variants) or code (methods, functions, constants).
+const SIDE_ANY: u8 = 0
+const SIDE_DATA: u8 = 1
+const SIDE_CODE: u8 = 2
+
+fn side_of(ix: &Index, d: u32) u8 {
+    let k = kind_of_def(ix, d)
+    if k == K_FIELD or k == K_VARIANT { SIDE_DATA } else { SIDE_CODE }
+}
+
+/// Member `nm` of type def `t` (NONE if none); the first declared when a field and a method share the name.
 pub fn member_lookup(ix: &Index, t: u32, nm: []u8, depth: u32) u32 {
-    if t == NONE or depth > 16 { return NONE }
+    if depth > 16 { return NONE }
+    find_member(ix, t, nm, SIDE_ANY)
+}
+
+/// The member `nm` of `t` a call `x.nm()` names: a method before a same-named field.
+pub fn callee_lookup(ix: &Index, t: u32, nm: []u8) u32 {
+    let m = find_member(ix, t, nm, SIDE_CODE)
+    if m != NONE { m } else { find_member(ix, t, nm, SIDE_ANY) }
+}
+
+fn find_member(ix: &Index, t: u32, nm: []u8, side: u8) u32 {
+    if t == NONE { return NONE }
     // `t`, then the interfaces it embeds (phase 4g), breadth first.
     var todo: [32]u32 = [NONE] ** 32
     todo[0] = t
@@ -792,7 +820,7 @@ pub fn member_lookup(ix: &Index, t: u32, nm: []u8, depth: u32) u32 {
         while i +% 1 < ms.len {
             if *(ms.get(i) ?? break) == c {
                 let m = *(ms.get(i +% 1) ?? break)
-                if ix.name(m) == nm { return m }
+                if ix.name(m) == nm and (side == SIDE_ANY or side_of(ix, m) == side) { return m }
             }
             i = i +% 2
         }
@@ -842,7 +870,9 @@ fn collect_members(ix: &Index, t: u32, out: &mut List(u32), depth: u32) Abort!vo
         if *(ms.get(i) ?? break) == t {
             let m = *(ms.get(i +% 1) ?? break)
             var dup = false
-            for o in out.as_slice() { if ix.name(o) == ix.name(m) { dup = true } }
+            for o in out.as_slice() {
+                if ix.name(o) == ix.name(m) and side_of(ix, o) == side_of(ix, m) { dup = true }
+            }
             if not dup { out.push(m)? }
         }
         i = i +% 2
@@ -1394,10 +1424,7 @@ fn declare_ctor_type(
 ) Abort!void {
     let n = *(node_of(&an.res.ast, node) ?? return Ok())
     let Kind.FnDecl(f) = n.kind else { return Ok() }
-    let body = *(node_of(&an.res.ast, opt(f.body)) ?? return Ok())
-    let Kind.Block(b) = body.kind else { return Ok() }
-    let tail = b.tail ?? return Ok()
-    let v = unparen(&an.res.ast, tail.i.raw())
+    let v = ctor_result(&an.res.ast, opt(f.body))
     let vn = *(node_of(&an.res.ast, v) ?? return Ok())
     let k = match vn.kind {
         Kind.StructType(_) => K_STRUCT,
@@ -1411,6 +1438,28 @@ fn declare_ctor_type(
     ix.exts.push(ad)?
     declare_ext_body(ix, an, v, ad)?
     Ok()
+}
+
+/// The expression a type constructor's body `body` ends with: its tail (`{ struct { .. } }`), or the value of its
+/// last statement's `return` (`{ comptime if .. ; return linear struct { .. } }`, std's `List`, `Map`); else NONE.
+fn ctor_result(a: &Ast, body: u32) u32 {
+    let bn = *(node_of(a, body) ?? return NONE)
+    let Kind.Block(b) = bn.kind else { return NONE }
+    let stmts = a.list(b.stmts)
+    var end = match b.tail {
+        Some(t) => t.i.raw(),
+        None => {
+            if stmts.len == 0 { return NONE }
+            (*(stmts.get(stmts.len - 1) ?? return NONE)).i.raw()
+        },
+    }
+    var n = *(node_of(a, end) ?? return NONE)
+    if n.kind is Kind.ExprStmt(es) {
+        end = es.expr.i.raw()
+        n = *(node_of(a, end) ?? return NONE)
+    }
+    if n.kind is Kind.Return(r) { end = opt(r.value) }
+    unparen(a, end)
 }
 
 @recursive(max_depth = 8)
@@ -1763,6 +1812,7 @@ pub fn kind_of_def(ix: &Index, d: u32) u8 {
 @recursive(max_depth = 40)
 pub fn as_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
     if d == NONE or depth > 16 { return Ok(NONE) }
+    let d = follow(ix, d)
     let x = *(ix.defs.get(d as usize) ?? return Ok(NONE))
     if is_type_kind(x.kind) { return Ok(d) }
     if x.constraint != NONE { return Ok(x.constraint) }
@@ -1815,6 +1865,7 @@ pub fn type_def_of_expr(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u3
                 },
                 _ => NONE,
             }
+            let f = follow(ix, f)  // `import std.collections.List`: the constructor itself
             if f == NONE or kind_of_def(ix, f) != K_FN { return Ok(NONE) }
             let a = anon_def_in(ix, f, K_FN, false)?
             if a != NONE { return Ok(a) }
@@ -1971,10 +2022,15 @@ pub fn family_struct(an: &Analysis, ts: &types.Types, t: TypeId) ?TypeId {
 /// Whether member name `nm` is one a method family declares, which no source can spell.
 pub fn is_family_hidden(nm: []u8) bool { nm == ast.FAMILY_FN or nm == ast.FAMILY_FIELDS }
 
-fn member_of(ix: &Index, an: &Analysis, base: u32, nm: []u8) Abort!u32 {
+fn pick_member(ix: &Index, t: u32, nm: []u8, call: bool) u32 {
+    if call { callee_lookup(ix, t, nm) } else { member_lookup(ix, t, nm, 0) }
+}
+
+/// The member def `base.nm` names; `call`: it is called (`base.nm()`), so a method before a same-named field.
+fn member_of(ix: &Index, an: &Analysis, base: u32, nm: []u8, call: bool) Abort!u32 {
     let t = type_def_of_expr(ix, an, base, 0)?
     if t != NONE {
-        let m = member_lookup(ix, t, nm, 0)
+        let m = pick_member(ix, t, nm, call)
         if m != NONE { return Ok(m) }
     }
     let b = unparen(&an.res.ast, base)
@@ -1991,7 +2047,7 @@ fn member_of(ix: &Index, an: &Analysis, base: u32, nm: []u8) Abort!u32 {
     }
     let v = expr_type_def(ix, an, base, 0)?
     if v != NONE {
-        var m = member_lookup(ix, v, nm, 0)
+        var m = pick_member(ix, v, nm, call)
         if m == NONE { m = family_member(ix, an, v, nm)? }  // `kv.get(3)` through `fn [name in S]`
         let k = kind_of_def(ix, m)
         if m != NONE and (k == K_FIELD or k == K_METHOD or k == K_ASSOC_FN or k == K_ASSOC_CONST) {
@@ -2262,6 +2318,7 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             }
         },
         Kind.Field(f) => {
+            let call = ix.callee == e
             walk_expr(ix, an, f.base.i.raw())?
             let nm = sym_name(an, f.name)
             if module_of_expr(ix, an, f.base.i.raw())? is Some(m) {
@@ -2270,16 +2327,17 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
                     ref(ix, f.name_span, d, false)?
                 }
             } else {
-                let d = member_of(ix, an, f.base.i.raw(), nm)?
+                let d = member_of(ix, an, f.base.i.raw(), nm, call)?
                 if d == NONE and own(ix, f.name_span) {
                     // Retried once sema's types are linked (`link_hir`).
-                    ix.late.push(e)?
+                    ix.late.push(if call { e | LATE_CALL } else { e })?
                 } else {
                     ref(ix, f.name_span, d, false)?
                 }
             }
         },
         Kind.Call(c) => {
+            ix.callee = unparen(&an.res.ast, c.callee.i.raw())
             walk_expr(ix, an, c.callee.i.raw())?
             walk_list(ix, an, c.args)?
         },
@@ -2997,10 +3055,11 @@ pub fn build(ix: &mut Index, an: &Analysis) Abort!void {
     link_hir(ix, an)?
     var li: usize = 0
     while li < ix.late.len() {
-        let e = ix.late[li]
+        let call = ix.late[li] & LATE_CALL != 0
+        let e = ix.late[li] & ~LATE_CALL
         li = li + 1
         if node_of(&an.res.ast, e) is Some(n) and n.kind is Kind.Field(f) {
-            let d = member_of(ix, an, f.base.i.raw(), sym_name(an, f.name))?
+            let d = member_of(ix, an, f.base.i.raw(), sym_name(an, f.name), call)?
             ref(ix, f.name_span, d, false)?
         }
     }
@@ -3135,7 +3194,7 @@ fn link_for_methods(ix: &mut Index, an: &Analysis) Abort!void {
         i = i +% 1
         let via = tool_text(ix, r.via)
         if via.len == 0 { continue }
-        let d = member_of(ix, an, r.recv, via)?
+        let d = member_of(ix, an, r.recv, via, true)?
         if ix.fors.get_mut(i -% 1) is Some(x) { x.def = d }
     }
     Ok()
