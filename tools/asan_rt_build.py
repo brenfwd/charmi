@@ -46,7 +46,8 @@ SRC_DIRS = ("compiler-rt/lib/asan", "compiler-rt/lib/interception", "compiler-rt
 SRC_FILES = ("LICENSE.TXT",)
 # compiler-rt/lib/<dir>/<name>.cpp: the Linux sources of asan/CMakeLists.txt (RTAsan, RTAsan_cxx, the preinit
 # object), interception, sanitizer_common's (RTSanitizerCommon, ...LibcDep, ...Coverage, ...Symbolizer) and
-# lsan's common part (LSan is off: no stop-the-world, whose <sys/ptrace.h> LLVM-libc lacks on AArch64), without sanitizer_platform_limits_posix.cpp (glibc's types; the patch's
+# lsan's common part with stop-the-world (LeakSanitizer), the patches' ELF symbolizer, without
+# sanitizer_platform_limits_posix.cpp (glibc's types; the patch's
 # sanitizer_platform_limits_llvm_libc.cpp has what the runtime needs) and the assembly (the vfork interceptor and
 # the optimized check callbacks, which the instrumentation does not call).
 SOURCES = {
@@ -67,8 +68,8 @@ SOURCES = {
         "sancov_flags sanitizer_coverage_libcdep_new sanitizer_allocator_report sanitizer_chained_origin_depot "
         "sanitizer_stack_store sanitizer_stackdepot sanitizer_stacktrace sanitizer_stacktrace_libcdep "
         "sanitizer_stacktrace_printer sanitizer_symbolizer sanitizer_symbolizer_libbacktrace "
-        "sanitizer_symbolizer_libcdep sanitizer_symbolizer_markup sanitizer_symbolizer_posix_libcdep "
-        "sanitizer_symbolizer_report sanitizer_thread_history sanitizer_unwind_linux_libcdep"),
+        "sanitizer_symbolizer_elf sanitizer_symbolizer_libcdep sanitizer_symbolizer_markup sanitizer_symbolizer_posix_libcdep "
+        "sanitizer_stoptheworld_linux_libcdep sanitizer_symbolizer_report sanitizer_thread_history sanitizer_unwind_linux_libcdep"),
     "lsan": "lsan_common lsan_common_linux",
 }
 # compiler-rt's runtime flags (its cmake's SANITIZER_COMMON_CFLAGS): no exceptions, RTTI, builtins or

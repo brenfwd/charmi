@@ -1,0 +1,788 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deps <deps@localhost>
+Date: Thu, 1 Jan 1970 00:00:00 +0000
+Subject: [PATCH] [compiler-rt][asan] Static PIE over LLVM-libc: modules,
+ symbols, LSan, I/O
+
+With -DSANITIZER_LLVM_LIBC=1, on top of the static runtime:
+
+- DlIteratePhdr: LLVM-libc's dl_iterate_phdr reports the executable with a
+  zero load bias; a static PIE has one (PT_PHDR's address minus its link
+  address).  ListOfModules and LSan's global scan use it, so a frame shows
+  `binary+0xoffset` instead of `<unknown module>`.
+- sanitizer_symbolizer_elf.cpp: an in-process symbolizer that reads the
+  module's ELF symbol table (function+offset) and DWARF 2-5 line table
+  (file:line:column); the external symbolizer still follows it.
+- LeakSanitizer: stop-the-world is built (<linux/ptrace.h> on AArch64) and
+  GetTls returns the executable's PT_TLS block where LLVM-libc's init_tls
+  puts it, so LSan scans thread-locals.
+- The POSIX I/O interceptors that take a caller's buffer: read, pread,
+  readv, preadv, write, pwrite, writev, pwritev, recv, recvfrom, send,
+  sendto.
+---
+ compiler-rt/lib/lsan/lsan_common.h            |   2 -
+ compiler-rt/lib/lsan/lsan_common_linux.cpp    |   4 +-
+ .../sanitizer_common_interceptors.inc         |   2 +-
+ .../lib/sanitizer_common/sanitizer_linux.h    |  13 +
+ .../sanitizer_linux_libcdep.cpp               |  78 ++-
+ .../sanitizer_platform_interceptors.h         |  22 +
+ .../sanitizer_stoptheworld_linux_libcdep.cpp  |  12 +-
+ .../sanitizer_symbolizer_elf.cpp              | 467 ++++++++++++++++++
+ .../sanitizer_symbolizer_internal.h           |   6 +
+ .../sanitizer_symbolizer_posix_libcdep.cpp    |   6 +
+ 10 files changed, 600 insertions(+), 12 deletions(-)
+ create mode 100644 compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_elf.cpp
+
+diff --git a/compiler-rt/lib/lsan/lsan_common.h b/compiler-rt/lib/lsan/lsan_common.h
+index dfd66610..b399a242 100644
+--- a/compiler-rt/lib/lsan/lsan_common.h
++++ b/compiler-rt/lib/lsan/lsan_common.h
+@@ -36,8 +36,6 @@
+ // is missing. This caused a link error.
+ #if SANITIZER_ANDROID && (__ANDROID_API__ < 28 || defined(__arm__))
+ #  define CAN_SANITIZE_LEAKS 0
+-#elif SANITIZER_LLVM_LIBC  // no TLS bounds or stop-the-world over LLVM-libc yet
+-#  define CAN_SANITIZE_LEAKS 0
+ #elif (SANITIZER_LINUX || SANITIZER_APPLE) && (SANITIZER_WORDSIZE == 64) && \
+     (defined(__x86_64__) || defined(__mips64) || defined(__aarch64__) ||  \
+      defined(__powerpc64__) || defined(__s390x__))
+diff --git a/compiler-rt/lib/lsan/lsan_common_linux.cpp b/compiler-rt/lib/lsan/lsan_common_linux.cpp
+index 6fd54bbe..5420c3b5 100644
+--- a/compiler-rt/lib/lsan/lsan_common_linux.cpp
++++ b/compiler-rt/lib/lsan/lsan_common_linux.cpp
+@@ -96,7 +96,7 @@ static int ProcessGlobalRegionsCallback(struct dl_phdr_info *info, size_t size,
+ // Scans global variables for heap pointers.
+ void ProcessGlobalRegions(Frontier *frontier) {
+   if (!flags()->use_globals) return;
+-  dl_iterate_phdr(ProcessGlobalRegionsCallback, frontier);
++  DlIteratePhdr(ProcessGlobalRegionsCallback, frontier);
+ }
+ 
+ LoadedModule *GetLinker() { return linker; }
+@@ -134,7 +134,7 @@ static int LockStuffAndStopTheWorldCallback(struct dl_phdr_info *info,
+ void LockStuffAndStopTheWorld(StopTheWorldCallback callback,
+                               CheckForLeaksParam *argument) {
+   DoStopTheWorldParam param = {callback, argument};
+-  dl_iterate_phdr(LockStuffAndStopTheWorldCallback, &param);
++  DlIteratePhdr(LockStuffAndStopTheWorldCallback, &param);
+ }
+ 
+ } // namespace __lsan
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc b/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc
+index d04ee6b8..e9dddf57 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc
+@@ -987,7 +987,7 @@ INTERCEPTOR(long double, frexpl, long double x, int *exp) {
+ #  define INIT_FREXPL
+ #endif
+ 
+-#if SI_POSIX
++#if SI_POSIX || SANITIZER_LLVM_LIBC  // LLVM-libc: readv and writev
+ static void write_iovec(void *ctx, struct __sanitizer_iovec *iovec,
+                         SIZE_T iovlen, SIZE_T maxlen) {
+   for (SIZE_T i = 0; i < iovlen && maxlen; ++i) {
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_linux.h b/compiler-rt/lib/sanitizer_common/sanitizer_linux.h
+index 2f73dba3..24d55469 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_linux.h
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_linux.h
+@@ -26,7 +26,20 @@
+ struct link_map;  // Opaque type returned by dlopen().
+ struct utsname;
+ 
++#  if SANITIZER_LLVM_LIBC
++struct dl_phdr_info;
++#  endif
++
+ namespace __sanitizer {
++#  if SANITIZER_LLVM_LIBC
++typedef int (*DlIteratePhdrCallback)(struct dl_phdr_info *, uptr, void *);
++// dl_iterate_phdr with the executable's real load bias: LLVM-libc reports 0
++// for a static PIE (sanitizer_linux_libcdep.cpp).
++int DlIteratePhdr(DlIteratePhdrCallback callback, void *arg);
++#  else
++#    define DlIteratePhdr dl_iterate_phdr
++#  endif
++
+ // Dirent structure for getdents(). Note that this structure is different from
+ // the one in <dirent.h>, which is used by readdir().
+ struct linux_dirent;
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp
+index 97211c9d..863b16aa 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp
+@@ -552,6 +552,39 @@ extern "C" SANITIZER_WEAK_ATTRIBUTE void __libc_get_static_tls_bounds(void **,
+ #  endif
+ 
+ #  if !SANITIZER_GO
++#  if SANITIZER_LLVM_LIBC
++extern "C" char __ehdr_start[] __attribute__((weak));
++// The calling thread's static TLS block, which LSan scans for pointers: the
++// executable's PT_TLS segment where LLVM-libc's init_tls puts it (x86_64:
++// below the thread pointer, aligned; AArch64: after the 16-byte TCB, aligned).
++static void LlvmLibcStaticTls(uptr *addr, uptr *size) {
++  *addr = 0;
++  *size = 0;
++  auto *eh = (const ElfW(Ehdr) *)__ehdr_start;
++  if (!eh)
++    return;
++  auto *phdr = (const ElfW(Phdr) *)((const char *)eh + eh->e_phoff);
++  for (int i = 0; i < eh->e_phnum; i++) {
++    if (phdr[i].p_type != PT_TLS)
++      continue;
++    uptr align = Max<uptr>(phdr[i].p_align, 1);
++#    if defined(__x86_64__)
++    uptr tp;
++    asm("mov %%fs:0, %0" : "=r"(tp));
++    *size = RoundUpTo(phdr[i].p_memsz, align);
++    *addr = tp - *size;
++#    elif defined(__aarch64__)
++    const uptr kTcbSize = 16;
++    uptr tp;
++    asm("mrs %0, tpidr_el0" : "=r"(tp));
++    *addr = tp + RoundUpTo(kTcbSize, align);
++    *size = phdr[i].p_memsz;
++#    endif
++    return;
++  }
++}
++#  endif
++
+ static void GetTls(uptr *addr, uptr *size) {
+ #    if SANITIZER_ANDROID
+   if (&__libc_get_static_tls_bounds) {
+@@ -597,10 +630,7 @@ static void GetTls(uptr *addr, uptr *size) {
+   *addr = tp - pre_tcb_size;
+   *size = g_tls_size + pre_tcb_size;
+ #    elif SANITIZER_LLVM_LIBC
+-  // A static executable's TLS is never poisoned (ASan does not instrument
+-  // thread-locals) and there is no LSan to scan it: no range.
+-  *addr = 0;
+-  *size = 0;
++  LlvmLibcStaticTls(addr, size);
+ #    elif SANITIZER_FREEBSD || SANITIZER_LINUX || SANITIZER_SOLARIS
+   uptr align;
+   GetStaticTlsBoundary(addr, size, &align);
+@@ -718,6 +748,44 @@ void GetThreadStackAndTls(bool main, uptr *stk_begin, uptr *stk_end,
+ typedef ElfW(Phdr) Elf_Phdr;
+ #  endif
+ 
++#  if SANITIZER_LLVM_LIBC
++// LLVM-libc's dl_iterate_phdr reports the executable with a zero load bias,
++// which a static PIE does not have: the bias is where the program headers are
++// minus where PT_PHDR says they are linked (else the ELF header's address,
++// the first segment being linked at 0).
++extern "C" char __ehdr_start[] __attribute__((weak));
++static uptr ExecutableLoadBias(const dl_phdr_info *info) {
++  for (int i = 0; i < (int)info->dlpi_phnum; i++) {
++    if (info->dlpi_phdr[i].p_type == PT_PHDR)
++      return (uptr)info->dlpi_phdr - info->dlpi_phdr[i].p_vaddr;
++  }
++  return (uptr)__ehdr_start;
++}
++
++namespace {
++struct BiasedIteration {
++  DlIteratePhdrCallback callback;
++  void *arg;
++  bool first;
++};
++}  // namespace
++
++static int CallWithLoadBias(dl_phdr_info *info, size_t size, void *arg) {
++  auto *it = (BiasedIteration *)arg;
++  if (!it->first)
++    return it->callback(info, size, it->arg);
++  it->first = false;
++  dl_phdr_info executable = *info;
++  executable.dlpi_addr = ExecutableLoadBias(info);
++  return it->callback(&executable, size, it->arg);
++}
++
++int DlIteratePhdr(DlIteratePhdrCallback callback, void *arg) {
++  BiasedIteration it = {callback, arg, true};
++  return dl_iterate_phdr(CallWithLoadBias, &it);
++}
++#  endif
++
+ struct DlIteratePhdrData {
+   InternalMmapVectorNoCtor<LoadedModule> *modules;
+   bool first;
+@@ -795,7 +863,7 @@ static int dl_iterate_phdr_cb(dl_phdr_info *info, size_t size, void *arg) {
+ void ListOfModules::init() {
+   clearOrInit();
+   DlIteratePhdrData data = {&modules_, true};
+-  dl_iterate_phdr(dl_iterate_phdr_cb, &data);
++  DlIteratePhdr(dl_iterate_phdr_cb, &data);
+ }
+ 
+ void ListOfModules::fallbackInit() { clear(); }
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h b/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
+index 73c5b751..beb711bd 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
+@@ -736,6 +736,28 @@ SANITIZER_WEAK_IMPORT void *aligned_alloc(__sanitizer::usize __alignment,
+ #if SANITIZER_LLVM_LIBC
+ #  undef SANITIZER_INTERCEPT_SIGNAL_AND_SIGACTION
+ #  define SANITIZER_INTERCEPT_SIGNAL_AND_SIGACTION 0
++// The POSIX I/O functions that take a caller's buffer (their types are the
++// kernel's, not glibc's): an overflow into a system call is reported.
++#  undef SANITIZER_INTERCEPT_READ
++#  define SANITIZER_INTERCEPT_READ 1
++#  undef SANITIZER_INTERCEPT_PREAD
++#  define SANITIZER_INTERCEPT_PREAD 1
++#  undef SANITIZER_INTERCEPT_WRITE
++#  define SANITIZER_INTERCEPT_WRITE 1
++#  undef SANITIZER_INTERCEPT_PWRITE
++#  define SANITIZER_INTERCEPT_PWRITE 1
++#  undef SANITIZER_INTERCEPT_READV
++#  define SANITIZER_INTERCEPT_READV 1
++#  undef SANITIZER_INTERCEPT_WRITEV
++#  define SANITIZER_INTERCEPT_WRITEV 1
++#  undef SANITIZER_INTERCEPT_PREADV
++#  define SANITIZER_INTERCEPT_PREADV 1
++#  undef SANITIZER_INTERCEPT_PWRITEV
++#  define SANITIZER_INTERCEPT_PWRITEV 1
++#  undef SANITIZER_INTERCEPT_RECV_RECVFROM
++#  define SANITIZER_INTERCEPT_RECV_RECVFROM 1
++#  undef SANITIZER_INTERCEPT_SEND_SENDTO
++#  define SANITIZER_INTERCEPT_SEND_SENDTO 1
+ #endif
+ 
+ #endif  // #ifndef SANITIZER_PLATFORM_INTERCEPTORS_H
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp
+index 04f7d4ab..df16ef31 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp
+@@ -29,7 +29,13 @@
+ #include <sched.h> // for CLONE_* definitions
+ #include <stddef.h>
+ #include <sys/prctl.h> // for PR_* definitions
+-#include <sys/ptrace.h> // for PTRACE_* definitions
++#if SANITIZER_LLVM_LIBC && defined(__aarch64__)
++// LLVM-libc has no <sys/ptrace.h> or <sys/user.h> on AArch64: the kernel's
++// requests, and its struct user_pt_regs (<asm/ptrace.h>).
++#  include <linux/ptrace.h>
++#else
++#  include <sys/ptrace.h> // for PTRACE_* definitions
++#endif
+ #include <sys/types.h> // for pid_t
+ #include <sys/uio.h> // for iovec
+ #include <elf.h> // for NT_PRSTATUS
+@@ -39,7 +45,9 @@
+ // GLIBC 2.20+ sys/user does not include asm/ptrace.h
+ # include <asm/ptrace.h>
+ #endif
+-#include <sys/user.h>  // for user_regs_struct
++#if !(SANITIZER_LLVM_LIBC && defined(__aarch64__))
++#  include <sys/user.h>  // for user_regs_struct
++#endif
+ #  if SANITIZER_MIPS
+ // clang-format off
+ # include <asm/sgidefs.h>  // <asm/sgidefs.h> must be included before <asm/reg.h>
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_elf.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_elf.cpp
+new file mode 100644
+index 00000000..b902cf4e
+--- /dev/null
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_elf.cpp
+@@ -0,0 +1,467 @@
++//===-- sanitizer_symbolizer_elf.cpp --------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// An in-process symbolizer for a static executable over LLVM-libc, which can
++// link neither the internal (LLVM) symbolizer nor libbacktrace: it maps the
++// module's file and reads its ELF symbol table (the function and its offset)
++// and its DWARF line table, versions 2 to 5 (the file, line and column), when
++// the program was built with debug information.  No inlined frames, no data
++// symbols and no compressed debug sections: the external symbolizer, which
++// comes after it when one is found, answers what this one cannot.
++//
++//===----------------------------------------------------------------------===//
++
++#include "sanitizer_platform.h"
++
++#if SANITIZER_LLVM_LIBC
++#  include <link.h>
++
++#  include "sanitizer_file.h"
++#  include "sanitizer_symbolizer_internal.h"
++
++namespace __sanitizer {
++
++namespace {
++
++// DWARF constants (the DWARF 5 standard, 6.2 and 7.5.6).
++enum : u8 {
++  kLnsCopy = 1,
++  kLnsAdvancePc = 2,
++  kLnsAdvanceLine = 3,
++  kLnsSetFile = 4,
++  kLnsSetColumn = 5,
++  kLnsConstAddPc = 8,
++  kLnsFixedAdvancePc = 9,
++  kLneEndSequence = 1,
++  kLneSetAddress = 2,
++};
++enum : u64 { kLnctPath = 1, kLnctDirectoryIndex = 2 };
++enum : u64 {
++  kFormBlock2 = 0x03,
++  kFormBlock4 = 0x04,
++  kFormData2 = 0x05,
++  kFormData4 = 0x06,
++  kFormData8 = 0x07,
++  kFormString = 0x08,
++  kFormBlock = 0x09,
++  kFormBlock1 = 0x0a,
++  kFormData1 = 0x0b,
++  kFormSdata = 0x0d,
++  kFormStrp = 0x0e,
++  kFormUdata = 0x0f,
++  kFormData16 = 0x1e,
++  kFormLineStrp = 0x1f,
++};
++
++struct Bytes {
++  const u8 *data = nullptr;
++  uptr size = 0;
++};
++
++// A bounds-checked reader of DWARF's encodings; reading past the end sets
++// `bad` and yields zeros.
++struct Reader {
++  const u8 *p, *end;
++  bool bad = false;
++  Reader(const u8 *begin, const u8 *limit) : p(begin), end(limit) {}
++  bool more() const { return !bad && p < end; }
++  u64 fixed(uptr n) {
++    if (bad || (uptr)(end - p) < n) {
++      bad = true;
++      return 0;
++    }
++    u64 v = 0;
++    for (uptr i = 0; i < n; i++) v |= (u64)p[i] << (8 * i);
++    p += n;
++    return v;
++  }
++  u64 uleb() {
++    u64 v = 0;
++    for (unsigned shift = 0; shift < 64; shift += 7) {
++      u8 b = (u8)fixed(1);
++      v |= (u64)(b & 0x7f) << shift;
++      if (!(b & 0x80))
++        return v;
++    }
++    return v;
++  }
++  s64 sleb() {
++    u64 v = 0;
++    unsigned shift = 0;
++    u8 b;
++    do {
++      b = (u8)fixed(1);
++      if (shift < 64)
++        v |= (u64)(b & 0x7f) << shift;
++      shift += 7;
++    } while ((b & 0x80) && !bad);
++    if (shift < 64 && (b & 0x40))
++      v |= ~(u64)0 << shift;
++    return (s64)v;
++  }
++  const char *cstr() {
++    const char *s = (const char *)p;
++    while (p < end && *p) p++;
++    if (p >= end) {
++      bad = true;
++      return "";
++    }
++    p++;
++    return s;
++  }
++  void skip(uptr n) {
++    if (bad || (uptr)(end - p) < n)
++      bad = true;
++    else
++      p += n;
++  }
++};
++
++// One line-table row: where an instruction came from.
++struct Row {
++  u64 address;
++  u64 file;
++  int line;
++  int column;
++};
++
++// A line program's file names: directory and name strings, by index.
++struct FileTable {
++  static const uptr kMax = 1024;
++  const char *dirs[kMax];
++  uptr dir_count = 0;
++  const char *names[kMax];
++  u64 name_dir[kMax];
++  uptr name_count = 0;
++};
++
++class ElfSymbolizer final : public SymbolizerTool {
++ public:
++  bool SymbolizePC(uptr addr, SymbolizedStack *stack) override;
++  bool SymbolizeData(uptr addr, DataInfo *info) override { return false; }
++
++ private:
++  bool Load(const char *module);
++  bool FindFunction(uptr offset, AddressInfo *info);
++  bool FindLine(uptr offset, AddressInfo *info);
++  bool FindLineInUnit(Reader *unit, bool offset64, uptr offset,
++                      AddressInfo *info);
++  const char *FormString(Reader *r, u64 form, bool offset64);
++
++  char *module_ = nullptr;  // the file mapped below
++  bool loaded_ = false;
++  Bytes symtab_, strtab_, line_, line_str_, str_;
++  FileTable files_;
++};
++
++bool ElfSymbolizer::Load(const char *module) {
++  if (module_ && internal_strcmp(module_, module) == 0)
++    return loaded_;
++  module_ = internal_strdup(module);
++  loaded_ = false;
++  symtab_ = strtab_ = line_ = line_str_ = str_ = Bytes();
++  uptr size = 0;
++  const u8 *file = (const u8 *)MapFileToMemory(module, &size);
++  if (!file || size < sizeof(ElfW(Ehdr)))
++    return false;
++  auto *eh = (const ElfW(Ehdr) *)file;
++  if (internal_memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
++      eh->e_shentsize != sizeof(ElfW(Shdr)) ||
++      eh->e_shoff + (uptr)eh->e_shnum * sizeof(ElfW(Shdr)) > size ||
++      eh->e_shstrndx >= eh->e_shnum)
++    return false;
++  auto *sh = (const ElfW(Shdr) *)(file + eh->e_shoff);
++  const ElfW(Shdr) &names = sh[eh->e_shstrndx];
++  auto section = [&](const ElfW(Shdr) &s) {
++    Bytes b;
++    if (s.sh_type != SHT_NOBITS && !(s.sh_flags & SHF_COMPRESSED) &&
++        s.sh_offset + s.sh_size <= size)
++      b = {file + s.sh_offset, (uptr)s.sh_size};
++    return b;
++  };
++  for (unsigned i = 0; i < eh->e_shnum; i++) {
++    if (sh[i].sh_name >= names.sh_size)
++      continue;
++    const char *name = (const char *)file + names.sh_offset + sh[i].sh_name;
++    if (sh[i].sh_type == SHT_SYMTAB && sh[i].sh_link < eh->e_shnum) {
++      symtab_ = section(sh[i]);
++      strtab_ = section(sh[sh[i].sh_link]);
++    } else if (internal_strcmp(name, ".debug_line") == 0) {
++      line_ = section(sh[i]);
++    } else if (internal_strcmp(name, ".debug_line_str") == 0) {
++      line_str_ = section(sh[i]);
++    } else if (internal_strcmp(name, ".debug_str") == 0) {
++      str_ = section(sh[i]);
++    }
++  }
++  loaded_ = symtab_.data != nullptr || line_.data != nullptr;
++  return loaded_;
++}
++
++bool ElfSymbolizer::FindFunction(uptr offset, AddressInfo *info) {
++  auto *syms = (const ElfW(Sym) *)symtab_.data;
++  uptr count = symtab_.size / sizeof(ElfW(Sym));
++  for (uptr i = 0; i < count; i++) {
++    const ElfW(Sym) &s = syms[i];
++    if (ELF64_ST_TYPE(s.st_info) != STT_FUNC || s.st_name >= strtab_.size ||
++        offset < s.st_value || offset - s.st_value >= s.st_size)
++      continue;
++    info->function = internal_strdup((const char *)strtab_.data + s.st_name);
++    info->function_offset = offset - s.st_value;
++    return true;
++  }
++  return false;
++}
++
++// A string attribute of a line-table header entry (the path or directory).
++const char *ElfSymbolizer::FormString(Reader *r, u64 form, bool offset64) {
++  if (form == kFormString)
++    return r->cstr();
++  if (form != kFormLineStrp && form != kFormStrp)
++    return nullptr;
++  const Bytes &pool = form == kFormLineStrp ? line_str_ : str_;
++  u64 at = r->fixed(offset64 ? 8 : 4);
++  if (at >= pool.size)
++    return nullptr;
++  return (const char *)pool.data + at;
++}
++
++// Skips one attribute of `form` (any form a line-table header may use).
++static void SkipForm(Reader *r, u64 form, bool offset64) {
++  switch (form) {
++    case kFormData1: r->skip(1); break;
++    case kFormData2: r->skip(2); break;
++    case kFormData4: r->skip(4); break;
++    case kFormData8: r->skip(8); break;
++    case kFormData16: r->skip(16); break;
++    case kFormUdata: r->uleb(); break;
++    case kFormSdata: r->sleb(); break;
++    case kFormString: r->cstr(); break;
++    case kFormStrp:
++    case kFormLineStrp: r->skip(offset64 ? 8 : 4); break;
++    case kFormBlock1: r->skip(r->fixed(1)); break;
++    case kFormBlock2: r->skip(r->fixed(2)); break;
++    case kFormBlock4: r->skip(r->fixed(4)); break;
++    case kFormBlock: r->skip(r->uleb()); break;
++    default: r->bad = true;
++  }
++}
++
++// A DWARF 5 directory or file-name table: `formats` pairs of (content, form).
++template <typename Entry>
++static bool ReadEntries(Reader *r, Entry entry) {
++  u64 format_count = r->fixed(1);
++  u64 formats[2 * 16];
++  if (format_count > 16)
++    return false;
++  for (u64 i = 0; i < 2 * format_count; i++) formats[i] = r->uleb();
++  u64 count = r->uleb();
++  for (u64 n = 0; n < count && !r->bad; n++) {
++    for (u64 i = 0; i < format_count; i++) entry(n, formats[2 * i], formats[2 * i + 1]);
++  }
++  return !r->bad;
++}
++
++// Runs one unit's line program; true (and the file, line and column of
++// `info`) when one of its sequences covers `offset`.
++bool ElfSymbolizer::FindLineInUnit(Reader *unit, bool offset64, uptr offset,
++                                   AddressInfo *info) {
++  Reader &r = *unit;
++  u64 version = r.fixed(2);
++  if (version < 2 || version > 5)
++    return false;
++  u64 address_size = sizeof(uptr);
++  if (version >= 5) {
++    address_size = r.fixed(1);
++    r.skip(1);  // segment_selector_size
++  }
++  u64 header_length = r.fixed(offset64 ? 8 : 4);
++  if (r.bad || header_length > (u64)(r.end - r.p))
++    return false;
++  const u8 *program = r.p + header_length;
++  u64 min_inst_length = r.fixed(1);
++  if (version >= 4)
++    r.skip(1);  // maximum_operations_per_instruction (VLIW only)
++  r.skip(1);    // default_is_stmt
++  s64 line_base = (s8)r.fixed(1);
++  u64 line_range = r.fixed(1);
++  u64 opcode_base = r.fixed(1);
++  if (line_range == 0 || opcode_base == 0)
++    return false;
++  u8 arg_counts[256] = {};
++  for (u64 i = 1; i < opcode_base; i++) arg_counts[i] = (u8)r.fixed(1);
++
++  FileTable &t = files_;
++  t.dir_count = t.name_count = 0;
++  if (version >= 5) {
++    bool ok = ReadEntries(&r, [&](u64 n, u64 content, u64 form) {
++      const char *s = content == kLnctPath ? FormString(&r, form, offset64)
++                                           : (SkipForm(&r, form, offset64), nullptr);
++      if (s && n < FileTable::kMax) {
++        t.dirs[n] = s;
++        t.dir_count = n + 1;
++      }
++    });
++    ok = ok && ReadEntries(&r, [&](u64 n, u64 content, u64 form) {
++      if (n >= FileTable::kMax) {
++        SkipForm(&r, form, offset64);
++        return;
++      }
++      if (n >= t.name_count) {
++        t.names[n] = nullptr;
++        t.name_dir[n] = 0;
++        t.name_count = n + 1;
++      }
++      if (content == kLnctPath)
++        t.names[n] = FormString(&r, form, offset64);
++      else if (content == kLnctDirectoryIndex && form == kFormUdata)
++        t.name_dir[n] = r.uleb();
++      else if (content == kLnctDirectoryIndex && form == kFormData1)
++        t.name_dir[n] = r.fixed(1);
++      else if (content == kLnctDirectoryIndex && form == kFormData2)
++        t.name_dir[n] = r.fixed(2);
++      else
++        SkipForm(&r, form, offset64);
++    });
++    if (!ok)
++      return false;
++  } else {
++    // Directory 0 is the compilation directory, which only the unit's DIE
++    // names: an entry naming it is left out of the path.  Files count from 1.
++    t.dirs[0] = nullptr;
++    t.dir_count = 1;
++    while (r.more() && *r.p) {
++      const char *d = r.cstr();
++      if (t.dir_count < FileTable::kMax)
++        t.dirs[t.dir_count++] = d;
++    }
++    r.skip(1);
++    t.names[0] = nullptr;
++    t.name_count = 1;
++    while (r.more() && *r.p) {
++      const char *name = r.cstr();
++      u64 dir = r.uleb();
++      r.uleb();  // modification time
++      r.uleb();  // length
++      if (t.name_count < FileTable::kMax) {
++        t.names[t.name_count] = name;
++        t.name_dir[t.name_count++] = dir;
++      }
++    }
++  }
++  if (r.bad)
++    return false;
++
++  r.p = program;
++  Row row, prev;
++  bool have_prev = false;
++  auto reset = [&] {
++    row = {0, 1, 1, 0};
++    have_prev = false;
++  };
++  // A row ends the previous row's range: a hit when `offset` is in it.
++  auto emit = [&]() -> bool {
++    if (have_prev && prev.address <= offset && offset < row.address)
++      return true;
++    prev = row;
++    have_prev = true;
++    return false;
++  };
++  reset();
++  bool found = false;
++  while (r.more() && !found) {
++    u8 op = (u8)r.fixed(1);
++    if (op >= opcode_base) {
++      u64 adjusted = op - opcode_base;
++      row.address += (adjusted / line_range) * min_inst_length;
++      row.line += (int)(line_base + (s64)(adjusted % line_range));
++      found = emit();
++      continue;
++    }
++    switch (op) {
++      case 0: {
++        u64 len = r.uleb();
++        const u8 *next = r.p + len;
++        if (len == 0 || len > (u64)(r.end - r.p))
++          return false;
++        u8 sub = (u8)r.fixed(1);
++        if (sub == kLneEndSequence) {
++          found = emit();
++          reset();
++        } else if (sub == kLneSetAddress) {
++          row.address = r.fixed(address_size);
++        }
++        r.p = next;
++        break;
++      }
++      case kLnsCopy: found = emit(); break;
++      case kLnsAdvancePc: row.address += r.uleb() * min_inst_length; break;
++      case kLnsAdvanceLine: row.line += (int)r.sleb(); break;
++      case kLnsSetFile: row.file = r.uleb(); break;
++      case kLnsSetColumn: row.column = (int)r.uleb(); break;
++      case kLnsConstAddPc:
++        row.address += ((255 - opcode_base) / line_range) * min_inst_length;
++        break;
++      case kLnsFixedAdvancePc: row.address += r.fixed(2); break;
++      default:
++        for (u8 i = 0; i < arg_counts[op]; i++) r.uleb();
++    }
++  }
++  if (!found || prev.file >= t.name_count || !t.names[prev.file])
++    return false;
++  const char *name = t.names[prev.file];
++  u64 dir_index = t.name_dir[prev.file];
++  const char *dir = dir_index < t.dir_count ? t.dirs[dir_index] : nullptr;
++  if (name[0] == '/' || !dir || !dir[0]) {
++    info->file = internal_strdup(name);
++  } else {
++    uptr dlen = internal_strlen(dir), nlen = internal_strlen(name);
++    info->file = (char *)InternalAlloc(dlen + 1 + nlen + 1);
++    internal_memcpy(info->file, dir, dlen);
++    info->file[dlen] = '/';
++    internal_memcpy(info->file + dlen + 1, name, nlen + 1);
++  }
++  info->line = prev.line;
++  info->column = prev.column;
++  return true;
++}
++
++bool ElfSymbolizer::FindLine(uptr offset, AddressInfo *info) {
++  Reader r(line_.data, line_.data + line_.size);
++  while (r.more()) {
++    u64 length = r.fixed(4);
++    bool offset64 = length == 0xffffffffu;
++    if (offset64)
++      length = r.fixed(8);
++    if (r.bad || length > (u64)(r.end - r.p))
++      return false;
++    Reader unit(r.p, r.p + length);
++    if (FindLineInUnit(&unit, offset64, offset, info))
++      return true;
++    r.p += length;
++  }
++  return false;
++}
++
++bool ElfSymbolizer::SymbolizePC(uptr addr, SymbolizedStack *stack) {
++  AddressInfo *info = &stack->info;
++  if (!info->module || !Load(info->module))
++    return false;
++  bool function = symtab_.data && FindFunction(info->module_offset, info);
++  bool line = line_.data && FindLine(info->module_offset, info);
++  return function || line;
++}
++
++}  // namespace
++
++SymbolizerTool *ElfSymbolizerGet(LowLevelAllocator *allocator) {
++  return new (*allocator) ElfSymbolizer();
++}
++
++}  // namespace __sanitizer
++#endif  // SANITIZER_LLVM_LIBC
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_internal.h b/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_internal.h
+index 434db84f..2a1b1a3d 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_internal.h
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_internal.h
+@@ -77,6 +77,12 @@ class SymbolizerTool {
+ // SymbolizerProcess encapsulates communication between the tool and
+ // external symbolizer program, running in a different subprocess.
+ // SymbolizerProcess may not be used from two threads simultaneously.
++#if SANITIZER_LLVM_LIBC
++// The in-process ELF symbol and DWARF line table symbolizer of a static
++// executable over LLVM-libc (sanitizer_symbolizer_elf.cpp).
++SymbolizerTool *ElfSymbolizerGet(LowLevelAllocator *allocator);
++#endif
++
+ class SymbolizerProcess {
+  public:
+   explicit SymbolizerProcess(const char *path, bool use_posix_spawn = false);
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_posix_libcdep.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_posix_libcdep.cpp
+index eb042883..8b6ccbe8 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_posix_libcdep.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_symbolizer_posix_libcdep.cpp
+@@ -510,6 +510,12 @@ static void ChooseSymbolizerTools(IntrusiveList<SymbolizerTool> *list,
+     list->push_back(tool);
+     return;
+   }
++#  if SANITIZER_LLVM_LIBC
++  // In process first: the module's own symbol and line tables; the external
++  // symbolizer (when one is found) still gets what that cannot answer.
++  VReport(2, "Using the ELF symbolizer.\n");
++  list->push_back(ElfSymbolizerGet(allocator));
++#  endif
+ 
+   if (SymbolizerTool *tool = ChooseExternalSymbolizer(allocator)) {
+     list->push_back(tool);
