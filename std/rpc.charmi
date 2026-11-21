@@ -53,6 +53,7 @@ import std.metrics
 import std.net
 import std.netcap
 import std.pipe
+import std.process
 import std.rpc.dev_ca
 import std.rpc.dev_ca.DevCa
 import std.rpc.dev_ca.DevCaError
@@ -3834,4 +3835,116 @@ fn drive_pipe_clients(n: &net.Net, addr: []u8) !void {
     var broken = dial_with(n, heap.page(), PipeSvc, addr, copts)?
     defer broken.deinit()
     read_error_mid_call(&mut broken.link)
+}
+
+// -- frames held above the socket (rpc-net-cancel-hang) ------------------------------------------------
+
+// A path under this process's dev CA directory, `charmi-rpc-held-frames-ca-<pid><leaf>`.  Per process because
+// `std -O0` and `std -O2 -g` run this test at the same time in one working directory, and one run's cleanup
+// removed the CA the other was handshaking with (DevCa).
+fn held_ca_path(comptime leaf: []u8) mem.AllocError!str.String {
+    str
+        .fmt("charmi-rpc-held-frames-ca-{}{}", process.id(), str.Str.lit(leaf))
+        .to_string(heap.page())
+}
+
+// Removes the dev CA's two files, then its directory.
+fn remove_held_ca(env: &Env, dir: &str.String, files: [2]&str.String) void {
+    for f in files { let _ = env.fs().remove_file(f.as_bytes()) }
+    let _ = env.fs().remove_dir(dir.as_bytes())
+}
+
+// Accepts one mTLS connection, writes two frames on it back to back and closes it.
+fn accept_and_send_two(lis: &mut Listener) Error!void {
+    let raw = lis.socket.accept()?
+    let Accepted { conn, name, how: _ } = lis.secure(heap.page(), raw, MAX_FRAME)?
+    name.deinit()
+    var c = conn
+    defer c.close()
+    c.write_frame("one")?
+    c.write_frame("two")
+}
+
+// `poll(2)` events: the peer shut its side down (`POLLRDHUP`, Linux), and the bits that always report.
+const POLL_PEER_SHUTDOWN: i32 = 0x2000
+const POLL_HUP_OR_ERROR: i32 = 0x18
+
+// Blocks until the peer's FIN has reached `fd`.  TCP delivers in order, so every byte the peer sent before
+// closing is then in the socket's receive queue; nothing is read.
+fn wait_peer_shutdown(fd: i32) void {
+    var pfd: [2]i32 = [fd, POLL_PEER_SHUTDOWN]
+    loop {
+        // SAFETY: `pfd` is one writable `struct pollfd { int fd; short events; short revents; }`.
+        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, POLL_FOREVER) }
+        let revents = pfd[1] >> 16
+        if r > 0 and revents & (POLL_PEER_SHUTDOWN | POLL_HUP_OR_ERROR) != 0 { return }
+        if r < 0 and sys.errno() != sys.EINTR { return }
+    }
+}
+
+fn held_frames_client(env: &Env, ca_dir: []u8, addr: []u8) Error!Conn {
+    let m = Mtls { dev_ca_dir: Some(ca_dir), allow_dev_ca_in_release: true }
+    let endpoint = Endpoint.parse(addr)?
+    let config = client_tls(env, &m)?
+    let raw = match endpoint {
+        Endpoint.Tcp(a) => net.TcpStream.connect(env.net(), a).map(Stream.Tcp),
+        _ => Err(io.IoError.Os(0)),
+    }
+    let secured = match raw {
+        Ok(r) => client_handshake(&config, r, "127.0.0.1"),
+        Err(e) => Err(Error.Io(e)),
+    }
+    config.deinit()
+    Ok(Conn.open(heap.page(), Wire.Tls(secured?), MAX_FRAME))
+}
+
+// One socket read can carry two TLS records; the session decrypts one per read and keeps the other, where a
+// poll of the socket cannot see it.  The client's reply loop and the server's watcher read buffered input
+// before polling; the peer's close is among it (rpc_net_cancel hung on this).  Both ends accept the dev CA in a
+// release build: std's tests also run at -O2, where it is otherwise refused (DevCaInRelease).
+test "a frame and the close held inside the TLS session are read without polling the socket" (
+    env: Env,
+) {
+    defer env.finish()
+    let ca_dir = held_ca_path("")?
+    defer ca_dir.deinit()
+    let ca_key = held_ca_path("/dev-ca.key")?
+    defer ca_key.deinit()
+    let ca_pem = held_ca_path("/dev-ca.pem")?
+    defer ca_pem.deinit()
+    remove_held_ca(&env, &ca_dir, [&ca_key, &ca_pem])
+    defer remove_held_ca(&env, &ca_dir, [&ca_key, &ca_pem])
+    let opts = ServerOptions {
+        listen: "127.0.0.1:0",
+        security: Some(mtls(Mtls {
+            dev_ca_dir: Some(ca_dir.as_bytes()),
+            allow_dev_ca_in_release: true
+        })),
+        log_errors: false
+    }
+    var lis = listen(&env, opts)?
+    defer lis.close()
+    let addr = pipe_addr(&lis)
+    defer addr.deinit()
+    var tasks = thread.Scope.init(heap.page())
+    defer tasks.close()
+    let srv = match tasks.spawn(PIPE_STACK, fn |&mut lis| () Error!void {
+        accept_and_send_two(&mut lis)
+    }) {
+        Ok(h) => h,
+        Err(_) => return testing.expect(false),
+    }
+    let client = held_frames_client(&env, ca_dir.as_bytes(), addr.as_bytes())
+    // Joined, then the server's FIN seen: both frames and the close are in the client's socket before it
+    // reads, so one read takes every record.
+    let sent = srv.join()
+    var c = client?
+    defer c.close()
+    sent?
+    wait_peer_shutdown(c.raw_fd())
+    testing.expect((c.read_frame()? ?? "") == "one")?
+    testing.expect(c.has_buffered_input())?
+    testing.expect((c.read_frame()? ?? "") == "two")?
+    testing.expect(c.has_buffered_input())?
+    testing.expect(c.read_frame()? is None)
 }
