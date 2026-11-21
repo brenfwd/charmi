@@ -36,6 +36,20 @@ class ThirdPartyLicenses(unittest.TestCase):
             self.assertIn(f"{name} {d['version']}\nSPDX: {d['license']}", text)
         self.assertIn("Linux-syscall-note", text)
 
+    def test_every_license_is_compatible_with_ours(self) -> None:
+        for name, d in deps.primary(deps.manifest()).items():
+            with self.subTest(dep=name):
+                self.assertEqual(tpl.disallowed(d["license"]), [], f"{name}: license id not allowed (see CLAUDE.md)")
+
+    def test_expression_rules(self) -> None:
+        self.assertEqual(tpl.disallowed("MIT OR GPL-3.0-only"), [])
+        self.assertEqual(tpl.disallowed("(MIT OR ISC) AND BSD-3-Clause"), [])
+        self.assertEqual(tpl.disallowed("MIT AND GPL-2.0-only"), ["GPL-2.0-only"])
+        self.assertEqual(tpl.disallowed("GPL-2.0-only OR MPL-2.0"), ["GPL-2.0-only", "MPL-2.0"])
+        self.assertEqual(tpl.disallowed("Apache-2.0 WITH LLVM-exception"), [])
+        self.assertEqual(tpl.disallowed("GPL-2.0-only WITH Classpath-exception-2.0"),
+                         ["GPL-2.0-only WITH Classpath-exception-2.0"])
+
 
 if __name__ == "__main__":
     unittest.main()
