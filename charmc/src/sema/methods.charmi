@@ -27,6 +27,10 @@ import resolve
 import sema.aggregates
 import sema.annotations
 import sema.body.BodyChecker
+import sema.body.BodyClosure
+import sema.body.BodyPats
+import sema.body.BodyScopes
+import sema.body.CtRegion
 import sema.body.IndexLog
 import sema.body.ReadOnlyBind
 import sema.builtins
@@ -178,7 +182,7 @@ pub fn check_assoc_call(
         return Ok(h)
     }
     if not is_nominal(ck, tp) {
-        match default_instance(ck, bc, tp, c.name, c.span)? {
+        match default_instance(ck, &mut bc.scopes, tp, c.name, c.span)? {
             Some(Some(inst)) => {
                 let none: [0]ExprId = []
                 return calls.finish_fn_call(ck, bc, e, inst, &[])  // `T.show(x)` on `i32` (D-197)
@@ -206,7 +210,7 @@ pub fn check_assoc_call(
     let asym = match assoc_get(ck, tp, c.name) {
         Some(a) => a,
         None => {
-            match default_instance(ck, bc, tp, c.name, c.span)? {
+            match default_instance(ck, &mut bc.scopes, tp, c.name, c.span)? {
                 Some(Some(inst)) => {
                     let none: [0]ExprId = []
                     return calls.finish_fn_call(ck, bc, e, inst, &[])  // `W.write_all(w, ..)` (D-197)
@@ -225,7 +229,7 @@ pub fn check_assoc_call(
             return give_up(ck, bc, c.args, c.span)
         },
     }
-    check_assoc_visibility(ck, bc, tp, asym.sym, c.name, c.name_span)?
+    check_assoc_visibility(ck, &mut bc.scopes, tp, asym.sym, c.name, c.name_span)?
     if not asym.is_fn {
         say(ck, "`")?
         say_ty(ck, tp)?
@@ -257,7 +261,7 @@ pub fn check_method_call(
     let before_receiver = ck.ds.len()
     let errors_before = ck.ds.error_count()
     let recv = check_receiver(ck, bc, c.base)?
-    if method_macro_of(ck, bc, e, recv, c.name)? is Some(msym) {
+    if method_macro_of(ck, &bc.ct, e, recv, c.name)? is Some(msym) {
         if ck.ds.error_count() != errors_before {
             return give_up(ck, bc, c.args, c.span)  // the receiver's errors stand; the macro is not expanded
         }
@@ -268,7 +272,7 @@ pub fn check_method_call(
     let recv_ty = coerce.hty(ck, recv)
     if is_paren_less(ck, e) and ck.ds.error_count() == errors_before {
         // In comptime code a method macro's call is evaluated (D-3060), so only a method that is no macro is M007.
-        if not expr.in_comptime(bc) or method_macro_in(ck, e, recv, c.name)?.is_none() {
+        if not expr.in_comptime(&bc.ct) or method_macro_in(ck, e, recv, c.name)?.is_none() {
             return paren_less_not_macro(ck, bc, e, Some(recv_ty))
         }
     }
@@ -346,12 +350,12 @@ pub fn paren_less_not_macro(
 /// borrowed, as `(&mut x)`.
 fn method_macro_of(
     ck: &mut Checker,
-    bc: &BodyChecker,
+    region: &CtRegion,
     e: NodeId,
     recv: ExprId,
     name: Text,
 ) Abort!?SymId {
-    if expr.in_comptime(bc) { return Ok(None) }
+    if expr.in_comptime(region) { return Ok(None) }
     method_macro_in(ck, e, recv, name)
 }
 
@@ -471,7 +475,7 @@ fn method_call_on(
         variants.infer_unused_args(ck, bc, c.args)?  // checked, but never evaluated
         return Ok(recv)  // the receiver diverges (D-063)
     }
-    match constrained.find_binding(ck, bc, ast.NodeId { i: e }) {
+    match constrained.find_binding(ck, &bc.v, ast.NodeId { i: e }) {
         Some(b) => {
             // An instance calls the member its definition check bound this
             // call to, before any built-in method (phase 4g, D-199).
@@ -791,7 +795,7 @@ fn method_call_on(
             return give_up(ck, bc, c.args, c.span)
         },
     }
-    check_assoc_visibility(ck, bc, st, sym, c.name, c.name_span)?
+    check_assoc_visibility(ck, &mut bc.scopes, st, sym, c.name, c.name_span)?
     let kind_t = match ensure_declared_self_kind(ck, sym, c.span)? {
         None => return give_up(ck, bc, c.args, c.span),
         Some(None) => {
@@ -865,7 +869,7 @@ pub fn check_ptr_method(
     say_text(ck, c.name)?
     say(ck, "`")?
     let what = take(ck)?
-    calls.require_unsafe(ck, bc, what, c.span)?
+    calls.require_unsafe(ck, &mut bc.v, what, c.span)?
     if nullable {
         say(ck, "cannot offset a value of the nullable pointer type `")?
         say_ty(ck, pt)?
@@ -912,7 +916,7 @@ pub fn check_ptr_read_write(
     say_text(ck, c.name)?
     say(ck, "` through a raw pointer")?
     let what = take(ck)?
-    calls.require_unsafe(ck, bc, what, c.span)?
+    calls.require_unsafe(ck, &mut bc.v, what, c.span)?
     let want: u32 = if is_read { 0 } else { 1 }
     let (pointee, pmut, nullable) = match ck.ts.kind(pt) {
         Ty.RawPtr(p) => (p.pointee, p.mut_, p.nullable),
@@ -1169,9 +1173,9 @@ pub fn report_linear_temp_borrow(ck: &mut Checker, h: ExprId) Abort!void {
     report(ck, "L006", m, sp, l, Some(hp))
 }
 
-fn local_reason(ck: &mut Checker, bc: &mut BodyChecker, l: hir.LocalId) Abort!?Text {
+fn local_reason(ck: &mut Checker, closure: &mut BodyClosure, l: hir.LocalId) Abort!?Text {
     let li = local_info(&mut ck.hir, l)
-    if bc.closure.capture_locals.contains(&l) {
+    if closure.capture_locals.contains(&l) {
         say(ck, "`")?
         say_text(ck, li.name)?
         say(ck, "` is captured by value, and captures are read-only")?
@@ -1202,7 +1206,7 @@ fn path_reason(ck: &mut Checker, h: ExprId, tail: []u8) Abort!Text {
 @recursive(max_depth = 1024)
 pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!?Text {
     if local_ref(ck, h) is Some(l) {
-        return local_reason(ck, bc, l)
+        return local_reason(ck, &mut bc.closure, l)
     }
     if closures.capture_field_name(ck, h) is Some(cap) {
         say(ck, "`")?
@@ -1309,7 +1313,7 @@ fn recheck_element_receiver(
     method: Text,
     sp: Span,
 ) Abort!ExprId {
-    let saved_mark = aggregates.mark_mut_index(ck, bc, base)
+    let saved_mark = aggregates.mark_mut_index(ck, &mut bc.places, base)
     let saved_mode = bc.places.index_log_mode
     let saved_method = bc.places.element_method
     bc.places.index_log_mode = IndexLog.Reuse
@@ -1317,7 +1321,7 @@ fn recheck_element_receiver(
     let again = coerce.check_expr(ck, bc, base.i, None)
     bc.places.element_method = saved_method
     bc.places.index_log_mode = saved_mode
-    aggregates.unmark_mut_index(bc, saved_mark)
+    aggregates.unmark_mut_index(&mut bc.places, saved_mark)
     again
 }
 
@@ -1610,7 +1614,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
             Ty.RawPtr(p) => (true, false, p.pointee),
             _ => (false, false, types.VOID),
         }
-        if read_only_bind_help(ck, bc, base)? is Some(t) { return Ok(t) }
+        if read_only_bind_help(ck, &bc.pats, base)? is Some(t) { return Ok(t) }
         if is_ptr {
             if hir.is_place(&ck.hir, &ck.ts, base) {
                 say(ck, "`")?
@@ -1633,10 +1637,10 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
 
 /// The help for a write through `base`, a binding a `match &mut` made `&` because its field is read-only here
 /// (per-field binding modes, D-2740); None for another place.
-fn read_only_bind_help(ck: &mut Checker, bc: &BodyChecker, base: ExprId) Abort!?Text {
+fn read_only_bind_help(ck: &mut Checker, pats: &BodyPats, base: ExprId) Abort!?Text {
     let l = local_ref(ck, base) ?? return Ok(None)
     var found: ?ReadOnlyBind = None
-    for rb in bc.pats.read_only_binds.as_slice() { if rb.local == l { found = Some(rb) } }
+    for rb in pats.read_only_binds.as_slice() { if rb.local == l { found = Some(rb) } }
     let rb = found ?? return Ok(None)
     let pm = visibility.pub_mut_help(ck, rb.owner, rb.field)?
     say(ck, "`")?
@@ -2571,7 +2575,7 @@ pub fn foreign(ck: &mut Checker, t: TypeId) Abort!bool {
 
 /// `self.require_unsafe(what, span)` (8j calls).
 pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: Text, sp: Span) Abort!void {
-    calls.require_unsafe(ck, bc, what, sp)
+    calls.require_unsafe(ck, &mut bc.v, what, sp)
 }
 
 /// TEMP(8i): an associated symbol of a struct or enum: `st.assoc.get(name)`.
@@ -2612,7 +2616,7 @@ pub fn ensure_declared_self_kind(ck: &mut Checker, sym: SymId, sp: Span) Abort!?
 /// TEMP(8i): `self.check_assoc_visibility(st, asym, name, span)`.
 pub fn check_assoc_visibility(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     st: TypeId,
     sym: SymId,
     name: Text,
@@ -2623,7 +2627,7 @@ pub fn check_assoc_visibility(
     if nb.extend_from_slice(ck.ds.get_text(name)) is Err(_) {
         return Err(Abort.Internal)
     }
-    constrained.check_assoc_visibility(ck, bc, st, sym, nb.as_slice(), sp)
+    constrained.check_assoc_visibility(ck, scopes, st, sym, nb.as_slice(), sp)
 }
 
 /// TEMP(8i): `asym.qual_name`, the declaration's `self` parameter position
@@ -2751,7 +2755,7 @@ fn assoc_special_in(
     if name == "satisfies" and not reflect_check.hides_reflection(ck, tp, "satisfies") {
         return Ok(Some(reflect_body.check_reflect_satisfies(ck, bc, e, cnode.i, Some(tp), None)?))  // spec 3.2 (D-198)
     }
-    match constrained.find_binding(ck, bc, node) {
+    match constrained.find_binding(ck, &bc.v, node) {
         Some(b) => match constrained.bound_assoc_call(ck, bc, node, f, tp, b)? {
             Some(h) => return Ok(Some(h)),  // what the definition check bound (D-199)
             None => {},
@@ -2761,7 +2765,7 @@ fn assoc_special_in(
     let cons = types.constraint_of(&ck.ts, tp)
     if cons is Some(it) {
         let spec = in_names(&rf.SPEC_MEMBERS, name)
-        if not (spec and constrained.param_member(ck, bc, tp, name)?.is_none()) {
+        if not (spec and constrained.param_member(ck, &bc.pats, tp, name)?.is_none()) {
             return Ok(Some(constrained.constrained_assoc_call(ck, bc, node, f, tp, it)?))  // `W.m(x)` (D-196)
         }
     }
@@ -2844,7 +2848,7 @@ fn assoc_reflect_in(
 /// failed, None without one.
 pub fn default_instance(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     tp: TypeId,
     name: Text,
     sp: Span,
@@ -2854,17 +2858,17 @@ pub fn default_instance(
     if nb.extend_from_slice(ck.ds.get_text(name)) is Err(_) {
         return Err(Abort.Internal)
     }
-    default_instance_in(ck, bc, tp, nb.as_slice(), sp)
+    default_instance_in(ck, scopes, tp, nb.as_slice(), sp)
 }
 
 fn default_instance_in(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     tp: TypeId,
     name: []u8,
     sp: Span,
 ) Abort!??SymId {
-    let m = constrained.constrained_member(ck, bc, tp, name)? ?? return Ok(None)
+    let m = constrained.constrained_member(ck, scopes, tp, name)? ?? return Ok(None)
     let mb = ck.ts.members.get(m as usize) ?? return Ok(None)
     let is_fn = match mb.kind {
         types.MemberKind.Fn => true,
@@ -3011,7 +3015,7 @@ fn default_call_in(
     st: TypeId,
     name: []u8,
 ) Abort!?ExprId {
-    let m = constrained.constrained_member(ck, bc, st, name)? ?? return Ok(None)
+    let m = constrained.constrained_member(ck, &bc.scopes, st, name)? ?? return Ok(None)
     let mb = ck.ts.members.get(m as usize) ?? return Ok(None)
     let is_fn = match mb.kind {
         types.MemberKind.Fn => true,

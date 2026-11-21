@@ -16,6 +16,10 @@ import hir.Hir
 import ids.TypeId
 import sema.body.BodyChecker
 import sema.coerce as rc
+import sema.body.BodyClosure
+import sema.body.BodyResults
+import sema.body.BodyScopes
+import sema.body.BodyVars
 import sema.control
 import sema.core
 import sema.expr
@@ -79,7 +83,7 @@ pub fn check_try(
     q_span: Span,
     span: Span,
 ) Abort!HId {
-    if control.get_ct_floor(bc).is_some() or not control.has_hfn(bc) {
+    if control.get_ct_floor(&mut bc.ct).is_some() or not control.has_hfn(&mut bc.v) {
         // It would return from the function around a comptime region (or
         // from no function at all, in a constant): T024 (D-137).
         let is_try = source_is(&mut ck.ds, q_span, "try")
@@ -95,16 +99,16 @@ pub fn check_try(
         vectors.expr_infer(ck, bc, operand)?
         return expr.err_expr(&mut ck.hir, span)
     }
-    if control.get_errdefer_kw(bc).is_some() {
+    if control.get_errdefer_kw(&mut bc.exits).is_some() {
         let is_try = source_is(&mut ck.ds, q_span, "try")
         let what_ = q_what(is_try)
-        control.errdefer_exit_error(ck, bc, what_, q_span)?
+        control.errdefer_exit_error(ck, &mut bc.exits, what_, q_span)?
         vectors.expr_infer(ck, bc, operand)?
         return expr.err_expr(&mut ck.hir, span)
     }
     let inner = helpers.unparen(&ck.ast, operand)
     match untaken.node_kind(ck, inner) {
-        Some(Kind.Call(_)) => { set_pending_call(bc, Some(inner)) },  // `g()?` needs nothing of g's error set yet (D-124).
+        Some(Kind.Call(_)) => { set_pending_call(&mut bc.v, Some(inner)) },  // `g()?` needs nothing of g's error set yet (D-124).
         _ => {},
     }
     var v = matching.check_expr(ck, bc, operand, None)?
@@ -161,7 +165,7 @@ pub fn check_try(
                 state.say(ck, "` of `")?
                 state.say_ty(ck, vt)?
                 state.say(ck, "` into the inferred error set of `")?
-                hfn_name(ck, bc)?
+                hfn_name(ck, &mut bc.v)?
                 state.say(ck, "`")?
                 let msg = vectors.buf_take_from(ck, mk)
                 let label = txt(ck, "not an error enum")?
@@ -200,7 +204,7 @@ pub fn check_try(
                 // An instance's set (`parse(u8).Error`) cannot be written
                 // as a type (decisions D-153).
                 state.say(ck, "declare `")?
-                hfn_name(ck, bc)?
+                hfn_name(ck, &mut bc.v)?
                 state.say(ck, "` with `!U` to infer a set that widens `")?
                 state.say_short_ty(ck, err_t)?
                 state.say(ck, "`, or convert ")?
@@ -215,7 +219,7 @@ pub fn check_try(
                 state.say(ck, "an explicit error type takes only its own errors: return `")?
                 state.say_short_ty(ck, err_t)?
                 state.say(ck, "!U`, declare `")?
-                hfn_name(ck, bc)?
+                hfn_name(ck, &mut bc.v)?
                 state.say(ck, "` with `!U` to infer a set that widens `")?
                 state.say_short_ty(ck, err_t)?
                 state.say(ck, "`, or convert the error with `map_err` (decisions D-124)")?
@@ -238,7 +242,7 @@ pub fn check_try(
             state.say(ck, "` of `")?
             state.say_ty(ck, vt)?
             state.say(ck, "`, but `")?
-            hfn_name(ck, bc)?
+            hfn_name(ck, &mut bc.v)?
             state.say(ck, "` returns `")?
             state.say_ty(ck, ret)?
             state.say(ck, "`")?
@@ -260,7 +264,7 @@ pub fn check_try(
             state.say(ck, "`?` on `")?
             state.say_ty(ck, vt)?
             state.say(ck, "` returns `None`, but `")?
-            hfn_name(ck, bc)?
+            hfn_name(ck, &mut bc.v)?
             state.say(ck, "` returns `")?
             state.say_ty(ck, ret)?
             state.say(ck, "`")?
@@ -774,15 +778,15 @@ pub fn check_coalesce(
         return expr.err_expr(&mut ck.hir, e_span)
     }
     let payload = option_payload(&mut ck.ts, vt)?
-    let saved_rhs = get_coalesce_rhs(bc)
-    set_coalesce_rhs(bc, Some(b.rhs))
+    let saved_rhs = get_coalesce_rhs(&mut bc.results)
+    set_coalesce_rhs(&mut bc.results, Some(b.rhs))
     var alt: HId = 0
     if core.is_void(payload) or core.is_never(payload) {
         alt = matching.check_expr(ck, bc, b.rhs, Some(payload))?
     } else {
         alt = check_alt(ck, bc, b.rhs, payload, vt)?
     }
-    set_coalesce_rhs(bc, saved_rhs)
+    set_coalesce_rhs(&mut bc.results, saved_rhs)
     let h8_55 = hty_of(ck, alt)
     if core.is_err(h8_55) { return expr.err_expr(&mut ck.hir, e_span) }
     alt = rc.use_value_as(ck, bc, alt, Some(payload))?
@@ -855,7 +859,7 @@ fn coalesce_match(
 /// An option constructor in a `??` alternative on `opt` (D-067).
 pub fn is_option_ctor(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     e0: ast.NodeId,
     payload: TypeId,
     opt: TypeId,
@@ -878,7 +882,7 @@ pub fn is_option_ctor(
             if not untaken.sym_is(ck, n.ident, "Some") and not untaken.sym_is(ck, n.ident, "None") {
                 return false
             }
-            return is_builtin_variant(ck, bc, n.ident)
+            return is_builtin_variant(ck, scopes, n.ident)
         },
         _ => false,
     }
@@ -973,7 +977,8 @@ pub fn untyped_coalesce_lhs(
                 example = txt(ck, "give it a type first, e.g. `let p: ?*u8 = null`")?
             },
             Some(Kind.Name(n)) => {
-                if untaken.sym_is(ck, n.ident, "None") and is_builtin_variant(ck, bc, n.ident) {
+                if untaken.sym_is(ck, n.ident, "None") and
+                    is_builtin_variant(ck, &mut bc.scopes, n.ident) {
                     found = true
                     shown = txt(ck, "None")?
                     msg = txt(ck, "cannot infer the type of `None`")?
@@ -986,7 +991,7 @@ pub fn untyped_coalesce_lhs(
     if not found { return Ok(false) }
     infer_args(ck, bc, args)?
     let mk = vectors.buf_mark(ck)
-    let is_rhs = match get_coalesce_rhs(bc) {
+    let is_rhs = match get_coalesce_rhs(&mut bc.results) {
         Some(r) => r.eq(e),
         None => false,
     }
@@ -1106,7 +1111,8 @@ pub fn defaulted_literal_mismatch(
     let callee = helpers.unparen(&ck.ast, c.callee)
     match untaken.node_kind(ck, callee) {
         Some(Kind.Name(n)) => {
-            if not untaken.sym_is(ck, n.ident, "Some") or not is_builtin_variant(ck, bc, n.ident) {
+            if not untaken.sym_is(ck, n.ident, "Some") or
+                not is_builtin_variant(ck, &mut bc.scopes, n.ident) {
                 return Ok(false)
             }
         },
@@ -1314,14 +1320,14 @@ pub fn check_pipeline(
             set_local_topic(&mut ck.hir, local)
             topic.local = Some(local)
             let h8_70 = bc.exits.defer_depth
-            set_topic_depth(bc, local, h8_70)?
+            set_topic_depth(&mut bc.closure, local, h8_70)?
             stmt = Some(mk_let_bind(&mut ck.hir, lhs_span, vty, local, v)?)
         }
     }
     let errors_before = ck.ds.error_count()
-    push_topic(bc, topic)?
+    push_topic(&mut bc.closure, topic)?
     var h = matching.check_expr(ck, bc, b.rhs, expected)?
-    let t = pop_topic(bc)?
+    let t = pop_topic(&mut bc.closure)?
     if t.uses == 0 and ck.ds.error_count() == errors_before {
         report_unused_topic(ck, b, op_span)?
         return expr.err_expr(&mut ck.hir, e_span)
@@ -1393,16 +1399,16 @@ pub fn pipe_operand(ck: &mut Checker, bc: &mut BodyChecker, v0: HId) Abort!HId {
 
 /// The nearest enclosing pipeline whose `|>` has the hygiene context `hyg`
 /// (phase 4f, decisions D-185): its index in `topics`.
-pub fn topic_of(bc: &mut BodyChecker, hyg: u32) ?u32 {
-    let k = topic_index(bc, hyg)
+pub fn topic_of(closure: &mut BodyClosure, hyg: u32) ?u32 {
+    let k = topic_index(closure, hyg)
     if k < 0 { return None }
     Some(k.truncate(u32))
 }
 
-pub fn topic_index(bc: &mut BodyChecker, hyg: u32) i64 {
-    var k: i64 = (get_topics_len(bc) as i64) - 1
+pub fn topic_index(closure: &mut BodyClosure, hyg: u32) i64 {
+    var k: i64 = (get_topics_len(closure) as i64) - 1
     while k >= 0 {
-        if topic_hygiene(bc, k.truncate(u32)) == hyg { return k }
+        if topic_hygiene(closure, k.truncate(u32)) == hyg { return k }
         k -= 1
     }
     -1
@@ -1410,17 +1416,17 @@ pub fn topic_index(bc: &mut BodyChecker, hyg: u32) i64 {
 
 /// `_` in an expression (spec 2 "Pipelines"; decisions D-133).
 pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) Abort!HId {
-    let k = topic_index(bc, hyg)
+    let k = topic_index(&mut bc.closure, hyg)
     if k >= 0 {
         let ku = k.truncate(u32)
-        topic_add_use(bc, ku)
-        let t = topic_at(bc, ku)?
+        topic_add_use(&mut bc.closure, ku)
+        let t = topic_at(&mut bc.closure, ku)?
         match t.literal {
             Some(lit) => return helpers.copy_literal(&mut ck.hir, lit, span),  // also when a borrow made the local (D-134)
             None => {},
         }
         if t.local is Some(l) {
-            if control.get_ct_floor(bc).is_some() and ku < bc.ct.topic_base {
+            if control.get_ct_floor(&mut bc.ct).is_some() and ku < bc.ct.topic_base {
                 // The pipeline is outside the comptime region: `_` is
                 // known only when it runs (D-134, D-139).
                 let msg = txt(ck, "`_` is a run-time value here; it is not known at compile time")?
@@ -1441,8 +1447,8 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
         }
         return expr.err_expr(&mut ck.hir, span)
     }
-    if get_closure_topic(bc) is Some(ct) and ct.hygiene == hyg {
-        closure_topic_add_use(bc)
+    if get_closure_topic(&mut bc.closure) is Some(ct) and ct.hygiene == hyg {
+        closure_topic_add_use(&mut bc.closure)
         let msg = txt(
             ck,
             "`_` cannot be used inside a closure in the right-hand side of a pipeline",
@@ -1479,8 +1485,8 @@ pub fn literal_topic_place(
     span: Span,
     hint: ?TypeId,
 ) Abort!HId {
-    topic_add_use(bc, k)
-    let t = topic_at(bc, k)?
+    topic_add_use(&mut bc.closure, k)
+    let t = topic_at(&mut bc.closure, k)?
     var local = t.local
     if local.is_none() {
         let lit = t.literal?
@@ -1494,8 +1500,8 @@ pub fn literal_topic_place(
         let h8_75 = hty_of(ck, init)
         let l = new_local(ck, bc, "_", h8_75, false, t.lhs_span)?
         set_local_topic(&mut ck.hir, l)
-        set_topic_depth(bc, l, t.defer_depth)?
-        topic_set_local(bc, k, l, init)
+        set_topic_depth(&mut bc.closure, l, t.defer_depth)?
+        topic_set_local(&mut bc.closure, k, l, init)
         local = Some(l)
     }
     let l = local?
@@ -1505,10 +1511,10 @@ pub fn literal_topic_place(
 
 /// The topic a `_` here would refer to, seen from a closure written here:
 /// the innermost pipeline's, else the one around this closure.
-pub fn enclosing_topic(bc: &mut BodyChecker) ?Topic {
-    let h8_77 = get_topics_len(bc) -% 1
-    if get_topics_len(bc) > 0 { return topic_at(bc, h8_77) }
-    get_closure_topic(bc)
+pub fn enclosing_topic(closure: &mut BodyClosure) ?Topic {
+    let h8_77 = get_topics_len(closure) -% 1
+    if get_topics_len(closure) > 0 { return topic_at(closure, h8_77) }
+    get_closure_topic(closure)
 }
 
 /// T035's help: bind the piped value with `let` and capture it.
@@ -1529,8 +1535,8 @@ pub fn topic_capture_help(ck: &mut Checker, t: Topic) Abort!Text {
 
 /// `fn |_| ...`: `_` is never a variable; inside a right-hand side the
 /// topic cannot be captured either (T035), elsewhere T034.
-pub fn report_topic_capture(ck: &mut Checker, bc: &mut BodyChecker, span: Span) Abort!void {
-    let t = match enclosing_topic(bc) {
+pub fn report_topic_capture(ck: &mut Checker, closure: &mut BodyClosure, span: Span) Abort!void {
+    let t = match enclosing_topic(closure) {
         Some(t) => t,
         None => {
             let msg = txt(ck, "`_` is not a variable, so it cannot be captured")?
@@ -1545,7 +1551,7 @@ pub fn report_topic_capture(ck: &mut Checker, bc: &mut BodyChecker, span: Span) 
             return control.error(ck, "T034", msg, span, label, help)
         },
     }
-    enclosing_topic_add_use(bc)
+    enclosing_topic_add_use(closure)
     let msg = txt(ck, "the value `_` of a pipeline cannot be captured by a closure")?
     let label = txt(ck, "`_` is not a variable")?
     let sec = txt(ck, "the pipeline whose value `_` is")?
@@ -1747,8 +1753,8 @@ pub fn hfn_ret(ck: &mut Checker, bc: &mut BodyChecker) TypeId {
 }
 
 // hfn_name: says `self.hfn.name`.
-pub fn hfn_name(ck: &mut Checker, bc: &mut BodyChecker) Abort!void {
-    let name = ck.hir.fn_of(bc.v.hfn)?.name
+pub fn hfn_name(ck: &mut Checker, vars: &mut BodyVars) Abort!void {
+    let name = ck.hir.fn_of(vars.hfn)?.name
     state.say_text(ck, name)
 }
 
@@ -1882,11 +1888,11 @@ pub fn has_variant(ck: &mut Checker, t: TypeId, s: ast.Sym) bool {
 }
 
 // TEMP(8l): is_builtin_variant (delegates to the real code)
-pub fn is_builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym) bool {
+pub fn is_builtin_variant(ck: &mut Checker, scopes: &mut BodyScopes, s: ast.Sym) bool {
     var name = List(u8).init(ck.alloc)
     let copied = name.extend_from_slice(ck.ast.names.get(s))
     let r = match copied {
-        Ok(_) => variants.is_builtin_variant(ck, bc, name.as_slice()),
+        Ok(_) => variants.is_builtin_variant(ck, scopes, name.as_slice()),
         Err(_) => Err(Abort.Internal),
     }
     name.deinit()
@@ -1935,15 +1941,15 @@ pub fn set_local_topic(h: &mut Hir, l: LocalId) void {
 }
 
 // TEMP(8l): set_topic_depth (8l's stand-in; the owning slice replaces it)
-pub fn set_topic_depth(bc: &mut BodyChecker, l: LocalId, d: u32) Abort!void {
-    match bc.closure.topic_depth.insert(l, d) {
+pub fn set_topic_depth(closure: &mut BodyClosure, l: LocalId, d: u32) Abort!void {
+    match closure.topic_depth.insert(l, d) {
         Ok(_) => Ok(),
         Err(_) => Err(Abort.OutOfMemory),
     }
 }
 
 // push_topic: `self.topics.append(t)` (bc.closure.topics, a TopicCtx stack).
-pub fn push_topic(bc: &mut BodyChecker, t: Topic) Abort!void {
+pub fn push_topic(closure: &mut BodyClosure, t: Topic) Abort!void {
     let x = body.TopicCtx {
         op_span: t.op_span,
         lhs_text: t.lhs_text,
@@ -1956,53 +1962,53 @@ pub fn push_topic(bc: &mut BodyChecker, t: Topic) Abort!void {
         lhs_span: t.lhs_span,
         defer_depth: t.defer_depth
     }
-    oom(bc.closure.topics.push(x))
+    oom(closure.topics.push(x))
 }
 
 // pop_topic: `self.topics.pop()`.
-pub fn pop_topic(bc: &mut BodyChecker) ?Topic {
-    match bc.closure.topics.pop() {
+pub fn pop_topic(closure: &mut BodyClosure) ?Topic {
+    match closure.topics.pop() {
         Some(x) => Some(topic_from_ctx(x)),
         None => None,
     }
 }
 
 // topic_at: `self.topics[k]`.
-pub fn topic_at(bc: &mut BodyChecker, k: u32) ?Topic {
-    match bc.closure.topics.get(k as usize) {
+pub fn topic_at(closure: &mut BodyClosure, k: u32) ?Topic {
+    match closure.topics.get(k as usize) {
         Some(x) => Some(topic_from_ctx(*x)),
         None => None,
     }
 }
 
 // topic_hygiene: `self.topics[k].hygiene`.
-pub fn topic_hygiene(bc: &mut BodyChecker, k: u32) u32 {
-    match bc.closure.topics.get(k as usize) {
+pub fn topic_hygiene(closure: &mut BodyClosure, k: u32) u32 {
+    match closure.topics.get(k as usize) {
         Some(x) => x.hygiene,
         None => 0,
     }
 }
 
 // topic_add_use: `self.topics[k].uses += 1`.
-pub fn topic_add_use(bc: &mut BodyChecker, k: u32) void {
-    if bc.closure.topics.get_mut(k as usize) is Some(x) {
+pub fn topic_add_use(closure: &mut BodyClosure, k: u32) void {
+    if closure.topics.get_mut(k as usize) is Some(x) {
         x.uses = x.uses +% 1
         x.used = true
     }
 }
 
 // TEMP(8l): topic_set_local (8l's stand-in; the owning slice replaces it)
-pub fn topic_set_local(bc: &mut BodyChecker, k: u32, l: LocalId, init: HId) void {
-    if bc.closure.topics.get_mut(k as usize) is Some(x) {
+pub fn topic_set_local(closure: &mut BodyClosure, k: u32, l: LocalId, init: HId) void {
+    if closure.topics.get_mut(k as usize) is Some(x) {
         x.local = l
         x.init = Some(init)
     }
 }
 
 // closure_topic_add_use: `self.closure_topic.uses += 1`.
-pub fn closure_topic_add_use(bc: &mut BodyChecker) void {
-    if bc.closure.topic_on {
-        let ct = &mut bc.closure.topic
+pub fn closure_topic_add_use(closure: &mut BodyClosure) void {
+    if closure.topic_on {
+        let ct = &mut closure.topic
         ct.uses = ct.uses +% 1
         ct.used = true
     }
@@ -2010,42 +2016,42 @@ pub fn closure_topic_add_use(bc: &mut BodyChecker) void {
 
 // enclosing_topic_add_use: `self.enclosing_topic().uses += 1` (the
 // innermost pipeline's topic, else the closure's).
-pub fn enclosing_topic_add_use(bc: &mut BodyChecker) void {
-    let n = bc.closure.topics.len()
+pub fn enclosing_topic_add_use(closure: &mut BodyClosure) void {
+    let n = closure.topics.len()
     if n > 0 {
-        topic_add_use(bc, (n -% 1).truncate(u32))
+        topic_add_use(closure, (n -% 1).truncate(u32))
     } else {
-        closure_topic_add_use(bc)
+        closure_topic_add_use(closure)
     }
 }
 
-pub fn set_pending_call(bc: &mut BodyChecker, n: ?ast.NodeId) void {
-    bc.v.pending_call = match n {
+pub fn set_pending_call(vars: &mut BodyVars, n: ?ast.NodeId) void {
+    vars.pending_call = match n {
         Some(x) => Some(x.i),
         None => None,
     }
 }
 
-pub fn get_coalesce_rhs(bc: &mut BodyChecker) ?ast.NodeId {
-    match bc.results.coalesce_rhs {
+pub fn get_coalesce_rhs(results: &mut BodyResults) ?ast.NodeId {
+    match results.coalesce_rhs {
         Some(i) => Some(ast.NodeId { i: i }),
         None => None,
     }
 }
 
-pub fn set_coalesce_rhs(bc: &mut BodyChecker, n: ?ast.NodeId) void {
-    bc.results.coalesce_rhs = match n {
+pub fn set_coalesce_rhs(results: &mut BodyResults, n: ?ast.NodeId) void {
+    results.coalesce_rhs = match n {
         Some(x) => Some(x.i),
         None => None,
     }
 }
 
 // The closure topic as 8l's `Topic` copy.
-pub fn get_closure_topic(bc: &mut BodyChecker) ?Topic {
-    if not bc.closure.topic_on { return None }
-    Some(topic_from_ctx(bc.closure.topic))
+pub fn get_closure_topic(closure: &mut BodyClosure) ?Topic {
+    if not closure.topic_on { return None }
+    Some(topic_from_ctx(closure.topic))
 }
 
-pub fn get_topics_len(bc: &mut BodyChecker) u32 {
-    u32.try_from(bc.closure.topics.len()) ?? 0
+pub fn get_topics_len(closure: &mut BodyClosure) u32 {
+    u32.try_from(closure.topics.len()) ?? 0
 }

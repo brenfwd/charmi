@@ -53,10 +53,11 @@ def only_owner(field: str, param: str):
 
 def owner_uses(src: str, body: tuple[int, int], receiver: str, field: str, param: str) -> list[tuple[int, int, str]]:
     """The edits that make each `RECEIVER.FIELD` in the body PARAM; `&ck.FIELD` / `&mut ck.FIELD` (a borrow of the
-    whole owner) become PARAM itself."""
+    whole owner, not of a part: `&mut bc.closure.topic` keeps its `&mut`) become PARAM itself."""
     b0, b1 = body
+    whole = rf"&\s*(mut\s+)?\b{receiver}\.{field}\b(?!\s*[.\[])"
     return [(b0 + m.start(), b0 + m.end(), param)
-            for m in re.finditer(rf"(&\s*(mut\s+)?)?\b{receiver}\.{field}\b", src[b0:b1 + 1])]
+            for m in re.finditer(rf"{whole}|\b{receiver}\.{field}\b", src[b0:b1 + 1])]
 
 
 def add_import(src: str, line: str) -> str:

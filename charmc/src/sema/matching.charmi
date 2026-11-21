@@ -25,6 +25,7 @@ import ids
 import ids.TypeId
 import patterns
 import sema.body.BodyChecker
+import sema.body.BodyPats
 import sema.body.ElseNarrowed
 import sema.body.PatEntry
 import sema.closures
@@ -681,12 +682,12 @@ fn check_let_match(
 
 /// The names the pattern arm of an `is` test in a condition binds (origin 2), into `ls.let_names`: an N001 for one
 /// of them in the `else` branch says it is bound only in the then-branch (D-2714).
-fn keep_names(bc: &BodyChecker, first: ?pattern.EntryRange, ls: &mut MatchLists) Abort!void {
+fn keep_names(pats: &BodyPats, first: ?pattern.EntryRange, ls: &mut MatchLists) Abort!void {
     ls.let_names.clear()
     let r = first ?? return Ok()
     var i = r.start
     while i < r.start +% r.len {
-        ls.let_names.push(*bc.pats.entries.get(i as usize)?)?
+        ls.let_names.push(*pats.entries.get(i as usize)?)?
         i = i +% 1
     }
     Ok()
@@ -711,7 +712,7 @@ fn let_else_value(
             // `let x = opt else { .. }` is T023 (its help names `let Some(x) = ..`); the names are then errors,
             // not the option, so later uses of `x` are not T001s too (11e review, D-2716).  The names are kept: the
             // `else` block's N001 for one still says why.
-            keep_names(bc, first, ls)?
+            keep_names(&bc.pats, first, ls)?
             return expr.err_expr(&mut ck.hir, sp)
         }
     }
@@ -812,7 +813,7 @@ fn note_else_narrowed(
 /// `&mut other`), into `out` (D-2745); nothing for any other scrutinee.
 pub fn else_narrowing(
     ck: &Checker,
-    bc: &BodyChecker,
+    pats: &BodyPats,
     scrut: ExprId,
     out: &mut List(PatId),
 ) Abort!void {
@@ -824,7 +825,7 @@ pub fn else_narrowing(
             hir.HExprKind.AddrOf(a) => { cur = a.place },
             hir.HExprKind.LocalRef(r) => {
                 while ck.ts.kind(ty) is Ty.Ref(p) { ty = p.to }
-                for nw in bc.pats.else_narrowed.as_slice() {
+                for nw in pats.else_narrowed.as_slice() {
                     if nw.local == r.local and nw.ty == ty {
                         for p in ck.hir.typed_ids(PatId, nw.pats) { out.push(p)? }
                         return Ok()
@@ -865,7 +866,7 @@ fn check_match_in(
         (None, None) => check_expr(ck, bc, m.scrutinee, None)?,
     }
     let scrut_ty = ps.ety(ck, scrut)
-    else_narrowing(ck, bc, scrut, &mut ls.prior)?
+    else_narrowing(ck, &bc.pats, scrut, &mut ls.prior)?
     if m.origin == 1 and
         not is_err(scrut_ty) and
         not hir.is_place(&ck.hir, &ck.ts, scrut) and
@@ -903,7 +904,7 @@ fn check_match_in(
             pattern.bind_error_names(ck, bc, pat)?
             // Against the expected type: `Ok(v)` arms report no T018.
             let _ = check_arm_body(ck, bc, body, expected, None)?
-            ps.pop_scope(bc, saved)
+            ps.pop_scope(&mut bc.scopes, saved)
         }
         if is_never(sty) { return Ok(scrut) }  // the scrutinee diverges, so does the match (D-063)
         return expr.err_expr(&mut ck.hir, espan)
@@ -1008,9 +1009,9 @@ fn match_arms(
             var i: usize = 0
             while i < ls.alts.len() {
                 let alt = *ls.alts.get(i)?
-                let saved = pattern.begin_pattern(ck, bc, reuse)?
+                let saved = pattern.begin_pattern(ck, &mut bc.pats, reuse)?
                 let hp = pattern.check_pat(ck, bc, alt, mty, mode)?
-                let bound = pattern.end_pattern(ck, bc, saved)?
+                let bound = pattern.end_pattern(ck, &mut bc.pats, saved)?
                 if bound.len > 0 {
                     ls.binds = true
                     if ls.origin == 1 and not reuse.is_some() {
@@ -1028,14 +1029,14 @@ fn match_arms(
                 }
                 match reuse {
                     None => { reuse = Some(bound) },
-                    Some(r) => missing_names(ck, bc, r, bound, alt)?,
+                    Some(r) => missing_names(ck, &mut bc.pats, r, bound, alt)?,
                 }
                 ls.hpats.push(hp)?
                 i = i +% 1
             }
             first_bound = reuse
         }
-        if ls.origin == 2 and arm_ix == 0 { keep_names(bc, first_bound, ls)? }
+        if ls.origin == 2 and arm_ix == 0 { keep_names(&bc.pats, first_bound, ls)? }
         let dead_arm = target_k >= 0 and not arm_matches(&ck.hir, ls.hpats.as_slice(), target_k)
         if dead_arm { bc.v.dead_foreign = bc.v.dead_foreign +% 1 }
         var body: ExprId = 0
@@ -1062,7 +1063,7 @@ fn match_arms(
                 Some(tr) => { body = stmts.test_value(ck, bc, body_node, tr)? },
                 None => if expected.is_none() and found.is_none() and not arm_err {
                     var deferred = false
-                    match variants.deferrable_ctor(ck, bc, body_node)? {
+                    match variants.deferrable_ctor(ck, &mut bc.scopes, body_node)? {
                         Some((code, args)) => {
                             // `Ok(x)` / `None` first: the type comes from a later arm (D-1610).
                             let csp = ck.ast.span(body_node)?
@@ -1119,7 +1120,7 @@ fn match_arms(
         }
         bc.pats.is_test_hidden.truncate(hidden_mark)
         if dead_arm { bc.v.dead_foreign = bc.v.dead_foreign -% 1 }
-        ps.pop_scope(bc, saved_scope)
+        ps.pop_scope(&mut bc.scopes, saved_scope)
         arm_ix = arm_ix +% 1
         let run = ck.hir.typed_run(PatId, ls.hpats.as_slice())?
         ls.arms.push(hir.HMatchArm { pats: run, body: body, span: arm_span })?
@@ -1600,7 +1601,7 @@ fn arm_parts(ck: &Checker, arm: NodeId) Abort!(NodeId, NodeId) {
 // The names of the first alternative missing from `bound` (T016).
 fn missing_names(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    pats: &mut BodyPats,
     reuse: pattern.EntryRange,
     bound: pattern.EntryRange,
     alt: NodeId,
@@ -1608,8 +1609,8 @@ fn missing_names(
     let asp = ck.ast.span(alt)?
     var i = reuse.start
     while i < reuse.start +% reuse.len {
-        let e = *bc.pats.entries.get(i as usize)?
-        if pattern.find_entry(bc, bound, e.name, e.hygiene).is_none() {
+        let e = *pats.entries.get(i as usize)?
+        if pattern.find_entry(pats, bound, e.name, e.hygiene).is_none() {
             state.say(ck, "`")?
             state.say_sym(ck, e.name)?
             state.say(ck, "` is not bound in this alternative")?
@@ -1675,7 +1676,7 @@ pub fn check_alt(
         _ => {},
     }
     if not types.is_option(&ck.ts, payload) and
-        trycoalesce.is_option_ctor(ck, bc, inner, payload, opt) {
+        trycoalesce.is_option_ctor(ck, &mut bc.scopes, inner, payload, opt) {
         let h = check_expr(ck, bc, inner, Some(opt))?
         if is_null(ps.ety(ck, h)) { return rc.coerce(ck, bc, h, Some(opt)) }  // `null` is the `None` of a `?*T` (D-067)
         return Ok(h)

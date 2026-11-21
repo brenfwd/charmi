@@ -21,6 +21,10 @@ import ids.TypeId
 import reflect as rf
 import resolve
 import sema.body.BodyChecker
+import sema.body.BodyClosure
+import sema.body.BodyScopes
+import sema.body.BodyVars
+import sema.body.CtRegion
 import sema.calls
 import sema.closure_try
 import sema.closures
@@ -118,13 +122,13 @@ pub fn builtin_variant(name: []u8) ?(bool, u32) {
 
 /// A bare `None` (or `Some`/`Ok`/`Err`) pattern naming the built-in variant
 /// (D-040).
-pub fn is_variant_name_pat(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!bool {
+pub fn is_variant_name_pat(ck: &mut Checker, scopes: &mut BodyScopes, p: NodeId) Abort!bool {
     match bind_pat_name(ck, p) {
         Some(t) => {
             var k: u32 = 0
             let names: [_][]u8 = ["Some", "None", "Ok", "Err"]
             for n in names {
-                if text_is(ck, t, n) { return is_builtin_variant(ck, bc, n) }
+                if text_is(ck, t, n) { return is_builtin_variant(ck, scopes, n) }
             }
             Ok(false)
         },
@@ -133,9 +137,9 @@ pub fn is_variant_name_pat(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Ab
 }
 
 /// `Some`/`None`/`Ok`/`Err` not shadowed by a local or item.
-pub fn is_builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, name: []u8) Abort!bool {
+pub fn is_builtin_variant(ck: &mut Checker, scopes: &mut BodyScopes, name: []u8) Abort!bool {
     if builtin_variant(name).is_none() { return Ok(false) }
-    name_unbound(ck, bc, name)
+    name_unbound(ck, scopes, name)
 }
 
 /// Appends the variant's display: `parse.Error.TooLong` for a declared
@@ -439,7 +443,7 @@ fn map_fn_hint(
     match kind {
         ast.Kind.Name(nm) => {
             if ck.ast.name(nm.ident) != "Some" { return Ok(None) }
-            if not is_builtin_variant(ck, bc, "Some")? { return Ok(None) }
+            if not is_builtin_variant(ck, &mut bc.scopes, "Some")? { return Ok(None) }
             let opt = layout_checks.option_of(ck, in_t)?
             let ps: [_]TypeId = [in_t]
             return Ok(Some(ck.ts.fn_type(ps[0..1], opt, false, false)?))
@@ -539,7 +543,7 @@ fn ctor_result_enum(ck: &mut Checker, r: TypeId) TypeId {
 /// (D-2771).
 pub fn ctor_value(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    vars: &mut BodyVars,
     et: TypeId,
     k: u32,
     p: TypeId,
@@ -567,7 +571,7 @@ pub fn ctor_value(
     let tname = take(ck)?
     var refs = List(ExprId).init(ck.alloc)
     defer refs.deinit()
-    let (v, cfn) = closures.ctor_closure(ck, bc, ptys.as_slice(), ret, sp, tname, &mut refs)?
+    let (v, cfn) = closures.ctor_closure(ck, vars, ptys.as_slice(), ret, sp, tname, &mut refs)?
     let payload = if spread {
         mk_tuple_lit(&mut ck.hir, p, sp, refs.as_slice())?
     } else {
@@ -650,7 +654,7 @@ pub fn check_builtin_ctor(
         expected_fn(&mut ck.ts, expected) is Some((1, r)) and
         ctor_target(ck, is_result, Some(r)) is Some(target) {
         if types.variant_payload_mk(&mut ck.ts, target, k)? is Some(p) {
-            return ctor_value(ck, bc, target, k, p, expected, sp)  // `Some` as `fn(u32) ?u32` (D-1651)
+            return ctor_value(ck, &mut bc.v, target, k, p, expected, sp)  // `Some` as `fn(u32) ?u32` (D-1651)
         }
     }
     if is_result and k == types.OK_VARIANT and args is Some(a) and expected is Some(want) {
@@ -801,7 +805,7 @@ pub const DEFERRED_ERR: u32 = 3
 
 /// The code of a built-in constructor name (`Some` 0, `None` 1, `Ok` 2, `Err` 3), when
 /// `node` is a bare name that is not shadowed (D-1610).
-pub fn ctor_code(ck: &mut Checker, bc: &mut BodyChecker, node: ast.NodeId) Abort!?u32 {
+pub fn ctor_code(ck: &mut Checker, scopes: &mut BodyScopes, node: ast.NodeId) Abort!?u32 {
     let nm = match ck.ast.get(node) {
         Some(x) => match x.kind {
             ast.Kind.Name(n) => n,
@@ -818,7 +822,7 @@ pub fn ctor_code(ck: &mut Checker, bc: &mut BodyChecker, node: ast.NodeId) Abort
         nl = nl +% 1
     }
     let bytes = nb.slice(0, nl)?
-    if not is_builtin_variant(ck, bc, bytes)? { return Ok(None) }
+    if not is_builtin_variant(ck, scopes, bytes)? { return Ok(None) }
     match bytes {
         "Some" => return Ok(Some(0)),
         "None" => return Ok(Some(1)),
@@ -830,7 +834,7 @@ pub fn ctor_code(ck: &mut Checker, bc: &mut BodyChecker, node: ast.NodeId) Abort
 
 /// A match arm body that is `Ok(x)`, `Err(e)`, `Ok()` or `None`: its constructor
 /// code and arguments, so `match` can take the type from a later arm (D-1610).
-pub fn deferrable_ctor(ck: &mut Checker, bc: &mut BodyChecker, body: ast.NodeId) Abort!?(
+pub fn deferrable_ctor(ck: &mut Checker, scopes: &mut BodyScopes, body: ast.NodeId) Abort!?(
     u32,
     ?Args,
 ) {
@@ -843,7 +847,7 @@ pub fn deferrable_ctor(ck: &mut Checker, bc: &mut BodyChecker, body: ast.NodeId)
         ast.Kind.Call(c) => {
             if c.args.len > 1 { return Ok(None) }
             let callee = helpers.unparen(&ck.ast, c.callee)
-            match ctor_code(ck, bc, callee)? {
+            match ctor_code(ck, scopes, callee)? {
                 // `Some(x)` is not deferred: it infers `?T` from `x` by itself (D-067).
                 Some(code) => if code >= 2 {
                     return Ok(Some((code, Some(Args { start: c.args.start, len: c.args.len }))))
@@ -852,7 +856,7 @@ pub fn deferrable_ctor(ck: &mut Checker, bc: &mut BodyChecker, body: ast.NodeId)
             }
             Ok(None)
         },
-        ast.Kind.Name(_) => match ctor_code(ck, bc, n)? {
+        ast.Kind.Name(_) => match ctor_code(ck, scopes, n)? {
             Some(code) => if code == 1 { Ok(Some((1, None))) } else { Ok(None) },
             None => Ok(None),
         },
@@ -941,10 +945,10 @@ pub fn finish_deferred_ctor(
 }
 
 /// `error.Name` (spec 5.5, 6.4; D-124): `error` names no local or item here.
-pub fn is_error_name(ck: &mut Checker, bc: &mut BodyChecker, base: NodeId) Abort!bool {
+pub fn is_error_name(ck: &mut Checker, scopes: &mut BodyScopes, base: NodeId) Abort!bool {
     let inner = coerce.unparen(ck, base)
     if not is_name(ck, inner, "error") { return Ok(false) }
-    name_unbound(ck, bc, "error")
+    name_unbound(ck, scopes, "error")
 }
 
 /// `error.Name` (D-124): a payload-less member of an inferred error set.
@@ -1141,7 +1145,7 @@ pub fn check_dot_variant(
             add_name_source(ck, own, name, sp)?
             return mk_error_name_t(ck, own, sp, name)
         }
-        if closure_expected_variant(ck, bc, name) is Some(e) {
+        if closure_expected_variant(ck, &mut bc.closure, name) is Some(e) {
             // `.V(..)` in a `!T` closure used as a `fn(..) E!T`: `E.V(..)`, widened into the set (D-1832)
             let h = dot_variant_of(ck, bc, name, args, sp, name_span, Some(e))?
             return coerce.widen_error(ck, bc, h, own)
@@ -1170,8 +1174,8 @@ pub fn check_dot_variant(
 
 /// The expected error type of the `!T` closure being checked (its expected `fn(..) E!T`) when it has a variant
 /// `name` (D-1832).
-fn closure_expected_variant(ck: &mut Checker, bc: &mut BodyChecker, name: Text) ?TypeId {
-    let e = bc.closure.expected_error ?? return None
+fn closure_expected_variant(ck: &mut Checker, closure: &mut BodyClosure, name: Text) ?TypeId {
+    let e = closure.expected_error ?? return None
     if not types.is_enum_like(&ck.ts, e) { return None }
     if types.variant_index_of(&ck.ts, e, ck.ds.pool.get(name)).is_none() { return None }
     Some(e)
@@ -1250,7 +1254,7 @@ fn dot_variant_of(
             types.variant_index_of(&ck.ts, r, ck.ds.pool.get(nm)) is Some(k) {
             if types.variant_payload(&ck.ts, r, k) is Some(p) {
                 check_variant_visible(ck, r, nm, name_span)?
-                return ctor_value(ck, bc, r, k, p, expected, sp)  // `.Proto` as `fn(ProtoError) CE` (D-1651)
+                return ctor_value(ck, &mut bc.v, r, k, p, expected, sp)  // `.Proto` as `fn(ProtoError) CE` (D-1651)
             }
         }
     }
@@ -1354,7 +1358,7 @@ fn assoc_value_in(
     let name_span = f.name_span
     let node = ast.NodeId { i: e }
     if core.is_err(tp) { return expr.err_expr(&mut ck.hir, sp) }
-    match constrained.find_binding(ck, bc, node) {
+    match constrained.find_binding(ck, &bc.v, node) {
         Some(b) => match constrained.bound_assoc_value(ck, bc, node, f, tp, b)? {
             Some(h) => return Ok(h),  // what the definition check bound (D-199)
             None => {},
@@ -1367,14 +1371,14 @@ fn assoc_value_in(
         bc.v.ctor_expected = None
         if types.variant_payload(&ck.ts, tp, k) is Some(p) and
             (x.is_none() or expected_fn(&mut ck.ts, x).is_some()) {
-            return ctor_value(ck, bc, tp, k, p, x, sp)  // `CE.Proto`: `fn(ProtoError) CE` (D-1651)
+            return ctor_value(ck, &mut bc.v, tp, k, p, x, sp)  // `CE.Proto`: `fn(ProtoError) CE` (D-1651)
         }
         return make_variant(ck, bc, tp, k, None, sp, name_span)
     }
     let cons = types.constraint_of(&ck.ts, tp)
     if cons is Some(it) {
         let spec = in_names(&rf.SPEC_MEMBERS, name)
-        if not (spec and constrained.param_member(ck, bc, tp, name)?.is_none()) {
+        if not (spec and constrained.param_member(ck, &bc.pats, tp, name)?.is_none()) {
             return constrained.constrained_assoc_value(ck, bc, node, f, tp, it)  // `W.BUFFERED` (D-196)
         }
     }
@@ -1453,12 +1457,12 @@ fn assoc_value_in(
     }
     let nominal = ck.ts.struct_of(tp).is_some() or ck.ts.enum_of(tp).is_some()
     if not nominal {
-        if const_default(ck, bc, tp, name)? is Some(cv) {
+        if const_default(ck, &mut bc.scopes, tp, name)? is Some(cv) {
             say_ty(ck, tp)?
             say(ck, ".")?
             say(ck, name)?
             let nm = take(ck)?
-            return const_to_expr_text(ck, bc, cv, sp, nm)
+            return const_to_expr_text(ck, &mut bc.ct, cv, sp, nm)
         }
         if name == "param_names" {
             say(ck, "the type `")?
@@ -1489,14 +1493,14 @@ fn assoc_value_in(
         Some(s) => s,
         None => {
             // The interface's default (phase 4g, decisions D-197).
-            let cm = constrained.constrained_member(ck, bc, tp, name)?
+            let cm = constrained.constrained_member(ck, &bc.scopes, tp, name)?
             if const_default_of(ck, cm) is Some(cv) {
                 constrained.note_iface_use(ck, name_span, cm?)?
                 say_ty(ck, tp)?
                 say(ck, ".")?
                 say(ck, name)?
                 let nm = take(ck)?
-                return const_to_expr_text(ck, bc, cv, sp, nm)
+                return const_to_expr_text(ck, &mut bc.ct, cv, sp, nm)
             }
             say(ck, "no associated item named `")?
             say(ck, name)?
@@ -1513,7 +1517,7 @@ fn assoc_value_in(
             return expr.err_expr(&mut ck.hir, sp)
         },
     }
-    constrained.check_assoc_visibility(ck, bc, tp, asym, name, name_span)?
+    constrained.check_assoc_visibility(ck, &bc.scopes, tp, asym, name, name_span)?
     let kind = ck.res.sym(asym)?.kind
     match kind {
         resolve.SymKind.Const(_) => {
@@ -1539,7 +1543,7 @@ fn assoc_value_in(
             say(ck, ".")?
             say(ck, name)?
             let nm = take(ck)?
-            const_to_expr_text(ck, bc, v, sp, nm)
+            const_to_expr_text(ck, &mut bc.ct, v, sp, nm)
         },
         resolve.SymKind.Fn(_) => {
             say_nominal(ck, tp)?
@@ -1565,7 +1569,7 @@ fn assoc_value_in(
 /// `const_to_expr` with the constant's display name in the pool.
 fn const_to_expr_text(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    region: &mut CtRegion,
     cv: state.ConstValue,
     sp: Span,
     nm: Text,
@@ -1575,7 +1579,7 @@ fn const_to_expr_text(
     if nb.extend_from_slice(ck.ds.get_text(nm)) is Err(_) {
         return Err(Abort.Internal)
     }
-    literals.const_to_expr(ck, bc, cv, sp, nb.as_slice())
+    literals.const_to_expr(ck, region, cv, sp, nb.as_slice())
 }
 
 /// The default value of a constant member `m` of an interface.
@@ -1592,11 +1596,11 @@ fn const_default_of(ck: &mut Checker, m: ?u32) ?state.ConstValue {
 
 fn const_default(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     tp: TypeId,
     name: []u8,
 ) Abort!?state.ConstValue {
-    let m = constrained.constrained_member(ck, bc, tp, name)?
+    let m = constrained.constrained_member(ck, scopes, tp, name)?
     Ok(const_default_of(ck, m))
 }
 
@@ -2988,8 +2992,8 @@ pub fn needs_expected_type(ck: &mut Checker, n: NodeId) bool {
 
 /// TEMP(8h): `self.scope.lookup(name) is None and self.c.lookup_name(name,
 /// None) is None`.
-pub fn name_unbound(ck: &mut Checker, bc: &mut BodyChecker, name: []u8) Abort!bool {
-    if fnbody.local_named(ck, bc, name, 0).is_some() { return Ok(false) }
+pub fn name_unbound(ck: &mut Checker, scopes: &mut BodyScopes, name: []u8) Abort!bool {
+    if fnbody.local_named(ck, scopes, name, 0).is_some() { return Ok(false) }
     Ok(visibility.lookup_name(ck, name, None, 0)?.is_none())
 }
 

@@ -33,6 +33,8 @@ import macros
 import parser
 import resolve.SymKind
 import sema.body.BodyChecker
+import sema.body.BodyScopes
+import sema.body.BodyVars
 import sema.calls
 import sema.calls.NameEntry
 import sema.coerce
@@ -90,7 +92,7 @@ fn hty(ck: &Checker, h: ExprId) TypeId {
 
 fn err_expr(ck: &mut Checker, sp: Span) Abort!ExprId { expr.err_expr(&mut ck.hir, sp) }
 
-fn owner_of(bc: &BodyChecker) ?TypeId { bc.v.owner }
+fn owner_of(vars: &BodyVars) ?TypeId { vars.owner }
 
 /// `hir.HMeta(ty, sp, op, args, kind)`.
 fn mk_meta(
@@ -131,7 +133,7 @@ pub fn meta(ck: &mut Checker) Abort!macros.MetaBuiltins {
 /// caller's (EMPTY for code the user wrote), or -- in the body of a
 /// comptime-only function, a macro's -- its definition context (D-185).
 pub fn raw_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
-    if expr.in_comptime(bc) and bc.v.sym is Some(bsym) {
+    if expr.in_comptime(&bc.ct) and bc.v.sym is Some(bsym) {
         let only = match ck.res.sym(bsym) {
             Some(s) => match s.kind {
                 SymKind.Fn(f) => f.comptime_only,
@@ -139,7 +141,7 @@ pub fn raw_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
             },
             None => false,
         }
-        if only { return hygiene_ctx(ck, bc) }
+        if only { return hygiene_ctx(ck, &mut bc.v) }
     }
     EMPTY
 }
@@ -314,7 +316,7 @@ pub fn raw_struct_errors(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
     }
     if g.struct_errors.len == 0 { return Ok(false) }
     let idx = (c.args.len as i64) - 1
-    if macro_callee.takes_raw_code(ck, bc, c.callee, idx, owner_of(bc), bc.scopes.current)? {
+    if macro_callee.takes_raw_code(ck, bc, c.callee, idx, owner_of(&bc.v), bc.scopes.current)? {
         return Ok(false)
     }
     set_read(ck, last)
@@ -327,7 +329,7 @@ pub fn raw_struct_errors(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
 /// naming a macro that takes the group (D-181, D-182); None in comptime
 /// code, where a macro call is an ordinary value.
 pub fn macro_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?NodeId {
-    if expr.in_comptime(bc) { return Ok(None) }
+    if expr.in_comptime(&bc.ct) { return Ok(None) }
     let kind = match ck.ast.get(e) {
         Some(n) => n.kind,
         None => return Ok(None),
@@ -369,11 +371,11 @@ pub fn expand_here(ck: &mut Checker, bc: &mut BodyChecker, call: NodeId, pos: []
 
 /// The hygiene context `quote` stamps its tokens with (spec 6.4
 /// "Hygiene"): the defining function's qualified name, EMPTY outside one.
-pub fn hygiene_ctx(ck: &mut Checker, bc: &mut BodyChecker) Text {
-    if bc.v.sym is Some(bsym) and ck.res.sym(bsym) is Some(s) and s.kind is SymKind.Fn(f) {
+pub fn hygiene_ctx(ck: &mut Checker, vars: &mut BodyVars) Text {
+    if vars.sym is Some(bsym) and ck.res.sym(bsym) is Some(s) and s.kind is SymKind.Fn(f) {
         return f.qual_name
     }
-    if bc.v.hfn is Some(_) and ck.hir.fn_of(bc.v.hfn) is Some(f) {
+    if vars.hfn is Some(_) and ck.hir.fn_of(vars.hfn) is Some(f) {
         return f.name
     }
     EMPTY
@@ -386,7 +388,7 @@ pub fn check_quote(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Expr
         return Err(Abort.Internal)
     }
     let sp = node_span(ck, e)
-    if not expr.in_comptime(bc) {
+    if not expr.in_comptime(&bc.ct) {
         let msg = txt(ck, "`quote` is used in run-time code")?
         let label = txt(ck, "a `quote` makes code, which exists only at compile time")?
         let help = txt(
@@ -397,7 +399,7 @@ pub fn check_quote(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!Expr
         return err_expr(ck, sp)
     }
     var bad = false
-    let ctx = hygiene_ctx(ck, bc)
+    let ctx = hygiene_ctx(ck, &mut bc.v)
     let parts = quote_parts(ck, bc, q.parts, ctx, &mut bad)?
     if bad { return err_expr(ck, sp) }
     ck.hir.add_expr(types.TOKENS, sp, HExprKind.Quote(hir.HQuote { parts: parts }))
@@ -532,7 +534,7 @@ pub fn quote_splice(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!?hi
             nl_before: s.nl_before
         }))
     }
-    report_bad_splice(ck, bc, ty0, p)?
+    report_bad_splice(ck, &mut bc.scopes, ty0, p)?
     Ok(None)
 }
 
@@ -553,21 +555,26 @@ fn path_root(ck: &Checker, e: NodeId) ?(NodeId, ast.Name) {
 
 /// The root of the splice path of `p` when it denotes the current element
 /// of an enclosing repetition's slice, else None.
-pub fn repeat_root(ck: &mut Checker, bc: &mut BodyChecker, p: NodeId) Abort!?ast.Sym {
+pub fn repeat_root(ck: &mut Checker, scopes: &mut BodyScopes, p: NodeId) Abort!?ast.Sym {
     let Kind.QuoteSplice(s) = ck.ast.get(p)?.kind else {
         return Err(Abort.Internal)
     }
     let (_, nm) = path_root(ck, s.expr) ?? return Ok(None)
     let name = state.sym_text(ck, nm.ident)?
-    if calls.name_entry(ck, bc, name, nm.hygiene) is NameEntry.Local(l) and
-        bc.scopes.repeat_elems.contains(&l) {
+    if calls.name_entry(ck, scopes, name, nm.hygiene) is NameEntry.Local(l) and
+        scopes.repeat_elems.contains(&l) {
         return Ok(Some(nm.ident))
     }
     Ok(None)
 }
 
 /// M004 for the splice `p` of a `t` that is no code.
-pub fn report_bad_splice(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, p: NodeId) Abort!void {
+pub fn report_bad_splice(
+    ck: &mut Checker,
+    scopes: &mut BodyScopes,
+    t: TypeId,
+    p: NodeId,
+) Abort!void {
     let Kind.QuoteSplice(s) = ck.ast.get(p)?.kind else {
         return Err(Abort.Internal)
     }
@@ -585,7 +592,7 @@ pub fn report_bad_splice(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, p: N
         is_range or
         core.is_byte_string(&ck.ts, t) {
         var help = EMPTY
-        match repeat_root(ck, bc, p)? {
+        match repeat_root(ck, scopes, p)? {
             Some(root) => {
                 // Inside `$( ... )*` the root is each element of the slice
                 // (D-172, D-179): `lit` belongs to each element.
@@ -707,7 +714,9 @@ fn quote_repeat_in(
         k = k +% 1
         let Kind.Name(root) = ck.ast.get(rn)?.kind else { continue }
         let rsp = node_span(ck, rn)
-        if (quiet_slice_elem(ck, bc, root.ident, root.hygiene, rsp)?).is_none() { continue }
+        if (quiet_slice_elem(ck, &mut bc.scopes, root.ident, root.hygiene, rsp)?).is_none() {
+            continue
+        }
         let name = state.sym_text(ck, root.ident)?
         var hd = calls.check_name(ck, bc, name, root.hygiene, rsp)?
         if core.is_err(hty(ck, hd)) {
@@ -766,14 +775,14 @@ fn quote_repeat_in(
 /// without reporting anything (the splice reports its own errors).
 pub fn quiet_slice_elem(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     name: ast.Sym,
     hyg: u32,
     span: Span,
 ) Abort!?TypeId {
     let nt = state.sym_text(ck, name)?
     var ty: ?TypeId = None
-    match calls.name_entry(ck, bc, nt, hyg) {
+    match calls.name_entry(ck, scopes, nt, hyg) {
         NameEntry.Local(l) => {
             ty = match ck.hir.local(l) {
                 Some(x) => Some(x.ty),
@@ -1325,7 +1334,7 @@ pub fn parse_kind_arg(
     name_span: Span,
 ) Abort!?u8 {
     let mb = meta(ck)?
-    let outer_ct = expr.in_comptime(bc)
+    let outer_ct = expr.in_comptime(&bc.ct)
     let saved = expr.enter_ct_region(ck, bc)?
     bc.ct.param_span = name_span
     bc.ct.param_label = txt(ck, "the comptime parameter `K` of `parse`")?

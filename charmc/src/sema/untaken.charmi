@@ -12,6 +12,10 @@
 
 import diagnostics.Diagnostics
 import hir.Hir
+import sema.body.BodyPats
+import sema.body.BodyScopes
+import sema.body.BodyVars
+import sema.body.CtRegion
 import sema.body.ScopeId
 import ast
 import ast.Kind
@@ -212,7 +216,7 @@ pub fn bind(
 /// the enclosing body (`scope_entry`).
 pub fn local(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     r: &UntakenResolver,
     name: ast.Sym,
     hyg: u32,
@@ -220,7 +224,7 @@ pub fn local(
     if r.scope is Some(s) and scope_lookup(r, s, name, hyg) is Some(ul) {
         return Some(Entry.UntakenL(ul.kind as u32, ul.span))
     }
-    ct_for.scope_entry(ck, bc, name, hyg)
+    ct_for.scope_entry(ck, scopes, name, hyg)
 }
 
 pub fn use_local(ck: &mut Checker, r: &UntakenResolver, span: Span, entry: Entry) Abort!void {
@@ -236,8 +240,8 @@ pub fn use_symbol(ck: &mut Checker, r: &UntakenResolver, span: Span, sym: SymRef
     untaken_use(ck, span, Entry.Symbol(sym), ns, r.branch)
 }
 
-pub fn has_self(ck: &mut Checker, bc: &mut BodyChecker, r: &UntakenResolver, hyg: u32) bool {
-    r.types > 0 or self_owner(ck, bc, hyg).is_some()
+pub fn has_self(ck: &mut Checker, vars: &mut BodyVars, r: &UntakenResolver, hyg: u32) bool {
+    r.types > 0 or self_owner(ck, vars, hyg).is_some()
 }
 
 fn not_found(ck: &mut Checker, what_: []u8, name: ast.Sym, span: Span) Abort!void {
@@ -283,11 +287,11 @@ pub fn value_name(
     if sym_is(ck, name, "_") {
         return Ok()  // a pipeline topic or a discard, never a name (D-133)
     }
-    if local(ck, bc, r, name, n.hygiene) is Some(entry) {
+    if local(ck, &mut bc.scopes, r, name, n.hygiene) is Some(entry) {
         return use_local(ck, r, span, entry)
     }
     let is_self = sym_is(ck, name, "Self")
-    if is_self and has_self(ck, bc, r, n.hygiene) { return Ok() }
+    if is_self and has_self(ck, &mut bc.v, r, n.hygiene) { return Ok() }
     if lookup_name(ck, name, Some(span), n.hygiene)? is Some(sym) {
         if sym_kind(ck, sym) is SymKind.Import {
             let mk = vectors.buf_mark(ck)
@@ -307,7 +311,7 @@ pub fn value_name(
     }
     if untaken_builtin_name(ck, name) and not is_self { return Ok() }
     if is_self { return no_self(ck, span) }
-    if after_macro(ck, bc, r) {
+    if after_macro(ck, &mut bc.scopes, r) {
         return Ok()  // a macro statement before it may declare it
     }
     not_found(ck, "value", name, span)
@@ -315,9 +319,9 @@ pub fn value_name(
 
 /// A name the branch cannot find after a statement that may be a macro
 /// call, or in a block where one failed to expand: not N001 (D-208).
-pub fn after_macro(ck: &mut Checker, bc: &mut BodyChecker, r: &UntakenResolver) bool {
+pub fn after_macro(ck: &mut Checker, scopes: &mut BodyScopes, r: &UntakenResolver) bool {
     if r.scope is Some(s) and scope_after_macro(r, s) { return true }
-    scope_after_failed_macro(ck, bc)
+    scope_after_failed_macro(ck, scopes)
 }
 
 pub fn type_name(
@@ -330,8 +334,8 @@ pub fn type_name(
     let name = n.ident
     let span = span_of(ck, e)
     if sym_is(ck, name, "_") { return Ok() }
-    if local(ck, bc, r, name, n.hygiene) is Some(entry) {
-        let ct = in_comptime(bc)
+    if local(ck, &mut bc.scopes, r, name, n.hygiene) is Some(entry) {
+        let ct = in_comptime(&mut bc.ct)
         match entry {
             Entry.Local(_) => {
                 if not ct { return expected_type_found(ck, "local variable", name, span) }
@@ -360,7 +364,7 @@ pub fn type_name(
         return use_local(ck, r, span, entry)
     }
     let is_self = sym_is(ck, name, "Self")
-    if is_self and has_self(ck, bc, r, n.hygiene) { return Ok() }
+    if is_self and has_self(ck, &mut bc.v, r, n.hygiene) { return Ok() }
     if lookup_name(ck, name, Some(span), n.hygiene)? is Some(sym) {
         match sym_kind(ck, sym) {
             SymKind.Fn => return expected_type_found(ck, "function", name, span),
@@ -392,7 +396,7 @@ pub fn type_name(
     }
     if untaken_builtin_name(ck, name) and not is_self { return Ok() }
     if is_self { return no_self(ck, span) }
-    if after_macro(ck, bc, r) { return Ok() }
+    if after_macro(ck, &mut bc.scopes, r) { return Ok() }
     not_found(ck, "type", name, span)
 }
 
@@ -474,15 +478,15 @@ fn path_in(
         return Ok()  // `_.w`: a member of the pipeline topic (D-133)
     }
     if sym_is(ck, rn.ident, "error") and
-        local(ck, bc, r, rn.ident, rn.hygiene).is_none() and
+        local(ck, &mut bc.scopes, r, rn.ident, rn.hygiene).is_none() and
         lookup_name(ck, rn.ident, None, rn.hygiene)?.is_none() {
         return Ok()  // `error.Name` of an inferred error set (D-124)
     }
-    if local(ck, bc, r, rn.ident, rn.hygiene) is Some(entry) {
+    if local(ck, &mut bc.scopes, r, rn.ident, rn.hygiene) is Some(entry) {
         return use_local(ck, r, rspan, entry)
     }
     let is_self = sym_is(ck, rn.ident, "Self")
-    if is_self and has_self(ck, bc, r, rn.hygiene) { return Ok() }
+    if is_self and has_self(ck, &mut bc.v, r, rn.hygiene) { return Ok() }
     if lookup_name(ck, rn.ident, Some(rspan), rn.hygiene)? is Some(sym) {
         use_symbol(ck, r, rspan, sym)?
         if sym_kind(ck, sym) is SymKind.Import {
@@ -498,7 +502,7 @@ fn path_in(
         return Ok()  // `u8.size`, `Field.name`
     }
     if is_self { return no_self(ck, rspan) }
-    if after_macro(ck, bc, r) { return Ok() }
+    if after_macro(ck, &mut bc.scopes, r) { return Ok() }
     not_found(ck, if is_type { "type" } else { "value" }, rn.ident, rspan)
 }
 
@@ -618,7 +622,7 @@ pub fn callee_target(
     let callee = unparen(ck, callee0)
     match node_kind(ck, callee) {
         Some(Kind.Name(n)) => {
-            if local(ck, bc, r, n.ident, n.hygiene).is_some() { return Ok(Target.No) }
+            if local(ck, &mut bc.scopes, r, n.ident, n.hygiene).is_some() { return Ok(Target.No) }
             let s = lookup_name(ck, n.ident, None, n.hygiene)?
             return Ok(fn_target(ck, s))
         },
@@ -644,8 +648,8 @@ fn callee_target_in(
         _ => return Ok(Target.No),  // a member of a value
     }
     if sym_is(ck, rn.ident, "_") { return Ok(Target.No) }
-    if local(ck, bc, r, rn.ident, rn.hygiene) is Some(entry) {
-        let h8_130 = in_comptime(bc)
+    if local(ck, &mut bc.scopes, r, rn.ident, rn.hygiene) is Some(entry) {
+        let h8_130 = in_comptime(&mut bc.ct)
         let how = local_kind(ck, entry, h8_130)
         match how {
             HowKind.Type => {
@@ -658,11 +662,11 @@ fn callee_target_in(
         }
         return Ok(Target.Unknown)
     }
-    if sym_is(ck, rn.ident, "Self") and has_self(ck, bc, r, rn.hygiene) {
+    if sym_is(ck, rn.ident, "Self") and has_self(ck, &mut bc.v, r, rn.hygiene) {
         if r.types > 0 {
             return Ok(Target.Unknown)  // a type the branch writes
         }
-        let so = self_owner(ck, bc, rn.hygiene)
+        let so = self_owner(ck, &mut bc.v, rn.hygiene)
         return member_target(ck, so, chain, 0)
     }
     var cur = lookup_name(ck, rn.ident, None, rn.hygiene)?
@@ -774,7 +778,7 @@ pub fn may_declare(
     r: &mut UntakenResolver,
     e0: ast.NodeId,
 ) Abort!bool {
-    if in_comptime(bc) {
+    if in_comptime(&mut bc.ct) {
         return Ok(false)  // a macro call is an ordinary value there (`macro_call`)
     }
     let e = unparen(ck, e0)
@@ -1758,9 +1762,9 @@ pub fn check_unknown_if(
         checked_branch(ck, x)?
     }
     bc.v.ct_unknown = bc.v.ct_unknown +% 1
-    let n_before = narrowed_len(bc)
+    let n_before = narrowed_len(&mut bc.pats)
     if narrow is Some(nw) {
-        narrowed_extend(ck, bc, nw)?
+        narrowed_extend(ck, &mut bc.pats, nw)?
     }
     var then: HId = 0
     match i.else_ {
@@ -1770,7 +1774,7 @@ pub fn check_unknown_if(
         },
         Some(_) => { then = check_block(ck, bc, i.then, expected, alt_opt, None)? },
     }
-    narrowed_truncate(bc, n_before)
+    narrowed_truncate(&mut bc.pats, n_before)
     var els: ?HId = None
     if i.else_ is Some(x) {
         els = Some(control.check_else(ck, bc, x, expected, alt_opt, None)?)
@@ -1831,7 +1835,7 @@ pub fn check_comptime_block(
     alt_opt: ?TypeId,
 ) Abort!HId {
     let saved = ct_for.enter_ct_region(ck, bc)?
-    let returnable = control.has_hfn(bc)
+    let returnable = control.has_hfn(&mut bc.v)
     bc.ct.return_ok = returnable
     let first = diag_items_len(&mut ck.ds)
     let errors_before = error_count(&mut ck.ds)
@@ -2028,11 +2032,11 @@ pub fn closure(
             expansion: ids.NONE
         }
         if csp.expansion != ids.NONE { name_span = csp }
-        match local(ck, bc, r, cap.name, cap.hygiene) {
+        match local(ck, &mut bc.scopes, r, cap.name, cap.hygiene) {
             Some(entry) => use_local(ck, r, name_span, entry)?,
             None => {
                 if lookup_name(ck, cap.name, None, cap.hygiene)?.is_none() and
-                    not after_macro(ck, bc, r) {
+                    not after_macro(ck, &mut bc.scopes, r) {
                     not_found_plain(ck, cap.name, name_span)?
                 }
             },
@@ -2301,7 +2305,7 @@ pub fn pattern(
                 }
             }
             if in_list(&resolve.BUILTIN_VARIANT_NAMES, ck.ast.name(bp.name)) and
-                local(ck, bc, r, bp.name, bp.hygiene).is_none() and
+                local(ck, &mut bc.scopes, r, bp.name, bp.hygiene).is_none() and
                 lookup_name(ck, bp.name, None, bp.hygiene)?.is_none() {
                 return Ok()  // `None`: the built-in variant (D-067)
             }
@@ -2316,7 +2320,7 @@ pub fn pattern(
                         &resolve.BUILTIN_VARIANT_NAMES,
                         ck.ast.name(nm.ident),
                     ) and
-                        local(ck, bc, r, nm.ident, nm.hygiene).is_none() and
+                        local(ck, &mut bc.scopes, r, nm.ident, nm.hygiene).is_none() and
                         lookup_name(ck, nm.ident, None, nm.hygiene)?.is_none()
                     if not builtin_ok {
                         let mk = vectors.buf_mark(ck)
@@ -2526,7 +2530,7 @@ pub fn block_end_span(ck: &mut Checker, n: ast.NodeId) Span {
 }
 
 // TEMP(8l): in_comptime (delegates to the real code)
-pub fn in_comptime(bc: &mut BodyChecker) bool { expr.in_comptime(bc) }
+pub fn in_comptime(region: &mut CtRegion) bool { expr.in_comptime(region) }
 
 // TEMP(8l): check_block (delegates to the real code)
 pub fn check_block(
@@ -2603,8 +2607,8 @@ pub fn sym_name_span(ck: &mut Checker, s: SymRef) ?Span {
 }
 
 // TEMP(8l): self_owner (8l's stand-in; the owning slice replaces it)
-pub fn self_owner(ck: &mut Checker, bc: &mut BodyChecker, hyg: u32) ?TypeId {
-    macro_check.self_owner(ck, bc.v.owner, hyg)
+pub fn self_owner(ck: &mut Checker, vars: &mut BodyVars, hyg: u32) ?TypeId {
+    macro_check.self_owner(ck, vars.owner, hyg)
 }
 
 // TEMP(8l): lookup_name (8l's stand-in; the owning slice replaces it)
@@ -2656,8 +2660,8 @@ pub fn untaken_builtin_name(ck: &mut Checker, name: ast.Sym) bool {
 }
 
 // `self.bc.scope.after_failed_macro()`.
-pub fn scope_after_failed_macro(ck: &mut Checker, bc: &mut BodyChecker) bool {
-    var chain = state.scope_chain(ck, bc.scopes.current)
+pub fn scope_after_failed_macro(ck: &mut Checker, scopes: &mut BodyScopes) bool {
+    var chain = state.scope_chain(ck, scopes.current)
     while chain.next(ck) is Some(sc) {
         for f in ck.scopes.failed_scopes.as_slice() { if f == sc { return true } }
     }
@@ -3188,16 +3192,16 @@ pub fn is_type_type(t: TypeId) bool {
 }
 
 // TEMP(8l): narrowed_len (8l's stand-in; the owning slice replaces it)
-pub fn narrowed_len(bc: &mut BodyChecker) u32 {
-    u32.try_from(bc.pats.narrowed.len()) ?? 0
+pub fn narrowed_len(pats: &mut BodyPats) u32 {
+    u32.try_from(pats.narrowed.len()) ?? 0
 }
 
 // TEMP(8l): narrowed_extend (8l's stand-in; the owning slice replaces it)
-pub fn narrowed_extend(ck: &mut Checker, bc: &mut BodyChecker, n: Narrow) Abort!void {
+pub fn narrowed_extend(ck: &mut Checker, pats: &mut BodyPats, n: Narrow) Abort!void {
     var k: u32 = 0
     while k < n.len {
         if ck.ifs.narrow_runs.get((n.start +% k) as usize) is Some(p) and
-            bc.pats.narrowed.push(*p) is Err(_) {
+            pats.narrowed.push(*p) is Err(_) {
             return Err(Abort.Internal)
         }
         k = k +% 1
@@ -3206,8 +3210,8 @@ pub fn narrowed_extend(ck: &mut Checker, bc: &mut BodyChecker, n: Narrow) Abort!
 }
 
 // TEMP(8l): narrowed_truncate (8l's stand-in; the owning slice replaces it)
-pub fn narrowed_truncate(bc: &mut BodyChecker, n: u32) void {
-    bc.pats.narrowed.truncate(n as usize)
+pub fn narrowed_truncate(pats: &mut BodyPats, n: u32) void {
+    pats.narrowed.truncate(n as usize)
 }
 
 // TEMP(8l): calls_precheck_instance (delegates to the real code)
@@ -3286,7 +3290,7 @@ pub fn is_result(ts: &mut Types, t: TypeId) bool {
 /// env entries of the one scope arena).
 pub fn define_scope_const(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     name: ast.Sym,
     hygiene: u32,
     cv: state.ConstValue,
@@ -3294,7 +3298,7 @@ pub fn define_scope_const(
     let t = sym_text(ck, name)?
     let sp = diagnostics.span(ids.NONE, 0, 0)
     state.env_define(ck, state.EnvEntry {
-        scope: expr.current_scope(bc)?,
+        scope: expr.current_scope(scopes)?,
         name: t,
         hygiene: hygiene as i64,
         cv: cv,
