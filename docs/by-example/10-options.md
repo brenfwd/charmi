@@ -50,7 +50,8 @@ chained: 0
 equal: true
 ```
 
-- `opt ?? alt` gives a fallback. `alt` can be another option, `return ..`, or `break`.
+- `opt ?? alt` gives a fallback. `alt` can be another option, `return ..`, or `break`. It is checked
+  against the payload type, so `names.get(k) ?? &""` (a `?&[]u8` from a `[_][]u8`) needs no cast.
 - Through a reference, `??` gives a reference: with `r: &?T`, `r ?? alt` is a `&T` and moves nothing
   (`let name = &user.name ?? return`); `*r ?? 0` copies the value out instead.
 - `?` on an option returns `None` from a function that returns an option.
