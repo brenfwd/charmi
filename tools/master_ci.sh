@@ -15,6 +15,15 @@
 # commit after the newest passing one is the culprit, written to ~/.cache/charmi-tmp/master-ci/culprit as
 # `<sha> <lane-or-author> <stage> <first failing test>`.  It is then fixed or reverted at once.
 #
+# GREEN by gate (no redundant run): the integration train (./x queue) records, in $CHARMI_QUEUE_DIR/gated/<tree>, each
+# tree its full gate passed (the gated commit, then the gate's summary).  A new master whose tree is one of those is
+# recorded GREEN at once (`<sha> GREEN` in latest, as a run's; `green-by-gate` and the gate's summary in <sha>.out;
+# the green tag moves) without taking the gate slots, so the next train's gate does not wait ~35 min behind a re-run
+# of what it just passed.  Anything landed another way (a direct push, a train whose master moved after its gate)
+# still gets the full run.  Once a UTC day (full.day) the newest master gets the full run anyway, by-gate or not; it
+# yields to the train like any run (take_slots), and while it waits newer gated masters are still recorded.
+# `--record-only`: only the by-gate record of the newest master, then exit (tests; a quick verdict by hand).
+#
 # Run by the user timer charmi-master-ci.timer (every 10 minutes; the service runs the installed copy
 # ~/.local/bin/charmi-master-ci, so a checkout never rewrites the running script):
 #
@@ -60,10 +69,35 @@ newest() {
     git -C "$R" fetch -q origin || return 1
     git -C "$R" rev-parse origin/master
 }
+QUEUE=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
+# full_due: no full run has finished this UTC day.
+full_due() { [ "$(cat "$O/full.day" 2>/dev/null)" != "$(date -u +%F)" ]; }
+# by_gate SHA: SHA's verdict is a by-gate record, not a run.
+by_gate() { grep -q '^green-by-gate' "$O/$1.out" 2>/dev/null; }
+# record_if_gated SHA: when SHA has no verdict and its tree passed a train's full gate, record it GREEN by that gate.
+record_if_gated() {
+    [ -e "$O/$1.out" ] && return 0
+    tree=$(git -C "$R" rev-parse -q --verify "$1^{tree}") || return 0
+    rec=$QUEUE/gated/$tree
+    [ -f "$rec" ] || return 0
+    git -C "$R" tag -f green "$1" > /dev/null && git -C "$R" push -q -f origin refs/tags/green \
+        || echo "master-ci: WARN: the green tag was not pushed"
+    {
+        echo "master-ci $1: green-by-gate, recorded $(date -u +%FT%TZ) (no run: the train's full gate passed tree $tree)"
+        echo "green-by-gate $(sed -n 1p "$rec")"
+        sed 1d "$rec"
+        echo "$1 GREEN"
+    } > "$O/$1.out.tmp" && mv -f "$O/$1.out.tmp" "$O/$1.out"
+    echo "$1 GREEN" > "$O/latest"
+    echo "master-ci: $1 GREEN by gate (tree $tree)"
+}
+# skip_run SHA: SHA needs no run now: it has its verdict, unless that is by-gate and the daily full run is due.
+skip_run() { [ -e "$O/$1.out" ] && ! { full_due && by_gate "$1"; }; }
+
 sha=$(newest) || { echo "master-ci: git fetch failed"; exit 1; }
-if [ -e "$O/$sha.out" ]; then
-    exit 0  # this master has had its run
-fi
+record_if_gated "$sha"
+[ "${1:-}" = --record-only ] && exit 0
+skip_run "$sha" && exit 0  # this master has had its run (or its gate's)
 
 # blocking MODE: the lane gates this run waits for -- every gate.sh (MODE run), or all but smoke ones (MODE bisect).
 blocking() {
@@ -116,6 +150,8 @@ take_slots() {
             flock -u 9
         fi
         sleep 30
+        # masters that land meanwhile get their by-gate verdicts while this run waits
+        [ "$1" = run ] && { next=$(newest) && record_if_gated "$next"; }
     done
 }
 release_slots() { flock -u 6; flock -u 9; }
@@ -126,7 +162,8 @@ take_slots run
 rm -f "$O/wanted"
 # Pushes that landed while this run waited coalesce into it.
 sha=$(newest) || { echo "master-ci: git fetch failed"; exit 1; }
-[ -e "$O/$sha.out" ] && exit 0
+record_if_gated "$sha"
+skip_run "$sha" && { release_slots; exit 0; }
 echo "$sha $(date -u +%FT%TZ)" > "$O/running"
 echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
 
@@ -145,7 +182,7 @@ mkdir -p "$TMPDIR"
 # Every stage runs here by default (no Mac offload); CHARMI_CI_REMOTE=HOST:STAGE,... opts back in.
 # The performance stage waits for load < 6 below instead.
 export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
-SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --"
+SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=100 -p IOWeight=100 --"
 
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
 checkout() {
@@ -245,6 +282,7 @@ else
 fi
 release_slots
 fail=$(echo $fail)
+date -u +%F > "$O/full.day"
 
 bisect_note=""
 vsix_note=""

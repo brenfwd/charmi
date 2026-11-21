@@ -339,6 +339,45 @@ class TrainTest(unittest.TestCase):
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
 
+    def gated_records(self):
+        path = qr.gated_dir()
+        records = {}
+        for name in os.listdir(path) if os.path.isdir(path) else []:
+            with open(os.path.join(path, name), encoding="utf-8") as f:
+                records[name] = f.read()
+        return records
+
+    def test_a_landed_train_records_the_gated_tree_for_master_ci(self):
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        self.steps.gate = lambda: (self.steps.calls.append("gate"), (True, "BASE x\nnoise\nVERIFY full=0 bootstrap=0 9 s\n"))[1]
+        self.run_queue(once=True)
+        master = git(self.main, "rev-parse", "origin/master")
+        record = self.gated_records()[git(self.main, "rev-parse", "origin/master^{tree}")]
+        self.assertTrue(record.startswith(master + " gate "))
+        self.assertIn("VERIFY full=0 bootstrap=0 9 s\n", record)
+        self.assertNotIn("noise", record)
+
+    def test_a_red_gate_records_nothing_and_a_master_merged_after_the_gate_is_not_gated(self):
+        self.commit("a", "gate-bad", "x")
+        self.add("a")
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertEqual(self.gated_records(), {})
+        self.fixer("gate-bad")()
+        gate = self.steps.gate
+
+        def gate_then_master_moves():
+            self.commit("master", "m.txt", "m", branch_from=None)
+            git(self.main, "push", "-q", "origin", "master")
+            return gate()
+        self.steps.gate = gate_then_master_moves
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        # master is the gated tree merged with m.txt, which no gate saw: master-ci gives it the full run
+        self.assertNotIn(git(self.main, "rev-parse", "origin/master^{tree}"), self.gated_records())
+        self.assertEqual(len(self.gated_records()), 1)
+
     def test_a_resumed_train_whose_gate_merges_a_moved_master_lands(self):
         self.commit("a", "a.txt", "a")
         self.commit("a", "gate-bad", "x", branch_from="a")
@@ -456,6 +495,7 @@ class EditAndServiceTest(unittest.TestCase):
     def test_the_unit_runs_the_runner_in_the_slice_without_an_idle_exit(self):
         text = qr.unit_text("/src/charmi")
         for line in ("WorkingDirectory=/src/charmi", "Slice=charmi.slice", "MemoryMax=8G", "Restart=on-failure",
+                     "CPUWeight=10000", "IOWeight=10000",
                      "ExecStart=/usr/bin/env python3 -I /src/charmi/tools/coord/queue_runner.py run --forever"):
             self.assertIn(line, text.splitlines())
 

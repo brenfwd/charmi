@@ -23,10 +23,25 @@ def memory_max() -> str:
     return want
 
 
+# Lane work gets a low CPU and IO weight: the integration train's runner and the scopes of its stages ask for 10000
+# (tools/coord/queue_runner.py GATE_CPU_WEIGHT, through CHARMI_CPU_WEIGHT / CHARMI_IO_WEIGHT), so the one gate every
+# lane waits on is not starved by lanes' builds and tests (2026-11-21: load 16-21 on 16 cores).
+LANE_WEIGHT = "100"
+
+
+def weight(var: str) -> str:
+    want = os.environ.get(var, "").strip() or LANE_WEIGHT
+    if not want.isdigit() or not 1 <= int(want) <= 10000:
+        sys.exit(f"x: {var}={want} is not a cgroup weight (1..10000)")
+    return want
+
+
 def slice_props() -> list[str]:
     # OOMPolicy=continue: a process over the cap is killed alone; by default systemd then stops the whole scope.
     return ["-p", "MemoryMax=" + memory_max(), "-p", "MemorySwapMax=2G", "-p", "OOMPolicy=continue",
-            "-p", "CPUWeight=1000"]
+            "-p", "CPUWeight=" + weight("CHARMI_CPU_WEIGHT"), "-p", "IOWeight=" + weight("CHARMI_IO_WEIGHT")]
+
+
 SYSTEMD_RUN = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice"]
 ALREADY_INSIDE = "/charmi.slice/"
 

@@ -22,7 +22,7 @@
 #             wasm route's HEAD charmc, which implies stage 3 (D-1479).
 #
 # Every stage runs as ${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q
-# -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --} timeout T ...
+# -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=${CHARMI_CPU_WEIGHT:-100} -p IOWeight=${CHARMI_IO_WEIGHT:-100} --} timeout T ...
 # (CLAUDE.md; an empty CHARMI_BOOTSTRAP_SCOPE runs without a scope, for the
 # unit test).  Stages 2 and 3 run in a scrubbed environment (`env -i` with
 # PATH, HOME, TMPDIR, LC_ALL=C, TZ=UTC).  Wall seconds and peak RSS of each
@@ -61,7 +61,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=1000 --}
+scope=${CHARMI_BOOTSTRAP_SCOPE-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=${CHARMI_CPU_WEIGHT:-100} -p IOWeight=${CHARMI_IO_WEIGHT:-100} --}
 # no systemd (macOS): no scope unless CHARMI_BOOTSTRAP_SCOPE names one
 if [ -z "${CHARMI_BOOTSTRAP_SCOPE+set}" ] && ! command -v systemd-run >/dev/null 2>&1; then scope=""; fi
 # GNU time (`-f %M`, KiB) or BSD time (macOS: `-l`, bytes) for the peak RSS
