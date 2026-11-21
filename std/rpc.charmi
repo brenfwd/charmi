@@ -412,17 +412,30 @@ fn check_service(comptime S: type, comptime Role: type) void {
     }
     comptime for f in S.fields {
         comptime if f.ty.kind_of != TypeKind.Fn {
-            @compile_error(
+            comptime @compile_error_at(
+                f,
                 text.fmt(
                     "std.rpc: service method `{}` is a `{}`: a method is a `fn(..) R` type",
                     (f.name, f.ty),
                 ),
             )
         }
+        comptime for p in f.ty.params.fields {
+            comptime if is_list(p.ty) {
+                comptime @compile_error_at(
+                    f,
+                    text.fmt(
+                        "std.rpc: `{}` takes a list `{}`: a request decodes in place, without the storage a list needs.  help: pass the items one call at a time, or a struct with a fixed-size array; a list is fine as a result (the caller gets `rpc.Seq({})`)",
+                        (f.name, p.ty, p.ty.child),
+                    ),
+                )
+            }
+        }
         const req = f.annotation(requires)
         const open = f.annotation(public)
         comptime if req.is_some() and open.is_some() {
-            @compile_error(
+            comptime @compile_error_at(
+                f,
                 text.fmt(
                     "std.rpc: method `{}` is both `@rpc.requires` and `@rpc.public`: keep one",
                     f.name,
@@ -431,7 +444,8 @@ fn check_service(comptime S: type, comptime Role: type) void {
         }
         comptime if req.is_some() {
             comptime if Role == PeerRole {
-                @compile_error(
+                comptime @compile_error_at(
+                    f,
                     text.fmt(
                         "std.rpc: `{}` names a role, but the service declares none: write `rpc.Service(.., MyRole)` or drop `@rpc.requires`",
                         f.name,
@@ -441,7 +455,8 @@ fn check_service(comptime S: type, comptime Role: type) void {
             const _checked = required_role(f, Role)
         }
         comptime if req.is_none() and open.is_none() and Role != PeerRole {
-            @compile_error(
+            comptime @compile_error_at(
+                f,
                 text.fmt(
                     "std.rpc: `{}` has no access policy.  help: write `@rpc.requires(.{})` (one of {}) or `@rpc.public` before it",
                     (f.name, Role.variants[0].name, role_list(Role)),
@@ -645,7 +660,7 @@ fn handler_matches(
     const f = Svc.Spec.fields[idx]
     const ty = handler_decl_ty(I, f.name)
     const n = f.ty.params.fields.len
-    comptime if ty.result != f.ty.result { return false }
+    comptime if not result_accepts(f.ty.result, ty.result) { return false }
     comptime if ty.params.fields[0].ty != (&mut I) and ty.params.fields[0].ty != (&I) {
         return false
     }
@@ -674,11 +689,76 @@ pub fn Bound(comptime Svc: type, comptime I: type) type {
 
 // -- argument codecs -----------------------------------------------------------
 
-/// One value on the wire: a byte string needs its length bound, everything else is its own wire form.
+/// The most items a list result holds: the frame bounds a list more tightly than any count.
+pub const MAX_LIST: usize = MAX_FRAME
+
+/// True for a list `[]T` other than a byte string.
+fn is_list(comptime T: type) bool {
+    comptime if T.kind_of != TypeKind.Slice { return false }
+    T != []u8
+}
+
+/// A list result as the client receives it: `rpc.Seq(T)`, a validated view of the reply frame (`for n in
+/// list.iter()`, `list.len()`), valid until the next call.  The handler returns a plain `[]T`, or the `seq()` of a
+/// `SeqBuilder(T)` when its items are views of something it cannot keep (rows of a database statement).
+pub fn Seq(comptime T: type) type { wire.Seq(PROTO, T, MAX_LIST) }
+
+/// A list result built item by item: each `push` encodes the item at once, so it may view memory that changes
+/// right after (a statement's current row).  A handler keeps one, `clear`s it, `push`es and returns `seq()`.
+pub fn SeqBuilder(comptime T: type) type {
+    return linear struct {
+        out: wire.Out,
+        count: usize,
+
+        const Self = @This()
+
+        pub fn init(alloc: mem.Allocator) Self { Self { out: wire.Out.init(alloc), count: 0 } }
+
+        pub fn deinit(self: Self) void {
+            let Self { out, count: _ } = self
+            out.deinit()
+        }
+
+        /// Forgets the items (keeps the memory).
+        pub fn clear(self: &mut Self) void {
+            self.out.clear()
+            self.count = 0
+        }
+
+        /// Appends `item`, encoded now; an item that fails to encode leaves the list as it was.
+        pub fn push(self: &mut Self, item: &T) Error!void {
+            let start = self.out.len()
+            let encoded = wire.encode(PROTO, T, item, &mut self.out)
+            if encoded is Err(_) { self.out.truncate(start) }
+            encoded?
+            // At most one item per byte of `out`: no overflow.
+            self.count +%= 1
+            Ok()
+        }
+
+        /// The items pushed since the last `clear`, as the list result.
+        pub fn seq(self: &Self) Seq(T) {
+            Seq(T) { items: self.out.as_slice(), count: self.count, cx: wire.Ctx.LATEST }
+        }
+    }
+}
+
+/// What a caller receives for a value the handler returns as `T`: a list `[]T` arrives as `Seq(T)` (decoding a
+/// list in place needs no allocation), everything else as itself.
+fn Received(comptime T: type) type {
+    comptime if is_list(T) { Seq(T.child) } else { T }
+}
+
+/// One value on the wire: a byte string or a list needs its length bound, everything else is its own wire form.
 fn Arg(comptime T: type) type {
     comptime if T == []u8 {
         return struct {
             @wire.field(.Bytes, max = MAX_FRAME) pub v: []u8,
+        }
+    }
+    comptime if is_list(T) {
+        return struct {
+            @wire.field(.List, max = MAX_LIST) pub v: T,
         }
     }
     return struct {
@@ -2387,7 +2467,7 @@ fn invoke(
     let auth = Auth(Role, level) { peer: *peer, slot: scope.BorrowedSlot.from(call_scope) }
     let result = call_handler(B, idx, impl, auth, args)
     var body = wire.Out.init(alloc)
-    match write_result(f.ty.result, result, &mut body) {
+    match write_result(HandlerResult(B, idx), result, &mut body) {
         Ok(status) => Ok((status, body)),
         Err(e) => {
             body.deinit()
@@ -2403,7 +2483,7 @@ fn call_handler(
     impl: &mut B.Impl,
     auth: Auth(B.Def.Roles, level_of(B.Def.Spec, B.Def.Roles, idx)),
     args: ParamsOf(B, idx),
-) ResultOf(B, idx) {
+) HandlerResult(B, idx) {
     const name = B.Def.Spec.fields[idx].name
     comptime if takes_auth(B.Def, B.Impl, idx) {
         @call(impl, name, (auth,), args)
@@ -2548,7 +2628,7 @@ const SendError = enum {
 /// The type `kv.name(..)` returns.
 pub fn Outcome(comptime B: type, comptime name: []u8) type {
     const R = B.Def.Spec.fields[index_of(B.Def.Spec, name)].ty.result
-    CallError(B.Def.Roles, Failure(R))!Value(R)
+    CallError(B.Def.Roles, Failure(R))!Received(Value(R))
 }
 
 /// A client of the service `Svc`, whatever carries its calls: `rpc.local(&mut server)` (in-process) or
@@ -3003,6 +3083,19 @@ fn ParamsOf(comptime B: type, comptime idx: usize) type { MethodTy(B, idx).param
 
 fn ResultOf(comptime B: type, comptime idx: usize) type { MethodTy(B, idx).result }
 
+/// What the handler of method `idx` returns: the method's result, or for a list `[]T` possibly `Seq(T)`.
+fn HandlerResult(comptime B: type, comptime idx: usize) type {
+    handler_decl_ty(B.Impl, B.Def.Spec.fields[idx].name).result
+}
+
+/// Whether a handler may return `H` for a method declared to return `R`: `R` itself, or `Seq(T)` in place of a
+/// list `[]T` (a `SeqBuilder`'s items).
+fn result_accepts(comptime R: type, comptime H: type) bool {
+    comptime if H == R { return true }
+    comptime if not is_list(Value(R)) { return false }
+    comptime if is_result(R) { H == (Failure(R)!Seq(Value(R).child)) } else { H == Seq(R.child) }
+}
+
 fn read_outcome(comptime B: type, comptime name: []u8, reply: &Reply) Outcome(B, name) {
     const Role = B.Def.Roles
     const R = ResultOf(B, index_of(B.Def.Spec, name))
@@ -3014,7 +3107,7 @@ fn read_outcome(comptime B: type, comptime name: []u8, reply: &Reply) Outcome(B,
                 if reply.body.len != 0 { return Err(CE.Transport(Error.Malformed)) }
                 Ok()
             } else {
-                let v = get_arg(Value(R), reply.body, &mut r)?
+                let v = get_arg(Received(Value(R)), reply.body, &mut r)?
                 if r.remaining(reply.body) != 0 { return Err(CE.Transport(Error.Malformed)) }
                 Ok(v)
             }

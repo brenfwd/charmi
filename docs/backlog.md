@@ -73,3 +73,17 @@ Platform and tooling
 39. **`std.cli` rest positionals** (M, Opus; found converting examples/raft_kv, `client PORTS OP...`): a trailing positional that takes every remaining word (`[][]u8`-like, no allocation: a view of argv for `OsArgv` and `Argv`) with help, usage (`OP...`), completions and `--` handling; today a variable-length operand list is a quoted single string.
 40. **`std.cli` optional subcommand** (M, Opus; same lane): `@cli.arg(subcommand) cmd: ?Command` so "no command" is a value (examples/raft_kv: no words runs the simulation); needs `commands`, help, usage, completions, man and config to treat `?E`.  Today it is C011 at the field (this lane; N004 follow-ups from std.cli instances trail it, so no reject test: fix with this item) and a program adds an explicit `Idle` variant.
 41. **`std.cli` repeated options** (M, Opus; D-1806, D-1809): `List(T)` / linear field for `--tag a --tag b`, and bundled short switches (`-abc`).
+
+## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)
+
+- **Borrow check: a view of a handle derived from a parameter escapes the handle's local.**  `var st =
+  conn.statement(sql)?; defer st.reset(); ...; st.column_text(0)` returns a `[]u8` that `reset` invalidates, and
+  B004 does not fire (the result is treated as derived from `conn`).  Repro: `tests/backlog/review_sqlite_view_escape.charmi`.
+  `examples/notes` `Store.get` returned such a view (fixed: it copies).  Large: borrowck must tie a method result
+  to the receiver local, not to what the local was derived from.
+- **`cli.Parsed(T).value` can be copied out and outlive `deinit`.**  `let v = parsed.value; parsed.deinit();
+  v.names` compiles and reads freed arena memory.  Repro: `tests/backlog/review_cli_parsed_copy_out.charmi`.  Fix:
+  a borrowing accessor (`parsed.get()` / `&parsed.value` only), which changes every `.value` user (std, tests,
+  examples): a codemod slice.
+- **`for x in seq` over a type with `iter()`.**  `rpc.Seq(T)` / `wire.Seq` need `.iter()`; `for` accepts arrays,
+  slices, `List` and iterators only (T001).
