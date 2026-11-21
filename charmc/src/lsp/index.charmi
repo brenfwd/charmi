@@ -243,6 +243,34 @@ pub const ConstText = struct {
 /// An `errdefer` keyword (`hir.HErrDefer`, D-290), or the `defer` of a
 /// `defer <call>` (`every`, D-1620), and the names of the linear values its
 /// call names, as "`a`, `b`" (the pool; EMPTY: none).
+/// A `for` loop (`fors`), from the walk: the loop's span, its `in` keyword,
+/// its pattern and the operand it iterates (`&v` / `&mut v` unwrapped to `v`
+/// when the loop calls a method on it); from `link_hir`: the `for` keyword,
+/// the element type, the method sema's loop calls on the operand (`HFor.via`:
+/// `iter`, `iter_mut`, `as_slice`, `next`; empty for ranges, arrays and
+/// slices) and that method's def.
+pub const ForRec = struct {
+    pub start: u32,
+    pub end: u32,
+    pub kw_s: u32,
+    pub kw_e: u32,
+    pub in_s: u32,
+    pub in_e: u32,
+    pub pat_s: u32,
+    pub pat_e: u32,
+    /// The operand as written, and the node its method is looked up on.
+    pub src_s: u32,
+    pub src_e: u32,
+    pub recv_s: u32,
+    pub recv_e: u32,
+    pub recv: u32,
+    /// The operand is not a call (`xs.enumerate()`), so the method call is implicit.
+    pub implicit: bool,
+    pub elem: ?TypeId,
+    pub via: Text,
+    pub def: u32,
+}
+
 pub const ErrDeferRec = struct {
     pub start: u32,
     pub end: u32,
@@ -359,6 +387,8 @@ pub const Index = linear struct {
     pub cvals: List(ConstText),
     /// The `errdefer` keywords sema checked and the values their calls name.
     pub errdefers: List(ErrDeferRec),
+    /// The `for` loops of this document (`ForRec`).
+    pub fors: List(ForRec),
     /// sema's tool lists in this document (`mark_tools`, D-1469).
     pub tools: List(ToolRec),
     /// The innermost pipeline whose right-hand side the walk is in.
@@ -401,6 +431,7 @@ pub const Index = linear struct {
             cvals: List(ConstText).init(alloc),
             tools: List(ToolRec).init(alloc),
             errdefers: List(ErrDeferRec).init(alloc),
+            fors: List(ForRec).init(alloc),
             pipe: NONE,
             exts: List(u32).init(alloc),
             file: NONE,
@@ -439,6 +470,7 @@ pub const Index = linear struct {
             cvals,
             tools,
             errdefers,
+            fors,
             pipe: _,
             exts,
             file: _,
@@ -473,6 +505,7 @@ pub const Index = linear struct {
         cvals.deinit()
         tools.deinit()
         errdefers.deinit()
+        fors.deinit()
         exts.deinit()
     }
 
@@ -2329,6 +2362,7 @@ fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
             ix.scope.truncate(mark)
         },
         Kind.For(f) => {
+            note_for(ix, an, n.span, f)?
             walk_expr(ix, an, f.iter.i.raw())?
             let mark = ix.scope.len()
             let ps = span_of(&an.res.ast, f.pattern.i.raw()) ?? n.span
@@ -3017,6 +3051,108 @@ fn link_ext_fns(ix: &mut Index, an: &Analysis) Abort!void {
 // ---------------------------------------------------------------------------
 // HIR types
 
+/// Records `for` loop `f` at `sp` (`ForRec`); `link_hir` adds sema's view.
+fn note_for(ix: &mut Index, an: &Analysis, sp: Span, f: ast.For) Abort!void {
+    if not own(ix, sp) { return Ok() }
+    let a = &an.res.ast
+    let ps = span_of(a, f.pattern.i.raw()) ?? return Ok()
+    let src = unparen(a, f.iter.i.raw())
+    let ss = span_of(a, f.iter.i.raw()) ?? return Ok()
+    var recv = src
+    var implicit = true
+    match node_of(a, src) {
+        Some(sn) => match &sn.kind {
+            Kind.Unary(u) => match u.op {
+                Op.Ref | Op.RefMut => { recv = unparen(a, u.operand.i.raw()) },
+                _ => {},
+            },
+            Kind.Call(_) => { implicit = false },
+            _ => {},
+        },
+        None => {},
+    }
+    let rs = span_of(a, recv) ?? ss
+    let (in_s, in_e) = in_keyword(an.ds.file_text(ix.file), ps.end, ss.start)
+    ix.fors.push(ForRec {
+        start: sp.start,
+        end: sp.end,
+        kw_s: NONE,
+        kw_e: NONE,
+        in_s: in_s,
+        in_e: in_e,
+        pat_s: ps.start,
+        pat_e: ps.end,
+        src_s: ss.start,
+        src_e: ss.end,
+        recv_s: rs.start,
+        recv_e: rs.end,
+        recv: recv,
+        implicit: implicit,
+        elem: None,
+        via: diagnostics.EMPTY,
+        def: NONE,
+    })
+}
+
+/// The span of the `in` keyword between offsets `from` and `to` of `text`
+/// (NONE, NONE: none).
+fn in_keyword(text: []u8, from: u32, to: u32) (u32, u32) {
+    var i = from
+    while i +% 2 <= to {
+        let before_ok = i == 0 or not is_ident(*(text.get(i as usize -% 1) ?? &0))
+        if before_ok and
+            (text.slice(i as usize, i as usize +% 2) ?? "") == "in" and
+            not is_ident(*(text.get(i as usize +% 2) ?? &0)) {
+            return (i, i +% 2)
+        }
+        i = i +% 1
+    }
+    (NONE, NONE)
+}
+
+/// sema's view of the `for` loop at `sp` (`ForRec`): its keyword, element
+/// type and the method it calls on its operand.
+fn link_for(ix: &mut Index, an: &Analysis, sp: Span, hf: &hir.HFor) Abort!void {
+    let via = an.ds.get_text(hf.via)
+    let t = if via.len > 0 { ix.pool.text(via)? } else { diagnostics.EMPTY }
+    for r in ix.fors.iter_mut() {
+        if r.start == sp.start and r.end == sp.end {
+            r.kw_s = hf.kw_span.start
+            r.kw_e = hf.kw_span.end
+            r.elem = Some(hf.var_ty ?? hf.elem)
+            r.via = t
+        }
+    }
+    Ok()
+}
+
+/// The def of each `for` loop's method (`ForRec.def`), once the expression
+/// types are known.
+fn link_for_methods(ix: &mut Index, an: &Analysis) Abort!void {
+    var i: usize = 0
+    while i < ix.fors.len() {
+        let r = *ix.fors.get(i)?
+        i = i +% 1
+        let via = tool_text(ix, r.via)
+        if via.len == 0 { continue }
+        let d = member_of(ix, an, r.recv, via)?
+        if ix.fors.get_mut(i -% 1) is Some(x) { x.def = d }
+    }
+    Ok()
+}
+
+/// The `for` loop whose `for` or `in` keyword is at `off` (NONE: none).
+pub fn for_at(ix: &Index, off: u32) u32 {
+    var i: u32 = 0
+    for r in ix.fors.as_slice() {
+        let on_for = r.kw_s != NONE and r.kw_s <= off and off <= r.kw_e
+        let on_in = r.in_s != NONE and r.in_s <= off and off <= r.in_e
+        if on_for or on_in { return i }
+        i = i +% 1
+    }
+    NONE
+}
+
 fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
     let p = match &an.res.sema { Some(p) => p, None => return Ok() }
     ix.has_hir = true
@@ -3212,6 +3348,7 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
     nm.deinit()
     seen.deinit()
     for e in p.hir.exprs.as_slice() {
+        if &e.kind is hir.HExprKind.For(hf) and own(ix, e.span) { link_for(ix, an, e.span, hf)? }
         if &e.kind is hir.HExprKind.Match(m) {
             let ms = m.match_span
             let txt = an.ds.file_text(ix.file).slice(ms.start as usize, ms.end as usize) ?? ""
@@ -3276,7 +3413,7 @@ fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
         ei = ei + 1
     }
     link_members(ix, an, &p.ts)?
-    Ok()
+    link_for_methods(ix, an)
 }
 
 /// The field and variant defs' types, from sema's structs and enums (charmi0's
