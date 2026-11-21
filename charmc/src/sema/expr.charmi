@@ -25,6 +25,7 @@ import hir.Hir
 import ids
 import ids.TypeId
 import sema.aggregates
+import sema.body.BodyScopes
 import sema.builtins
 import sema.matching
 import sema.select
@@ -103,7 +104,7 @@ pub fn new_local(
     span: Span,
 ) Abort!LocalId {
     let _ = layout_checks.check_type_size(ck, ty, Some(span))?
-    let n = body.new_local(bc)
+    let n = body.new_local(&mut bc.v)
     let l = HLocal {
         name: name,
         ty: ty,
@@ -130,8 +131,8 @@ pub fn new_scope(ck: &mut Checker, bc: &mut BodyChecker, parent: ?ScopeId) Abort
 }
 
 /// The current local scope of the body being checked (a body always has one while its statements are).
-pub fn current_scope(bc: &BodyChecker) Abort!ScopeId {
-    Ok(bc.scopes.current ?? return Err(Abort.Internal))
+pub fn current_scope(scopes: &BodyScopes) Abort!ScopeId {
+    Ok(scopes.current ?? return Err(Abort.Internal))
 }
 
 /// `opt` is the scope `sc`.
@@ -180,7 +181,7 @@ pub fn scope_define(
 }
 
 /// The code being checked runs at compile time.
-pub fn in_comptime(bc: &BodyChecker) bool { bc.ct.all or bc.ct.floor is Some(_) }
+pub fn in_comptime(region: &CtRegion) bool { region.all or region.floor is Some(_) }
 
 /// What `enter_ct_region` saves for `leave_ct_region`.
 pub const CtSaved = struct {
@@ -208,25 +209,25 @@ pub fn enter_ct_region(ck: &mut Checker, bc: &mut BodyChecker) Abort!CtSaved {
 
 /// The region just entered is `what` (1 a `comptime if` condition, 2 a
 /// `comptime for` iterable).
-pub fn select_region(bc: &mut BodyChecker, saved: CtSaved, what: u8) void {
+pub fn select_region(region: &mut CtRegion, saved: CtSaved, what: u8) void {
     if saved.region.all or saved.region.floor is Some(_) {
-        bc.ct.select = what
-        bc.ct.select_outer = None
-        if not saved.region.all { bc.ct.select_outer = saved.region.floor }
+        region.select = what
+        region.select_outer = None
+        if not saved.region.all { region.select_outer = saved.region.floor }
     }
 }
 
 /// The local `name` used in a `comptime if` condition / `comptime for`
 /// iterable is one of the comptime code around it.
-pub fn comptime_local(ck: &Checker, bc: &BodyChecker, name: NameId) bool {
-    if bc.ct.select == 0 { return false }
-    let floor = bc.ct.floor ?? return false
+pub fn comptime_local(ck: &Checker, region: &CtRegion, name: NameId) bool {
+    if region.select == 0 { return false }
+    let floor = region.floor ?? return false
     var chain = state.scope_chain(ck, scope_parent(ck, floor))
     while chain.next(ck) is Some(sc) {
         if scope_has(ck, sc, name) { return true }
-        if is_scope(bc.ct.select_outer, sc) { return false }
+        if is_scope(region.select_outer, sc) { return false }
     }
-    bc.ct.select_outer is None
+    region.select_outer is None
 }
 
 /// Restores what `enter_ct_region` saved; the region's locals are not the
@@ -259,7 +260,7 @@ fn select_word(k: u8) []u8 {
 /// the local (`None`: none), for D-161's message.
 pub fn report_runtime_value(
     ck: &mut Checker,
-    bc: &BodyChecker,
+    region: &CtRegion,
     what: []u8,
     decl: ?Span,
     span: Span,
@@ -273,8 +274,8 @@ pub fn report_runtime_value(
         sec[0] = Label { span: d, message: take(ck)? }
         n_sec = 1
     }
-    if name is Some(local_name) and comptime_local(ck, bc, local_name) {
-        let sel = select_word(bc.ct.select)
+    if name is Some(local_name) and comptime_local(ck, region, local_name) {
+        let sel = select_word(region.select)
         say(ck, what)?
         say(ck, " is not known when this ")?
         say(ck, sel)?
@@ -294,12 +295,12 @@ pub fn report_runtime_value(
         )?
         return error(ck, "C008", msg, Some(span), label, sec[0..n_sec], &[note], Some(help))
     }
-    let has_param = bc.ct.param_span.file != ids.NONE
+    let has_param = region.param_span.file != ids.NONE
     if has_param {
-        sec[n_sec] = Label { span: bc.ct.param_span, message: bc.ct.param_label }
+        sec[n_sec] = Label { span: region.param_span, message: region.param_label }
         n_sec = n_sec + 1
     }
-    if has_param and bc.ct.param_in_ct {
+    if has_param and region.param_in_ct {
         say(ck, what)?
         say(ck, " is not known when this call is checked")?
         let msg = take(ck)?
@@ -308,9 +309,9 @@ pub fn report_runtime_value(
             ck,
             "this comptime argument is evaluated when the call is checked, before the comptime code that contains the call runs; a call is made when it runs instead only if it calls a free function whose signature names none of its parameters (no `x: T`, no result `T`, no inferred `!T`) and writes every argument",
         )?
-        if bc.ct.param_why.len != 0 {
+        if region.param_why.len != 0 {
             say(ck, ". In this case ")?
-            ck.reports.buf.extend_from_slice(ck.ds.get_text(bc.ct.param_why))?
+            ck.reports.buf.extend_from_slice(ck.ds.get_text(region.param_why))?
         }
         let note = take(ck)?
         let help = txt(
@@ -355,13 +356,13 @@ pub fn comptime_exit_error(ck: &mut Checker, what: []u8, span: Span) Abort!void 
 /// comptime code (`always`: also inside it).
 pub fn runtime_type(
     ck: &mut Checker,
-    bc: &BodyChecker,
+    region: &CtRegion,
     ty: TypeId,
     span: Span,
     what: []u8,
     always: bool,
 ) Abort!TypeId {
-    if core.is_err(ty) or (in_comptime(bc) and not always) { return Ok(ty) }
+    if core.is_err(ty) or (in_comptime(region) and not always) { return Ok(ty) }
     let Ok(cto) = core.contains_comptime_only(&ck.ts, ty) else { return Err(Abort.StackExhausted) }
     if not cto { return Ok(ty) }
     say(ck, what)?
@@ -550,7 +551,7 @@ pub fn check_expr(
                 }
             }
             let nbytes = nb.slice(0, if nl <= 4 { nl } else { 0 })?
-            if nl > 0 and nl <= 4 and variants.is_builtin_variant(ck, bc, nbytes)? {
+            if nl > 0 and nl <= 4 and variants.is_builtin_variant(ck, &mut bc.scopes, nbytes)? {
                 return variants.check_builtin_ctor(ck, bc, nbytes, None, span, span, expected)
             }
             calls.check_name(ck, bc, t, nm.hygiene, span)
@@ -565,7 +566,7 @@ pub fn check_expr(
         Kind.Paren(p) => check_expr(ck, bc, p.inner, expected),
         // `Field` that is an error name: check_error_name (8j); else check_field.
         Kind.Field(f) => {
-            if variants.is_error_name(ck, bc, f.base.i)? {
+            if variants.is_error_name(ck, &mut bc.scopes, f.base.i)? {
                 return variants.check_error_name(ck, bc, e.i, expected)
             }
             let saved = bc.v.ctor_expected
@@ -597,7 +598,7 @@ pub fn check_expr(
             if b.stmts.len == 0 and b.tail.is_none() and not b.is_unsafe and not b.is_comptime {
                 return ck.hir.add_expr(types.VOID, span, HExprKind.VoidLit)
             }
-            if b.is_comptime and not in_comptime(bc) {
+            if b.is_comptime and not in_comptime(&bc.ct) {
                 return untaken.check_comptime_block(ck, bc, e, expected, None)
             }
             closures.check_block(ck, bc, e.i, expected, None, None)

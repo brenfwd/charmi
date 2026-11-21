@@ -36,6 +36,9 @@ import resolve
 import resolve.SymKind
 import sema.body
 import sema.body.BodyChecker
+import sema.body.BodyScopes
+import sema.body.BodyVars
+import sema.body.CtRegion
 import sema.body.ScopeId
 import sema.calls
 import sema.calls.FOREIGN_BIT
@@ -574,7 +577,7 @@ fn map_type_args(
 
 /// `e` names a local (or parameter) visible here: in comptime code, a value
 /// that code computes (D-153).
-pub fn mentions_local(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!bool {
+pub fn mentions_local(ck: &mut Checker, scopes: &mut BodyScopes, e: NodeId) Abort!bool {
     var stack = List(NodeId).init(ck.alloc)
     defer stack.deinit()
     stack.push(e)?
@@ -586,7 +589,7 @@ pub fn mentions_local(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!b
             None => continue,
         }
         if n.kind is Kind.Name(nm) {
-            if scope_entry(ck, bc, nm.ident, nm.hygiene) is Some(en) and
+            if scope_entry(ck, scopes, nm.ident, nm.hygiene) is Some(en) and
                 en is untaken.Entry.Local(_) {
                 found = true
                 break
@@ -641,7 +644,7 @@ pub fn dyn_template_call(
     }
     var mentions = false
     for (k, a) in args.as_slice().enumerate() {
-        if param_at(ck, *params.get(k)?)?.is_comptime and mentions_local(ck, bc, a)? {
+        if param_at(ck, *params.get(k)?)?.is_comptime and mentions_local(ck, &mut bc.scopes, a)? {
             mentions = true
         }
     }
@@ -748,7 +751,7 @@ pub fn check_assert_free(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
         linear_dyn.infer_unused_args(ck, bc, e)?
         return expr.err_expr(&mut ck.hir, espan)
     }
-    if not expr.in_comptime(bc) {
+    if not expr.in_comptime(&bc.ct) {
         let msg = ck.ds.text("`assert_free` is evaluated at compile time")?
         err(
             ck,
@@ -1040,7 +1043,7 @@ fn comptime_only(ts: &Types, ty: TypeId) Abort!bool {
 /// comptime-only type is C008.
 pub fn static_hir(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    region: &mut CtRegion,
     v: Value,
     ty: TypeId,
     span: Span,
@@ -1048,9 +1051,9 @@ pub fn static_hir(
 ) Abort!ExprId {
     if ty == types.TYPE {
         let Value.Type(t) = v else { return Err(Abort.Internal) }
-        return type_value(ck, bc, t, span)
+        return type_value(ck, region, t, span)
     }
-    if not expr.in_comptime(bc) and
+    if not expr.in_comptime(region) and
         comptime_only(&ck.ts, ty)? and
         not ct_misc.bare_comptime_scalar(&ck.ts, ty) {
         var b = List(u8).init(ck.alloc)
@@ -1407,7 +1410,7 @@ pub fn bind_ct_pattern(
         Kind.BindPat(bp) => {
             if ck.ast.names.get(bp.name) == "_" { return Ok() }
             let cv = helpers_result_const(ty, v)
-            return define_ct_const(ck, bc, bp.name, bp.hygiene, cv)
+            return define_ct_const(ck, &mut bc.scopes, bp.name, bp.hygiene, cv)
         },
         Kind.TuplePat(tp) => {
             let Ty.Tuple(e) = ck.ts.kind(ty) else { return Ok() }
@@ -1631,7 +1634,7 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
     if nm == "set_eval_quota" {
         return check_set_eval_quota(ck, bc, e)
     }
-    if not expr.in_comptime(bc) {
+    if not expr.in_comptime(&bc.ct) {
         var b = List(u8).init(ck.alloc)
         errdefer b.deinit()
         put(&mut b, "`@")?
@@ -1749,7 +1752,7 @@ fn quota_not_int(ck: &mut Checker, nt: TypeId, sp: Span) Abort!void {
 pub fn check_set_eval_quota(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!ExprId {
     let (bcall, espan) = builtin_of(ck, e)?
     let arg = *ck.ast.list(bcall.args).get(0)?
-    if expr.in_comptime(bc) {
+    if expr.in_comptime(&bc.ct) {
         let n = rc.operand_value(ck, bc, arg.i, None)?
         let nt = hty(ck, n)
         if core.is_err(nt) { return expr.err_expr(&mut ck.hir, espan) }
@@ -1935,9 +1938,9 @@ pub fn table_features_ok(
 
 /// The extra features a generic instance this code makes inherits (spec
 /// 3.6), `,`-joined into `out` (nothing: none).
-pub fn inherit_features(ck: &mut Checker, bc: &mut BodyChecker, out: &mut List(u8)) Abort!void {
-    if bc.v.hfn is None { return Ok() }
-    let own = hfn_target_features(ck, bc)
+pub fn inherit_features(ck: &mut Checker, vars: &mut BodyVars, out: &mut List(u8)) Abort!void {
+    if vars.hfn is None { return Ok() }
+    let own = hfn_target_features(ck, vars)
     if own == 0 { return Ok() }
     let arch = target_arch(ck)
     let m = targets.minimal(arch, own)
@@ -2180,12 +2183,12 @@ fn unroll(
         let label = text_of(ck, &lb)?
         lb.deinit()
         let first = ck.ds.len()
-        let base = control.block_defers_len(bc)
+        let base = control.block_defers_len(&mut bc.exits)
         bc.exits.loops.push(body.loop_ctx(node, false, None, base))?
         untaken.checked_branch(ck, fr.body)?
         let vt = Some(types.VOID)
         let blk = closures.check_block(ck, bc, fr.body.i, vt, None, None)
-        _ = control.pop_loop(bc)
+        _ = control.pop_loop(&mut bc.exits)
         bc.scopes.current = saved_scope
         let blk = blk?
         note_iteration(ck, first, &mut seen, label)?
@@ -2215,8 +2218,8 @@ fn unroll(
 // ---- from sema.stub8s (8zb) ----
 
 // 8j's `BodyChecker.type_value`.
-pub fn type_value(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, span: Span) Abort!ExprId {
-    literals.type_value(ck, bc, t, span, "a type")
+pub fn type_value(ck: &mut Checker, region: &mut CtRegion, t: TypeId, span: Span) Abort!ExprId {
+    literals.type_value(ck, region, t, span, "a type")
 }
 
 // 8i's `comptime_param_type(p.ty, owner, scope)`: the parameter's
@@ -2242,10 +2245,10 @@ pub fn is_type_like(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool 
 
 // `scope_entry(self.bc.scope, name, hyg)`: a local or comptime entry of
 // the enclosing body (TEMP: captures are not told apart).
-pub fn scope_entry(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, hyg: u32) ?Entry {
+pub fn scope_entry(ck: &mut Checker, scopes: &mut BodyScopes, name: ast.Sym, hyg: u32) ?Entry {
     let bytes = ck.ast.names.get(name)
     let hk = state.hkey_find(ck, name, hyg)
-    var chain = state.scope_chain(ck, bc.scopes.current)
+    var chain = state.scope_chain(ck, scopes.current)
     while chain.next(ck) is Some(sc) {
         if state.scope_local(ck, sc, hk) is Some(l) {
             return Some(Entry.Local(l))
@@ -2280,7 +2283,7 @@ pub fn select_region(bc: &mut BodyChecker, saved: u32, what: []u8) Abort!void {
     let sv = *bc.ct_saved.get(saved as usize)?
     // 1: a `comptime if` condition, 2: a `comptime for` iterable
     let w: u8 = if what == "`comptime if` condition" { 1 } else { 2 }
-    expr.select_region(bc, sv, w)
+    expr.select_region(&mut bc.ct, sv, w)
     Ok()
 }
 
@@ -2305,12 +2308,12 @@ pub fn scope_type_param(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) b
 
 pub fn define_ct_const(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    scopes: &mut BodyScopes,
     name: ast.Sym,
     hygiene: u32,
     cv: state.ConstValue,
 ) Abort!void {
-    define_scope_const(ck, bc, name, hygiene, cv)
+    define_scope_const(ck, scopes, name, hygiene, cv)
 }
 
 // TEMP(8q): `self.type_path(a) is not None`.
@@ -2356,8 +2359,8 @@ pub fn assoc_fn_sym(ck: &mut Checker, concrete: TypeId, name: Text) ?ids.SymId {
 pub fn target_arch(ck: &mut Checker) u8 { ck.v.target.arch }
 
 // `self.hfn.target_features` as a feature bit set of the target's architecture.
-pub fn hfn_target_features(ck: &mut Checker, bc: &mut BodyChecker) u64 {
-    let f = match ck.hir.fn_of(bc.v.hfn) {
+pub fn hfn_target_features(ck: &mut Checker, vars: &mut BodyVars) u64 {
+    let f = match ck.hir.fn_of(vars.hfn) {
         Some(f) => *f,
         None => return 0,
     }
@@ -2394,7 +2397,7 @@ pub fn feature_name(ck: &mut Checker, set: u64, k: u32) Abort!Text {
 
 // TEMP(8q): 8j's `require_unsafe(what, span)`.
 pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: Text, span: Span) Abort!void {
-    sema.calls.require_unsafe(ck, bc, what, span)
+    sema.calls.require_unsafe(ck, &mut bc.v, what, span)
 }
 
 // ---- certain `return` (a `@compile_error` after it is never evaluated) ----

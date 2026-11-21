@@ -34,6 +34,8 @@ import macros
 import resolve
 import resolve.SymKind
 import sema.body.BodyChecker
+import sema.body.BodyClosure
+import sema.body.BodyScopes
 import sema.body.ScopeId
 import sema.body.TopicCtx
 import sema.calls
@@ -403,7 +405,7 @@ fn check_fn_body_with(
     // locals follow the parameters'.
     let old = ck.hir.func(hfn)?.locals
     var all = List(hir.LocalId).init(ck.alloc)
-    let r = add_locals(&ck.hir, bc, old, &mut all)
+    let r = add_locals(&ck.hir, &bc.scopes, old, &mut all)
     let run = match r {
         Ok(_) => ck.hir.typed_run(hir.LocalId, all.as_slice()),
         Err(e) => Err(e),
@@ -431,9 +433,14 @@ fn member_user_site(ck: &Checker, owner: TypeId, used_at: ?Span) ?Span {
     if diagnostics.in_std_file(&ck.ds, Some(u)) { None } else { Some(u) }
 }
 
-fn add_locals(h: &Hir, bc: &BodyChecker, old: hir.IdRun, out: &mut List(hir.LocalId)) Abort!void {
+fn add_locals(
+    h: &Hir,
+    scopes: &BodyScopes,
+    old: hir.IdRun,
+    out: &mut List(hir.LocalId),
+) Abort!void {
     for l in h.typed_ids(hir.LocalId, old) { out.push(l)? }
-    for l in bc.scopes.fn_locals.as_slice() { out.push(l)? }
+    for l in scopes.fn_locals.as_slice() { out.push(l)? }
     Ok()
 }
 
@@ -467,7 +474,7 @@ pub fn check_body(
 /// An instance's comptime parameters as constants in `bc`'s current scope
 /// (D-142), keyed with their parameters' hygiene (a macro-made generic's `T`,
 /// D-172): for its body and its parameters' defaults (D-3061).
-pub fn define_comptime_binds(ck: &mut Checker, bc: &mut BodyChecker, sym: SymId) Abort!void {
+pub fn define_comptime_binds(ck: &mut Checker, scopes: &mut BodyScopes, sym: SymId) Abort!void {
     var bi = state.inst_bind_first(ck, sym)
     var bk: u32 = 0
     while bi != ids.NONE {
@@ -476,9 +483,9 @@ pub fn define_comptime_binds(ck: &mut Checker, bc: &mut BodyChecker, sym: SymId)
         let hyg = comptime_param_hygiene(ck, sym, bk, ck.ds.get_text(ib.name))
         bk = bk +% 1
         if ck.ds.get_text(ib.name) == "_" { continue }
-        state.env_constrain(ck, expr.current_scope(bc)?, ib.name, ib.constraint)?
+        state.env_constrain(ck, expr.current_scope(scopes)?, ib.name, ib.constraint)?
         state.env_define_param(ck, state.EnvEntry {
-            scope: expr.current_scope(bc)?,
+            scope: expr.current_scope(scopes)?,
             name: ib.name,
             hygiene: hyg as i64,
             cv: ib.cv,
@@ -502,7 +509,7 @@ fn check_body_in(
         let sc = expr.new_scope(ck, bc, env)?
         bc.scopes.current = sc
     }
-    define_comptime_binds(ck, bc, sym)?
+    define_comptime_binds(ck, &mut bc.scopes, sym)?
     let d = fn_decl(ck, sym)
     // A macro function's comptime parameters are its HIR parameters (D-170).
     let mp = state.fn_sema(ck, sym).macro_params
@@ -571,7 +578,7 @@ fn define_params(
         let _ = error_sets.ensure_error_sets(ck, l.ty, Some(l.span), false)?  // `e: parse.Error` (D-124)
         if names.get(i) is Some(x) {
             if ck.ast.name(x.name) != "_" {  // `_` binds no name (D-133)
-                let s = expr.current_scope(bc)?
+                let s = expr.current_scope(&bc.scopes)?
                 expr.scope_define_h(ck, bc, s, x.name, x.hygiene, p)?
                 pat_support.warn_alias_shadow(ck, bc, x.name, x.hygiene, p)?  // W002 for a parameter too (D-2744)
             }
@@ -750,7 +757,7 @@ pub fn eval_decl_type(
     value: ast.NodeId,
 ) Abort!TypeId {
     let ty_node = helpers.unparen(&ck.ast, ty)
-    let hole = inferred_length_hole(ck, bc, ty_node) ?? return eval_type(ck, bc, ty)
+    let hole = inferred_length_hole(ck, &mut bc.closure, ty_node) ?? return eval_type(ck, bc, ty)
     let Some(Kind.ArrayType(at)) = untaken.node_kind(ck, ty_node) else {
         return eval_type(ck, bc, ty)
     }
@@ -767,7 +774,7 @@ pub fn eval_decl_type(
         return Ok(core.ERR)
     }
     var len = lit.elems.len as u64
-    if not is_inferred_length(ck, bc, at.length) {
+    if not is_inferred_length(ck, &mut bc.closure, at.length) {
         let sc = scope_opt(ck, bc)
         len = type_eval.eval_array_length(ck, at.length, bc.v.owner, sc)? ?? return Ok(core.ERR)
     }
@@ -778,7 +785,7 @@ pub fn eval_decl_type(
     let elem = match first {
         Some(x) => eval_decl_type(ck, bc, at.elem, x)?,
         None => {
-            if inferred_length_hole(ck, bc, at.elem) is Some(inner) {
+            if inferred_length_hole(ck, &mut bc.closure, at.elem) is Some(inner) {
                 let inner_span = type_eval.node_span(&ck.ast, inner)
                 type_eval.inferred_length_error(
                     ck,
@@ -800,21 +807,21 @@ pub fn eval_decl_type(
 
 /// The first array length `_` of the array type `ty` (`[_]T`, `[2][_]T`)
 /// that asks for inference, else None.
-fn inferred_length_hole(ck: &mut Checker, bc: &mut BodyChecker, ty: ast.NodeId) ?ast.NodeId {
+fn inferred_length_hole(ck: &mut Checker, closure: &mut BodyClosure, ty: ast.NodeId) ?ast.NodeId {
     var cur = ty
     loop {
         let node = helpers.unparen(&ck.ast, cur)
         let Some(Kind.ArrayType(at)) = untaken.node_kind(ck, node) else { return None }
-        if is_inferred_length(ck, bc, at.length) { return Some(at.length) }
+        if is_inferred_length(ck, closure, at.length) { return Some(at.length) }
         cur = at.elem
     }
 }
 
 /// An array length `_` that is not an enclosing pipeline's value (`4 |>
 /// [_]u8` keeps meaning `[4]u8`, D-133).
-fn is_inferred_length(ck: &mut Checker, bc: &mut BodyChecker, length: ast.NodeId) bool {
+fn is_inferred_length(ck: &mut Checker, closure: &mut BodyClosure, length: ast.NodeId) bool {
     let hyg = type_eval.underscore_length(ck, length) ?? return false
-    trycoalesce.topic_index(bc, hyg) < 0
+    trycoalesce.topic_index(closure, hyg) < 0
 }
 
 /// The `@type_of(x)` operands in the type expression `e`, typed by this
@@ -1489,15 +1496,15 @@ pub fn const_macro_call(
 
 /// The local the name `name` (a text of the diagnostics pool) denotes in
 /// the current scope or an enclosing one (`scope_entry` for locals).
-pub fn local_of(ck: &Checker, bc: &BodyChecker, name: Text, hyg: u32) ?hir.LocalId {
-    local_named(ck, bc, ck.ds.get_text(name), hyg)
+pub fn local_of(ck: &Checker, scopes: &BodyScopes, name: Text, hyg: u32) ?hir.LocalId {
+    local_named(ck, scopes, ck.ds.get_text(name), hyg)
 }
 
 /// `local_of` of the bytes `name`.
-pub fn local_named(ck: &Checker, bc: &BodyChecker, name: []u8, hyg: u32) ?hir.LocalId {
+pub fn local_named(ck: &Checker, scopes: &BodyScopes, name: []u8, hyg: u32) ?hir.LocalId {
     let sym = ck.ast.names.find(name) ?? return None
     let hk = state.hkey_find(ck, sym, hyg)
-    var chain = state.scope_chain(ck, bc.scopes.current)
+    var chain = state.scope_chain(ck, scopes.current)
     while chain.next(ck) is Some(sc) {
         if state.scope_local(ck, sc, hk) is Some(l) {
             return Some(l)

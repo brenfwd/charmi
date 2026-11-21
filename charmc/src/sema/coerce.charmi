@@ -23,6 +23,10 @@ import ids.TypeId
 import lexer
 import resolve
 import sema.body.BodyChecker
+import sema.body.BodyClosure
+import sema.body.BodyPlaces
+import sema.body.BodyVars
+import sema.body.CtRegion
 import sema.body.IndexLog
 import sema.closures
 import sema.core
@@ -173,8 +177,8 @@ fn called_closure(ck: &mut Checker, h: ExprId) bool {
 
 /// A constant checker of an array length or `Range` bound written in a
 /// body: `_` refers to the topics of the type's place (D-134).
-pub fn see_type_topics(ck: &mut Checker, bc: &mut BodyChecker) Abort!void {
-    take_type_topics(ck, bc)
+pub fn see_type_topics(ck: &mut Checker, closure: &mut BodyClosure) Abort!void {
+    take_type_topics(ck, closure)
 }
 
 /// The inferred error set of the function or closure being checked (it returns `!T`), which its `?`, `Err(..)` and
@@ -184,10 +188,10 @@ pub fn own_error_set(ck: &mut Checker, bc: &mut BodyChecker) ?TypeId {
         Some(r) => r,
         None => return None,
     }
-    let es = if in_closure(bc) {
+    let es = if in_closure(&mut bc.closure) {
         bc.closure.err_set ?? return None
     } else {
-        sym_error_set(ck, bc) ?? return None
+        sym_error_set(ck, &mut bc.v) ?? return None
     }
     if ck.ts.enum_of(es).is_some() and types.is_result(&ck.ts, ret) and targ(ck, ret, 1) == es {
         return Some(es)
@@ -344,7 +348,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
     if src == target or core.is_err(src) or core.is_err(target) { return Ok(h) }
     if src == types.NEVER { return mk_coerce(ck, target, sp, h, "never", false) }
     if enum_literal.is_enum_literal(ck, src) and types.is_enum_like(&ck.ts, target) {
-        return enum_literal.to_enum(ck, bc, h, target)  // resolved by comptime code (annotation-enum-literal)
+        return enum_literal.to_enum(ck, &mut bc.ct, h, target)  // resolved by comptime code (annotation-enum-literal)
     }
     if src == types.ANY_FREE or target == types.ANY_FREE {
         // The generic pre-check's untyped value (decisions D-148).
@@ -379,7 +383,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
         Ty.Range(_) => true,
         _ => false,
     }
-    if (target_range or src_range) and coerce_range(ck, bc, h, target)? is Some(r) {
+    if (target_range or src_range) and coerce_range(ck, &mut bc.ct, h, target)? is Some(r) {
         return Ok(r)
     }
     if strs.lit_coerces(ck, h, target) {
@@ -792,7 +796,7 @@ pub fn view_mismatch_help(ck: &mut Checker, h: ExprId, src: TypeId, target: Type
 /// None if `h` does not coerce to `target` this way.
 pub fn coerce_range(
     ck: &mut Checker,
-    bc: &mut BodyChecker,
+    region: &mut CtRegion,
     h: ExprId,
     target: TypeId,
 ) Abort!?ExprId {
@@ -834,7 +838,7 @@ pub fn coerce_range(
         return Ok(Some(mk_coerce(ck, target, sp, lit, "range", false)?))
     }
     if src == base { return Ok(Some(mk_coerce(ck, target, sp, h, "range", true)?)) }
-    if src == types.COMPTIME_INT and expr.in_comptime(bc) {
+    if src == types.COMPTIME_INT and expr.in_comptime(region) {
         // A `comptime_int` known when comptime code runs: checked against
         // the base type, then the range, when evaluated (C009, D-137, D-144).
         let inner = mk_coerce(ck, base, sp, h, "comptime_int", false)?
@@ -874,7 +878,7 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
         if int_lit(ck, h).is_some() and (src == types.COMPTIME_INT or src == t.base) {
             return Ok(true)
         }
-        if src == types.COMPTIME_INT and expr.in_comptime(bc) {
+        if src == types.COMPTIME_INT and expr.in_comptime(&bc.ct) {
             return Ok(true)  // checked when evaluated (D-144)
         }
         return Ok(src == t.base)
@@ -1160,7 +1164,7 @@ pub fn materialize(
 ) Abort!ExprId {
     let ty = hty(ck, h)
     let sp = hspan(ck, h)
-    if expr.in_comptime(bc) and
+    if expr.in_comptime(&bc.ct) and
         (ty == types.COMPTIME_INT or ty == types.COMPTIME_FLOAT) and
         int_lit(ck, h).is_none() and
         float_lit(ck, h).is_none() and
@@ -1554,7 +1558,7 @@ pub fn check_borrow(
     }
     let inner = unparen(ck, operand)
     var h: ExprId = 0
-    match literal_topic_of(ck, bc, inner) {
+    match literal_topic_of(ck, &mut bc.closure, inner) {
         Some(topic) => {
             // `5 |> f(&_)`: the borrow is of the pipeline's one (immutable)
             // value, its hidden local (decisions D-134).
@@ -1629,7 +1633,7 @@ pub fn index_operand(
             bc.places.index_log.push((e, h))?
             Ok(h)
         },
-        IndexLog.Reuse => match logged_index(bc, e) {
+        IndexLog.Reuse => match logged_index(&bc.places, e) {
             Some(h) => Ok(h),
             None => check_index_operand(ck, bc, e, container),
         },
@@ -1638,11 +1642,11 @@ pub fn index_operand(
 
 /// The index checked for node `e` while `index_log_mode` was `Record`
 /// (the receiver's first check, D-2632).
-fn logged_index(bc: &BodyChecker, e: NodeId) ?ExprId {
-    var i = bc.places.index_log.len()
+fn logged_index(places: &BodyPlaces, e: NodeId) ?ExprId {
+    var i = places.index_log.len()
     while i > 0 {
         i = i - 1
-        let (n, h) = *(bc.places.index_log.get(i) ?? return None)
+        let (n, h) = *(places.index_log.get(i) ?? return None)
         if n == e { return Some(h) }
     }
     None
@@ -1946,8 +1950,8 @@ pub fn hfn_ret(ck: &mut Checker, bc: &mut BodyChecker) ?TypeId {
 }
 
 /// TEMP(8h): `self.sym.error_set` (None without `self.sym`).
-pub fn sym_error_set(ck: &mut Checker, bc: &mut BodyChecker) ?TypeId {
-    let bsym = bc.v.sym ?? return None
+pub fn sym_error_set(ck: &mut Checker, vars: &mut BodyVars) ?TypeId {
+    let bsym = vars.sym ?? return None
     let x = ck.res.sym(bsym) ?? return None
     match x.kind {
         resolve.SymKind.Fn(f) => f.error_set,
@@ -1956,18 +1960,18 @@ pub fn sym_error_set(ck: &mut Checker, bc: &mut BodyChecker) ?TypeId {
 }
 
 /// TEMP(8h): `self.closure_struct is not None`.
-pub fn in_closure(bc: &mut BodyChecker) bool { bc.closure.struct_ty.is_some() }
+pub fn in_closure(closure: &mut BodyClosure) bool { closure.struct_ty.is_some() }
 
 /// TEMP(8h): pushes `self.c.type_topics` onto `self.topics` and sets
 /// `bc.closure.topic` (see_type_topics' body).
-pub fn take_type_topics(ck: &mut Checker, bc: &mut BodyChecker) Abort!void {
+pub fn take_type_topics(ck: &mut Checker, closure: &mut BodyClosure) Abort!void {
     for t in ck.lent.topics.as_slice() {
-        if bc.closure.topics.push(t) is Err(_) {
+        if closure.topics.push(t) is Err(_) {
             return Err(Abort.Internal)
         }
     }
-    bc.closure.topic_on = ck.lent.closure_topic_on
-    bc.closure.topic = ck.lent.closure_topic
+    closure.topic_on = ck.lent.closure_topic_on
+    closure.topic = ck.lent.closure_topic
     Ok()
 }
 
@@ -2154,13 +2158,13 @@ pub fn is_capture_field(ck: &mut Checker, e: ExprId) bool {
 
 /// `check_borrow`'s `lit_topic`: the topic `_` (an `ast.Name`) refers to
 /// when that topic's value is a literal (its index in `bc.closure.topics`).
-pub fn literal_topic_of(ck: &mut Checker, bc: &mut BodyChecker, operand: NodeId) ?u32 {
+pub fn literal_topic_of(ck: &mut Checker, closure: &mut BodyClosure, operand: NodeId) ?u32 {
     let n = *(ck.ast.get(ast.NodeId { i: operand }) ?? return None)
     match n.kind {
         ast.Kind.Name(nm) => {
             if ck.ast.name(nm.ident) != "_" { return None }
-            let k = trycoalesce.topic_of(bc, nm.hygiene) ?? return None
-            let t = bc.closure.topics.get(k as usize) ?? return None
+            let k = trycoalesce.topic_of(closure, nm.hygiene) ?? return None
+            let t = closure.topics.get(k as usize) ?? return None
             if t.literal is None { return None }
             Some(k)
         },
