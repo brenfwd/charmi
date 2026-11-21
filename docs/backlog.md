@@ -73,6 +73,7 @@ Platform and tooling
 39. **`std.cli` rest positionals** (M, Opus; found converting examples/raft_kv, `client PORTS OP...`): a trailing positional that takes every remaining word (`[][]u8`-like, no allocation: a view of argv for `OsArgv` and `Argv`) with help, usage (`OP...`), completions and `--` handling; today a variable-length operand list is a quoted single string.
 40. **`std.cli` optional subcommand** (M, Opus; same lane): `@cli.arg(subcommand) cmd: ?Command` so "no command" is a value (examples/raft_kv: no words runs the simulation); needs `commands`, help, usage, completions, man and config to treat `?E`.  Today it is C011 at the field (this lane; N004 follow-ups from std.cli instances trail it, so no reject test: fix with this item) and a program adds an explicit `Idle` variant.
 41. **`std.cli` repeated options** (M, Opus; D-1806, D-1809): `List(T)` / linear field for `--tag a --tag b`, and bundled short switches (`-abc`).
+42. **Hover on a `for` over an `iter()` type** (S, Sonnet; for-into-iter review 2026-11-21): hovering `for` or the iterable of `for x in v` shows `void` / `let v: Bag`; it should say "iterates `Bag.iter()`" (`iter_mut()` for `&mut v`) and go-to-definition on the iterable should offer the `iter` method; needs sema to record the loop's call for the index (charmc/src/lsp/index.charmi `Kind.For`).
 
 ## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)
 
