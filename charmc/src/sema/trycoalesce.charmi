@@ -60,6 +60,7 @@ import types.Ty
 import sema.vectors
 import sema.untaken
 import sema.stmts
+import sema.layout_checks
 import sema.builtins
 import diagnostics.oom
 import types.Types
@@ -772,10 +773,14 @@ pub fn check_coalesce(
     if bc.v.precheck and core.is_opaque(&ck.ts, vt) {
         return opaque_coalesce(ck, bc, e, b, v, op_span)
     }
-    if not types.is_option(&ck.ts, vt) {
+    let through = through_refs(ck, v)?
+    if not types.is_option(&ck.ts, through.opt) {
         report_coalesce_operand(ck, v, op_span)?
         check_unreached_alt(ck, bc, b.rhs)?
         return expr.err_expr(&mut ck.hir, e_span)
+    }
+    if through.refs {
+        return check_coalesce_ref(ck, bc, e, b, through, op_span, expected)
     }
     let payload = option_payload(&mut ck.ts, vt)?
     let saved_rhs = get_coalesce_rhs(&mut bc.results)
@@ -829,6 +834,123 @@ pub fn check_coalesce(
     )
     arms.deinit()
     r
+}
+
+/// The left operand of a `??` with its references followed (D-069):
+/// `place` is the option itself; `refs` when references were followed,
+/// `mut_` when every level was `&mut`.
+const Through = struct { place: HId, opt: TypeId, refs: bool, mut_: bool }
+
+fn through_refs(ck: &mut Checker, v: HId) Abort!Through {
+    var cur = v
+    var mut_ = true
+    var refs = false
+    loop {
+        let t = hty_of(ck, cur)
+        let Some(p) = control.ref_pointee(ck, t) else { break }
+        let Ty.Ref(r) = ck.ts.kind(t) else { break }
+        if not r.mut_ { mut_ = false }
+        refs = true
+        let sp = stmts.hspan(ck, cur)
+        cur = ck.hir.add_expr(p, sp, hir.HExprKind.Deref(hir.HDeref {
+            base: cur,
+            raw_owned: false
+        }))?
+    }
+    Ok(Through { place: cur, opt: hty_of(ck, cur), refs: refs, mut_: refs and mut_ })
+}
+
+/// `r ?? alt` with `r: &?T` (or `&mut ?T`, nested references followed) is
+/// `match r { Some(x) => x, None => alt }` matched through the reference
+/// (D-069): the result is `&T` (`&mut T`), nothing is moved, and a `?&T`
+/// alternative makes it a `?&T` (chains).
+fn check_coalesce_ref(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.Binary,
+    through: Through,
+    op_span: Span,
+    expected: ?TypeId,
+) Abort!HId {
+    let e_span = expr.node_span(ck, e)
+    let inner = option_payload(&mut ck.ts, through.opt) ?? return expr.err_expr(&mut ck.hir, e_span)
+    let payload = ck.ts.ref_to(inner, through.mut_)?
+    let res_opt = layout_checks.option_of(ck, payload)?
+    let saved_rhs = get_coalesce_rhs(&mut bc.results)
+    set_coalesce_rhs(&mut bc.results, Some(b.rhs))
+    var alt = check_alt(ck, bc, b.rhs, payload, res_opt)?
+    set_coalesce_rhs(&mut bc.results, saved_rhs)
+    if core.is_err(hty_of(ck, alt)) { return expr.err_expr(&mut ck.hir, e_span) }
+    alt = rc.use_value_as(ck, bc, alt, Some(payload))?
+    var ty = payload
+    if core.is_never(hty_of(ck, alt)) {} else if hty_of(ck, alt) == res_opt {
+        ty = res_opt
+    } else if coerces_to(ck, bc, alt, payload) {
+        alt = rc.coerce(ck, bc, alt, Some(payload))?
+    } else {
+        if is_copyable(&mut ck.ts, inner) and coerces_to(ck, bc, alt, inner) {
+            report_deref_hint(ck, alt, through, payload)?
+        } else {
+            report_coalesce_alt(ck, bc, b, alt, res_opt, payload)?
+        }
+        return expr.err_expr(&mut ck.hir, e_span)
+    }
+    let some_local = new_local(ck, bc, "$some", payload, false, op_span)?
+    let sb = mk_pat_bind(ck, op_span, inner, some_local)?
+    let some_pat = mk_pat_variant(ck, op_span, through.opt, SOME_VARIANT, Some(sb))?
+    var some_val = mk_local_ref(ck, payload, op_span, some_local)?
+    if ty == res_opt {
+        some_val = variants.variant_value(ck, res_opt, SOME_VARIANT, Some(some_val), op_span)?
+    }
+    let none_pat = mk_pat_variant(ck, op_span, through.opt, NONE_VARIANT, None)?
+    var arms = List(Arm).init(ck.ds.alloc())
+    errdefer arms.deinit()
+    control.push_arm(&mut arms, control.mk_arm(some_pat, some_val, op_span))?
+    control.push_arm(&mut arms, control.mk_arm(none_pat, alt, expr.node_span(ck, b.rhs)))?
+    let m = mk_match_mode(
+        ck,
+        ty,
+        e_span,
+        through.place,
+        arms.as_slice(),
+        op_span,
+        if through.mut_ { "mut" } else { "ref" },
+    )?
+    arms.deinit()
+    if defaulted_literal_mismatch(ck, bc, e, b, m, expected)? {
+        return expr.err_expr(&mut ck.hir, e_span)
+    }
+    Ok(m)
+}
+
+/// T001 for `r ?? 0` with `r: &?u32`: the alternative is the payload's
+/// value type, not the `&u32` the `??` gives; the help names `*r ?? alt`.
+fn report_deref_hint(ck: &mut Checker, alt: HId, through: Through, payload: TypeId) Abort!void {
+    let aty = hty_of(ck, alt)
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "mismatched types: expected `")?
+    state.say_ty(ck, payload)?
+    state.say(ck, "`, found `")?
+    state.say_ty(ck, aty)?
+    state.say(ck, "`")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let mk2 = vectors.buf_mark(ck)
+    state.say(ck, "expected `")?
+    state.say_ty(ck, payload)?
+    state.say(ck, "`")?
+    let label = vectors.buf_take_from(ck, mk2)
+    let mk3 = vectors.buf_mark(ck)
+    state.say(ck, "`??` through a reference to `")?
+    state.say_ty(ck, through.opt)?
+    state.say(ck, "` gives a `")?
+    state.say_ty(ck, payload)?
+    state.say(
+        ck,
+        "`; for the value, copy the option out with `*r ?? alt` (spec 5.1; decisions D-111)",
+    )?
+    let help = vectors.buf_take_from(ck, mk3)
+    control.error(ck, "T001", msg, stmts.hspan(ck, alt), label, help)
 }
 
 fn coalesce_match(
@@ -1249,25 +1371,10 @@ pub fn report_coalesce_operand(ck: &mut Checker, v: HId, op_span: Span) Abort!vo
         return Ok()
     }
     let mk3 = vectors.buf_mark(ck)
-    let ref_opt = match control.ref_pointee(ck, vt) {
-        Some(p) => types.is_option(&ck.ts, p),
-        None => false,
-    }
-    if ref_opt {
-        state.say(
-            ck,
-            "`??` takes the option by value: dereference a copyable one (`*r ?? alt`), or match ",
-        )?
-        state.say(
-            ck,
-            "through the reference (`match r { Some(x) => ..., None => ... }`) (decisions D-069, D-111)",
-        )?
-    } else {
-        state.say(
-            ck,
-            "`opt ?? alt` unwraps a `?T`: the payload of `Some`, else `alt` (spec 5.1; decisions D-111)",
-        )?
-    }
+    state.say(
+        ck,
+        "`opt ?? alt` unwraps a `?T` (or a `&?T`, giving a `&T`): the payload of `Some`, else `alt` (spec 5.1; decisions D-111)",
+    )?
     let help = vectors.buf_take_from(ck, mk3)
     let mk = vectors.buf_mark(ck)
     state.say(ck, "`??` needs an option `?T` on its left, found `")?

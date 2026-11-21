@@ -51,6 +51,8 @@ equal: true
 ```
 
 - `opt ?? alt` gives a fallback. `alt` can be another option, `return ..`, or `break`.
+- Through a reference, `??` gives a reference: with `r: &?T`, `r ?? alt` is a `&T` and moves nothing
+  (`let name = &user.name ?? return`); `*r ?? 0` copies the value out instead.
 - `?` on an option returns `None` from a function that returns an option.
 - `if o is Some(x) { .. }` runs only when there is a value.
 - `xs.get(i)` returns `?&T`, a reference into the slice; `*a` reads it.
