@@ -2470,8 +2470,18 @@ def parse_flag_sets(text: str) -> list[list[str]]:
     return [shlex.split(part) for part in text.split(";")]
 
 
+def use_private_tmp(prefix: str) -> None:
+    """Every test and compiler child this runner starts makes its temp files in a per-run dir, never in /tmp."""
+    try:
+        import compiler
+    except ImportError:  # imported as tests.run_tests
+        from tests import compiler
+    compiler.use_private_tmp(prefix)
+
+
 def main(argv: list[str]) -> int:
     jobserver.nested()
+    use_private_tmp("run-tests-")
     args = build_arg_parser().parse_args(argv)
     if args.perf:
         return run_perf_tests(args.verbose)

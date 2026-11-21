@@ -97,6 +97,17 @@ def private_tmpdir(prefix: str) -> str:
     return path
 
 
+def use_private_tmp(prefix: str) -> None:
+    """Point this process's temp files (and every child's, through ``TMPDIR``) at a per-run dir, so a test that
+    makes a temp dir leaks nothing in /tmp when killed.  A process under a parent that did this keeps the parent's."""
+    if os.environ.get("CHARMI_PRIVATE_TMP", "") != "":
+        tempfile.tempdir = os.environ["TMPDIR"]
+        return
+    path = os.path.join(private_tmpdir(prefix), "tmp")
+    os.makedirs(path)
+    os.environ["TMPDIR"] = os.environ["CHARMI_PRIVATE_TMP"] = tempfile.tempdir = path
+
+
 def identity() -> str:
     """What a build cache keyed on the compiler should include."""
     return charmc_binary()
