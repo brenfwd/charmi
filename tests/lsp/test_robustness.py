@@ -188,7 +188,7 @@ class InfiniteDelayTest(ServerCase):
         uri = uri_for("inf.charmi")
         self.c.open(uri, "pub fn main() i32 { 0 }\n")
         self.c.change(uri, 2, [{"text": "pub fn main() i32 { nope }\n"}])
-        diags = self.c.diagnostics_for(uri, 2, timeout=10)  # default 200 ms debounce
+        diags = self.c.diagnostics_for(uri, 2)  # default 200 ms debounce; only a hang reaches the timeout
         self.assertEqual([d["code"] for d in diags], ["N001"])
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 

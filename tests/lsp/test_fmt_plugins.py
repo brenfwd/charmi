@@ -22,6 +22,11 @@ from lsp_client import ROOT, LspClient  # noqa: E402
 RULES = os.path.join(ROOT, "tests", "fmt_plugins", "rules.charmi")
 SOURCE = "charmi-fmt"
 
+# The servers run with a private XDG_CACHE_HOME (the findings cache and the plugin programs' build cache); the
+# programs link LLVM-libc, which is looked up in the caller's cache unless the environment names one.
+LLVM_LIBC_CACHE = os.environ.get("CHARMI_LLVM_LIBC_CACHE") or os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
+
 SRC = """import std.heap
 import std.io
 
@@ -126,7 +131,7 @@ class FmtPluginsLspTest(unittest.TestCase):
             f.write('[package]\nname = "p"\n\n' + fmt)
 
     def server(self, options: dict | None = None) -> LspClient:
-        c = LspClient(env={"XDG_CACHE_HOME": self.xdg})
+        c = LspClient(env={"XDG_CACHE_HOME": self.xdg, "CHARMI_LLVM_LIBC_CACHE": LLVM_LIBC_CACHE})
         self.clients.append(c)
         c.initialize({"diagnosticsDelayMs": 0, **(options or {})})
         return c
