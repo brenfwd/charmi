@@ -265,6 +265,14 @@ def cmd_doc(args: argparse.Namespace) -> int:
 
 ITEM = re.compile(r"^(?P<indent>\s*)- \[(?P<mark>[ x~])\] ?(?P<text>.*)$")
 MAX_ITEM_LINES = 4
+# `[x]` is done, `[~]` resolved as not applicable: neither counts as open.
+RESOLVED_MARKS = "x~"
+# Finished or superseded checklists live here; `x todo` without an argument skips them.
+ARCHIVE_DIR = "archive"
+
+
+def count_open(marks: list[str]) -> int:
+    return sum(mark not in RESOLVED_MARKS for mark in marks)
 
 
 def checklist_path(name: str) -> str:
@@ -272,12 +280,15 @@ def checklist_path(name: str) -> str:
     if os.path.isfile(name) or os.path.isfile(os.path.join(ROOT, name)):
         return resolve(name)
     folder = os.path.join(ROOT, "docs", "checklists")
-    found = sorted(n for n in os.listdir(folder) if name in n)
-    exact = [n for n in found if n in (name + ".md", f"phase{name}.md") or n.startswith(f"phase{name}-")]
-    found = exact or found
+    for where in (folder, os.path.join(folder, ARCHIVE_DIR)):
+        found = sorted(n for n in os.listdir(where) if name in n and n.endswith(".md"))
+        exact = [n for n in found if n in (name + ".md", f"phase{name}.md") or n.startswith(f"phase{name}-")]
+        found = exact or found
+        if found:
+            break
     if len(found) != 1:
         sys.exit(f"x todo: `{name}` names {len(found)} checklists" + (": " + " ".join(found[:12]) if found else ""))
-    return os.path.join(folder, found[0])
+    return os.path.join(where, found[0])
 
 
 def enclosing_headings(headings: list[Entry], lineno: int) -> list[Entry]:
@@ -315,25 +326,25 @@ def cmd_todo(args: argparse.Namespace) -> int:
     """The open items of a checklist (not the ticked ones); no argument: every checklist with open items."""
     folder = os.path.join(ROOT, "docs", "checklists")
     if not args.file:
-        for name in sorted(os.listdir(folder)):
+        for name in sorted(n for n in os.listdir(folder) if n.endswith(".md")):
             marks = [m.group("mark") for line in read_lines(os.path.join(folder, name)) if (m := ITEM.match(line))]
-            if any(mark != "x" for mark in marks):
-                print(f"{marks.count('x'):4} done {len(marks) - marks.count('x'):4} open  docs/checklists/{name}")
+            if count_open(marks):
+                print(f"{len(marks) - count_open(marks):4} done {count_open(marks):4} open  docs/checklists/{name}")
         return 0
     path = checklist_path(args.file)
     lines = read_lines(path)
     headings = md_entries(lines)
     marks = [m.group("mark") for line in lines if (m := ITEM.match(line))]
-    print(f"== {os.path.relpath(path, ROOT)}: {marks.count('x')} done, {len(marks) - marks.count('x')} open")
+    print(f"== {os.path.relpath(path, ROOT)}: {len(marks) - count_open(marks)} done, {count_open(marks)} open")
     pat = k_pattern(args.k) if args.k else None
-    opens = [i for i, line in enumerate(lines) if (m := ITEM.match(line)) and m.group("mark") != "x"]
+    opens = [i for i, line in enumerate(lines) if (m := ITEM.match(line)) and m.group("mark") not in RESOLVED_MARKS]
     if not pat and not args.all and len(opens) > TODO_LISTING_LIMIT:
         print_open_counts(lines, headings, opens)
         return 0
     last_heading = None
     for i, line in enumerate(lines):
         m = ITEM.match(line)
-        if not m or (m.group("mark") == "x" and not args.all):
+        if not m or (m.group("mark") in RESOLVED_MARKS and not args.all):
             continue
         body = [line]
         for nxt in lines[i + 1:]:
