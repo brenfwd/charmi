@@ -11,6 +11,7 @@ import borrow_fn.Summary
 import borrow_fn.VALUE_DEPTH
 import borrow_fn.add_hold
 import borrow_fn.clear_local
+import borrow_fn.contents_loan
 import borrow_fn.escape.call_fabricates
 import borrow_fn.escape.callee_summary
 import borrow_fn.escape.escape_loans
@@ -823,32 +824,47 @@ fn call_result_loans(
     var ai: usize = 0
     for a in c.op_list(call.args) {
         let first = ai == 0
-        let returned = match sum {
-            Some(sm) => (sm.result & param_bit(ai)) != 0,
-            None => true,
+        let (returned, into_referent) = match sum {
+            Some(sm) => ((sm.result & param_bit(ai)) != 0, (sm.result_own & param_bit(ai)) != 0),
+            None => (true, true),
         }
         ai = ai +% 1
         if op_place(a).is_none() or not returned { continue }
         let aty = otype(k, c, ts, a)?
         if not carries_loans(k, ts, aty)? { continue }
-        let whole = unfiltered or (is_slot and first)
+        let how = ArgResult {
+            whole: unfiltered or (is_slot and first),
+            made_up: made_up,
+            // Only what the referent holds comes back, not a borrow of the referent (D-1960).
+            contents_only: not into_referent and ts.kind(aty) is Ty.Ref(_),
+        }
         if first and owner_hands_back(k, c, ts, call, rty)? {
             var got = List(LoanId).init(k.alloc)
             defer got.deinit()
-            arg_result_loans(k, c, ts, h, a, aty, res, whole, made_up, &mut got)?
+            arg_result_loans(k, c, ts, h, a, aty, res, how, &mut got)?
             owner_receiver_loans(k, c, ts, h, a, got.as_slice(), res, out)?
         } else {
-            arg_result_loans(k, c, ts, h, a, aty, res, whole, made_up, out)?
+            arg_result_loans(k, c, ts, h, a, aty, res, how, out)?
         }
     }
     Ok()
 }
 
+/// How a call's result relates to one argument (`arg_result_loans`).
+const ArgResult = struct {
+    /// D-099's unfiltered result, a view's receiver: every loan of the argument.
+    whole: bool,
+    /// The callee `fabricates` its result: every loan of an argument no type relates to it.
+    made_up: bool,
+    /// A reference argument whose referent's own memory the result does not
+    /// point into (`Summary.result_own` clear): its borrows of the referent are left out.
+    contents_only: bool,
+}
+
 // The loans of argument `a` a call's result (whose pointees are `res`) may
-// hold: all of them when `whole` (D-099's unfiltered result, a view's
-// receiver), else those of memory a reference in the result could reach;
-// all of them too for a `made_up` result (its callee `fabricates`) when no
-// type relates the argument to it (`Stmt.column_text` of a handle integer).
+// hold: all of them when `how.whole`, else those of memory a reference in the
+// result could reach; all of them too for a `how.made_up` result when no type
+// relates the argument to it (`Stmt.column_text` of a handle integer).
 fn arg_result_loans(
     k: &mut Fc,
     c: &Cir,
@@ -857,11 +873,20 @@ fn arg_result_loans(
     a: Operand,
     aty: TypeId,
     res: types.Elems,
-    whole: bool,
-    made_up: bool,
+    how: ArgResult,
     out: &mut List(LoanId),
 ) Abort!void {
-    if whole { return operand_loans(k, c, ts, h, a, out) }
+    var ol = List(LoanId).init(k.alloc)
+    defer ol.deinit()
+    if how.contents_only {
+        var whole = List(LoanId).init(k.alloc)
+        defer whole.deinit()
+        operand_loans(k, c, ts, h, a, &mut whole)?
+        for lid in whole.as_slice() { loan_contents(k, c, h, lid, &mut ol)? }
+    } else {
+        operand_loans(k, c, ts, h, a, &mut ol)?
+    }
+    if how.whole { return sunion_loan(out, ol.as_slice()) }
     if not reaches_raw(k, ts, aty)? {
         let reach = pointees(k, ts, aty)?
         var related = false
@@ -880,16 +905,44 @@ fn arg_result_loans(
             i = i +% 1
         }
         if not related {
-            if made_up { return operand_loans(k, c, ts, h, a, out) }
+            if how.made_up { return sunion_loan(out, ol.as_slice()) }
             return Ok()
         }
     }
-    var ol = List(LoanId).init(k.alloc)
-    defer ol.deinit()
-    operand_loans(k, c, ts, h, a, &mut ol)?
     var seen = List(LoanId).init(k.alloc)
     defer seen.deinit()
     value_loans(k, c, ts, h, ol.as_slice(), res, &mut seen, out)
+}
+
+/// Drop from a reference's loans its borrows of the referent itself: the
+/// non-external loans no memory another of them borrows holds.
+/// What the memory loan `lid` borrows may hold (a result that points only at
+/// what an argument's referent holds, `ArgResult.contents_only`): a local's
+/// holds; for memory behind a pointer, what that pointer's referents hold (one
+/// level deep, then the pointer's loans whole); a parameter's contents
+/// pseudo-loan for its EXTERNAL one (`contents_loan`).
+/// What the memory loan `lid` borrows may hold (a result that points only at
+/// what an argument's referent holds, `ArgResult.contents_only`): a local's
+/// holds; for memory behind a pointer, what that pointer's referents hold (one
+/// level deep: `held_by_borrowed`); a parameter's contents pseudo-loan for its
+/// EXTERNAL one (`contents_loan`).
+fn loan_contents(k: &mut Fc, c: &Cir, h: []u64, lid: LoanId, out: &mut List(LoanId)) Abort!void {
+    let l = loan(k, lid)?
+    if l.external() or not c.has_deref(l.place) { return held_by_borrowed(k, h, lid, out) }
+    var via = List(LoanId).init(k.alloc)
+    defer via.deinit()
+    held(h, holder(l.place.local), &mut via)?
+    for m in via.as_slice() { held_by_borrowed(k, h, m, out)? }
+    Ok()
+}
+
+/// `loan_contents` without looking through a pointer: the holds of the local
+/// whose memory `lid` borrows (whole, for a place behind a pointer), or a
+/// parameter's contents pseudo-loan.
+fn held_by_borrowed(k: &mut Fc, h: []u64, lid: LoanId, out: &mut List(LoanId)) Abort!void {
+    let l = loan(k, lid)?
+    if l.external() { return sadd_loan(out, contents_loan(k, lid)?) }
+    held(h, holder(l.place.local), out)
 }
 
 /// A std owner's method handing back a value it held (D-2850): the call is a
