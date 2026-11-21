@@ -16,18 +16,19 @@ const Arena = struct {
     buf: [256]u8,
     used: usize,
 
-    fn take(self: &mut Self, n: usize) ?*u8 {
+    fn take(self: &mut Self, n: usize) ?[]mut u8 {
         let start = self.used.checked_add(REDZONE)?
         let end = start.checked_add(n)?
         if end.checked_add(REDZONE)? > self.buf.len { return None }
         if start >= self.buf.len { return None }
-        let p = &mut self.buf[start] as *u8
+        let all: []mut u8 = &mut self.buf
+        let block = all[start..end]
         self.used = end
-        valgrind.malloclike(p, n, REDZONE, false)  // `valgrind ./prog` now sees a heap block here
-        Some(p)
+        valgrind.malloclike(block, REDZONE, false)  // `valgrind ./prog` now sees a heap block here
+        Some(block)
     }
 
-    fn give_back(self: &mut Self, p: *u8) void { valgrind.freelike(p, REDZONE) }
+    fn give_back(self: &mut Self, block: []mut u8) void { valgrind.freelike(block, REDZONE) }
 }
 
 pub fn main(env: Env) !void {
@@ -36,7 +37,7 @@ pub fn main(env: Env) !void {
     var arena = Arena { buf: [0u8] ** 256, used: 0 }
     let a = arena.take(16) ?? return Ok({})
     arena.give_back(a)
-    io.println(&mut out, "Valgrind layers: {}", valgrind.running())?
+    io.println(&mut out, "Valgrind layers: {}", valgrind.layers())?
     Ok({})
 }
 ```
@@ -47,8 +48,9 @@ Valgrind layers: 0
 ```
 
 - Without `--valgrind` every request is the constant 0 and compiles to nothing, so a library keeps its requests in.
-  With `--valgrind` each is a few instructions that do nothing outside Valgrind; `running()` is 0 there, 1 under it.
-- `malloclike(p, n, redzone, zeroed)` / `freelike(p, redzone)` mark a block's life; `resize_in_place` changes its
-  size; `make_noaccess`, `make_undefined` and `make_defined` set what memcheck believes about bytes.
+  With `--valgrind` each is a few instructions that do nothing outside Valgrind; `running()` is false there and true under Valgrind (`layers()` counts nested ones).
+- They take the bytes as a `[]mut u8`, not an address and a length: `malloclike(block, redzone, zeroed)` /
+  `freelike(block, redzone)` mark a block's life; `resize_in_place(block, new_len, redzone)` changes its size;
+  `make_noaccess`, `make_undefined` and `make_defined` set what memcheck believes about bytes.
 - `valgrind.request(code, a1, a2, a3, a4, a5)` is the raw request of `<valgrind/valgrind.h>` (`unsafe`: some codes run
-  a function of the program).  No Valgrind header or library is needed, and the executable stays static.
+  a function of the program); `valgrind.Code` names the codes the functions above use (`Code.DoLeakCheck as usize`).  No Valgrind header or library is needed, and the executable stays static.
