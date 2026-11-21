@@ -76,11 +76,6 @@ Platform and tooling
 
 ## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)
 
-- **Borrow check: a view of a handle derived from a parameter escapes the handle's local.**  `var st =
-  conn.statement(sql)?; defer st.reset(); ...; st.column_text(0)` returns a `[]u8` that `reset` invalidates, and
-  B004 does not fire (the result is treated as derived from `conn`).  Repro: `tests/backlog/review_sqlite_view_escape.charmi`.
-  `examples/notes` `Store.get` returned such a view (fixed: it copies).  Large: borrowck must tie a method result
-  to the receiver local, not to what the local was derived from.
 - **`cli.Parsed(T).value` can be copied out and outlive `deinit`.**  `let v = parsed.value; parsed.deinit();
   v.names` compiles and reads freed arena memory.  Repro: `tests/backlog/review_cli_parsed_copy_out.charmi`.  Fix:
   a borrowing accessor (`parsed.get()` / `&parsed.value` only), which changes every `.value` user (std, tests,
