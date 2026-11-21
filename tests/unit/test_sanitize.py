@@ -309,11 +309,9 @@ extern "c" {
 
 pub fn main(env: Env) !void {
     var buf: [64]u8 = [0u8] ** 64
-    let all: []mut u8 = &mut buf
-    let block = all[16..32]
-    valgrind.malloclike(block, 8, true)
-    block[4] = 7
-    valgrind.freelike(block, 8)
+    valgrind.malloclike(buf[16..32], 8, true)
+    buf[20] = 7
+    valgrind.freelike(buf[16..32], 8)
     unsafe { printf("layers %zu\\n".ptr, valgrind.layers()) }
     env.finish()
     Ok({})
