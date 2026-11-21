@@ -1,0 +1,108 @@
+// std.rpc (D-3397, R2): a call made outside any scope is bounded by `ClientOptions.timeout` while
+// it waits for the reply, not only in the `deadline_ns` it sends: a server that never answers
+// in time fails the call with `DeadlineExceeded`.  The clock is manual and
+// the test advances it once the handler has started (an event, not a sleep).
+// expect-output:
+// silent server: DeadlineExceeded
+import std.env.Env
+import std.rpc
+import std.sync.Atomic
+import std.thread
+import std.time
+import std.time.Clock
+
+pub const Slow = rpc.Service(struct { @rpc.public pub hang: fn() u64 })
+
+// Answers only once the test releases it, whatever its scope says.
+const Hanger = struct {
+    entered: &Atomic(u64),
+    release: &Atomic(u64),
+
+    pub fn hang(self: &mut Hanger) u64 {
+        self.entered.store(1, .Release)
+        while self.release.load(.Acquire) == 0 { thread.yield_now() }
+        0
+    }
+}
+
+const STACK: usize = 1024 * 1024
+const SlowError = rpc.CallError(rpc.PeerRole, rpc.NoError)
+const SOCK: []u8 = "/tmp/charmi-rpc-client-timeout.sock"
+
+fn run(env: &Env, clock: &Clock) !void {
+    var entered = Atomic(u64).init(0)
+    defer entered.deinit()
+    var release = Atomic(u64).init(0)
+    defer release.deinit()
+    var hanger = Hanger { entered: &entered, release: &release }
+    let sopts = rpc.ServerOptions {
+        listen: "unix:/tmp/charmi-rpc-client-timeout.sock",
+        security: Some(rpc.insecure_plaintext()),
+        clock: Some(clock),
+        log_errors: false,
+    }
+    var lis = rpc.listen(env, sopts)?
+    defer lis.close()
+    var server = rpc.serve(env, Slow.bind(&mut hanger), sopts)?
+    var tasks = thread.Scope.init(env.allocator())
+    let srv_handle = tasks.spawn(STACK, fn |&mut server, &mut lis| () bool {
+        server.accept_one(&mut lis) is Ok(_)
+    })
+    let copts = rpc.ClientOptions(rpc.PeerRole) {
+        security: Some(rpc.insecure_plaintext()),
+        clock: Some(clock),
+        timeout: Some(time.Duration.from_millis(100)),
+    }
+    match rpc.dial(env, Slow, "unix:/tmp/charmi-rpc-client-timeout.sock", copts) {
+        Ok(c) => {
+            var client = c
+            // Once the handler runs, move the clock past the client's timeout.
+            let advance_handle = tasks.spawn(STACK, fn |&entered, clock| () bool {
+                while entered.load(.Acquire) == 0 { thread.yield_now() }
+                clock.advance(time.Duration.from_millis(200))
+                true
+            })
+            match advance_handle {
+                Ok(h) => {
+                    match client.hang() {
+                        Err(SlowError.DeadlineExceeded) => env.println(
+                            "silent server: DeadlineExceeded",
+                        ),
+                        _ => env.println("silent server: unexpected"),
+                    }
+                    let _ = h.join()
+                },
+                Err((_, f)) => {
+                    env.println("cannot spawn the clock thread")
+                    var g = f
+                    let _ = g()
+                },
+            }
+            release.store(1, .Release)
+            client.deinit()
+        },
+        Err(_) => {
+            env.println("dial failed")
+            release.store(1, .Release)
+        },
+    }
+    match srv_handle {
+        Ok(sh) => { let _ = sh.join() },
+        Err((_, f)) => {
+            var g = f
+            let _ = g()
+        },
+    }
+    tasks.close()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let _ = env.fs().remove_file(SOCK)
+    let r = run(&env, &clock)
+    let _ = env.fs().remove_file(SOCK)
+    r
+}

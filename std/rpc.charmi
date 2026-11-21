@@ -1856,10 +1856,22 @@ pub fn Server(comptime B: type) type {
             let ambient = scope.enter(call_scope.ctx())
             let ran = run_scoped(B, self.alloc, self.bound.impl, peer, call_scope.ctx(), call)
             ambient.deinit()
+            // Every path below ends the call once in the metrics and the observer, failures included.
             let (status, body) = match ran {
                 Ok(v) => v,
                 Err(e) => {
-                    if midx < M { self.in_flight[midx] -%= 1 }
+                    let st = error_call_status(&e)
+                    self.record_server_end(
+                        midx,
+                        mname,
+                        peer.name(),
+                        call.id,
+                        trace,
+                        st,
+                        req_len,
+                        0,
+                        self.elapsed(t0),
+                    )
                     return Err(e)
                 },
             }
@@ -1875,7 +1887,18 @@ pub fn Server(comptime B: type) type {
                     if put_fault(fc, 0, &mut late) is Err(pe) {
                         late.deinit()
                         body.deinit()
-                        if midx < M { self.in_flight[midx] -%= 1 }
+                        let st = error_call_status(&pe)
+                        self.record_server_end(
+                            midx,
+                            mname,
+                            peer.name(),
+                            call.id,
+                            trace,
+                            st,
+                            req_len,
+                            0,
+                            self.elapsed(t0),
+                        )
                         return Err(pe)
                     }
                     (
@@ -1891,32 +1914,51 @@ pub fn Server(comptime B: type) type {
             match encoded {
                 Ok(_) => {
                     let resp_len = out.len()
-                    let dur = match (self.clock, t0) {
-                        (Some(c), Some(s)) => c.now().saturating_since(s),
-                        _ => time.Duration.ZERO,
-                    }
+                    // A reply over `max_frame` is never sent: the call failed, whatever its result.
+                    let too_large = resp_len > self.max_frame
+                    let st = if too_large { CallStatus.TransportError } else { final_status }
+                    let sent_len = if too_large { 0 } else { resp_len }
                     self.record_server_end(
                         midx,
                         mname,
                         peer.name(),
                         call.id,
                         trace,
-                        final_status,
+                        st,
                         req_len,
-                        resp_len,
-                        dur,
+                        sent_len,
+                        self.elapsed(t0),
                     )
-                    if resp_len > self.max_frame {
+                    if too_large {
                         out.deinit()
                         return Err(Error.TooLarge)
                     }
                     Ok(out)
                 },
                 Err(e) => {
-                    if midx < M { self.in_flight[midx] -%= 1 }
                     out.deinit()
-                    Err(Error.Decode(e))
+                    let err = Error.Decode(e)
+                    let st = error_call_status(&err)
+                    self.record_server_end(
+                        midx,
+                        mname,
+                        peer.name(),
+                        call.id,
+                        trace,
+                        st,
+                        req_len,
+                        0,
+                        self.elapsed(t0),
+                    )
+                    Err(err)
                 },
+            }
+        }
+
+        fn elapsed(self: &Self, t0: ?time.Instant) time.Duration {
+            match (self.clock, t0) {
+                (Some(c), Some(s)) => c.now().saturating_since(s),
+                _ => time.Duration.ZERO,
             }
         }
 
@@ -2303,6 +2345,14 @@ fn run_scoped(
     }
 }
 
+// How a server call that failed before its reply was encoded is counted.
+fn error_call_status(e: &Error) CallStatus {
+    match e {
+        Error.Decode(_) => CallStatus.Malformed,
+        _ => CallStatus.TransportError,
+    }
+}
+
 fn fault_of(e: ScopeError) FaultCode {
     match e {
         ScopeError.DeadlineExceeded => FaultCode.DeadlineExceeded,
@@ -2521,6 +2571,18 @@ fn call_deadline(defaults: &CallDefaults, @noescape caller: ?&CallCtx) ScopeErro
     }
 }
 
+// A scope for a call made outside any scope: `timeout` on `clock`, when both are set.
+fn default_timeout_scope(defaults: &CallDefaults) ?Scope {
+    match (defaults.clock, defaults.timeout) {
+        (Some(c), Some(d)) => Some(Scope.timeout(c, d)),
+        _ => None,
+    }
+}
+
+fn deinit_opt_scope(s: ?Scope) void {
+    if s is Some(v) { v.deinit() }
+}
+
 fn call_trace(@noescape explicit: ?&CallCtx, @noescape ambient: ?&CallCtx) TraceContext {
     if explicit is Some(s) {
         let t = s.trace()
@@ -2641,9 +2703,21 @@ pub fn Client(comptime Svc: type) type {
                 Some(a) => Some(a),
                 None => None,
             }
+            // With neither scope, `ClientOptions.timeout` bounds the wait for the reply too.
+            let default_scope: ?Scope = match (explicit_ref, ambient_ref) {
+                (None, None) => default_timeout_scope(&self.defaults),
+                _ => None,
+            }
+            defer deinit_opt_scope(default_scope)
             let active_scope: ?&CallCtx = match explicit_ref {
                 Some(s) => Some(s),
-                None => ambient_ref,
+                None => match ambient_ref {
+                    Some(a) => Some(a),
+                    None => match &default_scope {
+                        Some(d) => Some(d.ctx()),
+                        None => None,
+                    },
+                },
             }
             let trace = call_trace(explicit_ref, ambient_ref)
             let clk: ?&time.Clock = match self.defaults.clock {
@@ -2892,6 +2966,19 @@ fn send_cancel_frame(alloc: mem.Allocator, conn: &mut Conn, id: u64) void {
     let _ = conn.write_frame(wf.as_slice())
 }
 
+// How long one wait for a reply may block before the scope is checked again: until the deadline,
+// at most `CANCEL_POLL_MS` so that a cancel from another thread is seen promptly.
+const CANCEL_POLL_MS: u64 = 20
+const NANOS_PER_MILLI: u64 = 1000000
+
+fn reply_poll_ms(@noescape s: &CallCtx) i32 {
+    let ms = match s.remaining_ns() {
+        Some(ns) => (ns / NANOS_PER_MILLI +% 1).min(CANCEL_POLL_MS),
+        None => CANCEL_POLL_MS,
+    }
+    ms.truncate(i32)
+}
+
 fn read_matching_reply(
     alloc: mem.Allocator,
     conn: &mut Conn,
@@ -2899,17 +2986,16 @@ fn read_matching_reply(
     @noescape caller: ?&CallCtx,
 ) SendError!wire.Out {
     loop {
-        if caller is Some(s) {
-            if s.check() is Err(se) {
-                send_cancel_frame(alloc, conn, id)
-                return Err(SendError.Scope(se))
-            }
-        }
+        // A reply already read wins over a scope that ended meanwhile: the call finished.
         let reply = match conn.try_read_buffered()? {
             Some(f) => f,
             None => {
-                if caller is Some(_) {
-                    if not poll_readable(conn.raw_fd(), 2) { continue }
+                if caller is Some(s) {
+                    if s.check() is Err(se) {
+                        send_cancel_frame(alloc, conn, id)
+                        return Err(SendError.Scope(se))
+                    }
+                    if not poll_readable(conn.raw_fd(), reply_poll_ms(s)) { continue }
                 }
                 conn.read_frame()? ?? return Err(SendError.Transport(Error.Closed))
             },
