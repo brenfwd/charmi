@@ -51,6 +51,9 @@ class Vendored(NamedTuple):
 
 
 VENDORED = (Vendored("crypto", "awslc-"), Vendored("sqlite3", "sqlite-"), Vendored("blake2", "blake2-"))
+# AddressSanitizer's static runtime (``tools/asan_rt_build.py``), which ``--sanitize=address`` links (charmc's
+# ``staticlink.ASAN_RT``).
+ASAN_RT = Vendored("clang_rt.asan", "asan-rt-")
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a

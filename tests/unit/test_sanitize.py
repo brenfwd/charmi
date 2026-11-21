@@ -1,8 +1,10 @@
 """`--sanitize=address` and `--valgrind`: heap checking for Charmi's static executables (decision sanitizers).
 
 * SanitizeFlagTests: `--sanitize=address` instruments the code (the `--emit-obj` object calls AddressSanitizer's
-  checks) and stops at the link with D014 (no static ASan runtime against LLVM-libc yet); another sanitizer is a
-  usage error.
+  checks); a target the static runtime is not built for is D014; another sanitizer is a usage error.
+* AddressSanitizerTests: a `--sanitize=address` executable links compiler-rt's ASan runtime built against LLVM-libc
+  (tools/asan_rt_build.py) and is still static (tools/check_static.py); a clean program runs clean, and a heap
+  overflow and a use-after-free stop it with ASan's report.
 * ValgrindTests: `--valgrind` refuses a target Valgrind does not run on and `--c-malloc=charmi` (D014); a
   `--valgrind` executable is still static (tools/check_static.py), wraps the C allocator (`__wrap_malloc`) and runs
   the same outside Valgrind (the client requests are no-ops); under memcheck, when `valgrind` is installed, a
@@ -12,6 +14,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -86,22 +89,85 @@ class SanitizeFlagTests(unittest.TestCase):
         self.d = self.tmp.name
         self.src = write(os.path.join(self.d, "p.charmi"), CLEAN)
 
-    def test_address_instruments_and_refuses_the_link(self):
+    def test_address_instruments_the_object(self):
         obj = os.path.join(self.d, "p.o")
         r = charmi0(["build", self.src, "--sanitize=address", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         nm = subprocess.run(["nm", obj], capture_output=True, text=True)
         self.assertIn("__asan_report_", nm.stdout)
-        r = charmi0(["build", self.src, "--sanitize=address", "-o", os.path.join(self.d, "p")])
+
+    def test_address_on_an_unsupported_target_is_d014(self):
+        exe = os.path.join(self.d, "p")
+        r = charmi0(["build", self.src, "--sanitize=address", "--target", "wasm32-wasi", "-o", exe])
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D014]: `--sanitize=address` cannot link yet", r.stderr)
-        self.assertIn("build with `--valgrind`", r.stderr)
-        self.assertFalse(os.path.exists(os.path.join(self.d, "p")))
+        self.assertIn("error[D014]: `--sanitize=address` cannot link for this target", r.stderr)
+        self.assertFalse(os.path.exists(exe))
 
     def test_other_sanitizers_are_usage_errors(self):
         r = charmi0(["build", self.src, "--sanitize=thread"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid `--sanitize` value `thread` (expected `address`", r.stderr)
+
+
+# ASan's report: its first line names the error, the faulting address and the registers (pinned up to the values).
+ASAN_REPORT = r"==\d+==ERROR: AddressSanitizer: {what} on address 0x[0-9a-f]+ at pc 0x[0-9a-f]+ bp 0x[0-9a-f]+ sp 0x[0-9a-f]+"
+
+
+def asan_runtime() -> str:
+    """The ASan runtime entry for the host's LLVM-libc ("" when either is missing)."""
+    import staticlink
+    libc = staticlink.find_libc("x86_64", None)[0]
+    return staticlink.find_vendored(staticlink.ASAN_RT, "x86_64", libc) if libc != "" else ""
+
+
+@linux_x86
+class AddressSanitizerTests(unittest.TestCase):
+    def setUp(self):
+        if asan_runtime() == "":
+            self.skipTest("no ASan runtime entry: build it with `./x deps build asan-rt` (tools/asan_rt_build.py)")
+        self.tmp = tempfile.TemporaryDirectory(prefix="charmi-asan-")
+        self.addCleanup(self.tmp.cleanup)
+        self.d = self.tmp.name
+
+    def build(self, text: str) -> str:
+        src = write(os.path.join(self.d, "a.charmi"), text)
+        exe = os.path.join(self.d, "a")
+        r = charmi0(["build", src, "--sanitize=address", "-o", exe])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return exe
+
+    def test_clean_program_is_static_and_runs_clean(self):
+        exe = self.build(CLEAN)
+        self.assertEqual(check_static.problems(exe), [])
+        nm = subprocess.run(["nm", exe], capture_output=True, text=True)
+        self.assertIn("__asan_init", nm.stdout)
+        out = run_with_timeout([exe], 60)
+        self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "sum 332833500\n", ""))
+
+    def test_aarch64_overflow_is_reported_under_qemu(self):
+        qemu = shutil.which("qemu-aarch64")
+        if qemu is None:
+            self.skipTest("qemu-aarch64 is not installed")
+        src = write(os.path.join(self.d, "a.charmi"), OVERFLOW)
+        exe = os.path.join(self.d, "a64")
+        r = charmi0(["build", src, "--sanitize=address", "--target", "aarch64-unknown-linux-llvm", "-o", exe])
+        if "error[D012]" in r.stderr:
+            self.skipTest("no aarch64 ASan runtime entry: `./x deps build asan-rt --arch aarch64`")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(check_static.problems(exe), [])
+        out = run_with_timeout([qemu, exe], 120)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertRegex(out.stderr, re.compile("^" + ASAN_REPORT.format(what="heap-buffer-overflow") + "$", re.M))
+
+    def test_overflow_and_use_after_free_are_reported(self):
+        for text, what in ((OVERFLOW, "heap-buffer-overflow"), (USE_AFTER_FREE, "heap-use-after-free")):
+            with self.subTest(what=what):
+                exe = self.build(text)
+                out = run_with_timeout([exe], 60)
+                self.assertEqual(out.returncode, 1, out.stderr)
+                self.assertEqual(out.stdout, "")
+                self.assertRegex(out.stderr, re.compile("^" + ASAN_REPORT.format(what=what) + "$", re.M))
+                self.assertIn("READ of size 1", out.stderr)
 
 
 class ValgrindTests(unittest.TestCase):

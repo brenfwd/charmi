@@ -1,0 +1,512 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: deps <deps@localhost>
+Date: Thu, 1 Jan 1970 00:00:00 +0000
+Subject: [PATCH] [compiler-rt][asan] Static runtime over LLVM-libc
+
+Builds ASan's runtime for a static executable over LLVM-libc (its full
+build: no dynamic loader, no glibc internals), when compiled with
+-DSANITIZER_LLVM_LIBC=1:
+
+- Interception: no dlsym(RTLD_NEXT).  The interceptor of `func` is
+  `__wrap_func` and the real function `__real_func`, which the link's
+  `--wrap=func` binds to the C library's `func`.
+- Only the string, memory, allocation and thread interceptors: the POSIX
+  and Linux ones describe glibc's types (SI_POSIX and SI_LINUX are off),
+  and so do the syscall hooks.  sanitizer_platform_limits_posix.cpp is not
+  built; sanitizer_platform_limits_llvm_libc.cpp has the two constants the
+  runtime still needs.
+- internal_stat/lstat/fstat fill LLVM-libc's own struct stat from statx.
+- No static TLS range (ASan does not poison thread-locals), no LSan, no
+  UBSan plugin; the slow unwinder is used only when libunwind is linked.
+- pthread_t is a struct; no syslog, <sys/times.h> or `signal`; on AArch64
+  no <sys/ptrace.h> and no <ucontext.h> (the kernel's struct ucontext).
+---
+ compiler-rt/lib/asan/asan_interceptors.cpp                                | 15 ++++++++++++--
+ compiler-rt/lib/asan/asan_linux.cpp                                       |  4 ++++
+ compiler-rt/lib/interception/interception.h                               | 11 ++++++++++
+ compiler-rt/lib/interception/interception_linux.h                         | 17 +++++++++++++++
+ compiler-rt/lib/lsan/lsan_common.h                                        |  2 ++
+ compiler-rt/lib/sanitizer_common/sanitizer_linux.cpp                      | 39 ++++++++++++++++++++++++++++-------
+ compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp              | 11 +++++++++-
+ compiler-rt/lib/sanitizer_common/sanitizer_llvm_libc_ucontext.h           | 28 +++++++++++++++++++++++++
+ compiler-rt/lib/sanitizer_common/sanitizer_platform.h                     |  6 ++++++
+ compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h        | 24 +++++++++++++++++++++
+ compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_linux.cpp      |  2 ++
+ compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_llvm_libc.cpp  | 26 +++++++++++++++++++++++
+ compiler-rt/lib/sanitizer_common/sanitizer_posix_libcdep.cpp              |  4 ++++
+ compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp |  1 +
+ compiler-rt/lib/sanitizer_common/sanitizer_unwind_linux_libcdep.cpp       | 10 +++++++++
+ compiler-rt/lib/ubsan/ubsan_platform.h                                    |  5 ++++-
+ 16 files changed, 193 insertions(+), 12 deletions(-)
+
+diff --git a/compiler-rt/lib/asan/asan_interceptors.cpp b/compiler-rt/lib/asan/asan_interceptors.cpp
+index 2b43f285..73b704d7 100644
+--- a/compiler-rt/lib/asan/asan_interceptors.cpp
++++ b/compiler-rt/lib/asan/asan_interceptors.cpp
+@@ -287,7 +287,9 @@ static int munmap_interceptor(Munmap real_munmap, void* addr, SIZE_T length) {
+       (void)(p);                                \
+       (void)(s);                                \
+     } while (false)
+-#  include "sanitizer_common/sanitizer_common_syscalls.inc"
++#  if !SANITIZER_LLVM_LIBC  // the syscall hooks describe glibc's types
++#    include "sanitizer_common/sanitizer_common_syscalls.inc"
++#  endif
+ #  include "sanitizer_common/sanitizer_syscalls_netbsd.inc"
+ 
+ #  if ASAN_INTERCEPT_PTHREAD_CREATE
+@@ -310,6 +312,15 @@ static thread_return_t THREAD_CALLING_CONV asan_thread_start(void* arg) {
+   return retval;
+ }
+ 
++#    if SANITIZER_LLVM_LIBC
++// No pthread_attr_* interceptors (SI_POSIX is off): the C library's own.
++extern "C" int asan_pthread_attr_getdetachstate(void *attr, int *state)
++    __asm__("pthread_attr_getdetachstate");
++#      define ASAN_PTHREAD_ATTR_GETDETACHSTATE asan_pthread_attr_getdetachstate
++#    else
++#      define ASAN_PTHREAD_ATTR_GETDETACHSTATE REAL(pthread_attr_getdetachstate)
++#    endif
++
+ INTERCEPTOR(int, pthread_create, void* thread, void* attr,
+             void* (*start_routine)(void*), void* arg) {
+   EnsureMainThreadIDIsCorrect();
+@@ -319,7 +330,7 @@ INTERCEPTOR(int, pthread_create, void* thread, void* attr,
+   GET_STACK_TRACE_THREAD;
+   bool detached = [attr]() {
+     int d = 0;
+-    return attr && !REAL(pthread_attr_getdetachstate)(attr, &d) &&
++    return attr && !ASAN_PTHREAD_ATTR_GETDETACHSTATE(attr, &d) &&
+            IsStateDetached(d);
+   }();
+ 
+diff --git a/compiler-rt/lib/asan/asan_linux.cpp b/compiler-rt/lib/asan/asan_linux.cpp
+index 5eedebf0..cb545de6 100644
+--- a/compiler-rt/lib/asan/asan_linux.cpp
++++ b/compiler-rt/lib/asan/asan_linux.cpp
+@@ -62,6 +62,10 @@
+ #    include <ucontext.h>
+ #  elif SANITIZER_HAIKU
+ extern "C" void *_DYNAMIC;
++#  elif SANITIZER_LLVM_LIBC
++#    include <link.h>
++
++#    include "sanitizer_common/sanitizer_llvm_libc_ucontext.h"
+ #  else
+ #    include <link.h>
+ #    include <sys/ucontext.h>
+diff --git a/compiler-rt/lib/interception/interception.h b/compiler-rt/lib/interception/interception.h
+index 71c59ed3..94891484 100644
+--- a/compiler-rt/lib/interception/interception.h
++++ b/compiler-rt/lib/interception/interception.h
+@@ -178,6 +178,17 @@ const interpose_substitution substitution_##func_name[]             \
+ #  define DECLARE_WRAPPER(ret_type, func, ...) \
+     extern "C" ret_type func(__VA_ARGS__)      \
+         __attribute__((alias("__interceptor_" #func), visibility("default")));
++#elif SANITIZER_LLVM_LIBC
++// A static executable over LLVM-libc has no dynamic loader to find the real
++// functions with: the link wraps every intercepted function
++// (-Wl,--wrap=func), so calls of `func` reach `__wrap_func` (the interceptor)
++// and `__real_func` is the C library's own (INTERCEPT_FUNCTION).
++# define INTERCEPTOR_ATTRIBUTE __attribute__((visibility("default")))
++# define WRAP(x) __interceptor_ ## x
++# define TRAMPOLINE(x) WRAP(x)
++# define DECLARE_WRAPPER(ret_type, func, ...)                                  \
++    extern "C" ret_type __wrap_##func(__VA_ARGS__)                            \
++      INTERCEPTOR_ATTRIBUTE ALIAS(WRAP(func));
+ #elif !SANITIZER_FUCHSIA  // LINUX, FREEBSD, NETBSD, SOLARIS
+ # define INTERCEPTOR_ATTRIBUTE __attribute__((visibility("default")))
+ # if ASM_INTERCEPTOR_TRAMPOLINE_SUPPORT
+diff --git a/compiler-rt/lib/interception/interception_linux.h b/compiler-rt/lib/interception/interception_linux.h
+index 0958ffe3..a5a512a6 100644
+--- a/compiler-rt/lib/interception/interception_linux.h
++++ b/compiler-rt/lib/interception/interception_linux.h
+@@ -22,6 +22,11 @@
+ #define INTERCEPTION_LINUX_H
+ 
+ namespace __interception {
++// Sets `*ptr_to_real` to `real`; false when it is null.
++inline bool InterceptFunctionStatic(uptr *ptr_to_real, uptr real) {
++  *ptr_to_real = real;
++  return real != 0;
++}
+ bool InterceptFunction(const char *name, uptr *ptr_to_real, uptr func,
+                        uptr trampoline);
+ bool InterceptFunction(const char *name, const char *ver, uptr *ptr_to_real,
+@@ -31,11 +36,23 @@ bool InterceptFunction(const char *name, const char *ver, uptr *ptr_to_real,
+ // Cast func to type of REAL(func) before casting to uptr in case it is an
+ // overloaded function, which is the case for some glibc functions when
+ // _FORTIFY_SOURCE is used. This disambiguates which overload to use.
++#if SANITIZER_LLVM_LIBC
++// The real function is `__real_func`, which the link's `--wrap=func` binds to
++// the C library's `func` (null when the C library has none).
++#define INTERCEPT_FUNCTION_LINUX_OR_FREEBSD(func)                           \
++  ::__interception::InterceptFunctionStatic(                                \
++      (::__interception::uptr *)&REAL(func), ({                             \
++        extern char __sanitizer_real_##func[] __asm__("__real_" #func)      \
++            __attribute__((weak));                                          \
++        (::__interception::uptr)__sanitizer_real_##func;                    \
++      }))
++#else
+ #define INTERCEPT_FUNCTION_LINUX_OR_FREEBSD(func)            \
+   ::__interception::InterceptFunction(                       \
+       #func, (::__interception::uptr *)&REAL(func),          \
+       (::__interception::uptr)(decltype(REAL(func)))&(func), \
+       (::__interception::uptr) &TRAMPOLINE(func))
++#endif
+ 
+ // dlvsym is a GNU extension supported by some other platforms.
+ #if SANITIZER_GLIBC || SANITIZER_FREEBSD || SANITIZER_NETBSD
+diff --git a/compiler-rt/lib/lsan/lsan_common.h b/compiler-rt/lib/lsan/lsan_common.h
+index b399a242..dfd66610 100644
+--- a/compiler-rt/lib/lsan/lsan_common.h
++++ b/compiler-rt/lib/lsan/lsan_common.h
+@@ -36,6 +36,8 @@
+ // is missing. This caused a link error.
+ #if SANITIZER_ANDROID && (__ANDROID_API__ < 28 || defined(__arm__))
+ #  define CAN_SANITIZE_LEAKS 0
++#elif SANITIZER_LLVM_LIBC  // no TLS bounds or stop-the-world over LLVM-libc yet
++#  define CAN_SANITIZE_LEAKS 0
+ #elif (SANITIZER_LINUX || SANITIZER_APPLE) && (SANITIZER_WORDSIZE == 64) && \
+     (defined(__x86_64__) || defined(__mips64) || defined(__aarch64__) ||  \
+      defined(__powerpc64__) || defined(__s390x__))
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_linux.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_linux.cpp
+index 6f4947cf..798468cf 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_linux.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_linux.cpp
+@@ -64,12 +64,16 @@
+ #  include <sched.h>
+ #  include <signal.h>
+ #  include <sys/mman.h>
+-#  if !SANITIZER_SOLARIS && !SANITIZER_HAIKU
++#  if !SANITIZER_SOLARIS && !SANITIZER_HAIKU && !SANITIZER_LLVM_LIBC
+ #    include <sys/ptrace.h>
+ #  endif
+ #  include <sys/resource.h>
+ #  include <sys/stat.h>
+-#  if !SANITIZER_HAIKU
++#  if SANITIZER_LLVM_LIBC
++#    include <sys/syscall.h>
++
++#    include "sanitizer_llvm_libc_ucontext.h"
++#  elif !SANITIZER_HAIKU
+ #    include <sys/syscall.h>
+ #    include <ucontext.h>
+ #  endif
+@@ -99,10 +103,24 @@ extern "C" SANITIZER_WEAK_ATTRIBUTE const char *strerrorname_np(int);
+ // Hexagon uses statx() instead of stat64().  glibc provides struct statx
+ // through <sys/stat.h>, but musl does not — pull it from <linux/stat.h>.
+ // On this musl/hexagon combination the two headers coexist without conflict.
+-#  if SANITIZER_LINUX && defined(__hexagon__)
++#  if SANITIZER_LINUX && (defined(__hexagon__) || SANITIZER_LLVM_LIBC)
+ #    include <linux/stat.h>
+ #  endif
+ 
++// LLVM-libc's struct stat is not the kernel's: fill it from statx.
++#  if SANITIZER_LLVM_LIBC
++#    include <sys/sysmacros.h>
++#    ifndef AT_NO_AUTOMOUNT
++#      define AT_NO_AUTOMOUNT 0x800
++#    endif
++#  endif
++#  if SANITIZER_LINUX && (defined(__loongarch__) || defined(__hexagon__) || \
++                          defined(__alpha__) || SANITIZER_LLVM_LIBC)
++#    define SANITIZER_STAT_VIA_STATX 1
++#  else
++#    define SANITIZER_STAT_VIA_STATX 0
++#  endif
++
+ #  if SANITIZER_LINUX && defined(__powerpc64__)
+ #    include <asm/ptrace.h>
+ #  endif
+@@ -377,8 +395,7 @@ static void stat64_to_stat(struct stat64 *in, struct stat *out) {
+ }
+ #    endif
+ 
+-#    if SANITIZER_LINUX && \
+-        (defined(__loongarch__) || defined(__hexagon__) || defined(__alpha__))
++#    if SANITIZER_STAT_VIA_STATX
+ static void statx_to_stat(struct statx *in, struct stat *out) {
+   internal_memset(out, 0, sizeof(*out));
+   out->st_dev = makedev(in->stx_dev_major, in->stx_dev_minor);
+@@ -458,7 +475,7 @@ uptr internal_stat(const char *path, void *buf) {
+ #    if SANITIZER_FREEBSD
+   return internal_syscall(SYSCALL(fstatat), AT_FDCWD, (uptr)path, (uptr)buf, 0);
+ #    elif SANITIZER_LINUX
+-#      if defined(__loongarch__) || defined(__hexagon__) || defined(__alpha__)
++#      if SANITIZER_STAT_VIA_STATX
+   struct statx bufx;
+   int res = internal_syscall(SYSCALL(statx), AT_FDCWD, (uptr)path,
+                              AT_NO_AUTOMOUNT, STATX_BASIC_STATS, (uptr)&bufx);
+@@ -496,7 +513,7 @@ uptr internal_lstat(const char *path, void *buf) {
+   return internal_syscall(SYSCALL(fstatat), AT_FDCWD, (uptr)path, (uptr)buf,
+                           AT_SYMLINK_NOFOLLOW);
+ #    elif SANITIZER_LINUX
+-#      if defined(__loongarch__) || defined(__hexagon__) || defined(__alpha__)
++#      if SANITIZER_STAT_VIA_STATX
+   struct statx bufx;
+   int res = internal_syscall(SYSCALL(statx), AT_FDCWD, (uptr)path,
+                              AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT,
+@@ -531,7 +548,13 @@ uptr internal_lstat(const char *path, void *buf) {
+ }
+ 
+ uptr internal_fstat(fd_t fd, void *buf) {
+-#    if SANITIZER_FREEBSD || SANITIZER_LINUX_USES_64BIT_SYSCALLS
++#    if SANITIZER_LLVM_LIBC
++  struct statx bufx;
++  int res = internal_syscall(SYSCALL(statx), fd, "", AT_EMPTY_PATH,
++                             STATX_BASIC_STATS, (uptr)&bufx);
++  statx_to_stat(&bufx, (struct stat *)buf);
++  return res;
++#    elif SANITIZER_FREEBSD || SANITIZER_LINUX_USES_64BIT_SYSCALLS
+ #      if SANITIZER_MIPS64
+   // For mips64, fstat syscall fills buffer in the format of kernel_stat
+   kstat_t kbuf;
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp
+index 2c78522a..97211c9d 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_linux_libcdep.cpp
+@@ -404,7 +404,7 @@ uptr ThreadDescriptorSize() { return 0; }
+ #  endif  // (SANITIZER_FREEBSD || SANITIZER_GLIBC) && !SANITIZER_GO
+ 
+ #  if (SANITIZER_FREEBSD || SANITIZER_LINUX || SANITIZER_SOLARIS) && \
+-      !SANITIZER_ANDROID && !SANITIZER_GO
++      !SANITIZER_ANDROID && !SANITIZER_GO && !SANITIZER_LLVM_LIBC
+ namespace {
+ struct TlsBlock {
+   uptr begin, end, align;
+@@ -596,6 +596,11 @@ static void GetTls(uptr *addr, uptr *size) {
+   const uptr pre_tcb_size = TlsPreTcbSize();
+   *addr = tp - pre_tcb_size;
+   *size = g_tls_size + pre_tcb_size;
++#    elif SANITIZER_LLVM_LIBC
++  // A static executable's TLS is never poisoned (ASan does not instrument
++  // thread-locals) and there is no LSan to scan it: no range.
++  *addr = 0;
++  *size = 0;
+ #    elif SANITIZER_FREEBSD || SANITIZER_LINUX || SANITIZER_SOLARIS
+   uptr align;
+   GetStaticTlsBoundary(addr, size, &align);
+@@ -909,7 +914,11 @@ void AndroidLogInit() {}
+ 
+ static bool ShouldLogAfterPrintf() { return true; }
+ 
++#      if SANITIZER_LLVM_LIBC  // a static program has no syslog daemon contract
++void WriteOneLineToSyslog(const char *s) {}
++#      else
+ void WriteOneLineToSyslog(const char *s) { syslog(LOG_INFO, "%s", s); }
++#      endif
+ 
+ void SetAbortMessage(const char *str) {}
+ #    endif  // SANITIZER_ANDROID
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_llvm_libc_ucontext.h b/compiler-rt/lib/sanitizer_common/sanitizer_llvm_libc_ucontext.h
+new file mode 100644
+index 00000000..56d66d0a
+--- /dev/null
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_llvm_libc_ucontext.h
+@@ -0,0 +1,28 @@
++//===-- sanitizer_llvm_libc_ucontext.h --------------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// ucontext_t over LLVM-libc, which has <ucontext.h> on x86_64 only: on AArch64
++// it is the kernel's struct ucontext, what a signal frame holds (glibc's
++// ucontext_t has the same layout and field names).
++//
++//===----------------------------------------------------------------------===//
++#ifndef SANITIZER_LLVM_LIBC_UCONTEXT_H
++#define SANITIZER_LLVM_LIBC_UCONTEXT_H
++
++#if defined(__aarch64__)
++#  include <signal.h>  // stack_t and sigset_t, which <asm/ucontext.h> uses
++// clang-format off
++#  include <asm/sigcontext.h>
++#  include <asm/ucontext.h>
++// clang-format on
++typedef struct ucontext ucontext_t;
++#else
++#  include <ucontext.h>
++#endif
++
++#endif  // SANITIZER_LLVM_LIBC_UCONTEXT_H
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_platform.h b/compiler-rt/lib/sanitizer_common/sanitizer_platform.h
+index f7db013a..9ec0cd23 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_platform.h
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_platform.h
+@@ -45,6 +45,12 @@
+ #  define SANITIZER_GLIBC 0
+ #endif
+ 
++// LLVM-libc (a static, full build: no dynamic loader, no glibc internals).
++// The runtime's build defines it; it is otherwise treated like musl.
++#ifndef SANITIZER_LLVM_LIBC
++#  define SANITIZER_LLVM_LIBC 0
++#endif
++
+ #if defined(__FreeBSD__)
+ #  define SANITIZER_FREEBSD 1
+ #else
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h b/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
+index d2d64c45..73c5b751 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
+@@ -165,6 +165,23 @@ SANITIZER_WEAK_IMPORT void *aligned_alloc(__sanitizer::usize __alignment,
+ #define SI_LINUX_NOT_FREEBSD 0
+ #endif
+ 
++// A static executable over LLVM-libc intercepts only the C-library functions
++// every platform has (the string, memory and allocation functions, threads):
++// the POSIX and Linux interceptors describe glibc's types and functions, and
++// each interceptor is a link-time wrap (interception.h).
++#if SANITIZER_LLVM_LIBC
++#undef SI_POSIX
++#define SI_POSIX 0
++#undef SI_LINUX
++#define SI_LINUX 0
++#undef SI_LINUX_NOT_ANDROID
++#define SI_LINUX_NOT_ANDROID 0
++#undef SI_POSIX_NOT_MAC
++#define SI_POSIX_NOT_MAC 0
++#undef SI_LINUX_NOT_FREEBSD
++#define SI_LINUX_NOT_FREEBSD 0
++#endif
++
+ #define SANITIZER_INTERCEPT_STRLEN SI_NOT_FUCHSIA
+ #define SANITIZER_INTERCEPT_STRNLEN (SI_NOT_MAC && SI_NOT_FUCHSIA)
+ #define SANITIZER_INTERCEPT_STRCMP SI_NOT_FUCHSIA
+@@ -714,4 +731,11 @@ SANITIZER_WEAK_IMPORT void *aligned_alloc(__sanitizer::usize __alignment,
+ #include <sanitizer_intercept_overriders.h>
+ #endif
+ 
++// LLVM-libc's <signal.h> has no `signal`; the runtime installs its own
++// handlers with internal_sigaction, so neither is intercepted.
++#if SANITIZER_LLVM_LIBC
++#  undef SANITIZER_INTERCEPT_SIGNAL_AND_SIGACTION
++#  define SANITIZER_INTERCEPT_SIGNAL_AND_SIGACTION 0
++#endif
++
+ #endif  // #ifndef SANITIZER_PLATFORM_INTERCEPTORS_H
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_linux.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_linux.cpp
+index a0cafd0b..cb5c710f 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_linux.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_linux.cpp
+@@ -64,7 +64,9 @@ using namespace __sanitizer;
+ COMPILER_CHECK(struct___old_kernel_stat_sz == sizeof(struct __old_kernel_stat));
+ #endif
+ 
++#if !SANITIZER_LLVM_LIBC  // its struct stat is its own; internal_stat uses statx
+ COMPILER_CHECK(struct_kernel_stat_sz == sizeof(struct stat));
++#endif
+ 
+ #if defined(__i386__)
+ COMPILER_CHECK(struct_kernel_stat64_sz == sizeof(struct stat64));
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_llvm_libc.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_llvm_libc.cpp
+new file mode 100644
+index 00000000..1537841e
+--- /dev/null
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_llvm_libc.cpp
+@@ -0,0 +1,26 @@
++//===-- sanitizer_platform_limits_llvm_libc.cpp ---------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// The constants of sanitizer_platform_limits_posix.cpp the runtime needs over
++// LLVM-libc, which builds without that file: the POSIX interceptors it sizes
++// are off (sanitizer_platform_interceptors.h).
++//
++//===----------------------------------------------------------------------===//
++
++#include "sanitizer_platform.h"
++
++#if SANITIZER_LLVM_LIBC
++#  include <signal.h>
++
++#  include "sanitizer_platform_limits_posix.h"
++
++namespace __sanitizer {
++extern const int si_SEGV_MAPERR = SEGV_MAPERR;
++extern const int si_SEGV_ACCERR = SEGV_ACCERR;
++}  // namespace __sanitizer
++#endif  // SANITIZER_LLVM_LIBC
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_posix_libcdep.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_posix_libcdep.cpp
+index 056eb677..348651b2 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_posix_libcdep.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_posix_libcdep.cpp
+@@ -54,7 +54,11 @@ u32 GetUid() {
+ }
+ 
+ uptr GetThreadSelf() {
++#if SANITIZER_LLVM_LIBC  // pthread_t is a struct holding the thread's attributes
++  return (uptr)pthread_self().__attrib;
++#else
+   return (uptr)pthread_self();
++#endif
+ }
+ 
+ void ReleaseMemoryPagesToOS(uptr beg, uptr end) {
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp
+index 96bba38b..04f7d4ab 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_stoptheworld_linux_libcdep.cpp
+@@ -25,6 +25,7 @@
+ #include "sanitizer_atomic.h"
+ 
+ #include <errno.h>
++#include <signal.h>
+ #include <sched.h> // for CLONE_* definitions
+ #include <stddef.h>
+ #include <sys/prctl.h> // for PR_* definitions
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_unwind_linux_libcdep.cpp b/compiler-rt/lib/sanitizer_common/sanitizer_unwind_linux_libcdep.cpp
+index 4f1538ee..d46bc848 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_unwind_linux_libcdep.cpp
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_unwind_linux_libcdep.cpp
+@@ -24,6 +24,12 @@
+ #define _GNU_SOURCE  // to declare _Unwind_Backtrace() from <unwind.h>
+ #endif
+ #include <unwind.h>
++#if SANITIZER_LLVM_LIBC
++// A static program links libunwind only when it has C++: without it the
++// stack traces come from the frame pointers (UnwindFast).
++#  pragma weak _Unwind_Backtrace
++#  pragma weak _Unwind_GetIP
++#endif
+ 
+ namespace __sanitizer {
+ 
+@@ -94,6 +100,10 @@ _Unwind_Reason_Code Unwind_Trace(struct _Unwind_Context *ctx, void *param) {
+ void BufferedStackTrace::UnwindSlow(uptr pc, u32 max_depth) {
+   CHECK_GE(max_depth, 2);
+   size = 0;
++#if SANITIZER_LLVM_LIBC
++  if (!&_Unwind_Backtrace)
++    return;
++#endif
+   UnwindTraceArg arg = {this, Min(max_depth + 1, kStackTraceMax)};
+   _Unwind_Backtrace(Unwind_Trace, &arg);
+   // We need to pop a few frames so that pc is on top.
+diff --git a/compiler-rt/lib/ubsan/ubsan_platform.h b/compiler-rt/lib/ubsan/ubsan_platform.h
+index c7eb1a96..79560047 100644
+--- a/compiler-rt/lib/ubsan/ubsan_platform.h
++++ b/compiler-rt/lib/ubsan/ubsan_platform.h
+@@ -13,7 +13,10 @@
+ #define UBSAN_PLATFORM_H
+ 
+ // Other platforms should be easy to add, and probably work as-is.
+-#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__) ||        \
++// A static runtime over LLVM-libc is ASan's alone (no UBSan plugin).
++#if defined(SANITIZER_LLVM_LIBC) && SANITIZER_LLVM_LIBC
++#define CAN_SANITIZE_UB 0
++#elif defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__) ||        \
+     defined(__NetBSD__) || defined(__DragonFly__) ||                           \
+     (defined(__sun__) && defined(__svr4__)) || defined(_WIN32) ||              \
+     defined(__Fuchsia__) || defined(__HAIKU__)
+-- 
+2.43.0
+
