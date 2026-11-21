@@ -15,14 +15,14 @@ The client is one `rpc.Client(Notes)` and one generated method per call:
 ```
 var notes = rpc.dial(env, proto.Notes, "127.0.0.1:7878")?
 let id = notes.add("buy milk", "home")?
-while notes.list("home", after)? is Some(n) { after = n.id }     // `list` returns the next note after `after`
+for n in notes.list("home")?.iter() { show(n) }    // a list result: `rpc.Seq(Note)`, a view of the reply
 notes.done(id)?
 ```
 
 | Piece | What it shows |
 |---|---|
 | `api/src/proto.charmi` | the service and its roles, `@rpc.requires(.Reader)` / `.Writer` on every method |
-| `notesd/src/store.charmi` | handlers over `std.db.sqlite`; their `charmc test` runs the service in-process (`rpc.local`) |
+| `notesd/src/store.charmi` | handlers over `std.db.sqlite`; `list` pushes each row into an `rpc.SeqBuilder` as it is read; their `charmc test` runs the service in-process (`rpc.local`) |
 | `notesd/src/main.charmi` | `std.cli` options layered flag > env (`NOTESD_LISTEN`, `NOTESD_DB`) > `--config FILE` > default; `rpc.listen` + `rpc.serve` + `server.run`, one line each |
 | `notes/src/main.charmi` | `std.cli` subcommands (`add TEXT... --tag T`, `ls [--tag]`, `show ID`, `done ID`, `rm ID`) and one error message per failure |
 
