@@ -300,6 +300,21 @@ class AddressSanitizerTests(unittest.TestCase):
         self.assertRegex(out.stderr, re.compile(r"^    #0 0x[0-9a-f]+ in write\b", re.M))
 
 
+# Leaks one block of the process Gpa (`--leak-check`) and leaves through `process.exit`, which skips std's own check.
+GPA_LEAK = """import std.mem
+import std.mem.Box
+import std.process
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let b = Box(u64).new(env.allocator(), 42)?
+    // SAFETY: the leak is the point of the test
+    unsafe { mem.leak(Box(u64), b) }
+    env.finish()
+    process.exit(0)
+}
+"""
+
 # Hands memcheck a block of its own (std.valgrind), writes inside it, frees it, and prints the Valgrind layers.
 REQUESTS = """import std.valgrind
 
@@ -387,6 +402,20 @@ class ValgrindTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         out = run_with_timeout([vg, "-q", "--error-exitcode=99", exe], 300)
         self.assertEqual((out.returncode, out.stdout), (0, "layers 1\n"), out.stderr)
+
+    @linux_x86
+    def test_memcheck_sees_the_gpa_s_blocks(self):
+        vg = shutil.which("valgrind")
+        if vg is None:
+            self.skipTest("valgrind is not installed")
+        exe, r = self.build(CLEAN, ["--leak-check"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        clean = run_with_timeout([vg, "-q", "--error-exitcode=99", "--leak-check=full", exe], 300)
+        self.assertEqual((clean.returncode, clean.stdout), (0, "sum 332833500\n"), clean.stderr)
+        exe, r = self.build(GPA_LEAK, ["--leak-check"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        leak = run_with_timeout([vg, "--leak-check=full", exe], 300)
+        self.assertIn("definitely lost: 8 bytes in 1 blocks", leak.stderr)
 
     @linux_x86
     def test_memcheck_reports_use_after_free_and_overflow(self):

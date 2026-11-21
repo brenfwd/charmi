@@ -16,6 +16,7 @@
 import std.mem
 import std.sys
 import std.testing
+import std.valgrind
 
 const AllocError = mem.AllocError
 const Allocator = mem.Allocator
@@ -441,6 +442,33 @@ pub const FixedBuffer = @satisfies(mem.RawAllocator) @sync(false) struct {  // s
 }
 
 // -- Gpa (decisions D-228) -------------------------------------------------------
+
+// Built with `--valgrind` (decision valgrind-requests), memcheck sees each
+// Gpa block as a heap block (`MALLOCLIKE` / `FREELIKE` / `RESIZEINPLACE`)
+// whose tag is a no-access redzone: an overflow into the next block's tag, a
+// use after free and a leak are reported as for `malloc`.  The Gpa opens a
+// tag (`vg_open_tag`) before it reads it and closes it again while the block
+// lives.  Without `--valgrind` every request is the constant 0.
+
+// The block whose tag is `t` is live with `size` bytes; its tag is closed.
+fn vg_live(t: usize, size: usize) void {
+    valgrind.malloclike(vg_bytes(t +% TAG, size), TAG, false)
+    vg_close_tag(t)
+}
+
+// The block whose tag was `t` is freed (the tag stays open: the slot's free
+// link may be there).
+fn vg_dead(t: usize) void { valgrind.freelike(vg_bytes(t +% TAG, 0), 0) }
+
+fn vg_open_tag(t: usize) void { valgrind.make_defined(vg_bytes(t, TAG)) }
+
+fn vg_close_tag(t: usize) void { valgrind.make_noaccess(vg_bytes(t, TAG)) }
+
+// The `n` bytes at address `a`, named only for a Valgrind request (which never reads or writes them).
+fn vg_bytes(a: usize, n: usize) []u8 {
+    // SAFETY: the slice lives only for the request, which reads its address and length, never its bytes
+    unsafe { mem.from_raw_parts(u8, ptr_at(a), n) }
+}
 
 /// What a `Gpa` has handed out (`Gpa.stats`).
 pub const GpaStats = struct {
@@ -1110,6 +1138,7 @@ pub(package) unsafe fn gpa_alloc(
         let covered = spend(k, size)
         unlock_class(k)
         if not covered { settle(st, k) }
+        vg_live(t, size)
         Ok(ptr_at(t +% TAG))
     }
 }
@@ -1122,7 +1151,9 @@ unsafe fn tag_of(p: *mut u8) usize {
     let a = addr_of(p)
     // SAFETY: the caller's guarantee (see above).
     unsafe {
-        if a < TAG or a % TAG != 0 or not tag_live(load(a -% TAG)) { return 0 }
+        if a < TAG or a % TAG != 0 { return 0 }
+        vg_open_tag(a -% TAG)
+        if not tag_live(load(a -% TAG)) { return 0 }
     }
     a -% TAG
 }
@@ -1146,7 +1177,9 @@ pub(package) unsafe fn gpa_block(p: *mut u8) ?(usize, usize) {
     unsafe {
         let t = tag_of(p)
         if t == 0 { return None }
-        Some((load(t +% T_SIZE), tag_align(load(t))))
+        let block = (load(t +% T_SIZE), tag_align(load(t)))
+        vg_close_tag(t)
+        Some(block)
     }
 }
 
@@ -1190,6 +1223,7 @@ pub(package) unsafe fn gpa_free(st: *mut GpaState, backing: Allocator, p: *mut u
         }
         give(k, size)
         unlock_class(k)
+        vg_dead(t)
     }
 }
 
@@ -1262,6 +1296,21 @@ pub(package) unsafe fn gpa_resize(
     p: *mut u8,
     new_size: usize,
 ) bool {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        // Without `--valgrind` `running()` is the constant false and this is `resize_block` alone.
+        if not valgrind.running() { return resize_block(st, backing, p, new_size) }
+        let (old, _) = gpa_block(p) ?? return resize_block(st, backing, p, new_size)
+        let resized = resize_block(st, backing, p, new_size)
+        if resized { valgrind.resize_in_place(vg_bytes(addr_of(p), old), new_size, TAG) }
+        vg_close_tag(addr_of(p) -% TAG)
+        resized
+    }
+}
+
+// `gpa_resize` without the Valgrind requests.
+// SAFETY: as `live_tag`.
+unsafe fn resize_block(st: *mut GpaState, backing: Allocator, p: *mut u8, new_size: usize) bool {
     if new_size == 0 or new_size > ISIZE_MAX { return false }
     // SAFETY: the caller's guarantee (see above).
     unsafe {
@@ -1430,6 +1479,7 @@ pub const Gpa = @satisfies(mem.RawAllocator) linear struct {
                 var h = load(k +% H_LIVE_LIST)
                 while h != 0 {
                     let next = load(h +% LIVE_LINK)
+                    vg_open_tag(h +% (HDR -% TAG))
                     let room = large_room(tag_align(load(h +% (HDR -% TAG))))
                     backing.free_bytes(ptr_at(load(h +% L_BASE)), load(h +% L_TOTAL), room)
                     h = next
