@@ -98,6 +98,9 @@ pub const Size = struct {
 '''
 
 
+_compiler.pin_tool_caches()  # the fake HOME below must still find the caller's LLVM-libc, as ci.sh does
+
+
 class DocTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="charmi-doc-")
