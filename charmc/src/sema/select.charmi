@@ -35,6 +35,7 @@
 // and the others are taken out before `turn` returns, so no arm body runs while a waiter is listed.
 
 import ast
+import ast.Ast
 import ast.Kind
 import ast.NodeId
 import ast.Range
@@ -105,7 +106,7 @@ pub fn check_select(
     for id in ck.ast.list(s.arms) {
         let n = ck.ast.get(id) ?? return Err(Abort.Internal)
         let Kind.SelectArm(a) = n.kind else { return Err(Abort.Internal) }
-        arms.push(arm_of(ck, id, n.span, a))?
+        arms.push(arm_of(&ck.ast, id, n.span, a))?
     }
     var chans = List(Channel).init(ck.alloc)
     defer chans.deinit()
@@ -115,7 +116,7 @@ pub fn check_select(
     expr.check_expr(ck, bc, lowered, expected)
 }
 
-fn arm_of(ck: &Checker, id: NodeId, span: Span, a: ast.SelectArm) Arm {
+fn arm_of(ar: &Ast, id: NodeId, span: Span, a: ast.SelectArm) Arm {
     var arm = Arm {
         node: id,
         op: a.op,
@@ -127,11 +128,11 @@ fn arm_of(ck: &Checker, id: NodeId, span: Span, a: ast.SelectArm) Arm {
         arg: None,
     }
     let h = a.head ?? return arm
-    let n = ck.ast.get(h) ?? return arm
+    let n = ar.get(h) ?? return arm
     let Kind.Call(c) = n.kind else { return arm }
-    let args = ck.ast.list(c.args)
+    let args = ar.list(c.args)
     if args.len > 0 { arm.arg = Some(args[0]) }
-    if (ck.ast.get(c.callee) ?? return arm).kind is Kind.Field(f) { arm.chan = Some(f.base) }
+    if (ar.get(c.callee) ?? return arm).kind is Kind.Field(f) { arm.chan = Some(f.base) }
     arm
 }
 
@@ -472,7 +473,7 @@ fn lower(
         spelled.extend_from_slice(ck.ast.name(n.ident))?
         let hidden = ck.ast.intern(spelled.as_slice())?
         let vsp = expr.node_span(ck, v)
-        prelude.push(var_of(ck, vsp, hidden, v)?)?
+        prelude.push(var_of(&mut ck.ast, vsp, hidden, v)?)?
         shadows.push(Shadow { name: n.ident, hidden: hidden, span: vsp })?
     }
     // One `SelectArm` per channel, its expression evaluated here once.
@@ -483,21 +484,23 @@ fn lower(
         let chan = op.chan ?? return Err(Abort.Internal)
         let hsp = head_span(ck, op)
         let sym = arm_sym(ck, arm_syms.len())?
-        let made = method_call(ck, hsp, chan, "select_arm", &[])?
-        prelude.push(var_of(ck, hsp, sym, made)?)?
+        let made = method_call(&mut ck.ast, hsp, chan, "select_arm", &[])?
+        prelude.push(var_of(&mut ck.ast, hsp, sym, made)?)?
         arm_syms.push(sym)?
     }
     let none = count_lit(ck, sp, chans.len)?
     let state = ck.ast.intern(SELECT)?
-    let first = name_sym(ck, sp, *arm_syms.get(0)?)?
+    let first = name_sym(&mut ck.ast, sp, *arm_syms.get(0)?)?
     let biased_lit = ck.ast.add(sp, Kind.BoolLit(ast.BoolLit { value: biased }))?
-    let made = method_call(ck, sp, first, "select", &[none, biased_lit])?
-    prelude.push(var_of(ck, sp, state, made)?)?
+    let made = method_call(&mut ck.ast, sp, first, "select", &[none, biased_lit])?
+    prelude.push(var_of(&mut ck.ast, sp, state, made)?)?
     // Every other arm's traffic seeds the random order too: it changes whenever any arm fires.
     var k: usize = 1
     while k < arm_syms.len() {
-        let a = name_sym(ck, sp, *arm_syms.get(k)?)?
-        prelude.push(stmt(ck, method_call(ck, sp, a, "mix_into", &[state_ref(ck, sp)?])?)?)?
+        let a = name_sym(&mut ck.ast, sp, *arm_syms.get(k)?)?
+        prelude.push(
+            stmt(ck, method_call(&mut ck.ast, sp, a, "mix_into", &[state_ref(&mut ck.ast, sp)?])?)?,
+        )?
         k = k +% 1
     }
     var timer: ?Arm = None
@@ -510,13 +513,13 @@ fn lower(
         let arg = t.arg ?? return Err(Abort.Internal)
         let tsp = head_span(ck, t)
         let set = if t.op == ast.SEL_AFTER { "timer_after" } else { "timer_at" }
-        let sel = name_sym(ck, tsp, state)?
-        prelude.push(stmt(ck, method_call(ck, tsp, sel, set, &[arg])?)?)?
+        let sel = name_sym(&mut ck.ast, tsp, state)?
+        prelude.push(stmt(ck, method_call(&mut ck.ast, tsp, sel, set, &[arg])?)?)?
     }
     let turn = ck.ast.intern(TURN)?
-    let sel = name_sym(ck, sp, state)?
-    let next = method_call(ck, sp, sel, "turn", &[])?
-    stmts.push(let_of(ck, sp, turn, next)?)?
+    let sel = name_sym(&mut ck.ast, sp, state)?
+    let next = method_call(&mut ck.ast, sp, sel, "turn", &[])?
+    stmts.push(let_of(&mut ck.ast, sp, turn, next)?)?
     var i: usize = 0
     for ch in chans {
         let op = arm_at(arms, ch.op)?
@@ -539,22 +542,24 @@ fn lower(
     }
     if timer is Some(t) {
         let tsp = head_span(ck, t)
-        let s2 = name_sym(ck, tsp, state)?
-        let due = method_call(ck, tsp, s2, "timed_out", &[])?
+        let s2 = name_sym(&mut ck.ast, tsp, state)?
+        let due = method_call(&mut ck.ast, tsp, s2, "timed_out", &[])?
         let brk = exit(ck, t, ast.BREAK_SELECT, shadows.as_slice())?
-        idle.push(stmt(ck, if_then(ck, tsp, due, block(ck, tsp, &[], Some(brk))?)?)?)?
+        idle.push(
+            stmt(ck, if_then(&mut ck.ast, tsp, due, block(&mut ck.ast, tsp, &[], Some(brk))?)?)?,
+        )?
     }
     if idle.len() > 0 {
-        stmts.push(on_turn(ck, sp, chans.len, block(ck, sp, idle.as_slice(), None)?)?)?
+        stmts.push(on_turn(ck, sp, chans.len, block(&mut ck.ast, sp, idle.as_slice(), None)?)?)?
     }
-    let body = block(ck, sp, stmts.as_slice(), None)?
+    let body = block(&mut ck.ast, sp, stmts.as_slice(), None)?
     let lp = ck.ast.add(sp, Kind.Loop(ast.Loop { body: body, origin: ast.LOOP_SELECT }))?
-    block(ck, sp, prelude.as_slice(), Some(lp))
+    block(&mut ck.ast, sp, prelude.as_slice(), Some(lp))
 }
 
 /// `if <turn> == n { then }` as a statement.
 fn on_turn(ck: &mut Checker, sp: Span, n: usize, then: NodeId) Abort!NodeId {
-    let t = name(ck, sp, TURN)?
+    let t = name(&mut ck.ast, sp, TURN)?
     let k = count_lit(ck, sp, n)?
     let cond = ck.ast.add(sp, Kind.Binary(ast.Binary {
         op: ast.Op.Eq,
@@ -563,12 +568,12 @@ fn on_turn(ck: &mut Checker, sp: Span, n: usize, then: NodeId) Abort!NodeId {
         op_span: None,
         hygiene: 0
     }))?
-    let body = block(ck, sp, &[stmt(ck, then)?], None)?
-    stmt(ck, if_then(ck, sp, cond, body)?)
+    let body = block(&mut ck.ast, sp, &[stmt(ck, then)?], None)?
+    stmt(ck, if_then(&mut ck.ast, sp, cond, body)?)
 }
 
-fn if_then(ck: &mut Checker, sp: Span, cond: NodeId, then: NodeId) Abort!NodeId {
-    ck.ast.add(sp, Kind.If(ast.If {
+fn if_then(ar: &mut Ast, sp: Span, cond: NodeId, then: NodeId) Abort!NodeId {
+    ar.add(sp, Kind.If(ast.If {
         cond: cond,
         then: then,
         else_: None,
@@ -591,7 +596,7 @@ fn count_lit(ck: &mut Checker, sp: Span, n: usize) Abort!NodeId {
     var digits = List(u8).init(ck.alloc)
     defer digits.deinit()
     push_digits(&mut digits, n)?
-    int_lit(ck, sp, digits.as_slice())
+    int_lit(&mut ck.ast, sp, digits.as_slice())
 }
 
 fn push_digits(out: &mut List(u8), n: usize) Abort!void {
@@ -606,8 +611,8 @@ fn push_digits(out: &mut List(u8), n: usize) Abort!void {
 }
 
 /// `var name = value`.
-fn var_of(ck: &mut Checker, sp: Span, sym: ast.Sym, value: NodeId) Abort!NodeId {
-    ck.ast.add(sp, Kind.Var(ast.Var {
+fn var_of(ar: &mut Ast, sp: Span, sym: ast.Sym, value: NodeId) Abort!NodeId {
+    ar.add(sp, Kind.Var(ast.Var {
         name: sym,
         name_span: sp,
         ty: None,
@@ -617,9 +622,9 @@ fn var_of(ck: &mut Checker, sp: Span, sym: ast.Sym, value: NodeId) Abort!NodeId 
 }
 
 /// `let name = value`.
-fn let_of(ck: &mut Checker, sp: Span, sym: ast.Sym, value: NodeId) Abort!NodeId {
-    let pat = ck.ast.add(sp, Kind.BindPat(ast.BindPat { name: sym, hygiene: 0, mutable: false }))?
-    ck.ast.add(sp, Kind.Let(ast.Let {
+fn let_of(ar: &mut Ast, sp: Span, sym: ast.Sym, value: NodeId) Abort!NodeId {
+    let pat = ar.add(sp, Kind.BindPat(ast.BindPat { name: sym, hygiene: 0, mutable: false }))?
+    ar.add(sp, Kind.Let(ast.Let {
         pattern: pat,
         ty: None,
         value: value,
@@ -667,20 +672,25 @@ fn recv_attempt(
     shadows: []Shadow,
 ) Abort!NodeId {
     let hsp = head_span(ck, op)
-    let a = name_sym(ck, hsp, arm_var)?
-    let call = method_call(ck, hsp, a, "recv", &[state_ref(ck, hsp)?])?
+    let a = name_sym(&mut ck.ast, hsp, arm_var)?
+    let call = method_call(&mut ck.ast, hsp, a, "recv", &[state_ref(&mut ck.ast, hsp)?])?
     let got = op.pattern ?? ck.ast.add(hsp, Kind.WildPat)?
-    let ok_pat = enum_pat(ck, hsp, "Ok", Some(got))?
-    let ok_arm = arm(ck, hsp, ok_pat, exit(ck, op, ast.BREAK_SELECT, shadows)?)?
+    let ok_pat = enum_pat(&mut ck.ast, hsp, "Ok", Some(got))?
+    let ok_arm = arm(&mut ck.ast, hsp, ok_pat, exit(ck, op, ast.BREAK_SELECT, shadows)?)?
     let csp = head_span(ck, closed)
-    let closed_v = dot_pat(ck, csp, "Closed")?
-    let closed_pat = enum_pat(ck, csp, "Err", Some(closed_v))?
-    let closed_arm = arm(ck, csp, closed_pat, exit(ck, closed, ast.BREAK_SELECT_CLOSED, shadows)?)?
+    let closed_v = dot_pat(&mut ck.ast, csp, "Closed")?
+    let closed_pat = enum_pat(&mut ck.ast, csp, "Err", Some(closed_v))?
+    let closed_arm = arm(
+        &mut ck.ast,
+        csp,
+        closed_pat,
+        exit(ck, closed, ast.BREAK_SELECT_CLOSED, shadows)?,
+    )?
     let wild = ck.ast.add(hsp, Kind.WildPat)?
-    let empty_pat = enum_pat(ck, hsp, "Err", Some(wild))?
-    let empty = block(ck, hsp, &[], None)?
-    let empty_arm = arm(ck, hsp, empty_pat, empty)?
-    let arms = list(ck, &[ok_arm, closed_arm, empty_arm])?
+    let empty_pat = enum_pat(&mut ck.ast, hsp, "Err", Some(wild))?
+    let empty = block(&mut ck.ast, hsp, &[], None)?
+    let empty_arm = arm(&mut ck.ast, hsp, empty_pat, empty)?
+    let arms = list(&mut ck.ast, &[ok_arm, closed_arm, empty_arm])?
     ck.ast.add(hsp, Kind.Match(ast.Match { scrutinee: call, arms: arms, origin: 0 }))
 }
 
@@ -706,57 +716,62 @@ fn send_attempt(
     for s in shadows {
         if s.name.eq(n.ident) {
             holder = s.hidden
-            sent = name_sym(ck, expr.node_span(ck, v), holder)?
+            sent = name_sym(&mut ck.ast, expr.node_span(ck, v), holder)?
         }
     }
     let vsp = expr.node_span(ck, v)
-    let a = name_sym(ck, hsp, arm_var)?
-    let call = method_call(ck, hsp, a, "send", &[sent, state_ref(ck, hsp)?])?
+    let a = name_sym(&mut ck.ast, hsp, arm_var)?
+    let call = method_call(&mut ck.ast, hsp, a, "send", &[sent, state_ref(&mut ck.ast, hsp)?])?
     let wild = ck.ast.add(hsp, Kind.WildPat)?
-    let ok_pat = enum_pat(ck, hsp, "Ok", Some(wild))?
-    let ok_arm = arm(ck, hsp, ok_pat, exit_without(ck, op, ast.BREAK_SELECT, shadows, n.ident)?)?
+    let ok_pat = enum_pat(&mut ck.ast, hsp, "Ok", Some(wild))?
+    let ok_arm = arm(
+        &mut ck.ast,
+        hsp,
+        ok_pat,
+        exit_without(ck, op, ast.BREAK_SELECT, shadows, n.ident)?,
+    )?
     // A copied value never left its variable: nothing comes back, and the variable keeps its range facts.
     let back: ?ast.Sym = if copied { None } else { Some(ck.ast.intern(BACK)?) }
     let csp = head_span(ck, closed)
-    let closed_v = dot_pat(ck, csp, "Closed")?
-    let closed_pat = err_back(ck, csp, closed_v, back)?
+    let closed_v = dot_pat(&mut ck.ast, csp, "Closed")?
+    let closed_pat = err_back(&mut ck.ast, csp, closed_v, back)?
     var give_back = List(NodeId).init(ck.alloc)
     defer give_back.deinit()
-    if back is Some(b) { give_back.push(hand_back(ck, vsp, holder, b)?)? }
+    if back is Some(b) { give_back.push(hand_back(&mut ck.ast, vsp, holder, b)?)? }
     let closed_exit = exit(ck, closed, ast.BREAK_SELECT_CLOSED, shadows)?
-    let closed_body = block(ck, csp, give_back.as_slice(), Some(closed_exit))?
-    let closed_arm = arm(ck, csp, closed_pat, closed_body)?
+    let closed_body = block(&mut ck.ast, csp, give_back.as_slice(), Some(closed_exit))?
+    let closed_arm = arm(&mut ck.ast, csp, closed_pat, closed_body)?
     let wild2 = ck.ast.add(hsp, Kind.WildPat)?
-    let full_pat = err_back(ck, hsp, wild2, back)?
+    let full_pat = err_back(&mut ck.ast, hsp, wild2, back)?
     var give_back2 = List(NodeId).init(ck.alloc)
     defer give_back2.deinit()
-    if back is Some(b) { give_back2.push(hand_back(ck, vsp, holder, b)?)? }
-    let full_body = block(ck, hsp, give_back2.as_slice(), None)?
-    let full_arm = arm(ck, hsp, full_pat, full_body)?
-    let arms = list(ck, &[ok_arm, closed_arm, full_arm])?
+    if back is Some(b) { give_back2.push(hand_back(&mut ck.ast, vsp, holder, b)?)? }
+    let full_body = block(&mut ck.ast, hsp, give_back2.as_slice(), None)?
+    let full_arm = arm(&mut ck.ast, hsp, full_pat, full_body)?
+    let arms = list(&mut ck.ast, &[ok_arm, closed_arm, full_arm])?
     ck.ast.add(hsp, Kind.Match(ast.Match { scrutinee: call, arms: arms, origin: 0 }))
 }
 
 /// `Err((p, <back>))`, or `Err((p, _))` when nothing comes back.
-fn err_back(ck: &mut Checker, sp: Span, p: NodeId, back: ?ast.Sym) Abort!NodeId {
+fn err_back(ar: &mut Ast, sp: Span, p: NodeId, back: ?ast.Sym) Abort!NodeId {
     let b = match back {
         Some(name) => {
             let bind = ast.BindPat { name: name, hygiene: 0, mutable: false }
-            ck.ast.add(sp, Kind.BindPat(bind))?
+            ar.add(sp, Kind.BindPat(bind))?
         },
-        None => ck.ast.add(sp, Kind.WildPat)?,
+        None => ar.add(sp, Kind.WildPat)?,
     }
-    let elems = list(ck, &[p, b])?
-    let tup = ck.ast.add(sp, Kind.TuplePat(ast.TuplePat { elems: elems }))?
-    enum_pat(ck, sp, "Err", Some(tup))
+    let elems = list(ar, &[p, b])?
+    let tup = ar.add(sp, Kind.TuplePat(ast.TuplePat { elems: elems }))?
+    enum_pat(ar, sp, "Err", Some(tup))
 }
 
 /// `holder = <back>;`
-fn hand_back(ck: &mut Checker, sp: Span, holder: ast.Sym, back: ast.Sym) Abort!NodeId {
-    let target = name_sym(ck, sp, holder)?
-    let value = name_sym(ck, sp, back)?
+fn hand_back(ar: &mut Ast, sp: Span, holder: ast.Sym, back: ast.Sym) Abort!NodeId {
+    let target = name_sym(ar, sp, holder)?
+    let value = name_sym(ar, sp, back)?
     let op = ast.assign_op("=") ?? return Err(Abort.Internal)
-    ck.ast.add(sp, Kind.Assign(ast.Assign { target: target, op: op, value: value, op_span: None }))
+    ar.add(sp, Kind.Assign(ast.Assign { target: target, op: op, value: value, op_span: None }))
 }
 
 /// The exit of arm `a`: `break { let v = <hidden> ..; body }` with origin `origin`, spanned at the arm's operation.
@@ -783,7 +798,7 @@ fn exit_without(
             hygiene: 0,
             mutable: false
         }))?
-        let v = name_sym(ck, s.span, s.hidden)?
+        let v = name_sym(&mut ck.ast, s.span, s.hidden)?
         lets.push(ck.ast.add(s.span, Kind.Let(ast.Let {
                 pattern: pat,
                 ty: None,
@@ -795,50 +810,44 @@ fn exit_without(
     }
     if lets.len() > 0 {
         let bsp = expr.node_span(ck, a.body)
-        value = block(ck, bsp, lets.as_slice(), Some(a.body))?
+        value = block(&mut ck.ast, bsp, lets.as_slice(), Some(a.body))?
     }
     ck.ast.add(sp, Kind.Break(ast.Break { value: Some(value), origin: origin }))
 }
 
 // -- node builders -------------------------------------------------------------------------------------------------
 
-fn name(ck: &mut Checker, sp: Span, s: []u8) Abort!NodeId {
-    let sym = ck.ast.intern(s)?
-    name_sym(ck, sp, sym)
+fn name(ar: &mut Ast, sp: Span, s: []u8) Abort!NodeId {
+    let sym = ar.intern(s)?
+    name_sym(ar, sp, sym)
 }
 
-fn name_sym(ck: &mut Checker, sp: Span, sym: ast.Sym) Abort!NodeId {
-    ck.ast.add(sp, Kind.Name(ast.Name { ident: sym, hygiene: 0 }))
+fn name_sym(ar: &mut Ast, sp: Span, sym: ast.Sym) Abort!NodeId {
+    ar.add(sp, Kind.Name(ast.Name { ident: sym, hygiene: 0 }))
 }
 
-fn int_lit(ck: &mut Checker, sp: Span, digits: []u8) Abort!NodeId {
-    let d = ck.ast.add_text(digits)?
-    ck.ast.add(sp, Kind.IntLit(ast.IntLit { value: ast.IntValue { digits: d }, suffix: None }))
+fn int_lit(ar: &mut Ast, sp: Span, digits: []u8) Abort!NodeId {
+    let d = ar.add_text(digits)?
+    ar.add(sp, Kind.IntLit(ast.IntLit { value: ast.IntValue { digits: d }, suffix: None }))
 }
 
 /// `&mut <select>`.
-fn state_ref(ck: &mut Checker, sp: Span) Abort!NodeId {
-    let r = name(ck, sp, SELECT)?
-    ck.ast.add(sp, Kind.Unary(ast.Unary { op: ast.Op.RefMut, operand: r }))
+fn state_ref(ar: &mut Ast, sp: Span) Abort!NodeId {
+    let r = name(ar, sp, SELECT)?
+    ar.add(sp, Kind.Unary(ast.Unary { op: ast.Op.RefMut, operand: r }))
 }
 
 /// `base.method(args)`.
-fn method_call(
-    ck: &mut Checker,
-    sp: Span,
-    base: NodeId,
-    method: []u8,
-    args: []NodeId,
-) Abort!NodeId {
-    let m = ck.ast.intern(method)?
-    let callee = ck.ast.add(sp, Kind.Field(ast.Field {
+fn method_call(ar: &mut Ast, sp: Span, base: NodeId, method: []u8, args: []NodeId) Abort!NodeId {
+    let m = ar.intern(method)?
+    let callee = ar.add(sp, Kind.Field(ast.Field {
         base: base,
         name: m,
         name_span: sp,
         line_start: false
     }))?
-    let r = list(ck, args)?
-    ck.ast.add(sp, Kind.Call(ast.Call {
+    let r = list(ar, args)?
+    ar.add(sp, Kind.Call(ast.Call {
         callee: callee,
         args: r,
         trailing_group: false,
@@ -850,20 +859,20 @@ fn method_call(
 }
 
 /// `Ok(sub)` / `Err(sub)`.
-fn enum_pat(ck: &mut Checker, sp: Span, ctor: []u8, sub: ?NodeId) Abort!NodeId {
-    let path = name(ck, sp, ctor)?
-    ck.ast.add(sp, Kind.EnumPat(ast.EnumPat { path: path, sub: sub }))
+fn enum_pat(ar: &mut Ast, sp: Span, ctor: []u8, sub: ?NodeId) Abort!NodeId {
+    let path = name(ar, sp, ctor)?
+    ar.add(sp, Kind.EnumPat(ast.EnumPat { path: path, sub: sub }))
 }
 
 /// `.Variant`.
-fn dot_pat(ck: &mut Checker, sp: Span, variant: []u8) Abort!NodeId {
-    let v = ck.ast.intern(variant)?
-    let path = ck.ast.add(sp, Kind.DotName(ast.DotName { ident: Some(v) }))?
-    ck.ast.add(sp, Kind.EnumPat(ast.EnumPat { path: path, sub: None }))
+fn dot_pat(ar: &mut Ast, sp: Span, variant: []u8) Abort!NodeId {
+    let v = ar.intern(variant)?
+    let path = ar.add(sp, Kind.DotName(ast.DotName { ident: Some(v) }))?
+    ar.add(sp, Kind.EnumPat(ast.EnumPat { path: path, sub: None }))
 }
 
-fn arm(ck: &mut Checker, sp: Span, pattern: NodeId, body: NodeId) Abort!NodeId {
-    ck.ast.add(sp, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))
+fn arm(ar: &mut Ast, sp: Span, pattern: NodeId, body: NodeId) Abort!NodeId {
+    ar.add(sp, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))
 }
 
 fn stmt(ck: &mut Checker, e: NodeId) Abort!NodeId {
@@ -871,9 +880,9 @@ fn stmt(ck: &mut Checker, e: NodeId) Abort!NodeId {
     ck.ast.add(sp, Kind.ExprStmt(ast.ExprStmt { expr: e }))
 }
 
-fn block(ck: &mut Checker, sp: Span, stmts: []NodeId, tail: ?NodeId) Abort!NodeId {
-    let r = list(ck, stmts)?
-    ck.ast.add(sp, Kind.Block(ast.Block {
+fn block(ar: &mut Ast, sp: Span, stmts: []NodeId, tail: ?NodeId) Abort!NodeId {
+    let r = list(ar, stmts)?
+    ar.add(sp, Kind.Block(ast.Block {
         stmts: r,
         tail: tail,
         end_span: sp,
@@ -884,8 +893,8 @@ fn block(ck: &mut Checker, sp: Span, stmts: []NodeId, tail: ?NodeId) Abort!NodeI
     }))
 }
 
-fn list(ck: &mut Checker, ids: []NodeId) Abort!Range {
-    let mark = ck.ast.begin()
-    for id in ids { ck.ast.push_id(id)? }
-    ck.ast.finish(mark)
+fn list(ar: &mut Ast, ids: []NodeId) Abort!Range {
+    let mark = ar.begin()
+    for id in ids { ar.push_id(id)? }
+    ar.finish(mark)
 }
