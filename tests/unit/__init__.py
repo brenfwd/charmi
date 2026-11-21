@@ -10,9 +10,7 @@ cache, so ``CHARMI_LLVM_LIBC_CACHE`` keeps naming the caller's
 so does ``CHARMI_WASI_SDK`` (the WASI SDK, decisions D-1943).
 """
 
-import atexit
 import os
-import shutil
 import sys
 import tempfile
 
@@ -22,7 +20,9 @@ if os.environ.get("CHARMI_UNIT_CACHE_DIR", "") == "":
     from tests import compiler as _compiler
 
     _compiler.pin_tool_caches()
-    _cache = tempfile.mkdtemp(prefix="charmi-unit-cache-")
+    _cache = _compiler.private_tmpdir("unit-cache-")
+    # every test's mkdtemp/TemporaryDirectory lands in the per-run dir too: a killed run leaks nothing in /tmp
+    os.environ["TMPDIR"] = tempfile.tempdir = os.path.join(_cache, "tmp")
+    os.makedirs(tempfile.tempdir)
     os.environ["CHARMI_UNIT_CACHE_DIR"] = _cache
     os.environ["XDG_CACHE_HOME"] = _cache
-    atexit.register(shutil.rmtree, _cache, True)

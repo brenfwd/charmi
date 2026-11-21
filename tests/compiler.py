@@ -5,8 +5,12 @@ seed (docs/bootstrap.md)."""
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
+import signal
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -68,6 +72,29 @@ def pin_tool_caches() -> None:
     for var, sub in (("CHARMI_LLVM_LIBC_CACHE", "llvm-libc"), ("CHARMI_WASI_SDK", "wasi-sdk")):
         if os.environ.get(var, "") == "":
             os.environ[var] = os.path.join(xdg, "charmc", sub)
+
+
+def private_tmpdir(prefix: str) -> str:
+    """A per-run directory under ``~/.cache/charmi-tmp`` (not the 15G tmpfs /tmp), named ``PREFIX<pid>-...``, removed
+    at exit, on SIGTERM/SIGINT, and by the next run once its pid is dead (a SIGKILLed run cannot clean up itself)."""
+    root = os.environ.get("CHARMI_TMP_ROOT") or os.path.join(os.path.expanduser("~"), ".cache", "charmi-tmp")
+    os.makedirs(root, exist_ok=True)
+    for name in os.listdir(root):
+        pid = name[len(prefix):].split("-")[0]
+        if name.startswith(prefix) and pid.isdigit() and not os.path.exists(f"/proc/{pid}"):
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+    path = tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-", dir=root)
+    atexit.register(shutil.rmtree, path, True)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        previous = signal.getsignal(sig)
+
+        def handler(num, frame, previous=previous):
+            shutil.rmtree(path, ignore_errors=True)
+            signal.signal(num, previous if callable(previous) else signal.SIG_DFL)
+            os.kill(os.getpid(), num)
+
+        signal.signal(sig, handler)
+    return path
 
 
 def identity() -> str:
