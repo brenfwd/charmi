@@ -185,9 +185,17 @@ pub const Str = @satisfies(Format, collections.Hashable, collections.Ordered) st
     /// The scalars with their byte offsets.
     pub fn char_indices(self: Str) CharIndices { CharIndices { b: self.b, i: 0 } }
     /// The lines (split at `\n`, one trailing `\r` dropped).
-    pub fn lines(self: Str) Lines { Lines { b: self.b, i: 0, done: false } }
+    pub fn lines(self: Str) Lines { Lines { bytes: lines(self.b) } }
     /// The pieces between occurrences of the scalar `sep`.
-    pub fn split(self: Str, sep: u32) Split { Split { b: self.b, i: 0, sep: sep, done: false } }
+    pub fn split(self: Str, sep: u32) Split {
+        Split { b: self.b, i: 0, sep: sep, done: false, terminator: false }
+    }
+
+    /// `split` without the empty piece after a final `sep` (`\n`-ended records, NUL-terminated words); an empty
+    /// text has no pieces (Rust's `split_terminator`).
+    pub fn split_terminator(self: Str, sep: u32) Split {
+        Split { b: self.b, i: 0, sep: sep, done: false, terminator: true }
+    }
     /// The pieces between occurrences of the text `sep` (`"a, b".split_str(", ")`); an empty `sep` gives the
     /// whole text as one piece.
     pub fn split_str(self: Str, sep: Str) SplitStr {
@@ -234,16 +242,7 @@ pub const Str = @satisfies(Format, collections.Hashable, collections.Ordered) st
     pub fn contains(self: Str, needle: Str) bool { find_bytes(self.b, needle.b).is_some() }
 
     /// The byte offset of the last occurrence of `needle`.
-    pub fn rfind(self: Str, needle: Str) ?usize {
-        if needle.b.len > self.b.len { return None }
-        var i = self.b.len - needle.b.len
-        loop {
-            let w = self.b.slice(i, i +% needle.b.len) ?? return None
-            if w == needle.b { return Some(i) }
-            if i == 0 { return None }
-            i = i - 1
-        }
-    }
+    pub fn rfind(self: Str, needle: Str) ?usize { mem.last_index_of_slice(self.b, needle.b) }
 
     /// The text before and after the first `sep`.
     pub fn split_once(self: Str, sep: Str) ?(Str, Str) {
@@ -383,13 +382,34 @@ fn is_white_space(c: u32) bool {
 
 /// `b` without leading and trailing ASCII whitespace (spec 2's
 /// `input |> trim(_)`).
-pub fn trim(b: []u8) []u8 {
-    var a: usize = 0
+pub fn trim(b: []u8) []u8 { trim_end(trim_start(b)) }
+
+/// `b` without leading ASCII whitespace (Rust's `trim_ascii_start`).
+pub fn trim_start(b: []u8) []u8 { mem.skip_while(b, ascii.is_space) }
+
+/// `b` without trailing ASCII whitespace (Rust's `trim_ascii_end`).
+pub fn trim_end(b: []u8) []u8 {
     var e = b.len
-    while a < e and ascii.is_space(byte_at(b, a)) { a = a +% 1 }
-    while e > a and ascii.is_space(byte_at(b, e -% 1)) { e = e -% 1 }
-    b.slice(a, e) ?? b
+    while e > 0 and ascii.is_space(byte_at(b, e -% 1)) { e = e -% 1 }
+    b.slice(0, e) ?? b
 }
+
+// The byte-slice forms of `Str.split` / `split_terminator` / `lines`, for bytes that need not be UTF-8 (command
+// output, binary records): each piece is a `[]u8` view of the input.
+
+/// The pieces of `b` between the bytes `sep` (`Str.split` for bytes): `n` separators give `n + 1` pieces, an
+/// empty `b` one empty piece: `for field in str.split(row, b',') { .. }`.
+pub fn split(b: []u8, sep: u8) ByteSplit { ByteSplit { b: b, sep: sep, i: 0, terminator: false } }
+
+/// `split` without the empty piece after a final `sep`; an empty `b` has none: `for word in
+/// str.split_terminator(cmdline, 0) { .. }` reads NUL-terminated words.
+pub fn split_terminator(b: []u8, sep: u8) ByteSplit {
+    ByteSplit { b: b, sep: sep, i: 0, terminator: true }
+}
+
+/// The lines of `b` (`Str.lines` for bytes): split at `\n`, one trailing `\r` dropped, no piece after a final
+/// `\n`: `for line in str.lines(output) { .. }`.
+pub fn lines(b: []u8) ByteLines { ByteLines { b: b, i: 0 } }
 
 /// The scalars of a `Str`.
 pub const Chars = struct {
@@ -418,19 +438,46 @@ pub const CharIndices = struct {
 
 /// The lines of a `Str`.
 pub const Lines = struct {
-    b: []u8,
-    i: usize,
-    done: bool,
-    /// The next piece.
+    bytes: ByteLines,
+    /// The next line.
     pub fn next(self: &mut Self) ?Str {
-        if self.done or self.i >= self.b.len { return None }
-        let start = self.i
-        var j = start
-        while j < self.b.len and byte_at(self.b, j) != 10 { j = j +% 1 }
-        var end = j
-        if end > start and *(self.b.get(end -% 1) ?? return None) == 13 { end = end -% 1 }
-        self.i = j +% 1
-        Some(Str { b: self.b.slice(start, end) ?? return None })
+        // A line of UTF-8 text ends at a `\n` or `\r` byte, so it is UTF-8 too.
+        Some(Str { b: self.bytes.next() ?? return None })
+    }
+}
+
+/// The lines of a byte slice (`str.lines`).
+pub const ByteLines = struct {
+    b: []u8,
+    /// Where the next line starts.
+    i: usize,
+    /// The next line.
+    pub fn next(self: &mut Self) ?[]u8 {
+        let rest = self.b.slice(self.i, self.b.len) ?? return None
+        if rest.len == 0 { return None }
+        let end = mem.index_of(rest, b'\n') ?? rest.len
+        self.i = self.i +% end +% 1
+        let line = rest.slice(0, end) ?? return None
+        if mem.ends_with(line, "\r") { return line.slice(0, end -% 1) }
+        Some(line)
+    }
+}
+
+/// The pieces of `str.split` / `str.split_terminator`.
+pub const ByteSplit = struct {
+    b: []u8,
+    sep: u8,
+    /// Where the next piece starts (past the end: no more pieces).
+    i: usize,
+    /// No piece after a final `sep`.
+    terminator: bool,
+    /// The next piece.
+    pub fn next(self: &mut Self) ?[]u8 {
+        if self.terminator and self.i == self.b.len { return None }
+        let rest = self.b.slice(self.i, self.b.len) ?? return None
+        let end = mem.index_of(rest, self.sep) ?? rest.len
+        self.i = self.i +% end +% 1
+        rest.slice(0, end)
     }
 }
 
@@ -440,9 +487,11 @@ pub const Split = struct {
     i: usize,
     sep: u32,
     done: bool,
+    /// No piece after a final `sep`.
+    terminator: bool,
     /// The next piece.
     pub fn next(self: &mut Self) ?Str {
-        if self.done { return None }
+        if self.done or (self.terminator and self.i == self.b.len) { return None }
         let start = self.i
         var j = start
         loop {
@@ -611,6 +660,9 @@ pub const String = @send(true) @sync(true) @satisfies(
     pub fn rsplit_once(self: &Self, sep: Str) ?(Str, Str) { self.as_str().rsplit_once(sep) }
     /// `as_str().split(sep)`.
     pub fn split(self: &Self, sep: u32) Split { self.as_str().split(sep) }
+
+    /// `Str.split_terminator`.
+    pub fn split_terminator(self: &Self, sep: u32) Split { self.as_str().split_terminator(sep) }
     /// `as_str().split_str(sep)`.
     pub fn split_str(self: &Self, sep: Str) SplitStr { self.as_str().split_str(sep) }
     /// `as_str().replace(self.alloc, from, to)`.
@@ -879,6 +931,48 @@ pub fn parse_uint(s: []u8, radix: Range(u32, 2, 37)) ?u64 { parse.parse_uint(s, 
 pub fn parse_bool(s: []u8) ?bool { parse.parse_bool(s) }
 
 // -- tests -------------------------------------------------------------------------
+
+/// True when `it` yields exactly `want`.
+fn yields(comptime I: type, it: I, want: [][]u8) bool {
+    var n: usize = 0
+    for piece in it {
+        if n >= want.len or piece != want[n] { return false }
+        n = n +% 1
+    }
+    n == want.len
+}
+
+test "byte split keeps every piece; split_terminator drops the one after a final separator" {
+    testing.expect(yields(ByteSplit, split("a/b//c", b'/'), &["a", "b", "", "c"]))?
+    testing.expect(yields(ByteSplit, split("a/", b'/'), &["a", ""]))?
+    testing.expect(yields(ByteSplit, split("", b'/'), &[""]))?
+    testing.expect(yields(ByteSplit, split(x"ff 2c fe", b','), &[x"ff", x"fe"]))?
+    testing.expect(yields(ByteSplit, split_terminator("cc\x00-c\x00", 0), &["cc", "-c"]))?
+    testing.expect(yields(ByteSplit, split_terminator("cc\x00\x00tail", 0), &["cc", "", "tail"]))?
+    testing.expect(yields(ByteSplit, split_terminator("", 0), &[]))?
+    let s: Str = "a\nb\n"
+    var n: usize = 0
+    for _ in s.split_terminator(10) { n = n +% 1 }
+    testing.expect(n == 2 and s.split_terminator(10).next() == Some(Str.lit("a")))?
+}
+
+test "byte lines, as Str.lines" {
+    testing.expect(yields(ByteLines, lines("a\r\nb\n\nc"), &["a", "b", "", "c"]))?
+    testing.expect(yields(ByteLines, lines("a\n"), &["a"]))?
+    testing.expect(yields(ByteLines, lines("\n\r\n"), &["", ""]))?
+    testing.expect(yields(ByteLines, lines("a\rb\r"), &["a\rb"]))?
+    testing.expect(yields(ByteLines, lines(""), &[]))?
+    // A piece outlives the loop that produced it: it borrows the input, not the iterator.
+    var last: []u8 = ""
+    for line in lines("x\ny") { last = line }
+    testing.expect(last == "y")?
+}
+
+test "byte trims" {
+    testing.expect(trim_start(" \t a b \n") == "a b \n" and trim_end(" \t a b \n") == " \t a b")?
+    testing.expect(trim_start("   ") == "" and trim_end("   ") == "" and trim("") == "")?
+    testing.expect(trim_start(x"a0 78") == x"a0 78")?
+}
 
 test "str views" {
     let s: Str = "h\u{e9}llo, \u{4e16}"
