@@ -375,6 +375,25 @@ class CodeActionTest(unittest.TestCase):
         t3, _ = self.check_doc_fix(src_clone, "    let r = &b\n    take(b)", "Clone value (`b.clone()`)", expect_clean=False, delta=24)
         self.assertIn("take(b.clone())", t3)
 
+    def test_shared_slice_write_quick_fix(self):
+        # T005 / T006 at an element of a shared slice: the fix makes the declaration a `[]mut T` (D-220).
+        src = (
+            "fn f() i32 {\n"
+            "    var b = [1, 2, 3]\n"
+            "    let s: []i32 = b[0..]\n"
+            "    s[1] = 7\n"
+            "    b[1]\n"
+            "}\n"
+            "fn g(p: []u8) void {\n"
+            "    if p.len > 0 { p[0] = 1 }\n"
+            "}\n"
+            "pub fn main() void {}\n"
+        )
+        t1, _ = self.check_doc_fix(src, "s[1] = 7", "Make `s` a `[]mut` slice", expect_clean=False)
+        self.assertIn("let s: []mut i32 = (&mut b)[0..]", t1)
+        t2, _ = self.check_doc_fix(src, "p[0] = 1", "Make `p` a `[]mut` slice", expect_clean=False)
+        self.assertIn("fn g(p: []mut u8)", t2)
+
     def test_formatter_on_changed_range_preserves_unrelated_lines(self):
         import os, subprocess, sys
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tests"))

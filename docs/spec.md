@@ -790,7 +790,7 @@ fn total(xs: &List(u32)) u32 {
     sum
 }
 ```
-- `xs[a..b]` slicing requires `a <= b <= xs.len`; `xs.slice(a, b)` returns `?[]T`.
+- `xs[a..b]` slicing requires `a <= b <= xs.len`; `xs.slice(a, b)` returns `?[]T`.  Slicing an array place (`b[a..]`, also through a reference) is a shared `[]T`; slicing a mutable borrow, `(&mut b)[a..]`, is a `[]mut T` (as is a subslice of a `[]mut T`), and writing an element of a shared `[]T` is `T005` whose help and quick fix make it a `[]mut T` (decision slice-mut-borrow).
 
 ### 5.4 Allocation
 
