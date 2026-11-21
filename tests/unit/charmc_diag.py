@@ -130,6 +130,10 @@ def parse(text: str) -> list[Diag]:
                 mark = next((k for k in reversed(marks) if k.col == col and not k.named), None)
                 if mark is not None:
                     _name(cur, mark, h.group(2))
+                elif cur.span is not None and any(k.col == col and k.label is None for k in marks):
+                    # A label on the primary's own span, hung below its named underline.
+                    cur.secondary.append(Label(Span(cur.span.path, cur.span.line, cur.span.col, cur.span.start,
+                                                    cur.span.end), h.group(2)))
             continue
         m = NOTE.match(line)
         if m:

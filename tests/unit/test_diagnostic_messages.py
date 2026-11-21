@@ -336,8 +336,10 @@ class CheckerMessageTests(MessageTestCase):
         d = self.only("fn five() i32 { 5 }\nfn f() &i32 {\n    &five()\n}\n", "B004")
         self.assertIn("not derived from a parameter", d.message)
         self.assertIn("a temporary", d.label)
-        self.assertEqual(d.span.line, 4)
-        self.assertEqual(d.secondary[0].span.line, 3)
+        # At the returned expression, not the closing brace.
+        self.assertEqual(d.span.line, 3)
+        self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
+                         [(3, "borrows a temporary, dropped at the end of the function")])
 
     def test_b003_temporary_stored_outside(self):
         d = self.only("fn five() i32 { 5 }\nfn f(out: &mut &i32) void {\n    *out = &five()\n}\n", "B003")
@@ -348,8 +350,9 @@ class CheckerMessageTests(MessageTestCase):
         d = self.only("fn f() &i32 {\n    let x = 5\n    &x\n}\n", "B004")
         self.assertIn("`x`", d.label)
         self.assertIn("local of this function", d.notes[0])
-        self.assertEqual(d.span.line, 4)
-        self.assertEqual(d.secondary[0].span.line, 3)
+        self.assertEqual(d.span.line, 3)
+        self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
+                         [(3, "borrows `x`, dropped at the end of the function")])
 
     def test_places_through_references_use_auto_deref(self):
         # Decisions D-097 / D-053: `r.x`, not `(*r).x`; a raw pointer keeps `(*p).x`.
