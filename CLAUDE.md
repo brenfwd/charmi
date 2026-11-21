@@ -60,6 +60,12 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   LLVM-libc, on every target, as Go does; macOS links only libSystem.  No dynamic linking: no `-l` of a system
   shared library, no glibc, no `.so`.
 
+- **No home-made crypto.**  Every cryptographic primitive, protocol, and constant-time routine comes from a
+  trusted, proven, vendored library (aws-lc, BLAKE2's reference code, ...) through `std.awslc` / `std.crypto`
+  or a `./x deps` entry.  Never implement a cipher, hash, MAC, KDF, signature, RNG or TLS piece in Charmi;
+  safe wrappers, key handling and APIs over the library are fine.  A primitive no vendored library has means
+  vendoring one, not writing one.
+
 - **Be very terse** in every reply and report, unless the user asks for an explanation.  Thinking must be terser
   still (it is most of the token cost): one short line per step, conclude fast, no run-on reasoning.
 
