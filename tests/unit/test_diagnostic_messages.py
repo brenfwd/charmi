@@ -173,13 +173,14 @@ class ComptimeMessageTests(MessageTestCase):
 
     def test_the_site_call_is_not_a_hidden_frame(self):
         # f(9, 1) is the evaluation site, then 9 recursive calls and `bottom`:
-        # 10 call labels plus the site's own label, nothing hidden (D-144).
+        # 10 call labels plus the site's own label, nothing hidden (D-144); the
+        # recursion's repeated frames are drawn once per call site.
         src = ("fn bottom(a: u32, b: u32) u32 { a + b }\n"
                "fn f(n: u32, a: u32) u32 {\n    if n == 0 { bottom(a, 4294967295) } else { f2(n - 1, a) }\n}\n"
                "fn f2(n: u32, a: u32) u32 {\n    if n == 0 { bottom(a, 4294967295) } else { f(n - 1, a) }\n}\n"
                "const X = f(9, 1)\npub fn main() i32 { 0 }\n")
         d = self.only(src, "C009")
-        self.assertEqual(len(d.secondary), 11)
+        self.assertEqual([lab.span.line for lab in d.secondary], [3, 6, 6, 8])
         self.assertEqual([n for n in d.notes if "more frame" in n], [])
         d = self.only(src.replace("f(9, 1)", "f(14, 1)"), "C009")
         self.assertIn("... 5 more frames", d.notes)
@@ -210,17 +211,17 @@ class ComptimeMessageTests(MessageTestCase):
                       "fn f(k: usize) usize { zeros(k).len }\npub fn main() i32 { 0 }\n", "C008")
         self.assertEqual(d.message, "`k` is a run-time value; it is not known at compile time")
         self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
-                         [(2, "`k` declared here"), (1, "the comptime parameter `n`")])
+                         [(1, "the comptime parameter `n`"), (2, "`k` declared here")])
 
     def test_c001_and_c002_carry_the_frame_labels(self):
         d = self.only('extern "c" { fn puts(s: *u8) i32 }\nfn say() i32 { unsafe { puts("x".ptr) } }\n'
                       "const S: i32 = {\n    say()\n}\npub fn main() i32 { 0 }\n", "C001")
         self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
-                         [(4, "in this call, evaluated at compile time"), (3, "evaluating the constant `S`")])
+                         [(3, "evaluating the constant `S`"), (4, "in this call, evaluated at compile time")])
         d = self.only("fn spin() u32 {\n    loop { }\n}\nconst S: u32 = {\n    spin()\n}\npub fn main() i32 { 0 }\n",
                       "C002")
         self.assertEqual(d.span.line, 2)
-        self.assertEqual([lab.span.line for lab in d.secondary], [5, 4])
+        self.assertEqual([lab.span.line for lab in d.secondary], [4, 5])
         self.assertIn("`@set_eval_quota(n)`", d.help)
         self.assertIn("1000000", d.help)
 
