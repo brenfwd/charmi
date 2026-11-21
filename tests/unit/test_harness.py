@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import sys
 import tempfile
 import textwrap
@@ -925,6 +926,23 @@ class CorpusLintTests(unittest.TestCase):
             if c.multi:
                 multi += 1
         self.assertGreater(multi, 0, "the corpus has package tests (decisions D-088, D-108)")
+
+    def test_no_fixed_tmp_paths(self):
+        """Corpus tests run concurrently (bootstrap and full tier): a fixed absolute /tmp path they create or
+        delete collides.  Use a relative path (the per-test cwd); `// tmp-ok: why` marks a path never created."""
+        fixed = re.compile(r'"/tmp[/"]')
+        bad = []
+        for kind in ("run", "reject", "test"):
+            for dirpath, _, names in os.walk(os.path.join(rt.TESTS_DIR, kind)):
+                for name in names:
+                    if not name.endswith(".charmi"):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    with open(path, encoding="utf-8") as f:
+                        for n, line in enumerate(f, 1):
+                            if fixed.search(line) and "tmp-ok:" not in line and not line.lstrip().startswith("//"):
+                                bad.append(f"{os.path.relpath(path, rt.TESTS_DIR)}:{n}")
+        self.assertEqual(bad, [], "fixed /tmp path in a corpus test: use a relative path or add `// tmp-ok: why`")
 
     def test_main_lint_mode(self):
         buf = io.StringIO()
