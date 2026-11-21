@@ -48,7 +48,7 @@
 // Values borrow the argument words (`[]u8` fields are views of argv or of
 // the `Argv` given to `try_parse`); only a list's slice (and the `--config`
 // file's text) is allocated.  `parse` and `try_parse` return a `Parsed(T)`,
-// linear, whose `deinit` frees it: `defer opts.deinit()`, then `opts.value`.
+// linear, whose `deinit` frees it: `defer opts.deinit()`, then `opts.get()`.
 
 import std.collections.List
 import std.env.Env
@@ -405,18 +405,24 @@ pub fn parse_all(comptime T: type, env: &Env) Parsed(T) {
 /// What `parse` and `try_parse` return: the options `T` and the memory they
 /// hold (a list's slice, the `--config` file's text).  Linear: `deinit`
 /// frees it, so a server that parses again and again does not leak, and the
-/// process allocator's leak check counts it.  Read the options as `.value`.
-/// Options that hold no list and read no `--config` file need no memory: `parse(..).into_plain()`
-/// is the value alone, as one line.
+/// process allocator's leak check counts it.  Read the options with `get()`:
+/// what it returns, and every list or text read from it, borrows the
+/// `Parsed`, so nothing that views its memory outlives `deinit` (`L008` at
+/// the `deinit` that would free it).  A field that holds no reference (a
+/// number, a switch) copies out freely.  Options that hold no list and read
+/// no `--config` file need no memory: `parse(..).into_plain()` is the value
+/// alone, as one line.
 ///
 ///     let opts = cli.parse(Options, &env)
 ///     defer opts.deinit()
-///     env.println("{} ports", opts.value.ports.len)
+///     env.println("{} ports", opts.get().ports.len)
 ///
 ///     let flags = cli.parse(Flags, &env).into_plain()   // no list, no `--config`
 pub fn Parsed(comptime T: type) type {
     return linear struct {
-        pub value: T,
+        // in the arena, behind a pointer: the borrow checker ties what
+        // `get` returns, and the views read from it, to the `Parsed`
+        value: *mut T,
         // on the heap so the allocator the lists were taken from keeps its
         // address while the `Parsed` moves
         arena: *mut Arena,
@@ -424,7 +430,14 @@ pub fn Parsed(comptime T: type) type {
 
         const Self = @This()
 
-        /// Frees the memory of `value`'s lists and of the `--config` text.
+        /// The options, borrowed from `self`: valid until `deinit`.
+        pub fn get(self: &Self) &T {
+            // SAFETY: `value` points into the arena, which lives until
+            // `deinit`; the result borrows `self`, so it cannot outlive it.
+            unsafe { &*self.value }
+        }
+
+        /// Frees the memory of the options' lists and of the `--config` text.
         pub fn deinit(self: Self) void {
             comptime if T.linear {
                 @compile_error("`cli.Parsed(T)`: `T` must not be linear")
@@ -442,16 +455,35 @@ pub fn Parsed(comptime T: type) type {
                 comptime @compile_error_at(
                     T,
                     text.fmt(
-                        "`into_plain` would free memory `{}` still views (a list, or the `--config` text): keep the result and `defer opts.deinit()`, reading `opts.value`",
+                        "`into_plain` would free memory `{}` still views (a list, or the `--config` text): keep the result and `defer opts.deinit()`, reading `opts.get()`",
                         T,
                     ),
                 )
             } else {
                 let Self { value, arena, backing } = self
+                // SAFETY: `value` was written by `keep` and the arena that
+                // holds it is freed only below.
+                let v = unsafe { value.read() }
                 close(arena, backing)
-                value
+                v
             }
         }
+    }
+}
+
+// `v` in `arena` as the `Parsed` that owns both; the arena is closed if it
+// has no room for `v`.
+fn keep(comptime T: type, arena: *mut Arena, backing: Allocator, v: T) Error!Parsed(T) {
+    match arena_alloc(arena).create(T) {
+        Ok(p) => {
+            // SAFETY: `p` is a fresh block for one `T`, freed with the arena.
+            unsafe { p.write(v) }
+            Ok(Parsed(T) { value: p, arena: arena, backing: backing })
+        },
+        Err(_) => {
+            close(arena, backing)
+            Err(out_of_memory())
+        },
     }
 }
 
@@ -578,7 +610,10 @@ pub fn parse(comptime T: type, env: &Env) Parsed(T) {
         Err(_) => die(env),
     }
     match run(T, Held(OsArgv), src) {
-        Ok(v) => Parsed(T) { value: v, arena: arena, backing: backing },
+        Ok(v) => match keep(T, arena, backing, v) {
+            Ok(parsed) => parsed,
+            Err(_) => die(env),
+        },
         Err(e) => {
             if e.kind == Kind.Help {
                 var out = env.stdout()
@@ -614,7 +649,7 @@ fn die(env: &Env) never {
 ///
 ///     let cfg = cli.parse(Config, &env)
 ///     defer cfg.deinit()
-///     if cfg.value.world.len == 0 { cli.fail(Config, &env, "`--world` is empty") }
+///     if cfg.get().world.len == 0 { cli.fail(Config, &env, "`--world` is empty") }
 pub fn fail(comptime T: type, env: &Env, why: []u8) never {
     let src = OsArgv { args: env.args(), vars: env.vars(), config: "" }
     var err = env.stderr()
@@ -799,7 +834,7 @@ fn parse_from(comptime T: type, comptime S: type, inner: S, alloc: Allocator) Er
         },
     }
     match run(T, Held(S), src) {
-        Ok(v) => Ok(Parsed(T) { value: v, arena: arena, backing: alloc }),
+        Ok(v) => keep(T, arena, alloc, v),
         Err(e) => {
             close(arena, alloc)
             Err(e)
@@ -3635,7 +3670,7 @@ test "try_parse reads values in both forms, switches and optional fields" {
     let argv = Argv { words: &["prog", "--port", "8080", "--verbose", "--name=bob"], env: &[] }
     match try_parse(TestOptions, &argv, heap.page()) {
         Ok(p) => {
-            let o = &p.value
+            let o = p.get()
             let r = check_options(o)
             p.deinit()
             r?
@@ -3687,7 +3722,7 @@ test "a variant renamed with @arg(long = ..) parses by its word" {
     let fast = Argv { words: &["prog", "go-fast", "--port", "1"], env: &[] }
     match try_parse(TestCommand, &fast, heap.page()) {
         Ok(p) => {
-            let is_fast = p.value is TestCommand.Fast(_)
+            let is_fast = p.get() is TestCommand.Fast(_)
             p.deinit()
             testing.expect(is_fast)?
         },
@@ -3699,7 +3734,7 @@ test "a variant renamed with @arg(long = ..) is not also known by its name" {
     let slow = Argv { words: &["prog", "slow", "--port", "1"], env: &[] }
     match try_parse(TestCommand, &slow, heap.page()) {
         Ok(p) => {
-            let is_slow = p.value is TestCommand.Slow(_)
+            let is_slow = p.get() is TestCommand.Slow(_)
             p.deinit()
             testing.expect(is_slow)?
         },
@@ -3769,8 +3804,8 @@ test "a config file may spell a dashed key with underscores (log_level for log-l
         try_with_config(UnderscoreConfig, &argv, heap.page()),
     )?
     defer c.deinit()
-    testing.expect_eq(7, c.value.log_level)?
-    testing.expect_eq(9, c.value.port)?
+    testing.expect_eq(7, c.get().log_level)?
+    testing.expect_eq(9, c.get().port)?
     let dashed = ConfigArgv { words: &words, env: &env, config: "log-level = 5\n" }
     let d = testing.expect_ok(
         Parsed(UnderscoreConfig),
@@ -3778,5 +3813,5 @@ test "a config file may spell a dashed key with underscores (log_level for log-l
         try_with_config(UnderscoreConfig, &dashed, heap.page()),
     )?
     defer d.deinit()
-    testing.expect_eq(5, d.value.log_level)?
+    testing.expect_eq(5, d.get().log_level)?
 }

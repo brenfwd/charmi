@@ -63,7 +63,7 @@ Options:
 ```
 
 - Subcommands are an enum of structs: `match cli.parse(Command, &env).into_plain() { .Serve(s) => .., .Status => .. }`.
-- `parse` returns a `cli.Parsed(T)`: options that hold a list or read `--config` keep memory, so write `let opts = cli.parse(T, &env)`, `defer opts.deinit()` and read `opts.value`; `into_plain()` is for options that own none.
+- `parse` returns a `cli.Parsed(T)`: options that hold a list or read `--config` keep memory, so write `let opts = cli.parse(T, &env)`, `defer opts.deinit()` and read `opts.get()`; `into_plain()` is for options that own none.
 - In tests, `cli.try_parse(T, &cli.Argv { words: &["prog", "--port", "1"], env: &[] }, alloc)` returns an error value
   instead of exiting.
 
