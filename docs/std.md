@@ -398,6 +398,22 @@ header names and keywords with `eq_ignore_case(a, b)`, and reads a digit with
 UTF-8 passes through.  It is the only ASCII family (no `u32` forms in `std.str.parse`); trimming is
 `Str.trim` in `std.str`.
 
+Bytes that need not be UTF-8 (command output, preprocessor output, binary records) have the `Str` family as free
+functions of `std.str` on `[]u8` (lane std-bytes-scan): `str.lines(b)` (split at `\n`, one trailing `\r` dropped, no
+piece after a final `\n`), `str.split(b, b',')` (`n` separators give `n + 1` pieces) and `str.split_terminator(b, 0)`
+(no piece after a final separator; `Str.split_terminator` too) are iterators of `[]u8` views of `b`, used with
+`for piece in ...`; a piece borrows `b`, not the iterator, so it may be kept past the loop.  `str.trim`,
+`trim_start` and `trim_end` drop ASCII whitespace.  `std.mem` adds, for any slice, `last_index_of(s, x)`,
+`last_index_of_slice(s, part)` (beside `index_of` / `index_of_slice`) and `skip_while(s, pred)`, the rest of `s` after
+the leading elements `pred` holds for (`mem.skip_while(line, ascii.is_space)`; `pred` may be a capturing closure).
+
+```charmi
+for line in str.lines(output) {                  // `git status --porcelain` bytes
+    let path = str.trim(mem.skip_while(line, fn (c: u8) bool { c != b' ' }))
+    let base = path.slice((mem.last_index_of(path, b'/') ?? usize.MAX) +% 1, path.len) ?? path
+}
+```
+
 ```charmi
 import std.ascii
 import std.str.String                        // `String.init(alloc)`; `Str` is `std.str.Str`
