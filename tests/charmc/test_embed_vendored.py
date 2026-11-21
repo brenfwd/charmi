@@ -157,6 +157,36 @@ class EmbeddedStdTests(unittest.TestCase):
             self.assertEqual(os.stat(complete).st_mtime_ns, stamp)  # a second run does not extract again
             self.assertFalse([n for n in os.listdir(cache) if ".stage-" in n])
 
+    def test_a_repacked_std_of_the_same_version_is_extracted_afresh(self) -> None:
+        # The extracted std is keyed by the pack's content, not the charmc version: a newer release of one
+        # version must not compile against the std the previous one extracted.
+        _compiler.pin_tool_caches()
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "bin", "charmc")
+            os.makedirs(os.path.dirname(exe))
+            shutil.copy(_compiler.command()[0], exe)
+            src = os.path.join(d, "hello.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(HELLO)
+            changed_std = os.path.join(d, "changed-std")  # not `std`: charmc would find it above the cwd
+            shutil.copytree(embed_vendored.STD_SRC, changed_std)
+            with open(os.path.join(changed_std, "zz_marker.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub const MARK: u8 = 1\n")
+            cache = os.path.join(d, "cache", "charmi")
+            for name, std_src in (("old", embed_vendored.STD_SRC), ("new", changed_std)):
+                pack = os.path.join(d, "pack-" + name)
+                embed_vendored.pack_std(pack, std_src)
+                env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), CHARMI_STD_PACK=pack)
+                env.pop("CHARMI_STDLIB", None)
+                args = [exe, "build", src, "-o", os.path.join(d, "hello-" + name)]
+                p = subprocess.run(args, env=env, cwd=d, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+                self.assertEqual(p.returncode, 0, p.stderr)
+            std = sorted(n for n in os.listdir(cache) if n.startswith("std-") and not n.endswith(".lock"))
+            names = [embed_vendored.std_cache_name(os.path.join(d, "pack-" + n)) for n in ("old", "new")]
+            self.assertEqual(std, sorted(names))
+            self.assertFalse(os.path.isfile(os.path.join(cache, names[0], "zz_marker.charmi")))
+            self.assertTrue(os.path.isfile(os.path.join(cache, names[1], "zz_marker.charmi")))
+
 
 @contextlib.contextmanager
 def _staged_std() -> Iterator[None]:
@@ -190,12 +220,6 @@ def _assert_no_std_above(tc: unittest.TestCase, path: str) -> None:
         cur = parent
 
 
-def _charmc_version(exe: str) -> str:
-    p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60, check=True)
-    parts = p.stdout.strip().split()
-    if len(parts) < 2 or parts[0] != "charmi":
-        raise AssertionError(f"unexpected --version output: {p.stdout!r}")
-    return parts[1]
 
 
 def _isolated_env(home: str, xdg_cache: str | None) -> dict[str, str]:
@@ -209,10 +233,10 @@ def _isolated_env(home: str, xdg_cache: str | None) -> dict[str, str]:
     return env
 
 
-def _assert_std_extracted(tc: unittest.TestCase, charmi_cache: str, version: str) -> str:
+def _assert_std_extracted(tc: unittest.TestCase, charmi_cache: str, std_name: str) -> str:
     entries = os.listdir(charmi_cache)
     std_dirs = [n for n in entries if n.startswith("std-") and not n.endswith(".lock")]
-    tc.assertEqual(std_dirs, [f"std-{version}"], entries)
+    tc.assertEqual(std_dirs, [std_name], entries)
     tc.assertFalse([n for n in entries if ".stage-" in n or ".old-" in n], entries)
     extracted = os.path.join(charmi_cache, std_dirs[0])
     complete = os.path.join(extracted, "COMPLETE")
@@ -229,7 +253,7 @@ class StagedStdTests(unittest.TestCase):
 
     _tmp: tempfile.TemporaryDirectory[str]
     _exe: str
-    _version: str
+    _std_name: str
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -248,9 +272,9 @@ class StagedStdTests(unittest.TestCase):
                          os.path.join(ROOT, "std"), "-o", cls._exe, *link]
                 p = subprocess.run(build, cwd=os.path.join(ROOT, "charmc"), capture_output=True, text=True,
                                    timeout=1800, check=False)
+                cls._std_name = embed_vendored.std_cache_name(embed_vendored.STD_STAGE_DIR)
             if p.returncode != 0:
                 raise AssertionError(f"failed to build embedded-std charmc:\n{p.stderr[-2000:]}")
-            cls._version = _charmc_version(cls._exe)
         except BaseException:
             cls._tmp.cleanup()
             raise
@@ -277,7 +301,7 @@ class StagedStdTests(unittest.TestCase):
             run1 = subprocess.run([out1], capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(run1.returncode, 0, run1.stderr)
             self.assertEqual(run1.stdout, "Hello, Charmi!\n")
-            complete = _assert_std_extracted(self, os.path.join(cache, "charmi"), self._version)
+            complete = _assert_std_extracted(self, os.path.join(cache, "charmi"), self._std_name)
             stamp = os.stat(complete).st_mtime_ns
             out2 = os.path.join(work, "hello2")
             p2 = subprocess.run([self._exe, "build", src, "-o", out2], env=env, cwd=work, capture_output=True,
@@ -305,7 +329,7 @@ class StagedStdTests(unittest.TestCase):
             run = subprocess.run([out], capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout, "Hello, Charmi!\n")
-            _assert_std_extracted(self, os.path.join(home, ".cache", "charmi"), self._version)
+            _assert_std_extracted(self, os.path.join(home, ".cache", "charmi"), self._std_name)
 
     def test_stdlib_flag_overrides_embedded_std(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -328,13 +352,13 @@ class StagedStdTests(unittest.TestCase):
             run = subprocess.run([out], capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout, "from-stdlib-override\n")
-            extracted = os.path.join(cache, "charmi", f"std-{self._version}")
+            extracted = os.path.join(cache, "charmi", self._std_name)
             self.assertFalse(os.path.exists(extracted), "--stdlib should not trigger embedded std extraction")
             # Without --stdlib, embedded std is extracted and lacks override_probe.
             p_embedded = subprocess.run([self._exe, "build", src, "-o", os.path.join(work, "probe_fail")],
                                         env=env, cwd=work, capture_output=True, text=True, timeout=TIMEOUT, check=False)
             self.assertNotEqual(p_embedded.returncode, 0)
-            _assert_std_extracted(self, os.path.join(cache, "charmi"), self._version)
+            _assert_std_extracted(self, os.path.join(cache, "charmi"), self._std_name)
 
 
 def _real_pack(out: str) -> bool:

@@ -905,31 +905,48 @@ pub fn is_zig_cc(cc: []u8) bool { cheaders.is_zig_cc(cc) }
 /// `B` (every comma splits, `-Wl,--opt=a,b` too; empty pieces are dropped), `-Xlinker W` is `W`,
 /// the driver-only `-pthread` / `-static` / `-nostdlib` / `-nostartfiles` are dropped.
 fn add_linker_args(cmd: &mut List(u8), args: []u8) AllocError!void {
+    add_linker_args_except(cmd, args, "")
+}
+
+const WL_PREFIX: []u8 = "-Wl,"
+const COMMA: u8 = 44
+/// An ELF-only linker option the Linux-oriented link arguments may carry; ld64.lld rejects it.
+const ELF_ONLY_BUILD_ID: []u8 = "--build-id"
+
+/// add_linker_args, dropping each linker word that starts with `dropped` (nothing when it is empty).
+fn add_linker_args_except(cmd: &mut List(u8), args: []u8, dropped: []u8) AllocError!void {
     var k: usize = 0
     while k < cheaders.word_count(args) {
         let a = cheaders.word_at(args, k)
         k = k +% 1
         if a == "-Xlinker" {
-            if k < cheaders.word_count(args) { add_word(cmd, cheaders.word_at(args, k))? }
+            if k < cheaders.word_count(args) {
+                add_linker_word(cmd, cheaders.word_at(args, k), dropped)?
+            }
             k = k +% 1
             continue
         }
         if one_of(a, &DRIVER_ONLY_FLAGS) or driver_only_prefixed(a) { continue }
-        if not mem.starts_with(a, "-Wl,") {
-            add_word(cmd, a)?
+        if not mem.starts_with(a, WL_PREFIX) {
+            add_linker_word(cmd, a, dropped)?
             continue
         }
-        var from: usize = 4
-        var i: usize = 4
+        var from = WL_PREFIX.len
+        var i = WL_PREFIX.len
         while i <= a.len {
-            if i == a.len or at(a, i) == 44 {
-                if i > from { add_word(cmd, sub(a, from, i))? }
+            if i == a.len or at(a, i) == COMMA {
+                if i > from { add_linker_word(cmd, sub(a, from, i), dropped)? }
                 from = i +% 1
             }
             i = i +% 1
         }
     }
     Ok()
+}
+
+fn add_linker_word(cmd: &mut List(u8), w: []u8, dropped: []u8) AllocError!void {
+    if dropped.len > 0 and mem.starts_with(w, dropped) { return Ok() }
+    add_word(cmd, w)
 }
 
 /// A clang driver flag that names the linker or a program directory (`tools/llvm_config.py`'s `-B<bindir>
@@ -1024,43 +1041,6 @@ pub fn static_link_command(
     add_link_inputs(cmd, l, arch, obj_path, link_args, libs, lld)
 }
 
-/// The `ld.lld` words (NUL words into `cmd`, the first the program name) that link `obj_path` into the static
-/// executable `output` against `libc_dir`, for charmc's in-process lld (lld.charmi); with `stub_path` a static-PIE
-/// (with RELR, D-3315).  `lto_args` (NUL words) are added before the inputs (`--release`'s full LTO).
-fn add_macos_linker_args(cmd: &mut List(u8), args: []u8) AllocError!void {
-    var k: usize = 0
-    while k < cheaders.word_count(args) {
-        let a = cheaders.word_at(args, k)
-        k = k +% 1
-        if a == "-Xlinker" {
-            if k < cheaders.word_count(args) {
-                let next = cheaders.word_at(args, k)
-                if not mem.starts_with(next, "--build-id") { add_word(cmd, next)? }
-            }
-            k = k +% 1
-            continue
-        }
-        if one_of(a, &DRIVER_ONLY_FLAGS) or driver_only_prefixed(a) { continue }
-        if not mem.starts_with(a, "-Wl,") {
-            if not mem.starts_with(a, "--build-id") { add_word(cmd, a)? }
-            continue
-        }
-        var from: usize = 4
-        var i: usize = 4
-        while i <= a.len {
-            if i == a.len or at(a, i) == 44 {
-                if i > from {
-                    let part = sub(a, from, i)
-                    if not mem.starts_with(part, "--build-id") { add_word(cmd, part)? }
-                }
-                from = i +% 1
-            }
-            i = i +% 1
-        }
-    }
-    Ok()
-}
-
 /// Builds the `ld64.lld` argument list (NUL-separated) for an in-process Mach-O link.
 pub fn macos_lld_link_command(
     arch: []u8,
@@ -1099,7 +1079,7 @@ pub fn macos_lld_link_command(
     add_word(cmd, "-o")?
     add_word(cmd, output)?
     add_word(cmd, obj_path)?
-    add_macos_linker_args(cmd, link_args)?
+    add_linker_args_except(cmd, link_args, ELF_ONLY_BUILD_ID)?
     if overlay_lib.len > 0 { add_word(cmd, overlay_lib)? }
     var k: usize = 0
     while k < cheaders.word_count(libs) {
@@ -1113,6 +1093,9 @@ pub fn macos_lld_link_command(
     Ok()
 }
 
+/// The `ld.lld` words (NUL words into `cmd`, the first the program name) that link `obj_path` into the static
+/// executable `output` against `libc_dir`, for charmc's in-process lld (lld.charmi); with `stub_path` a static-PIE
+/// (with RELR, D-3315).  `lto_args` (NUL words) are added before the inputs (`--release`'s full LTO).
 pub fn lld_link_command(
     libc_dir: []u8,
     arch: []u8,
@@ -2083,6 +2066,31 @@ test "the in-process lld drops the driver's linker choice and keeps lld's -B opt
         "-B/opt/llvm/bin\x00-fuse-ld=lld\x00-Bstatic\x00-Wl,--start-group,x.a\x00-pthread\x00",
     )?
     testing.expect(cmd.as_slice() == "-Bstatic\x00--start-group\x00x.a\x00")?
+}
+
+test "the Mach-O link drops ELF-only --build-id in every spelling and links only libSystem past the overlay" {
+    var cmd = List(u8).init(heap.page())
+    defer cmd.deinit()
+    macos_lld_link_command(
+        "aarch64",
+        "11.0",
+        "",
+        "",
+        "",
+        "a.o",
+        "a",
+        "-Wl,--build-id=sha1,-x\x00-Xlinker\x00--build-id\x00--build-id=none\x00-Lv\x00",
+        "m\x00sqlite3\x00",
+        "ovl.a",
+        "",
+        &mut cmd,
+    )?
+    let head =
+        "ld64.lld\x00-arch\x00arm64\x00-platform_version\x00macos\x0011.0\x0011.0\x00-dead_strip\x00"
+    let tail =
+        "-adhoc_codesign\x00-reproducible\x00-o\x00a\x00a.o\x00-x\x00-Lv\x00ovl.a\x00-lsqlite3\x00-lSystem\x00"
+    testing.expect(cmd.len() == head.len + tail.len)?
+    testing.expect(mem.starts_with(cmd.as_slice(), head) and mem.ends_with(cmd.as_slice(), tail))?
 }
 
 test "only libraries outside the C library and the vendored ones are system libraries" {

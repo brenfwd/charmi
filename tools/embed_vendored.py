@@ -144,6 +144,31 @@ def pack_std(out: str, src: str = STD_SRC) -> None:
         write_entry(entry, out)
 
 
+# charmc's vendored_embed.STD_DIR_PREFIX and STD_DIGEST_HEX.
+STD_DIR_PREFIX = "std-"
+STD_DIGEST_HEX = 16
+
+
+def std_cache_name(pack_dir: str) -> str:
+    """The cache directory charmc extracts the std pack in ``pack_dir`` into: ``std-`` and the first hex digits of
+    SHA-256 of its chunks' concatenated stream (vendored_embed.std_dir)."""
+    h = hashlib.sha256()
+    for f in sorted(n for n in os.listdir(pack_dir) if n.startswith(STD_ENTRY + SUFFIX)):
+        with open(os.path.join(pack_dir, f), "rb") as fh:
+            h.update(fh.read())
+    return STD_DIR_PREFIX + h.hexdigest()[:STD_DIGEST_HEX]
+
+
+def std_manifest_lines(std_dir: str) -> list[str]:
+    """MANIFEST.txt lines for every chunk of ``std.cvp.NNN`` in ``std_dir`` (not only the first)."""
+    lines = []
+    for f in sorted(os.listdir(std_dir)):
+        if f.startswith(STD_ENTRY + SUFFIX):
+            with open(os.path.join(std_dir, f), "rb") as fh:
+                lines.append(f"std/{f} {hashlib.sha256(fh.read()).hexdigest()}\n")
+    return lines
+
+
 def clear() -> None:
     shutil.rmtree(STD_STAGE_DIR, ignore_errors=True)
     os.makedirs(STD_STAGE_DIR)
@@ -190,8 +215,7 @@ def stage(packs: list[str]) -> int:
                 shutil.copyfile(src, os.path.join(STAGE_DIR, target, f))
                 with open(src, "rb") as fh:
                     lines.append(f"{target}/{f} {hashlib.sha256(fh.read()).hexdigest()}\n")
-    with open(os.path.join(STD_STAGE_DIR, STD_ENTRY + SUFFIX + "000"), "rb") as fh:
-        lines.append(f"std/{STD_ENTRY}{SUFFIX}000 {hashlib.sha256(fh.read()).hexdigest()}\n")
+    lines += std_manifest_lines(STD_STAGE_DIR)
     with open(os.path.join(STAGE_DIR, "MANIFEST.txt"), "w", encoding="utf-8") as f:
         f.writelines(sorted(lines))
     print(f"embed_vendored: staged {len(lines)} chunks into {os.path.relpath(STAGE_DIR, ROOT)}")
