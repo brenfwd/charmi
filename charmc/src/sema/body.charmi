@@ -49,7 +49,7 @@ pub const AliasShadow = struct {
 pub const LentBody = linear struct {
     /// The body's pipeline topics (D-134), copied in and back.
     pub mut topics: List(TopicCtx),
-    /// The body's closure topic (`BodyVars.closure_topic_on` / `closure_topic`).
+    /// The body's closure topic (`BodyClosure.topic_on` / `topic`).
     pub mut closure_topic_on: bool,
     pub mut closure_topic: TopicCtx,
     /// The body's `BodyVars.next_id` while one of its types is evaluated by `fnbody.eval_type` (`ids.NONE`: none),
@@ -113,7 +113,7 @@ pub fn loop_ctx(node: hir.ExprId, is_loop: bool, expected: ?TypeId, block_base: 
 const NO_SPAN: Span = Span { file: ids.NONE, start: 0, end: 0, expansion: ids.NONE }
 
 /// A pipeline's topic `_` (D-134).
-/// No topic (`closure_topic_on` false).
+/// No topic (`BodyClosure.topic_on` false).
 pub const NO_TOPIC: TopicCtx = TopicCtx {
     op_span: NO_SPAN,
     lhs_text: Text { start: 0, len: 0 },
@@ -343,17 +343,154 @@ pub const BodyResults = struct {
     }
 }
 
+/// The patterns a body's check is binding and what they narrowed (`bc.pats`, 8zb 4a.5).
+pub const BodyPats = linear struct {
+    // TEMP(8k): the names a pattern binds and the ones it may reuse, as ranges of `entries`
+    // (sema/pattern.charmi); `reuse_on` says whether a reuse range is set.
+    pub mut reuse_on: bool,
+    pub mut reuse_start: u32,
+    pub mut reuse_len: u32,
+    pub mut bound_start: u32,
+    pub mut entries: List(PatEntry),
+    /// The names a `let .. else` pattern binds, while its `else` block is checked (an N001 there says why, D-1640).
+    pub mut let_else_hidden: List(Sym),
+    /// The names an `if .. is` pattern binds, while the `else` branch is checked (an N001 there says why, D-2714).
+    pub mut is_test_hidden: List(Sym),
+    /// The bindings a `match &mut` pattern made `&` because their field is read-only here (D-2740): a write through
+    /// one says which field and offers `pub mut`.
+    pub mut read_only_binds: List(ReadOnlyBind),
+    pub mut narrowed: List((TypeId, TypeId)),
+    /// The `else |other|` names of the `let .. else` statements checked so far (D-2745).
+    pub mut else_narrowed: List(ElseNarrowed),
+
+    pub fn init(alloc: Allocator) BodyPats {
+        BodyPats {
+            reuse_on: false,
+            reuse_start: 0,
+            reuse_len: 0,
+            bound_start: 0,
+            entries: List(PatEntry).init(alloc),
+            let_else_hidden: List(Sym).init(alloc),
+            is_test_hidden: List(Sym).init(alloc),
+            read_only_binds: List(ReadOnlyBind).init(alloc),
+            narrowed: List((TypeId, TypeId)).init(alloc),
+            else_narrowed: List(ElseNarrowed).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let BodyPats {
+            reuse_on: _,
+            reuse_start: _,
+            reuse_len: _,
+            bound_start: _,
+            entries,
+            let_else_hidden,
+            is_test_hidden,
+            read_only_binds,
+            narrowed,
+            else_narrowed,
+        } = self
+        entries.deinit()
+        let_else_hidden.deinit()
+        is_test_hidden.deinit()
+        read_only_binds.deinit()
+        narrowed.deinit()
+        else_narrowed.deinit()
+    }
+}
+
+/// The closure being checked, its captures and the pipeline topics in scope (`bc.closure`, 8zb 4a.5).
+pub const BodyClosure = linear struct {
+    /// The closure's struct type (None: not checking a closure).
+    pub mut struct_ty: ?TypeId,
+    /// The inferred error set of the closure being checked, whose result is written `!T` (D-1832); `None` otherwise.
+    pub mut err_set: ?TypeId,
+    /// The `E` of the `fn(..) E!T` a `!T` closure is checked against, whose `.V(..)` it may build (D-1832); `None`.
+    pub mut expected_error: ?TypeId,
+    /// The closure bound (`F` of `comptime F: fn(..) R`) whose type the closure argument being checked is expected to
+    /// have, read by the closure's result notes (D-2732); `None` otherwise.
+    pub mut bound: ?Text,
+    /// `results.body` is checked against a `fn(..) _` bound (else no expected `fn` type).
+    pub mut bound_infer: bool,
+    /// charmi0's `closure_topic is not None`.
+    pub mut topic_on: bool,
+    /// The topic a `_` in this closure body would refer to (the enclosing
+    /// checker's, copied: a use of it is T035, so its count never matters).
+    pub mut topic: TopicCtx,
+    pub mut capture_locals: OrderedSet(LocalId),
+    /// The body's pipeline topics (D-134).
+    pub mut topics: List(TopicCtx),
+    pub mut topic_depth: OrderedMap(LocalId, u32),
+
+    pub fn init(alloc: Allocator) BodyClosure {
+        BodyClosure {
+            struct_ty: None,
+            err_set: None,
+            expected_error: None,
+            bound: None,
+            bound_infer: false,
+            topic_on: false,
+            topic: NO_TOPIC,
+            capture_locals: OrderedSet(LocalId).init(alloc),
+            topics: List(TopicCtx).init(alloc),
+            topic_depth: OrderedMap(LocalId, u32).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let BodyClosure {
+            struct_ty: _,
+            err_set: _,
+            expected_error: _,
+            bound: _,
+            bound_infer: _,
+            topic_on: _,
+            topic: _,
+            capture_locals,
+            topics,
+            topic_depth,
+        } = self
+        capture_locals.deinit()
+        topics.deinit()
+        topic_depth.deinit()
+    }
+}
+
+/// The body's local scopes and locals (`bc.scopes`, 8zb 4a.5).
+pub const BodyScopes = linear struct {
+    /// The innermost local scope (None: not in one).
+    pub mut current: ?ScopeId,
+    // TEMP(8h): `hfn.locals` while the body is checked (a list; the HIR
+    // function's `IdRun` is made when the body is done).
+    pub mut fn_locals: List(LocalId),
+    pub mut repeat_elems: OrderedSet(LocalId),
+    pub mut type_expr_locals: OrderedMap(LocalId, hir.ExprId),
+
+    pub fn init(alloc: Allocator) BodyScopes {
+        BodyScopes {
+            current: None,
+            fn_locals: List(LocalId).init(alloc),
+            repeat_elems: OrderedSet(LocalId).init(alloc),
+            type_expr_locals: OrderedMap(LocalId, hir.ExprId).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let BodyScopes { current: _, fn_locals, repeat_elems, type_expr_locals } = self
+        fn_locals.deinit()
+        repeat_elems.deinit()
+        type_expr_locals.deinit()
+    }
+}
+
 pub const BodyVars = struct {
     pub sym: ?SymId,
     pub hfn: ?hir.FnId,
     pub owner: ?TypeId,
-    /// The innermost local scope (None: not in one).
-    pub scope: ?ScopeId,
     pub unsafe_depth: u32,
     pub mask_cond_reported: bool,
     pub dead_foreign: u32,
-    pub pat_reuse_on: bool,
-    pub closure_struct: ?TypeId,
     /// The expected type of the `T.name` field expression being checked
     /// (None: none): a payload variant named there is a function
     /// value when a function is expected or nothing is (D-1651).
@@ -364,20 +501,6 @@ pub const BodyVars = struct {
     /// The arguments tuple of the last `x.f(a, b)` rewritten through a method family (decision method-family), so
     /// that `aggregates.check_tuple` reports a wrong count as the call's arity error, at `f`.
     pub family_args: ?FamilyArgs,
-    /// The inferred error set of the closure being checked, whose result is written `!T` (D-1832); `None` otherwise.
-    pub closure_set: ?TypeId,
-    /// The `E` of the `fn(..) E!T` a `!T` closure is checked against, whose `.V(..)` it may build (D-1832); `None`.
-    pub closure_expected_error: ?TypeId,
-    /// The closure bound (`F` of `comptime F: fn(..) R`) whose type the closure argument being checked is expected to
-    /// have, read by the closure's result notes (D-2732); `None` otherwise.
-    pub closure_bound: ?Text,
-    /// `results.body` is checked against a `fn(..) _` bound (else no expected `fn` type).
-    pub closure_bound_infer: bool,
-    /// charmi0's `closure_topic is not None`.
-    pub closure_topic_on: bool,
-    /// The topic a `_` in this closure body would refer to (the enclosing
-    /// checker's, copied: a use of it is T035, so its count never matters).
-    pub closure_topic: TopicCtx,
     pub pending_call: ?NodeId,
     pub precheck: bool,
     pub ct_stopped: bool,
@@ -398,14 +521,9 @@ pub const BodyVars = struct {
     pub raw_param_text: Text,
     pub unrolled: u32,
     pub next_id: u32,
-    // TEMP(8k): `pat_reuse` / `pat_bound` as ranges of `pat_entries`
-    // (sema/pattern.charmi); `pat_reuse_on` says whether a reuse range is set.
-    pub pat_reuse_start: u32,
-    pub pat_reuse_len: u32,
-    pub pat_bound_start: u32,
 }
 
-/// TEMP(8k): an entry of `pat_bound` / `pat_reuse`: (name, hygiene) -> local.
+/// TEMP(8k): an entry of a pattern's bound or reused names (`BodyPats`): (name, hygiene) -> local.
 pub const PatEntry = struct {
     pub name: Sym,
     pub hygiene: u32,
@@ -421,48 +539,25 @@ pub const ElseNarrowed = struct {
     pub pats: hir.IdRun,
 }
 
-/// What `coerce.index_operand` does with `BodyChecker.index_log`: a
+/// What `coerce.index_operand` does with `BodyPlaces.index_log`: a
 /// `&mut self` method on a `List` element checks its receiver twice, and
 /// an index with an effect (`xs[xs.len() - 1].bump()`) is checked once,
 /// recorded in the first check and reused in the second (D-2632).
 pub const IndexLog = enum { Off, Record, Reuse }
 
-/// charmi0's `BodyChecker` (sema.py ~12257).
+/// charmi0's `BodyChecker` (sema.py ~12257), split into owners (8zb 4a): `v` holds the body's identity and the
+/// flags no owner claims.
 pub const BodyChecker = linear struct {
     pub mut v: BodyVars,
     pub mut ct: CtRegion,
     pub mut exits: BodyExits,
     pub mut places: BodyPlaces,
     pub mut results: BodyResults,
+    pub mut pats: BodyPats,
+    pub mut closure: BodyClosure,
+    pub mut scopes: BodyScopes,
     pub mut features: OrderedSet(Sym),
     pub mut foreign_false: List(hir.ExprId),
-    pub mut pat_reuse: OrderedMap(Sym, LocalId),
-    pub mut pat_bound: OrderedMap(Sym, LocalId),
-    pub mut capture_locals: OrderedSet(LocalId),
-    pub mut topics: List(TopicCtx),
-    pub mut topic_depth: OrderedMap(LocalId, u32),
-    pub type_expr_locals: OrderedMap(LocalId, hir.ExprId),
-    pub mut narrowed: List((TypeId, TypeId)),
-    pub mut repeat_elems: OrderedSet(LocalId),
-    // TEMP(8h): 8g's `R.LocalScope` as an arena of this body until resolve
-    // has one: `scope_parents[s]` is scope s's parent (None: a root),
-    // `scope_names` maps (s << 32 | name) to the local.
-    pub mut scope_parents: List(?ScopeId),
-    pub mut scope_names: OrderedMap(u64, LocalId),
-    // TEMP(8h): `hfn.locals` while the body is checked (a list; the HIR
-    // function's `IdRun` is made when the body is done).
-    pub mut fn_locals: List(LocalId),
-    // TEMP(8k): the backing store of `pat_bound` / `pat_reuse`.
-    pub mut pat_entries: List(PatEntry),
-    /// The names a `let .. else` pattern binds, while its `else` block is checked (an N001 there says why, D-1640).
-    pub mut let_else_hidden: List(Sym),
-    /// The names an `if .. is` pattern binds, while the `else` branch is checked (an N001 there says why, D-2714).
-    pub mut is_test_hidden: List(Sym),
-    /// The `else |other|` names of the `let .. else` statements checked so far (D-2745).
-    pub mut else_narrowed: List(ElseNarrowed),
-    /// The bindings a `match &mut` pattern made `&` because their field is read-only here (D-2740): a write through
-    /// one says which field and offers `pub mut`.
-    pub mut read_only_binds: List(ReadOnlyBind),
     // TEMP(8h): what `enter_ct_region` saved, for callers holding a u32
     // handle (sema/pending.charmi).
     pub mut ct_saved: List(CtSaved),
@@ -487,21 +582,12 @@ pub const BodyChecker = linear struct {
                 sym: sym,
                 hfn: hfn,
                 owner: owner,
-                scope: None,
                 unsafe_depth: 0,
                 mask_cond_reported: false,
                 dead_foreign: 0,
-                pat_reuse_on: false,
-                closure_struct: None,
                 ctor_expected: None,
                 retry_literal_as_str: false,
                 family_args: None,
-                closure_set: None,
-                closure_expected_error: None,
-                closure_bound: None,
-                closure_bound_infer: false,
-                closure_topic_on: false,
-                closure_topic: NO_TOPIC,
                 pending_call: None,
                 precheck: false,
                 ct_stopped: false,
@@ -519,32 +605,16 @@ pub const BodyChecker = linear struct {
                 raw_param_text: Text { start: 0, len: 0 },
                 unrolled: 0,
                 next_id: next_id,
-                pat_reuse_start: 0,
-                pat_reuse_len: 0,
-                pat_bound_start: 0,
             },
             ct: CtRegion.none(),
             exits: BodyExits.init(alloc),
             places: BodyPlaces.init(alloc),
             results: BodyResults.none(),
+            pats: BodyPats.init(alloc),
+            closure: BodyClosure.init(alloc),
+            scopes: BodyScopes.init(alloc),
             features: OrderedSet(Sym).init(alloc),
             foreign_false: List(hir.ExprId).init(alloc),
-            pat_reuse: OrderedMap(Sym, LocalId).init(alloc),
-            pat_bound: OrderedMap(Sym, LocalId).init(alloc),
-            capture_locals: OrderedSet(LocalId).init(alloc),
-            topics: List(TopicCtx).init(alloc),
-            topic_depth: OrderedMap(LocalId, u32).init(alloc),
-            type_expr_locals: OrderedMap(LocalId, hir.ExprId).init(alloc),
-            narrowed: List((TypeId, TypeId)).init(alloc),
-            repeat_elems: OrderedSet(LocalId).init(alloc),
-            scope_parents: List(?ScopeId).init(alloc),
-            scope_names: OrderedMap(u64, LocalId).init(alloc),
-            fn_locals: List(LocalId).init(alloc),
-            pat_entries: List(PatEntry).init(alloc),
-            let_else_hidden: List(Sym).init(alloc),
-            is_test_hidden: List(Sym).init(alloc),
-            else_narrowed: List(ElseNarrowed).init(alloc),
-            read_only_binds: List(ReadOnlyBind).init(alloc),
             ct_saved: List(CtSaved).init(alloc),
             alias_uses: List(u32).init(alloc),
             alias_shadows: List(AliasShadow).init(alloc),
@@ -559,24 +629,11 @@ pub const BodyChecker = linear struct {
             exits,
             places,
             results: _,
+            pats,
+            closure,
+            scopes,
             features,
             foreign_false,
-            pat_reuse,
-            pat_bound,
-            capture_locals,
-            topics,
-            topic_depth,
-            type_expr_locals,
-            narrowed,
-            repeat_elems,
-            scope_parents,
-            scope_names,
-            fn_locals,
-            pat_entries,
-            let_else_hidden,
-            is_test_hidden,
-            else_narrowed,
-            read_only_binds,
             ct_saved,
             alias_uses,
             alias_shadows,
@@ -584,33 +641,14 @@ pub const BodyChecker = linear struct {
         } = self
         exits.deinit()
         places.deinit()
+        pats.deinit()
+        closure.deinit()
+        scopes.deinit()
         features.deinit()
         foreign_false.deinit()
-        pat_reuse.deinit()
-        pat_bound.deinit()
-        capture_locals.deinit()
-        topics.deinit()
-        topic_depth.deinit()
-        type_expr_locals.deinit()
-        narrowed.deinit()
-        repeat_elems.deinit()
-        scope_parents.deinit()
-        scope_names.deinit()
-        fn_locals.deinit()
-        pat_entries.deinit()
-        let_else_hidden.deinit()
-        is_test_hidden.deinit()
-        else_narrowed.deinit()
-        read_only_binds.deinit()
         ct_saved.deinit()
         alias_uses.deinit()
         alias_shadows.deinit()
-    }
-
-    // Accessors (D-700).
-
-    pub fn type_expr_locals(self: &mut Self) &mut OrderedMap(LocalId, hir.ExprId) {
-        &mut self.type_expr_locals
     }
 }
 

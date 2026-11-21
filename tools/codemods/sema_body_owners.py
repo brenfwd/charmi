@@ -52,6 +52,38 @@ STAGES: dict[str, dict[str, list[Field]]] = {
             ("coalesce_rhs", IN_VARS, "coalesce_rhs"),
         ],
     },
+    "4a.5": {
+        "pats": [
+            ("pat_reuse_on", IN_VARS, "reuse_on"),
+            ("pat_reuse_start", IN_VARS, "reuse_start"),
+            ("pat_reuse_len", IN_VARS, "reuse_len"),
+            ("pat_bound_start", IN_VARS, "bound_start"),
+            ("pat_entries", ON_CHECKER, "entries"),
+            ("let_else_hidden", ON_CHECKER, "let_else_hidden"),
+            ("is_test_hidden", ON_CHECKER, "is_test_hidden"),
+            ("read_only_binds", ON_CHECKER, "read_only_binds"),
+            ("narrowed", ON_CHECKER, "narrowed"),
+            ("else_narrowed", ON_CHECKER, "else_narrowed"),
+        ],
+        "closure": [
+            ("closure_struct", IN_VARS, "struct_ty"),
+            ("closure_set", IN_VARS, "err_set"),
+            ("closure_expected_error", IN_VARS, "expected_error"),
+            ("closure_bound", IN_VARS, "bound"),
+            ("closure_bound_infer", IN_VARS, "bound_infer"),
+            ("closure_topic_on", IN_VARS, "topic_on"),
+            ("closure_topic", IN_VARS, "topic"),
+            ("capture_locals", ON_CHECKER, "capture_locals"),
+            ("topics", ON_CHECKER, "topics"),
+            ("topic_depth", ON_CHECKER, "topic_depth"),
+        ],
+        "scopes": [
+            ("scope", IN_VARS, "current"),
+            ("fn_locals", ON_CHECKER, "fn_locals"),
+            ("repeat_elems", ON_CHECKER, "repeat_elems"),
+            ("type_expr_locals", ON_CHECKER, "type_expr_locals"),
+        ],
+    },
 }
 
 

@@ -390,7 +390,7 @@ pub fn report_uncaptured(ck: &mut Checker, entry: u32, sp: Span) Abort!void {
 pub fn closure_scope(ck: &mut Checker, bc: &mut BodyChecker) Abort!ScopeId {
     var chain = List(ScopeId).init(ck.alloc)
     errdefer chain.deinit()
-    var up = state.scope_chain(ck, bc.v.scope)
+    var up = state.scope_chain(ck, bc.scopes.current)
     while up.next(ck) is Some(sc) {
         chain.push(sc)?
     }
@@ -839,7 +839,7 @@ pub fn check_block(
     } else {
         if div or ct_stopped(bc) {
             ty = types.NEVER
-        } else if bc.results.body == Some(blk) and bc.v.closure_set.is_some() {
+        } else if bc.results.body == Some(blk) and bc.closure.err_set.is_some() {
             let (t2, ty2) = closure_try.try_void_tail(ck, bc, bp.end_span)?
             tail = t2
             ty = ty2
@@ -1009,8 +1009,8 @@ fn finish_closure(
     pn_all.deinit()
     say_closure_type_name(ck, esp)?
     let tname = take(ck)?
-    let bound = bc.v.closure_bound
-    bc.v.closure_bound = None  // not the bound of a closure in this one's body
+    let bound = bc.closure.bound
+    bc.closure.bound = None  // not the bound of a closure in this one's body
     // `fn(..) _` (D-3031): the result is left to the body, set by its first `return` or its tail (`fix_result`)
     // No expected `fn` type (`comptime F: type, f: F`, `let f = fn () { .. }`): a left-out result is the body's too
     // (decision ergo-infer), `void` when the body ends without a value
@@ -1193,10 +1193,10 @@ fn finish_closure(
     let root = closure_scope(ck, bc)?
     if own_set is Some(os) { error_sets.begin_closure_set(ck, os)? }
     var cb = BodyChecker.init(ck.alloc, None, Some(cfn), bc.v.owner, nparams)
-    cb.v.closure_set = own_set
-    cb.v.closure_bound_infer = infer_ret and exp_fn.is_some()
+    cb.closure.err_set = own_set
+    cb.closure.bound_infer = infer_ret and exp_fn.is_some()
     if own_set.is_some() and want is Some(f) and types.is_result(&ck.ts, f.ret) {
-        cb.v.closure_expected_error = result_arg(ck, f.ret, 1)
+        cb.closure.expected_error = result_arg(ck, f.ret, 1)
     }
     let errors_before = ck.ds.error_count()
     let first_diag = ck.ds.len()
@@ -1476,7 +1476,7 @@ pub fn to_fixed_result(
 pub fn fix_result(ck: &mut Checker, bc: &mut BodyChecker, t0: TypeId, at: Span) Abort!TypeId {
     let t = sema.expr.runtime_type(ck, bc, t0, at, "a closure's result", true)?
     if bc.v.hfn is Some(f) and ck.hir.func_mut(f) is Some(hf) { hf.ret = t }
-    if bc.v.closure_struct is Some(st) { ck.ts.set_closure_ret(st, t)? }
+    if bc.closure.struct_ty is Some(st) { ck.ts.set_closure_ret(st, t)? }
     Ok(t)
 }
 
@@ -1492,7 +1492,7 @@ pub fn result_value(
     let body = bc.results.body ?? return Ok(None)
     if blk is Some(b) and body != b { return Ok(None) }  // a nested block's tail
     let ret = coerce.hfn_ret(ck, bc) ?? return Ok(None)
-    if bc.v.closure_set.is_some() {
+    if bc.closure.err_set.is_some() {
         return Ok(Some(closure_try.try_result_value(ck, bc, node, ret)?))
     }
     if not state.is_result_hole(ck, ret) {
@@ -2058,21 +2058,21 @@ fn closure_body(
     cb.v.precheck = bc.v.precheck
     cb.v.record_key = bc.v.record_key  // the enclosing definition check's or instance's bindings (D-199)
     cb.v.lookup_key = bc.v.lookup_key
-    for n in bc.narrowed.as_slice() { cb.narrowed.push(n)? }
+    for n in bc.pats.narrowed.as_slice() { cb.pats.narrowed.push(n)? }
     if bc.v.unsafe_depth > 0 { cb.v.unsafe_depth = 1 }
-    cb.v.closure_struct = st
+    cb.closure.struct_ty = st
     // closure_topic = self.enclosing_topic()
-    match bc.topics.len() {
+    match bc.closure.topics.len() {
         0 => {
-            cb.v.closure_topic_on = bc.v.closure_topic_on
-            cb.v.closure_topic = bc.v.closure_topic
+            cb.closure.topic_on = bc.closure.topic_on
+            cb.closure.topic = bc.closure.topic
         },
         n => {
-            cb.v.closure_topic_on = true
-            cb.v.closure_topic = *bc.topics.get(n -% 1)?
+            cb.closure.topic_on = true
+            cb.closure.topic = *bc.closure.topics.get(n -% 1)?
         },
     }
-    cb.v.scope = root
+    cb.scopes.current = root
     let is_value = match kind { types.SelfKind.Value => true, _ => false }
     var binds = List(hir.PatId).init(ck.alloc)
     errdefer binds.deinit()
@@ -2087,7 +2087,7 @@ fn closure_body(
             // A linear closure's call owns its captures: a `|var c|` one is a mutable local (decision closure-var-capture).
             let changeable = fmode == CAP_VAR
             let l = sema.expr.new_local(ck, cb, fname, fty, changeable, fsp)?
-            if not changeable and cb.capture_locals.insert(l) is Err(_) {
+            if not changeable and cb.closure.capture_locals.insert(l) is Err(_) {
                 return Err(Abort.Internal)
             }
             let pb = ck.hir.add_pat(fsp, fty, hir.HPatKind.Bind(hir.HPatBind { local: l }))?
@@ -2158,7 +2158,7 @@ fn closure_body(
     var all = List(hir.LocalId).init(ck.alloc)
     errdefer all.deinit()
     for l in ck.hir.typed_ids(hir.LocalId, old) { all.push(l)? }
-    for l in cb.fn_locals.as_slice() { all.push(l)? }
+    for l in cb.scopes.fn_locals.as_slice() { all.push(l)? }
     let lr = ck.hir.typed_run(hir.LocalId, all.as_slice())?
     all.deinit()
     if ck.hir.func_mut(cfn) is Some(f) {
@@ -2470,9 +2470,9 @@ pub fn check_comptime_block(
 /// TEMP(8h): push / pop a child `R.LocalScope`, `unsafe_depth`,
 /// `block_defers`.
 pub fn enter_block(ck: &mut Checker, bc: &mut BodyChecker, is_unsafe: bool) Abort!?ScopeId {
-    let saved = bc.v.scope
+    let saved = bc.scopes.current
     let s = expr.new_scope(ck, bc, saved)?
-    bc.v.scope = s
+    bc.scopes.current = s
     if is_unsafe { bc.v.unsafe_depth = bc.v.unsafe_depth +% 1 }
     // `block_defers.append(None)` (a span of file NONE stands for None)
     let none = diagnostics.span(ids.NONE, 0, 0)
@@ -2483,7 +2483,7 @@ pub fn enter_block(ck: &mut Checker, bc: &mut BodyChecker, is_unsafe: bool) Abor
 }
 pub fn leave_block(bc: &mut BodyChecker, saved: ?ScopeId, is_unsafe: bool) void {
     let _ = bc.exits.block_defers.pop()
-    bc.v.scope = saved
+    bc.scopes.current = saved
     if is_unsafe and bc.v.unsafe_depth > 0 { bc.v.unsafe_depth = bc.v.unsafe_depth -% 1 }
 }
 
