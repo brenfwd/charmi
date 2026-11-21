@@ -22,6 +22,7 @@ import std.heap
 import std.rpc.observe.TraceContext
 import std.sys
 import std.testing
+import std.thread
 import std.time
 import std.time.Clock
 import std.time.Duration
@@ -44,8 +45,26 @@ const ScopeNode = @sync(true) struct {
     deadline_ns: u64,
     // 1 once cancelled; read and written atomically so any thread may cancel.
     cancelled: u64,
-    // Distributed trace context carried through this scope.
+    // Distributed trace context carried through this scope, set before the node is shared.
     trace: TraceContext,
+    // 0, or the `*mut TraceBox` of the latest `with_trace`, which overrides `trace`; read and
+    // written atomically, since the scope may already be shared with other threads.
+    trace_box: usize,
+}
+
+// A trace set by `with_trace`: immutable once published.  The one it replaced (`prev`) may still
+// be read by another thread, so every box lives until its node is freed.
+const TraceBox = struct {
+    trace: TraceContext,
+    prev: usize,
+}
+
+fn alloc_or_exit(comptime T: type) *mut T {
+    match heap.process().create(T) {
+        Ok(p) => p,
+        // OOM on a block of a few dozen bytes: unrecoverable.
+        Err(_) => sys.exit_now(1),
+    }
 }
 
 fn alloc_node(
@@ -59,14 +78,7 @@ fn alloc_node(
         Some(c) => unsafe { @bit_cast(usize, c as *Clock) },
         None => 0,
     }
-    let alloc = heap.process()
-    let ptr = match alloc.create(ScopeNode) {
-        Ok(p) => p,
-        Err(_) => {
-            // OOM on a ~72-byte scope node: unrecoverable.
-            sys.exit_now(1)
-        },
-    }
+    let ptr = alloc_or_exit(ScopeNode)
     // SAFETY: `ptr` is a freshly allocated `ScopeNode` block.
     unsafe {
         ptr.write(ScopeNode {
@@ -76,6 +88,7 @@ fn alloc_node(
             deadline_ns: deadline_ns,
             cancelled: 0,
             trace: trace,
+            trace_box: 0,
         })
     }
     ptr
@@ -101,6 +114,13 @@ unsafe fn release_node(p: *mut ScopeNode) void {
         unsafe { sys.atomic_fence(sys.ACQUIRE) }
         // SAFETY: refcount reached 0; this thread is the sole owner of `node`.
         let next = unsafe { (*node).parent }
+        var bx = unsafe { (*node).trace_box }
+        while bx != 0 {
+            // SAFETY: every box on the chain was made by `node_set_trace` for this node alone.
+            let b = unsafe { @bit_cast(*mut TraceBox, bx) }
+            bx = unsafe { (*b).prev }
+            unsafe { heap.process().destroy(TraceBox, b) }
+        }
         unsafe { heap.process().destroy(ScopeNode, node) }
         cur = next
     }
@@ -164,11 +184,37 @@ unsafe fn node_remaining_ns(p: *mut ScopeNode) ?u64 {
 }
 
 // SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_own_trace(p: *mut ScopeNode) TraceContext {
+    let bx = unsafe { sys.atomic_load(usize, &mut (*p).trace_box as *mut usize, sys.ACQUIRE) }
+    if bx == 0 { return unsafe { (*p).trace } }
+    // SAFETY: a published box is immutable and lives as long as its node.
+    unsafe { (*@bit_cast(*mut TraceBox, bx)).trace }
+}
+
+// Publishes `trace` as `p`'s own trace, from any thread.
+// SAFETY: `p` is a live `ScopeNode`.
+unsafe fn node_set_trace(p: *mut ScopeNode, trace: TraceContext) void {
+    let b = alloc_or_exit(TraceBox)
+    // SAFETY: `b` is a fresh block; the Release swap publishes it whole.
+    unsafe {
+        b.write(TraceBox { trace: trace, prev: 0 })
+        let old = sys.atomic_swap(
+            usize,
+            &mut (*p).trace_box as *mut usize,
+            @bit_cast(usize, b),
+            sys.SEQ_CST,
+        )
+        // Only `release_node`, the node's last owner, reads `prev`.
+        (*b).prev = old
+    }
+}
+
+// SAFETY: `p` is a live `ScopeNode`.
 unsafe fn node_trace(p: *mut ScopeNode) TraceContext {
     var at: ?*mut ScopeNode = Some(p)
     while at is Some(n) {
         // SAFETY: `n` is a live `ScopeNode` on the refcounted ancestor chain.
-        let t = unsafe { (*n).trace }
+        let t = unsafe { node_own_trace(n) }
         if not t.is_empty() { return t }
         at = unsafe { (*n).parent }
     }
@@ -322,9 +368,10 @@ pub const Scope = @send(true) @sync(true) linear struct {
     }
 
     /// Attaches a `TraceContext` to this scope (builder style: `Scope.new(None).with_trace(tc)`).
+    /// Every handle and child of the scope sees it, even ones already on other threads.
     pub fn with_trace(self: Self, trace: TraceContext) Scope {
-        // SAFETY: `self.inner` keeps the node alive; builder sets trace before sharing.
-        unsafe { (*self.inner.ptr()).trace = trace }
+        // SAFETY: `self.inner` keeps the node alive; the trace is published atomically.
+        unsafe { node_set_trace(self.inner.ptr(), trace) }
         self
     }
 
@@ -421,17 +468,34 @@ fn process_state() *mut u8
 @intrinsic("sys.errno_location")
 fn errno_location() *mut i32
 
-// Fixed table of 32 `(tid: usize, seq: usize, node: usize)` entries (24 bytes each = 768 bytes)
-// at bytes 0..768 of `heap.process_state()`, with a monotonic sequence counter at byte 952 and a
-// lock word at byte 960.  Each live entry owns a +1 refcount on its `ScopeNode`, so dropping the
-// originating `Scope` while a `ScopeGuard` is active, or dropping nested `ScopeGuard`s out of
-// order, is memory-safe and leak-free.  Bytes 968..976 belong to `std.rpc.observe`; 992+ to
+// The ambient table: a chain of `AmbientChunk`s.  The first lives at bytes 0..776 of
+// `heap.process_state()`, with the count of live entries at byte 776, a monotonic sequence counter
+// at byte 952 and a lock word at byte 960.  A heap chunk is added when every entry is in use, so any
+// number of threads (or nested scopes) may hold an ambient context; the heap chunks are freed only
+// when no entry is live, so an entry's address is stable for its guard.  Each
+// live entry owns a +1 refcount on its `ScopeNode`, so dropping the originating `Scope` while a
+// `ScopeGuard` is active, or dropping nested `ScopeGuard`s out of order, is memory-safe and
+// leak-free.  Bytes 968..976 belong to `std.rpc.observe`; 992+ to
 // `std.sys`/`std.testing`/`std.llvm`/`std.heap`.
-const AMBIENT_SLOTS: usize = 32
-const AMBIENT_STRIDE: usize = 24
+const AMBIENT_FIRST_AT: usize = 0
+const AMBIENT_LIVE_AT: usize = 776
 const AMBIENT_SEQ_AT: usize = 952
 const AMBIENT_LOCK_AT: usize = 960
-const NO_SLOT: usize = 18446744073709551615
+const AMBIENT_CHUNK: usize = 32
+
+// One live `enter`: the entering thread, its order among entries, and the owned `*mut ScopeNode`
+// (`tid` 0: free).
+const AmbientEntry = struct {
+    tid: usize,
+    seq: usize,
+    node: usize,
+}
+
+const AmbientChunk = struct {
+    entries: [AMBIENT_CHUNK]AmbientEntry,
+    // 0, or the next `*mut AmbientChunk`.
+    next: usize,
+}
 
 fn current_tid() usize {
     // SAFETY: `errno_location()` returns a unique per-thread TLS pointer.
@@ -443,76 +507,115 @@ fn ambient_lock() *mut u32 {
     unsafe { @bit_cast(*mut u32, process_state().add(AMBIENT_LOCK_AT)) }
 }
 
-fn ambient_seq_ptr() *mut usize {
-    // SAFETY: byte 952 is 8-aligned inside `heap.process_state()`.
-    unsafe { @bit_cast(*mut usize, process_state().add(AMBIENT_SEQ_AT)) }
+fn ambient_word(at: usize) *mut usize {
+    // SAFETY: `at` is one of the 8-aligned `AMBIENT_*_AT` words inside `heap.process_state()`.
+    unsafe { @bit_cast(*mut usize, process_state().add(at)) }
 }
 
-fn ambient_tid_ptr(slot: usize) *mut usize {
-    // SAFETY: `slot < AMBIENT_SLOTS`, 32 * 24 = 768 < 952, 8-aligned.
-    unsafe { @bit_cast(*mut usize, process_state().add(slot *% AMBIENT_STRIDE)) }
+// The entry at `i` of the chunk at `chunk`.
+// SAFETY: `chunk` is a live `AmbientChunk`, `i < AMBIENT_CHUNK`, and the ambient lock is held.
+unsafe fn ambient_entry(chunk: usize, i: usize) *mut AmbientEntry {
+    if i >= AMBIENT_CHUNK { sys.exit_now(1) }
+    unsafe { &mut (*@bit_cast(*mut AmbientChunk, chunk)).entries[i] as *mut AmbientEntry }
 }
 
-fn ambient_seq_slot_ptr(slot: usize) *mut usize {
-    // SAFETY: `slot < AMBIENT_SLOTS`, 8-aligned.
-    unsafe { @bit_cast(*mut usize, process_state().add(slot *% AMBIENT_STRIDE +% 8)) }
+// SAFETY: `chunk` is a live `AmbientChunk` and the ambient lock is held.
+unsafe fn next_chunk(chunk: usize) usize { unsafe { (*@bit_cast(*mut AmbientChunk, chunk)).next } }
+
+fn new_chunk() usize {
+    let c = match heap.process().create(AmbientChunk) {
+        Ok(c) => c,
+        // OOM on a chunk of a few hundred bytes: unrecoverable.
+        Err(_) => sys.exit_now(1),
+    }
+    // SAFETY: `c` is a fresh block.
+    unsafe {
+        c.write(AmbientChunk {
+            entries: [AmbientEntry { tid: 0, seq: 0, node: 0 }] ** AMBIENT_CHUNK,
+            next: 0
+        })
+        @bit_cast(usize, c)
+    }
 }
 
-fn ambient_val_ptr(slot: usize) *mut usize {
-    // SAFETY: `slot < AMBIENT_SLOTS`, 8-aligned.
-    unsafe { @bit_cast(*mut usize, process_state().add(slot *% AMBIENT_STRIDE +% 16)) }
+// A free entry, adding a chunk when there is none.
+// SAFETY: the ambient lock is held.
+unsafe fn free_entry() *mut AmbientEntry {
+    var chunk = first_chunk()
+    loop {
+        var i: usize = 0
+        while i < AMBIENT_CHUNK {
+            let e = unsafe { ambient_entry(chunk, i) }
+            if unsafe { (*e).tid } == 0 { return e }
+            i += 1
+        }
+        let link = unsafe { &mut (*@bit_cast(*mut AmbientChunk, chunk)).next as *mut usize }
+        if unsafe { link.read() } == 0 { unsafe { link.write(new_chunk()) } }
+        chunk = unsafe { link.read() }
+    }
 }
 
-// Installs an owned (+1 refcount) `node_addr` for `tid` into a free slot.  Returns the slot index,
-// or `NO_SLOT` (releasing `node_addr`) if all 32 slots are occupied.
+// The chunk inside `heap.process_state()`.
+fn first_chunk() usize {
+    comptime if AmbientChunk.size > AMBIENT_LIVE_AT {
+        @compile_error("the first ambient chunk must end before AMBIENT_LIVE_AT")
+    }
+    // SAFETY: only the address is taken; the bytes are this module's (see above).
+    unsafe { @bit_cast(usize, process_state().add(AMBIENT_FIRST_AT)) }
+}
+
+// Frees the heap chunks once no entry is live.
+// SAFETY: the ambient lock is held and no entry is live.
+unsafe fn free_heap_chunks() void {
+    let link = unsafe { &mut (*@bit_cast(*mut AmbientChunk, first_chunk())).next as *mut usize }
+    var chunk = unsafe { link.read() }
+    unsafe { link.write(0) }
+    while chunk != 0 {
+        let c = unsafe { @bit_cast(*mut AmbientChunk, chunk) }
+        chunk = unsafe { (*c).next }
+        unsafe { heap.process().destroy(AmbientChunk, c) }
+    }
+}
+
+// Installs an owned (+1 refcount) `node_addr` for `tid`; returns the entry's address.
 fn install_ambient(tid: usize, node_addr: usize) usize {
     let lock = ambient_lock()
     // SAFETY: `lock` is the 4-byte-aligned process-state lock word for the ambient table.
     unsafe { sys.lock_word(lock) }
-    var i: usize = 0
-    while i < AMBIENT_SLOTS {
-        // SAFETY: lock held; slot in bounds.
-        if unsafe { ambient_tid_ptr(i).read() } == 0 {
-            let next_seq = unsafe { ambient_seq_ptr().read() } +% 1
-            unsafe {
-                ambient_seq_ptr().write(next_seq)
-                ambient_tid_ptr(i).write(tid)
-                ambient_seq_slot_ptr(i).write(next_seq)
-                ambient_val_ptr(i).write(node_addr)
-            }
-            // SAFETY: this thread acquired `lock` above.
-            unsafe { sys.unlock_word(lock) }
-            return i
-        }
-        i += 1
+    // SAFETY: lock held.
+    let e = unsafe { free_entry() }
+    let seq_word = ambient_word(AMBIENT_SEQ_AT)
+    unsafe {
+        let next_seq = seq_word.read() +% 1
+        seq_word.write(next_seq)
+        e.write(AmbientEntry { tid: tid, seq: next_seq, node: node_addr })
+        let live = ambient_word(AMBIENT_LIVE_AT)
+        live.write(live.read() +% 1)
     }
     // SAFETY: this thread acquired `lock` above.
     unsafe { sys.unlock_word(lock) }
-    // Table full: release the caller's transferred +1 refcount so nothing leaks.
-    if node_addr != 0 {
-        // SAFETY: `node_addr` came from `retain_node` in `enter`.
-        unsafe { release_node(@bit_cast(*mut ScopeNode, node_addr)) }
-    }
-    NO_SLOT
+    // SAFETY: only the entry's address is kept; its chunk lives while the entry is live.
+    unsafe { @bit_cast(usize, e) }
 }
 
-// Clears `slot` and releases the `ScopeNode` reference it owned.
-fn remove_ambient(slot: usize) void {
-    if slot >= AMBIENT_SLOTS { return }
+// Clears the entry at `entry` and releases the `ScopeNode` reference it owned.
+fn remove_ambient(entry: usize) void {
     let lock = ambient_lock()
     // SAFETY: `lock` is the 4-byte-aligned process-state lock word for the ambient table.
     unsafe { sys.lock_word(lock) }
-    // SAFETY: lock held; `slot < AMBIENT_SLOTS`.
-    let node_addr = unsafe { ambient_val_ptr(slot).read() }
+    // SAFETY: lock held; `entry` came from `install_ambient` and is live until this call.
+    let e = unsafe { @bit_cast(*mut AmbientEntry, entry) }
+    let node_addr = unsafe { (*e).node }
     unsafe {
-        ambient_tid_ptr(slot).write(0)
-        ambient_seq_slot_ptr(slot).write(0)
-        ambient_val_ptr(slot).write(0)
+        e.write(AmbientEntry { tid: 0, seq: 0, node: 0 })
+        let live = ambient_word(AMBIENT_LIVE_AT)
+        live.write(live.read() -% 1)
+        if live.read() == 0 { free_heap_chunks() }
     }
     // SAFETY: this thread acquired `lock` above.
     unsafe { sys.unlock_word(lock) }
     if node_addr != 0 {
-        // SAFETY: the slot owned one +1 refcount on `node_addr`.
+        // SAFETY: the entry owned one +1 refcount on `node_addr`.
         unsafe { release_node(@bit_cast(*mut ScopeNode, node_addr)) }
     }
 }
@@ -521,23 +624,23 @@ fn remove_ambient(slot: usize) void {
 /// installed `ScopeNode`, thread-pinned via `@send(false)`, safe even if the `Scope` is dropped
 /// early or nested guards are dropped out of order).
 pub const ScopeGuard = @send(false) linear struct {
-    slot: usize,
+    // The address of its `AmbientEntry`.
+    entry: usize,
 
     pub fn deinit(self: Self) void {
-        let ScopeGuard { slot } = self
-        remove_ambient(slot)
+        let ScopeGuard { entry } = self
+        remove_ambient(entry)
     }
 }
 
 /// Installs `ctx` as this thread's ambient call context until the returned `ScopeGuard` is
 /// `deinit`ed.  Retains a +1 reference to `ctx`'s `ScopeNode`, so dropping the originating `Scope`
-/// before `ScopeGuard.deinit()` is safe.
+/// before `ScopeGuard.deinit()` is safe.  Any number of guards may be live at once.
 pub fn enter(@noescape ctx: &CallCtx) ScopeGuard {
     let tid = current_tid()
-    // SAFETY: `ctx` keeps the node alive; transfer +1 refcount to the ambient table slot.
+    // SAFETY: `ctx` keeps the node alive; transfer +1 refcount to the ambient table entry.
     unsafe { retain_node(ctx.ptr()) }
-    let slot = install_ambient(tid, ctx.node_addr)
-    ScopeGuard { slot: slot }
+    ScopeGuard { entry: install_ambient(tid, ctx.node_addr) }
 }
 
 /// Clones the calling thread's active ambient `CallCtx` (the most recently entered live guard on
@@ -549,31 +652,29 @@ pub fn current() ?CallCtx {
     unsafe { sys.lock_word(lock) }
     var best_seq: usize = 0
     var best_node: usize = 0
-    var i: usize = 0
-    while i < AMBIENT_SLOTS {
-        // SAFETY: lock held; slot in bounds.
-        if unsafe { ambient_tid_ptr(i).read() } == tid {
-            let s = unsafe { ambient_seq_slot_ptr(i).read() }
-            if best_node == 0 or s > best_seq {
-                best_seq = s
-                // SAFETY: lock held; `i < AMBIENT_SLOTS`.
-                best_node = unsafe { ambient_val_ptr(i).read() }
+    // SAFETY: lock held.
+    var chunk = first_chunk()
+    while chunk != 0 {
+        var i: usize = 0
+        while i < AMBIENT_CHUNK {
+            // SAFETY: lock held; `chunk` is live and `i < AMBIENT_CHUNK`.
+            let e = unsafe { ambient_entry(chunk, i).read() }
+            if e.tid == tid and (best_node == 0 or e.seq > best_seq) {
+                best_seq = e.seq
+                best_node = e.node
             }
+            i += 1
         }
-        i += 1
+        chunk = unsafe { next_chunk(chunk) }
     }
     if best_node != 0 {
-        // SAFETY: the table slot owns a live +1 refcount while we hold `ambient_lock()`;
+        // SAFETY: the table entry owns a live +1 refcount while we hold `ambient_lock()`;
         // retain another +1 refcount for the returned `CallCtx` before releasing the lock.
-        let p = unsafe { @bit_cast(*mut ScopeNode, best_node) }
-        unsafe { retain_node(p) }
-        // SAFETY: this thread acquired `lock` above.
-        unsafe { sys.unlock_word(lock) }
-        return Some(CallCtx { node_addr: best_node })
+        unsafe { retain_node(@bit_cast(*mut ScopeNode, best_node)) }
     }
     // SAFETY: this thread acquired `lock` above.
     unsafe { sys.unlock_word(lock) }
-    None
+    if best_node == 0 { None } else { Some(CallCtx { node_addr: best_node }) }
 }
 
 /// Reads the calling thread's active ambient `TraceContext`, if any (no `deinit` needed).
@@ -687,4 +788,61 @@ test "ScopeGuard owns a refcount across Scope.deinit, out-of-order drops, and is
     g2.deinit()
     let ok3 = current_trace() is None
     testing.expect(ok1 and ok2 and ok3)?
+}
+
+test "with_trace on a shared scope reaches its clones and children" {
+    let s = Scope.new(None)
+    let ctx = s.clone_ctx()
+    defer ctx.deinit()
+    let child = s.child(None)
+    defer child.deinit()
+    let t1 = TraceContext.from_seed(5)
+    let t2 = TraceContext.from_seed(6)
+    let s1 = s.with_trace(t1)
+    let ok1 = ctx.trace().trace_id == t1.trace_id and child.trace().trace_id == t1.trace_id
+    let s2 = s1.with_trace(t2)
+    let ok2 = ctx.trace().trace_id == t2.trace_id and child.trace().trace_id == t2.trace_id
+    s2.deinit()
+    testing.expect(ok1 and ok2)?
+}
+
+const READS: usize = 1000
+const TRACE_SETS: u64 = 100
+const READER_STACK: usize = 64 * 1024
+
+// A reader on another thread sees each trace whole: one of the ones set, never a mix.
+fn read_traces(ctx: &CallCtx) bool {
+    let a = TraceContext.from_seed(1)
+    let b = TraceContext.from_seed(2)
+    var i: usize = 0
+    while i < READS {
+        let t = ctx.trace()
+        if not (t.is_empty() or t.trace_id == a.trace_id or t.trace_id == b.trace_id) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "with_trace while another thread reads the scope" {
+    var s = Scope.new(None)
+    let ctx = s.clone_ctx()
+    defer ctx.deinit()
+    var tasks = thread.Scope.init(heap.page())
+    defer tasks.close()
+    let reader = match tasks.spawn(READER_STACK, fn |&ctx| () bool { read_traces(&ctx) }) {
+        Ok(h) => h,
+        Err(_) => {
+            s.deinit()
+            return testing.expect(false)
+        },
+    }
+    var k: u64 = 0
+    while k < TRACE_SETS {
+        s = s.with_trace(TraceContext.from_seed(1 +% (k & 1)))
+        k += 1
+    }
+    s.deinit()
+    testing.expect(reader.join())?
 }
