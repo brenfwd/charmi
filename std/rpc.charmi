@@ -1131,6 +1131,15 @@ const Wire = @satisfies(io.Reader, io.Writer) linear enum {
             Wire.Tls(s) => s.close(),
         }
     }
+
+    // Whether bytes read from the socket wait above it (TLS reads ahead whole chunks), where a poll
+    // of the socket cannot see them.
+    fn has_buffered_input(self: &Self) bool {
+        match self {
+            Wire.Plain(_) => false,
+            Wire.Tls(s) => s.has_buffered_input(),
+        }
+    }
 }
 
 /// What a framing failure means to a caller: a refused frame is `TooLarge`, a stream cut inside one `Closed`.
@@ -1156,6 +1165,10 @@ const Conn = linear struct {
     }
 
     fn raw_fd(self: &mut Self) i32 { self.stream.raw_fd() }
+
+    // Whether a read may find bytes without the socket becoming readable: a poll of `raw_fd` alone
+    // would wait for input that already arrived.
+    fn has_buffered_input(self: &Self) bool { self.stream.has_buffered_input() }
 
     /// Returns a buffered frame already in the pipe stack without reading the socket, else `None`.
     fn try_read_buffered(self: &mut Self) Error!?[]u8 {
@@ -1204,12 +1217,17 @@ fn poll_readable(fd: i32, timeout_ms: i32) bool {
     }
 }
 
-// `poll(2)` on two descriptors (`fd_a` and `fd_b`) for POLLIN (1) with infinite timeout.
-fn poll_two(fd_a: i32, fd_b: i32) (bool, bool) {
+// A `poll(2)` timeout that never expires.
+const POLL_FOREVER: i32 = 0 - 1
+
+// `poll(2)` on two descriptors (`fd_a` and `fd_b`) for POLLIN (1), for up to `timeout_ms`
+// (`POLL_FOREVER`: until one is ready).
+fn poll_two(fd_a: i32, fd_b: i32, timeout_ms: i32) (bool, bool) {
     var pfds: [4]i32 = [fd_a, 1, fd_b, 1]
     loop {
         // SAFETY: `pfds` is two writable `struct pollfd` structs.
-        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfds as *mut [4]i32), 2, 0 - 1) }
+        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfds as *mut [4]i32), 2, timeout_ms) }
+        if r == 0 { return (false, false) }
         if r > 0 {
             let rev_a = (pfds[1] >> 16) & 0xffff
             let rev_b = (pfds[3] >> 16) & 0xffff
@@ -1819,12 +1837,15 @@ fn watch_call(w: &mut ConnWatch, ctl_r: i32) void {
                 },
             }
         }
-        let (conn_ready, ctl_ready) = poll_two(if reading { cfd } else { 0 - 1 }, ctl_r)
+        // Input TLS already read ahead is ready now: poll only for a `WATCH_STOP`, without waiting.
+        let buffered = reading and conn.has_buffered_input()
+        let wait_ms = if buffered { 0 } else { POLL_FOREVER }
+        let (socket_ready, ctl_ready) = poll_two(if reading { cfd } else { 0 - 1 }, ctl_r, wait_ms)
         if ctl_ready {
             let _ = read_ctl(ctl_r)
             return
         }
-        if not conn_ready { continue }
+        if not socket_ready and not buffered { continue }
         match conn.read_frame() {
             Ok(Some(f)) => keep_frame(w, call_scope, f),
             Ok(None) => {
@@ -3229,7 +3250,9 @@ fn read_matching_reply(
                         send_cancel_frame(alloc, conn, id)
                         return Err(SendError.Scope(se))
                     }
-                    if not poll_readable(conn.raw_fd(), reply_poll_ms(s)) { continue }
+                    let ready = conn.has_buffered_input() or
+                        poll_readable(conn.raw_fd(), reply_poll_ms(s))
+                    if not ready { continue }
                 }
                 conn.read_frame()? ?? return Err(SendError.Transport(Error.Closed))
             },
