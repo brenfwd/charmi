@@ -11,11 +11,24 @@
 // other C library reach the C allocator through these names, so all of their blocks are tracked.
 
 import bindgen.strs.contains
+import cir
+import cir.Cir
+import codegen.Fg
+import codegen.Gen
+import codegen.entry_alloca_ty
+import codegen.fibers.call_asm
+import codegen.gep
+import codegen.mem_type
+import codegen.operand
+import codegen.ops_of
+import codegen.store
 import diagnostics.Abort
+import llvmir
 import std.collections.List
 import std.heap
 import std.testing
 import targets
+import types
 
 /// The C allocator's functions the link wraps.  Only `__real_malloc`, `__real_posix_memalign` and `__real_free` are
 /// called (every other one is built over them), so a C library without e.g. `pvalloc` still links.
@@ -40,13 +53,26 @@ pub fn supported(triple: []u8) bool {
         targets.os_of_triple(triple) == targets.LINUX
 }
 
+/// The words of one client request: the request code and its five arguments.
+pub const REQUEST_WORDS: u64 = 6
+
 // Valgrind's client request: `rax` points at the six words (request, five arguments), `rdx` holds the default and
 // then the result; the four rotations of `rdi` add up to none.
-const REQUEST_X86_64: []u8 =
-    "  %r = call i64 asm sideeffect \"rolq $$3, %rdi ; rolq $$13, %rdi ; rolq $$61, %rdi ; rolq $$51, %rdi ; xchgq %rbx, %rbx\", \"={rdx},{rax},0,~{cc},~{memory},~{dirflag},~{fpsr},~{flags}\"(ptr %args, i64 0)"
+const ASM_X86_64: []u8 =
+    "rolq $$3, %rdi ; rolq $$13, %rdi ; rolq $$61, %rdi ; rolq $$51, %rdi ; xchgq %rbx, %rbx"
+const CONSTRAINT_X86_64: []u8 = "={rdx},{rax},0,~{cc},~{memory},~{dirflag},~{fpsr},~{flags}"
 // The same on aarch64: `x4` the words, `x3` the default and the result.
-const REQUEST_AARCH64: []u8 =
-    "  %r = call i64 asm sideeffect \"ror x12, x12, #3 ; ror x12, x12, #13 ; ror x12, x12, #51 ; ror x12, x12, #61 ; orr x10, x10, x10\", \"={x3},{x4},0,~{cc},~{memory}\"(ptr %args, i64 0)"
+const ASM_AARCH64: []u8 =
+    "ror x12, x12, #3 ; ror x12, x12, #13 ; ror x12, x12, #51 ; ror x12, x12, #61 ; orr x10, x10, x10"
+const CONSTRAINT_AARCH64: []u8 = "={x3},{x4},0,~{cc},~{memory}"
+
+/// The client-request sequence of an architecture (`targets.X86_64` / `AARCH64`): its `asm` text and constraints,
+/// called with the words' address and the default result.  None where Valgrind does not run.
+pub fn request_asm(arch: u8) ?([]u8, []u8) {
+    if arch == targets.X86_64 { return Some((ASM_X86_64, CONSTRAINT_X86_64)) }
+    if arch == targets.AARCH64 { return Some((ASM_AARCH64, CONSTRAINT_AARCH64)) }
+    None
+}
 
 // The requests (valgrind.h's VG_USERREQ__MALLOCLIKE_BLOCK and FREELIKE_BLOCK; memcheck.h's MAKE_MEM_NOACCESS,
 // _UNDEFINED and _DEFINED, the tool base 'M' 'C' plus 0, 1, 2), in decimal as the IR spells them.
@@ -275,10 +301,50 @@ pub fn valgrind_ir(triple: []u8, out: &mut List(u8)) Abort!void {
     targets.llvm_triple(triple, out)?
     out.extend_from_slice("\"\n\n")?
     lines(out, &HEAD)?
-    let arm = targets.parse_triple(triple).arch == targets.AARCH64
-    out.extend_from_slice(if arm { REQUEST_AARCH64 } else { REQUEST_X86_64 })?
-    out.push(10)?
+    let (asm, constraint) = request_asm(targets.parse_triple(triple).arch)
+        ?? return Err(Abort.Internal)
+    out.extend_from_slice("  %r = call i64 asm sideeffect \"")?
+    out.extend_from_slice(asm)?
+    out.extend_from_slice("\", \"")?
+    out.extend_from_slice(constraint)?
+    out.extend_from_slice("\"(ptr %args, i64 0)\n")?
     lines(out, &BODY)
+}
+
+/// `std.valgrind.request` (decision sanitizers): with `--valgrind`, the client-request sequence over the six words
+/// (the code and five arguments), whose result is Valgrind's answer, or 0 outside Valgrind.  Without `--valgrind` it
+/// is the constant 0 and no instruction: the request costs nothing.
+pub fn client_request(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    rv: cir.Intrinsic,
+) Abort!llvmir.Val {
+    let i64t = g.m.int(64)?
+    let seq = if g.opts.valgrind { request_asm(g.opts.target.arch) } else { None }
+    let (asm, constraint) = match seq {
+        Some(x) => x,
+        None => {
+            let rt = mem_type(g, ts, rv.ty)?
+            return g.m.const_int(rt, 0)
+        },
+    }
+    let words_ty = g.m.array(i64t, REQUEST_WORDS)?
+    let words = entry_alloca_ty(g, fg, words_ty, "vg.request")?
+    var k: i64 = 0
+    for op in ops_of(c, rv.args) {
+        let v = operand(g, c, ts, fg, op)?
+        let idx: [_]llvmir.Val = [g.m.const_int(i64t, k)?]
+        let slot = gep(g, fg, i64t, words, &idx, true)?
+        store(g, fg, v, slot, None)?
+        k +%= 1
+    }
+    let params: [_]llvmir.Ty = [g.ptr_type, i64t]
+    let fty = g.m.func(i64t, &params, false)?
+    let f = g.m.inline_asm(fty, asm, constraint, true)?
+    let args: [_]llvmir.Val = [words, g.m.const_int(i64t, 0)?]
+    call_asm(g, &mut fg.b, fty, f, &args)
 }
 
 fn lines(out: &mut List(u8), ls: [][]u8) Abort!void {

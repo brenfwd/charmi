@@ -89,6 +89,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 49. [Audited functions](49-audited.md) (`@audited`, `charmi audit`)
 50. [Property tests and test order](50-fuzz-and-shuffle.md) (`fuzz`, `--shuffle`, `--seed`)
+56. [Valgrind client requests](56-valgrind.md) (`std.valgrind`, `--valgrind`, an arena memcheck understands)
 
 ## Packages and targets
 
