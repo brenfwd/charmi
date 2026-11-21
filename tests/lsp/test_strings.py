@@ -94,7 +94,7 @@ class StringsFeatureTest(unittest.TestCase):
     def test_hover_on_len_without_parentheses(self):
         text = self.hover("xs.len", 4)
         self.assertIn("usize", text)
-        self.assertIn("len()", text)
+        self.assertIn("fn len(", text)  # the method it calls, from std's `List`
 
     def test_hover_on_println(self):
         text = self.hover("io.println", 4)

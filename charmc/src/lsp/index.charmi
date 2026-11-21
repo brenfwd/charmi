@@ -106,6 +106,14 @@ pub fn kind_name(k: u8) []u8 {
 
 pub fn is_type_kind(k: u8) bool { k == K_STRUCT or k == K_ENUM or k == K_UNION or k == K_INTERFACE }
 
+/// `d` is the type another module's type constructor makes (`List`'s `struct`, `declare_ctor_type`).
+pub fn is_ext_instance_def(ix: &Index, d: u32) bool {
+    match ix.def(d) {
+        Some(x) => is_type_kind(x.kind) and x.file != ix.file and x.name_start == x.name_end,
+        None => false,
+    }
+}
+
 pub fn is_fn_kind(k: u8) bool { k == K_FN or k == K_METHOD or k == K_ASSOC_FN or k == K_EXTERN_FN }
 
 pub fn is_local_kind(k: u8) bool {
@@ -1805,6 +1813,28 @@ fn def_at_span(ix: &Index, s: u32, e: u32) u32 {
     }
 }
 
+/// The def a name at `sp` (`nm`) denotes: the document's occurrence there, or, in another file (a std generic's
+/// return type `Client(Svc)`), the external def resolve binds `nm` to in that file's module (NONE: none yet).
+fn def_at(ix: &Index, an: &Analysis, sp: Span, nm: []u8) u32 {
+    if sp.file == ix.file { return def_at_span(ix, sp.start, sp.end) }
+    for (m, ms) in an.res.scope.mods.iter() {
+        let ok = match span_of(&an.res.ast, ms.module.i.raw()) { Some(x) => x.file == sp.file, None => false }
+        if not ok { continue }
+        var sid = an.res.scope.lookup(m, nm) ?? return NONE
+        var hops: u32 = 0
+        while hops < 8 {
+            let sym = *(an.res.scope.sym(sid) ?? return NONE)
+            match sym.kind {
+                resolve.SymKind.ItemImport(ii) => { sid = ii.target ?? return NONE },
+                _ => return follow(ix, ext_def_at(ix, sym.name_span.file, sym.name_span.start)),
+            }
+            hops = hops +% 1
+        }
+        return NONE
+    }
+    NONE
+}
+
 pub fn kind_of_def(ix: &Index, d: u32) u8 {
     match ix.defs.get(d as usize) { Some(x) => x.kind, None => 0 }
 }
@@ -1839,12 +1869,12 @@ pub fn type_def_of_expr(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u3
         Kind.PtrType(p) => type_def_of_expr(ix, an, p.pointee.i.raw(), depth +% 1),
         Kind.DynType(dy) => type_def_of_expr(ix, an, dy.iface.i.raw(), depth +% 1),
         Kind.Name(nm) => {
-            var d = def_at_span(ix, n.span.start, n.span.end)
-            if d == NONE { d = lookup_in(ix, ix.mscope.as_slice(), sym_name(an, nm.ident)) }
+            var d = def_at(ix, an, n.span, sym_name(an, nm.ident))
+            if d == NONE and n.span.file == ix.file { d = lookup_in(ix, ix.mscope.as_slice(), sym_name(an, nm.ident)) }
             as_type_def(ix, an, d, depth)
         },
         Kind.Field(f) => {
-            let d = def_at_span(ix, f.name_span.start, f.name_span.end)
+            let d = if f.name_span.file == ix.file { def_at_span(ix, f.name_span.start, f.name_span.end) } else { NONE }
             if d != NONE { return as_type_def(ix, an, d, depth) }
             let b = type_def_of_expr(ix, an, f.base.i.raw(), depth +% 1)?
             if b == NONE { return Ok(NONE) }
@@ -1856,8 +1886,8 @@ pub fn type_def_of_expr(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u3
             let cn = *(node_of(&an.res.ast, callee) ?? return Ok(NONE))
             let f = match cn.kind {
                 Kind.Name(cnm) => {
-                    let d = def_at_span(ix, cn.span.start, cn.span.end)
-                    if d != NONE {
+                    let d = def_at(ix, an, cn.span, sym_name(an, cnm.ident))
+                    if d != NONE or cn.span.file != ix.file {
                         d
                     } else {
                         lookup_in(ix, ix.mscope.as_slice(), sym_name(an, cnm.ident))
@@ -1926,12 +1956,7 @@ fn expr_type_def_ast(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u32 {
     let e = unparen(&an.res.ast, e0)
     let n = *(node_of(&an.res.ast, e) ?? return Ok(NONE))
     match n.kind {
-        Kind.Name(_) => value_type_def(
-            ix,
-            an,
-            def_at_span(ix, n.span.start, n.span.end),
-            depth +% 1,
-        ),
+        Kind.Name(nm) => value_type_def(ix, an, def_at(ix, an, n.span, sym_name(an, nm.ident)), depth +% 1),
         Kind.StructLit(s) => type_def_of_expr(ix, an, s.ty.i.raw(), depth +% 1),
         Kind.DynConvert(dc) => type_def_of_expr(ix, an, dc.iface.i.raw(), depth +% 1),
         Kind.Unary(u) => match u.op {
@@ -1941,7 +1966,7 @@ fn expr_type_def_ast(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u32 {
             _ => Ok(NONE),
         },
         Kind.Field(f) => {
-            var m = def_at_span(ix, f.name_span.start, f.name_span.end)
+            var m = if f.name_span.file == ix.file { def_at_span(ix, f.name_span.start, f.name_span.end) } else { NONE }
             if m == NONE {
                 let b = expr_type_def(ix, an, f.base.i.raw(), depth +% 1)?
                 if b != NONE { m = member_lookup(ix, b, sym_name(an, f.name), 0) }
@@ -1952,8 +1977,12 @@ fn expr_type_def_ast(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u32 {
             let callee = unparen(&an.res.ast, c.callee.i.raw())
             let cn = *(node_of(&an.res.ast, callee) ?? return Ok(NONE))
             let f = match cn.kind {
-                Kind.Name(_) => def_at_span(ix, cn.span.start, cn.span.end),
-                Kind.Field(fl) => def_at_span(ix, fl.name_span.start, fl.name_span.end),
+                Kind.Name(cnm) => def_at(ix, an, cn.span, sym_name(an, cnm.ident)),
+                Kind.Field(fl) => if fl.name_span.file == ix.file {
+                    def_at_span(ix, fl.name_span.start, fl.name_span.end)
+                } else {
+                    NONE
+                },
                 _ => NONE,
             }
             if f != NONE and is_fn_kind(kind_of_def(ix, f)) {
@@ -2023,7 +2052,13 @@ pub fn family_struct(an: &Analysis, ts: &types.Types, t: TypeId) ?TypeId {
 pub fn is_family_hidden(nm: []u8) bool { nm == ast.FAMILY_FN or nm == ast.FAMILY_FIELDS }
 
 fn pick_member(ix: &Index, t: u32, nm: []u8, call: bool) u32 {
-    if call { callee_lookup(ix, t, nm) } else { member_lookup(ix, t, nm, 0) }
+    if call { return callee_lookup(ix, t, nm) }
+    let m = member_lookup(ix, t, nm, 0)
+    // Another file's private field (`List`'s `len`) under a public method's name: the method (`xs.len`).
+    let hidden = match ix.def(m) { Some(x) => x.file != ix.file and not x.is_pub, None => false }
+    if not hidden { return m }
+    let other = find_member(ix, t, nm, if side_of(ix, m) == SIDE_DATA { SIDE_CODE } else { SIDE_DATA })
+    if other != NONE { other } else { m }
 }
 
 /// The member def `base.nm` names; `call`: it is called (`base.nm()`), so a method before a same-named field.
