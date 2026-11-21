@@ -82,6 +82,85 @@ USE_AFTER_FREE = BAD.replace("BEFORE", "unsafe { free(p) }").replace("OFFSET", "
 OVERFLOW = BAD.replace("BEFORE", "").replace("OFFSET", "16").replace("AFTER", "unsafe { free(p) }")
 
 
+# A read one byte past a 16-byte block, in a function of its own.
+HELPER_OVERFLOW = """extern "c" {
+    fn printf(fmt: *u8, ...) i32
+    fn malloc(n: usize) ?*mut u8
+    fn free(p: *mut u8) void
+}
+
+fn peek(p: *mut u8) u8 {
+    // SAFETY: deliberately past the end, for ASan to report.
+    unsafe { p.add(16).read() }
+}
+
+pub fn main() i32 {
+    let p = unsafe { malloc(16) } ?? return 1
+    unsafe { p.write(7) }
+    let b = peek(p)
+    unsafe { printf("%d\\n".ptr, b) }
+    unsafe { free(p) }
+    0
+}
+"""
+
+# A C block nothing frees or points to.
+LEAK = """extern "c" {
+    fn malloc(n: usize) ?*mut u8
+}
+
+fn lose() void {
+    let p = unsafe { malloc(48) } ?? return
+    unsafe { p.write(1) }
+}
+
+pub fn main() i32 {
+    lose()
+    0
+}
+"""
+
+# std's leak (tests/run/leak_check/leaks): a Box leaked before `env.finish()`.
+STD_LEAK = """import std.mem
+import std.mem.Box
+
+fn run(env: &Env) !void {
+    env.stdout().print("leaking one box\\n")?
+    let b = Box(u32).new(env.allocator(), 7)?
+    // SAFETY: a deliberate leak, for the check to find.
+    unsafe { mem.leak(Box(u32), b) }
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    let r = run(&env)
+    env.finish()
+    r
+}
+"""
+
+# write(2) of 17 bytes from a 16-byte block: the overflow is in the system call's argument.
+WRITE_OVERFLOW = """extern "c" {
+    fn malloc(n: usize) ?*mut u8
+    fn free(p: *mut u8) void
+    fn write(fd: i32, p: *u8, n: usize) isize
+}
+
+pub fn main() i32 {
+    let p = unsafe { malloc(16) } ?? return 1
+    unsafe { p.write(65) }
+    let n = unsafe { write(1, p, 17) }
+    unsafe { free(p) }
+    if n == 17 { 0 } else { 2 }
+}
+"""
+
+
+def line_of(text: str, needle: str) -> int:
+    """The 1-based line of ``text`` holding ``needle``."""
+    return next(i for i, line in enumerate(text.splitlines(), 1) if needle in line)
+
+
 class SanitizeFlagTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="charmi-sanitize-")
@@ -129,12 +208,19 @@ class AddressSanitizerTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = self.tmp.name
 
-    def build(self, text: str) -> str:
+    def build(self, text: str, extra: list[str] | None = None) -> str:
         src = write(os.path.join(self.d, "a.charmi"), text)
         exe = os.path.join(self.d, "a")
-        r = charmi0(["build", src, "--sanitize=address", "-o", exe])
+        r = charmi0(["build", src, "--sanitize=address", "-o", exe] + (extra or []))
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
+
+    def run_alone(self, exe: str) -> subprocess.CompletedProcess:
+        """Runs ``exe`` with no external symbolizer to find: what it prints is the runtime's own symbolization."""
+        env = {k: v for k, v in os.environ.items() if not k.endswith("SAN_OPTIONS") and k != "ASAN_SYMBOLIZER_PATH"}
+        env["PATH"] = self.d
+        return subprocess.run([exe], capture_output=True, text=True, errors="replace", env=env,
+                              timeout=60)
 
     def test_clean_program_is_static_and_runs_clean(self):
         exe = self.build(CLEAN)
@@ -157,6 +243,7 @@ class AddressSanitizerTests(unittest.TestCase):
         self.assertEqual(check_static.problems(exe), [])
         out = run_with_timeout([qemu, exe], 120)
         self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertNotIn("<unknown module>", out.stderr)
         self.assertRegex(out.stderr, re.compile("^" + ASAN_REPORT.format(what="heap-buffer-overflow") + "$", re.M))
 
     def test_overflow_and_use_after_free_are_reported(self):
@@ -168,6 +255,47 @@ class AddressSanitizerTests(unittest.TestCase):
                 self.assertEqual(out.stdout, "")
                 self.assertRegex(out.stderr, re.compile("^" + ASAN_REPORT.format(what=what) + "$", re.M))
                 self.assertIn("READ of size 1", out.stderr)
+
+
+    def test_report_names_the_function_and_line(self):
+        exe = self.build(HELPER_OVERFLOW, ["-g"])
+        out = self.run_alone(exe)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertNotIn("<unknown module>", out.stderr)
+        src = os.path.join(self.d, "a.charmi")
+        self.assertRegex(out.stderr, re.compile(r"^    #0 0x[0-9a-f]+ in charmi\.peek " + re.escape(src)
+                                                + ":" + str(line_of(HELPER_OVERFLOW, "p.add(16)")) + r":\d+$", re.M))
+        self.assertRegex(out.stderr, re.compile(r"^    #1 0x[0-9a-f]+ in charmi:main " + re.escape(src)
+                                                + ":" + str(line_of(HELPER_OVERFLOW, "malloc(16)")) + r":\d+$", re.M))
+
+    def test_report_without_debug_information_names_the_function_and_offset(self):
+        exe = self.build(HELPER_OVERFLOW)
+        out = self.run_alone(exe)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertRegex(out.stderr, re.compile(r"^    #0 0x[0-9a-f]+ in charmi\.peek\+0x[0-9a-f]+ \("
+                                                + re.escape(exe) + r"\+0x[0-9a-f]+\)$", re.M))
+
+    def test_leak_is_reported_once(self):
+        exe = self.build(LEAK, ["-g"])
+        out = self.run_alone(exe)
+        self.assertEqual((out.returncode, out.stdout), (1, ""), out.stderr)
+        self.assertIn("ERROR: LeakSanitizer: detected memory leaks", out.stderr)
+        self.assertIn("Direct leak of 48 byte(s) in 1 object(s) allocated from:", out.stderr)
+        self.assertRegex(out.stderr, re.compile(r"^    #1 0x[0-9a-f]+ in charmi\.lose ", re.M))
+        self.assertIn("SUMMARY: AddressSanitizer: 48 byte(s) leaked in 1 allocation(s).", out.stderr)
+        # `--leak-check` reports std's own leak itself: LeakSanitizer does not report it again.
+        exe = self.build(STD_LEAK, ["--leak-check"])
+        out = self.run_alone(exe)
+        self.assertEqual((out.returncode, out.stdout, out.stderr),
+                         (1, "leaking one box\n", "error: 1 allocations (4 bytes) still live at exit\n"))
+
+    def test_overflow_into_a_system_call_is_reported(self):
+        exe = self.build(WRITE_OVERFLOW, ["-g"])
+        out = self.run_alone(exe)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertRegex(out.stderr, re.compile("^" + ASAN_REPORT.format(what="heap-buffer-overflow") + "$", re.M))
+        self.assertIn("READ of size 17", out.stderr)
+        self.assertRegex(out.stderr, re.compile(r"^    #0 0x[0-9a-f]+ in write\b", re.M))
 
 
 class ValgrindTests(unittest.TestCase):
