@@ -248,6 +248,14 @@ const IoEntry = struct {
     fd: i32,
 }
 
+// The `fd` of an empty `IoEntry`.
+const NO_FD: i32 = 0 - 1
+// The waiter table has this many slots per fiber of capacity: each fiber waits on at most one fd, so the table's
+// load factor stays at most 1/2.
+const IO_SLOTS_PER_FIBER: usize = 2
+// Knuth's multiplicative hash constant (2^32 / phi): spreads consecutive fds over the table.
+const FD_HASH: usize = 2654435761
+
 // What a `Scheduler` and a `JoinHandle` point to, as far as the borrow
 // checker can see (D-394): memory holding a reference to a `Pin` -- so the
 // handle carries the loans of the calls that made it -- and nothing a
@@ -548,7 +556,7 @@ unsafe fn timer_remove(st: *mut State, f: *mut Fiber) void {
 // -- I/O waiter table -----------------------------------------------------------------
 
 fn io_hash(fd: i32, mask: usize) usize {
-    ((usize.try_from(fd) ?? 0) *% 2654435761) & mask
+    ((usize.try_from(fd) ?? 0) *% FD_HASH) & mask
 }
 
 fn io_interest(has_read: bool, has_write: bool) Interest {
@@ -559,6 +567,11 @@ fn io_interest(has_read: bool, has_write: bool) Interest {
     } else {
         Interest.WRITABLE
     }
+}
+
+// The slot mask of the waiter table of `cap` fibers; None before the first spawn (no table).
+fn io_mask(cap: usize) ?usize {
+    if cap == 0 { None } else { Some(cap *% IO_SLOTS_PER_FIBER -% 1) }
 }
 
 // SAFETY: `table` is an `IoEntry` array with `i < hcap`
@@ -613,7 +626,7 @@ unsafe fn io_table_remove(table: usize, mask: usize, slot: usize) void {
                 let h = io_slot(table, hole)
                 (*h).reader = 0
                 (*h).writer = 0
-                (*h).fd = 0 - 1
+                (*h).fd = NO_FD
                 return
             }
             let ideal = io_hash((*e).fd, mask)
@@ -642,9 +655,7 @@ unsafe fn io_register(st: *mut State, fd: i32, interest: Interest, f: *mut Fiber
     // SAFETY: the caller's guarantee; `cap >= live >= 1`, so `io_waiters` has
     // `cap * 2` slots (power of 2) and load factor <= 0.5.
     unsafe {
-        let cap = (*st).cap
-        if cap == 0 { return Err(IoError.Os(sys.ENOMEM)) }
-        let mask = cap *% 2 -% 1
+        let Some(mask) = io_mask((*st).cap) else { return Err(IoError.Os(sys.ENOMEM)) }
         let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
         let e = io_slot((*st).io_waiters, slot)
         let src = Fd { fd: fd }
@@ -675,9 +686,7 @@ unsafe fn io_register(st: *mut State, fd: i32, interest: Interest, f: *mut Fiber
 unsafe fn io_unregister(st: *mut State, fd: i32, interest: Interest, f: *mut Fiber) IoError!void {
     // SAFETY: the caller's guarantee.
     unsafe {
-        let cap = (*st).cap
-        if cap == 0 { return Ok() }
-        let mask = cap *% 2 -% 1
+        let Some(mask) = io_mask((*st).cap) else { return Ok() }
         let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
         if not found { return Ok() }
         let e = io_slot((*st).io_waiters, slot)
@@ -720,9 +729,7 @@ unsafe fn io_wake(st: *mut State, ev: event.Event) void {
     let Some(fd) = i32.try_from(ev.token -% 1) else { return }
     // SAFETY: the caller's guarantee.
     unsafe {
-        let cap = (*st).cap
-        if cap == 0 { return }
-        let mask = cap *% 2 -% 1
+        let Some(mask) = io_mask((*st).cap) else { return }
         let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
         if not found { return }
         let e = io_slot((*st).io_waiters, slot)
@@ -746,7 +753,7 @@ unsafe fn reserve(st: *mut State) AllocError!void {
         if need <= cap { return Ok() }
         var ncap = cap.saturating_mul(2)
         if ncap < 16 { ncap = 16 }
-        let nhcap = ncap.checked_mul(2) ?? return Err(AllocError.OutOfMemory)
+        let nhcap = ncap.checked_mul(IO_SLOTS_PER_FIBER) ?? return Err(AllocError.OutOfMemory)
         let alloc = (*st).alloc
         let q = alloc.alloc(usize, ncap)?
         let t = match alloc.alloc(usize, ncap) {
@@ -782,11 +789,11 @@ unsafe fn reserve(st: *mut State) AllocError!void {
             let e = io_slot(ioa, i)
             (*e).reader = 0
             (*e).writer = 0
-            (*e).fd = 0 - 1
+            (*e).fd = NO_FD
             i = i +% 1
         }
         if cap > 0 {
-            let old_hcap = cap *% 2
+            let old_hcap = cap *% IO_SLOTS_PER_FIBER
             let nmask = nhcap -% 1
             i = 0
             while i < old_hcap {
@@ -1249,7 +1256,11 @@ pub const Scheduler = linear struct {
             if cap > 0 {
                 alloc.free(usize, @bit_cast(*mut usize, (*state).queue), cap)
                 alloc.free(usize, @bit_cast(*mut usize, (*state).timers), cap)
-                alloc.free(IoEntry, @bit_cast(*mut IoEntry, (*state).io_waiters), cap *% 2)
+                alloc.free(
+                    IoEntry,
+                    @bit_cast(*mut IoEntry, (*state).io_waiters),
+                    cap *% IO_SLOTS_PER_FIBER,
+                )
             }
             tls_slot().write(0)
             let s = state.read()
@@ -2189,7 +2200,7 @@ test "a thread's send wakes a fiber parked on the channel" {
 }
 
 test "io waiter table handles collisions, backward-shift delete, and rehash" {
-    let empty = IoEntry { reader: 0, writer: 0, fd: 0 - 1 }
+    let empty = IoEntry { reader: 0, writer: 0, fd: NO_FD }
     var small: [8]IoEntry = [empty] ** 8
     var big: [16]IoEntry = [empty] ** 16
     // Insert 4 fds (50% load) that collide or wrap around in an 8-slot table.

@@ -1,0 +1,99 @@
+// std.rpc: a method may return a list.  The handler returns a plain `[]T`; the caller receives `rpc.Seq(T)`, a
+// validated view of the reply frame (no allocation), valid until the next call.  A handler whose items view
+// memory it cannot keep (a statement's row) pushes them into an `rpc.SeqBuilder(T)` and returns its `seq()`.
+// expect-output:
+// 2 notes
+// 1 milk
+// 2 eggs
+// 0 notes
+// ids: 3 4 5
+// built: 2 notes, 7 x7 8 x8
+// too long: Storage, 1 kept
+import std.env.Env
+import std.rpc
+import std.wire
+
+pub const NoteError = enum { Storage }
+pub const Role = enum { Reader }
+
+pub const Note = struct {
+    pub id: u64,
+    @wire.field(.Str, max = 64) pub text: []u8,
+}
+
+pub const Notes = rpc.Service(
+    struct {
+        @rpc.requires(.Reader) pub list: fn(tag: []u8) NoteError![]Note,
+        @rpc.public pub ids: fn() []u64,
+        @rpc.public pub built: fn(from: u64) NoteError![]Note,
+        @rpc.public pub too_long: fn() NoteError![]Note,
+    },
+    Role,
+)
+
+const Store = struct {
+    pub notes: [2]Note,
+    pub numbers: [3]u64,
+    pub untagged: [0]Note,
+    pub found: &mut rpc.SeqBuilder(Note),
+
+    pub fn list(self: &Store, auth: rpc.Auth(Role, .Reader), tag: []u8) NoteError![]Note {
+        if tag.len == 0 { Ok(&self.notes) } else { Ok(&self.untagged) }
+    }
+
+    pub fn ids(self: &Store) []u64 { &self.numbers }
+
+    // Each item's text lives in a local buffer that changes for the next item: the builder encodes it at once.
+    pub fn built(self: &mut Store, from: u64) NoteError!rpc.Seq(Note) {
+        self.found.clear()
+        var buf = [b'x', b'0']
+        for k in 0 as u64..2 {
+            let id = from +% k
+            buf[1] = b'0' +% id.truncate(u8)
+            if self.found.push(&Note { id: id, text: &buf }) is Err(_) {
+                return Err(NoteError.Storage)
+            }
+        }
+        Ok(self.found.seq())
+    }
+
+    // An item over its field's bound fails to encode and is not kept: the list stays well formed.
+    pub fn too_long(self: &mut Store) NoteError!rpc.Seq(Note) {
+        self.found.clear()
+        var long = [b'x'] ** 65
+        let ok = self.found.push(&Note { id: 1, text: "fits" })
+        let bad = self.found.push(&Note { id: 2, text: &long })
+        if ok is Err(_) or bad is Ok(_) { return Err(NoteError.Storage) }
+        Ok(self.found.seq())
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var found = rpc.SeqBuilder(Note).init(env.allocator())
+    defer found.deinit()
+    var store = Store {
+        notes: [Note { id: 1, text: "milk" }, Note { id: 2, text: "eggs" }],
+        numbers: [3, 4, 5],
+        untagged: [],
+        found: &mut found,
+    }
+    var server = rpc.serve(&env, Notes.bind(&mut store))?
+    let reader = rpc.TestIdentity(Role) { name: "r", roles: &[Role.Reader] }
+    var notes = rpc.local(&mut server, rpc.ClientOptions(Role) { identity: reader })
+    defer notes.deinit()
+    let all: rpc.Seq(Note) = notes.list("")?
+    env.println("{} notes", all.len())
+    for n in all.iter() { env.println("{} {}", n.id, n.text) }
+    env.println("{} notes", notes.list("home")?.len())
+    env.print("ids:")
+    for id in notes.ids()?.iter() { env.print(" {}", id) }
+    env.println("")
+    let built = notes.built(7)?
+    env.print("built: {} notes,", built.len())
+    for n in built.iter() { env.print(" {} {}", n.id, n.text) }
+    env.println("")
+    let kept = notes.too_long()?
+    env.println("too long: Storage, {} kept", kept.len())
+    Ok()
+}
