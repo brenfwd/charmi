@@ -10,7 +10,7 @@
 // A key is a linear refcounted handle: `deinit` releases it (aws-lc wipes a private key),
 // `clone()` is `EVP_PKEY_up_ref`.  Keys never change after they are made, so a clone is
 // cheap and safe to share.  A private key is never printed (`fmt` is a compile error) and
-// `to_pkcs8_pem` returns a `KeyText` that wipes its bytes on `deinit`.
+// `to_pkcs8_pem` returns `SecretBytes` (std.crypto.secret), wiped on `deinit`.
 
 import std.awslc as c
 import std.collections.List
@@ -18,8 +18,12 @@ import std.crypto.ct
 import std.crypto.error
 import std.crypto.error.CryptoError
 import std.crypto.kx.ecdh
+import std.crypto.kx.x25519
 import std.crypto.pem
+import std.crypto.secret.Secret
+import std.crypto.secret.SecretBytes
 import std.crypto.sign.ecdsa
+import std.crypto.sign.ed25519
 import std.crypto.sign.rsa
 import std.mem
 import std.testing
@@ -35,26 +39,8 @@ const PASSWORD_MAX: usize = 255
 const RSA_MIN_BITS: i32 = 1024
 const RSA_MAX_BITS: i32 = 16384
 
-/// What `PrivateKey.to_pkcs8_pem` returns: key text, wiped on `deinit`, never printed.
-pub const KeyText = linear struct {
-    bytes: List(u8),
-
-    /// Why `fmt` refuses to print this type (a compile error).
-    pub const NO_FORMAT: []u8 =
-        "`KeyText` cannot be formatted: it holds a private key (help: write `expose()` to the file or socket that needs it)"
-
-    /// The PEM text.  Do not copy it out: a copy is not wiped.
-    @audited("the only way to read a private key's text")
-    pub fn expose(self: &Self) []u8 { self.bytes.as_slice() }
-
-    /// Wipes the text and releases it.
-    pub fn deinit(self: Self) void {
-        let KeyText { bytes } = self
-        var b = bytes
-        ct.zero(b.as_mut_slice())
-        b.deinit()
-    }
-}
+// Ed25519 and X25519 keys are 32 raw bytes, private and public alike.
+const RAW_25519_LEN: usize = 32
 
 // -- raw-pointer helpers (the only unsafe code besides the C calls) ---------------
 
@@ -99,6 +85,39 @@ fn checked(p: ?*mut c.EVP_PKEY) CryptoError!*mut c.EVP_PKEY {
         return Err(CryptoError.BadKey)
     }
     Ok(pem.detached(c.EVP_PKEY, key))
+}
+
+// The 32 raw bytes of an Ed25519 / X25519 key (`private`: the seed or scalar, else the public
+// value) into `out`; false when aws-lc has no 32-byte raw form of it.
+fn raw_25519(p: *mut c.EVP_PKEY, private: bool, out: &mut [RAW_25519_LEN]u8) bool {
+    var n: usize = RAW_25519_LEN
+    // SAFETY: a pointer to the array is a pointer to its first byte.
+    let dst = unsafe { @bit_cast(*mut u8, out as *mut [RAW_25519_LEN]u8) }
+    // SAFETY: `p` is live; `dst` has room for `n` bytes, and aws-lc writes at most `n`.
+    let ok = if private {
+        unsafe { c.EVP_PKEY_get_raw_private_key(p, dst, &mut n as *mut usize) }
+    } else {
+        unsafe { c.EVP_PKEY_get_raw_public_key(p, dst, &mut n as *mut usize) }
+    }
+    ok == 1 and n == RAW_25519_LEN
+}
+
+// The private 32 bytes of a key of `kind` as a `Secret` (the stack copy wiped), or `None`.
+fn private_25519(p: *mut c.EVP_PKEY, have: KeyKind, want: KeyKind) ?Secret(RAW_25519_LEN) {
+    if have != want { return None }
+    var raw: [RAW_25519_LEN]u8 = [0u8] ** RAW_25519_LEN
+    if not raw_25519(p, true, &mut raw) {
+        ct.zero(&mut raw)
+        return None
+    }
+    Some(Secret(RAW_25519_LEN).take(&mut raw))
+}
+
+// The public 32 bytes of a key of `kind`, or `None`.
+fn public_25519(p: *mut c.EVP_PKEY, have: KeyKind, want: KeyKind) ?[RAW_25519_LEN]u8 {
+    if have != want { return None }
+    var raw: [RAW_25519_LEN]u8 = [0u8] ** RAW_25519_LEN
+    if raw_25519(p, false, &mut raw) { Some(raw) } else { None }
 }
 
 fn up_ref(p: *mut c.EVP_PKEY) *mut c.EVP_PKEY {
@@ -326,6 +345,17 @@ pub const PublicKey = linear struct {
         if self.kind() == KeyKind.Rsa { Some(rsa.RsaPublicKey.wrap(up_ref(self.p))) } else { None }
     }
 
+    /// This key as an Ed25519 public key, or `None` when it is another kind.
+    pub fn as_ed25519(self: &Self) ?ed25519.Ed25519Public {
+        let raw = public_25519(self.p, self.kind(), KeyKind.Ed25519) ?? return None
+        Some(ed25519.Ed25519Public.from_bytes(&raw))
+    }
+
+    /// This key as an X25519 public value, or `None` when it is another kind.
+    pub fn as_x25519(self: &Self) ?x25519.X25519Public {
+        public_25519(self.p, self.kind(), KeyKind.X25519)
+    }
+
     /// The size of the key in bits (RSA modulus, curve size).
     pub fn bits(self: &Self) u32 {
         // SAFETY: `self.p` is live.
@@ -481,6 +511,24 @@ pub const PrivateKey = linear struct {
         if self.kind() == KeyKind.Rsa { Some(rsa.RsaPrivateKey.wrap(up_ref(self.p))) } else { None }
     }
 
+    /// This key as an Ed25519 key pair (a copy of the seed, wiped on its `deinit`), or `None`
+    /// when it is another kind.
+    pub fn as_ed25519(self: &Self) ?ed25519.Ed25519 {
+        let seed = private_25519(self.p, self.kind(), KeyKind.Ed25519) ?? return None
+        let kp = ed25519.Ed25519.from_seed(&seed)
+        seed.deinit()
+        Some(kp)
+    }
+
+    /// This key as an X25519 static secret (a copy, wiped on its `deinit`), or `None` when it is
+    /// another kind.
+    pub fn as_x25519(self: &Self) ?x25519.StaticSecret {
+        let key = private_25519(self.p, self.kind(), KeyKind.X25519) ?? return None
+        let s = x25519.StaticSecret.from(&key)
+        key.deinit()
+        Some(s)
+    }
+
     /// A second handle on the same key (`EVP_PKEY_up_ref`).
     pub fn clone(self: &Self) PrivateKey { PrivateKey { p: up_ref(self.p) } }
 
@@ -499,7 +547,7 @@ pub const PrivateKey = linear struct {
     }
 
     /// The unencrypted PKCS#8 PEM text (`-----BEGIN PRIVATE KEY-----`), wiped on `deinit`.
-    pub fn to_pkcs8_pem(self: &Self, alloc: Allocator) CryptoError!KeyText {
+    pub fn to_pkcs8_pem(self: &Self, alloc: Allocator) CryptoError!SecretBytes {
         let bio = pem.bio_new()?
         // SAFETY: `bio` and the key are live; NULL cipher means no encryption.
         let ok = unsafe { write_pkcs8(bio, self.p, None, None) }
@@ -511,7 +559,7 @@ pub const PrivateKey = linear struct {
         self: &Self,
         alloc: Allocator,
         password: []u8,
-    ) CryptoError!KeyText {
+    ) CryptoError!SecretBytes {
         if password.len == 0 or password.len > PASSWORD_MAX {
             return Err(CryptoError.InvalidLength)
         }
@@ -588,9 +636,9 @@ unsafe fn write_pkcs8(
     }
 }
 
-// Moves what the BIO holds into a `KeyText` (and frees the BIO, wiping nothing: the BIO's
+// Moves what the BIO holds into `SecretBytes` (and frees the BIO, wiping nothing: the BIO's
 // buffer is aws-lc's, cleansed by BIO_free for secrets).
-fn finish_text(alloc: Allocator, bio: *mut c.BIO, ok: i32) CryptoError!KeyText {
+fn finish_text(alloc: Allocator, bio: *mut c.BIO, ok: i32) CryptoError!SecretBytes {
     var bytes = List(u8).init(alloc)
     var status: CryptoError!void = Ok()
     if ok != 1 {
@@ -600,7 +648,7 @@ fn finish_text(alloc: Allocator, bio: *mut c.BIO, ok: i32) CryptoError!KeyText {
     }
     pem.bio_free(bio)
     match status {
-        Ok(_) => Ok(KeyText { bytes: bytes }),
+        Ok(_) => Ok(SecretBytes.take(bytes)),
         Err(e) => {
             ct.zero(bytes.as_mut_slice())
             bytes.deinit()
@@ -755,4 +803,88 @@ test "SPKI DER and PEM output round-trip; clone shares the key" (alloc: Allocato
     let c2 = pk.clone()
     defer c2.deinit()
     testing.expect(pk.eq(&a) and pk.eq(&b) and pk.eq(&c2))?
+}
+
+test "Ed25519 keys convert to the sign.ed25519 types, which agree with them" (alloc: Allocator) {
+    let key = PrivateKey.from_pem(td.ED25519_PKCS8)?
+    defer key.deinit()
+    let pk = PublicKey.from_spki_pem(td.ED25519_SPKI)?
+    defer pk.deinit()
+    let kp = key.as_ed25519() ?? return Err(testing.fail("as_ed25519: None for an Ed25519 key"))
+    defer kp.deinit()
+    let public = pk.as_ed25519()
+        ?? return Err(testing.fail("as_ed25519: None for an Ed25519 public key"))
+    testing.expect(*kp.public().as_bytes() == *public.as_bytes())?
+    // Ed25519 is deterministic: both views of the key make the same signature.
+    let sig = kp.sign("m")
+    var via_key = List(u8).init(alloc)
+    defer via_key.deinit()
+    key.sign("m", &mut via_key)?
+    testing.expect(via_key.as_slice() == &sig)?
+    public.verify("m", &sig)?
+    pk.verify("m", &sig)?
+}
+
+test "X25519 keys convert to the kx.x25519 types (RFC 7748 6.1 Alice)" {
+    let alice_pk: [32]u8 = [
+        0x85,
+        0x20,
+        0xf0,
+        0x09,
+        0x89,
+        0x30,
+        0xa7,
+        0x54,
+        0x74,
+        0x8b,
+        0x7d,
+        0xdc,
+        0xb4,
+        0x3e,
+        0xf7,
+        0x5a,
+        0x0d,
+        0xbf,
+        0x3a,
+        0x0d,
+        0x26,
+        0x38,
+        0x1a,
+        0xf4,
+        0xeb,
+        0xa4,
+        0xa9,
+        0x8e,
+        0xaa,
+        0x9b,
+        0x4e,
+        0x6a,
+    ]
+    let key = PrivateKey.from_pem(td.X25519_PKCS8)?
+    defer key.deinit()
+    testing.expect(key.kind() == KeyKind.X25519)?
+    let pk = PublicKey.from_spki_pem(td.X25519_SPKI)?
+    defer pk.deinit()
+    let s = key.as_x25519() ?? return Err(testing.fail("as_x25519: None for an X25519 key"))
+    let derived = s.public()
+    s.deinit()
+    testing.expect(derived == alice_pk)?
+    testing.expect(pk.as_x25519() == Some(alice_pk))?
+}
+
+test "a conversion to another kind is None" {
+    let ec = PrivateKey.from_pem(td.EC_PKCS8)?
+    defer ec.deinit()
+    let ed = PrivateKey.from_pem(td.ED25519_PKCS8)?
+    defer ed.deinit()
+    let epk = PublicKey.from_spki_pem(td.EC_SPKI)?
+    defer epk.deinit()
+    let ed_as_x = ed.as_x25519()
+    let no_x = &ed_as_x is None
+    if ed_as_x is Some(s) { s.deinit() }
+    let ec_as_ed = ec.as_ed25519()
+    let no_ed = &ec_as_ed is None
+    if ec_as_ed is Some(k) { k.deinit() }
+    testing.expect(no_x and no_ed)?
+    testing.expect(epk.as_ed25519() is None and epk.as_x25519() is None)?
 }

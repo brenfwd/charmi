@@ -912,7 +912,10 @@ capped by `ScryptParams.max_mem`) derive keys.  Tests: RFC 5869 A.1-A.3, RFC 607
 
 `std.crypto.password`: `password.hash(&rng, pw)?` is a PHC string (`$scrypt$ln=15,r=8,p=1$salt$hash`, `rec.as_str()` to
 store); `password.verify(stored, attempt)?` is `BadTag` for a wrong password and `BadEncoding` for a record it does not
-read; `password.needs_rehash(stored)` finds records below the current cost.  `hash_pbkdf2` writes the FIPS-approved form.
+read; `password.needs_rehash(stored)` finds records that are not what `hash` writes now.  In a FIPS build (`fips.ENABLED`)
+`hash` writes PBKDF2-HMAC-SHA-256 at `PBKDF2_ITERATIONS` (600,000) instead, and scrypt records are due for a rehash;
+`hash_pbkdf2` writes that form at any cost.  Passwords are borrowed `[]u8`; one kept in a `SecretBytes` is passed as
+`pw.expose()`.
 
 **AEAD and boxes** (`std.crypto.aead`, `std.crypto.box`; over aws-lc).  `aead.Key(algo).generate(rng)` /
 `.from(&secret)` (algo: `Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`, `XChaCha20Poly1305`, `Aes256GcmSiv`) owns the cipher
@@ -1007,6 +1010,10 @@ g.deinit()
   `Aes128Cfb8.encryptor_for(&key, &iv)` / `decryptor_for` take one.  A
   move is a bitwise copy, so the storage a `Secret` moved out of keeps its
   bytes until reused.
+* **`SecretBytes`** (`std.crypto.secret`, `crypto.SecretBytes`) is the variable-length,
+  heap-owned form for passwords, key text and tokens: `SecretBytes.copy_of(alloc, bytes)?`
+  or `take(list)`, `expose()`, `len()`, constant-time `eq_bytes`, wiped and freed by
+  `deinit`, never printed.  `PrivateKey.to_pkcs8_pem` returns one.
 * **Keys, PEM and X.509** (`std.crypto.keys`, `pem`, `x509`; awslc-safe slice P) read and
   verify what a config file holds, over aws-lc.  `PrivateKey` / `PublicKey` are linear
   refcounted handles of any kind (RSA, P-256, P-384, Ed25519, X25519: `kind()`), loaded
@@ -1015,6 +1022,9 @@ g.deinit()
   is never printed (`fmt` is a compile error) and is wiped when its last handle is released.
   `sign(msg, &mut out)` / `verify(msg, sig)` use the key's default scheme (Ed25519, ECDSA
   over SHA-256/384, RSA-PSS-SHA256); a bad signature is `Err(BadSignature)`, never a `bool`.
+  `as_rsa()`, `as_ecdsa_p256/p384()`, `as_ecdh_p256/p384()` (private), `as_ed25519()` and
+  `as_x25519()` give the family type (`None` for another kind), e.g. a PEM-loaded Ed25519
+  key as an `Ed25519` key pair, or an X25519 key as a `StaticSecret`.
   `x509.Cert` reads subject, issuer, validity, SANs, `spiffe_id`, `matches_host` and the
   SHA-256 fingerprint; `Roots` (`system`, `from_pem`, `from_pem_file`, `add`) verify a
   `Chain` for a `Purpose` at a given POSIX time and return the verified path, or
