@@ -2510,18 +2510,23 @@ fn is_manifest(ds: &Diagnostics, file: u32) bool {
     }
 }
 
-// The `|` lines of the excerpt of `sp`: the line, then `mark` under the
-// span (in display columns, so the carets line up under tabs and wide
-// characters) and `label`.  The span's last character starts at the code
-// point before `end` (never `end - 1` bytes; D-621).
-fn excerpt(
-    ds: &Diagnostics,
-    sp: &Span,
+// One underline of a snippet: the display columns of a span on its first line.
+const Mark = struct {
+    line: u32,
+    col: u32,
+    width: u32,
+    primary: bool,
     label: Text,
-    mark: []u8,
-    gutter: u32,
-    out: &mut List(u8),
-) Abort!void {
+}
+
+/// Skipped lines between two marked lines of a snippet that are still shown; a longer gap is `...`.
+const MAX_GAP_SHOWN: u32 = 2
+
+// The mark of `sp` (in display columns, so the carets line up under tabs and
+// wide characters).  The span's last character starts at the code point
+// before `end` (never `end - 1` bytes; D-621); a span over several lines is
+// marked to the end of its first.
+fn mark_of(ds: &Diagnostics, sp: &Span, label: Text, primary: bool) Mark {
     let ftext = ds.file_text(sp.file)
     let (line, _) = ds.line_col(sp.file, sp.start)
     let last = if sp.end > sp.start { prev_char(ftext, sp.end) } else { sp.start }
@@ -2536,7 +2541,6 @@ fn excerpt(
             None => 0,
         })
     let a = clamp(sp.start, ls, lt.len)
-    let before = display_width(text.slice(0, a as usize) ?? "")
     let width = if end_line == line {
         let b0 = clamp(next_char(ftext, last2), ls, lt.len)
         let b = if b0 < a { a } else { b0 }
@@ -2544,8 +2548,56 @@ fn excerpt(
     } else {
         display_width(text.slice(a as usize, text.len) ?? "")
     }
+    Mark {
+        line: line,
+        col: display_width(text.slice(0, a as usize) ?? ""),
+        width: if width < 1 { 1u32 } else { width },
+        primary: primary,
+        label: label,
+    }
+}
+
+// `m` is drawn before `o`: by line, then column; at one column the primary
+// last, so its label is the one written on the underline.
+// The column after `m`'s last mark (both are display columns of one line).
+fn mark_end(m: &Mark) u32 { m.col +% m.width }
+
+fn mark_before(m: &Mark, o: &Mark) bool {
+    if m.line != o.line { return m.line < o.line }
+    if m.col != o.col { return m.col < o.col }
+    o.primary and not m.primary
+}
+
+fn add_mark(marks: &mut List(Mark), m: Mark) Abort!void {
+    var at = marks.len()
+    while at > 0 {
+        let prev = marks.get(at - 1) ?? break
+        if not mark_before(&m, prev) { break }
+        at -= 1
+    }
+    if marks.insert(at, m) is Err(_) { return Err(Abort.OutOfMemory) }
+    Ok()
+}
+
+// Pads `row` with blanks to column `col` and appends `s`; a column the row
+// already covers keeps what is there.
+fn put_at(row: &mut List(u8), col: u32, s: []u8) Abort!void {
+    if row.len() > col as usize { return Ok() }
+    while row.len() < col as usize { add(row, " ")? }
+    add(row, s)
+}
+
+// One `|` row of a snippet under its source line.
+fn emit_row(row: &List(u8), gutter: u32, out: &mut List(u8)) Abort!void {
     spaces(gutter, out)?
-    add(out, " |\n")?
+    add(out, " | ")?
+    add(out, row.as_slice())?
+    add(out, "\n")
+}
+
+// The `N | text` row of line `line`.
+fn source_line(ds: &Diagnostics, file: u32, line: u32, gutter: u32, out: &mut List(u8)) Abort!void {
+    let text = ds.get_text(ds.line_text(file, line))
     let ln = digits(line)
     if ln < gutter { spaces(gutter - ln, out)? }
     add_u64(out, line as u64)?
@@ -2553,28 +2605,142 @@ fn excerpt(
     // A password in a URL of a manifest line is not echoed (D-2171); the mask keeps the columns of the carets.
     var shown = List(u8).init(out.alloc)
     defer shown.deinit()
-    if is_manifest(ds, sp.file) {
+    if is_manifest(ds, file) {
         mvs.redact_url_with(text, &mut shown, true)?
     } else {
         // A doc example's line as written (`/// `, not the test's blanks): same columns.
-        shown.extend_from_slice(ds.written_line(sp.file, line) ?? text)?
+        shown.extend_from_slice(ds.written_line(file, line) ?? text)?
     }
     expand_tabs(shown.as_slice(), out)?
-    add(out, "\n")?
-    spaces(gutter, out)?
-    add(out, " | ")?
-    spaces(before, out)?
-    var k: u32 = 0
-    let marks = if width < 1 { 1u32 } else { width }
-    while k < marks {
-        add(out, mark)?
+    add(out, "\n")
+}
+
+// The rows under one source line, rustc's layout: every mark's underline on
+// one row (`^` wins where a primary and a secondary overlap), the label of
+// the mark ending the row after it, and each other label on a row of its
+// own, the rightmost first, hung from its mark by `|`.
+fn mark_rows(ds: &Diagnostics, marks: []Mark, gutter: u32, out: &mut List(u8)) Abort!void {
+    var row = List(u8).init(out.alloc)
+    defer row.deinit()
+    var end: u32 = 0
+    for m in marks {
+        if mark_end(&m) > end { end = mark_end(&m) }
+    }
+    var c: u32 = 0
+    while c < end {
+        var ch = " "
+        for m in marks {
+            if c >= m.col and c < mark_end(&m) {
+                if m.primary { ch = "^" } else if ch == " " { ch = "-" }
+            }
+        }
+        add(&mut row, ch)?
+        c += 1
+    }
+    var hung = List(Mark).init(out.alloc)
+    defer hung.deinit()
+    for m in marks {
+        if m.label.len > 0 and hung.push(m) is Err(_) { return Err(Abort.OutOfMemory) }
+    }
+    if hung.get(hung.len() -% 1) is Some(last) and mark_end(last) == end {
+        add(&mut row, " ")?
+        add(&mut row, ds.get_text(last.label))?
+        let _ = hung.pop()
+    }
+    emit_row(&row, gutter, out)?
+    if hung.len() == 0 { return Ok() }
+    row.clear()
+    for m in hung.iter() { put_at(&mut row, m.col, "|")? }
+    emit_row(&row, gutter, out)?
+    var j = hung.len()
+    while j > 0 {
+        j -= 1
+        let m = hung.get(j) ?? break
+        row.clear()
+        for left in hung.iter() {
+            if left.col < m.col { put_at(&mut row, left.col, "|")? }
+        }
+        put_at(&mut row, m.col, ds.get_text(m.label))?
+        emit_row(&row, gutter, out)?
+    }
+    Ok()
+}
+
+// The lines between two marked lines: shown when at most MAX_GAP_SHOWN, else `...`.
+fn gap(
+    ds: &Diagnostics,
+    file: u32,
+    prev: u32,
+    next: u32,
+    gutter: u32,
+    out: &mut List(u8),
+) Abort!void {
+    // `next` > `prev`: the marked lines are distinct and sorted.
+    if next -% prev -% 1 > MAX_GAP_SHOWN { return add(out, "...\n") }
+    var k = prev +% 1
+    while k < next {
+        source_line(ds, file, k, gutter, out)?
         k += 1
     }
-    if label.len > 0 {
-        add(out, " ")?
-        add(out, ds.get_text(label))?
+    Ok()
+}
+
+// One excerpt of `file`: the primary mark (if any) and every label in the
+// file, in line order, each marked line once.
+fn snippet(
+    ds: &Diagnostics,
+    file: u32,
+    primary: ?Mark,
+    labs: &List(Label),
+    gutter: u32,
+    out: &mut List(u8),
+) Abort!void {
+    var marks = List(Mark).init(out.alloc)
+    defer marks.deinit()
+    if primary is Some(p) { add_mark(&mut marks, p)? }
+    for lab in labs.iter() {
+        if lab.span.file == file {
+            add_mark(&mut marks, mark_of(ds, &lab.span, lab.message, false))?
+        }
     }
+    spaces(gutter, out)?
+    add(out, " |\n")?
+    let all = marks.as_slice()
+    var i: usize = 0
+    while i < all.len {
+        let line = all[i].line
+        var j = i
+        while j < all.len and all[j].line == line { j += 1 }
+        if i > 0 { gap(ds, file, all[i - 1].line, line, gutter, out)? }
+        source_line(ds, file, line, gutter, out)?
+        mark_rows(ds, all.slice(i, j) ?? break, gutter, out)?
+        i = j
+    }
+    Ok()
+}
+
+// The `-->` (primary) or `:::` (another file) line naming `sp`'s position.
+fn location(ds: &Diagnostics, arrow: []u8, sp: &Span, gutter: u32, out: &mut List(u8)) Abort!void {
+    spaces(gutter, out)?
+    add(out, arrow)?
+    add(out, ds.file_path(sp.file))?
+    add(out, ":")?
+    let (l, c) = ds.line_col(sp.file, sp.start)
+    add_u64(out, l as u64)?
+    add(out, ":")?
+    add_u64(out, c as u64)?
     add(out, "\n")
+}
+
+// No label before `labs[i]` is in its file.
+fn first_in_file(labs: &List(Label), i: usize) bool {
+    let file = (labs.get(i) ?? return false).span.file
+    var k: usize = 0
+    while k < i {
+        if (labs.get(k) ?? return false).span.file == file { return false }
+        k += 1
+    }
+    true
 }
 
 /// How doctest.expand opens a doc example's test: `test "doc: NAME (line N)" {`.
@@ -2618,7 +2784,8 @@ fn clamp(off: u32, ls: u32, len: u32) u32 {
 }
 
 /// rustc's layout of diagnostic `id`: the tag and message, the `-->` line
-/// and excerpt of the span, a `:::` line and excerpt per label, the notes,
+/// and one excerpt of the span and the labels in its file, a `:::` line and
+/// excerpt per other file holding labels, the notes,
 /// the help and a blank line.
 pub fn render_human(ds: &Diagnostics, id: u32, out: &mut List(u8)) Abort!void {
     let d = ds.get(id)?
@@ -2639,28 +2806,18 @@ pub fn render_human(ds: &Diagnostics, id: u32, out: &mut List(u8)) Abort!void {
         if g > gutter { gutter = g }
     }
     if d.has_span {
-        spaces(gutter, out)?
-        add(out, "--> ")?
-        add(out, ds.file_path(d.span.file))?
-        add(out, ":")?
-        let (l, c) = ds.line_col(d.span.file, d.span.start)
-        add_u64(out, l as u64)?
-        add(out, ":")?
-        add_u64(out, c as u64)?
-        add(out, "\n")?
-        excerpt(ds, &d.span, d.label, "^", gutter, out)?
+        location(ds, "--> ", &d.span, gutter, out)?
+        snippet(ds, d.span.file, Some(mark_of(ds, &d.span, d.label, true)), &labs, gutter, out)?
     }
-    for lab in labs.iter() {
-        spaces(gutter, out)?
-        add(out, "::: ")?
-        add(out, ds.file_path(lab.span.file))?
-        add(out, ":")?
-        let (l, c) = ds.line_col(lab.span.file, lab.span.start)
-        add_u64(out, l as u64)?
-        add(out, ":")?
-        add_u64(out, c as u64)?
-        add(out, "\n")?
-        excerpt(ds, &lab.span, lab.message, "-", gutter, out)?
+    // Labels in another file: one `:::` excerpt per file.
+    var i: usize = 0
+    while i < labs.len() {
+        let lab = labs.get(i) ?? break
+        if not (d.has_span and lab.span.file == d.span.file) and first_in_file(&labs, i) {
+            location(ds, "::: ", &lab.span, gutter, out)?
+            snippet(ds, lab.span.file, None, &labs, gutter, out)?
+        }
+        i += 1
     }
     labs.deinit()
     var k = d.notes_first
@@ -2718,6 +2875,49 @@ test "a span ending in a two-byte character gets one caret per column" {
     out.deinit()
     ds.deinit()
     testing.expect(ok)?
+}
+
+// `ds` renders (human form) exactly as `want`.
+fn renders_as(ds: &Diagnostics, want: []u8) Abort!bool {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    ds.render(false, &mut out)?
+    Ok(out.as_slice() == want)
+}
+
+test "a label on the primary's line shares its excerpt, hung below the underline" {
+    var ds = Diagnostics.init(heap.page())
+    defer ds.deinit()
+    let f = ds.add_file_bytes("a.charmi", "let x = foo(a, b)\n")?
+    let id = ds.error("S006", ds.text("bad")?, Some(span(f, 12, 13)), ds.text("here")?)?
+    ds.add_secondary(id, span(f, 8, 11), ds.text("called")?)?
+    let want =
+        "error[S006]: bad\n --> a.charmi:1:13\n  |\n1 | let x = foo(a, b)\n  |         --- ^ here\n  |         |\n  |         called\n\nerror: aborting due to 1 previous error\n"
+    testing.expect(renders_as(&ds, want)?)?
+}
+
+test "labels on other lines of the primary's file join its excerpt; a long gap is ..." {
+    var ds = Diagnostics.init(heap.page())
+    defer ds.deinit()
+    let f = ds.add_file_bytes("a.charmi", "fn f() {\n  let y = 1\n  y\n  z\n  w\n  q = 2\n}\n")?
+    let id = ds.error("S006", ds.text("bad")?, Some(span(f, 35, 36)), ds.text("bad")?)?
+    ds.add_secondary(id, span(f, 41, 42), ds.text("ends here")?)?
+    ds.add_secondary(id, span(f, 3, 4), ds.text("in this function")?)?
+    let want =
+        "error[S006]: bad\n --> a.charmi:6:3\n  |\n1 | fn f() {\n  |    - in this function\n...\n6 |   q = 2\n  |   ^ bad\n7 | }\n  | - ends here\n\nerror: aborting due to 1 previous error\n"
+    testing.expect(renders_as(&ds, want)?)?
+}
+
+test "a label in another file gets its own ::: excerpt" {
+    var ds = Diagnostics.init(heap.page())
+    defer ds.deinit()
+    let f = ds.add_file_bytes("a.charmi", "let x = foo(a, b)\n")?
+    let g = ds.add_file_bytes("b.charmi", "x\n")?
+    let id = ds.error("S006", ds.text("bad")?, Some(span(f, 12, 13)), ds.text("here")?)?
+    ds.add_secondary(id, span(g, 0, 1), ds.text("declared")?)?
+    let want =
+        "error[S006]: bad\n --> a.charmi:1:13\n  |\n1 | let x = foo(a, b)\n  |             ^ here\n ::: b.charmi:1:1\n  |\n1 | x\n  | - declared\n\nerror: aborting due to 1 previous error\n"
+    testing.expect(renders_as(&ds, want)?)?
 }
 
 test "the fiftieth error stops the compile" {
