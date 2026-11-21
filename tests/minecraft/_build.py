@@ -30,6 +30,8 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import jobserver  # noqa: E402
 import compiler  # noqa: E402
+
+compiler.use_private_tmp("minecraft-tmp-")  # every test imports this: temp files never land in /tmp
 PKG = os.path.join(ROOT, "examples", "minecraft")
 _BINARY = None
 

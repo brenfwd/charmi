@@ -62,6 +62,7 @@ LSP_WEIGHTS: dict[str, float] = {
 
 
 def main(argv: list[str]) -> int:
+    rt.use_private_tmp("run-lsp-")
     ap = argparse.ArgumentParser(description="Run tests/lsp in parallel shards.")
     ap.add_argument("-v", "--verbose", action="store_true", help="print every module's output")
     ap.add_argument("-j", "--jobs", type=int, default=0,
