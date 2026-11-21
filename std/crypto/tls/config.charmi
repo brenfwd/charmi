@@ -17,6 +17,7 @@ import std.crypto.error
 import std.crypto.error.CryptoError
 import std.crypto.keys.PrivateKey
 import std.crypto.pem
+import std.crypto.tls.cache.SessionCache
 import std.crypto.tls.error.FileCause
 import std.crypto.tls.error.FileFailure
 import std.crypto.tls.error.PemFile
@@ -201,6 +202,7 @@ pub const ClientConfig = @send(true) @sync(true) linear struct {
             max: Version.Tls13,
             verify: true,
             verifier: None,
+            cache: 0,
             failed: None,
         }
     }
@@ -249,6 +251,7 @@ pub const ClientBuilder = linear struct {
     max: Version,
     verify: bool,
     verifier: ?PeerVerifier,
+    cache: usize,
     failed: ?CryptoError,
 
     /// Trust these roots instead of the system's.
@@ -301,14 +304,24 @@ pub const ClientBuilder = linear struct {
         b
     }
 
+    /// Keep up to `n` sessions (by server name) to resume: a later connection to the same server
+    /// skips the certificate exchange and its signatures (`Session.resumed()` says it did).  Off by
+    /// default, as resumption lets a server link a client's connections.  Connections to an IP
+    /// address send no server name, so they are not resumed.
+    pub fn session_cache(self: Self, n: usize) ClientBuilder {
+        var b = self
+        b.cache = n
+        b
+    }
+
     /// The doorway to turning verification off.  The name is the warning.
     pub fn insecure(self: Self) Insecure { Insecure { builder: self } }
 
     /// The configuration, or why it cannot be made.
     pub fn build(self: Self) CryptoError!ClientConfig {
-        let ClientBuilder { alloc, roots, identity, alpn, min, max, verify, verifier, failed } =
+        let ClientBuilder { alloc, roots, identity, alpn, min, max, verify, verifier, cache, failed } =
             self
-        build_client(alloc, roots, identity, alpn, min, max, verify, verifier, failed)
+        build_client(alloc, roots, identity, alpn, min, max, verify, verifier, cache, failed)
     }
 }
 
@@ -336,6 +349,7 @@ fn build_client(
     max: Version,
     verify: bool,
     verifier: ?PeerVerifier,
+    cache: usize,
     failed: ?CryptoError,
 ) CryptoError!ClientConfig {
     let ctx = client_context(&roots, &identity, &alpn, min, max, verify, failed)
@@ -343,7 +357,7 @@ fn build_client(
     if identity is Some(x) { x.deinit() }
     alpn.deinit()
     match ctx {
-        Ok(p) => client_with_state(p, alloc, verifier),
+        Ok(p) => client_with_state(p, alloc, verifier, cache),
         Err(e) => Err(e),
     }
 }
@@ -374,12 +388,14 @@ fn client_with_state(
     ctx: *mut c.SSL_CTX,
     alloc: Allocator,
     verifier: ?PeerVerifier,
+    cache: usize,
 ) CryptoError!ClientConfig {
     let shared = match Shared.create(
         alloc,
         List(u8).init(alloc),
         List(SniEntry).init(alloc),
         verifier,
+        SessionCache.new(alloc, cache),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -387,7 +403,38 @@ fn client_with_state(
             return Err(e)
         },
     }
+    if cache > 0 {
+        // The client keeps the sessions itself (aws-lc never looks one up for a client): every new
+        // session or ticket goes to `keep_session`, and `Session.open` offers one back.
+        // SAFETY: `ctx` is live; the callback reads the shared state each session holds.
+        unsafe {
+            let _ = cs.SSL_CTX_set_session_cache_mode(
+                ctx,
+                cs.SSL_SESS_CACHE_CLIENT | cs.SSL_SESS_CACHE_NO_INTERNAL,
+            )
+            cs.SSL_CTX_sess_set_new_cb(ctx, keep_session)
+        }
+    }
     Ok(ClientConfig { ctx: ctx, shared: shared })
+}
+
+// aws-lc's new-session callback (clients with a session cache): keeps the session under the server
+// name the connection sent.  1: the cache took over aws-lc's reference.
+extern "c" fn keep_session(ssl: ?*mut c.ssl_st, session: ?*mut c.ssl_session_st) i32 {
+    let s = ssl ?? return 0
+    let kept = session ?? return 0
+    // SAFETY: `s` is the live connection the session was made on.
+    let conn = unsafe { @bit_cast(*c.SSL, s) }
+    let shared = types.of_session(conn) ?? return 0
+    // SAFETY: `conn` is live; the name is a NUL-terminated string it owns (NULL: no name was sent).
+    let name = unsafe { cs.SSL_get_servername(conn, cs.TLSEXT_NAMETYPE_host_name) } ?? return 0
+    let text = unsafe { @bit_cast(*u8, name) }
+    // SAFETY: `text` is the NUL-terminated server name aws-lc returned for this live `conn`.
+    let len = unsafe { sys.strlen(text) }
+    // SAFETY: `len` readable bytes at `text`.
+    let host = unsafe { mem.from_raw_parts(u8, text, len) }
+    // SAFETY: a `ssl_session_st` is the `SSL_SESSION` aws-lc hands over.
+    if shared.sessions.put(host, unsafe { @bit_cast(*mut c.SSL_SESSION, kept) }) { 1 } else { 0 }
 }
 
 fn client_setup(
@@ -729,7 +776,7 @@ fn server_with_state(
 ) CryptoError!ServerConfig {
     let wants_alpn = alpn.len() > 0
     let wants_names = names.len() > 0
-    let shared = match Shared.create(alloc, alpn, names, verifier) {
+    let shared = match Shared.create(alloc, alpn, names, verifier, SessionCache.new(alloc, 0)) {
         Ok(s) => s,
         Err(e) => {
             free_ctx(ctx)

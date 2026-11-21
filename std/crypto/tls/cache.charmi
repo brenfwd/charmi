@@ -1,0 +1,164 @@
+// The client's session cache (`ClientBuilder.session_cache(n)`, plan awslc-safe 1.8): resumable
+// sessions by server name, at most `cap`, the oldest dropped first.  A session is taken out when a
+// new connection offers it (a TLS 1.3 ticket is meant for one use), and the ticket the server sends
+// on that connection puts a fresh one back.  The lock makes one cache safe for the sessions of every
+// thread a `ClientConfig` is shared with.
+
+import std.awslc as c
+import std.awslc.ssl as cs
+import std.collections.List
+import std.mem
+import std.sync.Mutex
+import std.testing
+
+const Allocator = mem.Allocator
+
+// One resumable session and the server name it was made for.
+const Entry = linear struct {
+    pub const DISPOSABLE: bool = true
+    host: List(u8),
+    // The `SSL_SESSION`'s address (one reference, released by `deinit`).  An address, not a
+    // pointer: an entry taken out of the list then borrows nothing from it.
+    session: usize,
+
+    pub fn deinit(self: Self) void {
+        let Entry { host, session } = self
+        host.deinit()
+        // SAFETY: the entry owns one reference to the session at this address.
+        unsafe { cs.SSL_SESSION_free(session_at(session)) }
+    }
+}
+
+// Frees the oldest entry; `false` when there is none.
+fn drop_oldest(list: &mut List(Entry)) bool {
+    match list.remove(0) {
+        Some(oldest) => {
+            oldest.deinit()
+            true
+        },
+        None => false,
+    }
+}
+
+// The session at an address `put` stored.
+fn session_at(address: usize) *mut c.SSL_SESSION {
+    // SAFETY: the address came from a live `SSL_SESSION` the entry holds a reference to.
+    unsafe { @bit_cast(*mut c.SSL_SESSION, address) }
+}
+
+/// Resumable sessions by server name; `cap == 0` keeps none.
+pub const SessionCache = linear struct {
+    pub const DISPOSABLE: bool = true
+    cap: usize,
+    alloc: Allocator,
+    entries: Mutex(List(Entry)),
+
+    /// An empty cache of at most `cap` sessions.
+    pub fn new(alloc: Allocator, cap: usize) SessionCache {
+        SessionCache { cap: cap, alloc: alloc, entries: Mutex(List(Entry)).init(List(Entry).init(alloc)) }
+    }
+
+    /// Whether sessions are kept at all.
+    pub fn enabled(self: &Self) bool { self.cap > 0 }
+
+    /// The newest session kept for `host`, taken out of the cache (the caller owns its reference).
+    pub fn take(self: &Self, host: []u8) ?*mut c.SSL_SESSION {
+        var g = self.entries.lock()
+        defer g.unlock()
+        let list = g.get_mut()
+        var i = list.len()
+        while i > 0 {
+            i = i -% 1
+            let found = match list.get(i) {
+                Some(e) => e.host.as_slice() == host,
+                None => false,
+            }
+            if found {
+                let Entry { host: name, session } = list.remove(i) ?? return None
+                name.deinit()
+                return Some(session_at(session))
+            }
+        }
+        None
+    }
+
+    /// Keeps `session` (its reference is taken over) for `host`, dropping the oldest past `cap`.
+    /// `false`: not kept (disabled, or no memory to copy the name); the caller still owns it.
+    pub fn put(self: &Self, host: []u8, session: *mut c.SSL_SESSION) bool {
+        if self.cap == 0 { return false }
+        var name = List(u8).init(self.alloc)
+        if name.extend_from_slice(host) is Err(_) {
+            name.deinit()
+            return false
+        }
+        var g = self.entries.lock()
+        defer g.unlock()
+        while g.get().len() >= self.cap {
+            if not drop_oldest(g.get_mut()) { break }
+        }
+        // SAFETY: an address is just the pointer's bits.
+        let address = unsafe { @bit_cast(usize, session) }
+        match g.get_mut().try_push(Entry { host: name, session: address }) {
+            Ok(_) => true,
+            Err(lost) => {
+                let (_, back) = lost
+                let Entry { host: copied, session: _ } = back
+                copied.deinit()
+                false
+            },
+        }
+    }
+
+    /// How many sessions are kept now.
+    pub fn len(self: &Self) usize {
+        var g = self.entries.lock()
+        defer g.unlock()
+        g.get().len()
+    }
+
+    pub fn deinit(self: Self) void {
+        let SessionCache { cap: _, alloc: _, entries } = self
+        entries.deinit()
+    }
+}
+
+// A context to make blank sessions from in tests.
+fn test_ctx() ?*mut c.SSL_CTX {
+    // SAFETY: the method is static; the context is freed by the caller.
+    unsafe { cs.SSL_CTX_new(cs.TLS_method() ?? return None) }
+}
+
+// Puts a blank session made from `ctx` under `host`; whether the cache kept it.
+fn put_blank(cache: &SessionCache, ctx: *mut c.SSL_CTX, host: []u8) bool {
+    // SAFETY: `ctx` is live; a fresh session or NULL.
+    let s = unsafe { cs.SSL_SESSION_new(ctx) } ?? return false
+    if cache.put(host, s) { return true }
+    // SAFETY: not kept, so the reference is still ours.
+    unsafe { cs.SSL_SESSION_free(s) }
+    false
+}
+
+// Takes the session for `host` out and frees it; whether there was one.
+fn take_one(cache: &SessionCache, host: []u8) bool {
+    let s = cache.take(host) ?? return false
+    // SAFETY: `take` handed over the reference.
+    unsafe { cs.SSL_SESSION_free(s) }
+    true
+}
+
+test "the cache keeps at most cap sessions, oldest out first, and a take removes" (alloc: Allocator) {
+    let Some(ctx) = test_ctx() else { return testing.expect(false) }
+    let cache = SessionCache.new(alloc, 2)
+    let kept = put_blank(&cache, ctx, "a") and put_blank(&cache, ctx, "b") and put_blank(&cache, ctx, "c")
+    let full = cache.len()
+    let a_gone = not take_one(&cache, "a")
+    let c_once = take_one(&cache, "c") and not take_one(&cache, "c")
+    let left = cache.len()
+    cache.deinit()
+    let off = SessionCache.new(alloc, 0)
+    let refused = not put_blank(&off, ctx, "a")
+    off.deinit()
+    // SAFETY: every session made from it is freed.
+    unsafe { cs.SSL_CTX_free(ctx) }
+    testing.expect(kept and full == 2 and a_gone and c_once and left == 1 and refused)?
+}

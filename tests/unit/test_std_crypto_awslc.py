@@ -24,7 +24,7 @@ FILES = ["std/crypto/mac.charmi", "std/crypto/kdf.charmi", "std/crypto/password.
          "std/crypto/sign/rsa.charmi", "std/crypto/pke.charmi", "std/crypto/keys.charmi",
          "std/crypto/aead.charmi", "std/crypto/box.charmi", "std/crypto/unauthenticated.charmi",
          "std/crypto/kx/x25519.charmi", "std/crypto/sign/ed25519.charmi", "std/crypto/tls.charmi", "std/crypto/tls/error.charmi", "std/crypto/tls/types.charmi",
-         "std/crypto/tls/config.charmi", "std/crypto/tls/session.charmi", "std/crypto/tls/stream.charmi",
+         "std/crypto/tls/config.charmi", "std/crypto/tls/cache.charmi", "std/crypto/tls/session.charmi", "std/crypto/tls/stream.charmi",
          "std/crypto/tls/conn.charmi", "std/pipe/tls.charmi"]
 
 
