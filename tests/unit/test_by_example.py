@@ -83,8 +83,7 @@ def run_page(name: str, command: str) -> subprocess.CompletedProcess:
     words = shlex.split(command)
     if not command_ok(name, words):
         raise ValueError(f"{name}: unsupported command `{command}`")
-    # Three levels below the repository root, as docs/by-example/NN-topic/ is: a page's `charmi.toml` reaches
-    # the package `crypto` by `../../../packages/crypto`.
+    # Three levels below the repository root, as docs/by-example/NN-topic/ is, so a page's relative paths hold.
     scratch = os.path.join(ROOT, "build", "by-example")
     os.makedirs(scratch, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="page-", dir=scratch)

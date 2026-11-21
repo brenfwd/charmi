@@ -81,8 +81,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # tests/unit.
     (("tests/unit/test_cross.py", "tests/unit/test_wasm.py"), ("corpus", "cross", "static", "performance"),
      "the cross tests (test_wasm.py's corpus runs in the cross stage, D-1947)"),
-    (("tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_openssl.py",
-      "tests/unit/test_c_malloc.py", "tests/unit/test_phase7h.py"),
+    (("tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_c_malloc.py", "tests/unit/test_phase7h.py"),
      ("corpus", "static", "performance"), "the static stage's tests"),
     (("tests/unit/test_*.py",), ("corpus", "performance"), "a unit test module"),
     (("tests/unit/*",), ("corpus", "cross", "static", "performance"), "a unit test helper"),
