@@ -84,6 +84,14 @@ if ! have_awslc; then
     fi
 fi
 
+# AddressSanitizer's runtime (about a minute): without it test_sanitize's ASan tests skip.
+if want_build; then
+    timeout "$(scaled 1200)" uv run python tools/asan_rt_build.py --arch all >/dev/null || {
+        echo "static: the ASan runtime build failed (tools/asan_rt_build.py)" >&2
+        exit 1
+    }
+fi
+
 status=0
 CHARMI_STATIC= timeout "$(scaled 3000)" uv run python -m unittest \
     tests.unit.test_static.RealLibcTests \

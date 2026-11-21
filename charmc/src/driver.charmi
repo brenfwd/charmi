@@ -2452,10 +2452,7 @@ fn link_with(
     var args = List(u8).init(ds.alloc())
     defer args.deinit()
     put(&mut args, largs0)?
-    if opts.sanitize_address {
-        asan_link_refused(ds)?
-        return Ok(false)
-    }
+    if opts.sanitize_address and not asan_link_supported(opts, ds)? { return Ok(false) }
     var ok = true
     if opts.static ?? false {
         ok = static_checks(env, opts, res, &mut libs, &mut args, &mut libc, ds)?
@@ -2493,21 +2490,65 @@ fn link_with(
     Ok(ok)
 }
 
-/// D014: `--sanitize=address` instruments the code (`--emit-obj FILE` writes the instrumented object) but cannot link yet (decision sanitizers).
-fn asan_link_refused(ds: &mut Diagnostics) Abort!void {
-    let msg = ds.text(
-        "`--sanitize=address` cannot link yet: AddressSanitizer's runtime is not built for Charmi's static executables",
-    )?
-    let id = ds.error("D014", msg, None, diagnostics.EMPTY)?
-    let n = ds.text(
-        "every Charmi executable links statically against LLVM-libc (no `libasan.so`, no `LD_PRELOAD`); compiler-rt's ASan runtime does not build against LLVM-libc yet",
-    )?
-    ds.add_note(id, n)?
-    let h = ds.text(
-        "for heap checking now, build with `--valgrind` and run the program under `valgrind`",
-    )?
-    ds.set_help(id, h)
-    Ok()
+/// `--sanitize=address` links AddressSanitizer's static runtime over LLVM-libc (decision sanitizers): Linux x86_64
+/// or aarch64 (the targets the runtime is built for; every Linux executable is static); D014 otherwise.
+fn asan_link_supported(opts: &Options, ds: &mut Diagnostics) Abort!bool {
+    let triple = opts.target ?? targets.host_triple_guess()
+    if not valgrind.supported(triple) {
+        let msg = ds.text(
+            "`--sanitize=address` cannot link for this target: AddressSanitizer's static runtime is built for Linux x86_64 and aarch64 only",
+        )?
+        let id = ds.error("D014", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(
+            "every Charmi executable links statically (no `libasan.so`, no `LD_PRELOAD`); on macOS that waits for the LLVM-libc overlay",
+        )?
+        ds.add_note(id, n)?
+        let h = ds.text(
+            "build for a Linux x86_64 or aarch64 target, or drop `--sanitize=address` (`--emit-obj` still writes the instrumented object)",
+        )?
+        ds.set_help(id, h)
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// `--sanitize=address`: the runtime entry built against `libc` (whole, for its `.preinit_array` start-up) and
+/// `-Wl,--wrap=NAME` for each function it intercepts; D012 when there is no entry.
+fn add_asan_runtime(
+    env: &Env,
+    ds: &mut Diagnostics,
+    arch: []u8,
+    libc: []u8,
+    args: &mut List(u8),
+) Abort!bool {
+    var dir = List(u8).init(ds.alloc())
+    defer dir.deinit()
+    if not staticlink.find_vendored(env, staticlink.ASAN_RT, arch, libc, &mut dir)? {
+        missing_vendored(env, ds, staticlink.ASAN_RT.lib, staticlink.ASAN_RT.builder, arch)?
+        return Ok(false)
+    }
+    var path = List(u8).init(ds.alloc())
+    defer path.deinit()
+    put(&mut path, dir.as_slice())?
+    put(&mut path, staticlink.ASAN_WRAP_LIST)?
+    var names = List(u8).init(ds.alloc())
+    defer names.deinit()
+    if env.fs().read_into(path.as_slice(), &mut names).is_err() {
+        missing_vendored(env, ds, staticlink.ASAN_RT.lib, staticlink.ASAN_RT.builder, arch)?
+        return Ok(false)
+    }
+    word(args, "-Wl,--whole-archive")?
+    word2(args, dir.as_slice(), "/lib/libclang_rt.asan.a")?
+    word(args, "-Wl,--no-whole-archive")?
+    let text = names.as_slice()
+    var start: usize = 0
+    for i in 0..text.len {
+        if text[i] == '\n' as u8 {
+            if i > start { word2(args, "-Wl,--wrap=", text[start..i])? }
+            start = i + 1
+        }
+    }
+    Ok(true)
 }
 
 const VALGRIND_OBJECT: []u8 = "/valgrind.o"
@@ -2578,6 +2619,9 @@ fn static_checks(
     let ti = target_of(opts, ds)? ?? return Ok(false)
     let arch = arch_text(ti.arch)
     if not vendored_dirs(env, ds, libs.as_slice(), arch, libc.as_slice(), args)? {
+        return Ok(false)
+    }
+    if opts.sanitize_address and not add_asan_runtime(env, ds, arch, libc.as_slice(), args)? {
         return Ok(false)
     }
     let largs = args.as_slice()
