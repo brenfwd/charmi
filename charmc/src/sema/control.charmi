@@ -839,6 +839,12 @@ pub fn check_for_each(
         // (D-1732, D-2761).
         let call = aggregates.list_slice_call(ck, list_path, false)?
         h = matching.check_expr(ck, bc, call, None)?
+    } else if into_iter_method(ck, bc, src_ty, src)? is Some(mut_) {
+        // `for x in v` over a type with no `next` but an `iter()` iterates
+        // `v.iter()`; `&mut v` iterates `v.iter_mut()` (decisions for-into-iter).
+        // The call takes the receiver already checked, so `v` is checked once.
+        let call = aggregates.method_call0(ck, src, iter_method_name(mut_))?
+        h = methods.call_on_checked(ck, bc, call, h)?
     }
     let h8_103 = trycoalesce.hty_of(ck, h)
     let h8_104 = trycoalesce.hty_of(ck, h)
@@ -921,6 +927,9 @@ pub fn check_for_each(
             if calls.constrained_misuse_text(ck, ct, what0, hsp)? {
                 return failed_for(ck, bc, e, f)  // phase 4g (D-199)
             }
+            if iter_without_iter_mut(ck, ty) {
+                return iter_mut_missing(ck, bc, e, f, ty, src, hsp)
+            }
             let mk = vectors.buf_mark(ck)
             state.say(ck, "cannot iterate ")?
             state.say(ck, (if is_enumerate { "`enumerate()` on" } else { "over" }))?
@@ -936,7 +945,7 @@ pub fn check_for_each(
             )?
             state.say(
                 ck,
-                "a slice `[]T`, a `List` named by a path (`for x in xs`), `&xs` / `&mut xs` of an array, an iterator (a type with `next(self: ",
+                "a slice `[]T`, a `List` named by a path (`for x in xs`), `&xs` / `&mut xs` of an array, a value with an `iter()` method (`iter_mut()` for `&mut v`), an iterator (a type with `next(self: ",
             )?
             state.say(
                 ck,
@@ -954,8 +963,121 @@ pub fn check_for_each(
 
 /// The operand of `&x` (a shared borrow), or None.
 fn shared_ref_operand(ck: &mut Checker, n: ast.NodeId) ?ast.NodeId {
+    match ref_operand(ck, n) {
+        Some((x, false)) => Some(x),
+        _ => None,
+    }
+}
+
+/// The operand of `&x` or `&mut x`, and whether the borrow is `&mut`.
+fn ref_operand(ck: &mut Checker, n: ast.NodeId) ?(ast.NodeId, bool) {
     let Some(Kind.Unary(u)) = untaken.node_kind(ck, n) else { return None }
-    if u.op is Op.Ref { Some(helpers.unparen(&ck.ast, u.operand)) } else { None }
+    let mut_ = match u.op {
+        Op.Ref => false,
+        Op.RefMut => true,
+        _ => return None,
+    }
+    Some((helpers.unparen(&ck.ast, u.operand), mut_))
+}
+
+/// The method a `for` loop calls to iterate `src` of (pointee) type `t`:
+/// `iter` (or `iter_mut` for `&mut v`) when `t` is a struct or enum with no
+/// `next` of its own and that method takes only `self`, as Rust's
+/// `IntoIterator` and Swift's `Sequence` (decisions for-into-iter).
+/// Some(true) means `iter_mut`.
+fn into_iter_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    src: ast.NodeId,
+) Abort!?bool {
+    if not (stmts.is_struct(ck, t) or (is_enum(ck, bc, t) and not is_builtin_enum(ck, t))) {
+        return Ok(None)
+    }
+    if assoc_fn(ck, t, "next").is_some() { return Ok(None) }
+    let mut_ = match ref_operand(ck, src) {
+        Some((_, m)) => m,
+        None => false,
+    }
+    let asym = assoc_fn(ck, t, iter_method_name(mut_)) ?? return Ok(None)
+    if not signatures.ensure_declared(ck, asym, None)? or not fn_has_hfn(ck, asym) {
+        return Ok(None)
+    }
+    if fn_param_count(ck, asym) != 1 { return Ok(None) }
+    Ok(Some(mut_))
+}
+
+/// `&mut V` where `V` has an `iter()` but no `iter_mut()` (nor `next`).
+fn iter_without_iter_mut(ck: &mut Checker, ty: TypeId) bool {
+    let v = mut_ref_pointee(ck, ty) ?? return false
+    assoc_fn(ck, v, "iter").is_some() and
+        assoc_fn(ck, v, "iter_mut").is_none() and
+        assoc_fn(ck, v, "next").is_none()
+}
+
+/// T001 for `for x in &mut v` when `v`'s type iterates only by `iter()`.
+fn iter_mut_missing(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    ty: TypeId,
+    src: ast.NodeId,
+    sp: Span,
+) Abort!HId {
+    let v = mut_ref_pointee(ck, ty) ?? ty
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "cannot iterate mutably over `")?
+    state.say_ty(ck, v)?
+    state.say(ck, "`: `")?
+    state.say_ty(ck, v)?
+    state.say(ck, "` has `iter()` but no `iter_mut()`")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let label = txt(ck, "`&mut` asks for `iter_mut()`")?
+    let mk2 = vectors.buf_mark(ck)
+    state.say(ck, "drop the `&mut` to read the elements through `iter()`")?
+    if ref_operand(ck, src) is Some((x, _)) {
+        state.say(ck, ": `for x in ")?
+        let xsp = expr.node_span(ck, x)
+        paths.say_src(ck, xsp)?
+        state.say(ck, "`")?
+    }
+    state.say(ck, ", or give the type an `iter_mut(self: &mut Self)` (decisions for-into-iter)")?
+    let help = vectors.buf_take_from(ck, mk2)
+    error(ck, "T001", msg, sp, label, help)?
+    failed_for(ck, bc, e, f)
+}
+
+/// `iter_mut` for a `for` over `&mut v`, else `iter`.
+fn iter_method_name(mut_: bool) []u8 { if mut_ { "iter_mut" } else { "iter" } }
+
+/// T001 for `for x in make()` where the temporary has an `iter()`: the
+/// loop would borrow a value nothing holds.
+fn into_iter_temporary(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    t: TypeId,
+    name: []u8,
+    src: ast.NodeId,
+) Abort!HId {
+    let sp = expr.node_span(ck, src)
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "cannot iterate over a temporary `")?
+    state.say_ty(ck, t)?
+    state.say(ck, "`")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let mk2 = vectors.buf_mark(ck)
+    state.say(ck, "the loop calls `")?
+    state.say(ck, name)?
+    state.say(ck, "()`, which borrows this value, but nothing holds it")?
+    let label = vectors.buf_take_from(ck, mk2)
+    let mk3 = vectors.buf_mark(ck)
+    state.say(ck, "bind it first: `let v = ...` then `for x in v` (decisions for-into-iter)")?
+    let help = vectors.buf_take_from(ck, mk3)
+    error(ck, "T001", msg, sp, label, help)?
+    failed_for(ck, bc, e, f)
 }
 
 /// The `for` protocol of an iterable of type `ty` (phase 5d, D-244):

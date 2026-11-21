@@ -15,7 +15,7 @@ The client is one `rpc.Client(Notes)` and one generated method per call:
 ```
 var notes = rpc.dial(env, proto.Notes, "127.0.0.1:7878")?
 let id = notes.add("buy milk", "home")?
-for n in notes.list("home")?.iter() { show(n) }    // a list result: `rpc.Seq(Note)`, a view of the reply
+for n in notes.list("home")? { show(n) }    // a list result: `rpc.Seq(Note)`, a view of the reply
 notes.done(id)?
 ```
 
