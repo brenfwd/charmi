@@ -90,7 +90,8 @@ wait at amber: 3 s
 - `entry(k, default)` returns a `&mut` to the value, inserting the default first when the key is missing.
 - `Map` and `Set` keys can be integers, `[]u8`, `Str`, payload-free enums, tuples and structs of keys. Floats are
   not keys.
-- Iterate with `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()`.
+- Iterate with `for x in xs` (a `Map`, `Set` or `Deque` calls its `iter()` for you; `for x in &mut xs` calls
+  `iter_mut()`), or call `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()` yourself.
 - `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error at
   the second entry.
   `static_map(&[..])` takes `K` and `V` from the entries: a string literal is `[]u8`, an integer literal `i32` unless
