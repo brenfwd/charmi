@@ -100,3 +100,54 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
+
+
+# SPDX ids compatible with Apache-2.0 WITH LLVM-exception (permissive only; no copyleft or non-commercial terms).
+ALLOWED_LICENSES = frozenset({
+    "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Zlib",
+    "BSL-1.0", "0BSD", "Unlicense", "CC0-1.0", "blessing", "OpenSSL", "SSLeay",
+})
+
+
+def disallowed(expr: str) -> list[str]:
+    """The ids of SPDX expression ``expr`` that keep it from being allowed: an OR holds if any branch does,
+    an AND needs every part, ``X WITH E`` is the single id ``X WITH E``."""
+    toks = expr.replace("(", " ( ").replace(")", " ) ").split()
+    pos = 0
+
+    def atom() -> list[str]:
+        nonlocal pos
+        if toks[pos] == "(":
+            pos += 1
+            bad = alt()
+            if pos >= len(toks) or toks[pos] != ")":
+                raise ValueError(f"unbalanced parentheses in license {expr!r}")
+            pos += 1
+            return bad
+        ident = toks[pos]
+        pos += 1
+        if pos < len(toks) and toks[pos] == "WITH":
+            ident += " WITH " + toks[pos + 1]
+            pos += 2
+        return [] if ident in ALLOWED_LICENSES else [ident]
+
+    def conj() -> list[str]:
+        nonlocal pos
+        bad = atom()
+        while pos < len(toks) and toks[pos] == "AND":
+            pos += 1
+            bad += atom()
+        return bad
+
+    def alt() -> list[str]:
+        nonlocal pos
+        branches = [conj()]
+        while pos < len(toks) and toks[pos] == "OR":
+            pos += 1
+            branches.append(conj())
+        return [] if any(not b for b in branches) else [i for b in branches for i in b]
+
+    bad = alt()
+    if pos != len(toks):
+        raise ValueError(f"cannot parse license {expr!r}")
+    return bad

@@ -66,6 +66,12 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   safe wrappers, key handling and APIs over the library are fine.  A primitive no vendored library has means
   vendoring one, not writing one.
 
+- **Compatible licenses only.**  Every vendored or third-party dependency is permissively licensed and compatible
+  with Charmi's Apache-2.0 WITH LLVM-exception (release charmc embeds them and their texts): MIT, BSD-2/3-Clause,
+  ISC, Apache-2.0, Zlib, BSL-1.0, 0BSD, Unlicense, CC0-1.0, public domain (SQLite's `blessing`).  No GPL, LGPL,
+  AGPL, SSPL, MPL or other copyleft or non-commercial terms.  Check a new dep's license before vendoring it;
+  `tools/third_party_licenses.py` holds the allowlist, enforced by `tests/unit/test_third_party_licenses.py`.
+
 - **Be very terse** in every reply and report, unless the user asks for an explanation.  Thinking must be terser
   still (it is most of the token cost): one short line per step, conclude fast, no run-on reasoning.
 
