@@ -8,7 +8,9 @@
 * ValgrindTests: `--valgrind` refuses a target Valgrind does not run on and `--c-malloc=charmi` (D014); a
   `--valgrind` executable is still static (tools/check_static.py), wraps the C allocator (`__wrap_malloc`) and runs
   the same outside Valgrind (the client requests are no-ops); under memcheck, when `valgrind` is installed, a
-  use-after-free and a heap overflow are reported and a clean program has no error.
+  use-after-free and a heap overflow are reported and a clean program has no error.  `std.valgrind`'s requests
+  are Valgrind's instruction sequence only under `--valgrind` (x86_64 and aarch64) and the constant 0 otherwise;
+  they answer 0 outside Valgrind and reach Valgrind under it.
 """
 
 from __future__ import annotations
@@ -298,6 +300,29 @@ class AddressSanitizerTests(unittest.TestCase):
         self.assertRegex(out.stderr, re.compile(r"^    #0 0x[0-9a-f]+ in write\b", re.M))
 
 
+# Hands memcheck a block of its own (std.valgrind), writes inside it, frees it, and prints the Valgrind layers.
+REQUESTS = """import std.valgrind
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+pub fn main(env: Env) !void {
+    var buf: [64]u8 = [0u8] ** 64
+    let p = &mut buf[16] as *u8
+    valgrind.malloclike(p, 16, 8, true)
+    buf[20] = 7
+    valgrind.freelike(p, 8)
+    unsafe { printf("layers %zu\\n".ptr, valgrind.running()) }
+    env.finish()
+    Ok({})
+}
+"""
+
+X86_64_REQUEST = "xchgq %rbx, %rbx"
+AARCH64_REQUEST = "orr x10, x10, x10"
+
+
 class ValgrindTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="charmi-valgrind-")
@@ -326,6 +351,43 @@ class ValgrindTests(unittest.TestCase):
         self.assertIn("__wrap_malloc", nm.stdout)
         out = run_with_timeout([exe], 60)
         self.assertEqual((out.returncode, out.stdout), (0, "sum 332833500\n"))
+
+    def emitted_ir(self, flags: list[str]) -> str:
+        src = write(os.path.join(self.d, "r.charmi"), REQUESTS)
+        ll = os.path.join(self.d, "r.ll")
+        r = charmi0(["build", src, "-o", os.path.join(self.d, "r"), f"--emit-llvm={ll}"] + flags)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(ll, encoding="utf-8") as f:
+            return f.read()
+
+    @linux_x86
+    def test_client_request_is_emitted_only_under_valgrind(self):
+        self.assertIn(X86_64_REQUEST, self.emitted_ir(["--valgrind"]))
+        self.assertIn(AARCH64_REQUEST, self.emitted_ir(["--valgrind", "--target", "aarch64-linux"]))
+        plain = self.emitted_ir([])
+        self.assertNotIn(X86_64_REQUEST, plain)
+        self.assertNotIn("asm sideeffect", plain)
+
+    @linux_x86
+    def test_client_requests_answer_0_outside_valgrind(self):
+        for flags in ([], ["--valgrind"]):
+            with self.subTest(flags=flags):
+                src = write(os.path.join(self.d, "r.charmi"), REQUESTS)
+                exe = os.path.join(self.d, "r")
+                r = charmi0(["build", src, "-o", exe] + flags)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                out = run_with_timeout([exe], 60)
+                self.assertEqual((out.returncode, out.stdout), (0, "layers 0\n"), out.stderr)
+
+    @linux_x86
+    def test_client_requests_reach_valgrind(self):
+        vg = shutil.which("valgrind")
+        if vg is None:
+            self.skipTest("valgrind is not installed")
+        exe, r = self.build(REQUESTS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = run_with_timeout([vg, "-q", "--error-exitcode=99", exe], 300)
+        self.assertEqual((out.returncode, out.stdout), (0, "layers 1\n"), out.stderr)
 
     @linux_x86
     def test_memcheck_reports_use_after_free_and_overflow(self):
