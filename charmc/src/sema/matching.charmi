@@ -11,6 +11,7 @@ import ct.canon
 import ct.freeze
 import ct.value
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.Span
 import diagnostics.Text
 import diagnostics.oom
@@ -55,6 +56,7 @@ import sema.vecops
 import std.collections.List
 import types
 import types.Ty
+import types.Types
 
 const PAT_DEPTH: u32 = 512
 
@@ -342,7 +344,7 @@ fn report_dead(
                     "unreachable alternative: the alternatives before it match every value it matches"
                 },
             )?
-            let l = if is_str_pat_at(ck, arm_pats, sp) {
+            let l = if is_str_pat_at(&ck.hir, arm_pats, sp) {
                 ck.ds.text("this string is already matched by an earlier arm")?
             } else {
                 ck.ds.text("unreachable pattern")?
@@ -400,9 +402,9 @@ fn t022_open_set(ck: &mut Checker, ty: TypeId, match_span: Span) Abort!void {
 }
 
 /// The alternative at span `sp` is a string pattern (T023's label, D-1680).
-fn is_str_pat_at(ck: &Checker, pats: []PatId, sp: Span) bool {
+fn is_str_pat_at(h: &Hir, pats: []PatId, sp: Span) bool {
     for p in pats {
-        if ck.hir.pat(p) is Some(x) and x.span.same(&sp) { return x.kind is HPatKind.Str(_) }
+        if h.pat(p) is Some(x) and x.span.same(&sp) { return x.kind is HPatKind.Str(_) }
     }
     false
 }
@@ -700,9 +702,9 @@ fn let_else_value(
     ls: &mut MatchLists,
 ) Abort!ExprId {
     ls.let_names.clear()
-    let r = first ?? return expr.err_expr(ck, sp)
+    let r = first ?? return expr.err_expr(&mut ck.hir, sp)
     for p in ls.hpats.as_slice() {
-        if pattern_has_error(&ck.hir, Some(p))? { return expr.err_expr(ck, sp) }  // no N001 cascade later
+        if pattern_has_error(&ck.hir, Some(p))? { return expr.err_expr(&mut ck.hir, sp) }  // no N001 cascade later
         if r.len > 0 and
             pat_irrefutable(ck, p) and
             (types.is_option(&ck.ts, mty) or types.is_result(&ck.ts, mty)) {
@@ -710,7 +712,7 @@ fn let_else_value(
             // not the option, so later uses of `x` are not T001s too (11e review, D-2716).  The names are kept: the
             // `else` block's N001 for one still says why.
             keep_names(bc, first, ls)?
-            return expr.err_expr(ck, sp)
+            return expr.err_expr(&mut ck.hir, sp)
         }
     }
     var i = r.start
@@ -741,14 +743,14 @@ fn let_else_tuple(
             Some(l) => (l.ty, l.span),
             None => return Err(Abort.Internal),
         }
-        if is_err(ty) { return expr.err_expr(ck, sp) }
+        if is_err(ty) { return expr.err_expr(&mut ck.hir, sp) }
         var h = ck.hir.add_expr(ty, lsp, hir.HExprKind.LocalRef(hir.HLocalRef { local: pe.local }))?
         h = rc.use_value(ck, bc, h)?
         elems.push(h)?
         tys.push(ty)?
     }
     if elems.len() == 1 { return Ok(*elems.get(0)?) }
-    let tt = stmts.tuple_type(ck, tys.as_slice())?
+    let tt = stmts.tuple_type(&mut ck.ts, tys.as_slice())?
     let run = ck.hir.expr_run(elems.as_slice())?
     ck.hir.add_expr(tt, sp, hir.HExprKind.TupleLit(hir.HTupleLit { elems: run }))
 }
@@ -778,7 +780,7 @@ fn let_else_block(
         "end it with `return ..`, `break` or `continue`; to go on with a fallback value instead, use a `match` (or `opt ?? default` for an option)",
     )?
     ps.error(ck, "T053", msg, bsp, l, Some(h))?
-    expr.err_expr(ck, bsp)
+    expr.err_expr(&mut ck.hir, bsp)
 }
 
 /// `else |other|` (D-2745): `other` is never a value the `let`'s pattern (the first arm, in `ls.arm_pats`) matches.
@@ -867,7 +869,7 @@ fn check_match_in(
     if m.origin == 1 and
         not is_err(scrut_ty) and
         not hir.is_place(&ck.hir, &ck.ts, scrut) and
-        is_linear_ty(ck, scrut_ty) {
+        is_linear_ty(&mut ck.ts, scrut_ty) {
         // `make() is .A`: the tested temporary would never be consumed (D-1630).
         let ssp = ps.espan(ck, scrut)
         state.say(ck, "the linear value tested by `is` is never consumed")?
@@ -884,7 +886,7 @@ fn check_match_in(
     if not is_err(ps.ety(ck, scrut)) {
         let ssp = ps.espan(ck, scrut)
         if vecops.vector_not_iterable(ck, scrut, "match on", ssp)? {
-            scrut = expr.err_expr(ck, ssp)?  // T043 (spec 3.6); the arms are checked as after an error
+            scrut = expr.err_expr(&mut ck.hir, ssp)?  // T043 (spec 3.6); the arms are checked as after an error
         }
     }
     if not is_err(ps.ety(ck, scrut)) and arms_have_str_pat(ck, m.arms)? {
@@ -904,7 +906,7 @@ fn check_match_in(
             ps.pop_scope(bc, saved)
         }
         if is_never(sty) { return Ok(scrut) }  // the scrutinee diverges, so does the match (D-063)
-        return expr.err_expr(ck, espan)
+        return expr.err_expr(&mut ck.hir, espan)
     }
     var mode = Mode.Value
     var matched = scrut
@@ -999,7 +1001,7 @@ fn match_arms(
             let l = ck.ds.text("too many `|` alternatives")?
             ps.error(ck, "T015", msg, pat_span, l, None)?
             pattern.bind_error_names(ck, bc, pat)?
-            let w = ps.wild(ck, pat_span, ERR)?
+            let w = ps.wild(&mut ck.hir, pat_span, ERR)?
             ls.hpats.push(w)?
         } else {
             var reuse: ?pattern.EntryRange = None
@@ -1082,7 +1084,7 @@ fn match_arms(
                             ls.pending.push(u32.try_from(ls.arms.len())?)?
                         } else if not is_never(bt) and not is_err(bt) {
                             // `"a"` first: later `"bb"` arms join to `[]u8` (D-1610).
-                            match control.slice_join(ck, bt)? {
+                            match control.slice_join(&mut ck.ts, bt)? {
                                 Some(st) => {
                                     body = rc.coerce(ck, bc, body, Some(st))?
                                     found = Some(st)
@@ -1168,10 +1170,10 @@ fn finish_match(
                 Some(f) => if not is_err(f) {
                     nb = variants.finish_deferred_ctor(ck, bc, f, code, payload, csp)?
                 } else {
-                    nb = expr.err_expr(ck, csp)?
+                    nb = expr.err_expr(&mut ck.hir, csp)?
                 },
                 None => if cannot {
-                    nb = expr.err_expr(ck, csp)?  // one T018 per `match` (D-2744)
+                    nb = expr.err_expr(&mut ck.hir, csp)?  // one T018 per `match` (D-2744)
                 } else {
                     let nm: []u8 = if code == 0 {
                         "Some"
@@ -1251,7 +1253,7 @@ fn finish_match(
             if not ls.else_binds { check_is_drop(ck, scrut, mty, ls)? }
         } else if (ls.origin == 2 or ls.origin == 3) and hir.is_place(&ck.hir, &ck.ts, scrut) {
             mode = Mode.Ref  // `e is Some(_)` with no binding only tests: the place is borrowed, not consumed (D-1630)
-        } else if ls.origin == 2 and is_linear_ty(ck, mty) {
+        } else if ls.origin == 2 and is_linear_ty(&mut ck.ts, mty) {
             // A linear temporary tested without a binding is discarded whatever the
             // outcome: one error here, not one per discarded part (D-1630).
             let ssp = ps.espan(ck, scrut)
@@ -1281,7 +1283,7 @@ fn finish_match(
     )?
     match mode {
         Mode.Value => if hir.is_place(&ck.hir, &ck.ts, scrut) and
-            not trycoalesce.is_copyable(ck, mty) {
+            not trycoalesce.is_copyable(&mut ck.ts, mty) {
             var moves = false
             for p in ls.alts_all.as_slice() {
                 match ck.hir.pat(p) {
@@ -1373,8 +1375,8 @@ fn joined_result(ck: &mut Checker, ls: &MatchLists) Abort!?TypeId {
     }
 }
 
-fn is_linear_ty(ck: &mut Checker, t: TypeId) bool {
-    match types.is_linear(&mut ck.ts, t) {
+fn is_linear_ty(ts: &mut Types, t: TypeId) bool {
+    match types.is_linear(ts, t) {
         Ok(b) => b,
         Err(_) => false,
     }
@@ -1408,10 +1410,10 @@ fn pat_irrefutable(ck: &Checker, p0: PatId) bool {
 
 /// Whether a `let .. else` names the other value `|_|` (the `else` arm's pattern is the `_`, not the `else` keyword):
 /// the L014 help says that `_` drops it (11e review, D-2713).
-fn else_drops_with_wildcard(ck: &Checker, ls: &MatchLists) bool {
+fn else_drops_with_wildcard(ds: &Diagnostics, ls: &MatchLists) bool {
     if ls.origin != 3 { return false }
     match ls.pat_spans.get(ls.pat_spans.len() -% 1) {
-        Some(sp) => ps.source_text(&ck.ds, *sp) == "_",
+        Some(sp) => ps.source_text(ds, *sp) == "_",
         None => false,
     }
 }
@@ -1421,7 +1423,7 @@ fn else_drops_with_wildcard(ck: &Checker, ls: &MatchLists) bool {
 
 fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLists) Abort!void {
     let n = ck.ts.enum_variant_count(mty)
-    if n == 0 and ls.origin == 3 and is_linear_ty(ck, mty) {
+    if n == 0 and ls.origin == 3 and is_linear_ty(&mut ck.ts, mty) {
         // A tuple or struct of linear values (`let (.Ok(a), .Ok(b)) = t else`): a value that does not match is dropped.
         var total = true
         var i: usize = 0
@@ -1441,7 +1443,7 @@ fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLis
         let msg = state.take(ck)?
         let l = ck.ds.text("the `else` path drops it")?
         let h = ck.ds.text(
-            if else_drops_with_wildcard(ck, ls) {
+            if else_drops_with_wildcard(&ck.ds, ls) {
                 "`|_|` drops the other value without consuming it: name it and consume it, `else |other| { .. }`, or use `match` to handle every case"
             } else {
                 "name the other value and consume it: `else |other| { .. }`, or use `match` to handle every case"
@@ -1449,7 +1451,7 @@ fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLis
         )?
         return ps.error(ck, "L014", msg, sp, l, Some(h))
     }
-    if n == 0 or n > 63 or not is_linear_ty(ck, mty) { return Ok() }
+    if n == 0 or n > 63 or not is_linear_ty(&mut ck.ts, mty) { return Ok() }
     // The patterns of the pattern arm (the last arm is the `_` of the `else` path).
     let last = ls.alts_all.len() -% 1
     var named: u64 = 0
@@ -1480,7 +1482,7 @@ fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLis
     while k < n {
         if (named & ((1 as u64) << ((k as u64) % 63))) == 0 and
             types.variant_payload(&mut ck.ts, mty, k) is Some(pt) and
-            is_linear_ty(ck, pt) and
+            is_linear_ty(&mut ck.ts, pt) and
             dropped.is_none() {
             dropped = Some(k)
         }
@@ -1530,7 +1532,7 @@ fn check_is_drop(ck: &mut Checker, scrut: ExprId, mty: TypeId, ls: &mut MatchLis
     let msg = state.take(ck)?
     let l = ck.ds.text("the `else` path drops it")?
     if let_else {
-        if else_drops_with_wildcard(ck, ls) {
+        if else_drops_with_wildcard(&ck.ds, ls) {
             state.say(
                 ck,
                 "`|_|` drops the other value without consuming it: name it and consume it, ",

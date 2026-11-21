@@ -10,12 +10,14 @@ import ast
 import ast.Sym
 import diagnostics
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import diagnostics.oom
 import hir
+import hir.Hir
 import ids
 import ids.NodeId
 import ids.TypeId
@@ -66,6 +68,7 @@ import std.collections.List
 import std.mem
 import types
 import types.Ty
+import types.Types
 
 pub fn label(ck: &mut Checker, s: []u8) Abort!Text {
     say(ck, s)?
@@ -142,10 +145,10 @@ pub fn runtime_local_in(ck: &mut Checker, h: ExprId) Abort!?LocalId {
 
 /// The capture name if `h` is a closure capture's field `(*self).x`.
 pub fn capture_field_name(ck: &mut Checker, h: ExprId) ?Text {
-    let base = coerce.path_base(ck, h) ?? return None
-    let name = coerce.field_name(ck, h) ?? return None
+    let base = coerce.path_base(&mut ck.hir, h) ?? return None
+    let name = coerce.field_name(&mut ck.hir, h) ?? return None
     var bt = coerce.hty(ck, base)
-    if coerce.deref_base(ck, base) is Some(inner) {
+    if coerce.deref_base(&mut ck.hir, base) is Some(inner) {
         bt = coerce.hty(ck, inner)
         if ck.ts.kind(bt) is Ty.Ref(r) {
             bt = r.to
@@ -201,17 +204,17 @@ pub fn call_closure(
         }
         let none: [0]ExprId = []
         check_args_call(ck, bc, e, ps.as_slice(), &[], &mut args)?
-        let c = mk_call_fn(ck, ret, esp, hfn, args.as_slice())?
+        let c = mk_call_fn(&mut ck.hir, ret, esp, hfn, args.as_slice())?
         ps.deinit()
         args.deinit()
-        if coerce.is_empty_struct_lit(ck, cur) {
+        if coerce.is_empty_struct_lit(&mut ck.hir, cur) {
             return Ok(c)  // `(fn () i32 { 7 })()`: nothing to evaluate
         }
         // A closure without captures has nothing to pass, but its expression
         // is still evaluated first (D-091, D-096).
-        return coerce.mk_block_then(ck, ret, esp, cur, c)
+        return coerce.mk_block_then(&mut ck.hir, ret, esp, cur, c)
     }
-    let p0 = fn_param0_ty(ck, hfn)
+    let p0 = fn_param0_ty(&mut ck.hir, hfn)
     ps.push(p0)?
     var k: u32 = 0
     while k < params.len {
@@ -222,7 +225,7 @@ pub fn call_closure(
     let receiver = adjust_receiver_call(ck, bc, recv, cur, st, kind, recv_span)?
     let pre: [_]ExprId = [receiver]
     check_args_call(ck, bc, e, ps.as_slice(), pre[0..1], &mut args)?
-    mk_call_fn(ck, ret, esp, hfn, args.as_slice())
+    mk_call_fn(&mut ck.hir, ret, esp, hfn, args.as_slice())
 }
 
 /// The place a capture name denotes in a closure body (D-091).
@@ -242,8 +245,8 @@ pub fn capture_expr(ck: &mut Checker, entry: u32, sp: Span) Abort!ExprId {
                 _ => return Err(Abort.Internal),
             }
             let lr = sema.variants.mk_local_ref(ck, slt, sp, sl)?
-            let recv = coerce.mk_deref(ck, pointee, sp, lr)?
-            base = mk_field(ck, ce.ty, sp, recv, ce.index, ce.name)?
+            let recv = coerce.mk_deref(&mut ck.hir, pointee, sp, lr)?
+            base = mk_field(&mut ck.hir, ce.ty, sp, recv, ce.index, ce.name)?
         },
     }
     if by_value(ce.mode) { return Ok(base) }
@@ -251,13 +254,13 @@ pub fn capture_expr(ck: &mut Checker, entry: u32, sp: Span) Abort!ExprId {
         Ty.Ref(r) => r.to,
         _ => return Err(Abort.Internal),
     }
-    coerce.mk_deref(ck, pointee, sp, base)
+    coerce.mk_deref(&mut ck.hir, pointee, sp, base)
 }
 
 /// The `fn` type a closure with `arity` parameters is checked against (D-1831): `expected` when it is a `fn(..)` type
 /// of that arity, else None (the closure's own types then stand alone, and a mismatch is reported where it is used).
-fn expected_signature(ck: &mut Checker, exp_fn: ?TypeId, arity: u32) ?types.FnTy {
-    match ck.ts.kind(exp_fn?) {
+fn expected_signature(ts: &mut Types, exp_fn: ?TypeId, arity: u32) ?types.FnTy {
+    match ts.kind(exp_fn?) {
         Ty.Fn(f) => if f.params.len == arity and not f.variadic { Some(f) } else { None },
         _ => None,
     }
@@ -325,7 +328,7 @@ fn report_param_not_inferred(
 /// whose type is expected (a second argument typed by a closure bound, D-2733).
 fn expected_fn(ck: &mut Checker, expected: ?TypeId) Abort!?TypeId {
     let t0 = expected ?? return Ok(None)
-    let t = trycoalesce.option_payload(ck, t0) ?? t0
+    let t = trycoalesce.option_payload(&mut ck.ts, t0) ?? t0
     if ck.ts.kind(t) is Ty.Fn(_) { return Ok(Some(t)) }
     let info = ck.ts.closure_of(t) ?? return Ok(None)
     let (params, ret) = (info.params, info.ret)
@@ -526,9 +529,9 @@ pub fn check_capture(
     cap: Capture,
     name_span: Span,
 ) Abort!ExprId {
-    if text_is_underscore(ck, cap.name) {
+    if text_is_underscore(&mut ck.ds, cap.name) {
         trycoalesce.report_topic_capture(ck, bc, name_span)?
-        return expr.err_expr(ck, cap.span)
+        return expr.err_expr(&mut ck.hir, cap.span)
     }
     let entry = scope_entry(ck, bc, cap.name, cap.hygiene)
     if not is_value_entry(entry) {
@@ -565,7 +568,7 @@ pub fn check_capture(
             )?
             error_at(ck, "T027", m, name_span, l, &[], &[], Some(hp))?
         }
-        return expr.err_expr(ck, cap.span)
+        return expr.err_expr(&mut ck.hir, cap.span)
     }
     if by_value(cap.mode) {
         let h = check_name_at(ck, bc, cap.name, cap.hygiene, name_span)?
@@ -578,7 +581,7 @@ pub fn check_capture(
             let m = take(ck)?
             let l = label(ck, "no value of type `never` exists")?
             error_at(ck, "T027", m, name_span, l, &[], &[], None)?
-            return expr.err_expr(ck, cap.span)
+            return expr.err_expr(&mut ck.hir, cap.span)
         }
         return coerce.use_value(ck, bc, h)
     }
@@ -765,7 +768,7 @@ pub fn check_block(
         tail = t2
         ty = ty2
     } else if tail_failed {
-        tail = Some(expr.err_expr(ck, bp.end_span)?)
+        tail = Some(expr.err_expr(&mut ck.hir, bp.end_span)?)
         ty = match expected {
             Some(x) => x,
             None => sema.variants.err_type(ck),
@@ -924,7 +927,7 @@ fn finish_closure(
     errdefer pn_all.deinit()
     for x in ck.ast.list(cl.params) { pn_all.push(x)? }
     let exp_fn = expected_fn(ck, expected)?
-    let want = expected_signature(ck, exp_fn, cl.params.len)
+    let want = expected_signature(&mut ck.ts, exp_fn, cl.params.len)
     var not_inferred = false  // a T064 parameter: the result is an error too, so nothing cascades from the closure
     // No T064 where the expected type is an error (reported where it came from), and one for an arity mismatch.
     var t064_reported = match expected {
@@ -1043,7 +1046,7 @@ fn finish_closure(
             Some(okn) => {
                 let ok0 = fnbody.eval_type(ck, bc, okn)?
                 let ok = sema.expr.runtime_type(ck, bc, ok0, rsp, "a closure's result", true)?
-                if error_sets.inferred_ok_type(ck, ok, rsp)? {
+                if error_sets.inferred_ok_type(&mut ck.ds, ok, rsp)? {
                     let err_set = error_sets.new_closure_set(ck, tname, rsp)?
                     own_set = Some(err_set)
                     ret = sema.layout_checks.result_of(ck, ok, err_set)?
@@ -1085,7 +1088,7 @@ fn finish_closure(
         fb.deinit()
     }
     if not sema.layout_checks.check_type_size(ck, st, Some(esp))? {
-        return expr.err_expr(ck, esp)
+        return expr.err_expr(&mut ck.hir, esp)
     }
     var kind = types.SelfKind.Ref
     var changes_capture = false  // a `|var c|` capture: the call changes the closure (decision closure-var-capture)
@@ -1196,7 +1199,7 @@ fn finish_closure(
     cb.closure.err_set = own_set
     cb.closure.bound_infer = infer_ret and exp_fn.is_some()
     if own_set.is_some() and want is Some(f) and types.is_result(&ck.ts, f.ret) {
-        cb.closure.expected_error = result_arg(ck, f.ret, 1)
+        cb.closure.expected_error = result_arg(&mut ck.ts, f.ret, 1)
     }
     let errors_before = ck.ds.error_count()
     let first_diag = ck.ds.len()
@@ -1512,7 +1515,9 @@ pub fn result_value(
     if t == types.NEVER { return Ok(Some(h)) }  // `return panic(..)`: nothing learnt
     if sema.core.is_err(t) { bc.results.failed_span = Some(coerce.node_span(ck, node)) }
     let fixed = fix_result(ck, bc, t, coerce.hspan(ck, h))?
-    if sema.core.is_err(fixed) { return Ok(Some(sema.expr.err_expr(ck, coerce.hspan(ck, h))?)) }
+    if sema.core.is_err(fixed) {
+        return Ok(Some(sema.expr.err_expr(&mut ck.hir, coerce.hspan(ck, h))?))
+    }
     Ok(Some(h))
 }
 
@@ -1625,8 +1630,8 @@ pub fn ctor_closure(
 }
 
 /// Sets the body of the call function `cfn` a `ctor_closure` made.
-pub fn set_ctor_body(ck: &mut Checker, cfn: hir.FnId, body: ExprId) Abort!void {
-    match ck.hir.func_mut(cfn) {
+pub fn set_ctor_body(h: &mut Hir, cfn: hir.FnId, body: ExprId) Abort!void {
+    match h.func_mut(cfn) {
         Some(f) => { f.body = Some(body) },
         None => return Err(Abort.Internal),
     }
@@ -1654,35 +1659,35 @@ pub const SetFit = struct {
 
 /// The `SetFit` of closure `st` (no captures) as a value of `fn` type `target`, else None: then it is an ordinary
 /// mismatch.  Whether `S`'s errors are all `E`'s is `fitted_fn`'s check.
-pub fn set_fit(ck: &mut Checker, st: TypeId, target: TypeId) ?SetFit {
-    let (call0, params, ret) = match ck.ts.closure_of(st) {
+pub fn set_fit(ts: &mut Types, st: TypeId, target: TypeId) ?SetFit {
+    let (call0, params, ret) = match ts.closure_of(st) {
         Some(info) => (info.call, info.params, info.ret),
         None => return None,
     }
     let call = hir.FnId.try_from(call0 ?? return None) ?? return None
-    let want = match ck.ts.kind(target) {
+    let want = match ts.kind(target) {
         Ty.Fn(f) => f,
         _ => return None,
     }
     if want.c_abi or want.variadic or want.params.len != params.len { return None }
     var k: u32 = 0
     while k < params.len {
-        if ck.ts.elem(params, k) != ck.ts.elem(want.params, k) { return None }
+        if ts.elem(params, k) != ts.elem(want.params, k) { return None }
         k = k +% 1
     }
-    let set = error_sets.closure_result_set(ck, ret) ?? return None
-    let ok = result_arg(ck, ret, 0) ?? return None
-    if not types.is_result(&ck.ts, want.ret) { return None }
-    if (result_arg(ck, want.ret, 0) ?? return None) != ok { return None }
-    let expected = result_arg(ck, want.ret, 1) ?? return None
-    if ck.ts.enum_of(expected).is_none() { return None }
+    let set = error_sets.closure_result_set(ts, ret) ?? return None
+    let ok = result_arg(ts, ret, 0) ?? return None
+    if not types.is_result(ts, want.ret) { return None }
+    if (result_arg(ts, want.ret, 0) ?? return None) != ok { return None }
+    let expected = result_arg(ts, want.ret, 1) ?? return None
+    if ts.enum_of(expected).is_none() { return None }
     Some(SetFit { set: set, expected: expected, call: call })
 }
 
-fn result_arg(ck: &mut Checker, t: TypeId, k: u32) ?TypeId {
-    let en = ck.ts.enum_of(t) ?? return None
+fn result_arg(ts: &mut Types, t: TypeId, k: u32) ?TypeId {
+    let en = ts.enum_of(t) ?? return None
     if en.args.len <= k { return None }
-    Some(ck.ts.elem(en.args, k))
+    Some(ts.elem(en.args, k))
 }
 
 /// The function a `!T` closure is as a `fn(..) E!T` value `target` (D-1832): every variant of its inferred set must be
@@ -1777,10 +1782,10 @@ fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort
     let prun = ck.hir.typed_run(hir.LocalId, params.as_slice())?
     params.deinit()
     let inner_ret = call_fn.ret
-    let c = mk_call_fn(ck, inner_ret, sp, fit.call, args.as_slice())?
+    let c = mk_call_fn(&mut ck.hir, inner_ret, sp, fit.call, args.as_slice())?
     args.deinit()
-    let widened = coerce.mk_err_widen(ck, ret, sp, c)?
-    let body = coerce.mk_block_of(ck, ret, sp, &[], widened)?  // a function's body is a block
+    let widened = coerce.mk_err_widen(&mut ck.hir, ret, sp, c)?
+    let body = coerce.mk_block_of(&mut ck.hir, ret, sp, &[], widened)?  // a function's body is a block
     var tf = hir.new_function(call_fn.name, symbol, prun, ret, sp)
     tf.locals = prun
     tf.body = Some(body)
@@ -1831,17 +1836,17 @@ fn thunk_params(
 /// `@from` of `e` has yet (not an ambiguous one); None when a missing variant comes from no enum (an `error.Name`) or
 /// `e` cannot be marked (an inferred set, std's).
 fn first_liftable_source(
-    ck: &mut Checker,
+    ts: &mut Types,
     missing: []types.EnumVariant,
     set: TypeId,
     e: TypeId,
 ) ?TypeId {
-    if not trycoalesce.markable_enum(ck, e) { return None }
+    if not trycoalesce.markable_enum(ts, e) { return None }
     var found: ?TypeId = None
     for v in missing {
         // an `error.Name` no enum gives: adding the variant is the fix, so the generic help
-        let q = error_sets.source_enum_with(ck, set, ck.ts.text(v.name)) ?? return None
-        if found.is_none() and ck.ts.set_lift(e, ck.ts.text(v.name), v.payload).count == 0 {
+        let q = error_sets.source_enum_with(ts, set, ts.text(v.name)) ?? return None
+        if found.is_none() and ts.set_lift(e, ts.text(v.name), v.payload).count == 0 {
             found = Some(q)
         }
     }
@@ -1849,13 +1854,9 @@ fn first_liftable_source(
 }
 
 /// Every missing variant is one that two `@from` sources of `e` have (adding it to `e` is not the fix).
-fn all_lift_twice(ck: &Checker, missing: []types.EnumVariant, e: TypeId) bool {
+fn all_lift_twice(ts: &Types, missing: []types.EnumVariant, e: TypeId) bool {
     for v in missing {
-        if not (ck.ts.widen_target(
-            e,
-            ck.ts.text(v.name),
-            v.payload,
-        ) is types.WidenTarget.Ambiguous) {
+        if not (ts.widen_target(e, ts.text(v.name), v.payload) is types.WidenTarget.Ambiguous) {
             return false
         }
     }
@@ -1908,14 +1909,14 @@ fn report_set_not_fitting(
     var k: usize = 0
     while k < missing.len {
         if k > 0 { say(ck, if k + 1 == missing.len { " and " } else { ", " })? }
-        let src = variant_source(ck, set, missing[k].name)
+        let src = variant_source(&mut ck.ts, set, missing[k].name)
         let from = match src { Some(s) => s.ty, None => None }
         say_variant_from(ck, from, missing[k].name, missing[k].payload)?
         k = k +% 1
     }
     let m0 = take(ck)?
     for v in missing {
-        let s = variant_source(ck, set, v.name) ?? continue
+        let s = variant_source(&mut ck.ts, set, v.name) ?? continue
         let at = state.span_of(ck, s.span) ?? continue
         var dup = false
         for x in sec.as_slice() {
@@ -1961,11 +1962,11 @@ fn report_set_not_fitting(
     for v in missing { note_two_lifts(ck, e, v, &mut notes)? }
     say(ck, "the expected `fn` type takes only the errors of `")?
     say_ty(ck, e)?
-    let liftable = first_liftable_source(ck, missing, set, e)
+    let liftable = first_liftable_source(&mut ck.ts, missing, set, e)
     if liftable is Some(q) {
         say(ck, "`: ")?
         trycoalesce.say_from_help(ck, e, q)?  // `@from(ParseError)` lifts it (D-1832 point 7)
-    } else if all_lift_twice(ck, missing, e) {
+    } else if all_lift_twice(&ck.ts, missing, e) {
         say(
             ck,
             "`: convert these errors in the closure into the variant you mean (`.map_err(..)`, or a `match`) (decisions D-1832)",
@@ -1990,15 +1991,15 @@ fn report_set_not_fitting(
 
 /// The one source of the inferred error set `set` that added the variant `name`: an `error.Name`, or an enum or set a
 /// `?` or `Err(..)` widened into it (D-2737); `None` when no source or several have it.
-fn variant_source(ck: &mut Checker, set: TypeId, name: Text) ?types.ErrorSource {
-    let es = ck.ts.error_set_of(set)?
-    let want = ck.ts.text(name)
+fn variant_source(ts: &mut Types, set: TypeId, name: Text) ?types.ErrorSource {
+    let es = ts.error_set_of(set)?
+    let want = ts.text(name)
     var found: ?types.ErrorSource = None
     for s in es.sources.as_slice() {
         let hit = match s.kind {
-            types.SourceKind.Name => ck.ts.text(s.name) == want,
+            types.SourceKind.Name => ts.text(s.name) == want,
             _ => match s.ty {
-                Some(t) => ck.ts.variant_index(t, want).is_some(),
+                Some(t) => ts.variant_index(t, want).is_some(),
                 None => false,
             },
         }
@@ -2150,7 +2151,7 @@ fn closure_body(
         let bty = match ck.hir.expr(body) { Some(x) => x.ty, None => ret }
         let bsp = sema.expr.node_span(ck, cl.body)
         let end = untaken.block_end_span(ck, cl.body)
-        body = trycoalesce.mk_block(ck, bty, bsp, Some(let_), Some(body), end)?
+        body = trycoalesce.mk_block(&mut ck.hir, bty, bsp, Some(let_), Some(body), end)?
     }
     binds.deinit()
     // `hfn.locals`: the parameters, then the body's locals.
@@ -2327,14 +2328,14 @@ pub fn mk_struct_lit(ck: &mut Checker, st: TypeId, sp: Span, values: []ExprId) A
 
 /// TEMP(8g): `hir.HField(ty, span, base, index, name)`.
 pub fn mk_field(
-    ck: &mut Checker,
+    h: &mut Hir,
     ty: TypeId,
     sp: Span,
     base: ExprId,
     index: u32,
     name: Text,
 ) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, hir.HExprKind.Field(hir.HField {
+    h.add_expr(ty, sp, hir.HExprKind.Field(hir.HField {
         base: base,
         index: index as i64,
         name: name
@@ -2342,15 +2343,9 @@ pub fn mk_field(
 }
 
 /// TEMP(8g): `hir.HCall(ty, span, fn, args)` of a closure's call function.
-pub fn mk_call_fn(
-    ck: &mut Checker,
-    ty: TypeId,
-    sp: Span,
-    cfn: hir.FnId,
-    args: []ExprId,
-) Abort!ExprId {
-    let r = ck.hir.expr_run(args)?
-    ck.hir.add_expr(ty, sp, hir.HExprKind.Call(hir.HCall { func: hir.Callee.Fn(cfn), args: r }))
+pub fn mk_call_fn(h: &mut Hir, ty: TypeId, sp: Span, cfn: hir.FnId, args: []ExprId) Abort!ExprId {
+    let r = h.expr_run(args)?
+    h.add_expr(ty, sp, hir.HExprKind.Call(hir.HCall { func: hir.Callee.Fn(cfn), args: r }))
 }
 
 /// TEMP(8g): a `HLocal`'s type.
@@ -2362,16 +2357,16 @@ pub fn local_ty(ck: &mut Checker, l: LocalId) TypeId {
 }
 
 /// TEMP(8g): the type of the first parameter of HIR function `cfn`.
-pub fn fn_param0_ty(ck: &mut Checker, cfn: hir.FnId) TypeId {
-    let ps = match ck.hir.func(cfn) {
+pub fn fn_param0_ty(h: &mut Hir, cfn: hir.FnId) TypeId {
+    let ps = match h.func(cfn) {
         Some(f) => f.params,
         None => return 0,
     }
-    let l = match ck.hir.typed_at(hir.LocalId, ps, 0) {
+    let l = match h.typed_at(hir.LocalId, ps, 0) {
         Some(x) => x,
         None => return 0,
     }
-    match ck.hir.local(l) {
+    match h.local(l) {
         Some(x) => x.ty,
         None => 0,
     }
@@ -2748,6 +2743,6 @@ pub fn call_span(ck: &mut Checker, e: NodeId) Span {
 }
 
 /// TEMP(8g): pool text `t` is `_`.
-pub fn text_is_underscore(ck: &mut Checker, t: Text) bool {
-    ck.ds.get_text(t) == "_"
+pub fn text_is_underscore(ds: &mut Diagnostics, t: Text) bool {
+    ds.get_text(t) == "_"
 }

@@ -114,11 +114,19 @@ class Fn:
             path, name, params, index, is_method, body)
 
 
-def module_alias(path: pathlib.Path) -> str:
-    return path.stem
+def module_aliases(path: pathlib.Path, caller_src: str) -> set[str]:
+    """The names the module at `path` goes by in a file: its own name, and `ps` for `import sema.pat_support as ps`."""
+    stem = re.escape(path.stem)
+    return {path.stem} | set(re.findall(rf"^import [\w.]*\b{stem} as (\w+)$", caller_src, re.M))
 
 
-def scan(files, name: str, type_: str, excluded: set[str]) -> list[Fn]:
+def unused(name: str, masked_body: str) -> bool:
+    """`name` is never named in the body."""
+    return not re.search(rf"\b{name}\b", masked_body)
+
+
+def scan(files, name: str, type_: str, excluded: set[str], wanted=unused) -> list[Fn]:
+    """The functions with a parameter NAME of type `&TYPE` or `&mut TYPE` for which `wanted(NAME, masked body)`."""
     pattern = re.compile(rf"^{name}\s*:\s*&\s*(mut\s+)?{type_}$")
     found = []
     for path, (src, masked) in files.items():
@@ -138,7 +146,7 @@ def scan(files, name: str, type_: str, excluded: set[str]) -> list[Fn]:
             hits = [k for k, t in enumerate(texts) if pattern.match(t)]
             if not hits or f"{path}:{m.group(1)}" in excluded:
                 continue
-            if re.search(rf"\b{name}\b", masked[j:b1 + 1]):
+            if not wanted(name, masked[j:b1 + 1]):
                 continue
             is_method = bool(texts) and texts[0].startswith("self")
             found.append(Fn(path, m.group(1), (p0, p1), hits[0], is_method, (j, b1)))
@@ -157,9 +165,7 @@ def arities(files) -> dict[str, set[int]]:
 
 
 def one_round(name: str, type_: str, excluded: set[str]) -> list[str]:
-    paths = sorted(ROOT.rglob("*.charmi"))
-    files = {p: (p.read_text(), None) for p in paths}
-    files = {p: (s, mask(s)) for p, (s, _) in files.items()}
+    files = read_sources()
     targets = scan(files, name, type_, excluded)
     shapes = arities(files)
     by_name: dict[str, list[Fn]] = {}
@@ -170,43 +176,8 @@ def one_round(name: str, type_: str, excluded: set[str]) -> list[str]:
     for fname, fs in by_name.items():
         f = fs[0]
         src, masked = files[f.path]
-        nparams = len(split_top(masked, f.params[0] + 1, f.params[1]))
-        # one declaration of the name among the targets; a method's calls (`recv.name(...)`) name no module, so its
-        # name must be unique across charmc/src
-        if len(fs) > 1 or (f.is_method and len(shapes.get(fname, ())) > 1):
-            continue
-        call = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(fname)}\s*\(")
-        own_alias = module_alias(f.path)
-        sites = []
-        ok = True
-        for path, (s2, m2) in files.items():
-            for c in call.finditer(m2):
-                start = c.start()
-                if re.search(r"\bfn\s+$", m2[max(0, start - 8):start]):
-                    continue  # a declaration
-                a0 = c.end() - 1
-                a1 = closing(m2, a0)
-                args = split_top(m2, a0 + 1, a1)
-                dotted = m2[:start].rstrip().endswith(".")
-                if dotted:
-                    recv = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", m2[:start].rstrip()[:-1])
-                    recv_name = recv.group(1) if recv else ""
-                    if recv_name in (own_alias, "Self"):
-                        index, want = f.index, nparams
-                    elif f.is_method:
-                        index, want = f.index - 1, nparams - 1
-                    else:
-                        continue  # another module's function of the same name
-                else:
-                    if path != f.path and not re.search(rf"^import [\w.]*\.{re.escape(fname)}\b", s2, re.M):
-                        continue
-                    index, want = f.index, nparams
-                if len(args) != want:
-                    if not dotted and path == f.path:
-                        ok = False  # used another way (a value, a partial call): leave the function alone
-                    continue
-                sites.append((path, args, index))
-        if not ok:
+        sites = call_sites(files, fs, shapes)
+        if sites is None:
             continue
         for path, args, index in sites:
             edits.setdefault(path, []).append(removal(files[path][0], args, index))
@@ -219,6 +190,59 @@ def one_round(name: str, type_: str, excluded: set[str]) -> list[str]:
             src = src[:a] + src[b:]
         path.write_text(src)
     return changed
+
+
+def read_sources() -> dict[pathlib.Path, tuple[str, str]]:
+    """Every charmc/src file's text and its `mask`."""
+    files = {}
+    for p in sorted(ROOT.rglob("*.charmi")):
+        s = p.read_text()
+        files[p] = (s, mask(s))
+    return files
+
+
+def call_sites(files, fs: list[Fn], shapes) -> list[tuple[pathlib.Path, list[tuple[int, int]], int]] | None:
+    """The calls of the function `fs[0]` as (file, argument spans, index of the parameter's argument), or None when
+    they cannot all be found by name and arity: `fs` holds every target declaration of the name."""
+    f = fs[0]
+    fname = f.name
+    masked = files[f.path][1]
+    nparams = len(split_top(masked, f.params[0] + 1, f.params[1]))
+    # one declaration of the name among the targets; a method's calls (`recv.name(...)`) name no module, so its
+    # name must be unique across charmc/src
+    if len(fs) > 1 or (f.is_method and len(shapes.get(fname, ())) > 1):
+        return None
+    call = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(fname)}\s*\(")
+    sites = []
+    ok = True
+    for path, (s2, m2) in files.items():
+        for c in call.finditer(m2):
+            start = c.start()
+            if re.search(r"\bfn\s+$", m2[max(0, start - 8):start]):
+                continue  # a declaration
+            a0 = c.end() - 1
+            a1 = closing(m2, a0)
+            args = split_top(m2, a0 + 1, a1)
+            dotted = m2[:start].rstrip().endswith(".")
+            if dotted:
+                recv = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", m2[:start].rstrip()[:-1])
+                recv_name = recv.group(1) if recv else ""
+                if recv_name == "Self" or recv_name in module_aliases(f.path, s2):
+                    index, want = f.index, nparams
+                elif f.is_method:
+                    index, want = f.index - 1, nparams - 1
+                else:
+                    continue  # another module's function of the same name
+            else:
+                if path != f.path and not re.search(rf"^import [\w.]*\b{re.escape(f.path.stem)}\.{re.escape(fname)}\b", s2, re.M):
+                    continue
+                index, want = f.index, nparams
+            if len(args) != want:
+                if not dotted and path == f.path:
+                    ok = False  # used another way (a value, a partial call): leave the function alone
+                continue
+            sites.append((path, args, index))
+    return sites if ok else None
 
 
 def main(argv: list[str]) -> None:

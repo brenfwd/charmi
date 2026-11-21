@@ -15,6 +15,7 @@ import ct.freeze
 import ct.value
 import diagnostics
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
@@ -26,6 +27,7 @@ import hir.ExprId
 import hir.FnId
 import hir.HExprKind
 import hir.HPatKind
+import hir.Hir
 import ids
 import ids.ModId
 import ids.SymId
@@ -68,6 +70,7 @@ import std.heap
 import std.mem
 import types
 import types.Ty
+import types.Types
 
 // ---------------------------------------------------------------------------
 // Module-level helpers
@@ -88,15 +91,15 @@ pub fn view_scalar(ts: &types.Types, t: TypeId) bool {
 }
 
 /// `source_text(span)` of the AST's file (empty when unknown).
-fn span_text(ck: &Checker, sp: Span, out: &mut List(u8)) Abort!void {
-    let f = ck.ds.file(sp.file) ?? return Ok()
-    let all = ck.ds.get_text(f.text)
+fn span_text(ds: &Diagnostics, sp: Span, out: &mut List(u8)) Abort!void {
+    let f = ds.file(sp.file) ?? return Ok()
+    let all = ds.get_text(f.text)
     let s = all.slice(sp.start as usize, sp.end as usize) ?? return Ok()
     out.extend_from_slice(s)
 }
 
-fn short_text(ck: &Checker, sp: Span, out: &mut List(u8)) Abort!bool {
-    span_text(ck, sp, out)?
+fn short_text(ds: &Diagnostics, sp: Span, out: &mut List(u8)) Abort!bool {
+    span_text(ds, sp, out)?
     Ok(not (mem.index_of(out.as_slice(), 10).is_some() or out.len() > 30))
 }
 
@@ -126,7 +129,7 @@ fn borrow_text_in(
         }
         if is_ref is Some(m) {
             let osp = ck.ast.span(u.operand) ?? n.span
-            let short = short_text(ck, osp, t)?
+            let short = short_text(&ck.ds, osp, t)?
             diagnostics.add(out, "borrows ")?
             if short {
                 diagnostics.add(out, "`")?
@@ -140,7 +143,7 @@ fn borrow_text_in(
         }
     }
     let asp = ck.ast.span(arg) ?? n.span
-    let short = short_text(ck, asp, t)?
+    let short = short_text(&ck.ds, asp, t)?
     diagnostics.add(out, if mut_ { "reborrows " } else { "borrows what " })?
     if short {
         diagnostics.add(out, "`")?
@@ -305,8 +308,8 @@ fn member_count(ck: &Checker, it: TypeId) usize {
     }
 }
 
-fn member_at(ck: &Checker, it: TypeId, k: usize) ?u32 {
-    let i = ck.ts.iface_of(it) ?? return None
+fn member_at(ts: &Types, it: TypeId, k: usize) ?u32 {
+    let i = ts.iface_of(it) ?? return None
     let m = i.members.get(k) ?? return None
     Some(*m)
 }
@@ -344,7 +347,7 @@ pub fn view_layout(ck: &mut Checker, it: TypeId) Abort!ViewInfo {
     var nconsumers: u32 = 0
     var k: usize = 0
     while k < n {
-        let m = member_at(ck, it, k)?
+        let m = member_at(&ck.ts, it, k)?
         k += 1
         let is_fn = match ck.ts.members.get(m as usize) {
             Some(x) => match x.kind {
@@ -385,7 +388,7 @@ pub fn view_layout(ck: &mut Checker, it: TypeId) Abort!ViewInfo {
                 vm.is_unsafe = sg.is_unsafe
                 vm.self_kind = sk(sg.self_kind)
                 let pr = ck.ts.tuple(sg.params.as_slice())
-                let reason = sig_reason(ck, &sg, is_fn)
+                let reason = sig_reason(&mut ck.ts, &sg, is_fn)
                 sg.deinit()
                 vm.params = pr?
                 vm.reason = reason?
@@ -439,30 +442,30 @@ fn sk(k: interfaces.SelfKind) types.SelfKind {
     }
 }
 
-fn sig_reason(ck: &mut Checker, sg: &member_sigs.MemberSig, is_fn: bool) Abort!Reason {
+fn sig_reason(ts: &mut Types, sg: &member_sigs.MemberSig, is_fn: bool) Abort!Reason {
     if is_fn {
         match sk(sg.self_kind) {
             types.SelfKind.Value => {
                 for p in sg.params.iter() {
-                    if types.contains_param(&ck.ts, *p)? { return Ok(Reason.ConsumingSelf) }
+                    if types.contains_param(ts, *p)? { return Ok(Reason.ConsumingSelf) }
                 }
-                if types.contains_param(&ck.ts, sg.ret)? { return Ok(Reason.ConsumingSelf) }
+                if types.contains_param(ts, sg.ret)? { return Ok(Reason.ConsumingSelf) }
                 return Ok(Reason.Consuming)
             },
             types.SelfKind.NoSelf => return Ok(Reason.Error),  // no receiver: C005 at the interface
             _ => {},
         }
         for p in sg.params.iter() {
-            if types.contains_param(&ck.ts, *p)? { return Ok(Reason.SelfType) }
+            if types.contains_param(ts, *p)? { return Ok(Reason.SelfType) }
         }
-        if types.contains_param(&ck.ts, sg.ret)? { return Ok(Reason.SelfType) }
+        if types.contains_param(ts, sg.ret)? { return Ok(Reason.SelfType) }
         return Ok(Reason.Slot)
     }
-    let Ok(cto) = core.contains_comptime_only(&ck.ts, sg.ty) else {
+    let Ok(cto) = core.contains_comptime_only(ts, sg.ty) else {
         return Err(Abort.StackExhausted)
     }
     if cto { return Ok(Reason.Comptime) }
-    if types.contains_param(&ck.ts, sg.ty)? { return Ok(Reason.SelfType) }
+    if types.contains_param(ts, sg.ty)? { return Ok(Reason.SelfType) }
     Ok(Reason.Slot)
 }
 
@@ -485,7 +488,7 @@ fn fill_layout(ck: &mut Checker, it: TypeId, info: ViewInfo, lay: u32) Abort!voi
             var refs = List(TypeId).init(ck.alloc)
             defer refs.deinit()
             var promised_refs = false
-            let r = slot_refs(ck, vm, &mut refs, &mut promised_refs)
+            let r = slot_refs(&mut ck.ts, vm, &mut refs, &mut promised_refs)
             let ret_ref = match r {
                 Ok(b) => b,
                 Err(e) => {
@@ -525,23 +528,23 @@ fn fill_layout(ck: &mut Checker, it: TypeId, info: ViewInfo, lay: u32) Abort!voi
 /// (appended, except `@noescape` ones, which set `promised_refs`), and whether
 /// its result does.
 fn slot_refs(
-    ck: &mut Checker,
+    ts: &mut Types,
     vm: ViewMember,
     out: &mut List(TypeId),
     promised_refs: &mut bool,
 ) Abort!bool {
-    let Ty.Tuple(ps) = ck.ts.kind(vm.params) else { return Ok(false) }
-    let promised = match ck.ts.members.get(vm.member as usize) {
+    let Ty.Tuple(ps) = ts.kind(vm.params) else { return Ok(false) }
+    let promised = match ts.members.get(vm.member as usize) {
         Some(m) => m.noescape,
         None => 0,
     }
     var i: u32 = 0
     loop {
-        let n = u32.try_from(ck.ts.elems(ps).len) ?? 0
+        let n = u32.try_from(ts.elems(ps).len) ?? 0
         if i >= n { break }
-        let p = ck.ts.elem(ps, i)
+        let p = ts.elem(ps, i)
         i += 1
-        if not (types.contains_ref(&mut ck.ts, p)? or types.exposes_ref_memory(&ck.ts, p)?) {
+        if not (types.contains_ref(ts, p)? or types.exposes_ref_memory(ts, p)?) {
             continue
         }
         // A `@noescape` argument is kept by no implementation (B005, D-1721),
@@ -554,7 +557,7 @@ fn slot_refs(
             out.push(p)?
         }
     }
-    Ok(types.contains_ref(&mut ck.ts, vm.ret)? or types.exposes_ref_memory(&ck.ts, vm.ret)?)
+    Ok(types.contains_ref(ts, vm.ret)? or types.exposes_ref_memory(ts, vm.ret)?)
 }
 
 /// Every consuming member of `info`, in slot order.
@@ -837,7 +840,7 @@ pub fn table_method(ck: &mut Checker, t: TypeId, m: u32, span: Span) Abort!?FnId
 
 /// `t.assoc.get(name)` when it is a function symbol.
 fn assoc_fn(ck: &Checker, t: TypeId, name: []u8) ?SymId {
-    let s = assoc_sym(ck, t, name) ?? return None
+    let s = assoc_sym(&ck.ts, t, name) ?? return None
     match ck.res.sym(s) {
         Some(x) => match &x.kind {
             SymKind.Fn(_) => Some(s),
@@ -847,17 +850,17 @@ fn assoc_fn(ck: &Checker, t: TypeId, name: []u8) ?SymId {
     }
 }
 
-fn assoc_sym(ck: &Checker, t: TypeId, name: []u8) ?SymId {
-    if ck.ts.struct_of(t) is Some(st) {
+fn assoc_sym(ts: &Types, t: TypeId, name: []u8) ?SymId {
+    if ts.struct_of(t) is Some(st) {
         for a in st.assoc.iter() {
-            if ck.ts.text(a.name) == name { return Some(a.sym) }
+            if ts.text(a.name) == name { return Some(a.sym) }
         }
         return None
     }
-    match ck.ts.enum_of(t) {
+    match ts.enum_of(t) {
         Some(et) => {
             for a in et.assoc.iter() {
-                if ck.ts.text(a.name) == name { return Some(a.sym) }
+                if ts.text(a.name) == name { return Some(a.sym) }
             }
             None
         },
@@ -878,7 +881,7 @@ pub fn table_const(ck: &mut Checker, t: TypeId, vm: ViewMember, span: Span) Abor
         nb.deinit()
         return Err(Abort.Internal)
     }
-    let own = assoc_sym(ck, t, nb.as_slice())
+    let own = assoc_sym(&ck.ts, t, nb.as_slice())
     nb.deinit()
     var cv: ?u32 = None
     if own is Some(s) {
@@ -1036,7 +1039,7 @@ fn entry_in(
     // name = "ldyn." + type_link_text(elem) + "." + link_spelling(str(it)) + "." + m.name
     buf.clear()
     diagnostics.add(buf, "ldyn.")?
-    spawn_dyn.type_link_text_ck(ck, elem, buf)?
+    spawn_dyn.type_link_text_ck(&mut ck.ts, elem, buf)?
     diagnostics.add(buf, ".")?
     spawn_dyn.link_spelling_ty(ck, it, buf)?
     diagnostics.add(buf, ".")?
@@ -1114,9 +1117,9 @@ fn local_ref(ck: &mut Checker, ty: TypeId, span: Span, l: hir.LocalId) Abort!Exp
     ck.hir.add_expr(ty, span, HExprKind.LocalRef(hir.HLocalRef { local: l }))
 }
 
-fn block(ck: &mut Checker, ty: TypeId, span: Span, tail: ExprId, is_unsafe: bool) Abort!ExprId {
-    let empty = ck.hir.run(&[])?
-    ck.hir.add_expr(ty, span, HExprKind.Block(hir.HBlock {
+fn block(h: &mut Hir, ty: TypeId, span: Span, tail: ExprId, is_unsafe: bool) Abort!ExprId {
+    let empty = h.run(&[])?
+    h.add_expr(ty, span, HExprKind.Block(hir.HBlock {
         stmts: empty,
         tail: Some(tail),
         end_span: span,
@@ -1149,7 +1152,7 @@ fn entry_body(
     let rp = local_ref(ck, p_ty, span, p)?
     let ra = local_ref(ck, a_ty, span, a)?
     let raw = call(ck, box_, span, fr, &[rp, ra])?
-    let rebuilt = block(ck, box_, span, raw, true)?
+    let rebuilt = block(&mut ck.hir, box_, span, raw, true)?
     let value = call(ck, elem, span, ub, &[rebuilt])?
     args.push(value)?
     for (i, pt) in sparams.enumerate() {
@@ -1163,7 +1166,7 @@ fn entry_body(
         args.push(local_ref(ck, pt, span, loc)?)?
     }
     let c = call(ck, sret, span, own, args.as_slice())?
-    let body = block(ck, sret, span, c, false)?
+    let body = block(&mut ck.hir, sret, span, c, false)?
     let prun = ck.hir.typed_run(hir.LocalId, params.as_slice())?
     var hfn = hir.new_function(name, symbol, prun, sret, span)
     hfn.name_span = Some(span)
@@ -1201,7 +1204,7 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
     let Kind.DynConvert(dc) = n.kind else { return Err(Abort.Internal) }
     let it = dyn_ifaces.body_dyn_iface(ck, bc, dc.iface, dc.linear_, n.span)? ?? {
         infer_unused_args(ck, bc, e)?
-        return expr.err_expr(ck, n.span)
+        return expr.err_expr(&mut ck.hir, n.span)
     }
     if dc.linear_ { return check_linear_convert(ck, bc, e, it) }
     let arg_span = ck.ast.span(dc.arg) ?? n.span
@@ -1216,11 +1219,11 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
             "views and calls through them are run-time only in v1; call the concrete value's methods in compile-time code (decisions D-201)",
         )?
         state.error_full(ck, "C008", msg, Some(n.span), label, &[], &[], Some(help))?
-        return expr.err_expr(ck, n.span)
+        return expr.err_expr(&mut ck.hir, n.span)
     }
     let h = matching.check_expr(ck, bc, dc.arg, None)?
     let hty = trycoalesce.hty_of(ck, h)
-    if core.is_err(hty) { return expr.err_expr(ck, n.span) }
+    if core.is_err(hty) { return expr.err_expr(&mut ck.hir, n.span) }
     if core.is_never(hty) {
         let dt = ck.ts.dyn_type(it, true)?
         let never_t = ck.ds.text("never")?
@@ -1251,7 +1254,7 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
         },
         Ty.LinearDyn(_) => {
             var t = List(u8).init(ck.alloc)
-            let short = short_text(ck, arg_span, &mut t)
+            let short = short_text(&ck.ds, arg_span, &mut t)
             let r = match short {
                 Ok(s) => owned_ldyn_error(
                     ck,
@@ -1264,12 +1267,12 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
             }
             t.deinit()
             r?
-            return expr.err_expr(ck, n.span)
+            return expr.err_expr(&mut ck.hir, n.span)
         },
         _ => {},
     }
     views.report_dyn_arg(ck, e.i, it, h)?
-    expr.err_expr(ck, n.span)
+    expr.err_expr(&mut ck.hir, n.span)
 }
 
 fn owned_ldyn_error(ck: &mut Checker, it: TypeId, src: TypeId, sp: Span, text: []u8) Abort!void {
@@ -1315,13 +1318,13 @@ pub fn check_linear_convert(
             "compile-time values are never linear (spec 6.1): convert the box in run-time code (decisions D-236)",
         )?
         state.error_full(ck, "C001", msg, Some(n.span), label, &[], &[], Some(help))?
-        return expr.err_expr(ck, n.span)
+        return expr.err_expr(&mut ck.hir, n.span)
     }
     let alloc = ldyn_alloc(ck, n.span)?
     let h = matching.check_expr(ck, bc, dc.arg, None)?
     let hty = trycoalesce.hty_of(ck, h)
-    let al = alloc ?? return expr.err_expr(ck, n.span)
-    if core.is_err(hty) { return expr.err_expr(ck, n.span) }
+    let al = alloc ?? return expr.err_expr(&mut ck.hir, n.span)
+    if core.is_err(hty) { return expr.err_expr(&mut ck.hir, n.span) }
     let ldt = ck.ts.linear_dyn(it, Some(al))?
     if core.is_never(hty) {
         let never_t = ck.ds.text("never")?
@@ -1334,7 +1337,7 @@ pub fn check_linear_convert(
     let src = hty
     let arg_span = ck.ast.span(dc.arg) ?? n.span
     var t = List(u8).init(ck.alloc)
-    let short = short_text(ck, arg_span, &mut t)
+    let short = short_text(&ck.ds, arg_span, &mut t)
     let r = match short {
         Ok(s) => linear_convert_in(
             ck,
@@ -1378,7 +1381,7 @@ fn linear_convert_in(
             let help = take(ck)?
             let label = ck.ds.text("already erased")?
             state.error_full(ck, "T001", msg, Some(arg_span), label, &[], &[], Some(help))?
-            return expr.err_expr(ck, span)
+            return expr.err_expr(&mut ck.hir, span)
         }
         say(ck, "a `")?
         say_ty(ck, src)?
@@ -1396,7 +1399,7 @@ fn linear_convert_in(
         let help = take(ck)?
         let label = ck.ds.text("a linear upcast")?
         state.error_full(ck, "T015", msg, Some(arg_span), label, &[], &[], Some(help))?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     let elem = match box_elem(ck, src) {
         Some(x) => x,
@@ -1436,7 +1439,7 @@ fn linear_convert_in(
             let msg = take(ck)?
             let label = ck.ds.text("expected a `Box(T)`")?
             state.error_full(ck, "T001", msg, Some(arg_span), label, &[], &[], Some(help))?
-            return expr.err_expr(ck, span)
+            return expr.err_expr(&mut ck.hir, span)
         },
     }
     if hides_ref(ck, elem)? {
@@ -1455,7 +1458,7 @@ fn linear_convert_in(
         say(ck, "(&mut x)`, which keeps them visible (decisions D-236)")?
         let help = take(ck)?
         state.error_full(ck, "T001", msg, Some(arg_span), label, &[], &[], Some(help))?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     let opaque = core.is_opaque(&ck.ts, elem)
     let unconstrained = opaque and
@@ -1469,7 +1472,7 @@ fn linear_convert_in(
             Err(x) => Err(x),
         }
         what.deinit()
-        if not ok? { return expr.err_expr(ck, span) }
+        if not ok? { return expr.err_expr(&mut ck.hir, span) }
     }
     var table: ?hir.VTableId = None
     let is_struct = match ck.ts.kind(src) {
@@ -1479,7 +1482,7 @@ fn linear_convert_in(
     if not types.contains_param(&ck.ts, elem)? and not opaque and is_struct {
         table = ldyn_table(ck, src, elem, it, span)?
         if table is Some(tb) and not table_features_ok(ck, bc, tb, it, elem, span)? {
-            return expr.err_expr(ck, span)
+            return expr.err_expr(&mut ck.hir, span)
         }
     }
     let r = rc.use_value(ck, bc, h)?
@@ -1579,7 +1582,7 @@ fn view_convert_in(
         let help = take(ck)?
         let notes: [_]Text = [note]
         state.error_full(ck, "C005", msg, Some(span), label, &[], &notes, Some(help))?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     var cur = liface
     for k in path.iter() {

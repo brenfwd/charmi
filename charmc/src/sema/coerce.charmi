@@ -7,6 +7,7 @@
 
 import ast
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
@@ -15,6 +16,7 @@ import diagnostics.oom
 import fold
 import hir
 import hir.HExprKind
+import hir.Hir
 import ids
 import ids.NodeId
 import ids.TypeId
@@ -55,6 +57,7 @@ import std.mem
 import types
 import types.Bound
 import types.Ty
+import types.Types
 
 /// Argument `k` of the builtin enum `t` (`t.args[k]`).
 fn targ(ck: &mut Checker, t: TypeId, k: u32) TypeId {
@@ -67,8 +70,8 @@ fn targ(ck: &mut Checker, t: TypeId, k: u32) TypeId {
     }
 }
 
-fn is_option(ck: &mut Checker, t: TypeId) bool {
-    match ck.ts.enum_of(t) {
+fn is_option(ts: &mut Types, t: TypeId) bool {
+    match ts.enum_of(t) {
         Some(e) => match e.builtin {
             types.Builtin.Option => true,
             _ => false,
@@ -81,8 +84,8 @@ fn is_int(ck: &mut Checker, t: TypeId) bool {
     ck.ts.kind(t) is Ty.Int(_)
 }
 
-fn is_floatt(ck: &mut Checker, t: TypeId) bool {
-    ck.ts.kind(t) is Ty.Float(_)
+fn is_floatt(ts: &mut Types, t: TypeId) bool {
+    ts.kind(t) is Ty.Float(_)
 }
 
 /// `T001 mismatched types: expected `target`, found <what>`, the label
@@ -141,8 +144,8 @@ fn help_text(ck: &mut Checker, s: []u8) Abort!?Text {
 }
 
 /// The referenced type of a shared reference type `&T`.
-fn ref_to(ck: &mut Checker, t: TypeId) ?TypeId {
-    match ck.ts.kind(t) {
+fn ref_to(ts: &mut Types, t: TypeId) ?TypeId {
+    match ts.kind(t) {
         Ty.Ref(p) => if p.mut_ { None } else { Some(p.to) },
         _ => None,
     }
@@ -324,7 +327,7 @@ pub fn widen_error(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Ty
     }
     let sid = state.span_id(ck, sp)?
     ck.ts.add_source(own, kind, Some(err_t), "", Some(sid))?
-    mk_err_widen(ck, target, sp, h)
+    mk_err_widen(&mut ck.hir, target, sp, h)
 }
 
 /// Coerce the value `h` to `target` (spec 3.4); T001 on mismatch.
@@ -345,7 +348,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
     }
     if src == types.ANY_FREE or target == types.ANY_FREE {
         // The generic pre-check's untyped value (decisions D-148).
-        return mk_opaque(ck, target, sp, h)
+        return mk_opaque(&mut ck.hir, target, sp, h)
     }
     if widens_into(ck, bc, src, target) or widens_result_into(ck, bc, src, target) {
         // Into this `!T` function's inferred error set (spec 5.1, D-124).
@@ -355,12 +358,12 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
         types.is_result(&ck.ts, target) and
         targ(ck, src, 0) == targ(ck, target, 0) and
         closures.closure_set_fits(ck, targ(ck, src, 1), targ(ck, target, 1), sp)? {
-        return mk_err_widen(ck, target, sp, h)
+        return mk_err_widen(&mut ck.hir, target, sp, h)
     }
     if result_lift(ck, src, target) is Some(l) {
         return trycoalesce.lift_result(ck, bc, h, target, l)  // a whole `E2!T` (D-2770)
     }
-    if is_option(ck, target) {
+    if is_option(&mut ck.ts, target) {
         let payload = targ(ck, target, 0)
         if coerces_to(ck, bc, h, payload)? {
             // spec 3.4: `T` to `?T` is `Some(x)` (decisions D-067).
@@ -402,7 +405,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                 error_at(ck, "T004", m, sp, l, &[], &[], hp)?
             }
             distinct.check_not_niche(ck, target, Bound { neg: v.neg, mag: v.mag }, sp)?
-            return mk_int_lit(ck, target, sp, v, false)
+            return mk_int_lit(&mut ck.hir, target, sp, v, false)
         }
         if is_int(ck, target) {
             // A `comptime_int` known only when comptime code runs: checked
@@ -410,7 +413,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
             return mk_coerce(ck, target, sp, h, "comptime_int", false)
         }
         var help: ?Text = None
-        if is_floatt(ck, target) and int_lit(ck, h) is Some((v, _)) {
+        if is_floatt(&mut ck.ts, target) and int_lit(ck, h) is Some((v, _)) {
             say(ck, "write a float literal: `")?
             say_int(ck, v)?
             say(ck, ".0` (decisions D-056)")?
@@ -421,7 +424,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
         return Ok(h)
     }
     if src == types.COMPTIME_FLOAT {
-        if is_floatt(ck, target) {
+        if is_floatt(&mut ck.ts, target) {
             if float_lit(ck, h) is Some(v) {
                 return float_lit_to(ck, v, target, sp)
             }
@@ -460,8 +463,8 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
         (Ty.Ref(s), Ty.Ref(t)) => if s.mut_ and not t.mut_ and s.to == t.to {
             if hir.is_place(&ck.hir, &ck.ts, h) {
                 // Shared reborrow keeps the `&mut` usable (decisions D-027).
-                let d = mk_deref(ck, s.to, sp, h)?
-                return mk_addr_of(ck, target, sp, d, false)
+                let d = mk_deref(&mut ck.hir, s.to, sp, h)?
+                return mk_addr_of(&mut ck.hir, target, sp, d, false)
             }
             return mk_coerce(ck, target, sp, h, "mut_to_shared", false)
         },
@@ -476,8 +479,8 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                     // `&mut [N]T -> []mut T` (phase 5b); a place is reborrowed.
                     var r = h
                     if hir.is_place(&ck.hir, &ck.ts, h) {
-                        let d = mk_deref(ck, s.to, sp, h)?
-                        r = mk_addr_of(ck, src, sp, d, true)?
+                        let d = mk_deref(&mut ck.hir, s.to, sp, h)?
+                        r = mk_addr_of(&mut ck.hir, src, sp, d, true)?
                     }
                     return mk_make_slice(ck, target, sp, r, arr.length)
                 }
@@ -488,8 +491,8 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                     if s.mut_ {
                         let shared = ck.ts.ref_to(s.to, false)?
                         if hir.is_place(&ck.hir, &ck.ts, h) {
-                            let d = mk_deref(ck, s.to, sp, h)?
-                            r = mk_addr_of(ck, shared, sp, d, false)?
+                            let d = mk_deref(&mut ck.hir, s.to, sp, h)?
+                            r = mk_addr_of(&mut ck.hir, shared, sp, d, false)?
                         } else {
                             r = mk_coerce(ck, shared, sp, h, "mut_to_shared", false)?
                         }
@@ -600,7 +603,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
                 } else if tres and sres and targ(ck, src, 0) == targ(ck, target, 0) {
                     let s1 = targ(ck, src, 1)
                     if macro_util.is_error_enum(&ck.ts, Some(s1)) and
-                        trycoalesce.markable_enum(ck, t1) {
+                        trycoalesce.markable_enum(&mut ck.ts, t1) {
                         // a whole result lifts through `@from` (D-2770)
                         trycoalesce.say_from_help(ck, t1, s1)?
                         help = Some(take(ck)?)
@@ -641,7 +644,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
     }
     if help.is_none() and is_int(ck, target) { help = strs.char_for_string_help(ck, h, target)? }  // D-1825
     if help.is_none() and is_int(ck, target) { help = literal_range_help(ck, h, target)? }  // decision ergo-infer
-    if help.is_none() and ref_to(ck, src) == Some(target) {
+    if help.is_none() and ref_to(&mut ck.ts, src) == Some(target) {
         // `MAP.get(&k)` where `get` takes `k: K` (StaticMap, D-3010 review).
         help = help_text(
             ck,
@@ -690,7 +693,7 @@ pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target_: ?TypeI
 /// T001 help for a `void` where an `E!void` is expected (11w unit 2 review): a tail `x?` has already taken the
 /// result apart, so the call itself (its `E!void`) or `Ok()` ends the body.
 fn void_into_result_help(ck: &mut Checker, sp: Span) Abort!?Text {
-    if try_operand(ck, sp) is Some(call) {
+    if try_operand(&ck.ds, sp) is Some(call) {
         say(ck, "`")?
         state.say_source(ck, sp)?
         say(ck, "` is `void` once `?` has taken out the error: end with the call itself, `")?
@@ -706,10 +709,10 @@ fn void_into_result_help(ck: &mut Checker, sp: Span) Abort!?Text {
 }
 
 /// The span of `x` when the expression at `sp` is written `x?`.
-fn try_operand(ck: &Checker, sp: Span) ?Span {
+fn try_operand(ds: &Diagnostics, sp: Span) ?Span {
     if sp.end <= sp.start { return None }
     let last = sp.end - 1
-    let text = ck.ds.file_text(sp.file)
+    let text = ds.file_text(sp.file)
     let is_try = if text.get(last as usize) is Some(c) { *c == b'?' } else { false }
     if last == sp.start or not is_try { return None }
     var call = sp
@@ -739,7 +742,7 @@ fn fixed_result_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!Text {
 
 pub fn view_mismatch_help(ck: &mut Checker, h: ExprId, src: TypeId, target: TypeId) Abort!?Text {
     let sp = hspan(ck, h)
-    let long = source_text_long(ck, sp)
+    let long = source_text_long(&mut ck.ds, sp)
     let (it, tmut) = match ck.ts.kind(target) {
         Ty.Dyn(t) => (t.to, t.mut_),
         _ => return Ok(None),
@@ -827,7 +830,7 @@ pub fn coerce_range(
             let l = take(ck)?
             error_at(ck, "T004", m, sp, l, &[], &[], None)?
         }
-        let lit = mk_int_lit(ck, base, sp, v, is_char)?
+        let lit = mk_int_lit(&mut ck.hir, base, sp, v, is_char)?
         return Ok(Some(mk_coerce(ck, target, sp, lit, "range", false)?))
     }
     if src == base { return Ok(Some(mk_coerce(ck, target, sp, h, "range", true)?)) }
@@ -850,7 +853,7 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
         return Ok(true)
     }
     if result_lift(ck, src, target).is_some() { return Ok(true) }
-    if is_option(ck, target) {
+    if is_option(&mut ck.ts, target) {
         let p = targ(ck, target, 0)
         if coerces_to(ck, bc, h, p)? { return Ok(true) }
     }
@@ -878,7 +881,7 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
     }
     if strs.lit_coerces(ck, h, target) or strs.ref_lit_coerces(ck, h, target) { return Ok(true) }  // D-1821, D-2748
     if src == types.COMPTIME_INT { return Ok(is_int(ck, target)) }
-    if src == types.COMPTIME_FLOAT { return Ok(is_floatt(ck, target)) }
+    if src == types.COMPTIME_FLOAT { return Ok(is_floatt(&mut ck.ts, target)) }
     if core.is_null(src) {
         return Ok(
             match ck.ts.kind(target) {
@@ -910,7 +913,7 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
                 let sig = closure_sig(ck, params, ret)?
                 // a `!T` closure as a `fn(..) E!T`: `closure_to_fn` checks its errors (D-1832)
                 let bare = ck.ts.unpromised(target)?
-                return Ok(sig == bare or closures.set_fit(ck, src, target).is_some())
+                return Ok(sig == bare or closures.set_fit(&mut ck.ts, src, target).is_some())
             },
             None => {},
         },
@@ -1019,17 +1022,17 @@ pub fn closure_to_fn(ck: &mut Checker, h: ExprId, st: TypeId, target: TypeId) Ab
     }
     if self_none {
         let bare = ck.ts.unpromised(target)?
-        if sig != bare and closures.set_fit(ck, st, target) is Some(fit) {
+        if sig != bare and closures.set_fit(&mut ck.ts, st, target) is Some(fit) {
             // a `!T` closure as a `fn(..) E!T` (D-1832)
             let f = closures.fitted_fn(ck, fit, target, sp)? ?? return Ok(h)
             let r = mk_fn_ref(ck, target, sp, f)?
-            if is_empty_struct_lit(ck, h) { return Ok(r) }
-            return mk_block_then(ck, target, sp, h, r)
+            if is_empty_struct_lit(&mut ck.hir, h) { return Ok(r) }
+            return mk_block_then(&mut ck.hir, target, sp, h, r)
         }
         if sig != bare {
             say(ck, "mismatched types: expected `")?
             say_ty(ck, target)?
-            if variants.is_ctor_value(ck, st) {
+            if variants.is_ctor_value(&mut ck.ts, st) {
                 say(ck, "`, found ")?  // "`CE.W` as a function" (D-2772)
                 say_ty(ck, st)?
                 say(ck, ", of type `")?
@@ -1050,10 +1053,10 @@ pub fn closure_to_fn(ck: &mut Checker, h: ExprId, st: TypeId, target: TypeId) Ab
         }
         let c = hir.FnId.try_from(call?)?
         let r = mk_fn_ref(ck, target, sp, c)?
-        if is_empty_struct_lit(ck, h) { return Ok(r) }
+        if is_empty_struct_lit(&mut ck.hir, h) { return Ok(r) }
         // The closure expression is still evaluated, then the value is the
         // call function (D-091, D-096).
-        return mk_block_then(ck, target, sp, h, r)
+        return mk_block_then(&mut ck.hir, target, sp, h, r)
     }
     var i: u32 = 0
     let nf = ck.ts.field_count(st)
@@ -1143,7 +1146,7 @@ pub fn float_lit_to(ck: &mut Checker, value: f64, target: TypeId, sp: Span) Abor
         let l = take(ck)?
         error_at(ck, "T004", m, sp, l, &[], &[], None)?
     }
-    mk_float_lit(ck, target, sp, v)
+    mk_float_lit(&mut ck.hir, target, sp, v)
 }
 
 /// Give a `comptime_int` constant a runtime type: `expected` if it is an
@@ -1178,7 +1181,7 @@ pub fn materialize(
         return coerce(ck, bc, h, Some(types.I32))
     }
     if ty == types.COMPTIME_FLOAT {
-        if expected is Some(e) and is_floatt(ck, e) { return coerce(ck, bc, h, expected) }
+        if expected is Some(e) and is_floatt(&mut ck.ts, e) { return coerce(ck, bc, h, expected) }
         return coerce(ck, bc, h, Some(types.F64))
     }
     if core.is_null(ty) {
@@ -1194,7 +1197,7 @@ pub fn materialize(
             "give it a nullable pointer type: `let p: ?*u8 = null` (decisions D-060)",
         )?
         error_at(ck, "T018", m, sp, l, &[], &[], hp)?
-        return expr.err_expr(ck, sp)
+        return expr.err_expr(&mut ck.hir, sp)
     }
     Ok(h)
 }
@@ -1276,12 +1279,12 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
     }
     var cur = h
     while true {
-        match path_base(ck, cur) {
+        match path_base(&mut ck.hir, cur) {
             Some(base) => { cur = base },
             None => break,
         }
     }
-    if deref_base(ck, cur) is Some(dbase) {
+    if deref_base(&mut ck.hir, cur) is Some(dbase) {
         let lin = types.is_linear(&mut ck.ts, mty)?
         let is_ref = match ck.ts.kind(mty) {
             Ty.Ref(_) => true,
@@ -1300,10 +1303,10 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
         var capture: ?Text = None
         var part = h
         while true {
-            match path_base(ck, part) {
+            match path_base(&mut ck.hir, part) {
                 Some(base) => {
                     if is_capture_field(ck, part) {
-                        capture = field_name(ck, part)
+                        capture = field_name(&mut ck.hir, part)
                         break
                     }
                     part = base
@@ -1344,12 +1347,12 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
     }
     cur = h
     while true {
-        let base = match path_base(ck, cur) {
+        let base = match path_base(&mut ck.hir, cur) {
             Some(x) => x,
             None => break,
         }
         let base_ty = hty(ck, base)
-        if field_name(ck, cur) is Some(fname) {
+        if field_name(&mut ck.hir, cur) is Some(fname) {
             let is_struct = ck.ts.struct_of(base_ty).is_some()
             if is_struct and types.is_linear(&mut ck.ts, base_ty)? and not owns(ck, bc, base_ty)? {
                 say(ck, "cannot move field `")?
@@ -1367,7 +1370,7 @@ pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, matched
                 return Ok(false)
             }
         }
-        if is_index(ck, cur) and
+        if is_index(&mut ck.hir, cur) and
             ck.ts.kind(base_ty) is Ty.Array(a) and
             a.length > types.MAX_TRACKED_ARRAY_LEN {
             say(ck, "moving one element out of `")?
@@ -1438,7 +1441,7 @@ pub fn arg_to(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, ty: TypeId) Abo
                 paths.path_str(ck, h)?
                 say(ck, "` for this `&mut` argument")?
                 let m = take(ck)?
-                let d = mk_deref(ck, s.to, sp, h)?
+                let d = mk_deref(&mut ck.hir, s.to, sp, h)?
                 let hp = mutability_help(ck, bc, d)?
                 error_at(ck, "T006", m, sp, reason, &[], &[], hp)?
             }
@@ -1520,7 +1523,7 @@ pub fn check_borrow(
                         None => esp,
                     }
                     error_at(ck, "T018", m, lsp, l, &[], &[], Some(hp))?
-                    return expr.err_expr(ck, esp)
+                    return expr.err_expr(&mut ck.hir, esp)
                 }
             },
             Ty.Slice(sl) => {
@@ -1560,7 +1563,7 @@ pub fn check_borrow(
         None => { h = check_expr(ck, bc, operand, hint)? },
     }
     let hty0 = hty(ck, h)
-    if core.is_err(hty0) { return expr.err_expr(ck, esp) }
+    if core.is_err(hty0) { return expr.err_expr(&mut ck.hir, esp) }
     if is_lane_extract(ck, h, inner) {
         say(ck, "a lane of a vector has no address: cannot borrow `")?
         let isp = node_span(ck, inner)
@@ -1574,7 +1577,7 @@ pub fn check_borrow(
             "copy the lane first (`let x = v[i]`), or borrow `v.to_array()` (spec 3.6)",
         )?
         error_at(ck, "T048", m, esp, l, &[], &[], hp)?
-        return expr.err_expr(ck, esp)
+        return expr.err_expr(&mut ck.hir, esp)
     }
     h = materialize(ck, bc, h, hint)?
     if hir.is_place(&ck.hir, &ck.ts, h) {
@@ -1603,13 +1606,13 @@ pub fn check_borrow(
         say(ck, "` (decisions D-173)")?
         let hp = take(ck)?
         error_at(ck, "T006", m, esp, l, &[], &[], Some(hp))?
-        return expr.err_expr(ck, esp)
+        return expr.err_expr(&mut ck.hir, esp)
     } else if is_linear_of(ck, h)? {
         methods.report_linear_temp_borrow(ck, h)?
     }
     let hty1 = hty(ck, h)
     let rt = ck.ts.ref_to(hty1, mut_)?
-    mk_addr_of(ck, rt, esp, h, mut_)
+    mk_addr_of(&mut ck.hir, rt, esp, h, mut_)
 }
 
 /// An index or slice bound of the value at `container`: a `usize` (a constant stays an `HIntLit`).
@@ -1658,11 +1661,11 @@ fn check_index_operand(
     if ty == types.COMPTIME_INT { return coerce(ck, bc, h, Some(types.USIZE)) }
     if ty == types.NEVER { return mk_coerce(ck, types.USIZE, sp, h, "never", false) }
     if distinct.refuse_secret(ck, ty, distinct.SecretUse.Index, sp)? {
-        return expr.err_expr(ck, sp)
+        return expr.err_expr(&mut ck.hir, sp)
     }
     if ty != types.USIZE {
         if closed_mismatch(ck, bc, h, types.USIZE)? {
-            return expr.err_expr(ck, sp)  // phase 4g (D-199)
+            return expr.err_expr(&mut ck.hir, sp)  // phase 4g (D-199)
         }
         say(ck, "mismatched types: an index must be `usize`, found `")?
         say_ty(ck, ty)?
@@ -1672,7 +1675,7 @@ fn check_index_operand(
         let l = take(ck)?
         let hp = index_help(ck, h, ty, container)?
         error_at(ck, "T001", m, sp, l, &[], &[], Some(hp))?
-        return expr.err_expr(ck, sp)
+        return expr.err_expr(&mut ck.hir, sp)
     }
     Ok(h)
 }
@@ -1759,8 +1762,8 @@ pub fn coerce_of_kind(ck: &mut Checker, e: ExprId, kind: []u8) ?ExprId {
 }
 
 /// TEMP(8j): `h` is an `HStructLit` without fields.
-pub fn is_empty_struct_lit(ck: &mut Checker, e: ExprId) bool {
-    match ck.hir.expr(e) {
+pub fn is_empty_struct_lit(h: &mut Hir, e: ExprId) bool {
+    match h.expr(e) {
         Some(x) => match x.kind {
             HExprKind.StructLit(s) => s.fields.len == 0,
             _ => false,
@@ -1770,8 +1773,8 @@ pub fn is_empty_struct_lit(ck: &mut Checker, e: ExprId) bool {
 }
 
 /// TEMP(8j): `h` is an `HField` or `HIndex`: its base.
-pub fn path_base(ck: &mut Checker, e: ExprId) ?ExprId {
-    match ck.hir.expr(e) {
+pub fn path_base(h: &mut Hir, e: ExprId) ?ExprId {
+    match h.expr(e) {
         Some(x) => match x.kind {
             HExprKind.Field(f) => Some(f.base),
             HExprKind.Index(i) => Some(i.base),
@@ -1782,8 +1785,8 @@ pub fn path_base(ck: &mut Checker, e: ExprId) ?ExprId {
 }
 
 /// TEMP(8j): `h` is an `HField`: its name.
-pub fn field_name(ck: &mut Checker, e: ExprId) ?Text {
-    match ck.hir.expr(e) {
+pub fn field_name(h: &mut Hir, e: ExprId) ?Text {
+    match h.expr(e) {
         Some(x) => match x.kind {
             HExprKind.Field(f) => Some(f.name),
             _ => None,
@@ -1793,8 +1796,8 @@ pub fn field_name(ck: &mut Checker, e: ExprId) ?Text {
 }
 
 /// TEMP(8j): `h` is an `HIndex`.
-pub fn is_index(ck: &mut Checker, e: ExprId) bool {
-    match ck.hir.expr(e) {
+pub fn is_index(h: &mut Hir, e: ExprId) bool {
+    match h.expr(e) {
         Some(x) => match x.kind {
             HExprKind.Index(_) => true,
             _ => false,
@@ -1804,8 +1807,8 @@ pub fn is_index(ck: &mut Checker, e: ExprId) bool {
 }
 
 /// TEMP(8j): `h` is an `HDeref`: its operand.
-pub fn deref_base(ck: &mut Checker, e: ExprId) ?ExprId {
-    match ck.hir.expr(e) {
+pub fn deref_base(h: &mut Hir, e: ExprId) ?ExprId {
+    match h.expr(e) {
         Some(x) => match x.kind {
             HExprKind.Deref(d) => Some(d.base),
             _ => None,
@@ -1830,11 +1833,11 @@ pub fn mk_coerce(
 }
 
 /// TEMP(8j): `hir.HOpaque(ty, span, [], [e], None)`.
-pub fn mk_opaque(ck: &mut Checker, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
-    let reads = ck.hir.expr_run(&[])?
+pub fn mk_opaque(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
+    let reads = h.expr_run(&[])?
     let one: [_]hir.ExprId = [e]
-    let moves = ck.hir.expr_run(one[0..1])?
-    ck.hir.add_expr(ty, sp, HExprKind.Opaque(hir.HOpaque {
+    let moves = h.expr_run(one[0..1])?
+    h.add_expr(ty, sp, HExprKind.Opaque(hir.HOpaque {
         reads: reads,
         moves: moves,
         forget: None
@@ -1856,13 +1859,13 @@ pub fn mk_make_enum(
 }
 
 /// TEMP(8j): `hir.HIntLit(ty, span, value, is_char)`.
-pub fn mk_int_lit(ck: &mut Checker, ty: TypeId, sp: Span, v: IntVal, is_char: bool) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, HExprKind.IntLit(hir.HIntLit { value: v, is_char: is_char }))
+pub fn mk_int_lit(h: &mut Hir, ty: TypeId, sp: Span, v: IntVal, is_char: bool) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.IntLit(hir.HIntLit { value: v, is_char: is_char }))
 }
 
 /// TEMP(8j): `hir.HFloatLit(ty, span, value)`.
-pub fn mk_float_lit(ck: &mut Checker, ty: TypeId, sp: Span, v: f64) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, HExprKind.FloatLit(hir.HFloatLit { value: v }))
+pub fn mk_float_lit(h: &mut Hir, ty: TypeId, sp: Span, v: f64) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.FloatLit(hir.HFloatLit { value: v }))
 }
 
 /// TEMP(8j): `hir.HNullLit(ty, span)`.
@@ -1871,13 +1874,13 @@ pub fn mk_null_lit(ck: &mut Checker, ty: TypeId, sp: Span) Abort!ExprId {
 }
 
 /// TEMP(8j): `hir.HAddrOf(ty, span, e, mut)`.
-pub fn mk_addr_of(ck: &mut Checker, ty: TypeId, sp: Span, e: ExprId, mut_: bool) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, HExprKind.AddrOf(hir.HAddrOf { place: e, mut_: mut_ }))
+pub fn mk_addr_of(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId, mut_: bool) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.AddrOf(hir.HAddrOf { place: e, mut_: mut_ }))
 }
 
 /// TEMP(8j): `hir.HDeref(ty, span, e)`.
-pub fn mk_deref(ck: &mut Checker, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, HExprKind.Deref(hir.HDeref { base: e, raw_owned: false }))
+pub fn mk_deref(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.Deref(hir.HDeref { base: e, raw_owned: false }))
 }
 
 /// TEMP(8j): `hir.HMakeSlice(ty, span, ref, 0, length)`.
@@ -1892,20 +1895,20 @@ pub fn mk_fn_ref(ck: &mut Checker, ty: TypeId, sp: Span, call: hir.FnId) Abort!E
 }
 
 /// TEMP(8j): `hir.HBlock(ty, span, [HExprStmt(span, e)], tail, span, False)`.
-pub fn mk_block_then(ck: &mut Checker, ty: TypeId, sp: Span, e: ExprId, tail: ExprId) Abort!ExprId {
-    let s = ck.hir.add_stmt(sp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: e }))?
-    mk_block_of(ck, ty, sp, &[s], tail)
+pub fn mk_block_then(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId, tail: ExprId) Abort!ExprId {
+    let s = h.add_stmt(sp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: e }))?
+    mk_block_of(h, ty, sp, &[s], tail)
 }
 
 /// `hir.HBlock(ty, span, stmts, tail, span, False)`.
 pub fn mk_block_of(
-    ck: &mut Checker,
+    h: &mut Hir,
     ty: TypeId,
     sp: Span,
     stmts: []hir.StmtId,
     tail: ExprId,
 ) Abort!ExprId {
-    let r = ck.hir.typed_run(hir.StmtId, stmts)?
+    let r = h.typed_run(hir.StmtId, stmts)?
     let blk = hir.HBlock {
         stmts: r,
         tail: Some(tail),
@@ -1913,12 +1916,12 @@ pub fn mk_block_of(
         is_unsafe: false,
         macro_origin: None
     }
-    ck.hir.add_expr(ty, sp, HExprKind.Block(blk))
+    h.add_expr(ty, sp, HExprKind.Block(blk))
 }
 
 /// TEMP(8j): `hir.HErrWiden(ty, span, e)`.
-pub fn mk_err_widen(ck: &mut Checker, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, HExprKind.ErrWiden(hir.HErrWiden { expr: e }))
+pub fn mk_err_widen(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.ErrWiden(hir.HErrWiden { expr: e }))
 }
 
 // ---- 8h: body state and module-level helpers ----
@@ -2002,8 +2005,8 @@ pub fn say_int(ck: &mut Checker, v: IntVal) Abort!void {
 }
 
 /// TEMP(8h): `source_text(span)` has a newline or is longer than 30 bytes.
-pub fn source_text_long(ck: &mut Checker, sp: Span) bool {
-    let text = ck.ds.file_text(sp.file)
+pub fn source_text_long(ds: &mut Diagnostics, sp: Span) bool {
+    let text = ds.file_text(sp.file)
     let src = text.slice(sp.start as usize, sp.end as usize) ?? ""
     if src.len > 30 { return true }
     for c in src {
@@ -2255,8 +2258,8 @@ pub fn literal_range_help(ck: &mut Checker, h: ExprId, target: TypeId) Abort!?Te
 /// The loop's bounds `lo..hi` with one of them suffixed by `t` (`0usize..5`, `0..5usize`), or `0usize..hi` when
 /// neither is a plain literal (`0..N`, `A..B` of comptime constants).
 fn say_typed_range(ck: &mut Checker, v: RangeVar, t: TypeId) Abort!void {
-    let lo_plain = is_plain_literal(ck, v.lo)
-    let hi_plain = not lo_plain and is_plain_literal(ck, v.hi)
+    let lo_plain = is_plain_literal(&mut ck.ds, v.lo)
+    let hi_plain = not lo_plain and is_plain_literal(&mut ck.ds, v.hi)
     if lo_plain or not hi_plain {
         if lo_plain { state.say_source(ck, v.lo)? } else { say(ck, "0")? }
         say_ty(ck, t)?
@@ -2272,8 +2275,8 @@ fn say_typed_range(ck: &mut Checker, v: RangeVar, t: TypeId) Abort!void {
 }
 
 /// The source at `sp` is a decimal literal a type suffix can follow (`5`, `1_000`).
-fn is_plain_literal(ck: &mut Checker, sp: Span) bool {
-    let src = span_source(ck, sp)
+fn is_plain_literal(ds: &mut Diagnostics, sp: Span) bool {
+    let src = span_source(ds, sp)
     if src.len == 0 { return false }
     for c in src {
         if not lexer.is_digit(c) and c != b'_' { return false }
@@ -2285,8 +2288,8 @@ fn is_plain_literal(ck: &mut Checker, sp: Span) bool {
 const MAX_HELP_PATH_LEN: usize = 30
 
 /// The source at `sp` is a short name or field path (`xs`, `self.rows`) that `.len` can follow in a help.
-fn is_plain_path(ck: &mut Checker, sp: Span) bool {
-    let src = span_source(ck, sp)
+fn is_plain_path(ds: &mut Diagnostics, sp: Span) bool {
+    let src = span_source(ds, sp)
     if src.len == 0 or src.len > MAX_HELP_PATH_LEN { return false }
     for c in src {
         if not lexer.is_ident_char(c) and c != b'.' { return false }
@@ -2295,8 +2298,8 @@ fn is_plain_path(ck: &mut Checker, sp: Span) bool {
 }
 
 /// The source text at `sp` (empty when the span is out of its file).
-fn span_source(ck: &mut Checker, sp: Span) []u8 {
-    let text = ck.ds.file_text(sp.file)
+fn span_source(ds: &mut Diagnostics, sp: Span) []u8 {
+    let text = ds.file_text(sp.file)
     text.slice(sp.start as usize, sp.end as usize) ?? ""
 }
 
@@ -2316,13 +2319,13 @@ fn index_help(ck: &mut Checker, h: ExprId, ty: TypeId, container: Span) Abort!Te
         say(ck, "..")?
         state.say_source(ck, v.hi)?
         say(ck, "`; make its bounds `usize`")?
-        if is_plain_literal(ck, v.lo) {
+        if is_plain_literal(&mut ck.ds, v.lo) {
             say(ck, " (`for ")?
             state.say_text(ck, name)?
             say(ck, " in ")?
             state.say_source(ck, v.lo)?
             say(ck, "..")?
-            if is_plain_path(ck, container) {
+            if is_plain_path(&mut ck.ds, container) {
                 state.say_source(ck, container)?
             } else {
                 say(ck, "xs")?
@@ -2348,7 +2351,7 @@ fn index_help(ck: &mut Checker, h: ExprId, ty: TypeId, container: Span) Abort!Te
 
 /// `e as usize` for the source at `sp`, parenthesized when it is more than one token (`(i + 1) as usize`).
 fn say_as_usize(ck: &mut Checker, sp: Span) Abort!void {
-    let src = span_source(ck, sp)
+    let src = span_source(&mut ck.ds, sp)
     var spaced = false
     for c in src {
         if c == 32 { spaced = true }

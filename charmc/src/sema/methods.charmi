@@ -7,6 +7,7 @@
 import ast
 import diagnostics
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
@@ -16,6 +17,7 @@ import features
 import fold
 import hir
 import hir.HExprKind
+import hir.Hir
 import ids
 import ids.NodeId
 import ids.SymId
@@ -71,6 +73,7 @@ import std.mem
 import support.bigint.Int
 import types
 import types.Ty
+import types.Types
 
 fn label(ck: &mut Checker, s: []u8) Abort!Text {
     say(ck, s)?
@@ -83,7 +86,7 @@ fn report(ck: &mut Checker, code: []u8, m: Text, sp: Span, l: Text, help: ?Text)
 
 fn give_up(ck: &mut Checker, bc: &mut BodyChecker, args: Args, sp: Span) Abort!ExprId {
     variants.infer_unused_args(ck, bc, args)?
-    expr.err_expr(ck, sp)
+    expr.err_expr(&mut ck.hir, sp)
 }
 
 fn put_u32(ck: &mut Checker, n: u32) Abort!void {
@@ -99,8 +102,8 @@ fn put_u32(ck: &mut Checker, n: u32) Abort!void {
     say(ck, digits.slice(i, 10) ?? return Ok())
 }
 
-fn is_int_t(ck: &mut Checker, t: TypeId) bool {
-    ck.ts.kind(t) is Ty.Int(_)
+fn is_int_t(ts: &mut Types, t: TypeId) bool {
+    ts.kind(t) is Ty.Int(_)
 }
 
 fn is_builtin_enum(ck: &mut Checker, t: TypeId) bool {
@@ -150,7 +153,7 @@ pub fn check_assoc_call(
         if numeric or round { return check_try_from(ck, bc, e, tp, round) }
     }
     if text_is(ck, c.name, "try_from") and
-        is_plain_enum(ck, tp) and
+        is_plain_enum(&ck.ts, tp) and
         assoc_get(ck, tp, c.name).is_none() and
         ck.ts.variant_index(tp, "try_from").is_none() {
         return check_enum_try_from(ck, bc, e, tp)
@@ -184,7 +187,7 @@ pub fn check_assoc_call(
             None => {},
         }
         var help: ?Text = None
-        if is_int_t(ck, tp) {
+        if is_int_t(&mut ck.ts, tp) {
             say(ck, "integer types have `")?
             say_ty(ck, tp)?
             say(ck, ".try_from(x)`; values have `x.truncate(")?
@@ -277,7 +280,7 @@ pub fn check_method_call(
     if ct_self is Some(sym) {
         // `seen.has(T)` on a comptime-only value (D-3014): the receiver is the comptime argument `self`, checked
         // again as one, without the C008 of a comptime-only value read at run time.
-        annotations.drop_diagnostics_from(ck, before_receiver)
+        annotations.drop_diagnostics_from(&mut ck.ds, before_receiver)
         return template_call.check_comptime_self_call(ck, bc, e, sym, ast.NodeId { i: c.base })
     }
     // `kv.get(k)` through `fn [name in S]` (decision method-family): the call of the family's method that it stands for.
@@ -363,7 +366,7 @@ fn method_macro_in(ck: &mut Checker, e: NodeId, recv: ExprId, name: Text) Abort!
     nb.extend_from_slice(ck.ds.get_text(name))?
     let own = macro_check.method_macro(ck, st, nb.as_slice())
     if own.is_some() or ck.mac.iface_macros.len() == 0 { return Ok(own) }
-    if macro_check.assoc_lookup(ck, st, nb.as_slice()).is_some() { return Ok(None) }  // a type's own method wins
+    if macro_check.assoc_lookup(&ck.ts, st, nb.as_slice()).is_some() { return Ok(None) }  // a type's own method wins
     let k = macro_check.iface_method_macro(ck, st, nb.as_slice())? ?? return Ok(None)
     let borrow = match ck.ts.kind(rty) {
         Ty.Ref(_) | Ty.Dyn(_) => false,
@@ -384,7 +387,7 @@ fn expand_method_macro(
     let n = ast.NodeId { i: e }
     match macro_check.expand_method_call(ck, n, msym, bc.v.owner, bc.scopes.current)? {
         Some(node) => expr.check_expr(ck, bc, node, expected),
-        None => expr.err_expr(ck, ck.ast.span(n) ?? mcall(ck, e).span),
+        None => expr.err_expr(&mut ck.hir, ck.ast.span(n) ?? mcall(ck, e).span),
     }
 }
 
@@ -430,7 +433,7 @@ fn comptime_self_receiver(
     let recv = coerce.check_expr(ck, bc, base, None)
     expr.leave_ct_region(bc, saved)
     let rty = coerce.hty(ck, recv?)
-    annotations.drop_diagnostics_from(ck, first)
+    annotations.drop_diagnostics_from(&mut ck.ds, first)
     Ok(comptime_self_method(ck, rty, name))
 }
 
@@ -535,7 +538,7 @@ fn method_call_on(
             st,
         )
     }
-    let intish = is_int_t(ck, st) or st == types.COMPTIME_INT
+    let intish = is_int_t(&mut ck.ts, st) or st == types.COMPTIME_INT
     if intish and (is_checked_method(ck, c.name) or text_is(ck, c.name, "truncate")) {
         return check_int_method(ck, bc, e, cur)
     }
@@ -546,7 +549,7 @@ fn method_call_on(
         text_is(ck, c.name, "is_ok") or
         text_is(ck, c.name, "is_err")
     var nbuf: [32]u8 = [0u8] ** 32
-    let nlen = copy_name(ck, c.name, &mut nbuf)
+    let nlen = copy_name(&mut ck.ds, c.name, &mut nbuf)
     let nm_b = nbuf.slice(0, nlen)?
     say_text(ck, c.name)?
     let nm = take(ck)?
@@ -558,7 +561,7 @@ fn method_call_on(
             (text_is(ck, c.name, "map_err") and types.is_result(&ck.ts, st))) {
         return variants.check_map(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)
     }
-    if builtin and variants.convert_method(ck, nm_b, st) is Some(conv) {
+    if builtin and variants.convert_method(&mut ck.ts, nm_b, st) is Some(conv) {
         return variants.check_convert(ck, bc, c.span, c.args, nm_b, conv, cur, st, expected)
     }
     let is_closure = ck.ts.closure_of(st).is_some()
@@ -608,7 +611,7 @@ fn method_call_on(
         }
         return variants.check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
     }
-    if ck.ts.kind(st) is Ty.Tuple(el) and text_digits(ck, c.name) is Some(k64) {
+    if ck.ts.kind(st) is Ty.Tuple(el) and text_digits(&mut ck.ds, c.name) is Some(k64) {
         let leading_zero = c.name.len > 1 and match ck.ds.pool.get(c.name).get(0) {
             Some(ch) => *ch == 48,
             None => false,
@@ -618,7 +621,7 @@ fn method_call_on(
             let et = ck.ts.elem(el, k)
             if calls.is_callable_type(ck, et)? {
                 // `t.0(x)`: a tuple element holding a function (D-090).
-                let fh = mk_field_k(ck, et, c.callee_span, cur, k, c.name)?
+                let fh = mk_field_k(&mut ck.hir, et, c.callee_span, cur, k, c.name)?
                 return calls.call_value(ck, bc, e, fh)
             }
         }
@@ -628,7 +631,7 @@ fn method_call_on(
             Some(h) => return Ok(h),  // `x.show()` on an `i32` (D-197)
             None => {},
         }
-        let prim = is_int_t(ck, st) or
+        let prim = is_int_t(&mut ck.ts, st) or
             st == types.COMPTIME_INT or
             st == types.BOOL or
             types.is_float(&ck.ts, st) or
@@ -645,7 +648,7 @@ fn method_call_on(
                 // `"a".cmp("b")`: a literal is a `Str` where only `Str` has the method (patterns unit 2 review);
                 // nothing is reported or checked yet, and `check_method_call` checks the call again.
                 bc.v.retry_literal_as_str = true
-                return expr.err_expr(ck, c.span)
+                return expr.err_expr(&mut ck.hir, c.span)
             }
             var help: ?Text = None
             if text_is(ck, c.name, "len") and (is_arr or is_slice) and c.args.len == 0 {
@@ -661,7 +664,7 @@ fn method_call_on(
             }
             if help.is_none() and elem == types.U8 {
                 var hb: [32]u8 = [0u8] ** 32
-                let hl = copy_name(ck, c.name, &mut hb)
+                let hl = copy_name(&mut ck.ds, c.name, &mut hb)
                 let hn = hb.slice(0, hl)?
                 help = strs.bytes_method_help(ck, hn)?
             }
@@ -709,7 +712,7 @@ fn method_call_on(
                         visibility.report_private_field(ck, st, k, c.name_span)?
                         return give_up(ck, bc, c.args, c.span)
                     }
-                    let fh = mk_field_k(ck, fty, c.callee_span, cur, k, c.name)?
+                    let fh = mk_field_k(&mut ck.hir, fty, c.callee_span, cur, k, c.name)?
                     return calls.call_value(ck, bc, e, fh)
                 }
             }
@@ -835,7 +838,7 @@ pub fn check_ptr_method(
     }
     if nullable and (text_is(ck, c.name, "is_some") or text_is(ck, c.name, "is_none")) {
         var nbuf: [32]u8 = [0u8] ** 32
-        let nlen = copy_name(ck, c.name, &mut nbuf)
+        let nlen = copy_name(&mut ck.ds, c.name, &mut nbuf)
         let nm_b = nbuf.slice(0, nlen)?
         return variants.check_variant_query(ck, bc, c.span, c.args, nm_b, c.name_span, recv, pt)
     }
@@ -890,7 +893,7 @@ pub fn check_ptr_method(
     let a0 = variants.arg(ck, c.args, 0)
     let n = coerce.expr_to(ck, bc, a0, types.USIZE)?
     let nty = coerce.hty(ck, n)
-    if core.is_err(nty) { return expr.err_expr(ck, c.span) }
+    if core.is_err(nty) { return expr.err_expr(&mut ck.hir, c.span) }
     mk_binary(ck, pt, c.span, if is_add { "ptr_add" } else { "ptr_sub" }, recv, n, c.name_span)
 }
 
@@ -946,7 +949,7 @@ pub fn check_ptr_read_write(
         variants.report_arity(ck, m, l, c.args, want, c.span)?
         return give_up(ck, bc, c.args, c.span)
     }
-    if is_read { return mk_deref_owned(ck, pointee, c.span, recv) }
+    if is_read { return mk_deref_owned(&mut ck.hir, pointee, c.span, recv) }
     if not pmut {
         say(ck, "cannot write through `")?
         say_ty(ck, pt)?
@@ -960,9 +963,9 @@ pub fn check_ptr_read_write(
     let a0 = variants.arg(ck, c.args, 0)
     let value = coerce.expr_to(ck, bc, a0, pointee)?
     let vty = coerce.hty(ck, value)
-    if core.is_err(vty) { return expr.err_expr(ck, c.span) }
-    let place = coerce.mk_deref(ck, pointee, c.callee_span, recv)?
-    mk_raw_write(ck, c.span, place, value)
+    if core.is_err(vty) { return expr.err_expr(&mut ck.hir, c.span) }
+    let place = coerce.mk_deref(&mut ck.hir, pointee, c.callee_span, recv)?
+    mk_raw_write(&mut ck.hir, c.span, place, value)
 }
 
 /// T017 headline: why `asym` cannot be called with method syntax (spec
@@ -1025,7 +1028,7 @@ pub fn adjust_receiver(
             report_linear_temp_borrow(ck, cur)?
         }
         let t = ck.ts.ref_to(st, false)?
-        return coerce.mk_addr_of(ck, t, sp, cur, false)
+        return coerce.mk_addr_of(&mut ck.hir, t, sp, cur, false)
     }
     if kind == "mut" {
         if r_is_ref and r_mut and r_to == st {
@@ -1042,12 +1045,12 @@ pub fn adjust_receiver(
             report_linear_temp_borrow(ck, cur)?
         }
         let t = ck.ts.ref_to(st, true)?
-        return coerce.mk_addr_of(ck, t, sp, cur, true)
+        return coerce.mk_addr_of(&mut ck.hir, t, sp, cur, true)
     }
     // by value: `self: Self`
     if hir.is_place(&ck.hir, &ck.ts, cur) and not types.is_copyable(&mut ck.ts, st)? {
-        if coerce.path_base(ck, cur).is_some() {
-            let is_elem = coerce.is_index(ck, cur)
+        if coerce.path_base(&mut ck.hir, cur).is_some() {
+            let is_elem = coerce.is_index(&mut ck.hir, cur)
             let what: []u8 = if is_elem { "element" } else { "field" }
             if ck.ts.closure_of(st).is_some() {
                 // A closure type has no name to spell the call with (D-094).
@@ -1167,7 +1170,7 @@ pub fn report_linear_temp_borrow(ck: &mut Checker, h: ExprId) Abort!void {
 }
 
 fn local_reason(ck: &mut Checker, bc: &mut BodyChecker, l: hir.LocalId) Abort!?Text {
-    let li = local_info(ck, l)
+    let li = local_info(&mut ck.hir, l)
     if bc.closure.capture_locals.contains(&l) {
         say(ck, "`")?
         say_text(ck, li.name)?
@@ -1207,9 +1210,9 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
         say(ck, "` is captured by value, and captures are read-only")?
         return Ok(Some(take(ck)?))
     }
-    if coerce.path_base(ck, h) is Some(base) {
+    if coerce.path_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
-        let is_field = coerce.field_name(ck, h).is_some()
+        let is_field = coerce.field_name(&mut ck.hir, h).is_some()
         if ck.ts.kind(bt) is Ty.Slice(s) {
             if is_field {
                 return Ok(
@@ -1242,7 +1245,7 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
         if hir.is_place(&ck.hir, &ck.ts, base) { return place_mutability(ck, bc, base) }
         return Ok(None)
     }
-    if coerce.deref_base(ck, h) is Some(base) {
+    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
         if is_static(ck, base) {
             // Also `v.DIMS` read through a view's table (D-205).
@@ -1364,12 +1367,12 @@ pub fn readonly_foreign_field(ck: &mut Checker, h: ExprId, bt: TypeId) Abort!boo
 pub fn shared_deref_of(ck: &mut Checker, h: ExprId) Abort!?ExprId {
     var cur = h
     while true {
-        if coerce.path_base(ck, cur) is Some(base) {
+        if coerce.path_base(&mut ck.hir, cur) is Some(base) {
             if not hir.is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
             cur = base
             continue
         }
-        match coerce.deref_base(ck, cur) {
+        match coerce.deref_base(&mut ck.hir, cur) {
             Some(base) => {
                 let bt = coerce.hty(ck, base)
                 match ck.ts.kind(bt) {
@@ -1395,7 +1398,7 @@ pub fn shared_deref_of(ck: &mut Checker, h: ExprId) Abort!?ExprId {
 }
 
 fn deref_base_is_raw(ck: &mut Checker, d: ExprId) bool {
-    match coerce.deref_base(ck, d) {
+    match coerce.deref_base(&mut ck.hir, d) {
         Some(base) => {
             let bt = coerce.hty(ck, base)
             match ck.ts.kind(bt) {
@@ -1434,8 +1437,8 @@ pub fn unique_reason(ck: &mut Checker, h: ExprId) Abort!?Text {
 /// The slice `h` is an element of, when it is a shared `[]T`: whatever
 /// declares it, its elements are read-only (D-220).
 fn shared_slice_base(ck: &mut Checker, h: ExprId) ?ExprId {
-    if coerce.field_name(ck, h).is_some() { return None }
-    let base = coerce.path_base(ck, h) ?? return None
+    if coerce.field_name(&mut ck.hir, h).is_some() { return None }
+    let base = coerce.path_base(&mut ck.hir, h) ?? return None
     let bt = coerce.hty(ck, base)
     match ck.ts.kind(bt) {
         Ty.Slice(s) => if s.mut_ { None } else { Some(base) },
@@ -1448,7 +1451,7 @@ fn shared_slice_base(ck: &mut Checker, h: ExprId) ?ExprId {
 fn shared_slice_help(ck: &mut Checker, base: ExprId) Abort!Text {
     let bt = coerce.hty(ck, base)
     let is_param = match local_ref(ck, base) {
-        Some(l) => local_info(ck, l).is_param,
+        Some(l) => local_info(&mut ck.hir, l).is_param,
         None => false,
     }
     say(ck, "`")?
@@ -1494,14 +1497,14 @@ pub fn shared_slice_decl_label(ck: &mut Checker, h: ExprId) Abort!?Label {
 /// the reason it gave.
 @recursive(max_depth = 1024)
 pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!Text {
-    if coerce.deref_base(ck, h) is Some(base) {
+    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
         let mut_ref = match ck.ts.kind(bt) {
             Ty.Ref(r) => r.mut_,
             _ => false,
         }
         if mut_ref and shared_deref_of(ck, base)? is Some(d) {
-            let dbase = coerce.deref_base(ck, d) ?? d
+            let dbase = coerce.deref_base(&mut ck.hir, d) ?? d
             say(ck, "`")?
             paths.path_str(ck, base)?
             say(ck, "` can only be read through `")?
@@ -1517,7 +1520,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
     var cap_name = closures.capture_field_name(ck, h)
     let lref = local_ref(ck, h)
     if lref is Some(l) and bc.closure.capture_locals.contains(&l) {
-        cap_name = Some(local_info(ck, l).name)
+        cap_name = Some(local_info(&mut ck.hir, l).name)
     }
     if cap_name is Some(n) {
         say(ck, "give the closure its own copy to change, `fn |var ")?
@@ -1531,7 +1534,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         return take(ck)
     }
     if lref is Some(l) {
-        let li = local_info(ck, l)
+        let li = local_info(&mut ck.hir, l)
         if li.is_param {
             say(ck, "parameters cannot be `var`: bind a mutable copy (`var ")?
             say_text(ck, li.name)?
@@ -1553,9 +1556,9 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         say(ck, "` with `var` (decisions D-014)")?
         return take(ck)
     }
-    if coerce.path_base(ck, h) is Some(base) {
+    if coerce.path_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
-        let is_field = coerce.field_name(ck, h).is_some()
+        let is_field = coerce.field_name(&mut ck.hir, h).is_some()
         let slice_base = match ck.ts.kind(bt) {
             Ty.Slice(_) => true,
             _ => false,
@@ -1580,7 +1583,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         }
         if hir.is_place(&ck.hir, &ck.ts, base) { return mutability_help(ck, bc, base) }
     }
-    if coerce.deref_base(ck, h) is Some(base) {
+    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
         if is_static(ck, base) {
             let hty = coerce.hty(ck, h)
@@ -1637,7 +1640,7 @@ fn read_only_bind_help(ck: &mut Checker, bc: &BodyChecker, base: ExprId) Abort!?
     let rb = found ?? return Ok(None)
     let pm = visibility.pub_mut_help(ck, rb.owner, rb.field)?
     say(ck, "`")?
-    say_text(ck, local_info(ck, l).name)?
+    say_text(ck, local_info(&mut ck.hir, l).name)?
     say(ck, "` is bound `&`: it is part of a field of `")?
     say_ty(ck, rb.owner)?
     say(ck, "` that only its module can change (decisions D-2740); ")?
@@ -1650,13 +1653,13 @@ fn read_only_bind_help(ck: &mut Checker, bc: &BodyChecker, base: ExprId) Abort!?
 
 /// `U.try_from(x)` / `F.round_from(x)` (spec 5.2; D-072, D-269).
 /// A user enum without payloads (not `Option` / `Result`, not an error set).
-fn is_plain_enum(ck: &Checker, tp: TypeId) bool {
-    if ck.ts.enum_of(tp).is_none() or ck.ts.error_set_of(tp).is_some() { return false }
-    if types.is_option(&ck.ts, tp) or types.is_result(&ck.ts, tp) { return false }
-    let n = types.variant_count(&ck.ts, tp)
+fn is_plain_enum(ts: &Types, tp: TypeId) bool {
+    if ts.enum_of(tp).is_none() or ts.error_set_of(tp).is_some() { return false }
+    if types.is_option(ts, tp) or types.is_result(ts, tp) { return false }
+    let n = types.variant_count(ts, tp)
     var i: u32 = 0
     while i < n {
-        if types.variant_payload(&ck.ts, tp, i).is_some() { return false }
+        if types.variant_payload(ts, tp, i).is_some() { return false }
         i = i +% 1
     }
     n > 0
@@ -1676,22 +1679,22 @@ fn check_enum_try_from(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, tp: Ty
         let l = label(ck, "expected 1 argument")?
         variants.report_arity(ck, m, l, c.args, 1, c.span)?
         variants.infer_args(ck, bc, Some(c.args))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let a0 = variants.arg(ck, c.args, 0)
     let tag_ty = types.tag_type_of(&ck.ts, tp)
     var h = coerce.operand_value(ck, bc, a0, Some(tag_ty))?
     var ht = coerce.hty(ck, h)
-    if core.is_err(ht) { return expr.err_expr(ck, c.span) }
+    if core.is_err(ht) { return expr.err_expr(&mut ck.hir, c.span) }
     if distinct.refuse_secret(ck, ht, distinct.SecretUse.Cast, c.span)? {
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     if ht == types.NEVER { return Ok(h) }
     if ht == types.COMPTIME_INT {
         h = coerce.materialize(ck, bc, h, None)?
         ht = coerce.hty(ck, h)
     }
-    if not is_int_t(ck, ht) {
+    if not is_int_t(&mut ck.ts, ht) {
         let hsp = coerce.hspan(ck, h)
         say(ck, "`")?
         say_ty(ck, tp)?
@@ -1705,7 +1708,7 @@ fn check_enum_try_from(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, tp: Ty
             "the integer is the value `e as u8` gives for a variant (decisions D-1671)",
         )?
         report(ck, "T001", m, hsp, l, Some(hp))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     builtins.mk_enum_try_from(ck, tp, c.span, h, ht)
 }
@@ -1731,7 +1734,7 @@ pub fn check_try_from(
         let l = label(ck, "expected 1 argument")?
         variants.report_arity(ck, m, l, c.args, 1, c.span)?
         variants.infer_args(ck, bc, Some(c.args))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let is_float_t = types.is_float(&ck.ts, tp)
     if round and not is_float_t {
@@ -1748,9 +1751,9 @@ pub fn check_try_from(
         let hp = take(ck)?
         report(ck, "T001", m, c.span, l, Some(hp))?
         variants.infer_args(ck, bc, Some(c.args))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
-    if not is_int_t(ck, tp) and not is_float_t {
+    if not is_int_t(&mut ck.ts, tp) and not is_float_t {
         say(ck, "`")?
         say_ty(ck, tp)?
         say(ck, ".try_from` converts into an integer or float type")?
@@ -1759,14 +1762,14 @@ pub fn check_try_from(
         let hp = label(ck, "`try_from` exists for the integer and float types (decisions D-269)")?
         report(ck, "T001", m, c.span, l, Some(hp))?
         variants.infer_args(ck, bc, Some(c.args))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let a0 = variants.arg(ck, c.args, 0)
     var h = coerce.operand_value(ck, bc, a0, None)?
     var ht = coerce.hty(ck, h)
-    if core.is_err(ht) { return expr.err_expr(ck, c.span) }
+    if core.is_err(ht) { return expr.err_expr(&mut ck.hir, c.span) }
     if distinct.refuse_secret(ck, ht, distinct.SecretUse.Cast, c.span)? {
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     if ht == types.NEVER { return Ok(h) }
     if is_float_t or types.is_float(&ck.ts, ht) or ht == types.COMPTIME_FLOAT {
@@ -1775,7 +1778,7 @@ pub fn check_try_from(
             let iv = iv_int(ck, v)?
             if round {
                 let f = fold.int_to_float(ck.ints(), iv, tbits)?
-                return coerce.mk_float_lit(ck, tp, c.span, f)
+                return coerce.mk_float_lit(&mut ck.hir, tp, c.span, f)
             }
             // A constant: exactly representable or not, known now.
             let opt0 = layout_checks.option_of(ck, tp)?
@@ -1783,7 +1786,7 @@ pub fn check_try_from(
             let dst = fold.NumTy { float: true, bits: tbits, signed: true }
             match fold.num_try_from(ck.ints(), fold.Num.I(iv), src, dst)? {
                 Some(fold.Num.F(r0)) => {
-                    let fl = coerce.mk_float_lit(ck, tp, c.span, r0)?
+                    let fl = coerce.mk_float_lit(&mut ck.hir, tp, c.span, r0)?
                     return coerce.mk_make_enum(ck, opt0, c.span, types.SOME_VARIANT, Some(fl))
                 },
                 _ => return coerce.mk_make_enum(ck, opt0, c.span, types.NONE_VARIANT, None),
@@ -1792,12 +1795,12 @@ pub fn check_try_from(
         if ht == types.COMPTIME_FLOAT {
             h = coerce.materialize(ck, bc, h, Some(types.F64))?
             ht = coerce.hty(ck, h)
-            if core.is_err(ht) { return expr.err_expr(ck, c.span) }
+            if core.is_err(ht) { return expr.err_expr(&mut ck.hir, c.span) }
         } else if ht == types.COMPTIME_INT {
             h = coerce.materialize(ck, bc, h, None)?
             ht = coerce.hty(ck, h)
         }
-        if not (is_int_t(ck, ht) or types.is_float(&ck.ts, ht)) {
+        if not (is_int_t(&mut ck.ts, ht) or types.is_float(&ck.ts, ht)) {
             let hsp = coerce.hspan(ck, h)
             say(ck, "`")?
             say_ty(ck, tp)?
@@ -1809,22 +1812,23 @@ pub fn check_try_from(
             let m = take(ck)?
             let l = label(ck, "expected an integer or a float")?
             report(ck, "T001", m, hsp, l, None)?
-            return expr.err_expr(ck, c.span)
+            return expr.err_expr(&mut ck.hir, c.span)
         }
         if round { return mk_num_convert(ck, tp, c.span, "round_from", h) }
         let opt = layout_checks.option_of(ck, tp)?
         return mk_num_convert(ck, opt, c.span, "try_from", h)
     }
     let opt = layout_checks.option_of(ck, tp)?
-    if coerce.int_lit(ck, h) is Some((v, _)) and (ht == types.COMPTIME_INT or is_int_t(ck, ht)) {
+    if coerce.int_lit(ck, h) is Some((v, _)) and
+        (ht == types.COMPTIME_INT or is_int_t(&mut ck.ts, ht)) {
         let b = types.Bound { neg: v.neg, mag: v.mag }
-        if types.int_contains(&ck.ts, tp, b) and not distinct.is_niche_value(ck, tp, b) {
-            let lit = coerce.mk_int_lit(ck, tp, c.span, v, false)?
+        if types.int_contains(&ck.ts, tp, b) and not distinct.is_niche_value(&ck.ts, tp, b) {
+            let lit = coerce.mk_int_lit(&mut ck.hir, tp, c.span, v, false)?
             return coerce.mk_make_enum(ck, opt, c.span, types.SOME_VARIANT, Some(lit))
         }
         return coerce.mk_make_enum(ck, opt, c.span, types.NONE_VARIANT, None)
     }
-    if not is_int_t(ck, ht) {
+    if not is_int_t(&mut ck.ts, ht) {
         let hsp = coerce.hspan(ck, h)
         say(ck, "`")?
         say_ty(ck, tp)?
@@ -1834,7 +1838,7 @@ pub fn check_try_from(
         let m = take(ck)?
         let l = label(ck, "expected an integer")?
         report(ck, "T001", m, hsp, l, None)?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     mk_int_convert(ck, opt, c.span, "try_from", h)
 }
@@ -1856,16 +1860,16 @@ pub fn check_bit_cast_method(
         let m = take(ck)?
         let l = label(ck, "expected 1 argument")?
         variants.report_arity(ck, m, l, c.args, 1, c.span)?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let a0 = variants.arg(ck, c.args, 0)
     let target = sema.calls.eval_type(ck, bc, a0)?
-    if core.is_err(target) { return expr.err_expr(ck, c.span) }
+    if core.is_err(target) { return expr.err_expr(&mut ck.hir, c.span) }
     var h = coerce.use_value(ck, bc, cur)?
     var ht = coerce.hty(ck, h)
-    if core.is_err(ht) { return expr.err_expr(ck, c.span) }
+    if core.is_err(ht) { return expr.err_expr(&mut ck.hir, c.span) }
     if ht == types.NEVER { return coerce.mk_coerce(ck, target, c.span, h, "never", false) }
-    let numeric = is_int_t(ck, target) or types.is_float(&ck.ts, target)
+    let numeric = is_int_t(&mut ck.ts, target) or types.is_float(&ck.ts, target)
     if numeric and (ht == types.COMPTIME_INT or ht == types.COMPTIME_FLOAT) {
         let size = types.size_of(&mut ck.ts, target)?
         var ct: ?TypeId = None
@@ -1886,12 +1890,12 @@ pub fn check_bit_cast_method(
                 let m = take(ck)?
                 let l = label(ck, "sizes differ")?
                 report(ck, "T012", m, hsp, l, None)?
-                return expr.err_expr(ck, c.span)
+                return expr.err_expr(&mut ck.hir, c.span)
             },
         }
         h = coerce.coerce(ck, bc, h, Some(cty))?
         ht = coerce.hty(ck, h)
-        if core.is_err(ht) { return expr.err_expr(ck, c.span) }
+        if core.is_err(ht) { return expr.err_expr(&mut ck.hir, c.span) }
     }
     var rt = recv_ty
     while true {
@@ -1916,12 +1920,12 @@ pub fn check_bit_cast_method(
             "a `Range` holds only some bit patterns of its integer type: convert it first (`x as T` widens it), or use `unsafe { @bit_cast(U, x) }` (decisions D-268)",
         )?
         report(ck, "T012", m, c.span, l, Some(hp))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     h = coerce.materialize(ck, bc, h, None)?
     let src = coerce.hty(ck, h)
-    if core.is_err(src) { return expr.err_expr(ck, c.span) }
-    let src_num = is_int_t(ck, src) or types.is_float(&ck.ts, src)
+    if core.is_err(src) { return expr.err_expr(&mut ck.hir, c.span) }
+    let src_num = is_int_t(&mut ck.ts, src) or types.is_float(&ck.ts, src)
     if not numeric or not src_num {
         let bad = if src_num { target } else { src }
         say(ck, "`bit_cast` cannot convert `")?
@@ -1939,7 +1943,7 @@ pub fn check_bit_cast_method(
             "`x.bit_cast(U)` converts between integer and float types of equal size; other plain data needs `unsafe { @bit_cast(U, x) }` (decisions D-268)",
         )?
         report(ck, "T012", m, c.span, l, Some(hp))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let a = types.size_of(&mut ck.ts, src)?
     let bsz = types.size_of(&mut ck.ts, target)?
@@ -1960,7 +1964,7 @@ pub fn check_bit_cast_method(
             "both types must have the same size; for other layouts use `unsafe { @bit_cast(U, x) }` (decisions D-268)",
         )?
         report(ck, "T012", m, c.span, l, Some(hp))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     if src == target { return Ok(h) }
     ck.hir.add_expr(target, c.span, HExprKind.BitCast(hir.HBitCast { expr: h }))
@@ -1985,13 +1989,13 @@ pub fn check_int_method(
         let l = label(ck, "expected 1 argument")?
         variants.report_arity(ck, m, l, c.args, 1, c.span)?
         if not is_trunc { variants.infer_args(ck, bc, Some(c.args))? }
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let a0 = variants.arg(ck, c.args, 0)
     if is_trunc {
         let target = sema.calls.eval_type(ck, bc, a0)?
-        if core.is_err(target) { return expr.err_expr(ck, c.span) }
-        if not is_int_t(ck, target) {
+        if core.is_err(target) { return expr.err_expr(&mut ck.hir, c.span) }
+        if not is_int_t(&mut ck.ts, target) {
             let asp = variants.node_span(ck, a0)
             say(ck, "`truncate` takes an integer type, found `")?
             say_ty(ck, target)?
@@ -2000,7 +2004,7 @@ pub fn check_int_method(
             let l = label(ck, "expected an integer type")?
             let hp = label(ck, "write `x.truncate(u8)`")?
             report(ck, "T001", m, asp, l, Some(hp))?
-            return expr.err_expr(ck, c.span)
+            return expr.err_expr(&mut ck.hir, c.span)
         }
         let recv = coerce.use_value(ck, bc, cur)?
         if coerce.int_lit(ck, recv) is Some((v, _)) {
@@ -2008,7 +2012,7 @@ pub fn check_int_method(
             let iv = iv_int(ck, v)?
             let w = fold.wrap_int(ck.ints(), iv, bits, signed)?
             let wv = (int_iv(ck, w)?)?
-            return coerce.mk_int_lit(ck, target, c.span, wv, false)
+            return coerce.mk_int_lit(&mut ck.hir, target, c.span, wv, false)
         }
         if coerce.hty(ck, recv) == target { return Ok(recv) }
         return mk_int_convert(ck, target, c.span, "truncate", recv)
@@ -2029,8 +2033,8 @@ pub fn check_int_method(
     if coerce.hty(ck, lhs) == types.COMPTIME_INT {
         rhs = coerce.operand_value(ck, bc, a0, None)?
         let rt = coerce.hty(ck, rhs)
-        if core.is_err(rt) { return expr.err_expr(ck, c.span) }
-        if is_int_t(ck, rt) {
+        if core.is_err(rt) { return expr.err_expr(&mut ck.hir, c.span) }
+        if is_int_t(&mut ck.ts, rt) {
             lhs = coerce.coerce(ck, bc, lhs, Some(rt))?
         } else {
             lhs = coerce.materialize(ck, bc, lhs, None)?
@@ -2044,8 +2048,8 @@ pub fn check_int_method(
     }
     let lt = coerce.hty(ck, lhs)
     let rt = coerce.hty(ck, rhs)
-    if core.is_err(lt) or core.is_err(rt) { return expr.err_expr(ck, c.span) }
-    if not is_int_t(ck, lt) {
+    if core.is_err(lt) or core.is_err(rt) { return expr.err_expr(&mut ck.hir, c.span) }
+    if not is_int_t(&mut ck.ts, lt) {
         say(ck, "`")?
         say_text(ck, c.name)?
         say(ck, "` needs integer operands, found `")?
@@ -2054,7 +2058,7 @@ pub fn check_int_method(
         let m = take(ck)?
         let l = label(ck, "not an integer")?
         report(ck, "T007", m, c.name_span, l, None)?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let opt = layout_checks.option_of(ck, lt)?
     if (coerce.int_lit(ck, lhs), coerce.int_lit(ck, rhs)) is (Some((av, _)), Some((bv, _))) {
@@ -2090,7 +2094,7 @@ pub fn check_int_method(
                 ck.ct.values.ints.eq(b, minus_one)
             if in_range and not rem_ovf {
                 let xv = (int_iv(ck, x)?)?
-                let lit = coerce.mk_int_lit(ck, lt, c.span, xv, false)?
+                let lit = coerce.mk_int_lit(&mut ck.hir, lt, c.span, xv, false)?
                 return coerce.mk_make_enum(ck, opt, c.span, types.SOME_VARIANT, Some(lit))
             }
         }
@@ -2128,7 +2132,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
         let l = take(ck)?
         variants.report_arity(ck, m, l, c.args, want, c.span)?
         variants.infer_args(ck, bc, Some(c.args))?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let lhs = coerce.use_value(ck, bc, cur)?
     if text_is(ck, c.name, "shl_wrapping") or text_is(ck, c.name, "shr_wrapping") {
@@ -2141,11 +2145,11 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
     while k < c.args.len {
         let a = variants.arg(ck, c.args, k)
         let lt = coerce.hty(ck, lhs)
-        let hint: ?TypeId = if is_int_t(ck, lt) { Some(lt) } else { None }
+        let hint: ?TypeId = if is_int_t(&mut ck.ts, lt) { Some(lt) } else { None }
         let h = coerce.operand_value(ck, bc, a, hint)?
         let ht = coerce.hty(ck, h)
         if core.is_err(ht) {
-            return expr.err_expr(ck, c.span)
+            return expr.err_expr(&mut ck.hir, c.span)
         }
         args.push(h)?
         k = k + 1
@@ -2153,7 +2157,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
     var ty = types.I32
     for h in args.as_slice() {
         let ht = coerce.hty(ck, h)
-        if is_int_t(ck, ht) {
+        if is_int_t(&mut ck.ts, ht) {
             ty = ht
             break
         }
@@ -2187,11 +2191,11 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
                 "there are no implicit integer conversions; widen with `as` (decisions D-020)",
             )?
             report(ck, "T007", m, hsp, l, Some(hp))?
-            return expr.err_expr(ck, c.span)
+            return expr.err_expr(&mut ck.hir, c.span)
         }
         let h_t = coerce.hty(ck, h)
         if core.is_err(h_t) {
-            return expr.err_expr(ck, c.span)
+            return expr.err_expr(&mut ck.hir, c.span)
         }
         out.push(h)?
     }
@@ -2208,13 +2212,13 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
     let nm = take(ck)?
     if consts.len() == out.len() {
         let (bits, signed) = types.int_info(&ck.ts, ty) ?? (32, true)
-        let mut_name = copy_name_t(ck, nm)
+        let mut_name = copy_name_t(&mut ck.ds, nm)
         let nb = mut_name.0
         let nlen = mut_name.1
         let ns = nb.slice(0, nlen)?
         let r = fold.fold_int_op(ck.ints(), ns, consts.as_slice(), bits, signed)?
         let rv = (int_iv(ck, r)?)?
-        return coerce.mk_int_lit(ck, ty, c.span, rv, false)
+        return coerce.mk_int_lit(&mut ck.hir, ty, c.span, rv, false)
     }
     consts.deinit()
     let run = ck.hir.expr_run(out.as_slice())?
@@ -2248,7 +2252,7 @@ pub fn int_op_never(ck: &mut Checker, bc: &mut BodyChecker, args: []ExprId, sp: 
         }
     }
     stmts.deinit()
-    expr.err_expr(ck, sp)
+    expr.err_expr(&mut ck.hir, sp)
 }
 
 /// `a.shl_wrapping(n)` / `a.shr_wrapping(n)` (spec 5.2; D-116).
@@ -2265,7 +2269,7 @@ pub fn check_wrapping_shift(
     let l_t = coerce.hty(ck, lhs)
     let a_t = coerce.hty(ck, amount)
     if core.is_err(l_t) or core.is_err(a_t) {
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     if coerce.hty(ck, lhs) == types.COMPTIME_INT {
         // The amount's type says nothing about the shifted value's (D-115):
@@ -2274,7 +2278,7 @@ pub fn check_wrapping_shift(
     }
     let lt = coerce.hty(ck, lhs)
     if lt == types.NEVER { return Ok(lhs) }
-    if not is_int_t(ck, lt) {
+    if not is_int_t(&mut ck.ts, lt) {
         say(ck, "`")?
         say_text(ck, c.name)?
         say(ck, "` needs an integer, found `")?
@@ -2283,15 +2287,15 @@ pub fn check_wrapping_shift(
         let m = take(ck)?
         let l = label(ck, "not an integer")?
         report(ck, "T007", m, c.name_span, l, None)?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let at = coerce.hty(ck, amount)
     if at == types.NEVER {
         let lsp = coerce.hspan(ck, lhs)
         let _ = lsp
-        return coerce.mk_block_then(ck, types.NEVER, c.span, lhs, amount)
+        return coerce.mk_block_then(&mut ck.hir, types.NEVER, c.span, lhs, amount)
     }
-    if not (is_int_t(ck, at) or at == types.COMPTIME_INT) {
+    if not (is_int_t(&mut ck.ts, at) or at == types.COMPTIME_INT) {
         let asp = coerce.hspan(ck, amount)
         say(ck, "shift amount must be an integer, found `")?
         say_ty(ck, at)?
@@ -2299,7 +2303,7 @@ pub fn check_wrapping_shift(
         let m = take(ck)?
         let l = label(ck, "not an integer")?
         report(ck, "T007", m, asp, l, None)?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let (bits, signed) = types.int_info(&ck.ts, lt) ?? (32, true)
     let is_shl = text_is(ck, c.name, "shl_wrapping")
@@ -2316,10 +2320,10 @@ pub fn check_wrapping_shift(
                 ck.ints().shr(li, k)?
             }
             let rv = (int_iv(ck, r)?)?
-            return coerce.mk_int_lit(ck, lt, c.span, rv, false)
+            return coerce.mk_int_lit(&mut ck.hir, lt, c.span, rv, false)
         }
         let asp = coerce.hspan(ck, amount)
-        amount = coerce.mk_int_lit(ck, lt, asp, hir.IntVal { neg: false, mag: kk }, false)?
+        amount = coerce.mk_int_lit(&mut ck.hir, lt, asp, hir.IntVal { neg: false, mag: kk }, false)?
     }
     let two: [_]ExprId = [lhs, amount]
     let run = ck.hir.expr_run(two[0..2])?
@@ -2338,8 +2342,8 @@ pub fn check_vector_method(
 }
 
 /// Copies the pool text `t` (at most 32 bytes) into `out`; its length.
-fn copy_name(ck: &mut Checker, t: Text, out: &mut [32]u8) usize {
-    let src = ck.ds.pool.get(t)
+fn copy_name(ds: &mut Diagnostics, t: Text, out: &mut [32]u8) usize {
+    let src = ds.pool.get(t)
     var i: usize = 0
     while i < 32 {
         let c = src.get(i) ?? break
@@ -2436,9 +2440,9 @@ pub fn mk_int_convert(ck: &mut Checker, ty: TypeId, sp: Span, kind: []u8, h: Exp
 }
 
 /// A pool text copied out (at most 32 bytes): the bytes and length.
-fn copy_name_t(ck: &mut Checker, t: Text) ([32]u8, usize) {
+fn copy_name_t(ds: &mut Diagnostics, t: Text) ([32]u8, usize) {
     var out: [32]u8 = [0u8] ** 32
-    let n = copy_name(ck, t, &mut out)
+    let n = copy_name(ds, t, &mut out)
     (out, n)
 }
 
@@ -2471,8 +2475,8 @@ pub const LocalInfo = struct {
     pub ty: TypeId,
 }
 
-pub fn local_info(ck: &mut Checker, l: LocalId) LocalInfo {
-    match ck.hir.local(l) {
+pub fn local_info(h: &mut Hir, l: LocalId) LocalInfo {
+    match h.local(l) {
         Some(lo) => LocalInfo {
             name: lo.name,
             mutable: lo.mutable,
@@ -2525,16 +2529,16 @@ pub fn mk_binary(
 }
 
 /// TEMP(8g): `hir.HDeref(ty, span, e, raw_owned=True)` (a `p.read()`).
-pub fn mk_deref_owned(ck: &mut Checker, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, HExprKind.Deref(hir.HDeref { base: e, raw_owned: true }))
+pub fn mk_deref_owned(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.Deref(hir.HDeref { base: e, raw_owned: true }))
 }
 
 /// TEMP(8g): `HBlock(VOID, span, [HAssign(span, place, value, False,
 /// True)], None, span, False)` (a `p.write(x)`).
-pub fn mk_raw_write(ck: &mut Checker, sp: Span, place: ExprId, value: ExprId) Abort!ExprId {
+pub fn mk_raw_write(h: &mut Hir, sp: Span, place: ExprId, value: ExprId) Abort!ExprId {
     let a = hir.HAssign { place: place, value: value, compound: false, raw_owned: true }
-    let s = ck.hir.add_stmt(sp, hir.HStmtKind.Assign(a))?
-    let r = ck.hir.typed_run(hir.StmtId, &[s])?
+    let s = h.add_stmt(sp, hir.HStmtKind.Assign(a))?
+    let r = h.typed_run(hir.StmtId, &[s])?
     let blk = hir.HBlock {
         stmts: r,
         tail: None,
@@ -2542,20 +2546,20 @@ pub fn mk_raw_write(ck: &mut Checker, sp: Span, place: ExprId, value: ExprId) Ab
         is_unsafe: false,
         macro_origin: None
     }
-    ck.hir.add_expr(types.VOID, sp, HExprKind.Block(blk))
+    h.add_expr(types.VOID, sp, HExprKind.Block(blk))
 }
 
 /// TEMP(8g): `hir.HField(ty, span, base, k, name)` of a tuple element or a
 /// struct field.
 pub fn mk_field_k(
-    ck: &mut Checker,
+    h: &mut Hir,
     ty: TypeId,
     sp: Span,
     base: ExprId,
     k: u32,
     name: Text,
 ) Abort!ExprId {
-    ck.hir.add_expr(ty, sp, HExprKind.Field(hir.HField { base: base, index: k as i64, name: name }))
+    h.add_expr(ty, sp, HExprKind.Field(hir.HField { base: base, index: k as i64, name: name }))
 }
 
 // ---- 8h / 8i state ----
@@ -2577,7 +2581,7 @@ pub const AssocSym = struct {
 }
 
 pub fn assoc_get(ck: &mut Checker, st: TypeId, name: Text) ?AssocSym {
-    let s = macro_check.assoc_lookup(ck, st, ck.ds.get_text(name)) ?? return None
+    let s = macro_check.assoc_lookup(&ck.ts, st, ck.ds.get_text(name)) ?? return None
     match ck.res.sym(s) {
         Some(x) => match x.kind {
             resolve.SymKind.Fn(_) => Some(AssocSym { sym: s, is_fn: true }),
@@ -2768,7 +2772,7 @@ fn assoc_special_in(
         let _ = rr?
         let c = mcall(ck, e)
         variants.infer_unused_args(ck, bc, c.args)?
-        return Ok(Some(expr.err_expr(ck, c.span)?))
+        return Ok(Some(expr.err_expr(&mut ck.hir, c.span)?))
     }
     if ck.ts.kind(tp) is types.Ty.Vector(_) and not in_names(&rf.MEMBERS, name) {
         let call = match ck.ast.get(node) {
@@ -2833,7 +2837,7 @@ fn assoc_reflect_in(
     let l = state.txt(ck, "not a function")?
     state.error_full(ck, "T003", m, Some(c.callee_span), l, &[], &[], Some(hp))?
     variants.infer_unused_args(ck, bc, c.args)?
-    Ok(Some(expr.err_expr(ck, c.span)?))
+    Ok(Some(expr.err_expr(&mut ck.hir, c.span)?))
 }
 
 /// The default instance (`self.c.default_instance`), Some(None) if that
@@ -2939,7 +2943,7 @@ fn method_special_in(
         let hp = state.take(ck)?
         state.error_full(ck, "N004", m, Some(c.name_span), l, &[], &[], Some(hp))?
         variants.infer_unused_args(ck, bc, c.args)?
-        return Ok(Some(expr.err_expr(ck, c.span)?))
+        return Ok(Some(expr.err_expr(&mut ck.hir, c.span)?))
     }
     let cons = types.constraint_of(&ck.ts, st)
     if cons is Some(it) {
@@ -2952,7 +2956,7 @@ fn method_special_in(
         wb.deinit()
         let _ = rr?
         variants.infer_unused_args(ck, bc, c.args)?
-        return Ok(Some(expr.err_expr(ck, c.span)?))
+        return Ok(Some(expr.err_expr(&mut ck.hir, c.span)?))
     }
     if core.is_opaque(&ck.ts, st) {
         // A method of a type parameter's value in the generic pre-check
@@ -3177,8 +3181,8 @@ pub fn text_is(ck: &mut Checker, t: Text, s: []u8) bool {
 }
 
 /// TEMP(8j): pool text `t` is all ASCII digits: its value.
-pub fn text_digits(ck: &mut Checker, t: Text) ?u64 {
-    let b = ck.ds.pool.get(t)
+pub fn text_digits(ds: &mut Diagnostics, t: Text) ?u64 {
+    let b = ds.pool.get(t)
     if b.len == 0 or b.len > 18 { return None }
     var v: u64 = 0
     for c in b {
@@ -3235,8 +3239,8 @@ pub fn vector_method_body(
     vector_method_named(ck, bc, e, en, call, c, nb.as_slice(), cur, vt)
 }
 
-fn vector_lanes_elem(ck: &Checker, vt: TypeId) (u32, TypeId) {
-    match ck.ts.kind(vt) {
+fn vector_lanes_elem(ts: &Types, vt: TypeId) (u32, TypeId) {
+    match ts.kind(vt) {
         types.Ty.Vector(v) => (v.lanes, v.elem),
         _ => (0, core.ERR),
     }
@@ -3278,8 +3282,8 @@ fn vector_method_named(
     cur: ExprId,
     vt: TypeId,
 ) Abort!ExprId {
-    let (lanes, elem) = vector_lanes_elem(ck, vt)
-    let ek = elem_kind(ck, elem)
+    let (lanes, elem) = vector_lanes_elem(&ck.ts, vt)
+    let ek = elem_kind(&ck.ts, elem)
     let known = in_names(&rf.VECTOR_VALUE_MEMBERS, name) or
         (ek == 0 and in_names(&rf.VECTOR_INT_MEMBERS, name)) or
         (ek == 1 and in_names(&rf.VECTOR_FLOAT_MEMBERS, name)) or
@@ -3288,26 +3292,26 @@ fn vector_method_named(
         state.say(ck, "no method named `")?
         unknown_vector_method(ck, c, name, vt, ek)?
         variants.infer_unused_args(ck, bc, c.args)?
-        return expr.err_expr(ck, c.span)
+        return expr.err_expr(&mut ck.hir, c.span)
     }
     let v = coerce.use_value(ck, bc, cur)?
     let sp = c.span
     match name {
         "to_array" => {
-            if not vectors.vec_arity(ck, bc, en, name, 0)? { return expr.err_expr(ck, sp) }
+            if not vectors.vec_arity(ck, bc, en, name, 0)? { return expr.err_expr(&mut ck.hir, sp) }
             let at = ck.ts.array(elem, lanes as u64)?
             return vecops.vec_op(ck, bc, at, sp, name, &[v])
         },
         "get" => {
-            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(&mut ck.hir, sp) }
             let a0 = variants.arg(ck, c.args, 0)
             let i = coerce.expr_to(ck, bc, a0, types.USIZE)?
-            if core.is_err(hty_of(ck, i)) { return expr.err_expr(ck, sp) }
+            if core.is_err(hty_of(ck, i)) { return expr.err_expr(&mut ck.hir, sp) }
             let ot = layout_checks.option_of(ck, elem)?
             return vecops.vec_op(ck, bc, ot, sp, name, &[v, i])
         },
         "store" | "store_unchecked" => {
-            if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(ck, sp) }
+            if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(&mut ck.hir, sp) }
             if name == "store_unchecked" {
                 state.say(ck, "`")?
                 state.say(ck, name)?
@@ -3321,7 +3325,7 @@ fn vector_method_named(
             let xs = coerce.arg_to(ck, bc, a0, slt)?
             let at = coerce.expr_to(ck, bc, a1, types.USIZE)?
             if core.is_err(hty_of(ck, xs)) or core.is_err(hty_of(ck, at)) {
-                return expr.err_expr(ck, sp)
+                return expr.err_expr(&mut ck.hir, sp)
             }
             let rt = if name == "store" { types.BOOL } else { types.VOID }
             return vecops.vec_op(ck, bc, rt, sp, name, &[v, xs, at])
@@ -3329,7 +3333,7 @@ fn vector_method_named(
         "shuffle" | "swizzle" => {
             let shuffle = name == "shuffle"
             let n: u32 = if shuffle { 2 } else { 1 }
-            if not vectors.vec_arity(ck, bc, en, name, n)? { return expr.err_expr(ck, sp) }
+            if not vectors.vec_arity(ck, bc, en, name, n)? { return expr.err_expr(&mut ck.hir, sp) }
             var b: ?ExprId = None
             if shuffle {
                 let a0 = variants.arg(ck, c.args, 0)
@@ -3359,7 +3363,7 @@ fn vector_method_named(
                 None => false,
             }
             if b_err or not ok {
-                return expr.err_expr(ck, sp)
+                return expr.err_expr(&mut ck.hir, sp)
             }
             let rt = match ck.ts.vector(u32.try_from(idx.len()) ?? 0, elem) {
                 Ok(t) => t,
@@ -3383,10 +3387,10 @@ fn vector_method_named(
             return r
         },
         "bit_cast" => {
-            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(&mut ck.hir, sp) }
             let an = variants.arg(ck, c.args, 0)
             let w = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
-            if core.is_err(w) { return expr.err_expr(ck, sp) }
+            if core.is_err(w) { return expr.err_expr(&mut ck.hir, sp) }
             let ok = match ck.ts.kind(w) {
                 types.Ty.Int(_) => true,
                 types.Ty.Float(_) => true,
@@ -3412,15 +3416,15 @@ fn vector_method_named(
                 let hp = state.take(ck)?
                 let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
                 state.error_full(ck, "T012", m, Some(asp), l, &[], &[], Some(hp))?
-                return expr.err_expr(ck, sp)
+                return expr.err_expr(&mut ck.hir, sp)
             }
             return vecops.vec_op(ck, bc, w, sp, name, &[v])
         },
         "truncate" => {
-            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(ck, sp) }
+            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(&mut ck.hir, sp) }
             let an = variants.arg(ck, c.args, 0)
             let u = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
-            if core.is_err(u) { return expr.err_expr(ck, sp) }
+            if core.is_err(u) { return expr.err_expr(&mut ck.hir, sp) }
             let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
             let int_ok = match types.int_info(&ck.ts, u) {
                 Some((bits, _)) => bits <= 64,
@@ -3434,7 +3438,7 @@ fn vector_method_named(
                 let l = state.txt(ck, "expected an integer type")?
                 let hp = state.txt(ck, "write `v.truncate(u8)` (spec 3.6)")?
                 state.error_full(ck, "T001", m, Some(asp), l, &[], &[], Some(hp))?
-                return expr.err_expr(ck, sp)
+                return expr.err_expr(&mut ck.hir, sp)
             }
             var se = List(u8).init(ck.alloc)
             defer se.deinit()
@@ -3460,7 +3464,7 @@ fn vector_method_named(
                 let m = state.take(ck)?
                 let l = state.txt(ck, "not a vector shape")?
                 state.error_full(ck, "T040", m, Some(asp), l, &[], &[], None)?
-                return expr.err_expr(ck, sp)
+                return expr.err_expr(&mut ck.hir, sp)
             }
             se.deinit()
             if u == elem { return Ok(v) }
@@ -3469,14 +3473,14 @@ fn vector_method_named(
         },
         "select" => {
             // `m.select(a, b)`: the lanes' type is `a`'s, of the mask's count.
-            if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(ck, sp) }
+            if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(&mut ck.hir, sp) }
             return vecops.check_vector_select(ck, bc, en, call, v, vt)
         },
         _ => {},
     }
     // Lane-wise methods with vector operands of the receiver's type.
     let n_args = vec_method_args(name)
-    if not vectors.vec_arity(ck, bc, en, name, n_args)? { return expr.err_expr(ck, sp) }
+    if not vectors.vec_arity(ck, bc, en, name, n_args)? { return expr.err_expr(&mut ck.hir, sp) }
     var args = List(hir.ExprId).init(ck.alloc)
     defer args.deinit()
     var bad = false
@@ -3501,7 +3505,7 @@ fn vector_method_named(
         }
     }
     if bad {
-        return expr.err_expr(ck, sp)
+        return expr.err_expr(&mut ck.hir, sp)
     }
     let rt = match vector_result_type(ck, name, vt, lanes, elem) {
         Ok(t) => t,
@@ -3551,8 +3555,8 @@ fn vector_result_type(
 }
 
 /// 0 integer, 1 float, 2 mask lanes (`reflect.vector_value_members`).
-fn elem_kind(ck: &Checker, elem: TypeId) u32 {
-    match ck.ts.kind(elem) {
+fn elem_kind(ts: &Types, elem: TypeId) u32 {
+    match ts.kind(elem) {
         types.Ty.Int(_) => 0,
         types.Ty.Float(_) => 1,
         _ => 2,

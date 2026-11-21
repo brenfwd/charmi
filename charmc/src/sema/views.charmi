@@ -12,6 +12,7 @@ import diagnostics.Text
 import diagnostics.oom
 import hir
 import hir.HExprKind
+import hir.Hir
 import ids
 import ids.NodeId
 import ids.SymId
@@ -50,6 +51,7 @@ import std.collections.List
 import std.heap
 import types
 import types.Ty
+import types.Types
 
 fn label(ck: &mut Checker, s: []u8) Abort!Text {
     say(ck, s)?
@@ -63,7 +65,7 @@ fn report(ck: &mut Checker, code: []u8, m: Text, sp: Span, l: Text, help: ?Text)
 /// `self.infer_unused_args(args)` then `self.err_expr(span)`.
 fn give_up(ck: &mut Checker, bc: &mut BodyChecker, args: Args, sp: Span) Abort!ExprId {
     variants.infer_unused_args(ck, bc, args)?
-    expr.err_expr(ck, sp)
+    expr.err_expr(&mut ck.hir, sp)
 }
 
 /// `args[1:]`.
@@ -75,12 +77,12 @@ fn tail_args(a: Args) Args {
 /// Appends `source_text(span)` unless it has a newline or is longer than 30
 /// bytes, in which case `fallback`.
 fn say_short_source(ck: &mut Checker, sp: Span, fallback: []u8) Abort!void {
-    if coerce.source_text_long(ck, sp) { return say(ck, fallback) }
+    if coerce.source_text_long(&mut ck.ds, sp) { return say(ck, fallback) }
     state.say_source(ck, sp)
 }
 
-fn dyn_of(ck: &mut Checker, t: TypeId) ?(TypeId, bool) {
-    match ck.ts.kind(t) {
+fn dyn_of(ts: &mut Types, t: TypeId) ?(TypeId, bool) {
+    match ts.kind(t) {
         Ty.Dyn(d) => Some((d.to, d.mut_)),
         _ => None,
     }
@@ -150,7 +152,7 @@ pub fn check_iface_call(
         say(ck, "(x, ...)`")?
         let l = take(ck)?
         report(ck, "T002", m, cp.span, l, None)?
-        return expr.err_expr(ck, cp.span)
+        return expr.err_expr(&mut ck.hir, cp.span)
     }
     let self_kind = match sk {
         Some(k) => match k {
@@ -289,7 +291,7 @@ pub fn check_ldyn_call(
             "calls through a `linear dyn` are run-time only (decisions D-201, D-238)",
         )?
         report(ck, "C008", m, cp.span, l, Some(hp))?
-        return expr.err_expr(ck, cp.span)
+        return expr.err_expr(&mut ck.hir, cp.span)
     }
     let by_value = match vm.self_kind {
         SelfKind.Value => true,
@@ -380,7 +382,7 @@ pub fn check_ldyn_call(
         cp.name,
     )?
     let dt = ck.ts.dyn_type(it, mut_)?
-    let view = mk_ldyn_view(ck, dt, cp.base_span, r)?
+    let view = mk_ldyn_view(&mut ck.hir, dt, cp.base_span, r)?
     check_view_call(ck, bc, e, view, dt)
 }
 
@@ -414,13 +416,13 @@ pub fn make_view(
             Err(e) => Err(e),
         }
         what.deinit()
-        if not r? { return expr.err_expr(ck, esp) }
+        if not r? { return expr.err_expr(&mut ck.hir, esp) }
     }
     var table: ?hir.VTableId = None
     if not types.contains_param(&ck.ts, pointee)? and not core.is_opaque(&ck.ts, pointee) {
         table = spawn_dyn.vtable_for(ck, pointee, it, esp)?
         if table is Some(tb) and not table_features_ok(ck, bc, tb, it, pointee, esp)? {
-            return expr.err_expr(ck, esp)
+            return expr.err_expr(&mut ck.hir, esp)
         }
     }
     var r = h
@@ -431,7 +433,7 @@ pub fn make_view(
             paths.path_str(ck, h)?
             say(ck, "` for this view")?
             let m = take(ck)?
-            let d = coerce.mk_deref(ck, pointee, hsp, h)?
+            let d = coerce.mk_deref(&mut ck.hir, pointee, hsp, h)?
             let hp = coerce.mutability_help(ck, bc, d)?
             report(ck, "T006", m, hsp, reason, hp)?
         }
@@ -442,7 +444,7 @@ pub fn make_view(
     let dt = ck.ts.dyn_type(it, smut)?
     let vt = view_borrow_text(ck, arg, smut)?
     note_view_use(ck, esp, dt, Some(pointee), vt)?
-    mk_make_view(ck, dt, esp, r, table)
+    mk_make_view(&mut ck.hir, dt, esp, r, table)
 }
 
 /// A view place or value used as a receiver or upcast: a mutable view place
@@ -457,7 +459,7 @@ pub fn view_operand(
     written: ?Span,
 ) Abort!ExprId {
     let dt = coerce.hty(ck, h)
-    let dmut = match dyn_of(ck, dt) {
+    let dmut = match dyn_of(&mut ck.ts, dt) {
         Some((_, m)) => m,
         None => false,
     }
@@ -484,7 +486,7 @@ pub fn view_operand(
                     Some(w) => {
                         at = w
                         if internal {
-                            if coerce.source_text_long(ck, w) {
+                            if coerce.source_text_long(&mut ck.ds, w) {
                                 say(ck, "the view")?
                             } else {
                                 say(ck, "the view `")?
@@ -529,7 +531,7 @@ pub fn check_upcast(
     src: TypeId,
 ) Abort!ExprId {
     let (esp, arg, _, _) = convert_parts(ck, e)
-    let (siface, smut) = dyn_of(ck, src)?
+    let (siface, smut) = dyn_of(&mut ck.ts, src)?
     var path = List(u32).init(ck.alloc)
     defer path.deinit()
     if not iface_build.embed_path(ck, siface, it, &mut path)? {
@@ -565,12 +567,12 @@ pub fn check_upcast(
         let hp = take(ck)?
         let notes: [_]Text = [note]
         error_at(ck, "C005", m, esp, l, &[], notes[0..1], Some(hp))?
-        return expr.err_expr(ck, esp)
+        return expr.err_expr(&mut ck.hir, esp)
     }
     var cur = siface
     for k in path.as_slice() {
         lay_out(ck, cur)?  // each table on the way is laid out (D-202)
-        cur = embed_at(ck, cur, k)
+        cur = embed_at(&mut ck.ts, cur, k)
     }
     lay_out(ck, cur)?
     let w = label(ck, "this upcast")?
@@ -578,7 +580,7 @@ pub fn check_upcast(
     let dt = ck.ts.dyn_type(it, smut)?
     let asp = variants.node_span(ck, arg)
     say(ck, "upcast of ")?
-    if coerce.source_text_long(ck, asp) {
+    if coerce.source_text_long(&mut ck.ds, asp) {
         say(ck, "the view")?
     } else {
         say(ck, "`")?
@@ -592,7 +594,7 @@ pub fn check_upcast(
     say(ck, "`")?
     let ut = take(ck)?
     note_view_use(ck, esp, dt, None, ut)?
-    mk_upcast(ck, dt, esp, view, path.as_slice())
+    mk_upcast(&mut ck.hir, dt, esp, view, path.as_slice())
 }
 
 /// T001 for a `dyn` conversion of something that is no reference or view
@@ -600,8 +602,8 @@ pub fn check_upcast(
 pub fn report_dyn_arg(ck: &mut Checker, e: NodeId, it: TypeId, h: ExprId) Abort!void {
     let (_, arg, asp, isp) = convert_parts(ck, e)
     let src = coerce.hty(ck, h)
-    let shown = not coerce.source_text_long(ck, asp)
-    let iface_long = coerce.source_text_long(ck, isp)
+    let shown = not coerce.source_text_long(&mut ck.ds, asp)
+    let iface_long = coerce.source_text_long(&mut ck.ds, isp)
     let ref_view = match ck.ts.kind(src) {
         Ty.Ref(r) => match ck.ts.kind(r.to) {
             Ty.Dyn(_) => Some(r.to),
@@ -610,7 +612,7 @@ pub fn report_dyn_arg(ck: &mut Checker, e: NodeId, it: TypeId, h: ExprId) Abort!
         _ => None,
     }
     if ref_view is Some(view) {
-        let (viface, _) = dyn_of(ck, view)?
+        let (viface, _) = dyn_of(&mut ck.ts, view)?
         // `inner`: the text after `&mut ` / `&`, or `*text`.
         state.say_source(ck, asp)?
         let text = take(ck)?
@@ -732,7 +734,7 @@ pub fn report_c007(
     vm: ViewMember,
     kind_mut: bool,
 ) Abort!void {
-    let (it, _) = dyn_of(ck, dt)?
+    let (it, _) = dyn_of(&mut ck.ts, dt)?
     var sec: [_]Label = [Label { span: at, message: EMPTY }]
     var n: usize = 0
     match vm.recv_span {
@@ -840,7 +842,7 @@ pub fn check_view_call(
     dt: TypeId,
 ) Abort!ExprId {
     let cp = call_parts(ck, e)
-    let (it, dmut) = dyn_of(ck, dt)?
+    let (it, dmut) = dyn_of(&mut ck.ts, dt)?
     let vm = match view_member(ck, it, cp.name)? {
         Some(v) => v,
         None => {
@@ -910,7 +912,7 @@ pub fn check_view_call(
             "views and calls through them are run-time only in v1; call the concrete value's methods in compile-time code (decisions D-201)",
         )?
         report(ck, "C008", m, cp.span, l, Some(hp))?
-        return expr.err_expr(ck, cp.span)
+        return expr.err_expr(&mut ck.hir, cp.span)
     }
     say(ck, "method `")?
     say_text(ck, cp.name)?
@@ -1036,8 +1038,8 @@ pub fn lay_out(ck: &mut Checker, it: TypeId) Abort!void {
 }
 
 /// `it.embeds[k]`.
-pub fn embed_at(ck: &mut Checker, it: TypeId, k: u32) TypeId {
-    match ck.ts.iface_of(it) {
+pub fn embed_at(ts: &mut Types, it: TypeId, k: u32) TypeId {
+    match ts.iface_of(it) {
         Some(i) => match i.embeds.get(k as usize) {
             Some(t) => *t,
             None => it,
@@ -1214,8 +1216,8 @@ pub fn mk_call_view(
 }
 
 /// `hir.HLinearDynView(dt, span, ref, None)`.
-pub fn mk_ldyn_view(ck: &mut Checker, dt: TypeId, sp: Span, r: ExprId) Abort!ExprId {
-    ck.hir.add_expr(dt, sp, HExprKind.MakeView(hir.HMakeView {
+pub fn mk_ldyn_view(h: &mut Hir, dt: TypeId, sp: Span, r: ExprId) Abort!ExprId {
+    h.add_expr(dt, sp, HExprKind.MakeView(hir.HMakeView {
         ref_: r,
         table: None,
         view_kind: hir.ViewKind.LinearDynView
@@ -1224,13 +1226,13 @@ pub fn mk_ldyn_view(ck: &mut Checker, dt: TypeId, sp: Span, r: ExprId) Abort!Exp
 
 /// `hir.HMakeView(dt, span, ref, table)`.
 pub fn mk_make_view(
-    ck: &mut Checker,
+    h: &mut Hir,
     dt: TypeId,
     sp: Span,
     r: ExprId,
     table: ?hir.VTableId,
 ) Abort!ExprId {
-    ck.hir.add_expr(dt, sp, HExprKind.MakeView(hir.HMakeView {
+    h.add_expr(dt, sp, HExprKind.MakeView(hir.HMakeView {
         ref_: r,
         table: table,
         view_kind: hir.ViewKind.View
@@ -1238,9 +1240,9 @@ pub fn mk_make_view(
 }
 
 /// `hir.HUpcast(dt, span, view, path)`.
-pub fn mk_upcast(ck: &mut Checker, dt: TypeId, sp: Span, view: ExprId, path: []u32) Abort!ExprId {
-    let pr = ck.hir.run(path)?
-    ck.hir.add_expr(dt, sp, HExprKind.Upcast(hir.HUpcast { view: view, path: pr }))
+pub fn mk_upcast(h: &mut Hir, dt: TypeId, sp: Span, view: ExprId, path: []u32) Abort!ExprId {
+    let pr = h.run(path)?
+    h.add_expr(dt, sp, HExprKind.Upcast(hir.HUpcast { view: view, path: pr }))
 }
 
 /// TEMP(8e): an `ast.Call` `e` whose callee is the `ast.Field` `callee`:
@@ -1401,7 +1403,7 @@ fn iface_rest_in(
     if cons is Some(_) {
         let sig = member_sigs.member_sig(ck, m, t, true)? ?? {
             variants.infer_unused_args(ck, bc, rest_args)?
-            return expr.err_expr(ck, n.span)
+            return expr.err_expr(&mut ck.hir, n.span)
         }
         let is_unsafe = sig.is_unsafe
         sig.deinit()
@@ -1423,7 +1425,7 @@ fn iface_rest_in(
         return r
     }
     var target: ?SymId = None
-    match macro_check.assoc_lookup(ck, t, name) {
+    match macro_check.assoc_lookup(&ck.ts, t, name) {
         Some(own) => match ck.res.sym(own) {
             Some(x) => match x.kind {
                 resolve.SymKind.Fn(_) => { target = Some(own) },
@@ -1440,7 +1442,7 @@ fn iface_rest_in(
         Some(x) => x,
         None => {
             variants.infer_unused_args(ck, bc, rest_args)?
-            return expr.err_expr(ck, n.span)
+            return expr.err_expr(&mut ck.hir, n.span)
         },
     }
     let hfo = match ck.res.sym(tg) {
@@ -1452,7 +1454,7 @@ fn iface_rest_in(
     }
     if not signatures.ensure_declared(ck, tg, Some(n.span))? or hfo is None {
         variants.infer_unused_args(ck, bc, rest_args)?
-        return expr.err_expr(ck, n.span)
+        return expr.err_expr(&mut ck.hir, n.span)
     }
     let hf = hfo?
     let p0 = fn_param0_ty(ck, hf)

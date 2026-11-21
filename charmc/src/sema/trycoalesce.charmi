@@ -6,11 +6,13 @@ import ast
 import ast.Kind
 import ast.Op
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.EMPTY
 import diagnostics.Span
 import diagnostics.Text
 import hir
 import hir.ExprId as HId
+import hir.Hir
 import ids.TypeId
 import sema.body.BodyChecker
 import sema.coerce as rc
@@ -56,6 +58,7 @@ import sema.untaken
 import sema.stmts
 import sema.builtins
 import diagnostics.oom
+import types.Types
 
 // A message that is one literal.
 fn txt(ck: &mut Checker, s: []u8) Abort!Text {
@@ -79,25 +82,25 @@ pub fn check_try(
     if control.get_ct_floor(bc).is_some() or not control.has_hfn(bc) {
         // It would return from the function around a comptime region (or
         // from no function at all, in a constant): T024 (D-137).
-        let is_try = source_is(ck, q_span, "try")
+        let is_try = source_is(&mut ck.ds, q_span, "try")
         let what_ = q_what(is_try)
         expr.comptime_exit_error(ck, what_, q_span)?
         vectors.expr_infer(ck, bc, operand)?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     if bc.exits.defer_depth > 0 {
-        let is_try = source_is(ck, q_span, "try")
+        let is_try = source_is(&mut ck.ds, q_span, "try")
         let what_ = q_what(is_try)
         control.defer_exit_error(ck, what_, q_span)?
         vectors.expr_infer(ck, bc, operand)?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     if control.get_errdefer_kw(bc).is_some() {
-        let is_try = source_is(ck, q_span, "try")
+        let is_try = source_is(&mut ck.ds, q_span, "try")
         let what_ = q_what(is_try)
         control.errdefer_exit_error(ck, bc, what_, q_span)?
         vectors.expr_infer(ck, bc, operand)?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     let inner = helpers.unparen(&ck.ast, operand)
     match untaken.node_kind(ck, inner) {
@@ -106,20 +109,20 @@ pub fn check_try(
     }
     var v = matching.check_expr(ck, bc, operand, None)?
     let h8_40 = hty_of(ck, v)
-    if core.is_err(h8_40) { return expr.err_expr(ck, span) }
+    if core.is_err(h8_40) { return expr.err_expr(&mut ck.hir, span) }
     let h8_41 = hty_of(ck, v)
     if core.is_never(h8_41) { return Ok(v) }
     v = rc.materialize(ck, bc, v, None)?
     let h8_42 = hty_of(ck, v)
-    if core.is_err(h8_42) { return expr.err_expr(ck, span) }
+    if core.is_err(h8_42) { return expr.err_expr(&mut ck.hir, span) }
     let vt = hty_of(ck, v)
     let ret = hfn_ret(ck, bc)
     if state.is_result_hole(ck, ret) {
         closure_try.report_try_result_hole(ck, bc, vt, q_span)?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     if constrained_misuse(ck, vt, "`?`", q_span)? {
-        return expr.err_expr(ck, span)  // phase 4g (D-196)
+        return expr.err_expr(&mut ck.hir, span)  // phase 4g (D-196)
     }
     if bc.v.precheck and core.is_opaque(&ck.ts, vt) {
         return opaque_try(ck, bc, v, q_span, span)
@@ -132,9 +135,10 @@ pub fn check_try(
     var is_result = false
     if types.is_result(&ck.ts, vt) {
         is_result = true
-        ok_t = type_arg(ck, vt, 0)
-        var err_t = type_arg(ck, vt, 1)
-        if free_handback_head(ck, err_t)? is Some(h) and not returns_error(ck, ret, err_t) {
+        ok_t = type_arg(&mut ck.ts, vt, 0)
+        var err_t = type_arg(&mut ck.ts, vt, 1)
+        if free_handback_head(&mut ck.ts, err_t)? is Some(h) and
+            not returns_error(&mut ck.ts, ret, err_t) {
             // A hand-back error `(E, T)` whose handed-back parts are free:
             // `?` drops them and propagates `E` (decisions question-lift).
             err_t = h
@@ -147,9 +151,9 @@ pub fn check_try(
         }
         if own_other {
             if not macro_util.is_error_enum(&ck.ts, Some(err_t)) {
-                let is_try = source_is(ck, q_span, "try")
+                let is_try = source_is(&mut ck.ds, q_span, "try")
                 if handback_error(ck, err_t, vt, q_span, is_try)? {
-                    return expr.err_expr(ck, span)
+                    return expr.err_expr(&mut ck.hir, span)
                 }
                 let mk = vectors.buf_mark(ck)
                 state.say(ck, "`?` cannot propagate the error `")?
@@ -172,21 +176,25 @@ pub fn check_try(
                 )?
                 let help = vectors.buf_take_from(ck, mk3)
                 control.error(ck, "T001", msg, q_span, label, help)?
-                return expr.err_expr(ck, span)
+                return expr.err_expr(&mut ck.hir, span)
             }
             widen = true
         } else if types.is_result(&ck.ts, ret) and
-            closures.closure_set_fits(ck, err_t, type_arg(ck, ret, 1), q_span)? {
+            closures.closure_set_fits(ck, err_t, type_arg(&mut ck.ts, ret, 1), q_span)? {
             widen = true
         } else if not core.is_err(ret) and
-            not returns_error(ck, ret, err_t) and
-            not lifts_into(ck, ret, Some(err_t), &mut lift) {
-            let is_try = source_is(ck, q_span, "try")
+            not returns_error(&mut ck.ts, ret, err_t) and
+            not lifts_into(&mut ck.ts, ret, Some(err_t), &mut lift) {
+            let is_try = source_is(&mut ck.ds, q_span, "try")
             if types.is_result(&ck.ts, ret) and handback_error(ck, err_t, vt, q_span, is_try)? {
-                return expr.err_expr(ck, span)
+                return expr.err_expr(&mut ck.hir, span)
             }
-            let ret_e = if types.is_result(&ck.ts, ret) { type_arg(ck, ret, 1) } else { core.ERR }
-            let markable = markable_enum(ck, ret_e)
+            let ret_e = if types.is_result(&ck.ts, ret) {
+                type_arg(&mut ck.ts, ret, 1)
+            } else {
+                core.ERR
+            }
+            let markable = markable_enum(&mut ck.ts, ret_e)
             let mk3 = vectors.buf_mark(ck)
             if instance_error_set(ck, err_t) {
                 // An instance's set (`parse(u8).Error`) cannot be written
@@ -220,7 +228,7 @@ pub fn check_try(
             let mk = vectors.buf_mark(ck)
             state.say(
                 ck,
-                (if source_is(ck, q_span, "try") {
+                (if source_is(&mut ck.ds, q_span, "try") {
                     "`try` propagates the error `"
                 } else {
                     "`?` propagates the error `"
@@ -237,17 +245,17 @@ pub fn check_try(
             let msg = vectors.buf_take_from(ck, mk)
             let label = txt(ck, "error cannot be returned here")?
             control.error(ck, "T001", msg, q_span, label, help)?
-            return expr.err_expr(ck, span)
+            return expr.err_expr(&mut ck.hir, span)
         }
         fail_t = Some(err_t)
     } else if types.is_option(&ck.ts, vt) {
         if closure_try.is_try_infer_closure(bc) {
             closure_try.report_try_result_hole(ck, bc, vt, q_span)?
-            return expr.err_expr(ck, span)
+            return expr.err_expr(&mut ck.hir, span)
         }
         if not core.is_err(ret) and
             not types.is_option(&ck.ts, ret) and
-            not lifts_into(ck, ret, None, &mut lift) {
+            not lifts_into(&mut ck.ts, ret, None, &mut lift) {
             let mk = vectors.buf_mark(ck)
             state.say(ck, "`?` on `")?
             state.say_ty(ck, vt)?
@@ -262,9 +270,9 @@ pub fn check_try(
             say_none_help(ck, ret)?
             let help = vectors.buf_take_from(ck, mk3)
             control.error(ck, "T001", msg, q_span, label, help)?
-            return expr.err_expr(ck, span)
+            return expr.err_expr(&mut ck.hir, span)
         }
-        ok_t = option_payload(ck, vt)?
+        ok_t = option_payload(&mut ck.ts, vt)?
     } else {
         if closure_try.is_try_result_hole(ck, ret) {
             let _ = closure_try.fix_try_result(ck, bc, ret, core.ERR, q_span)?
@@ -280,9 +288,9 @@ pub fn check_try(
         state.say(ck, "` is not an error union or optional")?
         let label = vectors.buf_take_from(ck, mk2)
         control.error(ck, "T007", msg, q_span, label, EMPTY)?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
-    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, vt) {
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(&mut ck.ts, vt) {
         check_move_out(ck, bc, v, true)?
     }
     // some_k / fail_k: Ok / Err, or Some / None.
@@ -324,7 +332,7 @@ fn say_none_help(ck: &mut Checker, ret: TypeId) Abort!void {
             "`?` on a `?T` value needs a function that returns `?U` or an error union whose error type has a `@from(None)` variant (decisions D-071, D-1660)",
         )
     }
-    let ret_e = type_arg(ck, ret, 1)
+    let ret_e = type_arg(&mut ck.ts, ret, 1)
     if ck.ts.error_set_of(ret_e).is_some() {
         state.say(
             ck,
@@ -332,7 +340,7 @@ fn say_none_help(ck: &mut Checker, ret: TypeId) Abort!void {
         )?
         return state.say(ck, "or write `?? return Err(..)` (decisions D-1660)")
     }
-    if markable_enum(ck, ret_e) {
+    if markable_enum(&mut ck.ts, ret_e) {
         state.say(ck, "mark one variant of `")?
         say_user_ty(ck, ret_e)?
         return state.say(
@@ -352,10 +360,10 @@ pub fn say_lift_source(ck: &mut Checker, src: ?TypeId) Abort!void {
 /// `ret` is `E!U` and a variant of `E` is marked `@from(err_t)` (D-1650;
 /// `err_t` is `None` for an option's `None`, D-1660): `lift`
 /// is set.
-fn lifts_into(ck: &mut Checker, ret: TypeId, err_t: ?TypeId, lift: &mut ?types.Lift) bool {
-    if not types.is_result(&ck.ts, ret) { return false }
-    let re = type_arg(ck, ret, 1)
-    match ck.ts.lift_of(re, err_t) {
+fn lifts_into(ts: &mut Types, ret: TypeId, err_t: ?TypeId, lift: &mut ?types.Lift) bool {
+    if not types.is_result(ts, ret) { return false }
+    let re = type_arg(ts, ret, 1)
+    match ts.lift_of(re, err_t) {
         Some(l) => {
             *lift = Some(l)
             true
@@ -366,8 +374,8 @@ fn lifts_into(ck: &mut Checker, ret: TypeId, err_t: ?TypeId, lift: &mut ?types.L
 
 /// An enum the user can mark with `@from`: a declared enum, not std's, an
 /// inferred set or a built-in.
-pub fn markable_enum(ck: &mut Checker, t: TypeId) bool {
-    match ck.ts.enum_of(t) {
+pub fn markable_enum(ts: &mut Types, t: TypeId) bool {
+    match ts.enum_of(t) {
         Some(e) => if e.error_set.is_some() or
             e.from_refused or
             not (e.builtin is types.Builtin.NoBuiltin) {
@@ -375,7 +383,7 @@ pub fn markable_enum(ck: &mut Checker, t: TypeId) bool {
         },
         None => return false,
     }
-    not ck.ts.is_std(t)
+    not ts.is_std(t)
 }
 
 /// The help of a T001 for an `err_t` that does not lift into the enum `e`
@@ -464,20 +472,20 @@ pub fn say_user_ty(ck: &mut Checker, t: TypeId) Abort!void {
 const HANDBACK_ERROR: u32 = 0
 
 /// `ret` is `E!U` with the error type `err_t` itself.
-fn returns_error(ck: &mut Checker, ret: TypeId, err_t: TypeId) bool {
-    types.is_result(&ck.ts, ret) and type_arg(ck, ret, 1) == err_t
+fn returns_error(ts: &mut Types, ret: TypeId, err_t: TypeId) bool {
+    types.is_result(ts, ret) and type_arg(ts, ret, 1) == err_t
 }
 
 /// The first linear part a hand-back error `(E, T..)` gives back, if any.
-fn linear_back(ck: &mut Checker, err_t: TypeId) Abort!?TypeId {
-    let el = match ck.ts.kind(err_t) {
+fn linear_back(ts: &mut Types, err_t: TypeId) Abort!?TypeId {
+    let el = match ts.kind(err_t) {
         Ty.Tuple(el) => el,
         _ => return Ok(None),
     }
     var i: u32 = HANDBACK_ERROR + 1
     while i < el.len {
-        let t = ck.ts.elem(el, i)
-        if types.is_linear(&mut ck.ts, t)? { return Ok(Some(t)) }
+        let t = ts.elem(el, i)
+        if types.is_linear(ts, t)? { return Ok(Some(t)) }
         i = i + 1
     }
     Ok(None)
@@ -485,13 +493,13 @@ fn linear_back(ck: &mut Checker, err_t: TypeId) Abort!?TypeId {
 
 /// `E` of a hand-back error `(E, T..)` whose handed-back parts are all free:
 /// `?` may drop them (decisions question-lift).  `None` for any other type.
-fn free_handback_head(ck: &mut Checker, err_t: TypeId) Abort!?TypeId {
-    let el = match ck.ts.kind(err_t) {
+fn free_handback_head(ts: &mut Types, err_t: TypeId) Abort!?TypeId {
+    let el = match ts.kind(err_t) {
         Ty.Tuple(el) => el,
         _ => return Ok(None),
     }
-    if el.len < 2 or linear_back(ck, err_t)?.is_some() { return Ok(None) }
-    Ok(Some(ck.ts.elem(el, HANDBACK_ERROR)))
+    if el.len < 2 or linear_back(ts, err_t)?.is_some() { return Ok(None) }
+    Ok(Some(ts.elem(el, HANDBACK_ERROR)))
 }
 
 /// L006 for `?` on a hand-back error `(E, T)!R` with a linear part in a
@@ -504,7 +512,7 @@ fn handback_error(
     q_span: Span,
     is_try: bool,
 ) Abort!bool {
-    let b = linear_back(ck, err_t)? ?? return Ok(false)
+    let b = linear_back(&mut ck.ts, err_t)? ?? return Ok(false)
     let mk = vectors.buf_mark(ck)
     state.say(ck, if is_try { "`try` would drop the `" } else { "`?` would drop the `" })?
     say_user_ty(ck, b)?
@@ -553,7 +561,7 @@ fn check_try_arms(
     match fail_t {
         Some(ft) => {
             // The operand's error: `ft` itself, or a hand-back `(ft, T)`.
-            let whole_t = type_arg(ck, vt, 1)
+            let whole_t = type_arg(&mut ck.ts, vt, 1)
             let err_local = new_local(ck, bc, "$err", whole_t, false, q_span)?
             let eb = mk_pat_bind(ck, q_span, whole_t, err_local)?
             fail_pat = mk_pat_variant(ck, q_span, vt, fail_k, Some(eb))?
@@ -561,19 +569,37 @@ fn check_try_arms(
             if drop_back {
                 // `e.0`: the free handed-back parts are dropped.
                 let field0 = txt(ck, "0")?
-                err_val = methods.mk_field_k(ck, ft, q_span, err_val, HANDBACK_ERROR, field0)?
+                err_val = methods.mk_field_k(
+                    &mut ck.hir,
+                    ft,
+                    q_span,
+                    err_val,
+                    HANDBACK_ERROR,
+                    field0,
+                )?
             }
             if widen {
                 match rc.own_error_set(ck, bc) {
                     Some(own_set) => { err_val = rc.widen_error(ck, bc, err_val, own_set)? },
                     None => {
-                        err_val = rc.mk_err_widen(ck, type_arg(ck, ret, 1), q_span, err_val)?
+                        err_val = rc.mk_err_widen(
+                            &mut ck.hir,
+                            type_arg(&mut ck.ts, ret, 1),
+                            q_span,
+                            err_val,
+                        )?
                     },
                 }
             }
             if lift is Some(l) {
                 // `Err(E.V(x))`, or `Err(E.V)` for a payload-free variant (D-1650).
-                err_val = variants.lift_value(ck, type_arg(ck, ret, 1), l, err_val, q_span)?.0
+                err_val = variants.lift_value(
+                    ck,
+                    type_arg(&mut ck.ts, ret, 1),
+                    l,
+                    err_val,
+                    q_span,
+                )?.0
             }
             ret_val = builtins.mk_make_enum(ck, ret, q_span, ERR_VARIANT, Some(err_val))?
         },
@@ -581,7 +607,7 @@ fn check_try_arms(
             fail_pat = mk_pat_variant(ck, q_span, vt, fail_k, None)?
             if lift is Some(l) {
                 // `None` becomes `Err(E.V)` (`@from(None)`, D-1660).
-                let ret_e = type_arg(ck, ret, 1)
+                let ret_e = type_arg(&mut ck.ts, ret, 1)
                 variants.check_lift_visible(ck, ret_e, l.variant, q_span)?
                 let err_val = builtins.mk_make_enum(ck, ret_e, q_span, l.variant, None)?
                 ret_val = builtins.mk_make_enum(ck, ret, q_span, ERR_VARIANT, Some(err_val))?
@@ -592,7 +618,7 @@ fn check_try_arms(
             }
         },
     }
-    let rt = control.mk_return(ck, q_span, Some(ret_val), true)?
+    let rt = control.mk_return(&mut ck.hir, q_span, Some(ret_val), true)?
     control.push_arm(arms, control.mk_arm(fail_pat, rt, q_span))?
     mk_match(ck, ok_t, span, v, arms.as_slice(), q_span)
 }
@@ -609,21 +635,21 @@ pub fn lift_result(
 ) Abort!HId {
     let vt = hty_of(ck, v)
     let sp = rc.hspan(ck, v)
-    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, vt) {
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(&mut ck.ts, vt) {
         check_move_out(ck, bc, v, true)?
     }
-    let ok_t = type_arg(ck, vt, 0)
+    let ok_t = type_arg(&mut ck.ts, vt, 0)
     let ok_local = new_local(ck, bc, "$ok", ok_t, false, sp)?
     let ok_bind = mk_pat_bind(ck, sp, ok_t, ok_local)?
     let ok_pat = mk_pat_variant(ck, sp, vt, OK_VARIANT, Some(ok_bind))?
     let ok_ref = mk_local_ref(ck, ok_t, sp, ok_local)?
     let ok_val = builtins.mk_make_enum(ck, target, sp, OK_VARIANT, Some(ok_ref))?
-    let err_t = type_arg(ck, vt, 1)
+    let err_t = type_arg(&mut ck.ts, vt, 1)
     let err_local = new_local(ck, bc, "$err", err_t, false, sp)?
     let err_bind = mk_pat_bind(ck, sp, err_t, err_local)?
     let err_pat = mk_pat_variant(ck, sp, vt, ERR_VARIANT, Some(err_bind))?
     let err_ref = mk_local_ref(ck, err_t, sp, err_local)?
-    let lifted = variants.lift_value(ck, type_arg(ck, target, 1), lift, err_ref, sp)?.0
+    let lifted = variants.lift_value(ck, type_arg(&mut ck.ts, target, 1), lift, err_ref, sp)?.0
     let err_val = builtins.mk_make_enum(ck, target, sp, ERR_VARIANT, Some(lifted))?
     var arms = List(Arm).init(ck.ds.alloc())
     defer arms.deinit()
@@ -642,24 +668,24 @@ pub fn opaque_try(
     span: Span,
 ) Abort!HId {
     let h8_43 = hty_of(ck, v)
-    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, h8_43) {
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(&mut ck.ts, h8_43) {
         check_move_out(ck, bc, v, true)?
     }
     let af = any_free_t()
     let local = new_local(ck, bc, "$try", af, false, q_span)?
     let taken = mk_opaque(ck, af, q_span, Some(v))?
-    let let_ = mk_let_bind(ck, q_span, af, local, taken)?
+    let let_ = mk_let_bind(&mut ck.hir, q_span, af, local, taken)?
     let h8_44 = hfn_ret(ck, bc)
     let ret_val = mk_opaque(ck, h8_44, q_span, None)?
-    let rt = control.mk_return(ck, q_span, Some(ret_val), true)?
+    let rt = control.mk_return(&mut ck.hir, q_span, Some(ret_val), true)?
     let h8_45 = control.never_t()
-    let then = mk_block(ck, h8_45, q_span, None, Some(rt), q_span)?
+    let then = mk_block(&mut ck.hir, h8_45, q_span, None, Some(rt), q_span)?
     let lr = mk_local_ref(ck, af, q_span, local)?
-    let els = mk_block(ck, af, q_span, None, Some(lr), q_span)?
+    let els = mk_block(&mut ck.hir, af, q_span, None, Some(lr), q_span)?
     let h8_46 = untaken.bool_t()
     let cond = mk_opaque(ck, h8_46, q_span, None)?
-    let branch = control.mk_if(ck, af, span, cond, then, Some(els), q_span)?
-    mk_block(ck, af, span, Some(let_), Some(branch), q_span)
+    let branch = control.mk_if(&mut ck.hir, af, span, cond, then, Some(els), q_span)?
+    mk_block(&mut ck.hir, af, span, Some(let_), Some(branch), q_span)
 }
 
 /// `x ?? alt` on a value of a type parameter in the generic pre-check
@@ -675,20 +701,20 @@ pub fn opaque_coalesce(
     let e_span = expr.node_span(ck, e)
     let rhs_span = expr.node_span(ck, b.rhs)
     let h8_47 = hty_of(ck, v)
-    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, h8_47) {
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(&mut ck.ts, h8_47) {
         check_move_out(ck, bc, v, true)?
     }
     let af = any_free_t()
     let local = new_local(ck, bc, "$some", af, false, op_span)?
     let taken = mk_opaque(ck, af, op_span, Some(v))?
-    let let_ = mk_let_bind(ck, op_span, af, local, taken)?
+    let let_ = mk_let_bind(&mut ck.hir, op_span, af, local, taken)?
     var alt = matching.check_expr(ck, bc, b.rhs, None)?
     let h8_48 = hty_of(ck, alt)
-    if core.is_err(h8_48) { return expr.err_expr(ck, e_span) }
+    if core.is_err(h8_48) { return expr.err_expr(&mut ck.hir, e_span) }
     alt = rc.use_value(ck, bc, alt)?
     alt = rc.materialize(ck, bc, alt, None)?
     let h8_49 = hty_of(ck, alt)
-    if core.is_err(h8_49) { return expr.err_expr(ck, e_span) }
+    if core.is_err(h8_49) { return expr.err_expr(&mut ck.hir, e_span) }
     var alt_ty = control.never_t()
     let h8_50 = hty_of(ck, alt)
     if not core.is_never(h8_50) {
@@ -696,12 +722,12 @@ pub fn opaque_coalesce(
         alt_ty = af
     }
     let lr = mk_local_ref(ck, af, op_span, local)?
-    let then = mk_block(ck, af, op_span, None, Some(lr), op_span)?
-    let els = mk_block(ck, alt_ty, rhs_span, None, Some(alt), rhs_span)?
+    let then = mk_block(&mut ck.hir, af, op_span, None, Some(lr), op_span)?
+    let els = mk_block(&mut ck.hir, alt_ty, rhs_span, None, Some(alt), rhs_span)?
     let h8_51 = untaken.bool_t()
     let cond = mk_opaque(ck, h8_51, op_span, None)?
-    let branch = control.mk_if(ck, af, e_span, cond, then, Some(els), op_span)?
-    mk_block(ck, af, e_span, Some(let_), Some(branch), op_span)
+    let branch = control.mk_if(&mut ck.hir, af, e_span, cond, then, Some(els), op_span)?
+    mk_block(&mut ck.hir, af, e_span, Some(let_), Some(branch), op_span)
 }
 
 /// `opt ?? alt` (spec 5.1; decisions D-111): `match opt { Some(v) => v,
@@ -717,7 +743,7 @@ pub fn check_coalesce(
     let e_span = expr.node_span(ck, e)
     if untyped_coalesce_lhs(ck, bc, e, b)? {
         check_unreached_alt(ck, bc, b.rhs)?
-        return expr.err_expr(ck, e_span)
+        return expr.err_expr(&mut ck.hir, e_span)
     }
     var v = matching.check_expr(ck, bc, b.lhs, None)?
     let h8_52 = hty_of(ck, v)
@@ -732,12 +758,12 @@ pub fn check_coalesce(
     let h8_54 = hty_of(ck, v)
     if core.is_err(h8_54) {
         check_unreached_alt(ck, bc, b.rhs)?
-        return expr.err_expr(ck, e_span)
+        return expr.err_expr(&mut ck.hir, e_span)
     }
     let vt = hty_of(ck, v)
     if constrained_misuse(ck, vt, "`??`", op_span)? {
         check_unreached_alt(ck, bc, b.rhs)?
-        return expr.err_expr(ck, e_span)  // phase 4g (D-196)
+        return expr.err_expr(&mut ck.hir, e_span)  // phase 4g (D-196)
     }
     if bc.v.precheck and core.is_opaque(&ck.ts, vt) {
         return opaque_coalesce(ck, bc, e, b, v, op_span)
@@ -745,9 +771,9 @@ pub fn check_coalesce(
     if not types.is_option(&ck.ts, vt) {
         report_coalesce_operand(ck, v, op_span)?
         check_unreached_alt(ck, bc, b.rhs)?
-        return expr.err_expr(ck, e_span)
+        return expr.err_expr(&mut ck.hir, e_span)
     }
-    let payload = option_payload(ck, vt)?
+    let payload = option_payload(&mut ck.ts, vt)?
     let saved_rhs = get_coalesce_rhs(bc)
     set_coalesce_rhs(bc, Some(b.rhs))
     var alt: HId = 0
@@ -758,7 +784,7 @@ pub fn check_coalesce(
     }
     set_coalesce_rhs(bc, saved_rhs)
     let h8_55 = hty_of(ck, alt)
-    if core.is_err(h8_55) { return expr.err_expr(ck, e_span) }
+    if core.is_err(h8_55) { return expr.err_expr(&mut ck.hir, e_span) }
     alt = rc.use_value_as(ck, bc, alt, Some(payload))?
     var ty = payload
     let h8_56 = hty_of(ck, alt)
@@ -768,9 +794,9 @@ pub fn check_coalesce(
         alt = rc.coerce(ck, bc, alt, Some(payload))?
     } else {
         report_coalesce_alt(ck, bc, b, alt, vt, payload)?
-        return expr.err_expr(ck, e_span)
+        return expr.err_expr(&mut ck.hir, e_span)
     }
-    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(ck, vt) {
+    if hir.is_place(&ck.hir, &ck.ts, v) and not is_copyable(&mut ck.ts, vt) {
         check_move_out(ck, bc, v, true)?
     }
     let some_local = new_local(ck, bc, "$some", payload, false, op_span)?
@@ -821,7 +847,7 @@ fn coalesce_match(
     control.push_arm(arms, control.mk_arm(none_pat, alt, expr.node_span(ck, b.rhs)))?
     let result = mk_match(ck, ty, e_span, v, arms.as_slice(), op_span)?
     if defaulted_literal_mismatch(ck, bc, e, b, result, expected)? {
-        return expr.err_expr(ck, e_span)
+        return expr.err_expr(&mut ck.hir, e_span)
     }
     Ok(result)
 }
@@ -879,15 +905,15 @@ pub fn alt_some_block(ck: &mut Checker, bc: &mut BodyChecker, b: HId, opt: TypeI
     if hirq.block_tail(ck, b) is Some(t) {
         if coerces_to(ck, bc, t, opt) {  // (else its mismatch was reported)
             let c = rc.coerce(ck, bc, t, Some(opt))?
-            set_block_tail(ck, b, c)
+            set_block_tail(&mut ck.hir, b, c)
         }
         control.set_ty(ck, b, opt)
         return Ok(b)
     }
     let c = rc.coerce(ck, bc, b, Some(opt))?
     let h8_57 = stmts.hspan(ck, b)
-    let h8_58 = block_end(ck, b)
-    mk_block(ck, opt, h8_57, None, Some(c), h8_58)
+    let h8_58 = block_end(&mut ck.hir, b)
+    mk_block(&mut ck.hir, opt, h8_57, None, Some(c), h8_58)
 }
 
 pub fn any_arm_is(ck: &mut Checker, arms: []Arm, ty: TypeId) bool {
@@ -1285,11 +1311,11 @@ pub fn check_pipeline(
         } else {
             let vty = hty_of(ck, v)
             let local = new_local(ck, bc, "_", vty, false, lhs_span)?
-            set_local_topic(ck, local)
+            set_local_topic(&mut ck.hir, local)
             topic.local = Some(local)
             let h8_70 = bc.exits.defer_depth
             set_topic_depth(bc, local, h8_70)?
-            stmt = Some(mk_let_bind(ck, lhs_span, vty, local, v)?)
+            stmt = Some(mk_let_bind(&mut ck.hir, lhs_span, vty, local, v)?)
         }
     }
     let errors_before = ck.ds.error_count()
@@ -1298,14 +1324,14 @@ pub fn check_pipeline(
     let t = pop_topic(bc)?
     if t.uses == 0 and ck.ds.error_count() == errors_before {
         report_unused_topic(ck, b, op_span)?
-        return expr.err_expr(ck, e_span)
+        return expr.err_expr(&mut ck.hir, e_span)
     }
     if failed {
         let h8_71 = hty_of(ck, v)
         if core.is_never(h8_71) {
             return Ok(v)  // the left operand diverges, so does the pipeline (D-063)
         }
-        return expr.err_expr(ck, e_span)
+        return expr.err_expr(&mut ck.hir, e_span)
     }
     var stmt2: ?HStmtId = None
     if t.literal.is_some() {
@@ -1315,14 +1341,14 @@ pub fn check_pipeline(
         if (t.local, t.init) is (Some(l), Some(init)) {
             // A borrow of `_` made the hidden local (D-134).
             let h8_72 = pat_support.local_ty(ck, l)
-            stmt2 = Some(mk_let_bind(ck, lhs_span, h8_72, l, init)?)
+            stmt2 = Some(mk_let_bind(&mut ck.hir, lhs_span, h8_72, l, init)?)
         }
         // `0 |> xs[_]` is a place: as a block, the pipeline is its value.
     }
     // The block's tail, exactly as `check_block` checks one.
     h = rc.use_value_as(ck, bc, h, expected)?
     var ty = hty_of(ck, h)
-    if core.is_err(ty) { return expr.err_expr(ck, e_span) }
+    if core.is_err(ty) { return expr.err_expr(&mut ck.hir, e_span) }
     if core.is_never(ty) {
         ty = control.never_t()
     } else {
@@ -1338,14 +1364,15 @@ pub fn check_pipeline(
         }
     }
     let first = if stmt.is_some() { stmt } else { stmt2 }
-    mk_block(ck, ty, e_span, first, Some(h), op_span)
+    mk_block(&mut ck.hir, ty, e_span, first, Some(h), op_span)
 }
 
 /// The value a pipeline binds its topic to (decisions D-133).
 pub fn pipe_operand(ck: &mut Checker, bc: &mut BodyChecker, v0: HId) Abort!HId {
     var v = v0
     let vt = hty_of(ck, v)
-    if control.mut_ref_pointee(ck, vt) is Some(pointee) and hir.is_place(&ck.hir, &ck.ts, v) {
+    if control.mut_ref_pointee(&mut ck.ts, vt) is Some(pointee) and
+        hir.is_place(&ck.hir, &ck.ts, v) {
         let vsp = stmts.hspan(ck, v)
         if methods.unique_reason(ck, v)? is Some(reason) {
             let mk = vectors.buf_mark(ck)
@@ -1407,12 +1434,12 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
                 state.say(ck, "or constant (decisions D-134, D-139)")?
                 let help = vectors.buf_take_from(ck, mk3)
                 error2(ck, "C008", msg, span, label, t.op_span, sec, help)?
-                return expr.err_expr(ck, span)
+                return expr.err_expr(&mut ck.hir, span)
             }
             let h8_73 = pat_support.local_ty(ck, l)
             return mk_local_ref(ck, h8_73, span, l)
         }
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     if get_closure_topic(bc) is Some(ct) and ct.hygiene == hyg {
         closure_topic_add_use(bc)
@@ -1424,7 +1451,7 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
         let sec = txt(ck, "the pipeline whose value `_` would be")?
         let help = topic_capture_help(ck, ct)?
         error2(ck, "T035", msg, span, label, ct.op_span, sec, help)?
-        return expr.err_expr(ck, span)
+        return expr.err_expr(&mut ck.hir, span)
     }
     let msg = txt(ck, "`_` is not a value outside the right-hand side of a pipeline")?
     let label = txt(ck, "`_` is not a variable")?
@@ -1440,7 +1467,7 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, span: Span, hyg: u32) A
     state.say(ck, "in a pattern (decisions D-133)")?
     let help = vectors.buf_take_from(ck, mk3)
     control.error(ck, "T034", msg, span, label, help)?
-    expr.err_expr(ck, span)
+    expr.err_expr(&mut ck.hir, span)
 }
 
 /// The literal topic `k` at a `_` that is borrowed (`&_`, `&mut _`;
@@ -1460,13 +1487,13 @@ pub fn literal_topic_place(
         let c = helpers.copy_literal(&mut ck.hir, lit, span)?
         var init = rc.materialize(ck, bc, c, hint)?
         let h8_74 = hty_of(ck, init)
-        if core.is_err(h8_74) { return expr.err_expr(ck, span) }
+        if core.is_err(h8_74) { return expr.err_expr(&mut ck.hir, span) }
         if helpers.is_literal_topic(&ck.hir, init) {
             init = helpers.copy_literal(&mut ck.hir, init, t.lhs_span)?
         }
         let h8_75 = hty_of(ck, init)
         let l = new_local(ck, bc, "_", h8_75, false, t.lhs_span)?
-        set_local_topic(ck, l)
+        set_local_topic(&mut ck.hir, l)
         set_topic_depth(bc, l, t.defer_depth)?
         topic_set_local(bc, k, l, init)
         local = Some(l)
@@ -1491,7 +1518,7 @@ pub fn topic_capture_help(ck: &mut Checker, t: Topic) Abort!Text {
         ck,
         "a closure sees only its explicit captures (spec 3.3): bind the value first, `let v = ",
     )?
-    if text_has_newline(ck, t.lhs_text) or text_chars(ck, t.lhs_text) > 40 {
+    if text_has_newline(&mut ck.ds, t.lhs_text) or text_chars(&mut ck.ds, t.lhs_text) > 40 {
         state.say(ck, "...")?
     } else {
         push_text(ck, t.lhs_text)?
@@ -1532,7 +1559,7 @@ pub fn report_unused_topic(ck: &mut Checker, b: ast.Binary, op_span: Span) Abort
     let rhs = helpers.unparen(&ck.ast, b.rhs)
     let rsp = expr.node_span(ck, rhs)
     let text = source_text_of(ck, rsp)?
-    let short = not text_has_newline(ck, text) and text_chars(ck, text) <= 40
+    let short = not text_has_newline(&mut ck.ds, text) and text_chars(&mut ck.ds, text) <= 40
     let mk3 = vectors.buf_mark(ck)
     var done = false
     if short {
@@ -1663,9 +1690,9 @@ pub fn hty_of(ck: &mut Checker, h: HId) TypeId {
 }
 
 // TEMP(8l): mk_let_bind (8l's stand-in; the owning slice replaces it)
-pub fn mk_let_bind(ck: &mut Checker, sp: Span, ty: TypeId, l: LocalId, value: HId) Abort!HStmtId {
-    let pat = ck.hir.add_pat(sp, ty, hir.HPatKind.Bind(hir.HPatBind { local: l }))?
-    ck.hir.add_stmt(sp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: value }))
+pub fn mk_let_bind(h: &mut Hir, sp: Span, ty: TypeId, l: LocalId, value: HId) Abort!HStmtId {
+    let pat = h.add_pat(sp, ty, hir.HPatKind.Bind(hir.HPatBind { local: l }))?
+    h.add_stmt(sp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: value }))
 }
 
 // TEMP(8l): mk_local_ref (8l's stand-in; the owning slice replaces it)
@@ -1675,17 +1702,17 @@ pub fn mk_local_ref(ck: &mut Checker, ty: TypeId, sp: Span, l: LocalId) Abort!HI
 
 // option_payload (implemented: a type query)
 // `T.variant_payload(t, T.SOME_VARIANT)`: the non-null `*T` of `?*T` too.
-pub fn option_payload(ck: &mut Checker, t: TypeId) ?TypeId {
-    if not types.is_option(&ck.ts, t) { return None }
-    match ck.ts.kind(t) {
-        Ty.RawPtr(_) => return match types.variant_payload_mk(&mut ck.ts, t, types.SOME_VARIANT) {
+pub fn option_payload(ts: &mut Types, t: TypeId) ?TypeId {
+    if not types.is_option(ts, t) { return None }
+    match ts.kind(t) {
+        Ty.RawPtr(_) => return match types.variant_payload_mk(ts, t, types.SOME_VARIANT) {
             Ok(x) => x,
             Err(_) => None,
         },
         _ => {},
     }
-    match ck.ts.enum_of(t) {
-        Some(en) => if en.args.len > 0 { Some(ck.ts.elem(en.args, 0)) } else { None },
+    match ts.enum_of(t) {
+        Some(en) => if en.args.len > 0 { Some(ts.elem(en.args, 0)) } else { None },
         None => None,
     }
 }
@@ -1731,8 +1758,8 @@ pub fn push_text(ck: &mut Checker, t: Text) Abort!void {
 }
 
 // source_is: `source_text(sp) == x`.
-pub fn source_is(ck: &mut Checker, sp: Span, x: []u8) bool {
-    pattern.source_text(&ck.ds, sp) == x
+pub fn source_is(ds: &mut Diagnostics, sp: Span, x: []u8) bool {
+    pattern.source_text(ds, sp) == x
 }
 
 // source_text_of: `source_text(sp)` as a diagnostics text.
@@ -1747,14 +1774,14 @@ pub fn source_text_of(ck: &mut Checker, sp: Span) Abort!Text {
 }
 
 // text_has_newline: `"\n" in t`.
-pub fn text_has_newline(ck: &mut Checker, t: Text) bool {
-    std.mem.index_of(u8, ck.ds.get_text(t), 10).is_some()
+pub fn text_has_newline(ds: &mut Diagnostics, t: Text) bool {
+    std.mem.index_of(u8, ds.get_text(t), 10).is_some()
 }
 
 // text_chars: `len(t)` (code points: bytes that do not continue a UTF-8 sequence).
-pub fn text_chars(ck: &mut Checker, t: Text) u32 {
+pub fn text_chars(ds: &mut Diagnostics, t: Text) u32 {
     var n: u32 = 0
-    for b in ck.ds.get_text(t) { if (b & 0xc0) != 0x80 { n = n +% 1 } }
+    for b in ds.get_text(t) { if (b & 0xc0) != 0x80 { n = n +% 1 } }
     n
 }
 
@@ -1764,13 +1791,13 @@ pub fn constrained_misuse(ck: &mut Checker, t: TypeId, what: []u8, sp: Span) Abo
 }
 
 // TEMP(8l): type_arg (8l's stand-in; the owning slice replaces it)
-pub fn type_arg(ck: &mut Checker, t: TypeId, i: u32) TypeId {
-    let args = match ck.ts.enum_of(t) {
+pub fn type_arg(ts: &mut Types, t: TypeId, i: u32) TypeId {
+    let args = match ts.enum_of(t) {
         Some(e) => e.args,
         None => return core.ERR,
     }
     if i >= args.len { return core.ERR }
-    ck.ts.elem(args, i)
+    ts.elem(args, i)
 }
 
 // instance_error_set: 8i's sema.error_sets.
@@ -1779,8 +1806,8 @@ pub fn instance_error_set(ck: &mut Checker, t: TypeId) bool {
 }
 
 // TEMP(8l): is_copyable (delegates to the real code)
-pub fn is_copyable(ck: &mut Checker, t: TypeId) bool {
-    match types.is_copyable(&mut ck.ts, t) {
+pub fn is_copyable(ts: &mut Types, t: TypeId) bool {
+    match types.is_copyable(ts, t) {
         Ok(b) => b,
         Err(_) => true,
     }
@@ -1829,21 +1856,14 @@ pub fn mk_opaque(ck: &mut Checker, t: TypeId, sp: Span, arg: ?HId) Abort!HId {
     if arg is Some(a) {
         moves.push(a)?
     }
-    mk_opaque_in(ck, t, sp, moves.as_slice())
+    mk_opaque_in(&mut ck.hir, t, sp, moves.as_slice())
 }
 
 // TEMP(8l): mk_block (8l's stand-in; the owning slice replaces it)
-pub fn mk_block(
-    ck: &mut Checker,
-    t: TypeId,
-    sp: Span,
-    st: ?HStmtId,
-    tail: ?HId,
-    end: Span,
-) Abort!HId {
+pub fn mk_block(h: &mut Hir, t: TypeId, sp: Span, st: ?HStmtId, tail: ?HId, end: Span) Abort!HId {
     match st {
-        Some(x) => mk_block_run(ck, t, sp, &[x], tail, end),
-        None => mk_block_run(ck, t, sp, &[], tail, end),
+        Some(x) => mk_block_run(h, t, sp, &[x], tail, end),
+        None => mk_block_run(h, t, sp, &[], tail, end),
     }
 }
 
@@ -1877,15 +1897,15 @@ pub fn is_builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym) bo
 }
 
 // TEMP(8l): set_block_tail (8l's stand-in; the owning slice replaces it)
-pub fn set_block_tail(ck: &mut Checker, b: HId, t: HId) void {
-    if ck.hir.expr_mut(b) is Some(x) and &mut x.kind is hir.HExprKind.Block(blk) {
+pub fn set_block_tail(h: &mut Hir, b: HId, t: HId) void {
+    if h.expr_mut(b) is Some(x) and &mut x.kind is hir.HExprKind.Block(blk) {
         blk.tail = Some(t)
     }
 }
 
 // `b.end_span` of an HIR block (its span for any other expression).
-pub fn block_end(ck: &mut Checker, b: HId) Span {
-    match ck.hir.expr(b) {
+pub fn block_end(h: &mut Hir, b: HId) Span {
+    match h.expr(b) {
         Some(x) => match x.kind {
             hir.HExprKind.Block(blk) => blk.end_span,
             _ => x.span,
@@ -1908,8 +1928,8 @@ pub fn push_literal_topic(ck: &mut Checker, sp: Span, h: HId) Abort!void {
 }
 
 // TEMP(8l): set_local_topic (8l's stand-in; the owning slice replaces it)
-pub fn set_local_topic(ck: &mut Checker, l: LocalId) void {
-    if ck.hir.local_mut(l) is Some(x) {
+pub fn set_local_topic(h: &mut Hir, l: LocalId) void {
+    if h.local_mut(l) is Some(x) {
         x.topic = true
     }
 }
