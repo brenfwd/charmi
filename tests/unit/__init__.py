@@ -20,9 +20,9 @@ if os.environ.get("CHARMI_UNIT_CACHE_DIR", "") == "":
     from tests import compiler as _compiler
 
     _compiler.pin_tool_caches()
-    _cache = _compiler.private_tmpdir("unit-cache-")
-    # every test's mkdtemp/TemporaryDirectory lands in the per-run dir too: a killed run leaks nothing in /tmp
-    os.environ["TMPDIR"] = tempfile.tempdir = os.path.join(_cache, "tmp")
-    os.makedirs(tempfile.tempdir)
+    # every test's mkdtemp/TemporaryDirectory lands in the per-run dir: a killed run leaks nothing in /tmp
+    # (under a runner that already made one, that dir is shared); the build cache lives inside it
+    _compiler.use_private_tmp("unit-")
+    _cache = tempfile.mkdtemp(prefix="cache-")
     os.environ["CHARMI_UNIT_CACHE_DIR"] = _cache
     os.environ["XDG_CACHE_HOME"] = _cache
