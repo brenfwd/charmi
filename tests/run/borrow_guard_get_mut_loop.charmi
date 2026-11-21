@@ -1,0 +1,103 @@
+// A `&mut` taken once from a lock guard (`let list = g.get_mut()`) serves a
+// whole loop of `&mut self` calls: `List.remove`, `try_push`, `pop`, `clear`
+// keep nothing of their receiver.  Before, two false positives refused it:
+// * a callee reading or writing a slot through a raw pointer (`buf.at(i).read()`)
+//   counted as keeping the receiver (`find_byte_ptrs` saw no safe use of `*p`);
+// * a kept argument's own loans were stored behind the argument itself -- a
+//   self-referential store no callee can make (D-2140) -- so the guard the
+//   `&mut` came from held them until `unlock`.
+// The case that must still be refused: tests/reject/borrow_guard_get_mut_refused.
+// expect-output:
+// 2 c a
+// 3
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+import std.sync.Mutex
+
+const Entry = linear struct {
+    pub const DISPOSABLE: bool = true
+    name: List(u8),
+    tag: *mut u8,
+
+    pub fn deinit(self: Self) void {
+        let Entry { name, tag: _ } = self
+        name.deinit()
+    }
+}
+
+fn drop_oldest(list: &mut List(Entry)) bool {
+    match list.remove(0) {
+        Some(oldest) => {
+            oldest.deinit()
+            true
+        },
+        None => false,
+    }
+}
+
+// Keeps at most `cap` entries, the oldest dropped first.
+fn put(m: &Mutex(List(Entry)), alloc: mem.Allocator, name: []u8, tag: *mut u8, cap: usize) bool {
+    var copy = List(u8).init(alloc)
+    if copy.extend_from_slice(name) is Err(_) {
+        copy.deinit()
+        return false
+    }
+    var g = m.lock()
+    defer g.unlock()
+    let list = g.get_mut()
+    while list.len() >= cap {
+        if not drop_oldest(list) { break }
+    }
+    match list.try_push(Entry { name: copy, tag: tag }) {
+        Ok(_) => true,
+        Err(lost) => {
+            let (_, back) = lost
+            back.deinit()
+            false
+        },
+    }
+}
+
+fn drain_bytes(m: &Mutex(List(u8))) usize {
+    var g = m.lock()
+    defer g.unlock()
+    let list = g.get_mut()
+    var n: usize = 0
+    while list.pop() is Some(_) { n = n +% 1 }
+    list.clear()
+    n
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let alloc = heap.page()
+    var byte: u8 = 0
+    let tag = &mut byte as *mut u8
+    let m = Mutex(List(Entry)).init(List(Entry).init(alloc))
+    defer m.deinit()
+    _ = put(&m, alloc, "a", tag, 2)
+    _ = put(&m, alloc, "b", tag, 2)
+    _ = put(&m, alloc, "c", tag, 2)
+    _ = put(&m, alloc, "a", tag, 2)
+    {
+        var g = m.lock()
+        defer g.unlock()
+        let list = g.get()
+        let first = list.get(0) ?? return Ok()
+        let second = list.get(1) ?? return Ok()
+        io.println(
+            &mut env.stdout(),
+            "{} {} {}",
+            list.len(),
+            first.name.as_slice(),
+            second.name.as_slice(),
+        )?
+    }
+    let bytes = List(u8).from_slice(alloc, "xyz")?
+    let b = Mutex(List(u8)).init(bytes)
+    defer b.deinit()
+    io.println(&mut env.stdout(), "{}", drain_bytes(&b))?
+    Ok()
+}
