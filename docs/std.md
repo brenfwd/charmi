@@ -1980,7 +1980,7 @@ let transcript = link.reading.sum.digest()
 ## Command lines: `std.cli` (phase 11u, D-1800..D-1812)
 
 A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports
-errors in the user's terms.  It returns a `cli.Parsed(T)`: linear, `deinit` frees what the options hold (a list's slice, the `--config` text), the value is `.value`; options that hold none are `cli.parse(T, &env).into_plain()` (a compile error otherwise).  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
+errors in the user's terms.  It returns a `cli.Parsed(T)`: linear, `deinit` frees what the options hold (a list's slice, the `--config` text), read it with `.get()`, a borrow of the `Parsed` (a view read from it cannot outlive `deinit`); options that hold none are `cli.parse(T, &env).into_plain()` (a compile error otherwise).  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
 and type cannot say:
 
 ```charmi
@@ -2077,7 +2077,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
 
   let parsed = cli.parse(Opts, &env)   // `Client` has a list: `parsed` owns it
   defer parsed.deinit()
-  match parsed.value.cmd {
+  match parsed.get().cmd {
       None => simulate(),          // `raft_kv` alone
       Some(.Serve(s)) => serve(s),
       Some(.Client(c)) => client(c),
@@ -2112,7 +2112,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
 
   let argv = Argv { words: &["srv", "--port", "70000", "site"], env: &[] }
   match cli.try_parse(Config, &argv, env.allocator()) {
-      Ok(cfg) => { defer cfg.deinit(); run(&cfg.value) },
+      Ok(cfg) => { defer cfg.deinit(); run(cfg.get()) },
       Err(e) => e.write_to(dyn io.Writer(&mut out))?,   // `Kind.Help`: call `cli.write_help` instead
   }
   ```
