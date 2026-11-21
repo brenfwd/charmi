@@ -23,6 +23,11 @@ const Words = struct {
 
 fn longest(a: []u8, b: []u8) []u8 { if a.len >= b.len { a } else { b } }  // no lifetimes to write
 
+const NAMES: [_][]u8 = ["zero", "one"]
+
+// `&"many"` borrows a constant: it is a static, so `name` may return it.
+fn name(k: usize) &[]u8 { NAMES.get(k) ?? &"many" }
+
 fn bump_all(xs: &mut List(u32)) void {
     for x in xs.iter_mut() { *x = *x +% 1 }
 }
@@ -42,6 +47,7 @@ pub fn main(env: Env) !void {
     let first = xs.first()  // a shared borrow ...
     out.println("first: {}", *(first ?? &0))?  // ... that ends after its last use
     bump_all(&mut xs)  // so an exclusive borrow is fine here
+    out.println("names: {} {}", *name(1), *name(7))?
     for x in xs.iter() { out.println("after bump: {}", *x)? }
     Ok()
 }
@@ -51,6 +57,7 @@ pub fn main(env: Env) !void {
 $ charmi run 19-borrows-and-views.charmi
 longest word: quick
 first: 1
+names: one many
 after bump: 2
 after bump: 3
 ```
@@ -59,6 +66,7 @@ after bump: 3
   parameter.
 - Any type with `fn next(self: &mut Self) ?T` can be used in a `for` loop.
 - Borrows end at their last use, not at the end of the scope.
+- `&"many"` and `&0` borrow constants, which are promoted to read-only statics: `name` may return one.
 - `*(first ?? &0)` reads through the reference, with `&0` as a fallback for the empty list.
 
 Previous: [Linear types and defer](18-linear-types-and-defer.md) | [Index](README.md) | Next: [Allocators, Box and Shared](20-allocators.md)
