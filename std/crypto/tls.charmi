@@ -15,6 +15,9 @@ pub const Insecure = config.Insecure
 pub const ServerBuilder = config.ServerBuilder
 pub const ServerConfig = config.ServerConfig
 pub const TlsError = error.TlsError
+pub const FileCause = error.FileCause
+pub const FileFailure = error.FileFailure
+pub const PemFile = error.PemFile
 pub const Peer = types.Peer
 pub const PeerVerifier = types.PeerVerifier
 pub const Version = types.Version
@@ -97,6 +100,8 @@ import std.crypto.x509.VerifyReason
 import std.env.Env
 import std.event.Events
 import std.event.Poller
+import std.fs
+import std.fs.Fs
 import std.io.IoError
 import std.mem
 import std.net as net_mod
@@ -106,7 +111,10 @@ import std.net.TcpStream
 import std.netcap
 import std.pipe
 import std.pipe.tls as pipe_tls
+import std.process
+import std.str.String
 import std.testing
+import std.thread
 import std.time.Duration
 
 const Allocator = mem.Allocator
@@ -852,3 +860,206 @@ fn is_target_error(r: TlsError!stream.Stream(TcpStream)) bool {
 }
 
 const Lines = pipe.Stack(struct { pub framing: pipe.Lines(64) })
+
+// -- follow-ups: certificate files, a server thread over loopback ------------------------------
+
+// A path in /tmp unique to this process: `/tmp/charmi-tls-<pid>-<name>`.
+fn temp_path(alloc: Allocator, comptime name: []u8) mem.AllocError!String {
+    fmt("/tmp/charmi-tls-{}-{}", process.id(), Str.lit(name)).to_string(alloc)
+}
+
+// Whether a failed config names `file` and the `cause` kind (`true` for a read failure).
+fn file_failure_is(r: TlsError!ServerConfig, file: PemFile, read: bool) bool {
+    match r {
+        Ok(cfg) => {
+            cfg.deinit()
+            false
+        },
+        Err(TlsError.File(f)) => f.file == file and (f.cause is FileCause.Read(_)) == read,
+        Err(_) => false,
+    }
+}
+
+// Writes the test leaf's chain and key to `cert` and `key`, then: the files make a server that
+// handshakes; a missing key, a key where the chain belongs and a chain where the key belongs each
+// name the file at fault.
+fn check_pem_files(files: &Fs, alloc: Allocator, cert: []u8, key: []u8) TlsError!bool {
+    files.write_file(cert, td.LEAF).map_err(TlsError.Io)?
+    files.write_file(key, td.EC_PKCS8).map_err(TlsError.Io)?
+    let scfg = ServerConfig.from_pem_files_in(files, alloc, cert, key)?
+    defer scfg.deinit()
+    let ccfg = client_trusting(alloc, td.CA).map_err(TlsError.Crypto)?
+    defer ccfg.deinit()
+    let served = is_ok(handshake_result(&ccfg, &scfg, "web.example.org"))
+    let missing = ServerConfig.from_pem_files_in(files, alloc, cert, "/nonexistent/charmi-key.pem")
+    let swapped = ServerConfig.from_pem_files_in(files, alloc, key, key)
+    let no_key = ServerConfig.from_pem_files_in(files, alloc, cert, cert)
+    let key_missing = file_failure_is(missing, PemFile.Key, true)
+    let chain_bad = file_failure_is(swapped, PemFile.Certificate, false)
+    let key_bad = file_failure_is(no_key, PemFile.Key, false)
+    Ok(served and key_missing and chain_bad and key_bad)
+}
+
+test "a server config from PEM files handshakes, and a bad file names itself" (alloc: Allocator) {
+    let files = fs.make_fs()
+    defer fs.retire_fs(files)
+    let cert = temp_path(alloc, "cert.pem")?
+    defer cert.deinit()
+    let key = temp_path(alloc, "key.pem")?
+    defer key.deinit()
+    let r = check_pem_files(&files, alloc, cert.as_bytes(), key.as_bytes())
+    let _ = files.remove_file(cert.as_bytes())
+    let _ = files.remove_file(key.as_bytes())
+    testing.expect(r?)?
+}
+
+test "a missing certificate file says which file and what to check" (alloc: Allocator) {
+    let files = fs.make_fs()
+    defer fs.retire_fs(files)
+    let r = ServerConfig.from_pem_files_in(
+        &files,
+        alloc,
+        "/nonexistent/c.pem",
+        "/nonexistent/k.pem",
+    )
+    let failed: TlsError!void = match r {
+        Ok(cfg) => {
+            cfg.deinit()
+            Ok()
+        },
+        Err(e) => Err(e),
+    }
+    testing.expect(
+        failure_says(alloc, failed, "certificate chain file", "this process may read it"),
+    )?
+}
+
+// The server half of the loopback test, run on its own thread: accepts one connection, completes
+// the handshake, echoes what it reads once and closes with close_notify.
+fn serve_one_echo(scfg: &ServerConfig, listener: TcpListener) TlsError!usize {
+    var l = listener
+    let accepted = l.accept()
+    l.close()
+    let tcp = match accepted {
+        Ok(t) => t,
+        Err(e) => return Err(TlsError.Io(e)),
+    }
+    var s = scfg.accept(TcpStream, tcp)?
+    defer s.close()
+    var buf: [64]u8 = [0u8] ** 64
+    let n = s.recv(&mut buf)?
+    let _ = s.send(buf.slice(0, n) ?? "")?
+    Ok(n)
+}
+
+const SERVER_STACK: usize = 512 * 1024
+
+// The client half: handshakes over `tcp`, sends `message`, reads the echo into `buf`; gives the
+// byte counts sent and read.
+fn echo_through(ccfg: &ClientConfig, tcp: TcpStream, message: []u8, buf: []mut u8) TlsError!(
+    usize,
+    usize,
+) {
+    var s = ccfg.connect(TcpStream, tcp, "web.example.org")?
+    defer s.close()
+    let sent = s.send(message)?
+    let got = s.recv(buf)?
+    Ok((sent, got))
+}
+
+test "a blocking Stream echoes over loopback TCP with a server thread" (alloc: Allocator) {
+    var net = netcap.make_net()
+    defer netcap.retire_net(net)
+    let scfg = server_pem(alloc)?
+    defer scfg.deinit()
+    let ccfg = client_trusting(alloc, td.CA)?
+    defer ccfg.deinit()
+    var listener = TcpListener.bind(&net, "127.0.0.1:0")?
+    // The client's TCP connect completes in the listen backlog, before the server thread accepts.
+    let dialed = match listener.local_addr() {
+        Ok(addr) => TcpStream.connect(&net, addr),
+        Err(e) => Err(e),
+    }
+    let tcp = match dialed {
+        Ok(t) => t,
+        Err(e) => {
+            listener.close()
+            return Err(e)
+        },
+    }
+    let scope = thread.Scope.init(alloc)
+    let spawned = scope.spawn(SERVER_STACK, fn |&scfg, listener| () TlsError!usize {
+        serve_one_echo(&scfg, listener)
+    })
+    // Not `spawn_or_defer`: a server run at `join` would never answer the client's handshake.  With
+    // no thread, the client hangs up first, so the server run inline sees the close and returns.
+    let server = match spawned {
+        Ok(h) => h,
+        Err((e, run_inline)) => {
+            tcp.close()
+            let _ = run_inline()
+            scope.close()
+            return Err(e)
+        },
+    }
+    let message = "over the wire"
+    var buf: [64]u8 = [0u8] ** 64
+    let client = echo_through(&ccfg, tcp, message, &mut buf)
+    let echoed = server.join()
+    scope.close()
+    let (sent, got) = client?
+    testing.expect(sent == message.len and echoed? == message.len)?
+    testing.expect(buf.slice(0, got) == message.slice(0, message.len))?
+}
+
+// -- session cache ------------------------------------------------------------------------
+
+// A client trusting the test CA that keeps up to `n` sessions.
+fn client_caching(alloc: Allocator, n: usize) CryptoError!ClientConfig {
+    let roots = Roots.from_pem(td.CA)?
+    ClientConfig.builder(alloc).roots(roots).session_cache(n).build()
+}
+
+// One connection: the handshake, then a reply that carries the server's session ticket to the
+// client (TLS 1.3 sends tickets after the handshake).  Whether the handshake was a resumption.
+fn connect_and_reply(ccfg: &ClientConfig, scfg: &ServerConfig) TlsError!bool {
+    let pair = connect_pair(ccfg, scfg, "web.example.org")?
+    let (c0, s0) = pair
+    var client = c0
+    var server = s0
+    let r = reply_once(&mut client, &mut server)
+    let resumed = client.resumed() and server.resumed()
+    client.deinit()
+    server.deinit()
+    r?
+    Ok(resumed)
+}
+
+fn reply_once(client: &mut Session, server: &mut Session) TlsError!void {
+    handshake_both(client, server)?
+    let _ = server.write("ok")?
+    shuttle(server, client)?
+    var buf: [8]u8 = [0u8] ** 8
+    let got = client.read(&mut buf)?
+    if not is_done(got, 2) { return Err(TlsError.Closed) }
+    Ok()
+}
+
+test "a session cache resumes the next connection to the same server" (alloc: Allocator) {
+    let scfg = server_pem(alloc)?
+    defer scfg.deinit()
+    let ccfg = client_caching(alloc, 4)?
+    defer ccfg.deinit()
+    testing.expect(not connect_and_reply(&ccfg, &scfg)?)?
+    testing.expect(connect_and_reply(&ccfg, &scfg)?)?
+    testing.expect(connect_and_reply(&ccfg, &scfg)?)?
+}
+
+test "without a session cache every connection is a full handshake" (alloc: Allocator) {
+    let scfg = server_pem(alloc)?
+    defer scfg.deinit()
+    let ccfg = client_trusting(alloc, td.CA)?
+    defer ccfg.deinit()
+    testing.expect(not connect_and_reply(&ccfg, &scfg)?)?
+    testing.expect(not connect_and_reply(&ccfg, &scfg)?)?
+}

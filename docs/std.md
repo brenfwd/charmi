@@ -949,9 +949,13 @@ pub import std.crypto.tls
 // The sans-io core: a Session over memory BIOs; configs are immutable and cheap to clone.
 let ccfg = tls.ClientConfig.default(alloc)?                       // system roots, SNI, host check
 let scfg = tls.ServerConfig.from_pem(alloc, cert_pem, key_pem)?   // a server in one line
+let scfg = tls.ServerConfig.from_pem_files(env, "cert.pem", "key.pem")?   // from disk; a bad file is
+// TlsError.File(f): f.file is PemFile.Certificate or .Key, f.cause Read(IoError) or Parse(CryptoError)
 let mut client = ccfg.session("example.com")?                     // feed / take_output / read / write
 // Enterprise options are builder calls: .roots(r) .identity(id) .alpn(&["h2"]) .min_version(..)
 // .client_auth(ClientAuth.Require(roots)) .identity_for("host", id) .peer_verifier(hook)
+// Resumption: ClientConfig.builder(alloc).session_cache(64) keeps sessions by server name (off by default:
+// it lets a server link a client's connections); session.resumed() / stream.resumed() say a handshake resumed.
 // One line to a server: let mut s = tls.connect(env, "example.com:443")?   // blocking, io.Reader/io.Writer
 // Poller loops: tls.Conn.new(alloc, session, tcp)?; conn.register(&mut poller, TOKEN)?; conn.on_ready(..)?
 // std.pipe: std.pipe.tls.Layer sits between the transport and a pipe.Stack (TLS records reframe bytes).

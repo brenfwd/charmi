@@ -17,6 +17,10 @@ import std.crypto.error
 import std.crypto.error.CryptoError
 import std.crypto.keys.PrivateKey
 import std.crypto.pem
+import std.crypto.tls.cache.SessionCache
+import std.crypto.tls.error.FileCause
+import std.crypto.tls.error.FileFailure
+import std.crypto.tls.error.PemFile
 import std.crypto.tls.error.TlsError
 import std.crypto.tls.session.Session
 import std.crypto.tls.stream.Stream
@@ -29,6 +33,9 @@ import std.crypto.tls.types.Version
 import std.crypto.x509.Cert
 import std.crypto.x509.Chain
 import std.crypto.x509.Roots
+import std.env.Env
+import std.fs.Fs
+import std.io.IoError
 import std.mem
 import std.sys
 import std.testing
@@ -195,6 +202,7 @@ pub const ClientConfig = @send(true) @sync(true) linear struct {
             max: Version.Tls13,
             verify: true,
             verifier: None,
+            cache: 0,
             failed: None,
         }
     }
@@ -243,6 +251,7 @@ pub const ClientBuilder = linear struct {
     max: Version,
     verify: bool,
     verifier: ?PeerVerifier,
+    cache: usize,
     failed: ?CryptoError,
 
     /// Trust these roots instead of the system's.
@@ -295,14 +304,34 @@ pub const ClientBuilder = linear struct {
         b
     }
 
+    /// Keep up to `n` sessions (by server name) to resume: a later connection to the same server
+    /// skips the certificate exchange and its signatures (`Session.resumed()` says it did).  Off by
+    /// default, as resumption lets a server link a client's connections.  Connections to an IP
+    /// address send no server name, so they are not resumed.
+    pub fn session_cache(self: Self, n: usize) ClientBuilder {
+        var b = self
+        b.cache = n
+        b
+    }
+
     /// The doorway to turning verification off.  The name is the warning.
     pub fn insecure(self: Self) Insecure { Insecure { builder: self } }
 
     /// The configuration, or why it cannot be made.
     pub fn build(self: Self) CryptoError!ClientConfig {
-        let ClientBuilder { alloc, roots, identity, alpn, min, max, verify, verifier, failed } =
-            self
-        build_client(alloc, roots, identity, alpn, min, max, verify, verifier, failed)
+        let ClientBuilder {
+            alloc,
+            roots,
+            identity,
+            alpn,
+            min,
+            max,
+            verify,
+            verifier,
+            cache,
+            failed,
+        } = self
+        build_client(alloc, roots, identity, alpn, min, max, verify, verifier, cache, failed)
     }
 }
 
@@ -330,6 +359,7 @@ fn build_client(
     max: Version,
     verify: bool,
     verifier: ?PeerVerifier,
+    cache: usize,
     failed: ?CryptoError,
 ) CryptoError!ClientConfig {
     let ctx = client_context(&roots, &identity, &alpn, min, max, verify, failed)
@@ -337,7 +367,7 @@ fn build_client(
     if identity is Some(x) { x.deinit() }
     alpn.deinit()
     match ctx {
-        Ok(p) => client_with_state(p, alloc, verifier),
+        Ok(p) => client_with_state(p, alloc, verifier, cache),
         Err(e) => Err(e),
     }
 }
@@ -368,12 +398,14 @@ fn client_with_state(
     ctx: *mut c.SSL_CTX,
     alloc: Allocator,
     verifier: ?PeerVerifier,
+    cache: usize,
 ) CryptoError!ClientConfig {
     let shared = match Shared.create(
         alloc,
         List(u8).init(alloc),
         List(SniEntry).init(alloc),
         verifier,
+        SessionCache.new(alloc, cache),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -381,7 +413,38 @@ fn client_with_state(
             return Err(e)
         },
     }
+    if cache > 0 {
+        // The client keeps the sessions itself (aws-lc never looks one up for a client): every new
+        // session or ticket goes to `keep_session`, and `Session.open` offers one back.
+        // SAFETY: `ctx` is live; the callback reads the shared state each session holds.
+        unsafe {
+            let _ = cs.SSL_CTX_set_session_cache_mode(
+                ctx,
+                cs.SSL_SESS_CACHE_CLIENT | cs.SSL_SESS_CACHE_NO_INTERNAL,
+            )
+            cs.SSL_CTX_sess_set_new_cb(ctx, keep_session)
+        }
+    }
     Ok(ClientConfig { ctx: ctx, shared: shared })
+}
+
+// aws-lc's new-session callback (clients with a session cache): keeps the session under the server
+// name the connection sent.  1: the cache took over aws-lc's reference.
+extern "c" fn keep_session(ssl: ?*mut c.ssl_st, session: ?*mut c.ssl_session_st) i32 {
+    let s = ssl ?? return 0
+    let kept = session ?? return 0
+    // SAFETY: `s` is the live connection the session was made on.
+    let conn = unsafe { @bit_cast(*c.SSL, s) }
+    let shared = types.of_session(conn) ?? return 0
+    // SAFETY: `conn` is live; the name is a NUL-terminated string it owns (NULL: no name was sent).
+    let name = unsafe { cs.SSL_get_servername(conn, cs.TLSEXT_NAMETYPE_host_name) } ?? return 0
+    let text = unsafe { @bit_cast(*u8, name) }
+    // SAFETY: `text` is the NUL-terminated server name aws-lc returned for this live `conn`.
+    let len = unsafe { sys.strlen(text) }
+    // SAFETY: `len` readable bytes at `text`.
+    let host = unsafe { mem.from_raw_parts(u8, text, len) }
+    // SAFETY: a `ssl_session_st` is the `SSL_SESSION` aws-lc hands over.
+    if shared.sessions.put(host, unsafe { @bit_cast(*mut c.SSL_SESSION, kept) }) { 1 } else { 0 }
 }
 
 fn client_setup(
@@ -428,6 +491,41 @@ pub const ServerConfig = @send(true) @sync(true) linear struct {
     pub fn from_pem(alloc: Allocator, cert_pem: []u8, key_pem: []u8) CryptoError!ServerConfig {
         let id = Identity.from_pem(alloc, cert_pem, key_pem)?
         ServerConfig.builder(alloc).identity(id).build()
+    }
+
+    /// A server from a PEM chain file (leaf first) and an unencrypted PEM key file: TLS 1.3, no
+    /// client certificate.  `let srv = ServerConfig.from_pem_files(env, "cert.pem", "key.pem")?`
+    pub fn from_pem_files(env: &Env, cert_path: []u8, key_path: []u8) TlsError!ServerConfig {
+        ServerConfig.from_pem_files_in(env.fs(), env.allocator(), cert_path, key_path)
+    }
+
+    /// `from_pem_files` over an explicit filesystem token and allocator.  The key file's bytes are
+    /// zeroed before they are freed.
+    pub fn from_pem_files_in(
+        fs: &Fs,
+        alloc: Allocator,
+        cert_path: []u8,
+        key_path: []u8,
+    ) TlsError!ServerConfig {
+        let cert = read_pem_file(fs, alloc, cert_path, PemFile.Certificate)?
+        let parsed = Chain.from_pem(alloc, cert.as_slice())
+        cert.deinit()
+        let chain = match parsed {
+            Ok(c) => c,
+            Err(e) => return Err(parse_failed(PemFile.Certificate, e)),
+        }
+        let key = match read_key_file(fs, alloc, key_path) {
+            Ok(k) => k,
+            Err(e) => {
+                chain.deinit()
+                return Err(e)
+            },
+        }
+        ServerConfig
+            .builder(alloc)
+            .identity(Identity.new(chain, key))
+            .build()
+            .map_err(TlsError.Crypto)
     }
 
     /// A builder for the rest.
@@ -587,6 +685,47 @@ pub const ServerBuilder = linear struct {
     }
 }
 
+// The bytes of one file of a certificate pair; a failure names which file.
+fn read_pem_file(fs: &Fs, alloc: Allocator, path: []u8, file: PemFile) TlsError!List(u8) {
+    match fs.read_file(alloc, path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            const Failed = Fs.read_file.Error
+            let io = match e {
+                Failed.OutOfMemory => return Err(TlsError.Crypto(pem.oom())),
+                Failed.Os(n) => IoError.Os(n),
+                Failed.Short => IoError.Short,
+                Failed.EndOfStream => IoError.EndOfStream,
+                Failed.WouldBlock => IoError.WouldBlock,
+                Failed.Interrupted => IoError.Interrupted,
+                Failed.BrokenPipe => IoError.BrokenPipe,
+            }
+            Err(TlsError.File(FileFailure { file: file, cause: FileCause.Read(io) }))
+        },
+    }
+}
+
+// An unencrypted private key from a PEM file; the file's bytes are zeroed before they are freed.
+fn read_key_file(fs: &Fs, alloc: Allocator, path: []u8) TlsError!PrivateKey {
+    var text = read_pem_file(fs, alloc, path, PemFile.Key)?
+    let key = PrivateKey.from_pem(text.as_slice())
+    wipe(&mut text)
+    text.deinit()
+    match key {
+        Ok(k) => Ok(k),
+        Err(e) => Err(parse_failed(PemFile.Key, e)),
+    }
+}
+
+fn parse_failed(file: PemFile, e: CryptoError) TlsError {
+    TlsError.File(FileFailure { file: file, cause: FileCause.Parse(e) })
+}
+
+// Zeroes key material read from a file before it is freed.
+fn wipe(text: &mut List(u8)) void {
+    for i in 0..text.len() { text.as_mut_slice()[i] = 0 }
+}
+
 fn release_auth(auth: ClientAuth) void {
     match auth {
         ClientAuth.None => {},
@@ -651,7 +790,7 @@ fn server_with_state(
 ) CryptoError!ServerConfig {
     let wants_alpn = alpn.len() > 0
     let wants_names = names.len() > 0
-    let shared = match Shared.create(alloc, alpn, names, verifier) {
+    let shared = match Shared.create(alloc, alpn, names, verifier, SessionCache.new(alloc, 0)) {
         Ok(s) => s,
         Err(e) => {
             free_ctx(ctx)
