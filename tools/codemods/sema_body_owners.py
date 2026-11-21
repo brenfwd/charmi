@@ -14,6 +14,8 @@ import sys
 
 # A field: (old name, whether it was in `BodyVars` (`bc.v.old`) rather than on `BodyChecker` (`bc.old`), new name).
 Field = tuple[str, bool, str]
+# The names a `BodyChecker` goes by in charmc/src.
+RECEIVERS = r"\b(bc|cb|closure|stand_in_bc)\."
 IN_VARS = True
 ON_CHECKER = False
 
@@ -31,6 +33,25 @@ STAGES: dict[str, dict[str, list[Field]]] = {
             ("block_defers", ON_CHECKER, "block_defers"),
         ],
     },
+    "4a.4": {
+        "places": [
+            ("union_write_target", IN_VARS, "union_write_target"),
+            ("mut_index_target", IN_VARS, "mut_index_target"),
+            ("mut_place_target", IN_VARS, "mut_place_target"),
+            ("index_log_mode", IN_VARS, "index_log_mode"),
+            ("element_method", IN_VARS, "element_method"),
+            ("element_write", IN_VARS, "element_write"),
+            ("index_log", ON_CHECKER, "index_log"),
+        ],
+        "results": [
+            ("result_body", IN_VARS, "body"),
+            ("result_check", IN_VARS, "check"),
+            ("saw_err_exit", IN_VARS, "saw_err_exit"),
+            ("err_exit_span", IN_VARS, "err_exit_span"),
+            ("failed_result_span", IN_VARS, "failed_span"),
+            ("coalesce_rhs", IN_VARS, "coalesce_rhs"),
+        ],
+    },
 }
 
 
@@ -38,8 +59,8 @@ def rewrites(stage: str) -> list[tuple[re.Pattern[str], str]]:
     out = []
     for owner, fields in STAGES[stage].items():
         for old, in_vars, new in fields:
-            prefix = r"\bbc\.v\." if in_vars else r"\bbc\."
-            out.append((re.compile(prefix + old + r"\b(?!\()"), f"bc.{owner}.{new}"))
+            path = RECEIVERS + (r"v\." if in_vars else "") + old + r"\b(?!\()"
+            out.append((re.compile(path), rf"\1.{owner}.{new}"))
     return out
 
 
