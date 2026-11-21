@@ -191,13 +191,23 @@ class CtxTest(unittest.TestCase):
             """))
         code, out = self.run_ctx("todo", "9z")
         self.assertEqual(code, 0)
-        self.assertIn("1 done, 2 open", out)
+        self.assertIn("2 done, 1 open", out)
         self.assertIn("4\t- [ ] 2. open thing", out)
         self.assertIn("with a second line", out)
-        self.assertIn("## Docs", out)
+        self.assertNotIn("partly done", out)  # `[~]` is resolved, not open
         self.assertNotIn("done thing", out)
         _, out = self.run_ctx("todo")
-        self.assertIn("1 done    2 open  docs/checklists/phase9z-demo.md", out)
+        self.assertIn("2 done    1 open  docs/checklists/phase9z-demo.md", out)
+
+    def test_todo_skips_the_archive_but_finds_its_files_by_name(self):
+        os.makedirs(os.path.join(self.root, "docs", "checklists", "archive"))
+        self.write("docs/checklists/archive/phase8q-old.md", "# Old\n- [ ] 1. superseded\n")
+        self.write("docs/checklists/phase9z-demo.md", "# Demo\n- [ ] 1. open\n")
+        _, out = self.run_ctx("todo")
+        self.assertNotIn("phase8q", out)
+        self.assertIn("phase9z-demo.md", out)
+        _, out = self.run_ctx("todo", "8q")
+        self.assertIn("docs/checklists/archive/phase8q-old.md: 0 done, 1 open", out)
 
     def names_fixture(self):
         self.write("src/names.py", "def alpha():\n    pass\n\n\ndef beta():\n    alpha()\n\n\nclass Gamma:\n    pass\n")
