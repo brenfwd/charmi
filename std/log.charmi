@@ -13,9 +13,9 @@
 //     or `Logger.info_struct`/`emit_struct`.
 //   - Pass `log.redact(&secret)` or `log.redacted()` to explicitly log `[REDACTED]` without ever
 //     reading the secret's bytes.
-//   - By default (`Options.redact_sensitive_keys = true`), plain string fields whose key names a
-//     credential (`authorization`, `password`, `secret`, `token`, `api_key`, `bearer`, `cookie`,
-//     `private_key`) are also redacted as `[REDACTED]`.
+//   - By default (`Options.redact_sensitive_keys = true`), fields whose key contains a credential
+//     word (`authorization`, `password`, `secret`, `token`, `api_key`, `bearer`, `cookie`,
+//     `private_key`, case-insensitive: `user_password`, `X-Auth-Token`) are also `[REDACTED]`.
 
 import std.ascii
 import std.crypto.secret.Secret
@@ -182,6 +182,10 @@ pub fn kv(comptime T: type, key: []u8, value: T) Field {
         Field.int(key, value)
     } else if T == isize or T == i32 or T == i16 or T == i8 {
         Field.int(key, value as i64)
+    } else if is_byte_array_ref(T) {
+        // A string literal (`log.kv("method", "get")`) is `&[N]u8`.
+        let bytes: []u8 = value
+        Field.str(key, bytes)
     } else if T.kind_of == .Ref {
         kv(T.child, key, *value)
     } else {
@@ -194,33 +198,49 @@ pub fn kv(comptime T: type, key: []u8, value: T) Field {
     }
 }
 
-/// True when `key` names a common credential/secret field (case-insensitive), used for
-/// defense-in-depth scrubbing of plain string values.
-pub fn is_sensitive_key(key: []u8) bool {
-    eq_ascii_ci(key, "authorization") or
-        eq_ascii_ci(key, "password") or
-        eq_ascii_ci(key, "passwd") or
-        eq_ascii_ci(key, "secret") or
-        eq_ascii_ci(key, "token") or
-        eq_ascii_ci(key, "api_key") or
-        eq_ascii_ci(key, "apikey") or
-        eq_ascii_ci(key, "x-api-key") or
-        eq_ascii_ci(key, "bearer") or
-        eq_ascii_ci(key, "private_key") or
-        eq_ascii_ci(key, "cookie") or
-        eq_ascii_ci(key, "set-cookie")
+fn is_byte_array_ref(comptime T: type) bool {
+    comptime if T.kind_of != .Ref {
+        false
+    } else if T.child.kind_of != .Array {
+        false
+    } else {
+        T.child.child == u8
+    }
 }
 
-fn eq_ascii_ci(a: []u8, b: []u8) bool {
-    if a.len != b.len { return false }
-    var i: usize = 0
-    while i < a.len {
-        let ca = ascii.to_lower(*(a.get(i) ?? &0u8))
-        let cb = ascii.to_lower(*(b.get(i) ?? &0u8))
-        if ca != cb { return false }
-        i += 1
+// Lowercase fragments that mark a key as a credential wherever they occur in it
+// (`password`, `user_password`, `X-Auth-Token`, `client_secret`, `set-cookie`).
+const SENSITIVE_KEY_PARTS: [11][]u8 = [
+    "authorization",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "bearer",
+    "private_key",
+    "cookie",
+]
+
+/// True when `key` contains a common credential/secret word (case-insensitive), used for
+/// defense-in-depth scrubbing of field values: over-redacting `token_count` is the safe failure.
+pub fn is_sensitive_key(key: []u8) bool {
+    for part in SENSITIVE_KEY_PARTS {
+        if contains_ascii_ci(key, part) { return true }
     }
-    true
+    false
+}
+
+// `needle` must be lowercase.
+fn contains_ascii_ci(haystack: []u8, needle: []u8) bool {
+    for start in 0..haystack.len {
+        // `None` once the window runs past the end.
+        let window = haystack.slice(start, start +% needle.len) ?? return false
+        if ascii.eq_ignore_case(window, needle) { return true }
+    }
+    false
 }
 
 /// Configuration for `Logger`.
@@ -371,28 +391,52 @@ fn write_logfmt(
     w.write_all(level.as_str())?
     if opts.clock is Some(c) {
         w.write_all(" ts_ms=")?
-        var tbuf: [20]u8 = [0u8] ** 20
-        w.write_all(num.fmt_u64(&mut tbuf, c.now().nanos() / 1000000))?
+        write_ts_ms(w, c)?
     }
     w.write_all(" msg=")?
     write_logfmt_str(w, msg)?
-    var i: usize = 0
-    while i < fields.len {
-        if fields.get(i) is Some(f) {
-            w.write_all(" ")?
-            w.write_all(f.key)?
-            w.write_all("=")?
-            write_logfmt_value(w, opts.redact_sensitive_keys and is_sensitive_key(f.key), &f.value)?
-        }
-        i += 1
+    for f in fields {
+        w.write_all(" ")?
+        write_logfmt_key(w, f.key)?
+        w.write_all("=")?
+        write_value(
+            w,
+            Format.Logfmt,
+            opts.redact_sensitive_keys and is_sensitive_key(f.key),
+            &f.value,
+        )?
     }
     w.write_all("\n")
 }
 
-fn write_logfmt_value(w: dyn io.Writer, force_redact: bool, @noescape v: &Value) io.IoError!void {
-    if force_redact { return w.write_all("[REDACTED]") }
+fn write_ts_ms(w: dyn io.Writer, c: &time.Clock) io.IoError!void {
+    var tbuf: [20]u8 = [0u8] ** 20
+    w.write_all(num.fmt_u64(&mut tbuf, c.now().nanos() / NANOS_PER_MILLI))
+}
+
+const NANOS_PER_MILLI: u64 = 1000000
+
+// A logfmt key cannot be quoted, so a byte that would end it or start a forged field (space,
+// `=`, `"`, a control or non-ASCII byte) is written as `_`.
+fn write_logfmt_key(w: dyn io.Writer, @noescape key: []u8) io.IoError!void {
+    if key.len == 0 { return w.write_all("_") }
+    for b in key {
+        if needs_quoting_byte(b) { w.write_u8(95)? } else { w.write_u8(b)? }
+    }
+    Ok()
+}
+
+// One field value in `format`; `force_redact` replaces it with `[REDACTED]`.
+fn write_value(
+    w: dyn io.Writer,
+    format: Format,
+    force_redact: bool,
+    @noescape v: &Value,
+) io.IoError!void {
+    let json = format == Format.Json
+    if force_redact { return write_redacted(w, json) }
     match *v {
-        Value.Str(s) => write_logfmt_str(w, s),
+        Value.Str(s) => if json { write_json_str(w, s) } else { write_logfmt_str(w, s) },
         Value.Int(n) => {
             var buf: [num.INT_BUF]u8 = [0u8] ** num.INT_BUF
             w.write_all(num.fmt_int(i64, &mut buf, n, 10, false))
@@ -402,27 +446,37 @@ fn write_logfmt_value(w: dyn io.Writer, force_redact: bool, @noescape v: &Value)
             w.write_all(num.fmt_u64(&mut buf, n))
         },
         Value.Float(x) => {
-            if mfloat.is_nan(x) {
-                w.write_all("NaN")
-            } else if mfloat.is_inf(x) {
-                if x < 0.0 { w.write_all("-Inf") } else { w.write_all("+Inf") }
+            if mfloat.is_nan(x) or mfloat.is_inf(x) {
+                // JSON has no non-finite numbers.
+                if json {
+                    w.write_all("null")
+                } else if mfloat.is_nan(x) {
+                    w.write_all("NaN")
+                } else if x < 0.0 {
+                    w.write_all("-Inf")
+                } else {
+                    w.write_all("+Inf")
+                }
             } else {
                 var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
                 w.write_all(num.fmt_f64(&mut buf, x))
             }
         },
         Value.Bool(b) => if b { w.write_all("true") } else { w.write_all("false") },
-        Value.Redacted => w.write_all("[REDACTED]"),
+        Value.Redacted => write_redacted(w, json),
     }
 }
 
+fn write_redacted(w: dyn io.Writer, json: bool) io.IoError!void {
+    if json { w.write_all("\"[REDACTED]\"") } else { w.write_all("[REDACTED]") }
+}
+
+fn needs_quoting_byte(b: u8) bool { b <= 32 or b == 34 or b == 61 or b == 92 or b >= 127 }
+
 fn needs_quoting(s: []u8) bool {
     if s.len == 0 { return true }
-    var i: usize = 0
-    while i < s.len {
-        let b = *(s.get(i) ?? &0u8)
-        if b <= 32 or b == 34 or b == 61 or b == 92 or b >= 127 { return true }
-        i += 1
+    for b in s {
+        if needs_quoting_byte(b) { return true }
     }
     false
 }
@@ -444,47 +498,22 @@ fn write_json(
     w.write_all("\"")?
     if opts.clock is Some(c) {
         w.write_all(",\"ts_ms\":")?
-        var tbuf: [20]u8 = [0u8] ** 20
-        w.write_all(num.fmt_u64(&mut tbuf, c.now().nanos() / 1000000))?
+        write_ts_ms(w, c)?
     }
     w.write_all(",\"msg\":")?
     write_json_str(w, msg)?
-    var i: usize = 0
-    while i < fields.len {
-        if fields.get(i) is Some(f) {
-            w.write_all(",")?
-            write_json_str(w, f.key)?
-            w.write_all(":")?
-            write_json_value(w, opts.redact_sensitive_keys and is_sensitive_key(f.key), &f.value)?
-        }
-        i += 1
+    for f in fields {
+        w.write_all(",")?
+        write_json_str(w, f.key)?
+        w.write_all(":")?
+        write_value(
+            w,
+            Format.Json,
+            opts.redact_sensitive_keys and is_sensitive_key(f.key),
+            &f.value,
+        )?
     }
     w.write_all("}\n")
-}
-
-fn write_json_value(w: dyn io.Writer, force_redact: bool, @noescape v: &Value) io.IoError!void {
-    if force_redact { return w.write_all("\"[REDACTED]\"") }
-    match *v {
-        Value.Str(s) => write_json_str(w, s),
-        Value.Int(n) => {
-            var buf: [num.INT_BUF]u8 = [0u8] ** num.INT_BUF
-            w.write_all(num.fmt_int(i64, &mut buf, n, 10, false))
-        },
-        Value.Uint(n) => {
-            var buf: [20]u8 = [0u8] ** 20
-            w.write_all(num.fmt_u64(&mut buf, n))
-        },
-        Value.Float(x) => {
-            if mfloat.is_nan(x) or mfloat.is_inf(x) {
-                w.write_all("null")
-            } else {
-                var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
-                w.write_all(num.fmt_f64(&mut buf, x))
-            }
-        },
-        Value.Bool(b) => if b { w.write_all("true") } else { w.write_all("false") },
-        Value.Redacted => w.write_all("\"[REDACTED]\""),
-    }
 }
 
 fn write_json_str(w: dyn io.Writer, @noescape s: []u8) io.IoError!void {
@@ -574,4 +603,29 @@ test "RateLimiter suppresses bursts and reports dropped count on injected clock"
     clock.advance(time.Duration.from_millis(500))
     testing.expect(rl.allow(&clock) == Some(2))?
     testing.expect_eq(0, rl.suppressed())?
+}
+
+test "log.kv takes a string literal; credential words anywhere in a key are redacted" {
+    let f = kv("method", "get")
+    testing.expect(if f.value is .Str(v) and v == "get" { true } else { false })?
+    testing.expect(is_sensitive_key("user_password") and is_sensitive_key("X-Auth-Token"))?
+    testing.expect(is_sensitive_key("client_secret") and is_sensitive_key("Set-Cookie"))?
+    testing.expect(not is_sensitive_key("method") and not is_sensitive_key("tok"))?
+    var out = str.String.init(heap.page())
+    defer out.deinit()
+    var logger = Logger.new(dyn io.Writer(&mut out))
+    logger.info_fields("login", &[kv("refresh_token", "r-123"), kv("user", "ann")])
+    testing.expect_eq(
+        []u8,
+        "level=info msg=login refresh_token=[REDACTED] user=ann\n",
+        out.as_bytes(),
+    )?
+}
+
+test "a logfmt key cannot forge another field" {
+    var out = str.String.init(heap.page())
+    defer out.deinit()
+    var logger = Logger.new(dyn io.Writer(&mut out))
+    logger.info_fields("x", &[kv("a level=error b", "v"), kv("", "w")])
+    testing.expect_eq([]u8, "level=info msg=x a_level_error_b=v _=w\n", out.as_bytes())?
 }

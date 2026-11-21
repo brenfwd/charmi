@@ -39,16 +39,12 @@ fn next_id_word() u64 {
             1,
             sys.RELAXED,
         )
-    } +%
-        1
+    }
     // SplitMix64 mixing so sequential IDs are well-distributed and never zero.
-    var z = raw *% 0x9e3779b97f4a7c15
-    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
-    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
-    z = z ^ (z >> 31)
-    if z == 0 { 1 } else { z }
+    splitmix(raw)
 }
 
+// SplitMix64 finalizer (never zero, so an ID made from it is never the empty ID).
 fn splitmix(seed: u64) u64 {
     var z = seed +% 0x9e3779b97f4a7c15
     z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
@@ -168,48 +164,32 @@ pub const TraceContext = struct {
 
     /// Formats `trace_id` as 32 lowercase hex ASCII bytes into `buf`.
     pub fn trace_id_hex(self: &Self, buf: &mut [32]u8) []u8 {
-        encode_hex(&self.trace_id, buf)
+        encode_hex(&self.trace_id, buf, 0)
         let view: []u8 = buf
         view
     }
 
     /// Formats `span_id` as 16 lowercase hex ASCII bytes into `buf`.
     pub fn span_id_hex(self: &Self, buf: &mut [16]u8) []u8 {
-        encode_hex(&self.span_id, buf)
+        encode_hex(&self.span_id, buf, 0)
         let view: []u8 = buf
         view
     }
 
     /// Formats `parent_span_id` as 16 lowercase hex ASCII bytes into `buf`.
     pub fn parent_span_id_hex(self: &Self, buf: &mut [16]u8) []u8 {
-        encode_hex(&self.parent_span_id, buf)
+        encode_hex(&self.parent_span_id, buf, 0)
         let view: []u8 = buf
         view
     }
 
     /// Formats W3C `traceparent`: `"00-<32hex trace_id>-<16hex span_id>-<2hex flags>"` (55 bytes).
-    pub fn to_traceparent(self: &Self, buf: &mut [55]u8) []u8 {
-        buf[0] = 48  // '0'
-        buf[1] = 48  // '0'
-        buf[2] = 45  // '-'
-        var i: usize = 0
-        while i < 16 {
-            let b = self.trace_id[i]
-            buf[3 + i * 2] = hex_digit(b >> 4)
-            buf[4 + i * 2] = hex_digit(b & 15)
-            i += 1
-        }
-        buf[35] = 45  // '-'
-        i = 0
-        while i < 8 {
-            let b = self.span_id[i]
-            buf[36 + i * 2] = hex_digit(b >> 4)
-            buf[37 + i * 2] = hex_digit(b & 15)
-            i += 1
-        }
-        buf[52] = 45  // '-'
-        buf[53] = hex_digit(self.flags >> 4)
-        buf[54] = hex_digit(self.flags & 15)
+    pub fn to_traceparent(self: &Self, buf: &mut [TRACEPARENT_LEN]u8) []u8 {
+        *buf = [DASH] ** TRACEPARENT_LEN
+        encode_hex(&[TRACEPARENT_VERSION], buf, 0)
+        encode_hex(&self.trace_id, buf, TP_TRACE_AT)
+        encode_hex(&self.span_id, buf, TP_SPAN_AT)
+        encode_hex(&[self.flags], buf, TP_FLAGS_AT)
         let view: []u8 = buf
         view
     }
@@ -217,46 +197,59 @@ pub const TraceContext = struct {
     /// Parses a W3C `traceparent` header (`"00-<32hex>-<16hex>-<2hex>"`).  Returns `None` on
     /// malformed syntax or all-zero trace_id / span_id.
     pub fn parse_traceparent(text: []u8) ?TraceContext {
-        if text.len != 55 { return None }
-        if *(text.get(0) ?? &0u8) != 48 or *(text.get(1) ?? &0u8) != 48 { return None }
-        if *(text.get(2) ?? &0u8) != 45 or
-            *(text.get(35) ?? &0u8) != 45 or
-            *(text.get(52) ?? &0u8) != 45 {
-            return None
+        if text.len != TRACEPARENT_LEN { return None }
+        for at in [TP_TRACE_AT - 1, TP_SPAN_AT - 1, TP_FLAGS_AT - 1] {
+            if *(text.get(at) ?? return None) != DASH { return None }
         }
+        var version: [1]u8 = [0u8]
+        if not decode_hex(text.slice(0, 2) ?? return None, &mut version) { return None }
+        if version[0] != TRACEPARENT_VERSION { return None }
         var tid: [16]u8 = [0u8] ** 16
-        var i: usize = 0
-        while i < 16 {
-            let hi = from_hex(*(text.get(3 + i * 2) ?? &0u8))?
-            let lo = from_hex(*(text.get(4 + i * 2) ?? &0u8))?
-            tid[i] = (hi << 4) | lo
-            i += 1
+        if not decode_hex(text.slice(TP_TRACE_AT, TP_SPAN_AT - 1) ?? return None, &mut tid) {
+            return None
         }
         if tid == [0u8] ** 16 { return None }
         var sid: [8]u8 = [0u8] ** 8
-        i = 0
-        while i < 8 {
-            let hi = from_hex(*(text.get(36 + i * 2) ?? &0u8))?
-            let lo = from_hex(*(text.get(37 + i * 2) ?? &0u8))?
-            sid[i] = (hi << 4) | lo
-            i += 1
+        if not decode_hex(text.slice(TP_SPAN_AT, TP_FLAGS_AT - 1) ?? return None, &mut sid) {
+            return None
         }
         if sid == [0u8] ** 8 { return None }
-        let fhi = from_hex(*(text.get(53) ?? &0u8))?
-        let flo = from_hex(*(text.get(54) ?? &0u8))?
+        var flags: [1]u8 = [0u8]
+        if not decode_hex(text.slice(TP_FLAGS_AT, TRACEPARENT_LEN) ?? return None, &mut flags) {
+            return None
+        }
         Some(TraceContext {
             trace_id: tid,
             span_id: sid,
             parent_span_id: [0u8] ** 8,
-            flags: (fhi << 4) | flo,
+            flags: flags[0],
         })
     }
 
     /// `std.str.Format`: writes the W3C `traceparent` representation.
     pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
-        var buf: [55]u8 = [0u8] ** 55
+        var buf: [TRACEPARENT_LEN]u8 = [0u8] ** TRACEPARENT_LEN
         w.write_all(self.to_traceparent(&mut buf))
     }
+}
+
+// W3C `traceparent`: `"00-<32 hex trace_id>-<16 hex span_id>-<2 hex flags>"`.
+pub const TRACEPARENT_LEN: usize = 55
+const TRACEPARENT_VERSION: u8 = 0
+const TP_TRACE_AT: usize = 3
+const TP_SPAN_AT: usize = 36
+const TP_FLAGS_AT: usize = 53
+const DASH: u8 = 45
+
+// Decodes `2 * dst.len` hex digits of `src` into `dst`; false on a non-hex digit.
+fn decode_hex(src: []u8, dst: []mut u8) bool {
+    if src.len != dst.len *% 2 { return false }
+    for i in 0..dst.len {
+        let hi = from_hex(*(src.get(i *% 2) ?? return false)) ?? return false
+        let lo = from_hex(*(src.get(i *% 2 +% 1) ?? return false)) ?? return false
+        if dst.get_mut(i) is Some(slot) { *slot = (hi << 4) | lo }
+    }
+    true
 }
 
 fn hex_digit(nibble: u8) u8 {
@@ -276,13 +269,12 @@ fn from_hex(b: u8) ?u8 {
     }
 }
 
-fn encode_hex(src: []u8, dst: []mut u8) void {
-    var i: usize = 0
-    while i < src.len {
+// Writes `src` as lowercase hex into `dst` from byte `at`.
+fn encode_hex(src: []u8, dst: []mut u8, at: usize) void {
+    for i in 0..src.len {
         let b = *(src.get(i) ?? &0u8)
-        if dst.get_mut(i * 2) is Some(slot) { *slot = hex_digit(b >> 4) }
-        if dst.get_mut(i * 2 + 1) is Some(slot) { *slot = hex_digit(b & 15) }
-        i += 1
+        if dst.get_mut(at +% i *% 2) is Some(slot) { *slot = hex_digit(b >> 4) }
+        if dst.get_mut(at +% i *% 2 +% 1) is Some(slot) { *slot = hex_digit(b & 15) }
     }
 }
 
@@ -329,40 +321,23 @@ pub const CallStatus = enum {
         }
     }
 
-    pub fn index(self: Self) usize {
-        match self {
-            CallStatus.Ok => 0,
-            CallStatus.AppError => 1,
-            CallStatus.Unauthenticated => 2,
-            CallStatus.PermissionDenied => 3,
-            CallStatus.NoSuchMethod => 4,
-            CallStatus.Malformed => 5,
-            CallStatus.DeadlineExceeded => 6,
-            CallStatus.Cancelled => 7,
-            CallStatus.TransportError => 8,
-        }
-    }
+    const ALL: [CallStatus.COUNT]CallStatus = [
+        CallStatus.Ok,
+        CallStatus.AppError,
+        CallStatus.Unauthenticated,
+        CallStatus.PermissionDenied,
+        CallStatus.NoSuchMethod,
+        CallStatus.Malformed,
+        CallStatus.DeadlineExceeded,
+        CallStatus.Cancelled,
+        CallStatus.TransportError,
+    ]
 
+    pub fn index(self: Self) usize { self as usize }
+
+    /// The status at `index()` `i`; `TransportError` past the end.
     pub fn from_index(i: usize) CallStatus {
-        if i == 0 {
-            CallStatus.Ok
-        } else if i == 1 {
-            CallStatus.AppError
-        } else if i == 2 {
-            CallStatus.Unauthenticated
-        } else if i == 3 {
-            CallStatus.PermissionDenied
-        } else if i == 4 {
-            CallStatus.NoSuchMethod
-        } else if i == 5 {
-            CallStatus.Malformed
-        } else if i == 6 {
-            CallStatus.DeadlineExceeded
-        } else if i == 7 {
-            CallStatus.Cancelled
-        } else {
-            CallStatus.TransportError
-        }
+        *(CallStatus.ALL.get(i) ?? &CallStatus.TransportError)
     }
 
     pub fn is_error(self: Self) bool { self != CallStatus.Ok }
@@ -571,28 +546,24 @@ pub fn write_error_line(
         redact_sensitive_keys: true,
         clock: clock,
     }
-    if suppressed > 0 {
-        let fields: [7]log.Field = [
-            log.Field.str("method", event.method),
-            log.Field.str("peer", event.peer),
-            log.Field.str("status", event.status.as_str()),
-            log.Field.str("trace_id", tid),
-            log.Field.str("span_id", sid),
-            log.Field.uint("duration_ms", event.duration.as_millis()),
-            log.Field.uint("suppressed", suppressed),
-        ]
-        let _ = log.write_record(w, &opts, log.Level.Error, "rpc call failed", &fields)
-    } else {
-        let fields: [6]log.Field = [
-            log.Field.str("method", event.method),
-            log.Field.str("peer", event.peer),
-            log.Field.str("status", event.status.as_str()),
-            log.Field.str("trace_id", tid),
-            log.Field.str("span_id", sid),
-            log.Field.uint("duration_ms", event.duration.as_millis()),
-        ]
-        let _ = log.write_record(w, &opts, log.Level.Error, "rpc call failed", &fields)
-    }
+    let fields: [7]log.Field = [
+        log.Field.str("method", event.method),
+        log.Field.str("peer", event.peer),
+        log.Field.str("status", event.status.as_str()),
+        log.Field.str("trace_id", tid),
+        log.Field.str("span_id", sid),
+        log.Field.uint("duration_ms", event.duration.as_millis()),
+        log.Field.uint("suppressed", suppressed),
+    ]
+    // The `suppressed` field only when lines were dropped.
+    let shown = if suppressed > 0 { fields.len } else { fields.len - 1 }
+    let _ = log.write_record(
+        w,
+        &opts,
+        log.Level.Error,
+        "rpc call failed",
+        fields.slice(0, shown) ?? &fields,
+    )
 }
 
 // -- tests ---------------------------------------------------------------------
@@ -659,4 +630,58 @@ test "MetricsObserver records calls, in-flight gauge, duration and bytes" {
     testing.expect_eq(24, reg.counter_value("rpc_request_bytes_total", &base))?
     testing.expect_eq(40, reg.counter_value("rpc_response_bytes_total", &base))?
     testing.expect_eq(1, reg.histogram_count("rpc_call_duration_seconds", &base))?
+}
+
+test "traceparent rejects other versions and non-hex; error lines show suppressed only when lines were dropped" {
+    let tc = TraceContext.parse_traceparent(
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    )
+        ?? return Err(testing.fail("valid"))
+    var tp: [TRACEPARENT_LEN]u8 = [0u8] ** TRACEPARENT_LEN
+    testing.expect_eq(
+        []u8,
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        tc.to_traceparent(&mut tp),
+    )?
+    testing.expect(
+        TraceContext.parse_traceparent(
+            "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        ) is None,
+    )?
+    testing.expect(
+        TraceContext.parse_traceparent(
+            "00-0af7651916cd43dd8448eb211c80319g-b7ad6b7169203331-01",
+        ) is None,
+    )?
+    testing.expect(
+        TraceContext.parse_traceparent(
+            "00-0af7651916cd43dd8448eb211c80319c_b7ad6b7169203331-01",
+        ) is None,
+    )?
+    let end = CallEnd {
+        side: Side.Server,
+        id: 1,
+        method: "get",
+        peer: "p",
+        trace: tc,
+        status: CallStatus.Cancelled,
+        request_bytes: 0,
+        response_bytes: 0,
+        duration: time.Duration.from_millis(3),
+    }
+    var first = str.String.init(heap.page())
+    defer first.deinit()
+    write_error_line(dyn io.Writer(&mut first), None, &end, 0)
+    testing.expect_eq(
+        []u8,
+        "level=error msg=\"rpc call failed\" method=get peer=p status=cancelled trace_id=0af7651916cd43dd8448eb211c80319c span_id=b7ad6b7169203331 duration_ms=3\n",
+        first.as_bytes(),
+    )?
+    var after_drops = str.String.init(heap.page())
+    defer after_drops.deinit()
+    write_error_line(dyn io.Writer(&mut after_drops), None, &end, 4)
+    testing.expect(
+        mem.index_of_slice(after_drops.as_bytes(), " duration_ms=3 suppressed=4\n").is_some(),
+    )?
+    testing.expect(CallStatus.from_index(CallStatus.Cancelled.index()) == CallStatus.Cancelled)?
 }
