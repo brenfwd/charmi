@@ -82,5 +82,9 @@ Platform and tooling
   B004 does not fire (the result is treated as derived from `conn`).  Repro: `tests/backlog/review_sqlite_view_escape.charmi`.
   `examples/notes` `Store.get` returned such a view (fixed: it copies).  Large: borrowck must tie a method result
   to the receiver local, not to what the local was derived from.
+- **`cli.Parsed(T).value` can be copied out and outlive `deinit`.**  `let v = parsed.value; parsed.deinit();
+  v.names` compiles and reads freed arena memory.  Repro: `tests/backlog/review_cli_parsed_copy_out.charmi`.  Fix:
+  a borrowing accessor (`parsed.get()` / `&parsed.value` only), which changes every `.value` user (std, tests,
+  examples): a codemod slice.
 - **`for x in seq` over a type with `iter()`.**  `rpc.Seq(T)` / `wire.Seq` need `.iter()`; `for` accepts arrays,
   slices, `List` and iterators only (T001).
