@@ -3865,6 +3865,23 @@ fn accept_and_send_two(lis: &mut Listener) Error!void {
     c.write_frame("two")
 }
 
+// `poll(2)` events: the peer shut its side down (`POLLRDHUP`, Linux), and the bits that always report.
+const POLL_PEER_SHUTDOWN: i32 = 0x2000
+const POLL_HUP_OR_ERROR: i32 = 0x18
+
+// Blocks until the peer's FIN has reached `fd`.  TCP delivers in order, so every byte the peer sent before
+// closing is then in the socket's receive queue; nothing is read.
+fn wait_peer_shutdown(fd: i32) void {
+    var pfd: [2]i32 = [fd, POLL_PEER_SHUTDOWN]
+    loop {
+        // SAFETY: `pfd` is one writable `struct pollfd { int fd; short events; short revents; }`.
+        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, POLL_FOREVER) }
+        let revents = pfd[1] >> 16
+        if r > 0 and revents & (POLL_PEER_SHUTDOWN | POLL_HUP_OR_ERROR) != 0 { return }
+        if r < 0 and sys.errno() != sys.EINTR { return }
+    }
+}
+
 fn held_frames_client(env: &Env, ca_dir: []u8, addr: []u8) Error!Conn {
     let m = Mtls { dev_ca_dir: Some(ca_dir), allow_dev_ca_in_release: true }
     let endpoint = Endpoint.parse(addr)?
@@ -3918,12 +3935,13 @@ test "a frame and the close held inside the TLS session are read without polling
         Err(_) => return testing.expect(false),
     }
     let client = held_frames_client(&env, ca_dir.as_bytes(), addr.as_bytes())
-    // Joined: both frames and the close are in the client's socket before it reads, so one read takes
-    // every record.
+    // Joined, then the server's FIN seen: both frames and the close are in the client's socket before it
+    // reads, so one read takes every record.
     let sent = srv.join()
     var c = client?
     defer c.close()
     sent?
+    wait_peer_shutdown(c.raw_fd())
     testing.expect((c.read_frame()? ?? "") == "one")?
     testing.expect(c.has_buffered_input())?
     testing.expect((c.read_frame()? ?? "") == "two")?
