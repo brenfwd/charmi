@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -182,6 +183,50 @@ class CleanWaveSafetyTests(unittest.TestCase):
         self.assertEqual({why for _, _, why in kept}, {"recent wip snapshot"})
         to_delete, _ = clean_wave.plan_cleanup(self.repo, now=snapshot_time + 7200, grace_hours=1)
         self.assertEqual([n for n, _, _ in to_delete], ["lane", "wip/lane"])
+
+
+class CleanWaveProtectedRefTests(CleanWaveSafetyTests):
+    """Never-selected refs (integ, seed-*, queued lanes, phase-b) and a remote that refuses a delete."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.queue = os.path.join(self.tmp.name, "queue")
+        for kind in ("pending", "train"):
+            os.makedirs(os.path.join(self.queue, kind))
+        patcher = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": self.queue})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def queue_lane(self, kind: str, lane: str) -> None:
+        with open(os.path.join(self.queue, kind, f"1-{lane}.json"), "w", encoding="utf-8") as f:
+            json.dump({"lane": lane}, f)
+
+    def test_protected_queued_and_phaseb_refs_are_never_selected(self) -> None:
+        for name in ("integ", "queue", "seed-3", "wip/main", "wip/queue", "q-pending", "q-train", "x-phaseb", "plain"):
+            self.merged_lane(name)
+        self.queue_lane("pending", "q-pending")
+        self.queue_lane("train", "q-train")
+        to_delete, kept = clean_wave.plan_cleanup(self.repo)
+        self.assertEqual([n for n, _, _ in to_delete], ["plain"])
+        self.assertEqual({n for n, _, _ in kept}, {"q-pending", "q-train", "x-phaseb"})
+
+    def test_refused_ref_is_reported_and_the_rest_deleted(self) -> None:
+        for name in ("a", "b", "c"):
+            self.merged_lane(name)
+        real_git = clean_wave._git
+
+        def remote_refusing_b(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ("push", "origin") and "b" in args:  # a protected branch fails its whole push
+                return subprocess.CompletedProcess(args, 1, "", "error: protected branch b\n! [remote rejected] b")
+            return real_git(root, *args, check=check)
+
+        with mock.patch.object(clean_wave, "_git", remote_refusing_b):
+            res = self.clean()
+        self.assertEqual([n for n, _ in res["failed"]], ["b"])
+        remote = git(self.repo, "ls-remote", "--heads", "origin")
+        self.assertIn("refs/heads/b", remote)
+        self.assertNotIn("refs/heads/a", remote)
+        self.assertNotIn("refs/heads/c", remote)
 
 
 class XTestArgsTests(unittest.TestCase):

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import os
 import shutil
 import subprocess
@@ -31,7 +32,9 @@ if COORD_DIR not in sys.path:
 import worktrees  # noqa: E402  (shared worktree state and removal, also `./x worktrees`)
 
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
-PROTECTED = {"master", "main", "green", "HEAD"}
+PROTECTED = {"master", "main", "green", "HEAD", "integ", "queue", "wip/main", "wip/queue"}
+PROTECTED_PREFIXES = ("seed-",)
+PUSH_BATCH = 20  # refs per `git push --delete`: one protected ref fails the whole push, so batches stay small
 SNAPSHOT_GRACE_HOURS = 1.0  # charmi-wip-snapshot writes every 10 minutes while a lane runs
 
 
@@ -55,6 +58,25 @@ def is_merged_into(root: str, target_sha: str, branch_sha: str) -> tuple[bool, s
     return False, f"{plus_count} unmerged commit(s)"
 
 
+def is_protected(name: str) -> bool:
+    return name in PROTECTED or name.startswith(PROTECTED_PREFIXES)
+
+
+def queued_lanes() -> set[str]:
+    """Lanes in the integration queue (`pending/` and `train/`): the queue runner still needs their branches."""
+    base = os.environ.get("CHARMI_QUEUE_DIR") or os.path.expanduser("~/.local/share/charmi-coord/queue")
+    lanes: set[str] = set()
+    for kind in ("pending", "train"):
+        folder = os.path.join(base, kind)
+        for fname in os.listdir(folder) if os.path.isdir(folder) else []:
+            try:
+                with open(os.path.join(folder, fname), encoding="utf-8") as f:
+                    lanes.add(json.load(f)["lane"])
+            except (OSError, ValueError, KeyError):
+                continue
+    return lanes
+
+
 def remote_branches(root: str, remote: str = "origin") -> dict[str, str]:
     p = _git(root, "for-each-ref", "--format=%(objectname) %(refname:short)", f"refs/remotes/{remote}", check=False)
     out: dict[str, str] = {}
@@ -64,7 +86,7 @@ def remote_branches(root: str, remote: str = "origin") -> dict[str, str]:
         if len(parts) != 2 or not parts[1].startswith(prefix):
             continue
         name = parts[1][len(prefix):]
-        if name in PROTECTED:
+        if is_protected(name):
             continue
         out[name] = parts[0]
     return out
@@ -119,6 +141,7 @@ def plan_cleanup(root: str, target_ref: str = "origin/master", remote: str = "or
         branches = {k: v for k, v in branches.items() if k in wanted}
 
     worktrees = live_worktrees(root)
+    queued = queued_lanes()
     to_delete: list[tuple[str, str, str]] = []
     to_keep: list[tuple[str, str, str]] = []
     for name in sorted(branches):
@@ -127,13 +150,38 @@ def plan_cleanup(root: str, target_ref: str = "origin/master", remote: str = "or
         # never delete it if its snapshot commit has `+` diff not on master (`is_merged_into` checks `sha` directly!).
         merged, why = is_merged_into(root, target_sha, sha)
         busy = "" if only_names or not merged else in_use_reason(root, name, branches, worktrees, now, grace_hours)
-        if busy:
+        if lane_of(name) in queued:
+            to_keep.append((name, sha, "queued"))
+        elif name.endswith("-phaseb") and not only_names:
+            to_keep.append((name, sha, "phase-b branch (waits for a seed)"))
+        elif busy:
             to_keep.append((name, sha, busy))
         elif merged:
             to_delete.append((name, sha, why))
         else:
             to_keep.append((name, sha, why))
     return to_delete, to_keep
+
+
+def delete_remote_branches(root: str, remote: str, names: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Delete `names` on `remote` in batches; a refused batch is retried ref by ref.
+
+    Returns `(deleted, [(name, git's reason)])`: a protected or otherwise refused ref never aborts the rest."""
+    deleted: list[str] = []
+    failed: list[tuple[str, str]] = []
+    for i in range(0, len(names), PUSH_BATCH):
+        batch = names[i:i + PUSH_BATCH]
+        if _git(root, "push", remote, "--delete", *batch, check=False).returncode == 0:
+            deleted += batch
+            continue
+        for name in batch:
+            p = _git(root, "push", remote, "--delete", name, check=False)
+            if p.returncode == 0:
+                deleted.append(name)
+            else:
+                lines = [ln for ln in p.stderr.splitlines() if ln.strip()]
+                failed.append((name, lines[-1].strip() if lines else f"exit {p.returncode}"))
+    return deleted, failed
 
 
 def local_branch_is_redundant(root: str, target_sha: str, name: str) -> bool:
@@ -201,13 +249,13 @@ def execute_cleanup(
     archive_dir = os.path.join(base_tmp, "state-archive", wave)
 
     kept_local: list[str] = []
+    failed_remote: list[tuple[str, str]] = []
     if to_delete and not dry_run:
         os.makedirs(base_tmp, exist_ok=True)
         with open(record_path, "a", encoding="utf-8") as f:
             for name, sha, why in to_delete:
                 f.write(f"{sha} {name} ({why})\n")
-        names = [name for name, _, _ in to_delete]
-        _git(root, "push", remote, "--delete", *names, check=True)
+        names, failed_remote = delete_remote_branches(root, remote, [name for name, _, _ in to_delete])
         for name in names:
             if name.startswith("wip/"):
                 lane = name[len("wip/"):]
@@ -231,6 +279,7 @@ def execute_cleanup(
         "kept": to_keep,
         "removed_worktrees": removed_wts,
         "kept_local": kept_local,
+        "failed": failed_remote,
         "record_path": record_path if to_delete else "",
     }
 
@@ -272,9 +321,11 @@ def main(argv: list[str]) -> int:
         print(f"  keep   {name:28} {sha[:10]} ({why})")
     for name in res["kept_local"]:
         print(f"  keep   {name:28} local branch has commits not on {args.target}")
+    for name, reason in res["failed"]:
+        print(f"  FAILED {name:28} {reason}")
     if res["record_path"] and not args.dry_run:
         print(f"  recorded in {res['record_path']}")
-    return 0
+    return 1 if res["failed"] else 0
 
 
 if __name__ == "__main__":
