@@ -15,6 +15,7 @@ decisions D-210..D-217).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,6 +107,26 @@ test "add numbers" {
 }
 """
 
+# Fails on purpose: a failing test's captured stdout is in the report.
+WHERE_AM_I = """\
+import std.testing
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+    fn getcwd(buf: *u8, n: usize) *u8
+    fn getenv(name: *u8) *u8
+}
+
+test "where" {
+    var buf: [4096]u8 = [0u8] ** 4096
+    unsafe {
+        let _ = getcwd(buf.ptr, 4096)
+        let _ = printf("cwd=%s\\ntmpdir=%s\\n".ptr, buf.ptr, getenv("TMPDIR".ptr))
+    }
+    testing.expect(false)?
+}
+"""
+
 
 class CliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -180,6 +201,29 @@ class CliTests(unittest.TestCase):
                                       'out of fails\n'
                                       '\n'
                                       'test result: FAILED. 2 passed; 1 failed; 0 filtered out\n')
+
+    def test_concurrent_runs_get_distinct_working_directories(self):
+        """Two `charmc test` runs of one module in one directory (ci.sh runs the `-O0` and `-O2 -g` std
+        variants so) give their test binaries each a fresh working directory and TMPDIR."""
+        path = self.write("where.charmi", WHERE_AM_I)
+        cmd = compiler.command() + ["test", path]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        procs = [subprocess.Popen(cmd, cwd=self.tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) for _ in range(2)]
+        seen = []
+        for proc in procs:
+            out, _ = proc.communicate(timeout=600)
+            where = re.search(r"^cwd=(.*)\ntmpdir=(.*)$", out, re.M)
+            self.assertIsNotNone(where, out)
+            seen.append(where.groups())
+        (cwd_a, tmp_a), (cwd_b, tmp_b) = seen
+        self.assertNotEqual(cwd_a, cwd_b)
+        self.assertNotEqual(tmp_a, tmp_b)
+        for cwd, tmpdir in seen:
+            self.assertNotEqual(os.path.realpath(cwd), os.path.realpath(self.tmp))
+            self.assertEqual(cwd, tmpdir)
+            self.assertFalse(os.path.exists(cwd), "removed with the run")
 
     def test_several_files(self):
         a = self.write("a.charmi", 'import std.testing\ntest "a" { testing.expect(true)? }\n')

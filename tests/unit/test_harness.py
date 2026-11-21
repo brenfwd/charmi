@@ -928,21 +928,24 @@ class CorpusLintTests(unittest.TestCase):
         self.assertGreater(multi, 0, "the corpus has package tests (decisions D-088, D-108)")
 
     def test_no_fixed_tmp_paths(self):
-        """Corpus tests run concurrently (bootstrap and full tier): a fixed absolute /tmp path they create or
-        delete collides.  Use a relative path (the per-test cwd); `// tmp-ok: why` marks a path never created."""
+        """Corpus and std tests run concurrently (bootstrap and full tier; the `-O0` and `-O2` std variants): a
+        fixed absolute /tmp path they create or delete collides.  Use a relative path (the per-run cwd) or
+        a name with `process.id()`; `// tmp-ok: why` marks a path never created."""
         fixed = re.compile(r'"/tmp[/"]')
         bad = []
-        for kind in ("run", "reject", "test"):
-            for dirpath, _, names in os.walk(os.path.join(rt.TESTS_DIR, kind)):
+        roots = [os.path.join(rt.TESTS_DIR, kind) for kind in ("run", "reject", "test")] + [rt.STD_DIR]
+        for root in roots:
+            for dirpath, _, names in os.walk(root):
                 for name in names:
                     if not name.endswith(".charmi"):
                         continue
                     path = os.path.join(dirpath, name)
                     with open(path, encoding="utf-8") as f:
                         for n, line in enumerate(f, 1):
-                            if fixed.search(line) and "tmp-ok:" not in line and not line.lstrip().startswith("//"):
-                                bad.append(f"{os.path.relpath(path, rt.TESTS_DIR)}:{n}")
-        self.assertEqual(bad, [], "fixed /tmp path in a corpus test: use a relative path or add `// tmp-ok: why`")
+                            if (fixed.search(line) and "tmp-ok:" not in line and "process.id()" not in line
+                                    and not line.lstrip().startswith("//")):
+                                bad.append(f"{os.path.relpath(path, os.path.dirname(rt.STD_DIR))}:{n}")
+        self.assertEqual(bad, [], "fixed /tmp path in a corpus or std test: use a relative path or add `// tmp-ok: why`")
 
     def test_main_lint_mode(self):
         buf = io.StringIO()

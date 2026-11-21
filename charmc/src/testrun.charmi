@@ -451,15 +451,15 @@ pub fn run_one_in(
     var argv = List([]u8).init(text.alloc)
     errdefer argv.deinit()
     driver.split_words(words.as_slice(), &mut argv)?
+    var scratch = text.new_like()
+    defer scratch.deinit()
     var c = Command.new(argv.as_slice())
     // The tests do not see the remote cache's credentials (phase 12l).
     var envb = text.new_like()
     defer envb.deinit()
     var envv = List([]u8).init(text.alloc)
     defer envv.deinit()
-    if apply_child_env(env, extra_env, &mut envb, &mut envv)? {
-        c.env = Some(envv.as_slice())
-    }
+    isolate_child(env, tmp, extra_env, runner, &mut scratch, &mut envb, &mut envv, &mut c)?
     var status: i64 = 0
     var timed_out = false
     var started = true
@@ -1785,7 +1785,7 @@ pub fn test_target(
     )
     _ = env.fs().remove_file(exe.as_slice())
     driver.remove_dsym(env, exe.as_slice())?
-    _ = env.fs().remove_dir(tmp.as_slice())
+    buildcache.remove_tree(env, tmp.as_slice())?
     r
 }
 
@@ -2191,26 +2191,52 @@ fn run_tests_in(
     Ok(status)
 }
 
+/// The name of a test run's private working directory inside its temp directory `tmp`.
+const SCRATCH_DIR = "/work"
+
+/// Give the child `c` (a test binary, run by `runner` unless that is None) its own working
+/// directory and TMPDIR, `{tmp}/work`, created here and removed with `tmp`: `tmp` is unique to
+/// one `charmc test` run, so concurrent runs (the `-O0` and `-O2` variants of one module in the
+/// same checkout) never share a relative path or a temporary file.  A WASI runner keeps the
+/// directory it preopens: only its TMPDIR changes.  `scratch` holds the path's bytes.
+fn isolate_child(
+    env: &Env,
+    tmp: []u8,
+    extra_env: []u8,
+    runner: ?[]u8,
+    scratch: &mut List(u8),
+    envb: &mut List(u8),
+    envv: &mut List([]u8),
+    c: &mut Command,
+) Abort!void {
+    add(scratch, tmp)?
+    add(scratch, SCRATCH_DIR)?
+    scratch.push(0)?
+    let dir = scratch.as_slice().slice(0, scratch.len -% 1) ?? ""
+    _ = env.fs().create_dir(dir)
+    apply_child_env(env, extra_env, dir, envb, envv)?
+    c.env = Some(envv.as_slice())
+    if runner.is_none() { c.cwd = Some(dir) }
+    Ok()
+}
+
 fn apply_child_env(
     env: &Env,
     extra_env: []u8,
+    scratch: []u8,
     envb: &mut List(u8),
     envv: &mut List([]u8),
-) Abort!bool {
-    if extra_env.len == 0 {
-        if remotecache.child_env_words(env, envb) {
-            driver.split_words(envb.as_slice(), envv)?
-            return Ok(true)
-        }
-        return Ok(false)
-    }
+) Abort!void {
+    add(envb, "TMPDIR=")?
+    add(envb, scratch)?
+    envb.push(0)?
     // Put CLI-supplied overrides first and copy inherited env vars (minus overrides and remote
     // cache credentials) so glibc `getenv` sees the CLI values even if ambient env vars are set.
     envb.extend_from_slice(extra_env)?
     var it = env.vars()
     loop {
         let (k, v) = it.next() ?? break
-        if remotecache.is_credential_var(k) { continue }
+        if remotecache.is_credential_var(k) or k == "TMPDIR" { continue }
         if k == "CHARMI_FUZZ_CASES" or
             k == "CHARMI_FUZZ_TIME_MS" or
             k == "CHARMI_FUZZ_SEED" or
@@ -2241,7 +2267,7 @@ fn apply_child_env(
         envb.push(0)?
     }
     driver.split_words(envb.as_slice(), envv)?
-    Ok(true)
+    Ok()
 }
 
 fn push_kv_word(out: &mut List(u8), k: []u8, v: []u8) Abort!void {
@@ -2472,14 +2498,14 @@ fn spawn_fuzz_worker(
     var argv = List([]u8).init(alloc)
     defer argv.deinit()
     driver.split_words(words.as_slice(), &mut argv)?
+    var scratch = List(u8).init(alloc)
+    defer scratch.deinit()
     var c = Command.new(argv.as_slice())
     var envb = List(u8).init(alloc)
     defer envb.deinit()
     var envv = List([]u8).init(alloc)
     defer envv.deinit()
-    if apply_child_env(env, extra_env, &mut envb, &mut envv)? {
-        c.env = Some(envv.as_slice())
-    }
+    isolate_child(env, tmp, extra_env, runner, &mut scratch, &mut envb, &mut envv, &mut c)?
     let (ch, pid, finished, status): (?process.Child, i32, bool, i64) = match env
         .spawner()
         .spawn(alloc, &c) {
