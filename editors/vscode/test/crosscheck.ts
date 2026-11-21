@@ -63,16 +63,42 @@ function defaultFiles(): string[] {
   return files.sort();
 }
 
-function lexAll(files: string[]): Record<string, LexResult> {
-  const r = spawnSync("uv", ["run", "--project", REPO, "python", path.join(ROOT, "test", "lex_json.py"), ...files], {
-    cwd: REPO,
-    encoding: "utf8",
-    maxBuffer: 256 * 1024 * 1024,
-  });
-  if (r.status !== 0) {
-    throw new Error(`lex_json.py failed (${r.status}): ${r.error ?? ""}\n${r.stderr}`);
+// One lex_json.py run's source budget: its JSON is ~25x the source (std/awslc.charmi alone is
+// 20 MB of tokens), so the corpus is lexed in batches that each stay far below maxBuffer.
+const LEX_BATCH_SOURCE_BYTES = 2 * 1024 * 1024;
+
+function lexBatches(files: string[]): string[][] {
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let bytes = 0;
+  for (const f of files) {
+    const size = fs.statSync(f).size;
+    if (batch.length > 0 && bytes + size > LEX_BATCH_SOURCE_BYTES) {
+      batches.push(batch);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(f);
+    bytes += size;
   }
-  return JSON.parse(r.stdout);
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+}
+
+function lexAll(files: string[]): Record<string, LexResult> {
+  const all: Record<string, LexResult> = {};
+  for (const batch of lexBatches(files)) {
+    const r = spawnSync("uv", ["run", "--project", REPO, "python", path.join(ROOT, "test", "lex_json.py"), ...batch], {
+      cwd: REPO,
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    if (r.status !== 0) {
+      throw new Error(`lex_json.py failed (${r.status}): ${r.error ?? ""}\n${r.stderr}`);
+    }
+    Object.assign(all, JSON.parse(r.stdout));
+  }
+  return all;
 }
 
 const has = (t: TmToken, prefix: string) => t.scopes.some((s) => s.startsWith(prefix));
