@@ -65,6 +65,7 @@ import sema.body.ScopeId
 import sema.comptime_check
 import sema.core
 import sema.ct_misc
+import sema.ct_state.Comptime
 import sema.ct_state.CtRecords
 import sema.embed_check.Embeds
 import sema.error_sets
@@ -200,6 +201,39 @@ pub const OnceKey = struct {
     pub start: u32,
     pub end: u32,
     pub prechecking: bool,
+}
+
+/// The message being built and the report-once sets (`ck.reports`, D-1376).
+pub const Reports = linear struct {
+    /// The message being built (`say*`, then `take`).
+    pub mut buf: List(u8),
+    /// The (code, span) pairs reported once (`report_once`).
+    pub mut once: List(OnceKey),
+    /// The types already reported too large.
+    pub mut too_large: OrderedSet(TypeId),
+    /// The symbols whose definition cycle was reported.
+    pub mut cycles: OrderedSet(SymId),
+    /// D-1846: reflections that hid every field, until their instance is noted.
+    pub mut hidden_fields: List(HiddenFields),
+
+    pub fn init(alloc: Allocator) Reports {
+        Reports {
+            buf: List(u8).init(alloc),
+            once: List(OnceKey).init(alloc),
+            too_large: OrderedSet(TypeId).init(alloc),
+            cycles: OrderedSet(SymId).init(alloc),
+            hidden_fields: List(HiddenFields).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Reports { buf, once, too_large, cycles, hidden_fields } = self
+        buf.deinit()
+        once.deinit()
+        too_large.deinit()
+        cycles.deinit()
+        hidden_fields.deinit()
+    }
 }
 
 /// `@link` uses for `charmc audit` (phase 7b, D-431): the literal's span
@@ -483,16 +517,16 @@ pub const InstBind = struct {
 /// Runs the freezer over `v` (charmi0's `CT.Freezer(diags, site, label).run(v,
 /// ty)`): the frozen value, None when it failed (reported).
 pub fn freeze_value(ck: &mut Checker, v: Value, ty: TypeId, site: Span, label: Text) Abort!?Value {
-    ck.freeze_memo.clear()
+    ck.ct.freeze_memo.clear()
     var fz = freeze.Freezer {
-        vs: &mut ck.cvals,
+        vs: &mut ck.ct.values,
         ts: &mut ck.ts,
         ds: &mut ck.ds,
-        og: &mut ck.origins,
+        og: &mut ck.ct.origins,
         site: site,
         site_label: label,
         failed: false,
-        memo: &mut ck.freeze_memo,
+        memo: &mut ck.ct.freeze_memo,
     }
     let out = freeze.run(&mut fz, v, ty)?
     if fz.failed { return Ok(None) }
@@ -502,17 +536,17 @@ pub fn freeze_value(ck: &mut Checker, v: Value, ty: TypeId, site: Span, label: T
 /// `CT.canonical_text(v, ty, self.type_keys)`, appended to `out`.
 pub fn canonical_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
     ct.canon.canonical_text(
-        &mut ck.cvals,
+        &mut ck.ct.values,
         &ck.hir,
         &mut ck.ds,
         &mut ck.ts,
         out,
         v,
         ty,
-        &mut ck.tkeys,
+        &mut ck.ct.tkeys,
         &ck.tk,
         &ck.ast,
-        &mut ck.code,
+        &mut ck.ct.code,
     )
 }
 
@@ -537,7 +571,7 @@ pub fn mk_raw_ptr(ck: &mut Checker, pointee: TypeId, mut_: bool, nullable: bool)
 
 /// `CT.slice_bytes(v)` over `vals`, appended to `out` (false: not bytes).
 pub fn slice_bytes(ck: &mut Checker, v: VSlice, out: &mut List(u8)) Abort!bool {
-    ct.canon.slice_bytes(&mut ck.cvals, v, out)
+    ct.canon.slice_bytes(&mut ck.ct.values, v, out)
 }
 
 /// The elements a `comptime for` walks of the array, `&[N]T` or slice value
@@ -547,43 +581,43 @@ pub fn iter_elems(ck: &mut Checker, v: Value, out: &mut List(Value)) Abort!bool 
     let (agg, start, len) = match v {
         Value.Agg(a) => (a, 0i64, -1i64),
         Value.Ref(r) => {
-            let o = ck.cvals.obj(r.obj)
+            let o = ck.ct.values.obj(r.obj)
             if o.has_data and r.path.len == 0 {
                 var i: i64 = 0
                 while i < (o.data_len as i64) {
-                    let b = ck.cvals.data_byte(&o, i) ?? 0
+                    let b = ck.ct.values.data_byte(&o, i) ?? 0
                     out.push(Value.Int(Int.of(b as i64)))?
                     i = i +% 1
                 }
                 return Ok(true)
             }
-            match ct.canon.peek_quiet(&mut ck.cvals, r.obj, r.path)? {
+            match ct.canon.peek_quiet(&mut ck.ct.values, r.obj, r.path)? {
                 Value.Agg(a) => (a, 0i64, -1i64),
                 _ => return Ok(false),
             }
         },
         Value.Slice(sl) => {
-            let o = ck.cvals.obj_at(sl.obj)
+            let o = ck.ct.values.obj_at(sl.obj)
             if o.has_data {
                 var i = sl.start
                 while i < sl.start +% sl.length {
-                    let b = ck.cvals.data_byte(&o, i) ?? 0
+                    let b = ck.ct.values.data_byte(&o, i) ?? 0
                     out.push(Value.Int(Int.of(b as i64)))?
                     i = i +% 1
                 }
                 return Ok(true)
             }
-            match ct.canon.peek_at(&mut ck.cvals, sl.obj, sl.path)? {
+            match ct.canon.peek_at(&mut ck.ct.values, sl.obj, sl.path)? {
                 Value.Agg(a) => (a, sl.start, sl.length),
                 _ => return Ok(false),
             }
         },
         _ => return Ok(false),
     }
-    let n = if len < 0 { ck.cvals.agg_of(agg).len as i64 } else { len }
+    let n = if len < 0 { ck.ct.values.agg_of(agg).len as i64 } else { len }
     var j: i64 = 0
     while j < n {
-        out.push(ck.cvals.elem(agg, start +% j))?
+        out.push(ck.ct.values.elem(agg, start +% j))?
         j = j +% 1
     }
     Ok(true)
@@ -607,12 +641,12 @@ pub fn write_int(ck: &mut Checker, v: Int, out: &mut List(u8)) Abort!void {
 
 /// `CT.display_text(v, ty)`, appended to `out`.
 pub fn display_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
-    ct.canon.display_text(&mut ck.cvals, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty, 8)
+    ct.canon.display_text(&mut ck.ct.values, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty, 8)
 }
 
 /// `CT.link_arg_text(v, ty)`, appended to `out`.
 pub fn link_arg_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
-    ct.canon.link_arg_text(&mut ck.cvals, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty)
+    ct.canon.link_arg_text(&mut ck.ct.values, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty)
 }
 
 /// sema's attributes of a `resolve.FnSymbol` (charmi0 keeps them on the
@@ -879,22 +913,17 @@ pub const Checker = linear struct {
     pub mut span_table: Arena(Span, SpanId),
     // Per-symbol records, declaration orders, nominal types, link and export bookkeeping (D-1376)
     pub mut syms: Symbols,
-    /// The message being built (`say*`, then `take`).
-    pub mut buf: List(u8),
-    pub mut reported_once: List(OnceKey),
+    // The message being built and the report-once sets (D-1376)
+    pub mut reports: Reports,
     /// The body state lent to type evaluation, which takes no `BodyChecker` (split-checker unit 1): the only
     /// per-body state left on the Checker.
     pub mut lent: LentBody,
-    /// D-1846: reflections that hid every field, until their instance is noted.
-    pub mut hidden_fields: List(HiddenFields),
     // Comptime environments, local scopes, captures and signature names (D-1376)
     pub mut scopes: Scopes,
     // Foreign-function, @send / @sync and target-feature bookkeeping (D-1376)
     pub mut target: Target,
-    pub too_large_reported: OrderedSet(TypeId),
     // Macro expansion state: expansions, their uses, relexed groups, topics (D-1376)
     pub mut mac: Macros,
-    pub mut cycle_reported: OrderedSet(SymId),
     // Inferred error sets: their resolution, the bodies being checked, the reports (D-1376)
     pub mut esets: ErrorSets,
     // Template instances, memo, binds, prechecks, constructed types and lazy functions (D-1376)
@@ -906,18 +935,8 @@ pub const Checker = linear struct {
     pub mut defining: OrderedSet(TypeId),
     // @embed sessions, roots, packages, embedded files and their reports (D-1376)
     pub mut emb: Embeds,
-    /// The code values of the compile (macros.py's objects; 8r).
-    pub mut code: macros.Code,
-    pub mut rb: reflect.Builtins,
-    pub mut mb: macros.MetaBuiltins,
-    // charmc: the comptime values reflection answers are made in (8r;
-    // charmi0's Python objects)
-    pub mut cvals: Values,
-    pub mut origins: Origins,
-    pub mut reflect: ?reflect.Builtins,
-    pub mut meta: ?macros.MetaBuiltins,
-    pub mut tkeys: TypeKeys,
-    pub mut freeze_memo: List(FreezeKey),
+    // Comptime values, code values, the built-in types they are made with, the freeze memo (D-1376)
+    pub mut ct: Comptime,
     pub embed_manifest_dir: ?Text,
     // What name resolution of untaken comptime branches found (D-1376)
     pub mut untaken: Untaken,
@@ -1009,50 +1028,18 @@ pub const Checker = linear struct {
             ints: Ints.init(alloc),
             span_table: Arena(Span, SpanId).init(alloc),
             syms: Symbols.init(alloc),
-            buf: List(u8).init(alloc),
-            reported_once: List(OnceKey).init(alloc),
+            reports: Reports.init(alloc),
             lent: LentBody.init(alloc),
-            hidden_fields: List(HiddenFields).init(alloc),
             scopes: Scopes.init(alloc),
             target: Target.init(alloc),
-            too_large_reported: OrderedSet(TypeId).init(alloc),
             mac: Macros.init(alloc),
-            cycle_reported: OrderedSet(SymId).init(alloc),
             esets: ErrorSets.init(alloc),
             insts: Instances.init(alloc),
             ctr: CtRecords.init(alloc),
             ifs: Interfaces.init(alloc),
             defining: OrderedSet(TypeId).init(alloc),
             emb: Embeds.init(alloc),
-            code: macros.Code.init(alloc),
-            rb: reflect.Builtins {
-                type_kind: types.VOID,
-                field: types.VOID,
-                variant: types.VOID,
-                decl: types.VOID,
-                enum_literal: types.VOID,
-                target_arch: types.VOID,
-                target_os: types.VOID,
-                cache: OrderedMap((u8, u8, TypeId), VSlice).init(alloc),
-            },
-            mb: macros.MetaBuiltins {
-                ast_kind: types.VOID,
-                token_kind: types.VOID,
-                delimiter: types.VOID,
-                node_kind: types.VOID,
-                token_tree: types.VOID,
-                ast_child: types.VOID,
-                parse_error: types.VOID,
-                call_node: types.VOID,
-                binary_node: types.VOID,
-                field_node: types.VOID,
-            },
-            cvals: Values.init(alloc),
-            origins: Origins.init(alloc),
-            reflect: None,
-            meta: None,
-            tkeys: TypeKeys.init(alloc),
-            freeze_memo: List(FreezeKey).init(alloc),
+            ct: Comptime.init(alloc),
             embed_manifest_dir: None,
             untaken: Untaken.init(alloc),
             tests: Tests.init(alloc),
@@ -1075,44 +1062,29 @@ pub const Checker = linear struct {
             ints,
             span_table,
             syms,
-            buf,
-            reported_once,
+            reports,
             lent,
-            hidden_fields,
             scopes,
             target,
-            too_large_reported,
             mac,
-            cycle_reported,
             esets,
             insts,
             ctr,
             ifs,
             defining,
             emb,
-            code,
-            rb,
-            mb: _,
-            cvals,
-            origins,
-            reflect,
-            meta: _,
-            tkeys,
-            freeze_memo,
+            ct,
             embed_manifest_dir: _,
             untaken,
             tests,
             std_index,
         } = self
-        reported_once.deinit()
+        reports.deinit()
         lent.deinit()
-        hidden_fields.deinit()
         scopes.deinit()
         syms.deinit()
         target.deinit()
-        too_large_reported.deinit()
         mac.deinit()
-        cycle_reported.deinit()
         esets.deinit()
         insts.deinit()
         ctr.deinit()
@@ -1120,19 +1092,10 @@ pub const Checker = linear struct {
         defining.deinit()
         emb.deinit()
         tk.deinit()
-        code.deinit()
-        rb.deinit()
-        cvals.deinit()
-        origins.deinit()
-        if reflect is Some(b) {
-            b.deinit()
-        }
-        tkeys.deinit()
-        freeze_memo.deinit()
+        ct.deinit()
         untaken.deinit()
         tests.deinit()
         std_index.deinit()
-        buf.deinit()
         ints.deinit()
         span_table.deinit()
         (ds, ts, ast, res, hir)
@@ -1141,7 +1104,7 @@ pub const Checker = linear struct {
     // Accessors (D-700): `&mut` to each field.
     // One integer arena with the comptime values (`cvals.ints`): a `Value.Int`
     // the checker makes is read by `ct.freeze` and the evaluator there.
-    pub fn ints(self: &mut Self) &mut Ints { &mut self.cvals.ints }
+    pub fn ints(self: &mut Self) &mut Ints { &mut self.ct.values.ints }
 
     // --- ct.eval.Host: what the comptime evaluator asks sema (8p) ---
 
@@ -1228,10 +1191,10 @@ pub const Checker = linear struct {
         self.ds.push("the variant `")?
         self.ds.push_text(name)?
         self.ds.push("` of `")?
-        self.buf.clear()
-        types.write_type(&self.ts, ty, &mut self.buf)?
-        self.ds.push(self.buf.as_slice())?
-        self.buf.clear()
+        self.reports.buf.clear()
+        types.write_type(&self.ts, ty, &mut self.reports.buf)?
+        self.ds.push(self.reports.buf.as_slice())?
+        self.reports.buf.clear()
         self.ds.push("` is not known at compile time")?
         let msg = self.ds.since(m)
         let label = self.ds.text("not known yet")?
@@ -1575,7 +1538,7 @@ pub const Checker = linear struct {
     }
 
     pub fn too_large_reported(self: &mut Self) &mut OrderedSet(TypeId) {
-        &mut self.too_large_reported
+        &mut self.reports.too_large
     }
     /// The diagnostics, tokens, code values and AST at once (8r: macros'
     /// functions take several of them).
@@ -1585,7 +1548,7 @@ pub const Checker = linear struct {
         &mut macros.Code,
         &mut Ast,
     ) {
-        (&mut self.ds, &mut self.tk, &mut self.code, &mut self.ast)
+        (&mut self.ds, &mut self.tk, &mut self.ct.code, &mut self.ast)
     }
     /// `code_parts` and the expansions (read-only), for the Remapper.
     pub fn remap_parts(self: &mut Self) (
@@ -1595,7 +1558,7 @@ pub const Checker = linear struct {
         &mut Ast,
         &macros.Expansions,
     ) {
-        (&mut self.ds, &mut self.tk, &mut self.code, &mut self.ast, &self.mac.expansions)
+        (&mut self.ds, &mut self.tk, &mut self.ct.code, &mut self.ast, &self.mac.expansions)
     }
     /// Moves the compile's token arena in (the empty one is freed).
     pub fn set_tokens(self: &mut Self, tk: lexer.TokenArena) void {
@@ -1607,7 +1570,7 @@ pub const Checker = linear struct {
     }
     /// `rb` and the soft built-ins (`reflect`), to mirror the ids.
     pub fn rb_and_reflect(self: &mut Self) (&mut reflect.Builtins, &?reflect.Builtins) {
-        (&mut self.rb, &self.reflect)
+        (&mut self.ct.rb, &self.ct.reflect)
     }
     /// The resolver and the diagnostics (`ms.define(sym, diags)`).
     /// The HIR, the types and the diagnostics (`lower.lower_for_checks`).
@@ -1626,7 +1589,14 @@ pub const Checker = linear struct {
         &Resolve,
         &mut reflect.Builtins,
     ) {
-        (&mut self.ds, &mut self.cvals, &mut self.origins, &mut self.ts, &self.res, &mut self.rb)
+        (
+            &mut self.ds,
+            &mut self.ct.values,
+            &mut self.ct.origins,
+            &mut self.ts,
+            &self.res,
+            &mut self.ct.rb,
+        )
     }
     pub fn set_embed_manifest_dir(self: &mut Self, d: ?Text) void { self.embed_manifest_dir = d }
 }
@@ -1642,13 +1612,13 @@ fn code4(code: []u8) [4]u8 {
 }
 
 /// Appends `s` to the message being built.
-pub fn say(ck: &mut Checker, s: []u8) Abort!void { Ok(ck.buf.extend_from_slice(s)?) }
+pub fn say(ck: &mut Checker, s: []u8) Abort!void { Ok(ck.reports.buf.extend_from_slice(s)?) }
 
 /// Appends the source text of `sp` to the message (integ glue).
 pub fn say_source(ck: &mut Checker, sp: Span) Abort!void {
     let text = ck.ds.file_text(sp.file)
     let s = text.slice(sp.start as usize, sp.end as usize) ?? ""
-    ck.buf.extend_from_slice(s)
+    ck.reports.buf.extend_from_slice(s)
 }
 
 fn std_root_dir(ck: &Checker) []u8 {
@@ -1705,15 +1675,15 @@ pub fn std_import_help(ck: &mut Checker, name: []u8, value_pos: bool) Abort!?Tex
 
 /// Appends charmi0's `short_type_name(t)` to the message (integ glue).
 pub fn say_short_ty(ck: &mut Checker, t: TypeId) Abort!void {
-    intrinsics.short_type_name(&ck.ts, t, &mut ck.buf)
+    intrinsics.short_type_name(&ck.ts, t, &mut ck.reports.buf)
 }
 
 /// The message text built since `mark` (a `buf` length); the buffer is
 /// cut back to `mark` (integ glue for nested message marks).
 pub fn take_from(ck: &mut Checker, mark: u32) Abort!Text {
-    let n = ck.buf.len()
-    let t = ck.ds.text(ck.buf.as_slice().slice(mark as usize, n) ?? "")?
-    ck.buf.truncate(mark as usize)
+    let n = ck.reports.buf.len()
+    let t = ck.ds.text(ck.reports.buf.as_slice().slice(mark as usize, n) ?? "")?
+    ck.reports.buf.truncate(mark as usize)
     Ok(t)
 }
 
@@ -1726,29 +1696,31 @@ pub fn say_ty(ck: &mut Checker, t: TypeId) Abort!void {
         Some(ms) => ck.ds.get_text(ms.display_name),
         None => "",
     }
-    types.write_type_in(&ck.ts, t, view, &mut ck.buf)
+    types.write_type_in(&ck.ts, t, view, &mut ck.reports.buf)
 }
 
 /// `say_ty` for a message the user reads: the `#k` that tells apart two
 /// types spelling alike (D-147) is an internal counter, so it is dropped.
 pub fn say_ty_plain(ck: &mut Checker, t: TypeId) Abort!void {
-    let start = ck.buf.len()
+    let start = ck.reports.buf.len()
     say_ty(ck, t)?
     var tmp = List(u8).init(ck.alloc)
     defer tmp.deinit()
-    let end = ck.buf.len()
+    let end = ck.reports.buf.len()
     var i = start
     while i < end {
-        let b = *ck.buf.get(i)?
+        let b = *ck.reports.buf.get(i)?
         i = i + 1
         if b == 35 {  // `#`: then the digits of the counter
-            while i < end and *ck.buf.get(i)? >= 48 and *ck.buf.get(i)? <= 57 { i = i + 1 }
+            while i < end and *ck.reports.buf.get(i)? >= 48 and *ck.reports.buf.get(i)? <= 57 {
+                i = i + 1
+            }
         } else {
             tmp.push(b)?
         }
     }
-    ck.buf.truncate(start)
-    for b in tmp.as_slice() { ck.buf.push(b)? }
+    ck.reports.buf.truncate(start)
+    for b in tmp.as_slice() { ck.reports.buf.push(b)? }
     Ok()
 }
 
@@ -1790,9 +1762,9 @@ pub fn wider_int_help(ck: &mut Checker, target: TypeId, value: types.Bound) Abor
 pub fn say_range_text(ck: &mut Checker, t: TypeId) Abort!void {
     let lo = types.int_min(&ck.ts, t)
     let hi = types.int_max(&ck.ts, t)
-    types.put_bound(&mut ck.buf, lo)?
+    types.put_bound(&mut ck.reports.buf, lo)?
     say(ck, "..=")?
-    types.put_bound(&mut ck.buf, hi)
+    types.put_bound(&mut ck.reports.buf, hi)
 }
 
 /// Appends a text of the types pool to the diagnostics pool (8s).
@@ -1803,10 +1775,10 @@ pub fn push_type(ck: &mut Checker, t: TypeId) Abort!void {
     if sema.core.sentinel_text(t) is Some(x) {
         return ck.ds.push(x)
     }
-    ck.buf.clear()
-    types.write_type(&ck.ts, t, &mut ck.buf)?
-    ck.ds.push(ck.buf.as_slice())?
-    ck.buf.clear()
+    ck.reports.buf.clear()
+    types.write_type(&ck.ts, t, &mut ck.reports.buf)?
+    ck.ds.push(ck.reports.buf.as_slice())?
+    ck.reports.buf.clear()
     Ok()
 }
 
@@ -1871,8 +1843,8 @@ pub fn is_result_hole(ck: &Checker, t: TypeId) bool {
 
 /// The message built so far as a text of the types pool; emptied (8s).
 pub fn take_tname(ck: &mut Checker) Abort!Text {
-    let t = ck.ts.name(ck.buf.as_slice())?
-    ck.buf.clear()
+    let t = ck.ts.name(ck.reports.buf.as_slice())?
+    ck.reports.buf.clear()
     Ok(t)
 }
 
@@ -1883,10 +1855,10 @@ pub fn push_sym(ck: &mut Checker, sym: ast.Sym) Abort!void { ck.ds.push(ck.ast.n
 pub fn push_source(ck: &mut Checker, sp: Span) Abort!void {
     let text = ck.ds.file_text(sp.file)
     let s = text.slice(sp.start as usize, sp.end as usize) ?? ""
-    ck.buf.clear()
-    ck.buf.extend_from_slice(s)?
-    ck.ds.push(ck.buf.as_slice())?
-    ck.buf.clear()
+    ck.reports.buf.clear()
+    ck.reports.buf.extend_from_slice(s)?
+    ck.ds.push(ck.reports.buf.as_slice())?
+    ck.reports.buf.clear()
     Ok()
 }
 
@@ -1894,7 +1866,7 @@ pub fn push_source(ck: &mut Checker, sp: Span) Abort!void {
 /// stripped, the non-empty ones joined by a space (charmi0's
 /// `" ".join(..)` of `member_text` / `fn_sig_text`), in the types pool.
 pub fn squeezed_source(ck: &mut Checker, file: u32, start: u32, end: u32) Abort!Text {
-    ck.buf.clear()
+    ck.reports.buf.clear()
     let text = ck.ds.file_text(file)
     let s = text.slice(start as usize, end as usize) ?? ""
     var i: usize = 0
@@ -1907,15 +1879,15 @@ pub fn squeezed_source(ck: &mut Checker, file: u32, start: u32, end: u32) Abort!
         while a < b and is_space(match s.get(a) { Some(c) => *c, None => 0 }) { a = a + 1 }
         while b > a and is_space(match s.get(b - 1) { Some(c) => *c, None => 0 }) { b = b - 1 }
         if b > a {
-            if not first { ck.buf.push(32)? }
+            if not first { ck.reports.buf.push(32)? }
             first = false
             let piece = s.slice(a, b) ?? ""
-            ck.buf.extend_from_slice(piece)?
+            ck.reports.buf.extend_from_slice(piece)?
         }
         i = j + 1
     }
-    let t = ck.ts.name(ck.buf.as_slice())?
-    ck.buf.clear()
+    let t = ck.ts.name(ck.reports.buf.as_slice())?
+    ck.reports.buf.clear()
     Ok(t)
 }
 
@@ -1935,7 +1907,7 @@ pub fn say_u64(ck: &mut Checker, n: u64) Abort!void {
     }
     var j = i
     while j < 20 {
-        ck.buf.push(tmp[j])?
+        ck.reports.buf.push(tmp[j])?
         j = j + 1
     }
     Ok()
@@ -1967,70 +1939,72 @@ pub fn send_sync_problem_buf(
     taint: &mut types.Taint,
 ) Abort!bool {
     let q = if sync { types.Query.Sync } else { types.Query.Send }
-    types.send_sync_problem(&mut ck.ts, t, q, &mut ck.buf, taint, false)
+    types.send_sync_problem(&mut ck.ts, t, q, &mut ck.reports.buf, taint, false)
 }
 
 /// Appends `path:line:col` of `sp`.
 pub fn say_place(ck: &mut Checker, sp: Span) Abort!void {
-    ck.buf.extend_from_slice(ck.ds.file_path(sp.file))?
+    ck.reports.buf.extend_from_slice(ck.ds.file_path(sp.file))?
     let line = ck.ds.line(&sp)
     let col = ck.ds.col(&sp)
-    ck.buf.push(58)?
+    ck.reports.buf.push(58)?
     say_u64(ck, line as u64)?
-    ck.buf.push(58)?
+    ck.reports.buf.push(58)?
     say_u64(ck, col as u64)
 }
 
 /// Appends the types-pool text `t`.
 pub fn say_ts_text(ck: &mut Checker, t: Text) Abort!void {
-    ck.buf.extend_from_slice(ck.ts.text(t))
+    ck.reports.buf.extend_from_slice(ck.ts.text(t))
 }
 
 /// Empties the message buffer.
-pub fn clear_buf(ck: &mut Checker) void { ck.buf.clear() }
+pub fn clear_buf(ck: &mut Checker) void { ck.reports.buf.clear() }
 
 /// Appends the AST name `sym`.
 pub fn say_sym(ck: &mut Checker, sym: ast.Sym) Abort!void {
-    ck.buf.extend_from_slice(ck.ast.names.get(sym))
+    ck.reports.buf.extend_from_slice(ck.ast.names.get(sym))
 }
 
 /// Appends the AST text `t` (an identifier's or literal's bytes).
 pub fn say_ast_bytes(ck: &mut Checker, t: Text) Abort!void {
-    ck.buf.extend_from_slice(ck.ast.bytes(t))
+    ck.reports.buf.extend_from_slice(ck.ast.bytes(t))
 }
 
 /// Appends the diagnostics-pool text `t`.
 pub fn say_text(ck: &mut Checker, t: Text) Abort!void {
-    ck.buf.extend_from_slice(ck.ds.get_text(t))
+    ck.reports.buf.extend_from_slice(ck.ds.get_text(t))
 }
 
 /// Appends `resolve.symbol_origin(s)`.
 pub fn say_origin(ck: &mut Checker, s: SymId) Abort!void {
-    resolve.symbol_origin(&ck.res, &ck.ds, s, &mut ck.buf)
+    resolve.symbol_origin(&ck.res, &ck.ds, s, &mut ck.reports.buf)
 }
 
 /// Appends `resolve.star_source(m, s)`.
 pub fn say_star_source(ck: &mut Checker, m: ModId, s: SymId) Abort!void {
-    resolve.star_source(&ck.res, &ck.ast, &ck.ds, m, s, &mut ck.buf)
+    resolve.star_source(&ck.res, &ck.ast, &ck.ds, m, s, &mut ck.reports.buf)
 }
 
 /// Appends the big integer `v` in decimal.
 pub fn say_int(ck: &mut Checker, v: Int) Abort!void {
-    oom(ck.cvals.ints.write_dec(&mut ck.buf, v))
+    oom(ck.ct.values.ints.write_dec(&mut ck.reports.buf, v))
 }
 
 /// The integer literal in the message buffer (`bigint.parse_literal`);
 /// the buffer is emptied.
 pub fn parse_buf_int(ck: &mut Checker) Abort!?Int {
-    let Ok(r) = ck.cvals.ints.parse_literal(ck.buf.as_slice()) else { return Err(Abort.Internal) }
-    ck.buf.clear()
+    let Ok(r) = ck.ct.values.ints.parse_literal(ck.reports.buf.as_slice()) else {
+        return Err(Abort.Internal)
+    }
+    ck.reports.buf.clear()
     Ok(r)
 }
 
 /// The message built so far as a diagnostics text; the buffer is emptied.
 pub fn take(ck: &mut Checker) Abort!Text {
-    let t = ck.ds.text(ck.buf.as_slice())?
-    ck.buf.clear()
+    let t = ck.ds.text(ck.reports.buf.as_slice())?
+    ck.reports.buf.clear()
     Ok(t)
 }
 
@@ -2167,14 +2141,14 @@ pub fn error_at(
 }
 
 /// Drops the message buffer's bytes from `n` on.
-pub fn buf_truncate(ck: &mut Checker, n: usize) void { ck.buf.truncate(n) }
+pub fn buf_truncate(ck: &mut Checker, n: usize) void { ck.reports.buf.truncate(n) }
 
 /// Empties the message buffer.
-pub fn buf_clear(ck: &mut Checker) void { ck.buf.clear() }
+pub fn buf_clear(ck: &mut Checker) void { ck.reports.buf.clear() }
 
 /// The message buffer's bytes [0, mid) equal [mid, len).
 pub fn buf_halves_equal(ck: &mut Checker, mid: usize) bool {
-    let s = ck.buf.as_slice()
+    let s = ck.reports.buf.as_slice()
     if s.len < mid or s.len - mid != mid { return false }
     let a = s.slice(0, mid) ?? return false
     let b = s.slice(mid, s.len) ?? return false
@@ -2212,7 +2186,7 @@ pub fn once_key(ck: &mut Checker, code: []u8, sp: Span) Abort!bool {
         end: sp.end,
         prechecking: ck.v.prechecking > 0,
     }
-    for k in ck.reported_once.as_slice() {
+    for k in ck.reports.once.as_slice() {
         if k.code[0] == key.code[0] and
             k.code[1] == key.code[1] and
             k.code[2] == key.code[2] and
@@ -2224,7 +2198,7 @@ pub fn once_key(ck: &mut Checker, code: []u8, sp: Span) Abort!bool {
             return Ok(false)
         }
     }
-    ck.reported_once.push(key)?
+    ck.reports.once.push(key)?
     Ok(true)
 }
 
@@ -2238,7 +2212,7 @@ pub fn report_once(ck: &mut Checker, code: []u8, message: Text, sp: Span, label:
         end: sp.end,
         prechecking: ck.v.prechecking > 0,
     }
-    for k in ck.reported_once.as_slice() {
+    for k in ck.reports.once.as_slice() {
         if k.code[0] == key.code[0] and
             k.code[1] == key.code[1] and
             k.code[2] == key.code[2] and
@@ -2250,7 +2224,7 @@ pub fn report_once(ck: &mut Checker, code: []u8, message: Text, sp: Span, label:
             return Ok(false)
         }
     }
-    ck.reported_once.push(key)?
+    ck.reports.once.push(key)?
     error(ck, code, message, Some(sp), label)?
     Ok(true)
 }
@@ -2313,12 +2287,12 @@ pub fn leave(ck: &mut Checker, prev: ModId) void {
 
 /// Appends `T.variant_name(t, k)` (8j).
 pub fn say_variant_name(ck: &mut Checker, t: TypeId, k: u32) Abort!void {
-    ck.buf.extend_from_slice(types.variant_name(&ck.ts, t, k))
+    ck.reports.buf.extend_from_slice(types.variant_name(&ck.ts, t, k))
 }
 
 /// Appends a nominal type's `name` (8j).
 pub fn say_nominal(ck: &mut Checker, t: TypeId) Abort!void {
-    ck.buf.extend_from_slice(ck.ts.nominal_name(t))
+    ck.reports.buf.extend_from_slice(ck.ts.nominal_name(t))
 }
 
 /// `info.add_source("name", None, name, span)` of the inferred error set
@@ -2363,10 +2337,10 @@ pub fn k8_say_variant_display(ck: &mut Checker, et: TypeId, k: u32) Abort!void {
         None => false,
     }
     if user {
-        ck.buf.extend_from_slice(ck.ts.nominal_name(et))?
-        ck.buf.extend_from_slice(".")?
+        ck.reports.buf.extend_from_slice(ck.ts.nominal_name(et))?
+        ck.reports.buf.extend_from_slice(".")?
     }
-    ck.buf.extend_from_slice(types.variant_name(&ck.ts, et, k))
+    ck.reports.buf.extend_from_slice(types.variant_name(&ck.ts, et, k))
 }
 /// Appends a text of the AST's pool (a string literal's bytes) to the
 /// diagnostics pool (8i).
@@ -2391,7 +2365,7 @@ fn reflect_dynamic_in(
     var arg_type: ?TypeId = None
     match arg {
         Some(Value.Slice(sl)) => if mb.as_slice() == "has" {
-            if not ct.canon.slice_bytes(&mut ck.cvals, sl, &mut name)? { name.clear() }
+            if not ct.canon.slice_bytes(&mut ck.ct.values, sl, &mut name)? { name.clear() }
         },
         Some(Value.Type(t)) => { arg_type = Some(t) },
         _ => {},
@@ -2738,10 +2712,10 @@ pub fn ct_to_hir(
     consts_static: bool,
 ) Abort!ExprId {
     var hx = ct.freeze.Hx {
-        vs: &mut ck.cvals,
+        vs: &mut ck.ct.values,
         ts: &mut ck.ts,
         ds: &mut ck.ds,
-        og: &ck.origins,
+        og: &ck.ct.origins,
         h: &mut ck.hir
     }
     ct.freeze.to_hir(&mut hx, v, ty, span, consts_static)
@@ -2749,7 +2723,7 @@ pub fn ct_to_hir(
 
 /// `CT.type_key(t, self.type_keys)` appended to `out` (8q).
 pub fn type_key_into(ck: &mut Checker, out: &mut List(u8), t: TypeId) Abort!void {
-    ct.type_keys.type_key(out, &ck.ts, t, &mut ck.tkeys)
+    ct.type_keys.type_key(out, &ck.ts, t, &mut ck.ct.tkeys)
 }
 
 /// Swaps the evaluation's arenas with the checker's (`Host` calls and
@@ -2767,27 +2741,27 @@ pub fn lend_parts(
     mem.swap(&mut ck.hir, h)
     mem.swap(&mut ck.ts, ts)
     mem.swap(&mut ck.ds, ds)
-    mem.swap(&mut ck.code, code)
+    mem.swap(&mut ck.ct.code, code)
     mem.swap(&mut ck.tk, tk)
     mem.swap(&mut ck.ast, ar)
-    mem.swap(&mut ck.cvals, vals)
+    mem.swap(&mut ck.ct.values, vals)
 }
 
 /// `CT.VSlice(CT.static_object([n]elem, VAgg(values)), (), 0, n)` in the
 /// checker's comptime values.
 pub fn static_slice(ck: &mut Checker, elem: TypeId, values: []Value) Abort!Value {
-    ct.memory.static_slice(&mut ck.ds, &mut ck.cvals, &mut ck.ts, elem, values)
+    ct.memory.static_slice(&mut ck.ds, &mut ck.ct.values, &mut ck.ts, elem, values)
 }
 
 /// `CT.static_object(ty, v)` in the checker's comptime values.
 pub fn static_object(ck: &mut Checker, ty: TypeId, v: Value) Abort!ObjId {
-    ct.memory.static_object(&mut ck.ds, &mut ck.cvals, ty, v)
+    ct.memory.static_object(&mut ck.ds, &mut ck.ct.values, ty, v)
 }
 
 /// `CT.const_object(ty, v)` in the checker's comptime values: a constant's
 /// one static object (D-3095).
 pub fn const_object(ck: &mut Checker, ty: TypeId, v: Value) Abort!ObjId {
-    ct.memory.const_object(&mut ck.ds, &mut ck.cvals, ty, v)
+    ct.memory.const_object(&mut ck.ds, &mut ck.ct.values, ty, v)
 }
 
 // ---- merged from sema.stub (8zb) ----
