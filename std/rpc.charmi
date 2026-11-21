@@ -26,6 +26,7 @@
 // slices of D-3397.
 
 import std.build as build_info
+import std.collections.Deque
 import std.collections.List
 import std.crypto.error.CryptoError
 import std.crypto.hash
@@ -1656,70 +1657,225 @@ pub fn serve_in(
 
 const WATCHER_STACK: usize = 256 * 1024
 
-// Watcher thread running while a network handler executes: waits on `(conn_fd, wake_r)` and
-// cancels `call_scope` on receipt of `Cancel { id }` (or connection close).
-fn watch_conn_cancel(
+// Frames the watcher reads ahead of the running call before it stops reading (TCP backpressure).
+const MAX_READ_AHEAD: usize = 64
+
+// What a connection's loop tells its watcher thread over the control pipe.
+const WATCH_GO: u8 = 1
+const WATCH_STOP: u8 = 2
+const WATCH_QUIT: u8 = 3
+
+// The state a connection's loop shares with its one watcher thread (D-3397).  The loop writes the
+// call fields, sends `WATCH_GO`, runs the handler, sends `WATCH_STOP` and waits for the watcher's
+// acknowledgement: between those two the watcher alone touches the connection and this state, so the
+// handler's `Cancel { id }` is seen while it runs and frames pipelined behind it are read ahead.
+const ConnWatch = struct {
+    // `*mut Conn` of the connection, fixed for its lifetime.
     conn_addr: usize,
-    wake_r: i32,
+    // The running call's id and `*Scope`.
     call_id: u64,
     scope_addr: usize,
-    queued_addr: usize,
-) void {
-    // SAFETY: `serve_conn` hands exclusive access to `conn` and `queued` (and shared atomic access
-    // to `call_scope`) for this watcher thread's lifetime and joins it before touching any of them.
-    let conn = unsafe { &mut *@bit_cast(*mut Conn, conn_addr) }
-    let call_scope = unsafe { &*@bit_cast(*Scope, scope_addr) }
-    // SAFETY: `queued_addr` is a live `*mut ?wire.Out` owned exclusively by this thread until join.
-    let queued = unsafe { &mut *@bit_cast(*mut ?wire.Out, queued_addr) }
-    let alloc = heap.process()
+    // Frames read while a handler ran, oldest first.
+    ahead: Deque(wire.Out),
+    // The peer closed the connection while a handler ran.
+    closed: bool,
+    // Reading the connection failed while a handler ran (the call's scope was cancelled).
+    failure: ?Error,
+}
+
+// One control byte; a closed or failed pipe reads as `WATCH_QUIT`.
+fn read_ctl(fd: i32) u8 {
+    var b: [1]u8 = [WATCH_QUIT]
+    loop {
+        // SAFETY: `b` is one writable byte.
+        let n = unsafe { sys.read(fd, @bit_cast(*mut u8, &mut b as *mut [1]u8), 1) }
+        if n == 1 { return b[0] }
+        if n < 0 and sys.errno() == sys.EINTR { continue }
+        return WATCH_QUIT
+    }
+}
+
+fn write_ctl(fd: i32, byte: u8) void {
+    let b: [1]u8 = [byte]
+    loop {
+        // SAFETY: `b` is one readable byte.
+        let n = unsafe { sys.write(fd, @bit_cast(*u8, &b as *[1]u8), 1) }
+        if n < 0 and sys.errno() == sys.EINTR { continue }
+        return
+    }
+}
+
+// The watcher thread of one connection: watches each call the loop hands it until `WATCH_QUIT`.
+fn run_conn_watcher(watch_addr: usize, ctl_r: i32, ack_w: i32) void {
+    // SAFETY: `serve_conn` keeps the `ConnWatch` alive until it has joined this thread, and touches
+    // it only while this thread is idle (between an acknowledgement and the next `WATCH_GO`).
+    let w = unsafe { &mut *@bit_cast(*mut ConnWatch, watch_addr) }
+    while read_ctl(ctl_r) == WATCH_GO {
+        watch_call(w, ctl_r)
+        write_ctl(ack_w, WATCH_STOP)
+    }
+}
+
+// Reads the connection while one handler runs, until the loop's `WATCH_STOP`: a `Cancel` of this call
+// cancels its scope, every other frame is kept in `w.ahead`, and an end or failure of the connection
+// cancels the scope and is recorded for the loop.
+fn watch_call(w: &mut ConnWatch, ctl_r: i32) void {
+    // SAFETY: exclusive to this thread until it acknowledges `WATCH_STOP` (see `ConnWatch`).
+    let conn = unsafe { &mut *@bit_cast(*mut Conn, w.conn_addr) }
+    let call_scope = unsafe { &*@bit_cast(*Scope, w.scope_addr) }
     let cfd = conn.raw_fd()
     loop {
-        let maybe_frame: Error!?[]u8 = match conn.try_read_buffered() {
-            Ok(Some(f)) => Ok(Some(f)),
-            Err(e) => Err(e),
-            Ok(None) => {
-                let (conn_ready, wake_ready) = poll_two(cfd, wake_r)
-                if wake_ready { return }
-                if not conn_ready { continue }
-                conn.read_frame()
-            },
+        let reading = not w.closed and w.failure is None and w.ahead.len() < MAX_READ_AHEAD
+        if reading {
+            match conn.try_read_buffered() {
+                Ok(Some(f)) => {
+                    keep_frame(w, call_scope, f)
+                    continue
+                },
+                Ok(None) => {},
+                Err(e) => {
+                    fail_watch(w, call_scope, e)
+                    continue
+                },
+            }
         }
-        match maybe_frame {
-            Ok(Some(f)) => {
-                if f.len >= 1 and *(f.get(0) ?? &0u8) == WIRE_CANCEL {
-                    let payload = f.slice(1, f.len) ?? ""
-                    if wire.decode(PROTO, Cancel, payload) is Ok(cancel) {
-                        if cancel.id == call_id {
-                            call_scope.cancel()
-                            return
-                        }
-                    }
-                } else {
-                    var copy = wire.Out.init(alloc)
-                    if copy.raw(f) is Ok(_) {
-                        let prev = mem.replace(?wire.Out, queued, Some(copy))
-                        if prev is Some(old) { old.deinit() }
-                    } else {
-                        copy.deinit()
-                    }
-                    return
-                }
-            },
-            _ => {
+        let (conn_ready, ctl_ready) = poll_two(if reading { cfd } else { 0 - 1 }, ctl_r)
+        if ctl_ready {
+            let _ = read_ctl(ctl_r)
+            return
+        }
+        if not conn_ready { continue }
+        match conn.read_frame() {
+            Ok(Some(f)) => keep_frame(w, call_scope, f),
+            Ok(None) => {
+                w.closed = true
                 call_scope.cancel()
-                return
             },
+            Err(e) => fail_watch(w, call_scope, e),
         }
     }
 }
 
-fn read_next_wire_frame(
-    alloc: mem.Allocator,
-    c: &mut Conn,
-    queued: &mut ?wire.Out,
-) Error!?wire.Out {
-    let next_queued = mem.replace(?wire.Out, queued, None)
-    if next_queued is Some(q) { return Ok(Some(q)) }
+fn fail_watch(w: &mut ConnWatch, call_scope: &Scope, e: Error) void {
+    w.failure = Some(e)
+    call_scope.cancel()
+}
+
+// A frame read while a handler runs: cancels the call it names, else waits in `w.ahead`.
+fn keep_frame(w: &mut ConnWatch, call_scope: &Scope, f: []u8) void {
+    if cancel_id_of(f) == Some(w.call_id) {
+        call_scope.cancel()
+        return
+    }
+    var copy = wire.Out.init(heap.process())
+    if copy.raw(f) is Err(e) {
+        copy.deinit()
+        fail_watch(w, call_scope, Error.Decode(e))
+        return
+    }
+    match w.ahead.try_push_back(copy) {
+        Ok(_) => {},
+        Err((_, lost)) => {
+            lost.deinit()
+            fail_watch(w, call_scope, Error.Alloc)
+        },
+    }
+}
+
+// The id a `Cancel { id }` frame names, or None for any other frame.
+fn cancel_id_of(f: []u8) ?u64 {
+    if f.len == 0 or *(f.get(0) ?? &0u8) != WIRE_CANCEL { return None }
+    match wire.decode(PROTO, Cancel, f.slice(1, f.len) ?? "") {
+        Ok(c) => Some(c.id),
+        Err(_) => None,
+    }
+}
+
+// Takes a `Cancel { id }` frame read ahead of call `id` out of `ahead`: true when there was one.
+fn take_ahead_cancel(ahead: &mut Deque(wire.Out), id: u64) bool {
+    var found = false
+    var n = ahead.len()
+    while n > 0 {
+        n -= 1
+        let f = ahead.pop_front() ?? return found
+        if not found and cancel_id_of(f.as_slice()) == Some(id) {
+            found = true
+            f.deinit()
+            continue
+        }
+        // Pushing back into the slot `pop_front` just freed cannot allocate.
+        match ahead.try_push_back(f) {
+            Ok(_) => {},
+            Err((_, lost)) => lost.deinit(),
+        }
+    }
+    found
+}
+
+// The connection's watcher thread and its pipes; `None` from `start` when the platform refused a pipe
+// or a thread (the connection is then served without watching for cancels).
+const Watcher = linear struct {
+    handle: thread.JoinHandle(void),
+    ctl_r: i32,
+    ctl_w: i32,
+    ack_r: i32,
+    ack_w: i32,
+
+    // `watch_addr` is a `*mut ConnWatch` the caller keeps live and in place until `stop` returns.
+    fn start(alloc: mem.Allocator, watch_addr: usize) ?Watcher {
+        let (ctl_r, ctl_w) = wake_pipe_open() ?? return None
+        let (ack_r, ack_w) = match wake_pipe_open() {
+            Some(p) => p,
+            None => {
+                wake_pipe_close(ctl_r, ctl_w)
+                return None
+            },
+        }
+        match thread.spawn(alloc, WATCHER_STACK, fn |watch_addr, ctl_r, ack_w| () void {
+            run_conn_watcher(watch_addr, ctl_r, ack_w)
+        }) {
+            Ok(h) => Some(Watcher {
+                handle: h,
+                ctl_r: ctl_r,
+                ctl_w: ctl_w,
+                ack_r: ack_r,
+                ack_w: ack_w,
+            }),
+            Err(_) => {
+                wake_pipe_close(ctl_r, ctl_w)
+                wake_pipe_close(ack_r, ack_w)
+                None
+            },
+        }
+    }
+
+    // Hands the connection to the watcher until `end_call`.
+    fn begin_call(self: &Self) void { write_ctl(self.ctl_w, WATCH_GO) }
+
+    // Takes the connection back: returns once the watcher has stopped reading.
+    fn end_call(self: &Self) void {
+        write_ctl(self.ctl_w, WATCH_STOP)
+        let _ = read_ctl(self.ack_r)
+    }
+
+    fn stop(self: Self) void {
+        let Watcher { handle, ctl_r, ctl_w, ack_r, ack_w } = self
+        write_ctl(ctl_w, WATCH_QUIT)
+        handle.join()
+        wake_pipe_close(ctl_r, ctl_w)
+        wake_pipe_close(ack_r, ack_w)
+    }
+}
+
+fn drop_out(o: wire.Out) void { o.deinit() }
+
+fn deinit_opt_watcher(w: ?Watcher) void {
+    if w is Some(x) { x.stop() }
+}
+
+fn read_next_wire_frame(alloc: mem.Allocator, c: &mut Conn, w: &mut ConnWatch) Error!?wire.Out {
+    if w.ahead.pop_front() is Some(q) { return Ok(Some(q)) }
+    if w.closed { return Ok(None) }
     let frame = match c.read_frame()? {
         Some(f) => f,
         None => return Ok(None),
@@ -1730,28 +1886,6 @@ fn read_next_wire_frame(
         return Err(Error.Decode(e))
     }
     Ok(Some(owned))
-}
-
-fn spawn_cancel_watcher(
-    tasks: &thread.Scope,
-    c: &mut Conn,
-    wake_r: i32,
-    call_id: u64,
-    call_scope: &Scope,
-    queued: &mut ?wire.Out,
-) ?thread.ScopedHandle(void) {
-    // SAFETY: caller does not touch `c` or `queued` until the returned handle is joined;
-    // `call_scope` lives until after join and is accessed atomically.
-    let c_addr = unsafe { @bit_cast(usize, c as *mut Conn) }
-    let s_addr = unsafe { @bit_cast(usize, call_scope as *Scope) }
-    // SAFETY: `queued` outlives the spawned watcher thread, which is joined before `queued` is read.
-    let q_addr = unsafe { @bit_cast(usize, queued as *mut ?wire.Out) }
-    match tasks.spawn(WATCHER_STACK, fn |c_addr, wake_r, call_id, s_addr, q_addr| () void {
-        watch_conn_cancel(c_addr, wake_r, call_id, s_addr, q_addr)
-    }) {
-        Ok(h) => Some(h),
-        Err(_) => None,
-    }
 }
 
 pub fn Server(comptime B: type) type {
@@ -2216,24 +2350,34 @@ pub fn Server(comptime B: type) type {
             result
         }
 
-        // The calls of one connection, in order, from `peer`, watching for `Cancel { id }` frames
-        // while each handler runs.
+        // The calls of one connection, in order, from `peer`; the connection's watcher thread reads
+        // `Cancel { id }` and pipelined frames while each handler runs.
         fn serve_conn(self: &mut Self, @noescape peer: &Peer(B.Def.Roles), conn: Conn) Error!void {
             var c = conn
             defer c.close()
-            let (wake_r, wake_w) = wake_pipe_open() ?? (0 - 1, 0 - 1)
-            defer wake_pipe_close(wake_r, wake_w)
-            var queued: ?wire.Out = None
-            defer deinit_opt_out(queued)
-            loop {
-                let owned_frame = match read_next_wire_frame(self.alloc, &mut c, &mut queued)? {
-                    Some(f) => f,
-                    None => return Ok(),
+            var w = ConnWatch {
+                // SAFETY: `c` stays in place until after the watcher is stopped below.
+                conn_addr: unsafe { @bit_cast(usize, &mut c as *mut Conn) },
+                call_id: 0,
+                scope_addr: 0,
+                ahead: Deque(wire.Out).init(self.alloc),
+                closed: false,
+                failure: None,
+            }
+            // SAFETY: `w` lives in this frame until after `deinit_opt_watcher` joins the thread.
+            let watcher = Watcher.start(self.alloc, unsafe {
+                @bit_cast(usize, &mut w as *mut ConnWatch)
+            })
+            let res: Error!void = loop {
+                let owned_frame = match read_next_wire_frame(self.alloc, &mut c, &mut w) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => break Ok(),
+                    Err(e) => break Err(e),
                 }
                 let raw = owned_frame.as_slice()
                 if raw.len == 0 {
                     owned_frame.deinit()
-                    return Err(Error.Malformed)
+                    break Err(Error.Malformed)
                 }
                 let tag = *(raw.get(0) ?? &0u8)
                 if tag == WIRE_CANCEL {
@@ -2242,18 +2386,18 @@ pub fn Server(comptime B: type) type {
                 }
                 if tag != WIRE_CALL {
                     owned_frame.deinit()
-                    return Err(Error.Malformed)
+                    break Err(Error.Malformed)
                 }
                 let payload = raw.slice(1, raw.len) ?? ""
                 if payload.len > self.max_frame {
                     owned_frame.deinit()
-                    return Err(Error.TooLarge)
+                    break Err(Error.TooLarge)
                 }
                 let call = match wire.decode(PROTO, Call, payload) {
                     Ok(v) => v,
                     Err(e) => {
                         owned_frame.deinit()
-                        return Err(Error.Decode(e))
+                        break Err(Error.Decode(e))
                     },
                 }
                 let trace = if call.trace.is_empty() {
@@ -2262,39 +2406,49 @@ pub fn Server(comptime B: type) type {
                     call.trace
                 }
                 var call_scope = Scope.from_remaining(self.clock, call.deadline_ns, None, trace)
-                let reply_res = if wake_r >= 0 and wake_w >= 0 {
-                    var tasks = thread.Scope.init(self.alloc)
-                    match spawn_cancel_watcher(
-                        &tasks,
-                        &mut c,
-                        wake_r,
-                        call.id,
-                        &call_scope,
-                        &mut queued,
-                    ) {
-                        Some(h) => {
-                            let res = self.answer_in_scope(peer, &call_scope, &call, payload.len)
-                            wake_pipe_signal(wake_w)
-                            h.join()
-                            tasks.close()
-                            wake_pipe_drain(wake_r)
-                            res
-                        },
-                        None => {
-                            tasks.close()
-                            self.answer_in_scope(peer, &call_scope, &call, payload.len)
-                        },
-                    }
-                } else {
-                    self.answer_in_scope(peer, &call_scope, &call, payload.len)
+                // A `Cancel` pipelined behind this call arrived while an earlier handler ran.
+                if take_ahead_cancel(&mut w.ahead, call.id) { call_scope.cancel() }
+                let reply_res = match &watcher {
+                    Some(wt) => {
+                        w.call_id = call.id
+                        // SAFETY: `call_scope` outlives the watch, which `end_call` ends.
+                        w.scope_addr = unsafe { @bit_cast(usize, &call_scope as *Scope) }
+                        wt.begin_call()
+                        let res = self.answer_in_scope(peer, &call_scope, &call, payload.len)
+                        wt.end_call()
+                        w.scope_addr = 0
+                        res
+                    },
+                    None => self.answer_in_scope(peer, &call_scope, &call, payload.len),
                 }
                 call_scope.deinit()
                 owned_frame.deinit()
-                let reply = reply_res?
+                let reply = match reply_res {
+                    Ok(r) => r,
+                    Err(e) => break Err(e),
+                }
+                // The connection failed while the handler ran: its reply has nowhere to go.
+                if w.failure is Some(e) {
+                    reply.deinit()
+                    break Err(e)
+                }
                 let sent = c.write_frame(reply.as_slice())
                 reply.deinit()
-                sent?
+                // A peer that closed mid-call may still read the reply; its write error is not ours.
+                if w.closed { break Ok() }
+                if sent is Err(e) { break Err(e) }
             }
+            deinit_opt_watcher(watcher)
+            let ConnWatch {
+                ahead,
+                conn_addr: _,
+                call_id: _,
+                scope_addr: _,
+                closed: _,
+                failure: _,
+            } = w
+            ahead.drain_each(drop_out).free_empty()
+            res
         }
     }
 }
@@ -3441,4 +3595,127 @@ test "the pre-auth frame bound applies only while a handshake runs" {
     testing.expect_eq(1000, read_limit(true, 4096, &limits))?
     testing.expect_eq(4096, read_limit(false, 4096, &limits))?
     testing.expect_eq(512, read_limit(true, 512, &limits))?
+}
+
+// -- the connection watcher (D-3397): pipelined frames, cancels and read errors ------------
+
+const PipeSvc = Service(struct { @public pub wait: fn() u64, @public pub ping: fn() u64 })
+const PIPE_WAIT: u16 = 0
+const PIPE_PING: u16 = 1
+const PIPE_STACK: usize = 1024 * 1024
+
+const PipeWorker = struct {
+    // Runs until its call is cancelled (or expires).
+    pub fn wait(self: &mut PipeWorker, auth: Auth(PeerRole, None)) u64 {
+        while not auth.ctx().is_done() { thread.yield_now() }
+        0
+    }
+
+    pub fn ping(self: &PipeWorker) u64 { 42 }
+}
+
+fn send_raw_call(conn: &mut Conn, id: u64, method: u16) Error!void {
+    var frame = wire.Out.init(heap.page())
+    defer frame.deinit()
+    let tag: [1]u8 = [WIRE_CALL]
+    frame.raw(&tag)?
+    let call = Call { id: id, method: method, deadline_ns: 0, trace: TraceContext.EMPTY, body: "" }
+    wire.encode(PROTO, Call, &call, &mut frame)?
+    conn.write_frame(frame.as_slice())
+}
+
+// The next reply's id and, for a `Fault`, its code.
+fn read_raw_reply(conn: &mut Conn) Error!(u64, ?FaultCode) {
+    let f = conn.read_frame()? ?? return Err(Error.Closed)
+    let r = wire.decode(PROTO, Reply, f)?
+    if r.status is Status.Fault { return Ok((r.id, Some(decode_fault(r.body)?.code))) }
+    Ok((r.id, None))
+}
+
+fn pipe_addr(lis: &Listener) str.String {
+    var buf = str.String.init(heap.page())
+    if lis.local_addr() is Some(a) { let _ = str.fmt("{}", a).append_to(&mut buf) }
+    buf
+}
+
+test "the connection watcher reads every pipelined frame while a handler runs, and surfaces a read error" {
+    let n = netcap.make_net()
+    defer netcap.retire_net(n)
+    let opts = ServerOptions {
+        listen: "127.0.0.1:0",
+        security: Some(insecure_plaintext()),
+        log_errors: false
+    }
+    var lis = listen_with(&n, opts)?
+    defer lis.close()
+    let addr = pipe_addr(&lis)
+    defer addr.deinit()
+    var worker = PipeWorker {}
+    var server = serve_in(heap.page(), PipeSvc.bind(&mut worker), opts)?
+    var tasks = thread.Scope.init(heap.page())
+    defer tasks.close()
+    // The first connection ends cleanly; the second fails while a handler runs.
+    let srv = match tasks.spawn(PIPE_STACK, fn |&mut server, &mut lis| () (bool, bool) {
+        let first = server.accept_one(&mut lis)
+        let second = server.accept_one(&mut lis)
+        (first is Ok(_), second is Err(Error.TooLarge))
+    }) {
+        Ok(h) => h,
+        Err(_) => return testing.expect(false),
+    }
+    let driven = drive_pipe_clients(&n, addr.as_bytes())
+    let served = srv.join()
+    driven?
+    testing.expect(served == (true, true))?
+}
+
+// A call, a call behind it, then the first call's cancel: the cancel is not stuck behind the queued
+// call.  Then a cancel of a call still queued reaches it when it starts.
+fn pipelined_cancels(link: &mut Link(PeerRole)) !void {
+    const L = Link(PeerRole)
+    match link {
+        L.Net(conn) => {
+            send_raw_call(conn, 101, PIPE_WAIT)?
+            send_raw_call(conn, 102, PIPE_PING)?
+            send_cancel_frame(heap.page(), conn, 101)
+            testing.expect(read_raw_reply(conn)? == (101, Some(FaultCode.Cancelled)))?
+            testing.expect(read_raw_reply(conn)? == (102, None))?
+            send_raw_call(conn, 103, PIPE_WAIT)?
+            send_raw_call(conn, 104, PIPE_WAIT)?
+            send_cancel_frame(heap.page(), conn, 104)
+            send_cancel_frame(heap.page(), conn, 103)
+            testing.expect(read_raw_reply(conn)? == (103, Some(FaultCode.Cancelled)))?
+            testing.expect(read_raw_reply(conn)? == (104, Some(FaultCode.Cancelled)))?
+        },
+        L.Local(_) => testing.expect(false)?,
+    }
+    Ok()
+}
+
+// A frame header over the limit while a call runs: the watcher's read fails, the running call is
+// cancelled and the connection ends with the read's error.
+fn read_error_mid_call(link: &mut Link(PeerRole)) !void {
+    const L = Link(PeerRole)
+    match link {
+        L.Net(conn) => {
+            send_raw_call(conn, 105, PIPE_WAIT)?
+            let oversize: [4]u8 = [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+            let _ = conn.stream.write(&oversize)
+            testing.expect(read_raw_reply(conn) is Err(_))?
+        },
+        L.Local(_) => testing.expect(false)?,
+    }
+    Ok()
+}
+
+fn drive_pipe_clients(n: &net.Net, addr: []u8) !void {
+    let copts = ClientOptions(PeerRole) { security: Some(insecure_plaintext()) }
+    {
+        var calm = dial_with(n, heap.page(), PipeSvc, addr, copts)?
+        defer calm.deinit()
+        pipelined_cancels(&mut calm.link)?
+    }
+    var broken = dial_with(n, heap.page(), PipeSvc, addr, copts)?
+    defer broken.deinit()
+    read_error_mid_call(&mut broken.link)
 }
