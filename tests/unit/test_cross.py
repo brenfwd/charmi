@@ -32,7 +32,7 @@ reason.  Nothing here runs macOS code: that needs a Mac
   triple (`zig cc -c`, compile only).
 * StdTests: `charmi0 test std --target aarch64-apple-darwin --no-run`
   builds and links std's tests (against stubs of the libraries std `@link`s); the aarch64
-  Linux std tests run under qemu (only the OpenSSL ones fail, against the
+  Linux std tests run under qemu (only the aws-lc ones fail, against the
   stub); no std file assumes a 4096-byte page.
 * InteractionTests: a handle leaked on one OS's path is L001 under that
   `--target` only; a borrow conflict through a `dyn io.Writer` over a
@@ -990,7 +990,7 @@ def corpus_programs() -> list[str]:
         if len(exp.errors) > 0 or len(exp.bindgens) > 0:
             continue
         if reaches(path, "awslc"):
-            continue  # aws-lc has no build for the cross targets until the lane awslc-m4a
+            continue  # aws-lc is built for Linux x86_64 / aarch64 and wasm32 only (tools/awslc_build.py): none for darwin
         out.append(path)
     return out
 

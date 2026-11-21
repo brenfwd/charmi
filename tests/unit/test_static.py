@@ -951,16 +951,6 @@ REAL_PROGRAMS = (
 NO_PIE_PROGRAMS = ("examples/01_hello.charmi", "examples/44_fibers.charmi", "tests/run/deep_stack_pkg")
 
 
-# The programs that link libcrypto (phase 7e, D-459): `test_openssl.RealOpensslTests`
-# runs them statically; here only their object files are checked (the
-# functions of libcrypto itself are the OpenSSL entry's, not LLVM-libc's).
-# The ones that use RSA are packages with the dependency `crypto` (D-3043), the others single files.
-OPENSSL_PROGRAMS = tuple("tests/run/std_crypto_" + n + (".charmi" if n not in ("rsa", "leak", "interactions", "threads")
-                                                        else "") for n in (
-    "gcm", "cfb8", "rsa", "connection", "leak", "random", "user_openssl", "interactions", "exit_main",
-    "exit_process", "exit_zero", "threads", "thread_churn")) + ("examples/packages/crypto_rsa",)
-
-
 class ProgramCoverageTests(unittest.TestCase):
     """Each program `RealLibcTests` runs, compiled for both `-llvm` triples
     (object only, no libc needed), refers only to functions the pinned
