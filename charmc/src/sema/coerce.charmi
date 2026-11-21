@@ -7,6 +7,7 @@
 
 import ast
 import ast.Ast
+import ct.freeze
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.EMPTY
@@ -1623,7 +1624,98 @@ pub fn check_borrow(
     }
     let hty1 = hty(ck, h)
     let rt = ck.ts.ref_to(hty1, mut_)?
-    mk_addr_of(&mut ck.hir, rt, esp, h, mut_)
+    // `&"lit"` where a `&[]u8` or `&Str` is expected stays a borrow here: the coercion takes the
+    // literal's view and promotes that (`strs.ref_lit_to_slice`).
+    if expected is Some(x) and x != rt and strs.known_bytes(ck, h).is_some() {
+        return mk_addr_of(&mut ck.hir, rt, esp, h, mut_)
+    }
+    addr_or_promoted(ck, rt, esp, h, mut_)
+}
+
+/// `&h` (of type `rt`): the address of one read-only static holding `h`'s value when `h` is a
+/// constant expression (rvalue static promotion, decision const-ref-promotion), else a borrow of `h`.
+pub fn addr_or_promoted(
+    ck: &mut Checker,
+    rt: TypeId,
+    sp: Span,
+    h: ExprId,
+    mut_: bool,
+) Abort!ExprId {
+    if not mut_ and
+        not hir.is_place(&ck.hir, &ck.ts, h) and
+        promote_const_ref(ck, rt, sp, h)? is Some(st) {
+        return Ok(st)
+    }
+    mk_addr_of(&mut ck.hir, rt, sp, h, mut_)
+}
+
+/// Rvalue static promotion (decision const-ref-promotion): `&e` of a constant expression `e` (literals, constants, and
+/// tuples, arrays, structs, enum cases and coercions of those) is the address of one read-only
+/// static holding `e`'s value, so the reference lives as long as the program:
+/// `fn name(k: usize) &[]u8 { TAB.get(k) ?? &"" }`.  None when `e` is not constant, its type is
+/// linear or has interior mutability, or it is not evaluated here (a definition check).
+fn promote_const_ref(ck: &mut Checker, rt: TypeId, sp: Span, h: ExprId) Abort!?ExprId {
+    if ck.v.defn_checks > 0 or ck.v.prechecking > 0 { return Ok(None) }
+    if not is_const_tree(ck, h)? { return Ok(None) }
+    let ty = hty(ck, h)
+    if types.is_linear(&mut ck.ts, ty)? { return Ok(None) }
+    let v = match helpers.literal_value(ck, h)? {
+        state.CtVal.V(v) => v,
+        state.CtVal.None => {
+            let label = ck.ds.text("this constant is promoted to a static")?
+            let Some(state.CtVal.V(v)) = fnbody.run_comptime(ck, h, sp, label)? else {
+                return Ok(None)
+            }
+            state.freeze_value(ck, v, ty, sp, label)? ?? return Ok(None)
+        },
+        _ => return Ok(None),
+    }
+    let obj = state.const_object(ck, ty, v)?
+    let st = ck.hir.add_expr(rt, sp, HExprKind.Static(hir.HStatic { obj: freeze.mo(obj) }))?
+    Ok(Some(st))
+}
+
+/// True when `h` is a constant expression `promote_const_ref` may promote: a literal, a
+/// constant's static data, or a tuple, array, struct (without interior mutability), enum case,
+/// slice or coercion whose parts are all constant.
+fn is_const_tree(ck: &mut Checker, h: ExprId) Abort!bool {
+    var todo = List(ExprId).init(ck.alloc)
+    defer todo.deinit()
+    todo.push(h)?
+    while todo.pop() is Some(e) {
+        if not is_const_node(ck, e) { return Ok(false) }
+        hir.expr_children(&ck.hir, e, &mut todo)?
+    }
+    Ok(true)
+}
+
+/// True when `e` itself (not its parts) may be part of a constant expression (`is_const_tree`).
+fn is_const_node(ck: &Checker, e: ExprId) bool {
+    let x = ck.hir.expr(e) ?? return false
+    match x.kind {
+        HExprKind.IntLit(_) => true,
+        HExprKind.FloatLit(_) => true,
+        HExprKind.BoolLit(_) => true,
+        HExprKind.NullLit => true,
+        HExprKind.VoidLit => true,
+        HExprKind.StrLit(_) => true,
+        HExprKind.Static(_) => true,
+        HExprKind.Deref(d) => {
+            let b = ck.hir.expr(d.base) ?? return false
+            b.kind is HExprKind.Static(_)
+        },
+        HExprKind.StructLit(_) => match ck.ts.struct_of(x.ty) {
+            Some(s) => not s.interior,
+            None => true,
+        },
+        HExprKind.TupleLit(_) => true,
+        HExprKind.ArrayLit(_) => true,
+        HExprKind.ArrayRepeat(_) => true,
+        HExprKind.MakeEnum(_) => true,
+        HExprKind.MakeSlice(_) => true,
+        HExprKind.Coerce(_) => true,
+        _ => false,
+    }
 }
 
 /// An index or slice bound of the value at `container`: a `usize` (a constant stays an `HIntLit`).
