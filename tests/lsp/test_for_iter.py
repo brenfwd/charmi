@@ -1,7 +1,6 @@
 """The language server and the method a `for` loop calls (decisions for-into-iter, backlog 42): hover on `for` / `in`
 shows the loop as sema iterates it (`for x: u8 in bag.iter()`), and definition on them goes to that method: `iter`,
-`iter_mut` for `&mut v`, `next` for an iterator (a `List`'s `as_slice` is shown; std's generic members have no
-definition location yet, as for a written `xs.as_slice()`).
+`iter_mut` for `&mut v`, `next` for an iterator, a `List`'s `as_slice` (in std, tests.lsp.test_generic_members).
 
     uv run python -m unittest tests.lsp.test_for_iter
 """
