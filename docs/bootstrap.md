@@ -140,7 +140,10 @@ The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
 5. Head: stage 1 builds this tree's charmc (`--level`, default -O2, the tests' level).  When `charmc/` and `std/`
    are the seed's commit's, stage 1 already is HEAD's charmc and this step is skipped.
 6. Stages 2 and 3: head builds charmc, stage 2 builds it again; they must be byte-identical.  Stage 2 is the same
-   file as the tests' HEAD charmc (`tests/charmc/wasm_build.py`) at the same level.
+   file as the tests' HEAD charmc (`tests/charmc/wasm_build.py`) at the same level, unless a change since the seed's
+   commit alters the code charmc makes of itself (head is compiled by the seed's codegen, stage 2 by HEAD's): then
+   `./ci.sh --bootstrap` prints a NOTE, builds stage 3 and runs the stage-2 corpus, and the next seed refresh
+   restores the equality (decision bootstrap-codegen-shift).
 
 `--from-tree` makes stage 0 compile this tree instead of the seed's commit (no cache, no head step): it checks
 that the seed can still compile HEAD directly.  Outside a git checkout the script does that by itself.

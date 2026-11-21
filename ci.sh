@@ -249,8 +249,20 @@ if [ -n "$bootstrap" ]; then
         sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" $stage2_only "$@"
         brc=$?
         if [ "$brc" -eq 0 ] && ! cmp -s "$head_cc" build/bootstrap/stage2/charmc; then
-            echo "bootstrap: FAIL: HEAD's charmc from the wasm route differs from stage 2"
-            brc=1
+            # The wasm route's HEAD charmc is HEAD's source compiled by the seed's codegen, stage 2
+            # the same source compiled by HEAD's: they differ whenever a change since the seed's
+            # commit alters the code charmc makes of itself (D-3320).  The fixed point is still
+            # checked: stage 2 == stage 3 (both HEAD's codegen), so stage 3 and the stage-2 corpus
+            # are no longer implied and run here; the next seed refresh restores the equality
+            # (decision bootstrap-codegen-shift).
+            echo "bootstrap: NOTE: HEAD's charmc from the wasm route differs from stage 2: charmc's code for" \
+                "itself changed since the seed's commit; stage 2 == stage 3 and the stage-2 corpus decide;" \
+                "refresh the seed (skill charmi-seed)"
+            if [ -n "$stage2_only" ]; then
+                stage2_only=""
+                sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" "$@"
+                brc=$?
+            fi
         fi
     else
         brc=1
