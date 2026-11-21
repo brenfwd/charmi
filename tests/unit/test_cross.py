@@ -65,7 +65,7 @@ pass
 import targets
 from tests import compiler, jobserver
 from tests.procs import corpus_slice, corpus_wide, each_result, scaled, workers
-from tests.run_tests import parse_expectations
+from tests.run_tests import host_skip, parse_expectations
 from tests.stdgraph import reaches
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -972,14 +972,25 @@ class InteractionTests(unittest.TestCase):
 # -- the run-test corpus, cross-linked (and run under qemu) -------------------------
 
 # Programs that are about one architecture on purpose.
-CROSS_SKIP = {"simd_abi.charmi": "keeps AVX2 closures made at compile time: x86-64 only (D-329)"}
+# (architecture, OS) of each cross triple, as `// run-hosts:` names them (D-518): a program
+# whose annotation excludes the triple is not built for it (simd_abi: `x86_64`, D-329).
+TRIPLE_HOSTS = {
+    "aarch64-unknown-linux-llvm": ("aarch64", "linux"),
+    "aarch64-apple-darwin": ("aarch64", "macos"),
+}
+
+
+def runs_on(path: str, triple: str) -> bool:
+    """Whether `path`'s `// run-hosts:` admits `triple`."""
+    with open(path, encoding="utf-8") as f:
+        return host_skip(parse_expectations(f.read()), TRIPLE_HOSTS[triple]) == ""
 
 
 def corpus_programs() -> list[str]:
     out: list[str] = []
     d = os.path.join(REPO, "tests", "run")
     for name in sorted(os.listdir(d)):
-        if not name.endswith(".charmi") or name in CROSS_SKIP:
+        if not name.endswith(".charmi"):
             continue
         path = os.path.join(d, name)
         with open(path, encoding="utf-8") as f:
@@ -1093,9 +1104,11 @@ class CorpusTests(unittest.TestCase):
             items: list[tuple[str, str, str, bool, list[str]]] = []
             for path in corpus_programs():
                 # static (LLVM-libc); run under qemu when it can: the same output as the x86-64 run
-                items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), run_arm, []))
+                if runs_on(path, "aarch64-unknown-linux-llvm"):
+                    items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), run_arm, []))
                 mac_args = ["--link-arg=-L" + mac_stubs] if reaches(path, "sqlite3") else []
-                items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False, mac_args))
+                if runs_on(path, "aarch64-apple-darwin"):
+                    items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False, mac_args))
             self.assertGreater(len(items), 400)
             items = oracle_filter(items)
             record = os.environ.get("CHARMI_IRHASH_RECORD", "")  # a master run's results (tools/irhash.py publish)
