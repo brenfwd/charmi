@@ -30,6 +30,9 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 from tests import compiler as _compiler  # noqa: E402
 
+# Tests that point XDG_CACHE_HOME at a scratch dir still find the libc that plugin programs link (ci.sh does the same).
+_compiler.pin_tool_caches()
+
 UGLY = "fn main()   i32 {\n  0\n}\n"
 PRETTY = "fn main() i32 {\n    0\n}\n"
 

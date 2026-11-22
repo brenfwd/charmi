@@ -800,6 +800,9 @@ def run(root: str = ROOT, update: bool = False, init: bool = False, quiet: bool 
         cc = find_compiler(root)
     found, ran, why = collect(root, cc)
     if len(ran) < len(RULES):
+        if cc:  # a compiler is there, so a plugin that cannot run is a broken setup, not a reason to pass
+            print(f"style-lint: FAIL: the fmt plugin rules ({PLUGIN}) could not run: {why}", file=sys.stderr)
+            return 1
         print(f"style-lint: SKIP the fmt plugin rules ({PLUGIN}): {why}", file=sys.stderr)
     baseline = [Row(*r[:3]) for r in read_tsv(root, BASELINE) if len(r) >= 3]
     if fix is not None:  # every finding of the rules matching `fix` (baselined ones too: fixing them is the point)

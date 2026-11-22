@@ -4,8 +4,7 @@ plugins alike.
 A rule declares `examples: &[(before, after)]` (whole programs; `std.syntax.Rule.examples`, `builtin.Spec.examples`);
 `charmc fmt --examples` lists them.  `check_example` runs one and reports each broken promise:
 
-* `before` and `after` type-check (`charmc check`; a first line `// fix-example: untyped` skips this, for a rule
-  whose match the language no longer has, such as `unwrap`);
+* `before` and `after` type-check (`charmc check`);
 * one rewrite of `before` is `after`;
 * a second rewrite changes nothing (idempotence);
 * every comment of `before` is still there.
@@ -32,7 +31,6 @@ class Example(NamedTuple):
     after: str
 
 
-UNTYPED = "// fix-example: untyped"
 COMMENT = re.compile(r"//.*$", re.M)
 ESCAPES = {"n": "\n", "t": "\t", "\\": "\\"}
 
@@ -71,8 +69,6 @@ def check_example(rule_args: list[str], before: str, after: str, cwd: str | None
         cwd = cwd or tmp
         problems = []
         for what, text in (("before", before), ("after", after)):
-            if before.startswith(UNTYPED):
-                break
             if err := type_check(f"{what}.charmi", text, cwd):
                 problems.append(f"`{what}` does not type-check:\n{err}")
         once = rewrite(rule_args, before, cwd)

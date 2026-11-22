@@ -34,7 +34,6 @@ OPT_IN = {
     "long-function": "pedantic",
     "throwaway-name": "pedantic",
     "allocator-first": "pedantic",
-    "unwrap": "restriction",
     "heap-page": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",
@@ -71,7 +70,7 @@ class FixtureTests(Tmp):
         names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
         have = {rule_of(p) for p in glob.glob(os.path.join(FIXTURES, "*.charmi"))}
         self.assertEqual(sorted(set(names) - have), [])
-        self.assertEqual(len(names), 25)
+        self.assertEqual(len(names), 23)
 
     def test_fixtures(self) -> None:
         for fixture in sorted(glob.glob(os.path.join(FIXTURES, "*.charmi"))):
@@ -173,7 +172,7 @@ class SettingsTests(Tmp):
         self.assertEqual(rows["self-assign"], ["lint", "correctness", "yes"])
         self.assertEqual(rows["needless-return"], ["allow", "style", "yes"])
         self.assertEqual(rows["missing-docs"], ["allow", "pedantic", "-"])
-        self.assertEqual(rows["unwrap"], ["lint", "restriction", "-"])
+        self.assertEqual(rows["heap-page"], ["lint", "restriction", "-"])
 
     def test_suppression(self) -> None:
         src = self.SRC.replace("    b = b +% 1\n", "    // fmt-allow: compound-assign counted on purpose\n    b = b +% 1\n")
