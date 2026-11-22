@@ -895,6 +895,9 @@ fn check_match_in(
         scrut = strs.owned_view(ck, bc, scrut)?  // `match owned { "GET" => .. }` matches `owned.as_str()`
     }
     let sty = ps.ety(ck, scrut)
+    if is_err(sty) and untaken.get_prechecking(ck) > 0 and m.arms.len > 0 {
+        return unknown_match(ck, bc, m.arms, scrut, expected, espan)
+    }
     if is_err(sty) or is_never(sty) {
         var k: u32 = 0
         while k < m.arms.len {
@@ -968,6 +971,83 @@ fn check_match_in(
         test_result,
         ls,
     )
+}
+
+/// The generic pre-check of a `match` whose scrutinee has no type it can know (an unknown `F.result`, ..., with
+/// no error reported): the scrutinee is consumed by an opaque value and the arms become an `if` chain on opaque
+/// conditions, each arm binding its names to opaque values, so the linearity pre-check sees every arm as a path
+/// (D-159, like `untaken.check_unknown_if`).  Dropping the arms reported a value they consume as L001.
+fn unknown_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    arm_ids: ast.Range,
+    scrut: ExprId,
+    expected: ?TypeId,
+    espan: Span,
+) Abort!ExprId {
+    var arms = List(ExprId).init(ck.alloc)
+    defer arms.deinit()
+    var k: u32 = 0
+    while k < arm_ids.len {
+        let arm = *ck.ast.list(arm_ids).get(k as usize)?
+        k = k +% 1
+        let (pat, body) = arm_parts(&ck.ast, arm)?
+        let saved = ps.push_scope(ck, bc)?
+        let first_local = bc.scopes.fn_locals.len()
+        pattern.bind_error_names(ck, bc, pat)?
+        // Against the expected type: `Ok(v)` arms report no T018.
+        let h = check_arm_body(ck, bc, body, expected, None)?
+        arms.push(bind_opaque_locals(ck, bc, first_local, h)?)?
+        ps.pop_scope(&mut bc.scopes, saved)
+    }
+    let ty = unknown_match_type(ck, arms.as_slice(), expected)
+    var chain = *arms.last()?
+    var i = arms.len() -% 1
+    while i > 0 {
+        i = i -% 1
+        let arm = *arms.get(i)?
+        let sp = ps.espan(ck, arm)
+        let cond = trycoalesce.mk_opaque(ck, untaken.bool_t(), sp, None)?
+        chain = control.mk_if(&mut ck.hir, ty, espan, cond, arm, Some(chain), kw_span(espan, 5))?
+    }
+    let ssp = ps.espan(ck, scrut)
+    let taken = trycoalesce.mk_opaque(ck, types.VOID, ssp, Some(scrut))?
+    let st = ck.hir.add_stmt(ssp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: taken }))?
+    trycoalesce.mk_block(&mut ck.hir, ty, espan, Some(st), Some(chain), espan)
+}
+
+/// An arm of `unknown_match` as a block whose `let`s give the names its pattern bound (from `first_local` on in
+/// `bc.scopes.fn_locals`) opaque values of the error type.
+fn bind_opaque_locals(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    first_local: usize,
+    arm: ExprId,
+) Abort!ExprId {
+    let sp = ps.espan(ck, arm)
+    var lets = List(hir.StmtId).init(ck.alloc)
+    defer lets.deinit()
+    var j = first_local
+    while j < bc.scopes.fn_locals.len() {
+        let l = bc.scopes.fn_locals[j]
+        j = j +% 1
+        let v = trycoalesce.mk_opaque(ck, ERR, sp, None)?
+        lets.push(trycoalesce.mk_let_bind(&mut ck.hir, sp, ERR, l, v)?)?
+    }
+    variants.mk_block(&mut ck.hir, ps.ety(ck, arm), sp, lets.as_slice(), arm)
+}
+
+/// The type of `unknown_match`'s `if` chain: `expected`, else the arms' one type, else a free unknown.
+fn unknown_match_type(ck: &mut Checker, arms: []ExprId, expected: ?TypeId) TypeId {
+    if expected is Some(t) { return t }
+    var ty = types.NEVER
+    for a in arms {
+        let at = ps.ety(ck, a)
+        if is_never(at) or at == ty { continue }
+        if not is_never(ty) { return trycoalesce.any_free_t() }
+        ty = at
+    }
+    ty
 }
 
 fn match_arms(
