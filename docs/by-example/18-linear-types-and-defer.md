@@ -74,7 +74,7 @@ second call failed: true
   but dead (it only disarms the `defer`): warning `W010` says to delete it.  A `defer` whose value is handed off
   before every exit never runs: warning `W011` labels each hand-off.  That includes `defer b.deinit()` before
   `xs.push(b)?`: `push` takes `b` on every path (it disposes of `b` when it cannot store it; `try_push` hands it back instead).
-- `defer let x = e` binds `x` and defers its release in one line: `defer let buf = List(u8).init(a)` is
+- `defer let x = e` binds an owned linear value `x` and defers its release in one line (a plain value has nothing to release: `T075`): `defer let buf = List(u8).init(a)` is
   `let buf = ..` followed by `defer buf.deinit()`. The release is the type's `@release` method, else `deinit`; a
   type whose release is named otherwise marks it, `@release pub fn close(self: Self) void { .. }`. Every rule above
   holds: it is skipped where `buf` was handed on or released by hand. `errdefer let x = e` releases only at error

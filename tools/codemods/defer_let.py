@@ -34,7 +34,9 @@ def convert(src: str) -> tuple[str, int]:
     i = 0
     while i < len(lines):
         m = BINDING.match(lines[i])
-        if m and i + 1 < len(lines) and not m.group(5).rstrip().endswith(("{", "(", "[", ",", "=")):
+        value = m.group(5).rstrip() if m else ""
+        let_else = " else " in value and not value.startswith(("if ", "match "))
+        if m and i + 1 < len(lines) and not let_else and not value.endswith(("{", "(", "[", ",", "=")):
             indent, kw, name = m.group(1), m.group(2), m.group(3)
             if name != "_":
                 rel = re.match(RELEASE.format(indent=re.escape(indent), name=name), lines[i + 1])
