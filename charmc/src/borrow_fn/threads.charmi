@@ -26,6 +26,7 @@ import borrow_fn.liveness.first_report
 import borrow_fn.liveness.inst_uses_defs
 import borrow_fn.liveness.local_name
 import borrow_fn.liveness.pname
+import borrow_fn.liveness.push_type
 import borrow_fn.liveness.quoted
 import borrow_fn.liveness.unrolled_notes
 import borrow_fn.loan
@@ -734,25 +735,115 @@ fn report_conflict(
     if help.is_none() and not element and code != "L008" {
         help = Some(conflict_help_at(k, c, ds, kind, l, span)?)
     }
-    if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) {
-        let notes = [note, kn]
-        return error(
-            k,
-            c,
-            ds,
-            code,
-            place.local as i64,
-            span,
-            msg,
-            lt,
-            Some(l),
-            loan_label,
-            &notes,
-            help,
-        )
+    var notes = List(Text).init(k.alloc)
+    defer notes.deinit()
+    notes.push(note)?
+    if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) { notes.push(kn)? }
+    if holder_field_note(k, c, ts, ds, l)? is Some(fnote) { notes.push(fnote)? }
+    error(
+        k,
+        c,
+        ds,
+        code,
+        place.local as i64,
+        span,
+        msg,
+        lt,
+        Some(l),
+        loan_label,
+        notes.as_slice(),
+        help,
+    )
+}
+
+/// The field through which the named local holding borrow `l` may hold it, when only the field's type says so: a
+/// reference or slice field whose type could point into the borrowed place, filled by a call that may keep its
+/// argument (D-1720: a summary says whether an argument is kept, not where, so it lands in every field of the other
+/// arguments that could point into it).  The note names the field and the way out: an owned container or an index.
+fn holder_field_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    l: Loan,
+) Abort!?Text {
+    if not passed_to_call(k, c, l)? { return Ok(None) }
+    let holder = loan_holder(k, c, l.id)?
+    if holder == NONE { return Ok(None) }
+    let hl = cir.LocalId.try_from(holder)?
+    let hty = match c.local(&k.f, hl) {
+        Some(x) => x.ty,
+        None => return Ok(None),
     }
-    let notes = [note]
-    error(k, c, ds, code, place.local as i64, span, msg, lt, Some(l), loan_label, &notes, help)
+    let lty = ptype(k, c, ts, l.place)?
+    let sty = match ts.kind(hty) {
+        Ty.Ref(p) => p.to,
+        _ => hty,
+    }
+    // A reference straight into another borrowed value (`let r = &mut s.inner`) holds it as itself, not through a
+    // field; a borrow of what the holder itself points to (`f(&mut *c)`) can only be held inside it.
+    let into_other = l.place.local != hl and (sty == lty or borrow.has_component_of(ts, lty, sty)?)
+    if sty != hty and into_other { return Ok(None) }
+    let n = ts.field_count(sty)
+    var i: u32 = 0
+    while i < n {
+        let fty = ts.field_ty(sty, i)
+        let by_ref = match ts.kind(fty) {
+            Ty.Slice(_) | Ty.Ref(_) => true,
+            _ => false,
+        }
+        if by_ref and borrow.can_point_into(ts, fty, lty, true, false)? {
+            return Ok(Some(field_note(k, c, ts, ds, hl, sty, i, l)?))
+        }
+        i = i +% 1
+    }
+    Ok(None)
+}
+
+/// The borrow `l` was made for an argument of a call (`f(&mut h)`), so a holder got it from the call's store rule,
+/// not from an assignment of its own (`c.pre = h.s`).
+fn passed_to_call(k: &Fc, c: &Cir, l: Loan) Abort!bool {
+    if l.origin == NONE { return Ok(false) }
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            if inst is Inst.Call(call) and passes_temp(c, &call, l.origin) { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+/// "`c` may hold the borrow through its field `pre`: a `[]u32` could point into `h` ...", for `holder_field_note`.
+fn field_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    hl: cir.LocalId,
+    sty: TypeId,
+    field: u32,
+    l: Loan,
+) Abort!Text {
+    let hn = local_name(k, c, ds, hl, "None")?
+    let ln = pname(k, c, ts, ds, l.place)?
+    let fty = ts.field_ty(sty, field)
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(hn)?
+    ds.push("` may hold the borrow through its field `")?
+    ds.push(ts.field_name(sty, field))?
+    ds.push("`: a `")?
+    push_type(ds, ts, fty)?
+    ds.push("` could point into `")?
+    ds.push_text(ln)?
+    ds.push(
+        "`, and a call that may keep its argument is not known to leave the field alone (decisions D-1720); ",
+    )?
+    ds.push(
+        "if nothing is stored there, an owned field (a `List`) or an index instead of the reference ends the ",
+    )?
+    ds.push("borrow with the call")?
+    Ok(ds.since(m))
 }
 
 /// A loop comes back to the borrow that made `l` while the borrow from an

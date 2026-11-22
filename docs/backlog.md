@@ -14,6 +14,7 @@ Autocompleted, Lean output) plus compile speed.
 - **Shared cycle leaks a linear handle** (M, Opus; soundness, D-353): a recursive `Node { next: ?Shared(Mutex(?Node)) }` cycle leaks a `thread.ScopedHandle`, so `Scope.close()` returns while the thread still borrows the frame; clones do not inherit loans stored later through `Mutex` (D-1791).  Repro: `tests/backlog/review_shared_cycle_leaks_scoped_handle.charmi`.
 - **`const` of a `&self`-writing type faults** (S-M, Opus; soundness): `const G: metrics.Gauge = ..; G.inc()` is SIGSEGV (write into read-only static).  Mark `Counter`/`Gauge` `INTERIOR_MUT` and keep named constants of interior-mutable types out of read-only data (the named-constant path is not `promote_const_ref`).  Repro: `tests/backlog/review_const_interior_mut.charmi`.
 - **Two-phase borrows** (M, Opus): reading a Copy field of a base passed `&mut` in the same call is B001 (`f(x.s, x.s.n)`, `x.s: &mut S`; 4 sites in codegen.charmi); a method receiver is accepted.
+- **Kept-argument destinations** (L, Opus; D-3478, D-1720, D-2853): a summary says an argument may be kept, not where, so the caller puts the borrow in every other argument's field that could point into it (a `&mut` context with a `[]T` field holds `ck`'s borrow, tests/reject/b001_ctx_slice_field_holds_borrow).  Record `Summary.into` rows for every store behind a parameter and keep the type rule only for true escapes (statics, untracked, extern); needs a soundness review.
 
 ## Prioritized list
 
