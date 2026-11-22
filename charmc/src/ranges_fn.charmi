@@ -1154,10 +1154,9 @@ pub fn check_program(
 ) Abort!(u64, u64, u64, u64) {
     var fr = Fr.init(alloc)?
     var pr = ProgramRun {
-        probes: List(Probed).init(alloc),
-        bytes: List(u8).init(alloc),
+        probes: checkcache.Probes.init(alloc),
         lanes: List(Lane).init(alloc),
-        slots: List(Slot).init(alloc),
+        slots: List(checkthreads.Slot).init(alloc),
     }
     let r = check_all(&mut fr, c, ts, ds, prog, cache, th, &mut pr)
     pr.deinit()
@@ -1172,41 +1171,21 @@ pub fn check_program(
 /// program order.
 const ProgramRun = linear struct {
     /// Each function's `check` probe, by position in `prog.functions`.
-    probes: List(Probed),
-    /// The probes' keys and stored entries (`Probed`).
-    bytes: List(u8),
+    probes: checkcache.Probes,
     /// The workers' lanes (`check_on_threads`).
     lanes: List(Lane),
     /// Each function's lane and position in it; `NO_SLOT` for one checked
     /// serially.
-    slots: List(Slot),
+    slots: List(checkthreads.Slot),
 
     fn deinit(self: Self) void {
-        let ProgramRun { probes, bytes, lanes, slots } = self
+        let ProgramRun { probes, lanes, slots } = self
         probes.deinit()
-        bytes.deinit()
         let e = for l in lanes.drain() { l.deinit() }
         e.free_empty()
         slots.deinit()
     }
 }
-
-/// A function's probe, made before any function is checked; its key is
-/// `bytes[key_from..entry_from]` and its stored entry `bytes[entry_from..end]`.
-const Probed = struct {
-    probe: checkcache.Probe,
-    key_from: u32,
-    entry_from: u32,
-    end: u32,
-}
-
-/// Where a worker checked a function: `lanes[lane].outcomes[at]`.
-const Slot = struct {
-    lane: u32,
-    at: u32,
-}
-
-const NO_SLOT: Slot = Slot { lane: NONE, at: NONE }
 
 /// One worker's functions and what it found (`run_lane`).
 const Lane = linear struct {
@@ -1300,13 +1279,8 @@ fn probe_all(
         entry.clear()
         deps.clear()
         let p = probe(fr, c, ts, ds, fid, cache, &mut deps, &mut key, &mut entry)?
-        let key_from = u32.try_from(pr.bytes.len())?
-        pr.bytes.extend_from_slice(key.as_slice())?
-        let entry_from = u32.try_from(pr.bytes.len())?
-        pr.bytes.extend_from_slice(entry.as_slice())?
-        let end = u32.try_from(pr.bytes.len())?
-        pr.probes.push(Probed { probe: p, key_from: key_from, entry_from: entry_from, end: end })?
-        pr.slots.push(NO_SLOT)?
+        pr.probes.push(p, key.as_slice(), entry.as_slice())?
+        pr.slots.push(checkthreads.NO_SLOT)?
     }
     Ok()
 }
@@ -1324,9 +1298,7 @@ fn check_on_threads(
     pr: &mut ProgramRun,
 ) Abort!void {
     let Some(run_all) = th.run_all else { return Ok() }
-    var todo: usize = 0
-    for p in pr.probes.iter() { if not checkcache.replay(cache, &p.probe) { todo +%= 1 } }
-    let n = checkthreads.lane_count(th, todo)
+    let n = checkthreads.lane_count(th, pr.probes.misses(cache))
     if n < 2 { return Ok() }
     pr.lanes.reserve(n)?
     while pr.lanes.len() < n {
@@ -1347,21 +1319,18 @@ fn check_on_threads(
     var k: usize = 0
     var i: usize = 0
     for fid in c.fn_list(prog.functions) {
-        let p = pr.probes.get(i)?
         let slot = pr.slots.get_mut(i)?
+        let replayed = pr.probes.replays(cache, i)
         i +%= 1
-        if checkcache.replay(cache, &p.probe) { continue }
-        let lane = pr.lanes.get_mut(k % n)?
-        *slot = Slot { lane: (k % n).truncate(u32), at: u32.try_from(lane.fids.len())? }
-        lane.fids.push(fid)?
+        if replayed { continue }
+        *slot = checkthreads.slot_of(k, n)
+        pr.lanes.get_mut(slot.lane as usize)?.fids.push(fid)?
         k +%= 1
     }
     var boxes = List(usize).init(fr.alloc)
     defer boxes.deinit()
     for l in pr.lanes.iter() { boxes.push(checkthreads.addr_of(Lane, l))? }
-    ts.freeze(true)
-    run_all(run_lane, &mut boxes)
-    ts.freeze(false)
+    checkthreads.run_frozen(run_all, run_lane, &mut boxes, ts)
     Ok()
 }
 
@@ -1441,17 +1410,15 @@ fn finish_one(
     pr: &ProgramRun,
     i: u32,
 ) Abort!void {
-    let pd = *pr.probes.get(i as usize)?
-    let key = pr.bytes.as_slice().slice(pd.key_from as usize, pd.entry_from as usize)?
-    let entry = pr.bytes.as_slice().slice(pd.entry_from as usize, pd.end as usize)?
-    if checkcache.replay(cache, &pd.probe) and checkcache.set_proven_flags(c, fid, entry)? {
+    let (probed, key, entry) = pr.probes.get(i as usize)?
+    if checkcache.replay(cache, &probed) and checkcache.set_proven_flags(c, fid, entry)? {
         // The counters of a replayed function read 0 (D-2010).
         fr.flows = 0
         fr.rechecks = 0
         return checkcache.keep_hit(cache, key, entry)
     }
     // As if probed now: `keep` stores the record only if this check reports nothing.
-    let p = checkcache.restamp(&pd.probe, ds)
+    let p = checkcache.restamp(&probed, ds)
     if clean_outcome(pr, i) is Some((lane, o)) {
         apply_proven(c, lane.proven.as_slice().slice(o.from as usize, o.to as usize)?)
         fr.flows = o.flows
@@ -1473,7 +1440,7 @@ fn finish_one(
 /// The worker's outcome for function `i` when it was clean.
 fn clean_outcome(pr: &ProgramRun, i: u32) ?(&Lane, Outcome) {
     let s = *pr.slots.get(i as usize)?
-    if s.lane == NONE { return None }
+    if not s.on_worker() { return None }
     let lane = pr.lanes.get(s.lane as usize)?
     let o = *lane.outcomes.get(s.at as usize)?
     if o.clean { Some((lane, o)) } else { None }
