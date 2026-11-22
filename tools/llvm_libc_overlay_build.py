@@ -48,6 +48,7 @@ OVERLAY_OPTIONS = (
     ("LLVM_INCLUDE_TESTS", "OFF"),
     ("LLVM_INCLUDE_BENCHMARKS", "OFF"),
     ("LIBC_INCLUDE_BENCHMARKS", "OFF"),
+    ("CMAKE_CXX_SCAN_FOR_MODULES", "OFF"),   # as tools/llvm_libc_build.py: clang-scan-deps 21 misreads hardening.h
     ("CMAKE_TRY_COMPILE_TARGET_TYPE", "STATIC_LIBRARY"),
 )
 
