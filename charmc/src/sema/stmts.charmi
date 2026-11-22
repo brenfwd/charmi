@@ -419,6 +419,122 @@ pub fn check_defer(
 /// an `errdefer` in a `defer` body, either in the call of another, and an
 /// `errdefer` in a function that has no error exit (it returns neither
 /// `E!T` nor `?T`).
+/// `defer let x = e` / `defer var x = e` (`every`), or `errdefer let x = e` (D-defer-let): the binding `b`, then
+/// `defer x.m()` (`errdefer x.m()`) with `m` the release method of `x`'s type: its `@release` method, else
+/// `deinit`.  T074 for a pattern or `let .. else`, `_`, or a type with no such method.
+fn check_deferred_binding(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s: ast.NodeId,
+    b: ast.NodeId,
+    every: bool,
+    out: &mut List(HStmtId),
+) Abort!void {
+    let (name, hygiene, name_span) = match untaken.node_kind(ck, b) {
+        Some(Kind.Let(l)) => {
+            let st = check_let(ck, bc, b, l)?
+            push_stmt(out, st)?
+            let psp = expr.node_span(ck, l.pattern)
+            let bp = match untaken.node_kind(ck, l.pattern) {
+                Some(Kind.BindPat(bp)) => if l.else_.is_none() { bp } else {
+                    return deferred_binding_error(ck, every, psp, "a `let .. else`")
+                },
+                _ => return deferred_binding_error(ck, every, psp, "a pattern"),
+            }
+            (bp.name, bp.hygiene, psp)
+        },
+        Some(Kind.Var(v)) => {
+            let st = check_var(ck, bc, b, v)?
+            push_stmt(out, st)?
+            (v.name, v.hygiene, v.name_span)
+        },
+        _ => return Err(Abort.Internal),
+    }
+    if is_discard_sym(&mut ck.ast, name) {
+        return deferred_binding_error(ck, every, name_span, "`_`")
+    }
+    let local = fnbody.local_named(ck, &bc.scopes, ck.ast.name(name), hygiene) ?? return Ok()  // reported
+    let ty = (ck.hir.local(local) ?? return Err(Abort.Internal)).ty
+    if core.is_err(ty) { return Ok() }
+    let method = release_name(ck, ty) ?? return no_release_method(ck, every, name_span, ty)
+    let method_sym = ck.ast.intern(ck.ts.text(method))?
+    let base = ck.ast.add(name_span, Kind.Name(ast.Name { ident: name, hygiene: hygiene }))?
+    let callee = ck.ast.add(name_span, Kind.Field(ast.Field {
+        base: base,
+        name: method_sym,
+        name_span: name_span,
+        line_start: false,
+    }))?
+    let no_args = ck.ast.begin()
+    let args = ck.ast.finish(no_args)?
+    let call = ck.ast.add(name_span, Kind.Call(ast.Call {
+        callee: callee,
+        args: args,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))?
+    check_deferred_call(ck, bc, s, call, every, out)
+}
+
+/// The method `defer let x = e` calls on a `t` (D-defer-let): the `@release` method, else `deinit`.
+pub fn release_name(ck: &Checker, t: TypeId) ?Text {
+    let assoc = match ck.ts.struct_of(t) {
+        Some(st) => st.assoc.as_slice(),
+        None => (ck.ts.enum_of(t) ?? return None).assoc.as_slice(),
+    }
+    if types.marked_release(assoc) is Some(m) { return Some(m) }
+    for a in assoc {
+        if ck.ts.text(a.name) == "deinit" { return Some(a.name) }  // a wrong signature is the call's error
+    }
+    None
+}
+
+/// T074 at `sp`: `defer let` binds `what` (a pattern, `_`), not one name.
+fn deferred_binding_error(ck: &mut Checker, every: bool, sp: Span, what: []u8) Abort!void {
+    let kwt: []u8 = if every { "defer" } else { "errdefer" }
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "`")?
+    state.say(ck, kwt)?
+    state.say(ck, " let` binds one name, not ")?
+    state.say(ck, what)?
+    let msg = vectors.buf_take_from(ck, mk)
+    let mk2 = vectors.buf_mark(ck)
+    state.say(ck, "not one name")?
+    let label = vectors.buf_take_from(ck, mk2)
+    let mk3 = vectors.buf_mark(ck)
+    state.say(ck, "bind the value to a name, `")?
+    state.say(ck, kwt)?
+    state.say(ck, " let x = ..`, and take it apart after; or write the binding and a `")?
+    state.say(ck, kwt)?
+    state.say(ck, " <call>` for each part (decisions D-defer-let)")?
+    let help = vectors.buf_take_from(ck, mk3)
+    control.error(ck, "T074", msg, sp, label, help)
+}
+
+/// T074 at the name: `t` has neither a `@release` method nor `deinit` (D-defer-let).
+fn no_release_method(ck: &mut Checker, every: bool, sp: Span, t: TypeId) Abort!void {
+    let kwt: []u8 = if every { "defer" } else { "errdefer" }
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "`")?
+    state.say(ck, kwt)?
+    state.say(ck, " let` cannot release a `")?
+    state.say_ty(ck, t)?
+    state.say(ck, "`: it has no `@release` or `deinit` method")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let mk2 = vectors.buf_mark(ck)
+    state.say(ck, "no release method")?
+    let label = vectors.buf_take_from(ck, mk2)
+    let mk3 = vectors.buf_mark(ck)
+    state.say(ck, "write `let x = ..` and name the release, `")?
+    state.say(ck, kwt)?
+    state.say(ck, " x.close()`; or, if you own the type, mark its release method `@release` (decisions D-defer-let)")?
+    let help = vectors.buf_take_from(ck, mk3)
+    control.error(ck, "T074", msg, sp, label, help)
+}
+
 pub fn check_deferred_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -877,9 +993,13 @@ pub fn check_stmt(
                 let st = check_defer(ck, bc, s, d)?
                 return push_stmt(out, st)
             }
+            if untaken.deferred_binding(ck, s) is Some(b) { return check_deferred_binding(ck, bc, s, b, true, out) }
             return check_deferred_call(ck, bc, s, d.body, true, out)
         },
-        Some(Kind.ErrDefer(d)) => return check_deferred_call(ck, bc, s, d.call, false, out),
+        Some(Kind.ErrDefer(d)) => {
+            if untaken.deferred_binding(ck, s) is Some(b) { return check_deferred_binding(ck, bc, s, b, false, out) }
+            return check_deferred_call(ck, bc, s, d.call, false, out)
+        },
         _ => {},
     }
     // The parser makes no other statement kind (charmi0's T015 for

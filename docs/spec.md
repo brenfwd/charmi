@@ -719,6 +719,17 @@ fn locked_sum(m: &Mutex(List(u32))) u32 {
 
 A value that is consumed on some paths into a join point and not on others is still `L003` there: a `defer` adds no run-time flag. Assigning a new value to a `var` a `defer` names while the old one is live is `L005`, whose help names the deferred call to write first; once the old value is consumed, the new one is live and the `defer` releases it. A hand-written copy of the deferred call (`out.deinit()` next to `defer out.deinit()`) is legal and only disarms the `defer`; the `L003` and `L002` it can cause say to delete it, and when nothing but other such releases and a plain tail (`Ok()`, `Ok(x)`, `x`, or a `return` of one) comes between it and the exit, it is dead and warns `W010` (a release followed by other code, such as a reassignment or a long-running section, is kept quietly). A `defer` whose value is handed off before every exit (returned, wrapped, moved) never runs and warns `W011`, with a label at each hand-off: delete it. Safe code cannot panic (5), so there is no unwinding exit to miss; a process that ends early (a trap in `unsafe` code, `process.exit`) runs no deferred call, like any other code after it. A value declared outside a loop and named by a `defer` inside it would be consumed by the first iteration (`L004`). The call is checked where it is written; it cannot leave its scope itself (`?`, `return`, `break` or `continue` in it is `T024`), and its result is discarded (a linear result is `L006`): `defer f.close()` drops `close()`'s error, so where that error matters the success path closes explicitly with `f.close()?`, which disarms the `defer`. Only linear values are named: a deferred call on a free value runs at every exit, also where the value was returned.
 
+`defer let x = e` and `defer var x = e` (optionally typed, `defer let x: T = e`) bind one name as `let` / `var` do and then defer `x.m()`, where `m` is the release method of `x`'s type: the method marked `@release`, else `deinit`. The statement is exactly the binding followed by `defer x.m()`, so every rule above applies (disarmed where `x` was handed on or released by hand, `L003`, `L004`, `L005`, `W011`); `errdefer let x = e` is the binding followed by `errdefer x.m()`. `@release` goes on one `fn name(self: Self)` method of a struct or enum. A pattern, a `let .. else`, `_`, or a type with neither method is `T074` (decisions D-defer-let):
+
+```
+fn load(a: Allocator, fs: &Fs, path: []u8) !usize {
+    defer let text = fs.read_to_string(a, path)?   // released at every exit below
+    defer var words = List([]u8).init(a)
+    for w in text.split(" ") { words.push(w)? }
+    Ok(words.len())
+}
+```
+
 `defer { ... }` runs its block at every exit the same way. A block may only mention free values (`L010`): a block can do anything with a linear value, so no per-exit rule fits it. Use it for code on free values, such as logging or unlocking through a raw handle.
 
 `errdefer <call>` (one call, not a block) runs its call only at the **error exits** of its scope that come after it: a `?` or `try` that propagates, a `return Err(..)` (also `x ?? return Err(e)`), and `return None` in a `?T` function. The normal end of the scope, `break`, `continue`, and a `return` of any other value skip it; it is allowed only in a function returning `E!T`, `!T` or `?T`. It names values and is disarmed exactly as a `defer <call>` is. Since a `defer <call>` is disarmed where its value is handed on, `errdefer` is needed only for cleanup that must not run on success (rolling back a partial write, say).
