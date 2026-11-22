@@ -128,7 +128,7 @@ class SemaMessageTests(MessageTestCase):
     def test_return_value_on_next_line_help(self):
         d = self.only("fn f() u32 {\n    return\n        5\n}\n", "T001")
         self.assertIn("same line", d.help)
-        self.assertIn("D-038", d.help)
+        self.assertNotIn("D-038", d.help)  # decision numbers are not shown to users
 
     def test_bang_is_not_negation(self):
         d = self.only("fn f(a: bool) bool { !a }\n", "N006")
