@@ -16,7 +16,8 @@ from tests import compiler
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Programs whose range checks prove, fail and run over the error limit (50) in many functions; whose
-# errdefers run or are disarmed (linearity's rewrite); with linearity errors and warnings.
+# errdefers run or are disarmed (linearity's rewrite); with linearity errors and warnings; with borrow errors
+# (and their notes, which read the callees' escape summaries).
 CORPUS = [
     "tests/run/slicing_proven.charmi",
     "tests/run/mut_slice_bounds.charmi",
@@ -24,6 +25,9 @@ CORPUS = [
     "tests/run/errdefer_exits.charmi",
     "tests/reject/l012_errdefer_mix.charmi",
     "tests/reject/l006_wild_part_spans.charmi",
+    "tests/reject/b_closure_borrows.charmi",
+    "tests/reject/b_collections_borrows.charmi",
+    "tests/reject/b001_kept_arg_destinations.charmi",
 ]
 
 
