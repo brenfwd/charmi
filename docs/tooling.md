@@ -222,6 +222,8 @@ skipped 1 of 412: would not type-check
 built-ins are `charmc fmt`'s) and skips the compiler's own fixes; `--dry-run` prints the diff.  A program that does
 not type-check is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it;
 `--typed` stops instead (exit 1).  Overlapping matches: the outer one is applied.  Decision `fx-typed`.
+`-e 'PATTERN => REPLACEMENT'` is a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt
+plugins, above): `charmi fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types here.
 
 The engine is `charmc/src/fix/typed.charmi` (lanes building on it: patterns, renames, the fixed point):
 

@@ -44,6 +44,25 @@ pub const Typed = struct {
     pub ty_len: u32,
 }
 
+/// What is wrong with a pattern.
+pub const Problem = enum {
+    BareDollar,
+    RunTwice,
+    NoType,
+    SequenceEnds,
+    TwoRuns,
+
+    pub fn message(self: Self) []u8 {
+        match self {
+            Problem.BareDollar => "a `$` in a pattern is followed by a hole's name (`$x`, `$..xs`)",
+            Problem.RunTwice => "a run `$..` is named once in a pattern",
+            Problem.NoType => "a typed hole `$x: T` names its type",
+            Problem.SequenceEnds => "a statement sequence starts and ends with a statement; a run `$..` goes between",
+            Problem.TwoRuns => "a statement sequence has one run `$..`",
+        }
+    }
+}
+
 /// The help of a pattern's problems.
 pub const HELP: []u8 =
     "a pattern is Charmi code with holes: `$x` one expression or name, `$x: T` one of type `T`, `$..xs` a run of statements or arguments; `;` separates statements"
@@ -126,8 +145,8 @@ fn type_end(s: []u8, i: usize) usize {
 }
 
 /// Writes the parseable code of pattern `pat` to `out` and its typed holes to
-/// `typed`; returns a problem (a message for `HELP`) when it is not a pattern.
-pub fn source_of(pat: []u8, out: &mut List(u8), typed: &mut List(Typed)) Abort!?[]u8 {
+/// `typed`; returns the problem when it is not a pattern.
+pub fn source_of(pat: []u8, out: &mut List(u8), typed: &mut List(Typed)) Abort!?Problem {
     var runs = List(u8).init(out.alloc)
     defer runs.deinit()
     var i: usize = 0
@@ -156,7 +175,9 @@ pub fn source_of(pat: []u8, out: &mut List(u8), typed: &mut List(Typed)) Abort!?
         var end = start
         while end < pat.len and is_ident_byte(byte_at(pat, end)) { end +%= 1 }
         let name = pat.slice(start, end) ?? ""
-        if name.len == 0 { return Ok(Some("a `$` in a pattern is followed by a hole's name (`$x`, `$..xs`)")) }
+        if name.len == 0 {
+            return Ok(Some(Problem.BareDollar))
+        }
         if run {
             // `\n` after each run's name: a second use is found by its line.
             var line = List(u8).init(out.alloc)
@@ -164,7 +185,7 @@ pub fn source_of(pat: []u8, out: &mut List(u8), typed: &mut List(Typed)) Abort!?
             oom(line.extend_from_slice(name))?
             oom(line.push(NEWLINE))?
             if has_line(runs.as_slice(), line.as_slice()) {
-                return Ok(Some("a run `$..` is named once in a pattern"))
+                return Ok(Some(Problem.RunTwice))
             }
             oom(runs.extend_from_slice(line.as_slice()))?
         }
@@ -184,7 +205,7 @@ pub fn source_of(pat: []u8, out: &mut List(u8), typed: &mut List(Typed)) Abort!?
         var ty = c +% 1
         while byte_at(pat, ty) == SPACE { ty +%= 1 }
         let ty_end = type_end(pat, ty)
-        if ty_end == ty { return Ok(Some("a typed hole `$x: T` names its type")) }
+        if ty_end == ty { return Ok(Some(Problem.NoType)) }
         oom(typed.push(Typed {
             name_start: u32_of(start)?,
             name_len: u32_of(name.len)?,
@@ -269,17 +290,17 @@ pub fn parse_into(
 
 /// What is wrong with the shape of a parsed pattern's elements, if anything: a
 /// statement sequence starts and ends with a statement and has one run.
-pub fn shape_problem(a: &Ast, roots: []NodeId) ?[]u8 {
+pub fn shape_problem(a: &Ast, roots: []NodeId) ?Problem {
     if roots.len < 2 { return None }
     var runs: u32 = 0
     for (k, r) in roots.enumerate() {
         if equiv.is_hole(a, r, equiv.REST).is_none() { continue }
         if k == 0 or k +% 1 == roots.len {
-            return Some("a statement sequence starts and ends with a statement; a run `$..` goes between")
+            return Some(Problem.SequenceEnds)
         }
         runs +%= 1
     }
-    if runs > 1 { return Some("a statement sequence has one run `$..`") }
+    if runs > 1 { return Some(Problem.TwoRuns) }
     None
 }
 
@@ -347,8 +368,8 @@ fn match_run(
         if not equiv.match_pattern(ds, tk, a, root, x, binds)? { return Ok(None) }
     }
     let r = run ?? return Ok(Some(*(code.get(split -% 1) ?? return Err(Abort.Internal))))
-    let hole = equiv.is_hole(a, *(roots.get(r) ?? return Err(Abort.Internal)), equiv.REST) ??
-        return Err(Abort.Internal)
+    let hole = equiv.is_hole(a, *(roots.get(r) ?? return Err(Abort.Internal)), equiv.REST)
+        ?? return Err(Abort.Internal)
     let tail = roots.slice(r +% 1, roots.len) ?? return Err(Abort.Internal)
     let before = binds.len()
     var gap: usize = 0
@@ -367,7 +388,9 @@ fn match_run(
             let b = Bound { hole: hole, node: first, last: last, name: None }
             if not rebinds(a, limit, binds.as_slice(), &b) {
                 oom(binds.push(b))?
-                return Ok(Some(*(code.get(r +% gap +% tail.len -% 1) ?? return Err(Abort.Internal))))
+                return Ok(
+                    Some(*(code.get(r +% gap +% tail.len -% 1) ?? return Err(Abort.Internal))),
+                )
             }
         }
         binds.truncate(before)
@@ -460,14 +483,16 @@ fn matches_of(pat: []u8, code: []u8, out: &mut List(u8)) Abort!void {
     var typed = List(Typed).init(alloc)
     defer typed.deinit()
     if source_of(pat, &mut src, &mut typed)? is Some(problem) {
-        oom(out.extend_from_slice(problem))?
+        oom(out.extend_from_slice(problem.message()))?
         return Ok()
     }
     var roots = List(NodeId).init(alloc)
     defer roots.deinit()
-    if not parse_into(&mut ds, &mut a, &mut tk, src.as_slice(), &mut roots)? { return Err(Abort.Internal) }
+    if not parse_into(&mut ds, &mut a, &mut tk, src.as_slice(), &mut roots)? {
+        return Err(Abort.Internal)
+    }
     if shape_problem(&a, roots.as_slice()) is Some(problem) {
-        oom(out.extend_from_slice(problem))?
+        oom(out.extend_from_slice(problem.message()))?
         return Ok()
     }
     var binds = List(Bound).init(alloc)
@@ -490,7 +515,8 @@ fn matches_of(pat: []u8, code: []u8, out: &mut List(u8)) Abort!void {
         }
         for x in items.as_slice() {
             binds.clear()
-            let last = match_at(&ds, &tk, &a, limit, roots.as_slice(), up, x, &mut binds)? ?? continue
+            let last = match_at(&ds, &tk, &a, limit, roots.as_slice(), up, x, &mut binds)?
+                ?? continue
             let s = a.span(x) ?? return Err(Abort.Internal)
             let e = a.span(last) ?? return Err(Abort.Internal)
             oom(out.extend_from_slice(code.slice(s.start as usize, e.end as usize) ?? ""))?
@@ -515,7 +541,11 @@ fn matches_of(pat: []u8, code: []u8, out: &mut List(u8)) Abort!void {
 test "a hole matches any expression and binds it" {
     var out = List(u8).init(heap.page())
     defer out.deinit()
-    matches_of("$xs.size()", "fn f() void {\n    let n = a.b.size()\n    g(c.size(1))\n}\n", &mut out)?
+    matches_of(
+        "$xs.size()",
+        "fn f() void {\n    let n = a.b.size()\n    g(c.size(1))\n}\n",
+        &mut out,
+    )?
     testing.expect(out.as_slice() == "a.b.size() __hole_xs=a.b|")?
 }
 
@@ -542,7 +572,8 @@ test "a run matches any number of arguments" {
 test "a statement sequence with a gap" {
     var out = List(u8).init(heap.page())
     defer out.deinit()
-    let code = "fn f() void {\n    var b = Buf.init(a)\n    b.push(1)\n    // keep\n    b.push(2)\n    defer b.deinit()\n    var c = Buf.init(a)\n    defer c.deinit()\n}\n"
+    let code =
+        "fn f() void {\n    var b = Buf.init(a)\n    b.push(1)\n    // keep\n    b.push(2)\n    defer b.deinit()\n    var c = Buf.init(a)\n    defer c.deinit()\n}\n"
     matches_of("var $x = $init; $..between; defer $x.deinit()", code, &mut out)?
     testing.expect(
         out.as_slice() ==
@@ -562,7 +593,9 @@ test "a pattern's problems" {
     var out = List(u8).init(heap.page())
     defer out.deinit()
     matches_of("$..a; f()", "fn f() void {}\n", &mut out)?
-    testing.expect(mem.starts_with(out.as_slice(), "a statement sequence starts and ends with a statement"))?
+    testing.expect(
+        mem.starts_with(out.as_slice(), "a statement sequence starts and ends with a statement"),
+    )?
     out.clear()
     matches_of("f($..a, $..a)", "fn f() void {}\n", &mut out)?
     testing.expect(out.as_slice() == "a run `$..` is named once in a pattern")?
@@ -582,5 +615,7 @@ test "a typed hole's type is kept apart; a declaration's type is code" {
     testing.expect(src.as_slice() == "f(__hole_xs, __hole_n)\nvar __hole_y: i32 = 0")?
     testing.expect(typed.len() == 1)?
     let t = *(typed.get(0) ?? return Err(Abort.Internal))
-    testing.expect(pat.slice(t.ty_start as usize, (t.ty_start +% t.ty_len) as usize) == Some("List(_)"))?
+    testing.expect(
+        pat.slice(t.ty_start as usize, (t.ty_start +% t.ty_len) as usize) == Some("List(_)"),
+    )?
 }
