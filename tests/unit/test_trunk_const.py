@@ -33,7 +33,7 @@ class TrunkConstTests(unittest.TestCase):
     def test_shell_and_python_read_the_same_value(self) -> None:
         got = subprocess.run(["python3", "-I", os.path.join(ROOT, "tools", "trunk.py")], capture_output=True, text=True)
         self.assertEqual(got.stdout.strip(), trunk.TRUNK)
-        sh = subprocess.run(["sh", "-c", f'S={ROOT}/tools/coord; . "$S/lib.sh"; echo "$ORIGIN_TRUNK"'], capture_output=True, text=True)
+        sh = subprocess.run(["sh", "-c", f'S={ROOT}/tools/coord; . "$S/trunk.sh"; echo "$ORIGIN_TRUNK"'], capture_output=True, text=True)
         self.assertEqual(sh.stdout.strip(), trunk.ORIGIN_TRUNK)
 
     def test_no_file_hard_codes_the_trunk(self) -> None:
