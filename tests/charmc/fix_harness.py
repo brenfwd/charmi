@@ -7,7 +7,7 @@ A rule declares `examples: &[(before, after)]` (whole programs; `std.syntax.Rule
 * `before` and `after` type-check (`charmc check`);
 * one rewrite of `before` is `after`;
 * a second rewrite changes nothing (idempotence);
-* every comment of `before` is still there.
+* every comment of `before` is still there (charmc refuses a rewrite that would drop one: that refusal counts too).
 
 `check_fixtures` does the same for large cases kept in files, `NAME.in.charmi` and `NAME.out.charmi`;
 `expect_rewrite` is the one-example form for a test of one's own.
@@ -54,13 +54,21 @@ def type_check(name: str, text: str, cwd: str) -> str:
     return "" if p.returncode == 0 else p.stderr.strip()
 
 
-def rewrite(rule_args: list[str], text: str, cwd: str) -> str:
-    """One `charmc fmt RULE_ARGS --fix` over `text` (what the rules' rewrites make of it)."""
+DROPS_COMMENT = "the rewrite would drop a comment"  # charmc's note on a rewrite it refused (fmt.plugins)
+
+
+def rewrite_with_notes(rule_args: list[str], text: str, cwd: str) -> tuple[str, str]:
+    """One `charmc fmt RULE_ARGS --fix` over `text`: what the rules' rewrites make of it, and charmc's notes."""
     path = write(os.path.join(cwd, "ex.charmi"), text)
     r = run([*rule_args, "--fix", path], cwd)
     if r.returncode != 0 or "does not parse" in r.stderr:
         raise AssertionError(f"charmc fmt {' '.join(rule_args)} --fix failed: {r.stderr}")
-    return read(path)
+    return read(path), r.stderr
+
+
+def rewrite(rule_args: list[str], text: str, cwd: str) -> str:
+    """One `charmc fmt RULE_ARGS --fix` over `text` (what the rules' rewrites make of it)."""
+    return rewrite_with_notes(rule_args, text, cwd)[0]
 
 
 def check_example(rule_args: list[str], before: str, after: str, cwd: str | None = None) -> list[str]:
@@ -71,7 +79,7 @@ def check_example(rule_args: list[str], before: str, after: str, cwd: str | None
         for what, text in (("before", before), ("after", after)):
             if err := type_check(f"{what}.charmi", text, cwd):
                 problems.append(f"`{what}` does not type-check:\n{err}")
-        once = rewrite(rule_args, before, cwd)
+        once, notes = rewrite_with_notes(rule_args, before, cwd)
         if once != after:
             problems.append(f"rewrite is not `after`:\n--- got\n{once}--- want\n{after}")
         if rewrite(rule_args, once, cwd) != once:
@@ -79,6 +87,8 @@ def check_example(rule_args: list[str], before: str, after: str, cwd: str | None
         lost = [c for c in COMMENT.findall(before) if c not in once]
         if lost:
             problems.append(f"comments dropped: {lost}")
+        elif DROPS_COMMENT in notes:
+            problems.append(f"comments dropped (the rewrite was refused): {notes.strip()}")
         return problems
 
 
