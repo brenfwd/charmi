@@ -23,6 +23,9 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hook_common  # noqa: E402
+
 STATE_DIR = os.path.expanduser("~/.cache/charmi-hooks/lookups")
 LOG = os.path.expanduser("~/.local/state/charmi-lookup-nudge.log")
 FIRST_NUDGE = 3
@@ -30,7 +33,6 @@ SECOND_NUDGE = 8
 RUN_GAP_SECONDS = 600
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", re.DOTALL)
 QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
-LEADING_CD = re.compile(r"^\s*cd\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)")
 # A call that changes or runs something: it is work, not a lookup, and ends a run of lookups.
 ACTION = re.compile(
     r"\./x\s+(?:sub|py|q|test|check|dev|try|fmt|preflight|regen|run|build|rebase|decision|gate|land|queue|seed-step|"
@@ -56,8 +58,7 @@ def is_lookup(command: str) -> bool:
 
 def run_key(payload: dict) -> str:
     command = (payload.get("tool_input") or {}).get("command") or ""
-    m = LEADING_CD.match(command)
-    where = os.path.expanduser(m.group(1).strip("'\"")) if m else (payload.get("cwd") or "")
+    where = hook_common.base_directory(command, payload.get("cwd") or "")
     agent = payload.get("agent_id") or ""
     raw = f"{payload.get('session_id') or ''}|{agent}|{os.path.normpath(where) if where else ''}"
     return hashlib.sha1(raw.encode()).hexdigest()[:20]
@@ -89,9 +90,8 @@ def load(path: str) -> dict:
 def main(now: float | None = None) -> int:
     if os.environ.get("CHARMI_LOOKUP_NUDGE", "on") == "off":
         return 0
-    try:
-        payload = json.load(sys.stdin)
-    except ValueError:
+    payload = hook_common.read_payload(LOG)
+    if payload is None:
         return 0
     if payload.get("tool_name") != "Bash":
         return 0
@@ -106,13 +106,7 @@ def main(now: float | None = None) -> int:
         return 0
     if not note:
         return 0
-    try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as f:
-            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            f.write(f"{stamp} NUDGE {state['count']} {os.path.basename(path)[:8]} | {command[:160]!r}\n")
-    except OSError:
-        pass
+    hook_common.log(LOG, "NUDGE", f"{state['count']} {os.path.basename(path)[:8]}", command)
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}))
     return 0
 

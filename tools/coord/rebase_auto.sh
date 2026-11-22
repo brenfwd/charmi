@@ -121,7 +121,10 @@ else
             echo "rebase_auto: unresolved"
             exit 1
         fi
-        GIT_EDITOR=true git rebase --continue >/dev/null 2>&1 || true
+        # a stop at the next conflicting commit is normal (the loop resolves it); say what git said anyway
+        if ! continued=$(GIT_EDITOR=true git rebase --continue 2>&1); then
+            echo "rebase_auto: rebase --continue stopped: $(printf '%s\n' "$continued" | tail -1)" >&2
+        fi
     done
     if [ "$(git merge-base HEAD "$target_sha")" != "$target_sha" ]; then
         echo "rebase_auto: failed"

@@ -55,6 +55,7 @@
 #
 # Environment: CHARMI_CI_REMOTE (default empty: every stage runs here), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
 # CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
+# no -e: a=$? and b=$? keep the stages' statuses; a failed stage is a verdict, not an abort
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
 T=$HOME/.cache/charmi-tmp

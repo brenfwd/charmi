@@ -95,7 +95,7 @@ Antigravity has no hooks; the rules are the same.
 
 ## Where a test goes
 
-- Must run and print: `tests/run/NAME.charmi` with `// expect-output:`; must be rejected: `tests/reject/`; `test`
+- Must run and print: `tests/run/<name>.charmi` with `// expect-output:`; must be rejected: `tests/reject/`; `test`
   blocks: `tests/test/`.  Run one: `./x q test -k NAME`.
 - Needs Python orchestration: `tests/unit/test_*.py`.
 - Goldens and VS Code snapshots changed on purpose: `./x q regen`, then review `git diff --stat`, not the diff.
