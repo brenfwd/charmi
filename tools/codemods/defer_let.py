@@ -1,8 +1,13 @@
-"""Lane m-defer-init (D-defer-let): `let x = e` (or `var`) directly followed by `defer x.deinit()` (or
-`errdefer x.deinit()`) at the same indent -> one `defer let x = e` (`errdefer let x = e`).
+"""Lane m-defer-init (D-defer-let): `let x = e` (or `var`) directly followed by `defer x.m()` (or
+`errdefer x.m()`) at the same indent, `m` one of `deinit`, `close`, `unlock`, `finish` -> one `defer let x = e`
+(`errdefer let x = e`).
 
-The rewrite is exact: `defer let x = e` is `let x = e` then `defer x.m()` with `m` the type's `@release` method, else
-`deinit`; no type carries `@release` before this lane (phase A), so `m` is `deinit` wherever the codemod applies.
+`defer let x = e` is `let x = e` then `defer x.r()` with `r` the type's `@release` method, else `deinit`.  The codemod
+is syntactic, so the rewrite is exact only where `r` is `m`: for `deinit`, a type with no `@release`; for `close`,
+`unlock`, `finish`, a type whose `@release` is that method (phase B marked 34 such std types, none with a `deinit`).
+A `close`/`unlock`/`finish` of a type with neither `@release` nor `deinit` fails to type-check (T075); one of a type
+that also has `deinit` would silently call `deinit`: run it only where no such type is bound (the phase B audit found
+Sha3, Hmac, pipe.Stack and cipher.Handshake, with `deinit` and `finish`, and no converted `finish`).
 Only a one-line binding of one name is converted (a line that ends the statement: the next line is the release);
 lines inside a multi-line string or a `quote { }` are left alone (generated source is not statements).
 Re-runnable; the result must still type-check (`./x check FILE`).
@@ -11,7 +16,8 @@ import re
 import sys
 
 BINDING = re.compile(r"^(\s*)(let|var) ([A-Za-z_]\w*)(\s*:\s*[^=]+)? = (.+)$")
-RELEASE = r"^{indent}(defer|errdefer) {name}\.deinit\(\)\s*$"
+RELEASE_METHODS = ("deinit", "close", "unlock", "finish")
+RELEASE = r"^{indent}(defer|errdefer) {name}\.(?:" + "|".join(RELEASE_METHODS) + r")\(\)\s*$"
 
 
 def in_generated_source(lines: list[str], i: int) -> bool:
