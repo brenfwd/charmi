@@ -568,10 +568,17 @@ pub fn check_deferred_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     s: ast.NodeId,
-    call: ast.NodeId,
+    written: ast.NodeId,
     every: bool,
     out: &mut List(HStmtId),
 ) Abort!void {
+    // `defer _ = f()` (an `Assign` the parser makes only there): `f()`'s `E!T` is dropped on purpose (T076)
+    var call = written
+    var discarded = false
+    if untaken.node_kind(ck, written) is Some(Kind.Assign(a)) {
+        call = a.value
+        discarded = true
+    }
     let s_span = expr.node_span(ck, s)
     let kw = core.kw_span(s_span, if every { 5 } else { 8 })
     let kwt: []u8 = if every { "`defer`" } else { "`errdefer`" }
@@ -750,6 +757,9 @@ pub fn check_deferred_call(
     let hty = trycoalesce.hty_of(ck, h)
     if core.is_err(hty) or is_try {
         return Ok()  // `errdefer f()?` was reported by the `?` (T038, T024)
+    }
+    if every and not discarded and is_droppable_result(ck, h)? {
+        report_deferred_result(ck, h, false)?
     }
     if vectors.is_linear(ck, hty) {
         let mk = vectors.buf_mark(ck)
@@ -971,7 +981,7 @@ pub fn check_stmt(
             }
             h = rc.use_value(ck, bc, h)?
             h = rc.materialize(ck, bc, h, None)?
-            stmts.warn_unused_result(ck, h)?
+            stmts.report_unused_result(ck, bc, h)?
             let st = mk_expr_stmt(ck, s_span, h)?
             return push_stmt(out, st)
         },
@@ -1613,6 +1623,50 @@ pub fn warn_unused_result(ck: &mut Checker, h: HId) Abort!void {
     let id = ck.ds.warning("W001", msg, Some(sp), label)?
     ck.ds.set_help(id, help)
     Ok()
+}
+
+/// An unused statement value: W001 (`warn_unused_result`), or T076 inside a `defer` block, where
+/// a dropped `E!T` would vanish while the scope is left.
+pub fn report_unused_result(ck: &mut Checker, bc: &BodyChecker, h: HId) Abort!void {
+    if bc.exits.defer_depth > 0 and is_droppable_result(ck, h)? {
+        return report_deferred_result(ck, h, true)
+    }
+    warn_unused_result(ck, h)
+}
+
+/// An `E!T` that is not linear (a linear result is L006): the result a `defer` must not drop.
+fn is_droppable_result(ck: &mut Checker, h: HId) Abort!bool {
+    let hty = trycoalesce.hty_of(ck, h)
+    Ok(types.is_result(&ck.ts, hty) and not types.is_linear(&mut ck.ts, hty)?)
+}
+
+/// T076 (user ruling 2026-11-22): the `E!T` of a deferred call (`defer r.close()`) or of a
+/// statement in a `defer` block would be dropped silently when the scope is left.  `errdefer` is
+/// exempt: it runs while an error is already leaving, so a second error has nowhere to go.
+fn report_deferred_result(ck: &mut Checker, h: HId, in_block: bool) Abort!void {
+    let hty = trycoalesce.hty_of(ck, h)
+    let sp = hspan(ck, h)
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "a `defer` would drop the `")?
+    state.say_ty(ck, hty)?
+    state.say(ck, "` result of `")?
+    state.say_source(ck, sp)?
+    state.say(ck, "`")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let mk2 = vectors.buf_mark(ck)
+    state.say(ck, "this error would be lost when the scope is left")?
+    let label = vectors.buf_take_from(ck, mk2)
+    let mk3 = vectors.buf_mark(ck)
+    state.say(ck, "handle it on the success path, `")?
+    state.say_source(ck, sp)?
+    state.say(ck, "?` at the end of the scope, with `errdefer ")?
+    state.say_source(ck, sp)?
+    state.say(ck, "` for the error exits; or drop it on purpose, ")?
+    state.say(ck, if in_block { "`_ = " } else { "`defer _ = " })?
+    state.say_source(ck, sp)?
+    state.say(ck, "`")?
+    let help = vectors.buf_take_from(ck, mk3)
+    control.error(ck, "T076", msg, sp, label, help)
 }
 
 /// W008: a variant constructor named alone as a statement (`CE.W` for
