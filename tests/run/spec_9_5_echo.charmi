@@ -4,7 +4,8 @@
 // keeps `buf[0..n]` after `read` for Phase 10's summaries, so it is
 // `buf.slice(0, n) ?? break` (spec 9.5 keeps its text; no unsound "result <=
 // `buf.len`" fact is added), in `charmc fmt`'s layout (the spawn's
-// closure body goes on its own line).  This `serve` binds port 0 and sets a 500 ms
+// closure body goes on its own line).  The loop breaks on a timeout only once all
+// clients finished (an atomic count): a timeout alone races a slow client.  This `serve` binds port 0 and sets a 500 ms
 // timeout on the listener (6c's `set_timeout`), starts three scoped client
 // threads that each send a line and read the echo, and runs the accept loop
 // on this thread: once the clients are done, `accept` times out and the
@@ -21,15 +22,24 @@ import std.io.IoError
 import std.net
 import std.net.SocketAddr
 import std.str.fmt
+import std.sync.Atomic
 import std.thread
 import std.time.Duration
+
+const CLIENTS: u8 = 3
 
 fn join_all(handles: List(thread.JoinHandle(void))) void {
     let empty = for h in handles.drain() { h.join() }
     empty.free_empty()
 }
 
-fn accept_loop(listener: &mut net.TcpListener, handles: &mut List(thread.JoinHandle(void))) !void {
+// Breaks on a timeout only once every client is done (`clients_done`): a
+// timeout alone races a slow-starting client under load.
+fn accept_loop(
+    listener: &mut net.TcpListener,
+    clients_done: &Atomic(u8),
+    handles: &mut List(thread.JoinHandle(void)),
+) !void {
     loop {
         match listener.accept() {
             Ok(stream) => {
@@ -50,7 +60,7 @@ fn accept_loop(listener: &mut net.TcpListener, handles: &mut List(thread.JoinHan
                     },
                 }
             },
-            Err(_) => break,
+            Err(_) => if clients_done.load(.Acquire) == CLIENTS { break },
         }
     }
     Ok({})
@@ -91,10 +101,13 @@ fn serve(env: &Env, w: dyn io.Writer) !void {
     errdefer join_all(handles)
     var s = thread.Scope.init(env.allocator())
     var clients = List(thread.ScopedHandle(IoError![7]u8)).init(env.allocator())
+    let clients_done = Atomic(u8).init(0)
     var k: u8 = 0
-    while k < 3 {
-        match s.spawn(64 * 1024, fn |env, addr, k| () IoError![7]u8 {
-            client(env.net(), addr, k)
+    while k < CLIENTS {
+        match s.spawn(64 * 1024, fn |env, addr, k, &clients_done| () IoError![7]u8 {
+            let r = client(env.net(), addr, k)
+            let _ = clients_done.fetch_add(1, .Release)
+            r
         }) {
             Ok(h) => match clients.try_push(h) {
                 Ok(_) => {},
@@ -104,12 +117,13 @@ fn serve(env: &Env, w: dyn io.Writer) !void {
         }
         k += 1
     }
-    let looped = accept_loop(&mut listener, &mut handles)
+    let looped = accept_loop(&mut listener, &clients_done, &mut handles)
     var lines = List(IoError![7]u8).init(env.allocator())
     errdefer lines.deinit()
     let e = for h in clients.drain() { let _ = lines.push(h.join()) }
     e.free_empty()
     s.close()
+    let _ = clients_done.into_inner()
     join_all(handles)                          // disarms `errdefer join_all(handles)`
     listener.close()
     var i: u32 = 0
