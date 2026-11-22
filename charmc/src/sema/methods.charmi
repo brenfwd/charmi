@@ -44,6 +44,7 @@ import sema.core
 import sema.ct_for
 import sema.defaults
 import sema.distinct
+import sema.error_sets
 import sema.expr
 import sema.fnbody
 import sema.helpers
@@ -541,6 +542,7 @@ fn method_call_on(
     if not is_nominal(ck, st) {
         return non_nominal_method(ck, bc, e, &c, recv, cur, st, rty, elem, is_arr, is_slice)
     }
+    if covering_enum_call(ck, bc, e, &c, cur, st)? is Some(h) { return Ok(h) }
     let asym = assoc_get(ck, st, c.name)
     if asym.is_none() {
         match default_method_call(ck, bc, e, recv, cur, st)? {
@@ -879,6 +881,79 @@ fn callable_field_call(
 }
 
 /// The diagnostic for a method call that names no method of a nominal receiver.
+/// A method of the enum that covers an inferred set (`error_sets.covering_enum`, decision inferred-set-source-methods): `e.kind()` on
+/// `open_len.Error`, inferred from `IoError` alone, is `IoError.kind` on `e` converted to `IoError` by variant name.
+/// Only for a copyable set and a method taking `self` or `&Self` (a `&mut self` method would change a copy).
+fn covering_enum_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    let src = error_sets.covering_enum(&ck.ts, st) ?? return Ok(None)
+    if assoc_get(ck, st, c.name).is_some() { return Ok(None) }
+    let a = assoc_get(ck, src, c.name) ?? return Ok(None)
+    if not a.is_fn or not types.is_copyable(&mut ck.ts, st)? { return Ok(None) }
+    let kind_t = match ensure_declared_self_kind(ck, a.sym, c.span)? {
+        Some(Some(k)) => k,
+        _ => return Ok(None),
+    }
+    if kind_t == "mut" { return Ok(None) }
+    var kbuf: [8]u8 = [0u8] ** 8
+    let klen = copy_bytes(kind_t, &mut kbuf)
+    let kind = kbuf.slice(0, klen)?
+    check_assoc_visibility(ck, &mut bc.scopes, src, a.sym, c.name, c.name_span)?
+    let conv = coerce.mk_err_widen(&mut ck.hir, src, c.base_span, cur)?
+    let receiver = adjust_receiver(ck, bc, conv, conv, src, kind, c.base_span, c.name)?
+    let pre: [_]ExprId = [receiver]
+    Ok(Some(calls.finish_fn_call(ck, bc, e, a.sym, (pre[0..1]))?))
+}
+
+/// N004's help for a method of an enum that the inferred set `st` was inferred from but that does not apply to the
+/// set (decision inferred-set-source-methods): the set has a variant the enum lacks, or the method takes `&mut self`, or the set is linear.
+fn set_source_method_help(ck: &mut Checker, st: TypeId, name: Text) Abort!?Text {
+    let n = match ck.ts.error_set_of(st) {
+        Some(info) => info.sources.len(),
+        None => return Ok(None),
+    }
+    var i: usize = 0
+    while i < n {
+        let (kind, ty) = {
+            let info = ck.ts.error_set_of(st)?
+            let src = info.sources.get(i)?
+            (src.kind, src.ty)
+        }
+        i += 1
+        if not (kind is types.SourceKind.Enum) { continue }
+        let t = ty ?? continue
+        let a = assoc_get(ck, t, name) ?? continue
+        if not a.is_fn { continue }
+        var nb = List(u8).init(ck.alloc)
+        defer nb.deinit()
+        nb.extend_from_slice(ck.ds.get_text(name))?
+        let mk = ck.ds.mark()
+        ck.ds.push("`")?
+        ck.ds.push(nb.as_slice())?
+        ck.ds.push("` is a method of `")?
+        state.push_type(ck, t)?
+        ck.ds.push("`, which this error set was inferred from")?
+        match error_sets.covering_enum(&ck.ts, st) {
+            Some(_) => ck.ds.push(
+                ", but it takes `&mut self` or the set is linear, so it cannot run on a converted copy; declare the error type instead: `",
+            )?,
+            None => ck.ds.push(
+                ", but the set has other variants too; match them first, or declare the error type: `",
+            )?,
+        }
+        state.push_type(ck, t)?
+        ck.ds.push("!T` (decision inferred-set-source-methods)")?
+        return Ok(Some(ck.ds.since(mk)))
+    }
+    Ok(None)
+}
+
 fn report_no_method(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -954,6 +1029,7 @@ fn report_no_method(
         if help.is_none() {
             help = visibility.shadowed_alias_help(ck, bc, ast.NodeId { i: c.base }, c.name)?
         }
+        if help.is_none() { help = set_source_method_help(ck, st, c.name)? }
         if help.is_none() { help = did_you_mean_method(ck, st, c.name, c.name_span)? }
         say(ck, "no method named `")?
         say_text(ck, c.name)?
