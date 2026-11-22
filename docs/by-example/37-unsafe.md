@@ -41,6 +41,9 @@ back: 3.1415927
 ```
 
 - Raw pointers are `*T`, `*mut T` and `?*T`. `p.add(i)` moves one.
+- A raw pointer holds no borrow: `&x as *T` is safe and may outlive `x`. The compiler checks only the
+  dereference, so every `unsafe { *p }` (or `&*p`) promises the pointee is still alive. A safe function that
+  dereferences a raw pointer any caller can set is the bug: keep the field private, or make the function `unsafe fn`.
 - `x.bit_cast(U)` between types of the same size is safe; the `@bit_cast` builtin is not.
 - `charmi audit` lists every `unsafe` block and the FFI surface, per package. Its first lines for this file:
 
