@@ -41,8 +41,8 @@ pub fn main(env: Env) !void {
     let sq = Square { side: 3 }
     let r = Rect { w: 2, h: 5 }
     out.println("total of squares: {}", total(&[sq, Square { side: 1 }]))?
-    show(&mut out, dyn Shape(&sq))?
-    show(&mut out, dyn Shape(&r))?
+    show(&mut out, &sq)?  // the view `dyn Shape(&sq)`, made for the `dyn &Shape` parameter
+    show(&mut out, &r)?
     let shapes: [2]dyn &Shape = [dyn Shape(&sq), dyn Shape(&r)]  // mixed types in one array
     var sum: u32 = 0
     for s in shapes { sum = sum +% s.area() }
@@ -64,6 +64,8 @@ Rect satisfies Shape: true
 - `@satisfies(Shape)` on a type checks it where it is defined; without it, the check happens at each use.
 - `dyn Shape(&x)` is a `dyn &Shape`: it can call `&Self` methods and is freely copyable. `dyn Shape(&mut x)` is
   a `dyn Shape` and can call `&mut Self` methods too.
+- A call makes the view for you: `show(&mut out, &sq)` passes `dyn Shape(&sq)` to a `dyn &Shape` parameter, and
+  `&mut x` fits a `dyn Shape` one. Everywhere else (a `let`, an array element) write `dyn Shape(&x)`.
 - A default method is called through the interface: `Shape.describe(&sq)`. `sq.describe()` is an error, because
   `Square` itself has no `describe`.
 - `total(&[..])` leaves `T` out: it is the element type of the argument for `xs: []T`, and must satisfy `Shape`.
