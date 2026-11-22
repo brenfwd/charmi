@@ -324,7 +324,7 @@ compile-time safety proofs instead of panics or lifetime parameters.
 | `IndexVec<Id, T>` | `std.collections.Arena(T, Id)` | `arena.push(x)?` mints `Id`; `arena.get(id)?` borrows `&T` |
 | `&str` / `String` / `&[u8]` | `Str` / `String` / `[]u8` | String literals coerce to `Str` (UTF-8 checked at compile time) or `[]u8` |
 | `println!("x = {}", x)` | `env.stdout().println("x = {}", x)?` | `io.println(&mut w, ..)` prints to any writer; also `fmt(..).write_to(&mut out)?` |
-| `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.new_like()`) |
+| `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.new_like()`); `&xs` passes a `List(T)` as `[]T` (and a `String` as `[]u8`), as `&v` derefs to `&[T]` |
 | `#[derive(..)]` / traits | `std.meta` + interfaces (`dyn I`, `@satisfies(I)`) | Comptime reflection and inferred escape analysis; no lifetime annotations |
 | `f(&mut w)` for `w: &mut dyn Write` | `f(&mut w)` for `w: dyn io.Writer` | A call makes the view `dyn io.Writer(&mut w)`; elsewhere write it out |
 | `panic!` / bounds panic | No panics; compile-time proofs | Bounds and overflow proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`, `+%` |

@@ -26,6 +26,7 @@ import ids.TypeId
 import lexer
 import resolve
 import resolve.Resolve
+import sema.aggregates
 import sema.body.BodyChecker
 import sema.body.BodyClosure
 import sema.body.BodyPlaces
@@ -552,7 +553,7 @@ fn coerce_between_kinds(
                     return Ok(Some(mk_make_slice(ck, target, sp, r, arr.length)?))
                 }
             },
-            _ => {},
+            _ => if container_to_slice(ck, bc, h, s, t, target)? is Some(r) { return Ok(r) },
         },
         (Ty.RawPtr(s), Ty.RawPtr(t)) => if ptr_weakens(s, t) {
             return Ok(Some(mk_coerce(ck, target, sp, h, "ptr", false)?))
@@ -656,6 +657,7 @@ fn kind_mismatch_help(
                 )?
             },
             (_, Ty.Dyn(_)) => { help = view_mismatch_help(ck, h, src, target)? },
+            (Ty.Ref(s), Ty.Slice(t)) => { help = container_slice_help(ck, s, t)? },
             (Ty.Array(a), Ty.Slice(s)) => if a.elem == s.to {
                 help = help_text(
                     ck,
@@ -1016,7 +1018,9 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
         (Ty.Ref(s), Ty.Ref(t)) => if s.mut_ and not t.mut_ and s.to == t.to { return Ok(true) },
         (Ty.Ref(s), Ty.Slice(t)) => match ck.ts.kind(s.to) {
             Ty.Array(arr) => if arr.elem == t.to and (not t.mut_ or s.mut_) { return Ok(true) },
-            _ => {},
+            _ => if container_slices(ck, s, t) {
+                return Ok(true)  // checked against the element type by `coerce` (coerce-container-slice)
+            },
         },
         (Ty.Slice(s), Ty.Slice(t)) => if s.mut_ and not t.mut_ and s.to == t.to { return Ok(true) },
         (Ty.RawPtr(s), Ty.RawPtr(t)) => return Ok(ptr_weakens(s, t)),
@@ -1042,6 +1046,68 @@ pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, target: Typ
         _ => {},
     }
     Ok(false)
+}
+
+/// `&xs` where a `[]T` is expected, `xs` a `List(T)` or (for `[]u8`) a `String`, is `xs.as_slice()` (`as_bytes()`);
+/// `&mut xs` where a `[]mut T` is expected is `xs.as_mut_slice()`.  The call the compiler writes is the one the user
+/// would, so the slice borrows `xs` as that call's result does: for the call it is passed to, or as long as the value
+/// it is stored in lives, and changing `xs` meanwhile is a borrow error (decisions coerce-container-slice).  `None`
+/// when `xs` is no such container or its elements are not `T`; nothing is reported then.
+fn container_to_slice(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: ExprId,
+    from: types.PtrTy,
+    to: types.PtrTy,
+    target: TypeId,
+) Abort!?ExprId {
+    let (container, mut_) = behind_ref(ck, from)
+    if to.mut_ and not mut_ { return Ok(None) }
+    let name = aggregates.container_slice_method(ck, container, to.mut_) ?? return Ok(None)
+    let sp = hspan(ck, h)
+    // The call's receiver is `h`, already checked: its AST base only gives the call a span.
+    let base = ck.ast.add(sp, ast.Kind.NullLit)?
+    let call = aggregates.method_call0(ck, base, name)?
+    let diags = ck.ds.len()
+    let r = methods.call_on_checked(ck, bc, call, h)?
+    if hty(ck, r) == target { return Ok(Some(r)) }
+    ck.ds.truncate_items(diags)  // a `List(u16)` where a `[]u8` is expected: the plain mismatch is reported
+    Ok(None)
+}
+
+/// What a `&xs` coerced to a slice views, and whether mutably: `xs` itself, or for `xs: &List(T)` (`&xs` of a
+/// reference parameter) the list behind it, mutable only through two `&mut`s (decisions coerce-container-slice).
+fn behind_ref(ck: &mut Checker, from: types.PtrTy) (TypeId, bool) {
+    match ck.ts.kind(from.to) {
+        Ty.Ref(inner) => (inner.to, from.mut_ and inner.mut_),
+        _ => (from.to, from.mut_),
+    }
+}
+
+/// `coerces_to` for `&xs` to a slice: a container of the right kind; `coerce` checks the element type.
+fn container_slices(ck: &mut Checker, from: types.PtrTy, to: types.PtrTy) bool {
+    let (container, mut_) = behind_ref(ck, from)
+    aggregates.container_slice_method(ck, container, to.mut_).is_some() and (mut_ or not to.mut_)
+}
+
+/// T001 help for a `&xs` of a `List` or `String` that does not coerce to the slice expected: a shared borrow where a
+/// `[]mut T` is expected, or another element type (decisions coerce-container-slice).
+fn container_slice_help(ck: &mut Checker, from: types.PtrTy, to: types.PtrTy) Abort!?Text {
+    let (container, mut_) = behind_ref(ck, from)
+    if aggregates.container_slice_method(ck, container, false).is_none() { return Ok(None) }
+    if to.mut_ and not mut_ and aggregates.container_slice_method(ck, container, true).is_some() {
+        return help_text(
+            ck,
+            "a mutable slice needs a mutable borrow: pass `&mut xs` (decisions coerce-container-slice)",
+        )
+    }
+    say(ck, "`&xs` passes a `")?
+    say_ty(ck, container)?
+    say(
+        ck,
+        "` as a slice of its own elements only; convert the elements, or change the parameter (decisions coerce-container-slice)",
+    )?
+    Ok(Some(take(ck)?))
 }
 
 /// A function named directly (`HFnRef`): its body is visible, so the borrow

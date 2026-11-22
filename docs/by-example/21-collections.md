@@ -21,6 +21,13 @@ const MIME = static_map(&[("html", "text/html"), ("css", "text/css")])
 const Light = enum { Red, Amber, Green }
 const WAIT_SECONDS = static_map(&[(Light.Red, 30), (.Amber, 3), (.Green, 0)])
 
+// Takes any run of `u32`s: an array, a slice of one, or a `List(u32)`.
+fn total(xs: []u32) u32 {
+    var t: u32 = 0
+    for x in xs { t +%= x }
+    t
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -38,6 +45,7 @@ pub fn main(env: Env) !void {
     )?
     let n = xs.pop() ?? 0
     out.println("popped {}, now {}", n, xs.len())?
+    out.println("total {}", total(&xs))?  // `&xs` is the list's slice where a `[]u32` is expected
 
     var counts = Map(Str, u32).init(alloc)
     defer counts.deinit()
@@ -77,6 +85,7 @@ pub fn main(env: Env) !void {
 $ charmi run 21-collections.charmi
 list: 3 items, first 10, has 20 at 1
 popped 30, now 2
+total 30
 map: 3 keys, a = 3
 after remove: has a = false
 set: 3 distinct, has 2 = true
@@ -86,6 +95,8 @@ wait at amber: 3 s
 ```
 
 - `push`, `insert` and `entry` can fail with `AllocError`, so they take `?`.
+- Pass a list where a slice is expected with `&xs` (`&mut xs` for a `[]mut T`): it is `xs.as_slice()`, and the
+  list stays borrowed while the slice is used.  A `String` passes as a `[]u8` the same way.
 - `get` returns an option; `xs[i]` works on a `List` after a check like `i < xs.len()`.
 - `entry(k, default)` returns a `&mut` to the value, inserting the default first when the key is missing.
 - `Map` and `Set` keys can be integers, `[]u8`, `Str`, payload-free enums, tuples and structs of keys. Floats are
