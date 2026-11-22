@@ -92,6 +92,10 @@ Stack(u32, 2) is 16 bytes
   inside a `comptime { .. }` block: the instance is made when the call runs, as long as the callee's signature names
   none of its parameters (`fn shape(comptime T: type) []u8`; spec 6.1).
 - A module-level `const` is computed by the compiler. `fib(30)` costs nothing at run time.
+- The compiler cannot call C, so a function that wants a C routine in the program keeps a Charmi path for constants:
+  `if @in_comptime() { loop_eq(a, b) } else { unsafe { memcmp(a.ptr, b.ptr, a.len) == 0 } }`.  Constants take the
+  first branch (`const N = same("ab", "ab")` runs the loop); the program contains only the second, with no
+  branch (spec 6.1).
 - Types answer questions: `T.size`, `T.name`, `T.kind_of`, `T.MAX` (see
   [Reflection](23-reflection-and-annotations.md)).
 

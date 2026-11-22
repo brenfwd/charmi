@@ -1104,6 +1104,10 @@ class EmbedFeatureTest(unittest.TestCase):
         tys = [i for i in r["items"] if i["label"] == "type_of"]
         self.assertEqual(len(tys), 1)
         self.assertIn("@type_of(e) type", tys[0]["detail"])
+        # decision in-comptime: `@in_comptime` is completed with its signature.
+        ics = [i for i in r["items"] if i["label"] == "in_comptime"]
+        self.assertEqual(len(ics), 1)
+        self.assertIn("@in_comptime() bool", ics[0]["detail"])
 
 
 
