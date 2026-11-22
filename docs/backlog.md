@@ -11,6 +11,7 @@ Autocompleted, Lean output) plus compile speed.
 - **P005 after `and`** (S, Sonnet): `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P005 (the second length's equality with `xs.len` is dropped at the `and` join; the slice form is proven).
 - **Shadowed import alias** (S, Sonnet; 8zb, D-1373): a local silently shadows `import a.b as x` that the same function uses; warn, and let a module name itself by full path (N001 today).
 - **Two-phase borrows** (M, Opus): reading a Copy field of a base passed `&mut` in the same call is B001 (`f(x.s, x.s.n)`, `x.s: &mut S`; 4 sites in codegen.charmi); a method receiver is accepted.
+- **Kept-argument destinations** (L, Opus; D-3478, D-1720, D-2853): a summary says an argument may be kept, not where, so the caller puts the borrow in every other argument's field that could point into it (a `&mut` context with a `[]T` field holds `ck`'s borrow, tests/reject/b001_ctx_slice_field_holds_borrow).  Record `Summary.into` rows for every store behind a parameter and keep the type rule only for true escapes (statics, untracked, extern); needs a soundness review.
 
 ## Prioritized list
 
