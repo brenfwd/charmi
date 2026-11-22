@@ -87,7 +87,7 @@ RULES = {r.name: r for r in (
 
 FN = re.compile(r"^(?P<indent> *)(?P<pub>pub )?(?:(?:mut|unsafe|extern|inline|comptime) )*fn (?P<name>[A-Za-z_]\w*)")
 TYPE_START = re.compile(r"^(?P<indent> *)(?P<pub>pub )?const (?P<name>[A-Z]\w*)\s*(?::[^=]*)?=")
-TYPE_KIND = re.compile(r"\b(?P<kind>struct|enum|union)\s*$")
+TYPE_KIND = re.compile(r"\b(?P<kind>struct|enum|union)\s*(?:\([^)]*\))?\s*$")  # `enum(u8)`, `union(enum)`
 
 
 class TypeHead(NamedTuple):
@@ -122,7 +122,9 @@ THROWAWAY = re.compile(r"^[a-z]{1,2}[0-9]+$")
 INDEX = re.compile(r"(?P<base>[A-Za-z_]\w*(?:\(\))?|\)|\])\[(?P<lit>[0-9]+)\]")
 SKELETON = re.compile(r"\w+|\s+")
 DECLARES = re.compile(r"\bfn |\bconst |^ *test \"")  # a line that may start a declaration (most do not)
-WORD = re.compile(r"[A-Za-z_]\w*|\d+|\S")
+CHAR = re.compile(r"b?'(?:\\.|[^'\\])'")
+STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+WORD = re.compile(r'"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|\d+|\S')
 
 INVALID_WORDS = re.compile(r"^(?:Bad[A-Z]\w*|Malformed|WrongKind|Not[A-Z]\w*)$")
 NOT_KEPT = {"NotFound", "NotConnected", "NotDirectory", "NotAtBoundary"}
@@ -148,23 +150,24 @@ def without_comment(line: str) -> str:
     """The line without its `//` comment (a `//` inside a string literal is kept)."""
     if "//" not in line:
         return line
+    masked = CHAR.sub(lambda m: "c" * len(m.group(0)), line)  # `b'"'` is no quote
     quote = False
     i = 0
-    while i < len(line) - 1:
-        c = line[i]
+    while i < len(masked) - 1:
+        c = masked[i]
         if c == "\\" and quote:
             i += 2
             continue
         if c == '"':
             quote = not quote
-        elif not quote and c == "/" and line[i + 1] == "/":
+        elif not quote and c == "/" and masked[i + 1] == "/":
             return line[:i]
         i += 1
     return line
 
 
 def without_strings(line: str) -> str:
-    return re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+    return STRING.sub('""', CHAR.sub("'c'", line))
 
 
 def block_end(lines: list[str], start: int, indent: int) -> int:
@@ -292,7 +295,7 @@ class Source:
             text = without_strings(self.lines[j])
             out.append(text.strip())
             depth += text.count("(") - text.count(")")
-            if depth <= 0 and ("{" in text or j > i and not text.strip().endswith(",")):
+            if depth <= 0:  # the body's `{` is on the line that closes the parameters (or there is no body)
                 break
         return " ".join(out)
 
@@ -338,12 +341,12 @@ def allocator_out_of_place(params: list[str]) -> bool:
 
 
 def check_functions(src: Source, out: list[Finding]) -> None:
-    by_owner: dict[str, set[str]] = collections.defaultdict(set)
+    by_owner: dict[str, dict[str, Fn]] = collections.defaultdict(dict)  # owner -> its `self` methods by name
     for f in src.fns:
         params, ret = params_and_ret(f.sig)
         takes_self = bool(params) and param_name(params[0]) == "self"
-        if takes_self and f.owner:
-            by_owner[f.owner].add(f.name)
+        if takes_self and f.owner and not f.in_test:
+            by_owner[f.owner].setdefault(f.name, f)
         if not f.public or f.in_test:
             continue
         if re.match(r"^(?:new_\w+|try_new\w*)$", f.name):
@@ -352,11 +355,10 @@ def check_functions(src: Source, out: list[Finding]) -> None:
             out.append(Finding("c2-with-init", src.path, f.line + 1, src.item(f)))
         if allocator_out_of_place(params):
             out.append(Finding("p1-allocator-order", src.path, f.line + 1, src.item(f)))
-    for owner, names in sorted(by_owner.items()):
-        if "len" in names and "is_empty" not in names:
-            f = next(x for x in src.fns if x.owner == owner and x.name == "len")
-            if f.public:
-                out.append(Finding("a1-len-is-empty", src.path, f.line + 1, owner))
+    for owner, methods in sorted(by_owner.items()):
+        f = methods.get("len")
+        if f and f.public and "is_empty" not in methods:
+            out.append(Finding("a1-len-is-empty", src.path, f.line + 1, owner))
 
 
 def variant_rule(name: str) -> str | None:
@@ -427,7 +429,7 @@ def normalized_body(src: Source, f: Fn) -> str | None:
     body = [line.strip() for line in src.lines[f.line + 1:f.end] if line.strip()]
     if len(body) < MIN_COPY_LINES:
         return None
-    text = without_strings(" ".join(body))
+    text = " ".join(body)  # strings kept: functions differing only in their messages are not copies
     locals_ = {param_name(p) for p in params_and_ret(f.sig)[0]}
     locals_ |= {m.group("name") for m in LOCAL.finditer(text)}
     for m in FOR_VAR.finditer(text):
@@ -508,7 +510,7 @@ PLUGIN_LINE = re.compile(r"^(?P<path>[^:\s]+):(?P<line>\d+):\d+: (?:warning|erro
 
 def file_key(root: str, path: str, salt: str) -> str:
     with open(os.path.join(root, path), "rb") as fh:
-        return hashlib.sha256(salt.encode() + fh.read()).hexdigest()
+        return hashlib.sha256(f"{salt}\0{path}\0".encode() + fh.read()).hexdigest()
 
 
 def plugin_findings(root: str, files: list[str], cc: str) -> tuple[list[Finding] | None, str]:
@@ -540,8 +542,10 @@ def plugin_findings(root: str, files: list[str], cc: str) -> tuple[list[Finding]
         kept[keys[p]] = rows
         out += [Finding(*r) for r in rows]
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    with open(cache_path, "w", encoding="utf-8") as fh:
+    tmp = f"{cache_path}.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(kept, fh)
+    os.replace(tmp, cache_path)  # a parallel run reads the old cache or the new one, never half of one
     return out, ""
 
 
@@ -555,18 +559,25 @@ def run_plugin(root: str, files: list[str], cc: str) -> tuple[list[Finding] | No
     out: list[Finding] = []
     lines = r.stderr.splitlines()
     sources: dict[str, list[str]] = {}
+    asked = set(files)
     for k, line in enumerate(lines):
         m = PLUGIN_LINE.match(line)
+        if not m and line.startswith("error"):  # the plugin's code failed: nothing of this run is trusted or cached
+            return None, line
         if not m or m.group("rule") not in RULES:
             continue
         fix = lines[k + 1].strip().removeprefix("help: ") if k + 1 < len(lines) and \
             lines[k + 1].startswith("  help: ") else ""
         path, n = m.group("path"), int(m.group("line"))
+        if path not in asked:
+            return None, f"a finding in `{path}`, a file it was not asked about: {line}"
         if path not in sources:
             with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
                 sources[path] = fh.read().split("\n")
         owner = enclosing_type(sources[path], n - 1)
         name = (FN.match(sources[path][n - 1]) or re.match(r"(?P<name>)", "")).group("name")
+        if not name:
+            return None, f"a finding not on a function's `fn` line: {line}"
         item = f"{owner}.{name}" if owner else name
         out.append(Finding(m.group("rule"), path, n, item, m.group("msg"), fix))
     return out, ""
@@ -665,18 +676,27 @@ def collect(root: str, cc: str | None) -> tuple[list[Finding], set[str], str]:
 
 def compare(found: list[Finding], baseline: list[Row], ran: set[str]) -> tuple[list[Finding], list[Row]]:
     """The findings the baseline does not hold, and the baseline rows (of rules that ran) nothing matches.  A row
-    is matched by rule and item, so a moved function keeps its row."""
-    left = collections.Counter((r.rule, r.item) for r in baseline if r.rule in ran)
-    new = []
+    is matched by rule, file and item; then a finding left over takes a row left over of the same rule and item in
+    another file (a function that moved keeps its row)."""
+    left = collections.Counter(r for r in baseline if r.rule in ran)
+    unmatched = []
     for f in sorted(found, key=lambda f: (f.path, f.line, f.rule)):
-        if left[(f.rule, f.item)] > 0:
-            left[(f.rule, f.item)] -= 1
+        row = Row(f.rule, f.path, f.item)
+        if left[row] > 0:
+            left[row] -= 1
         else:
+            unmatched.append(f)
+    new = []
+    for f in unmatched:
+        moved = next((r for r in left if left[r] > 0 and (r.rule, r.item) == (f.rule, f.item)), None)
+        if moved is None:
             new.append(f)
+        else:
+            left[moved] -= 1
     stale = []
     for r in baseline:
-        if r.rule in ran and left[(r.rule, r.item)] > 0:
-            left[(r.rule, r.item)] -= 1
+        if left[r] > 0:
+            left[r] -= 1
             stale.append(r)
     return new, stale
 
