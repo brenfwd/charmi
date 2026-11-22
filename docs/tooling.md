@@ -306,7 +306,7 @@ plugin rule with a built-in rule's name takes its place.
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
-| `undocumented-unsafe-deref` | restriction | a safe `pub fn` dereferencing in `unsafe { }` without a `// SAFETY:` comment (on the line above or inside; D-3496, spec 7.1) | a `// SAFETY: TODO(owner): ..` line to fill in |
+| `undocumented-unsafe-deref` | restriction | a safe `pub fn` dereferencing in `unsafe { }` without a `// SAFETY:` comment (on the line above or inside; spec 7.1) | a `// SAFETY: TODO(owner): ..` line to fill in |
 
 A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
 without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` only a loop whose bound cannot change inside (a literal,

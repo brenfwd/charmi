@@ -1,6 +1,6 @@
 # std.http: an HTTP/1.1 server and client
 
-Status: slice 1 (lanes std-http and std-http-2, wave 23).  Checklist: `docs/checklists/w23-std-http.md`.
+Status: first release (lanes std-http and std-http-2, wave 23).  Checklist: `docs/checklists/w23-std-http.md`.
 
 ## Why
 
@@ -17,7 +17,7 @@ each program.
 | Concurrency | `std.fiber`: one fiber per connection on a `Scheduler`; blocking-style code, parks on I/O |
 | Sockets | `fiber.Listener` / `fiber.Conn` (non-blocking `std.net`), `fiber.connect` (works on and off fibers) |
 | Shutdown | `std.os.signal.listen` into an `Inbox(Signal)`, `fiber.select` on listener + inbox (example 46's shape); a sealed `sync.Channel` as the broadcast to connections and the background task (`fiber.select_consumer`, with the idle timeout as its deadline) |
-| Request parsing | `examples/http/src/http/parse.charmi` (D-1851 limits and statuses), moved to `std/http/parse.charmi`; `examples/http` now imports it |
+| Request parsing | `examples/http/src/http/parse.charmi` (the example's limits and statuses), moved to `std/http/parse.charmi`; `examples/http` now imports it |
 | JSON | `json.encode` (reflection) for responses, `json.decode_text` for request bodies |
 | Static files | `@embed_dir` / `std.embed.Entry` (sha256 computed by the compiler = ETag) |
 | TLS client | `std.crypto.tls.ClientConfig` (aws-lc; system roots, SNI, host check) over a `fiber.Conn` |
@@ -135,7 +135,7 @@ the method is 405 with `Allow`; no match is 404.  A response already streaming w
 
 ## Hostile input
 
-Every limit of D-1851 holds (`Limits`: request line 8 KiB, 64 fields, 16 KiB header section, 1 MiB body): 414,
+Every limit the example settled holds (`Limits`: request line 8 KiB, 64 fields, 16 KiB header section, 1 MiB body): 414,
 431, 413 as soon as the limit's bytes have arrived.  Content-Length with Transfer-Encoding, two different
 Content-Lengths, a repeated Transfer-Encoding, any coding but `chunked`, Transfer-Encoding in HTTP/1.0, a bare LF
 or CR, whitespace before a colon, an obsolete line fold, a missing or repeated Host: 400 (501 for an unknown
@@ -178,9 +178,9 @@ plain blocking code (fibers), with none of axum's async colouring; unlike Go the
    (logging, metrics through std.metrics, CORS), HTTP/2 behind the same `Request`/`Response`, connection pooling
    and redirects in `http.Client`.
 
-## Slice 1 limits
+## Limits of the first release
 
-- No server TLS (put it behind a proxy, or slice 2).  The client speaks TLS 1.2+ with system roots.
+- No server TLS (put it behind a proxy, or a later release).  The client speaks TLS 1.2+ with system roots.
 - One scheduler thread per `Server`.
 - A streaming handler learns of shutdown only when its next write fails or its own inbox closes.
 - The client sends `Connection: close` (no pooling) and does not follow redirects.  `ClientResponse.into_body()`
