@@ -83,6 +83,9 @@ pub const Str = struct { pub start: u32, pub len: u32 }
 
 const NO_TEXT: Str = Str { start: 0, len: 0 }
 
+/// One `examples` pair of a rule (`std.syntax.Rule.examples`).
+pub const Example = struct { pub rule: Str, pub before: Str, pub after: Str }
+
 /// One rule; its texts are in `Set.texts`.
 pub const Rule = struct {
     pub name: Str,
@@ -128,6 +131,7 @@ fn can_fix(r: &Rule) bool {
 pub const Set = linear struct {
     pub rules: List(Rule),
     pub matchers: List(Matcher),
+    pub examples: List(Example),
     operands: List(u32),
     texts: List(u8),
     pub mut only: bool,
@@ -154,6 +158,7 @@ pub const Set = linear struct {
         Set {
             rules: List(Rule).init(alloc),
             matchers: List(Matcher).init(alloc),
+            examples: List(Example).init(alloc),
             operands: List(u32).init(alloc),
             texts: List(u8).init(alloc),
             only: false,
@@ -174,6 +179,7 @@ pub const Set = linear struct {
         let Set {
             rules,
             matchers,
+            examples,
             operands,
             texts,
             only: _,
@@ -190,6 +196,7 @@ pub const Set = linear struct {
         } = self
         rules.deinit()
         matchers.deinit()
+        examples.deinit()
         operands.deinit()
         texts.deinit()
         code_paths.deinit()
@@ -831,7 +838,8 @@ fn binds_of(a: &Ast, parents: []u32, out: &mut List(Bind)) Abort!void {
 // -- loading plugins ----------------------------------------------------------------
 
 /// The fields of `std.syntax.Rule`, for the message about an unknown one.
-const RULE_FIELDS: []u8 = "name, on, action, message, help, rewrite, args, skip_tests, where, fix"
+const RULE_FIELDS: []u8 =
+    "name, on, action, message, help, rewrite, args, skip_tests, where, fix, examples"
 
 // `path:LINE:COL: error: msg` (a plugin's own mistake) into `err`.
 fn bad(err: &mut List(u8), t: &Tree, path: []u8, at: u32, msg: []u8, help: []u8) Abort!void {
@@ -1204,6 +1212,65 @@ fn read_on(
 }
 
 // One `Rule { ... }` literal into `set`; false after a message.
+// `("a", "b")` is its two strings.
+fn str_pair(a: &Ast, id: NodeId) ?([]u8, []u8) {
+    let n = a.get(id) ?? return None
+    let pair = match n.kind {
+        Kind.Tuple(l) => a.list(l.elems),
+        _ => return None,
+    }
+    if pair.len != 2 { return None }
+    let first = str_lit(a, *(pair.get(0) ?? return None)) ?? return None
+    let second = str_lit(a, *(pair.get(1) ?? return None)) ?? return None
+    Some((first, second))
+}
+
+// `examples: &[("before", "after"), ..]` into `set.examples` (the rule's name is filled in by `read_rule`);
+// false after a message in `err`.
+fn read_examples(t: &Tree, path: []u8, v: NodeId, set: &mut Set, err: &mut List(u8)) Abort!bool {
+    let a = &t.a
+    let at = start_of(t, v)
+    let elems = match a.get(deref(a, v)) {
+        Some(n) => match n.kind {
+            Kind.ArrayLit(l) => a.list(l.elems),
+            _ => &[],
+        },
+        None => &[],
+    }
+    var ok = true
+    for e in elems {
+        let (before, after) = str_pair(a, e) ?? {
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, e),
+                "an example is a pair of string literals",
+                "e.g. `examples: &[(\"fn f() void { return }\", \"fn f() void {}\")]`: whole programs, before and after",
+            )?
+            ok = false
+            continue
+        }
+        set.examples.push(Example {
+            rule: NO_TEXT,
+            before: set.keep(before)?,
+            after: set.keep(after)?
+        })?
+    }
+    if elems.len == 0 and ok {
+        bad(
+            err,
+            t,
+            path,
+            at,
+            "`examples` is a list of pairs: `&[(\"before\", \"after\"), ..]`",
+            "",
+        )?
+        ok = false
+    }
+    Ok(ok)
+}
+
 fn read_rule(
     alloc: mem.Allocator,
     t: &Tree,
@@ -1244,6 +1311,7 @@ fn read_rule(
         group: None,
     }
     var ok = true
+    let first_example = set.examples.len()
     var fix_at: u32 = 0
     var has_on = false
     var has_action = false
@@ -1396,6 +1464,8 @@ fn read_rule(
                     ok = false
                 },
             }
+        } else if key == "examples" {
+            if not read_examples(t, path, v, set, err)? { ok = false }
         } else if key == "skip_tests" {
             if a.get(v) is Some(x) {
                 match x.kind {
@@ -1419,6 +1489,11 @@ fn read_rule(
             bad(err, t, path, start_of(t, f), m.as_slice(), h.as_slice())?
             ok = false
         }
+    }
+    var e = first_example
+    while e < set.examples.len() {
+        if set.examples.get_mut(e) is Some(ex) { ex.rule = r.name }
+        e +%= 1
     }
     if ok and (r.name.len == 0 or not has_on or not has_action or r.message.len == 0) {
         bad(
@@ -2452,6 +2527,13 @@ pub fn load_builtins(set: &mut Set) Abort!void {
             group: Some(s.group),
         }
         set.rules.push(r)?
+        for (before, after) in s.examples {
+            set.examples.push(Example {
+                rule: r.name,
+                before: set.keep(before)?,
+                after: set.keep(after)?
+            })?
+        }
         k +%= 1
     }
     Ok()
@@ -2535,6 +2617,34 @@ fn group_help(alloc: mem.Allocator, name: []u8, err: &mut List(u8)) Abort!void {
 /// `charmc fmt --list`: every rule of `set`, one per line: its name, level
 /// (after `[fmt]`), group (`plugin` for a plugin's), whether it fixes what it
 /// finds, and its message.
+/// `charmc fmt --examples`: one line per example, `RULE<TAB>BEFORE<TAB>AFTER`, with `\n`, `\t` and `\\` escaped.
+pub fn list_examples(set: &Set, out: &mut List(u8)) Abort!void {
+    for e in set.examples {
+        add(out, set.text(e.rule))?
+        add(out, "\t")?
+        add_escaped(out, set.text(e.before))?
+        add(out, "\t")?
+        add_escaped(out, set.text(e.after))?
+        add(out, "\n")?
+    }
+    Ok()
+}
+
+fn add_escaped(out: &mut List(u8), s: []u8) Abort!void {
+    for b in s {
+        if b == b'\n' {
+            add(out, "\\n")?
+        } else if b == b'\t' {
+            add(out, "\\t")?
+        } else if b == b'\\' {
+            add(out, "\\\\")?
+        } else {
+            out.push(b)?
+        }
+    }
+    Ok()
+}
+
 pub fn list(set: &Set, out: &mut List(u8)) Abort!void {
     add(out, "rule                     level   group        fix  message\n")?
     for r in set.rules {

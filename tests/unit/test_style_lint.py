@@ -144,6 +144,15 @@ class TreeTests(unittest.TestCase):
     def run_lint(self, **kw) -> int:
         return sl.run(self.root, quiet=True, cc="", **kw)
 
+    def test_a_plugin_that_cannot_run_with_a_compiler_present_fails(self) -> None:
+        # E.g. a fresh worktree whose compiler cannot build the plugin: never a silent skip.
+        os.makedirs(os.path.join(self.root, "tools", "lint-plugin"))
+        self.write("tools/lint-plugin/rules.charmi", "pub const rules = []\n")
+        cc = os.path.join(self.root, "fake-charmc")
+        self.write("fake-charmc", "#!/bin/sh\necho \"error[D012]: no LLVM-libc\" >&2\nexit 2\n")
+        os.chmod(cc, 0o755)
+        self.assertEqual(sl.run(self.root, quiet=True, cc=cc), 1)
+
     def test_the_baseline_only_shrinks_and_goes_when_empty(self) -> None:
         baseline = os.path.join(self.root, sl.BASELINE)
         self.assertEqual(self.run_lint(init=True), 0)

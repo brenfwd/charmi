@@ -21,7 +21,7 @@ pub const rules = [
         help: "take an `Allocator` parameter",
         skip_tests: true,
     },
-    Rule { name: "unwrap", on: .Method("unwrap"), action: .Lint, message: "`unwrap` panics on `None`" },
+    Rule { name: "no-exit", on: .Call("std.process.exit"), action: .Lint, message: "`exit` skips every `defer`" },
     Rule {
         name: "println-method",
         on: .Call("std.io.println"),
@@ -44,6 +44,7 @@ A rule (`std.syntax.Rule`) is:
 | `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver (a field read's base for `.Field`), `$$` a `$`; a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
 | `args` | optional: match a call only with this many arguments (with `.Call`, `.Method`, `.MethodOn`, or an `.All` holding one) |
 | `skip_tests` | optional: match nothing inside `test` blocks |
+| `examples` | optional: `&[("before", "after")]`, whole programs; `charmc fmt --examples` lists them (`RULE`, `BEFORE`, `AFTER`, tab-separated, escaped) and the rule harness checks each (below) |
 
 The matchers (`on:`); a path is written in full, a type in full or by its last segment (`"Option"`, `"List"`):
 
@@ -145,7 +146,7 @@ a syntax error inside a rule (a `;` in a closure) is reported where it is.
 plugins = ["tools/fmt/rules.charmi"]   # relative to charmi.toml
 
 [fmt.rules]
-unwrap = "forbid"                      # "allow" (off), "lint" or "forbid": overrides the rule's action
+no-exit = "forbid"                     # "allow" (off), "lint" or "forbid": overrides the rule's action
 ```
 
 `charmc fmt` (and `--check`) inside the package runs the rules on every file before formatting it: findings go to
@@ -236,13 +237,30 @@ reformat.  From the repository, `./x fmt-try` takes the rules on stdin:
 ./x fmt-try charmc/src/fmt <<'EOF'
 import std.syntax.Rule
 
-pub const rules = [Rule { name: "unwrap", on: .Method("unwrap"), action: .Lint, message: "unwrap" }]
+pub const rules = [Rule { name: "no-exit", on: .Call("std.process.exit"), action: .Lint, message: "exit" }]
 EOF
 ```
 
 prints the findings (each rewrite as a `rewrite:` line) and the diff of the rewritten files; `--rewrite` writes
 the rewrites.  The rules are kept under `build/fmt-try/` (the first output line names the file, which mistakes in
 the rules point at), ready to move to `tools/fmt/`.
+
+### Testing a rule
+
+A rewrite rule (a plugin's or a built-in one) states its `examples` beside it: whole programs, `before` and
+`after`.  The harness (`tests/charmc/fix_harness.py`; `tests/charmc/test_fix_examples.py` runs it over the built-in
+rules and `tests/fix_harness/`) checks each example against four promises:
+
+| Promise | Fails when |
+|---|---|
+| the rewrite matches | one `charmc fmt --rule FILE --fix` of `before` is not `after` |
+| a second run is a no-op | the result of the first run changes again |
+| comments survive | a `//` comment of `before` is missing from the result |
+| the result type-checks | `charmc check` rejects `before` or `after` |
+
+Large cases are file pairs, `NAME.in.charmi` and `NAME.out.charmi`, in a rule's directory (`check_fixtures`);
+`expect_rewrite(test, rule_args, before, after)` runs one example from a test of one's own.  A rule file runs all
+its rules on an example, so keep one rule's examples free of the others' matches.
 
 Exit status: 0 nothing to report beyond lints; 1 a forbidden match, a rewrite pending under `--check`, or a
 rewrite that failed; 2 a usage error or a mistake in a plugin or in `[fmt]`.
@@ -266,7 +284,7 @@ groups = ["pedantic"]                 # turn a whole opt-in group on (as "lint")
 [fmt.rules]
 needless-return = "allow"             # one rule off
 style = "allow"                       # a group off: group names work where rule names do
-unwrap = "forbid"                     # an opt-in rule on, as an error
+heap-page = "forbid"                  # an opt-in rule on, as an error
 compound-assign = "fix"               # `charmc fmt` applies its fix every time
 ```
 
@@ -294,7 +312,6 @@ plugin rule with a built-in rule's name takes its place.
 | `needless-bool` | complexity | `if c { true } else { false }` | `c` (`not c`) |
 | `manual-unwrap-or` | complexity | `match x { Some(v) => v, None => d }`, `if x is Some(v) { v } else { d }` | `x ?? d` |
 | `single-arm-match` | complexity | `match x { Some(v) => body, None => {} }` (`_`, `Err(_)` too) | `if x is Some(v) { body }` |
-| `checked-unwrap` | complexity | `if x.is_some() { .. x.unwrap() .. }` (`is_ok`, `is_err`) | `if x is Some(x) { .. x .. }` |
 | `manual-try` | complexity | `match e { Ok(v) => v, Err(err) => return Err(F(err)) }` | `e.map_err(F)?` (`e?`) |
 | `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
@@ -302,7 +319,6 @@ plugin rule with a built-in rule's name takes its place.
 | `long-function` | pedantic | a function body over 100 lines | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
-| `unwrap` | restriction | `unwrap()` outside tests | - |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
@@ -311,8 +327,7 @@ plugin rule with a built-in rule's name takes its place.
 A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
 without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` only a loop whose bound cannot change inside (a literal,
 a path the body does not write, `xs.len()` of a list the body only reads, the sum of two such), since a `for`
-evaluates its bound once; `checked-unwrap` only when every mention of `x` in the
-block is `x.unwrap()`; nothing whose rewrite would drop a comment.  The rules without a fix (`-`) need a
+evaluates its bound once; nothing whose rewrite would drop a comment.  The rules without a fix (`-`) need a
 decision only a person can make (a name, a doc comment, where to split, who owns the work, a new parameter);
 their help says what to do.
 
