@@ -108,6 +108,9 @@ COMMON_FLAGS = (
     "-DLLVM_INCLUDE_TESTS=OFF",
     "-DLLVM_INCLUDE_BENCHMARKS=OFF",
     "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+    # LLVM-libc has no C++ modules; the host clang-scan-deps (21) misreads digit separators in `#if`
+    # (main's src/__support/macros/hardening.h, 2026-11-22), so CMake's module scan is off.
+    "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF",
 )
 # LLVM-libc has no allocator of its own on Linux: `malloc` and the rest come
 # from compiler-rt's scudo standalone, built in the same tree against the
