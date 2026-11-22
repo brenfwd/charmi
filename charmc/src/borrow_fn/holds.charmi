@@ -14,6 +14,7 @@ import borrow_fn.clear_local
 import borrow_fn.contents_loan
 import borrow_fn.escape.call_fabricates
 import borrow_fn.escape.callee_summary
+import borrow_fn.escape.escape_behind
 import borrow_fn.escape.escape_loans
 import borrow_fn.escape.escape_untracked
 import borrow_fn.escape.forges
@@ -22,6 +23,7 @@ import borrow_fn.escape.is_param_loan
 import borrow_fn.escape.note_call_laundering
 import borrow_fn.escape.note_moving_cast
 import borrow_fn.escape.note_stored_into
+import borrow_fn.escape.outside_holders
 import borrow_fn.escape.reads_into_byte_ptr
 import borrow_fn.escape.reads_into_ret_ptr
 import borrow_fn.escape.stores_outside
@@ -42,6 +44,7 @@ import borrow_fn.op_place
 import borrow_fn.operand_loans
 import borrow_fn.otype
 import borrow_fn.param_bit
+import borrow_fn.placed_in
 import borrow_fn.ptype
 import borrow_fn.sadd
 import borrow_fn.sadd_loan
@@ -413,14 +416,17 @@ fn store_behind(
         note_stored_into(k, c, ts, h.as_slice(), base, noted)?
     }
     if k.summarizing and stores_outside(k, c, h.as_slice(), base)? {
-        escape_loans(k, h, new)?
+        escape_behind(k, c, ts, h, base, new)?
     }
     var targets = List(Holder).init(k.alloc)
     defer targets.deinit()
+    var outside = List(Holder).init(k.alloc)
+    defer outside.deinit()
     for lid in base {
         let l = loan(k, lid)?
         if l.external() {
-            targets.push(SINK_HOLDER)?
+            outside_holders(k, c, ts, h.as_slice(), &[lid], &mut outside)?
+            targets.extend_from_slice(outside.as_slice())?
         } else {
             let lty = ptype(k, c, ts, l.place)?
             if has_part(k, ts, lty, written)? { targets.push(holder(l.place.local))? }
@@ -1084,6 +1090,10 @@ const Stores = linear struct {
     /// `note_hidden_stores`: the stored loans a loan-hiding argument carries.
     pub mut hidden: List(LoanId),
     pub mut objects: List(LoanId),
+    /// `outside_holders` of the target being stored into.
+    pub mut outside: List(Holder),
+    /// `call_stores_in`: the kept loans the summary places in this argument.
+    pub mut placed: List(LoanId),
 
     fn init(alloc: Allocator) Stores {
         Stores {
@@ -1101,6 +1111,8 @@ const Stores = linear struct {
             targets: List(LoanId).init(alloc),
             hidden: List(LoanId).init(alloc),
             objects: List(LoanId).init(alloc),
+            outside: List(Holder).init(alloc),
+            placed: List(LoanId).init(alloc),
         }
     }
 
@@ -1120,6 +1132,8 @@ const Stores = linear struct {
             targets,
             hidden,
             objects,
+            outside,
+            placed,
         } = self
         opaque.deinit()
         opool.deinit()
@@ -1135,6 +1149,8 @@ const Stores = linear struct {
         targets.deinit()
         hidden.deinit()
         objects.deinit()
+        outside.deinit()
+        placed.deinit()
     }
 }
 
@@ -1210,7 +1226,8 @@ fn call_stores_in(
             s.holders.extend_from_slice(s.reachable.as_slice())?
         }
         s.stored.clear()
-        for lid in arg_loans {
+        placed_loans(k, c, ts, h.as_slice(), args, here, sum, arg_loans, &mut s.placed)?
+        for lid in s.placed.as_slice() {
             if is_ext(k, lid) {
                 s.stored.push(lid)?
                 continue
@@ -1293,6 +1310,40 @@ fn call_stores_in(
     Ok()
 }
 
+/// `out`: the kept loans of `arg_loans` the callee may store in memory argument
+/// `here` reaches: with a summary, only the arguments it keeps there (`placed_in`:
+/// behind that parameter, or where no parameter names the memory), so a kept
+/// borrow does not land in every other argument its type could point into
+/// (D-3478 addendum); else all of them (the type-based rule, D-1721).
+fn placed_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    args: []Operand,
+    here: usize,
+    sum: ?Summary,
+    arg_loans: []LoanId,
+    out: &mut List(LoanId),
+) Abort!void {
+    out.clear()
+    let placed = match sum {
+        Some(sm) => placed_in(&sm, here) & sm.stored,
+        None => 0,
+    }
+    if sum is Some(sm) and placed != sm.stored {
+        var bi: usize = 0
+        for b in args {
+            let from = bi
+            bi = bi +% 1
+            if placed & param_bit(from) != 0 { operand_loans(k, c, ts, h, b, out)? }
+        }
+        return Ok()
+    }
+    out.extend_from_slice(arg_loans)?
+    Ok()
+}
+
 /// The loans of the arguments the callee's summary stores behind argument
 /// `here` (`Summary.into`): its targets hold them whatever their types say --
 /// a `JoinHandle` or another raw-pointer owner hides what it borrows (D-2853).
@@ -1328,12 +1379,13 @@ fn store_summarized(
     for tl in s.targets.as_slice() {
         let tloan = loan(k, tl)?
         if tloan.external() {
-            for sl in s.forced.as_slice() { add_hold(h, SINK_HOLDER, sl)? }
+            outside_holders(k, c, ts, h.as_slice(), &[tl], &mut s.outside)?
+            for sl in s.forced.as_slice() { hold_in(h, s.outside.as_slice(), sl)? }
             note_stored_into(k, c, ts, h.as_slice(), &[tl], s.forced.as_slice())?
             continue
         }
         if k.summarizing and stores_outside(k, c, h.as_slice(), &[tl])? {
-            escape_loans(k, h, s.forced.as_slice())?
+            escape_behind(k, c, ts, h, &[tl], s.forced.as_slice())?
             note_stored_into(k, c, ts, h.as_slice(), &[tl], s.forced.as_slice())?
         }
         for sl in s.forced.as_slice() {
@@ -1341,6 +1393,12 @@ fn store_summarized(
         }
     }
     for sl in s.forced.as_slice() { add_hold(h, holder(ap.local), sl)? }
+    Ok()
+}
+
+/// Each of `holders` (memory outside the frame, `outside_holders`) now holds `sl`.
+fn hold_in(h: &mut List(u64), holders: []Holder, sl: LoanId) Abort!void {
+    for t in holders { add_hold(h, t, sl)? }
     Ok()
 }
 
@@ -1382,14 +1440,15 @@ fn store_into(
 ) Abort!void {
     let tloan = loan(k, tl)?
     if tloan.external() {
+        outside_holders(k, c, ts, h.as_slice(), &[tl], &mut s.outside)?
         for sl in s.stored.as_slice() {
             let sp = sl_place(k, sl)?
             if not is_ext(k, sl) and own_loan(s, sl) { continue }
             if is_ext(k, sl) {
                 if dyn_arg and s.holders.len() == 0 { continue }
-                add_hold(h, SINK_HOLDER, sl)?
+                hold_in(h, s.outside.as_slice(), sl)?
             } else if any_can_point(k, c, ts, s.holders.as_slice(), sp)? {
-                add_hold(h, SINK_HOLDER, sl)?
+                hold_in(h, s.outside.as_slice(), sl)?
             } else if opaque_fits(
                 k,
                 ts,
@@ -1399,7 +1458,7 @@ fn store_into(
                 s.holders.as_slice(),
             )? and
                 opaque_fits_ext(k, c, ts, &s.opaque, s.opool.as_slice(), sl, tl)? {
-                add_hold(h, SINK_HOLDER, sl)?
+                hold_in(h, s.outside.as_slice(), sl)?
             }
         }
         if not (dyn_arg and s.holders.len() == 0) {
@@ -1421,7 +1480,7 @@ fn store_into(
     let target = tloan.place
     let tty = ptype(k, c, ts, target)?
     if k.summarizing and stores_outside(k, c, h.as_slice(), &[tl])? {
-        escape_loans(k, h, s.stored.as_slice())?
+        escape_behind(k, c, ts, h, &[tl], s.stored.as_slice())?
         note_hidden_stores(
             k,
             c,

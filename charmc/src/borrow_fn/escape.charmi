@@ -6,12 +6,15 @@ import borrow.LoanId
 import borrow_fn.Fc
 import borrow_fn.Holder
 import borrow_fn.NONE
+import borrow_fn.NO_STORE_TARGETS
 import borrow_fn.SINK_HOLDER
+import borrow_fn.STORE_TARGETS
 import borrow_fn.SUMMARY_PARAMS
 import borrow_fn.Summary
 import borrow_fn.UNKNOWN_SUMMARY
 import borrow_fn.Ud
 import borrow_fn.add_hold
+import borrow_fn.behind_holder
 import borrow_fn.block_of
 import borrow_fn.collect_loans
 import borrow_fn.entry_holds
@@ -26,6 +29,7 @@ import borrow_fn.holds.deref_shape
 import borrow_fn.holds.reaches_raw
 import borrow_fn.holds.transfer_holds
 import borrow_fn.is_ext
+import borrow_fn.is_outside
 import borrow_fn.liveness.block_live_in
 import borrow_fn.liveness.block_live_out
 import borrow_fn.liveness.inst_uses_defs
@@ -194,7 +198,7 @@ pub fn holds_in(k: &Fc, c: &Cir, b: cir.BlockId, out: &mut List(u64)) Abort!void
 fn join_holds(st: []u64, live: []u32, out: &mut List(u64)) Abort!void {
     for x in st {
         let l = hholder(x)
-        if l == SINK_HOLDER or shas(live, l.raw()) { out.push(x)? }
+        if is_outside(l) or shas(live, l.raw()) { out.push(x)? }
     }
     Ok()
 }
@@ -340,6 +344,86 @@ fn referent_params(k: &Fc, c: &Cir, h: []u64, loans: []LoanId) Abort!u64 {
         }
     }
     Ok(m)
+}
+
+/// Where a store through a pointer holding the loans `base` lands outside the
+/// frame.  In summary mode: the `behind_holder` of each reference parameter
+/// whose memory it may be (`Summary.behind`), as `target_params` finds them,
+/// and SINK_HOLDER for memory no reference parameter names (a static, a
+/// made-up address, memory behind a value parameter).  Otherwise SINK_HOLDER.
+pub fn outside_holders(
+    k: &Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    base: []LoanId,
+    out: &mut List(Holder),
+) Abort!void {
+    out.clear()
+    if not k.summarizing or base.len == 0 { return oom(out.push(SINK_HOLDER)) }
+    let refs = reference_params_mask(k, c, ts, false)?
+    for lid in base {
+        let l = loan(k, lid)?
+        if l.external() {
+            push_behind(mask_of(k, c, &[lid])?, refs, out)?
+        } else if c.has_deref(l.place) {
+            // Through a parameter: its own memory, not what was stored in it.
+            let own = param_mask_of_local(k, c, l.place.local)
+            if own != 0 {
+                push_behind(own, refs, out)?
+                continue
+            }
+            var i = lower64(h, hkey(holder(l.place.local), LoanId.from(0)))
+            while i < h.len {
+                let x = *(h.get(i) ?? break)
+                if hholder(x) != holder(l.place.local) { break }
+                i = i +% 1
+                if is_ext(k, hloan(x)) { push_behind(mask_of(k, c, &[hloan(x)])?, refs, out)? }
+            }
+        }
+    }
+    Ok()
+}
+
+/// The holders of the memory behind the parameters `params`: a `behind_holder`
+/// per reference parameter among `refs`, SINK_HOLDER for anything else (no
+/// parameter: a made-up or static pseudo-loan; a value parameter).
+fn push_behind(params: u64, refs: u64, out: &mut List(Holder)) Abort!void {
+    if params == 0 or params & ~refs != 0 { push_holder(out, SINK_HOLDER)? }
+    var j: usize = 0
+    while j < SUMMARY_PARAMS {
+        if params & refs & param_bit(j) != 0 { push_holder(out, behind_holder(store_row(j)))? }
+        j = j +% 1
+    }
+    Ok()
+}
+
+fn push_holder(out: &mut List(Holder), hd: Holder) Abort!void {
+    for x in out.as_slice() {
+        if x == hd { return Ok() }
+    }
+    oom(out.push(hd))
+}
+
+/// Summary mode: the parameters' pseudo-loans among `loans` were stored
+/// through a pointer holding the loans `base` that may reach outside the frame
+/// (`stores_outside`): the holders `outside_holders` names hold them.
+pub fn escape_behind(
+    k: &Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    base: []LoanId,
+    loans: []LoanId,
+) Abort!void {
+    var outside = List(Holder).init(k.alloc)
+    defer outside.deinit()
+    outside_holders(k, c, ts, h.as_slice(), base, &mut outside)?
+    for lid in loans {
+        if not is_ext(k, lid) { continue }
+        for t in outside.as_slice() { add_hold(h, t, lid)? }
+    }
+    Ok()
 }
 
 /// Summary mode: the parameters' pseudo-loans among `loans` escape (SINK
@@ -1036,7 +1120,8 @@ pub fn summarize_in(
     find_byte_ptrs(k, c, ts)?
     find_const_ptrs(k, c)?
     may_hold(k, c, ts)?
-    var stored: u64 = 0
+    var escapes: u64 = 0
+    var behind = NO_STORE_TARGETS
     var result: u64 = 0
     var result_own: u64 = 0
     var fabricates = false
@@ -1049,10 +1134,19 @@ pub fn summarize_in(
     while oi < k.order.len() {
         let bid = *(k.order.get(oi) ?? break)
         oi = oi +% 1
-        hl.clear()
-        held(outs_of(k, bid) ?? continue, SINK_HOLDER, &mut hl)?
-        stored = stored | mask_of(k, c, hl.as_slice())?
-        if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) { forged_stored = true }
+        let outs = outs_of(k, bid) ?? continue
+        escapes = escapes | outside_params(k, c, outs, SINK_HOLDER, &mut hl, &mut forged_stored)?
+        for row in 0..STORE_TARGETS {
+            let held_here = outside_params(
+                k,
+                c,
+                outs,
+                behind_holder(row),
+                &mut hl,
+                &mut forged_stored,
+            )?
+            behind[row] = behind[row] | held_here
+        }
         let bb = block_of(k, c, bid)?
         let v = match bb.term {
             Some(Terminator.Return(r)) => r.value ?? continue,
@@ -1081,17 +1175,38 @@ pub fn summarize_in(
     if forged_stored { untracked = untracked | ref_params_mask(k, c, ts)? }
     // `@escapes` reserves the right to keep the argument (D-1721).
     let reserved = k.f.escapes
+    escapes = escapes | untracked | reserved
+    var stored = escapes
+    for row in behind { stored = stored | row }
     for row in k.into { stored = stored | row }
     Ok(Summary {
         known: true,
         result: result | result_own | untracked | untracked_ret | reserved,
         result_own: result_own | untracked | untracked_ret | reserved,
-        stored: stored | untracked | reserved,
+        stored: stored,
+        escapes: escapes,
+        behind: behind,
         into: k.into,
         fabricates: fabricates,
         laundered: laundered,
         moves: moving_params(k, c, ts)?,
     })
+}
+
+/// The parameters whose pseudo-loans the outside holder `hd` holds in `outs`;
+/// `forged`: it holds the made-up loan too (`Fc.forged_loan`).
+fn outside_params(
+    k: &Fc,
+    c: &Cir,
+    outs: []u64,
+    hd: Holder,
+    hl: &mut List(LoanId),
+    forged: &mut bool,
+) Abort!u64 {
+    hl.clear()
+    held(outs, hd, hl)?
+    if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) { *forged = true }
+    mask_of(k, c, hl.as_slice())
 }
 
 /// Summary mode: `return copy %t.ptr` reads a raw pointer out of a place in the
