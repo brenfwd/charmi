@@ -86,5 +86,62 @@ class CodeTableTests(unittest.TestCase):
         self.assertEqual(unknown, {})
 
 
+MAPPING = os.path.join(ROOT, "tools", "codes", "mapping.tsv")
+BLOCKS = os.path.join(ROOT, "tools", "codes", "blocks.tsv")
+NEW_CODE = re.compile(r"[A-Z]\d{4}")
+KEBAB = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def read_tsv(path: str) -> list[list[str]]:
+    with open(path, encoding="utf-8") as f:
+        return [line.rstrip("\n").split("\t") for line in f if line.strip() and not line.startswith("#")]
+
+
+class CodeMappingTests(unittest.TestCase):
+    """tools/codes/mapping.tsv, the renumbering table (docs/proposals/w23-error-codes.md): columns old, new,
+    name, block, severity, kind, summary.  `move` and `merge` rows rename an existing code (several `merge`
+    rows share their new code); `split` rows are codes a later lane carves out of their `old` code."""
+
+    def test_rows_are_well_formed(self) -> None:
+        blocks = {b for b, _ in read_tsv(BLOCKS)}
+        for row in read_tsv(MAPPING):
+            self.assertEqual(len(row), 7, row)
+            _, new, name, block, severity, kind, summary = row
+            self.assertTrue(NEW_CODE.fullmatch(new), row)
+            self.assertTrue(KEBAB.fullmatch(name), row)
+            self.assertEqual(new[:3], block, row)
+            self.assertIn(block, blocks, row)
+            self.assertIn(severity, ("error", "warning"), row)
+            self.assertIn(kind, ("move", "merge", "split"), row)
+            self.assertTrue(summary.strip(), row)
+
+    def test_every_registered_code_is_renamed_once(self) -> None:
+        rows, _, warnings, _ = read_table()
+        known = {f"{c}{k:03d}" for c, k, _ in rows}
+        mapping = read_tsv(MAPPING)
+        renames = [r for r in mapping if r[5] != "split"]
+        self.assertEqual(sorted(r[0] for r in renames), sorted(known))
+        for old, _, _, _, severity, _, _ in renames:
+            self.assertEqual(severity == "warning", old in warnings, old)
+        for r in mapping:
+            self.assertIn(r[0], known, r)
+
+    def test_new_codes_and_names_are_one_to_one(self) -> None:
+        names_of: dict[str, set[str]] = {}
+        codes_of: dict[str, set[str]] = {}
+        kinds_of: dict[str, list[str]] = {}
+        for _, new, name, _, _, kind, _ in read_tsv(MAPPING):
+            names_of.setdefault(new, set()).add(name)
+            codes_of.setdefault(name, set()).add(new)
+            kinds_of.setdefault(new, []).append(kind)
+        self.assertEqual({c: n for c, n in names_of.items() if len(n) > 1}, {})
+        self.assertEqual({n: c for n, c in codes_of.items() if len(c) > 1}, {})
+        for new, kinds in kinds_of.items():
+            expected = ["merge"] * len(kinds) if len(kinds) > 1 else kinds
+            self.assertEqual(kinds, expected, f"{new}: only `merge` rows share a new code")
+            if len(kinds) == 1:
+                self.assertNotEqual(kinds[0], "merge", f"{new}: a `merge` row needs another row with its code")
+
+
 if __name__ == "__main__":
     unittest.main()
