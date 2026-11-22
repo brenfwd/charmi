@@ -24,6 +24,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
+from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
@@ -130,7 +131,7 @@ def exact_wasm_head_cached(root: str) -> bool:
 
 def changed_files(base: str, root: str = ROOT) -> list[str]:
     if not base:
-        r_mb = _git("merge-base", "HEAD", "origin/master", root=root)
+        r_mb = _git("merge-base", "HEAD", ORIGIN_TRUNK, root=root)
         base = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
     paths: set[str] = set()
     if base:

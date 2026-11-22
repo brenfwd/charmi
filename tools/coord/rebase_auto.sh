@@ -1,12 +1,14 @@
 #!/bin/sh
 # rebase_auto.sh [--no-fetch] [TARGET_REF]  (cwd: a clean checkout/worktree):
-# Rebase onto TARGET_REF (default: origin/master; merge for integration branches with merges),
+# Rebase onto TARGET_REF (default: origin/<trunk>; merge for integration branches with merges),
 # automatically resolving non-semantic conflicts:
 #   - generated files (tests/charmc/goldens.txt, tests/charmc/goldens/dumps/*, editors/vscode/test/grammar/spec/*)
 #   - append-only logs (docs/decisions.md, docs/backlog.md) keeping both sides
 #   - tree-verified Wasm seed manifests (bootstrap/charmc.wasm.txt restamped via tools/wasm_seed.py --restamp)
 # Any real code conflict aborts cleanly (exit 1, listing the conflicting file).
 set -e
+S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$S/trunk.sh"
 no_fetch=""
 target=""
 for a in "$@"; do
@@ -15,7 +17,7 @@ for a in "$@"; do
         *) target=$a ;;
     esac
 done
-target=${target:-origin/master}
+target=${target:-$ORIGIN_TRUNK}
 
 if [ -z "$no_fetch" ] && git remote get-url origin >/dev/null 2>&1; then
     case "$target" in

@@ -8,12 +8,13 @@ W=$(git rev-parse --show-toplevel) || exit 2
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
+. "$S/trunk.sh"
 
 prev=${1:-}
 if [ -z "$prev" ]; then
     prev=$(ls -t "$W"/build/dev/charmc "$W"/build/wasm-bin/*/charmc 2>/dev/null | head -1 || true)
 fi
-mb=$(cd "$W" && git merge-base HEAD origin/master 2>/dev/null || true)
+mb=$(cd "$W" && git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
 if [ -z "$prev" ] && [ -n "$mb" ] && [ -x "$HOME/.cache/charmi-ci/charmc-O2/$mb/charmc" ]; then
     prev=$HOME/.cache/charmi-ci/charmc-O2/$mb/charmc
 fi

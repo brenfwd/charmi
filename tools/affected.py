@@ -5,7 +5,7 @@
 
 prints the affected stages, one line, space-separated (the names ./ci.sh gives them; `bootstrap` and
 `bootstrap_full` are `./ci.sh --bootstrap`'s).  Without PATHs the paths are the change of the working tree
-against BASE (default: the merge-base of HEAD and origin/master), or `BASE..HEAD` when `--head` is given.
+against BASE (default: the merge-base of HEAD and origin/<trunk>), or `BASE..HEAD` when `--head` is given.
 `--explain` prints, per path, the rule it matched and its stages.
 `--gate` prints `full` (with the paths that need it on stderr) or `smoke`.
 `--ci-paths` prints the paths (one per line) that some CI stage can read, i.e. not pure documentation.
@@ -20,6 +20,9 @@ import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
+from trunk import ORIGIN_TRUNK  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -166,12 +169,12 @@ def changed_paths(base: str, head: str = "") -> list[str]:
 
 
 def default_base() -> str:
-    return git("merge-base", "HEAD", "origin/master").strip()
+    return git("merge-base", "HEAD", ORIGIN_TRUNK).strip()
 
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--base", default="", help="the revision to diff against (default: merge-base with origin/master)")
+    ap.add_argument("--base", default="", help=f"the revision to diff against (default: merge-base with {ORIGIN_TRUNK})")
     ap.add_argument("--head", default="", help="optional head revision to diff `base..head` instead of working tree")
     ap.add_argument("--explain", action="store_true", help="print each path's rule and stages")
     ap.add_argument("--gate", action="store_true",

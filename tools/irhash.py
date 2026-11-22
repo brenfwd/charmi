@@ -329,7 +329,7 @@ def static_verdict(master: dict, keys: dict) -> tuple[bool, str]:
     if master.get("version") != VERSION or keys.get("version") != VERSION:
         return False, "the key format changed"
     if not master.get("static_pass"):
-        return False, "master's static stage did not pass"
+        return False, "the trunk's static stage did not pass"
     if master.get("static_salt") != keys.get("static_salt"):
         return False, "std, the target-specific compiler files, the static tests or the toolchain changed"
     changed = [n for n, k in keys["keys"].items() if n in master["keys"] and master["keys"][n] != k]

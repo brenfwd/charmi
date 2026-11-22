@@ -7,6 +7,10 @@ Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` link
 `land`, `gate-triage`, `language-feature`, `seed`, `delegate`, `coordinator`.  Load the one that fits before you
 start; if your harness does not load skills, read the file.
 
+The trunk (`master` today, `main` after the cut-over) is the one value in `tools/TRUNK`: Python imports `tools/trunk.py`, shell
+sources `tools/coord/lib.sh`, and skills and docs write `origin/<trunk>`.  `tests/unit/test_trunk_const.py` fails on a trunk name
+written anywhere else.
+
 ## Memory safety (mandatory)
 
 Everything that compiles or runs Charmi code goes through `./x` (`./x help` lists it all), which enters

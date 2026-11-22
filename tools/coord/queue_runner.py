@@ -2,7 +2,7 @@
 """The integration train: `./x queue add | edit | run | list | rm | restart | status` (the user's process, 2026-11-15).
 
 A lane that is done is added with `./x queue add LANE --tests "..."`.  The runner takes EVERY pending lane at once
-and merges them naively onto origin/master (`--no-ff`, one merge commit per lane, so master-ci's bisect can name a
+and merges them naively onto origin/<trunk> (`--no-ff`, one merge commit per lane, so master-ci's bisect can name a
 lane) as branch `integ`, pushed to origin/integ; then, on origin/integ, stopping at the first red stage:
 
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
@@ -13,7 +13,7 @@ takes either side, and the regen stage regenerates them; any other conflict merg
 `CONFLICT <lane> <files>` and waits for a fixer to push the resolved merge to origin/integ.  A red stage logs
 `RED <stage> ... (./x why queue)` and waits, with no deadline, for a new commit on origin/integ; the train then
 starts again from preflight.  The runner cannot spawn agents: the coordinator spawns one fixer per RED or CONFLICT
-(charmi-coordinator).  Lanes added meanwhile wait for the next train.  If master moved during the train, origin/master
+(charmi-coordinator).  Lanes added meanwhile wait for the next train.  If master moved during the train, origin/<trunk>
 is merged into integ and only the spot checks run again before the push.
 
 State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, landed/, removed/ hold
@@ -42,6 +42,8 @@ import time
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
+sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
+from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import merge_queue
 
 IDLE_SECONDS = 1800
@@ -102,7 +104,7 @@ def with_retries(cwd: str, what: str, *argv: str, delays: tuple = ()) -> subproc
 
 def fetch_or_log(cwd: str, *refs: str, delays: tuple = FETCH_DELAYS) -> bool:
     """`git fetch origin REFS`, retried with backoff; False (logged) when it still fails, so that no caller works
-    from a stale origin/master as if it were current (a failed fetch once looked like a deleted branch)."""
+    from a stale origin/<trunk> as if it were current (a failed fetch once looked like a deleted branch)."""
     return with_retries(cwd, "git fetch", "fetch", "-q", "origin", *refs, delays=delays).returncode == 0
 
 
@@ -224,8 +226,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"queue: origin/{lane} does not exist: push the branch first (git push -u origin {lane})"
               + (f" [{last_lines(fetched.stderr, 2)}]" if fetched.returncode else ""), file=sys.stderr)
         return 2
-    if git(top, "merge-base", "--is-ancestor", tip, "origin/master").returncode == 0:
-        print(f"queue: {lane} ({tip[:8]}) is already on origin/master; nothing to do")
+    if git(top, "merge-base", "--is-ancestor", tip, ORIGIN_TRUNK).returncode == 0:
+        print(f"queue: {lane} ({tip[:8]}) is already on {ORIGIN_TRUNK}; nothing to do")
         return 0
     if any(e.lane == lane for e in in_train()):
         print(f"queue: {lane} is in the running train (its tip when the train started); this tip goes in the next one")
@@ -502,7 +504,7 @@ def ensure_worktree(main: str) -> str:
     path = os.path.join(source_root, f"charmi-{QUEUE_LANE}")
     if not os.path.isdir(path):
         git(main, "worktree", "prune")
-        made = git(main, "worktree", "add", "-f", "-B", QUEUE_LANE, path, "origin/master")
+        made = git(main, "worktree", "add", "-f", "-B", QUEUE_LANE, path, ORIGIN_TRUNK)
         if made.returncode != 0:
             raise RuntimeError(f"cannot create {path}: {made.stderr.strip()}")
     return path
@@ -572,13 +574,13 @@ def push_integ(worktree: str, force: bool = False) -> bool:
 
 
 def start_train(worktree: str, train: list[Entry], steps) -> None:
-    """Merge every lane of the train onto origin/master and publish the result as origin/integ.  A lane that
+    """Merge every lane of the train onto origin/<trunk> and publish the result as origin/integ.  A lane that
     conflicts outside the generated files is not merged: CONFLICT is logged and the train waits for its fixer."""
     for e in train:
         e.move("train")
     log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
     steps.begin()
-    _, _, skipped = merge_queue.merge_lanes(worktree, "origin/master", [e.ref for e in train])
+    _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
     # The runner owns integ; a new train starts it again from master.  A push that keeps failing stops the runner
     # (systemd restarts it and the train resumes) instead of gating a tree that origin/integ does not have.
     if with_retries(worktree, f"push of {INTEG}", "push", "-q", "-f", "origin", f"HEAD:refs/heads/{INTEG}",
@@ -643,7 +645,7 @@ def run_stages(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
         if not ok:
             return name, out
         # A green stage that committed is published, so that landing sees integ at the head it gated: regen commits
-        # the generated files, and the full gate merges a moved origin/master into HEAD (gate.sh, rebase_auto.sh).
+        # the generated files, and the full gate merges a moved origin/<trunk> into HEAD (gate.sh, rebase_auto.sh).
         # Unpublished, that merge made land() take integ for moved by a fixer and start the train again, forever
         # (2026-11-18, 5 green gates of bugs-b after a master push).  A failed push means a fixer did push.
         if rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
@@ -655,29 +657,29 @@ def run_stages(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
 
 
 def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
-    """Fast-forward master to the green train; ("", "") when it landed.  If master moved, origin/master is merged
+    """Fast-forward master to the green train; ("", "") when it landed.  If master moved, origin/<trunk> is merged
     into integ (generated-file conflicts resolved and regenerated) and only the spot checks run again."""
     while True:
         if not fetch_or_log(worktree):
             return "fetch", "git fetch origin failed: cannot tell whether master or integ moved"
         if rev(worktree, f"origin/{INTEG}") != rev(worktree, "HEAD"):
             return "moved", f"origin/{INTEG} moved during the train"
-        pushed = git(worktree, "push", "-q", "origin", "HEAD:master")
+        pushed = git(worktree, "push", "-q", "origin", f"HEAD:{TRUNK}")
         if pushed.returncode == 0:
             return "", ""
         if not fetch_or_log(worktree):
             return "fetch", "git fetch origin failed after the push to master was refused"
-        if git(worktree, "merge-base", "--is-ancestor", "origin/master", "HEAD").returncode == 0:
+        if git(worktree, "merge-base", "--is-ancestor", ORIGIN_TRUNK, "HEAD").returncode == 0:
             # master is behind HEAD, so the push was a fast-forward and was refused for another reason: auth, a hook,
             # a protection rule.  Merging master in would change nothing: a loop.
             return "push", f"pushing to master was refused: {pushed.stderr.strip()[-500:]}"
-        log(f"MASTER moved: merging origin/master into {INTEG}")
+        log(f"MASTER moved: merging {ORIGIN_TRUNK} into {INTEG}")
         base = rev(worktree, "HEAD")
-        if git(worktree, "merge", "-q", "--no-ff", "--no-edit", "origin/master").returncode != 0:
+        if git(worktree, "merge", "-q", "--no-ff", "--no-edit", ORIGIN_TRUNK).returncode != 0:
             resolved, bad = merge_queue._resolve_merge_conflicts(worktree, base)
             if not resolved:
                 git(worktree, "merge", "--abort")
-                return "conflict", f"CONFLICT master {', '.join(bad)[:300]} (a fixer merges origin/master into " \
+                return "conflict", f"CONFLICT master {', '.join(bad)[:300]} (a fixer merges {ORIGIN_TRUNK} into " \
                                    f"origin/{INTEG} and pushes)"
             git(worktree, "commit", "-q", "--no-edit")
             ok, out = steps.regen()  # the generated files took one side
@@ -731,13 +733,13 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
 
 def after_landing(main: str) -> None:
     """Fast-forward the main checkout: the hooks and skills every session loads come from it."""
-    if git(main, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != "master":
+    if git(main, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != TRUNK:
         return
     if git(main, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         log("NOTE the main checkout has uncommitted changes; not fast-forwarded")
         return
     if fetch_or_log(main):
-        git(main, "merge", "-q", "--ff-only", "origin/master")
+        git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK)
 
 
 def next_train(worktree: str, steps) -> list[Entry]:
@@ -745,7 +747,7 @@ def next_train(worktree: str, steps) -> list[Entry]:
     not on master yet, merged into a new one."""
     train = in_train()
     integ = rev(worktree, f"origin/{INTEG}")
-    if train and integ and git(worktree, "merge-base", "--is-ancestor", integ, "origin/master").returncode != 0:
+    if train and integ and git(worktree, "merge-base", "--is-ancestor", integ, ORIGIN_TRUNK).returncode != 0:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
         log(f"RESUMED train {' '.join(e.lane for e in train)} at {short(worktree)}")
         with contextlib.suppress(FileNotFoundError), open(waiting_path(), encoding="utf-8") as f:
@@ -754,7 +756,7 @@ def next_train(worktree: str, steps) -> list[Entry]:
         return train
     train += pending()
     for e in list(train):
-        if git(worktree, "merge-base", "--is-ancestor", e.ref, "origin/master").returncode == 0:
+        if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             train.remove(e)  # landed some other way since it was queued
             e.move("landed", commit="already on master")
             log(f"LANDED {e.lane} (already on master)")
@@ -786,7 +788,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
     log(f"RUNNER started pid={os.getpid()} worktree={worktree}")
     idle_since = time.time()
     while True:
-        if not fetch_or_log(worktree):  # no train from a stale origin/master
+        if not fetch_or_log(worktree):  # no train from a stale origin/<trunk>
             if args.once:
                 break
             (wait or wait_for_work)(60.0)

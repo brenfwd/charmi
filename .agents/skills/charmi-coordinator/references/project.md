@@ -29,7 +29,7 @@ The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, ta
 ## Build and bootstrap
 - D-1951/1953: the checked-in wasm seed's stage 1 (cached per seed in `~/.cache/charmi-chain/wasm-stage1`) builds
   HEAD at -O2 (`tests/charmc/wasm_build.py`, cached by tree hash in `wasm-head`). So `charmc/` and `std/` may use only
-  what the seed's commit accepts. A new feature lands in two phases: **A** adds it, the seed is refreshed on A's master
+  what the seed's commit accepts. A new feature lands in two phases: **A** adds it, the seed is refreshed on A's trunk
   commit, **B** uses it.
 - Inner loop: `./x check` (type-check `charmc/src/main.charmi`), `./x dev` (`-O0` dev build into `build/dev/charmc` via
   `tools/coord/devbuild.sh`), `./x test` (uses `build/dev/charmc` when present), `./x preflight`.
@@ -41,7 +41,7 @@ The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, ta
   (CPU-time budgets) · `--bootstrap`.
 - Gates: `./x gate [smoke|full]` (`tools/coord/gate.sh`); `./x land [auto|smoke|full]` (`tools/coord/gatepush.sh`);
   `./x queue add|edit|list|run|rm|restart|status` (the integration train, `tools/coord/queue_runner.py`). master-ci (`charmi-master-ci.timer`) runs the full tier on
-  every new master, bisects a red one to `master-ci/culprit`, and moves the `green` tag on a green one.
+  every new trunk, bisects a red one to `master-ci/culprit`, and moves the `green` tag on a green one.
 - Remote: `machost` (M4 Mac) can take stages via `--remote=` (check `machost-health`).
 
 ## Phases

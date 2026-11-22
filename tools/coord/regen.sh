@@ -9,6 +9,7 @@ cd "$W"
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
+. "$S/trunk.sh"
 
 C=""
 no_commit=""
@@ -79,6 +80,6 @@ if git diff --cached --quiet; then
     echo "regen: unchanged"
     exit 0
 fi
-base_short=$(git rev-parse --short origin/master 2>/dev/null || git rev-parse --short HEAD)
+base_short=$(git rev-parse --short $ORIGIN_TRUNK 2>/dev/null || git rev-parse --short HEAD)
 git commit -qm "generated test data (goldens, VS Code spec examples) regenerated on $base_short (gate)"
 echo "regen: committed $(git rev-parse --short HEAD)"

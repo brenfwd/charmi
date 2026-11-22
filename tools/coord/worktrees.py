@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """`./x worktrees`: list every git worktree with its state, and `--prune` the ones that are finished.
 
-A worktree is *merged* when its HEAD is an ancestor of the target (default `origin/master`), *dirty* when it has
+A worktree is *merged* when its HEAD is an ancestor of the target (default `origin/<trunk>`), *dirty* when it has
 tracked changes or untracked files other than under build/ and scratch/.  `--prune` removes merged clean worktrees
 (and `git branch -d`s their branches), unlocks and removes merged locked `.claude/worktrees/agent-*` worktrees, with
 `--unmerged-pushed` also removes unmerged worktrees whose branch is pushed (keeping the branch), then runs
@@ -20,11 +20,13 @@ import sys
 import time
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
+from trunk import ORIGIN_TRUNK  # noqa: E402
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 KEEP_NAMES = ("charmi-queue", "charmi-masterci", "charmi-o2")  # queue runner, master-ci, the -O2 slot
 IGNORED_UNTRACKED = ("build/", "scratch/")
 AGENT_WORKTREE_MARK = os.sep + os.path.join(".claude", "worktrees", "agent-")
-PROTECTED_BRANCHES = {"master", "main", "green"}
+PROTECTED_BRANCHES = {"master", "main", "green"}  # trunk-ok: old and new trunk
 FRESH_HOURS = 6  # a merged worktree touched this recently is a just-created lane, not a finished one
 UNITS = ((86400, "d"), (3600, "h"), (60, "m"))
 
@@ -124,7 +126,7 @@ def activity_time(wt_path: str) -> float:
     return max(stamps, default=0.0)
 
 
-def collect(root: str, target: str = "origin/master", remote: str = "origin", now: float | None = None,
+def collect(root: str, target: str = ORIGIN_TRUNK, remote: str = "origin", now: float | None = None,
             fresh_hours: float = FRESH_HOURS) -> list[Worktree]:
     """Every worktree of the repository at `root` (the main checkout first) with its state filled in."""
     now = time.time() if now is None else now
@@ -283,7 +285,7 @@ def prune(root: str, wts: list[Worktree], keep: list[str], unmerged_pushed: bool
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default="", help="repository root (any worktree of it)")
-    ap.add_argument("--target", default="origin/master", help="merged target ref (default: origin/master)")
+    ap.add_argument("--target", default=ORIGIN_TRUNK, help=f"merged target ref (default: {ORIGIN_TRUNK})")
     ap.add_argument("--prune", action="store_true", help="remove merged clean worktrees (and their branches)")
     ap.add_argument("--dry-run", action="store_true", help="with --prune: report only")
     ap.add_argument("--unmerged-pushed", action="store_true",

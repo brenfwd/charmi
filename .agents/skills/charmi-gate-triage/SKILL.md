@@ -23,7 +23,7 @@ A full gate log is 3,000-5,000 lines. Do not open it; ask what failed.
 4. Fix, add a regression test if it was a real bug, then the `charmi-land` checklist again.
 
 master-ci: `cat ~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED <stages> [culprit <sha>]`; then
-`./x why ~/.cache/charmi-tmp/master-ci`. A red master is fixed or reverted at once.
+`./x why ~/.cache/charmi-tmp/master-ci`. A red trunk is fixed or reverted at once.
 
 Integration train (`RED <stage> ...` or `CONFLICT <lane> <files>` in `./x queue list`): `./x why queue` shows the
 red stage's log (`~/.cache/charmi-tmp/queue/train-<stage>.out`, and the full gate's `g-*.log`). The fix goes on a
@@ -34,7 +34,7 @@ branch from `origin/integ` and is pushed fast-forward to `origin/integ` (`charmi
 | Output | Meaning | Do |
 |---|---|---|
 | `GATE FAILED PREFLIGHT` | fmt, tracked `scratch/*`, or seed compatibility | `./x q preflight`, fix, re-queue |
-| `GATE REFUSED: ... not rebased` | origin/master moved | `./x rebase` |
+| `GATE REFUSED: ... not rebased` | origin/<trunk> moved | `./x rebase` |
 | `GATE REFUSED: ... needs the full gate` | paths outside the smoke tier (`tools/affected.py --explain`) | `./x gate full` |
 | `fmt --check FAIL` only | unformatted file | `./x fmt`, commit |
 | `charmc` stage FAIL on goldens | dump goldens changed | `./x q regen`, review `git diff --stat`, commit |

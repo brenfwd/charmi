@@ -3,6 +3,7 @@
 # Portable gate-then-push workflow (`./x land`, D-1480, D-2480).
 set -eu
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$S/trunk.sh"
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 
@@ -21,7 +22,7 @@ mkdir -p "$L"
 if [ "$mode" = auto ] || [ "$mode" = smoke ]; then
     mode=full
     if (cd "$W" && git fetch -q origin && grep -q -e '--smoke' ci.sh 2>/dev/null && [ -f tools/affected.py ]); then
-        base_mb=$(cd "$W" && git merge-base HEAD origin/master 2>/dev/null || true)
+        base_mb=$(cd "$W" && git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
         if [ -n "$base_mb" ]; then
             mode=$(cd "$W" && python3 -I tools/affected.py --gate --base "$base_mb" 2>/dev/null || echo full)
             [ "$mode" = smoke ] || mode=full

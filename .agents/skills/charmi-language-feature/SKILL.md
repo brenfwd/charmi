@@ -57,6 +57,6 @@ The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
 ## Using the feature inside charmc or std: two phases
 
 `charmc/` and `std/` must stay in the language the wasm seed's commit accepts (D-1953). **Phase A** adds the feature
-to charmc without using it there and lands. The seed is refreshed on A's master commit. **Phase B** (a later wave)
+to charmc without using it there and lands. The seed is refreshed on A's trunk commit. **Phase B** (a later wave)
 uses it in `charmc/` or `std/`. Tests, examples and docs may use it in phase A. Details: skill `charmi-seed`.
 `./x preflight` catches a phase-A lane that uses its own feature.

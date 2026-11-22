@@ -42,7 +42,7 @@ which every agent uses; do not repeat them in briefs.
 ## Running a wave in Claude Code (how waves 19-21 ran, 2026-11-14)
 
 - **Lanes are background subagents** of the coordinator session, one per worktree (`git worktree add -b LANE
-  ~/source/charmi-LANE origin/master`), briefed from the template in `charmi-delegate` with the plan's checklist
+  ~/source/charmi-LANE origin/<trunk>`), briefed from the template in `charmi-delegate` with the plan's checklist
   heading (`./x todo <plan> -k LANE`) and a D- block. The lane runs its own Sonnet reviewer(s) before it reports;
   its final answer is the report (tip sha, per-item evidence, `GATE_TESTS`, merge risks, phase-B sites). The
   coordinator logs every START / DONE / LANDED line with the tip and GATE_TESTS in
@@ -51,7 +51,7 @@ which every agent uses; do not repeat them in briefs.
   builds it (the user's standing rule); a bug or soundness hole a lane or its reviewer finds gets its own lane with
   the repro, not a backlog line.
 - **Integration:** when most of a wave has reported, a middle-tier agent merges the done lanes into `integ<N>` (a
-  worktree on origin/master; one `--no-ff` merge per lane, order given in its brief, codemod lanes last with "take
+  worktree on origin/<trunk>; one `--no-ff` merge per lane, order given in its brief, codemod lanes last with "take
   ours, re-run the codemod"), fixes cross-lane breaks in `integ<N>: ...` commits and runs the cheap checks. Lanes
   that finish meanwhile are sent to it by message. The coordinator then runs ONE full gate:
   `N=<k> sh ~/.local/share/charmi-coord/integ<N>-gate.sh` in the background (copy the previous wave's script, rename,
@@ -75,7 +75,7 @@ which every agent uses; do not repeat them in briefs.
 ### Hooks (`.claude/settings.json`, `.claude/hooks/`; Claude Code only)
 
 They load from the MAIN checkout (`~/source/charmi`) for the coordinator and every subagent, so a hook change is
-live once it is on master and the main checkout is fast-forwarded. A session started before the settings file
+live once it is on trunk and the main checkout is fast-forwarded. A session started before the settings file
 existed may need the user to open `/hooks` once.
 
 | Hook | Does | Relax | Log (`~/.local/state/`) |
@@ -102,11 +102,11 @@ ends with the tool the transcript showed).
 
 ### Landing rules learned the hard way
 
-- **Never push master while a gate is between its verdict and its push**: the gate's own push fails. Land side
+- **Never push trunk while a gate is between its verdict and its push**: the gate's own push fails. Land side
   branches (tooling, hooks, docs) right after a gate has pushed, or before the next one starts.
 - **An ungated landing happens only on the user's direct instruction** (or the authorized session's, above). Run
   the branch's own unit tests first, fast-forward or merge, record "ungated" in `waves.txt`, tell the running
-  integration agent to merge master before its next gate, and read master-ci's verdict on it.
+  integration agent to merge trunk before its next gate, and read master-ci's verdict on it.
 - **Merged lanes break each other** in ways no lane sees: duplicate error/warning codes, a new struct field missing
   from `checkkey`, a removed std method still called in another lane's test, a test that parses `[N]` tables, run
   tests without `// expect-output:`, wording one lane changed and another pinned, libc buffering differing on
@@ -149,14 +149,14 @@ The hooks above do not exist in Antigravity: the same rules are in CLAUDE.md and
 ## Landing: the integration train (user, 2026-11-15; replaces the batch queue and waves)
 
 The user's words: merge everything naively into one branch without tests or gates, run preflight on it, then spot
-checks, then the full gate, fix the errors with a fixer agent, then merge into master and push.
+checks, then the full gate, fix the errors with a fixer agent, then merge into trunk and push.
 
 - **A lane that is DONE is queued at once:** `./x queue add <branch> --tests "<GATE_TESTS>"` (the lane does it; add
   it yourself if it did not).  Tooling, docs, hook and seed branches go the same way.
 - **One runner runs trains** in its own worktree (`charmi-queue`): it takes EVERY pending lane, merges them
-  (`--no-ff`, one merge commit per lane) onto origin/master as `origin/integ`, then on `origin/integ`: `./x
+  (`--no-ff`, one merge commit per lane) onto origin/<trunk> as `origin/integ`, then on `origin/integ`: `./x
   preflight`, regen (committed, pushed), spot checks (`./x test` with the union of the lanes' `--tests`), the full
-  gate, fast-forward push to master, fast-forward of the main checkout.  If master moved meanwhile it is merged into
+  gate, fast-forward push to trunk, fast-forward of the main checkout.  If trunk moved meanwhile it is merged into
   integ and only the spot checks run again.  `./x queue add` installs/starts the user service `charmi-queue.service` (charmi.slice, Restart=on-failure, no idle exit); `./x queue status|restart` use systemctl --user (restart after the runner code changes; kill no stray runner by hand).  `./x queue edit LANE --tests "..."` fixes a queued lane's tests; the runner re-reads them live.
 - **Nothing is bounced.**  A conflict only in generated files takes a side and is regenerated.  Any other conflict
   logs `CONFLICT <lane> <files>`; a red stage logs `RED <stage> at <sha> ... (./x why queue)`.  The runner then
@@ -172,9 +172,9 @@ checks, then the full gate, fix the errors with a fixer agent, then merge into m
   last event handled>` in the background, re-armed after each event with that event's timestamp (the line starts
   with it, e.g. `2026-11-16T06:18:05Z`), so an event written while you were re-arming is never missed; `./x queue list` shows the runner, the train, the pending lanes and the
   last events.  Log each LANDED in `waves.txt` as before.
-- **Only the train pushes master.**  Do not merge, gate or push to master by hand, and do not land anything
+- **Only the train pushes the trunk.**  Do not merge, gate or push to trunk by hand, and do not land anything
   "ungated at the user's request" unless the user asks again for that case.
-- **After a landing:** master-ci still runs the full tier on every new master and bisects a RED to a lane's merge
+- **After a landing:** master-ci still runs the full tier on every new trunk and bisects a RED to a lane's merge
   commit; `./x wait --master-ci <sha>` tells you.  A seed is still cut from a GREEN commit (`charmi-seed`).
 - **Keep lanes small and rebased:** a lane rebases (`./x rebase`) and runs `./x preflight` before it is queued;
   the fewer cross-lane surprises reach the train, the fewer fixer rounds.
@@ -187,31 +187,31 @@ steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded b
 1. **Plan:** pick open slices from `docs/checklists/phase11-ergonomics.md` / `phase12-build-tool.md` (per-slice files
    `docs/checklists/phase<id>-*.md`, or a wave plan such as `docs/checklists/w21-backlog-plan.md`). `./x todo` lists
    every checklist with open items and its counts; `./x todo FILE -k LANE` one lane's items.
-2. **Reserve** a block of 10 `D-NNNN` decision numbers per lane (`tools/coord/decisions.py next` checks `origin/master`
+2. **Reserve** a block of 10 `D-NNNN` decision numbers per lane (`tools/coord/decisions.py next` checks `origin/<trunk>`
    AND live branches) and any new error codes (`T0xx`, `D0xx`, `B0xx`, ...). `docs/decisions.md` is `merge=union`, so
    duplicate numbers merge silently.
 3. **Brief** each lane from the template in `charmi-delegate` (swarm form:
    [references/lane-brief.md](references/lane-brief.md)). **Run `ls` on the checklist path before posting.**
-4. **Worktrees:** `/home/user/source/charmi-<lane>`, branch `<lane>`, from origin/master, pushed. The
+4. **Worktrees:** `/home/user/source/charmi-<lane>`, branch `<lane>`, from origin/<trunk>, pushed. The
    `charmi-wip-snapshot.timer` pushes `wip/<lane>` refs.
-5. **Integrate** (the shepherd, or in Claude Code the coordinator through a worker): `integ<N>` from origin/master; `git merge --no-ff` each lane (one merge commit per lane,
+5. **Integrate** (the shepherd, or in Claude Code the coordinator through a worker): `integ<N>` from origin/<trunk>; `git merge --no-ff` each lane (one merge commit per lane,
    so master-ci's bisect can name the lane); fix conflicts there; `./x regen` (`tools/coord/regen.sh`) for goldens and
    VS Code snapshots; tick the finished slices in the phase checklists and in `docs/spec.md` §11. Run the gate
    (`tools/coord/gate.sh` + `tools/coord/gatepush.sh`, or `./x land full`; now: the integration train). It prints
-   `VERIFY full=0 bootstrap=0 <s>` and then `PUSHED <sha>`. An integration branch catches up by merging master, never by
+   `VERIFY full=0 bootstrap=0 <s>` and then `PUSHED <sha>`. An integration branch catches up by merging trunk, never by
    rebasing.
-6. **After landing:** `git -C ~/source/charmi merge --ff-only origin/master`; `tools/coord/publish_o2.sh`; master-ci
+6. **After landing:** `git -C ~/source/charmi merge --ff-only origin/<trunk>`; `tools/coord/publish_o2.sh`; master-ci
    result in `~/.cache/charmi-tmp/master-ci/latest` (`<sha> GREEN|RED ...`); check `CLAUDE.md` is still under 24,000
    bytes.
 7. **Cleanup** (standing approval): run `./x worktrees --prune [--dry-run] [--unmerged-pushed]` (merged clean worktrees and their
    branches; `./x worktrees` lists them; never `git worktree remove` by hand), `./x clean-wave [lanes...]`
    (`tools/coord/clean_wave.py`, remote branches and WIP refs) or delete merged lane
-   and `wip/<lane>` branches only after checking them with `git cherry origin/master B` (no `+` lines) or the ancestor
+   and `wip/<lane>` branches only after checking them with `git cherry origin/<trunk> B` (no `+` lines) or the ancestor
    test. Record names and tips in `~/.local/share/charmi-coord/deleted-branches-<date>.txt` first; list names explicitly
    in `git push origin --delete`; `git update-ref -d refs/wip/<lane>-head` / `-tree`; remove the worktrees. **Keep
    `*-phaseb` branches.**
 8. **Seed refresh + Phase B:** after master-ci is GREEN on the wave, run `./x seed-step` (`tools/coord/seed_step.py`,
-   wrapping `tools/wasm_seed.py`) on that master commit (merge `--no-ff`, never squash). Then rebase (`./x rebase`,
+   wrapping `tools/wasm_seed.py`) on that trunk commit (merge `--no-ff`, never squash). Then rebase (`./x rebase`,
    wrapping `tools/coord/rebase_auto.sh`) and land the deferred `*-phaseb` branches, which use the new features inside
    `charmc/` or `std/`.
 9. Log every event in `waves.txt` (`<UTC> DONE|LANDED|START <lane> tip=<sha> GATE_TESTS=...`) and refresh
@@ -226,7 +226,7 @@ hash) · smoke gate 3.5–7.5 min · full gate + bootstrap 10–13 min · master
 
 - **Seed check compiler:** D-1953 compatibility of `charmc/` and `std/` is checked by `./x preflight` using
   `STAGE1=$(ls -t ~/.cache/charmi-chain/wasm-stage1/*/charmc | head -n1)`, **not** `charmc-O2/latest`. That one is
-  master's compiler and accepts features the seed doesn't.
+  trunk's compiler and accepts features the seed doesn't.
 - **Rebase editor:** `./x rebase` (`tools/coord/rebase_auto.sh`) handles goldens, logs, and
   seed manifests automatically. Manually, the environment sets the editor to `false`, so use
   `GIT_EDITOR=true git rebase --continue`.
@@ -235,6 +235,6 @@ hash) · smoke gate 3.5–7.5 min · full gate + bootstrap 10–13 min · master
 - **Unticked checklists:** lanes sometimes report DONE without ticking items. Verifiers must refuse that.
 - **New repo-root files:** `tools/affected.py` maps unknown paths to every stage. Add new docs-only files to its docs
   rule (as done for `AGENTS.md`).
-- **One gate at a time** on origin/master: run side tasks (e.g. agents-md) before the wave gate, not alongside it.
+- **One gate at a time** on origin/<trunk>: run side tasks (e.g. agents-md) before the wave gate, not alongside it.
 - **Lane-spawned helpers** (e.g. `jobs12m`, `sparse12m`) leave worktrees like `charmi-<lane>-<helper>`. Clean them up
   with the lane.

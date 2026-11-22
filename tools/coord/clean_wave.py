@@ -2,7 +2,7 @@
 """Post-wave branch, WIP-ref, and worktree cleanup (`./x clean-wave`, CLAUDE.md, D-2487).
 
 Implements the mandatory safety checks from `CLAUDE.md` automatically:
-1. Only selects branches whose tip is an ancestor of `--target` (default `origin/master`),
+1. Only selects branches whose tip is an ancestor of `--target` (default `origin/<trunk>`),
    OR whose `git cherry <target> <branch>` output has zero `+` lines (every commit is on master
    by patch ID).  Branches with any unmerged commit are kept and reported.
 2. Archives `scratch/STATE.md` from merged worktrees into `~/.cache/charmi-tmp/state-archive/<wave>/`
@@ -27,12 +27,14 @@ import sys
 import time
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
+from trunk import ORIGIN_TRUNK  # noqa: E402
 if COORD_DIR not in sys.path:
     sys.path.insert(0, COORD_DIR)
 import worktrees  # noqa: E402  (shared worktree state and removal, also `./x worktrees`)
 
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
-PROTECTED = {"master", "main", "green", "HEAD", "integ", "queue", "wip/main", "wip/queue"}
+PROTECTED = {"master", "main", "green", "HEAD", "integ", "queue", "wip/main", "wip/queue"}  # trunk-ok: old and new trunk
 PROTECTED_PREFIXES = ("seed-",)
 PUSH_BATCH = 20  # refs per `git push --delete`: one protected ref fails the whole push, so batches stay small
 SNAPSHOT_GRACE_HOURS = 1.0  # charmi-wip-snapshot writes every 10 minutes while a lane runs
@@ -126,7 +128,7 @@ def in_use_reason(root: str, name: str, branches: dict[str, str], worktrees: tup
     return ""
 
 
-def plan_cleanup(root: str, target_ref: str = "origin/master", remote: str = "origin",
+def plan_cleanup(root: str, target_ref: str = ORIGIN_TRUNK, remote: str = "origin",
                  only_names: list[str] | None = None, now: float | None = None,
                  grace_hours: float = SNAPSHOT_GRACE_HOURS,
                  ) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
@@ -200,7 +202,7 @@ def archive_and_remove_worktrees(
     parent = os.path.dirname(os.path.abspath(root))
     removed: list[str] = []
     for lane in lanes:
-        if lane in ("master", "main", "masterci", "o2", "p8", "libc"):
+        if lane in ("master", "main", "masterci", "o2", "p8", "libc"):  # trunk-ok: old and new trunk
             continue
         wt = os.path.join(parent, f"charmi-{lane}")
         if not os.path.isdir(wt) or os.path.abspath(wt) == os.path.abspath(root):
@@ -227,7 +229,7 @@ def archive_and_remove_worktrees(
 
 def execute_cleanup(
     root: str,
-    target_ref: str = "origin/master",
+    target_ref: str = ORIGIN_TRUNK,
     remote: str = "origin",
     only_names: list[str] | None = None,
     wave_label: str = "",
@@ -287,7 +289,7 @@ def execute_cleanup(
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default="", help="repository root")
-    ap.add_argument("--target", default="origin/master", help="merged target ref (default: origin/master)")
+    ap.add_argument("--target", default=ORIGIN_TRUNK, help=f"merged target ref (default: {ORIGIN_TRUNK})")
     ap.add_argument("--remote", default="origin", help="remote name (default: origin)")
     ap.add_argument("--wave", default="", help="wave label for state archive & deleted-branches log")
     ap.add_argument("--grace-hours", type=float, default=SNAPSHOT_GRACE_HOURS,

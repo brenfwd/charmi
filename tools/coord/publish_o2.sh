@@ -1,5 +1,5 @@
 #!/bin/sh
-# publish_o2.sh: ensure an -O2 charmc of origin/master is built via wasm_build.py and published at
+# publish_o2.sh: ensure an -O2 charmc of origin/<trunk> is built via wasm_build.py and published at
 # ~/.cache/charmi-ci/charmc-O2/<sha>/charmc, with `latest -> <sha>` (D-2482).
 # Reuses the -O2 binary already produced by tests/charmc/wasm_build.py instead of compiling -O2 twice!
 set -e
@@ -10,9 +10,10 @@ P=${CHARMI_O2_CACHE:-$HOME/.cache/charmi-ci/charmc-O2}
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
+. "$S/trunk.sh"
 
 cd "$R" && git fetch -q origin || exit 2
-sha=$(git rev-parse origin/master)
+sha=$(git rev-parse $ORIGIN_TRUNK)
 if [ -x "$P/$sha/charmc" ]; then
     ln -sfn "$sha" "$P/latest"
     echo "publish_o2: $sha already published"

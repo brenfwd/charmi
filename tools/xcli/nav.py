@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 
+from trunk import ORIGIN_TRUNK
 from xcli.common import (
     MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, find_file, git, k_pattern, looks_like_path, missing_file, per_name, print_entries,
     print_range, read_lines, resolve, revision_file, shorten,
@@ -538,9 +539,9 @@ def cmd_changed(args: argparse.Namespace) -> int:
     else:
         args.args = args.args[1:]
     paths = args.args
-    base = given or git("merge-base", "origin/master", "HEAD", cwd=ROOT)
+    base = given or git("merge-base", ORIGIN_TRUNK, "HEAD", cwd=ROOT)
     if not base or not git("rev-parse", "--verify", "--quiet", base + "^{commit}", cwd=ROOT):
-        print(f"no base commit `{given or 'merge-base origin/master HEAD'}`: pass one: ./x changed BASE")
+        print(f"no base commit `{given or 'merge-base {ORIGIN_TRUNK} HEAD'}`: pass one: ./x changed BASE")
         return 1
     if args.diff:
         return print_diff_by_declaration(base, paths, args.k)
@@ -722,7 +723,7 @@ def add_find(sub) -> None:
 def add_changed(sub) -> None:
     ch = sub.add_parser("changed")
     ch.add_argument("args", nargs="*", metavar="[BASE] [paths]",
-                    help="a commit (default: merge-base with origin/master), then paths to restrict to")
+                    help=f"a commit (default: merge-base with {ORIGIN_TRUNK}), then paths to restrict to")
     ch.add_argument("--diff", action="store_true", help="the diff itself, grouped by the declaration each hunk changes")
     ch.add_argument("-k", metavar="PATTERN", help="with --diff: only declarations whose name or signature matches")
     ch.set_defaults(run=cmd_changed)

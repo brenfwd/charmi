@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 
+from trunk import ORIGIN_TRUNK
 from xcli.common import ROOT, dispatch
 
 DEFAULT_SECONDS = 3600
@@ -215,10 +216,10 @@ def wait_for(conditions: list, watcher, seconds: float, clock=time.monotonic, ne
 def master_ci_sha(text: str | None) -> str:
     if text:
         return text
-    done = subprocess.run(["git", "-C", ROOT, "rev-parse", "origin/master"], capture_output=True, text=True, check=False)
+    done = subprocess.run(["git", "-C", ROOT, "rev-parse", ORIGIN_TRUNK], capture_output=True, text=True, check=False)
     sha = done.stdout.strip()
     if not sha:
-        sys.exit("x wait: cannot read origin/master; pass the commit: ./x wait --master-ci SHA")
+        sys.exit(f"x wait: cannot read {ORIGIN_TRUNK}; pass the commit: ./x wait --master-ci SHA")
     return sha
 
 
@@ -279,7 +280,7 @@ def add_wait(sub) -> None:
     w.add_argument("-k", metavar="REGEX", help="the line to wait for (a pattern that does not compile is taken literally)")
     w.add_argument("--pid", type=int, action="append", default=[], metavar="PID", help="wait until the process has exited")
     w.add_argument("--master-ci", nargs="?", const="", metavar="SHA",
-                   help="wait for master-ci's verdict on SHA (default: origin/master); exit 0 GREEN, 1 RED")
+                   help=f"wait for master-ci's verdict on SHA (default: {ORIGIN_TRUNK}); exit 0 GREEN, 1 RED")
     w.add_argument("--all", action="store_true", help="wait for every condition, not the first")
     w.add_argument("--new", action="store_true", help="with -k: only lines written from now on (an event log)")
     w.add_argument("--since", metavar="TIMESTAMP",
