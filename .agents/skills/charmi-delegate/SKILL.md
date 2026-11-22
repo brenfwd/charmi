@@ -17,7 +17,8 @@ lookup of a run).
 
 ## Rules
 
-1. **One landable unit per agent**, under ~100 turns.  Split a slice by checklist item groups when it is bigger;
+1. **One landable unit per agent**, under ~100 turns and 2 h; an XL lane (cross-cutting feature, compiler threading,
+   `charmi fix` work, big codemod) gets ~200 turns and 4 h, and the brief says "XL".  Split a slice by checklist item groups when it is bigger;
    keep together what must be understood together.
 2. **Within the context budget:** ~700k tokens Sonnet, ~600k Opus, ~300k Fable.  Hand off rather than grow past it.
    At the budget an agent finishes any build/test already started, then queues (only if verified) or hands off via
