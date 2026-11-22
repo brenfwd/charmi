@@ -33,7 +33,7 @@ def baseline_modules() -> set[str]:
 class StartupTests(unittest.TestCase):
     def check(self, command: list[str], forbidden: tuple[str, ...]) -> None:
         loaded = modules_after(command)
-        self.assertIn("xcli.common", loaded)
+        self.assertIn("xcore.nav" if "sym" in command else "xcli.charmi_lang", loaded)
         ours = ("xcli", "xcore", "charmi_x")  # Charmi's command modules, the pinned core, the .xcli plugin
         extra = {m for m in loaded if not m.startswith(ours)} - baseline_modules() - {"__main__"}
         self.assertEqual(extra, set(), "standard-library modules beyond the single script's imports")
@@ -41,7 +41,7 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn(name, loaded)
 
     def test_st_does_not_load_the_language_server_or_other_areas(self):
-        self.check(["st"], ("xcli.lsp", "xcli.nav", "xcli.docs", "xcli.build", "xcli.coord", "json", "typing"))
+        self.check(["st"], ("xcli.lsp", "xcore.nav", "xcore.docs", "xcli.docs", "xcli.build", "xcli.coord", "json", "typing"))
 
     def test_sym_loads_only_the_nav_area(self):
         self.check(["sym", "main"], ("xcli.lsp", "xcli.run", "xcli.docs", "xcli.build", "xcli.coord", "json"))

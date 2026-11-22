@@ -1,4 +1,6 @@
-"""./x map | outline | sym | uses | grep | changed: find code with small output."""
+"""x map | outline | at | sym | uses | find | grep | changed: find code with small output, on any language of the
+language table (xcore.lang).  Defaults come from `.xcli/config.toml` `[nav]`: `search` (grep paths), `map` (the
+directory `map` lists), `base` (the ref `changed` compares with)."""
 
 from __future__ import annotations
 
@@ -8,9 +10,12 @@ import re
 import subprocess
 import sys
 
-from xcli.common import (
-    MAX_BODY, MAX_OUTLINE, ROOT, Entry, dispatch, entries_of, find_file, git, k_pattern, looks_like_path, missing_file, per_name, print_entries,
-    print_range, read_lines, resolve, revision_file, shorten,
+import xcore
+from xcore import lang, text as T
+from xcore.cli import dispatch
+from xcore.text import (
+    MAX_BODY, MAX_OUTLINE, Entry, entries_of, find_file, git, k_pattern, looks_like_path, missing_file, per_name,
+    print_entries, print_range, read_lines, resolve, revision_file, setting, shorten,
 )
 
 LINE_RANGE = re.compile(r"(\d+)-(\d+)")
@@ -35,29 +40,32 @@ def print_outline(path: str, label: str, args: argparse.Namespace) -> int:
     if args.k:
         pat = k_pattern(args.k)
         entries = [e for e in entries if pat.search(e.text)]
-    print(f"== {label or os.path.relpath(path, ROOT)} ({len(lines)} lines)")
+    print(f"== {label or os.path.relpath(path, T.ROOT)} ({len(lines)} lines)")
     print_entries(entries)
     return 0
 
 
-SOURCE_GLOBS = ("*.charmi", "*.py")
-ALL_SOURCES = "every tracked *.charmi and *.py file"
-DEFINITION_KEYWORDS = "fn|macro|const|def|class"
+def source_globs() -> list[str]:
+    return list(lang.source_globs())
+
+
+def all_sources() -> str:
+    return "every tracked " + " and ".join(lang.source_globs()) + " file"
 
 
 def definition_pattern(name: str) -> str:
-    return rf"\b({DEFINITION_KEYWORDS}) +{re.escape(name)}\b"
+    return rf"\b({lang.definition_keywords()}) +{re.escape(name)}\b"
 
 
 def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str, int, str]]:
-    """`(path, line, text)` of the tracked source files (`*.charmi`, `*.py`) matching PATTERN: all of them by
+    """`(path, line, text)` of the tracked source files (the languages' source files) matching PATTERN: all of them by
     default, only those under PATHS (directories or files) when given."""
-    specs = list(SOURCE_GLOBS)
+    specs = source_globs()
     if paths:
         specs = []
         for p in paths:
             if os.path.isdir(os.path.join(top, p)):
-                specs += [f":(glob){p}/**/{g}" for g in SOURCE_GLOBS]
+                specs += [f":(glob){p}/**/{g}" for g in source_globs()]
             elif not os.path.exists(os.path.join(top, p)) and not re.search(r"[*?\[]", p):
                 missing_file(p)
             else:
@@ -73,14 +81,14 @@ def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str,
 
 @per_name
 def cmd_sym(args: argparse.Namespace) -> int:
-    hits = [(path, line) for path, line, _ in definition_hits(ROOT, definition_pattern(args.name), args.paths)]
+    hits = [(path, line) for path, line, _ in definition_hits(T.ROOT, definition_pattern(args.name), args.paths)]
     if not hits:
-        print(f"no definition of `{args.name}` under {' '.join(args.paths) or ALL_SOURCES} "
+        print(f"no definition of `{args.name}` under {' '.join(args.paths) or all_sources()} "
               f"(try: git grep -n '{args.name}')")
         return 1
     found: list[tuple[str, list[str], Entry]] = []
     for path, line in hits:
-        full = os.path.join(ROOT, path)
+        full = os.path.join(T.ROOT, path)
         lines = read_lines(full)
         match = [e for e in entries_of(full, lines, consts=True) if e.start == line]
         found.append((full, lines, match[0] if match else Entry(line, 0, lines[line - 1], args.name)))
@@ -90,12 +98,11 @@ def cmd_sym(args: argparse.Namespace) -> int:
     for full, lines, e in found[:30]:
         if show_body and len(found) <= 3:
             print_range(full, lines, e.start, e.end, MAX_BODY)
-            if args.sigs and full.endswith(".charmi"):
-                from xcli import lsp  # the language-server client is loaded only for --sigs
-
-                lsp.print_signatures(ROOT, full, lines, e)
+            language = lang.for_path(full)
+            if args.sigs and language and language.body_signatures:
+                language.body_signatures(T.ROOT, full, lines, e)
         else:
-            print(f"{os.path.relpath(full, ROOT)}:{e.start}-{e.end}\t{shorten(e.text)}")
+            print(f"{os.path.relpath(full, T.ROOT)}:{e.start}-{e.end}\t{shorten(e.text)}")
     if len(found) > 30:
         print(f"({len(found) - 30} more: pass paths to narrow)")
     return 0
@@ -114,7 +121,7 @@ def print_at(path: str, line: int, label: str = "") -> None:
     """The declaration holding `line`: whole when it is short, else its signature line and the lines around `line`.
     `label` replaces the file name in the headers (FILE@REV)."""
     lines = read_lines(path)
-    rel = label or os.path.relpath(path, ROOT)
+    rel = label or os.path.relpath(path, T.ROOT)
     if not 1 <= line <= len(lines):
         sys.exit(f"x at: {rel} has {len(lines)} lines")
     holder = enclosing_entry(entries_of(path, lines, consts=True), line)
@@ -143,7 +150,7 @@ def print_range_at(path: str, first: int, last: int, label: str = "") -> bool:
     An end past the last line is clamped to it (the header shows the real range).  False, after an error line naming
     the target, when the range is bad: FIRST past the end, or LAST before FIRST."""
     lines = read_lines(path)
-    rel = label or os.path.relpath(path, ROOT)
+    rel = label or os.path.relpath(path, T.ROOT)
     if first <= len(lines) <= last:
         last = len(lines)
     if first < 1 or last < first or last > len(lines):
@@ -167,7 +174,7 @@ def revision_copy(spec: str, tmp: str) -> tuple[str, str]:
     if not at:
         return resolve(spec), ""
     found = find_file(file)
-    repo_path = os.path.relpath(found, ROOT) if found else file
+    repo_path = os.path.relpath(found, T.ROOT) if found else file
     return revision_file(rev, repo_path, tmp), f"{repo_path}@{rev}"
 
 
@@ -188,7 +195,7 @@ def cmd_at(args: argparse.Namespace) -> int:
             where, _, tail = spec.rpartition(":")
             span = LINE_RANGE.fullmatch(tail)
             if not where or not (span or tail.isdigit()):
-                sys.exit(f"x at: expected FILE[@REV]:LINE or FILE[@REV]:A-B (e.g. charmc/src/types.charmi@HEAD~3:812), got {spec}")
+                sys.exit(f"x at: expected FILE[@REV]:LINE or FILE[@REV]:A-B (e.g. {setting('nav', 'example', 'src/main.py@HEAD~3:812')}), got {spec}")
             path, label = revision_copy(where, tmp)
             if span:
                 failed |= not print_range_at(path, *map(int, span.groups()), label=label)
@@ -199,19 +206,19 @@ def cmd_at(args: argparse.Namespace) -> int:
 
 def cmd_map(args: argparse.Namespace) -> int:
     """Each source file under a directory: its line count and the first line of its header comment."""
-    base = os.path.join(ROOT, args.dir) if not os.path.isdir(args.dir) else args.dir
+    base = os.path.join(T.ROOT, args.dir) if not os.path.isdir(args.dir) else args.dir
     if not os.path.isdir(base):
         sys.exit(f"x map: no such directory: {args.dir}")
     rows = []
     for folder, dirs, files in os.walk(base):
         dirs[:] = sorted(d for d in dirs if not d.startswith((".", "__")))
         for name in sorted(files):
-            if not name.endswith((".charmi", ".py", ".sh")):
+            if not name.endswith(lang.source_extensions() + (".sh",)):
                 continue
             lines = read_lines(os.path.join(folder, name))
             head = next((line for line in lines[:12] if re.match(r'\s*(//|#(?!!)|""")\s*\S', line)), "")
             head = re.sub(r'^\s*(//[/!]?|#|""")\s*', "", head)
-            rows.append((os.path.relpath(os.path.join(folder, name), ROOT), len(lines), head))
+            rows.append((os.path.relpath(os.path.join(folder, name), T.ROOT), len(lines), head))
     if args.k:
         pat = k_pattern(args.k)
         rows = [r for r in rows if pat.search(r[0]) or pat.search(r[2])]
@@ -223,7 +230,6 @@ def cmd_map(args: argparse.Namespace) -> int:
 
 
 MAX_USES = 60
-HIT_CONTEXT_FILES = (".charmi", ".py", ".md", ".markdown")  # hits show the declaration or heading they are in
 
 
 def enclosing_entry(entries: list[Entry], line: int) -> Entry | None:
@@ -238,7 +244,9 @@ def enclosing_label(entries: list[Entry], line: int) -> str:
     return f"[{holder.name} {holder.start}-{holder.end}] " if holder else ""
 
 
-DEFAULT_SEARCH_PATHS = ["charmc", "std", "tests", "tools", "examples"]
+def search_paths() -> list[str]:
+    """Where `grep` looks without paths: `[nav] search` of the config."""
+    return list(setting("nav", "search", ["."]))
 
 
 MAX_CONTEXT = 20
@@ -254,7 +262,7 @@ class PatternRejected(Exception):
 
 def git_grep_hits(flags: list[str], pattern: str, paths: list[str], rev: str | None = None) -> dict[str, list[tuple[int, str]]]:
     """`git grep -n FLAGS PATTERN [REV] -- PATHS` as {file: [(line, text)]}; raises PatternRejected on an error."""
-    res = subprocess.run(["git", "-C", ROOT, "grep", "-nI", *flags, "-e", pattern, *([rev] if rev else []), "--", *paths],
+    res = subprocess.run(["git", "-C", T.ROOT, "grep", "-nI", *flags, "-e", pattern, *([rev] if rev else []), "--", *paths],
                          capture_output=True, text=True, check=False)
     if res.returncode > 1:
         raise PatternRejected(res.stderr.strip() or f"rc={res.returncode}")
@@ -286,25 +294,37 @@ def grep_with_fallback(interpretations, flags: list[str], pattern: str, paths: l
 @per_name
 def cmd_uses(args: argparse.Namespace) -> int:
     """Every use of NAME, each with the declaration it is in: what `grep -n` then `sed -n` would find."""
-    paths = args.paths or list(SOURCE_GLOBS)
+    paths = args.paths or source_globs()
     hits = grep_with_fallback(FIXED_ONLY, ["-w"], args.name, paths)
-    return print_hits(hits, f"use of `{args.name}`", args.paths or [ALL_SOURCES])
+    return print_hits(hits, f"use of `{args.name}`", args.paths or [all_sources()])
 
 
 FIND_USES = 20
+
+
+def describe_definitions(name: str, paths: list[str]) -> int:
+    """The signature and doc of NAME's definitions: from the first language that can describe them (a compiler or
+    language server), else where each is defined with its first line."""
+    describe = next((lang_.describe for lang_ in lang.source_languages() if lang_.describe), None)
+    if describe:
+        return describe(name, paths)
+    hits = definition_hits(T.ROOT, definition_pattern(name), paths)
+    for path, line, text in hits[:FIND_USES]:
+        print(f"{path}:{line}\t{shorten(text)}")
+    if not hits:
+        print(f"no definition of `{name}`")
+    return 0 if hits else 1
 
 
 @per_name
 def cmd_find(args: argparse.Namespace) -> int:
     """Per name: where it is defined with its signature and doc (the declaration text without a compiler), then its
     uses grouped by declaration (at most FIND_USES): what `sig` and `uses` print, in one call."""
-    from xcli import lsp  # the language-server client is loaded only here
-
     print("-- definition")
-    code = lsp.cmd_sig(argparse.Namespace(name=args.name, paths=args.paths, n=3), ROOT)
-    hits = grep_with_fallback(FIXED_ONLY, ["-w"], args.name, args.paths or list(SOURCE_GLOBS))
+    code = describe_definitions(args.name, args.paths)
+    hits = grep_with_fallback(FIXED_ONLY, ["-w"], args.name, args.paths or source_globs())
     print("-- uses")
-    print_hits(hits, f"use of `{args.name}`", args.paths or [ALL_SOURCES], limit=FIND_USES)
+    print_hits(hits, f"use of `{args.name}`", args.paths or [all_sources()], limit=FIND_USES)
     return code
 
 
@@ -313,7 +333,7 @@ def filtered_pathspecs(paths: list[str], include: list[str], exclude: list[str])
     so the globs narrow the paths instead of adding to them) and cut by `--exclude` globs, each matched at any depth."""
     if include:
         paths = [spec for p in paths for spec in
-                 ([p] if p.startswith(":(") or os.path.isfile(os.path.join(ROOT, p))  # pathspec magic or a named file:
+                 ([p] if p.startswith(":(") or os.path.isfile(os.path.join(T.ROOT, p))  # pathspec magic or a named file:
                   # kept as given, whatever its name
                   else [f":(glob){p.rstrip('/') or '.'}/**/{g}" for g in include])]
     # `**/` matches at any depth; a glob pathspec does not match below a directory it names, so `/**` too
@@ -328,9 +348,9 @@ def keep_matching(hits: dict[str, list[tuple[int, str]]], pattern: str) -> dict[
         sys.exit(f"x grep: bad -k pattern: {e}")
     kept: dict[str, list[tuple[int, str]]] = {}
     for path, rows in hits.items():
-        full = os.path.join(ROOT, path)
+        full = os.path.join(T.ROOT, path)
         lines = read_lines(full)
-        entries = entries_of(full, lines, consts=True) if path.endswith(HIT_CONTEXT_FILES) else []
+        entries = entries_of(full, lines, consts=True) if path.endswith(lang.entry_extensions()) else []
         for line, text in rows:
             holder = enclosing_entry(entries, line)
             declaration = lines[holder.start - 1] if holder else ""
@@ -364,7 +384,7 @@ def closest_names(pattern: str, specs: list[str]) -> list[str]:
     words = IDENTIFIER.findall(pattern)
     if not words:
         return []
-    res = subprocess.run(["git", "-C", ROOT, "grep", "-ohIE", IDENTIFIER.pattern, "--", *specs],
+    res = subprocess.run(["git", "-C", T.ROOT, "grep", "-ohIE", IDENTIFIER.pattern, "--", *specs],
                          capture_output=True, text=True, check=False)
     known = sorted(set(res.stdout.split()))
     return difflib.get_close_matches(max(words, key=len), known, n=CLOSEST_NAMES, cutoff=0.6)
@@ -375,9 +395,9 @@ def first_declarations(hits: dict[str, list[tuple[int, str]]], count: int) -> li
     found: list[tuple[str, int]] = []
     seen: set[tuple[str, int]] = set()
     for path, rows in sorted(hits.items(), key=lambda kv: -len(kv[1])):
-        if not path.endswith(HIT_CONTEXT_FILES):
+        if not path.endswith(lang.entry_extensions()):
             continue
-        full = os.path.join(ROOT, path)
+        full = os.path.join(T.ROOT, path)
         entries = entries_of(full, read_lines(full), consts=True)
         for line, _ in rows:
             holder = enclosing_entry(entries, line)
@@ -398,12 +418,11 @@ def grep_one(args: argparse.Namespace, pattern: str, paths: list[str], specs: li
         with tempfile.TemporaryDirectory() as tmp:  # the hit files as of REV, where the declarations are read from
             for path in hits:
                 revision_file(args.rev, path, tmp)
-            global ROOT
-            saved, ROOT = ROOT, tmp
+            saved, T.ROOT = T.ROOT, tmp
             try:
                 return print_grep(args, pattern, hits, paths, specs)
             finally:
-                ROOT = saved
+                T.ROOT = saved
     return print_grep(args, pattern, hits, paths, specs)
 
 
@@ -430,7 +449,7 @@ def print_grep(args: argparse.Namespace, pattern: str, hits: dict[str, list[tupl
 def cmd_grep(args: argparse.Namespace) -> int:
     """A regex search grouped by file, each hit with its declaration; several patterns (`-e`): one block each."""
     patterns, given = grep_patterns(args)
-    paths = given or DEFAULT_SEARCH_PATHS + ["docs"]
+    paths = given or search_paths()
     specs = filtered_pathspecs(paths, args.include, args.exclude)
     codes = []
     for i, pattern in enumerate(patterns):
@@ -471,9 +490,9 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
                   + ", ".join(f"{p} ({len(r)})" for p, r in rest[:12]) + (" ..." if len(rest) > 12 else "")
                   + "; pass a path to see them)")
             break
-        full = os.path.join(ROOT, path)
+        full = os.path.join(T.ROOT, path)
         lines = read_lines(full)
-        entries = entries_of(full, lines, consts=True) if path.endswith(HIT_CONTEXT_FILES) else []
+        entries = entries_of(full, lines, consts=True) if path.endswith(lang.entry_extensions()) else []
         print(f"{path} ({len(rows)})")
         last_printed = 0
         hit_lines = {line for line, _ in rows}
@@ -493,7 +512,7 @@ def print_hits(hits: dict[str, list[tuple[int, str]]], what: str, paths: list[st
             print(f"  +{len(rows) - (limit - shown)} more in {path}")
         shown += len(rows)
     if before or after:
-        print("(context lines are marked N-; the whole declaration: ./x at FILE:LINE)")
+        print(f"(context lines are marked N-; the whole declaration: {xcore.PROG} at FILE:LINE)")
     return 0
 
 
@@ -505,7 +524,7 @@ MAX_TOUCHED = 12
 def changed_lines(base: str, paths: list[str] = ()) -> dict[str, list[int]]:
     """{file: new-side line numbers} that differ from `base` in the working tree (tracked files)."""
     out = git("-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", base, "--",
-              *paths, cwd=ROOT)
+              *paths, cwd=T.ROOT)
     lines_of: dict[str, list[int]] = {}
     current = ""
     for row in out.split("\n"):
@@ -521,31 +540,36 @@ def changed_lines(base: str, paths: list[str] = ()) -> dict[str, list[int]]:
 
 def touched_declarations(path: str, lines: list[int]) -> list[Entry]:
     """The innermost declarations holding the changed `lines` of `path`, in file order."""
-    full = os.path.join(ROOT, path)
-    if not os.path.isfile(full) or not path.endswith((".charmi", ".py", ".md")):
+    full = os.path.join(T.ROOT, path)
+    if not os.path.isfile(full) or not path.endswith(lang.entry_extensions()):
         return []
     entries = entries_of(full, read_lines(full), consts=True)
     holders = {id(e): e for e in (enclosing_entry(entries, n) for n in lines) if e}
     return sorted(holders.values(), key=lambda e: e.start)
 
 
+def base_ref() -> str:
+    """The ref `changed` compares with: `[nav] base` of the config."""
+    return setting("nav", "base", "origin/main")
+
+
 def cmd_changed(args: argparse.Namespace) -> int:
     """For a reviewer: the files changed since BASE with +/- counts and the declarations touched."""
     given = args.args[0] if args.args else ""
-    if given and not git("rev-parse", "--verify", "--quiet", given + "^{commit}", cwd=ROOT) and (
-            os.path.exists(os.path.join(ROOT, given)) or os.path.exists(given)):
-        given = ""  # `./x changed PATH...`: the base is the default
+    if given and not git("rev-parse", "--verify", "--quiet", given + "^{commit}", cwd=T.ROOT) and (
+            os.path.exists(os.path.join(T.ROOT, given)) or os.path.exists(given)):
+        given = ""  # `x changed PATH...`: the base is the default
     else:
         args.args = args.args[1:]
     paths = args.args
-    base = given or git("merge-base", "origin/master", "HEAD", cwd=ROOT)
-    if not base or not git("rev-parse", "--verify", "--quiet", base + "^{commit}", cwd=ROOT):
-        print(f"no base commit `{given or 'merge-base origin/master HEAD'}`: pass one: ./x changed BASE")
+    base = given or git("merge-base", base_ref(), "HEAD", cwd=T.ROOT)
+    if not base or not git("rev-parse", "--verify", "--quiet", base + "^{commit}", cwd=T.ROOT):
+        print(f"no base commit `{given or f'merge-base {base_ref()} HEAD'}`: pass one: {xcore.PROG} changed BASE")
         return 1
     if args.diff:
         return print_diff_by_declaration(base, paths, args.k)
     stats = [r.split("\t") for r in
-             git("-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base, "--", *paths, cwd=ROOT).split("\n")
+             git("-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", base, "--", *paths, cwd=T.ROOT).split("\n")
              if r]
     lines_of = changed_lines(base, paths)
     print(f"{len(stats)} files changed since {base[:8]}")
@@ -568,7 +592,7 @@ TOP_LEVEL = "(outside any declaration)"
 def diff_hunks(base: str, paths: list[str]) -> dict[str, list[tuple[int, list[str]]]]:
     """{file: [(first changed new-side line, hunk body lines)]} of the working tree against `base` (no context lines; the `@@` header of each stays)."""
     out = git("-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames",
-              base, "--", *paths, cwd=ROOT)
+              base, "--", *paths, cwd=T.ROOT)
     hunks: dict[str, list[tuple[int, list[str]]]] = {}
     current = ""
     body: list[str] | None = None
@@ -606,8 +630,8 @@ def print_diff_by_declaration(base: str, paths: list[str], pattern: str | None) 
     pat = k_pattern(pattern) if pattern else None
     groups: list[tuple[str, list[str]]] = []
     for path, found in diff_hunks(base, paths).items():
-        full = os.path.join(ROOT, path)
-        known = os.path.isfile(full) and path.endswith((".charmi", ".py", ".md"))
+        full = os.path.join(T.ROOT, path)
+        known = os.path.isfile(full) and path.endswith(lang.entry_extensions())
         entries = entries_of(full, read_lines(full), consts=True) if known else []
         by_label: dict[str, list[str]] = {}
         for line, body in found:
@@ -669,7 +693,7 @@ def add_at(sub) -> None:
 
 def add_map(sub) -> None:
     m = sub.add_parser("map")
-    m.add_argument("dir", nargs="?", default="charmc/src")
+    m.add_argument("dir", nargs="?", default=setting("nav", "map", "."))
     m.add_argument("-k", metavar="PATTERN")
     m.set_defaults(run=cmd_map)
 
@@ -706,7 +730,7 @@ def add_grep(sub) -> None:
                    help=f"show at most N hits (default {MAX_USES}); the rest as per-file counts")
     for flag, dest in (("-A", "after"), ("-B", "before"), ("-C", "context")):
         g.add_argument(flag, dest=dest, type=int, default=0, metavar="N",
-                       help=f"{flag} N: N context lines per hit (at most {MAX_CONTEXT}); `./x at FILE:LINE` shows more")
+                       help=f"{flag} N: N context lines per hit (at most {MAX_CONTEXT}); `{xcore.PROG} at FILE:LINE` shows more")
     for flag in ("-n", "-r", "-R", "-E", "-H"):  # already what this command does; accepted so habits do not fail
         g.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
     g.set_defaults(run=cmd_grep)
@@ -722,7 +746,7 @@ def add_find(sub) -> None:
 def add_changed(sub) -> None:
     ch = sub.add_parser("changed")
     ch.add_argument("args", nargs="*", metavar="[BASE] [paths]",
-                    help="a commit (default: merge-base with origin/master), then paths to restrict to")
+                    help=f"a commit (default: merge-base with {base_ref()}), then paths to restrict to")
     ch.add_argument("--diff", action="store_true", help="the diff itself, grouped by the declaration each hunk changes")
     ch.add_argument("-k", metavar="PATTERN", help="with --diff: only declarations whose name or signature matches")
     ch.set_defaults(run=cmd_changed)

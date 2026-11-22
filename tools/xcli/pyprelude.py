@@ -16,7 +16,8 @@ import re
 import subprocess
 import urllib.parse
 
-from xcli import edit, lsp as lspq, nav, scope
+from xcli import edit, lsp as lspq, scope
+from xcore import nav
 from xcli.common import ROOT as _ROOT, entries_of, pick_compiler
 from xcli.edit import EditError
 
@@ -283,12 +284,12 @@ def search(flags: list[str], pattern: str, paths: list[str]) -> list[tuple[str, 
 
 @api("grep(regex, *paths) -> [(path, line, text)]", "git-grep hits (extended regex; default charmc std tests tools examples docs)")
 def grep(regex: str, *paths: str) -> list[tuple[str, int, str]]:
-    return search(["-E"], regex, list(paths) or nav.DEFAULT_SEARCH_PATHS + ["docs"])
+    return search(["-E"], regex, list(paths) or nav.search_paths())
 
 
 @api("uses(name, *paths) -> [(path, line, text)]", "whole-word uses of name in tracked *.charmi and *.py")
 def uses(name: str, *paths: str) -> list[tuple[str, int, str]]:
-    return search(["-w", "-F"], name, list(paths) or list(nav.SOURCE_GLOBS))
+    return search(["-w", "-F"], name, list(paths) or nav.source_globs())
 
 
 @api("sym(name, *paths) -> [(path, start, end, text)]", "the definitions of name")

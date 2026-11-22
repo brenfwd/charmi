@@ -21,7 +21,7 @@ class Command:
         self.usage = usage  # what follows `./x ` in the help
         self.help = help  # the right column; a newline continues on the next line
         self.group = group
-        self.module = module  # handler module: xcli.<module>.main(name, argv)
+        self.module = module  # handler module: xcli.<module>, or a dotted path (xcore.nav), with main(name, argv)
         self.needs_slice = needs_slice  # re-exec inside charmi.slice first (gate, land and queue open two scopes)
         self.aliases = aliases
 
@@ -75,15 +75,15 @@ COMMANDS = (
             "coord"),
     Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME", "Fetch vendored dependencies (third_party/deps.toml): sha256-checked, cached by checksum", COORD,
             "coord"),
-    Command("map", "map [DIR] [-k PAT]", "Files of DIR (default charmc/src): line counts and header summaries", NAV, "nav"),
+    Command("map", "map [DIR] [-k PAT]", "Files of DIR (default charmc/src): line counts and header summaries", NAV, "xcore.nav"),
     Command("outline", "outline FILE [A-B] [-k PAT] [--rev REF]",
             "Declarations (or Markdown headings) of a file with line ranges; A-B: only those in those lines", NAV,
-            "nav"),
+            "xcore.nav"),
     Command("at", "at FILE[@REV]:LINE|FILE[@REV]:A-B [...] [--rev REF]",
-            "The declaration holding each line (whole if <= 80 lines, else signature + 25 lines around it); A-B: those lines (max 200, then the outline of the rest); @REV: the file as of that commit (instead of git show REV:FILE | sed)", NAV, "nav"),
+            "The declaration holding each line (whole if <= 80 lines, else signature + 25 lines around it); A-B: those lines (max 200, then the outline of the rest); @REV: the file as of that commit (instead of git show REV:FILE | sed)", NAV, "xcore.nav"),
     Command("sym", "sym NAME [paths...] [--sigs]",
             "Where NAME is defined; prints the body when there is one definition (--sigs: and what it calls)", NAV,
-            "nav"),
+            "xcore.nav"),
     Command("sig", "sig NAME [paths...]",
             "Signature, kind and doc comment of NAME's definitions, from the language server", NAV, "lsp",
             needs_slice=True),
@@ -93,7 +93,7 @@ COMMANDS = (
     Command("def", "def FILE:LINE[:WORD]", "The same, and where each name is defined (methods and Self resolved)", NAV,
             "lsp",
             needs_slice=True),
-    Command("uses", "uses NAME [paths...]", "Every use of NAME, each with the declaration it is in", NAV, "nav"),
+    Command("uses", "uses NAME [paths...]", "Every use of NAME, each with the declaration it is in", NAV, "xcore.nav"),
     Command("todo", "todo [CHECKLIST]",
             "Open items of a checklist (11c, phase12a, a path); no argument: all with open items", NAV, "docs"),
     Command("st", "st", "One screen of lane state: branch, commits, dirty files, compiler, last gate", NAV, "run"),
@@ -104,16 +104,16 @@ COMMANDS = (
             NAV, "run"),
     Command("d", "d D-1479 [...] | -k PAT [--rev REF]", "Print decisions by number, or search decision titles; --rev: as of a branch", NAV, "docs"),
     Command("doc", "doc NAME [heading... | -k REGEX]", "One section of docs/NAME.md (spec, internals, std, ...); no heading lists them",
-            NAV, "docs"),
+            NAV, "xcore.docs"),
     Command("grep", "grep [-i] [-F] [-w] [-l|-c] [-m N] [-k PAT] [--rev REF] [--at [N]] [--include GLOB] [--exclude GLOB] REGEX|-e RE [-e RE...] [paths...]",
             "Regex search grouped by file, each hit with its declaration, capped at ~60 hits; -l/-c (exclusive) list "
             "files, most hits first; -k keeps hits whose line or declaration matches PAT; --at [N]: then the first N (3) declarations "
-            "hit; -e repeated: one block per pattern; no match: closest names; --rev REF: another branch or commit (no git show | grep)", NAV, "nav"),
+            "hit; -e repeated: one block per pattern; no match: closest names; --rev REF: another branch or commit (no git show | grep)", NAV, "xcore.nav"),
     Command("find", "find NAME [NAME...] [paths...]",
             "Per name in one call: definition range + signature/doc (declaration text without a compiler) + uses "
-            "grouped by declaration (max 20)", NAV, "nav"),
+            "grouped by declaration (max 20)", NAV, "xcore.nav"),
     Command("changed", "changed [BASE] [paths] [--diff [-k PAT]]",
-            "Files changed since BASE (default: merge-base with origin/master): +/- and declarations; --diff: the diff grouped by declaration (instead of git diff | head)", NAV, "nav"),
+            "Files changed since BASE (default: merge-base with origin/master): +/- and declarations; --diff: the diff grouped by declaration (instead of git diff | head)", NAV, "xcore.nav"),
     Command("sub", "sub [-a] FILE OLD NEW [...]",
             "Checked literal replace: each OLD must occur once (-a: all); all pairs match or nothing is written;\n"
             "`<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin; `-f FILE` repeats for several files", NAV, "edit"),
@@ -123,7 +123,7 @@ COMMANDS = (
             NAV, "py", needs_slice=True),
     Command("q", "q [-t SECS] <cmd...>",
             "Run an ./x subcommand (or `-- command`) with output in build/q/*.log;\n"
-            "print only exit status, failure lines and the tail", NAV, "run"),
+            "print only exit status, failure lines and the tail", NAV, "xcore.q"),
     Command("wait", "wait FILE... [-k REGEX] | --pid PID | --master-ci [SHA]",
             "Wake when a file has a matching line, a process has exited, or master-ci has a verdict\n"
             "(inotify, no polling; exit 124 on a timeout); run it in the background", NAV, "wait"),

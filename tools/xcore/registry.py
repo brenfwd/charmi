@@ -54,6 +54,20 @@ class Api:
         `command.meta` asks for it).  It may replace the process (`os.execvp`) or return to let the handler run."""
         self._registry.hooks.append(hook)
 
+    def language(self, language) -> None:
+        """Add a language (xcore.lang.Language) to the table that outline, at, grep, sym, find, changed and map read:
+        its declarations, definition keywords and signature printers."""
+        from xcore import lang
+
+        lang.register(language)
+
+    def configure_q(self, runner=None, notes=None, failure_patterns=()) -> None:
+        """Tune `x q` (xcore.q.configure): `runner(command) -> argv` says how a command line is run, `notes` maps an
+        exit code to text for the status line, `failure_patterns` are regexes of failure lines in your tools' logs."""
+        from xcore import q
+
+        q.configure(runner, notes, tuple(failure_patterns))
+
     def add_path(self, path: str) -> None:
         """Put a directory of the project on `sys.path` (relative paths are from the project root)."""
         full = os.path.join(self.project.root, path)
