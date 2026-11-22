@@ -38,6 +38,7 @@ charmc/src/staticlink.charmi) and adds its ``lib`` directory to a link of ``@lin
 from __future__ import annotations
 
 import glob
+import functools
 import hashlib
 import os
 import shutil
@@ -51,6 +52,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (the pins live in third_party/deps.toml)
+import _common  # noqa: E402
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: clang, ar, libc recipe)
 import staticlink  # noqa: E402
@@ -67,8 +69,7 @@ OS_TARGETS = ("linux", "macos", WASM32)
 BASE_FLAGS = ("-O2", "-fPIC")
 
 
-def die(text: str) -> None:
-    sys.exit("cdep_build: " + text)
+die = functools.partial(_common.die, "cdep_build")
 
 
 def cache_root(override: str = "") -> str:

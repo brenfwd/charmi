@@ -1,6 +1,7 @@
 #!/bin/sh
 # push.sh GATE_OUTPUT  (LANE=NAME or cwd inside worktree): push gated HEAD to origin/master.
 # Uses optimistic rebase + regen when origin/master moved unless both refreshed the wasm seed.
+set -eu
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH

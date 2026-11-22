@@ -21,12 +21,13 @@ import os
 import re
 import subprocess
 import sys
-import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hook_common  # noqa: E402
 
 LOG = os.path.expanduser("~/.local/state/charmi-shell-edit-hook.log")
 MARKER = re.compile(r"#\s*x-ok:\s*(\S.*)")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", re.DOTALL)
-LEADING_CD = re.compile(r"^\s*cd\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)")
 SED_OR_PERL = re.compile(
     # a quoted script is one word even when it holds `;` (sed 's/a/b/; s/c/d/' FILE)
     r"(?:^|[;&|(]|\s)(?P<tool>sed|perl)\s+(?P<args>(?:'[^']*'|\"(?:[^\"\\]|\\.)*\"|\\[;&|]|[^;&|\n'\"])*)")
@@ -42,12 +43,12 @@ STRING_LITERAL = re.compile(r"'([^'\n\\]{1,300})'|\"([^\"\n\\]{1,300})\"")
 QUOTED_OR_WORD = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|\S+")
 
 
-def git(directory: str, *argv: str) -> tuple[int, str]:
-    try:
-        done = subprocess.run(["git", "-C", directory, *argv], capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return 1, ""
-    return done.returncode, done.stdout.strip()
+git = hook_common.git
+base_directory = hook_common.base_directory
+
+
+def log(kind: str, message: str, command: str) -> None:
+    hook_common.log(LOG, kind, message, command)
 
 
 def worktree_of(path: str) -> str:
@@ -82,15 +83,6 @@ def has_subcommand(top: str, name: str) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return re.search(rf"^\s*\./x {re.escape(name)}\b", done.stdout, re.MULTILINE) is not None
-
-
-def base_directory(command: str, cwd: str) -> str:
-    """Where the command's relative paths start: its leading `cd DIR &&`, else the session's directory."""
-    m = LEADING_CD.match(command)
-    if not m:
-        return cwd
-    target = os.path.expanduser(m.group(1).strip("'\""))
-    return target if os.path.isabs(target) else os.path.join(cwd, target)
 
 
 def resolve(word: str, base: str) -> str:
@@ -181,23 +173,12 @@ def verdict(command: str, cwd: str) -> tuple[str, str]:
     )
 
 
-def log(kind: str, message: str, command: str) -> None:
-    try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as f:
-            first = message.split("\n")[0]
-            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {kind} {first} | {command[:300]!r}\n")
-    except OSError:
-        pass
-
-
 def main() -> int:
     mode = os.environ.get("CHARMI_SHELL_EDIT_HOOK", "deny")
     if mode == "off":
         return 0
-    try:
-        payload = json.load(sys.stdin)
-    except ValueError:
+    payload = hook_common.read_payload(LOG)
+    if payload is None:
         return 0
     if payload.get("tool_name") != "Bash":
         return 0
