@@ -1308,13 +1308,13 @@ class ShardTests(unittest.TestCase):
     SHARDS = {"CHARMI_CODEGEN_SHARDS": "1"}
     WHOLE = {"CHARMI_CODEGEN_SHARDS": "0"}
 
-    def build(self, lab: Lab, env: dict[str, str], cache: bool = True) -> Run:
+    def build(self, lab: Lab, env: dict[str, str], cache: bool = True, flags: list[str] | None = None) -> Run:
         """A build without ``--emit-llvm`` (which keeps one module), the executable run."""
         out = lab.path("out")
         shutil.rmtree(out, ignore_errors=True)
         os.makedirs(out)
         exe = os.path.join(out, "exe")
-        r = lab.charmi(["build", "-o", exe, "--error-format=short"], cache=cache, env=env)
+        r = lab.charmi(["build", "-o", exe, "--error-format=short"] + (flags or []), cache=cache, env=env)
         self.assertEqual(r.rc, 0, r.err)
         p = subprocess.run([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         r.program = f"{p.returncode}\n{p.stdout}{p.stderr}"
@@ -1350,13 +1350,13 @@ class ShardTests(unittest.TestCase):
         lab = Lab(self)
         built = {}
         for threads in ("1", "4"):
-            r = self.build(lab, {**self.SHARDS, "CHARMI_CODEGEN_THREADS": threads}, cache=False)
+            r = self.build(lab, self.SHARDS, cache=False, flags=["--threads", threads])
             self.assertEqual(r.program, "0\n" + EXPECT)
             self.assertGreater(r.count("shard_misses"), 2)
             self.assertEqual((r.count("shard_hits"), r.count("obj_misses")), (0, 0))
             built[threads] = self.exe_hash(lab)
         self.assertEqual(built["1"], built["4"])
-        cached = self.build(lab, {**self.SHARDS, "CHARMI_CODEGEN_THREADS": "3"})
+        cached = self.build(lab, self.SHARDS, flags=["--threads", "3"])
         self.assertEqual(cached.count("obj_misses"), 1)
         self.assertEqual(self.exe_hash(lab), built["1"])
 
