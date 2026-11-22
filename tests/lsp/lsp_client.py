@@ -418,13 +418,10 @@ def charmc_check(path: str, cwd: str | None = None, timeout: float = 300) -> lis
     return out
 
 
-# The server's fmt findings (plugin and built-in rules), and the codes `charmc check` gives the same findings.
-# The check lints only an error-free program of the package around its working directory, the server every package
-# file it opens, so a comparison of the compiler's own diagnostics leaves both out.
-FMT_SOURCE = "charmi-fmt"
-FMT_CODES = ("W009", "D030")
 
-
-def compiler_diagnostics(diags: list) -> list:
-    """The published diagnostics `diags` without the server's fmt findings."""
-    return [d for d in diags if d.get("source") != FMT_SOURCE]
+def check_code(d: dict) -> str | None:
+    """The code of the published diagnostic `d` as `charmc check` gives it: a fmt finding (source
+    `charmi-fmt`, the rule's name as its code) is W009, or D030 when it is an error."""
+    if d.get("source") != "charmi-fmt":
+        return d.get("code")
+    return "D030" if d.get("severity") == 1 else "W009"
