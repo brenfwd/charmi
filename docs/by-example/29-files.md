@@ -21,9 +21,9 @@ pub fn main(env: Env) !void {
     var opts = OpenOptions.new()
     opts.append = true
     var f = File.open_with(fs, "notes.txt", opts)?  // a `File` is linear: it must be closed
-    defer f.close()  // closes it if a `?` below leaves early
+    errdefer f.close()  // closes it if a `?` below leaves early
     f.println("gamma {}", 3)?  // a `File` is a writer like stdout
-    f.close()?  // close by hand to see the error; this disarms the `defer`
+    f.close()?  // the success path closes it and sees `close()`'s error
 
     var text = String.init(env.allocator())
     defer text.deinit()
@@ -34,7 +34,7 @@ pub fn main(env: Env) !void {
     fs.create_dir("notes.d")?
     fs.write_file("notes.d/one.txt", "1")?
     var dir = fs.read_dir("notes.d")?  // a `Dir` is linear too
-    defer dir.close()
+    errdefer dir.close()
     for try e in &mut dir { out.println("entry: {}", e.name())? }  // `next` can fail: `try` passes its error on
     dir.close()?
     fs.remove_file("notes.d/one.txt")?
@@ -62,8 +62,8 @@ missing.txt: not found
 ```
 
 - `File.open`, `File.create` and `File.open_with(fs, path, opts)` return a `File` that must be closed.
-- `defer f.close()` closes it on every path but drops `close()`'s error. Closing by hand with `f.close()?` reports
-  the error, and disarms the `defer`.
+- `close()` can fail, so `defer f.close()` is an error (`T076`: the error would be lost).  Close on the success path
+  with `f.close()?` and add `errdefer f.close()` for the early exits; `defer _ = f.close()` drops the error on purpose.
 - Test what went wrong with `e.kind().is(ErrorKind.NotFound)`.
 - `io.BufWriter` and `io.BufReader` add buffering; `fs.path` joins and splits paths; `Dir` lists a directory.
 

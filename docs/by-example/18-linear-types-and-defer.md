@@ -85,7 +85,8 @@ second call failed: true
   there is nothing to release after it.  Using `rx` after the loop is `L002`; to keep it, iterate `&mut rx` and close
   it yourself.
 - `errdefer` runs only when the function returns an error. Use it for work that must be undone only on failure
-  (rolling back a partial write), not for releasing.
+  (rolling back a partial write), and for a release that can fail (`File.close`): a `defer` must not drop an `E!T`
+  (`T076`), so close by hand with `f.close()?` on the success path and `errdefer f.close()` covers the `?`s.
 - `defer { .. }` with a block may mention only plain (non-linear) values, for logging and the like.
 - Collections, `String`, `File`, sockets and `Env` itself are linear. Plain values (numbers, slices, references)
   are free and need nothing.

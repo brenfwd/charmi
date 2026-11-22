@@ -187,6 +187,81 @@ class DeadReleaseTest(Shared, unittest.TestCase):
         self.assertEqual([d["code"] for d in doc.diagnostics], [])
 
 
+# T076: a `defer` that would drop a call's `E!T`, in the call form and inside a block.
+DROPS = """\
+const CloseError = enum { Io }
+
+fn close(fd: i32) CloseError!void {
+    if fd < 0 { return Err(CloseError.Io) }
+    Ok()
+}
+
+fn call_form() {
+    defer close(1)
+}
+
+fn block_form() {
+    defer { close(2) }
+}
+
+fn handled() CloseError!void {
+    defer close(3)
+    close(3)?
+    Ok()
+}
+
+pub fn main() void {}
+"""
+
+
+class DeferDropsErrorTest(Shared, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = cls.start()
+        cls.doc = Doc(cls.client, "new_features_t076.charmi", DROPS)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.client.shutdown_and_exit()
+
+    def titles(self, d: dict) -> list:
+        return [a["title"] for a in self.client.request("textDocument/codeAction", {
+            "textDocument": {"uri": self.doc.uri}, "range": d["range"], "context": {"diagnostics": [d]}})]
+
+    def fixed(self, d: dict, title: str = "Drop the error on purpose (`_ =`)") -> str:
+        acts = self.client.request("textDocument/codeAction", {
+            "textDocument": {"uri": self.doc.uri}, "range": d["range"], "context": {"diagnostics": [d]}})
+        acts = [a for a in acts if a["title"] == title]
+        self.assertEqual(len(acts), 1)
+        return apply_edits(DROPS, acts[0]["edit"]["changes"][self.doc.uri])
+
+    def t076(self) -> list:
+        return [d for d in self.doc.diagnostics if d.get("code") == "T076"]
+
+    def test_errdefer_offered_only_when_the_success_path_has_the_question_mark(self):
+        call, block, handled = self.t076()
+        errdefer = "Use `errdefer` (the success path already runs `?`)"
+        self.assertNotIn(errdefer, self.titles(call))
+        self.assertNotIn(errdefer, self.titles(block))
+        self.assertIn("    errdefer close(3)\n    close(3)?\n", self.fixed(handled, errdefer))
+
+    def test_t076_is_an_error_at_each_call_with_help(self):
+        found = self.t076()
+        self.assertEqual(len(found), 3, self.doc.diagnostics)
+        self.assertEqual({d["severity"] for d in found}, {1})
+        self.assertIn("errdefer close(1)", found[0]["message"])
+
+    def test_drop_on_purpose_fixes_are_clean(self):
+        call, block, handled = self.t076()
+        self.assertIn("defer _ = close(1)", self.fixed(call))
+        self.assertIn("defer { _ = close(2) }", self.fixed(block))
+        self.assertIn("defer _ = close(3)", self.fixed(handled))
+        text = DROPS.replace("defer close(1)", "defer _ = close(1)").replace("{ close(2) }", "{ _ = close(2) }")
+        text = text.replace("defer close(3)", "errdefer close(3)")
+        doc = Doc(self.client, "new_features_t076_fixed.charmi", text)
+        self.assertEqual([d["code"] for d in doc.diagnostics], [])
+
+
 class HelpTextTest(Shared, unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

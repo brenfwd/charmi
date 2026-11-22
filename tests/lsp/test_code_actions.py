@@ -194,6 +194,14 @@ class CodeActionTest(unittest.TestCase):
         # `Mutex(Buf).deinit()` needs a disposable `Buf`: the check rejects the generated body.
         self.assertEqual(self.actions_at("const Guarded", 6), [])
 
+    def titles_at(self, src: str, needle: str) -> list:
+        CodeActionTest.n += 1
+        uri = uri_for(f"code_actions_titles_{self.n}.charmi")
+        self.c.open(uri, src)
+        pos = offset_to_pos(src, src.index(needle))
+        return [a["title"] for a in self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})]
+
     def check_doc_fix(self, src: str, needle: str, expected_title: str, expect_clean: bool = True, delta: int = 0) -> tuple[str, list]:
         CodeActionTest.n += 1
         uri = uri_for(f"code_actions_extra_{self.n}.charmi")
@@ -234,8 +242,8 @@ class CodeActionTest(unittest.TestCase):
             "}\n"
             "pub fn main() void {}\n"
         )
-        text, _ = self.check_doc_fix(src, "let f = File", "Add `defer f.close()`", expect_clean=False)
-        self.assertIn("    let f = File { fd: 1 }\n    defer f.close()\n    return Ok()\n", text)
+        # `defer f.close()` would drop `close()`'s error (T076): the success path closes with `?` instead.
+        self.assertNotIn("Add `defer f.close()`", self.titles_at(src, "return Ok()"))
         text_ret, _ = self.check_doc_fix(src, "return Ok()", "Release `f` before this `return`", expect_clean=False)
         self.assertIn("    f.close()?\n    return Ok()\n", text_ret)
         # Non-fallible function `no_err` must NOT be offered `Release g before this return` (`g.close()?` fails to check).
