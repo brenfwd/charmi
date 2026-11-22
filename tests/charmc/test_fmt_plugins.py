@@ -288,7 +288,7 @@ class ManifestTests(Tmp):
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nnope = "lint"\nunwrap = "loud"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
-        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `nope`, which no fmt plugin defines\n"
+        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `nope`, which no built-in rule or fmt plugin defines\n"
                                    "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
                                    "charmi.toml:9: error: `fmt.rules.unwrap` is \"loud\"\n"
                                    "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n")
@@ -298,11 +298,11 @@ class ManifestTests(Tmp):
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         known = "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
-        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `unwrapp`, which no fmt plugin defines\n"
+        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `unwrapp`, which no built-in rule or fmt plugin defines\n"
                          "  help: did you mean `unwrap`?\n" + known +
                          "charmi.toml:9: error: `fmt.rules.nope` is \"loud\"\n"
                          "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n"
-                         "charmi.toml:10: error: `[fmt.rules]` names `other`, which no fmt plugin defines\n" + known)
+                         "charmi.toml:10: error: `[fmt.rules]` names `other`, which no built-in rule or fmt plugin defines\n" + known)
 
     def test_a_misspelt_allow_is_a_warning(self) -> None:
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nno-page-alloc = "allow"\n'
@@ -311,7 +311,7 @@ class ManifestTests(Tmp):
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 0)
         self.assertIn("src/main.charmi:4:7: warning[unwrap]", r.stderr)
-        self.assertIn("src/main.charmi:4:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, which no fmt plugin defines\n"
+        self.assertIn("src/main.charmi:4:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, which no built-in rule or fmt plugin defines\n"
                       "  help: did you mean `unwrap`?\n", r.stderr)
 
     def test_allowed_code_rules_build_nothing(self) -> None:
@@ -539,7 +539,7 @@ class ReviewTwoTests(Tmp):
         r = run(["--check", "src"], self.dir)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "src/main.charmi:5:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, "
-                                   "which no fmt plugin defines\n  help: did you mean `unwrap`?\n"
+                                   "which no built-in rule or fmt plugin defines\n  help: did you mean `unwrap`?\n"
                                    "  help: the rules of the fmt plugins: unwrap\n")
 
     def test_messages_are_in_position_order(self) -> None:
@@ -548,7 +548,7 @@ class ReviewTwoTests(Tmp):
         self.write("src/main.charmi", "fn main() void {}\n\n// fmt-allow: nope\nfn f(x: ?i32) i32 {\n    x.unwrap()\n}\n")
         r = run(["--check", "src"], self.dir)
         lines = [l for l in r.stderr.splitlines() if not l.startswith("  ")]
-        self.assertEqual(lines, ["src/main.charmi:3:15: warning[fmt-allow]: `// fmt-allow:` names `nope`, which no fmt plugin defines",
+        self.assertEqual(lines, ["src/main.charmi:3:15: warning[fmt-allow]: `// fmt-allow:` names `nope`, which no built-in rule or fmt plugin defines",
                                  "src/main.charmi:5:7: warning[unwrap]: m"])
 
     def test_manifest_mistakes_name_their_line(self) -> None:

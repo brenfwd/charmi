@@ -247,6 +247,86 @@ the rules point at), ready to move to `tools/fmt/`.
 Exit status: 0 nothing to report beyond lints; 1 a forbidden match, a rewrite pending under `--check`, or a
 rewrite that failed; 2 a usage error or a mistake in a plugin or in `[fmt]`.
 
+## Built-in rules
+
+charmc ships lint rules of its own (decision builtin-lints), on in every package (a directory with a
+`charmi.toml`) without a setting: `charmc fmt` (and `--check`), `charmc check` and the language server report
+them as they report a plugin's rules, and `[fmt.rules]` and `// fmt-allow:` turn them off.  Code outside a
+package (a lone file, the compiler's test corpus) is not linted.  They read the syntax only, so `charmc fmt` and
+`charmc check` find the same things.
+
+They come in clippy's groups.  `correctness`, `style` and `complexity` are on (a warning each, W009 under
+`charmc check`); `pedantic` and `restriction` are opt-in:
+
+```
+# charmi.toml
+[fmt]
+groups = ["pedantic"]                 # turn a whole opt-in group on (as "lint")
+
+[fmt.rules]
+needless-return = "allow"             # one rule off
+style = "allow"                       # a group off: group names work where rule names do
+unwrap = "forbid"                     # an opt-in rule on, as an error
+compound-assign = "fix"               # `charmc fmt` applies its fix every time
+```
+
+A rule's own setting wins over its group's, whatever their order.  `"fix"` applies the rule's fix whenever
+`charmc fmt` runs (what the rule cannot fix it still reports); it is an error for a rule without fixes.
+`charmc fmt --fix` applies the fixes of every rule that is on, once; the editor offers each as the quick fix
+*Apply fmt rule `NAME`*, and `charmc fmt` prints a one-line fix under its finding (`  fix: x += 1`).
+`charmc fmt --list` lists every rule of the package (built-in and plugins) with its level, group, whether it
+fixes what it finds, and its message; `charmc fmt --rule builtin --check PATHS` runs the built-in rules alone
+over any files (`--rule builtin:pedantic,restriction` with those groups on), as `--rule FILE` runs a plugin.  A
+plugin rule with a built-in rule's name takes its place.
+
+| Rule | Group | Finds | Fix |
+|---|---|---|---|
+| `self-assign` | correctness | `x = x` | removes it |
+| `compound-assign` | style | `x = x + y` (also `-`, `*`, `&`, `\|`, `^`, `+%`, `-%`, `*%`) | `x += y` |
+| `bool-compare` | style | `c == true`, `c != false`, `c == false` | `c`, `not c` |
+| `needless-return` | style | `return v` (or a bare `return`) ending a function | `v` |
+| `collapsible-else-if` | style | `else { if .. }` | `else if ..` |
+| `empty-else` | style | `else {}` | removes it |
+| `needless-parens` | style | `if (c)`, `while (c)`, `match (x)`, `return (v)`, `= (v)` | drops them |
+| `explicit-array-length` | style | `let a: [3]u8 = [1, 2, 3]` | `[_]u8` |
+| `let-and-return` | style | `let v = e` then `v` as the block's value | `e` |
+| `needless-bool` | complexity | `if c { true } else { false }` | `c` (`not c`) |
+| `manual-unwrap-or` | complexity | `match x { Some(v) => v, None => d }`, `if x is Some(v) { v } else { d }` | `x ?? d` |
+| `single-arm-match` | complexity | `match x { Some(v) => body, None => {} }` (`_`, `Err(_)` too) | `if x is Some(v) { body }` |
+| `checked-unwrap` | complexity | `if x.is_some() { .. x.unwrap() .. }` (`is_ok`, `is_err`) | `if x is Some(x) { .. x .. }` |
+| `manual-try` | complexity | `match e { Ok(v) => v, Err(err) => return Err(F(err)) }` | `e.map_err(F)?` (`e?`) |
+| `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
+| `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
+| `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
+| `long-function` | pedantic | a function body over 100 lines | - |
+| `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
+| `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
+| `unwrap` | restriction | `unwrap()` outside tests | - |
+| `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
+| `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
+| `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
+
+A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
+without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` fixes a loop only when its bound cannot change inside
+(a literal, a name the body does not write, `xs.len` of a list the body only reads) and reports the others
+without a fix (the bound is evaluated once in a `for`); `checked-unwrap` only when every mention of `x` in the
+block is `x.unwrap()`; nothing whose rewrite would drop a comment.  The rules without a fix (`-`) need a
+decision only a person can make (a name, a doc comment, where to split, who owns the work, a new parameter);
+their help says what to do.
+
+Not rules, because the compiler already warns: an unused `E!T` (W001), a local shadowing an import (W002), a
+variant constructor named alone (W008), a `defer` that never runs (W011); and a narrowing `as` is an error
+(T012).  A `defer x.close()` whose `close` returns `E!T` drops the error silently; no rule reports it yet, since
+a linear `x` has no way to drop the error on purpose inside `defer` (the backlog's entry).
+
+### Writing rules
+
+Every rule, built-in or a plugin's, ships a fix unless a fix makes no sense: a `.Rewrite` with `rewrite` or
+`fix` for a plugin, a replacement for a built-in rule.  A report-only rule is one whose fix needs a person's
+decision (a name, a doc comment, a split, an owner); its `help` then says exactly what to write.  A rule
+matches only the shapes whose fix keeps the meaning, and runs twice to the same result (its fix is not matched
+again).
+
 ## Fuzzing the front end
 
 `tools/fuzz/front.py` is a mutation fuzzer for charmc's lexer, parser, checker, formatter and language server.  It

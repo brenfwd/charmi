@@ -30,7 +30,9 @@ The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
    fallbacks).
 3. **Diagnostics are part of the feature.** Each new error says what is wrong in the user's terms (types as written:
    `f64 in m/s`), points at the right span, and has a `help` with the fix. Tests assert the message text of the
-   main errors (`tests/reject/`).
+   main errors (`tests/reject/`).  A lint or fmt rule (built-in or a plugin's) ships an automatic fix (a
+   replacement the editor and `charmc fmt --fix` apply) unless a fix makes no sense (a name, a doc comment, a
+   function-length limit); then its `help` says exactly what to do (docs/tooling.md "Writing rules").
 4. **Compared with other languages.** The decision note says how Rust, Swift, Zig, F#/Ada (those relevant) spell it
    and why Charmi's spelling is at least as easy.
 5. **Taught.** A short idiomatic example in `docs/by-example/` and `docs/spec.md`; the formatter and the language
