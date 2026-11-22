@@ -124,9 +124,9 @@ class SealTests(unittest.TestCase):
         arch = "aarch64" if os.uname().machine in ("aarch64", "arm64") else "x86_64"
         self.assertEqual(lines[0], f"seal: {arch}-linux, env.seal() is reached")
         allowed = lines[1].split(":", 1)[1].split()
-        for name in ("write", "mmap", "futex", "exit_group", "seccomp", "prctl"):
+        for name in ("write", "mmap", "futex", "exit_group", "seccomp", "getrandom"):
             self.assertIn(name, allowed)
-        for name in ("execve", "socket", "connect", "openat"):
+        for name in ("execve", "socket", "connect", "openat", "tkill", "prctl"):
             self.assertNotIn(name, allowed)
         self.assertIn("execve", lines[2])
         self.assertIn("paths: not restricted", lines[3])
@@ -144,7 +144,7 @@ class SealTests(unittest.TestCase):
         self.assertIn("D032", out)
         self.assertIn("`env.seal()` cannot derive a system call policy: `getppid` is a C function with no system call "
                       "entry", out)
-        self.assertIn("add the function and the Linux system calls it makes to charmc/src/seal.charmi", out)
+        self.assertIn("add the function and the Linux system calls it makes to charmc/src/seal.charmi's `LIBC` (`Uses { c: \"getppid\"", out)
 
 
 if __name__ == "__main__":

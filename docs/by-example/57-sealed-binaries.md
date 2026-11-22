@@ -43,12 +43,15 @@ Output:
 ```
 $ charmc build --seal-report 57-sealed-binaries.charmi
 seal: x86_64-linux, env.seal() is reached
-  allowed (24): brk clock_getres clock_gettime exit exit_group futex getpid getrandom gettid madvise ... write
+  allowed (25): brk clock_getres clock_gettime exit exit_group futex getpid getrandom gettid madvise ... write
   denied, among others: accept4 bind clone clone3 connect execve execveat fork kill listen mkdirat open openat ...
   paths: not restricted (Landlock rules are a later rung)
 ```
 
-- `env.seal_audit()` logs a call outside the policy and lets it run: try a seal on a program before enforcing it.
+- `env.seal_audit()` logs a call outside the policy (`dmesg`, type SECCOMP) and lets it run: try a seal on a program
+  before enforcing it.
+- Rung 1's allowlist is the whole program's: calling `env.seal()` first or last gives the same one, and the report's
+  `warning:` line names risky calls (`openat`, `connect`, `execve`, ...) the program still reaches somewhere.
 - A sealing program that reaches a hand-written `extern "c"` function charmc has no system call entry for is D032.
 - Rung 1 allows the whole program's reachable set; narrowing to what is reachable after the `seal()` call, Landlock
   path rules and `@seal.forbid(.Exec)` are later rungs (decision sealed-binaries).

@@ -55,6 +55,7 @@ const SYSCALLS: [_]Sys = [
     Sys { name: "access", x86_64: 21, aarch64: -1 },
     Sys { name: "bind", x86_64: 49, aarch64: 200 },
     Sys { name: "brk", x86_64: 12, aarch64: 214 },
+    Sys { name: "chdir", x86_64: 80, aarch64: 49 },
     Sys { name: "clock_getres", x86_64: 229, aarch64: 114 },
     Sys { name: "clock_gettime", x86_64: 228, aarch64: 113 },
     Sys { name: "clock_nanosleep", x86_64: 230, aarch64: 115 },
@@ -77,6 +78,7 @@ const SYSCALLS: [_]Sys = [
     Sys { name: "exit", x86_64: 60, aarch64: 93 },
     Sys { name: "exit_group", x86_64: 231, aarch64: 94 },
     Sys { name: "faccessat", x86_64: 269, aarch64: 48 },
+    Sys { name: "fchdir", x86_64: 81, aarch64: 50 },
     Sys { name: "fcntl", x86_64: 72, aarch64: 25 },
     Sys { name: "fdatasync", x86_64: 75, aarch64: 83 },
     Sys { name: "flock", x86_64: 73, aarch64: 32 },
@@ -171,7 +173,7 @@ const SYSCALLS: [_]Sys = [
 /// `getrandom` (LLVM-libc's allocator seeds itself with GRND_NONBLOCK on first
 /// use, whichever thread that is; it grants nothing).
 const BASELINE: []u8 =
-    "exit exit_group restart_syscall rt_sigreturn rt_sigprocmask rt_sigaction sigaltstack tgkill tkill getpid gettid write mmap munmap mremap mprotect madvise brk futex clock_gettime clock_getres sched_yield getrandom"
+    "exit exit_group restart_syscall rt_sigreturn rt_sigprocmask rt_sigaction sigaltstack tgkill getpid gettid write mmap munmap mremap mprotect madvise brk futex clock_gettime clock_getres sched_yield getrandom"
 
 /// A C function and the system calls LLVM-libc's implementation makes
 /// (space-separated; both the legacy and the `*at` form where the libc may
@@ -184,7 +186,7 @@ const Uses = struct {
 
 const FILE_INFO: []u8 = "stat fstat lstat newfstatat statx"
 const SPAWN: []u8 =
-    "clone clone3 vfork fork execve execveat wait4 waitid rt_sigprocmask rt_sigaction dup dup2 dup3 open openat close fcntl setpgid pipe2 read write exit exit_group getpid"
+    "chdir fchdir clone clone3 vfork fork execve execveat wait4 waitid rt_sigprocmask rt_sigaction dup dup2 dup3 open openat close fcntl setpgid pipe2 read write exit exit_group getpid"
 const THREAD: []u8 =
     "clone clone3 mmap mprotect munmap rt_sigprocmask set_robust_list set_tid_address rseq futex sigaltstack"
 const RESOLVE: []u8 =
@@ -251,7 +253,9 @@ const LIBC: [_]Uses = [
         c: "sysconf",
         sys: "sched_getaffinity open openat read close getrlimit prlimit64 uname"
     },
-    Uses { c: "prctl", sys: "prctl" },
+    // std.sys.seccomp's `PR_SET_NO_NEW_PRIVS`, which the filter allows by its
+    // argument (std.sys.seccomp.build), not by number.
+    Uses { c: "prctl", sys: "" },
     // signals
     Uses { c: "signal", sys: "rt_sigaction rt_sigprocmask" },
     Uses { c: "sigemptyset", sys: "" },
@@ -316,11 +320,12 @@ const Library = struct {
 const SQLITE: []u8 =
     "open openat close read write pread64 pwrite64 lseek fstat stat lstat newfstatat statx fcntl ftruncate fsync fdatasync unlink unlinkat access faccessat getcwd readlink readlinkat mkdir mkdirat rmdir geteuid getpid uname"
 const AWSLC: []u8 = "getrandom open openat read write close fstat newfstatat statx lseek"
-const MATH: []u8 = ""
+/// Pure computation (hashes, MACs, KDFs, byte strings): no system call.
+const PURE: []u8 = ""
 
 const LIBRARIES: [_]Library = [
     Library { prefix: "sqlite3_", sys: SQLITE },
-    Library { prefix: "blake2", sys: MATH },
+    Library { prefix: "blake2", sys: PURE },
     Library { prefix: "EVP_", sys: AWSLC },
     Library { prefix: "SSL_", sys: AWSLC },
     Library { prefix: "RAND_", sys: AWSLC },
@@ -335,13 +340,13 @@ const LIBRARIES: [_]Library = [
     Library { prefix: "X25519", sys: AWSLC },
     Library { prefix: "X509", sys: AWSLC },
     Library { prefix: "PEM_", sys: AWSLC },
-    Library { prefix: "HMAC", sys: AWSLC },
-    Library { prefix: "HKDF", sys: AWSLC },
-    Library { prefix: "SHA", sys: AWSLC },
+    Library { prefix: "HMAC", sys: PURE },
+    Library { prefix: "HKDF", sys: PURE },
+    Library { prefix: "SHA", sys: PURE },
     Library { prefix: "AES_", sys: AWSLC },
     Library { prefix: "RSA_", sys: AWSLC },
-    Library { prefix: "CBS_", sys: AWSLC },
-    Library { prefix: "CBB_", sys: AWSLC },
+    Library { prefix: "CBS_", sys: PURE },
+    Library { prefix: "CBB_", sys: PURE },
     Library { prefix: "TLS", sys: AWSLC },
     Library { prefix: "DTLS", sys: AWSLC },
     Library { prefix: "d2i_", sys: AWSLC },
@@ -404,9 +409,18 @@ pub const Policy = linear struct {
     pub unknown: List([]u8),
     pub unknown_at: List(?Span),
     pub c_pointer: bool,
+    pub c_pointer_at: ?Span,
 
     pub fn deinit(self: Self) void {
-        let Policy { allowed, sealed_at: _, sealed: _, unknown, unknown_at, c_pointer: _ } = self
+        let Policy {
+            allowed,
+            sealed_at: _,
+            sealed: _,
+            unknown,
+            unknown_at,
+            c_pointer: _,
+            c_pointer_at: _,
+        } = self
         allowed.deinit()
         unknown.deinit()
         unknown_at.deinit()
@@ -430,6 +444,7 @@ pub fn derive(c: &Cir, prog: &cir.Program, g: &CallGraph, alloc: Allocator) Abor
         unknown: List([]u8).init(alloc),
         unknown_at: List(?Span).init(alloc),
         c_pointer: false,
+        c_pointer_at: None,
     }
     errdefer p.deinit()
     for _ in 0..SYSCALLS.len { p.allowed.push(false)? }
@@ -457,7 +472,13 @@ pub fn derive(c: &Cir, prog: &cir.Program, g: &CallGraph, alloc: Allocator) Abor
                     }
                 },
                 callgraph.Callee.Special(k) => {
-                    if k == callgraph.C_POINTER { p.c_pointer = true }
+                    if k == callgraph.C_POINTER {
+                        p.c_pointer = true
+                        if p.c_pointer_at.is_none() { p.c_pointer_at = e.first.span }
+                    }
+                    // A spawn's child changes directory before it execs.
+                    if k == callgraph.SPAWN_CHDIR_FN { allow(&mut p.allowed, "chdir fchdir")? }
+                    if k == callgraph.C_FREE_FN { allow(&mut p.allowed, "munmap madvise futex")? }
                 },
                 callgraph.Callee.Fn(_) => {},
             }
@@ -560,10 +581,29 @@ pub fn report(p: &Policy, arch: u8, os: u8, alloc: Allocator, out: &mut List(u8)
     put(out, "\n  denied, among others:")?
     put(out, if denied.len() == 0 { " (none of note)" } else { denied.as_slice() })?
     put(out, "\n  paths: not restricted (Landlock rules are a later rung)\n")?
+    var wide = List(u8).init(alloc)
+    defer wide.deinit()
+    i = 0
+    while i < SYSCALLS.len {
+        let s = &SYSCALLS[i]
+        if *p.allowed.get(i)? and number_of(s, arch) >= 0 and has_word(NOTABLE, s.name) {
+            put(&mut wide, " ")?
+            put(&mut wide, s.name)?
+        }
+        i = i + 1
+    }
+    if wide.len() > 0 {
+        put(
+            out,
+            "  warning: still allowed after the seal, because the program reaches them anywhere:",
+        )?
+        put(out, wide.as_slice())?
+        put(out, "\n")?
+    }
     if p.c_pointer {
         put(
             out,
-            "  note: a call through a C function pointer is reachable; its system calls are not counted\n",
+            "  unknown: a call through a C function pointer (its system calls are not counted; D032 in a sealing program)\n",
         )?
     }
     for u in p.unknown.iter() {
@@ -578,7 +618,6 @@ fn put(out: &mut List(u8), s: []u8) Abort!void {
     out.extend_from_slice(s)?
     Ok()
 }
-
 fn put_num(out: &mut List(u8), n: u64) Abort!void {
     // At most `SYSCALLS.len`: three digits.
     if n >= 100 { out.push(48 + (n / 100 % 10).truncate(u8))? }
@@ -587,11 +626,56 @@ fn put_num(out: &mut List(u8), n: u64) Abort!void {
     Ok()
 }
 
-/// D032 for each C function a sealing program reaches that no table knows:
-/// the seal cannot be derived, and a guessed one would kill the program on
-/// its first such call.
-pub fn check(p: &Policy, ds: &mut Diagnostics) Abort!void {
+/// One D032 with its label and help.
+fn refuse(ds: &mut Diagnostics, msg: []u8, at: ?Span, help: []u8) Abort!void {
+    let m = ds.text(msg)?
+    let l = ds.text("in a program that calls `env.seal()`")?
+    let id = ds.error("D032", m, at, l)?
+    let h = ds.text(help)?
+    ds.set_help(id, h)
+    Ok()
+}
+
+fn allowed_count(p: &Policy, arch: u8) Abort!usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < SYSCALLS.len {
+        if *p.allowed.get(i)? and number_of(&SYSCALLS[i], arch) >= 0 { n = n +% 1 }
+        i = i + 1
+    }
+    Ok(n)
+}
+
+/// D032 for a sealing program whose policy cannot be derived: a reachable C
+/// function no table knows (a guessed policy would kill the program on its
+/// first such call), a call through a C function pointer, an architecture
+/// with no table, or more numbers than one filter holds.
+pub fn check(p: &Policy, arch: u8, ds: &mut Diagnostics) Abort!void {
     if not p.sealed { return Ok() }
+    if arch != targets.X86_64 and arch != targets.AARCH64 {
+        refuse(
+            ds,
+            "`env.seal()` has no system call table for this architecture (x86-64 and aarch64 only)",
+            p.sealed_at,
+            "build for x86_64 or aarch64 Linux, or do not call `env.seal()` on this target",
+        )?
+    }
+    if p.c_pointer {
+        refuse(
+            ds,
+            "`env.seal()` cannot derive a system call policy: the program calls through a C function pointer",
+            p.c_pointer_at,
+            "the callee's system calls are unknown; call the C function directly, or do not call `env.seal()`",
+        )?
+    }
+    if allowed_count(p, arch)? > MAX_ALLOWED {
+        refuse(
+            ds,
+            "`env.seal()`'s allowlist is longer than one seccomp filter holds",
+            p.sealed_at,
+            "split the program, or raise std.sys.seccomp's MAX_ALLOWED with a chained filter",
+        )?
+    }
     var i: usize = 0
     while i < p.unknown.len() {
         let name = *p.unknown.get(i)?
@@ -604,9 +688,13 @@ pub fn check(p: &Policy, ds: &mut Diagnostics) Abort!void {
         let msg = ds.since(m)
         let l = ds.text("reachable from `main`, which calls `env.seal()`")?
         let id = ds.error("D032", msg, at, l)?
-        let h = ds.text(
-            "add the function and the Linux system calls it makes to charmc/src/seal.charmi (`LIBC` or `LIBRARIES`), or do not call `env.seal()`",
+        let hm = ds.mark()
+        ds.push(
+            "add the function and the Linux system calls it makes to charmc/src/seal.charmi's `LIBC` (`Uses { c: \"",
         )?
+        ds.push(name)?
+        ds.push("\", sys: \"SYSCALL ...\" }`), or drop the call or the `env.seal()`")?
+        let h = ds.since(hm)
         ds.set_help(id, h)
     }
     Ok()

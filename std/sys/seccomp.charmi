@@ -38,8 +38,12 @@ const ALLOW: u32 = 0x7fff0000
 /// with an 8-bit jump (charmc's `seal.MAX_ALLOWED`).
 pub(package) const MAX_ALLOWED: usize = 250
 /// The instructions around the `jeq`s: load arch, check it, kill, load
-/// number, the x32 guard, the default return and ALLOW.
-const FIXED_INSNS: usize = 7
+/// number, the x32 guard, the three of the `prctl` test, the default return
+/// and ALLOW.
+const FIXED_INSNS: usize = 10
+/// The `prctl` test after the `jeq`s: is it `prctl`, load its first
+/// argument, is that `PR_SET_NO_NEW_PRIVS`.
+const PRCTL_INSNS: usize = 3
 pub(package) const MAX_INSNS: usize = MAX_ALLOWED + FIXED_INSNS
 
 // Classic BPF opcodes (linux/bpf_common.h).
@@ -47,9 +51,11 @@ const LD_W_ABS: u16 = 0x20
 const JEQ_K: u16 = 0x15
 const JGE_K: u16 = 0x35
 const RET_K: u16 = 0x06
-// `struct seccomp_data`: the number at offset 0, the audit arch at 4.
+// `struct seccomp_data`: the number at offset 0, the audit arch at 4, the
+// first argument's low half at 16 (little-endian).
 const NR_OFFSET: u32 = 0
 const ARCH_OFFSET: u32 = 4
+const ARG0_OFFSET: u32 = 16
 const AUDIT_ARCH_X86_64: u32 = 0xc000003e
 const AUDIT_ARCH_AARCH64: u32 = 0xc00000b7
 /// x86-64's x32 ABI sets this bit in the number; a filter keyed on x86-64
@@ -67,11 +73,14 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) u64 {
 
 /// The filter for `nums` on an architecture whose audit value is `arch`
 /// (`x32_guard`: x86-64) into `out`; the instruction count.  At most
-/// `MAX_ALLOWED` numbers (the caller checks).
+/// `MAX_ALLOWED` numbers (the caller checks).  `prctl` (number `prctl_nr`) is
+/// allowed only as `PR_SET_NO_NEW_PRIVS`, which a second seal makes: no
+/// `PR_SET_DUMPABLE` or `PR_SET_PTRACER` after the seal.
 pub(package) fn build(
     nums: []u16,
     arch: u32,
     x32_guard: bool,
+    prctl_nr: u32,
     default: u32,
     out: &mut [MAX_INSNS]u64,
 ) usize {
@@ -80,18 +89,24 @@ pub(package) fn build(
     out[2] = insn(RET_K, 0, 0, KILL)
     out[3] = insn(LD_W_ABS, 0, 0, NR_OFFSET)
     let rest = nums.len.min(MAX_ALLOWED)
-    // The x32 guard: a number at or above the bit jumps past every `jeq` to
-    // the default.
-    out[4] = insn(JGE_K, rest.truncate(u8), 0, X32_SYSCALL_BIT)
+    // The x32 guard: a number at or above the bit jumps past every `jeq` and
+    // the `prctl` test to the default.
+    out[4] = insn(JGE_K, (rest + PRCTL_INSNS).truncate(u8), 0, X32_SYSCALL_BIT)
     // Without the guard the first `jeq` takes its slot.
     let base: usize = if x32_guard { 5 } else { 4 }
     var i: usize = 0
     while i < rest and i < nums.len {
-        // To ALLOW: past the remaining `jeq`s and the default return.
-        out[(base + i).min(MAX_INSNS - 1)] = insn(JEQ_K, (rest - i).truncate(u8), 0, nums[i] as u32)
+        // To ALLOW: past the remaining `jeq`s, the `prctl` test and the
+        // default return.
+        let ahead = (rest - i + PRCTL_INSNS).truncate(u8)
+        out[(base + i).min(MAX_INSNS - 1)] = insn(JEQ_K, ahead, 0, nums[i] as u32)
         i += 1
     }
-    let end = (base + rest).min(MAX_INSNS - 2)
+    let test = (base + rest).min(MAX_INSNS - 5)
+    out[test] = insn(JEQ_K, 0, 2, prctl_nr)  // not prctl: to the default
+    out[test + 1] = insn(LD_W_ABS, 0, 0, ARG0_OFFSET)
+    out[test + 2] = insn(JEQ_K, 1, 0, PR_SET_NO_NEW_PRIVS as u32)
+    let end = test + PRCTL_INSNS
     out[end] = insn(RET_K, 0, 0, default)
     out[end + 1] = insn(RET_K, 0, 0, ALLOW)
     end + 2
@@ -130,7 +145,8 @@ fn seal_linux(default: u32) void {
     let x86 = target.arch == .X86_64
     let arch = if x86 { AUDIT_ARCH_X86_64 } else { AUDIT_ARCH_AARCH64 }
     var filter: [MAX_INSNS]u64 = [0u64] ** MAX_INSNS
-    let len = build(nums[0..count], arch, x86, default, &mut filter)
+    let prctl_nr: u32 = if x86 { 157 } else { 167 }
+    let len = build(nums[0..count], arch, x86, prctl_nr, default, &mut filter)
     // `struct sock_fprog`: the length (u16, padded), then the address.
     // SAFETY: an address as an integer.
     let prog: [2]u64 = [len as u64, unsafe { @bit_cast(usize, &filter as *[MAX_INSNS]u64) } as u64]
@@ -164,21 +180,26 @@ unsafe fn read_u16(p: *u8, at: usize) u16 {
 test "a filter checks the architecture, then allows each number" {
     var out: [MAX_INSNS]u64 = [0u64] ** MAX_INSNS
     let nums: [3]u16 = [0, 1, 60]
-    let n = build(nums[0..3], AUDIT_ARCH_X86_64, true, KILL, &mut out)
+    let n = build(nums[0..3], AUDIT_ARCH_X86_64, true, 157, KILL, &mut out)
     testing.expect(n == 3 + FIXED_INSNS)?
     testing.expect(out[1] == insn(JEQ_K, 1, 0, AUDIT_ARCH_X86_64))?
-    testing.expect(out[4] == insn(JGE_K, 3, 0, X32_SYSCALL_BIT))?
-    testing.expect(out[5] == insn(JEQ_K, 3, 0, 0))?
-    testing.expect(out[7] == insn(JEQ_K, 1, 0, 60))?
-    testing.expect(out[8] == insn(RET_K, 0, 0, KILL))?
-    testing.expect(out[9] == insn(RET_K, 0, 0, ALLOW))?
+    testing.expect(out[4] == insn(JGE_K, 6, 0, X32_SYSCALL_BIT))?  // to 11, the default
+    testing.expect(out[5] == insn(JEQ_K, 6, 0, 0))?  // to 12, ALLOW
+    testing.expect(out[7] == insn(JEQ_K, 4, 0, 60))?
+    testing.expect(out[8] == insn(JEQ_K, 0, 2, 157))?
+    testing.expect(out[9] == insn(LD_W_ABS, 0, 0, ARG0_OFFSET))?
+    testing.expect(out[10] == insn(JEQ_K, 1, 0, 38))?
+    testing.expect(out[11] == insn(RET_K, 0, 0, KILL))?
+    testing.expect(out[12] == insn(RET_K, 0, 0, ALLOW))?
 }
 
 test "aarch64 has no x32 guard" {
     var out: [MAX_INSNS]u64 = [0u64] ** MAX_INSNS
     let nums: [1]u16 = [63]
-    let n = build(nums[0..1], AUDIT_ARCH_AARCH64, false, LOG, &mut out)
+    let n = build(nums[0..1], AUDIT_ARCH_AARCH64, false, 167, LOG, &mut out)
     testing.expect(n == 1 + FIXED_INSNS - 1)?
-    testing.expect(out[4] == insn(JEQ_K, 1, 0, 63))?
-    testing.expect(out[5] == insn(RET_K, 0, 0, LOG))?
+    testing.expect(out[4] == insn(JEQ_K, 4, 0, 63))?  // to 9, ALLOW
+    testing.expect(out[5] == insn(JEQ_K, 0, 2, 167))?
+    testing.expect(out[8] == insn(RET_K, 0, 0, LOG))?
+    testing.expect(out[9] == insn(RET_K, 0, 0, ALLOW))?
 }

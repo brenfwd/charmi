@@ -72,8 +72,11 @@ Any other system call kills the process with SIGSYS, so a compromised parser
 cannot `execve`, `connect` or open files the program never opens.  Seal after
 the start-up work that needs more (binding a port, opening files) when that
 is all the program does with it; rung 1 allows the whole program's reachable
-set, so code before the seal still counts.  `env.seal_audit()` logs instead
-of killing (the kernel's audit log), for trying a seal first.  The policy is
+set, so code before the seal still counts: calling it first or last gives
+the same allowlist, and a file the program opens anywhere can still be
+opened after the seal (the report warns about such calls).
+`env.seal_audit()` logs instead of killing (`dmesg` / `journalctl -k`, or
+auditd, as type SECCOMP), for trying a seal first.  The policy is
 fixed at build time; `charmc build --seal-report` prints it:
 
 ```
@@ -88,7 +91,9 @@ Check the report in as a golden to see a change that newly reaches `execve`
 in review.  A sealing program that reaches a C function charmc has no system
 call entry for (a hand-written `extern "c"`) is D032: add the function to
 `charmc/src/seal.charmi`.  The seal never fails silently: when the kernel
-refuses the filter the program prints why and exits 70.  macOS and WASI:
+refuses the filter the program prints why and exits 70.  A child spawned
+after the seal inherits it (the kernel keeps a seccomp filter across
+`exec`): spawn helpers before sealing, or expect them to be confined too.  macOS and WASI:
 `env.seal()` does nothing and the report says so.
 
 ## Owning values and `?`: `errdefer`
