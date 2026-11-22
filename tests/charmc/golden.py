@@ -201,8 +201,12 @@ def golden_file(mode: str, case: str) -> str:
     return os.path.join(GOLDENS, mode, case.rstrip("/") + ".txt")
 
 
-def check_or_update(selected: list[tuple[str, str]], by_name: dict[str, Case], update: bool, jobs: int) -> int:
-    """Compare (or rewrite) the readable golden of every selected (mode, case); 1 when any differs."""
+def check_or_update(selected: list[tuple[str, str]], by_name: dict[str, Case], update: bool, jobs: int,
+                    prune: bool = True) -> int:
+    """Compare (or rewrite) the readable golden of every selected (mode, case); 1 when any differs.
+
+    An update with `prune` also deletes the goldens of cases no longer selected; a `-k` update does not prune,
+    since the cases it filtered out are not stale."""
     missing = [case for _, case in selected if case not in by_name]
     if missing:
         print(f"FAIL golden case(s) not in the corpus: {', '.join(missing)}")
@@ -230,7 +234,8 @@ def check_or_update(selected: list[tuple[str, str]], by_name: dict[str, Case], u
             if len(diff) > 30:
                 print(f"  ... ({len(diff) - 30} more diff lines)")
     if update:
-        _remove_stale_goldens(selected)
+        if prune:
+            _remove_stale_goldens(selected)
         print(f"golden: {len(selected)} goldens written")
         return 0
     print(f"golden: {len(selected) - bad} of {len(selected)} match; {bad} differ")
@@ -280,7 +285,7 @@ def main(argv: list[str]) -> int:
         sys.stdout.writelines(difflib.unified_diff(before, after, fromfile=f"baseline ({other})", tofile="current"))
         return 0
     selected = [(m, c) for m, c in GOLDEN_CASES if not a.k or any(k in c for k in a.k)]
-    return check_or_update(selected, by_name, a.update, a.j)
+    return check_or_update(selected, by_name, a.update, a.j, prune=not a.k)
 
 
 if __name__ == "__main__":

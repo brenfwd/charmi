@@ -6,6 +6,7 @@ No compiler builds and no wall-clock timing assertions.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -212,6 +213,30 @@ class GoldenStdFilterTests(unittest.TestCase):
             # A user type's name in a std signature (not in the instantiation) does not keep the function.
             sig_only = "fn @charmi.std.io:std.io.use(%x.0: P) -> void {\n  bb0:\n    return\n}\n"
             self.assertEqual(golden.filter_user_dump(case, "cir", sig_only), "")
+
+    def test_golden_update_with_k_keeps_unselected_goldens(self) -> None:
+        # `golden.py --update -k CASE` rewrites CASE's golden only; an unfiltered update prunes stale ones.
+        with tempfile.TemporaryDirectory() as d:
+            selected = [("cir", "reject/a.charmi"), ("cir", "run/b.charmi")]
+            corpus = [golden.Case(c, os.path.join(d, c), d, False) for _, c in selected]
+            path_of = {c: os.path.join(d, "cir", c + ".txt") for _, c in selected}
+            stale = os.path.join(d, "cir", "run/gone.charmi.txt")
+            for p in [*path_of.values(), stale]:
+                _write(p, "old\n")
+            with mock.patch.object(golden, "GOLDENS", d), \
+                    mock.patch.object(golden, "GOLDEN_CASES", selected), \
+                    mock.patch.object(golden, "cases", lambda: corpus), \
+                    mock.patch.object(golden, "golden_file", lambda m, c: os.path.join(d, m, c + ".txt")), \
+                    mock.patch.object(golden, "dump", lambda c, m: f"new {c.name}\n"), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(golden.main(["--update", "-k", "a.charmi", "-j", "1"]), 0)
+                with open(path_of["reject/a.charmi"]) as f:
+                    self.assertEqual(f.read(), "new reject/a.charmi\n")
+                with open(path_of["run/b.charmi"]) as f:
+                    self.assertEqual(f.read(), "old\n")
+                self.assertTrue(os.path.exists(stale))
+                self.assertEqual(golden.main(["--update", "-j", "1"]), 0)
+                self.assertFalse(os.path.exists(stale))
 
 
 class DecisionsAndSeedManifestTests(unittest.TestCase):
