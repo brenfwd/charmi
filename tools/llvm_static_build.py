@@ -38,6 +38,7 @@ charmc.  tools/llvm_config.py's ``--link static`` takes ``bin/llvm-config`` from
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import shutil
@@ -46,6 +47,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import _common  # noqa: E402
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (clang, libc recipe, jobs)
 import libcxx_build  # noqa: E402  (the C++ runtime entry)
@@ -158,8 +160,7 @@ def log(text: str) -> None:
     sys.stderr.write("llvm_static_build: " + text + "\n")
 
 
-def die(text: str) -> None:
-    sys.exit("llvm_static_build: " + text)
+die = functools.partial(_common.die, "llvm_static_build")
 
 
 def cache_root(override: str = "") -> str:

@@ -32,7 +32,7 @@ COMMANDS = (
             "server (file-local; ~1s, up to 10 s+ for files that import the compiler, waits at most 90 s).\n"
             "Exit codes with files: 0 clean, 1 diagnostics, 3 not checked (no answer from the server)", INNER, "build", needs_slice=True),
     Command("dev", "dev [prev_charmc]", "Build -O0 build/dev/charmc under charmc-slot + lld (~90s)", INNER, "coord",
-            needs_slice=True, aliases=("devbuild",)),
+            needs_slice=True),
     Command("fmt", "fmt [--check] [paths...]", "Format Charmi trees (or check formatting with --check)", INNER, "build",
             needs_slice=True),
     Command("test", "test [targets...]", "Run any mix of std modules, charmc/*.charmi files, unittest modules, -k/corpus names (one summary), or quick tier", INNER,
@@ -55,7 +55,7 @@ COMMANDS = (
             "coord"),
     Command("gate", "gate [smoke|full|co]", "Run pre-merge gate (two 8G scopes: affected CI + bootstrap)", COORD, "coord"),
     Command("land", "land [auto|smoke|full]", "Gate and push to origin/master with optimistic rebase retry", COORD,
-            "coord", aliases=("gatepush",)),
+            "coord"),
     Command("queue", "queue add LANE [--tests T] | list | run | rm | edit LANE --tests T | restart | status",
             "The integration train: a done lane is added; the next train merges every pending lane into\n"
             "origin/integ, gates it and lands it (a red train waits for a fixer's push to origin/integ)", COORD, "coord"),
@@ -66,7 +66,7 @@ COMMANDS = (
             "(+ `branch -d`) and stale agent-* ones, --unmerged-pushed also the pushed unmerged ones (branch kept)",
             COORD, "coord"),
     Command("decision", "decision <new|assign>", "Manage conflict-free notes in docs/decisions/unassigned/", COORD,
-            "coord", aliases=("decisions",)),
+            "coord"),
     Command("doctor", "doctor [--clean-tmp]", "Check required/optional toolchain, lld/wasmtime, slice & /tmp", COORD,
             "coord"),
     Command("deps", "deps fetch [NAME] [--link DIR] | list | add NAME URL --license ID | bind NAME", "Fetch vendored dependencies (third_party/deps.toml): sha256-checked, cached by checksum", COORD,

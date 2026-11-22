@@ -5,6 +5,7 @@
 #   smoke   ./ci.sh --smoke --affected + ./ci.sh --bootstrap --affected (refused when tools/affected.py --gate == full)
 #   co      ./ci.sh --charmc-only + ./ci.sh --bootstrap
 #   rebase  ./ci.sh --quick + ./ci.sh --bootstrap when patch IDs match PREV_GATE_OUTPUT
+# no -e: a=$? and b=$? keep the stages' statuses, and the gate states its verdict itself (VERIFY line, exit codes 1-4)
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
@@ -34,9 +35,11 @@ L=${CHARMI_GATE_LOG_DIR:-$HOME/.cache/charmi-tmp/$LANE}
 mkdir -p "$L" "$HOME/.cache/charmi-tmp"
 cd "$W" || exit 2
 
-git fetch -q origin 2>/dev/null || true
+# a failed fetch only warns here (a docs-only change needs no fresh master); line "git fetch -q origin || exit 2" below
+# refuses every gate on one
+git fetch -q origin 2>/dev/null || echo "gate.sh: warning: git fetch origin failed; origin/master may be stale" >&2
 docs_only=0
-mb=$(git merge-base HEAD origin/master 2>/dev/null || true)
+mb=$(git merge-base HEAD origin/master 2>/dev/null || true)  # no merge base: not docs-only, the gate runs
 if [ -n "$mb" ] && [ -n "$(git diff --name-only "$mb" HEAD)" ] && [ -z "$(ci_paths "$mb" HEAD)" ]; then
     docs_only=1
 fi
@@ -210,6 +213,7 @@ wait "$bpid"
 b=$?
 
 if [ "$a" -ne 0 ] && [ "$tag" = full ]; then
+    # grep -c exits 1 on a count of 0, which is the answer here
     others=$(sed -n '/^ci.sh stage/,$p' "$L/g-main.log" | grep -E ' FAIL ' | grep -vc 'performance (serial)' || true)
     if [ "$others" -eq 0 ] && sed -n '/^ci.sh stage/,$p' "$L/g-main.log" | grep -q 'performance (serial) *FAIL'; then
         echo "PERF RETRY 1 at load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo ?)"
@@ -234,6 +238,7 @@ if [ "$a" -ne 0 ] && [ "$tag" = full ]; then
     fi
 fi
 
+# the summaries are for the reader: no match is fine
 tail -22 "$L/g-main.log" | grep -E "PASS|FAIL|WARN|stage" | tail -20 || true
 grep "bootstrap_corpus\|bootstrap: \|new failure\|now passes\|FAIL" "$L/g-bs.log" | tail -6 || true
 if [ "$(git rev-parse HEAD)" != "$head" ] || [ -n "$(git status --porcelain --untracked-files=no)" ]; then

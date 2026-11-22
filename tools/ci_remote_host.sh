@@ -12,6 +12,7 @@
 #
 # Host setup (once): ~/.config/charmi/ci-remote.env, sourced first, puts the toolchain on PATH (uv, zig, bun, the
 # pinned LLVM: CHARMI_LLVM_CONFIG); `flock` and `timeout` (Homebrew's util-linux and coreutils on macOS).
+# no -e: rc=$? keeps ci.sh's status, and the script prints its own `ci-remote: exit N` verdict
 set -u
 # The script arrives on stdin and bash reads stdin as it runs: everything is in main, parsed before it runs, and ci.sh
 # gets /dev/null, so no child of ci.sh can swallow the rest of the script.

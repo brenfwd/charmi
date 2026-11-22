@@ -26,9 +26,10 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
-import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hook_common  # noqa: E402
 
 STATE_DIR = os.path.expanduser("~/.cache/charmi-hooks/use-x")
 LOG = os.path.expanduser("~/.local/state/charmi-use-x.log")
@@ -36,7 +37,6 @@ QUIET_CALLS = 12
 MARKER = re.compile(r"#\s*x-ok:\s*(\S.*)")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2\b", re.DOTALL)
 QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
-LEADING_CD = re.compile(r"^\s*cd\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)")
 COMPILER = r"(?:\S*/)?(?:charmc|charmi)\b|\"?\$\{?(?:CC|C|CHARMC|STAGE1|cc)\}?\"?"
 HAND_TEST = re.compile(rf"(?:^|[;&|(]|\s)(?:{COMPILER})\s+test\s+(?P<file>\S*charmc/src/\S+\.charmi)")
 HAND_COMPILER = re.compile(
@@ -48,20 +48,11 @@ READ_DOC = re.compile(r"(?:^|[;&|(]|\s)(?:cat|head|tail)\s+(?:-\S+\s+)*(?P<file>
 SOURCE_DIRS = re.compile(r"(?:^|\s|/)(?:charmc|std|tests|tools|examples|docs)(?:/|\s|$)")
 
 
-def git_ok(directory: str, *argv: str) -> bool:
-    try:
-        return subprocess.run(["git", "-C", directory, *argv], capture_output=True, timeout=5,
-                              check=False).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+base_directory = hook_common.base_directory
 
 
-def base_directory(command: str, cwd: str) -> str:
-    m = LEADING_CD.match(command)
-    if not m:
-        return cwd
-    target = os.path.expanduser(m.group(1).strip("'\""))
-    return target if os.path.isabs(target) else os.path.join(cwd, target)
+def log(kind: str, message: str, command: str) -> None:
+    hook_common.log(LOG, kind, message, command)
 
 
 def tracked(word: str, base: str) -> str:
@@ -73,7 +64,7 @@ def tracked(word: str, base: str) -> str:
     path = os.path.normpath(path if os.path.isabs(path) else os.path.join(base, path))
     if not os.path.isfile(path):
         return ""
-    return word if git_ok(os.path.dirname(path), "ls-files", "--error-unmatch", "--", path) else ""
+    return word if hook_common.git(os.path.dirname(path), "ls-files", "--error-unmatch", "--", path)[0] == 0 else ""
 
 
 def refusal(command: str) -> str:
@@ -139,21 +130,11 @@ def due(state: dict, kinds: list[str]) -> tuple[dict, list[str]]:
     return {"n": n, "last": last}, fresh
 
 
-def log(kind: str, message: str, command: str) -> None:
-    try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {kind} {message} | {command[:200]!r}\n")
-    except OSError:
-        pass
-
-
 def main() -> int:
     if os.environ.get("CHARMI_USE_X_HOOK", "on") == "off":
         return 0
-    try:
-        payload = json.load(sys.stdin)
-    except ValueError:
+    payload = hook_common.read_payload(LOG)
+    if payload is None:
         return 0
     if payload.get("tool_name") != "Bash":
         return 0

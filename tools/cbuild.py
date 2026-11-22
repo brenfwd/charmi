@@ -10,6 +10,7 @@ tools/awslc_build.py.  Nothing here builds anything on its own.
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import os
 import re
@@ -24,6 +25,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+import _common  # noqa: E402
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 # The triple the objects of each architecture are compiled for (the `-llvm` environment of D-447).
@@ -57,8 +59,7 @@ def log(text: str) -> None:
     sys.stderr.write("cbuild: " + text + "\n")
 
 
-def die(text: str) -> None:
-    sys.exit("cbuild: " + text)
+die = functools.partial(_common.die, "cbuild")
 
 
 def parse_jobs(text: str) -> int:
@@ -159,10 +160,7 @@ def clang_resource_dir(clang: str) -> str:
 # -- the build -------------------------------------------------------------------
 
 def run(cmd: list[str], cwd: str, env: dict[str, str]) -> None:
-    sys.stderr.write("+ " + " ".join(cmd) + "\n")
-    proc = subprocess.run(cmd, cwd=cwd, env=env)
-    if proc.returncode != 0:
-        die("`" + os.path.basename(cmd[0]) + "` failed (exit status " + str(proc.returncode) + "): " + " ".join(cmd))
+    _common.run("cbuild", cmd, cwd, env)
 
 
 def archive_audit(archive: str, libc_dir: str, arch: str, beside: str = "") -> tuple[list[str], list[str]]:

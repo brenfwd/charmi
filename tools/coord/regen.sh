@@ -72,7 +72,8 @@ if [ -n "$no_commit" ]; then
 fi
 
 for g in docs/decisions.md docs/decisions/unassigned tests/charmc/goldens.txt tests/charmc/goldens/dumps editors/vscode/test/grammar/spec; do
-    [ -e "$g" ] && git add -A -- "$g" 2>/dev/null || true
+    [ -e "$g" ] || continue
+    git add -A -- "$g" || echo "regen: warning: git add of $g failed" >&2
 done
 if git diff --cached --quiet; then
     echo "regen: unchanged"

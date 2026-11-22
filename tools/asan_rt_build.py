@@ -22,6 +22,7 @@ the program's (and the C library's) calls of ``NAME`` reach the interceptor ``__
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import hashlib
 import os
 import shutil
@@ -31,6 +32,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import _common  # noqa: E402
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: clang, libc recipe, jobs)
 import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
@@ -81,8 +83,7 @@ CXXFLAGS = ("-std=c++17", "-O2", "-g0", "-fPIC", "-fno-exceptions", "-fno-rtti",
             "-DSANITIZER_LLVM_LIBC=1", "-Wno-unused-command-line-argument")
 
 
-def die(text: str) -> None:
-    sys.exit("asan_rt_build: " + text)
+die = functools.partial(_common.die, "asan_rt_build")
 
 
 def sources() -> list[tuple[str, str]]:

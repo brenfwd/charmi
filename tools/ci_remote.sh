@@ -12,6 +12,7 @@
 # the timeout) is run by ./ci.sh locally: never skipped.
 #
 # CHARMI_CI_REMOTE_TIMEOUT (seconds, default 3600 x CHARMI_TIMEOUT_SCALE) bounds the whole remote run.
+# no -e: every failure must reach finish(), which writes OUTDIR/status and OUTDIR/done
 host=$1 stages=$2 out=$3
 mkdir -p "$out" || exit 2
 here=$(cd "$(dirname "$0")/.." && pwd)

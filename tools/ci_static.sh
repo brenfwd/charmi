@@ -22,6 +22,7 @@
 # builds them (or fails: a missing tarball or perl is a failing stage), and
 # CHARMI_STATIC_BUILD=1 builds them in a developer run too.  Run in CLAUDE.md's
 # memory-capped scope like all of ci.sh; the builds use `-j $CHARMI_CI_JOBS`.
+set -eu
 cd "$(dirname "$0")/.." || exit 2
 # scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
 scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }

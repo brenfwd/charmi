@@ -47,6 +47,7 @@ is single-threaded).  ``all`` is still x86_64 and aarch64.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import platform
@@ -60,6 +61,7 @@ sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (tools/deps.py: the pin lives in third_party/deps.toml)
 import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
+import _common  # noqa: E402
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: lock, audit, clang)
 import staticlink  # noqa: E402
@@ -132,8 +134,7 @@ def log(text: str) -> None:
     sys.stderr.write("awslc_build: " + text + "\n")
 
 
-def die(text: str) -> None:
-    sys.exit("awslc_build: " + text)
+die = functools.partial(_common.die, "awslc_build")
 
 
 def cache_root(override: str = "") -> str:
