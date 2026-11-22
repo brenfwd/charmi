@@ -552,6 +552,16 @@ class TrainTest(unittest.TestCase):
         self.assertIn("WARNING c conflicts with origin/master: base.txt", out)
         self.assertEqual(self.lanes("pending"), ["a", "b", "c"])
 
+    def test_add_does_not_blame_a_lane_for_a_queued_lane_that_clashes_with_master(self):
+        self.commit("old", "base.txt", "old\n")
+        self.commit("master", "base.txt", "master moved\n")
+        git(self.main, "push", "-q", "origin", "master")
+        self.commit("new", "new.txt", "new\n")
+        self.add("old")
+        code, out = self.add("new")
+        self.assertEqual((code, self.entry_data("new")["clashes"]), (0, {}))
+        self.assertNotIn("WARNING new", out)
+
     def test_add_says_nothing_of_clean_lanes_and_of_generated_files_the_train_resolves(self):
         self.commit("a", GOLDENS, "a goldens\n")
         self.commit("b", GOLDENS, "b goldens\n")

@@ -87,9 +87,13 @@ def conflicting_files(root: str, ours: str, theirs: str) -> list[str]:
 def probe_conflicts(root: str, lane_ref: str, base_ref: str, others: dict[str, str]) -> dict[str, list[str]]:
     """Test-merge `lane_ref` against `base_ref` and against each queued lane (`others`: name -> ref), each on its
     own.  Returns `{clash: files}`, the key `base_ref` or a lane name; a clash with nothing is left out."""
+    # Only files the lane itself changed: merging the newer lane into an older one also conflicts where that one
+    # clashes with master, which is not this lane's doing.
+    base = _git(root, "merge-base", base_ref, lane_ref).stdout.strip()
+    mine = set(_git(root, "diff", "--name-only", base, lane_ref).stdout.splitlines())
     found = {}
     for name, ref in {base_ref: base_ref, **others}.items():
-        files = conflicting_files(root, ref, lane_ref)
+        files = [p for p in conflicting_files(root, ref, lane_ref) if p in mine]
         if files:
             found[name] = files
     return found
