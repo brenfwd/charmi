@@ -3408,7 +3408,7 @@ pub const RefStats = struct {
 }
 
 /// `w` occurs in `text` as a whole identifier (not inside a longer one).
-fn mentions_word(text: []u8, w: []u8) bool {
+pub fn mentions_word(text: []u8, w: []u8) bool {
     if w.len == 0 or text.len < w.len { return false }
     let last = text.len - w.len
     var k: usize = 0
@@ -3573,6 +3573,122 @@ fn collect_package(
     Ok()
 }
 
+/// Makes candidate `c`'s reference index current in `cache` and its URI (the
+/// open document's, else its path's) `uri`; false if `c` cannot refer to the
+/// symbol `stats` is of (the prefilter: it never spells its name) or was not
+/// analyzed.
+fn candidate_refs(
+    env: &Env,
+    srv: &Server,
+    cache: &mut RefCache,
+    pk: &PackageFiles,
+    c: &Candidate,
+    stats: &mut RefStats,
+    uri: &mut List(u8),
+) Abort!bool {
+    let path = pk.sds.get_text(c.path)
+    let real = pk.seen.as_slice().slice(c.real_start, c.real_end) ?? return Ok(false)
+    let ktext = candidate_text(srv, &pk.rds, c)
+    if stats.name.len() > 0 and not mentions_word(ktext, stats.name.as_slice()) {
+        return Ok(false)
+    }
+    stats.candidates +%= 1
+    let open = match c.open { Some(j) => srv.docs.get(j), None => None }
+    // Reused only while current (as `server.refresh` judges it): an
+    // edit not yet re-analyzed would give the old text's occurrences.
+    if open is Some(o) and o.fresh and o.analyzed.as_slice() == ktext and &o.analysis is Some(oan) {
+        if cache.find(real, ktext).is_none() {
+            cache.keep(refindex.build(uri.alloc, oan, real, ktext)?)?
+        }
+        stats.reused +%= 1
+    } else if cache.find(real, ktext).is_some() {
+        stats.cached +%= 1
+    } else if not analyze_candidate(env, srv, cache, path, real, ktext, stats)? {
+        return Ok(false)
+    }
+    uri.clear()
+    match open {
+        Some(o) => add(uri, o.uri.as_slice())?,
+        None => documents.path_to_uri(path, uri)?,
+    }
+    Ok(true)
+}
+
+/// Appends to a rename's `changes` object (`out`, at least one entry written)
+/// the edits renaming `d` (followed: the def references name) of the
+/// document `i` to `new_name` in the other files of its package's own source
+/// roots: the same occurrences a references request lists (`charmc rename`
+/// edits them too, `lsp.refactor`).  False, the reason in `why`, if a file
+/// spells a reference differently (a generated name).
+fn rename_in_package(
+    env: &Env,
+    srv: &Server,
+    cache: &mut RefCache,
+    i: usize,
+    d: u32,
+    new_name: []u8,
+    stats: &mut RefStats,
+    why: &mut List(u8),
+    out: &mut List(u8),
+) Abort!bool {
+    let doc = srv.docs.get(i) ?? return Ok(true)
+    let an = &doc.analysis ?? return Ok(true)
+    let ix = &an.ix
+    let x = *(ix.def(d) ?? return Ok(true))
+    let name = an.ds.file_text(x.file).slice(x.name_start as usize, x.name_end as usize) ?? ""
+    add(&mut stats.name, name)?
+    var kpath = out.new_like()
+    defer kpath.deinit()
+    real_of(an.ds.file_path(x.file), &mut kpath)?
+    var own_real = out.new_like()
+    defer own_real.deinit()
+    real_of(doc.path.as_slice(), &mut own_real)?
+    var pk = PackageFiles.init(out.alloc)
+    defer pk.deinit()
+    collect_package(&mut pk, env, srv, an, own_real.as_slice(), doc.text.as_slice(), stats)?
+    cache.validate(pk.fingerprint)
+    var uri = out.new_like()
+    defer uri.deinit()
+    var rs = List(refindex.RefOcc).init(out.alloc)
+    defer rs.deinit()
+    var nt = out.new_like()
+    defer nt.deinit()
+    for c in pk.cands.as_slice() {
+        let real = pk.seen.as_slice().slice(c.real_start, c.real_end) ?? continue
+        let ktext = candidate_text(srv, &pk.rds, &c)
+        if not candidate_refs(env, srv, cache, &pk, &c, stats, &mut uri)? { continue }
+        let fr = cache.find(real, ktext) ?? continue
+        rs.clear()
+        refindex.occurrences_of(fr, kpath.as_slice(), x.name_start, x.name_end, true, &mut rs)?
+        if rs.len() == 0 { continue }
+        add(out, ",")?
+        jsonrpc.put_str(out, uri.as_slice())?
+        add(out, ":[")?
+        var first = true
+        for r in rs.as_slice() {
+            if (ktext.slice(r.start as usize, r.end as usize) ?? "") != name {
+                add(why, "a reference to `")?
+                add(why, name)?
+                add(why, "` in `")?
+                add(why, pk.sds.get_text(c.path))?
+                add(why, "` is spelled differently there (a generated name): rename it by hand")?
+                return Ok(false)
+            }
+            nt.clear()
+            renamed_text(name, new_name, r.shared, r.field, &mut nt)?
+            if not first { add(out, ",")? }
+            first = false
+            add(out, "{\"range\":")?
+            documents.put_range(&fr.li, ktext, r.start, r.end, out)?
+            add(out, ",\"newText\":")?
+            jsonrpc.put_str(out, nt.as_slice())?
+            add(out, "}")?
+        }
+        add(out, "]")?
+    }
+    Ok(true)
+}
+
 /// References of the symbol under `off` in the document and in the other
 /// files of its package's own source roots (phase 2.1).  Bounded (D-2580,
 /// D-2581): only files whose text mentions the symbol's name are candidates;
@@ -3617,39 +3733,13 @@ fn references_in_package(
     errdefer pk.deinit()
     collect_package(&mut pk, env, srv, an, own_real.as_slice(), d.text.as_slice(), stats)?
     cache.validate(pk.fingerprint)
+    var uri = out.new_like()
+    defer uri.deinit()
     for c in pk.cands.as_slice() {
-        let path = pk.sds.get_text(c.path)
         let real = pk.seen.as_slice().slice(c.real_start, c.real_end) ?? continue
         let ktext = candidate_text(srv, &pk.rds, &c)
-        // The prefilter: a file that never spells the name cannot refer to it.
-        if stats.name.len() > 0 and not mentions_word(ktext, stats.name.as_slice()) {
-            continue
-        }
-        stats.candidates +%= 1
-        let open = match c.open { Some(j) => srv.docs.get(j), None => None }
-        // Reused only while current (as `server.refresh` judges it): an
-        // edit not yet re-analyzed would give the old text's occurrences.
-        if open is Some(o) and
-            o.fresh and
-            o.analyzed.as_slice() == ktext and
-            &o.analysis is Some(oan) {
-            if cache.find(real, ktext).is_none() {
-                cache.keep(refindex.build(out.alloc, oan, real, ktext)?)?
-            }
-            stats.reused +%= 1
-        } else if cache.find(real, ktext).is_some() {
-            stats.cached +%= 1
-        } else if not analyze_candidate(env, srv, cache, path, real, ktext, stats)? {
-            continue
-        }
+        if not candidate_refs(env, srv, cache, &pk, &c, stats, &mut uri)? { continue }
         let fr = cache.find(real, ktext) ?? continue
-        // The URI the client knows the file by: its open document's, else its path's.
-        var uri = out.new_like()
-        defer uri.deinit()
-        match open {
-            Some(o) => add(&mut uri, o.uri.as_slice())?,
-            None => documents.path_to_uri(path, &mut uri)?,
-        }
         refindex.put_refs(
             fr,
             uri.as_slice(),
@@ -7164,7 +7254,9 @@ fn fn_type_parts(
 
 /// The occurrence to rename at `off`; NONE when there is none (a reason
 /// in `why` when the symbol must not be renamed).
-fn renameable(an: &Analysis, text: []u8, off: u32, why: &mut List(u8)) Abort!u32 {
+/// The occurrence at `off` if its def can be renamed (NONE, and the reason
+/// in `why` when there is one, if not): the editor's rename and `charmc rename`.
+pub fn renameable(an: &Analysis, text: []u8, off: u32, why: &mut List(u8)) Abort!u32 {
     let ix = &an.ix
     let oi = index.occurrence_at(ix, off)
     if oi == NONE { return Ok(NONE) }
@@ -7251,7 +7343,13 @@ fn visible_at(x: &index.Def, off: u32) bool { x.vis_from <= off and off <= x.vis
 
 /// Why renaming `d` to `new_name` would change what a name refers to
 /// (into `out`); false if it would not.
-fn rename_conflict(ix: &Index, text: []u8, d: u32, new_name: []u8, out: &mut List(u8)) Abort!bool {
+pub fn rename_conflict(
+    ix: &Index,
+    text: []u8,
+    d: u32,
+    new_name: []u8,
+    out: &mut List(u8),
+) Abort!bool {
     let x = *(ix.def(d) ?? return Ok(false))
     let nm = ix.name(d)
     if new_name == nm { return Ok(false) }
@@ -7361,9 +7459,48 @@ fn valid_ident(w: []u8) bool {
     true
 }
 
+/// Why `new_name` cannot be a new name (after the quoted name), or "".
+pub fn name_refusal(new_name: []u8) []u8 {
+    if not valid_ident(new_name) {
+        "` is not a valid identifier"
+    } else if is_keyword(new_name) {
+        "` is a keyword"
+    } else if is_primitive(new_name) {
+        "` is a built-in type name"
+    } else if new_name == "Self" or new_name == "self" or new_name == "_" {
+        "` is reserved"
+    } else {
+        ""
+    }
+}
+
+/// The text replacing an occurrence of `old` renamed to `new_name` into `out`:
+/// in a shorthand `P { x }` (`shared`) the field keeps or gets its name.
+pub fn renamed_text(
+    old: []u8,
+    new_name: []u8,
+    shared: bool,
+    field: bool,
+    out: &mut List(u8),
+) Abort!void {
+    if shared and field {
+        add(out, new_name)?
+        add(out, ": ")?
+        add(out, old)
+    } else if shared {
+        add(out, old)?
+        add(out, ": ")?
+        add(out, new_name)
+    } else {
+        add(out, new_name)
+    }
+}
+
 /// The WorkspaceEdit into `out`; true (and the reason in `why`) if refused.
 fn rename_into(
+    env: &Env,
     srv: &Server,
+    cache: &mut RefCache,
     i: usize,
     off: u32,
     new_name: []u8,
@@ -7384,17 +7521,7 @@ fn rename_into(
     let ix = &an.ix
     let o = *(ix.occs.get(oi as usize) ?? return Ok(true))
     let d = o.def
-    let refusal: []u8 = if not valid_ident(new_name) {
-        "` is not a valid identifier"
-    } else if is_keyword(new_name) {
-        "` is a keyword"
-    } else if is_primitive(new_name) {
-        "` is a built-in type name"
-    } else if new_name == "Self" or new_name == "self" or new_name == "_" {
-        "` is reserved"
-    } else {
-        ""
-    }
+    let refusal = name_refusal(new_name)
     if refusal.len > 0 {
         add(why, "`")?
         add(why, new_name)?
@@ -7414,6 +7541,7 @@ fn rename_into(
     }
     c.deinit()
     let nm = ix.name(d)
+    let out_start = out.len()
     add(out, "{\"changes\":{")?
     jsonrpc.put_str(out, doc.uri.as_slice())?
     add(out, ":[")?
@@ -7433,20 +7561,8 @@ fn rename_into(
         last_s = r.start
         last_e = r.end
         if (text.slice(r.start as usize, r.end as usize) ?? "") != nm { continue }
-        let shared = shares_span(os, ri, d)
         nt.clear()
-        if shared and r.field {
-            // Shorthand `P { x }`: one span names both the field and the local.
-            add(&mut nt, new_name)?
-            add(&mut nt, ": ")?
-            add(&mut nt, nm)?
-        } else if shared {
-            add(&mut nt, nm)?
-            add(&mut nt, ": ")?
-            add(&mut nt, new_name)?
-        } else {
-            add(&mut nt, new_name)?
-        }
+        renamed_text(nm, new_name, index.shares_span(os, ri, d), r.field, &mut nt)?
         if not first { add(out, ",")? }
         first = false
         add(out, "{\"range\":")?
@@ -7456,30 +7572,37 @@ fn rename_into(
         add(out, "}")?
     }
     nt.deinit()
-    add(out, "]}}")?
+    add(out, "]")?
+    // A module-level def may be named in the package's other files too.
+    if not index.is_local_kind((*(ix.def(d) ?? return Ok(true))).kind) {
+        var stats = RefStats.init(out.alloc, srv.max_reference_files)
+        defer stats.deinit()
+        let complete = rename_in_package(
+            env,
+            srv,
+            cache,
+            i,
+            follow(ix, d),
+            new_name,
+            &mut stats,
+            why,
+            out,
+        )?
+        if not complete or stats.skipped > 0 { out.truncate(out_start) }
+        if not complete { return Ok(true) }
+        if stats.skipped > 0 {
+            add(why, "the package has more files naming `")?
+            add(why, nm)?
+            add(why, "` than `maxReferenceFiles` lets one request analyze: run `charmi rename`")?
+            return Ok(true)
+        }
+    }
+    add(out, "}}")?
     Ok(false)
 }
 
 /// Another def has an occurrence with the span of occurrence `k` (`occs` is sorted by span,
 /// so those occurrences are its neighbors).
-fn shares_span(os: []index.Occ, k: usize, d: u32) bool {
-    let r = *(os.get(k) ?? return false)
-    var q = k
-    while q > 0 {
-        q -%= 1
-        let y = *(os.get(q) ?? break)
-        if y.start != r.start or y.end != r.end { break }
-        if y.def != d { return true }
-    }
-    q = k +% 1
-    while q < os.len {
-        let y = *(os.get(q) ?? break)
-        if y.start != r.start or y.end != r.end { break }
-        if y.def != d { return true }
-        q +%= 1
-    }
-    false
-}
 
 fn prepare_rename(
     srv: &Server,
@@ -7534,7 +7657,13 @@ pub fn on_feature(
         var failed = false
         if method == "textDocument/rename" {
             match server.str_of(server.get(params, "newName")) {
-                Some(nn) => { failed = rename_into(srv, i, off, nn, &mut why, out)? },
+                Some(nn) => {
+                    // The kept indexes, out of `srv` while the request reads its documents.
+                    var cache = mem.replace(&mut srv.refs, RefCache.init(srv.alloc))
+                    let r = rename_into(env, srv, &mut cache, i, off, nn, &mut why, out)
+                    mem.replace(&mut srv.refs, cache).deinit()
+                    failed = r?
+                },
                 None => {
                     return server.fail(srv, jsonrpc.INVALID_PARAMS, "rename needs a string newName")
                 },
