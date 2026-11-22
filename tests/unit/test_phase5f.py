@@ -308,13 +308,13 @@ class RuntimeTests(unittest.TestCase):
                            cwd=self.tmp.name)
         lines = r.stdout.split("\n")
         self.assertEqual(lines[0], "1", r.stdout)
-        self.assertIn("error: BrokenPipe", r.stdout)
+        self.assertIn("error: The other end is closed.", r.stdout)  # IoError.BrokenPipe's `{}`
 
     def test_stdout_closed(self):
         r = subprocess.run(["/bin/sh", "-c", f"'{self.exe}' closed >&-; echo status $?"], capture_output=True,
                            text=True, timeout=60)
         self.assertIn("status 1", r.stdout)
-        self.assertIn("error: Os", r.stderr)
+        self.assertIn("error: Any other operating-system error", r.stderr)  # IoError.Os's `{}`
 
     def test_too_many_open_files_then_no_leak(self):
         r = subprocess.run(["/bin/sh", "-c", f"ulimit -n 16 && '{self.exe}' exhaust"], capture_output=True,
