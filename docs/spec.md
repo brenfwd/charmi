@@ -686,7 +686,7 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
       stage.clear()          // fine: `put` promises not to keep `bytes`
   }
   ```
-- **Constant borrows are static** (decision const-ref-promotion): a shared borrow of a constant expression -- a literal, a constant, or a tuple, array, struct literal or enum case of those -- is the address of one read-only static that lives as long as the program, so it may be returned or stored: `fn name(k: usize) &[]u8 { TAB.get(k) ?? &"" }`, `fn five() &i64 { &5 }`.  `&mut 5`, a computed value (`&(n + 1)`, `&f()`), a linear type and a type with interior mutability stay temporaries (`B004` when returned).
+- **Constant borrows are static** (decision const-ref-promotion): a shared borrow of a constant expression -- a literal, a constant, or a tuple, array, struct literal or enum case of those -- is the address of one read-only static that lives as long as the program, so it may be returned or stored: `fn name(k: usize) &[]u8 { TAB.get(k) ?? &"" }`, `fn five() &i64 { &5 }`.  `&mut 5`, a computed value (`&(n + 1)`, `&f()`), a linear type and a type with interior mutability stay temporaries (`B004` when returned).  A constant of a type updated through shared references (`metrics.Counter`, a struct, array or option holding one) is `T074` (decision const-interior-mut): every use borrows its one read-only static, so make the value at run time and pass `&g`.
 - Error codes `B001` (use while mutably borrowed), `B002` (move while borrowed), `B003` (borrow outlives value), `B004` (returned reference not derived from parameter), `B005` (a body breaks a `@noescape` promise), `T060` (a misplaced `@noescape` / `@escapes`).
 
 ### 4.5 Free type rules
