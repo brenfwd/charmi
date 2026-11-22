@@ -9,15 +9,10 @@ tools/awslc_build.py.  Nothing here builds anything on its own.
 
 from __future__ import annotations
 
-import fcntl
-import hashlib
 import os
-import re
 import shutil
 import subprocess
 import sys
-import tarfile
-import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -191,19 +186,6 @@ def archives_audit(lib_dir: str, libc_dir: str, arch: str) -> tuple[list[str], l
         needed |= set(needs)
         missing |= set(lacks)
     return sorted(needed), sorted(missing)
-
-
-def entrypoint_note(arch: str, name: str) -> str:
-    path = os.path.join(ROOT, "tests", "data", "llvm_libc_entrypoints", arch + ".txt")
-    try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return "no entrypoint list"
-    for line in text.splitlines():
-        if line.startswith("libc.src.") and line.endswith("." + name):
-            return "LLVM-libc has an entrypoint (" + line + ") but this libc build lacks it"
-    return "LLVM-libc has no entrypoint for it"
 
 
 def deterministic_ar(ar: str, archive: str, members: list[str], platform: str = sys.platform

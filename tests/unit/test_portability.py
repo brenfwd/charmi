@@ -16,27 +16,6 @@ from unittest import mock
 from tests.unit.test_packages import PackageTestCase
 
 
-def ci_real(path: str) -> str | None:
-    """``path`` with each component matched case-insensitively against the
-    real directory (what APFS does), or None if some component is missing."""
-    path = os.path.abspath(path)
-    parts = [p for p in path.split(os.sep) if p != ""]
-    cur = os.sep
-    for p in parts:
-        try:
-            names = os.listdir(cur)
-        except OSError:
-            return None
-        if p in names:
-            cur = os.path.join(cur, p)
-            continue
-        hit = [n for n in names if n.casefold() == p.casefold()]
-        if len(hit) == 0:
-            return None
-        cur = os.path.join(cur, hit[0])
-    return cur
-
-
 class CaseExactModuleTests(PackageTestCase):
     FILES = {
         # `import p.Thing` names item `Thing` of module `p`, while

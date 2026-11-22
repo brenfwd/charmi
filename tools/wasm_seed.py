@@ -107,10 +107,6 @@ def manifest_sha() -> str:
     return manifest_field("sha256") or sys.exit(f"wasm_seed: {MANIFEST} has no `sha256` line")
 
 
-def manifest_tree() -> str:
-    return manifest_field("tree")
-
-
 def manifest_commit() -> str:
     """The commit the seed was built from (editors/vscode/scripts/bundle_server.py names the bundle after it)."""
     return manifest_field("commit")
