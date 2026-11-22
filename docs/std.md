@@ -688,7 +688,7 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
   the block, or `h.into_inner()` gives it back (`None` while other handles
   live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
-  No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C011, docs/decisions/unassigned/shared-scope-bound.md):
+  No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C011, D-3475):
   a cycle through a `Mutex` would leak it; join the thread and share its result.
   `Send` and `Sync` iff `T` is both, so a `Shared(List(u8))` made from
   `heap.page()` moves into `thread.spawn` closures: encode a message once,
