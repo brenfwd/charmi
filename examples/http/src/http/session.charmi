@@ -7,7 +7,7 @@
 // transport (the tests: `feed` a string, read `output()`) and over a socket (`serve_stream`), like std.pipe's `Stack`.
 package http
 
-import http.parse.*
+import std.http.parse.*
 import std.collections.List
 import std.io
 import std.io.IoError
@@ -56,18 +56,6 @@ pub const Response = struct {
 
 pub const Handler = fn(&Request, &mut Response) mem.AllocError!void
 
-// Collects a chunked body.
-const Collect = struct {
-    list: List(u8),
-
-    pub fn chunk(self: &mut Self, data: []u8) bool {
-        match self.list.extend_from_slice(data) {
-            Ok(_) => true,
-            Err(_) => false,
-        }
-    }
-}
-
 /// The framing of a connection's input: whole HTTP messages, cut by std.pipe (a head and its `Content-Length` body or
 /// chunks).  The largest message a session accepts is `Limits.buffered()`, at most `FRAME_MAX`.
 const FRAME_MAX: usize = 16 * 1048576
@@ -83,7 +71,7 @@ pub const Session = struct {
     alloc: mem.Allocator,
     link: Link,
     out: List(u8),
-    collect: Collect,
+    collect: List(u8),
     closed: bool,
     served: usize,
 
@@ -97,7 +85,7 @@ pub const Session = struct {
             alloc: alloc,
             link: link,
             out: List(u8).init(alloc),
-            collect: Collect { list: List(u8).init(alloc) },
+            collect: List(u8).init(alloc),
             closed: false,
             served: 0
         }
@@ -105,10 +93,9 @@ pub const Session = struct {
 
     pub fn deinit(self: Session) void {
         let Session { lim, alloc, link, out, collect, closed, served } = self
-        let Collect { list } = collect
         link.deinit()
         out.deinit()
-        list.deinit()
+        collect.deinit()
     }
 
     /// Bytes that arrived (nothing is kept once the session is closed).  A message that outgrows the bound is
@@ -127,20 +114,7 @@ pub const Session = struct {
     /// The responses queued so far.
     pub fn output(self: &Self) []u8 { self.out.as_slice() }
 
-    pub fn consume_output(self: &mut Self, n: usize) void {
-        let rest = self.out.as_slice().slice(n, self.out.len()) ?? ""
-        var keep = List(u8).init(self.alloc)
-        match keep.extend_from_slice(rest) {
-            Ok(_) => {},
-            Err(_) => {},
-        }
-        self.out.clear()
-        match self.out.extend_from_slice(keep.as_slice()) {
-            Ok(_) => {},
-            Err(_) => {},
-        }
-        keep.deinit()
-    }
+    pub fn consume_output(self: &mut Self, n: usize) void { drop_front(&mut self.out, n) }
 
     /// True after a request broke a rule or asked to close: write `output()`, then close the connection.
     pub fn closed(self: &Self) bool { self.closed }
@@ -179,12 +153,19 @@ pub const Session = struct {
             BodyKind.None => {},
             BodyKind.Length(len) => { body = rest.slice(0, len) ?? "" },
             BodyKind.Chunked => {
-                self.collect.list.clear()
-                match decode_chunked(rest, &self.lim, Collect, &mut self.collect) {
+                var scan = ChunkScan.new()
+                match scan.scan(rest, &self.lim) {
                     Chunked.Reject(status) => return self.reject(status),
-                    Chunked.Done(_) => { body = self.collect.list.as_slice() },
+                    Chunked.Incomplete => return self.reject(STATUS_BAD_REQUEST),
+                    Chunked.Done(_) => {},
                 }
+                self.collect.clear()
+                var sink = Collect { out: &mut self.collect, ok: true }
+                each_chunk(rest, Collect, &mut sink)
+                if not sink.ok { return self.reject(STATUS_INTERNAL) }
+                body = self.collect.as_slice()
             },
+            BodyKind.Close => {},
         }
         var res = Response.new(self.alloc)
         defer res.free()
