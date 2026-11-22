@@ -28,13 +28,9 @@ fn sink(t: Ticket) u32 { t.redeem() }
 """
 
 
-REQUIRES_CHARMC = True  # tests/run_tests.py: a skip here fails the gate
-
-
 class MessageTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        if not os.path.isfile(compiler.charmc_binary()):
-            self.skipTest("no charmc built")
+        compiler.skip_without_charmc(self)  # not REQUIRES_CHARMC: its performance test skips in the unit stage
         self.tmp = tempfile.mkdtemp(prefix="charmi0-msg-")
 
     def tearDown(self) -> None:

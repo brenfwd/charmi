@@ -66,6 +66,18 @@ def command() -> list[str]:
     return [b]
 
 
+def skip_without_charmc(case) -> None:
+    """Skips unittest ``case`` when no charmc is built, but fails it under the gate (``CHARMI_REQUIRE_CHARMC=1``,
+    tools/coord/gate.sh), where a missing charmc is a broken run, not a reason to skip.  For a module that has other
+    skips (a ``performance`` test under ``CHARMI_PERF=skip``), where the ``REQUIRES_CHARMC = True`` marker of
+    tests/run_tests.py would count those too."""
+    if os.path.isfile(charmc_binary()):
+        return
+    if os.environ.get("CHARMI_REQUIRE_CHARMC", "") == "1":
+        case.fail(f"no charmc at {charmc_binary()} (CHARMI_REQUIRE_CHARMC=1)")
+    case.skipTest("no charmc built")
+
+
 def pin_tool_caches() -> None:
     """Name the caller's build-tool caches in the environment before a test points `XDG_CACHE_HOME` elsewhere: the
     LLVM-libc of static builds (`CHARMI_LLVM_LIBC_CACHE`, phase 7d) and the WASI SDK (`CHARMI_WASI_SDK`, D-1943) are
