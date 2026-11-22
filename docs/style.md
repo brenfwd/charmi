@@ -369,7 +369,7 @@ and where own-line comments are.
 `charmc fmt` fixes the layout; these rules fix the names, so that an API can
 be guessed before it is looked up.  They bind `std/` and are the default for
 packages.  The rules are numbered (C1, A2, ...): `tools/std-renames.tsv` and
-the `std-names` lint (`docs/proposals/w23-std-renames.md`) cite them.
+the style lint (`./x style-lint`: tools/lint-plugin/rules.charmi and tools/style_lint.py, decision style-lint) cite them.
 
 **Constructors**
 

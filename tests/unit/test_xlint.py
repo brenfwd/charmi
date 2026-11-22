@@ -32,6 +32,7 @@ class LintTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(lint.subprocess, "run", side_effect=outputs), \
                 mock.patch.object(lint.ratchet, "run", return_value=0), \
+                mock.patch.object(lint.style_lint, "run", return_value=0), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = lint.run_lint(ROOT)
         return rc, out.getvalue(), err.getvalue()

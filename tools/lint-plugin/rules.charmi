@@ -1,0 +1,197 @@
+// tools/lint-plugin/rules.charmi: the style rules of `std` and `charmc/src` that a function's own declaration
+// decides (docs/style.md "Naming in the standard library"; docs/proposals/w23-std-renames.md section 4).
+// charmc/charmi.toml names this plugin, so `charmc fmt`, `charmc check` and the editor report its findings in
+// charmc/; `./x style-lint` (tools/style_lint.py) runs it over std and charmc/src, adds the rules no matcher can
+// say, and holds the temporary baseline of today's offenders.  Every rule is a `.Lint` until its baseline rows
+// are gone; then it becomes a plain lint with no baseline.
+import std.mem
+import std.str
+import std.syntax.Node
+import std.syntax.Rule
+
+/// A byte of `t`, or 0 past its end.
+fn byte_at(t: []u8, i: usize) u8 { *(t.get(i) ?? &0u8) }
+
+/// The index just past the `)` that closes the first `(` of `t` (the parameter list of a declaration), or
+/// `t.len` when there is none.
+fn params_end(t: []u8) usize {
+    var depth: u32 = 0
+    var i: usize = 0
+    while i < t.len {
+        let b = byte_at(t, i)
+        i = i + 1
+        if b == b'(' {
+            depth = depth +% 1
+        } else if b == b')' {
+            if depth == 1 { return i }
+            if depth > 0 { depth = depth - 1 }
+        }
+    }
+    t.len
+}
+
+/// The parameter list of a function declaration's text, without its parentheses.
+fn params(t: []u8) []u8 {
+    let open = mem.index_of(u8, t, b'(') ?? return ""
+    let end = params_end(t)
+    if end <= open + 1 { return "" }
+    t.slice(open + 1, end - 1) ?? ""
+}
+
+/// The return type of a function declaration's text, trimmed; "" when it has none.
+fn ret(t: []u8) []u8 {
+    let from = params_end(t)
+    let rest = t.slice(from, t.len) ?? ""
+    let brace = mem.index_of(u8, rest, b'{') ?? rest.len
+    str.trim(rest.slice(0, brace) ?? "")
+}
+
+/// The `k`th parameter (from 0) of a function declaration's text, trimmed; "" when there is none.
+fn param(t: []u8, k: u32) []u8 {
+    let ps = params(t)
+    var depth: u32 = 0
+    var seen: u32 = 0
+    var start: usize = 0
+    var i: usize = 0
+    while i <= ps.len {
+        let b = byte_at(ps, i)
+        if b == b'(' or b == b'[' {
+            depth = depth +% 1
+        } else if (b == b')' or b == b']') and depth > 0 {
+            depth = depth - 1
+        } else if (b == b',' and depth == 0) or i == ps.len {
+            let piece = str.trim(ps.slice(start, i) ?? "")
+            if piece.len > 0 {
+                if seen == k { return piece }
+                seen = seen +% 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn is_pub(n: &Node) bool { mem.starts_with(u8, n.text, "pub ") }
+
+fn takes_self(n: &Node) bool { mem.starts_with(u8, param(n.text, 0), "self") }
+
+/// The type of a parameter (`x: &mut T` gives `&mut T`).
+fn type_of(p: []u8) []u8 {
+    let colon = mem.index_of(u8, p, b':') ?? return ""
+    str.trim(p.slice(colon + 1, p.len) ?? "")
+}
+
+fn is_numeric(ty: []u8) bool {
+    let first = byte_at(ty, 0)
+    let digits = ty.slice(1, ty.len) ?? ""
+    var all_digits = digits.len > 0
+    for b in digits {
+        if b < b'0' or b > b'9' { all_digits = false }
+    }
+    ((first == b'i' or first == b'u' or first == b'f') and all_digits) or
+        ty == "usize" or
+        ty == "isize" or
+        ty == "comptime_int"
+}
+
+fn deinit_not_void(n: &Node) bool {
+    let r = ret(n.text)
+    is_pub(n) and r.len > 0 and r != "void"
+}
+
+fn close_cannot_fail(n: &Node) bool {
+    is_pub(n) and takes_self(n) and mem.index_of(u8, ret(n.text), b'!').is_none()
+}
+
+fn count_without_operand(n: &Node) bool {
+    is_pub(n) and takes_self(n) and param(n.text, 1).len == 0
+}
+
+fn add_not_arithmetic(n: &Node) bool {
+    if not is_pub(n) or not takes_self(n) { return false }
+    let ty = type_of(param(n.text, 1))
+    let operand = if mem.starts_with(u8, ty, "&") {
+        str.trim(ty.slice(1, ty.len) ?? "")
+    } else {
+        ty
+    }
+    not (operand == "Self" or is_numeric(operand))
+}
+
+fn copy_of_self(n: &Node) bool { is_pub(n) and takes_self(n) }
+
+pub const rules = [
+    Rule {
+        name: "c1-new",
+        on: .Fn("new"),
+        where: is_pub,
+        action: .Lint,
+        message: "a constructor is named `init`, not `new` (style C1)",
+        help: "rename it `init` (or `init_<what>`): `charmi rename`, then delete its row in tools/style-lint-baseline.tsv",
+    },
+    Rule {
+        name: "c3-create",
+        on: .Fn("create"),
+        where: is_pub,
+        action: .Lint,
+        message: "`create` is std.fs's verb for a new file (style C3)",
+        help: "an allocation is `alloc_one`; a value is `init`",
+    },
+    Rule {
+        name: "d1-deinit-void",
+        on: .Fn("deinit"),
+        where: deinit_not_void,
+        action: .Lint,
+        message: "`deinit` returns `void` (style D1)",
+        help: "a release that can fail is `close(self) E!void`",
+    },
+    Rule {
+        name: "d1-release-verb",
+        on: .Any(&[.Fn("release"), .Fn("drop"), .Fn("free"), .Fn("destroy"), .Fn("dispose")]),
+        where: is_pub,
+        action: .Lint,
+        message: "a release is `deinit` (or `close` when it can fail) (style D1)",
+        help: "rename it `deinit`; a verb of its own domain (a SQL `release`) goes in tools/style-lint-allow.tsv with a reason",
+    },
+    Rule {
+        name: "d2-close-error",
+        on: .Fn("close"),
+        where: close_cannot_fail,
+        action: .Lint,
+        message: "`close(self)` returns its error, `E!void` (style D2)",
+        help: "return the error; a release that cannot fail is `deinit`",
+    },
+    Rule {
+        name: "a2-count-operand",
+        on: .Fn("count"),
+        where: count_without_operand,
+        action: .Lint,
+        message: "`count(self)` with no operand is a size or a tally (style A2)",
+        help: "a size is `len()`; a tally is `<noun>_count()`; `count(self, x)` counts occurrences of `x`",
+    },
+    Rule {
+        name: "a4-add-operand",
+        on: .Fn("add"),
+        where: add_not_arithmetic,
+        action: .Lint,
+        message: "`add(self, x)` is arithmetic: `x` is a number or the same type (style A4)",
+        help: "an insertion is `push`, `insert` or `put`",
+    },
+    Rule {
+        name: "a4-add-str",
+        on: .Any(&[.Fn("append_str"), .Fn("add_str")]),
+        where: is_pub,
+        action: .Lint,
+        message: "a string is appended with `write` or `push_str` (style A4)",
+        help: "rename it `push_str`",
+    },
+    Rule {
+        name: "a6-copy",
+        on: .Fn("copy"),
+        where: copy_of_self,
+        action: .Lint,
+        message: "a deep copy of `self` is `clone` (style A6)",
+        help: "rename it `clone`",
+    },
+]

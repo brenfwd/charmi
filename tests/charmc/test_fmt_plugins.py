@@ -838,6 +838,28 @@ class CodeTests(Tmp):
         self.assertEqual((r.returncode, r.stderr), (0, "a.charmi:5:5: warning[one]: m\n"))
         self.assertEqual(len(set(self.programs()) - before), 2)
 
+    def test_a_standard_library_found_from_the_working_directory_builds_the_program(self) -> None:
+        # A charmc with no std above its executable (a cached compiler) finds std from the working directory; the
+        # program's build runs in the cache directory, so it is handed that std, absolute (lane style-lint: the
+        # build failed with N009 "cannot find module `std.syntax`").
+        bin_dir = tempfile.mkdtemp(prefix="charmc-bin-")  # not below the `std` of the working directory
+        self.addCleanup(shutil.rmtree, bin_dir, True)
+        exe = os.path.join(bin_dir, "charmc")
+        try:
+            os.link(charmc(), exe)  # /proc/self/exe names the link, not the tree's charmc
+        except OSError:
+            shutil.copy2(charmc(), exe)
+        os.symlink(os.path.join(ROOT, "std"), os.path.join(self.dir, "std"))
+        # A message of its own: a program cached by an earlier run is not reused.
+        tag = os.path.basename(self.dir).replace("-", "_")
+        self.write("r.charmi", plugin('Rule { name: "one", on: .Call("f"), where: fn (n) { n.arg_count() == 1 }, '
+                                      f'action: .Lint, message: "{tag}" }}'))
+        self.write("a.charmi", self.SRC)
+        env = {k: v for k, v in os.environ.items() if k != "CHARMI_STDLIB"}
+        p = subprocess.run([exe, "fmt", "--rule", "r.charmi", "--check", "a.charmi"], cwd=self.dir,
+                           capture_output=True, text=True, env=env, timeout=600)
+        self.assertEqual((p.returncode, p.stderr), (0, f"a.charmi:5:5: warning[one]: {tag}\n"))
+
     def test_a_syntax_error_in_a_rule_is_reported_where_it_is(self) -> None:
         # Gap 2: a `;` inside a closure is the parser's error at its position, not a shape mistake.
         r = self.fmt(plugin('Rule { name: "two", on: .Call("f"), where: fn (n) { let k = 2; n.arg_count() == k }, '
