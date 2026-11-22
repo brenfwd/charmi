@@ -916,7 +916,7 @@ pub const TcpListener = @satisfies(event.Source) @sync(true) linear struct {  //
     }
 
     /// Waits for and accepts a connection.  The new stream is in blocking
-    /// mode whatever the listener's mode; in non-blocking mode (or past
+    /// mode with no timeouts whatever the listener's mode and timeout; in non-blocking mode (or past
     /// `set_timeout`) no pending connection is `Err(IoError.WouldBlock)`.
     pub fn accept(self: &mut Self) IoError!TcpStream {
         let (s, _) = self.accept_from()?
@@ -940,6 +940,14 @@ pub const TcpListener = @satisfies(event.Source) @sync(true) linear struct {  //
                 let e = sys.errno()
                 if e == sys.EINTR { continue }
                 return Err(os.err(e))
+            }
+            // Linux copies the listener's `SO_RCVTIMEO` to the new socket.
+            match set_timeouts(fd, None) {
+                Ok(_) => {},
+                Err(e) => {
+                    let _ = unsafe { sys.close(fd) }
+                    return Err(e)
+                },
             }
             let peer = from_c(&st, len) ?? SocketAddr.new_v4(UNSPECIFIED_V4, 0)
             return Ok((TcpStream { fd: fd }, peer))
@@ -1616,6 +1624,35 @@ const AT_COMPTIME: ?SocketAddr = SocketAddr.parse("10.0.0.1:53")
 test "parsing at compile time" {
     let a = AT_COMPTIME ?? return Err(testing.fail("comptime"))
     testing.expect(a.port() == 53)?
+}
+
+test "accepted stream does not inherit the listener's timeout" {
+    let n = netcap.make_net()
+    errdefer netcap.retire_net(n)
+    var l = TcpListener.bind(&n, "127.0.0.1:0")?
+    errdefer l.close()
+    l.set_timeout(Some(Duration.from_millis(1)))?
+    var c = TcpStream.connect(&n, l.local_addr()?)?
+    errdefer c.close()
+    var s = l.accept()?
+    errdefer s.close()
+    var tv: [2]i64 = [-1, -1]
+    var len: u32 = 16
+    // SAFETY: `tv` is a writable 16-byte `struct timeval`.
+    let r = unsafe {
+        sys.getsockopt(
+            s.fd,
+            sys.SOL_SOCKET,
+            sys.SO_RCVTIMEO,
+            @bit_cast(*mut u8, &mut tv as *mut [2]i64),
+            &mut len as *mut u32,
+        )
+    }
+    s.close()
+    c.close()
+    l.close()
+    netcap.retire_net(n)
+    testing.expect(r == 0 and tv[0] == 0 and tv[1] == 0)?
 }
 
 test "loopback TCP" {
