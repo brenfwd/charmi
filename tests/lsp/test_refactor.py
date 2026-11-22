@@ -177,12 +177,19 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("{ util.double(n) }", self.read("README.md"))
 
     def test_a_reference_the_index_misses_is_caught_by_the_check(self):
-        # The index does not link `Bag(i32).size()` to the generic's member, and `use_bag` plans no edit: its
-        # analysis is verified all the same, and the rename is refused.
-        with open(os.path.join(self.tmp, "src/bag.charmi"), "w", encoding="utf-8") as f:
-            f.write("pub fn Bag(comptime T: type) type {\n    struct {\n        pub fn size() i32 { 1 }\n    }\n}\n")
-        with open(os.path.join(self.tmp, "src/use_bag.charmi"), "w", encoding="utf-8") as f:
-            f.write("import bag\n\npub fn n() i32 { bag.Bag(i32).size() }\n")
+        # The index does not link `count` in the template of macro `sized` (tokens until it expands), and
+        # `use_bag` (spelling `count`, a local) plans no edit: its analysis is verified all the same, and the
+        # rename is refused.
+        self.write("src/bag.charmi", """\
+            pub fn Bag(comptime T: type) type {
+                struct {
+                    pub fn count() i32 { 1 }
+                }
+            }
+
+            pub fn sized() Tokens { quote { Bag(i32).count() } }
+            """)
+        self.write("src/use_bag.charmi", "import bag\n\npub fn n() i32 {\n    let count = bag.sized()\n    count\n}\n")
         before = self.snapshot()
         r = self.run_charmc("rename", "src/bag.charmi:3:16", "len")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -219,9 +226,10 @@ class RefactorTest(unittest.TestCase):
             """)
         self.write("src/bagged.charmi", """\
             import std.mem.Allocator
+            import bag
             import bag.Bag
 
-            fn fill(b: &Bag(u8)) usize { b.size() }
+            fn fill(b: &Bag(u8)) usize { b.size() +% bag.Bag(u16).make(b.items.alloc).size() }
 
             pub fn run(alloc: Allocator) usize {
                 let b = Bag(u8).make(alloc)
@@ -237,7 +245,7 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("{ Self.init(self.items.alloc) }", self.read("src/bag.charmi"))
         bagged = self.read("src/bagged.charmi")
-        self.assertIn("{ b.count() }", bagged)
+        self.assertIn("{ b.count() +% bag.Bag(u16).init(b.items.alloc).count() }", bagged)
         self.assertIn("let b = Bag(u8).init(alloc)", bagged)
         self.assertIn("fill(&b) +% c.count()", bagged)
 
