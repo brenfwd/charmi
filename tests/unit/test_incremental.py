@@ -12,6 +12,7 @@ own (``python -m charmi0``) with a private ``XDG_CACHE_HOME``.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1338,6 +1339,26 @@ class ShardTests(unittest.TestCase):
         third = self.build(lab, self.SHARDS)
         self.assertEqual((third.count("obj_hits"), third.count("shard_hits"), third.count("shard_misses")), (1, 0, 0))
         self.assertEqual(third.program, first.program)
+
+    def exe_hash(self, lab: Lab) -> str:
+        with open(lab.path("out/exe"), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    def test_shards_without_the_cache_on_threads_give_the_same_bytes(self) -> None:
+        # Shards need no cache; LLVM runs on them on threads, and the executable is the same
+        # bytes whatever the number of threads, and as the cached build's.
+        lab = Lab(self)
+        built = {}
+        for threads in ("1", "4"):
+            r = self.build(lab, {**self.SHARDS, "CHARMI_CODEGEN_THREADS": threads}, cache=False)
+            self.assertEqual(r.program, "0\n" + EXPECT)
+            self.assertGreater(r.count("shard_misses"), 2)
+            self.assertEqual((r.count("shard_hits"), r.count("obj_misses")), (0, 0))
+            built[threads] = self.exe_hash(lab)
+        self.assertEqual(built["1"], built["4"])
+        cached = self.build(lab, {**self.SHARDS, "CHARMI_CODEGEN_THREADS": "3"})
+        self.assertEqual(cached.count("obj_misses"), 1)
+        self.assertEqual(self.exe_hash(lab), built["1"])
 
     def test_the_switch_is_part_of_the_build_key(self) -> None:
         lab = Lab(self)
