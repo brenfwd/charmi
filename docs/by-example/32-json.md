@@ -52,7 +52,7 @@ fn run(env: &Env) AppError!void {
     defer s.deinit()
     var lw = ListWriter.init(alloc)
     defer lw.into_list().deinit()
-    var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+    var w = json.Writer.init(&mut lw, json.Pretty.compact())
     json.encode(&s, &mut w)?
     w.finish()?
     out.println("{}", lw.bytes())?

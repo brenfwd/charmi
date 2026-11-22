@@ -64,7 +64,7 @@ Rect satisfies Shape: true
 - `@satisfies(Shape)` on a type checks it where it is defined; without it, the check happens at each use.
 - `dyn Shape(&x)` is a `dyn &Shape`: it can call `&Self` methods and is freely copyable. `dyn Shape(&mut x)` is
   a `dyn Shape` and can call `&mut Self` methods too.
-- A call makes the view for you: `show(&mut out, &sq)` passes `dyn Shape(&sq)` to a `dyn &Shape` parameter, and
+- A call makes the view from a reference argument: `show(&mut out, &sq)` passes `dyn Shape(&sq)` to a `dyn &Shape` parameter, and
   `&mut x` fits a `dyn Shape` one. Everywhere else (a `let`, an array element) write `dyn Shape(&x)`.
 - A default method is called through the interface: `Shape.describe(&sq)`. `sq.describe()` is an error, because
   `Square` itself has no `describe`.
