@@ -27,6 +27,7 @@ import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
 import std.process.Waited
+import std.sim
 import std.str.fmt_u64
 import std.testing
 import std.time.Duration
@@ -925,6 +926,10 @@ pub const TestArgs = struct {
     pub fail_fast: bool,
     /// `--shuffle` / `--seed N`: the seed that orders the selected tests (D-2073); None: declaration order.
     pub shuffle: ?u32,
+    /// `--sim [--seed N]`: the seed each test's process gets in `CHARMI_SIM_SEED` (std.sim, decision
+    /// deterministic-sim); None: not simulated.  `sim_files`: the FILE arguments, for the replay command.
+    pub sim: ?u64,
+    pub sim_files: [][]u8,
     /// `--timeout SECS` (0: no limit); None: not given (`DEFAULT_TIMEOUT`, `fuzz_timeout`).
     pub timeout: ?u32,
     /// `--error-format short`.
@@ -1475,6 +1480,44 @@ fn say_seed(args: &TestArgs, seed: u32, to: &mut List(u8)) Abort!void {
     add(to, ")\n")
 }
 
+// `sim seed: 0xN` and how to replay it, before the first test.
+fn say_sim_seed(seed: u64, to: &mut List(u8)) Abort!void {
+    add(to, "sim seed: ")?
+    add_hex(to, seed)?
+    add(to, " (replay with --sim --seed ")?
+    add_hex(to, seed)?
+    add(to, ")\n")
+}
+
+// Under a failed simulated test: the command that runs it alone with the same seed.
+fn say_replay(args: &TestArgs, seed: u64, name: []u8, to: &mut List(u8)) Abort!void {
+    add(to, "  replay: charmi test ")?
+    for f in args.sim_files {
+        add_shell_word(to, f)?
+        add(to, " ")?
+    }
+    add(to, "--sim --seed ")?
+    add_hex(to, seed)?
+    add(to, " --exact --filter ")?
+    add_shell_word(to, name)?
+    add(to, "\n")
+}
+
+// `w` as one POSIX shell word: as it is when every byte is plain, else in single quotes (a `'` as `'\\''`).
+fn add_shell_word(to: &mut List(u8), w: []u8) Abort!void {
+    var plain = w.len > 0
+    for c in w {
+        let alnum = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if not (alnum or mem.index_of("._/:=@%+-,", c).is_some()) { plain = false }
+    }
+    if plain { return add(to, w) }
+    to.push(39)?
+    for c in w {
+        if c == 39 { add(to, "'\\''")? } else { to.push(c)? }
+    }
+    to.push(39)
+}
+
 // `--list`: each selected test's `module: "name"`, one per line, then
 // `N tests`; nothing runs.
 fn list_selected(
@@ -1535,6 +1578,10 @@ fn run_selected(
         if args.json { say_seed(args, seed, stderr)? } else { say_seed(args, seed, stdout)? }
         flush_live(env, args, stdout, stderr)
     }
+    if args.sim is Some(seed) {
+        if args.json { say_sim_seed(seed, stderr)? } else { say_sim_seed(seed, stdout)? }
+        flush_live(env, args, stdout, stderr)
+    }
     var p: usize = 0
     while p < order.len() {
         if args.fail_fast and failures.len() > 0 { break }
@@ -1555,7 +1602,10 @@ fn run_selected(
         defer fuzz_env.deinit()
         var none_samples = List(u8).init(ds.alloc())
         defer none_samples.deinit()
-        build_fuzz_env_words(args, None, false, &mut fuzz_env)?
+        // Under --sim a fuzz block draws from the sim seed too, so the replay line repeats its inputs
+        let fuzz_seed: ?u64 = if args.fuzz_seed is None { args.sim } else { None }
+        build_fuzz_env_words(args, fuzz_seed, false, &mut fuzz_env)?
+        if args.sim is Some(seed) { push_kv_hex(&mut fuzz_env, sim.SEED_VAR, seed)? }
         let r = run_one_in(
             env,
             exe,
@@ -1582,6 +1632,7 @@ fn run_selected(
         add(stdout, if r.passed { " ... ok\n" } else { " ... FAILED\n" })?
         flush_live(env, args, stdout, stderr)
         if not r.passed {
+            if args.sim is Some(seed) { say_replay(args, seed, name, stdout)? }
             failures.push(Failure { l_from: l_from, l_to: l_to, r: r })?
         }
         p += 1
@@ -2232,7 +2283,8 @@ fn apply_child_env(
     var it = env.vars()
     loop {
         let (k, v) = it.next() ?? break
-        if remotecache.is_credential_var(k) or k == "TMPDIR" { continue }
+        // The simulation seed comes from --sim only: an ambient one would seed a plain run's schedulers
+        if remotecache.is_credential_var(k) or k == "TMPDIR" or k == sim.SEED_VAR { continue }
         if k == "CHARMI_FUZZ_CASES" or
             k == "CHARMI_FUZZ_TIME_MS" or
             k == "CHARMI_FUZZ_SEED" or
@@ -2284,7 +2336,15 @@ fn push_kv_u64(out: &mut List(u8), k: []u8, v: u64) Abort!void {
 
 fn push_kv_hex(out: &mut List(u8), k: []u8, v: u64) Abort!void {
     add(out, k)?
-    add(out, "=0x")?
+    add(out, "=")?
+    add_hex(out, v)?
+    out.push(0)?
+    Ok()
+}
+
+// `v` as `0x` and upper-case hexadecimal digits, without leading zeros.
+fn add_hex(out: &mut List(u8), v: u64) Abort!void {
+    add(out, "0x")?
     let hex = "0123456789ABCDEF"
     var buf: [16]u8 = [0u8] ** 16
     var x = v
@@ -2297,9 +2357,7 @@ fn push_kv_hex(out: &mut List(u8), k: []u8, v: u64) Abort!void {
     var start: usize = 0
     while start < 15 and buf[start] == 48 { start += 1 }
     let sl: []u8 = &buf
-    add(out, sl.slice(start, 16) ?? "0")?
-    out.push(0)?
-    Ok()
+    add(out, sl.slice(start, 16) ?? "0")
 }
 
 fn build_fuzz_env_words(

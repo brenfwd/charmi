@@ -92,6 +92,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 50. [Property tests and test order](50-fuzz-and-shuffle.md) (`fuzz`, `--shuffle`, `--seed`)
 56. [Valgrind client requests](56-valgrind.md) (`std.valgrind`, `--valgrind`, an arena memcheck understands)
 57. [Sealed binaries](57-sealed-binaries.md) (`env.seal()`, `--seal-report`, a seccomp allowlist the compiler derives)
+59. [Deterministic simulation](59-deterministic-simulation.md) (`--sim`, `--seed`, `std.sim`, a seeded fiber scheduler)
 
 ## Packages and targets
 

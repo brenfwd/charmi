@@ -1,0 +1,100 @@
+// std.sim: deterministic simulation (decision deterministic-sim, rung 1).  `charmi test --sim` runs every test
+// with a seed; each `fiber.Scheduler` made in that run picks its next runnable fiber with a generator seeded from it instead of
+// first-in first-out, so a test with fibers explores a different interleaving per seed, and the same seed gives
+// the same interleaving, bit for bit.  Time stays virtual with `time.manual_clock()` (a scheduler with nothing
+// to run jumps it to the first timer), so no wall clock is read.  A failing test prints its seed and the
+// command that replays it:
+//
+//     $ charmi test --sim
+//     sim seed: 0x5EED0193 (replay with --sim --seed 0x5EED0193)
+//     test main: "consumer sees the producer's value" ... FAILED
+//       replay: charmi test --sim --seed 0x5EED0193 --exact --filter "consumer sees the producer's value"
+//
+// Without `--sim` nothing changes: schedulers are first-in first-out and `seed()` is None.  A test that wants
+// one interleaving whatever the flags gives the seed itself: `fiber.Scheduler.init_seeded(alloc, &clock, 7)`.
+// Later rungs (decision deterministic-sim): a simulated `env.clock()`, an in-memory network and file system.
+
+import std.rand
+import std.testing
+
+/// The variable `charmi test --sim` sets in each test's process: the run's seed, decimal or `0x` hex.
+pub const SEED_VAR: []u8 = "CHARMI_SIM_SEED"
+const SEED_VAR_C: []u8 = "CHARMI_SIM_SEED\x00"
+// The longest seed text: `0x`, 16 digits and a separator every 4.
+const SEED_TEXT_MAX: usize = 24
+
+/// This run's simulation seed: the one `charmi test --sim [--seed N]` chose, else None (not simulated).
+pub fn seed() ?u64 {
+    // SAFETY: the name ends in a NUL byte; `getenv` returns a NUL-terminated string or null.
+    let p = unsafe { getenv(SEED_VAR_C.ptr) } ?? return None
+    var text: [SEED_TEXT_MAX]u8 = [0] ** SEED_TEXT_MAX
+    var n: usize = 0
+    loop {
+        // SAFETY: `p` is NUL-terminated and the loop stops at its first NUL byte.
+        let c = unsafe { p.add(n).read() }
+        if c == 0 { break }
+        if n >= text.len { return None }  // longer than any seed
+        text[n] = c
+        n = n +% 1
+    }
+    parse_seed(text.slice(0, n) ?? "")
+}
+
+/// True when this run is simulated (`charmi test --sim`).
+pub fn active() bool { seed().is_some() }
+
+/// The generator a simulated component draws its choices from: a function of the run's seed and of `stream`,
+/// which keeps two components (a scheduler, a network) from sharing one sequence of draws.
+pub fn rng_for(seed: u64, stream: u64) rand.Rng {
+    rand.Rng.seeded(seed ^ (stream *% 0x9E3779B97F4A7C15))
+}
+
+/// `text` as a seed: decimal, or hexadecimal after `0x`, with `_` separators; None when it is neither.
+pub fn parse_seed(text: []u8) ?u64 {
+    var base: u64 = 10
+    var i: usize = 0
+    if text.len > 2 and text[0] == 48 and (text[1] == 120 or text[1] == 88) {
+        base = 16
+        i = 2
+    }
+    var v: u64 = 0
+    var any = false
+    while i < text.len {
+        let c = text[i]
+        i += 1
+        if c == 95 { continue }
+        var d: u64 = 99
+        if c >= 48 and c <= 57 { d = (c - 48) as u64 }
+        if c >= 97 and c <= 102 { d = (c - 87) as u64 }
+        if c >= 65 and c <= 70 { d = (c - 55) as u64 }
+        if d >= base { return None }
+        let next = v *% base +% d
+        if next / base != v { return None }
+        v = next
+        any = true
+    }
+    if any { Some(v) } else { None }
+}
+
+extern "c" {
+    fn getenv(name: *u8) ?*u8
+}
+
+test "parse_seed reads decimal and 0x hex, with separators" {
+    testing.expect(parse_seed("42") == Some(42))?
+    testing.expect(parse_seed("0x5eed_0193") == Some(0x5eed0193))?
+    testing.expect(parse_seed("0XFF") == Some(255))?
+    testing.expect(parse_seed("") == None)?
+    testing.expect(parse_seed("0x") == None)?
+    testing.expect(parse_seed("12z") == None)?
+    testing.expect(parse_seed("0xffffffffffffffff1") == None)?
+}
+
+test "rng_for: the same seed and stream give the same draws, another stream others" {
+    var a = rng_for(7, 1)
+    var b = rng_for(7, 1)
+    var c = rng_for(7, 2)
+    let x = a.next_u64()
+    testing.expect(x == b.next_u64())?
+    testing.expect(x != c.next_u64())?
+}
