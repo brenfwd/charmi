@@ -374,7 +374,8 @@ class RefactorTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
 
     def test_variants_named_with_a_leading_dot(self):
-        # `.Timeout` names a variant of the enum sema infers: the rename edits it, references list it.
+        # `.Timeout` names a variant of the enum sema infers, `Failed.Timeout` the variant of the inferred error
+        # set that came from `Wait`: the rename edits them, references list them.
         text = textwrap.dedent("""\
             pub const Wait = enum { Ready, Timeout }
 
@@ -391,6 +392,24 @@ class RefactorTest(unittest.TestCase):
                     Err(e) => code(e),
                 }
             }
+
+            fn wait_once(n: u32) !u32 {
+                if n == 0 { return Err(Wait.Timeout) }
+                Ok(n)
+            }
+
+            pub fn timed_out(n: u32) bool {
+                match wait_once(n) {
+                    Ok(_) => false,
+                    Err(e) => {
+                        const Failed = wait_once.Error
+                        match e {
+                            Failed.Ready => false,
+                            Failed.Timeout => true,
+                        }
+                    },
+                }
+            }
             """)
         self.write("src/wait.charmi", text)
         c = LspClient()
@@ -401,7 +420,7 @@ class RefactorTest(unittest.TestCase):
             refs = c.request("textDocument/references", {
                 "textDocument": {"uri": uri}, "position": offset_to_pos(text, text.index("Timeout")),
                 "context": {"includeDeclaration": True}})
-            self.assertEqual(len(refs), 3, refs)
+            self.assertEqual(len(refs), 5, refs)
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
         r = self.run_charmc("rename", "src/wait.charmi:Wait.Timeout", "TimedOut")
@@ -409,6 +428,7 @@ class RefactorTest(unittest.TestCase):
         renamed = self.read("src/wait.charmi")
         self.assertIn(".TimedOut => 2,", renamed)
         self.assertIn("code(.TimedOut)", renamed)
+        self.assertIn("Failed.TimedOut => true,", renamed)
 
 
 if __name__ == "__main__":
