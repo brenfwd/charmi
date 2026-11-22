@@ -295,6 +295,10 @@ class CheckRoutingTests(unittest.TestCase):
         self.assertEqual(build.check_files([]), [])
         self.assertEqual(build.check_files(["--stdlib", "std"]), [])
 
+    def test_the_word_charmc_is_the_whole_compiler_check(self):
+        self.assertEqual(build.without_target_word(["charmc", "--stdlib", "std"]), ["--stdlib", "std"])
+        self.assertEqual(build.without_target_word(["a.charmi"]), ["a.charmi"])
+
     def test_files_mixed_with_other_arguments_are_a_usage_error(self):
         with self.assertRaises(SystemExit):
             build.check_files(["a.charmi", "--verbose"])

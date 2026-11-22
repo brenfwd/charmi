@@ -455,7 +455,13 @@ def check_files(argv: list[str]) -> list[str]:
     return files
 
 
+def without_target_word(argv: list[str]) -> list[str]:
+    """`./x check charmc` names the whole-compiler check (the default); the word is not a charmc argument."""
+    return [a for a in argv if a != "charmc"]
+
+
 def cmd_check(argv: list[str]) -> int:
+    argv = without_target_word(argv)
     files = check_files(argv)
     if files:
         from xcli import lsp

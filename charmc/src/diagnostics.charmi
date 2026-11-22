@@ -10,10 +10,12 @@
 
 import codes
 import mvs
+import std.ascii
 import std.collections.List
 import std.heap
 import std.mem
 import std.mem.Allocator
+import std.str
 import std.str.fmt_u64
 import std.str.utf8
 import std.testing
@@ -1087,16 +1089,16 @@ pub const Diagnostics = linear struct {
         let d = Diagnostic {
             code: code_of(code),
             severity: sev,
-            message: message,
+            message: self.user_text(message),
             has_span: sp.is_some(),
             span: sp ?? span(NONE, 0, 0),
-            label: label,
+            label: self.user_text(label),
             sec_first: NONE,
             sec_last: NONE,
             notes_first: NONE,
             notes_last: NONE,
             has_help: help.is_some(),
-            help: help ?? EMPTY,
+            help: self.user_text(help ?? EMPTY),
             precheck: false,
             artefact: false,
             stage: self.stage,
@@ -1111,7 +1113,11 @@ pub const Diagnostics = linear struct {
     /// Adds secondary label `msg` at `sp` to diagnostic `id`.
     pub fn add_secondary(self: &mut Self, id: u32, sp: Span, msg: Text) Abort!void {
         let n = u32.try_from(self.labels.len())?
-        match self.labels.push(LabelNode { label: Label { span: sp, message: msg }, next: NONE }) {
+        let shown = self.user_text(msg)
+        match self.labels.push(LabelNode {
+            label: Label { span: sp, message: shown },
+            next: NONE
+        }) {
             Ok(_) => {},
             Err(_) => return Err(Abort.OutOfMemory),
         }
@@ -1135,10 +1141,27 @@ pub const Diagnostics = linear struct {
         Ok()
     }
 
+    // `t` as the user reads it, without its decision references
+    // (`add_without_decisions`); `t` itself when it has none or memory runs out.
+    fn user_text(self: &mut Self, t: Text) Text {
+        if not has_decision_ref(self.get_text(t)) { return t }
+        var buf = List(u8).init(self.alloc())
+        defer buf.deinit()
+        match add_without_decisions(self.get_text(t), &mut buf) {
+            Ok(_) => {},
+            Err(_) => return t,
+        }
+        match self.text(buf.as_slice()) {
+            Ok(u) => u,
+            Err(_) => t,
+        }
+    }
+
     /// Adds note `t` to diagnostic `id` (charmi0's `d.notes.append`).
     pub fn add_note(self: &mut Self, id: u32, t: Text) Abort!void {
         let n = u32.try_from(self.notes.len())?
-        match self.notes.push(NoteNode { text: t, next: NONE }) {
+        let shown = self.user_text(t)
+        match self.notes.push(NoteNode { text: shown, next: NONE }) {
             Ok(_) => {},
             Err(_) => return Err(Abort.OutOfMemory),
         }
@@ -1168,9 +1191,10 @@ pub const Diagnostics = linear struct {
     }
 
     pub fn set_help(self: &mut Self, id: u32, t: Text) void {
+        let shown = self.user_text(t)
         if self.all.get_mut(id as usize) is Some(d) {
             d.has_help = true
-            d.help = t
+            d.help = shown
         }
     }
 
@@ -1200,8 +1224,9 @@ pub const Diagnostics = linear struct {
 
     /// Replaces the primary label of diagnostic `id`.
     pub fn set_label(self: &mut Self, id: u32, t: Text) void {
+        let shown = self.user_text(t)
         if self.all.get_mut(id as usize) is Some(d) {
-            d.label = t
+            d.label = shown
         }
     }
 
@@ -1318,11 +1343,29 @@ pub const Diagnostics = linear struct {
     }
 
     /// `open_error` and `close`: an error without secondary labels, notes
-    /// or help.
+    /// or help.  A user-facing error wants `error_help` (or `set_help`).
     pub fn error(self: &mut Self, code: []u8, message: Text, sp: ?Span, label: Text) Abort!u32 {
         let id = self.open_error(code, message, sp, label)?
         self.close(id)?
         Ok(id)
+    }
+
+    /// An error whose `label` names what is wrong at the offending token and
+    /// whose `help` says what to write instead: the one call for an error
+    /// whose label and help are fixed text.
+    ///
+    ///     ds.error_help("T001", msg, Some(arg), "not a string literal", "write `@intrinsic(\"meta.lit\")`")?
+    pub fn error_help(
+        self: &mut Self,
+        code: []u8,
+        message: Text,
+        sp: ?Span,
+        label: []u8,
+        help: []u8,
+    ) Abort!u32 {
+        let l = self.text(label)?
+        let h = self.text(help)?
+        self.error_full(code, message, sp, l, &[], &[], Some(h))
     }
 
     /// An error with everything charmi0's `error` takes.
@@ -2805,6 +2848,151 @@ pub fn add(out: &mut List(u8), s: []u8) Abort!void {
     match out.extend_from_slice(s) {
         Ok(_) => Ok(),
         Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+// A diagnostic's text names the spec, never the decision log: `D-123` means
+// nothing to a user.  `(spec 4.4, decisions D-1721)` reads `(spec 4.4)`, and a
+// group of nothing but decisions (` (D-47, D-279)`) goes with its space.
+
+const DECISION_PREFIXES: [2][]u8 = ["decisions ", "decision "]
+
+// The byte of `s` at `i`; 0 past its end.
+fn byte_or_nul(s: []u8, i: usize) u8 { *(s.get(i) ?? return 0) }
+
+/// Whether `s` mentions a decision (`D-` and a digit).
+pub fn has_decision_ref(s: []u8) bool {
+    var i: usize = 0
+    while i < s.len {
+        if byte_or_nul(s, i) == b'D' and
+            byte_or_nul(s, i +% 1) == b'-' and
+            ascii.is_digit(byte_or_nul(s, i +% 2)) {
+            return true
+        }
+        i = i +% 1
+    }
+    false
+}
+
+// `piece` (between the `,` / `;` of a parenthesised group) is one decision
+// reference: `D-12`, `D-12a`, `decisions D-12`.
+fn is_decision_piece(piece: []u8) bool {
+    var p = str.trim(piece)
+    for prefix in DECISION_PREFIXES {
+        if mem.starts_with(p, prefix) { p = str.trim(p.slice(prefix.len, p.len) ?? p) }
+    }
+    if not mem.starts_with(p, "D-") { return false }
+    var k: usize = 2
+    while ascii.is_digit(byte_or_nul(p, k)) { k = k +% 1 }
+    if k == 2 { return false }
+    if ascii.is_lower(byte_or_nul(p, k)) { k = k +% 1 }
+    k == p.len
+}
+
+// The index of the `)` closing the `(` at `open`, if any; parentheses in
+// backticked code (`` `f(x)` ``) do not count.
+fn group_end(s: []u8, open: usize) ?usize {
+    var depth: usize = 0
+    var in_code = false
+    var i = open
+    while i < s.len {
+        let c = byte_or_nul(s, i)
+        if c == b'`' { in_code = not in_code }
+        if in_code {
+            i = i +% 1
+            continue
+        }
+        if c == b'(' { depth = depth +% 1 }
+        if c == b')' {
+            depth = depth -% 1
+            if depth == 0 { return Some(i) }
+        }
+        i = i +% 1
+    }
+    None
+}
+
+// A piece of a parenthesised group ends at `k`: a `,`, a `;` or the end.
+fn ends_piece(g: []u8, k: usize) bool {
+    match g.get(k) {
+        Some(c) => *c == b',' or *c == b';',
+        None => true,
+    }
+}
+
+// Appends group `g` (the text inside a pair of parentheses) to `out` without
+// its decision pieces, keeping the separators between the pieces kept.
+// Returns the number of pieces kept.
+fn add_group_without_decisions(g: []u8, out: &mut List(u8)) Abort!usize {
+    var kept: usize = 0
+    var from: usize = 0
+    var sep: []u8 = ""
+    var k: usize = 0
+    while k <= g.len {
+        if ends_piece(g, k) {
+            let piece = g.slice(from, k) ?? ""
+            if not is_decision_piece(piece) {
+                if kept == 0 {
+                    add(out, str.trim_start(piece))?
+                } else {
+                    add(out, sep)?
+                    add(out, piece)?
+                }
+                kept = kept +% 1
+            }
+            sep = g.slice(k, k +% 1) ?? ""
+            from = k +% 1
+        }
+        k = k +% 1
+    }
+    Ok(kept)
+}
+
+/// Appends `s` to `out` without its decision references (`(decisions D-1)`,
+/// `; D-2` inside parentheses); the rest of the text is kept as written.
+pub fn add_without_decisions(s: []u8, out: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < s.len {
+        if byte_or_nul(s, i) == b'(' and group_end(s, i) is Some(close) {
+            let g = s.slice(i +% 1, close) ?? ""
+            if has_decision_ref(g) {
+                let before = out.len()
+                add(out, "(")?
+                if add_group_without_decisions(g, out)? > 0 {
+                    add(out, ")")?
+                } else {
+                    let e = str.trim_end(out.as_slice().slice(0, before) ?? "").len
+                    out.truncate(e)
+                }
+                i = close +% 1
+                continue
+            }
+        }
+        add(out, s.slice(i, i +% 1) ?? "")?
+        i = i +% 1
+    }
+    Ok()
+}
+
+test "a diagnostic's text keeps its spec references and drops its decision references" {
+    let cases: [7]([]u8, []u8) = [
+        ("an `f(` here (decisions D-1)", "an `f(` here"),
+        ("refused (spec 4.4, decisions D-1721)", "refused (spec 4.4)"),
+        ("refused here (decisions D-047, D-279)", "refused here"),
+        ("a module (spec 7.6; decisions D-100).", "a module (spec 7.6)."),
+        ("a pointer (`next: ?*Node(T)`; decisions D-146)", "a pointer (`next: ?*Node(T)`)"),
+        ("audited (D021, D-2190) words", "audited (D021) words"),
+        (
+            "plain (spec 3.1) text, D-12 stays outside a group",
+            "plain (spec 3.1) text, D-12 stays outside a group",
+        ),
+    ]
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    for (input, want) in cases {
+        out.clear()
+        add_without_decisions(input, &mut out)?
+        testing.expect_eq([]u8, want, out.as_slice())?
     }
 }
 
