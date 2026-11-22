@@ -531,7 +531,7 @@ class Stage1SeedTests(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = preflight.run_preflight(ROOT, base="HEAD", skip_fmt=True)
         self.assertEqual(rc, 1)
-        self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", "src/main.charmi"])
+        self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", "charmc/src/main.charmi"])
 
 
 class RebaseMarkerTests(unittest.TestCase):
