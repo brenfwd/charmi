@@ -99,13 +99,36 @@ fn is_float(ck: &Checker, t: TypeId) bool { types.is_float(&ck.ts, t) }
 
 fn is_vector(ck: &Checker, t: TypeId) bool { types.is_vector(&ck.ts, t) }
 
+/// The value of integer constant `h`: a literal, of at most 128 bits or longer (`Hir.big_lits`, D-601); None for
+/// anything else.
+fn const_int_of(ck: &mut Checker, h: ExprId) Abort!?Int {
+    if ck.hir.big_lit(h) is Some(digits) {
+        return Ok(ck.ct.values.ints.parse_literal(ck.ds.get_text(digits))?)
+    }
+    match int_lit_of(ck, h) {
+        Some(x) => Ok(Some(iv_int(ck, x.value)?)),
+        None => Ok(None),
+    }
+}
+
 fn mk_int(ck: &mut Checker, ty: TypeId, sp: Span, v: IntVal) Abort!ExprId {
     ck.hir.add_expr(ty, sp, HExprKind.IntLit(hir.HIntLit { value: v, is_char: false }))
 }
 
 fn mk_int_z(ck: &mut Checker, ty: TypeId, sp: Span, v: Int) Abort!ExprId {
-    let iv = (int_iv(ck, v)?)?
-    mk_int(ck, ty, sp, iv)
+    if int_iv(ck, v)? is Some(iv) { return mk_int(ck, ty, sp, iv) }
+    if ty != types.COMPTIME_INT { return Err(Abort.Internal) }  // a sized integer type holds at most 128 bits
+    mk_big_int(ck, sp, v)
+}
+
+/// A folded `comptime_int` of more than 128 bits: a literal of its decimal digits, which the evaluator folds
+/// exactly (`Hir.big_lits`, D-601), as `literals.check_int_lit` makes for a long literal.
+fn mk_big_int(ck: &mut Checker, sp: Span, v: Int) Abort!ExprId {
+    state.say_int(ck, v)?
+    let digits = state.take(ck)?
+    let h = mk_int(ck, types.COMPTIME_INT, sp, IntVal { neg: false, mag: 0 })?
+    ck.hir.add_big_lit(h, digits)?
+    Ok(h)
 }
 
 fn mk_float(ck: &mut Checker, ty: TypeId, sp: Span, v: f64) Abort!ExprId {
@@ -459,7 +482,8 @@ fn overflow_error(ck: &mut Checker, ty: TypeId, v: Int, sp: Span) Abort!void {
     state.say_range_text(ck, ty)?
     state.say(ck, ")")?
     let l = state.take(ck)?
-    expr.error(ck, "T004", m, Some(sp), l, &expr.NO_LABELS, &expr.NO_NOTES, None)
+    let help = state.txt(ck, "use a wider type, e.g. `i64`, or wrapping arithmetic: `a +% b`")?
+    expr.error(ck, "T004", m, Some(sp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(help))
 }
 
 pub fn check_deref(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, u: ast.Unary) Abort!ExprId {
@@ -1442,9 +1466,7 @@ fn plain_binary_op(
     let li = int_lit_of(ck, l)
     let ri = int_lit_of(ck, r)
     if arith_name(op) is Some(name) {
-        if (li, ri) is (Some(x), Some(y)) {
-            let a = iv_int(ck, x.value)?
-            let b = iv_int(ck, y.value)?
+        if (const_int_of(ck, l)?, const_int_of(ck, r)?) is (Some(a), Some(b)) {
             let v = match op {
                 Op.Add => ck.ints().add(a, b)?,
                 Op.Sub => ck.ints().sub(a, b)?,
@@ -1471,9 +1493,7 @@ fn plain_binary_op(
         return mk_binary(ck, ty, sp, name, l, r, op_span)
     }
     if bit_name(op) is Some(name) {
-        if (li, ri) is (Some(x), Some(y)) {
-            let a = iv_int(ck, x.value)?
-            let b = iv_int(ck, y.value)?
+        if (const_int_of(ck, l)?, const_int_of(ck, r)?) is (Some(a), Some(b)) {
             let v = match op {
                 Op.BitAnd => ck.ints().bit_and(a, b)?,
                 Op.BitOr => ck.ints().bit_or(a, b)?,
@@ -1496,10 +1516,7 @@ pub fn fold_result(ck: &mut Checker, v: Int, ty: TypeId, sp: Span) Abort!ExprId 
         overflow_error(ck, ty, v, sp)?
         return expr.err_expr(&mut ck.hir, sp)  // no cascading T001
     }
-    match int_iv(ck, v)? {
-        Some(iv) => mk_int(ck, ty, sp, iv),
-        None => Err(Abort.Internal),  // TEMP(8c): a comptime_int beyond 128 bits needs 8c's IntVal
-    }
+    mk_int_z(ck, ty, sp, v)
 }
 
 pub fn compare_op(
@@ -1785,8 +1802,8 @@ pub fn shift_op(
     let lci = is_comptime_int(ety(ck, l))
     let rci = is_comptime_int(ety(ck, r))
     if lci and rci {
-        let (x, y) = match (int_lit_of(ck, l), int_lit_of(ck, r)) {
-            (Some(x), Some(y)) => (x, y),
+        let (a, y) = match (const_int_of(ck, l)?, int_lit_of(ck, r)) {
+            (Some(a), Some(y)) => (a, y),
             // Comptime integers known only when comptime code runs (D-137).
             _ => return mk_binary(ck, types.COMPTIME_INT, sp, name, l, r, op_span),
         }
@@ -1798,7 +1815,6 @@ pub fn shift_op(
             simple(ck, "P004", op_span, "invalid shift amount", "")?
             return mk_int(ck, types.COMPTIME_INT, sp, IntVal { neg: false, mag: 0 })
         }
-        let a = iv_int(ck, x.value)?
         let k = y.value.mag.truncate(u64)
         let v = if shl { ck.ints().shl(a, k)? } else { ck.ints().shr(a, k)? }
         return mk_int_z(ck, types.COMPTIME_INT, sp, v)

@@ -151,11 +151,40 @@ pub fn check_struct_lit(
         t(ck, st)?
         s(ck, "` is not a struct type")?
         let m = take(ck)
-        casts.err(ck, "T009", m, tsp, "not a struct", EMPTY)?
+        s(ck, "name a struct type before the braces, e.g. `Point { x: 1, y: 2 }`")?
+        let help = take(ck)
+        casts.err(ck, "T009", m, tsp, "not a struct", help)?
         infer_fields(ck, bc, sl)?
         return expr.err_expr(&mut ck.hir, sp)
     }
     let n = ck.ts.field_count(st)
+    let (n_private, n_module_private) = count_private_fields(ck, st, n)
+    if n == 0 and visibility.foreign(ck, st) {
+        return reject_fieldless_foreign(ck, bc, sl, st, tsp, sp)
+    }
+    if n_private > 0 {
+        return reject_private_fields(ck, bc, sl, st, tsp, sp, n, n_private, n_module_private)
+    }
+    if is_union(&ck.ts, st) { return union_lit(ck, bc, e, sl, st) }
+    var values = List(?HId).init(ck.ds.alloc())
+    defer values.deinit()
+    var order = List(u32).init(ck.ds.alloc())
+    defer order.deinit()
+    var i: u32 = 0
+    while i < n {
+        values.push(None)?
+        i = i +% 1
+    }
+    let found_bad = check_field_values(ck, bc, sl, st, &mut values, &mut order)?
+    fill_defaults(ck, &mut bc.ct, st, sp, &mut values)?
+    if check_missing_fields(ck, st, sp, n, &values, found_bad)? {
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    build_struct_lit(ck, bc, st, sp, &mut values, &order)
+}
+
+/// How many fields of `st` are not visible here, and how many of those are private to their module.
+fn count_private_fields(ck: &mut Checker, st: TypeId, n: u32) (u32, u32) {
     var n_private: u32 = 0
     var n_module_private: u32 = 0
     var i: u32 = 0
@@ -168,79 +197,104 @@ pub fn check_struct_lit(
         }
         i = i +% 1
     }
-    if n == 0 and visibility.foreign(ck, st) {
-        s(ck, "cannot construct `")?
-        t(ck, st)?
-        s(ck, "` outside its module: it has no fields, so only its own module can build it")?
-        let m = take(ck)
-        s(ck, "call a constructor function of `")?
-        t(ck, st)?
-        s(ck, "` (decisions D-089)")?
-        let hp = take(ck)
-        casts.err(ck, "N008", m, tsp, "has no pub fields", hp)?
-        infer_fields(ck, bc, sl)?
-        return expr.err_expr(&mut ck.hir, sp)
+    (n_private, n_module_private)
+}
+
+/// N008: a struct without fields cannot be built outside its module.
+fn reject_fieldless_foreign(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sl: ast.StructLit,
+    st: TypeId,
+    tsp: Span,
+    sp: Span,
+) Abort!HId {
+    s(ck, "cannot construct `")?
+    t(ck, st)?
+    s(ck, "` outside its module: it has no fields, so only its own module can build it")?
+    let m = take(ck)
+    s(ck, "call a constructor function of `")?
+    t(ck, st)?
+    s(ck, "`")?
+    let help = take(ck)
+    casts.err(ck, "N008", m, tsp, "has no pub fields", help)?
+    infer_fields(ck, bc, sl)?
+    return expr.err_expr(&mut ck.hir, sp)
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+/// N008: fields not visible here; the field values are still checked.
+fn reject_private_fields(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sl: ast.StructLit,
+    st: TypeId,
+    tsp: Span,
+    sp: Span,
+    n: u32,
+    n_private: u32,
+    n_module_private: u32,
+) Abort!HId {
+    var i: u32 = 0
+    let many = n_private > 1
+    var where_: []u8 = "its module"
+    var what2: []u8 = "private"
+    if n_module_private == 0 {
+        where_ = "its package"
+        what2 = "not visible here"
+    } else if n_module_private < n_private {
+        what2 = "not visible here"
     }
-    if n_private > 0 {
-        let many = n_private > 1
-        var where_: []u8 = "its module"
-        var what2: []u8 = "private"
-        if n_module_private == 0 {
-            where_ = "its package"
-            what2 = "not visible here"
-        } else if n_module_private < n_private {
-            what2 = "not visible here"
-        }
-        s(ck, "cannot construct `")?
-        t(ck, st)?
-        s(ck, "` outside ")?
-        s(ck, where_)?
-        s(ck, if many { ": fields " } else { ": field " })?
-        var first = true
-        i = 0
-        while i < n {
-            if not visibility.field_visible(ck, st, i) {
-                if not first { s(ck, ", ")? }
-                first = false
-                s(ck, "`")?
-                say_field(ck, st, i)?
-                s(ck, "`")?
-            }
-            i = i +% 1
-        }
-        s(ck, if many { " are " } else { " is " })?
-        s(ck, what2)?
-        let m = take(ck)
-        s(ck, "call a constructor function of `")?
-        t(ck, st)?
-        s(ck, "`, or declare every field `pub` (decisions D-086, D-104)")?
-        let hp = take(ck)
-        casts.err(ck, "N008", m, tsp, "has private fields", hp)?
-        var j: u32 = 0
-        while j < sl.fields.len {
-            if field_init(ck, sl, j) is Some(fi) {
-                match field_index(ck, st, fi.name) {
-                    Some(fx) => {
-                        let fty = ck.ts.field_ty(st, fx)
-                        let _ = rc.expr_to(ck, bc, fi.value.i, fty)?
-                    },
-                    None => vectors.expr_infer(ck, bc, fi.value)?,
-                }
-            }
-            j = j +% 1
-        }
-        return expr.err_expr(&mut ck.hir, sp)
-    }
-    if is_union(&ck.ts, st) { return union_lit(ck, bc, e, sl, st) }
-    var values = List(?HId).init(ck.ds.alloc())
-    defer values.deinit()
-    var order = List(u32).init(ck.ds.alloc())
-    defer order.deinit()
+    s(ck, "cannot construct `")?
+    t(ck, st)?
+    s(ck, "` outside ")?
+    s(ck, where_)?
+    s(ck, if many { ": fields " } else { ": field " })?
+    var first = true
     i = 0
     while i < n {
-        values.push(None)?
+        if not visibility.field_visible(ck, st, i) {
+            if not first { s(ck, ", ")? }
+            first = false
+            s(ck, "`")?
+            say_field(ck, st, i)?
+            s(ck, "`")?
+        }
         i = i +% 1
     }
+    s(ck, if many { " are " } else { " is " })?
+    s(ck, what2)?
+    let m = take(ck)
+    s(ck, "call a constructor function of `")?
+    t(ck, st)?
+    s(ck, "`, or declare every field `pub`")?
+    let help = take(ck)
+    casts.err(ck, "N008", m, tsp, "has private fields", help)?
+    var j: u32 = 0
+    while j < sl.fields.len {
+        if field_init(ck, sl, j) is Some(fi) {
+            match field_index(ck, st, fi.name) {
+                Some(fx) => {
+                    let fty = ck.ts.field_ty(st, fx)
+                    let _ = rc.expr_to(ck, bc, fi.value.i, fty)?
+                },
+                None => vectors.expr_infer(ck, bc, fi.value)?,
+            }
+        }
+        j = j +% 1
+    }
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+/// Checks each written field against its declared type, in source order (`order` gets the field indexes); whether one is unknown or repeated.
+fn check_field_values(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sl: ast.StructLit,
+    st: TypeId,
+    values: &mut List(?HId),
+    order: &mut List(u32),
+) Abort!bool {
     var bad = false
     var j: u32 = 0
     while j < sl.fields.len {
@@ -261,8 +315,8 @@ pub fn check_struct_lit(
                 state.say_sym(ck, fi.name)?
                 s(ck, "`")?
                 let m = take(ck)
-                let h = did_you_mean_field(ck, st, fi.name)?
-                casts.err(ck, "T008", m, fi.name_span, "unknown field", h)?
+                let help = did_you_mean_field(ck, st, fi.name)?
+                casts.err(ck, "T008", m, fi.name_span, "unknown field", help)?
                 vectors.expr_infer(ck, bc, fi.value)?
                 bad = true
                 continue
@@ -273,7 +327,11 @@ pub fn check_struct_lit(
             state.say_sym(ck, fi.name)?
             s(ck, "` is specified more than once")?
             let m = take(ck)
-            casts.err(ck, "T008", m, fi.name_span, "duplicate field", EMPTY)?
+            s(ck, "remove the repeated `")?
+            state.say_sym(ck, fi.name)?
+            s(ck, ": ...` and give the field one value")?
+            let help = take(ck)
+            casts.err(ck, "T008", m, fi.name_span, "duplicate field", help)?
             vectors.expr_infer(ck, bc, fi.value)?
             bad = true
             continue
@@ -285,7 +343,20 @@ pub fn check_struct_lit(
         }
         order.push(idx)?
     }
-    fill_defaults(ck, &mut bc.ct, st, sp, &mut values)?
+    Ok(bad)
+}
+
+/// T008 for the fields left out (not after an unknown field, which is most often the missing one misspelled); `had_errors` or whether it reported.
+fn check_missing_fields(
+    ck: &mut Checker,
+    st: TypeId,
+    sp: Span,
+    n: u32,
+    values: &List(?HId),
+    had_errors: bool,
+) Abort!bool {
+    var bad = had_errors
+    var i: u32 = 0
     var n_missing: u32 = 0
     i = 0
     while i < n {
@@ -327,13 +398,23 @@ pub fn check_struct_lit(
             pass = pass +% 1
         }
         let l = take(ck)
-        let h = missing_help(ck, st, &values)?
-        control.error(ck, "T008", m, sp, l, h)?
+        let help = missing_help(ck, st, values)?
+        control.error(ck, "T008", m, sp, l, help)?
         bad = true
     }
-    if bad {
-        return expr.err_expr(&mut ck.hir, sp)
-    }
+    Ok(bad)
+}
+
+/// The struct literal from the checked values: direct when written in declaration order, else the fields are
+/// hoisted into locals in source order (D-027).
+fn build_struct_lit(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    st: TypeId,
+    sp: Span,
+    values: &mut List(?HId),
+    order: &List(u32),
+) Abort!HId {
     var in_order = true
     var q: usize = 1
     while q < order.len() {
@@ -341,7 +422,7 @@ pub fn check_struct_lit(
         q = q +% 1
     }
     if in_order {
-        var filled = filled_values(&mut ck.ds, &values)?
+        var filled = filled_values(&mut ck.ds, values)?
         defer filled.deinit()
         return mk_struct_lit(ck, st, sp, filled.as_slice(), -1)
     }
@@ -370,12 +451,10 @@ pub fn check_struct_lit(
             *slot = Some(lr)
         }
     }
-    var filled = filled_values(&mut ck.ds, &values)?
+    var filled = filled_values(&mut ck.ds, values)?
     errdefer filled.deinit()
     let lit = mk_struct_lit(ck, st, sp, filled.as_slice(), -1)?
     filled.deinit()
-    values.deinit()
-    order.deinit()
     let run = ck.hir.typed_run(hir.StmtId, stmts.as_slice())?
     stmts.deinit()
     ck.hir.add_expr(st, sp, HExprKind.Block(hir.HBlock {
@@ -497,9 +576,9 @@ pub fn union_lit(
             t(ck, st)?
             s(ck, " { member: value }` with one member of `")?
             t(ck, st)?
-            s(ck, "` (decisions D-332)")?
-            let hp = take(ck)
-            casts.err(ck, "T008", m, sp, "no member given", hp)?
+            s(ck, "`")?
+            let help = take(ck)
+            casts.err(ck, "T008", m, sp, "no member given", help)?
         } else {
             s(ck, "a literal of the union `")?
             t(ck, st)?
@@ -507,15 +586,15 @@ pub fn union_lit(
             vecops.say_i128(ck, nf as i128)?
             s(ck, " members; a union holds one")?
             let m = take(ck)
-            let hp = casts.txt(
+            let help = casts.txt(
                 ck,
-                "every member of a union shares the same memory: name one member (decisions D-332)",
+                "every member of a union shares the same memory: name one member, e.g. `U { member: value }`",
             )?
             let at = match field_init(ck, sl, 1) {
                 Some(f) => f.name_span,
                 None => sp,
             }
-            casts.err(ck, "T008", m, at, "a second member", hp)?
+            casts.err(ck, "T008", m, at, "a second member", help)?
         }
         return expr.err_expr(&mut ck.hir, sp)
     }
@@ -529,7 +608,13 @@ pub fn union_lit(
             state.say_sym(ck, fi.name)?
             s(ck, "`")?
             let m = take(ck)
-            casts.err(ck, "T008", m, fi.name_span, "unknown member", EMPTY)?
+            s(ck, "name a member of the union `")?
+            t(ck, st)?
+            s(ck, "`, as in `")?
+            t(ck, st)?
+            s(ck, " { member: value }`")?
+            let help = take(ck)
+            casts.err(ck, "T008", m, fi.name_span, "unknown member", help)?
             vectors.expr_infer(ck, bc, fi.value)?
             return expr.err_expr(&mut ck.hir, sp)
         },

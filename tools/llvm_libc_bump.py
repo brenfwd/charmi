@@ -10,7 +10,8 @@ LLVM-libc is built from LLVM's main branch, pinned to one commit
 2. makes a sparse, blobless git checkout of it in ``--work`` (default
    ``<cache>/bump/llvm-project``; blobs are fetched as git needs them),
 3. rebases third_party/patches/llvm-libc onto it with ``git am --3way`` (the old
-   pinned commit is fetched too, so the merges have their base),
+   pinned commit is fetched too, so the merges have their base; a patch whose merge
+   fails for want of blobs is retried as ``git apply -C1 --index`` + ``git am --continue``),
 4. and, when every patch applied, exports the series back into
    third_party/patches/llvm-libc, rewrites third_party/deps.toml's ``[llvm]`` pin (commit, date,
    version) and regenerates
@@ -77,6 +78,28 @@ def checkout(work: str, new: str) -> None:
     for c in (b.LLVM_COMMIT, new):
         git(work, "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", c)
     git(work, "checkout", "-q", "--detach", new)
+
+
+def apply_series(work: str, patches: list[str]) -> subprocess.CompletedProcess[str]:
+    """Applies ``patches`` in order onto the checkout's HEAD, one commit each (the failing result, or the last).
+
+    ``git am --3way`` needs the blobs a patch's `index` line names; the blobless checkout may not have them
+    and the merge then fails for a patch that applies.  That patch is retried as `git apply -C1 --index` (one
+    line of context may differ) followed by `git am --continue`, which commits it with its author and message.
+    """
+    done = subprocess.CompletedProcess([], 0, "", "")
+    for patch in patches:
+        done = git(work, "am", "-q", "--3way", "--keep-non-patch", patch, check=False)
+        if done.returncode == 0:
+            continue
+        git(work, "reset", "-q", "--hard", "HEAD", check=False)
+        applied = git(work, "apply", "-C1", "--index", patch, check=False)
+        if applied.returncode != 0:
+            return done
+        done = git(work, "am", "--continue", check=False)
+        if done.returncode != 0:
+            return done
+    return done
 
 
 def version_of(work: str) -> str:
@@ -172,7 +195,7 @@ def main(argv: list[str]) -> int:
     shutil.rmtree(work, ignore_errors=True)
     checkout(work, new)
     git(work, "config", "bump.base", new)
-    r = git(work, "am", "-q", "--3way", "--keep-non-patch", *b.patch_files(), check=False)
+    r = apply_series(work, b.patch_files())
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
         sys.stderr.write("llvm_libc_bump: a patch did not apply to " + new + "; resolve it in " + work

@@ -1295,6 +1295,95 @@ fn self_by_ref(ck: &Checker, sym: SymId) bool {
     }
 }
 
+/// One call of a function with `comptime` parameters being checked: the call's syntax, the callee, and the
+/// state the phases of `call_in` build up (the argument map, the bindings, the signature texts).
+const Call = struct {
+    e: ast.NodeId,
+    espan: Span,
+    sym: SymId,
+    x: resolve.Symbol,
+    d: ast.FnDecl,
+    fi: calls.FnInfo,
+    cargs: Args,
+    /// the operands the caller already evaluated (a method call's receiver)
+    pre: List(ExprId),
+    args: List(ast.NodeId),
+    params: List(ast.NodeId),
+    /// `R.LocalScope(sym.env)`: a later parameter's type sees the earlier comptime parameters.
+    pscope: ScopeId,
+    owner: ?TypeId,
+    argmap: List(?ast.NodeId),
+    inferred: List(Inferred),
+    /// the comptime arguments were mapped by inference (`infer_type_args`)
+    mapped: bool,
+    /// a source argument is a type: the call wrote its comptime arguments
+    type_given: bool,
+    /// trailing parameters were left out and get their defaults once the instance is made (D-3061)
+    defaulted: bool,
+    runtime: List(ast.NodeId),
+    prechecked: List(Prechecked),
+    binds: List(Binding),
+    sigs: List(Text),
+    tx: Texts,
+    /// the current parameter's name
+    nbuf: List(u8),
+    /// no comptime argument failed so far
+    ok: bool,
+    /// a binding is a type with parameters, or an opaque pre-check value (D-148)
+    opaque: bool,
+    opaque_value: bool,
+    /// bindings made so far
+    nb: usize,
+}
+
+fn free_call(c: Call) void {
+    let Call {
+        args,
+        params,
+        argmap,
+        inferred,
+        runtime,
+        prechecked,
+        binds,
+        sigs,
+        nbuf,
+        tx,
+        pre,
+        e,
+        espan,
+        sym,
+        x,
+        d,
+        fi,
+        cargs,
+        pscope,
+        owner,
+        mapped,
+        type_given,
+        defaulted,
+        ok,
+        opaque,
+        opaque_value,
+        nb,
+    } = c
+    args.deinit()
+    pre.deinit()
+    params.deinit()
+    argmap.deinit()
+    inferred.deinit()
+    runtime.deinit()
+    prechecked.deinit()
+    binds.deinit()
+    sigs.deinit()
+    nbuf.deinit()
+    let Texts { canon, shown, values, links, tmp } = tx
+    canon.deinit()
+    shown.deinit()
+    values.deinit()
+    links.deinit()
+    tmp.deinit()
+}
+
 fn template_call_from(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -1304,7 +1393,6 @@ fn template_call_from(
     receiver: ?ast.NodeId,
 ) Abort!ExprId {
     let en = ast.NodeId { i: e }
-    let espan = node_span(ck, en)
     let x = *ck.res.sym(sym)?
     let d = match ck.ast.get(x.decl) {
         Some(n) => match n.kind {
@@ -1315,63 +1403,67 @@ fn template_call_from(
     }
     let fi = calls.fn_info(ck, sym)
     let call = calls.call_info(&mut ck.ast, e)
-    var args = List(ast.NodeId).init(ck.alloc)
-    defer args.deinit()
-    if receiver is Some(r) { args.push(r)? }
-    for j in 0..call.args.len {
-        args.push(ast.NodeId { i: variants.arg(ck, call.args, j) })?
+    let owner: ?TypeId = match x.kind {
+        SymKind.Fn(f) => f.owner,
+        _ => None,
     }
-    var params = List(ast.NodeId).init(ck.alloc)
-    defer params.deinit()
-    params.extend_from_slice(ck.ast.list(d.params))?
-    var argmap = List(?ast.NodeId).init(ck.alloc)
-    defer argmap.deinit()
-    var runtime = List(ast.NodeId).init(ck.alloc)
-    defer runtime.deinit()
-    var prechecked = List(Prechecked).init(ck.alloc)
-    defer prechecked.deinit()
-    var binds = List(Binding).init(ck.alloc)
-    defer binds.deinit()
-    var sigs = List(Text).init(ck.alloc)
-    defer sigs.deinit()
-    var nbuf = List(u8).init(ck.alloc)
-    errdefer nbuf.deinit()
-    var tx = Texts {
-        canon: List(u8).init(ck.alloc),
-        shown: List(u8).init(ck.alloc),
-        values: List(u8).init(ck.alloc),
-        links: List(u8).init(ck.alloc),
-        tmp: List(u8).init(ck.alloc),
+    let senv = state.fn_sema(ck, sym).env
+    let pscope = state.env_new(ck, senv)?
+    var c = Call {
+        e: en,
+        espan: node_span(ck, en),
+        sym: sym,
+        x: x,
+        d: d,
+        fi: fi,
+        cargs: call.args,
+        pre: List(ExprId).init(ck.alloc),
+        args: List(ast.NodeId).init(ck.alloc),
+        params: List(ast.NodeId).init(ck.alloc),
+        pscope: pscope,
+        owner: owner,
+        argmap: List(?ast.NodeId).init(ck.alloc),
+        inferred: List(Inferred).init(ck.alloc),
+        mapped: false,
+        type_given: false,
+        defaulted: false,
+        runtime: List(ast.NodeId).init(ck.alloc),
+        prechecked: List(Prechecked).init(ck.alloc),
+        binds: List(Binding).init(ck.alloc),
+        sigs: List(Text).init(ck.alloc),
+        tx: Texts {
+            canon: List(u8).init(ck.alloc),
+            shown: List(u8).init(ck.alloc),
+            values: List(u8).init(ck.alloc),
+            links: List(u8).init(ck.alloc),
+            tmp: List(u8).init(ck.alloc),
+        },
+        nbuf: List(u8).init(ck.alloc),
+        ok: true,
+        opaque: false,
+        opaque_value: false,
+        nb: 0,
     }
-    let r = call_in(
-        ck,
-        bc,
-        en,
-        espan,
-        sym,
-        x,
-        d,
-        fi,
-        call.args,
-        pre,
-        &args,
-        &params,
-        &mut argmap,
-        &mut runtime,
-        &mut prechecked,
-        &mut binds,
-        &mut sigs,
-        &mut tx,
-        &mut nbuf,
-    )
-    nbuf.deinit()
-    let Texts { canon, shown, values, links, tmp } = tx
-    canon.deinit()
-    shown.deinit()
-    values.deinit()
-    links.deinit()
-    tmp.deinit()
+    let r = collect_and_call(ck, bc, &mut c, pre, receiver)
+    free_call(c)
     r
+}
+
+/// Fills the call's argument and parameter lists, then checks it.
+fn collect_and_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &mut Call,
+    pre: []ExprId,
+    receiver: ?ast.NodeId,
+) Abort!ExprId {
+    c.pre.extend_from_slice(pre)?
+    if receiver is Some(r) { c.args.push(r)? }
+    for j in 0..c.cargs.len {
+        c.args.push(ast.NodeId { i: variants.arg(ck, c.cargs, j) })?
+    }
+    c.params.extend_from_slice(ck.ast.list(c.d.params))?
+    call_in(ck, bc, c)
 }
 
 /// The run-time arguments not checked yet, inferred (after an error).
@@ -1429,679 +1521,786 @@ fn enter_callee_scope(
     Ok(prev)
 }
 
-fn call_in(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    e: ast.NodeId,
-    espan: Span,
-    sym: SymId,
-    x: resolve.Symbol,
-    d: ast.FnDecl,
-    fi: calls.FnInfo,
-    cargs: Args,
-    pre: []ExprId,
-    args: &List(ast.NodeId),
-    params: &List(ast.NodeId),
-    argmap: &mut List(?ast.NodeId),
-    runtime: &mut List(ast.NodeId),
-    prechecked: &mut List(Prechecked),
-    binds: &mut List(Binding),
-    sigs: &mut List(Text),
-    tx: &mut Texts,
-    nbuf: &mut List(u8),
-) Abort!ExprId {
-    // `R.LocalScope(sym.env)`: a later parameter's type sees the earlier
-    // comptime parameters (`comptime lo: T`).
-    let senv = state.fn_sema(ck, sym).env
-    let pscope = state.env_new(ck, senv)?
+fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     let call_first = ck.ds.len()
     let call_errors = ck.ds.error_count()
-    var total = pre.len +% args.len()
-    let np = params.len()
-    let rest = calls.rest_index(ck, sym)
-    if rest.is_some() and not calls.rest_call_ok(ck, e.i, sym)? {
-        return expr.err_expr(&mut ck.hir, espan)
+    var total = c.pre.len() +% c.args.len()
+    let np = c.params.len()
+    let has_rest = calls.rest_index(ck, c.sym).is_some()
+    if has_rest and not calls.rest_call_ok(ck, c.e.i, c.sym)? {
+        return expr.err_expr(&mut ck.hir, c.espan)
     }
-    if rest.is_some() and total +% 1 < np {
-        let want = np -% 1 -% pre.len
-        let given = total -% pre.len
-        say(ck, "`")?
-        say_text(ck, fi.qual_name)?
-        say(ck, "` takes at least ")?
-        state.say_u64(ck, want as u64)?
-        say(ck, " argument")?
-        say(ck, plural(want))?
-        say(ck, " but ")?
-        state.say_u64(ck, given as u64)?
-        say(ck, if given == 1 { " was given" } else { " were given" })?
-        let msg = take(ck)?
-        say(ck, "expected at least ")?
-        state.say_u64(ck, want as u64)?
-        say(ck, " argument")?
-        say(ck, plural(want))?
-        let label = take(ck)?
-        state.error_full(ck, "T002", msg, Some(espan), label, &[], &[], None)?
-        return expr.err_expr(&mut ck.hir, espan)
+    if has_rest and total +% 1 < np {
+        report_rest_arity(ck, c, total)?
+        return expr.err_expr(&mut ck.hir, c.espan)
     }
-    var inferred = List(Inferred).init(ck.alloc)
-    defer inferred.deinit()
-    // D-351, D-1833; then with trailing defaults left out too (D-3061): `genb(v)` for
-    // `fn genb(comptime T: type, a: T, b: T = 3)`, the fewest first.
-    var mapped = false
-    var type_given = false  // a source argument is a type: the call wrote its comptime arguments
+    infer_comptime_args(ck, bc, c)?
+    if c.mapped { total = c.argmap.len() }  // short of `np` when trailing defaults are left out
+    // Trailing parameters left out with defaults (D-3061) get them once the instance is made.
+    let defaults_from = consts.first_param_default(ck, c.sym, np.truncate(u32)) as usize
+    c.defaulted = not has_rest and total < np and total >= defaults_from
+    if total != np and not has_rest and not c.defaulted {
+        report_arity(ck, bc, c, total, defaults_from)?
+        return expr.err_expr(&mut ck.hir, c.espan)
+    }
+    if callee_unusable(ck, bc, c)? {
+        return expr.err_expr(&mut ck.hir, c.espan)
+    }
+    if not c.mapped { map_positionally(c)? }
+    if expr.in_comptime(&bc.ct) and
+        c.pre.len() == 0 and
+        spawn_dyn.dyn_callable(ck, c.sym)? and
+        ct_for.dyn_template_call(ck, bc, c.e, c.sym)? is Some(h) {
+        return Ok(h)
+    }
+    bind_params(ck, bc, c)?
+    if not c.ok { return fail_call(ck, bc, c) }
+    let ret_type = helpers.returns_type(&ck.ast, c.x.decl)
+    if c.opaque_value and (not bc.v.precheck or ret_type) {
+        // A type needs the value of a comptime value parameter, which the
+        // pre-check does not know: it cannot type this (D-148, D-199).
+        report_unknown_in_precheck(ck, c)?
+        return fail_call(ck, bc, c)
+    }
+    if not spawn_binds_ok(ck, c)? { return fail_call(ck, bc, c) }
+    let display = joined(ck, c.fi.qual_name, c.tx.shown.as_slice())?
+    let short = joined(ck, c.fi.qual_name, c.tx.values.as_slice())?
+    if c.opaque and bc.v.precheck and not ret_type {
+        if precheck_opaque_call(ck, bc, c, display, short)? is Some(o) { return Ok(o) }
+    }
+    if not calls.callee_features_ok(ck, bc, c.sym, c.espan, false, false)? {
+        return fail_call(ck, bc, c)  // T045 (phase 5.3)
+    }
+    let inst = match instantiate_callee(ck, bc, c, display, short)? {
+        Some(i) => i,
+        None => return fail_call(ck, bc, c),
+    }
+    ct_for.record_instance_call(ck, c.e, c.d, c.sigs.as_slice(), inst.hfn, c.sym)?
+    let is_pending = bc.v.pending_call == Some(c.e.i)
+    if not calls.ensure_signature_sets(ck, inst.sym, c.espan, is_pending)? {
+        for a in c.runtime.as_slice() {
+            if found_pre(c.prechecked.as_slice(), a).is_none() {
+                let _ = rc.arg_to(ck, bc, a.i, core.ERR)?
+            }
+        }
+        return expr.err_expr(&mut ck.hir, c.espan)
+    }
+    if c.d.is_unsafe { require_unsafe_callee(ck, bc, c)? }
+    let (hparams, ret) = match ck.hir.func(inst.hfn) {
+        Some(fx) => (fx.params, fx.ret),
+        None => return Err(Abort.Internal),
+    }
+    let ch = emit_call(ck, bc, c, inst, hparams, ret)?
+    let comptime_only = state.fn_sema(ck, inst.sym).comptime_only
+    if comptime_only and not expr.in_comptime(&bc.ct) and types.is_code_type(&ck.ts, ret) {
+        macro_check.report_splice_later(ck, c.sym, c.espan)?  // spliced in 4f (D-170)
+        return expr.err_expr(&mut ck.hir, c.espan)
+    }
+    if comptime_only and not expr.in_comptime(&bc.ct) {
+        return eval_comptime_only_call(ck, c, ch, display, call_first, call_errors)
+    }
+    Ok(ch)
+}
+
+/// After an error: the run-time arguments are still checked, the call is an error expression.
+fn fail_call(ck: &mut Checker, bc: &mut BodyChecker, c: &Call) Abort!ExprId {
+    infer_runtime(ck, bc, c.runtime.as_slice(), c.prechecked.as_slice())?
+    expr.err_expr(&mut ck.hir, c.espan)
+}
+
+/// T002 for a callee with a rest parameter given too few arguments.
+fn report_rest_arity(ck: &mut Checker, c: &Call, total: usize) Abort!void {
+    let want = c.params.len() -% 1 -% c.pre.len()
+    let given = total -% c.pre.len()
+    say(ck, "`")?
+    say_text(ck, c.fi.qual_name)?
+    say(ck, "` takes at least ")?
+    state.say_u64(ck, want as u64)?
+    say(ck, " argument")?
+    say(ck, plural(want))?
+    say(ck, " but ")?
+    state.say_u64(ck, given as u64)?
+    say(ck, if given == 1 { " was given" } else { " were given" })?
+    let msg = take(ck)?
+    say(ck, "expected at least ")?
+    state.say_u64(ck, want as u64)?
+    say(ck, " argument")?
+    say(ck, plural(want))?
+    let label = take(ck)?
+    let help = state.txt(ck, "pass at least the required number of arguments")?
+    state.error_full(ck, "T002", msg, Some(c.espan), label, &[], &[], Some(help))
+}
+
+/// Maps the comptime arguments by inference (D-351, D-1833), then with trailing defaults left out too
+/// (D-3061): `genb(v)` for `fn genb(comptime T: type, a: T, b: T = 3)`, the fewest first.  Sets `c.mapped`
+/// and `c.type_given`.
+fn infer_comptime_args(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!void {
     var dropped: usize = 0
-    let droppable = ct_for.trailing_defaults_of(ck, d)
-    while not mapped and dropped <= droppable {
-        mapped = ct_for.inferred_type_args(ck, d, pre.len, args.as_slice(), dropped, argmap)?
-        if mapped {
-            mapped = infer_type_args(
+    let droppable = ct_for.trailing_defaults_of(ck, c.d)
+    while not c.mapped and dropped <= droppable {
+        c.mapped = ct_for.inferred_type_args(
+            ck,
+            c.d,
+            c.pre.len(),
+            c.args.as_slice(),
+            dropped,
+            &mut c.argmap,
+        )?
+        if c.mapped {
+            c.mapped = infer_type_args(
                 ck,
                 bc,
-                sym,
-                params.as_slice(),
-                pre.len,
-                argmap.as_slice(),
-                prechecked,
-                &mut inferred,
-                &mut type_given,
+                c.sym,
+                c.params.as_slice(),
+                c.pre.len(),
+                c.argmap.as_slice(),
+                &mut c.prechecked,
+                &mut c.inferred,
+                &mut c.type_given,
             )?
         }
         dropped = dropped +% 1
     }
-    if mapped { total = argmap.len() }  // short of `np` when trailing defaults are left out
-    // Trailing parameters left out with defaults (D-3061) get them once the instance is made.
-    let defaults_from = consts.first_param_default(ck, sym, np.truncate(u32)) as usize
-    let defaulted = rest.is_none() and total < np and total >= defaults_from
-    if total != np and rest.is_none() and not defaulted {
-        let want = np -% pre.len
-        let given = total -% pre.len
-        say(ck, "`")?
-        say_text(ck, fi.qual_name)?
-        say(ck, "` takes ")?
-        state.say_u64(ck, want as u64)?
-        say(ck, " argument")?
-        say(ck, plural(want))?
-        say(ck, " but ")?
-        state.say_u64(ck, given as u64)?
-        say(ck, if given == 1 { " was given" } else { " were given" })?
-        let msg = take(ck)?
-        say(ck, "expected ")?
-        state.say_u64(ck, want as u64)?
-        say(ck, " argument")?
-        say(ck, plural(want))?
-        let label = take(ck)?
-        var hb = List(u8).init(ck.alloc)
-        defer hb.deinit()
-        let first = first_arg_kind(ck, bc, args.as_slice(), type_given)?
-        let wrote = ct_misc.comptime_args_help(
-            &ck.ast,
-            params.as_slice(),
-            pre.len,
-            given,
-            first,
-            &mut hb,
-        )?
-        let has_defaults = defaults_from < np
-        var help: ?Text = None
-        if wrote or has_defaults {
-            say(ck, hb.as_slice())?
-            if has_defaults {
-                if wrote { say(ck, "; ")? }
-                calls.say_defaults(ck, sym, defaults_from.truncate(u32), np.truncate(u32))?
-            }
-            help = Some(take(ck)?)
+    Ok()
+}
+
+/// T002 for a callee given the wrong number of arguments, with the help for comptime arguments and defaults.
+fn report_arity(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &Call,
+    total: usize,
+    defaults_from: usize,
+) Abort!void {
+    let np = c.params.len()
+    let want = np -% c.pre.len()
+    let given = total -% c.pre.len()
+    say(ck, "`")?
+    say_text(ck, c.fi.qual_name)?
+    say(ck, "` takes ")?
+    state.say_u64(ck, want as u64)?
+    say(ck, " argument")?
+    say(ck, plural(want))?
+    say(ck, " but ")?
+    state.say_u64(ck, given as u64)?
+    say(ck, if given == 1 { " was given" } else { " were given" })?
+    let msg = take(ck)?
+    say(ck, "expected ")?
+    state.say_u64(ck, want as u64)?
+    say(ck, " argument")?
+    say(ck, plural(want))?
+    let label = take(ck)?
+    var hb = List(u8).init(ck.alloc)
+    defer hb.deinit()
+    let first = first_arg_kind(ck, bc, c.args.as_slice(), c.type_given)?
+    let wrote = ct_misc.comptime_args_help(
+        &ck.ast,
+        c.params.as_slice(),
+        c.pre.len(),
+        given,
+        first,
+        &mut hb,
+    )?
+    let has_defaults = defaults_from < np
+    var help: ?Text = None
+    if wrote or has_defaults {
+        say(ck, hb.as_slice())?
+        if has_defaults {
+            if wrote { say(ck, "; ")? }
+            calls.say_defaults(ck, c.sym, defaults_from.truncate(u32), np.truncate(u32))?
         }
-        state.error_full(ck, "T002", msg, Some(espan), label, &[], &[], help)?
-        variants.infer_unused_args(ck, bc, cargs)?
-        return expr.err_expr(&mut ck.hir, espan)
+        help = Some(take(ck)?)
     }
-    if state.fn_sema(ck, sym).body_errors {
+    state.error_full(ck, "T002", msg, Some(c.espan), label, &[], &[], help)?
+    variants.infer_unused_args(ck, bc, c.cargs)
+}
+
+/// The callee's declaration or definition check already reported an error: its call makes none, and its
+/// arguments are only inferred.  Whether so.
+fn callee_unusable(ck: &mut Checker, bc: &mut BodyChecker, c: &Call) Abort!bool {
+    if state.fn_sema(ck, c.sym).body_errors {
         // Its declaration (T015) or its definition check (D-170) was
         // reported: nothing more, not even its arguments.
-        if not macro_util.code_template_decl(&ck.ast, &d)? {
-            variants.infer_unused_args(ck, bc, cargs)?
+        if not macro_util.code_template_decl(&ck.ast, &c.d)? {
+            variants.infer_unused_args(ck, bc, c.cargs)?
         }
-        return expr.err_expr(&mut ck.hir, espan)
+        return Ok(true)
     }
     // A constrained generic is checked at its definition before any
     // instance; after an error there its calls make none (phase 4g, D-196).
-    generics.ensure_definition_checked(ck, sym)?
-    if state.fsema(ck, sym).defn_failed {
-        variants.infer_unused_args(ck, bc, cargs)?
-        return expr.err_expr(&mut ck.hir, espan)
+    generics.ensure_definition_checked(ck, c.sym)?
+    if state.fsema(ck, c.sym).defn_failed {
+        variants.infer_unused_args(ck, bc, c.cargs)?
+        return Ok(true)
     }
-    if not mapped {
-        argmap.clear()
-        var k: usize = 0
-        while k < pre.len and k < np {
-            argmap.push(None)?
-            k = k +% 1
-        }
-        for a in args.as_slice() { argmap.push(Some(a))? }
+    Ok(false)
+}
+
+/// The arguments as written: `None` for each receiver-supplied slot, then the call's arguments.
+fn map_positionally(c: &mut Call) Abort!void {
+    c.argmap.clear()
+    var k: usize = 0
+    while k < c.pre.len() and k < c.params.len() {
+        c.argmap.push(None)?
+        k = k +% 1
     }
-    if expr.in_comptime(&bc.ct) and
-        pre.len == 0 and
-        spawn_dyn.dyn_callable(ck, sym)? and
-        ct_for.dyn_template_call(ck, bc, e, sym)? is Some(h) {
-        return Ok(h)
-    }
-    let owner: ?TypeId = match x.kind {
-        SymKind.Fn(f) => f.owner,
-        _ => None,
-    }
-    var opaque = false
-    var opaque_value = false
-    var ok = true
-    var nb: usize = 0
+    for a in c.args.as_slice() { c.argmap.push(Some(a))? }
+    Ok()
+}
+
+/// Binds every parameter in turn: comptime ones to their evaluated arguments, run-time ones collected in
+/// `c.runtime`.
+fn bind_params(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!void {
     var i: usize = 0
-    while i < np {
-        let pn = *(params.get(i) ?? break)
-        let p = param_at(ck, pn)?
-        nbuf.clear()
-        put(nbuf, ck.ast.names.get(p.name))?
-        let pname = nbuf.as_slice()
-        if i < pre.len {
-            i = i +% 1
-            continue
-        }
-        if p.rest {
-            // The variadic code parameter (spec 6.4; D-292): the remaining
-            // arguments as code, never evaluated here.
-            let prev = state.enter(ck, x.module)
-            let (ety, _ec) = comptime_param_type_in(ck, p.ty, owner, pscope)?
-            state.leave(ck, prev)
-            if core.is_err(ety) {
-                ok = false
-                i = i +% 1
-                continue
-            }
-            let first = u32.try_from(i -% pre.len)?
-            let (v, rsp) = match calls.rest_slice(ck, bc, e.i, first, sym, ety)? {
-                Some(r) => r,
-                None => {
-                    ok = false
-                    i = i +% 1
-                    continue
-                },
-            }
-            let rty = ck.ts.slice(ety, false)?
-            let name = state.sym_text(ck, p.name)?
-            binds.push(Binding {
-                name: name,
-                cv: state.ConstValue { kind: state.CV_VALUE, ty: rty, value: CtVal.V(v) },
-                span: rsp,
-                constraint: None
-            })?
-            define_last(ck, pscope, binds)?
-            add_texts(ck, tx, nb, pname, v, rty)?
-            nb = nb +% 1
-            sigs.push(sig_part(ck, tx, pname, rty, v, false)?)?
-            i = i +% 1
-            continue
-        }
-        var from_default = false
-        let a0 = match argmap.get(i) {
-            Some(x) => *x,
-            None => if not defaulted {
-                return Err(Abort.Internal)
-            } else if p.is_comptime and
-                p.default is Some(_) and
-                consts.default_failed(ck, sym, i.truncate(u32)) {
-                ok = false  // reported at the default (`generics.check_comptime_defaults`)
-                i = i +% 1
-                continue
-            } else if p.is_comptime and p.default is Some(dv) {
-                // `comptime Role: type = PeerRole` left out: its default, evaluated like a written argument
-                // but in the callee's scope (it may name the earlier comptime parameters: `B: type = A`)
-                from_default = true
-                Some(ast.NodeId { i: dv.i })
-            } else {
-                // a runtime default: pushed once the instance is made (`push_param_defaults`)
-                i = i +% 1
-                continue
-            },
-        }
-        let a = match a0 {
-            Some(a) => a,
-            None => {
-                // `comptime T: type` left out (D-351, D-1833): bound to the type its source arguments gave
-                // (`infer_type_args`, before the arity check); a closure bound's closure is checked here (D-2690).
-                let bound = BoundSite {
-                    module: x.module,
-                    owner: owner,
-                    scope: pscope,
-                    pname: p.name,
-                    earlier_failed: not ok,
-                }
-                let (cty, at) = left_out_type(
-                    ck,
-                    bc,
-                    bound,
-                    params.as_slice(),
-                    i,
-                    inferred.as_slice(),
-                    prechecked,
-                )?
-                if core.is_err(cty) or failed_closure(ck, cty) {
-                    ok = false
-                    i = i +% 1
-                    continue
-                }
-                // `comptime S: Source` left out (lane infer-type-args): the inferred type must satisfy `Source`.
-                // (a closure bound is a `fn` type, no interface: checked by `left_out_type`)
-                var lcons: ?TypeId = None
-                if ct_for.closure_bound(ck, params.as_slice(), i).is_none() {
-                    lcons = left_out_constraint(ck, bound, p.ty)?
-                }
-                var bcons: ?TypeId = None
-                if lcons is Some(c) {
-                    match constraint_bind(ck, &mut bc.pats, cty, c, pname, at, true)? {
-                        Some(b) => { bcons = b },
-                        None => {
-                            ok = false
-                            i = i +% 1
-                            continue
-                        },
-                    }
-                }
-                let name = state.sym_text(ck, p.name)?
-                let cv = state.ConstValue {
-                    kind: state.CV_TYPE,
-                    ty: types.TYPE,
-                    value: CtVal.Type(cty)
-                }
-                binds.push(Binding {
-                    name: name,
-                    cv: cv,
-                    span: at,
-                    constraint: bcons
-                })?
-                define_last(ck, pscope, binds)?
-                add_texts(ck, tx, nb, pname, Value.Type(cty), types.TYPE)?
-                nb = nb +% 1
-                sigs.push(sig_part(ck, tx, pname, types.TYPE, Value.Type(cty), false)?)?
-                i = i +% 1
-                continue
-            },
-        }
-        if not p.is_comptime {
-            runtime.push(a)?
-            i = i +% 1
-            continue
-        }
-        if not ok and gives_left_out(ck, params.as_slice(), i, inferred.as_slice())? {
-            // a comptime source of a left-out type that failed (`entries: [](K, V)`): its type names that type, and
-            // the argument's errors are reported
-            i = i +% 1
-            continue
-        }
-        let key = (sym, i.truncate(u32))
-        if ck.insts.param_types_evaluating.contains(&key) {
-            // The type of this comptime parameter calls the function itself
-            // (`fn L(comptime T: L(u8))`): it can never be known (T018,
-            // D-143, D-153).
-            sig_cycle(ck, sym, fi.qual_name, p, x.name_span)?
-            let _ = rc.expr_infer(ck, bc, a.i)?
-            ok = false
-            i = i +% 1
-            continue
-        }
-        if ck.insts.param_types_evaluating().insert(key) is Err(_) {
-            return Err(Abort.Internal)
-        }
-        let is_bound = ct_for.closure_bound(ck, params.as_slice(), i).is_some()
-        let prev = state.enter(ck, x.module)
-        let pr = if is_bound {
-            closure_bound_type_in(ck, p.ty, owner, pscope)
-        } else {
-            comptime_param_type_in(ck, p.ty, owner, pscope)  // `comptime W: Writer` (4g)
-        }
-        state.leave(ck, prev)
-        let _ = ck.insts.param_types_evaluating().remove(&key)
-        let (decl_ty, cons) = pr?
-        // A closure bound (D-2690) given explicitly takes a type (`once(@type_of(c), c)`), checked against the bound.
-        let bound_ty: ?TypeId = if is_bound and not core.is_err(decl_ty) {
-            Some(decl_ty)
-        } else {
-            None
-        }
-        let pty = if bound_ty.is_some() { types.TYPE } else { decl_ty }
-        let ptsp = node_span(ck, p.ty)
-        if core.is_err(pty) or not templates.check_comptime_param_type(ck, pty, ptsp)? {
-            // a type argument is no misplaced value (no C008 cascade)
-            let one = Args { start: cargs.start +% (u32.try_from(i -% pre.len) ?? 0), len: 1 }
-            if mapped {
-                let _ = rc.expr_infer(ck, bc, a.i)?
-            } else {
-                variants.infer_unused_args(ck, bc, one)?
-            }
-            ok = false
-            i = i +% 1
-            continue
-        }
-        if bound_ty is Some(bt) and is_closure_literal(ck, a) {
-            let at = node_span(ck, a)
-            report_closure_for_bound(ck, pname, bt, at)?
-            ok = false
-            i = i +% 1
-            continue
-        }
-        let outer_ct = expr.in_comptime(&bc.ct)
-        let saved = expr.enter_ct_region(ck, bc)?
-        bc.ct.param_span = p.name_span
-        say(ck, "the comptime parameter `")?
-        say(ck, pname)?
-        say(ck, "`")?
-        bc.ct.param_label = take(ck)?
-        bc.ct.param_in_ct = outer_ct
-        bc.ct.param_why = if outer_ct { signature_why(ck, d)? } else { Text { start: 0, len: 0 } }
-        let first = ck.ds.len()
-        let errors_before = ck.ds.error_count()
-        let caller_scope = (bc.scopes.current, bc.ct.floor)
-        let callee = if from_default {
-            Some(enter_callee_scope(ck, bc, x.module, pscope)?)
-        } else {
-            None
-        }
-        let hr = if pty == types.TYPE {
-            ct_for.type_arg(ck, bc, a, Some(p.name))
-        } else {
-            rc.arg_to(ck, bc, a.i, pty)
-        }
-        if callee is Some(prev) {
-            state.leave(ck, prev)
-            bc.scopes.current = caller_scope.0
-            bc.ct.floor = caller_scope.1
-        }
-        expr.leave_ct_region(bc, saved)
-        let h = hr?
-        if is_opaque(ck, h) {
-            // An opaque comptime value of the pre-check (D-148), bound as
-            // such: the instance is a pre-check one, signature only (D-199).
-            opaque = true
-            opaque_value = true
-            let name = state.sym_text(ck, p.name)?
-            let cv = state.ConstValue { kind: state.CV_OPAQUE, ty: pty, value: CtVal.None }
-            binds.push(Binding {
-                name: name,
-                cv: cv,
-                span: node_span(ck, a),
-                constraint: None
-            })?
-            define_last(ck, pscope, binds)?
-            if nb > 0 {
-                put(&mut tx.canon, ",")?
-                put(&mut tx.shown, ", ")?
-                put(&mut tx.values, ", ")?
-                put(&mut tx.links, ",")?
-            }
-            nb = nb +% 1
-            put(&mut tx.canon, "opaque:")?
-            put(&mut tx.canon, pname)?
-            put(&mut tx.shown, pname)?
-            put(&mut tx.shown, " = ?")?
-            put(&mut tx.values, "?")?
-            put(&mut tx.links, "opaque")?
-            var sb = List(u8).init(ck.alloc)
-            errdefer sb.deinit()
-            put(&mut sb, "comptime ")?
-            put(&mut sb, pname)?
-            put(&mut sb, ": ")?
-            types.write_type(&ck.ts, pty, &mut sb)?
-            put(&mut sb, " = ?")?
-            let st = ck.ds.text(sb.as_slice())?
-            sb.deinit()
-            sigs.push(st)?
-            i = i +% 1
-            continue
-        }
-        say(ck, "evaluating the comptime argument `")?
-        say(ck, pname)?
-        say(ck, "`")?
-        let label = take(ck)?
-        let asp = node_span(ck, a)
-        let res = helpers.finish_comptime(ck, h, first, errors_before, asp, label)?
-        if not res.ok or res.placeholder {
-            ok = false
-            i = i +% 1
-            continue
-        }
-        let cv = helpers.result_const(&ck.ts, res)
-        var bcons: ?TypeId = None
-        if cv.value is CtVal.Type(t) {
-            if bound_ty is Some(b) and not meets_bound(ck, t, b) {
-                report_bound(ck, p.name, t, b, asp)?
-                ok = false
-                i = i +% 1
-                continue
-            }
-            if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
-                templates.type_too_large(ck, t, asp)?  // D-153
-                ok = false
-                i = i +% 1
-                continue
-            }
-            if cons is Some(c) {
-                match constraint_bind(ck, &mut bc.pats, t, c, pname, asp, false)? {
-                    Some(b) => { bcons = b },
-                    None => {
-                        ok = false
-                        i = i +% 1
-                        continue
-                    },
-                }
-            }
-            if types.contains_param(&ck.ts, t)? { opaque = true }
-        }
-        let name = state.sym_text(ck, p.name)?
-        binds.push(Binding { name: name, cv: cv, span: asp, constraint: bcons })?
-        define_last(ck, pscope, binds)?
-        let v = value_of(res.value)
-        add_texts(ck, tx, nb, pname, v, res.ty)?
-        nb = nb +% 1
-        // `comptime NAME: PTY = DISPLAY` (charmi0's arg_texts[2], unclipped)
-        var sb = List(u8).init(ck.alloc)
-        errdefer sb.deinit()
-        put(&mut sb, "comptime ")?
-        put(&mut sb, pname)?
-        put(&mut sb, ": ")?
-        types.write_type(&ck.ts, pty, &mut sb)?
-        put(&mut sb, " = ")?
-        state.display_text(ck, v, res.ty, &mut sb)?
-        let st = ck.ds.text(sb.as_slice())?
-        sb.deinit()
-        sigs.push(st)?
+    while i < c.params.len() {
+        bind_param(ck, bc, c, i)?
         i = i +% 1
     }
-    if not ok {
-        infer_runtime(ck, bc, runtime.as_slice(), prechecked.as_slice())?
-        return expr.err_expr(&mut ck.hir, espan)
+    Ok()
+}
+
+fn bind_param(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call, i: usize) Abort!void {
+    let pn = *(c.params.get(i) ?? return Ok())
+    let p = param_at(ck, pn)?
+    c.nbuf.clear()
+    put(&mut c.nbuf, ck.ast.names.get(p.name))?
+    if i < c.pre.len() { return Ok() }
+    if p.rest { return bind_rest_param(ck, bc, c, i, p) }
+    var from_default = false
+    let slot = match c.argmap.get(i) {
+        Some(s) => *s,
+        None => if not c.defaulted {
+            return Err(Abort.Internal)
+        } else if p.is_comptime and
+            p.default is Some(_) and
+            consts.default_failed(ck, c.sym, i.truncate(u32)) {
+            c.ok = false  // reported at the default (`generics.check_comptime_defaults`)
+            return Ok()
+        } else if p.is_comptime and p.default is Some(dv) {
+            // `comptime Role: type = PeerRole` left out: its default, evaluated like a written argument
+            // but in the callee's scope (it may name the earlier comptime parameters: `B: type = A`)
+            from_default = true
+            Some(ast.NodeId { i: dv.i })
+        } else {
+            // a runtime default: pushed once the instance is made (`push_param_defaults`)
+            return Ok()
+        },
     }
-    let ret_type = helpers.returns_type(&ck.ast, x.decl)
-    if opaque_value and (not bc.v.precheck or ret_type) {
-        // A type needs the value of a comptime value parameter, which the
-        // pre-check does not know: it cannot type this (D-148, D-199).
-        let dd = ck.ds.artefact_depth
-        ck.ds.set_artefact_depth(dd +% 1)
-        say(ck, "`")?
-        say_text(ck, fi.qual_name)?
-        say(ck, "` needs a comptime value the generic pre-check does not know")?
-        let msg = take(ck)?
-        let label = ck.ds.text("not known in the pre-check")?
-        let er = state.error_full(ck, "C008", msg, Some(espan), label, &[], &[], None)
-        ck.ds.set_artefact_depth(dd)
-        er?
-        infer_runtime(ck, bc, runtime.as_slice(), prechecked.as_slice())?
-        return expr.err_expr(&mut ck.hir, espan)
+    let a = match slot {
+        Some(a) => a,
+        None => return bind_left_out_type(ck, bc, c, i, p),
     }
-    var kb = List(u8).init(ck.alloc)
-    errdefer kb.deinit()
-    put(&mut kb, spawn_dyn.spawn_attr(ck, sym))?
-    if kb.len() > 0 and not opaque {
-        var sbs = List(SpawnBind).init(ck.alloc)
-        errdefer sbs.deinit()
-        for b in binds.as_slice() {
-            match b.cv.value {
-                CtVal.Type(t) => sbs.push(SpawnBind {
-                    name: b.name,
-                    kind: 0,
-                    ty: t,
-                    int_value: 0
-                })?,
-                CtVal.V(Value.Int(n)) => {
-                    let iv = n.to_i64() ?? 0
-                    sbs.push(SpawnBind {
-                        name: b.name,
-                        kind: 1,
-                        ty: b.cv.ty,
-                        int_value: iv
-                    })?
+    if not p.is_comptime {
+        c.runtime.push(a)?
+        return Ok()
+    }
+    if not c.ok and gives_left_out(ck, c.params.as_slice(), i, c.inferred.as_slice())? {
+        // a comptime source of a left-out type that failed (`entries: [](K, V)`): its type names that type, and
+        // the argument's errors are reported
+        return Ok()
+    }
+    bind_comptime_arg(ck, bc, c, i, p, a, from_default)
+}
+
+/// The variadic code parameter (spec 6.4; D-292): the remaining arguments as code, never evaluated here.
+fn bind_rest_param(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &mut Call,
+    i: usize,
+    p: ast.Param,
+) Abort!void {
+    let prev = state.enter(ck, c.x.module)
+    let (ety, _ec) = comptime_param_type_in(ck, p.ty, c.owner, c.pscope)?
+    state.leave(ck, prev)
+    if core.is_err(ety) {
+        c.ok = false
+        return Ok()
+    }
+    let first = u32.try_from(i -% c.pre.len())?
+    let (v, rsp) = match calls.rest_slice(ck, bc, c.e.i, first, c.sym, ety)? {
+        Some(r) => r,
+        None => {
+            c.ok = false
+            return Ok()
+        },
+    }
+    let rty = ck.ts.slice(ety, false)?
+    let name = state.sym_text(ck, p.name)?
+    c.binds.push(Binding {
+        name: name,
+        cv: state.ConstValue { kind: state.CV_VALUE, ty: rty, value: CtVal.V(v) },
+        span: rsp,
+        constraint: None
+    })?
+    define_last(ck, c.pscope, &c.binds)?
+    add_texts(ck, &mut c.tx, c.nb, c.nbuf.as_slice(), v, rty)?
+    c.nb = c.nb +% 1
+    c.sigs.push(sig_part(ck, &mut c.tx, c.nbuf.as_slice(), rty, v, false)?)
+}
+
+/// `comptime T: type` left out (D-351, D-1833): bound to the type its source arguments gave (`infer_type_args`,
+/// before the arity check); a closure bound's closure is checked here (D-2690).
+fn bind_left_out_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &mut Call,
+    i: usize,
+    p: ast.Param,
+) Abort!void {
+    let bound = BoundSite {
+        module: c.x.module,
+        owner: c.owner,
+        scope: c.pscope,
+        pname: p.name,
+        earlier_failed: not c.ok,
+    }
+    let (cty, at) = left_out_type(
+        ck,
+        bc,
+        bound,
+        c.params.as_slice(),
+        i,
+        c.inferred.as_slice(),
+        &mut c.prechecked,
+    )?
+    if core.is_err(cty) or failed_closure(ck, cty) {
+        c.ok = false
+        return Ok()
+    }
+    // `comptime S: Source` left out (lane infer-type-args): the inferred type must satisfy `Source`.
+    // (a closure bound is a `fn` type, no interface: checked by `left_out_type`)
+    var lcons: ?TypeId = None
+    if ct_for.closure_bound(ck, c.params.as_slice(), i).is_none() {
+        lcons = left_out_constraint(ck, bound, p.ty)?
+    }
+    var bcons: ?TypeId = None
+    if lcons is Some(k) {
+        match constraint_bind(ck, &mut bc.pats, cty, k, c.nbuf.as_slice(), at, true)? {
+            Some(b) => { bcons = b },
+            None => {
+                c.ok = false
+                return Ok()
+            },
+        }
+    }
+    let name = state.sym_text(ck, p.name)?
+    let cv = state.ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: CtVal.Type(cty) }
+    c.binds.push(Binding { name: name, cv: cv, span: at, constraint: bcons })?
+    define_last(ck, c.pscope, &c.binds)?
+    add_texts(ck, &mut c.tx, c.nb, c.nbuf.as_slice(), Value.Type(cty), types.TYPE)?
+    c.nb = c.nb +% 1
+    c.sigs.push(sig_part(ck, &mut c.tx, c.nbuf.as_slice(), types.TYPE, Value.Type(cty), false)?)
+}
+
+/// The declared type of a comptime parameter, and what a closure bound or interface constraint adds.
+const ParamType = struct {
+    /// the type of the argument's value (`type` for a closure bound)
+    ty: TypeId,
+    /// a closure bound (D-2690) given explicitly takes a type (`once(@type_of(c), c)`), checked against it
+    bound: ?TypeId,
+    cons: ?TypeId,
+}
+
+/// Evaluates the type of comptime parameter `i`; `None` (and `c.ok` cleared) when the argument `a` cannot be
+/// checked against it.
+fn eval_param_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &mut Call,
+    i: usize,
+    p: ast.Param,
+    a: ast.NodeId,
+) Abort!?ParamType {
+    let key = (c.sym, i.truncate(u32))
+    if ck.insts.param_types_evaluating.contains(&key) {
+        // The type of this comptime parameter calls the function itself
+        // (`fn L(comptime T: L(u8))`): it can never be known (T018,
+        // D-143, D-153).
+        sig_cycle(ck, c.sym, c.fi.qual_name, p, c.x.name_span)?
+        let _ = rc.expr_infer(ck, bc, a.i)?
+        c.ok = false
+        return Ok(None)
+    }
+    if ck.insts.param_types_evaluating().insert(key) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    let is_bound = ct_for.closure_bound(ck, c.params.as_slice(), i).is_some()
+    let prev = state.enter(ck, c.x.module)
+    let pr = if is_bound {
+        closure_bound_type_in(ck, p.ty, c.owner, c.pscope)
+    } else {
+        comptime_param_type_in(ck, p.ty, c.owner, c.pscope)  // `comptime W: Writer` (4g)
+    }
+    state.leave(ck, prev)
+    let _ = ck.insts.param_types_evaluating().remove(&key)
+    let (decl_ty, cons) = pr?
+    let bound_ty: ?TypeId = if is_bound and not core.is_err(decl_ty) {
+        Some(decl_ty)
+    } else {
+        None
+    }
+    let pty = if bound_ty.is_some() { types.TYPE } else { decl_ty }
+    let ptsp = node_span(ck, p.ty)
+    if core.is_err(pty) or not templates.check_comptime_param_type(ck, pty, ptsp)? {
+        // a type argument is no misplaced value (no C008 cascade)
+        let one = Args { start: c.cargs.start +% (u32.try_from(i -% c.pre.len()) ?? 0), len: 1 }
+        if c.mapped {
+            let _ = rc.expr_infer(ck, bc, a.i)?
+        } else {
+            variants.infer_unused_args(ck, bc, one)?
+        }
+        c.ok = false
+        return Ok(None)
+    }
+    if bound_ty is Some(bt) and is_closure_literal(ck, a) {
+        let at = node_span(ck, a)
+        report_closure_for_bound(ck, c.nbuf.as_slice(), bt, at)?
+        c.ok = false
+        return Ok(None)
+    }
+    Ok(Some(ParamType { ty: pty, bound: bound_ty, cons: cons }))
+}
+
+/// A checked comptime argument and the diagnostics mark taken before it was checked.
+const EvaluatedArg = struct {
+    h: ExprId,
+    first: u32,
+    errors_before: u32,
+}
+
+/// Checks the argument `a` of comptime parameter `p` as a value of `pty` (or as a type), in a comptime
+/// region; a default (`from_default`) is evaluated in the callee's scope.
+fn eval_comptime_arg(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &Call,
+    p: ast.Param,
+    a: ast.NodeId,
+    pty: TypeId,
+    from_default: bool,
+) Abort!EvaluatedArg {
+    let outer_ct = expr.in_comptime(&bc.ct)
+    let saved = expr.enter_ct_region(ck, bc)?
+    bc.ct.param_span = p.name_span
+    say(ck, "the comptime parameter `")?
+    say(ck, c.nbuf.as_slice())?
+    say(ck, "`")?
+    bc.ct.param_label = take(ck)?
+    bc.ct.param_in_ct = outer_ct
+    bc.ct.param_why = if outer_ct { signature_why(ck, c.d)? } else { Text { start: 0, len: 0 } }
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let caller_scope = (bc.scopes.current, bc.ct.floor)
+    let callee = if from_default {
+        Some(enter_callee_scope(ck, bc, c.x.module, c.pscope)?)
+    } else {
+        None
+    }
+    let hr = if pty == types.TYPE {
+        ct_for.type_arg(ck, bc, a, Some(p.name))
+    } else {
+        rc.arg_to(ck, bc, a.i, pty)
+    }
+    if callee is Some(prev) {
+        state.leave(ck, prev)
+        bc.scopes.current = caller_scope.0
+        bc.ct.floor = caller_scope.1
+    }
+    expr.leave_ct_region(bc, saved)
+    let h = hr?
+    Ok(EvaluatedArg { h: h, first: first, errors_before: errors_before })
+}
+
+/// Binds the comptime parameter `p` (number `i`) to its argument `a`, evaluated at compile time.
+fn bind_comptime_arg(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &mut Call,
+    i: usize,
+    p: ast.Param,
+    a: ast.NodeId,
+    from_default: bool,
+) Abort!void {
+    let pt = match eval_param_type(ck, bc, c, i, p, a)? {
+        Some(t) => t,
+        None => return Ok(),
+    }
+    let ev = eval_comptime_arg(ck, bc, c, p, a, pt.ty, from_default)?
+    let h = ev.h
+    if is_opaque(ck, h) { return bind_opaque_arg(ck, c, p, a, pt.ty) }
+    say(ck, "evaluating the comptime argument `")?
+    say(ck, c.nbuf.as_slice())?
+    say(ck, "`")?
+    let label = take(ck)?
+    let asp = node_span(ck, a)
+    let res = helpers.finish_comptime(ck, h, ev.first, ev.errors_before, asp, label)?
+    if not res.ok or res.placeholder {
+        c.ok = false
+        return Ok()
+    }
+    let cv = helpers.result_const(&ck.ts, res)
+    var bcons: ?TypeId = None
+    if cv.value is CtVal.Type(t) {
+        if pt.bound is Some(b) and not meets_bound(ck, t, b) {
+            report_bound(ck, p.name, t, b, asp)?
+            c.ok = false
+            return Ok()
+        }
+        if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+            templates.type_too_large(ck, t, asp)?  // D-153
+            c.ok = false
+            return Ok()
+        }
+        if pt.cons is Some(k) {
+            match constraint_bind(ck, &mut bc.pats, t, k, c.nbuf.as_slice(), asp, false)? {
+                Some(b) => { bcons = b },
+                None => {
+                    c.ok = false
+                    return Ok()
                 },
-                _ => {},
             }
         }
-        let good = spawn_dyn.check_spawn_closure(
-            ck,
-            kb.as_slice(),
-            d,
-            sbs.as_slice(),
-            argmap.as_slice(),
-            sym,
-        )?
-        sbs.deinit()
-        kb.deinit()
-        if not good {
-            infer_runtime(ck, bc, runtime.as_slice(), prechecked.as_slice())?
-            return expr.err_expr(&mut ck.hir, espan)
-        }
-    } else {
-        kb.deinit()
+        if types.contains_param(&ck.ts, t)? { c.opaque = true }
     }
-    let display = joined(ck, fi.qual_name, tx.shown.as_slice())?
-    let short = joined(ck, fi.qual_name, tx.values.as_slice())?
-    if opaque and bc.v.precheck and not ret_type {
-        // The generic pre-check: a generic called with a type parameter gets
-        // a signature-only instance, so its result has its declared type; a
-        // signature the pre-check cannot make makes the call opaque (D-148).
-        let sig_first = ck.ds.len()
-        let inst0 = templates.instantiate(
-            ck,
-            sym,
-            binds.as_slice(),
-            tx.canon.as_slice(),
-            display,
-            espan,
-            tx.links.as_slice(),
-            short,
-            false,
-            "",
-        )?
-        var usable = match inst0 {
-            Some(s0) => {
-                let fs = state.fn_sema(ck, s0)
-                match templates.hfn_of(ck, s0) {
-                    Some(f0) => not fs.comptime_only and
-                        not error_sets.has_inferred_set(ck, s0) and
-                        not fs.body_errors and
-                        sig_ok(&ck.hir, f0),
-                    None => false,
-                }
+    let name = state.sym_text(ck, p.name)?
+    c.binds.push(Binding { name: name, cv: cv, span: asp, constraint: bcons })?
+    define_last(ck, c.pscope, &c.binds)?
+    let v = value_of(res.value)
+    add_texts(ck, &mut c.tx, c.nb, c.nbuf.as_slice(), v, res.ty)?
+    c.nb = c.nb +% 1
+    // `comptime NAME: PTY = DISPLAY` (charmi0's arg_texts[2], unclipped)
+    var sb = List(u8).init(ck.alloc)
+    defer sb.deinit()
+    put(&mut sb, "comptime ")?
+    put(&mut sb, c.nbuf.as_slice())?
+    put(&mut sb, ": ")?
+    types.write_type(&ck.ts, pt.ty, &mut sb)?
+    put(&mut sb, " = ")?
+    state.display_text(ck, v, res.ty, &mut sb)?
+    c.sigs.push(ck.ds.text(sb.as_slice())?)
+}
+
+/// An opaque comptime value of the pre-check (D-148), bound as such: the instance is a pre-check one,
+/// signature only (D-199).
+fn bind_opaque_arg(
+    ck: &mut Checker,
+    c: &mut Call,
+    p: ast.Param,
+    a: ast.NodeId,
+    pty: TypeId,
+) Abort!void {
+    c.opaque = true
+    c.opaque_value = true
+    let name = state.sym_text(ck, p.name)?
+    let cv = state.ConstValue { kind: state.CV_OPAQUE, ty: pty, value: CtVal.None }
+    c.binds.push(Binding { name: name, cv: cv, span: node_span(ck, a), constraint: None })?
+    define_last(ck, c.pscope, &c.binds)?
+    if c.nb > 0 {
+        put(&mut c.tx.canon, ",")?
+        put(&mut c.tx.shown, ", ")?
+        put(&mut c.tx.values, ", ")?
+        put(&mut c.tx.links, ",")?
+    }
+    c.nb = c.nb +% 1
+    put(&mut c.tx.canon, "opaque:")?
+    put(&mut c.tx.canon, c.nbuf.as_slice())?
+    put(&mut c.tx.shown, c.nbuf.as_slice())?
+    put(&mut c.tx.shown, " = ?")?
+    put(&mut c.tx.values, "?")?
+    put(&mut c.tx.links, "opaque")?
+    var sb = List(u8).init(ck.alloc)
+    defer sb.deinit()
+    put(&mut sb, "comptime ")?
+    put(&mut sb, c.nbuf.as_slice())?
+    put(&mut sb, ": ")?
+    types.write_type(&ck.ts, pty, &mut sb)?
+    put(&mut sb, " = ?")?
+    c.sigs.push(ck.ds.text(sb.as_slice())?)
+}
+
+/// C008: a comptime value parameter the generic pre-check does not know.
+fn report_unknown_in_precheck(ck: &mut Checker, c: &Call) Abort!void {
+    let dd = ck.ds.artefact_depth
+    ck.ds.set_artefact_depth(dd +% 1)
+    say(ck, "`")?
+    say_text(ck, c.fi.qual_name)?
+    say(ck, "` needs a comptime value the generic pre-check does not know")?
+    let msg = take(ck)?
+    let label = ck.ds.text("not known in the pre-check")?
+    let help = ck.ds.text(
+        "pass the value as a literal or a `const`, or give the function a concrete return type",
+    )?
+    let er = state.error_full(ck, "C008", msg, Some(c.espan), label, &[], &[], Some(help))
+    ck.ds.set_artefact_depth(dd)
+    er
+}
+
+/// A `@spawn`-attributed callee's closure is checked against the comptime bindings (phase 8q); whether it
+/// passes (and whether there is nothing to check).
+fn spawn_binds_ok(ck: &mut Checker, c: &Call) Abort!bool {
+    var kb = List(u8).init(ck.alloc)
+    defer kb.deinit()
+    put(&mut kb, spawn_dyn.spawn_attr(ck, c.sym))?
+    if kb.len() == 0 or c.opaque { return Ok(true) }
+    var sbs = List(SpawnBind).init(ck.alloc)
+    defer sbs.deinit()
+    for b in c.binds.as_slice() {
+        match b.cv.value {
+            CtVal.Type(t) => sbs.push(SpawnBind {
+                name: b.name,
+                kind: 0,
+                ty: t,
+                int_value: 0
+            })?,
+            CtVal.V(Value.Int(n)) => {
+                let iv = n.to_i64() ?? 0
+                sbs.push(SpawnBind {
+                    name: b.name,
+                    kind: 1,
+                    ty: b.cv.ty,
+                    int_value: iv
+                })?
             },
-            None => false,
+            _ => {},
         }
-        var k0 = sig_first
-        while k0 < ck.ds.len() {
-            let id = ck.ds.item(k0)
-            let pre_d = match ck.ds.get(id) {
-                Some(dg) => dg.precheck,
+    }
+    spawn_dyn.check_spawn_closure(
+        ck,
+        kb.as_slice(),
+        c.d,
+        sbs.as_slice(),
+        c.argmap.as_slice(),
+        c.sym,
+    )
+}
+
+/// The generic pre-check: a generic called with a type parameter gets a signature-only instance, so its result
+/// has its declared type; a signature the pre-check cannot make makes the call opaque (D-148), which is the
+/// returned expression.
+fn precheck_opaque_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &Call,
+    display: Text,
+    short: Text,
+) Abort!?ExprId {
+    let sig_first = ck.ds.len()
+    let inst0 = templates.instantiate(
+        ck,
+        c.sym,
+        c.binds.as_slice(),
+        c.tx.canon.as_slice(),
+        display,
+        c.espan,
+        c.tx.links.as_slice(),
+        short,
+        false,
+        "",
+    )?
+    var usable = match inst0 {
+        Some(s0) => {
+            let fs = state.fn_sema(ck, s0)
+            match templates.hfn_of(ck, s0) {
+                Some(f0) => not fs.comptime_only and
+                    not error_sets.has_inferred_set(ck, s0) and
+                    not fs.body_errors and
+                    sig_ok(&ck.hir, f0),
                 None => false,
             }
-            if pre_d {
-                usable = false
-                ck.ds.remove_at(k0)  // the signature is not the caller's pre-check
-                continue
-            }
-            k0 = k0 +% 1
+        },
+        None => false,
+    }
+    var k0 = sig_first
+    while k0 < ck.ds.len() {
+        let id = ck.ds.item(k0)
+        let pre_d = match ck.ds.get(id) {
+            Some(dg) => dg.precheck,
+            None => false,
         }
-        if not usable {
-            var moves = List(ExprId).init(ck.alloc)
-            errdefer moves.deinit()
-            moves.extend_from_slice(pre)?
-            for a in runtime.as_slice() {
-                match found_pre(prechecked.as_slice(), a) {
-                    Some(ph) => {
-                        let u = coerce.use_value(ck, bc, ph)?
-                        moves.push(coerce.materialize(ck, bc, u, None)?)?
-                    },
-                    None => moves.push(ct_for.opaque_operand(ck, bc, a)?)?,
-                }
-            }
-            let mr = ck.hir.expr_run(moves.as_slice())?
-            moves.deinit()
-            let o = hir.HOpaque { reads: hir.NO_EXPRS, moves: mr, forget: None }
-            return ck.hir.add_expr(types.ANY_FREE, espan, HExprKind.Opaque(o))
+        if pre_d {
+            usable = false
+            ck.ds.remove_at(k0)  // the signature is not the caller's pre-check
+            continue
+        }
+        k0 = k0 +% 1
+    }
+    if usable { return Ok(None) }
+    var moves = List(ExprId).init(ck.alloc)
+    defer moves.deinit()
+    moves.extend_from_slice(c.pre.as_slice())?
+    for a in c.runtime.as_slice() {
+        match found_pre(c.prechecked.as_slice(), a) {
+            Some(ph) => {
+                let u = coerce.use_value(ck, bc, ph)?
+                moves.push(coerce.materialize(ck, bc, u, None)?)?
+            },
+            None => moves.push(ct_for.opaque_operand(ck, bc, a)?)?,
         }
     }
-    if not calls.callee_features_ok(ck, bc, sym, espan, false, false)? {
-        infer_runtime(ck, bc, runtime.as_slice(), prechecked.as_slice())?
-        return expr.err_expr(&mut ck.hir, espan)  // T045 (phase 5.3)
-    }
+    let mr = ck.hir.expr_run(moves.as_slice())?
+    let o = hir.HOpaque { reads: hir.NO_EXPRS, moves: mr, forget: None }
+    Ok(Some(ck.hir.add_expr(types.ANY_FREE, c.espan, HExprKind.Opaque(o))?))
+}
+
+/// An instance of the callee: its symbol and its HIR function.
+const Instance = struct {
+    sym: SymId,
+    hfn: hir.FnId,
+}
+
+/// Instantiates the callee for the bindings; `None` when the instance cannot be made (reported).
+fn instantiate_callee(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &Call,
+    display: Text,
+    short: Text,
+) Abort!?Instance {
     var feats = List(u8).init(ck.alloc)
-    errdefer feats.deinit()
+    defer feats.deinit()
     ct_for.inherit_features(ck, &mut bc.v, &mut feats)?
     let ir = templates.instantiate(
         ck,
-        sym,
-        binds.as_slice(),
-        tx.canon.as_slice(),
+        c.sym,
+        c.binds.as_slice(),
+        c.tx.canon.as_slice(),
         display,
-        espan,
-        tx.links.as_slice(),
+        c.espan,
+        c.tx.links.as_slice(),
         short,
         true,
         feats.as_slice(),
-    )
-    feats.deinit()
-    let inst = match ir? {
-        Some(s) => s,
-        None => {
-            infer_runtime(ck, bc, runtime.as_slice(), prechecked.as_slice())?
-            return expr.err_expr(&mut ck.hir, espan)
-        },
-    }
-    let hfn = match templates.hfn_of(ck, inst) {
-        Some(f) => f,
-        None => {
-            infer_runtime(ck, bc, runtime.as_slice(), prechecked.as_slice())?
-            return expr.err_expr(&mut ck.hir, espan)
-        },
-    }
-    ct_for.record_instance_call(ck, e, d, sigs.as_slice(), hfn, sym)?
-    let is_pending = bc.v.pending_call == Some(e.i)
-    if not calls.ensure_signature_sets(ck, inst, espan, is_pending)? {
-        for a in runtime.as_slice() {
-            if found_pre(prechecked.as_slice(), a).is_none() {
-                let _ = rc.arg_to(ck, bc, a.i, core.ERR)?
-            }
-        }
-        return expr.err_expr(&mut ck.hir, espan)
-    }
-    if d.is_unsafe {
-        say(ck, "call to unsafe function `")?
-        say_text(ck, fi.qual_name)?
-        say(ck, "`")?
-        let what = take(ck)?
-        calls.require_unsafe(ck, &mut bc.v, what, espan)?
-    }
-    let (hparams, ret) = match ck.hir.func(hfn) {
-        Some(fx) => (fx.params, fx.ret),
-        None => return Err(Abort.Internal),
-    }
+    )?
+    let inst = ir ?? return Ok(None)
+    let hfn = templates.hfn_of(ck, inst) ?? return Ok(None)
+    Ok(Some(Instance { sym: inst, hfn: hfn }))
+}
+
+/// E-unsafe check for a call of an `unsafe fn`.
+fn require_unsafe_callee(ck: &mut Checker, bc: &mut BodyChecker, c: &Call) Abort!void {
+    say(ck, "call to unsafe function `")?
+    say_text(ck, c.fi.qual_name)?
+    say(ck, "`")?
+    let what = take(ck)?
+    calls.require_unsafe(ck, &mut bc.v, what, c.espan)
+}
+
+/// The HIR call of the instance: the receiver-supplied operands, then the run-time arguments checked
+/// against the instance's parameter types, then the defaults of left-out trailing parameters.
+fn emit_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &Call,
+    inst: Instance,
+    hparams: hir.IdRun,
+    ret: TypeId,
+) Abort!ExprId {
     var hargs = List(ExprId).init(ck.alloc)
-    errdefer hargs.deinit()
-    hargs.extend_from_slice(pre)?
-    var k = pre.len
-    for a in runtime.as_slice() {
+    defer hargs.deinit()
+    hargs.extend_from_slice(c.pre.as_slice())?
+    var k = c.pre.len()
+    for a in c.runtime.as_slice() {
         let pt: ?TypeId = match ck.hir.typed_at(hir.LocalId, hparams, k) {
             Some(l) => match ck.hir.local(l) {
                 Some(lx) => Some(lx.ty),
@@ -2109,7 +2308,7 @@ fn call_in(
             },
             None => None,
         }
-        let h = match (found_pre(prechecked.as_slice(), a), pt) {
+        let h = match (found_pre(c.prechecked.as_slice(), a), pt) {
             (Some(ph), Some(t)) => {
                 let u = coerce.use_value(ck, bc, ph)?
                 coerce.coerce(ck, bc, u, Some(t))?
@@ -2120,7 +2319,7 @@ fn call_in(
         hargs.push(h)?
         k = k +% 1
     }
-    if defaulted {
+    if c.defaulted {
         var hps = List(TypeId).init(ck.alloc)
         defer hps.deinit()
         for l in ck.hir.typed_ids(hir.LocalId, hparams) { hps.push(ck.hir.local(l)?.ty)? }
@@ -2128,51 +2327,52 @@ fn call_in(
         consts.push_param_defaults(
             ck,
             &mut bc.ct,
-            inst,
+            inst.sym,
             hps.as_slice(),
             from,
-            np.truncate(u32),
-            espan,
+            c.params.len().truncate(u32),
+            c.espan,
             &mut hargs,
         )?
     }
     let run = ck.hir.expr_run(hargs.as_slice())?
-    hargs.deinit()
-    let ch = ck.hir.add_expr(ret, espan, HExprKind.Call(hir.HCall {
-        func: hir.Callee.Fn(hfn),
+    ck.hir.add_expr(ret, c.espan, HExprKind.Call(hir.HCall {
+        func: hir.Callee.Fn(inst.hfn),
         args: run
-    }))?
-    let comptime_only = state.fn_sema(ck, inst).comptime_only
-    if comptime_only and not expr.in_comptime(&bc.ct) and types.is_code_type(&ck.ts, ret) {
-        macro_check.report_splice_later(ck, sym, espan)?  // spliced in 4f (D-170)
-        return expr.err_expr(&mut ck.hir, espan)
+    }))
+}
+
+/// A call of a comptime-only function outside comptime code: evaluated now, its result the value.
+fn eval_comptime_only_call(
+    ck: &mut Checker,
+    c: &Call,
+    ch: ExprId,
+    display: Text,
+    call_first: u32,
+    call_errors: u32,
+) Abort!ExprId {
+    say(ck, "evaluating this call of the comptime-only `")?
+    say_text(ck, display)?
+    say(ck, "`")?
+    let what = take(ck)?
+    let res2 = helpers.finish_comptime(ck, ch, call_first, call_errors, c.espan, what)?
+    if not res2.ok { return expr.err_expr(&mut ck.hir, c.espan) }
+    say(ck, "the result of `")?
+    say_text(ck, display)?
+    say(ck, "`")?
+    let rw = take(ck)?
+    let pres = untaken.CtResult {
+        ok: res2.ok,
+        ty: res2.ty,
+        value: res2.value,
+        is_true: false,
+        placeholder: res2.placeholder
     }
-    if comptime_only and not expr.in_comptime(&bc.ct) {
-        say(ck, "evaluating this call of the comptime-only `")?
-        say_text(ck, display)?
-        say(ck, "`")?
-        let what = take(ck)?
-        let res2 = helpers.finish_comptime(ck, ch, call_first, call_errors, espan, what)?
-        if not res2.ok { return expr.err_expr(&mut ck.hir, espan) }
-        say(ck, "the result of `")?
-        say_text(ck, display)?
-        say(ck, "`")?
-        let rw = take(ck)?
-        let pres = untaken.CtResult {
-            ok: res2.ok,
-            ty: res2.ty,
-            value: res2.value,
-            is_true: false,
-            placeholder: res2.placeholder
-        }
-        let mut_buf = ck.ds.get_text(rw)
-        var wb = List(u8).init(ck.alloc)
-        defer wb.deinit()
-        put(&mut wb, mut_buf)?
-        let out = untaken.runtime_value_hir(ck, pres, espan, wb.as_slice())
-        return out
-    }
-    Ok(ch)
+    let mut_buf = ck.ds.get_text(rw)
+    var wb = List(u8).init(ck.alloc)
+    defer wb.deinit()
+    put(&mut wb, mut_buf)?
+    untaken.runtime_value_hir(ck, pres, c.espan, wb.as_slice())
 }
 
 /// The instance's parameter and return types are all known.

@@ -29,7 +29,7 @@ import unittest
 LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"), "LLVM-libc's resolver is Linux code")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PATCH = os.path.join(ROOT, "third_party", "patches", "llvm-libc", "0007-libc-Implement-getaddrinfo-and-freeaddrinfo-for-Linu.patch")
+PATCH = os.path.join(ROOT, "third_party", "patches", "llvm-libc", "0006-libc-Implement-getaddrinfo-and-freeaddrinfo-for-Linu.patch")
 HARNESS = os.path.join(ROOT, "tests", "libc_resolver")
 NEW_FILES = ("libc/src/netdb/linux/getaddrinfo.cpp", "libc/src/netdb/addrinfo_node.h")
 

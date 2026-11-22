@@ -79,7 +79,7 @@ class EscapeHoverTest(unittest.TestCase):
 
     def test_read_only_parameter_is_borrowed_for_the_call(self):
         text = self.hover("fn skip", 3)
-        self.assertIn("inferred (D-1720):", text)
+        self.assertIn("inferred:", text)
         self.assertIn("`chars` is borrowed for the call only", text)
 
     def test_stored_parameter_may_be_kept(self):
@@ -100,17 +100,17 @@ class EscapeHoverTest(unittest.TestCase):
 
     def test_hover_on_parameter_read_only(self):
         text = self.hover("chars: []u8) void {\n        if chars", 1)
-        self.assertIn("inferred (D-1720): `chars` is borrowed for the call only", text)
+        self.assertIn("inferred: `chars` is borrowed for the call only", text)
 
     def test_hover_on_parameter_kept_and_use(self):
         text = self.hover("chars: []u8) void {\n        self.last", 1)
-        self.assertIn("inferred (D-1720): `chars` may be kept beyond the call", text)
+        self.assertIn("inferred: `chars` may be kept beyond the call", text)
         use_text = self.hover("self.last = chars", 13)
-        self.assertIn("inferred (D-1720): `chars` may be kept beyond the call", use_text)
+        self.assertIn("inferred: `chars` may be kept beyond the call", use_text)
 
     def test_hover_on_parameter_returned(self):
         text = self.hover("a: []u8, b: []u8", 0)
-        self.assertIn("inferred (D-1720): `a` may be returned", text)
+        self.assertIn("inferred: `a` may be returned", text)
 
 
 PROMISE_PROGRAM = """\
@@ -194,7 +194,7 @@ class EscapePromiseTest(unittest.TestCase):
 
     def test_hover_on_promised_parameter(self):
         text = self.hover("chars: []u8) void {\n        self.pos = self.pos +% chars", 1)
-        self.assertIn("inferred (D-1720): `chars` is borrowed for the call only (promised: `@noescape`)", text)
+        self.assertIn("inferred: `chars` is borrowed for the call only (promised: `@noescape`)", text)
 
     def test_complete_inside_fn_type(self):
         text = PROMISE_PROGRAM + "\nconst Emit = fn(&mut Lexer, @esc []u8) void\n"

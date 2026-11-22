@@ -83,15 +83,20 @@ class Tools:
         self.ranlib = ranlib
 
 
+REPO_VENV_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".venv", "bin")
+
+
 def venv_tool(name: str) -> str:
-    """``name`` from the environment `uv run` made (the wheel), else the PATH."""
-    here = os.path.join(os.path.dirname(sys.executable), name)
-    if os.path.isfile(here):
-        return here
+    """``name`` (cmake, ninja) from the interpreter's own environment (`uv run`), else the repository's
+    `.venv/bin` (`uv sync --group libcbuild`; `./x deps build` runs the system python), else the PATH."""
+    for directory in (os.path.dirname(sys.executable), REPO_VENV_BIN):
+        here = os.path.join(directory, name)
+        if os.path.isfile(here):
+            return here
     found = shutil.which(name)
     if found is None:
-        die(name + " not found; run the builder with `uv run --group libcbuild` (cmake and ninja are the wheels "
-            "of that dependency group)")
+        die(name + " not found: run `uv sync --group libcbuild` once (cmake and ninja are the wheels of that "
+            "dependency group, installed in .venv/bin), or run the builder with `uv run --group libcbuild`")
     assert found is not None
     return found
 

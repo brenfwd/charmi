@@ -53,7 +53,9 @@ def charmc_binary() -> str:
     b = os.environ.get("CHARMC", "")
     if b:
         return b
-    return wasm_local_binary()
+    wasm = wasm_local_binary()
+    dev = os.path.join(ROOT, "build", "dev", "charmc")  # `./x q dev`
+    return wasm if os.path.isfile(wasm) or not os.path.isfile(dev) else dev
 
 
 def command() -> list[str]:
@@ -62,6 +64,18 @@ def command() -> list[str]:
     if not os.path.isfile(b):
         raise RuntimeError(f"no charmc at {b}: build it with `{build_command()}`")
     return [b]
+
+
+def skip_without_charmc(case) -> None:
+    """Skips unittest ``case`` when no charmc is built, but fails it under the gate (``CHARMI_REQUIRE_CHARMC=1``,
+    tools/coord/gate.sh), where a missing charmc is a broken run, not a reason to skip.  For a module that has other
+    skips (a ``performance`` test under ``CHARMI_PERF=skip``), where the ``REQUIRES_CHARMC = True`` marker of
+    tests/run_tests.py would count those too."""
+    if os.path.isfile(charmc_binary()):
+        return
+    if os.environ.get("CHARMI_REQUIRE_CHARMC", "") == "1":
+        case.fail(f"no charmc at {charmc_binary()} (CHARMI_REQUIRE_CHARMC=1)")
+    case.skipTest("no charmc built")
 
 
 def pin_tool_caches() -> None:

@@ -34,7 +34,7 @@ import tempfile
 import unittest
 
 from tests.unit.test_cross import can_run_aarch64, charmi0
-from tests.unit.test_static import (CI_MODE, HELLO, QUICK, expected_output, make_fake_cc,
+from tests.unit.test_static import (CI_MODE, HELLO, QUICK, expected_output, llvm_libc_build, make_fake_cc,
                                     make_fake_libc, real_libc, run_with_timeout, write)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -248,11 +248,16 @@ class RealCMallocTests(unittest.TestCase):
             self.skipTest("no zig or qemu-aarch64")
         return d
 
-    def build(self, arch: str, prog: str, mode: str, extra: list[str] | None = None) -> str:
+    def build(self, arch: str, prog: str, mode: str, extra: list[str] | None = None, pinned_libc: bool = False) -> str:
+        """``pinned_libc``: link the pinned LLVM's LLVM-libc (third_party/deps.toml) rather than charmc's pick, the
+        entry with the most vendored libraries built against it, which can be an older LLVM's for a while after an
+        LLVM bump; for a program that links no vendored library."""
         self.libc_or_skip(arch)
         self.n = getattr(self, "n", 0) + 1
         exe = os.path.join(self.d, str(self.n) + "-" + os.path.basename(prog.rstrip("/")) + "-" + mode + "-" + arch)
         env = {"CC": zig_cc() or ""} if arch == "aarch64" else {}
+        if pinned_libc:
+            env["CHARMI_LLVM_LIBC"] = self.pinned_libc_or_skip(arch)
         args = ["build", "--target", arch + "-unknown-linux-llvm", "--c-malloc=" + mode, "-o", exe] + (extra or [])
         path = os.path.join(REPO, prog)
         if os.path.isdir(path):
@@ -261,6 +266,15 @@ class RealCMallocTests(unittest.TestCase):
             r = charmi0([args[0], path] + args[1:], env_extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
+
+    def pinned_libc_or_skip(self, arch: str) -> str:
+        root = os.path.dirname(real_libc(arch) or "")
+        d = os.path.join(root, llvm_libc_build().entry_name(arch))
+        if not os.path.isfile(os.path.join(d, "COMPLETE")):
+            if CI_MODE:
+                self.fail("no LLVM-libc of the pinned LLVM for " + arch + " (" + d + "); ci.sh's static stage builds it")
+            self.skipTest("no LLVM-libc of the pinned LLVM for " + arch)
+        return d
 
     def run_exe(self, arch: str, exe: str, args: list[str] | None = None, timeout: int = 120):
         argv = [exe]
@@ -287,7 +301,7 @@ malloc(64 TiB): null=1 errno=12
 reallocarray overflow: null=1 errno=12
 aligned_alloc(3, 64): null=1 errno=22
 aligned_alloc(64, 128): aligned=1
-aligned_alloc(64, 100): null=%d
+aligned_alloc(64, 100): null=0
 posix_memalign(3): 22 untouched=1
 posix_memalign(4096, 100): 0 aligned=1
 memalign/valloc: aligned=1 1
@@ -303,11 +317,12 @@ fork: child malloc=1
         for arch in ("x86_64", "aarch64"):
             for mode in ("scudo", "charmi"):
                 with self.subTest(arch=arch, mode=mode):
-                    exe = self.build(arch, "tests/c_malloc/contract.charmi", mode)
+                    exe = self.build(arch, "tests/c_malloc/contract.charmi", mode, pinned_libc=True)
                     p = self.run_exe(arch, exe)
                     self.assertEqual(p.returncode, 0, p.stderr)
-                    # Scudo refuses a size that is no multiple of the alignment; Charmi's accepts it, as glibc
-                    self.assertEqual(p.stdout, self.CONTRACT % (1 if mode == "scudo" else 0))
+                    # A size that is no multiple of the alignment: both accept it, as glibc and C23 (DR 460) do;
+                    # scudo refused it before LLVM bb5506696493
+                    self.assertEqual(p.stdout, self.CONTRACT)
                     self.assertEqual(self.scudo_symbols(exe) == 0, mode == "charmi")
 
     def test_threads_both_allocators_both_arches(self):

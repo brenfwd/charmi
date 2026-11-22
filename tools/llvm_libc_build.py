@@ -108,6 +108,9 @@ COMMON_FLAGS = (
     "-DLLVM_INCLUDE_TESTS=OFF",
     "-DLLVM_INCLUDE_BENCHMARKS=OFF",
     "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+    # LLVM-libc has no C++ modules; the host clang-scan-deps (21) misreads digit separators in `#if`
+    # (main's src/__support/macros/hardening.h, 2026-11-22), so CMake's module scan is off.
+    "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF",
 )
 # LLVM-libc has no allocator of its own on Linux: `malloc` and the rest come
 # from compiler-rt's scudo standalone, built in the same tree against the
@@ -233,15 +236,8 @@ def entry_name(arch: str) -> str:
 
 
 def tool(name: str) -> str:
-    """cmake / ninja from the environment `uv run` made (the wheels), else the PATH."""
-    here = os.path.join(os.path.dirname(sys.executable), name)
-    if os.path.isfile(here):
-        return here
-    found = shutil.which(name)
-    if found is None:
-        sys.exit("llvm_libc_build: " + name + " not found; run it as `uv run python tools/llvm_libc_build.py` "
-                 "(cmake and ninja are the `libcbuild` dependency group)")
-    return found
+    """cmake / ninja: ``ob.venv_tool`` (the `libcbuild` group's wheels)."""
+    return ob.venv_tool(name)
 
 
 def sha256_of(path: str) -> str:

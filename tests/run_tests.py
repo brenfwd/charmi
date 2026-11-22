@@ -2249,14 +2249,44 @@ def shard_output(results: list[ShardResult], verbose: bool) -> str:
     return "\n".join(parts)
 
 
+REQUIRES_CHARMC_MARKER = "REQUIRES_CHARMC = True"
+REQUIRE_CHARMC_ENV = "CHARMI_REQUIRE_CHARMC"  # the gate sets it: a skip in a marked module fails the unit stage
+
+
+def required_charmc_skips(results: list[ShardResult], unit_dir: str) -> list[str]:
+    """Modules of ``unit_dir`` that carry ``REQUIRES_CHARMC = True`` (their tests skip silently without a built
+    charmc) and skipped something in ``results``."""
+    found = []
+    for r in results:
+        name = r.module.partition("#")[0].rpartition(".")[2]
+        if r.counts.get("skipped", 0) == 0 or name in found:
+            continue
+        try:
+            with open(os.path.join(unit_dir, name + ".py"), encoding="utf-8") as f:
+                marked = any(line.startswith(REQUIRES_CHARMC_MARKER) for line in f)
+        except OSError:
+            continue
+        if marked:
+            found.append(name)
+    return found
+
+
 def run_unit_tests(verbose: bool, jobs: int | None = None) -> tuple[bool, str]:
     """tests/unit in parallel shards (CHARMI_UNIT_JOBS, default min(8,
     CPUs/2)); the text is the failing modules' output followed by unittest's
     summary lines for the whole run, so ``unit_summary`` reads it."""
     n = jobs if jobs is not None and jobs > 0 else default_shard_jobs("CHARMI_UNIT_JOBS")
-    ok, results, wall = run_sharded(os.path.join(TESTS_DIR, "unit"), n, verbose, UNIT_WEIGHTS)
+    unit_dir = os.path.join(TESTS_DIR, "unit")
+    ok, results, wall = run_sharded(unit_dir, n, verbose, UNIT_WEIGHTS)
     ran, verdict = shard_summary(results, wall)
     out = shard_output(results, verbose)
+    if os.environ.get(REQUIRE_CHARMC_ENV) == "1":
+        silent = required_charmc_skips(results, unit_dir)
+        if len(silent) > 0:
+            ok = False
+            verdict = "FAILED (" + verdict + "; " + ", ".join(silent) + ")"
+            out += ("\n" if out != "" else "") + "".join(
+                f"{m}: skipped without a built charmc, but it is marked {REQUIRES_CHARMC_MARKER}\n" for m in silent)
     return ok, (out + "\n" if out != "" else "") + ran + "\n\n" + verdict + "\n"
 
 
@@ -2610,7 +2640,9 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
         if not unit_ok or opts.verbose:
             for line in clip(unit_out, 200).split("\n"):
                 print("    " + line)
+        unit_skips = re.search(r"skipped=([0-9]+)", unit_out)
         unit_text = ", unit tests " + ("ok" if unit_ok else "FAILED")
+        unit_text += f" ({unit_skips.group(1)} skipped)" if unit_skips else ""
         ok = ok and unit_ok
 
     mode = ", lint only" if opts.lint_only else ""

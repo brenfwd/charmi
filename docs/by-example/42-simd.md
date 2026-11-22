@@ -35,7 +35,7 @@ pub fn main(env: Env) !void {
     let big = (c > V4.splat(15))  // a comparison gives a mask
     out.println("lanes above 15: {}, all: {}", big.count(), big.all())?
 
-    var xs: [7]i32 = [1, 2, 3, 4, 5, 6, 7]
+    var xs: [_]i32 = [1, 2, 3, 4, 5, 6, 7]
     add_all(&mut xs, 100)
     out.print("added:")?
     for x in xs { out.print(" {}", x)? }
@@ -46,7 +46,7 @@ pub fn main(env: Env) !void {
     out.println("first newline at {}", simd.find(text, b'\n') ?? 0)?
     out.println("letter e appears {} times", simd.count(text, b'e'))?
     out.println("max byte: {}", simd.max(text) ?? 0)?
-    let weights: [3]f32 = [0.5, 0.25, 0.125]
+    let weights: [_]f32 = [0.5, 0.25, 0.125]
     out.println("float sum: {}", simd.sum(&weights))?
     Ok()
 }

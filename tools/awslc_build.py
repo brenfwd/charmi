@@ -142,16 +142,8 @@ def cache_root(override: str = "") -> str:
 
 
 def tool(name: str) -> str:
-    """``name`` from the environment `uv run` made (the wheel), else the PATH."""
-    here = os.path.join(os.path.dirname(sys.executable), name)
-    if os.path.isfile(here):
-        return here
-    found = shutil.which(name)
-    if found is None:
-        die(name + " not found; run it as `uv run python tools/awslc_build.py` (cmake and ninja are "
-            "wheels of the `libcbuild` dependency group)")
-    assert found is not None
-    return found
+    """cmake / ninja: ``ob.venv_tool`` (the `libcbuild` group's wheels)."""
+    return ob.venv_tool(name)
 
 
 def perl_available() -> bool:

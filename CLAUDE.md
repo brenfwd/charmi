@@ -46,15 +46,20 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **One lookup call per task.**  Name what you need first, then one call:
   `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of 8+ lookups goes to a
   smallest-tier search agent that returns `file:line` conclusions.
-- **Small and short.**  Stay under ~200k tokens of context.  One landable unit, 2 hours, about 100 turns.  Past ~150
-  tool calls, or once the conversation has been summarized: commit, push, write `scratch/STATE.md`, report, end.  A
-  gate failure goes to a fresh agent with the failure and STATE.md.
+- **Small and short.**  Context budget: ~700k tokens (Sonnet), ~600k (Opus), ~300k (Fable; never used unless the
+  user explicitly allows it for a task).  One landable unit, 2 hours, about 100 turns.  At the budget, or once the
+  conversation has been summarized: finish any build/test already started, then queue (only if verified) or write
+  `scratch/STATE.md` and hand off, report, end; never queue untested work.  A gate failure goes to a fresh agent with the failure and STATE.md.
 - **Reports**: 25 lines at most, per-checklist-item status with evidence; name log files, do not paste them.
 - **Hooks (Claude Code)** refuse shell edits of repository files (`sed -i`, inline python) and foreground waits,
   and give one line of advice after three lookups in a row.  `# x-ok: <reason>` / `# wait-ok: <reason>` in the
   command only when the tools cannot do it; say so in your report.
 
 ## Rules for every agent
+
+- **Always be terse** in text that is not code: thinking, chat messages and reports, unless the user asks to
+  expand.  Code comments and documentation stay compact but easy to read, not terse.  Thinking is most of the token
+  cost: one short line per step, conclude fast, no run-on reasoning.
 
 - **Fully static, always.**  Every binary Charmi builds or ships (charmc included) links statically against
   LLVM-libc, on every target, as Go does; macOS links only libSystem.  No dynamic linking: no `-l` of a system
@@ -71,9 +76,6 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   ISC, Apache-2.0, Zlib, BSL-1.0, 0BSD, Unlicense, CC0-1.0, public domain (SQLite's `blessing`).  No GPL, LGPL,
   AGPL, SSPL, MPL or other copyleft or non-commercial terms.  Check a new dep's license before vendoring it;
   `tools/third_party_licenses.py` holds the allowlist, enforced by `tests/unit/test_third_party_licenses.py`.
-
-- **Be very terse** in every reply and report, unless the user asks for an explanation.  Thinking must be terser
-  still (it is most of the token cost): one short line per step, conclude fast, no run-on reasoning.
 
 - **Never wait in the foreground.**  Start a long job with the Bash tool's run_in_background and end the turn (you
   are woken when it exits).  For something you did not start (a log line, a gate verdict, a process, master-ci):
@@ -114,3 +116,5 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 
 Waves, integration, model tiers, branch cleanup and the user's standing preferences for coordinators are in
 `charmi-coordinator` and `charmi-delegate`.
+
+**Reminder:** Always be terse in text that is not code: thinking, chat messages and reports, unless the user asks to expand. Code comments and documentation stay compact but easy to read, not terse.

@@ -366,8 +366,15 @@ def unmatched_targets(groups: dict[str, list[str]]) -> list[str]:
         if flag == "-k" and value is not None and not matches_a_corpus_test(value):
             unmatched.append(f"-k {value}")
     for kind in (KIND_STD, KIND_CHARMC):
-        files = std_module_files(groups[kind]) if kind == KIND_STD and kind in groups else groups.get(kind, [])
-        for arg, path in zip(groups.get(kind, []), files):
+        for arg in groups.get(kind, []):
+            if kind == KIND_STD:
+                try:
+                    [path] = std_module_files([arg])
+                except TestModuleError:
+                    unmatched.append(arg)  # no such std module: it selects no test
+                    continue
+            else:
+                path = arg
             try:
                 with open(os.path.join(ROOT, path), encoding="utf-8") as f:
                     has_tests = IN_FILE_TEST.search(f.read()) is not None
@@ -455,7 +462,13 @@ def check_files(argv: list[str]) -> list[str]:
     return files
 
 
+def without_target_word(argv: list[str]) -> list[str]:
+    """`./x check charmc` names the whole-compiler check (the default); the word is not a charmc argument."""
+    return [a for a in argv if a != "charmc"]
+
+
 def cmd_check(argv: list[str]) -> int:
+    argv = without_target_word(argv)
     files = check_files(argv)
     if files:
         from xcli import lsp

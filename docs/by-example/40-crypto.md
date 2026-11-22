@@ -62,7 +62,7 @@ pub fn main(env: Env) !void {
     sealer.seal(&gcm, header, &mut sealed)?
     out.println("ciphertext differs: {}", not ct.eq(sealed.as_slice(), message))?
 
-    var flipped = List(u8).from_slice(env.allocator(), sealed.as_slice())?
+    var flipped = List(u8).from_slice(env.allocator(), &sealed)?
     defer flipped.deinit()
     if flipped.as_mut_slice().get_mut(0) is Some(first) { *first = *first ^ 1 }  // a flipped bit
     match opener.open(&gcm, header, &mut flipped) {
@@ -82,9 +82,9 @@ pub fn main(env: Env) !void {
     var sig = List(u8).init(env.allocator())
     defer sig.deinit()
     signer.sign(rsa.RsaSig.PssSha256, "release 1.2", &mut sig)?
-    verifier.verify(rsa.RsaSig.PssSha256, "release 1.2", sig.as_slice())?
+    verifier.verify(rsa.RsaSig.PssSha256, "release 1.2", &sig)?
     out.println("signature verifies")?
-    match verifier.verify(rsa.RsaSig.PssSha256, "release 1.3", sig.as_slice()) {
+    match verifier.verify(rsa.RsaSig.PssSha256, "release 1.3", &sig) {
         Ok(_) => out.println("forgery accepted")?,
         Err(CryptoError.BadSignature) => out.println("forgery rejected")?,
         Err(e) => return Err(e),
@@ -97,7 +97,7 @@ pub fn main(env: Env) !void {
     pke.encrypt_oaep(&verifier, HashAlgo.Sha256, "sixteen byte key", "", &mut boxed)?
     var opened = List(u8).init(env.allocator())
     defer opened.deinit()
-    pke.decrypt_oaep(&signer, HashAlgo.Sha256, boxed.as_slice(), "", &mut opened)?
+    pke.decrypt_oaep(&signer, HashAlgo.Sha256, &boxed, "", &mut opened)?
     out.println("decrypted: {}", opened.as_slice())?
 
     // A key you were given arrives as PEM text, here a `\\` multiline string.

@@ -29,7 +29,7 @@ which every agent uses; do not repeat them in briefs.
   well-specified lanes, tooling lanes, merges and reviewers; Opus for language features and deep compiler bugs;
   Haiku for searches and log reading. In an Antigravity swarm: Gemini only (**never pick a Claude model in
   Antigravity**, its Claude quota is very small): Hydrogen (High) for implementers, verifiers and shepherd, Argon
-  (Medium) for hard lanes and escalation, Carbon (High) for holistic analysis, Flash for searches.
+  (Medium) for hard lanes and escalation, Carbon (High) for holistic analysis (only with the user's explicit permission; Fable is otherwise unused), Flash for searches.
 - **Status replies:** one line when nominal. Status requests get a table (slice, status, ETA). Times in US Pacific.
   Unactionable notices get an empty reply. While work runs on the Mac (`ssh machost`), health checks include
   `~/.local/bin/machost-health` (flag battery < 20%).
