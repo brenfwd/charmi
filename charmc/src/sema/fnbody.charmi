@@ -102,15 +102,37 @@ fn set_body_state(ck: &mut Checker, sym: SymId, st: u8) void {
 }
 
 /// FF3: neither `hfn` nor a function made while checking its body (a closure, a thunk, an
-/// instance) is lowered after sema errors (`HFunction.body_errors`).
+/// instance) is lowered after sema errors (`HFunction.body_errors`), except one whose own
+/// body check was clean (`HFunction.clean_body`).
 fn skip_lowering(h: &mut Hir, hfn: FnId, first_fn: usize) Abort!void {
     if h.func_mut(hfn) is Some(hf) { hf.body_errors = true }
     var i = first_fn
     while i < h.fns.len() {
-        if h.func_mut(FnId.try_from(i)?) is Some(hf) { hf.body_errors = true }
+        if h.func_mut(FnId.try_from(i)?) is Some(hf) {
+            if not hf.clean_body { hf.body_errors = true }
+        }
         i +%= 1
     }
     Ok()
+}
+
+/// `hfn` and the functions made while checking its body (`first_fn..`) were
+/// checked with no error: an erroneous body that made them first (an instance
+/// is shared) does not keep them from lowering, nor does an outer check's
+/// `skip_lowering` later (FF3).
+fn keep_lowering(h: &mut Hir, hfn: FnId, first_fn: usize) Abort!void {
+    if h.func_mut(hfn) is Some(hf) { mark_clean(hf) }
+    var i = first_fn
+    while i < h.fns.len() {
+        if h.func_mut(FnId.try_from(i)?) is Some(hf) { mark_clean(hf) }
+        i +%= 1
+    }
+    Ok()
+}
+
+fn mark_clean(hf: &mut hir.HFunction) void {
+    hf.clean_body = true
+    hf.body_errors = false
 }
 
 fn set_body_errors(ck: &mut Checker, sym: SymId) Abort!void {
@@ -264,6 +286,7 @@ fn check_unchecked_body(
     let no_span = Span { file: ids.NONE, start: 0, end: 0, expansion: ids.NONE }
     ck.esets.checking_needed_at.push(need_at ?? no_span)?
     let errors_before = ck.ds.error_count()
+    let nested_before = ck.v.errors_in_own_checks
     let first_item = ck.ds.len()
     let first_fn = ck.hir.fns.len()
     // Errors of a body checked for a constant before the signatures (phase 2) are not a body's (FF3).
@@ -312,11 +335,29 @@ fn check_unchecked_body(
             let _ = comptime_check.check_comptime_code(ck, hfn, false)?
         }
     }
-    if ck.ds.error_count() > errors_before {
+    let window = ck.ds.error_count() -% errors_before
+    // A body checked on demand inside this one reported its errors as its own,
+    // so they do not keep this body from lowering: otherwise whether a caller
+    // is lowered would depend on whether its callee was checked first (FF3).
+    let own_errors = window -% (ck.v.errors_in_own_checks -% nested_before)
+    ck.v.errors_in_own_checks = nested_before +% window
+    let typed = match hf.body {
+        Some(e) => not helpers.hir_has_error(&ck.hir, e)?,
+        None => true,
+    }
+    if window == 0 and typed { keep_lowering(&mut ck.hir, hfn, first_fn)? }
+    if window > 0 {
         set_body_errors(ck, sym)?  // a comptime call of it stops silently (D-143)
         mark_set_error(ck, sym)
-        if not ck.ds.only_obligation_errors(first_item) {
-            skip_lowering(&mut ck.hir, hfn, first_fn)?
+        if own_errors > 0 {
+            if not ck.ds.only_obligation_errors(first_item) {
+                skip_lowering(&mut ck.hir, hfn, first_fn)?
+            }
+        } else if typed {
+            // Only the nested bodies erred: they marked themselves.
+            if ck.hir.func_mut(hfn) is Some(own) { mark_clean(own) }
+        } else {
+            skip_lowering(&mut ck.hir, hfn, first_fn)?  // a part typed by a nested body's error
         }
         if outermost { ck.v.errors_in_bodies +%= ck.ds.error_count() -% errors_before }
     }
