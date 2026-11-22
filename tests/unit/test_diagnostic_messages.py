@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 
+from tests import compiler
 from tests.procs import performance
 from tests.unit.charmc_diag import Diag as Diagnostic
 from tests.unit.charmc_diag import check_file
@@ -27,8 +28,13 @@ fn sink(t: Ticket) u32 { t.redeem() }
 """
 
 
+REQUIRES_CHARMC = True  # tests/run_tests.py: a skip here fails the gate
+
+
 class MessageTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        if not os.path.isfile(compiler.charmc_binary()):
+            self.skipTest("no charmc built")
         self.tmp = tempfile.mkdtemp(prefix="charmi0-msg-")
 
     def tearDown(self) -> None:
@@ -629,6 +635,13 @@ class HelpTextTests(MessageTestCase):
     def test_t012_bit_cast_size_help(self):
         d = self.diag("fn f(x: u32) u64 { unsafe { @bit_cast(u64, x) } }\n", "T012")
         self.assertIn("needs equal sizes", d.help)
+
+    def test_t012_float_to_integer_cast_help_names_try_from(self):
+        for src in ("fn f(x: f64) i64 { x as i64 }\n", "fn f() i64 { 2.5 as i64 }\n"):
+            help = self.diag(src, "T012").help
+            self.assertIn("`T.try_from(x)`", help)
+            self.assertIn("exactly representable", help)
+            self.assertNotIn("round_from", help)  # `round_from` makes floats, not integers (D-269)
 
     def test_t012_lossy_enum_cast_help(self):
         src = "const S = enum(u8) { A = 0, B = 200 }\nfn f() i8 { S.B as i8 }\n"

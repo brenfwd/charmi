@@ -53,7 +53,9 @@ def charmc_binary() -> str:
     b = os.environ.get("CHARMC", "")
     if b:
         return b
-    return wasm_local_binary()
+    wasm = wasm_local_binary()
+    dev = os.path.join(ROOT, "build", "dev", "charmc")  # `./x q dev`
+    return wasm if os.path.isfile(wasm) or not os.path.isfile(dev) else dev
 
 
 def command() -> list[str]:

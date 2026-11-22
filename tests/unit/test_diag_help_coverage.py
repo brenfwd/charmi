@@ -25,7 +25,7 @@ CODES = os.path.join(SRC, "codes.charmi")
 CODE = re.compile(r'"([A-Z]\d{3})"')
 # A help or a note attached in the call or the statements after it.
 HELP = re.compile(
-    r"set_help|add_note|error_help|err_help|_help\b|\bhelps?\b|Some\(h\w*\)|\bnotes?\b|\bhint",
+    r"set_help|add_note|error_help|err_help|_help\b|\bhelps?\b|Some\(h\w*\??\)|,\s*hp\)|\bnotes?\b|\bhint",
     re.IGNORECASE,
 )
 # The lines read after an occurrence, unless another code literal comes first.
@@ -45,11 +45,7 @@ ALLOWED = {
 # Codes whose help is attached away from the code literal (a helper that takes the code as a value and sets the help
 # from a table, a renderer), with where: the scan cannot follow the call.
 HELPED_ELSEWHERE: dict[str, str] = {
-    "N013": "resolve.charmi: both sites end in `ds.set_help(id, help)` (more than 8 lines below the warning)",
     "T049": "sema/ffi.charmi:check_ffi_type: `Some(prob.help)` goes to `error_full`",
-    "L002": "linearity.charmi: `x.help` (part_assign_help or the use-before-that-point text) is passed to `error`",
-    "L003": "linearity.charmi: `x.help = Some(help)` before `error`",
-    "L004": "linearity.charmi: `x.help = Some(help)` before `error`",
     "B001": "borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
     "B002": "borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
     "D030": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_error(FORBID_CODE, ..)`",
@@ -71,12 +67,80 @@ def sources() -> list[str]:
     return sorted(out)
 
 
+FN_DEF = re.compile(r"\bfn (\w+)\(([^)]*)\)")
+HELP_PARAM = re.compile(r"\b(help|hint|note)\w*:\s*[^?\s]")  # a required help, not an optional one
+
+def open_callee(text: str) -> str:
+    """The function whose argument list is still open at the end of `text` ("" when none)."""
+    stack = []
+    for m in re.finditer(r"(\w*)\(|\)", text):
+        if m.group(0) == ")":
+            if stack:
+                stack.pop()
+        else:
+            stack.append(m.group(1))
+    return stack[-1] if stack else ""
+
+
+def help_taking_fns(text: str) -> set[str]:
+    """Names of the functions `text` defines with a `help` parameter: a diagnostic they build carries the caller's help."""
+    return {m.group(1) for m in FN_DEF.finditer(text) if HELP_PARAM.search(m.group(2))}
+
+
+def helpless_fns(text: str) -> set[str]:
+    return {m.group(1) for m in FN_DEF.finditer(text) if not HELP_PARAM.search(m.group(2))}
+
+
+def global_help_fns() -> set[str]:
+    """Help-taking names no source defines without one (a method `error` is helpless in diagnostics.charmi)."""
+    with_help, without = set(), set()
+    for p in sources():
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+        with_help |= help_taking_fns(text)
+        without |= helpless_fns(text)
+    return with_help - without
+
+
+HELP_FNS = global_help_fns()
+# `x.help = Some(..)` a few lines above `error(.., "L002", .., x)`: the help rides in the extras the helper takes.
+SET_ABOVE = re.compile(r"\.help = ")
+LOOKBACK = 14
+# `let id = ds.error("N007", ..)` then `ds.add_note(id, ..)` / `ds.set_help(id, ..)` further down.
+BY_ID = re.compile(r"let (\w+) = \w+\.(?:error|warning)\(")
+BY_ID_REACH = 30
+
+
+def test_block_lines(lines: list[str]) -> set[int]:
+    """Indexes of the lines inside a `test "..." { .. }` block (closed by a `}` in column 0): they build diagnostics to render."""
+    out, inside = set(), False
+    for i, line in enumerate(lines):
+        inside = inside or line.startswith("test \"")
+        if inside:
+            out.add(i)
+            inside = line != "}"
+    return out
+
+
+def by_id_helped(lines: list[str], i: int) -> bool:
+    """`let id = ds.error(CODE, ..)` on line `i`, and a note or help for `id` within BY_ID_REACH lines."""
+    m = BY_ID.search(lines[i])
+    if not m:
+        return False
+    tail = "\n".join(lines[i + 1 : i + 1 + BY_ID_REACH])
+    return bool(re.search(rf"\b(set_help|add_note)\({m.group(1)},", tail))
+
+
 def occurrences(path: str):
     """(code, line number, helped, is a diagnostic call) for each code literal in `path`."""
     with open(path, encoding="utf-8") as f:
-        lines = f.read().split("\n")
+        text = f.read()
+    lines = text.split("\n")
+    # A helper defined in this file decides by this file's definition (`err` is a different function in each module).
+    local_help, local_helpless = help_taking_fns(text), helpless_fns(text)
+    in_test = test_block_lines(lines)
     for i, line in enumerate(lines):
-        if line.lstrip().startswith("//"):
+        if line.lstrip().startswith("//") or i in in_test:
             continue
         for m in CODE.finditer(line):
             opener = [l for l in lines[max(0, i - 2) : i] if l.rstrip().endswith("_help(")]
@@ -87,7 +151,11 @@ def occurrences(path: str):
                     break
                 window.append(lines[j])
             before = "\n".join(lines[max(0, i - 2):i] + [line[: m.start()]])
-            yield m.group(1), i + 1, bool(HELP.search("\n".join(window))), bool(CALL.search(before))
+            callee = open_callee("\n".join(lines[max(0, i - 3):i] + [line[: m.start()]]))
+            by_param = callee in local_help or (callee in HELP_FNS and callee not in local_helpless)  # `err_plain(ck, "N005", msg, sp, label, help)`
+            above = bool(SET_ABOVE.search("\n".join(lines[max(0, i - LOOKBACK):i])))
+            helped = by_param or above or bool(HELP.search("\n".join(window))) or by_id_helped(lines, i)
+            yield m.group(1), i + 1, helped, bool(CALL.search(before))
 
 
 def helped_codes() -> set[str]:
@@ -123,7 +191,7 @@ class DiagnosticHelpCoverage(unittest.TestCase):
 def main(paths: list[str]) -> int:
     for path in paths:
         for code, line, helped, call in occurrences(path):
-            if call and not helped:
+            if call and not helped and code not in ALLOWED and not code.startswith("I"):  # I: internal errors
                 print(f"{os.path.relpath(path, ROOT)}:{line}: {code} has no help")
     return 0
 
