@@ -14,7 +14,7 @@ fn twice(f: fn(i32) i32, x: i32) i32 { f(f(x)) }
 fn count_if(xs: []u32, comptime F: fn(&u32) bool, pred: F) usize {
     var n: usize = 0
     for x in xs {
-        if pred(&x) { n = n +% 1 }
+        if pred(&x) { n +%= 1 }
     }
     n
 }
@@ -55,7 +55,7 @@ pub fn main(env: Env) !void {
     let step: i32 = 10
     let add_step = fn |step| (x: i32) i32 { x +% step }  // captures are listed: by value ...
     var calls: u32 = 0
-    var count = fn |&mut calls| () void { calls = calls +% 1 }  // ... or by `&mut` (then the closure is a `var`)
+    var count = fn |&mut calls| () void { calls +%= 1 }  // ... or by `&mut` (then the closure is a `var`)
     count()
     count()
     out.println("add_step: {}, calls: {}", add_step(1), calls)?

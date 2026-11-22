@@ -15,6 +15,7 @@ Hook of `third_party/deps.toml` `[llvm-libc-macos]`.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import shutil
@@ -26,6 +27,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+import _common  # noqa: E402
 import cache_entry  # noqa: E402
 import cbuild as ob  # noqa: E402
 import llvm_config  # noqa: E402
@@ -56,8 +58,7 @@ def log(text: str) -> None:
     sys.stderr.write("llvm_libc_overlay_build: " + text + "\n")
 
 
-def die(text: str) -> None:
-    sys.exit("llvm_libc_overlay_build: " + text)
+die = functools.partial(_common.die, "llvm_libc_overlay_build")
 
 
 def cache_root(override: str = "") -> str:

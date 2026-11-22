@@ -325,11 +325,6 @@ def fetch_into_stage(out: str, dirs: tuple[str, ...], files: tuple[str, ...]) ->
     cache_entry.publish(out, final, replace=True)
 
 
-def apply_patches(root: str) -> None:
-    """Applies the patch series to the source tree at ``root`` in order; stops at one that does not apply."""
-    dep_patches.apply(root, patch_files(), "llvm-project " + LLVM_LABEL)
-
-
 def patched_source(cache: str) -> str:
     """The pristine source tree with the patch series applied: a copy at
     ``<cache>/src/x-patched-<patches hash>/`` (the pristine tree stays as

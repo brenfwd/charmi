@@ -17,11 +17,7 @@ its notes), the stack-pointer test at run time, ``--main-stack`` /
 from __future__ import annotations
 
 import os
-import platform
-import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import textwrap
 import unittest
@@ -162,49 +158,6 @@ pub fn main() i32 {
     (a +% b).truncate(i32)
 }
 """
-
-
-def asm_frames(asm: str) -> dict[str, int]:
-    """x86-64 assembly: each function's pushes and `subq $N, %rsp` before
-    its first call or return (what its prologue allocates)."""
-    out: dict[str, int] = {}
-    name = ""
-    size = 0
-    done = True
-    for line in asm.splitlines():
-        m = re.match(r'^(?:"([^"]+)"|([A-Za-z_.][^":]*)):\s*(#.*)?$', line)
-        if m is not None and not line.startswith(".L") and not line.startswith("\t"):
-            name = m.group(1) if m.group(1) is not None else m.group(2)
-            size = 0
-            done = False
-            continue
-        if done or name == "":
-            continue
-        ins = line.strip()
-        if ins.startswith("pushq"):
-            size += 8
-        else:
-            m2 = re.match(r"subq\s+\$(\d+), %rsp", ins)
-            if m2 is not None:
-                size += int(m2.group(1))
-            elif ins.startswith("call") or ins.startswith("ret") or ins.startswith("jmp"):
-                if size > 0:
-                    out[name] = size
-                done = True
-    return out
-
-
-def capture_assembly(tm, mod) -> str:
-    """``tm.emit_assembly(mod)`` without LLVM's frame reports on stderr."""
-    sys.stderr.flush()
-    saved = os.dup(2)
-    with tempfile.TemporaryFile() as out:
-        os.dup2(out.fileno(), 2)
-        try:
-            return tm.emit_assembly(mod)
-        finally:
-            os.dup2(saved, 2)
-            os.close(saved)
 
 
 class FrameSizeTests(unittest.TestCase):

@@ -28,6 +28,9 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hook_common  # noqa: E402
+
 LOG = os.path.expanduser("~/.local/state/charmi-shell-wait-hook.log")
 WAIT_SECONDS = 10
 MARKER = re.compile(r"#\s*wait-ok:\s*(\S.*)")
@@ -49,6 +52,10 @@ ADVICE = (
     "  - a process settling: a pause under 10 s is allowed.\n"
     "If none of these fits, add the comment `# wait-ok: <reason>` to the command (it is logged) and report the gap."
 )
+
+
+def log(kind: str, message: str, command: str) -> None:
+    hook_common.log(LOG, kind, message, command)
 
 
 def seconds(amount: str) -> float | None:
@@ -157,22 +164,12 @@ def recorded_tool(payload: dict) -> str:
     return ""
 
 
-def log(kind: str, message: str, command: str) -> None:
-    try:
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {kind} {message} | {command[:300]!r}\n")
-    except OSError:
-        pass
-
-
 def main() -> int:
     mode = os.environ.get("CHARMI_SHELL_WAIT_HOOK", "deny")
     if mode == "off":
         return 0
-    try:
-        payload = json.load(sys.stdin)
-    except ValueError:
+    payload = hook_common.read_payload(LOG)
+    if payload is None:
         return 0
     if payload.get("tool_name") != "Bash":
         return 0

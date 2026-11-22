@@ -16,7 +16,7 @@ pub fn main(env: Env) !void {
     out.println("{} {}", sign(-4), sign(0))?
 
     var total: u32 = 0
-    for i in 0u32..5 { total = total +% i }  // half-open range
+    for i in 0u32..5 { total +%= i }  // half-open range
     out.println("sum 0..5 = {}", total)?
     let squares = [0u32, 1, 4, 9, 16]
     var sq: u32 = 0
@@ -30,14 +30,14 @@ pub fn main(env: Env) !void {
     var steps: u32 = 0
     while n != 1 {
         n = if n % 2 == 0 { n / 2 } else { n *% 3 +% 1 }
-        steps = steps +% 1  // `steps += 1` is an error: the compiler cannot prove it never overflows
+        steps +%= 1  // `steps += 1` is an error: the compiler cannot prove it never overflows
     }
     out.println("collatz(27) takes {} steps", steps)?
 
     var i: u32 = 0
     let first = loop {  // only `loop` can `break` with a value
         if i *% i > 50 { break i }
-        i = i +% 1
+        i +%= 1
     }
     let size = match first {
         0 => "none",

@@ -12,6 +12,7 @@
 # (examples/check.py), the tools' goldens (tests/charmc/tooling.py) and the
 # build cache (tests/charmc/test_buildcache.py).  Each step prints its seconds;
 # the stage fails if any step fails.
+set -eu
 cd "$(dirname "$0")/.." || exit 2
 # scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
 scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }

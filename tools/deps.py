@@ -34,7 +34,7 @@ Stdlib only; ``./x deps`` runs it.
 
 from __future__ import annotations
 
-import hashlib
+import functools
 import json
 import os
 import re
@@ -48,6 +48,7 @@ import urllib.request
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `./x deps` runs it with -I
+import _common  # noqa: E402
 import cache_entry  # noqa: E402
 import dep_patches  # noqa: E402
 
@@ -73,8 +74,7 @@ def primary(deps: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
     return {n: d for n, d in deps.items() if not is_derived(d)}
 
 
-def die(text: str) -> None:
-    sys.exit("deps: " + text)
+die = functools.partial(_common.die, "deps")
 
 
 def manifest(path: str = "") -> dict[str, dict[str, str]]:
@@ -101,12 +101,7 @@ def cache_root(override: str = "") -> str:
     return override or os.environ.get(CACHE_ENV, "") or os.path.join(os.path.expanduser("~"), ".cache", "charmi", "deps")
 
 
-def sha256_of(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+sha256_of = _common.sha256_file
 
 
 def entry_dir(name: str, d: dict[str, str], cache: str = "") -> str:

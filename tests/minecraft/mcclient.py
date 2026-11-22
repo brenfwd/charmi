@@ -657,10 +657,6 @@ def parse_chunk(payload):
     return ch
 
 
-def spiral_count(view):
-    return (2 * view + 1) ** 2
-
-
 # -- a player ----------------------------------------------------------------------
 
 

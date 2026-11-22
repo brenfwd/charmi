@@ -19,6 +19,7 @@
 #
 # Usage: tools/target_smoke.sh [extra tests/run_tests.py arguments]
 # Exit status: 0 when all parts pass, else the first failing part's.
+# no -e: each part's status is read with $? and the summary runs after a failing part
 cd "$(dirname "$0")/.." || exit 2
 echo "target_smoke: $(uname -s) $(uname -m), $(uv run python -c 'import platform, sys; print(platform.machine().lower(), sys.platform)')"
 status=0

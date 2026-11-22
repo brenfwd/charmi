@@ -8,12 +8,10 @@ Run: ``uv run python -m unittest tests.unit.test_codegen -v``
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -41,32 +39,6 @@ class CodegenTestCase(unittest.TestCase):
 
     def run_exe(self, exe: str) -> subprocess.CompletedProcess:
         return subprocess.run([exe], capture_output=True, text=True, timeout=30)
-
-
-def define_and_declare_lines(ir_text: str) -> list[str]:
-    out = []
-    for line in ir_text.splitlines():
-        if line.startswith("define ") or line.startswith("declare "):
-            out.append(line)
-    return out
-
-
-def llvm_printed_attrs_ok(ir_text: str) -> bool:
-    """For LLVM-printed IR: every define/declare references an attribute group
-    containing `nounwind`."""
-    groups: dict[str, str] = {}
-    for line in ir_text.splitlines():
-        mt = re.match(r"attributes (#\d+) = \{(.*)\}", line)
-        if mt:
-            groups[mt.group(1)] = mt.group(2)
-    lines = define_and_declare_lines(ir_text)
-    if not lines:
-        return False
-    for line in lines:
-        refs = re.findall(r"#\d+", line)
-        if not any("nounwind" in groups.get(r, "").split() for r in refs) and " nounwind" not in line:
-            return False
-    return True
 
 
 # ---------------------------------------------------------------------------

@@ -152,8 +152,11 @@ env.eprintln("error: {}", err)  // error: accepting connections failed
 ## Modules
 
 * `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
-  `WriteCloser`; `IoError` and `ErrorKind` (`e.kind().is(ErrorKind.NotFound)`
-  works on every OS); `BufWriter(W, N)` (linear: `close` flushes),
+  `WriteCloser`; `IoError` and `ErrorKind` (`e.is(.NotFound)` works on every
+  OS); an error from `std.fs`, `std.net` or `std.process` on a named path, address or program is
+  `IoError.Op(OpError)` and `{}` prints `open "config.toml": no such file or directory (ENOENT)` (`e.target()`,
+  `e.errno()`; `e.at(op, path)` attaches the same context in a library of your own); `Short` is a broken
+  `read`/`write` count, `WriteZero` a writer that took nothing; `BufWriter(W, N)` (linear: `close` flushes),
   `BufReader(R, N)` with `read_until` and `read_line` (blocking, so it
 also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
 false at the end with nothing appended: one `var line` before the loop,
@@ -164,7 +167,10 @@ false at the end with nothing appended: one `var line` before the loop,
   `close` also releases), `OpenOptions`,
   `SeekFrom`, `Dir` / `DirEntry`, `Metadata`, `FileKind`; `Fs` methods
   `stat`, `create_dir`, `remove_dir`, `remove_file`, `rename`, `read_file`,
-  `read_into`, `read_to_string`, `write_file`.  `std.fs.path`: `basename`,
+  `read_into`, `read_to_string` (these three return an inferred `!T`: `IoError` plus `AllocError`, and
+  `Utf8Error` for `read_to_string`; call them from a `!T` function: an inferred set is not an `@from` source; in a named error enum use `File.open`
+  and `File.read_to_end`),
+  `write_file`.  `std.fs.path`: `basename`,
   `dirname`, `extension`, `join`.
 * `std.process`: `exit`, `abort` (unsafe), `id`, `Args`, `Vars`, `Command`
   (`argv`, `env`, `cwd`, `Stdio` per stream), `Child` (linear: `wait`,

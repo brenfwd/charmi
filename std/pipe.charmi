@@ -705,6 +705,67 @@ pub fn Mqtt(comptime max: usize) type {
     }
 }
 
+/// A WebSocket header's second byte: the mask bit, and the 7-bit length (RFC 6455 5.2).
+const WS_MASK_BIT: u8 = 128
+const WS_LEN_MASK: u8 = 127
+/// The 7-bit length values that announce a 16-bit / 64-bit extended length.
+const WS_LEN_16BIT: usize = 126
+const WS_LEN_64BIT: usize = 127
+/// Header bytes: flags and the length byte, plus the extended length.
+const WS_BASE_HEADER: usize = 2
+const WS_HEADER_16BIT: usize = 4
+const WS_HEADER_64BIT: usize = 10
+const WS_MASK_KEY_LEN: usize = 4
+/// The smallest payload that needs the 16-bit / 64-bit form (a shorter one is not in its shortest form).
+const WS_MIN_16BIT_LEN: usize = 126
+const WS_MIN_64BIT_LEN: usize = 65536
+/// A length of 2^56 or more is over any `max`: it saturates instead of wrapping.
+const WS_LEN_SATURATE: usize = 1usize << 56
+/// The top bit of a 64-bit extended length (it must be clear).
+const WS_LEN64_TOP_BIT: u8 = 128
+/// First byte: the FIN flag, and the opcode bit that marks a control frame (opcodes 8..15).
+const WS_FIN_BIT: u8 = 128
+const WS_CONTROL_BIT: u8 = 8
+/// Longest control-frame payload.
+const WS_MAX_CONTROL_PAYLOAD: usize = 125
+
+/// The header length for a frame whose 7-bit length is `short`.
+fn ws_header_len(short: usize) usize {
+    if short == WS_LEN_16BIT { return WS_HEADER_16BIT }
+    if short == WS_LEN_64BIT { return WS_HEADER_64BIT }
+    WS_BASE_HEADER
+}
+
+/// The payload length from a complete header of `head` bytes; a 64-bit form with its top bit set is malformed.
+fn ws_payload_len(data: []u8, short: usize, head: usize, limit: usize, max: usize) Reject!usize {
+    if short < WS_LEN_16BIT { return Ok(short) }
+    if short == WS_LEN_64BIT and byte_at(data, WS_BASE_HEADER) & WS_LEN64_TOP_BIT != 0 {
+        return Err(Reject.malformed(2))
+    }
+    var len: usize = 0
+    var i: usize = WS_BASE_HEADER
+    while i < head {
+        if len >= WS_LEN_SATURATE { return Err(too_large(max +% 1, limit)) }
+        len = (len << 8) | (byte_at(data, i) as usize)
+        i += 1
+    }
+    Ok(len)
+}
+
+/// Refuses from the header, not after the payload: a length not in its shortest form (RFC 6455 5.2), or a control
+/// frame that is fragmented or over 125 bytes.
+fn ws_validate_header(data: []u8, short: usize, len: usize) Reject!void {
+    if (short == WS_LEN_16BIT and len < WS_MIN_16BIT_LEN) or
+        (short == WS_LEN_64BIT and len < WS_MIN_64BIT_LEN) {
+        return Err(Reject.malformed(1))
+    }
+    let first = byte_at(data, 0)
+    if first & WS_CONTROL_BIT != 0 and (first & WS_FIN_BIT == 0 or len > WS_MAX_CONTROL_PAYLOAD) {
+        return Err(Reject.malformed(0))
+    }
+    Ok({})
+}
+
 /// WebSocket frames (RFC 6455 5.2: flags and opcode, the mask bit and a 7-bit
 /// length, a 16- or 64-bit extended length for 126 / 127, a 4-byte mask key
 /// when masked): a frame is the whole wire frame, header included, at most
@@ -734,33 +795,12 @@ pub fn WebSocket(comptime max: usize) type {
             resume: &mut Resume,
         ) Reject!?Found {
             if data.len < 2 { return Ok(None) }
-            let masked: usize = if data[1] & 128 != 0 { 4 } else { 0 }
-            let short = (data[1] & 127) as usize
-            var head: usize = 2
-            var len = short
-            if short == 126 { head = 4 }
-            if short == 127 { head = 10 }
+            let masked: usize = if data[1] & WS_MASK_BIT != 0 { WS_MASK_KEY_LEN } else { 0 }
+            let short = (data[1] & WS_LEN_MASK) as usize
+            let head = ws_header_len(short)
             if data.len < head { return Ok(None) }
-            // A length that is not in its shortest form (RFC 6455 5.2), with its top bit set (64-bit form), or a
-            // control frame (opcode 8..15) that is fragmented or over 125 bytes is malformed: refused from the
-            // header, not after its payload.
-            if short == 127 and byte_at(data, 2) & 128 != 0 { return Err(Reject.malformed(2)) }
-            if short >= 126 {
-                len = 0
-                var i: usize = 2
-                while i < head {
-                    // A length over 2^56 is over any `max`: it saturates instead of wrapping.
-                    if len >= (1usize << 56) { return Err(too_large(max +% 1, limit)) }
-                    len = (len << 8) | (data[i] as usize)
-                    i += 1
-                }
-            }
-            if (short == 126 and len < 126) or (short == 127 and len < 65536) {
-                return Err(Reject.malformed(1))
-            }
-            if data[0] & 8 != 0 and (data[0] & 128 == 0 or len > 125) {
-                return Err(Reject.malformed(0))
-            }
+            let len = ws_payload_len(data, short, head, limit, max)?
+            ws_validate_header(data, short, len)?
             if len > limit { return Err(too_large(len, limit)) }
             whole_packet(data, head +% masked +% len, limit)
         }
@@ -3348,6 +3388,9 @@ const TEST_PROTO = wire.Protocol {
     max_len: 32767,
 }
 
+/// `Zlib.new` / `Deflate.new` arguments for the tests: tiny frames stay uncompressed, inflating stops at 4 KiB.
+const TEST_COMPRESS_THRESHOLD: usize = 4
+const TEST_INFLATE_MAX: usize = 4096
 const TEST_FRAMING = wire.Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
 
 const TestPlain = Stack(struct { pub framing: Framed(TEST_PROTO, TEST_FRAMING) })
@@ -3479,7 +3522,7 @@ const TestDeflateStack = Stack(
 test "Zlib and Deflate keep one decoder per direction across frames (PP2)" (alloc: mem.Allocator) {
     let layers = TestZlibStack.Layers {
         framing: Framed(TEST_PROTO, TEST_FRAMING).init(),
-        z: Zlib.new(4, 4096)
+        z: Zlib.new(TEST_COMPRESS_THRESHOLD, TEST_INFLATE_MAX)
     }
     var tx = TestZlibStack.with(alloc, layers)
     defer tx.deinit()
@@ -3500,12 +3543,12 @@ test "Zlib and Deflate keep one decoder per direction across frames (PP2)" (allo
 
     var dtx = TestDeflateStack.with(alloc, TestDeflateStack.Layers {
         framing: Framed(TEST_PROTO, TEST_FRAMING).init(),
-        d: Deflate.new(4096),
+        d: Deflate.new(TEST_INFLATE_MAX),
     })
     defer dtx.deinit()
     var drx = TestDeflateStack.with(alloc, TestDeflateStack.Layers {
         framing: Framed(TEST_PROTO, TEST_FRAMING).init(),
-        d: Deflate.new(4096),
+        d: Deflate.new(TEST_INFLATE_MAX),
     })
     defer drx.deinit()
     dtx.write_frame("raw one")?

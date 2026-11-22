@@ -12,6 +12,7 @@
 # Without LLVM 22.1 it prints `llvm: skipped (no LLVM 22.1; set
 # CHARMI_LLVM_CONFIG)` and passes; with CHARMI_REQUIRE_LLVM=1 (which
 # `--charmc-full` sets) it fails instead.
+set -eu
 cd "$(dirname "$0")/.." || exit 2
 # charmc is the compiler (D-1374): ci.sh's $CHARMC, else the bootstrap chain's HEAD charmc.
 cc=${CHARMC:-$(python3 -I -c 'import sys; sys.path.insert(0, "tests"); import compiler; print(compiler.charmc_binary())')}

@@ -22,6 +22,7 @@ Run it in CLAUDE.md's memory-capped scope (``./x run -- uv run python tools/libc
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import shutil
@@ -30,6 +31,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import _common  # noqa: E402
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: clang, libc recipe, audit, jobs)
 import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
@@ -104,8 +106,7 @@ def log(text: str) -> None:
     sys.stderr.write("libcxx_build: " + text + "\n")
 
 
-def die(text: str) -> None:
-    sys.exit("libcxx_build: " + text)
+die = functools.partial(_common.die, "libcxx_build")
 
 
 def cache_root(override: str = "") -> str:
